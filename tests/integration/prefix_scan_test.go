@@ -95,3 +95,13 @@ func TestPrefixScan_EndToEnd(t *testing.T) {
 		t.Errorf("orders/ count after real delete = %d, want 0", cr3.Msg.Count)
 	}
 }
+
+func TestPrefixScan_DisabledIndex(t *testing.T) {
+	client, _ := newRawConnectClient(t, false)
+	if resp, err := client.ScanVertices(t.Context(), connect.NewRequest(&pb.ScanVerticesRequest{Prefix: "p:"})); resp != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("ScanVertices with disabled index = %v, %v", resp, err)
+	}
+	if resp, err := client.ScanVertexKeys(t.Context(), connect.NewRequest(&pb.ScanVertexKeysRequest{Prefix: "p:"})); resp != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("ScanVertexKeys with disabled index = %v, %v", resp, err)
+	}
+}
