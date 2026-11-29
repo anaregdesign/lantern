@@ -2,11 +2,16 @@ package integration_test
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	client "github.com/anaregdesign/lantern/sdks/go"
+	"github.com/anaregdesign/lantern/server/provider"
+	"github.com/anaregdesign/lantern/server/service"
 )
 
 // seedPrefixEdges creates both endpoints as live vertices and then puts edges
@@ -269,6 +274,38 @@ func TestSDK_DeleteEdgesByPrefix(t *testing.T) {
 		got := collectEdges(t, ctx, l)
 		if len(got) != 1 || got[0] != "admin:1->post:9" {
 			t.Fatalf("surviving edges = %v, want [admin:1->post:9]", got)
+		}
+	})
+}
+
+func TestTarpEdgePrefixDeleteAfterReopen(t *testing.T) {
+	dir := t.TempDir()
+	open := func(t *testing.T) *client.Lantern {
+		t.Helper()
+		graph := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{})
+		rt, err := service.OpenGraphDatabase(t.Context(), dir, hlc.NodeID{1}, graph, mutationlog.Options{Capacity: 16}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		srv := newConnectTestServer(t, rt.Executor().WithTombstoneTTL(time.Hour), nil)
+		return newConnectClientFor(t, srv.url)
+	}
+	t.Run("seed", func(t *testing.T) {
+		seedPrefixEdges(t, t.Context(), open(t), [][2]string{
+			{"tail", "p:b"}, {"tail", "p:a\x00"}, {"tail", "p:a"}, {"other", "p:a"},
+		})
+	})
+	t.Run("delete", func(t *testing.T) {
+		sdk := open(t)
+		n, err := sdk.DeleteEdgesByPrefix(t.Context(), client.WithEdgeDeleteTailPrefix("tail"), client.WithEdgeDeleteHeadPrefix("p:"), client.WithEdgeDeleteLimit(2))
+		if err != nil || n != 2 {
+			t.Fatalf("bounded prefix Delete = %d, %v", n, err)
+		}
+	})
+	t.Run("verify", func(t *testing.T) {
+		if got := collectEdges(t, t.Context(), open(t)); !slices.Equal(got, []string{"other->p:a", "tail->p:b"}) {
+			t.Fatalf("reopened edges = %q", got)
 		}
 	})
 }
