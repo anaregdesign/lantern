@@ -1251,12 +1251,13 @@ async fn real_wire_authenticated_streams_have_independent_budgets_and_no_retry()
     server.wait_for_listener()?;
     let (certificate, key) = server.client_identity()?;
     let token = Arc::new(RotatingToken::new(crate::test_server::TEST_TOKEN));
+    let unary_timeout = Duration::from_millis(100);
     let client = LanternClient::builder(server.endpoint(0)?)
         .tls_private_ca_pem(server.ca_pem()?)?
         .tls_client_identity(certificate, key)?
         .token_provider(token.clone())
         .retry(RetryPolicy::Unavailable { max_attempts: 3 })?
-        .unary_timeout(Duration::from_millis(100))?
+        .unary_timeout(unary_timeout)?
         .connect()
         .await?;
     let options = || WatchChangesOptions {
@@ -1274,9 +1275,28 @@ async fn real_wire_authenticated_streams_have_independent_budgets_and_no_retry()
     );
     assert!(bootstrap.next_frame().await?.bootstrap);
     drop(bootstrap);
-    client
-        .put_vertex(VertexInput::nil("rust:authenticated-stream:v"))
-        .await?;
+    let seed_key = "rust:authenticated-stream:v";
+    let token_calls_before_seed = token.calls();
+    let seed_started = Instant::now();
+    if let Err(error) = client.put_vertex(VertexInput::nil(seed_key)).await {
+        let seed_elapsed = seed_started.elapsed();
+        let seed_token_calls = token.calls() - token_calls_before_seed;
+        // One bounded read can witness a committed seed after a lost response.
+        // An absent or failed probe gives no proof about request delivery.
+        let readback = match client.get_vertex(seed_key).await {
+            Ok(_) => "present_at_probe",
+            Err(LanternError::NotFound) => "absent_at_probe",
+            Err(_) => "unknown",
+        };
+        eprintln!(
+            "fixture_phase=backup_seed rpc=PutVertices elapsed_us={} budget_us={} token_calls={} readback={}",
+            seed_elapsed.as_micros(),
+            unary_timeout.as_micros(),
+            seed_token_calls,
+            readback,
+        );
+        return Err(error.into());
+    }
     let mut archive = Vec::new();
     let manifest = client
         .write_backup(
