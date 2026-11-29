@@ -1216,7 +1216,7 @@ func (p *Pump) runPeer(ctx context.Context, addr string) {
 
 	for ctx.Err() == nil {
 		p.tracker.setState(addr, PeerStateConnecting)
-		lastEvent := p.tracker.lastEvent(addr)
+		_, lastEvent := p.tracker.activity(addr)
 		err := p.session(ctx, addr)
 		if err == nil {
 			// session ended cleanly (ctx cancelled mid-stream).
@@ -1229,7 +1229,7 @@ func (p *Pump) runPeer(ctx context.Context, addr string) {
 			backoff = p.cfg.BackoffMin
 			continue
 		}
-		if p.tracker.lastEvent(addr).After(lastEvent) {
+		if _, latest := p.tracker.activity(addr); latest.After(lastEvent) {
 			backoff = p.cfg.BackoffMin
 		}
 		p.tracker.recordError(addr, err)
