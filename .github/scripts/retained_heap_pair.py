@@ -1063,6 +1063,7 @@ def _validate_pair(normal_root, retained_root, scenario, expected):
         replicas = provenance[0].get("replicas", [])
         need(len(replicas) == 3 and {row.get("service") for row in replicas} == {"lantern-0", "lantern-1", "lantern-2"}
              and all(row.get("image_id") == image_id and row.get("runtime_user") == expected["runtime_user"]
+                     and row.get("rpc_message_limit_bytes") == 4 * MIB
                      and row.get("cpuset") == expected["cpuset"] and HEX64.fullmatch(row.get("container_id", ""))
                      for row in replicas), "paired replica provenance differs")
     before, before_hash = cut(retained_root, "retained_heap_pre.json", "baseline", expected, scenario)

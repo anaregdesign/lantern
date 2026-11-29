@@ -88,3 +88,7 @@ perf_gate:
     bfs_depth3_fanout64: { min_steady_rps: 6, max_p99_ms: 5000, max_non_ok_ratio: 0.02 }
     ppr_tuned: { min_steady_rps: 35, max_p99_ms: 1500, max_non_ok_ratio: 0.02 }
     community_arborescence_min: { min_steady_rps: 15, max_p99_ms: 3000, max_non_ok_ratio: 0.02 }
+perf_profiles:
+  apple_m3_max_docker_4cpu:
+    producers:
+      ppr_tuned: { min_steady_rps: 10, max_p99_ms: 2500 }

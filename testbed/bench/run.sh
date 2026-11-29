@@ -69,6 +69,7 @@ prod_pids=()
 ghz_capture_pids=()
 GHZ_DIAGNOSTICS_DIR=""
 native_spool_provenance=()
+receipt_rpc_message_limits=()
 chaos_pid=""
 source "$HERE/owned_processes.sh"
 source "$HERE/owned_compose.sh"
@@ -590,9 +591,10 @@ verify_receipt_image_provenance() {
     replica="$(jq -nc --arg service "$service" --arg container_id "$actual_container_id" \
       --arg image_id "$actual_container_image" --arg image_ref "$actual_ref" \
       --arg runtime_user "$actual_runtime_user" --arg cpuset "$actual_cpuset" \
-      --argjson spool "$spool" \
+      --argjson spool "$spool" --argjson rpc_limit "${receipt_rpc_message_limits[$index]:-null}" \
       '{service:$service, container_id:$container_id, image_id:$image_id, image_ref:$image_ref, runtime_user:$runtime_user, cpuset:$cpuset} +
-        (if $spool==null then {} else {graph_snapshot_spool:$spool} end)')" ||
+        (if $spool==null then {} else {graph_snapshot_spool:$spool} end) +
+        (if $rpc_limit==null then {} else {rpc_message_limit_bytes:$rpc_limit} end)')" ||
       die "cannot record receipt image provenance for $service"
     replicas+=( "$replica" )
     index=$((index + 1))
@@ -681,6 +683,12 @@ verify_native_workload_settings() {
         die "$service unexpectedly mounts a graph Snapshot spool in receipt mode"
     fi
     env="$(docker inspect --format '{{json .Config.Env}}' "$container")" || die "missing native environment"
+    if [[ "$receipt_driver" == "1" ]]; then
+      receipt_rpc_message_limits[$index]="$(jq -er '
+        map(select(startswith("LANTERN_MAX_RECV_MSG_BYTES=") or startswith("LANTERN_MAX_SEND_MSG_BYTES="))) | sort |
+        select(. == ["LANTERN_MAX_RECV_MSG_BYTES=4194304", "LANTERN_MAX_SEND_MSG_BYTES=4194304"]) |
+        .[0] | split("=")[1] | tonumber' <<<"$env")" || die "$service has missing or mismatched receipt RPC message caps"
+    fi
     jq -e --arg service "$service" --argjson actual "$env" --arg driver "$receipt_driver" '
       (.nodes[] | select(.name == ("node-" + ($service | split("-")[1]))) | .environment |
         if $driver == "0" then .LANTERN_METRICS_ADDR = ":9090" else . end) as $expected |
@@ -1347,7 +1355,7 @@ run_ghz() {
   ghz \
     --insecure \
     --call "$call" \
-    -c "$conc" --rps "$rps" -z "$dur" \
+    -c "$conc" --rps "$rps" -z "$dur" --duration-stop=wait \
     -d "$data" \
     --format json \
     -o "$jsonout" \
@@ -1714,7 +1722,7 @@ elif [[ "$calls_len" != "0" && "$calls_len" != "null" ]]; then
     python3 -B "$CAPTURE_DIR/ghz_stderr.py" "$GHZ_DIAGNOSTICS_DIR/producer_${i}.stderr.json" "$GHZ_BINARY" < "$ghz_stderr_pipe" &
     ghz_capture_pids[$i]=$!
     ghz --insecure \
-      --call "$call" -c "$steady_conc" --rps "$producer_rps" -z "$steady_duration" \
+      --call "$call" -c "$steady_conc" --rps "$producer_rps" -z "$steady_duration" --duration-stop=wait \
       -d "$data" --format json -o "$f" "$ep" >/dev/null 2>"$ghz_stderr_pipe" &
     prod_pids+=( "$!" )
   done

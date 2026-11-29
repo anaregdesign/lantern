@@ -283,7 +283,8 @@ class PairTest(unittest.TestCase):
             provenance = {"source_commit": self.expected["source_commit"], "image_id": image,
                           "runtime_user": "501:20", "replicas": [
                               {"service": f"lantern-{i}", "container_id": str(i + 1) * 64,
-                               "image_id": image, "runtime_user": "501:20", "cpuset": "0-3"}
+                               "image_id": image, "runtime_user": "501:20", "cpuset": "0-3",
+                               "rpc_message_limit_bytes": 4 * pair.MIB}
                               for i in range(3)]}
             for phase in ("pre", "post"):
                 write(root / f"image_provenance_{phase}.json", provenance)

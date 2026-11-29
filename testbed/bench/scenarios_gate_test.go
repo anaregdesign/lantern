@@ -820,6 +820,9 @@ func TestReceiptAdmissionLookupScenarioContract(t *testing.T) {
 		if got["LANTERN_METRICS_ADDR"] != "127.0.0.1:9090" || got["LANTERN_PPROF_ENABLED"] != "false" {
 			t.Fatal("protected diagnostics guard weakened", service)
 		}
+		if got["LANTERN_MAX_RECV_MSG_BYTES"] != "4194304" || got["LANTERN_MAX_SEND_MSG_BYTES"] != "4194304" {
+			t.Fatal("receipt profile requires matching 4 MiB request and response caps", service)
+		}
 		for _, key := range []string{"LANTERN_AUTH_TOKENS", "LANTERN_PEER_CA_FILE", "LANTERN_PEER_DISCOVERY"} {
 			if _, ok := got[key]; ok {
 				t.Fatal("retired peer admission", key)
@@ -3080,7 +3083,7 @@ func TestDurableWritePerformanceProfile(t *testing.T) {
 		{"0-3", "ttl_churn", true, 300, 0.02},
 		{"0-7", "ttl_churn", false, 2000, 0.02},
 		{"0-3", "broad_mutate", true, 600, 0.05},
-		{"0-3", "broad_illuminate", false, 150, 0.02},
+		{"0-3", "broad_illuminate", true, 150, 0.02},
 	} {
 		t.Setenv("LANTERN_BENCH_CPUSET", tc.cpuset)
 		output, err := exec.CommandContext(t.Context(), "bash", "resolve_scenario.sh", "scenarios/"+tc.scenario+".yaml", "json").Output()
@@ -3477,6 +3480,7 @@ func TestBenchGhzProducerDiagnosticsPreserveExitAndDrain(t *testing.T) {
 import json, os, sys
 from pathlib import Path
 args=sys.argv[1:]
+assert [arg for arg in args if arg.startswith('--duration-stop')] == ['--duration-stop=wait']
 index=args[args.index('--call')+1][-1]
 Path(os.environ['OUTDIR'], 'direct-pid-'+index).write_text(str(os.getpid()))
 sys.stdout.write('SECRET-STDOUT https://user:password@private.test/payload\n')

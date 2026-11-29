@@ -817,6 +817,12 @@ change. Historical `natural_gc_single` FAILs retain their original meaning and
 raw evidence. OFF snapshots keep their existing outside-steady GC protocol.
 Peak process/container RSS and CPU comparisons remain separate #1610 evidence.
 
+Normal and retained receipt runs configure 4 MiB receive and send limits on
+all three replicas. This covers the individual receipt RPCs, the 128-Vertex
+Edge Add seed batches and their replicated mutations while leaving protected
+output capacity for 12 workers across the cohort. The runner records the
+verified limit per replica before and after load.
+
 The same receipt scrapes also retain bounded aggregate context: GC count,
 last-GC time and next-GC target; receipt entries, logical bytes and oldest
 deadline; and mutation-log capacity, fill ratio and evictions. These observations
@@ -943,6 +949,12 @@ decision remain distinct. The legacy field
 name `heap_inuse_max_delta_mb` is still accepted for backward
 compatibility but produced false-positive verdicts under sustained
 churn — see issue #248.
+
+Finite ghz producers use `--duration-stop=wait` for warmup and steady load.
+When scheduling stops, ghz records the result of each in-flight RPC under its
+existing 20-second request timeout. Its reported RPS includes this drain time.
+Older runs used `close`, which could report shutdown errors and a shorter
+elapsed time. The separately timed `WatchChanges` consumers use `changeprobe`.
 
 For fan-out targets, each `target.calls[]` entry may declare its own positive
 integer `rps`. Otherwise the phase RPS is divided equally. Use explicit RPS
@@ -1089,7 +1101,7 @@ HTTP-OK response with empty hits therefore fails. The bounded `semantic_pre.json
 `semantic_post.json` artifacts contain only phase, replica endpoint, check
 count, and verdict—never query text, prefixes, keys, or values.
 
-The Tarp write profile `apple_m3_max_docker_4cpu` covers native generation
+The Tarp profile `apple_m3_max_docker_4cpu` covers native generation
 on an Apple M3 Max with three replicas sharing Docker CPUs 0–3 in a Linux
 arm64 Docker Desktop VM with 16 vCPUs and 7–8 GiB assigned memory. The
 same workloads on `dfedda1d` and `f8dbf83b` gave these measurements.
@@ -1105,8 +1117,14 @@ These writes maintain durable graph and causal state. The throughput and
 latency bounds leave about twofold headroom for this host. Mixed-mutation
 counts on the second revision were recovered from the completed steady
 window after its time-evidence check failed. Its non-OK rate (5.60%) and the
-first revision's (5.88%) both breach the 5% availability limit. Traversal
-keeps its own producer-specific targets. Other hosts use the default floors.
+first revision's (5.88%) both breach the 5% availability limit.
+
+On this host the PPR producer over the three-layer, 64-way graph fell below
+8 RPS and exceeded 2.9 s p99 on both revisions. Reusing bounded adjacency
+on one pinned read raised it to 13.95 RPS with 1.83 s p99. Its local bounds
+of 10 RPS and 2.5 s catch a return to the repeated-read behavior. The
+Community producer improved from 5.08 to 34.76 RPS and meets its original
+bounds. Other hosts use the default floors.
 
 Sizing rules for the release scenarios:
 

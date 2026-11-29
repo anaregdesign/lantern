@@ -254,6 +254,13 @@ anti-entropy intervals, etc.) are documented in
 [docs/replication.md](../docs/replication.md) and the runbook at
 [docs/ha-runbook.md](../docs/ha-runbook.md).
 
+OIDC public output reserves memory for each connection and in-flight request
+from a 2 GiB budget. Each request reserves space for decoding and encoding
+based on the configured receive and send caps. Larger caps can reduce admitted
+concurrency even for small messages. When sizing these settings, include the
+largest expected replication frame and monitor
+`lantern_public_output_request_capacity_refusals_total`.
+
 The receive and send caps are independent: a public request may fit
 `LANTERN_MAX_RECV_MSG_BYTES` while its mutation plus `SubscribeResponse`
 envelope exceeds `LANTERN_MAX_SEND_MSG_BYTES`. Lantern returns
