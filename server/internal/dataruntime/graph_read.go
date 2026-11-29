@@ -17,8 +17,17 @@ import (
 
 var diskRows = sync.OnceValues(graphstorage.Rows)
 
+// graphReadBackend supplies ordinary RAM batch reads and cursor pages. The
+// executor owns the publication cut while the callback receives values.
+type graphReadBackend interface {
+	VisitVertices(context.Context, []string, func(string, *pb.Vertex, bool)) error
+	GetEdgeDetails([]graphcache.EdgeKey[string]) []graphcache.EdgeDetail
+	ScanByPrefixPage(ctx context.Context, prefix, after string, limit int, desc bool, fn func(projected string, key string, value *pb.Vertex) bool) (graphcache.PrefixScanResult, error)
+	ScanEdgesByPrefixPage(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string, limit int, fn func(tailProjected string, tail string, headProjected string, head string, weight float32, expiration time.Time) bool) (more, ok bool)
+}
+
 type graphRead struct {
-	backend Backend
+	backend graphReadBackend
 	cut     *graphstore.ReadView
 	rows    *graphstore.Rows[string, *pb.Vertex]
 	now     time.Time
