@@ -5,7 +5,6 @@ import (
 	"reflect"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,7 +14,7 @@ import (
 
 func TestEdgeDeleteTransactionResultAndCommit(t *testing.T) {
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	c.EnablePrefixIndex(func(key string) string { return key })
+	EnablePrefixIndex(c)
 	expiration := time.Now().Add(time.Hour)
 	c.AddEdgeWithExpiration("tail", "present", 1, expiration)
 	rejected := EdgeKey[string]{Tail: "tail", Head: "rejected"}
@@ -62,7 +61,7 @@ func TestEdgeDeleteTransactionPrepareDoesNotApply(t *testing.T) {
 		for _, action := range []string{"prepare commit", "prepare abort", "begin commit", "begin abort"} {
 			t.Run(mode+"/"+action, func(t *testing.T) {
 				c := NewGraphCacheWithStaging[string, string](time.Hour)
-				c.EnablePrefixIndex(identityExtract)
+				EnablePrefixIndex(c)
 				expiration := time.Now().Add(time.Hour)
 				key := EdgeKey[string]{Tail: "tail", Head: "head"}
 				c.AddEdgeWithExpiration(key.Tail, key.Head, 1, expiration)
@@ -125,7 +124,7 @@ func TestEdgeDeleteTransactionNilClose(t *testing.T) {
 
 func TestEdgeDeleteTransactionAbortRestoresState(t *testing.T) {
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	c.EnablePrefixIndex(func(key string) string { return key })
+	EnablePrefixIndex(c)
 	expiration := time.Now().Add(time.Hour)
 	c.AddEdgeWithExpiration("tail", "head", 1, expiration)
 	before := captureStagedDeleteState(c)
@@ -143,48 +142,9 @@ func TestEdgeDeleteTransactionAbortRestoresState(t *testing.T) {
 	}
 }
 
-func TestEdgeDeleteTransactionProjectionMayRead(t *testing.T) {
-	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	readDuringBegin := false
-	var readOK atomic.Bool
-	c.EnablePrefixIndex(func(key string) string {
-		if readDuringBegin {
-			_, ok := c.GetWeight("tail", "head")
-			readOK.Store(ok)
-		}
-		return key
-	})
-	expiration := time.Now().Add(time.Hour)
-	c.AddEdgeWithExpiration("tail", "head", 1, expiration)
-	readDuringBegin = true
-	type beginResult struct {
-		tx  *EdgeDeleteTransaction[string, string]
-		err error
-	}
-	ready := make(chan beginResult, 1)
-	go func() {
-		tx, err := c.BeginEdgeDelete(
-			[]EdgeKey[string]{{Tail: "tail", Head: "head"}}, hlc.Timestamp{WallNs: 20}, expiration,
-		)
-		ready <- beginResult{tx, err}
-	}()
-	select {
-	case result := <-ready:
-		if result.err != nil {
-			t.Fatal(result.err)
-		}
-		result.tx.Abort()
-	case <-time.After(time.Second):
-		t.Fatal("BeginEdgeDelete deadlocked in the head projection")
-	}
-	if !readOK.Load() {
-		t.Fatal("projection could not read the original edge")
-	}
-}
-
 func TestEdgeDeleteTransactionBlocksObservers(t *testing.T) {
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	c.EnablePrefixIndex(func(key string) string { return key })
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(func(_ string, value string) search.Document { return search.Text(value) }, strings.Compare)
 	expiration := time.Now().Add(time.Hour)
 	if !c.AddEdgeWithExpirationContrib("tail", "head", 1, expiration, ContribID{0: 1}) {
@@ -300,7 +260,7 @@ func TestReplicatedEdgeDeleteTransactionMayExceedLocalCausalLimit(t *testing.T) 
 
 func BenchmarkEdgeDeleteTransactionAbort(b *testing.B) {
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	c.EnablePrefixIndex(func(key string) string { return key })
+	EnablePrefixIndex(c)
 	expiration := time.Now().Add(time.Hour)
 	c.AddEdgeWithExpiration("tail", "head", 1, expiration)
 	key := EdgeKey[string]{Tail: "tail", Head: "head"}

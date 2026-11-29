@@ -19,7 +19,7 @@ import (
 func TestScanEdgesByPrefix_HeadIndexMatchesFallback(t *testing.T) {
 	build := func() *GraphCache[string, string] {
 		c := NewGraphCache[string, string](time.Minute)
-		c.EnablePrefixIndex(identityExtract)
+		EnablePrefixIndex(c)
 		exp := time.Now().Add(time.Minute)
 		tails := []string{"user:001", "user:002", "user:003", "post:001"}
 		heads := []string{"post:001", "post:002", "post:003", "user:001", "tag:x"}
@@ -71,7 +71,7 @@ func TestScanEdgesByPrefix_HeadIndexMatchesFallback(t *testing.T) {
 // headIndex objects.
 func TestHeadIndex_LifecycleOnPutDelete(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Minute)
 
 	c.PutEdgeWithExpiration("u:1", "p:1", 1, exp)
@@ -116,7 +116,7 @@ func collectScan(c *GraphCache[string, string], tailP, headP string) []string {
 func BenchmarkScanEdgesByPrefix_StarHead(b *testing.B) {
 	const n = 100_000 // CI-friendly; bump to 1_000_000 locally for the headline number
 	c := NewGraphCache[string, string](time.Hour)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Hour)
 	for i := 0; i < n; i++ {
 		c.AddEdgeWithExpiration("hub", fmt.Sprintf("post:%07d", i), 1, exp)

@@ -43,7 +43,7 @@ func durableRuntimeTestConfig(path string) ReceiptDatabaseConfig {
 		Log:        mutationlog.Options{Capacity: 16, SubscriberBuffer: 2},
 		DefaultTTL: time.Hour,
 		ConfigureGraph: func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
-			graph.EnablePrefixIndex(func(key string) string { return key })
+			graphcache.EnablePrefixIndex(graph)
 			graph.EnableSearchIndex(
 				func(key string, _ *pb.Vertex) search.Document { return runtimeSearchDocument(key) },
 				strings.Compare,

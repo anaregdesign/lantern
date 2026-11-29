@@ -363,7 +363,7 @@ func (c *GraphCache[S, T]) DeleteByPrefixHLCCheckedKeysWithPreflight(ctx context
 func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string, limit uint32, ts hlc.Timestamp, expiration time.Time, strict bool, preflight func([]S) error, stored bool) ([]S, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.prefixExtract == nil {
+	if c.prefixKeys == nil {
 		if preflight != nil {
 			return nil, ctx.Err()
 		}

@@ -319,7 +319,7 @@ func newAuthorityWireFixtureSeeded(t *testing.T, configure func(*oidcFixtureBoot
 	}
 	config := loadAuthorityWireSecurityConfig(t, dir, 1, f.provider.URL, roots, configureSecurityInput)
 	configureGraph := func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
-		graph.EnablePrefixIndex(func(key string) string { return key })
+		graphcache.EnablePrefixIndex(graph)
 		graph.EnableSearchIndex(func(key string, vertex *pb.Vertex) search.Document {
 			return search.Fields{{ID: search.FieldKey, Text: strings.TrimPrefix(key, "data:")}, {ID: search.FieldValue, Text: vertex.GetString_()}}
 		}, strings.Compare)

@@ -27,22 +27,6 @@ type stagedVertexSearchCapture[S comparable, T any] struct {
 	slot stagedVertexSlot[T]
 }
 
-func (c *GraphCache[S, T]) prepareStagedVertexProjections(keys []S) (map[S]string, bool) {
-	c.mu.RLock()
-	enabled, extract := c.prefixIndex != nil, c.prefixExtract
-	c.mu.RUnlock()
-	if !enabled {
-		return nil, false
-	}
-	projected := make(map[S]string, len(keys))
-	for _, key := range keys {
-		if _, ok := projected[key]; !ok {
-			projected[key] = extract(key)
-		}
-	}
-	return projected, true
-}
-
 func vertexItemKeys[S comparable, T any](items []VertexItem[S, T]) []S {
 	keys := make([]S, len(items))
 	for i := range items {
@@ -166,7 +150,6 @@ func stagedVertexSearchDeletes[S comparable](
 
 func (c *GraphCache[S, T]) prepareStagedVertexMutationLocked(
 	keys []S,
-	projections map[S]string,
 	searchBefore, searchAfter []search.PreparedItem[S],
 	applicationTime time.Time,
 ) (*stagedVertexMutation[S, T], error) {
@@ -178,7 +161,6 @@ func (c *GraphCache[S, T]) prepareStagedVertexMutationLocked(
 		cache:           c,
 		slots:           make(map[S]stagedVertexSlot[T], len(unique)),
 		keys:            unique,
-		projections:     projections,
 		prefixBefore:    make(map[string]bool, len(unique)),
 		searchIndex:     c.searchIndex,
 		searchBefore:    searchBefore,
@@ -191,13 +173,8 @@ func (c *GraphCache[S, T]) prepareStagedVertexMutationLocked(
 			value: value, expiration: expiration, present: present, cold: cold,
 		}
 		if c.prefixIndex != nil {
-			projected, ok := projections[key]
-			if !ok {
-				return nil, errors.New("graphcache: staged vertex projection missing")
-			}
-			if _, seen := stage.prefixBefore[projected]; !seen {
-				stage.prefixBefore[projected] = c.prefixIndex.contains(projected)
-			}
+			projected := c.prefixKeys.encode(key)
+			stage.prefixBefore[projected] = c.prefixIndex.contains(projected)
 		}
 	}
 	stage.dict.capture(c.dict, unique, len(keys))

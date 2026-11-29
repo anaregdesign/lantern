@@ -8,7 +8,7 @@ import (
 
 func TestGraphCache_IndexLifecycle_ExplicitVertexAndEndpointCreation(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(textExtract, compareStringID)
 	exp := time.Now().Add(time.Minute)
 
@@ -57,7 +57,7 @@ func TestGraphCache_IndexLifecycle_ExplicitVertexAndEndpointCreation(t *testing.
 
 func TestGraphCache_IndexLifecycle_PutEdgeReplacementKeepsHeadIndexStable(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Minute)
 
 	c.PutEdgeWithExpiration("tail:1", "head:1", 1, exp)

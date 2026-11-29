@@ -62,7 +62,7 @@ type GraphCache[S comparable, T any] struct {
 	// pay no extra cost beyond a single nil check.
 	prefixIndex        *radix
 	storagePrefixOrder bool
-	prefixExtract      func(S) string
+	prefixKeys         *stringKeys[S]
 
 	// headByTail is the per-tail head-side prefix index that backs the
 	// head dimension of ScanEdgesByPrefix (Issue #167). It is allocated
@@ -237,33 +237,30 @@ func newGraphCacheWithStaging[S comparable, T any](defaultTTL time.Duration) *Gr
 	return NewGraphCacheWithStaging[S, T](defaultTTL)
 }
 
-// EnablePrefixIndex turns on the optional prefix index, projecting each
-// key S through extract to obtain the string used by ScanByPrefix /
-// CountByPrefix / DeleteByPrefix. It must be called before any vertex is
-// stored; calling it on a non-empty cache panics so the caller cannot
-// silently observe an index that disagrees with point reads. extract
-// must not be nil.
-//
-// EnablePrefixIndex is intentionally separate from the constructor:
-//   - GraphCache is generic over S comparable, but prefix semantics are
-//     well-defined only for string-like keys. Lifting the constraint
-//     into the signature would force every caller (including those that
-//     never want prefix scans) to thread a projection through;
-//   - opt-in keeps the put / evict hot paths free of any radix work for
-//     the existing string-keyed deployments that have not migrated.
-func (c *GraphCache[S, T]) EnablePrefixIndex(extract func(S) string) {
-	if extract == nil {
-		panic("graph: EnablePrefixIndex extract must not be nil")
-	}
+// stringKeys converts between a string-like key type and its original bytes.
+// EnablePrefixIndex installs both conversions together.
+type stringKeys[S comparable] struct {
+	encode func(S) string
+	decode func(string) S
+}
+
+// EnablePrefixIndex enables bytewise prefix operations on a string or named
+// string key. Each indexed key and page cursor uses its original bytes, so
+// distinct identities remain distinct through scan, count and delete.
+// Call before storing the first vertex.
+func EnablePrefixIndex[S ~string, T any](c *GraphCache[S, T]) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.prefixExtract != nil {
+	if c.prefixKeys != nil {
 		return // idempotent: re-enabling with the same intent is fine
 	}
 	if c.vertices.Count() != 0 {
 		panic("graph: EnablePrefixIndex must be called before any vertex is stored")
 	}
-	c.prefixExtract = extract
+	c.prefixKeys = &stringKeys[S]{
+		encode: func(key S) string { return string(key) },
+		decode: func(key string) S { return S(key) },
+	}
 	c.prefixIndex = newRadix()
 	c.headByTail = make(map[vertexID]*headIndex)
 }

@@ -12,10 +12,6 @@ import (
 	"time"
 )
 
-// identityExtract is the projection used by the production string-keyed
-// instantiation (S = string). The tests pin both halves of the contract.
-func identityExtract(s string) string { return s }
-
 func TestGraphCache_PrefixDisabledByDefault(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
 	c.PutVertex("foo", "v")
@@ -44,28 +40,18 @@ func TestGraphCache_EnablePrefixIndex_AfterPutPanics(t *testing.T) {
 			t.Fatal("expected panic when enabling index on non-empty cache")
 		}
 	}()
-	c.EnablePrefixIndex(identityExtract)
-}
-
-func TestGraphCache_EnablePrefixIndex_NilExtractPanics(t *testing.T) {
-	c := NewGraphCache[string, string](time.Minute)
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic when extract is nil")
-		}
-	}()
-	c.EnablePrefixIndex(nil)
+	EnablePrefixIndex(c)
 }
 
 func TestGraphCache_EnablePrefixIndex_Idempotent(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
-	c.EnablePrefixIndex(identityExtract) // must not panic
+	EnablePrefixIndex(c)
+	EnablePrefixIndex(c) // must not panic
 }
 
 func TestGraphCache_ScanByPrefix_Basic(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	for _, k := range []string{"user:1", "user:2", "user:3", "session:a", "session:b"} {
 		c.PutVertex(k, "v-"+k)
 	}
@@ -92,7 +78,7 @@ func TestGraphCache_ScanByPrefix_Basic(t *testing.T) {
 
 func TestGraphCache_ScanByPrefix_EarlyExitAndCancel(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	for i := 0; i < 10; i++ {
 		c.PutVertex(fmt.Sprintf("k%02d", i), "v")
 	}
@@ -126,7 +112,7 @@ func TestGraphCache_ScanByPrefix_EarlyExitAndCancel(t *testing.T) {
 
 func TestGraphCache_CountByPrefix(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	for _, k := range []string{"a", "ab", "abc", "abd", "b"} {
 		c.PutVertex(k, "v")
 	}
@@ -140,7 +126,7 @@ func TestGraphCache_CountByPrefix(t *testing.T) {
 
 func TestGraphCache_DeleteByPrefix(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	for _, k := range []string{"tmp:1", "tmp:2", "tmp:3", "keep:1"} {
 		c.PutVertex(k, "v")
 	}
@@ -164,7 +150,7 @@ func TestGraphCache_DeleteByPrefix(t *testing.T) {
 
 func TestGraphCache_DeleteByPrefix_LimitRespected(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	for i := 0; i < 5; i++ {
 		c.PutVertex(fmt.Sprintf("p:%d", i), "v")
 	}
@@ -179,7 +165,7 @@ func TestGraphCache_DeleteByPrefix_LimitRespected(t *testing.T) {
 func TestGraphCache_DeleteByPrefixKeysWithPreflight(t *testing.T) {
 	newCache := func() *GraphCache[string, string] {
 		c := NewGraphCache[string, string](time.Hour)
-		c.EnablePrefixIndex(identityExtract)
+		EnablePrefixIndex(c)
 		c.PutVertex("p:a", "a")
 		c.PutVertex("p:b", "b")
 		return c
@@ -247,7 +233,7 @@ func TestGraphCache_DeleteByPrefixKeysWithPreflight(t *testing.T) {
 
 func TestGraphCache_PrefixIndex_DroppedOnTTLExpiry(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.PutVertexWithTTL("expire:soon", "v", 10*time.Millisecond)
 	c.PutVertexWithTTL("keep", "v", time.Minute)
 
@@ -265,7 +251,7 @@ func TestGraphCache_PrefixIndex_DroppedOnTTLExpiry(t *testing.T) {
 
 func TestGraphCache_PrefixIndex_DroppedOnDeleteVertex(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.PutVertex("ns:a", "v")
 	c.PutVertex("ns:b", "v")
 	if !c.DeleteVertex("ns:a") {
@@ -283,7 +269,7 @@ func TestGraphCache_PrefixIndex_DroppedOnDeleteVertex(t *testing.T) {
 // match is unambiguous.
 func TestGraphCache_DeleteByPrefix_ClearsSearchIndex(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(textExtract, compareStringID)
 	c.PutVertex("doc:1", "alpha")
 	c.PutVertex("doc:2", "bravo")
@@ -308,7 +294,7 @@ func TestGraphCache_DeleteByPrefix_ClearsSearchIndex(t *testing.T) {
 
 func TestGraphCache_PrefixIndex_NoDoubleInsertOnRefresh(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.PutVertex("k", "v1")
 	c.PutVertex("k", "v2") // refresh
 	if c.CountByPrefix("") != 1 {
@@ -318,7 +304,7 @@ func TestGraphCache_PrefixIndex_NoDoubleInsertOnRefresh(t *testing.T) {
 
 func TestGraphCache_PrefixIndex_PicksUpEdgeAutoCreate(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	// AddEdge auto-creates both endpoint vertices via ensureVertexLocked.
 	// The prefix index must observe both.
 	c.AddEdge("a:tail", "a:head", 1)
@@ -331,7 +317,7 @@ func TestGraphCache_PrefixIndex_PicksUpEdgeAutoCreate(t *testing.T) {
 // a consistent snapshot \u2014 no key from outside the prefix, no torn read.
 func TestGraphCache_PrefixIndex_ConcurrentScanIsConsistent(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 
 	const writers = 4
 	const perWriter = 200
@@ -392,7 +378,7 @@ func BenchmarkPrefixScan(b *testing.B) {
 	for _, n := range scales {
 		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
 			c := NewGraphCache[string, string](time.Hour)
-			c.EnablePrefixIndex(identityExtract)
+			EnablePrefixIndex(c)
 			// Keys are namespaced "tenant:%04d:key:%010d" so a typical
 			// prefix yields ~1/1000 of the population \u2014 representative
 			// of multi-tenant production patterns.
@@ -436,7 +422,7 @@ func BenchmarkPrefixScan(b *testing.B) {
 // presence, so the overwrite neither re-inserts nor drops the radix entry.
 func TestGraphCache_PutVertices_PrefixStableAcrossExpiredOverwrite(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	// Seed an expired-but-not-flushed slot through the unconditional store path.
 	c.mu.Lock()
 	c.putVertexLocked("user:1", "v1", time.Now().Add(-time.Minute))
@@ -462,11 +448,12 @@ func TestGraphCache_PutVertices_PrefixStableAcrossExpiredOverwrite(t *testing.T)
 // prefix-delete, and expired-but-not-flushed mutations. Both surfaces must
 // observe the live logical set, not stale radix postings.
 func TestGraphCache_CountByPrefix_EqualsLiveScan(t *testing.T) {
-	t.Run("non-string key", func(t *testing.T) {
-		c := NewGraphCache[int, string](time.Hour)
-		c.EnablePrefixIndex(func(k int) string { return fmt.Sprint(k) })
-		c.putVertexLocked(1, "expired", time.Now().Add(-time.Hour))
-		if err := c.PutVertexWithExpiration(2, "live", time.Time{}); err != nil {
+	t.Run("named string key", func(t *testing.T) {
+		type key string
+		c := NewGraphCache[key, string](time.Hour)
+		EnablePrefixIndex(c)
+		c.putVertexLocked("1", "expired", time.Now().Add(-time.Hour))
+		if err := c.PutVertexWithExpiration("2", "live", time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 		if got := c.CountByPrefix(""); got != 1 {
@@ -478,7 +465,7 @@ func TestGraphCache_CountByPrefix_EqualsLiveScan(t *testing.T) {
 	})
 
 	c := NewGraphCache[string, string](time.Hour)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	live := time.Now().Add(time.Hour)
 
 	for _, k := range []string{"u:1", "u:2", "u:3", "u:4", "other:1"} {
@@ -515,7 +502,7 @@ func TestGraphCache_CountByPrefix_EqualsLiveScan(t *testing.T) {
 // no duplicates, no gaps — with `more` true on every page except the last.
 func TestScanByPrefixPage(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
-	c.EnablePrefixIndex(func(s string) string { return s })
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Hour)
 	rng := rand.New(rand.NewSource(836))
 	for i := 0; i < 200; i++ {
@@ -575,7 +562,7 @@ func TestScanByPrefixPage(t *testing.T) {
 // result equals the ascending set reversed — independent of page size.
 func TestScanByPrefixPageDesc(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
-	c.EnablePrefixIndex(func(s string) string { return s })
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Hour)
 	rng := rand.New(rand.NewSource(898))
 	for i := 0; i < 200; i++ {
@@ -637,6 +624,52 @@ func TestScanByPrefixPageDesc(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("prefix=%q limit=%d descending:\n got  %v\n want %v", prefix, limit, got, want)
 			}
+		}
+	}
+}
+
+func TestPrefixIndexPreservesOriginalKey(t *testing.T) {
+	type key string
+	c := NewGraphCache[key, string](time.Hour)
+	EnablePrefixIndex(c)
+	entries := []key{"FOO", "Foo", "foo", "foo\x00"}
+	for _, k := range entries {
+		if err := c.PutVertex(k, string(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Each prefix page can resume using only the bytes of its last key.
+	var seen []key
+	after := ""
+	for {
+		more, ok := c.ScanByPrefixPage(t.Context(), "", after, 1, false, func(projected string, k key, value string) bool {
+			if projected != string(k) || value != projected || (after != "" && projected <= after) {
+				t.Fatalf("cursor %q yielded (%q, %q, %q)", after, projected, k, value)
+			}
+			after = projected
+			seen = append(seen, k)
+			return true
+		})
+		if !ok {
+			t.Fatal("prefix page did not complete")
+		}
+		if !more {
+			break
+		}
+	}
+	if !reflect.DeepEqual(seen, entries) {
+		t.Fatalf("pages = %q, want %q", seen, entries)
+	}
+	if n := c.CountByPrefix("fo"); n != 2 {
+		t.Fatalf("count=%d, want 2", n)
+	}
+	if got := c.DeleteByPrefixKeys(t.Context(), "fo", 0); !reflect.DeepEqual(got, entries[2:]) {
+		t.Fatalf("deleted %q, want %q", got, entries[2:])
+	}
+	for i, k := range entries {
+		if v, exists := c.GetVertex(k); exists != (i < 2) || (exists && v != string(k)) {
+			t.Fatalf("GetVertex(%q)=(%q, %t)", k, v, exists)
 		}
 	}
 }

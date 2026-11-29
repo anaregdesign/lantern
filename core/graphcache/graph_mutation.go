@@ -197,15 +197,6 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 	// Capture the full union before either family mutates that shared storage.
 	keys := m.unionKeys(vertices)
 	vertex.dict.capture(c.dict, keys, len(keys))
-	for _, plan := range plans {
-		if c.headByTail != nil {
-			projected, ok := vertex.projections[plan.key.Head]
-			if !ok {
-				return ErrGraphMutationShape
-			}
-			plan.headProjected = projected
-		}
-	}
 	m.edgeStage = &stagedEdgeAdd[S, T]{cache: c, vertex: vertex, plans: plans, results: results}
 	return m.checkBudget()
 }

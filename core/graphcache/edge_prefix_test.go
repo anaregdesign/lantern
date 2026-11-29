@@ -58,7 +58,7 @@ func TestGraphCache_ScanEdgesByPrefix_Disabled(t *testing.T) {
 
 func TestGraphCache_ScanEdgesByPrefix_TailHeadIntersection(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Minute)
 	edges := []struct{ t, h string }{
 		{"user:1", "post:10"},
@@ -120,7 +120,7 @@ func TestGraphCache_ScanEdgesByPrefix_TailOrdering(t *testing.T) {
 	// Per-tail head ordering must be ascending so that page-boundary
 	// cursors can resume deterministically.
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Minute)
 	for _, h := range []string{"d", "b", "a", "c"} {
 		c.PutEdgeWithExpiration("t1", h, 1.0, exp)
@@ -142,7 +142,7 @@ func TestGraphCache_ScanEdgesByPrefix_TailOrdering(t *testing.T) {
 
 func TestGraphCache_ScanEdgesByPrefix_EarlyExitAndCancel(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Minute)
 	for i := 0; i < 5; i++ {
 		c.PutEdgeWithExpiration(fmt.Sprintf("t%d", i), "h", 1.0, exp)
@@ -175,7 +175,7 @@ func TestGraphCache_ScanEdgesByPrefix_EarlyExitAndCancel(t *testing.T) {
 
 func TestGraphCache_ScanEdgesByPrefix_ExpiredEdgeSkipped(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	// Long-lived endpoints so vertex liveness survives; short-lived edge.
 	expVtx := time.Now().Add(time.Minute)
 	c.PutVertexWithExpiration("t", "v", expVtx)
@@ -217,7 +217,7 @@ func TestScanEdgesByPrefix_Atomic(t *testing.T) {
 	}
 
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Minute)
 
 	const (
@@ -386,7 +386,7 @@ func TestScanEdgesByPrefix_Atomic(t *testing.T) {
 // so a regression fails loudly instead of hanging the suite.
 func TestGraphCache_ScanEdgesByPrefix_CallbackReentrant(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Minute)
 	for i := 0; i < 5; i++ {
 		c.PutEdgeWithExpiration(fmt.Sprintf("t%d", i), "h", 1.0, exp)
@@ -431,7 +431,7 @@ func TestGraphCache_ScanEdgesByPrefix_HidesDeadEndpoints(t *testing.T) {
 	live := time.Now().Add(time.Hour)
 	build := func() *GraphCache[string, string] {
 		c := NewGraphCache[string, string](time.Hour)
-		c.EnablePrefixIndex(identityExtract)
+		EnablePrefixIndex(c)
 		c.PutVertexWithExpiration("t:1", "t", live)
 		c.PutVertexWithExpiration("h:1", "h", live)
 		c.PutVertexWithExpiration("h:2", "h", live)
@@ -497,7 +497,7 @@ func TestGraphCache_ScanEdgesByPrefix_HidesDeadEndpoints(t *testing.T) {
 func TestScanEdgesByPrefixPage(t *testing.T) {
 	build := func(t *testing.T, disableHeadIndex bool) *GraphCache[string, string] {
 		c := NewGraphCache[string, string](time.Hour)
-		c.EnablePrefixIndex(func(s string) string { return s })
+		EnablePrefixIndex(c)
 		exp := time.Now().Add(time.Hour)
 		rng := rand.New(rand.NewSource(167))
 		for i := 0; i < 60; i++ {
@@ -571,7 +571,7 @@ func TestScanEdgesByPrefixPage(t *testing.T) {
 func seedDeleteEdges(t *testing.T) *GraphCache[string, string] {
 	t.Helper()
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Minute)
 	for _, e := range []struct{ t, h string }{
 		{"user:1", "post:10"},
@@ -689,7 +689,7 @@ func TestGraphCache_DeleteEdgesByPrefixHLC(t *testing.T) {
 
 	t.Run("TombstonesFenceOlderAdd", func(t *testing.T) {
 		c := NewGraphCache[string, string](time.Minute)
-		c.EnablePrefixIndex(identityExtract)
+		EnablePrefixIndex(c)
 		exp := time.Now().Add(time.Hour)
 		t0 := hlc.Timestamp{WallNs: 1000}
 		t1 := hlc.Timestamp{WallNs: 2000}
@@ -777,7 +777,7 @@ func TestGraphCache_DeleteEdgesByPrefixHLCCheckedKeysWithPreflight(t *testing.T)
 	ts := hlc.Timestamp{WallNs: 20}
 	newCache := func() *GraphCache[string, string] {
 		c := NewGraphCache[string, string](time.Hour)
-		c.EnablePrefixIndex(identityExtract)
+		EnablePrefixIndex(c)
 		c.PutEdgeWithExpiration("user:1", "post:10", 1, exp)
 		c.PutEdgeWithExpiration("user:1", "post:11", 1, exp)
 		return c

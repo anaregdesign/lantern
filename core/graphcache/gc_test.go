@@ -37,7 +37,7 @@ func TestGCEdgeBudgetIncreaseCannotOverflowPartialSweep(t *testing.T) {
 
 func TestGraphCache_GCFlushMaintainsIndexesWatermarksAndDanglingEdges(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(textExtract, compareStringID)
 
 	now := time.Now()
@@ -227,7 +227,7 @@ func TestGraphCache_GCIncrementalEdgeSweep(t *testing.T) {
 	// edges are reclaimed via the zero-weight path, not the dangling path.
 	setupDecayed := func() *GraphCache[string, string] {
 		c := NewGraphCache[string, string](time.Minute)
-		c.EnablePrefixIndex(identityExtract)
+		EnablePrefixIndex(c)
 		live := time.Now().Add(time.Minute)
 		past := time.Now().Add(-time.Second)
 		c.PutVertexWithExpiration("h", "head", live)
@@ -303,7 +303,7 @@ func TestGraphCache_GCIncrementalEdgeSweep(t *testing.T) {
 
 	t.Run("DanglingEdgesReclaimedIncrementally", func(t *testing.T) {
 		c := NewGraphCache[string, string](time.Minute)
-		c.EnablePrefixIndex(identityExtract)
+		EnablePrefixIndex(c)
 		live := time.Now().Add(time.Minute)
 		c.PutVertexWithExpiration("h", "head", live)
 		for i := 0; i < tails; i++ {

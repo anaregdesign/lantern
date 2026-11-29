@@ -55,7 +55,7 @@ func TestGoSDKRetrySafety_RealConnectWire(t *testing.T) {
 	defer cancel()
 
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
-	cache.EnablePrefixIndex(func(key string) string { return key })
+	graphcache.EnablePrefixIndex(cache)
 	svc := service.NewLanternService(cache)
 	validation := provider.NewValidationInterceptor(defaultIntegrationValidationLimits())
 	primary := newConnectTestServer(t, svc, nil, validation.ConnectInterceptor())

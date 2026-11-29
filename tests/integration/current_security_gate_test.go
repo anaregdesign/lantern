@@ -216,7 +216,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		if expandedOperationalProof {
 			provider.ConfigureGraphCache(graph, startup.Cache, startup.Search)
 		} else {
-			graph.EnablePrefixIndex(func(key string) string { return key })
+			graphcache.EnablePrefixIndex(graph)
 		}
 		var data *service.ServingRuntime
 		if id == 1 {

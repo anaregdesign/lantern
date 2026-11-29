@@ -9,7 +9,7 @@ import (
 
 func TestSnapshotGraphContext(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.PutVertex("visible:1", "allowed")
 	c.PutVertex("hidden:1", "secret")
 	c.PutVertex("visible:2", "other")

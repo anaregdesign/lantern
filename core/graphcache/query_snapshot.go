@@ -22,15 +22,12 @@ func (c *GraphCache[S, T]) SnapshotGraphContext(ctx context.Context) (GraphSnaps
 	now := time.Now()
 	var snapshot GraphSnapshot[S, T]
 	visible := make(map[S]bool)
-	if c.prefixExtract != nil {
+	if c.prefixKeys != nil {
 		c.walkVertexPrefix(ctx, "", "", true, false, false, func(projected string) bool {
 			if ctx.Err() != nil {
 				return false
 			}
-			key, known := c.keyForProjection(projected)
-			if !known {
-				return true
-			}
+			key := c.prefixKeys.decode(projected)
 			value, expiration, found := c.vertices.PeekWithExpiration(key)
 			if !found || !expiration.IsZero() && !now.Before(expiration) {
 				return true

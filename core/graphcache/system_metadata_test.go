@@ -57,7 +57,7 @@ func TestSystemMetadataOwnershipCASAndRecovery(t *testing.T) {
 
 func TestSystemMetadataExcludedFromGraphAndGC(t *testing.T) {
 	c := NewGraphCache[string, string](time.Nanosecond)
-	c.EnablePrefixIndex(func(key string) string { return key })
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(func(key, value string) search.Document { return search.Text(value) },
 		func(a, b string) int { return bytes.Compare([]byte(a), []byte(b)) })
 	m, _ := c.EnableSystemMetadata("sys:security:revision", 64)

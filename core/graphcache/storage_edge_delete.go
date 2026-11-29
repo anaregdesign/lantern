@@ -17,7 +17,7 @@ type storedEdgeDeletes[S comparable] struct {
 	edits      map[EdgeKey[S]]graphstore.SourceRemoval[S]
 }
 
-func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []EdgeKey[S], projected map[EdgeKey[S]]string, now time.Time) (err error) {
+func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []EdgeKey[S], now time.Time) (err error) {
 	c := s.cache
 	if c.storage == nil {
 		return errors.New("graphcache: committed Edge Delete requires bound storage")
@@ -55,8 +55,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			if !decision.accepted {
 				continue
 			}
-			projection, ok := projected[key]
-			plan, err := s.planBucketLocked(key, projection, ok)
+			plan, err := s.planBucketLocked(key)
 			if err != nil {
 				return err
 			}

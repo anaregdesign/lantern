@@ -24,9 +24,8 @@ type graphCacheWholeState[S comparable, T any] struct {
 	edges    *edgeCache[S]
 	dict     *dictionary[S]
 
-	prefixIndex   *radix
-	prefixExtract func(S) string
-	headByTail    map[vertexID]*headIndex
+	prefixIndex *radix
+	headByTail  map[vertexID]*headIndex
 
 	searchIndex   *search.InvertedIndex[S, search.Document]
 	searchExtract func(S, T) search.Document
@@ -80,7 +79,7 @@ func (c *GraphCache[S, T]) BeginWholeStateInstall(candidate *GraphCache[S, T]) (
 	candidateRetainsEdgeHistory := candidate.retainDanglingEdgeHistory
 	candidateDefaultTTL := candidate.defaultTTL
 	candidateCausalLimits := candidate.causalLimits
-	candidateHasPrefixIndex := candidate.prefixExtract != nil
+	candidateHasPrefixIndex := candidate.prefixKeys != nil
 	candidateHasSearchIndex := candidate.searchIndex != nil
 	next := candidate.wholeStateLocked()
 	candidate.searchCommitMu.RUnlock()
@@ -92,7 +91,7 @@ func (c *GraphCache[S, T]) BeginWholeStateInstall(candidate *GraphCache[S, T]) (
 	if c.retainDanglingEdgeHistory != candidateRetainsEdgeHistory ||
 		c.defaultTTL != candidateDefaultTTL ||
 		c.causalLimits != candidateCausalLimits ||
-		(c.prefixExtract != nil) != candidateHasPrefixIndex ||
+		(c.prefixKeys != nil) != candidateHasPrefixIndex ||
 		(c.searchIndex != nil) != candidateHasSearchIndex {
 		c.searchCommitMu.Unlock()
 		c.publicationGate.Unlock()
@@ -120,7 +119,6 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		dict:     c.dict,
 
 		prefixIndex:   c.prefixIndex,
-		prefixExtract: c.prefixExtract,
 		headByTail:    c.headByTail,
 		searchIndex:   c.searchIndex,
 		searchExtract: c.searchExtract,
@@ -165,7 +163,6 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.dict = state.dict
 
 	c.prefixIndex = state.prefixIndex
-	c.prefixExtract = state.prefixExtract
 	c.headByTail = state.headByTail
 	c.searchIndex = state.searchIndex
 	c.searchExtract = state.searchExtract

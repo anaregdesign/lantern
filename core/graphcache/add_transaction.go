@@ -73,7 +73,6 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		indexByKey[key] = i
 	}
 
-	projections, prefixEnabled := c.prepareStagedVertexProjections(endpointKeys)
 	preparation := c.newSearchPreparation(len(endpoints))
 	if preparation != nil {
 		c.prepareSearchDocsBounded(endpoints, allVertexIndexes(endpoints), time.Now(), preparation)
@@ -113,10 +112,6 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 	for {
 		c.mu.Lock()
 		lockState = 1
-		if (c.prefixIndex != nil) != prefixEnabled {
-			unlockMu()
-			return nil, errors.New("graphcache: vertex prefix policy changed during staged Add")
-		}
 		if !c.searchPreparationCurrentLocked(preparation) {
 			unlockMu()
 			preparation = c.newSearchPreparation(len(endpoints))
@@ -187,7 +182,6 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 
 		vertexStage, err := c.prepareStagedVertexMutationLocked(
 			vertexKeysAt(finalEndpoints, endpointIndexes),
-			projections,
 			searchBefore,
 			searchAfter,
 			applicationTime,
@@ -200,16 +194,6 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		// vertices were already live, so the rollback journal covers every
 		// endpoint rather than only vertices that need revival.
 		vertexStage.dict.capture(c.dict, endpointKeys, len(endpointKeys))
-		for _, plan := range plans {
-			if c.headByTail != nil {
-				projected, ok := projections[plan.key.Head]
-				if !ok {
-					unlockAll()
-					return nil, errors.New("graphcache: staged Add head projection missing")
-				}
-				plan.headProjected = projected
-			}
-		}
 		stage := &stagedEdgeAdd[S, T]{
 			cache: c, vertex: vertexStage, plans: plans,
 			results: results,

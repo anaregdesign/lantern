@@ -957,7 +957,7 @@ func BenchmarkAuthorizationTraversalCosts(b *testing.B) {
 	for _, edges := range []int{1000, 10000} {
 		b.Run(fmt.Sprintf("edges_%d", edges), func(b *testing.B) {
 			c := NewGraphCache[string, string](time.Hour)
-			c.EnablePrefixIndex(identityExtract)
+			EnablePrefixIndex(c)
 			for i := 0; i < edges; i++ {
 				c.AddEdge(fmt.Sprintf("visible:%06d", i), fmt.Sprintf("visible:%06d", i+1), 1)
 				c.AddEdge(fmt.Sprintf("hidden:%06d", i), "visible:000000", 10)
@@ -1008,7 +1008,7 @@ func BenchmarkAuthorizationTraversalWorkloads(b *testing.B) {
 			for _, constrained := range []bool{false, true} {
 				b.Run(fmt.Sprintf("%s/%s/constrained_%v", family, workload.name, constrained), func(b *testing.B) {
 					c := NewGraphCache[string, string](time.Hour)
-					c.EnablePrefixIndex(identityExtract)
+					EnablePrefixIndex(c)
 					deadline := time.Now().Add(time.Hour)
 					for i := range 10000 {
 						c.PutEdgeWithExpiration(fmt.Sprintf("visible:%06d", i), fmt.Sprintf("visible:%06d", i+1), 1, deadline)

@@ -465,7 +465,7 @@ func TestReceiptBaselineCodecDurableRuntimeInstallRestartAndSuffixReplay(t *test
 		Log:        mutationlog.Options{Capacity: 8, SubscriberBuffer: 2},
 		DefaultTTL: time.Hour,
 		ConfigureGraph: func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
-			graph.EnablePrefixIndex(func(key string) string { return key })
+			graphcache.EnablePrefixIndex(graph)
 			graph.EnableSearchIndex(
 				func(key string, _ *pb.Vertex) search.Document { return search.Text(key) },
 				strings.Compare,
@@ -601,7 +601,7 @@ func TestReceiptBaselineCodecRestartReapsNaturallyExpiredTombstone(t *testing.T)
 			Log:        mutationlog.Options{Capacity: 8, SubscriberBuffer: 2},
 			DefaultTTL: time.Hour,
 			ConfigureGraph: func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
-				graph.EnablePrefixIndex(func(key string) string { return key })
+				graphcache.EnablePrefixIndex(graph)
 				return nil
 			},
 			NodeID: hlc.NodeID{0x44}, Now: issued, BaselineCodec: ReceiptBaselineCodec{},

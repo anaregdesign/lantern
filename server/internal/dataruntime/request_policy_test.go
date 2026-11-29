@@ -147,7 +147,7 @@ func TestRequestPolicyCapturedBeforeUpdate(t *testing.T) {
 		t.Fatalf("recaptured request: %+v", got)
 	}
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
-	cache.EnablePrefixIndex(func(key string) string { return key })
+	graphcache.EnablePrefixIndex(cache)
 	for _, key := range []string{"a", "b", "c", "d"} {
 		if err := cache.PutVertex(key, &pb.Vertex{Key: key}); err != nil {
 			t.Fatal(err)
@@ -276,7 +276,7 @@ func TestRequestPolicyEveryPaginationConsumerUsesCapturedGroup(t *testing.T) {
 		t.Run(consumer.name, func(t *testing.T) {
 			for _, captured := range []bool{true, false} {
 				cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
-				cache.EnablePrefixIndex(func(key string) string { return key })
+				graphcache.EnablePrefixIndex(cache)
 				for _, key := range []string{"p:a", "p:b", "p:c"} {
 					if err := cache.PutVertex(key, &pb.Vertex{Key: key}); err != nil {
 						t.Fatal(err)

@@ -41,7 +41,7 @@ func TestQueryEdgeFiltersDirectedIntersectionAndOwnership(t *testing.T) {
 func TestQueryEdgeFiltersScanPageDeleteAndSnapshot(t *testing.T) {
 	for _, indexed := range []bool{false, true} {
 		c := NewGraphCache[string, string](time.Hour)
-		c.EnablePrefixIndex(identityExtract)
+		EnablePrefixIndex(c)
 		if !indexed {
 			c.disableHeadIndexForTesting()
 		}

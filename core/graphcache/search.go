@@ -192,7 +192,7 @@ func (c *GraphCache[S, T]) rebuildIncompleteSearchLocked() {
 // Batch/HLC writers that prepare documents outside mu independently validate
 // index identity before applying them. Actual pointer replacement is not yet
 // enabled by a production write path.
-func (c *GraphCache[S, T]) lockSearchView() (*search.InvertedIndex[S, search.Document], func(S) string, *radix) {
+func (c *GraphCache[S, T]) lockSearchView() (*search.InvertedIndex[S, search.Document], *stringKeys[S], *radix) {
 	c.mu.RLock()
 	if c.searchIndex == nil {
 		c.mu.RUnlock()
@@ -200,10 +200,10 @@ func (c *GraphCache[S, T]) lockSearchView() (*search.InvertedIndex[S, search.Doc
 	}
 	c.searchCommitMu.RLock()
 	index := c.searchIndex
-	prefixExtract := c.prefixExtract
+	prefixKeys := c.prefixKeys
 	prefixIndex := c.prefixIndex
 	c.mu.RUnlock()
-	return index, prefixExtract, prefixIndex
+	return index, prefixKeys, prefixIndex
 }
 
 // SearchVertices returns up to limit keys whose indexed content matches query,
@@ -286,7 +286,7 @@ func (c *GraphCache[S, T]) searchVerticesContext(ctx context.Context, query stri
 	}
 	// Phase 1 — overlap the short graph RLock with the search commit barrier
 	// while capturing the view. Expensive ranking still runs without c.mu.
-	index, prefixExtract, prefixIndex := c.lockSearchView()
+	index, prefixKeys, prefixIndex := c.lockSearchView()
 
 	if index == nil {
 		return nil, search.Stats{}, nil
@@ -321,7 +321,7 @@ func (c *GraphCache[S, T]) searchVerticesContext(ctx context.Context, query stri
 			// Delete/Flush; consistent with the point-read race boundary.
 			return false
 		}
-		return keyPrefix == "" || keyHasPrefix(prefixExtract, id, keyPrefix)
+		return keyPrefix == "" || keyHasPrefix(prefixKeys, id, keyPrefix)
 	}
 	var out []search.Result[S]
 	var stats search.Stats
@@ -337,13 +337,13 @@ func (c *GraphCache[S, T]) searchVerticesContext(ctx context.Context, query stri
 		// Restrict matching posting IDs before score/top-k selection. This
 		// does not enumerate the complete visible corpus or derive new DF/N.
 		ctx = search.WithCandidateFilter(ctx, func(id S) bool {
-			return view.Vertex(c.queryProjection(id)) && (keyPrefix == "" || keyHasPrefix(prefixExtract, id, keyPrefix))
+			return view.Vertex(c.queryProjection(id)) && (keyPrefix == "" || keyHasPrefix(prefixKeys, id, keyPrefix))
 		})
 		execute(nil)
 	} else if keyPrefix != "" && prefixIndex == nil && c.storagePrefixOrder && c.storage != nil {
 		// Intersect matching postings with the requested scope before scoring.
 		// A broad namespace can have many unindexed vertices and non-matches.
-		ctx = search.WithCandidateFilter(ctx, func(id S) bool { return keyHasPrefix(prefixExtract, id, keyPrefix) })
+		ctx = search.WithCandidateFilter(ctx, func(id S) bool { return keyHasPrefix(prefixKeys, id, keyPrefix) })
 		execute(nil)
 	} else if keyPrefix != "" && prefixIndex != nil {
 		// Establish radix -> inverted-index lock order and retain the radix read
@@ -352,8 +352,7 @@ func (c *GraphCache[S, T]) searchVerticesContext(ctx context.Context, query stri
 		prefixIndex.withPrefixWalk(keyPrefix, func(walk func(func(string) bool)) {
 			execute(func(yield func(S) bool) {
 				walk(func(projected string) bool {
-					id, ok := c.keyForProjection(projected)
-					return !ok || yield(id)
+					return yield(prefixKeys.decode(projected))
 				})
 			})
 		})
@@ -372,33 +371,14 @@ func (c *GraphCache[S, T]) searchVerticesContext(ctx context.Context, query stri
 	return out, stats, nil
 }
 
-// keyHasPrefix reports whether key's string projection starts with prefix,
-// using the same projection the prefix index uses when it is enabled
-// (prefixExtract, which the caller captures under c.mu before releasing it).
-// When the prefix index is disabled (prefixExtract == nil) it falls back to the
-// identity projection for the string-keyed instantiation (Lantern's only
-// production case); a non-string S without a prefix projection cannot be
-// scoped, so it never matches a non-empty prefix. prefixExtract is set once at
-// EnablePrefixIndex time and never reassigned, so it is safe to read without
-// holding c.mu.
-func keyHasPrefix[S comparable](prefixExtract func(S) string, key S, prefix string) bool {
-	if prefixExtract != nil {
-		return strings.HasPrefix(prefixExtract(key), prefix)
+// A configured prefix index uses the original bytes of any string-like key.
+// Plain strings also support Search filtering when the radix is disabled.
+func keyHasPrefix[S comparable](keys *stringKeys[S], key S, prefix string) bool {
+	if keys != nil {
+		return strings.HasPrefix(keys.encode(key), prefix)
 	}
 	if s, ok := any(key).(string); ok {
 		return strings.HasPrefix(s, prefix)
 	}
 	return false
-}
-
-// keyForProjection reverses the radix projection without applying liveness.
-// Search evaluates liveness once at queryNow in accept; keeping projection and
-// liveness separate avoids resampling the clock while candidates stream.
-func (c *GraphCache[S, T]) keyForProjection(projected string) (S, bool) {
-	var zero S
-	if _, isString := any(zero).(string); isString {
-		key, ok := any(projected).(S)
-		return key, ok
-	}
-	return c.dict.findByProjection(c.prefixExtract, projected)
 }

@@ -329,7 +329,7 @@ func TestGraphDeleteEffectWALPrefixExactVictimsStayBounded(t *testing.T) {
 	older := hlc.Timestamp{WallNs: 10}
 	newer := hlc.Timestamp{WallNs: 20}
 	vertex := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
-	vertex.EnablePrefixIndex(func(key string) string { return key })
+	graphcache.EnablePrefixIndex(vertex)
 	for _, key := range []string{"p/1", "p/2", "p/3", "p/4"} {
 		ts := older
 		if key == "p/1" {
@@ -352,7 +352,7 @@ func TestGraphDeleteEffectWALPrefixExactVictimsStayBounded(t *testing.T) {
 	}
 
 	edge := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
-	edge.EnablePrefixIndex(func(key string) string { return key })
+	graphcache.EnablePrefixIndex(edge)
 	for _, head := range []string{"p/1", "p/2", "p/3", "p/4"} {
 		ts := older
 		if head == "p/1" {

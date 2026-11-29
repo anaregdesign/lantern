@@ -43,7 +43,7 @@ func TestStoredPrefixesReplaceBothRadixIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	c.EnableStorageKeyPrefixIndex(func(s string) string { return s })
+	EnableStorageKeyPrefixIndex(c)
 	c.EnableSearchIndex(textExtract, compareStringID)
 	if err := errors.Join(c.RestoreStorage(t.Context(), rows, view), view.Close()); err != nil {
 		t.Fatal(err)
@@ -109,7 +109,7 @@ func TestStoredPrefixDeleteCapsLiveCandidatesBeforeCausalFiltering(t *testing.T)
 		t.Fatal(err)
 	}
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	c.EnableStorageKeyPrefixIndex(func(key string) string { return key })
+	EnableStorageKeyPrefixIndex(c)
 	view, err := db.Read()
 	if err != nil {
 		t.Fatal(err)

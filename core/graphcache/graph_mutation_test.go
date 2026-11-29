@@ -222,7 +222,7 @@ func TestGraphMutationProjectionConvergesAndDoesNotRevive(t *testing.T) {
 
 func TestGraphMutationPreparationReentryAndBounds(t *testing.T) {
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	c.EnablePrefixIndex(func(key string) string { c.GetVertex("observe"); return key })
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(func(_ string, value string) search.Document { c.GetVertex("observe"); return search.Text(value) }, strings.Compare)
 	vertices := []VertexItem[string, string]{{Key: "a", Value: "searchable"}, {Key: "b", Value: "target"}}
 	edges := []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1, ContribID: ContribID{1}}}

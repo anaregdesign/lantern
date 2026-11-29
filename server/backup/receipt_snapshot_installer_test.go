@@ -26,7 +26,7 @@ func newReceiptSnapshotInstallerFixture(
 	policy := receiptSnapshotPolicyFromHeader(t, frames[0].GetHeader())
 	dir := t.TempDir()
 	configureGraph := func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
-		graph.EnablePrefixIndex(func(key string) string { return key })
+		graphcache.EnablePrefixIndex(graph)
 		return nil
 	}
 	config := dataruntime.ReceiptDatabaseConfig{

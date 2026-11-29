@@ -17,7 +17,7 @@ import (
 func TestDataQueryContextCompilesTypedReadBeforeExecution(t *testing.T) {
 	access := dataAccessFixture(t, []security.PermissionRule{dataAccessRule("read", security.VertexRead, "users:public:")})
 	c := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-	c.EnablePrefixIndex(func(key string) string { return key })
+	graphcache.EnablePrefixIndex(c)
 	for _, key := range []string{"data:users:public:1", "data:users:public:2", "data:users:private:1", "data:other:1", "sys:internal"} {
 		if err := c.PutVertex(key, &pb.Vertex{Key: key}); err != nil {
 			t.Fatal(err)
@@ -44,7 +44,7 @@ func TestDataQueryContextHeadOwnershipSeparatesReadsAndModifications(t *testing.
 	}
 	access := dataAccessFixtureWithMode(t, rules, authz.EdgeReadWrite)
 	c := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-	c.EnablePrefixIndex(func(key string) string { return key })
+	graphcache.EnablePrefixIndex(c)
 	pairs := [][2]string{{"users:1", "targets:public:1"}, {"targets:public:1", "users:1"}, {"users:1", "users:2"}, {"users:1", "targets:writable:private:1"}, {"targets:public:1", "outside:1"}, {"users:1", "targets:writable:hidden:1"}, {"users:1", "targets:public:protected:1"}}
 	for _, pair := range pairs {
 		c.AddEdge("data:"+pair[0], "data:"+pair[1], 1)
@@ -100,7 +100,7 @@ func TestPrefixEdgeModificationUsesEveryGlobalMode(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			access := dataAccessFixtureWithMode(t, rules, mode)
 			c := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-			c.EnablePrefixIndex(func(key string) string { return key })
+			graphcache.EnablePrefixIndex(c)
 			for _, tail := range []string{"r:1", "w:1", "b:1", "hidden:1"} {
 				for _, head := range []string{"r:2", "w:2", "b:2", "hidden:2"} {
 					c.AddEdge("data:"+tail, "data:"+head, 1)

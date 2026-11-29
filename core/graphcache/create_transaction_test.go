@@ -17,7 +17,7 @@ func TestEdgeCreateTransaction(t *testing.T) {
 	ts := hlc.Timestamp{WallNs: now.UnixNano(), Logical: 1, NodeID: hlc.NodeID{1}}
 	fixture := func() *GraphCache[string, string] {
 		c := NewGraphCacheWithStaging[string, string](time.Hour)
-		c.EnablePrefixIndex(identityExtract)
+		EnablePrefixIndex(c)
 		c.applicationClock = func() time.Time { return now }
 		for _, key := range []string{"a", "b", "c", "d"} {
 			c.PutVertexWithExpiration(key, "value-"+key, now.Add(time.Hour))
@@ -121,9 +121,9 @@ func TestEdgeCreateTransaction(t *testing.T) {
 			t.Fatal("stale batch partially created an earlier Edge")
 		}
 	})
-	t.Run("projection executes outside exclusive locks", func(t *testing.T) {
+	t.Run("creation with prefix indexing", func(t *testing.T) {
 		c := NewGraphCacheWithStaging[string, string](time.Hour)
-		c.EnablePrefixIndex(func(key string) string { _, _ = c.GetVertex(key); return key })
+		EnablePrefixIndex(c)
 		for _, key := range []string{"a", "b"} {
 			c.PutVertex(key, key)
 		}
@@ -204,7 +204,7 @@ func TestEdgeCreateTransactionSerializesDeleteAndConcurrentCreate(t *testing.T) 
 
 func BenchmarkEdgeCreateTransaction(b *testing.B) {
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.PutVertex("a", "a")
 	c.PutVertex("b", "b")
 	item := []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1}}
