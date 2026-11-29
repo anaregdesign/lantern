@@ -1,0 +1,157 @@
+package graphcache
+
+import (
+	"encoding/binary"
+	"fmt"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+)
+
+func coldEdgePutRows(t testing.TB, key graphstore.EdgeKey[string], adds int, deadline time.Time) (*graphstore.Rows[string, string], *graphstore.ReadView) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+		if err := putTestResetEdge(rows, batch, gen, key, graphstore.Edge{HLC: stamp(1), LastOrdinal: 5}, graphstore.Source{HLC: stamp(1), Weight: 11}); err != nil {
+			return err
+		}
+		if adds > 0 {
+			if err := rows.ReplaceSource(batch, gen, key, graphstore.SourceID{Ordinal: 5}, nil, &graphstore.Source{Weight: 7}); err != nil {
+				return err
+			}
+		}
+		for i := range adds {
+			var id graphstore.SourceID
+			binary.BigEndian.PutUint32(id.ContribID[20:], uint32(i+1))
+			source := graphstore.Source{HLC: stamp(2), Weight: 1}
+			if i == 0 {
+				source = graphstore.Source{HLC: stamp(3), Weight: 3, Expiration: deadline}
+			}
+			if err := rows.ReplaceSource(batch, gen, key, id, nil, &source); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(batch, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cut, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cut.Close() })
+	return rows, cut
+}
+
+func TestColdEdgePutMatchesResidentReset(t *testing.T) {
+	ctx := t.Context()
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	now := time.Now().UTC()
+	deadline := now.Add(time.Hour)
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	rows, cut := coldEdgePutRows(t, key, 1024, deadline)
+	restore := func(t *testing.T) *GraphCache[string, string] {
+		t.Helper()
+		c := NewGraphCacheWithStaging[string, string](time.Hour)
+		c.applicationClock = func() time.Time { return now }
+		if err := c.RestoreStorage(ctx, rows, cut); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name        string
+		reset       int64
+		complete    bool
+		protected   bool
+		wantSources int
+	}{
+		{"after every Source", 4, true, false, 1},
+		{"protected endpoints", 4, true, true, 1},
+		{"equal to latest Add", 3, false, false, 1},
+		{"newer Add survives", 2, false, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resident, stored := restore(t), restore(t)
+			ordinary, cold := resident.edges.bucket(key.Tail, key.Head), stored.edges.bucket(key.Tail, key.Head)
+			if !ordinary.editLocked(now) {
+				t.Fatal("resident oracle failed to load")
+			}
+			if tc.complete {
+				cold.reader = summaryOnlyReader{cold.reader, t}
+			}
+			item := EdgeItem[string]{Tail: key.Tail, Head: key.Head, Weight: -2, Expiration: deadline,
+				NoEndpointCreation: tc.protected, DerivedAggregate: true}
+			apply := func(c *GraphCache[string, string]) []PutOutcome {
+				return c.PutEdgesWithExpirationHLCOutcomes([]EdgeItem[string]{item}, stamp(tc.reset))
+			}
+			if want, got := apply(resident), apply(stored); !slices.Equal(got, want) || !slices.Equal(got, []PutOutcome{PutOutcomeAppliedAndLive}) {
+				t.Fatalf("stored outcomes %v, resident %v", got, want)
+			}
+			wantHeader, want := storageEdge(ordinary)
+			header, got := storageEdge(cold)
+			if header != wantHeader || header.LastOrdinal != 5 || len(got) != tc.wantSources || !reflect.DeepEqual(got, want) || cold.sum != ordinary.sum {
+				t.Fatalf("stored postimage = %+v %v, sum %v; resident = %+v %v, sum %v", header, got, cold.sum, wantHeader, want, ordinary.sum)
+			}
+			if tc.complete && (cold.cold || cold.changes != nil || cap(cold.values) > 1) {
+				t.Fatalf("complete reset retained the preimage: cold=%t changes=%d capacity=%d", cold.cold, len(cold.changes), cap(cold.values))
+			}
+			for _, endpoint := range []string{key.Tail, key.Head} {
+				if present := stored.vertices.HasAt(endpoint, now); present == tc.protected {
+					t.Fatalf("endpoint %s present=%t, protected=%t", endpoint, present, tc.protected)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkColdEdgePut stages the Graph rows of the same reset against an
+// unchanged committed cut. Each iteration starts with a cold descriptor.
+func BenchmarkColdEdgePut(b *testing.B) {
+	for _, adds := range []int{0, 2, 64, 1024} {
+		b.Run(fmt.Sprintf("explicitAdds=%d", adds), func(b *testing.B) {
+			ctx := b.Context()
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			now := time.Now().UTC()
+			rows, cut := coldEdgePutRows(b, key, adds, now.Add(time.Hour))
+			c := NewGraphCacheWithStaging[string, string](time.Hour)
+			c.applicationClock = func() time.Time { return now }
+			if err := c.RestoreStorage(ctx, rows, cut); err != nil {
+				b.Fatal(err)
+			}
+			tail, head, _ := c.edges.lookupIDs(key.Tail, key.Head)
+			before := c.edges.tf[tail][head]
+			header := graphstore.Edge{HLC: before.lastHLC, LastOrdinal: before.lastOrdinal}
+			item := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 9}}
+			keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](key)}}
+			stamp := hlc.Timestamp{WallNs: 4}
+			b.ReportAllocs()
+			for b.Loop() {
+				c.edges.tf[tail][head] = c.storage.projectStoredBucket(key, header, before.stored)
+				outcomes := c.PutEdgesWithExpirationHLCOutcomes(item, stamp)
+				if outcomes[0] != PutOutcomeAppliedAndLive {
+					b.Fatal(outcomes)
+				}
+				var batch tarp.WriteBatch
+				if err := c.StoreRows(ctx, rows, cut.Snapshot, &batch, cut.Generation, keys); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

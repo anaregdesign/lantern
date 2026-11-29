@@ -2,17 +2,19 @@ package graphcache
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
-	"github.com/anaregdesign/tarp"
+	"github.com/anaregdesign/lantern/core/hlc"
 )
 
 // A cold read folds sources on disk. Only edits and decomposition requests
 // need an owned slice of payloads.
 type weightReader interface {
 	summaryAt(time.Time) (graph.EdgeSummary, error)
+	resetFollowsSources(graphstore.Edge, hlc.Timestamp) (bool, error)
 	values() ([]weightValue, error)
 }
 
@@ -61,18 +63,24 @@ func (s *storageResidency[S, T]) bindWeightLoader(key graphstore.EdgeKey[S], w *
 	}
 }
 
-func (r *storedEdgeReader[S, T]) read(visit func(uint64, *tarp.Snapshot, graphstore.Edge) error) error {
-	err := r.store.db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
-		header, found, err := r.store.rows.GetEdge(snap, gen, r.key)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return graphstore.ErrInvalidRow
-		}
-		return visit(gen, snap, header)
-	})
+func (r *storedEdgeReader[S, T]) read(visit func(*graphstore.ReadView, graphstore.Edge) error) (err error) {
+	view, err := r.store.db.Read()
 	if err != nil {
+		return r.store.fence(err)
+	}
+	defer func() {
+		if closeErr := view.Close(); closeErr != nil {
+			err = r.store.fence(errors.Join(err, closeErr))
+		}
+	}()
+	header, found, err := r.store.rows.GetEdge(view.Snapshot, view.Generation, r.key)
+	if err != nil {
+		return r.store.fence(err)
+	}
+	if !found {
+		return r.store.fence(graphstore.ErrInvalidRow)
+	}
+	if err := visit(view, header); err != nil {
 		return r.store.fence(err)
 	}
 	return nil
@@ -80,19 +88,35 @@ func (r *storedEdgeReader[S, T]) read(visit func(uint64, *tarp.Snapshot, graphst
 
 func (r *storedEdgeReader[S, T]) summaryAt(now time.Time) (graph.EdgeSummary, error) {
 	var summary graph.EdgeSummary
-	err := r.read(func(gen uint64, snap *tarp.Snapshot, header graphstore.Edge) error {
+	err := r.read(func(view *graphstore.ReadView, header graphstore.Edge) error {
 		var err error
 		edge := graphstore.EdgeEntry[S]{Key: r.key, Edge: header}
-		summary, err = r.store.rows.LiveSourceSummary(context.Background(), snap, gen, edge, now, r.store.sourceOrderVerified.Load())
+		summary, err = r.store.rows.LiveSourceSummary(context.Background(), view.Snapshot, view.Generation, edge, now, r.store.sourceOrderVerified.Load())
 		return err
 	})
 	return summary, err
 }
 
+func (r *storedEdgeReader[S, T]) resetFollowsSources(expected graphstore.Edge, stamp hlc.Timestamp) (bool, error) {
+	if !r.store.sourceOrderVerified.Load() {
+		return false, nil
+	}
+	var follows bool
+	err := r.read(func(view *graphstore.ReadView, header graphstore.Edge) error {
+		if header != expected {
+			return graphstore.ErrInvalidRow
+		}
+		var err error
+		follows, err = r.store.rows.SourceFollowsBucket(context.Background(), view, r.key, graphstore.SourceID{}, stamp)
+		return err
+	})
+	return follows, err
+}
+
 func (r *storedEdgeReader[S, T]) values() ([]weightValue, error) {
 	var values []weightValue
-	err := r.read(func(gen uint64, snap *tarp.Snapshot, header graphstore.Edge) error {
-		for row, err := range r.store.rows.Sources(context.Background(), snap, gen, r.key) {
+	err := r.read(func(view *graphstore.ReadView, header graphstore.Edge) error {
+		for row, err := range r.store.rows.Sources(context.Background(), view.Snapshot, view.Generation, r.key) {
 			if err != nil {
 				return err
 			}
@@ -120,6 +144,26 @@ func (w *weight) beginEdit(values []weightValue, now time.Time) {
 	w.needsSort = true
 	w.cold = false
 	w.flushLockedAt(now)
+}
+
+func (w *weight) editForResetLocked(ts hlc.Timestamp, now time.Time) bool {
+	// Small buckets are cheap to own. Keep their point-write journal and
+	// avoid paying for an additional order-index probe.
+	if !w.cold || w.stored.Count <= weightCompactMin {
+		return w.editLocked(now)
+	}
+	header := graphstore.Edge{HLC: w.lastHLC, LastOrdinal: w.lastOrdinal}
+	follows, err := w.reader.resetFollowsSources(header, ts)
+	if err != nil {
+		return false
+	}
+	if !follows {
+		return w.editLocked(now)
+	}
+	// No old Source survives. The caller installs a complete resident postimage,
+	// which storeEdgeLocked can reconcile against disk on every WAL attempt.
+	w.cold = false
+	return true
 }
 
 func (w *weight) editLocked(now time.Time) bool {
