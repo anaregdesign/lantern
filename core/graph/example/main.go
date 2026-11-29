@@ -107,7 +107,10 @@ func main() {
 	*/
 
 	log.Println("Shortest Path Tree from vertex 'a'")
-	spt := g.ShortestPathTree("a", func(weight float32) float32 { return 1 / weight })
+	spt, err := g.ShortestPathTree("a", func(weight float32) float32 { return 1 / weight })
+	if err != nil {
+		log.Fatal(err)
+	}
 	if jsonText, err := json.MarshalIndent(spt, "", "\t"); err == nil {
 		log.Println(string(jsonText))
 	}

@@ -326,7 +326,10 @@ func TestGraph_ShortestPathTree(t *testing.T) {
 	g.PutEdge("b", "c", 1)
 	g.PutEdge("a", "c", 10)
 
-	spt := g.ShortestPathTree("a", func(w float32) float32 { return w })
+	spt, err := g.ShortestPathTree("a", func(w float32) float32 { return w })
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if _, ok := spt.Edges["a"]["b"]; !ok {
 		t.Errorf("SPT should contain a->b edge, got %v", spt.Edges)
@@ -351,7 +354,10 @@ func TestGraph_ShortestPathTree_IndirectCheaper(t *testing.T) {
 	g.PutEdge("c", "d", 1)
 	g.PutEdge("d", "b", 1)
 
-	spt := g.ShortestPathTree("a", func(w float32) float32 { return w })
+	spt, err := g.ShortestPathTree("a", func(w float32) float32 { return w })
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(spt.Vertices) != 4 {
 		t.Errorf("SPT vertices = %d, want 4 (vertices=%v)", len(spt.Vertices), spt.Vertices)
@@ -378,7 +384,7 @@ func TestGraph_ShortestPathTree_IndirectCheaper(t *testing.T) {
 	}
 }
 
-func TestGraph_ShortestPathTreeContext_RejectsInvalidCosts(t *testing.T) {
+func TestGraph_ShortestPathTree_RejectsInvalidCosts(t *testing.T) {
 	base := func() *Graph[string, int] {
 		g := NewGraph[string, int]()
 		g.PutEdge("a", "b", 1)
@@ -396,7 +402,7 @@ func TestGraph_ShortestPathTreeContext_RejectsInvalidCosts(t *testing.T) {
 		{"distance overflow", func(float32) float32 { return math.MaxFloat32 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := base().ShortestPathTreeContext(context.Background(), "a", tc.cost)
+			_, err := base().ShortestPathTree("a", tc.cost)
 			if !errors.Is(err, ErrInvalidShortestPathCost) {
 				t.Fatalf("errors.Is(err, ErrInvalidShortestPathCost) = false; err = %v", err)
 			}
@@ -405,6 +411,18 @@ func TestGraph_ShortestPathTreeContext_RejectsInvalidCosts(t *testing.T) {
 				t.Fatalf("errors.As(err, *InvalidShortestPathCostError) = false; err = %v", err)
 			}
 		})
+	}
+}
+
+func TestGraph_ShortestPathTree_MissingSeed(t *testing.T) {
+	g := NewGraph[string, int]()
+	g.PutEdge("a", "b", 1)
+	tree, err := g.ShortestPathTree("missing", func(w float32) float32 { return w })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found := tree.Vertices["missing"]; !found || len(tree.Vertices) != 1 || len(tree.Edges) != 0 {
+		t.Fatalf("shortest path for a missing seed = %+v", tree)
 	}
 }
 
