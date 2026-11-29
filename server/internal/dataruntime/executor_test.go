@@ -3359,18 +3359,20 @@ func TestLanternService_Illuminate_LocalCommunity(t *testing.T) {
 	})
 
 	t.Run("reduction keeps unreachable members as isolated vertices", func(t *testing.T) {
-		// Fake community {s, m, island}: island is a member but has no edge
-		// from s's reachable component. The SPT view must keep island as an
-		// isolated vertex, and tree edges must not exceed |reachable|-1.
+		// The tree omits the return edge and preserves both the finite and
+		// permanent expirations on its surviving outgoing edges.
 		fb := newFakeBackend()
 		g := coregraph.NewGraph[string, *pb.Vertex]()
-		for _, k := range []string{"s", "m", "island"} {
+		for _, k := range []string{"s", "m", "permanent", "island"} {
 			g.Vertices[k] = &pb.Vertex{Key: k, Value: &pb.Vertex_Nil{Nil: true}}
 		}
-		g.Edges["s"] = map[string]float32{"m": 1}
+		g.Edges["s"] = map[string]float32{"m": 1, "permanent": 2}
+		g.Edges["m"] = map[string]float32{"s": 3}
+		expiration := time.Unix(7, 13)
 		fb.communityGraph = g
 		fb.communityExpirations = map[string]map[string]time.Time{
-			"s": {"m": time.Now().Add(time.Hour)},
+			"s": {"m": expiration},
+			"m": {"s": expiration.Add(time.Hour)},
 		}
 		svc := NewExecutor(fb)
 		resp, err := svc.Illuminate(ctx, &pb.IlluminateRequest{
@@ -3389,8 +3391,21 @@ func TestLanternService_Illuminate_LocalCommunity(t *testing.T) {
 		if !keys["island"] {
 			t.Fatalf("unreachable member dropped by the reduction: %v", keys)
 		}
-		if len(resp.Graph.Edges) > 1 {
-			t.Fatalf("tree has %d edges, want <= |reachable|-1 = 1", len(resp.Graph.Edges))
+		if len(resp.Graph.Edges) != 2 {
+			t.Fatalf("tree edges = %v, want exactly the two reachable outgoing edges", resp.Graph.Edges)
+		}
+		expirations := make(map[string]*timestamppb.Timestamp)
+		for _, edge := range resp.Graph.Edges {
+			if edge.GetTail() != "s" {
+				t.Fatalf("unexpected tree edge %v", edge)
+			}
+			expirations[edge.GetHead()] = edge.GetExpiration()
+		}
+		if actual := expirations["m"]; actual == nil || !actual.AsTime().Equal(expiration) {
+			t.Fatalf("finite tree expiration = %v, want %v", actual, expiration)
+		}
+		if actual, present := expirations["permanent"]; actual != nil || !present {
+			t.Fatalf("permanent tree edge expiration = %v, present=%t", actual, present)
 		}
 	})
 
