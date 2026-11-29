@@ -282,8 +282,13 @@ func TestPublicReceiptEdgeAddSurvivesDeleteAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	primary, _ := install(t, runtime)
+	// Append to a committed bucket and verify the original sum after Delete
+	// and restart. Replaying the receipt must not reconstruct the edge.
+	if _, err := primary.PutEdge(t.Context(), &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "restart", Head: "edge", Weight: 4}}); err != nil {
+		t.Fatal(err)
+	}
 	request := publicReceiptEdgeAddRequest(t, runtime, 0x44, &pb.Edge{
-		Tail: "restart", Head: "edge", Weight: 7,
+		Tail: "restart", Head: "edge", Weight: 3,
 		Expiration: timestamppb.New(time.Now().Add(time.Hour)),
 	})
 	response, err := primary.AddEdges(context.Background(), proto.Clone(request).(*pb.AddEdgesRequest))

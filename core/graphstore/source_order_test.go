@@ -92,6 +92,9 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		return view
 	}
 	legacy := read()
+	if _, err := rows.SourceFollowsBucket(ctx, legacy, key, removed.ID, removed.Source.HLC); !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("unverified append ordering: %v", err)
+	}
 	if _, err := rows.SummarizeEdgeSources(ctx, legacy.Snapshot, legacy.Generation, key, edge, now, nil); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("unverified source order: %v", err)
 	}

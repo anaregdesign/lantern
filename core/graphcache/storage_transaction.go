@@ -28,6 +28,11 @@ func (tx *EdgeAddTransaction[S, T]) StoreRows(ctx context.Context, rows *graphst
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
+	if tx.stage.storedAppend != nil {
+		if err := tx.stage.stageSourceAppend(rows, snapshot, batch, generation); err != nil {
+			return err
+		}
+	}
 	return tx.stage.cache.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
 }
 

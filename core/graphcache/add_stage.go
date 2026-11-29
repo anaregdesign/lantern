@@ -9,13 +9,14 @@ import (
 )
 
 type stagedEdgeAdd[S comparable, T any] struct {
-	cache     *GraphCache[S, T]
-	vertex    *stagedVertexMutation[S, T]
-	plans     []*stagedEdgeAddPlan[S]
-	results   EdgeAddOutcomes
-	edgeCount int
-	dfBefore  map[vertexID]stagedValue[int]
-	applied   bool
+	cache        *GraphCache[S, T]
+	vertex       *stagedVertexMutation[S, T]
+	plans        []*stagedEdgeAddPlan[S]
+	results      EdgeAddOutcomes
+	edgeCount    int
+	dfBefore     map[vertexID]stagedValue[int]
+	applied      bool
+	storedAppend *storedEdgeAppend[S]
 }
 
 type stagedEdgeAddPlan[S comparable] struct {
