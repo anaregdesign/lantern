@@ -18,7 +18,7 @@ import (
 // publishes one fully staged RECEIPT candidate. The installer transfers
 // ownership of the capture to the target.
 type ReceiptSnapshotInstallTarget interface {
-	InstallReceiptBaseline(context.Context, dataruntime.ReceiptWholeStateCapture) error
+	InstallOwnedReceiptBaseline(context.Context, dataruntime.ReceiptWholeStateCapture) error
 }
 
 // ReceiptSnapshotInstaller collects and validates a complete RECEIPT cut
@@ -125,7 +125,7 @@ func (i *ReceiptSnapshotInstaller) Install(
 		EdgeTombstones:             footer.GetEdgeTombstoneCount(),
 		EdgeContributionTombstones: footer.GetEdgeContributionTombstoneCount(),
 	}
-	if err := i.target.InstallReceiptBaseline(ctx, capture); err != nil {
+	if err := i.target.InstallOwnedReceiptBaseline(ctx, capture); err != nil {
 		return result, fmt.Errorf("backup: install RECEIPT baseline: %w", err)
 	}
 	committed = true

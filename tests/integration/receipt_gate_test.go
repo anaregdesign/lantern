@@ -6527,7 +6527,7 @@ type heldNativeReceiptInstallTarget struct {
 	installs  atomic.Int32
 }
 
-func (t *heldNativeReceiptInstallTarget) InstallReceiptBaseline(ctx context.Context, capture service.ReceiptWholeStateCapture) error {
+func (t *heldNativeReceiptInstallTarget) InstallOwnedReceiptBaseline(ctx context.Context, capture service.ReceiptWholeStateCapture) error {
 	t.installs.Add(1)
 	select {
 	case t.validated <- capture:
@@ -6539,7 +6539,7 @@ func (t *heldNativeReceiptInstallTarget) InstallReceiptBaseline(ctx context.Cont
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	err := t.primary.InstallReceiptBaseline(ctx, capture)
+	err := t.primary.InstallOwnedReceiptBaseline(ctx, capture)
 	t.finished <- err
 	return err
 }

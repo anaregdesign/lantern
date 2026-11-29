@@ -13,12 +13,12 @@ import (
 )
 
 // StageReceiptBaselineCapture verifies the same canonical archive boundaries
-// without assembling or decoding a combined archive. Graph frames are decoded
-// individually so neither the staged graph nor the publication digest borrows
-// mutable frame contents from the caller.
+// without assembling or decoding a combined archive. It takes ownership of
+// private frames from a sealed native Snapshot and detaches borrowed frames.
 func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	ctx context.Context,
 	capture dataruntime.ReceiptWholeStateCapture,
+	ownership dataruntime.ReceiptBaselineGraphOwnership,
 	expected mutationreceipt.Config,
 	defaultTTL time.Duration,
 	configureGraph func(*graphcache.GraphCache[string, *pb.Vertex]) error,
@@ -30,7 +30,7 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	if _, err := writeRetiredCatalogArchive(ctx, io.Discard, capture.Policy, retired); err != nil {
 		return nil, nil, err
 	}
-	frames, err := detachReceiptBaselineGraph(ctx, archive)
+	frames, err := prepareReceiptBaselineGraph(ctx, archive, ownership)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -46,8 +46,11 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	return receiptBaselineCandidate(archive, stage, retired), frames, nil
 }
 
-func detachReceiptBaselineGraph(ctx context.Context, archive wholeStateArchive) ([]*pb.SnapshotResponse, error) {
-	frames := make([]*pb.SnapshotResponse, 0, len(archive.Graph))
+func prepareReceiptBaselineGraph(ctx context.Context, archive wholeStateArchive, ownership dataruntime.ReceiptBaselineGraphOwnership) ([]*pb.SnapshotResponse, error) {
+	frames := archive.Graph
+	if ownership == dataruntime.BorrowedGraphFrames {
+		frames = make([]*pb.SnapshotResponse, 0, len(archive.Graph))
+	}
 	size := wholeStateArchiveHeaderSize
 	if err := visitWholeStateArchiveRecords(archive, func(kind byte, payload []byte) error {
 		if err := ctx.Err(); err != nil {
@@ -58,7 +61,7 @@ func detachReceiptBaselineGraph(ctx context.Context, archive wholeStateArchive) 
 		if err != nil {
 			return err
 		}
-		if kind == wholeStateGraphRecord {
+		if kind == wholeStateGraphRecord && ownership == dataruntime.BorrowedGraphFrames {
 			frame := new(pb.SnapshotResponse)
 			if err := proto.Unmarshal(payload, frame); err != nil || frame.GetEntry() == nil {
 				return wholeStateArchiveError("invalid graph frame")

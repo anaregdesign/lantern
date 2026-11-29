@@ -141,8 +141,8 @@ func TestReceiptSnapshotInstallerPublishesContributionRemoval(t *testing.T) {
 
 type consumingReceiptInstallTarget struct{ ReceiptSnapshotInstallTarget }
 
-func (t consumingReceiptInstallTarget) InstallReceiptBaseline(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
-	err := t.ReceiptSnapshotInstallTarget.InstallReceiptBaseline(ctx, capture)
+func (t consumingReceiptInstallTarget) InstallOwnedReceiptBaseline(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
+	err := t.ReceiptSnapshotInstallTarget.InstallOwnedReceiptBaseline(ctx, capture)
 	clear(capture.Graph)
 	return err
 }
@@ -234,7 +234,7 @@ func TestReceiptSnapshotInstallerPreservesTargetRetiredEvidence(t *testing.T) {
 		capture.Receipts.ClockHighWaterMillis,
 		0x77,
 	)
-	if err := installer.target.InstallReceiptBaseline(t.Context(), capture); err != nil {
+	if err := installer.target.InstallOwnedReceiptBaseline(t.Context(), capture); err != nil {
 		t.Fatal(err)
 	}
 	beforeLength, _, beforeEvicted := runtime.MutationLogStats()
