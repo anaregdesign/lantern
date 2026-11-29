@@ -101,7 +101,7 @@ func testGraphSnapshotSpoolConfig(t *testing.T) GraphSnapshotSpoolConfig {
 
 func testGraphOnlySnapshotInstaller(t *testing.T, apply MutationApplier, snap SnapshotApplier) SnapshotInstaller {
 	t.Helper()
-	return newGraphOnlySnapshotInstaller(apply, snap, testGraphSnapshotSpoolConfig(t))
+	return NewGraphOnlySnapshotInstaller(apply, snap, testGraphSnapshotSpoolConfig(t))
 }
 
 func (i *scriptedSnapshotInstaller) RequiredFormat() pb.SnapshotFormat {
@@ -313,6 +313,10 @@ func (p *installerTestPeer) requests() ([]*pb.SubscribeRequest, []*pb.SnapshotRe
 	}
 	return subscribes, snapshots
 }
+
+type snapshotRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f snapshotRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func startInstallerTestPeer(t *testing.T, peer graphv1connect.LanternReplicationServiceHandler) *httptest.Server {
 	t.Helper()

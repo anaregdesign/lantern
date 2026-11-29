@@ -157,6 +157,10 @@ const (
 func snapshotTransportLimitsFor(
 	installer SnapshotInstaller,
 ) (SnapshotTransportLimits, bool, error) {
+	if format := requiredSnapshotFormat(installer); !snapshotInstallerCompatible(installer, format) {
+		return SnapshotTransportLimits{}, false, connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("no compatible Snapshot installer for local format %s", format))
+	}
 	configured, ok := installer.(snapshotTransportLimiter)
 	if !ok {
 		return SnapshotTransportLimits{}, false, nil
@@ -281,7 +285,12 @@ type graphOnlySnapshotInstaller struct {
 	newScratch         func(context.Context, GraphSnapshotSpoolConfig) (*snapshotScratch, error)
 }
 
-func newGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, configs ...GraphSnapshotSpoolConfig) SnapshotInstaller {
+// NewGraphOnlySnapshotInstaller returns one disk-staged receiver strategy shared
+// by a runtime's Pump and anti-entropy workers. The explicit configuration owns
+// a dedicated private directory and finite total disk/frame budgets. Missing or
+// invalid configuration rejects recovery before consuming any source frame;
+// there is no implicit memory, temporary-directory or receipt-WAL fallback.
+func NewGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, configs ...GraphSnapshotSpoolConfig) SnapshotInstaller {
 	installer := &graphOnlySnapshotInstaller{apply: apply, snap: snap, newScratch: newSnapshotScratch}
 	if len(configs) == 1 {
 		installer.spool = configs[0]
@@ -293,15 +302,6 @@ func newGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, 
 		installer.marks = marks
 	}
 	return installer
-}
-
-// NewGraphOnlySnapshotInstaller returns one disk-staged receiver strategy shared
-// by a runtime's Pump and anti-entropy workers. The explicit configuration owns
-// a dedicated private directory and finite total disk/frame budgets. Missing or
-// invalid configuration rejects recovery before consuming any source frame;
-// there is no implicit memory, temporary-directory or receipt-WAL fallback.
-func NewGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, configs ...GraphSnapshotSpoolConfig) SnapshotInstaller {
-	return newGraphOnlySnapshotInstaller(apply, snap, configs...)
 }
 
 func (*graphOnlySnapshotInstaller) RequiredFormat() pb.SnapshotFormat {
@@ -368,11 +368,15 @@ func graphOnlySnapshotFormat(format pb.SnapshotFormat) bool {
 		format == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
 }
 
-func snapshotInstallerCompatible(installer SnapshotInstaller, format pb.SnapshotFormat) bool {
+func requiredSnapshotFormat(installer SnapshotInstaller) pb.SnapshotFormat {
 	if installer == nil {
-		return false
+		return pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
 	}
-	switch installer.RequiredFormat() {
+	return installer.RequiredFormat()
+}
+
+func snapshotInstallerCompatible(installer SnapshotInstaller, format pb.SnapshotFormat) bool {
+	switch requiredSnapshotFormat(installer) {
 	case pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1:
 		if !graphOnlySnapshotFormat(format) {
 			return false
@@ -388,8 +392,7 @@ func snapshotInstallerCompatible(installer SnapshotInstaller, format pb.Snapshot
 }
 
 func snapshotAcceptsReceiptEnvelopes(installer SnapshotInstaller) bool {
-	return installer != nil &&
-		installer.RequiredFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
+	return requiredSnapshotFormat(installer) == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
 }
 
 type prefetchedSnapshotStream struct {
@@ -1081,15 +1084,6 @@ type Config struct {
 	// Metrics receives per-peer lifecycle events. nopMetrics{} is
 	// used when nil.
 	Metrics Metrics
-
-	// SnapshotInstaller overrides the graph-only disk staging installer. nil uses
-	// SnapshotSpool and the apply/snap pair passed to NewPump. A durable receipt installer requires RECEIPT without
-	// changing the Pump transport or retry driver.
-	SnapshotInstaller SnapshotInstaller
-
-	// SnapshotSpool is required for graph-only recovery when no custom installer
-	// is provided. An empty configuration disables Snapshot recovery only.
-	SnapshotSpool GraphSnapshotSpoolConfig
 }
 
 // Pump is the long-running peer-replication driver. Construct with
@@ -1113,10 +1107,9 @@ func (p *Pump) SearchConfigFingerprint() string {
 }
 
 // NewPump constructs the pump. apply MUST be the local LanternService instance
-// so replayed mutations are not re-broadcast. When Config.SnapshotInstaller is
-// nil, snap MUST be the same underlying graph cache the read RPCs serve so the
-// default graph-only install converges with subsequent Subscribe deltas.
-func NewPump(cfg Config, apply MutationApplier, snap SnapshotApplier) *Pump {
+// so replayed mutations are not re-broadcast. The installer selects the
+// format and owns the matching Snapshot validation and publication path.
+func NewPump(cfg Config, apply MutationApplier, installer SnapshotInstaller) *Pump {
 	if cfg.BackoffMin <= 0 {
 		cfg.BackoffMin = 250 * time.Millisecond
 	}
@@ -1133,10 +1126,6 @@ func NewPump(cfg Config, apply MutationApplier, snap SnapshotApplier) *Pump {
 		cfg.HTTPClient = cfg.PeerTransport.client
 	} else if cfg.HTTPClient == nil {
 		cfg.HTTPClient = defaultH2CClient()
-	}
-	installer := cfg.SnapshotInstaller
-	if installer == nil {
-		installer = newGraphOnlySnapshotInstaller(apply, snap, cfg.SnapshotSpool)
 	}
 	return &Pump{
 		cfg: cfg, apply: apply, installer: installer, tracker: newPeerTracker(),
@@ -1291,7 +1280,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	if !snapshotInstallerCompatible(p.installer, status.Msg.GetRequiredSnapshotFormat()) {
 		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf(
 			"peer Snapshot format %s is incompatible with installer requiring %s",
-			status.Msg.GetRequiredSnapshotFormat(), p.installer.RequiredFormat(),
+			status.Msg.GetRequiredSnapshotFormat(), requiredSnapshotFormat(p.installer),
 		))
 	}
 	if p.cfg.SearchConfigFingerprint != "" {
@@ -1484,7 +1473,7 @@ func (p *Pump) selfEchoResume(status *pb.PeerStatusResponse, cursor map[string]u
 	if next == 1 {
 		return selfEchoResumePlan{}, nil
 	}
-	if p.installer.RequiredFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
+	if requiredSnapshotFormat(p.installer) != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
 		return selfEchoResumePlan{}, nil
 	}
 	if local, ok := p.apply.(selfEchoSkipProvider); ok && local.CanSkipSelfEcho(p.cfg.NodeID) {
@@ -1547,7 +1536,7 @@ func (p *Pump) subscribeWithTail(ctx context.Context, cli graphv1connect.Lantern
 			}
 			p.cfg.Metrics.OnPumpDropSelfEcho(addr)
 			if tailToken == "" && !skipSelf && hasLocalSeq &&
-				p.installer.RequiredFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
+				requiredSnapshotFormat(p.installer) == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
 				if safe, ok := p.apply.(selfEchoSkipProvider); ok && safe.CanSkipSelfEcho(p.cfg.NodeID) {
 					return errSelfEchoUpgrade
 				}
@@ -1582,41 +1571,19 @@ func (p *Pump) snapshotWithTail(ctx context.Context, addr string) (*pb.SnapshotH
 }
 
 func (p *Pump) snapshotCapture(ctx context.Context, addr string, reserveTail bool) (*pb.SnapshotHeader, string, error) {
-	baseURL, err := peerURL(addr, p.cfg.PeerTransport)
-	if err != nil {
-		return nil, "", err
-	}
-	ctx, client := snapshotRequestContext(ctx, p.cfg.HTTPClient, p.cfg.PeerTransport != nil && p.cfg.PeerTransport.approvedOrigin != nil)
-	cli, err := newSnapshotClient(client, baseURL, p.installer)
-	if err != nil {
-		return nil, "", err
-	}
-	request := connect.NewRequest(&pb.SnapshotRequest{
-		RequiredFormat:  p.installer.RequiredFormat(),
-		NamespaceFormat: p.cfg.NamespaceFormat,
-	})
-	if reserveTail {
-		request.Header().Set(snapshotTailHeader, "reserve")
-	}
-	stream, err := cli.Snapshot(ctx, request)
-	if err != nil {
-		return nil, "", err
-	}
-	defer func() { _ = stream.Close() }()
-	start := time.Now()
-	tail := &snapshotTailStream{stream: stream, require: reserveTail}
-	result, err := installSnapshot(ctx, p.installer, &namespaceSnapshotStream{stream: tail, format: p.cfg.NamespaceFormat})
-	if err != nil {
-		return nil, "", err
-	}
-	if result.searchIndexErr != nil {
-		p.cfg.Logger.Warn("replication pump: snapshot rebuilt graph but search index remains incomplete",
-			slog.String("peer", addr), slog.Any("err", result.searchIndexErr))
-	}
-	p.cfg.Metrics.OnPumpSnapshotReplayed(
-		addr, result.Graph.Vertices, result.Graph.Edges, time.Since(start),
-	)
-	return result.Header, tail.token, nil
+	var header *pb.SnapshotHeader
+	var token string
+	err := receivePeerSnapshot(ctx, addr, p.cfg.HTTPClient, p.cfg.PeerTransport, p.cfg.NamespaceFormat, p.installer, reserveTail,
+		func(_ context.Context, snapshot installedPeerSnapshot) error {
+			if snapshot.searchIndexErr != nil {
+				p.cfg.Logger.Warn("replication pump: snapshot rebuilt graph but search index remains incomplete",
+					slog.String("peer", addr), slog.Any("err", snapshot.searchIndexErr))
+			}
+			p.cfg.Metrics.OnPumpSnapshotReplayed(addr, snapshot.Graph.Vertices, snapshot.Graph.Edges, time.Since(snapshot.started))
+			header, token = snapshot.Header, snapshot.tail
+			return nil
+		})
+	return header, token, err
 }
 
 type snapshotResumeCursor struct {

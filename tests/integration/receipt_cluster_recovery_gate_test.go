@@ -573,9 +573,8 @@ func startClusterRecoveryReceiptPump(
 		NodeID: target.config.NodeID, NamespaceFormat: target.config.NamespaceFormat,
 		Peers: []string{native.servers[0].URL}, PeerTransport: transport,
 		BackoffMin: 10 * time.Millisecond, BackoffMax: 50 * time.Millisecond,
-		SnapshotInstaller:       newDurableReceiptSnapshotInstaller(t, target.config, target.server),
 		SearchConfigFingerprint: target.server.svc.SearchConfigFingerprint(), Metrics: metrics,
-	}, target.server.svc, target.runtime.GraphCache())
+	}, target.server.svc, newDurableReceiptSnapshotInstaller(t, target.config, target.server))
 	go func() { done <- pump.Run(runCtx) }()
 	var once sync.Once
 	return func() {

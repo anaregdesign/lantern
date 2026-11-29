@@ -218,6 +218,9 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		} else {
 			graphcache.EnablePrefixIndex(graph)
 		}
+		receiptConfig := provider.ReceiptConfig{Mode: provider.ReceiptModeGraphOnly}
+		var graphSpool provider.GraphSnapshotSpoolConfig
+		snapshotCache := startup.Cache
 		var data *service.ServingRuntime
 		if id == 1 {
 			config := durableReceiptWireConfig(filepath.Join(dir, "data-receipts.wal"), hlc.NodeID{byte(id)})
@@ -237,8 +240,11 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 					return nil
 				}
 			}
+			receiptConfig = freshSnapshotReceiptConfig(config)
+			snapshotCache.DataDir, snapshotCache.TTL = t.TempDir(), config.DefaultTTL
 			data, err = service.OpenReceiptDatabase(t.Context(), config, true)
 		} else {
+			graphSpool = graphSnapshotSpoolConfig(t)
 			data, err = service.OpenGraphDatabase(t.Context(), filepath.Join(dir, fmt.Sprintf("graph-%d", id)), hlc.NodeID{byte(id)}, graph, mutationlog.Options{Capacity: 64}, "namespaced-v1")
 		}
 		if err != nil {
@@ -321,10 +327,6 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		receiptConfig := provider.ReceiptConfig{Mode: provider.ReceiptModeGraphOnly}
-		if id == 1 {
-			receiptConfig.Mode = provider.ReceiptModeFresh
-		}
 		backupConfig := startup.Backup
 		backupConfig.Dir, backupConfig.InstanceID = t.TempDir(), "managed-backup-fixture"
 		backupConfig.NamespaceFormat = data.DataNamespaceFormat()
@@ -385,7 +387,11 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			t.Fatal("actual scheduling peer transport", err)
 		}
 		scheduleResolver := provider.NewWorkloadPeerResolver(workload)
-		replicationMarker, err := provider.NewManagedReplicationRuntime(t.Context(), operationalRuntime, startup.Peer, startup.AntiEntropy, scheduleResolver, startup.Replication, scheduleTransport, svc, data.GraphCache(), nil, nil, logger, nil, certified, searchMarker)
+		installer, err := provider.NewSnapshotInstallerSelection(receiptConfig, graphSpool, startup.PeerPlane, snapshotCache, startup.Search, data, svc, logger, certified)
+		if err != nil {
+			t.Fatal("Snapshot installer selection", err)
+		}
+		replicationMarker, err := provider.NewManagedReplicationRuntime(t.Context(), operationalRuntime, startup.Peer, startup.AntiEntropy, scheduleResolver, startup.Replication, scheduleTransport, svc, data.GraphCache(), nil, nil, logger, installer, certified, searchMarker)
 		if err != nil {
 			t.Fatal("actual replication scheduling recovery", err)
 		}

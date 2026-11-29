@@ -325,14 +325,20 @@ func newAuthorityWireFixtureSeeded(t *testing.T, configure func(*oidcFixtureBoot
 		}, strings.Compare)
 		return nil
 	}
+	receiptConfig := provider.ReceiptConfig{Mode: provider.ReceiptModeGraphOnly}
+	var graphSpool provider.GraphSnapshotSpoolConfig
+	snapshotCache := startup.Cache
 	var data *service.ServingRuntime
 	if durableReceipts {
 		durable := durableReceiptWireConfig(filepath.Join(dir, "receipts.wal"), hlc.NodeID{8})
 		durable.NamespaceFormat = "namespaced-v1"
 		f.seedTTL = durable.DefaultTTL
 		durable.ConfigureGraph = configureGraph
+		receiptConfig = freshSnapshotReceiptConfig(durable)
+		snapshotCache.DataDir, snapshotCache.TTL = t.TempDir(), durable.DefaultTTL
 		data, err = service.OpenReceiptDatabase(t.Context(), durable, true)
 	} else {
+		graphSpool = graphSnapshotSpoolConfig(t)
 		f.seedTTL = time.Minute
 		graph := graphcache.NewGraphCache[string, *pb.Vertex](f.seedTTL)
 		if err := configureGraph(graph); err != nil {
@@ -379,10 +385,6 @@ func newAuthorityWireFixtureSeeded(t *testing.T, configure func(*oidcFixtureBoot
 	certified, err := provider.NewRuntimeCertified(data, dataService, peer, limits)
 	if err != nil {
 		t.Fatal(err)
-	}
-	receiptConfig := provider.ReceiptConfig{Mode: provider.ReceiptModeGraphOnly}
-	if durableReceipts {
-		receiptConfig.Mode = provider.ReceiptModeFresh
 	}
 	// Destination and restore selection are isolated external fixture inputs.
 	// The production values retain the same captured startup provenance.
@@ -441,7 +443,11 @@ func newAuthorityWireFixtureSeeded(t *testing.T, configure func(*oidcFixtureBoot
 	if err != nil {
 		t.Fatal("actual Search engine recovery", err)
 	}
-	replicationMarker, err := provider.NewManagedReplicationRuntime(t.Context(), operationalRuntime, startup.Peer, startup.AntiEntropy, nil, startup.Replication, nil, dataService, data.GraphCache(), nil, nil, servingLogger, nil, certified, searchMarker)
+	installer, err := provider.NewSnapshotInstallerSelection(receiptConfig, graphSpool, startup.PeerPlane, snapshotCache, startup.Search, data, dataService, servingLogger, certified)
+	if err != nil {
+		t.Fatal("Snapshot installer selection", err)
+	}
+	replicationMarker, err := provider.NewManagedReplicationRuntime(t.Context(), operationalRuntime, startup.Peer, startup.AntiEntropy, nil, startup.Replication, nil, dataService, data.GraphCache(), nil, nil, servingLogger, installer, certified, searchMarker)
 	if err != nil {
 		t.Fatal("actual replication scheduling recovery", err)
 	}

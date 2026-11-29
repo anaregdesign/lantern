@@ -58,15 +58,14 @@ func NewAntiEntropyDriver(
 	ac AntiEntropyConfig,
 	peerTransport *replication.PeerTransport,
 	svc *dataruntime.Executor,
-	cache *graphcache.GraphCache[string, *v1.Vertex],
 	pump *replication.Pump,
 	m replication.AntiEntropyMetrics,
 	logger *slog.Logger,
 	installer *SnapshotInstallerSelection,
 ) *replication.AntiEntropy {
-	cfg := newAntiEntropyReplicationConfig(pc, resolver, rc, ac, peerTransport, svc, m, logger, installer)
+	cfg := newAntiEntropyReplicationConfig(pc, resolver, rc, ac, peerTransport, svc, m, logger)
 	cfg.Pump = pump
-	return replication.NewAntiEntropy(cfg, svc, svc, cache)
+	return replication.NewAntiEntropy(cfg, svc, svc, installer.selected())
 }
 
 // NewSearchCertifiedAntiEntropyDriver shares the exact certified Pump and
@@ -88,11 +87,11 @@ func NewSearchCertifiedAntiEntropyDriver(
 	search managedSearchCertified,
 	pumpCertified searchPumpCertified,
 ) (*replication.AntiEntropy, error) {
-	if !pumpCertified.validFor(certified, manager, svc, cache, search, pump) {
+	if installer != pumpCertified.installer || !pumpCertified.validFor(certified, manager, svc, cache, search, pump) {
 		return nil, errManagedOperational
 	}
 	rc.NodeID = certified.runtime.NodeID()
-	driver := NewAntiEntropyDriver(pc, resolver, rc, ac, peerTransport, svc, cache, pump, m, logger, installer)
+	driver := NewAntiEntropyDriver(pc, resolver, rc, ac, peerTransport, svc, pump, m, logger, installer)
 	if !pumpCertified.validFor(certified, manager, svc, cache, search, pump) ||
 		!driver.UsesPump(pump) || driver.SearchConfigFingerprint() != pumpCertified.fingerprint {
 		return nil, errManagedOperational
@@ -109,7 +108,6 @@ func newAntiEntropyReplicationConfig(
 	svc *dataruntime.Executor,
 	m replication.AntiEntropyMetrics,
 	logger *slog.Logger,
-	installer *SnapshotInstallerSelection,
 ) replication.AntiEntropyConfig {
 	var source replication.PeerSource
 	if resolver != nil {
@@ -127,6 +125,5 @@ func newAntiEntropyReplicationConfig(
 		PeerTransport:           peerTransport,
 		SearchConfigFingerprint: svc.SearchConfigFingerprint(),
 		NamespaceFormat:         svc.DataNamespaceFormat(),
-		SnapshotInstaller:       installer.selected(),
 	}
 }

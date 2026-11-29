@@ -904,10 +904,10 @@ func startDurableReceiptPumpWithApplier(
 	pump := replication.NewPump(replication.Config{
 		NodeID: config.NodeID, Peers: []string{source.url},
 		BackoffMin: 10 * time.Millisecond, BackoffMax: 50 * time.Millisecond,
-		HTTPClient: h2cClient(), SnapshotInstaller: newDurableReceiptSnapshotInstaller(t, config, target),
+		HTTPClient:              h2cClient(),
 		SearchConfigFingerprint: target.svc.SearchConfigFingerprint(), Metrics: metrics,
 		PeerTransport: source.transport,
-	}, applier, targetRuntime.GraphCache())
+	}, applier, newDurableReceiptSnapshotInstaller(t, config, target))
 	go func() { done <- pump.Run(runCtx) }()
 
 	var once sync.Once
@@ -955,9 +955,8 @@ func startReceiptProtocolAntiEntropy(
 		NodeID: target.config.NodeID, Peers: []string{peer.url},
 		Interval: 20 * time.Millisecond, SubscribeTimeout: 2 * time.Second,
 		PeerTransport:           peer.transport,
-		SnapshotInstaller:       newDurableReceiptSnapshotInstaller(t, target.config, target.server),
 		SearchConfigFingerprint: target.server.svc.SearchConfigFingerprint(),
-	}, target.server.svc, target.server.svc, target.runtime.GraphCache())
+	}, target.server.svc, target.server.svc, newDurableReceiptSnapshotInstaller(t, target.config, target.server))
 	go func() { done <- antiEntropy.Run(runCtx) }()
 
 	var once sync.Once
@@ -1914,17 +1913,17 @@ func TestDurableReceiptWALRuntime_RealConnectWireGapRecovery(t *testing.T) {
 				pump := replication.NewPump(replication.Config{
 					NodeID: targetConfig.NodeID, Peers: []string{source.url},
 					BackoffMin: 10 * time.Millisecond, BackoffMax: 50 * time.Millisecond,
-					HTTPClient: h2cClient(), SnapshotInstaller: installer,
+					HTTPClient:              h2cClient(),
 					SearchConfigFingerprint: target.svc.SearchConfigFingerprint(),
-				}, target.svc, targetRuntime.GraphCache())
+				}, target.svc, installer)
 				go func() { done <- pump.Run(runCtx) }()
 			case "anti-entropy":
 				antiEntropy := replication.NewAntiEntropy(replication.AntiEntropyConfig{
 					NodeID: targetConfig.NodeID, Peers: []string{source.url},
 					Interval: 20 * time.Millisecond, SubscribeTimeout: 2 * time.Second,
-					HTTPClient: h2cClient(), SnapshotInstaller: installer,
+					HTTPClient:              h2cClient(),
 					SearchConfigFingerprint: target.svc.SearchConfigFingerprint(),
-				}, target.svc, target.svc, targetRuntime.GraphCache())
+				}, target.svc, target.svc, installer)
 				go func() { done <- antiEntropy.Run(runCtx) }()
 			default:
 				t.Fatalf("unknown recovery path %q", recovery)
@@ -6775,9 +6774,9 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 	done := make(chan error, 1)
 	pump := replication.NewPump(replication.Config{
 		NodeID: configs[1].NodeID, NamespaceFormat: "namespaced-v1", Peers: []string{fixture.servers[0].URL},
-		PeerTransport: transport, SnapshotInstaller: installer,
-		BackoffMin: time.Millisecond, BackoffMax: time.Millisecond,
-	}, fixture.primary[1], durable[1].GraphCache())
+		PeerTransport: transport,
+		BackoffMin:    time.Millisecond, BackoffMax: time.Millisecond,
+	}, fixture.primary[1], installer)
 	go func() { done <- pump.Run(runCtx) }()
 	joined := false
 	defer func() {

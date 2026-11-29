@@ -142,14 +142,6 @@ type AntiEntropyConfig struct {
 
 	// Metrics receives per-tick events. nopAntiEntropyMetrics{} when nil.
 	Metrics AntiEntropyMetrics
-
-	// SnapshotInstaller overrides the graph-only disk staging installer. nil uses
-	// SnapshotSpool and the apply/snap pair passed to NewAntiEntropy.
-	SnapshotInstaller SnapshotInstaller
-
-	// SnapshotSpool explicitly configures graph-only recovery when no custom
-	// installer is provided. No temporary path is inferred.
-	SnapshotSpool GraphSnapshotSpoolConfig
 }
 
 // AntiEntropy is the periodic convergence driver. Construct with
@@ -184,9 +176,9 @@ func (a *AntiEntropy) UsesPump(pump *Pump) bool {
 
 // NewAntiEntropy constructs the driver. local MUST be the same LanternService
 // that backs ApplyMutation so the watermark observed at compare-time matches
-// the state that newly-applied mutations will update. apply is also the
-// mutation target; snap is used only by the default graph-only installer.
-func NewAntiEntropy(cfg AntiEntropyConfig, local LocalStateProvider, apply MutationApplier, snap SnapshotApplier) *AntiEntropy {
+// the state that newly-applied mutations will update. The installer must use
+// the same local state and format as the Pump.
+func NewAntiEntropy(cfg AntiEntropyConfig, local LocalStateProvider, apply MutationApplier, installer SnapshotInstaller) *AntiEntropy {
 	if cfg.Interval < 0 {
 		cfg.Interval = 30 * time.Second
 	}
@@ -203,10 +195,6 @@ func NewAntiEntropy(cfg AntiEntropyConfig, local LocalStateProvider, apply Mutat
 		cfg.HTTPClient = cfg.PeerTransport.client
 	} else if cfg.HTTPClient == nil {
 		cfg.HTTPClient = defaultH2CClient()
-	}
-	installer := cfg.SnapshotInstaller
-	if installer == nil {
-		installer = newGraphOnlySnapshotInstaller(apply, snap, cfg.SnapshotSpool)
 	}
 	return &AntiEntropy{
 		cfg: cfg, local: local, apply: apply, installer: installer,
@@ -310,7 +298,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 	if !snapshotInstallerCompatible(a.installer, msg.GetRequiredSnapshotFormat()) {
 		log.Error("anti-entropy: peer Snapshot format is incompatible with installer",
 			slog.String("peer_format", msg.GetRequiredSnapshotFormat().String()),
-			slog.String("required_format", a.installer.RequiredFormat().String()))
+			slog.String("required_format", requiredSnapshotFormat(a.installer).String()))
 		a.cfg.Metrics.OnAntiEntropyError(addr, "snapshot_format_mismatch")
 		return
 	}
@@ -571,45 +559,21 @@ func (a *AntiEntropy) snapshotAfterGap(ctx context.Context, addr string, reason 
 // Triggered by FailedPrecondition on Subscribe. After this returns, the next
 // anti-entropy tick will re-probe PeerStatus and resume normal catch-up.
 func (a *AntiEntropy) snapshotFrom(ctx context.Context, addr string) error {
-	baseURL, err := peerURL(addr, a.cfg.PeerTransport)
-	if err != nil {
-		return err
-	}
-	ctx, client := snapshotRequestContext(ctx, a.cfg.HTTPClient, a.cfg.PeerTransport != nil && a.cfg.PeerTransport.approvedOrigin != nil)
-	cli, err := newSnapshotClient(client, baseURL, a.installer)
-	if err != nil {
-		return err
-	}
-	request := connect.NewRequest(&pb.SnapshotRequest{
-		RequiredFormat:  a.installer.RequiredFormat(),
-		NamespaceFormat: a.cfg.NamespaceFormat,
-	})
-	reserveTail := a.cfg.PeerTransport != nil
-	if reserveTail {
-		request.Header().Set(snapshotTailHeader, "reserve")
-	}
-	stream, err := cli.Snapshot(ctx, request)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = stream.Close() }()
-	tail := &snapshotTailStream{stream: stream, require: reserveTail}
-	result, err := installSnapshot(ctx, a.installer, &namespaceSnapshotStream{stream: tail, format: a.cfg.NamespaceFormat})
-	if err != nil {
-		return err
-	}
-	if result.searchIndexErr != nil {
-		a.cfg.Logger.Warn("anti-entropy: snapshot rebuilt graph but search index remains incomplete",
-			slog.Any("err", result.searchIndexErr))
-	}
-	resume := resumeAfterSnapshot(result.Header)
-	a.resumeMu.Lock()
-	a.resumeLocal[addr] = resume.local
-	a.resumeMu.Unlock()
-	if tail.token != "" {
-		return a.catchUpSnapshotTail(ctx, addr, baseURL, resume, tail.token)
-	}
-	return nil
+	return receivePeerSnapshot(ctx, addr, a.cfg.HTTPClient, a.cfg.PeerTransport, a.cfg.NamespaceFormat, a.installer, a.cfg.PeerTransport != nil,
+		func(ctx context.Context, snapshot installedPeerSnapshot) error {
+			if snapshot.searchIndexErr != nil {
+				a.cfg.Logger.Warn("anti-entropy: snapshot rebuilt graph but search index remains incomplete",
+					slog.Any("err", snapshot.searchIndexErr))
+			}
+			resume := resumeAfterSnapshot(snapshot.Header)
+			a.resumeMu.Lock()
+			a.resumeLocal[addr] = resume.local
+			a.resumeMu.Unlock()
+			if snapshot.tail != "" {
+				return a.catchUpSnapshotTail(ctx, addr, snapshot.baseURL, resume, snapshot.tail)
+			}
+			return nil
+		})
 }
 
 func (a *AntiEntropy) snapshotResumeLocal(addr string) uint64 {

@@ -69,7 +69,7 @@ func TestPumpReceiptIncompatibilityDoesNotSnapshot(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	pump := NewPump(Config{HTTPClient: defaultH2CClient()}, nil, nil)
+	pump := NewPump(Config{HTTPClient: defaultH2CClient()}, nil, NewGraphOnlySnapshotInstaller(nil, nil))
 	if err := pump.session(ctx, srv.URL); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("incompatible receipt stream = %v, want InvalidArgument", err)
 	}
@@ -93,7 +93,7 @@ func TestPumpRejectsReceiptSnapshotRequirementBeforeSubscribe(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	pump := NewPump(Config{HTTPClient: defaultH2CClient()}, nil, nil)
+	pump := NewPump(Config{HTTPClient: defaultH2CClient()}, nil, NewGraphOnlySnapshotInstaller(nil, nil))
 	if err := pump.session(ctx, srv.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("receipt Snapshot requirement = %v, want FailedPrecondition", err)
 	}
@@ -121,10 +121,9 @@ func TestPumpUsesInjectedSnapshotInstaller(t *testing.T) {
 		required: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
 	}
 	config := Config{
-		HTTPClient:        defaultH2CClient(),
-		SnapshotInstaller: installer,
+		HTTPClient: defaultH2CClient(),
 	}
-	pump := NewPump(config, nil, nil)
+	pump := NewPump(config, nil, installer)
 	config.SearchConfigFingerprint = "later-desired-search"
 	var absent *Pump
 	if absent.SearchConfigFingerprint() != "" || pump.SearchConfigFingerprint() != "" {
@@ -179,9 +178,8 @@ func TestPumpSnapshotResumeUsesCommittedOriginVector(t *testing.T) {
 	}}
 	installer := &scriptedSnapshotInstaller{required: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 	pump := NewPump(Config{
-		HTTPClient:        defaultH2CClient(),
-		SnapshotInstaller: installer,
-	}, state, nil)
+		HTTPClient: defaultH2CClient(),
+	}, state, installer)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -205,7 +203,7 @@ func TestPumpReconnectUsesCommittedOriginVector(t *testing.T) {
 	peer := &installerTestPeer{requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 	server := startInstallerTestPeer(t, peer)
 	state := &cursorTestState{cursor: map[string]uint64{"origin-a": 5, "origin-b": 9}}
-	pump := NewPump(Config{HTTPClient: defaultH2CClient()}, state, nil)
+	pump := NewPump(Config{HTTPClient: defaultH2CClient()}, state, NewGraphOnlySnapshotInstaller(state, nil))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -278,8 +276,8 @@ func TestPumpFiltersProvenGraphOnlySelfEchoAtSource(t *testing.T) {
 			}
 			installer := &scriptedSnapshotInstaller{required: format}
 			pump := NewPump(Config{
-				NodeID: own, HTTPClient: defaultH2CClient(), SnapshotInstaller: installer,
-			}, state, nil)
+				NodeID: own, HTTPClient: defaultH2CClient(),
+			}, state, installer)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			err := pump.session(ctx, srv.URL)
@@ -413,10 +411,11 @@ func TestPumpColdSelfEchoUpgradesSourceFilterOnlyWhenSafe(t *testing.T) {
 				NodeID: own, HTTPClient: defaultH2CClient(), Metrics: metrics,
 				BackoffMin: 5 * time.Second,
 			}
+			installer := NewGraphOnlySnapshotInstaller(state, nil)
 			if tc.format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-				cfg.SnapshotInstaller = &scriptedSnapshotInstaller{required: tc.format}
+				installer = &scriptedSnapshotInstaller{required: tc.format}
 			}
-			pump := NewPump(cfg, state, nil)
+			pump := NewPump(cfg, state, installer)
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			done := make(chan struct{})
@@ -471,8 +470,8 @@ func TestPumpRepairsOwnFrameAfterStalePeerStatus(t *testing.T) {
 	}
 	installer := &scriptedSnapshotInstaller{required: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 	pump := NewPump(Config{
-		NodeID: own, HTTPClient: defaultH2CClient(), SnapshotInstaller: installer,
-	}, state, nil)
+		NodeID: own, HTTPClient: defaultH2CClient(),
+	}, state, installer)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := pump.session(ctx, srv.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
@@ -493,7 +492,7 @@ func TestPumpRejectsDuplicatePeerNodeID(t *testing.T) {
 	}
 	srv := startInstallerTestPeer(t, peer)
 	state := &cursorTestState{cursor: map[string]uint64{hex.EncodeToString(own[:]): 1}}
-	pump := NewPump(Config{NodeID: own, HTTPClient: defaultH2CClient()}, state, nil)
+	pump := NewPump(Config{NodeID: own, HTTPClient: defaultH2CClient()}, state, NewGraphOnlySnapshotInstaller(state, nil))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := pump.session(ctx, srv.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
@@ -529,7 +528,7 @@ func TestPumpTransientPeerGapReconnectsWithoutSnapshot(t *testing.T) {
 			server := startInstallerTestPeer(t, peer)
 			state := &cursorTestState{cursor: map[string]uint64{key: 6}}
 			metrics := &disconnectRecordingMetrics{}
-			pump := NewPump(Config{HTTPClient: defaultH2CClient(), Metrics: metrics}, state, nil)
+			pump := NewPump(Config{HTTPClient: defaultH2CClient(), Metrics: metrics}, state, NewGraphOnlySnapshotInstaller(state, nil))
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 
@@ -575,7 +574,7 @@ func TestPumpLocalPublicationFaultStillInstallsSnapshot(t *testing.T) {
 	server := startInstallerTestPeer(t, peer)
 	installer := &scriptedSnapshotInstaller{required: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 	apply := &publicationFaultOnceApplier{}
-	pump := NewPump(Config{HTTPClient: defaultH2CClient(), SnapshotInstaller: installer}, apply, nil)
+	pump := NewPump(Config{HTTPClient: defaultH2CClient()}, apply, installer)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -614,7 +613,7 @@ func TestPumpDefersLocalSnapshotRepairUntilInstallerFinishes(t *testing.T) {
 	server := startInstallerTestPeer(t, peer)
 	installer := &scriptedSnapshotInstaller{required: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 	apply := &activeSnapshotApplier{active: true}
-	pump := NewPump(Config{HTTPClient: defaultH2CClient(), SnapshotInstaller: installer}, apply, nil)
+	pump := NewPump(Config{HTTPClient: defaultH2CClient()}, apply, installer)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -692,7 +691,7 @@ func TestPumpReconnectBackoffResetsAfterAppliedFrame(t *testing.T) {
 		HTTPClient: defaultH2CClient(), BackoffMin: 5 * time.Millisecond,
 		BackoffMax: 80 * time.Millisecond, Metrics: metrics,
 		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
-	}, acceptingMutationApplier{}, nil)
+	}, acceptingMutationApplier{}, NewGraphOnlySnapshotInstaller(acceptingMutationApplier{}, nil))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	done := make(chan struct{})
@@ -722,6 +721,42 @@ func TestPumpReconnectBackoffResetsAfterAppliedFrame(t *testing.T) {
 		if !strings.Contains(retries[i], want) {
 			t.Fatalf("reconnect attempt %d: %s, want %s", i+1, retries[i], want)
 		}
+	}
+}
+
+func TestReplicationWorkersRequireSelectedSnapshotInstaller(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		installer SnapshotInstaller
+	}{
+		{name: "missing"},
+		{name: "unsupported", installer: &scriptedSnapshotInstaller{
+			required: pb.SnapshotFormat(99), compatible: func(pb.SnapshotFormat) bool { return true },
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := &installerTestPeer{requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+				selfOrigin: hlc.NodeID{2}, originSeq: 1, gapFirstSubscribe: true}
+			server := startInstallerTestPeer(t, peer)
+			pump := NewPump(Config{}, nil, tc.installer)
+			anti := NewAntiEntropy(AntiEntropyConfig{Pump: pump}, fixedLocalState{}, nil, tc.installer)
+			if pump.installer != tc.installer || anti.installer != tc.installer {
+				t.Fatal("worker substituted a different installer")
+			}
+			if err := pump.session(t.Context(), server.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("Pump session = %v", err)
+			}
+			anti.tickPeer(t.Context(), server.URL)
+			if _, err := pump.snapshot(t.Context(), server.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("Pump Snapshot = %v", err)
+			}
+			if err := anti.snapshotFrom(t.Context(), server.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("AntiEntropy Snapshot = %v", err)
+			}
+			if subs, snaps := peer.requests(); len(subs) != 0 || len(snaps) != 0 || anti.snapshotResumeLocal(server.URL) != 0 {
+				t.Fatalf("unselected recovery advanced: Subscribe=%d Snapshot=%d resume=%d", len(subs), len(snaps), anti.snapshotResumeLocal(server.URL))
+			}
+		})
 	}
 }
 
@@ -781,9 +816,8 @@ func TestPumpInjectedSnapshotInstallerRejectsIncompatibleFormats(t *testing.T) {
 			}
 			server := startInstallerTestPeer(t, peer)
 			pump := NewPump(Config{
-				HTTPClient:        defaultH2CClient(),
-				SnapshotInstaller: installer,
-			}, nil, nil)
+				HTTPClient: defaultH2CClient(),
+			}, nil, installer)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 
@@ -818,10 +852,9 @@ func TestPumpLogsNonfatalSearchIndexCompletionFailure(t *testing.T) {
 	}
 	var logs bytes.Buffer
 	pump := NewPump(Config{
-		HTTPClient:        defaultH2CClient(),
-		SnapshotInstaller: installer,
-		Logger:            slog.New(slog.NewTextHandler(&logs, nil)),
-	}, nil, nil)
+		HTTPClient: defaultH2CClient(),
+		Logger:     slog.New(slog.NewTextHandler(&logs, nil)),
+	}, nil, installer)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -871,14 +904,14 @@ func TestSnapshotFormatMismatchKeepsSearchIndexReady(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			snap := &recoveryRecordingApplier{}
-			pump := NewPump(Config{HTTPClient: defaultH2CClient(), SnapshotSpool: testGraphSnapshotSpoolConfig(t)}, nil, snap)
+			pump := NewPump(Config{HTTPClient: defaultH2CClient()}, nil, testGraphOnlySnapshotInstaller(t, nil, snap))
 			if _, err := pump.snapshot(ctx, srv.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 				t.Fatalf("pump Snapshot mismatch = %v", err)
 			}
 			if snap.begins != 0 {
 				t.Fatalf("pump marked search index incomplete %d times", snap.begins)
 			}
-			anti := NewAntiEntropy(AntiEntropyConfig{HTTPClient: defaultH2CClient(), SnapshotSpool: testGraphSnapshotSpoolConfig(t)}, nil, nil, snap)
+			anti := NewAntiEntropy(AntiEntropyConfig{HTTPClient: defaultH2CClient()}, nil, nil, testGraphOnlySnapshotInstaller(t, nil, snap))
 			if err := anti.snapshotFrom(ctx, srv.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 				t.Fatalf("anti-entropy Snapshot mismatch = %v", err)
 			}
@@ -955,7 +988,7 @@ func marshalSnapshotTransportFrame(t *testing.T, frame *pb.SnapshotResponse) []b
 
 func TestSnapshotTransportLimitsFollowExplicitSpoolQuota(t *testing.T) {
 	if limits, bounded, err := snapshotTransportLimitsFor(
-		newGraphOnlySnapshotInstaller(nil, nil),
+		NewGraphOnlySnapshotInstaller(nil, nil),
 	); err == nil || bounded {
 		t.Fatalf("unconfigured graph-only transport silently selected limits: (%+v, %t, %v)", limits, bounded, err)
 	}
@@ -974,7 +1007,7 @@ func TestSnapshotTransportLimitsFollowExplicitSpoolQuota(t *testing.T) {
 			if err := config.Validate(); err != nil {
 				t.Fatalf("explicit bounded spool configuration rejected without reading payload: %v", err)
 			}
-			installer := newGraphOnlySnapshotInstaller(nil, nil, config)
+			installer := NewGraphOnlySnapshotInstaller(nil, nil, config)
 			limits, bounded, err := snapshotTransportLimitsFor(installer)
 			want := SnapshotTransportLimits{MaxFrameBytes: size.frame, MaxStreamBytes: size.disk}
 			if err != nil || !bounded || limits != want {
@@ -1022,9 +1055,9 @@ func TestGraphOnlySnapshotWithoutSpoolConfigurationRejectsBeforeReceive(t *testi
 			var events []string
 			apply := &snapshotLifecycleMutationApplier{events: &events}
 			graph := &snapshotLifecycleGraph{events: &events}
-			installer := newGraphOnlySnapshotInstaller(apply, graph)
+			installer := NewGraphOnlySnapshotInstaller(apply, graph)
 			if supplied {
-				installer = newGraphOnlySnapshotInstaller(apply, graph, GraphSnapshotSpoolConfig{})
+				installer = NewGraphOnlySnapshotInstaller(apply, graph, GraphSnapshotSpoolConfig{})
 			}
 			stream := &snapshotSliceStream{frames: graphInstallerLifecycleFrames()}
 			if _, err := installSnapshot(t.Context(), installer, stream); err == nil || stream.next != 0 || len(events) != 0 || len(apply.finishes) != 0 {
@@ -1104,15 +1137,13 @@ func TestSnapshotClientsEnforceTransportLimitsBeforeInstall(t *testing.T) {
 				switch driver {
 				case "pump":
 					pump := NewPump(Config{
-						HTTPClient:        defaultH2CClient(),
-						SnapshotInstaller: installer,
-					}, nil, nil)
+						HTTPClient: defaultH2CClient(),
+					}, nil, installer)
 					_, err = pump.snapshot(ctx, server.URL)
 				case "anti-entropy":
 					driver := NewAntiEntropy(AntiEntropyConfig{
-						HTTPClient:        defaultH2CClient(),
-						SnapshotInstaller: installer,
-					}, nil, nil, nil)
+						HTTPClient: defaultH2CClient(),
+					}, nil, nil, installer)
 					err = driver.snapshotFrom(ctx, server.URL)
 				}
 				if err == nil {
@@ -2438,7 +2469,7 @@ func TestPumpSnapshotTailMetadata(t *testing.T) {
 			}
 			server, transport := startTailMetadataPeer(t, peer)
 			installer := &scriptedSnapshotInstaller{required: format}
-			pump := NewPump(Config{PeerTransport: transport, SnapshotInstaller: installer}, nil, nil)
+			pump := NewPump(Config{PeerTransport: transport}, nil, installer)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			if err := pump.session(ctx, server.URL); err != nil {
@@ -2474,7 +2505,7 @@ func TestPumpSnapshotTailMissingBeforeInstall(t *testing.T) {
 	stamp := hlc.Timestamp{WallNs: 10, NodeID: hlc.NodeID{0x73}}
 	apply := &snapshotLifecycleMutationApplier{events: &events, cutoffs: maps.Clone(before), watermarkHLC: stamp}
 	graph := &snapshotLifecycleGraph{events: &events}
-	pump := NewPump(Config{PeerTransport: transport, SnapshotSpool: testGraphSnapshotSpoolConfig(t)}, apply, graph)
+	pump := NewPump(Config{PeerTransport: transport}, apply, testGraphOnlySnapshotInstaller(t, apply, graph))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := pump.session(ctx, server.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
@@ -2505,7 +2536,7 @@ func TestPumpSnapshotTailKeepsStreamAfterCommittedSelfEcho(t *testing.T) {
 		subscribeMutation: &pb.Mutation{Origin: append([]byte(nil), own[:]...), Seq: 1},
 	}
 	server := startInstallerTestPeer(t, peer)
-	pump := NewPump(Config{NodeID: own, HTTPClient: defaultH2CClient()}, state, nil)
+	pump := NewPump(Config{NodeID: own, HTTPClient: defaultH2CClient()}, state, NewGraphOnlySnapshotInstaller(state, nil))
 	cli := graphv1connect.NewLanternReplicationServiceClient(defaultH2CClient(), server.URL)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -2525,7 +2556,7 @@ func TestPumpSnapshotWrapperDoesNotReserveUnusedTail(t *testing.T) {
 	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
 	peer := &installerTestPeer{requiredFormat: format}
 	server, transport := startTailMetadataPeer(t, peer)
-	pump := NewPump(Config{PeerTransport: transport, SnapshotInstaller: &scriptedSnapshotInstaller{required: format}}, nil, nil)
+	pump := NewPump(Config{PeerTransport: transport}, nil, &scriptedSnapshotInstaller{required: format})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if _, err := pump.snapshot(ctx, server.URL); err != nil {
@@ -2548,8 +2579,7 @@ func TestPumpSnapshotFailureLogsOneLocalDiagnosticOutcome(t *testing.T) {
 	graph := &snapshotLifecycleGraph{events: &events}
 	var logs bytes.Buffer
 	pump := NewPump(Config{HTTPClient: defaultH2CClient(),
-		SnapshotInstaller: testGraphOnlySnapshotInstaller(t, apply, graph),
-		Logger:            slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}, apply, graph)
+		Logger: slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}, apply, testGraphOnlySnapshotInstaller(t, apply, graph))
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	err := pump.session(ctx, server.URL)

@@ -68,24 +68,19 @@ func loadPeerConfig(reader *envconfig.Reader) PeerConfig {
 // PeerConfig.Peers yields a Pump whose Run is a no-op (returns
 // immediately) so the same wire graph supports both single-instance
 // and multi-peer topologies.
-//
-// The cache is bound here (rather than via wire.Bind) so the
-// replication package has no transitive dependency on the GraphCache
-// generic specialisation — it sees only the SnapshotApplier surface.
 func NewReplicationPump(
 	pc PeerConfig,
 	resolver *PeerResolver,
 	rc ReplicationConfig,
 	peerTransport *replication.PeerTransport,
 	svc *dataruntime.Executor,
-	cache *graphcache.GraphCache[string, *v1.Vertex],
 	m replication.Metrics,
 	logger *slog.Logger,
 	installer *SnapshotInstallerSelection,
 	_ runtimeCertified,
 ) *replication.Pump {
-	cfg := newReplicationPumpConfig(pc, resolver, rc, peerTransport, svc, m, logger, installer)
-	return replication.NewPump(cfg, svc, cache)
+	cfg := newReplicationPumpConfig(pc, resolver, rc, peerTransport, svc, m, logger)
+	return replication.NewPump(cfg, svc, installer.selected())
 }
 
 // searchPumpCertified binds a constructed Pump to the sealed Search engine.
@@ -97,6 +92,7 @@ type searchPumpCertified struct {
 	certified   runtimeCertified
 	search      managedSearchCertified
 	pump        *replication.Pump
+	installer   *SnapshotInstallerSelection
 	fingerprint string
 }
 
@@ -136,14 +132,14 @@ func NewSearchCertifiedReplicationPump(
 	manager *ManagedOperationalRuntime,
 	search managedSearchCertified,
 ) (searchPumpCertified, error) {
-	if !validSearchPeerInstallation(certified, manager, svc, cache, search) {
+	if installer.selected() == nil || !validSearchPeerInstallation(certified, manager, svc, cache, search) {
 		return searchPumpCertified{}, errManagedOperational
 	}
 	rc.NodeID = certified.runtime.NodeID()
-	pump := NewReplicationPump(pc, resolver, rc, peerTransport, svc, cache, m, logger, installer, certified)
+	pump := NewReplicationPump(pc, resolver, rc, peerTransport, svc, m, logger, installer, certified)
 	result := searchPumpCertified{
 		manager: manager, primary: svc, cache: cache, certified: certified, search: search,
-		pump: pump, fingerprint: svc.SearchConfigFingerprint(),
+		pump: pump, installer: installer, fingerprint: svc.SearchConfigFingerprint(),
 	}
 	if !result.valid() {
 		return searchPumpCertified{}, errManagedOperational
@@ -168,7 +164,6 @@ func newReplicationPumpConfig(
 	svc *dataruntime.Executor,
 	m replication.Metrics,
 	logger *slog.Logger,
-	installer *SnapshotInstallerSelection,
 ) replication.Config {
 	cfg := replication.Config{
 		NodeID:                  rc.NodeID,
@@ -181,7 +176,6 @@ func newReplicationPumpConfig(
 		PeerTransport:           peerTransport,
 		SearchConfigFingerprint: svc.SearchConfigFingerprint(),
 		NamespaceFormat:         svc.DataNamespaceFormat(),
-		SnapshotInstaller:       installer.selected(),
 	}
 	if resolver != nil {
 		cfg.Source = resolver.Source

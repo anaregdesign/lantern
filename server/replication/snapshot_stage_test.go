@@ -54,7 +54,7 @@ func TestGraphSnapshotStagingExplicitBudgetsPrecedeLiveAdmission(t *testing.T) {
 			var events []string
 			apply := &snapshotLifecycleMutationApplier{events: &events}
 			graph := &snapshotLifecycleGraph{events: &events}
-			installer := newGraphOnlySnapshotInstaller(apply, graph, config).(*graphOnlySnapshotInstaller)
+			installer := NewGraphOnlySnapshotInstaller(apply, graph, config).(*graphOnlySnapshotInstaller)
 			var owner *snapshotScratch
 			installer.newScratch = func(ctx context.Context, config GraphSnapshotSpoolConfig) (*snapshotScratch, error) {
 				var err error
@@ -485,7 +485,7 @@ func TestGraphSnapshotStagingScratchFailuresNeverVerifyAndReleaseOwnership(t *te
 			var events []string
 			apply := &snapshotLifecycleMutationApplier{events: &events}
 			graph := &snapshotLifecycleGraph{events: &events}
-			installer := newGraphOnlySnapshotInstaller(apply, graph, config).(*graphOnlySnapshotInstaller)
+			installer := NewGraphOnlySnapshotInstaller(apply, graph, config).(*graphOnlySnapshotInstaller)
 			var owner *snapshotScratch
 			attempts, writes := 0, 0
 			injected := false
@@ -621,7 +621,7 @@ func TestGraphSnapshotStagingCancellationDuringDiskPassesReleasesOwnership(t *te
 			var events []string
 			apply := &snapshotLifecycleMutationApplier{events: &events}
 			graph := &snapshotLifecycleGraph{events: &events}
-			installer := newGraphOnlySnapshotInstaller(apply, graph, config).(*graphOnlySnapshotInstaller)
+			installer := NewGraphOnlySnapshotInstaller(apply, graph, config).(*graphOnlySnapshotInstaller)
 			frames := graphInstallerLifecycleFrames()
 			if phase == "identity sort output" {
 				frames = snapshotStageTestFramesWithEdge()
@@ -756,7 +756,7 @@ func TestGraphSnapshotStagingStreamsMoreThan64MiBWithExactDataAndBoundedScratch(
 	var events []string
 	apply := &snapshotLifecycleMutationApplier{events: &events}
 	graph := &snapshotStageDigestGraph{snapshotLifecycleGraph: &snapshotLifecycleGraph{events: &events}, digest: sha256.New()}
-	installer := newGraphOnlySnapshotInstaller(apply, graph, config).(*graphOnlySnapshotInstaller)
+	installer := NewGraphOnlySnapshotInstaller(apply, graph, config).(*graphOnlySnapshotInstaller)
 	var owner *snapshotScratch
 	installer.newScratch = func(ctx context.Context, config GraphSnapshotSpoolConfig) (*snapshotScratch, error) {
 		var err error

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,11 +41,10 @@ func TestAntiEntropyUsesInjectedSnapshotInstallerAndResumes(t *testing.T) {
 		required: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
 	}
 	config := AntiEntropyConfig{
-		HTTPClient:        defaultH2CClient(),
-		SubscribeTimeout:  time.Second,
-		SnapshotInstaller: installer,
+		HTTPClient:       defaultH2CClient(),
+		SubscribeTimeout: time.Second,
 	}
-	driver := NewAntiEntropy(config, fixedLocalState{}, nil, nil)
+	driver := NewAntiEntropy(config, fixedLocalState{}, nil, installer)
 	foreign := &Pump{}
 	config.SearchConfigFingerprint, config.Pump = "later-desired-search", foreign
 	var absent *AntiEntropy
@@ -107,7 +107,7 @@ func TestAntiEntropyCatchUpUsesCommittedOriginVector(t *testing.T) {
 	server := startInstallerTestPeer(t, peer)
 	driver := NewAntiEntropy(AntiEntropyConfig{
 		HTTPClient: defaultH2CClient(), SubscribeTimeout: time.Second,
-	}, state, state, nil)
+	}, state, state, NewGraphOnlySnapshotInstaller(state, nil))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -149,7 +149,7 @@ func TestAntiEntropyTransientPeerGapWaitsForCommittedRetry(t *testing.T) {
 			state := &cursorTestState{fixedLocalState: fixedLocalState{seq: 2}, cursor: map[string]uint64{key: 2}}
 			driver := NewAntiEntropy(AntiEntropyConfig{
 				HTTPClient: defaultH2CClient(), SubscribeTimeout: time.Second,
-			}, state, state, nil)
+			}, state, state, NewGraphOnlySnapshotInstaller(state, nil))
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 
@@ -182,7 +182,7 @@ func TestAntiEntropyDefersToAdvancingPumpButRepairsStalledOrigin(t *testing.T) {
 		gapFirstSubscribe: true,
 	}
 	server := startInstallerTestPeer(t, peer)
-	pump := NewPump(Config{}, nil, nil)
+	pump := NewPump(Config{}, nil, NewGraphOnlySnapshotInstaller(nil, nil))
 	pump.tracker.setState(server.URL, PeerStateStreaming)
 	pump.tracker.recordEvent(server.URL, 2, time.Now())
 	local := &advancingLocalState{}
@@ -190,8 +190,8 @@ func TestAntiEntropyDefersToAdvancingPumpButRepairsStalledOrigin(t *testing.T) {
 	installer := &scriptedSnapshotInstaller{required: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 	driver := NewAntiEntropy(AntiEntropyConfig{
 		HTTPClient: defaultH2CClient(), SubscribeTimeout: time.Second,
-		Pump: pump, SnapshotInstaller: installer,
-	}, local, nil, nil)
+		Pump: pump,
+	}, local, nil, installer)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -223,15 +223,15 @@ func TestAntiEntropyStalePumpDoesNotDeferRepair(t *testing.T) {
 		gapFirstSubscribe: true,
 	}
 	server := startInstallerTestPeer(t, peer)
-	pump := NewPump(Config{}, nil, nil)
+	pump := NewPump(Config{}, nil, NewGraphOnlySnapshotInstaller(nil, nil))
 	pump.tracker.recordEvent(server.URL, 2, time.Now().Add(-time.Minute))
 	local := &advancingLocalState{}
 	local.seq.Store(2)
 	installer := &scriptedSnapshotInstaller{required: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 	driver := NewAntiEntropy(AntiEntropyConfig{
 		HTTPClient: defaultH2CClient(), SubscribeTimeout: time.Second,
-		Pump: pump, SnapshotInstaller: installer,
-	}, local, nil, nil)
+		Pump: pump,
+	}, local, nil, installer)
 
 	driver.tickPeer(t.Context(), server.URL)
 	subscribes, snapshots := peer.requests()
@@ -298,10 +298,9 @@ func TestAntiEntropyInjectedSnapshotInstallerRejectsIncompatibleFormats(t *testi
 				compatible: func(pb.SnapshotFormat) bool { return true },
 			}
 			driver := NewAntiEntropy(AntiEntropyConfig{
-				HTTPClient:        defaultH2CClient(),
-				SubscribeTimeout:  time.Second,
-				SnapshotInstaller: installer,
-			}, fixedLocalState{}, nil, nil)
+				HTTPClient:       defaultH2CClient(),
+				SubscribeTimeout: time.Second,
+			}, fixedLocalState{}, nil, installer)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 
@@ -336,12 +335,30 @@ func TestAntiEntropySnapshotTailClaimedInSameTick(t *testing.T) {
 				subscribeMutation:  &pb.Mutation{Origin: append([]byte(nil), origin[:]...), Seq: 8},
 			}
 			server, transport := startTailMetadataPeer(t, peer)
+			next := transport.client.Transport
+			var original atomic.Pointer[snapshotResponseAdmission]
+			var claimUsedOriginal atomic.Bool
+			transport.client.Transport = snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				owner, _ := req.Context().Value(snapshotAdmissionContextKey{}).(*snapshotResponseAdmission)
+				switch req.URL.Path {
+				case graphv1connect.LanternReplicationServiceSnapshotProcedure:
+					original.Store(owner)
+				case graphv1connect.LanternReplicationServiceSubscribeProcedure:
+					if req.Header.Get(snapshotTailHeader) == token {
+						claimUsedOriginal.Store(owner != nil && owner == original.Load() && CheckSnapshotAdmission(req.Context()) == nil)
+					}
+				}
+				return next.RoundTrip(req)
+			})
 			installer := &scriptedSnapshotInstaller{required: format}
 			state := &tailAppliedState{origin: origin}
-			driver := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, SnapshotInstaller: installer, SubscribeTimeout: time.Second}, state, state, nil)
+			driver := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, SubscribeTimeout: time.Second}, state, state, installer)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			driver.tickPeer(ctx, server.URL)
+			if !claimUsedOriginal.Load() {
+				t.Fatal("tail claim lost the Snapshot request's original admission")
+			}
 			peer.mu.Lock()
 			defer peer.mu.Unlock()
 			if len(peer.snapshotTailMetadata) != 1 || len(peer.snapshotTailMetadata[0]) != 1 || peer.snapshotTailMetadata[0][0] != "reserve" {
@@ -434,7 +451,7 @@ func TestAntiEntropySnapshotTailDrainsForeignOriginVector(t *testing.T) {
 				}
 				server, transport := startTailMetadataPeer(t, peer)
 				installer := &scriptedSnapshotInstaller{required: format}
-				driver := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, SnapshotInstaller: installer, SubscribeTimeout: time.Second}, state, state, nil)
+				driver := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, SubscribeTimeout: time.Second}, state, state, installer)
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
 				if err := driver.snapshotFrom(ctx, server.URL); err != nil {
@@ -480,7 +497,7 @@ func TestAntiEntropySnapshotTailRejectsMalformedTargetVector(t *testing.T) {
 			peer := &installerTestPeer{selfOrigin: origin, extraOrigins: tc.rows, requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 			server := startInstallerTestPeer(t, peer)
 			state := &tailVectorState{seqs: make(map[hlc.NodeID]uint64)}
-			driver := NewAntiEntropy(AntiEntropyConfig{HTTPClient: defaultH2CClient()}, state, state, nil)
+			driver := NewAntiEntropy(AntiEntropyConfig{HTTPClient: defaultH2CClient()}, state, state, NewGraphOnlySnapshotInstaller(state, nil))
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			if err := driver.catchUpSnapshotTail(ctx, server.URL, server.URL, snapshotResumeCursor{}, strings.Repeat("ab", 32)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
@@ -504,7 +521,7 @@ func TestAntiEntropySnapshotTailRequiresCompleteTargetVector(t *testing.T) {
 	}
 	server := startInstallerTestPeer(t, peer)
 	state := &tailVectorState{seqs: map[hlc.NodeID]uint64{foreign: 7}}
-	driver := NewAntiEntropy(AntiEntropyConfig{HTTPClient: defaultH2CClient()}, state, state, nil)
+	driver := NewAntiEntropy(AntiEntropyConfig{HTTPClient: defaultH2CClient()}, state, state, NewGraphOnlySnapshotInstaller(state, nil))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	err := driver.catchUpSnapshotTail(ctx, server.URL, server.URL, snapshotResumeCursor{origins: map[string]uint64{hex.EncodeToString(foreign[:]): 8}}, strings.Repeat("ab", 32))
@@ -524,8 +541,8 @@ func TestAntiEntropySnapshotFailureLogsOneLocalDiagnosticOutcome(t *testing.T) {
 	graph := &snapshotLifecycleGraph{events: &events}
 	var logs bytes.Buffer
 	driver := NewAntiEntropy(AntiEntropyConfig{HTTPClient: defaultH2CClient(),
-		SubscribeTimeout: time.Second, SnapshotInstaller: testGraphOnlySnapshotInstaller(t, apply, graph),
-		Logger: slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}, fixedLocalState{}, apply, graph)
+		SubscribeTimeout: time.Second,
+		Logger:           slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}, fixedLocalState{}, apply, testGraphOnlySnapshotInstaller(t, apply, graph))
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	driver.tickPeer(ctx, server.URL)

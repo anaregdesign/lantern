@@ -1169,10 +1169,9 @@ func TestIdentityCDC_AntiEntropySnapshotAlsoGapsExistingStream(t *testing.T) {
 		t.Fatalf("missing pre-Snapshot checkpoint: %v", feed.Err())
 	}
 	anti := replication.NewAntiEntropy(replication.AntiEntropyConfig{
-		SnapshotSpool: graphSnapshotSpoolConfig(t),
-		NodeID:        follower.nodeID, Peers: []string{source.url}, Interval: 20 * time.Millisecond,
+		NodeID: follower.nodeID, Peers: []string{source.url}, Interval: 20 * time.Millisecond,
 		SubscribeTimeout: time.Second, HTTPClient: h2cClient(),
-	}, follower.svc, follower.svc, follower.cache)
+	}, follower.svc, follower.svc, replication.NewGraphOnlySnapshotInstaller(follower.svc, follower.cache, graphSnapshotSpoolConfig(t)))
 	antiCtx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- anti.Run(antiCtx) }()

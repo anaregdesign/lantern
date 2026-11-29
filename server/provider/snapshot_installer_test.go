@@ -44,7 +44,7 @@ func certifiedSnapshotInstallerRuntime(
 	return runtime, primary, certified
 }
 
-func TestSnapshotInstallerSelectionMatchesRuntimeAndIsShared(t *testing.T) {
+func TestSnapshotInstallerSelectionMatchesRuntime(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	for _, tc := range []struct {
 		name   string
@@ -101,18 +101,6 @@ func TestSnapshotInstallerSelectionMatchesRuntimeAndIsShared(t *testing.T) {
 				t.Fatalf("selected installer accepts the other runtime format %v", otherFormat)
 			}
 
-			pumpConfig := newReplicationPumpConfig(
-				PeerConfig{}, nil, ReplicationConfig{}, nil, primary, nil, logger, selection,
-			)
-			antiEntropyConfig := newAntiEntropyReplicationConfig(
-				PeerConfig{}, nil, ReplicationConfig{}, AntiEntropyConfig{}, nil,
-				primary, nil, logger, selection,
-			)
-			if pumpConfig.SnapshotInstaller != selected ||
-				antiEntropyConfig.SnapshotInstaller != selected ||
-				pumpConfig.SnapshotInstaller != antiEntropyConfig.SnapshotInstaller {
-				t.Fatal("Pump and anti-entropy did not receive the exact shared installer")
-			}
 		})
 	}
 }
@@ -123,6 +111,11 @@ func TestSnapshotInstallerSelectionRejectsRuntimeModeMismatch(t *testing.T) {
 		runtimeConfig   ReceiptConfig
 		selectionConfig ReceiptConfig
 	}{
+		{
+			name:            "unsupported selection mode",
+			runtimeConfig:   ReceiptConfig{Mode: ReceiptModeGraphOnly},
+			selectionConfig: ReceiptConfig{Mode: "unsupported"},
+		},
 		{
 			name:            "durable selection with graph runtime",
 			runtimeConfig:   ReceiptConfig{Mode: ReceiptModeGraphOnly},

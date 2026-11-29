@@ -99,7 +99,7 @@ func operationalPublicTestDataCertification(t *testing.T, manager *ManagedOperat
 
 func operationalPublicTestReplication(t *testing.T, manager *ManagedOperationalRuntime, primary *dataruntime.Executor, config *Config, certified runtimeCertified, search managedSearchCertified) managedReplicationCertified {
 	t.Helper()
-	marker, err := NewManagedReplicationRuntime(t.Context(), manager, config.Peer, config.AntiEntropy, nil, config.Replication, nil, primary, certified.runtime.GraphCache(), nil, nil, nil, nil, certified, search)
+	marker, err := constructReplicationBinding(t, manager, config, primary, certified, search)
 	if err != nil {
 		t.Fatal(err)
 	}
