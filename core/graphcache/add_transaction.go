@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -41,7 +42,7 @@ func (c *GraphCache[S, T]) BeginEdgeAdd(
 	ts hlc.Timestamp,
 	admission *WriteAdmission,
 ) (*EdgeAddTransaction[S, T], error) {
-	return c.beginEdgeAdd(items, ts, true, admission)
+	return c.beginEdgeAdd(context.Background(), items, ts, admission, false)
 }
 
 // BeginReplicatedEdgeAdd stages an already committed Add batch on a receiver.
@@ -49,14 +50,22 @@ func (c *GraphCache[S, T]) BeginReplicatedEdgeAdd(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
 ) (*EdgeAddTransaction[S, T], error) {
-	return c.beginEdgeAdd(items, ts, false, nil)
+	return c.beginEdgeAdd(context.Background(), items, ts, nil, false)
+}
+
+// BeginStoredEdgeAdd stages an Add against a clean committed graph. The caller
+// holds the publication gate and commits the transaction as the storage row
+// writer. Replication supplies nil admission for an already accepted effect.
+func (c *GraphCache[S, T]) BeginStoredEdgeAdd(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (*EdgeAddTransaction[S, T], error) {
+	return c.beginEdgeAdd(ctx, items, ts, admission, true)
 }
 
 func (c *GraphCache[S, T]) beginEdgeAdd(
+	ctx context.Context,
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
-	local bool,
 	admission *WriteAdmission,
+	committed bool,
 ) (*EdgeAddTransaction[S, T], error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Add requires a publication gate")
@@ -138,20 +147,28 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		c.searchCommitMu.Lock()
 		lockState = 3
 		applicationTime := c.applicationTime()
-		if local {
-			if err := c.validateEdgeEndpointsLocked(items, applicationTime, admission); err != nil {
+		if err := c.validateEdgeEndpointsLocked(items, applicationTime, admission); err != nil {
+			unlockAll()
+			return nil, err
+		}
+		stage := &stagedEdgeAdd[S, T]{cache: c}
+		if committed && len(items) == 1 {
+			if err := stage.planStoredEdgeAppend(ctx, items[0], ts, applicationTime); err != nil {
 				unlockAll()
 				return nil, err
 			}
 		}
-		plans, results, err := c.planStagedEdgeAddLocked(items, ts, applicationTime)
-		if err != nil {
-			unlockAll()
-			return nil, err
+		if stage.results == nil {
+			var err error
+			stage.plans, stage.results, err = c.planStagedEdgeAddLocked(items, ts, applicationTime)
+			if err != nil {
+				unlockAll()
+				return nil, err
+			}
 		}
 		finalEndpoints := append([]VertexItem[S, T](nil), endpoints...)
 		endpointIndexes := c.stagedEdgeAddEndpointItemsLocked(
-			items, results, finalEndpoints, indexByKey, applicationTime,
+			items, stage.results, finalEndpoints, indexByKey, applicationTime,
 		)
 		oldMissing := c.missingStagedVertexSearchBeforeLocked(
 			vertexKeysAt(finalEndpoints, endpointIndexes),
@@ -200,7 +217,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		// vertices were already live, so the rollback journal covers every
 		// endpoint rather than only vertices that need revival.
 		vertexStage.dict.capture(c.dict, endpointKeys, len(endpointKeys))
-		for _, plan := range plans {
+		for _, plan := range stage.plans {
 			if c.headByTail != nil {
 				projected, ok := projections[plan.key.Head]
 				if !ok {
@@ -210,10 +227,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 				plan.headProjected = projected
 			}
 		}
-		stage := &stagedEdgeAdd[S, T]{
-			cache: c, vertex: vertexStage, plans: plans,
-			results: results,
-		}
+		stage.vertex = vertexStage
 		pending = stage
 		stage.applyLocked(finalEndpoints, endpointIndexes)
 		lockState = 0

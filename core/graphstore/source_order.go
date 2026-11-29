@@ -101,6 +101,32 @@ func (r *Rows[K, V]) HasSourceOrder(snap *tarp.Snapshot, gen uint64) (bool, erro
 	return hasSourceOrder(snap, gen)
 }
 
+// SourceFollowsBucket checks whether a proposed Source sorts after every row
+// in a verified order projection. The range needs at most its first key.
+func (r *Rows[K, V]) SourceFollowsBucket(ctx context.Context, view *ReadView, key EdgeKey[K], id SourceID, stamp hlc.Timestamp) (bool, error) {
+	ready, err := hasSourceOrder(view.Snapshot, view.Generation)
+	if err != nil {
+		return false, err
+	}
+	if !ready {
+		return false, fmt.Errorf("%w: Source order missing at append cut", ErrInvalidRow)
+	}
+	tuple, err := r.sourceTuple(view.Generation, sourceFamily, key, id)
+	if err != nil {
+		return false, err
+	}
+	lower, err := tuple.orderKey(stamp)
+	if err != nil {
+		return false, err
+	}
+	prefix := lower[:len(lower)-hlcSize-sourceIdentitySize]
+	_, upper := tarp.PrefixRange(prefix)
+	for _, err := range view.Snapshot.KeysRange(ctx, lower, upper) {
+		return false, err
+	}
+	return true, ctx.Err()
+}
+
 // SummarizeEdgeSources streams live weights and retained row counts for the
 // pinned Edge header, including sources accepted by keep (all if nil). The cut must have
 // a verified Source order. Endpoint liveness is independent of retained rows.

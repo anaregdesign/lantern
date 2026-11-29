@@ -213,7 +213,7 @@ func (c *receiptCoordinator) commitEdgeAdd(
 		return nil, ctxToConnect(err)
 	}
 	pub.releaseSearch = releaseSearch
-	graphTx, err := c.cache.BeginEdgeAdd(items, ts, &graphcache.WriteAdmission{RequireLiveEndpoints: call.NoEndpointCreation})
+	graphTx, err := c.beginReceiptEdgeAdd(ctx, items, ts, &graphcache.WriteAdmission{RequireLiveEndpoints: call.NoEndpointCreation})
 	if err != nil {
 		return nil, writeError(err)
 	}
@@ -309,7 +309,7 @@ func (c *receiptCoordinator) commitReplicatedEdgeAdd(
 	if err := pub.admitPeer(ctx, c.store, e, e.Receipts, ts); err != nil {
 		return err
 	}
-	graphTx, err := c.cache.BeginReplicatedEdgeAdd(receiptEdgeAddGraphItems(e), ts)
+	graphTx, err := c.beginReceiptEdgeAdd(ctx, receiptEdgeAddGraphItems(e), ts, nil)
 	if err != nil {
 		return searchIndexWriteError(err)
 	}
@@ -337,4 +337,14 @@ func (c *receiptCoordinator) commitReplicatedEdgeAdd(
 		localEnvelope = prior
 	}
 	return pub.publishReceipt(ctx, seq, ts, localEnvelope, nil, pending)
+}
+
+func (c *receiptCoordinator) beginReceiptEdgeAdd(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission) (*graphcache.EdgeAddTransaction[string, *pb.Vertex], error) {
+	if c.service.cleanStoredGraphLocked() == c.cache {
+		return c.cache.BeginStoredEdgeAdd(ctx, items, ts, admission)
+	}
+	if admission == nil {
+		return c.cache.BeginReplicatedEdgeAdd(items, ts)
+	}
+	return c.cache.BeginEdgeAdd(items, ts, admission)
 }
