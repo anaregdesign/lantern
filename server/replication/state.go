@@ -86,13 +86,17 @@ func (t *peerTracker) recordEvent(addr string, appliedSeq uint64, at time.Time) 
 	row.lastErr = ""
 }
 
-func (t *peerTracker) lastEvent(addr string) time.Time {
+// activity samples one peer's lifecycle state and last event together.
+func (t *peerTracker) activity(addr string) (PeerState, time.Time) {
+	if t == nil {
+		return PeerStateUnspecified, time.Time{}
+	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	if row := t.peers[addr]; row != nil {
-		return row.lastEventAt
+		return row.state, row.lastEventAt
 	}
-	return time.Time{}
+	return PeerStateUnspecified, time.Time{}
 }
 
 // recordError captures the most recent session error and transitions

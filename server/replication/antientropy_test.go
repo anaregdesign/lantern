@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -164,6 +165,71 @@ func TestAntiEntropyTransientPeerGapWaitsForCommittedRetry(t *testing.T) {
 			if len(subscribes) != 2 || len(snapshots) != 0 ||
 				subscribes[1].GetFromSeqPerOrigin()[key] != 4 {
 				t.Fatalf("retry: subscribes=%+v snapshots=%+v, want origin 4 without Snapshot", subscribes, snapshots)
+			}
+		})
+	}
+}
+
+func TestAntiEntropyPumpAdvancingPeerActivity(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name  string
+		state PeerState
+		at    time.Time
+		want  bool
+	}{
+		{"streaming", PeerStateStreaming, now, true},
+		{"reconnecting", PeerStateConnecting, now, true},
+		{"backoff", PeerStateBackoff, now, true},
+		{"closed", PeerStateClosed, now, false},
+		{"stale", PeerStateStreaming, now.Add(-2 * time.Hour), false},
+		{"no event", PeerStateStreaming, time.Time{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pump := &Pump{tracker: newPeerTracker()}
+			pump.tracker.recordEvent("other", 10, now)
+			pump.tracker.recordEvent("target", 1, tc.at)
+			pump.tracker.setState("target", tc.state)
+			ae := NewAntiEntropy(AntiEntropyConfig{Pump: pump, SubscribeTimeout: time.Hour}, nil, nil, nil)
+			if got := ae.pumpAdvancing("target", 1); got != tc.want {
+				t.Fatalf("first observation = %v, want %v", got, tc.want)
+			}
+			if ae.pumpAdvancing("target", 1) || ae.pumpAdvancing("target", 0) {
+				t.Fatal("stalled or decreasing local sequence deferred catch-up")
+			}
+			if got := ae.pumpAdvancing("target", 2); got != tc.want {
+				t.Fatalf("advancing local sequence = %v, want %v", got, tc.want)
+			}
+			pump.tracker.removePeer("target")
+			if ae.pumpAdvancing("target", 3) {
+				t.Fatal("a removed peer deferred catch-up")
+			}
+		})
+	}
+	ae := NewAntiEntropy(AntiEntropyConfig{Pump: &Pump{}}, nil, nil, nil)
+	if ae.pumpAdvancing("target", 1) {
+		t.Fatal("an uninitialized tracker deferred catch-up")
+	}
+}
+
+func BenchmarkAntiEntropyPumpAdvancing(b *testing.B) {
+	for _, peers := range []int{1, 16, 128, 1024} {
+		b.Run(fmt.Sprintf("peers-%d", peers), func(b *testing.B) {
+			pump := &Pump{tracker: newPeerTracker()}
+			now := time.Now()
+			var target string
+			for i := range peers {
+				target = fmt.Sprintf("peer-%04d", i)
+				pump.tracker.recordEvent(target, 1, now)
+			}
+			ae := NewAntiEntropy(AntiEntropyConfig{Pump: pump, SubscribeTimeout: time.Hour}, nil, nil, nil)
+			var seq uint64
+			b.ReportAllocs()
+			for b.Loop() {
+				seq++
+				if !ae.pumpAdvancing(target, seq) {
+					b.Fatal("expected an advancing peer")
+				}
 			}
 		})
 	}

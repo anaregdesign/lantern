@@ -403,13 +403,8 @@ func (a *AntiEntropy) pumpAdvancing(addr string, localSeq uint64) bool {
 	if seen && localSeq <= previous {
 		return false
 	}
-	for _, peer := range a.cfg.Pump.Snapshot() {
-		if peer.Address == addr && !peer.LastEventAt.IsZero() &&
-			peer.State != PeerStateClosed && time.Since(peer.LastEventAt) < a.cfg.SubscribeTimeout {
-			return true
-		}
-	}
-	return false
+	state, lastEvent := a.cfg.Pump.tracker.activity(addr)
+	return !lastEvent.IsZero() && state != PeerStateClosed && time.Since(lastEvent) < a.cfg.SubscribeTimeout
 }
 
 // catchUp opens a bounded Subscribe stream and applies mutations
