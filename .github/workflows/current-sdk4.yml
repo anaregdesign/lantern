@@ -26,6 +26,9 @@ jobs:
     container:
       image: ubuntu:24.04
       options: --cap-drop=SYS_TIME --security-opt=no-new-privileges
+      # The minimal image installs its own CA bundle in the bootstrap step.
+      volumes:
+        - /etc/ssl/certs/ca-certificates.crt:/run/runner-ca-certificates.crt:ro
     outputs:
       receipt_sha256: ${{ steps.qualify.outputs.receipt_sha256 }}
       artifact_id: ${{ steps.evidence.outputs.artifact-id }}
@@ -36,8 +39,15 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           set -euo pipefail
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git python3 unzip xz-utils build-essential pkg-config libssl-dev
+          # Prefer Ubuntu's Azure mirror, keeping each suite's original host as fallback.
+          for origin in archive security; do
+            mirrors="/etc/apt/$origin-mirrors.txt"
+            printf '%s\tpriority:1\n%s\tpriority:2\n' https://azure.archive.ubuntu.com/ubuntu "https://$origin.ubuntu.com/ubuntu" > "$mirrors"
+            sed -Ei "s|^URIs: https?://$origin\.ubuntu\.com/ubuntu/*|URIs: mirror+file:$mirrors|" /etc/apt/sources.list.d/ubuntu.sources
+          done
+          apt_opts=(-o Acquire::https::CAInfo=/run/runner-ca-certificates.crt -o Acquire::https::Timeout=15 -o Acquire::Retries=1)
+          apt-get "${apt_opts[@]}" update --error-on=any
+          apt-get "${apt_opts[@]}" install -y --no-install-recommends ca-certificates curl git python3 unzip xz-utils build-essential pkg-config libssl-dev
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
