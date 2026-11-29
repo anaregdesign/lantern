@@ -1,0 +1,55 @@
+package graphstore
+
+import (
+	"context"
+	"fmt"
+	"iter"
+	"time"
+)
+
+// RecoveryRows reads graph recovery inputs from one selected generation. It
+// borrows the snapshot from DB.Read or Generation.Inspect for its lifetime.
+type RecoveryRows[K comparable, V any] struct {
+	rows *Rows[K, V]
+	cut  GenerationRows
+}
+
+// Recovery binds the graph codec and immutable cut without opening the
+// active database, building indexes or reclaiming expired rows.
+func (r *Rows[K, V]) Recovery(cut GenerationRows) RecoveryRows[K, V] {
+	return RecoveryRows[K, V]{rows: r, cut: cut}
+}
+
+// Vertices verifies paired payload/metadata rows before decoding each Vertex.
+// Physical rows retain their HLC and expiration, including elapsed deadlines.
+func (r RecoveryRows[K, V]) Vertices(ctx context.Context) iter.Seq2[VertexEntry[K, V], error] {
+	return r.rows.VerifiedVertices(ctx, r.cut.snapshot, r.cut.generation)
+}
+
+// HasSourceOrder reports whether this cut supports ordered recovery.
+func (r RecoveryRows[K, V]) HasSourceOrder() (bool, error) {
+	return hasSourceOrder(r.cut.snapshot, r.cut.generation)
+}
+
+// Edges streams live and retained Source summaries at now. It requires the
+// Source-order marker. Exhaust the sequence to verify complete Source coverage.
+func (r RecoveryRows[K, V]) Edges(ctx context.Context, now time.Time) iter.Seq2[EdgeRecoverySummary[K], error] {
+	return r.rows.EdgeRecoverySummaries(ctx, r.cut.snapshot, r.cut.generation, now)
+}
+
+// LegacyEdgeBuckets reads the original per-bucket representation on the
+// active cut that predates its ordered projection. A hidden generation must
+// supply the verifiable Source order and cannot use this unbounded fallback.
+func (r RecoveryRows[K, V]) LegacyEdgeBuckets(ctx context.Context) iter.Seq2[EdgeBucket[K], error] {
+	if r.cut.hidden {
+		return func(yield func(EdgeBucket[K], error) bool) {
+			yield(EdgeBucket[K]{}, fmt.Errorf("%w: a staged graph requires Source order", ErrInvalidRow))
+		}
+	}
+	return r.rows.EdgeBuckets(ctx, r.cut.snapshot, r.cut.generation, "")
+}
+
+// Floors streams all causal barriers and tombstones, including expired rows.
+func (r RecoveryRows[K, V]) Floors(ctx context.Context) iter.Seq2[FloorEntry[K], error] {
+	return r.rows.Floors(ctx, r.cut.snapshot, r.cut.generation)
+}

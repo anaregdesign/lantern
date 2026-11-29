@@ -20,29 +20,31 @@ func (c *GraphCache[S, T]) RestoreStorage(ctx context.Context, rows *graphstore.
 		return err
 	}
 	c.BeginSearchIndexRecovery()
-	return c.restoreStorage(ctx, rows, view)
+	return c.restoreStorage(ctx, rows.Recovery(view.Rows()))
 }
 
-func (c *GraphCache[S, T]) restoreStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
+// The row walk uses only this cut, including the payloads passed to Search.
+// The serving owner separately binds hydration and completes expiry recovery.
+func (c *GraphCache[S, T]) restoreStorage(ctx context.Context, recovery graphstore.RecoveryRows[S, T]) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.applicationTime()
 	if c.searchIndex == nil {
-		return c.restoreStorageRows(ctx, rows, view, now, nil)
+		return c.restoreStorageRows(ctx, recovery, now, nil)
 	}
 	c.searchCommitMu.Lock()
 	defer c.searchCommitMu.Unlock()
 	return c.searchIndex.RebuildDocuments(func(yield func(S, search.Document, time.Time) error) error {
-		return c.restoreStorageRows(ctx, rows, view, now, yield)
+		return c.restoreStorageRows(ctx, recovery, now, yield)
 	})
 }
 
 // Build the Vertex descriptors and search documents from the same decoded
 // payload, then verify the Edge/Source and floor families before publishing
 // the new search index.
-func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, now time.Time, indexDocument func(S, search.Document, time.Time) error) error {
+func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, indexDocument func(S, search.Document, time.Time) error) error {
 	c.storage.recoveryAt = now
-	for entry, err := range rows.VerifiedVertices(ctx, view.Snapshot, view.Generation) {
+	for entry, err := range recovery.Vertices(ctx) {
 		if err != nil {
 			return err
 		}
@@ -62,10 +64,10 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, rows *graphst
 			}
 		}
 	}
-	if err := c.restoreStorageEdges(ctx, rows, view, now); err != nil {
+	if err := c.restoreStorageEdges(ctx, recovery, now); err != nil {
 		return err
 	}
-	for entry, err := range rows.Floors(ctx, view.Snapshot, view.Generation) {
+	for entry, err := range recovery.Floors(ctx) {
 		if err != nil {
 			return err
 		}
@@ -78,15 +80,15 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, rows *graphst
 	return ctx.Err()
 }
 
-func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, now time.Time) error {
-	ordered, err := rows.HasSourceOrder(view.Snapshot, view.Generation)
+func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time) error {
+	ordered, err := recovery.HasSourceOrder()
 	if err != nil {
 		return err
 	}
 	if !ordered {
-		return c.restoreLegacyStorageEdges(ctx, rows, view, now)
+		return c.restoreLegacyStorageEdges(ctx, recovery, now)
 	}
-	for entry, err := range rows.EdgeRecoverySummaries(ctx, view.Snapshot, view.Generation, now) {
+	for entry, err := range recovery.Edges(ctx, now) {
 		if err != nil {
 			return err
 		}
@@ -105,8 +107,8 @@ func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, rows *graphs
 
 // An already pinned legacy cut cannot observe a new projection. Retain the
 // original recovery path for these callers. Serving builds before pinning.
-func (c *GraphCache[S, T]) restoreLegacyStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, now time.Time) error {
-	for entry, err := range rows.EdgeBuckets(ctx, view.Snapshot, view.Generation, "") {
+func (c *GraphCache[S, T]) restoreLegacyStorageEdges(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time) error {
+	for entry, err := range recovery.LegacyEdgeBuckets(ctx) {
 		if err != nil {
 			return err
 		}
