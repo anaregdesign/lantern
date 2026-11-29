@@ -40,9 +40,9 @@ func (r *Rows[K, V]) buildSourceOrder(ctx context.Context, db *DB, verifyReady b
 	}
 	if !ready {
 		db.interruptKeyOrder()
-		builder := derivedBuildBatch{apply: db.apply, chunk: generationWriter{id: gen}}
+		builder := newGenerationBatch(ctx, gen, 512, 1<<20, db.apply)
 		count, err := walkExpectedSourceOrder(ctx, snap, gen, func(key []byte) error {
-			return builder.stage(ctx, key, nil, false)
+			return builder.stage(key, nil, false)
 		})
 		if err != nil {
 			return err
@@ -50,7 +50,7 @@ func (r *Rows[K, V]) buildSourceOrder(ctx context.Context, db *DB, verifyReady b
 		if count == 0 && !verifyReady {
 			return ctx.Err()
 		}
-		if err := builder.flush(); err != nil {
+		if err := builder.Flush(); err != nil {
 			return err
 		}
 		if err := snap.Close(); err != nil {

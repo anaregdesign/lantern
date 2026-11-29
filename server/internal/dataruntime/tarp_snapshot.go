@@ -210,41 +210,28 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	active := item.capture.Receipts
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}
 	writeReceipts := func(list []mutationreceipt.Receipt, retired *mutationreceipt.Epoch) error {
-		for start := 0; start < len(list); {
-			if err := ctx.Err(); err != nil {
+		batch := target.NewBatch(ctx, 128, 1<<20)
+		for _, row := range list {
+			if err := batch.Err(); err != nil {
 				return err
 			}
-			// A single receipt can contain long key provenance. Limit both
-			// operations and bytes per staging commit; no partial chunk is live.
-			err := target.Apply(func(gen uint64, w graphstore.Writer) error {
-				budget := 0
-				for n := 0; start < len(list) && n < 128 && budget < 1<<20; n++ {
-					row := list[start]
-					raw, e := encodeTarpReceipt(row)
-					if e != nil {
-						return e
-					}
-					var key []byte
-					if retired == nil {
-						key = tarpServiceKey(gen, tarpReceiptRow)
-						cut.count++
-						cut.toggleRow(raw)
-					} else {
-						identity := append(append([]byte(nil), retired[:]...), row.ID[:]...)
-						cut.addRetired(tarpRetiredRow, identity, raw)
-						key = append(tarpServiceKey(gen, tarpRetiredRow), retired[:]...)
-					}
-					w.Put(append(key, row.ID[:]...), raw)
-					budget += len(raw)
-					start++
-				}
-				return nil
-			})
+			raw, err := encodeTarpReceipt(row)
 			if err != nil {
 				return err
 			}
+			var key []byte
+			if retired == nil {
+				key = tarpServiceKey(batch.ID(), tarpReceiptRow)
+				cut.count++
+				cut.toggleRow(raw)
+			} else {
+				identity := append(append([]byte(nil), retired[:]...), row.ID[:]...)
+				cut.addRetired(tarpRetiredRow, identity, raw)
+				key = append(tarpServiceKey(batch.ID(), tarpRetiredRow), retired[:]...)
+			}
+			batch.Put(append(key, row.ID[:]...), raw)
 		}
-		return nil
+		return batch.Flush()
 	}
 	if err = writeReceipts(active.Receipts, nil); err != nil {
 		return nil, cut, err

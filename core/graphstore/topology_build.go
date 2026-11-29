@@ -39,15 +39,7 @@ func (g *Generation) BuildTopologyStats(ctx context.Context) error {
 	}
 	defer snap.Close()
 	apply := func(batch *tarp.WriteBatch) error {
-		db.mu.Lock()
-		defer db.mu.Unlock()
-		if db.staging != g {
-			return ErrGenerationClosed
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return db.apply(batch)
+		return g.applyBatch(ctx, batch)
 	}
 	return buildTopologyStats(ctx, snap, g.id, apply)
 }
@@ -78,7 +70,7 @@ func buildTopologyStats(ctx context.Context, snap *tarp.Snapshot, gen uint64, ap
 	if err != nil {
 		return err
 	}
-	builder := derivedBuildBatch{apply: apply, chunk: generationWriter{id: gen}}
+	builder := newGenerationBatch(ctx, gen, 512, 1<<20, apply)
 	// An aborted startup can leave working rows. Remove them before rebuilding
 	// so changes made by startup expiry cannot leave a stale endpoint count.
 	lo, hi := tarp.PrefixRange(totals)
@@ -86,58 +78,23 @@ func buildTopologyStats(ctx context.Context, snap *tarp.Snapshot, gen uint64, ap
 		if err != nil {
 			return err
 		}
-		if err := builder.stage(ctx, key, nil, true); err != nil {
+		if err := builder.stage(key, nil, true); err != nil {
 			return err
 		}
 	}
 	stats, err := buildTopologyDegrees(ctx, snap, gen, func(key []byte, degree TopologyDegree) error {
-		return builder.stage(ctx, key, encodeTopologyCounts(degree.In, degree.Out), false)
+		return builder.stage(key, encodeTopologyCounts(degree.In, degree.Out), false)
 	})
 	if err != nil {
 		return err
 	}
-	if err := builder.stage(ctx, totals, encodeTopologyCounts(stats.NonemptyTails, stats.Edges), false); err != nil {
+	if err := builder.stage(totals, encodeTopologyCounts(stats.NonemptyTails, stats.Edges), false); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return builder.flush()
-}
-
-type derivedBuildBatch struct {
-	apply func(*tarp.WriteBatch) error
-	chunk generationWriter
-}
-
-func (b *derivedBuildBatch) stage(ctx context.Context, key, value []byte, delete bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	cost, err := rowSize(b.chunk.id, key, value)
-	if err != nil {
-		return err
-	}
-	if b.chunk.batch.Len() >= 512 || (b.chunk.batch.Len() != 0 && b.chunk.bytes+cost > 1<<20) {
-		if err := b.flush(); err != nil {
-			return err
-		}
-	}
-	if delete {
-		b.chunk.Delete(key)
-	} else {
-		b.chunk.Put(key, value)
-	}
-	return b.chunk.err
-}
-
-func (b *derivedBuildBatch) flush() error {
-	if err := b.apply(&b.chunk.batch); err != nil {
-		return err
-	}
-	b.chunk.batch.Reset()
-	b.chunk.bytes = 0
-	return nil
+	return builder.Flush()
 }
 
 type topologyCount struct {
