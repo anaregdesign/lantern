@@ -106,11 +106,19 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 	if s.signingKey == ([32]byte{}) {
 		return nil, false, errors.New("search cursor signing key unavailable")
 	}
-	owned := cloneSearchHits(hits)
-	size := searchSessionSize(owned)
-	if len(owned) > s.maxHits || size > s.maxBytes {
-		return nil, false, nil
+	var size int64
+	count := 0
+	for _, hit := range hits {
+		if hit == nil {
+			continue
+		}
+		count++
+		size += int64(proto.Size(hit)) + 24
+		if count > s.maxHits || size > s.maxBytes {
+			return nil, false, nil
+		}
 	}
+	owned := cloneSearchHits(hits)
 	idBytes := make([]byte, 18)
 	if _, err := rand.Read(idBytes); err != nil {
 		return nil, false, fmt.Errorf("mint search session id: %w", err)
@@ -287,12 +295,4 @@ func cloneSearchHits(hits []*pb.SearchHit) []*pb.SearchHit {
 		out = append(out, proto.Clone(hit).(*pb.SearchHit))
 	}
 	return out
-}
-
-func searchSessionSize(hits []*pb.SearchHit) int64 {
-	var size int64
-	for _, hit := range hits {
-		size += int64(proto.Size(hit)) + 24
-	}
-	return size
 }
