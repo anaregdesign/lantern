@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -126,4 +127,40 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppend(rows *graphstore.Rows[S, T], sna
 		return fmt.Errorf("%w: Edge Add source changed before publication", graphstore.ErrInvalidRow)
 	}
 	return rows.ReplaceSource(b, gen, e.key, e.id, nil, &e.source)
+}
+
+// RetainStoredEdgeAppend keeps the admitted postimage in the applied graph
+// when its WAL write definitely did not publish. The ordinary repair writer
+// and any intervening peer edit then see the same Source and change journal.
+// The caller must still own the stage and the service publication gate.
+func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend() error {
+	if tx == nil || tx.closed || tx.stage.storedAppend == nil {
+		return errStorageStageClosed
+	}
+	stage := tx.stage
+	plan := stage.plans[0]
+	now := stage.vertex.applicationTime
+	bucket := cloneWeightForStaging(plan.before, now)
+	if err := stage.cache.StorageError(); err != nil {
+		return err
+	}
+	if bucket == nil || len(bucket.values) != plan.before.stored.Count ||
+		math.Float32bits(bucket.sum) != math.Float32bits(plan.before.stored.Weight) {
+		return stage.cache.storage.fence(fmt.Errorf("%w: Edge Add recovery preimage changed", graphstore.ErrInvalidRow))
+	}
+	appendPlan := stage.storedAppend
+	source := weightValue{
+		value: appendPlan.source.Weight, expiration: appendPlan.source.Expiration,
+		hlc: appendPlan.source.HLC, contribID: appendPlan.id.ContribID,
+	}
+	bucket.values = append(bucket.values, source)
+	bucket.changes.note(source, false)
+	bucket.sum = stage.results[0].Effective
+	bucket.noteExpirationLocked(source.expiration)
+	stage.cache.edges.mu.Lock()
+	stage.cache.edges.tf[plan.tailID][plan.headID] = bucket
+	stage.cache.edges.mu.Unlock()
+	plan.after = bucket
+	stage.storedAppend = nil
+	return nil
 }

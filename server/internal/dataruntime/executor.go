@@ -1673,11 +1673,8 @@ func (s *Executor) AddEdges(ctx context.Context, request *pb.AddEdgesRequest) (*
 				items[i].ContribID = contribIDFor(s.origin, seq, uint16(wireIndexes[i]))
 			}
 		}
-		results, err = s.applyLocalEdgeAdd(items, ts)
+		results, err = s.publishLocalEdgeAdd(ctx, mutation, items, ts)
 		if err != nil {
-			return nil, writeError(err)
-		}
-		if err := s.publishLocalGraphAddLocked(mutation, results); err != nil {
 			return nil, err
 		}
 	} else {
@@ -1873,7 +1870,7 @@ func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (
 			return nil, err
 		}
 		if s.tombstoneTTL > 0 {
-			if graph := s.storedEdgeDeleteGraphLocked(); graph != nil {
+			if graph := s.storedEdgeGraphLocked(); graph != nil {
 				existed, deleted, err := s.commitLocalStoredDelete(ctx, graph, mutationOp, ts, tombExp)
 				if err != nil {
 					return nil, err
@@ -2007,7 +2004,7 @@ func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdg
 	if err := s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp); err != nil {
 		return nil, err
 	}
-	if graph := s.storedEdgeDeleteGraphLocked(); graph != nil {
+	if graph := s.storedEdgeGraphLocked(); graph != nil {
 		existed, deleted, err := s.commitLocalStoredDelete(ctx, graph, mutationOp, ts, tombExp)
 		if err != nil {
 			return nil, err

@@ -36,13 +36,21 @@ type EdgeAddTransaction[S comparable, T any] struct {
 	stagedMutationLifecycle
 }
 
+type edgeAddPlan uint8
+
+const (
+	edgeAddAppliedView edgeAddPlan = iota
+	edgeAddCommittedView
+	edgeAddOrderedAppend
+)
+
 // BeginEdgeAdd stages a locally originated Add batch.
 func (c *GraphCache[S, T]) BeginEdgeAdd(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
 	admission *WriteAdmission,
 ) (*EdgeAddTransaction[S, T], error) {
-	return c.beginEdgeAdd(context.Background(), items, ts, admission, false)
+	return c.beginEdgeAdd(context.Background(), items, ts, admission, edgeAddAppliedView)
 }
 
 // BeginReplicatedEdgeAdd stages an already committed Add batch on a receiver.
@@ -50,14 +58,21 @@ func (c *GraphCache[S, T]) BeginReplicatedEdgeAdd(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
 ) (*EdgeAddTransaction[S, T], error) {
-	return c.beginEdgeAdd(context.Background(), items, ts, nil, false)
+	return c.beginEdgeAdd(context.Background(), items, ts, nil, edgeAddAppliedView)
 }
 
 // BeginStoredEdgeAdd stages an Add against a clean committed graph. The caller
 // holds the publication gate and commits the transaction as the storage row
 // writer. Replication supplies nil admission for an already accepted effect.
 func (c *GraphCache[S, T]) BeginStoredEdgeAdd(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (*EdgeAddTransaction[S, T], error) {
-	return c.beginEdgeAdd(ctx, items, ts, admission, true)
+	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddCommittedView)
+}
+
+// TryStoredEdgeAppend stages an ordered single-Source append on a clean
+// committed graph without touching Vertex state. A nil transaction leaves
+// the caller on its normal Add path. The caller holds the publication gate.
+func (c *GraphCache[S, T]) TryStoredEdgeAppend(ctx context.Context, item EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (*EdgeAddTransaction[S, T], error) {
+	return c.beginEdgeAdd(ctx, []EdgeItem[S]{item}, ts, admission, edgeAddOrderedAppend)
 }
 
 func (c *GraphCache[S, T]) beginEdgeAdd(
@@ -65,7 +80,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
 	admission *WriteAdmission,
-	committed bool,
+	plan edgeAddPlan,
 ) (*EdgeAddTransaction[S, T], error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Add requires a publication gate")
@@ -134,6 +149,9 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		}
 		if c.searchIndex != nil && c.searchIndex.Health() != search.IndexHealthy {
 			unlockMu()
+			if plan == edgeAddOrderedAppend {
+				return nil, nil
+			}
 			return nil, search.ErrIndexIncomplete
 		}
 
@@ -147,11 +165,15 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			return nil, err
 		}
 		stage := &stagedEdgeAdd[S, T]{cache: c}
-		if committed && len(items) == 1 {
+		if plan != edgeAddAppliedView && len(items) == 1 {
 			if err := stage.planStoredEdgeAppend(ctx, items[0], ts, applicationTime); err != nil {
 				unlockAll()
 				return nil, err
 			}
+		}
+		if plan == edgeAddOrderedAppend && stage.storedAppend == nil {
+			unlockAll()
+			return nil, nil
 		}
 		if stage.results == nil {
 			var err error
@@ -165,6 +187,10 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		endpointIndexes := c.stagedEdgeAddEndpointItemsLocked(
 			items, stage.results, finalEndpoints, indexByKey, applicationTime,
 		)
+		if plan == edgeAddOrderedAppend && len(endpointIndexes) != 0 {
+			unlockAll()
+			return nil, nil
+		}
 		oldMissing := c.missingStagedVertexSearchBeforeLocked(
 			vertexKeysAt(finalEndpoints, endpointIndexes),
 			oldSearch,

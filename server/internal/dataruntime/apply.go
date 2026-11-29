@@ -219,8 +219,6 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 		)
 	}
 	ts := hlcFromProto(m.GetHlc())
-	origin := m.GetOrigin()
-	seq := m.GetSeq()
 
 	// Reuse the origin's absolute deadline. A delayed relay or replay
 	// must not renew a Delete floor from its own wall clock.
@@ -384,81 +382,23 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 			return graphApplyResult{opName: "DeleteVertices", walOp: effect}, nil
 		}
 
-	case *pb.MutationOp_AddEdge:
-		e := op.AddEdge.GetEdge()
-		if e == nil {
+	case *pb.MutationOp_AddEdge, *pb.MutationOp_AddEdges:
+		name, items := replicatedEdgeAddItems(m)
+		if name == "" {
 			return graphApplyResult{}, nil
 		}
-		// Prefer a client-supplied ContribID carried on the wire (#588) so a
-		// retried idempotent Add dedups identically on every replica; fall
-		// back to the synthesized per-entry id for legacy writes.
-		cID := contribIDFromBytes(op.AddEdge.GetContribId())
-		if cID.IsZero() {
-			cID = contribIDFor(origin, seq, 0)
-		}
-		results := s.cache.AddEdgesWithExpirationContribHLC([]graphcache.EdgeItem[string]{{
-			NoEndpointCreation: m.GetOp().GetNoEndpointCreation(),
-			Tail:               e.GetTail(), Head: e.GetHead(), Weight: e.GetWeight(),
-			Expiration: prototime.Expiration(e.GetExpiration()), ContribID: cID,
-		}}, ts)
-		if results.RejectedCount() != 0 && useTomb && s.onTombstoneClampReject != nil {
-			s.onTombstoneClampReject()
-		}
-		opName = "AddEdge"
-		effect, err := newGraphAddEffectEnvelope(m, results)
-		if err != nil {
-			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Add evidence: %w", err))
-		}
-		return graphApplyResult{opName: opName, walOp: effect}, nil
-
-	case *pb.MutationOp_AddEdges:
-		// Batch-routed (#840): one lock cycle for the whole mutation. The
-		// ContribID synthesis fallback keys on the WIRE index (including nil
-		// slots) so a mutation with a nil edge in the middle produces the
-		// same per-edge dedup ids the singular loop did.
-		edges := op.AddEdges.GetEdges()
-		contribIDs := op.AddEdges.GetContribIds()
-		items := make([]graphcache.EdgeItem[string], 0, len(edges))
-		for i, e := range edges {
-			if e == nil {
-				continue
-			}
-			// Prefer the index-aligned client ContribID (#588); fall back to
-			// the synthesized (origin, seq, idx) id when the wire slot is
-			// absent or empty so legacy mutations keep their replay-dedup id.
-			var cID graphcache.ContribID
-			if i < len(contribIDs) {
-				cID = contribIDFromBytes(contribIDs[i])
-			}
-			if cID.IsZero() {
-				cID = contribIDFor(origin, seq, uint16(i))
-			}
-			items = append(items, graphcache.EdgeItem[string]{
-				NoEndpointCreation: m.GetOp().GetNoEndpointCreation(),
-				Tail:               e.GetTail(),
-				Head:               e.GetHead(),
-				Weight:             e.GetWeight(),
-				Expiration:         prototime.Expiration(e.GetExpiration()),
-				ContribID:          cID,
-			})
-		}
-		// The HLC path is required even when tombstone retention is disabled:
-		// permanent Put causal barriers independently fence older additive
-		// contributions. The batch return counts every item that added no
-		// weight; only expose that through the tombstone-specific hook when D4
-		// is enabled.
+		// Put barriers fence older adds even when Delete tombstones are disabled.
 		results := s.cache.AddEdgesWithExpirationContribHLC(items, ts)
 		if useTomb && s.onTombstoneClampReject != nil {
 			for range results.RejectedCount() {
 				s.onTombstoneClampReject()
 			}
 		}
-		opName = "AddEdges"
 		effect, err := newGraphAddEffectEnvelope(m, results)
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Add evidence: %w", err))
 		}
-		return graphApplyResult{opName: opName, walOp: effect}, nil
+		return graphApplyResult{opName: name, walOp: effect}, nil
 
 	case *pb.MutationOp_PutEdge:
 		e := op.PutEdge.GetEdge()

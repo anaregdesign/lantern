@@ -187,7 +187,7 @@ func (c *receiptCoordinator) commitEdgeContributionDelete(
 		return nil, err
 	}
 	var graphTx *graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex]
-	if s.storedEdgeDeleteGraphLocked() == c.cache {
+	if s.storedEdgeGraphLocked() == c.cache {
 		graphTx, err = c.cache.PrepareStoredEdgeContributionDelete(ctx, keys, ts, expiration)
 	} else {
 		graphTx, err = c.cache.PrepareEdgeContributionDelete(keys, ts, expiration)
@@ -281,7 +281,7 @@ func (c *receiptCoordinator) commitReplicatedEdgeContributionDelete(
 	}
 	var err error
 	var graphTx *graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex]
-	if s.storedEdgeDeleteGraphLocked() == c.cache {
+	if s.storedEdgeGraphLocked() == c.cache {
 		graphTx, err = c.cache.PrepareStoredReplicatedEdgeContributionDelete(ctx, e.OriginalKeys, ts, e.TombstoneExpiration)
 	} else {
 		graphTx, err = c.cache.PrepareReplicatedEdgeContributionDelete(e.OriginalKeys, ts, e.TombstoneExpiration)
