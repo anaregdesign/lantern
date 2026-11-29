@@ -136,7 +136,7 @@ func (c *GraphCache[S, T]) validateEdgeHLCLifecycleLocked(items []EdgeItem[S], t
 	}
 	accepted := make([]int, 0, len(items))
 	for i, item := range items {
-		if c.edgePutWriteAllowedLocked(item.Tail, item.Head, ts) {
+		if c.edgeWriteAllowedLockedAt(resetWrite, item.Tail, item.Head, ts, now) {
 			accepted = append(accepted, i)
 		}
 	}
@@ -158,10 +158,13 @@ func (c *GraphCache[S, T]) edgeLifetimeLocked(key EdgeKey[S], now time.Time) lif
 	}
 	weight.mu.Lock()
 	defer weight.mu.Unlock()
-	if !weight.loadLocked(now) {
-		return lifetimeBefore{}
+	if weight.cold {
+		summary, err := weight.coldSummaryLocked(now)
+		if err != nil {
+			return lifetimeBefore{}
+		}
+		return lifetimeBefore{expiration: summary.Expiration(), live: summary.Count > 0}
 	}
-	defer weight.releaseReadLocked()
 	var old lifetimeBefore
 	for _, value := range weight.values {
 		if !cache.IsLiveAt(value.expiration, now) {

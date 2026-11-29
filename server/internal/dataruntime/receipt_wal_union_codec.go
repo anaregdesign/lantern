@@ -254,10 +254,10 @@ func validateReceiptWALUnionEntry(entry mutationlog.Entry) error {
 		if err := validateGraphAddEffectEnvelope(value); err != nil {
 			return err
 		}
-		m := value.Mutation
-		var node hlc.NodeID
-		copy(node[:], m.GetHlc().GetNodeId())
-		payloadHLC := hlc.Timestamp{WallNs: m.GetHlc().GetWallNs(), Logical: m.GetHlc().GetLogical(), NodeID: node}
+		payloadHLC := value.HLC
+		if !value.receiptBearing() {
+			payloadHLC = hlcFromProto(value.graphOnly.GetHlc())
+		}
 		if !entry.HLC.Equal(payloadHLC) {
 			return receiptWALUnionError("relay HLC differs from graph Add effect HLC")
 		}

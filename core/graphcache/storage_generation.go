@@ -62,13 +62,8 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 			if chunk.err != nil {
 				break
 			}
-			src := v.storedSource()
-			if v.contribID.IsZero() && v.ordinal == 0 {
-				edge.Base = &src
-				continue
-			}
-			id := graphstore.SourceID{ContribID: v.contribID, Ordinal: v.ordinal}
-			chunk.check(rows.ReplaceSource(&chunk, g, key, id, nil, &src))
+			row := v.sourceEntry()
+			chunk.check(rows.ReplaceSource(&chunk, g, key, row.ID, nil, &row.Source))
 		}
 		w.releaseReadLocked()
 		w.mu.Unlock()
@@ -132,18 +127,15 @@ func (s *storageResidency[S, T]) streamColdEdge(chunk *storageChunk, rows *graph
 	if !found || stored.HLC != edge.HLC || stored.LastOrdinal != edge.LastOrdinal {
 		return graphstore.ErrInvalidRow
 	}
-	if stored.Base != nil && cache.IsLiveAt(stored.Base.Expiration, now) {
-		edge.Base = stored.Base
-	}
-	for sourceRow, err := range s.rows.Sources(chunk.ctx, source.Snapshot, source.Generation, key) {
+	for row, err := range s.rows.Sources(chunk.ctx, source.Snapshot, source.Generation, key) {
 		if err != nil {
 			return err
 		}
-		if sourceRow.ID.Ordinal > edge.LastOrdinal {
+		if row.ID.Ordinal > stored.LastOrdinal {
 			return graphstore.ErrInvalidRow
 		}
-		if cache.IsLiveAt(sourceRow.Source.Expiration, now) {
-			chunk.check(rows.ReplaceSource(chunk, chunk.target.ID(), key, sourceRow.ID, nil, &sourceRow.Source))
+		if cache.IsLiveAt(row.Source.Expiration, now) {
+			chunk.check(rows.ReplaceSource(chunk, chunk.target.ID(), key, row.ID, nil, &row.Source))
 			if chunk.err != nil {
 				return nil
 			}

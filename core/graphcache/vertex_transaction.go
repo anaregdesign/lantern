@@ -62,7 +62,7 @@ func (c *GraphCache[S, T]) BeginVertexPutInAppliedViewContext(ctx context.Contex
 }
 
 // BeginReplicatedVertexPut stages an already-committed receiver projection.
-// It never re-evaluates the origin's if-absent condition and does not apply
+// It skips the origin's if-absent and lifecycle policy checks, and does not apply
 // local causal-capacity admission limits. Search health, document analysis,
 // and aggregate index limits remain fail-closed: receipt staging never returns
 // a transaction whose accepted graph effect cannot be represented locally.
@@ -81,7 +81,7 @@ func (c *GraphCache[S, T]) BeginReplicatedVertexPutContext(
 }
 
 func (c *GraphCache[S, T]) beginVertexPut(
-	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent, strict, appliedView bool,
+	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent, local, appliedView bool,
 	mixed *stagedGraphMutation[S, T],
 ) (*VertexPutTransaction[S, T], error) {
 	if err := ctx.Err(); err != nil {
@@ -90,7 +90,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Vertex Put requires a publication gate")
 	}
-	if strict {
+	if local {
 		for _, item := range items {
 			if item.CausalBarrier {
 				return nil, errors.New("graphcache: local Vertex Put cannot contain a causal barrier")
@@ -222,11 +222,13 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		outcomes := make([]PutOutcome, len(items))
 		applied = c.planStagedVertexPutLocked(items, ts, ifAbsent, applicationTime, outcomes, before)
 		readLifetime := c.vertexLifetimeReaderLocked(before, applicationTime)
-		if err := validateVertexLifecycle(items, applied, applicationTime, false, readLifetime); err != nil {
-			unlockAll()
-			return nil, err
+		if local {
+			if err := validateVertexLifecycle(items, applied, applicationTime, false, readLifetime); err != nil {
+				unlockAll()
+				return nil, err
+			}
 		}
-		if strict && ts != (hlc.Timestamp{}) {
+		if local && ts != (hlc.Timestamp{}) {
 			keys := vertexKeysAt(items, applied)
 			if err := c.checkVertexCausalCapacityLocked(keys); err != nil {
 				unlockAll()
@@ -281,7 +283,10 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		}
 
 		accepted := make([]IndexedVertexPut[S, T], len(applied))
-		reductions := vertexLifecycleReductions(items, applied, applicationTime, readLifetime)
+		var reductions []bool
+		if local {
+			reductions = vertexLifecycleReductions(items, applied, applicationTime, readLifetime)
+		}
 		for i, index := range applied {
 			accepted[i] = IndexedVertexPut[S, T]{
 				Index: index, Item: items[index], Outcome: outcomes[index],
@@ -295,7 +300,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			return nil, err
 		}
 		if mixed != nil {
-			if err := mixed.prepareLocked(c, items, applied, outcomes, stage, ts, strict); err != nil {
+			if err := mixed.prepareLocked(c, items, applied, outcomes, stage, ts, local); err != nil {
 				unlockAll()
 				return nil, err
 			}
@@ -327,7 +332,7 @@ func (c *GraphCache[S, T]) planStagedVertexPutLocked(
 		_, applied, _ := c.planVerticesIfAbsentLocked(items, ts, true, now, outcomes, before)
 		return applied
 	}
-	applied, _ := planVerticesHLC(items, c.vertexWriteAdmissionLocked(ts, before))
+	applied, _ := planVerticesHLC(items, c.vertexWriteAdmissionLocked(ts, before, now))
 	if outcomes == nil {
 		return applied
 	}
@@ -368,7 +373,7 @@ func (tx *VertexPutTransaction[S, T]) Abort() {
 	if tx == nil || tx.closed {
 		return
 	}
-	tx.stagedMutationLifecycle.abort(tx.stage.rollbackWithEvictionsLocked, tx.stage.release)
+	tx.abort(tx.stage.rollbackLocked, tx.stage.release)
 }
 
 // IndexedVertexDelete identifies one causally admitted Delete request item.
@@ -615,7 +620,7 @@ func (c *GraphCache[S, T]) planExactVertexDeleteLocked(
 			_, _, present[key], _ = c.vertices.PeekResident(key)
 		}
 	}
-	allowed := c.vertexWriteAdmissionLocked(ts, before)
+	allowed := c.vertexWriteAdmissionLocked(ts, before, c.applicationTime())
 	for i, key := range keys {
 		if !allowed(key) {
 			continue
@@ -650,5 +655,5 @@ func (tx *VertexDeleteTransaction[S, T]) Abort() {
 	if tx == nil || tx.closed {
 		return
 	}
-	tx.stagedMutationLifecycle.abort(tx.stage.rollbackWithEvictionsLocked, tx.stage.release)
+	tx.abort(tx.stage.rollbackLocked, tx.stage.release)
 }

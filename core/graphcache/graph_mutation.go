@@ -26,7 +26,7 @@ var (
 // to Edges; the public protocol adds the Vertex item count to those indexes.
 type GraphMutationResult[S comparable, T any] struct {
 	Vertices VertexPutStageResult[S, T]
-	Edges    EdgeAddStageResult[S]
+	Edges    []EdgeAddOutcome
 }
 
 // GraphMutationTransaction owns one graph visibility cut. Commit only releases
@@ -36,7 +36,6 @@ type GraphMutationTransaction[S comparable, T any] struct {
 	mixed  *stagedGraphMutation[S, T]
 	vertex *VertexPutTransaction[S, T]
 	edge   *stagedEdgeAdd[S, T]
-	edges  []EdgeItem[S]
 	stagedMutationLifecycle
 }
 
@@ -98,14 +97,13 @@ func (c *GraphCache[S, T]) beginGraphMutation(ctx context.Context, vertices []Ve
 	}
 	mixed.edges = append([]EdgeItem[S](nil), edges...)
 	for i := range mixed.edges {
-		mixed.edges[i].RequireLiveEndpoints = local
 		mixed.edges[i].NoEndpointCreation = true
 	}
 	vertex, err := c.beginVertexPut(ctx, vertices, ts, false, local, false, mixed)
 	if err != nil {
 		return nil, err
 	}
-	return &GraphMutationTransaction[S, T]{vertex: vertex, edge: mixed.edgeStage, edges: mixed.edges, mixed: mixed}, nil
+	return &GraphMutationTransaction[S, T]{vertex: vertex, edge: mixed.edgeStage, mixed: mixed}, nil
 }
 
 func (m *stagedGraphMutation[S, T]) unionKeys(vertices []VertexItem[S, T]) []S {
@@ -175,7 +173,7 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 		if bucket := c.edges.bucket(edge.Tail, edge.Head); bucket != nil {
 			bucket.mu.Lock()
 			if bucket.cold {
-				rows += bucket.storedCount
+				rows += bucket.stored.Count
 			} else {
 				rows += len(bucket.values)
 			}
@@ -213,13 +211,7 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 }
 
 func (tx *GraphMutationTransaction[S, T]) Result() GraphMutationResult[S, T] {
-	accepted := make([]IndexedEdgeAdd[S], 0, len(tx.edge.accepted))
-	for i, ok := range tx.edge.accepted {
-		if ok {
-			accepted = append(accepted, IndexedEdgeAdd[S]{Index: i, Item: tx.edges[i]})
-		}
-	}
-	return GraphMutationResult[S, T]{Vertices: tx.vertex.Result(), Edges: EdgeAddStageResult[S]{Effective: append([]float32(nil), tx.edge.effective...), Accepted: accepted}}
+	return GraphMutationResult[S, T]{Vertices: tx.vertex.Result(), Edges: tx.edge.outcomes()}
 }
 
 func (tx *GraphMutationTransaction[S, T]) Commit() {

@@ -22,6 +22,7 @@ type graphRead struct {
 	cut     *graphstore.ReadView
 	rows    *graphstore.Rows[string, *pb.Vertex]
 	now     time.Time
+	scope   *graphcache.QueryView
 }
 
 func graphReadError(err error) error {
@@ -47,8 +48,8 @@ func (s *Executor) storedTraversalError(err error) error {
 	return graphReadError(err)
 }
 
-func (r graphRead) traversal(ctx context.Context, budget graphcache.PPRWorkBudget) *graphcache.StoredTraversal[*pb.Vertex] {
-	return graphcache.NewStoredTraversal(r.rows, r.cut, r.now, graphcache.AdmittedQueryView(ctx), budget)
+func (r graphRead) traversal(budget graphcache.PPRWorkBudget) *graphcache.StoredTraversal[*pb.Vertex] {
+	return graphcache.NewStoredTraversal(r.rows, r.cut, r.now, r.scope, budget)
 }
 
 func (s *Executor) withTraversal(ctx context.Context, weighting graphcache.EdgeWeighting, budget graphcache.PPRWorkBudget, cached func() error, stored func(*graphcache.StoredTraversal[*pb.Vertex]) error) error {
@@ -56,7 +57,7 @@ func (s *Executor) withTraversal(ctx context.Context, weighting graphcache.EdgeW
 		if read.cut == nil {
 			return cached()
 		}
-		traversal := read.traversal(ctx, budget)
+		traversal := read.traversal(budget)
 		if err := traversal.PrepareWeighting(weighting); err != nil {
 			return s.storedTraversalError(err)
 		}
@@ -81,7 +82,7 @@ func (s *Executor) withGraphRows(ctx context.Context, capture func(graphRead) er
 			return graphReadError(err)
 		}
 		defer cut.Close()
-		return capture(graphRead{cut: cut, rows: rows, now: time.Now()})
+		return capture(graphRead{cut: cut, rows: rows, now: time.Now(), scope: graphcache.AdmittedQueryView(ctx)})
 	})
 }
 
@@ -123,13 +124,12 @@ func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit i
 		more, _ := r.backend.ScanByPrefixPage(ctx, prefix, after, limit, reverse, func(_ string, key string, v *pb.Vertex) bool { emit(key, v); return true })
 		return more, ctxToConnect(ctx.Err())
 	}
-	scope := graphcache.AdmittedQueryView(ctx)
 	var cursor *string
 	if after != "" {
 		cursor = &after
 	}
 	n := 0
-	for interval := range scope.Ranges(prefix, false, reverse) {
+	for interval := range r.scope.Ranges(prefix, false, reverse) {
 		for row, err := range r.rows.LiveVertexRange(ctx, r.cut.Snapshot, r.cut.Generation, interval.Lower, interval.Upper, cursor, reverse, keysOnly, r.now) {
 			if err != nil {
 				return false, graphReadError(err)
@@ -168,27 +168,26 @@ func (r graphRead) edgePage(ctx context.Context, tailPrefix, headPrefix, afterTa
 
 func (r graphRead) scopedEdges(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string) iter.Seq2[graphstore.FoldedEdge[string], error] {
 	return func(yield func(graphstore.FoldedEdge[string], error) bool) {
-		scope := graphcache.AdmittedQueryView(ctx)
-		for tails := range scope.Ranges(tailPrefix, true, false) {
+		for tails := range r.scope.Ranges(tailPrefix, true, false) {
 			for tail, err := range r.rows.EdgeTailsRange(ctx, r.cut.Snapshot, r.cut.Generation, max(afterTail, tails.Lower), tails.Upper) {
 				if err != nil {
 					yield(graphstore.FoldedEdge[string]{}, err)
 					return
 				}
-				if !scope.Vertex(tail) {
+				if !r.scope.Vertex(tail) {
 					continue
 				}
 				var cursor *string
 				if tail == afterTail && afterHead != "" {
 					cursor = &afterHead
 				}
-				for heads := range scope.Ranges(headPrefix, true, false) {
+				for heads := range r.scope.Ranges(headPrefix, true, false) {
 					for head, err := range r.rows.EdgeHeadsRange(ctx, r.cut.Snapshot, r.cut.Generation, tail, heads.Lower, heads.Upper, cursor) {
 						if err != nil {
 							yield(graphstore.FoldedEdge[string]{}, err)
 							return
 						}
-						if !scope.Edge(tail, head) {
+						if !r.scope.Edge(tail, head) {
 							continue
 						}
 						d, err := r.rows.EdgeAt(ctx, r.cut.Snapshot, r.cut.Generation, graphstore.EdgeKey[string]{Tail: tail, Head: head}, r.now)

@@ -46,9 +46,9 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 			rows.PutVertex(w, g, "y", graphstore.Vertex[string]{Value: "head"}),
 			rows.PutVertex(w, g, "startup", graphstore.Vertex[string]{Value: "old", HLC: old, Expiration: start}),
 			rows.PutVertex(w, g, "tick", graphstore.Vertex[string]{Value: "old", HLC: old, Expiration: deadline}),
-			rows.PutEdge(w, g, pair, graphstore.Edge{LastOrdinal: 8, Base: &graphstore.Source{Weight: 1}}),
-			rows.PutEdge(w, g, startupEdge, graphstore.Edge{HLC: old, Base: &graphstore.Source{Weight: 1, Expiration: start}}),
-			rows.PutEdge(w, g, tickEdge, graphstore.Edge{HLC: old, Base: &graphstore.Source{Weight: 1, Expiration: deadline}}),
+			putTestResetEdge(rows, w, g, pair, graphstore.Edge{LastOrdinal: 8}, graphstore.Source{Weight: 1}),
+			putTestResetEdge(rows, w, g, startupEdge, graphstore.Edge{HLC: old}, graphstore.Source{Weight: 1, Expiration: start}),
+			putTestResetEdge(rows, w, g, tickEdge, graphstore.Edge{HLC: old}, graphstore.Source{Weight: 1, Expiration: deadline}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: 100, Expiration: start}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 7}, graphstore.Source{Weight: 10, Expiration: deadline}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 8}, graphstore.Source{Weight: 4}),
@@ -115,13 +115,8 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 	if online {
 		// The bounded path and clock-rollback reads must not hydrate an
 		// entire cold bucket to prune one row or fold the surviving rows.
-		load := w.load
-		w.load = func(summaryAt *time.Time) (storedWeight, error) {
-			if summaryAt == nil {
-				t.Fatal("online expiry hydrated a cold bucket")
-			}
-			return load(summaryAt)
-		}
+		reader := w.reader
+		w.reader = summaryOnlyReader{reader, t}
 		gate := func(commit func() error) error { return commit() }
 		if vertices, edges, dangling, err := c.reclaimOnlineStorage(t.Context(), gate, now); err != nil || vertices != 1 || edges != 1 || dangling != 0 {
 			t.Fatalf("online expired vertices=%d edges=%d dangling=%d err=%v", vertices, edges, dangling, err)
@@ -130,7 +125,7 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 		if value, _, found := w.snapshotAt(now); !found || value != 5 || w.values != nil {
 			t.Fatalf("cold bucket rollback scan returned %v %v", value, found)
 		}
-		w.load = load
+		w.reader = reader
 	} else {
 		if n := c.flushVerticesAt(now); n != 1 {
 			t.Fatalf("expired %d vertices", n)
@@ -169,7 +164,7 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 			t.Fatalf("expired contribution tombstone found=%v err=%v", found, err)
 		}
 		e, found, err := rows.GetEdge(s, g, pair)
-		if err != nil || !found || e.LastOrdinal != 8 || e.Base == nil || e.Base.Weight != 1 {
+		if err != nil || !found || e != (graphstore.Edge{LastOrdinal: 8}) {
 			t.Fatalf("edge = %+v, %v, %v", e, found, err)
 		}
 		var ordinals []uint64
@@ -177,9 +172,12 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 			if err != nil {
 				return err
 			}
+			if entry.ID.IsReset() && entry.Source.Weight != 1 {
+				t.Fatalf("reset weight = %v", entry.Source.Weight)
+			}
 			ordinals = append(ordinals, entry.ID.Ordinal)
 		}
-		if len(ordinals) != 1 || ordinals[0] != 8 {
+		if len(ordinals) != 2 || ordinals[0] != 0 || ordinals[1] != 8 {
 			t.Fatalf("surviving ordinals %v", ordinals)
 		}
 		return nil
@@ -215,7 +213,7 @@ func TestOnlineStorageStructuralExpiryRechecksEndpoint(t *testing.T) {
 			rows.PutEdge(w, g, pair, graphstore.Edge{LastOrdinal: 3}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: 2}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 3}, graphstore.Source{Weight: 3}),
-			rows.PutEdge(w, g, dangling, graphstore.Edge{Base: &graphstore.Source{Weight: 1}}),
+			putTestResetEdge(rows, w, g, dangling, graphstore.Edge{}, graphstore.Source{Weight: 1}),
 		)
 	}); err != nil {
 		t.Fatal(err)

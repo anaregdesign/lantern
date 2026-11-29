@@ -22,7 +22,52 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestStagedPublicationAcquisitionPanicReleasesCuts(t *testing.T) {
+	for _, stage := range []string{"origin_lock_wait", "receipt_begin"} {
+		t.Run(stage, func(t *testing.T) {
+			s := &Executor{}
+			func() {
+				defer func() {
+					if got := recover(); got != stage {
+						t.Fatalf("acquisition panic = %v", got)
+					}
+				}()
+				pub := stagedPublication{service: s, observe: func(_ context.Context, point string) {
+					if point == stage {
+						panic(point)
+					}
+				}}
+				defer pub.leave()
+				_ = pub.enterLocal(t.Context())
+			}()
+			if !s.replicationCutMu.TryLock() {
+				t.Fatal("replication cut remained locked")
+			}
+			defer s.replicationCutMu.Unlock()
+			if !s.receiptOriginCutMu.TryLock() {
+				t.Fatal("origin cut remained locked")
+			}
+			s.receiptOriginCutMu.Unlock()
+		})
+	}
+}
+
 func TestStagedPublicationRecoveryClassification(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want publicationDisposition
+	}{
+		{nil, publicationPublished},
+		{&mutationlog.DefiniteWALAbort{Cause: mutationlog.ErrSeqExhausted}, publicationNotApplied},
+		{mutationlog.ErrPublicationInterrupted, publicationInterrupted},
+		{errors.Join(mutationlog.ErrWALIndeterminate, mutationlog.ErrPublicationInterrupted), publicationIndeterminate},
+		{&mutationlog.DefiniteWALAbort{Cause: mutationlog.ErrPublicationInterrupted}, publicationIndeterminate},
+	} {
+		if got := classifyPublication(tc.err); got != tc.want {
+			t.Errorf("classifyPublication(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+
 	for _, uncertainty := range []error{mutationlog.ErrWALIndeterminate, mutationlog.ErrPublicationInterrupted} {
 		for _, err := range []error{&mutationlog.DefiniteWALAbort{Cause: uncertainty},
 			fmt.Errorf("wrapped abort: %w", &mutationlog.DefiniteWALAbort{Cause: uncertainty})} {
@@ -117,7 +162,7 @@ func TestStagedPublicationWALSentinelAcrossAdapters(t *testing.T) {
 						}
 						err := invoke()
 						wantCode := connect.CodeUnavailable
-						if errors.Is(failure.cause, mutationlog.ErrSeqExhausted) && (operation != "graph mutation" || !failure.uncertain) {
+						if errors.Is(failure.cause, mutationlog.ErrSeqExhausted) && !failure.uncertain {
 							wantCode = connect.CodeResourceExhausted
 						}
 						if writes != 1 || connect.CodeOf(err) != wantCode ||
@@ -148,7 +193,7 @@ func TestStagedPublicationWALSentinelAcrossAdapters(t *testing.T) {
 						}
 						if relay {
 							pending := f.service.pendingMutations[originID][1]
-							if pending == nil || pending.receipts != attempted {
+							if pending == nil || pending.localReceipt != attempted {
 								t.Fatal("relay lost exact receiver-local WAL evidence")
 							}
 						}
@@ -596,7 +641,7 @@ func TestStagedPublicationLostAcknowledgementFencesAndPreservesOriginalEvidence(
 			f := newReceiptVertexPutFixture(t, wal, hlc.NodeID{0x74}, 8, nil)
 			call := receiptVertexPutTestCall(t, f.epoch, 0x79, true,
 				&pb.Vertex{Key: "durable", Value: &pb.Vertex_String_{String_: "original"}})
-			if _, err := f.coordinator.Commit(t.Context(), call); !errors.Is(err, mutationlog.ErrWALIndeterminate) {
+			if _, err := f.coordinator.commitVertexPut(t.Context(), call); !errors.Is(err, mutationlog.ErrWALIndeterminate) {
 				t.Fatalf("lost acknowledgement = %v", err)
 			}
 			if _, live := f.cache.GetVertex("durable"); live || f.log.Len() != 0 || f.store.Stats().Entries != 0 || !f.service.receiptCommitFaulted {

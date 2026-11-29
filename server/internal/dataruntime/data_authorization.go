@@ -69,17 +69,17 @@ func (s *Executor) denyVertexLifecycle(ctx context.Context, physical string) boo
 		return false
 	}
 	admission, known := security.AdmissionFromContext(ctx)
-	logical, err := keyspace.LogicalKey(physical)
-	return !known || err != nil || !admission.Access().Allows(security.VertexDelete, logical)
+	logical, err := keyspace.PhysicalKey(physical).Decode()
+	return !known || err != nil || !admission.Access().Allows(security.VertexDelete, string(logical))
 }
 func (s *Executor) denyEdgeLifecycle(ctx context.Context, tail, head string) bool {
 	if !s.dataAuthorization {
 		return false
 	}
 	admission, known := security.AdmissionFromContext(ctx)
-	logicalTail, tailError := keyspace.LogicalKey(tail)
-	logicalHead, headError := keyspace.LogicalKey(head)
-	return !known || tailError != nil || headError != nil || !admission.Access().AllowsEdge(security.EdgeDelete, logicalTail, logicalHead)
+	logicalTail, tailError := keyspace.PhysicalKey(tail).Decode()
+	logicalHead, headError := keyspace.PhysicalKey(head).Decode()
+	return !known || tailError != nil || headError != nil || !admission.Access().AllowsEdge(security.EdgeDelete, string(logicalTail), string(logicalHead))
 }
 
 func admissionAccess(a *security.Admission) *security.Access {

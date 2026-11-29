@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // ScanByPrefix iterates every live vertex whose projected key starts with
@@ -85,6 +86,7 @@ func (c *GraphCache[S, T]) ScanByPrefixPage(ctx context.Context, prefix, after s
 		// cannot mutate the cache here \u2014 the visitor runs AFTER the
 		// lock is released to avoid sync.RWMutex reentrancy deadlocks
 		// (see method doc and #202).
+		now := time.Now()
 		collect := func(projected string) bool {
 			if err := ctx.Err(); err != nil {
 				return false
@@ -96,7 +98,7 @@ func (c *GraphCache[S, T]) ScanByPrefixPage(ctx context.Context, prefix, after s
 				// rather than crash.
 				return true
 			}
-			value, ok := c.vertices.Get(key)
+			value, ok := c.vertices.GetAt(key, now)
 			if !ok {
 				// TTL expired between radix insert and snapshot but
 				// the async Flush has not run yet; consistent with
@@ -151,16 +153,13 @@ func (c *GraphCache[S, T]) CountByPrefixContext(ctx context.Context, prefix stri
 	if c.prefixExtract == nil {
 		return 0
 	}
+	now := time.Now()
 	count := 0
 	c.walkVertexPrefix(ctx, prefix, "", true, false, false, func(projected string) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		// resolveProjected confirms the key against the live vertex cache
-		// (vertices.Has for the string instantiation), so a stale radix
-		// posting for an expired-but-not-flushed or already-deleted vertex is
-		// not counted — mirroring ScanByPrefix.
-		if _, ok := c.resolveProjected(projected); ok {
+		if key, ok := c.resolveProjected(projected); ok && c.vertices.HasAt(key, now) {
 			count++
 		}
 		return true
@@ -255,12 +254,13 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 
 // Collect first because on-eviction index updates take the radix write lock.
 func (c *GraphCache[S, T]) cachedPrefixDeleteVictimsLocked(ctx context.Context, prefix string, limit uint64) []S {
+	now := time.Now()
 	var victims []S
 	c.walkVertexPrefix(ctx, prefix, "", true, false, false, func(projected string) bool {
 		if ctx.Err() != nil || limit > 0 && uint64(len(victims)) >= limit {
 			return false
 		}
-		if key, ok := c.resolveProjected(projected); ok {
+		if key, ok := c.resolveProjected(projected); ok && c.vertices.HasAt(key, now) {
 			victims = append(victims, key)
 		}
 		return true
@@ -280,15 +280,7 @@ func (c *GraphCache[S, T]) resolveProjected(projected string) (S, bool) {
 	// instantiation compiles for non-string S without a build tag.
 	var zero S
 	if _, isString := any(zero).(string); isString {
-		anyKey := any(projected)
-		key, _ := anyKey.(S)
-		// Confirm via the live vertex cache rather than trusting the
-		// projection blindly; this also doubles as the TTL liveness
-		// check the caller needs.
-		if c.vertices.Has(key) {
-			return key, true
-		}
-		return zero, false
+		return any(projected).(S), true
 	}
 	// Slow path: dictionary scan. Only reachable if someone enabled the
 	// prefix index on a non-string S; we keep it for completeness rather

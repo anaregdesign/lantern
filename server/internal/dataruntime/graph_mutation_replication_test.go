@@ -42,7 +42,7 @@ func TestGraphMutationDefiniteAbortThenOtherOrigin(t *testing.T) {
 		if !reflect.DeepEqual(before, receiver.cache.SnapshotReplication()) || receiver.log.Len() != 0 || receiver.coordinator.store.Stats().Entries != 0 || receiver.service.LocalSeq(originTime.NodeID) != 0 {
 			t.Fatal("definite abort published graph, receipts, WAL or origin prefix")
 		}
-		provisional := receiver.service.pendingMutations[originTime.NodeID][1].receipts.(*graphMutationEnvelope)
+		provisional := receiver.service.pendingMutations[originTime.NodeID][1].localReceipt.(*graphMutationEnvelope)
 		newer := originTime
 		newer.Logical++
 		newer.NodeID[0] ^= 0x40
@@ -99,7 +99,7 @@ func TestGraphMutationUnattemptedProjectionDoesNotDropOriginEffects(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		pending := &pendingMutation{receipt: origin, receipts: provisional}
+		pending := &pendingMutation{receipt: origin, localReceipt: provisional}
 		if err := receiver.service.commitReplicatedGraphMutation(t.Context(), ts.NodeID, 1, ts, pending); err != nil {
 			t.Fatal(err)
 		}
@@ -175,14 +175,10 @@ func TestGraphMutationSubscribeRequiresExplicitAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	svc := runtime.NewExecutor(nil)
 	if _, err := log.Append(original, stamp); err != nil {
 		t.Fatal(err)
 	}
-	peer, err := runtime.NewReplication(svc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	peer := runtime.Replication()
 	frames := make(chan *pb.SubscribeResponse, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()

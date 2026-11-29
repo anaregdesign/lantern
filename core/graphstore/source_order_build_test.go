@@ -26,11 +26,11 @@ func TestEnsureSourceOrderRetriesAndRejectsDivergence(t *testing.T) {
 	id := SourceID{ContribID: [24]byte{3}}
 	var order []byte
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
-		pair, err := rows.edgeTuple(gen, sourceFamily, key)
+		pair, err := rows.sourceTuple(gen, sourceFamily, key, id)
 		if err != nil {
 			return err
 		}
-		order, err = sourceOrderKey(pair, source.HLC, id)
+		order, err = pair.orderKey(source.HLC)
 		if err != nil {
 			return err
 		}

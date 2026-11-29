@@ -3,7 +3,6 @@ package graphcache
 import (
 	"context"
 	"errors"
-	"math"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -119,20 +118,13 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 			return nil
 		}
 	}
-	var edge graphstore.Edge
-	var sources map[graphstore.SourceID]graphstore.Source
-	if bucket != nil {
-		edge, sources = storageEdge(bucket)
-	}
-	if len(sources) == 0 {
+	if bucket == nil {
 		if err := rows.DeleteSources(ctx, snapshot, batch, generation, k); err != nil {
 			return err
 		}
-		if bucket == nil {
-			return rows.DeleteEdge(batch, generation, k)
-		}
-		return rows.PutEdge(batch, generation, k, edge)
+		return rows.DeleteEdge(batch, generation, k)
 	}
+	edge, sources := storageEdge(bucket)
 	for entry, err := range rows.Sources(ctx, snapshot, generation, k) {
 		if err != nil {
 			return err
@@ -141,7 +133,7 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 		var after *graphstore.Source
 		if keep {
 			delete(sources, entry.ID)
-			if sameStoredSource(entry.Source, next) {
+			if entry.Source.Equal(next) {
 				continue
 			}
 			after = &next
@@ -164,19 +156,10 @@ func storageEdge(bucket *weight) (graphstore.Edge, map[graphstore.SourceID]graph
 	edge := graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}
 	sources := make(map[graphstore.SourceID]graphstore.Source, len(bucket.values))
 	for _, v := range bucket.values {
-		source := v.storedSource()
-		if v.contribID.IsZero() && v.ordinal == 0 {
-			edge.Base = &source
-			continue
-		}
-		id := graphstore.SourceID{ContribID: v.contribID, Ordinal: v.ordinal}
-		sources[id] = source
+		entry := v.sourceEntry()
+		sources[entry.ID] = entry.Source
 	}
 	return edge, sources
-}
-
-func sameStoredSource(a, b graphstore.Source) bool {
-	return math.Float32bits(a.Weight) == math.Float32bits(b.Weight) && a.Expiration.Equal(b.Expiration) && a.HLC == b.HLC && a.DerivedAggregate == b.DerivedAggregate
 }
 
 var errStorageStageClosed = errors.New("graphcache: storage capture requires an applied, open graph transaction")

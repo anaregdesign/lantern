@@ -35,11 +35,8 @@ func certifiedSnapshotInstallerRuntime(
 		t.Fatal(err)
 	}
 	t.Cleanup(cleanup)
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	replicationService, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	replicationService := runtime.Replication()
 	certified, err := NewRuntimeCertified(runtime, primary, replicationService, NetConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -160,7 +157,7 @@ func TestSnapshotInstallerSelectionRejectsRuntimeModeMismatch(t *testing.T) {
 func TestSnapshotInstallerSelectionRejectsForeignCertifiedIdentity(t *testing.T) {
 	config := ReceiptConfig{Mode: ReceiptModeGraphOnly}
 	runtime, primary, certified := certifiedSnapshotInstallerRuntime(t, config)
-	foreignPrimary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
+	foreignRuntime, foreignPrimary, _ := certifiedSnapshotInstallerRuntime(t, config)
 	if selection, err := NewSnapshotInstallerSelection(
 		config,
 		GraphSnapshotSpoolConfig{},
@@ -175,7 +172,6 @@ func TestSnapshotInstallerSelectionRejectsForeignCertifiedIdentity(t *testing.T)
 		t.Fatalf("foreign primary selection = %v, %v", selection, err)
 	}
 
-	foreignRuntime, _, _ := certifiedSnapshotInstallerRuntime(t, config)
 	if selection, err := NewSnapshotInstallerSelection(
 		config,
 		GraphSnapshotSpoolConfig{},

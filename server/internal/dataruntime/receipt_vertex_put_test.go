@@ -73,7 +73,7 @@ type receiptVertexPutWALFunc func(mutationlog.Entry) error
 func (f receiptVertexPutWALFunc) Write(entry mutationlog.Entry) error { return f(entry) }
 
 type receiptVertexPutFixture struct {
-	coordinator *vertexPutReceiptCoordinator
+	coordinator *receiptCoordinator
 	service     *Executor
 	cache       *graphcache.GraphCache[string, *pb.Vertex]
 	log         *mutationlog.Log
@@ -105,7 +105,7 @@ func newReceiptVertexPutFixture(
 	service := NewExecutor(cache).
 		WithReplication(log, hlc.New(node, hlc.Options{}), nil).
 		WithTombstoneTTL(time.Hour)
-	coordinator, err := newVertexPutReceiptCoordinator(service, store)
+	coordinator, err := service.bindReceiptStore(store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestVertexPutReceiptCoordinatorPreservesExactOutcomesAndRetry(t *testing.T)
 		pb.PutOutcome_PUT_OUTCOME_SUPERSEDED,
 		pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET,
 	}
-	response, err := f.coordinator.Commit(context.Background(), call)
+	response, err := f.coordinator.commitVertexPut(context.Background(), call)
 	if err != nil || !slices.Equal(response.GetOutcomes(), want) {
 		t.Fatalf("Commit = (%v, %v), want %v", response, err, want)
 	}
@@ -368,7 +368,7 @@ func TestVertexPutReceiptCoordinatorPreservesExactOutcomesAndRetry(t *testing.T)
 		envelope.Accepted[1].Outcome != graphcache.PutOutcomeExpired {
 		t.Fatalf("accepted projection = %#v", envelope)
 	}
-	retry, err := f.coordinator.Commit(context.Background(), call)
+	retry, err := f.coordinator.commitVertexPut(context.Background(), call)
 	if err != nil || !slices.Equal(retry.GetOutcomes(), want) || f.log.Len() != 1 {
 		t.Fatalf("duplicate retry = (%v, %v), log=%d", retry, err, f.log.Len())
 	}
@@ -381,14 +381,14 @@ func TestVertexPutReceiptCoordinatorPreservesExactOutcomesAndRetry(t *testing.T)
 	conflict := call
 	conflict.Items = append([]receiptVertexPutItem(nil), call.Items...)
 	conflict.Items[0].Vertex = &pb.Vertex{Key: "new", Value: &pb.Vertex_String_{String_: "changed"}}
-	if _, err := f.coordinator.Commit(context.Background(), conflict); connect.CodeOf(err) != connect.CodeInvalidArgument {
+	if _, err := f.coordinator.commitVertexPut(context.Background(), conflict); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("intent conflict = %v, want InvalidArgument", err)
 	}
 
 	noOp := receiptVertexPutTestCall(t, f.epoch, 0x12, true,
 		&pb.Vertex{Key: "existing", Value: &pb.Vertex_String_{String_: "still-blocked"}},
 	)
-	noOpResponse, err := f.coordinator.Commit(context.Background(), noOp)
+	noOpResponse, err := f.coordinator.commitVertexPut(context.Background(), noOp)
 	if err != nil || !slices.Equal(noOpResponse.GetOutcomes(),
 		[]pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET}) {
 		t.Fatalf("all-no-op Commit = (%v, %v)", noOpResponse, err)
@@ -410,7 +410,7 @@ func TestVertexPutReceiptRelayMaximumBoundsSparseFollower(t *testing.T) {
 		Expiration: timestamppb.New(time.Now().Add(time.Hour)),
 	}
 	call := receiptVertexPutTestCall(t, origin.epoch, 0x91, false, vertex)
-	if _, err := origin.coordinator.Commit(context.Background(), call); err != nil {
+	if _, err := origin.coordinator.commitVertexPut(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
 	wire, err := origin.log.RetainedEntries()[0].Op.(*vertexPutReceiptEnvelope).ReplicationMutation()
@@ -450,8 +450,7 @@ func TestVertexPutReceiptRelayMaximumBoundsSparseFollower(t *testing.T) {
 		t.Fatal(err)
 	}
 	rejected := newReceiptVertexPutFixture(t, nil, hlc.NodeID{0x93}, 8, nil)
-	rejected.service.replicationFrameCertified = true
-	rejected.service.replicationSendMaxBytes = maximalSize - 1
+	rejected.service.frames = &certifiedReplicationFrames{maxBytes: maximalSize - 1}
 	if err := rejected.service.ApplyMutation(context.Background(), sparseWire); connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("one-byte-under sparse Vertex Put relay = %v, want ResourceExhausted", err)
 	}
@@ -462,8 +461,7 @@ func TestVertexPutReceiptRelayMaximumBoundsSparseFollower(t *testing.T) {
 	}
 
 	exact := newReceiptVertexPutFixture(t, nil, hlc.NodeID{0x94}, 8, nil)
-	exact.service.replicationFrameCertified = true
-	exact.service.replicationSendMaxBytes = maximalSize
+	exact.service.frames = &certifiedReplicationFrames{maxBytes: maximalSize}
 	if err := exact.service.ApplyMutation(context.Background(), sparseWire); err != nil {
 		t.Fatalf("exact-fit sparse Vertex Put relay: %v", err)
 	}
@@ -484,7 +482,7 @@ func TestVertexPutReceiptCoordinatorRejectsBeforeGraphOrLog(t *testing.T) {
 			Group: mutationreceipt.GroupID{0x20},
 			Items: make([]receiptVertexPutItem, receiptVertexWALMaxItems+1),
 		}
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		if _, err := f.coordinator.commitVertexPut(context.Background(), call); connect.CodeOf(err) != connect.CodeInvalidArgument {
 			t.Fatalf("batch-limit rejection = %v, want InvalidArgument", err)
 		}
 		if f.log.Len() != 0 || f.store.Stats().Entries != 0 {
@@ -496,7 +494,7 @@ func TestVertexPutReceiptCoordinatorRejectsBeforeGraphOrLog(t *testing.T) {
 		f := newReceiptVertexPutFixture(t, nil, hlc.NodeID{0x74}, 1, nil)
 		call := receiptVertexPutTestCall(t, f.epoch, 0x21, false,
 			&pb.Vertex{Key: "one"}, &pb.Vertex{Key: "two"})
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		if _, err := f.coordinator.commitVertexPut(context.Background(), call); connect.CodeOf(err) != connect.CodeResourceExhausted {
 			t.Fatalf("capacity rejection = %v, want ResourceExhausted", err)
 		}
 		if _, live := f.cache.GetVertex("one"); live || f.log.Len() != 0 ||
@@ -521,7 +519,7 @@ func TestVertexPutReceiptCoordinatorRejectsBeforeGraphOrLog(t *testing.T) {
 			},
 			&pb.Vertex{Key: "invalid", Value: &pb.Vertex_Timestamp{}},
 		)
-		_, err := f.coordinator.Commit(context.Background(), call)
+		_, err := f.coordinator.commitVertexPut(context.Background(), call)
 		if connect.CodeOf(err) != connect.CodeInvalidArgument ||
 			errors.Is(err, errReceiptVertexWALCapacity) {
 			t.Fatalf("semantic invalid input = %v, want InvalidArgument before WAL capacity", err)
@@ -548,7 +546,7 @@ func TestVertexPutReceiptCoordinatorRejectsBeforeGraphOrLog(t *testing.T) {
 				String_: strings.Repeat("x", receiptVertexWALMaxBytes/2),
 			},
 		})
-		_, err := f.coordinator.Commit(context.Background(), call)
+		_, err := f.coordinator.commitVertexPut(context.Background(), call)
 		if connect.CodeOf(err) != connect.CodeResourceExhausted ||
 			!errors.Is(err, errReceiptVertexWALCapacity) {
 			t.Fatalf("WAL capacity rejection = %v, want ResourceExhausted capacity error", err)
@@ -576,7 +574,7 @@ func TestVertexPutReceiptCoordinatorRejectsBeforeGraphOrLog(t *testing.T) {
 			})
 		call := receiptVertexPutTestCall(t, f.epoch, 0x22, false,
 			&pb.Vertex{Key: "search", Value: &pb.Vertex_String_{String_: "oversized"}})
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		if _, err := f.coordinator.commitVertexPut(context.Background(), call); connect.CodeOf(err) != connect.CodeResourceExhausted {
 			t.Fatalf("search rejection = %v, want ResourceExhausted", err)
 		}
 		if _, live := f.cache.GetVertex("search"); live || f.log.Len() != 0 ||
@@ -598,7 +596,7 @@ func TestVertexPutReceiptCoordinatorWALFailureSemantics(t *testing.T) {
 		f := newReceiptVertexPutFixture(t, wal, hlc.NodeID{0x76}, 8, nil)
 		call := receiptVertexPutTestCall(t, f.epoch, 0x31, false,
 			&pb.Vertex{Key: "definite", Value: &pb.Vertex_String_{String_: "value"}})
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
+		if _, err := f.coordinator.commitVertexPut(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("definite WAL failure = %v, want Unavailable", err)
 		}
 		if _, live := f.cache.GetVertex("definite"); live || f.log.Len() != 0 ||
@@ -606,7 +604,7 @@ func TestVertexPutReceiptCoordinatorWALFailureSemantics(t *testing.T) {
 			f.service.receiptCommitFaulted {
 			t.Fatal("definite WAL abort did not roll back exactly")
 		}
-		if _, err := f.coordinator.Commit(context.Background(), call); err != nil {
+		if _, err := f.coordinator.commitVertexPut(context.Background(), call); err != nil {
 			t.Fatalf("retry after definite abort: %v", err)
 		}
 	})
@@ -620,14 +618,14 @@ func TestVertexPutReceiptCoordinatorWALFailureSemantics(t *testing.T) {
 		)
 		call := receiptVertexPutTestCall(t, f.epoch, 0x32, false,
 			&pb.Vertex{Key: "ambiguous", Value: &pb.Vertex_String_{String_: "value"}})
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
+		if _, err := f.coordinator.commitVertexPut(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("ambiguous WAL failure = %v, want Unavailable", err)
 		}
 		if _, live := f.cache.GetVertex("ambiguous"); live || !f.service.receiptCommitFaulted ||
 			f.store.Stats().Entries != 0 || f.log.Len() != 0 {
 			t.Fatal("ambiguous WAL failure leaked state or did not fail-stop")
 		}
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		if _, err := f.coordinator.commitVertexPut(context.Background(), call); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 			t.Fatalf("post-ambiguity write = %v, want FailedPrecondition", err)
 		}
 		if _, _, err := f.coordinator.Lookup(call.Items[0].ID, time.Now()); connect.CodeOf(err) != connect.CodeFailedPrecondition {
@@ -651,7 +649,7 @@ func TestVertexPutReceiptMultiHopReconstructsOriginEffects(t *testing.T) {
 			Expiration: timestamppb.New(shortExpiration),
 		},
 	)
-	if _, err := a.coordinator.Commit(context.Background(), call); err != nil {
+	if _, err := a.coordinator.commitVertexPut(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
 	originEnvelope := a.log.RetainedEntries()[0].Op.(*vertexPutReceiptEnvelope)

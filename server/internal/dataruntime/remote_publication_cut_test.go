@@ -36,8 +36,8 @@ func applyReadOnlyDuplicate(t *testing.T, svc *Executor, m *pb.Mutation) error {
 	}
 	beforeStates := states()
 	var storeBefore any
-	if svc.receiptStore != nil {
-		storeBefore = svc.receiptStore.Stats()
+	if svc.ledger != nil {
+		storeBefore = svc.ledger.store.Stats()
 	}
 	done := make(chan error, 1)
 	go func() { done <- svc.ApplyMutation(ctx, m) }()
@@ -48,7 +48,7 @@ func applyReadOnlyDuplicate(t *testing.T, svc *Executor, m *pb.Mutation) error {
 			!reflect.DeepEqual(entries, svc.log.RetainedEntries()) || !reflect.DeepEqual(beforeStates, states()) {
 			t.Fatal("read-only proof changed publication/log/origin/pending state")
 		}
-		if svc.receiptStore != nil && !reflect.DeepEqual(storeBefore, svc.receiptStore.Stats()) {
+		if svc.ledger != nil && !reflect.DeepEqual(storeBefore, svc.ledger.store.Stats()) {
 			t.Fatal("read-only duplicate changed Store state/high-water")
 		}
 		return err

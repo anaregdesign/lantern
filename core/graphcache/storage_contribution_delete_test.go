@@ -78,10 +78,7 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	}
 	now = deadline
 	before := c.edges.bucket(pair.Tail, pair.Head)
-	before.load = func(*time.Time) (storedWeight, error) {
-		t.Error("exact contribution Delete loaded the entire bucket")
-		return storedWeight{}, errors.New("full bucket load")
-	}
+	before.reader = summaryOnlyReader{before.reader, t}
 	keys := []EdgeContributionKey[string]{requested, missing, requested, last}
 	storageKeys := StorageKeys[string]{Contributions: keys}
 	prepare := func() *EdgeContributionDeleteTransaction[string, string] {
@@ -124,7 +121,7 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	c.StoragePublished(storageKeys)
 	committed.Commit()
 	kept := c.edges.bucket(pair.Tail, pair.Head)
-	if kept == nil || !kept.cold || len(kept.values) != 0 || kept.storedCount != siblings || kept.storedSum != siblings || !kept.storedExpiry.Equal(deadline) {
+	if kept == nil || !kept.cold || len(kept.values) != 0 || kept.stored.Count != siblings || kept.stored.Weight != siblings || !kept.stored.Earliest.Equal(deadline) {
 		t.Fatalf("unexpected retained bucket: %+v", kept)
 	}
 	if c.edges.bucket(emptyPair.Tail, emptyPair.Head) != nil {

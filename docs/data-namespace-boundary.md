@@ -12,6 +12,13 @@ identities. Values and opaque credential/receipt bytes are never namespace-mappe
 Typed `sys:` images remain outside graph mutations, search statistics and public
 export. Internal apply, WAL and private snapshots operate on physical identities.
 
+The public descriptor adapter tags protobuf strings as `keyspace.LogicalKey` or
+`LogicalPrefix` on input and decodes `PhysicalKey` or `PhysicalPrefix` on
+output. The empty logical prefix encodes to `data:`. Exact identities must
+be nonempty in both directions. Private apply and restore validate physical
+identities directly. The schema test requires each reachable string field
+to have an explicit identity, prefix or opaque classification.
+
 Server admission captures one immutable policy cut before lookup or effect.
 Exact mixed-denied batches fail before any partial effect or existence disclosure.
 Collection queries translate logical Allow-minus-Deny scope to generic immutable

@@ -348,7 +348,7 @@ func TestReplicatedVertexTransactionsMayExceedLocalCausalLimit(t *testing.T) {
 		}
 	})
 
-	t.Run("origin-accepted Put ignores receiver presence", func(t *testing.T) {
+	t.Run("origin-accepted Put ignores receiver presence and origin lifecycle policy", func(t *testing.T) {
 		c := NewGraphCacheWithStaging[string, string](time.Hour)
 		if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(
 			[]VertexItem[string, string]{{Key: "key", Value: "receiver", Expiration: expiration}},
@@ -357,14 +357,14 @@ func TestReplicatedVertexTransactionsMayExceedLocalCausalLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		tx, err := c.BeginReplicatedVertexPut(
-			[]VertexItem[string, string]{{Key: "key", Value: "origin", Expiration: expiration}},
+			[]VertexItem[string, string]{{Key: "key", Value: "origin", Expiration: expiration.Add(-time.Minute), DenyLifecycleReduction: true, CaptureLifecycleReduction: true}},
 			hlc.Timestamp{WallNs: 20},
 		)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got := tx.Result(); !slices.Equal(got.Outcomes, []PutOutcome{PutOutcomeAppliedAndLive}) ||
-			len(got.Accepted) != 1 || got.Accepted[0].Index != 0 {
+			len(got.LifecycleReductions) != 0 || len(got.Accepted) != 1 || got.Accepted[0].Index != 0 {
 			tx.Abort()
 			t.Fatalf("replicated origin projection = %+v", got)
 		}

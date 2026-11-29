@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 )
@@ -109,4 +110,25 @@ func equalVertexTransactionAbortState(left, right vertexTransactionState) bool {
 	right.search.WriteLockAcquisitions = 0
 	right.search.Generation = 0
 	return reflect.DeepEqual(left, right)
+}
+
+// summaryOnlyReader flags accidental bucket hydration in operations intended
+// to read bounded summaries or stream retained rows from a pinned cut.
+type summaryOnlyReader struct {
+	weightReader
+	t *testing.T
+}
+
+func (r summaryOnlyReader) values() ([]weightValue, error) {
+	r.t.Helper()
+	r.t.Fatal("unexpected hydration of a cold edge bucket")
+	return nil, nil
+}
+
+// putTestResetEdge seeds the metadata and the weight produced by one Put.
+func putTestResetEdge[K comparable, V any](rows *graphstore.Rows[K, V], batch graphstore.Writer, gen uint64, key graphstore.EdgeKey[K], edge graphstore.Edge, reset graphstore.Source) error {
+	if err := rows.PutEdge(batch, gen, key, edge); err != nil {
+		return err
+	}
+	return rows.ReplaceSource(batch, gen, key, graphstore.SourceID{}, nil, &reset)
 }

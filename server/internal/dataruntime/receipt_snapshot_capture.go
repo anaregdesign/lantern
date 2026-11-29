@@ -34,10 +34,7 @@ type ReceiptWholeStateCapture struct {
 // ReceiptWholeStateSource binds a logical replication image to a single
 // executor, graph and receipt policy.
 type ReceiptWholeStateSource struct {
-	owner   *Executor
-	store   *mutationreceipt.Store
-	retired *retiredReceiptCatalogSlot
-	cache   *graphcache.GraphCache[string, *pb.Vertex]
+	owner   *receiptCoordinator
 	capture func(context.Context, mutationreceipt.Config) (ReceiptWholeStateCapture, error)
 }
 
@@ -53,65 +50,27 @@ func (c *ReceiptWholeStateSource) Capture(
 }
 
 func (c *ReceiptWholeStateSource) belongsTo(replication *Replication) bool {
-	if c == nil || c.owner == nil || c.store == nil || c.retired == nil || c.cache == nil ||
-		c.capture == nil || replication == nil {
+	if c == nil || c.owner == nil || c.capture == nil || replication == nil {
 		return false
 	}
-	backend, backendOK := replication.backend.(*graphcache.GraphCache[string, *pb.Vertex])
-	ownerBackend, ownerBackendOK := c.owner.cache.(*graphcache.GraphCache[string, *pb.Vertex])
-	originOwner, originOwnerOK := replication.origins.(*Executor)
-	runtimeSlotMatches := replication.runtime == nil ||
-		(replication.runtime.receipt != nil && replication.runtime.receipt.retired == c.retired)
-	return backendOK && ownerBackendOK && originOwnerOK &&
-		c.cache == backend && c.cache == ownerBackend &&
-		c.owner == originOwner &&
-		c.owner.log == replication.log &&
-		c.owner.clock == replication.clock &&
-		c.owner.runtime == replication.runtime &&
-		runtimeSlotMatches &&
-		c.owner.receiptStore == c.store &&
-		c.owner.receiptRetiredCatalog == c.retired &&
-		c.owner.receiptEdgeContributionDeleteCoordinator != nil &&
-		c.owner.receiptEdgeContributionDeleteCoordinator.service == c.owner &&
-		c.owner.receiptEdgeContributionDeleteCoordinator.cache == c.cache &&
-		c.owner.receiptEdgeContributionDeleteCoordinator.store == c.store
+	s := c.owner.service
+	return s != nil && s.receipts == c.owner && s.cache == c.owner.cache &&
+		replication.backend == c.owner.cache && replication.origins == s &&
+		replication.log == s.log && replication.clock == s.clock && replication.runtime == s.runtime
 }
 
-// NewReceiptWholeStateSource exposes only the executor's detached capture,
-// never its commit or status operations. Runtime certification constructs the
-// production instance shared by replication Snapshot and backup; direct
-// callers do not gain receipt admission or restore authority. The service
-// binds its first Store pointer and rejects a different one, even when the
-// replacement has the same epoch and policy.
-func NewReceiptWholeStateSource(s *Executor, store *mutationreceipt.Store) (*ReceiptWholeStateSource, error) {
-	coordinator, err := newEdgeDeleteReceiptCoordinator(s, store)
-	if err != nil {
-		return nil, err
+// ReceiptWholeStateSource exposes a detached capture of an already bound ledger.
+// Access leaves both mutation admission and public receipt activation untouched.
+func (s *Executor) ReceiptWholeStateSource() (*ReceiptWholeStateSource, error) {
+	if s == nil {
+		return nil, errors.New("receipt snapshot requires an executor")
 	}
-	s.replicationCutMu.Lock()
-	if s.receiptRetiredCatalog == nil {
-		s.receiptRetiredCatalog = &retiredReceiptCatalogSlot{}
+	s.replicationCutMu.RLock()
+	defer s.replicationCutMu.RUnlock()
+	if s.receipts == nil || s.runtime != nil && s.runtime.closed.Load() {
+		return nil, errors.New("receipt snapshot requires a live bound ledger")
 	}
-	retired := s.receiptRetiredCatalog
-	coordinator.retired = retired
-	s.replicationCutMu.Unlock()
-	if _, err := newVertexPutReceiptCoordinator(s, store); err != nil {
-		return nil, err
-	}
-	if _, err := newVertexDeleteReceiptCoordinator(s, store); err != nil {
-		return nil, err
-	}
-	if _, err := newEdgeAddReceiptCoordinator(s, store); err != nil {
-		return nil, err
-	}
-	if _, err := newEdgeContributionDeleteReceiptCoordinator(s, store); err != nil {
-		return nil, err
-	}
-	source := &ReceiptWholeStateSource{
-		owner: s, store: store, retired: retired, cache: coordinator.cache,
-	}
-	source.capture = source.captureReceiptWholeState
-	return source, nil
+	return &s.receipts.snapshot, nil
 }
 
 // captureReceiptWholeState copies the graph, receipts, origin vector, local
@@ -143,19 +102,22 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 	if err := ctx.Err(); err != nil {
 		return ReceiptWholeStateCapture{}, ctxToConnect(err)
 	}
-	if c == nil || c.owner == nil || c.cache == nil || c.store == nil || c.retired == nil {
+	if c == nil || c.owner == nil || c.owner.service == nil || c.owner.cache == nil || c.owner.store == nil || c.owner.retired == nil {
 		return ReceiptWholeStateCapture{}, errors.New("receipt whole-state capture requires a staged service, Store, and retired catalog")
 	}
-	s := c.owner
+	s := c.owner.service
+	if s.runtime != nil && s.runtime.closed.Load() {
+		return ReceiptWholeStateCapture{}, errors.New("receipt snapshot requires a live executor")
+	}
 	cache, ok := s.cache.(*graphcache.GraphCache[string, *pb.Vertex])
-	if s.log == nil || s.clock == nil || s.origins == nil || !ok || cache != c.cache {
+	if s.log == nil || s.clock == nil || s.origins == nil || !ok || cache != c.owner.cache {
 		return ReceiptWholeStateCapture{}, errors.New("receipt whole-state capture requires one wired graph, log, clock, and origin tracker")
 	}
 	configured, err := mutationreceipt.New(policy)
 	if err != nil {
 		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt whole-state capture: invalid policy: %w", err)
 	}
-	if configured.Epoch() != c.store.Epoch() || configured.PolicyFingerprint() != c.store.PolicyFingerprint() {
+	if configured.Epoch() != c.owner.store.Epoch() || configured.PolicyFingerprint() != c.owner.store.PolicyFingerprint() {
 		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt whole-state capture: Store policy mismatch: %w", mutationreceipt.ErrInvalidSnapshot)
 	}
 
@@ -168,18 +130,18 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 			return ctxToConnect(err)
 		}
 		var captureErr error
-		receipts, captureErr = c.store.Snapshot()
+		receipts, captureErr = c.owner.store.Snapshot()
 		if captureErr != nil {
 			return captureErr
 		}
-		if captureErr = c.retired.initializeIfNeeded(policy, receipts.ClockHighWaterMillis); captureErr != nil {
+		if captureErr = c.owner.retired.initializeIfNeeded(policy, receipts.ClockHighWaterMillis); captureErr != nil {
 			return captureErr
 		}
-		retired, _, captureErr = c.retired.snapshot(policy, receipts.ClockHighWaterMillis)
+		retired, _, captureErr = c.owner.retired.snapshot(policy, receipts.ClockHighWaterMillis)
 		if captureErr != nil {
 			return captureErr
 		}
-		graph := c.cache.SnapshotReplication()
+		graph := c.owner.cache.SnapshotReplication()
 		// GraphCache owns the snapshot slices, but their generic Vertex values
 		// still point at protobuf messages. Clone while the publication cut is
 		// held so a later service write cannot change the detached image.

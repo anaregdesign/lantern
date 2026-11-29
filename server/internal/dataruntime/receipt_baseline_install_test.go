@@ -255,7 +255,7 @@ func TestInstallReceiptBaselineRebindsManagedGraphPolicyAtFinalCut(t *testing.T)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
 	owner, err := NewGraphPolicyOwner(runtime, primary, GraphPolicyConfig{GCInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
@@ -310,7 +310,7 @@ func TestInstallReceiptBaselineRebindsManagedGraphPolicyAtFinalCut(t *testing.T)
 	if _, ok := restarted.graph.GetVertex("baseline-searchable"); !ok {
 		t.Fatal("ordinary restart lost baseline data")
 	}
-	restartedOwner, err := NewGraphPolicyOwner(restarted, restarted.NewExecutor(nil), GraphPolicyConfig{GCInterval: time.Hour})
+	restartedOwner, err := NewGraphPolicyOwner(restarted, restarted.Executor(), GraphPolicyConfig{GCInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +349,7 @@ func TestInstallReceiptBaselinePristineReceiverClockRebase(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = runtime.Close() })
-		if err := runtime.NewExecutor(nil).InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+		if err := runtime.Executor().InstallReceiptBaseline(t.Context(), image.capture); err != nil {
 			t.Fatal(err)
 		}
 		if prepared == nil || len(prepared.Receipts.Receipts) != 0 || len(prepared.Retired.Epochs) != 0 ||
@@ -402,7 +402,7 @@ func TestInstallReceiptBaselinePristineReceiverClockRebase(t *testing.T) {
 			}
 			return nil
 		}
-		if err := runtime.NewExecutor(nil).InstallReceiptBaseline(t.Context(), image.capture); !errors.Is(
+		if err := runtime.Executor().InstallReceiptBaseline(t.Context(), image.capture); !errors.Is(
 			err, mutationreceipt.ErrRetiredCatalogClockRollback,
 		) {
 			t.Fatalf("new causal evidence accepted a receiver clock rollback: %v", err)
@@ -447,7 +447,7 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = runtime.Close() })
-			primary := runtime.NewExecutor(nil)
+			primary := runtime.Executor()
 			hookCalls := 0
 			runtime.receipt.installFault = func(point receiptBaselineInstallFaultPoint) error {
 				if point == receiptBaselineAfterStageBeforeFinalCut && hookCalls == 0 {
@@ -480,12 +480,12 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		t.Cleanup(func() { _ = runtime.Close() })
 		slot := runtime.receipt.retired
 		mustReplaceRetiredCatalog(t, slot, runtime.receipt.policy, highWater, local)
-		primary := runtime.NewExecutor(nil)
+		primary := runtime.Executor()
 
 		if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
 			t.Fatal(err)
 		}
-		if runtime.receipt.retired != slot || primary.receiptRetiredCatalog != slot {
+		if runtime.receipt.retired != slot || primary.ledger.retired != slot {
 			t.Fatal("retired catalog slot identity changed during install")
 		}
 		got, _, err := slot.snapshot(runtime.receipt.policy, highWater)
@@ -608,7 +608,7 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				primary := runtime.NewExecutor(nil)
+				primary := runtime.Executor()
 				if err := primary.InstallReceiptBaseline(t.Context(), image.capture); !errors.Is(err, tc.want) {
 					t.Fatalf("invalid retired union = %v, want %v", err, tc.want)
 				}
@@ -699,7 +699,7 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		primary := runtime.NewExecutor(nil)
+		primary := runtime.Executor()
 		if err := primary.InstallReceiptBaseline(context.Background(), firstCapture); err != nil {
 			t.Fatal(err)
 		}
@@ -758,7 +758,7 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			primary := runtime.NewExecutor(nil)
+			primary := runtime.Executor()
 			runtime.receipt.installFault = func(got receiptBaselineInstallFaultPoint) error {
 				if got == point {
 					return fmt.Errorf("injected %s crash", point)
@@ -825,7 +825,7 @@ func TestInstallReceiptBaselineRejectsPolicyAndOriginRegressionBeforeMarker(t *t
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	primary := runtime.NewExecutor(nil)
+	primary := runtime.Executor()
 	generation := runtime.receipt.generation
 
 	wrongPolicy := image.capture
@@ -867,7 +867,7 @@ func TestInstallReceiptBaselineRejectsRetainedReceiptRegressionBeforeMarker(t *t
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	primary := runtime.NewExecutor(nil)
+	primary := runtime.Executor()
 	generation := runtime.receipt.generation
 
 	issued := config.Now.Add(10 * time.Second)
@@ -954,7 +954,7 @@ func TestInstallReceiptBaselineCancellationBeforeMarkerRollsBackStages(t *testin
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	primary := runtime.NewExecutor(nil)
+	primary := runtime.Executor()
 	generation := runtime.receipt.generation
 
 	primary.receiptOriginCutMu.Lock()
@@ -1030,7 +1030,7 @@ func TestInstallReceiptBaselineConcurrentGenerationChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	primary := runtime.NewExecutor(nil)
+	primary := runtime.Executor()
 	genesis := runtime.receipt.generation
 
 	start := make(chan struct{})
@@ -1112,11 +1112,8 @@ func TestInstallReceiptBaselineExcludesPublicReceiptOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	replication, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	replication := runtime.Replication()
 	if err := runtime.CertifyInstallation(primary, replication); err != nil {
 		t.Fatal(err)
 	}

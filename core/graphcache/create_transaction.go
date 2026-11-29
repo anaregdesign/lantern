@@ -127,7 +127,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		}
 		// Never reinterpret a stale local creation as a new causal write.
 		// Durable replay uses the stored accepted effect, not this condition.
-		if ts != (hlc.Timestamp{}) && !c.edgeAddWriteAllowedLocked(item.Tail, item.Head, ts) {
+		if ts != (hlc.Timestamp{}) && !c.edgeWriteAllowedLockedAt(addWrite, item.Tail, item.Head, ts, now) {
 			if replay {
 				result.Outcomes[i] = CreateOutcomeEdgeExists
 				continue
@@ -209,10 +209,10 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 func (w *weight) hasLiveContributionAt(now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.loadLocked(now) {
-		return false
+	if w.cold {
+		summary, err := w.coldSummaryLocked(now)
+		return err == nil && summary.Count > 0
 	}
-	defer w.releaseReadLocked()
 	for _, value := range w.values {
 		if cache.IsLiveAt(value.expiration, now) {
 			return true

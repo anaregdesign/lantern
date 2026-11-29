@@ -75,8 +75,7 @@ func TestReplicationFrameUsesCanonicalSubscribeProjection(t *testing.T) {
 
 func TestLanternServiceReplicationFrameRejectsWithMetric(t *testing.T) {
 	svc := NewExecutor(graphcache.NewGraphCache[string, *pb.Vertex](0))
-	svc.replicationFrameCertified = true
-	svc.replicationSendMaxBytes = 64
+	svc.frames = &certifiedReplicationFrames{maxBytes: 64}
 	var reasons []string
 	svc.WithValidationRejectHook(func(reason string) {
 		reasons = append(reasons, reason)
@@ -109,7 +108,7 @@ func TestLanternServiceReceiptWireCapacityRejectsWithUnlimitedSendCap(t *testing
 	} {
 		t.Run(capacity.Error(), func(t *testing.T) {
 			svc := NewExecutor(graphcache.NewGraphCache[string, *pb.Vertex](0))
-			svc.replicationFrameCertified = true
+			svc.frames = &certifiedReplicationFrames{}
 			var reasons []string
 			svc.WithValidationRejectHook(func(reason string) {
 				reasons = append(reasons, reason)
@@ -156,8 +155,7 @@ func TestGraphPublicationFrameUsesLoggableEffectProjection(t *testing.T) {
 	}
 
 	svc := NewExecutor(graphcache.NewGraphCache[string, *pb.Vertex](0))
-	svc.replicationFrameCertified = true
-	svc.replicationSendMaxBytes = rawSize - 1
+	svc.frames = &certifiedReplicationFrames{maxBytes: rawSize - 1}
 	if err := svc.validateGraphPublicationShape(mutation); connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("maximal publication effect validation = %v, want ResourceExhausted", err)
 	}
@@ -166,7 +164,7 @@ func TestGraphPublicationFrameUsesLoggableEffectProjection(t *testing.T) {
 func TestReceiptEdgeAddMaximalRelayFrame(t *testing.T) {
 	envelope := committedReceiptEdgeAddEnvelope(t, 4)
 	envelope.AcceptedIndexes = []uint32{1, 3}
-	envelope.Mutation = receiptEdgeAddMutation(envelope)
+
 	sparseSize, err := validateReplicationFrameSize(envelope, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -191,17 +189,16 @@ func TestReceiptEdgeAddMaximalRelayFrame(t *testing.T) {
 	}
 
 	svc := NewExecutor(graphcache.NewGraphCache[string, *pb.Vertex](0))
-	svc.replicationFrameCertified = true
-	svc.replicationSendMaxBytes = maximalSize - 1
+	svc.frames = &certifiedReplicationFrames{maxBytes: maximalSize - 1}
 	if err := svc.validateReplicationRelayFrame(envelope); connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("maximal Add relay at max-1 = %v, want ResourceExhausted", err)
 	}
-	svc.replicationSendMaxBytes = maximalSize
+	svc.frames.maxBytes = maximalSize
 	if err := svc.validateReplicationRelayFrame(envelope); err != nil {
 		t.Fatalf("maximal Add relay at exact bound: %v", err)
 	}
 
-	graphOnly := &graphAddEffectEnvelope{Mutation: &pb.Mutation{
+	graphOnly := &graphAddEffectEnvelope{graphOnly: &pb.Mutation{
 		Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{
 			AddEdge: &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "b", Weight: 1}},
 		}},

@@ -28,7 +28,7 @@ func TestLifecycleEffectVertexAtomicApplicationTime(t *testing.T) {
 			case "conditional":
 				_, err = c.PutVerticesWithExpirationIfAbsentOutcomesChecked(items)
 			case "conditional hlc":
-				_, _, err = c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 10})
+				_, err = c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 10})
 			case "staged":
 				var tx *VertexPutTransaction[string, string]
 				tx, err = c.BeginVertexPut(items, hlc.Timestamp{WallNs: 10}, false)

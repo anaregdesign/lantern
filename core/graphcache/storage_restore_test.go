@@ -74,13 +74,11 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 			}
 		}
 		return errors.Join(
-			rows.PutEdge(b, g, zero, graphstore.Edge{HLC: floor, LastOrdinal: largeOrdinal,
-				Base: &graphstore.Source{Weight: 99, Expiration: now, HLC: floor}}),
+			putTestResetEdge(rows, b, g, zero, graphstore.Edge{HLC: floor, LastOrdinal: largeOrdinal}, graphstore.Source{Weight: 99, Expiration: now, HLC: floor}),
 			rows.PutSource(b, g, zero, id, graphstore.Source{Weight: 5, Expiration: later, HLC: hlc.Timestamp{WallNs: 17}}),
 			rows.PutSource(b, g, zero, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: -5, Expiration: soon}),
-			rows.PutEdge(b, g, nan, graphstore.Edge{Base: &graphstore.Source{Weight: math.Float32frombits(0x7fc12345)}}),
-			rows.PutEdge(b, g, dead, graphstore.Edge{HLC: floor, LastOrdinal: 1,
-				Base: &graphstore.Source{Weight: 1, Expiration: now, HLC: floor}}),
+			putTestResetEdge(rows, b, g, nan, graphstore.Edge{}, graphstore.Source{Weight: math.Float32frombits(0x7fc12345)}),
+			putTestResetEdge(rows, b, g, dead, graphstore.Edge{HLC: floor, LastOrdinal: 1}, graphstore.Source{Weight: 1, Expiration: now, HLC: floor}),
 			rows.PutSource(b, g, dead, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: 1, Expiration: now}),
 		)
 	}); err != nil {
@@ -124,24 +122,24 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 		return c
 	}
 	legacy, ordered := restore(legacyView), restore(orderedView)
-	if legacy.storage.sourceOrderVerified || !ordered.storage.sourceOrderVerified || !ordered.storage.recoveryExpired {
+	if legacy.storage.sourceOrderVerified.Load() || !ordered.storage.sourceOrderVerified.Load() || !ordered.storage.recoveryExpired {
 		t.Fatal("legacy and ordered recovery selected the wrong path or missed expiry")
 	}
 	for _, k := range []graphstore.EdgeKey[string]{zero, nan} {
 		want, got := legacy.edges.bucket(k.Tail, k.Head), ordered.edges.bucket(k.Tail, k.Head)
-		if want == nil || got == nil || !got.cold || got.values != nil || got.load == nil ||
-			got.storedCount != want.storedCount || got.storedExplicit != want.storedExplicit ||
-			got.storedExpiry != want.storedExpiry || got.storedLatest != want.storedLatest || got.lastOrdinal != want.lastOrdinal ||
-			got.lastHLC != want.lastHLC || math.Float32bits(got.storedSum) != math.Float32bits(want.storedSum) {
+		if want == nil || got == nil || !got.cold || got.values != nil || got.reader == nil ||
+			got.stored.Count != want.stored.Count || got.stored.Explicit != want.stored.Explicit || got.stored.Permanent != want.stored.Permanent ||
+			got.stored.Earliest != want.stored.Earliest || got.stored.Latest != want.stored.Latest || got.lastOrdinal != want.lastOrdinal ||
+			got.lastHLC != want.lastHLC || math.Float32bits(got.stored.Weight) != math.Float32bits(want.stored.Weight) {
 			t.Fatalf("%+v: streaming summary %+v, legacy %+v", k, got, want)
 		}
 	}
 	mixed := ordered.edges.bucket(zero.Tail, zero.Head)
-	if mixed.storedSum != 0 || !mixed.storedExplicit || mixed.storedCount != largeOrdinal+1 || mixed.storedExpiry != soon || mixed.storedLatest != later {
+	if !mixed.stored.Permanent || mixed.stored.Weight != 0 || !mixed.stored.Explicit || mixed.stored.Count != largeOrdinal+1 || mixed.stored.Earliest != soon || mixed.stored.Latest != later {
 		t.Fatalf("mixed summary %+v", mixed)
 	}
-	if got := ordered.edges.bucket(nan.Tail, nan.Head); math.Float32bits(got.storedSum) != 0x7fc12345 {
-		t.Fatalf("NaN payload changed: %08x", math.Float32bits(got.storedSum))
+	if got := ordered.edges.bucket(nan.Tail, nan.Head); math.Float32bits(got.stored.Weight) != 0x7fc12345 {
+		t.Fatalf("NaN payload changed: %08x", math.Float32bits(got.stored.Weight))
 	}
 	if ordered.edges.bucket(dead.Tail, dead.Head) != nil || ordered.edgeCausalBarriers[EdgeKey[string]{dead.Tail, dead.Head}] != floor {
 		t.Fatal("expired bucket did not become a causal barrier")
@@ -152,7 +150,8 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 	if err := rows.EnsureSourceOrder(ctx, db); err != nil {
 		t.Fatalf("expiry invalidated the Source projection: %v", err)
 	}
-	if sum, _, found := mixed.snapshotAt(soon); !found || sum != 5 {
+	mixed.reader = summaryOnlyReader{mixed.reader, t}
+	if sum, expiration, found := mixed.snapshotAt(soon); !found || sum != 5 || !expiration.IsZero() {
 		t.Fatalf("cold loader TTL transition = %v, %v", sum, found)
 	}
 }

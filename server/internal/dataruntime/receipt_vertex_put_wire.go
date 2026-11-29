@@ -248,7 +248,7 @@ func receiptVertexPutReplicationMutationSize(e *vertexPutReceiptEnvelope) (int, 
 	return headerSize + protowire.SizeTag(4) + protowire.SizeBytes(opSize), nil
 }
 
-func receiptVertexPutGraphMutation(e *vertexPutReceiptEnvelope) *pb.Mutation {
+func (e *vertexPutReceiptEnvelope) GraphMutation() *pb.Mutation {
 	entries := make([]*pb.ReplicatedPutVertex, len(e.Accepted))
 	for i, item := range e.Accepted {
 		switch item.Outcome {
@@ -376,7 +376,7 @@ func decodeReceiptVertexPutMutation(m *pb.Mutation) (*vertexPutReceiptEnvelope, 
 		}
 		e.Accepted = append(e.Accepted, accepted)
 	}
-	e.Mutation = receiptVertexPutGraphMutation(e)
+
 	if _, err := validateReceiptVertexPutWALEnvelope(e); err != nil {
 		return nil, err
 	}
@@ -541,10 +541,6 @@ func validateReceiptVertexPutWALEnvelope(e *vertexPutReceiptEnvelope) (int, erro
 			return 0, receiptVertexPutWALError("accepted outcome drift at item %d", i)
 		}
 	}
-	expectedGraph := receiptVertexPutGraphMutation(e)
-	if !sameReceiptVertexPutGraphMutation(e.Mutation, expectedGraph) {
-		return 0, receiptVertexPutWALError("graph projection drift")
-	}
 	size, err := receiptVertexPutReplicationMutationSize(e)
 	if err != nil {
 		return 0, err
@@ -556,13 +552,6 @@ func validateReceiptVertexPutWALEnvelope(e *vertexPutReceiptEnvelope) (int, erro
 		return 0, fmt.Errorf("%w: %w (size %d)", errReceiptVertexPutWAL, errReceiptVertexPutWireCapacity, size)
 	}
 	return size, nil
-}
-
-func sameReceiptVertexPutGraphMutation(left, right *pb.Mutation) bool {
-	options := proto.MarshalOptions{Deterministic: true}
-	leftRaw, leftErr := options.Marshal(left)
-	rightRaw, rightErr := options.Marshal(right)
-	return leftErr == nil && rightErr == nil && bytes.Equal(leftRaw, rightRaw)
 }
 
 type receiptVertexWALPreflight struct {

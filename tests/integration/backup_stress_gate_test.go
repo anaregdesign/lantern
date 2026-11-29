@@ -95,7 +95,7 @@ func TestPeriodicBackupStress(t *testing.T) {
 			t.Errorf("close backup stress runtime: %v", err)
 		}
 	}()
-	svc := rt.NewExecutor(nil)
+	svc := rt.Executor()
 	keys := make([]string, vertices)
 	const batchSize = 128
 	verticesIn := &pb.PutVerticesRequest{}

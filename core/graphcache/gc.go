@@ -129,19 +129,12 @@ func (c *GraphCache[S, T]) migrateExpiredEdgeHLCToBarriersLocked(now time.Time) 
 	}
 	var hiddenBuckets []hidden
 	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
-		contribs, ts, nonEmpty := w.snapshotEntry(now)
-		visible := nonEmpty && (c.retainDanglingEdgeHistory || (c.vertices.HasAt(tail, now) && c.vertices.HasAt(head, now)))
-		if visible {
-			var sum float32
-			causalContribution := false
-			for _, contribution := range contribs {
-				sum += contribution.Weight
-				causalContribution = causalContribution || !contribution.ContribID.IsZero()
-			}
-			// A cancelling Add pair is hidden from reads but its ContribIDs
-			// remain essential dedup evidence until a later reset/expiry.
-			visible = sum != 0 || causalContribution
+		ts, reclaimable, err := w.reclamationStateAt(now)
+		if err != nil {
+			// The reader fenced storage. Preserve this bucket for recovery.
+			return false
 		}
+		visible := !reclaimable && (c.retainDanglingEdgeHistory || (c.vertices.HasAt(tail, now) && c.vertices.HasAt(head, now)))
 		if !visible {
 			// A retained barrier can coexist with an Add-only bucket, whose
 			// weight.lastHLC is zero. Once all Add rows are hidden at the
@@ -155,12 +148,15 @@ func (c *GraphCache[S, T]) migrateExpiredEdgeHLCToBarriersLocked(now time.Time) 
 		}
 		return true
 	})
+	if c.StorageError() != nil {
+		return
+	}
 	for _, bucket := range hiddenBuckets {
 		if bucket.ts == (hlc.Timestamp{}) {
 			c.deleteEdgeLocked(bucket.tail, bucket.head)
 			continue
 		}
-		c.applyEdgeCausalBarrierLocked(bucket.tail, bucket.head, bucket.ts)
+		c.applyEdgeCausalBarrierLocked(bucket.tail, bucket.head, bucket.ts, now)
 	}
 }
 

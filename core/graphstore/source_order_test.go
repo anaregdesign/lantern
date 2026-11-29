@@ -18,16 +18,13 @@ func TestSourceOrderKeyMatchesSemanticTies(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := EdgeKey[string]{Tail: "a\x00", Head: "b"}
-	pair, err := rows.edgeTuple(1, sourceFamily, key)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var previous []byte
 	for _, row := range []struct {
 		stamp hlc.Timestamp
 		id    SourceID
 	}{
 		{hlc.Timestamp{WallNs: -1}, SourceID{ContribID: [24]byte{9}}},
+		{hlc.Timestamp{}, SourceID{}},
 		{hlc.Timestamp{}, SourceID{Ordinal: 1}},
 		{hlc.Timestamp{}, SourceID{Ordinal: 4}},
 		{hlc.Timestamp{}, SourceID{ContribID: [24]byte{1}}},
@@ -35,7 +32,11 @@ func TestSourceOrderKeyMatchesSemanticTies(t *testing.T) {
 		{hlc.Timestamp{NodeID: hlc.NodeID{1}}, SourceID{ContribID: [24]byte{3}}},
 		{hlc.Timestamp{Logical: 1}, SourceID{ContribID: [24]byte{4}}},
 	} {
-		order, err := sourceOrderKey(pair, row.stamp, row.id)
+		pair, err := rows.sourceTuple(1, sourceFamily, key, row.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		order, err := pair.orderKey(row.stamp)
 		if err != nil || bytes.Compare(previous, order) >= 0 {
 			t.Fatalf("ordered key = %x, %v, previous %x", order, err, previous)
 		}
@@ -61,7 +62,8 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	key := EdgeKey[string]{Tail: "dangling\x00tail", Head: "head"}
 	now := time.Unix(100, 0).UTC()
 	soon, later := now.Add(time.Minute), now.Add(time.Hour)
-	edge := Edge{Base: &Source{Weight: 1 << 50, Expiration: soon}, LastOrdinal: 1}
+	edge := Edge{LastOrdinal: 1}
+	reset := SourceEntry{Source: Source{Weight: 1 << 50, Expiration: soon}}
 	removed := SourceEntry{ID: SourceID{ContribID: [24]byte{1}}, Source: Source{Weight: 4}}
 	live := SourceEntry{ID: SourceID{ContribID: [24]byte{2}}, Source: Source{Weight: 9, Expiration: later}}
 	expired := SourceEntry{ID: SourceID{ContribID: [24]byte{3}}, Source: Source{Weight: 100, Expiration: now}}
@@ -70,7 +72,7 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		if err := rows.PutEdge(b, gen, key, edge); err != nil {
 			return err
 		}
-		for _, entry := range []SourceEntry{expired, live, removed, ordinal} {
+		for _, entry := range []SourceEntry{expired, live, removed, ordinal, reset} {
 			if err := rows.ReplaceSource(b, gen, key, entry.ID, nil, &entry.Source); err != nil {
 				return err
 			}
@@ -92,6 +94,9 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	if _, err := rows.SummarizeEdgeSources(ctx, legacy.Snapshot, legacy.Generation, key, edge, now, nil); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("unverified source order: %v", err)
 	}
+	if _, err := rows.LiveSourceSummary(ctx, legacy.Snapshot, legacy.Generation, EdgeEntry[string]{key, edge}, now, true); !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("missing certified source order: %v", err)
+	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
 		return rows.MarkSourceOrder(b, gen)
 	}); err != nil {
@@ -102,8 +107,8 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if planned.Key != key || planned.Edge != edge || planned.Weight != 9 || planned.Count != 3 || planned.RetainedAdds != 3 ||
-		!planned.Explicit || !planned.Expired || !planned.Earliest.Equal(soon) || !planned.Latest.Equal(later) {
+	if planned.Key != key || planned.Edge != edge || planned.Weight != 9 || planned.Count != 3 ||
+		!planned.Explicit || !planned.Permanent || !planned.Expiration().IsZero() || !planned.Expired || !planned.Earliest.Equal(soon) || !planned.Latest.Equal(later) {
 		t.Fatalf("live summary: %+v", planned)
 	}
 	if retained := planned.Retained; retained.Weight != 109 || retained.Count != 4 ||
@@ -115,12 +120,12 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	}
 	zero, err := rows.SummarizeEdgeSources(ctx, pinned.Snapshot, pinned.Generation, key, edge, now,
 		map[SourceID]struct{}{removed.ID: {}, live.ID: {}, expired.ID: {}})
-	if err != nil || zero.Weight != 0 || zero.Count != 2 || zero.Retained.Count != 2 || zero.Expired || zero.Explicit {
+	if err != nil || zero.Reclaimable() || zero.Weight != 0 || zero.Count != 2 || zero.Retained.Count != 2 || zero.Expired || zero.Explicit {
 		t.Fatalf("surviving zero-weight bucket: %+v, %v", zero, err)
 	}
 	dead, err := rows.SummarizeEdgeSources(ctx, pinned.Snapshot, pinned.Generation, key, edge, later,
 		map[SourceID]struct{}{removed.ID: {}, ordinal.ID: {}})
-	if err != nil || dead.Count != 0 || dead.RetainedAdds != 2 || dead.Retained.Count != 3 || !dead.Expired || !dead.Retained.Explicit {
+	if err != nil || dead.Count != 0 || dead.Retained.Count != 3 || !dead.Expired || !dead.Retained.Explicit {
 		t.Fatalf("expired rows must remain represented: %+v, %v", dead, err)
 	}
 	canceled, cancel := context.WithCancel(ctx)
@@ -166,8 +171,8 @@ func TestSourceOrderFoldMatchesCanonicalFloat32AndReadBudget(t *testing.T) {
 			rows.PutVertex(b, gen, key.Tail, Vertex[string]{}),
 			rows.PutVertex(b, gen, key.Head, Vertex[string]{}),
 			rows.PutVertex(b, gen, nonfinite.Head, Vertex[string]{}),
-			rows.PutEdge(b, gen, key, Edge{Base: &base, LastOrdinal: count}),
-			rows.PutEdge(b, gen, nonfinite, Edge{Base: &Source{Weight: float32(math.Inf(1))}, LastOrdinal: 1}),
+			putResetForTest(rows, b, gen, key, Edge{LastOrdinal: count}, base),
+			putResetForTest(rows, b, gen, nonfinite, Edge{LastOrdinal: 1}, Source{Weight: float32(math.Inf(1))}),
 			rows.PutSource(b, gen, nonfinite, SourceID{Ordinal: 1}, Source{Weight: float32(math.Inf(-1))}),
 			rows.PutSource(b, gen, key, SourceID{Ordinal: 1}, Source{Weight: -(1 << 50)}),
 			rows.PutSource(b, gen, key, SourceID{Ordinal: 2}, Source{Weight: 9}),
@@ -227,7 +232,7 @@ func TestSourceOrderFoldMatchesCanonicalFloat32AndReadBudget(t *testing.T) {
 			t.Fatalf("%+v: ordered %v/%d/%d, legacy %v/%d/%d", k, got, gotCalls, gotBytes, want, wantCalls, wantBytes)
 		}
 	}
-	if got, _, _ := fold(ordered, key); got.Weight != 16 || !got.Expiration.Equal(later) {
+	if got, _, _ := fold(ordered, key); got.Weight != 16 || !got.Expiration.IsZero() {
 		t.Fatalf("canonical order = %+v", got)
 	}
 	for _, prefix := range []string{"", key.Tail} {

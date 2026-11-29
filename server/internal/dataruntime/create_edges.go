@@ -9,7 +9,6 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
@@ -100,8 +99,8 @@ func (s *Executor) CreateEdges(ctx context.Context, req *pb.CreateEdgesRequest) 
 	defer s.replicationCutMu.Unlock()
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
-	publication := stagedPublication{service: s}
-	defer publication.failClosedOnPanic()
+	pub := stagedPublication{service: s}
+	defer pub.failClosedOnPanic()
 	if s.publicationFaultCount != 0 || s.receiptCommitFaulted || s.snapshotInstallFaulted {
 		return nil, publicationGapError()
 	}
@@ -113,21 +112,14 @@ func (s *Executor) CreateEdges(ctx context.Context, req *pb.CreateEdgesRequest) 
 			return nil, receiptStoreError(err)
 		}
 		defer storeTx.Abort()
-		classification, prior, err := storeTx.Classify(intents)
+		prior, err := pub.originalReceipts(ctx, storeTx, intents)
 		if err != nil {
-			return nil, receiptStoreError(err)
+			return nil, err
 		}
-		if classification == mutationreceipt.Duplicate {
-			if err := s.authorizeReceiptRows(ctx, prior); err != nil {
-				return nil, err
-			}
+		if prior != nil {
 			return edgeCreateReceiptResponse(prior)
 		}
-		placeholders := make([][]byte, len(items))
-		for i := range placeholders {
-			placeholders[i] = []byte{byte(pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_ENDPOINT_NOT_LIVE)}
-		}
-		if err := storeTx.Reserve(placeholders); err != nil {
+		if err := reserveReceiptResults(storeTx, len(items), []byte{byte(pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_ENDPOINT_NOT_LIVE)}); err != nil {
 			return nil, receiptStoreError(err)
 		}
 		floor, err := receiptClockFloor(storeTx)
@@ -205,12 +197,9 @@ func (s *Executor) CreateEdges(ctx context.Context, req *pb.CreateEdgesRequest) 
 	if err := ctx.Err(); err != nil {
 		return nil, ctxToConnect(err)
 	}
-	err = publication.commit(envelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
+	err = pub.commit(envelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
 	if err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return nil, connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return nil, connect.NewError(connect.CodeUnavailable, err)
+		return nil, err
 	}
 	return &pb.CreateEdgesResponse{Outcomes: outcomes}, nil
 }

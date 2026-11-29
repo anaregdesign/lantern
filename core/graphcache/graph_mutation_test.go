@@ -32,7 +32,7 @@ func TestGraphMutationCommitAndAbort(t *testing.T) {
 			}
 			defer tx.Abort()
 			result := tx.Result()
-			if !reflect.DeepEqual(result.Vertices.Outcomes, []PutOutcome{PutOutcomeAppliedAndLive}) || !reflect.DeepEqual(result.Edges.Effective, []float32{2, 5}) || len(result.Edges.Accepted) != 2 || !result.Edges.Accepted[0].Item.NoEndpointCreation {
+			if !reflect.DeepEqual(result.Vertices.Outcomes, []PutOutcome{PutOutcomeAppliedAndLive}) || !reflect.DeepEqual(result.Edges, []EdgeAddOutcome{{Effective: 2, Accepted: true}, {Effective: 5, Accepted: true}}) {
 				t.Fatal(result)
 			}
 			if commit {

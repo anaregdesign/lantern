@@ -16,40 +16,44 @@ const (
 
 var ErrInvalidKey = errors.New("invalid storage key")
 
-// DataKey encodes a public identity exactly once. An apparent namespace in a
-// logical key is ordinary user data; it is never treated as an escape.
-func DataKey(logical string) (string, error) {
-	if logical == "" || !utf8.ValidString(logical) {
+// LogicalKey identifies a vertex in the public namespace.
+type LogicalKey string
+
+// PhysicalKey identifies a vertex in storage.
+type PhysicalKey string
+
+// LogicalPrefix selects public keys. The empty prefix includes all keys.
+type LogicalPrefix string
+
+// PhysicalPrefix selects a range within a storage namespace.
+type PhysicalPrefix string
+
+func (key LogicalKey) Encode() (PhysicalKey, error) {
+	if key == "" || !utf8.ValidString(string(key)) {
 		return "", ErrInvalidKey
 	}
-	return DataPrefix + logical, nil
+	return PhysicalKey(DataPrefix + string(key)), nil
 }
 
-// DataKeyPrefix encodes a literal public prefix. The empty prefix selects the
-// complete data domain, not the system domain.
-func DataKeyPrefix(logical string) (string, error) {
-	if !utf8.ValidString(logical) {
+func (prefix LogicalPrefix) Encode() (PhysicalPrefix, error) {
+	if !utf8.ValidString(string(prefix)) {
 		return "", ErrInvalidKey
 	}
-	return DataPrefix + logical, nil
+	return PhysicalPrefix(DataPrefix + string(prefix)), nil
 }
 
-// LogicalKey decodes only an internal data identity. Callers must never use
-// this function to decide whether a public key needs encoding.
-func LogicalKey(physical string) (string, error) {
-	logical, ok := strings.CutPrefix(physical, DataPrefix)
+func (key PhysicalKey) Decode() (LogicalKey, error) {
+	logical, ok := strings.CutPrefix(string(key), DataPrefix)
 	if !ok || logical == "" || !utf8.ValidString(logical) {
 		return "", ErrInvalidKey
 	}
-	return logical, nil
+	return LogicalKey(logical), nil
 }
 
-// ValidateDataEdge rejects generic graph edges outside the data domain. System
-// records have typed transaction semantics and cannot join the business graph.
-func ValidateDataEdge(tail, head string) error {
-	if _, err := LogicalKey(tail); err != nil {
-		return err
+func (prefix PhysicalPrefix) Decode() (LogicalPrefix, error) {
+	logical, ok := strings.CutPrefix(string(prefix), DataPrefix)
+	if !ok || !utf8.ValidString(logical) {
+		return "", ErrInvalidKey
 	}
-	_, err := LogicalKey(head)
-	return err
+	return LogicalPrefix(logical), nil
 }

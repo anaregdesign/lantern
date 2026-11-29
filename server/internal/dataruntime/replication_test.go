@@ -510,11 +510,8 @@ func TestLanternReplicationService_CursorCoveredEntriesDoNotOverflowLiveSubscrib
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = runtime.Close() })
-			primary := runtime.NewExecutor(nil)
-			replication, err := runtime.NewReplication(primary)
-			if err != nil {
-				t.Fatal(err)
-			}
+			primary := runtime.Executor()
+			replication := runtime.Replication()
 			if err := runtime.CertifyInstallationWithReplicationSendLimit(primary, replication, 0); err != nil {
 				t.Fatal(err)
 			}
@@ -605,7 +602,7 @@ func TestLanternReplicationService_CursorCoveredEntriesDoNotOverflowLiveSubscrib
 func TestLanternReplicationService_CursorEntryFilterFailsClosed(t *testing.T) {
 	origin, other := hlc.NodeID{0x48}, hlc.NodeID{0x49}
 	cursor := map[string]uint64{hex.EncodeToString(origin[:]): math.MaxUint64}
-	svc := &Replication{replicationFrameCertified: true}
+	svc := &Replication{frames: &certifiedReplicationFrames{}}
 	filter := svc.cursorEntryFilter(cursor)
 	if filter == nil {
 		t.Fatal("certified graph-only cursor did not install an early filter")
@@ -637,7 +634,7 @@ func TestLanternReplicationService_CursorEntryFilterFailsClosed(t *testing.T) {
 		t.Fatal("receipt-WAL stream installed an unproven early filter")
 	}
 	svc.receiptSnapshotRequired = false
-	svc.replicationFrameCertified = false
+	svc.frames = nil
 	if svc.cursorEntryFilter(cursor) != nil {
 		t.Fatal("uncertified stream installed an unproven early filter")
 	}
@@ -689,10 +686,10 @@ func TestLanternReplicationService_ReceiptSnapshotProducerUsesOneAtomicSourceCut
 	f := newReceiptEdgeDeleteFixture(t, nil)
 	f.cache.AddEdgeWithExpiration("tail", "head", 1, time.Now().Add(time.Hour))
 	call := receiptDeleteCall(t, f.epoch, graphcache.EdgeKey[string]{Tail: "tail", Head: "head"})
-	if _, err := f.coordinator.Commit(context.Background(), call); err != nil {
+	if _, err := f.coordinator.commitEdgeDelete(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := f.service.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -816,7 +813,7 @@ func TestLanternReplicationService_ReceiptSnapshotConfigurationFailsClosed(t *te
 
 	t.Run("invalid policy", func(t *testing.T) {
 		f := newReceiptEdgeDeleteFixture(t, nil)
-		source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+		source, err := f.service.ReceiptWholeStateSource()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -831,7 +828,10 @@ func TestLanternReplicationService_ReceiptSnapshotConfigurationFailsClosed(t *te
 		other := NewExecutor(f.cache).
 			WithReplication(f.service.log, f.service.clock, nil).
 			WithTombstoneTTL(time.Hour)
-		source, err := NewReceiptWholeStateSource(other, f.coordinator.store)
+		if err := other.BindReceiptStore(f.coordinator.store); err != nil {
+			t.Fatal(err)
+		}
+		source, err := other.ReceiptWholeStateSource()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -846,7 +846,7 @@ func TestLanternReplicationService_ReceiptSnapshotConfigurationFailsClosed(t *te
 
 	t.Run("different runtime", func(t *testing.T) {
 		f := newReceiptEdgeDeleteFixture(t, nil)
-		source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+		source, err := f.service.ReceiptWholeStateSource()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -882,7 +882,7 @@ func TestLanternReplicationService_ReceiptSnapshotRejectsMalformedCutBeforeHeade
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newReceiptEdgeDeleteFixture(t, nil)
-			source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+			source, err := f.service.ReceiptWholeStateSource()
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -464,6 +464,21 @@ func TestGraphCache_PutVertices_PrefixStableAcrossExpiredOverwrite(t *testing.T)
 // prefix-delete, and expired-but-not-flushed mutations. Both surfaces must
 // observe the live logical set, not stale radix postings.
 func TestGraphCache_CountByPrefix_EqualsLiveScan(t *testing.T) {
+	t.Run("non-string key", func(t *testing.T) {
+		c := NewGraphCache[int, string](time.Hour)
+		c.EnablePrefixIndex(func(k int) string { return fmt.Sprint(k) })
+		c.putVertexLocked(1, "expired", time.Now().Add(-time.Hour))
+		if err := c.PutVertexWithExpiration(2, "live", time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.CountByPrefix(""); got != 1 {
+			t.Fatalf("count = %d, want one live vertex", got)
+		}
+		if got := c.DeleteByPrefix(t.Context(), "1", 1); got != 0 {
+			t.Fatalf("deleted %d expired vertices", got)
+		}
+	})
+
 	c := NewGraphCache[string, string](time.Hour)
 	c.EnablePrefixIndex(identityExtract)
 	live := time.Now().Add(time.Hour)

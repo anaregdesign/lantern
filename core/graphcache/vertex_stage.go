@@ -294,8 +294,6 @@ func (s *stagedVertexMutation[S, T]) applyLocked(apply func()) {
 	}
 	s.applied = true
 	complete := false
-	s.cache.vertices.SetOnEvictMany(nil)
-	defer s.cache.vertices.SetOnEvictMany(s.cache.onVerticesEvicted)
 	defer func() {
 		if !complete {
 			s.rollbackLocked()
@@ -321,7 +319,7 @@ func (s *stagedVertexMutation[S, T]) upsertVertexLocked(
 }
 
 func (s *stagedVertexMutation[S, T]) deleteVertexLocked(key S) bool {
-	if !s.cache.vertices.Delete(key) {
+	if !s.cache.vertices.Detach(key) {
 		return false
 	}
 	id, ok := s.cache.dict.lookup(key)
@@ -458,7 +456,7 @@ func (s *stagedVertexMutation[S, T]) rollbackLocked() {
 				c.vertices.ReleaseValue(key)
 			}
 		} else {
-			c.vertices.Delete(key)
+			c.vertices.Detach(key)
 		}
 	}
 	s.dict.restore(c.dict)
@@ -480,14 +478,6 @@ func (s *stagedVertexMutation[S, T]) rollbackLocked() {
 
 func (s *stagedVertexMutation[S, T]) release() {
 	s.cache.releaseStagedMutation(true)
-}
-
-func (s *stagedVertexMutation[S, T]) rollbackWithEvictionsLocked() {
-	if s.applied {
-		s.cache.vertices.SetOnEvictMany(nil)
-		defer s.cache.vertices.SetOnEvictMany(s.cache.onVerticesEvicted)
-		s.rollbackLocked()
-	}
 }
 
 func (c *GraphCache[S, T]) unlockStagedVertexBegin() {

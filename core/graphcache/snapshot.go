@@ -361,7 +361,7 @@ func (c *GraphCache[S, T]) SnapshotEdges() []SnapshotEdge[S] {
 
 // snapshotEdgesRLocked materialises every live edge as of now. The caller
 // must hold c.mu (read lock suffices — rangeBuckets takes the edgeCache
-// RLock, snapshotEntry the per-weight mutex, and edgeEndpointsLive the
+// RLock, snapshotEntry the per-weight mutex, and HasAt the
 // inner vertex-cache lock; nothing here mutates).
 func (c *GraphCache[S, T]) snapshotEdgesRLocked(now time.Time) []SnapshotEdge[S] {
 	return c.snapshotEdgesModeRLocked(now, true)
@@ -375,7 +375,7 @@ func (c *GraphCache[S, T]) snapshotEdgesModeRLocked(now time.Time, requireLiveEn
 			return true
 		}
 		// Referential closure (#750): a snapshot must not stream an edge whose
-		// tail or head vertex is not live. vertices.Has hides
+		// tail or head vertex is not live. vertices.HasAt hides
 		// expired-but-not-flushed endpoints without any prior flush (#843), so
 		// no path leaks a dangling edge to a deleted or expired vertex ahead
 		// of the GC sweep.

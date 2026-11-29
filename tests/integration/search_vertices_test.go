@@ -807,7 +807,7 @@ func TestSearchVertices_TarpStructuredFieldsOverRealH2C(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(cleanup)
-	checkStructuredSearchOverRealH2C(t, runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour))
+	checkStructuredSearchOverRealH2C(t, runtime.Executor().WithTombstoneTTL(time.Hour))
 	if stats := runtime.GraphCache().SearchIndexMemoryStats(); stats.Documents != 0 || stats.Postings != 0 {
 		t.Fatalf("durable serving retained the RAM index: %+v", stats)
 	}

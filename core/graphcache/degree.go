@@ -84,7 +84,6 @@ func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefi
 		weight float64
 	}
 	accum := make(map[S]degreeAcc)
-	now := time.Now()
 
 	countOut := dir == DegreeOut || dir == DegreeBoth
 	countIn := dir == DegreeIn || dir == DegreeBoth
@@ -104,11 +103,10 @@ func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefi
 		return nil
 	}
 
+	now := time.Now()
 	// 1. Enumerate the live vertices under prefix as ranking candidates.
-	// resolveProjected confirms liveness against the vertex cache, so a stale
-	// radix posting for an expired-but-unflushed vertex is not a candidate.
 	c.walkVertexPrefix(ctx, prefix, "", true, false, false, func(projected string) bool {
-		if key, ok := c.resolveProjected(projected); ok {
+		if key, ok := c.resolveProjected(projected); ok && c.vertices.HasAt(key, now) {
 			if _, seen := accum[key]; !seen {
 				accum[key] = degreeAcc{}
 			}
@@ -133,7 +131,7 @@ func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefi
 			a := accum[tail]
 			for headID, w := range heads {
 				head, ok := c.edges.resolveID(headID)
-				if !ok || !c.vertices.Has(head) || !c.queryEdgeVisible(view, tail, head) {
+				if !ok || !c.vertices.HasAt(head, now) || !c.queryEdgeVisible(view, tail, head) {
 					continue
 				}
 				sum, _, nonZero := w.snapshotAt(now)
@@ -170,7 +168,7 @@ func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefi
 		// contributes twice (out and in) to one candidate, so each branch
 		// re-reads the accumulator before mutating it.
 		for _, b := range buckets {
-			if !c.vertices.Has(b.tail) || !c.vertices.Has(b.head) {
+			if !c.vertices.HasAt(b.tail, now) || !c.vertices.HasAt(b.head, now) {
 				continue
 			}
 			sum, _, nonZero := b.w.snapshotAt(now)

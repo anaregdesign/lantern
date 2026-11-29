@@ -69,32 +69,19 @@ current in-repo consumers with the change. See
 
 - Write GitHub Issue titles, bodies, comments and updates in English.
 
-- **Search existing Issues; link or file one before any non-trivial change**, including
-  bugs, improvements, and validation repairs discovered mid-PR. Only already-scoped
-  direct doc edits or proofreading and in-flight review fixes to the already-filed
-  Issue are exempt; newly discovered bugs or improvements, including in docs,
-  need an Issue even if one line. A cohesive PR may close related Issues with
-  one keyword per Issue (`Closes #1, closes #2`).
-- **Keep epic progress in independent exit buckets** for merged source/CI,
-  final exact-source acceptance, publication, and human/device evidence, each with
-  done/total and linked blockers. A branch diagnostic or simulator is not final
-  acceptance.
-- **Preflight acceptance, CI, authorization and environment** before editing.
-  Default to one bounded implementation Issue → one cohesive PR; include paired
-  tests/docs/generated consumers and repair review/CI findings in the same PR.
-  Continue within existing authorization and surface exact permission blockers.
-- Run focused unit tests during edits. The pre-push runner defaults to affected units
-  against fetched `origin/main`; status-only prose selects text and link checks.
-  CI owns the selected integration, module/coverage, native and security jobs.
-- Review the immutable diff and affected boundaries, retain short generated
-  head/tree/hash evidence and raw logs. Reserve Ultra for new safety/proof questions.
-  Budget costly runs, pin final merged source and reuse one immutable image/setup;
-  repeat only for relevant changes, invalid runs or declared stability checks.
+- Use an existing GitHub Issue to define the outcome. Keep related cleanup and
+  review fixes in the same PR. Open a separate Issue for independently tracked
+  work. One PR can close multiple related Issues.
+- Track the exits each epic schedules and link blockers when they change.
+- Choose local checks for changed behavior and affected consumers. Reuse passing
+  results while their inputs and assumptions hold. Review the affected boundaries
+  and record commands and outcomes in the PR. Reserve formal source, artifact and
+  log evidence for the qualification that requires it.
 - **PR titles must be Conventional Commits** (`feat`/`fix`/`docs`/`chore`/`ci`/
   `refactor`/`perf`/`test`/`build`/`revert`); a required check rejects others.
-- **Before every push**, satisfy the applicable gate in CONTRIBUTING.md.
-  Use `--full` for explicit local qualification. A validation policy change
-  uses the previous full contract once on its final adoption candidate.
+- Follow the [local validation guidance](../CONTRIBUTING.md#local-checks-before-push)
+  when choosing the affected runner, testing an executable check, or planning a
+  full qualification.
 - **Dart releases are independent.** `sdks/dart/vX.Y.Z` must match
   `sdks/dart/pubspec.yaml` and `CHANGELOG.md`; the tag workflow runs Dart plus
   Android/iOS gates, publishes `lantern_client` through pub.dev OIDC, and only then

@@ -157,7 +157,7 @@ func sendSnapshotFrames(ctx context.Context, cut replicationSnapshotCut, format 
 		entry := &pb.SnapshotResponse{
 			Entry: &pb.SnapshotResponse_Vertex{
 				Vertex: &pb.SnapshotVertex{
-					Vertex: replicationSnapshotVertex(v),
+					Vertex: snapshotVertexValue(v.Key, v.Value, v.Expiration),
 					Hlc:    hlcToProto(v.HLC),
 				},
 			},
@@ -1525,22 +1525,16 @@ func receiptSnapshotHLC(stamp *pb.HLCTimestamp) (hlc.Timestamp, bool) {
 	}, true
 }
 
-// replicationSnapshotVertex converts GraphCache's nil value sentinel into the
-// public Vertex nil-value arm. Edge writes auto-create endpoint vertices with a
-// nil *pb.Vertex payload, but a SnapshotVertex wire frame must remain
-// self-describing: the receiver needs both the key and expiration and rejects a
-// nil payload as a truncated/corrupt frame. Non-nil values already carry their
-// exact public representation and can be streamed unchanged.
-func replicationSnapshotVertex(v graphcache.SnapshotVertex[string, *pb.Vertex]) *pb.Vertex {
-	if v.Value != nil {
-		return v.Value
+// snapshotVertexValue makes an implicit endpoint self-describing on both the
+// public backup and private replication streams. An explicit protobuf already
+// carries the validated row identity and expiration.
+func snapshotVertexValue(key string, value *pb.Vertex, expiration time.Time) *pb.Vertex {
+	if value != nil {
+		return value
 	}
-	vertex := &pb.Vertex{
-		Key:   v.Key,
-		Value: &pb.Vertex_Nil{Nil: true},
-	}
-	if !v.Expiration.IsZero() {
-		vertex.Expiration = timestamppb.New(v.Expiration)
+	vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_Nil{Nil: true}}
+	if !expiration.IsZero() {
+		vertex.Expiration = timestamppb.New(expiration)
 	}
 	return vertex
 }

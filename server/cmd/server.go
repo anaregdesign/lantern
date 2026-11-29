@@ -186,7 +186,8 @@ func newLanternService(
 	dm *domainmetrics.DomainMetrics,
 ) *dataruntime.Executor {
 	dm.SetCapacityLimits(cc.MaxVertices, cc.MaxEdges)
-	svc := runtime.NewExecutor(dm.OnMutationLogAppend).
+	svc := runtime.Executor().
+		WithAppendObserver(dm.OnMutationLogAppend).
 		WithScanLimits(dataruntime.ScanLimits{
 			ScanDefaultLimit:           sc.ScanDefaultLimit,
 			ScanMaxLimit:               sc.ScanMaxLimit,
@@ -263,16 +264,11 @@ func newLanternReplicationService(
 	runtime *dataruntime.ServingRuntime,
 	logger *slog.Logger,
 	dm *domainmetrics.DomainMetrics,
-	svc *dataruntime.Executor,
-) (*dataruntime.Replication, error) {
-	replicationService, err := runtime.NewReplication(svc)
-	if err != nil {
-		return nil, err
-	}
-	return replicationService.
+) *dataruntime.Replication {
+	return runtime.Replication().
 		WithMetrics(dm).
 		WithLogger(logger).
-		WithSearchConfig(svc), nil
+		WithSearchConfig(runtime.Executor())
 }
 
 func (a *App) Run(ctx context.Context) (runErr error) {

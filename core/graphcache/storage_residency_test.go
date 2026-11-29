@@ -25,7 +25,7 @@ func TestStoredGraphStagingRestoresColdRowsOnAbort(t *testing.T) {
 		return errors.Join(
 			rows.PutVertex(w, gen, "x", graphstore.Vertex[string]{Value: "accepted"}),
 			rows.PutVertex(w, gen, "y", graphstore.Vertex[string]{}),
-			rows.PutEdge(w, gen, k, graphstore.Edge{Base: &graphstore.Source{Weight: 3}}),
+			putTestResetEdge(rows, w, gen, k, graphstore.Edge{}, graphstore.Source{Weight: 3}),
 		)
 	}); err != nil {
 		t.Fatal(err)
@@ -53,8 +53,8 @@ func TestStoredGraphStagingRestoresColdRowsOnAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if effective := add.Result().Effective; len(effective) != 1 || effective[0] != 5 {
-		t.Fatalf("staged add = %+v", effective)
+	if result := add.Result(); len(result) != 1 || result[0] != (EdgeAddOutcome{Effective: 5, Accepted: true}) {
+		t.Fatalf("staged add = %+v", result)
 	}
 	add.Abort()
 	w := c.edges.bucket("x", "y")

@@ -30,7 +30,7 @@ func receiptEdgeDeleteCodecFixture(t *testing.T, wal mutationlog.WAL) (mutationl
 		graphcache.EdgeKey[string]{Tail: "tail", Head: "absent"},
 		graphcache.EdgeKey[string]{Tail: "tail", Head: "present"},
 	)
-	if _, err := f.coordinator.Commit(context.Background(), call); err != nil {
+	if _, err := f.coordinator.commitEdgeDelete(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
 	entry := f.log.RetainedEntries()[0]
@@ -43,7 +43,6 @@ func receiptEdgeDeleteCodecFixture(t *testing.T, wal mutationlog.WAL) (mutationl
 
 func cloneReceiptEdgeDeleteCodecEnvelope(e *edgeDeleteReceiptEnvelope) *edgeDeleteReceiptEnvelope {
 	clone := *e
-	clone.Mutation = proto.Clone(e.Mutation).(*pb.Mutation)
 	clone.OriginalKeys = append([]graphcache.EdgeKey[string](nil), e.OriginalKeys...)
 	clone.Accepted = append([]graphcache.IndexedEdgeDelete[string](nil), e.Accepted...)
 	clone.Receipts = append([]mutationreceipt.Receipt(nil), e.Receipts...)
@@ -76,7 +75,7 @@ func TestReceiptEdgeDeleteWALCodecRoundTrip(t *testing.T) {
 		!got.TombstoneExpiration.Equal(want.TombstoneExpiration) ||
 		!reflect.DeepEqual(got.OriginalKeys, want.OriginalKeys) ||
 		!reflect.DeepEqual(got.Accepted, want.Accepted) ||
-		!reflect.DeepEqual(got.Receipts, want.Receipts) || !proto.Equal(got.Mutation, want.Mutation) {
+		!reflect.DeepEqual(got.Receipts, want.Receipts) || !proto.Equal(got.GraphMutation(), want.GraphMutation()) {
 		t.Fatalf("decoded envelope differs from committed envelope: got %+v, want %+v", got, want)
 	}
 	if got.TombstoneExpiration.Location() != time.UTC {
@@ -105,7 +104,7 @@ func TestReceiptEdgeDeleteWALCodecReceiptOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	call := receiptDeleteCall(t, f.epoch, key)
-	if _, err := f.coordinator.Commit(context.Background(), call); err != nil {
+	if _, err := f.coordinator.commitEdgeDelete(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
 	envelope := f.log.RetainedEntries()[0].Op.(*edgeDeleteReceiptEnvelope)
@@ -121,7 +120,7 @@ func TestReceiptEdgeDeleteWALCodecReceiptOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := op.(*edgeDeleteReceiptEnvelope)
-	if len(got.Accepted) != 0 || len(got.Mutation.GetOp().GetDeleteEdges().GetEdges()) != 0 ||
+	if len(got.Accepted) != 0 || len(got.GraphMutation().GetOp().GetDeleteEdges().GetEdges()) != 0 ||
 		!reflect.DeepEqual(got.Receipts, envelope.Receipts) {
 		t.Fatalf("receipt-only round-trip = %+v", got)
 	}
@@ -177,10 +176,7 @@ func TestReceiptEdgeDeleteWALCodecRejectsEnvelopeDrift(t *testing.T) {
 		name   string
 		mutate func(*edgeDeleteReceiptEnvelope)
 	}{
-		{"origin seq", func(e *edgeDeleteReceiptEnvelope) { e.OriginSeq++ }},
-		{"mutation origin", func(e *edgeDeleteReceiptEnvelope) { e.Mutation.Origin[0] ^= 1 }},
-		{"mutation HLC", func(e *edgeDeleteReceiptEnvelope) { e.Mutation.Hlc.Logical++ }},
-		{"mutation projection", func(e *edgeDeleteReceiptEnvelope) { e.Mutation.GetOp().GetDeleteEdges().Edges[0].Head = "different" }},
+		{"origin seq", func(e *edgeDeleteReceiptEnvelope) { e.OriginSeq = 0 }},
 		{"epoch", func(e *edgeDeleteReceiptEnvelope) { e.Epoch[0] ^= 1 }},
 		{"policy fingerprint", func(e *edgeDeleteReceiptEnvelope) { e.PolicyFingerprint = [32]byte{} }},
 		{"expiration", func(e *edgeDeleteReceiptEnvelope) { e.TombstoneExpiration = time.Time{} }},
@@ -220,7 +216,7 @@ func TestReceiptEdgeDeleteWALCodecRejectsEnvelopeDrift(t *testing.T) {
 func TestReceiptEdgeDeleteWALCodecAllowsReceiverLocalCausalDivergence(t *testing.T) {
 	_, envelope := receiptEdgeDeleteCodecFixture(t, nil)
 	envelope.Accepted = nil
-	envelope.Mutation = receiptEdgeDeleteWALMutation(envelope)
+
 	raw, err := encodeReceiptEdgeDeleteWAL(envelope)
 	if err != nil {
 		t.Fatal(err)

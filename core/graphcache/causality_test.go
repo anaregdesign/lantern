@@ -518,3 +518,29 @@ func TestPutVertexWithExpirationHLCRevalidatesReplacedSearchIndex(t *testing.T) 
 		t.Fatalf("replacement index health = %q, want incomplete after analysis rejection", got)
 	}
 }
+
+func TestRetainedCausalFloorsAtDeadline(t *testing.T) {
+	now := time.Unix(10, 0).UTC()
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	for _, tc := range []struct {
+		name           string
+		write          causalWrite
+		stamp, barrier int64
+		deadline       time.Time
+		want           bool
+	}{
+		{"equal reset replay", resetWrite, 6, 5, now.Add(time.Second), true},
+		{"equal Add", addWrite, 6, 5, now.Add(time.Second), false},
+		{"newer Add", addWrite, 7, 5, now.Add(time.Second), true},
+		{"expired Delete with no Put floor", addWrite, 4, 0, now, true},
+		{"expired Delete preserves Put floor", addWrite, 5, 5, now, false},
+		{"stale reset", resetWrite, 4, 5, now, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tomb := tombstoneEntry{ts: stamp(6), expiration: tc.deadline}
+			if got := tc.write.admitsRetained(stamp(tc.stamp), stamp(tc.barrier), tomb, now); got != tc.want {
+				t.Fatalf("admitted=%t, want %t", got, tc.want)
+			}
+		})
+	}
+}

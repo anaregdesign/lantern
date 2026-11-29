@@ -198,11 +198,10 @@ func (c *Cache[S, T]) Put(key S, value T) {
 // per-key hook).
 func (c *Cache[S, T]) Delete(key S) bool {
 	c.mu.Lock()
-	if _, ok := c.cache[key]; !ok {
+	if !c.removeLocked(key) {
 		c.mu.Unlock()
 		return false
 	}
-	delete(c.cache, key)
 	one, many := c.snapshotHooks()
 	c.mu.Unlock()
 
@@ -212,6 +211,23 @@ func (c *Cache[S, T]) Delete(key S) bool {
 	case one != nil:
 		one(key)
 	}
+	return true
+}
+
+// Detach removes a physical slot and transfers responsibility for its side
+// effects to the caller. Prepared transactions use this while applying or
+// rolling back their own projections under the enclosing publication lock.
+func (c *Cache[S, T]) Detach(key S) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.removeLocked(key)
+}
+
+func (c *Cache[S, T]) removeLocked(key S) bool {
+	if _, ok := c.cache[key]; !ok {
+		return false
+	}
+	delete(c.cache, key)
 	return true
 }
 

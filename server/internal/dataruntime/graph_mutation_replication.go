@@ -13,7 +13,7 @@ import (
 )
 
 func (s *Executor) validateReplicatedGraphMutation(e *graphMutationEnvelope) error {
-	if s.receiptVertexPutCoordinator == nil || s.receiptEdgeAddCoordinator == nil || s.receiptStore == nil {
+	if s.receipts == nil {
 		return connect.NewError(connect.CodeUnimplemented, errGraphMutation)
 	}
 	if _, err := decodeGraphMutation(e.Mutation); err != nil {
@@ -22,7 +22,7 @@ func (s *Executor) validateReplicatedGraphMutation(e *graphMutationEnvelope) err
 	metadata, _ := receiptWALEnvelopeInfo(e)
 	// The existing validator checks the common Store epoch, policy, clock skew,
 	// and complete committed receipt group; it does not plan Vertex effects.
-	return s.receiptVertexPutCoordinator.validateReplicatedEnvelope(&vertexPutReceiptEnvelope{Epoch: metadata.epoch, PolicyFingerprint: metadata.policy, HLC: hlcFromProto(e.Mutation.GetHlc()), Receipts: e.Receipts})
+	return s.receipts.validateReplicatedVertexPut(&vertexPutReceiptEnvelope{Epoch: metadata.epoch, PolicyFingerprint: metadata.policy, HLC: hlcFromProto(e.Mutation.GetHlc()), Receipts: e.Receipts})
 }
 
 func sameGraphMutationIntent(a, b *graphMutationEnvelope) bool {
@@ -42,17 +42,15 @@ func (s *Executor) commitReplicatedGraphMutation(ctx context.Context, origin hlc
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	s.receiptOriginCutMu.Lock()
-	defer s.receiptOriginCutMu.Unlock()
-	publication := stagedPublication{service: s}
-	defer publication.failClosedOnPanic()
-	if s.publicationFaultCount != 0 || s.receiptCommitFaulted {
-		return publicationGapError()
+	pub := stagedPublication{service: s}
+	defer pub.leave()
+	if err := pub.enterOrigin(ctx); err != nil {
+		return err
 	}
 	if err := s.validateReplicationRelayFrame(e); err != nil {
 		return err
 	}
-	storeTx, err := s.receiptStore.Begin(time.Now())
+	storeTx, err := s.ledger.store.Begin(time.Now())
 	if err != nil {
 		return receiptStoreError(err)
 	}
@@ -71,7 +69,7 @@ func (s *Executor) commitReplicatedGraphMutation(ctx context.Context, origin hlc
 	// advanced since a rejected preflight or definite WAL abort, so reconsider
 	// the immutable origin effects rather than the last provisional projection.
 	vertices, vi, edges, ei := graphMutationEffects(e, false)
-	graphTx, err := s.receiptVertexPutCoordinator.cache.BeginReplicatedGraphMutation(ctx, vertices, edges, ts, uint64(4*proto.Size(e.Mutation)))
+	graphTx, err := s.receipts.cache.BeginReplicatedGraphMutation(ctx, vertices, edges, ts, uint64(4*proto.Size(e.Mutation)))
 	if err != nil {
 		return graphMutationError(err)
 	}
@@ -86,29 +84,20 @@ func (s *Executor) commitReplicatedGraphMutation(ctx context.Context, origin hlc
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, err)
 	}
-	if prior, ok := pending.receipts.(*graphMutationEnvelope); ok && proto.Equal(prior.Mutation, local.Mutation) {
+	if prior, ok := pending.localReceipt.(*graphMutationEnvelope); ok && proto.Equal(prior.Mutation, local.Mutation) {
 		local = prior
 	}
 	if err := s.validateReplicationFrame(local); err != nil {
 		return err
 	}
-	originTx, ok := s.origins.stageNext(origin, seq, ts)
-	if !ok {
-		return connect.NewError(connect.CodeInternal, errGraphMutation)
+	beforeWAL := func() error {
+		if err := graphTx.CheckBeforeWAL(); err != nil {
+			return graphMutationError(err)
+		}
+		return nil
 	}
-	defer originTx.Abort()
-	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
-	}
-	if err := storeTx.Stage(); err != nil {
-		return receiptStoreError(err)
-	}
-	pending.receipts = local
-	if err := graphTx.CheckBeforeWAL(); err != nil {
-		return graphMutationError(err)
-	}
-	if err := publication.commit(local, ts, storeTx, graphTx.Commit, originTx, graphTx); err != nil {
-		return graphMutationPublicationError(err)
+	if err := pub.publishReceipt(ctx, seq, ts, local, storeTx, graphTx, beforeWAL, pending); err != nil {
+		return err
 	}
 	if err := s.clock.RestoreFloor(ts); err != nil {
 		s.markReceiptCommitFaultLocked()
@@ -131,8 +120,9 @@ func maximalGraphMutationEnvelope(e *graphMutationEnvelope) (*graphMutationEnvel
 		}
 		result.Vertices.Accepted = append(result.Vertices.Accepted, graphcache.IndexedVertexPut[string, *pb.Vertex]{Index: i, Item: v, Outcome: outcome})
 	}
-	for i, e := range edges {
-		result.Edges.Accepted = append(result.Edges.Accepted, graphcache.IndexedEdgeAdd[string]{Index: i, Item: e})
+	result.Edges = make([]graphcache.EdgeAddOutcome, len(edges))
+	for i := range result.Edges {
+		result.Edges[i].Accepted = true
 	}
 	var err error
 	m.GetOp().GetGraphMutation().Projection, err = graphMutationProjection(result, vi, ei)

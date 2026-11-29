@@ -492,11 +492,8 @@ func mountClusterRecoveryReceiptProtocolServer(
 			t.Errorf("close recovered receipt runtime: %v", err)
 		}
 	})
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(2 * time.Hour)
-	replicationService, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(2 * time.Hour)
+	replicationService := runtime.Replication()
 	replicationService.WithSearchConfig(primary)
 	certified, err := provider.NewRuntimeCertified(
 		runtime, primary, replicationService, provider.NetConfig{},

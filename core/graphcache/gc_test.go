@@ -804,3 +804,25 @@ func TestRetainedDanglingEdgeHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestCancellingLocalSourcesSurviveUntilTheirDeadlines(t *testing.T) {
+	start := time.Unix(100, 0).UTC()
+	c := NewGraphCache[string, string](time.Hour)
+	c.applicationClock = func() time.Time { return start }
+	deadline := start.Add(time.Minute)
+	c.AddEdgeWithExpirationContribHLC("tail", "head", 1, time.Time{}, ContribID{}, hlc.Timestamp{})
+	c.AddEdgeWithExpirationContribHLC("tail", "head", -1, deadline, ContribID{}, hlc.Timestamp{})
+	if _, _, visible := c.edges.getDetailAt("tail", "head", start); visible {
+		t.Fatal("cancelling weights were visible")
+	}
+	if zero, _ := c.flushAt(start); zero != 0 {
+		t.Fatal("GC discarded a source that will become visible after decay")
+	}
+	c.mu.Lock()
+	c.migrateExpiredEdgeHLCToBarriersLocked(start)
+	c.mu.Unlock()
+	weight, expires, visible := c.edges.getDetailAt("tail", "head", deadline)
+	if !visible || weight != 1 || !expires.IsZero() {
+		t.Fatalf("weight at deadline = %v, expires=%v, visible=%t", weight, expires, visible)
+	}
+}

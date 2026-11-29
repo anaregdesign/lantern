@@ -53,62 +53,31 @@ Rules:
   "what is everyone working on" cost near zero.
 - `gh` needs the `project` scope (`gh auth refresh -s project`) to mutate the board.
 
-## Record findings on the Issue they help, in the same session
+## Share findings that change another Issue
 
-The moment your current work produces a fact that future-you (or another agent) will
-need when picking up an **unrelated** open Issue, post it as a comment on that Issue
-before you forget. Wire-shape gotchas, flake reproducers, perf numbers, build-order
-constraints, model-shift implications — anything that would make a future reader ask
-"why didn't anyone mention this?".
-
-Format so the reader gets the context without chasing the link:
-
-> Finding from \<work that surfaced this — PR/Issue/exploration\>: \<one-paragraph
-> fact\>. Source: \<code/file/log link\>.
-
-Always post on the Issue itself — never only in a PR description or a chat reply, which
-are invisible to whoever opens the Issue next. If three or more Issues benefit from the
-same finding, also add a one-line entry to the relevant section of `AGENTS.md`.
+Record a finding and its evidence once in the driving Issue or PR. When it
+changes another open Issue's scope, acceptance criteria or ability to proceed,
+link the finding there and explain the consequence. Keep permanent repository
+instructions for decisions that apply to future work.
 
 ## Before starting any non-trivial fix or feature
 
-**Search for a GitHub Issue first; link one or file one before implementing.** This is
-a hard rule for non-trivial changes, including bugs, improvements, and validation
-repairs discovered while another PR is in flight. Record the expected outcome,
-boundaries, dependencies, and verification before editing, not after a diff exists.
+Use an existing GitHub Issue to define the outcome, dependencies and acceptance
+criteria, or open one for work that needs independent tracking. Keep corrections,
+related cleanup and verification of the same outcome in that Issue and PR.
+A parent and its related children can share one PR. Link each covered Issue and
+use a closing keyword for each completed outcome.
 
-- Default to one bounded implementation Issue → one cohesive PR containing source,
-  paired tests, documentation and generated consumers. Epics/specification parents
-  and final acceptance owners remain separate. Related existing Issues may share a
-  cohesive PR when each outcome remains independently reviewable; do not split CI
-  or review repairs into another PR or accumulate unrelated changes to save a gate.
-- Before editing, read the acceptance and relevant required CI, identify generation
-  and dependency inputs, check toolchain/environment prerequisites and existing
-  authorization. Record meaningful blockers early and continue independent work.
-- Within that authorization, continue implementation, focused tests, review fixes,
-  final qualification, CI repair and ordinary integration without repeated approval
-  requests. Permission failures must identify the exact action/target; do not work
-  around them by changing connections, credentials, scopes or protections.
-- Use normal implementation effort for routine changes. Concentrate Ultra on new
-  safety/proof boundaries, not repeated status narration or unchanged gate output.
-- Reference every closing Issue in the PR (`Closes #N` per Issue) so the merge
-  wires each discussion to the diff.
-- Exceptions (no new Issue required): already-scoped direct documentation edits
-  or proofreading, and direct fixes to the already-filed Issue requested in an
-  in-flight PR review. A newly discovered bug or improvement, including a
-  documentation improvement, needs an Issue even if it is a one-line fix or
-  arises during review.
-- When in doubt, file the Issue — the overhead is tiny next to a reworked PR.
+Read the relevant acceptance criteria and identify affected consumers before
+editing. Use the PR to explain material design choices, changed contracts and
+the checks that exercise them. Track a newly discovered, independently actionable
+problem on its own Issue when it needs follow-up.
 
 ## Track independent exits and budget expensive validation
 
-For an epic or other multi-stage effort, keep a concise, issue-linked progress ledger
-in the driving Issue. Separately count completed/total outcomes for **merged source
-and CI**, **final exact-source acceptance**, **external publication**, and
-**human/physical-device evidence**; link the next unblocker for each unfinished
-bucket. Update at meaningful milestones, not every diagnostic sample. Do not
-collapse these buckets into one percentage or treat preliminary branch-image
-performance, partial CI, or simulator runs as final-source or physical acceptance.
+For multi-stage work, track the exits the Issue actually schedules. Distinguish
+merged source and CI, final-source qualification, publication and physical-device
+evidence whenever they apply. Link the next blocker at meaningful milestones.
 
 Before costly whole-host or device validation, record the owner, dependencies,
 acceptance matrix, pinned source/image revision, fresh-state requirements, and
@@ -171,11 +140,17 @@ remote-address change and fixed resources are declared in both lanes. No old
 direct-published measurement is carried into that profile, and no global Docker,
 OS, firewall, DNS, routing or clock configuration is changed.
 
-## Before every `git push` — local quality gate
+## Local checks before push
 
-During edits, run unit tests for the package you changed, for example
-`go test ./cli/...` for the CLI. Before pushing a clean committed candidate,
-fetch main and run the affected unit tests:
+Choose checks from the behavior changed by the PR. Run a focused regression for
+a changed invariant, and compile or test its affected callers when a type or
+interface changes. Mechanical edits can share one package check after the last
+edit. Record the commands and outcomes in the PR. Repeat a check when its inputs
+or assumptions change. A passing check on the current code also counts before
+push. Hosted PR checks exercise the integrated change.
+
+When the impact crosses several modules or its consumers are unclear, the
+affected runner computes a conservative local plan:
 
 ```sh
 git fetch origin main
@@ -220,25 +195,12 @@ The Go workflow requires early real-tool contracts for known harness changes,
 generation and full/unknown scope, before dependent product jobs. Unrelated
 mapped product edits retain ordinary module contracts without this duplicate
 early run. The manual benchmark workflow runs them before its image/workload.
-Policy-changing PRs must run the **previous full contract on their final source**,
-including functional-validation/configured-source-integration and applicable native coverage; a relaxation cannot qualify itself.
-The explicit #1820 owner-approved time-contract migration below supersedes only
-the retired repeated-external-source full configured-source-integration campaign; it retains complete functional-validation,
-bounded configured-source-integration and every other applicable mandatory check.
-This policy's adoption PR follows that rule once before push. Later changes use
-the merged policy, with normal exact synthetic-merge/main checks still blocking.
-The bounded product-fixture flow adoption follows the same rule: execute the
-unchanged previous full79 contract once on the final policy candidate, alongside
-its focused scope/runner contracts. An earlier fixture commit's full79 result
-does not qualify a later classifier or runner change; no waiver or receipt carry
-is introduced.
-The owner-approved #1946 migration separately replaces only the full local plan's
-automatic external-source acquisition with complete controlled-source
-functional-validation and isolates inherited qualification opt-ins. Its adoption
-uses that revised local plan; the other 76 steps, selected PR/main
-configured-source-integration, exact pre-tag and chosen native-environment
-qualification remain mandatory. It does not require rerunning the retired local
-external-source coupling as a bootstrap, and preserves its recorded failures.
+When changing executable validation rules, exercise the affected scenarios
+under the previous rule as well as the proposed rule, including a case that
+must still fail. Use the full plan when the change affects the whole plan or
+its impact cannot be bounded. Changes to contributor instructions use the
+local checks above. Release and environment qualifications follow their
+respective acceptance contracts.
 
 The owner-approved #1958 migration replaces only the receipt memory measurement
 contract with the paired protocol above. Its adoption uses the new symmetric
@@ -303,22 +265,10 @@ in tag/publication preflight and record that separate exit as pending until the
 parent has been published and the hosted lockfile regenerated. Do not publish a
 parent early merely to unblock source development.
 
-During edits, run the narrowest targeted checks for changed behavior. Resolve
-review findings, freeze the coherent candidate, then qualify the selected local
-closure before push, or the explicit prose path when eligible.
-Every later push also needs passing results for its applicable gate, with fresh
-executions and mechanically verified component carries
-explicitly distinguished under the local carry contract below. Repair a CI
-failure in the same PR, preserve the failed run, and repeat checks whose inputs
-changed or whose evidence became invalid. CI qualifies the exact synthetic merge.
-
-Review the immutable candidate diff and its dependency/acceptance boundaries.
-After corrections, re-review the changed behavior and affected boundaries;
-expand the review only when a new finding warrants it. Retain raw logs privately
-and report a short machine-generated head/tree verdict, executed/carried counts,
-manifest SHA-256 and material blockers instead of hand-maintained checklists of
-successful command output. A policy-changing PR uses the previous full gate on
-its final source; it must not apply its proposed relaxation to itself.
+Fix CI failures in the same PR and repeat the checks affected by the fix.
+When using a formal gate or a release qualification, retain its head/tree verdict,
+manifest and raw logs. For ordinary development, a command and its result
+suffice. CI qualifies the synthetic merge.
 
 All selected per-module test runs are mandatory: the root `go test ./...` does **not** span
 submodules. `make lint` runs the same linter as the `Lint` job. The `Proto (buf)` check

@@ -63,7 +63,7 @@ type receiptVertexDeleteWALFunc func(mutationlog.Entry) error
 func (f receiptVertexDeleteWALFunc) Write(entry mutationlog.Entry) error { return f(entry) }
 
 type receiptVertexDeleteFixture struct {
-	coordinator *vertexDeleteReceiptCoordinator
+	coordinator *receiptCoordinator
 	service     *Executor
 	cache       *graphcache.GraphCache[string, *pb.Vertex]
 	log         *mutationlog.Log
@@ -96,7 +96,7 @@ func newReceiptVertexDeleteFixture(
 	service := NewExecutor(cache).
 		WithReplication(log, hlc.New(node, hlc.Options{}), nil).
 		WithTombstoneTTL(time.Hour)
-	coordinator, err := newVertexDeleteReceiptCoordinator(service, store)
+	coordinator, err := service.bindReceiptStore(store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func TestVertexDeleteReceiptCoordinatorPreservesExactResultsAndRetry(t *testing.
 	})
 	call := receiptVertexDeleteTestCall(t, f.epoch, 0x51,
 		"present", "absent", "present", "rejected")
-	response, err := f.coordinator.Commit(context.Background(), call)
+	response, err := f.coordinator.commitVertexDelete(context.Background(), call)
 	want := []bool{true, false, false, false}
 	if err != nil || response.GetDeleted() != 1 || !reflect.DeepEqual(response.GetExisted(), want) {
 		t.Fatalf("Commit = (%v, %v), want %v", response, err, want)
@@ -205,14 +205,14 @@ func TestVertexDeleteReceiptCoordinatorPreservesExactResultsAndRetry(t *testing.
 			t.Fatalf("receipt[%d] = %v, %+v, %v", i, status, receipt, err)
 		}
 	}
-	retry, err := f.coordinator.Commit(context.Background(), call)
+	retry, err := f.coordinator.commitVertexDelete(context.Background(), call)
 	if err != nil || !reflect.DeepEqual(retry.GetExisted(), want) || f.log.Len() != 1 {
 		t.Fatalf("duplicate retry = (%v, %v), log=%d", retry, err, f.log.Len())
 	}
 	conflict := call
 	conflict.Items = append([]receiptVertexDeleteItem(nil), call.Items...)
 	conflict.Items[0].Key = "changed"
-	if _, err := f.coordinator.Commit(context.Background(), conflict); connect.CodeOf(err) != connect.CodeInvalidArgument {
+	if _, err := f.coordinator.commitVertexDelete(context.Background(), conflict); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("intent conflict = %v, want InvalidArgument", err)
 	}
 }
@@ -223,7 +223,7 @@ func TestVertexDeleteReceiptCoordinatorReceiptOnlyPublication(t *testing.T) {
 		WallNs: time.Now().Add(time.Hour).UnixNano(), NodeID: hlc.NodeID{0x7f},
 	})
 	call := receiptVertexDeleteTestCall(t, f.epoch, 0x52, "already-fenced")
-	response, err := f.coordinator.Commit(context.Background(), call)
+	response, err := f.coordinator.commitVertexDelete(context.Background(), call)
 	if err != nil || response.GetDeleted() != 0 ||
 		!reflect.DeepEqual(response.GetExisted(), []bool{false}) {
 		t.Fatalf("receipt-only response = (%v, %v)", response, err)
@@ -291,7 +291,7 @@ func TestVertexDeleteReceiptCoordinatorRejectsOversizedReceiverLocalRelay(t *tes
 	}
 	reference := prepare(t)
 	call := receiptVertexDeleteTestCall(t, reference.epoch, 0x66, keys...)
-	if _, err := reference.coordinator.Commit(context.Background(), call); err != nil {
+	if _, err := reference.coordinator.commitVertexDelete(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
 	envelope := reference.log.RetainedEntries()[0].Op.(*vertexDeleteReceiptEnvelope)
@@ -315,9 +315,9 @@ func TestVertexDeleteReceiptCoordinatorRejectsOversizedReceiverLocalRelay(t *tes
 	}
 
 	rejected := prepare(t)
-	rejected.service.replicationFrameCertified = true
+	rejected.service.frames = &certifiedReplicationFrames{}
 	originLimit := sparseSize + maxNanosSizeDrift
-	rejected.service.replicationSendMaxBytes = originLimit
+	rejected.service.frames.maxBytes = originLimit
 	rejections := 0
 	rejected.service.onValidationReject = func(reason string) {
 		if reason != "replication_frame" {
@@ -325,7 +325,7 @@ func TestVertexDeleteReceiptCoordinatorRejectsOversizedReceiverLocalRelay(t *tes
 		}
 		rejections++
 	}
-	_, err = rejected.coordinator.Commit(
+	_, err = rejected.coordinator.commitVertexDelete(
 		context.Background(),
 		receiptVertexDeleteTestCall(t, rejected.epoch, 0x67, keys...),
 	)
@@ -355,8 +355,7 @@ func TestVertexDeleteReceiptCoordinatorRejectsOversizedReceiverLocalRelay(t *tes
 		t.Fatal(err)
 	}
 	rejectedRelay := newReceiptVertexDeleteFixture(t, nil, hlc.NodeID{0x84}, 32, nil)
-	rejectedRelay.service.replicationFrameCertified = true
-	rejectedRelay.service.replicationSendMaxBytes = maximalSize - 1
+	rejectedRelay.service.frames = &certifiedReplicationFrames{maxBytes: maximalSize - 1}
 	if err := rejectedRelay.service.ApplyMutation(context.Background(), sparseWire); connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("one-byte-under sparse Vertex Delete relay = %v, want ResourceExhausted", err)
 	}
@@ -370,8 +369,7 @@ func TestVertexDeleteReceiptCoordinatorRejectsOversizedReceiverLocalRelay(t *tes
 	}
 
 	exactRelay := newReceiptVertexDeleteFixture(t, nil, hlc.NodeID{0x85}, 32, nil)
-	exactRelay.service.replicationFrameCertified = true
-	exactRelay.service.replicationSendMaxBytes = maximalSize
+	exactRelay.service.frames = &certifiedReplicationFrames{maxBytes: maximalSize}
 	if err := exactRelay.service.ApplyMutation(context.Background(), sparseWire); err != nil {
 		t.Fatalf("exact-fit sparse Vertex Delete relay: %v", err)
 	}
@@ -392,7 +390,7 @@ func TestVertexDeleteReceiptCoordinatorRejectsBeforeGraphOrLog(t *testing.T) {
 			Group: mutationreceipt.GroupID{0x50},
 			Items: make([]receiptVertexDeleteItem, receiptVertexWALMaxItems+1),
 		}
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		if _, err := f.coordinator.commitVertexDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeInvalidArgument {
 			t.Fatalf("batch-limit rejection = %v, want InvalidArgument", err)
 		}
 		if f.log.Len() != 0 || f.store.Stats().Entries != 0 {
@@ -406,7 +404,7 @@ func TestVertexDeleteReceiptCoordinatorRejectsBeforeGraphOrLog(t *testing.T) {
 			t.Fatal(err)
 		}
 		call := receiptVertexDeleteTestCall(t, f.epoch, 0x53, "one", "two")
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		if _, err := f.coordinator.commitVertexDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeResourceExhausted {
 			t.Fatalf("capacity rejection = %v, want ResourceExhausted", err)
 		}
 		if _, live := f.cache.GetVertex("one"); !live || f.log.Len() != 0 ||
@@ -424,7 +422,7 @@ func TestVertexDeleteReceiptCoordinatorRejectsBeforeGraphOrLog(t *testing.T) {
 			0x54,
 			strings.Repeat("k", receiptVertexWALMaxBytes),
 		)
-		_, err := f.coordinator.Commit(context.Background(), call)
+		_, err := f.coordinator.commitVertexDelete(context.Background(), call)
 		if connect.CodeOf(err) != connect.CodeResourceExhausted ||
 			!errors.Is(err, errReceiptVertexWALCapacity) {
 			t.Fatalf("WAL capacity rejection = %v, want ResourceExhausted capacity error", err)
@@ -461,7 +459,7 @@ func TestVertexDeleteReceiptCoordinatorRejectsBeforeGraphOrLog(t *testing.T) {
 		}
 		reject.Store(true)
 		call := receiptVertexDeleteTestCall(t, f.epoch, 0x54, "search")
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		if _, err := f.coordinator.commitVertexDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeResourceExhausted {
 			t.Fatalf("search rejection = %v, want ResourceExhausted", err)
 		}
 		if _, live := f.cache.GetVertex("search"); !live || f.log.Len() != 0 ||
@@ -487,7 +485,7 @@ func TestVertexDeleteReceiptCoordinatorWALFailureSemantics(t *testing.T) {
 			t.Fatal(err)
 		}
 		call := receiptVertexDeleteTestCall(t, f.epoch, 0x55, "definite")
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
+		if _, err := f.coordinator.commitVertexDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("definite WAL failure = %v, want Unavailable", err)
 		}
 		if _, live := f.cache.GetVertex("definite"); !live || f.log.Len() != 0 ||
@@ -495,7 +493,7 @@ func TestVertexDeleteReceiptCoordinatorWALFailureSemantics(t *testing.T) {
 			f.service.receiptCommitFaulted {
 			t.Fatal("definite WAL abort did not roll back exactly")
 		}
-		if _, err := f.coordinator.Commit(context.Background(), call); err != nil {
+		if _, err := f.coordinator.commitVertexDelete(context.Background(), call); err != nil {
 			t.Fatalf("retry after definite abort: %v", err)
 		}
 	})
@@ -508,13 +506,13 @@ func TestVertexDeleteReceiptCoordinatorWALFailureSemantics(t *testing.T) {
 			hlc.NodeID{0x86}, 8, nil,
 		)
 		call := receiptVertexDeleteTestCall(t, f.epoch, 0x56, "ambiguous")
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
+		if _, err := f.coordinator.commitVertexDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("ambiguous WAL failure = %v, want Unavailable", err)
 		}
 		if !f.service.receiptCommitFaulted || f.store.Stats().Entries != 0 || f.log.Len() != 0 {
 			t.Fatal("ambiguous WAL failure leaked state or did not fail-stop")
 		}
-		if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		if _, err := f.coordinator.commitVertexDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 			t.Fatalf("post-ambiguity write = %v, want FailedPrecondition", err)
 		}
 	})
@@ -534,10 +532,10 @@ func TestVertexDeleteReceiptFollowerOutOfOrderAndDuplicate(t *testing.T) {
 	}
 	first := receiptVertexDeleteTestCall(t, origin.epoch, 0x61, "first")
 	second := receiptVertexDeleteTestCall(t, origin.epoch, 0x62, "second")
-	if _, err := origin.coordinator.Commit(context.Background(), first); err != nil {
+	if _, err := origin.coordinator.commitVertexDelete(context.Background(), first); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := origin.coordinator.Commit(context.Background(), second); err != nil {
+	if _, err := origin.coordinator.commitVertexDelete(context.Background(), second); err != nil {
 		t.Fatal(err)
 	}
 	firstWire, err := origin.log.RetainedEntries()[0].Op.(*vertexDeleteReceiptEnvelope).ReplicationMutation()

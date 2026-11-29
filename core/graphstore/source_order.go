@@ -3,43 +3,44 @@ package graphstore
 import (
 	"context"
 	"fmt"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
-type sourceOrderTuple struct {
-	Edge      edgeTuple
-	HLC       hlc.Timestamp
-	ContribID [24]byte
-	Ordinal   uint64
-}
+// The order key is the Edge prefix, sortable HLC, then exactly the canonical
+// Source key suffix. Equal clocks sort the reset before local and explicit Adds.
+const sourceIdentitySize = 1 + 24
 
-var sourceOrderCodec = orderedTuple[sourceOrderTuple]()
-
-func sourceOrderKey(edge edgeTuple, stamp hlc.Timestamp, id SourceID) ([]byte, error) {
-	edge.Header.Family = sourceOrderFamily
-	return sourceOrderCodec.Encode(sourceOrderTuple{edge, stamp, id.ContribID, id.Ordinal})
+func (tuple sourceTuple) orderKey(stamp hlc.Timestamp) ([]byte, error) {
+	tuple.Edge.Header.Family = sourceOrderFamily
+	prefix, err := edgeTupleCodec.Encode(tuple.Edge)
+	if err != nil {
+		return nil, err
+	}
+	stamp.WallNs ^= math.MinInt64 // signed wall time in lexicographic order
+	key := appendHLC(slices.Grow(prefix, hlcSize+sourceIdentitySize), stamp)
+	key = append(key, tuple.Kind)
+	return append(key, tuple.Identity[:]...), nil
 }
 
 // ReplaceSource co-stages a canonical Source and its ordering key. Before
 // describes this identity on the read cut. A nil value means absence.
 func (r *Rows[K, V]) ReplaceSource(b Writer, gen uint64, key EdgeKey[K], id SourceID, before, after *Source) error {
-	edge, err := r.edgeTuple(gen, sourceFamily, key)
+	tuple, err := r.sourceTuple(gen, sourceFamily, key, id)
 	if err != nil {
 		return err
 	}
-	kind, identity, err := id.diskIdentity()
-	if err != nil {
-		return err
-	}
-	return replaceSource(b, sourceTuple{edge, kind, identity}, id, before, after)
+	return replaceSource(b, tuple, before, after)
 }
 
-func replaceSource(b Writer, tuple sourceTuple, id SourceID, before, after *Source) error {
-	if after != nil && after.DerivedAggregate {
+func replaceSource(b Writer, tuple sourceTuple, before, after *Source) error {
+	if after != nil && after.DerivedAggregate && tuple.Kind != resetSource {
 		return fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
 	}
 	primary, err := sourceTupleCodec.Encode(tuple)
@@ -47,7 +48,7 @@ func replaceSource(b Writer, tuple sourceTuple, id SourceID, before, after *Sour
 		return err
 	}
 	if before != nil && (after == nil || before.HLC != after.HLC) {
-		oldOrder, err := sourceOrderKey(tuple.Edge, before.HLC, id)
+		oldOrder, err := tuple.orderKey(before.HLC)
 		if err != nil {
 			return err
 		}
@@ -57,11 +58,14 @@ func replaceSource(b Writer, tuple sourceTuple, id SourceID, before, after *Sour
 		b.Delete(primary)
 		return nil
 	}
-	order, err := sourceOrderKey(tuple.Edge, after.HLC, id)
+	b.Put(primary, encodeSource(*after))
+	if before != nil && before.HLC == after.HLC {
+		return nil
+	}
+	order, err := tuple.orderKey(after.HLC)
 	if err != nil {
 		return err
 	}
-	b.Put(primary, appendSource(nil, *after))
 	b.Put(order, nil)
 	return nil
 }
@@ -113,20 +117,20 @@ func (r *Rows[K, V]) SummarizeEdgeSources(ctx context.Context, snap *tarp.Snapsh
 		return zero, fmt.Errorf("%w: Source order missing at Edge summary cut", ErrInvalidRow)
 	}
 	var stats edgeRecoveryStats
-	fold := edgeSourceFold{base: edge.Base, now: now, recovery: &stats, excluded: excluded}
+	fold := edgeSourceFold{now: now, recovery: &stats, excluded: excluded}
 	if err := r.scanOrderedEdgeSources(ctx, snap, gen, key, edge.LastOrdinal, nil, &fold); err != nil {
 		return zero, err
 	}
-	detail := fold.finish()
+	detail := fold.live
 	return orderedEdgeSummary(EdgeEntry[K]{Key: key, Edge: edge}, detail, stats), nil
 }
 
-func (r *Rows[K, V]) foldOrderedSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error) (EdgeDetail, error) {
-	fold := edgeSourceFold{base: edge.Base, now: now}
+func (r *Rows[K, V]) foldOrderedSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error) (graph.EdgeSummary, error) {
+	fold := edgeSourceFold{now: now}
 	if err := r.scanOrderedEdgeSources(ctx, snap, gen, key, edge.LastOrdinal, charge, &fold); err != nil {
-		return EdgeDetail{}, err
+		return graph.EdgeSummary{}, err
 	}
-	return fold.finish(), nil
+	return fold.live, nil
 }
 
 func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], lastOrdinal uint64, charge func(int) error, fold *edgeSourceFold) error {
@@ -139,15 +143,12 @@ func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snap
 		return err
 	}
 	bounds := prefixBounds(prefix)
+	primary := sourceKeyBuffer(prefix)
 	for physical, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
 		if err != nil {
 			return err
 		}
-		ordered, err := decodeSourceOrderKey(physical)
-		if err != nil {
-			return err
-		}
-		if err := fold.add(snap, ordered, lastOrdinal, charge); err != nil {
+		if err := fold.add(snap, primary, physical[len(prefix):], lastOrdinal, charge); err != nil {
 			return err
 		}
 	}
@@ -155,53 +156,53 @@ func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snap
 }
 
 type edgeSourceFold struct {
-	base     *Source
 	now      time.Time
-	detail   EdgeDetail
+	live     graph.EdgeSummary
 	recovery *edgeRecoveryStats
 	excluded map[SourceID]struct{}
 }
 
-func (f *edgeSourceFold) add(snap *tarp.Snapshot, row sourceOrderTuple, lastOrdinal uint64, charge func(int) error) error {
-	if row.Ordinal > lastOrdinal {
-		return fmt.Errorf("%w: Add ordinal exceeds Edge high-water mark", ErrInvalidRow)
+// sourceKeyBuffer reuses the encoded endpoints and reserves the canonical
+// key's final (kind, identity) fields for each lookup in the bucket.
+func sourceKeyBuffer(orderPrefix []byte) []byte {
+	primary := make([]byte, len(orderPrefix), len(orderPrefix)+sourceIdentitySize)
+	copy(primary, orderPrefix)
+	primary[9] = sourceFamily // rowHeader's family follows domain and generation.
+	return primary
+}
+
+func (f *edgeSourceFold) add(snap *tarp.Snapshot, primary, suffix []byte, lastOrdinal uint64, charge func(int) error) error {
+	if len(suffix) != hlcSize+sourceIdentitySize {
+		return fmt.Errorf("%w: invalid Source order key size", ErrInvalidRow)
 	}
-	// Only canonical rows count against the same budget as a legacy fold.
-	// A fixed-size locator is smaller than its charged key and Source value,
-	// so ordered scans do at most two bounded row accesses per Source.
-	source, err := readOrderedSource(snap, row, charge)
+	stamp := decodeHLC(suffix)
+	stamp.WallNs ^= math.MinInt64
+	identity := suffix[hlcSize:]
+	id, err := sourceIdentity(identity[0], [24]byte(identity[1:]))
 	if err != nil {
 		return err
 	}
-	if _, excluded := f.excluded[SourceID{ContribID: row.ContribID, Ordinal: row.Ordinal}]; excluded {
-		return nil
+	if id.Ordinal > lastOrdinal {
+		return fmt.Errorf("%w: Add ordinal exceeds Edge high-water mark", ErrInvalidRow)
 	}
-	if f.recovery != nil {
-		f.recovery.sources++
+	primary = append(primary, identity...)
+	source, found, err := readChargedRow(snap, primary, id.decode, charge)
+	if err != nil {
+		return err
 	}
-	if f.base != nil && !source.HLC.Less(f.base.HLC) {
-		f.addSource(*f.base, false)
-		f.base = nil
+	if !found || source.HLC != stamp {
+		return fmt.Errorf("%w: Source order does not match primary", ErrInvalidRow)
 	}
-	f.addSource(source, row.Ordinal == 0)
+	if _, excluded := f.excluded[id]; !excluded {
+		f.addSource(source, id.ContribID != ([24]byte{}))
+	}
 	return nil
 }
 
 func (f *edgeSourceFold) addSource(source Source, explicit bool) {
 	stats := f.recovery
 	if stats != nil {
-		retained := &stats.retained
-		retained.Weight += source.Weight
-		retained.Count++
-		retained.Explicit = retained.Explicit || explicit
-		if deadline := source.Expiration; !deadline.IsZero() {
-			if retained.Earliest.IsZero() || deadline.Before(retained.Earliest) {
-				retained.Earliest = deadline
-			}
-			if deadline.After(retained.Latest) {
-				retained.Latest = deadline
-			}
-		}
+		stats.retained.AddSource(source.Weight, source.Expiration, explicit)
 	}
 	if !cache.IsLiveAt(source.Expiration, f.now) {
 		if stats != nil {
@@ -209,48 +210,5 @@ func (f *edgeSourceFold) addSource(source Source, explicit bool) {
 		}
 		return
 	}
-	f.detail.add(source)
-	if stats != nil {
-		stats.count++
-		stats.explicit = stats.explicit || explicit
-		if deadline := source.Expiration; !deadline.IsZero() && (stats.earliest.IsZero() || deadline.Before(stats.earliest)) {
-			stats.earliest = deadline
-		}
-	}
-}
-
-func (f *edgeSourceFold) finish() EdgeDetail {
-	if f.base != nil {
-		f.addSource(*f.base, false)
-	}
-	f.detail.Found = f.detail.Weight != 0
-	return f.detail
-}
-
-func decodeSourceOrderKey(physical []byte) (sourceOrderTuple, error) {
-	row, err := sourceOrderCodec.Decode(physical)
-	if err != nil {
-		return row, fmt.Errorf("%w: decode Source order key: %w", ErrInvalidRow, err)
-	}
-	return row, nil
-}
-
-func readOrderedSource(snap *tarp.Snapshot, tuple sourceOrderTuple, charge func(int) error) (Source, error) {
-	kind, identity, err := (SourceID{ContribID: tuple.ContribID, Ordinal: tuple.Ordinal}).diskIdentity()
-	if err != nil {
-		return Source{}, err
-	}
-	tuple.Edge.Header.Family = sourceFamily
-	primary, err := sourceTupleCodec.Encode(sourceTuple{tuple.Edge, kind, identity})
-	if err != nil {
-		return Source{}, err
-	}
-	source, found, err := readChargedRow(snap, primary, decodeAdd, charge)
-	if err != nil {
-		return Source{}, err
-	}
-	if !found || source.HLC != tuple.HLC {
-		return Source{}, fmt.Errorf("%w: Source order does not match primary", ErrInvalidRow)
-	}
-	return source, nil
+	f.live.AddSource(source.Weight, source.Expiration, explicit)
 }

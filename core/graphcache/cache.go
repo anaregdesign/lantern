@@ -99,13 +99,6 @@ type GraphCache[S comparable, T any] struct {
 	// this RLock through the query. Writers acquire mu before this barrier.
 	// Batch analysis is complete before the writer takes Lock.
 	searchCommitMu sync.RWMutex
-	// searchPreappliedEvictions suppresses the search-index portion of the
-	// synchronous vertex eviction hook when a prepared batch has already
-	// applied the same deletion through IndexManyPrepared. Dictionary and
-	// prefix cleanup still run normally. The separate mutex is required because
-	// eviction hooks may fire without GraphCache.mu.
-	searchEvictionMu          sync.Mutex
-	searchPreappliedEvictions map[S]int
 
 	// vertexHLC tracks the last HLC accepted by PutVertexWithExpirationHLC
 	// (the LWW replication apply path; #182). It is only populated when
@@ -373,8 +366,8 @@ func (c *GraphCache[S, T]) putLocalVertexLockedAtMode(key S, value T, expiration
 // ensureVertexLocked auto-creates an endpoint vertex (used by edge writes)
 // without overwriting an existing value. The dict reference is taken only
 // on the first insertion so refcount tracks the cache contents 1:1.
-func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration time.Time) {
-	if c.vertices.Has(key) {
+func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time) {
+	if c.vertices.HasAt(key, now) {
 		return
 	}
 	var value T
@@ -401,64 +394,27 @@ func (c *GraphCache[S, T]) GetVertex(key S) (T, bool) {
 	return c.vertices.Get(key)
 }
 
-// edgeEndpointsLive reports whether BOTH endpoint vertices of an edge are
-// currently live — present in the vertex cache and not past their TTL. It is
-// the single enforcement point for the read/snapshot referential-closure
-// contract (#750): an edge may physically outlive a deleted or expired endpoint
-// vertex until the dangling-edge GC sweep reclaims it, but no public read,
-// scan, traversal, or snapshot surface may expose such an edge. vertices.Has
-// hides expired-but-not-yet-flushed entries (it routes through Get), so the
-// check is correct even before GC runs.
-//
-// The vertex cache carries its own mutex, independent of GraphCache.mu, so this
-// is safe to call both from the lock-free point reads (GetWeight/GetEdgeDetail,
-// which hold no GraphCache.mu) and from the scan/traversal/snapshot paths that
-// hold GraphCache.mu (R or W). It is the same liveness primitive the additive
-// write fast path already uses to gate an in-place contribution (see
-// tryAddExistingEdgeContrib).
-func (c *GraphCache[S, T]) edgeEndpointsLive(tail, head S) bool {
-	return c.vertices.Has(tail) && c.vertices.Has(head)
-}
-
-// GetWeight returns the additive weight of the (tail, head) edge. Like
-// GetVertex it is a lock-free point read: edges.get pins both endpoint ids
-// (closing the dictionary ABA hazard) and reads the edge map under the
-// edgeCache's own lock, so GraphCache.mu is not required (#740).
-//
-// The edge is hidden (ok=false) unless both endpoint vertices are still live,
-// so a dangling edge whose tail or head was deleted or expired but not yet
-// swept is reported as absent (#750). The endpoint check reads the vertex
-// cache under its own lock, after the edge read, so GetWeight stays free of
-// GraphCache.mu.
+// GetWeight returns the same live weight and visibility as GetEdgeDetail.
 func (c *GraphCache[S, T]) GetWeight(tail, head S) (float32, bool) {
-	if c.publicationGate != nil {
-		c.publicationGate.RLock()
-		defer c.publicationGate.RUnlock()
-	}
-	w, ok := c.edges.get(tail, head)
-	if !ok || !c.edgeEndpointsLive(tail, head) {
-		return 0, false
-	}
-	return w, true
+	weight, _, found := c.GetEdgeDetail(tail, head)
+	return weight, found
 }
 
-// GetEdgeDetail returns the current edge weight together with the latest
-// contribution expiration. The expiration is the moment after which the edge
-// is guaranteed to have decayed to zero. When no edge exists, ok is false.
+// GetEdgeDetail returns the sum of live sources and the deadline at which all
+// will have expired. A live permanent source gives a zero deadline. Individual
+// contributions can expire and change the weight before the reported deadline.
 //
-// Like GetWeight it is a lock-free point read (see edges.getDetail): it does
-// not take GraphCache.mu and may observe either the pre- or post-write state
-// under a concurrent edge mutation, but it never resolves a recycled endpoint
-// id to an unrelated edge. The edge is hidden unless both endpoint vertices are
-// still live, so a dangling edge to a deleted or expired-but-not-flushed vertex
-// is reported as absent (#750).
+// The endpoint membership and the contribution fold use one TTL instant.
+// A concurrent write may be observed before or after application. The point
+// read pins both dictionary IDs without acquiring GraphCache.mu.
 func (c *GraphCache[S, T]) GetEdgeDetail(tail, head S) (float32, time.Time, bool) {
 	if c.publicationGate != nil {
 		c.publicationGate.RLock()
 		defer c.publicationGate.RUnlock()
 	}
-	w, exp, ok := c.edges.getDetail(tail, head)
-	if !ok || !c.edgeEndpointsLive(tail, head) {
+	now := time.Now()
+	w, exp, ok := c.edges.getDetailAt(tail, head, now)
+	if !ok || !c.vertices.HasAt(tail, now) || !c.vertices.HasAt(head, now) {
 		return 0, time.Time{}, false
 	}
 	return w, exp, true
@@ -499,13 +455,7 @@ func (c *GraphCache[S, T]) PutVertex(key S, value T) error {
 }
 
 func (c *GraphCache[S, T]) AddEdgeWithExpiration(tail, head S, w float32, expiration time.Time) {
-	now := time.Now()
-	if _, _, ok := c.tryAddExistingEdgeContrib(tail, head, w, expiration, ContribID{}, now); ok {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.addEdgeLocked(tail, head, w, expiration)
+	c.AddEdgeWithExpirationContrib(tail, head, w, expiration, ContribID{})
 }
 
 func (c *GraphCache[S, T]) AddEdgeWithTTL(tail, head S, w float32, ttl time.Duration) {

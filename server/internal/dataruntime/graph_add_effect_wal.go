@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -14,12 +15,13 @@ import (
 )
 
 // graphAddEffectEnvelope is private evidence of the Add slots this receiver
-// actually applied. Mutation stays the original relay/Subscribe projection.
+// actually applied. A graph-only Add retains its original wire slots. A receipt
+// Add owns its typed original intents, results and receiver acceptance once.
 // Every serving graph Add publication selects this envelope.
 type graphAddEffectEnvelope struct {
 	NamespaceFormat    string
 	NoEndpointCreation bool
-	Mutation           *pb.Mutation
+	graphOnly          *pb.Mutation
 	AcceptedIndexes    []uint32
 	Origin             hlc.NodeID
 	OriginSeq          uint64
@@ -35,19 +37,24 @@ func (e *graphAddEffectEnvelope) GraphMutation() *pb.Mutation {
 	if e == nil {
 		return nil
 	}
-	return e.Mutation
+	if e.receiptBearing() {
+		return proto.Clone(receiptEdgeAddProjection(e)).(*pb.Mutation)
+	}
+	return e.graphOnly
 }
 
 func (e *graphAddEffectEnvelope) ReplicationMutation() (*pb.Mutation, error) {
 	if err := validateGraphAddEffectEnvelope(e); err != nil {
 		return nil, err
 	}
-	return proto.Clone(e.Mutation).(*pb.Mutation), nil
+	if e.receiptBearing() {
+		return e.GraphMutation(), nil
+	}
+	return proto.Clone(e.graphOnly).(*pb.Mutation), nil
 }
 
 func (e *graphAddEffectEnvelope) receiptBearing() bool {
-	return e != nil && e.Mutation != nil && e.Mutation.GetOp() != nil &&
-		e.Mutation.GetOp().GetReplicatedReceiptEdgeAdd() != nil
+	return e != nil && e.graphOnly == nil
 }
 
 // newGraphAddEffectEnvelope maps GraphCache results from compact non-nil item
@@ -71,7 +78,7 @@ func newGraphAddEffectEnvelope(m *pb.Mutation, accepted []bool) (*graphAddEffect
 	if len(accepted) != nonNil {
 		return nil, receiptWALUnionError("graph Add result count differs from non-nil wire slots")
 	}
-	e := &graphAddEffectEnvelope{NamespaceFormat: m.GetNamespaceFormat(), Mutation: cloneQueuedMutation(m)}
+	e := &graphAddEffectEnvelope{NamespaceFormat: m.GetNamespaceFormat(), graphOnly: cloneQueuedMutation(m)}
 	compact := 0
 	for i, present := range slots {
 		if !present {
@@ -141,10 +148,20 @@ func validateGraphAddEffectEnvelope(e *graphAddEffectEnvelope) error {
 	if e == nil {
 		return receiptWALUnionError("nil graph Add effect envelope")
 	}
-	if err := validateReceiptWALGraph(e.Mutation); err != nil {
+	if e.receiptBearing() {
+		if err := receiptWALGraphSchemaError(); err != nil {
+			return err
+		}
+		_, err := validateReceiptEdgeAddEnvelope(e)
 		return err
 	}
-	slots, err := graphAddSlots(e.Mutation)
+	if e.graphOnly.GetOp().GetReplicatedReceiptEdgeAdd() != nil {
+		return receiptWALUnionError("receipt Add lacks typed evidence")
+	}
+	if err := validateReceiptWALGraph(e.graphOnly); err != nil {
+		return err
+	}
+	slots, err := graphAddSlots(e.graphOnly)
 	if err != nil {
 		return err
 	}
@@ -158,11 +175,7 @@ func validateGraphAddEffectEnvelope(e *graphAddEffectEnvelope) error {
 		}
 		previous = index
 	}
-	if e.receiptBearing() {
-		if _, err := validateReceiptEdgeAddEnvelope(e); err != nil {
-			return err
-		}
-	} else if e.Origin != (hlc.NodeID{}) || e.OriginSeq != 0 ||
+	if e.Origin != (hlc.NodeID{}) || e.OriginSeq != 0 ||
 		e.HLC != (hlc.Timestamp{}) || e.Epoch != (mutationreceipt.Epoch{}) ||
 		e.PolicyFingerprint != ([32]byte{}) || len(e.Original) != 0 ||
 		len(e.ContribIDs) != 0 || len(e.Receipts) != 0 {
@@ -186,7 +199,11 @@ func encodeGraphAddEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 	if err := validateGraphAddEffectEnvelope(e); err != nil {
 		return nil, err
 	}
-	graph, err := encodeReceiptWALGraph(e.Mutation)
+	m := e.graphOnly
+	if e.receiptBearing() {
+		m = receiptEdgeAddProjection(e)
+	}
+	graph, err := encodeReceiptWALGraph(m)
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +240,7 @@ func decodeGraphAddEffectWAL(body []byte) (*graphAddEffectEnvelope, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &graphAddEffectEnvelope{NamespaceFormat: m.GetNamespaceFormat(), Mutation: m}
+	e := &graphAddEffectEnvelope{NamespaceFormat: m.GetNamespaceFormat(), graphOnly: m}
 	if count != 0 {
 		e.AcceptedIndexes = make([]uint32, int(count))
 	}
@@ -231,9 +248,14 @@ func decodeGraphAddEffectWAL(body []byte) (*graphAddEffectEnvelope, error) {
 		e.AcceptedIndexes[i] = binary.BigEndian.Uint32(body[graphEnd+4*i:])
 	}
 	if m.GetOp().GetReplicatedReceiptEdgeAdd() != nil {
-		if err := hydrateReceiptEdgeAddEnvelope(e); err != nil {
+		parsed, err := decodeReceiptEdgeAddMutation(m)
+		if err != nil {
 			return nil, err
 		}
+		if !slices.Equal(e.AcceptedIndexes, parsed.AcceptedIndexes) {
+			return nil, receiptWALUnionError("receipt Add accepted projection differs from WAL sidecar")
+		}
+		return parsed, nil
 	}
 	if err := validateGraphAddEffectEnvelope(e); err != nil {
 		return nil, fmt.Errorf("graph Add effect: %w", err)

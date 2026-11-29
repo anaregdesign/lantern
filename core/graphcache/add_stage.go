@@ -42,7 +42,7 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 
 	for i, item := range items {
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
-		if !c.edgeAddWriteAllowedLocked(item.Tail, item.Head, ts) ||
+		if !c.edgeWriteAllowedLockedAt(addWrite, item.Tail, item.Head, ts, now) ||
 			(!item.ContribID.IsZero() && c.edgeContributionTombstoneLockedAt(
 				EdgeContributionKey[S]{Tail: item.Tail, Head: item.Head, ContribID: item.ContribID}, now)) {
 			if cached, ok := rejectedEffective[key]; ok {
@@ -50,11 +50,10 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 				continue
 			}
 			if before := c.edges.bucket(item.Tail, item.Head); before != nil {
-				after := cloneWeightForStaging(before, now)
+				effective[i], _, _ = before.snapshotAt(now)
 				if err := c.StorageError(); err != nil {
 					return nil, nil, nil, err
 				}
-				effective[i], _, _ = after.snapshotAt(now)
 			}
 			if rejectedEffective == nil {
 				rejectedEffective = make(map[EdgeKey[S]]float32)

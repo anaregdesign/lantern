@@ -53,7 +53,7 @@ func TestEdgeAtCanonicalCausalOrderAndExpiration(t *testing.T) {
 	}
 	defer snap.Close()
 	d, err := rows.EdgeAt(t.Context(), snap, 1, k, now)
-	if err != nil || !d.Found || math.Float32bits(d.Weight) != math.Float32bits(9) || !d.Expiration.Equal(later) {
+	if err != nil || !d.Found || math.Float32bits(d.Weight) != math.Float32bits(9) || !d.Expiration.IsZero() {
 		t.Fatalf("edge=%+v err=%v", d, err)
 	}
 	d, err = rows.EdgeAt(t.Context(), snap, 1, k, later)

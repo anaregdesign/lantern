@@ -302,7 +302,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			t.Cleanup(closeWorkload)
 
 		}
-		svc := data.NewExecutor(nil).
+		svc := data.Executor().
 			WithScanLimits(service.ScanLimits(startup.Scan)).
 			WithTraversalTimeout(startup.Traversal.Timeout).
 			WithTraversalLimits(service.TraversalLimits{WorkBudget: graphcache.PPRWorkBudget{MaxPushes: startup.Traversal.MaxPushes, MaxTouchedEdges: startup.Traversal.MaxTouchedEdges}, MaxResults: startup.Traversal.MaxResults})
@@ -315,10 +315,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		if id == 1 {
 			svc.WithTombstoneTTL(currentFixtureTombstoneTTL(physicalServing))
 		}
-		peer, err := data.NewReplication(svc)
-		if err != nil {
-			t.Fatal(err)
-		}
+		peer := data.Replication()
 		limits := provider.NetConfig{MaxRecvMsgBytes: 1 << 20, MaxSendMsgBytes: 1 << 20, MaxConcurrentStreams: 16}
 		certified, err := provider.NewRuntimeCertified(data, svc, peer, limits)
 		if err != nil {

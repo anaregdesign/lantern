@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -71,7 +70,7 @@ func validateReceiptEdgeDeleteWALRequestCapacity(keys []graphcache.EdgeKey[strin
 }
 
 // Fixed-width big-endian scalars and uint32 length-prefixed strings have one
-// representation. The graph-only Mutation is checked and reconstructed from
+// representation. The graph-only Mutation is derived from
 // accepted indexed keys; protobuf wire serialization is not part of this
 // private WAL format.
 func encodeReceiptEdgeDeleteWAL(op mutationlog.MutationOp) ([]byte, error) {
@@ -187,7 +186,7 @@ func decodeReceiptEdgeDeleteWAL(raw []byte) (mutationlog.MutationOp, error) {
 	if r.bad || r.remaining() != 0 {
 		return nil, receiptEdgeDeleteWALError("truncated or trailing bytes")
 	}
-	envelope.Mutation = receiptEdgeDeleteWALMutation(envelope)
+
 	if _, err := validateReceiptEdgeDeleteWALEnvelope(envelope); err != nil {
 		return nil, err
 	}
@@ -297,9 +296,6 @@ func validateReceiptEdgeDeleteWALEnvelope(e *edgeDeleteReceiptEnvelope) (int, er
 	if size > receiptEdgeDeleteWALMaxBytes {
 		return 0, receiptEdgeDeleteWALCapacityError()
 	}
-	if !proto.Equal(e.Mutation, receiptEdgeDeleteWALMutation(e)) {
-		return 0, receiptEdgeDeleteWALError("graph projection drift")
-	}
 	return size, nil
 }
 
@@ -311,7 +307,7 @@ func validateReceiptEdgeDeleteWALKey(key graphcache.EdgeKey[string]) error {
 	return nil
 }
 
-func receiptEdgeDeleteWALMutation(e *edgeDeleteReceiptEnvelope) *pb.Mutation {
+func (e *edgeDeleteReceiptEnvelope) GraphMutation() *pb.Mutation {
 	accepted := make([]*pb.EdgeKey, len(e.Accepted))
 	for i, item := range e.Accepted {
 		accepted[i] = &pb.EdgeKey{Tail: item.Key.Tail, Head: item.Key.Head}

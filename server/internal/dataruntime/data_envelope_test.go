@@ -32,7 +32,7 @@ func BenchmarkDataEnvelopePut(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				cloned := cloneDataEnvelope(request.ProtoReflect())
-				if err := mapDataIdentities(cloned, true); err != nil {
+				if err := mapDataIdentities(cloned, encodeDataField); err != nil {
 					b.Fatal(err)
 				}
 			}

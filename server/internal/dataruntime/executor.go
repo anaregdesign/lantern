@@ -20,7 +20,6 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
-	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/edgeweight"
@@ -51,38 +50,37 @@ const ServiceName = "graph.v1.LanternService"
 // wire binding maps it to *graphcache.GraphCache in production. Tests can supply
 // a fake without standing up the real cache.
 type Executor struct {
-	edgeCreateHA              bool
-	dataAuthorization         bool
-	securityNow               func() time.Time
-	namespaceFormat           string
-	namespaceCursor           cipher.AEAD
-	cache                     Backend
-	runtime                   *ServingRuntime
-	scan                      ScanLimits
-	requestPolicies           RequestPolicySource
-	search                    *query.Engine
-	searchPolicies            *SearchPolicyOwner
-	log                       *mutationlog.Log
-	clock                     *hlc.Clock
-	origin                    []byte
-	onAppend                  func()
-	logger                    *slog.Logger
-	tombstoneTTL              time.Duration
-	origins                   *originStateTracker
-	onApplied                 func(origin string)
-	onReplicationApply        func(op string)
-	onValidationReject        func(reason string)
-	onTombstoneClampReject    func()
-	replicationSendMaxBytes   int
-	replicationFrameCertified bool
-	metrics                   HotPathMetrics
-	publicationObserver       publicationObserver
-	publicationWaiting        publicationWaitingCounters
-	publicationClock          func() time.Time // optional test clock; observability only
-	traversalTimeout          time.Duration
-	traversalWorkBudget       graphcache.PPRWorkBudget
-	traversalMaxResults       int
-	capacity                  atomic.Pointer[CapacityLimits]
+	edgeCreateHA           bool
+	dataAuthorization      bool
+	securityNow            func() time.Time
+	namespaceFormat        string
+	namespaceCursor        cipher.AEAD
+	cache                  Backend
+	runtime                *ServingRuntime
+	scan                   ScanLimits
+	requestPolicies        RequestPolicySource
+	search                 *query.Engine
+	searchPolicies         *SearchPolicyOwner
+	log                    *mutationlog.Log
+	clock                  *hlc.Clock
+	origin                 []byte
+	onAppend               func()
+	logger                 *slog.Logger
+	tombstoneTTL           time.Duration
+	origins                *originStateTracker
+	onApplied              func(origin string)
+	onReplicationApply     func(op string)
+	onValidationReject     func(reason string)
+	onTombstoneClampReject func()
+	frames                 *certifiedReplicationFrames
+	metrics                HotPathMetrics
+	publicationObserver    publicationObserver
+	publicationWaiting     publicationWaitingCounters
+	publicationClock       func() time.Time // optional test clock; observability only
+	traversalTimeout       time.Duration
+	traversalWorkBudget    graphcache.PPRWorkBudget
+	traversalMaxResults    int
+	capacity               atomic.Pointer[CapacityLimits]
 	// replicationCutMu keeps a Snapshot cutoff from overtaking a remote
 	// ApplyMutation or any local graph/log publication boundary.
 	replicationCutMu publicationGate
@@ -123,17 +121,10 @@ type Executor struct {
 	// An indeterminate internal receipt WAL commit has no append-only repair
 	// path. Keep admission stopped until a future certified restore.
 	receiptCommitFaulted bool
-	// receiptStore binds the private receipt coordinator and archive source to
-	// one Store instance. Protected by replicationCutMu; a second Store with
-	// the same policy still cannot substitute an incomplete receipt image.
-	receiptStore                             *mutationreceipt.Store
-	receiptRetiredCatalog                    *retiredReceiptCatalogSlot
-	receiptEdgeAddCoordinator                *edgeAddReceiptCoordinator
-	receiptEdgeDeleteCoordinator             *edgeDeleteReceiptCoordinator
-	receiptEdgeContributionDeleteCoordinator *edgeContributionDeleteReceiptCoordinator
-	receiptVertexPutCoordinator              *vertexPutReceiptCoordinator
-	receiptVertexDeleteCoordinator           *vertexDeleteReceiptCoordinator
-	graphMutationAdmission                   sync.Mutex
+	// The recovered ledger is available before certification installs its operations.
+	ledger                 *receiptLedger
+	receipts               *receiptCoordinator
+	graphMutationAdmission sync.Mutex
 
 	// statusInfo + startedAt + startedAtOnce back GetServerStatus
 	// (#314). Populated by WithStatusInfo / MarkStarted from the
@@ -313,15 +304,18 @@ func (s *Executor) checkEdgeCapacity(newEdges int) error {
 		edges, newEdges, limits.MaxEdges))
 }
 
-// WithReplication attaches the mutation log, hybrid logical clock, and an
-// optional append-success callback (for metric counting). When log or clock
-// is nil the service silently skips logging, which keeps existing tests
-// (and the singular forwarders, which delegate to plurals) working without
-// modification.
-//
-// origin is captured from the clock's NodeID so every appended Mutation
-// carries the local node's identity.
+// WithAppendObserver installs a metric callback before serving.
+func (s *Executor) WithAppendObserver(observer func()) *Executor {
+	s.onAppend = observer
+	return s
+}
+
+// WithReplication wires a standalone executor before use. A ServingRuntime
+// supplies its own log and clock when it assembles its primary executor.
 func (s *Executor) WithReplication(log *mutationlog.Log, clock *hlc.Clock, onAppend func()) *Executor {
+	if s.runtime != nil && (s.runtime.log != log || s.runtime.clock != clock) {
+		panic("cannot replace serving runtime log or clock")
+	}
 	s.log = log
 	s.clock = clock
 	if clock != nil {
@@ -527,8 +521,8 @@ func (s *Executor) tombstoneExpiration() time.Time {
 // persisted clock high-water as trusted after wall-clock rollback.
 func (s *Executor) remoteValidationWall() time.Time {
 	localWall := time.Now()
-	if s.receiptStore != nil {
-		if highWater := s.receiptStore.Stats().HighWaterMillis; highWater > localWall.UnixMilli() {
+	if s.ledger != nil {
+		if highWater := s.ledger.store.Stats().HighWaterMillis; highWater > localWall.UnixMilli() {
 			localWall = time.UnixMilli(highWater)
 		}
 	}

@@ -24,10 +24,7 @@ type searchPeerTestFixture struct {
 func newSearchPeerTestFixture(t *testing.T, recovered bool) searchPeerTestFixture {
 	t.Helper()
 	data, primary := managedSearchTestPrimary(t)
-	peer, err := data.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	peer := data.Replication()
 	certified, err := NewRuntimeCertified(data, primary, peer, NetConfig{})
 	if err != nil {
 		t.Fatal(err)

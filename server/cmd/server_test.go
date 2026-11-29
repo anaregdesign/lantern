@@ -33,7 +33,7 @@ func TestNewAppRejectsMismatchedGraphWatcherBeforeOtherSetup(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = data.Close() })
-	primary := data.NewExecutor(nil)
+	primary := data.Executor()
 	owner, err := dataruntime.NewGraphPolicyOwner(data, primary, dataruntime.GraphPolicyConfig{GCInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +64,7 @@ func TestNewAppRejectsMismatchedShutdownPlanBeforeOtherSetup(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = data.Close() })
-	primary := data.NewExecutor(nil)
+	primary := data.Executor()
 	graphOwner, err := dataruntime.NewGraphPolicyOwner(data, primary, dataruntime.GraphPolicyConfig{GCInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)

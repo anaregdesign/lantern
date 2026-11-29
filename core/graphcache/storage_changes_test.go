@@ -27,7 +27,7 @@ func TestStoredSourceChangesCanBePreparedTwice(t *testing.T) {
 	if err := db.UpdateRows(t.Context(), func(g uint64, _ *tarp.Snapshot, b graphstore.Writer) error {
 		return errors.Join(
 			r.PutVertex(b, g, "x", graphstore.Vertex[string]{}), r.PutVertex(b, g, "y", graphstore.Vertex[string]{}),
-			r.PutEdge(b, g, k, graphstore.Edge{Base: &graphstore.Source{Weight: 3}, LastOrdinal: 4}),
+			putTestResetEdge(r, b, g, k, graphstore.Edge{LastOrdinal: 4}, graphstore.Source{Weight: 3}),
 			r.PutSource(b, g, k, graphstore.SourceID{Ordinal: 4}, graphstore.Source{Weight: 4, Expiration: exp}),
 			r.PutSource(b, g, k, graphstore.SourceID{ContribID: [24]byte{1}}, graphstore.Source{Weight: 2}),
 		)
@@ -64,6 +64,7 @@ func TestStoredSourceChangesCanBePreparedTwice(t *testing.T) {
 	// Only the expired local Add and newly accepted explicit Add should be
 	// written with the header. The other explicit source stays on disk.
 	want := sourceChanges{
+
 		graphstore.SourceID{Ordinal: 4}:             {source: graphstore.Source{Weight: 4, Expiration: exp.UTC()}, deleted: true},
 		graphstore.SourceID{ContribID: [24]byte{2}}: {source: graphstore.Source{Weight: 6}},
 	}

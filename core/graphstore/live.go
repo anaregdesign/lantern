@@ -3,10 +3,12 @@ package graphstore
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -24,7 +26,7 @@ func (r *Rows[K, V]) VertexAtWithReadCharge(snap *tarp.Snapshot, generation uint
 	if err != nil {
 		return zero, false, err
 	}
-	v, found, err := readChargedRow(snap, physical, r.decodeVertex, charge)
+	v, found, err := readChargedRow(snap, physical, func(data []byte) (Vertex[V], error) { return r.decodeVertex(key, data) }, charge)
 	if err != nil || !found || !cache.IsLiveAt(v.Expiration, now) {
 		return zero, false, err
 	}
@@ -67,12 +69,33 @@ func (r *Rows[K, V]) EdgeAt(ctx context.Context, snap *tarp.Snapshot, gen uint64
 // canonical Source row, including expired ones. The ordered lookup uses one
 // smaller derived key per Source in addition to the charged canonical row.
 func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], now time.Time, charge func(int) error) (EdgeDetail, error) {
+	if err := ctx.Err(); err != nil {
+		return EdgeDetail{}, err
+	}
+	found, err := r.HasVertexAtWithReadCharge(snap, gen, key.Tail, now, charge)
+	if err != nil || !found {
+		return EdgeDetail{}, err
+	}
+	return r.EdgeAtFromLiveEndpoint(ctx, snap, gen, key, key.Tail, now, charge)
+}
+
+// EdgeAtFromLiveEndpoint reads a neighbor of an endpoint already observed
+// live on this snapshot, generation and time. It checks the other endpoint
+// and charges the header and all canonical sources on the same cut.
+func (r *Rows[K, V]) EdgeAtFromLiveEndpoint(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], live K, now time.Time, charge func(int) error) (EdgeDetail, error) {
 	var result EdgeDetail
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	for _, endpoint := range []K{key.Tail, key.Head} {
-		found, err := r.HasVertexAtWithReadCharge(snap, gen, endpoint, now, charge)
+	other := key.Head
+	if live != key.Tail {
+		if live != key.Head {
+			return result, fmt.Errorf("%w: live Vertex is not an Edge endpoint", ErrInvalidRow)
+		}
+		other = key.Tail
+	}
+	if other != live {
+		found, err := r.HasVertexAtWithReadCharge(snap, gen, other, now, charge)
 		if err != nil || !found {
 			return result, err
 		}
@@ -85,32 +108,39 @@ func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, snap *tarp.Snapsh
 	if err != nil || !found {
 		return result, err
 	}
+	summary, err := r.liveSourceSummary(ctx, snap, gen, key, edge, now, charge, false)
+	return sourceDetail(summary), err
+}
+
+// LiveSourceSummary folds the sources in one pinned header at now, independent
+// of endpoint liveness. A caller that already certified the source order
+// requires its marker on the pinned cut, keeping that fold bounded.
+func (r *Rows[K, V]) LiveSourceSummary(ctx context.Context, snap *tarp.Snapshot, gen uint64, edge EdgeEntry[K], now time.Time, requireOrder bool) (graph.EdgeSummary, error) {
+	return r.liveSourceSummary(ctx, snap, gen, edge.Key, edge.Edge, now, nil, requireOrder)
+}
+
+func (r *Rows[K, V]) liveSourceSummary(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error, requireOrder bool) (graph.EdgeSummary, error) {
 	ordered, err := hasSourceOrder(snap, gen)
 	if err != nil {
-		return result, err
+		return graph.EdgeSummary{}, err
 	}
 	if ordered {
 		return r.foldOrderedSources(ctx, snap, gen, key, edge, now, charge)
 	}
-	sources := liveBase(nil, edge, now)
+	if requireOrder {
+		return graph.EdgeSummary{}, fmt.Errorf("%w: missing certified Source order", ErrInvalidRow)
+	}
+	var sources []SourceEntry
 	for entry, err := range r.sources(ctx, snap, gen, key, charge) {
 		if err != nil {
-			return result, err
+			return graph.EdgeSummary{}, err
 		}
 		sources, err = addLiveSource(sources, edge.LastOrdinal, entry, now)
 		if err != nil {
-			return result, err
+			return graph.EdgeSummary{}, err
 		}
 	}
 	return foldSources(sources), nil
-}
-
-func liveBase(scratch []SourceEntry, e Edge, now time.Time) []SourceEntry {
-	sources := scratch[:0]
-	if e.Base != nil && cache.IsLiveAt(e.Base.Expiration, now) {
-		sources = append(sources, SourceEntry{Source: *e.Base})
-	}
-	return sources
 }
 
 func addLiveSource(sources []SourceEntry, lastOrdinal uint64, entry SourceEntry, now time.Time) ([]SourceEntry, error) {
@@ -123,8 +153,8 @@ func addLiveSource(sources []SourceEntry, lastOrdinal uint64, entry SourceEntry,
 	return sources, nil
 }
 
-func foldSources(sources []SourceEntry) EdgeDetail {
-	var result EdgeDetail
+func foldSources(sources []SourceEntry) graph.EdgeSummary {
+	var result graph.EdgeSummary
 	slices.SortStableFunc(sources, func(a, b SourceEntry) int {
 		if a.Source.HLC.Less(b.Source.HLC) {
 			return -1
@@ -135,15 +165,11 @@ func foldSources(sources []SourceEntry) EdgeDetail {
 		return bytes.Compare(a.ID.ContribID[:], b.ID.ContribID[:])
 	})
 	for _, entry := range sources {
-		result.add(entry.Source)
+		result.AddSource(entry.Source.Weight, entry.Source.Expiration, entry.ID.ContribID != ([24]byte{}))
 	}
-	result.Found = result.Weight != 0
 	return result
 }
 
-func (d *EdgeDetail) add(source Source) {
-	d.Weight += source.Weight
-	if source.Expiration.After(d.Expiration) {
-		d.Expiration = source.Expiration
-	}
+func sourceDetail(s graph.EdgeSummary) EdgeDetail {
+	return EdgeDetail{Weight: s.Weight, Expiration: s.Expiration(), Found: s.Weight != 0}
 }

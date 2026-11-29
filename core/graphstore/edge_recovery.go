@@ -6,38 +6,23 @@ import (
 	"iter"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/tarp"
 )
 
 // EdgeRecoverySummary describes one retained bucket at a pinned cut.
-// Count includes a live base. An Edge may have live Sources and zero weight.
-// RetainedAdds counts the physical Add rows, including expired rows.
-// Retained summarizes all retained rows, including an expired base.
+// EdgeSummary describes the live sources. Retained also includes expired
+// rows awaiting physical reclamation.
 type EdgeRecoverySummary[K comparable] struct {
 	EdgeEntry[K]
-	Weight            float32
-	Earliest, Latest  time.Time
-	Count             int
-	RetainedAdds      uint64
-	Retained          EdgeSourceStats
-	Explicit, Expired bool
-}
-
-// EdgeSourceStats summarizes a set of Edge rows, including its base, in
-// canonical weight accumulation order.
-type EdgeSourceStats struct {
-	Weight           float32
-	Earliest, Latest time.Time
-	Count            int
-	Explicit         bool
+	graph.EdgeSummary
+	Retained graph.EdgeSummary
+	Expired  bool
 }
 
 type edgeRecoveryStats struct {
-	sources           uint64
-	earliest          time.Time
-	count             int
-	retained          EdgeSourceStats
-	explicit, expired bool
+	retained graph.EdgeSummary
+	expired  bool
 }
 
 // EdgeRecoverySummaries streams every Edge header and its live aggregate
@@ -56,9 +41,9 @@ func (r *Rows[K, V]) EdgeRecoverySummaries(ctx context.Context, snap *tarp.Snaps
 		}
 		var sources uint64
 		var stopped bool
-		err = r.walkOrderedEdges(ctx, snap, gen, "", now, true, func(edge EdgeEntry[K], detail EdgeDetail, stats edgeRecoveryStats) bool {
-			sources += stats.sources
-			stopped = !yield(orderedEdgeSummary(edge, detail, stats), nil)
+		err = r.walkOrderedEdges(ctx, snap, gen, "", now, true, func(edge EdgeEntry[K], live graph.EdgeSummary, stats edgeRecoveryStats) bool {
+			sources += uint64(stats.retained.Count)
+			stopped = !yield(orderedEdgeSummary(edge, live, stats), nil)
 			return !stopped
 		})
 		if err == nil && !stopped {
@@ -70,11 +55,9 @@ func (r *Rows[K, V]) EdgeRecoverySummaries(ctx context.Context, snap *tarp.Snaps
 	}
 }
 
-func orderedEdgeSummary[K comparable](edge EdgeEntry[K], detail EdgeDetail, stats edgeRecoveryStats) EdgeRecoverySummary[K] {
+func orderedEdgeSummary[K comparable](edge EdgeEntry[K], live graph.EdgeSummary, stats edgeRecoveryStats) EdgeRecoverySummary[K] {
 	return EdgeRecoverySummary[K]{
-		EdgeEntry: edge, Weight: detail.Weight, Earliest: stats.earliest, Latest: detail.Expiration,
-		Count: stats.count, RetainedAdds: stats.sources, Retained: stats.retained,
-		Explicit: stats.explicit, Expired: stats.expired,
+		EdgeEntry: edge, EdgeSummary: live, Retained: stats.retained, Expired: stats.expired,
 	}
 }
 

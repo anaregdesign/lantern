@@ -14,16 +14,9 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
-
-type vertexDeleteReceiptCoordinator struct {
-	service *Executor
-	cache   *graphcache.GraphCache[string, *pb.Vertex]
-	store   *mutationreceipt.Store
-}
 
 type receiptVertexDeleteItem struct {
 	ID  mutationreceipt.ID
@@ -37,7 +30,6 @@ type receiptVertexDeleteCall struct {
 
 type vertexDeleteReceiptEnvelope struct {
 	NamespaceFormat     string
-	Mutation            *pb.Mutation
 	Origin              hlc.NodeID
 	OriginSeq           uint64
 	HLC                 hlc.Timestamp
@@ -48,8 +40,6 @@ type vertexDeleteReceiptEnvelope struct {
 	Accepted            []graphcache.IndexedVertexDelete[string]
 	Receipts            []mutationreceipt.Receipt
 }
-
-func (e *vertexDeleteReceiptEnvelope) GraphMutation() *pb.Mutation { return e.Mutation }
 
 func (s *Executor) commitPublicReceiptVertexDelete(
 	ctx context.Context,
@@ -75,38 +65,9 @@ func (s *Executor) commitPublicReceiptVertexDelete(
 	for i, id := range ids {
 		items[i] = receiptVertexDeleteItem{ID: id, Key: keys[i]}
 	}
-	return s.receiptVertexDeleteCoordinator.Commit(ctx, receiptVertexDeleteCall{
+	return s.receipts.commitVertexDelete(ctx, receiptVertexDeleteCall{
 		Group: group, Items: items,
 	})
-}
-
-func newVertexDeleteReceiptCoordinator(
-	s *Executor,
-	store *mutationreceipt.Store,
-) (*vertexDeleteReceiptCoordinator, error) {
-	if s == nil || store == nil || s.log == nil || s.clock == nil || s.origins == nil ||
-		s.tombstoneTTL <= 0 {
-		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("receipt Vertex Delete requires a log, clock, receipt store, and causal tombstone retention"))
-	}
-	cache, ok := s.cache.(*graphcache.GraphCache[string, *pb.Vertex])
-	if !ok {
-		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("receipt Vertex Delete requires a staged GraphCache"))
-	}
-	s.replicationCutMu.Lock()
-	defer s.replicationCutMu.Unlock()
-	if s.receiptStore != nil && s.receiptStore != store {
-		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("receipt Vertex Delete Store differs from the service-bound Store"))
-	}
-	if s.receiptVertexDeleteCoordinator != nil {
-		return s.receiptVertexDeleteCoordinator, nil
-	}
-	s.receiptStore = store
-	coordinator := &vertexDeleteReceiptCoordinator{service: s, cache: cache, store: store}
-	s.receiptVertexDeleteCoordinator = coordinator
-	return coordinator, nil
 }
 
 func vertexDeleteDigest(key string, namespace ...string) [32]byte {
@@ -170,7 +131,7 @@ func receiptVertexDeleteResponse(
 	return &pb.DeleteVerticesResponse{Deleted: deleted, Existed: outcomes}, nil
 }
 
-func (c *vertexDeleteReceiptCoordinator) Commit(
+func (c *receiptCoordinator) commitVertexDelete(
 	ctx context.Context,
 	call receiptVertexDeleteCall,
 	namespace ...string,
@@ -186,35 +147,24 @@ func (c *vertexDeleteReceiptCoordinator) Commit(
 		return nil, connect.NewError(connect.CodeResourceExhausted, err)
 	}
 	s := c.service
-	s.replicationCutMu.Lock()
-	defer s.replicationCutMu.Unlock()
-	s.receiptOriginCutMu.Lock()
-	defer s.receiptOriginCutMu.Unlock()
-	publication := stagedPublication{service: s}
-	defer publication.failClosedOnPanic()
-	if s.publicationFaultCount != 0 || s.receiptCommitFaulted {
-		return nil, publicationGapError()
+	pub := stagedPublication{service: s}
+	defer pub.leave()
+	if err := pub.enterLocal(ctx); err != nil {
+		return nil, err
 	}
 	storeTx, err := c.store.Begin(time.Now())
 	if err != nil {
 		return nil, receiptStoreError(err)
 	}
 	defer storeTx.Abort()
-	classification, prior, err := storeTx.Classify(intents)
+	prior, err := pub.originalReceipts(ctx, storeTx, intents)
 	if err != nil {
-		return nil, receiptStoreError(err)
+		return nil, err
 	}
-	if classification == mutationreceipt.Duplicate {
-		if err := c.service.authorizeReceiptRows(ctx, prior); err != nil {
-			return nil, err
-		}
+	if prior != nil {
 		return receiptVertexDeleteResponse(prior)
 	}
-	placeholders := make([][]byte, len(keys))
-	for i := range placeholders {
-		placeholders[i] = []byte{0}
-	}
-	if err := storeTx.Reserve(placeholders); err != nil {
+	if err := reserveReceiptResults(storeTx, len(keys), []byte{0}); err != nil {
 		return nil, receiptStoreError(err)
 	}
 	if err := s.prepareLocalMutationLocked(); err != nil {
@@ -273,7 +223,7 @@ func (c *vertexDeleteReceiptCoordinator) Commit(
 		Accepted:            append([]graphcache.IndexedVertexDelete[string](nil), result.Accepted...),
 		Receipts:            receipts,
 	}
-	envelope.Mutation = receiptVertexDeleteGraphMutation(envelope)
+
 	if _, err := validateReceiptVertexDeleteWALEnvelope(envelope); err != nil {
 		if errors.Is(err, errReceiptVertexDeleteWireCapacity) {
 			return nil, s.replicationFrameCapacityError(err)
@@ -286,32 +236,13 @@ func (c *vertexDeleteReceiptCoordinator) Commit(
 	if err := s.validateReplicationRelayFrame(envelope); err != nil {
 		return nil, err
 	}
-	originTx, ok := s.origins.stageNext(origin, seq, ts)
-	if !ok {
-		return nil, connect.NewError(connect.CodeInternal,
-			errors.New("receipt Vertex Delete could not stage contiguous origin seq"))
-	}
-	defer originTx.Abort()
-	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
-	}
-	if err := storeTx.Stage(); err != nil {
-		return nil, receiptStoreError(err)
-	}
-	err = publication.commit(envelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
-	if err != nil {
-		if rejection := diskSearchWriteRejection(err); rejection != nil {
-			return nil, rejection
-		}
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return nil, connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return nil, connect.NewError(connect.CodeUnavailable, err)
+	if err := pub.publishReceipt(ctx, seq, ts, envelope, storeTx, graphTx, nil, nil); err != nil {
+		return nil, err
 	}
 	return &pb.DeleteVerticesResponse{Deleted: deleted, Existed: result.Existed}, nil
 }
 
-func (c *vertexDeleteReceiptCoordinator) validateReplicatedEnvelope(
+func (c *receiptCoordinator) validateReplicatedVertexDelete(
 	e *vertexDeleteReceiptEnvelope,
 ) error {
 	if e == nil {
@@ -333,14 +264,14 @@ func (c *vertexDeleteReceiptCoordinator) validateReplicatedEnvelope(
 	if err := c.store.ValidateCommitted(e.Receipts, e.HLC.WallNs/int64(time.Millisecond)); err != nil {
 		return receiptStoreError(err)
 	}
-	if _, err := c.service.validateIncomingTombstoneExpirationAt(e.Mutation, localWall); err != nil {
+	if err := c.service.validateReceiptTombstoneDeadline(e.HLC, e.TombstoneExpiration, localWall); err != nil {
 		return connect.NewError(connect.CodeInvalidArgument,
 			fmt.Errorf("replication receipt tombstone: %w", err))
 	}
 	return nil
 }
 
-func (c *vertexDeleteReceiptCoordinator) commitReplicated(
+func (c *receiptCoordinator) commitReplicatedVertexDelete(
 	ctx context.Context,
 	origin hlc.NodeID,
 	seq uint64,
@@ -356,12 +287,10 @@ func (c *vertexDeleteReceiptCoordinator) commitReplicated(
 			errors.New("replication Vertex Delete receipt pending identity drift"))
 	}
 	s := c.service
-	s.receiptOriginCutMu.Lock()
-	defer s.receiptOriginCutMu.Unlock()
-	publication := stagedPublication{service: s}
-	defer publication.failClosedOnPanic()
-	if s.publicationFaultCount != 0 || s.receiptCommitFaulted {
-		return publicationGapError()
+	pub := stagedPublication{service: s}
+	defer pub.leave()
+	if err := pub.enterOrigin(ctx); err != nil {
+		return err
 	}
 	if err := s.validateReplicationRelayFrame(e); err != nil {
 		return err
@@ -396,7 +325,7 @@ func (c *vertexDeleteReceiptCoordinator) commitReplicated(
 		Accepted:     append([]graphcache.IndexedVertexDelete[string](nil), result.Accepted...),
 		Receipts:     cloneMutationReceipts(e.Receipts),
 	}
-	localEnvelope.Mutation = receiptVertexDeleteGraphMutation(localEnvelope)
+
 	if _, err := validateReceiptVertexDeleteWALEnvelope(localEnvelope); err != nil {
 		return connect.NewError(connect.CodeInternal,
 			fmt.Errorf("replication Vertex Delete receipt relay envelope: %w", err))
@@ -404,30 +333,13 @@ func (c *vertexDeleteReceiptCoordinator) commitReplicated(
 	if err := s.validateReplicationFrame(localEnvelope); err != nil {
 		return err
 	}
-	if prior, ok := pending.receipts.(*vertexDeleteReceiptEnvelope); ok &&
+	if prior, ok := pending.localReceipt.(*vertexDeleteReceiptEnvelope); ok &&
 		slices.Equal(prior.Accepted, localEnvelope.Accepted) {
 		localEnvelope = prior
 	}
 
-	if err := storeTx.Stage(); err != nil {
-		return receiptStoreError(err)
-	}
-	originTx, ok := s.origins.stageNext(origin, seq, ts)
-	if !ok {
-		return connect.NewError(connect.CodeInternal,
-			fmt.Errorf("replication Vertex Delete receipt could not stage origin %x seq %d", origin, seq))
-	}
-	defer originTx.Abort()
-	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
-	}
-	pending.receipts = localEnvelope
-	err = publication.commit(localEnvelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
-	if err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return connect.NewError(connect.CodeUnavailable, err)
+	if err := pub.publishReceipt(ctx, seq, ts, localEnvelope, storeTx, graphTx, nil, pending); err != nil {
+		return err
 	}
 	if err := s.clock.RestoreFloor(ts); err != nil {
 		s.markReceiptCommitFaultLocked()
@@ -455,28 +367,8 @@ func maximalReceiptVertexDeleteEnvelope(
 	for i, key := range maximal.OriginalKeys {
 		maximal.Accepted[i] = graphcache.IndexedVertexDelete[string]{Index: i, Key: key}
 	}
-	maximal.Mutation = receiptVertexDeleteGraphMutation(maximal)
-	return maximal
-}
 
-func (c *vertexDeleteReceiptCoordinator) Lookup(
-	id mutationreceipt.ID,
-	now time.Time,
-) (mutationreceipt.Status, mutationreceipt.Receipt, error) {
-	var status mutationreceipt.Status
-	var receipt mutationreceipt.Receipt
-	var lookupErr error
-	err := c.service.withCommittedView(func() error {
-		status, receipt, lookupErr = c.store.Lookup(id, now)
-		return nil
-	})
-	if err != nil {
-		return 0, mutationreceipt.Receipt{}, err
-	}
-	if lookupErr != nil {
-		return 0, mutationreceipt.Receipt{}, receiptStoreError(lookupErr)
-	}
-	return status, receipt, nil
+	return maximal
 }
 
 func sameReceiptVertexDeleteIntent(a, b *vertexDeleteReceiptEnvelope) bool {
@@ -496,7 +388,7 @@ func sameReceiptVertexDeleteIntent(a, b *vertexDeleteReceiptEnvelope) bool {
 	return true
 }
 
-func receiptVertexDeleteGraphMutation(e *vertexDeleteReceiptEnvelope) *pb.Mutation {
+func (e *vertexDeleteReceiptEnvelope) GraphMutation() *pb.Mutation {
 	keys := make([]string, len(e.Accepted))
 	for i, item := range e.Accepted {
 		keys[i] = item.Key

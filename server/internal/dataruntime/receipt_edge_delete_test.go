@@ -26,7 +26,7 @@ type receiptEdgeDeleteWALFunc func(mutationlog.Entry) error
 func (f receiptEdgeDeleteWALFunc) Write(entry mutationlog.Entry) error { return f(entry) }
 
 type receiptEdgeDeleteFixture struct {
-	coordinator *edgeDeleteReceiptCoordinator
+	coordinator *receiptCoordinator
 	service     *Executor
 	cache       *graphcache.GraphCache[string, *pb.Vertex]
 	log         *mutationlog.Log
@@ -79,7 +79,7 @@ func newReceiptEdgeDeleteFixtureWithStoreConfigAndClock(
 	t.Cleanup(func() { _ = log.Close() })
 	clock := hlc.New(localNode, clockOptions)
 	svc := NewExecutor(cache).WithReplication(log, clock, nil).WithTombstoneTTL(time.Hour)
-	coordinator, err := newEdgeDeleteReceiptCoordinator(svc, store)
+	coordinator, err := svc.bindReceiptStore(store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func replicatedReceiptDelete(
 		Accepted:            accepted,
 		Receipts:            receipts,
 	}
-	envelope.Mutation = receiptEdgeDeleteWALMutation(envelope)
+
 	wire, err := envelope.ReplicationMutation()
 	if err != nil {
 		t.Fatal(err)
@@ -182,30 +182,17 @@ func bindPublicReceiptFixtureForConcurrencyTest(
 		t.Fatal(err)
 	}
 	f.coordinator.retired = retired
-	if _, err := newVertexPutReceiptCoordinator(f.service, f.coordinator.store); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := newVertexDeleteReceiptCoordinator(f.service, f.coordinator.store); err != nil {
-		t.Fatal(err)
-	}
 	receiptRuntime := &receiptServingRuntime{
-		store: f.coordinator.store, retired: retired, policy: policy,
+		receiptLedger: f.service.ledger, policy: policy,
 		epoch: f.epoch, generation: [16]byte{0x7e},
 		operationAdmission: newReceiptOperationAdmission(),
 	}
-	receiptRuntime.publicEnabled.Store(true)
+	receiptRuntime.publicExecutor.Store(f.service)
 	runtime := &ServingRuntime{
 		graph: f.cache, log: f.log, clock: f.service.clock,
 		origins: f.service.origins, receipt: receiptRuntime,
 	}
 	f.service.runtime = runtime
-	f.service.receiptRetiredCatalog = retired
-	if _, err := newEdgeAddReceiptCoordinator(f.service, f.coordinator.store); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := newEdgeContributionDeleteReceiptCoordinator(f.service, f.coordinator.store); err != nil {
-		t.Fatal(err)
-	}
 	return runtime
 }
 
@@ -556,77 +543,6 @@ func TestPublicReceiptOperationsShareAdmissionDuringCommit(t *testing.T) {
 	}
 }
 
-func TestEdgeDeleteReceiptCoordinatorBindsOneStore(t *testing.T) {
-	f := newReceiptEdgeDeleteFixture(t, nil)
-	if _, err := newEdgeDeleteReceiptCoordinator(f.service, f.coordinator.store); err != nil {
-		t.Fatalf("same Store could not rebuild coordinator: %v", err)
-	}
-	other, err := mutationreceipt.New(mutationreceipt.Config{
-		Epoch: f.epoch, Retention: time.Hour, MaxEntries: 32, MaxBytes: 1 << 20,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := newEdgeDeleteReceiptCoordinator(f.service, other); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("same-policy different Store = %v, want FailedPrecondition", err)
-	}
-	if f.service.receiptStore != f.coordinator.store {
-		t.Fatal("rejected Store replaced the active coordinator Store")
-	}
-}
-
-func TestEdgeDeleteReceiptCoordinatorConcurrentFirstStoreBind(t *testing.T) {
-	policy := mutationreceipt.Config{
-		Epoch: mutationreceipt.Epoch{0x47}, Retention: time.Hour, MaxEntries: 32, MaxBytes: 1 << 20,
-	}
-	stores := [2]*mutationreceipt.Store{}
-	for i := range stores {
-		var err error
-		stores[i], err = mutationreceipt.New(policy)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	cache := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
-	log := mutationlog.New(mutationlog.Options{Capacity: 32, SubscriberBuffer: 32})
-	t.Cleanup(func() { _ = log.Close() })
-	svc := NewExecutor(cache).WithReplication(log, hlc.New(hlc.NodeID{0x48}, hlc.Options{}), nil).WithTombstoneTTL(time.Hour)
-	start := make(chan struct{})
-	type result struct {
-		index int
-		err   error
-	}
-	results := make(chan result, len(stores))
-	for i, store := range stores {
-		go func() {
-			<-start
-			_, err := newEdgeDeleteReceiptCoordinator(svc, store)
-			results <- result{index: i, err: err}
-		}()
-	}
-	close(start)
-	first, second := waitReceiptTest(t, "first Store bind", results), waitReceiptTest(t, "second Store bind", results)
-	if first.err != nil {
-		first, second = second, first
-	}
-	if first.err != nil || connect.CodeOf(second.err) != connect.CodeFailedPrecondition ||
-		svc.receiptStore != stores[first.index] {
-		t.Fatalf("concurrent Store bind = %+v, %+v, bound=%p", first, second, svc.receiptStore)
-	}
-	// A wrong first Store blocks later construction with the intended Store;
-	// the service cannot silently switch to an incomplete receipt image.
-	if _, err := newEdgeDeleteReceiptCoordinator(svc, stores[second.index]); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("losing Store was accepted after first bind: %v", err)
-	}
-	source, err := NewReceiptWholeStateSource(svc, stores[first.index])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := source.Capture(context.Background(), policy); err != nil {
-		t.Fatalf("bound Store could no longer capture: %v", err)
-	}
-}
-
 type receiptDeleteSubscribeSender struct{ frames chan *pb.SubscribeResponse }
 
 func (s *receiptDeleteSubscribeSender) Send(frame *pb.SubscribeResponse) error {
@@ -645,7 +561,7 @@ func TestEdgeDeleteReceiptCoordinatorAlignedResultsAndDuplicate(t *testing.T) {
 	present := graphcache.EdgeKey[string]{Tail: "tail", Head: "present"}
 	absent := graphcache.EdgeKey[string]{Tail: "tail", Head: "absent"}
 	call := receiptDeleteCall(t, f.epoch, present, absent, present, rejected)
-	response, err := f.coordinator.Commit(context.Background(), call)
+	response, err := f.coordinator.commitEdgeDelete(context.Background(), call)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -671,7 +587,7 @@ func TestEdgeDeleteReceiptCoordinatorAlignedResultsAndDuplicate(t *testing.T) {
 	if len(accepted) != 3 || accepted[0].Index != 0 || accepted[1].Index != 1 || accepted[2].Index != 2 {
 		t.Fatalf("accepted indexed transitions = %+v", accepted)
 	}
-	projected := envelope.Mutation.GetOp().GetDeleteEdges().GetEdges()
+	projected := envelope.GraphMutation().GetOp().GetDeleteEdges().GetEdges()
 	if len(projected) != 3 || projected[0].GetHead() != "present" || projected[1].GetHead() != "absent" || projected[2].GetHead() != "present" {
 		t.Fatalf("graph-only private projection = %+v", projected)
 	}
@@ -681,14 +597,14 @@ func TestEdgeDeleteReceiptCoordinatorAlignedResultsAndDuplicate(t *testing.T) {
 			t.Fatalf("receipt[%d] = %v, %+v, %v", i, status, receipt, err)
 		}
 	}
-	duplicate, err := f.coordinator.Commit(context.Background(), call)
+	duplicate, err := f.coordinator.commitEdgeDelete(context.Background(), call)
 	if err != nil || !reflect.DeepEqual(duplicate.GetExisted(), want) || f.log.Len() != 1 {
 		t.Fatalf("duplicate = %+v, %v; log=%d", duplicate, err, f.log.Len())
 	}
 	changed := call
 	changed.Items = append([]receiptEdgeDeleteItem(nil), call.Items...)
 	changed.Items[0].Head = "different"
-	if _, err := f.coordinator.Commit(context.Background(), changed); connect.CodeOf(err) != connect.CodeInvalidArgument {
+	if _, err := f.coordinator.commitEdgeDelete(context.Background(), changed); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("changed intent = %v, want InvalidArgument", err)
 	}
 }
@@ -707,7 +623,7 @@ func TestEdgeDeleteReceiptCoordinatorAlignsStoreClockBeforeReplication(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := local.coordinator.Commit(context.Background(), receiptEdgeDeleteCall{
+	if _, err := local.coordinator.commitEdgeDelete(context.Background(), receiptEdgeDeleteCall{
 		Group: mutationreceipt.GroupID{0x49},
 		Items: []receiptEdgeDeleteItem{{ID: id, Tail: key.Tail, Head: key.Head}},
 	}); err != nil {
@@ -736,7 +652,7 @@ func TestEdgeDeleteReceiptCoordinatorAlignsStoreClockBeforeReplication(t *testin
 		t.Fatalf("follower receipt after rollback-safe publication = %v, %v", status, err)
 	}
 
-	source, err := NewReceiptWholeStateSource(remote.service, remote.coordinator.store)
+	source, err := remote.service.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -767,12 +683,12 @@ func TestEdgeDeleteReceiptCoordinatorReceiptOnlyPositionProjectsZeroKeys(t *test
 		t.Fatal(err)
 	}
 	call := receiptDeleteCall(t, f.epoch, key)
-	response, err := f.coordinator.Commit(context.Background(), call)
+	response, err := f.coordinator.commitEdgeDelete(context.Background(), call)
 	if err != nil || response.GetDeleted() != 0 || len(response.GetExisted()) != 1 || response.GetExisted()[0] {
 		t.Fatalf("receipt-only response = %+v, %v", response, err)
 	}
 	envelope := f.log.RetainedEntries()[0].Op.(*edgeDeleteReceiptEnvelope)
-	if len(envelope.Accepted) != 0 || len(envelope.Mutation.GetOp().GetDeleteEdges().GetEdges()) != 0 || len(envelope.Receipts) != 1 {
+	if len(envelope.Accepted) != 0 || len(envelope.GraphMutation().GetOp().GetDeleteEdges().GetEdges()) != 0 || len(envelope.Receipts) != 1 {
 		t.Fatalf("receipt-only WAL envelope = %+v", envelope)
 	}
 	oldSender := &receiptDeleteSubscribeSender{frames: make(chan *pb.SubscribeResponse, 1)}
@@ -863,7 +779,7 @@ func TestEdgeDeleteReceiptCoordinatorDefiniteWALAbortRollsBack(t *testing.T) {
 	f := newReceiptEdgeDeleteFixture(t, wal)
 	f.cache.AddEdgeWithExpiration("tail", "head", 1, time.Now().Add(time.Hour))
 	call := receiptDeleteCall(t, f.epoch, graphcache.EdgeKey[string]{Tail: "tail", Head: "head"})
-	if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
+	if _, err := f.coordinator.commitEdgeDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("definite WAL abort = %v, want Unavailable", err)
 	}
 	if _, live := f.cache.GetWeight("tail", "head"); !live || f.service.LocalSeq(f.service.clock.NodeID()) != 0 || f.log.Len() != 0 {
@@ -877,7 +793,7 @@ func TestEdgeDeleteReceiptCoordinatorDefiniteWALAbortRollsBack(t *testing.T) {
 	if err := f.replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, snapshot); err != nil {
 		t.Fatalf("Snapshot after definite abort: %v", err)
 	}
-	response, err := f.coordinator.Commit(context.Background(), call)
+	response, err := f.coordinator.commitEdgeDelete(context.Background(), call)
 	if err != nil || response.GetDeleted() != 1 || f.service.LocalSeq(f.service.clock.NodeID()) != 1 {
 		t.Fatalf("retry after definite abort = %+v, %v", response, err)
 	}
@@ -887,7 +803,7 @@ func TestEdgeDeleteReceiptCoordinatorIndeterminateWALFailStops(t *testing.T) {
 	f := newReceiptEdgeDeleteFixture(t, receiptEdgeDeleteWALFunc(func(mutationlog.Entry) error { return errors.New("lost WAL acknowledgement") }))
 	f.cache.AddEdgeWithExpiration("tail", "head", 1, time.Now().Add(time.Hour))
 	call := receiptDeleteCall(t, f.epoch, graphcache.EdgeKey[string]{Tail: "tail", Head: "head"})
-	if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, mutationlog.ErrWALIndeterminate) {
+	if _, err := f.coordinator.commitEdgeDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, mutationlog.ErrWALIndeterminate) {
 		t.Fatalf("indeterminate WAL = %v", err)
 	}
 	if _, live := f.cache.GetWeight("tail", "head"); !live || f.service.LocalSeq(f.service.clock.NodeID()) != 0 || f.log.Len() != 0 {
@@ -896,7 +812,7 @@ func TestEdgeDeleteReceiptCoordinatorIndeterminateWALFailStops(t *testing.T) {
 	if _, _, err := f.coordinator.Lookup(call.Items[0].ID, time.Now()); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("receipt status after indeterminate WAL = %v", err)
 	}
-	if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+	if _, err := f.coordinator.commitEdgeDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("new receipt commit after indeterminate WAL = %v", err)
 	}
 	if _, err := f.service.DeleteEdges(context.Background(), &pb.DeleteEdgesRequest{Edges: []*pb.EdgeKey{{Tail: "tail", Head: "head"}}}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
@@ -951,7 +867,7 @@ func TestEdgeDeleteReceiptCoordinatorHeldWALBlocksStagedReaders(t *testing.T) {
 	call := receiptDeleteCall(t, f.epoch, graphcache.EdgeKey[string]{Tail: "tail", Head: "head"})
 	commitDone := make(chan error, 1)
 	go func() {
-		_, err := f.coordinator.Commit(context.Background(), call)
+		_, err := f.coordinator.commitEdgeDelete(context.Background(), call)
 		commitDone <- err
 	}()
 	waitReceiptTest(t, "WAL stage", entered)
@@ -1137,7 +1053,7 @@ func TestEdgeDeleteReceiptFollowerUsesReceiverLocalAcceptedDecision(t *testing.T
 		t.Fatalf("older receipt Delete changed receiver-newer edge: %v, %v", weight, live)
 	}
 	relay := f.log.RetainedEntries()[0].Op.(*edgeDeleteReceiptEnvelope)
-	if len(relay.Accepted) != 0 || len(relay.Mutation.GetOp().GetDeleteEdges().GetEdges()) != 0 ||
+	if len(relay.Accepted) != 0 || len(relay.GraphMutation().GetOp().GetDeleteEdges().GetEdges()) != 0 ||
 		len(relay.Receipts) != 1 || relay.Receipts[0].Result[0] != 1 {
 		t.Fatalf("relay used origin accepted bits instead of receiver decision: %+v", relay)
 	}
@@ -1495,7 +1411,7 @@ func TestEdgeDeleteReceiptFollowerUsesBoundedOriginFreshness(t *testing.T) {
 		if next := f.service.clock.Now(); !remoteStamp.Less(next) {
 			t.Fatalf("rollback clock %v did not advance beyond committed origin %v", next, remoteStamp)
 		}
-		source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+		source, err := f.service.ReceiptWholeStateSource()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1531,10 +1447,10 @@ func TestEdgeDeleteReceiptFollowerDefiniteWALRetryReusesEvidence(t *testing.T) {
 		t.Fatalf("definite follower WAL abort = %v, want Unavailable", err)
 	}
 	pending := f.service.pendingMutations[origin][1]
-	if pending == nil || pending.receipts == nil || len(attempts) != 1 || attempts[0] != pending.receipts {
+	if pending == nil || pending.localReceipt == nil || len(attempts) != 1 || attempts[0] != pending.localReceipt {
 		t.Fatalf("definite abort did not retain exact evidence: pending=%+v attempts=%d", pending, len(attempts))
 	}
-	retained := pending.receipts
+	retained := pending.localReceipt
 	if _, live := f.cache.GetWeight(key.Tail, key.Head); !live ||
 		f.service.LocalSeq(origin) != 0 || f.log.Len() != 0 {
 		t.Fatalf("definite abort leaked graph/origin/log state")
@@ -1575,7 +1491,7 @@ func TestEdgeDeleteReceiptFollowerIndeterminateWALRetainsEvidenceAndFailStops(t 
 	pending := f.service.pendingMutations[origin][1]
 	var retained *edgeDeleteReceiptEnvelope
 	if pending != nil {
-		retained, _ = pending.receipts.(*edgeDeleteReceiptEnvelope)
+		retained, _ = pending.localReceipt.(*edgeDeleteReceiptEnvelope)
 	}
 	if pending == nil || retained == nil ||
 		retained.Receipts[0].ID != receiptIDFromWire(t, wire, 0) ||
@@ -1630,7 +1546,7 @@ func TestEdgeDeleteReceiptFollowerLegacyWALUncertaintyFailStops(t *testing.T) {
 		t.Fatalf("legacy-uncertain follower commit = %v", err)
 	}
 	pending := f.service.pendingMutations[origin][1]
-	if pending == nil || pending.receipts == nil || !f.service.receiptCommitFaulted {
+	if pending == nil || pending.localReceipt == nil || !f.service.receiptCommitFaulted {
 		t.Fatalf("legacy uncertainty lost evidence or fail-stop: %+v", pending)
 	}
 	if _, live := f.cache.GetWeight(key.Tail, key.Head); !live ||
@@ -1775,7 +1691,7 @@ func TestEdgeDeleteReceiptFollowerConvergesAndRecoversAboveCausalLimit(t *testin
 		return configure(g)
 	}
 	runtime, service := openTarpReceiptTestRuntime(t, dir, config, true)
-	f := receiptEdgeDeleteFixture{service: service, cache: runtime.graph, log: runtime.log, epoch: config.Receipt.Epoch, coordinator: service.receiptEdgeDeleteCoordinator}
+	f := receiptEdgeDeleteFixture{service: service, cache: runtime.graph, log: runtime.log, epoch: config.Receipt.Epoch, coordinator: service.receipts}
 	now := time.Now()
 	origin := hlc.NodeID{0x5d}
 	firstStamp := now.Add(-time.Millisecond)

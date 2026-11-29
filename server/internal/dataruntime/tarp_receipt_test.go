@@ -49,11 +49,8 @@ func openTarpReceiptTestRuntime(t *testing.T, dir string, cfg ReceiptDatabaseCon
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = r.Close() })
-	s := r.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	rep, err := r.NewReplication(s)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := r.Executor().WithTombstoneTTL(time.Hour)
+	rep := r.Replication()
 	if err = r.CertifyInstallation(s, rep); err != nil {
 		t.Fatal(err)
 	}
@@ -149,17 +146,7 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	if err != nil || w.ReceiptRetiredCount != 4 || w.ReceiptCount != 1 || w.ReceiptBaselineDigest != ref {
 		t.Fatalf("restored witness %+v, %v", w, err)
 	}
-	rep, err := rt.NewReplication(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	source, err := NewReceiptWholeStateSource(s, rt.receipt.store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rep.ConfigureReceiptSnapshot(source, rt.receipt.policy); err != nil {
-		t.Fatal(err)
-	}
+	rep := rt.Replication()
 	stream := &replicationSnapshotRecorder{}
 	if err := rep.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}, stream); err != nil {
 		t.Fatal(err)

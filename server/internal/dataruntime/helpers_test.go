@@ -259,7 +259,7 @@ func receiptVertexDeleteRecoveryEnvelope(
 		Accepted:            accepted,
 		Receipts:            receipts,
 	}
-	envelope.Mutation = receiptVertexDeleteGraphMutation(envelope)
+
 	if err := validateReceiptVertexDeleteWALEntry(mutationlog.Entry{
 		Seq: 1, HLC: stamp, Op: envelope,
 	}); err != nil {

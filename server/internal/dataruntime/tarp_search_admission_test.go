@@ -296,7 +296,7 @@ func TestTarpSearchAdmissionWaitsForTheSelectedRefreshBeforeStaging(t *testing.T
 		t.Fatal(err)
 	}
 	defer func() { _ = runtime.Close() }()
-	executor := runtime.NewExecutor(nil)
+	executor := runtime.Executor()
 	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)

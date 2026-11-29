@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graph"
@@ -1062,5 +1063,60 @@ func BenchmarkAuthorizationTraversalWorkloads(b *testing.B) {
 				})
 			}
 		}
+	}
+}
+
+func TestTraversalUsesOneTTLInstant(t *testing.T) {
+	for _, family := range []string{"Neighbor", "PageRank", "Community"} {
+		t.Run(family, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := NewGraphCache[string, string](0)
+				expires := time.Now().Add(time.Minute)
+				if err := c.PutVertexWithExpiration("seed", "root", time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+				// The Add creates the implicit endpoint with the same deadline.
+				c.AddEdgeWithExpiration("seed", "head", 1, expires)
+				c.AddEdgeWithExpiration("head", "seed", 1, expires)
+				// Both endpoints are live, but this contribution is already dead.
+				c.AddEdgeWithExpiration("seed", "head", 20, time.Now().Add(-time.Second))
+
+				advanced := false
+				keep := func(key string) bool {
+					if !advanced && key == "head" {
+						advanced = true
+						time.Sleep(2 * time.Minute)
+						// A newer read now observes the expired source. The in-flight
+						// traversal still needs its original live source and endpoints.
+						if _, found := c.GetWeight("seed", "head"); found {
+							t.Fatal("later point read returned expired edge")
+						}
+					}
+					return true
+				}
+				var g *graph.Graph[string, string]
+				var err error
+				switch family {
+				case "Neighbor":
+					g, err = c.NeighborContext(t.Context(), "seed", 1, 2, WeightingRaw, false, keep)
+				case "PageRank":
+					g, err = c.PersonalizedPageRankContext(t.Context(), "seed", 2, DefaultPPRAlpha, DefaultPPREpsilon, WeightingRaw, keep)
+				case "Community":
+					g, _, err = c.LocalCommunityContext(t.Context(), "seed", 2, DefaultPPRAlpha, DefaultPPREpsilon, WeightingRaw, keep)
+				}
+				if err != nil || !advanced {
+					t.Fatalf("traversal advanced=%t, err=%v", advanced, err)
+				}
+				if value, ok := g.Vertices["head"]; !ok || value != "" || g.Vertices["seed"] != "root" || g.Edges["seed"]["head"] <= 0 {
+					t.Fatalf("lost live endpoint or edge from the original cut: %v", g)
+				}
+				if family != "PageRank" && g.Edges["seed"]["head"] != 1 {
+					t.Fatalf("fold included expired contribution: %v", g.Edges)
+				}
+				if _, live := c.GetVertex("head"); live {
+					t.Fatal("new read retained expired endpoint")
+				}
+			})
+		})
 	}
 }

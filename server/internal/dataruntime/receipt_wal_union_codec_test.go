@@ -123,7 +123,7 @@ func TestReceiptWALUnionContributionDeleteNeedsV5Envelope(t *testing.T) {
 	if _, err := decodeReceiptWALUnion(legacy); !errors.Is(err, errReceiptWALUnion) {
 		t.Fatalf("contribution receipt smuggled into v4: %v", err)
 	}
-	if _, err := encodeReceiptWALUnion(envelope.Mutation); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(envelope.GraphMutation()); !errors.Is(err, errReceiptWALUnion) {
 		t.Fatalf("graph-only contribution Delete lost receipt evidence: %v", err)
 	}
 	wired, err := envelope.ReplicationMutation()
@@ -715,10 +715,10 @@ func TestReceiptWALUnionCodecRejectsHiddenReceiptArmAndDuplicateOneofs(t *testin
 		t.Fatalf("receipt wire arm decoded as graph-only kind: %v", err)
 	}
 	addEnvelope := committedReceiptEdgeAddEnvelope(t, 1)
-	if _, err := encodeReceiptWALUnion(addEnvelope.Mutation); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(addEnvelope.GraphMutation()); !errors.Is(err, errReceiptWALUnion) {
 		t.Fatalf("receipt Add wire arm encoded as graph-only kind: %v", err)
 	}
-	addProto, err := proto.Marshal(addEnvelope.Mutation)
+	addProto, err := proto.Marshal(addEnvelope.GraphMutation())
 	if err != nil {
 		t.Fatal(err)
 	}

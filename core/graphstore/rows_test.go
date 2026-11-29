@@ -28,7 +28,7 @@ func TestRowsPersistExactGraphAndDifferentiateFailures(t *testing.T) {
 	var b tarp.WriteBatch
 	for _, err := range []error{
 		rows.PutVertex(&b, 1, key.Tail, Vertex[float32]{weight, deadline, ts}),
-		rows.PutEdge(&b, 1, key, Edge{HLC: ts, LastOrdinal: 2, Base: &base}),
+		putResetForTest(rows, &b, 1, key, Edge{HLC: ts, LastOrdinal: 2}, base),
 		rows.PutSource(&b, 1, key, SourceID{Ordinal: 1}, Source{Weight: 1}),
 		rows.PutSource(&b, 1, key, SourceID{Ordinal: 2}, Source{Weight: 2}),
 		rows.PutSource(&b, 1, key, SourceID{ContribID: [24]byte{1}}, Source{Weight: 3, HLC: ts}),
@@ -58,26 +58,35 @@ func TestRowsPersistExactGraphAndDifferentiateFailures(t *testing.T) {
 		t.Fatalf("vertex %#v %v %v", vertex, found, err)
 	}
 	edge, found, err := rows.GetEdge(snap, 1, key)
-	if err != nil || !found || edge.Base == nil || !edge.Base.DerivedAggregate || edge.LastOrdinal != 2 || edge.HLC != ts || math.Float32bits(edge.Base.Weight) != math.Float32bits(weight) {
+	if err != nil || !found || edge != (Edge{HLC: ts, LastOrdinal: 2}) {
 		t.Fatalf("edge %#v %v %v", edge, found, err)
 	}
+	want := []SourceID{{}, {Ordinal: 1}, {Ordinal: 2}, {ContribID: [24]byte{1}}}
 	var count int
 	for entry, err := range rows.Sources(t.Context(), snap, 1, key) {
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || count >= len(want) || entry.ID != want[count] {
+			t.Fatalf("source %d = %#v, err=%v", count, entry, err)
+		}
+		if count == 0 {
+			if !entry.Source.Equal(base) {
+				t.Fatalf("reset source after reopen = %#v", entry)
+			}
+		} else if entry.Source.Weight != float32(count) {
+			t.Fatalf("Add source %#v", entry)
+		}
+		point, found, err := rows.GetSource(snap, 1, key, entry.ID)
+		if err != nil || !found || !point.Equal(entry.Source) {
+			t.Fatalf("point source %#v, found=%t, err=%v", point, found, err)
 		}
 		count++
-		if entry.Source.Weight != float32(count) {
-			t.Fatalf("source %#v", entry)
-		}
 	}
-	if count != 3 {
+	if count != len(want) {
 		t.Fatalf("sources=%d", count)
 	}
 	if _, found, err := rows.GetVertex(snap, 2, key.Tail); err != nil || found {
 		t.Fatalf("other generation returned %v %v", found, err)
 	}
-	if err := rows.PutSource(&b, 1, key, SourceID{}, Source{}); !errors.Is(err, ErrInvalidRow) {
+	if err := rows.PutSource(&b, 1, key, SourceID{ContribID: [24]byte{1}, Ordinal: 1}, Source{}); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("invalid source %v", err)
 	}
 	if err := rows.PutSource(&b, 1, key, SourceID{Ordinal: 1}, base); !errors.Is(err, ErrInvalidRow) {

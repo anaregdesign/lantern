@@ -31,31 +31,11 @@ func invalidReceiptRequest(err error) error {
 }
 
 func (s *Executor) publicReceiptRuntime() *receiptServingRuntime {
-	if s == nil || s.runtime == nil || s.runtime.closed.Load() ||
-		s.runtime.receipt == nil || !s.runtime.receipt.publicEnabled.Load() {
+	if s == nil || s.runtime == nil || s.runtime.closed.Load() || s.runtime.receipt == nil ||
+		s.runtime.receipt.publicExecutor.Load() != s {
 		return nil
 	}
-	runtime := s.runtime.receipt
-	edgeAdd := s.receiptEdgeAddCoordinator
-	edgeDelete := s.receiptEdgeDeleteCoordinator
-	contributionDelete := s.receiptEdgeContributionDeleteCoordinator
-	vertexPut := s.receiptVertexPutCoordinator
-	vertexDelete := s.receiptVertexDeleteCoordinator
-	if runtime.store == nil || runtime.retired == nil ||
-		s.receiptStore != runtime.store ||
-		edgeAdd == nil || edgeAdd.service != s ||
-		edgeAdd.cache != s.runtime.graph || edgeAdd.store != runtime.store ||
-		edgeDelete == nil || edgeDelete.service != s ||
-		edgeDelete.cache != s.runtime.graph || edgeDelete.store != runtime.store ||
-		contributionDelete == nil || contributionDelete.service != s ||
-		contributionDelete.cache != s.runtime.graph || contributionDelete.store != runtime.store ||
-		vertexPut == nil || vertexPut.service != s ||
-		vertexPut.cache != s.runtime.graph || vertexPut.store != runtime.store ||
-		vertexDelete == nil || vertexDelete.service != s ||
-		vertexDelete.cache != s.runtime.graph || vertexDelete.store != runtime.store {
-		return nil
-	}
-	return runtime
+	return s.runtime.receipt
 }
 
 func (s *Executor) acquirePublicReceiptRuntime() (*receiptServingRuntime, func(), error) {

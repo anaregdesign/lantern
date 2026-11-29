@@ -41,11 +41,6 @@ func wireReceiptEdgeDeleteFixture(t *testing.T) *edgeDeleteReceiptEnvelope {
 		}
 	}
 	return &edgeDeleteReceiptEnvelope{
-		Mutation: &pb.Mutation{Seq: 3, Origin: origin[:], Hlc: hlcToProto(stamp),
-			TombstoneExpiration: timestamppb.New(expiration),
-			Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{DeleteEdges: &pb.DeleteEdgesRequest{
-				Edges: []*pb.EdgeKey{{Tail: keys[0].Tail, Head: keys[0].Head}},
-			}}}},
 		Origin: origin, OriginSeq: 3, HLC: stamp,
 		Epoch: epoch, PolicyFingerprint: [32]byte{0x51},
 		TombstoneExpiration: expiration,
@@ -94,7 +89,6 @@ func TestReceiptEdgeDeleteWireCarriesOriginalAndAcceptedPositions(t *testing.T) 
 func TestReceiptEdgeDeleteWireReceiptOnlyAndTampering(t *testing.T) {
 	envelope := wireReceiptEdgeDeleteFixture(t)
 	envelope.Accepted = nil
-	envelope.Mutation.GetOp().GetDeleteEdges().Edges = nil
 	envelope.Receipts[0].Result[0] = 0
 	wire, err := envelope.ReplicationMutation()
 	if err != nil {
@@ -174,7 +168,7 @@ func TestReceiptEdgeDeleteWireProducerUsesWALValidation(t *testing.T) {
 		{"invalid UTF-8", func(e *edgeDeleteReceiptEnvelope) { e.OriginalKeys[1].Head = "\xff" }},
 		{"unequal retention", func(e *edgeDeleteReceiptEnvelope) { e.Receipts[1].DeadlineMillis++ }},
 		{"HLC origin mismatch", func(e *edgeDeleteReceiptEnvelope) { e.HLC.NodeID[0] ^= 1 }},
-		{"graph projection drift", func(e *edgeDeleteReceiptEnvelope) { e.Mutation.GetOp().GetDeleteEdges().Edges[0].Head = "different" }},
+		{"accepted key drift", func(e *edgeDeleteReceiptEnvelope) { e.Accepted[0].Key.Head = "different" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := wireReceiptEdgeDeleteFixture(t)

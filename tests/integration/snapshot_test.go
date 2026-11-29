@@ -833,7 +833,10 @@ func TestReceiptSnapshotCollector_RealConnectWireDetachedAndFailClosed(t *testin
 	if _, err := peer.sdk.PutVertex(ctx, "collector-live", "value", time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	source, err := service.NewReceiptWholeStateSource(peer.service, store)
+	if err := peer.service.BindReceiptStore(store); err != nil {
+		t.Fatal(err)
+	}
+	source, err := peer.service.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}

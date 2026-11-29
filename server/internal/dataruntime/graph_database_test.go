@@ -81,11 +81,8 @@ func TestOpenReceiptDatabasePreservesNamespacedCutOnRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.Close() })
-	executor := rt.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	peer, err := rt.NewReplication(executor)
-	if err != nil {
-		t.Fatal(err)
-	}
+	executor := rt.Executor().WithTombstoneTTL(time.Hour)
+	peer := rt.Replication()
 	if err := rt.CertifyInstallation(executor, peer); err != nil {
 		t.Fatal(err)
 	}

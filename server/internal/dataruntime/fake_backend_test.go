@@ -202,15 +202,8 @@ func (f *fakeBackend) PutVerticesWithExpirationIfAbsentHLCChecked(items []graphc
 	return written, skipped, nil
 }
 
-func (f *fakeBackend) PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], _ hlc.Timestamp) ([]int, []graphcache.PutOutcome, error) {
-	outcomes, err := f.PutVerticesWithExpirationIfAbsentOutcomesChecked(items)
-	var written []int
-	for i, outcome := range outcomes {
-		if outcome == graphcache.PutOutcomeAppliedAndLive {
-			written = append(written, i)
-		}
-	}
-	return written, outcomes, err
+func (f *fakeBackend) PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], _ hlc.Timestamp) ([]graphcache.PutOutcome, error) {
+	return f.PutVerticesWithExpirationIfAbsentOutcomesChecked(items)
 }
 
 func (f *fakeBackend) DeleteVertices(keys []string) int {

@@ -124,10 +124,12 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 		return nil, nil, err
 	}
 
-	if view := queryViewFromContext(ctx); view != nil && !view.Vertex(c.queryProjection(seed)) {
+	view := queryViewFromContext(ctx)
+	if view != nil && !view.Vertex(c.queryProjection(seed)) {
 		return g, nil, nil
 	}
-	if v, ok := c.vertices.Get(seed); !ok {
+	now := time.Now()
+	if v, ok := c.vertices.GetAt(seed, now); !ok {
 		return g, nil, nil
 	} else {
 		g.Vertices[seed] = v
@@ -155,11 +157,6 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 	// This turns the per-call cost from O(V+E) (snapshotTF + snapshotDF)
 	// into O(sum of degrees of visited tails).
 
-	// One liveness instant for the whole walk (#838): every edge snapshot in
-	// this traversal decides expiration against the same clock reading.
-	now := time.Now()
-	view := queryViewFromContext(ctx)
-
 	// BM25 corpus statistics are read once here (O(1), and only for the
 	// BM25 weighting) under the same RLock the per-edge accessors rely on.
 	// N = number of tails (documents); avgLen = mean out-degree. Each tail's
@@ -181,7 +178,7 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 		// Referential closure (#750): a tail whose vertex is no longer live
 		// contributes no edges, even if its buckets survive until the next
 		// dangling-edge sweep.
-		if !c.vertices.Has(t) {
+		if !c.vertices.HasAt(t, now) {
 			return
 		}
 		heads, ok := c.edges.headsOf(t)
@@ -209,7 +206,7 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 			// Hide an edge to a head whose vertex is not live (deleted or
 			// expired-but-not-flushed) before it can be scored or selected by
 			// the top-k prune below (#750).
-			if !c.vertices.Has(head) {
+			if !c.vertices.HasAt(head, now) {
 				continue
 			}
 			// Frontier predicate: reject non-matching heads here, BEFORE
@@ -310,16 +307,14 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 		frontier = next
 	}
 
-	// Add vertices to the graph. Every endpoint reached here was gated on
-	// vertices.Has in processTail, so under the held RLock Get returns ok; the
-	// ok check is a defensive guard that keeps a dead endpoint out of the
-	// result rather than inserting a zero value (#750).
+	// Hydrate selected endpoints at the same instant used for membership
+	// and contribution liveness, even if their TTL elapsed during the walk.
 	for tail, heads := range g.Edges {
-		if v, ok := c.vertices.Get(tail); ok {
+		if v, ok := c.vertices.GetAt(tail, now); ok {
 			g.Vertices[tail] = v
 		}
 		for head := range heads {
-			if v, ok := c.vertices.Get(head); ok {
+			if v, ok := c.vertices.GetAt(head, now); ok {
 				g.Vertices[head] = v
 			}
 		}
@@ -443,19 +438,18 @@ func (c *GraphCache[S, T]) PersonalizedPageRankWithWorkBudgetContext(ctx context
 		return nil, err
 	}
 
-	if view := queryViewFromContext(ctx); view != nil && !view.Vertex(c.queryProjection(seed)) {
+	view := queryViewFromContext(ctx)
+	if view != nil && !view.Vertex(c.queryProjection(seed)) {
 		return g, nil
 	}
-	sv, ok := c.vertices.Get(seed)
+	now := time.Now()
+	sv, ok := c.vertices.GetAt(seed, now)
 	if !ok {
 		return g, nil
 	}
 	g.Vertices[seed] = sv
 
-	// One liveness instant for the whole push (#838), mirroring
-	// neighborContext.
-	now := time.Now()
-	p, err := c.pprPushLocked(ctx, seed, alpha, epsilon, weighting, keep, now, budget)
+	p, err := c.pprPushLocked(ctx, seed, alpha, epsilon, weighting, keep, now, view, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -476,7 +470,7 @@ func (c *GraphCache[S, T]) PersonalizedPageRankWithWorkBudgetContext(ctx context
 	if len(scores) > 0 {
 		row := make(map[S]float32, len(scores))
 		for key, mass := range scores {
-			if v, ok := c.vertices.Get(key); ok {
+			if v, ok := c.vertices.GetAt(key, now); ok {
 				g.Vertices[key] = v
 				row[key] = mass
 			}
@@ -509,9 +503,8 @@ func stableKeyLess[S comparable](a, b S) bool {
 // predicate, and #750 liveness rules. Caller must hold c.mu.RLock and have
 // resolved alpha/epsilon to their in-range values; now is the single liveness
 // instant for the whole walk (#838).
-func (c *GraphCache[S, T]) pprPushLocked(ctx context.Context, seed S, alpha, epsilon float64, weighting EdgeWeighting, keep func(S) bool, now time.Time, budget PPRWorkBudget) (map[S]float64, error) {
+func (c *GraphCache[S, T]) pprPushLocked(ctx context.Context, seed S, alpha, epsilon float64, weighting EdgeWeighting, keep func(S) bool, now time.Time, view *QueryView, budget PPRWorkBudget) (map[S]float64, error) {
 	budget = budget.normalized()
-	view := queryViewFromContext(ctx)
 	// BM25 corpus statistics are read once, only for the BM25 weighting, under
 	// the same RLock the per-edge accessors rely on — identical to
 	// neighborContext so PPR transitions and the BFS prune weight edges alike.
@@ -527,7 +520,7 @@ func (c *GraphCache[S, T]) pprPushLocked(ctx context.Context, seed S, alpha, eps
 
 	return pushPageRank(ctx, seed, alpha, epsilon, budget, 0, func(tail S, visit func(uint64) error) (pprRow[S], error) {
 		var row pprRow[S]
-		if !c.vertices.Has(tail) {
+		if !c.vertices.HasAt(tail, now) {
 			return row, nil
 		}
 		heads, ok := c.edges.headsOf(tail)
@@ -544,7 +537,7 @@ func (c *GraphCache[S, T]) pprPushLocked(ctx context.Context, seed S, alpha, eps
 				return pprRow[S]{}, err
 			}
 			head, ok := c.edges.resolveID(headID)
-			if !ok || !c.vertices.Has(head) || !c.queryEdgeVisible(view, tail, head) || keep != nil && !keep(head) {
+			if !ok || !c.vertices.HasAt(head, now) || !c.queryEdgeVisible(view, tail, head) || keep != nil && !keep(head) {
 				continue
 			}
 			sum, _, nonZero := w.snapshotAt(now)
@@ -744,13 +737,13 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 	if view != nil && !view.Vertex(c.queryProjection(seed)) {
 		return g, nil, nil
 	}
-	sv, ok := c.vertices.Get(seed)
+	now := time.Now()
+	sv, ok := c.vertices.GetAt(seed, now)
 	if !ok {
 		return g, nil, nil
 	}
 
-	now := time.Now()
-	p, err := c.pprPushLocked(ctx, seed, alpha, epsilon, weighting, keep, now, budget)
+	p, err := c.pprPushLocked(ctx, seed, alpha, epsilon, weighting, keep, now, view, budget)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -794,7 +787,7 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 				if !ok {
 					continue
 				}
-				if !c.vertices.Has(head) {
+				if !c.vertices.HasAt(head, now) {
 					continue
 				}
 				if !c.queryEdgeVisible(view, u, head) || keep != nil && !keep(head) && head != seed {
@@ -843,7 +836,7 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 	expirations := make(map[S]map[S]time.Time, len(selected))
 	for _, v := range selected {
 		if v != seed {
-			val, ok := c.vertices.Get(v)
+			val, ok := c.vertices.GetAt(v, now)
 			if !ok {
 				continue
 			}
@@ -863,7 +856,7 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 			if !ok || !inS[head] || !c.queryEdgeVisible(view, v, head) {
 				continue
 			}
-			if !c.vertices.Has(head) {
+			if !c.vertices.HasAt(head, now) {
 				continue
 			}
 			sum, latest, nonZero := w.snapshotAt(now)

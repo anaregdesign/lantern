@@ -24,15 +24,11 @@ func (e *edgeDeleteReceiptEnvelope) ReplicationMutation() (*pb.Mutation, error) 
 	if _, err := validateReceiptEdgeDeleteWALEnvelope(e); err != nil {
 		return nil, err
 	}
-	graph := e.Mutation.GetOp().GetDeleteEdges()
 	expiration := timestamppb.New(e.TombstoneExpiration)
 	if expiration.CheckValid() != nil {
 		return nil, errors.New("receipt Edge Delete WAL envelope has invalid tombstone expiration")
 	}
 	accepted := make([]bool, len(e.OriginalKeys))
-	if graph == nil || len(graph.GetEdges()) != len(e.Accepted) {
-		return nil, errors.New("receipt Edge Delete WAL envelope has no graph projection")
-	}
 	for _, entry := range e.Accepted {
 		accepted[entry.Index] = true
 	}
@@ -152,7 +148,7 @@ func decodeReceiptEdgeDeleteMutation(m *pb.Mutation) (*edgeDeleteReceiptEnvelope
 			e.Accepted = append(e.Accepted, graphcache.IndexedEdgeDelete[string]{Index: i, Key: key})
 		}
 	}
-	e.Mutation = receiptEdgeDeleteWALMutation(e)
+
 	if _, err := validateReceiptEdgeDeleteWALEnvelope(e); err != nil {
 		return nil, err
 	}

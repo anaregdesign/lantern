@@ -245,7 +245,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	}
 	byKey := make(map[EdgeKey[S]]*stagedEdgeDeletePlan[S], len(keys))
 	for i, key := range keys {
-		if !c.edgeDeleteWriteAllowedLockedAt(key.Tail, key.Head, ts, now) {
+		if !c.edgeWriteAllowedLockedAt(resetWrite, key.Tail, key.Head, ts, now) {
 			continue
 		}
 		stage.accepted = append(stage.accepted, IndexedEdgeDelete[S]{Index: i, Key: key})
@@ -326,18 +326,18 @@ func cloneWeightForStaging(before *weight, now time.Time) *weight {
 	before.mu.Lock()
 	defer before.mu.Unlock()
 	if before.cold {
-		state, err := before.load(nil)
+		values, err := before.reader.values()
 		if err != nil {
 			return nil
 		}
 		// The detached candidate owns the decoded buffer. Its first fold
 		// also journals any expired sources to remove if this stage commits.
-		after := &weight{values: state.values, lastHLC: before.lastHLC, lastOrdinal: before.lastOrdinal, needsSort: true, changes: make(sourceChanges), load: before.load}
-		after.flushLockedAt(now)
+		after := &weight{lastHLC: before.lastHLC, lastOrdinal: before.lastOrdinal, reader: before.reader}
+		after.beginEdit(values, now)
 		return after
 	}
 	return &weight{
-		load:         before.load,
+		reader:       before.reader,
 		changes:      maps.Clone(before.changes),
 		values:       append([]weightValue(nil), before.values...),
 		sum:          before.sum,

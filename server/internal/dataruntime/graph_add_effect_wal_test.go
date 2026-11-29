@@ -85,10 +85,10 @@ func TestGraphAddEffectWALRoundTripPreservesReceiverDecision(t *testing.T) {
 			if projected, ok := graphMutationFromLog(got); !ok || !proto.Equal(projected, original) {
 				t.Fatal("private sidecar changed Subscribe/identity projection")
 			}
-			if err := validateReceiptWALUnionEntry(mutationlog.Entry{Seq: 9, HLC: addEffectHLC(got.Mutation), Op: got}); err != nil {
+			if err := validateReceiptWALUnionEntry(mutationlog.Entry{Seq: 9, HLC: addEffectHLC(got.GraphMutation()), Op: got}); err != nil {
 				t.Fatal(err)
 			}
-			badHLC := addEffectHLC(got.Mutation)
+			badHLC := addEffectHLC(got.GraphMutation())
 			badHLC.WallNs++
 			if err := validateReceiptWALUnionEntry(mutationlog.Entry{Seq: 9, HLC: badHLC, Op: got}); !errors.Is(err, errReceiptWALUnion) {
 				t.Fatalf("mismatched FileWAL HLC accepted: %v", err)
@@ -160,7 +160,7 @@ func TestGraphAddEffectWALCapturesFinalGraphCacheOutcomes(t *testing.T) {
 			return err
 		}
 		got, ok := entry.Op.(*graphAddEffectEnvelope)
-		if !ok || !reflect.DeepEqual(got.AcceptedIndexes, []uint32{1, 5}) || got.Mutation.GetOp().GetAddEdges().GetEdges()[0] != nil {
+		if !ok || !reflect.DeepEqual(got.AcceptedIndexes, []uint32{1, 5}) || got.GraphMutation().GetOp().GetAddEdges().GetEdges()[0] != nil {
 			t.Fatalf("FileWAL Add effect = %+v", entry.Op)
 		}
 		return nil

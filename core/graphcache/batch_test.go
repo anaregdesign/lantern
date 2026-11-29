@@ -101,7 +101,7 @@ func TestVertexBatchSearchPreparationRevalidatesReplacedIndex(t *testing.T) {
 			return err
 		}},
 		{"hlc-put-if-absent", func(c *GraphCache[string, string]) error {
-			_, _, err := c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(item, hlc.Timestamp{WallNs: 20})
+			_, err := c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(item, hlc.Timestamp{WallNs: 20})
 			return err
 		}},
 	} {
@@ -588,7 +588,7 @@ func TestPutVertexSearchPreparationRevalidatesClockRollback(t *testing.T) {
 
 	t.Run("HLC if-absent", func(t *testing.T) {
 		c := newCache()
-		_, outcomes, err := c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(
+		outcomes, err := c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(
 			[]VertexItem[string, string]{{Key: "nx-hlc", Value: "rollbacksearchnxhlc", Expiration: expiration}},
 			hlc.Timestamp{WallNs: 20},
 		)

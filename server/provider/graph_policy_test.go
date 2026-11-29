@@ -17,7 +17,7 @@ func TestNewGraphPolicyOwnerRequiresRestoredCertifiedIdentity(t *testing.T) {
 	if owner, err := NewGraphPolicyOwner(config, runtime, primary, runtimeCertified{}); err == nil || owner != nil {
 		t.Fatalf("uncertified owner = %v, %v", owner, err)
 	}
-	foreign := runtime.NewExecutor(nil)
+	foreign := dataruntime.NewExecutor(runtime.GraphCache())
 	if owner, err := NewGraphPolicyOwner(config, runtime, foreign, certified); err == nil || owner != nil {
 		t.Fatalf("foreign primary owner = %v, %v", owner, err)
 	}

@@ -100,9 +100,11 @@ func (r *StoredTraversal[V]) vertex(key string) (V, bool, error) {
 	return r.rows.VertexAtWithReadCharge(r.cut.Snapshot, r.cut.Generation, key, r.now, r.charge)
 }
 
-func (r *StoredTraversal[V]) edge(ctx context.Context, key graphstore.EdgeKey[string]) (graphstore.FoldedEdge[string], error) {
+// Traversal starts at a live seed and reaches each neighbor through a checked
+// Edge. Degree checks the candidate Vertex before scanning either direction.
+func (r *StoredTraversal[V]) edgeFromLiveEndpoint(ctx context.Context, key graphstore.EdgeKey[string], live string) (graphstore.FoldedEdge[string], error) {
 	left := maxStoredTraversalEdgeBytes
-	detail, err := r.rows.EdgeAtWithReadCharge(ctx, r.cut.Snapshot, r.cut.Generation, key, r.now, func(bytes int) error {
+	detail, err := r.rows.EdgeAtFromLiveEndpoint(ctx, r.cut.Snapshot, r.cut.Generation, key, live, r.now, func(bytes int) error {
 		if bytes > left {
 			return ErrStoredTraversalBudgetExceeded
 		}
@@ -179,7 +181,7 @@ func (r *StoredTraversal[V]) outgoingRanges(ctx context.Context, tail string, ra
 				if !r.scope.Edge(tail, head) || keep != nil && !keep(head) {
 					continue
 				}
-				edge, err := r.edge(ctx, graphstore.EdgeKey[string]{Tail: tail, Head: head})
+				edge, err := r.edgeFromLiveEndpoint(ctx, graphstore.EdgeKey[string]{Tail: tail, Head: head}, tail)
 				if err != nil {
 					yield(zero, err)
 					return
@@ -205,7 +207,7 @@ func (r *StoredTraversal[V]) incoming(ctx context.Context, head string) iter.Seq
 			if !r.scope.Edge(key.Tail, key.Head) {
 				continue
 			}
-			edge, err := r.edge(ctx, key)
+			edge, err := r.edgeFromLiveEndpoint(ctx, key, head)
 			if err != nil {
 				yield(graphstore.FoldedEdge[string]{}, err)
 				return

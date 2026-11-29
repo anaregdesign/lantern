@@ -21,30 +21,18 @@ func TestTarpSnapshotStreamsPinnedGraphAndExactReceiptCut(t *testing.T) {
 			default:
 				r, s = openTarpTestRuntime(t, dir, 8)
 			}
-			rep, err := r.NewReplication(s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if r.receipt != nil {
-				source, err := NewReceiptWholeStateSource(s, r.receipt.store)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err = rep.ConfigureReceiptSnapshot(source, r.receipt.policy); err != nil {
-					t.Fatal(err)
-				}
-			}
+			rep := r.Replication()
 			request := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "a", Value: &pb.Vertex_String_{String_: "before"}}, {Key: "b", Value: &pb.Vertex_Int64{Int64: 7}}}}
 			if r.receipt != nil {
 				request.ReceiptContext = publicReceiptContext(t, r, 0x31, 2)
 			}
-			if _, err = s.PutVertices(t.Context(), request); err != nil {
+			if _, err := s.PutVertices(t.Context(), request); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = s.PutEdges(t.Context(), &pb.PutEdgesRequest{Edges: []*pb.Edge{{Tail: "a", Head: "b", Weight: 2}}}); err != nil {
+			if _, err := s.PutEdges(t.Context(), &pb.PutEdgesRequest{Edges: []*pb.Edge{{Tail: "a", Head: "b", Weight: 2}}}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = s.AddEdges(t.Context(), &pb.AddEdgesRequest{Edges: []*pb.Edge{{Tail: "a", Head: "b", Weight: 3}}}); err != nil {
+			if _, err := s.AddEdges(t.Context(), &pb.AddEdgesRequest{Edges: []*pb.Edge{{Tail: "a", Head: "b", Weight: 3}}}); err != nil {
 				t.Fatal(err)
 			}
 			rec := &replicationSnapshotRecorder{onSend: func(f *pb.SnapshotResponse) error {
@@ -54,7 +42,7 @@ func TestTarpSnapshotStreamsPinnedGraphAndExactReceiptCut(t *testing.T) {
 				}
 				return nil
 			}}
-			if err = rep.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: format}, rec); err != nil {
+			if err := rep.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: format}, rec); err != nil {
 				t.Fatal(err)
 			}
 			footer := rec.frames[len(rec.frames)-1].GetFooter()

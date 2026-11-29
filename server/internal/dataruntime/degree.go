@@ -52,7 +52,7 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 	if err := s.withGraphRows(ctx, func(read graphRead) error {
 		if read.cut != nil {
 			var err error
-			ranked, err = read.traversal(ctx, policy.Traversal.WorkBudget).Degree(ctx, in.GetPrefix(), int(k), dir, in.GetWeighted())
+			ranked, err = read.traversal(policy.Traversal.WorkBudget).Degree(ctx, in.GetPrefix(), int(k), dir, in.GetWeighted())
 			return s.storedTraversalError(err)
 		}
 		ranked = s.cache.TopVerticesByDegreeContext(ctx, in.GetPrefix(), int(k), dir, in.GetWeighted())

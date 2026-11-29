@@ -505,7 +505,7 @@ func TestSnapshotTailReceiptHandoffPreservesEnvelopeAndDuplicateGuards(t *testin
 				}
 				call.Items[i].ID = id
 			}
-			result, err := f.coordinator.Commit(t.Context(), call)
+			result, err := f.coordinator.commitEdgeDelete(t.Context(), call)
 			if err != nil {
 				return err
 			}
@@ -639,7 +639,7 @@ func TestSnapshotTailBudgetPrecedesAllocatingProjection(t *testing.T) {
 		name string
 		op   mutationlog.MutationOp
 	}{
-		{"graph Add", &graphAddEffectEnvelope{Mutation: mutation}},
+		{"graph Add", &graphAddEffectEnvelope{graphOnly: mutation}},
 		{"mixed graph mutation", &graphMutationEnvelope{Mutation: mutation}},
 	} {
 		t.Run(row.name, func(t *testing.T) {

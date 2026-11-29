@@ -13,7 +13,8 @@ func receiptLogicalKey(key string, format []string) (string, error) {
 	if len(format) != 1 || format[0] != keyspace.Version {
 		return "", keyspace.ErrInvalidKey
 	}
-	return keyspace.LogicalKey(key)
+	logical, err := keyspace.PhysicalKey(key).Decode()
+	return string(logical), err
 }
 
 // validatePhysicalDataIdentities validates identities on the private peer,
@@ -33,7 +34,7 @@ func validateReceiptDataIdentity(format string, keys ...string) error {
 	}
 	if format != "" {
 		for _, key := range keys {
-			if _, err := keyspace.LogicalKey(key); err != nil {
+			if _, err := keyspace.PhysicalKey(key).Decode(); err != nil {
 				return err
 			}
 		}

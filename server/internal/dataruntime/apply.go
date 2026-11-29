@@ -117,7 +117,7 @@ func (s *Executor) ApplyMutation(ctx context.Context, m *pb.Mutation) (applyErr 
 	if err := s.validateReplicationFrame(frameOp); err != nil {
 		return err
 	}
-	if receiptEnvelope == nil && s.receiptStore != nil {
+	if receiptEnvelope == nil && s.ledger != nil {
 		if err := s.validateDurableGraphMutationPreflight(m); err != nil {
 			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication durable preflight: %w", err))
 		}
@@ -641,6 +641,15 @@ func (s *Executor) validateIncomingTombstoneExpirationAt(m *pb.Mutation, localWa
 		return time.Time{}, err
 	}
 	return expiration, nil
+}
+
+// Receipt decoders have already checked the HLC and the positive, absolute
+// nanosecond deadline. Only this receiver's retention policy remains.
+func (s *Executor) validateReceiptTombstoneDeadline(ts hlc.Timestamp, expiration, localWall time.Time) error {
+	if s.tombstoneTTL <= 0 {
+		return errors.New("delete tombstone retention is disabled on this node")
+	}
+	return s.tombstoneDeadlineBoundsAt(ts.WallNs, expiration, localWall)
 }
 
 // mutationTombstoneExpiration enforces the D4 wire shape. The serving apply

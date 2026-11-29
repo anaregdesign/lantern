@@ -16,10 +16,10 @@ func (c *GraphCache[S, T]) onVerticesEvicted(keys []S) {
 	if len(keys) == 0 {
 		return
 	}
-	if c.dict != nil {
-		c.dict.releaseKeys(keys)
+	c.removeVertexMembershipLocked(keys)
+	if c.searchIndex != nil {
+		c.searchIndex.DeleteMany(keys)
 	}
-	c.deleteVerticesIndexes(keys)
 }
 
 // onEndpointVertexCreatedLocked updates the vertex-side indexes for an
@@ -44,12 +44,11 @@ func (c *GraphCache[S, T]) insertVertexPrefixLocked(key S) {
 	}
 }
 
-// deleteVerticesIndexes removes a batch of keys from the prefix radix and the
-// search index, each under one of its own write locks for the whole batch. It
-// is shared by onVerticesEvicted (#738).
-func (c *GraphCache[S, T]) deleteVerticesIndexes(keys []S) {
-	if len(keys) == 0 {
-		return
+// removeVertexMembershipLocked releases one dictionary reference and prefix
+// entry per removed physical slot. The caller owns the Search projection.
+func (c *GraphCache[S, T]) removeVertexMembershipLocked(keys []S) {
+	if c.dict != nil {
+		c.dict.releaseKeys(keys)
 	}
 	if c.prefixIndex != nil {
 		prefixes := make([]string, len(keys))
@@ -58,65 +57,14 @@ func (c *GraphCache[S, T]) deleteVerticesIndexes(keys []S) {
 		}
 		c.prefixIndex.deleteMany(prefixes)
 	}
-	if c.searchIndex != nil {
-		c.searchIndex.DeleteMany(c.searchEvictionsNotPreapplied(keys))
-	}
 }
 
-// deleteVertexStoragePreindexedLocked removes a born-expired batch item after
-// its zero PreparedDocument has already removed the key from the search index.
-// The cache eviction hook remains responsible for dictionary/prefix cleanup,
-// but consumes the marker and skips a redundant search write-lock acquisition.
-func (c *GraphCache[S, T]) deleteVertexStoragePreindexedLocked(key S) bool {
-	if c.searchIndex == nil {
-		return c.vertices.Delete(key)
+// A prepared batch has already published the final Search document per key.
+// Only physical membership changes here, even if a later item revives the key.
+func (c *GraphCache[S, T]) deleteVertexStoragePreindexedLocked(key S) {
+	if c.vertices.Detach(key) {
+		c.removeVertexMembershipLocked([]S{key})
 	}
-	c.searchEvictionMu.Lock()
-	if c.searchPreappliedEvictions == nil {
-		c.searchPreappliedEvictions = make(map[S]int)
-	}
-	c.searchPreappliedEvictions[key]++
-	c.searchEvictionMu.Unlock()
-
-	deleted := c.vertices.Delete(key)
-
-	// An absent key fires no hook, so remove an unconsumed marker here. When
-	// Delete did fire the synchronous hook, that hook already consumed it.
-	c.searchEvictionMu.Lock()
-	if count := c.searchPreappliedEvictions[key]; count > 1 {
-		c.searchPreappliedEvictions[key] = count - 1
-	} else {
-		delete(c.searchPreappliedEvictions, key)
-	}
-	if len(c.searchPreappliedEvictions) == 0 {
-		c.searchPreappliedEvictions = nil
-	}
-	c.searchEvictionMu.Unlock()
-	return deleted
-}
-
-func (c *GraphCache[S, T]) searchEvictionsNotPreapplied(keys []S) []S {
-	c.searchEvictionMu.Lock()
-	defer c.searchEvictionMu.Unlock()
-	if len(c.searchPreappliedEvictions) == 0 {
-		return keys
-	}
-	pending := make([]S, 0, len(keys))
-	for _, key := range keys {
-		if count := c.searchPreappliedEvictions[key]; count > 0 {
-			if count == 1 {
-				delete(c.searchPreappliedEvictions, key)
-			} else {
-				c.searchPreappliedEvictions[key] = count - 1
-			}
-			continue
-		}
-		pending = append(pending, key)
-	}
-	if len(c.searchPreappliedEvictions) == 0 {
-		c.searchPreappliedEvictions = nil
-	}
-	return pending
 }
 
 // onEdgeAddedLocked maintains the per-tail head index after a successful

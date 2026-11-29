@@ -171,7 +171,7 @@ func testBackupper(t *testing.T, cfg Config) *Backupper {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.Close() })
-	return NewGraphStore(rt.NewExecutor(nil), rt.GraphStore(), cfg, nil, nil)
+	return NewGraphStore(rt.Executor(), rt.GraphStore(), cfg, nil, nil)
 }
 
 func testConfig(dir string) Config {

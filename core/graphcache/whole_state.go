@@ -28,9 +28,8 @@ type graphCacheWholeState[S comparable, T any] struct {
 	prefixExtract func(S) string
 	headByTail    map[vertexID]*headIndex
 
-	searchIndex               *search.InvertedIndex[S, search.Document]
-	searchExtract             func(S, T) search.Document
-	searchPreappliedEvictions map[S]int
+	searchIndex   *search.InvertedIndex[S, search.Document]
+	searchExtract func(S, T) search.Document
 
 	vertexHLC                      map[S]hlc.Timestamp
 	vertexHLCHighWater             int
@@ -120,12 +119,11 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		edges:    c.edges,
 		dict:     c.dict,
 
-		prefixIndex:               c.prefixIndex,
-		prefixExtract:             c.prefixExtract,
-		headByTail:                c.headByTail,
-		searchIndex:               c.searchIndex,
-		searchExtract:             c.searchExtract,
-		searchPreappliedEvictions: c.searchPreappliedEvictions,
+		prefixIndex:   c.prefixIndex,
+		prefixExtract: c.prefixExtract,
+		headByTail:    c.headByTail,
+		searchIndex:   c.searchIndex,
+		searchExtract: c.searchExtract,
 
 		vertexHLC:                      c.vertexHLC,
 		vertexHLCHighWater:             c.vertexHLCHighWater,
@@ -171,7 +169,6 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.headByTail = state.headByTail
 	c.searchIndex = state.searchIndex
 	c.searchExtract = state.searchExtract
-	c.searchPreappliedEvictions = state.searchPreappliedEvictions
 
 	c.vertexHLC = state.vertexHLC
 	c.vertexHLCHighWater = state.vertexHLCHighWater

@@ -13,6 +13,22 @@ directory using the stored node identity. Keep an independent persistent
 volume for each node. A backup volume can hold recovery points from multiple
 nodes if each producer uses its own `LANTERN_BACKUP_INSTANCE_ID`.
 
+A Vertex row's key identifies the Vertex. Its header carries the absolute
+expiration and causal HLC. The small TTL projection copies this header in
+the same commit so endpoint checks can skip the payload. An explicit Vertex
+retains its protobuf, including unknown fields. Graph writes, full reads and
+startup recovery check that its key and expiration match the row. For an
+implicit endpoint the payload is absent. Public backup and private Snapshot
+construct its wire Vertex from the row key and expiration.
+
+Lantern graph format `LGS3` stores each Edge weight and its expiration in a
+Source row. The Edge header retains the causal reset HLC and local Add ordinal.
+Directories and private recovery points in `LGS2` require their original
+Lantern version. Before switching versions, retain a verified private recovery
+point and that binary. For graph-only transfers, export the public graph with
+the old binary and import it into a fresh directory. Receipt epochs, source identities and causal history
+require a private recovery point and a compatible binary.
+
 The first serving startup of a graph without a complete incoming Edge
 projection builds it from committed Edge keys in bounded batches. Allow disk
 space for one additional key per retained Edge and startup time for the scan
@@ -167,7 +183,10 @@ and [the Lantern workload measurements](https://github.com/anaregdesign/lantern/
 `lantern-cli dump` streams a logical point-in-time graph in protobuf or
 NDJSON form. `lantern-cli restore` replays public Put operations with the
 caller’s current authority. The export contains effective Edge weights and
-the Vertex and Edge expiration times. Contribution identities, insertion
+the Vertex and Edge expiration times. A folded Edge with a permanent source
+has no expiration. Restoring the folded weight preserves the value at the
+export cut. Later changes from individual source expirations require the
+original decomposition in a private recovery point. Contribution identities, insertion
 history, receipt results, causal floors and private replication positions are
 available through private node recovery. A folded non-finite Edge weight
 cannot be submitted as a new public Put.

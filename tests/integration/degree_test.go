@@ -147,7 +147,7 @@ func TestTarpGraphTraversalAndOutgoingDegreeAfterReopen(t *testing.T) {
 		return runtime
 	}
 	t.Run("seed", func(t *testing.T) {
-		srv := newConnectTestServer(t, open(t).NewExecutor(nil), nil)
+		srv := newConnectTestServer(t, open(t).Executor(), nil)
 		rpc := graphv1connect.NewLanternServiceClient(h2cClient(), srv.url)
 		if _, err := rpc.PutVertices(ctx, connect.NewRequest(&pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 			{Key: "doc:seed", Value: &pb.Vertex_String_{String_: "seed"}},
@@ -166,7 +166,7 @@ func TestTarpGraphTraversalAndOutgoingDegreeAfterReopen(t *testing.T) {
 		}
 	})
 	t.Run("reopen", func(t *testing.T) {
-		srv := newConnectTestServer(t, open(t).NewExecutor(nil), nil)
+		srv := newConnectTestServer(t, open(t).Executor(), nil)
 		rpc := graphv1connect.NewLanternServiceClient(h2cClient(), srv.url)
 		walk, err := rpc.Illuminate(ctx, connect.NewRequest(&pb.IlluminateRequest{
 			Seed: "doc:seed", VertexPrefix: "doc:",
@@ -240,10 +240,10 @@ func TestTarpWeightedGraphQueriesMatchRAMAfterReopen(t *testing.T) {
 	}
 	seed(t, ram)
 	t.Run("seed", func(t *testing.T) {
-		seed(t, rpc(t, open(t).NewExecutor(nil)))
+		seed(t, rpc(t, open(t).Executor()))
 	})
 	t.Run("reopen", func(t *testing.T) {
-		durable := rpc(t, open(t).NewExecutor(nil))
+		durable := rpc(t, open(t).Executor())
 		for _, weighting := range []pb.Weighting{pb.Weighting_WEIGHTING_RAW, pb.Weighting_WEIGHTING_TFIDF, pb.Weighting_WEIGHTING_BM25} {
 			for _, tc := range []struct {
 				name string

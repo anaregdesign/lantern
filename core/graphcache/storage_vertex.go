@@ -67,14 +67,9 @@ type storedVertexBefore struct {
 }
 
 func (b storedVertexBefore) writeAllowed(ts hlc.Timestamp, wall time.Time) bool {
-	zero := hlc.Timestamp{}
-	if b.present && b.meta.HLC != zero && ts.Less(b.meta.HLC) {
-		return false
-	}
-	if b.barrier.HLC != zero && ts.Less(b.barrier.HLC) {
-		return false
-	}
-	return b.tombstone.HLC == zero || !cache.IsLiveAt(b.tombstone.Expiration, wall) || !ts.Less(b.tombstone.HLC)
+	tombstone := tombstoneEntry{ts: b.tombstone.HLC, expiration: b.tombstone.Expiration}
+	return resetWrite.admitsRetained(ts, b.barrier.HLC, tombstone, wall) &&
+		(!b.present || b.meta.HLC == (hlc.Timestamp{}) || resetWrite.admits(ts, b.meta.HLC))
 }
 
 func (b storedVertexBefore) lifetime(now time.Time) lifetimeBefore {
@@ -146,10 +141,9 @@ func (c *GraphCache[S, T]) vertexLifetimeReaderLocked(before map[S]storedVertexB
 	}
 }
 
-func (c *GraphCache[S, T]) vertexWriteAdmissionLocked(ts hlc.Timestamp, before map[S]storedVertexBefore) func(S) bool {
+func (c *GraphCache[S, T]) vertexWriteAdmissionLocked(ts hlc.Timestamp, before map[S]storedVertexBefore, now time.Time) func(S) bool {
 	if before == nil {
-		return func(key S) bool { return c.vertexWriteAllowedLocked(key, ts) }
+		return func(key S) bool { return c.vertexWriteAllowedLockedAt(key, ts, now) }
 	}
-	wall := time.Now()
-	return func(key S) bool { return before[key].writeAllowed(ts, wall) }
+	return func(key S) bool { return before[key].writeAllowed(ts, now) }
 }

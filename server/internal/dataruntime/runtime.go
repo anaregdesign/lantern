@@ -22,25 +22,35 @@ import (
 // runtime alone does not enable receipt capability, status, or receipt-bearing
 // mutation RPCs; production activation requires the final certified barrier.
 type ServingRuntime struct {
-	tarp                      *tarpRelay
-	graph                     *graphcache.GraphCache[string, *pb.Vertex]
-	log                       *mutationlog.Log
-	clock                     *hlc.Clock
-	origins                   *originStateTracker
-	receipt                   *receiptServingRuntime
-	owner                     io.Closer
-	namespaceFormat           string
-	replicationSendMaxBytes   int
-	replicationFrameCertified bool
-	closed                    atomic.Bool
-	close                     sync.Once
-	closeErr                  error
-	graphPolicy               atomic.Pointer[GraphPolicyOwner]
+	assembleOnce    sync.Once
+	primary         *Executor
+	replication     *Replication
+	tarp            *tarpRelay
+	graph           *graphcache.GraphCache[string, *pb.Vertex]
+	log             *mutationlog.Log
+	clock           *hlc.Clock
+	origins         *originStateTracker
+	receipt         *receiptServingRuntime
+	owner           io.Closer
+	namespaceFormat string
+	frames          *certifiedReplicationFrames
+	closed          atomic.Bool
+	close           sync.Once
+	closeErr        error
+	graphPolicy     atomic.Pointer[GraphPolicyOwner]
+}
+
+// All three serving surfaces receive the same proof after retained frames and
+// receiver-local relay projections fit the configured send limit.
+type certifiedReplicationFrames struct{ maxBytes int }
+
+type receiptLedger struct {
+	store   *mutationreceipt.Store
+	retired *retiredReceiptCatalogSlot
 }
 
 type receiptServingRuntime struct {
-	store                   *mutationreceipt.Store
-	retired                 *retiredReceiptCatalogSlot
+	*receiptLedger
 	policy                  mutationreceipt.Config
 	epoch                   mutationreceipt.Epoch
 	generation              [16]byte
@@ -50,8 +60,8 @@ type receiptServingRuntime struct {
 	defaultTTL              time.Duration
 	configureGraph          func(*graphcache.GraphCache[string, *pb.Vertex]) error
 	installFault            func(receiptBaselineInstallFaultPoint) error
-	backupCertified         bool
-	publicEnabled           atomic.Bool
+	backupSource            *ReceiptWholeStateSource
+	publicExecutor          atomic.Pointer[Executor]
 	noLongerProvableLookups atomic.Uint64
 }
 
@@ -197,41 +207,48 @@ func (r *ServingRuntime) ReceiptStats() mutationreceipt.Stats {
 	return stats
 }
 
-// NewExecutor installs this runtime's exact private state into the
-// primary executor without enabling any public receipt surface.
-func (r *ServingRuntime) NewExecutor(onAppend func()) *Executor {
-	svc := NewExecutor(r.graph)
-	svc.origins = r.origins
-	svc.runtime = r
-	if r.GraphStore() != nil {
-		r.graph.SetStorageMaintenance(func(tick func() error) error {
-			gate := svc.lockPublicationGate("gc", false)
-			defer gate.Unlock()
-			if svc.publicGraphFaultLocked() {
-				return publicationGapError()
-			}
-			return tick()
-		})
-	}
-	if r.namespaceFormat != "" {
-		svc.WithDataNamespace()
-	}
-	if r.receipt != nil {
-		svc.receiptStore = r.receipt.store
-		svc.receiptRetiredCatalog = r.receipt.retired
-	}
-	return svc.WithReplication(r.log, r.clock, onAppend)
+// Executor returns the primary executor for the recovered cut. All callers
+// share its publication gates, origin tracker and storage maintenance callback.
+func (r *ServingRuntime) Executor() *Executor {
+	r.assembleOnce.Do(func() {
+		svc := NewExecutor(r.graph).WithReplication(r.log, r.clock, nil)
+		svc.origins = r.origins
+		svc.runtime = r
+		if r.GraphStore() != nil {
+			r.graph.SetStorageMaintenance(func(tick func() error) error {
+				gate := svc.lockPublicationGate("gc", false)
+				defer gate.Unlock()
+				if svc.publicGraphFaultLocked() {
+					return publicationGapError()
+				}
+				return tick()
+			})
+		}
+		if r.namespaceFormat != "" {
+			svc.WithDataNamespace()
+		}
+		if r.receipt != nil {
+			svc.ledger = r.receipt.receiptLedger
+		}
+		r.primary = svc
+		r.replication = NewReplication(r.log, r.graph, r.clock).WithOriginStates(svc)
+		r.replication.runtime = r
+	})
+	return r.primary
 }
 
-// NewReplication installs the same runtime graph, Log, clock,
-// origin cut, and private receipt generation into the replication surface.
-func (r *ServingRuntime) NewReplication(primary *Executor) (*Replication, error) {
-	if primary == nil || primary.runtime != r {
-		return nil, errors.New("service: replication service requires the primary service from the same runtime")
-	}
-	svc := NewReplication(r.log, r.graph, r.clock)
-	svc.runtime = r
-	return svc.WithOriginStates(primary), nil
+// Replication returns the peer surface paired with the runtime's primary executor.
+func (r *ServingRuntime) Replication() *Replication {
+	r.Executor()
+	return r.replication
+}
+
+// ownsSurfaces checks the externally supplied execution pair before it can
+// certify a frame limit or access a durable backup.
+func (r *ServingRuntime) ownsSurfaces(primary *Executor, replication *Replication) bool {
+	return r != nil && !r.closed.Load() && primary != nil && primary == r.primary &&
+		replication != nil && replication == r.replication &&
+		primary.namespaceFormat == r.namespaceFormat && replication.namespaceFormat == r.namespaceFormat
 }
 
 // CertifyInstallation verifies that both execution surfaces use this runtime's
@@ -253,47 +270,26 @@ func (r *ServingRuntime) CertifyInstallationWithReplicationSendLimit(
 	replication *Replication,
 	maxSendBytes int,
 ) error {
-	if r == nil || primary == nil || replication == nil {
-		return errors.New("service: runtime installation requires both service surfaces")
+	if !r.ownsSurfaces(primary, replication) {
+		return errors.New("service: runtime installation requires both surfaces from the same live serving runtime")
 	}
 	if maxSendBytes < 0 {
 		return errors.New("service: replication send limit must be zero (unlimited) or positive")
-	}
-	if primary.runtime != r || primary.cache != r.graph || primary.log != r.log ||
-		primary.clock != r.clock || primary.origins != r.origins ||
-		primary.namespaceFormat != r.namespaceFormat || replication.namespaceFormat != r.namespaceFormat {
-		return errors.New("service: primary service is not installed from the serving runtime")
 	}
 	if r.namespaceFormat != "" && !r.graph.RetainsDanglingEdgeHistory() {
 		return errors.New("service: private runtime lacks retained Edge history policy")
 	}
 	if r.receipt == nil {
-		if primary.receiptStore != nil || primary.receiptRetiredCatalog != nil ||
-			primary.receiptEdgeAddCoordinator != nil ||
-			primary.receiptEdgeDeleteCoordinator != nil ||
-			primary.receiptEdgeContributionDeleteCoordinator != nil ||
-			primary.receiptVertexPutCoordinator != nil ||
-			primary.receiptVertexDeleteCoordinator != nil {
+		if primary.ledger != nil || primary.receipts != nil {
 			return errors.New("service: graph-only runtime installed receipt state")
 		}
 		if replication.receiptSnapshotRequired || replication.receiptSnapshotSource != nil {
 			return errors.New("service: graph-only runtime installed receipt Snapshot state")
 		}
-	} else if primary.receiptStore != r.receipt.store ||
-		primary.receiptRetiredCatalog != r.receipt.retired {
+	} else if primary.ledger != r.receipt.receiptLedger {
 		return errors.New("service: durable runtime receipt state is not installed")
 	}
-	if replication.runtime != r || replication.backend != r.graph ||
-		replication.log != r.log || replication.clock != r.clock ||
-		replication.origins != primary {
-		return errors.New("service: replication service is not installed from the serving runtime")
-	}
-	if r.replicationFrameCertified &&
-		(r.replicationSendMaxBytes != maxSendBytes ||
-			!primary.replicationFrameCertified ||
-			primary.replicationSendMaxBytes != maxSendBytes ||
-			!replication.replicationFrameCertified ||
-			replication.replicationSendMaxBytes != maxSendBytes) {
+	if r.frames != nil && (r.frames.maxBytes != maxSendBytes || primary.frames != r.frames || replication.frames != r.frames) {
 		return errors.New("service: replication send limit differs from the certified serving runtime")
 	}
 	if err := r.log.VisitRetained(func(entry mutationlog.Entry) error {
@@ -316,57 +312,28 @@ func (r *ServingRuntime) CertifyInstallationWithReplicationSendLimit(
 		return err
 	}
 	if r.receipt != nil {
-		source, err := NewReceiptWholeStateSource(primary, r.receipt.store)
-		if err != nil {
-			return fmt.Errorf("service: bind durable receipt follower and Snapshot source: %w", err)
-		}
-		coordinator := primary.receiptEdgeDeleteCoordinator
-		if coordinator == nil || coordinator.service != primary || coordinator.cache != r.graph ||
-			coordinator.store != r.receipt.store || coordinator.retired != r.receipt.retired {
-			return errors.New("service: durable receipt follower coordinator is not installed from the serving runtime")
-		}
-		contributionDelete := primary.receiptEdgeContributionDeleteCoordinator
-		if contributionDelete == nil || contributionDelete.service != primary ||
-			contributionDelete.cache != r.graph || contributionDelete.store != r.receipt.store {
-			return errors.New("service: durable receipt contribution Delete coordinator is not installed from the serving runtime")
-		}
-		edgeAdd := primary.receiptEdgeAddCoordinator
-		if edgeAdd == nil || edgeAdd.service != primary || edgeAdd.cache != r.graph ||
-			edgeAdd.store != r.receipt.store {
-			return errors.New("service: durable receipt Edge Add coordinator is not installed from the serving runtime")
-		}
-		vertexPut := primary.receiptVertexPutCoordinator
-		if vertexPut == nil || vertexPut.service != primary || vertexPut.cache != r.graph ||
-			vertexPut.store != r.receipt.store {
-			return errors.New("service: durable receipt Vertex Put coordinator is not installed from the serving runtime")
-		}
-		vertexDelete := primary.receiptVertexDeleteCoordinator
-		if vertexDelete == nil || vertexDelete.service != primary || vertexDelete.cache != r.graph ||
-			vertexDelete.store != r.receipt.store {
-			return errors.New("service: durable receipt Vertex Delete coordinator is not installed from the serving runtime")
+		if _, err := primary.bindReceiptStore(r.receipt.store); err != nil {
+			return fmt.Errorf("service: bind durable receipt coordinator: %w", err)
 		}
 		if replication.receiptSnapshotSource == nil {
+			source, err := primary.ReceiptWholeStateSource()
+			if err != nil {
+				return err
+			}
 			if err := replication.ConfigureReceiptSnapshot(source, r.receipt.policy); err != nil {
 				return fmt.Errorf("service: configure durable receipt Snapshot: %w", err)
 			}
 		} else if !replication.receiptSnapshotRequired ||
 			!replication.receiptSnapshotSource.belongsTo(replication) ||
-			replication.receiptSnapshotSource.owner != primary ||
-			replication.receiptSnapshotSource.store != r.receipt.store ||
-			replication.receiptSnapshotSource.retired != r.receipt.retired ||
 			replication.receiptSnapshotPolicy != r.receipt.policy {
 			return errors.New("service: durable receipt Snapshot configuration differs from the serving runtime")
 		}
-		if !replication.receiptSnapshotRequired || replication.receiptSnapshotSource == nil {
-			return errors.New("service: durable receipt Snapshot is not installed from the serving runtime")
-		}
 	}
-	r.replicationSendMaxBytes = maxSendBytes
-	r.replicationFrameCertified = true
-	primary.replicationSendMaxBytes = maxSendBytes
-	primary.replicationFrameCertified = true
-	replication.replicationSendMaxBytes = maxSendBytes
-	replication.replicationFrameCertified = true
+	if r.frames == nil {
+		r.frames = &certifiedReplicationFrames{maxBytes: maxSendBytes}
+		primary.frames = r.frames
+		replication.frames = r.frames
+	}
 	return nil
 }
 
@@ -376,26 +343,13 @@ func (r *ServingRuntime) ReceiptWholeStateBackupSource(
 	primary *Executor,
 	replication *Replication,
 ) (*ReceiptWholeStateSource, mutationreceipt.Config, error) {
-	if r == nil || r.receipt == nil || primary == nil || replication == nil ||
-		primary.runtime != r || replication.runtime != r ||
-		primary.cache != r.graph || primary.log != r.log ||
-		primary.clock != r.clock || primary.origins != r.origins ||
-		primary.receiptStore != r.receipt.store ||
-		primary.receiptRetiredCatalog != r.receipt.retired ||
-		replication.backend != r.graph || replication.log != r.log ||
-		replication.clock != r.clock || replication.origins != primary ||
+	if !r.ownsSurfaces(primary, replication) || r.receipt == nil ||
+		primary.ledger != r.receipt.receiptLedger ||
 		!replication.receiptSnapshotRequired ||
 		replication.receiptSnapshotSource == nil ||
 		!replication.receiptSnapshotSource.belongsTo(replication) ||
-		replication.receiptSnapshotSource.owner != primary ||
-		replication.receiptSnapshotSource.store != r.receipt.store ||
-		replication.receiptSnapshotSource.retired != r.receipt.retired ||
 		replication.receiptSnapshotPolicy != r.receipt.policy ||
-		!r.replicationFrameCertified ||
-		!primary.replicationFrameCertified ||
-		!replication.replicationFrameCertified ||
-		primary.replicationSendMaxBytes != r.replicationSendMaxBytes ||
-		replication.replicationSendMaxBytes != r.replicationSendMaxBytes {
+		r.frames == nil || primary.frames != r.frames || replication.frames != r.frames {
 		return nil, mutationreceipt.Config{}, errors.New(
 			"service: receipt backup source requires the exact certified serving runtime",
 		)
@@ -416,7 +370,7 @@ func (r *ServingRuntime) CertifyReceiptBackup(
 	if _, _, err := r.ReceiptWholeStateBackupSource(primary, replication); err != nil {
 		return err
 	}
-	r.receipt.backupCertified = true
+	r.receipt.backupSource = replication.receiptSnapshotSource
 	return nil
 }
 
@@ -428,20 +382,13 @@ func (r *ServingRuntime) ActivatePublicReceipts(
 	replication *Replication,
 ) error {
 	if r == nil || r.closed.Load() || r.receipt == nil ||
-		!r.receipt.backupCertified {
+		replication == nil || r.receipt.backupSource == nil || r.receipt.backupSource != replication.receiptSnapshotSource {
 		return errors.New("service: public receipts require a live recovery- and backup-certified durable runtime")
-	}
-	if !r.replicationFrameCertified ||
-		!primary.replicationFrameCertified ||
-		!replication.replicationFrameCertified ||
-		primary.replicationSendMaxBytes != r.replicationSendMaxBytes ||
-		replication.replicationSendMaxBytes != r.replicationSendMaxBytes {
-		return errors.New("service: public receipts require certified replication frame admission")
 	}
 	if _, _, err := r.ReceiptWholeStateBackupSource(primary, replication); err != nil {
 		return err
 	}
-	r.receipt.publicEnabled.Store(true)
+	r.receipt.publicExecutor.Store(primary)
 	return nil
 }
 

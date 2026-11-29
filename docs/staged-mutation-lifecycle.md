@@ -33,13 +33,34 @@ three release before dispatcher backpressure; the outer service gates remain
 held. The callback performs no new graph mutation. SystemMetadata instead
 uses `CommitWithPublication`: WAL, image installation, then ring.
 
-Cancellation is checked at the existing typed-adapter boundaries. After the
-WAL call starts, cancellation/timeouts do not certify abort. A definite WAL
-abort rolls back open transactions. Other errors and panics retain existing
-log/service fail-stop classification and recovery requirements. The refactor
-does not reinterpret error identities or change family-specific Connect codes.
-Replicated adapters retain `pending.receiptWAL`, original result bytes and
-receiver-local projections; they restore HLC floors only at existing points.
+For receipt-bearing Put, Add, Delete and mixed graph mutations, the publication
+coordinator owns the service gates, duplicate authorization, origin and receipt
+staging, final cancellation check, WAL attempt and release. Peer apply enters
+with the replication gate held and retains receiver-local WAL evidence before
+the attempt. Operation-specific graph plans and receipt encoders supply the
+accepted effects and original results.
+
+| WAL disposition | Service response | Recovery action |
+| --- | --- | --- |
+| Published | Return the original result, including after caller cancellation during WAL | Continue serving |
+| Definitely unapplied | Capacity rejection returns `ResourceExhausted`, Search admission uses its typed status, and other WAL failures return `Unavailable` | Roll back open stages |
+| Indeterminate or interrupted after a successful WAL write | `Unavailable` on returned errors, even with a nested capacity sentinel | Fence the service and recover before serving |
+
+Each prepared Edge Add returns one effective weight and acceptance decision
+per input. Receipt bytes retain the origin's exact float32 result. A receiver
+derives its own accepted indexes when it publishes. The five single-operation
+receipt families store original intent, original results and the accepted graph
+effects in their envelopes. Graph-only and receipt-bearing wire messages are
+generated from those fields. Edge Add WAL recovery checks its separately
+encoded accepted-index table against the message.
+
+Prepared Vertex batches publish one final Search document per key under
+`searchCommitMu`. Applying or undoing a prepared physical removal updates
+dictionary and prefix membership directly. Ordinary cache evictions (including
+TTL collection and clear) still report removed keys to the graph for cleanup.
+On disk, the byte-level Vertex writer observes the final rows from every graph
+writer against the pinned preimage, including maintenance and implicit
+endpoint creation, for the Search accepted-key journal.
 
 Standalone Create is staged even without receipts when Log/Clock exist.
 Legacy graph-only Put/Add/Delete stay graph-first, retaining `pending.applied`
@@ -47,7 +68,7 @@ and exact retry evidence after failed append. They are not converted to
 receipt atomicity. Whole-state capture retains graph, receipts, retired
 catalog, origins, Log position, HLC and the exact durable-tip witness.
 
-## Measurement plan and qualification
+## Measurements from #1667
 
 Predeclared diagnostic comparison: same Go toolchain, host, benchmark selector,
 `-benchtime=100x -count=3 -benchmem`; compare medians, no selected samples.
@@ -81,7 +102,7 @@ remain pending independently of unit, held-WAL, replay, crash/reopen and
 Snapshot+tail tests. Coordinate final evidence with #1610; historical source
 or unit success does not close these exits.
 
-## Characterization and implementation proof
+## Characterization from #1667
 
 The added paired GraphCache transaction tests passed on unchanged production
 source before extraction and on the refactor. They cover local and replicated

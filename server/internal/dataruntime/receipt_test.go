@@ -34,11 +34,8 @@ func newActivatedReceiptServiceWithLimits(
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	replication, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	replication := runtime.Replication()
 	if err := runtime.CertifyInstallation(primary, replication); err != nil {
 		t.Fatal(err)
 	}

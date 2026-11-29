@@ -44,8 +44,7 @@ func (s *Executor) installReceiptBaseline(
 		s.runtime.receipt.operationAdmission == nil ||
 		s.cache != s.runtime.graph || s.log != s.runtime.log ||
 		s.clock != s.runtime.clock || s.origins != s.runtime.origins ||
-		s.receiptStore != s.runtime.receipt.store ||
-		s.receiptRetiredCatalog != s.runtime.receipt.retired {
+		s.ledger != s.runtime.receipt.receiptLedger {
 		return errors.New("service: durable baseline install requires the exact certified runtime")
 	}
 	receiptRuntime := s.runtime.receipt
@@ -177,11 +176,11 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 		s.receiptOriginCutMu.Lock()
 		defer s.receiptOriginCutMu.Unlock()
 		var err error
-		observed.active, err = s.receiptStore.Snapshot()
+		observed.active, err = s.ledger.store.Snapshot()
 		if err != nil {
 			return fmt.Errorf("service: snapshot current receipt Store: %w", err)
 		}
-		observed.retired, observed.revision, err = s.receiptRetiredCatalog.snapshot(
+		observed.retired, observed.revision, err = s.ledger.retired.snapshot(
 			receiptRuntime.policy,
 			observed.active.ClockHighWaterMillis,
 		)
@@ -299,11 +298,11 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		}
 		s.receiptOriginCutMu.Lock()
 		defer s.receiptOriginCutMu.Unlock()
-		currentActive, err := s.receiptStore.Snapshot()
+		currentActive, err := s.ledger.store.Snapshot()
 		if err != nil {
 			return fmt.Errorf("service: snapshot final receipt Store: %w", err)
 		}
-		currentRetired, revision, err := s.receiptRetiredCatalog.snapshot(
+		currentRetired, revision, err := s.ledger.retired.snapshot(
 			receiptRuntime.policy,
 			currentActive.ClockHighWaterMillis,
 		)
@@ -331,12 +330,12 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		if err != nil {
 			return fmt.Errorf("service: snapshot final baseline receipt Store: %w", err)
 		}
-		storeStage, err := s.receiptStore.BeginSnapshotInstall(candidateReceipts)
+		storeStage, err := s.ledger.store.BeginSnapshotInstall(candidateReceipts)
 		if err != nil {
 			return fmt.Errorf("service: stage receipt Store baseline: %w", err)
 		}
 		defer storeStage.Abort()
-		retiredStage, err := s.receiptRetiredCatalog.beginReplace(
+		retiredStage, err := s.ledger.retired.beginReplace(
 			receiptRuntime.policy,
 			observed.revision,
 			candidateReceipts.ClockHighWaterMillis,

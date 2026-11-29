@@ -7,7 +7,6 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -91,32 +90,21 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 			return nil, invalidReceiptRequest(err)
 		}
 	}
-	observation.mark(ctx, "replication_lock_wait")
-	s.replicationCutMu.Lock()
-	defer s.replicationCutMu.Unlock()
-	observation.mark(ctx, "origin_lock_wait")
-	s.receiptOriginCutMu.Lock()
-	defer s.receiptOriginCutMu.Unlock()
-	observation.mark(ctx, "receipt_begin")
-	publication := stagedPublication{service: s}
-	defer publication.failClosedOnPanic()
-	if s.publicationFaultCount != 0 || s.receiptCommitFaulted {
-		return nil, publicationGapError()
+	pub := stagedPublication{service: s, observe: observation.mark}
+	defer pub.leave()
+	if err := pub.enterLocal(ctx); err != nil {
+		return nil, err
 	}
 	storeTx, err := runtime.store.Begin(time.Now())
 	if err != nil {
 		return nil, receiptStoreError(err)
 	}
 	defer storeTx.Abort()
-	classification, prior, err := storeTx.Classify(intents)
+	prior, err := pub.originalReceipts(ctx, storeTx, intents)
 	if err != nil {
-		return nil, receiptStoreError(err)
+		return nil, err
 	}
-	if classification == mutationreceipt.Duplicate {
-		observation.mark(ctx, "duplicate_rows")
-		if err := s.authorizeReceiptRows(ctx, prior); err != nil {
-			return nil, err
-		}
+	if prior != nil {
 		return graphMutationResponse(prior)
 	}
 	results := make([][]byte, len(ids))
@@ -158,7 +146,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 		return nil, ctxToConnect(err)
 	}
 	defer releaseSearch()
-	graphTx, err := s.receiptVertexPutCoordinator.cache.BeginGraphMutation(ctx, vertices, edges, ts, uint64(4*worst))
+	graphTx, err := s.receipts.cache.BeginGraphMutation(ctx, vertices, edges, ts, uint64(4*worst))
 	if err != nil {
 		return nil, graphMutationError(err)
 	}
@@ -172,7 +160,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 	for i, outcome := range outcomes {
 		results[i] = []byte{byte(outcome)}
 	}
-	copy(results[vertexCount:], receiptEdgeAddResults(result.Edges.Effective))
+	copy(results[vertexCount:], receiptEdgeAddResults(result.Edges))
 	if err := storeTx.ReplaceReservedResults(results); err != nil {
 		return nil, receiptStoreError(err)
 	}
@@ -196,8 +184,8 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 		}
 		call.Items[i] = &pb.ReplicatedGraphMutationItem{Original: original[i], Receipt: status.GetReceipt(), LifecycleReduced: receipt.LifecycleReduction}
 	}
-	for _, accepted := range result.Edges.Accepted {
-		call.Items[vertexCount+accepted.Index].EdgeAccepted = true
+	for i, outcome := range result.Edges {
+		call.Items[vertexCount+i].EdgeAccepted = outcome.Accepted
 	}
 	ei := identityIndexes(len(edges))
 	for i := range ei {
@@ -219,27 +207,14 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 	if err := s.validateReplicationRelayFrame(envelope); err != nil {
 		return nil, err
 	}
-	observation.mark(ctx, "stage_origin")
-	originTx, ok := s.origins.stageNext(origin, seq, ts)
-	if !ok {
-		return nil, connect.NewError(connect.CodeInternal, errGraphMutation)
+	beforeWAL := func() error {
+		if err := graphTx.CheckBeforeWAL(); err != nil {
+			return graphMutationError(err)
+		}
+		return nil
 	}
-	defer originTx.Abort()
-	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
-	}
-	observation.mark(ctx, "stage_receipt")
-	if err := storeTx.Stage(); err != nil {
-		return nil, receiptStoreError(err)
-	}
-	observation.mark(ctx, "check_before_wal")
-	if err := graphTx.CheckBeforeWAL(); err != nil {
-		return nil, graphMutationError(err)
-	}
-	// Entering this boundary is not proof of either commit or nonexecution.
-	observation.mark(ctx, "publication_enter")
-	if err := publication.commit(envelope, ts, storeTx, graphTx.Commit, originTx, graphTx); err != nil {
-		return nil, graphMutationPublicationError(err)
+	if err := pub.publishReceipt(ctx, seq, ts, envelope, storeTx, graphTx, beforeWAL, nil); err != nil {
+		return nil, err
 	}
 	observation.mark(ctx, "publication_complete")
 	return graphMutationResponse(receipts)
@@ -301,15 +276,6 @@ func graphMutationResponse(receipts []mutationreceipt.Receipt) (*pb.MutateGraphR
 	return response, nil
 }
 
-func graphMutationPublicationError(err error) error {
-	if rejection := diskSearchWriteRejection(err); rejection != nil {
-		return rejection
-	}
-	if errors.Is(err, mutationlog.ErrSeqExhausted) && !stagedPublicationRequiresRecovery(err) {
-		return connect.NewError(connect.CodeResourceExhausted, err)
-	}
-	return connect.NewError(connect.CodeUnavailable, err)
-}
 func graphMutationError(err error) error {
 	if errors.Is(err, graphcache.ErrGraphMutationBudget) || errors.Is(err, search.ErrPreparationScratch) {
 		return connect.NewError(connect.CodeResourceExhausted, err)

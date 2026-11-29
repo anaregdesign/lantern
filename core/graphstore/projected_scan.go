@@ -75,9 +75,9 @@ func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, snap *tarp.Snapshot, g
 				return
 			}
 			if !keysOnly {
-				v.Value, err = r.values.Decode(row.Value[metadataSize:])
+				v.Value, err = r.decodeVertexValue(k, v.Expiration, row.Value[metadataSize:])
 				if err != nil {
-					yield(zero, fmt.Errorf("%w: decode vertex: %w", ErrInvalidRow, err))
+					yield(zero, err)
 					return
 				}
 			}
@@ -94,7 +94,7 @@ func (r *Rows[K, V]) decodeVertexKey(raw []byte) (K, error) {
 	if err != nil {
 		return zero, fmt.Errorf("%w: decode vertex key: %w", ErrInvalidRow, err)
 	}
-	k, err := r.keys.Decode([]byte(tuple.Key))
+	k, err := r.decodeKey(tuple.Key)
 	if err != nil {
 		return zero, fmt.Errorf("%w: decode vertex identity: %w", ErrInvalidRow, err)
 	}
@@ -166,7 +166,7 @@ func (r *Rows[K, V]) EdgeTailsRange(ctx context.Context, snap *tarp.Snapshot, ge
 				yield(zero, fmt.Errorf("%w: decode edge tuple: %w", ErrInvalidRow, err))
 				return
 			}
-			tail, err := r.keys.Decode([]byte(tuple.Tail))
+			tail, err := r.decodeKey(tuple.Tail)
 			if err != nil {
 				yield(zero, fmt.Errorf("%w: decode tail identity: %w", ErrInvalidRow, err))
 				return
@@ -174,7 +174,7 @@ func (r *Rows[K, V]) EdgeTailsRange(ctx context.Context, snap *tarp.Snapshot, ge
 			if !yield(tail, nil) {
 				return
 			}
-			tailPrefix, err := tarp.EncodeOrderedTuplePrefix(tuple.Header, tuple.Tail)
+			tailPrefix, err := vertexTupleCodec.Encode(vertexTuple{tuple.Header, tuple.Tail})
 			if err != nil {
 				yield(zero, err)
 				return
@@ -213,7 +213,7 @@ func (r *Rows[K, V]) EdgeHeadsRange(ctx context.Context, snap *tarp.Snapshot, ge
 				yield(zero, fmt.Errorf("%w: decode edge tuple: %w", ErrInvalidRow, err))
 				return
 			}
-			head, err := r.keys.Decode([]byte(tuple.Head))
+			head, err := r.decodeKey(tuple.Head)
 			if err != nil {
 				yield(zero, fmt.Errorf("%w: decode head identity: %w", ErrInvalidRow, err))
 				return

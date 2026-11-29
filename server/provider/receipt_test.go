@@ -27,11 +27,8 @@ func validReceiptProviderConfig(mode ReceiptMode) ReceiptConfig {
 
 func TestOIDCPublicReceiptsCertificationRequiresExactManagedBackupper(t *testing.T) {
 	data := securityDataFixture(t)
-	primary := data.NewExecutor(nil)
-	peer, err := data.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := data.Executor()
+	peer := data.Replication()
 	certified, err := NewRuntimeCertified(data, primary, peer, NetConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +55,7 @@ func TestOIDCPublicReceiptsCertificationRequiresExactManagedBackupper(t *testing
 	for name, owner := range map[string]*backup.Backupper{
 		"absent":                            nil,
 		"same executor, different producer": backup.NewGraphStore(primary, data.GraphStore(), backup.Config{Interval: time.Hour}, nil, nil),
-		"foreign executor":                  backup.NewGraphStore(data.NewExecutor(nil), data.GraphStore(), backup.Config{Interval: time.Hour}, nil, nil),
+		"foreign executor":                  backup.NewGraphStore(dataruntime.NewExecutor(data.GraphCache()), data.GraphStore(), backup.Config{Interval: time.Hour}, nil, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := NewOIDCPublicReceiptsCertified(config, runtime, data, primary, owner, certified, public); err == nil {
@@ -359,11 +356,8 @@ func TestRuntimeCertificationRejectsIncompleteServices(t *testing.T) {
 	}
 	first, cleanupFirst := newGraphOnly(t)
 	defer cleanupFirst()
-	firstPrimary := first.NewExecutor(nil)
-	firstReplication, err := first.NewReplication(firstPrimary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	firstPrimary := first.Executor()
+	firstReplication := first.Replication()
 	certified, err = NewRuntimeCertified(first, firstPrimary, firstReplication, NetConfig{})
 	if err != nil || !certified.valid {
 		t.Fatalf("valid runtime certification = %+v, %v", certified, err)
@@ -371,11 +365,8 @@ func TestRuntimeCertificationRejectsIncompleteServices(t *testing.T) {
 
 	second, cleanupSecond := newGraphOnly(t)
 	defer cleanupSecond()
-	secondPrimary := second.NewExecutor(nil)
-	secondReplication, err := second.NewReplication(secondPrimary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	secondPrimary := second.Executor()
+	secondReplication := second.Replication()
 	for _, foreign := range []struct {
 		primary     *dataruntime.Executor
 		replication *dataruntime.Replication

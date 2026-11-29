@@ -146,11 +146,8 @@ func TestPeerPlaneRunReturnsDrainTimeout(t *testing.T) {
 
 func TestPeerPlaneDisabledStillRequiresCertifiedServiceAndJoins(t *testing.T) {
 	data := securityDataFixture(t)
-	svc := data.NewExecutor(nil)
-	rep, err := data.NewReplication(svc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	svc := data.Executor()
+	rep := data.Replication()
 	if _, _, err := NewPeerPlaneServer(PeerPlaneConfig{}, nil, rep, NetConfig{}, nil, runtimeCertified{}, nil); err == nil {
 		t.Fatal("private surface ignored runtime identity")
 	}
@@ -179,11 +176,8 @@ func TestPeerPlaneDisabledStillRequiresCertifiedServiceAndJoins(t *testing.T) {
 
 func TestPeerListenerAdoptionRequiresExactRuntime(t *testing.T) {
 	data := securityDataFixture(t)
-	svc := data.NewExecutor(nil)
-	rep, err := data.NewReplication(svc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	svc := data.Executor()
+	rep := data.Replication()
 	cert, err := NewRuntimeCertified(data, svc, rep, NetConfig{})
 	if err != nil {
 		t.Fatal(err)

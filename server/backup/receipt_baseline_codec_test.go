@@ -481,11 +481,8 @@ func TestReceiptBaselineCodecDurableRuntimeInstallRestartAndSuffixReplay(t *test
 		t.Fatal(err)
 	}
 	graphIdentity := runtime.GraphCache()
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	replication, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	replication := runtime.Replication()
 	if err := runtime.CertifyInstallation(primary, replication); err != nil {
 		t.Fatal(err)
 	}
@@ -523,11 +520,8 @@ func TestReceiptBaselineCodecDurableRuntimeInstallRestartAndSuffixReplay(t *test
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = restarted.Close() })
-	restartedPrimary := restarted.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	restartedReplication, err := restarted.NewReplication(restartedPrimary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	restartedPrimary := restarted.Executor().WithTombstoneTTL(time.Hour)
+	restartedReplication := restarted.Replication()
 	if err := restarted.CertifyInstallation(restartedPrimary, restartedReplication); err != nil {
 		t.Fatal(err)
 	}
@@ -621,7 +615,7 @@ func TestReceiptBaselineCodecRestartReapsNaturallyExpiredTombstone(t *testing.T)
 				t.Errorf("close owned runtime.Close: %v", err)
 			}
 		}(runtime.Close)
-		primary := runtime.NewExecutor(nil)
+		primary := runtime.Executor()
 		if err := primary.InstallReceiptBaseline(context.Background(), producerCapture(archive)); err != nil {
 			t.Fatal(err)
 		}

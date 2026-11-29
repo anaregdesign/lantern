@@ -32,7 +32,7 @@ func TestDeleteEdgeContributionsPreservesOtherRowsAndFencesDelayedAdd(t *testing
 		t.Fatalf("Delete outcomes = %v, accepted=%v, err=%v", existed, accepted, err)
 	}
 	if weight, ok := cache.GetWeight("tail", "head"); !ok || weight != 10 {
-		t.Fatalf("Delete removed Put base: weight=%v, present=%v", weight, ok)
+		t.Fatalf("Delete removed reset source: weight=%v, present=%v", weight, ok)
 	}
 	if cache.AddEdgeWithExpirationContribHLC("tail", "head", 4, expiration, addA, ts(2)) ||
 		cache.AddEdgeWithExpirationContribHLC("tail", "head", 4, expiration, addA, ts(5)) ||

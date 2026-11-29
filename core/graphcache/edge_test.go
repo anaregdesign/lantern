@@ -42,7 +42,7 @@ func TestWeight_DerivedAggregateExpiresWithoutLosingLaterAdd(t *testing.T) {
 	baseExpiration := time.Now().Add(time.Hour)
 	addExpiration := baseExpiration.Add(time.Hour)
 	weight := newWeight()
-	if !weight.putWithExpirationHLCMode(float32(math.Inf(1)), baseExpiration, hlc.Timestamp{}, true) {
+	if !weight.putWithExpirationHLCMode(float32(math.Inf(1)), baseExpiration, hlc.Timestamp{}, true, time.Now()) {
 		t.Fatal("derived base was rejected")
 	}
 	addHLC := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: hlc.NodeID{0x23}}
@@ -259,7 +259,7 @@ func Test_edgeCache_get(t *testing.T) {
 	for i := range tests {
 		tt := &tests[i]
 		t.Run(tt.name, func(t *testing.T) {
-			got, got1 := tt.c.get(tt.args.tail, tt.args.head)
+			got, _, got1 := tt.c.getDetailAt(tt.args.tail, tt.args.head, time.Now())
 			if got != tt.want {
 				t.Errorf("get() = %v, want %v", got, tt.want)
 			}
@@ -444,6 +444,22 @@ func Test_weight_addWithTTL(t *testing.T) {
 
 func Test_weight_snapshot(t *testing.T) {
 	now := time.Now()
+	t.Run("permanent and finite", func(t *testing.T) {
+		w := newWeight()
+		at := time.Unix(100, 0).UTC()
+		exp := at.Add(time.Minute)
+		w.addWithExpirationContribAt(1, time.Time{}, ContribID{}, at)
+		w.addWithExpirationContribAt(2, exp, ContribID{}, at)
+		for _, test := range []struct {
+			at   time.Time
+			want float32
+		}{{at, 3}, {exp, 1}} {
+			sum, deadline, found := w.snapshotAt(test.at)
+			if !found || sum != test.want || !deadline.IsZero() {
+				t.Fatalf("at %v, got weight=%g, deadline=%v, found=%t", test.at, sum, deadline, found)
+			}
+		}
+	})
 	t.Run("empty", func(t *testing.T) {
 		w := newWeight()
 		sum, latest, nonZero := w.snapshot()
@@ -451,7 +467,7 @@ func Test_weight_snapshot(t *testing.T) {
 			t.Fatalf("snapshot empty = (%v, %v, %v), want (0, zero, false)", sum, latest, nonZero)
 		}
 	})
-	t.Run("agrees with value/latestExpiration/isZero on live contributions", func(t *testing.T) {
+	t.Run("sum, expiration and visibility of finite contributions", func(t *testing.T) {
 		w := newWeight()
 		w.addWithExpiration(1.5, now.Add(time.Minute))
 		w.addWithExpiration(2.5, now.Add(2*time.Minute))
@@ -460,8 +476,8 @@ func Test_weight_snapshot(t *testing.T) {
 		if got, want := sum, w.value(); got != want {
 			t.Errorf("snapshot.sum = %v, want %v", got, want)
 		}
-		if !latest.Equal(w.latestExpiration()) {
-			t.Errorf("snapshot.latest = %v, want %v", latest, w.latestExpiration())
+		if want := now.Add(2 * time.Minute); !latest.Equal(want) {
+			t.Errorf("snapshot.latest = %v, want %v", latest, want)
 		}
 		if nonZero == w.isZero() {
 			t.Errorf("snapshot.nonZero = %v, isZero = %v (should be opposite)", nonZero, w.isZero())
@@ -483,7 +499,7 @@ func Test_edgeCache_getDetail_noGoroutineForExpired(t *testing.T) {
 
 	before := runtime.NumGoroutine()
 	for i := 0; i < 100; i++ {
-		if _, _, ok := c.getDetail("a", "b"); ok {
+		if _, _, ok := c.getDetailAt("a", "b", time.Now()); ok {
 			t.Fatalf("expected expired edge to report ok=false on iteration %d", i)
 		}
 	}
@@ -530,7 +546,7 @@ func Test_edgeCache_putWithExpiration_inPlaceReplace(t *testing.T) {
 		t.Fatalf("replace churned dict refcounts: tail %d->%d head %d->%d",
 			refTail, d.refcount[tailID], refHead, d.refcount[headID])
 	}
-	if got, _, ok := c.getDetail("a", "b"); !ok || got != 5 {
+	if got, _, ok := c.getDetailAt("a", "b", time.Now()); !ok || got != 5 {
 		t.Fatalf("after replace getDetail = (%v,%v), want (5,true)", got, ok)
 	}
 }
@@ -627,7 +643,7 @@ func Test_edgeCache_addExistingContribByIDAt(t *testing.T) {
 		if effective != 5 {
 			t.Fatalf("effective = %v, want 5", effective)
 		}
-		if w, present := c.get("a", "b"); !present || w != 5 {
+		if w, _, present := c.getDetailAt("a", "b", time.Now()); !present || w != 5 {
 			t.Fatalf("weight after append = %v present=%v, want 5 true", w, present)
 		}
 	})

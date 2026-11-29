@@ -35,8 +35,7 @@ func (s *Executor) putVertexBatchAtCut(items []graphcache.VertexItem[string, *pb
 		return graph.PutVerticesFromCommittedCut(context.Background(), items, ts, ifAbsent)
 	}
 	if ifAbsent {
-		_, outcomes, err := s.cache.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items, ts)
-		return outcomes, err
+		return s.cache.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items, ts)
 	}
 	return s.cache.PutVerticesWithExpirationHLCOutcomesChecked(items, ts)
 }

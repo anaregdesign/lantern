@@ -62,7 +62,7 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	if id == (hlc.NodeID{}) {
 		t.Fatal("missing persisted origin")
 	}
-	primary := rt.NewExecutor(nil).WithTombstoneTTL(time.Hour)
+	primary := rt.Executor().WithTombstoneTTL(time.Hour)
 	if _, err := primary.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "data:sys:literal", Value: &pb.Vertex_String_{String_: "retained"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	if reopened.NodeID() != id {
 		t.Fatal("restart changed node identity")
 	}
-	primary = reopened.NewExecutor(nil)
+	primary = reopened.Executor()
 	got, err := primary.GetVertex(t.Context(), &pb.GetVertexRequest{Key: "data:sys:literal"})
 	if err != nil || got.GetVertex().GetString_() != "retained" || primary.LocalSeq(id) != 1 {
 		t.Fatalf("reopen got %v, seq %d, err %v", got, primary.LocalSeq(id), err)
@@ -107,7 +107,7 @@ func TestGraphStoreProductionSearchReopensWithoutRAMPostings(t *testing.T) {
 		t.Cleanup(closeRT)
 		limits := query.DefaultLimits()
 		limits.Enabled = enabled
-		return rt, rt.NewExecutor(nil).WithSearchLimits(limits), closeRT
+		return rt, rt.Executor().WithSearchLimits(limits), closeRT
 	}
 	put := func(executor *dataruntime.Executor, key, value string) error {
 		t.Helper()

@@ -405,10 +405,10 @@ func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentHLCChecked(items []V
 
 // PutVerticesWithExpirationIfAbsentHLCOutcomesChecked is the replicated local
 // conditional Put path with one exact outcome per input.
-func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items []VertexItem[S, T], ts hlc.Timestamp) (writtenIdx []int, outcomes []PutOutcome, err error) {
-	outcomes = make([]PutOutcome, len(items))
-	writtenIdx, _, err = c.putVerticesIfAbsentChecked(items, ts, true, nil, outcomes, nil)
-	return writtenIdx, outcomes, err
+func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items []VertexItem[S, T], ts hlc.Timestamp) ([]PutOutcome, error) {
+	outcomes := make([]PutOutcome, len(items))
+	_, _, err := c.putVerticesIfAbsentChecked(items, ts, true, nil, outcomes, nil)
+	return outcomes, err
 }
 
 func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], ts hlc.Timestamp, useHLC bool, observeLock func(time.Duration), outcomes []PutOutcome, readBefore vertexPreimageReader[S]) ([]int, []S, error) {
@@ -548,7 +548,7 @@ func (c *GraphCache[S, T]) planVerticesIfAbsentLocked(items []VertexItem[S, T], 
 	}
 	allowed := func(S) bool { return true }
 	if useHLC {
-		allowed = c.vertexWriteAdmissionLocked(ts, before)
+		allowed = c.vertexWriteAdmissionLocked(ts, before, now)
 	}
 	return planVerticesIfAbsent(items, now, outcomes, live, allowed)
 }
@@ -884,7 +884,8 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 			c.mu.Unlock()
 			return 0, err
 		}
-		accepted, rejected := planVerticesHLC(items, c.vertexWriteAdmissionLocked(ts, before))
+		planningTime := time.Now()
+		accepted, rejected := planVerticesHLC(items, c.vertexWriteAdmissionLocked(ts, before, planningTime))
 		if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxVertexEntries > 0 {
 			keys := make([]S, 0, len(accepted))
 			for _, index := range accepted {
@@ -895,7 +896,6 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 				return rejected, err
 			}
 		}
-		planningTime := time.Now()
 		if outcomes != nil {
 			for i := range outcomes {
 				outcomes[i] = PutOutcomeSuperseded
@@ -1079,7 +1079,7 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc
 	if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxEdgeEntries > 0 {
 		keys := make([]EdgeKey[S], 0, len(items))
 		for _, it := range items {
-			if c.edgePutWriteAllowedLocked(it.Tail, it.Head, ts) {
+			if c.edgeWriteAllowedLockedAt(resetWrite, it.Tail, it.Head, ts, now) {
 				keys = append(keys, EdgeKey[S]{Tail: it.Tail, Head: it.Head})
 			}
 		}
@@ -1089,7 +1089,7 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc
 	}
 	for i, it := range items {
 		live := edgeItemLiveAt(it, now)
-		if !c.edgePutWriteAllowedLocked(it.Tail, it.Head, ts) {
+		if !c.edgeWriteAllowedLockedAt(resetWrite, it.Tail, it.Head, ts, now) {
 			rejected++
 			if outcomes != nil {
 				outcomes[i] = PutOutcomeSuperseded
@@ -1097,14 +1097,14 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc
 			continue
 		}
 		if !live {
-			c.applyEdgeCausalBarrierLocked(it.Tail, it.Head, ts)
+			c.applyEdgeCausalBarrierLocked(it.Tail, it.Head, ts, now)
 			c.clearEdgeTombstoneLocked(it.Tail, it.Head)
 			if outcomes != nil {
 				outcomes[i] = PutOutcomeExpired
 			}
 			continue
 		}
-		if c.putEdgeHLCModeLocked(it.Tail, it.Head, it.Weight, it.Expiration, ts, it.DerivedAggregate, it.NoEndpointCreation) {
+		if c.putEdgeHLCModeLocked(it.Tail, it.Head, it.Weight, it.Expiration, ts, it.DerivedAggregate, it.NoEndpointCreation, now) {
 			c.clearEdgeCausalBarrierLocked(it.Tail, it.Head)
 			c.clearEdgeTombstoneLocked(it.Tail, it.Head)
 			if outcomes != nil {
@@ -1178,7 +1178,7 @@ func (c *GraphCache[S, T]) addEdgesWithExpirationContribHLC(items []EdgeItem[S],
 		return nil, nil, 0, err
 	}
 	for i, it := range items {
-		if !c.edgeAddWriteAllowedLocked(it.Tail, it.Head, ts) ||
+		if !c.edgeWriteAllowedLockedAt(addWrite, it.Tail, it.Head, ts, now) ||
 			(!it.ContribID.IsZero() && c.edgeContributionTombstoneLockedAt(
 				EdgeContributionKey[S]{Tail: it.Tail, Head: it.Head, ContribID: it.ContribID}, now)) {
 			// Fenced by a newer tombstone: this item applies nothing, but the

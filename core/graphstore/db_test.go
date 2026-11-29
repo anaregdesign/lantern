@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
@@ -79,6 +80,50 @@ func TestDBOwnershipAndManifest(t *testing.T) {
 				t.Fatalf("Open = %v", err)
 			}
 		})
+	}
+}
+
+func TestDBRejectsEarlierGraphFormatBeforeWriting(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	raw, err := tarp.Open(dir, storageOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := manifest{node: hlc.NodeID{3}, active: 1, allocated: 1}
+	old := m.encode()
+	copy(old[:4], "LGS2")
+	var batch tarp.WriteBatch
+	batch.Put([]byte(manifestKey), old)
+	batch.Put(generationMarker(1), nil)
+	if err := raw.Apply(&batch); err != nil {
+		t.Fatal(err)
+	}
+	cut, err := raw.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalSequence := cut.Sequence()
+	if err := errors.Join(cut.Close(), raw.Close()); err != nil {
+		t.Fatal(err)
+	}
+	for _, open := range []func(context.Context, string, hlc.NodeID) (*DB, error){Open, OpenExisting} {
+		if _, err := open(ctx, dir, m.node); !errors.Is(err, ErrInvalidManifest) {
+			t.Fatalf("opened LGS2 format: %v", err)
+		}
+	}
+	raw, err = tarp.OpenExisting(ctx, dir, storageOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	cut, err = raw.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cut.Close() }()
+	data, err := cut.Get([]byte(manifestKey))
+	if err != nil || !bytes.Equal(old, data) || cut.Sequence() != originalSequence {
+		t.Fatalf("changed rejected database: sequence %d, manifest %x, error %v", cut.Sequence(), data, err)
 	}
 }
 

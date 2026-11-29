@@ -30,10 +30,10 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 	if err := errors.Join(
 		rows.PutVertex(&b, 1, k.Tail, Vertex[string]{}),
 		rows.PutVertex(&b, 1, k.Head, Vertex[string]{}),
-		rows.PutEdge(&b, 1, EdgeKey[string]{"a", "outside"}, Edge{Base: &Source{Weight: 1}}),
-		rows.PutEdge(&b, 1, k, Edge{Base: &Source{Weight: 1 << 50}, LastOrdinal: 2}),
-		rows.PutEdge(&b, 1, next, Edge{Base: &Source{Weight: float32(math.Inf(-1)), DerivedAggregate: true}}),
-		rows.PutEdge(&b, 1, pairCancel, Edge{Base: &Source{Weight: 1}, LastOrdinal: 2}),
+		putResetForTest(rows, &b, 1, EdgeKey[string]{"a", "outside"}, Edge{}, Source{Weight: 1}),
+		putResetForTest(rows, &b, 1, k, Edge{LastOrdinal: 2}, Source{Weight: 1 << 50}),
+		putResetForTest(rows, &b, 1, next, Edge{}, Source{Weight: float32(math.Inf(-1)), DerivedAggregate: true}),
+		putResetForTest(rows, &b, 1, pairCancel, Edge{LastOrdinal: 2}, Source{Weight: 1}),
 		rows.PutSource(&b, 1, pairCancel, SourceID{Ordinal: 2}, Source{Weight: -1}),
 		rows.PutEdge(&b, 1, missing, Edge{LastOrdinal: 1}),
 		rows.PutSource(&b, 1, missing, SourceID{Ordinal: 1}, Source{Weight: 5, Expiration: later}),
@@ -58,7 +58,7 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 		}
 		found = append(found, row)
 	}
-	if len(found) != 3 || found[0].Key != k || found[0].Detail.Weight != 9 || !found[0].Detail.Expiration.Equal(later) ||
+	if len(found) != 3 || found[0].Key != k || found[0].Detail.Weight != 9 || !found[0].Detail.Expiration.IsZero() ||
 		found[1].Key != next || !math.IsInf(float64(found[1].Detail.Weight), -1) ||
 		found[2].Key != missing || found[2].Detail.Weight != 5 {
 		t.Fatalf("folded rows: %+v", found)

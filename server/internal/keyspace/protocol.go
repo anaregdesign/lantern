@@ -23,12 +23,12 @@ func ValidatePhysicalGraphMessage(message protoreflect.Message) error {
 			case "key", "tail", "head", "keys":
 				if field.IsList() {
 					for j := range value.List().Len() {
-						if _, err := LogicalKey(value.List().Get(j).String()); err != nil {
+						if _, err := PhysicalKey(value.List().Get(j).String()).Decode(); err != nil {
 							return err
 						}
 					}
 				} else {
-					if _, err := LogicalKey(value.String()); err != nil {
+					if _, err := PhysicalKey(value.String()).Decode(); err != nil {
 						return err
 					}
 				}

@@ -89,7 +89,7 @@ func (r *Rows[K, V]) decodeFloorKey(kind FloorKind, key []byte) (FloorKey[K], er
 		if err != nil {
 			return out, err
 		}
-		out.Key, err = r.keys.Decode([]byte(tuple.Key))
+		out.Key, err = r.decodeKey(tuple.Key)
 		return out, err
 	case EdgeBarrier, EdgeTombstone:
 		tuple, err := edgeTupleCodec.Decode(key)
@@ -102,8 +102,8 @@ func (r *Rows[K, V]) decodeFloorKey(kind FloorKind, key []byte) (FloorKey[K], er
 		if err != nil {
 			return out, err
 		}
-		id, err := sourceIdentity(tuple)
-		if err != nil || id.Ordinal != 0 {
+		id, err := sourceIdentity(tuple.Kind, tuple.Identity)
+		if err != nil || id.ContribID == ([24]byte{}) {
 			return out, fmt.Errorf("%w: invalid causal source", ErrInvalidRow)
 		}
 		edge = tuple.Edge

@@ -117,8 +117,7 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			plan.after = &weight{
 				lastHLC: bucket.header.HLC, lastOrdinal: bucket.header.LastOrdinal,
 				sum: retained.Weight, minExp: retained.Earliest, lastFlushLen: retained.Count,
-				storedSum: retained.Weight, storedCount: retained.Count, storedExpiry: retained.Earliest,
-				storedLatest: retained.Latest, storedExplicit: retained.Explicit,
+				stored: retained,
 			}
 			storage.bindWeightLoader(physical, plan.after)
 		}
@@ -183,7 +182,7 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 		if err != nil {
 			return err
 		}
-		if !present || !sameContributionDeleteHeader(header, bucket.header) {
+		if !present || header != bucket.header {
 			return fmt.Errorf("%w: contribution Delete header changed before publication", graphstore.ErrInvalidRow)
 		}
 		for id, original := range bucket.removed {
@@ -191,7 +190,7 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 			if err != nil {
 				return err
 			}
-			if !found || !sameStoredSource(original, current) {
+			if !found || !original.Equal(current) {
 				return fmt.Errorf("%w: contribution Delete source changed before publication", graphstore.ErrInvalidRow)
 			}
 			if err := rows.ReplaceSource(batch, generation, key, id, &original, nil); err != nil {
@@ -209,9 +208,4 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 		}
 	}
 	return ctx.Err()
-}
-
-func sameContributionDeleteHeader(a, b graphstore.Edge) bool {
-	return a.HLC == b.HLC && a.LastOrdinal == b.LastOrdinal &&
-		(a.Base == nil && b.Base == nil || a.Base != nil && b.Base != nil && sameStoredSource(*a.Base, *b.Base))
 }

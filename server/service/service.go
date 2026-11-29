@@ -92,10 +92,6 @@ func OpenReceiptDatabase(ctx context.Context, config ReceiptDatabaseConfig, fres
 	return dataruntime.OpenReceiptDatabase(ctx, config, fresh)
 }
 
-func NewReceiptWholeStateSource(executor *LanternService, store *mutationreceipt.Store) (*ReceiptWholeStateSource, error) {
-	return dataruntime.NewReceiptWholeStateSource(executor, store)
-}
-
 func PrepareReceiptSnapshotFrames(capture ReceiptWholeStateCapture, policy mutationreceipt.Config) ([]*pb.SnapshotResponse, error) {
 	return dataruntime.PrepareReceiptSnapshotFrames(capture, policy)
 }

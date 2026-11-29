@@ -51,6 +51,14 @@ in the root module instead of under `server/`.
   missing directory from its configured private backup. Receipt restart requires
   an existing matching database. Recover a lost receipt volume explicitly using
   an independently witnessed final cut. See [private recovery](../docs/backup.md).
+- A recovered `ServingRuntime` owns the graph, origin tracker, log, clock and
+  optional ledger. Its `Executor()` accessor returns the same primary and publication
+  gate to every caller. Installation binds one private receipt coordinator for all
+  operations, its Snapshot source and the shared replication frame limit.
+  Reading `ReceiptWholeStateSource()` returns that existing source. Backup
+  certification binds that source, and public activation binds the certified
+  Executor after authentication setup. A detached capture carries graph and
+  ledger data only.
 - **wire cannot handle generic type arguments**, so the cache provider returns the
   concrete `GraphCache[string, *Vertex]`. Re-check this before trying to introduce
   generics in the provider graph.

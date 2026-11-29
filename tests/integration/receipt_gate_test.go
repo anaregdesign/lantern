@@ -733,11 +733,8 @@ func TestDurableReceiptBackupSchedule_RealConnectWire(t *testing.T) {
 	t.Cleanup(func() {
 		cleanup()
 	})
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(2 * time.Hour)
-	replicationService, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(2 * time.Hour)
+	replicationService := runtime.Replication()
 	certified, err := provider.NewRuntimeCertified(
 		runtime,
 		primary,
@@ -812,7 +809,7 @@ func TestDurableReceiptBackupSchedule_RealConnectWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeRestore()
-	restoredService := restoredRuntime.NewExecutor(nil)
+	restoredService := restoredRuntime.Executor()
 	restoredServer := newConnectTestServer(t, restoredService, nil)
 	got, err := newConnectClientFor(t, restoredServer.url).GetVertex(ctx, "durable/backup-wire")
 	if err != nil || got.GetString_() != "persisted" || restoredService.LocalSeq(runtime.NodeID()) != 1 || restoredRuntime.NodeID() != runtime.NodeID() {
@@ -2040,11 +2037,8 @@ func mountReceiptProtocolWireRuntime(t *testing.T, runtime *service.ServingRunti
 
 func prepareReceiptProtocolWireRuntime(t *testing.T, runtime *service.ServingRuntime, config service.ReceiptDatabaseConfig, netConfig provider.NetConfig, tombstoneTTL time.Duration, mode provider.ReceiptMode) (*service.LanternService, *service.LanternReplicationService) {
 	t.Helper()
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(tombstoneTTL)
-	peer, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(tombstoneTTL)
+	peer := runtime.Replication()
 	peer.WithSearchConfig(primary)
 	certified, err := provider.NewRuntimeCertified(runtime, primary, peer, netConfig)
 	if err != nil {
@@ -3607,11 +3601,8 @@ func TestPublicEdgeDeleteReceipts_RealConnectWire(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = runtime.Close() })
-		primary := runtime.NewExecutor(nil).WithTombstoneTTL(2 * time.Hour)
-		replicationService, err := runtime.NewReplication(primary)
-		if err != nil {
-			t.Fatal(err)
-		}
+		primary := runtime.Executor().WithTombstoneTTL(2 * time.Hour)
+		replicationService := runtime.Replication()
 		server := newConnectTestServer(t, primary, replicationService)
 		raw := graphv1connect.NewLanternServiceClient(h2cClient(), server.url)
 
@@ -5476,11 +5467,8 @@ func mountDurableReceiptWireRuntime(
 	runtime *service.ServingRuntime,
 ) (*connectTestServer, *client.Lantern) {
 	t.Helper()
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(2 * time.Hour)
-	replication, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(2 * time.Hour)
+	replication := runtime.Replication()
 	if err := runtime.CertifyInstallation(primary, replication); err != nil {
 		t.Fatal(err)
 	}
@@ -6654,11 +6642,8 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = runtime.Close() })
-			primary := runtime.NewExecutor(nil).WithTombstoneTTL(2 * time.Hour)
-			replica, err := runtime.NewReplication(primary)
-			if err != nil {
-				t.Fatal(err)
-			}
+			primary := runtime.Executor().WithTombstoneTTL(2 * time.Hour)
+			replica := runtime.Replication()
 			if err := runtime.CertifyInstallation(primary, replica); err != nil {
 				t.Fatal(err)
 			}
@@ -6945,11 +6930,8 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 		t.Fatal("reopen follower FileWAL", err)
 	}
 	t.Cleanup(func() { _ = restarted.Close() })
-	restartedPrimary := restarted.NewExecutor(nil).WithTombstoneTTL(2 * time.Hour)
-	restartedReplica, err := restarted.NewReplication(restartedPrimary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	restartedPrimary := restarted.Executor().WithTombstoneTTL(2 * time.Hour)
+	restartedReplica := restarted.Replication()
 	if err := restarted.CertifyInstallation(restartedPrimary, restartedReplica); err != nil {
 		t.Fatal(err)
 	}
