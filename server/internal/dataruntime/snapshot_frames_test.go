@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
 
 type snapshotFrameSink struct{ frames []*pb.SnapshotResponse }
@@ -1447,5 +1450,73 @@ func TestPrepareReceiptSnapshotFramesRejectsMalformedRetiredCapture(t *testing.T
 				t.Fatalf("malformed retired capture produced %d frames: %v", len(frames), err)
 			}
 		})
+	}
+}
+
+func TestReceiptSnapshotBodyUsesHeaderEndpointMode(t *testing.T) {
+	capture, policy := receiptSnapshotTestCapture(t, false, true)
+	graph := capture.Graph
+	graph[0].GetHeader().NamespaceFormat = keyspace.Version
+	graph[1].GetVertex().GetVertex().Key = "data:live"
+	edge := receiptSnapshotPutEdgeFrame("data:live", "data:live")
+	edge.GetEdge().NoEndpointCreation = true
+	capture.Graph = insertReceiptSnapshotFrames(graph, len(graph)-1, edge)
+	capture.Graph[len(capture.Graph)-1].GetFooter().EdgeCount = 1
+	wire, err := PrepareReceiptSnapshotFrames(capture, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retired := receiptSnapshotTestCatalogConfig(capture)
+	if _, err := DecodeOwnedReceiptSnapshotFrames(t.Context(), wire, policy, retired); err != nil {
+		t.Fatal(err)
+	}
+	for _, frame := range wire {
+		if item := frame.GetEdge(); item != nil {
+			item.NoEndpointCreation = false
+		}
+	}
+	if got, err := DecodeOwnedReceiptSnapshotFrames(t.Context(), wire, policy, retired); err == nil || len(got.Graph) != 0 {
+		t.Fatalf("invalid endpoint mode produced %d frames, err=%v", len(got.Graph), err)
+	}
+	edge.GetEdge().NoEndpointCreation = false
+	if err := ValidateReceiptSnapshotGraphCapture(capture.Graph, capture.Origins); err == nil {
+		t.Fatal("archive accepted an endpoint-creating namespaced Edge")
+	}
+}
+
+func TestReceiptSnapshotBodyStreamCanReuseFrame(t *testing.T) {
+	var frame pb.SnapshotResponse
+	body := func(yield func(*pb.SnapshotResponse) bool) {
+		for _, key := range []string{"data:a", "data:b"} {
+			frame.Entry = &pb.SnapshotResponse_Vertex{Vertex: &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_Nil{Nil: true}}}}
+			if !yield(&frame) {
+				return
+			}
+		}
+	}
+	if err := validateReceiptSnapshotGraphBody(t.Context(), body, &pb.SnapshotFooter{VertexCount: 2}, receiptSnapshotCausalBounds{}, keyspace.Version, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkReceiptSnapshotCanonicalGraphBody(b *testing.B) {
+	const n = 4096
+	frames := make([]*pb.SnapshotResponse, 0, n*2)
+	for i := range n {
+		key := fmt.Sprintf("data:%05d", i)
+		frames = append(frames, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{Vertex: &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_Nil{Nil: true}}}}})
+	}
+	for i := range n {
+		key := frames[i].GetVertex().GetVertex().GetKey()
+		frame := receiptSnapshotPutEdgeFrame(key, key)
+		frame.GetEdge().NoEndpointCreation = true
+		frames = append(frames, frame)
+	}
+	footer := &pb.SnapshotFooter{VertexCount: n, EdgeCount: n}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := validateReceiptSnapshotGraphBody(b.Context(), slices.Values(frames), footer, receiptSnapshotCausalBounds{}, keyspace.Version, true); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
