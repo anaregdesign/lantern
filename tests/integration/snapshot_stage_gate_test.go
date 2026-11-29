@@ -707,14 +707,21 @@ func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
 		graph.indexBegins.Load() != 1 || graph.indexFinishes.Load() != 1 || fixture.primary[1].SnapshotRepairRequired() || fixture.primary[1].SnapshotInstallActive() {
 		t.Fatal("large native Snapshot did not have exactly one verified live install")
 	}
+	// The verified install and both owners have already finished. Bound this
+	// separate readback without borrowing the remaining native transfer time.
+	readbackCtx, readbackCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer readbackCancel()
 	for index := range sourceVertices {
 		key := fmt.Sprintf("data:spool-large-%02d", index)
-		response, err := fixture.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: key})
-		if err != nil || !bytes.Equal(response.GetVertex().GetBytes(), payload) {
-			t.Fatalf("large native Snapshot lost exact value %d: %v", index, err)
+		response, err := fixture.primary[1].GetVertex(readbackCtx, &pb.GetVertexRequest{Key: key})
+		if err != nil {
+			t.Fatalf("large native Snapshot readback failed at value %d: %v", index, err)
+		}
+		if !bytes.Equal(response.GetVertex().GetBytes(), payload) {
+			t.Fatalf("large native Snapshot lost exact value %d", index)
 		}
 	}
-	resident, err := fixture.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: "data:spool-resident"})
+	resident, err := fixture.primary[1].GetVertex(readbackCtx, &pb.GetVertexRequest{Key: "data:spool-resident"})
 	if err != nil || resident.GetVertex().GetString_() != "resident" || fixture.primary[1].LocalSeq(hlc.NodeID{3}) != sourceCommits || fixture.primary[1].LocalSeq(hlc.NodeID{4}) != 1 {
 		t.Fatalf("large native Snapshot lost resident or origin cursors: %v, %v", resident, err)
 	}
