@@ -335,7 +335,7 @@ func (r *tarpSnapshotReader) edge(ctx context.Context, row graphstore.EdgeEntry[
 	k := row.Key
 	if r.namespace == "" {
 		for _, endpoint := range []string{k.Tail, k.Head} {
-			_, live, err := r.rows.VertexAt(snap, gen, endpoint, r.now)
+			_, live, err := r.rows.VertexAt(r.view.Rows(), endpoint, r.now)
 			if err != nil || !live {
 				return nil, err
 			}

@@ -14,19 +14,19 @@ import (
 
 // VertexAt reads through one pinned cut, keeping a live nil value distinct
 // from an absent or expired vertex.
-func (r *Rows[K, V]) VertexAt(snap *tarp.Snapshot, generation uint64, key K, now time.Time) (V, bool, error) {
-	return r.VertexAtWithReadCharge(snap, generation, key, now, nil)
+func (r *Rows[K, V]) VertexAt(view GenerationRows, key K, now time.Time) (V, bool, error) {
+	return r.VertexAtWithReadCharge(view, key, now, nil)
 }
 
 // VertexAtWithReadCharge calls charge with encoded key/value bytes before
 // decoding each stored row. A missing key charges its probe.
-func (r *Rows[K, V]) VertexAtWithReadCharge(snap *tarp.Snapshot, generation uint64, key K, now time.Time, charge func(int) error) (V, bool, error) {
+func (r *Rows[K, V]) VertexAtWithReadCharge(view GenerationRows, key K, now time.Time, charge func(int) error) (V, bool, error) {
 	var zero V
-	physical, err := r.vertexKey(generation, vertexFamily, key)
+	physical, err := r.vertexKey(view.generation, vertexFamily, key)
 	if err != nil {
 		return zero, false, err
 	}
-	v, found, err := readChargedRow(snap, physical, func(data []byte) (Vertex[V], error) { return r.decodeVertex(key, data) }, charge)
+	v, found, err := readChargedRow(view.snapshot, physical, func(data []byte) (Vertex[V], error) { return r.decodeVertex(key, data) }, charge)
 	if err != nil || !found || !cache.IsLiveAt(v.Expiration, now) {
 		return zero, false, err
 	}

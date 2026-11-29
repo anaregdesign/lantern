@@ -95,7 +95,7 @@ func TestVertexRowMetadata(t *testing.T) {
 		}
 	}
 	for _, instant := range []time.Time{epoch.Add(-time.Nanosecond), epoch} {
-		_, live, err := rows.VertexAt(cut.Snapshot, cut.Generation, longKey, instant)
+		_, live, err := rows.VertexAt(cut.Rows(), longKey, instant)
 		if err != nil || live != instant.Before(epoch) {
 			t.Fatalf("at %v live=%t, err=%v", instant, live, err)
 		}
@@ -142,7 +142,7 @@ func TestVertexRowRejectsMismatchedMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = cut.Close() }()
-	if _, _, err := rows.VertexAt(cut.Snapshot, cut.Generation, "key", epoch); !errors.Is(err, graphstore.ErrInvalidRow) {
+	if _, _, err := rows.VertexAt(cut.Rows(), "key", epoch); !errors.Is(err, graphstore.ErrInvalidRow) {
 		t.Fatalf("read bad payload: %v", err)
 	}
 	checked := false
