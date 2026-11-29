@@ -38,10 +38,7 @@ import (
 // set of vertices a matching sequence of GetVertex calls under the
 // snapshot lock would have returned.
 //
-// fn receives both the projected string key (the prefix-index view) and
-// the original S key (the cache view). For S = string they coincide; for
-// other S the projection is intentionally lossy and the original key is
-// the one suitable for downstream GraphCache calls.
+// fn receives the string form of the key, the original typed key and its value.
 func (c *GraphCache[S, T]) ScanByPrefix(ctx context.Context, prefix string, fn func(projected string, key S, value T) bool) bool {
 	_, ok := c.ScanByPrefixPage(ctx, prefix, "", 0, false, fn)
 	return ok
@@ -79,7 +76,7 @@ func (c *GraphCache[S, T]) ScanByPrefixPage(ctx context.Context, prefix, after s
 	enabled := func() bool {
 		c.mu.RLock()
 		defer c.mu.RUnlock()
-		if c.prefixExtract == nil {
+		if c.prefixKeys == nil {
 			return false
 		}
 		// Collect (projected, key, value) under the read lock. We
@@ -91,13 +88,7 @@ func (c *GraphCache[S, T]) ScanByPrefixPage(ctx context.Context, prefix, after s
 			if err := ctx.Err(); err != nil {
 				return false
 			}
-			key, ok := c.resolveProjected(projected)
-			if !ok {
-				// Index says the key exists but the dict does not \u2014
-				// a developer bug (radix and dict drifted). Skip
-				// rather than crash.
-				return true
-			}
+			key := c.prefixKeys.decode(projected)
 			value, ok := c.vertices.GetAt(key, now)
 			if !ok {
 				// TTL expired between radix insert and snapshot but
@@ -150,7 +141,7 @@ func (c *GraphCache[S, T]) CountByPrefix(prefix string) int {
 func (c *GraphCache[S, T]) CountByPrefixContext(ctx context.Context, prefix string) int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.prefixExtract == nil {
+	if c.prefixKeys == nil {
 		return 0
 	}
 	now := time.Now()
@@ -159,7 +150,7 @@ func (c *GraphCache[S, T]) CountByPrefixContext(ctx context.Context, prefix stri
 		if ctx.Err() != nil {
 			return false
 		}
-		if key, ok := c.resolveProjected(projected); ok && c.vertices.HasAt(key, now) {
+		if key := c.prefixKeys.decode(projected); c.vertices.HasAt(key, now) {
 			count++
 		}
 		return true
@@ -204,7 +195,7 @@ func (c *GraphCache[S, T]) DeleteByPrefixKeysWithPreflight(ctx context.Context, 
 func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string, limit uint64, preflight func([]S) error, stored bool) ([]S, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.prefixExtract == nil {
+	if c.prefixKeys == nil {
 		if preflight != nil {
 			return nil, ctx.Err()
 		}
@@ -260,30 +251,10 @@ func (c *GraphCache[S, T]) cachedPrefixDeleteVictimsLocked(ctx context.Context, 
 		if ctx.Err() != nil || limit > 0 && uint64(len(victims)) >= limit {
 			return false
 		}
-		if key, ok := c.resolveProjected(projected); ok && c.vertices.HasAt(key, now) {
+		if key := c.prefixKeys.decode(projected); c.vertices.HasAt(key, now) {
 			victims = append(victims, key)
 		}
 		return true
 	})
 	return victims
-}
-
-// resolveProjected inverts the prefix extractor. For the common
-// identity-projection case (S = string) it returns the projected value
-// cast through any; for the general case the radix entry was inserted
-// from a key we cannot reconstruct from the projection alone, so we
-// scan the dictionary for the matching key. The scan path is a tagged
-// fallback \u2014 the fast path covers Lantern's only production
-// instantiation today.
-func (c *GraphCache[S, T]) resolveProjected(projected string) (S, bool) {
-	// Fast path: S is string. We assert through any so the generic
-	// instantiation compiles for non-string S without a build tag.
-	var zero S
-	if _, isString := any(zero).(string); isString {
-		return any(projected).(S), true
-	}
-	// Slow path: dictionary scan. Only reachable if someone enabled the
-	// prefix index on a non-string S; we keep it for completeness rather
-	// than panic so the generic remains honest, but it is O(N).
-	return c.dict.findByProjection(c.prefixExtract, projected)
 }

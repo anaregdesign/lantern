@@ -11,10 +11,7 @@ import (
 //
 // Design notes:
 //
-//   - Keys are byte strings, not S. The owning GraphCache projects S to
-//     string via a caller-supplied extractor (see EnablePrefixIndex) so
-//     the index works for any S whose natural identity is textual without
-//     coupling the cache type parameter to ~string.
+//   - Keys are the original bytes of the string or named string identity.
 //
 //   - Patricia (path-compressed) rather than a flat trie: typical Lantern
 //     keys are namespaced (e.g. "session:abc123:msg:42") where the

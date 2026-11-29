@@ -77,7 +77,7 @@ func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefi
 	countIn := dir == DegreeIn || dir == DegreeBoth
 
 	c.lockGraphRead()
-	if c.prefixExtract == nil {
+	if c.prefixKeys == nil {
 		c.unlockGraphRead()
 		return nil
 	}
@@ -85,7 +85,7 @@ func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefi
 	now := time.Now()
 	// 1. Enumerate the live vertices under prefix as ranking candidates.
 	c.walkVertexPrefix(ctx, prefix, "", true, false, false, func(projected string) bool {
-		if key, ok := c.resolveProjected(projected); ok && c.vertices.HasAt(key, now) {
+		if key := c.prefixKeys.decode(projected); c.vertices.HasAt(key, now) {
 			if _, seen := accum[key]; !seen {
 				accum[key] = degreeAcc{}
 			}

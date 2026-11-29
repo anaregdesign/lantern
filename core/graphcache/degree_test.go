@@ -33,7 +33,7 @@ func degreeKeys(entries []DegreeEntry[string]) []string {
 func newDegreeGraph(t *testing.T) *GraphCache[string, string] {
 	t.Helper()
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Minute)
 	for _, k := range []string{"n:a", "n:b", "n:c", "n:d", "x:1", "x:2"} {
 		c.PutVertexWithExpiration(k, "v", exp)
@@ -212,7 +212,7 @@ func TestGraphCache_TopVerticesByDegree_LiveVisibility(t *testing.T) {
 // Concurrent ranking and writes must make progress and return bounded results.
 func TestGraphCache_TopVerticesByDegree_ConcurrentWrites(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Hour)
 	for i := 0; i < 64; i++ {
 		c.PutVertexWithExpiration("user:"+strconv.Itoa(i), "v", exp)
@@ -258,7 +258,7 @@ func TestGraphCache_TopVerticesByDegree_ConcurrentWrites(t *testing.T) {
 // weights and stores one accumulator per candidate.
 func BenchmarkTopVerticesByDegree_InNarrowPrefix(b *testing.B) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Hour)
 	// 100k edges NOT touching the ranked prefix + a 50-vertex target namespace.
 	for i := 0; i < 100_000; i++ {

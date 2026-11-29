@@ -26,13 +26,12 @@ type stagedEdgeDelete[S comparable, T any] struct {
 }
 
 type stagedEdgeDeletePlan[S comparable] struct {
-	key           EdgeKey[S]
-	before        *weight
-	after         *weight
-	tailID        vertexID
-	headID        vertexID
-	headProjected string
-	removedIndex  bool
+	key          EdgeKey[S]
+	before       *weight
+	after        *weight
+	tailID       vertexID
+	headID       vertexID
+	removedIndex bool
 }
 
 type stagedValue[V any] struct {
@@ -218,14 +217,13 @@ func (u *stagedIndexedDeadlineUndo[K]) restore(h *indexedCausalDeadlineHeap[K]) 
 }
 
 // prepareStagedEdgeDeleteLocked computes exact original outcomes and captures
-// only touched entries. The caller must calculate head projections before
-// taking publicationGate: a user extractor may call a point reader. Both
+// only touched entries. Both
 // locks must be held here so an Add fast path cannot alter a weight or a
 // dictionary refcount between preparation and application.
 func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLocked(
-	keys []EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time, projected map[EdgeKey[S]]string,
+	keys []EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time,
 ) (*stagedEdgeDelete[S, T], error) {
-	return c.prepareStagedEdgeDeleteLockedWithCapacity(context.Background(), keys, ts, expiration, now, projected, true, false)
+	return c.prepareStagedEdgeDeleteLockedWithCapacity(context.Background(), keys, ts, expiration, now, true, false)
 }
 
 func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
@@ -233,7 +231,6 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	keys []EdgeKey[S],
 	ts hlc.Timestamp,
 	expiration, now time.Time,
-	projected map[EdgeKey[S]]string,
 	strict, stored bool,
 ) (*stagedEdgeDelete[S, T], error) {
 	if c.publicationGate == nil {
@@ -248,9 +245,9 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	}
 	var err error
 	if stored {
-		err = stage.planStoredDeletes(ctx, keys, projected, now)
+		err = stage.planStoredDeletes(ctx, keys, now)
 	} else {
-		err = stage.planCacheDeletes(keys, projected, now)
+		err = stage.planCacheDeletes(keys, now)
 	}
 	if err != nil {
 		return nil, err
@@ -281,7 +278,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	return stage, nil
 }
 
-func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], projected map[EdgeKey[S]]string, now time.Time) error {
+func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], now time.Time) error {
 	c, ts := stage.cache, stage.ts
 	byKey := make(map[EdgeKey[S]]*stagedEdgeDeletePlan[S], len(keys))
 	for i, key := range keys {
@@ -292,9 +289,8 @@ func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], project
 		stage.accepted = append(stage.accepted, IndexedEdgeDelete[S]{Index: i, Key: key})
 		plan := byKey[key]
 		if plan == nil {
-			projection, hasProjection := projected[key]
 			var err error
-			plan, err = stage.planBucketLocked(key, projection, hasProjection)
+			plan, err = stage.planBucketLocked(key)
 			if err != nil {
 				return err
 			}
@@ -448,7 +444,7 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 				if c.headByTail != nil {
 					index := c.headByTail[plan.tailID]
 					plan.removedIndex = true
-					if index.delete(plan.headID, plan.headProjected) {
+					if index.delete(plan.headID, c.prefixKeys.encode(plan.key.Head)) {
 						delete(c.headByTail, plan.tailID)
 					}
 				}
@@ -586,7 +582,7 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 		}
 		for _, plan := range s.plans {
 			if plan.removedIndex {
-				c.headByTail[plan.tailID].insert(plan.headID, plan.headProjected)
+				c.headByTail[plan.tailID].insert(plan.headID, c.prefixKeys.encode(plan.key.Head))
 				plan.removedIndex = false
 			}
 		}

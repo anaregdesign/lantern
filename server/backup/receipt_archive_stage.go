@@ -98,7 +98,7 @@ func stageDecodedReceiptWholeStateArchive(
 			break
 		}
 	}
-	graph.EnablePrefixIndex(func(key string) string { return key })
+	graphcache.EnablePrefixIndex(graph)
 	if configureGraph != nil {
 		if err := configureGraph(graph); err != nil {
 			return nil, fmt.Errorf("backup: configure staged graph: %w", err)

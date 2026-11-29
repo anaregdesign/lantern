@@ -8,7 +8,6 @@ import (
 	"math/rand"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -104,15 +103,9 @@ func stageAndRollbackForTest(t *testing.T, c *GraphCache[string, string], keys [
 	t.Helper()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	projected := make(map[EdgeKey[string]]string, len(keys))
-	if c.headByTail != nil {
-		for _, key := range keys {
-			projected[key] = c.prefixExtract(key.Head)
-		}
-	}
 	c.publicationGate.Lock()
 	defer c.publicationGate.Unlock()
-	stage, err := c.prepareStagedEdgeDeleteLocked(keys, ts, expiration, c.applicationTime(), projected)
+	stage, err := c.prepareStagedEdgeDeleteLocked(keys, ts, expiration, c.applicationTime())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,12 +119,7 @@ func stageAndRollbackForTest(t *testing.T, c *GraphCache[string, string], keys [
 
 func TestStagedEdgeDeleteSparseRollback(t *testing.T) {
 	c := newGraphCacheWithStaging[string, string](time.Hour)
-	c.EnablePrefixIndex(func(key string) string {
-		if strings.HasPrefix(key, "head-") {
-			return "head"
-		}
-		return key
-	})
+	EnablePrefixIndex(c)
 	expiration := time.Now().Add(time.Hour)
 	old := hlc.Timestamp{WallNs: 10}
 	deleteAt := hlc.Timestamp{WallNs: 20}
@@ -182,8 +170,8 @@ func TestStagedEdgeDeleteSparseRollback(t *testing.T) {
 		if c.edges.tf[stage.plans[0].tailID][stage.plans[0].headID] != nil {
 			t.Fatal("deleted edge bucket remained in stage")
 		}
-		if index := c.headByTail[stage.plans[0].tailID]; index == nil || len(index.byProj["head"]) != 0 {
-			t.Fatal("projection-colliding deleted heads remained in staged index")
+		if index := c.headByTail[stage.plans[0].tailID]; index == nil || index.radix.contains("head-1") || index.radix.contains("head-2") {
+			t.Fatal("deleted heads remained in staged index")
 		}
 		newer := c.edges.bucket("tail", "newer")
 		if newer == nil || len(newer.values) != 1 || newer.values[0].value != 3 || newer.values[0].hlc != (hlc.Timestamp{WallNs: 30}) {
@@ -234,7 +222,7 @@ func TestStagedEdgeDeleteCausalCapacity(t *testing.T) {
 			before := captureStagedDeleteState(c)
 			c.mu.Lock()
 			c.publicationGate.Lock()
-			stage, err := c.prepareStagedEdgeDeleteLocked(tc.keys, hlc.Timestamp{WallNs: 20}, expiration, c.applicationTime(), nil)
+			stage, err := c.prepareStagedEdgeDeleteLocked(tc.keys, hlc.Timestamp{WallNs: 20}, expiration, c.applicationTime())
 			c.publicationGate.Unlock()
 			c.mu.Unlock()
 			var capacityErr *CausalMetadataCapacityError
@@ -267,7 +255,7 @@ func TestStagedEdgeDeleteCausalCapacity(t *testing.T) {
 
 func TestStagedEdgeDeleteRollbackBlocksObservers(t *testing.T) {
 	c := newGraphCacheWithStaging[string, string](time.Hour)
-	c.EnablePrefixIndex(func(s string) string { return s })
+	EnablePrefixIndex(c)
 	expiration := time.Now().Add(time.Hour)
 	if !c.AddEdgeWithExpirationContrib("tail", "head", 1, expiration, ContribID{0: 1}) {
 		t.Fatal("seed failed")
@@ -284,7 +272,6 @@ func TestStagedEdgeDeleteRollbackBlocksObservers(t *testing.T) {
 		key := EdgeKey[string]{"tail", "head"}
 		stage, err := c.prepareStagedEdgeDeleteLocked(
 			[]EdgeKey[string]{key}, hlc.Timestamp{WallNs: 20}, expiration, c.applicationTime(),
-			map[EdgeKey[string]]string{key: key.Head},
 		)
 		if err != nil {
 			ready <- err
@@ -532,7 +519,7 @@ func TestStagedEdgeDeletePartialApplyPanicRollsBack(t *testing.T) {
 	c.mu.Lock()
 	c.publicationGate.Lock()
 	keys := []EdgeKey[string]{{"a", "one"}, {"b", "two"}}
-	stage, err := c.prepareStagedEdgeDeleteLocked(keys, hlc.Timestamp{WallNs: 20}, expiration, c.applicationTime(), nil)
+	stage, err := c.prepareStagedEdgeDeleteLocked(keys, hlc.Timestamp{WallNs: 20}, expiration, c.applicationTime())
 	if err != nil {
 		c.publicationGate.Unlock()
 		c.mu.Unlock()
@@ -559,7 +546,7 @@ func BenchmarkStagedEdgeDeleteSparseRollback(b *testing.B) {
 	for _, edgeCount := range []int{100, 10_000, 100_000} {
 		b.Run(fmt.Sprintf("graph_and_tombstones=%d", edgeCount), func(b *testing.B) {
 			c := newGraphCacheWithStaging[string, string](time.Hour)
-			c.EnablePrefixIndex(func(s string) string { return s })
+			EnablePrefixIndex(c)
 			expiration := time.Now().Add(time.Hour)
 			for i := 0; i < edgeCount; i++ {
 				c.AddEdgeWithExpiration("tail", fmt.Sprintf("head-%05d", i), 1, expiration)
@@ -571,13 +558,12 @@ func BenchmarkStagedEdgeDeleteSparseRollback(b *testing.B) {
 				}
 			}
 			key := EdgeKey[string]{"tail", "head-00000"}
-			projected := map[EdgeKey[string]]string{key: key.Head}
 			b.ResetTimer()
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				c.mu.Lock()
 				c.publicationGate.Lock()
-				stage, err := c.prepareStagedEdgeDeleteLocked([]EdgeKey[string]{key}, hlc.Timestamp{WallNs: 20}, expiration, c.applicationTime(), projected)
+				stage, err := c.prepareStagedEdgeDeleteLocked([]EdgeKey[string]{key}, hlc.Timestamp{WallNs: 20}, expiration, c.applicationTime())
 				if err != nil {
 					b.Fatal(err)
 				}

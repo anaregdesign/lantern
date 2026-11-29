@@ -19,13 +19,12 @@ type stagedEdgeAdd[S comparable, T any] struct {
 }
 
 type stagedEdgeAddPlan[S comparable] struct {
-	key           EdgeKey[S]
-	before        *weight
-	after         *weight
-	tailID        vertexID
-	headID        vertexID
-	headProjected string
-	created       bool
+	key     EdgeKey[S]
+	before  *weight
+	after   *weight
+	tailID  vertexID
+	headID  vertexID
+	created bool
 }
 
 func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
@@ -188,7 +187,7 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 		c.edges.edgeCount++
 		c.edges.mu.Unlock()
 		plan.created = true
-		c.onEdgeAddedProjectedLocked(plan.tailID, plan.headID, plan.headProjected)
+		c.onEdgeAddedLocked(true, plan.tailID, plan.headID, plan.key.Head)
 	}
 	complete = true
 }
@@ -242,7 +241,7 @@ func (s *stagedEdgeAdd[S, T]) rollbackEdgesLocked() {
 				continue
 			}
 			if index := c.headByTail[plan.tailID]; index != nil &&
-				index.delete(plan.headID, plan.headProjected) {
+				index.delete(plan.headID, c.prefixKeys.encode(plan.key.Head)) {
 				delete(c.headByTail, plan.tailID)
 			}
 			plan.created = false

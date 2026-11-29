@@ -375,7 +375,7 @@ func TestGraphCache_PutVertexWithExpiration(t *testing.T) {
 func TestGraphCache_PutVertexWithExpiration_BornExpired(t *testing.T) {
 	newCache := func() *GraphCache[string, string] {
 		c := NewGraphCache[string, string](time.Minute)
-		c.EnablePrefixIndex(func(s string) string { return s })
+		EnablePrefixIndex(c)
 		c.EnableSearchIndex(func(_ string, v string) search.Document { return search.Text(v) }, compareStringID)
 		return c
 	}
@@ -1731,7 +1731,7 @@ func BenchmarkGraphCacheStagingCosts(b *testing.B) {
 				if staging {
 					c = NewGraphCacheWithStaging[string, string](time.Hour)
 				}
-				c.EnablePrefixIndex(identityExtract)
+				EnablePrefixIndex(c)
 				c.PutVertex("a", "source")
 				c.PutVertex("b", "target")
 				c.AddEdge("a", "b", 1)

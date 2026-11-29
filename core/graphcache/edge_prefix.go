@@ -141,7 +141,7 @@ func (c *GraphCache[S, T]) collectEdgeScanRowsLocked(
 	tailPrefix, headPrefix, afterTail, afterHead string,
 	limit int,
 ) (snapshot []edgeScanRow[S], enabled, collected bool) {
-	if c.prefixExtract == nil {
+	if c.prefixKeys == nil {
 		return nil, false, false
 	}
 	now := time.Now()
@@ -169,8 +169,8 @@ func (c *GraphCache[S, T]) collectEdgeScanRowsLocked(
 		if full() {
 			return false
 		}
-		tail, ok := c.resolveProjected(tailProj)
-		if !ok || !c.vertices.HasAt(tail, now) {
+		tail := c.prefixKeys.decode(tailProj)
+		if !c.vertices.HasAt(tail, now) {
 			return true
 		}
 		headAfter := ""
@@ -274,7 +274,7 @@ func (c *GraphCache[S, T]) scanTailHeadsFallbackView(
 		if !ok {
 			continue
 		}
-		proj := c.prefixExtract(head)
+		proj := c.prefixKeys.encode(head)
 		if view := queryViewFromContext(ctx); view != nil && !view.Edge(tailProj, proj) {
 			continue
 		}

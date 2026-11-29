@@ -23,7 +23,7 @@ import (
 func openStoredPrefixRuntime(t *testing.T) (*ServingRuntime, *Executor) {
 	t.Helper()
 	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
-	graph.EnableStorageKeyPrefixIndex(func(key string) string { return key })
+	graphcache.EnableStorageKeyPrefixIndex(graph)
 	runtime, err := OpenGraphDatabase(t.Context(), t.TempDir(), hlc.NodeID{1}, graph, mutationlog.Options{Capacity: 16}, "")
 	if err != nil {
 		t.Fatal(err)
@@ -621,7 +621,7 @@ func TestDeleteVerticesByPrefix_DryRunAndReal(t *testing.T) {
 
 func TestDeleteVerticesByPrefix_ReplicationFrameRejectedBeforeDelete(t *testing.T) {
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-	cache.EnablePrefixIndex(func(key string) string { return key })
+	graphcache.EnablePrefixIndex(cache)
 	keys := []string{
 		"users/a" + strings.Repeat("a", 96),
 		"users/b" + strings.Repeat("b", 96),
@@ -676,7 +676,7 @@ func TestDeleteVerticesByPrefix_AtomicVictimSelection(t *testing.T) {
 	} {
 		t.Run(tombstone.name, func(t *testing.T) {
 			cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-			cache.EnablePrefixIndex(func(key string) string { return key })
+			graphcache.EnablePrefixIndex(cache)
 			for _, key := range []string{"users/a", "users/b"} {
 				if err := cache.PutVertex(key, &pb.Vertex{Key: key}); err != nil {
 					t.Fatal(err)
@@ -763,7 +763,7 @@ func TestDeleteVerticesByPrefix_CausalLimitReplicatesExactVictim(t *testing.T) {
 	ctx := context.Background()
 	newCache := func() *graphcache.GraphCache[string, *pb.Vertex] {
 		cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-		cache.EnablePrefixIndex(func(key string) string { return key })
+		graphcache.EnablePrefixIndex(cache)
 		cache.SetCausalMetadataLimits(graphcache.CausalMetadataLimits{MaxVertexEntries: 1})
 		for _, key := range []string{"users/a", "users/b"} {
 			if err := cache.PutVertex(key, &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}}); err != nil {
@@ -836,7 +836,7 @@ func TestDeleteVerticesByPrefix_ZeroTombstoneTTLReplicatesExactVictim(t *testing
 	ctx := context.Background()
 	newCache := func() *graphcache.GraphCache[string, *pb.Vertex] {
 		cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-		cache.EnablePrefixIndex(func(key string) string { return key })
+		graphcache.EnablePrefixIndex(cache)
 		for _, key := range []string{"users/a", "users/b"} {
 			if err := cache.PutVertex(key, &pb.Vertex{Key: key}); err != nil {
 				t.Fatalf("seed %q: %v", key, err)
@@ -975,7 +975,7 @@ func TestDeleteEdgesByPrefix_ValidationDryRunAndReal(t *testing.T) {
 
 func TestDeleteEdgesByPrefix_ReplicationFrameRejectedBeforeDelete(t *testing.T) {
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-	cache.EnablePrefixIndex(func(key string) string { return key })
+	graphcache.EnablePrefixIndex(cache)
 	edges := []graphcache.EdgeKey[string]{
 		{Tail: "users/a" + strings.Repeat("a", 96), Head: "posts/a" + strings.Repeat("a", 96)},
 		{Tail: "users/b" + strings.Repeat("b", 96), Head: "posts/b" + strings.Repeat("b", 96)},
@@ -1025,7 +1025,7 @@ func TestDeleteEdgesByPrefix_CausalLimitReplicatesExactVictim(t *testing.T) {
 	edges := []edgeID{{tail: "users/a", head: "posts/a"}, {tail: "users/b", head: "posts/b"}}
 	newCache := func() *graphcache.GraphCache[string, *pb.Vertex] {
 		cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-		cache.EnablePrefixIndex(func(key string) string { return key })
+		graphcache.EnablePrefixIndex(cache)
 		cache.SetCausalMetadataLimits(graphcache.CausalMetadataLimits{MaxEdgeEntries: 1})
 		for _, edge := range edges {
 			cache.PutEdgeWithExpiration(edge.tail, edge.head, 1, time.Now().Add(time.Hour))
@@ -1102,7 +1102,7 @@ func TestDeleteEdgesByPrefix_ZeroTombstoneTTLReplicatesExactVictim(t *testing.T)
 	edges := []edgeID{{tail: "users/a", head: "posts/a"}, {tail: "users/b", head: "posts/b"}}
 	newCache := func() *graphcache.GraphCache[string, *pb.Vertex] {
 		cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-		cache.EnablePrefixIndex(func(key string) string { return key })
+		graphcache.EnablePrefixIndex(cache)
 		for _, edge := range edges {
 			cache.PutEdgeWithExpiration(edge.tail, edge.head, 1, time.Now().Add(time.Hour))
 		}
@@ -1156,7 +1156,7 @@ func TestDeleteEdgesByPrefix_AtomicVictimSelection(t *testing.T) {
 	} {
 		t.Run(tombstone.name, func(t *testing.T) {
 			cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-			cache.EnablePrefixIndex(func(key string) string { return key })
+			graphcache.EnablePrefixIndex(cache)
 			for _, head := range []string{"posts/a", "posts/b"} {
 				cache.PutEdgeWithExpiration("users/a", head, 1, time.Now().Add(time.Hour))
 			}

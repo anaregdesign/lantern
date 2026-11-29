@@ -102,11 +102,6 @@ func (c *GraphCache[S, T]) beginVertexPut(
 	}
 
 	vertexKeys := vertexItemKeys(items)
-	keys := vertexKeys
-	if mixed != nil {
-		keys = mixed.unionKeys(items)
-	}
-	projections, prefixEnabled := c.prepareStagedVertexProjections(keys)
 	preparation := c.newSearchPreparation(len(items))
 	var oldSearch map[S]stagedVertexSearchBefore[T]
 	if preparation != nil {
@@ -155,10 +150,6 @@ func (c *GraphCache[S, T]) beginVertexPut(
 				unlockMu()
 				return nil, err
 			}
-		}
-		if (c.prefixIndex != nil) != prefixEnabled {
-			unlockMu()
-			return nil, errors.New("graphcache: vertex prefix policy changed during staging")
 		}
 		if !c.searchPreparationCurrentLocked(preparation) {
 			unlockMu()
@@ -277,7 +268,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			reductions = vertexLifecycleReductions(items, applied, applicationTime, readLifetime, admission)
 		}
 		stage, err := c.prepareStagedVertexMutationLocked(
-			vertexKeysAt(items, applied), projections, searchBefore, searchAfter, applicationTime,
+			vertexKeysAt(items, applied), searchBefore, searchAfter, applicationTime,
 		)
 		if err != nil {
 			unlockAll()
@@ -416,7 +407,6 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		}, nil
 	}
 
-	projections, prefixEnabled := c.prepareStagedVertexProjections(keys)
 	preparation := c.newSearchPreparation(0)
 	var oldSearch map[S]stagedVertexSearchBefore[T]
 	if preparation != nil {
@@ -450,10 +440,6 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 	for {
 		c.mu.Lock()
 		lockState = 1
-		if (c.prefixIndex != nil) != prefixEnabled {
-			unlockMu()
-			return nil, errors.New("graphcache: vertex prefix policy changed during staging")
-		}
 		if !c.searchPreparationCurrentLocked(preparation) {
 			unlockMu()
 			preparation = c.newSearchPreparation(0)
@@ -534,7 +520,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		}
 
 		stage, err := c.prepareStagedVertexMutationLocked(
-			acceptedKeys, projections, searchBefore, searchAfter, applicationTime,
+			acceptedKeys, searchBefore, searchAfter, applicationTime,
 		)
 		if err != nil {
 			unlockAll()

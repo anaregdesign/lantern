@@ -542,7 +542,7 @@ func BenchmarkScanEdgesByPrefix(b *testing.B) {
 		s := s
 		b.Run(s.name, func(b *testing.B) {
 			c := NewGraphCache[string, string](time.Hour)
-			c.EnablePrefixIndex(func(k string) string { return k })
+			EnablePrefixIndex(c)
 			populate(b, c, s)
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -573,7 +573,7 @@ func BenchmarkSearchVertices(b *testing.B) {
 	newSeeded := func() *GraphCache[string, string] {
 		c := NewGraphCache[string, string](time.Hour)
 		c.EnableSearchIndex(func(_ string, v string) search.Document { return search.Text(v) }, compareStringID)
-		c.EnablePrefixIndex(func(s string) string { return s })
+		EnablePrefixIndex(c)
 		exp := time.Now().Add(time.Hour)
 		for i := 0; i < n; i++ {
 			ns := "user:"
@@ -659,7 +659,7 @@ func BenchmarkDeleteVertices_Indexed(b *testing.B) {
 			for iter := 0; iter < b.N; iter++ {
 				b.StopTimer()
 				c := NewGraphCache[string, string](time.Hour)
-				c.EnablePrefixIndex(func(k string) string { return k })
+				EnablePrefixIndex(c)
 				c.EnableSearchIndex(func(_ string, v string) search.Document { return search.Text(v) }, compareStringID)
 				vs := make([]VertexItem[string, string], n)
 				for i, k := range keys {
@@ -691,7 +691,7 @@ func BenchmarkDeleteVerticesOutcomes_Indexed(b *testing.B) {
 			for iter := 0; iter < b.N; iter++ {
 				b.StopTimer()
 				c := NewGraphCache[string, string](time.Hour)
-				c.EnablePrefixIndex(func(k string) string { return k })
+				EnablePrefixIndex(c)
 				c.EnableSearchIndex(func(_ string, v string) search.Document { return search.Text(v) }, compareStringID)
 				vs := make([]VertexItem[string, string], n)
 				for i, k := range keys {
@@ -727,7 +727,7 @@ func BenchmarkDeleteByPrefix_Indexed(b *testing.B) {
 			for iter := 0; iter < b.N; iter++ {
 				b.StopTimer()
 				c := NewGraphCache[string, string](time.Hour)
-				c.EnablePrefixIndex(func(k string) string { return k })
+				EnablePrefixIndex(c)
 				c.EnableSearchIndex(func(_ string, v string) search.Document { return search.Text(v) }, compareStringID)
 				vs := make([]VertexItem[string, string], n)
 				for i, k := range keys {

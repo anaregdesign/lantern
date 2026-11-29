@@ -81,7 +81,7 @@ func TestConnectAdapter_PublicOperationsH2C(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-			cache.EnablePrefixIndex(func(key string) string { return key })
+			graphcache.EnablePrefixIndex(cache)
 			svc := NewLanternService(cache).WithStatusInfo(StatusInfo{Version: "transport-test"})
 			if namespaced {
 				svc.WithDataNamespace()

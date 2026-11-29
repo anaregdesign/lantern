@@ -26,7 +26,7 @@ import (
 // only). It also pins the empty-prefix guard and the live-visibility rule.
 func TestTopVerticesByDegree_E2E(t *testing.T) {
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
-	cache.EnablePrefixIndex(func(k string) string { return k })
+	graphcache.EnablePrefixIndex(cache)
 	val := provider.NewValidationInterceptor(defaultIntegrationValidationLimits())
 	svc := service.NewLanternService(cache)
 	srv := newConnectTestServer(t, svc, nil, val.ConnectInterceptor())

@@ -41,7 +41,7 @@ func TestEdgeAddTransaction(t *testing.T) {
 
 	t.Run("abort restores edge and endpoint state", func(t *testing.T) {
 		c := NewGraphCacheWithStaging[string, string](time.Hour)
-		c.EnablePrefixIndex(func(key string) string { return key })
+		EnablePrefixIndex(c)
 		c.PutVertexWithExpiration("keep", "value", expiration)
 		c.AddEdgeWithExpirationContrib("keep", "head", 7, expiration, ContribID{9})
 		before := captureStagedDeleteState(c)

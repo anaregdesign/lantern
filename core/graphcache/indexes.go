@@ -60,7 +60,7 @@ func (c *GraphCache[S, T]) onEndpointVertexCreatedLocked(key S, expiration time.
 
 func (c *GraphCache[S, T]) insertVertexPrefixLocked(key S) {
 	if c.prefixIndex != nil {
-		c.prefixIndex.insert(c.prefixExtract(key))
+		c.prefixIndex.insert(c.prefixKeys.encode(key))
 	}
 }
 
@@ -73,7 +73,7 @@ func (c *GraphCache[S, T]) removeVertexMembershipLocked(keys []S) {
 	if c.prefixIndex != nil {
 		prefixes := make([]string, len(keys))
 		for i, key := range keys {
-			prefixes[i] = c.prefixExtract(key)
+			prefixes[i] = c.prefixKeys.encode(key)
 		}
 		c.prefixIndex.deleteMany(prefixes)
 	}
@@ -95,21 +95,12 @@ func (c *GraphCache[S, T]) onEdgeAddedLocked(created bool, tailID, headID vertex
 	if !created || c.headByTail == nil {
 		return
 	}
-	c.onEdgeAddedProjectedLocked(tailID, headID, c.prefixExtract(head))
-}
-
-// onEdgeAddedProjectedLocked accepts a projection prepared before graph
-// ownership, so staged publication never invokes a user extractor.
-func (c *GraphCache[S, T]) onEdgeAddedProjectedLocked(tailID, headID vertexID, projected string) {
-	if c.headByTail == nil {
-		return
-	}
 	hi := c.headByTail[tailID]
 	if hi == nil {
 		hi = newHeadIndex()
 		c.headByTail[tailID] = hi
 	}
-	hi.insert(headID, projected)
+	hi.insert(headID, c.prefixKeys.encode(head))
 }
 
 // onEdgeDeletedLocked maintains the per-tail head index after a successful
@@ -125,7 +116,7 @@ func (c *GraphCache[S, T]) onEdgeDeletedLocked(tailID, headID vertexID, head S) 
 	if !ok {
 		return
 	}
-	if empty := hi.delete(headID, c.prefixExtract(head)); empty {
+	if empty := hi.delete(headID, c.prefixKeys.encode(head)); empty {
 		delete(c.headByTail, tailID)
 	}
 }
