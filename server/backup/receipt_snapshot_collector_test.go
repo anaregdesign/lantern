@@ -424,6 +424,11 @@ func TestReceiptSnapshotCollectorReturnsCanonicalDetachedCandidate(t *testing.T)
 	collector := newReceiptSnapshotTestCollector(
 		t, dir, policy, receiptSnapshotCollectorLimits(),
 	)
+	var stagedGraph *graphcache.GraphCache[string, *pb.Vertex]
+	collector.config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		stagedGraph = graph
+		return nil
+	}
 	candidate, err := collector.Collect(
 		context.Background(),
 		&receiptSnapshotTestStream{frames: frames, current: -1},
@@ -461,23 +466,41 @@ func TestReceiptSnapshotCollectorReturnsCanonicalDetachedCandidate(t *testing.T)
 		sha256.Sum256(first.Bytes()) != candidate.Metadata().SpoolSHA256 {
 		t.Fatal("candidate spool is not deterministic or digest-bound")
 	}
-	capture, err := candidate.installCapture(context.Background())
+	// A configurator can hold the validation graph. Neither it nor the input
+	// stream may supply graph payloads to the eventual installation.
+	vertex, ok := stagedGraph.GetVertex("head")
+	if !ok {
+		t.Fatal("validation graph omitted head")
+	}
+	vertex.Value = &pb.Vertex_String_{String_: "changed by configurator"}
+	frames[2].GetVertex().GetVertex().Key = "changed by sender"
+	if len(candidate.capture.Graph) != 2 || cap(candidate.capture.Graph) != 2 {
+		t.Fatal("sealed candidate retained graph body frames")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := candidate.takeCapture(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled capture handoff: %v", err)
+	}
+	capture, err := candidate.takeCapture(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(capture.Receipts.Receipts) != 1 || len(capture.Origins) != 1 ||
 		len(capture.Graph) != 5 || len(capture.Retired.Epochs) != 0 ||
 		capture.Graph[0].GetHeader().GetReceiptMetadata() != nil ||
+		capture.Graph[1].GetVertex().GetVertex().GetKey() != "head" ||
+		!capture.Graph[1].GetVertex().GetVertex().GetNil() ||
 		capture.Graph[len(capture.Graph)-1].GetFooter().GetActiveReceiptCount() != 0 {
 		t.Fatalf("canonical candidate lost split state: %+v", capture)
 	}
-	if candidate.stage == nil || candidate.stage.graph == nil ||
-		candidate.stage.receipts == nil ||
-		candidate.stage.cutoffLocalSeq != 11 ||
-		len(candidate.stage.origins) != 1 {
-		t.Fatalf("detached stage = %+v", candidate.stage)
+	if len(candidate.capture.Graph) != 0 {
+		t.Fatal("candidate retained the transferred graph cut")
 	}
-	if weight, _, ok := candidate.stage.graph.GetEdgeDetail("tail", "head"); !ok || weight != 1.5 {
+	if _, err := candidate.takeCapture(t.Context()); err == nil {
+		t.Fatal("candidate transferred the same capture twice")
+	}
+	if weight, _, ok := stagedGraph.GetEdgeDetail("tail", "head"); !ok || weight != 1.5 {
 		t.Fatalf("staged graph edge = %v, %t", weight, ok)
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
@@ -496,6 +519,11 @@ func TestReceiptSnapshotCollectorStagesContributionRemoval(t *testing.T) {
 	frames, policy := receiptSnapshotCollectorFixtureWithContributionRemoval(t)
 	dir := t.TempDir()
 	collector := newReceiptSnapshotTestCollector(t, dir, policy, receiptSnapshotCollectorLimits())
+	var stagedGraph *graphcache.GraphCache[string, *pb.Vertex]
+	collector.config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		stagedGraph = graph
+		return nil
+	}
 	candidate, err := collector.Collect(
 		t.Context(), &receiptSnapshotTestStream{frames: frames, current: -1},
 	)
@@ -507,7 +535,7 @@ func TestReceiptSnapshotCollectorStagesContributionRemoval(t *testing.T) {
 			t.Errorf("close owned candidate.Close: %v", err)
 		}
 	}(candidate.Close)
-	capture, err := candidate.installCapture(t.Context())
+	capture, err := candidate.takeCapture(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,15 +545,15 @@ func TestReceiptSnapshotCollectorStagesContributionRemoval(t *testing.T) {
 		capture.Graph[len(capture.Graph)-1].GetFooter().GetEdgeContributionTombstoneCount() != 1 {
 		t.Fatalf("candidate lost removal marker and count: %+v", capture.Graph)
 	}
-	staged := candidate.stage.graph.SnapshotReplication().Tombstones.EdgeContributions
+	staged := stagedGraph.SnapshotReplication().Tombstones.EdgeContributions
 	if len(staged) != 1 || staged[0].ContribID != (graphcache.ContribID{0x45}) ||
 		!staged[0].Expiration.Equal(marker.GetExpiration().AsTime()) {
 		t.Fatalf("detached candidate lost per-ID D4 floor: %+v", staged)
 	}
-	if weight, _, ok := candidate.stage.graph.GetEdgeDetail("tail", "head"); !ok || weight != 1.5 {
+	if weight, _, ok := stagedGraph.GetEdgeDetail("tail", "head"); !ok || weight != 1.5 {
 		t.Fatalf("staged survivor was removed: %v, %t", weight, ok)
 	}
-	if candidate.stage.graph.AddEdgeWithExpirationContribHLC(
+	if stagedGraph.AddEdgeWithExpirationContribHLC(
 		"tail", "head", 9, time.Now().Add(time.Hour), graphcache.ContribID{0x45},
 		hlc.Timestamp{WallNs: staged[0].HLC.WallNs + 1, NodeID: staged[0].HLC.NodeID},
 	) {
@@ -580,16 +608,21 @@ func TestReceiptSnapshotCollectorRetainsRetiredEvidence(t *testing.T) {
 			t.Errorf("close owned candidate.Close: %v", err)
 		}
 	}(candidate.Close)
-	capture, err := candidate.installCapture(context.Background())
+	capture, err := candidate.takeCapture(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(capture.Retired.Epochs) != 2 ||
-		candidate.stage == nil || candidate.stage.retired == nil {
+	if len(capture.Retired.Epochs) != 2 {
 		t.Fatalf("retired candidate = %+v", capture.Retired)
 	}
+	config := receiptSnapshotRetiredConfig(policy)
+	config.ClockHighWater = capture.Receipts.ClockHighWater()
+	retired, err := mutationreceipt.NewRetiredCatalogFromSnapshot(config, capture.Retired)
+	if err != nil {
+		t.Fatal(err)
+	}
 	row := capture.Retired.Epochs[0].State.Receipts[0]
-	status, got, err := candidate.stage.retired.Lookup(row.ID, capture.Receipts.ClockHighWater())
+	status, got, err := retired.Lookup(row.ID, capture.Receipts.ClockHighWater())
 	if err != nil || status != mutationreceipt.Confirmed || !reflect.DeepEqual(got, row) {
 		t.Fatalf("staged retired lookup = (%v, %+v, %v)", status, got, err)
 	}
@@ -1017,12 +1050,15 @@ func TestNewReceiptSnapshotCollectorRejectsUnboundedConfiguration(t *testing.T) 
 
 func TestReceiptSnapshotCandidateMetadataAndSpoolAreOwned(t *testing.T) {
 	frames, policy := receiptSnapshotCollectorFixture(t)
+	for i, value := range []byte{10, 20} {
+		frames[i+2].GetVertex().GetVertex().Value = &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{value}, 64)}
+	}
 	dir := t.TempDir()
 	collector := newReceiptSnapshotTestCollector(
 		t, dir, policy, receiptSnapshotCollectorLimits(),
 	)
 	candidate, err := collector.Collect(context.Background(), &receiptSnapshotTestStream{
-		frames: cloneReceiptSnapshotCollectorFrames(frames), current: -1,
+		frames: frames, current: -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1035,33 +1071,66 @@ func TestReceiptSnapshotCandidateMetadataAndSpoolAreOwned(t *testing.T) {
 	before := candidate.Metadata()
 	frames[0].GetHeader().CutoffLocalSeq++
 	frames[1].GetReceipt().OriginalResult[0] ^= 1
+	frames[2].GetVertex().GetVertex().GetBytes()[0]++
 	after := candidate.Metadata()
 	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("candidate metadata aliased stream: before=%+v after=%+v", before, after)
 	}
+	capture, err := candidate.takeCapture(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, value := range []byte{10, 20} {
+		if got := capture.Graph[i+1].GetVertex().GetVertex().GetBytes(); !bytes.Equal(got, bytes.Repeat([]byte{value}, 64)) {
+			t.Fatalf("graph frame %d aliased its input or another spool frame", i+1)
+		}
+	}
+	if got := capture.Receipts.Receipts[0].Result; !bytes.Equal(got, []byte{0xde, 0xad}) {
+		t.Fatalf("handed off receipt result = %x", got)
+	}
+
 }
 
 func TestReceiptSnapshotCandidateRejectsSpoolTampering(t *testing.T) {
 	frames, policy := receiptSnapshotCollectorFixture(t)
-	dir := t.TempDir()
-	collector := newReceiptSnapshotTestCollector(
-		t, dir, policy, receiptSnapshotCollectorLimits(),
-	)
-	candidate, err := collector.Collect(context.Background(), &receiptSnapshotTestStream{
-		frames: cloneReceiptSnapshotCollectorFrames(frames), current: -1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func(closeOwned func() error) {
-		if err := closeOwned(); err != nil {
-			t.Errorf("close owned candidate.Close: %v", err)
-		}
-	}(candidate.Close)
-	if _, err := candidate.spool.WriteAt([]byte{0xff}, int64(candidate.metadata.SpoolBytes-1)); err != nil {
-		t.Fatal(err)
-	}
-	if capture, err := candidate.installCapture(context.Background()); err == nil {
-		t.Fatalf("tampered candidate decoded as %+v", capture)
+	for _, name := range []string{"receipt bytes", "footer bytes", "truncated", "trailing"} {
+		t.Run(name, func(t *testing.T) {
+			collector := newReceiptSnapshotTestCollector(t, t.TempDir(), policy, receiptSnapshotCollectorLimits())
+			candidate, err := collector.Collect(t.Context(), &receiptSnapshotTestStream{frames: frames, current: -1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := candidate.Close(); err != nil {
+					t.Fatal(err)
+				}
+			})
+			size := int64(candidate.metadata.SpoolBytes)
+			switch name {
+			case "receipt bytes":
+				// The handoff uses the checked receipt cut without decoding this row
+				// again. Replacing it with another valid frame must still fail.
+				changed := proto.CloneOf(frames[1])
+				changed.GetReceipt().OriginalResult[0] ^= 1
+				raw, marshalErr := proto.MarshalOptions{Deterministic: true}.Marshal(changed)
+				if marshalErr != nil {
+					t.Fatal(marshalErr)
+				}
+				_, err = candidate.spool.WriteAt(raw, int64(4+proto.Size(frames[0])+4))
+			case "footer bytes":
+				_, err = candidate.spool.WriteAt([]byte{0xff}, size-1)
+			case "truncated":
+				err = candidate.spool.Truncate(size - 1)
+			case "trailing":
+				_, err = candidate.spool.WriteAt([]byte{0}, size)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			capture, err := candidate.takeCapture(t.Context())
+			if err == nil || len(capture.Graph) != 0 || len(capture.Receipts.Receipts) != 0 {
+				t.Fatalf("tampering returned a cut: graph frames=%d receipts=%d err=%v", len(capture.Graph), len(capture.Receipts.Receipts), err)
+			}
+		})
 	}
 }

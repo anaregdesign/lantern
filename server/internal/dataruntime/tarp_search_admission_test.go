@@ -131,7 +131,7 @@ func TestTarpSearchAdmissionPreservesReceiptPutRejectionAndRetry(t *testing.T) {
 	graphDir, searchDir := filepath.Join(root, "graph"), filepath.Join(root, "search")
 	cfg := durableRuntimeTestConfig("")
 	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
-		graph.EnableStorageKeyPrefixIndex(func(key string) string { return key })
+		graphcache.EnableStorageKeyPrefixIndex(graph)
 		return nil
 	}
 	plan := tarpSearchStartup{

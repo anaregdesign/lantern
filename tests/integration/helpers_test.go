@@ -377,7 +377,7 @@ func newInProcessClientChunked(t *testing.T, chunkSize int) (*client.Lantern, fu
 func newInProcessClientWithPrefix(t *testing.T) (*client.Lantern, func()) {
 	t.Helper()
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
-	cache.EnablePrefixIndex(func(k string) string { return k })
+	graphcache.EnablePrefixIndex(cache)
 	svc := service.NewLanternService(cache)
 	val := provider.NewValidationInterceptor(defaultIntegrationValidationLimits())
 	srv := newConnectTestServer(t, svc, nil, val.ConnectInterceptor())
@@ -394,7 +394,7 @@ func newRawConnectClient(t *testing.T, enablePrefixIndex bool) (graphv1connect.L
 	t.Helper()
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
 	if enablePrefixIndex {
-		cache.EnablePrefixIndex(func(k string) string { return k })
+		graphcache.EnablePrefixIndex(cache)
 	}
 	svc := service.NewLanternService(cache)
 	srv := newConnectTestServer(t, svc, nil)

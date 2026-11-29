@@ -103,6 +103,7 @@ func changeFrameError() error {
 // error after earlier frames has no cursor: replay may duplicate invalidations.
 func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, advance func(bool) ([]byte, error), send func(*pb.WatchChangesResponse) error) error {
 	var pending *pb.WatchChangesResponse
+	var sendErr error
 	frameSize := 0
 	add := func(item *pb.ChangeInvalidation) error {
 		if item == nil {
@@ -113,8 +114,9 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 			return changeFrameError()
 		}
 		if pending != nil && (len(pending.Invalidations) == maxIdentityChunkItems || frameSize+itemSize+changeCursorWireReserve > maxChangeFrameBytes) {
-			if err := send(pending); err != nil {
-				return err
+			sendErr = send(pending)
+			if sendErr != nil {
+				return sendErr
 			}
 			pending, frameSize = nil, 0
 		}
@@ -151,6 +153,14 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 		return nil
 	})
 	if err != nil {
+		// The identity projector also returns callback failures. Preserve
+		// transport status while keeping unproven progress a redacted gap.
+		if sendErr != nil {
+			return sendErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxToConnect(ctxErr)
+		}
 		return changeGapError()
 	}
 	cursor, err := advance(pending != nil)

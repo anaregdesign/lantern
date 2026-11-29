@@ -390,7 +390,7 @@ func TestGraphCache_SearchExpirationIndependentOfBackgroundGC(t *testing.T) {
 func TestGraphCache_SearchConcurrentMutationAndCancellation(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
 	c.EnableSearchIndex(textExtract, compareStringID)
-	c.EnablePrefixIndex(func(key string) string { return key })
+	EnablePrefixIndex(c)
 	for i := 0; i < 200; i++ {
 		c.PutVertex(fmt.Sprintf("seed-%03d", i), "alpha beta")
 	}
@@ -659,7 +659,7 @@ func TestGraphCache_SearchVertices(t *testing.T) {
 	t.Run("Prefix index pushes candidate scope into retrieval", func(t *testing.T) {
 		c := NewGraphCache[string, string](time.Minute)
 		c.EnableSearchIndex(textExtract, compareStringID)
-		c.EnablePrefixIndex(func(key string) string { return key })
+		EnablePrefixIndex(c)
 		items := make([]VertexItem[string, string], 0, 2010)
 		expiration := time.Now().Add(time.Hour)
 		for i := 0; i < 2000; i++ {
@@ -744,7 +744,7 @@ func TestGraphCache_SearchVertices(t *testing.T) {
 func TestGraphCache_SearchVertices_Concurrent(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
 	c.EnableSearchIndex(textExtract, compareStringID)
-	c.EnablePrefixIndex(func(s string) string { return s })
+	EnablePrefixIndex(c)
 
 	const keysN = 200
 	// Seed so searches have something to match from the very first iteration.
@@ -901,7 +901,7 @@ func TestGraphCache_PutVertices_SearchLifecycle(t *testing.T) {
 // and expired-but-not-flushed documents never surface.
 func TestGraphCache_SearchVertices_LifecycleIntersection(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(textExtract, compareStringID)
 	live := time.Now().Add(time.Hour)
 
@@ -967,7 +967,7 @@ func BenchmarkAuthorizationSearchCosts(b *testing.B) {
 	for _, documents := range []int{1000, 10000} {
 		b.Run(fmt.Sprintf("documents_%d", documents), func(b *testing.B) {
 			c := NewGraphCache[string, string](time.Hour)
-			c.EnablePrefixIndex(identityExtract)
+			EnablePrefixIndex(c)
 			c.EnableSearchIndex(textExtract, compareStringID)
 			for i := 0; i < documents; i++ {
 				text := "background ordinary document"
@@ -1020,7 +1020,7 @@ func BenchmarkAuthorizationSearchWorkloads(b *testing.B) {
 		for _, constrained := range []bool{false, true} {
 			b.Run(fmt.Sprintf("%s/constrained_%v", workload.name, constrained), func(b *testing.B) {
 				c := NewGraphCache[string, string](time.Hour)
-				c.EnablePrefixIndex(identityExtract)
+				EnablePrefixIndex(c)
 				c.EnableSearchIndex(textExtract, compareStringID)
 				deadline := time.Now().Add(time.Hour)
 				for i := range 10000 {

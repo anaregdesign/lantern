@@ -269,7 +269,7 @@ func TestServingMaintenanceInterruptsAnOrderedPass(t *testing.T) {
 			closed := make(chan error, 1)
 			switch operation {
 			case "backup":
-				_, err = db.Backup(t.Context(), filepath.Join(t.TempDir(), "image"), false, func(uint64, uint64, *tarp.Snapshot) error { return nil })
+				_, err = db.Backup(t.Context(), filepath.Join(t.TempDir(), "image"), func(uint64, uint64, *tarp.Snapshot) error { return nil })
 			case "generation":
 				var g *Generation
 				g, err = db.BeginGeneration()

@@ -534,7 +534,7 @@ func floatNear(a, b float32) bool {
 // SnapshotGraph, through delete / overwrite / prefix-delete / expire-not-flush.
 func testLogicalVertexVisibility(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(textExtract, compareStringID)
 	live := time.Now().Add(time.Hour)
 
@@ -615,7 +615,7 @@ func testLogicalVertexVisibility(t *testing.T) {
 // vertex likewise — yet reads, scans, search, and snapshots are identical.
 func testLogicalGCNonObservable(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(textExtract, compareStringID)
 	live := time.Now().Add(time.Hour)
 
@@ -661,7 +661,7 @@ func testLogicalGCNonObservable(t *testing.T) {
 // later reuses the same search term or prefix.
 func testLogicalNoResurrection(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(textExtract, compareStringID)
 	live := time.Now().Add(time.Hour)
 
@@ -699,7 +699,7 @@ func testLogicalNoResurrection(t *testing.T) {
 // Put, and Delete.
 func testLogicalDerivedEdgeValue(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	live := time.Now().Add(time.Hour)
 	c.PutVertexWithExpiration("t", "t", live)
 	c.PutVertexWithExpiration("h", "h", live)

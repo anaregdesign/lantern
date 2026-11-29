@@ -12,7 +12,6 @@ type stagedVertexMutation[S comparable, T any] struct {
 	cache           *GraphCache[S, T]
 	slots           map[S]stagedVertexSlot[T]
 	keys            []S
-	projections     map[S]string
 	prefixBefore    map[string]bool
 	dict            stagedVertexDictionaryUndo[S]
 	causal          stagedVertexCausalUndo[S]
@@ -314,7 +313,7 @@ func (s *stagedVertexMutation[S, T]) upsertVertexLocked(
 	}
 	s.cache.dict.intern(key)
 	if s.cache.prefixIndex != nil {
-		s.cache.prefixIndex.insert(s.projections[key])
+		s.cache.prefixIndex.insert(s.cache.prefixKeys.encode(key))
 	}
 }
 
@@ -328,7 +327,7 @@ func (s *stagedVertexMutation[S, T]) deleteVertexLocked(key S) bool {
 	}
 	s.cache.dict.release(id)
 	if s.cache.prefixIndex != nil {
-		s.cache.prefixIndex.delete(s.projections[key])
+		s.cache.prefixIndex.delete(s.cache.prefixKeys.encode(key))
 	}
 	return true
 }

@@ -444,7 +444,7 @@ func TestVertexTombstone_ExpiredAllowsOlderPut(t *testing.T) {
 // older-Put gate then applies to each.
 func TestDeleteByPrefixHLC_TombstonesPerVertex(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(func(k string) string { return k })
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Hour)
 	t0 := hlc.Timestamp{WallNs: 1000}
 	t1 := hlc.Timestamp{WallNs: 2000}
@@ -476,7 +476,7 @@ func TestDeleteByPrefixHLCCheckedKeysWithPreflight(t *testing.T) {
 	ts := hlc.Timestamp{WallNs: 20}
 	newCache := func() *GraphCache[string, string] {
 		c := NewGraphCache[string, string](time.Hour)
-		c.EnablePrefixIndex(identityExtract)
+		EnablePrefixIndex(c)
 		c.PutVertexWithExpiration("p:a", "a", exp)
 		c.PutVertexWithExpiration("p:b", "b", exp)
 		return c
@@ -565,7 +565,7 @@ func TestDeleteByPrefixHLCCheckedKeysWithPreflight(t *testing.T) {
 // Delete-before-Add race is resolved by LWW once the Add arrives.
 func TestDeleteVerticesHLC_BatchTombstonesAllDeletesPresent(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(textExtract, compareStringID)
 	exp := time.Now().Add(time.Hour)
 	t0 := hlc.Timestamp{WallNs: 1000}

@@ -279,18 +279,6 @@ func (c *GraphCache[S, T]) prepareEdgeContributionDelete(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Extractors can call a point reader, so never run them under either
-	// visibility gate.
-	c.mu.RLock()
-	extract := c.prefixExtract
-	c.mu.RUnlock()
-	projected := make(map[EdgeKey[S]]string)
-	if extract != nil {
-		for _, key := range keys {
-			projected[EdgeKey[S]{Tail: key.Tail, Head: key.Head}] = extract(key.Head)
-		}
-	}
-
 	c.mu.Lock()
 	c.publicationGate.Lock()
 	owned := true
@@ -310,9 +298,9 @@ func (c *GraphCache[S, T]) prepareEdgeContributionDelete(
 	}
 	var err error
 	if stored {
-		err = stage.planStoredLocked(ctx, keys, projected, extract != nil)
+		err = stage.planStoredLocked(ctx, keys)
 	} else {
-		err = stage.planCacheLocked(keys, projected, extract != nil)
+		err = stage.planCacheLocked(keys)
 	}
 	if err != nil {
 		return nil, err
@@ -354,7 +342,7 @@ func (c *GraphCache[S, T]) prepareEdgeContributionDelete(
 	return &EdgeContributionDeleteTransaction[S, T]{stage: stage}, nil
 }
 
-func (s *stagedEdgeContributionDelete[S, T]) planCacheLocked(keys []EdgeContributionKey[S], projected map[EdgeKey[S]]string, hasProjection bool) error {
+func (s *stagedEdgeContributionDelete[S, T]) planCacheLocked(keys []EdgeContributionKey[S]) error {
 	c := s.base.cache
 	plans := make(map[EdgeKey[S]]*stagedEdgeDeletePlan[S])
 	for index, key := range keys {
@@ -367,7 +355,7 @@ func (s *stagedEdgeContributionDelete[S, T]) planCacheLocked(keys []EdgeContribu
 		plan := plans[pair]
 		if plan == nil {
 			var err error
-			plan, err = s.base.planBucketLocked(pair, projected[pair], hasProjection)
+			plan, err = s.base.planBucketLocked(pair)
 			if err != nil {
 				return err
 			}
@@ -389,9 +377,9 @@ func (s *stagedEdgeContributionDelete[S, T]) planCacheLocked(keys []EdgeContribu
 	return nil
 }
 
-func (s *stagedEdgeDelete[S, T]) planBucketLocked(pair EdgeKey[S], projected string, hasProjection bool) (*stagedEdgeDeletePlan[S], error) {
+func (s *stagedEdgeDelete[S, T]) planBucketLocked(pair EdgeKey[S]) (*stagedEdgeDeletePlan[S], error) {
 	c := s.cache
-	plan := &stagedEdgeDeletePlan[S]{key: pair, before: c.edges.bucket(pair.Tail, pair.Head), headProjected: projected}
+	plan := &stagedEdgeDeletePlan[S]{key: pair, before: c.edges.bucket(pair.Tail, pair.Head)}
 	if plan.before == nil {
 		return plan, nil
 	}
@@ -401,10 +389,10 @@ func (s *stagedEdgeDelete[S, T]) planBucketLocked(pair EdgeKey[S], projected str
 		return nil, errors.New("graphcache: staged contribution Delete dictionary drift")
 	}
 	if c.headByTail != nil {
-		if !hasProjection || c.headByTail[plan.tailID] == nil {
+		if c.headByTail[plan.tailID] == nil {
 			return nil, errors.New("graphcache: staged contribution Delete head index missing")
 		}
-		if _, ok := c.headByTail[plan.tailID].byProj[projected][plan.headID]; !ok {
+		if id, ok := c.headByTail[plan.tailID].byKey[c.prefixKeys.encode(pair.Head)]; !ok || id != plan.headID {
 			return nil, errors.New("graphcache: staged contribution Delete head projection drift")
 		}
 	}
@@ -471,7 +459,7 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 			if c.headByTail != nil {
 				index := c.headByTail[plan.tailID]
 				plan.removedIndex = true
-				if index.delete(plan.headID, plan.headProjected) {
+				if index.delete(plan.headID, c.prefixKeys.encode(plan.key.Head)) {
 					delete(c.headByTail, plan.tailID)
 				}
 			}

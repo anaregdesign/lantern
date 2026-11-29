@@ -7,6 +7,7 @@ import (
 	"time"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestSearchSessionStore(t *testing.T) {
@@ -107,9 +108,42 @@ func TestSearchSessionStore(t *testing.T) {
 	t.Run("OversizedSnapshotIsNotAdmitted", func(t *testing.T) {
 		store, _ := newStore(4, 10, 1)
 		hash := sha256.Sum256([]byte("request"))
-		cursor, admitted, err := store.create(hash, "config", hits(3), true, 1)
-		if err != nil || admitted || len(cursor) != 0 {
-			t.Fatalf("create oversized = cursor:%d admitted:%t err:%v", len(cursor), admitted, err)
+		input := hits(3)
+		allocs := testing.AllocsPerRun(10, func() {
+			cursor, admitted, err := store.create(hash, "config", input, true, 1)
+			if err != nil || admitted || len(cursor) != 0 {
+				t.Fatalf("create oversized = cursor:%d admitted:%t err:%v", len(cursor), admitted, err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("rejected session allocated %g times", allocs)
+		}
+	})
+
+	t.Run("CountsOnlyRetainedHitsAndBytes", func(t *testing.T) {
+		input := hits(2)
+		input = []*pb.SearchHit{input[0], nil, input[1]}
+		size := int64(proto.Size(input[0]) + proto.Size(input[2]) + 2*24)
+		for _, tc := range []struct {
+			maxHits  int
+			maxBytes int64
+			admitted bool
+		}{
+			{2, size, true},
+			{1, size, false},
+			{2, size - 1, false},
+		} {
+			store, _ := newStore(1, tc.maxHits, tc.maxBytes)
+			cursor, admitted, err := store.create([32]byte{}, "config", input, false, 1)
+			if err != nil || admitted != tc.admitted || (len(cursor) > 0) != tc.admitted {
+				t.Fatalf("limits (%d, %d): cursor:%d admitted:%t err:%v", tc.maxHits, tc.maxBytes, len(cursor), admitted, err)
+			}
+			if tc.admitted {
+				page, _, _, _, err := store.page(cursor, [32]byte{}, "config", 1)
+				if err != nil || len(page) != 1 || page[0].Key != "b" || store.bytes != size {
+					t.Fatalf("retained page = %v, bytes = %d, error = %v", page, store.bytes, err)
+				}
+			}
 		}
 	})
 }

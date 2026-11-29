@@ -12,7 +12,7 @@ import (
 
 func wholeStateTestCache() *GraphCache[string, string] {
 	cache := NewGraphCacheWithStaging[string, string](time.Hour)
-	cache.EnablePrefixIndex(func(key string) string { return key })
+	EnablePrefixIndex(cache)
 	cache.EnableSearchIndex(
 		func(key, value string) search.Document { return search.Text(key + " " + value) },
 		strings.Compare,

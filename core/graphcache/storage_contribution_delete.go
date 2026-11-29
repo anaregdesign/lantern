@@ -21,7 +21,7 @@ type storedContributionBucket struct {
 	removed map[graphstore.SourceID]graphstore.Source
 }
 
-func (s *stagedEdgeContributionDelete[S, T]) planStoredLocked(ctx context.Context, keys []EdgeContributionKey[S], projected map[EdgeKey[S]]string, hasProjection bool) (err error) {
+func (s *stagedEdgeContributionDelete[S, T]) planStoredLocked(ctx context.Context, keys []EdgeContributionKey[S]) (err error) {
 	c := s.base.cache
 	if c.storage == nil {
 		return errors.New("graphcache: stored contribution Delete requires a storage binding")
@@ -38,14 +38,14 @@ func (s *stagedEdgeContributionDelete[S, T]) planStoredLocked(ctx context.Contex
 			err = c.storage.fence(errors.Join(err, closeErr))
 		}
 	}()
-	err = s.prepareStoredBuckets(ctx, view, keys, projected, hasProjection)
+	err = s.prepareStoredBuckets(ctx, view, keys)
 	if err != nil && !errors.Is(err, ctx.Err()) {
 		return c.storage.fence(err)
 	}
 	return err
 }
 
-func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Context, view *graphstore.ReadView, keys []EdgeContributionKey[S], projected map[EdgeKey[S]]string, hasProjection bool) error {
+func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Context, view *graphstore.ReadView, keys []EdgeContributionKey[S]) error {
 	storage := s.base.cache.storage
 	s.stored = &storedContributionDelete[S]{generation: view.Generation, buckets: make(map[EdgeKey[S]]*storedContributionBucket)}
 	for index, key := range keys {
@@ -99,7 +99,7 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		if len(bucket.removed) == 0 {
 			continue
 		}
-		plan, err := s.base.planBucketLocked(pair, projected[pair], hasProjection)
+		plan, err := s.base.planBucketLocked(pair)
 		if err != nil {
 			return err
 		}

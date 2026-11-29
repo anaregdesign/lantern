@@ -385,7 +385,7 @@ func TestBatchAPIs_ReturnCounts(t *testing.T) {
 // search match is unambiguous.
 func TestDeleteVertices_ClearsPrefixAndSearchIndexes(t *testing.T) {
 	c := graphcache.NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(func(k string) string { return k })
+	graphcache.EnablePrefixIndex(c)
 	c.EnableSearchIndex(func(_ string, v string) search.Document { return search.Text(v) }, strings.Compare)
 
 	c.PutVertex("ns:a", "alpha")

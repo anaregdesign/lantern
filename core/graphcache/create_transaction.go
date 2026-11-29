@@ -63,18 +63,6 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 			return nil, errors.New("graphcache: Create requires finite nonzero weights and no contribution identity")
 		}
 	}
-	// Projection callbacks run outside exclusive locks and never during Apply.
-	c.mu.RLock()
-	extract, indexed := c.prefixExtract, c.headByTail != nil
-	c.mu.RUnlock()
-	projected := make(map[S]string)
-	if indexed {
-		for _, item := range items {
-			if _, known := projected[item.Head]; !known {
-				projected[item.Head] = extract(item.Head)
-			}
-		}
-	}
 	c.mu.Lock()
 	c.publicationGate.Lock()
 	owned := true
@@ -88,9 +76,6 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 			c.mu.Unlock()
 		}
 	}()
-	if indexed != (c.headByTail != nil) {
-		return nil, errors.New("graphcache: head projection changed during staged Create")
-	}
 	now := c.applicationTime()
 	result := make([]CreateOutcome, len(items))
 	plans := make([]*stagedEdgeAddPlan[S], 0, len(items))
@@ -127,7 +112,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		after.values = []weightValue{{value: item.Weight, expiration: item.Expiration, hlc: ts}}
 		after.sum, after.lastFlushLen, after.lastHLC = item.Weight, 1, ts
 		after.noteExpirationLocked(item.Expiration)
-		plan := &stagedEdgeAddPlan[S]{key: key, before: before, after: after, headProjected: projected[item.Head]}
+		plan := &stagedEdgeAddPlan[S]{key: key, before: before, after: after}
 		if before != nil {
 			var ok bool
 			plan.tailID, plan.headID, ok = c.edges.lookupIDs(item.Tail, item.Head)
@@ -179,13 +164,13 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 			c.edges.edgeCount++
 			c.edges.mu.Unlock()
 			plan.created = true
-			if indexed {
+			if c.headByTail != nil {
 				index := c.headByTail[plan.tailID]
 				if index == nil {
 					index = newHeadIndex()
 					c.headByTail[plan.tailID] = index
 				}
-				index.insert(plan.headID, plan.headProjected)
+				index.insert(plan.headID, c.prefixKeys.encode(plan.key.Head))
 			}
 		}
 		c.reconcileEdgeCausalUsageLocked(plan.key)

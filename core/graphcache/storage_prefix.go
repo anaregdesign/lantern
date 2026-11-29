@@ -74,12 +74,11 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 	return keys, candidates != 0, ctx.Err()
 }
 
-// EnableStorageKeyPrefixIndex declares that extract returns the exact ordered
-// key projection encoded by the graphstore Rows. A detached staging graph uses
-// a radix until its generation is published. Bound serving graphs use the
-// database's existing ordered Vertex and Edge keys.
-func (c *GraphCache[S, T]) EnableStorageKeyPrefixIndex(extract func(S) string) {
-	c.EnablePrefixIndex(extract)
+// EnableStorageKeyPrefixIndex enables prefix operations when the graphstore
+// Rows encode the exact string key bytes in lexicographic order. A detached
+// staging graph uses a radix until its generation is published.
+func EnableStorageKeyPrefixIndex[S ~string, T any](c *GraphCache[S, T]) {
+	EnablePrefixIndex(c)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.storagePrefixOrder = true
@@ -104,7 +103,7 @@ func (c *GraphCache[S, T]) walkVertexPrefix(ctx context.Context, prefix, after s
 		return
 	}
 	c.walkStoredVertexKeys(ctx, prefix, after, inclusive, reverse, edges, func(key S) bool {
-		return visit(c.prefixExtract(key))
+		return visit(c.prefixKeys.encode(key))
 	})
 }
 
@@ -137,7 +136,7 @@ func (c *GraphCache[S, T]) walkStoredVertexKeys(ctx context.Context, prefix, aft
 				if err != nil {
 					return err
 				}
-				projected := c.prefixExtract(key)
+				projected := c.prefixKeys.encode(key)
 				if edges && !scope.Vertex(projected) {
 					continue
 				}
@@ -169,7 +168,7 @@ func (c *GraphCache[S, T]) walkStoredTailHeads(ctx context.Context, tail S, tail
 				if err != nil {
 					return err
 				}
-				projected := c.prefixExtract(head)
+				projected := c.prefixKeys.encode(head)
 				if !scope.Edge(tailProj, projected) {
 					continue
 				}

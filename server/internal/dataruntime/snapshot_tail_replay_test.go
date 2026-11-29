@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -175,7 +176,10 @@ func TestSnapshotTailReplayFinishesAndClaimsFromOriginalCut(t *testing.T) {
 }
 
 func TestSnapshotTailReplayRejectsEvictedOriginalCut(t *testing.T) {
-	t.Run("before Snapshot finish", func(t *testing.T) {
+	run := func(name string, test func(*testing.T)) {
+		t.Run(name, func(t *testing.T) { synctest.Test(t, test) })
+	}
+	run("before Snapshot finish", func(t *testing.T) {
 		fixture := newSnapshotTailReplayFixture(t, maxSnapshotTailEntries)
 		auth := newSnapshotTailAdmissionFixture(t, 1)
 		original, _ := auth.context(t, 0, 10*time.Second)
@@ -194,36 +198,54 @@ func TestSnapshotTailReplayRejectsEvictedOriginalCut(t *testing.T) {
 			return nil
 		}}
 		err := fixture.replica.Snapshot(WithReplicationTailMetadata(original, []string{"reserve"}, responseHeader), &pb.SnapshotRequest{}, recorder)
-		if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "replay_unavailable") {
-			t.Fatalf("evicted original cut finished Snapshot: %v", err)
-		}
+		assertSnapshotTailDiagnostic(t, err, "finish", "replay_unavailable", "log_boundary")
 		if first, _ := fixture.log.FirstSeq(); first != 10 {
 			t.Fatalf("original cut was not evicted: retained first=%d, want 10", first)
 		}
 		waitSnapshotTailStopped(t, tail)
 		assertSnapshotTailEmpty(t, fixture.replica)
 	})
-	t.Run("between finish and claim", func(t *testing.T) {
-		fixture := newSnapshotTailReplayFixture(t, 2*maxSnapshotTailEntries)
-		auth := newSnapshotTailAdmissionFixture(t, 1)
-		original, cancel := auth.context(t, 0, 10*time.Second)
-		token, header, tail := reserveSnapshotTail(t, fixture.replica, original)
-		defer tail.Close()
-		cancel()
-		appendSnapshotTailReplayWrites(t, fixture, maxSnapshotTailEntries+1)
-		requireSnapshotTailReplayStandby(t, tail)
-		appendSnapshotTailReplayWrites(t, fixture, maxSnapshotTailEntries)
-		if first, _ := fixture.log.FirstSeq(); first != 10 {
-			t.Fatalf("original cut was not evicted: retained first=%d, want 10", first)
-		}
-		current, _ := auth.context(t, 0, 10*time.Second)
-		claimed, err := snapshotTailReplayClaim(t, fixture, current, token, header, tail.fault)
-		if claimed != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "replay_unavailable") {
-			t.Fatalf("claim reopened an evicted original cut: claimed=%t err=%v", claimed != nil, err)
-		}
-		tail.Close()
-		assertSnapshotTailEmpty(t, fixture.replica)
-	})
+	for _, tc := range []struct {
+		name         string
+		cleanupFirst bool
+		guard        string
+		terminal     snapshotTailReason
+	}{
+		{"claim before cleanup", false, "replay_unavailable", "log_boundary"},
+		{"cleanup before claim", true, "reservation_missing", "unknown"},
+	} {
+		run("between finish and claim/"+tc.name, func(t *testing.T) {
+			fixture := newSnapshotTailReplayFixture(t, 2*maxSnapshotTailEntries)
+			auth := newSnapshotTailAdmissionFixture(t, 1)
+			original, cancel := auth.context(t, 0, 10*time.Second)
+			token, header, tail := reserveSnapshotTail(t, fixture.replica, original)
+			defer tail.Close()
+			cancel()
+			appendSnapshotTailReplayWrites(t, fixture, maxSnapshotTailEntries+1)
+			requireSnapshotTailReplayStandby(t, tail)
+			appendSnapshotTailReplayWrites(t, fixture, maxSnapshotTailEntries)
+			if first, _ := fixture.log.FirstSeq(); header.GetCutoffLocalSeq() != 8 || first != 10 {
+				t.Fatalf("original cut=%d, retained first=%d, want 8 and 10", header.GetCutoffLocalSeq(), first)
+			}
+			// Blocking on the watcher lets its cleanup tick run in fake time.
+			// Otherwise the claim runs at the eviction instant with the owner still present.
+			if tc.cleanupFirst {
+				waitSnapshotTailStopped(t, tail)
+				if tail.terminal != "log_boundary" {
+					t.Fatalf("watcher closed the evicted tail with terminal %q", tail.terminal)
+				}
+				assertSnapshotTailEmpty(t, fixture.replica)
+			}
+			current, _ := auth.context(t, 0, 10*time.Second)
+			claimed, err := snapshotTailReplayClaim(t, fixture, current, token, header, tail.fault)
+			if claimed != nil {
+				t.Fatal("claim reopened the evicted original cut")
+			}
+			assertSnapshotTailDiagnostic(t, err, "claim", tc.guard, tc.terminal)
+			waitSnapshotTailStopped(t, tail)
+			assertSnapshotTailEmpty(t, fixture.replica)
+		})
+	}
 }
 
 func TestSnapshotTailReplayPreservesPeerCursorAndGenerationGuards(t *testing.T) {

@@ -156,19 +156,6 @@ func (c *GraphCache[S, T]) prepareEdgeDelete(
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Delete requires a publication gate")
 	}
-	// A user-supplied projection may call a point reader. Capture the stable
-	// init-time extractor, then execute it before taking either exclusive lock.
-	c.mu.RLock()
-	extract := c.prefixExtract
-	c.mu.RUnlock()
-	var projected map[EdgeKey[S]]string
-	if extract != nil {
-		projected = make(map[EdgeKey[S]]string, len(keys))
-		for _, key := range keys {
-			projected[key] = extract(key.Head)
-		}
-	}
-
 	c.mu.Lock()
 	c.publicationGate.Lock()
 	owned := true
@@ -184,7 +171,7 @@ func (c *GraphCache[S, T]) prepareEdgeDelete(
 		}
 	}()
 	var err error
-	stage, err = c.prepareStagedEdgeDeleteLockedWithCapacity(ctx, keys, ts, expiration, c.applicationTime(), projected, strict, stored)
+	stage, err = c.prepareStagedEdgeDeleteLockedWithCapacity(ctx, keys, ts, expiration, c.applicationTime(), strict, stored)
 	if err != nil {
 		return nil, err
 	}

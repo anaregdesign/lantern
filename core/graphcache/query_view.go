@@ -190,8 +190,8 @@ func walkViewRanges(ctx context.Context, view *QueryView, prefix, after string, 
 // queryProjection uses the same projection as range seeks and never interprets
 // OIDC identity, Role membership, or authorization policy.
 func (c *GraphCache[S, T]) queryProjection(key S) string {
-	if c.prefixExtract != nil {
-		return c.prefixExtract(key)
+	if c.prefixKeys != nil {
+		return c.prefixKeys.encode(key)
 	}
 	projected, _ := any(key).(string)
 	return projected

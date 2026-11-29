@@ -108,7 +108,7 @@ func TestDeleteEdgeContributionAbsentStillConsumesCapacityAndExpiryReclaimsIt(t 
 
 func TestDeleteEdgeContributionStagesAndRestoresExactState(t *testing.T) {
 	cache := NewGraphCacheWithStaging[string, string](time.Hour)
-	cache.EnablePrefixIndex(func(s string) string { return s })
+	EnablePrefixIndex(cache)
 	deadline := time.Now().Add(time.Hour)
 	a := EdgeContributionKey[string]{Tail: "tail", Head: "head", ContribID: ContribID{1}}
 	b := EdgeContributionKey[string]{Tail: "tail", Head: "head", ContribID: ContribID{2}}
@@ -183,7 +183,7 @@ func TestEdgeContributionDeleteTransactionLifecycle(t *testing.T) {
 		for _, action := range []string{"prepare commit", "prepare abort", "begin commit", "begin abort"} {
 			t.Run(mode+"/"+action, func(t *testing.T) {
 				c := NewGraphCacheWithStaging[string, string](time.Hour)
-				c.EnablePrefixIndex(identityExtract)
+				EnablePrefixIndex(c)
 				expiration := time.Now().Add(time.Hour)
 				key := EdgeContributionKey[string]{Tail: "tail", Head: "head", ContribID: ContribID{1}}
 				if !c.AddEdgeWithExpirationContrib(key.Tail, key.Head, 2, expiration, key.ContribID) {

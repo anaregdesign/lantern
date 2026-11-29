@@ -30,7 +30,7 @@ func TestQueryView(t *testing.T) {
 
 func TestQueryViewTraversalSharesWeightsButExcludesPaths(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.AddEdge("visible:seed", "visible:a", 3)
 	c.AddEdge("visible:seed", "visible:blocked:a", 1000)
 	c.AddEdge("visible:seed", "hidden:bridge", 1000)
@@ -112,7 +112,7 @@ func TestQueryViewTraversalSharesWeightsButExcludesPaths(t *testing.T) {
 
 func TestQueryViewTraversalBoundsRejectedAdjacencyWork(t *testing.T) {
 	c := NewGraphCache[string, int](time.Hour)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.AddEdge("visible:seed", "hidden:a", 1)
 	c.AddEdge("visible:seed", "hidden:b", 1)
 	ranges := []KeyRange{{"visible:", "visible;"}}
@@ -135,7 +135,7 @@ func TestQueryViewTraversalBoundsRejectedAdjacencyWork(t *testing.T) {
 
 func TestQueryViewSharedStatisticsAfterMaintenanceAndRestore(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	exp := time.Now().Add(time.Hour)
 	check := func(c *GraphCache[string, string]) {
 		t.Helper()
@@ -171,7 +171,7 @@ func TestQueryViewSharedStatisticsAfterMaintenanceAndRestore(t *testing.T) {
 	view, _ := NewQueryView(ranges, ranges)
 	ctx := WithQueryView(context.Background(), view)
 	restored := NewGraphCache[string, string](time.Hour)
-	restored.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(restored)
 	replayReplicationSnapshot(restored, c.SnapshotReplication())
 	check(restored)
 	for _, weighting := range []EdgeWeighting{WeightingTFIDF, WeightingBM25} {
@@ -188,7 +188,7 @@ func TestQueryViewSharedStatisticsAfterMaintenanceAndRestore(t *testing.T) {
 
 func TestQueryViewScanCountDelete(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	for _, key := range []string{"data:a:1", "data:a:2", "data:a:private:1", "data:a:private:2", "data:a:z", "data:b:1", "data:日本:1", "sys:1"} {
 		c.PutVertex(key, key)
 	}
@@ -240,7 +240,7 @@ func TestQueryViewScanCountDelete(t *testing.T) {
 func TestQueryViewEdgeScanDelete(t *testing.T) {
 	for _, indexed := range []bool{true, false} {
 		c := NewGraphCache[string, string](time.Minute)
-		c.EnablePrefixIndex(identityExtract)
+		EnablePrefixIndex(c)
 		c.AddEdgesWithExpiration([]EdgeItem[string]{{Tail: "data:a:1", Head: "data:a:private:1", Weight: 100}, {Tail: "data:a:1", Head: "data:a:2", Weight: 2}, {Tail: "data:b:1", Head: "data:a:2", Weight: 3}, {Tail: "data:a:2", Head: "data:a:3", Weight: 4}})
 		if !indexed {
 			c.headByTail = nil
@@ -268,7 +268,7 @@ func TestQueryViewEdgeScanDelete(t *testing.T) {
 func TestQueryViewRetainedDanglingSourcesNeverCreatePaths(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
 	c.RetainDanglingEdgeHistory()
-	c.EnablePrefixIndex(identityExtract)
+	EnablePrefixIndex(c)
 	c.PutVertex("visible:seed", "seed")
 	c.PutVertex("visible:a", "allowed")
 	c.PutVertex("visible:unreachable", "behind missing bridge")

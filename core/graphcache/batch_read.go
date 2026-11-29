@@ -7,14 +7,18 @@ import (
 )
 
 // VisitVertices reads the requested keys in order under one graph cut and TTL
-// sample. The visitor may copy values and must not reenter the cache.
+// sample. A load error stops the visit before the unreadable key. The visitor
+// may copy values and must not reenter the cache.
 func (c *GraphCache[S, T]) VisitVertices(ctx context.Context, keys []S, visit func(S, T, bool)) error {
 	if len(keys) == 1 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		// A single key needs only the ordinary point read.
-		value, found := c.GetVertex(keys[0])
+		value, found, err := c.ReadVertex(keys[0])
+		if err != nil {
+			return err
+		}
 		visit(keys[0], value, found)
 		return c.StorageError()
 	}
@@ -25,7 +29,10 @@ func (c *GraphCache[S, T]) VisitVertices(ctx context.Context, keys []S, visit fu
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		value, found := c.vertices.GetAt(key, now)
+		value, found, err := c.vertices.GetAtChecked(key, now)
+		if err != nil {
+			return err
+		}
 		visit(key, value, found)
 	}
 	return c.StorageError()

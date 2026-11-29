@@ -1,7 +1,9 @@
 package graphcache
 
 import (
+	"errors"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -32,6 +34,51 @@ func TestVisitVerticesSharesTTLAcrossTheBatch(t *testing.T) {
 		}
 		if _, found := c.GetVertex("a"); found {
 			t.Fatal("later read returned expired Vertex")
+		}
+	})
+}
+
+func TestVisitVerticesColdReadError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewGraphCacheWithStaging[string, string](time.Hour)
+		loadErr := errors.New("unreadable Vertex")
+		var loaded []string
+		c.vertices.SetValueLoader(func(key string, _ time.Time) (string, error) {
+			loaded = append(loaded, key)
+			if key == "failed" {
+				return "", loadErr
+			}
+			return key + " value", nil
+		})
+		for _, key := range []string{"expired", "live", "failed", "later"} {
+			var expiry time.Time
+			if key == "expired" {
+				expiry = time.Now().Add(time.Minute)
+			}
+			if err := c.PutVertexWithExpiration(key, key+" value", expiry); err != nil {
+				t.Fatal(err)
+			}
+			c.vertices.ReleaseValue(key)
+		}
+		time.Sleep(time.Minute)
+
+		var visited []string
+		visit := func(key, value string, found bool) {
+			visited = append(visited, key)
+			if found != (key == "live") || (found && value != "live value") {
+				t.Errorf("visit(%q) = %q, %t", key, value, found)
+			}
+		}
+		err := c.VisitVertices(t.Context(), []string{"missing", "expired", "live", "failed", "later"}, visit)
+		if !errors.Is(err, loadErr) || !slices.Equal(loaded, []string{"live", "failed"}) ||
+			!slices.Equal(visited, []string{"missing", "expired", "live"}) {
+			t.Fatalf("batch: loaded=%v, visited=%v, err=%v", loaded, visited, err)
+		}
+
+		loaded, visited = nil, nil
+		err = c.VisitVertices(t.Context(), []string{"failed"}, visit)
+		if !errors.Is(err, loadErr) || !slices.Equal(loaded, []string{"failed"}) || len(visited) != 0 {
+			t.Fatalf("single: loaded=%v, visited=%v, err=%v", loaded, visited, err)
 		}
 	})
 }

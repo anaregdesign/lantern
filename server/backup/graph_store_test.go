@@ -157,3 +157,82 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 		t.Fatalf("preview %+v, %v", preview, err)
 	}
 }
+
+func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
+	for _, failure := range []string{"stage sync", "publication sync", "prune", "prune sync"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := t.Context()
+			cfg := testConfig(t.TempDir())
+			cfg.Retain = 1
+			b := testBackupper(t, cfg)
+			old, err := b.BackupNow(ctx)
+			if err != nil || old.PointID == 0 {
+				t.Fatalf("prepare recovery point: %+v, %v", old, err)
+			}
+
+			injected := errors.New("injected backup boundary failure")
+			realFS := b.fs
+			newDirectorySyncs := 0
+			b.fs.syncPointDir = func(path string) error {
+				if path != cfg.Dir && failure == "stage sync" {
+					return injected
+				}
+				if path == cfg.Dir {
+					newDirectorySyncs++
+					if (failure == "publication sync" && newDirectorySyncs == 1) ||
+						(failure == "prune sync" && newDirectorySyncs == 2) {
+						return injected
+					}
+				}
+				return realFS.syncPointDir(path)
+			}
+			if failure == "prune" {
+				b.fs.removePoint = func(string) error { return injected }
+			}
+
+			result, err := b.BackupNow(ctx)
+			b.fs = realFS
+			points, listErr := b.graphPoints(ctx)
+			if listErr != nil {
+				t.Fatal(listErr)
+			}
+			switch failure {
+			case "stage sync":
+				if !errors.Is(err, injected) || errors.Is(err, ErrPublicationUncertain) ||
+					result != (Stats{}) || len(points) != 1 || points[0].id != old.PointID {
+					t.Fatalf("rejected backup returned %+v, %v, points %+v", result, err, points)
+				}
+				return
+			case "publication sync":
+				if !errors.Is(err, injected) || !errors.Is(err, ErrPublicationUncertain) ||
+					result.RetentionError != nil || result.Bytes != 0 || len(points) != 2 {
+					t.Fatalf("uncertain backup returned %+v, %v, points %+v", result, err, points)
+				}
+			default:
+				wantPoints := 2
+				if failure == "prune sync" {
+					wantPoints = 1
+				}
+				if err != nil || !errors.Is(result.RetentionError, injected) || result.Bytes <= 0 ||
+					result.Members != 2 || len(points) != wantPoints {
+					t.Fatalf("published backup returned %+v, %v, points %+v", result, err, points)
+				}
+			}
+			if result.PointID <= old.PointID || points[0].id != result.PointID {
+				t.Fatalf("new recovery point ID missing: %+v, points %+v", result, points)
+			}
+
+			if err := b.RetryRetention(ctx); err != nil {
+				t.Fatal(err)
+			}
+			points, err = b.graphPoints(ctx)
+			if err != nil || len(points) != 1 || points[0].id != result.PointID {
+				t.Fatalf("cleanup retry changed the published point: %+v, %v", points, err)
+			}
+			path := filepath.Join(cfg.Dir, points[0].name)
+			if _, _, _, err := loadGraphPoint(ctx, path, cfg.InstanceID, result.PointID, cfg.NamespaceFormat); err != nil {
+				t.Fatal("retained point cannot be verified", err)
+			}
+		})
+	}
+}

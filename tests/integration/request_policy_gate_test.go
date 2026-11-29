@@ -136,7 +136,7 @@ func TestRequestPolicyRealConnectCursorSurvivesClampAndKeepsSecurityBinding(t *t
 	}
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
 	svc := service.NewLanternService(cache).WithDataNamespace().WithRequestPolicySource(owner)
-	cache.EnablePrefixIndex(func(key string) string { return key })
+	graphcache.EnablePrefixIndex(cache)
 	validator := provider.NewValidationInterceptor(provider.ValidationLimits{}).WithRequestPolicySource(owner)
 	srv := newConnectTestServer(t, svc, nil, validator.ConnectInterceptor())
 	raw := graphv1connect.NewLanternServiceClient(h2cClient(), srv.url)

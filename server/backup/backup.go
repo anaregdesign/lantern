@@ -46,6 +46,10 @@ type Config struct {
 type Stats struct {
 	Members int
 	Bytes   int64
+	// PointID identifies the recovery point once its directory is renamed.
+	// A publication error can leave this ID pending a successful directory sync.
+	PointID        uint64
+	RetentionError error
 }
 
 // Backupper owns periodic/manual/final production.
@@ -111,9 +115,8 @@ func (b *Backupper) Run(ctx context.Context) error {
 }
 
 // BackupNow writes a physical recovery point immediately and returns its
-// stats. It is the one-shot the periodic loop runs each tick, exposed so an
-// operator- or test-driven backup reuses the same persistence and retention
-// path.
+// stats. A published point may also report a RetentionError. Use
+// RetryRetention to retry that cleanup without creating another point.
 func (b *Backupper) BackupNow(ctx context.Context) (Stats, error) {
 	return b.backupOnceWithSource(ctx, "manual")
 }

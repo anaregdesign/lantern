@@ -24,7 +24,7 @@ func assertTransactionPanics(t *testing.T, operation func()) {
 
 func newVertexTransactionTestCache() *GraphCache[string, string] {
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	c.EnablePrefixIndex(func(key string) string { return key })
+	EnablePrefixIndex(c)
 	c.EnableSearchIndex(
 		func(_ string, value string) search.Document { return search.Text(value) },
 		strings.Compare,
