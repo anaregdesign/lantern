@@ -1597,8 +1597,7 @@ type LocalCommunityParams struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// max_size is an UPPER BOUND on community size — NOT an exact count. The
 	// sweep stops at the conductance minimum, which may come before max_size.
-	// 0 = unbounded (the sweep alone decides). (The PPR family's top_n by
-	// contrast always returns exactly N regardless of the natural boundary.)
+	// Zero uses the configured Server traversal result limit.
 	MaxSize uint32 `protobuf:"varint,1,opt,name=max_size,json=maxSize,proto3" json:"max_size,omitempty"`
 	// restart_prob (α) — locality knob, same semantics and defaults as
 	// PprParams.restart_prob: higher α → tighter, more seed-proximate
@@ -1699,8 +1698,8 @@ func (x *LocalCommunityParams) GetObjective() Objective {
 // semantics, which is why neither knob exists here.
 type PprParams struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// top_n caps the star to the top-N vertices by mass. 0 = every
-	// positive-mass vertex. (Formerly the overloaded "k".)
+	// top_n caps the number of non-seed vertices ranked by mass.
+	// Zero uses the configured Server traversal result limit.
 	TopN uint32 `protobuf:"varint,1,opt,name=top_n,json=topN,proto3" json:"top_n,omitempty"`
 	// restart_prob (α) is the teleport-to-seed probability — the locality
 	// knob: higher α (≈0.5) yields a tighter, seed-proximate set, lower α

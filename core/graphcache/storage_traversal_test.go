@@ -237,6 +237,13 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 	}
 	ctx = WithQueryView(ctx, scope)
 	keep := func(key string) bool { return strings.HasPrefix(key, "head:") }
+	if result, err := ram.PersonalizedPageRankContext(ctx, "origin", -1, DefaultPPRAlpha, DefaultPPREpsilon, WeightingRaw, keep); result != nil || !errors.Is(err, ErrInvalidPPRResultLimit) {
+		t.Fatalf("RAM PageRank with negative limit returned %v, %v", result, err)
+	}
+	reader := NewStoredTraversal(rows, view, now, scope, PPRWorkBudget{})
+	if result, err := reader.PageRank(ctx, "origin", "head:", -1, DefaultPPRAlpha, DefaultPPREpsilon); result != nil || !errors.Is(err, ErrInvalidPPRResultLimit) {
+		t.Fatalf("stored PageRank with negative limit returned %v, %v", result, err)
+	}
 	for _, tc := range []struct {
 		name      string
 		weighting EdgeWeighting
@@ -261,13 +268,19 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 				!maps.EqualFunc(wantExpires, gotExpires, func(a, b map[string]time.Time) bool { return maps.EqualFunc(a, b, time.Time.Equal) }) {
 				t.Fatalf("stored BFS=%v %v err=%v, want %v %v", got, gotExpires, err, want, wantExpires)
 			}
-			want, err = ram.PersonalizedPageRankContext(ctx, "origin", 10, DefaultPPRAlpha, DefaultPPREpsilon, tc.weighting, keep)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err = newReader().PageRank(ctx, "origin", "head:", 10, DefaultPPRAlpha, DefaultPPREpsilon)
-			if err != nil || !maps.Equal(want.Vertices, got.Vertices) || !maps.Equal(want.Edges["origin"], got.Edges["origin"]) {
-				t.Fatalf("stored PageRank=%v err=%v, want %v", got, err, want)
+			for _, limit := range []int{0, 1, 10} {
+				want, err = ram.PersonalizedPageRankContext(ctx, "origin", limit, DefaultPPRAlpha, DefaultPPREpsilon, tc.weighting, keep)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err = newReader().PageRank(ctx, "origin", "head:", limit, DefaultPPRAlpha, DefaultPPREpsilon)
+				if err != nil || !maps.Equal(want.Vertices, got.Vertices) || !maps.Equal(want.Edges["origin"], got.Edges["origin"]) {
+					t.Fatalf("stored PageRank(%d)=%v err=%v, want %v", limit, got, err, want)
+				}
+				members := len(got.Edges["origin"])
+				if members == 0 || (limit > 0 && members != limit) {
+					t.Fatalf("PageRank(%d) returned %d non-seed results", limit, members)
+				}
 			}
 			// With no prefix the sweep reuses the push rows. With "head:" it
 			// has to add the otherwise excluded edges back to the seed.

@@ -142,8 +142,7 @@ pub struct BfsParams {
 pub struct LocalCommunityParams {
     /// max_size is an UPPER BOUND on community size — NOT an exact count. The
     /// sweep stops at the conductance minimum, which may come before max_size.
-    /// 0 = unbounded (the sweep alone decides). (The PPR family's top_n by
-    /// contrast always returns exactly N regardless of the natural boundary.)
+    /// Zero uses the configured Server traversal result limit.
     #[prost(uint32, tag = "1")]
     pub max_size: u32,
     /// restart_prob (α) — locality knob, same semantics and defaults as
@@ -181,8 +180,8 @@ pub struct LocalCommunityParams {
 /// semantics, which is why neither knob exists here.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct PprParams {
-    /// top_n caps the star to the top-N vertices by mass. 0 = every
-    /// positive-mass vertex. (Formerly the overloaded "k".)
+    /// top_n caps the number of non-seed vertices ranked by mass.
+    /// Zero uses the configured Server traversal result limit.
     #[prost(uint32, tag = "1")]
     pub top_n: u32,
     /// restart_prob (α) is the teleport-to-seed probability — the locality

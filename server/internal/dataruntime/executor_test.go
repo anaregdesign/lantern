@@ -2018,11 +2018,13 @@ func TestLanternService_FakeBackend_Illuminate_PPRRouting(t *testing.T) {
 	t.Run("explicit top_n above the operator cap is rejected", func(t *testing.T) {
 		fb := newSeeded()
 		svc := NewExecutor(fb).WithTraversalLimits(TraversalLimits{MaxResults: 1})
-		_, err := svc.Illuminate(context.Background(), &pb.IlluminateRequest{
-			Seed: "s", Params: &pb.IlluminateRequest_Ppr{Ppr: &pb.PprParams{TopN: 2}},
-		})
-		if got := connect.CodeOf(err); got != connect.CodeInvalidArgument {
-			t.Fatalf("Illuminate code = %v, want InvalidArgument (err=%v)", got, err)
+		for _, limit := range []uint32{2, math.MaxUint32} {
+			_, err := svc.Illuminate(context.Background(), &pb.IlluminateRequest{
+				Seed: "s", Params: &pb.IlluminateRequest_Ppr{Ppr: &pb.PprParams{TopN: limit}},
+			})
+			if got := connect.CodeOf(err); got != connect.CodeInvalidArgument {
+				t.Fatalf("Illuminate top_n=%d code=%v, want InvalidArgument (err=%v)", limit, got, err)
+			}
 		}
 	})
 

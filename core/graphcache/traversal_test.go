@@ -577,6 +577,23 @@ func TestGraphCache_PersonalizedPageRank(t *testing.T) {
 		}
 	})
 
+	t.Run("ZeroUsesBoundedDefault", func(t *testing.T) {
+		c := NewGraphCache[string, int](time.Hour)
+		for i := range DefaultPPRResultLimit + 1 {
+			c.AddEdge("seed", fmt.Sprintf("v%04d", i), 1)
+		}
+		g, err := c.PersonalizedPageRankContext(t.Context(), "seed", 0, DefaultPPRAlpha, 1e-7, WeightingRaw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := len(g.Edges["seed"]); n != DefaultPPRResultLimit || len(g.Vertices) != n+1 {
+			t.Fatalf("default PPR retained %d results and %d vertices", n, len(g.Vertices))
+		}
+		if _, retained := g.Vertices[fmt.Sprintf("v%04d", DefaultPPRResultLimit)]; retained {
+			t.Fatal("the last equal-mass key survived the default result cutoff")
+		}
+	})
+
 	t.Run("TopNCap", func(t *testing.T) {
 		c := NewGraphCache[string, int](time.Minute)
 		for i := 0; i < 10; i++ {

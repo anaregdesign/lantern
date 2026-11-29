@@ -301,9 +301,15 @@ func (r *StoredTraversal[V]) Neighbor(ctx context.Context, seed, headPrefix stri
 // PageRank runs forward-push on the pinned graph. Small rows are reused
 // for normalization and propagation. Large rows are scanned again as a
 // stream so fan-out cannot grow the normalizer's workspace.
+// topN bounds non-seed results. Zero uses DefaultPPRResultLimit, and a negative
+// limit returns ErrInvalidPPRResultLimit.
 func (r *StoredTraversal[V]) PageRank(ctx context.Context, seed, headPrefix string, topN int, alpha, epsilon float64) (*graph.Graph[string, V], error) {
 	g := graph.NewGraph[string, V]()
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	topN, err := pprResultLimit(topN)
+	if err != nil {
 		return nil, err
 	}
 	if !r.scope.Vertex(seed) {

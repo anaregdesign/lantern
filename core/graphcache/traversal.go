@@ -325,6 +325,9 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 
 // PPR (Personalized PageRank) defaults and guards (#801).
 const (
+	// DefaultPPRResultLimit bounds non-seed results when a Core caller passes zero.
+	DefaultPPRResultLimit = 1024
+
 	// DefaultPPRAlpha is the restart/teleport-to-seed probability used when a
 	// caller passes a non-positive (or out-of-range) alpha. 0.15 is the
 	// canonical PageRank damping complement — a broad, well-behaved locality.
@@ -384,6 +387,19 @@ func (b PPRWorkBudget) normalized() PPRWorkBudget {
 	return b
 }
 
+// ErrInvalidPPRResultLimit means a caller supplied a negative topN.
+var ErrInvalidPPRResultLimit = errors.New("graphcache: PPR result limit must be non-negative")
+
+func pprResultLimit(topN int) (int, error) {
+	if topN < 0 {
+		return 0, ErrInvalidPPRResultLimit
+	}
+	if topN == 0 {
+		return DefaultPPRResultLimit, nil
+	}
+	return topN, nil
+}
+
 // PersonalizedPageRank is the context-free convenience wrapper over
 // PersonalizedPageRankContext using context.Background(). See that method for
 // the full contract.
@@ -406,6 +422,9 @@ func (c *GraphCache[S, T]) PersonalizedPageRank(seed S, topN int, alpha, epsilon
 // probability (locality knob: higher = tighter, seed-proximate); epsilon the
 // residual threshold (smaller = more accurate, more work). Non-positive or
 // out-of-range alpha/epsilon fall back to DefaultPPRAlpha / DefaultPPREpsilon.
+//
+// topN bounds the number of non-seed vertices. Zero uses DefaultPPRResultLimit.
+// Negative limits return ErrInvalidPPRResultLimit.
 //
 // weighting transforms each transition affinity BEFORE row-normalization
 // (raw / tfidf / bm25, via the shared scoreEdge kernel) so BM25-weighted PPR
@@ -438,6 +457,11 @@ func (c *GraphCache[S, T]) PersonalizedPageRankWithWorkBudgetContext(ctx context
 		return nil, err
 	}
 
+	topN, err := pprResultLimit(topN)
+	if err != nil {
+		return nil, err
+	}
+
 	view := queryViewFromContext(ctx)
 	if view != nil && !view.Vertex(c.queryProjection(seed)) {
 		return g, nil
@@ -464,9 +488,7 @@ func (c *GraphCache[S, T]) PersonalizedPageRankWithWorkBudgetContext(ctx context
 		}
 		scores[key] = float32(mass)
 	}
-	if topN > 0 {
-		scores = scores.TopStable(topN, stableKeyLess[S])
-	}
+	scores = scores.TopStable(topN, stableKeyLess[S])
 	if len(scores) > 0 {
 		row := make(map[S]float32, len(scores))
 		for key, mass := range scores {

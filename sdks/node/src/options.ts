@@ -36,8 +36,8 @@ export interface BfsOptions {
  */
 export interface PprOptions {
   /**
-   * Cap the star to the top-N vertices by mass (0 = every positive-mass
-   * vertex). Formerly the overloaded `k`.
+   * Cap the number of non-seed vertices ranked by mass.
+   * Zero uses the configured server traversal result limit.
    */
   topN?: number;
   /**

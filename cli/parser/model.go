@@ -107,13 +107,13 @@ type Bfs struct {
 
 // Pagerank backs the pagerank family verb (#975):
 // `pagerank <seed> [top_n] [restart_prob=…] [epsilon=…] [weighting=…] [prefix=…]`.
-// TopN is an optional positional int (default 10; 0 = every positive-mass
-// vertex). RestartProb/Epsilon default to 0, which the server resolves to
+// TopN defaults to 10. An explicit zero uses the server result limit.
+// RestartProb/Epsilon default to 0, which the server resolves to
 // α=0.15 / ε=1e-4. Personalized PageRank returns a relevance star, so it has no
 // reduction/objective knob.
 type Pagerank struct {
 	Seed        string
-	TopN        uint32  // cap the star to the top-N by mass (default 10; 0 = all)
+	TopN        uint32  // cap the star by mass (default 10, zero uses the server limit)
 	RestartProb float32 // restart prob α; 0 (default) = server default 0.15 (#801)
 	Epsilon     float32 // residual threshold ε; 0 (default) = server default 1e-4 (#801)
 	Weighting   string  // "raw" | "tfidf" | "bm25" (default: "raw")

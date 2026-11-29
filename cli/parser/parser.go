@@ -641,8 +641,8 @@ func BfsParam(s *Source) (*Bfs, error) {
 //
 //	pagerank <seed> [top_n] [restart_prob=<float>] [epsilon=<float>] [weighting=raw|tfidf|bm25] [prefix=<string>]
 //
-// Only <seed> is required. top_n is an optional positional integer (default 10;
-// 0 = every positive-mass vertex) that may also be supplied as top_n=. The
+// Only <seed> is required. top_n is an optional positional integer that may also
+// be supplied as top_n=. It defaults to 10. Zero uses the server result limit. The
 // locality knobs restart_prob (α) and epsilon (ε) default to 0, which the server
 // resolves to α=0.15 / ε=1e-4. Personalized PageRank returns a relevance star,
 // so it has NO reduction or objective knob — passing either is an unknown-key

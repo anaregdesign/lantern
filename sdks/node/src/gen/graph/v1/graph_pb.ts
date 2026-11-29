@@ -307,8 +307,7 @@ export type LocalCommunityParams = Message<"graph.v1.LocalCommunityParams"> & {
   /**
    * max_size is an UPPER BOUND on community size — NOT an exact count. The
    * sweep stops at the conductance minimum, which may come before max_size.
-   * 0 = unbounded (the sweep alone decides). (The PPR family's top_n by
-   * contrast always returns exactly N regardless of the natural boundary.)
+   * Zero uses the configured Server traversal result limit.
    *
    * @generated from field: uint32 max_size = 1;
    */
@@ -376,8 +375,8 @@ export const LocalCommunityParamsSchema: GenMessage<LocalCommunityParams> = /*@_
  */
 export type PprParams = Message<"graph.v1.PprParams"> & {
   /**
-   * top_n caps the star to the top-N vertices by mass. 0 = every
-   * positive-mass vertex. (Formerly the overloaded "k".)
+   * top_n caps the number of non-seed vertices ranked by mass.
+   * Zero uses the configured Server traversal result limit.
    *
    * @generated from field: uint32 top_n = 1;
    */

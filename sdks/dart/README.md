@@ -517,7 +517,7 @@ too-short input. It has no Flutter or state-management dependency.
 `illuminate` requires exactly one sealed traversal family:
 
 - `BfsOptions` requires positive `step` and `fanOut`.
-- `PprOptions(topN: 0)` retains every positive-mass vertex.
+- `PprOptions(topN: 0)` uses the configured server traversal result limit.
 - `LocalCommunityOptions(maxSize: 0)` lets the sweep choose its natural size.
 
 Nullable restart probability and epsilon preserve the server defaults;
