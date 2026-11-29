@@ -240,7 +240,7 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
-	c.vertices.DeleteMany(victims)
+	c.deleteVerticesLocked(victims, false)
 	// Prefix enumeration only discovers live identities; clear causal state
 	// for those exact victims in no-tombstone mode. Barrier-only identities
 	// are intentionally undiscoverable here and require exact Delete.
@@ -252,7 +252,7 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 	return victims, nil
 }
 
-// Collect first because on-eviction index updates take the radix write lock.
+// Collect first because deleting the selected vertices takes the radix write lock.
 func (c *GraphCache[S, T]) cachedPrefixDeleteVictimsLocked(ctx context.Context, prefix string, limit uint64) []S {
 	now := time.Now()
 	var victims []S

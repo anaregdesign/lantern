@@ -18,20 +18,20 @@ func TestLifecycleEffectVertexAtomicApplicationTime(t *testing.T) {
 			if err := c.PutVertexWithExpiration("existing", "original", live); err != nil {
 				t.Fatal(err)
 			}
-			items := []VertexItem[string, string]{{Key: "new", Value: "safe", Expiration: live, DenyLifecycleReduction: true}, {Key: "crossed", Value: "expired", Expiration: now, DenyLifecycleReduction: true}}
+			items := []VertexItem[string, string]{{Key: "new", Value: "safe", Expiration: live}, {Key: "crossed", Value: "expired", Expiration: now}}
 			var err error
 			switch mode {
 			case "local":
-				_, err = c.PutVerticesWithExpirationOutcomesChecked(items)
+				_, err = c.PutVerticesWithExpirationOutcomesChecked(items, denyEveryReduction(len(items)))
 			case "hlc":
-				_, err = c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 10})
+				_, err = c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 10}, denyEveryReduction(len(items)))
 			case "conditional":
-				_, err = c.PutVerticesWithExpirationIfAbsentOutcomesChecked(items)
+				_, err = c.PutVerticesWithExpirationIfAbsentOutcomesChecked(items, denyEveryReduction(len(items)))
 			case "conditional hlc":
-				_, err = c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 10})
+				_, err = c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 10}, denyEveryReduction(len(items)))
 			case "staged":
 				var tx *VertexPutTransaction[string, string]
-				tx, err = c.BeginVertexPut(items, hlc.Timestamp{WallNs: 10}, false)
+				tx, err = c.BeginVertexPut(items, hlc.Timestamp{WallNs: 10}, false, denyEveryReduction(len(items)))
 				if tx != nil {
 					tx.Abort()
 				}
@@ -53,29 +53,29 @@ func TestLifecycleEffectVertexShorteningDuplicatesAndCondition(t *testing.T) {
 	now := time.Now()
 	c.applicationClock = func() time.Time { return now }
 	put := func(items []VertexItem[string, string]) error {
-		_, err := c.PutVerticesWithExpirationOutcomesChecked(items)
+		_, err := c.PutVerticesWithExpirationOutcomesChecked(items, denyEveryReduction(len(items)))
 		return err
 	}
 	if err := put([]VertexItem[string, string]{{Key: "permanent", Value: "original"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := put([]VertexItem[string, string]{{Key: "permanent", Value: "replace", Expiration: now.Add(time.Hour), DenyLifecycleReduction: true}}); !errors.Is(err, ErrLifecycleEffectDenied) {
+	if err := put([]VertexItem[string, string]{{Key: "permanent", Value: "replace", Expiration: now.Add(time.Hour)}}); !errors.Is(err, ErrLifecycleEffectDenied) {
 		t.Fatal("permanent lifetime shortened", err)
 	}
 	if value, _ := c.GetVertex("permanent"); value != "original" {
 		t.Fatal("denied effect changed value")
 	}
-	items := []VertexItem[string, string]{{Key: "duplicate", Value: "long", Expiration: now.Add(time.Hour), DenyLifecycleReduction: true}, {Key: "duplicate", Value: "short", Expiration: now.Add(time.Minute), DenyLifecycleReduction: true}}
+	items := []VertexItem[string, string]{{Key: "duplicate", Value: "long", Expiration: now.Add(time.Hour)}, {Key: "duplicate", Value: "short", Expiration: now.Add(time.Minute)}}
 	if err := put(items); !errors.Is(err, ErrLifecycleEffectDenied) {
 		t.Fatal("request-order shortening ignored", err)
 	}
 	if _, live := c.GetVertex("duplicate"); live {
 		t.Fatal("duplicate rejection partially wrote")
 	}
-	if err := put([]VertexItem[string, string]{{Key: "growing", Value: "one", Expiration: now.Add(time.Minute), DenyLifecycleReduction: true}, {Key: "growing", Value: "two", Expiration: now.Add(time.Hour), DenyLifecycleReduction: true}}); err != nil {
+	if err := put([]VertexItem[string, string]{{Key: "growing", Value: "one", Expiration: now.Add(time.Minute)}, {Key: "growing", Value: "two", Expiration: now.Add(time.Hour)}}); err != nil {
 		t.Fatal("extension requires Delete", err)
 	}
-	outcomes, err := c.PutVerticesWithExpirationIfAbsentOutcomesChecked([]VertexItem[string, string]{{Key: "permanent", Value: "skipped", Expiration: now.Add(-time.Hour), DenyLifecycleReduction: true}})
+	outcomes, err := c.PutVerticesWithExpirationIfAbsentOutcomesChecked([]VertexItem[string, string]{{Key: "permanent", Value: "skipped", Expiration: now.Add(-time.Hour)}}, denyEveryReduction(1))
 	if err != nil || len(outcomes) != 1 || outcomes[0] != PutOutcomeConditionNotMet {
 		t.Fatal("condition miss invented delete effect", err)
 	}
@@ -87,12 +87,12 @@ func TestLifecycleEffectEdgeAtomicAndPermanentContributions(t *testing.T) {
 			now := time.Now()
 			c.applicationClock = func() time.Time { return now }
 			c.AddEdgeWithExpiration("tail", "head", 3, time.Time{})
-			items := []EdgeItem[string]{{Tail: "new", Head: "other", Weight: 1, Expiration: now.Add(time.Hour), DenyLifecycleReduction: true}, {Tail: "tail", Head: "head", Weight: 2, Expiration: now.Add(time.Hour), DenyLifecycleReduction: true}}
+			items := []EdgeItem[string]{{Tail: "new", Head: "other", Weight: 1, Expiration: now.Add(time.Hour)}, {Tail: "tail", Head: "head", Weight: 2, Expiration: now.Add(time.Hour)}}
 			var err error
 			if hlcMode {
-				_, err = c.PutEdgesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 10})
+				_, err = c.PutEdgesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 10}, denyEveryReduction(len(items)))
 			} else {
-				_, err = c.PutEdgesWithExpirationOutcomesChecked(items)
+				_, err = c.PutEdgesWithExpirationOutcomesChecked(items, denyEveryReduction(len(items)))
 			}
 			if !errors.Is(err, ErrLifecycleEffectDenied) {
 				t.Fatal("permanent edge lifetime shortened", err)
@@ -108,14 +108,22 @@ func TestLifecycleEffectEdgeAtomicAndPermanentContributions(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
 	now := time.Now()
 	c.applicationClock = func() time.Time { return now }
-	duplicate := []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1, Expiration: now.Add(time.Hour), DenyLifecycleReduction: true}, {Tail: "a", Head: "b", Weight: 2, Expiration: now.Add(time.Minute), DenyLifecycleReduction: true}}
-	if _, err := c.PutEdgesWithExpirationOutcomesChecked(duplicate); !errors.Is(err, ErrLifecycleEffectDenied) {
+	duplicate := []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1, Expiration: now.Add(time.Hour)}, {Tail: "a", Head: "b", Weight: 2, Expiration: now.Add(time.Minute)}}
+	if _, err := c.PutEdgesWithExpirationOutcomesChecked(duplicate, denyEveryReduction(len(duplicate))); !errors.Is(err, ErrLifecycleEffectDenied) {
 		t.Fatal("duplicate edge shortening ignored", err)
 	}
 	if _, live := c.GetVertex("a"); live {
 		t.Fatal("duplicate denial created endpoint")
 	}
-	if _, err := c.PutEdgesWithExpirationOutcomesChecked([]EdgeItem[string]{{Tail: "expired", Head: "head", Weight: 1, Expiration: now, DenyLifecycleReduction: true}}); !errors.Is(err, ErrLifecycleEffectDenied) {
+	if _, err := c.PutEdgesWithExpirationOutcomesChecked([]EdgeItem[string]{{Tail: "expired", Head: "head", Weight: 1, Expiration: now}}, denyEveryReduction(1)); !errors.Is(err, ErrLifecycleEffectDenied) {
 		t.Fatal("born-expired edge admitted", err)
 	}
+}
+
+func denyEveryReduction(count int) *WriteAdmission {
+	a := &WriteAdmission{}
+	for i := range count {
+		a.DenyReduction(i, count)
+	}
+	return a
 }

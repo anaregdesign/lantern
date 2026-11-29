@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +27,7 @@ func TestGraphMutationCommitAndAbort(t *testing.T) {
 			}
 			c.DeleteVertices([]string{"reuse"})
 			before := captureVertexTransactionState(c)
-			tx, err := c.BeginGraphMutation(context.Background(), []VertexItem[string, string]{{Key: "item", Value: "searchable", Expiration: now.Add(time.Hour)}}, []EdgeItem[string]{{Tail: "collection", Head: "item", Weight: 2, ContribID: ContribID{1}}, {Tail: "collection", Head: "item", Weight: 3, ContribID: ContribID{2}}}, hlc.Timestamp{WallNs: 20}, 0)
+			tx, err := c.BeginGraphMutation(context.Background(), []VertexItem[string, string]{{Key: "item", Value: "searchable", Expiration: now.Add(time.Hour)}}, []EdgeItem[string]{{Tail: "collection", Head: "item", Weight: 2, ContribID: ContribID{1}}, {Tail: "collection", Head: "item", Weight: 3, ContribID: ContribID{2}}}, hlc.Timestamp{WallNs: 20}, 0, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -87,7 +88,7 @@ func TestGraphMutationCancelAfterHiddenApplyRollsBackUnion(t *testing.T) {
 	tx, err := c.BeginGraphMutation(ctx,
 		[]VertexItem[string, string]{{Key: "new", Value: "hidden"}},
 		[]EdgeItem[string]{{Tail: "collection", Head: "new", Weight: 2, ContribID: ContribID{1}}},
-		hlc.Timestamp{WallNs: 1}, 0)
+		hlc.Timestamp{WallNs: 1}, 0, nil)
 	if tx != nil || !errors.Is(err, context.Canceled) {
 		t.Fatal(tx, err)
 	}
@@ -103,7 +104,7 @@ func TestGraphMutationCancelAfterHiddenApplyRollsBackUnion(t *testing.T) {
 func TestGraphMutationPreWALBudgetsAbortHiddenState(t *testing.T) {
 	for _, exclusive := range []bool{false, true} {
 		c := NewGraphCacheWithStaging[string, string](time.Hour)
-		tx, err := c.BeginGraphMutation(t.Context(), []VertexItem[string, string]{{Key: "a", Value: "value"}}, []EdgeItem[string]{{Tail: "a", Head: "a", Weight: 1, ContribID: ContribID{1}}}, hlc.Timestamp{WallNs: 1}, 0)
+		tx, err := c.BeginGraphMutation(t.Context(), []VertexItem[string, string]{{Key: "a", Value: "value"}}, []EdgeItem[string]{{Tail: "a", Head: "a", Weight: 1, ContribID: ContribID{1}}}, hlc.Timestamp{WallNs: 1}, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +133,7 @@ func TestGraphMutationSearchReplacementIsBounded(t *testing.T) {
 	tx, err := c.BeginGraphMutation(context.Background(),
 		[]VertexItem[string, string]{{Key: "a", Value: "a"}, {Key: "b", Value: "b"}},
 		[]EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1, ContribID: ContribID{1}}},
-		hlc.Timestamp{WallNs: 1}, 0)
+		hlc.Timestamp{WallNs: 1}, 0, nil)
 	if tx != nil {
 		tx.Abort()
 	}
@@ -159,7 +160,7 @@ func TestGraphMutationEndpointFailureLeavesWholeCallUnchanged(t *testing.T) {
 			item.Expiration = now.Add(-time.Second)
 			head = "item"
 		}
-		tx, err := c.BeginGraphMutation(context.Background(), []VertexItem[string, string]{item}, []EdgeItem[string]{{Tail: "collection", Head: head, Weight: 1, ContribID: ContribID{1}}}, hlc.Timestamp{WallNs: 20}, 0)
+		tx, err := c.BeginGraphMutation(context.Background(), []VertexItem[string, string]{item}, []EdgeItem[string]{{Tail: "collection", Head: head, Weight: 1, ContribID: ContribID{1}}}, hlc.Timestamp{WallNs: 20}, 0, nil)
 		if tx != nil || !errors.Is(err, ErrEdgeEndpointNotLive) {
 			t.Fatal(tx, err)
 		}
@@ -181,7 +182,7 @@ func TestGraphMutationProjectionConvergesAndDoesNotRevive(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if i == 0 && order[0] == 1 && len(tx.Result().Vertices.Accepted) != 0 {
+			if i == 0 && order[0] == 1 && slices.Contains(tx.Result().Vertices.Outcomes, PutOutcomeAppliedAndLive) {
 				t.Fatal("losing Vertex was accepted")
 			}
 			tx.Commit()
@@ -225,18 +226,18 @@ func TestGraphMutationPreparationReentryAndBounds(t *testing.T) {
 	c.EnableSearchIndex(func(_ string, value string) search.Document { c.GetVertex("observe"); return search.Text(value) }, strings.Compare)
 	vertices := []VertexItem[string, string]{{Key: "a", Value: "searchable"}, {Key: "b", Value: "target"}}
 	edges := []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1, ContribID: ContribID{1}}}
-	tx, err := c.BeginGraphMutation(context.Background(), vertices, edges, hlc.Timestamp{WallNs: 1}, 0)
+	tx, err := c.BeginGraphMutation(context.Background(), vertices, edges, hlc.Timestamp{WallNs: 1}, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tx.Commit()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if tx, err := c.BeginGraphMutation(ctx, vertices, edges, hlc.Timestamp{WallNs: 2}, 0); tx != nil || !errors.Is(err, context.Canceled) {
+	if tx, err := c.BeginGraphMutation(ctx, vertices, edges, hlc.Timestamp{WallNs: 2}, 0, nil); tx != nil || !errors.Is(err, context.Canceled) {
 		t.Fatal(tx, err)
 	}
 	for _, bad := range [][]VertexItem[string, string]{nil, {vertices[0], vertices[0]}, make([]VertexItem[string, string], GraphMutationMaxItems)} {
-		if tx, err := c.BeginGraphMutation(context.Background(), bad, edges, hlc.Timestamp{WallNs: 2}, 0); tx != nil || !errors.Is(err, ErrGraphMutationShape) {
+		if tx, err := c.BeginGraphMutation(context.Background(), bad, edges, hlc.Timestamp{WallNs: 2}, 0, nil); tx != nil || !errors.Is(err, ErrGraphMutationShape) {
 			t.Fatal(tx, err)
 		}
 	}
@@ -247,7 +248,7 @@ func TestGraphMutationPreparationReentryAndBounds(t *testing.T) {
 	bucket.values = make([]weightValue, GraphMutationMaxBucketRows+1)
 	bucket.mu.Unlock()
 	c.mu.Unlock()
-	if tx, err := c.BeginGraphMutation(context.Background(), vertices, edges, hlc.Timestamp{WallNs: 2}, 0); tx != nil || !errors.Is(err, ErrGraphMutationBudget) {
+	if tx, err := c.BeginGraphMutation(context.Background(), vertices, edges, hlc.Timestamp{WallNs: 2}, 0, nil); tx != nil || !errors.Is(err, ErrGraphMutationBudget) {
 		t.Fatal(tx, err)
 	}
 }

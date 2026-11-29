@@ -208,62 +208,40 @@ func (c *receiptCoordinator) commitEdgeDelete(ctx context.Context, call receiptE
 	s := c.service
 	pub := stagedPublication{service: s}
 	defer pub.leave()
-	if err := pub.enterLocal(ctx); err != nil {
-		return nil, err
-	}
-	if err := s.prepareLocalMutationLocked(); err != nil {
-		return nil, err
-	}
-	tx, err := c.store.Begin(time.Now())
-	if err != nil {
-		return nil, receiptStoreError(err)
-	}
-	defer tx.Abort()
-	prior, err := pub.originalReceipts(ctx, tx, intents)
+	prior, err := pub.admitLocal(ctx, c.store, intents, 0, 0)
 	if err != nil {
 		return nil, err
 	}
 	if prior != nil {
 		return receiptDeleteResponse(prior)
 	}
-	clockFloor, err := receiptClockFloor(tx)
-	if err != nil {
-		return nil, receiptStoreError(err)
-	}
-	if err := s.clock.RestoreFloor(clockFloor); err != nil {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("receipt Edge Delete clock floor: %w", err))
-	}
-
-	origin := s.clock.NodeID()
-	seq := s.origins.LocalSeq(origin) + 1 // prepareLocalMutationLocked rejected overflow.
+	origin, seq := pub.origin, pub.seq
 	ts, expiration, err := s.sampleDeleteStamp()
 	if err != nil {
 		return nil, err
 	}
-	graphTx, err := c.cache.PrepareEdgeDelete(keys, ts, expiration)
+	graphTx, err := c.prepareReceiptEdgeDelete(ctx, keys, ts, expiration, true)
 	if err != nil {
 		return nil, writeError(err)
 	}
-	defer graphTx.Abort()
+	pub.graph = graphTx
 	result := graphTx.Result()
-	deleted, err := checkedDeleteOutcomes(result.Existed, len(keys))
+	existed := result.Existed()
+	deleted, err := checkedDeleteOutcomes(existed, len(keys))
 	if err != nil {
 		return nil, err
 	}
 	results := make([][]byte, len(keys))
-	for i, existed := range result.Existed {
+	for i, existed := range existed {
 		if existed {
 			results[i] = []byte{1}
 		} else {
 			results[i] = []byte{0}
 		}
 	}
-	if err := tx.Reserve(results); err != nil {
-		return nil, receiptStoreError(err)
-	}
-	receipts, err := tx.ReservedReceipts()
+	receipts, err := pub.recordResults(results, nil)
 	if err != nil {
-		return nil, receiptStoreError(err)
+		return nil, err
 	}
 	envelope := &edgeDeleteReceiptEnvelope{
 		NamespaceFormat: s.namespaceFormat,
@@ -271,7 +249,7 @@ func (c *receiptCoordinator) commitEdgeDelete(ctx context.Context, call receiptE
 		Epoch: c.store.Epoch(), PolicyFingerprint: c.store.PolicyFingerprint(),
 		TombstoneExpiration: expiration,
 		OriginalKeys:        append([]graphcache.EdgeKey[string](nil), keys...),
-		Accepted:            append([]graphcache.IndexedEdgeDelete[string](nil), result.Accepted...),
+		Accepted:            graphcache.AcceptedDeletes(keys, result),
 		Receipts:            receipts,
 	}
 	if _, err := validateReceiptEdgeDeleteWALEnvelope(envelope); err != nil {
@@ -286,28 +264,19 @@ func (c *receiptCoordinator) commitEdgeDelete(ctx context.Context, call receiptE
 	if err := s.validateReplicationRelayFrame(envelope); err != nil {
 		return nil, err
 	}
-	if err := pub.publishReceipt(ctx, seq, ts, envelope, tx, graphTx, applyReceiptDelete(graphTx.Apply), nil); err != nil {
+	if err := pub.publishReceipt(ctx, seq, ts, envelope, applyReceiptDelete(graphTx.Apply), nil); err != nil {
 		return nil, err
 	}
-	return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: result.Existed}, nil
+	return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: existed}, nil
 }
 
 func (c *receiptCoordinator) validateReplicatedEdgeDelete(e *edgeDeleteReceiptEnvelope) error {
 	if e == nil {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("replication receipt envelope is nil"))
 	}
-	if e.Epoch != c.store.Epoch() {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("replication receipt epoch differs from the local Store"))
-	}
-	if e.PolicyFingerprint != c.store.PolicyFingerprint() {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("replication receipt policy differs from the local Store"))
-	}
-	localWall := c.service.remoteValidationWall()
-	if time.Unix(0, e.HLC.WallNs).After(localWall.Add(hlc.DefaultMaxSkew)) {
-		return connect.NewError(connect.CodeInvalidArgument, errors.New("replication receipt origin HLC exceeds maximum clock skew"))
-	}
-	if err := c.store.ValidateCommitted(e.Receipts, e.HLC.WallNs/int64(time.Millisecond)); err != nil {
-		return receiptStoreError(err)
+	localWall, err := c.validatePeerReceipts(e.Epoch, e.PolicyFingerprint, e.HLC, e.Receipts)
+	if err != nil {
+		return err
 	}
 	if err := c.service.validateReceiptTombstoneDeadline(e.HLC, e.TombstoneExpiration, localWall); err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication receipt tombstone: %w", err))
@@ -337,30 +306,14 @@ func (c *receiptCoordinator) commitReplicatedEdgeDelete(
 	s := c.service
 	pub := stagedPublication{service: s}
 	defer pub.leave()
-	if err := pub.enterOrigin(ctx); err != nil {
+	if err := pub.admitPeer(ctx, c.store, e, e.Receipts, ts); err != nil {
 		return err
 	}
-	if err := s.validateReplicationRelayFrame(e); err != nil {
-		return err
-	}
-
-	tx, err := c.store.Begin(time.Now())
-	if err != nil {
-		return receiptStoreError(err)
-	}
-	defer tx.Abort()
-	if err := tx.PrepareCommitted(e.Receipts, ts.WallNs/int64(time.Millisecond)); err != nil {
-		return receiptStoreError(err)
-	}
-	clockFloor, err := receiptClockFloor(tx)
-	if err != nil {
-		return receiptStoreError(err)
-	}
-	graphTx, err := c.cache.PrepareReplicatedEdgeDelete(e.OriginalKeys, ts, e.TombstoneExpiration)
+	graphTx, err := c.prepareReceiptEdgeDelete(ctx, e.OriginalKeys, ts, e.TombstoneExpiration, false)
 	if err != nil {
 		return writeError(err)
 	}
-	defer graphTx.Abort()
+	pub.graph = graphTx
 	result := graphTx.Result()
 	localEnvelope := &edgeDeleteReceiptEnvelope{
 		NamespaceFormat:     e.NamespaceFormat,
@@ -371,7 +324,7 @@ func (c *receiptCoordinator) commitReplicatedEdgeDelete(
 		PolicyFingerprint:   e.PolicyFingerprint,
 		TombstoneExpiration: e.TombstoneExpiration,
 		OriginalKeys:        append([]graphcache.EdgeKey[string](nil), e.OriginalKeys...),
-		Accepted:            append([]graphcache.IndexedEdgeDelete[string](nil), result.Accepted...),
+		Accepted:            graphcache.AcceptedDeletes(e.OriginalKeys, result),
 		Receipts:            make([]mutationreceipt.Receipt, len(e.Receipts)),
 	}
 	for i, receipt := range e.Receipts {
@@ -393,21 +346,7 @@ func (c *receiptCoordinator) commitReplicatedEdgeDelete(
 		localEnvelope = prior
 	}
 
-	if err := pub.publishReceipt(ctx, seq, ts, localEnvelope, tx, graphTx, applyReceiptDelete(graphTx.Apply), pending); err != nil {
-		return err
-	}
-	if err := s.clock.RestoreFloor(clockFloor); err != nil {
-		s.markReceiptCommitFaultLocked()
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("replication receipt clock floor: %w", err))
-	}
-	// The remote stamp is now part of the durable, validated publication cut.
-	// Restore it exactly instead of applying the live-peer skew clamp against
-	// a possibly rolled-back physical clock.
-	if err := s.clock.RestoreFloor(ts); err != nil {
-		s.markReceiptCommitFaultLocked()
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("replication receipt origin clock floor: %w", err))
-	}
-	return nil
+	return pub.publishReceipt(ctx, seq, ts, localEnvelope, applyReceiptDelete(graphTx.Apply), pending)
 }
 
 func maximalReceiptEdgeDeleteEnvelope(
@@ -430,4 +369,14 @@ func maximalReceiptEdgeDeleteEnvelope(
 	}
 
 	return maximal
+}
+
+func (c *receiptCoordinator) prepareReceiptEdgeDelete(ctx context.Context, keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, local bool) (*graphcache.EdgeDeleteTransaction[string, *pb.Vertex], error) {
+	if c.service.cleanStoredGraphLocked() == c.cache {
+		return c.cache.PrepareStoredEdgeDelete(ctx, keys, ts, expiration, local)
+	}
+	if local {
+		return c.cache.PrepareEdgeDelete(keys, ts, expiration)
+	}
+	return c.cache.PrepareReplicatedEdgeDelete(keys, ts, expiration)
 }

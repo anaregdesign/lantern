@@ -207,7 +207,6 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	// cannot cross a whole-state boundary.
 	c.gcSweepPlan = nil
 	c.gcSweepPos = 0
-	c.vertices.SetOnEvictMany(c.onVerticesEvicted)
 }
 
 // Commit publishes the staged state by releasing only already-held locks.

@@ -96,12 +96,7 @@ func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, rows *graphs
 			continue
 		}
 		c.storage.recoveryExpired = c.storage.recoveryExpired || entry.Expired
-		bucket := &weight{
-			lastHLC: entry.Edge.HLC, lastOrdinal: entry.Edge.LastOrdinal,
-			sum: entry.Weight, minExp: entry.Earliest, lastFlushLen: entry.Count,
-			stored: entry.EdgeSummary,
-		}
-		c.storage.bindWeightLoader(entry.Key, bucket)
+		bucket := c.storage.projectStoredBucket(entry.Key, entry.Edge, entry.EdgeSummary)
 		c.installRecoveredBucket(entry.Key, bucket)
 	}
 	c.storage.sourceOrderVerified.Store(true)

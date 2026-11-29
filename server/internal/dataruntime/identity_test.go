@@ -342,7 +342,7 @@ func TestCreateIdentityProjectionIncludesAcceptedEdgesOnly(t *testing.T) {
 	}
 	effect := entries[0].Op.(*edgeCreateEnvelope)
 	var frames []*pb.SubscribeResponse
-	if err := projectMutationIdentities(effect.Mutation, func(frame *pb.SubscribeResponse) error { frames = append(frames, frame); return nil }); err != nil {
+	if err := projectMutationIdentities(effect.GraphMutation(), func(frame *pb.SubscribeResponse) error { frames = append(frames, frame); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if len(frames) != 1 {
@@ -368,7 +368,7 @@ func TestCreateIdentityProjectionIncludesAcceptedEdgesOnly(t *testing.T) {
 	entries = f.log.RetainedEntries()
 	effect = entries[len(entries)-1].Op.(*edgeCreateEnvelope)
 	frames = nil
-	if err := projectMutationIdentities(effect.Mutation, func(frame *pb.SubscribeResponse) error { frames = append(frames, frame); return nil }); err != nil {
+	if err := projectMutationIdentities(effect.GraphMutation(), func(frame *pb.SubscribeResponse) error { frames = append(frames, frame); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if len(frames) != 1 || frames[0].GetIdentityChunk().GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_RECEIPT_ONLY || len(frames[0].GetIdentityChunk().GetEdgeKeys()) != 0 {

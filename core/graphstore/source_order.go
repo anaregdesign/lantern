@@ -102,9 +102,9 @@ func (r *Rows[K, V]) HasSourceOrder(snap *tarp.Snapshot, gen uint64) (bool, erro
 }
 
 // SummarizeEdgeSources streams live weights and retained row counts for the
-// pinned Edge header, omitting the selected Add identities. The cut must have
+// pinned Edge header, including sources accepted by keep (all if nil). The cut must have
 // a verified Source order. Endpoint liveness is independent of retained rows.
-func (r *Rows[K, V]) SummarizeEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, excluded map[SourceID]struct{}) (EdgeRecoverySummary[K], error) {
+func (r *Rows[K, V]) SummarizeEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, keep func(SourceID, Source) bool) (EdgeRecoverySummary[K], error) {
 	var zero EdgeRecoverySummary[K]
 	if err := ctx.Err(); err != nil {
 		return zero, err
@@ -117,7 +117,7 @@ func (r *Rows[K, V]) SummarizeEdgeSources(ctx context.Context, snap *tarp.Snapsh
 		return zero, fmt.Errorf("%w: Source order missing at Edge summary cut", ErrInvalidRow)
 	}
 	var stats edgeRecoveryStats
-	fold := edgeSourceFold{now: now, recovery: &stats, excluded: excluded}
+	fold := edgeSourceFold{now: now, recovery: &stats, keep: keep}
 	if err := r.scanOrderedEdgeSources(ctx, snap, gen, key, edge.LastOrdinal, nil, &fold); err != nil {
 		return zero, err
 	}
@@ -159,7 +159,7 @@ type edgeSourceFold struct {
 	now      time.Time
 	live     graph.EdgeSummary
 	recovery *edgeRecoveryStats
-	excluded map[SourceID]struct{}
+	keep     func(SourceID, Source) bool
 }
 
 // sourceKeyBuffer reuses the encoded endpoints and reserves the canonical
@@ -193,7 +193,7 @@ func (f *edgeSourceFold) add(snap *tarp.Snapshot, primary, suffix []byte, lastOr
 	if !found || source.HLC != stamp {
 		return fmt.Errorf("%w: Source order does not match primary", ErrInvalidRow)
 	}
-	if _, excluded := f.excluded[id]; !excluded {
+	if f.keep == nil || f.keep(id, source) {
 		f.addSource(source, id.ContribID != ([24]byte{}))
 	}
 	return nil

@@ -20,7 +20,7 @@ func TestEdgeEndpointConstraints(t *testing.T) {
 	for _, required := range []bool{false, true} {
 		for _, head := range []string{"head", "missing"} {
 			c.mu.Lock()
-			err := c.validateEdgeEndpointsLocked([]EdgeItem[string]{{Tail: "tail", Head: head, RequireLiveEndpoints: required}}, now)
+			err := c.validateEdgeEndpointsLocked([]EdgeItem[string]{{Tail: "tail", Head: head}}, now, &WriteAdmission{RequireLiveEndpoints: required})
 			c.mu.Unlock()
 			wantMissing := required && head == "missing"
 			if errors.Is(err, ErrEdgeEndpointNotLive) != wantMissing {
@@ -29,7 +29,7 @@ func TestEdgeEndpointConstraints(t *testing.T) {
 		}
 	}
 	c.mu.Lock()
-	err := c.validateEdgeEndpointsLocked([]EdgeItem[string]{{Tail: "tail", Head: "head", RequireLiveEndpoints: true}}, now.Add(time.Minute))
+	err := c.validateEdgeEndpointsLocked([]EdgeItem[string]{{Tail: "tail", Head: "head"}}, now.Add(time.Minute), &WriteAdmission{RequireLiveEndpoints: true})
 	c.mu.Unlock()
 	if !errors.Is(err, ErrEdgeEndpointNotLive) {
 		t.Fatalf("expired endpoints: %v", err)

@@ -318,9 +318,9 @@ func projectMutationIdentities(m *pb.Mutation, send func(*pb.SubscribeResponse) 
 			return connect.NewError(connect.CodeInternal, err)
 		}
 		category = pb.IdentityOperation_IDENTITY_OPERATION_PUT_EDGE
-		for _, item := range effect.Mutation.GetOp().GetEdgeCreateEffect().GetItems() {
-			if item.GetOutcome() == pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE {
-				receiptAddEdges = append(receiptAddEdges, item.GetOriginal())
+		for i, edge := range effect.Original {
+			if effect.outcome(i) == pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE {
+				receiptAddEdges = append(receiptAddEdges, edge)
 			}
 		}
 		if len(receiptAddEdges) == 0 {

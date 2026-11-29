@@ -1045,25 +1045,16 @@ func (s *Executor) GetVertices(ctx context.Context, request *pb.GetVerticesReque
 	if err := s.withGraphRows(ctx, func(read graphRead) error {
 		resp.Vertices = resp.Vertices[:0]
 		resp.Missing = resp.Missing[:0]
-		for _, k := range keys {
-			if err := ctx.Err(); err != nil {
-				return ctxToConnect(err)
-			}
-			v, ok, err := read.vertex(k)
-			if err != nil {
-				return err
-			}
-			if !ok {
+		return read.visitVertices(ctx, keys, func(k string, v *pb.Vertex, found bool) {
+			switch {
+			case !found:
 				resp.Missing = append(resp.Missing, k)
-				continue
-			}
-			if v == nil {
+			case v == nil:
 				resp.Vertices = append(resp.Vertices, &pb.Vertex{Key: k, Value: &pb.Vertex_Nil{Nil: true}})
-			} else {
+			default:
 				resp.Vertices = append(resp.Vertices, detachedGraphVertex(v))
 			}
-		}
-		return nil
+		})
 	}); err != nil {
 		return nil, err
 	}
@@ -1192,12 +1183,12 @@ func (s *Executor) PutVertices(ctx context.Context, request *pb.PutVerticesReque
 			return nil, err
 		}
 		items = append(items, graphcache.VertexItem[string, *pb.Vertex]{
-			Key:                    v.GetKey(),
-			Value:                  v,
-			Expiration:             expiration,
-			DenyLifecycleReduction: s.denyVertexLifecycle(ctx, v.GetKey()),
+			Key:        v.GetKey(),
+			Value:      v,
+			Expiration: expiration,
 		})
 	}
+	admission := s.vertexWriteAdmission(ctx, items, false)
 	gate := s.lockPublicationGate("local_put", false)
 	defer gate.Unlock()
 	if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
@@ -1217,14 +1208,14 @@ func (s *Executor) PutVertices(ctx context.Context, request *pb.PutVerticesReque
 		if err := s.preflightLocalGraphPutVerticesLocked(in, ts); err != nil {
 			return nil, err
 		}
-		return s.putLocalVerticesLocked(ctx, items, in, ts, request.GetIfAbsent())
+		return s.putLocalVerticesLocked(ctx, items, in, ts, request.GetIfAbsent(), admission)
 	}
 	var outcomes []graphcache.PutOutcome
 	var err error
 	if request.GetIfAbsent() {
-		outcomes, err = s.cache.PutVerticesWithExpirationIfAbsentOutcomesChecked(items)
+		outcomes, err = s.cache.PutVerticesWithExpirationIfAbsentOutcomesChecked(items, admission)
 	} else {
-		outcomes, err = s.cache.PutVerticesWithExpirationOutcomesChecked(items)
+		outcomes, err = s.cache.PutVerticesWithExpirationOutcomesChecked(items, admission)
 	}
 	if err != nil {
 		return nil, searchIndexWriteError(err)
@@ -1449,7 +1440,7 @@ func (s *Executor) DeleteVertices(ctx context.Context, in *pb.DeleteVerticesRequ
 			// origin — divergence. Local expiration is best-effort wall clock.
 			return s.deleteLocalVerticesHLCLocked(ctx, mutationOp, ts, tombExp)
 		}
-		outcomes = s.cache.DeleteVerticesOutcomes(in.GetKeys())
+		outcomes = s.cache.DeleteVerticesOutcomes(in.GetKeys()).Existed()
 		deleted, err := checkedDeleteOutcomes(outcomes, len(in.GetKeys()))
 		if err != nil {
 			return nil, err
@@ -1464,7 +1455,7 @@ func (s *Executor) DeleteVertices(ctx context.Context, in *pb.DeleteVerticesRequ
 		if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
 			return nil, err
 		}
-		outcomes = s.cache.DeleteVerticesOutcomes(in.GetKeys())
+		outcomes = s.cache.DeleteVerticesOutcomes(in.GetKeys()).Existed()
 	}
 	deleted, err := checkedDeleteOutcomes(outcomes, len(in.GetKeys()))
 	if err != nil {
@@ -1612,12 +1603,12 @@ func (s *Executor) AddEdges(ctx context.Context, request *pb.AddEdgesRequest) (*
 			return nil, err
 		}
 		item := graphcache.EdgeItem[string]{
-			RequireLiveEndpoints: s.dataAuthorization,
-			NoEndpointCreation:   s.dataAuthorization,
-			Tail:                 e.GetTail(),
-			Head:                 e.GetHead(),
-			Weight:               e.GetWeight(),
-			Expiration:           expiration,
+
+			NoEndpointCreation: s.dataAuthorization,
+			Tail:               e.GetTail(),
+			Head:               e.GetHead(),
+			Weight:             e.GetWeight(),
+			Expiration:         expiration,
 		}
 		// contrib_ids is index-aligned and optional (#588): a shorter or
 		// missing slot, or an empty/zero key, leaves ContribID zero — the
@@ -1637,7 +1628,8 @@ func (s *Executor) AddEdges(ctx context.Context, request *pb.AddEdgesRequest) (*
 	// under, so a contribution older than a concurrent DeleteEdge is dropped
 	// on the origin exactly as it is on every peer. The non-replicated path
 	// (clock nil) keeps the cheaper tombstone-free method.
-	var deduped int
+	var results graphcache.EdgeAddOutcomes
+	var err error
 	effective := make([]float32, len(in))
 	if s.clock != nil {
 		gate := s.lockPublicationGate("local_add", false)
@@ -1681,18 +1673,13 @@ func (s *Executor) AddEdges(ctx context.Context, request *pb.AddEdgesRequest) (*
 				items[i].ContribID = contribIDFor(s.origin, seq, uint16(wireIndexes[i]))
 			}
 		}
-		compactEffective, accepted, noWeight, err := s.applyLocalEdgeAddHLC(items, ts)
+		results, err = s.applyLocalEdgeAdd(items, ts)
 		if err != nil {
 			return nil, writeError(err)
 		}
-		deduped = noWeight
-		for i, wireIndex := range wireIndexes {
-			effective[wireIndex] = compactEffective[i]
-		}
-		if err := s.publishLocalGraphAddLocked(mutation, accepted); err != nil {
+		if err := s.publishLocalGraphAddLocked(mutation, results); err != nil {
 			return nil, err
 		}
-		s.metrics.OnEdgeContribDeduped(deduped)
 	} else {
 		gate := s.lockPublicationGate("local_add", false)
 		defer gate.Unlock()
@@ -1705,16 +1692,15 @@ func (s *Executor) AddEdges(ctx context.Context, request *pb.AddEdgesRequest) (*
 		if err := s.checkEdgeCapacity(len(items)); err != nil {
 			return nil, err
 		}
-		compactEffective, count, err := s.applyLocalEdgeAdd(items)
+		results, err = s.applyLocalEdgeAdd(items, hlc.Timestamp{})
 		if err != nil {
 			return nil, writeError(err)
 		}
-		deduped = count
-		for i, wireIndex := range wireIndexes {
-			effective[wireIndex] = compactEffective[i]
-		}
-		s.metrics.OnEdgeContribDeduped(deduped)
 	}
+	for i, wireIndex := range wireIndexes {
+		effective[wireIndex] = results[i].Effective
+	}
+	s.metrics.OnEdgeContribDeduped(results.RejectedCount())
 	// effective is the index-aligned post-accumulation live weight of each
 	// edge (#897), a serving-node local view (a replication peer may hold
 	// contributions not yet streamed in). It lets a client read back the
@@ -1752,15 +1738,15 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 			return nil, err
 		}
 		items = append(items, graphcache.EdgeItem[string]{
-			RequireLiveEndpoints:   s.dataAuthorization,
-			NoEndpointCreation:     s.dataAuthorization,
-			Tail:                   e.GetTail(),
-			Head:                   e.GetHead(),
-			Weight:                 e.GetWeight(),
-			Expiration:             expiration,
-			DenyLifecycleReduction: s.denyEdgeLifecycle(ctx, e.GetTail(), e.GetHead()),
+
+			NoEndpointCreation: s.dataAuthorization,
+			Tail:               e.GetTail(),
+			Head:               e.GetHead(),
+			Weight:             e.GetWeight(),
+			Expiration:         expiration,
 		})
 	}
+	admission := s.edgePutAdmission(ctx, items)
 	// PutEdges*WithExpiration takes the cache write lock once for the whole
 	// batch, so concurrent GetEdge readers never observe a transient NotFound
 	// between the per-edge delete and add. When replication is enabled the
@@ -1790,7 +1776,7 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 		if err := s.preflightLocalGraphPutEdgesLocked(in, ts); err != nil {
 			return nil, err
 		}
-		outcomes, err := s.cache.PutEdgesWithExpirationHLCOutcomesChecked(items, ts)
+		outcomes, err := s.cache.PutEdgesWithExpirationHLCOutcomesChecked(items, ts, admission)
 		if err != nil {
 			return nil, writeError(err)
 		}
@@ -1816,7 +1802,7 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 		if err := s.checkEdgeCapacity(len(items)); err != nil {
 			return nil, err
 		}
-		outcomes, err := s.cache.PutEdgesWithExpirationOutcomesChecked(items)
+		outcomes, err := s.cache.PutEdgesWithExpirationOutcomesChecked(items, admission)
 		if err != nil {
 			return nil, writeError(err)
 		}
@@ -1886,17 +1872,26 @@ func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (
 		if err := s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp); err != nil {
 			return nil, err
 		}
+		if s.tombstoneTTL > 0 {
+			if graph := s.storedEdgeDeleteGraphLocked(); graph != nil {
+				existed, deleted, err := s.commitLocalStoredDelete(ctx, graph, mutationOp, ts, tombExp)
+				if err != nil {
+					return nil, err
+				}
+				return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: existed}, nil
+			}
+		}
 		var accepted []int
 		if s.tombstoneTTL > 0 {
 			// Share one commit HLC between the tombstone and the logged
 			// mutation (see DeleteVertices for the divergence this closes).
-			var err error
-			outcomes, accepted, err = s.cache.DeleteEdgesHLCDecisionsChecked(keys, ts, tombExp)
+			rows, err := s.cache.DeleteEdgesHLCDecisionsChecked(keys, ts, tombExp)
 			if err != nil {
 				return nil, writeError(err)
 			}
+			outcomes, accepted = rows.Existed(), rows.AcceptedIndexes()
 		} else {
-			outcomes = s.cache.DeleteEdgesOutcomes(keys)
+			outcomes = s.cache.DeleteEdgesOutcomes(keys).Existed()
 			accepted = allAcceptedIndexes(len(keys))
 		}
 		deleted, err := checkedDeleteOutcomes(outcomes, len(keys))
@@ -1913,7 +1908,7 @@ func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (
 		if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
 			return nil, err
 		}
-		outcomes = s.cache.DeleteEdgesOutcomes(keys)
+		outcomes = s.cache.DeleteEdgesOutcomes(keys).Existed()
 	}
 	deleted, err := checkedDeleteOutcomes(outcomes, len(keys))
 	if err != nil {
@@ -2012,13 +2007,18 @@ func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdg
 	if err := s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp); err != nil {
 		return nil, err
 	}
-	if graph := s.storedContributionDeleteGraphLocked(); graph != nil {
-		return s.commitLocalStoredContributionDelete(ctx, graph, keys, mutationOp, ts, tombExp)
+	if graph := s.storedEdgeDeleteGraphLocked(); graph != nil {
+		existed, deleted, err := s.commitLocalStoredDelete(ctx, graph, mutationOp, ts, tombExp)
+		if err != nil {
+			return nil, err
+		}
+		return &pb.DeleteEdgeContributionsResponse{Deleted: deleted, Existed: existed}, nil
 	}
-	outcomes, accepted, err := s.cache.DeleteEdgeContributionsHLCDecisionsChecked(keys, ts, tombExp)
+	rows, err := s.cache.DeleteEdgeContributionsHLCDecisionsChecked(keys, ts, tombExp)
 	if err != nil {
 		return nil, writeError(err)
 	}
+	outcomes, accepted := rows.Existed(), rows.AcceptedIndexes()
 	deleted, err := checkedDeleteOutcomes(outcomes, len(keys))
 	if err != nil {
 		return nil, err

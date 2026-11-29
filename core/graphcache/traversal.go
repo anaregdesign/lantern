@@ -116,8 +116,8 @@ func (c *GraphCache[S, T]) NeighborWithExpirationsContext(ctx context.Context, s
 }
 
 func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int, k int, weighting EdgeWeighting, selectSmallest bool, keep func(S) bool, collectExpirations bool) (*graph.Graph[S, T], map[S]map[S]time.Time, error) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lockGraphRead()
+	defer c.unlockGraphRead()
 	g := graph.NewGraph[S, T]()
 
 	if err := ctx.Err(); err != nil {
@@ -430,8 +430,8 @@ func (c *GraphCache[S, T]) PersonalizedPageRankWithWorkBudgetContext(ctx context
 		epsilon = DefaultPPREpsilon
 	}
 
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lockGraphRead()
+	defer c.unlockGraphRead()
 	g := graph.NewGraph[S, T]()
 
 	if err := ctx.Err(); err != nil {
@@ -726,8 +726,8 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 		epsilon = DefaultPPREpsilon
 	}
 
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lockGraphRead()
+	defer c.unlockGraphRead()
 	g := graph.NewGraph[S, T]()
 
 	if err := ctx.Err(); err != nil {

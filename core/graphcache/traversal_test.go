@@ -1120,3 +1120,61 @@ func TestTraversalUsesOneTTLInstant(t *testing.T) {
 		})
 	}
 }
+
+func TestTraversalPinsExistingEdgeWeightsAcrossConcurrentReaders(t *testing.T) {
+	c := NewGraphCache[string, string](time.Hour)
+	c.AddEdge("seed", "head", 1)
+	entered, release := make(chan struct{}, 2), make(chan struct{})
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+	weights := make(chan float32, 2)
+	for range 2 {
+		go func() {
+			g := c.Neighbor("seed", 1, 2, WeightingRaw, false, func(key string) bool {
+				if key == "head" {
+					entered <- struct{}{}
+					<-release
+				}
+				return true
+			})
+			weights <- g.Edges["seed"]["head"]
+		}()
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("concurrent traversal failed to enter")
+		}
+	}
+	added := make(chan struct{})
+	go func() { c.AddEdge("seed", "head", 2); close(added) }()
+	// A queued aggregate writer blocks a new RLock. The same Add would
+	// finish through the existing-edge fast path without a pinned cut.
+	deadline := time.Now().Add(time.Second)
+	for c.mu.TryRLock() {
+		c.mu.RUnlock()
+		select {
+		case <-added:
+			t.Fatal("existing-edge Add crossed a pinned read")
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Add did not reach the aggregate writer")
+		}
+		runtime.Gosched()
+	}
+	close(release)
+	released = true
+	for range 2 {
+		if w := <-weights; w != 1 {
+			t.Fatalf("captured weight = %v, want 1", w)
+		}
+	}
+	<-added
+	if _, w, ok := c.tryAddExistingEdgeContrib("seed", "head", 4, time.Time{}, ContribID{}, time.Now()); !ok || w != 7 {
+		t.Fatalf("fast Add after release = %v, %v, want 7, true", w, ok)
+	}
+}

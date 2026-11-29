@@ -61,7 +61,7 @@ func (e *graphAddEffectEnvelope) receiptBearing() bool {
 // order back to original wire positions. The caller must obtain those results
 // from the final GraphCache application lock, before relay or retry can change
 // the source Mutation. A false result is an exact graph no-op (#1367).
-func newGraphAddEffectEnvelope(m *pb.Mutation, accepted []bool) (*graphAddEffectEnvelope, error) {
+func newGraphAddEffectEnvelope(m *pb.Mutation, outcomes graphcache.EdgeAddOutcomes) (*graphAddEffectEnvelope, error) {
 	if err := validateReceiptWALGraph(m); err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func newGraphAddEffectEnvelope(m *pb.Mutation, accepted []bool) (*graphAddEffect
 			nonNil++
 		}
 	}
-	if len(accepted) != nonNil {
+	if len(outcomes) != nonNil {
 		return nil, receiptWALUnionError("graph Add result count differs from non-nil wire slots")
 	}
 	e := &graphAddEffectEnvelope{NamespaceFormat: m.GetNamespaceFormat(), graphOnly: cloneQueuedMutation(m)}
@@ -84,7 +84,7 @@ func newGraphAddEffectEnvelope(m *pb.Mutation, accepted []bool) (*graphAddEffect
 		if !present {
 			continue
 		}
-		applied := accepted[compact]
+		applied := outcomes[compact].Accepted
 		compact++
 		if !applied {
 			continue

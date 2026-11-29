@@ -86,10 +86,9 @@ func WithSearchAnalysisLimits(limits search.SearchAnalysisLimits) SearchIndexOpt
 // position-free index (#908).
 //
 // Once enabled, every put (including overwrites) atomically replaces the value,
-// postings, and expiration record. Explicit eviction drops the key through the
-// shared SetOnEvictMany hook. A query purges due index entries before scoring,
-// while the later TTL Flush hook performs an idempotent delete, so cache GC
-// timing cannot affect live-corpus ranking.
+// postings, and expiration record. The graph publishes membership and postings under the same
+// Search barrier. A query purges due documents before scoring. Physical
+// collection later removes any remaining postings.
 // The index is a third opt-in secondary structure alongside the prefix index;
 // when it is left disabled the put / evict hot paths pay only a nil check.
 func (c *GraphCache[S, T]) EnableSearchIndex(extract func(S, T) search.Document, compareID func(S, S) int, opts ...SearchIndexOption) {

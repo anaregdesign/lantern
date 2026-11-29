@@ -520,7 +520,7 @@ func (s *Executor) newLocalGraphDeleteEffectLocked(op *pb.MutationOp, ts hlc.Tim
 	return effect, nil
 }
 
-func (s *Executor) publishLocalGraphAddLocked(mutation *pb.Mutation, accepted []bool) error {
+func (s *Executor) publishLocalGraphAddLocked(mutation *pb.Mutation, accepted graphcache.EdgeAddOutcomes) error {
 	effect, err := newGraphAddEffectEnvelope(mutation, accepted)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("local Add publication evidence: %w", err))
@@ -717,10 +717,10 @@ func maximalGraphEffectPublication(m *pb.Mutation) (mutationlog.MutationOp, erro
 		if err != nil {
 			return nil, err
 		}
-		accepted := make([]bool, 0, len(slots))
+		accepted := make(graphcache.EdgeAddOutcomes, 0, len(slots))
 		for _, present := range slots {
 			if present {
-				accepted = append(accepted, true)
+				accepted = append(accepted, graphcache.EdgeAddOutcome{Accepted: true})
 			}
 		}
 		effect, err = newGraphAddEffectEnvelope(m, accepted)
@@ -1173,7 +1173,7 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 				}
 			}
 			var err error
-			storedOperation, err = s.commitReplicatedStoredContributionDelete(ctx, m)
+			storedOperation, err = s.commitReplicatedStoredDelete(ctx, m)
 			if err != nil {
 				return err
 			}

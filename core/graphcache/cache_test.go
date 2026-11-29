@@ -713,7 +713,7 @@ func TestGraphCache_PointReadsLockFree(t *testing.T) {
 		flusher := func() {
 			defer wg.Done()
 			for !stop.Load() {
-				c.vertices.Flush()
+				c.flushVertices()
 				c.flush()
 			}
 		}
@@ -1069,7 +1069,7 @@ func TestDictRefcount_FullExpiryFreesAll(t *testing.T) {
 
 	// Reproduce the Watch tick: expire vertex entries, sweep dangling edges,
 	// flush expired edges.
-	c.vertices.Flush()
+	c.flushVertices()
 	c.flush()
 	c.edges.flush()
 
@@ -1319,8 +1319,8 @@ func TestVertexHLCCount_BoundedByLiveSet(t *testing.T) {
 
 		// Let the TTLs expire, then run a flush tick to sweep stale entries.
 		time.Sleep(100 * time.Millisecond)
-		c.vertices.Flush() // evict expired vertices from the inner cache
-		c.flush()          // sweepStaleVertexHLCLocked runs here under c.mu
+		c.flushVertices() // evict expired vertices from the inner cache
+		c.flush()         // sweepStaleVertexHLCLocked runs here under c.mu
 
 		if got := c.VertexHLCCount(); got != 0 {
 			t.Errorf("VertexHLCCount after flush = %d, want 0 (map must track live set, not all-time set)", got)
@@ -1361,8 +1361,8 @@ func TestVertexHLCHighWater_SurvivesDrain(t *testing.T) {
 
 		// Let the TTLs expire, then flush so the sweep records the peak and drains.
 		time.Sleep(100 * time.Millisecond)
-		c.vertices.Flush() // evict expired vertices from the inner cache
-		c.flush()          // sweepStaleVertexHLCLocked: records high-water, then drains
+		c.flushVertices() // evict expired vertices from the inner cache
+		c.flush()         // sweepStaleVertexHLCLocked: records high-water, then drains
 
 		// The instantaneous count is back to zero, but the high-water retains the
 		// peak — this is exactly the pairing the bench snapshot must surface.
@@ -1378,7 +1378,7 @@ func TestVertexHLCHighWater_SurvivesDrain(t *testing.T) {
 			t.Fatalf("late put: want applied=true")
 		}
 		time.Sleep(100 * time.Millisecond)
-		c.vertices.Flush()
+		c.flushVertices()
 		c.flush()
 		if got := c.VertexHLCHighWater(); got != n {
 			t.Errorf("VertexHLCHighWater after smaller cycle = %d, want %d (must be monotonic non-decreasing)", got, n)
@@ -1415,7 +1415,7 @@ func TestVertexHLCShrink_ReleasesBucketArray(t *testing.T) {
 			// Expire every vertex, then sweep: the live set collapses to zero, which
 			// must trigger the reallocation that releases the oversized bucket array.
 			time.Sleep(100 * time.Millisecond)
-			c.vertices.Flush()
+			c.flushVertices()
 			c.flush()
 
 			if got := c.VertexHLCCount(); got != 0 {
@@ -1445,7 +1445,7 @@ func TestVertexHLCShrink_ReleasesBucketArray(t *testing.T) {
 			before := reflect.ValueOf(c.vertexHLC).Pointer()
 
 			time.Sleep(100 * time.Millisecond)
-			c.vertices.Flush()
+			c.flushVertices()
 			c.flush()
 
 			if got := c.VertexHLCCount(); got != 0 {

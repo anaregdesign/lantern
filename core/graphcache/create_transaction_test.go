@@ -3,6 +3,7 @@ package graphcache
 import (
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -32,12 +33,11 @@ func TestEdgeCreateTransaction(t *testing.T) {
 		}
 		defer tx.Abort()
 		result := tx.Result()
-		if !reflect.DeepEqual(result.Outcomes, []CreateOutcome{CreateOutcomeCreatedAndLive, CreateOutcomeEdgeExists, CreateOutcomeEndpointNotLive, CreateOutcomeExpired}) || len(result.Accepted) != 1 || result.Accepted[0].Index != 0 {
+		if !reflect.DeepEqual(result, []CreateOutcome{CreateOutcomeCreatedAndLive, CreateOutcomeEdgeExists, CreateOutcomeEndpointNotLive, CreateOutcomeExpired}) {
 			t.Fatal(result)
 		}
-		result.Outcomes[0] = CreateOutcomeExpired
-		result.Accepted[0].Item.Weight = 99
-		if tx.Result().Outcomes[0] != CreateOutcomeCreatedAndLive || tx.Result().Accepted[0].Item.Weight != 2 {
+		result[0] = CreateOutcomeExpired
+		if tx.Result()[0] != CreateOutcomeCreatedAndLive {
 			t.Fatal("result aliases authoritative state")
 		}
 		tx.Commit()
@@ -65,7 +65,7 @@ func TestEdgeCreateTransaction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(tx.Result().Outcomes, []CreateOutcome{CreateOutcomeEdgeExists}) {
+		if !reflect.DeepEqual(tx.Result(), []CreateOutcome{CreateOutcomeEdgeExists}) {
 			t.Fatal(tx.Result())
 		}
 		tx.Commit()
@@ -82,7 +82,7 @@ func TestEdgeCreateTransaction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(tx.Result().Accepted) != 2 {
+		if !reflect.DeepEqual(tx.Result(), []CreateOutcome{CreateOutcomeCreatedAndLive, CreateOutcomeCreatedAndLive}) {
 			t.Fatal(tx.Result())
 		}
 		tx.Abort()
@@ -102,7 +102,7 @@ func TestEdgeCreateTransaction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if samples != 1 || !reflect.DeepEqual(tx.Result().Outcomes, []CreateOutcome{CreateOutcomeEndpointNotLive, CreateOutcomeExpired}) {
+		if samples != 1 || !reflect.DeepEqual(tx.Result(), []CreateOutcome{CreateOutcomeEndpointNotLive, CreateOutcomeExpired}) {
 			t.Fatal(samples, tx.Result())
 		}
 		tx.Commit()
@@ -175,7 +175,7 @@ func TestEdgeCreateTransactionSerializesDeleteAndConcurrentCreate(t *testing.T) 
 			}
 			result := tx.Result()
 			tx.Commit()
-			if result.Outcomes[0] == CreateOutcomeCreatedAndLive {
+			if result[0] == CreateOutcomeCreatedAndLive {
 				mu.Lock()
 				created++
 				mu.Unlock()
@@ -193,7 +193,7 @@ func TestEdgeCreateTransactionSerializesDeleteAndConcurrentCreate(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tx.Result().Outcomes[0] != CreateOutcomeEndpointNotLive {
+	if tx.Result()[0] != CreateOutcomeEndpointNotLive {
 		t.Fatal("Delete did not fence Create", tx.Result())
 	}
 	tx.Commit()
@@ -231,7 +231,7 @@ func TestEdgeCreateReplayPreservesAbsenceAndFloors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tx.Result().Accepted) != 0 {
+	if slices.Contains(tx.Result(), CreateOutcomeCreatedAndLive) {
 		t.Fatal("replay resurrected rejected/expired/newer-deleted item")
 	}
 	tx.Commit()

@@ -6,8 +6,35 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestVisitVerticesSharesTTLAcrossTheBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewGraphCache[string, string](time.Hour)
+		expiry := time.Now().Add(time.Minute)
+		if err := c.PutVertexWithExpiration("a", "live", expiry); err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		err := c.VisitVertices(t.Context(), []string{"a", "missing", "a"}, func(key, value string, found bool) {
+			if found != (key == "a") || (found && value != "live") {
+				t.Fatalf("visit(%q) = %q, %t", key, value, found)
+			}
+			if count == 0 {
+				time.Sleep(2 * time.Minute)
+			}
+			count++
+		})
+		if err != nil || count != 3 {
+			t.Fatalf("visits = %d, err = %v", count, err)
+		}
+		if _, found := c.GetVertex("a"); found {
+			t.Fatal("later read returned expired Vertex")
+		}
+	})
+}
 
 func TestGetEdgeDetailsRequestAlignmentAndVisibility(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)

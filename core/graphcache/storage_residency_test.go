@@ -38,7 +38,7 @@ func TestStoredGraphStagingRestoresColdRowsOnAbort(t *testing.T) {
 	if err := errors.Join(c.RestoreStorage(t.Context(), rows, view), view.Close()); err != nil {
 		t.Fatal(err)
 	}
-	tx, err := c.BeginVertexPut([]VertexItem[string, string]{{Key: "x", Value: "candidate"}}, hlc.Timestamp{WallNs: 10}, false)
+	tx, err := c.BeginVertexPut([]VertexItem[string, string]{{Key: "x", Value: "candidate"}}, hlc.Timestamp{WallNs: 10}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestStoredGraphStagingRestoresColdRowsOnAbort(t *testing.T) {
 	if v, ok, err := c.ReadVertex("x"); err != nil || !ok || v != "accepted" {
 		t.Fatalf("abort Vertex = %q, %v, %v", v, ok, err)
 	}
-	add, err := c.BeginEdgeAdd([]EdgeItem[string]{{Tail: "x", Head: "y", Weight: 2, ContribID: ContribID{1}}}, hlc.Timestamp{WallNs: 11})
+	add, err := c.BeginEdgeAdd([]EdgeItem[string]{{Tail: "x", Head: "y", Weight: 2, ContribID: ContribID{1}}}, hlc.Timestamp{WallNs: 11}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

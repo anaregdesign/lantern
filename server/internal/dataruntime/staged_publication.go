@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -15,16 +16,21 @@ import (
 )
 
 // stagedPublication holds the service's publication gates from origin
-// admission through WAL and visibility release. Each operation defers Abort
-// on its own Store and graph stages before staging work. On a panic those
-// journals unwind under the gates before leave fences the runtime.
+// admission through WAL and visibility release. It unwinds the graph, Search
+// and Store stages under the gates and fences a panic during publication.
 // Graph-first writes and SystemMetadata use their own publication ordering.
 type stagedPublication struct {
-	service    *Executor
-	attempted  bool
-	observe    func(context.Context, string)
-	local      bool
-	originHeld bool
+	service       *Executor
+	attempted     bool
+	observe       func(context.Context, string)
+	local         bool
+	originHeld    bool
+	store         *mutationreceipt.Tx
+	graph         stagedGraph
+	releaseSearch func()
+	origin        hlc.NodeID
+	seq           uint64
+	peerFloor     hlc.Timestamp
 }
 
 // Peer apply already owns replicationCutMu across its contiguous drain.
@@ -39,7 +45,7 @@ func (p *stagedPublication) enterOrigin(ctx context.Context) error {
 	p.mark(ctx, "origin_lock_wait")
 	p.service.receiptOriginCutMu.Lock()
 	p.originHeld = true
-	if p.service.publicationFaultCount != 0 || p.service.receiptCommitFaulted {
+	if p.service.publicationFaultCount != 0 || p.service.receiptCommitFaulted || p.service.snapshotInstallFaulted {
 		return publicationGapError()
 	}
 	p.mark(ctx, "receipt_begin")
@@ -56,9 +62,20 @@ func (p *stagedPublication) releaseCuts() {
 }
 
 func (p *stagedPublication) leave() {
+	// All partial acquisitions stay under the publication gates until undone.
 	defer p.releaseCuts()
+	defer p.failClosedOnPanic()
+	if p.store != nil {
+		defer p.store.Abort()
+	}
+	if p.releaseSearch != nil {
+		defer p.releaseSearch()
+	}
+	if p.graph != nil {
+		defer p.graph.Abort()
+	}
 	if value := recover(); value != nil {
-		p.faultOnPanic(value)
+		panic(value)
 	}
 }
 
@@ -90,14 +107,127 @@ func (p *stagedPublication) originalReceipts(ctx context.Context, store *mutatio
 	return prior, nil
 }
 
-// Reserve copies each placeholder into the transaction. One immutable sample
-// describes the result width and valid initial value for a homogeneous call.
-func reserveReceiptResults(store *mutationreceipt.Tx, count int, sample []byte) error {
-	results := make([][]byte, count)
-	for i := range results {
-		results[i] = sample
+// Local admission captures both publication gates, authorizes duplicates, then
+// reserves one result slot per original input before checking graph capacity.
+// A standalone Create without a receipt store uses the same origin and graph cut.
+func (p *stagedPublication) admitLocal(ctx context.Context, store *mutationreceipt.Store, intents []mutationreceipt.Intent, vertices, edges int) ([]mutationreceipt.Receipt, error) {
+	if err := p.enterLocal(ctx); err != nil {
+		return nil, err
 	}
-	return store.Reserve(results)
+	if store != nil {
+		if err := p.beginStore(store); err != nil {
+			return nil, err
+		}
+		prior, err := p.originalReceipts(ctx, p.store, intents)
+		if err != nil || prior != nil {
+			return prior, err
+		}
+		p.mark(ctx, "receipt_reserve")
+		results := make([][]byte, len(intents))
+		var zero [4]byte
+		create := []byte{byte(pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_ENDPOINT_NOT_LIVE)}
+		for i, intent := range intents {
+			switch intent.Kind {
+			case mutationreceipt.AddEdge:
+				results[i] = zero[:]
+			case mutationreceipt.CreateEdge:
+				results[i] = create
+			default:
+				results[i] = zero[:1]
+			}
+		}
+		if err := p.store.Reserve(results); err != nil {
+			return nil, receiptStoreError(err)
+		}
+	}
+	p.mark(ctx, "prepare_local_mutation")
+	s := p.service
+	if err := s.prepareLocalMutationLocked(); err != nil {
+		return nil, err
+	}
+	if vertices > 0 {
+		if err := s.checkVertexCapacity(vertices); err != nil {
+			return nil, err
+		}
+	}
+	if edges > 0 {
+		if err := s.checkEdgeCapacity(edges); err != nil {
+			return nil, err
+		}
+	}
+	if p.store != nil {
+		p.mark(ctx, "clock_floor")
+		floor, err := receiptClockFloor(p.store)
+		if err != nil {
+			return nil, receiptStoreError(err)
+		}
+		if err := s.clock.RestoreFloor(floor); err != nil {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
+	}
+	if s.clock != nil && s.log != nil {
+		p.origin = s.clock.NodeID()
+		p.seq = s.origins.LocalSeq(p.origin) + 1
+	}
+	return nil, nil
+}
+
+func (p *stagedPublication) beginStore(store *mutationreceipt.Store) error {
+	tx, err := store.Begin(time.Now())
+	if err != nil {
+		return receiptStoreError(err)
+	}
+	p.store = tx
+	return nil
+}
+
+// Peer admission uses committed origin evidence and validates the largest
+// possible relay frame before exposing a receiver graph plan.
+func (p *stagedPublication) admitPeer(ctx context.Context, store *mutationreceipt.Store, envelope receiptMutationEnvelope, rows []mutationreceipt.Receipt, ts hlc.Timestamp) error {
+	if err := p.enterOrigin(ctx); err != nil {
+		return err
+	}
+	if err := p.service.validateReplicationRelayFrame(envelope); err != nil {
+		return err
+	}
+	if err := p.beginStore(store); err != nil {
+		return err
+	}
+	if err := p.store.PrepareCommitted(rows, ts.WallNs/int64(time.Millisecond)); err != nil {
+		return receiptStoreError(err)
+	}
+	floor, err := receiptClockFloor(p.store)
+	if err != nil {
+		return receiptStoreError(err)
+	}
+	// Exact Edge deletion historically advances the Store floor only once
+	// its durable graph decision succeeds. Preserve that ordering on retries.
+	switch envelope.(type) {
+	case *edgeDeleteReceiptEnvelope, *edgeContributionDeleteReceiptEnvelope:
+		p.peerFloor = floor
+	default:
+		if err := p.service.clock.RestoreFloor(floor); err != nil {
+			return connect.NewError(connect.CodeInternal, err)
+		}
+	}
+	return nil
+}
+
+// Fill the existing reservation using authoritative original result evidence.
+func (p *stagedPublication) recordResults(results [][]byte, reductions []bool) ([]mutationreceipt.Receipt, error) {
+	if err := p.store.ReplaceReservedResults(results); err != nil {
+		return nil, receiptStoreError(err)
+	}
+	if reductions != nil {
+		if err := p.store.SetReservedLifecycleReductions(reductions); err != nil {
+			return nil, receiptStoreError(err)
+		}
+	}
+	rows, err := p.store.ReservedReceipts()
+	if err != nil {
+		return nil, receiptStoreError(err)
+	}
+	return rows, nil
 }
 
 // commit releases already-staged visibility after ring/sequence installation,
@@ -198,6 +328,7 @@ func publicationRPCError(err error, disposition publicationDisposition) error {
 type stagedGraph interface {
 	graphcache.StorageRowWriter[string, *pb.Vertex]
 	Commit()
+	Abort()
 }
 
 func (p *stagedPublication) mark(ctx context.Context, stage string) {
@@ -215,11 +346,11 @@ func applyReceiptDelete(apply func()) func() error {
 }
 
 // publishReceipt binds the origin advance and receipt evidence to the staged
-// graph. The operation owns its reversible graph plan until the WAL publishes.
+// graph. The coordinator owns rollback of these stages until the WAL publishes.
 // A receiver retains its exact local evidence if the WAL must be retried.
 func (p *stagedPublication) publishReceipt(
 	ctx context.Context, seq uint64, ts hlc.Timestamp, op receiptMutationEnvelope,
-	store *mutationreceipt.Tx, graph stagedGraph, prepare func() error, pending *pendingMutation,
+	prepare func() error, pending *pendingMutation,
 ) error {
 	p.mark(ctx, "stage_origin")
 	origin, ok := p.service.origins.stageNext(ts.NodeID, seq, ts)
@@ -232,8 +363,10 @@ func (p *stagedPublication) publishReceipt(
 		return ctxToConnect(err)
 	}
 	p.mark(ctx, "stage_receipt")
-	if err := store.Stage(); err != nil {
-		return receiptStoreError(err)
+	if p.store != nil {
+		if err := p.store.Stage(); err != nil {
+			return receiptStoreError(err)
+		}
 	}
 	p.mark(ctx, "check_before_wal")
 	if prepare != nil {
@@ -248,7 +381,22 @@ func (p *stagedPublication) publishReceipt(
 		pending.localReceipt = op
 	}
 	p.mark(ctx, "publication_enter")
-	return p.commit(op, ts, store, graph.Commit, origin, graph)
+	if err := p.commit(op, ts, p.store, p.graph.Commit, origin, p.graph); err != nil {
+		return err
+	}
+	if pending != nil {
+		if p.peerFloor != (hlc.Timestamp{}) {
+			if err := p.service.clock.RestoreFloor(p.peerFloor); err != nil {
+				p.service.markReceiptCommitFaultLocked()
+				return connect.NewError(connect.CodeInternal, err)
+			}
+		}
+		if err := p.service.clock.RestoreFloor(ts); err != nil {
+			p.service.markReceiptCommitFaultLocked()
+			return connect.NewError(connect.CodeInternal, err)
+		}
+	}
+	return nil
 }
 
 // markReceiptCommitFaultLocked has no local retry path: a generic WAL error
@@ -277,4 +425,20 @@ func (s *Executor) markReceiptCommitFaultLocked() {
 		slog.Bool("snapshot_fault_at_set", s.snapshotInstallFaulted),
 		slog.Int("fault_count_before", faultCountBefore),
 		slog.Int("fault_count_after", s.publicationFaultCount))
+}
+
+// validatePeerReceipts binds original evidence to the receiving Store before
+// sequence suppression. Delete callers use the same wall sample for retention.
+func (c *receiptCoordinator) validatePeerReceipts(epoch mutationreceipt.Epoch, policy [32]byte, ts hlc.Timestamp, rows []mutationreceipt.Receipt) (time.Time, error) {
+	if epoch != c.store.Epoch() || policy != c.store.PolicyFingerprint() {
+		return time.Time{}, connect.NewError(connect.CodeFailedPrecondition, errors.New("replication receipt epoch or policy differs from the local Store"))
+	}
+	wall := c.service.remoteValidationWall()
+	if time.Unix(0, ts.WallNs).After(wall.Add(hlc.DefaultMaxSkew)) {
+		return wall, connect.NewError(connect.CodeInvalidArgument, errors.New("replication receipt origin HLC exceeds maximum clock skew"))
+	}
+	if err := c.store.ValidateCommitted(rows, ts.WallNs/int64(time.Millisecond)); err != nil {
+		return wall, receiptStoreError(err)
+	}
+	return wall, nil
 }

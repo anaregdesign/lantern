@@ -57,7 +57,7 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 					if err != nil {
 						return err
 					}
-					if before.writeAllowed(*ts, now) {
+					if before.causalState().transition(deleteWrite, *ts, now) == installDelete {
 						keys = append(keys, row.Key)
 					}
 				}

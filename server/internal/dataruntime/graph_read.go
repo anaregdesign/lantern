@@ -86,13 +86,21 @@ func (s *Executor) withGraphRows(ctx context.Context, capture func(graphRead) er
 	})
 }
 
-func (r graphRead) vertex(key string) (*pb.Vertex, bool, error) {
+func (r graphRead) visitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
 	if r.cut == nil {
-		v, ok := r.backend.GetVertex(key)
-		return v, ok, nil
+		return graphReadError(r.backend.VisitVertices(ctx, keys, visit))
 	}
-	v, ok, err := r.rows.VertexAt(r.cut.Snapshot, r.cut.Generation, key, r.now)
-	return v, ok, graphReadError(err)
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return ctxToConnect(err)
+		}
+		v, found, err := r.rows.VertexAt(r.cut.Snapshot, r.cut.Generation, key, r.now)
+		if err != nil {
+			return graphReadError(err)
+		}
+		visit(key, v, found)
+	}
+	return nil
 }
 
 func (r graphRead) edges(ctx context.Context, keys []graphcache.EdgeKey[string]) ([]graphcache.EdgeDetail, error) {

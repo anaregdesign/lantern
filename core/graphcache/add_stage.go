@@ -12,8 +12,7 @@ type stagedEdgeAdd[S comparable, T any] struct {
 	cache     *GraphCache[S, T]
 	vertex    *stagedVertexMutation[S, T]
 	plans     []*stagedEdgeAddPlan[S]
-	effective []float32
-	accepted  []bool
+	results   EdgeAddOutcomes
 	edgeCount int
 	dfBefore  map[vertexID]stagedValue[int]
 	applied   bool
@@ -33,32 +32,33 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
 	now time.Time,
-) ([]*stagedEdgeAddPlan[S], []float32, []bool, error) {
+) ([]*stagedEdgeAddPlan[S], EdgeAddOutcomes, error) {
 	plans := make([]*stagedEdgeAddPlan[S], 0, len(items))
 	byKey := make(map[EdgeKey[S]]*stagedEdgeAddPlan[S], len(items))
 	var rejectedEffective map[EdgeKey[S]]float32
-	effective := make([]float32, len(items))
-	accepted := make([]bool, len(items))
+	results := make(EdgeAddOutcomes, len(items))
 
 	for i, item := range items {
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
-		if !c.edgeWriteAllowedLockedAt(addWrite, item.Tail, item.Head, ts, now) ||
-			(!item.ContribID.IsZero() && c.edgeContributionTombstoneLockedAt(
-				EdgeContributionKey[S]{Tail: item.Tail, Head: item.Head, ContribID: item.ContribID}, now)) {
+		if c.edgeAddEffectLocked(item.Tail, item.Head, item.ContribID, ts, now) != appendSource {
+			if plan := byKey[key]; plan != nil {
+				results[i].Effective = plan.after.sum
+				continue
+			}
 			if cached, ok := rejectedEffective[key]; ok {
-				effective[i] = cached
+				results[i].Effective = cached
 				continue
 			}
 			if before := c.edges.bucket(item.Tail, item.Head); before != nil {
-				effective[i], _, _ = before.snapshotAt(now)
+				results[i].Effective, _, _ = before.snapshotAt(now)
 				if err := c.StorageError(); err != nil {
-					return nil, nil, nil, err
+					return nil, nil, err
 				}
 			}
 			if rejectedEffective == nil {
 				rejectedEffective = make(map[EdgeKey[S]]float32)
 			}
-			rejectedEffective[key] = effective[i]
+			rejectedEffective[key] = results[i].Effective
 			continue
 		}
 		plan := byKey[key]
@@ -66,7 +66,7 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 			before := c.edges.bucket(item.Tail, item.Head)
 			after := cloneWeightForStaging(before, now)
 			if err := c.StorageError(); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
 			if after == nil {
 				after = newWeight()
@@ -78,13 +78,13 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 				var ok bool
 				plan.tailID, plan.headID, ok = c.edges.lookupIDs(item.Tail, item.Head)
 				if !ok {
-					return nil, nil, nil, errors.New("graphcache: staged Add dictionary drift")
+					return nil, nil, errors.New("graphcache: staged Add dictionary drift")
 				}
 			}
 			byKey[key] = plan
 			plans = append(plans, plan)
 		}
-		accepted[i], effective[i] = plan.after.addWithExpirationContribHLCAt(
+		results[i].Accepted, results[i].Effective = plan.after.addWithExpirationContribHLCAt(
 			item.Weight,
 			item.Expiration,
 			item.ContribID,
@@ -92,12 +92,12 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 			now,
 		)
 	}
-	return plans, effective, accepted, nil
+	return plans, results, nil
 }
 
 func (c *GraphCache[S, T]) stagedEdgeAddEndpointItemsLocked(
 	items []EdgeItem[S],
-	accepted []bool,
+	results EdgeAddOutcomes,
 	endpoints []VertexItem[S, T],
 	indexByKey map[S]int,
 	now time.Time,
@@ -106,7 +106,7 @@ func (c *GraphCache[S, T]) stagedEdgeAddEndpointItemsLocked(
 	initialized := make(map[S]bool, len(endpoints))
 	touched := make(map[int]struct{}, len(endpoints))
 	for i, item := range items {
-		if !accepted[i] || item.NoEndpointCreation {
+		if !results[i].Accepted || item.NoEndpointCreation {
 			continue
 		}
 		for _, endpoint := range [...]S{item.Tail, item.Head} {

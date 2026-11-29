@@ -18,7 +18,7 @@ func TestEdgeAddTransaction(t *testing.T) {
 		tx, err := c.BeginEdgeAdd([]EdgeItem[string]{
 			{Tail: "a", Head: "b", Weight: 2, Expiration: expiration, ContribID: contrib},
 			{Tail: "a", Head: "b", Weight: 3, Expiration: expiration, ContribID: ContribID{2}},
-		}, ts)
+		}, ts, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -49,7 +49,7 @@ func TestEdgeAddTransaction(t *testing.T) {
 			{Tail: "keep", Head: "head", Weight: 2, Expiration: expiration, ContribID: contrib},
 			{Tail: "new-tail", Head: "new-head", Weight: 3, Expiration: expiration, ContribID: ContribID{2}},
 			{Tail: "new-tail", Head: "new-head", Weight: 4, Expiration: expiration, ContribID: ContribID{3}},
-		}, ts)
+		}, ts, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -66,7 +66,7 @@ func TestEdgeAddTransaction(t *testing.T) {
 		c.AddEdgeWithExpirationContribHLC("a", "b", 4, expiration, contrib, ts)
 		tx, err := c.BeginEdgeAdd([]EdgeItem[string]{
 			{Tail: "a", Head: "b", Weight: 4, Expiration: expiration, ContribID: contrib},
-		}, ts)
+		}, ts, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -77,6 +77,26 @@ func TestEdgeAddTransaction(t *testing.T) {
 		tx.Commit()
 		if got, _ := c.GetWeight("a", "b"); got != 4 {
 			t.Fatalf("GetWeight = %v, want 4", got)
+		}
+	})
+
+	t.Run("tombstoned contribution reports the preceding accepted Add", func(t *testing.T) {
+		c := NewGraphCacheWithStaging[string, string](time.Hour)
+		blocked := EdgeContributionKey[string]{Tail: "a", Head: "b", ContribID: ContribID{2}}
+		if _, err := c.DeleteEdgeContributionsHLCDecisionsChecked([]EdgeContributionKey[string]{blocked}, ts, expiration); err != nil {
+			t.Fatal(err)
+		}
+		rejected := EdgeItem[string]{Tail: "a", Head: "b", Weight: 9, ContribID: blocked.ContribID}
+		tx, err := c.BeginEdgeAdd([]EdgeItem[string]{
+			rejected, {Tail: "a", Head: "b", Weight: 4, ContribID: contrib}, rejected,
+		}, ts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Abort()
+		want := []EdgeAddOutcome{{}, {Effective: 4, Accepted: true}, {Effective: 4}}
+		if got := tx.Result(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("Result = %+v, want %+v", got, want)
 		}
 	})
 
@@ -112,7 +132,7 @@ func TestEdgeAddTransaction(t *testing.T) {
 				Tail: "a", Head: "b", Weight: 4,
 				Expiration: time.Now().Add(-time.Hour), ContribID: contrib,
 			},
-		}, ts)
+		}, ts, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -163,7 +183,7 @@ func TestStagedEdgeAddRejectedHistoryAllocationIsPerEdge(t *testing.T) {
 		}
 		return testing.AllocsPerRun(10, func() {
 			c.mu.Lock()
-			plans, effective, accepted, err := c.planStagedEdgeAddLocked(
+			plans, results, err := c.planStagedEdgeAddLocked(
 				items,
 				putFloor,
 				expiration.Add(-time.Minute),
@@ -172,7 +192,7 @@ func TestStagedEdgeAddRejectedHistoryAllocationIsPerEdge(t *testing.T) {
 			if err != nil {
 				panic(err)
 			}
-			if len(plans) != 0 || len(effective) != count || len(accepted) != count {
+			if len(plans) != 0 || len(results) != count {
 				panic("rejected Add planning result drift")
 			}
 		})
@@ -191,8 +211,8 @@ func TestStagedEdgeAddRejectedHistoryAllocationIsPerEdge(t *testing.T) {
 func TestEdgeAddTransactionEndpointConstraints(t *testing.T) {
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
 	expiration := time.Now().Add(time.Hour)
-	item := EdgeItem[string]{Tail: "tail", Head: "head", Weight: 2, Expiration: expiration, ContribID: ContribID{1}, RequireLiveEndpoints: true, NoEndpointCreation: true}
-	if tx, err := c.BeginEdgeAdd([]EdgeItem[string]{item}, hlc.Timestamp{}); err != ErrEdgeEndpointNotLive || tx != nil {
+	item := EdgeItem[string]{Tail: "tail", Head: "head", Weight: 2, Expiration: expiration, ContribID: ContribID{1}, NoEndpointCreation: true}
+	if tx, err := c.BeginEdgeAdd([]EdgeItem[string]{item}, hlc.Timestamp{}, &WriteAdmission{RequireLiveEndpoints: true}); err != ErrEdgeEndpointNotLive || tx != nil {
 		t.Fatalf("missing endpoint: %v/%v", tx, err)
 	}
 	for _, key := range []string{"tail", "head"} {
@@ -201,7 +221,7 @@ func TestEdgeAddTransactionEndpointConstraints(t *testing.T) {
 		}
 	}
 	before := captureStagedDeleteState(c)
-	tx, err := c.BeginEdgeAdd([]EdgeItem[string]{item}, hlc.Timestamp{})
+	tx, err := c.BeginEdgeAdd([]EdgeItem[string]{item}, hlc.Timestamp{}, &WriteAdmission{RequireLiveEndpoints: true})
 	if err != nil {
 		t.Fatal(err)
 	}

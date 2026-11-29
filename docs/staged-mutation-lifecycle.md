@@ -1,7 +1,7 @@
-# Staged mutation lifecycle (#1667)
+# Staged mutation lifecycle
 
-Baseline: `93d537892f3025d4a1666dcab36c5748d5cfb9f6`. This refactor preserves
-existing mutation contracts; it adds no public transaction API or mixed batch.
+The GraphCache owns reversible changes to one graph. The server coordinates
+receipt, graph and origin publication against the same WAL decision.
 
 ## Ownership and phases
 
@@ -33,34 +33,65 @@ three release before dispatcher backpressure; the outer service gates remain
 held. The callback performs no new graph mutation. SystemMetadata instead
 uses `CommitWithPublication`: WAL, image installation, then ring.
 
-For receipt-bearing Put, Add, Delete and mixed graph mutations, the publication
-coordinator owns the service gates, duplicate authorization, origin and receipt
-staging, final cancellation check, WAL attempt and release. Peer apply enters
-with the replication gate held and retains receiver-local WAL evidence before
-the attempt. Operation-specific graph plans and receipt encoders supply the
-accepted effects and original results.
+The publication coordinator takes ownership of each acquired stage. Local
+operations classify duplicates under both service gates. An authorized
+duplicate returns the original result before reservation, capacity checks or
+a new graph plan. New groups reserve result space and restore the receipt
+clock floor before selecting their origin sequence. Replicated operations enter
+with the replication gate held, validate the origin evidence and maximal relay
+frame, then prepare the committed receipt group before planning their local
+effects. Both paths check cancellation immediately before WAL. A peer retains
+its exact receiver-local envelope across a WAL attempt.
 
 | WAL disposition | Service response | Recovery action |
 | --- | --- | --- |
-| Published | Return the original result, including after caller cancellation during WAL | Continue serving |
-| Definitely unapplied | Capacity rejection returns `ResourceExhausted`, Search admission uses its typed status, and other WAL failures return `Unavailable` | Roll back open stages |
-| Indeterminate or interrupted after a successful WAL write | `Unavailable` on returned errors, even with a nested capacity sentinel | Fence the service and recover before serving |
+| Committed and published | Return the original result, including after cancellation during WAL | Continue serving |
+| Definitely unapplied | Sequence or WAL capacity rejection returns `ResourceExhausted`, Search admission uses its typed status, and other WAL failures return `Unavailable` | Roll back open stages and allow retry |
+| Indeterminate, including loss of acknowledgement or contradictory WAL evidence | `Unavailable` even with a nested capacity sentinel | Fence until recovery establishes the committed state |
+| WAL proved successful but publication was interrupted | `Unavailable` if the call returns an error | Fence until recovery finishes publication |
 
-Each prepared Edge Add returns one effective weight and acceptance decision
-per input. Receipt bytes retain the origin's exact float32 result. A receiver
-derives its own accepted indexes when it publishes. The five single-operation
-receipt families store original intent, original results and the accepted graph
-effects in their envelopes. Graph-only and receipt-bearing wire messages are
-generated from those fields. Edge Add WAL recovery checks its separately
-encoded accepted-index table against the message.
+A panic after starting the WAL attempt also fences the runtime. A definite-abort
+retry stages the current graph cut again. Successful publication releases the
+Store, graph and origin under the Log lock before subscriber dispatch.
 
-Prepared Vertex batches publish one final Search document per key under
-`searchCommitMu`. Applying or undoing a prepared physical removal updates
-dictionary and prefix membership directly. Ordinary cache evictions (including
-TTL collection and clear) still report removed keys to the graph for cleanup.
-On disk, the byte-level Vertex writer observes the final rows from every graph
-writer against the pinned preimage, including maintenance and implicit
-endpoint creation, for the Search accepted-key journal.
+### Mutation inputs, decisions and effects
+
+Core's pre-v1 checked mutation functions receive a separate origin-only
+`WriteAdmission`. Server authorization supplies required live endpoints and
+per-input lifecycle restrictions. Receipt Vertex Put can also request lifecycle
+reduction evidence for later disclosure. The admitted Edge carries the durable
+endpoint-creation policy. Peer apply and WAL replay consume the admitted effects
+without evaluating the origin's authority or endpoint liveness again.
+
+| Mutation | Originating input and admission | Input-aligned result | Durable effect |
+| --- | --- | --- | --- |
+| Vertex Put | Vertex value and expiration, optional absence condition, lifecycle authority | Live, expired, superseded or condition missed | Live value or causal barrier for an accepted expiration. Superseded and condition-missed inputs contribute no effect. |
+| Edge Put | Directed pair, weight, expiration and origin constraints | Live, expired, superseded or condition missed | A live accepted Put resets the source set. An expired accepted Put records a causal effect. |
+| Edge Add | Directed pair and source weight/expiration, contribution identity and optional endpoint check | Acceptance and the effective weight after each request position | Accepted source with the original contribution ID and endpoint-creation policy. An implicit ID uses the original wire slot, including positions omitted from the admitted batch. |
+| Vertex, Edge and contribution Delete | Key, directed pair, or directed pair plus source ID | Causal acceptance and whether the object existed at that position | An accepted deletion carries its tombstone, including when the object was absent. Repeated identities retain individual results. |
+| Edge Create | Directed pair, weight and expiration, both endpoints live and Edge absent on the same cut | Created and live, already present, endpoint unavailable, or expired | Only a created Edge installs its source. HA Create requires cluster-wide absence proof and stays disabled. |
+| Mixed Put and Add | Ordered Vertex Put intents followed by Edge Add intents, with origin lifecycle and endpoint constraints | The corresponding Put dispositions and Add acceptance/weights at each original index | A receiver records its own accepted Put/barrier and source positions in the relay projection. |
+
+Counts, accepted indexes, RPC observations and WAL effects are derived from
+these decisions. Count-only Core paths can omit materializing the result slice.
+Receipt status and duplicate replies use the original result bytes, including
+the exact float32 bits of an Add. Each receipt envelope holds the original
+intent and receipts plus its accepted effects. WAL and relay codecs project
+these fields and validate untrusted evidence at decode, including bounds,
+index order, origin identity, intent digest and receipt alignment. Edge Add WAL
+also cross-checks its encoded accepted-index table. The mutation wire and WAL
+formats stay unchanged by this Core API cleanup.
+
+### Graph projection ownership
+
+| Projection | Owner and publication point |
+| --- | --- |
+| RAM Vertex membership, dictionary and prefix | GraphCache updates these with each physical slot insertion or removal under its aggregate lock. Ordinary Delete and TTL collection give the graph the exact removed keys. Releasing a resident payload preserves the slot and projections. |
+| RAM Search | Prepared Vertex and implicit-endpoint stages publish the final document for each touched key under `searchCommitMu` and roll it back before unlocking on abort. Ordinary mutations, peer effects and TTL collection synchronize slot changes with the same Search read barrier. A Search capture keeps the barrier through hydration. Whole-state installation publishes or restores the complete graph and index together. |
+| RAM Edge topology | The Edge bucket owns its dictionary references and retained counts. GraphCache maintains the per-tail head index on actual bucket creation or removal, including reclamation and rollback. A live degree read folds admitted buckets and tests both endpoints at its captured time. |
+| Tarp Vertex metadata and Edge indexes | The typed row writer stages Vertex metadata alongside the authoritative Vertex. Edge writes maintain incoming adjacency and Source indexes in the same batch. The database writer observes final incoming-key presence so opaque bulk, maintenance and generation writers also update retained topology counts once per changed pair. |
+| Disk Search | The relay stages the accepted-key journal with graph, origin and service rows. Typed Vertex writes supply the logical key and encoded postimage. Custom raw stagers pass through a physical-row adapter. Both compare against the same pinned preimage. Repeated writes, implicit endpoints and retry use the final changed keys. Admission retains only touched postimages within its proposal budget. The disk index publishes a certified base plus its journal suffix. |
+| Durable expiry and replacement | Queries apply TTL at their read time. Bounded collection rechecks the candidate rows, stages the reclaimed Vertex deadline watermark and publishes residency changes after commit. The watermark protects a later read after a clock rollback. A physical generation copy carries the Search source cut. A whole-graph replacement installs its own source epoch. |
 
 Standalone Create is staged even without receipts when Log/Clock exist.
 Legacy graph-only Put/Add/Delete stay graph-first, retaining `pending.applied`

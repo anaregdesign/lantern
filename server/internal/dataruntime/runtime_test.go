@@ -305,35 +305,23 @@ func TestServingRuntimeRestartRejectsLoweredSendCap(t *testing.T) {
 }
 
 func TestServingRuntimeRestartRejectsRetainedSparseReceiptRelay(t *testing.T) {
-	originConfig := durableRuntimeTestConfig(filepath.Join(t.TempDir(), "origin.wal"))
-	originConfig.NodeID = hlc.NodeID{0x41}
-	originRuntime, err := OpenReceiptDatabase(t.Context(), originConfig, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = originRuntime.Close() })
-	originPrimary := originRuntime.Executor().WithTombstoneTTL(time.Hour)
-	originReplication := originRuntime.Replication()
-	if err := originRuntime.CertifyInstallationWithReplicationSendLimit(originPrimary, originReplication, 0); err != nil {
-		t.Fatal(err)
-	}
+	source := newReceiptEdgeDeleteFixture(t, nil)
 	keys := []graphcache.EdgeKey[string]{
 		{Tail: "causally-rejected", Head: "receipt-relay"},
 		{Tail: "accepted", Head: "receipt-relay"},
 	}
-	originRuntime.graph.AddEdgeWithExpiration(keys[1].Tail, keys[1].Head, 1, time.Now().Add(time.Hour))
-	call := receiptDeleteCall(t, originConfig.Receipt.Epoch, keys...)
-	if _, err := originPrimary.receipts.commitEdgeDelete(context.Background(), call); err != nil {
+	source.cache.AddEdgeWithExpiration(keys[1].Tail, keys[1].Head, 1, time.Now().Add(time.Hour))
+	call := receiptDeleteCall(t, source.epoch, keys...)
+	if _, err := source.coordinator.commitEdgeDelete(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
-	originEnvelope := mustRetainedPayloads(t, originRuntime.log)[0].Op.(*edgeDeleteReceiptEnvelope)
+	originEnvelope := mustRetainedPayloads(t, source.log)[0].Op.(*edgeDeleteReceiptEnvelope)
 	wire, err := originEnvelope.ReplicationMutation()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	config := originConfig
-	config.Path = filepath.Join(t.TempDir(), "follower.db")
+	config := durableRuntimeTestConfig(filepath.Join(t.TempDir(), "follower.db"))
 	config.NodeID = hlc.NodeID{0x42}
 	runtime, err := OpenReceiptDatabase(t.Context(), config, true)
 	if err != nil {

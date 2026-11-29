@@ -382,20 +382,16 @@ func (s *stagedVertexMutation[S, T]) clearVertexCausalBarrierLocked(key S) {
 func (s *stagedVertexMutation[S, T]) setVertexTombstoneLocked(
 	key S, ts hlc.Timestamp, expiration time.Time,
 ) {
-	if ts == (hlc.Timestamp{}) {
+	c := s.cache
+	retained, ok := c.vertexTombstones[key].replace(ts, expiration)
+	if !ok {
 		return
 	}
-	c := s.cache
 	if c.vertexTombstones == nil {
 		c.vertexTombstones = make(map[S]tombstoneEntry)
 	}
-	if existing, ok := c.vertexTombstones[key]; ok {
-		if ts.Less(existing.ts) {
-			return
-		}
-		expiration = clampTombstoneExpirationOnReplay(existing, ts, expiration)
-	}
-	c.vertexTombstones[key] = tombstoneEntry{ts: ts, expiration: expiration}
+	c.vertexTombstones[key] = retained
+	expiration = retained.expiration
 	if !expiration.IsZero() {
 		s.causal.deadlines.push(
 			&c.vertexTombstoneDeadlines,

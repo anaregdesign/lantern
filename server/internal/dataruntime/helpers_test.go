@@ -400,7 +400,7 @@ func graphMutationEnvelopeFixture(t *testing.T) *graphMutationEnvelope {
 		PolicyFingerprint: append([]byte(nil), policy[:]...),
 		Items:             make([]*pb.ReplicatedGraphMutationItem, len(original)),
 	}
-	e := &graphMutationEnvelope{Receipts: make([]mutationreceipt.Receipt, len(original))}
+
 	for i, item := range original {
 		id, err := mutationreceipt.NewID(epoch, issued, [24]byte{0x54, byte(i + 1)})
 		if err != nil {
@@ -430,7 +430,7 @@ func graphMutationEnvelopeFixture(t *testing.T) *graphMutationEnvelope {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.Receipts[i] = receipt
+
 		call.Items[i] = &pb.ReplicatedGraphMutationItem{Original: item, Receipt: status.GetReceipt(), EdgeAccepted: kind == mutationreceipt.AddEdge}
 	}
 	for i := 0; i < 2; i++ {
@@ -440,10 +440,14 @@ func graphMutationEnvelopeFixture(t *testing.T) *graphMutationEnvelope {
 		}})
 	}
 	call.Projection = append(call.Projection, &pb.GraphMutationProjection{ItemIndex: 2, Effect: &pb.GraphMutationProjection_AddEdge{AddEdge: true}})
-	e.Mutation = &pb.Mutation{
+	m := &pb.Mutation{
 		Origin: append([]byte(nil), origin[:]...), Seq: 1,
 		Hlc: hlcToProto(hlc.Timestamp{WallNs: issued.Add(time.Second).UnixNano(), NodeID: origin}),
 		Op:  &pb.MutationOp{Op: &pb.MutationOp_GraphMutation{GraphMutation: call}},
+	}
+	e, err := decodeGraphMutation(m)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return e
 }

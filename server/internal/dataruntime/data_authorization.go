@@ -3,6 +3,8 @@ package dataruntime
 import (
 	"context"
 	"errors"
+	"github.com/anaregdesign/lantern/core/graphcache"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"time"
 
 	"connectrpc.com/connect"
@@ -87,4 +89,32 @@ func admissionAccess(a *security.Admission) *security.Access {
 		return nil
 	}
 	return a.Access()
+}
+
+// Capture policy before Core begins planning. Only the durable Edge effect
+// (whether endpoints may be created) follows the mutation to other nodes.
+func (s *Executor) vertexWriteAdmission(ctx context.Context, items []graphcache.VertexItem[string, *pb.Vertex], capture bool) *graphcache.WriteAdmission {
+	if !s.dataAuthorization && !capture {
+		return nil
+	}
+	a := &graphcache.WriteAdmission{CaptureLifecycleReductions: capture}
+	for i, item := range items {
+		if s.denyVertexLifecycle(ctx, item.Key) {
+			a.DenyReduction(i, len(items))
+		}
+	}
+	return a
+}
+
+func (s *Executor) edgePutAdmission(ctx context.Context, items []graphcache.EdgeItem[string]) *graphcache.WriteAdmission {
+	if !s.dataAuthorization {
+		return nil
+	}
+	a := &graphcache.WriteAdmission{RequireLiveEndpoints: true}
+	for i, item := range items {
+		if s.denyEdgeLifecycle(ctx, item.Tail, item.Head) {
+			a.DenyReduction(i, len(items))
+		}
+	}
+	return a
 }

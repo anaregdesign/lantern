@@ -24,8 +24,8 @@ var (
 
 // GraphMutationResult separates the two typed results. Edge indexes are local
 // to Edges; the public protocol adds the Vertex item count to those indexes.
-type GraphMutationResult[S comparable, T any] struct {
-	Vertices VertexPutStageResult[S, T]
+type GraphMutationResult struct {
+	Vertices VertexPutStageResult
 	Edges    []EdgeAddOutcome
 }
 
@@ -54,8 +54,8 @@ type stagedGraphMutation[S comparable, T any] struct {
 // never create or extend endpoints. Both families must be nonempty.
 // ownedPayloadBytes reserves the caller's immutable input, result/envelope and
 // encoding scratch in the same fixed budget before graph preparation begins.
-func (c *GraphCache[S, T]) BeginGraphMutation(ctx context.Context, vertices []VertexItem[S, T], edges []EdgeItem[S], ts hlc.Timestamp, ownedPayloadBytes uint64) (*GraphMutationTransaction[S, T], error) {
-	return c.beginGraphMutation(ctx, vertices, edges, ts, true, ownedPayloadBytes)
+func (c *GraphCache[S, T]) BeginGraphMutation(ctx context.Context, vertices []VertexItem[S, T], edges []EdgeItem[S], ts hlc.Timestamp, ownedPayloadBytes uint64, admission *WriteAdmission) (*GraphMutationTransaction[S, T], error) {
+	return c.beginGraphMutation(ctx, vertices, edges, ts, true, ownedPayloadBytes, admission)
 }
 
 // BeginReplicatedGraphMutation stages trusted origin effects using receiver
@@ -63,10 +63,10 @@ func (c *GraphCache[S, T]) BeginGraphMutation(ctx context.Context, vertices []Ve
 // repeated, and delayed contributions never revive an endpoint.
 // ownedPayloadBytes has the same meaning as on BeginGraphMutation.
 func (c *GraphCache[S, T]) BeginReplicatedGraphMutation(ctx context.Context, vertices []VertexItem[S, T], edges []EdgeItem[S], ts hlc.Timestamp, ownedPayloadBytes uint64) (*GraphMutationTransaction[S, T], error) {
-	return c.beginGraphMutation(ctx, vertices, edges, ts, false, ownedPayloadBytes)
+	return c.beginGraphMutation(ctx, vertices, edges, ts, false, ownedPayloadBytes, nil)
 }
 
-func (c *GraphCache[S, T]) beginGraphMutation(ctx context.Context, vertices []VertexItem[S, T], edges []EdgeItem[S], ts hlc.Timestamp, local bool, ownedPayloadBytes uint64) (*GraphMutationTransaction[S, T], error) {
+func (c *GraphCache[S, T]) beginGraphMutation(ctx context.Context, vertices []VertexItem[S, T], edges []EdgeItem[S], ts hlc.Timestamp, local bool, ownedPayloadBytes uint64, admission *WriteAdmission) (*GraphMutationTransaction[S, T], error) {
 	started := time.Now()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -99,7 +99,7 @@ func (c *GraphCache[S, T]) beginGraphMutation(ctx context.Context, vertices []Ve
 	for i := range mixed.edges {
 		mixed.edges[i].NoEndpointCreation = true
 	}
-	vertex, err := c.beginVertexPut(ctx, vertices, ts, false, local, false, mixed)
+	vertex, err := c.beginVertexPut(ctx, vertices, ts, false, local, false, mixed, admission)
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +189,7 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 	if err := m.reserveScratch(uint64(rows+len(m.edges)) * 512); err != nil {
 		return err
 	}
-	plans, effective, accepted, err := c.planStagedEdgeAddLocked(m.edges, ts, vertex.applicationTime)
+	plans, results, err := c.planStagedEdgeAddLocked(m.edges, ts, vertex.applicationTime)
 	if err != nil {
 		return err
 	}
@@ -206,12 +206,12 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 			plan.headProjected = projected
 		}
 	}
-	m.edgeStage = &stagedEdgeAdd[S, T]{cache: c, vertex: vertex, plans: plans, effective: effective, accepted: accepted}
+	m.edgeStage = &stagedEdgeAdd[S, T]{cache: c, vertex: vertex, plans: plans, results: results}
 	return m.checkBudget()
 }
 
-func (tx *GraphMutationTransaction[S, T]) Result() GraphMutationResult[S, T] {
-	return GraphMutationResult[S, T]{Vertices: tx.vertex.Result(), Edges: tx.edge.outcomes()}
+func (tx *GraphMutationTransaction[S, T]) Result() GraphMutationResult {
+	return GraphMutationResult{Vertices: tx.vertex.Result(), Edges: tx.edge.outcomes()}
 }
 
 func (tx *GraphMutationTransaction[S, T]) Commit() {

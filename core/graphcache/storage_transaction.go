@@ -42,6 +42,9 @@ func (tx *EdgeDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *grap
 	if tx == nil || tx.closed || !tx.stage.applied {
 		return errStorageStageClosed
 	}
+	if tx.stage.stored != nil {
+		return tx.stage.storeDeleteRows(ctx, rows, snapshot, batch, generation)
+	}
 	return tx.stage.cache.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
 }
 

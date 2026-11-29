@@ -43,26 +43,20 @@ type blockedLocalPutSnapshotBackend struct {
 	release chan struct{}
 }
 
-func (b *blockedLocalPutSnapshotBackend) PutVerticesWithExpirationHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp) ([]graphcache.PutOutcome, error) {
+func (b *blockedLocalPutSnapshotBackend) PutVerticesWithExpirationHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error) {
 	close(b.entered)
 	<-b.release
-	return b.cache.PutVerticesWithExpirationHLCOutcomesChecked(items, ts)
+	return b.cache.PutVerticesWithExpirationHLCOutcomesChecked(items, ts, admission)
 }
 
 func (b *blockedLocalPutSnapshotBackend) SnapshotReplication() graphcache.ReplicationSnapshot[string, *pb.Vertex] {
 	return b.cache.SnapshotReplication()
 }
 
-func (b *blockedAddSnapshotBackend) AddEdgesWithExpirationContribHLC(items []graphcache.EdgeItem[string], ts hlc.Timestamp) ([]float32, int) {
+func (b *blockedAddSnapshotBackend) AddEdgesWithAdmission(items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission) (graphcache.EdgeAddOutcomes, error) {
 	close(b.entered)
 	<-b.release
-	return b.cache.AddEdgesWithExpirationContribHLC(items, ts)
-}
-
-func (b *blockedAddSnapshotBackend) AddEdgesWithExpirationContribHLCResults(items []graphcache.EdgeItem[string], ts hlc.Timestamp) ([]float32, []bool, int) {
-	close(b.entered)
-	<-b.release
-	return b.cache.AddEdgesWithExpirationContribHLCResults(items, ts)
+	return b.cache.AddEdgesWithAdmission(items, ts, admission)
 }
 
 func (b *blockedAddSnapshotBackend) SnapshotReplication() graphcache.ReplicationSnapshot[string, *pb.Vertex] {
@@ -75,7 +69,7 @@ func (b *blockedDeleteSnapshotBackend) DeleteVertexHLC(key string, ts hlc.Timest
 	return b.cache.DeleteVertexHLC(key, ts, expiration)
 }
 
-func (b *blockedDeleteSnapshotBackend) DeleteVerticesHLCDecisions(keys []string, ts hlc.Timestamp, expiration time.Time) ([]bool, []int) {
+func (b *blockedDeleteSnapshotBackend) DeleteVerticesHLCDecisions(keys []string, ts hlc.Timestamp, expiration time.Time) graphcache.DeleteOutcomes {
 	close(b.entered)
 	<-b.release
 	return b.cache.DeleteVerticesHLCDecisions(keys, ts, expiration)

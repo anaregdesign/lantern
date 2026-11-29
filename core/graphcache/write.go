@@ -47,6 +47,7 @@ func (c *GraphCache[S, T]) addEdgeContribHLCModeLocked(tail, head S, w float32, 
 //
 // It returns ok=false — deferring to the slow path — in every case that the
 // slow path handles differently:
+//   - a compound graph read has pinned the edge weights,
 //   - dict is nil (test caches without interning),
 //   - either endpoint is absent or interned-but-not-both (pinBoth miss),
 //   - either endpoint is NOT live (expired-but-not-yet-flushed): the slow
@@ -131,18 +132,19 @@ func (c *GraphCache[S, T]) putEdgeModeLockedAt(tail, head S, w float32, expirati
 }
 
 func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expiration time.Time, ts hlc.Timestamp, derivedAggregate, noEndpointCreation bool, now time.Time) bool {
+	created, tailID, headID, applied := c.edges.putWithExpirationHLCMode(tail, head, w, expiration, ts, derivedAggregate, now)
+	if !applied {
+		return false
+	}
 	if !noEndpointCreation {
 		c.ensureVertexLocked(tail, expiration, now)
 		c.ensureVertexLocked(head, expiration, now)
 	}
-	created, tailID, headID, applied := c.edges.putWithExpirationHLCMode(tail, head, w, expiration, ts, derivedAggregate, now)
 	if created {
-		c.onEdgeAddedLocked(created, tailID, headID, head)
+		c.onEdgeAddedLocked(true, tailID, headID, head)
 	}
-	if applied {
-		c.reconcileEdgeCausalUsageLocked(EdgeKey[S]{Tail: tail, Head: head})
-	}
-	return applied
+	c.reconcileEdgeCausalUsageLocked(EdgeKey[S]{Tail: tail, Head: head})
+	return true
 }
 
 // deleteEdgeLocked removes one edge and updates all edge-owned secondary

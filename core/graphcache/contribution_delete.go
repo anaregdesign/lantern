@@ -10,15 +10,7 @@ import (
 
 // IndexedEdgeContributionDelete identifies every causally admitted request
 // position, including an absent or duplicated contribution.
-type IndexedEdgeContributionDelete[S comparable] struct {
-	Index int
-	Key   EdgeContributionKey[S]
-}
-
-type EdgeContributionDeleteStageResult[S comparable] struct {
-	Existed  []bool
-	Accepted []IndexedEdgeContributionDelete[S]
-}
+type IndexedEdgeContributionDelete[S comparable] = IndexedDelete[EdgeContributionKey[S]]
 
 func validateEdgeContributionKeys[S comparable](keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time) error {
 	for _, key := range keys {
@@ -38,10 +30,8 @@ func (c *GraphCache[S, T]) edgeContributionTombstoneLockedAt(key EdgeContributio
 }
 
 func (c *GraphCache[S, T]) edgeContributionDeleteAllowedLockedAt(key EdgeContributionKey[S], ts hlc.Timestamp, now time.Time) bool {
-	if c.edgeContributionTombstoneLockedAt(key, now) {
-		return !ts.Less(c.edgeContributionTombstones[key].ts)
-	}
-	return true
+	state := causalState{contribution: c.edgeContributionTombstones[key]}
+	return state.transition(contributionDeleteWrite, ts, now) == removeSource
 }
 
 func edgeContributionEstimatedBytes[S comparable](key EdgeContributionKey[S]) uint64 {
@@ -63,18 +53,19 @@ func (c *GraphCache[S, T]) setEdgeContributionTombstoneLocked(key EdgeContributi
 	if ts == (hlc.Timestamp{}) || !now.Before(expiration) {
 		return
 	}
+	old, exists := c.edgeContributionTombstones[key]
+	retained, ok := old.replace(ts, expiration)
+	if !ok {
+		return
+	}
 	if c.edgeContributionTombstones == nil {
 		c.edgeContributionTombstones = make(map[EdgeContributionKey[S]]tombstoneEntry)
 	}
-	if existing, ok := c.edgeContributionTombstones[key]; ok {
-		if ts.Less(existing.ts) {
-			return
-		}
-		expiration = clampTombstoneExpirationOnReplay(existing, ts, expiration)
-	} else {
+	if !exists {
 		c.edgeContributionTombstoneBytes += edgeContributionEstimatedBytes(key)
 	}
-	c.edgeContributionTombstones[key] = tombstoneEntry{ts: ts, expiration: expiration}
+	c.edgeContributionTombstones[key] = retained
+	expiration = retained.expiration
 	c.contributionTombstonesPresent.Store(true)
 	if c.edgeContributionDeadlines.upsert(key, expiration) {
 		c.edgeContributionDeadlineBytes += edgeContributionDeadlineEstimatedBytes(key)
@@ -137,7 +128,7 @@ func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[
 // their own turn in the batch. Capacity errors leave all state unchanged.
 func (c *GraphCache[S, T]) DeleteEdgeContributionsHLCDecisionsChecked(
 	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
-) (existed []bool, acceptedIndexes []int, err error) {
+) (DeleteOutcomes, error) {
 	return c.deleteEdgeContributionsHLC(keys, ts, expiration, true)
 }
 
@@ -145,21 +136,21 @@ func (c *GraphCache[S, T]) DeleteEdgeContributionsHLCDecisionsChecked(
 // already-committed effects bypass this receiver's local admission budget.
 func (c *GraphCache[S, T]) DeleteEdgeContributionsHLCDecisions(
 	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
-) (existed []bool, acceptedIndexes []int, err error) {
+) (DeleteOutcomes, error) {
 	return c.deleteEdgeContributionsHLC(keys, ts, expiration, false)
 }
 
 func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time, strict bool,
-) (existed []bool, acceptedIndexes []int, err error) {
+) (DeleteOutcomes, error) {
 	if err := validateEdgeContributionKeys(keys, ts, expiration); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.applicationTime()
 	accepted := make([]EdgeContributionKey[S], 0, len(keys))
-	acceptedIndexes = make([]int, 0, len(keys))
+	acceptedIndexes := make([]int, 0, len(keys))
 	for i, key := range keys {
 		if c.edgeContributionDeleteAllowedLockedAt(key, ts, now) {
 			accepted = append(accepted, key)
@@ -168,16 +159,16 @@ func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 	}
 	if strict && ts != (hlc.Timestamp{}) && now.Before(expiration) {
 		if err := c.checkEdgeContributionCausalCapacityLocked(accepted); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	existed = make([]bool, len(keys))
+	outcomes := make(DeleteOutcomes, len(keys))
 	for i, key := range accepted {
 		index := acceptedIndexes[i]
-		existed[index] = c.removeEdgeContributionLocked(key, now)
+		outcomes[index] = DeleteOutcome{Accepted: true, Existed: c.removeEdgeContributionLocked(key, now)}
 		c.setEdgeContributionTombstoneLocked(key, ts, expiration, now)
 	}
-	return existed, acceptedIndexes, nil
+	return outcomes, nil
 }
 
 // ApplySnapshotEdgeContributionTombstoneHLC installs an unexpired D4 floor
@@ -189,7 +180,7 @@ func (c *GraphCache[S, T]) ApplySnapshotEdgeContributionTombstoneHLC(
 	if !time.Now().Before(expiration) {
 		return nil
 	}
-	_, _, err := c.DeleteEdgeContributionsHLCDecisions([]EdgeContributionKey[S]{key}, ts, expiration)
+	_, err := c.DeleteEdgeContributionsHLCDecisions([]EdgeContributionKey[S]{key}, ts, expiration)
 	return err
 }
 
@@ -311,7 +302,7 @@ func (c *GraphCache[S, T]) prepareEdgeContributionDelete(
 	}()
 	now := c.applicationTime()
 	base := &stagedEdgeDelete[S, T]{
-		cache: c, outcomes: make([]bool, len(keys)), ts: ts, expireAt: expiration,
+		cache: c, outcomes: make(DeleteOutcomes, len(keys)), ts: ts, expireAt: expiration,
 	}
 	stage := &stagedEdgeContributionDelete[S, T]{
 		base: base, now: now,
@@ -370,12 +361,13 @@ func (s *stagedEdgeContributionDelete[S, T]) planCacheLocked(keys []EdgeContribu
 		if !c.edgeContributionDeleteAllowedLockedAt(key, s.base.ts, s.now) {
 			continue
 		}
+		s.base.outcomes[index].Accepted = true
 		s.accepted = append(s.accepted, IndexedEdgeContributionDelete[S]{Index: index, Key: key})
 		pair := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
 		plan := plans[pair]
 		if plan == nil {
 			var err error
-			plan, err = s.planBucketLocked(pair, projected[pair], hasProjection)
+			plan, err = s.base.planBucketLocked(pair, projected[pair], hasProjection)
 			if err != nil {
 				return err
 			}
@@ -388,7 +380,7 @@ func (s *stagedEdgeContributionDelete[S, T]) planCacheLocked(keys []EdgeContribu
 		}
 		if plan.after != nil {
 			removed, empty := plan.after.removeContributionAt(key.ContribID, s.now)
-			s.base.outcomes[index] = removed
+			s.base.outcomes[index].Existed = removed
 			if empty {
 				plan.after = nil
 			}
@@ -397,8 +389,8 @@ func (s *stagedEdgeContributionDelete[S, T]) planCacheLocked(keys []EdgeContribu
 	return nil
 }
 
-func (s *stagedEdgeContributionDelete[S, T]) planBucketLocked(pair EdgeKey[S], projected string, hasProjection bool) (*stagedEdgeDeletePlan[S], error) {
-	c := s.base.cache
+func (s *stagedEdgeDelete[S, T]) planBucketLocked(pair EdgeKey[S], projected string, hasProjection bool) (*stagedEdgeDeletePlan[S], error) {
+	c := s.cache
 	plan := &stagedEdgeDeletePlan[S]{key: pair, before: c.edges.bucket(pair.Tail, pair.Head), headProjected: projected}
 	if plan.before == nil {
 		return plan, nil
@@ -419,11 +411,8 @@ func (s *stagedEdgeContributionDelete[S, T]) planBucketLocked(pair EdgeKey[S], p
 	return plan, nil
 }
 
-func (tx *EdgeContributionDeleteTransaction[S, T]) Result() EdgeContributionDeleteStageResult[S] {
-	return EdgeContributionDeleteStageResult[S]{
-		Existed:  append([]bool{}, tx.stage.base.outcomes...),
-		Accepted: append([]IndexedEdgeContributionDelete[S]{}, tx.stage.accepted...),
-	}
+func (tx *EdgeContributionDeleteTransaction[S, T]) Result() DeleteOutcomes {
+	return append(DeleteOutcomes{}, tx.stage.base.outcomes...)
 }
 
 func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
@@ -447,16 +436,16 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 		if c.edgeContributionTombstones == nil {
 			c.edgeContributionTombstones = make(map[EdgeContributionKey[S]]tombstoneEntry)
 		}
-		deadline := base.expireAt
-		if old, exists := c.edgeContributionTombstones[key]; exists {
-			if base.ts.Less(old.ts) {
-				continue
-			}
-			deadline = clampTombstoneExpirationOnReplay(old, base.ts, deadline)
-		} else {
+		old, exists := c.edgeContributionTombstones[key]
+		retained, ok := old.replace(base.ts, base.expireAt)
+		if !ok {
+			continue
+		}
+		if !exists {
 			c.edgeContributionTombstoneBytes += edgeContributionEstimatedBytes(key)
 		}
-		c.edgeContributionTombstones[key] = tombstoneEntry{ts: base.ts, expiration: deadline}
+		c.edgeContributionTombstones[key] = retained
+		deadline := retained.expiration
 		c.contributionTombstonesPresent.Store(true)
 		if s.deadlines.upsert(&c.edgeContributionDeadlines, key, deadline) {
 			c.edgeContributionDeadlineBytes += edgeContributionDeadlineEstimatedBytes(key)
@@ -533,6 +522,7 @@ func (tx *EdgeContributionDeleteTransaction[S, T]) Commit() {
 	if tx == nil || tx.closed || !tx.stage.base.applied {
 		panic("graphcache: staged contribution Delete committed after close")
 	}
+	defer tx.stage.releaseEdit()
 	tx.stagedMutationLifecycle.commit(tx.stage.base.cache.releaseStagedEdges)
 }
 
@@ -540,5 +530,15 @@ func (tx *EdgeContributionDeleteTransaction[S, T]) Abort() {
 	if tx == nil || tx.closed {
 		return
 	}
+	defer tx.stage.releaseEdit()
 	tx.stagedMutationLifecycle.abort(tx.stage.rollbackLocked, tx.stage.base.cache.releaseStagedEdges)
+}
+
+func (s *stagedEdgeContributionDelete[S, T]) releaseEdit() {
+	s.base.releaseEdit()
+	s.stored = nil
+	s.accepted = nil
+	s.original = nil
+	s.originalMap = nil
+	s.deadlines = stagedIndexedDeadlineUndo[EdgeContributionKey[S]]{}
 }

@@ -63,7 +63,7 @@ func TestTarpSearchAdmissionUsesStagedGraphTimeAndDoesNotPublishRejectedRows(t *
 		vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: text}}
 		tx, err := runtime.graph.BeginVertexPut([]graphcache.VertexItem[string, *pb.Vertex]{
 			{Key: key, Value: vertex, Expiration: expiry},
-		}, clock, false)
+		}, clock, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

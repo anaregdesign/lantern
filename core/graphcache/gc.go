@@ -111,6 +111,10 @@ func (c *GraphCache[S, T]) flushAt(now time.Time) (zero, dangling int) {
 // resurrection invariant: TTL expiry may remove the payload, never its last
 // replicated Put floor. Caller must hold c.mu.Lock.
 func (c *GraphCache[S, T]) migrateExpiredVertexHLCToBarriersLocked(now time.Time) {
+	if len(c.vertexHLC) != 0 && c.searchIndex != nil {
+		c.searchCommitMu.Lock()
+		defer c.searchCommitMu.Unlock()
+	}
 	for key, ts := range c.vertexHLC {
 		if !c.vertices.HasAt(key, now) {
 			c.applyVertexCausalBarrierLocked(key, ts)
@@ -331,14 +335,16 @@ func (c *GraphCache[S, T]) flushVertices() int {
 func (c *GraphCache[S, T]) flushVerticesAt(now time.Time) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.storage != nil {
-		c.vertices.SetOnEvictMany(func(keys []S) {
-			c.storage.pending.vertices = append(c.storage.pending.vertices, keys...)
-			c.onVerticesEvicted(keys)
-		})
-		defer c.vertices.SetOnEvictMany(c.onVerticesEvicted)
+	if c.searchIndex != nil {
+		c.searchCommitMu.Lock()
+		defer c.searchCommitMu.Unlock()
 	}
-	return c.vertices.FlushAt(now)
+	removed := c.vertices.DetachExpiredAt(now)
+	if c.storage != nil {
+		c.storage.pending.vertices = append(c.storage.pending.vertices, removed...)
+	}
+	c.removeVertexProjectionsLocked(removed)
+	return len(removed)
 }
 
 func (c *GraphCache[S, T]) Watch(ctx context.Context, interval time.Duration) {

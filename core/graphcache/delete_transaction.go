@@ -1,27 +1,68 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
-// IndexedEdgeDelete identifies a causally admitted request item. An accepted
-// absent edge still appears here with Existed=false in the aligned result, and
-// duplicate keys retain their separate request indexes in original order.
-type IndexedEdgeDelete[S comparable] struct {
-	Index int
-	Key   EdgeKey[S]
+// DeleteOutcome describes exactly one original position. An absent row may
+// still accept a causal tombstone. A superseded delete has neither bit.
+type DeleteOutcome struct{ Accepted, Existed bool }
+type DeleteOutcomes []DeleteOutcome
+
+func (rows DeleteOutcomes) Existed() []bool {
+	if rows == nil {
+		return nil
+	}
+	existed := make([]bool, len(rows))
+	for i, row := range rows {
+		existed[i] = row.Existed
+	}
+	return existed
 }
 
-// EdgeDeleteStageResult is a detached result of a staged Delete. Existed has
-// one entry per input key. Accepted contains every causally admitted input
-// position, including no-op and duplicate positions; it is not deduplicated
-// to the graph keys that actually need a state transition.
-type EdgeDeleteStageResult[S comparable] struct {
-	Existed  []bool
-	Accepted []IndexedEdgeDelete[S]
+func (rows DeleteOutcomes) acceptedCount() int {
+	n := 0
+	for _, row := range rows {
+		if row.Accepted {
+			n++
+		}
+	}
+	return n
+}
+
+func (rows DeleteOutcomes) AcceptedIndexes() []int {
+	if rows == nil {
+		return nil
+	}
+	indexes := make([]int, 0, rows.acceptedCount())
+	for i, row := range rows {
+		if row.Accepted {
+			indexes = append(indexes, i)
+		}
+	}
+	return indexes
+}
+
+// IndexedDelete binds accepted positions to the original keys when building
+// durable effects. Repeated keys retain their separate request positions.
+type IndexedDelete[K comparable] struct {
+	Index int
+	Key   K
+}
+type IndexedEdgeDelete[S comparable] = IndexedDelete[EdgeKey[S]]
+
+func AcceptedDeletes[K comparable](keys []K, rows DeleteOutcomes) []IndexedDelete[K] {
+	accepted := make([]IndexedDelete[K], 0, rows.acceptedCount())
+	for i, row := range rows {
+		if row.Accepted {
+			accepted = append(accepted, IndexedDelete[K]{Index: i, Key: keys[i]})
+		}
+	}
+	return accepted
 }
 
 // EdgeDeleteTransaction owns both GraphCache visibility locks until Commit or
@@ -91,7 +132,7 @@ func (c *GraphCache[S, T]) BeginReplicatedEdgeDelete(
 func (c *GraphCache[S, T]) PrepareEdgeDelete(
 	keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (*EdgeDeleteTransaction[S, T], error) {
-	return c.prepareEdgeDelete(keys, ts, expiration, true)
+	return c.prepareEdgeDelete(context.Background(), keys, ts, expiration, true, false)
 }
 
 // PrepareReplicatedEdgeDelete is the non-applying counterpart to
@@ -99,11 +140,18 @@ func (c *GraphCache[S, T]) PrepareEdgeDelete(
 func (c *GraphCache[S, T]) PrepareReplicatedEdgeDelete(
 	keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (*EdgeDeleteTransaction[S, T], error) {
-	return c.prepareEdgeDelete(keys, ts, expiration, false)
+	return c.prepareEdgeDelete(context.Background(), keys, ts, expiration, false, false)
+}
+
+// PrepareStoredEdgeDelete plans an exact Delete from a clean, committed graph
+// cut. Local mutations enforce the caller's admission quota. Replica effects
+// retain their previously granted admission.
+func (c *GraphCache[S, T]) PrepareStoredEdgeDelete(ctx context.Context, keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, local bool) (*EdgeDeleteTransaction[S, T], error) {
+	return c.prepareEdgeDelete(ctx, keys, ts, expiration, local, true)
 }
 
 func (c *GraphCache[S, T]) prepareEdgeDelete(
-	keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict bool,
+	ctx context.Context, keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict, stored bool,
 ) (*EdgeDeleteTransaction[S, T], error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Delete requires a publication gate")
@@ -136,7 +184,7 @@ func (c *GraphCache[S, T]) prepareEdgeDelete(
 		}
 	}()
 	var err error
-	stage, err = c.prepareStagedEdgeDeleteLockedWithCapacity(keys, ts, expiration, c.applicationTime(), projected, strict)
+	stage, err = c.prepareStagedEdgeDeleteLockedWithCapacity(ctx, keys, ts, expiration, c.applicationTime(), projected, strict, stored)
 	if err != nil {
 		return nil, err
 	}
@@ -145,14 +193,10 @@ func (c *GraphCache[S, T]) prepareEdgeDelete(
 	return tx, nil
 }
 
-// Result returns defensive copies of the request-aligned observations and
-// accepted indexed transitions. Call it before the external WAL commit when
+// Result returns detached request-aligned acceptance and existence observations. Call it before the external WAL commit when
 // building the envelope; changing its slices cannot change the staged graph.
-func (tx *EdgeDeleteTransaction[S, T]) Result() EdgeDeleteStageResult[S] {
-	return EdgeDeleteStageResult[S]{
-		Existed:  append([]bool{}, tx.stage.outcomes...),
-		Accepted: append([]IndexedEdgeDelete[S]{}, tx.stage.accepted...),
-	}
+func (tx *EdgeDeleteTransaction[S, T]) Result() DeleteOutcomes {
+	return append(DeleteOutcomes{}, tx.stage.outcomes...)
 }
 
 // Apply performs the prepared in-memory transition while both visibility locks
@@ -171,6 +215,7 @@ func (tx *EdgeDeleteTransaction[S, T]) Commit() {
 	if tx.closed || !tx.stage.applied {
 		panic("graphcache: staged Delete committed after close")
 	}
+	defer tx.stage.releaseEdit()
 	tx.stagedMutationLifecycle.commit(tx.stage.cache.releaseStagedEdges)
 }
 
@@ -180,5 +225,15 @@ func (tx *EdgeDeleteTransaction[S, T]) Abort() {
 	if tx == nil || tx.closed {
 		return
 	}
+	defer tx.stage.releaseEdit()
 	tx.stagedMutationLifecycle.abort(tx.stage.rollbackLocked, tx.stage.cache.releaseStagedEdges)
+}
+
+// Only the immutable request outcomes remain observable after close.
+func (s *stagedEdgeDelete[S, T]) releaseEdit() {
+	s.stored = nil
+	s.plans = nil
+	s.accepted = nil
+	s.undo = stagedEdgeDeleteUndo[S]{}
+	s.cache = nil
 }

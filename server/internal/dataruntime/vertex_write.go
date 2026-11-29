@@ -28,16 +28,16 @@ func (s *Executor) cleanStoredGraphLocked() *graphcache.GraphCache[string, *pb.V
 	return graph
 }
 
-func (s *Executor) putVertexBatchAtCut(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, ifAbsent bool) ([]graphcache.PutOutcome, error) {
+func (s *Executor) putVertexBatchAtCut(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, ifAbsent bool, admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error) {
 	if graph := s.cleanStoredGraphLocked(); graph != nil {
 		// Graph-first application and exact publication already own this
 		// admitted request. Caller cancellation cannot abandon their work.
-		return graph.PutVerticesFromCommittedCut(context.Background(), items, ts, ifAbsent)
+		return graph.PutVerticesFromCommittedCut(context.Background(), items, ts, ifAbsent, admission)
 	}
 	if ifAbsent {
-		return s.cache.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items, ts)
+		return s.cache.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items, ts, admission)
 	}
-	return s.cache.PutVerticesWithExpirationHLCOutcomesChecked(items, ts)
+	return s.cache.PutVerticesWithExpirationHLCOutcomesChecked(items, ts, admission)
 }
 
 func (s *Executor) applyVertexPutsAtCut(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp) ([]graphcache.PutOutcome, error) {
@@ -47,15 +47,14 @@ func (s *Executor) applyVertexPutsAtCut(items []graphcache.VertexItem[string, *p
 	return s.cache.PutVerticesWithExpirationHLCOutcomes(items, ts), nil
 }
 
-func (s *Executor) deleteVertexBatchAtCut(keys []string, ts hlc.Timestamp, expiration time.Time, local bool) ([]bool, []int, error) {
+func (s *Executor) deleteVertexBatchAtCut(keys []string, ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, error) {
 	if graph := s.cleanStoredGraphLocked(); graph != nil {
 		return graph.DeleteVerticesFromCommittedCut(context.Background(), keys, ts, expiration, local)
 	}
 	if local {
 		return s.cache.DeleteVerticesHLCDecisionsChecked(keys, ts, expiration)
 	}
-	existed, accepted := s.cache.DeleteVerticesHLCDecisions(keys, ts, expiration)
-	return existed, accepted, nil
+	return s.cache.DeleteVerticesHLCDecisions(keys, ts, expiration), nil
 }
 
 // localVertexWALApproval binds Search admission to the exact owned local
@@ -127,11 +126,12 @@ func (s *Executor) commitLocalVertexWALLocked(
 
 func (s *Executor) putLocalVerticesLocked(
 	ctx context.Context, items []graphcache.VertexItem[string, *pb.Vertex], in []*pb.Vertex, ts hlc.Timestamp, ifAbsent bool,
+	admission *graphcache.WriteAdmission,
 ) (*pb.PutVerticesResponse, error) {
 	if graph := s.stagedLocalVertexGraphLocked(); graph != nil {
-		return s.putStagedLocalVerticesLocked(ctx, graph, items, in, ts, ifAbsent)
+		return s.putStagedLocalVerticesLocked(ctx, graph, items, in, ts, ifAbsent, admission)
 	}
-	outcomes, err := s.putVertexBatchAtCut(items, ts, ifAbsent)
+	outcomes, err := s.putVertexBatchAtCut(items, ts, ifAbsent, admission)
 	if err != nil {
 		return nil, searchIndexWriteError(err)
 	}
@@ -161,6 +161,7 @@ func (s *Executor) stagedLocalVertexGraphLocked() *graphcache.GraphCache[string,
 func (s *Executor) putStagedLocalVerticesLocked(
 	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.VertexItem[string, *pb.Vertex], in []*pb.Vertex,
 	ts hlc.Timestamp, ifAbsent bool,
+	admission *graphcache.WriteAdmission,
 ) (*pb.PutVerticesResponse, error) {
 	// Keep the application and owned WAL attempt together under the executor
 	// gate, even if the original caller is gone.
@@ -173,9 +174,9 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	dirty := s.publicationFaultCount != 0
 	var stage *graphcache.VertexPutTransaction[string, *pb.Vertex]
 	if dirty {
-		stage, err = graph.BeginVertexPutInAppliedViewContext(ctx, items, ts, ifAbsent)
+		stage, err = graph.BeginVertexPutInAppliedViewContext(ctx, items, ts, ifAbsent, admission)
 	} else {
-		stage, err = graph.BeginVertexPutContext(ctx, items, ts, ifAbsent)
+		stage, err = graph.BeginVertexPutContext(ctx, items, ts, ifAbsent, admission)
 	}
 	if err != nil {
 		return nil, searchIndexWriteError(err)
@@ -225,10 +226,11 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 		// Graph-first Delete can remove a document and recover the RAM index
 		// when the old document cannot be captured for staged Search undo.
 	}
-	outcomes, accepted, err := s.deleteVertexBatchAtCut(keys, ts, expiration, true)
+	rows, err := s.deleteVertexBatchAtCut(keys, ts, expiration, true)
 	if err != nil {
 		return nil, writeError(err)
 	}
+	outcomes, accepted := rows.Existed(), rows.AcceptedIndexes()
 	deleted, err := checkedDeleteOutcomes(outcomes, len(keys))
 	if err != nil {
 		return nil, err
@@ -244,14 +246,12 @@ func (s *Executor) deleteStagedLocalVerticesLocked(
 	expiration time.Time, dirty bool,
 ) (*pb.DeleteVerticesResponse, error) {
 	result := stage.Result()
-	deleted, err := checkedDeleteOutcomes(result.Existed, len(op.GetDeleteVertices().GetKeys()))
+	existed := result.Existed()
+	deleted, err := checkedDeleteOutcomes(existed, len(op.GetDeleteVertices().GetKeys()))
 	if err != nil {
 		return nil, err
 	}
-	accepted := make([]int, len(result.Accepted))
-	for i, item := range result.Accepted {
-		accepted[i] = item.Index
-	}
+	accepted := result.AcceptedIndexes()
 	effect, err := s.newLocalGraphDeleteEffectLocked(op, ts, expiration, accepted)
 	if err != nil {
 		return nil, err
@@ -259,7 +259,7 @@ func (s *Executor) deleteStagedLocalVerticesLocked(
 	if err := s.publishStagedLocalVertexWALLocked(effect, stage, stage.Commit, dirty); err != nil {
 		return nil, err
 	}
-	return &pb.DeleteVerticesResponse{Deleted: deleted, Existed: result.Existed}, nil
+	return &pb.DeleteVerticesResponse{Deleted: deleted, Existed: existed}, nil
 }
 
 func (s *Executor) publishStagedLocalVertexWALLocked(

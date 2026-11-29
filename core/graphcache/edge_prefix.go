@@ -127,8 +127,8 @@ func (c *GraphCache[S, T]) collectEdgeScanRows(
 	tailPrefix, headPrefix, afterTail, afterHead string,
 	limit int,
 ) (snapshot []edgeScanRow[S], enabled, collected bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lockGraphRead()
+	defer c.unlockGraphRead()
 	return c.collectEdgeScanRowsLocked(ctx, tailPrefix, headPrefix, afterTail, afterHead, limit)
 }
 
@@ -446,7 +446,7 @@ func (c *GraphCache[S, T]) deleteEdgesByPrefixHLC(ctx context.Context, tailPrefi
 	keys := make([]EdgeKey[S], 0, len(victims))
 	now := c.applicationTime()
 	for i := range victims {
-		if c.edgeWriteAllowedLockedAt(resetWrite, victims[i].tail, victims[i].head, ts, now) {
+		if c.edgeWriteAllowedLockedAt(deleteWrite, victims[i].tail, victims[i].head, ts, now) {
 			keys = append(keys, EdgeKey[S]{Tail: victims[i].tail, Head: victims[i].head})
 		}
 	}

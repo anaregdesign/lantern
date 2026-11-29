@@ -17,8 +17,8 @@ func (c *GraphCache[S, T]) SnapshotGraphContext(ctx context.Context) (GraphSnaps
 		snapshot := c.SnapshotGraph()
 		return snapshot, c.StorageError()
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lockGraphRead()
+	defer c.unlockGraphRead()
 	now := time.Now()
 	var snapshot GraphSnapshot[S, T]
 	visible := make(map[S]bool)

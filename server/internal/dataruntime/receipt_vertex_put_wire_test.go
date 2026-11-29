@@ -61,7 +61,7 @@ func wireReceiptVertexPutFixture(t testing.TB) *vertexPutReceiptEnvelope {
 		Origin: origin, OriginSeq: 3, HLC: stamp,
 		Epoch: epoch, PolicyFingerprint: [32]byte{0x51}, IfAbsent: true,
 		Original: original,
-		Accepted: []graphcache.IndexedVertexPut[string, *pb.Vertex]{{
+		Accepted: []admittedVertexPut{{
 			Index: 0, Outcome: graphcache.PutOutcomeAppliedAndLive,
 			Item: graphcache.VertexItem[string, *pb.Vertex]{
 				Key: "accepted", Value: proto.Clone(original[0]).(*pb.Vertex),
@@ -82,7 +82,7 @@ func TestReceiptVertexPutFrameSizeMatchesWire(t *testing.T) {
 		{name: "live and condition-not-met"},
 		{name: "expired barrier", adjust: func(t *testing.T, e *vertexPutReceiptEnvelope) {
 			e.Receipts[0].Result[0] = byte(pb.PutOutcome_PUT_OUTCOME_EXPIRED)
-			e.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+			e.Accepted[0] = admittedVertexPut{
 				Index: 0, Outcome: graphcache.PutOutcomeExpired,
 				Item: graphcache.VertexItem[string, *pb.Vertex]{
 					Key: e.Original[0].GetKey(), CausalBarrier: true,
@@ -96,7 +96,7 @@ func TestReceiptVertexPutFrameSizeMatchesWire(t *testing.T) {
 		{name: "sparse second-item live effect", adjust: func(t *testing.T, e *vertexPutReceiptEnvelope) {
 			e.Receipts[0].Result[0] = byte(pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET)
 			e.Receipts[1].Result[0] = byte(pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE)
-			e.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+			e.Accepted[0] = admittedVertexPut{
 				Index: 1, Outcome: graphcache.PutOutcomeAppliedAndLive,
 				Item: graphcache.VertexItem[string, *pb.Vertex]{
 					Key: e.Original[1].GetKey(), Value: proto.Clone(e.Original[1]).(*pb.Vertex),
@@ -222,7 +222,7 @@ func TestReceiptVertexPutFrameSizeRejectsMalformedEnvelope(t *testing.T) {
 
 func TestReceiptVertexPutRelayFrameSizeMatchesMaximalWire(t *testing.T) {
 	envelope := wireReceiptVertexPutFixture(t)
-	envelope.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+	envelope.Accepted[0] = admittedVertexPut{
 		Index: 0, Outcome: graphcache.PutOutcomeExpired,
 		Item: graphcache.VertexItem[string, *pb.Vertex]{
 			Key: envelope.Original[0].GetKey(), CausalBarrier: true,
@@ -448,7 +448,7 @@ func TestReceiptVertexPutWireProducerAndCanonicalCodecFailClosed(t *testing.T) {
 			e.Original[0].Expiration = nil
 			e.Receipts[0].Result[0] = byte(pb.PutOutcome_PUT_OUTCOME_EXPIRED)
 			e.Receipts[0].Digest, _ = vertexPutDigest(e.Original[0], e.IfAbsent)
-			e.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+			e.Accepted[0] = admittedVertexPut{
 				Index: 0, Outcome: graphcache.PutOutcomeExpired,
 				Item: graphcache.VertexItem[string, *pb.Vertex]{
 					Key: "accepted", CausalBarrier: true,
@@ -635,7 +635,7 @@ func TestReceiptVertexPutWireRequiresCanonicalAcceptedEffects(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		envelope.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+		envelope.Accepted[0] = admittedVertexPut{
 			Index: 0, Outcome: graphcache.PutOutcomeExpired,
 			Item: graphcache.VertexItem[string, *pb.Vertex]{
 				Key: envelope.Original[0].GetKey(), CausalBarrier: true,
@@ -666,7 +666,7 @@ func TestReceiptVertexPutWireRequiresCanonicalAcceptedEffects(t *testing.T) {
 
 	t.Run("finite live may become barrier", func(t *testing.T) {
 		envelope := wireReceiptVertexPutFixture(t)
-		envelope.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+		envelope.Accepted[0] = admittedVertexPut{
 			Index: 0, Outcome: graphcache.PutOutcomeExpired,
 			Item: graphcache.VertexItem[string, *pb.Vertex]{
 				Key: envelope.Original[0].GetKey(), CausalBarrier: true,
@@ -782,7 +782,7 @@ func TestReceiptVertexPutApplyEnforcesCanonicalAcceptedEffects(t *testing.T) {
 		envelope := origin.log.RetainedEntries()[0].Op.(*vertexPutReceiptEnvelope)
 		envelope.Original[0].Expiration = timestamppb.New(time.Now().Add(-time.Second))
 		envelope.Receipts[0].Digest, _ = vertexPutDigest(envelope.Original[0], envelope.IfAbsent)
-		envelope.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+		envelope.Accepted[0] = admittedVertexPut{
 			Index: 0, Outcome: graphcache.PutOutcomeExpired,
 			Item: graphcache.VertexItem[string, *pb.Vertex]{
 				Key: "expired-in-flight", CausalBarrier: true,

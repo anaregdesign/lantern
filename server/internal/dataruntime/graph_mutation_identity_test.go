@@ -10,7 +10,7 @@ import (
 func TestGraphMutationIdentitySingleFinalBoundary(t *testing.T) {
 	e := graphMutationEnvelopeFixture(t)
 	var frames []*pb.SubscribeResponse
-	if err := projectMutationIdentities(e.Mutation, func(f *pb.SubscribeResponse) error { frames = append(frames, f); return nil }); err != nil {
+	if err := projectMutationIdentities(e.GraphMutation(), func(f *pb.SubscribeResponse) error { frames = append(frames, f); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if len(frames) != 2 {
@@ -20,7 +20,7 @@ func TestGraphMutationIdentitySingleFinalBoundary(t *testing.T) {
 	if first.IsLast || !last.IsLast || first.Operation != pb.IdentityOperation_IDENTITY_OPERATION_PUT_VERTEX || last.Operation != pb.IdentityOperation_IDENTITY_OPERATION_ADD_EDGE || last.ChunkIndex != 1 || last.FirstItemIndex != 2 || first.Seq != last.Seq {
 		t.Fatal(first, last)
 	}
-	m := proto.Clone(e.Mutation).(*pb.Mutation)
+	m := proto.Clone(e.GraphMutation()).(*pb.Mutation)
 	m.GetOp().GetGraphMutation().Projection = nil
 	frames = nil
 	if err := projectMutationIdentities(m, func(f *pb.SubscribeResponse) error { frames = append(frames, f); return nil }); err != nil {
@@ -41,7 +41,7 @@ func TestGraphMutationScopedChangesCurrentImageAndHiddenProgress(t *testing.T) {
 	if _, err := svc.MutateGraph(t.Context(), request); err != nil {
 		t.Fatal(err)
 	}
-	m := mustRetainedPayloads(t, runtime.log)[0].Op.(*graphMutationEnvelope).Mutation
+	m := mustRetainedPayloads(t, runtime.log)[0].Op.(*graphMutationEnvelope).GraphMutation()
 	if err := runtime.graph.PutVertex("data:orders:a", &pb.Vertex{Key: "data:orders:a", Value: &pb.Vertex_String_{String_: "current"}}); err != nil {
 		t.Fatal(err)
 	}

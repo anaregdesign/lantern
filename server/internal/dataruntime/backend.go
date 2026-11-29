@@ -21,27 +21,21 @@ import (
 type Backend interface {
 	// vertex reads/writes
 	GetVertex(key string) (*pb.Vertex, bool)
-	PutVerticesWithExpirationOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex]) ([]graphcache.PutOutcome, error)
+	VisitVertices(context.Context, []string, func(string, *pb.Vertex, bool)) error
+	PutVerticesWithExpirationOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error)
 	// Both conditional Put paths return one disposition per input. EXPIRED
 	// replicates a delete-like effect. SUPERSEDED carries no effect.
-	PutVerticesWithExpirationIfAbsentOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex]) ([]graphcache.PutOutcome, error)
-	PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp) ([]graphcache.PutOutcome, error)
+	PutVerticesWithExpirationIfAbsentOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error)
+	PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error)
 	DeleteVertices(keys []string) int
-	DeleteVerticesOutcomes(keys []string) []bool
+	DeleteVerticesOutcomes(keys []string) graphcache.DeleteOutcomes
 
 	// edge reads/writes
 	GetEdgeDetails(keys []graphcache.EdgeKey[string]) []graphcache.EdgeDetail
-	// AddEdgesWithExpirationContrib is the dedup-aware batch sibling of
-	// AddEdgesWithExpiration: a per-item non-zero ContribID makes that
-	// contribution idempotent (a retried batch is an exact no-op). It
-	// returns, index-aligned with items, the post-apply LIVE weight sum for
-	// each edge (#897) plus the count of items suppressed by a matching live
-	// ContribID. Items with a zero ContribID keep legacy additive semantics.
-	AddEdgesWithExpirationContrib(items []graphcache.EdgeItem[string]) (effective []float32, deduped int)
-	AddEdgesWithExpirationContribChecked(items []graphcache.EdgeItem[string]) (effective []float32, deduped int, err error)
-	PutEdgesWithExpirationOutcomesChecked(items []graphcache.EdgeItem[string]) ([]graphcache.PutOutcome, error)
+	AddEdgesWithAdmission(items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission) (graphcache.EdgeAddOutcomes, error)
+	PutEdgesWithExpirationOutcomesChecked(items []graphcache.EdgeItem[string], admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error)
 	DeleteEdges(keys []graphcache.EdgeKey[string]) int
-	DeleteEdgesOutcomes(keys []graphcache.EdgeKey[string]) []bool
+	DeleteEdgesOutcomes(keys []graphcache.EdgeKey[string]) graphcache.DeleteOutcomes
 
 	// Snapshot restore and replication compare HLC with the last accepted write.
 	PutVertexWithExpirationHLC(key string, value *pb.Vertex, expiration time.Time, ts hlc.Timestamp) bool
@@ -50,22 +44,21 @@ type Backend interface {
 	// Local publication and peer apply stamp a batch with the same HLC.
 	// Put outcomes and Add acceptance retain the original input positions.
 	PutVerticesWithExpirationHLCOutcomes(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp) []graphcache.PutOutcome
-	PutVerticesWithExpirationHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp) ([]graphcache.PutOutcome, error)
+	PutVerticesWithExpirationHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error)
 	PutEdgesWithExpirationHLCOutcomes(items []graphcache.EdgeItem[string], ts hlc.Timestamp) []graphcache.PutOutcome
-	PutEdgesWithExpirationHLCOutcomesChecked(items []graphcache.EdgeItem[string], ts hlc.Timestamp) ([]graphcache.PutOutcome, error)
-	AddEdgesWithExpirationContribHLCResults(items []graphcache.EdgeItem[string], ts hlc.Timestamp) (effective []float32, accepted []bool, deduped int)
-	AddEdgesWithExpirationContribHLCResultsChecked(items []graphcache.EdgeItem[string], ts hlc.Timestamp) (effective []float32, accepted []bool, deduped int, err error)
+	PutEdgesWithExpirationHLCOutcomesChecked(items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error)
+	AddEdgesWithExpirationContribHLC(items []graphcache.EdgeItem[string], ts hlc.Timestamp) graphcache.EdgeAddOutcomes
 	ApplyVertexCausalBarrierHLC(key string, ts hlc.Timestamp) bool
 	ApplyEdgeCausalBarrierHLC(tail, head string, ts hlc.Timestamp) bool
 
 	// Exact Deletes retain causal acceptance separately from physical existence.
 	AddEdgeWithExpirationContribHLC(tail, head string, w float32, expiration time.Time, contribID graphcache.ContribID, ts hlc.Timestamp) bool
-	DeleteVerticesHLCDecisions(keys []string, ts hlc.Timestamp, expiration time.Time) (existed []bool, acceptedIndexes []int)
-	DeleteVerticesHLCDecisionsChecked(keys []string, ts hlc.Timestamp, expiration time.Time) (existed []bool, acceptedIndexes []int, err error)
-	DeleteEdgesHLCDecisions(keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time) (existed []bool, acceptedIndexes []int)
-	DeleteEdgesHLCDecisionsChecked(keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time) (existed []bool, acceptedIndexes []int, err error)
-	DeleteEdgeContributionsHLCDecisionsChecked(keys []graphcache.EdgeContributionKey[string], ts hlc.Timestamp, expiration time.Time) (existed []bool, acceptedIndexes []int, err error)
-	DeleteEdgeContributionsHLCDecisions(keys []graphcache.EdgeContributionKey[string], ts hlc.Timestamp, expiration time.Time) (existed []bool, acceptedIndexes []int, err error)
+	DeleteVerticesHLCDecisions(keys []string, ts hlc.Timestamp, expiration time.Time) graphcache.DeleteOutcomes
+	DeleteVerticesHLCDecisionsChecked(keys []string, ts hlc.Timestamp, expiration time.Time) (graphcache.DeleteOutcomes, error)
+	DeleteEdgesHLCDecisions(keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time) graphcache.DeleteOutcomes
+	DeleteEdgesHLCDecisionsChecked(keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time) (graphcache.DeleteOutcomes, error)
+	DeleteEdgeContributionsHLCDecisionsChecked(keys []graphcache.EdgeContributionKey[string], ts hlc.Timestamp, expiration time.Time) (graphcache.DeleteOutcomes, error)
+	DeleteEdgeContributionsHLCDecisions(keys []graphcache.EdgeContributionKey[string], ts hlc.Timestamp, expiration time.Time) (graphcache.DeleteOutcomes, error)
 	DeleteByPrefixHLCCheckedKeysWithPreflight(ctx context.Context, prefix string, limit uint32, ts hlc.Timestamp, expiration time.Time, preflight func([]string) error) ([]string, error)
 	DeleteEdgesByPrefixHLCCheckedKeysWithPreflight(ctx context.Context, tailPrefix, headPrefix string, limit int, ts hlc.Timestamp, expiration time.Time, preflight func([]graphcache.EdgeKey[string]) error) ([]graphcache.EdgeKey[string], error)
 
@@ -156,7 +149,7 @@ type Backend interface {
 	// prefix by their degree in dir and returns the top k in descending
 	// order of the ranking metric (weighted edge-weight sum when weighted,
 	// else live edge count). k <= 0 returns nil. Counts honour the
-	// live-visibility rule (#750) and are point-in-time best-effort (#900).
+	// live-visibility rule (#750) at one graph cut and TTL instant.
 	// The handler enforces the non-empty-prefix guard and the k clamp; this
 	// method imposes neither.
 	TopVerticesByDegree(prefix string, k int, dir graphcache.DegreeDirection, weighted bool) []graphcache.DegreeEntry[string]

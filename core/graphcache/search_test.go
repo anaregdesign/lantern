@@ -378,7 +378,7 @@ func TestGraphCache_SearchExpirationIndependentOfBackgroundGC(t *testing.T) {
 	// The graph cache still physically retains the dead vertex until GC. Its
 	// later eviction hook is idempotent with the index's earlier purge and must
 	// not perturb ranking.
-	if removed := withExpired.vertices.Flush(); removed != 1 {
+	if removed := withExpired.flushVertices(); removed != 1 {
 		t.Fatalf("background Flush removed %d vertices, want 1", removed)
 	}
 	afterGC, _ := query(withExpired)
@@ -563,8 +563,6 @@ func TestGraphCache_SearchVertices(t *testing.T) {
 		if got := keys(c.SearchVertices("gamma", 10, "")); !equalKeys(got, []string{"k"}) {
 			t.Fatalf("before delete: got %v, want [k]", got)
 		}
-		// DeleteVertex routes through the vertices.SetOnEvict hook, which must
-		// physically drop the posting from the search index.
 		if !c.DeleteVertex("k") {
 			t.Fatal("DeleteVertex(k) reported not-present")
 		}
@@ -574,13 +572,17 @@ func TestGraphCache_SearchVertices(t *testing.T) {
 	})
 
 	t.Run("Clear stops matching", func(t *testing.T) {
-		c := NewGraphCache[string, string](time.Minute)
+		c := NewGraphCacheWithStaging[string, string](time.Minute)
 		c.EnableSearchIndex(textExtract, compareStringID)
 		c.PutVertex("a", "shared term")
 		c.PutVertex("b", "shared word")
-		// The inner cache's Clear fires SetOnEvict for every key, so the
-		// search index must end up empty too.
-		c.vertices.Clear()
+		empty := NewGraphCacheWithStaging[string, string](time.Minute)
+		empty.EnableSearchIndex(textExtract, compareStringID)
+		stage, err := c.BeginWholeStateInstall(empty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stage.Commit()
 		if got := c.SearchVertices("shared", 10, ""); got != nil {
 			t.Fatalf("after clear: got %v, want nil", keys(got))
 		}
@@ -597,8 +599,8 @@ func TestGraphCache_SearchVertices(t *testing.T) {
 			t.Fatalf("before flush: got %v, want [live]", got)
 		}
 		// After the Flush physically evicts the expired vertex, the index drops
-		// its posting via SetOnEvict and the result is unchanged.
-		c.vertices.Flush()
+		// its posting and the result is unchanged.
+		c.flushVertices()
 		if got := keys(c.SearchVertices("delta", 10, "")); !equalKeys(got, []string{"live"}) {
 			t.Fatalf("after flush: got %v, want [live]", got)
 		}
@@ -1080,5 +1082,61 @@ func BenchmarkAuthorizationSearchWorkloads(b *testing.B) {
 				runtime.KeepAlive(c)
 			})
 		}
+	}
+}
+
+func TestSearchCapturePinsExpiryAndImplicitPeerEndpoints(t *testing.T) {
+	for _, op := range []string{"expiry", "peerAdd"} {
+		t.Run(op, func(t *testing.T) {
+			c := NewGraphCache[string, string](time.Minute)
+			c.EnableSearchIndex(keyValueExtract, compareStringID)
+			now := time.Now()
+			expiry := now.Add(time.Minute)
+			if err := c.PutVertexWithExpiration("existing", "alpha", expiry); err != nil {
+				t.Fatal(err)
+			}
+			c.lockSearchView()
+			released := false
+			defer func() {
+				if !released {
+					c.searchCommitMu.RUnlock()
+				}
+			}()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if op == "expiry" {
+					c.flushVerticesAt(expiry)
+				} else {
+					c.AddEdgeWithExpirationContribHLC("newtail", "newhead", 1, expiry, ContribID{}, hlc.Timestamp{WallNs: 1})
+				}
+			}()
+			deadline := time.Now().Add(time.Second)
+			for c.searchCommitMu.TryRLock() {
+				c.searchCommitMu.RUnlock()
+				select {
+				case <-done:
+					t.Fatal("mutation crossed the pinned Search view")
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("mutation did not reach Search publication")
+				}
+				runtime.Gosched()
+			}
+			if v, ok := c.vertices.GetAt("existing", now); !ok || v != "alpha" || c.vertices.HasAt("newtail", now) {
+				t.Fatal("pinned Search hydration saw another graph version")
+			}
+			c.searchCommitMu.RUnlock()
+			released = true
+			<-done
+			if op == "expiry" {
+				if got := c.SearchVertices("alpha", 1, ""); len(got) != 0 {
+					t.Fatalf("collected hit: %v", got)
+				}
+			} else if got := keys(c.SearchVertices("newhead", 1, "")); !reflect.DeepEqual(got, []string{"newhead"}) {
+				t.Fatalf("implicit endpoint hits: %v", got)
+			}
+		})
 	}
 }

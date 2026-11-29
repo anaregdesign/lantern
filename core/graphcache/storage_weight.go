@@ -41,6 +41,17 @@ func (s *storageResidency[S, T]) bindWeight(key graphstore.EdgeKey[S], w *weight
 	s.bindWeightLoader(key, w)
 }
 
+// projectStoredBucket installs the retained summary only. The durable planner
+// already computed the result on its pinned cut, independently of residency.
+func (s *storageResidency[S, T]) projectStoredBucket(key graphstore.EdgeKey[S], header graphstore.Edge, summary graph.EdgeSummary) *weight {
+	if summary.Count == 0 {
+		return nil
+	}
+	bucket := &weight{lastHLC: header.HLC, lastOrdinal: header.LastOrdinal, sum: summary.Weight, minExp: summary.Earliest, lastFlushLen: summary.Count, stored: summary}
+	s.bindWeightLoader(key, bucket)
+	return bucket
+}
+
 // Caller owns the bucket lock or a newly allocated, unpublished bucket.
 func (s *storageResidency[S, T]) bindWeightLoader(key graphstore.EdgeKey[S], w *weight) {
 	w.cold = true
@@ -100,28 +111,6 @@ func (w *weight) coldSummaryLocked(now time.Time) (graph.EdgeSummary, error) {
 		return w.stored, nil
 	}
 	return w.reader.summaryAt(now)
-}
-
-// A read borrows one bucket for its duration. A writer retains the loaded
-// rows until the graph/relay commit succeeds or its staged candidate aborts.
-func (w *weight) loadLocked(now time.Time) bool {
-	if !w.cold || w.values != nil {
-		return true
-	}
-	values, err := w.reader.values()
-	if err != nil {
-		return false
-	}
-	w.values = values
-	w.needsSort = true
-	w.flushLockedAt(now)
-	return true
-}
-
-func (w *weight) releaseReadLocked() {
-	if w.cold {
-		w.values = nil
-	}
 }
 
 // beginEdit owns the retained rows and journals only identities changed by this edit.

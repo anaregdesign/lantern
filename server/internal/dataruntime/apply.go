@@ -15,7 +15,6 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 
 	"connectrpc.com/connect"
-	"google.golang.org/protobuf/proto"
 )
 
 // ApplyMutation is the internal entry point used by the peer-pump (#184)
@@ -98,9 +97,6 @@ func (s *Executor) ApplyMutation(ctx context.Context, m *pb.Mutation) (applyErr 
 		receiptEnvelope, receiptErr = decodeReceiptEdgeContributionDeleteMutation(m)
 	case *pb.MutationOp_GraphMutation:
 		receiptEnvelope, receiptErr = decodeGraphMutation(m)
-		if receiptErr == nil {
-			receiptEnvelope.(*graphMutationEnvelope).Mutation = proto.Clone(m).(*pb.Mutation)
-		}
 	case *pb.MutationOp_ReplicatedReceiptVertexPut:
 		receiptEnvelope, receiptErr = decodeReceiptVertexPutMutation(m)
 	case *pb.MutationOp_ReplicatedReceiptVertexDelete:
@@ -350,11 +346,11 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 
 	case *pb.MutationOp_DeleteVertex:
 		if useTomb {
-			_, accepted, err := s.deleteVertexBatchAtCut([]string{op.DeleteVertex.GetKey()}, ts, tombExp, false)
+			rows, err := s.deleteVertexBatchAtCut([]string{op.DeleteVertex.GetKey()}, ts, tombExp, false)
 			if err != nil {
 				return graphApplyResult{}, writeError(err)
 			}
-			effect, err := newGraphDeleteEffectEnvelope(m, accepted)
+			effect, err := newGraphDeleteEffectEnvelope(m, rows.AcceptedIndexes())
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 			}
@@ -370,11 +366,11 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 
 	case *pb.MutationOp_DeleteVertices:
 		if useTomb {
-			_, accepted, err := s.deleteVertexBatchAtCut(op.DeleteVertices.GetKeys(), ts, tombExp, false)
+			rows, err := s.deleteVertexBatchAtCut(op.DeleteVertices.GetKeys(), ts, tombExp, false)
 			if err != nil {
 				return graphApplyResult{}, writeError(err)
 			}
-			effect, err := newGraphDeleteEffectEnvelope(m, accepted)
+			effect, err := newGraphDeleteEffectEnvelope(m, rows.AcceptedIndexes())
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 			}
@@ -400,16 +396,16 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 		if cID.IsZero() {
 			cID = contribIDFor(origin, seq, 0)
 		}
-		_, accepted, noWeight := s.cache.AddEdgesWithExpirationContribHLCResults([]graphcache.EdgeItem[string]{{
+		results := s.cache.AddEdgesWithExpirationContribHLC([]graphcache.EdgeItem[string]{{
 			NoEndpointCreation: m.GetOp().GetNoEndpointCreation(),
 			Tail:               e.GetTail(), Head: e.GetHead(), Weight: e.GetWeight(),
 			Expiration: prototime.Expiration(e.GetExpiration()), ContribID: cID,
 		}}, ts)
-		if noWeight != 0 && useTomb && s.onTombstoneClampReject != nil {
+		if results.RejectedCount() != 0 && useTomb && s.onTombstoneClampReject != nil {
 			s.onTombstoneClampReject()
 		}
 		opName = "AddEdge"
-		effect, err := newGraphAddEffectEnvelope(m, accepted)
+		effect, err := newGraphAddEffectEnvelope(m, results)
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Add evidence: %w", err))
 		}
@@ -451,14 +447,14 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 		// contributions. The batch return counts every item that added no
 		// weight; only expose that through the tombstone-specific hook when D4
 		// is enabled.
-		_, accepted, noWeight := s.cache.AddEdgesWithExpirationContribHLCResults(items, ts)
+		results := s.cache.AddEdgesWithExpirationContribHLC(items, ts)
 		if useTomb && s.onTombstoneClampReject != nil {
-			for i := 0; i < noWeight; i++ {
+			for range results.RejectedCount() {
 				s.onTombstoneClampReject()
 			}
 		}
 		opName = "AddEdges"
-		effect, err := newGraphAddEffectEnvelope(m, accepted)
+		effect, err := newGraphAddEffectEnvelope(m, results)
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Add evidence: %w", err))
 		}
@@ -559,8 +555,8 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 	case *pb.MutationOp_DeleteEdge:
 		k := op.DeleteEdge
 		if useTomb {
-			_, accepted := s.cache.DeleteEdgesHLCDecisions([]graphcache.EdgeKey[string]{{Tail: k.GetTail(), Head: k.GetHead()}}, ts, tombExp)
-			effect, err := newGraphDeleteEffectEnvelope(m, accepted)
+			rows := s.cache.DeleteEdgesHLCDecisions([]graphcache.EdgeKey[string]{{Tail: k.GetTail(), Head: k.GetHead()}}, ts, tombExp)
+			effect, err := newGraphDeleteEffectEnvelope(m, rows.AcceptedIndexes())
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 			}
@@ -581,8 +577,8 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 			keys = append(keys, graphcache.EdgeKey[string]{Tail: e.GetTail(), Head: e.GetHead()})
 		}
 		if useTomb {
-			_, accepted := s.cache.DeleteEdgesHLCDecisions(keys, ts, tombExp)
-			effect, err := newGraphDeleteEffectEnvelope(m, accepted)
+			rows := s.cache.DeleteEdgesHLCDecisions(keys, ts, tombExp)
+			effect, err := newGraphDeleteEffectEnvelope(m, rows.AcceptedIndexes())
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 			}
@@ -605,11 +601,11 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 			return graphApplyResult{}, connect.NewError(connect.CodeFailedPrecondition,
 				errors.New("replication contribution Delete requires D4 tombstone retention"))
 		}
-		_, accepted, err := s.cache.DeleteEdgeContributionsHLCDecisions(keys, ts, tombExp)
+		rows, err := s.cache.DeleteEdgeContributionsHLCDecisions(keys, ts, tombExp)
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
 		}
-		effect, err := newGraphDeleteEffectEnvelope(m, accepted)
+		effect, err := newGraphDeleteEffectEnvelope(m, rows.AcceptedIndexes())
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 		}

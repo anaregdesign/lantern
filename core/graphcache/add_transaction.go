@@ -15,6 +15,19 @@ type EdgeAddOutcome struct {
 	Accepted  bool
 }
 
+// EdgeAddOutcomes records one graph decision per input, in request order.
+type EdgeAddOutcomes []EdgeAddOutcome
+
+func (results EdgeAddOutcomes) RejectedCount() int {
+	n := 0
+	for _, result := range results {
+		if !result.Accepted {
+			n++
+		}
+	}
+	return n
+}
+
 // EdgeAddTransaction keeps Add effects hidden until the matching receipt/WAL
 // publication commits. Abort restores the exact touched graph and indexes.
 type EdgeAddTransaction[S comparable, T any] struct {
@@ -26,8 +39,9 @@ type EdgeAddTransaction[S comparable, T any] struct {
 func (c *GraphCache[S, T]) BeginEdgeAdd(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
+	admission *WriteAdmission,
 ) (*EdgeAddTransaction[S, T], error) {
-	return c.beginEdgeAdd(items, ts, true)
+	return c.beginEdgeAdd(items, ts, true, admission)
 }
 
 // BeginReplicatedEdgeAdd stages an already committed Add batch on a receiver.
@@ -35,13 +49,14 @@ func (c *GraphCache[S, T]) BeginReplicatedEdgeAdd(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
 ) (*EdgeAddTransaction[S, T], error) {
-	return c.beginEdgeAdd(items, ts, false)
+	return c.beginEdgeAdd(items, ts, false, nil)
 }
 
 func (c *GraphCache[S, T]) beginEdgeAdd(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
 	local bool,
+	admission *WriteAdmission,
 ) (*EdgeAddTransaction[S, T], error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Add requires a publication gate")
@@ -118,46 +133,27 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			return nil, search.ErrIndexIncomplete
 		}
 
-		_, _, provisionalAccepted, err := c.planStagedEdgeAddLocked(items, ts, time.Now())
-		if err != nil {
-			unlockMu()
-			return nil, err
-		}
-		provisionalEndpoints := append([]VertexItem[S, T](nil), endpoints...)
-		provisionalIndexes := c.stagedEdgeAddEndpointItemsLocked(
-			items, provisionalAccepted, provisionalEndpoints, indexByKey, time.Now(),
-		)
-		oldMissing := c.missingStagedVertexSearchBeforeLocked(
-			vertexKeysAt(provisionalEndpoints, provisionalIndexes),
-			oldSearch,
-		)
-		if len(oldMissing) > 0 {
-			unlockMu()
-			prepareStagedVertexSearchBefore(preparation, oldMissing, oldSearch)
-			continue
-		}
-
 		c.publicationGate.Lock()
 		lockState = 2
 		c.searchCommitMu.Lock()
 		lockState = 3
 		applicationTime := c.applicationTime()
 		if local {
-			if err := c.validateEdgeEndpointsLocked(items, applicationTime); err != nil {
+			if err := c.validateEdgeEndpointsLocked(items, applicationTime, admission); err != nil {
 				unlockAll()
 				return nil, err
 			}
 		}
-		plans, effective, accepted, err := c.planStagedEdgeAddLocked(items, ts, applicationTime)
+		plans, results, err := c.planStagedEdgeAddLocked(items, ts, applicationTime)
 		if err != nil {
 			unlockAll()
 			return nil, err
 		}
 		finalEndpoints := append([]VertexItem[S, T](nil), endpoints...)
 		endpointIndexes := c.stagedEdgeAddEndpointItemsLocked(
-			items, accepted, finalEndpoints, indexByKey, applicationTime,
+			items, results, finalEndpoints, indexByKey, applicationTime,
 		)
-		oldMissing = c.missingStagedVertexSearchBeforeLocked(
+		oldMissing := c.missingStagedVertexSearchBeforeLocked(
 			vertexKeysAt(finalEndpoints, endpointIndexes),
 			oldSearch,
 		)
@@ -216,7 +212,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		}
 		stage := &stagedEdgeAdd[S, T]{
 			cache: c, vertex: vertexStage, plans: plans,
-			effective: effective, accepted: accepted,
+			results: results,
 		}
 		pending = stage
 		stage.applyLocked(finalEndpoints, endpointIndexes)
@@ -231,11 +227,7 @@ func (tx *EdgeAddTransaction[S, T]) Result() []EdgeAddOutcome {
 }
 
 func (s *stagedEdgeAdd[S, T]) outcomes() []EdgeAddOutcome {
-	out := make([]EdgeAddOutcome, len(s.effective))
-	for i, weight := range s.effective {
-		out[i] = EdgeAddOutcome{Effective: weight, Accepted: s.accepted[i]}
-	}
-	return out
+	return append([]EdgeAddOutcome{}, s.results...)
 }
 
 // Commit publishes the staged state by releasing its visibility locks.

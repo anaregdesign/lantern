@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"time"
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/proto"
@@ -128,7 +127,7 @@ func prepareEdgeAddReceiptCall(
 		items[i] = graphcache.EdgeItem[string]{
 			Tail: item.Edge.GetTail(), Head: item.Edge.GetHead(), Weight: item.Edge.GetWeight(),
 			Expiration: expiration, ContribID: item.ContribID,
-			RequireLiveEndpoints: call.NoEndpointCreation, NoEndpointCreation: call.NoEndpointCreation,
+			NoEndpointCreation: call.NoEndpointCreation,
 		}
 		var receiptContrib mutationreceipt.ContribID
 		copy(receiptContrib[:], item.ContribID[:])
@@ -196,66 +195,38 @@ func (c *receiptCoordinator) commitEdgeAdd(
 	s := c.service
 	pub := stagedPublication{service: s}
 	defer pub.leave()
-	if err := pub.enterLocal(ctx); err != nil {
-		return nil, err
+	endpointCapacity := 0
+	if !call.NoEndpointCreation {
+		endpointCapacity = 2 * len(items)
 	}
-	storeTx, err := c.store.Begin(time.Now())
-	if err != nil {
-		return nil, receiptStoreError(err)
-	}
-	defer storeTx.Abort()
-	prior, err := pub.originalReceipts(ctx, storeTx, intents)
+	prior, err := pub.admitLocal(ctx, c.store, intents, endpointCapacity, len(items))
 	if err != nil {
 		return nil, err
 	}
 	if prior != nil {
 		return receiptEdgeAddResponse(prior)
 	}
-	if err := reserveReceiptResults(storeTx, len(items), make([]byte, 4)); err != nil {
-		return nil, receiptStoreError(err)
-	}
-	if err := s.prepareLocalMutationLocked(); err != nil {
-		return nil, err
-	}
-	if err := s.checkEdgeEndpointCapacity(len(items), call.NoEndpointCreation); err != nil {
-		return nil, err
-	}
-	if err := s.checkEdgeCapacity(len(items)); err != nil {
-		return nil, err
-	}
-	clockFloor, err := receiptClockFloor(storeTx)
-	if err != nil {
-		return nil, receiptStoreError(err)
-	}
-	if err := s.clock.RestoreFloor(clockFloor); err != nil {
-		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			fmt.Errorf("receipt Edge Add clock floor: %w", err))
-	}
-	origin := s.clock.NodeID()
-	seq := s.origins.LocalSeq(origin) + 1
+	origin, seq := pub.origin, pub.seq
 	ts := s.clock.Now()
 	releaseSearch, err := s.holdDiskSearchAdmission(ctx)
 	if err != nil {
 		return nil, ctxToConnect(err)
 	}
-	defer releaseSearch()
-	graphTx, err := c.cache.BeginEdgeAdd(items, ts)
+	pub.releaseSearch = releaseSearch
+	graphTx, err := c.cache.BeginEdgeAdd(items, ts, &graphcache.WriteAdmission{RequireLiveEndpoints: call.NoEndpointCreation})
 	if err != nil {
 		return nil, writeError(err)
 	}
-	defer graphTx.Abort()
+	pub.graph = graphTx
 	result := graphTx.Result()
 	if len(result) != len(items) {
 		return nil, connect.NewError(connect.CodeInternal,
 			errors.New("staged Edge Add result alignment drift"))
 	}
 	results := receiptEdgeAddResults(result)
-	if err := storeTx.ReplaceReservedResults(results); err != nil {
-		return nil, receiptStoreError(err)
-	}
-	receipts, err := storeTx.ReservedReceipts()
+	receipts, err := pub.recordResults(results, nil)
 	if err != nil {
-		return nil, receiptStoreError(err)
+		return nil, err
 	}
 	contribIDs := make([]graphcache.ContribID, len(items))
 	for i := range items {
@@ -279,7 +250,7 @@ func (c *receiptCoordinator) commitEdgeAdd(
 	if err := s.validateReplicationRelayFrame(envelope); err != nil {
 		return nil, err
 	}
-	if err := pub.publishReceipt(ctx, seq, ts, envelope, storeTx, graphTx, nil, nil); err != nil {
+	if err := pub.publishReceipt(ctx, seq, ts, envelope, nil, nil); err != nil {
 		return nil, err
 	}
 	return receiptEdgeAddResponse(receipts)
@@ -289,23 +260,8 @@ func (c *receiptCoordinator) validateReplicatedEdgeAdd(e *graphAddEffectEnvelope
 	if _, err := validateReceiptEdgeAddEnvelope(e); err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	if e.Epoch != c.store.Epoch() {
-		return connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("replication receipt epoch differs from the local Store"))
-	}
-	if e.PolicyFingerprint != c.store.PolicyFingerprint() {
-		return connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("replication receipt policy differs from the local Store"))
-	}
-	localWall := c.service.remoteValidationWall()
-	if time.Unix(0, e.HLC.WallNs).After(localWall.Add(hlc.DefaultMaxSkew)) {
-		return connect.NewError(connect.CodeInvalidArgument,
-			errors.New("replication receipt origin HLC exceeds maximum clock skew"))
-	}
-	if err := c.store.ValidateCommitted(e.Receipts, e.HLC.WallNs/int64(time.Millisecond)); err != nil {
-		return receiptStoreError(err)
-	}
-	return nil
+	_, err := c.validatePeerReceipts(e.Epoch, e.PolicyFingerprint, e.HLC, e.Receipts)
+	return err
 }
 
 func receiptEdgeAddGraphItems(e *graphAddEffectEnvelope) []graphcache.EdgeItem[string] {
@@ -347,36 +303,17 @@ func (c *receiptCoordinator) commitReplicatedEdgeAdd(
 		return connect.NewError(connect.CodeInternal,
 			errors.New("replication Edge Add receipt pending identity drift"))
 	}
-	if err := c.service.validateReplicationRelayFrame(e); err != nil {
-		return err
-	}
 	s := c.service
 	pub := stagedPublication{service: s}
 	defer pub.leave()
-	if err := pub.enterOrigin(ctx); err != nil {
+	if err := pub.admitPeer(ctx, c.store, e, e.Receipts, ts); err != nil {
 		return err
-	}
-	storeTx, err := c.store.Begin(time.Now())
-	if err != nil {
-		return receiptStoreError(err)
-	}
-	defer storeTx.Abort()
-	if err := storeTx.PrepareCommitted(e.Receipts, ts.WallNs/int64(time.Millisecond)); err != nil {
-		return receiptStoreError(err)
-	}
-	clockFloor, err := receiptClockFloor(storeTx)
-	if err != nil {
-		return receiptStoreError(err)
-	}
-	if err := s.clock.RestoreFloor(clockFloor); err != nil {
-		return connect.NewError(connect.CodeInternal,
-			fmt.Errorf("replication Edge Add receipt clock floor: %w", err))
 	}
 	graphTx, err := c.cache.BeginReplicatedEdgeAdd(receiptEdgeAddGraphItems(e), ts)
 	if err != nil {
 		return searchIndexWriteError(err)
 	}
-	defer graphTx.Abort()
+	pub.graph = graphTx
 	localEnvelope := &graphAddEffectEnvelope{
 		NamespaceFormat:    e.NamespaceFormat,
 		NoEndpointCreation: e.NoEndpointCreation,
@@ -399,13 +336,5 @@ func (c *receiptCoordinator) commitReplicatedEdgeAdd(
 		prior.receiptBearing() && slices.Equal(prior.AcceptedIndexes, localEnvelope.AcceptedIndexes) {
 		localEnvelope = prior
 	}
-	if err := pub.publishReceipt(ctx, seq, ts, localEnvelope, storeTx, graphTx, nil, pending); err != nil {
-		return err
-	}
-	if err := s.clock.RestoreFloor(ts); err != nil {
-		s.markReceiptCommitFaultLocked()
-		return connect.NewError(connect.CodeInternal,
-			fmt.Errorf("replication Edge Add receipt origin clock floor: %w", err))
-	}
-	return nil
+	return pub.publishReceipt(ctx, seq, ts, localEnvelope, nil, pending)
 }

@@ -32,20 +32,13 @@ func TestEdgeDeleteTransactionResultAndCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Abort()
-	want := EdgeDeleteStageResult[string]{
-		Existed: []bool{true, false, false, false},
-		Accepted: []IndexedEdgeDelete[string]{
-			{Index: 0, Key: present},
-			{Index: 1, Key: absent},
-			{Index: 2, Key: present},
-		},
-	}
+	want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true}, {Accepted: true}, {}}
 	if got := tx.Result(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("staged result = %+v, want %+v", got, want)
 	}
 	tampered := tx.Result()
-	tampered.Existed[0] = false
-	tampered.Accepted[0].Index = 99
+	tampered[0].Existed = false
+	tampered[0].Accepted = false
 	if got := tx.Result(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("result alias changed transaction = %+v, want %+v", got, want)
 	}
@@ -295,7 +288,7 @@ func TestReplicatedEdgeDeleteTransactionMayExceedLocalCausalLimit(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := tx.Result().Accepted; len(got) != 1 || got[0].Key != second {
+	if got := tx.Result(); len(got) != 1 || !got[0].Accepted {
 		tx.Abort()
 		t.Fatalf("replicated accepted set = %+v", got)
 	}

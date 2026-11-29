@@ -251,11 +251,9 @@ func TestGraphCache_PrefixIndex_DroppedOnTTLExpiry(t *testing.T) {
 	c.PutVertexWithTTL("expire:soon", "v", 10*time.Millisecond)
 	c.PutVertexWithTTL("keep", "v", time.Minute)
 
-	// Wait past expiry, then trigger flush by invoking the inner cache.
 	time.Sleep(30 * time.Millisecond)
-	c.flush() // GraphCache.flush sweeps edges; vertices flush via inner cache.
-	// The inner vertex cache flush is what fires OnEvict. Trigger it:
-	c.vertices.Flush()
+	c.flushVertices()
+	c.flush()
 
 	if got := c.CountByPrefix("expire:"); got != 0 {
 		t.Fatalf("prefix count after expiry: got %d want 0", got)

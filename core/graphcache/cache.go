@@ -38,8 +38,8 @@ type GraphCache[S comparable, T any] struct {
 	// dict is the shared vertex-id allocator. Both the vertex cache and the
 	// edge cache reference each key through this dictionary so the heavy
 	// edge maps can be keyed by uint32 instead of S. The vertex cache holds
-	// one reference per live entry (released via the SetOnEvictMany batch
-	// eviction hook); the edge cache holds one reference per endpoint per edge.
+	// one reference per retained vertex slot. The edge cache holds one per
+	// endpoint per retained edge.
 	dict *dictionary[S]
 
 	// GC observability hooks. Both are optional; the cache stays metrics-free
@@ -82,12 +82,9 @@ type GraphCache[S comparable, T any] struct {
 	// key and value fields match a query (BM25). Like prefixIndex it is opt-in
 	// and maintained under c.mu, but it differs in one way: it is refreshed
 	// on EVERY put, not just the first insert, because a vertex's value —
-	// and therefore its postings — changes on overwrite. Entries are dropped
-	// from the index by the shared vertices.SetOnEvict hook, so they decay
-	// for non-TTL eviction by the shared vertices.SetOnEvict hook. TTL entries
-	// are removed from search at query time using the index's expiration heap;
-	// the later cache Flush hook is an idempotent delete. When nil the put /
-	// evict paths pay only a single nil check.
+	// and therefore its postings — changes on overwrite. Graph mutations
+	// remove postings with their vertex slots. The index also enforces TTL
+	// at query time, independently of physical collection.
 	// The pointer currently stays fixed after EnableSearchIndex. Batch/HLC
 	// document preparation captures its identity under mu and revalidates it
 	// at commit, so a future pointer-swap writer cannot publish stale analysis.
@@ -213,15 +210,12 @@ func (c *GraphCache[S, T]) applicationTime() time.Time {
 
 func NewGraphCache[S comparable, T any](defaultTTL time.Duration) *GraphCache[S, T] {
 	dict := newDictionary[S]()
-	vertices := cache.NewCache[S, T](defaultTTL)
-	c := &GraphCache[S, T]{
+	return &GraphCache[S, T]{
 		defaultTTL: defaultTTL,
-		vertices:   vertices,
+		vertices:   cache.NewCache[S, T](defaultTTL),
 		edges:      newEdgeCache[S](defaultTTL, dict),
 		dict:       dict,
 	}
-	vertices.SetOnEvictMany(c.onVerticesEvicted)
-	return c
 }
 
 // NewGraphCacheWithStaging enables the visibility gate needed by prepared
@@ -344,12 +338,8 @@ func (c *GraphCache[S, T]) putLocalVertexLockedAt(key S, value T, expiration, no
 
 func (c *GraphCache[S, T]) putLocalVertexLockedAtMode(key S, value T, expiration, now time.Time, updateSearch bool) (stored bool) {
 	if !cache.IsLiveAt(expiration, now) {
-		// Dead on arrival. Delete is a cheap map-miss when the key is absent
-		// (the common churn case) and fires the eviction hook — releasing the
-		// dictionary reference and dropping prefix/search postings — when it is
-		// present, so an overwrite-to-expired still takes effect.
 		if updateSearch {
-			c.vertices.Delete(key)
+			c.deleteVertexLocked(key)
 		} else {
 			c.deleteVertexStoragePreindexedLocked(key)
 		}
@@ -369,6 +359,12 @@ func (c *GraphCache[S, T]) putLocalVertexLockedAtMode(key S, value T, expiration
 func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time) {
 	if c.vertices.HasAt(key, now) {
 		return
+	}
+	// New readers need mu to pin Search. Wait for earlier captures before
+	// publishing the first implicit vertex of this edge mutation.
+	if c.searchIndex != nil {
+		c.searchCommitMu.Lock()
+		defer c.searchCommitMu.Unlock()
 	}
 	var value T
 	physicallyExisted := c.vertices.UpsertWithExpiration(key, value, expiration)
@@ -507,7 +503,7 @@ func (c *GraphCache[S, T]) DeleteVertex(key S) bool {
 		defer c.searchCommitMu.Unlock()
 	}
 
-	deleted := c.vertices.Delete(key)
+	deleted := c.deleteVertexLocked(key)
 	c.clearVertexCausalBarrierLocked(key)
 	c.clearVertexHLCLocked(key)
 	c.rebuildIncompleteSearchLocked()
@@ -522,4 +518,15 @@ func (c *GraphCache[S, T]) DeleteEdge(tail, head S) bool {
 	deleted := c.deleteEdgeLocked(tail, head)
 	c.clearEdgeCausalBarrierLocked(tail, head)
 	return deleted
+}
+
+// lockGraphRead pins topology, endpoints and weights for a compound RAM read.
+func (c *GraphCache[S, T]) lockGraphRead() {
+	c.mu.RLock()
+	c.edges.pinWeights()
+}
+
+func (c *GraphCache[S, T]) unlockGraphRead() {
+	c.edges.unpinWeights()
+	c.mu.RUnlock()
 }

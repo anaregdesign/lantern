@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -103,7 +104,10 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	pinned := read()
-	planned, err := rows.SummarizeEdgeSources(ctx, pinned.Snapshot, pinned.Generation, key, edge, now, map[SourceID]struct{}{removed.ID: {}})
+	excluding := func(ids ...SourceID) func(SourceID, Source) bool {
+		return func(id SourceID, _ Source) bool { return !slices.Contains(ids, id) }
+	}
+	planned, err := rows.SummarizeEdgeSources(ctx, pinned.Snapshot, pinned.Generation, key, edge, now, excluding(removed.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,12 +123,12 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		t.Fatalf("dangling edge exposed through public lookup: %+v, %v", got, err)
 	}
 	zero, err := rows.SummarizeEdgeSources(ctx, pinned.Snapshot, pinned.Generation, key, edge, now,
-		map[SourceID]struct{}{removed.ID: {}, live.ID: {}, expired.ID: {}})
+		excluding(removed.ID, live.ID, expired.ID))
 	if err != nil || zero.Reclaimable() || zero.Weight != 0 || zero.Count != 2 || zero.Retained.Count != 2 || zero.Expired || zero.Explicit {
 		t.Fatalf("surviving zero-weight bucket: %+v, %v", zero, err)
 	}
 	dead, err := rows.SummarizeEdgeSources(ctx, pinned.Snapshot, pinned.Generation, key, edge, later,
-		map[SourceID]struct{}{removed.ID: {}, ordinal.ID: {}})
+		excluding(removed.ID, ordinal.ID))
 	if err != nil || dead.Count != 0 || dead.Retained.Count != 3 || !dead.Expired || !dead.Retained.Explicit {
 		t.Fatalf("expired rows must remain represented: %+v, %v", dead, err)
 	}

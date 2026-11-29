@@ -108,11 +108,22 @@ func (f *fakeBackend) GetVertex(key string) (*pb.Vertex, bool) {
 	return v, ok
 }
 
-func (f *fakeBackend) PutVerticesWithExpiration(items []graphcache.VertexItem[string, *pb.Vertex]) {
-	_, _ = f.PutVerticesWithExpirationOutcomesChecked(items)
+func (f *fakeBackend) VisitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		value, found := f.GetVertex(key)
+		visit(key, value, found)
+	}
+	return nil
 }
 
-func (f *fakeBackend) PutVerticesWithExpirationOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex]) ([]graphcache.PutOutcome, error) {
+func (f *fakeBackend) PutVerticesWithExpiration(items []graphcache.VertexItem[string, *pb.Vertex]) {
+	_, _ = f.PutVerticesWithExpirationOutcomesChecked(items, nil)
+}
+
+func (f *fakeBackend) PutVerticesWithExpirationOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error) {
 	f.putVerticesCalls++
 	now := time.Now()
 	outcomes := make([]graphcache.PutOutcome, len(items))
@@ -129,7 +140,7 @@ func (f *fakeBackend) PutVerticesWithExpirationOutcomesChecked(items []graphcach
 }
 
 func (f *fakeBackend) PutVerticesWithExpirationChecked(items []graphcache.VertexItem[string, *pb.Vertex]) error {
-	_, err := f.PutVerticesWithExpirationOutcomesChecked(items)
+	_, err := f.PutVerticesWithExpirationOutcomesChecked(items, nil)
 	return err
 }
 
@@ -149,7 +160,7 @@ func (f *fakeBackend) PutVerticesWithExpirationIfAbsent(items []graphcache.Verte
 }
 
 func (f *fakeBackend) PutVerticesWithExpirationIfAbsentChecked(items []graphcache.VertexItem[string, *pb.Vertex]) (int, []string, error) {
-	outcomes, err := f.PutVerticesWithExpirationIfAbsentOutcomesChecked(items)
+	outcomes, err := f.PutVerticesWithExpirationIfAbsentOutcomesChecked(items, nil)
 	var written int
 	var skipped []string
 	for i, outcome := range outcomes {
@@ -163,7 +174,7 @@ func (f *fakeBackend) PutVerticesWithExpirationIfAbsentChecked(items []graphcach
 	return written, skipped, err
 }
 
-func (f *fakeBackend) PutVerticesWithExpirationIfAbsentOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex]) ([]graphcache.PutOutcome, error) {
+func (f *fakeBackend) PutVerticesWithExpirationIfAbsentOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error) {
 	f.putVerticesCalls++
 	now := time.Now()
 	outcomes := make([]graphcache.PutOutcome, len(items))
@@ -202,16 +213,16 @@ func (f *fakeBackend) PutVerticesWithExpirationIfAbsentHLCChecked(items []graphc
 	return written, skipped, nil
 }
 
-func (f *fakeBackend) PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], _ hlc.Timestamp) ([]graphcache.PutOutcome, error) {
-	return f.PutVerticesWithExpirationIfAbsentOutcomesChecked(items)
+func (f *fakeBackend) PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], _ hlc.Timestamp, admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error) {
+	return f.PutVerticesWithExpirationIfAbsentOutcomesChecked(items, admission)
 }
 
 func (f *fakeBackend) DeleteVertices(keys []string) int {
 	outcomes := f.DeleteVerticesOutcomes(keys)
-	return countExisted(outcomes)
+	return countExisted(outcomes.Existed())
 }
 
-func (f *fakeBackend) DeleteVerticesOutcomes(keys []string) []bool {
+func (f *fakeBackend) DeleteVerticesOutcomes(keys []string) graphcache.DeleteOutcomes {
 	n := 0
 	outcomes := make([]bool, len(keys))
 	for i, k := range keys {
@@ -222,7 +233,7 @@ func (f *fakeBackend) DeleteVerticesOutcomes(keys []string) []bool {
 		}
 	}
 	f.deleteVertices += n
-	return outcomes
+	return acceptedFakeDeletes(outcomes)
 }
 
 func (f *fakeBackend) GetEdgeDetail(tail, head string) (float32, time.Time, bool) {
@@ -259,25 +270,32 @@ func (f *fakeBackend) AddEdgesWithExpiration(items []graphcache.EdgeItem[string]
 // contrib_id mapping, and returns the configurable dedupReturn so the
 // OnEdgeContribDeduped metric wiring is observable. Real dedup convergence
 // is covered by the core tests and tests/integration.
-func (f *fakeBackend) AddEdgesWithExpirationContrib(items []graphcache.EdgeItem[string]) ([]float32, int) {
+func (f *fakeBackend) AddEdgesWithAdmission(items []graphcache.EdgeItem[string], ts hlc.Timestamp, _ *graphcache.WriteAdmission) (graphcache.EdgeAddOutcomes, error) {
+	return f.AddEdgesWithExpirationContribHLC(items, ts), nil
+}
+
+func (f *fakeBackend) AddEdgesWithExpirationContribHLC(items []graphcache.EdgeItem[string], _ hlc.Timestamp) graphcache.EdgeAddOutcomes {
 	f.addEdgesContribCalls++
 	f.lastAddEdgesItems = items
-	effective := make([]float32, len(items))
+	outcomes := make(graphcache.EdgeAddOutcomes, len(items))
 	for i, it := range items {
 		if f.edges[it.Tail] == nil {
 			f.edges[it.Tail] = map[string]float32{}
 		}
-		f.edges[it.Tail][it.Head] += it.Weight
-		effective[i] = f.edges[it.Tail][it.Head]
+		accepted := i >= f.dedupReturn
+		if accepted {
+			f.edges[it.Tail][it.Head] += it.Weight
+		}
+		outcomes[i] = graphcache.EdgeAddOutcome{Effective: f.edges[it.Tail][it.Head], Accepted: accepted}
 	}
-	return effective, f.dedupReturn
+	return outcomes
 }
 
 func (f *fakeBackend) PutEdgesWithExpiration(items []graphcache.EdgeItem[string]) {
 	f.PutEdgesWithExpirationOutcomes(items)
 }
 
-func (f *fakeBackend) PutEdgesWithExpirationOutcomesChecked(items []graphcache.EdgeItem[string]) ([]graphcache.PutOutcome, error) {
+func (f *fakeBackend) PutEdgesWithExpirationOutcomesChecked(items []graphcache.EdgeItem[string], admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error) {
 	// Real application-time lifecycle tests use GraphCache, whose planner owns
 	// that contract. This general service fake models aligned outcomes only.
 	return f.PutEdgesWithExpirationOutcomes(items), nil
@@ -305,10 +323,10 @@ func (f *fakeBackend) PutEdgesWithExpirationOutcomes(items []graphcache.EdgeItem
 
 func (f *fakeBackend) DeleteEdges(keys []graphcache.EdgeKey[string]) int {
 	outcomes := f.DeleteEdgesOutcomes(keys)
-	return countExisted(outcomes)
+	return countExisted(outcomes.Existed())
 }
 
-func (f *fakeBackend) DeleteEdgesOutcomes(keys []graphcache.EdgeKey[string]) []bool {
+func (f *fakeBackend) DeleteEdgesOutcomes(keys []graphcache.EdgeKey[string]) graphcache.DeleteOutcomes {
 	n := 0
 	outcomes := make([]bool, len(keys))
 	for i, k := range keys {
@@ -321,7 +339,7 @@ func (f *fakeBackend) DeleteEdgesOutcomes(keys []graphcache.EdgeKey[string]) []b
 		}
 	}
 	f.deleteEdges += n
-	return outcomes
+	return acceptedFakeDeletes(outcomes)
 }
 
 func (f *fakeBackend) NeighborWithExpirationsContext(
@@ -806,11 +824,11 @@ func (f *fakeBackend) PutVerticesWithExpirationHLCChecked(items []graphcache.Ver
 }
 
 func (f *fakeBackend) PutVerticesWithExpirationHLCOutcomes(items []graphcache.VertexItem[string, *pb.Vertex], _ hlc.Timestamp) []graphcache.PutOutcome {
-	outcomes, _ := f.PutVerticesWithExpirationOutcomesChecked(items)
+	outcomes, _ := f.PutVerticesWithExpirationOutcomesChecked(items, nil)
 	return outcomes
 }
 
-func (f *fakeBackend) PutVerticesWithExpirationHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp) ([]graphcache.PutOutcome, error) {
+func (f *fakeBackend) PutVerticesWithExpirationHLCOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error) {
 	return f.PutVerticesWithExpirationHLCOutcomes(items, ts), nil
 }
 
@@ -827,21 +845,8 @@ func (f *fakeBackend) PutEdgesWithExpirationHLCOutcomes(items []graphcache.EdgeI
 	return f.PutEdgesWithExpirationOutcomes(items)
 }
 
-func (f *fakeBackend) PutEdgesWithExpirationHLCOutcomesChecked(items []graphcache.EdgeItem[string], ts hlc.Timestamp) ([]graphcache.PutOutcome, error) {
+func (f *fakeBackend) PutEdgesWithExpirationHLCOutcomesChecked(items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error) {
 	return f.PutEdgesWithExpirationHLCOutcomes(items, ts), nil
-}
-
-func (f *fakeBackend) AddEdgesWithExpirationContribHLC(items []graphcache.EdgeItem[string], _ hlc.Timestamp) ([]float32, int) {
-	return f.AddEdgesWithExpirationContrib(items)
-}
-
-func (f *fakeBackend) AddEdgesWithExpirationContribHLCResults(items []graphcache.EdgeItem[string], ts hlc.Timestamp) ([]float32, []bool, int) {
-	effective, deduped := f.AddEdgesWithExpirationContribHLC(items, ts)
-	accepted := make([]bool, len(items))
-	for i := range accepted {
-		accepted[i] = true
-	}
-	return effective, accepted, deduped
 }
 
 func (f *fakeBackend) ApplyVertexCausalBarrierHLC(key string, _ hlc.Timestamp) bool {
@@ -871,18 +876,13 @@ func (f *fakeBackend) DeleteVerticesHLCChecked(keys []string, ts hlc.Timestamp, 
 	return f.DeleteVerticesHLC(keys, ts, expiration), nil
 }
 
-func (f *fakeBackend) DeleteVerticesHLCOutcomesChecked(keys []string, _ hlc.Timestamp, _ time.Time) ([]bool, error) {
-	return f.DeleteVerticesOutcomes(keys), nil
+func (f *fakeBackend) DeleteVerticesHLCDecisions(keys []string, _ hlc.Timestamp, _ time.Time) graphcache.DeleteOutcomes {
+	return f.DeleteVerticesOutcomes(keys)
 }
 
-func (f *fakeBackend) DeleteVerticesHLCDecisions(keys []string, _ hlc.Timestamp, _ time.Time) ([]bool, []int) {
-	outcomes := f.DeleteVerticesOutcomes(keys)
-	return outcomes, allAcceptedIndexes(len(keys))
-}
-
-func (f *fakeBackend) DeleteVerticesHLCDecisionsChecked(keys []string, ts hlc.Timestamp, expiration time.Time) ([]bool, []int, error) {
-	outcomes, accepted := f.DeleteVerticesHLCDecisions(keys, ts, expiration)
-	return outcomes, accepted, nil
+func (f *fakeBackend) DeleteVerticesHLCDecisionsChecked(keys []string, ts hlc.Timestamp, expiration time.Time) (graphcache.DeleteOutcomes, error) {
+	outcomes := f.DeleteVerticesHLCDecisions(keys, ts, expiration)
+	return outcomes, nil
 }
 
 func (f *fakeBackend) DeleteEdgeHLC(tail, head string, _ hlc.Timestamp, _ time.Time) bool {
@@ -897,25 +897,20 @@ func (f *fakeBackend) DeleteEdgesHLCChecked(keys []graphcache.EdgeKey[string], t
 	return f.DeleteEdgesHLC(keys, ts, expiration), nil
 }
 
-func (f *fakeBackend) DeleteEdgesHLCOutcomesChecked(keys []graphcache.EdgeKey[string], _ hlc.Timestamp, _ time.Time) ([]bool, error) {
-	return f.DeleteEdgesOutcomes(keys), nil
+func (f *fakeBackend) DeleteEdgesHLCDecisions(keys []graphcache.EdgeKey[string], _ hlc.Timestamp, _ time.Time) graphcache.DeleteOutcomes {
+	return f.DeleteEdgesOutcomes(keys)
 }
 
-func (f *fakeBackend) DeleteEdgesHLCDecisions(keys []graphcache.EdgeKey[string], _ hlc.Timestamp, _ time.Time) ([]bool, []int) {
-	outcomes := f.DeleteEdgesOutcomes(keys)
-	return outcomes, allAcceptedIndexes(len(keys))
+func (f *fakeBackend) DeleteEdgesHLCDecisionsChecked(keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time) (graphcache.DeleteOutcomes, error) {
+	outcomes := f.DeleteEdgesHLCDecisions(keys, ts, expiration)
+	return outcomes, nil
 }
 
-func (f *fakeBackend) DeleteEdgesHLCDecisionsChecked(keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time) ([]bool, []int, error) {
-	outcomes, accepted := f.DeleteEdgesHLCDecisions(keys, ts, expiration)
-	return outcomes, accepted, nil
+func (f *fakeBackend) DeleteEdgeContributionsHLCDecisions(keys []graphcache.EdgeContributionKey[string], _ hlc.Timestamp, _ time.Time) (graphcache.DeleteOutcomes, error) {
+	return acceptedFakeDeletes(make([]bool, len(keys))), nil
 }
 
-func (f *fakeBackend) DeleteEdgeContributionsHLCDecisions(keys []graphcache.EdgeContributionKey[string], _ hlc.Timestamp, _ time.Time) ([]bool, []int, error) {
-	return make([]bool, len(keys)), allAcceptedIndexes(len(keys)), nil
-}
-
-func (f *fakeBackend) DeleteEdgeContributionsHLCDecisionsChecked(keys []graphcache.EdgeContributionKey[string], ts hlc.Timestamp, expiration time.Time) ([]bool, []int, error) {
+func (f *fakeBackend) DeleteEdgeContributionsHLCDecisionsChecked(keys []graphcache.EdgeContributionKey[string], ts hlc.Timestamp, expiration time.Time) (graphcache.DeleteOutcomes, error) {
 	return f.DeleteEdgeContributionsHLCDecisions(keys, ts, expiration)
 }
 
@@ -1065,13 +1060,10 @@ func (f *fakeBackend) SnapshotGraphContext(ctx context.Context) (graphcache.Grap
 	return f.SnapshotGraph(), ctx.Err()
 }
 
-// Checked seams preserve the fake's existing recording behavior. Constraint
-// semantics are exercised against GraphCache in service and wire fixtures.
-func (f *fakeBackend) AddEdgesWithExpirationContribChecked(items []graphcache.EdgeItem[string]) ([]float32, int, error) {
-	effective, deduped := f.AddEdgesWithExpirationContrib(items)
-	return effective, deduped, nil
-}
-func (f *fakeBackend) AddEdgesWithExpirationContribHLCResultsChecked(items []graphcache.EdgeItem[string], ts hlc.Timestamp) ([]float32, []bool, int, error) {
-	effective, accepted, deduped := f.AddEdgesWithExpirationContribHLCResults(items, ts)
-	return effective, accepted, deduped, nil
+func acceptedFakeDeletes(existed []bool) graphcache.DeleteOutcomes {
+	rows := make(graphcache.DeleteOutcomes, len(existed))
+	for i, exists := range existed {
+		rows[i] = graphcache.DeleteOutcome{Accepted: true, Existed: exists}
+	}
+	return rows
 }

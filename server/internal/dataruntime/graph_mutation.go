@@ -79,8 +79,6 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 	for i := range original {
 		if i < vertexCount {
 			original[i] = &pb.GraphMutationItem{Operation: &pb.GraphMutationItem_PutVertex{PutVertex: ov[i]}}
-			vertices[i].DenyLifecycleReduction = s.denyVertexLifecycle(ctx, vertices[i].Key)
-			vertices[i].CaptureLifecycleReduction = s.namespaceFormat != ""
 		} else {
 			original[i] = &pb.GraphMutationItem{Operation: &pb.GraphMutationItem_AddEdge{AddEdge: &pb.GraphMutationEdgeAdd{Edge: oe[i-vertexCount], ContribId: append([]byte(nil), ec.Items[i-vertexCount].ContribID[:]...)}}}
 		}
@@ -92,88 +90,45 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 	}
 	pub := stagedPublication{service: s, observe: observation.mark}
 	defer pub.leave()
-	if err := pub.enterLocal(ctx); err != nil {
-		return nil, err
-	}
-	storeTx, err := runtime.store.Begin(time.Now())
-	if err != nil {
-		return nil, receiptStoreError(err)
-	}
-	defer storeTx.Abort()
-	prior, err := pub.originalReceipts(ctx, storeTx, intents)
+	prior, err := pub.admitLocal(ctx, runtime.store, intents, len(vertices), len(edges))
 	if err != nil {
 		return nil, err
 	}
 	if prior != nil {
 		return graphMutationResponse(prior)
 	}
-	results := make([][]byte, len(ids))
-	for i := range results {
-		if i < vertexCount {
-			results[i] = make([]byte, 1)
-		} else {
-			results[i] = make([]byte, 4)
-		}
-	}
-	observation.mark(ctx, "receipt_reserve")
-	if err := storeTx.Reserve(results); err != nil {
-		return nil, receiptStoreError(err)
-	}
-	observation.mark(ctx, "prepare_local_mutation")
-	if err := s.prepareLocalMutationLocked(); err != nil {
-		return nil, err
-	}
-	if err := s.checkVertexCapacity(len(vertices)); err != nil {
-		return nil, err
-	}
-	if err := s.checkEdgeCapacity(len(edges)); err != nil {
-		return nil, err
-	}
-	observation.mark(ctx, "clock_floor")
-	floor, err := receiptClockFloor(storeTx)
-	if err != nil {
-		return nil, receiptStoreError(err)
-	}
-	if err := s.clock.RestoreFloor(floor); err != nil {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
-	}
 	ts := s.clock.Now()
-	origin := s.clock.NodeID()
-	seq := s.origins.LocalSeq(origin) + 1
+	origin, seq := pub.origin, pub.seq
 	observation.mark(ctx, "graph_begin")
 	releaseSearch, err := s.holdDiskSearchAdmission(ctx)
 	if err != nil {
 		return nil, ctxToConnect(err)
 	}
-	defer releaseSearch()
-	graphTx, err := s.receipts.cache.BeginGraphMutation(ctx, vertices, edges, ts, uint64(4*worst))
+	pub.releaseSearch = releaseSearch
+	graphTx, err := s.receipts.cache.BeginGraphMutation(ctx, vertices, edges, ts, uint64(4*worst), s.vertexWriteAdmission(ctx, vertices, s.namespaceFormat != ""))
 	if err != nil {
 		return nil, graphMutationError(err)
 	}
-	defer graphTx.Abort()
+	pub.graph = graphTx
 	observation.mark(ctx, "graph_staged")
 	result := graphTx.Result()
 	outcomes, err := putOutcomes(result.Vertices.Outcomes, len(vertices))
 	if err != nil {
 		return nil, err
 	}
+	results := make([][]byte, len(ids))
 	for i, outcome := range outcomes {
 		results[i] = []byte{byte(outcome)}
 	}
 	copy(results[vertexCount:], receiptEdgeAddResults(result.Edges))
-	if err := storeTx.ReplaceReservedResults(results); err != nil {
-		return nil, receiptStoreError(err)
-	}
-	reductions := make([]bool, len(ids))
-	copy(reductions, result.Vertices.LifecycleReductions)
+	var reductions []bool
 	if s.namespaceFormat != "" {
-		if err := storeTx.SetReservedLifecycleReductions(reductions); err != nil {
-			return nil, receiptStoreError(err)
-		}
+		reductions = make([]bool, len(ids))
+		copy(reductions, result.Vertices.LifecycleReductions)
 	}
-	receipts, err := storeTx.ReservedReceipts()
+	receipts, err := pub.recordResults(results, reductions)
 	if err != nil {
-		return nil, receiptStoreError(err)
+		return nil, err
 	}
 	epoch, policy := runtime.store.Epoch(), runtime.store.PolicyFingerprint()
 	call := &pb.ReplicatedGraphMutation{Version: 1, DeploymentEpoch: append([]byte(nil), epoch[:]...), PolicyFingerprint: append([]byte(nil), policy[:]...), Items: make([]*pb.ReplicatedGraphMutationItem, len(ids))}
@@ -191,7 +146,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 	for i := range ei {
 		ei[i] += vertexCount
 	}
-	call.Projection, err = graphMutationProjection(result, identityIndexes(len(vertices)), ei)
+	call.Projection, err = graphMutationProjection(result, vertices, identityIndexes(len(vertices)), ei)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +168,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 		}
 		return nil
 	}
-	if err := pub.publishReceipt(ctx, seq, ts, envelope, storeTx, graphTx, beforeWAL, nil); err != nil {
+	if err := pub.publishReceipt(ctx, seq, ts, envelope, beforeWAL, nil); err != nil {
 		return nil, err
 	}
 	observation.mark(ctx, "publication_complete")

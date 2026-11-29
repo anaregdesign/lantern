@@ -40,18 +40,18 @@ func TestGraphAddEffectWALRoundTripPreservesReceiverDecision(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		op       *pb.MutationOp
-		accepted []bool // compact non-nil wire-slot order
+		accepted graphcache.EdgeAddOutcomes // compact non-nil wire-slot order
 		want     []uint32
 	}{
-		{"singular accepted", &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: edge("live")}}}, []bool{true}, []uint32{0}},
-		{"singular rejected", &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: edge("fenced")}}}, []bool{false}, nil},
+		{"singular accepted", &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: edge("live")}}}, graphcache.EdgeAddOutcomes{{Accepted: true}}, []uint32{0}},
+		{"singular rejected", &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: edge("fenced")}}}, graphcache.EdgeAddOutcomes{{Accepted: false}}, nil},
 		{"singular nil", &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{}}}, nil, nil},
 		{"plural mixed and nil", &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
 			Edges: []*pb.Edge{nil, edge("live"), edge("live"), edge("fenced"), edge("next")},
-		}}}, []bool{true, false, false, true}, []uint32{1, 4}},
+		}}}, graphcache.EdgeAddOutcomes{{Accepted: true}, {Accepted: false}, {Accepted: false}, {Accepted: true}}, []uint32{1, 4}},
 		{"plural zero accepted", &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
 			Edges: []*pb.Edge{nil, edge("fenced")},
-		}}}, []bool{false}, nil},
+		}}}, graphcache.EdgeAddOutcomes{{Accepted: false}}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := addEffectMutation(tc.op)
@@ -116,11 +116,12 @@ func TestGraphAddEffectWALCapturesFinalGraphCacheOutcomes(t *testing.T) {
 		{Tail: "put", Head: "head", Weight: 2, Expiration: future, ContribID: graphcache.ContribID{3}},
 		{Tail: "live", Head: "head", Weight: 3, Expiration: future, ContribID: graphcache.ContribID{4}},
 	}
-	weights, accepted, deduped := c.AddEdgesWithExpirationContribHLCResults(items, older)
-	if !reflect.DeepEqual(accepted, []bool{true, false, false, false, true}) || deduped != 3 ||
-		!reflect.DeepEqual(weights, []float32{1, 1, 0, 7, 4}) {
-		t.Fatalf("receiver decisions = %v/%v/%d", weights, accepted, deduped)
+	accepted := c.AddEdgesWithExpirationContribHLC(items, older)
+	want := graphcache.EdgeAddOutcomes{{Effective: 1, Accepted: true}, {Effective: 1}, {}, {Effective: 7}, {Effective: 4, Accepted: true}}
+	if !reflect.DeepEqual(accepted, want) {
+		t.Fatalf("receiver decisions = %v, want %v", accepted, want)
 	}
+
 	if _, ok := c.GetVertex("fenced"); ok {
 		t.Fatal("rejected Add revived its endpoint")
 	}
@@ -173,13 +174,13 @@ func TestGraphAddEffectWALRejectsMalformedEvidence(t *testing.T) {
 	m := addEffectMutation(&pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
 		Edges: []*pb.Edge{nil, {Tail: "tail", Head: "head"}, {Tail: "other", Head: "head"}},
 	}}})
-	if _, err := newGraphAddEffectEnvelope(m, []bool{true}); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := newGraphAddEffectEnvelope(m, graphcache.EdgeAddOutcomes{{Accepted: true}}); !errors.Is(err, errReceiptWALUnion) {
 		t.Fatalf("outcome count drift accepted: %v", err)
 	}
 	if _, err := newGraphAddEffectEnvelope(addEffectMutation(&pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{}}}), nil); !errors.Is(err, errReceiptWALUnion) {
 		t.Fatalf("non-Add arm accepted: %v", err)
 	}
-	e, err := newGraphAddEffectEnvelope(m, []bool{true, false})
+	e, err := newGraphAddEffectEnvelope(m, graphcache.EdgeAddOutcomes{{Accepted: true}, {Accepted: false}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,10 +217,10 @@ func TestGraphAddEffectWALRejectsMalformedEvidence(t *testing.T) {
 
 func BenchmarkGraphAddEffectWAL(b *testing.B) {
 	edges := make([]*pb.Edge, 64)
-	accepted := make([]bool, len(edges))
+	accepted := make(graphcache.EdgeAddOutcomes, len(edges))
 	for i := range edges {
 		edges[i] = &pb.Edge{Tail: "tail", Head: "head", Weight: 1}
-		accepted[i] = i%3 == 0
+		accepted[i].Accepted = i%3 == 0
 	}
 	m := addEffectMutation(&pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{Edges: edges}}})
 	e, err := newGraphAddEffectEnvelope(m, accepted)

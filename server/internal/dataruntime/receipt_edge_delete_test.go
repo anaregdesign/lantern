@@ -70,12 +70,17 @@ func newReceiptEdgeDeleteFixtureWithStoreConfigAndClock(
 	clockOptions hlc.Options,
 ) receiptEdgeDeleteFixture {
 	t.Helper()
+	return newReceiptFixtureWithLog(t, localNode, config, clockOptions, mutationlog.Options{Capacity: 32, SubscriberBuffer: 32, WAL: wal})
+}
+
+func newReceiptFixtureWithLog(t *testing.T, localNode hlc.NodeID, config mutationreceipt.Config, clockOptions hlc.Options, options mutationlog.Options) receiptEdgeDeleteFixture {
+	t.Helper()
 	store, err := mutationreceipt.New(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cache := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
-	log := mutationlog.New(mutationlog.Options{Capacity: 32, SubscriberBuffer: 32, WAL: wal})
+	log := mutationlog.New(options)
 	t.Cleanup(func() { _ = log.Close() })
 	clock := hlc.New(localNode, clockOptions)
 	svc := NewExecutor(cache).WithReplication(log, clock, nil).WithTombstoneTTL(time.Hour)
@@ -1749,5 +1754,50 @@ func TestEdgeDeleteReceiptFollowerConvergesAndRecoversAboveCausalLimit(t *testin
 		if err != nil || len(match) != 1 || match[0].Status != mutationreceipt.Confirmed || !sameReceiptWALDecision(match[0].Receipt, receipt) {
 			t.Fatalf("durable receipt = %+v, err %v", match, err)
 		}
+	}
+}
+
+func TestStoredEdgeDeleteReceiptSurvivesInterruptedPublication(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	config := durableRuntimeTestConfig("")
+	config.BaselineCodec = &receiptBaselineTestCodec{}
+	runtime, executor := openTarpReceiptTestRuntime(t, dir, config, true)
+	key := &pb.EdgeKey{Tail: "tail", Head: "head"}
+	if _, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	request := &pb.DeleteEdgesRequest{Edges: []*pb.EdgeKey{key, key}, ReceiptContext: publicReceiptContext(t, runtime, 0x65, 2)}
+	// Keep the real Tarp WAL and interrupt only its in-memory ring publication.
+	// At this point the graph, receipt and origin rows already share a commit.
+	tip, _ := runtime.log.LastSeq()
+	fault := errors.New("interrupted after graph commit")
+	log, err := mutationlog.ResumeRetained(mutationlog.Options{WAL: runtime.tarp, Retained: interruptedRing{cause: fault}}, tip, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = log.Close() }()
+	executor.log = log
+	var interrupted any
+	func() {
+		defer func() { interrupted = recover() }()
+		_, _ = executor.DeleteEdges(ctx, request)
+	}()
+	if interrupted != fault || !executor.receiptCommitFaulted {
+		t.Fatalf("interrupted receipt publication: %v, fenced=%t", interrupted, executor.receiptCommitFaulted)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, executor = openTarpReceiptTestRuntime(t, dir, config, false)
+	if _, live := runtime.graph.GetWeight(key.Tail, key.Head); live {
+		t.Fatal("recovery restored a deleted edge")
+	}
+	replay, err := executor.DeleteEdges(ctx, request)
+	if err != nil || replay.GetDeleted() != 1 || !reflect.DeepEqual(replay.GetExisted(), []bool{true, false}) {
+		t.Fatalf("recovered original Delete result = %v, %v", replay, err)
+	}
+	if got, _ := runtime.log.LastSeq(); got != tip+1 {
+		t.Fatalf("receipt replay advanced the recovered WAL from %d to %d", tip+1, got)
 	}
 }

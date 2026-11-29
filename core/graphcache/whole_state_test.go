@@ -84,6 +84,7 @@ func TestWholeStateInstallCommitAbortAndSearchRebuild(t *testing.T) {
 		if _, err := live.PutVerticesWithExpirationHLCOutcomesChecked(
 			[]VertexItem[string, string]{{Key: "old", Value: "old", Expiration: expiration}},
 			stamp,
+			nil,
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -92,6 +93,7 @@ func TestWholeStateInstallCommitAbortAndSearchRebuild(t *testing.T) {
 		if _, err := live.PutVerticesWithExpirationHLCOutcomesChecked(
 			[]VertexItem[string, string]{{Key: "rejected", Value: "rejected", Expiration: expiration}},
 			newer,
+			nil,
 		); err == nil {
 			t.Fatal("receiver fixture did not reject causal capacity")
 		} else {
@@ -103,6 +105,7 @@ func TestWholeStateInstallCommitAbortAndSearchRebuild(t *testing.T) {
 		if _, err := candidate.PutVerticesWithExpirationHLCOutcomesChecked(
 			[]VertexItem[string, string]{{Key: "new", Value: "new", Expiration: expiration}},
 			stamp,
+			nil,
 		); err != nil {
 			t.Fatal(err)
 		}

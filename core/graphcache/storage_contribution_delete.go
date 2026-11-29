@@ -59,6 +59,7 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		if !allowed {
 			continue
 		}
+		s.base.outcomes[index].Accepted = true
 		s.accepted = append(s.accepted, IndexedEdgeContributionDelete[S]{Index: index, Key: key})
 		pair := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
 		physical := graphstore.EdgeKey[S](pair)
@@ -91,36 +92,27 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 				bucket.removed = make(map[graphstore.SourceID]graphstore.Source)
 			}
 			bucket.removed[id] = source
-			s.base.outcomes[index] = cache.IsLiveAt(source.Expiration, s.now)
+			s.base.outcomes[index].Existed = cache.IsLiveAt(source.Expiration, s.now)
 		}
 	}
 	for pair, bucket := range s.stored.buckets {
 		if len(bucket.removed) == 0 {
 			continue
 		}
-		plan, err := s.planBucketLocked(pair, projected[pair], hasProjection)
+		plan, err := s.base.planBucketLocked(pair, projected[pair], hasProjection)
 		if err != nil {
 			return err
-		}
-		excluded := make(map[graphstore.SourceID]struct{}, len(bucket.removed))
-		for id := range bucket.removed {
-			excluded[id] = struct{}{}
 		}
 		physical := graphstore.EdgeKey[S](pair)
-		summary, err := storage.rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, bucket.header, s.now, excluded)
+		keep := func(id graphstore.SourceID, _ graphstore.Source) bool {
+			_, removed := bucket.removed[id]
+			return !removed
+		}
+		summary, err := storage.rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, bucket.header, s.now, keep)
 		if err != nil {
 			return err
 		}
-		if retained := summary.Retained; retained.Count != 0 {
-			// A cold descriptor describes the retained physical rows. The
-			// normal TTL read and GC paths handle siblings that already expired.
-			plan.after = &weight{
-				lastHLC: bucket.header.HLC, lastOrdinal: bucket.header.LastOrdinal,
-				sum: retained.Weight, minExp: retained.Earliest, lastFlushLen: retained.Count,
-				stored: retained,
-			}
-			storage.bindWeightLoader(physical, plan.after)
-		}
+		plan.after = storage.projectStoredBucket(physical, bucket.header, summary.Retained)
 		s.base.plans = append(s.base.plans, plan)
 	}
 	return ctx.Err()
@@ -144,7 +136,8 @@ func (s *stagedEdgeContributionDelete[S, T]) storedDeleteAllowed(view *graphstor
 	if live != residentLive || live && (floor.HLC != resident.ts || !floor.Expiration.Equal(resident.expiration)) {
 		return false, fmt.Errorf("%w: committed contribution tombstone differs from the cache", graphstore.ErrInvalidRow)
 	}
-	return !live || !s.base.ts.Less(floor.HLC), nil
+	state := causalState{contribution: tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}}
+	return state.transition(contributionDeleteWrite, s.base.ts, s.now) == removeSource, nil
 }
 
 func contributionDeleteFloor[S comparable](key EdgeContributionKey[S]) graphstore.FloorKey[S] {

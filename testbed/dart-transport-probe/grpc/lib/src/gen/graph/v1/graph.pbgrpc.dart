@@ -146,16 +146,13 @@ class LanternServiceClient extends $grpc.Client {
   }
 
   /// TopVerticesByDegree ranks the most-connected live vertices under a key
-  /// prefix by their (weighted) out/in/both degree. Read-only aggregate; a
-  /// non-empty prefix is REQUIRED (empty → INVALID_ARGUMENT). Results are
-  /// point-in-time best-effort and honour the live-visibility rule (#750).
+  /// prefix by their (weighted) out/in/both degree. A non-empty prefix is
+  /// required. Each result uses one graph cut and TTL instant for both
+  /// endpoint visibility and live edge weights.
   ///
-  /// Cost model (#920): OUT-degree is scoped to the candidates' own out-edges,
-  /// but IN and BOTH scan every edge bucket in the graph — O(E_total),
-  /// independent of prefix narrowness, because no reverse (head->tails) index
-  /// exists. That scan runs without holding the write-blocking aggregate lock
-  /// for its full duration, so an IN/BOTH result on a large, actively-written
-  /// graph is a best-effort snapshot rather than a single point-in-time view.
+  /// OUT visits candidate tails' outgoing edges. Stored graphs use an incoming
+  /// index for IN and BOTH. The in-memory implementation scans all edge buckets
+  /// for these directions, independent of prefix narrowness.
   $grpc.ResponseFuture<$0.TopVerticesByDegreeResponse> topVerticesByDegree(
     $0.TopVerticesByDegreeRequest request, {
     $grpc.CallOptions? options,

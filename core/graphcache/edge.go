@@ -2,8 +2,10 @@ package graphcache
 
 import (
 	"bytes"
+	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -159,14 +161,21 @@ func (w *weight) addWithExpirationContribHLCAt(value float32, expiration time.Ti
 	if !w.minExp.IsZero() && !now.Before(w.minExp) {
 		w.flushLockedAt(now)
 	}
-	if ts != (hlc.Timestamp{}) && w.lastHLC != (hlc.Timestamp{}) && !addWrite.admits(ts, w.lastHLC) {
-		return false, w.sum
-	}
-	if !contribID.IsZero() {
-		for _, v := range w.values {
-			if v.contribID == contribID && cache.IsLiveAt(v.expiration, now) {
-				return false, w.sum
+	if !contribID.IsZero() || ts != (hlc.Timestamp{}) {
+		var state causalState
+		if ts != (hlc.Timestamp{}) {
+			state.watermark = w.lastHLC
+		}
+		if !contribID.IsZero() {
+			for _, source := range w.values {
+				if source.contribID == contribID && cache.IsLiveAt(source.expiration, now) {
+					state.sourcePresent = true
+					break
+				}
 			}
+		}
+		if state.transition(addWrite, ts, now) != appendSource {
+			return false, w.sum
 		}
 	}
 	var ordinal uint64
@@ -412,12 +421,18 @@ func (w *weight) snapshotLockedAt(now time.Time) (sum float32, latest time.Time,
 func (w *weight) snapshotEntry(now time.Time) ([]SnapshotContribution, hlc.Timestamp, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.loadLocked(now) {
-		return nil, w.lastHLC, false
+	values := w.values
+	if w.cold {
+		loaded, err := w.reader.values()
+		if err != nil {
+			return nil, w.lastHLC, false
+		}
+		loaded = slices.DeleteFunc(loaded, func(v weightValue) bool { return !cache.IsLiveAt(v.expiration, now) })
+		sortWeightValues(loaded)
+		values = loaded
 	}
-	defer w.releaseReadLocked()
-	out := make([]SnapshotContribution, 0, len(w.values))
-	for _, v := range w.values {
+	out := make([]SnapshotContribution, 0, len(values))
+	for _, v := range values {
 		if !cache.IsLiveAt(v.expiration, now) {
 			continue
 		}
@@ -458,13 +473,7 @@ func (w *weight) flushLockedAt(now time.Time) graph.EdgeSummary {
 // compacting, it moves survivors into the front of the existing slice.
 func (w *weight) foldLockedAt(now time.Time, compact bool) graph.EdgeSummary {
 	if w.needsSort {
-		sort.SliceStable(w.values, func(i, j int) bool {
-			a, b := w.values[i], w.values[j]
-			if a.hlc != b.hlc {
-				return a.hlc.Less(b.hlc)
-			}
-			return bytes.Compare(a.contribID[:], b.contribID[:]) < 0
-		})
+		sortWeightValues(w.values)
 		w.needsSort = false
 	}
 	var summary graph.EdgeSummary
@@ -481,6 +490,16 @@ func (w *weight) foldLockedAt(now time.Time, compact bool) graph.EdgeSummary {
 	return summary
 }
 
+func sortWeightValues(values []weightValue) {
+	sort.SliceStable(values, func(i, j int) bool {
+		a, b := values[i], values[j]
+		if a.hlc != b.hlc {
+			return a.hlc.Less(b.hlc)
+		}
+		return bytes.Compare(a.contribID[:], b.contribID[:]) < 0
+	})
+}
+
 // edgeCache stores directed weighted edges using compact vertexID keys
 // instead of the user-facing S type. Translation happens at the public API
 // boundary via the shared *dictionary[S]: writes intern (and conditionally
@@ -492,7 +511,11 @@ func (w *weight) foldLockedAt(now time.Time, compact bool) graph.EdgeSummary {
 // edge releases both. Bumping the weight of an existing edge is refcount-
 // neutral.
 type edgeCache[S comparable] struct {
-	onPruned func(vertexID, vertexID)
+	// The first compound reader drains fast Adds under mu. Other readers can
+	// share that cut until the last reader releases it.
+	pinMu         sync.Mutex
+	weightReaders atomic.Int32
+	onPruned      func(vertexID, vertexID)
 
 	mu         sync.RWMutex
 	defaultTTL time.Duration
@@ -518,6 +541,20 @@ func newEdgeCache[S comparable](defaultTTL time.Duration, dict *dictionary[S]) *
 		df:         make(map[vertexID]int),
 	}
 }
+
+// pinWeights runs after taking the aggregate graph lock. Weight-only Adds
+// normally share the edge map RLock without the aggregate lock. While pinned,
+// they take the ordinary slow path and wait for the aggregate lock instead.
+func (c *edgeCache[S]) pinWeights() {
+	c.pinMu.Lock()
+	if c.weightReaders.Add(1) == 1 {
+		c.mu.Lock()
+		c.mu.Unlock() //nolint:staticcheck // Drain in-flight fast Adds that observed zero readers.
+	}
+	c.pinMu.Unlock()
+}
+
+func (c *edgeCache[S]) unpinWeights() { c.weightReaders.Add(-1) }
 
 // lookupIDs resolves both endpoints under the dict's lock without bumping
 // refcounts. Returns ok=false when either endpoint is unknown to the dict.
@@ -924,6 +961,9 @@ func (c *edgeCache[S]) putWithExpiration(tail, head S, w float32, expiration tim
 func (c *edgeCache[S]) addExistingContribByIDAt(tailID, headID vertexID, w float32, expiration time.Time, contribID ContribID, now time.Time) (applied bool, effective float32, ok bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if c.weightReaders.Load() != 0 {
+		return false, 0, false
+	}
 	heads, hok := c.tf[tailID]
 	if !hok {
 		return false, 0, false
@@ -938,12 +978,8 @@ func (c *edgeCache[S]) addExistingContribByIDAt(tailID, headID vertexID, w float
 
 // putWithExpirationHLC is the LWW-aware sibling of addWithExpiration used
 // by the replication apply path (#182) for replicated Put-style writes.
-// It creates the (tail, head) bucket if absent (returning created=true)
-// and then asks the underlying weight to apply the contribution under
-// last-writer-wins semantics. applied=false means the stored last HLC was
-// strictly newer than ts and the write was skipped — callers must still
-// honour the bucket-creation return so dict refcounts and side indexes
-// stay consistent.
+// A fresh bucket becomes visible after its reset is accepted. A rejected
+// reset leaves both the bucket and its endpoint references untouched.
 func (c *edgeCache[S]) putWithExpirationHLC(tail, head S, w float32, expiration time.Time, ts hlc.Timestamp) (created bool, tailID, headID vertexID, applied bool) {
 	return c.putWithExpirationHLCMode(tail, head, w, expiration, ts, false, time.Now())
 }
@@ -968,24 +1004,30 @@ func (c *edgeCache[S]) putWithExpirationHLCMode(tail, head S, w float32, expirat
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	heads, ok := c.tf[tailID]
-	if !ok {
+	heads := c.tf[tailID]
+	if edge := heads[headID]; edge != nil {
+		if c.dict != nil {
+			c.dict.release(tailID)
+			c.dict.release(headID)
+		}
+		return false, tailID, headID, edge.putWithExpirationHLCMode(w, expiration, ts, derivedAggregate, now)
+	}
+	edge := newWeight()
+	if !edge.putWithExpirationHLCMode(w, expiration, ts, derivedAggregate, now) {
+		if c.dict != nil {
+			c.dict.release(tailID)
+			c.dict.release(headID)
+		}
+		return false, tailID, headID, false
+	}
+	if heads == nil {
 		heads = make(map[vertexID]*weight)
 		c.tf[tailID] = heads
 	}
-	edge, existed := heads[headID]
-	if !existed {
-		edge = newWeight()
-		heads[headID] = edge
-		c.df[headID]++
-		c.edgeCount++
-		created = true
-	} else if c.dict != nil {
-		c.dict.release(tailID)
-		c.dict.release(headID)
-	}
-	applied = edge.putWithExpirationHLCMode(w, expiration, ts, derivedAggregate, now)
-	return created, tailID, headID, applied
+	heads[headID] = edge
+	c.df[headID]++
+	c.edgeCount++
+	return true, tailID, headID, true
 }
 
 // lastPutHLC returns the LWW floor for an existing edge bucket. A present

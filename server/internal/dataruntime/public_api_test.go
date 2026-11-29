@@ -171,14 +171,14 @@ type blockingVertexReadBackend struct {
 	release chan struct{}
 }
 
-func (b *blockingVertexReadBackend) GetVertex(key string) (*pb.Vertex, bool) {
+func (b *blockingVertexReadBackend) VisitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
 	select {
 	case <-b.entered:
 	default:
 		close(b.entered)
 		<-b.release
 	}
-	return b.Backend.GetVertex(key)
+	return b.Backend.VisitVertices(ctx, keys, visit)
 }
 
 func TestPublicAPI_GetVerticesBatchRetriesWithoutBlockingPublication(t *testing.T) {

@@ -277,7 +277,7 @@ func TestQueryViewRetainedDanglingSourcesNeverCreatePaths(t *testing.T) {
 		{Tail: "visible:seed", Head: "visible:missing", Weight: 1000, NoEndpointCreation: true},
 		{Tail: "visible:missing", Head: "visible:unreachable", Weight: 1000, NoEndpointCreation: true},
 	} {
-		if _, err := c.PutEdgesWithExpirationOutcomesChecked([]EdgeItem[string]{item}); err != nil {
+		if _, err := c.PutEdgesWithExpirationOutcomesChecked([]EdgeItem[string]{item}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

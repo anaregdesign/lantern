@@ -640,7 +640,7 @@ func TestSnapshotTailBudgetPrecedesAllocatingProjection(t *testing.T) {
 		op   mutationlog.MutationOp
 	}{
 		{"graph Add", &graphAddEffectEnvelope{graphOnly: mutation}},
-		{"mixed graph mutation", &graphMutationEnvelope{Mutation: mutation}},
+		{"mixed graph mutation", &graphMutationEnvelope{admittedGraphHeader: admittedGraphHeader{wireSize: proto.Size(mutation)}}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			if _, err := subscribeMutationFrame(row.op); err == nil || errors.Is(err, mutationlog.ErrSubscriptionLost) {

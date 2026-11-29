@@ -75,11 +75,18 @@ func (l *Log) commitReadyLocked() error {
 	return nil
 }
 
+// A joined error can carry evidence of uncertainty alongside an abort claim.
+// Such a write must keep its sequence fenced until recovery.
+func definitelyAborted(err error) bool {
+	var aborted *DefiniteWALAbort
+	return errors.As(err, &aborted) && !errors.Is(err, ErrWALIndeterminate) &&
+		!errors.Is(err, ErrPublicationInterrupted) && !errors.Is(err, ErrLegacyWALUncertain)
+}
+
 // classifyWALFailureLocked accepts seq reuse only when the WAL proves that
 // its failed write could not reappear during recovery. The caller holds l.mu.
 func (l *Log) classifyWALFailureLocked(err error) error {
-	var aborted *DefiniteWALAbort
-	if errors.As(err, &aborted) {
+	if definitelyAborted(err) {
 		return err
 	}
 	l.markUnusableLocked(ErrWALIndeterminate)

@@ -106,15 +106,20 @@ func TestStagedPublicationRecoveryClassification(t *testing.T) {
 // five local receipt families, five relay families, and standalone Create with
 // and without receipts (eleven adapters, twelve runtime/request configurations).
 func TestStagedPublicationWALSentinelAcrossAdapters(t *testing.T) {
+	fault := errors.New("injected publication interruption")
 	for _, failure := range []struct {
-		name      string
-		cause     error
-		uncertain bool
+		name                      string
+		cause                     error
+		uncertain, panics, stored bool
 	}{
-		{"WAL closed", mutationlog.ErrClosed, true},
-		{"WAL exhausted", mutationlog.ErrSeqExhausted, true},
-		{"definite closed", &mutationlog.DefiniteWALAbort{Cause: mutationlog.ErrClosed}, false},
-		{"definite exhausted", &mutationlog.DefiniteWALAbort{Cause: mutationlog.ErrSeqExhausted}, false},
+		{name: "WAL closed", cause: mutationlog.ErrClosed, uncertain: true},
+		{name: "WAL exhausted", cause: mutationlog.ErrSeqExhausted, uncertain: true},
+		{name: "lost acknowledgement", cause: fault, uncertain: true, stored: true},
+		{name: "joined WAL evidence", cause: errors.Join(&mutationlog.DefiniteWALAbort{Cause: mutationlog.ErrSeqExhausted}, mutationlog.ErrWALIndeterminate), uncertain: true},
+		{name: "WAL panic", cause: fault, panics: true, uncertain: true},
+		{name: "after WAL before ring", cause: fault, panics: true, uncertain: true, stored: true},
+		{name: "definite closed", cause: &mutationlog.DefiniteWALAbort{Cause: mutationlog.ErrClosed}},
+		{name: "definite exhausted", cause: &mutationlog.DefiniteWALAbort{Cause: mutationlog.ErrSeqExhausted}},
 	} {
 		for _, operation := range []string{"graph mutation", "vertex put", "vertex delete", "edge add", "edge delete", "contribution delete", "create", "create without receipt"} {
 			for _, relay := range []bool{false, true} {
@@ -126,15 +131,31 @@ func TestStagedPublicationWALSentinelAcrossAdapters(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						writes := 0
 						var attempted mutationlog.MutationOp
+						var durable mutationlog.MutationOp
 						wal := receiptEdgeDeleteWALFunc(func(entry mutationlog.Entry) error {
 							writes++
 							attempted = entry.Op
 							if writes == 1 {
+								if failure.stored {
+									durable = entry.Op
+								}
+								if failure.panics {
+									if failure.stored {
+										return nil // Interrupt in Reference after this WAL success.
+									}
+									panic(fault)
+								}
 								return failure.cause
 							}
 							return nil
 						})
-						f := newReceiptEdgeDeleteFixtureWithLimits(t, wal, hlc.NodeID{0x52}, 32, 1<<20)
+						options := mutationlog.Options{Capacity: 32, WAL: wal}
+						if failure.panics && failure.stored {
+							options.Retained = interruptedRing{cause: fault}
+						}
+						f := newReceiptFixtureWithLog(t, hlc.NodeID{0x52}, mutationreceipt.Config{
+							Epoch: mutationreceipt.Epoch{0x42}, Retention: time.Hour, MaxEntries: 32, MaxBytes: 1 << 20,
+						}, hlc.Options{}, options)
 						var diagnostics bytes.Buffer
 						f.service.WithLogger(slog.New(slog.NewJSONHandler(&diagnostics,
 							&slog.HandlerOptions{Level: slog.LevelWarn})))
@@ -160,13 +181,23 @@ func TestStagedPublicationWALSentinelAcrossAdapters(t *testing.T) {
 							invoke = func() error { return f.service.ApplyMutation(t.Context(), wire) }
 							id, originID = originReceiptID, origin.service.clock.NodeID()
 						}
-						err := invoke()
+						var err error
+						var recovered any
+						func() {
+							defer func() { recovered = recover() }()
+							err = invoke()
+						}()
+						if (recovered != nil) != failure.panics || (failure.panics && recovered != fault) {
+							t.Fatalf("unexpected panic %v", recovered)
+						}
+						if (durable != nil) != failure.stored || (failure.stored && durable != attempted) {
+							t.Fatal("durable evidence differs from attempted mutation")
+						}
 						wantCode := connect.CodeUnavailable
 						if errors.Is(failure.cause, mutationlog.ErrSeqExhausted) && !failure.uncertain {
 							wantCode = connect.CodeResourceExhausted
 						}
-						if writes != 1 || connect.CodeOf(err) != wantCode ||
-							errors.Is(err, mutationlog.ErrWALIndeterminate) != failure.uncertain {
+						if writes != 1 || !failure.panics && (connect.CodeOf(err) != wantCode || errors.Is(err, mutationlog.ErrWALIndeterminate) != failure.uncertain) {
 							t.Fatalf("WAL failure = %v, writes=%d", err, writes)
 						}
 						if f.service.receiptCommitFaulted != failure.uncertain ||
@@ -202,7 +233,11 @@ func TestStagedPublicationWALSentinelAcrossAdapters(t *testing.T) {
 							if err := invoke(); connect.CodeOf(err) != connect.CodeFailedPrecondition || writes != 1 {
 								t.Fatalf("uncertain retry reached WAL or cleared fail-stop: %v, writes=%d", err, writes)
 							}
-							if _, err := f.log.CommitWithPostRingPublication("must reject", f.service.clock.Now(), nil); !errors.Is(err, mutationlog.ErrWALIndeterminate) {
+							poison := mutationlog.ErrWALIndeterminate
+							if failure.panics && failure.stored {
+								poison = mutationlog.ErrPublicationInterrupted
+							}
+							if _, err := f.log.CommitWithPostRingPublication("must reject", f.service.clock.Now(), nil); !errors.Is(err, poison) {
 								t.Fatalf("Log did not retain poison: %v", err)
 							}
 						} else {
@@ -244,6 +279,12 @@ func TestStagedPublicationWALSentinelAcrossAdapters(t *testing.T) {
 		}
 	}
 }
+
+// Reference runs after a successful write and before installing the ring entry.
+type interruptedRing struct{ cause error }
+
+func (r interruptedRing) Reference(mutationlog.Entry) mutationlog.MutationOp { panic(r.cause) }
+func (r interruptedRing) Pin() (mutationlog.RetainedReader, error)           { return nil, r.cause }
 
 func stagedPublicationAdapterCall(t *testing.T, f receiptEdgeDeleteFixture, runtime *ServingRuntime, operation string) (func() error, mutationreceipt.ID, *pb.MutateGraphRequest) {
 	t.Helper()

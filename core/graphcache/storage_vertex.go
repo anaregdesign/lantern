@@ -23,14 +23,14 @@ func (r vertexPreimageReader[S]) read() (map[S]storedVertexBefore, error) {
 // PutVerticesFromCommittedCut admits local Put items using the active Tarp
 // projection. The serving publisher must hold its write gate and have no
 // graph effects awaiting WAL repair. This changes only preimage authority.
-func (c *GraphCache[S, T]) PutVerticesFromCommittedCut(ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool) ([]PutOutcome, error) {
+func (c *GraphCache[S, T]) PutVerticesFromCommittedCut(ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool, admission *WriteAdmission) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
 	readBefore := c.vertexPreimageReader(ctx, vertexItemKeys(items))
 	if ifAbsent {
-		_, _, err := c.putVerticesIfAbsentChecked(items, ts, true, nil, outcomes, readBefore)
+		_, _, err := c.putVerticesIfAbsentChecked(items, ts, true, nil, outcomes, readBefore, admission)
 		return outcomes, err
 	}
-	_, err := c.putVerticesWithExpirationHLC(items, ts, true, outcomes, readBefore)
+	_, err := c.putVerticesWithExpirationHLC(items, ts, true, outcomes, readBefore, admission)
 	return outcomes, err
 }
 
@@ -39,15 +39,15 @@ func (c *GraphCache[S, T]) PutVerticesFromCommittedCut(ctx context.Context, item
 // search behavior. It requires the same clean write cut as a local Put.
 func (c *GraphCache[S, T]) ApplyVertexPutsFromCommittedCut(ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	_, err := c.putVerticesWithExpirationHLC(items, ts, false, outcomes, c.vertexPreimageReader(ctx, vertexItemKeys(items)))
+	_, err := c.putVerticesWithExpirationHLC(items, ts, false, outcomes, c.vertexPreimageReader(ctx, vertexItemKeys(items)), nil)
 	return outcomes, err
 }
 
 // DeleteVerticesFromCommittedCut plans exact HLC deletes on a clean Tarp
 // cut. Replicated effects bypass local admission limits as on the RAM path.
-func (c *GraphCache[S, T]) DeleteVerticesFromCommittedCut(ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time, local bool) ([]bool, []int, error) {
-	_, existed, accepted, err := c.deleteVerticesHLC(keys, ts, expiration, local, false, true, c.vertexPreimageReader(ctx, keys))
-	return existed, accepted, err
+func (c *GraphCache[S, T]) DeleteVerticesFromCommittedCut(ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time, local bool) (DeleteOutcomes, error) {
+	_, outcomes, err := c.deleteVerticesHLC(keys, ts, expiration, local, false, true, c.vertexPreimageReader(ctx, keys))
+	return outcomes, err
 }
 
 func (c *GraphCache[S, T]) vertexPreimageReader(ctx context.Context, keys []S) vertexPreimageReader[S] {
@@ -66,10 +66,8 @@ type storedVertexBefore struct {
 	tombstone graphstore.Floor
 }
 
-func (b storedVertexBefore) writeAllowed(ts hlc.Timestamp, wall time.Time) bool {
-	tombstone := tombstoneEntry{ts: b.tombstone.HLC, expiration: b.tombstone.Expiration}
-	return resetWrite.admitsRetained(ts, b.barrier.HLC, tombstone, wall) &&
-		(!b.present || b.meta.HLC == (hlc.Timestamp{}) || resetWrite.admits(ts, b.meta.HLC))
+func (b storedVertexBefore) causalState() causalState {
+	return causalState{watermark: b.meta.HLC, barrier: b.barrier.HLC, tombstone: tombstoneEntry{ts: b.tombstone.HLC, expiration: b.tombstone.Expiration}}
 }
 
 func (b storedVertexBefore) lifetime(now time.Time) lifetimeBefore {
@@ -141,9 +139,9 @@ func (c *GraphCache[S, T]) vertexLifetimeReaderLocked(before map[S]storedVertexB
 	}
 }
 
-func (c *GraphCache[S, T]) vertexWriteAdmissionLocked(ts hlc.Timestamp, before map[S]storedVertexBefore, now time.Time) func(S) bool {
-	if before == nil {
-		return func(key S) bool { return c.vertexWriteAllowedLockedAt(key, ts, now) }
+func (c *GraphCache[S, T]) vertexStateAtCut(key S, before map[S]storedVertexBefore) causalState {
+	if before != nil {
+		return before[key].causalState()
 	}
-	return func(key S) bool { return before[key].writeAllowed(ts, now) }
+	return c.vertexCausalStateLocked(key)
 }

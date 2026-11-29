@@ -121,7 +121,7 @@ func stageAndRollbackForTest(t *testing.T, c *GraphCache[string, string], keys [
 	if inspect != nil {
 		inspect(stage)
 	}
-	return append([]bool(nil), stage.outcomes...)
+	return stage.outcomes.Existed()
 }
 
 func TestStagedEdgeDeleteSparseRollback(t *testing.T) {

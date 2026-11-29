@@ -20,17 +20,6 @@ const (
 	CreateOutcomeExpired
 )
 
-// IndexedEdgeCreate records only the request positions that created an Edge.
-type IndexedEdgeCreate[S comparable] struct {
-	Index int
-	Item  EdgeItem[S]
-}
-
-type EdgeCreateStageResult[S comparable] struct {
-	Outcomes []CreateOutcome
-	Accepted []IndexedEdgeCreate[S]
-}
-
 // EdgeCreateTransaction owns aggregate and point-read visibility until the
 // enclosing publication commits or definitely aborts. This local primitive
 // provides no distributed absence proof. While open, its owner must not call
@@ -39,7 +28,7 @@ type EdgeCreateTransaction[S comparable, T any] struct {
 	cache  *GraphCache[S, T]
 	stage  *stagedEdgeAdd[S, T]
 	dict   stagedVertexDictionaryUndo[S]
-	result EdgeCreateStageResult[S]
+	result []CreateOutcome
 
 	usageMap   map[EdgeKey[S]]uint64
 	usage      map[EdgeKey[S]]stagedValue[uint64]
@@ -103,17 +92,17 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		return nil, errors.New("graphcache: head projection changed during staged Create")
 	}
 	now := c.applicationTime()
-	result := EdgeCreateStageResult[S]{Outcomes: make([]CreateOutcome, len(items)), Accepted: make([]IndexedEdgeCreate[S], 0, len(items))}
+	result := make([]CreateOutcome, len(items))
 	plans := make([]*stagedEdgeAddPlan[S], 0, len(items))
 	created := make(map[EdgeKey[S]]bool, len(items))
 	var keys []S
 	for i, item := range items {
 		if !cache.IsLiveAt(item.Expiration, now) {
-			result.Outcomes[i] = CreateOutcomeExpired
+			result[i] = CreateOutcomeExpired
 			continue
 		}
 		if !c.vertices.HasAt(item.Tail, now) || !c.vertices.HasAt(item.Head, now) {
-			result.Outcomes[i] = CreateOutcomeEndpointNotLive
+			result[i] = CreateOutcomeEndpointNotLive
 			continue
 		}
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
@@ -122,14 +111,14 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 			if replay {
 				return nil, errors.New("graphcache: accepted Create replay collided with a live Edge")
 			}
-			result.Outcomes[i] = CreateOutcomeEdgeExists
+			result[i] = CreateOutcomeEdgeExists
 			continue
 		}
 		// Never reinterpret a stale local creation as a new causal write.
 		// Durable replay uses the stored accepted effect, not this condition.
 		if ts != (hlc.Timestamp{}) && !c.edgeWriteAllowedLockedAt(addWrite, item.Tail, item.Head, ts, now) {
 			if replay {
-				result.Outcomes[i] = CreateOutcomeEdgeExists
+				result[i] = CreateOutcomeEdgeExists
 				continue
 			}
 			return nil, errors.New("graphcache: Create timestamp does not advance the causal floor")
@@ -149,8 +138,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		plans = append(plans, plan)
 		keys = append(keys, item.Tail, item.Head)
 		created[key] = true
-		result.Outcomes[i] = CreateOutcomeCreatedAndLive
-		result.Accepted = append(result.Accepted, IndexedEdgeCreate[S]{Index: i, Item: item})
+		result[i] = CreateOutcomeCreatedAndLive
 	}
 	if ts != (hlc.Timestamp{}) {
 		causalKeys := make([]EdgeKey[S], len(plans))
@@ -221,8 +209,8 @@ func (w *weight) hasLiveContributionAt(now time.Time) bool {
 	return false
 }
 
-func (tx *EdgeCreateTransaction[S, T]) Result() EdgeCreateStageResult[S] {
-	return EdgeCreateStageResult[S]{Outcomes: append([]CreateOutcome(nil), tx.result.Outcomes...), Accepted: append([]IndexedEdgeCreate[S](nil), tx.result.Accepted...)}
+func (tx *EdgeCreateTransaction[S, T]) Result() []CreateOutcome {
+	return append([]CreateOutcome(nil), tx.result...)
 }
 func (tx *EdgeCreateTransaction[S, T]) Commit() {
 	if tx == nil || tx.closed {

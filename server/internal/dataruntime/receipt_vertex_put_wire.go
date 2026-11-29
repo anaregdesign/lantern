@@ -351,7 +351,7 @@ func decodeReceiptVertexPutMutation(m *pb.Mutation) (*vertexPutReceiptEnvelope, 
 		if nilOneofWrapper(item.GetAccepted().GetOutcome()) {
 			return nil, receiptVertexPutWALError("wire item %d has typed-nil accepted effect", i)
 		}
-		var accepted graphcache.IndexedVertexPut[string, *pb.Vertex]
+		var accepted admittedVertexPut
 		accepted.Index = i
 		switch effect := item.GetAccepted().GetOutcome().(type) {
 		case *pb.ReplicatedPutVertex_Live:

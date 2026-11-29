@@ -1,6 +1,6 @@
 # Data execution ownership
 
-Implementation scope: #1987 and #1988, based on main `5641a9b3`.
+The Server runtime owns one recovered graph and its serving surfaces (#1987, #1988, #2298).
 
 ## Boundary
 
@@ -27,13 +27,24 @@ query observations without importing service; retain those contracts.
 
 ## Identity and publication
 
-The executor is the single owner of the publication gate, receipt-origin cut,
-Snapshot latches, pending mutations and failed frontiers. ServingRuntime retains
-durable resource custody and certifies the exact installed executor, replication,
-graph, Store, retired-catalog, log, HLC, origins and coordinator identities.
-Do not substitute epoch/policy equality for pointer/provenance proof. Preserve
-the existing production installation and receipt activation barriers, owner
-lease, generation bindings and same-cut WAL witness.
+Opening the Tarp database recovers the graph, relay, HLC, origin tracker and
+optional receipt ledger. `ServingRuntime.Executor()` and `Replication()`
+assemble the primary pair once and return the same pair on every call. The
+executor owns publication, Snapshot admission and pending work. The peer
+surface shares the executor's origin tracker.
+
+Installation checks the supplied pair against this live owner, certifies
+retained and receiver-local frames against the configured limit, and binds
+the private receipt coordinator and Snapshot producer. Backup certification
+binds the exact whole-state source. Public receipt activation requires all
+three proofs on the same recovered generation. Closing the owner stops its
+workers and releases the durable store.
+
+`Executor.ReceiptWholeStateSource()` retrieves the source from the bound
+coordinator. Calling it changes neither capability nor admission. Its captures
+own their returned bytes. Standalone executors and peer observers used by
+embedded callers or tests have separate identities and cannot certify a
+production runtime.
 
 A receipt mutation retains operation admission -> exclusive publication cut ->
 exclusive receipt-origin cut -> Store transaction -> graph transaction -> origin
@@ -68,27 +79,9 @@ Scrapes read atomic waiter counters without acquiring the publication gate.
 Capture callbacks cannot re-enter the owner or retain mutable state. Preserve
 existing callback ordering and resource shutdown joins.
 
-## Delivery and verification
+## Verification
 
-Review this design independently before implementation. First move the cohesive
-executor and its paired white-box tests mechanically, then adapt the public
-operation/transport seam and provider/backup consumers. Keep behavioral changes
-out of the move. Keep wire tests at the transport boundary and focused private
-fault/concurrency tests with their owner; do not export production state for
-tests. Update validation consumers when test package paths change so named
-selections cannot silently become empty.
-
-Run focused concurrency/publication, WAL/recovery/fault, Snapshot/capture/tail,
-backup/fresh restore and authorization/receipt regressions. Independently review
-the immutable candidate, then execute the affected local closure under #1974
-(full fallback where selected), required PR CI, normal squash merge, and exact
-main CI. Pin supported Go and linter before expensive execution. No module,
-wire/storage format, persisted compatibility, trust policy, release/deployment,
-performance protocol or previous release-evidence changes are in scope.
-
-Independent design review approved the cohesive boundary and typed `PublicAPI`
-facade before implementation. Factory semantics remain unchanged: certification
-selects the exact installed primary; constructors do not claim to be singletons.
-Private fault/concurrency regressions move with the executor and use plain public
-operations. Separate service tests exercise actual h2c boxing, namespace/error,
-receipt and streaming forwarding; plain-operation tests are not wire evidence.
+Keep ownership, fault and concurrency tests next to their runtime component.
+Exercise the actual h2c adapter when transport behavior changes. Choose the
+checks that cover the changed contract under the repository's PR validation
+workflow. Update named test selections when moving their packages.

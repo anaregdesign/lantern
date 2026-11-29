@@ -1,9 +1,35 @@
 package graphcache
 
 import (
+	"context"
 	"sort"
 	"time"
 )
+
+// VisitVertices reads the requested keys in order under one graph cut and TTL
+// sample. The visitor may copy values and must not reenter the cache.
+func (c *GraphCache[S, T]) VisitVertices(ctx context.Context, keys []S, visit func(S, T, bool)) error {
+	if len(keys) == 1 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// A single key needs only the ordinary point read.
+		value, found := c.GetVertex(keys[0])
+		visit(keys[0], value, found)
+		return c.StorageError()
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	now := time.Now()
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		value, found := c.vertices.GetAt(key, now)
+		visit(key, value, found)
+	}
+	return c.StorageError()
+}
 
 // EdgeDetail is one request-index-aligned GetEdgeDetails result. Found is
 // false for an absent, expired, zero-sum, or dangling edge.

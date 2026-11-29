@@ -21,21 +21,60 @@ import (
 // This envelope is local accepted-effect evidence. Its typed wire arm supports
 // WAL/CDC, but peer ApplyMutation always rejects it until HA arbitration exists.
 type edgeCreateEnvelope struct {
-	Mutation *pb.Mutation
+	admittedGraphHeader
+	Original []*pb.Edge
 	Receipts []mutationreceipt.Receipt
+	// Receipt-bearing decisions live in Receipts[i].Result.
+	receiptFreeOutcomes []pb.CreateEdgeOutcome
 }
 
+func (e *edgeCreateEnvelope) outcome(i int) pb.CreateEdgeOutcome {
+	if len(e.Receipts) != 0 {
+		return pb.CreateEdgeOutcome(e.Receipts[i].Result[0])
+	}
+	return e.receiptFreeOutcomes[i]
+}
+
+func (e *edgeCreateEnvelope) wire() (*pb.Mutation, error) {
+	if e == nil || len(e.Original) == 0 || len(e.Original) != len(e.Receipts)+len(e.receiptFreeOutcomes) {
+		return nil, receiptWALUnionError("Create alignment drift")
+	}
+	call := &pb.EdgeCreateEffect{Items: make([]*pb.EdgeCreateEffectItem, len(e.Original))}
+	if len(e.Receipts) != 0 {
+		if len(e.Receipts) != len(e.Original) {
+			return nil, receiptWALUnionError("Create receipt alignment drift")
+		}
+		call.DeploymentEpoch = e.Epoch[:]
+		call.PolicyFingerprint = e.PolicyFingerprint[:]
+	}
+	for i, edge := range e.Original {
+		item := &pb.EdgeCreateEffectItem{Original: edge}
+		if len(e.Receipts) != 0 {
+			r := e.Receipts[i]
+			row, err := receiptStatusProto(r.ID, mutationreceipt.Observation{Status: mutationreceipt.Confirmed, Receipt: r})
+			if err != nil {
+				return nil, err
+			}
+			item.Receipt = row.Receipt
+		}
+		item.Outcome = e.outcome(i)
+		call.Items[i] = item
+	}
+	return e.mutation(&pb.MutationOp{Op: &pb.MutationOp_EdgeCreateEffect{EdgeCreateEffect: call}}), nil
+}
 func (e *edgeCreateEnvelope) GraphMutation() *pb.Mutation {
-	if e == nil {
+	m, err := e.ReplicationMutation()
+	if err != nil {
 		return nil
 	}
-	return e.Mutation
+	return m
 }
 func (e *edgeCreateEnvelope) ReplicationMutation() (*pb.Mutation, error) {
-	if _, err := decodeEdgeCreateMutation(e.GraphMutation()); err != nil {
+	m, err := e.wire()
+	if err != nil {
 		return nil, err
 	}
-	return proto.Clone(e.Mutation).(*pb.Mutation), nil
+	return proto.Clone(m).(*pb.Mutation), nil
 }
 func validCreateEdgeOutcome(outcome pb.CreateEdgeOutcome) bool {
 	return outcome >= pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE && outcome <= pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_EXPIRED
@@ -90,7 +129,10 @@ func newEdgeCreateEnvelope(format string, origin hlc.NodeID, seq uint64, ts hlc.
 			call.Items[i].Receipt = status.Receipt
 		}
 	}
-	m := &pb.Mutation{NamespaceFormat: format, Origin: append([]byte(nil), origin[:]...), Seq: seq, Hlc: hlcToProto(ts), Op: &pb.MutationOp{Op: &pb.MutationOp_EdgeCreateEffect{EdgeCreateEffect: call}}}
+	m := &pb.Mutation{
+		NamespaceFormat: format, Origin: append([]byte(nil), origin[:]...), Seq: seq, Hlc: hlcToProto(ts),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_EdgeCreateEffect{EdgeCreateEffect: call}},
+	}
 	return decodeEdgeCreateMutation(m)
 }
 func decodeEdgeCreateMutation(m *pb.Mutation) (*edgeCreateEnvelope, error) {
@@ -112,7 +154,20 @@ func decodeEdgeCreateMutation(m *pb.Mutation) (*edgeCreateEnvelope, error) {
 		}
 		copy(epoch[:], call.GetDeploymentEpoch())
 	}
-	e := &edgeCreateEnvelope{Mutation: proto.Clone(m).(*pb.Mutation)}
+	e := &edgeCreateEnvelope{
+		admittedGraphHeader: admittedGraphHeader{
+			NamespaceFormat: m.GetNamespaceFormat(), OriginSeq: m.GetSeq(), Epoch: epoch,
+			HLC: hlcFromProto(m.GetHlc()), wireSize: proto.Size(m),
+		},
+		Original: make([]*pb.Edge, len(call.GetItems())),
+	}
+	copy(e.Origin[:], m.GetOrigin())
+	copy(e.PolicyFingerprint[:], call.GetPolicyFingerprint())
+	if bearing {
+		e.Receipts = make([]mutationreceipt.Receipt, 0, len(call.GetItems()))
+	} else {
+		e.receiptFreeOutcomes = make([]pb.CreateEdgeOutcome, len(call.GetItems()))
+	}
 	seenEdges := map[graphcache.EdgeKey[string]]bool{}
 	seenIDs := map[mutationreceipt.ID]bool{}
 	var group mutationreceipt.GroupID
@@ -126,6 +181,7 @@ func decodeEdgeCreateMutation(m *pb.Mutation) (*edgeCreateEnvelope, error) {
 			return nil, receiptWALUnionError("invalid Create item %d: %v", i, err)
 		}
 		edge := item.GetOriginal()
+		e.Original[i] = proto.Clone(edge).(*pb.Edge)
 		if item.GetOutcome() == pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE {
 			key := graphcache.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()}
 			if seenEdges[key] {
@@ -135,6 +191,7 @@ func decodeEdgeCreateMutation(m *pb.Mutation) (*edgeCreateEnvelope, error) {
 		}
 		wire := item.GetReceipt()
 		if !bearing {
+			e.receiptFreeOutcomes[i] = item.GetOutcome()
 			if wire != nil {
 				return nil, receiptWALUnionError("graph Create carries partial receipt evidence")
 			}
@@ -171,15 +228,22 @@ func decodeEdgeCreateMutation(m *pb.Mutation) (*edgeCreateEnvelope, error) {
 		if err != nil {
 			return nil, err
 		}
-		e.Receipts = append(e.Receipts, mutationreceipt.Receipt{Intent: mutationreceipt.Intent{ID: id, Group: group, Index: uint32(i), Count: uint32(len(call.GetItems())), Kind: mutationreceipt.CreateEdge, Digest: digest, Resource: resource}, Result: []byte{byte(item.GetOutcome())}, DeadlineMillis: deadline})
+		e.Receipts = append(e.Receipts, mutationreceipt.Receipt{
+			Intent: mutationreceipt.Intent{
+				ID: id, Group: group, Index: uint32(i), Count: uint32(len(call.GetItems())),
+				Kind: mutationreceipt.CreateEdge, Digest: digest, Resource: resource,
+			},
+			Result: []byte{byte(item.GetOutcome())}, DeadlineMillis: deadline,
+		})
 	}
 	return e, nil
 }
 func encodeEdgeCreateWAL(e *edgeCreateEnvelope) ([]byte, error) {
-	if _, err := decodeEdgeCreateMutation(e.GraphMutation()); err != nil {
+	m, err := e.wire()
+	if err != nil {
 		return nil, err
 	}
-	return encodeReceiptWALGraph(e.Mutation)
+	return encodeReceiptWALGraph(m)
 }
 func decodeEdgeCreateWAL(body []byte) (*edgeCreateEnvelope, error) {
 	m, err := decodeReceiptWALGraphWithReceiptAdd(body, true)
@@ -189,22 +253,20 @@ func decodeEdgeCreateWAL(body []byte) (*edgeCreateEnvelope, error) {
 	return decodeEdgeCreateMutation(m)
 }
 func replayEdgeCreateEffect(graph *graphcache.GraphCache[string, *pb.Vertex], e *edgeCreateEnvelope) error {
-	verified, err := decodeEdgeCreateMutation(e.GraphMutation())
-	if err != nil {
-		return err
-	}
 	items := []graphcache.EdgeItem[string]{}
-	for _, item := range verified.Mutation.GetOp().GetEdgeCreateEffect().GetItems() {
-		if item.GetOutcome() != pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE {
+	for i, edge := range e.Original {
+		if e.outcome(i) != pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE {
 			continue
 		}
-		edge := item.GetOriginal()
-		items = append(items, graphcache.EdgeItem[string]{Tail: edge.GetTail(), Head: edge.GetHead(), Weight: edge.GetWeight(), Expiration: prototime.Expiration(edge.GetExpiration())})
+		items = append(items, graphcache.EdgeItem[string]{
+			Tail: edge.GetTail(), Head: edge.GetHead(), Weight: edge.GetWeight(),
+			Expiration: prototime.Expiration(edge.GetExpiration()),
+		})
 	}
 	if len(items) == 0 {
 		return nil
 	}
-	tx, err := graph.BeginEdgeCreateReplay(items, hlcFromProto(e.Mutation.GetHlc()))
+	tx, err := graph.BeginEdgeCreateReplay(items, e.HLC)
 	if err != nil {
 		return fmt.Errorf("create accepted effect replay: %w", err)
 	}

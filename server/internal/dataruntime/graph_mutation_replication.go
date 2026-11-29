@@ -1,8 +1,8 @@
 package dataruntime
 
 import (
-	"bytes"
 	"context"
+	"slices"
 	"time"
 
 	"connectrpc.com/connect"
@@ -16,75 +16,56 @@ func (s *Executor) validateReplicatedGraphMutation(e *graphMutationEnvelope) err
 	if s.receipts == nil {
 		return connect.NewError(connect.CodeUnimplemented, errGraphMutation)
 	}
-	if _, err := decodeGraphMutation(e.Mutation); err != nil {
-		return invalidReceiptRequest(err)
-	}
-	metadata, _ := receiptWALEnvelopeInfo(e)
-	// The existing validator checks the common Store epoch, policy, clock skew,
-	// and complete committed receipt group; it does not plan Vertex effects.
-	return s.receipts.validateReplicatedVertexPut(&vertexPutReceiptEnvelope{Epoch: metadata.epoch, PolicyFingerprint: metadata.policy, HLC: hlcFromProto(e.Mutation.GetHlc()), Receipts: e.Receipts})
+
+	_, err := s.receipts.validatePeerReceipts(e.Epoch, e.PolicyFingerprint, e.HLC, e.Receipts)
+	return err
 }
 
 func sameGraphMutationIntent(a, b *graphMutationEnvelope) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	left, right := proto.Clone(a.Mutation).(*pb.Mutation), proto.Clone(b.Mutation).(*pb.Mutation)
-	left.GetOp().GetGraphMutation().Projection = nil
-	right.GetOp().GetGraphMutation().Projection = nil
-	return proto.Equal(left, right)
+	if a.Origin != b.Origin || a.OriginSeq != b.OriginSeq || a.NamespaceFormat != b.NamespaceFormat || !a.HLC.Equal(b.HLC) || a.Epoch != b.Epoch || a.PolicyFingerprint != b.PolicyFingerprint || len(a.Original) != len(b.Original) {
+		return false
+	}
+	for i, item := range a.Original {
+		if !proto.Equal(item, b.Original[i]) || a.OriginEdgeAccepted[i] != b.OriginEdgeAccepted[i] || !sameReceiptWALDecision(a.Receipts[i], b.Receipts[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Executor) commitReplicatedGraphMutation(ctx context.Context, origin hlc.NodeID, seq uint64, ts hlc.Timestamp, pending *pendingMutation) error {
 	e, ok := pending.receipt.(*graphMutationEnvelope)
-	if !ok || e == nil || !bytes.Equal(e.Mutation.GetOrigin(), origin[:]) || e.Mutation.GetSeq() != seq || !hlcFromProto(e.Mutation.GetHlc()).Equal(ts) {
+	if !ok || e == nil || e.Origin != origin || e.OriginSeq != seq || !e.HLC.Equal(ts) {
 		return connect.NewError(connect.CodeInternal, errGraphMutation)
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	pub := stagedPublication{service: s}
 	defer pub.leave()
-	if err := pub.enterOrigin(ctx); err != nil {
+	if err := pub.admitPeer(ctx, s.ledger.store, e, e.Receipts, ts); err != nil {
 		return err
-	}
-	if err := s.validateReplicationRelayFrame(e); err != nil {
-		return err
-	}
-	storeTx, err := s.ledger.store.Begin(time.Now())
-	if err != nil {
-		return receiptStoreError(err)
-	}
-	defer storeTx.Abort()
-	if err := storeTx.PrepareCommitted(e.Receipts, ts.WallNs/int64(time.Millisecond)); err != nil {
-		return receiptStoreError(err)
-	}
-	floor, err := receiptClockFloor(storeTx)
-	if err != nil {
-		return receiptStoreError(err)
-	}
-	if err := s.clock.RestoreFloor(floor); err != nil {
-		return connect.NewError(connect.CodeInternal, err)
 	}
 	// A healthy retry has no durable local decision. Other origins may have
 	// advanced since a rejected preflight or definite WAL abort, so reconsider
 	// the immutable origin effects rather than the last provisional projection.
 	vertices, vi, edges, ei := graphMutationEffects(e, false)
-	graphTx, err := s.receipts.cache.BeginReplicatedGraphMutation(ctx, vertices, edges, ts, uint64(4*proto.Size(e.Mutation)))
+	graphTx, err := s.receipts.cache.BeginReplicatedGraphMutation(ctx, vertices, edges, ts, uint64(4*e.wireSize))
 	if err != nil {
 		return graphMutationError(err)
 	}
-	defer graphTx.Abort()
-	projection, err := graphMutationProjection(graphTx.Result(), vi, ei)
+	pub.graph = graphTx
+	projection, err := graphMutationProjection(graphTx.Result(), vertices, vi, ei)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, err)
 	}
-	m := proto.Clone(e.Mutation).(*pb.Mutation)
-	m.GetOp().GetGraphMutation().Projection = projection
-	local, err := decodeGraphMutation(m)
+	local, err := e.withProjection(projection)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, err)
 	}
-	if prior, ok := pending.localReceipt.(*graphMutationEnvelope); ok && proto.Equal(prior.Mutation, local.Mutation) {
+	if prior, ok := pending.localReceipt.(*graphMutationEnvelope); ok && sameGraphMutationProjection(prior.Projection, local.Projection) && sameGraphMutationIntent(prior, local) {
 		local = prior
 	}
 	if err := s.validateReplicationFrame(local); err != nil {
@@ -96,40 +77,32 @@ func (s *Executor) commitReplicatedGraphMutation(ctx context.Context, origin hlc
 		}
 		return nil
 	}
-	if err := pub.publishReceipt(ctx, seq, ts, local, storeTx, graphTx, beforeWAL, pending); err != nil {
-		return err
-	}
-	if err := s.clock.RestoreFloor(ts); err != nil {
-		s.markReceiptCommitFaultLocked()
-		return connect.NewError(connect.CodeInternal, err)
-	}
-	return nil
+	return pub.publishReceipt(ctx, seq, ts, local, beforeWAL, pending)
 }
 
 func maximalGraphMutationEnvelope(e *graphMutationEnvelope) (*graphMutationEnvelope, error) {
-	if _, err := decodeGraphMutation(e.Mutation); err != nil {
-		return nil, err
-	}
-	m := proto.Clone(e.Mutation).(*pb.Mutation)
 	vertices, vi, edges, ei := graphMutationEffects(e, false)
-	result := graphcache.GraphMutationResult[string, *pb.Vertex]{}
-	for i, v := range vertices {
+	result := graphcache.GraphMutationResult{}
+	for _, v := range vertices {
 		outcome := graphcache.PutOutcomeAppliedAndLive
 		if v.CausalBarrier {
 			outcome = graphcache.PutOutcomeExpired
 		}
-		result.Vertices.Accepted = append(result.Vertices.Accepted, graphcache.IndexedVertexPut[string, *pb.Vertex]{Index: i, Item: v, Outcome: outcome})
+		result.Vertices.Outcomes = append(result.Vertices.Outcomes, outcome)
 	}
 	result.Edges = make([]graphcache.EdgeAddOutcome, len(edges))
 	for i := range result.Edges {
 		result.Edges[i].Accepted = true
 	}
-	var err error
-	m.GetOp().GetGraphMutation().Projection, err = graphMutationProjection(result, vi, ei)
+	projection, err := graphMutationProjection(result, vertices, vi, ei)
 	if err != nil {
 		return nil, err
 	}
-	return decodeGraphMutation(m)
+	return e.withProjection(projection)
+}
+
+func sameGraphMutationProjection(a, b []*pb.GraphMutationProjection) bool {
+	return slices.EqualFunc(a, b, func(x, y *pb.GraphMutationProjection) bool { return proto.Equal(x, y) })
 }
 
 // Committed WAL replay may expire a previously live Vertex, but may neither
@@ -156,16 +129,16 @@ func graphMutationReplayProjectionMatches(recorded, replayed []*pb.GraphMutation
 
 func replayGraphMutation(graph *graphcache.GraphCache[string, *pb.Vertex], e *graphMutationEnvelope) error {
 	vertices, vi, edges, ei := graphMutationEffects(e, true)
-	tx, err := graph.BeginReplicatedGraphMutation(context.Background(), vertices, edges, hlcFromProto(e.Mutation.GetHlc()), uint64(4*proto.Size(e.Mutation)))
+	tx, err := graph.BeginReplicatedGraphMutation(context.Background(), vertices, edges, e.HLC, uint64(4*e.wireSize))
 	if err != nil {
 		return err
 	}
 	defer tx.Abort()
-	replayed, err := graphMutationProjection(tx.Result(), vi, ei)
+	replayed, err := graphMutationProjection(tx.Result(), vertices, vi, ei)
 	if err != nil {
 		return err
 	}
-	if !graphMutationReplayProjectionMatches(e.Mutation.GetOp().GetGraphMutation().GetProjection(), replayed) {
+	if !graphMutationReplayProjectionMatches(e.Projection, replayed) {
 		return receiptWALUnionError("mixed graph projection drift")
 	}
 	tx.Commit()

@@ -33,8 +33,8 @@ func newTestService(t *testing.T) *Executor {
 
 type shortDeleteBackend struct{ Backend }
 
-func (shortDeleteBackend) DeleteVerticesOutcomes([]string) []bool { return nil }
-func (shortDeleteBackend) DeleteEdgesOutcomes([]graphcache.EdgeKey[string]) []bool {
+func (shortDeleteBackend) DeleteVerticesOutcomes([]string) graphcache.DeleteOutcomes { return nil }
+func (shortDeleteBackend) DeleteEdgesOutcomes([]graphcache.EdgeKey[string]) graphcache.DeleteOutcomes {
 	return nil
 }
 
@@ -3184,7 +3184,7 @@ func TestLanternService_RestoreEdgesBypassesLocalCausalBudget(t *testing.T) {
 	// state and must not append a fresh mutation to the HA log.
 	if _, err := cache.PutEdgesWithExpirationHLCOutcomesChecked([]graphcache.EdgeItem[string]{
 		{Tail: "floor-tail", Head: "floor-head", Weight: 1, Expiration: time.Now().Add(time.Hour)},
-	}, hlc.Timestamp{WallNs: 1}); err != nil {
+	}, hlc.Timestamp{WallNs: 1}, nil); err != nil {
 		t.Fatal(err)
 	}
 	clock := hlc.New(hlc.NodeID{0xBC}, hlc.Options{})

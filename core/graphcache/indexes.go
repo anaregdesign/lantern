@@ -2,24 +2,44 @@ package graphcache
 
 import "time"
 
-// onVerticesEvicted keeps all vertex-owned side structures in sync with a batch
-// of vertex cache evictions. It is installed as cache.Cache.SetOnEvictMany and
-// may be invoked by Delete, DeleteMany, Clear, or Flush (a single-key Delete
-// arrives here as a one-element slice). Each underlying structure (dict, prefix
-// radix, search index) is updated under a single one of its own locks for the
-// whole batch, so a namespace-wide or TTL-flush delete pays one acquisition per
-// structure instead of one per key (#738). Every production vertex mutation
-// and GC path currently holds GraphCache.mu when this synchronous hook fires;
-// the hook itself must not acquire that lock. This matters if the search index
-// pointer is ever replaced while another goroutine is preparing documents.
-func (c *GraphCache[S, T]) onVerticesEvicted(keys []S) {
-	if len(keys) == 0 {
+// Ordinary writes and GC publish physical membership and Search removals
+// together under mu and searchCommitMu. Prepared mutations publish Search
+// from their final postimages and manage membership in their own undo journal.
+func (c *GraphCache[S, T]) removeVertexProjectionsLocked(removed []S) {
+	if len(removed) == 0 {
 		return
 	}
-	c.removeVertexMembershipLocked(keys)
+	c.removeVertexMembershipLocked(removed)
 	if c.searchIndex != nil {
-		c.searchIndex.DeleteMany(keys)
+		c.searchIndex.DeleteMany(removed)
 	}
+}
+
+func (c *GraphCache[S, T]) deleteVertexLocked(key S) bool {
+	if !c.vertices.Detach(key) {
+		return false
+	}
+	c.removeVertexProjectionsLocked([]S{key})
+	return true
+}
+
+func (c *GraphCache[S, T]) deleteVerticesLocked(keys []S, withOutcomes bool) (int, DeleteOutcomes) {
+	removed := c.vertices.DeleteMany(keys)
+	var outcomes DeleteOutcomes
+	if withOutcomes {
+		outcomes = make(DeleteOutcomes, len(keys))
+		// DeleteMany returns the first successful occurrence in input order.
+		next := 0
+		for i, key := range keys {
+			existed := next < len(removed) && key == removed[next]
+			outcomes[i] = DeleteOutcome{Accepted: true, Existed: existed}
+			if existed {
+				next++
+			}
+		}
+	}
+	c.removeVertexProjectionsLocked(removed)
+	return len(removed), outcomes
 }
 
 // onEndpointVertexCreatedLocked updates the vertex-side indexes for an

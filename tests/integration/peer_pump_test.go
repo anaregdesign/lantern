@@ -864,8 +864,8 @@ type collidingReadBackend struct {
 	done       <-chan struct{}
 }
 
-func (b *collidingReadBackend) GetVertex(key string) (*pb.Vertex, bool) {
-	if key == "contended-read" && b.reads.Add(1) <= 3 {
+func (b *collidingReadBackend) VisitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
+	if len(keys) == 1 && keys[0] == "contended-read" && b.reads.Add(1) <= 3 {
 		resume := make(chan struct{})
 		select {
 		case b.collisions <- resume:
@@ -876,7 +876,7 @@ func (b *collidingReadBackend) GetVertex(key string) (*pb.Vertex, bool) {
 		case <-b.done:
 		}
 	}
-	return b.Backend.GetVertex(key)
+	return b.Backend.VisitVertices(ctx, keys, visit)
 }
 
 func TestHAReadContentionFallsBackToCommittedWireCapture(t *testing.T) {

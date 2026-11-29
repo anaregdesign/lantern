@@ -17,6 +17,9 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 	if c.publicationGate != nil {
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
+	} else {
+		c.edges.pinWeights()
+		defer c.edges.unpinWeights()
 	}
 	var source *graphstore.ReadView
 	if c.storage != nil {
@@ -42,7 +45,7 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 		key := graphstore.EdgeKey[S]{Tail: tail, Head: head}
 		edge := graphstore.Edge{}
 		w.mu.Lock()
-		if source != nil && w.cold && w.values == nil {
+		if source != nil && w.cold {
 			edge.HLC, edge.LastOrdinal = w.lastHLC, w.lastOrdinal
 			w.mu.Unlock()
 			err := c.storage.streamColdEdge(&chunk, rows, source, key, edge, now)
@@ -52,11 +55,6 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 			chunk.check(err)
 			return chunk.err == nil
 		}
-		if !w.loadLocked(now) {
-			w.mu.Unlock()
-			chunk.check(c.StorageError())
-			return false
-		}
 		edge.HLC, edge.LastOrdinal = w.lastHLC, w.lastOrdinal
 		for _, v := range w.values {
 			if chunk.err != nil {
@@ -65,7 +63,6 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 			row := v.sourceEntry()
 			chunk.check(rows.ReplaceSource(&chunk, g, key, row.ID, nil, &row.Source))
 		}
-		w.releaseReadLocked()
 		w.mu.Unlock()
 		chunk.check(rows.PutEdge(&chunk, g, key, edge))
 		return chunk.err == nil
