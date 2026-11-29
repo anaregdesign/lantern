@@ -2915,6 +2915,158 @@ func TestAuth_OFFPublicChangeLifecycleRealConnect(t *testing.T) {
 	}
 }
 
+type changeSendFailureInterceptor struct {
+	connect.UnaryInterceptorFunc
+}
+
+func (changeSendFailureInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		switch conn.RequestHeader().Get("X-Test-Fail-Change-Frame") {
+		case "first":
+			conn = &changeSendFailureConn{StreamingHandlerConn: conn, failFrame: 1}
+		case "final":
+			conn = &changeSendFailureConn{StreamingHandlerConn: conn, failFrame: 2}
+		}
+		return next(ctx, conn)
+	}
+}
+
+type changeSendFailureConn struct {
+	connect.StreamingHandlerConn
+	failFrame int
+	seen      int
+}
+
+func (c *changeSendFailureConn) Send(msg any) error {
+	frame, ok := msg.(*pb.WatchChangesResponse)
+	if ok && len(frame.GetInvalidations()) != 0 {
+		c.seen++
+		if c.seen == c.failFrame {
+			return connect.NewError(connect.CodeUnavailable, errors.New("test change sender unavailable"))
+		}
+	}
+	return c.StreamingHandlerConn.Send(msg)
+}
+
+func TestAuth_ChangeMultiFrameSendFailureResumesFromReceivedCursor(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cache := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{})
+	data, err := service.OpenGraphDatabase(ctx, filepath.Join(t.TempDir(), "data"), hlc.NodeID{9}, cache, mutationlog.Options{Capacity: 16}, "namespaced-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = data.Close() })
+	runtime, cleanup, err := provider.NewSecurityRuntime(ctx, provider.SecurityConfig{Mode: "off"}, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	interceptor := changeSendFailureInterceptor{UnaryInterceptorFunc: func(next connect.UnaryFunc) connect.UnaryFunc { return next }}
+	options := service.ChangeServiceOptions{
+		CursorKeys: []service.ChangeCursorKey{{Version: 1, Key: [32]byte{7}}}, CurrentKeyVersion: 1,
+	}
+	path, handler, err := runtime.PublicChangeHTTPHandler(data.Executor(), options, connect.WithInterceptors(interceptor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle(path, handler)
+	server := httptest.NewUnstartedServer(mux)
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	server.Config.Protocols = protocols
+	server.Start()
+	t.Cleanup(server.Close)
+	client := graphv1connect.NewLanternChangeServiceClient(h2cClient(), server.URL)
+
+	projection := pb.ChangeProjection_CHANGE_PROJECTION_IDENTITY
+	bootstrap, err := client.WatchChanges(ctx, connect.NewRequest(&pb.WatchChangesRequest{Projection: projection, Bootstrap: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bootstrap.Close() }()
+	if !bootstrap.Receive() || !bootstrap.Msg().GetBootstrap() || len(bootstrap.Msg().GetCursor()) == 0 {
+		t.Fatal("missing bootstrap checkpoint", bootstrap.Err())
+	}
+	checkpoint := bytes.Clone(bootstrap.Msg().GetCursor())
+	_ = bootstrap.Close()
+
+	const firstFrameItems = 1024
+	vertices := make([]*pb.Vertex, firstFrameItems+1)
+	for i := range vertices {
+		vertices[i] = &pb.Vertex{Key: fmt.Sprintf("data:orders:%04d", i)}
+	}
+	if _, err := data.Executor().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: vertices}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		position      string
+		wantDelivered int
+	}{
+		{position: "first", wantDelivered: 0},
+		{position: "final", wantDelivered: firstFrameItems},
+	} {
+		t.Run(test.position, func(t *testing.T) {
+			req := connect.NewRequest(&pb.WatchChangesRequest{Projection: projection, Cursor: checkpoint})
+			req.Header().Set("X-Test-Fail-Change-Frame", test.position)
+			stream, err := client.WatchChanges(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = stream.Close() }()
+			delivered := 0
+			for stream.Receive() {
+				frame := stream.Msg()
+				if len(frame.GetInvalidations()) == 0 {
+					continue
+				}
+				if len(frame.GetCursor()) != 0 {
+					t.Fatal("partial mutation advanced the cursor")
+				}
+				delivered += len(frame.GetInvalidations())
+			}
+			if err := stream.Err(); connect.CodeOf(err) != connect.CodeUnavailable || delivered != test.wantDelivered {
+				t.Fatalf("delivered %d of %d invalidations: %v", delivered, test.wantDelivered, err)
+			}
+
+			resumed, err := client.WatchChanges(ctx, connect.NewRequest(&pb.WatchChangesRequest{Projection: projection, Cursor: checkpoint}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resumed.Close() }()
+			seen := 0
+			for resumed.Receive() {
+				frame := resumed.Msg()
+				if len(frame.GetInvalidations()) == 0 {
+					continue
+				}
+				for _, item := range frame.GetInvalidations() {
+					if key := item.GetVertexKey(); key != fmt.Sprintf("orders:%04d", seen) {
+						t.Fatalf("resumed key %d = %q", seen, key)
+					}
+					seen++
+				}
+				switch seen {
+				case firstFrameItems:
+					if len(frame.GetCursor()) != 0 {
+						t.Fatal("resumed intermediate frame carried progress")
+					}
+				case len(vertices):
+					if len(frame.GetCursor()) == 0 || bytes.Equal(frame.GetCursor(), checkpoint) {
+						t.Fatal("resumed final frame did not advance the cursor")
+					}
+					return
+				default:
+					t.Fatalf("unexpected frame boundary after %d invalidations", seen)
+				}
+			}
+			t.Fatalf("resume ended after %d invalidations: %v", seen, resumed.Err())
+		})
+	}
+}
+
 func scopedSDKTLSServer(t *testing.T, f *oidcControlWireFixture) (*httptest.Server, string) {
 	t.Helper()
 	if f.publicCA == "" || !strings.HasPrefix(f.server.URL, "https://") {
