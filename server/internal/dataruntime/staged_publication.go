@@ -252,9 +252,9 @@ func (p *stagedPublication) commit(
 	}
 	var err error
 	if p.service.runtime != nil && p.service.runtime.tarp != nil {
-		write := func(w mutationlog.WAL, entry mutationlog.Entry) error {
+		write := func(w mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
 			if w != p.service.runtime.tarp || len(staged) != 1 || staged[0] == nil {
-				return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp publication requires the exact staged graph and owner")}
+				return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("staged graph publication requires the exact Tarp owner and rows")}
 			}
 			return p.service.runtime.tarp.write(entry, staged[0])
 		}

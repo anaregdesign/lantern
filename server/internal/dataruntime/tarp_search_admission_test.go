@@ -72,7 +72,7 @@ func TestTarpSearchAdmissionUsesStagedGraphTimeAndDoesNotPublishRejectedRows(t *
 			Seq: seq, Origin: node[:], Hlc: hlcToProto(clock),
 			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex}}}},
 		}}
-		if err := r.write(entry, tx); err != nil {
+		if _, err := r.write(entry, tx); err != nil {
 			return err
 		}
 		tx.Commit()

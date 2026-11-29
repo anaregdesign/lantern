@@ -26,15 +26,12 @@ func retainedOrigin(entry mutationlog.Entry) (hlc.NodeID, uint64, bool) {
 	return hlc.NodeID(m.GetOrigin()), m.GetSeq(), true
 }
 
-func (r *tarpRelay) Reference(entry mutationlog.Entry) mutationlog.MutationOp {
-	if ref, ok := entry.Op.(relayOrigin); ok {
-		return ref
-	}
-	id, seq, ok := retainedOrigin(entry)
-	if !ok || r.lastReference.Origin != id || r.lastReference.Seq != seq {
+func (r *tarpRelay) CheckReference(entry mutationlog.Entry, ringOp mutationlog.MutationOp) {
+	ref, ok := ringOp.(relayOrigin)
+	id, seq, valid := retainedOrigin(entry)
+	if !ok || !valid || ref.Origin != id || ref.Seq != seq {
 		panic("dataruntime: committed Tarp relay lost its validated origin")
 	}
-	return r.lastReference
 }
 
 type tarpReplayView struct {

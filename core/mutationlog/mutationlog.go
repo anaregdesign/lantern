@@ -100,7 +100,7 @@ type Options struct {
 	// WAL receives every appended entry before it fans out to subscribers.
 	// Nil defaults to [NopWAL].
 	WAL WAL
-	// Retained optionally resolves retained replay off-heap from the WAL commit.
+	// Retained can write through WAL and resolve its compact ring references for replay.
 	Retained RetainedStore
 	// OnDrop, when non-nil, is invoked synchronously from the dispatcher
 	// goroutine each time a live fan-out drops an entry to a subscriber.
@@ -343,13 +343,14 @@ func (l *Log) Append(op MutationOp, ts hlc.Timestamp, stampers ...SeqStamper) (E
 		}
 	}
 	entry := Entry{Seq: seq, HLC: ts, Op: op}
-	if err := l.wal.Write(entry); err != nil {
+	reference, err := l.writeForRing(l.wal, entry)
+	if err != nil {
 		if !definitelyAborted(err) {
 			l.legacyWALUncertain = true
 		}
 		return Entry{}, err
 	}
-	l.storeLocked(entry)
+	l.storeCommittedLocked(entry, reference)
 	l.lastSeq = seq
 	l.hasEntries = true
 	// Hand-off to dispatcher. The send is under l.mu so concurrent
@@ -378,9 +379,6 @@ type SeqStamper func(seq uint64)
 //
 // The caller must hold l.mu.
 func (l *Log) storeLocked(entry Entry) {
-	if l.retained != nil {
-		entry.Op = l.retained.Reference(entry)
-	}
 	if l.size < l.capacity {
 		if l.size == 0 {
 			l.firstSeq = entry.Seq

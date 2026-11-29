@@ -112,9 +112,9 @@ func (s *Executor) commitLocalVertexWALLocked(
 		}
 	}()
 	relay := s.runtime.tarp
-	_, err := s.log.CommitPrepared(effect, ts, func(wal mutationlog.WAL, entry mutationlog.Entry) error {
+	_, err := s.log.CommitPrepared(effect, ts, func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
 		if wal != relay || !writer.matches(entry.Op) {
-			return &mutationlog.DefiniteWALAbort{Cause: errors.New("staged Vertex publication requires the original Tarp owner and operation")}
+			return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("staged Vertex publication requires the original Tarp owner and operation")}
 		}
 		return relay.write(entry, writer)
 	}, release)

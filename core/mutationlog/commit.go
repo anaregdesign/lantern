@@ -163,8 +163,9 @@ func (l *Log) CommitWithPostRingPublication(op MutationOp, ts hlc.Timestamp, rel
 // the assigned entry. The supplied write must commit through the configured
 // WAL and obey its durability and DefiniteWALAbort contract. For example, a
 // graph store can include rows from an open graph transaction in the commit.
+// With a RetainedStore, it must return the immutable reference for that commit.
 // The release callback has the same contract as CommitWithPostRingPublication.
-func (l *Log) CommitPrepared(op MutationOp, ts hlc.Timestamp, write func(WAL, Entry) error, release func(Entry)) (Entry, error) {
+func (l *Log) CommitPrepared(op MutationOp, ts hlc.Timestamp, write func(WAL, Entry) (MutationOp, error), release func(Entry)) (Entry, error) {
 	if write == nil {
 		return Entry{}, &DefiniteWALAbort{Cause: errors.New("mutationlog: missing prepared write")}
 	}
@@ -183,7 +184,7 @@ func (l *Log) CommitPrepared(op MutationOp, ts hlc.Timestamp, write func(WAL, En
 // and recover the committed marker before serving after an interrupted
 // publication.
 func (l *Log) CommitBoundaryWithPostRingPublication(op MutationOp, ts hlc.Timestamp, release func(Entry)) (Entry, error) {
-	return l.commitWithPublication(op, ts, nil, nil, release, true)
+	return l.CommitPreparedBoundary(op, ts, WAL.Write, release)
 }
 
 // CommitPreparedBoundary publishes a validated application snapshot through
@@ -194,10 +195,12 @@ func (l *Log) CommitPreparedBoundary(op MutationOp, ts hlc.Timestamp, write func
 	if write == nil {
 		return Entry{}, &DefiniteWALAbort{Cause: errors.New("mutationlog: missing prepared boundary")}
 	}
-	return l.commitWithPublication(op, ts, write, nil, release, true)
+	return l.commitWithPublication(op, ts, func(wal WAL, entry Entry) (MutationOp, error) {
+		return nil, write(wal, entry)
+	}, nil, release, true)
 }
 
-func (l *Log) commitWithPublication(op MutationOp, ts hlc.Timestamp, write func(WAL, Entry) error, publishBeforeRing, releaseAfterRing func(Entry), boundary bool, stampers ...SeqStamper) (Entry, error) {
+func (l *Log) commitWithPublication(op MutationOp, ts hlc.Timestamp, write func(WAL, Entry) (MutationOp, error), publishBeforeRing, releaseAfterRing func(Entry), boundary bool, stampers ...SeqStamper) (Entry, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := l.commitReadyLocked(); err != nil {
@@ -227,9 +230,10 @@ func (l *Log) commitWithPublication(op MutationOp, ts hlc.Timestamp, write func(
 		}
 	}()
 	if write == nil {
-		write = WAL.Write
+		write = l.writeForRing
 	}
-	if err := write(l.wal, entry); err != nil {
+	reference, err := write(l.wal, entry)
+	if err != nil {
 		walReturned = true
 		classified := l.classifyWALFailureLocked(err)
 		resolved = true
@@ -245,7 +249,7 @@ func (l *Log) commitWithPublication(op MutationOp, ts hlc.Timestamp, write func(
 	if boundary {
 		l.installBoundaryLocked(seq)
 	} else {
-		l.storeLocked(entry)
+		l.storeCommittedLocked(entry, reference)
 		l.lastSeq = seq
 		l.hasEntries = true
 	}
