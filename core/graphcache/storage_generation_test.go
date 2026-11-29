@@ -34,29 +34,38 @@ func TestStorageChunkStagesVertexPairsAndLargeRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer target.Abort()
-	chunk := storageChunk{ctx: ctx, target: target}
+	chunk := target.NewBatch(ctx, 512, 4<<20)
 	payload := strings.Repeat("s", 1<<20)
 	put := func(key, value string) {
 		t.Helper()
-		chunk.check(rows.PutVertex(&chunk, target.ID(), key, graphstore.Vertex[string]{Value: value}))
-		if chunk.err != nil {
-			t.Fatal(chunk.err)
+		chunk.Check(rows.PutVertex(chunk, target.ID(), key, graphstore.Vertex[string]{Value: value}))
+		if chunk.Err() != nil {
+			t.Fatal(chunk.Err())
 		}
 	}
 	for _, key := range []string{"a", "b", "c"} {
 		put(key, payload)
 	}
 	// Each encoded value exceeds 1 MiB and has its own projection row.
-	if got := len(chunk.records); got != 6 {
-		t.Fatalf("buffered rows = %d, want three value/projection pairs", got)
+	checkHidden := func(exists bool) {
+		t.Helper()
+		err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+			_, found, err := rows.VertexAt(staged, "a", time.Time{})
+			if err == nil && found != exists {
+				t.Fatalf("first Vertex reached hidden storage = %v, want %v", found, exists)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
+	checkHidden(false)
 	put("d", payload)
-	if got := len(chunk.records); got != 2 {
-		t.Fatalf("buffered rows after the fourth Vertex = %d, want one pair", got)
-	}
+	checkHidden(true)
 	large := strings.Repeat("l", 5<<20)
 	put("large", large)
-	if err := chunk.flush(); err != nil {
+	if err := chunk.Flush(); err != nil {
 		t.Fatal(err)
 	}
 
