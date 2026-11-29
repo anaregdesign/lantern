@@ -203,9 +203,6 @@ func (p *diskAdvancePlan) removeDocument(id uint64) error {
 		if err != nil || int(suffix.Class) >= numTokenClasses || suffix.Term == "" {
 			return diskInvalid("malformed forward term reference")
 		}
-		if err := p.row(row.Key, nil, true); err != nil {
-			return err
-		}
 		token := Token{Class: TokenClass(suffix.Class), Term: suffix.Term}
 		term := p.term(token)
 		// A queued reference includes the encoded posting and room for the
@@ -256,20 +253,77 @@ func (p *diskAdvancePlan) findFirstDeadline() error {
 	return nil
 }
 
+type diskAdvanceChange struct {
+	key []byte
+	diskAdvanceRow
+	foundInSnapshot bool
+}
+
+// All changed documents get fresh IDs above the old high-water mark. Old
+// forward rows therefore precede every new forward row in encoded order.
+// Recover their deletes from the same pinned snapshot, keeping only their
+// document IDs for the merge with the other planned rows.
+func (p *diskAdvancePlan) orderedChanges() iter.Seq2[diskAdvanceChange, error] {
+	return func(yield func(diskAdvanceChange, error) bool) {
+		q := p.query
+		if err := p.reserve(8 * len(q.overlay.excluded)); err != nil {
+			yield(diskAdvanceChange{}, err)
+			return
+		}
+		keys := make([]string, 0, len(p.rows))
+		for key := range p.rows {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+		split, _ := slices.BinarySearch(keys, string(diskKey(p.footer.Base, diskForwardRow)))
+		planned := func(keys []string) bool {
+			for _, key := range keys {
+				if !yield(diskAdvanceChange{key: []byte(key), diskAdvanceRow: p.rows[key]}, nil) {
+					return false
+				}
+			}
+			return true
+		}
+		if !planned(keys[:split]) {
+			return
+		}
+		removed := make([]uint64, 0, len(q.overlay.excluded))
+		for id := range q.overlay.excluded {
+			removed = append(removed, id)
+		}
+		slices.Sort(removed)
+		for _, id := range removed {
+			for row, err := range diskRange(q.work.ctx, q.snap, diskKey(p.footer.Base, diskForwardRow, id)) {
+				if err == nil {
+					err = q.work.visit(WorkDiskReadBytes, int64(len(row.Key)+len(row.Value)))
+				}
+				if err != nil {
+					yield(diskAdvanceChange{}, err)
+					return
+				}
+				if !yield(diskAdvanceChange{key: row.Key, diskAdvanceRow: diskAdvanceRow{remove: true}, foundInSnapshot: true}, nil) {
+					return
+				}
+			}
+		}
+		planned(keys[split:])
+	}
+}
+
 func (p *diskAdvancePlan) publish(ctx context.Context) (*DiskIndex, error) {
 	idx := p.query.index
-	keys := make([]string, 0, len(p.rows))
-	for key := range p.rows {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
 	var batch tarp.WriteBatch
 	sizer := idx.db.WriteBatchSizer()
 	digest := sha256.New()
 	digest.Write(idx.footer.Digest[:])
-	for _, raw := range keys {
-		key, change := []byte(raw), p.rows[raw]
-		_, err := p.query.read(key)
+	for change, err := range p.orderedChanges() {
+		if err != nil {
+			return nil, err
+		}
+		key := change.key
+		if !change.foundInSnapshot {
+			_, err = p.query.read(key)
+		}
 		switch {
 		case errors.Is(err, tarp.ErrNotFound):
 			if change.remove || p.footer.Records == math.MaxUint64 {

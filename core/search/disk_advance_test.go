@@ -2,6 +2,7 @@ package search
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -197,5 +198,67 @@ func TestAdvanceDiskBaseBoundsSharedPostingBlockMemory(t *testing.T) {
 	hits, _, err := updated.Search(ctx, "changed", 2, nil, MatchOptions{}, false, Budget{})
 	if err != nil || len(hits) != 1 || hits[0].ID != docs[0].Key {
 		t.Fatalf("search for changed document returned %v, %v", hits, err)
+	}
+}
+
+func TestAdvanceDiskBaseStreamsForwardDeletes(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	source := diskTestSource()
+	analyzer := NewAnalyzer(nil, WhitespaceTokenizer{}, nil)
+	terms := make([]string, 56)
+	for i := range terms {
+		terms[i] = fmt.Sprintf("word%02d", i)
+	}
+	shared := strings.Join(terms, " ")
+	docs := make([]DiskDocument, 420)
+	changes := make([]DiskDocument, len(docs))
+	for i := range docs {
+		key := fmt.Sprintf("doc%03d", i)
+		docs[i] = DiskDocument{Key: key, Document: Text(shared + " old")}
+		changes[i] = DiskDocument{Key: key, Document: Text(shared + " new")}
+	}
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := source
+	next.Sequence++
+	next.Digest[0]++
+	commits := db.Stats().WriteCommits
+	advanced, err := idx.AdvanceDiskBase(ctx, next, diskTestDocuments(changes), Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if advanced.BaseID() != idx.BaseID() || !sameDiskSource(advanced.Source(), next) || db.Stats().WriteCommits != commits+1 {
+		t.Fatal("expected one atomic advancement of the selected base")
+	}
+	snap, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	oldIDs, newIDs := 0, 0
+	prefix := diskKey(idx.BaseID(), diskForwardRow)
+	for row, err := range diskRange(ctx, snap, prefix) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := binary.BigEndian.Uint64(row.Key[len(prefix):])
+		if id <= uint64(len(docs)) {
+			oldIDs++
+		} else {
+			newIDs++
+		}
+	}
+	if oldIDs != 0 || newIDs != len(docs)*(len(terms)+1) {
+		t.Fatalf("forward rows on the published cut: %d old, %d new", oldIDs, newIDs)
 	}
 }
