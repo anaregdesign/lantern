@@ -174,6 +174,43 @@ func TestSearchVerticesOptionsAndLimits(t *testing.T) {
 	}
 }
 
+func BenchmarkSearchVerticesSessionAdmission(b *testing.B) {
+	const hitCount = 256
+	hits := make([]*pb.SearchHit, hitCount)
+	for i := range hits {
+		key := fmt.Sprintf("hit-%03d", i)
+		hits[i] = &pb.SearchHit{
+			Key: key, Score: float64(hitCount - i),
+			Vertex:           &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: make([]byte, 16<<10)}},
+			ProjectionStatus: pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_SNAPSHOT,
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		maxBytes   int64
+		wantCursor bool
+	}{
+		{"accepted", 8 << 20, true},
+		{"rejected", 1 << 20, false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			engine := New(Limits{Enabled: true, MaxSessions: 1, MaxSessionHits: hitCount, MaxSessionBytes: tc.maxBytes})
+			reader := &searchReaderStub{capture: func(context.Context, Spec) (CaptureResult, error) {
+				return CaptureResult{Hits: hits}, nil
+			}}
+			request := &pb.SearchVerticesRequest{Query: "payload", Limit: 16, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX}
+			b.ReportAllocs()
+			for b.Loop() {
+				first, err := engine.SearchVertices(b.Context(), request, reader, nil)
+				if err != nil || len(first.GetHits()) != 16 || !first.GetTruncated() || (len(first.GetNextCursor()) > 0) != tc.wantCursor || first.GetContinuationLimited() == tc.wantCursor {
+					b.Fatalf("first page: hits=%d truncated=%t cursor=%t limited=%t err=%v",
+						len(first.GetHits()), first.GetTruncated(), len(first.GetNextCursor()) > 0, first.GetContinuationLimited(), err)
+				}
+			}
+		})
+	}
+}
+
 func TestSearchVerticesRetainedPaging(t *testing.T) {
 	limits := Limits{Enabled: true, DefaultLimit: 2, MaxLimit: 2, CursorTTL: time.Minute, MaxSessionHits: 4}
 	engine := New(limits)
@@ -201,6 +238,15 @@ func TestSearchVerticesRetainedPaging(t *testing.T) {
 	_, err = New(limits).SearchVertices(t.Context(), request, reader, nil)
 	if connect.CodeOf(err) != connect.CodeInvalidArgument || querySearchErrorDetail(t, err).Reason != pb.SearchErrorReason_SEARCH_CURSOR_INVALID || reader.captureCalls != 1 {
 		t.Fatalf("other endpoint accepted cursor or requeried: %v", err)
+	}
+
+	request.Cursor = nil
+	limits.MaxSessionBytes = 1
+	limits.MaxSessionHits = len(owned)
+	first, err = New(limits).SearchVertices(t.Context(), request, reader, nil)
+	if err != nil || len(first.GetHits()) != 2 || first.Hits[0].Key != "a" || first.Hits[1].Key != "b" ||
+		len(first.NextCursor) != 0 || !first.Truncated || !first.ContinuationLimited {
+		t.Fatalf("first page over session byte limit = (%+v, %v)", first, err)
 	}
 }
 
