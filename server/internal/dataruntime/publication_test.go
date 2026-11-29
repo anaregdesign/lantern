@@ -19,10 +19,12 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -1880,4 +1882,87 @@ func TestPublishRemoteMutation_GlobalPendingBudgetRejectsBeforeApply(t *testing.
 			}
 		})
 	}
+}
+
+func TestColdEdgePutRepairIncludesNewerAppliedPeerAdd(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+	target := &pb.EdgeKey{Tail: "tail", Head: "head"}
+	deadline := timestamppb.New(time.Now().Add(time.Hour))
+	adds := &pb.AddEdgesRequest{}
+	for i := range 128 {
+		id := graphcache.ContribID{1, byte(i)}
+		adds.Edges = append(adds.Edges, &pb.Edge{Tail: target.Tail, Head: target.Head, Weight: 1, Expiration: deadline})
+		adds.ContribIds = append(adds.ContribIds, id[:])
+	}
+	if _, err := s.AddEdges(ctx, adds); err != nil {
+		t.Fatal(err)
+	}
+	origin := rt.clock.NodeID()
+	before := s.LocalSeq(origin)
+	stage := rt.tarp.stage
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		return &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("reject after graph staging")}
+	}
+	if _, err := s.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: target.Tail, Head: target.Head, Weight: 7, Expiration: deadline},
+		{Tail: "expired", Head: "absent", Expiration: timestamppb.New(time.Now().Add(-time.Hour))},
+	}}); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("failed local PutEdges = %v", err)
+	}
+	pending := s.pendingLocalMutation
+	if pending == nil || s.LocalSeq(origin) != before {
+		t.Fatal("failed local reset lost its pending mutation or advanced the origin")
+	}
+	effect, ok := pending.walOp.(*graphPutEffectEnvelope)
+	if !ok || !slices.Equal(effect.Accepted, []graphPutAcceptedEffect{{0, graphPutEffectLive}, {1, graphPutEffectBarrier}}) {
+		t.Fatalf("pending mixed Put effects = %+v", pending.walOp)
+	}
+	assertStoredContributionWeight(t, rt, 7)
+	peer := hlc.NodeID{0x74}
+	id := graphcache.ContribID{0x75}
+	m := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: newHLC(pending.mutation.GetHlc().GetWallNs()+1, peer),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: target.Tail, Head: target.Head, Weight: 3, Expiration: deadline}, ContribId: id[:],
+		}}}}
+	if err := s.ApplyMutation(ctx, m); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("failed peer Add = %v", err)
+	}
+	assertStoredContributionWeight(t, rt, 10)
+	rt.tarp.stage = stage
+	// A condition that cannot succeed drives append-only repair of the original
+	// local Put without issuing any new local mutation.
+	out, err := s.PutVertex(ctx, &pb.PutVertexRequest{IfAbsent: true, Vertex: &pb.Vertex{Key: target.Tail}})
+	if err != nil || out.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET || s.LocalSeq(origin) != before+1 || s.LocalSeq(peer) != 0 {
+		t.Fatalf("local repair = %v, %v, origins %d/%d", out, err, s.LocalSeq(origin), s.LocalSeq(peer))
+	}
+	if err := s.ApplyMutation(ctx, m); err != nil {
+		t.Fatalf("peer append-only repair = %v", err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, s = newStagedGraphFirstVertexRuntime(t, dir)
+	s.WithTombstoneTTL(time.Hour)
+	if s.LocalSeq(origin) != before+1 || s.LocalSeq(peer) != 1 {
+		t.Fatalf("reopened origins = %d/%d", s.LocalSeq(origin), s.LocalSeq(peer))
+	}
+	if got, exp, found := rt.graph.GetEdgeDetail(target.Tail, target.Head); !found || got != 10 || !exp.Equal(deadline.AsTime()) {
+		t.Fatalf("reopened Edge = %v, %v, %t", got, exp, found)
+	}
+	if _, live := rt.graph.GetVertex("expired"); live {
+		t.Fatal("born-expired Put created its endpoint")
+	}
+	// Deleting by the accepted peer identity reveals the exact reset again.
+	deleted, err := s.DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{Tail: target.Tail, Head: target.Head, ContribId: id[:]})
+	if err != nil || !deleted.GetExisted() {
+		t.Fatalf("reopened peer Add identity = %v, %v", deleted, err)
+	}
+	assertStoredContributionWeight(t, rt, 7)
 }

@@ -223,14 +223,9 @@ func (w *weight) addWithTTL(value float32, ttl time.Duration) {
 func (w *weight) putWithExpirationHLCMode(value float32, expiration time.Time, ts hlc.Timestamp, derivedAggregate bool, now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.editLocked(now) {
+	if !resetWrite.admits(ts, w.lastHLC) || !w.editForResetLocked(ts, now) {
 		return false
 	}
-	if !resetWrite.admits(ts, w.lastHLC) {
-		return false
-	}
-	// A Put is a reset floor, not an erasure of causally newer Adds that
-	// happened to arrive first through another replica.
 	w.retainAddsNewerThanLocked(ts)
 	reset := weightValue{value: value, expiration: expiration, hlc: ts, derivedAggregate: derivedAggregate}
 	w.values = append(w.values, reset)

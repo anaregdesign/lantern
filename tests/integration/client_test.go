@@ -11,6 +11,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	client "github.com/anaregdesign/lantern/sdks/go"
@@ -249,6 +250,39 @@ func TestLantern_AddPutDeleteEdge(t *testing.T) {
 	}
 	if _, err := l.GetEdge(ctx, "a", "b"); err == nil {
 		t.Error("expected error after DeleteEdge, got nil")
+	}
+}
+
+func TestLantern_PutEdgesResetsDenseStoredContributions(t *testing.T) {
+	ctx := t.Context()
+	l := newCertifiedPumpNode(t, hlc.NodeID{0x69}, 2<<20, 0).sdk
+	deadline := time.Now().UTC().Add(time.Minute)
+	edge := client.EdgeInput{Tail: "tail", Head: "head", Weight: 1, Expiration: deadline}
+	adds := make([]client.EdgeAddInput, 128)
+	for i := range adds {
+		adds[i] = client.EdgeAddInput{Edge: edge, ContribID: client.ContribID{1, byte(i)}}
+	}
+	if _, err := l.AddEdgesWithIDs(ctx, adds); err != nil {
+		t.Fatal(err)
+	}
+	edge.Weight = 7
+	outcomes, err := l.PutEdges(ctx, []client.EdgeInput{edge, {
+		Tail: "expired", Head: "absent", Weight: 3, Expiration: deadline.Add(-time.Hour),
+	}})
+	want := []client.EdgePutResult{{Tail: edge.Tail, Head: edge.Head, Outcome: client.PutOutcomeAppliedAndLive},
+		{Tail: "expired", Head: "absent", Outcome: client.PutOutcomeExpired}}
+	if err != nil || !slices.Equal(outcomes, want) {
+		t.Fatalf("PutEdges = %v, %v", outcomes, err)
+	}
+	if existed, err := l.DeleteEdgeContribution(ctx, edge.Tail, edge.Head, adds[0].ContribID); err != nil || existed {
+		t.Fatalf("Delete of superseded Add = %t, %v", existed, err)
+	}
+	got, err := l.GetEdge(ctx, edge.Tail, edge.Head)
+	if err != nil || got.GetWeight() != edge.Weight || !got.GetExpiration().AsTime().Equal(deadline) {
+		t.Fatalf("GetEdge = %v, %v", got, err)
+	}
+	if _, err := l.GetVertex(ctx, "expired"); !errors.Is(err, client.ErrNotFound) {
+		t.Fatalf("born-expired endpoint = %v", err)
 	}
 }
 
