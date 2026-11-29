@@ -74,7 +74,7 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 func (s *Executor) tryPublishStoredEdgeAppend(
 	ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission,
 ) (graphcache.EdgeAddOutcomes, *graphAddEffectEnvelope, error) {
-	if len(items) != 1 {
+	if len(items) == 0 {
 		return nil, nil, nil
 	}
 	graph := s.storedEdgeGraphLocked()
@@ -85,7 +85,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	defer s.receiptOriginCutMu.Unlock()
 	publication := stagedPublication{service: s}
 	defer publication.failClosedOnPanic()
-	stage, err := graph.TryStoredEdgeAppend(context.WithoutCancel(ctx), items[0], ts, admission)
+	stage, err := graph.TryStoredEdgeAppend(context.WithoutCancel(ctx), items, ts, admission)
 	if err != nil {
 		return nil, nil, writeError(err)
 	}
@@ -120,9 +120,6 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 
 func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendingMutation) (string, error) {
 	m := pending.mutation
-	if plural := m.GetOp().GetAddEdges(); plural != nil && len(plural.GetEdges()) != 1 {
-		return "", nil
-	}
 	name, items := replicatedEdgeAddItems(m)
 	results, retained, err := s.tryPublishStoredEdgeAppend(ctx, m, items, hlcFromProto(m.GetHlc()), nil)
 	if retained != nil {

@@ -147,6 +147,61 @@ func TestStoredSingleAddRetainsSourceAcrossDefiniteWALRejection(t *testing.T) {
 	}
 }
 
+func TestStoredBatchAddPreservesRequestOrderAndCanonicalFold(t *testing.T) {
+	const large = 1 << 30
+	ctx := t.Context()
+	dir := t.TempDir()
+	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+	initial := []*pb.Edge{
+		{Tail: "a", Head: "b", Weight: 7},
+		{Tail: "c", Head: "d", Weight: 11},
+		{Tail: "x", Head: "y", Weight: large},
+	}
+	if _, err := s.PutEdges(ctx, &pb.PutEdgesRequest{Edges: initial}); err != nil {
+		t.Fatal(err)
+	}
+	original := rt.tarp.stage
+	wantStage := true
+	attempts := 0
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		_, staged := writer.(*graphcache.EdgeAddTransaction[string, *pb.Vertex])
+		if staged != wantStage {
+			t.Fatalf("ordered Add staging = %t, want %t", staged, wantStage)
+		}
+		attempts++
+		return original(ctx, gen, snap, batch, keys, writer)
+	}
+
+	out, err := s.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{
+		{Tail: "a", Head: "b", Weight: 1},
+		{Tail: "c", Head: "d", Weight: 2},
+		{Tail: "a", Head: "b", Weight: 3},
+	}})
+	if err != nil || !slices.Equal(out.GetEffectiveWeights(), []float32{8, 13, 11}) || attempts != 1 {
+		t.Fatalf("ordered interleaved Add = %v, %v, attempts=%d", out, err, attempts)
+	}
+	wantStage = false
+	later, earlier := graphcache.ContribID{0xe0}, graphcache.ContribID{0xd0}
+	out, err = s.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{
+		{Tail: "x", Head: "y", Weight: 1},
+		{Tail: "x", Head: "y", Weight: -large},
+	}, ContribIds: [][]byte{later[:], earlier[:]}})
+	if err != nil || !slices.Equal(out.GetEffectiveWeights(), []float32{large, 1}) || attempts != 2 {
+		t.Fatalf("out-of-order Add = %v, %v, attempts=%d", out, err, attempts)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, s = newStagedGraphFirstVertexRuntime(t, dir)
+	for i, weight := range []float32{11, 13, 1} {
+		key := initial[i]
+		out, err := s.GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.GetTail(), Head: key.GetHead()})
+		if err != nil || out.GetEdge().GetWeight() != weight {
+			t.Fatalf("reopened %s→%s = %v, %v, want %g", key.GetTail(), key.GetHead(), out, err, weight)
+		}
+	}
+}
+
 func TestEdgeOnlyOriginConstraints(t *testing.T) {
 	for _, method := range []string{"Add", "Put"} {
 		t.Run(method, func(t *testing.T) {

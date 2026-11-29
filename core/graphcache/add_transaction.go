@@ -68,11 +68,14 @@ func (c *GraphCache[S, T]) BeginStoredEdgeAdd(ctx context.Context, items []EdgeI
 	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddCommittedView)
 }
 
-// TryStoredEdgeAppend stages an ordered single-Source append on a clean
+// TryStoredEdgeAppend stages an ordered Source append on a clean
 // committed graph without touching Vertex state. A nil transaction leaves
 // the caller on its normal Add path. The caller holds the publication gate.
-func (c *GraphCache[S, T]) TryStoredEdgeAppend(ctx context.Context, item EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (*EdgeAddTransaction[S, T], error) {
-	return c.beginEdgeAdd(ctx, []EdgeItem[S]{item}, ts, admission, edgeAddOrderedAppend)
+func (c *GraphCache[S, T]) TryStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (*EdgeAddTransaction[S, T], error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddOrderedAppend)
 }
 
 func (c *GraphCache[S, T]) beginEdgeAdd(
@@ -165,8 +168,8 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			return nil, err
 		}
 		stage := &stagedEdgeAdd[S, T]{cache: c}
-		if plan != edgeAddAppliedView && len(items) == 1 {
-			if err := stage.planStoredEdgeAppend(ctx, items[0], ts, applicationTime); err != nil {
+		if plan == edgeAddOrderedAppend || plan == edgeAddCommittedView && len(items) == 1 {
+			if err := stage.planStoredEdgeAppend(ctx, items, ts, applicationTime); err != nil {
 				unlockAll()
 				return nil, err
 			}
