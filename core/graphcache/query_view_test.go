@@ -205,11 +205,11 @@ func TestQueryViewScanCountDelete(t *testing.T) {
 		var got []string
 		after := ""
 		for {
-			more, ok := c.ScanByPrefixPage(ctx, "data:", after, 1, desc, func(_, key, _ string) bool { got = append(got, key); after = key; return true })
-			if !ok {
-				t.Fatal("incomplete visible scan")
+			result, err := c.ScanByPrefixPage(ctx, "data:", after, 1, desc, func(_, key, _ string) bool { got = append(got, key); after = key; return true })
+			if err != nil || result == PrefixScanStopped {
+				t.Fatalf("visible scan = %v, %v", result, err)
 			}
-			if !more {
+			if result == PrefixScanComplete {
 				break
 			}
 		}

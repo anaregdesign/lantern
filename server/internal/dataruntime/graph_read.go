@@ -129,8 +129,21 @@ func (r graphRead) edges(ctx context.Context, keys []graphcache.EdgeKey[string])
 
 func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit int, reverse, keysOnly bool, emit func(string, *pb.Vertex)) (bool, error) {
 	if r.cut == nil {
-		more, _ := r.backend.ScanByPrefixPage(ctx, prefix, after, limit, reverse, func(_ string, key string, v *pb.Vertex) bool { emit(key, v); return true })
-		return more, ctxToConnect(ctx.Err())
+		result, err := r.backend.ScanByPrefixPage(ctx, prefix, after, limit, reverse, func(_ string, key string, v *pb.Vertex) bool {
+			emit(key, v)
+			return true
+		})
+		if errors.Is(err, graphcache.ErrPrefixIndexDisabled) {
+			return false, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
+		if err != nil {
+			return false, graphReadError(err)
+		}
+		if result != graphcache.PrefixScanComplete && result != graphcache.PrefixScanMore {
+			// This visitor always requests the full page.
+			return false, connect.NewError(connect.CodeInternal, errors.New("incomplete vertex scan"))
+		}
+		return result == graphcache.PrefixScanMore, ctxToConnect(ctx.Err())
 	}
 	var cursor *string
 	if after != "" {
