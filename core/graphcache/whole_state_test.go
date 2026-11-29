@@ -2,12 +2,15 @@ package graphcache
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
+	"github.com/anaregdesign/tarp"
 )
 
 func wholeStateTestCache() *GraphCache[string, string] {
@@ -137,4 +140,127 @@ func TestWholeStateInstallRequiresMatchingRetainedEdgePolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	stage.Commit()
+}
+
+func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(id uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.PutVertex(w, id, "v", graphstore.Vertex[string]{Value: "old"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	live := NewGraphCacheWithStaging[string, string](time.Hour)
+	if err := live.RestoreStorage(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	input := NewGraphCacheWithStaging[string, string](time.Hour)
+	expiry := time.Now().UTC().Add(time.Hour)
+	stamp := hlc.Timestamp{WallNs: 123, NodeID: hlc.NodeID{1}}
+	if !input.PutEdgeWithExpirationHLC("v", "v", 7, expiry, stamp) || !input.PutVertexWithExpirationHLC("v", "new", expiry, stamp) {
+		t.Fatal("input not installed")
+	}
+	if err := input.WriteStorageGeneration(ctx, rows, target); err != nil {
+		t.Fatal(err)
+	}
+	candidate := NewGraphCacheWithStaging[string, string](time.Hour)
+	candidate.storage = &storageResidency[string, string]{rows: rows}
+	candidate.vertices.SetValueLoader(func(string, time.Time) (string, error) {
+		return "", errors.New("detached Vertex loader invoked")
+	})
+	if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+		return candidate.restoreStorage(ctx, rows.Recovery(staged))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stage, err := live.BeginWholeStateInstall(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage.Abort()
+	stage.CommitStorageGeneration()
+	if value, ok, err := live.ReadVertex("v"); err != nil || !ok || value != "old" {
+		t.Fatalf("aborted install = %q, %t, %v", value, ok, err)
+	}
+	stage, err = live.BeginWholeStateInstall(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pause the generation sweep at the cold bucket. A direct point read
+	// must still be excluded even though the durable selector has changed.
+	bucket := live.edges.bucket("v", "v")
+	if bucket == nil || !bucket.cold {
+		t.Fatal("staged Edge is missing its cold descriptor")
+	}
+	bucket.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		stage.CommitStorageGeneration()
+		close(done)
+	}()
+	for live.edges.mu.TryLock() {
+		live.edges.mu.Unlock()
+		select {
+		case <-done:
+			bucket.mu.Unlock()
+			t.Fatal("install committed without visiting the cold bucket")
+		default:
+			runtime.Gosched()
+		}
+	}
+	readerAdmitted := live.publicationGate.TryRLock()
+	if readerAdmitted {
+		live.publicationGate.RUnlock()
+	}
+	bucket.mu.Unlock()
+	<-done
+	if readerAdmitted {
+		t.Fatal("direct reader admitted before loader rebinding finished")
+	}
+	if value, ok, err := live.ReadVertex("v"); err != nil || !ok || value != "new" {
+		t.Fatalf("published Vertex = %q, %t, %v", value, ok, err)
+	}
+	edges := live.SnapshotReplication().Graph.Edges
+	if len(edges) != 1 || edges[0].HLC != stamp || len(edges[0].Contributions) != 1 {
+		t.Fatalf("published Edge = %+v", edges)
+	}
+	if row := edges[0].Contributions[0]; row.Weight != 7 || !row.Expiration.Equal(expiry) || row.HLC != stamp {
+		t.Fatalf("published source = %+v", row)
+	}
+	if v, found, err := rows.GetVertex(old.Snapshot, old.Generation, "v"); err != nil || !found || v.Value != "old" {
+		t.Fatalf("pre-install read view = %+v, %t, %v", v, found, err)
+	}
 }

@@ -95,11 +95,15 @@ func (c *GraphCache[S, T]) StoragePublished(keys StorageKeys[S]) {
 // StorageGenerationPublished releases the payloads of a newly installed
 // complete image. The publisher owns the exclusive serving publication cut.
 func (c *GraphCache[S, T]) StorageGenerationPublished() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.storageGenerationPublishedLocked()
+}
+
+func (c *GraphCache[S, T]) storageGenerationPublishedLocked() {
 	if c.storage == nil {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.vertices.SetValueLoader(c.storage.vertex)
 	c.vertices.ReleaseValues()
 	c.storage.pending = storageSweep[S]{}
@@ -107,7 +111,7 @@ func (c *GraphCache[S, T]) StorageGenerationPublished() {
 	c.bindStorageGCHooks()
 	c.releaseStorageIndexes()
 	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
-		c.storage.bindWeight(graphstore.EdgeKey[S]{Tail: tail, Head: head}, w)
+		c.storage.bindGenerationWeight(graphstore.EdgeKey[S]{Tail: tail, Head: head}, w)
 		return true
 	})
 }

@@ -415,10 +415,9 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			receiptRuntime.generation = rotatedGeneration
 			clockStage.Commit()
 			originStage.Commit()
-			graphStage.Commit()
+			graphStage.CommitStorageGeneration()
 			retiredStage.Commit()
 			storeStage.Commit()
-			s.runtime.graph.StorageGenerationPublished()
 		}
 		err = s.publishTarpReceiptBaseline(ctx, tarpInstall, marker, release)
 		if err != nil {
