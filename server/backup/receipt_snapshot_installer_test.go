@@ -139,6 +139,27 @@ func TestReceiptSnapshotInstallerPublishesContributionRemoval(t *testing.T) {
 	}
 }
 
+type consumingReceiptInstallTarget struct{ ReceiptSnapshotInstallTarget }
+
+func (t consumingReceiptInstallTarget) InstallReceiptBaseline(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
+	err := t.ReceiptSnapshotInstallTarget.InstallReceiptBaseline(ctx, capture)
+	clear(capture.Graph)
+	return err
+}
+
+func TestReceiptSnapshotInstallerReturnsVerifiedCountsAfterHandoff(t *testing.T) {
+	frames, _ := receiptSnapshotCollectorFixtureWithContributionRemoval(t)
+	installer, _ := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
+	installer.target = consumingReceiptInstallTarget{installer.target}
+	result, err := installer.Install(t.Context(), &receiptSnapshotTestStream{frames: frames, current: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Graph.Vertices != 2 || result.Graph.Edges != 1 || result.Graph.EdgeContributionTombstones != 1 {
+		t.Fatalf("installed counts = %+v", result.Graph)
+	}
+}
+
 func TestReceiptSnapshotInstallerRejectsMissingContributionRemovalCount(t *testing.T) {
 	valid, _ := receiptSnapshotCollectorFixtureWithContributionRemoval(t)
 	installer, runtime := newReceiptSnapshotInstallerFixture(

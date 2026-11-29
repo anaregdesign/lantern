@@ -15,7 +15,8 @@ import (
 )
 
 // ReceiptSnapshotInstallTarget is the narrow runtime seam that atomically
-// publishes one fully staged RECEIPT candidate.
+// publishes one fully staged RECEIPT candidate. The installer transfers
+// ownership of the capture to the target.
 type ReceiptSnapshotInstallTarget interface {
 	InstallReceiptBaseline(context.Context, dataruntime.ReceiptWholeStateCapture) error
 }
@@ -112,15 +113,10 @@ func (i *ReceiptSnapshotInstaller) Install(
 	if err != nil {
 		return result, fmt.Errorf("backup: decode validated RECEIPT candidate: %w", err)
 	}
-	if err := i.target.InstallReceiptBaseline(ctx, capture); err != nil {
-		return result, fmt.Errorf("backup: install RECEIPT baseline: %w", err)
-	}
-	committed = true
-
-	metadata := candidate.Metadata()
+	// The target owns the capture from handoff. Keep only the verified counts
+	// while its detached graph is staged and published.
 	footer := capture.Graph[len(capture.Graph)-1].GetFooter()
-	result.Header = metadata.Header
-	result.Graph = replication.SnapshotGraphCounts{
+	counts := replication.SnapshotGraphCounts{
 		Vertices:                   footer.GetVertexCount(),
 		Edges:                      footer.GetEdgeCount(),
 		VertexCausalBarriers:       footer.GetVertexCausalBarrierCount(),
@@ -129,7 +125,11 @@ func (i *ReceiptSnapshotInstaller) Install(
 		EdgeTombstones:             footer.GetEdgeTombstoneCount(),
 		EdgeContributionTombstones: footer.GetEdgeContributionTombstoneCount(),
 	}
-	return result, nil
+	if err := i.target.InstallReceiptBaseline(ctx, capture); err != nil {
+		return result, fmt.Errorf("backup: install RECEIPT baseline: %w", err)
+	}
+	committed = true
+	return replication.SnapshotInstallResult{Header: candidate.Metadata().Header, Graph: counts}, nil
 }
 
 func (c *ReceiptSnapshotCandidate) takeCapture(ctx context.Context) (dataruntime.ReceiptWholeStateCapture, error) {
