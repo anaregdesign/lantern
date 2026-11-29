@@ -18,20 +18,20 @@ func TestAddEdgesWithExpirationContribHLC_DedupDoesNotReviveEndpoint(t *testing.
 	expiration := time.Now().Add(time.Hour)
 	stamp := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: hlc.NodeID{0x91}}
 	id := ContribID{0: 1}
-	if weights, deduped := c.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{{
+	if weights := c.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{{
 		Tail: "tail", Head: "head", Weight: 1, Expiration: expiration, ContribID: id,
-	}}, stamp); deduped != 0 || len(weights) != 1 || weights[0] != 1 {
-		t.Fatalf("first Add = %v/%d, want [1]/0", weights, deduped)
+	}}, stamp); weights.RejectedCount() != 0 || len(weights) != 1 || weights[0].Effective != 1 {
+		t.Fatalf("first Add = %v/%d, want [1]/0", weights, weights.RejectedCount())
 	}
 	if err := c.PutVertexWithExpiration("tail", "expired", time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	weights, deduped := c.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{
+	weights := c.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{
 		{Tail: "tail", Head: "head", Weight: 1, Expiration: expiration, ContribID: id},
 		{Tail: "fresh", Head: "neighbor", Weight: 3, Expiration: expiration, ContribID: ContribID{0: 2}},
 	}, hlc.Timestamp{WallNs: stamp.WallNs + 1, NodeID: stamp.NodeID})
-	if deduped != 1 || len(weights) != 2 || weights[0] != 1 || weights[1] != 3 {
-		t.Fatalf("mixed Add = %v/%d, want [1 3]/1", weights, deduped)
+	if weights.RejectedCount() != 1 || len(weights) != 2 || weights[0].Effective != 1 || weights[1].Effective != 3 {
+		t.Fatalf("mixed Add = %v/%d, want [1 3]/1", weights, weights.RejectedCount())
 	}
 	if _, ok := c.GetVertex("tail"); ok {
 		t.Fatal("deduped batch item revived its endpoint")
@@ -65,19 +65,20 @@ func TestAddEdgesWithExpirationContribHLCResults_MixedFinalDecisions(t *testing.
 		{Tail: "put", Head: "head", Weight: 2, Expiration: expiration, ContribID: ContribID{0: 3}},
 		{Tail: "live", Head: "head", Weight: 3, Expiration: expiration, ContribID: ContribID{0: 4}},
 	}
-	weights, accepted, deduped := c.AddEdgesWithExpirationContribHLCResults(items, stamp)
-	if !slices.Equal(accepted, []bool{true, false, false, false, true}) || deduped != 3 ||
-		!slices.Equal(weights, []float32{1, 1, 0, 7, 4}) {
-		t.Fatalf("mixed Add = weights %v, accepted %v, deduped %d", weights, accepted, deduped)
+	outcomes := c.AddEdgesWithExpirationContribHLC(items, stamp)
+	want := EdgeAddOutcomes{{1, true}, {1, false}, {0, false}, {7, false}, {4, true}}
+	if !slices.Equal(outcomes, want) || outcomes.RejectedCount() != 3 {
+		t.Fatalf("mixed Add = %v, want %v", outcomes, want)
 	}
+
 	if _, exists := c.GetVertex("fenced"); exists {
 		t.Fatal("fenced Add created an endpoint")
 	}
 	if got, ok := c.GetWeight("live", "head"); !ok || got != 4 {
 		t.Fatalf("live Edge = %v/%t, want 4/true", got, ok)
 	}
-	if weights, accepted, deduped := c.AddEdgesWithExpirationContribHLCResults(nil, stamp); weights != nil || accepted != nil || deduped != 0 {
-		t.Fatalf("empty Add = %v/%v/%d", weights, accepted, deduped)
+	if got := c.AddEdgesWithExpirationContribHLC(nil, stamp); got != nil {
+		t.Fatalf("empty Add = %v", got)
 	}
 }
 
@@ -89,19 +90,19 @@ func TestVertexBatchSearchPreparationRevalidatesReplacedIndex(t *testing.T) {
 		write func(*GraphCache[string, string]) error
 	}{
 		{"put", func(c *GraphCache[string, string]) error {
-			_, err := c.PutVerticesWithExpirationOutcomesChecked(item)
+			_, err := c.PutVerticesWithExpirationOutcomesChecked(item, nil)
 			return err
 		}},
 		{"put-if-absent", func(c *GraphCache[string, string]) error {
-			_, err := c.PutVerticesWithExpirationIfAbsentOutcomesChecked(item)
+			_, err := c.PutVerticesWithExpirationIfAbsentOutcomesChecked(item, nil)
 			return err
 		}},
 		{"hlc-put", func(c *GraphCache[string, string]) error {
-			_, err := c.PutVerticesWithExpirationHLCOutcomesChecked(item, hlc.Timestamp{WallNs: 20})
+			_, err := c.PutVerticesWithExpirationHLCOutcomesChecked(item, hlc.Timestamp{WallNs: 20}, nil)
 			return err
 		}},
 		{"hlc-put-if-absent", func(c *GraphCache[string, string]) error {
-			_, _, err := c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(item, hlc.Timestamp{WallNs: 20})
+			_, err := c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(item, hlc.Timestamp{WallNs: 20}, nil)
 			return err
 		}},
 	} {
@@ -172,7 +173,7 @@ func TestPutOutcomesUseFinalApplicationTime(t *testing.T) {
 
 		outcomes, err := c.PutVerticesWithExpirationOutcomesChecked([]VertexItem[string, string]{
 			{Key: "replace", Value: "must not remain searchable", Expiration: expiredAtApplication},
-		})
+		}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -191,6 +192,7 @@ func TestPutOutcomesUseFinalApplicationTime(t *testing.T) {
 				{Key: "replicated", Value: "must not index", Expiration: expiredAtApplication},
 			},
 			hlc.Timestamp{WallNs: 10},
+			nil,
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -222,7 +224,7 @@ func TestPutOutcomesUseFinalApplicationTime(t *testing.T) {
 			c.applicationClock = func() time.Time { return applicationTime }
 			outcomes, err := c.PutVerticesWithExpirationOutcomesChecked([]VertexItem[string, string]{
 				{Key: "replace", Value: "too-large", Expiration: expiredAtApplication},
-			})
+			}, nil)
 			if err != nil {
 				t.Fatalf("crossed-expiry analysis error escaped: %v", err)
 			}
@@ -243,7 +245,7 @@ func TestPutOutcomesUseFinalApplicationTime(t *testing.T) {
 			}
 			outcomes, err := c.PutVerticesWithExpirationIfAbsentOutcomesChecked([]VertexItem[string, string]{
 				{Key: "fresh", Value: "too-large", Expiration: expiredAtApplication},
-			})
+			}, nil)
 			if err != nil {
 				t.Fatalf("crossed-expiry analysis error escaped: %v", err)
 			}
@@ -261,6 +263,7 @@ func TestPutOutcomesUseFinalApplicationTime(t *testing.T) {
 			outcomes, err := c.PutVerticesWithExpirationHLCOutcomesChecked(
 				[]VertexItem[string, string]{{Key: "replicated", Value: "too-large", Expiration: expiredAtApplication}},
 				hlc.Timestamp{WallNs: 10},
+				nil,
 			)
 			if err != nil {
 				t.Fatalf("crossed-expiry analysis error escaped: %v", err)
@@ -278,7 +281,7 @@ func TestPutOutcomesUseFinalApplicationTime(t *testing.T) {
 			c.applicationClock = func() time.Time { return applicationTime }
 			outcomes, err := c.PutVerticesWithExpirationOutcomesChecked([]VertexItem[string, string]{
 				{Key: "fresh", Value: "b", Expiration: expiredAtApplication},
-			})
+			}, nil)
 			if err != nil {
 				t.Fatalf("crossed-expiry aggregate error escaped: %v", err)
 			}
@@ -302,7 +305,7 @@ func TestPutOutcomesUseFinalApplicationTime(t *testing.T) {
 			{Key: "absent-expired", Value: "born expired", Expiration: expiredAtApplication},
 			{Key: "duplicate", Value: "first", Expiration: liveAtApplication},
 			{Key: "duplicate", Value: "second", Expiration: liveAtApplication},
-		})
+		}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -413,6 +416,7 @@ func TestPutEdgesWithExpirationHLCRejectedBatchDoesNotReviveEndpoints(t *testing
 	older := hlc.Timestamp{WallNs: 10}
 	if outcome, err := c.PutEdgesWithExpirationHLCOutcomesChecked(
 		[]EdgeItem[string]{{Tail: "tail", Head: "head", Weight: 2, Expiration: live}}, newer,
+		nil,
 	); err != nil || len(outcome) != 1 || outcome[0] != PutOutcomeAppliedAndLive {
 		t.Fatalf("seed Edge Put = %v, %v", outcome, err)
 	}
@@ -423,7 +427,7 @@ func TestPutEdgesWithExpirationHLCRejectedBatchDoesNotReviveEndpoints(t *testing
 		{Tail: "tail", Head: "head", Weight: 10, Expiration: live},
 		{Tail: "expired", Head: "edge", Weight: 4, Expiration: expired},
 	}
-	outcomes, err := c.PutEdgesWithExpirationHLCOutcomesChecked(items, older)
+	outcomes, err := c.PutEdgesWithExpirationHLCOutcomesChecked(items, older, nil)
 	if err != nil || !slices.Equal(outcomes, []PutOutcome{
 		PutOutcomeSuperseded, PutOutcomeAppliedAndLive,
 		PutOutcomeSuperseded, PutOutcomeExpired,
@@ -450,6 +454,7 @@ func TestPutEdgesWithExpirationHLCRejectedBatchDoesNotReviveEndpoints(t *testing
 	}
 	barrier, err := c.PutEdgesWithExpirationHLCOutcomesChecked(
 		[]EdgeItem[string]{{Tail: "barrier", Head: "edge", Expiration: expired}}, newer,
+		nil,
 	)
 	if err != nil || !slices.Equal(barrier, []PutOutcome{PutOutcomeExpired}) {
 		t.Fatalf("barrier Edge Put = %v, %v", barrier, err)
@@ -457,6 +462,7 @@ func TestPutEdgesWithExpirationHLCRejectedBatchDoesNotReviveEndpoints(t *testing
 	for _, key := range []EdgeKey[string]{{Tail: "tomb", Head: "stone"}, {Tail: "barrier", Head: "edge"}} {
 		got, err := c.PutEdgesWithExpirationHLCOutcomesChecked(
 			[]EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Expiration: live}}, older,
+			nil,
 		)
 		if err != nil || !slices.Equal(got, []PutOutcome{PutOutcomeSuperseded}) {
 			t.Fatalf("rejected %v Edge Put = %v, %v", key, got, err)
@@ -470,13 +476,13 @@ func TestPutEdgesWithExpirationHLCRejectedBatchDoesNotReviveEndpoints(t *testing
 func BenchmarkPutEdgesWithExpirationHLCAcceptedLive(b *testing.B) {
 	c := NewGraphCache[string, string](time.Hour)
 	item := []EdgeItem[string]{{Tail: "hot/tail", Head: "hot/head", Weight: 1, Expiration: time.Now().Add(time.Hour)}}
-	if _, err := c.PutEdgesWithExpirationHLCOutcomesChecked(item, hlc.Timestamp{WallNs: 1}); err != nil {
+	if _, err := c.PutEdgesWithExpirationHLCOutcomesChecked(item, hlc.Timestamp{WallNs: 1}, nil); err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := c.PutEdgesWithExpirationHLCOutcomesChecked(item, hlc.Timestamp{WallNs: int64(i + 2)}); err != nil {
+		if _, err := c.PutEdgesWithExpirationHLCOutcomesChecked(item, hlc.Timestamp{WallNs: int64(i + 2)}, nil); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -491,7 +497,7 @@ func TestDeleteOutcomesPreserveBatchOrder(t *testing.T) {
 		}
 	}
 	vertexOutcomes := c.DeleteVerticesOutcomes([]string{"a", "missing", "a", "b"})
-	if want := []bool{true, false, false, true}; !slices.Equal(vertexOutcomes, want) {
+	if want := []bool{true, false, false, true}; !slices.Equal(vertexOutcomes.Existed(), want) {
 		t.Fatalf("vertex outcomes = %v, want %v", vertexOutcomes, want)
 	}
 	if got := c.DeleteVerticesOutcomes(nil); got == nil || len(got) != 0 {
@@ -504,7 +510,7 @@ func TestDeleteOutcomesPreserveBatchOrder(t *testing.T) {
 		{Tail: "a", Head: "b"}, {Tail: "missing", Head: "edge"},
 		{Tail: "a", Head: "b"}, {Tail: "a", Head: "c"},
 	})
-	if want := []bool{true, false, false, true}; !slices.Equal(edgeOutcomes, want) {
+	if want := []bool{true, false, false, true}; !slices.Equal(edgeOutcomes.Existed(), want) {
 		t.Fatalf("edge outcomes = %v, want %v", edgeOutcomes, want)
 	}
 	if got := c.DeleteEdgesOutcomes(nil); got == nil || len(got) != 0 {
@@ -547,7 +553,7 @@ func TestPutVertexSearchPreparationRevalidatesClockRollback(t *testing.T) {
 		c := newCache()
 		outcomes, err := c.PutVerticesWithExpirationOutcomesChecked([]VertexItem[string, string]{
 			{Key: "local", Value: "rollbacksearchlocal", Expiration: expiration},
-		})
+		}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -562,6 +568,7 @@ func TestPutVertexSearchPreparationRevalidatesClockRollback(t *testing.T) {
 		outcomes, err := c.PutVerticesWithExpirationHLCOutcomesChecked(
 			[]VertexItem[string, string]{{Key: "hlc", Value: "rollbacksearchhlc", Expiration: expiration}},
 			hlc.Timestamp{WallNs: 20},
+			nil,
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -576,7 +583,7 @@ func TestPutVertexSearchPreparationRevalidatesClockRollback(t *testing.T) {
 		c := newCache()
 		outcomes, err := c.PutVerticesWithExpirationIfAbsentOutcomesChecked([]VertexItem[string, string]{
 			{Key: "nx-local", Value: "rollbacksearchnxlocal", Expiration: expiration},
-		})
+		}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -588,9 +595,10 @@ func TestPutVertexSearchPreparationRevalidatesClockRollback(t *testing.T) {
 
 	t.Run("HLC if-absent", func(t *testing.T) {
 		c := newCache()
-		_, outcomes, err := c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(
+		outcomes, err := c.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(
 			[]VertexItem[string, string]{{Key: "nx-hlc", Value: "rollbacksearchnxhlc", Expiration: expiration}},
 			hlc.Timestamp{WallNs: 20},
+			nil,
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -659,20 +667,20 @@ func TestConstrainedEdgeBatches(t *testing.T) {
 				ts := hlc.Timestamp{WallNs: now.UnixNano(), NodeID: hlc.NodeID{1}}
 				switch method {
 				case "put":
-					_, err := c.PutEdgesWithExpirationOutcomesChecked(items)
+					_, err := c.PutEdgesWithExpirationOutcomesChecked(items, &WriteAdmission{RequireLiveEndpoints: true})
 					return err
 				case "put HLC":
-					_, err := c.PutEdgesWithExpirationHLCOutcomesChecked(items, ts)
+					_, err := c.PutEdgesWithExpirationHLCOutcomesChecked(items, ts, &WriteAdmission{RequireLiveEndpoints: true})
 					return err
 				case "add":
-					_, _, err := c.AddEdgesWithExpirationContribChecked(items)
+					_, err := c.AddEdgesWithAdmission(items, hlc.Timestamp{}, &WriteAdmission{RequireLiveEndpoints: true})
 					return err
 				default:
-					_, _, _, err := c.AddEdgesWithExpirationContribHLCResultsChecked(items, ts)
+					_, err := c.AddEdgesWithAdmission(items, ts, &WriteAdmission{RequireLiveEndpoints: true})
 					return err
 				}
 			}
-			item := EdgeItem[string]{Tail: "tail", Head: "head", Weight: 2, Expiration: now.Add(time.Hour), RequireLiveEndpoints: true, NoEndpointCreation: true}
+			item := EdgeItem[string]{Tail: "tail", Head: "head", Weight: 2, Expiration: now.Add(time.Hour), NoEndpointCreation: true}
 			missing := item
 			missing.Head = "missing"
 			if err := apply([]EdgeItem[string]{item, missing}); !errors.Is(err, ErrEdgeEndpointNotLive) {
@@ -717,7 +725,7 @@ func BenchmarkEdgeEndpointConstraints(b *testing.B) {
 					for i := range edges {
 						tail, head := fmt.Sprintf("tail:%d", i), fmt.Sprintf("head:%d", i)
 						vertices = append(vertices, VertexItem[string, string]{Key: tail, Value: tail, Expiration: expiration}, VertexItem[string, string]{Key: head, Value: head, Expiration: expiration})
-						edges[i] = EdgeItem[string]{Tail: tail, Head: head, Weight: 1, Expiration: expiration, RequireLiveEndpoints: constrained, NoEndpointCreation: constrained}
+						edges[i] = EdgeItem[string]{Tail: tail, Head: head, Weight: 1, Expiration: expiration, NoEndpointCreation: constrained}
 					}
 					newFixture := func() *GraphCache[string, string] {
 						c := NewGraphCache[string, string](time.Hour)
@@ -728,7 +736,7 @@ func BenchmarkEdgeEndpointConstraints(b *testing.B) {
 					}
 					c := newFixture()
 					if !cold {
-						if _, err := c.PutEdgesWithExpirationOutcomesChecked(edges); err != nil {
+						if _, err := c.PutEdgesWithExpirationOutcomesChecked(edges, &WriteAdmission{RequireLiveEndpoints: constrained}); err != nil {
 							b.Fatal(err)
 						}
 					}
@@ -738,7 +746,7 @@ func BenchmarkEdgeEndpointConstraints(b *testing.B) {
 						if cold {
 							c = newFixture()
 						}
-						if _, err := c.PutEdgesWithExpirationOutcomesChecked(edges); err != nil {
+						if _, err := c.PutEdgesWithExpirationOutcomesChecked(edges, &WriteAdmission{RequireLiveEndpoints: constrained}); err != nil {
 							b.Fatal(err)
 						}
 					}

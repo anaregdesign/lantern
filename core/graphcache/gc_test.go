@@ -77,7 +77,7 @@ func TestGraphCache_GCFlushMaintainsIndexesWatermarksAndDanglingEdges(t *testing
 		t.Fatalf("vertex tombstones before flush = %d, want 1", len(c.vertexTombstones))
 	}
 
-	if removed := c.vertices.Flush(); removed != 1 {
+	if removed := c.flushVertices(); removed != 1 {
 		t.Fatalf("vertices.Flush removed %d, want 1 expired vertex", removed)
 	}
 	zero, dangling := c.flush()
@@ -352,7 +352,7 @@ func TestGraphCache_GCIncrementalEdgeSweep(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		// Drop the expired HLC vertex so the stale-HLC sweep has a dead key to
 		// reconcile against the vertex cache.
-		c.vertices.Flush()
+		c.flushVertices()
 
 		// A single budget-1 tick cannot sweep all edges (proves it is bounded)...
 		c.flush()
@@ -731,7 +731,7 @@ func TestRetainedDanglingEdgeHistory(t *testing.T) {
 				t.Fatalf("accepted Put: %v", outcomes)
 			}
 			item.Weight, item.ContribID = 2, ContribID{1}
-			if _, _, _, err := c.AddEdgesWithExpirationContribHLCResultsChecked([]EdgeItem[string]{item}, hlc.Timestamp{WallNs: stamp.WallNs + 1, NodeID: stamp.NodeID}); err != nil {
+			if _, err := c.AddEdgesWithAdmission([]EdgeItem[string]{item}, hlc.Timestamp{WallNs: stamp.WallNs + 1, NodeID: stamp.NodeID}, nil); err != nil {
 				t.Fatal(err)
 			}
 			for i := 0; i < 3; i++ {
@@ -802,5 +802,27 @@ func TestRetainedDanglingEdgeHistory(t *testing.T) {
 				t.Fatal("expired or superseded Edge effect resurrected its endpoint")
 			}
 		})
+	}
+}
+
+func TestCancellingLocalSourcesSurviveUntilTheirDeadlines(t *testing.T) {
+	start := time.Unix(100, 0).UTC()
+	c := NewGraphCache[string, string](time.Hour)
+	c.applicationClock = func() time.Time { return start }
+	deadline := start.Add(time.Minute)
+	c.AddEdgeWithExpirationContribHLC("tail", "head", 1, time.Time{}, ContribID{}, hlc.Timestamp{})
+	c.AddEdgeWithExpirationContribHLC("tail", "head", -1, deadline, ContribID{}, hlc.Timestamp{})
+	if _, _, visible := c.edges.getDetailAt("tail", "head", start); visible {
+		t.Fatal("cancelling weights were visible")
+	}
+	if zero, _ := c.flushAt(start); zero != 0 {
+		t.Fatal("GC discarded a source that will become visible after decay")
+	}
+	c.mu.Lock()
+	c.migrateExpiredEdgeHLCToBarriersLocked(start)
+	c.mu.Unlock()
+	weight, expires, visible := c.edges.getDetailAt("tail", "head", deadline)
+	if !visible || weight != 1 || !expires.IsZero() {
+		t.Fatalf("weight at deadline = %v, expires=%v, visible=%t", weight, expires, visible)
 	}
 }

@@ -36,7 +36,7 @@ func receiptEdgeContributionDeleteCodecFixture(
 		t.Fatal("initial Add rejected")
 	}
 	call := receiptContributionDeleteCall(t, f.epoch, present, absent, present)
-	if _, err := f.contribution.Commit(context.Background(), call); err != nil {
+	if _, err := f.contribution.commitEdgeContributionDelete(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
 	entry := f.log.RetainedEntries()[0]
@@ -51,7 +51,6 @@ func cloneReceiptEdgeContributionDeleteCodecEnvelope(
 	e *edgeContributionDeleteReceiptEnvelope,
 ) *edgeContributionDeleteReceiptEnvelope {
 	copyOf := *e
-	copyOf.Mutation = proto.Clone(e.Mutation).(*pb.Mutation)
 	copyOf.OriginalKeys = append([]graphcache.EdgeContributionKey[string](nil), e.OriginalKeys...)
 	copyOf.Accepted = append([]graphcache.IndexedEdgeContributionDelete[string](nil), e.Accepted...)
 	copyOf.Receipts = cloneMutationReceipts(e.Receipts)
@@ -80,7 +79,7 @@ func TestReceiptEdgeContributionDeleteWALCodecRoundTrip(t *testing.T) {
 		!reflect.DeepEqual(got.OriginalKeys, want.OriginalKeys) ||
 		!reflect.DeepEqual(got.Accepted, want.Accepted) ||
 		!reflect.DeepEqual(got.Receipts, want.Receipts) ||
-		!proto.Equal(got.Mutation, want.Mutation) {
+		!proto.Equal(got.GraphMutation(), want.GraphMutation()) {
 		t.Fatalf("decoded envelope differs: %T %+v, want %+v", decoded, got, want)
 	}
 	if got.TombstoneExpiration.Location() != time.UTC {
@@ -127,9 +126,6 @@ func TestReceiptEdgeContributionDeleteWALCodecRejectsEnvelopeDrift(t *testing.T)
 		}},
 		{"accepted index order", func(e *edgeContributionDeleteReceiptEnvelope) {
 			e.Accepted[1].Index = e.Accepted[0].Index
-		}},
-		{"graph projection", func(e *edgeContributionDeleteReceiptEnvelope) {
-			e.Mutation.GetOp().GetDeleteEdgeContributions().Contributions[0].ContribId[0] ^= 1
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

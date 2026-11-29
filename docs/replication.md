@@ -162,10 +162,18 @@ whether re-applying an already-seen mutation is a no-op.
 |---|---|---|
 | `PutVertex(es)` | LWW-Register | Higher HLC wins; same HLC ⇒ higher origin ID wins (deterministic tiebreak). |
 | `AddEdge(s)` | G-Set of contributions above a reset floor | Each unique `ContribID` is an element at its own HLC. Re-apply = set-insert ⇒ no-op. A Put/Delete at HLC `R` removes rows at or before `R`; a later Add survives regardless of delivery order. Weight is the float32 sum of live rows in `(HLC, ContribID)` order. |
-| `PutEdge(s)` | LWW reset on `(tail, head)` | The greatest Put/Delete HLC is the reset floor. The Put supplies one base value and keeps every Add whose HLC is strictly greater than its own. Higher HLC wins; the origin ID is part of the HLC tiebreak. |
+| `PutEdge(s)` | LWW reset on `(tail, head)` | The greatest Put/Delete HLC is the reset floor. The Put replaces one reset source and keeps every Add whose HLC is strictly greater than its own. Higher HLC wins; the origin ID is part of the HLC tiebreak. |
 | `DeleteVertex(es)` | Tombstone (LWW) | A tombstone is itself an entry with HLC. Any `Put*` / `Add*` whose HLC < tombstone HLC is dropped. Tombstone TTL = D4. |
-| `DeleteEdge(s)` | Tombstone (LWW reset) on `(tail, head)` | Removes the base value and every Add at or before its HLC while preserving later Adds. The floor is retained for D4, including when later Adds make the edge live. |
-| `DeleteEdgeContribution(s)` | D4-bounded remove-wins set on `(tail, head, ContribID)` | Removes only the identified live Add row, never the Put base or a different Add ID. An accepted missing/duplicate target still retains its own D4 floor, so a delayed Add with that ID is suppressed while the floor lives; `existed` is true only at the request position that removed a live row. |
+| `DeleteEdge(s)` | Tombstone (LWW reset) on `(tail, head)` | Removes the reset source and every Add at or before its HLC while preserving later Adds. The floor is retained for D4, including when later Adds make the edge live. |
+| `DeleteEdgeContribution(s)` | D4-bounded remove-wins set on `(tail, head, ContribID)` | Removes only the identified live Add row, never the reset source or a different Add ID. An accepted missing/duplicate target still retains its own D4 floor, so a delayed Add with that ID is suppressed while the floor lives; `existed` is true only at the request position that removed a live row. |
+
+The stored Edge header carries the reset HLC and the local Add ordinal
+high-water mark. Each weight belongs to one Source row. At an equal HLC,
+the reset source sorts first, then local Adds in ordinal order and replicated
+Adds in contribution-ID order. Reads fold that sequence at their admitted
+TTL time. A born-expired Put retains its reset floor after its payload is
+gone. A Delete has its own D4 deadline, and an equal-HLC replay cannot renew it.
+
 
 The targeted API is separate from whole-edge `DeleteEdge(s)`; an omitted or
 zero ID must fail validation rather than silently widening a Delete. It
@@ -354,7 +362,7 @@ fails before commit while receipt evidence is retained, even after a graph
 Delete. A receipt-less retry after that Delete cannot prove the original
 result. A caller wishing to retract one row must persist its explicit
 `ContribID` before sending the Add (or have otherwise durably recorded the
-actual ID); an untracked/synthesized ID and the Put base cannot be selected
+actual ID); an untracked/synthesized ID and the reset source cannot be selected
 through `DeleteEdgeContribution(s)`. There is no per-contribution listing or
 global ID lookup. The target ID is distinct from the Delete's own receipt
 operation ID; deleting a row does not erase an existing Add receipt.
@@ -1457,7 +1465,7 @@ by workload/security leases and may stop during a partition. During a data parti
   sides combine by G-Set union when the partition heals. A targeted
   `DeleteEdgeContribution(s)` removes only its `(tail, head, ContribID)` row,
   even when that row's Add arrives after the Delete; the accepted per-ID D4
-  floor must reach the lagging side before expiry. Other Add IDs and Put bases
+  floor must reach the lagging side before expiry. Other Add IDs and reset sources
   are untouched.
 - For Put-only LWW/barrier histories, `Put*` writes converge to the higher-HLC
   outcome. The losing side's live value or accepted-expired floor is silently

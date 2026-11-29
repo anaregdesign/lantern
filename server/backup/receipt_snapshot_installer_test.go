@@ -44,11 +44,8 @@ func newReceiptSnapshotInstallerFixture(
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	replicationService, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	replicationService := runtime.Replication()
 	if err := runtime.CertifyInstallation(primary, replicationService); err != nil {
 		t.Fatal(err)
 	}

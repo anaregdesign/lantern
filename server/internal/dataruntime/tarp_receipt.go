@@ -282,7 +282,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err = rt.clock.RestoreFloor(hlc.Timestamp{WallNs: ms * int64(time.Millisecond), NodeID: db.NodeID()}); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	rt.receipt = &receiptServingRuntime{store: store, retired: slot, policy: policy, epoch: policy.Epoch, generation: cut.endpoint, operationAdmission: newReceiptOperationAdmission(), baselineCodec: config.BaselineCodec, defaultTTL: config.DefaultTTL, configureGraph: config.ConfigureGraph}
+	rt.receipt = &receiptServingRuntime{receiptLedger: &receiptLedger{store: store, retired: slot}, policy: policy, epoch: policy.Epoch, generation: cut.endpoint, operationAdmission: newReceiptOperationAdmission(), baselineCodec: config.BaselineCodec, defaultTTL: config.DefaultTTL, configureGraph: config.ConfigureGraph}
 	if cut.baselineDigest != ([32]byte{}) {
 		rt.receipt.committedBaseline = cut.baselineDigest
 	}

@@ -29,10 +29,7 @@ func replicationBindingFixture(t *testing.T, projection security.OperationalPoli
 	if err != nil {
 		t.Fatal(err)
 	}
-	replication, err := data.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	replication := data.Replication()
 	certified := runtimeCertified{valid: true, runtime: data, primary: primary, replication: replication}
 	return manager, authority, config, primary, certified, search
 }

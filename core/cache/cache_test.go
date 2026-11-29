@@ -583,17 +583,12 @@ func TestCache_DeleteMany(t *testing.T) {
 	}
 }
 
-func TestCache_DeleteManyWithOutcomes(t *testing.T) {
+func TestCache_DeleteManyRetainsRequestOrder(t *testing.T) {
 	c := NewCache[string, int](time.Minute)
 	c.Put("a", 1)
 	c.Put("b", 2)
-	removed, existed := c.DeleteManyWithOutcomes([]string{"a", "missing", "a", "b"})
-	if !reflect.DeepEqual(removed, []string{"a", "b"}) || !reflect.DeepEqual(existed, []bool{true, false, false, true}) {
-		t.Fatalf("DeleteManyWithOutcomes = (%v, %v)", removed, existed)
-	}
-	removed, existed = c.DeleteManyWithOutcomes(nil)
-	if removed != nil || existed == nil || len(existed) != 0 {
-		t.Fatalf("empty DeleteManyWithOutcomes = (%v, %v)", removed, existed)
+	if removed := c.DeleteMany([]string{"b", "missing", "b", "a"}); !reflect.DeepEqual(removed, []string{"b", "a"}) {
+		t.Fatalf("removed = %v, want [b a]", removed)
 	}
 }
 

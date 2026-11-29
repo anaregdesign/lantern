@@ -16,7 +16,7 @@ type storageResidency[S comparable, T any] struct {
 	fault               atomic.Pointer[error]
 	recoveryAt          time.Time
 	recoveryExpired     bool
-	sourceOrderVerified bool
+	sourceOrderVerified atomic.Bool
 	pending             storageSweep[S]
 	structuralCursor    storageStructuralCursor[S]
 	maintenance         func(func() error) error

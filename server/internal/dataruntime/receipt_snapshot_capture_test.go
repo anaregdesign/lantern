@@ -109,7 +109,7 @@ func TestReceiptWholeStateCaptureBlocksHeldWALAndCopiesReceipts(t *testing.T) {
 	}))
 	f.cache.AddEdgeWithExpiration("tail", "head", 1, time.Now().Add(time.Hour))
 	policy := receiptCapturePolicy(f.epoch)
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := f.service.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestReceiptWholeStateCaptureBlocksHeldWALAndCopiesReceipts(t *testing.T) {
 	call := receiptDeleteCall(t, f.epoch, graphcache.EdgeKey[string]{Tail: "tail", Head: "head"})
 	commitDone := make(chan error, 1)
 	go func() {
-		_, err := f.coordinator.Commit(context.Background(), call)
+		_, err := f.coordinator.commitEdgeDelete(context.Background(), call)
 		commitDone <- err
 	}()
 	waitReceiptTest(t, "WAL stage", entered)
@@ -212,7 +212,10 @@ func TestReceiptWholeStateCapturePreservesVertexReceiptKindsAndOpaqueResults(t *
 	service := NewExecutor(cache).
 		WithReplication(log, hlc.New(hlc.NodeID{0x62}, hlc.Options{}), nil).
 		WithTombstoneTTL(time.Hour)
-	source, err := NewReceiptWholeStateSource(service, store)
+	if err := service.BindReceiptStore(store); err != nil {
+		t.Fatal(err)
+	}
+	source, err := service.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +284,10 @@ func TestReceiptWholeStateCaptureReconcilesStoreClockIntoGraphCutoff(t *testing.
 	svc := NewExecutor(cache).
 		WithReplication(log, clock, nil).
 		WithTombstoneTTL(time.Hour)
-	source, err := NewReceiptWholeStateSource(svc, store)
+	if err := svc.BindReceiptStore(store); err != nil {
+		t.Fatal(err)
+	}
+	source, err := svc.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +305,7 @@ func TestReceiptWholeStateCaptureReconcilesStoreClockIntoGraphCutoff(t *testing.
 func TestReceiptWholeStateCaptureIncludesRetiredCatalogAtActiveHighWater(t *testing.T) {
 	f := newReceiptEdgeDeleteFixture(t, nil)
 	policy := receiptCapturePolicy(f.epoch)
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := f.service.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,7 +336,7 @@ func TestReceiptWholeStateCaptureIncludesRetiredCatalogAtActiveHighWater(t *test
 	}
 	mustReplaceRetiredCatalog(
 		t,
-		f.service.receiptRetiredCatalog,
+		f.service.ledger.retired,
 		policy,
 		active.ClockHighWaterMillis,
 		state,
@@ -375,9 +381,8 @@ func TestReceiptWholeStateCaptureRejectsRetiredClockAheadOfActiveStore(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.service.receiptRetiredCatalog = retired
 	f.coordinator.retired = retired
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := f.service.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,7 +411,10 @@ func TestReceiptWholeStateCaptureRejectsUnrepresentableClockHighWater(t *testing
 	svc := NewExecutor(cache).
 		WithReplication(log, clock, nil).
 		WithTombstoneTTL(time.Hour)
-	source, err := NewReceiptWholeStateSource(svc, store)
+	if err := svc.BindReceiptStore(store); err != nil {
+		t.Fatal(err)
+	}
+	source, err := svc.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,7 +434,7 @@ func TestReceiptWholeStateCaptureDefiniteAbortKeepsGraphAndCutoff(t *testing.T) 
 		t.Fatal(err)
 	}
 	call := receiptDeleteCall(t, f.epoch, graphcache.EdgeKey[string]{Tail: "tail", Head: "head"})
-	if _, err := f.coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
+	if _, err := f.coordinator.commitEdgeDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("definite WAL abort = %v", err)
 	}
 	after, err := receiptCaptureSource(t, f).Capture(context.Background(), policy)
@@ -476,11 +484,8 @@ func TestReceiptWholeStateSourceRejectsUnknownFormatBeforeCapture(t *testing.T) 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	replication, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	replication := runtime.Replication()
 	if err := runtime.CertifyInstallation(primary, replication); err != nil {
 		t.Fatal(err)
 	}
@@ -522,7 +527,7 @@ func TestReceiptWholeStateCaptureFailsClosed(t *testing.T) {
 		}, mutationreceipt.ErrInvalidSnapshot},
 		{"indeterminate WAL", receiptEdgeDeleteWALFunc(func(mutationlog.Entry) error { return errors.New("uncertain write") }), func(f *receiptEdgeDeleteFixture, _ *mutationreceipt.Config) {
 			call := receiptDeleteCall(t, f.epoch, graphcache.EdgeKey[string]{Tail: "tail", Head: "head"})
-			_, _ = f.coordinator.Commit(context.Background(), call)
+			_, _ = f.coordinator.commitEdgeDelete(context.Background(), call)
 		}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -587,7 +592,7 @@ func TestReceiptWholeStateCaptureFrameValuesAreDetached(t *testing.T) {
 // production Snapshot and backup, independently of an Edge Delete adapter.
 func receiptCaptureSource(t *testing.T, f receiptEdgeDeleteFixture) *ReceiptWholeStateSource {
 	t.Helper()
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := f.service.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -598,7 +603,7 @@ func TestReceiptWholeStateCaptureWithTailReservesInsideExactCut(t *testing.T) {
 	f := newReceiptEdgeDeleteFixture(t, nil)
 	source := receiptCaptureSource(t, f)
 	call := receiptDeleteCall(t, f.epoch, graphcache.EdgeKey[string]{Tail: "tail", Head: "head"})
-	if _, err := f.coordinator.Commit(t.Context(), call); err != nil {
+	if _, err := f.coordinator.commitEdgeDelete(t.Context(), call); err != nil {
 		t.Fatal(err)
 	}
 	nodeID := f.service.clock.NodeID()
@@ -641,7 +646,7 @@ func TestReceiptWholeStateCaptureWithTailReservesInsideExactCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.coordinator.Commit(t.Context(), call); err != nil {
+	if _, err := f.coordinator.commitEdgeDelete(t.Context(), call); err != nil {
 		t.Fatal(err)
 	}
 	select {

@@ -7,15 +7,6 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
-// addEdgeLocked applies additive edge semantics after auto-creating both
-// endpoint vertices. Caller must hold c.mu.
-func (c *GraphCache[S, T]) addEdgeLocked(tail, head S, w float32, expiration time.Time) {
-	c.ensureVertexLocked(tail, expiration)
-	c.ensureVertexLocked(head, expiration)
-	created, tailID, headID := c.edges.addWithExpiration(tail, head, w, expiration)
-	c.onEdgeAddedLocked(created, tailID, headID, head)
-}
-
 // addEdgeContribLocked applies additive edge semantics with optional
 // contribution dedup. An existing contribution must be checked before
 // auto-creating endpoints: one may have expired while its edge contribution
@@ -40,8 +31,8 @@ func (c *GraphCache[S, T]) addEdgeContribHLCModeLocked(tail, head S, w float32, 
 	created, tailID, headID, applied, effective := c.edges.addWithExpirationContribHLCAt(tail, head, w, expiration, contribID, ts, now)
 	if applied || created {
 		if !noEndpointCreation {
-			c.ensureVertexLocked(tail, expiration)
-			c.ensureVertexLocked(head, expiration)
+			c.ensureVertexLocked(tail, expiration, now)
+			c.ensureVertexLocked(head, expiration, now)
 		}
 		c.onEdgeAddedLocked(created, tailID, headID, head)
 	}
@@ -56,6 +47,7 @@ func (c *GraphCache[S, T]) addEdgeContribHLCModeLocked(tail, head S, w float32, 
 //
 // It returns ok=false — deferring to the slow path — in every case that the
 // slow path handles differently:
+//   - a compound graph read has pinned the edge weights,
 //   - dict is nil (test caches without interning),
 //   - either endpoint is absent or interned-but-not-both (pinBoth miss),
 //   - either endpoint is NOT live (expired-but-not-yet-flushed): the slow
@@ -98,7 +90,7 @@ func (c *GraphCache[S, T]) tryAddExistingEdgeContrib(tail, head S, w float32, ex
 		return false, 0, false
 	}
 	defer release()
-	if !c.vertices.Has(tail) || !c.vertices.Has(head) {
+	if !c.vertices.HasAt(tail, now) || !c.vertices.HasAt(head, now) {
 		return false, 0, false
 	}
 	return c.edges.addExistingContribByIDAt(tailID, headID, w, expiration, contribID, now)
@@ -130,8 +122,8 @@ func (c *GraphCache[S, T]) putEdgeModeLockedAt(tail, head S, w float32, expirati
 		return false
 	}
 	if !noEndpointCreation {
-		c.ensureVertexLocked(tail, expiration)
-		c.ensureVertexLocked(head, expiration)
+		c.ensureVertexLocked(tail, expiration, now)
+		c.ensureVertexLocked(head, expiration, now)
 	}
 	created, tailID, headID := c.edges.putWithExpiration(tail, head, w, expiration)
 	c.onEdgeAddedLocked(created, tailID, headID, head)
@@ -139,27 +131,20 @@ func (c *GraphCache[S, T]) putEdgeModeLockedAt(tail, head S, w float32, expirati
 	return true
 }
 
-// putEdgeHLCLocked applies a live replicated LWW Put after the caller checks
-// the complete causal floor. That preflight must reject losing writes before
-// this helper creates endpoint vertices; the weight-level HLC check remains a
-// defensive guard. Caller must hold c.mu.
-func (c *GraphCache[S, T]) putEdgeHLCLocked(tail, head S, w float32, expiration time.Time, ts hlc.Timestamp, derivedAggregate bool) bool {
-	return c.putEdgeHLCModeLocked(tail, head, w, expiration, ts, derivedAggregate, false)
-}
-
-func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expiration time.Time, ts hlc.Timestamp, derivedAggregate, noEndpointCreation bool) bool {
+func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expiration time.Time, ts hlc.Timestamp, derivedAggregate, noEndpointCreation bool, now time.Time) bool {
+	created, tailID, headID, applied := c.edges.putWithExpirationHLCMode(tail, head, w, expiration, ts, derivedAggregate, now)
+	if !applied {
+		return false
+	}
 	if !noEndpointCreation {
-		c.ensureVertexLocked(tail, expiration)
-		c.ensureVertexLocked(head, expiration)
+		c.ensureVertexLocked(tail, expiration, now)
+		c.ensureVertexLocked(head, expiration, now)
 	}
-	created, tailID, headID, applied := c.edges.putWithExpirationHLCMode(tail, head, w, expiration, ts, derivedAggregate)
 	if created {
-		c.onEdgeAddedLocked(created, tailID, headID, head)
+		c.onEdgeAddedLocked(true, tailID, headID, head)
 	}
-	if applied {
-		c.reconcileEdgeCausalUsageLocked(EdgeKey[S]{Tail: tail, Head: head})
-	}
-	return applied
+	c.reconcileEdgeCausalUsageLocked(EdgeKey[S]{Tail: tail, Head: head})
+	return true
 }
 
 // deleteEdgeLocked removes one edge and updates all edge-owned secondary

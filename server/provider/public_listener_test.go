@@ -25,11 +25,8 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 		t.Fatal(err)
 	}
 	defer cleanup()
-	primary := data.NewExecutor(nil)
-	rep, err := data.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := data.Executor()
+	rep := data.Replication()
 	limits := NetConfig{MaxRecvMsgBytes: 4 << 20, MaxSendMsgBytes: 4 << 20}
 	cert, err := NewRuntimeCertified(data, primary, rep, limits)
 	if err != nil {
@@ -78,7 +75,7 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 			}
 		})
 	}
-	foreign := data.NewExecutor(nil)
+	foreign := dataruntime.NewExecutor(data.GraphCache())
 	if _, err := NewPublicLanternListener(server.Listener, limits, TLSConfig{}, ObservabilityConfig{}, CORSConfig{}, foreign, runtime, ChangeConfig{}, validator, rateOwner, nil, nil, slowOwner, NewHealthChecker(), logger, public, recovery); err == nil {
 		t.Fatal("different service accepted certification")
 	}

@@ -416,8 +416,42 @@ func TestDataBoundarySchemaCoverage(t *testing.T) {
 	if len(publicDataRequests) != service.Methods().Len() {
 		t.Fatal("public namespace boundary does not cover every RPC")
 	}
+	// Every newly reachable string requires an explicit namespace decision.
+	// Keep the opaque list in the test so the runtime only visits mapped fields.
+	opaque := map[protoreflect.FullName]bool{
+		"graph.v1.Vertex.string":                   true,
+		"graph.v1.SearchVerticesRequest.query":     true,
+		"graph.v1.GetServerStatusResponse.version": true, "graph.v1.GetServerStatusResponse.go_version": true,
+		"graph.v1.GetReplicationStatusResponse.node_id": true,
+		"graph.v1.ReplicationPeer.address":              true, "graph.v1.ReplicationPeer.error": true,
+		"graph.v1.SearchCapabilities.analyzer_version": true, "graph.v1.SearchCapabilities.projection_version": true,
+		"graph.v1.SearchCapabilities.config_fingerprint": true,
+	}
+	visited := map[protoreflect.FullName]bool{}
+	var checkFields func(protoreflect.MessageDescriptor)
+	checkFields = func(m protoreflect.MessageDescriptor) {
+		if visited[m.FullName()] {
+			return
+		}
+		visited[m.FullName()] = true
+		for i := range m.Fields().Len() {
+			f := m.Fields().Get(i)
+			if f.Kind() == protoreflect.MessageKind {
+				checkFields(f.Message())
+				continue
+			}
+			if f.Kind() == protoreflect.StringKind {
+				_, mapped := dataIdentityFields[m.FullName()][f.Name()]
+				if mapped == opaque[f.FullName()] {
+					t.Errorf("classify %s as either a data field or an opaque string", f.FullName())
+				}
+			}
+		}
+	}
 	for i := range service.Methods().Len() {
 		method := service.Methods().Get(i)
+		checkFields(method.Input())
+		checkFields(method.Output())
 		if !publicDataRequests[method.Input().Name()] {
 			t.Errorf("missing RPC namespace boundary: %s", method.Name())
 		}

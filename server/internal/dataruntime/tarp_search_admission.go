@@ -57,7 +57,7 @@ func (p searchPostimages) documents(project func(string, *pb.Vertex) search.Docu
 		for _, key := range p.keys {
 			doc := search.DiskDocument{Key: key}
 			if value := p.changed[key]; value != nil {
-				vertex, err := p.rows.DecodeVertexPostimage(value)
+				vertex, err := p.rows.DecodeVertexPostimage(key, value)
 				if err != nil {
 					yield(search.DiskDocument{}, err)
 					return

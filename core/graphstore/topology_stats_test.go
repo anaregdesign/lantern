@@ -33,9 +33,9 @@ func TestTopologyStatsCoCommitFinalBucketTransitions(t *testing.T) {
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
 		return errors.Join(
 			rows.PutEdge(w, gen, loop, Edge{}),
-			rows.PutEdge(w, gen, ab, Edge{Base: &Source{Weight: 1}}),
+			putResetForTest(rows, w, gen, ab, Edge{}, Source{Weight: 1}),
 			rows.PutEdge(w, gen, cb, Edge{}),
-			rows.PutEdge(w, gen, ab, Edge{Base: &Source{Weight: -1}}),
+			putResetForTest(rows, w, gen, ab, Edge{}, Source{Weight: -1}),
 		)
 	}); err != nil {
 		t.Fatal(err)

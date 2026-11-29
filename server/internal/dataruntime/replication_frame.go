@@ -146,8 +146,8 @@ func (s *Executor) replicationFrameCapacityError(err error) error {
 
 func (s *Executor) validateReplicationFrame(op mutationlog.MutationOp) error {
 	limit := 0
-	if s.replicationFrameCertified {
-		limit = s.replicationSendMaxBytes
+	if s.frames != nil {
+		limit = s.frames.maxBytes
 	}
 	if _, err := validateReplicationFrameSize(op, limit); err != nil {
 		var sizeErr *replicationFrameSizeError

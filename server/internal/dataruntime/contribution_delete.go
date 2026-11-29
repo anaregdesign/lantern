@@ -9,13 +9,12 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
 // A graph-first mutation can still own an applied postimage missing from the
 // durable cut. Preserve the applied-view path until its exact append repairs it.
-func (s *Executor) storedContributionDeleteGraphLocked() *graphcache.GraphCache[string, *pb.Vertex] {
+func (s *Executor) storedEdgeDeleteGraphLocked() *graphcache.GraphCache[string, *pb.Vertex] {
 	if s.log == nil || s.runtime == nil || s.runtime.tarp == nil {
 		return nil
 	}
@@ -26,35 +25,37 @@ func (s *Executor) storedContributionDeleteGraphLocked() *graphcache.GraphCache[
 	return graph
 }
 
-func (s *Executor) commitLocalStoredContributionDelete(
-	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], keys []graphcache.EdgeContributionKey[string],
+func (s *Executor) commitLocalStoredDelete(
+	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex],
 	op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time,
-) (*pb.DeleteEdgeContributionsResponse, error) {
+) ([]bool, int32, error) {
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
 	publication := stagedPublication{service: s}
 	defer publication.failClosedOnPanic()
-	stage, err := graph.PrepareStoredEdgeContributionDelete(ctx, keys, ts, expiration)
+	stage, err := prepareStoredDelete(ctx, graph, op, ts, expiration, true)
 	if err != nil {
-		return nil, writeError(err)
+		return nil, 0, err
 	}
 	defer stage.Abort()
 	result := stage.Result()
-	deleted, err := checkedDeleteOutcomes(result.Existed, len(keys))
+	existed := result.Existed()
+	count, _ := graphDeleteRequestCount(&pb.Mutation{Op: op})
+	deleted, err := checkedDeleteOutcomes(existed, count)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	effect, err := s.newLocalGraphDeleteEffectLocked(op, ts, expiration, contributionDeleteAcceptedIndexes(result))
+	effect, err := s.newLocalGraphDeleteEffectLocked(op, ts, expiration, result.AcceptedIndexes())
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if err := publication.commitStoredContributionDelete(ctx, stage, effect, ts); err != nil {
-		return nil, err
+	if err := publication.commitStoredDelete(ctx, stage, effect, ts); err != nil {
+		return nil, 0, err
 	}
 	if s.onAppend != nil {
 		s.onAppend()
 	}
-	return &pb.DeleteEdgeContributionsResponse{Deleted: deleted, Existed: result.Existed}, nil
+	return existed, deleted, nil
 }
 
 func edgeContributionDeleteMutationKeys(op *pb.MutationOp) ([]graphcache.EdgeContributionKey[string], string, error) {
@@ -79,15 +80,24 @@ func edgeContributionDeleteMutationKeys(op *pb.MutationOp) ([]graphcache.EdgeCon
 
 // An empty name leaves an unsupported mutation or dirty cut on the existing
 // path. An admitted durable stage only advances the origin after WAL success.
-func (s *Executor) commitReplicatedStoredContributionDelete(ctx context.Context, m *pb.Mutation) (string, error) {
-	keys, name, err := edgeContributionDeleteMutationKeys(m.GetOp())
-	if err != nil {
-		return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
-	}
-	if name == "" {
+func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutation) (string, error) {
+	var name string
+	switch m.GetOp().GetOp().(type) {
+	case *pb.MutationOp_DeleteEdge:
+		name = "DeleteEdge"
+	case *pb.MutationOp_DeleteEdges:
+		name = "DeleteEdges"
+	case *pb.MutationOp_DeleteEdgeContribution:
+		name = "DeleteEdgeContribution"
+	case *pb.MutationOp_DeleteEdgeContributions:
+		name = "DeleteEdgeContributions"
+	default:
 		return "", nil
 	}
-	graph := s.storedContributionDeleteGraphLocked()
+	if s.tombstoneTTL <= 0 {
+		return "", nil
+	}
+	graph := s.storedEdgeDeleteGraphLocked()
 	if graph == nil {
 		return "", nil
 	}
@@ -100,37 +110,70 @@ func (s *Executor) commitReplicatedStoredContributionDelete(ctx context.Context,
 	defer s.receiptOriginCutMu.Unlock()
 	publication := stagedPublication{service: s}
 	defer publication.failClosedOnPanic()
-	stage, err := graph.PrepareStoredReplicatedEdgeContributionDelete(ctx, keys, ts, expiration)
+	stage, err := prepareStoredDelete(ctx, graph, m.GetOp(), ts, expiration, false)
 	if err != nil {
-		return "", writeError(err)
+		return "", err
 	}
 	defer stage.Abort()
-	effect, err := newGraphDeleteEffectEnvelope(m, contributionDeleteAcceptedIndexes(stage.Result()))
+	effect, err := newGraphDeleteEffectEnvelope(m, stage.Result().AcceptedIndexes())
 	if err != nil {
 		return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 	}
-	if err := publication.commitStoredContributionDelete(ctx, stage, effect, ts); err != nil {
+	if err := publication.commitStoredDelete(ctx, stage, effect, ts); err != nil {
 		return "", err
 	}
 	return name, nil
 }
 
-func contributionDeleteAcceptedIndexes(result graphcache.EdgeContributionDeleteStageResult[string]) []int {
-	indexes := make([]int, len(result.Accepted))
-	for i, item := range result.Accepted {
-		indexes[i] = item.Index
-	}
-	return indexes
+type storedDeleteStage interface {
+	stagedGraph
+	Apply()
+	Result() graphcache.DeleteOutcomes
 }
 
-func (p *stagedPublication) commitStoredContributionDelete(
-	ctx context.Context, stage *graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex],
+func prepareStoredDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time, local bool) (storedDeleteStage, error) {
+	var keys []graphcache.EdgeKey[string]
+	switch req := op.GetOp().(type) {
+	case *pb.MutationOp_DeleteEdge:
+		keys = []graphcache.EdgeKey[string]{{Tail: req.DeleteEdge.GetTail(), Head: req.DeleteEdge.GetHead()}}
+	case *pb.MutationOp_DeleteEdges:
+		keys = make([]graphcache.EdgeKey[string], 0, len(req.DeleteEdges.GetEdges()))
+		for _, edge := range req.DeleteEdges.GetEdges() {
+			keys = append(keys, graphcache.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()})
+		}
+	case *pb.MutationOp_DeleteEdgeContribution, *pb.MutationOp_DeleteEdgeContributions:
+		ids, _, err := edgeContributionDeleteMutationKeys(op)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		var stage storedDeleteStage
+		if local {
+			stage, err = graph.PrepareStoredEdgeContributionDelete(ctx, ids, ts, expiration)
+		} else {
+			stage, err = graph.PrepareStoredReplicatedEdgeContributionDelete(ctx, ids, ts, expiration)
+		}
+		if err != nil {
+			return nil, writeError(err)
+		}
+		return stage, nil
+	default:
+		return nil, errors.New("unsupported stored Edge Delete")
+	}
+	stage, err := graph.PrepareStoredEdgeDelete(ctx, keys, ts, expiration, local)
+	if err != nil {
+		return nil, writeError(err)
+	}
+	return stage, nil
+}
+
+func (p *stagedPublication) commitStoredDelete(
+	ctx context.Context, stage storedDeleteStage,
 	effect *graphDeleteEffectEnvelope, ts hlc.Timestamp,
 ) error {
 	m := effect.GraphMutation()
 	originTx, ok := p.service.origins.stageNext(hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
 	if !ok {
-		return connect.NewError(connect.CodeInternal, errors.New("contribution Delete could not stage contiguous origin sequence"))
+		return connect.NewError(connect.CodeInternal, errors.New("edge Delete could not stage contiguous origin sequence"))
 	}
 	defer originTx.Abort()
 	if err := ctx.Err(); err != nil {
@@ -138,10 +181,7 @@ func (p *stagedPublication) commitStoredContributionDelete(
 	}
 	stage.Apply()
 	if err := p.commit(effect, ts, nil, stage.Commit, originTx, stage); err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return connect.NewError(connect.CodeUnavailable, err)
+		return err
 	}
 	return nil
 }

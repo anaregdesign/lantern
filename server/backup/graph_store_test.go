@@ -45,7 +45,7 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	svc := rt.NewExecutor(nil)
+	svc := rt.Executor()
 	cfg := Config{NamespaceFormat: keyspace.Version, Dir: t.TempDir(), InstanceID: "nodeA", Interval: time.Hour, Retain: 2, RestoreOnStart: true, RestoreRequired: true}
 	b := NewGraphStore(svc, db, cfg, nil, nil)
 	put := func(value string) {

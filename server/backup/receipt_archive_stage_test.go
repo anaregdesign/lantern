@@ -170,7 +170,10 @@ func TestReceiptWholeStateArchiveStageReconstructsCausalGraphAndIndexes(t *testi
 	log := mutationlog.New(mutationlog.Options{Capacity: 32})
 	defer func() { _ = log.Close() }()
 	svc := dataruntime.NewExecutor(cache).WithReplication(log, hlc.New(hlc.NodeID{0x72}, hlc.Options{}), nil).WithTombstoneTTL(time.Hour)
-	source, err := dataruntime.NewReceiptWholeStateSource(svc, store)
+	if err := svc.BindReceiptStore(store); err != nil {
+		t.Fatal(err)
+	}
+	source, err := svc.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}

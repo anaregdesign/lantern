@@ -89,10 +89,7 @@ func operationalPublicTestSearch(t *testing.T, manager *ManagedOperationalRuntim
 func operationalPublicTestDataCertification(t *testing.T, manager *ManagedOperationalRuntime, primary *dataruntime.Executor) runtimeCertified {
 	t.Helper()
 	data := manager.runtime.data
-	peer, err := data.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	peer := data.Replication()
 	certified, err := NewRuntimeCertified(data, primary, peer, NetConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +142,7 @@ func TestManagedOperationalCertificationRefusesMissingPreparedOwner(t *testing.T
 	manager.runtime.mode = "off"
 	manager.runtime.managedOperational = manager
 	manager.runtime.data = securityDataFixture(t)
-	primary := manager.runtime.data.NewExecutor(nil)
+	primary := manager.runtime.data.Executor()
 	cfg, err := LoadConfig(envconfig.NewReader(nil))
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +167,8 @@ func TestManagedOperationalCertificationRefusesMissingPreparedOwner(t *testing.T
 
 func TestManagedOperationalCertificationRequiresExactOwners(t *testing.T) {
 	runtime := &SecurityRuntime{mode: "off", data: securityDataFixture(t)}
-	primary := runtime.data.NewExecutor(nil)
+	primary := runtime.data.Executor()
+	foreign := dataruntime.NewExecutor(runtime.data.GraphCache())
 	cfg, err := LoadConfig(envconfig.NewReader(nil))
 	if err != nil {
 		t.Fatal(err)
@@ -233,7 +231,7 @@ func TestManagedOperationalCertificationRequiresExactOwners(t *testing.T) {
 	manager.rate = registered
 	for name, change := range map[string]func(*ManagedRequestRuntime){
 		"manager":  func(r *ManagedRequestRuntime) { r.manager = &ManagedOperationalRuntime{} },
-		"executor": func(r *ManagedRequestRuntime) { r.executor = runtime.data.NewExecutor(nil) },
+		"executor": func(r *ManagedRequestRuntime) { r.executor = foreign },
 		"owner": func(r *ManagedRequestRuntime) {
 			r.owner = dataruntime.NewBootstrapRequestPolicyOwner(r.owner.RequestPolicySnapshot().Policy)
 		},
@@ -249,8 +247,8 @@ func TestManagedOperationalCertificationRequiresExactOwners(t *testing.T) {
 			}
 		})
 	}
-	if _, err := NewManagedOperationalCertified(t.Context(), runtime, manager, runtime.data.NewExecutor(nil), group, rate, request, backupMarker, capacityMarker, lifecycleMarker, searchMarker, replicationMarker); err == nil {
-		t.Fatal("equal-runtime foreign primary certified")
+	if _, err := NewManagedOperationalCertified(t.Context(), runtime, manager, foreign, group, rate, request, backupMarker, capacityMarker, lifecycleMarker, searchMarker, replicationMarker); err == nil {
+		t.Fatal("detached primary on the same graph certified")
 	}
 	if _, err := NewManagedOperationalCertified(t.Context(), runtime, manager, primary, group, rate, nil, backupMarker, capacityMarker, lifecycleMarker, searchMarker, replicationMarker); err == nil {
 		t.Fatal("absent Request resource certified")
@@ -276,7 +274,7 @@ func TestManagedOperationalCertificationRequiresExactOwners(t *testing.T) {
 		"manager":       func(c *managedBackupCertified) { c.manager = &ManagedOperationalRuntime{} },
 		"missing owner": func(c *managedBackupCertified) { c.owner = nil },
 		"foreign owner": func(c *managedBackupCertified) {
-			c.owner = backup.NewGraphStore(runtime.data.NewExecutor(nil), runtime.data.GraphStore(), cfg.Backup, nil, nil)
+			c.owner = backup.NewGraphStore(foreign, runtime.data.GraphStore(), cfg.Backup, nil, nil)
 		},
 		"missing adapter": func(c *managedBackupCertified) { c.adapter = nil },
 		"foreign adapter": func(c *managedBackupCertified) { c.adapter = &managedBackupRuntime{owner: c.owner} },
@@ -353,7 +351,7 @@ func TestManagedOperationalCertificationRequiresExactOwners(t *testing.T) {
 	manager.lifecycle = lifecycleEntry
 	for name, change := range map[string]func(*managedSearchCertified){
 		"manager":              func(c *managedSearchCertified) { c.manager = &ManagedOperationalRuntime{} },
-		"primary":              func(c *managedSearchCertified) { c.primary = runtime.data.NewExecutor(nil) },
+		"primary":              func(c *managedSearchCertified) { c.primary = foreign },
 		"missing runtime":      func(c *managedSearchCertified) { c.runtime = nil },
 		"foreign runtime":      func(c *managedSearchCertified) { c.runtime = &ManagedSearchRuntime{manager: manager, primary: primary} },
 		"missing installation": func(c *managedSearchCertified) { c.installation = dataruntime.SearchPolicyInstallation{} },
@@ -374,7 +372,7 @@ func TestManagedOperationalCertificationRequiresExactOwners(t *testing.T) {
 	manager.search = searchEntry
 	for name, change := range map[string]func(*managedReplicationCertified){
 		"manager":              func(c *managedReplicationCertified) { c.manager = &ManagedOperationalRuntime{} },
-		"primary":              func(c *managedReplicationCertified) { c.primary = runtime.data.NewExecutor(nil) },
+		"primary":              func(c *managedReplicationCertified) { c.primary = foreign },
 		"missing owner":        func(c *managedReplicationCertified) { c.owner = nil },
 		"foreign owner":        func(c *managedReplicationCertified) { copied := *c.owner; c.owner = &copied },
 		"missing Pump":         func(c *managedReplicationCertified) { c.pump = nil },
@@ -409,7 +407,7 @@ func TestManagedOperationalCertificationKeepsInvalidRateAvailableForRepair(t *te
 				t.Fatal(err)
 			}
 			runtime := &SecurityRuntime{mode: "off", data: securityDataFixture(t)}
-			primary := runtime.data.NewExecutor(nil)
+			primary := runtime.data.Executor()
 			manager, err := NewManagedOperationalRuntime(t.Context(), runtime, NewOperationalBootstrapConfig(cfg))
 			if err != nil {
 				t.Fatal(err)

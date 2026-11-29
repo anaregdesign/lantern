@@ -50,7 +50,7 @@ func wireReceiptVertexDeleteFixture(t *testing.T) *vertexDeleteReceiptEnvelope {
 		},
 		Receipts: receipts,
 	}
-	envelope.Mutation = receiptVertexDeleteGraphMutation(envelope)
+
 	return envelope
 }
 
@@ -169,9 +169,6 @@ func TestReceiptVertexDeleteWireProducerAndCanonicalCodecFailClosed(t *testing.T
 			e.Receipts[0].ContribID[0] = 1
 		}},
 		{"duplicate ID", func(e *vertexDeleteReceiptEnvelope) { e.Receipts[1].ID = e.Receipts[0].ID }},
-		{"graph projection drift", func(e *vertexDeleteReceiptEnvelope) {
-			e.Mutation.GetOp().GetDeleteVertices().Keys[0] = "different"
-		}},
 		{"accepted order", func(e *vertexDeleteReceiptEnvelope) {
 			e.Accepted = append(e.Accepted, e.Accepted[0])
 		}},
@@ -276,7 +273,7 @@ func TestReceiptVertexDeleteApplyRejectsMixedGroupsWithoutMutation(t *testing.T)
 	origin := newReceiptVertexDeleteFixture(t, nil, hlc.NodeID{0xb1}, 8, nil)
 	remote := newReceiptVertexDeleteFixture(t, nil, hlc.NodeID{0xb2}, 8, nil)
 	call := receiptVertexDeleteTestCall(t, origin.epoch, 0x72, "first", "second")
-	if _, err := origin.coordinator.Commit(context.Background(), call); err != nil {
+	if _, err := origin.coordinator.commitVertexDelete(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
 	wire, err := origin.log.RetainedEntries()[0].Op.(*vertexDeleteReceiptEnvelope).ReplicationMutation()

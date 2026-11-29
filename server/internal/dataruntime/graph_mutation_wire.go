@@ -21,24 +21,57 @@ const graphMutationMaxBytes = 1 << 20
 
 var errGraphMutation = errors.New("service: invalid mixed graph mutation")
 
+// graphMutationEnvelope keeps the originating request, its receipt decisions,
+// and this replica's accepted projection. The generated WAL/relay message is detached.
 type graphMutationEnvelope struct {
-	Mutation *pb.Mutation
-	Receipts []mutationreceipt.Receipt
+	admittedGraphHeader
+	Original           []*pb.GraphMutationItem
+	OriginEdgeAccepted []bool
+	Receipts           []mutationreceipt.Receipt
+	Projection         []*pb.GraphMutationProjection
 }
 
-func (e *graphMutationEnvelope) GraphMutation() *pb.Mutation { return e.Mutation }
+func (e *graphMutationEnvelope) wire() (*pb.Mutation, error) {
+	if e == nil || len(e.Original) == 0 || len(e.Receipts) != len(e.Original) || len(e.OriginEdgeAccepted) != len(e.Original) {
+		return nil, errGraphMutation
+	}
+	call := &pb.ReplicatedGraphMutation{
+		Version: 1, DeploymentEpoch: e.Epoch[:], PolicyFingerprint: e.PolicyFingerprint[:],
+		Items: make([]*pb.ReplicatedGraphMutationItem, len(e.Original)), Projection: e.Projection,
+	}
+	for i, item := range e.Original {
+		receipt := e.Receipts[i]
+		row, err := receiptStatusProto(receipt.ID, mutationreceipt.Observation{Status: mutationreceipt.Confirmed, Receipt: receipt})
+		if err != nil {
+			return nil, err
+		}
+		call.Items[i] = &pb.ReplicatedGraphMutationItem{
+			Original: item, Receipt: row.Receipt,
+			LifecycleReduced: receipt.LifecycleReduction, EdgeAccepted: e.OriginEdgeAccepted[i],
+		}
+	}
+	return e.mutation(&pb.MutationOp{Op: &pb.MutationOp_GraphMutation{GraphMutation: call}}), nil
+}
+
+func (e *graphMutationEnvelope) GraphMutation() *pb.Mutation {
+	m, err := e.ReplicationMutation()
+	if err != nil {
+		return nil
+	}
+	return m
+}
 func (e *graphMutationEnvelope) ReplicationMutation() (*pb.Mutation, error) {
-	if _, err := decodeGraphMutation(e.Mutation); err != nil {
+	m, err := e.wire()
+	if err != nil {
 		return nil, err
 	}
-	return proto.Clone(e.Mutation).(*pb.Mutation), nil
+	return proto.Clone(m).(*pb.Mutation), nil
 }
 func (e *graphMutationEnvelope) replicationFrameSize() (int, error) {
-	if _, err := decodeGraphMutation(e.Mutation); err != nil {
-		return 0, err
+	if e == nil || e.wireSize <= 0 {
+		return 0, errGraphMutation
 	}
-	// One length-delimited SubscribeResponse.mutation with a bounded varint.
-	return protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(e.Mutation)), nil
+	return protowire.SizeTag(1) + protowire.SizeBytes(e.wireSize), nil
 }
 
 func graphMutationDigest(item *pb.GraphMutationItem, namespace string) ([32]byte, mutationreceipt.Kind, error) {
@@ -144,7 +177,16 @@ func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &graphMutationEnvelope{Mutation: m, Receipts: make([]mutationreceipt.Receipt, len(original))}
+	e := &graphMutationEnvelope{
+		admittedGraphHeader: admittedGraphHeader{
+			NamespaceFormat: m.GetNamespaceFormat(), Origin: origin, OriginSeq: m.GetSeq(),
+			HLC: hlcFromProto(m.GetHlc()), Epoch: epoch, PolicyFingerprint: policy, wireSize: proto.Size(m),
+		},
+		Original:           original,
+		OriginEdgeAccepted: make([]bool, len(original)),
+		Receipts:           make([]mutationreceipt.Receipt, len(original)),
+	}
+
 	var group mutationreceipt.GroupID
 	seen := make(map[mutationreceipt.ID]bool, len(original))
 	var retention int64
@@ -168,6 +210,7 @@ func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 			return nil, err
 		}
 		r.LifecycleReduction = item.GetLifecycleReduced()
+		e.OriginEdgeAccepted[i] = item.GetEdgeAccepted()
 		if i == 0 {
 			group = r.Group
 		}
@@ -212,46 +255,80 @@ func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 			copy(r.ContribID[:], original[i].GetAddEdge().GetContribId())
 		}
 	}
+	if err := e.validateProjection(call.GetProjection()); err != nil {
+		return nil, err
+	}
+	// Detach only the accepted envelope after all input and projection checks.
+	for i, item := range e.Original {
+		e.Original[i] = proto.Clone(item).(*pb.GraphMutationItem)
+	}
+	e.Projection = make([]*pb.GraphMutationProjection, len(call.GetProjection()))
+	for i, v := range call.GetProjection() {
+		e.Projection[i] = proto.Clone(v).(*pb.GraphMutationProjection)
+	}
+	return e, nil
+}
+
+func (e *graphMutationEnvelope) validateProjection(projection []*pb.GraphMutationProjection) error {
 	previous := -1
-	for _, effect := range call.GetProjection() {
+	for _, effect := range projection {
 		if effect == nil || nilOneofWrapper(effect.GetEffect()) {
-			return nil, errGraphMutation
+			return errGraphMutation
 		}
 		i := int(effect.GetItemIndex())
-		if i <= previous || i >= len(original) {
-			return nil, errGraphMutation
+		if i <= previous || i >= len(e.Original) {
+			return errGraphMutation
 		}
 		previous = i
 		switch applied := effect.GetEffect().(type) {
 		case *pb.GraphMutationProjection_PutVertex:
-			if i >= vertexCount || applied.PutVertex == nil || nilOneofWrapper(applied.PutVertex.GetOutcome()) {
-				return nil, errGraphMutation
+			if e.Receipts[i].Kind != mutationreceipt.PutVertex || applied.PutVertex == nil || nilOneofWrapper(applied.PutVertex.GetOutcome()) {
+				return errGraphMutation
 			}
 			outcome := pb.PutOutcome(e.Receipts[i].Result[0])
 			if outcome == pb.PutOutcome_PUT_OUTCOME_SUPERSEDED {
-				return nil, errGraphMutation
+				return errGraphMutation
 			}
 			switch v := applied.PutVertex.GetOutcome().(type) {
 			case *pb.ReplicatedPutVertex_Live:
-				if outcome != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE || !proto.Equal(v.Live, original[i].GetPutVertex()) {
-					return nil, errGraphMutation
+				if outcome != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE || !proto.Equal(v.Live, e.Original[i].GetPutVertex()) {
+					return errGraphMutation
 				}
 			case *pb.ReplicatedPutVertex_CausalBarrier:
-				if v.CausalBarrier == nil || v.CausalBarrier.GetKey() != original[i].GetPutVertex().GetKey() || (outcome == pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE && original[i].GetPutVertex().GetExpiration() == nil) {
-					return nil, errGraphMutation
+				if v.CausalBarrier == nil || v.CausalBarrier.GetKey() != e.Original[i].GetPutVertex().GetKey() || (outcome == pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE && e.Original[i].GetPutVertex().GetExpiration() == nil) {
+					return errGraphMutation
 				}
 			default:
-				return nil, errGraphMutation
+				return errGraphMutation
 			}
 		case *pb.GraphMutationProjection_AddEdge:
-			if i < vertexCount || !applied.AddEdge || !call.GetItems()[i].GetEdgeAccepted() {
-				return nil, errGraphMutation
+			if e.Receipts[i].Kind != mutationreceipt.AddEdge || !applied.AddEdge || !e.OriginEdgeAccepted[i] {
+				return errGraphMutation
 			}
 		default:
-			return nil, errGraphMutation
+			return errGraphMutation
 		}
 	}
-	return e, nil
+	return nil
+}
+
+// The receiver owns its new projection. The immutable origin evidence can be
+// shared by retries and maximal-frame checks without redecoding the receipt group.
+func (e *graphMutationEnvelope) withProjection(projection []*pb.GraphMutationProjection) (*graphMutationEnvelope, error) {
+	if err := e.validateProjection(projection); err != nil {
+		return nil, err
+	}
+	local := *e
+	local.Projection = projection
+	m, err := local.wire()
+	if err != nil {
+		return nil, err
+	}
+	local.wireSize = proto.Size(m)
+	if local.wireSize > graphMutationMaxBytes-receiptWALUnionHeaderSize {
+		return nil, errGraphMutation
+	}
+	return &local, nil
 }
 
 func encodeGraphMutationWAL(op mutationlog.MutationOp) ([]byte, error) {
@@ -259,19 +336,11 @@ func encodeGraphMutationWAL(op mutationlog.MutationOp) ([]byte, error) {
 	if !ok || e == nil {
 		return nil, errGraphMutation
 	}
-	validated, err := decodeGraphMutation(e.Mutation)
+	m, err := e.wire()
 	if err != nil {
 		return nil, err
 	}
-	if len(e.Receipts) != len(validated.Receipts) {
-		return nil, errGraphMutation
-	}
-	for i := range e.Receipts {
-		if !sameReceiptWALDecision(e.Receipts[i], validated.Receipts[i]) {
-			return nil, errGraphMutation
-		}
-	}
-	return (proto.MarshalOptions{Deterministic: true}).Marshal(e.Mutation)
+	return (proto.MarshalOptions{Deterministic: true}).Marshal(m)
 }
 
 func decodeGraphMutationWAL(raw []byte) (mutationlog.MutationOp, error) {
@@ -301,17 +370,17 @@ func graphMutationEffects(e *graphMutationEnvelope, projection bool) ([]graphcac
 	var vertices []graphcache.VertexItem[string, *pb.Vertex]
 	var vi, ei []int
 	var edges []graphcache.EdgeItem[string]
-	call := e.Mutation.GetOp().GetGraphMutation()
-	selected := make(map[int]*pb.GraphMutationProjection, len(call.GetProjection()))
-	for _, effect := range call.GetProjection() {
-		selected[int(effect.GetItemIndex())] = effect
-	}
-	for i, item := range call.GetItems() {
-		effect, ok := selected[i]
-		if projection && !ok {
-			continue
+	next := 0
+	for i, item := range e.Original {
+		var effect *pb.GraphMutationProjection
+		if projection {
+			if next == len(e.Projection) || int(e.Projection[next].GetItemIndex()) != i {
+				continue
+			}
+			effect = e.Projection[next]
+			next++
 		}
-		if v := item.GetOriginal().GetPutVertex(); v != nil {
+		if v := item.GetPutVertex(); v != nil {
 			outcome := pb.PutOutcome(e.Receipts[i].Result[0])
 			if outcome == pb.PutOutcome_PUT_OUTCOME_SUPERSEDED {
 				continue
@@ -327,24 +396,27 @@ func graphMutationEffects(e *graphMutationEnvelope, projection bool) ([]graphcac
 			}
 			vertices = append(vertices, graph)
 			vi = append(vi, i)
-		} else if item.GetEdgeAccepted() {
-			add := item.GetOriginal().GetAddEdge()
+		} else if e.OriginEdgeAccepted[i] {
+			add := item.GetAddEdge()
 			v := add.GetEdge()
 			var id graphcache.ContribID
 			copy(id[:], add.GetContribId())
-			edges = append(edges, graphcache.EdgeItem[string]{Tail: v.GetTail(), Head: v.GetHead(), Weight: v.GetWeight(), Expiration: prototime.Expiration(v.GetExpiration()), ContribID: id, NoEndpointCreation: true})
+			edges = append(edges, graphcache.EdgeItem[string]{
+				Tail: v.GetTail(), Head: v.GetHead(), Weight: v.GetWeight(),
+				Expiration: prototime.Expiration(v.GetExpiration()), ContribID: id, NoEndpointCreation: true,
+			})
 			ei = append(ei, i)
 		}
 	}
 	return vertices, vi, edges, ei
 }
 
-func graphMutationProjection(result graphcache.GraphMutationResult[string, *pb.Vertex], vi, ei []int) ([]*pb.GraphMutationProjection, error) {
-	accepted, err := normalizedVertexPutAccepted(result.Vertices.Accepted, vi)
+func graphMutationProjection(result graphcache.GraphMutationResult, vertices []graphcache.VertexItem[string, *pb.Vertex], vi, ei []int) ([]*pb.GraphMutationProjection, error) {
+	accepted, err := normalizedVertexPutAccepted(vertices, result.Vertices.Outcomes, vi)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]*pb.GraphMutationProjection, 0, len(accepted)+len(result.Edges.Accepted))
+	out := make([]*pb.GraphMutationProjection, 0, len(accepted)+len(result.Edges))
 	for _, v := range accepted {
 		effect := &pb.ReplicatedPutVertex{}
 		if v.Item.CausalBarrier {
@@ -354,11 +426,13 @@ func graphMutationProjection(result graphcache.GraphMutationResult[string, *pb.V
 		}
 		out = append(out, &pb.GraphMutationProjection{ItemIndex: uint32(v.Index), Effect: &pb.GraphMutationProjection_PutVertex{PutVertex: effect}})
 	}
-	for _, edge := range result.Edges.Accepted {
-		if edge.Index < 0 || edge.Index >= len(ei) {
-			return nil, fmt.Errorf("%w: Edge projection index", errGraphMutation)
+	if len(result.Edges) != len(ei) {
+		return nil, fmt.Errorf("%w: Edge projection alignment", errGraphMutation)
+	}
+	for i, outcome := range result.Edges {
+		if outcome.Accepted {
+			out = append(out, &pb.GraphMutationProjection{ItemIndex: uint32(ei[i]), Effect: &pb.GraphMutationProjection_AddEdge{AddEdge: true}})
 		}
-		out = append(out, &pb.GraphMutationProjection{ItemIndex: uint32(ei[edge.Index]), Effect: &pb.GraphMutationProjection_AddEdge{AddEdge: true}})
 	}
 	return out, nil
 }

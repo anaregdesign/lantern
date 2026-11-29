@@ -294,8 +294,6 @@ func (s *stagedVertexMutation[S, T]) applyLocked(apply func()) {
 	}
 	s.applied = true
 	complete := false
-	s.cache.vertices.SetOnEvictMany(nil)
-	defer s.cache.vertices.SetOnEvictMany(s.cache.onVerticesEvicted)
 	defer func() {
 		if !complete {
 			s.rollbackLocked()
@@ -321,7 +319,7 @@ func (s *stagedVertexMutation[S, T]) upsertVertexLocked(
 }
 
 func (s *stagedVertexMutation[S, T]) deleteVertexLocked(key S) bool {
-	if !s.cache.vertices.Delete(key) {
+	if !s.cache.vertices.Detach(key) {
 		return false
 	}
 	id, ok := s.cache.dict.lookup(key)
@@ -384,20 +382,16 @@ func (s *stagedVertexMutation[S, T]) clearVertexCausalBarrierLocked(key S) {
 func (s *stagedVertexMutation[S, T]) setVertexTombstoneLocked(
 	key S, ts hlc.Timestamp, expiration time.Time,
 ) {
-	if ts == (hlc.Timestamp{}) {
+	c := s.cache
+	retained, ok := c.vertexTombstones[key].replace(ts, expiration)
+	if !ok {
 		return
 	}
-	c := s.cache
 	if c.vertexTombstones == nil {
 		c.vertexTombstones = make(map[S]tombstoneEntry)
 	}
-	if existing, ok := c.vertexTombstones[key]; ok {
-		if ts.Less(existing.ts) {
-			return
-		}
-		expiration = clampTombstoneExpirationOnReplay(existing, ts, expiration)
-	}
-	c.vertexTombstones[key] = tombstoneEntry{ts: ts, expiration: expiration}
+	c.vertexTombstones[key] = retained
+	expiration = retained.expiration
 	if !expiration.IsZero() {
 		s.causal.deadlines.push(
 			&c.vertexTombstoneDeadlines,
@@ -458,7 +452,7 @@ func (s *stagedVertexMutation[S, T]) rollbackLocked() {
 				c.vertices.ReleaseValue(key)
 			}
 		} else {
-			c.vertices.Delete(key)
+			c.vertices.Detach(key)
 		}
 	}
 	s.dict.restore(c.dict)
@@ -480,14 +474,6 @@ func (s *stagedVertexMutation[S, T]) rollbackLocked() {
 
 func (s *stagedVertexMutation[S, T]) release() {
 	s.cache.releaseStagedMutation(true)
-}
-
-func (s *stagedVertexMutation[S, T]) rollbackWithEvictionsLocked() {
-	if s.applied {
-		s.cache.vertices.SetOnEvictMany(nil)
-		defer s.cache.vertices.SetOnEvictMany(s.cache.onVerticesEvicted)
-		s.rollbackLocked()
-	}
 }
 
 func (c *GraphCache[S, T]) unlockStagedVertexBegin() {

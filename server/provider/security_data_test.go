@@ -33,7 +33,7 @@ func TestSecurityDataRequiresSameOwnedRuntime(t *testing.T) {
 		t.Fatal("foreign graph passed serving composition")
 	}
 	runtime.mode = "off"
-	owned := data.NewExecutor(nil)
+	owned := data.Executor()
 	constructed := 0
 	observe := connect.WithConditionalHandlerOptions(func(connect.Spec) []connect.HandlerOption {
 		constructed++

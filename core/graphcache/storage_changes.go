@@ -15,27 +15,28 @@ type sourceChange struct {
 	deleted bool
 }
 
-func (v weightValue) storedSource() graphstore.Source {
-	return graphstore.Source{Weight: v.value, Expiration: v.expiration, HLC: v.hlc, DerivedAggregate: v.derivedAggregate}
+func (v weightValue) sourceEntry() graphstore.SourceEntry {
+	return graphstore.SourceEntry{
+		ID:     graphstore.SourceID{ContribID: v.contribID, Ordinal: v.ordinal},
+		Source: graphstore.Source{Weight: v.value, Expiration: v.expiration, HLC: v.hlc, DerivedAggregate: v.derivedAggregate},
+	}
+}
+
+func weightFromSource(row graphstore.SourceEntry) weightValue {
+	return weightValue{value: row.Source.Weight, expiration: row.Source.Expiration, hlc: row.Source.HLC,
+		contribID: row.ID.ContribID, ordinal: row.ID.Ordinal, derivedAggregate: row.Source.DerivedAggregate}
 }
 
 func (changes sourceChanges) note(v weightValue, deleted bool) {
-	if changes == nil || v.contribID.IsZero() && v.ordinal == 0 {
+	if changes == nil {
 		return
 	}
-	id := graphstore.SourceID{ContribID: v.contribID, Ordinal: v.ordinal}
-	changes[id] = sourceChange{source: v.storedSource(), deleted: deleted}
+	row := v.sourceEntry()
+	changes[row.ID] = sourceChange{source: row.Source, deleted: deleted}
 }
 
 func writeSourceChanges[S comparable, T any](w *weight, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64, key graphstore.EdgeKey[S]) error {
 	edge := graphstore.Edge{HLC: w.lastHLC, LastOrdinal: w.lastOrdinal}
-	for _, v := range w.values {
-		if v.contribID.IsZero() && v.ordinal == 0 {
-			base := v.storedSource()
-			edge.Base = &base
-			break
-		}
-	}
 	for id, change := range w.changes {
 		old, found, err := rows.GetSource(snap, gen, key, id)
 		if err != nil {

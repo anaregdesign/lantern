@@ -29,95 +29,35 @@ type tombstoneEntry struct {
 	expiration time.Time
 }
 
-// vertexTombstoneLocked returns the live tombstone HLC for key if one
-// exists and has not yet expired. Caller must hold c.mu (read lock is
-// sufficient; write lock if the caller also intends to mutate).
-func (c *GraphCache[S, T]) vertexTombstoneLocked(key S) (hlc.Timestamp, bool) {
-	if c.vertexTombstones == nil {
-		return hlc.Timestamp{}, false
-	}
-	t, ok := c.vertexTombstones[key]
-	if !ok {
-		return hlc.Timestamp{}, false
-	}
-	if !t.expiration.IsZero() && !time.Now().Before(t.expiration) {
-		return hlc.Timestamp{}, false
-	}
-	return t.ts, true
-}
-
-// edgeTombstoneLocked is the edge sibling of vertexTombstoneLocked. The
-// tombstone is keyed on the full (tail, head) pair so deleting one
-// direction of a parallel pair never accidentally hides the other.
-func (c *GraphCache[S, T]) edgeTombstoneLocked(tail, head S) (hlc.Timestamp, bool) {
-	return c.edgeTombstoneLockedAt(tail, head, time.Now())
-}
-
-func (c *GraphCache[S, T]) edgeTombstoneLockedAt(tail, head S, now time.Time) (hlc.Timestamp, bool) {
-	if c.edgeTombstones == nil {
-		return hlc.Timestamp{}, false
-	}
-	t, ok := c.edgeTombstones[EdgeKey[S]{Tail: tail, Head: head}]
-	if !ok {
-		return hlc.Timestamp{}, false
-	}
-	if !t.expiration.IsZero() && !now.Before(t.expiration) {
-		return hlc.Timestamp{}, false
-	}
-	return t.ts, true
-}
-
 // setVertexTombstoneLocked stamps a tombstone keyed on key. A newer
 // incoming HLC supersedes any older tombstone. Equal-HLC replay keeps the
 // earlier absolute expiration so repeated Snapshot cannot renew D4.
 func (c *GraphCache[S, T]) setVertexTombstoneLocked(key S, ts hlc.Timestamp, expiration time.Time) {
-	// The zero HLC sentinel carries no resurrection floor. It is used by
-	// backup/legacy restore paths and must never allocate retained metadata or
-	// bypass a non-zero causal budget through the checked Delete surface.
-	if ts == (hlc.Timestamp{}) {
+	retained, ok := c.vertexTombstones[key].replace(ts, expiration)
+	if !ok {
 		return
 	}
 	if c.vertexTombstones == nil {
 		c.vertexTombstones = make(map[S]tombstoneEntry)
 	}
-	if existing, ok := c.vertexTombstones[key]; ok {
-		if ts.Less(existing.ts) {
-			return
-		}
-		expiration = clampTombstoneExpirationOnReplay(existing, ts, expiration)
-	}
-	c.vertexTombstones[key] = tombstoneEntry{ts: ts, expiration: expiration}
-	c.trackVertexTombstoneDeadlineLocked(key, expiration)
+	c.vertexTombstones[key] = retained
+	c.trackVertexTombstoneDeadlineLocked(key, retained.expiration)
 	c.ensureVertexCausalUsageLocked(key)
 }
 
 // setEdgeTombstoneLocked is the edge sibling of setVertexTombstoneLocked.
 func (c *GraphCache[S, T]) setEdgeTombstoneLocked(tail, head S, ts hlc.Timestamp, expiration time.Time) {
-	if ts == (hlc.Timestamp{}) {
+	key := EdgeKey[S]{Tail: tail, Head: head}
+	retained, ok := c.edgeTombstones[key].replace(ts, expiration)
+	if !ok {
 		return
 	}
 	if c.edgeTombstones == nil {
 		c.edgeTombstones = make(map[EdgeKey[S]]tombstoneEntry)
 	}
-	k := EdgeKey[S]{Tail: tail, Head: head}
-	if existing, ok := c.edgeTombstones[k]; ok {
-		if ts.Less(existing.ts) {
-			return
-		}
-		expiration = clampTombstoneExpirationOnReplay(existing, ts, expiration)
-	}
-	c.edgeTombstones[k] = tombstoneEntry{ts: ts, expiration: expiration}
-	c.trackEdgeTombstoneDeadlineLocked(k, expiration)
-	c.ensureEdgeCausalUsageLocked(k)
-}
-
-func clampTombstoneExpirationOnReplay(
-	existing tombstoneEntry, ts hlc.Timestamp, expiration time.Time,
-) time.Time {
-	if ts == existing.ts && !existing.expiration.IsZero() && existing.expiration.Before(expiration) {
-		return existing.expiration
-	}
-	return expiration
+	c.edgeTombstones[key] = retained
+	c.trackEdgeTombstoneDeadlineLocked(key, retained.expiration)
+	c.ensureEdgeCausalUsageLocked(key)
 }
 
 // ApplySnapshotVertexTombstoneHLC restores a Delete floor with its original
@@ -128,7 +68,7 @@ func (c *GraphCache[S, T]) ApplySnapshotVertexTombstoneHLC(key S, ts hlc.Timesta
 	if !time.Now().Before(expiration) {
 		return
 	}
-	_, _, _, _ = c.deleteVerticesHLC([]S{key}, ts, expiration, false, true, false, nil)
+	_, _, _ = c.deleteVerticesHLC([]S{key}, ts, expiration, false, true, false, nil)
 }
 
 // ApplySnapshotEdgeTombstoneHLC is the edge counterpart. Like other remote
@@ -139,36 +79,6 @@ func (c *GraphCache[S, T]) ApplySnapshotEdgeTombstoneHLC(tail, head S, ts hlc.Ti
 		return
 	}
 	c.DeleteEdgesHLC([]EdgeKey[S]{{Tail: tail, Head: head}}, ts, expiration)
-}
-
-func (c *GraphCache[S, T]) vertexDeleteWriteAllowedLocked(key S, ts hlc.Timestamp) bool {
-	if tombstone, ok := c.vertexTombstoneLocked(key); ok && ts.Less(tombstone) {
-		return false
-	}
-	if barrier, ok := c.vertexCausalBarriers[key]; ok && ts.Less(barrier) {
-		return false
-	}
-	if live, ok := c.vertexHLC[key]; ok && ts.Less(live) {
-		return false
-	}
-	return true
-}
-
-func (c *GraphCache[S, T]) edgeDeleteWriteAllowedLocked(tail, head S, ts hlc.Timestamp) bool {
-	return c.edgeDeleteWriteAllowedLockedAt(tail, head, ts, time.Now())
-}
-
-func (c *GraphCache[S, T]) edgeDeleteWriteAllowedLockedAt(tail, head S, ts hlc.Timestamp, now time.Time) bool {
-	if tombstone, ok := c.edgeTombstoneLockedAt(tail, head, now); ok && ts.Less(tombstone) {
-		return false
-	}
-	if barrier, ok := c.edgeCausalBarriers[EdgeKey[S]{Tail: tail, Head: head}]; ok && ts.Less(barrier) {
-		return false
-	}
-	if live, ok := c.edges.lastPutHLC(tail, head); ok && ts.Less(live) {
-		return false
-	}
-	return true
 }
 
 // DeleteVertexHLC removes the vertex and stamps a tombstone so a late
@@ -186,10 +96,10 @@ func (c *GraphCache[S, T]) DeleteVertexHLC(key S, ts hlc.Timestamp, expiration t
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
-	if !c.vertexDeleteWriteAllowedLocked(key, ts) {
+	if !c.vertexWriteAllowedLockedAt(key, ts, c.applicationTime()) {
 		return false
 	}
-	existed := c.vertices.Delete(key)
+	existed := c.deleteVertexLocked(key)
 	c.setVertexTombstoneLocked(key, ts, expiration)
 	if barrier, ok := c.vertexCausalBarriers[key]; ok && !ts.Less(barrier) {
 		c.clearVertexCausalBarrierLocked(key)
@@ -206,7 +116,7 @@ func (c *GraphCache[S, T]) DeleteVertexHLC(key S, ts hlc.Timestamp, expiration t
 // this is intentional so a Delete-before-Add race is still resolved by
 // LWW once the (out-of-order) Add arrives.
 func (c *GraphCache[S, T]) DeleteVerticesHLC(keys []S, ts hlc.Timestamp, expiration time.Time) int {
-	n, _, _, _ := c.deleteVerticesHLC(keys, ts, expiration, false, false, false, nil)
+	n, _, _ := c.deleteVerticesHLC(keys, ts, expiration, false, false, false, nil)
 	return n
 }
 
@@ -214,15 +124,8 @@ func (c *GraphCache[S, T]) DeleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 // DeleteVerticesHLC. A causal-metadata budget overflow leaves graph and
 // causal state unchanged.
 func (c *GraphCache[S, T]) DeleteVerticesHLCChecked(keys []S, ts hlc.Timestamp, expiration time.Time) (int, error) {
-	n, _, _, err := c.deleteVerticesHLC(keys, ts, expiration, true, false, false, nil)
+	n, _, err := c.deleteVerticesHLC(keys, ts, expiration, true, false, false, nil)
 	return n, err
-}
-
-// DeleteVerticesHLCOutcomesChecked is the exact local-origin batch result.
-// A capacity error returns no outcomes and leaves graph and causal state as-is.
-func (c *GraphCache[S, T]) DeleteVerticesHLCOutcomesChecked(keys []S, ts hlc.Timestamp, expiration time.Time) ([]bool, error) {
-	_, outcomes, _, err := c.deleteVerticesHLC(keys, ts, expiration, true, false, true, nil)
-	return outcomes, err
 }
 
 // DeleteVerticesHLCDecisions returns both the public Existed observation and
@@ -230,27 +133,25 @@ func (c *GraphCache[S, T]) DeleteVerticesHLCOutcomesChecked(keys []S, ts hlc.Tim
 // metadata budget. Replication uses this path because an already-committed
 // remote mutation must converge even when it takes the receiver over its
 // local admission limit.
-func (c *GraphCache[S, T]) DeleteVerticesHLCDecisions(keys []S, ts hlc.Timestamp, expiration time.Time) (existed []bool, acceptedIndexes []int) {
-	_, existed, acceptedIndexes, _ = c.deleteVerticesHLC(keys, ts, expiration, false, false, true, nil)
-	return existed, acceptedIndexes
+func (c *GraphCache[S, T]) DeleteVerticesHLCDecisions(keys []S, ts hlc.Timestamp, expiration time.Time) DeleteOutcomes {
+	_, outcomes, _ := c.deleteVerticesHLC(keys, ts, expiration, false, false, true, nil)
+	return outcomes
 }
 
-// DeleteVerticesHLCDecisionsChecked returns both the public Existed observation
-// and the causally accepted request indexes from one graph lock. An accepted
-// absent key has Existed=false but still appears in acceptedIndexes; a rejected
-// key also has Existed=false but is absent from acceptedIndexes. Duplicate
-// request positions remain distinct and ordered.
-func (c *GraphCache[S, T]) DeleteVerticesHLCDecisionsChecked(keys []S, ts hlc.Timestamp, expiration time.Time) (existed []bool, acceptedIndexes []int, err error) {
-	_, existed, acceptedIndexes, err = c.deleteVerticesHLC(keys, ts, expiration, true, false, true, nil)
-	return existed, acceptedIndexes, err
+// DeleteVerticesHLCDecisionsChecked returns causal acceptance and public Existed
+// observations under one graph lock. A missing key can accept a tombstone.
+// Duplicate request positions remain distinct and ordered.
+func (c *GraphCache[S, T]) DeleteVerticesHLCDecisionsChecked(keys []S, ts hlc.Timestamp, expiration time.Time) (DeleteOutcomes, error) {
+	_, outcomes, err := c.deleteVerticesHLC(keys, ts, expiration, true, false, true, nil)
+	return outcomes, err
 }
 
-func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expiration time.Time, strict, deferSearchRecovery, withOutcomes bool, readBefore vertexPreimageReader[S]) (int, []bool, []int, error) {
+func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expiration time.Time, strict, deferSearchRecovery, withOutcomes bool, readBefore vertexPreimageReader[S]) (int, DeleteOutcomes, error) {
 	if len(keys) == 0 {
 		if withOutcomes {
-			return 0, []bool{}, []int{}, nil
+			return 0, DeleteOutcomes{}, nil
 		}
-		return 0, nil, nil, nil
+		return 0, nil, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -260,14 +161,14 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 	}
 	before, err := readBefore.read()
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, err
 	}
 	// DeleteMany batches the vertex-index maintenance into one pass (#738);
 	// Tombstones still go on EVERY accepted key (including absent ones) so
 	// a Delete-before-Add race is resolved by LWW once the Add arrives.
 	var accepted []S
 	var acceptedIndexes []int
-	var outcomes []bool
+	var outcomes DeleteOutcomes
 	if before != nil {
 		outcomes, acceptedIndexes = c.planExactVertexDeleteLocked(keys, ts, before)
 		accepted = vertexKeysAtIndexes(keys, acceptedIndexes)
@@ -276,8 +177,9 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 		if withOutcomes {
 			acceptedIndexes = make([]int, 0, len(keys))
 		}
+		now := c.applicationTime()
 		for i, k := range keys {
-			if c.vertexDeleteWriteAllowedLocked(k, ts) {
+			if c.vertexWriteAllowedLockedAt(k, ts, now) {
 				accepted = append(accepted, k)
 				if withOutcomes {
 					acceptedIndexes = append(acceptedIndexes, i)
@@ -287,26 +189,26 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 	}
 	if strict && ts != (hlc.Timestamp{}) {
 		if err := c.checkVertexCausalCapacityLocked(accepted); err != nil {
-			return 0, nil, nil, err
+			return 0, nil, err
 		}
 	}
 	var n int
 	if before != nil {
-		c.vertices.DeleteMany(accepted)
+		c.deleteVerticesLocked(accepted, false)
 		for _, existed := range outcomes {
-			if existed {
+			if existed.Existed {
 				n++
 			}
 		}
 	} else if withOutcomes {
-		outcomes = make([]bool, len(keys))
-		removed, acceptedOutcomes := c.vertices.DeleteManyWithOutcomes(accepted)
-		n = len(removed)
+		outcomes = make(DeleteOutcomes, len(keys))
+		var acceptedOutcomes DeleteOutcomes
+		n, acceptedOutcomes = c.deleteVerticesLocked(accepted, true)
 		for i, exists := range acceptedOutcomes {
 			outcomes[acceptedIndexes[i]] = exists
 		}
 	} else {
-		n = len(c.vertices.DeleteMany(accepted))
+		n, _ = c.deleteVerticesLocked(accepted, false)
 	}
 	for _, k := range accepted {
 		c.setVertexTombstoneLocked(k, ts, expiration)
@@ -320,7 +222,7 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 	if !deferSearchRecovery {
 		c.rebuildIncompleteSearchLocked()
 	}
-	return n, outcomes, acceptedIndexes, nil
+	return n, outcomes, nil
 }
 
 // DeleteEdgeHLC removes the (tail, head) edge and stamps a tombstone.
@@ -328,12 +230,13 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 func (c *GraphCache[S, T]) DeleteEdgeHLC(tail, head S, ts hlc.Timestamp, expiration time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.edgeDeleteWriteAllowedLocked(tail, head, ts) {
+	now := c.applicationTime()
+	if !c.edgeWriteAllowedLockedAt(deleteWrite, tail, head, ts, now) {
 		return false
 	}
 	existed := c.edges.bucket(tail, head) != nil
 	c.setEdgeTombstoneLocked(tail, head, ts, expiration)
-	if !c.edges.resetDeleteHLC(tail, head, ts) {
+	if !c.edges.resetDeleteHLC(tail, head, ts, now) {
 		c.deleteEdgeLocked(tail, head)
 	}
 	key := EdgeKey[S]{Tail: tail, Head: head}
@@ -345,55 +248,48 @@ func (c *GraphCache[S, T]) DeleteEdgeHLC(tail, head S, ts hlc.Timestamp, expirat
 
 // DeleteEdgesHLC is the batch sibling of DeleteEdgeHLC.
 func (c *GraphCache[S, T]) DeleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) int {
-	n, _, _, _ := c.deleteEdgesHLC(keys, ts, expiration, false, false)
+	n, _, _ := c.deleteEdgesHLC(keys, ts, expiration, false, false)
 	return n
 }
 
 // DeleteEdgesHLCChecked is the locally-originated sibling of DeleteEdgesHLC.
 // It reserves every newly-retained edge identity before deleting any edge.
 func (c *GraphCache[S, T]) DeleteEdgesHLCChecked(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) (int, error) {
-	n, _, _, err := c.deleteEdgesHLC(keys, ts, expiration, true, false)
+	n, _, err := c.deleteEdgesHLC(keys, ts, expiration, true, false)
 	return n, err
-}
-
-// DeleteEdgesHLCOutcomesChecked returns one request-index-aligned observation
-// without changing the legacy HLC/tombstone behavior or aggregate count.
-func (c *GraphCache[S, T]) DeleteEdgesHLCOutcomesChecked(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) ([]bool, error) {
-	_, outcomes, _, err := c.deleteEdgesHLC(keys, ts, expiration, true, true)
-	return outcomes, err
 }
 
 // DeleteEdgesHLCDecisions is the replication-safe, non-strict sibling of
 // DeleteEdgesHLCDecisionsChecked.
-func (c *GraphCache[S, T]) DeleteEdgesHLCDecisions(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) (existed []bool, acceptedIndexes []int) {
-	_, existed, acceptedIndexes, _ = c.deleteEdgesHLC(keys, ts, expiration, false, true)
-	return existed, acceptedIndexes
+func (c *GraphCache[S, T]) DeleteEdgesHLCDecisions(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) DeleteOutcomes {
+	_, outcomes, _ := c.deleteEdgesHLC(keys, ts, expiration, false, true)
+	return outcomes
 }
 
 // DeleteEdgesHLCDecisionsChecked is the edge sibling of
-// DeleteVerticesHLCDecisionsChecked. Accepted indexes preserve absent and
-// duplicate request positions, independently of Existed.
-func (c *GraphCache[S, T]) DeleteEdgesHLCDecisionsChecked(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) (existed []bool, acceptedIndexes []int, err error) {
-	_, existed, acceptedIndexes, err = c.deleteEdgesHLC(keys, ts, expiration, true, true)
-	return existed, acceptedIndexes, err
+// DeleteVerticesHLCDecisionsChecked. Each input retains its acceptance and Existed bits.
+func (c *GraphCache[S, T]) DeleteEdgesHLCDecisionsChecked(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) (DeleteOutcomes, error) {
+	_, outcomes, err := c.deleteEdgesHLC(keys, ts, expiration, true, true)
+	return outcomes, err
 }
 
-func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict, withOutcomes bool) (int, []bool, []int, error) {
+func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict, withOutcomes bool) (int, DeleteOutcomes, error) {
 	if len(keys) == 0 {
 		if withOutcomes {
-			return 0, []bool{}, []int{}, nil
+			return 0, DeleteOutcomes{}, nil
 		}
-		return 0, nil, nil, nil
+		return 0, nil, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.applicationTime()
 	accepted := make([]EdgeKey[S], 0, len(keys))
 	var acceptedIndexes []int
 	if withOutcomes {
 		acceptedIndexes = make([]int, 0, len(keys))
 	}
 	for i, k := range keys {
-		if c.edgeDeleteWriteAllowedLocked(k.Tail, k.Head, ts) {
+		if c.edgeWriteAllowedLockedAt(deleteWrite, k.Tail, k.Head, ts, now) {
 			accepted = append(accepted, k)
 			if withOutcomes {
 				acceptedIndexes = append(acceptedIndexes, i)
@@ -402,31 +298,31 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, e
 	}
 	if strict && ts != (hlc.Timestamp{}) {
 		if err := c.checkEdgeCausalCapacityLocked(accepted); err != nil {
-			return 0, nil, nil, err
+			return 0, nil, err
 		}
 	}
 	n := 0
-	var outcomes []bool
+	var outcomes DeleteOutcomes
 	if withOutcomes {
-		outcomes = make([]bool, len(keys))
+		outcomes = make(DeleteOutcomes, len(keys))
 	}
 	for i, k := range accepted {
 		existed := c.edges.bucket(k.Tail, k.Head) != nil
 		c.setEdgeTombstoneLocked(k.Tail, k.Head, ts, expiration)
-		if !c.edges.resetDeleteHLC(k.Tail, k.Head, ts) {
+		if !c.edges.resetDeleteHLC(k.Tail, k.Head, ts, now) {
 			c.deleteEdgeLocked(k.Tail, k.Head)
 		}
 		if existed {
 			n++
 		}
 		if withOutcomes {
-			outcomes[acceptedIndexes[i]] = existed
+			outcomes[acceptedIndexes[i]] = DeleteOutcome{Accepted: true, Existed: existed}
 		}
 		if barrier, ok := c.edgeCausalBarriers[k]; ok && !ts.Less(barrier) {
 			c.clearEdgeCausalBarrierLocked(k.Tail, k.Head)
 		}
 	}
-	return n, outcomes, acceptedIndexes, nil
+	return n, outcomes, nil
 }
 
 // DeleteByPrefixHLC is the tombstone-aware sibling of DeleteByPrefix:
@@ -498,8 +394,9 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 	}
 	if !useStorage {
 		accepted = victims[:0]
+		now := c.applicationTime()
 		for _, k := range victims {
-			if c.vertexDeleteWriteAllowedLocked(k, ts) {
+			if c.vertexWriteAllowedLockedAt(k, ts, now) {
 				accepted = append(accepted, k)
 			}
 		}
@@ -522,7 +419,7 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 			return nil, err
 		}
 	}
-	c.vertices.DeleteMany(accepted)
+	c.deleteVerticesLocked(accepted, false)
 	for _, k := range accepted {
 		c.setVertexTombstoneLocked(k, ts, expiration)
 		if barrier, ok := c.vertexCausalBarriers[k]; ok && !ts.Less(barrier) {

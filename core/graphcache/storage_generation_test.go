@@ -203,7 +203,7 @@ func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 		return errors.Join(
 			rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{Value: "tail"}),
 			rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{Value: "head"}),
-			rows.PutEdge(w, gen, key, graphstore.Edge{HLC: ts, LastOrdinal: survivors + 3, Base: &graphstore.Source{Weight: 1, HLC: ts, Expiration: deadline}}),
+			putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: ts, LastOrdinal: survivors + 3}, graphstore.Source{Weight: 1, HLC: ts, Expiration: deadline}),
 			rows.PutSource(w, gen, key, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: 10, Expiration: deadline}),
 			rows.PutSource(w, gen, key, id, graphstore.Source{Weight: 7, HLC: hlc.Timestamp{WallNs: 8, NodeID: hlc.NodeID{1}}}),
 		)
@@ -224,10 +224,7 @@ func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 	if bucket == nil || !bucket.cold {
 		t.Fatal("restored bucket must be cold")
 	}
-	bucket.load = func(*time.Time) (storedWeight, error) {
-		t.Fatal("a cold Snapshot bucket was materialized")
-		return storedWeight{}, nil
-	}
+	bucket.reader = summaryOnlyReader{bucket.reader, t}
 	target, err := db.BeginGeneration()
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +239,7 @@ func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 	}
 	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
 		edge, found, err := rows.GetEdge(snap, gen, key)
-		if err != nil || !found || edge.Base != nil || edge.HLC != ts || edge.LastOrdinal != survivors+3 {
+		if err != nil || !found || edge != (graphstore.Edge{HLC: ts, LastOrdinal: survivors + 3}) {
 			t.Fatalf("published Edge = %+v %v %v", edge, found, err)
 		}
 		var count int
@@ -263,7 +260,11 @@ func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if edge, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || !found || edge.Base == nil {
-		t.Fatalf("pinned source lost its base: %+v %v %v", edge, found, err)
+	if edge, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || !found || edge != (graphstore.Edge{HLC: ts, LastOrdinal: survivors + 3}) {
+		t.Fatalf("pinned generation lost its edge metadata: %+v %v %v", edge, found, err)
 	}
+	if reset, found, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{}); err != nil || !found || !reset.Equal(graphstore.Source{Weight: 1, HLC: ts, Expiration: deadline}) {
+		t.Fatalf("pinned reset source = %+v, %v, %v", reset, found, err)
+	}
+
 }

@@ -111,6 +111,10 @@ func (c *GraphCache[S, T]) flushAt(now time.Time) (zero, dangling int) {
 // resurrection invariant: TTL expiry may remove the payload, never its last
 // replicated Put floor. Caller must hold c.mu.Lock.
 func (c *GraphCache[S, T]) migrateExpiredVertexHLCToBarriersLocked(now time.Time) {
+	if len(c.vertexHLC) != 0 && c.searchIndex != nil {
+		c.searchCommitMu.Lock()
+		defer c.searchCommitMu.Unlock()
+	}
 	for key, ts := range c.vertexHLC {
 		if !c.vertices.HasAt(key, now) {
 			c.applyVertexCausalBarrierLocked(key, ts)
@@ -129,19 +133,12 @@ func (c *GraphCache[S, T]) migrateExpiredEdgeHLCToBarriersLocked(now time.Time) 
 	}
 	var hiddenBuckets []hidden
 	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
-		contribs, ts, nonEmpty := w.snapshotEntry(now)
-		visible := nonEmpty && (c.retainDanglingEdgeHistory || (c.vertices.HasAt(tail, now) && c.vertices.HasAt(head, now)))
-		if visible {
-			var sum float32
-			causalContribution := false
-			for _, contribution := range contribs {
-				sum += contribution.Weight
-				causalContribution = causalContribution || !contribution.ContribID.IsZero()
-			}
-			// A cancelling Add pair is hidden from reads but its ContribIDs
-			// remain essential dedup evidence until a later reset/expiry.
-			visible = sum != 0 || causalContribution
+		ts, reclaimable, err := w.reclamationStateAt(now)
+		if err != nil {
+			// The reader fenced storage. Preserve this bucket for recovery.
+			return false
 		}
+		visible := !reclaimable && (c.retainDanglingEdgeHistory || (c.vertices.HasAt(tail, now) && c.vertices.HasAt(head, now)))
 		if !visible {
 			// A retained barrier can coexist with an Add-only bucket, whose
 			// weight.lastHLC is zero. Once all Add rows are hidden at the
@@ -155,12 +152,15 @@ func (c *GraphCache[S, T]) migrateExpiredEdgeHLCToBarriersLocked(now time.Time) 
 		}
 		return true
 	})
+	if c.StorageError() != nil {
+		return
+	}
 	for _, bucket := range hiddenBuckets {
 		if bucket.ts == (hlc.Timestamp{}) {
 			c.deleteEdgeLocked(bucket.tail, bucket.head)
 			continue
 		}
-		c.applyEdgeCausalBarrierLocked(bucket.tail, bucket.head, bucket.ts)
+		c.applyEdgeCausalBarrierLocked(bucket.tail, bucket.head, bucket.ts, now)
 	}
 }
 
@@ -335,14 +335,16 @@ func (c *GraphCache[S, T]) flushVertices() int {
 func (c *GraphCache[S, T]) flushVerticesAt(now time.Time) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.storage != nil {
-		c.vertices.SetOnEvictMany(func(keys []S) {
-			c.storage.pending.vertices = append(c.storage.pending.vertices, keys...)
-			c.onVerticesEvicted(keys)
-		})
-		defer c.vertices.SetOnEvictMany(c.onVerticesEvicted)
+	if c.searchIndex != nil {
+		c.searchCommitMu.Lock()
+		defer c.searchCommitMu.Unlock()
 	}
-	return c.vertices.FlushAt(now)
+	removed := c.vertices.DetachExpiredAt(now)
+	if c.storage != nil {
+		c.storage.pending.vertices = append(c.storage.pending.vertices, removed...)
+	}
+	c.removeVertexProjectionsLocked(removed)
+	return len(removed)
 }
 
 func (c *GraphCache[S, T]) Watch(ctx context.Context, interval time.Duration) {

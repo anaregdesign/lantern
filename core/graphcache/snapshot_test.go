@@ -76,11 +76,10 @@ func TestGraphCache_SnapshotReplicationPreservesDerivedAggregate(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		weight float32
-		sign   int
 	}{
-		{"positive", float32(math.Inf(1)), 1},
-		{"negative", float32(math.Inf(-1)), -1},
-		{"historical NaN", float32(math.NaN()), 0},
+		{"positive", float32(math.Inf(1))},
+		{"negative", float32(math.Inf(-1))},
+		{"historical NaN", math.Float32frombits(0x7fc12345)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expiration := time.Now().Add(time.Hour)
@@ -97,6 +96,7 @@ func TestGraphCache_SnapshotReplicationPreservesDerivedAggregate(t *testing.T) {
 			if !source.AddEdgeWithExpirationContribHLC("tail", "head", 3, expiration.Add(-time.Minute), addID, addHLC) {
 				t.Fatal("finite Add after restored aggregate was rejected")
 			}
+			original, _ := source.GetWeight("tail", "head")
 			snapshot := source.SnapshotReplication()
 			edges := edgeByEndpoints(snapshot.Graph.Edges)
 			edge := edges[EdgeKey[string]{Tail: "tail", Head: "head"}]
@@ -111,14 +111,12 @@ func TestGraphCache_SnapshotReplicationPreservesDerivedAggregate(t *testing.T) {
 			replica := NewGraphCache[string, string](time.Hour)
 			replayReplicationSnapshot(replica, snapshot)
 			replayReplicationSnapshot(replica, snapshot)
-			if got, live := replica.GetWeight("tail", "head"); !live ||
-				(tc.sign == 0 && !math.IsNaN(float64(got))) ||
-				(tc.sign != 0 && !math.IsInf(float64(got), tc.sign)) {
-				t.Fatalf("replayed aggregate weight = %v, live=%t", got, live)
+			if got, live := replica.GetWeight("tail", "head"); !live || math.Float32bits(got) != math.Float32bits(original) {
+				t.Fatalf("replayed aggregate bits = %08x, want %08x, live=%t", math.Float32bits(got), math.Float32bits(original), live)
 			}
 			replayed := edgeByEndpoints(replica.SnapshotReplication().Graph.Edges)[EdgeKey[string]{Tail: "tail", Head: "head"}]
 			if len(replayed.Contributions) != 2 || !replayed.Contributions[0].DerivedAggregate ||
-				replayed.Contributions[1].ContribID != addID {
+				math.Float32bits(replayed.Contributions[0].Weight) != math.Float32bits(tc.weight) || replayed.Contributions[1] != edge.Contributions[1] {
 				t.Fatalf("repeated Snapshot changed aggregate/added rows: %+v", replayed)
 			}
 

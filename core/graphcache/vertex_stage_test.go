@@ -17,6 +17,7 @@ func TestVertexPutTransactionAbortRestoresExactState(t *testing.T) {
 			{Key: "expire", Value: "retained searchable", Expiration: live},
 		},
 		hlc.Timestamp{WallNs: 10},
+		nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -33,6 +34,7 @@ func TestVertexPutTransactionAbortRestoresExactState(t *testing.T) {
 		},
 		hlc.Timestamp{WallNs: 20},
 		false,
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -61,6 +63,7 @@ func TestVertexDeleteTransactionAbortRestoresExactState(t *testing.T) {
 			{Key: "two", Value: "beta", Expiration: expiration},
 		},
 		hlc.Timestamp{WallNs: 10},
+		nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -107,6 +110,7 @@ func TestVertexPutTransactionAbortRestoresExpiredPhysicalSlot(t *testing.T) {
 	tx, err := c.BeginVertexPut(
 		[]VertexItem[string, string]{{Key: key, Value: "new", Expiration: time.Now().Add(time.Hour)}},
 		hlc.Timestamp{WallNs: 20}, true,
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -145,6 +149,7 @@ func TestVertexPutTransactionAbortRestoresDictionaryFreeCells(t *testing.T) {
 		},
 		hlc.Timestamp{WallNs: 20},
 		false,
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -175,6 +180,7 @@ func TestVertexPutTransactionAbortRestoresCausalDeadlineHeap(t *testing.T) {
 		[]VertexItem[string, string]{{Key: "earliest", Value: "live", Expiration: now.Add(3 * time.Hour)}},
 		hlc.Timestamp{WallNs: 20},
 		false,
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)

@@ -92,10 +92,10 @@ func TestEdgeCreateWALRejectsMalformedOrDowngradedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	copy := decoded.(*edgeCreateEnvelope)
-	if !proto.Equal(e.Mutation, copy.Mutation) || !reflect.DeepEqual(e.Receipts, copy.Receipts) {
+	if !proto.Equal(e.GraphMutation(), copy.GraphMutation()) || !reflect.DeepEqual(e.Receipts, copy.Receipts) {
 		t.Fatal("Create evidence roundtrip drift")
 	}
-	if _, err := encodeReceiptWALUnion(e.Mutation); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(e.GraphMutation()); !errors.Is(err, errReceiptWALUnion) {
 		t.Fatal("raw graph downgraded Create", err)
 	}
 	bad := append([]byte(nil), raw...)
@@ -112,7 +112,7 @@ func TestEdgeCreateWALRejectsMalformedOrDowngradedEvidence(t *testing.T) {
 		"invalid source":  func(m *pb.Mutation) { m.GetOp().GetEdgeCreateEffect().Items[0].Original.Weight = 0 },
 	} {
 		t.Run(name, func(t *testing.T) {
-			m := proto.Clone(e.Mutation).(*pb.Mutation)
+			m := proto.Clone(e.GraphMutation()).(*pb.Mutation)
 			mutate(m)
 			if _, err := decodeEdgeCreateMutation(m); err == nil {
 				t.Fatal("invalid Create WAL accepted")
@@ -120,7 +120,7 @@ func TestEdgeCreateWALRejectsMalformedOrDowngradedEvidence(t *testing.T) {
 		})
 	}
 	before := f.service.origins.States()
-	if err := f.service.ApplyMutation(t.Context(), proto.Clone(e.Mutation).(*pb.Mutation)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+	if err := f.service.ApplyMutation(t.Context(), proto.Clone(e.GraphMutation()).(*pb.Mutation)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatal("peer accepted local absence proof", err)
 	}
 	if !reflect.DeepEqual(before, f.service.origins.States()) {

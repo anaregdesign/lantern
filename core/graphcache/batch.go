@@ -19,13 +19,6 @@ type VertexItem[S comparable, T any] struct {
 	// wall clock is behind the origin from reclassifying the entry as live,
 	// while preserving duplicate-key request order inside one atomic batch.
 	CausalBarrier bool
-	// DenyLifecycleReduction is an ingress-derived effect constraint. A true
-	// value rejects accepted-expired or lifetime-shortening Put at the same
-	// application instant as storage. It is never replicated as data policy.
-	DenyLifecycleReduction bool
-	// CaptureLifecycleReduction requests request-aligned effect evidence from
-	// a staged local Put at its storage application instant.
-	CaptureLifecycleReduction bool
 }
 
 // EdgeItem is a single (tail, head, weight, expiration) tuple supplied to
@@ -49,11 +42,7 @@ type EdgeItem[S comparable] struct {
 	// CausalBarrier is the edge sibling of VertexItem.CausalBarrier. It is
 	// consumed only by the HLC Put batch path and never creates a bucket or
 	// endpoint vertices.
-	CausalBarrier          bool
-	DenyLifecycleReduction bool
-	// RequireLiveEndpoints is checked at local ingress under the final lock.
-	// Receivers must not re-evaluate this against asynchronous endpoint state.
-	RequireLiveEndpoints bool
+	CausalBarrier bool
 	// NoEndpointCreation freezes an Edge-only effect, including on replay.
 	// It never inserts, revives or extends an endpoint.
 	NoEndpointCreation bool
@@ -266,21 +255,21 @@ func (c *GraphCache[S, T]) PutVerticesWithExpirationChecked(items []VertexItem[S
 
 // PutVerticesWithExpirationOutcomesChecked is PutVerticesWithExpirationChecked
 // plus an index-aligned result for every input item.
-func (c *GraphCache[S, T]) PutVerticesWithExpirationOutcomesChecked(items []VertexItem[S, T]) ([]PutOutcome, error) {
-	return c.putVerticesWithExpirationOutcomesChecked(items, nil)
+func (c *GraphCache[S, T]) PutVerticesWithExpirationOutcomesChecked(items []VertexItem[S, T], admission *WriteAdmission) ([]PutOutcome, error) {
+	return c.putVerticesWithExpirationOutcomesChecked(items, nil, admission)
 }
 
 func (c *GraphCache[S, T]) putVerticesWithExpirationChecked(items []VertexItem[S, T], observeLock func(time.Duration)) error {
-	return c.putVerticesWithExpiration(items, observeLock, nil)
+	return c.putVerticesWithExpiration(items, observeLock, nil, nil)
 }
 
-func (c *GraphCache[S, T]) putVerticesWithExpirationOutcomesChecked(items []VertexItem[S, T], observeLock func(time.Duration)) ([]PutOutcome, error) {
+func (c *GraphCache[S, T]) putVerticesWithExpirationOutcomesChecked(items []VertexItem[S, T], observeLock func(time.Duration), admission *WriteAdmission) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	err := c.putVerticesWithExpiration(items, observeLock, outcomes)
+	err := c.putVerticesWithExpiration(items, observeLock, outcomes, admission)
 	return outcomes, err
 }
 
-func (c *GraphCache[S, T]) putVerticesWithExpiration(items []VertexItem[S, T], observeLock func(time.Duration), outcomes []PutOutcome) error {
+func (c *GraphCache[S, T]) putVerticesWithExpiration(items []VertexItem[S, T], observeLock func(time.Duration), outcomes []PutOutcome, admission *WriteAdmission) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -323,7 +312,7 @@ func (c *GraphCache[S, T]) putVerticesWithExpiration(items []VertexItem[S, T], o
 		// after every final commit lock is held, then shared by validation,
 		// index/storage mutation, and returned outcomes.
 		applicationTime := c.applicationTime()
-		if err := c.validateVertexLifecycleLocked(items, nil, applicationTime, true); err != nil {
+		if err := c.validateVertexLifecycleLocked(items, nil, applicationTime, true, admission); err != nil {
 			if c.searchIndex != nil {
 				c.searchCommitMu.Unlock()
 			}
@@ -385,33 +374,33 @@ func (c *GraphCache[S, T]) putVerticesWithExpiration(items []VertexItem[S, T], o
 // be accepted; an oversized skipped item cannot poison an otherwise valid
 // batch.
 func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentChecked(items []VertexItem[S, T]) (written int, skipped []S, err error) {
-	accepted, skipped, err := c.putVerticesIfAbsentChecked(items, hlc.Timestamp{}, false, nil, nil, nil)
+	accepted, skipped, err := c.putVerticesIfAbsentChecked(items, hlc.Timestamp{}, false, nil, nil, nil, nil)
 	return len(accepted), skipped, err
 }
 
 // PutVerticesWithExpirationIfAbsentOutcomesChecked is the conditional Put
 // path with one exact, index-aligned outcome per input.
-func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentOutcomesChecked(items []VertexItem[S, T]) ([]PutOutcome, error) {
+func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentOutcomesChecked(items []VertexItem[S, T], admission *WriteAdmission) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	_, _, err := c.putVerticesIfAbsentChecked(items, hlc.Timestamp{}, false, nil, outcomes, nil)
+	_, _, err := c.putVerticesIfAbsentChecked(items, hlc.Timestamp{}, false, nil, outcomes, nil, admission)
 	return outcomes, err
 }
 
 // PutVerticesWithExpirationIfAbsentHLCChecked is the local replicated-origin
 // path: accepted writes are bounded before graph or HLC mutation.
 func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentHLCChecked(items []VertexItem[S, T], ts hlc.Timestamp) (writtenIdx []int, skipped []S, err error) {
-	return c.putVerticesIfAbsentChecked(items, ts, true, nil, nil, nil)
+	return c.putVerticesIfAbsentChecked(items, ts, true, nil, nil, nil, nil)
 }
 
 // PutVerticesWithExpirationIfAbsentHLCOutcomesChecked is the replicated local
 // conditional Put path with one exact outcome per input.
-func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items []VertexItem[S, T], ts hlc.Timestamp) (writtenIdx []int, outcomes []PutOutcome, err error) {
-	outcomes = make([]PutOutcome, len(items))
-	writtenIdx, _, err = c.putVerticesIfAbsentChecked(items, ts, true, nil, outcomes, nil)
-	return writtenIdx, outcomes, err
+func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items []VertexItem[S, T], ts hlc.Timestamp, admission *WriteAdmission) ([]PutOutcome, error) {
+	outcomes := make([]PutOutcome, len(items))
+	_, _, err := c.putVerticesIfAbsentChecked(items, ts, true, nil, outcomes, nil, admission)
+	return outcomes, err
 }
 
-func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], ts hlc.Timestamp, useHLC bool, observeLock func(time.Duration), outcomes []PutOutcome, readBefore vertexPreimageReader[S]) ([]int, []S, error) {
+func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], ts hlc.Timestamp, useHLC bool, observeLock func(time.Duration), outcomes []PutOutcome, readBefore vertexPreimageReader[S], admission *WriteAdmission) ([]int, []S, error) {
 	if len(items) == 0 {
 		return nil, nil, nil
 	}
@@ -465,7 +454,7 @@ func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], 
 			applicationTime = c.applicationTime()
 		}
 		finalAccepted, finalApplied, finalSkipped := c.planVerticesIfAbsentLocked(items, ts, useHLC, applicationTime, outcomes, before)
-		if err := validateVertexLifecycle(items, finalApplied, applicationTime, false, c.vertexLifetimeReaderLocked(before, applicationTime)); err != nil {
+		if err := validateVertexLifecycle(items, finalApplied, applicationTime, false, c.vertexLifetimeReaderLocked(before, applicationTime), admission); err != nil {
 			if c.searchIndex != nil {
 				c.searchCommitMu.Unlock()
 			}
@@ -546,14 +535,14 @@ func (c *GraphCache[S, T]) planVerticesIfAbsentLocked(items []VertexItem[S, T], 
 	if before != nil {
 		live = func(key S) bool { return before[key].lifetime(now).live }
 	}
-	allowed := func(S) bool { return true }
+	state := func(S) causalState { return causalState{} }
 	if useHLC {
-		allowed = c.vertexWriteAdmissionLocked(ts, before)
+		state = func(key S) causalState { return c.vertexStateAtCut(key, before) }
 	}
-	return planVerticesIfAbsent(items, now, outcomes, live, allowed)
+	return planVerticesIfAbsent(items, ts, now, outcomes, live, state)
 }
 
-func planVerticesIfAbsent[S comparable, T any](items []VertexItem[S, T], now time.Time, outcomes []PutOutcome, live, allowed func(S) bool) (accepted, applied []int, skipped []S) {
+func planVerticesIfAbsent[S comparable, T any](items []VertexItem[S, T], ts hlc.Timestamp, now time.Time, outcomes []PutOutcome, live func(S) bool, state func(S) causalState) (accepted, applied []int, skipped []S) {
 	reserved := make(map[S]struct{})
 	for i, item := range items {
 		_, duplicate := reserved[item.Key]
@@ -564,24 +553,19 @@ func planVerticesIfAbsent[S comparable, T any](items []VertexItem[S, T], now tim
 			}
 			continue
 		}
-		if !allowed(item.Key) {
+		effect := state(item.Key).transition(putWriteAt(item.Expiration, item.CausalBarrier, now), ts, now)
+		if outcomes != nil {
+			outcomes[i] = effect.putOutcome()
+		}
+		if effect == supersededWrite {
 			skipped = append(skipped, item.Key)
-			if outcomes != nil {
-				outcomes[i] = PutOutcomeSuperseded
-			}
 			continue
 		}
 		applied = append(applied, i)
-		if !vertexItemLiveAt(item, now) {
-			if outcomes != nil {
-				outcomes[i] = PutOutcomeExpired
-			}
+		if effect == installBarrier {
 			continue
 		}
 		accepted = append(accepted, i)
-		if outcomes != nil {
-			outcomes[i] = PutOutcomeAppliedAndLive
-		}
 		reserved[item.Key] = struct{}{}
 	}
 	return accepted, applied, skipped
@@ -596,44 +580,30 @@ func planVerticesIfAbsent[S comparable, T any](items []VertexItem[S, T], now tim
 // contribution (see AddEdgesWithExpirationContrib). Leaving ContribID at its
 // zero value — the default — keeps the legacy non-idempotent additive path.
 func (c *GraphCache[S, T]) AddEdgesWithExpiration(items []EdgeItem[S]) {
-	c.AddEdgesWithExpirationContrib(items)
+	c.addEdges(items, nil)
 }
 
-// AddEdgesWithExpirationContrib is the dedup-aware batch sibling of
-// AddEdgesWithExpiration. It applies the whole batch under a single write
-// lock and returns, index-aligned with items, the post-apply LIVE weight
-// sum for each edge (#897), plus the number of items that were
-// deduplicated — i.e. whose non-zero ContribID matched a live contribution
-// already stored on the (tail, head) edge, so no weight was added. Items
-// with a zero ContribID always apply (legacy additive semantics) and never
-// count as deduped.
-//
-// effective[i] is the edge's live weight sum after this batch's contribution
-// was folded in, compacted against a single `now` sampled once for the whole
-// batch (matching #838's single-clock-read pattern). On a dedup no-op it is
-// the current live sum, so a client can read back the running total of a
-// windowed counter without a second round-trip. It is a serving-node local
-// view: under active replication a peer may hold contributions not yet
-// streamed in, so treat it as a fast local estimate, not a cluster-wide total.
-//
-// The dedup guarantee mirrors the per-edge AddEdgeWithExpirationContrib used
-// by the replication apply path (#182): replaying a batch with the same
-// ContribIDs leaves the stored weights unchanged. This is what lets a
-// client-supplied idempotency key make AddEdge(s) safe to retry (#588).
-func (c *GraphCache[S, T]) AddEdgesWithExpirationContrib(items []EdgeItem[S]) (effective []float32, deduped int) {
+// AddEdgesWithExpirationContrib returns one decision and effective weight per
+// input. The batch samples source liveness once. Duplicate IDs report the
+// current live sum and leave their endpoints unchanged.
+func (c *GraphCache[S, T]) AddEdgesWithExpirationContrib(items []EdgeItem[S]) EdgeAddOutcomes {
 	if len(items) == 0 {
-		return nil, 0
+		return nil
 	}
+	results := make(EdgeAddOutcomes, len(items))
+	c.addEdges(items, results)
+	return results
+}
+
+func (c *GraphCache[S, T]) addEdges(items []EdgeItem[S], outcomes EdgeAddOutcomes) {
 	for _, item := range items {
-		if item.RequireLiveEndpoints || item.NoEndpointCreation {
-			effective, deduped, _ = c.AddEdgesWithExpirationContribChecked(items)
-			return effective, deduped
+		if item.NoEndpointCreation {
+			_ = c.addEdgesHLC(items, hlc.Timestamp{}, nil, outcomes)
+			return
 		}
 	}
-	// now is sampled once for the whole batch so every item's live-sum
-	// compaction shares one clock read (issue #838 single-clock pattern).
 	now := time.Now()
-	effective = make([]float32, len(items))
+
 	// Fast path: additive appends to edges that already exist between live
 	// endpoints take only the per-edge weight lock (see
 	// tryAddExistingEdgeContrib), so a batch of hot existing edges never
@@ -642,7 +612,7 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContrib(items []EdgeItem[S]) (e
 	// under a single c.mu.Lock, which preserves bucket-creation atomicity for
 	// the edge SET a concurrent reader observes (the fast path only mutates
 	// already-present edge weights, never the bucket structure). Tracking miss
-	// INDICES (not a copy of the items) keeps effective[] index-aligned across
+	// INDICES (not a copy of the items) keeps outcomes index-aligned across
 	// the fast/slow split. Additive writes are commutative and ContribID dedup
 	// is per-edge, so applying the fast-path items before the collected misses
 	// changes no per-edge result (issue #743 item 5).
@@ -653,25 +623,22 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContrib(items []EdgeItem[S]) (e
 			missIdx = append(missIdx, i)
 			continue
 		}
-		effective[i] = eff
-		if !applied {
-			deduped++
+		if outcomes != nil {
+			outcomes[i] = EdgeAddOutcome{Effective: eff, Accepted: applied}
 		}
 	}
 	if len(missIdx) == 0 {
-		return effective, deduped
+		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, i := range missIdx {
 		it := items[i]
 		applied, eff := c.addEdgeContribLocked(it.Tail, it.Head, it.Weight, it.Expiration, it.ContribID, now)
-		effective[i] = eff
-		if !applied {
-			deduped++
+		if outcomes != nil {
+			outcomes[i] = EdgeAddOutcome{Effective: eff, Accepted: applied}
 		}
 	}
-	return effective, deduped
 }
 
 // PutEdgesWithExpiration replaces every supplied edge atomically under a
@@ -679,34 +646,34 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContrib(items []EdgeItem[S]) (e
 // resulting weight is exactly the supplied weight — matching
 // PutEdgeWithExpiration semantics for each item in the batch.
 func (c *GraphCache[S, T]) PutEdgesWithExpiration(items []EdgeItem[S]) {
-	_ = c.putEdgesWithExpiration(items, nil)
+	_ = c.putEdgesWithExpiration(items, nil, nil)
 }
 
 // PutEdgesWithExpirationOutcomes is PutEdgesWithExpiration plus one result per
 // input. Liveness is sampled once for the batch under the final write lock.
 func (c *GraphCache[S, T]) PutEdgesWithExpirationOutcomes(items []EdgeItem[S]) []PutOutcome {
 	outcomes := make([]PutOutcome, len(items))
-	_ = c.putEdgesWithExpiration(items, outcomes)
+	_ = c.putEdgesWithExpiration(items, outcomes, nil)
 	return outcomes
 }
 
-func (c *GraphCache[S, T]) PutEdgesWithExpirationOutcomesChecked(items []EdgeItem[S]) ([]PutOutcome, error) {
+func (c *GraphCache[S, T]) PutEdgesWithExpirationOutcomesChecked(items []EdgeItem[S], admission *WriteAdmission) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	err := c.putEdgesWithExpiration(items, outcomes)
+	err := c.putEdgesWithExpiration(items, outcomes, admission)
 	return outcomes, err
 }
 
-func (c *GraphCache[S, T]) putEdgesWithExpiration(items []EdgeItem[S], outcomes []PutOutcome) error {
+func (c *GraphCache[S, T]) putEdgesWithExpiration(items []EdgeItem[S], outcomes []PutOutcome, admission *WriteAdmission) error {
 	if len(items) == 0 {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.applicationTime()
-	if err := c.validateEdgeEndpointsLocked(items, now); err != nil {
+	if err := c.validateEdgeEndpointsLocked(items, now, admission); err != nil {
 		return err
 	}
-	if err := c.validateEdgeLifecycleLocked(items, nil, now, true); err != nil {
+	if err := c.validateEdgeLifecycleLocked(items, nil, now, true, admission); err != nil {
 		return err
 	}
 	for i, it := range items {
@@ -726,7 +693,7 @@ func (c *GraphCache[S, T]) putEdgesWithExpiration(items []EdgeItem[S], outcomes 
 // and returns the count of keys that were actually present (and therefore
 // deleted). Concurrent SearchVertices readers observe either the pre-batch or
 // the post-batch state through searchCommitMu. Vertex-owned side indexes (dict refs, prefix radix,
-// search postings) are cleaned in one pass via the batch eviction hook so a
+// search postings) are removed in one pass so a
 // large delete pays one acquisition per index instead of one per key (#738).
 func (c *GraphCache[S, T]) DeleteVertices(keys []S) int {
 	n, _ := c.deleteVertices(keys, false)
@@ -735,15 +702,15 @@ func (c *GraphCache[S, T]) DeleteVertices(keys []S) int {
 
 // DeleteVerticesOutcomes preserves request order and reports the exact
 // per-item observation made under the same batch lock as DeleteVertices.
-func (c *GraphCache[S, T]) DeleteVerticesOutcomes(keys []S) []bool {
+func (c *GraphCache[S, T]) DeleteVerticesOutcomes(keys []S) DeleteOutcomes {
 	_, outcomes := c.deleteVertices(keys, true)
 	return outcomes
 }
 
-func (c *GraphCache[S, T]) deleteVertices(keys []S, withOutcomes bool) (int, []bool) {
+func (c *GraphCache[S, T]) deleteVertices(keys []S, withOutcomes bool) (int, DeleteOutcomes) {
 	if len(keys) == 0 {
 		if withOutcomes {
-			return 0, []bool{}
+			return 0, DeleteOutcomes{}
 		}
 		return 0, nil
 	}
@@ -753,14 +720,7 @@ func (c *GraphCache[S, T]) deleteVertices(keys []S, withOutcomes bool) (int, []b
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
-	var n int
-	var outcomes []bool
-	if withOutcomes {
-		removed, observed := c.vertices.DeleteManyWithOutcomes(keys)
-		n, outcomes = len(removed), observed
-	} else {
-		n = len(c.vertices.DeleteMany(keys))
-	}
+	n, outcomes := c.deleteVerticesLocked(keys, withOutcomes)
 	for _, key := range keys {
 		c.clearVertexCausalBarrierLocked(key)
 		c.clearVertexHLCLocked(key)
@@ -779,24 +739,24 @@ func (c *GraphCache[S, T]) DeleteEdges(keys []EdgeKey[S]) int {
 
 // DeleteEdgesOutcomes reports whether each request item found a bucket at
 // its turn in the batch. Duplicate identities retain their input positions.
-func (c *GraphCache[S, T]) DeleteEdgesOutcomes(keys []EdgeKey[S]) []bool {
+func (c *GraphCache[S, T]) DeleteEdgesOutcomes(keys []EdgeKey[S]) DeleteOutcomes {
 	_, outcomes := c.deleteEdges(keys, true)
 	return outcomes
 }
 
-func (c *GraphCache[S, T]) deleteEdges(keys []EdgeKey[S], withOutcomes bool) (int, []bool) {
+func (c *GraphCache[S, T]) deleteEdges(keys []EdgeKey[S], withOutcomes bool) (int, DeleteOutcomes) {
 	if len(keys) == 0 {
 		if withOutcomes {
-			return 0, []bool{}
+			return 0, DeleteOutcomes{}
 		}
 		return 0, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var n int
-	var outcomes []bool
+	var outcomes DeleteOutcomes
 	if withOutcomes {
-		outcomes = make([]bool, len(keys))
+		outcomes = make(DeleteOutcomes, len(keys))
 	}
 	for i, k := range keys {
 		deleted := c.deleteEdgeLocked(k.Tail, k.Head)
@@ -804,7 +764,7 @@ func (c *GraphCache[S, T]) deleteEdges(keys []EdgeKey[S], withOutcomes bool) (in
 			n++
 		}
 		if withOutcomes {
-			outcomes[i] = deleted
+			outcomes[i] = DeleteOutcome{Accepted: true, Existed: deleted}
 		}
 		c.clearEdgeCausalBarrierLocked(k.Tail, k.Head)
 	}
@@ -841,7 +801,7 @@ func (c *GraphCache[S, T]) deleteEdges(keys []EdgeKey[S], withOutcomes bool) (in
 // the replication apply path (#840) can fire its clamp-reject metric once per
 // rejected item with the same meaning the per-item loop had.
 func (c *GraphCache[S, T]) PutVerticesWithExpirationHLC(items []VertexItem[S, T], ts hlc.Timestamp) (rejected int) {
-	rejected, _ = c.putVerticesWithExpirationHLC(items, ts, false, nil, nil)
+	rejected, _ = c.putVerticesWithExpirationHLC(items, ts, false, nil, nil, nil)
 	return rejected
 }
 
@@ -849,25 +809,25 @@ func (c *GraphCache[S, T]) PutVerticesWithExpirationHLC(items []VertexItem[S, T]
 // path with one exact outcome per input.
 func (c *GraphCache[S, T]) PutVerticesWithExpirationHLCOutcomes(items []VertexItem[S, T], ts hlc.Timestamp) []PutOutcome {
 	outcomes := make([]PutOutcome, len(items))
-	_, _ = c.putVerticesWithExpirationHLC(items, ts, false, outcomes, nil)
+	_, _ = c.putVerticesWithExpirationHLC(items, ts, false, outcomes, nil, nil)
 	return outcomes
 }
 
 // PutVerticesWithExpirationHLCChecked is used for locally-originated writes:
 // unlike replication apply it rejects a budget overflow atomically.
 func (c *GraphCache[S, T]) PutVerticesWithExpirationHLCChecked(items []VertexItem[S, T], ts hlc.Timestamp) (rejected int, err error) {
-	return c.putVerticesWithExpirationHLC(items, ts, true, nil, nil)
+	return c.putVerticesWithExpirationHLC(items, ts, true, nil, nil, nil)
 }
 
 // PutVerticesWithExpirationHLCOutcomesChecked is the strict local HLC path
 // with an exact, index-aligned result for every item.
-func (c *GraphCache[S, T]) PutVerticesWithExpirationHLCOutcomesChecked(items []VertexItem[S, T], ts hlc.Timestamp) ([]PutOutcome, error) {
+func (c *GraphCache[S, T]) PutVerticesWithExpirationHLCOutcomesChecked(items []VertexItem[S, T], ts hlc.Timestamp, admission *WriteAdmission) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	_, err := c.putVerticesWithExpirationHLC(items, ts, true, outcomes, nil)
+	_, err := c.putVerticesWithExpirationHLC(items, ts, true, outcomes, nil, admission)
 	return outcomes, err
 }
 
-func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T], ts hlc.Timestamp, strict bool, outcomes []PutOutcome, readBefore vertexPreimageReader[S]) (rejected int, err error) {
+func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T], ts hlc.Timestamp, strict bool, outcomes []PutOutcome, readBefore vertexPreimageReader[S], admission *WriteAdmission) (rejected int, err error) {
 	if len(items) == 0 {
 		return 0, nil
 	}
@@ -884,30 +844,13 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 			c.mu.Unlock()
 			return 0, err
 		}
-		accepted, rejected := planVerticesHLC(items, c.vertexWriteAdmissionLocked(ts, before))
-		if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxVertexEntries > 0 {
-			keys := make([]S, 0, len(accepted))
-			for _, index := range accepted {
-				keys = append(keys, items[index].Key)
-			}
-			if err := c.checkVertexCausalCapacityLocked(keys); err != nil {
-				c.mu.Unlock()
-				return rejected, err
-			}
-		}
-		planningTime := time.Now()
-		if outcomes != nil {
-			for i := range outcomes {
-				outcomes[i] = PutOutcomeSuperseded
-			}
-		}
-		var final []int
 		var indexErr error
 		if c.searchIndex != nil && c.searchIndex.Health() != search.IndexHealthy {
 			indexErr = search.ErrIndexIncomplete
 		} else if preparation != nil {
-			final = finalVertexIndexes(items, accepted)
-			missing := missingPreparedIndexesAt(preparation, items, final, planningTime)
+			planningTime := time.Now()
+			candidates, _ := c.planVertexPutsLocked(items, ts, before, planningTime, nil)
+			missing := missingPreparedIndexesAt(preparation, items, finalVertexIndexes(items, candidates), planningTime)
 			if len(missing) > 0 {
 				c.mu.Unlock()
 				c.prepareSearchDocsBounded(items, missing, planningTime, preparation)
@@ -918,7 +861,21 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 			c.searchCommitMu.Lock()
 		}
 		applicationTime := c.applicationTime()
-		if err := validateVertexLifecycle(items, accepted, applicationTime, false, c.vertexLifetimeReaderLocked(before, applicationTime)); err != nil {
+		accepted, rejected := c.planVertexPutsLocked(items, ts, before, applicationTime, outcomes)
+		if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxVertexEntries > 0 {
+			if err := c.checkVertexCausalCapacityLocked(vertexKeysAt(items, accepted)); err != nil {
+				if c.searchIndex != nil {
+					c.searchCommitMu.Unlock()
+				}
+				c.mu.Unlock()
+				return rejected, err
+			}
+		}
+		var final []int
+		if preparation != nil && indexErr == nil {
+			final = finalVertexIndexes(items, accepted)
+		}
+		if err := validateVertexLifecycle(items, accepted, applicationTime, false, c.vertexLifetimeReaderLocked(before, applicationTime), admission); err != nil {
 			if c.searchIndex != nil {
 				c.searchCommitMu.Unlock()
 			}
@@ -958,30 +915,14 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 		}
 		for _, i := range accepted {
 			item := items[i]
-			stored := false
-			if !item.CausalBarrier {
-				stored = c.putLocalVertexLockedAtMode(item.Key, item.Value, item.Expiration, applicationTime, false)
+			if vertexItemLiveAt(item, applicationTime) {
+				c.upsertVertexStorageLocked(item.Key, item.Value, item.Expiration)
+				c.recordVertexHLCLocked(item.Key, ts)
+				c.clearVertexCausalBarrierLocked(item.Key)
 			} else {
-				// Search has already committed the final per-key document for
-				// this ordered batch. Delete storage through the preindexed seam
-				// so an earlier barrier for a duplicate key cannot fire the
-				// eviction hook and erase a later live document.
 				c.deleteVertexStoragePreindexedLocked(item.Key)
 				c.recordVertexCausalBarrierLocked(item.Key, ts)
 				c.clearVertexHLCLocked(item.Key)
-			}
-			if outcomes != nil {
-				if stored {
-					outcomes[i] = PutOutcomeAppliedAndLive
-				} else {
-					outcomes[i] = PutOutcomeExpired
-				}
-			}
-			if stored {
-				c.recordVertexHLCLocked(item.Key, ts)
-				c.clearVertexCausalBarrierLocked(item.Key)
-			} else if !item.CausalBarrier {
-				c.applyVertexCausalBarrierLocked(item.Key, ts)
 			}
 			c.clearVertexTombstoneLocked(item.Key)
 		}
@@ -993,14 +934,18 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 	}
 }
 
-func planVerticesHLC[S comparable, T any](items []VertexItem[S, T], allowed func(S) bool) (accepted []int, rejected int) {
+func (c *GraphCache[S, T]) planVertexPutsLocked(items []VertexItem[S, T], ts hlc.Timestamp, before map[S]storedVertexBefore, now time.Time, outcomes []PutOutcome) (accepted []int, rejected int) {
 	accepted = make([]int, 0, len(items))
-	for i := range items {
-		if !allowed(items[i].Key) {
-			rejected++
-			continue
+	for i, item := range items {
+		effect := c.vertexStateAtCut(item.Key, before).transition(putWriteAt(item.Expiration, item.CausalBarrier, now), ts, now)
+		if outcomes != nil {
+			outcomes[i] = effect.putOutcome()
 		}
-		accepted = append(accepted, i)
+		if effect == supersededWrite {
+			rejected++
+		} else {
+			accepted = append(accepted, i)
+		}
 	}
 	return accepted, rejected
 }
@@ -1042,7 +987,7 @@ func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentHLC(items []VertexIt
 // rejected item with unchanged meaning. ContribID dedup never contributes
 // here (that is AddEdgesWithExpirationContribHLC's separate count).
 func (c *GraphCache[S, T]) PutEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc.Timestamp) (rejected int) {
-	rejected, _ = c.putEdgesWithExpirationHLC(items, ts, false, nil)
+	rejected, _ = c.putEdgesWithExpirationHLC(items, ts, false, nil, nil)
 	return rejected
 }
 
@@ -1050,36 +995,36 @@ func (c *GraphCache[S, T]) PutEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc
 // exact result per item. All accepted items share one final-lock liveness sample.
 func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomes(items []EdgeItem[S], ts hlc.Timestamp) []PutOutcome {
 	outcomes := make([]PutOutcome, len(items))
-	_, _ = c.putEdgesWithExpirationHLC(items, ts, false, outcomes)
+	_, _ = c.putEdgesWithExpirationHLC(items, ts, false, outcomes, nil)
 	return outcomes
 }
 
 // PutEdgesWithExpirationHLCOutcomesChecked is the locally-originated sibling
 // of PutEdgesWithExpirationHLCOutcomes. It rejects a causal-metadata budget
 // overflow before changing either graph or retained causal state.
-func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomesChecked(items []EdgeItem[S], ts hlc.Timestamp) ([]PutOutcome, error) {
+func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomesChecked(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	_, err := c.putEdgesWithExpirationHLC(items, ts, true, outcomes)
+	_, err := c.putEdgesWithExpirationHLC(items, ts, true, outcomes, admission)
 	return outcomes, err
 }
 
-func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc.Timestamp, strict bool, outcomes []PutOutcome) (rejected int, err error) {
+func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc.Timestamp, strict bool, outcomes []PutOutcome, admission *WriteAdmission) (rejected int, err error) {
 	if len(items) == 0 {
 		return 0, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.applicationTime()
-	if err := c.validateEdgeEndpointsLocked(items, now); err != nil {
+	if err := c.validateEdgeEndpointsLocked(items, now, admission); err != nil {
 		return 0, err
 	}
-	if err := c.validateEdgeHLCLifecycleLocked(items, ts, now); err != nil {
+	if err := c.validateEdgeHLCLifecycleLocked(items, ts, now, admission); err != nil {
 		return 0, err
 	}
 	if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxEdgeEntries > 0 {
 		keys := make([]EdgeKey[S], 0, len(items))
 		for _, it := range items {
-			if c.edgePutWriteAllowedLocked(it.Tail, it.Head, ts) {
+			if c.edgeWriteAllowedLockedAt(resetWrite, it.Tail, it.Head, ts, now) {
 				keys = append(keys, EdgeKey[S]{Tail: it.Tail, Head: it.Head})
 			}
 		}
@@ -1088,117 +1033,69 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc
 		}
 	}
 	for i, it := range items {
-		live := edgeItemLiveAt(it, now)
-		if !c.edgePutWriteAllowedLocked(it.Tail, it.Head, ts) {
+		outcome := c.applyEdgePutLocked(it, ts, now)
+		if outcome == PutOutcomeSuperseded {
 			rejected++
-			if outcomes != nil {
-				outcomes[i] = PutOutcomeSuperseded
-			}
-			continue
 		}
-		if !live {
-			c.applyEdgeCausalBarrierLocked(it.Tail, it.Head, ts)
-			c.clearEdgeTombstoneLocked(it.Tail, it.Head)
-			if outcomes != nil {
-				outcomes[i] = PutOutcomeExpired
-			}
-			continue
-		}
-		if c.putEdgeHLCModeLocked(it.Tail, it.Head, it.Weight, it.Expiration, ts, it.DerivedAggregate, it.NoEndpointCreation) {
-			c.clearEdgeCausalBarrierLocked(it.Tail, it.Head)
-			c.clearEdgeTombstoneLocked(it.Tail, it.Head)
-			if outcomes != nil {
-				outcomes[i] = PutOutcomeAppliedAndLive
-			}
-		} else {
-			rejected++
-			if outcomes != nil {
-				outcomes[i] = PutOutcomeSuperseded
-			}
+		if outcomes != nil {
+			outcomes[i] = outcome
 		}
 	}
 	return rejected, nil
 }
 
-// AddEdgesWithExpirationContribHLC is the tombstone-aware, single-lock batch
-// sibling of AddEdgesWithExpirationContrib used by the LOCAL write path when
-// replication is enabled. Additive merge already converges via ContribID set
-// semantics regardless of delivery order, so the ts is NOT compared against a
-// per-edge write watermark; it is consulted ONLY against the edge tombstone so
-// a contribution whose ts is strictly older than a delete is dropped on the
-// origin exactly as it is on every peer. Items whose ts loses to the tombstone
-// are skipped and counted as not applied; items with
-// a matching live ContribID are deduped as in the non-HLC variant. Returns,
-// index-aligned with items, the post-apply LIVE weight sum for each edge
-// (#897) plus the number of items that added no weight (tombstone-dropped or
-// ContribID-deduped). A tombstone-dropped item applied nothing, but its
-// effective entry still reports the edge's current live sum — matching the
-// ContribID-deduped path — so a genuinely nonzero live weight (e.g. from a
-// newer contribution that re-created the edge) is never misreported as 0 (#918).
-func (c *GraphCache[S, T]) AddEdgesWithExpirationContribHLC(items []EdgeItem[S], ts hlc.Timestamp) (effective []float32, deduped int) {
-	effective, _, deduped, _ = c.addEdgesWithExpirationContribHLC(items, ts, false)
-	return effective, deduped
-}
-
-// AddEdgesWithExpirationContribHLCResults returns the receiver-local accepted
-// decision for every item, in request order. Both the decision and effective
-// weight are captured under the same GraphCache lock. A false result means the
-// item was fenced or deduplicated and did not create an endpoint or weight.
-// The legacy Add method avoids this result slice on the serving hot path.
-func (c *GraphCache[S, T]) AddEdgesWithExpirationContribHLCResults(items []EdgeItem[S], ts hlc.Timestamp) (effective []float32, accepted []bool, deduped int) {
-	effective, accepted, deduped, _ = c.addEdgesWithExpirationContribHLC(items, ts, true)
-	return
-}
-
-// AddEdgesWithExpirationContribChecked rejects constrained batches atomically.
-// Unconstrained callers retain the existing hot-edge fast path.
-func (c *GraphCache[S, T]) AddEdgesWithExpirationContribChecked(items []EdgeItem[S]) (effective []float32, deduped int, err error) {
-	effective, _, deduped, err = c.addEdgesWithExpirationContribHLC(items, hlc.Timestamp{}, false)
-	return
-}
-
-// AddEdgesWithExpirationContribHLCResultsChecked includes local constraint
-// errors and the exact per-item accepted contribution evidence.
-func (c *GraphCache[S, T]) AddEdgesWithExpirationContribHLCResultsChecked(items []EdgeItem[S], ts hlc.Timestamp) (effective []float32, accepted []bool, deduped int, err error) {
-	return c.addEdgesWithExpirationContribHLC(items, ts, true)
-}
-
-func (c *GraphCache[S, T]) addEdgesWithExpirationContribHLC(items []EdgeItem[S], ts hlc.Timestamp, capture bool) (effective []float32, accepted []bool, deduped int, err error) {
+// AddEdgesWithExpirationContribHLC applies already-sequenced contributions.
+// All decisions, including effective weights for fenced or duplicate items,
+// use the same graph cut and application time.
+func (c *GraphCache[S, T]) AddEdgesWithExpirationContribHLC(items []EdgeItem[S], ts hlc.Timestamp) EdgeAddOutcomes {
 	if len(items) == 0 {
-		return nil, nil, 0, nil
+		return nil
 	}
-	effective = make([]float32, len(items))
-	if capture {
-		accepted = make([]bool, len(items))
+	results := make(EdgeAddOutcomes, len(items))
+	_ = c.addEdgesHLC(items, ts, nil, results)
+	return results
+}
+
+// AddEdgesWithAdmission checks local endpoint requirements before applying
+// any item. Unsequenced unconstrained Adds use the existing-edge fast path.
+func (c *GraphCache[S, T]) AddEdgesWithAdmission(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (EdgeAddOutcomes, error) {
+	if admission == nil && ts == (hlc.Timestamp{}) {
+		return c.AddEdgesWithExpirationContrib(items), nil
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	results := make(EdgeAddOutcomes, len(items))
+	if err := c.addEdgesHLC(items, ts, admission, results); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (c *GraphCache[S, T]) addEdgesHLC(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, outcomes EdgeAddOutcomes) error {
+	if len(items) == 0 {
+		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.applicationTime()
-	if err := c.validateEdgeEndpointsLocked(items, now); err != nil {
-		return nil, nil, 0, err
+	if err := c.validateEdgeEndpointsLocked(items, now, admission); err != nil {
+		return err
 	}
 	for i, it := range items {
-		if !c.edgeAddWriteAllowedLocked(it.Tail, it.Head, ts) ||
-			(!it.ContribID.IsZero() && c.edgeContributionTombstoneLockedAt(
-				EdgeContributionKey[S]{Tail: it.Tail, Head: it.Head, ContribID: it.ContribID}, now)) {
+		if c.edgeAddEffectLocked(it.Tail, it.Head, it.ContribID, ts, now) != appendSource {
 			// Fenced by a newer tombstone: this item applies nothing, but the
 			// edge may still hold live weight from another contribution. Report
 			// that real live sum, the same value the dedup no-op path returns.
-			effective[i] = c.edges.liveSumAt(it.Tail, it.Head, now)
-			deduped++
+			if outcomes != nil {
+				outcomes[i].Effective = c.edges.liveSumAt(it.Tail, it.Head, now)
+			}
 			continue
 		}
 		applied, eff := c.addEdgeContribHLCModeLocked(it.Tail, it.Head, it.Weight, it.Expiration, it.ContribID, ts, now, it.NoEndpointCreation)
-		effective[i] = eff
-		if applied {
-			if capture {
-				accepted[i] = true
-			}
-			// Keep an earlier Delete floor while its D4 deadline remains
-			// active; a newer Add does not supersede its reset semantics.
-			continue
+		if outcomes != nil {
+			outcomes[i] = EdgeAddOutcome{Effective: eff, Accepted: applied}
 		}
-		deduped++
 	}
-	return effective, accepted, deduped, nil
+	return nil
 }

@@ -23,10 +23,12 @@ func (c *GraphCache[S, T]) RetainDanglingEdgeHistory() {
 	c.retainDanglingEdgeHistory = true
 }
 
-func (c *GraphCache[S, T]) validateEdgeEndpointsLocked(items []EdgeItem[S], now time.Time) error {
+func (c *GraphCache[S, T]) validateEdgeEndpointsLocked(items []EdgeItem[S], now time.Time, admission *WriteAdmission) error {
+	if admission == nil || !admission.RequireLiveEndpoints {
+		return nil
+	}
 	for _, item := range items {
-		if item.RequireLiveEndpoints &&
-			(!c.vertices.HasAt(item.Tail, now) || !c.vertices.HasAt(item.Head, now)) {
+		if !c.vertices.HasAt(item.Tail, now) || !c.vertices.HasAt(item.Head, now) {
 			return ErrEdgeEndpointNotLive
 		}
 	}

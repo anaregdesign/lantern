@@ -38,7 +38,7 @@ func TestGraphMutationSearchScratchIncludesOldAndNew(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := captureVertexTransactionState(c)
-		tx, err := c.BeginGraphMutation(context.Background(), []VertexItem[string, string]{{Key: "a", Value: newValue}}, []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1, ContribID: ContribID{1}}}, hlc.Timestamp{WallNs: 1}, 0)
+		tx, err := c.BeginGraphMutation(context.Background(), []VertexItem[string, string]{{Key: "a", Value: newValue}}, []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1, ContribID: ContribID{1}}}, hlc.Timestamp{WallNs: 1}, 0, nil)
 		if tx != nil {
 			tx.Abort()
 		}
@@ -56,7 +56,7 @@ func TestGraphMutationCallerPayloadReservation(t *testing.T) {
 	vertices := []VertexItem[string, string]{{Key: "a"}, {Key: "b"}}
 	edges := []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1, ContribID: ContribID{1}}}
 	for _, bytes := range []uint64{GraphMutationMaxScratchBytes, GraphMutationMaxScratchBytes + 1, ^uint64(0)} {
-		tx, err := c.BeginGraphMutation(context.Background(), vertices, edges, hlc.Timestamp{WallNs: 1}, bytes)
+		tx, err := c.BeginGraphMutation(context.Background(), vertices, edges, hlc.Timestamp{WallNs: 1}, bytes, nil)
 		if tx != nil || !errors.Is(err, ErrGraphMutationBudget) {
 			t.Fatal(tx, err)
 		}

@@ -586,7 +586,7 @@ func applySnapshotEdge(snap SnapshotApplier, tail, head string, weight float32, 
 // never downgraded to legacy endpoint creation by a narrow adapter.
 type snapshotEdgeEffectApplier interface {
 	PutEdgesWithExpirationHLCOutcomes([]graphcache.EdgeItem[string], hlc.Timestamp) []graphcache.PutOutcome
-	AddEdgesWithExpirationContribHLCResults([]graphcache.EdgeItem[string], hlc.Timestamp) ([]float32, []bool, int)
+	AddEdgesWithExpirationContribHLC([]graphcache.EdgeItem[string], hlc.Timestamp) graphcache.EdgeAddOutcomes
 }
 
 func applySnapshotEdgeEffect(snap SnapshotApplier, edge *pb.SnapshotEdge, row snapshotEdgeRow) error {
@@ -607,7 +607,7 @@ func applySnapshotEdgeEffect(snap SnapshotApplier, edge *pb.SnapshotEdge, row sn
 	if row.contribID.IsZero() {
 		effects.PutEdgesWithExpirationHLCOutcomes(items, row.hlc)
 	} else {
-		effects.AddEdgesWithExpirationContribHLCResults(items, row.hlc)
+		effects.AddEdgesWithExpirationContribHLC(items, row.hlc)
 	}
 	return nil
 }

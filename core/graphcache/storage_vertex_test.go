@@ -63,28 +63,28 @@ func TestStagedVertexMutationUsesStoredPreimage(t *testing.T) {
 		{Key: liveKey, Value: "old"},
 		{Key: barrierKey, Value: "old"},
 		{Key: deletedKey, Value: "old"},
-	}, older, false)
+	}, older, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	result := tx.Result()
 	tx.Abort()
-	if len(result.Accepted) != 0 || !slices.Equal(result.Outcomes, []PutOutcome{PutOutcomeSuperseded, PutOutcomeSuperseded, PutOutcomeSuperseded}) {
+	if !slices.Equal(result.Outcomes, []PutOutcome{PutOutcomeSuperseded, PutOutcomeSuperseded, PutOutcomeSuperseded}) {
 		t.Fatalf("LWW outcomes = %+v", result)
 	}
 
-	tx, err = c.BeginVertexPutContext(ctx, []VertexItem[string, string]{{Key: liveKey, Value: "conditional"}}, newer, true)
+	tx, err = c.BeginVertexPutContext(ctx, []VertexItem[string, string]{{Key: liveKey, Value: "conditional"}}, newer, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	result = tx.Result()
 	tx.Abort()
-	if len(result.Accepted) != 0 || !slices.Equal(result.Outcomes, []PutOutcome{PutOutcomeConditionNotMet}) {
+	if !slices.Equal(result.Outcomes, []PutOutcome{PutOutcomeConditionNotMet}) {
 		t.Fatalf("conditional outcomes = %+v", result)
 	}
 	if tx, err := c.BeginVertexPutContext(ctx, []VertexItem[string, string]{
-		{Key: liveKey, Value: "shorter", Expiration: start.Add(time.Hour), DenyLifecycleReduction: true},
-	}, newer, false); tx != nil || !errors.Is(err, ErrLifecycleEffectDenied) {
+		{Key: liveKey, Value: "shorter", Expiration: start.Add(time.Hour)},
+	}, newer, false, denyEveryReduction(1)); tx != nil || !errors.Is(err, ErrLifecycleEffectDenied) {
 		t.Fatalf("shortening result = %v, %v", tx, err)
 	}
 
@@ -97,7 +97,7 @@ func TestStagedVertexMutationUsesStoredPreimage(t *testing.T) {
 	}
 	defer deleted.Abort()
 	deletedResult := deleted.Result()
-	if len(deletedResult.Accepted) != 3 || !slices.Equal(deletedResult.Existed, []bool{true, false, false}) {
+	if len(deletedResult.AcceptedIndexes()) != 3 || !slices.Equal(deletedResult.Existed(), []bool{true, false, false}) {
 		t.Fatalf("Delete outcomes = %+v", deletedResult)
 	}
 	selected := StorageKeys[string]{Vertices: []string{expiringKey, barrierKey}}
@@ -122,7 +122,7 @@ func TestStagedVertexMutationUsesStoredPreimage(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if tx, err := c.BeginVertexPutContext(cancelled, nil, newer, false); tx != nil || !errors.Is(err, context.Canceled) {
+	if tx, err := c.BeginVertexPutContext(cancelled, nil, newer, false, nil); tx != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled stage = %v, %v", tx, err)
 	}
 	if c.StorageError() != nil {

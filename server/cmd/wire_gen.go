@@ -41,11 +41,7 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 	tlsConfig := provider.NewTLSConfig(config)
 	executor := newLanternService(servingRuntime, v3, v2, replicationConfig, v4, v5, tlsConfig, cacheConfig, v, logger, domainMetrics)
 	v6 := provider.NewNetConfig(config)
-	replication, err := newLanternReplicationService(servingRuntime, logger, domainMetrics, executor)
-	if err != nil {
-		cleanup()
-		return nil, nil, err
-	}
+	replication := newLanternReplicationService(servingRuntime, logger, domainMetrics)
 	runtimeCertified, err := provider.NewRuntimeCertified(servingRuntime, executor, replication, v6)
 	if err != nil {
 		cleanup()

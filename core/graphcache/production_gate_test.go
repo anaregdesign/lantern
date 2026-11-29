@@ -205,7 +205,7 @@ func testResourceVertexReaped(t *testing.T) {
 
 	// Wait past TTL and trigger reaping the same way Watch does.
 	time.Sleep(short + 80*time.Millisecond)
-	c.vertices.Flush()
+	c.flushVertices()
 	c.edges.flush()
 	c.flush()
 
@@ -365,7 +365,7 @@ func testReadConsistencyAfterExpiry(t *testing.T) {
 
 	time.Sleep(short + 80*time.Millisecond)
 	// Trigger the same reaping path as Watch.
-	c.vertices.Flush()
+	c.flushVertices()
 	c.edges.flush()
 	c.flush()
 
@@ -646,7 +646,7 @@ func testLogicalGCNonObservable(t *testing.T) {
 	}
 
 	before := snapshot()
-	c.vertices.Flush()
+	c.flushVertices()
 	c.edges.flush()
 	c.flush()
 	after := snapshot()
@@ -686,7 +686,7 @@ func testLogicalNoResurrection(t *testing.T) {
 	c.mu.Lock()
 	c.putVertexLocked("gone:1", "tundra", time.Now().Add(-time.Minute))
 	c.mu.Unlock()
-	c.vertices.Flush()
+	c.flushVertices()
 	c.PutVertexWithExpiration("fresh:1", "tundra", live)
 	if hits := searchSet(c, "tundra", 50); hits["gone:1"] || !hits["fresh:1"] {
 		t.Errorf("G3 expired+flushed key resurrected: %v", hits)

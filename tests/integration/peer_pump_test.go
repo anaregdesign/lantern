@@ -217,14 +217,11 @@ func newCertifiedPumpNode(
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	svc := runtime.NewExecutor(nil).
+	svc := runtime.Executor().
 		WithSearchLimits(limits).
 		WithTombstoneTTL(time.Hour)
-	rep, err := runtime.NewReplication(svc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rep.WithOriginStates(svc).WithSearchConfig(svc)
+	rep := runtime.Replication()
+	rep.WithSearchConfig(svc)
 	if err := runtime.CertifyInstallationWithReplicationSendLimit(svc, rep, maxSendBytes); err != nil {
 		t.Fatal(err)
 	}
@@ -867,8 +864,8 @@ type collidingReadBackend struct {
 	done       <-chan struct{}
 }
 
-func (b *collidingReadBackend) GetVertex(key string) (*pb.Vertex, bool) {
-	if key == "contended-read" && b.reads.Add(1) <= 3 {
+func (b *collidingReadBackend) VisitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
+	if len(keys) == 1 && keys[0] == "contended-read" && b.reads.Add(1) <= 3 {
 		resume := make(chan struct{})
 		select {
 		case b.collisions <- resume:
@@ -879,7 +876,7 @@ func (b *collidingReadBackend) GetVertex(key string) (*pb.Vertex, bool) {
 		case <-b.done:
 		}
 	}
-	return b.Backend.GetVertex(key)
+	return b.Backend.VisitVertices(ctx, keys, visit)
 }
 
 func TestHAReadContentionFallsBackToCommittedWireCapture(t *testing.T) {
@@ -2972,10 +2969,7 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 					if index != 0 {
 						return
 					}
-					source, err := runtime.NewReplication(f.primary[index])
-					if err != nil {
-						t.Fatal(err)
-					}
+					source := runtime.Replication()
 					t.Cleanup(source.CloseSnapshotTails)
 					peer = &observedSnapshotPeer{
 						LanternReplicationServiceHandler: service.NewLanternReplicationServiceConnectHandler(source),
@@ -3114,10 +3108,7 @@ func TestPeerPump_SnapshotTailHandoffDuringInstall(t *testing.T) {
 					if index != 0 {
 						return
 					}
-					source, err := runtime.NewReplication(f.primary[index])
-					if err != nil {
-						t.Fatal(err)
-					}
+					source := runtime.Replication()
 					t.Cleanup(source.CloseSnapshotTails)
 					peer = &observedSnapshotPeer{
 						LanternReplicationServiceHandler: service.NewLanternReplicationServiceConnectHandler(source),
@@ -4266,10 +4257,7 @@ func TestPeerPump_SnapshotTailCapacityBeforeFinish(t *testing.T) {
 					if index != 0 {
 						return
 					}
-					source, err := runtime.NewReplication(f.primary[index])
-					if err != nil {
-						t.Fatal(err)
-					}
+					source := runtime.Replication()
 					t.Cleanup(source.CloseSnapshotTails)
 					peer = &observedSnapshotPeer{
 						LanternReplicationServiceHandler: service.NewLanternReplicationServiceConnectHandler(source),
@@ -4657,10 +4645,7 @@ func testPeerPumpMutualSnapshotInstall(t *testing.T, asymmetric bool) {
 		LogOptions:   func(int) mutationlog.Options { return mutationlog.Options{Capacity: 4, SubscriberBuffer: 512} },
 		Mount: func(f *peerSecurityFixture, index int, runtime *service.ServingRuntime, mux *http.ServeMux) {
 			graphs[index] = runtime.GraphCache()
-			source, err := runtime.NewReplication(f.primary[index])
-			if err != nil {
-				t.Fatal(err)
-			}
+			source := runtime.Replication()
 			t.Cleanup(source.CloseSnapshotTails)
 			origin := hlc.NodeID{byte(index + 3)}
 			peers[index] = &mutualSnapshotPeer{
@@ -4758,41 +4743,23 @@ func testPeerPumpMutualSnapshotInstall(t *testing.T, asymmetric bool) {
 		}
 	}
 	for source := range 2 {
-		// Register a second reader before either post-cut mutation and join its
-		// completed Subscribe call. Both mutations traversed the real live
-		// dispatcher while the original Snapshot reservation was owned.
-		observer, err := fixture.data[source].NewReplication(fixture.primary[source])
+		// Subscribe flushes its response headers after registering the live reader.
+		// Keep the original Snapshot reservation open until both post-cut frames arrive.
+		observer, err := wire[source].Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
+			FromLocalSeq: 9, NamespaceFormat: "namespaced-v1",
+		}))
 		if err != nil {
-			t.Fatal(err)
-		}
-		started := make(chan struct{}, 1)
-		observer.WithMetrics(&signalSubscribeMetrics{started: started})
-		finished := make(chan error, 1)
-		reached := errors.New("observed second post-cut frame")
-		go func() {
-			finished <- observer.Subscribe(ctx, &pb.SubscribeRequest{FromLocalSeq: 9, NamespaceFormat: "namespaced-v1"}, mixedRelayObserver(func(r *pb.SubscribeResponse) error {
-				if r.GetMutation().GetSeq() == 10 {
-					return reached
-				}
-				return nil
-			}))
-		}()
-		select {
-		case <-started:
-		case err := <-finished:
 			t.Fatal("observer registration failed", err)
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
 		}
 		put(source, fmt.Sprintf("mutual-%d-tail-9", source))
 		put(source, fmt.Sprintf("mutual-%d-tail-10", source))
-		select {
-		case err := <-finished:
-			if !errors.Is(err, reached) {
-				t.Fatal(err)
+		for want := uint64(9); want <= 10; want++ {
+			if !observer.Receive() || observer.Msg().GetMutation().GetSeq() != want {
+				t.Fatalf("post-cut observer frame %d: %v, %v", want, observer.Msg(), observer.Err())
 			}
-		case <-ctx.Done():
-			t.Fatal("post-cut charged-frame barrier", ctx.Err())
+		}
+		if err := observer.Close(); err != nil {
+			t.Fatal(err)
 		}
 		first, hasFirst := fixture.firstSeq(source)
 		last, hasLast := fixture.lastSeq(source)

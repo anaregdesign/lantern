@@ -25,7 +25,7 @@ func TestStoredGraphStagingRestoresColdRowsOnAbort(t *testing.T) {
 		return errors.Join(
 			rows.PutVertex(w, gen, "x", graphstore.Vertex[string]{Value: "accepted"}),
 			rows.PutVertex(w, gen, "y", graphstore.Vertex[string]{}),
-			rows.PutEdge(w, gen, k, graphstore.Edge{Base: &graphstore.Source{Weight: 3}}),
+			putTestResetEdge(rows, w, gen, k, graphstore.Edge{}, graphstore.Source{Weight: 3}),
 		)
 	}); err != nil {
 		t.Fatal(err)
@@ -38,7 +38,7 @@ func TestStoredGraphStagingRestoresColdRowsOnAbort(t *testing.T) {
 	if err := errors.Join(c.RestoreStorage(t.Context(), rows, view), view.Close()); err != nil {
 		t.Fatal(err)
 	}
-	tx, err := c.BeginVertexPut([]VertexItem[string, string]{{Key: "x", Value: "candidate"}}, hlc.Timestamp{WallNs: 10}, false)
+	tx, err := c.BeginVertexPut([]VertexItem[string, string]{{Key: "x", Value: "candidate"}}, hlc.Timestamp{WallNs: 10}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,12 +49,12 @@ func TestStoredGraphStagingRestoresColdRowsOnAbort(t *testing.T) {
 	if v, ok, err := c.ReadVertex("x"); err != nil || !ok || v != "accepted" {
 		t.Fatalf("abort Vertex = %q, %v, %v", v, ok, err)
 	}
-	add, err := c.BeginEdgeAdd([]EdgeItem[string]{{Tail: "x", Head: "y", Weight: 2, ContribID: ContribID{1}}}, hlc.Timestamp{WallNs: 11})
+	add, err := c.BeginEdgeAdd([]EdgeItem[string]{{Tail: "x", Head: "y", Weight: 2, ContribID: ContribID{1}}}, hlc.Timestamp{WallNs: 11}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if effective := add.Result().Effective; len(effective) != 1 || effective[0] != 5 {
-		t.Fatalf("staged add = %+v", effective)
+	if result := add.Result(); len(result) != 1 || result[0] != (EdgeAddOutcome{Effective: 5, Accepted: true}) {
+		t.Fatalf("staged add = %+v", result)
 	}
 	add.Abort()
 	w := c.edges.bucket("x", "y")

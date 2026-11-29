@@ -264,10 +264,7 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 					if index != 0 {
 						return
 					}
-					source, err := runtime.NewReplication(f.primary[index])
-					if err != nil {
-						t.Fatal(err)
-					}
+					source := runtime.Replication()
 					t.Cleanup(source.CloseSnapshotTails)
 					peer = &snapshotStageGatePeer{
 						LanternReplicationServiceHandler: service.NewLanternReplicationServiceConnectHandler(source),
@@ -559,10 +556,7 @@ func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
 			if index != 0 {
 				return
 			}
-			source, err := runtime.NewReplication(f.primary[index])
-			if err != nil {
-				t.Fatal(err)
-			}
+			source := runtime.Replication()
 			t.Cleanup(source.CloseSnapshotTails)
 			peer = &snapshotStageGatePeer{
 				LanternReplicationServiceHandler: service.NewLanternReplicationServiceConnectHandler(source),

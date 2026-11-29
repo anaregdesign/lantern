@@ -97,11 +97,8 @@ func TestCompactGraphStorePreservesReceiptOnRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = rt.Close() })
-		svc := rt.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-		repl, err := rt.NewReplication(svc)
-		if err != nil {
-			t.Fatal(err)
-		}
+		svc := rt.Executor().WithTombstoneTTL(time.Hour)
+		repl := rt.Replication()
 		if err := rt.CertifyInstallation(svc, repl); err != nil {
 			t.Fatal(err)
 		}

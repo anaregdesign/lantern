@@ -33,8 +33,8 @@ import {
 
 /**
  * One frame of a backup stream: either a live vertex or a folded live edge
- * (weight summed across contributions, expiration = the furthest-future
- * contribution). Consumers route on the `kind` discriminator.
+ * (weight summed across contributions, expiration is absent with any permanent
+ * source, otherwise the latest source deadline). Consumers route on the `kind` discriminator.
  */
 export type BackupRecord =
   | { readonly kind: "vertex"; readonly vertex: Vertex }

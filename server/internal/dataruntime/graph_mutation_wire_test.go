@@ -15,7 +15,7 @@ func TestGraphMutationWireRoundTrip(t *testing.T) {
 	if _, err := encodeGraphMutationWAL((*graphMutationEnvelope)(nil)); err == nil {
 		t.Fatal("nil envelope accepted")
 	}
-	typedNil := proto.Clone(e.Mutation).(*pb.Mutation)
+	typedNil := proto.Clone(e.GraphMutation()).(*pb.Mutation)
 	typedNil.Op.Op = (*pb.MutationOp_GraphMutation)(nil)
 	if _, err := decodeGraphMutation(typedNil); err == nil {
 		t.Fatal("typed nil arm accepted")
@@ -28,10 +28,10 @@ func TestGraphMutationWireRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameGraphMutationIntent(e, decoded.(*graphMutationEnvelope)) || !proto.Equal(e.Mutation, decoded.(*graphMutationEnvelope).Mutation) {
+	if !sameGraphMutationIntent(e, decoded.(*graphMutationEnvelope)) || !proto.Equal(e.GraphMutation(), decoded.(*graphMutationEnvelope).GraphMutation()) {
 		t.Fatal("round trip drift")
 	}
-	if err := validateReceiptWALUnionEntry(mutationlog.Entry{Seq: 1, HLC: hlcFromProto(e.Mutation.GetHlc()), Op: decoded}); err != nil {
+	if err := validateReceiptWALUnionEntry(mutationlog.Entry{Seq: 1, HLC: hlcFromProto(e.GraphMutation().GetHlc()), Op: decoded}); err != nil {
 		t.Fatal(err)
 	}
 	size, err := e.replicationFrameSize()
@@ -57,8 +57,8 @@ func TestGraphMutationWireRoundTrip(t *testing.T) {
 	}
 	for name, malformed := range map[string][]byte{
 		"unknown":          protowire.AppendVarint(protowire.AppendTag(append([]byte(nil), body...), 99, protowire.VarintType), 1),
-		"duplicate scalar": protowire.AppendVarint(protowire.AppendTag(append([]byte(nil), body...), 2, protowire.VarintType), e.Mutation.GetSeq()),
-		"duplicate op":     protowire.AppendBytes(protowire.AppendTag(append([]byte(nil), body...), 4, protowire.BytesType), mustMarshalGraphTest(t, e.Mutation.GetOp())),
+		"duplicate scalar": protowire.AppendVarint(protowire.AppendTag(append([]byte(nil), body...), 2, protowire.VarintType), e.GraphMutation().GetSeq()),
+		"duplicate op":     protowire.AppendBytes(protowire.AppendTag(append([]byte(nil), body...), 4, protowire.BytesType), mustMarshalGraphTest(t, e.GraphMutation().GetOp())),
 		"truncated":        body[:len(body)-1],
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -97,7 +97,7 @@ func TestGraphMutationWireRejectsOriginProjectionDrift(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := proto.Clone(e.Mutation).(*pb.Mutation)
+			m := proto.Clone(e.GraphMutation()).(*pb.Mutation)
 			tc.edit(m.GetOp().GetGraphMutation())
 			if _, err := decodeGraphMutation(m); err == nil {
 				t.Fatal("drift accepted")

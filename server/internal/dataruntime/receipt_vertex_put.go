@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"time"
 	"unicode/utf8"
 
 	"connectrpc.com/connect"
@@ -16,17 +15,10 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
-
-type vertexPutReceiptCoordinator struct {
-	service *Executor
-	cache   *graphcache.GraphCache[string, *pb.Vertex]
-	store   *mutationreceipt.Store
-}
 
 type receiptVertexPutItem struct {
 	ID     mutationreceipt.ID
@@ -41,7 +33,6 @@ type receiptVertexPutCall struct {
 
 type vertexPutReceiptEnvelope struct {
 	NamespaceFormat   string
-	Mutation          *pb.Mutation
 	Origin            hlc.NodeID
 	OriginSeq         uint64
 	HLC               hlc.Timestamp
@@ -49,11 +40,9 @@ type vertexPutReceiptEnvelope struct {
 	PolicyFingerprint [32]byte
 	IfAbsent          bool
 	Original          []*pb.Vertex
-	Accepted          []graphcache.IndexedVertexPut[string, *pb.Vertex]
+	Accepted          []admittedVertexPut
 	Receipts          []mutationreceipt.Receipt
 }
-
-func (e *vertexPutReceiptEnvelope) GraphMutation() *pb.Mutation { return e.Mutation }
 
 func (s *Executor) commitPublicReceiptVertexPut(
 	ctx context.Context,
@@ -79,37 +68,9 @@ func (s *Executor) commitPublicReceiptVertexPut(
 	for i, id := range ids {
 		items[i] = receiptVertexPutItem{ID: id, Vertex: vertices[i]}
 	}
-	return s.receiptVertexPutCoordinator.Commit(ctx, receiptVertexPutCall{
+	return s.receipts.commitVertexPut(ctx, receiptVertexPutCall{
 		Group: group, Items: items, IfAbsent: request.GetIfAbsent(),
 	})
-}
-
-func newVertexPutReceiptCoordinator(
-	s *Executor,
-	store *mutationreceipt.Store,
-) (*vertexPutReceiptCoordinator, error) {
-	if s == nil || store == nil || s.log == nil || s.clock == nil || s.origins == nil {
-		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("receipt Vertex Put requires a log, clock, receipt store, and origin tracker"))
-	}
-	cache, ok := s.cache.(*graphcache.GraphCache[string, *pb.Vertex])
-	if !ok {
-		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("receipt Vertex Put requires a staged GraphCache"))
-	}
-	s.replicationCutMu.Lock()
-	defer s.replicationCutMu.Unlock()
-	if s.receiptStore != nil && s.receiptStore != store {
-		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("receipt Vertex Put Store differs from the service-bound Store"))
-	}
-	if s.receiptVertexPutCoordinator != nil {
-		return s.receiptVertexPutCoordinator, nil
-	}
-	s.receiptStore = store
-	coordinator := &vertexPutReceiptCoordinator{service: s, cache: cache, store: store}
-	s.receiptVertexPutCoordinator = coordinator
-	return coordinator, nil
 }
 
 func appendReceiptCanonicalU64(dst []byte, value uint64) []byte {
@@ -304,40 +265,41 @@ func receiptVertexPutResponse(receipts []mutationreceipt.Receipt) (*pb.PutVertic
 	return &pb.PutVerticesResponse{Outcomes: outcomes}, nil
 }
 
-func normalizedVertexPutAccepted(
-	accepted []graphcache.IndexedVertexPut[string, *pb.Vertex],
-	indexes []int,
-) ([]graphcache.IndexedVertexPut[string, *pb.Vertex], error) {
-	result := make([]graphcache.IndexedVertexPut[string, *pb.Vertex], len(accepted))
-	for i, item := range accepted {
-		if item.Index < 0 || item.Index >= len(indexes) {
-			return nil, errors.New("staged Vertex Put accepted index drift")
+type admittedVertexPut struct {
+	Index   int
+	Item    graphcache.VertexItem[string, *pb.Vertex]
+	Outcome graphcache.PutOutcome
+}
+
+// Project only the live writes and causal barriers accepted on this cut.
+// indexes maps compacted graph inputs back to their original wire positions.
+func normalizedVertexPutAccepted(items []graphcache.VertexItem[string, *pb.Vertex], outcomes []graphcache.PutOutcome, indexes []int) ([]admittedVertexPut, error) {
+	if len(items) != len(outcomes) || len(items) != len(indexes) {
+		return nil, errors.New("staged Vertex Put result alignment drift")
+	}
+	accepted := 0
+	for _, outcome := range outcomes {
+		if outcome == graphcache.PutOutcomeAppliedAndLive || outcome == graphcache.PutOutcomeExpired {
+			accepted++
 		}
-		index := indexes[item.Index]
-		switch item.Outcome {
+	}
+	result := make([]admittedVertexPut, 0, accepted)
+	for i, outcome := range outcomes {
+		item := items[i]
+		switch outcome {
 		case graphcache.PutOutcomeAppliedAndLive:
-			if item.Item.CausalBarrier || item.Item.Value == nil {
+			if item.CausalBarrier || item.Value == nil {
 				return nil, errors.New("staged Vertex Put live effect drift")
 			}
-			result[i] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
-				Index: index,
-				Item: graphcache.VertexItem[string, *pb.Vertex]{
-					Key: item.Item.Key, Value: proto.Clone(item.Item.Value).(*pb.Vertex),
-					Expiration: item.Item.Expiration,
-				},
-				Outcome: item.Outcome,
-			}
+			item.Value = proto.Clone(item.Value).(*pb.Vertex)
 		case graphcache.PutOutcomeExpired:
-			result[i] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
-				Index: index,
-				Item: graphcache.VertexItem[string, *pb.Vertex]{
-					Key: item.Item.Key, CausalBarrier: true,
-				},
-				Outcome: item.Outcome,
-			}
+			item = graphcache.VertexItem[string, *pb.Vertex]{Key: item.Key, CausalBarrier: true}
+		case graphcache.PutOutcomeSuperseded, graphcache.PutOutcomeConditionNotMet:
+			continue
 		default:
-			return nil, errors.New("staged Vertex Put accepted outcome drift")
+			return nil, errors.New("staged Vertex Put outcome drift")
 		}
+		result = append(result, admittedVertexPut{Index: indexes[i], Item: item, Outcome: outcome})
 	}
 	return result, nil
 }
@@ -381,7 +343,7 @@ func originVertexPutEffects(
 	return items, indexes, nil
 }
 
-func (c *vertexPutReceiptCoordinator) Commit(
+func (c *receiptCoordinator) commitVertexPut(
 	ctx context.Context,
 	call receiptVertexPutCall,
 ) (*pb.PutVerticesResponse, error) {
@@ -392,69 +354,29 @@ func (c *vertexPutReceiptCoordinator) Commit(
 	if err != nil {
 		return nil, err
 	}
-	for i := range items {
-		items[i].DenyLifecycleReduction = c.service.denyVertexLifecycle(ctx, items[i].Key)
-		items[i].CaptureLifecycleReduction = c.service.namespaceFormat != ""
-	}
+
 	s := c.service
-	s.replicationCutMu.Lock()
-	defer s.replicationCutMu.Unlock()
-	s.receiptOriginCutMu.Lock()
-	defer s.receiptOriginCutMu.Unlock()
-	publication := stagedPublication{service: s}
-	defer publication.failClosedOnPanic()
-	if s.publicationFaultCount != 0 || s.receiptCommitFaulted {
-		return nil, publicationGapError()
-	}
-	storeTx, err := c.store.Begin(time.Now())
+	pub := stagedPublication{service: s}
+	defer pub.leave()
+	prior, err := pub.admitLocal(ctx, c.store, intents, len(items), 0)
 	if err != nil {
-		return nil, receiptStoreError(err)
+		return nil, err
 	}
-	defer storeTx.Abort()
-	classification, prior, err := storeTx.Classify(intents)
-	if err != nil {
-		return nil, receiptStoreError(err)
-	}
-	if classification == mutationreceipt.Duplicate {
-		if err := c.service.authorizeReceiptRows(ctx, prior); err != nil {
-			return nil, err
-		}
+	if prior != nil {
 		return receiptVertexPutResponse(prior)
 	}
-	placeholders := make([][]byte, len(items))
-	for i := range placeholders {
-		placeholders[i] = []byte{0}
-	}
-	if err := storeTx.Reserve(placeholders); err != nil {
-		return nil, receiptStoreError(err)
-	}
-	if err := s.prepareLocalMutationLocked(); err != nil {
-		return nil, err
-	}
-	if err := s.checkVertexCapacity(len(items)); err != nil {
-		return nil, err
-	}
-	clockFloor, err := receiptClockFloor(storeTx)
-	if err != nil {
-		return nil, receiptStoreError(err)
-	}
-	if err := s.clock.RestoreFloor(clockFloor); err != nil {
-		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			fmt.Errorf("receipt Vertex Put clock floor: %w", err))
-	}
-	origin := s.clock.NodeID()
-	seq := s.origins.LocalSeq(origin) + 1
+	origin, seq := pub.origin, pub.seq
 	ts := s.clock.Now()
 	releaseSearch, err := s.holdDiskSearchAdmission(ctx)
 	if err != nil {
 		return nil, ctxToConnect(err)
 	}
-	defer releaseSearch()
-	graphTx, err := c.cache.BeginVertexPutContext(ctx, items, ts, call.IfAbsent)
+	pub.releaseSearch = releaseSearch
+	graphTx, err := c.cache.BeginVertexPutContext(ctx, items, ts, call.IfAbsent, s.vertexWriteAdmission(ctx, items, s.namespaceFormat != ""))
 	if err != nil {
 		return nil, searchIndexWriteError(err)
 	}
-	defer graphTx.Abort()
+	pub.graph = graphTx
 	result := graphTx.Result()
 	wireOutcomes, err := putOutcomes(result.Outcomes, len(items))
 	if err != nil {
@@ -464,19 +386,11 @@ func (c *vertexPutReceiptCoordinator) Commit(
 	for i, outcome := range wireOutcomes {
 		results[i] = []byte{byte(outcome)}
 	}
-	if err := storeTx.ReplaceReservedResults(results); err != nil {
-		return nil, receiptStoreError(err)
-	}
-	if result.LifecycleReductions != nil {
-		if err := storeTx.SetReservedLifecycleReductions(result.LifecycleReductions); err != nil {
-			return nil, receiptStoreError(err)
-		}
-	}
-	receipts, err := storeTx.ReservedReceipts()
+	receipts, err := pub.recordResults(results, result.LifecycleReductions)
 	if err != nil {
-		return nil, receiptStoreError(err)
+		return nil, err
 	}
-	accepted, err := normalizedVertexPutAccepted(result.Accepted, identityIndexes(len(items)))
+	accepted, err := normalizedVertexPutAccepted(items, result.Outcomes, identityIndexes(len(items)))
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -486,7 +400,7 @@ func (c *vertexPutReceiptCoordinator) Commit(
 		Epoch: c.store.Epoch(), PolicyFingerprint: c.store.PolicyFingerprint(),
 		IfAbsent: call.IfAbsent, Original: original, Accepted: accepted, Receipts: receipts,
 	}
-	envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 	if _, err := validateReceiptVertexPutWALEnvelope(envelope); err != nil {
 		if errors.Is(err, errReceiptVertexPutWireCapacity) {
 			return nil, s.replicationFrameCapacityError(err)
@@ -499,55 +413,21 @@ func (c *vertexPutReceiptCoordinator) Commit(
 	if err := s.validateReplicationRelayFrame(envelope); err != nil {
 		return nil, err
 	}
-	originTx, ok := s.origins.stageNext(origin, seq, ts)
-	if !ok {
-		return nil, connect.NewError(connect.CodeInternal,
-			errors.New("receipt Vertex Put could not stage contiguous origin seq"))
-	}
-	defer originTx.Abort()
-	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
-	}
-	if err := storeTx.Stage(); err != nil {
-		return nil, receiptStoreError(err)
-	}
-	err = publication.commit(envelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
-	if err != nil {
-		if rejection := diskSearchWriteRejection(err); rejection != nil {
-			return nil, rejection
-		}
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return nil, connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return nil, connect.NewError(connect.CodeUnavailable, err)
+	if err := pub.publishReceipt(ctx, seq, ts, envelope, nil, nil); err != nil {
+		return nil, err
 	}
 	return &pb.PutVerticesResponse{Outcomes: wireOutcomes}, nil
 }
 
-func (c *vertexPutReceiptCoordinator) validateReplicatedEnvelope(e *vertexPutReceiptEnvelope) error {
+func (c *receiptCoordinator) validateReplicatedVertexPut(e *vertexPutReceiptEnvelope) error {
 	if e == nil {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("replication receipt envelope is nil"))
 	}
-	if e.Epoch != c.store.Epoch() {
-		return connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("replication receipt epoch differs from the local Store"))
-	}
-	if e.PolicyFingerprint != c.store.PolicyFingerprint() {
-		return connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("replication receipt policy differs from the local Store"))
-	}
-	localWall := c.service.remoteValidationWall()
-	if time.Unix(0, e.HLC.WallNs).After(localWall.Add(hlc.DefaultMaxSkew)) {
-		return connect.NewError(connect.CodeInvalidArgument,
-			errors.New("replication receipt origin HLC exceeds maximum clock skew"))
-	}
-	if err := c.store.ValidateCommitted(e.Receipts, e.HLC.WallNs/int64(time.Millisecond)); err != nil {
-		return receiptStoreError(err)
-	}
-	return nil
+	_, err := c.validatePeerReceipts(e.Epoch, e.PolicyFingerprint, e.HLC, e.Receipts)
+	return err
 }
 
-func (c *vertexPutReceiptCoordinator) commitReplicated(
+func (c *receiptCoordinator) commitReplicatedVertexPut(
 	ctx context.Context,
 	origin hlc.NodeID,
 	seq uint64,
@@ -563,31 +443,10 @@ func (c *vertexPutReceiptCoordinator) commitReplicated(
 			errors.New("replication Vertex Put receipt pending identity drift"))
 	}
 	s := c.service
-	s.receiptOriginCutMu.Lock()
-	defer s.receiptOriginCutMu.Unlock()
-	publication := stagedPublication{service: s}
-	defer publication.failClosedOnPanic()
-	if s.publicationFaultCount != 0 || s.receiptCommitFaulted {
-		return publicationGapError()
-	}
-	if err := s.validateReplicationRelayFrame(e); err != nil {
+	pub := stagedPublication{service: s}
+	defer pub.leave()
+	if err := pub.admitPeer(ctx, c.store, e, e.Receipts, ts); err != nil {
 		return err
-	}
-	storeTx, err := c.store.Begin(time.Now())
-	if err != nil {
-		return receiptStoreError(err)
-	}
-	defer storeTx.Abort()
-	if err := storeTx.PrepareCommitted(e.Receipts, ts.WallNs/int64(time.Millisecond)); err != nil {
-		return receiptStoreError(err)
-	}
-	clockFloor, err := receiptClockFloor(storeTx)
-	if err != nil {
-		return receiptStoreError(err)
-	}
-	if err := s.clock.RestoreFloor(clockFloor); err != nil {
-		return connect.NewError(connect.CodeInternal,
-			fmt.Errorf("replication Vertex Put receipt clock floor: %w", err))
 	}
 	items, indexes, err := originVertexPutEffects(e)
 	if err != nil {
@@ -597,8 +456,8 @@ func (c *vertexPutReceiptCoordinator) commitReplicated(
 	if err != nil {
 		return searchIndexWriteError(err)
 	}
-	defer graphTx.Abort()
-	accepted, err := normalizedVertexPutAccepted(graphTx.Result().Accepted, indexes)
+	pub.graph = graphTx
+	accepted, err := normalizedVertexPutAccepted(items, graphTx.Result().Outcomes, indexes)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, err)
 	}
@@ -610,7 +469,7 @@ func (c *vertexPutReceiptCoordinator) commitReplicated(
 		Accepted: accepted,
 		Receipts: cloneMutationReceipts(e.Receipts),
 	}
-	localEnvelope.Mutation = receiptVertexPutGraphMutation(localEnvelope)
+
 	if _, err := validateReceiptVertexPutWALEnvelope(localEnvelope); err != nil {
 		return connect.NewError(connect.CodeInternal,
 			fmt.Errorf("replication Vertex Put receipt relay envelope: %w", err))
@@ -618,37 +477,12 @@ func (c *vertexPutReceiptCoordinator) commitReplicated(
 	if err := s.validateReplicationFrame(localEnvelope); err != nil {
 		return err
 	}
-	if prior, ok := pending.receipts.(*vertexPutReceiptEnvelope); ok &&
+	if prior, ok := pending.localReceipt.(*vertexPutReceiptEnvelope); ok &&
 		sameVertexPutAccepted(prior.Accepted, localEnvelope.Accepted) {
 		localEnvelope = prior
 	}
 
-	if err := storeTx.Stage(); err != nil {
-		return receiptStoreError(err)
-	}
-	originTx, ok := s.origins.stageNext(origin, seq, ts)
-	if !ok {
-		return connect.NewError(connect.CodeInternal,
-			fmt.Errorf("replication Vertex Put receipt could not stage origin %x seq %d", origin, seq))
-	}
-	defer originTx.Abort()
-	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
-	}
-	pending.receipts = localEnvelope
-	err = publication.commit(localEnvelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
-	if err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return connect.NewError(connect.CodeUnavailable, err)
-	}
-	if err := s.clock.RestoreFloor(ts); err != nil {
-		s.markReceiptCommitFaultLocked()
-		return connect.NewError(connect.CodeInternal,
-			fmt.Errorf("replication Vertex Put receipt origin clock floor: %w", err))
-	}
-	return nil
+	return pub.publishReceipt(ctx, seq, ts, localEnvelope, nil, pending)
 }
 
 func maximalReceiptVertexPutEnvelope(
@@ -658,13 +492,13 @@ func maximalReceiptVertexPutEnvelope(
 	if err != nil {
 		return nil, err
 	}
-	accepted := make([]graphcache.IndexedVertexPut[string, *pb.Vertex], len(items))
+	accepted := make([]admittedVertexPut, len(items))
 	for i, item := range items {
 		outcome := graphcache.PutOutcomeAppliedAndLive
 		if item.CausalBarrier {
 			outcome = graphcache.PutOutcomeExpired
 		}
-		accepted[i] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+		accepted[i] = admittedVertexPut{
 			Index:   indexes[i],
 			Item:    item,
 			Outcome: outcome,
@@ -682,28 +516,8 @@ func maximalReceiptVertexPutEnvelope(
 		Accepted:          accepted,
 		Receipts:          cloneMutationReceipts(e.Receipts),
 	}
-	maximal.Mutation = receiptVertexPutGraphMutation(maximal)
-	return maximal, nil
-}
 
-func (c *vertexPutReceiptCoordinator) Lookup(
-	id mutationreceipt.ID,
-	now time.Time,
-) (mutationreceipt.Status, mutationreceipt.Receipt, error) {
-	var status mutationreceipt.Status
-	var receipt mutationreceipt.Receipt
-	var lookupErr error
-	err := c.service.withCommittedView(func() error {
-		status, receipt, lookupErr = c.store.Lookup(id, now)
-		return nil
-	})
-	if err != nil {
-		return 0, mutationreceipt.Receipt{}, err
-	}
-	if lookupErr != nil {
-		return 0, mutationreceipt.Receipt{}, receiptStoreError(lookupErr)
-	}
-	return status, receipt, nil
+	return maximal, nil
 }
 
 func cloneReceiptVertices(vertices []*pb.Vertex) []*pb.Vertex {
@@ -724,9 +538,9 @@ func cloneMutationReceipts(receipts []mutationreceipt.Receipt) []mutationreceipt
 }
 
 func sameVertexPutAccepted(
-	a, b []graphcache.IndexedVertexPut[string, *pb.Vertex],
+	a, b []admittedVertexPut,
 ) bool {
-	return slices.EqualFunc(a, b, func(left, right graphcache.IndexedVertexPut[string, *pb.Vertex]) bool {
+	return slices.EqualFunc(a, b, func(left, right admittedVertexPut) bool {
 		return left.Index == right.Index && left.Outcome == right.Outcome &&
 			left.Item.Key == right.Item.Key && left.Item.Expiration.Equal(right.Item.Expiration) &&
 			left.Item.CausalBarrier == right.Item.CausalBarrier &&

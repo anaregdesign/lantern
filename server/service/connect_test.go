@@ -161,11 +161,8 @@ func TestConnectAdapter_ReceiptForwardingH2C(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	svc := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	replication, err := runtime.NewReplication(svc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	svc := runtime.Executor().WithTombstoneTTL(time.Hour)
+	replication := runtime.Replication()
 	if err := runtime.CertifyInstallation(svc, replication); err != nil {
 		t.Fatal(err)
 	}

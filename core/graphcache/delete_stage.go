@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"sync/atomic"
@@ -15,12 +16,13 @@ import (
 type stagedEdgeDelete[S comparable, T any] struct {
 	cache    *GraphCache[S, T]
 	plans    []*stagedEdgeDeletePlan[S]
-	outcomes []bool
+	outcomes DeleteOutcomes
 	accepted []IndexedEdgeDelete[S]
 	undo     stagedEdgeDeleteUndo[S]
 	ts       hlc.Timestamp
 	expireAt time.Time
 	applied  bool
+	stored   *storedEdgeDeletes[S]
 }
 
 type stagedEdgeDeletePlan[S comparable] struct {
@@ -223,15 +225,16 @@ func (u *stagedIndexedDeadlineUndo[K]) restore(h *indexedCausalDeadlineHeap[K]) 
 func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLocked(
 	keys []EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time, projected map[EdgeKey[S]]string,
 ) (*stagedEdgeDelete[S, T], error) {
-	return c.prepareStagedEdgeDeleteLockedWithCapacity(keys, ts, expiration, now, projected, true)
+	return c.prepareStagedEdgeDeleteLockedWithCapacity(context.Background(), keys, ts, expiration, now, projected, true, false)
 }
 
 func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
+	ctx context.Context,
 	keys []EdgeKey[S],
 	ts hlc.Timestamp,
 	expiration, now time.Time,
 	projected map[EdgeKey[S]]string,
-	strict bool,
+	strict, stored bool,
 ) (*stagedEdgeDelete[S, T], error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Delete requires a publication gate")
@@ -240,58 +243,17 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 		return nil, errors.New("graphcache: staged Delete requires a dictionary")
 	}
 	stage := &stagedEdgeDelete[S, T]{
-		cache: c, outcomes: make([]bool, len(keys)),
+		cache: c, outcomes: make(DeleteOutcomes, len(keys)),
 		accepted: make([]IndexedEdgeDelete[S], 0, len(keys)), ts: ts, expireAt: expiration,
 	}
-	byKey := make(map[EdgeKey[S]]*stagedEdgeDeletePlan[S], len(keys))
-	for i, key := range keys {
-		if !c.edgeDeleteWriteAllowedLockedAt(key.Tail, key.Head, ts, now) {
-			continue
-		}
-		stage.accepted = append(stage.accepted, IndexedEdgeDelete[S]{Index: i, Key: key})
-		plan := byKey[key]
-		if plan == nil {
-			before := c.edges.bucket(key.Tail, key.Head)
-			projection, hasProjection := projected[key]
-			plan = &stagedEdgeDeletePlan[S]{
-				key: key, before: before, after: cloneWeightForStaging(before, now),
-				headProjected: projection,
-			}
-			if err := c.StorageError(); err != nil {
-				return nil, err
-			}
-			if before != nil {
-				var ok bool
-				plan.tailID, plan.headID, ok = c.edges.lookupIDs(key.Tail, key.Head)
-				if !ok {
-					return nil, errors.New("graphcache: staged edge dictionary drift")
-				}
-				if c.headByTail != nil {
-					if !hasProjection {
-						return nil, errors.New("graphcache: staged edge projection missing")
-					}
-					index := c.headByTail[plan.tailID]
-					if index == nil {
-						return nil, errors.New("graphcache: staged edge head index missing")
-					}
-					if _, ok := index.byProj[plan.headProjected][plan.headID]; !ok {
-						return nil, errors.New("graphcache: staged edge head projection drift")
-					}
-				}
-			}
-			byKey[key] = plan
-			stage.plans = append(stage.plans, plan)
-		}
-		if plan.after == nil {
-			continue
-		}
-		stage.outcomes[i] = true
-		plan.after.retainAddsNewerThanLocked(ts)
-		plan.after.lastHLC = hlc.Timestamp{}
-		plan.after.flushLockedAt(now)
-		if len(plan.after.values) == 0 {
-			plan.after = nil
-		}
+	var err error
+	if stored {
+		err = stage.planStoredDeletes(ctx, keys, projected, now)
+	} else {
+		err = stage.planCacheDeletes(keys, projected, now)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxEdgeEntries > 0 {
 		accepted := make([]EdgeKey[S], len(stage.plans))
@@ -319,6 +281,44 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	return stage, nil
 }
 
+func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], projected map[EdgeKey[S]]string, now time.Time) error {
+	c, ts := stage.cache, stage.ts
+	byKey := make(map[EdgeKey[S]]*stagedEdgeDeletePlan[S], len(keys))
+	for i, key := range keys {
+		if !c.edgeWriteAllowedLockedAt(deleteWrite, key.Tail, key.Head, ts, now) {
+			continue
+		}
+		stage.outcomes[i].Accepted = true
+		stage.accepted = append(stage.accepted, IndexedEdgeDelete[S]{Index: i, Key: key})
+		plan := byKey[key]
+		if plan == nil {
+			projection, hasProjection := projected[key]
+			var err error
+			plan, err = stage.planBucketLocked(key, projection, hasProjection)
+			if err != nil {
+				return err
+			}
+			plan.after = cloneWeightForStaging(plan.before, now)
+			if err := c.StorageError(); err != nil {
+				return err
+			}
+			byKey[key] = plan
+			stage.plans = append(stage.plans, plan)
+		}
+		if plan.after == nil {
+			continue
+		}
+		stage.outcomes[i].Existed = true
+		plan.after.retainAddsNewerThanLocked(ts)
+		plan.after.lastHLC = hlc.Timestamp{}
+		plan.after.flushLockedAt(now)
+		if len(plan.after.values) == 0 {
+			plan.after = nil
+		}
+	}
+	return nil
+}
+
 func cloneWeightForStaging(before *weight, now time.Time) *weight {
 	if before == nil {
 		return nil
@@ -326,18 +326,18 @@ func cloneWeightForStaging(before *weight, now time.Time) *weight {
 	before.mu.Lock()
 	defer before.mu.Unlock()
 	if before.cold {
-		state, err := before.load(nil)
+		values, err := before.reader.values()
 		if err != nil {
 			return nil
 		}
 		// The detached candidate owns the decoded buffer. Its first fold
 		// also journals any expired sources to remove if this stage commits.
-		after := &weight{values: state.values, lastHLC: before.lastHLC, lastOrdinal: before.lastOrdinal, needsSort: true, changes: make(sourceChanges), load: before.load}
-		after.flushLockedAt(now)
+		after := &weight{lastHLC: before.lastHLC, lastOrdinal: before.lastOrdinal, reader: before.reader}
+		after.beginEdit(values, now)
 		return after
 	}
 	return &weight{
-		load:         before.load,
+		reader:       before.reader,
 		changes:      maps.Clone(before.changes),
 		values:       append([]weightValue(nil), before.values...),
 		sum:          before.sum,
@@ -428,25 +428,12 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 	ts, expiration := s.ts, s.expireAt
 	for _, plan := range s.plans {
 		key := plan.key
-		if ts != (hlc.Timestamp{}) {
+		if retained, stamp := c.edgeTombstones[key].replace(ts, expiration); stamp {
 			if c.edgeTombstones == nil {
 				c.edgeTombstones = make(map[EdgeKey[S]]tombstoneEntry)
 			}
-			stamped := true
-			deadline := expiration
-			if old, ok := c.edgeTombstones[key]; ok {
-				if ts.Less(old.ts) {
-					// edgeDeleteWriteAllowedLocked ignores an expired floor,
-					// while setEdgeTombstoneLocked preserves its larger HLC.
-					stamped = false
-				} else if ts == old.ts && !old.expiration.IsZero() && old.expiration.Before(expiration) {
-					deadline = old.expiration
-				}
-			}
-			if stamped {
-				c.edgeTombstones[key] = tombstoneEntry{ts: ts, expiration: deadline}
-				s.stageDeadlineLocked(key, deadline)
-			}
+			c.edgeTombstones[key] = retained
+			s.stageDeadlineLocked(key, retained.expiration)
 		}
 		if plan.before != nil {
 			if plan.after == nil {

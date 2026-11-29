@@ -193,3 +193,68 @@ func failStoredContributionDeleteStage(t *testing.T, runtime *ServingRuntime, fa
 	}
 	return func() { runtime.tarp.stage = original }
 }
+
+func TestStoredEdgeDeleteRollsBackAndRetriesThroughThePublicAndPeerPaths(t *testing.T) {
+	for _, peer := range []bool{false, true} {
+		name := "local"
+		if peer {
+			name = "peer"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			runtime, executor := newStagedGraphFirstVertexRuntime(t, dir)
+			executor.WithTombstoneTTL(time.Hour)
+			target := seedStoredContributionDelete(t, executor)
+			now := time.Now()
+			origin := runtime.clock.NodeID()
+			if peer {
+				origin = hlc.NodeID{0x95}
+			}
+			seq := executor.LocalSeq(origin)
+			key := &pb.EdgeKey{Tail: target.Tail, Head: target.Head}
+			request := &pb.DeleteEdgesRequest{Edges: []*pb.EdgeKey{key, key}}
+			m := &pb.Mutation{Origin: origin[:], Seq: seq + 1, Hlc: newHLC(now.UnixNano(), origin), TombstoneExpiration: timestamppb.New(now.Add(time.Hour)), Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{DeleteEdges: request}}}
+			apply := func() error {
+				if peer {
+					return executor.ApplyMutation(t.Context(), m)
+				}
+				res, err := executor.DeleteEdges(t.Context(), request)
+				if err == nil && (res.GetDeleted() != 1 || !slices.Equal(res.GetExisted(), []bool{true, false})) {
+					t.Fatalf("local DeleteEdges returned %v", res)
+				}
+				return err
+			}
+			original := runtime.tarp.stage
+			runtime.tarp.stage = func(ctx context.Context, gen uint64, s *tarp.Snapshot, b graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if _, ok := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); !ok {
+					t.Fatal("exact Edge Delete bypassed its staged WAL writer")
+				}
+				if err := original(ctx, gen, s, b, keys, writer); err != nil {
+					return err
+				}
+				return &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("injected source edit rejection")}
+			}
+			if err := apply(); connect.CodeOf(err) != connect.CodeUnavailable {
+				t.Fatalf("rejection: %v", err)
+			}
+			runtime.tarp.stage = original
+			assertStoredContributionWeight(t, runtime, 5)
+			if got := executor.LocalSeq(origin); got != seq {
+				t.Fatalf("rejection advanced origin from %d to %d", seq, got)
+			}
+			if err := apply(); err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.Close(); err != nil {
+				t.Fatal(err)
+			}
+			runtime, executor = newStagedGraphFirstVertexRuntime(t, dir)
+			if got := executor.LocalSeq(origin); got != seq+1 {
+				t.Fatalf("reopened origin=%d, want %d", got, seq+1)
+			}
+			if _, found := runtime.graph.GetWeight(key.Tail, key.Head); found {
+				t.Fatal("restored deleted edge")
+			}
+		})
+	}
+}

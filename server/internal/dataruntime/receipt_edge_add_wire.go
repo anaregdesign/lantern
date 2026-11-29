@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -133,60 +132,9 @@ func receiptEdgeAddEffectDigest(edge *pb.Edge, id graphcache.ContribID, noEndpoi
 	return mutationreceipt.IntentDigest(append([]byte("edge-only-v1\x00"), digest[:]...)), nil
 }
 
-func receiptEdgeAddMutation(e *graphAddEffectEnvelope) *pb.Mutation {
-	items := make([]*pb.ReplicatedReceiptEdgeAddItem, len(e.Receipts))
-	accepted := make([]bool, len(e.Receipts))
-	for _, index := range e.AcceptedIndexes {
-		if int(index) < len(accepted) {
-			accepted[index] = true
-		}
-	}
-	for i, receipt := range e.Receipts {
-		effective := float32(0)
-		if len(receipt.Result) == 4 {
-			effective = math.Float32frombits(binary.BigEndian.Uint32(receipt.Result))
-		}
-		items[i] = &pb.ReplicatedReceiptEdgeAddItem{
-			Original:         proto.Clone(e.Original[i]).(*pb.Edge),
-			ContribId:        append([]byte(nil), e.ContribIDs[i][:]...),
-			CausallyAccepted: accepted[i],
-			Receipt: &pb.MutationReceipt{
-				OperationId:    append([]byte(nil), receipt.ID[:]...),
-				LogicalCallId:  append([]byte(nil), receipt.Group[:]...),
-				ItemIndex:      receipt.Index,
-				ItemCount:      receipt.Count,
-				IntentSha256:   append([]byte(nil), receipt.Digest[:]...),
-				DeadlineUnixMs: uint64(receipt.DeadlineMillis),
-				OriginalResult: &pb.ReceiptResult{
-					Result: &pb.ReceiptResult_AddEdgeEffectiveWeight{
-						AddEdgeEffectiveWeight: effective,
-					},
-				},
-			},
-		}
-	}
-	return &pb.Mutation{
-		NamespaceFormat: e.NamespaceFormat,
-		Origin:          append([]byte(nil), e.Origin[:]...),
-		Seq:             e.OriginSeq,
-		Hlc:             hlcToProto(e.HLC),
-		Op: &pb.MutationOp{NoEndpointCreation: e.NoEndpointCreation, Op: &pb.MutationOp_ReplicatedReceiptEdgeAdd{
-			ReplicatedReceiptEdgeAdd: &pb.ReplicatedReceiptEdgeAdd{
-				DeploymentEpoch:   append([]byte(nil), e.Epoch[:]...),
-				PolicyFingerprint: append([]byte(nil), e.PolicyFingerprint[:]...),
-				Items:             items,
-			},
-		}},
-	}
-}
-
-// receiptEdgeAddValidationProjection constructs only the synchronous canonical
-// comparison view. The caller has validated the envelope and keeps its payload
-// semantically immutable until Marshal and Size finish. Protobuf may update its
-// internal message-info/size caches during those read operations. Never publish,
-// retain or asynchronously use this borrowed view; receiptEdgeAddMutation owns
-// the detached payload required by WAL, relay and publication.
-func receiptEdgeAddValidationProjection(e *graphAddEffectEnvelope) *pb.Mutation {
+// receiptEdgeAddProjection borrows immutable envelope data for synchronous
+// serialization and sizing. ReplicationMutation detaches anything it exports.
+func receiptEdgeAddProjection(e *graphAddEffectEnvelope) *pb.Mutation {
 	items := make([]*pb.ReplicatedReceiptEdgeAddItem, len(e.Receipts))
 	accepted := make([]bool, len(e.Receipts))
 	for _, index := range e.AcceptedIndexes {
@@ -235,6 +183,9 @@ func receiptEdgeAddValidationProjection(e *graphAddEffectEnvelope) *pb.Mutation 
 }
 
 func decodeReceiptEdgeAddMutation(m *pb.Mutation) (*graphAddEffectEnvelope, error) {
+	if err := receiptWALGraphSchemaError(); err != nil {
+		return nil, err
+	}
 	if m == nil || m.GetOp() == nil {
 		return nil, receiptWALUnionError("invalid receipt Add wire envelope header")
 	}
@@ -256,7 +207,6 @@ func decodeReceiptEdgeAddMutation(m *pb.Mutation) (*graphAddEffectEnvelope, erro
 	e := &graphAddEffectEnvelope{
 		NamespaceFormat:    m.GetNamespaceFormat(),
 		NoEndpointCreation: m.GetOp().GetNoEndpointCreation(),
-		Mutation:           proto.Clone(m).(*pb.Mutation),
 		OriginSeq:          m.GetSeq(),
 		HLC:                hlcFromProto(m.GetHlc()),
 		Original:           make([]*pb.Edge, len(call.GetItems())),
@@ -284,7 +234,7 @@ func decodeReceiptEdgeAddMutation(m *pb.Mutation) (*graphAddEffectEnvelope, erro
 			return nil, receiptWALUnionError("invalid receipt Add wire item %d metadata", i)
 		}
 		result, ok := wireReceipt.GetOriginalResult().GetResult().(*pb.ReceiptResult_AddEdgeEffectiveWeight)
-		if !ok {
+		if !ok || result == nil {
 			return nil, receiptWALUnionError("invalid receipt Add wire item %d result", i)
 		}
 		receipt := &e.Receipts[i]
@@ -323,25 +273,9 @@ func acceptedReceiptEdgeAddEdges(m *pb.Mutation) ([]*pb.Edge, error) {
 	}
 	edges := make([]*pb.Edge, len(envelope.AcceptedIndexes))
 	for i, index := range envelope.AcceptedIndexes {
-		edges[i] = proto.Clone(envelope.Original[index]).(*pb.Edge)
+		edges[i] = envelope.Original[index]
 	}
 	return edges, nil
-}
-
-func hydrateReceiptEdgeAddEnvelope(e *graphAddEffectEnvelope) error {
-	parsed, err := decodeReceiptEdgeAddMutation(e.Mutation)
-	if err != nil {
-		return err
-	}
-	if !slices.Equal(e.AcceptedIndexes, parsed.AcceptedIndexes) {
-		return receiptWALUnionError("receipt Add accepted projection differs from WAL sidecar")
-	}
-	e.NoEndpointCreation = parsed.NoEndpointCreation
-	e.Origin, e.OriginSeq, e.HLC = parsed.Origin, parsed.OriginSeq, parsed.HLC
-	e.NamespaceFormat = parsed.NamespaceFormat
-	e.Epoch, e.PolicyFingerprint = parsed.Epoch, parsed.PolicyFingerprint
-	e.Original, e.ContribIDs, e.Receipts = parsed.Original, parsed.ContribIDs, parsed.Receipts
-	return nil
 }
 
 func validateReceiptEdgeAddEnvelope(e *graphAddEffectEnvelope) (int64, error) {
@@ -415,23 +349,7 @@ func validateReceiptEdgeAddEnvelope(e *graphAddEffectEnvelope) (int64, error) {
 		}
 		previous = int(index)
 	}
-	if e.Mutation == nil || e.Mutation.GetOp() == nil ||
-		e.Mutation.GetOp().GetReplicatedReceiptEdgeAdd() == nil {
-		return 0, receiptWALUnionError("receipt Add envelope has no wire mutation")
-	}
-	expected := receiptEdgeAddValidationProjection(e)
-	gotRaw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(e.Mutation)
-	if err != nil {
-		return 0, receiptWALUnionError("marshal receipt Add mutation: %v", err)
-	}
-	expectedRaw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(expected)
-	if err != nil {
-		return 0, receiptWALUnionError("marshal canonical receipt Add mutation: %v", err)
-	}
-	if !bytes.Equal(gotRaw, expectedRaw) {
-		return 0, receiptWALUnionError("receipt Add wire mutation differs from canonical evidence")
-	}
-	if size := proto.Size(expected); size > receiptVertexWALMaxBytes {
+	if size := proto.Size(receiptEdgeAddProjection(e)); size > receiptVertexWALMaxBytes {
 		return 0, receiptEdgeAddWireCapacityError(size)
 	}
 	return retentionMS, nil
@@ -441,26 +359,12 @@ func maximalReceiptEdgeAddEnvelope(e *graphAddEffectEnvelope) (*graphAddEffectEn
 	if e == nil || !e.receiptBearing() {
 		return nil, receiptWALUnionError("maximal receipt Edge Add envelope is not receipt-bearing")
 	}
-	maximal := &graphAddEffectEnvelope{
-		NamespaceFormat:    e.NamespaceFormat,
-		NoEndpointCreation: e.NoEndpointCreation,
-		Origin:             e.Origin,
-		OriginSeq:          e.OriginSeq,
-		HLC:                e.HLC,
-		Epoch:              e.Epoch,
-		PolicyFingerprint:  e.PolicyFingerprint,
-		Original:           make([]*pb.Edge, len(e.Original)),
-		ContribIDs:         append([]graphcache.ContribID(nil), e.ContribIDs...),
-		AcceptedIndexes:    make([]uint32, len(e.Original)),
-		Receipts:           append([]mutationreceipt.Receipt(nil), e.Receipts...),
-	}
-	for i, edge := range e.Original {
-		maximal.Original[i] = proto.Clone(edge).(*pb.Edge)
+	maximal := *e
+	maximal.AcceptedIndexes = make([]uint32, len(e.Original))
+	for i := range maximal.AcceptedIndexes {
 		maximal.AcceptedIndexes[i] = uint32(i)
-		maximal.Receipts[i].Result = append([]byte(nil), e.Receipts[i].Result...)
 	}
-	maximal.Mutation = receiptEdgeAddMutation(maximal)
-	return maximal, nil
+	return &maximal, nil
 }
 
 func validateReceiptEdgeAddRow(

@@ -3,17 +3,41 @@ package graphstorage
 
 import (
 	"errors"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
 
-// Rows uses bytewise UTF-8 key order. Presence of an implicit endpoint with a
-// nil value is distinct from an explicitly stored empty protobuf message.
+// Rows binds the server's storage format. The graph key owns identity, and
+// the row header owns expiration and HLC. Ingress derives both key and expiry
+// from an explicit Vertex. Keeping the complete protobuf lets responses,
+// backup and replication preserve unknown fields even inside the expiration
+// Timestamp. The row header alone could not reconstruct that message.
+// The binding checks the embedded fields on write, read and recovery.
+// An implicit endpoint has no protobuf and derives all metadata from its row.
 func Rows() (*graphstore.Rows[string, *pb.Vertex], error) {
-	return graphstore.NewRows[string, *pb.Vertex](tarp.StringCodec{}, vertexCodec{})
+	return graphstore.NewValidatedRows(tarp.StringCodec{}, vertexCodec{}, validateVertex)
+}
+
+func validateVertex(key string, value *pb.Vertex, expiry time.Time) error {
+	if value == nil {
+		return nil
+	}
+	if value.GetKey() != key {
+		return errors.New("vertex key differs from graph row")
+	}
+	deadline, err := prototime.CheckedExpiration(value.GetExpiration())
+	if err != nil {
+		return err
+	}
+	if !deadline.Equal(expiry) {
+		return errors.New("vertex expiration differs from graph row")
+	}
+	return nil
 }
 
 type vertexCodec struct{}

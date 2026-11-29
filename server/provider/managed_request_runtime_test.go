@@ -25,7 +25,7 @@ func managedRequestBootstrap() OperationalBootstrapConfig {
 func managedRequestFixture(t *testing.T, validation ValidationLimits) (*ManagedRequestRuntime, *ManagedOperationalRuntime, *dataruntime.Executor, *ValidationInterceptor) {
 	t.Helper()
 	data := securityDataFixture(t)
-	executor := data.NewExecutor(nil).WithScanLimits(dataruntime.ScanLimits{ScanDefaultLimit: 3, ScanMaxLimit: 4, DeleteByPrefixDefaultLimit: 5, DeleteByPrefixMaxLimit: 6}).WithTraversalTimeout(17 * time.Millisecond).WithTraversalLimits(dataruntime.TraversalLimits{WorkBudget: graphcache.PPRWorkBudget{MaxPushes: 91, MaxTouchedEdges: 92}, MaxResults: 93})
+	executor := data.Executor().WithScanLimits(dataruntime.ScanLimits{ScanDefaultLimit: 3, ScanMaxLimit: 4, DeleteByPrefixDefaultLimit: 5, DeleteByPrefixMaxLimit: 6}).WithTraversalTimeout(17 * time.Millisecond).WithTraversalLimits(dataruntime.TraversalLimits{WorkBudget: graphcache.PPRWorkBudget{MaxPushes: 91, MaxTouchedEdges: 92}, MaxResults: 93})
 	manager, err := NewManagedOperationalRuntime(t.Context(), &SecurityRuntime{mode: "off", data: data}, managedRequestBootstrap())
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +116,7 @@ func TestManagedRequestRuntimeOneGenerationAcrossValidationAndExecution(t *testi
 
 func TestManagedRequestRuntimeInvalidBootstrapCanBeExplicitlyRepaired(t *testing.T) {
 	data := securityDataFixture(t)
-	executor := data.NewExecutor(nil).WithScanLimits(dataruntime.ScanLimits{})
+	executor := data.Executor().WithScanLimits(dataruntime.ScanLimits{})
 	manager, err := NewManagedOperationalRuntime(t.Context(), &SecurityRuntime{mode: "off", data: data}, managedRequestBootstrap())
 	if err != nil {
 		t.Fatal(err)
@@ -184,7 +184,7 @@ func TestManagedRequestRuntimeRestoresVerifiedPolicyBeforeBinding(t *testing.T) 
 	manager.bootstrap = managedRequestBootstrap()
 	data := securityDataFixture(t)
 	manager.runtime.data = data
-	executor := data.NewExecutor(nil)
+	executor := data.Executor()
 	validator := NewValidationInterceptor(ValidationLimits{MaxKeyLen: 999})
 	authority.onBind = func() {
 		if validator.policies == nil {

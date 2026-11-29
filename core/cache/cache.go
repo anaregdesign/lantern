@@ -198,11 +198,10 @@ func (c *Cache[S, T]) Put(key S, value T) {
 // per-key hook).
 func (c *Cache[S, T]) Delete(key S) bool {
 	c.mu.Lock()
-	if _, ok := c.cache[key]; !ok {
+	if !c.removeLocked(key) {
 		c.mu.Unlock()
 		return false
 	}
-	delete(c.cache, key)
 	one, many := c.snapshotHooks()
 	c.mu.Unlock()
 
@@ -215,52 +214,46 @@ func (c *Cache[S, T]) Delete(key S) bool {
 	return true
 }
 
+// Detach removes a physical slot and transfers responsibility for its side
+// effects to the caller. Prepared transactions use this while applying or
+// rolling back their own projections under the enclosing publication lock.
+func (c *Cache[S, T]) Detach(key S) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.removeLocked(key)
+}
+
+func (c *Cache[S, T]) removeLocked(key S) bool {
+	if _, ok := c.cache[key]; !ok {
+		return false
+	}
+	delete(c.cache, key)
+	return true
+}
+
 // DeleteMany removes every supplied key that is present, under a single c.mu
 // critical section, and returns the keys actually removed (those present at
-// call time) in unspecified order. Absent keys are skipped and not reported;
+// call time) in input order. Absent keys are skipped and not reported;
 // duplicate keys are reported at most once. The eviction callback fires once
 // after c.mu is released — the batch hook with the whole evicted slice when
 // installed, else the per-key hook once per removed key — so a layered cache
 // amortizes its index cleanup over one pass (#738).
 func (c *Cache[S, T]) DeleteMany(keys []S) []S {
-	evicted, _ := c.deleteMany(keys, false)
-	return evicted
-}
-
-// DeleteManyWithOutcomes also reports whether each input removed a present
-// entry at its position in the batch. A duplicate key can be true only on
-// its first successful removal. The returned evicted keys retain DeleteMany's
-// callback and ordering contract.
-func (c *Cache[S, T]) DeleteManyWithOutcomes(keys []S) (evicted []S, existed []bool) {
-	return c.deleteMany(keys, true)
-}
-
-func (c *Cache[S, T]) deleteMany(keys []S, withOutcomes bool) (evicted []S, existed []bool) {
 	if len(keys) == 0 {
-		if withOutcomes {
-			return nil, []bool{}
-		}
-		return nil, nil
+		return nil
 	}
 	c.mu.Lock()
-	evicted = make([]S, 0, len(keys))
-	if withOutcomes {
-		existed = make([]bool, len(keys))
-	}
-	for i, k := range keys {
-		if _, ok := c.cache[k]; ok {
-			delete(c.cache, k)
-			evicted = append(evicted, k)
-			if withOutcomes {
-				existed[i] = true
-			}
+	evicted := make([]S, 0, len(keys))
+	for _, key := range keys {
+		if c.removeLocked(key) {
+			evicted = append(evicted, key)
 		}
 	}
 	one, many := c.snapshotHooks()
 	c.mu.Unlock()
 
 	c.fireEvicted(one, many, evicted)
-	return evicted, existed
+	return evicted
 }
 
 func (c *Cache[S, T]) Has(key S) bool {
@@ -349,18 +342,7 @@ func (c *Cache[S, T]) FlushAt(now time.Time) int {
 	c.mu.Lock()
 	one, many := c.snapshotHooks()
 	if one != nil || many != nil {
-		// Two-phase: collect keys under the lock, fire callbacks after release.
-		// maps.DeleteFunc cannot collect because the predicate's S is the live
-		// key but we need to defer the callback past Unlock.
-		var evicted []S
-		for k, v := range c.cache {
-			if !IsLiveAt(v.expiration, now) {
-				evicted = append(evicted, k)
-			}
-		}
-		for _, k := range evicted {
-			delete(c.cache, k)
-		}
+		evicted := c.detachExpiredLocked(now)
 		c.mu.Unlock()
 		c.fireEvicted(one, many, evicted)
 		return len(evicted)
@@ -371,6 +353,25 @@ func (c *Cache[S, T]) FlushAt(now time.Time) int {
 	})
 	removed := before - len(c.cache)
 	c.mu.Unlock()
+	return removed
+}
+
+// DetachExpiredAt removes the slots that have expired and returns their keys
+// to the owner responsible for publishing the removal.
+func (c *Cache[S, T]) DetachExpiredAt(now time.Time) []S {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.detachExpiredLocked(now)
+}
+
+func (c *Cache[S, T]) detachExpiredLocked(now time.Time) []S {
+	var removed []S
+	for key, slot := range c.cache {
+		if !IsLiveAt(slot.expiration, now) {
+			delete(c.cache, key)
+			removed = append(removed, key)
+		}
+	}
 	return removed
 }
 

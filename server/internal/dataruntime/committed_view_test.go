@@ -583,10 +583,10 @@ type heldVertexReadBackend struct {
 	release <-chan struct{}
 }
 
-func (b *heldVertexReadBackend) GetVertex(key string) (*pb.Vertex, bool) {
+func (b *heldVertexReadBackend) VisitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
 	close(b.entered)
 	<-b.release
-	return b.Backend.GetVertex(key)
+	return b.Backend.VisitVertices(ctx, keys, visit)
 }
 
 func TestLanternService_GetVertexBlocksSnapshotAdmissionWhileReading(t *testing.T) {

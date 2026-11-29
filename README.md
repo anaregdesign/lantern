@@ -135,7 +135,10 @@ Expiration is a **step change**, not continuous decay. SDK `AddDecayingEdge`
 helpers approximate a geometric decay curve with staggered expirations.
 Reads exclude expired state and background GC reclaims it. A value without
 expiration survives restart until it is replaced or deleted. An edge is
-visible only while both endpoint vertices are live. Operations such as
+visible only while both endpoint vertices are live and the sum is nonzero.
+The expiration on a returned Edge is the last live source deadline. If any
+live source is permanent, the Edge has no expiration. Its weight can still
+change when an individual source expires. Operations such as
 `CreateEdge` and receipt-backed mixed graph mutations require live endpoints.
 
 ### Query relationships without fetching the whole graph

@@ -260,11 +260,11 @@ func replayReceiptArchiveGraph(
 				var id graphcache.ContribID
 				copy(id[:], contribution.GetContribId())
 				ts, _ := archiveHLC(contribution.GetHlc())
-				_, accepted, _ := graph.AddEdgesWithExpirationContribHLCResults([]graphcache.EdgeItem[string]{{
+				accepted := graph.AddEdgesWithExpirationContribHLC([]graphcache.EdgeItem[string]{{
 					Tail: item.GetTail(), Head: item.GetHead(), Weight: contribution.GetWeight(), Expiration: expiration,
 					ContribID: id, NoEndpointCreation: item.GetNoEndpointCreation(),
 				}}, ts)
-				if len(accepted) != 1 || !accepted[0] {
+				if len(accepted) != 1 || !accepted[0].Accepted {
 					return wholeStateArchiveError("staged edge Add was causally rejected")
 				}
 			}

@@ -78,10 +78,7 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	}
 	now = deadline
 	before := c.edges.bucket(pair.Tail, pair.Head)
-	before.load = func(*time.Time) (storedWeight, error) {
-		t.Error("exact contribution Delete loaded the entire bucket")
-		return storedWeight{}, errors.New("full bucket load")
-	}
+	before.reader = summaryOnlyReader{before.reader, t}
 	keys := []EdgeContributionKey[string]{requested, missing, requested, last}
 	storageKeys := StorageKeys[string]{Contributions: keys}
 	prepare := func() *EdgeContributionDeleteTransaction[string, string] {
@@ -92,7 +89,7 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 		}
 		t.Cleanup(tx.Abort)
 		props := tx.Result()
-		if !slices.Equal(props.Existed, []bool{true, false, false, true}) || len(props.Accepted) != len(keys) {
+		if !slices.Equal(props.Existed(), []bool{true, false, false, true}) || len(props.AcceptedIndexes()) != len(keys) {
 			t.Fatalf("stored contribution Delete = %+v", props)
 		}
 		if got := len(tx.stage.stored.buckets[EdgeKey[string](pair)].removed); got != 1 {
@@ -112,7 +109,7 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 		t.Fatalf("staged rejection = %v", err)
 	}
 	failed.Abort()
-	if c.edges.bucket(pair.Tail, pair.Head) != before || len(c.edgeContributionTombstones) != 0 {
+	if failed.stage.stored != nil || c.edges.bucket(pair.Tail, pair.Head) != before || len(c.edgeContributionTombstones) != 0 {
 		t.Fatal("aborted contribution Delete changed the cache")
 	}
 	committed := prepare()
@@ -123,8 +120,11 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	}
 	c.StoragePublished(storageKeys)
 	committed.Commit()
+	if committed.stage.stored != nil {
+		t.Fatal("committed contribution Delete retained its source edits")
+	}
 	kept := c.edges.bucket(pair.Tail, pair.Head)
-	if kept == nil || !kept.cold || len(kept.values) != 0 || kept.storedCount != siblings || kept.storedSum != siblings || !kept.storedExpiry.Equal(deadline) {
+	if kept == nil || !kept.cold || len(kept.values) != 0 || kept.stored.Count != siblings || kept.stored.Weight != siblings || !kept.stored.Earliest.Equal(deadline) {
 		t.Fatalf("unexpected retained bucket: %+v", kept)
 	}
 	if c.edges.bucket(emptyPair.Tail, emptyPair.Head) != nil {

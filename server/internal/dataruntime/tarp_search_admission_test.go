@@ -63,7 +63,7 @@ func TestTarpSearchAdmissionUsesStagedGraphTimeAndDoesNotPublishRejectedRows(t *
 		vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: text}}
 		tx, err := runtime.graph.BeginVertexPut([]graphcache.VertexItem[string, *pb.Vertex]{
 			{Key: key, Value: vertex, Expiration: expiry},
-		}, clock, false)
+		}, clock, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -296,7 +296,7 @@ func TestTarpSearchAdmissionWaitsForTheSelectedRefreshBeforeStaging(t *testing.T
 		t.Fatal(err)
 	}
 	defer func() { _ = runtime.Close() }()
-	executor := runtime.NewExecutor(nil)
+	executor := runtime.Executor()
 	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)

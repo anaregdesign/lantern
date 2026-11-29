@@ -39,7 +39,7 @@ func TestVertexPutTransactionConditionalResultAndCommit(t *testing.T) {
 		{Key: "superseded", Value: "causally old", Expiration: live},
 		{Key: "expired-only", Value: "delete-like", Expiration: expired},
 	}
-	tx, err := c.BeginVertexPut(items, hlc.Timestamp{WallNs: 20}, true)
+	tx, err := c.BeginVertexPut(items, hlc.Timestamp{WallNs: 20}, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestVertexPutTransactionConditionalResultAndCommit(t *testing.T) {
 		t.Fatalf("application clock sampled %d times, want 1", applicationCalls)
 	}
 
-	want := VertexPutStageResult[string, string]{
+	want := VertexPutStageResult{
 		Outcomes: []PutOutcome{
 			PutOutcomeConditionNotMet,
 			PutOutcomeExpired,
@@ -57,19 +57,13 @@ func TestVertexPutTransactionConditionalResultAndCommit(t *testing.T) {
 			PutOutcomeSuperseded,
 			PutOutcomeExpired,
 		},
-		Accepted: []IndexedVertexPut[string, string]{
-			{Index: 1, Item: items[1], Outcome: PutOutcomeExpired},
-			{Index: 2, Item: items[2], Outcome: PutOutcomeAppliedAndLive},
-			{Index: 5, Item: items[5], Outcome: PutOutcomeExpired},
-		},
 	}
 	if got := tx.Result(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("staged result = %+v, want %+v", got, want)
 	}
 	tampered := tx.Result()
 	tampered.Outcomes[0] = PutOutcomeExpired
-	tampered.Accepted[0].Index = 99
-	tampered.Accepted[0].Item.Key = "changed"
+
 	if got := tx.Result(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("result alias changed transaction = %+v, want %+v", got, want)
 	}
@@ -108,12 +102,12 @@ func TestVertexPutTransactionLifecycleEvidenceUsesOriginalApplicationCut(t *test
 		t.Fatal(err)
 	}
 	items := []VertexItem[string, string]{
-		{Key: "permanent", Value: "finite", Expiration: now.Add(time.Hour), CaptureLifecycleReduction: true},
-		{Key: "permanent", Value: "extended", Expiration: now.Add(2 * time.Hour), CaptureLifecycleReduction: true},
-		{Key: "permanent", Value: "shortened", Expiration: now.Add(time.Minute), CaptureLifecycleReduction: true},
-		{Key: "expired", Expiration: now.Add(-time.Second), CaptureLifecycleReduction: true},
+		{Key: "permanent", Value: "finite", Expiration: now.Add(time.Hour)},
+		{Key: "permanent", Value: "extended", Expiration: now.Add(2 * time.Hour)},
+		{Key: "permanent", Value: "shortened", Expiration: now.Add(time.Minute)},
+		{Key: "expired", Expiration: now.Add(-time.Second)},
 	}
-	tx, err := c.BeginVertexPut(items, hlc.Timestamp{WallNs: now.UnixNano()}, false)
+	tx, err := c.BeginVertexPut(items, hlc.Timestamp{WallNs: now.UnixNano()}, false, &WriteAdmission{CaptureLifecycleReductions: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +121,7 @@ func TestVertexPutTransactionLifecycleEvidenceUsesOriginalApplicationCut(t *test
 		t.Fatal("effect result aliased transaction")
 	}
 	tx.Commit()
-	miss, err := c.BeginVertexPut([]VertexItem[string, string]{{Key: "permanent", Expiration: now.Add(-time.Second), CaptureLifecycleReduction: true}}, hlc.Timestamp{WallNs: now.UnixNano() + 1}, true)
+	miss, err := c.BeginVertexPut([]VertexItem[string, string]{{Key: "permanent", Expiration: now.Add(-time.Second)}}, hlc.Timestamp{WallNs: now.UnixNano() + 1}, true, &WriteAdmission{CaptureLifecycleReductions: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +142,7 @@ func TestVertexPutTransactionUnconditionalResultAndCommit(t *testing.T) {
 	if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(
 		[]VertexItem[string, string]{{Key: "protected", Value: "original", Expiration: live}},
 		hlc.Timestamp{WallNs: 30},
+		nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -157,23 +152,18 @@ func TestVertexPutTransactionUnconditionalResultAndCommit(t *testing.T) {
 		{Key: "expired", Value: "delete-like", Expiration: expired},
 		{Key: "protected", Value: "causally old", Expiration: live},
 	}
-	tx, err := c.BeginVertexPut(items, hlc.Timestamp{WallNs: 20}, false)
+	tx, err := c.BeginVertexPut(items, hlc.Timestamp{WallNs: 20}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Abort()
 
-	want := VertexPutStageResult[string, string]{
+	want := VertexPutStageResult{
 		Outcomes: []PutOutcome{
 			PutOutcomeAppliedAndLive,
 			PutOutcomeAppliedAndLive,
 			PutOutcomeExpired,
 			PutOutcomeSuperseded,
-		},
-		Accepted: []IndexedVertexPut[string, string]{
-			{Index: 0, Item: items[0], Outcome: PutOutcomeAppliedAndLive},
-			{Index: 1, Item: items[1], Outcome: PutOutcomeAppliedAndLive},
-			{Index: 2, Item: items[2], Outcome: PutOutcomeExpired},
 		},
 	}
 	if got := tx.Result(); !reflect.DeepEqual(got, want) {
@@ -200,6 +190,7 @@ func TestVertexDeleteTransactionResultAndCommit(t *testing.T) {
 	if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(
 		[]VertexItem[string, string]{{Key: "protected", Value: "keep searchable", Expiration: expiration}},
 		hlc.Timestamp{WallNs: 30},
+		nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -210,20 +201,13 @@ func TestVertexDeleteTransactionResultAndCommit(t *testing.T) {
 	}
 	defer tx.Abort()
 
-	want := VertexDeleteStageResult[string]{
-		Existed: []bool{true, false, false, false},
-		Accepted: []IndexedVertexDelete[string]{
-			{Index: 0, Key: "present"},
-			{Index: 1, Key: "absent"},
-			{Index: 2, Key: "present"},
-		},
-	}
+	want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true}, {Accepted: true}, {}}
 	if got := tx.Result(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("staged result = %+v, want %+v", got, want)
 	}
 	tampered := tx.Result()
-	tampered.Existed[0] = false
-	tampered.Accepted[0].Index = 99
+	tampered[0].Existed = false
+	tampered[0].Accepted = false
 	if got := tx.Result(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("result alias changed transaction = %+v, want %+v", got, want)
 	}
@@ -295,11 +279,12 @@ func TestReplicatedVertexTransactionsMayExceedLocalCausalLimit(t *testing.T) {
 		if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(
 			[]VertexItem[string, string]{{Key: "first", Value: "first", Expiration: expiration}},
 			hlc.Timestamp{WallNs: 10},
+			nil,
 		); err != nil {
 			t.Fatal(err)
 		}
 		item := []VertexItem[string, string]{{Key: "second", Value: "second", Expiration: expiration}}
-		if tx, err := c.BeginVertexPut(item, hlc.Timestamp{WallNs: 20}, false); tx != nil || err == nil {
+		if tx, err := c.BeginVertexPut(item, hlc.Timestamp{WallNs: 20}, false, nil); tx != nil || err == nil {
 			if tx != nil {
 				tx.Abort()
 			}
@@ -309,7 +294,7 @@ func TestReplicatedVertexTransactionsMayExceedLocalCausalLimit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := tx.Result().Accepted; len(got) != 1 || got[0].Index != 0 {
+		if got := tx.Result().Outcomes; !slices.Equal(got, []PutOutcome{PutOutcomeAppliedAndLive}) {
 			tx.Abort()
 			t.Fatalf("replicated Put accepted set = %+v", got)
 		}
@@ -324,6 +309,7 @@ func TestReplicatedVertexTransactionsMayExceedLocalCausalLimit(t *testing.T) {
 		if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(
 			[]VertexItem[string, string]{{Key: "key", Value: "live", Expiration: expiration}},
 			hlc.Timestamp{WallNs: 10},
+			nil,
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -334,8 +320,7 @@ func TestReplicatedVertexTransactionsMayExceedLocalCausalLimit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := tx.Result(); !slices.Equal(got.Outcomes, []PutOutcome{PutOutcomeExpired}) ||
-			len(got.Accepted) != 1 || got.Accepted[0].Index != 0 {
+		if got := tx.Result(); !slices.Equal(got.Outcomes, []PutOutcome{PutOutcomeExpired}) {
 			tx.Abort()
 			t.Fatalf("replicated barrier result = %+v", got)
 		}
@@ -348,23 +333,24 @@ func TestReplicatedVertexTransactionsMayExceedLocalCausalLimit(t *testing.T) {
 		}
 	})
 
-	t.Run("origin-accepted Put ignores receiver presence", func(t *testing.T) {
+	t.Run("origin-accepted Put ignores receiver presence and origin lifecycle policy", func(t *testing.T) {
 		c := NewGraphCacheWithStaging[string, string](time.Hour)
 		if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(
 			[]VertexItem[string, string]{{Key: "key", Value: "receiver", Expiration: expiration}},
 			hlc.Timestamp{WallNs: 10},
+			nil,
 		); err != nil {
 			t.Fatal(err)
 		}
 		tx, err := c.BeginReplicatedVertexPut(
-			[]VertexItem[string, string]{{Key: "key", Value: "origin", Expiration: expiration}},
+			[]VertexItem[string, string]{{Key: "key", Value: "origin", Expiration: expiration.Add(-time.Minute)}},
 			hlc.Timestamp{WallNs: 20},
 		)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got := tx.Result(); !slices.Equal(got.Outcomes, []PutOutcome{PutOutcomeAppliedAndLive}) ||
-			len(got.Accepted) != 1 || got.Accepted[0].Index != 0 {
+			len(got.LifecycleReductions) != 0 {
 			tx.Abort()
 			t.Fatalf("replicated origin projection = %+v", got)
 		}
@@ -397,8 +383,7 @@ func TestReplicatedVertexTransactionsMayExceedLocalCausalLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := tx.Result()
-		if !slices.Equal(got.Existed, []bool{false}) ||
-			!reflect.DeepEqual(got.Accepted, []IndexedVertexDelete[string]{{Index: 0, Key: "second"}}) {
+		if !slices.Equal(got, DeleteOutcomes{{Accepted: true}}) {
 			tx.Abort()
 			t.Fatalf("replicated Delete result = %+v", got)
 		}
@@ -416,6 +401,7 @@ func TestVertexPutTransactionBlocksObservers(t *testing.T) {
 	tx, err := c.BeginVertexPut(
 		[]VertexItem[string, string]{{Key: "new", Value: "visible searchable", Expiration: expiration}},
 		hlc.Timestamp{WallNs: 20}, false,
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -512,7 +498,7 @@ func TestVertexDeleteTransactionBlocksObservers(t *testing.T) {
 
 func TestVertexTransactionsCloseAndInputContracts(t *testing.T) {
 	plain := NewGraphCache[string, string](time.Hour)
-	if tx, err := plain.BeginVertexPut(nil, hlc.Timestamp{}, false); tx != nil || err == nil {
+	if tx, err := plain.BeginVertexPut(nil, hlc.Timestamp{}, false, nil); tx != nil || err == nil {
 		t.Fatalf("ordinary cache BeginVertexPut = (%v, %v), want staging-gate error", tx, err)
 	}
 	if tx, err := plain.BeginVertexDelete(nil, hlc.Timestamp{}, time.Time{}); tx != nil || err == nil {
@@ -523,6 +509,7 @@ func TestVertexTransactionsCloseAndInputContracts(t *testing.T) {
 	if tx, err := c.BeginVertexPut(
 		[]VertexItem[string, *int]{{Key: "barrier", CausalBarrier: true}},
 		hlc.Timestamp{WallNs: 10}, false,
+		nil,
 	); tx != nil || err == nil {
 		if tx != nil {
 			tx.Abort()
@@ -532,6 +519,7 @@ func TestVertexTransactionsCloseAndInputContracts(t *testing.T) {
 	put, err := c.BeginVertexPut(
 		[]VertexItem[string, *int]{{Key: "nil", Value: nil, Expiration: time.Now().Add(time.Hour)}},
 		hlc.Timestamp{WallNs: 10}, false,
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -554,7 +542,7 @@ func TestVertexDeleteTransactionCommitAfterAbortPanics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := tx.Result(); got.Existed == nil || got.Accepted == nil {
+	if got := tx.Result(); got == nil {
 		tx.Abort()
 		t.Fatalf("empty Delete result = %+v, want detached empty slices", got)
 	}
@@ -580,6 +568,7 @@ func TestVertexTransactionsWithoutEffectsCanClose(t *testing.T) {
 					if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(
 						[]VertexItem[string, string]{{Key: "key", Value: "original searchable", Expiration: expiration}},
 						hlc.Timestamp{WallNs: 30},
+						nil,
 					); err != nil {
 						t.Fatal(err)
 					}
@@ -599,15 +588,15 @@ func TestVertexTransactionsWithoutEffectsCanClose(t *testing.T) {
 					if mode == "replicated" {
 						put, err = c.BeginReplicatedVertexPut(items, ts)
 					} else {
-						put, err = c.BeginVertexPut(items, ts, input == "condition miss")
+						put, err = c.BeginVertexPut(items, ts, input == "condition miss", nil)
 					}
 					if err != nil {
 						t.Fatal(err)
 					}
 					defer put.Abort()
 					result := put.Result()
-					if put.stage.applied || result.Outcomes == nil || result.Accepted == nil ||
-						len(result.Outcomes) != len(items) || len(result.Accepted) != 0 {
+					if put.stage.applied || result.Outcomes == nil ||
+						len(result.Outcomes) != len(items) {
 						t.Fatalf("no-effect Put applied=%v result=%+v", put.stage.applied, result)
 					}
 					if input != "empty" {
@@ -643,9 +632,9 @@ func TestVertexTransactionsWithoutEffectsCanClose(t *testing.T) {
 					}
 					defer del.Abort()
 					deleted := del.Result()
-					if del.stage.applied || deleted.Existed == nil || deleted.Accepted == nil ||
-						len(deleted.Existed) != len(keys) || len(deleted.Accepted) != 0 ||
-						(len(keys) != 0 && deleted.Existed[0]) {
+					if del.stage.applied || deleted == nil ||
+						len(deleted) != len(keys) || len(deleted.AcceptedIndexes()) != 0 ||
+						(len(keys) != 0 && deleted[0].Existed) {
 						t.Fatalf("no-effect Delete applied=%v result=%+v", del.stage.applied, deleted)
 					}
 					if closeWith == "commit" {

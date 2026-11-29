@@ -18,8 +18,8 @@ func (r *Rows[K, V]) TrackVertexWrites(ctx context.Context, preimage *tarp.Snaps
 
 // DecodeVertexPostimage decodes the value of a present Vertex row observed by
 // TrackVertexWrites. Deletion outcomes have no value to decode.
-func (r *Rows[K, V]) DecodeVertexPostimage(value []byte) (Vertex[V], error) {
-	return r.decodeVertex(value)
+func (r *Rows[K, V]) DecodeVertexPostimage(key K, value []byte) (Vertex[V], error) {
+	return r.decodeVertex(key, value)
 }
 
 // VertexWriteTracker forwards writes and records read or decoding errors
@@ -52,6 +52,23 @@ func (w *VertexWriteTracker[K, V]) observe(key, value []byte) {
 		w.err = err
 		return
 	}
+	w.err = w.observeVertex(k, key, value)
+}
+
+// A typed Vertex writer already owns the identity and both physical rows.
+// Observe its postimage once and let it write directly to the batch. A writer
+// with different codecs, or a raw stager, stays on the physical-key adapter.
+func (r *Rows[K, V]) vertexWriter(b Writer, k K, key, value []byte) (Writer, error) {
+	if w, ok := b.(*VertexWriteTracker[K, V]); ok && w.rows == r {
+		if w.err == nil {
+			w.err = w.observeVertex(k, key, value)
+		}
+		return w.Writer, w.err
+	}
+	return b, nil
+}
+
+func (w *VertexWriteTracker[K, V]) observeVertex(k K, key, value []byte) error {
 	old, err := w.preimage.GetContext(w.ctx, key)
 	var changed bool
 	switch {
@@ -60,10 +77,9 @@ func (w *VertexWriteTracker[K, V]) observe(key, value []byte) {
 	case errors.Is(err, tarp.ErrNotFound):
 		changed = value != nil
 	default:
-		w.err = err
-		return
+		return err
 	}
-	w.err = w.visit(k, changed, value)
+	return w.visit(k, changed, value)
 }
 
 func (w *VertexWriteTracker[K, V]) Err() error { return w.err }

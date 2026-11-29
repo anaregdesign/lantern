@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
@@ -96,86 +94,42 @@ func (s *Executor) CreateEdges(ctx context.Context, req *pb.CreateEdgesRequest) 
 			intents[i] = mutationreceipt.Intent{ID: id, Group: group, Index: uint32(i), Count: uint32(len(items)), Kind: mutationreceipt.CreateEdge, Digest: digests[i], Resource: resources[i]}
 		}
 	}
-	s.replicationCutMu.Lock()
-	defer s.replicationCutMu.Unlock()
-	s.receiptOriginCutMu.Lock()
-	defer s.receiptOriginCutMu.Unlock()
-	publication := stagedPublication{service: s}
-	defer publication.failClosedOnPanic()
-	if s.publicationFaultCount != 0 || s.receiptCommitFaulted || s.snapshotInstallFaulted {
-		return nil, publicationGapError()
-	}
-	var storeTx *mutationreceipt.Tx
+	pub := stagedPublication{service: s}
+	defer pub.leave()
+	var store *mutationreceipt.Store
 	if runtime != nil {
-		var err error
-		storeTx, err = runtime.store.Begin(time.Now())
-		if err != nil {
-			return nil, receiptStoreError(err)
-		}
-		defer storeTx.Abort()
-		classification, prior, err := storeTx.Classify(intents)
-		if err != nil {
-			return nil, receiptStoreError(err)
-		}
-		if classification == mutationreceipt.Duplicate {
-			if err := s.authorizeReceiptRows(ctx, prior); err != nil {
-				return nil, err
-			}
-			return edgeCreateReceiptResponse(prior)
-		}
-		placeholders := make([][]byte, len(items))
-		for i := range placeholders {
-			placeholders[i] = []byte{byte(pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_ENDPOINT_NOT_LIVE)}
-		}
-		if err := storeTx.Reserve(placeholders); err != nil {
-			return nil, receiptStoreError(err)
-		}
-		floor, err := receiptClockFloor(storeTx)
-		if err != nil {
-			return nil, receiptStoreError(err)
-		}
-		if err := s.clock.RestoreFloor(floor); err != nil {
-			return nil, connect.NewError(connect.CodeFailedPrecondition, err)
-		}
+		store = runtime.store
 	}
-	if err := s.prepareLocalMutationLocked(); err != nil {
+	prior, err := pub.admitLocal(ctx, store, intents, 0, len(items))
+	if err != nil {
 		return nil, err
 	}
-	// Conservative preflight reserves batch Edge capacity, without reserving or
-	// creating endpoint Vertices. Final outcomes still come from the graph cut.
-	if err := s.checkEdgeCapacity(len(items)); err != nil {
-		return nil, err
+	if prior != nil {
+		return edgeCreateReceiptResponse(prior)
 	}
 	var ts hlc.Timestamp
-	var origin hlc.NodeID
-	var seq uint64
 	if s.clock != nil && s.log != nil {
-		origin = s.clock.NodeID()
-		seq = s.origins.LocalSeq(origin) + 1
 		ts = s.clock.Now()
 	}
 	graphTx, err := cache.BeginEdgeCreate(items, ts)
 	if err != nil {
 		return nil, searchIndexWriteError(err)
 	}
-	defer graphTx.Abort()
+	pub.graph = graphTx
 	result := graphTx.Result()
-	outcomes := make([]pb.CreateEdgeOutcome, len(result.Outcomes))
-	for i, outcome := range result.Outcomes {
+	outcomes := make([]pb.CreateEdgeOutcome, len(result))
+	for i, outcome := range result {
 		outcomes[i] = pb.CreateEdgeOutcome(outcome)
 	}
 	var receipts []mutationreceipt.Receipt
-	if storeTx != nil {
+	if store != nil {
 		encoded := make([][]byte, len(outcomes))
 		for i, outcome := range outcomes {
 			encoded[i] = []byte{byte(outcome)}
 		}
-		if err := storeTx.ReplaceReservedResults(encoded); err != nil {
-			return nil, receiptStoreError(err)
-		}
-		receipts, err = storeTx.ReservedReceipts()
+		receipts, err = pub.recordResults(encoded, nil)
 		if err != nil {
-			return nil, receiptStoreError(err)
+			return nil, err
 		}
 	}
 	if s.log == nil || s.clock == nil {
@@ -185,32 +139,15 @@ func (s *Executor) CreateEdges(ctx context.Context, req *pb.CreateEdgesRequest) 
 		graphTx.Commit()
 		return &pb.CreateEdgesResponse{Outcomes: outcomes}, nil
 	}
-	envelope, err := newEdgeCreateEnvelope(s.namespaceFormat, origin, seq, ts, original, outcomes, receipts, runtime)
+	envelope, err := newEdgeCreateEnvelope(s.namespaceFormat, pub.origin, pub.seq, ts, original, outcomes, receipts, runtime)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	if err := s.validateReplicationFrame(envelope); err != nil {
 		return nil, err
 	}
-	originTx, ok := s.origins.stageNext(origin, seq, ts)
-	if !ok {
-		return nil, connect.NewError(connect.CodeInternal, errors.New("edge Create origin sequence drift"))
-	}
-	defer originTx.Abort()
-	if storeTx != nil {
-		if err := storeTx.Stage(); err != nil {
-			return nil, receiptStoreError(err)
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
-	}
-	err = publication.commit(envelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
-	if err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return nil, connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return nil, connect.NewError(connect.CodeUnavailable, err)
+	if err := pub.publishReceipt(ctx, pub.seq, ts, envelope, nil, nil); err != nil {
+		return nil, err
 	}
 	return &pb.CreateEdgesResponse{Outcomes: outcomes}, nil
 }

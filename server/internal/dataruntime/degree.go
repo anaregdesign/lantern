@@ -24,10 +24,8 @@ import (
 // and the weighted sum are always returned per entry regardless of which one
 // ranked the result.
 //
-// Counts honour the live-visibility rule (#750): expired vertices and fully
-// decayed edges do not contribute. The result is point-in-time best-effort,
-// like GetServerStatus counts. This is a read-only aggregate — it logs no
-// mutation and is not replicated.
+// The aggregate uses one graph cut and TTL instant for live endpoints and
+// contributions in all three directions.
 //
 // Stored graphs stream each candidate's selected adjacency from one pinned
 // cut. IN and BOTH use a certified incoming projection.
@@ -52,11 +50,11 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 	if err := s.withGraphRows(ctx, func(read graphRead) error {
 		if read.cut != nil {
 			var err error
-			ranked, err = read.traversal(ctx, policy.Traversal.WorkBudget).Degree(ctx, in.GetPrefix(), int(k), dir, in.GetWeighted())
+			ranked, err = read.traversal(policy.Traversal.WorkBudget).Degree(ctx, in.GetPrefix(), int(k), dir, in.GetWeighted())
 			return s.storedTraversalError(err)
 		}
 		ranked = s.cache.TopVerticesByDegreeContext(ctx, in.GetPrefix(), int(k), dir, in.GetWeighted())
-		return nil
+		return ctxToConnect(ctx.Err())
 	}); err != nil {
 		return nil, err
 	}

@@ -20,14 +20,14 @@ func TestCausalMetadataCapacityVertex(t *testing.T) {
 
 		outcomes, err := c.PutVerticesWithExpirationHLCOutcomesChecked([]VertexItem[string, string]{
 			{Key: "first", Value: "expired", Expiration: expired},
-		}, hlc.Timestamp{WallNs: 10})
+		}, hlc.Timestamp{WallNs: 10}, nil)
 		if err != nil || len(outcomes) != 1 || outcomes[0] != PutOutcomeExpired {
 			t.Fatalf("first Put = (%v, %v), want [EXPIRED], nil", outcomes, err)
 		}
 
 		_, err = c.PutVerticesWithExpirationHLCOutcomesChecked([]VertexItem[string, string]{
 			{Key: "rejected", Value: "live", Expiration: live},
-		}, hlc.Timestamp{WallNs: 20})
+		}, hlc.Timestamp{WallNs: 20}, nil)
 		var capacityErr *CausalMetadataCapacityError
 		if !errors.As(err, &capacityErr) || capacityErr.Kind != "vertex" {
 			t.Fatalf("second Put error = %v, want vertex capacity error", err)
@@ -65,7 +65,7 @@ func TestCausalMetadataCapacityVertex(t *testing.T) {
 		}
 		if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked([]VertexItem[string, string]{
 			{Key: "first", Value: "replacement", Expiration: live},
-		}, hlc.Timestamp{WallNs: 50}); err != nil {
+		}, hlc.Timestamp{WallNs: 50}, nil); err != nil {
 			t.Fatalf("existing identity replacement over limit: %v", err)
 		}
 	})
@@ -76,7 +76,7 @@ func TestCausalMetadataCapacityVertex(t *testing.T) {
 		ts := hlc.Timestamp{WallNs: 10}
 		_, err := c.PutVerticesWithExpirationHLCOutcomesChecked([]VertexItem[string, string]{
 			{Key: "key", Value: "expired", Expiration: time.Now().Add(-time.Second)},
-		}, ts)
+		}, ts, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -151,14 +151,14 @@ func TestCausalMetadataCapacityEdge(t *testing.T) {
 
 	first, err := c.PutEdgesWithExpirationHLCOutcomesChecked([]EdgeItem[string]{
 		{Tail: "a", Head: "b", Weight: 1, Expiration: expired},
-	}, hlc.Timestamp{WallNs: 10})
+	}, hlc.Timestamp{WallNs: 10}, nil)
 	if err != nil || len(first) != 1 || first[0] != PutOutcomeExpired {
 		t.Fatalf("first edge Put = (%v, %v)", first, err)
 	}
 	_, err = c.PutEdgesWithExpirationHLCOutcomesChecked([]EdgeItem[string]{
 		{Tail: "c", Head: "d", Weight: 1, Expiration: live},
 		{Tail: "e", Head: "f", Weight: 1, Expiration: live},
-	}, hlc.Timestamp{WallNs: 20})
+	}, hlc.Timestamp{WallNs: 20}, nil)
 	var capacityErr *CausalMetadataCapacityError
 	if !errors.As(err, &capacityErr) || capacityErr.Kind != "edge" || capacityErr.Requested != 2 {
 		t.Fatalf("batch error = %#v, want two-edge capacity rejection", err)
@@ -502,12 +502,12 @@ func BenchmarkCausalMetadataCapacity(b *testing.B) {
 	b.Run("unlimited existing vertex floor", func(b *testing.B) {
 		c := NewGraphCache[string, string](time.Hour)
 		items := []VertexItem[string, string]{{Key: "key", Value: "value", Expiration: live}}
-		if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 1}); err != nil {
+		if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 1}, nil); err != nil {
 			b.Fatal(err)
 		}
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 2}); err != nil {
+			if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 2}, nil); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -517,12 +517,12 @@ func BenchmarkCausalMetadataCapacity(b *testing.B) {
 		c := NewGraphCache[string, string](time.Hour)
 		c.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: 1})
 		items := []VertexItem[string, string]{{Key: "key", Value: "value", Expiration: live}}
-		if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 1}); err != nil {
+		if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 1}, nil); err != nil {
 			b.Fatal(err)
 		}
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 2}); err != nil {
+			if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 2}, nil); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -542,7 +542,7 @@ func BenchmarkCausalMetadataCapacity(b *testing.B) {
 		for b.Loop() {
 			c := NewGraphCache[string, string](time.Hour)
 			c.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: len(items)})
-			if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 1}); err != nil {
+			if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(items, hlc.Timestamp{WallNs: 1}, nil); err != nil {
 				b.Fatal(err)
 			}
 		}

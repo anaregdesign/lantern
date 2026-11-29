@@ -51,7 +51,7 @@ func openTarpTestRuntime(t *testing.T, dir string, capacity int) (*ServingRuntim
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.Close() })
-	return rt, rt.NewExecutor(nil)
+	return rt, rt.Executor()
 }
 
 func TestTarpRuntimeStartupCancellationLeavesFreshStoreUninitialized(t *testing.T) {

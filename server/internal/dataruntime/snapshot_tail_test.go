@@ -505,7 +505,7 @@ func TestSnapshotTailReceiptHandoffPreservesEnvelopeAndDuplicateGuards(t *testin
 				}
 				call.Items[i].ID = id
 			}
-			result, err := f.coordinator.Commit(t.Context(), call)
+			result, err := f.coordinator.commitEdgeDelete(t.Context(), call)
 			if err != nil {
 				return err
 			}
@@ -639,8 +639,8 @@ func TestSnapshotTailBudgetPrecedesAllocatingProjection(t *testing.T) {
 		name string
 		op   mutationlog.MutationOp
 	}{
-		{"graph Add", &graphAddEffectEnvelope{Mutation: mutation}},
-		{"mixed graph mutation", &graphMutationEnvelope{Mutation: mutation}},
+		{"graph Add", &graphAddEffectEnvelope{graphOnly: mutation}},
+		{"mixed graph mutation", &graphMutationEnvelope{admittedGraphHeader: admittedGraphHeader{wireSize: proto.Size(mutation)}}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			if _, err := subscribeMutationFrame(row.op); err == nil || errors.Is(err, mutationlog.ErrSubscriptionLost) {

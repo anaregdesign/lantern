@@ -19,7 +19,7 @@ import (
 
 type receiptContributionDeleteFixture struct {
 	receiptEdgeDeleteFixture
-	contribution *edgeContributionDeleteReceiptCoordinator
+	contribution *receiptCoordinator
 }
 
 func newReceiptContributionDeleteFixture(
@@ -27,10 +27,7 @@ func newReceiptContributionDeleteFixture(
 ) receiptContributionDeleteFixture {
 	t.Helper()
 	f := newReceiptEdgeDeleteFixtureWithLimits(t, wal, node, 32, 1<<20)
-	coordinator, err := newEdgeContributionDeleteReceiptCoordinator(f.service, f.coordinator.store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	coordinator := f.coordinator
 	return receiptContributionDeleteFixture{receiptEdgeDeleteFixture: f, contribution: coordinator}
 }
 
@@ -70,7 +67,7 @@ func TestReceiptEdgeContributionDeleteOriginalOutcomesAndRetry(t *testing.T) {
 		t.Fatal("initial contributions were not admitted")
 	}
 	call := receiptContributionDeleteCall(t, f.epoch, target, target, absent)
-	resp, err := f.contribution.Commit(context.Background(), call)
+	resp, err := f.contribution.commitEdgeContributionDelete(context.Background(), call)
 	if err != nil || resp.GetDeleted() != 1 ||
 		!reflect.DeepEqual(resp.GetExisted(), []bool{true, false, false}) {
 		t.Fatalf("original outcomes = %+v, %v", resp, err)
@@ -95,7 +92,7 @@ func TestReceiptEdgeContributionDeleteOriginalOutcomesAndRetry(t *testing.T) {
 				i, envelope.Receipts[i], want)
 		}
 	}
-	again, err := f.contribution.Commit(context.Background(), call)
+	again, err := f.contribution.commitEdgeContributionDelete(context.Background(), call)
 	if err != nil || !reflect.DeepEqual(again, resp) ||
 		f.log.Len() != 1 || f.service.LocalSeq(f.service.clock.NodeID()) != 1 {
 		t.Fatalf("duplicate retried result = %+v, %v; log=%d seq=%d",
@@ -104,7 +101,7 @@ func TestReceiptEdgeContributionDeleteOriginalOutcomesAndRetry(t *testing.T) {
 	changed := call
 	changed.Items = append([]receiptEdgeContributionDeleteItem(nil), call.Items...)
 	changed.Items[0].ContribID = graphcache.ContribID{0x83}
-	if _, err := f.contribution.Commit(context.Background(), changed); connect.CodeOf(err) != connect.CodeInvalidArgument {
+	if _, err := f.contribution.commitEdgeContributionDelete(context.Background(), changed); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("same operation ID with a different target = %v", err)
 	}
 }
@@ -185,7 +182,7 @@ func TestReceiptEdgeContributionDeleteWALAbortAndFailStop(t *testing.T) {
 				t.Fatal("initial Add rejected")
 			}
 			call := receiptContributionDeleteCall(t, f.epoch, target)
-			if _, err := f.contribution.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
+			if _, err := f.contribution.commitEdgeContributionDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
 				t.Fatalf("WAL failure = %v, want Unavailable", err)
 			}
 			if weight, live := f.cache.GetWeight("tail", "head"); !live || weight != 2 {
@@ -214,12 +211,12 @@ func TestReceiptEdgeContributionDeleteSnapshotKeepsFalseAndTombstone(t *testing.
 		Tail: "tail", Head: "absent", ContribID: graphcache.ContribID{0x80},
 	}
 	call := receiptContributionDeleteCall(t, f.epoch, target)
-	if resp, err := f.contribution.Commit(context.Background(), call); err != nil ||
+	if resp, err := f.contribution.commitEdgeContributionDelete(context.Background(), call); err != nil ||
 		!reflect.DeepEqual(resp.GetExisted(), []bool{false}) {
 		t.Fatalf("accepted absent-target Delete = %+v, %v", resp, err)
 	}
 	policy := receiptCapturePolicy(f.epoch)
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := f.service.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +272,7 @@ func TestReceiptEdgeContributionDeleteReplicationKeepsOriginalResultAndTombstone
 		t.Fatal("origin Add rejected")
 	}
 	call := receiptContributionDeleteCall(t, origin.epoch, target)
-	if resp, err := origin.contribution.Commit(context.Background(), call); err != nil || !resp.GetExisted()[0] {
+	if resp, err := origin.contribution.commitEdgeContributionDelete(context.Background(), call); err != nil || !resp.GetExisted()[0] {
 		t.Fatalf("origin accepted Delete = %+v, %v", resp, err)
 	}
 	wire, err := origin.log.RetainedEntries()[0].Op.(*edgeContributionDeleteReceiptEnvelope).ReplicationMutation()
@@ -317,7 +314,7 @@ func TestReceiptEdgeContributionDeleteReplicatedNoOpReprojectsLocally(t *testing
 		Tail: "tail", Head: "missing", ContribID: graphcache.ContribID{0x80},
 	}
 	call := receiptContributionDeleteCall(t, origin.epoch, target)
-	if response, err := origin.contribution.Commit(context.Background(), call); err != nil ||
+	if response, err := origin.contribution.commitEdgeContributionDelete(context.Background(), call); err != nil ||
 		!reflect.DeepEqual(response.GetExisted(), []bool{false}) {
 		t.Fatalf("origin absent-target result = %+v, %v", response, err)
 	}
@@ -354,7 +351,7 @@ func TestReceiptEdgeContributionDeleteRejectsMissingIdentityAndResult(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			call := receiptContributionDeleteCall(t, f.epoch, tc.key)
-			if _, err := f.contribution.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeInvalidArgument ||
+			if _, err := f.contribution.commitEdgeContributionDelete(context.Background(), call); connect.CodeOf(err) != connect.CodeInvalidArgument ||
 				f.log.Len() != 0 {
 				t.Fatalf("malformed identity = %v, log=%d", err, f.log.Len())
 			}

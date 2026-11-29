@@ -9,14 +9,13 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/tarp"
 )
 
 // RestoreGraphStorage reconstructs derived graph state and returns the writer
 // used to stage mutations into that same database.
 func RestoreGraphStorage(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB) (TarpGraphStager, error) {
-	rows, err := graphstorage.Rows()
+	rows, err := diskRows()
 	if err != nil {
 		return nil, err
 	}

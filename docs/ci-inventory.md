@@ -5,7 +5,7 @@ tools. For example, a change isolated to the Go CLI runs CLI tests, and an
 Offline release status edit checks text and links. An unknown change expands
 local unit coverage and hosted integration coverage. Explicit full qualification
 and the one-time policy adoption procedure are documented in
-[CONTRIBUTING](../CONTRIBUTING.md#before-every-git-push--local-quality-gate).
+[CONTRIBUTING](../CONTRIBUTING.md#local-checks-before-push).
 
 On pull requests and main, inspect the change selection in the Actions summary.
 Go modules retain their vet/build/race/coverage requirements when selected.
@@ -48,7 +48,7 @@ simulator runner also bounds build, launch and the overall attempt.
 
 ## Claims, inputs and invalidation — #1974
 
-Use this bounded map with the existing [local gate](../CONTRIBUTING.md#before-every-git-push--local-quality-gate)
+Use this bounded map with the existing [local gate](../CONTRIBUTING.md#local-checks-before-push)
 and [release procedure](../CONTRIBUTING.md#cutting-a-release-vxyz).
 An unrelated harness commit neither invalidates every product observation nor
 proves that an observation is reusable. Preserve product source/build inputs and

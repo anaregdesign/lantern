@@ -263,11 +263,8 @@ func TestPublicReceiptEdgeAddSurvivesDeleteAndRestart(t *testing.T) {
 	config := durableRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
 	install := func(t *testing.T, runtime *ServingRuntime) (*Executor, *Replication) {
 		t.Helper()
-		primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-		replication, err := runtime.NewReplication(primary)
-		if err != nil {
-			t.Fatal(err)
-		}
+		primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+		replication := runtime.Replication()
 		if err := runtime.CertifyInstallation(primary, replication); err != nil {
 			t.Fatal(err)
 		}
@@ -506,16 +503,13 @@ func TestPublicReceiptEdgeAddValidationAndConflicts(t *testing.T) {
 func TestReceiptEdgeAddCapacityAndWALFailureArePreMutation(t *testing.T) {
 	t.Run("Intrinsic WAL capacity", func(t *testing.T) {
 		f := newReceiptEdgeDeleteFixtureWithLimits(t, nil, hlc.NodeID{0x60}, 2, 1<<20)
-		coordinator, err := newEdgeAddReceiptCoordinator(f.service, f.coordinator.store)
-		if err != nil {
-			t.Fatal(err)
-		}
+		coordinator := f.coordinator
 		call := receiptEdgeAddTestCall(t, f.epoch, 0x30, &pb.Edge{
 			Tail:   "oversized",
 			Head:   strings.Repeat("x", receiptVertexWALMaxBytes),
 			Weight: 1,
 		})
-		if _, err := coordinator.Commit(t.Context(), call); connect.CodeOf(err) != connect.CodeResourceExhausted ||
+		if _, err := coordinator.commitEdgeAdd(t.Context(), call); connect.CodeOf(err) != connect.CodeResourceExhausted ||
 			!errors.Is(err, errReceiptEdgeAddWireCapacity) {
 			t.Fatalf("intrinsic capacity rejection = %v, want ResourceExhausted", err)
 		}
@@ -527,15 +521,12 @@ func TestReceiptEdgeAddCapacityAndWALFailureArePreMutation(t *testing.T) {
 
 	t.Run("Store capacity", func(t *testing.T) {
 		f := newReceiptEdgeDeleteFixtureWithLimits(t, nil, hlc.NodeID{0x61}, 1, 1<<20)
-		coordinator, err := newEdgeAddReceiptCoordinator(f.service, f.coordinator.store)
-		if err != nil {
-			t.Fatal(err)
-		}
+		coordinator := f.coordinator
 		call := receiptEdgeAddTestCall(t, f.epoch, 0x31,
 			&pb.Edge{Tail: "a", Head: "b", Weight: 1},
 			&pb.Edge{Tail: "c", Head: "d", Weight: 1},
 		)
-		if _, err := coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		if _, err := coordinator.commitEdgeAdd(context.Background(), call); connect.CodeOf(err) != connect.CodeResourceExhausted {
 			t.Fatalf("capacity rejection = %v, want ResourceExhausted", err)
 		}
 		if _, live := f.cache.GetWeight("a", "b"); live || f.log.Len() != 0 ||
@@ -553,15 +544,12 @@ func TestReceiptEdgeAddCapacityAndWALFailureArePreMutation(t *testing.T) {
 			}
 			return nil
 		}))
-		coordinator, err := newEdgeAddReceiptCoordinator(f.service, f.coordinator.store)
-		if err != nil {
-			t.Fatal(err)
-		}
+		coordinator := f.coordinator
 		f.cache.AddEdgeWithExpiration("a", "b", 10, time.Now().Add(time.Hour))
 		call := receiptEdgeAddTestCall(t, f.epoch, 0x32,
 			&pb.Edge{Tail: "a", Head: "b", Weight: 2},
 		)
-		if _, err := coordinator.Commit(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
+		if _, err := coordinator.commitEdgeAdd(context.Background(), call); connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("definite WAL abort = %v, want Unavailable", err)
 		}
 		if weight, live := f.cache.GetWeight("a", "b"); !live || weight != 10 ||
@@ -571,7 +559,7 @@ func TestReceiptEdgeAddCapacityAndWALFailureArePreMutation(t *testing.T) {
 				weight, live, f.log.Len(), f.coordinator.store.Stats().Entries,
 				f.service.receiptCommitFaulted)
 		}
-		response, err := coordinator.Commit(context.Background(), call)
+		response, err := coordinator.commitEdgeAdd(context.Background(), call)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -588,7 +576,7 @@ func TestReceiptEdgeAddFrameAdmissionIsPrePublication(t *testing.T) {
 	const itemCount = 16
 	type prepared struct {
 		fixture     receiptEdgeDeleteFixture
-		coordinator *edgeAddReceiptCoordinator
+		coordinator *receiptCoordinator
 		call        receiptEdgeAddCall
 	}
 	prepare := func(t *testing.T, node, seed byte) prepared {
@@ -596,10 +584,7 @@ func TestReceiptEdgeAddFrameAdmissionIsPrePublication(t *testing.T) {
 		f := newReceiptEdgeDeleteFixtureWithLimits(
 			t, nil, hlc.NodeID{node}, itemCount*2, 1<<20,
 		)
-		coordinator, err := newEdgeAddReceiptCoordinator(f.service, f.coordinator.store)
-		if err != nil {
-			t.Fatal(err)
-		}
+		coordinator := f.coordinator
 		edges := make([]*pb.Edge, itemCount)
 		for i := range edges {
 			tail := string(rune('a'+i)) + strings.Repeat("k", 48)
@@ -623,7 +608,7 @@ func TestReceiptEdgeAddFrameAdmissionIsPrePublication(t *testing.T) {
 	}
 
 	reference := prepare(t, 0x66, 0x41)
-	if _, err := reference.coordinator.Commit(t.Context(), reference.call); err != nil {
+	if _, err := reference.coordinator.commitEdgeAdd(t.Context(), reference.call); err != nil {
 		t.Fatal(err)
 	}
 	envelope := reference.fixture.log.RetainedEntries()[0].Op.(*graphAddEffectEnvelope)
@@ -644,11 +629,10 @@ func TestReceiptEdgeAddFrameAdmissionIsPrePublication(t *testing.T) {
 	}
 
 	rejected := prepare(t, 0x67, 0x42)
-	rejected.fixture.service.replicationFrameCertified = true
-	rejected.fixture.service.replicationSendMaxBytes = maximalSize - 1
+	rejected.fixture.service.frames = &certifiedReplicationFrames{maxBytes: maximalSize - 1}
 	beforeGraph := rejected.fixture.cache.SnapshotReplication()
 	canonicalizeReceiptReplicationSnapshot(&beforeGraph)
-	_, err = rejected.coordinator.Commit(t.Context(), rejected.call)
+	_, err = rejected.coordinator.commitEdgeAdd(t.Context(), rejected.call)
 	if connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("origin Add at maximal max-1 = %v, want ResourceExhausted", err)
 	}
@@ -671,9 +655,8 @@ func TestReceiptEdgeAddFrameAdmissionIsPrePublication(t *testing.T) {
 	}
 
 	exact := prepare(t, 0x68, 0x43)
-	exact.fixture.service.replicationFrameCertified = true
-	exact.fixture.service.replicationSendMaxBytes = maximalSize
-	if _, err := exact.coordinator.Commit(t.Context(), exact.call); err != nil {
+	exact.fixture.service.frames = &certifiedReplicationFrames{maxBytes: maximalSize}
+	if _, err := exact.coordinator.commitEdgeAdd(t.Context(), exact.call); err != nil {
 		t.Fatalf("origin Add at exact maximal bound: %v", err)
 	}
 
@@ -684,15 +667,8 @@ func TestReceiptEdgeAddFrameAdmissionIsPrePublication(t *testing.T) {
 	follower := newReceiptEdgeDeleteFixtureWithLimits(
 		t, nil, hlc.NodeID{0x69}, itemCount*2, 1<<20,
 	)
-	followerAdd, err := newEdgeAddReceiptCoordinator(
-		follower.service,
-		follower.coordinator.store,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	follower.service.replicationFrameCertified = true
-	follower.service.replicationSendMaxBytes = maximalSize - 1
+	followerAdd := follower.coordinator
+	follower.service.frames = &certifiedReplicationFrames{maxBytes: maximalSize - 1}
 	err = follower.service.ApplyMutation(t.Context(), wire)
 	if connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("follower Add at maximal max-1 = %v, want ResourceExhausted", err)
@@ -718,7 +694,7 @@ func TestReceiptEdgeAddFrameAdmissionIsPrePublication(t *testing.T) {
 		t.Fatalf("rejected follower Add status = %v, %v", status, err)
 	}
 
-	follower.service.replicationSendMaxBytes = maximalSize
+	follower.service.frames.maxBytes = maximalSize
 	if err := follower.service.ApplyMutation(t.Context(), wire); err != nil {
 		t.Fatalf("follower Add retry at exact maximal bound: %v", err)
 	}
@@ -742,15 +718,12 @@ func TestReceiptEdgeAddFrameAdmissionIsPrePublication(t *testing.T) {
 
 func TestReceiptEdgeAddFollowerUsesLocalProjectionAndRelaysEvidence(t *testing.T) {
 	source := newReceiptEdgeDeleteFixtureWithLimits(t, nil, hlc.NodeID{0x71}, 16, 1<<20)
-	sourceAdd, err := newEdgeAddReceiptCoordinator(source.service, source.coordinator.store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sourceAdd := source.coordinator
 	call := receiptEdgeAddTestCall(t, source.epoch, 0x41,
 		&pb.Edge{Tail: "tail", Head: "head", Weight: 4,
 			Expiration: timestamppb.New(time.Now().Add(time.Hour))},
 	)
-	response, err := sourceAdd.Commit(context.Background(), call)
+	response, err := sourceAdd.commitEdgeAdd(context.Background(), call)
 	if err != nil || response.GetEffectiveWeights()[0] != 4 {
 		t.Fatalf("source commit = %+v, %v", response, err)
 	}
@@ -761,10 +734,7 @@ func TestReceiptEdgeAddFollowerUsesLocalProjectionAndRelaysEvidence(t *testing.T
 	}
 
 	follower := newReceiptEdgeDeleteFixtureWithLimits(t, nil, hlc.NodeID{0x72}, 16, 1<<20)
-	followerAdd, err := newEdgeAddReceiptCoordinator(follower.service, follower.coordinator.store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	followerAdd := follower.coordinator
 	status, _, err := followerAdd.Lookup(call.Items[0].ID, time.Now())
 	if err != nil || status != mutationreceipt.NotYetObserved {
 		t.Fatalf("unconverged status = %v, %v, want NotYetObserved", status, err)
@@ -804,10 +774,7 @@ func TestReceiptEdgeAddFollowerUsesLocalProjectionAndRelaysEvidence(t *testing.T
 	}
 
 	third := newReceiptEdgeDeleteFixtureWithLimits(t, nil, hlc.NodeID{0x73}, 16, 1<<20)
-	thirdAdd, err := newEdgeAddReceiptCoordinator(third.service, third.coordinator.store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	thirdAdd := third.coordinator
 	if err := third.service.ApplyMutation(context.Background(), relayWire); err != nil {
 		t.Fatal(err)
 	}
@@ -833,7 +800,7 @@ func TestReceiptEdgeAddCombinedBaselineSuffixRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
 	if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
 		t.Fatal(err)
 	}
@@ -872,18 +839,15 @@ func TestReceiptEdgeAddCombinedBaselineSuffixRestart(t *testing.T) {
 				Kind: mutationreceipt.AddEdge, Digest: digest,
 				HasContrib: true, ContribID: receiptContrib,
 			},
-			Result:         receiptEdgeAddResults([]float32{6})[0],
+			Result:         receiptEdgeAddResults([]graphcache.EdgeAddOutcome{{Effective: 6}})[0],
 			DeadlineMillis: issued.Add(config.Receipt.Retention).UnixMilli(),
 		}},
 	}
-	envelope.Mutation = receiptEdgeAddMutation(envelope)
+
 	if err := validateGraphAddEffectEnvelope(envelope); err != nil {
 		t.Fatal(err)
 	}
-	rep, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rep := runtime.Replication()
 	if err = runtime.CertifyInstallation(primary, rep); err != nil {
 		t.Fatal(err)
 	}
@@ -1001,14 +965,11 @@ func TestReceiptEdgeAddRetiredEpochStatusContinuity(t *testing.T) {
 		hlc.NodeID{0x91},
 		oldConfig,
 	)
-	oldAdd, err := newEdgeAddReceiptCoordinator(old.service, old.coordinator.store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	oldAdd := old.coordinator
 	call := receiptEdgeAddTestCall(t, old.epoch, 0x51,
 		&pb.Edge{Tail: "retired", Head: "edge", Weight: 9},
 	)
-	if _, err := oldAdd.Commit(t.Context(), call); err != nil {
+	if _, err := oldAdd.commitEdgeAdd(t.Context(), call); err != nil {
 		t.Fatal(err)
 	}
 

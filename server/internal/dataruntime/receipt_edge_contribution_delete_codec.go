@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -186,7 +185,7 @@ func decodeReceiptEdgeContributionDeleteWAL(raw []byte) (mutationlog.MutationOp,
 	if r.bad || r.remaining() != 0 {
 		return nil, receiptEdgeContributionDeleteWALError("truncated or trailing bytes")
 	}
-	e.Mutation = receiptEdgeContributionDeleteWALMutation(e)
+
 	if _, err := validateReceiptEdgeContributionDeleteWALEnvelope(e); err != nil {
 		return nil, err
 	}
@@ -299,15 +298,10 @@ func validateReceiptEdgeContributionDeleteWALEnvelope(
 	if size > receiptEdgeContributionDeleteWALMaxBytes {
 		return 0, receiptEdgeContributionDeleteWALCapacityError()
 	}
-	if !proto.Equal(e.Mutation, receiptEdgeContributionDeleteWALMutation(e)) {
-		return 0, receiptEdgeContributionDeleteWALError("graph projection drift")
-	}
 	return size, nil
 }
 
-func receiptEdgeContributionDeleteWALMutation(
-	e *edgeContributionDeleteReceiptEnvelope,
-) *pb.Mutation {
+func (e *edgeContributionDeleteReceiptEnvelope) GraphMutation() *pb.Mutation {
 	accepted := make([]*pb.EdgeContributionKey, len(e.Accepted))
 	for i, item := range e.Accepted {
 		accepted[i] = receiptEdgeContributionDeleteWireKey(item.Key)

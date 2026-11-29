@@ -118,7 +118,7 @@ func validateSubscribeReceiptEnvelope(m *pb.Mutation) (bool, error) {
 // before they occupy the log's live subscriber buffer. An untrusted or
 // receipt-bearing entry stays on the ordinary validation path.
 func (s *Replication) cursorEntryFilter(cursor map[string]uint64) func(mutationlog.Entry) bool {
-	if !s.replicationFrameCertified || s.receiptSnapshotRequired || len(cursor) == 0 {
+	if s.frames == nil || s.receiptSnapshotRequired || len(cursor) == 0 {
 		return nil
 	}
 	return func(entry mutationlog.Entry) bool {
@@ -155,17 +155,16 @@ type SearchConfigFingerprintProvider interface {
 // Executor.WithReplication wired into the write path, so
 // subscribers see every successfully appended mutation in seq order.
 type Replication struct {
-	namespaceFormat           string
-	log                       *mutationlog.Log
-	backend                   Backend
-	clock                     *hlc.Clock
-	runtime                   *ServingRuntime
-	replicationSendMaxBytes   int
-	replicationFrameCertified bool
-	metrics                   SubscribeMetrics
-	logger                    *slog.Logger
-	origins                   OriginStatesProvider
-	search                    SearchConfigFingerprintProvider
+	namespaceFormat string
+	log             *mutationlog.Log
+	backend         Backend
+	clock           *hlc.Clock
+	runtime         *ServingRuntime
+	frames          *certifiedReplicationFrames
+	metrics         SubscribeMetrics
+	logger          *slog.Logger
+	origins         OriginStatesProvider
+	search          SearchConfigFingerprintProvider
 	// Set before serving any receipt-capable write. It is deliberately a
 	// lifetime latch: a graph-only Snapshot may never certify receipt state,
 	// including after receipt log entries have been evicted.
@@ -214,6 +213,12 @@ func (s *Replication) WithLogger(l *slog.Logger) *Replication {
 // Unavailable). Wired in production by passing the Executor
 // instance — its OriginStates() method satisfies the interface.
 func (s *Replication) WithOriginStates(p OriginStatesProvider) *Replication {
+	if s.runtime != nil {
+		if p != s.runtime.primary {
+			panic("cannot replace serving runtime origin owner")
+		}
+		return s
+	}
 	s.origins = p
 	if provider, ok := p.(interface{ DataNamespaceFormat() string }); ok {
 		s.namespaceFormat = provider.DataNamespaceFormat()
@@ -234,15 +239,24 @@ func (s *Replication) WithSearchConfig(p SearchConfigFingerprintProvider) *Repli
 // falling back to a graph-only image. Production durable-runtime
 // certification uses ConfigureReceiptSnapshot instead.
 func (s *Replication) WithReceiptSnapshotRequired() *Replication {
+	if s.receiptSnapshotRequired {
+		return s
+	}
+	if s.frames != nil {
+		panic("cannot change the certified runtime Snapshot format")
+	}
 	s.receiptSnapshotRequired = true
 	return s
 }
 
 // ConfigureReceiptSnapshot latches receipt-continuity mode and installs the
 // exact executor-owned whole-state source used by the private archive producer.
-// Configuration happens before serving. A failed or duplicate configuration
+// Configuration happens before certification. A failed initial configuration
 // leaves the service latched so it can never silently downgrade to graph-only.
 func (s *Replication) ConfigureReceiptSnapshot(source *ReceiptWholeStateSource, policy mutationreceipt.Config) error {
+	if s.frames != nil {
+		return errors.New("cannot reconfigure the certified runtime Snapshot source")
+	}
 	s.receiptSnapshotRequired = true
 	if s.receiptSnapshotSource != nil {
 		return errors.New("receipt Snapshot source is already configured")
@@ -496,8 +510,8 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 					return connect.NewError(connect.CodeInternal, err)
 				}
 			}
-			if s.replicationFrameCertified {
-				if _, err := validateReplicationFrameSize(entry.Op, s.replicationSendMaxBytes); err != nil {
+			if s.frames != nil {
+				if _, err := validateReplicationFrameSize(entry.Op, s.frames.maxBytes); err != nil {
 					l := s.loggerOrDefault()
 					l.Error("replication: certified mutation exceeds send limit",
 						slog.Uint64("seq", entry.Seq),

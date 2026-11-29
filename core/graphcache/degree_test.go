@@ -209,13 +209,7 @@ func TestGraphCache_TopVerticesByDegree_LiveVisibility(t *testing.T) {
 	}
 }
 
-// TestGraphCache_TopVerticesByDegree_ConcurrentWrites guards the two-phase
-// IN/BOTH walk (#920): degree accumulation runs outside c.mu, so it must be
-// race-free against concurrent edge writes/deletes and always return a
-// well-formed bounded result. On the pre-#920 single-lock implementation this
-// test passes trivially (writers just stall); after #920 it is the -race guard
-// for the unlocked accumulation phase, where the captured *weight pointers are
-// read while a concurrent mutator may be adding or deleting the same buckets.
+// Concurrent ranking and writes must make progress and return bounded results.
 func TestGraphCache_TopVerticesByDegree_ConcurrentWrites(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
 	c.EnablePrefixIndex(identityExtract)
@@ -260,14 +254,8 @@ func TestGraphCache_TopVerticesByDegree_ConcurrentWrites(t *testing.T) {
 	wg.Wait()
 }
 
-// BenchmarkTopVerticesByDegree_InNarrowPrefix measures the IN walk (#920) over a
-// wide graph whose bulk of edges do NOT touch the ranked prefix. It is the
-// allocation-profile evidence for the two-phase refactor: the per-candidate
-// value-typed accumulator drops the per-candidate pointer allocation, and only
-// the candidate-incident buckets are captured across the unlocked phase (not the
-// whole edge table). ns/op stays O(E) — every bucket is still visited under the
-// lock to test candidacy — but that walk no longer holds c.mu during the
-// weight snapshots. Record allocs/op before/after in the PR body.
+// The IN walk scans all retained pairs but folds only candidate-incident
+// weights and stores one accumulator per candidate.
 func BenchmarkTopVerticesByDegree_InNarrowPrefix(b *testing.B) {
 	c := NewGraphCache[string, string](time.Minute)
 	c.EnablePrefixIndex(identityExtract)

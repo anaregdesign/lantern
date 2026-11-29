@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -35,44 +36,30 @@ func scanOrderedSources(ctx context.Context, snap *tarp.Snapshot, bounds scanBou
 					return
 				}
 			}
-			tuple, err := sourceTupleCodec.Decode(row.Key)
-			if err != nil {
-				yield(orderedSource{}, fmt.Errorf("%w: decode source key: %w", ErrInvalidRow, err))
-				return
-			}
-			id, err := sourceIdentity(tuple)
+			tuple, entry, err := decodeSourceRow(row)
 			if err != nil {
 				yield(orderedSource{}, err)
 				return
 			}
-			value, err := decodeAdd(row.Value)
-			if err != nil {
-				yield(orderedSource{}, err)
-				return
-			}
-			if !yield(orderedSource{tuple.Edge.Tail, tuple.Edge.Head, SourceEntry{id, value}}, nil) {
+			if !yield(orderedSource{tuple.Edge.Tail, tuple.Edge.Head, entry}, nil) {
 				return
 			}
 		}
 	}
 }
 
-// EdgeBucket groups a committed header with all of its retained Add rows.
+// EdgeBucket groups a committed header with all of its weighted sources.
 // Sources is borrowed until the caller advances the iterator.
 type EdgeBucket[K comparable] struct {
 	EdgeEntry[K]
 	Sources []SourceEntry
 }
 
-// RetainedDetail folds every retained source, including those whose deadline
+// RetainedSummary folds every retained source, including those whose deadline
 // passed after commit. The caller supplies scratch storage reusable across
 // buckets; the returned slice contains the sorted entries.
-func (b EdgeBucket[K]) RetainedDetail(scratch []SourceEntry) (EdgeDetail, []SourceEntry) {
-	scratch = scratch[:0]
-	if b.Edge.Base != nil {
-		scratch = append(scratch, SourceEntry{Source: *b.Edge.Base})
-	}
-	scratch = append(scratch, b.Sources...)
+func (b EdgeBucket[K]) RetainedSummary(scratch []SourceEntry) (graph.EdgeSummary, []SourceEntry) {
+	scratch = append(scratch[:0], b.Sources...)
 	return foldSources(scratch), scratch
 }
 
@@ -164,8 +151,8 @@ func (r *Rows[K, V]) FoldedEdges(ctx context.Context, snap *tarp.Snapshot, gen u
 			return
 		}
 		if ready {
-			err := r.walkOrderedEdges(ctx, snap, gen, tailPrefix, now, false, func(entry EdgeEntry[K], detail EdgeDetail, _ edgeRecoveryStats) bool {
-				return !detail.Found || yield(FoldedEdge[K]{entry.Key, detail}, nil)
+			err := r.walkOrderedEdges(ctx, snap, gen, tailPrefix, now, false, func(entry EdgeEntry[K], summary graph.EdgeSummary, _ edgeRecoveryStats) bool {
+				return summary.Weight == 0 || yield(FoldedEdge[K]{entry.Key, sourceDetail(summary)}, nil)
 			})
 			if err != nil {
 				yield(FoldedEdge[K]{}, err)
@@ -178,20 +165,20 @@ func (r *Rows[K, V]) FoldedEdges(ctx context.Context, snap *tarp.Snapshot, gen u
 				yield(FoldedEdge[K]{}, err)
 				return
 			}
-			scratch = liveBase(scratch, bucket.Edge, now)
+			scratch = scratch[:0]
 			for _, source := range bucket.Sources {
 				if cache.IsLiveAt(source.Source.Expiration, now) {
 					scratch = append(scratch, source)
 				}
 			}
-			if d := foldSources(scratch); d.Found && !yield(FoldedEdge[K]{bucket.Key, d}, nil) {
+			if d := sourceDetail(foldSources(scratch)); d.Found && !yield(FoldedEdge[K]{bucket.Key, d}, nil) {
 				return
 			}
 		}
 	}
 }
 
-func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix string, now time.Time, recovery bool, yield func(EdgeEntry[K], EdgeDetail, edgeRecoveryStats) bool) error {
+func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix string, now time.Time, recovery bool, yield func(EdgeEntry[K], graph.EdgeSummary, edgeRecoveryStats) bool) error {
 	order, err := familyPrefix(gen, sourceOrderFamily)
 	if err != nil {
 		return err
@@ -223,11 +210,12 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		fold := edgeSourceFold{base: edge.Base, now: now}
+		fold := edgeSourceFold{now: now}
 		var stats edgeRecoveryStats
 		if recovery {
 			fold.recovery = &stats
 		}
+		primary := sourceKeyBuffer(bucket)
 		for has && scanErr == nil {
 			if !bytes.HasPrefix(physical, bucket) {
 				if bytes.Compare(physical, bucket) < 0 {
@@ -235,11 +223,7 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 				}
 				break
 			}
-			ordered, err := decodeSourceOrderKey(physical)
-			if err != nil {
-				return err
-			}
-			if err := fold.add(snap, ordered, edge.LastOrdinal, nil); err != nil {
+			if err := fold.add(snap, primary, physical[len(bucket):], edge.LastOrdinal, nil); err != nil {
 				return err
 			}
 			physical, scanErr, has = next()
@@ -251,7 +235,7 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		detail := fold.finish()
+		detail := fold.live
 		if !yield(EdgeEntry[K]{key, edge}, detail, stats) {
 			return nil
 		}

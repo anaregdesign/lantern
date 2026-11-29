@@ -4,16 +4,21 @@ import (
 	"context"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/tarp"
 )
 
-// The cold loader returns ordered aggregates for a time sample or raw
-// values when a writer needs to edit the bucket.
-type storedWeight struct {
-	values []weightValue
-	sum    float32
-	latest time.Time
+// A cold read folds sources on disk. Only edits and decomposition requests
+// need an owned slice of payloads.
+type weightReader interface {
+	summaryAt(time.Time) (graph.EdgeSummary, error)
+	values() ([]weightValue, error)
+}
+
+type storedEdgeReader[S comparable, T any] struct {
+	store *storageResidency[S, T]
+	key   graphstore.EdgeKey[S]
 }
 
 // bindWeight installs a cold bucket descriptor after its exact contents have
@@ -26,97 +31,105 @@ func (s *storageResidency[S, T]) bindWeight(key graphstore.EdgeKey[S], w *weight
 		return
 	}
 	w.storedSummaryInvalid = false
-	w.storedCount = len(w.values)
-	w.storedSum = w.sum
-	w.storedLatest = time.Time{}
+	w.stored = graph.EdgeSummary{}
 	w.changes = nil
-	w.storedExplicit = false
-	w.storedExpiry = time.Time{}
 	for _, v := range w.values {
-		w.storedExplicit = w.storedExplicit || !v.contribID.IsZero()
-		if v.expiration.After(w.storedLatest) {
-			w.storedLatest = v.expiration
-		}
-		if !v.expiration.IsZero() && (w.storedExpiry.IsZero() || v.expiration.Before(w.storedExpiry)) {
-			w.storedExpiry = v.expiration
-		}
+		w.stored.AddSource(v.value, v.expiration, !v.contribID.IsZero())
 	}
+	// The resident aggregate is authoritative until publication, including its exact float32 bits.
+	w.stored.Weight = w.sum
 	s.bindWeightLoader(key, w)
+}
+
+// projectStoredBucket installs the retained summary only. The durable planner
+// already computed the result on its pinned cut, independently of residency.
+func (s *storageResidency[S, T]) projectStoredBucket(key graphstore.EdgeKey[S], header graphstore.Edge, summary graph.EdgeSummary) *weight {
+	if summary.Count == 0 {
+		return nil
+	}
+	bucket := &weight{lastHLC: header.HLC, lastOrdinal: header.LastOrdinal, sum: summary.Weight, minExp: summary.Earliest, lastFlushLen: summary.Count, stored: summary}
+	s.bindWeightLoader(key, bucket)
+	return bucket
 }
 
 // Caller owns the bucket lock or a newly allocated, unpublished bucket.
 func (s *storageResidency[S, T]) bindWeightLoader(key graphstore.EdgeKey[S], w *weight) {
 	w.cold = true
 	w.values = nil
-	if w.load != nil {
-		return
+	if w.reader == nil {
+		w.reader = &storedEdgeReader[S, T]{store: s, key: key}
 	}
-	w.load = func(summaryAt *time.Time) (storedWeight, error) {
-		var state storedWeight
-		err := s.db.WithCommittedSnapshot(func(g uint64, snap *tarp.Snapshot) error {
-			e, found, err := s.rows.GetEdge(snap, g, key)
+}
+
+func (r *storedEdgeReader[S, T]) read(visit func(uint64, *tarp.Snapshot, graphstore.Edge) error) error {
+	err := r.store.db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		header, found, err := r.store.rows.GetEdge(snap, gen, r.key)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return graphstore.ErrInvalidRow
+		}
+		return visit(gen, snap, header)
+	})
+	if err != nil {
+		return r.store.fence(err)
+	}
+	return nil
+}
+
+func (r *storedEdgeReader[S, T]) summaryAt(now time.Time) (graph.EdgeSummary, error) {
+	var summary graph.EdgeSummary
+	err := r.read(func(gen uint64, snap *tarp.Snapshot, header graphstore.Edge) error {
+		var err error
+		edge := graphstore.EdgeEntry[S]{Key: r.key, Edge: header}
+		summary, err = r.store.rows.LiveSourceSummary(context.Background(), snap, gen, edge, now, r.store.sourceOrderVerified.Load())
+		return err
+	})
+	return summary, err
+}
+
+func (r *storedEdgeReader[S, T]) values() ([]weightValue, error) {
+	var values []weightValue
+	err := r.read(func(gen uint64, snap *tarp.Snapshot, header graphstore.Edge) error {
+		for row, err := range r.store.rows.Sources(context.Background(), snap, gen, r.key) {
 			if err != nil {
 				return err
 			}
-			if !found {
+			if row.ID.Ordinal > header.LastOrdinal {
 				return graphstore.ErrInvalidRow
 			}
-			if summaryAt != nil {
-				summary, err := s.rows.SummarizeEdgeSources(context.Background(), snap, g, key, e, *summaryAt, nil)
-				state.sum, state.latest = summary.Weight, summary.Latest
-				return err
-			}
-			if base := e.Base; base != nil {
-				state.values = append(state.values, weightValue{value: base.Weight, expiration: base.Expiration, hlc: base.HLC, derivedAggregate: base.DerivedAggregate})
-			}
-			for row, err := range s.rows.Sources(context.Background(), snap, g, key) {
-				if err != nil {
-					return err
-				}
-				if row.ID.Ordinal > e.LastOrdinal {
-					return graphstore.ErrInvalidRow
-				}
-				src := row.Source
-				state.values = append(state.values, weightValue{value: src.Weight, expiration: src.Expiration, hlc: src.HLC, contribID: row.ID.ContribID, ordinal: row.ID.Ordinal})
-			}
-			return nil
-		})
-		if err != nil {
-			return storedWeight{}, s.fence(err)
+			values = append(values, weightFromSource(row))
 		}
-		return state, nil
-	}
+		return nil
+	})
+	return values, err
 }
 
-// A read borrows one bucket for its duration. A writer retains the loaded
-// rows until the graph/relay commit succeeds or its staged candidate aborts.
-func (w *weight) loadLocked(now time.Time) bool {
-	if !w.cold || w.values != nil {
-		return true
+func (w *weight) coldSummaryLocked(now time.Time) (graph.EdgeSummary, error) {
+	if !w.storedSummaryInvalid && (w.stored.Earliest.IsZero() || now.Before(w.stored.Earliest)) {
+		return w.stored, nil
 	}
-	state, err := w.load(nil)
-	if err != nil {
-		return false
-	}
-	w.values = state.values
+	return w.reader.summaryAt(now)
+}
+
+// beginEdit owns the retained rows and journals only identities changed by this edit.
+func (w *weight) beginEdit(values []weightValue, now time.Time) {
+	w.values = values
+	w.changes = make(sourceChanges)
 	w.needsSort = true
+	w.cold = false
 	w.flushLockedAt(now)
-	return true
-}
-
-func (w *weight) releaseReadLocked() {
-	if w.cold {
-		w.values = nil
-	}
 }
 
 func (w *weight) editLocked(now time.Time) bool {
-	if w.cold {
-		w.changes = make(sourceChanges)
+	if !w.cold {
+		return true
 	}
-	if !w.loadLocked(now) {
+	values, err := w.reader.values()
+	if err != nil {
 		return false
 	}
-	w.cold = false
+	w.beginEdit(values, now)
 	return true
 }

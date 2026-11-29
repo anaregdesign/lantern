@@ -151,6 +151,8 @@ func (c *GraphCache[S, T]) snapshotCausalBarriersRLocked() CausalBarrierSnapshot
 func (c *GraphCache[S, T]) SnapshotReplication() ReplicationSnapshot[S, T] {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.edges.pinWeights()
+	defer c.edges.unpinWeights()
 	now := time.Now()
 	c.migrateExpiredVertexHLCToBarriersLocked(now)
 	c.migrateExpiredEdgeHLCToBarriersLocked(now)
@@ -354,14 +356,14 @@ func (c *GraphCache[S, T]) snapshotVerticesRLocked(now time.Time) []SnapshotVert
 // Memory cost is O(E + sum of bucket sizes); same scope rationale as
 // SnapshotVertices.
 func (c *GraphCache[S, T]) SnapshotEdges() []SnapshotEdge[S] {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lockGraphRead()
+	defer c.unlockGraphRead()
 	return c.snapshotEdgesRLocked(time.Now())
 }
 
 // snapshotEdgesRLocked materialises every live edge as of now. The caller
 // must hold c.mu (read lock suffices — rangeBuckets takes the edgeCache
-// RLock, snapshotEntry the per-weight mutex, and edgeEndpointsLive the
+// RLock, snapshotEntry the per-weight mutex, and HasAt the
 // inner vertex-cache lock; nothing here mutates).
 func (c *GraphCache[S, T]) snapshotEdgesRLocked(now time.Time) []SnapshotEdge[S] {
 	return c.snapshotEdgesModeRLocked(now, true)
@@ -375,7 +377,7 @@ func (c *GraphCache[S, T]) snapshotEdgesModeRLocked(now time.Time, requireLiveEn
 			return true
 		}
 		// Referential closure (#750): a snapshot must not stream an edge whose
-		// tail or head vertex is not live. vertices.Has hides
+		// tail or head vertex is not live. vertices.HasAt hides
 		// expired-but-not-flushed endpoints without any prior flush (#843), so
 		// no path leaks a dangling edge to a deleted or expired vertex ahead
 		// of the GC sweep.
@@ -406,14 +408,7 @@ func (c *GraphCache[S, T]) snapshotEdgesModeRLocked(now time.Time, requireLiveEn
 // set that never co-existed; SnapshotGraph closes that window, which is
 // what a whole-graph backup/restore needs.
 //
-// Since #843 the pass holds c.mu as a READ lock: every mutator that can
-// change the vertex or edge SETS takes c.mu.Lock, so set-level
-// point-in-time consistency is identical to the historical write-lock pass
-// — while concurrent readers keep serving. The one non-excluded writer is
-// the lock-free hot-edge weight append (tryAddExistingEdgeContrib), which
-// never held c.mu under the old write lock either: it cannot change the
-// edge set, and per-bucket atomicity is provided by the weight's own mutex,
-// so the race surface is unchanged.
+// Concurrent readers share the graph and weight cut.
 //
 // The returned slices are independent of the cache and safe to iterate
 // without further locking. Expired vertices and fully-decayed edges are
@@ -422,8 +417,8 @@ func (c *GraphCache[S, T]) snapshotEdgesModeRLocked(now time.Time, requireLiveEn
 // bounded, infrequent operations (backup, replication bootstrap), not hot
 // read paths.
 func (c *GraphCache[S, T]) SnapshotGraph() GraphSnapshot[S, T] {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lockGraphRead()
+	defer c.unlockGraphRead()
 	now := time.Now()
 	return GraphSnapshot[S, T]{
 		Vertices: c.snapshotVerticesRLocked(now),

@@ -61,7 +61,7 @@ func wireReceiptVertexPutFixture(t testing.TB) *vertexPutReceiptEnvelope {
 		Origin: origin, OriginSeq: 3, HLC: stamp,
 		Epoch: epoch, PolicyFingerprint: [32]byte{0x51}, IfAbsent: true,
 		Original: original,
-		Accepted: []graphcache.IndexedVertexPut[string, *pb.Vertex]{{
+		Accepted: []admittedVertexPut{{
 			Index: 0, Outcome: graphcache.PutOutcomeAppliedAndLive,
 			Item: graphcache.VertexItem[string, *pb.Vertex]{
 				Key: "accepted", Value: proto.Clone(original[0]).(*pb.Vertex),
@@ -70,7 +70,7 @@ func wireReceiptVertexPutFixture(t testing.TB) *vertexPutReceiptEnvelope {
 		}},
 		Receipts: receipts,
 	}
-	envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 	return envelope
 }
 
@@ -82,7 +82,7 @@ func TestReceiptVertexPutFrameSizeMatchesWire(t *testing.T) {
 		{name: "live and condition-not-met"},
 		{name: "expired barrier", adjust: func(t *testing.T, e *vertexPutReceiptEnvelope) {
 			e.Receipts[0].Result[0] = byte(pb.PutOutcome_PUT_OUTCOME_EXPIRED)
-			e.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+			e.Accepted[0] = admittedVertexPut{
 				Index: 0, Outcome: graphcache.PutOutcomeExpired,
 				Item: graphcache.VertexItem[string, *pb.Vertex]{
 					Key: e.Original[0].GetKey(), CausalBarrier: true,
@@ -96,7 +96,7 @@ func TestReceiptVertexPutFrameSizeMatchesWire(t *testing.T) {
 		{name: "sparse second-item live effect", adjust: func(t *testing.T, e *vertexPutReceiptEnvelope) {
 			e.Receipts[0].Result[0] = byte(pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET)
 			e.Receipts[1].Result[0] = byte(pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE)
-			e.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+			e.Accepted[0] = admittedVertexPut{
 				Index: 1, Outcome: graphcache.PutOutcomeAppliedAndLive,
 				Item: graphcache.VertexItem[string, *pb.Vertex]{
 					Key: e.Original[1].GetKey(), Value: proto.Clone(e.Original[1]).(*pb.Vertex),
@@ -161,7 +161,7 @@ func TestReceiptVertexPutFrameSizeMatchesWire(t *testing.T) {
 			envelope := wireReceiptVertexPutFixture(t)
 			if tc.adjust != nil {
 				tc.adjust(t, envelope)
-				envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 			}
 			frame, err := subscribeMutationFrame(envelope)
 			if err != nil {
@@ -200,9 +200,6 @@ func TestReceiptVertexPutFrameSizeRejectsMalformedEnvelope(t *testing.T) {
 		{"unknown accepted field", func(e *vertexPutReceiptEnvelope) {
 			e.Accepted[0].Item.Value.ProtoReflect().SetUnknown(unknown)
 		}},
-		{"unknown graph projection field", func(e *vertexPutReceiptEnvelope) {
-			e.Mutation.ProtoReflect().SetUnknown(unknown)
-		}},
 		{"typed-nil original value", func(e *vertexPutReceiptEnvelope) {
 			e.Original[0].Value = (*pb.Vertex_String_)(nil)
 		}},
@@ -225,13 +222,13 @@ func TestReceiptVertexPutFrameSizeRejectsMalformedEnvelope(t *testing.T) {
 
 func TestReceiptVertexPutRelayFrameSizeMatchesMaximalWire(t *testing.T) {
 	envelope := wireReceiptVertexPutFixture(t)
-	envelope.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+	envelope.Accepted[0] = admittedVertexPut{
 		Index: 0, Outcome: graphcache.PutOutcomeExpired,
 		Item: graphcache.VertexItem[string, *pb.Vertex]{
 			Key: envelope.Original[0].GetKey(), CausalBarrier: true,
 		},
 	}
-	envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 	sparseFrame, err := subscribeMutationFrame(envelope)
 	if err != nil {
 		t.Fatal(err)
@@ -288,7 +285,7 @@ func TestReceiptVertexPutFrameSizeEnforcesWALCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 	wireSize := proto.Size(receiptVertexPutReplicationMutation(envelope))
 	if wireSize < receiptVertexWALMaxBytes-1 || wireSize > receiptVertexWALMaxBytes {
 		t.Fatalf("near-cap WAL frame size = %d, want at most one byte below limit", wireSize)
@@ -303,7 +300,7 @@ func TestReceiptVertexPutFrameSizeEnforcesWALCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 	if _, err := validateReplicationFrameSize(envelope, 0); !errors.Is(err, errReceiptVertexPutWireCapacity) {
 		t.Fatalf("oversized WAL frame = %v, want intrinsic wire-capacity rejection", err)
 	}
@@ -314,7 +311,7 @@ func BenchmarkReceiptVertexPutFrameSize(b *testing.B) {
 	envelope.Original = envelope.Original[:1]
 	envelope.Receipts = envelope.Receipts[:1]
 	envelope.Receipts[0].Count = 1
-	envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -444,9 +441,6 @@ func TestReceiptVertexPutWireProducerAndCanonicalCodecFailClosed(t *testing.T) {
 			e.Receipts[0].ContribID[0] = 1
 		}},
 		{"duplicate ID", func(e *vertexPutReceiptEnvelope) { e.Receipts[1].ID = e.Receipts[0].ID }},
-		{"graph projection drift", func(e *vertexPutReceiptEnvelope) {
-			e.Mutation.GetOp().GetReplicatedPutVertices().Entries[0].GetLive().Key = "different"
-		}},
 		{"accepted order", func(e *vertexPutReceiptEnvelope) {
 			e.Accepted = append(e.Accepted, e.Accepted[0])
 		}},
@@ -454,13 +448,13 @@ func TestReceiptVertexPutWireProducerAndCanonicalCodecFailClosed(t *testing.T) {
 			e.Original[0].Expiration = nil
 			e.Receipts[0].Result[0] = byte(pb.PutOutcome_PUT_OUTCOME_EXPIRED)
 			e.Receipts[0].Digest, _ = vertexPutDigest(e.Original[0], e.IfAbsent)
-			e.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+			e.Accepted[0] = admittedVertexPut{
 				Index: 0, Outcome: graphcache.PutOutcomeExpired,
 				Item: graphcache.VertexItem[string, *pb.Vertex]{
 					Key: "accepted", CausalBarrier: true,
 				},
 			}
-			e.Mutation = receiptVertexPutGraphMutation(e)
+
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -635,19 +629,19 @@ func TestReceiptVertexPutWireRequiresCanonicalAcceptedEffects(t *testing.T) {
 		envelope.Accepted[0].Item.Value = proto.Clone(envelope.Original[0]).(*pb.Vertex)
 		envelope.Accepted[0].Item.Expiration = time.Time{}
 		envelope.Receipts[0].Digest, _ = vertexPutDigest(envelope.Original[0], envelope.IfAbsent)
-		envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 		wire, err := envelope.ReplicationMutation()
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		envelope.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+		envelope.Accepted[0] = admittedVertexPut{
 			Index: 0, Outcome: graphcache.PutOutcomeExpired,
 			Item: graphcache.VertexItem[string, *pb.Vertex]{
 				Key: envelope.Original[0].GetKey(), CausalBarrier: true,
 			},
 		}
-		envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 		if _, err := validateReceiptVertexPutWALEnvelope(envelope); err == nil {
 			t.Fatal("in-memory permanent-to-barrier effect validated")
 		}
@@ -672,13 +666,13 @@ func TestReceiptVertexPutWireRequiresCanonicalAcceptedEffects(t *testing.T) {
 
 	t.Run("finite live may become barrier", func(t *testing.T) {
 		envelope := wireReceiptVertexPutFixture(t)
-		envelope.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+		envelope.Accepted[0] = admittedVertexPut{
 			Index: 0, Outcome: graphcache.PutOutcomeExpired,
 			Item: graphcache.VertexItem[string, *pb.Vertex]{
 				Key: envelope.Original[0].GetKey(), CausalBarrier: true,
 			},
 		}
-		envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 		raw, err := encodeReceiptVertexPutWAL(envelope)
 		if err != nil {
 			t.Fatal(err)
@@ -704,7 +698,7 @@ func TestReceiptVertexPutWireRequiresCanonicalAcceptedEffects(t *testing.T) {
 		}
 		envelope.Accepted[0].Item.Value = proto.Clone(envelope.Original[0]).(*pb.Vertex)
 		envelope.Receipts[0].Digest, _ = vertexPutDigest(envelope.Original[0], envelope.IfAbsent)
-		envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 		wire, err := envelope.ReplicationMutation()
 		if err != nil {
 			t.Fatal(err)
@@ -713,7 +707,7 @@ func TestReceiptVertexPutWireRequiresCanonicalAcceptedEffects(t *testing.T) {
 		envelope.Accepted[0].Item.Value.Value = &pb.Vertex_Float64{
 			Float64: math.Float64frombits(acceptedBits),
 		}
-		envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 		if _, err := validateReceiptVertexPutWALEnvelope(envelope); err == nil {
 			t.Fatal("in-memory distinct NaN payload bits validated")
 		}
@@ -758,7 +752,7 @@ func TestReceiptVertexPutApplyRejectsMixedGroupsWithoutMutation(t *testing.T) {
 	remote := newReceiptVertexPutFixture(t, nil, hlc.NodeID{0xa2}, 8, nil)
 	call := receiptVertexPutTestCall(t, origin.epoch, 0x71, false,
 		&pb.Vertex{Key: "first"}, &pb.Vertex{Key: "second"})
-	if _, err := origin.coordinator.Commit(context.Background(), call); err != nil {
+	if _, err := origin.coordinator.commitVertexPut(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
 	wire, err := origin.log.RetainedEntries()[0].Op.(*vertexPutReceiptEnvelope).ReplicationMutation()
@@ -782,19 +776,19 @@ func TestReceiptVertexPutApplyEnforcesCanonicalAcceptedEffects(t *testing.T) {
 		call := receiptVertexPutTestCall(t, origin.epoch, 0x81, false, &pb.Vertex{
 			Key: "expired-in-flight", Expiration: timestamppb.New(time.Now().Add(time.Hour)),
 		})
-		if _, err := origin.coordinator.Commit(context.Background(), call); err != nil {
+		if _, err := origin.coordinator.commitVertexPut(context.Background(), call); err != nil {
 			t.Fatal(err)
 		}
 		envelope := origin.log.RetainedEntries()[0].Op.(*vertexPutReceiptEnvelope)
 		envelope.Original[0].Expiration = timestamppb.New(time.Now().Add(-time.Second))
 		envelope.Receipts[0].Digest, _ = vertexPutDigest(envelope.Original[0], envelope.IfAbsent)
-		envelope.Accepted[0] = graphcache.IndexedVertexPut[string, *pb.Vertex]{
+		envelope.Accepted[0] = admittedVertexPut{
 			Index: 0, Outcome: graphcache.PutOutcomeExpired,
 			Item: graphcache.VertexItem[string, *pb.Vertex]{
 				Key: "expired-in-flight", CausalBarrier: true,
 			},
 		}
-		envelope.Mutation = receiptVertexPutGraphMutation(envelope)
+
 		wire, err := envelope.ReplicationMutation()
 		if err != nil {
 			t.Fatal(err)
@@ -818,7 +812,7 @@ func TestReceiptVertexPutApplyEnforcesCanonicalAcceptedEffects(t *testing.T) {
 		remote := newReceiptVertexPutFixture(t, nil, hlc.NodeID{0xc4}, 8, nil)
 		call := receiptVertexPutTestCall(t, origin.epoch, 0x82, false,
 			&pb.Vertex{Key: "permanent"})
-		if _, err := origin.coordinator.Commit(context.Background(), call); err != nil {
+		if _, err := origin.coordinator.commitVertexPut(context.Background(), call); err != nil {
 			t.Fatal(err)
 		}
 		wire, err := origin.log.RetainedEntries()[0].Op.(*vertexPutReceiptEnvelope).ReplicationMutation()
@@ -848,7 +842,7 @@ func TestReceiptVertexPutApplyEnforcesCanonicalAcceptedEffects(t *testing.T) {
 				Float64: math.Float64frombits(0x7ff8000000000001),
 			},
 		})
-		if _, err := origin.coordinator.Commit(context.Background(), call); err != nil {
+		if _, err := origin.coordinator.commitVertexPut(context.Background(), call); err != nil {
 			t.Fatal(err)
 		}
 		wire, err := origin.log.RetainedEntries()[0].Op.(*vertexPutReceiptEnvelope).ReplicationMutation()

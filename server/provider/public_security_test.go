@@ -75,7 +75,7 @@ func TestGeneratedFixedTopologyPreservesStandaloneEdgeCreate(t *testing.T) {
 					t.Error("close graph-only runtime", err)
 				}
 			}(data.Close)
-			primary := data.NewExecutor(nil)
+			primary := data.Executor()
 			if err := certifyEdgeCreateTopology(primary, "oidc", provisioning.FixedVoterCount(), peer); err != nil {
 				t.Fatal(err)
 			}
@@ -92,7 +92,7 @@ func TestGeneratedFixedTopologyPreservesStandaloneEdgeCreate(t *testing.T) {
 			} else if connect.CodeOf(err) != connect.CodeFailedPrecondition {
 				t.Fatal("fixed multi-node enabled unsupported Create", err)
 			}
-			if err := certifyEdgeCreateTopology(data.NewExecutor(nil), "oidc", count+1, peer); err == nil {
+			if err := certifyEdgeCreateTopology(primary, "oidc", count+1, peer); err == nil {
 				t.Fatal("data topology mismatch reached public certification")
 			}
 		})
@@ -107,11 +107,8 @@ func TestPublicCertificationRequiresExactInstalledServicesAndTransport(t *testin
 		t.Fatal(err)
 	}
 	defer closeRuntime()
-	primary := data.NewExecutor(nil)
-	peer, err := data.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := data.Executor()
+	peer := data.Replication()
 	cert, err := NewRuntimeCertified(data, primary, peer, NetConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -121,12 +118,13 @@ func TestPublicCertificationRequiresExactInstalledServicesAndTransport(t *testin
 		t.Fatal(err)
 	}
 	operational := operationalPublicTestCertification(t, runtime, primary, NewSlowRPCInterceptor(0, slog.New(slog.NewTextHandler(io.Discard, nil))), cert)
+	foreign := dataruntime.NewExecutor(data.GraphCache())
 	for _, mutate := range []func(*managedOperationalCertified){
 		func(c *managedOperationalCertified) { c.rate = nil },
 		func(c *managedOperationalCertified) { c.rate = NewRateLimitInterceptor(0, 0) },
 		func(c *managedOperationalCertified) { c.recovery = nil },
 		func(c *managedOperationalCertified) { copied := *c.recovery; c.recovery = &copied },
-		func(c *managedOperationalCertified) { c.primary = data.NewExecutor(nil) },
+		func(c *managedOperationalCertified) { c.primary = foreign },
 		func(c *managedOperationalCertified) { c.request = nil },
 		func(c *managedOperationalCertified) { c.validator = nil },
 		func(c *managedOperationalCertified) { c.validator = NewValidationInterceptor(c.validator.limits) },
@@ -142,7 +140,7 @@ func TestPublicCertificationRequiresExactInstalledServicesAndTransport(t *testin
 			c.anti = replication.NewAntiEntropy(replication.AntiEntropyConfig{Pump: c.pump, SearchConfigFingerprint: fingerprint}, nil, nil, nil)
 		},
 		func(c *managedOperationalCertified) {
-			c.backup = backup.NewGraphStore(data.NewExecutor(nil), data.GraphStore(), backup.Config{Interval: time.Hour}, nil, nil)
+			c.backup = backup.NewGraphStore(foreign, data.GraphStore(), backup.Config{Interval: time.Hour}, nil, nil)
 		},
 	} {
 		wrong := operational
@@ -162,7 +160,6 @@ func TestPublicCertificationRequiresExactInstalledServicesAndTransport(t *testin
 	if _, err := NewPublicSecurityCertified(runtime, TLSConfig{}, nil, data, primary, runtimeCertified{}, logging, operational); err == nil {
 		t.Fatal("missing data certification accepted")
 	}
-	foreign := dataruntime.NewExecutor(data.GraphCache())
 	if _, err := NewPublicSecurityCertified(runtime, TLSConfig{}, nil, data, foreign, cert, logging, operational); err == nil {
 		t.Fatal("foreign service certified")
 	}

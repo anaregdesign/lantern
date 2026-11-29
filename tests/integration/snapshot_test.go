@@ -204,12 +204,12 @@ type blockedWireVertexRead struct {
 	calls   atomic.Int32
 }
 
-func (b *blockedWireVertexRead) GetVertex(key string) (*pb.Vertex, bool) {
+func (b *blockedWireVertexRead) VisitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
 	if b.calls.Add(1) == 1 {
 		close(b.entered)
 		<-b.release
 	}
-	return b.Backend.GetVertex(key)
+	return b.Backend.VisitVertices(ctx, keys, visit)
 }
 
 func TestGraphReadRetriesOverlappingPublicationOnRealWire(t *testing.T) {
@@ -262,7 +262,7 @@ func TestGraphReadRetriesOverlappingPublicationOnRealWire(t *testing.T) {
 			len(result.response.Msg.GetVertices()) != 1 ||
 			result.response.Msg.GetVertices()[0].GetString_() != "after" ||
 			len(result.response.Msg.GetMissing()) != 1 || result.response.Msg.GetMissing()[0] != "missing" ||
-			backend.calls.Load() < 3 {
+			backend.calls.Load() < 2 {
 			t.Fatalf("retried wire read = %+v, err=%v, calls=%d", result.response, result.err, backend.calls.Load())
 		}
 	case <-ctx.Done():
@@ -833,7 +833,10 @@ func TestReceiptSnapshotCollector_RealConnectWireDetachedAndFailClosed(t *testin
 	if _, err := peer.sdk.PutVertex(ctx, "collector-live", "value", time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	source, err := service.NewReceiptWholeStateSource(peer.service, store)
+	if err := peer.service.BindReceiptStore(store); err != nil {
+		t.Fatal(err)
+	}
+	source, err := peer.service.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}

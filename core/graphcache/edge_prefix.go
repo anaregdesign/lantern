@@ -127,8 +127,8 @@ func (c *GraphCache[S, T]) collectEdgeScanRows(
 	tailPrefix, headPrefix, afterTail, afterHead string,
 	limit int,
 ) (snapshot []edgeScanRow[S], enabled, collected bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lockGraphRead()
+	defer c.unlockGraphRead()
 	return c.collectEdgeScanRowsLocked(ctx, tailPrefix, headPrefix, afterTail, afterHead, limit)
 }
 
@@ -144,6 +144,7 @@ func (c *GraphCache[S, T]) collectEdgeScanRowsLocked(
 	if c.prefixExtract == nil {
 		return nil, false, false
 	}
+	now := time.Now()
 	collected = true
 	full := func() bool { return limit > 0 && len(snapshot) > limit }
 	collect := func(tailProj string, tail S, headProj string, head S, weight float32, expiration time.Time) bool {
@@ -169,7 +170,7 @@ func (c *GraphCache[S, T]) collectEdgeScanRowsLocked(
 			return false
 		}
 		tail, ok := c.resolveProjected(tailProj)
-		if !ok {
+		if !ok || !c.vertices.HasAt(tail, now) {
 			return true
 		}
 		headAfter := ""
@@ -177,54 +178,45 @@ func (c *GraphCache[S, T]) collectEdgeScanRowsLocked(
 			headAfter = afterHead
 		}
 		if c.storagePrefixOrder && c.storage != nil {
-			return c.walkStoredTailHeads(ctx, tail, tailProj, headPrefix, headAfter, collect)
+			return c.walkStoredTailHeads(ctx, tail, tailProj, headPrefix, headAfter, now, collect)
 		}
 		heads, ok := c.edges.headsOf(tail)
 		if !ok || len(heads) == 0 {
 			return true
 		}
 		if c.headByTail != nil {
-			c.scanTailHeadsFastView(ctx, tail, tailProj, headPrefix, headAfter, heads, collect)
+			c.scanTailHeadsFastView(ctx, tail, tailProj, headPrefix, headAfter, heads, now, collect)
 		} else {
-			c.scanTailHeadsFallbackView(ctx, tail, tailProj, headPrefix, headAfter, heads, collect)
+			c.scanTailHeadsFallbackView(ctx, tail, tailProj, headPrefix, headAfter, heads, now, collect)
 		}
 		return !full()
 	})
 	return snapshot, true, collected
 }
 
-// scanTailHeadsFast emits matching (tail, head) pairs for one tail using
+// scanTailHeadsFastView emits matching (tail, head) pairs for one tail using
 // the per-tail head radix. It walks only the head_prefix subtree of the
 // radix instead of materialising every head bucket — the asymptotic win
 // for "1 tail with millions of heads, head_prefix matches a small slice"
 // workloads (Issue #167). Returns false to abort the outer walk.
-func (c *GraphCache[S, T]) scanTailHeadsFast(
-	tail S,
-	tailProj string,
-	headPrefix, headAfter string,
-	heads map[vertexID]*weight,
-	fn func(tailProjected string, tail S, headProjected string, head S, weight float32, expiration time.Time) bool,
-) bool {
-	return c.scanTailHeadsFastView(context.Background(), tail, tailProj, headPrefix, headAfter, heads, fn)
-}
-
 func (c *GraphCache[S, T]) scanTailHeadsFastView(
 	ctx context.Context,
 	tail S,
 	tailProj string,
 	headPrefix, headAfter string,
 	heads map[vertexID]*weight,
+	now time.Time,
 	fn func(tailProjected string, tail S, headProjected string, head S, weight float32, expiration time.Time) bool,
 ) bool {
 	tailID, ok := c.edges.dict.lookup(tail)
 	if !ok {
-		return c.scanTailHeadsFallbackView(ctx, tail, tailProj, headPrefix, headAfter, heads, fn)
+		return c.scanTailHeadsFallbackView(ctx, tail, tailProj, headPrefix, headAfter, heads, now, fn)
 	}
 	hi, ok := c.headByTail[tailID]
 	if !ok || hi == nil {
 		// No per-tail index yet (or out of sync). Fall back to the safe
 		// path so we never silently under-report.
-		return c.scanTailHeadsFallbackView(ctx, tail, tailProj, headPrefix, headAfter, heads, fn)
+		return c.scanTailHeadsFallbackView(ctx, tail, tailProj, headPrefix, headAfter, heads, now, fn)
 	}
 	keepGoing := true
 	hi.walkPrefixView(ctx, headPrefix, headAfter, func(headProj string, headID vertexID) bool {
@@ -242,14 +234,14 @@ func (c *GraphCache[S, T]) scanTailHeadsFastView(
 		if !ok {
 			return true
 		}
-		sum, latest, nonZero := w.snapshot()
+		sum, latest, nonZero := w.snapshotAt(now)
 		if !nonZero {
 			return true
 		}
 		// Referential closure (#750): hide an edge whose tail or head vertex
 		// is no longer live, even if the dangling-edge GC sweep has not yet
 		// reclaimed it.
-		if !c.edgeEndpointsLive(tail, head) {
+		if !c.vertices.HasAt(head, now) {
 			return true
 		}
 		if !fn(tailProj, tail, headProj, head, sum, latest) {
@@ -261,26 +253,14 @@ func (c *GraphCache[S, T]) scanTailHeadsFastView(
 	return keepGoing
 }
 
-// scanTailHeadsFallback is the v1 materialise-and-sort path, preserved
-// verbatim so we can fall back to it when the head index is disabled
-// (disableHeadIndexForTesting) and so benchmarks can A/B the two
-// implementations on identical data.
-func (c *GraphCache[S, T]) scanTailHeadsFallback(
-	tail S,
-	tailProj string,
-	headPrefix, headAfter string,
-	heads map[vertexID]*weight,
-	fn func(tailProjected string, tail S, headProjected string, head S, weight float32, expiration time.Time) bool,
-) bool {
-	return c.scanTailHeadsFallbackView(context.Background(), tail, tailProj, headPrefix, headAfter, heads, fn)
-}
-
+// scanTailHeadsFallbackView orders matching heads when a radix index is unavailable.
 func (c *GraphCache[S, T]) scanTailHeadsFallbackView(
 	ctx context.Context,
 	tail S,
 	tailProj string,
 	headPrefix, headAfter string,
 	heads map[vertexID]*weight,
+	now time.Time,
 	fn func(tailProjected string, tail S, headProjected string, head S, weight float32, expiration time.Time) bool,
 ) bool {
 	type headEntry struct {
@@ -313,14 +293,14 @@ func (c *GraphCache[S, T]) scanTailHeadsFallbackView(
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].proj < entries[j].proj })
 	for _, e := range entries {
-		sum, latest, nonZero := e.w.snapshot()
+		sum, latest, nonZero := e.w.snapshotAt(now)
 		if !nonZero {
 			continue
 		}
 		// Referential closure (#750): hide an edge whose tail or head vertex
 		// is no longer live, even if the dangling-edge GC sweep has not yet
 		// reclaimed it.
-		if !c.edgeEndpointsLive(tail, e.head) {
+		if !c.vertices.HasAt(e.head, now) {
 			continue
 		}
 		if !fn(tailProj, tail, e.proj, e.head, sum, latest) {
@@ -464,8 +444,9 @@ func (c *GraphCache[S, T]) deleteEdgesByPrefixHLC(ctx context.Context, tailPrefi
 		victims = victims[:limit]
 	}
 	keys := make([]EdgeKey[S], 0, len(victims))
+	now := c.applicationTime()
 	for i := range victims {
-		if c.edgeDeleteWriteAllowedLocked(victims[i].tail, victims[i].head, ts) {
+		if c.edgeWriteAllowedLockedAt(deleteWrite, victims[i].tail, victims[i].head, ts, now) {
 			keys = append(keys, EdgeKey[S]{Tail: victims[i].tail, Head: victims[i].head})
 		}
 	}

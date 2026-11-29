@@ -9,21 +9,10 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 )
 
-// IndexedVertexPut identifies one causally admitted Put request item. Outcome
-// is always PutOutcomeAppliedAndLive or PutOutcomeExpired. Items rejected by
-// if-absent or a newer causal floor remain in Outcomes but are omitted here.
-type IndexedVertexPut[S comparable, T any] struct {
-	Index   int
-	Item    VertexItem[S, T]
-	Outcome PutOutcome
-}
-
-// VertexPutStageResult is a detached result of a staged Put. Outcomes has one
-// entry per input item. Accepted retains every admitted request position in
-// request order, including duplicate keys and accepted-expired effects.
-type VertexPutStageResult[S comparable, T any] struct {
+// VertexPutStageResult records one disposition per input. Protected origins
+// may also request lifecycle reduction evidence at the same application cut.
+type VertexPutStageResult struct {
 	Outcomes            []PutOutcome
-	Accepted            []IndexedVertexPut[S, T]
 	LifecycleReductions []bool
 }
 
@@ -33,7 +22,7 @@ type VertexPutStageResult[S comparable, T any] struct {
 // defer Abort immediately after Begin succeeds; Abort is safe after Commit.
 type VertexPutTransaction[S comparable, T any] struct {
 	stage  *stagedVertexMutation[S, T]
-	result VertexPutStageResult[S, T]
+	result VertexPutStageResult
 	stagedMutationLifecycle
 }
 
@@ -43,26 +32,28 @@ type VertexPutTransaction[S comparable, T any] struct {
 // enforced before the staged state is applied.
 func (c *GraphCache[S, T]) BeginVertexPut(
 	items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool,
+	admission *WriteAdmission,
 ) (*VertexPutTransaction[S, T], error) {
-	return c.BeginVertexPutContext(context.Background(), items, ts, ifAbsent)
+	return c.BeginVertexPutContext(context.Background(), items, ts, ifAbsent, admission)
 }
 
 // BeginVertexPutContext is BeginVertexPut with cancellation during planning.
 func (c *GraphCache[S, T]) BeginVertexPutContext(
 	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool,
+	admission *WriteAdmission,
 ) (*VertexPutTransaction[S, T], error) {
-	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, false, nil)
+	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, false, nil, admission)
 }
 
 // BeginVertexPutInAppliedViewContext stages a local Put against the applied
 // graph. The serving publisher uses this view while already-applied peer
 // effects wait for their original WAL publication.
-func (c *GraphCache[S, T]) BeginVertexPutInAppliedViewContext(ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool) (*VertexPutTransaction[S, T], error) {
-	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, true, nil)
+func (c *GraphCache[S, T]) BeginVertexPutInAppliedViewContext(ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool, admission *WriteAdmission) (*VertexPutTransaction[S, T], error) {
+	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, true, nil, admission)
 }
 
 // BeginReplicatedVertexPut stages an already-committed receiver projection.
-// It never re-evaluates the origin's if-absent condition and does not apply
+// It skips the origin's if-absent and lifecycle policy checks, and does not apply
 // local causal-capacity admission limits. Search health, document analysis,
 // and aggregate index limits remain fail-closed: receipt staging never returns
 // a transaction whose accepted graph effect cannot be represented locally.
@@ -77,12 +68,13 @@ func (c *GraphCache[S, T]) BeginReplicatedVertexPut(
 func (c *GraphCache[S, T]) BeginReplicatedVertexPutContext(
 	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp,
 ) (*VertexPutTransaction[S, T], error) {
-	return c.beginVertexPut(ctx, items, ts, false, false, false, nil)
+	return c.beginVertexPut(ctx, items, ts, false, false, false, nil, nil)
 }
 
 func (c *GraphCache[S, T]) beginVertexPut(
-	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent, strict, appliedView bool,
+	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent, local, appliedView bool,
 	mixed *stagedGraphMutation[S, T],
+	admission *WriteAdmission,
 ) (*VertexPutTransaction[S, T], error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -90,7 +82,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Vertex Put requires a publication gate")
 	}
-	if strict {
+	if local {
 		for _, item := range items {
 			if item.CausalBarrier {
 				return nil, errors.New("graphcache: local Vertex Put cannot contain a causal barrier")
@@ -103,9 +95,8 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		c.searchCommitMu.Lock()
 		return &VertexPutTransaction[S, T]{
 			stage: &stagedVertexMutation[S, T]{cache: c},
-			result: VertexPutStageResult[S, T]{
+			result: VertexPutStageResult{
 				Outcomes: []PutOutcome{},
-				Accepted: []IndexedVertexPut[S, T]{},
 			},
 		}, nil
 	}
@@ -222,11 +213,13 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		outcomes := make([]PutOutcome, len(items))
 		applied = c.planStagedVertexPutLocked(items, ts, ifAbsent, applicationTime, outcomes, before)
 		readLifetime := c.vertexLifetimeReaderLocked(before, applicationTime)
-		if err := validateVertexLifecycle(items, applied, applicationTime, false, readLifetime); err != nil {
-			unlockAll()
-			return nil, err
+		if local {
+			if err := validateVertexLifecycle(items, applied, applicationTime, false, readLifetime, admission); err != nil {
+				unlockAll()
+				return nil, err
+			}
 		}
-		if strict && ts != (hlc.Timestamp{}) {
+		if local && ts != (hlc.Timestamp{}) {
 			keys := vertexKeysAt(items, applied)
 			if err := c.checkVertexCausalCapacityLocked(keys); err != nil {
 				unlockAll()
@@ -238,9 +231,8 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			lockState = 0
 			return &VertexPutTransaction[S, T]{
 				stage: stage,
-				result: VertexPutStageResult[S, T]{
+				result: VertexPutStageResult{
 					Outcomes: outcomes,
-					Accepted: []IndexedVertexPut[S, T]{},
 				},
 			}, nil
 		}
@@ -280,12 +272,9 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			}
 		}
 
-		accepted := make([]IndexedVertexPut[S, T], len(applied))
-		reductions := vertexLifecycleReductions(items, applied, applicationTime, readLifetime)
-		for i, index := range applied {
-			accepted[i] = IndexedVertexPut[S, T]{
-				Index: index, Item: items[index], Outcome: outcomes[index],
-			}
+		var reductions []bool
+		if local {
+			reductions = vertexLifecycleReductions(items, applied, applicationTime, readLifetime, admission)
 		}
 		stage, err := c.prepareStagedVertexMutationLocked(
 			vertexKeysAt(items, applied), projections, searchBefore, searchAfter, applicationTime,
@@ -295,7 +284,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			return nil, err
 		}
 		if mixed != nil {
-			if err := mixed.prepareLocked(c, items, applied, outcomes, stage, ts, strict); err != nil {
+			if err := mixed.prepareLocked(c, items, applied, outcomes, stage, ts, local); err != nil {
 				unlockAll()
 				return nil, err
 			}
@@ -311,9 +300,8 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		lockState = 0
 		return &VertexPutTransaction[S, T]{
 			stage: stage,
-			result: VertexPutStageResult[S, T]{
+			result: VertexPutStageResult{
 				Outcomes:            outcomes,
-				Accepted:            accepted,
 				LifecycleReductions: reductions,
 			},
 		}, nil
@@ -327,29 +315,14 @@ func (c *GraphCache[S, T]) planStagedVertexPutLocked(
 		_, applied, _ := c.planVerticesIfAbsentLocked(items, ts, true, now, outcomes, before)
 		return applied
 	}
-	applied, _ := planVerticesHLC(items, c.vertexWriteAdmissionLocked(ts, before))
-	if outcomes == nil {
-		return applied
-	}
-	for i := range outcomes {
-		outcomes[i] = PutOutcomeSuperseded
-	}
-	for _, index := range applied {
-		if vertexItemLiveAt(items[index], now) {
-			outcomes[index] = PutOutcomeAppliedAndLive
-		} else {
-			outcomes[index] = PutOutcomeExpired
-		}
-	}
+	applied, _ := c.planVertexPutsLocked(items, ts, before, now, outcomes)
 	return applied
 }
 
-// Result returns defensive copies of the request-aligned outcomes and indexed
-// accepted effects.
-func (tx *VertexPutTransaction[S, T]) Result() VertexPutStageResult[S, T] {
-	return VertexPutStageResult[S, T]{
+// Result returns detached request-aligned Put dispositions and any captured lifecycle evidence.
+func (tx *VertexPutTransaction[S, T]) Result() VertexPutStageResult {
+	return VertexPutStageResult{
 		Outcomes:            append([]PutOutcome{}, tx.result.Outcomes...),
-		Accepted:            append([]IndexedVertexPut[S, T]{}, tx.result.Accepted...),
 		LifecycleReductions: append([]bool(nil), tx.result.LifecycleReductions...),
 	}
 }
@@ -368,27 +341,18 @@ func (tx *VertexPutTransaction[S, T]) Abort() {
 	if tx == nil || tx.closed {
 		return
 	}
-	tx.stagedMutationLifecycle.abort(tx.stage.rollbackWithEvictionsLocked, tx.stage.release)
+	tx.abort(tx.stage.rollbackLocked, tx.stage.release)
 }
 
 // IndexedVertexDelete identifies one causally admitted Delete request item.
 // Accepted absent keys and duplicate positions remain distinct and ordered.
-type IndexedVertexDelete[S comparable] struct {
-	Index int
-	Key   S
-}
-
-// VertexDeleteStageResult is a detached result of a staged exact Delete.
-type VertexDeleteStageResult[S comparable] struct {
-	Existed  []bool
-	Accepted []IndexedVertexDelete[S]
-}
+type IndexedVertexDelete[S comparable] = IndexedDelete[S]
 
 // VertexDeleteTransaction owns GraphCache visibility locks until Commit or
 // Abort. Its ownership and close behavior match EdgeDeleteTransaction.
 type VertexDeleteTransaction[S comparable, T any] struct {
 	stage  *stagedVertexMutation[S, T]
-	result VertexDeleteStageResult[S]
+	result DeleteOutcomes
 	stagedMutationLifecycle
 }
 
@@ -447,11 +411,8 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		c.publicationGate.Lock()
 		c.searchCommitMu.Lock()
 		return &VertexDeleteTransaction[S, T]{
-			stage: &stagedVertexMutation[S, T]{cache: c},
-			result: VertexDeleteStageResult[S]{
-				Existed:  []bool{},
-				Accepted: []IndexedVertexDelete[S]{},
-			},
+			stage:  &stagedVertexMutation[S, T]{cache: c},
+			result: DeleteOutcomes{},
 		}, nil
 	}
 
@@ -535,7 +496,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, err
 		}
 		applicationTime := c.applicationTime()
-		existed, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before)
+		outcomes, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before)
 		acceptedKeys = vertexKeysAtIndexes(keys, acceptedIndexes)
 		if strict && ts != (hlc.Timestamp{}) {
 			if err := c.checkVertexCausalCapacityLocked(acceptedKeys); err != nil {
@@ -546,11 +507,8 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		if len(acceptedIndexes) == 0 {
 			lockState = 0
 			return &VertexDeleteTransaction[S, T]{
-				stage: &stagedVertexMutation[S, T]{cache: c},
-				result: VertexDeleteStageResult[S]{
-					Existed:  existed,
-					Accepted: []IndexedVertexDelete[S]{},
-				},
+				stage:  &stagedVertexMutation[S, T]{cache: c},
+				result: outcomes,
 			}, nil
 		}
 
@@ -575,10 +533,6 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			}
 		}
 
-		accepted := make([]IndexedVertexDelete[S], len(acceptedIndexes))
-		for i, index := range acceptedIndexes {
-			accepted[i] = IndexedVertexDelete[S]{Index: index, Key: keys[index]}
-		}
 		stage, err := c.prepareStagedVertexMutationLocked(
 			acceptedKeys, projections, searchBefore, searchAfter, applicationTime,
 		)
@@ -590,19 +544,16 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		stage.applyDeleteLocked(keys, acceptedIndexes, ts, expiration)
 		lockState = 0
 		return &VertexDeleteTransaction[S, T]{
-			stage: stage,
-			result: VertexDeleteStageResult[S]{
-				Existed:  existed,
-				Accepted: accepted,
-			},
+			stage:  stage,
+			result: outcomes,
 		}, nil
 	}
 }
 
 func (c *GraphCache[S, T]) planExactVertexDeleteLocked(
 	keys []S, ts hlc.Timestamp, before map[S]storedVertexBefore,
-) (existed []bool, accepted []int) {
-	existed = make([]bool, len(keys))
+) (outcomes DeleteOutcomes, accepted []int) {
+	outcomes = make(DeleteOutcomes, len(keys))
 	accepted = make([]int, 0, len(keys))
 	present := make(map[S]bool, len(keys))
 	for _, key := range keys {
@@ -615,25 +566,21 @@ func (c *GraphCache[S, T]) planExactVertexDeleteLocked(
 			_, _, present[key], _ = c.vertices.PeekResident(key)
 		}
 	}
-	allowed := c.vertexWriteAdmissionLocked(ts, before)
+	now := c.applicationTime()
 	for i, key := range keys {
-		if !allowed(key) {
+		if c.vertexStateAtCut(key, before).transition(deleteWrite, ts, now) != installDelete {
 			continue
 		}
 		accepted = append(accepted, i)
-		existed[i] = present[key]
+		outcomes[i] = DeleteOutcome{Accepted: true, Existed: present[key]}
 		present[key] = false
 	}
-	return existed, accepted
+	return outcomes, accepted
 }
 
-// Result returns defensive copies of the request-aligned observations and
-// accepted indexed transitions.
-func (tx *VertexDeleteTransaction[S, T]) Result() VertexDeleteStageResult[S] {
-	return VertexDeleteStageResult[S]{
-		Existed:  append([]bool{}, tx.result.Existed...),
-		Accepted: append([]IndexedVertexDelete[S]{}, tx.result.Accepted...),
-	}
+// Result returns detached request-aligned acceptance and existence observations.
+func (tx *VertexDeleteTransaction[S, T]) Result() DeleteOutcomes {
+	return append(DeleteOutcomes{}, tx.result...)
 }
 
 // Commit publishes the staged Delete by releasing its visibility locks.
@@ -650,5 +597,5 @@ func (tx *VertexDeleteTransaction[S, T]) Abort() {
 	if tx == nil || tx.closed {
 		return
 	}
-	tx.stagedMutationLifecycle.abort(tx.stage.rollbackWithEvictionsLocked, tx.stage.release)
+	tx.abort(tx.stage.rollbackLocked, tx.stage.release)
 }

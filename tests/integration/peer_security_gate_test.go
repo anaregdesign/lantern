@@ -651,10 +651,7 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 						receiveGraph = runtime.GraphCache()
 						return
 					}
-					peer, err := runtime.NewReplication(f.primary[i])
-					if err != nil {
-						t.Fatal(err)
-					}
+					peer := runtime.Replication()
 					peer.WithMetrics(streamStarted)
 					base := service.NewLanternReplicationServiceConnectHandler(peer)
 					wrapped := peerBarrierSnapshotHandler{LanternReplicationServiceHandler: base, peer: peer, release: snapshotRelease, header: snapshotHeader, calls: &snapshotCalls}
@@ -1141,12 +1138,9 @@ func newPeerSecurityFixture(t *testing.T, options ...peerSecurityOptions) *peerS
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = data.Close() })
-		primary := data.NewExecutor(nil).WithDataNamespace()
+		primary := data.Executor().WithDataNamespace()
 		f.primary[i] = primary
-		peer, err := data.NewReplication(primary)
-		if err != nil {
-			t.Fatal(err)
-		}
+		peer := data.Replication()
 		if err := data.CertifyInstallation(primary, peer); err != nil {
 			t.Fatal(err)
 		}
@@ -1329,10 +1323,7 @@ func TestPeerSecurityEdgeOnlyHistorySubscribeSnapshotAndTombstoneRealConnect(t *
 		graphs[index].RetainDanglingEdgeHistory()
 		f.primary[index].WithTombstoneTTL(time.Hour)
 		if index == 0 {
-			peer, err := runtime.NewReplication(f.primary[index])
-			if err != nil {
-				t.Fatal(err)
-			}
+			peer := runtime.Replication()
 			_, handler := graphv1connect.NewLanternReplicationServiceHandler(service.NewLanternReplicationServiceConnectHandler(peer))
 			mux.Handle("/graph.v1.LanternReplicationService/Snapshot", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { snapshots.Add(1); handler.ServeHTTP(w, r) }))
 		}

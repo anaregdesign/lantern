@@ -365,7 +365,7 @@ func newAuthorityWireFixtureSeeded(t *testing.T, configure func(*oidcFixtureBoot
 	if err != nil {
 		t.Fatal("verified log-policy recovery", err)
 	}
-	dataService := data.NewExecutor(nil).WithLogger(servingLogger).WithSearchLimits(service.SearchLimits{Enabled: true, PositionsEnabled: true}).
+	dataService := data.Executor().WithLogger(servingLogger).WithSearchLimits(service.SearchLimits{Enabled: true, PositionsEnabled: true}).
 		WithScanLimits(service.ScanLimits(startup.Scan)).
 		WithTraversalTimeout(startup.Traversal.Timeout).
 		WithTraversalLimits(service.TraversalLimits{WorkBudget: graphcache.PPRWorkBudget{MaxPushes: startup.Traversal.MaxPushes, MaxTouchedEdges: startup.Traversal.MaxTouchedEdges}, MaxResults: startup.Traversal.MaxResults})
@@ -374,10 +374,7 @@ func newAuthorityWireFixtureSeeded(t *testing.T, configure func(*oidcFixtureBoot
 	if durableReceipts {
 		dataService.WithTombstoneTTL(time.Hour)
 	}
-	peer, err := data.NewReplication(dataService)
-	if err != nil {
-		t.Fatal(err)
-	}
+	peer := data.Replication()
 	limits := provider.NetConfig{MaxRecvMsgBytes: 8 << 20, MaxSendMsgBytes: 8 << 20, MaxConcurrentStreams: 16}
 	certified, err := provider.NewRuntimeCertified(data, dataService, peer, limits)
 	if err != nil {

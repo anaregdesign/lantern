@@ -143,7 +143,7 @@ func newStagedGraphFirstVertexRuntime(t *testing.T, dir string) (*ServingRuntime
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.Close() })
-	return rt, rt.NewExecutor(nil)
+	return rt, rt.Executor()
 }
 
 func TestStagedGraphFirstVertexRepairWithNewerPendingPeer(t *testing.T) {

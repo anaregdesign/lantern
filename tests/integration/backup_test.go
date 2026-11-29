@@ -206,7 +206,7 @@ func TestBackupper_ServerInternal_RoundTrip_E2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = srcRuntime.Close() })
-	srcSvc := srcRuntime.NewExecutor(nil).WithSearchLimits(searchLimits)
+	srcSvc := srcRuntime.Executor().WithSearchLimits(searchLimits)
 	srcSrv := newConnectTestServer(t, srcSvc, nil, val.ConnectInterceptor())
 	srcSDK := newConnectClientFor(t, srcSrv.url)
 	srcRaw := graphv1connect.NewLanternServiceClient(h2cClient(), srcSrv.url)
@@ -243,7 +243,7 @@ func TestBackupper_ServerInternal_RoundTrip_E2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = dstRuntime.Close() })
-	dstSvc := dstRuntime.NewExecutor(nil).WithSearchLimits(searchLimits)
+	dstSvc := dstRuntime.Executor().WithSearchLimits(searchLimits)
 	dstSrv := newConnectTestServer(t, dstSvc, nil, val.ConnectInterceptor())
 	dstRaw := graphv1connect.NewLanternServiceClient(h2cClient(), dstSrv.url)
 
@@ -533,13 +533,10 @@ func productionOFFBackupper(t *testing.T, cfg *provider.Config, logs io.Writer) 
 		t.Fatal(err)
 	}
 	t.Cleanup(cleanup)
-	svc := runtime.NewExecutor(nil).
+	svc := runtime.Executor().
 		WithTombstoneTTL(cfg.Replication.TombstoneTTL).
 		WithSearchLimits(productionSearchLimits(cfg.Search.Enabled, cfg.Search.Positions))
-	replication, err := runtime.NewReplication(svc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	replication := runtime.Replication()
 	certified, err := provider.NewRuntimeCertified(runtime, svc, replication, cfg.Net)
 	if err != nil {
 		t.Fatal(err)

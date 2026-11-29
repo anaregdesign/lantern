@@ -72,7 +72,7 @@ func (r *Rows[K, V]) Vertices(ctx context.Context, snap *tarp.Snapshot, gen uint
 				yield(zero, err)
 				return
 			}
-			value, err := r.decodeVertex(row.Value)
+			value, err := r.decodeVertex(key, row.Value)
 			if err != nil {
 				yield(zero, err)
 				return
@@ -85,11 +85,11 @@ func (r *Rows[K, V]) Vertices(ctx context.Context, snap *tarp.Snapshot, gen uint
 }
 
 func (r *Rows[K, V]) decodeEdgeKey(k edgeTuple) (EdgeKey[K], error) {
-	tail, err := r.keys.Decode([]byte(k.Tail))
+	tail, err := r.decodeKey(k.Tail)
 	if err != nil {
 		return EdgeKey[K]{}, err
 	}
-	head, err := r.keys.Decode([]byte(k.Head))
+	head, err := r.decodeKey(k.Head)
 	return EdgeKey[K]{tail, head}, err
 }
 
@@ -166,7 +166,7 @@ func (r *Rows[K, V]) Edges(ctx context.Context, snap *tarp.Snapshot, gen uint64,
 				yield(zero, fmt.Errorf("%w: decode edge key: %w", ErrInvalidRow, err))
 				return
 			}
-			tail, err := tarp.EncodeOrderedTuplePrefix(k.Header, k.Tail)
+			tail, err := vertexTupleCodec.Encode(vertexTuple{k.Header, k.Tail})
 			if err != nil {
 				yield(zero, err)
 				return
@@ -194,9 +194,8 @@ func (r *Rows[K, V]) sourceBounds(gen uint64, k EdgeKey[K]) (scanBounds, error) 
 	return prefixBounds(p), err
 }
 
-// Sources enumerates each physically retained Add. Local sources are ordered
-// by ordinal; explicit sources are ordered by ID. Folding uses the graph's
-// HLC then ID order, independently of this storage enumeration order.
+// Sources enumerates the reset, local Adds by ordinal, and replicated Adds by
+// ID. Use LiveSourceSummary to fold in canonical HLC and identity order.
 func (r *Rows[K, V]) Sources(ctx context.Context, snap *tarp.Snapshot, gen uint64, k EdgeKey[K]) iter.Seq2[SourceEntry, error] {
 	return r.sources(ctx, snap, gen, k, nil)
 }
@@ -220,7 +219,7 @@ func (r *Rows[K, V]) sources(ctx context.Context, snap *tarp.Snapshot, gen uint6
 	}
 }
 
-// DeleteSources stages removal of all previously committed Add rows for a
+// DeleteSources stages removal of all previously committed source rows for a
 // bucket. Queue any replacement rows after this method. The caller must
 // serialize with other writes against the same snapshot.
 func (r *Rows[K, V]) DeleteSources(ctx context.Context, snap *tarp.Snapshot, b Writer, gen uint64, k EdgeKey[K]) error {

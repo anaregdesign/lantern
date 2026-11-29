@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"time"
 
@@ -16,8 +17,9 @@ import (
 // can share one commit. The caller serializes conflicting read-modify-writes
 // and discards the entire batch on any preparation error.
 type Rows[K comparable, V any] struct {
-	keys   tarp.Codec[K]
-	values tarp.Codec[V]
+	keys     tarp.Codec[K]
+	values   tarp.Codec[V]
+	validate func(key K, value V, expiration time.Time) error
 }
 
 // NewRows binds deterministic, reversible codecs. The key codec supplies the
@@ -28,7 +30,22 @@ func NewRows[K comparable, V any](keys tarp.Codec[K], values tarp.Codec[V]) (*Ro
 	if nilCodec(keys) || nilCodec(values) {
 		return nil, fmt.Errorf("%w: nil graph codec", ErrInvalidRow)
 	}
-	return &Rows[K, V]{keys, values}, nil
+	return &Rows[K, V]{keys: keys, values: values}, nil
+}
+
+// NewValidatedRows additionally checks the application value against the
+// graph identity and deadline whenever a full vertex is written or decoded.
+// Metadata-only operations never load the value.
+func NewValidatedRows[K comparable, V any](keys tarp.Codec[K], values tarp.Codec[V], validate func(K, V, time.Time) error) (*Rows[K, V], error) {
+	r, err := NewRows(keys, values)
+	if err != nil {
+		return nil, err
+	}
+	if validate == nil {
+		return nil, fmt.Errorf("%w: nil vertex validator", ErrInvalidRow)
+	}
+	r.validate = validate
+	return r, nil
 }
 
 // ValueMatches compares an application value to its exact stored representation.
@@ -58,12 +75,11 @@ type Vertex[V any] struct {
 
 type EdgeKey[K comparable] struct{ Tail, Head K }
 
-// Edge holds a Put base and its surviving LWW floor. LastOrdinal is the
-// high-water mark for distinct zero-ID local Adds, independent of TTL.
+// Edge holds the reset floor and the high-water mark of local Add ordinals.
+// Weight, TTL and aggregate provenance belong to Source rows.
 type Edge struct {
 	HLC         hlc.Timestamp
 	LastOrdinal uint64
-	Base        *Source
 }
 
 type Source struct {
@@ -73,12 +89,19 @@ type Source struct {
 	DerivedAggregate bool
 }
 
-// SourceID addresses one Add. Exactly one of ContribID and Ordinal is nonzero.
-// The base Put is stored separately on the Edge.
+// SourceID identifies the reset source (zero), an original replicated Add
+// (ContribID) or a local Add (positive Ordinal).
 type SourceID struct {
 	ContribID [24]byte
 	Ordinal   uint64
 }
+
+func (s Source) Equal(other Source) bool {
+	return math.Float32bits(s.Weight) == math.Float32bits(other.Weight) &&
+		s.Expiration.Equal(other.Expiration) && s.HLC == other.HLC && s.DerivedAggregate == other.DerivedAggregate
+}
+
+func (id SourceID) IsReset() bool { return id == (SourceID{}) }
 
 type FloorKey[K comparable] struct {
 	Kind            FloorKind
@@ -139,7 +162,7 @@ func (r *Rows[K, V]) GetVertex(snap *tarp.Snapshot, gen uint64, k K) (Vertex[V],
 	if err != nil {
 		return Vertex[V]{}, false, err
 	}
-	return readRow(snap, key, r.decodeVertex)
+	return readRow(snap, key, func(data []byte) (Vertex[V], error) { return r.decodeVertex(k, data) })
 }
 
 func (r *Rows[K, V]) PutVertex(b Writer, gen uint64, k K, v Vertex[V]) error {
@@ -147,13 +170,17 @@ func (r *Rows[K, V]) PutVertex(b Writer, gen uint64, k K, v Vertex[V]) error {
 	if err != nil {
 		return err
 	}
-	data, err := r.encodeVertex(v)
+	data, err := r.encodeVertex(k, v)
 	if err != nil {
 		return err
 	}
 	// The small projection shares the entire commit (including generation
 	// switches), and can answer TTL without ever loading a Vertex payload.
 	projection, err := r.vertexKey(gen, vertexMetadataFamily, k)
+	if err != nil {
+		return err
+	}
+	b, err = r.vertexWriter(b, k, key, data)
 	if err != nil {
 		return err
 	}
@@ -168,6 +195,10 @@ func (r *Rows[K, V]) DeleteVertex(b Writer, gen uint64, k K) error {
 		return err
 	}
 	projection, err := r.vertexKey(gen, vertexMetadataFamily, k)
+	if err != nil {
+		return err
+	}
+	b, err = r.vertexWriter(b, k, key, nil)
 	if err != nil {
 		return err
 	}
@@ -206,7 +237,7 @@ func (r *Rows[K, V]) UpdateEdge(b Writer, gen uint64, k EdgeKey[K], e Edge) erro
 }
 
 // DeleteEdge stages deletion of the header and its incoming key. Call
-// DeleteSources when removing the bucket's Adds; resets can independently
+// DeleteSources when removing the bucket's sources; resets can independently
 // preserve newer contributions.
 func (r *Rows[K, V]) DeleteEdge(b Writer, gen uint64, k EdgeKey[K]) error {
 	key, incoming, err := r.edgeKeys(gen, k)
@@ -218,33 +249,47 @@ func (r *Rows[K, V]) DeleteEdge(b Writer, gen uint64, k EdgeKey[K]) error {
 	return nil
 }
 
-func decodeAdd(data []byte) (Source, error) {
+func (id SourceID) decode(data []byte) (Source, error) {
 	s, err := decodeSource(data)
-	if err == nil && s.DerivedAggregate {
+	if err == nil && s.DerivedAggregate && !id.IsReset() {
 		return Source{}, fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
 	}
 	return s, err
 }
 
+func decodeSourceRow(row tarp.Entry) (sourceTuple, SourceEntry, error) {
+	tuple, err := sourceTupleCodec.Decode(row.Key)
+	if err != nil {
+		return tuple, SourceEntry{}, fmt.Errorf("%w: decode source key: %w", ErrInvalidRow, err)
+	}
+	id, err := sourceIdentity(tuple.Kind, tuple.Identity)
+	if err != nil {
+		return tuple, SourceEntry{}, err
+	}
+	source, err := id.decode(row.Value)
+	return tuple, SourceEntry{ID: id, Source: source}, err
+}
+
+// GetSource reads one reset, local or replicated source by its exact identity.
 func (r *Rows[K, V]) GetSource(snap *tarp.Snapshot, gen uint64, k EdgeKey[K], id SourceID) (Source, bool, error) {
 	key, err := r.sourceKey(gen, sourceFamily, k, id)
 	if err != nil {
 		return Source{}, false, err
 	}
-	return readRow(snap, key, decodeAdd)
+	return readRow(snap, key, id.decode)
 }
 
-// PutSource writes the original canonical row format without a derived
+// PutSource writes a canonical row without a derived
 // ordering key. Use ReplaceSource for writes to certified generations.
 func (r *Rows[K, V]) PutSource(b Writer, gen uint64, k EdgeKey[K], id SourceID, s Source) error {
-	if s.DerivedAggregate {
+	if s.DerivedAggregate && !id.IsReset() {
 		return fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
 	}
 	key, err := r.sourceKey(gen, sourceFamily, k, id)
 	if err != nil {
 		return err
 	}
-	b.Put(key, appendSource(nil, s))
+	b.Put(key, encodeSource(s))
 	return nil
 }
 

@@ -24,7 +24,7 @@ func newGraphPolicyTestRuntime(t *testing.T) (*ServingRuntime, *Executor) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	return runtime, runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
+	return runtime, runtime.Executor().WithTombstoneTTL(time.Hour)
 }
 
 func TestGraphPolicyValidationOwnershipAndGenerations(t *testing.T) {
@@ -92,7 +92,7 @@ func TestGraphPolicyOwnsOnlyItsAvailableInstalledRuntimeAndPrimary(t *testing.T)
 	}{
 		{nil, runtime, primary}, {&GraphPolicyOwner{}, runtime, primary},
 		{owner, nil, primary}, {owner, runtime, nil},
-		{owner, otherRuntime, otherPrimary}, {owner, runtime, runtime.NewExecutor(nil)},
+		{owner, otherRuntime, otherPrimary}, {owner, runtime, otherPrimary},
 	} {
 		if invalid.owner.OwnsInstallation(invalid.runtime, invalid.primary) {
 			t.Fatal("unavailable or foreign graph installation accepted")

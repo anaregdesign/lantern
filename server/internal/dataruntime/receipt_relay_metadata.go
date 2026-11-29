@@ -18,27 +18,31 @@ type receiptWALEnvelopeMetadata struct {
 	receipts  []mutationreceipt.Receipt
 }
 
+// admittedGraphHeader describes immutable framing after bounded wire validation.
+// wireSize lets Snapshot tail admission reserve the exact frame before allocation.
+type admittedGraphHeader struct {
+	NamespaceFormat   string
+	Origin            hlc.NodeID
+	OriginSeq         uint64
+	HLC               hlc.Timestamp
+	Epoch             mutationreceipt.Epoch
+	PolicyFingerprint [32]byte
+	wireSize          int
+}
+
+func (h admittedGraphHeader) mutation(op *pb.MutationOp) *pb.Mutation {
+	return &pb.Mutation{NamespaceFormat: h.NamespaceFormat, Origin: h.Origin[:], Seq: h.OriginSeq, Hlc: hlcToProto(h.HLC), Op: op}
+}
+
 func receiptWALEnvelopeInfo(op mutationlog.MutationOp) (receiptWALEnvelopeMetadata, bool) {
 	switch value := op.(type) {
 	case *graphMutationEnvelope:
-		m := value.Mutation
-		call := m.GetOp().GetGraphMutation()
-		metadata := receiptWALEnvelopeMetadata{originSeq: m.GetSeq(), receipts: value.Receipts}
-		copy(metadata.origin[:], m.GetOrigin())
-		copy(metadata.epoch[:], call.GetDeploymentEpoch())
-		copy(metadata.policy[:], call.GetPolicyFingerprint())
-		return metadata, true
+		return receiptWALEnvelopeMetadata{origin: value.Origin, originSeq: value.OriginSeq, epoch: value.Epoch, policy: value.PolicyFingerprint, receipts: value.Receipts}, true
 	case *edgeCreateEnvelope:
 		if len(value.Receipts) == 0 {
 			return receiptWALEnvelopeMetadata{}, false
 		}
-		m := value.Mutation
-		call := m.GetOp().GetEdgeCreateEffect()
-		metadata := receiptWALEnvelopeMetadata{originSeq: m.GetSeq(), receipts: value.Receipts}
-		copy(metadata.origin[:], m.GetOrigin())
-		copy(metadata.epoch[:], call.GetDeploymentEpoch())
-		copy(metadata.policy[:], call.GetPolicyFingerprint())
-		return metadata, true
+		return receiptWALEnvelopeMetadata{origin: value.Origin, originSeq: value.OriginSeq, epoch: value.Epoch, policy: value.PolicyFingerprint, receipts: value.Receipts}, true
 	case *graphAddEffectEnvelope:
 		if !value.receiptBearing() {
 			return receiptWALEnvelopeMetadata{}, false

@@ -741,7 +741,7 @@ func (m *mixedHAGate) captureBackups(t *testing.T) {
 	t.Helper()
 	for node := range m.sdks {
 		rt, tip := mixedBackupView(t, node, fmt.Sprintf("/archive-%d", node+1), 3*len(m.originals), 0)
-		if origins := rt.NewExecutor(nil).OriginStates(); len(origins) != 2 {
+		if origins := rt.Executor().OriginStates(); len(origins) != 2 {
 			t.Fatalf("node %d backup origins %v", node+1, origins)
 		}
 		m.backupCuts[node] = tip
@@ -768,11 +768,8 @@ func (m *mixedHAGate) inspectClosedStores(t *testing.T) {
 		if w.seq <= m.backupCuts[node] || w.count != uint64(len(m.originals)*3) {
 			t.Fatal("expected complete closed cut after earlier witnessed point", node+1, w.seq, w.count)
 		}
-		ex := rt.NewExecutor(nil)
-		repl, err := rt.NewReplication(ex)
-		if err != nil {
-			t.Fatal(err)
-		}
+		ex := rt.Executor()
+		repl := rt.Replication()
 		if err := rt.CertifyInstallation(ex, repl); err != nil {
 			t.Fatal(err)
 		}
@@ -788,7 +785,7 @@ func (m *mixedHAGate) inspectClosedStores(t *testing.T) {
 		var frames uint64
 		done := errors.New("reached captured local relay tip")
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		err = repl.Subscribe(ctx, &pb.SubscribeRequest{AcceptReceiptEnvelopes: true, NamespaceFormat: "namespaced-v1"}, mixedRelayObserver(func(r *pb.SubscribeResponse) error {
+		err := repl.Subscribe(ctx, &pb.SubscribeRequest{AcceptReceiptEnvelopes: true, AcceptGraphMutations: true, NamespaceFormat: "namespaced-v1"}, mixedRelayObserver(func(r *pb.SubscribeResponse) error {
 			mutation := r.GetMutation()
 			if mutation == nil || mutation.Seq == 0 || len(mutation.Origin) != 16 {
 				return errors.New("invalid retained mutation identity")
@@ -831,7 +828,7 @@ func (m *mixedHAGate) checkRestoredOrigins(t *testing.T) {
 	for node := range m.sdks {
 		rt, _ := mixedBackupView(t, node, fmt.Sprintf("/restore-%d", node+1), 3*len(m.originals), m.backupCuts[node])
 		got := make(map[string]uint64)
-		for _, st := range rt.NewExecutor(nil).OriginStates() {
+		for _, st := range rt.Executor().OriginStates() {
 			got[fmt.Sprintf("%x", st.Origin)] = st.LastSeq
 		}
 		if !reflect.DeepEqual(m.closedOrigins, got) {

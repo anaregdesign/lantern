@@ -344,8 +344,7 @@ func (l *Log) Append(op MutationOp, ts hlc.Timestamp, stampers ...SeqStamper) (E
 	}
 	entry := Entry{Seq: seq, HLC: ts, Op: op}
 	if err := l.wal.Write(entry); err != nil {
-		var aborted *DefiniteWALAbort
-		if !errors.As(err, &aborted) {
+		if !definitelyAborted(err) {
 			l.legacyWALUncertain = true
 		}
 		return Entry{}, err

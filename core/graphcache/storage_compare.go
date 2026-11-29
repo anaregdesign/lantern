@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -113,11 +112,8 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 		return false
 	}
 	want := len(sources)
-	if edge.Base != nil {
-		want++
-	}
 	if w.cold {
-		if w.storedCount != want {
+		if w.stored.Count != want {
 			return false
 		}
 		// Online reclamation can invalidate a derived summary without
@@ -126,20 +122,12 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 		if w.storedSummaryInvalid {
 			return true
 		}
-		detail, folded := row.RetainedDetail(*scratch)
+		summary, folded := row.RetainedSummary(*scratch)
 		*scratch = folded
-		var earliest time.Time
-		var explicit bool
-		for _, entry := range folded {
-			expires := entry.Source.Expiration
-			if !expires.IsZero() && (earliest.IsZero() || expires.Before(earliest)) {
-				earliest = expires
-			}
-			explicit = explicit || entry.ID.ContribID != ([24]byte{})
-		}
-		sameSum := w.storedSum == detail.Weight || math.IsNaN(float64(w.storedSum)) && math.IsNaN(float64(detail.Weight))
-		return sameSum &&
-			w.storedExpiry.Equal(earliest) && w.storedLatest.Equal(detail.Expiration) && w.storedExplicit == explicit
+		cached := w.stored
+		sameWeight := cached.Weight == summary.Weight || math.IsNaN(float64(cached.Weight)) && math.IsNaN(float64(summary.Weight))
+		return sameWeight && cached.Explicit == summary.Explicit && cached.Permanent == summary.Permanent &&
+			cached.Earliest.Equal(summary.Earliest) && cached.Latest.Equal(summary.Latest)
 	}
 	if len(w.values) != want {
 		return false
@@ -150,15 +138,12 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 	for _, item := range sources {
 		retained[item.ID] = item.Source
 	}
-	if edge.Base != nil {
-		retained[graphstore.SourceID{}] = *edge.Base
-	}
 	for _, v := range w.values {
-		id := graphstore.SourceID{ContribID: v.contribID, Ordinal: v.ordinal}
-		if stored, ok := retained[id]; !ok || !sameStoredSource(v.storedSource(), stored) {
+		entry := v.sourceEntry()
+		if stored, ok := retained[entry.ID]; !ok || !entry.Source.Equal(stored) {
 			return false
 		}
-		delete(retained, id)
+		delete(retained, entry.ID)
 	}
 	return len(retained) == 0
 }

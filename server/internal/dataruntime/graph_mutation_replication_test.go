@@ -23,7 +23,7 @@ func TestGraphMutationDefiniteAbortThenOtherOrigin(t *testing.T) {
 	// Keep live commit/recovery semantics independent of elapsed budget checks.
 	synctest.Test(t, func(t *testing.T) {
 		_, _, origin := graphMutationCommittedFixture(t)
-		originTime := hlcFromProto(origin.Mutation.GetHlc())
+		originTime := hlcFromProto(origin.GraphMutation().GetHlc())
 		receiverID := originTime.NodeID
 		receiverID[0] ^= 0x80
 		attempts := 0
@@ -36,13 +36,13 @@ func TestGraphMutationDefiniteAbortThenOtherOrigin(t *testing.T) {
 		}), receiverID, 16, 1<<20)
 		bindPublicReceiptFixtureForConcurrencyTest(t, receiver)
 		before := receiver.cache.SnapshotReplication()
-		if err := receiver.service.ApplyMutation(t.Context(), origin.Mutation); connect.CodeOf(err) != connect.CodeUnavailable || attempts != 1 {
+		if err := receiver.service.ApplyMutation(t.Context(), origin.GraphMutation()); connect.CodeOf(err) != connect.CodeUnavailable || attempts != 1 {
 			t.Fatalf("first attempt: err=%v WAL attempts=%d", err, attempts)
 		}
 		if !reflect.DeepEqual(before, receiver.cache.SnapshotReplication()) || receiver.log.Len() != 0 || receiver.coordinator.store.Stats().Entries != 0 || receiver.service.LocalSeq(originTime.NodeID) != 0 {
 			t.Fatal("definite abort published graph, receipts, WAL or origin prefix")
 		}
-		provisional := receiver.service.pendingMutations[originTime.NodeID][1].receipts.(*graphMutationEnvelope)
+		provisional := receiver.service.pendingMutations[originTime.NodeID][1].localReceipt.(*graphMutationEnvelope)
 		newer := originTime
 		newer.Logical++
 		newer.NodeID[0] ^= 0x40
@@ -53,14 +53,14 @@ func TestGraphMutationDefiniteAbortThenOtherOrigin(t *testing.T) {
 		if err := receiver.service.ApplyMutation(t.Context(), overwrite); err != nil {
 			t.Fatal("other origin", err)
 		}
-		if err := receiver.service.ApplyMutation(t.Context(), origin.Mutation); err != nil {
+		if err := receiver.service.ApplyMutation(t.Context(), origin.GraphMutation()); err != nil {
 			t.Fatal("healthy retry pinned provisional projection", err)
 		}
 		if attempts != 3 || receiver.log.Len() != 2 || receiver.service.LocalSeq(originTime.NodeID) != 1 || receiver.service.LocalSeq(newer.NodeID) != 1 || receiver.coordinator.store.Stats().Entries != 3 {
 			t.Fatal("retry did not publish one complete decision")
 		}
 		local := mustRetainedPayloads(t, receiver.log)[1].Op.(*graphMutationEnvelope)
-		if local == provisional || !sameGraphMutationIntent(origin, local) || !reflect.DeepEqual(origin.Receipts, local.Receipts) || len(local.Mutation.GetOp().GetGraphMutation().GetProjection()) != 2 {
+		if local == provisional || !sameGraphMutationIntent(origin, local) || !reflect.DeepEqual(origin.Receipts, local.Receipts) || len(local.GraphMutation().GetOp().GetGraphMutation().GetProjection()) != 2 {
 			t.Fatal("retry changed origin proof or retained obsolete receiver projection")
 		}
 		for _, original := range origin.Receipts {
@@ -69,7 +69,7 @@ func TestGraphMutationDefiniteAbortThenOtherOrigin(t *testing.T) {
 				t.Fatal("original receipt row/result changed", status, err)
 			}
 		}
-		if err := receiver.service.ApplyMutation(t.Context(), origin.Mutation); err != nil || attempts != 3 || receiver.log.Len() != 2 || receiver.service.LocalSeq(originTime.NodeID) != 1 {
+		if err := receiver.service.ApplyMutation(t.Context(), origin.GraphMutation()); err != nil || attempts != 3 || receiver.log.Len() != 2 || receiver.service.LocalSeq(originTime.NodeID) != 1 {
 			t.Fatal("duplicate republished", err)
 		}
 		for key, want := range map[string]string{"a": "newer", "b": "second"} {
@@ -87,24 +87,24 @@ func TestGraphMutationUnattemptedProjectionDoesNotDropOriginEffects(t *testing.T
 	// Keep live commit/recovery semantics independent of elapsed budget checks.
 	synctest.Test(t, func(t *testing.T) {
 		_, _, origin := graphMutationCommittedFixture(t)
-		ts := hlcFromProto(origin.Mutation.GetHlc())
+		ts := hlcFromProto(origin.GraphMutation().GetHlc())
 		receiver := newReceiptEdgeDeleteFixtureWithLimits(t, nil, hlc.NodeID{0x57}, 16, 1<<20)
 		bindPublicReceiptFixtureForConcurrencyTest(t, receiver)
 		// Seed the pending state left by a pre-WAL budget rejection: a provisional
 		// plan omitted a, but no WAL decision exists. With that blocker now absent,
 		// the next healthy attempt must reconsider the original Put of a as well.
-		m := proto.Clone(origin.Mutation).(*pb.Mutation)
+		m := proto.Clone(origin.GraphMutation()).(*pb.Mutation)
 		m.GetOp().GetGraphMutation().Projection = m.GetOp().GetGraphMutation().Projection[1:]
 		provisional, err := decodeGraphMutation(m)
 		if err != nil {
 			t.Fatal(err)
 		}
-		pending := &pendingMutation{receipt: origin, receipts: provisional}
+		pending := &pendingMutation{receipt: origin, localReceipt: provisional}
 		if err := receiver.service.commitReplicatedGraphMutation(t.Context(), ts.NodeID, 1, ts, pending); err != nil {
 			t.Fatal(err)
 		}
 		local := mustRetainedPayloads(t, receiver.log)[0].Op.(*graphMutationEnvelope)
-		if !proto.Equal(local.Mutation, origin.Mutation) || receiver.log.Len() != 1 || receiver.service.LocalSeq(ts.NodeID) != 1 || receiver.coordinator.store.Stats().Entries != 3 {
+		if !proto.Equal(local.GraphMutation(), origin.GraphMutation()) || receiver.log.Len() != 1 || receiver.service.LocalSeq(ts.NodeID) != 1 || receiver.coordinator.store.Stats().Entries != 3 {
 			t.Fatal("unattempted projection constrained the committed decision")
 		}
 		if v, live := receiver.cache.GetVertex("a"); !live || v.GetString_() != "first" {
@@ -117,12 +117,12 @@ func TestGraphMutationUnattemptedProjectionDoesNotDropOriginEffects(t *testing.T
 }
 
 func TestGraphMutationCommittedProjectionRejectsDrift(t *testing.T) {
-	committed, err := decodeGraphMutation(graphMutationEnvelopeFixture(t).Mutation)
+	committed, err := decodeGraphMutation(graphMutationEnvelopeFixture(t).GraphMutation())
 	if err != nil {
 		t.Fatal(err)
 	}
 	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
-	newer := hlcFromProto(committed.Mutation.GetHlc())
+	newer := hlcFromProto(committed.GraphMutation().GetHlc())
 	newer.Logical++
 	graph.PutVertexWithExpirationHLC("a", &pb.Vertex{Key: "a", Value: &pb.Vertex_String_{String_: "newer"}}, time.Time{}, newer)
 	before := graph.SnapshotReplication()
@@ -144,8 +144,8 @@ func TestGraphMutationReceiverScratchStallKeepsPrefixAndWholeGraph(t *testing.T)
 		if err := f.cache.PutVertex("a", &pb.Vertex{Key: "a", Value: &pb.Vertex_String_{String_: strings.Repeat("old ", 2048)}}); err != nil {
 			t.Fatal(err)
 		}
-		err := f.service.ApplyMutation(t.Context(), origin.Mutation)
-		if connect.CodeOf(err) != connect.CodeResourceExhausted || f.log.Len() != 0 || f.coordinator.store.Stats().Entries != 0 || f.service.LocalSeq(hlcFromProto(origin.Mutation.Hlc).NodeID) != 0 {
+		err := f.service.ApplyMutation(t.Context(), origin.GraphMutation())
+		if connect.CodeOf(err) != connect.CodeResourceExhausted || f.log.Len() != 0 || f.coordinator.store.Stats().Entries != 0 || f.service.LocalSeq(hlcFromProto(origin.GraphMutation().Hlc).NodeID) != 0 {
 			t.Fatal("receiver advanced over an unrepresentable mixed plan", err)
 		}
 		if _, live := f.cache.GetVertex("b"); live {
@@ -160,11 +160,11 @@ func TestGraphMutationReceiverScratchStallKeepsPrefixAndWholeGraph(t *testing.T)
 func TestGraphMutationSubscribeRequiresExplicitAcceptance(t *testing.T) {
 	// Seed validated wire input for capability negotiation, without claiming
 	// that it proves a live receipt-safe commit.
-	original, err := decodeGraphMutation(graphMutationEnvelopeFixture(t).Mutation)
+	original, err := decodeGraphMutation(graphMutationEnvelopeFixture(t).GraphMutation())
 	if err != nil {
 		t.Fatal(err)
 	}
-	stamp := hlcFromProto(original.Mutation.GetHlc())
+	stamp := hlcFromProto(original.GraphMutation().GetHlc())
 	log := mutationlog.New(mutationlog.Options{Capacity: 8, SubscriberBuffer: 2})
 	runtime, err := newGraphRuntime(
 		graphcache.NewGraphCache[string, *pb.Vertex](time.Hour), log,
@@ -175,14 +175,10 @@ func TestGraphMutationSubscribeRequiresExplicitAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	svc := runtime.NewExecutor(nil)
 	if _, err := log.Append(original, stamp); err != nil {
 		t.Fatal(err)
 	}
-	peer, err := runtime.NewReplication(svc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	peer := runtime.Replication()
 	frames := make(chan *pb.SubscribeResponse, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
@@ -196,7 +192,7 @@ func TestGraphMutationSubscribeRequiresExplicitAcceptance(t *testing.T) {
 	}()
 	select {
 	case frame := <-frames:
-		if !proto.Equal(frame.GetMutation(), original.Mutation) {
+		if !proto.Equal(frame.GetMutation(), original.GraphMutation()) {
 			t.Fatal("split or altered envelope")
 		}
 	case <-ctx.Done():
@@ -213,10 +209,10 @@ func TestGraphMutationRelayPreservesOriginAndRecoveryProjection(t *testing.T) {
 		receiver := newReceiptEdgeDeleteFixtureWithLimits(t, nil, hlc.NodeID{0x52}, 16, 1<<20)
 		bindPublicReceiptFixtureForConcurrencyTest(t, receiver)
 		// A local newer Vertex blocks only that Put; the contribution still wins.
-		newer := hlcFromProto(origin.Mutation.GetHlc())
+		newer := hlcFromProto(origin.GraphMutation().GetHlc())
 		newer.Logical++
 		receiver.cache.PutVertexWithExpirationHLC("a", &pb.Vertex{Key: "a", Value: &pb.Vertex_String_{String_: "newer"}}, time.Time{}, newer)
-		if err := receiver.service.ApplyMutation(t.Context(), proto.Clone(origin.Mutation).(*pb.Mutation)); err != nil {
+		if err := receiver.service.ApplyMutation(t.Context(), proto.Clone(origin.GraphMutation()).(*pb.Mutation)); err != nil {
 			t.Fatal(err)
 		}
 		if v, _ := receiver.cache.GetVertex("a"); v.GetString_() != "newer" {
@@ -226,7 +222,7 @@ func TestGraphMutationRelayPreservesOriginAndRecoveryProjection(t *testing.T) {
 			t.Fatal(w, live)
 		}
 		local := mustRetainedPayloads(t, receiver.log)[0].Op.(*graphMutationEnvelope)
-		if !sameGraphMutationIntent(origin, local) || len(local.Mutation.GetOp().GetGraphMutation().GetProjection()) != 2 {
+		if !sameGraphMutationIntent(origin, local) || len(local.GraphMutation().GetOp().GetGraphMutation().GetProjection()) != 2 {
 			t.Fatal("origin evidence/projection drift")
 		}
 		// Relay to an unblocked node reconstructs the origin effect, not local loss.
@@ -255,7 +251,7 @@ func TestGraphMutationRelayPreservesOriginAndRecoveryProjection(t *testing.T) {
 			t.Fatal(v, live)
 		}
 		before := receiver.log.Len()
-		if err := receiver.service.ApplyMutation(t.Context(), origin.Mutation); err != nil || receiver.log.Len() != before {
+		if err := receiver.service.ApplyMutation(t.Context(), origin.GraphMutation()); err != nil || receiver.log.Len() != before {
 			t.Fatal("duplicate origin reapplied", err)
 		}
 		if originRuntime.receipt.store.Stats().Entries != receiver.coordinator.store.Stats().Entries {

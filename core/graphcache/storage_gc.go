@@ -59,11 +59,11 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 	if err := c.storage.rows.EnsureIncomingEdgeIndex(ctx, c.storage.db); err != nil {
 		return err
 	}
-	if !c.storage.sourceOrderVerified {
+	if !c.storage.sourceOrderVerified.Load() {
 		if err := c.storage.rows.EnsureSourceOrder(ctx, c.storage.db); err != nil {
 			return err
 		}
-		c.storage.sourceOrderVerified = true
+		c.storage.sourceOrderVerified.Store(true)
 	}
 	return c.storage.db.EnsureTopologyStats(ctx)
 }
@@ -214,11 +214,6 @@ func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance
 			vertices += len(effects.Vertices)
 			edges += removedEdges
 			stats.ExpiredContributions += len(effects.Sources)
-			for _, edge := range effects.Edges {
-				if edge.Before.Base != nil {
-					stats.ExpiredContributions++
-				}
-			}
 			cursor = next
 			return nil
 		})
@@ -359,8 +354,8 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 		c.mu.RUnlock()
 		if w != nil {
 			w.mu.Lock()
-			known = w.cold && !w.storedSummaryInvalid && (w.storedExpiry.IsZero() || now.Before(w.storedExpiry))
-			zero = w.storedSum == 0 && !w.storedExplicit
+			known = w.cold && !w.storedSummaryInvalid && (w.stored.Earliest.IsZero() || now.Before(w.stored.Earliest))
+			zero = w.stored.Reclaimable()
 			w.mu.Unlock()
 		}
 	}
@@ -369,7 +364,7 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 		if err != nil {
 			return structuralEdgeLive, err
 		}
-		zero = summary.Weight == 0 && !summary.Explicit
+		zero = summary.Reclaimable()
 	}
 	if zero {
 		return structuralEdgeZero, nil
@@ -457,14 +452,8 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 			return 0, err
 		}
 	}
-	removed := 0
 	for _, edge := range effects.Edges {
-		if edge.Removed {
-			c.removeStoredEdgeLocked(edge.Key, edge.Before.HLC)
-			removed++
-		} else if err := c.invalidateStoredExpirySource(edge.Key); err != nil {
-			return removed, err
-		}
+		c.removeStoredEdgeLocked(edge.Key, edge.Before.HLC)
 	}
 	for _, floor := range effects.Floors {
 		key := floor.Key
@@ -477,7 +466,7 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 			c.clearEdgeContributionTombstoneLocked(EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: key.ContribID})
 		}
 	}
-	return removed, nil
+	return len(effects.Edges), nil
 }
 
 // Once one Source is removed, the old aggregate may be wrong even at an
@@ -490,10 +479,10 @@ func (c *GraphCache[S, T]) invalidateStoredExpirySource(key graphstore.EdgeKey[S
 	}
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
-	if !bucket.cold || bucket.storedCount < 1 {
+	if !bucket.cold || bucket.stored.Count < 1 {
 		return fmt.Errorf("%w: expired Source disagrees with retained count", graphstore.ErrInvalidRow)
 	}
-	bucket.storedCount--
+	bucket.stored.Count--
 	bucket.storedSummaryInvalid = true
 	return nil
 }

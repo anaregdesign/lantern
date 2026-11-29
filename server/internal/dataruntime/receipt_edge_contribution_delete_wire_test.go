@@ -65,7 +65,7 @@ func TestReceiptEdgeContributionDeleteWireReceiptOnlyAndTampering(t *testing.T) 
 	_, original := receiptEdgeContributionDeleteCodecFixture(t)
 	receiptOnly := cloneReceiptEdgeContributionDeleteCodecEnvelope(original)
 	receiptOnly.Accepted = nil
-	receiptOnly.Mutation = receiptEdgeContributionDeleteWALMutation(receiptOnly)
+
 	wire, err := receiptOnly.ReplicationMutation()
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +176,7 @@ func TestReceiptEdgeContributionDeleteWireOwnsDecodedStateAndReceiverIntent(t *t
 	}
 	other := cloneReceiptEdgeContributionDeleteCodecEnvelope(decoded)
 	other.Accepted = nil
-	other.Mutation = receiptEdgeContributionDeleteWALMutation(other)
+
 	if !sameReceiptEdgeContributionDeleteIntent(decoded, other) {
 		t.Fatal("receiver-local accepted projection changed immutable intent")
 	}

@@ -5,11 +5,11 @@ import (
 	"strings"
 	"time"
 
-	"google.golang.org/protobuf/types/known/timestamppb"
-
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // BackupSnapshot streams the live subgraph induced by the requested prefix.
@@ -51,15 +51,7 @@ func (s *Executor) BackupSnapshot(ctx context.Context, request *pb.BackupSnapsho
 		if keep != nil && !keep[v.Key] {
 			continue
 		}
-		vertex := v.Value
-		if vertex == nil {
-			// Edge-created endpoints have no stored protobuf payload. Their
-			// identity and lifetime still belong to this captured graph cut.
-			vertex = &pb.Vertex{Key: v.Key, Value: &pb.Vertex_Nil{Nil: true}}
-			if !v.Expiration.IsZero() {
-				vertex.Expiration = timestamppb.New(v.Expiration)
-			}
-		}
+		vertex := snapshotVertexValue(v.Key, v.Value, v.Expiration)
 		if err := stream.Send(&pb.BackupSnapshotResponse{
 			Record: &pb.BackupSnapshotResponse_Vertex{Vertex: vertex},
 		}); err != nil {
@@ -122,15 +114,7 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 					live[row.Key] = struct{}{}
 				}
 			}
-			v := row.Vertex.Value
-			if v == nil {
-				v = &pb.Vertex{Key: row.Key, Value: &pb.Vertex_Nil{Nil: true}}
-				if !row.Vertex.Expiration.IsZero() {
-					v.Expiration = timestamppb.New(row.Vertex.Expiration)
-				}
-			} else if v.GetKey() != row.Key {
-				return graphReadError(graphstore.ErrInvalidRow)
-			}
+			v := snapshotVertexValue(row.Key, row.Vertex.Value, row.Vertex.Expiration)
 			if err := stream.Send(&pb.BackupSnapshotResponse{Record: &pb.BackupSnapshotResponse_Vertex{Vertex: v}}); err != nil {
 				return err
 			}
@@ -147,7 +131,7 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 	}
 	edges := rows.FoldedEdges(ctx, cut.Snapshot, cut.Generation, prefix, now)
 	if scope != nil {
-		reader := graphRead{cut: cut, rows: rows, now: now}
+		reader := graphRead{cut: cut, rows: rows, now: now, scope: scope}
 		edges = reader.scopedEdges(ctx, prefix, prefix, "", "")
 	}
 	for e, err := range edges {
@@ -184,24 +168,16 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 	return ctxToConnect(ctx.Err())
 }
 
-// foldBackupEdge collapses a snapshot edge's per-contribution
-// decomposition into the single wire Edge a backup carries: weight summed
-// across live contributions, expiration = the furthest-future contribution
-// (zero ⇒ permanent). This mirrors the fold in GraphCache.GetEdgeDetail
-// (core/graphcache weight.snapshot), so a dump→restore round-trip
-// reproduces the same GetEdge result.
+// foldBackupEdge folds one graph-only backup record at the snapshot's cut.
+// A permanent source makes the folded edge's lifetime unbounded.
 func foldBackupEdge(e graphcache.SnapshotEdge[string]) *pb.Edge {
-	var weight float32
-	var latest time.Time
+	var summary graph.EdgeSummary
 	for _, c := range e.Contributions {
-		weight += c.Weight
-		if c.Expiration.After(latest) {
-			latest = c.Expiration
-		}
+		summary.AddSource(c.Weight, c.Expiration, !c.ContribID.IsZero())
 	}
-	edge := &pb.Edge{Tail: e.Tail, Head: e.Head, Weight: weight}
-	if !latest.IsZero() {
-		edge.Expiration = timestamppb.New(latest)
+	edge := &pb.Edge{Tail: e.Tail, Head: e.Head, Weight: summary.Weight}
+	if expiration := summary.Expiration(); !expiration.IsZero() {
+		edge.Expiration = timestamppb.New(expiration)
 	}
 	return edge
 }

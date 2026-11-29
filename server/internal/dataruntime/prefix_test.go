@@ -17,6 +17,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func openStoredPrefixRuntime(t *testing.T) (*ServingRuntime, *Executor) {
@@ -28,7 +29,7 @@ func openStoredPrefixRuntime(t *testing.T) (*ServingRuntime, *Executor) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	return runtime, runtime.NewExecutor(nil)
+	return runtime, runtime.Executor()
 }
 
 func TestDeleteVerticesByPrefix_StoredCutFiltersAndPublishesExactOrderedVictims(t *testing.T) {
@@ -45,6 +46,7 @@ func TestDeleteVerticesByPrefix_StoredCutFiltersAndPublishesExactOrderedVictims(
 			vertex := graphstore.Vertex[*pb.Vertex]{Value: &pb.Vertex{Key: key}}
 			if key == "p:a" {
 				vertex.Expiration = time.Now().Add(-time.Minute)
+				vertex.Value.Expiration = timestamppb.New(vertex.Expiration)
 			}
 			if err := rows.PutVertex(b, gen, key, vertex); err != nil {
 				return err
@@ -635,14 +637,11 @@ func TestDeleteVerticesByPrefix_ReplicationFrameRejectedBeforeDelete(t *testing.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	svc := runtime.NewExecutor(nil).WithScanLimits(ScanLimits{
+	svc := runtime.Executor().WithScanLimits(ScanLimits{
 		DeleteByPrefixDefaultLimit: 100,
 		DeleteByPrefixMaxLimit:     100,
 	})
-	replication, err := runtime.NewReplication(svc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	replication := runtime.Replication()
 	if err := runtime.CertifyInstallationWithReplicationSendLimit(svc, replication, 128); err != nil {
 		t.Fatal(err)
 	}
@@ -990,14 +989,11 @@ func TestDeleteEdgesByPrefix_ReplicationFrameRejectedBeforeDelete(t *testing.T) 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	svc := runtime.NewExecutor(nil).WithScanLimits(ScanLimits{
+	svc := runtime.Executor().WithScanLimits(ScanLimits{
 		DeleteByPrefixDefaultLimit: 100,
 		DeleteByPrefixMaxLimit:     100,
 	})
-	replication, err := runtime.NewReplication(svc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	replication := runtime.Replication()
 	if err := runtime.CertifyInstallationWithReplicationSendLimit(svc, replication, 128); err != nil {
 		t.Fatal(err)
 	}

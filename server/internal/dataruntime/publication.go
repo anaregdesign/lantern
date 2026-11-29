@@ -33,7 +33,7 @@ const (
 type pendingMutation struct {
 	mutation       *pb.Mutation
 	receipt        receiptMutationEnvelope
-	receipts       receiptMutationEnvelope
+	localReceipt   receiptMutationEnvelope // receiver-accepted WAL record retained across retries
 	walOp          mutationlog.MutationOp
 	vertexApproval *localVertexWALApproval
 	size           int
@@ -55,35 +55,35 @@ func (s *Executor) validateReplicatedReceiptEnvelope(envelope receiptMutationEnv
 			return connect.NewError(connect.CodeInvalidArgument,
 				fmt.Errorf("graph-only Edge Add is not a receipt envelope"))
 		}
-		if s.receiptEdgeAddCoordinator == nil {
+		if s.receipts == nil {
 			return connect.NewError(connect.CodeUnimplemented,
 				fmt.Errorf("receipt-bearing Edge Add replication apply is not enabled"))
 		}
-		return s.receiptEdgeAddCoordinator.validateReplicatedEnvelope(value)
+		return s.receipts.validateReplicatedEdgeAdd(value)
 	case *edgeDeleteReceiptEnvelope:
-		if s.receiptEdgeDeleteCoordinator == nil {
+		if s.receipts == nil {
 			return connect.NewError(connect.CodeUnimplemented,
 				fmt.Errorf("receipt-bearing Edge Delete replication apply is not enabled"))
 		}
-		return s.receiptEdgeDeleteCoordinator.validateReplicatedEnvelope(value)
+		return s.receipts.validateReplicatedEdgeDelete(value)
 	case *edgeContributionDeleteReceiptEnvelope:
-		if s.receiptEdgeContributionDeleteCoordinator == nil {
+		if s.receipts == nil {
 			return connect.NewError(connect.CodeUnimplemented,
 				fmt.Errorf("receipt-bearing contribution Delete replication apply is not enabled"))
 		}
-		return s.receiptEdgeContributionDeleteCoordinator.validateReplicatedEnvelope(value)
+		return s.receipts.validateReplicatedEdgeContributionDelete(value)
 	case *vertexPutReceiptEnvelope:
-		if s.receiptVertexPutCoordinator == nil {
+		if s.receipts == nil {
 			return connect.NewError(connect.CodeUnimplemented,
 				fmt.Errorf("receipt-bearing Vertex Put replication apply is not enabled"))
 		}
-		return s.receiptVertexPutCoordinator.validateReplicatedEnvelope(value)
+		return s.receipts.validateReplicatedVertexPut(value)
 	case *vertexDeleteReceiptEnvelope:
-		if s.receiptVertexDeleteCoordinator == nil {
+		if s.receipts == nil {
 			return connect.NewError(connect.CodeUnimplemented,
 				fmt.Errorf("receipt-bearing Vertex Delete replication apply is not enabled"))
 		}
-		return s.receiptVertexDeleteCoordinator.validateReplicatedEnvelope(value)
+		return s.receipts.validateReplicatedVertexDelete(value)
 	default:
 		return connect.NewError(connect.CodeInvalidArgument,
 			fmt.Errorf("unknown receipt-bearing replication envelope %T", envelope))
@@ -127,40 +127,40 @@ func (s *Executor) commitReplicatedReceipt(
 	case *graphMutationEnvelope:
 		return "graph_mutation", s.commitReplicatedGraphMutation(ctx, origin, seq, ts, pending)
 	case *graphAddEffectEnvelope:
-		if s.receiptEdgeAddCoordinator == nil {
+		if s.receipts == nil {
 			return "", connect.NewError(connect.CodeInternal,
 				fmt.Errorf("receipt-bearing Edge Add coordinator became unavailable"))
 		}
 		return "replicated_receipt_edge_add",
-			s.receiptEdgeAddCoordinator.commitReplicated(ctx, origin, seq, ts, pending)
+			s.receipts.commitReplicatedEdgeAdd(ctx, origin, seq, ts, pending)
 	case *edgeDeleteReceiptEnvelope:
-		if s.receiptEdgeDeleteCoordinator == nil {
+		if s.receipts == nil {
 			return "", connect.NewError(connect.CodeInternal,
 				fmt.Errorf("receipt-bearing Edge Delete coordinator became unavailable"))
 		}
 		return "replicated_receipt_edge_delete",
-			s.receiptEdgeDeleteCoordinator.commitReplicated(ctx, origin, seq, ts, pending)
+			s.receipts.commitReplicatedEdgeDelete(ctx, origin, seq, ts, pending)
 	case *edgeContributionDeleteReceiptEnvelope:
-		if s.receiptEdgeContributionDeleteCoordinator == nil {
+		if s.receipts == nil {
 			return "", connect.NewError(connect.CodeInternal,
 				fmt.Errorf("receipt-bearing contribution Delete coordinator became unavailable"))
 		}
 		return "replicated_receipt_edge_contribution_delete",
-			s.receiptEdgeContributionDeleteCoordinator.commitReplicated(ctx, origin, seq, ts, pending)
+			s.receipts.commitReplicatedEdgeContributionDelete(ctx, origin, seq, ts, pending)
 	case *vertexPutReceiptEnvelope:
-		if s.receiptVertexPutCoordinator == nil {
+		if s.receipts == nil {
 			return "", connect.NewError(connect.CodeInternal,
 				fmt.Errorf("receipt-bearing Vertex Put coordinator became unavailable"))
 		}
 		return "replicated_receipt_vertex_put",
-			s.receiptVertexPutCoordinator.commitReplicated(ctx, origin, seq, ts, pending)
+			s.receipts.commitReplicatedVertexPut(ctx, origin, seq, ts, pending)
 	case *vertexDeleteReceiptEnvelope:
-		if s.receiptVertexDeleteCoordinator == nil {
+		if s.receipts == nil {
 			return "", connect.NewError(connect.CodeInternal,
 				fmt.Errorf("receipt-bearing Vertex Delete coordinator became unavailable"))
 		}
 		return "replicated_receipt_vertex_delete",
-			s.receiptVertexDeleteCoordinator.commitReplicated(ctx, origin, seq, ts, pending)
+			s.receipts.commitReplicatedVertexDelete(ctx, origin, seq, ts, pending)
 	default:
 		return "", connect.NewError(connect.CodeInternal,
 			fmt.Errorf("receipt-bearing replication coordinator became unavailable"))
@@ -401,7 +401,7 @@ func (s *Executor) SnapshotRepairRequired() bool {
 func (s *Executor) CanSkipSelfEcho(origin hlc.NodeID) bool {
 	s.replicationCutMu.RLock()
 	defer s.replicationCutMu.RUnlock()
-	return s.receiptStore == nil && s.clock != nil && s.clock.NodeID() == origin &&
+	return s.ledger == nil && s.clock != nil && s.clock.NodeID() == origin &&
 		s.origins != nil && s.origins.LocalSeq(origin) > 0 &&
 		s.publicationFaultCount == 0 && !s.receiptCommitFaulted && s.pendingLocalMutation == nil
 }
@@ -520,7 +520,7 @@ func (s *Executor) newLocalGraphDeleteEffectLocked(op *pb.MutationOp, ts hlc.Tim
 	return effect, nil
 }
 
-func (s *Executor) publishLocalGraphAddLocked(mutation *pb.Mutation, accepted []bool) error {
+func (s *Executor) publishLocalGraphAddLocked(mutation *pb.Mutation, accepted graphcache.EdgeAddOutcomes) error {
 	effect, err := newGraphAddEffectEnvelope(mutation, accepted)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("local Add publication evidence: %w", err))
@@ -565,8 +565,8 @@ func graphEffectMutation(op mutationlog.MutationOp) (*pb.Mutation, error) {
 			return effect.GraphMutation(), nil
 		}
 	case *graphAddEffectEnvelope:
-		if effect != nil && effect.GraphMutation() != nil {
-			return effect.GraphMutation(), nil
+		if m := effect.GraphMutation(); m != nil {
+			return m, nil
 		}
 	case *graphDeleteEffectEnvelope:
 		if effect != nil && effect.GraphMutation() != nil {
@@ -717,10 +717,10 @@ func maximalGraphEffectPublication(m *pb.Mutation) (mutationlog.MutationOp, erro
 		if err != nil {
 			return nil, err
 		}
-		accepted := make([]bool, 0, len(slots))
+		accepted := make(graphcache.EdgeAddOutcomes, 0, len(slots))
 		for _, present := range slots {
 			if present {
-				accepted = append(accepted, true)
+				accepted = append(accepted, graphcache.EdgeAddOutcome{Accepted: true})
 			}
 		}
 		effect, err = newGraphAddEffectEnvelope(m, accepted)
@@ -745,7 +745,7 @@ func maximalGraphEffectPublication(m *pb.Mutation) (mutationlog.MutationOp, erro
 
 func (s *Executor) validateGraphPublicationShape(m *pb.Mutation) error {
 	var err error
-	if s.receiptStore != nil {
+	if s.ledger != nil {
 		err = s.validateDurableGraphMutationPreflight(m)
 	} else {
 		err = validateGraphEffectPublicationShape(m)
@@ -1159,7 +1159,7 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 		}
 		storedOperation := ""
 		if !pending.applied {
-			if s.receiptStore != nil {
+			if s.ledger != nil {
 				ts := hlcFromProto(m.GetHlc())
 				if err := s.validateDurableGraphMutationPreflight(m); err != nil {
 					return connect.NewError(connect.CodeInvalidArgument,
@@ -1173,7 +1173,7 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 				}
 			}
 			var err error
-			storedOperation, err = s.commitReplicatedStoredContributionDelete(ctx, m)
+			storedOperation, err = s.commitReplicatedStoredDelete(ctx, m)
 			if err != nil {
 				return err
 			}
@@ -1196,7 +1196,7 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 				return connect.NewError(connect.CodeInternal, fmt.Errorf("replication: noncontiguous publication for origin %x seq %d", origin, seq))
 			}
 		}
-		if s.receiptStore != nil {
+		if s.ledger != nil {
 			if err := s.clock.RestoreFloor(hlcFromProto(m.GetHlc())); err != nil {
 				s.receiptOriginCutMu.Lock()
 				s.markReceiptCommitFaultLocked()
@@ -1221,7 +1221,7 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 func (s *Executor) applyQueuedGraphMutation(origin hlc.NodeID, seq uint64, pending *pendingMutation) error {
 	result, err := s.applyMutationGraph(pending.mutation)
 	if err != nil {
-		if s.receiptStore != nil {
+		if s.ledger != nil {
 			s.receiptOriginCutMu.Lock()
 			s.markReceiptCommitFaultLocked()
 			s.receiptOriginCutMu.Unlock()
@@ -1231,7 +1231,7 @@ func (s *Executor) applyQueuedGraphMutation(origin hlc.NodeID, seq uint64, pendi
 		return err
 	}
 	if result.opName == "" {
-		if s.receiptStore != nil {
+		if s.ledger != nil {
 			s.receiptOriginCutMu.Lock()
 			s.markReceiptCommitFaultLocked()
 			s.receiptOriginCutMu.Unlock()
@@ -1248,7 +1248,7 @@ func (s *Executor) applyQueuedGraphMutation(origin hlc.NodeID, seq uint64, pendi
 }
 
 func (s *Executor) persistDurableRemoteClockHighWater(ts hlc.Timestamp) error {
-	tx, err := s.receiptStore.Begin(time.Unix(0, ts.WallNs))
+	tx, err := s.ledger.store.Begin(time.Unix(0, ts.WallNs))
 	if err != nil {
 		return receiptStoreError(err)
 	}
@@ -1257,7 +1257,7 @@ func (s *Executor) persistDurableRemoteClockHighWater(ts hlc.Timestamp) error {
 }
 
 func (s *Executor) validateDurableRemoteHLC(ts hlc.Timestamp) error {
-	if s.receiptStore == nil {
+	if s.ledger == nil {
 		return nil
 	}
 	if s.clock == nil {

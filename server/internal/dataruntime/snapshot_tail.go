@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -344,9 +345,7 @@ func snapshotTailProjectionBudget(op mutationlog.MutationOp) (int, error) {
 	case *pb.Mutation:
 		mutation = value
 	case *graphMutationEnvelope:
-		if value != nil {
-			mutation = value.GraphMutation()
-		}
+		return value.replicationFrameSize()
 	case *graphAddEffectEnvelope:
 		mutation = value.GraphMutation()
 	case *graphPutEffectEnvelope:
@@ -354,7 +353,9 @@ func snapshotTailProjectionBudget(op mutationlog.MutationOp) (int, error) {
 	case *graphDeleteEffectEnvelope:
 		mutation = value.GraphMutation()
 	case *edgeCreateEnvelope:
-		mutation = value.GraphMutation()
+		if value != nil && value.wireSize > 0 {
+			return protowire.SizeTag(1) + protowire.SizeBytes(value.wireSize), nil
+		}
 	case *edgeDeleteReceiptEnvelope, *edgeContributionDeleteReceiptEnvelope, *vertexPutReceiptEnvelope, *vertexDeleteReceiptEnvelope:
 		return receiptVertexWALMaxBytes + 16, nil
 	default:

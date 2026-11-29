@@ -68,12 +68,12 @@ func (r *Rows[K, V]) IncomingEdges(ctx context.Context, snap *tarp.Snapshot, gen
 			yield(EdgeKey[K]{}, err)
 			return
 		}
-		encoded, err := r.keys.Encode(head)
+		encoded, err := r.encodeKey(head)
 		if err != nil {
 			yield(EdgeKey[K]{}, err)
 			return
 		}
-		prefix, err := tarp.EncodeOrderedTuplePrefix(h, string(encoded))
+		prefix, err := vertexTupleCodec.Encode(vertexTuple{h, encoded})
 		if err != nil {
 			yield(EdgeKey[K]{}, err)
 			return

@@ -239,38 +239,28 @@ release tag order, the toolchain-bump checklist, and the doc-staleness sweep —
 [CONTRIBUTING.md](CONTRIBUTING.md). Consult it whenever you take one of those actions.
 The load-bearing always-on essentials:
 
-- **Search existing Issues, then link or file one before any non-trivial change**,
-  including bugs, improvements, and validation repairs discovered mid-PR. Only
-  already-scoped direct doc edits or proofreading and in-flight review fixes to
-  the already-filed Issue are exempt; a newly discovered bug or improvement,
-  including in docs, always needs an Issue, even if one line. A cohesive PR
-  can close related Issues with one keyword per Issue
-  (`Closes #1, closes #2`).
-- **Track epic exits separately** in the driving Issue: merged source/CI, final
-  exact-source acceptance, publication, and human/device evidence, each with
-  done/total and linked blockers. Preliminary branch or simulator results do not
-  complete the final-source or physical buckets.
+- **Use GitHub Issues to define outcomes.** Keep related cleanup and review fixes
+  with the driving Issue. Open a separate Issue for independently tracked work.
+  A cohesive PR may implement several linked children of one parent. Use a
+  closing keyword for each completed Issue.
+- **Track the exits an epic schedules** in the driving Issue. Give separate
+  status for merged source/CI, qualification, publication or device evidence
+  when applicable.
 - **Preflight the complete task**: read the linked Issue acceptance, relevant CI
   jobs, repository instructions, existing authorization and environment/toolchain
   requirements before editing. Resolve missing prerequisites early; do independent
   work while a required input or shared validation slot is pending.
-- **One bounded implementation Issue → one cohesive PR** is the default. Include
-  source, paired tests, documentation and generated consumers; fix review and CI
-  findings within that PR. Epics and final acceptance owners keep separate exits.
-- **During edits and before push**, run affected unit tests. The local runner defaults to
-  the diff against fetched `origin/main`. Ordinary CLI changes need Go only. Status-only
-  prose uses text and link checks. Hosted CI selects integration, coverage, native and
-  security checks by consumer. The full local plan is explicit (`--full`).
+- **Choose local checks by changed behavior.** Exercise changed invariants and
+  compile affected callers. Reuse passing results while inputs and assumptions
+  hold. The affected runner helps when consumer scope is unclear. Record the
+  commands and outcomes in the PR. Hosted CI covers the integrated change.
 - **Continue within existing authorization** through implementation, tests, review
   fixes, CI repair and ordinary integration. Do not ask again for an already
   authorized action. Surface actual permission/environment blockers precisely;
   do not change credentials, scopes, protections or production environments to
   bypass them.
-- **Keep review and evidence concise**: pin head/tree, review changed behavior and
-  its dependency boundaries, retain raw logs and a short machine-generated verdict
-  with hashes. Re-review changed inputs and their implications after a fix; expand
-  only for new findings or invalid evidence. Use normal implementation effort for
-  routine work; reserve Ultra for new safety invariants and proof questions.
+- **Review changed behavior and its dependency boundaries.** Retain formal
+  head/tree verdicts and raw logs for designated validation or release gates.
 - **Budget costly validation** in the driving Issue; pin final merged source,
   preflight required family boundaries and reuse one immutable image/setup.
   Repeat only after relevant changes, invalid evidence or predeclared stability
@@ -287,20 +277,15 @@ The load-bearing always-on essentials:
   configured-source-integration independent. Dedicated runners set their own flags;
   ordinary tool/dependency/application settings stay intact. Policy adoption uses
   the prior contract subject to the scoped #1820/#1946 migrations above.
-- **Before every push**, satisfy the affected local or explicit pure-prose gate in
-  CONTRIBUTING. Unknown inputs expand local unit coverage and select broad hosted CI. Policy changes use the previous full
-  contract, except the explicit #1820 migration and #1946 local-only adoption use their
-  approved scoped contracts while retaining every other mandatory check. #1946
-  requires the current local gate without rerunning its retired local external-source bootstrap.
-  Hosted exact-merge/main,
-  release/environment configured-source-integration, archives
-  and physical evidence remain independent. Full Windows Rust compatibility moves
-  to manual/release; affected native ACL/filesystem/TLS/process checks still block.
+- **Exercise changes to executable checks** against their previous and proposed
+  behavior. Use the full local plan for changes with unbounded impact. Follow
+  [CONTRIBUTING.md](CONTRIBUTING.md#local-checks-before-push) for local checks.
+  Required hosted CI, release, archive and physical qualifications have their
+  own contracts.
 - **Never hand-edit generated code.** Regenerate `pb/**` with `go generate ./...` (buf,
   never `--clean`) and `server/cmd/wire_gen.go` from `server/` with `go tool wire ./cmd`.
-- **When your work surfaces a fact another open Issue needs, comment it on that Issue in
-  the same session** — never only in a PR description or chat reply, which are invisible
-  to whoever opens the Issue next. See CONTRIBUTING.md for the format.
+- **Link findings where they change an open Issue's scope, acceptance or next
+  action.** Keep the evidence in one place and link back to it.
 - Wait for all required CI checks before merging; never use `--admin`/`--no-verify`;
   merge `--squash --delete-branch`; never push to `main` directly.
 

@@ -15,7 +15,7 @@ func (r *Rows[K, V]) EnsureSourceOrder(ctx context.Context, db *DB) error {
 	return r.buildSourceOrder(ctx, db, true)
 }
 
-// BuildSourceOrder backfills a legacy active generation before recovery pins
+// BuildSourceOrder builds a missing order projection before recovery pins
 // a read cut. A marked generation is validated by EdgeRecoverySummaries.
 // An empty Source family needs no migration before runtime certification.
 func (r *Rows[K, V]) BuildSourceOrder(ctx context.Context, db *DB) error {
@@ -119,19 +119,11 @@ func walkExpectedSourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint6
 		if err != nil {
 			return 0, err
 		}
-		tuple, err := sourceTupleCodec.Decode(row.Key)
-		if err != nil {
-			return 0, fmt.Errorf("%w: decode Source key: %w", ErrInvalidRow, err)
-		}
-		id, err := sourceIdentity(tuple)
+		tuple, entry, err := decodeSourceRow(row)
 		if err != nil {
 			return 0, err
 		}
-		source, err := decodeAdd(row.Value)
-		if err != nil {
-			return 0, err
-		}
-		key, err := sourceOrderKey(tuple.Edge, source.HLC, id)
+		key, err := tuple.orderKey(entry.Source.HLC)
 		if err != nil {
 			return 0, err
 		}

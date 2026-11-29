@@ -57,7 +57,7 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 					if err != nil {
 						return err
 					}
-					if before.writeAllowed(*ts, now) {
+					if before.causalState().transition(deleteWrite, *ts, now) == installDelete {
 						keys = append(keys, row.Key)
 					}
 				}
@@ -153,10 +153,9 @@ func (c *GraphCache[S, T]) walkStoredVertexKeys(ctx context.Context, prefix, aft
 	}
 }
 
-func (c *GraphCache[S, T]) walkStoredTailHeads(ctx context.Context, tail S, tailProj, prefix, after string, visit func(string, S, string, S, float32, time.Time) bool) bool {
+func (c *GraphCache[S, T]) walkStoredTailHeads(ctx context.Context, tail S, tailProj, prefix, after string, now time.Time, visit func(string, S, string, S, float32, time.Time) bool) bool {
 	scope := queryViewFromContext(ctx)
 	remaining := true
-	now := time.Now()
 	err := c.storage.db.WithCommittedSnapshot(func(g uint64, snap *tarp.Snapshot) error {
 		for bounds := range scope.Ranges(prefix, true, false) {
 			lo := bounds.Lower

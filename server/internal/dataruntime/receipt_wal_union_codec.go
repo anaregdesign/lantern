@@ -204,7 +204,7 @@ func validateReceiptWALUnionEntry(entry mutationlog.Entry) error {
 		if _, err := encodeGraphMutationWAL(value); err != nil {
 			return err
 		}
-		if !entry.HLC.Equal(hlcFromProto(value.Mutation.GetHlc())) {
+		if !entry.HLC.Equal(value.HLC) {
 			return receiptWALUnionError("mixed graph mutation frame HLC differs")
 		}
 		return nil
@@ -254,21 +254,20 @@ func validateReceiptWALUnionEntry(entry mutationlog.Entry) error {
 		if err := validateGraphAddEffectEnvelope(value); err != nil {
 			return err
 		}
-		m := value.Mutation
-		var node hlc.NodeID
-		copy(node[:], m.GetHlc().GetNodeId())
-		payloadHLC := hlc.Timestamp{WallNs: m.GetHlc().GetWallNs(), Logical: m.GetHlc().GetLogical(), NodeID: node}
+		payloadHLC := value.HLC
+		if !value.receiptBearing() {
+			payloadHLC = hlcFromProto(value.graphOnly.GetHlc())
+		}
 		if !entry.HLC.Equal(payloadHLC) {
 			return receiptWALUnionError("relay HLC differs from graph Add effect HLC")
 		}
 		return nil
 	case *edgeCreateEnvelope:
-		verified, err := decodeEdgeCreateMutation(value.GraphMutation())
-		if err != nil {
+		if _, err := value.wire(); err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(value.Receipts, verified.Receipts) || !entry.HLC.Equal(hlcFromProto(value.Mutation.GetHlc())) {
-			return receiptWALUnionError("Create WAL receipt evidence or HLC differs")
+		if !entry.HLC.Equal(value.HLC) {
+			return receiptWALUnionError("Create WAL HLC differs")
 		}
 		return nil
 	case *edgeDeleteReceiptEnvelope:

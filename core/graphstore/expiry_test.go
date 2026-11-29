@@ -46,8 +46,8 @@ func TestReclaimExpiredResumesWithFreshCut(t *testing.T) {
 			rows.PutVertex(b, gen, "permanent", Vertex[string]{Value: "kept"}),
 			rows.PutFloor(b, gen, FloorKey[string]{Kind: VertexBarrier, Key: key(0)}, Floor{HLC: renewed}),
 			rows.PutFloor(b, gen, tombstone, Floor{HLC: old, Expiration: now}),
-			rows.PutEdge(b, gen, pair, Edge{HLC: old, Base: &Source{Expiration: now}}),
-			rows.PutEdge(b, gen, mixed, Edge{HLC: old, LastOrdinal: expiryChunkRows + 4, Base: &Source{Expiration: now}}),
+			putResetForTest(rows, b, gen, pair, Edge{HLC: old}, Source{Expiration: now}),
+			putResetForTest(rows, b, gen, mixed, Edge{HLC: old, LastOrdinal: expiryChunkRows + 4}, Source{Expiration: now}),
 			rows.PutSource(b, gen, mixed, SourceID{Ordinal: expiryChunkRows + 4}, Source{Weight: 3}),
 		)
 	}); err != nil {
@@ -145,7 +145,7 @@ func TestReclaimExpiredResumesWithFreshCut(t *testing.T) {
 			t.Fatalf("dead Edge found=%v err=%v", found, err)
 		}
 		edge, found, err := rows.GetEdge(s, gen, mixed)
-		if err != nil || !found || edge.Base != nil || edge.HLC != old || edge.LastOrdinal != expiryChunkRows+4 {
+		if err != nil || !found || edge.HLC != old || edge.LastOrdinal != expiryChunkRows+4 {
 			t.Fatalf("mixed Edge = %+v %v %v", edge, found, err)
 		}
 		count := 0
@@ -274,8 +274,8 @@ func TestReclaimExpiredChunkRevalidatesSelectedRows(t *testing.T) {
 		return errors.Join(
 			rows.PutVertex(b, gen, "expired", Vertex[string]{Value: "expired", Expiration: now, HLC: old}),
 			rows.PutVertex(b, gen, "renewed", Vertex[string]{Value: "old", Expiration: now, HLC: old}),
-			rows.PutEdge(b, gen, mixed, Edge{HLC: old, Base: &source}),
-			rows.PutEdge(b, gen, gone, Edge{HLC: old, Base: &source, LastOrdinal: 17}),
+			putResetForTest(rows, b, gen, mixed, Edge{HLC: old}, source),
+			putResetForTest(rows, b, gen, gone, Edge{HLC: old, LastOrdinal: 17}, source),
 			rows.PutEdge(b, gen, grew, Edge{HLC: old}),
 			rows.ReplaceSource(b, gen, mixed, removeID, nil, &source),
 			rows.ReplaceSource(b, gen, mixed, renewID, nil, &source),
@@ -326,8 +326,8 @@ func TestReclaimExpiredChunkRevalidatesSelectedRows(t *testing.T) {
 	}
 
 	sourcePlan := discover(cursor)
-	if !sourcePlan.Pending() || sourcePlan.ScannedSources() != 3 {
-		t.Fatalf("Source discovery did not measure three rows: %+v", sourcePlan)
+	if !sourcePlan.Pending() || sourcePlan.ScannedSources() != 5 {
+		t.Fatalf("Source discovery did not measure five rows: %+v", sourcePlan)
 	}
 	update(func(gen uint64, b Writer) error {
 		return errors.Join(
@@ -336,7 +336,9 @@ func TestReclaimExpiredChunkRevalidatesSelectedRows(t *testing.T) {
 		)
 	})
 	cursor, effects = apply(sourcePlan)
-	if len(effects.Sources) != 1 || effects.Sources[0].Key != mixed || effects.Sources[0].Source != (SourceEntry{ID: removeID, Source: source}) {
+	if len(effects.Sources) != 3 || effects.Sources[0] != (SourceExpiry[string]{mixed, SourceEntry{Source: source}}) ||
+		effects.Sources[1] != (SourceExpiry[string]{mixed, SourceEntry{ID: removeID, Source: source}}) ||
+		effects.Sources[2] != (SourceExpiry[string]{gone, SourceEntry{Source: source}}) {
 		t.Fatalf("Source effects = %+v", effects)
 	}
 
@@ -348,9 +350,7 @@ func TestReclaimExpiredChunkRevalidatesSelectedRows(t *testing.T) {
 		return rows.ReplaceSource(b, gen, grew, id(8), nil, &renewed)
 	})
 	cursor, effects = apply(edgePlan)
-	if len(effects.Edges) != 2 || effects.Edges[0].Key != mixed || effects.Edges[0].Removed ||
-		effects.Edges[0].Before.Base == nil || effects.Edges[1].Key != gone || !effects.Edges[1].Removed ||
-		effects.Edges[1].Before.LastOrdinal != 17 {
+	if len(effects.Edges) != 1 || effects.Edges[0].Key != gone || effects.Edges[0].Before.LastOrdinal != 17 {
 		t.Fatalf("Edge effects = %+v", effects)
 	}
 	for range 2 { // No Vertex or Edge tombstones in this fixture.
@@ -375,7 +375,7 @@ func TestReclaimExpiredChunkRevalidatesSelectedRows(t *testing.T) {
 			t.Fatalf("renewed Vertex = %+v %t %v", vertex, found, err)
 		}
 		edge, found, err := rows.GetEdge(snap, gen, mixed)
-		if err != nil || !found || edge.Base != nil || edge.HLC != old {
+		if err != nil || !found || edge.HLC != old {
 			t.Fatalf("mixed Edge = %+v %t %v", edge, found, err)
 		}
 		for key, want := range map[EdgeKey[string]]bool{gone: false, grew: true} {
@@ -401,7 +401,7 @@ func TestReclaimExpiredChunkRevalidatesSelectedRows(t *testing.T) {
 			}
 		}
 		summary, err := rows.SummarizeEdgeSources(ctx, snap, gen, mixed, edge, now, nil)
-		if err != nil || summary.RetainedAdds != 2 || summary.Count != 1 || summary.Weight != renewed.Weight {
+		if err != nil || summary.Retained.Count != 2 || summary.Count != 1 || summary.Weight != renewed.Weight {
 			t.Fatalf("remaining ordered Sources = %+v %v", summary, err)
 		}
 		return nil

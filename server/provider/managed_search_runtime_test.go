@@ -29,7 +29,7 @@ func managedSearchTestPrimary(t *testing.T) (*dataruntime.ServingRuntime, *datar
 	ConfigureGraphCache(data.GraphCache(), CacheConfig{namespaceFormat: "namespaced-v1"}, SearchConfig{Enabled: true, Positions: true})
 	limits := query.DefaultLimits()
 	limits.Enabled, limits.PositionsEnabled, limits.DefaultMinShould = true, true, 1
-	return data, data.NewExecutor(nil).WithSearchLimits(limits)
+	return data, data.Executor().WithSearchLimits(limits)
 }
 
 func managedSearchTestPolicy(t *testing.T, primary *dataruntime.Executor, generation uint64) *operationalpolicy.Policy {
@@ -94,7 +94,7 @@ func TestManagedSearchRuntimeSealsExactInstallationAndStagesLiveChanges(t *testi
 	if _, err := NewManagedSearchRuntime(t.Context(), manager, primary); err == nil {
 		t.Fatal("duplicate search installation accepted")
 	}
-	foreign := data.NewExecutor(nil).WithSearchLimits(primary.SearchPolicyBaseline())
+	foreign := dataruntime.NewExecutor(data.GraphCache()).WithSearchLimits(primary.SearchPolicyBaseline())
 	if certified.validFor(manager, foreign) {
 		t.Fatal("foreign primary accepted by certificate")
 	}
@@ -225,12 +225,13 @@ func TestManagedSearchRuntimeRefusesForeignBaselineAndUnavailableAuthority(t *te
 	}
 	failing, authority := operationalRuntimeTestManager(t, p)
 	failing.bootstrap = managedSearchBootstrap()
-	failing.runtime.data = data
+	failing.runtime.data = securityDataFixture(t)
 	failing.runtime.managedOperational = failing
 	authority.readErr = errors.New("authority unavailable")
-	other := data.NewExecutor(nil).WithSearchLimits(query.DefaultLimits())
+	other := failing.runtime.data.Executor().WithSearchLimits(query.DefaultLimits())
+	reads := authority.reads
 	marker, err := NewManagedSearchRuntime(t.Context(), failing, other)
-	if err == nil || marker.validFor(failing, other) || authority.binds != 0 {
+	if err == nil || marker.validFor(failing, other) || authority.reads <= reads || authority.binds != 0 {
 		t.Fatal("authority failure produced bootstrap certification")
 	}
 }

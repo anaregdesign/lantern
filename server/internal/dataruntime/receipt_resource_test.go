@@ -38,11 +38,8 @@ func TestReceiptResourceSurvivesAllWALFamiliesAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
-	svc := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	peer, err := runtime.NewReplication(svc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	svc := runtime.Executor().WithTombstoneTTL(time.Hour)
+	peer := runtime.Replication()
 	if err := runtime.CertifyInstallation(svc, peer); err != nil {
 		t.Fatal(err)
 	}

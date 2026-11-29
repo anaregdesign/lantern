@@ -100,16 +100,7 @@ func operationalPolicyApplyFixture(t *testing.T, public *CurrentAuthority, comma
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := public.Apply(ctx, review, producer, [32]byte{})
-	initialProgress, initialErr := result.Progress, err
-	result, err = operationalPolicyCompleteFixture(ctx, review, result, err, public.Lookup,
-		operationalPolicyRetainedFixture(public, review), func(ctx context.Context) bool {
-			return s3aPause(ctx, public.origin.network.limits.Backoff)
-		})
-	if err != nil {
-		t.Fatal("reviewed native commit failed", "initial", initialProgress, initialErr, "final", result.Progress, err)
-	}
-	return result
+	return applyReviewedChangeFixture(t, ctx, public, review, producer)
 }
 
 // A bounded scheduling refusal can retain H without applying it. Continue only

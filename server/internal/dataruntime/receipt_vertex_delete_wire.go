@@ -195,7 +195,7 @@ func decodeReceiptVertexDeleteMutation(m *pb.Mutation) (*vertexDeleteReceiptEnve
 				graphcache.IndexedVertexDelete[string]{Index: i, Key: item.GetKey()})
 		}
 	}
-	e.Mutation = receiptVertexDeleteGraphMutation(e)
+
 	if _, err := validateReceiptVertexDeleteWALEnvelope(e); err != nil {
 		return nil, err
 	}
@@ -330,9 +330,6 @@ func validateReceiptVertexDeleteWALEnvelope(e *vertexDeleteReceiptEnvelope) (int
 			return 0, receiptVertexDeleteWALError("accepted index or key drift at item %d", i)
 		}
 		previous = accepted.Index
-	}
-	if !proto.Equal(e.Mutation, receiptVertexDeleteGraphMutation(e)) {
-		return 0, receiptVertexDeleteWALError("graph projection drift")
 	}
 	size := proto.Size(receiptVertexDeleteReplicationMutation(e))
 	if size == 0 {

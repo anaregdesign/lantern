@@ -429,20 +429,20 @@ func TestAddEdgesWithExpirationContrib_Dedup(t *testing.T) {
 		batch := []graphcache.EdgeItem[string]{
 			{Tail: "s", Head: "h", Weight: 2.5, Expiration: exp, ContribID: id},
 		}
-		effective, deduped := c.AddEdgesWithExpirationContrib(batch)
-		if deduped != 0 {
+		effective := c.AddEdgesWithExpirationContrib(batch)
+		if deduped := effective.RejectedCount(); deduped != 0 {
 			t.Fatalf("first apply: deduped = %d, want 0", deduped)
 		}
-		if len(effective) != 1 || effective[0] != 2.5 {
+		if len(effective) != 1 || effective[0].Effective != 2.5 {
 			t.Fatalf("first apply: effective = %v, want [2.5]", effective)
 		}
 		// Replay the identical batch: must be an exact no-op, but the
 		// effective weight still reports the current live sum (#897).
-		effective, deduped = c.AddEdgesWithExpirationContrib(batch)
-		if deduped != 1 {
+		effective = c.AddEdgesWithExpirationContrib(batch)
+		if deduped := effective.RejectedCount(); deduped != 1 {
 			t.Fatalf("replay: deduped = %d, want 1", deduped)
 		}
-		if len(effective) != 1 || effective[0] != 2.5 {
+		if len(effective) != 1 || effective[0].Effective != 2.5 {
 			t.Fatalf("replay: effective = %v, want [2.5] (live sum on dedup no-op)", effective)
 		}
 		w, ok := c.GetWeight("s", "h")
@@ -459,18 +459,18 @@ func TestAddEdgesWithExpirationContrib_Dedup(t *testing.T) {
 		batch := []graphcache.EdgeItem[string]{
 			{Tail: "s", Head: "h", Weight: 2, Expiration: exp}, // ContribID zero
 		}
-		effective, deduped := c.AddEdgesWithExpirationContrib(batch)
-		if deduped != 0 {
+		effective := c.AddEdgesWithExpirationContrib(batch)
+		if deduped := effective.RejectedCount(); deduped != 0 {
 			t.Fatalf("first apply: deduped = %d, want 0", deduped)
 		}
-		if effective[0] != 2 {
+		if effective[0].Effective != 2 {
 			t.Fatalf("first apply: effective = %v, want [2]", effective)
 		}
-		effective, deduped = c.AddEdgesWithExpirationContrib(batch)
-		if deduped != 0 {
+		effective = c.AddEdgesWithExpirationContrib(batch)
+		if deduped := effective.RejectedCount(); deduped != 0 {
 			t.Fatalf("replay: deduped = %d, want 0 (zero id must not dedup)", deduped)
 		}
-		if effective[0] != 4 {
+		if effective[0].Effective != 4 {
 			t.Fatalf("replay: effective = %v, want [4] (accumulated sum)", effective)
 		}
 		if w, _ := c.GetWeight("s", "h"); w != 4 {
@@ -486,13 +486,13 @@ func TestAddEdgesWithExpirationContrib_Dedup(t *testing.T) {
 		c.AddEdgesWithExpirationContrib([]graphcache.EdgeItem[string]{
 			{Tail: "s", Head: "h", Weight: 1, Expiration: exp, ContribID: id1},
 		})
-		effective, deduped := c.AddEdgesWithExpirationContrib([]graphcache.EdgeItem[string]{
+		effective := c.AddEdgesWithExpirationContrib([]graphcache.EdgeItem[string]{
 			{Tail: "s", Head: "h", Weight: 1, Expiration: exp, ContribID: id2},
 		})
-		if deduped != 0 {
+		if deduped := effective.RejectedCount(); deduped != 0 {
 			t.Fatalf("distinct id: deduped = %d, want 0", deduped)
 		}
-		if effective[0] != 2 {
+		if effective[0].Effective != 2 {
 			t.Fatalf("distinct id: effective = %v, want [2] (post-accumulation sum)", effective)
 		}
 		if w, _ := c.GetWeight("s", "h"); w != 2 {
@@ -508,16 +508,16 @@ func TestAddEdgesWithExpirationContrib_Dedup(t *testing.T) {
 			{Tail: "s", Head: "a", Weight: 1, Expiration: exp, ContribID: id},
 		})
 		// Mix the already-seen id (deduped) with a fresh zero-id edge (applies).
-		effective, deduped := c.AddEdgesWithExpirationContrib([]graphcache.EdgeItem[string]{
+		effective := c.AddEdgesWithExpirationContrib([]graphcache.EdgeItem[string]{
 			{Tail: "s", Head: "a", Weight: 1, Expiration: exp, ContribID: id},
 			{Tail: "s", Head: "b", Weight: 1, Expiration: exp},
 		})
-		if deduped != 1 {
+		if deduped := effective.RejectedCount(); deduped != 1 {
 			t.Fatalf("mixed batch: deduped = %d, want 1", deduped)
 		}
 		// effective is index-aligned: [0] is the deduped edge's live sum, [1]
 		// is the freshly-applied edge's live sum.
-		if len(effective) != 2 || effective[0] != 1 || effective[1] != 1 {
+		if len(effective) != 2 || effective[0].Effective != 1 || effective[1].Effective != 1 {
 			t.Fatalf("mixed batch: effective = %v, want [1 1]", effective)
 		}
 		if w, _ := c.GetWeight("s", "a"); w != 1 {
@@ -552,18 +552,18 @@ func TestAddEdgesWithExpirationContrib_Dedup(t *testing.T) {
 			})
 		}
 		time.Sleep(60 * time.Millisecond) // let them expire
-		effective, _ := c.AddEdgesWithExpirationContrib([]graphcache.EdgeItem[string]{
+		effective := c.AddEdgesWithExpirationContrib([]graphcache.EdgeItem[string]{
 			{Tail: "s", Head: "h", Weight: 1, Expiration: time.Now().Add(time.Hour)},
 		})
 		w, ok := c.GetWeight("s", "h")
 		if !ok {
 			t.Fatal("edge missing")
 		}
-		if len(effective) != 1 || effective[0] != w {
+		if len(effective) != 1 || effective[0].Effective != w {
 			t.Fatalf("AddEdges effective = %v but GetWeight = %v — #917: the add path leaked expired weight", effective, w)
 		}
-		if effective[0] != 1 {
-			t.Fatalf("effective = %v, want 1 (unfixed code reports 51)", effective[0])
+		if effective[0].Effective != 1 {
+			t.Fatalf("effective = %v, want 1 (unfixed code reports 51)", effective[0].Effective)
 		}
 	})
 }
@@ -737,15 +737,15 @@ func TestAddEdgesWithExpirationContribHLC_TombstoneFenced(t *testing.T) {
 		if n := c.DeleteEdgesHLC([]graphcache.EdgeKey[string]{{Tail: "a", Head: "b"}}, newer, exp); n != 1 {
 			t.Fatalf("delete: got %d, want 1", n)
 		}
-		effective, deduped := c.AddEdgesWithExpirationContribHLC([]graphcache.EdgeItem[string]{
+		effective := c.AddEdgesWithExpirationContribHLC([]graphcache.EdgeItem[string]{
 			{Tail: "a", Head: "b", Weight: 5.0, Expiration: exp, ContribID: graphcache.ContribID{0: 2}},
 		}, older)
-		if deduped != 1 {
+		if deduped := effective.RejectedCount(); deduped != 1 {
 			t.Errorf("deduped: got %d, want 1 (tombstone-dropped)", deduped)
 		}
 		// A tombstone-dropped item applied nothing; its effective entry reports
 		// the current live sum, which is 0 here because the edge is deleted (#918).
-		if len(effective) != 1 || effective[0] != 0 {
+		if len(effective) != 1 || effective[0].Effective != 0 {
 			t.Errorf("effective: got %v, want [0] (tombstone-dropped adds nothing)", effective)
 		}
 		if _, ok := c.GetWeight("a", "b"); ok {
@@ -765,13 +765,13 @@ func TestAddEdgesWithExpirationContribHLC_TombstoneFenced(t *testing.T) {
 		})
 		// An older HLC contribution is fenced by the tombstone: it adds nothing,
 		// but its effective entry must report the current live sum (5), not 0 (#918).
-		effective, deduped := c.AddEdgesWithExpirationContribHLC([]graphcache.EdgeItem[string]{
+		effective := c.AddEdgesWithExpirationContribHLC([]graphcache.EdgeItem[string]{
 			{Tail: "a", Head: "b", Weight: 7.0, Expiration: exp, ContribID: graphcache.ContribID{0: 2}},
 		}, older)
-		if deduped != 1 {
+		if deduped := effective.RejectedCount(); deduped != 1 {
 			t.Errorf("deduped: got %d, want 1 (tombstone-fenced)", deduped)
 		}
-		if len(effective) != 1 || effective[0] != 5.0 {
+		if len(effective) != 1 || effective[0].Effective != 5.0 {
 			t.Errorf("effective: got %v, want [5] (fenced item reports current live sum)", effective)
 		}
 		if got, ok := c.GetWeight("a", "b"); !ok || got != 5.0 {
@@ -784,14 +784,14 @@ func TestAddEdgesWithExpirationContribHLC_TombstoneFenced(t *testing.T) {
 		items := []graphcache.EdgeItem[string]{
 			{Tail: "a", Head: "b", Weight: 1.0, Expiration: exp, ContribID: graphcache.ContribID{0: 9}},
 		}
-		if effective, d := c.AddEdgesWithExpirationContribHLC(items, older); d != 0 {
-			t.Errorf("first apply deduped: got %d, want 0", d)
-		} else if effective[0] != 1.0 {
+		if effective := c.AddEdgesWithExpirationContribHLC(items, older); effective.RejectedCount() != 0 {
+			t.Errorf("first apply deduped: got %d, want 0", effective.RejectedCount())
+		} else if effective[0].Effective != 1.0 {
 			t.Errorf("first apply effective: got %v, want [1]", effective)
 		}
-		if effective, d := c.AddEdgesWithExpirationContribHLC(items, newer); d != 1 {
-			t.Errorf("replay deduped: got %d, want 1 (same ContribID is idempotent)", d)
-		} else if effective[0] != 1.0 {
+		if effective := c.AddEdgesWithExpirationContribHLC(items, newer); effective.RejectedCount() != 1 {
+			t.Errorf("replay deduped: got %d, want 1 (same ContribID is idempotent)", effective.RejectedCount())
+		} else if effective[0].Effective != 1.0 {
 			t.Errorf("replay effective: got %v, want [1] (live sum on dedup no-op)", effective)
 		}
 		if got, ok := c.GetWeight("a", "b"); !ok || got != 1.0 {

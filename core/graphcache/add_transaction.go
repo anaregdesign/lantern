@@ -8,26 +8,30 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 )
 
-// IndexedEdgeAdd identifies a receiver-local accepted contribution in request
-// order. The original EdgeItem retains the contribution identity and intent.
-type IndexedEdgeAdd[S comparable] struct {
-	Index int
-	Item  EdgeItem[S]
+// EdgeAddOutcome is one input's result at this graph cut. A rejected
+// contribution still reports its edge's effective weight at that cut.
+type EdgeAddOutcome struct {
+	Effective float32
+	Accepted  bool
 }
 
-// EdgeAddStageResult is detached from the staged graph. Effective is aligned
-// with every request item; Accepted contains only contributions applied by
-// this receiver.
-type EdgeAddStageResult[S comparable] struct {
-	Effective []float32
-	Accepted  []IndexedEdgeAdd[S]
+// EdgeAddOutcomes records one graph decision per input, in request order.
+type EdgeAddOutcomes []EdgeAddOutcome
+
+func (results EdgeAddOutcomes) RejectedCount() int {
+	n := 0
+	for _, result := range results {
+		if !result.Accepted {
+			n++
+		}
+	}
+	return n
 }
 
 // EdgeAddTransaction keeps Add effects hidden until the matching receipt/WAL
 // publication commits. Abort restores the exact touched graph and indexes.
 type EdgeAddTransaction[S comparable, T any] struct {
-	stage  *stagedEdgeAdd[S, T]
-	result EdgeAddStageResult[S]
+	stage *stagedEdgeAdd[S, T]
 	stagedMutationLifecycle
 }
 
@@ -35,8 +39,9 @@ type EdgeAddTransaction[S comparable, T any] struct {
 func (c *GraphCache[S, T]) BeginEdgeAdd(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
+	admission *WriteAdmission,
 ) (*EdgeAddTransaction[S, T], error) {
-	return c.beginEdgeAdd(items, ts)
+	return c.beginEdgeAdd(items, ts, true, admission)
 }
 
 // BeginReplicatedEdgeAdd stages an already committed Add batch on a receiver.
@@ -44,12 +49,14 @@ func (c *GraphCache[S, T]) BeginReplicatedEdgeAdd(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
 ) (*EdgeAddTransaction[S, T], error) {
-	return c.beginEdgeAdd(items, ts)
+	return c.beginEdgeAdd(items, ts, false, nil)
 }
 
 func (c *GraphCache[S, T]) beginEdgeAdd(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
+	local bool,
+	admission *WriteAdmission,
 ) (*EdgeAddTransaction[S, T], error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Add requires a publication gate")
@@ -126,44 +133,27 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			return nil, search.ErrIndexIncomplete
 		}
 
-		_, _, provisionalAccepted, err := c.planStagedEdgeAddLocked(items, ts, time.Now())
-		if err != nil {
-			unlockMu()
-			return nil, err
-		}
-		provisionalEndpoints := append([]VertexItem[S, T](nil), endpoints...)
-		provisionalIndexes := c.stagedEdgeAddEndpointItemsLocked(
-			items, provisionalAccepted, provisionalEndpoints, indexByKey, time.Now(),
-		)
-		oldMissing := c.missingStagedVertexSearchBeforeLocked(
-			vertexKeysAt(provisionalEndpoints, provisionalIndexes),
-			oldSearch,
-		)
-		if len(oldMissing) > 0 {
-			unlockMu()
-			prepareStagedVertexSearchBefore(preparation, oldMissing, oldSearch)
-			continue
-		}
-
 		c.publicationGate.Lock()
 		lockState = 2
 		c.searchCommitMu.Lock()
 		lockState = 3
 		applicationTime := c.applicationTime()
-		if err := c.validateEdgeEndpointsLocked(items, applicationTime); err != nil {
-			unlockAll()
-			return nil, err
+		if local {
+			if err := c.validateEdgeEndpointsLocked(items, applicationTime, admission); err != nil {
+				unlockAll()
+				return nil, err
+			}
 		}
-		plans, effective, accepted, err := c.planStagedEdgeAddLocked(items, ts, applicationTime)
+		plans, results, err := c.planStagedEdgeAddLocked(items, ts, applicationTime)
 		if err != nil {
 			unlockAll()
 			return nil, err
 		}
 		finalEndpoints := append([]VertexItem[S, T](nil), endpoints...)
 		endpointIndexes := c.stagedEdgeAddEndpointItemsLocked(
-			items, accepted, finalEndpoints, indexByKey, applicationTime,
+			items, results, finalEndpoints, indexByKey, applicationTime,
 		)
-		oldMissing = c.missingStagedVertexSearchBeforeLocked(
+		oldMissing := c.missingStagedVertexSearchBeforeLocked(
 			vertexKeysAt(finalEndpoints, endpointIndexes),
 			oldSearch,
 		)
@@ -222,34 +212,22 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		}
 		stage := &stagedEdgeAdd[S, T]{
 			cache: c, vertex: vertexStage, plans: plans,
-			effective: effective, accepted: accepted,
+			results: results,
 		}
 		pending = stage
 		stage.applyLocked(finalEndpoints, endpointIndexes)
-		resultAccepted := make([]IndexedEdgeAdd[S], 0, len(items))
-		for i, ok := range accepted {
-			if ok {
-				resultAccepted = append(resultAccepted, IndexedEdgeAdd[S]{Index: i, Item: items[i]})
-			}
-		}
 		lockState = 0
-		return &EdgeAddTransaction[S, T]{
-			stage: stage,
-			result: EdgeAddStageResult[S]{
-				Effective: append([]float32(nil), effective...),
-				Accepted:  resultAccepted,
-			},
-		}, nil
+		return &EdgeAddTransaction[S, T]{stage: stage}, nil
 	}
 }
 
-// Result returns defensive copies of the authoritative effective weights and
-// receiver-local accepted projection.
-func (tx *EdgeAddTransaction[S, T]) Result() EdgeAddStageResult[S] {
-	return EdgeAddStageResult[S]{
-		Effective: append([]float32(nil), tx.result.Effective...),
-		Accepted:  append([]IndexedEdgeAdd[S](nil), tx.result.Accepted...),
-	}
+// Result returns a detached outcome for every input, in request order.
+func (tx *EdgeAddTransaction[S, T]) Result() []EdgeAddOutcome {
+	return tx.stage.outcomes()
+}
+
+func (s *stagedEdgeAdd[S, T]) outcomes() []EdgeAddOutcome {
+	return append([]EdgeAddOutcome{}, s.results...)
 }
 
 // Commit publishes the staged state by releasing its visibility locks.
@@ -268,5 +246,5 @@ func (tx *EdgeAddTransaction[S, T]) Abort() {
 	// Preserve Edge rollback before entering the Vertex cleanup boundary.
 	tx.closed = true
 	tx.stage.rollbackEdgesLocked()
-	tx.stagedMutationLifecycle.abort(tx.stage.vertex.rollbackWithEvictionsLocked, tx.stage.vertex.release)
+	tx.abort(tx.stage.vertex.rollbackLocked, tx.stage.vertex.release)
 }

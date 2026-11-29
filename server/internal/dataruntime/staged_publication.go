@@ -1,9 +1,13 @@
 package dataruntime
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -11,27 +15,219 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
-// stagedPublication owns one caller's WAL attempt, not its typed graph plan or
-// rollback journals. The caller holds replicationCutMu and receiptOriginCutMu,
-// defers failClosedOnPanic before acquiring Store/Graph/origin stages, and keeps
-// those stages' Abort defers. Thus rollback finishes before a panic marks the
-// executor faulted, and the outer gates exclude observers throughout.
-//
-// Standalone Create and stored contribution Delete can use this protocol with
-// no receipt Store. Legacy graph-first Append and SystemMetadata's
-// install-before-ring publication have different contracts.
+// stagedPublication holds the service's publication gates from origin
+// admission through WAL and visibility release. It unwinds the graph, Search
+// and Store stages under the gates and fences a panic during publication.
+// Graph-first writes and SystemMetadata use their own publication ordering.
 type stagedPublication struct {
-	service   *Executor
-	attempted bool
+	service       *Executor
+	attempted     bool
+	observe       func(context.Context, string)
+	local         bool
+	originHeld    bool
+	store         *mutationreceipt.Tx
+	graph         stagedGraph
+	releaseSearch func()
+	origin        hlc.NodeID
+	seq           uint64
+	peerFloor     hlc.Timestamp
+}
+
+// Peer apply already owns replicationCutMu across its contiguous drain.
+func (p *stagedPublication) enterLocal(ctx context.Context) error {
+	p.mark(ctx, "replication_lock_wait")
+	p.service.replicationCutMu.Lock()
+	p.local = true
+	return p.enterOrigin(ctx)
+}
+
+func (p *stagedPublication) enterOrigin(ctx context.Context) error {
+	p.mark(ctx, "origin_lock_wait")
+	p.service.receiptOriginCutMu.Lock()
+	p.originHeld = true
+	if p.service.publicationFaultCount != 0 || p.service.receiptCommitFaulted || p.service.snapshotInstallFaulted {
+		return publicationGapError()
+	}
+	p.mark(ctx, "receipt_begin")
+	return nil
+}
+
+func (p *stagedPublication) releaseCuts() {
+	if p.originHeld {
+		p.service.receiptOriginCutMu.Unlock()
+	}
+	if p.local {
+		p.service.replicationCutMu.Unlock()
+	}
+}
+
+func (p *stagedPublication) leave() {
+	// All partial acquisitions stay under the publication gates until undone.
+	defer p.releaseCuts()
+	defer p.failClosedOnPanic()
+	if p.store != nil {
+		defer p.store.Abort()
+	}
+	if p.releaseSearch != nil {
+		defer p.releaseSearch()
+	}
+	if p.graph != nil {
+		defer p.graph.Abort()
+	}
+	if value := recover(); value != nil {
+		panic(value)
+	}
 }
 
 func (p *stagedPublication) failClosedOnPanic() {
 	if value := recover(); value != nil {
-		if p.attempted {
-			p.service.markReceiptCommitFaultLocked()
-		}
-		panic(value)
+		p.faultOnPanic(value)
 	}
+}
+
+func (p *stagedPublication) faultOnPanic(value any) {
+	if p.attempted {
+		p.service.markReceiptCommitFaultLocked()
+	}
+	panic(value)
+}
+
+// Duplicate authorization precedes disclosure of the original result.
+func (p *stagedPublication) originalReceipts(ctx context.Context, store *mutationreceipt.Tx, intents []mutationreceipt.Intent) ([]mutationreceipt.Receipt, error) {
+	classification, prior, err := store.Classify(intents)
+	if err != nil {
+		return nil, receiptStoreError(err)
+	}
+	if classification == mutationreceipt.Duplicate {
+		p.mark(ctx, "duplicate_rows")
+		if err := p.service.authorizeReceiptRows(ctx, prior); err != nil {
+			return nil, err
+		}
+	}
+	return prior, nil
+}
+
+// Local admission captures both publication gates, authorizes duplicates, then
+// reserves one result slot per original input before checking graph capacity.
+// A standalone Create without a receipt store uses the same origin and graph cut.
+func (p *stagedPublication) admitLocal(ctx context.Context, store *mutationreceipt.Store, intents []mutationreceipt.Intent, vertices, edges int) ([]mutationreceipt.Receipt, error) {
+	if err := p.enterLocal(ctx); err != nil {
+		return nil, err
+	}
+	if store != nil {
+		if err := p.beginStore(store); err != nil {
+			return nil, err
+		}
+		prior, err := p.originalReceipts(ctx, p.store, intents)
+		if err != nil || prior != nil {
+			return prior, err
+		}
+		p.mark(ctx, "receipt_reserve")
+		results := make([][]byte, len(intents))
+		var zero [4]byte
+		create := []byte{byte(pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_ENDPOINT_NOT_LIVE)}
+		for i, intent := range intents {
+			switch intent.Kind {
+			case mutationreceipt.AddEdge:
+				results[i] = zero[:]
+			case mutationreceipt.CreateEdge:
+				results[i] = create
+			default:
+				results[i] = zero[:1]
+			}
+		}
+		if err := p.store.Reserve(results); err != nil {
+			return nil, receiptStoreError(err)
+		}
+	}
+	p.mark(ctx, "prepare_local_mutation")
+	s := p.service
+	if err := s.prepareLocalMutationLocked(); err != nil {
+		return nil, err
+	}
+	if vertices > 0 {
+		if err := s.checkVertexCapacity(vertices); err != nil {
+			return nil, err
+		}
+	}
+	if edges > 0 {
+		if err := s.checkEdgeCapacity(edges); err != nil {
+			return nil, err
+		}
+	}
+	if p.store != nil {
+		p.mark(ctx, "clock_floor")
+		floor, err := receiptClockFloor(p.store)
+		if err != nil {
+			return nil, receiptStoreError(err)
+		}
+		if err := s.clock.RestoreFloor(floor); err != nil {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
+	}
+	if s.clock != nil && s.log != nil {
+		p.origin = s.clock.NodeID()
+		p.seq = s.origins.LocalSeq(p.origin) + 1
+	}
+	return nil, nil
+}
+
+func (p *stagedPublication) beginStore(store *mutationreceipt.Store) error {
+	tx, err := store.Begin(time.Now())
+	if err != nil {
+		return receiptStoreError(err)
+	}
+	p.store = tx
+	return nil
+}
+
+// Peer admission uses committed origin evidence and validates the largest
+// possible relay frame before exposing a receiver graph plan.
+func (p *stagedPublication) admitPeer(ctx context.Context, store *mutationreceipt.Store, envelope receiptMutationEnvelope, rows []mutationreceipt.Receipt, ts hlc.Timestamp) error {
+	if err := p.enterOrigin(ctx); err != nil {
+		return err
+	}
+	if err := p.service.validateReplicationRelayFrame(envelope); err != nil {
+		return err
+	}
+	if err := p.beginStore(store); err != nil {
+		return err
+	}
+	if err := p.store.PrepareCommitted(rows, ts.WallNs/int64(time.Millisecond)); err != nil {
+		return receiptStoreError(err)
+	}
+	floor, err := receiptClockFloor(p.store)
+	if err != nil {
+		return receiptStoreError(err)
+	}
+	// Exact Edge deletion historically advances the Store floor only once
+	// its durable graph decision succeeds. Preserve that ordering on retries.
+	switch envelope.(type) {
+	case *edgeDeleteReceiptEnvelope, *edgeContributionDeleteReceiptEnvelope:
+		p.peerFloor = floor
+	default:
+		if err := p.service.clock.RestoreFloor(floor); err != nil {
+			return connect.NewError(connect.CodeInternal, err)
+		}
+	}
+	return nil
+}
+
+// Fill the existing reservation using authoritative original result evidence.
+func (p *stagedPublication) recordResults(results [][]byte, reductions []bool) ([]mutationreceipt.Receipt, error) {
+	if err := p.store.ReplaceReservedResults(results); err != nil {
+		return nil, receiptStoreError(err)
+	}
+	if reductions != nil {
+		if err := p.store.SetReservedLifecycleReductions(reductions); err != nil {
+			return nil, receiptStoreError(err)
+		}
+	}
+	rows, err := p.store.ReservedReceipts()
+	if err != nil {
+		return nil, receiptStoreError(err)
+	}
+	return rows, nil
 }
 
 // commit releases already-staged visibility after ring/sequence installation,
@@ -66,24 +262,141 @@ func (p *stagedPublication) commit(
 	} else {
 		_, err = p.service.log.CommitWithPostRingPublication(op, ts, release)
 	}
-	if err != nil && stagedPublicationRequiresRecovery(err) {
+	disposition := classifyPublication(err)
+	if disposition.requiresRecovery() {
 		p.service.markReceiptCommitFaultLocked()
 	}
-	return err
+	return publicationRPCError(err, disposition)
 }
 
-// Uncertain outcomes take precedence over abort/readiness sentinels: a WAL can
-// return ErrClosed or ErrSeqExhausted as its underlying error, and the Log then
-// joins it with ErrWALIndeterminate. Family-specific response codes stay in the
-// adapters; they cannot certify whether the durable write was absent.
-func stagedPublicationRequiresRecovery(err error) bool {
-	if errors.Is(err, mutationlog.ErrWALIndeterminate) ||
-		errors.Is(err, mutationlog.ErrPublicationInterrupted) {
-		return true
+type publicationDisposition uint8
+
+const (
+	publicationNotApplied publicationDisposition = iota
+	publicationPublished
+	publicationIndeterminate
+	publicationInterrupted
+)
+
+// An indeterminate WAL may wrap any sentinel as its cause. Only a direct
+// post-WAL interruption proves that the log had a successful write.
+func classifyPublication(err error) publicationDisposition {
+	switch {
+	case err == nil:
+		return publicationPublished
+	case errors.Is(err, mutationlog.ErrWALIndeterminate):
+		return publicationIndeterminate
+	case err == mutationlog.ErrPublicationInterrupted:
+		return publicationInterrupted
+	case errors.Is(err, mutationlog.ErrPublicationInterrupted):
+		return publicationIndeterminate
 	}
 	var definite *mutationlog.DefiniteWALAbort
-	return err != nil && !errors.As(err, &definite) &&
-		!errors.Is(err, mutationlog.ErrClosed) && !errors.Is(err, mutationlog.ErrSeqExhausted)
+	if errors.As(err, &definite) || errors.Is(err, mutationlog.ErrClosed) || errors.Is(err, mutationlog.ErrSeqExhausted) {
+		return publicationNotApplied
+	}
+	return publicationIndeterminate
+}
+
+func (d publicationDisposition) requiresRecovery() bool {
+	return d == publicationIndeterminate || d == publicationInterrupted
+}
+
+func stagedPublicationRequiresRecovery(err error) bool {
+	return classifyPublication(err).requiresRecovery()
+}
+
+// Only a proven nonexecution can report a capacity or admission rejection.
+// An uncertain WAL result and a failed post-WAL publication both fence the
+// runtime and report Unavailable, irrespective of any nested sentinel.
+func publicationRPCError(err error, disposition publicationDisposition) error {
+	if disposition == publicationPublished {
+		return nil
+	}
+	if disposition == publicationNotApplied {
+		if rejection := diskSearchWriteRejection(err); rejection != nil {
+			return rejection
+		}
+		if errors.Is(err, mutationlog.ErrSeqExhausted) || errors.Is(err, errReceiptEdgeDeleteWALCapacity) ||
+			errors.Is(err, errReceiptEdgeContributionDeleteWALCapacity) {
+			return connect.NewError(connect.CodeResourceExhausted, err)
+		}
+	}
+	return connect.NewError(connect.CodeUnavailable, err)
+}
+
+type stagedGraph interface {
+	graphcache.StorageRowWriter[string, *pb.Vertex]
+	Commit()
+	Abort()
+}
+
+func (p *stagedPublication) mark(ctx context.Context, stage string) {
+	if p.observe != nil {
+		p.observe(ctx, stage)
+	}
+}
+
+// Edge and contribution Delete stage a plan that is applied after reservation.
+func applyReceiptDelete(apply func()) func() error {
+	return func() error {
+		apply()
+		return nil
+	}
+}
+
+// publishReceipt binds the origin advance and receipt evidence to the staged
+// graph. The coordinator owns rollback of these stages until the WAL publishes.
+// A receiver retains its exact local evidence if the WAL must be retried.
+func (p *stagedPublication) publishReceipt(
+	ctx context.Context, seq uint64, ts hlc.Timestamp, op receiptMutationEnvelope,
+	prepare func() error, pending *pendingMutation,
+) error {
+	p.mark(ctx, "stage_origin")
+	origin, ok := p.service.origins.stageNext(ts.NodeID, seq, ts)
+	if !ok {
+		return connect.NewError(connect.CodeInternal,
+			fmt.Errorf("receipt could not stage contiguous origin %x seq %d", ts.NodeID, seq))
+	}
+	defer origin.Abort()
+	if err := ctx.Err(); err != nil {
+		return ctxToConnect(err)
+	}
+	p.mark(ctx, "stage_receipt")
+	if p.store != nil {
+		if err := p.store.Stage(); err != nil {
+			return receiptStoreError(err)
+		}
+	}
+	p.mark(ctx, "check_before_wal")
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return ctxToConnect(err)
+	}
+	if pending != nil {
+		pending.localReceipt = op
+	}
+	p.mark(ctx, "publication_enter")
+	if err := p.commit(op, ts, p.store, p.graph.Commit, origin, p.graph); err != nil {
+		return err
+	}
+	if pending != nil {
+		if p.peerFloor != (hlc.Timestamp{}) {
+			if err := p.service.clock.RestoreFloor(p.peerFloor); err != nil {
+				p.service.markReceiptCommitFaultLocked()
+				return connect.NewError(connect.CodeInternal, err)
+			}
+		}
+		if err := p.service.clock.RestoreFloor(ts); err != nil {
+			p.service.markReceiptCommitFaultLocked()
+			return connect.NewError(connect.CodeInternal, err)
+		}
+	}
+	return nil
 }
 
 // markReceiptCommitFaultLocked has no local retry path: a generic WAL error
@@ -112,4 +425,20 @@ func (s *Executor) markReceiptCommitFaultLocked() {
 		slog.Bool("snapshot_fault_at_set", s.snapshotInstallFaulted),
 		slog.Int("fault_count_before", faultCountBefore),
 		slog.Int("fault_count_after", s.publicationFaultCount))
+}
+
+// validatePeerReceipts binds original evidence to the receiving Store before
+// sequence suppression. Delete callers use the same wall sample for retention.
+func (c *receiptCoordinator) validatePeerReceipts(epoch mutationreceipt.Epoch, policy [32]byte, ts hlc.Timestamp, rows []mutationreceipt.Receipt) (time.Time, error) {
+	if epoch != c.store.Epoch() || policy != c.store.PolicyFingerprint() {
+		return time.Time{}, connect.NewError(connect.CodeFailedPrecondition, errors.New("replication receipt epoch or policy differs from the local Store"))
+	}
+	wall := c.service.remoteValidationWall()
+	if time.Unix(0, ts.WallNs).After(wall.Add(hlc.DefaultMaxSkew)) {
+		return wall, connect.NewError(connect.CodeInvalidArgument, errors.New("replication receipt origin HLC exceeds maximum clock skew"))
+	}
+	if err := c.store.ValidateCommitted(rows, ts.WallNs/int64(time.Millisecond)); err != nil {
+		return wall, receiptStoreError(err)
+	}
+	return wall, nil
 }

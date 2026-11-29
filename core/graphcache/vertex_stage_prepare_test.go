@@ -29,6 +29,7 @@ func TestVertexTransactionsRejectBeforeMutation(t *testing.T) {
 		tx, err := c.BeginVertexPut(
 			[]VertexItem[string, string]{{Key: "new", Value: "oversized", Expiration: time.Now().Add(time.Hour)}},
 			hlc.Timestamp{WallNs: 20}, true,
+			nil,
 		)
 		if tx != nil || err == nil {
 			if tx != nil {
@@ -49,12 +50,12 @@ func TestVertexTransactionsRejectBeforeMutation(t *testing.T) {
 		conditionMiss, err := c.BeginVertexPut(
 			[]VertexItem[string, string]{{Key: "seed", Value: "oversized", Expiration: time.Now().Add(time.Hour)}},
 			hlc.Timestamp{WallNs: 20}, true,
+			nil,
 		)
 		if err != nil {
 			t.Fatalf("condition-miss payload was analyzed: %v", err)
 		}
-		if got := conditionMiss.Result(); !slices.Equal(got.Outcomes, []PutOutcome{PutOutcomeConditionNotMet}) ||
-			len(got.Accepted) != 0 {
+		if got := conditionMiss.Result(); !slices.Equal(got.Outcomes, []PutOutcome{PutOutcomeConditionNotMet}) {
 			conditionMiss.Abort()
 			t.Fatalf("all-condition-miss result = %+v", got)
 		}
@@ -75,6 +76,7 @@ func TestVertexTransactionsRejectBeforeMutation(t *testing.T) {
 		if _, err := c.PutVerticesWithExpirationHLCOutcomesChecked(
 			[]VertexItem[string, string]{{Key: "first", Value: "first", Expiration: expiration}},
 			hlc.Timestamp{WallNs: 10},
+			nil,
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -82,6 +84,7 @@ func TestVertexTransactionsRejectBeforeMutation(t *testing.T) {
 		tx, err := c.BeginVertexPut(
 			[]VertexItem[string, string]{{Key: "second", Value: "second", Expiration: expiration}},
 			hlc.Timestamp{WallNs: 20}, false,
+			nil,
 		)
 		if tx != nil || err == nil {
 			if tx != nil {
@@ -158,6 +161,7 @@ func TestVertexTransactionsRejectBeforeMutation(t *testing.T) {
 		tx, err := c.BeginVertexPut(
 			[]VertexItem[string, string]{{Key: "seed", Value: "ignored", Expiration: expiration}},
 			hlc.Timestamp{WallNs: 20}, true,
+			nil,
 		)
 		if tx != nil || !errors.Is(err, search.ErrIndexIncomplete) {
 			if tx != nil {
@@ -213,6 +217,7 @@ func TestVertexTransactionsOnlyAnalyzeTouchedSearchDocuments(t *testing.T) {
 	put, err := c.BeginVertexPut(
 		[]VertexItem[string, string]{{Key: "key-0000", Value: "replacement", Expiration: expiration}},
 		hlc.Timestamp{WallNs: 20}, false,
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)

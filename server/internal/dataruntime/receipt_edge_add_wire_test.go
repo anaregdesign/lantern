@@ -99,17 +99,14 @@ func committedReceiptEdgeAddEnvelope(
 ) *graphAddEffectEnvelope {
 	t.Helper()
 	f := newReceiptEdgeDeleteFixtureWithLimits(t, nil, hlc.NodeID{0x65}, 32, 1<<20)
-	coordinator, err := newEdgeAddReceiptCoordinator(f.service, f.coordinator.store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	coordinator := f.coordinator
 	edges := make([]*pb.Edge, count)
 	for i := range edges {
 		edges[i] = &pb.Edge{
 			Tail: "wire-tail", Head: string(rune('a' + i)), Weight: float32(i + 1),
 		}
 	}
-	if _, err := coordinator.Commit(
+	if _, err := coordinator.commitEdgeAdd(
 		t.Context(),
 		receiptEdgeAddTestCall(t, f.epoch, 0x65, edges...),
 	); err != nil {
@@ -133,7 +130,7 @@ func TestReceiptEdgeAddWireAndWALRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !sameReceiptEdgeAddIntent(envelope, decoded) ||
-		!proto.Equal(envelope.Mutation, decoded.Mutation) ||
+		!proto.Equal(envelope.GraphMutation(), decoded.GraphMutation()) ||
 		len(decoded.AcceptedIndexes) != 2 {
 		t.Fatalf("wire round trip drift: original=%+v decoded=%+v", envelope, decoded)
 	}
@@ -171,7 +168,7 @@ func TestReceiptEdgeAddOriginalResultBitsSurviveWireAndWAL(t *testing.T) {
 			result := make([]byte, 4)
 			binary.BigEndian.PutUint32(result, tc.bits)
 			envelope.Receipts[0].Result = result
-			envelope.Mutation = receiptEdgeAddMutation(envelope)
+
 			wire, err := envelope.ReplicationMutation()
 			if err != nil {
 				t.Fatal(err)
@@ -303,7 +300,7 @@ func TestReceiptEdgeAddWireCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	envelope.Receipts[0].Digest = digest
-	envelope.Mutation = receiptEdgeAddMutation(envelope)
+
 	if _, err := envelope.ReplicationMutation(); !errors.Is(err, errReceiptEdgeAddWireCapacity) {
 		t.Fatalf("oversized receipt Add envelope = %v, want wire-capacity error", err)
 	}
@@ -332,7 +329,7 @@ func TestReceiptEdgeAddEndpointEffectWireWALAndIntent(t *testing.T) {
 	}
 	envelope.NoEndpointCreation = true
 	envelope.Receipts[0].Digest = digest
-	envelope.Mutation = receiptEdgeAddMutation(envelope)
+
 	raw, err := encodeReceiptWALUnion(envelope)
 	if err != nil {
 		t.Fatal(err)
@@ -342,7 +339,7 @@ func TestReceiptEdgeAddEndpointEffectWireWALAndIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	recovered, ok := decoded.(*graphAddEffectEnvelope)
-	if !ok || !recovered.NoEndpointCreation || !recovered.Mutation.GetOp().GetNoEndpointCreation() || !sameReceiptEdgeAddIntent(envelope, recovered) {
+	if !ok || !recovered.NoEndpointCreation || !recovered.GraphMutation().GetOp().GetNoEndpointCreation() || !sameReceiptEdgeAddIntent(envelope, recovered) {
 		t.Fatal("WAL hydration lost immutable endpoint effect")
 	}
 	recovered.NoEndpointCreation = false
@@ -376,16 +373,16 @@ func canonicalReceiptEdgeAddValidationEnvelope(tb testing.TB, count int) *graphA
 		Receipts:           make([]mutationreceipt.Receipt, count),
 	}
 	for i := range count {
-		tail, err := keyspace.DataKey("canonical:tail:" + string(rune('a'+i)))
+		tail, err := keyspace.LogicalKey("canonical:tail:" + string(rune('a'+i))).Encode()
 		if err != nil {
 			tb.Fatal(err)
 		}
-		head, err := keyspace.DataKey("canonical:head")
+		head, err := keyspace.LogicalKey("canonical:head").Encode()
 		if err != nil {
 			tb.Fatal(err)
 		}
 		edge := &pb.Edge{
-			Tail: tail, Head: head, Weight: 1.25,
+			Tail: string(tail), Head: string(head), Weight: 1.25,
 			Expiration: timestamppb.New(issued.Add(time.Hour)),
 		}
 		contribID := graphcache.ContribID{0x68, byte(i + 1)}
@@ -397,7 +394,7 @@ func canonicalReceiptEdgeAddValidationEnvelope(tb testing.TB, count int) *graphA
 		if err != nil {
 			tb.Fatal(err)
 		}
-		resource, err := receiptResourceIdentity(e.NamespaceFormat, tail, head)
+		resource, err := receiptResourceIdentity(e.NamespaceFormat, edge.Tail, edge.Head)
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -417,7 +414,7 @@ func canonicalReceiptEdgeAddValidationEnvelope(tb testing.TB, count int) *graphA
 			Result: result, DeadlineMillis: issued.Add(time.Hour).UnixMilli(),
 		}
 	}
-	e.Mutation = receiptEdgeAddMutation(e)
+
 	return e
 }
 
@@ -461,81 +458,31 @@ func TestReceiptEdgeAddCanonicalValidationExactBits(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			envelope := canonicalReceiptEdgeAddValidationEnvelope(t, 1)
 			binary.BigEndian.PutUint32(envelope.Receipts[0].Result, tc.bits)
-			envelope.Mutation = receiptEdgeAddMutation(envelope)
-			before, err := (proto.MarshalOptions{Deterministic: true}).Marshal(envelope.Mutation)
+
+			before, err := (proto.MarshalOptions{Deterministic: true}).Marshal(envelope.GraphMutation())
 			if err != nil {
 				t.Fatal(err)
 			}
 			if _, err := validateReceiptEdgeAddEnvelope(envelope); err != nil {
 				t.Fatalf("exact original result rejected: %v", err)
 			}
-			after, err := (proto.MarshalOptions{Deterministic: true}).Marshal(envelope.Mutation)
+			after, err := (proto.MarshalOptions{Deterministic: true}).Marshal(envelope.GraphMutation())
 			if err != nil || !bytes.Equal(before, after) {
 				t.Fatal("validation changed the owned wire mutation", err)
 			}
-			item := envelope.Mutation.GetOp().GetReplicatedReceiptEdgeAdd().Items[0]
+			item := envelope.GraphMutation().GetOp().GetReplicatedReceiptEdgeAdd().Items[0]
 			gotBits := math.Float32bits(item.Receipt.OriginalResult.GetAddEdgeEffectiveWeight())
 			if gotBits != tc.bits {
 				t.Fatalf("owned wire result bits = %08x, want %08x", gotBits, tc.bits)
 			}
-			item.Receipt.OriginalResult.Result = &pb.ReceiptResult_AddEdgeEffectiveWeight{
-				AddEdgeEffectiveWeight: math.Float32frombits(tc.bits ^ 1),
-			}
-			if _, err := validateReceiptEdgeAddEnvelope(envelope); err == nil {
-				t.Fatal("different original-result bits accepted")
-			}
-		})
-	}
-}
 
-func TestReceiptEdgeAddCanonicalValidationRejectsWireDrift(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		mutate func(*pb.Mutation)
-	}{
-		{"namespace", func(m *pb.Mutation) { m.NamespaceFormat = "" }},
-		{"origin", func(m *pb.Mutation) { m.Origin[0] ^= 1 }},
-		{"sequence", func(m *pb.Mutation) { m.Seq++ }},
-		{"hlc", func(m *pb.Mutation) { m.Hlc.WallNs++ }},
-		{"endpoint_effect", func(m *pb.Mutation) { m.Op.NoEndpointCreation = false }},
-		{"epoch", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().DeploymentEpoch[0] ^= 1 }},
-		{"policy", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().PolicyFingerprint[0] ^= 1 }},
-		{"original", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Original.Tail += "changed" }},
-		{"expiration_presence", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Original.Expiration = nil }},
-		{"contribution", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].ContribId[0] ^= 1 }},
-		{"accepted_projection", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].CausallyAccepted = false }},
-		{"operation_id", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Receipt.OperationId[25] ^= 1 }},
-		{"logical_call", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Receipt.LogicalCallId[0] ^= 1 }},
-		{"item_index", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Receipt.ItemIndex++ }},
-		{"item_count", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Receipt.ItemCount++ }},
-		{"digest", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Receipt.IntentSha256[0] ^= 1 }},
-		{"deadline", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Receipt.DeadlineUnixMs++ }},
-		{"result_presence", func(m *pb.Mutation) { m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Receipt.OriginalResult = nil }},
-		{"result_arm", func(m *pb.Mutation) {
-			m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Receipt.OriginalResult.Result =
-				&pb.ReceiptResult_DeleteEdgeExisted{DeleteEdgeExisted: true}
-		}},
-		{"unknown_outer", func(m *pb.Mutation) { m.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01}) }},
-		{"unknown_edge", func(m *pb.Mutation) {
-			m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Original.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
-		}},
-		{"unknown_result", func(m *pb.Mutation) {
-			m.GetOp().GetReplicatedReceiptEdgeAdd().Items[0].Receipt.OriginalResult.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			envelope := canonicalReceiptEdgeAddValidationEnvelope(t, 16)
-			tc.mutate(envelope.Mutation)
-			if _, err := validateReceiptEdgeAddEnvelope(envelope); err == nil {
-				t.Fatal("wire evidence drift accepted")
-			}
 		})
 	}
 }
 
 func TestReceiptEdgeAddPublishingMutationOwnsPayload(t *testing.T) {
 	envelope := canonicalReceiptEdgeAddValidationEnvelope(t, 16)
-	owned := envelope.Mutation
+	owned := envelope.GraphMutation()
 	before, err := (proto.MarshalOptions{Deterministic: true}).Marshal(owned)
 	if err != nil {
 		t.Fatal(err)
@@ -579,7 +526,7 @@ func refreshCanonicalReceiptEdgeAddValidationEnvelope(tb testing.TB, e *graphAdd
 		e.Receipts[i].Digest = digest
 		e.Receipts[i].Resource = resource
 	}
-	e.Mutation = receiptEdgeAddMutation(e)
+
 }
 
 func TestReceiptEdgeAddValidationProjectionMatchesOwnedBytes(t *testing.T) {
@@ -624,11 +571,11 @@ func TestReceiptEdgeAddValidationProjectionMatchesOwnedBytes(t *testing.T) {
 					for i, edge := range e.Original {
 						if !profile.namespaced {
 							var err error
-							edge.Tail, err = keyspace.LogicalKey(edge.Tail)
+							edge.Tail, err = decodeDataField(identityField, edge.Tail)
 							if err != nil {
 								t.Fatal(err)
 							}
-							edge.Head, err = keyspace.LogicalKey(edge.Head)
+							edge.Head, err = decodeDataField(identityField, edge.Head)
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -645,13 +592,13 @@ func TestReceiptEdgeAddValidationProjectionMatchesOwnedBytes(t *testing.T) {
 						binary.BigEndian.PutUint32(e.Receipts[i].Result, result.bits)
 					}
 					refreshCanonicalReceiptEdgeAddValidationEnvelope(t, e)
-					ownedRaw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(e.Mutation)
+					ownedRaw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(e.GraphMutation())
 					if err != nil {
 						t.Fatal(err)
 					}
-					projection := receiptEdgeAddValidationProjection(e)
+					projection := receiptEdgeAddProjection(e)
 					borrowedRaw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(projection)
-					if err != nil || !bytes.Equal(ownedRaw, borrowedRaw) || proto.Size(e.Mutation) != proto.Size(projection) {
+					if err != nil || !bytes.Equal(ownedRaw, borrowedRaw) || proto.Size(e.GraphMutation()) != proto.Size(projection) {
 						t.Fatal("borrowed canonical bytes or size differ from owned construction", err)
 					}
 					retention, err := validateReceiptEdgeAddEnvelope(e)
@@ -669,7 +616,7 @@ func TestReceiptEdgeAddValidationProjectionMatchesOwnedBytes(t *testing.T) {
 					}
 					// Compare semantic wire bytes, not protobuf MessageState or size
 					// caches, which Marshal/Size may update during a read.
-					after, err := (proto.MarshalOptions{Deterministic: true}).Marshal(receiptEdgeAddMutation(e))
+					after, err := (proto.MarshalOptions{Deterministic: true}).Marshal(e.GraphMutation())
 					if err != nil || !bytes.Equal(ownedRaw, after) {
 						t.Fatal("validation changed source evidence", err)
 					}
@@ -726,8 +673,9 @@ func TestReceiptEdgeAddValidationProjectionRefusesEnvelopeDrift(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := canonicalReceiptEdgeAddValidationEnvelope(t, 1)
-			tc.mutate(e.Mutation)
-			if _, err := validateReceiptEdgeAddEnvelope(e); err == nil {
+			wire := e.GraphMutation()
+			tc.mutate(wire)
+			if _, err := decodeReceiptEdgeAddMutation(wire); err == nil {
 				t.Fatal("unknown wire field accepted")
 			}
 		})
@@ -737,7 +685,7 @@ func TestReceiptEdgeAddValidationProjectionRefusesEnvelopeDrift(t *testing.T) {
 func TestReceiptEdgeAddValidationProjectionCapacityBoundary(t *testing.T) {
 	e := canonicalReceiptEdgeAddValidationEnvelope(t, 1)
 	payload := keyspace.DataPrefix + strings.Repeat("x", receiptVertexWALMaxBytes+1)
-	wire := receiptEdgeAddMutation(e)
+	wire := e.GraphMutation()
 	item := wire.GetOp().GetReplicatedReceiptEdgeAdd().Items[0]
 	low, high, best := len(keyspace.DataPrefix)+1, len(payload), -1
 	for low <= high {
@@ -756,8 +704,8 @@ func TestReceiptEdgeAddValidationProjectionCapacityBoundary(t *testing.T) {
 	for _, count := range []int{best, best + 1} {
 		e.Original[0].Head = payload[:count]
 		refreshCanonicalReceiptEdgeAddValidationEnvelope(t, e)
-		ownedSize := proto.Size(e.Mutation)
-		if size := proto.Size(receiptEdgeAddValidationProjection(e)); size != ownedSize {
+		ownedSize := proto.Size(e.GraphMutation())
+		if size := proto.Size(receiptEdgeAddProjection(e)); size != ownedSize {
 			t.Fatalf("borrowed size = %d, want owned %d", size, ownedSize)
 		}
 		_, err := validateReceiptEdgeAddEnvelope(e)
@@ -774,7 +722,7 @@ func TestReceiptEdgeAddValidationProjectionCapacityBoundary(t *testing.T) {
 func TestReceiptEdgeAddValidationProjectionConcurrentReads(t *testing.T) {
 	// A separate but identical fixture supplies expected bytes without warming
 	// the shared fixture's newly constructed generated messages.
-	wantRaw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(canonicalReceiptEdgeAddValidationEnvelope(t, 16).Mutation)
+	wantRaw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(canonicalReceiptEdgeAddValidationEnvelope(t, 16).GraphMutation())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -802,7 +750,7 @@ func TestReceiptEdgeAddValidationProjectionConcurrentReads(t *testing.T) {
 					results <- errors.New("concurrent validation retention drift")
 					return
 				}
-				raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(e.Mutation)
+				raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(e.GraphMutation())
 				if err != nil || !bytes.Equal(wantRaw, raw) {
 					results <- errors.New("concurrent serialization changed wire bytes")
 					return
@@ -816,7 +764,7 @@ func TestReceiptEdgeAddValidationProjectionConcurrentReads(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	after, err := (proto.MarshalOptions{Deterministic: true}).Marshal(receiptEdgeAddMutation(e))
+	after, err := (proto.MarshalOptions{Deterministic: true}).Marshal(e.GraphMutation())
 	if err != nil || !bytes.Equal(wantRaw, after) {
 		t.Fatal("concurrent reads changed source evidence", err)
 	}

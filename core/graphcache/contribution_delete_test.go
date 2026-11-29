@@ -25,14 +25,15 @@ func TestDeleteEdgeContributionsPreservesOtherRowsAndFencesDelayedAdd(t *testing
 	a := EdgeContributionKey[string]{Tail: "tail", Head: "head", ContribID: addA}
 	b := EdgeContributionKey[string]{Tail: "tail", Head: "head", ContribID: addB}
 	missing := EdgeContributionKey[string]{Tail: "tail", Head: "head", ContribID: ContribID{3}}
-	existed, accepted, err := cache.DeleteEdgeContributionsHLCDecisionsChecked(
+	rows, err := cache.DeleteEdgeContributionsHLCDecisionsChecked(
 		[]EdgeContributionKey[string]{a, missing, a, b}, ts(4), expiration)
+	existed, accepted := rows.Existed(), rows.AcceptedIndexes()
 	if err != nil || !slices.Equal(existed, []bool{true, false, false, true}) ||
 		!slices.Equal(accepted, []int{0, 1, 2, 3}) {
 		t.Fatalf("Delete outcomes = %v, accepted=%v, err=%v", existed, accepted, err)
 	}
 	if weight, ok := cache.GetWeight("tail", "head"); !ok || weight != 10 {
-		t.Fatalf("Delete removed Put base: weight=%v, present=%v", weight, ok)
+		t.Fatalf("Delete removed reset source: weight=%v, present=%v", weight, ok)
 	}
 	if cache.AddEdgeWithExpirationContribHLC("tail", "head", 4, expiration, addA, ts(2)) ||
 		cache.AddEdgeWithExpirationContribHLC("tail", "head", 4, expiration, addA, ts(5)) ||
@@ -66,7 +67,8 @@ func TestDeleteEdgeContributionAbsentStillConsumesCapacityAndExpiryReclaimsIt(t 
 	a := EdgeContributionKey[string]{Tail: "tail", Head: "head", ContribID: ContribID{1}}
 	b := EdgeContributionKey[string]{Tail: "tail", Head: "head", ContribID: ContribID{2}}
 	ts := hlc.Timestamp{WallNs: 10}
-	existed, accepted, err := cache.DeleteEdgeContributionsHLCDecisionsChecked([]EdgeContributionKey[string]{a, a}, ts, deadline)
+	rows, err := cache.DeleteEdgeContributionsHLCDecisionsChecked([]EdgeContributionKey[string]{a, a}, ts, deadline)
+	existed, accepted := rows.Existed(), rows.AcceptedIndexes()
 	if err != nil || !slices.Equal(existed, []bool{false, false}) || !slices.Equal(accepted, []int{0, 1}) {
 		t.Fatalf("accepted absent duplicate = %v, %v, %v", existed, accepted, err)
 	}
@@ -75,7 +77,8 @@ func TestDeleteEdgeContributionAbsentStillConsumesCapacityAndExpiryReclaimsIt(t 
 		!before.OldestEdgeRetentionDeadline.Equal(deadline) {
 		t.Fatalf("unbounded or unaccounted tombstone: %+v", before)
 	}
-	existed, accepted, err = cache.DeleteEdgeContributionsHLCDecisionsChecked([]EdgeContributionKey[string]{a, b}, ts, deadline)
+	rows, err = cache.DeleteEdgeContributionsHLCDecisionsChecked([]EdgeContributionKey[string]{a, b}, ts, deadline)
+	existed, accepted = rows.Existed(), rows.AcceptedIndexes()
 	var capacity *CausalMetadataCapacityError
 	if existed != nil || accepted != nil || !errors.As(err, &capacity) ||
 		capacity.Current != 1 || capacity.Requested != 1 {
@@ -86,7 +89,7 @@ func TestDeleteEdgeContributionAbsentStillConsumesCapacityAndExpiryReclaimsIt(t 
 	}
 	// An already-committed remote Delete must still converge across a
 	// differently configured replica, including its over-limit metrics.
-	if _, _, err := cache.DeleteEdgeContributionsHLCDecisions([]EdgeContributionKey[string]{b}, ts, deadline); err != nil {
+	if _, err := cache.DeleteEdgeContributionsHLCDecisions([]EdgeContributionKey[string]{b}, ts, deadline); err != nil {
 		t.Fatal(err)
 	}
 	if stats := cache.CausalMetadataStats(); stats.EdgeEntries != 2 || !stats.EdgeOverLimit {
@@ -98,7 +101,7 @@ func TestDeleteEdgeContributionAbsentStillConsumesCapacityAndExpiryReclaimsIt(t 
 	if stats := cache.CausalMetadataStats(); stats.EdgeEntries != 0 || stats.EdgeEstimatedBytes != 0 {
 		t.Fatalf("GC failed to reclaim per-ID floors: %+v", stats)
 	}
-	if _, _, err := cache.DeleteEdgeContributionsHLCDecisionsChecked([]EdgeContributionKey[string]{b}, hlc.Timestamp{WallNs: 20}, deadline.Add(time.Hour)); err != nil {
+	if _, err := cache.DeleteEdgeContributionsHLCDecisionsChecked([]EdgeContributionKey[string]{b}, hlc.Timestamp{WallNs: 20}, deadline.Add(time.Hour)); err != nil {
 		t.Fatalf("reclaimed capacity was not reusable: %v", err)
 	}
 }
@@ -120,19 +123,13 @@ func TestDeleteEdgeContributionStagesAndRestoresExactState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := EdgeContributionDeleteStageResult[string]{
-		Existed: []bool{true, false, true},
-		Accepted: []IndexedEdgeContributionDelete[string]{
-			{Index: 0, Key: a}, {Index: 1, Key: a}, {Index: 2, Key: b},
-		},
-	}
+	want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true}, {Accepted: true, Existed: true}}
 	if got := tx.Result(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("prepared result=%+v want=%+v", got, want)
 	}
 	tampered := tx.Result()
-	tampered.Existed[0] = false
-	tampered.Accepted[0].Index = 99
-	tampered.Accepted[0].Key.ContribID = ContribID{99}
+	tampered[0].Existed = false
+	tampered[0].Accepted = false
 	if got := tx.Result(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("result aliases authoritative state: %+v", got)
 	}
@@ -168,13 +165,13 @@ func TestDeleteEdgeContributionStagesAndRestoresExactState(t *testing.T) {
 func TestDeleteEdgeContributionRejectsZeroIdentityAndDeadline(t *testing.T) {
 	cache := NewGraphCache[string, string](time.Hour)
 	key := EdgeContributionKey[string]{Tail: "a", Head: "b"}
-	if _, _, err := cache.DeleteEdgeContributionsHLCDecisionsChecked(
+	if _, err := cache.DeleteEdgeContributionsHLCDecisionsChecked(
 		[]EdgeContributionKey[string]{key}, hlc.Timestamp{WallNs: 1}, time.Now().Add(time.Hour),
 	); err == nil {
 		t.Fatal("zero ContribID was accepted")
 	}
 	key.ContribID[0] = 1
-	if _, _, err := cache.DeleteEdgeContributionsHLCDecisionsChecked(
+	if _, err := cache.DeleteEdgeContributionsHLCDecisionsChecked(
 		[]EdgeContributionKey[string]{key}, hlc.Timestamp{WallNs: 1}, time.Time{},
 	); err == nil {
 		t.Fatal("nonzero causal Delete without D4 deadline was accepted")

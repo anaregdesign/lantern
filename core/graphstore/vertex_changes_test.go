@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -34,7 +35,7 @@ func TestTrackVertexWritesComparesThePinnedPreimage(t *testing.T) {
 		tracker := rows.TrackVertexWrites(ctx, snap, writer, func(key string, changed bool, payload []byte) error {
 			e := effect{key: key, changed: changed}
 			if payload != nil {
-				p, err := rows.DecodeVertexPostimage(payload)
+				p, err := rows.DecodeVertexPostimage(key, payload)
 				if err != nil {
 					return err
 				}
@@ -55,6 +56,17 @@ func TestTrackVertexWritesComparesThePinnedPreimage(t *testing.T) {
 		if err := rows.DeleteVertex(tracker, gen, "missing"); err != nil {
 			return err
 		}
+		// An opaque stager can also hand the adapter a raw physical row.
+		key, err := rows.vertexKey(gen, vertexFamily, "raw")
+		if err != nil {
+			return err
+		}
+		data, err := rows.encodeVertex("raw", old)
+		if err != nil {
+			return err
+		}
+		tracker.Put(key, data)
+		tracker.Delete(key)
 		return tracker.Err()
 	}); err != nil {
 		t.Fatal(err)
@@ -64,6 +76,8 @@ func TestTrackVertexWritesComparesThePinnedPreimage(t *testing.T) {
 		{key: "a", changed: false, value: "old"},
 		{key: "a", changed: true},
 		{key: "missing", changed: false},
+		{key: "raw", changed: true, value: "old"},
+		{key: "raw", changed: false},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("saw effects %+v, want %+v", got, want)
@@ -72,5 +86,22 @@ func TestTrackVertexWritesComparesThePinnedPreimage(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("saw effects %+v, want %+v", got, want)
 		}
+	}
+
+	rejection := errors.New("proposal rejected")
+	err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer Writer) error {
+		tracker := rows.TrackVertexWrites(ctx, snap, writer, func(string, bool, []byte) error { return rejection })
+		return rows.PutVertex(tracker, gen, "failed", old)
+	})
+	if !errors.Is(err, rejection) {
+		t.Fatalf("typed postimage rejection = %v", err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = view.Close() }()
+	if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, "failed"); err != nil || found {
+		t.Fatalf("rejected row: found=%v err=%v", found, err)
 	}
 }

@@ -21,9 +21,9 @@ func TestDeleteHLCOutcomesRespectCausalAdmissionAndCapacity(t *testing.T) {
 			!c.PutVertexWithExpirationHLC("deletable", "value", expiration, older) {
 			t.Fatal("seed vertex Put failed")
 		}
-		vertex, err := c.DeleteVerticesHLCOutcomesChecked(
+		vertex, err := c.DeleteVerticesHLCDecisionsChecked(
 			[]string{"protected", "missing", "protected", "deletable", "deletable"}, older, expiration)
-		if err != nil || !slices.Equal(vertex, []bool{false, false, false, true, false}) {
+		if err != nil || !slices.Equal(vertex.Existed(), []bool{false, false, false, true, false}) {
 			t.Fatalf("vertex outcomes = (%v, %v)", vertex, err)
 		}
 		if _, ok := c.GetVertex("protected"); !ok {
@@ -33,12 +33,12 @@ func TestDeleteHLCOutcomesRespectCausalAdmissionAndCapacity(t *testing.T) {
 			!c.PutEdgeWithExpirationHLC("a", "deletable", 1, expiration, older) {
 			t.Fatal("seed edge Put failed")
 		}
-		edge, err := c.DeleteEdgesHLCOutcomesChecked([]EdgeKey[string]{
+		edge, err := c.DeleteEdgesHLCDecisionsChecked([]EdgeKey[string]{
 			{Tail: "a", Head: "protected"}, {Tail: "missing", Head: "edge"},
 			{Tail: "a", Head: "protected"}, {Tail: "a", Head: "deletable"},
 			{Tail: "a", Head: "deletable"},
 		}, older, expiration)
-		if err != nil || !slices.Equal(edge, []bool{false, false, false, true, false}) {
+		if err != nil || !slices.Equal(edge.Existed(), []bool{false, false, false, true, false}) {
 			t.Fatalf("edge outcomes = (%v, %v)", edge, err)
 		}
 		if _, ok := c.GetWeight("a", "protected"); !ok {
@@ -52,10 +52,10 @@ func TestDeleteHLCOutcomesRespectCausalAdmissionAndCapacity(t *testing.T) {
 		if !c.AddEdgeWithExpirationContribHLC("a", "b", 1, expiration, contrib, hlc.Timestamp{WallNs: 30}) {
 			t.Fatal("seed Add failed")
 		}
-		outcomes, err := c.DeleteEdgesHLCOutcomesChecked([]EdgeKey[string]{
+		outcomes, err := c.DeleteEdgesHLCDecisionsChecked([]EdgeKey[string]{
 			{Tail: "a", Head: "b"}, {Tail: "a", Head: "b"},
 		}, newer, expiration)
-		if err != nil || !slices.Equal(outcomes, []bool{true, true}) {
+		if err != nil || !slices.Equal(outcomes.Existed(), []bool{true, true}) {
 			t.Fatalf("newer-contribution Delete outcomes = (%v, %v)", outcomes, err)
 		}
 		if weight, ok := c.GetWeight("a", "b"); !ok || weight != 1 {
@@ -69,7 +69,7 @@ func TestDeleteHLCOutcomesRespectCausalAdmissionAndCapacity(t *testing.T) {
 		if !vertices.PutVertexWithExpirationHLC("present", "value", expiration, older) {
 			t.Fatal("seed vertex Put failed")
 		}
-		outcomes, err := vertices.DeleteVerticesHLCOutcomesChecked(
+		outcomes, err := vertices.DeleteVerticesHLCDecisionsChecked(
 			[]string{"present", "new"}, newer, expiration)
 		var capacity *CausalMetadataCapacityError
 		if outcomes != nil || !errors.As(err, &capacity) {
@@ -84,7 +84,7 @@ func TestDeleteHLCOutcomesRespectCausalAdmissionAndCapacity(t *testing.T) {
 		if !edges.PutEdgeWithExpirationHLC("a", "b", 1, expiration, older) {
 			t.Fatal("seed edge Put failed")
 		}
-		outcomes, err = edges.DeleteEdgesHLCOutcomesChecked([]EdgeKey[string]{
+		outcomes, err = edges.DeleteEdgesHLCDecisionsChecked([]EdgeKey[string]{
 			{Tail: "a", Head: "b"}, {Tail: "a", Head: "new"},
 		}, newer, expiration)
 		if outcomes != nil || !errors.As(err, &capacity) {
@@ -107,8 +107,9 @@ func TestDeleteHLCDecisionsCheckedRetainsAcceptedRequestPositions(t *testing.T) 
 			!c.PutVertexWithExpirationHLC("live", "value", expiration, older) {
 			t.Fatal("seed vertex Put failed")
 		}
-		existed, accepted, err := c.DeleteVerticesHLCDecisionsChecked(
+		rows, err := c.DeleteVerticesHLCDecisionsChecked(
 			[]string{"protected", "absent", "protected", "live", "live"}, older, expiration)
+		existed, accepted := rows.Existed(), rows.AcceptedIndexes()
 		if err != nil || !slices.Equal(existed, []bool{false, false, false, true, false}) ||
 			!slices.Equal(accepted, []int{1, 3, 4}) {
 			t.Fatalf("vertex decisions = existed %v, accepted %v, error %v", existed, accepted, err)
@@ -127,10 +128,11 @@ func TestDeleteHLCDecisionsCheckedRetainsAcceptedRequestPositions(t *testing.T) 
 			!c.PutEdgeWithExpirationHLC("a", "live", 1, expiration, older) {
 			t.Fatal("seed edge Put failed")
 		}
-		existed, accepted, err := c.DeleteEdgesHLCDecisionsChecked([]EdgeKey[string]{
+		rows, err := c.DeleteEdgesHLCDecisionsChecked([]EdgeKey[string]{
 			{Tail: "a", Head: "protected"}, {Tail: "a", Head: "absent"},
 			{Tail: "a", Head: "protected"}, {Tail: "a", Head: "live"}, {Tail: "a", Head: "live"},
 		}, older, expiration)
+		existed, accepted := rows.Existed(), rows.AcceptedIndexes()
 		if err != nil || !slices.Equal(existed, []bool{false, false, false, true, false}) ||
 			!slices.Equal(accepted, []int{1, 3, 4}) {
 			t.Fatalf("edge decisions = existed %v, accepted %v, error %v", existed, accepted, err)
@@ -149,7 +151,8 @@ func TestDeleteHLCDecisionsCheckedRetainsAcceptedRequestPositions(t *testing.T) 
 		if !c.AddEdgeWithExpirationContribHLC(key.Tail, key.Head, 1, expiration, ContribID{1}, hlc.Timestamp{WallNs: 30}) {
 			t.Fatal("seed newer Add failed")
 		}
-		existed, accepted, err := c.DeleteEdgesHLCDecisionsChecked([]EdgeKey[string]{key, key}, newer, expiration)
+		rows, err := c.DeleteEdgesHLCDecisionsChecked([]EdgeKey[string]{key, key}, newer, expiration)
+		existed, accepted := rows.Existed(), rows.AcceptedIndexes()
 		if err != nil || !slices.Equal(existed, []bool{true, true}) || !slices.Equal(accepted, []int{0, 1}) {
 			t.Fatalf("duplicate edge decisions = %v, %v, %v", existed, accepted, err)
 		}
@@ -164,7 +167,8 @@ func TestDeleteHLCDecisionsCheckedRetainsAcceptedRequestPositions(t *testing.T) 
 		if !vertices.PutVertexWithExpirationHLC("present", "value", expiration, older) {
 			t.Fatal("seed vertex Put failed")
 		}
-		existed, accepted, err := vertices.DeleteVerticesHLCDecisionsChecked([]string{"present", "new"}, newer, expiration)
+		rows, err := vertices.DeleteVerticesHLCDecisionsChecked([]string{"present", "new"}, newer, expiration)
+		existed, accepted := rows.Existed(), rows.AcceptedIndexes()
 		var capacity *CausalMetadataCapacityError
 		if existed != nil || accepted != nil || !errors.As(err, &capacity) {
 			t.Fatalf("vertex capacity = %v, %v, %v", existed, accepted, err)
@@ -178,9 +182,10 @@ func TestDeleteHLCDecisionsCheckedRetainsAcceptedRequestPositions(t *testing.T) 
 		if !edges.PutEdgeWithExpirationHLC("a", "present", 1, expiration, older) {
 			t.Fatal("seed edge Put failed")
 		}
-		existed, accepted, err = edges.DeleteEdgesHLCDecisionsChecked([]EdgeKey[string]{
+		rows, err = edges.DeleteEdgesHLCDecisionsChecked([]EdgeKey[string]{
 			{Tail: "a", Head: "present"}, {Tail: "a", Head: "new"},
 		}, newer, expiration)
+		existed, accepted = rows.Existed(), rows.AcceptedIndexes()
 		if existed != nil || accepted != nil || !errors.As(err, &capacity) {
 			t.Fatalf("edge capacity = %v, %v, %v", existed, accepted, err)
 		}
@@ -195,8 +200,9 @@ func TestDeleteHLCDecisionsCheckedRetainsAcceptedRequestPositions(t *testing.T) 
 		if !vertices.PutVertexWithExpirationHLC("present", "value", expiration, older) {
 			t.Fatal("seed vertex Put failed")
 		}
-		existed, accepted := vertices.DeleteVerticesHLCDecisions(
+		rows := vertices.DeleteVerticesHLCDecisions(
 			[]string{"present", "remote-new", "remote-new"}, newer, expiration)
+		existed, accepted := rows.Existed(), rows.AcceptedIndexes()
 		if !slices.Equal(existed, []bool{true, false, false}) ||
 			!slices.Equal(accepted, []int{0, 1, 2}) {
 			t.Fatalf("remote vertex decisions = %v, %v", existed, accepted)
@@ -210,9 +216,10 @@ func TestDeleteHLCDecisionsCheckedRetainsAcceptedRequestPositions(t *testing.T) 
 		if !edges.PutEdgeWithExpirationHLC("a", "present", 1, expiration, older) {
 			t.Fatal("seed edge Put failed")
 		}
-		existed, accepted = edges.DeleteEdgesHLCDecisions([]EdgeKey[string]{
+		rows = edges.DeleteEdgesHLCDecisions([]EdgeKey[string]{
 			{Tail: "a", Head: "present"}, {Tail: "a", Head: "remote-new"}, {Tail: "a", Head: "remote-new"},
 		}, newer, expiration)
+		existed, accepted = rows.Existed(), rows.AcceptedIndexes()
 		if !slices.Equal(existed, []bool{true, false, false}) ||
 			!slices.Equal(accepted, []int{0, 1, 2}) {
 			t.Fatalf("remote edge decisions = %v, %v", existed, accepted)

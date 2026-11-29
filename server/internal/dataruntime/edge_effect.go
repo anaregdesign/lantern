@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"fmt"
+
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -30,20 +31,12 @@ func validateEdgeEndpointEffect(op *pb.MutationOp) error {
 	}
 }
 
-func (s *Executor) applyLocalEdgeAdd(items []graphcache.EdgeItem[string]) ([]float32, int, error) {
+func (s *Executor) applyLocalEdgeAdd(items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, error) {
+	var admission *graphcache.WriteAdmission
 	if s.dataAuthorization {
-		return s.cache.AddEdgesWithExpirationContribChecked(items)
+		admission = &graphcache.WriteAdmission{RequireLiveEndpoints: true}
 	}
-	effective, deduped := s.cache.AddEdgesWithExpirationContrib(items)
-	return effective, deduped, nil
-}
-
-func (s *Executor) applyLocalEdgeAddHLC(items []graphcache.EdgeItem[string], ts hlc.Timestamp) ([]float32, []bool, int, error) {
-	if s.dataAuthorization {
-		return s.cache.AddEdgesWithExpirationContribHLCResultsChecked(items, ts)
-	}
-	effective, accepted, deduped := s.cache.AddEdgesWithExpirationContribHLCResults(items, ts)
-	return effective, accepted, deduped, nil
+	return s.cache.AddEdgesWithAdmission(items, ts, admission)
 }
 
 func edgeEffectMayCreateEndpoints(op *pb.MutationOp) bool {

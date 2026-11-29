@@ -86,7 +86,7 @@ func TestServingRuntimeOnlineExpiryReleasesPublicationGate(t *testing.T) {
 		}
 		rt := open()
 		defer rt.Close()
-		executor := rt.NewExecutor(nil)
+		executor := rt.Executor()
 		observer := &runtimeExpiryObserver{commit: make(chan struct{}), resume: make(chan struct{})}
 		executor.WithHotPathMetrics(observer)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -211,28 +211,25 @@ func TestServingRuntimeCertificationRejectsRetainedOversizedFrame(t *testing.T) 
 	if _, err := log.Append(mutation, ts); err != nil {
 		t.Fatal(err)
 	}
-	primary := runtime.NewExecutor(nil)
-	replication, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor()
+	replication := runtime.Replication()
 
 	err = runtime.CertifyInstallationWithReplicationSendLimit(primary, replication, 128)
 	if err == nil || !strings.Contains(err.Error(), "retained replication frame") ||
 		!strings.Contains(err.Error(), "LANTERN_MAX_SEND_MSG_BYTES=128") {
 		t.Fatalf("small-cap certification = %v", err)
 	}
-	if runtime.replicationFrameCertified || primary.replicationFrameCertified ||
-		replication.replicationFrameCertified {
+	if runtime.frames != nil || primary.frames != nil ||
+		replication.frames != nil {
 		t.Fatal("failed certification installed a replication frame limit")
 	}
 	if err := runtime.CertifyInstallationWithReplicationSendLimit(primary, replication, 2048); err != nil {
 		t.Fatalf("larger-cap certification: %v", err)
 	}
-	if !runtime.replicationFrameCertified ||
-		runtime.replicationSendMaxBytes != 2048 ||
-		primary.replicationSendMaxBytes != 2048 ||
-		replication.replicationSendMaxBytes != 2048 {
+	if runtime.frames == nil ||
+		runtime.frames.maxBytes != 2048 ||
+		primary.frames != runtime.frames ||
+		replication.frames != runtime.frames {
 		t.Fatal("successful certification did not bind one send limit")
 	}
 }
@@ -243,11 +240,8 @@ func TestServingRuntimeRestartRejectsLoweredSendCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	replication, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	replication := runtime.Replication()
 	if err := runtime.CertifyInstallationWithReplicationSendLimit(primary, replication, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -280,11 +274,8 @@ func TestServingRuntimeRestartRejectsLoweredSendCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = restarted.Close() })
-	restartedPrimary := restarted.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	restartedReplication, err := restarted.NewReplication(restartedPrimary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	restartedPrimary := restarted.Executor().WithTombstoneTTL(time.Hour)
+	restartedReplication := restarted.Replication()
 	err = restarted.CertifyInstallationWithReplicationSendLimit(
 		restartedPrimary,
 		restartedReplication,
@@ -294,8 +285,8 @@ func TestServingRuntimeRestartRejectsLoweredSendCap(t *testing.T) {
 		!strings.Contains(err.Error(), fmt.Sprintf("LANTERN_MAX_SEND_MSG_BYTES=%d", frameSize-1)) {
 		t.Fatalf("lowered-cap restart certification = %v", err)
 	}
-	if restarted.replicationFrameCertified || restartedPrimary.replicationFrameCertified ||
-		restartedReplication.replicationFrameCertified {
+	if restarted.frames != nil || restartedPrimary.frames != nil ||
+		restartedReplication.frames != nil {
 		t.Fatal("failed lowered-cap restart installed frame certification")
 	}
 	if length, _, _ := restarted.MutationLogStats(); length != 1 {
@@ -314,48 +305,30 @@ func TestServingRuntimeRestartRejectsLoweredSendCap(t *testing.T) {
 }
 
 func TestServingRuntimeRestartRejectsRetainedSparseReceiptRelay(t *testing.T) {
-	originConfig := durableRuntimeTestConfig(filepath.Join(t.TempDir(), "origin.wal"))
-	originConfig.NodeID = hlc.NodeID{0x41}
-	originRuntime, err := OpenReceiptDatabase(t.Context(), originConfig, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = originRuntime.Close() })
-	originPrimary := originRuntime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	originReplication, err := originRuntime.NewReplication(originPrimary)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := originRuntime.CertifyInstallationWithReplicationSendLimit(originPrimary, originReplication, 0); err != nil {
-		t.Fatal(err)
-	}
+	source := newReceiptEdgeDeleteFixture(t, nil)
 	keys := []graphcache.EdgeKey[string]{
 		{Tail: "causally-rejected", Head: "receipt-relay"},
 		{Tail: "accepted", Head: "receipt-relay"},
 	}
-	originRuntime.graph.AddEdgeWithExpiration(keys[1].Tail, keys[1].Head, 1, time.Now().Add(time.Hour))
-	call := receiptDeleteCall(t, originConfig.Receipt.Epoch, keys...)
-	if _, err := originPrimary.receiptEdgeDeleteCoordinator.Commit(context.Background(), call); err != nil {
+	source.cache.AddEdgeWithExpiration(keys[1].Tail, keys[1].Head, 1, time.Now().Add(time.Hour))
+	call := receiptDeleteCall(t, source.epoch, keys...)
+	if _, err := source.coordinator.commitEdgeDelete(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
-	originEnvelope := mustRetainedPayloads(t, originRuntime.log)[0].Op.(*edgeDeleteReceiptEnvelope)
+	originEnvelope := mustRetainedPayloads(t, source.log)[0].Op.(*edgeDeleteReceiptEnvelope)
 	wire, err := originEnvelope.ReplicationMutation()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	config := originConfig
-	config.Path = filepath.Join(t.TempDir(), "follower.db")
+	config := durableRuntimeTestConfig(filepath.Join(t.TempDir(), "follower.db"))
 	config.NodeID = hlc.NodeID{0x42}
 	runtime, err := OpenReceiptDatabase(t.Context(), config, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	replication, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	replication := runtime.Replication()
 	if err := runtime.CertifyInstallationWithReplicationSendLimit(primary, replication, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -395,11 +368,8 @@ func TestServingRuntimeRestartRejectsRetainedSparseReceiptRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = restarted.Close() })
-	restartedPrimary := restarted.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	restartedReplication, err := restarted.NewReplication(restartedPrimary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	restartedPrimary := restarted.Executor().WithTombstoneTTL(time.Hour)
+	restartedReplication := restarted.Replication()
 	err = restarted.CertifyInstallationWithReplicationSendLimit(
 		restartedPrimary, restartedReplication, maximalSize-1,
 	)
@@ -407,8 +377,8 @@ func TestServingRuntimeRestartRejectsRetainedSparseReceiptRelay(t *testing.T) {
 		!strings.Contains(err.Error(), fmt.Sprintf("LANTERN_MAX_SEND_MSG_BYTES=%d", maximalSize-1)) {
 		t.Fatalf("lowered receiver-local relay cap certification = %v", err)
 	}
-	if restarted.replicationFrameCertified || restartedPrimary.replicationFrameCertified ||
-		restartedReplication.replicationFrameCertified {
+	if restarted.frames != nil || restartedPrimary.frames != nil ||
+		restartedReplication.frames != nil {
 		t.Fatal("failed retained receipt certification installed frame limit")
 	}
 	if err := restarted.CertifyInstallationWithReplicationSendLimit(
@@ -422,13 +392,7 @@ func TestServingRuntimeRestartRejectsRetainedSparseReceiptAddRelay(t *testing.T)
 	source := newReceiptEdgeDeleteFixtureWithLimits(
 		t, nil, hlc.NodeID{0x51}, 32, 1<<20,
 	)
-	sourceAdd, err := newEdgeAddReceiptCoordinator(
-		source.service,
-		source.coordinator.store,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sourceAdd := source.coordinator
 	call := receiptEdgeAddTestCall(
 		t,
 		source.epoch,
@@ -436,7 +400,7 @@ func TestServingRuntimeRestartRejectsRetainedSparseReceiptAddRelay(t *testing.T)
 		&pb.Edge{Tail: "protected-add", Head: "restart", Weight: 1},
 		&pb.Edge{Tail: "accepted-add", Head: "restart", Weight: 1},
 	)
-	if _, err := sourceAdd.Commit(t.Context(), call); err != nil {
+	if _, err := sourceAdd.commitEdgeAdd(t.Context(), call); err != nil {
 		t.Fatal(err)
 	}
 	wire, err := mustRetainedPayloads(t, source.log)[0].Op.(*graphAddEffectEnvelope).ReplicationMutation()
@@ -450,11 +414,8 @@ func TestServingRuntimeRestartRejectsRetainedSparseReceiptAddRelay(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	replication, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	replication := runtime.Replication()
 	if err := runtime.CertifyInstallationWithReplicationSendLimit(
 		primary,
 		replication,
@@ -503,11 +464,8 @@ func TestServingRuntimeRestartRejectsRetainedSparseReceiptAddRelay(t *testing.T)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = restarted.Close() })
-	restartedPrimary := restarted.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	restartedReplication, err := restarted.NewReplication(restartedPrimary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	restartedPrimary := restarted.Executor().WithTombstoneTTL(time.Hour)
+	restartedReplication := restarted.Replication()
 	err = restarted.CertifyInstallationWithReplicationSendLimit(
 		restartedPrimary,
 		restartedReplication,
@@ -517,8 +475,8 @@ func TestServingRuntimeRestartRejectsRetainedSparseReceiptAddRelay(t *testing.T)
 		!strings.Contains(err.Error(), fmt.Sprintf("LANTERN_MAX_SEND_MSG_BYTES=%d", maximalSize-1)) {
 		t.Fatalf("lowered receiver-local Add relay cap certification = %v", err)
 	}
-	if restarted.replicationFrameCertified || restartedPrimary.replicationFrameCertified ||
-		restartedReplication.replicationFrameCertified {
+	if restarted.frames != nil || restartedPrimary.frames != nil ||
+		restartedReplication.frames != nil {
 		t.Fatal("failed retained Add certification installed frame limit")
 	}
 	if length, _, _ := restarted.MutationLogStats(); length != 2 {
@@ -543,21 +501,17 @@ func TestServingRuntimeGraphOnlyPreservesComposition(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
 
-	primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	if replication, err := runtime.NewReplication(nil); replication != nil || err == nil {
-		t.Fatalf("nil primary service produced replication service %p, %v", replication, err)
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	if runtime.Executor() != primary {
+		t.Fatal("runtime created a second publication gate")
 	}
-	replication, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
+	replication := runtime.Replication()
+	if runtime.Replication() != replication {
+		t.Fatal("runtime created a second replication service")
 	}
-	receiptLatched, err := runtime.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
-	receiptLatched.WithReceiptSnapshotRequired()
-	if err := runtime.CertifyInstallation(primary, receiptLatched); err == nil {
-		t.Fatal("graph-only runtime certified receipt Snapshot state")
+	detached := NewReplication(log, graph, clock).WithOriginStates(primary)
+	if err := runtime.CertifyInstallation(primary, detached); err == nil {
+		t.Fatal("runtime certified an independently constructed replication service")
 	}
 	if err := runtime.CertifyInstallation(primary, replication); err != nil {
 		t.Fatalf("graph-only installation certification: %v", err)
@@ -572,9 +526,8 @@ func TestServingRuntimeGraphOnlyPreservesComposition(t *testing.T) {
 		t.Fatal("graph-only runtime replaced an existing state instance")
 	}
 	if primary.cache != graph || primary.log != log || primary.clock != clock ||
-		primary.runtime != runtime || primary.receiptStore != nil ||
-		primary.receiptRetiredCatalog != nil ||
-		primary.receiptEdgeDeleteCoordinator != nil {
+		primary.runtime != runtime || primary.ledger != nil ||
+		primary.receipts != nil {
 		t.Fatal("primary service did not receive the exact graph-only bundle")
 	}
 	if replication.backend != graph || replication.log != log || replication.clock != clock ||
@@ -594,6 +547,10 @@ func TestServingRuntimeGraphOnlyPreservesComposition(t *testing.T) {
 		t.Fatal("graph-only runtime enabled receipt capability")
 	}
 
+	if err := replication.ConfigureReceiptSnapshot(nil, mutationreceipt.Config{}); err == nil || replication.receiptSnapshotRequired {
+		t.Fatal("failed reconfiguration changed the certified graph-only Snapshot format")
+	}
+
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -609,11 +566,8 @@ func TestServingRuntimePublicReceiptActivationProofs(t *testing.T) {
 	config := durableRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
 	install := func(t *testing.T, runtime *ServingRuntime) (*Executor, *Replication) {
 		t.Helper()
-		primary := runtime.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-		replication, err := runtime.NewReplication(primary)
-		if err != nil {
-			t.Fatal(err)
-		}
+		primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+		replication := runtime.Replication()
 		if err := runtime.CertifyInstallation(primary, replication); err != nil {
 			t.Fatal(err)
 		}
@@ -692,18 +646,15 @@ func TestServingRuntimeDurableFreshRestartCertifiesOneCut(t *testing.T) {
 		t.Fatalf("fresh runtime receipt Snapshot policy = %+v, want %+v", fresh.receipt.policy, wantSnapshotPolicy)
 	}
 	generation := fresh.receipt.generation
-	primary := fresh.NewExecutor(nil)
-	replication, err := fresh.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
+	primary := fresh.Executor()
+	if _, err := primary.ReceiptWholeStateSource(); err == nil || primary.receipts != nil {
+		t.Fatal("snapshot access assembled an unbound receipt executor")
 	}
+	replication := fresh.Replication()
 	if err := fresh.CertifyInstallation(primary, replication); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("durable installation without tombstone policy = %v, want failed precondition", err)
 	}
-	if primary.receiptEdgeDeleteCoordinator != nil ||
-		primary.receiptEdgeAddCoordinator != nil ||
-		primary.receiptVertexPutCoordinator != nil ||
-		primary.receiptVertexDeleteCoordinator != nil {
+	if primary.receipts != nil {
 		t.Fatal("failed certification bound a receipt follower coordinator")
 	}
 	if replication.receiptSnapshotRequired || replication.receiptSnapshotSource != nil {
@@ -713,27 +664,25 @@ func TestServingRuntimeDurableFreshRestartCertifiesOneCut(t *testing.T) {
 	if err := fresh.CertifyInstallation(primary, replication); err != nil {
 		t.Fatalf("durable installation certification: %v", err)
 	}
+	bound := primary.receipts
+	certificate := primary.replicationCutMu.readCertificate.Load()
+	source, err := primary.ReceiptWholeStateSource()
+	if err != nil || source != replication.receiptSnapshotSource || source.owner != bound || primary.receipts != bound ||
+		primary.replicationCutMu.readCertificate.Load() != certificate || primary.publicReceiptRuntime() != nil {
+		t.Fatalf("snapshot access changed binding or admission: %v", err)
+	}
 	if primary.cache != fresh.graph || primary.log != fresh.log || primary.clock != fresh.clock ||
-		primary.origins != fresh.origins || primary.receiptStore != fresh.receipt.store ||
-		primary.receiptRetiredCatalog != fresh.receipt.retired ||
-		primary.runtime != fresh || primary.receiptEdgeDeleteCoordinator == nil ||
-		primary.receiptEdgeDeleteCoordinator.store != fresh.receipt.store ||
-		primary.receiptEdgeDeleteCoordinator.retired != fresh.receipt.retired ||
-		primary.receiptEdgeAddCoordinator == nil ||
-		primary.receiptEdgeAddCoordinator.store != fresh.receipt.store ||
-		primary.receiptVertexPutCoordinator == nil ||
-		primary.receiptVertexPutCoordinator.store != fresh.receipt.store ||
-		primary.receiptVertexDeleteCoordinator == nil ||
-		primary.receiptVertexDeleteCoordinator.store != fresh.receipt.store {
+		primary.origins != fresh.origins || primary.ledger != fresh.receipt.receiptLedger ||
+		primary.runtime != fresh || primary.receipts == nil || primary.receipts.store != fresh.receipt.store || primary.receipts.retired != fresh.receipt.retired {
 		t.Fatal("primary service did not receive the certified durable bundle")
 	}
 	if replication.backend != fresh.graph || replication.log != fresh.log ||
 		replication.clock != fresh.clock || replication.origins != primary ||
 		replication.runtime != fresh || !replication.receiptSnapshotRequired ||
 		replication.receiptSnapshotSource == nil ||
-		replication.receiptSnapshotSource.owner != primary ||
-		replication.receiptSnapshotSource.store != fresh.receipt.store ||
-		replication.receiptSnapshotSource.retired != fresh.receipt.retired ||
+		replication.receiptSnapshotSource.owner.service != primary ||
+		replication.receiptSnapshotSource.owner.store != fresh.receipt.store ||
+		replication.receiptSnapshotSource.owner.retired != fresh.receipt.retired ||
 		replication.receiptSnapshotPolicy != wantSnapshotPolicy {
 		t.Fatal("replication service did not receive the certified durable bundle")
 	}
@@ -864,11 +813,8 @@ func TestServingRuntimeDurablePersistsGenericRemoteClockFloor(t *testing.T) {
 			_ = fresh.Close()
 		}
 	})
-	primary := fresh.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	replication, err := fresh.NewReplication(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	primary := fresh.Executor().WithTombstoneTTL(time.Hour)
+	replication := fresh.Replication()
 	if err := fresh.CertifyInstallation(primary, replication); err != nil {
 		t.Fatal(err)
 	}
@@ -895,11 +841,8 @@ func TestServingRuntimeDurablePersistsGenericRemoteClockFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = restarted.Close() })
-	restartedPrimary := restarted.NewExecutor(nil).WithTombstoneTTL(time.Hour)
-	restartedReplication, err := restarted.NewReplication(restartedPrimary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	restartedPrimary := restarted.Executor().WithTombstoneTTL(time.Hour)
+	restartedReplication := restarted.Replication()
 	if err := restarted.CertifyInstallation(restartedPrimary, restartedReplication); err != nil {
 		t.Fatal(err)
 	}
@@ -917,7 +860,7 @@ func TestServingRuntimeDurablePersistsGenericRemoteClockFloor(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("second generic remote mutation after restart: %v", err)
 	}
-	source, err := NewReceiptWholeStateSource(restartedPrimary, restarted.receipt.store)
+	source, err := restartedPrimary.ReceiptWholeStateSource()
 	if err != nil {
 		t.Fatal(err)
 	}
