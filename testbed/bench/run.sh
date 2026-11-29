@@ -1211,6 +1211,7 @@ receipt_runtime_context() {
   local text="$1" name raw value ratio
   local -a args=()
   for name in go_gc_duration_seconds_count go_memstats_last_gc_time_seconds \
+      go_memstats_alloc_bytes_total go_gc_heap_live_bytes \
       go_memstats_next_gc_bytes lantern_receipt_entries lantern_receipt_bytes \
       lantern_public_output_request_capacity_refusals_total \
       lantern_receipt_oldest_deadline_seconds lantern_mutation_log_capacity \

@@ -156,20 +156,34 @@ func TestProjectMutationIdentities(t *testing.T) {
 	})
 }
 
-func TestValidateRetainedOriginResume(t *testing.T) {
+func TestRetainedResumeStart(t *testing.T) {
 	origin := "0102030405060708090a0b0c0d0e0f10"
 	entry := func(seq uint64) mutationlog.Entry {
 		return mutationlog.Entry{Seq: seq, Op: testIdentityMutation(seq, &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{"x"}}}})}
 	}
 	frontier := map[string]uint64{origin: 3}
-	if err := validateRetainedOriginResume(map[string]uint64{origin: 2}, frontier, []mutationlog.Entry{entry(1), entry(2), entry(3)}); err != nil {
-		t.Fatal(err)
+	// The replica-local ring interleaves origins and uses different sequence
+	// numbers than either writer. The second origin is new to the consumer.
+	other := "02000000000000000000000000000000"
+	mixed := []mutationlog.Entry{entry(1), entry(2), {Op: relayOrigin{Origin: hlc.NodeID{2}, Seq: 1}}, entry(3)}
+	for i := range mixed {
+		mixed[i].Seq = uint64(40 + i)
 	}
-	if err := validateRetainedOriginResume(map[string]uint64{origin: 4}, frontier, nil); err != nil {
-		t.Fatalf("future cursor rejected: %v", err)
+	for _, tc := range []struct {
+		cursor map[string]uint64
+		start  uint64
+	}{
+		{map[string]uint64{origin: 2}, 41},
+		{map[string]uint64{origin: 4}, 42},
+		{map[string]uint64{origin: 4, other: 2}, 44},
+	} {
+		got, err := retainedResumeStart(tc.cursor, map[string]uint64{origin: 3, other: 1}, mixed, 44)
+		if err != nil || got != tc.start {
+			t.Fatalf("resume %v at %d, %v; want local seq %d", tc.cursor, got, err, tc.start)
+		}
 	}
 	for _, retained := range [][]mutationlog.Entry{{entry(1), entry(3)}, {entry(2)}} {
-		if err := validateRetainedOriginResume(map[string]uint64{origin: 2}, frontier, retained); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		if _, err := retainedResumeStart(map[string]uint64{origin: 2}, frontier, retained, 4); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 			t.Fatalf("hole did not gap: %v", err)
 		}
 	}

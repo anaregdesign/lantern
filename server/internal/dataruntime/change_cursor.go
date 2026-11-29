@@ -74,7 +74,11 @@ func (c *changeCursorCodec) seal(binding, request [32]byte, next map[string]uint
 	if len(next) > maxChangeOrigins {
 		return nil, changeGapError()
 	}
-	plain := make([]byte, changeCursorPlainBytes)
+	aead := c.keys[c.current]
+	headerLen := 4 + aead.NonceSize()
+	header := make([]byte, headerLen, headerLen+changeCursorPlainBytes+aead.Overhead())
+	// GCM seals in place after the version and nonce, including the zero padding.
+	plain := header[headerLen : headerLen+changeCursorPlainBytes]
 	plain[0] = 1
 	copy(plain[1:33], binding[:])
 	copy(plain[33:65], request[:])
@@ -95,13 +99,13 @@ func (c *changeCursorCodec) seal(binding, request [32]byte, next map[string]uint
 		binary.BigEndian.PutUint64(plain[offset+16:offset+24], next[origin])
 		offset += 24
 	}
-	aead := c.keys[c.current]
-	output := make([]byte, 4+aead.NonceSize(), 4+aead.NonceSize()+len(plain)+aead.Overhead())
-	binary.BigEndian.PutUint32(output[:4], c.current)
-	if _, err := rand.Read(output[4:]); err != nil {
+	binary.BigEndian.PutUint32(header[:4], c.current)
+	nonce := header[4:]
+	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	return aead.Seal(output, output[4:], plain, changeCursorAAD(c.current)), nil
+	sealed := aead.Seal(plain[:0], nonce, plain, changeCursorAAD(c.current))
+	return append(header, sealed...), nil
 }
 
 func (c *changeCursorCodec) open(encoded []byte, binding, request [32]byte, now time.Time) (map[string]uint64, error) {

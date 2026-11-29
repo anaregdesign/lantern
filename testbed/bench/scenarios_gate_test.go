@@ -2123,7 +2123,8 @@ snapshot_runtime "$OUTDIR/runtime.json"
 		t.Fatalf("snapshots = %s, err = %v", raw, err)
 	}
 	for _, snapshot := range snapshots {
-		if len(snapshot.Metrics) != 9 || snapshot.Metrics["go_memstats_last_gc_time_seconds"] != 1700000000.25 ||
+		if len(snapshot.Metrics) != 12 || snapshot.Metrics["go_memstats_last_gc_time_seconds"] != 1700000000.25 ||
+			snapshot.Metrics["go_memstats_alloc_bytes_total"] != 314572800 || snapshot.Metrics["go_gc_heap_live_bytes"] != 50000 ||
 			snapshot.Metrics["lantern_mutation_log_fill_ratio"] != 0.5 ||
 			snapshot.Metrics["lantern_receipt_entries"] != 0 {
 			t.Fatalf("GC/receipt/log observations lost: %+v", snapshot.Metrics)
@@ -2138,6 +2139,8 @@ snapshot_runtime "$OUTDIR/runtime.json"
 const receiptRuntimeContextMetrics = `go_gc_duration_seconds_count 0
 go_memstats_last_gc_time_seconds 1700000000.25
 go_memstats_next_gc_bytes 1048576
+go_memstats_alloc_bytes_total 3.145728e+08
+go_gc_heap_live_bytes 50000
 lantern_receipt_entries 0
 lantern_receipt_bytes 0
 lantern_public_output_request_capacity_refusals_total 0

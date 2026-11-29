@@ -711,6 +711,11 @@ Complete finite integral samples
 remain mandatory (at least nine rounds over 45s, with no gap above 7.5s).
 Performance and +40 MiB natural steady growth remain blocking. The natural POST
 +32 MiB comparison is an observation, separate from the retained verdict.
+The existing PRE, steady and POST scrapes also record cumulative heap allocation
+(`go_memstats_alloc_bytes_total`) and bytes marked live at the last GC
+(`go_gc_heap_live_bytes`). Compare allocation deltas within each replica and
+use the recorded GC count to identify samples with a new mark. These fields
+provide diagnostic context for the HeapAlloc gates.
 A normal-only result requires its measurement pair and cannot declare overall
 memory acceptance.
 

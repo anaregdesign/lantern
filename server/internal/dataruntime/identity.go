@@ -33,15 +33,17 @@ func parseOriginCursor(raw map[string]uint64) (map[string]uint64, error) {
 	return cursor, nil
 }
 
-// validateRetainedOriginResume proves that every requested mutation through the
-// responder's published frontier is still resident. A min-only ring check is
-// insufficient: verified Snapshot repair may jump an origin cutoff without
-// inserting the skipped entries in this replica's log.
-func validateRetainedOriginResume(cursor, frontier map[string]uint64, retained []mutationlog.Entry) error {
+// retainedResumeStart proves that every requested mutation through the
+// published frontier is resident and finds the first local sequence to replay.
+// A verified Snapshot may jump an origin cutoff without inserting the missing
+// entries here, so even after finding the start we check for later holes.
+// Callers hold the publication cut and supply the live tail (last local seq + 1).
+func retainedResumeStart(cursor, frontier map[string]uint64, retained []mutationlog.Entry, liveStart uint64) (uint64, error) {
+	start := liveStart
 	need := make(map[string]uint64)
 	for origin, last := range frontier {
 		if last == math.MaxUint64 {
-			return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("resume cursor exhausted for origin %s", origin))
+			return 0, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("resume cursor exhausted for origin %s", origin))
 		}
 		want := cursor[origin]
 		if want == 0 {
@@ -54,24 +56,30 @@ func validateRetainedOriginResume(cursor, frontier map[string]uint64, retained [
 	for _, entry := range retained {
 		id, seq, ok := retainedOrigin(entry)
 		if !ok || seq == 0 {
-			return connect.NewError(connect.CodeInternal, fmt.Errorf("subscription found malformed log entry %d", entry.Seq))
+			return 0, connect.NewError(connect.CodeInternal, fmt.Errorf("subscription found malformed log entry %d", entry.Seq))
 		}
 		origin := hex.EncodeToString(id[:])
+		if seq < cursorNext(cursor, origin) {
+			continue
+		}
+		if start == liveStart {
+			start = entry.Seq
+		}
 		next, needed := need[origin]
-		if !needed || seq < cursorNext(cursor, origin) {
+		if !needed {
 			continue
 		}
 		if seq != next {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %s needs seq %d, retained seq %d", origin, next, seq))
+			return 0, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %s needs seq %d, retained seq %d", origin, next, seq))
 		}
 		need[origin] = next + 1
 	}
 	for origin, next := range need {
 		if next != frontier[origin]+1 {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %s needs seq %d through %d", origin, next, frontier[origin]))
+			return 0, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %s needs seq %d through %d", origin, next, frontier[origin]))
 		}
 	}
-	return nil
+	return start, nil
 }
 
 func cursorNext(cursor map[string]uint64, origin string) uint64 {
@@ -119,13 +127,9 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 		}
 		fromLocal := lastLocal + 1
 		if !req.GetBootstrap() {
-			retained := s.log.RetainedEntries()
-			if err := validateRetainedOriginResume(cursor, checkpoint, retained); err != nil {
-				openErr = err
+			fromLocal, openErr = retainedResumeStart(cursor, checkpoint, s.log.RetainedEntries(), fromLocal)
+			if openErr != nil {
 				return
-			}
-			if len(retained) > 0 {
-				fromLocal = retained[0].Seq
 			}
 		}
 		ch, cancel, openErr = s.log.SubscribeFiltered(fromLocal, s.cursorEntryFilter(cursor))

@@ -56,6 +56,8 @@ type runtimeMetricObservations struct {
 	GCCount                             int64   `json:"go_gc_duration_seconds_count"`
 	LastGCTimeSeconds                   float64 `json:"go_memstats_last_gc_time_seconds"`
 	NextGCBytes                         int64   `json:"go_memstats_next_gc_bytes"`
+	TotalAllocBytes                     int64   `json:"go_memstats_alloc_bytes_total"`
+	LastMarkedLiveBytes                 int64   `json:"go_gc_heap_live_bytes"`
 	ReceiptEntries                      int64   `json:"lantern_receipt_entries"`
 	ReceiptBytes                        int64   `json:"lantern_receipt_bytes"`
 	ReceiptOldestDeadline               float64 `json:"lantern_receipt_oldest_deadline_seconds"`
@@ -338,7 +340,8 @@ func parseRuntimeMetrics(body io.Reader) (runtimeMetrics, error) {
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), 256<<10)
 	result := runtimeMetrics{Metrics: &runtimeMetricObservations{}}
-	seen := make(map[string]bool, 12)
+	const requiredMetrics = 14
+	seen := make(map[string]bool, requiredMetrics)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) == 0 {
@@ -348,6 +351,7 @@ func parseRuntimeMetrics(body io.Reader) (runtimeMetrics, error) {
 		switch name {
 		case "go_goroutines", "go_memstats_heap_alloc_bytes",
 			"go_gc_duration_seconds_count", "go_memstats_next_gc_bytes",
+			"go_memstats_alloc_bytes_total", "go_gc_heap_live_bytes",
 			"lantern_receipt_entries", "lantern_receipt_bytes", "lantern_public_output_request_capacity_refusals_total",
 			"lantern_mutation_log_capacity", "lantern_mutation_log_evicted_total",
 			"go_memstats_last_gc_time_seconds", "lantern_receipt_oldest_deadline_seconds",
@@ -370,7 +374,7 @@ func parseRuntimeMetrics(body io.Reader) (runtimeMetrics, error) {
 	if limited.N == 0 {
 		return runtimeMetrics{}, errors.New("metrics body exceeds 16 MiB")
 	}
-	if len(seen) != 12 {
+	if len(seen) != requiredMetrics {
 		return runtimeMetrics{}, errors.New("missing required runtime or receipt diagnostic metric")
 	}
 	return result, nil
@@ -392,6 +396,10 @@ func (r *runtimeMetrics) setMetricObservation(name, raw string) error {
 		integer = &r.Metrics.GCCount
 	case "go_memstats_next_gc_bytes":
 		integer = &r.Metrics.NextGCBytes
+	case "go_memstats_alloc_bytes_total":
+		integer = &r.Metrics.TotalAllocBytes
+	case "go_gc_heap_live_bytes":
+		integer = &r.Metrics.LastMarkedLiveBytes
 	case "lantern_public_output_request_capacity_refusals_total":
 		integer = &r.Metrics.PublicOutputRequestCapacityRefusals
 	case "lantern_receipt_entries":
