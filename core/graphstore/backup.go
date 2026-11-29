@@ -4,22 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 
 	"github.com/anaregdesign/tarp"
 )
 
-// ErrBackupCutChanged means an intervening local commit separated the
-// application read snapshot from Tarp's backup capture. The caller owns
-// the valid but unbound destination and must not publish it as this cut.
-var ErrBackupCutChanged = errors.New("graphstore: backup cut changed")
-
 // Backup copies this node's native Tarp image into a new destination. Bind
-// reads the independently pinned source view only after the complete native
-// backup was verified at the same Tarp sequence. Normally writes proceed
-// throughout the copy. After ErrBackupCutChanged a caller may retry once into
-// another new destination with serialize=true, fencing writers for the copy.
-func (db *DB) Backup(ctx context.Context, destination string, serialize bool, bind func(generation, revision uint64, s *tarp.Snapshot) error) (tarp.BackupInfo, error) {
+// borrows the exact validated image cut during the callback. Writes and
+// generation switches can proceed during the copy and callback.
+func (db *DB) Backup(ctx context.Context, destination string, bind func(generation, revision uint64, s *tarp.Snapshot) error) (tarp.BackupInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return tarp.BackupInfo{}, err
 	}
@@ -29,19 +21,21 @@ func (db *DB) Backup(ctx context.Context, destination string, serialize bool, bi
 		return tarp.BackupInfo{}, err
 	}
 	db.interruptKeyOrder()
-	view, err := db.Read()
-	if err != nil {
-		db.mu.Unlock()
-		return tarp.BackupInfo{}, err
-	}
-	defer view.Close()
-	if !serialize {
-		db.mu.Unlock()
-	}
-	err = db.raw.Backup(ctx, destination)
-	if serialize {
-		db.mu.Unlock()
-	}
+	db.mu.Unlock()
+
+	var sequence uint64
+	err := db.raw.BackupWithSnapshot(ctx, destination, func(s *tarp.Snapshot) error {
+		head, err := readManifest(s.Get)
+		if err != nil {
+			return err
+		}
+		if head.node != db.node {
+			db.fault.CompareAndSwap(nil, &admissionFailure{ErrInvalidManifest})
+			return ErrInvalidManifest
+		}
+		sequence = s.Sequence()
+		return bind(head.active, head.revision, s)
+	})
 	if err != nil {
 		return tarp.BackupInfo{}, err
 	}
@@ -49,11 +43,8 @@ func (db *DB) Backup(ctx context.Context, destination string, serialize bool, bi
 	if err != nil {
 		return tarp.BackupInfo{}, err
 	}
-	if info.LastUserSequence != view.Snapshot.Sequence() {
-		return tarp.BackupInfo{}, ErrBackupCutChanged
-	}
-	if err := bind(view.Generation, view.Revision, view.Snapshot); err != nil {
-		return tarp.BackupInfo{}, err
+	if info.LastUserSequence != sequence {
+		return tarp.BackupInfo{}, ErrInvalidManifest
 	}
 	return info, nil
 }

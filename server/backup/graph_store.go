@@ -163,13 +163,7 @@ func (b *Backupper) backupGraphStore(ctx context.Context, source string, policy 
 		cut.Revision, cut.Application, cut.Rows = rev, app, checksum
 		return nil
 	}
-	info, err := b.graphStore.Backup(ctx, image, false, bind)
-	if errors.Is(err, graphstore.ErrBackupCutChanged) {
-		if err = os.RemoveAll(image); err != nil {
-			return stats, err
-		}
-		info, err = b.graphStore.Backup(ctx, image, true, bind)
-	}
+	info, err := b.graphStore.Backup(ctx, image, bind)
 	if err != nil {
 		return stats, err
 	}
