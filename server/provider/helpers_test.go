@@ -19,5 +19,5 @@ func constructReplicationBinding(t *testing.T, manager *ManagedOperationalRuntim
 	if err != nil {
 		return managedReplicationCertified{}, err
 	}
-	return NewManagedReplicationRuntime(t.Context(), manager, config.Peer, config.AntiEntropy, nil, config.Replication, nil, primary, certified.runtime.GraphCache(), nil, nil, nil, installer, certified, search)
+	return NewManagedReplicationRuntime(t.Context(), manager, config.Peer, config.AntiEntropy, nil, config.Replication, nil, primary, certified.runtime.GraphCache(), nil, nil, nil, nil, installer, certified, search)
 }

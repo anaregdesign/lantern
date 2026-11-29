@@ -60,10 +60,11 @@ func NewAntiEntropyDriver(
 	svc *dataruntime.Executor,
 	pump *replication.Pump,
 	m replication.AntiEntropyMetrics,
+	lifecycle replication.LifecycleObserver,
 	logger *slog.Logger,
 	installer *SnapshotInstallerSelection,
 ) *replication.AntiEntropy {
-	cfg := newAntiEntropyReplicationConfig(pc, resolver, rc, ac, peerTransport, svc, m, logger)
+	cfg := newAntiEntropyReplicationConfig(pc, resolver, rc, ac, peerTransport, svc, m, lifecycle, logger)
 	cfg.Pump = pump
 	return replication.NewAntiEntropy(cfg, svc, svc, installer.selected())
 }
@@ -80,6 +81,7 @@ func NewSearchCertifiedAntiEntropyDriver(
 	cache *graphcache.GraphCache[string, *v1.Vertex],
 	pump *replication.Pump,
 	m replication.AntiEntropyMetrics,
+	lifecycle replication.LifecycleObserver,
 	logger *slog.Logger,
 	installer *SnapshotInstallerSelection,
 	certified runtimeCertified,
@@ -91,7 +93,7 @@ func NewSearchCertifiedAntiEntropyDriver(
 		return nil, errManagedOperational
 	}
 	rc.NodeID = certified.runtime.NodeID()
-	driver := NewAntiEntropyDriver(pc, resolver, rc, ac, peerTransport, svc, pump, m, logger, installer)
+	driver := NewAntiEntropyDriver(pc, resolver, rc, ac, peerTransport, svc, pump, m, lifecycle, logger, installer)
 	if !pumpCertified.validFor(certified, manager, svc, cache, search, pump) ||
 		!driver.UsesPump(pump) || driver.SearchConfigFingerprint() != pumpCertified.fingerprint {
 		return nil, errManagedOperational
@@ -107,6 +109,7 @@ func newAntiEntropyReplicationConfig(
 	peerTransport *replication.PeerTransport,
 	svc *dataruntime.Executor,
 	m replication.AntiEntropyMetrics,
+	lifecycle replication.LifecycleObserver,
 	logger *slog.Logger,
 ) replication.AntiEntropyConfig {
 	var source replication.PeerSource
@@ -122,6 +125,7 @@ func newAntiEntropyReplicationConfig(
 		GapWarnThreshold:        ac.GapWarnThreshold,
 		Logger:                  logger,
 		Metrics:                 m,
+		Lifecycle:               lifecycle,
 		PeerTransport:           peerTransport,
 		SearchConfigFingerprint: svc.SearchConfigFingerprint(),
 		NamespaceFormat:         svc.DataNamespaceFormat(),

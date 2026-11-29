@@ -57,6 +57,7 @@ func NewManagedReplicationRuntime(
 	cache *graphcache.GraphCache[string, *pb.Vertex],
 	pumpMetrics replication.Metrics,
 	antiMetrics replication.AntiEntropyMetrics,
+	lifecycle replication.LifecycleObserver,
 	logger *slog.Logger,
 	installer *SnapshotInstallerSelection,
 	certified runtimeCertified,
@@ -93,7 +94,7 @@ func NewManagedReplicationRuntime(
 	}
 	// Reuse the concrete Search witnesses inside this one bundle. Only the
 	// managed selectors participate in Wire; no second worker pair is built.
-	binding, err := NewSearchCertifiedReplicationPump(resolvedPeer, resolver, identity, transport, primary, cache, pumpMetrics, logger, installer, certified, manager, search)
+	binding, err := NewSearchCertifiedReplicationPump(resolvedPeer, resolver, identity, transport, primary, cache, pumpMetrics, lifecycle, logger, installer, certified, manager, search)
 	if err != nil {
 		return managedReplicationCertified{}, err
 	}
@@ -101,7 +102,7 @@ func NewManagedReplicationRuntime(
 	if err != nil {
 		return managedReplicationCertified{}, err
 	}
-	anti, err := NewSearchCertifiedAntiEntropyDriver(resolvedPeer, resolver, identity, resolvedAnti, transport, primary, cache, pump, antiMetrics, logger, installer, certified, manager, search, binding)
+	anti, err := NewSearchCertifiedAntiEntropyDriver(resolvedPeer, resolver, identity, resolvedAnti, transport, primary, cache, pump, antiMetrics, lifecycle, logger, installer, certified, manager, search, binding)
 	if err != nil {
 		return managedReplicationCertified{}, err
 	}

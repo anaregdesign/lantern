@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -10,14 +11,18 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"connectrpc.com/grpchealth"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	client "github.com/anaregdesign/lantern/sdks/go"
+	domainmetrics "github.com/anaregdesign/lantern/server/metrics"
+	"github.com/anaregdesign/lantern/server/readiness"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/lantern/server/service"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 type mutableAntiEntropyPeerSource struct {
@@ -197,6 +202,71 @@ func TestAntiEntropy_GappedLogRebuildsExactSearchIndex(t *testing.T) {
 	}
 	if got := waitForSearchConvergence(t, ctx, "anti snapshot tail", &pb.SearchOptions{MatchMode: pb.MatchMode_MATCH_MODE_ALL}, source.raw, follower.raw); len(got) != 1 {
 		t.Fatalf("anti-entropy post-snapshot tail = %+v", got)
+	}
+}
+
+// readinessTransitions records every change to the overall health probe.
+type readinessTransitions chan grpchealth.Status
+
+func (c readinessTransitions) SetServingStatus(_ string, status grpchealth.Status) { c <- status }
+
+func TestAntiEntropy_ReadinessWithAndWithoutMetrics(t *testing.T) {
+	for _, telemetry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("metrics=%t", telemetry), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			source := newAntiEntropyNode(t, hlc.NodeID{1})
+			follower := newAntiEntropyNode(t, hlc.NodeID{2})
+			if _, err := source.sdk.PutVertex(ctx, "lagged", "value", time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			transitions := make(readinessTransitions, 8)
+			gate := readiness.NewGate(0, true, transitions)
+			gate.SetSearchConfig(source.url, false)
+			gate.MarkBootstrapped()
+			var metrics replication.AntiEntropyMetrics
+			if telemetry {
+				metrics = domainmetrics.New(prometheus.NewRegistry(), domainmetrics.Options{})
+			}
+			driver := replication.NewAntiEntropy(replication.AntiEntropyConfig{
+				NodeID: follower.nodeID, Peers: []string{source.url}, Interval: 10 * time.Millisecond,
+				HTTPClient: h2cClient(), SearchConfigFingerprint: follower.svc.SearchConfigFingerprint(),
+				Metrics: metrics, Lifecycle: gate,
+			}, follower.svc, follower.svc, replication.NewGraphOnlySnapshotInstaller(follower.svc, follower.cache, graphSnapshotSpoolConfig(t)))
+			stopped := make(chan struct{})
+			go func() { defer close(stopped); _ = driver.Run(ctx) }()
+			defer func() { cancel(); <-stopped }()
+
+			expect := func(want grpchealth.Status) {
+				t.Helper()
+				select {
+				case got := <-transitions:
+					if got != want {
+						t.Fatalf("health transition = %v, want %v", got, want)
+					}
+				case <-ctx.Done():
+					t.Fatalf("missing health transition %v", want)
+				}
+			}
+			expect(grpchealth.StatusServing)    // The peer confirmed matching search configuration.
+			expect(grpchealth.StatusNotServing) // The peer has a mutation beyond our zero-lag threshold.
+			expect(grpchealth.StatusServing)    // The repair completed.
+			if _, ok := follower.cache.GetVertex("lagged"); !ok {
+				t.Fatal("peer catch-up reported readiness before applying the mutation")
+			}
+			gate.SetServingPermission(false)
+			expect(grpchealth.StatusNotServing)
+			gate.MarkBootstrapped()
+			gate.SetServingPermission(true)
+			expect(grpchealth.StatusServing)
+			gate.BeginDrain()
+			expect(grpchealth.StatusNotServing)
+			gate.SetServingPermission(true)
+			gate.SetLag(source.url, hex.EncodeToString(source.nodeID[:]), 0)
+			if gate.Ready() {
+				t.Fatal("replication or native recovery cleared the drain latch")
+			}
+		})
 	}
 }
 

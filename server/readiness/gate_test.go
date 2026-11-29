@@ -167,35 +167,34 @@ func TestGate_MultiPeer_BootstrapAndLag(t *testing.T) {
 	}
 }
 
-func TestGate_PumpAndAntiEntropyAdapters(t *testing.T) {
+func TestGate_SearchConfigAndLag(t *testing.T) {
 	hs := &fakeHealth{}
 	g := NewGate(10, true, hs)
 
-	// OnPumpConnect should mark bootstrapped.
-	g.OnPumpConnect("peer-a")
+	g.MarkBootstrapped()
 	if !g.Ready() {
-		t.Fatalf("expected SERVING after first OnPumpConnect with no lag rows")
+		t.Fatalf("expected SERVING after bootstrap with no lag rows")
 	}
 
 	// A heterogeneous search contract is a hard readiness failure even when
 	// mutation watermarks are caught up.
-	g.OnSearchConfig("peer-a", false)
+	g.SetSearchConfig("peer-a", false)
 	if g.Ready() {
 		t.Fatal("expected NOT_SERVING after search config mismatch")
 	}
-	g.OnSearchConfig("peer-a", true)
+	g.SetSearchConfig("peer-a", true)
 	if !g.Ready() {
 		t.Fatal("expected SERVING after search config match")
 	}
 
 	// AntiEntropy Behind beyond threshold should flip NOT_SERVING.
-	g.OnAntiEntropyBehind("peer-a", "origin-a", 11)
+	g.SetLag("peer-a", "origin-a", 11)
 	if g.Ready() {
 		t.Fatalf("expected NOT_SERVING after Behind > maxLag")
 	}
 
 	// CaughtUp clears the row.
-	g.OnAntiEntropyCaughtUp("peer-a", "origin-a", 42)
+	g.SetLag("peer-a", "origin-a", 0)
 	if !g.Ready() {
 		t.Fatalf("expected SERVING after CaughtUp")
 	}
@@ -275,8 +274,7 @@ func TestGate_BeginDrain_LatchesOverRecovery(t *testing.T) {
 	// Once draining, no later signal may resurrect readiness.
 	g.MarkBootstrapped()
 	g.SetLag("peer-a", "o1", 0)
-	g.OnPumpConnect("peer-a")
-	g.OnAntiEntropyCaughtUp("peer-a", "o1", 1)
+	g.SetSearchConfig("peer-a", true)
 	if g.Ready() {
 		t.Fatalf("draining gate must stay NOT_SERVING despite recovery signals")
 	}

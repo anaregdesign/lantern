@@ -212,8 +212,8 @@ func TestWireRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
 	}
 	if strings.Count(text, "provider.NewSnapshotInstallerSelection(") != 1 ||
 		strings.Count(text, "provider.NewWorkloadPeerTransport(") != 1 ||
-		!strings.Contains(text, "peerConfig, antiEntropyConfig, peerResolver, replicationConfig, peerTransport, executor, graphCache, metrics, antiEntropyMetrics, logger, snapshotInstallerSelection, runtimeCertified, managedSearchCertified)") {
-		t.Fatal("generated injector does not share the actual external bindings and final Search installation with the worker pair")
+		!strings.Contains(text, "peerConfig, antiEntropyConfig, peerResolver, replicationConfig, peerTransport, executor, graphCache, domainMetrics, domainMetrics, gate, logger, snapshotInstallerSelection, runtimeCertified, managedSearchCertified)") {
+		t.Fatal("generated injector does not share the transport, telemetry, readiness gate, installer and final Search installation with the worker pair")
 	}
 }
 

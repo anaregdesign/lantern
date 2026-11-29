@@ -3,21 +3,13 @@
 // and drives the overall ("") gRPC health status from SERVING to
 // NOT_SERVING when the local node is too far behind the cluster.
 //
-// The Gate satisfies both replication.AntiEntropyMetrics (lag observations)
-// and replication.Metrics (pump connect/snapshot events) so it can be
-// wired alongside the existing *DomainMetrics fan-in without changing the
-// replication package surface.
-//
-// Single-instance mode (no peers configured) bypasses gating entirely: the
-// Gate is born already-ready and any subsequent SetLag calls are no-ops.
-// This preserves the platform startup contract — empty LANTERN_PEERS means the
-// readiness probe goes green as soon as the server is up.
+// Single-instance mode bypasses replication readiness. Native serving
+// permission and the permanent drain signal apply in both modes.
 package readiness
 
 import (
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"connectrpc.com/grpchealth"
 )
@@ -34,9 +26,8 @@ type HealthSetter interface {
 // Lifecycle:
 //   - Constructed via NewGate with the lag threshold, the peer-mode flag,
 //     and the *health.Server.
-//   - In single-instance mode (hasPeers=false) the Gate is permanently
-//     ready and Apply is a no-op — callers can still install it on the
-//     anti-entropy / pump fan-out without special-casing.
+//   - In single-instance mode (hasPeers=false) the Gate starts ready and
+//     ignores replication observations.
 //   - In multi-peer mode the Gate starts NOT_SERVING and flips to SERVING
 //     after MarkBootstrapped() has fired AND no observed (peer, origin)
 //     lag exceeds MaxLag. It flips back to NOT_SERVING whenever the lag
@@ -59,7 +50,7 @@ type Gate struct {
 	current           grpchealth.Status
 
 	// ready is a lock-free mirror of the current status so HTTP probes
-	// can answer without contending with metric updates.
+	// can answer without contending with readiness updates.
 	ready atomic.Bool
 }
 
@@ -237,56 +228,3 @@ func (g *Gate) evaluateLocked() {
 		g.health.SetServingStatus("", want)
 	}
 }
-
-// --- replication.AntiEntropyMetrics adapter ---
-
-// OnAntiEntropyCycle is a no-op: cycles themselves do not change readiness.
-func (g *Gate) OnAntiEntropyCycle() {}
-
-// OnAntiEntropyTick is a no-op: per-peer ticks without a verdict do not
-// change readiness.
-func (g *Gate) OnAntiEntropyTick(string) {}
-
-// OnAntiEntropyBehind records a non-zero lag observation. Anti-entropy is
-// the only source of authoritative lag data so this is the gate's primary
-// SetLag entry point.
-func (g *Gate) OnAntiEntropyBehind(peer, origin string, gap uint64) {
-	g.SetLag(peer, origin, gap)
-}
-
-// OnAntiEntropyCaughtUp clears the lag for (peer, origin).
-func (g *Gate) OnAntiEntropyCaughtUp(peer, origin string, _ uint64) {
-	g.SetLag(peer, origin, 0)
-}
-
-// OnAntiEntropyError is a no-op: transport errors do not by themselves
-// imply staleness — the next successful probe will update lag.
-func (g *Gate) OnAntiEntropyError(string, string) {}
-
-// OnSearchConfig is shared by the pump and anti-entropy metric adapters.
-func (g *Gate) OnSearchConfig(peer string, matched bool) {
-	g.SetSearchConfig(peer, matched)
-}
-
-// --- replication.Metrics (pump) adapter ---
-
-// OnPumpConnect marks bootstrap complete the first time any peer
-// connection succeeds. The pump establishes Subscribe before any
-// mutations need to flow, so the first connect is a sound "we are wired
-// into the cluster" signal even when no peer has data to replay.
-func (g *Gate) OnPumpConnect(string) { g.MarkBootstrapped() }
-
-// OnPumpDisconnect is a no-op: transient disconnects do not flip
-// readiness directly — anti-entropy will resurface lag if the peer
-// remains unreachable long enough to matter.
-func (g *Gate) OnPumpDisconnect(string, string) {}
-
-// OnPumpApply is a no-op: apply counts are tracked by *DomainMetrics.
-func (g *Gate) OnPumpApply(string) {}
-
-// OnPumpDropSelfEcho is a no-op: self-echo suppression is metrics-only.
-func (g *Gate) OnPumpDropSelfEcho(string) {}
-
-// OnPumpSnapshotReplayed marks bootstrap complete. A finished bootstrap
-// snapshot is the strongest "we have caught up" signal the pump emits.
-func (g *Gate) OnPumpSnapshotReplayed(string, uint64, uint64, time.Duration) { g.MarkBootstrapped() }

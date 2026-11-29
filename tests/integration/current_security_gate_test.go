@@ -391,7 +391,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		if err != nil {
 			t.Fatal("Snapshot installer selection", err)
 		}
-		replicationMarker, err := provider.NewManagedReplicationRuntime(t.Context(), operationalRuntime, startup.Peer, startup.AntiEntropy, scheduleResolver, startup.Replication, scheduleTransport, svc, data.GraphCache(), nil, nil, logger, installer, certified, searchMarker)
+		replicationMarker, err := provider.NewManagedReplicationRuntime(t.Context(), operationalRuntime, startup.Peer, startup.AntiEntropy, scheduleResolver, startup.Replication, scheduleTransport, svc, data.GraphCache(), nil, nil, lifecycleGate, logger, installer, certified, searchMarker)
 		if err != nil {
 			t.Fatal("actual replication scheduling recovery", err)
 		}
