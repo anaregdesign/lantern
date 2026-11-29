@@ -11,7 +11,7 @@ import (
 
 func (r *Rows[K, V]) floorKey(gen uint64, key FloorKey[K]) ([]byte, error) {
 	family := byte(key.Kind)
-	edge := EdgeKey[K]{key.Tail, key.Head}
+	edge := EdgeKey[K]{Tail: key.Tail, Head: key.Head}
 	var zero K
 	var noID [24]byte
 	switch key.Kind {

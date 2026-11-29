@@ -4,6 +4,8 @@ import (
 	"context"
 	"sort"
 	"time"
+
+	"github.com/anaregdesign/lantern/core/graph"
 )
 
 // VisitVertices reads the requested keys in order under one graph cut and TTL
@@ -40,11 +42,7 @@ func (c *GraphCache[S, T]) VisitVertices(ctx context.Context, keys []S, visit fu
 
 // EdgeDetail is one request-index-aligned GetEdgeDetails result. Found is
 // false for an absent, expired, zero-sum, or dangling edge.
-type EdgeDetail struct {
-	Weight     float32
-	Expiration time.Time
-	Found      bool
-}
+type EdgeDetail = graph.EdgeDetail
 
 type edgeReadBucket[S comparable] struct {
 	key            EdgeKey[S]

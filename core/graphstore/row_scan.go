@@ -90,7 +90,7 @@ func (r *Rows[K, V]) decodeEdgeKey(k edgeTuple) (EdgeKey[K], error) {
 		return EdgeKey[K]{}, err
 	}
 	head, err := r.decodeKey(k.Head)
-	return EdgeKey[K]{tail, head}, err
+	return EdgeKey[K]{Tail: tail, Head: head}, err
 }
 
 func (r *Rows[K, V]) yieldEdges(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, opts []tarp.ScanOption, yield func(EdgeEntry[K], error) bool) bool {

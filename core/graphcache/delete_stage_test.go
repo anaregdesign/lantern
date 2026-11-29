@@ -144,23 +144,23 @@ func TestStagedEdgeDeleteSparseRollback(t *testing.T) {
 	}
 	before := captureStagedDeleteState(c)
 	keys := []EdgeKey[string]{
-		{"tail", "head-1"}, {"tail", "head-1"},
-		{"tail", "head-2"}, {"tail", "newer"}, {"tail", "newer"},
-		{"self", "self"}, {"tail", "protected"}, {"barrier", "head-3"}, {"missing", "edge"},
-		{"missing", "edge"},
+		{Tail: "tail", Head: "head-1"}, {Tail: "tail", Head: "head-1"},
+		{Tail: "tail", Head: "head-2"}, {Tail: "tail", Head: "newer"}, {Tail: "tail", Head: "newer"},
+		{Tail: "self", Head: "self"}, {Tail: "tail", Head: "protected"}, {Tail: "barrier", Head: "head-3"}, {Tail: "missing", Head: "edge"},
+		{Tail: "missing", Head: "edge"},
 	}
 	got := stageAndRollbackForTest(t, c, keys, deleteAt, expiration, func(stage *stagedEdgeDelete[string, string]) {
 		assertStagedDeadlineIndexLocked(t, c)
 		if _, exists := c.dict.forward["self"]; exists {
 			t.Fatal("deleted dangling self-loop kept its freed dictionary ID")
 		}
-		if _, exists := c.edgeCausalBarriers[EdgeKey[string]{"barrier", "head-3"}]; exists {
+		if _, exists := c.edgeCausalBarriers[EdgeKey[string]{Tail: "barrier", Head: "head-3"}]; exists {
 			t.Fatal("barrier survived staged replacement")
 		}
-		if _, exists := c.edgeTombstones[EdgeKey[string]{"barrier", "head-3"}]; !exists {
+		if _, exists := c.edgeTombstones[EdgeKey[string]{Tail: "barrier", Head: "head-3"}]; !exists {
 			t.Fatal("staged tombstone missing")
 		}
-		if _, exists := c.edgeCausalUsage[EdgeKey[string]{"missing", "edge"}]; !exists ||
+		if _, exists := c.edgeCausalUsage[EdgeKey[string]{Tail: "missing", Head: "edge"}]; !exists ||
 			c.edgeCausalHighWater <= before.stats.EdgeEntriesHighWater {
 			t.Fatal("new tombstone was not counted in staged causal usage")
 		}
@@ -199,8 +199,8 @@ func TestStagedEdgeDeleteSparseRollback(t *testing.T) {
 
 func TestStagedEdgeDeleteCausalCapacity(t *testing.T) {
 	expiration := time.Now().Add(time.Hour)
-	first := EdgeKey[string]{"missing", "first"}
-	second := EdgeKey[string]{"missing", "second"}
+	first := EdgeKey[string]{Tail: "missing", Head: "first"}
+	second := EdgeKey[string]{Tail: "missing", Head: "second"}
 	for _, tc := range []struct {
 		name      string
 		seedFirst bool
@@ -269,7 +269,7 @@ func TestStagedEdgeDeleteRollbackBlocksObservers(t *testing.T) {
 		defer c.mu.Unlock()
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
-		key := EdgeKey[string]{"tail", "head"}
+		key := EdgeKey[string]{Tail: "tail", Head: "head"}
 		stage, err := c.prepareStagedEdgeDeleteLocked(
 			[]EdgeKey[string]{key}, hlc.Timestamp{WallNs: 20}, expiration, c.applicationTime(),
 		)
@@ -290,7 +290,7 @@ func TestStagedEdgeDeleteRollbackBlocksObservers(t *testing.T) {
 		func() { c.GetVertex("tail") },
 		func() { c.GetWeight("tail", "head") },
 		func() { c.GetEdgeDetail("tail", "head") },
-		func() { c.GetEdgeDetails([]EdgeKey[string]{{"tail", "head"}}) },
+		func() { c.GetEdgeDetails([]EdgeKey[string]{{Tail: "tail", Head: "head"}}) },
 		func() { c.EdgeCount() },
 		func() { c.CausalMetadataStats() },
 		func() { c.SnapshotReplication() },
@@ -330,7 +330,7 @@ func TestStagedEdgeDeleteRollbackBlocksObservers(t *testing.T) {
 
 func TestStagedEdgeDeleteRollbackPreservesExpiredHigherFloor(t *testing.T) {
 	c := newGraphCacheWithStaging[string, string](time.Hour)
-	key := EdgeKey[string]{"tail", "head"}
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
 	higher := hlc.Timestamp{WallNs: 30}
 	if _, err := c.DeleteEdgesHLCChecked([]EdgeKey[string]{key}, higher, time.Now().Add(-time.Hour)); err != nil {
 		t.Fatal(err)
@@ -353,7 +353,7 @@ func TestStagedEdgeDeleteRollbackPreservesExpiredHigherFloor(t *testing.T) {
 
 func TestStagedEdgeDeleteTombstoneExpiryUsesApplicationCut(t *testing.T) {
 	c := newGraphCacheWithStaging[string, string](time.Hour)
-	key := EdgeKey[string]{"tail", "head"}
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
 	deadline := time.Now().Add(time.Hour)
 	if _, err := c.DeleteEdgesHLCChecked([]EdgeKey[string]{key}, hlc.Timestamp{WallNs: 30}, deadline); err != nil {
 		t.Fatal(err)
@@ -380,7 +380,7 @@ func TestStagedEdgeDeleteTombstoneExpiryUsesApplicationCut(t *testing.T) {
 func TestStagedEdgeDeleteRollbackRestoresNilCausalMaps(t *testing.T) {
 	c := newGraphCacheWithStaging[string, string](time.Hour)
 	expiration := time.Now().Add(time.Hour)
-	stageAndRollbackForTest(t, c, []EdgeKey[string]{{"absent", "edge"}}, hlc.Timestamp{WallNs: 20}, expiration, func(*stagedEdgeDelete[string, string]) {
+	stageAndRollbackForTest(t, c, []EdgeKey[string]{{Tail: "absent", Head: "edge"}}, hlc.Timestamp{WallNs: 20}, expiration, func(*stagedEdgeDelete[string, string]) {
 		if c.edgeTombstones == nil || c.edgeCausalUsage == nil {
 			t.Fatal("stage did not create tombstone and causal usage")
 		}
@@ -399,7 +399,7 @@ func TestStagedEdgeDeleteIndexedDeadlineUndo(t *testing.T) {
 	old := hlc.Timestamp{WallNs: 10}
 	for i, head := range []string{"a", "b", "c"} {
 		if _, err := c.DeleteEdgesHLCChecked(
-			[]EdgeKey[string]{{"tail", head}}, old, base.Add(time.Duration(i)*time.Hour),
+			[]EdgeKey[string]{{Tail: "tail", Head: head}}, old, base.Add(time.Duration(i)*time.Hour),
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -410,10 +410,10 @@ func TestStagedEdgeDeleteIndexedDeadlineUndo(t *testing.T) {
 		key        EdgeKey[string]
 		expiration time.Time
 	}{
-		{"move minimum down", EdgeKey[string]{"tail", "a"}, base.Add(4 * time.Hour)},
-		{"move maximum up", EdgeKey[string]{"tail", "c"}, base.Add(-time.Hour)},
-		{"insert new minimum", EdgeKey[string]{"tail", "d"}, base.Add(-2 * time.Hour)},
-		{"remove deadline", EdgeKey[string]{"tail", "a"}, time.Time{}},
+		{"move minimum down", EdgeKey[string]{Tail: "tail", Head: "a"}, base.Add(4 * time.Hour)},
+		{"move maximum up", EdgeKey[string]{Tail: "tail", Head: "c"}, base.Add(-time.Hour)},
+		{"insert new minimum", EdgeKey[string]{Tail: "tail", Head: "d"}, base.Add(-2 * time.Hour)},
+		{"remove deadline", EdgeKey[string]{Tail: "tail", Head: "a"}, time.Time{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -518,7 +518,7 @@ func TestStagedEdgeDeletePartialApplyPanicRollsBack(t *testing.T) {
 	before := captureStagedDeleteState(c)
 	c.mu.Lock()
 	c.publicationGate.Lock()
-	keys := []EdgeKey[string]{{"a", "one"}, {"b", "two"}}
+	keys := []EdgeKey[string]{{Tail: "a", Head: "one"}, {Tail: "b", Head: "two"}}
 	stage, err := c.prepareStagedEdgeDeleteLocked(keys, hlc.Timestamp{WallNs: 20}, expiration, c.applicationTime())
 	if err != nil {
 		c.publicationGate.Unlock()
@@ -551,13 +551,13 @@ func BenchmarkStagedEdgeDeleteSparseRollback(b *testing.B) {
 			for i := 0; i < edgeCount; i++ {
 				c.AddEdgeWithExpiration("tail", fmt.Sprintf("head-%05d", i), 1, expiration)
 				if _, err := c.DeleteEdgesHLCChecked(
-					[]EdgeKey[string]{{"tombstone", fmt.Sprintf("key-%05d", i)}},
+					[]EdgeKey[string]{{Tail: "tombstone", Head: fmt.Sprintf("key-%05d", i)}},
 					hlc.Timestamp{WallNs: 10}, expiration.Add(time.Duration(i+1)*time.Second),
 				); err != nil {
 					b.Fatal(err)
 				}
 			}
-			key := EdgeKey[string]{"tail", "head-00000"}
+			key := EdgeKey[string]{Tail: "tail", Head: "head-00000"}
 			b.ResetTimer()
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {

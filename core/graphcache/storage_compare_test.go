@@ -64,7 +64,7 @@ func TestMatchesStorageGenerationDoesNotCollectExpiredState(t *testing.T) {
 		t.Fatal("comparison mutated the expired Vertex")
 	}
 	w := c.edges.bucket("x", "y")
-	if !w.cold || w.values != nil || w.stored.Count != 1 || c.edgeTombstones[EdgeKey[string]{"dead", "edge"}].ts != ts {
+	if !w.cold || w.values != nil || w.stored.Count != 1 || c.edgeTombstones[EdgeKey[string]{Tail: "dead", Head: "edge"}].ts != ts {
 		t.Fatal("comparison mutated the expired Source or tombstone")
 	}
 	w.stored.Weight++
@@ -81,9 +81,9 @@ func TestMatchesStorageGenerationDoesNotCollectExpiredState(t *testing.T) {
 	equal(false)
 	w.values[0].value = 3
 	equal(true)
-	delete(c.edgeTombstones, EdgeKey[string]{"dead", "edge"})
+	delete(c.edgeTombstones, EdgeKey[string]{Tail: "dead", Head: "edge"})
 	equal(false)
-	c.edgeTombstones[EdgeKey[string]{"dead", "edge"}] = tombstoneEntry{ts: ts, expiration: expiry}
+	c.edgeTombstones[EdgeKey[string]{Tail: "dead", Head: "edge"}] = tombstoneEntry{ts: ts, expiration: expiry}
 	// A cold descriptor can certify only its own active durable cut.
 	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, b graphstore.Writer) error {
 		b.Put(append(graphstore.ServicePrefix(g), 42), []byte("new revision"))

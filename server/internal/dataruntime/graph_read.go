@@ -134,11 +134,11 @@ func (r graphRead) edges(ctx context.Context, keys []graphcache.EdgeKey[string])
 		}
 		d, exists := seen[k]
 		if !exists {
-			v, err := r.rows.EdgeAt(ctx, r.cut.Rows(), graphstore.EdgeKey[string]{Tail: k.Tail, Head: k.Head}, r.now)
+			v, err := r.rows.EdgeAt(ctx, r.cut.Rows(), k, r.now)
 			if err != nil {
 				return nil, graphReadError(err)
 			}
-			d = graphcache.EdgeDetail{Weight: v.Weight, Expiration: v.Expiration, Found: v.Found}
+			d = v
 			seen[k] = d
 		}
 		result[i] = d

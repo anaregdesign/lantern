@@ -250,10 +250,10 @@ func TestQueryViewEdgeScanDelete(t *testing.T) {
 		ctx := WithQueryView(context.Background(), view)
 		var got []EdgeKey[string]
 		more, ok := c.ScanEdgesByPrefixPage(ctx, "data:", "data:", "", "", 1, func(_ string, tail string, _ string, head string, _ float32, _ time.Time) bool {
-			got = append(got, EdgeKey[string]{tail, head})
+			got = append(got, EdgeKey[string]{Tail: tail, Head: head})
 			return true
 		})
-		if !more || !ok || !reflect.DeepEqual(got, []EdgeKey[string]{{"data:a:1", "data:a:2"}}) {
+		if !more || !ok || !reflect.DeepEqual(got, []EdgeKey[string]{{Tail: "data:a:1", Head: "data:a:2"}}) {
 			t.Fatalf("indexed=%v visible page %v %v %v", indexed, got, more, ok)
 		}
 		if n := c.DeleteEdgesByPrefix(ctx, "data:", "data:", 10); n != 2 {

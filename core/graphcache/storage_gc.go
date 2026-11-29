@@ -83,7 +83,7 @@ func (c *GraphCache[S, T]) bindStorageGCHooks() {
 		tail, tok := c.edges.resolveID(tailID)
 		head, hok := c.edges.resolveID(headID)
 		if tok && hok {
-			c.storage.pending.edges = append(c.storage.pending.edges, EdgeKey[S]{tail, head})
+			c.storage.pending.edges = append(c.storage.pending.edges, EdgeKey[S]{Tail: tail, Head: head})
 		}
 	}
 }

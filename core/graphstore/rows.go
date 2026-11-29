@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -73,7 +74,7 @@ type Vertex[V any] struct {
 	HLC        hlc.Timestamp
 }
 
-type EdgeKey[K comparable] struct{ Tail, Head K }
+type EdgeKey[K comparable] = graph.EdgeKey[K]
 
 // Edge holds the reset floor and the high-water mark of local Add ordinals.
 // Weight, TTL and aggregate provenance belong to Source rows.

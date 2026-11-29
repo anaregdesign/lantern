@@ -23,7 +23,7 @@ func TestRowsPersistExactGraphAndDifferentiateFailures(t *testing.T) {
 	deadline := time.Unix(-44, 567).UTC()
 	ts := hlc.Timestamp{WallNs: -2, Logical: 9, NodeID: hlc.NodeID{3}}
 	weight := math.Float32frombits(0x7fc00123)
-	key := EdgeKey[string]{"a\x00", "東"}
+	key := EdgeKey[string]{Tail: "a\x00", Head: "東"}
 	base := Source{Weight: weight, HLC: ts, Expiration: deadline, DerivedAggregate: true}
 	var b tarp.WriteBatch
 	for _, err := range []error{

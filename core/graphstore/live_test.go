@@ -22,7 +22,7 @@ func TestEdgeAtCanonicalCausalOrderAndExpiration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	k := EdgeKey[string]{"v", "v"}
+	k := EdgeKey[string]{Tail: "v", Head: "v"}
 	now := time.Unix(0, 0).UTC()
 	later := now.Add(time.Hour)
 	var b tarp.WriteBatch
@@ -85,7 +85,7 @@ func TestEdgeFoldsShareOnlySuccessfulPinnedSourceOrder(t *testing.T) {
 		if err := rows.PutVertex(&batch, gen, head, Vertex[string]{}); err != nil {
 			t.Fatal(err)
 		}
-		if err := putResetForTest(rows, &batch, gen, EdgeKey[string]{"tail", head}, Edge{}, Source{Weight: 1}); err != nil {
+		if err := putResetForTest(rows, &batch, gen, EdgeKey[string]{Tail: "tail", Head: head}, Edge{}, Source{Weight: 1}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -111,7 +111,7 @@ func TestEdgeFoldsShareOnlySuccessfulPinnedSourceOrder(t *testing.T) {
 	for i := range count {
 		workers.Go(func() {
 			<-start
-			pair := EdgeKey[string]{"tail", fmt.Sprintf("neighbor-%02d", i)}
+			pair := EdgeKey[string]{Tail: "tail", Head: fmt.Sprintf("neighbor-%02d", i)}
 			charged := 0
 			d, err := rows.EdgeAtFromLiveEndpoint(ctx, cut, pair, pair.Tail, time.Time{}, func(_ int) error { charged++; return nil })
 			if err != nil || !d.Found || d.Weight != 1 || charged != 3 {
@@ -141,7 +141,7 @@ func TestEdgeFoldsShareOnlySuccessfulPinnedSourceOrder(t *testing.T) {
 	if err := snap.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rows.LiveSourceSummary(ctx, cut, EdgeEntry[string]{Key: EdgeKey[string]{"tail", "neighbor-00"}}, time.Time{}, true); !errors.Is(err, tarp.ErrClosed) {
+	if _, err := rows.LiveSourceSummary(ctx, cut, EdgeEntry[string]{Key: EdgeKey[string]{Tail: "tail", Head: "neighbor-00"}}, time.Time{}, true); !errors.Is(err, tarp.ErrClosed) {
 		t.Fatalf("cached marker bypassed the closed source scan: %v", err)
 	}
 }
@@ -167,7 +167,7 @@ func TestEdgeSourceOrderCutTransitions(t *testing.T) {
 		return v
 	}
 	empty := read()
-	unused := EdgeKey[string]{"absent", "absent"}
+	unused := EdgeKey[string]{Tail: "absent", Head: "absent"}
 	check := func(cut GenerationRows, wantReady bool, wantErr error) {
 		t.Helper()
 		ready, err := cut.hasSourceOrder()

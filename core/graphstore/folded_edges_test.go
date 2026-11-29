@@ -22,15 +22,15 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 	}
 	now := time.Unix(0, 0).UTC()
 	later := now.Add(time.Hour)
-	k := EdgeKey[string]{"a\x00", "a"}
-	next := EdgeKey[string]{"a\x00", "東"}
-	missing := EdgeKey[string]{"a\x00z", "dangling"}
+	k := EdgeKey[string]{Tail: "a\x00", Head: "a"}
+	next := EdgeKey[string]{Tail: "a\x00", Head: "東"}
+	missing := EdgeKey[string]{Tail: "a\x00z", Head: "dangling"}
 	var b tarp.WriteBatch
-	var pairCancel = EdgeKey[string]{"a\x00c", "d"}
+	var pairCancel = EdgeKey[string]{Tail: "a\x00c", Head: "d"}
 	if err := errors.Join(
 		rows.PutVertex(&b, 1, k.Tail, Vertex[string]{}),
 		rows.PutVertex(&b, 1, k.Head, Vertex[string]{}),
-		putResetForTest(rows, &b, 1, EdgeKey[string]{"a", "outside"}, Edge{}, Source{Weight: 1}),
+		putResetForTest(rows, &b, 1, EdgeKey[string]{Tail: "a", Head: "outside"}, Edge{}, Source{Weight: 1}),
 		putResetForTest(rows, &b, 1, k, Edge{LastOrdinal: 2}, Source{Weight: 1 << 50}),
 		putResetForTest(rows, &b, 1, next, Edge{}, Source{Weight: float32(math.Inf(-1)), DerivedAggregate: true}),
 		putResetForTest(rows, &b, 1, pairCancel, Edge{LastOrdinal: 2}, Source{Weight: 1}),
@@ -69,7 +69,7 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 		t.Fatalf("point/scan mismatch: %+v, %v", point, err)
 	}
 	var orphan tarp.WriteBatch
-	if err := rows.PutSource(&orphan, 1, EdgeKey[string]{"0", "x"}, SourceID{Ordinal: 1}, Source{Weight: 7}); err != nil {
+	if err := rows.PutSource(&orphan, 1, EdgeKey[string]{Tail: "0", Head: "x"}, SourceID{Ordinal: 1}, Source{Weight: 7}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Apply(&orphan); err != nil {
