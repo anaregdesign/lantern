@@ -103,6 +103,7 @@ func TestTarpRetainedRelayReadErrorFencesServing(t *testing.T) {
 func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
 	dir := t.TempDir()
 	runtime, executor := openTarpTestRuntime(t, dir, 3)
+	runtime.tarp.trackSearch = true
 	stream, err := runtime.log.SubscribeStream(1, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -151,6 +152,11 @@ func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
 		t.Fatalf("retry retained %v at revision %d", refs, revision())
 	}
 
+	view, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = view.Close() })
 	var digest [32]byte
 	for i, origin := range []hlc.NodeID{runtime.clock.NodeID(), peer} {
 		select {
@@ -159,7 +165,15 @@ func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
 			if err != nil {
 				t.Fatalf("live dispatch did not carry the full operation: %v", err)
 			}
+			record, err := view.Snapshot.Get(tarpEntryKey(view.Generation, entry.Seq))
+			if err != nil || !bytes.Equal(record, append(bytes.Clone(digest[:]), raw...)) {
+				t.Fatalf("relay record at position %d differs from the dispatched operation: %v", entry.Seq, err)
+			}
 			digest = tarpEntryDigest(digest, entry.Seq, raw)
+			footer, err := view.Snapshot.Get(tarpSearchChangeKey(view.Generation, entry.Seq, 0))
+			if err != nil || !bytes.HasSuffix(footer, digest[:]) {
+				t.Fatalf("Search change at position %d lost the relay digest: %v", entry.Seq, err)
+			}
 			want := relayOrigin{Origin: origin, Seq: 1, Digest: digest}
 			if refs[i].Op != want || entry.Seq != uint64(i+1) || refs[i].Seq != entry.Seq || !refs[i].HLC.Equal(entry.HLC) {
 				t.Fatalf("reference at position %d = %+v, want %+v", entry.Seq, refs[i], want)
@@ -167,6 +181,9 @@ func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatalf("missing live operation %d", i+1)
 		}
+	}
+	if err := view.Close(); err != nil {
+		t.Fatal(err)
 	}
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
