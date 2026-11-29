@@ -159,14 +159,13 @@ func TestAntiEntropy_GappedLogRebuildsExactSearchIndex(t *testing.T) {
 	}
 
 	ae := replication.NewAntiEntropy(replication.AntiEntropyConfig{
-		SnapshotSpool:           graphSnapshotSpoolConfig(t),
 		NodeID:                  follower.nodeID,
 		Peers:                   []string{source.url},
 		Interval:                25 * time.Millisecond,
 		SubscribeTimeout:        2 * time.Second,
 		HTTPClient:              h2cClient(),
 		SearchConfigFingerprint: follower.svc.SearchConfigFingerprint(),
-	}, follower.svc, follower.svc, follower.cache)
+	}, follower.svc, follower.svc, replication.NewGraphOnlySnapshotInstaller(follower.svc, follower.cache, graphSnapshotSpoolConfig(t)))
 	aeCtx, cancelAE := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -224,14 +223,13 @@ func TestAntiEntropy_DriverConvergesWithoutPump(t *testing.T) {
 	// HTTPClient is supplied so the driver speaks h2c against the
 	// httptest server (replication.defaultH2CClient is unexported).
 	ae := replication.NewAntiEntropy(replication.AntiEntropyConfig{
-		SnapshotSpool:           graphSnapshotSpoolConfig(t),
 		NodeID:                  c.nodeID,
 		Peers:                   []string{b.url},
 		Interval:                50 * time.Millisecond,
 		SubscribeTimeout:        2 * time.Second,
 		HTTPClient:              h2cClient(),
 		SearchConfigFingerprint: c.svc.SearchConfigFingerprint(),
-	}, c.svc, c.svc, c.cache)
+	}, c.svc, c.svc, replication.NewGraphOnlySnapshotInstaller(c.svc, c.cache, graphSnapshotSpoolConfig(t)))
 	aeCtx, cancelAE := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { _ = ae.Run(aeCtx); close(done) }()
@@ -308,11 +306,10 @@ func TestAntiEntropy_GappedSnapshotRestoresDeleteFloors(t *testing.T) {
 	}
 	wantSeq, _ := source.log.LastSeq()
 	ae := replication.NewAntiEntropy(replication.AntiEntropyConfig{
-		SnapshotSpool: graphSnapshotSpoolConfig(t),
-		NodeID:        follower.nodeID, Peers: []string{source.url},
+		NodeID: follower.nodeID, Peers: []string{source.url},
 		Interval: 20 * time.Millisecond, SubscribeTimeout: time.Second,
 		HTTPClient: h2cClient(), SearchConfigFingerprint: follower.svc.SearchConfigFingerprint(),
-	}, follower.svc, follower.svc, follower.cache)
+	}, follower.svc, follower.svc, replication.NewGraphOnlySnapshotInstaller(follower.svc, follower.cache, graphSnapshotSpoolConfig(t)))
 	aeCtx, stopAE := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { _ = ae.Run(aeCtx); close(done) }()
@@ -351,7 +348,6 @@ func TestAntiEntropy_DynamicPeerSource(t *testing.T) {
 	source.set([]string{b.url}, nil)
 	metrics := newAntiEntropyMetricRecorder()
 	ae := replication.NewAntiEntropy(replication.AntiEntropyConfig{
-		SnapshotSpool:           graphSnapshotSpoolConfig(t),
 		NodeID:                  follower.nodeID,
 		Source:                  source,
 		Interval:                25 * time.Millisecond,
@@ -359,7 +355,7 @@ func TestAntiEntropy_DynamicPeerSource(t *testing.T) {
 		HTTPClient:              h2cClient(),
 		Metrics:                 metrics,
 		SearchConfigFingerprint: follower.svc.SearchConfigFingerprint(),
-	}, follower.svc, follower.svc, follower.cache)
+	}, follower.svc, follower.svc, replication.NewGraphOnlySnapshotInstaller(follower.svc, follower.cache, graphSnapshotSpoolConfig(t)))
 	aeCtx, cancelAE := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { _ = ae.Run(aeCtx); close(done) }()

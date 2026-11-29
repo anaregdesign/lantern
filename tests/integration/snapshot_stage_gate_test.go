@@ -336,11 +336,11 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pump := replication.NewPump(replication.Config{SnapshotSpool: spool,
+			pump := replication.NewPump(replication.Config{
 				NodeID: hlc.NodeID{4}, NamespaceFormat: "namespaced-v1", Peers: []string{fixture.servers[0].URL},
-				PeerTransport: transport, SnapshotInstaller: installer,
-				BackoffMin: time.Millisecond, BackoffMax: time.Millisecond,
-			}, apply, graph)
+				PeerTransport: transport,
+				BackoffMin:    time.Millisecond, BackoffMax: time.Millisecond,
+			}, apply, installer)
 			done := make(chan error, 1)
 			go func() { done <- pump.Run(runCtx) }()
 			joined := false
@@ -651,9 +651,9 @@ func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	pump := replication.NewPump(replication.Config{
-		SnapshotSpool: spool, NodeID: hlc.NodeID{4}, NamespaceFormat: "namespaced-v1", Peers: []string{fixture.servers[0].URL},
-		PeerTransport: transport, SnapshotInstaller: installer, BackoffMin: time.Millisecond, BackoffMax: time.Millisecond,
-	}, apply, graph)
+		NodeID: hlc.NodeID{4}, NamespaceFormat: "namespaced-v1", Peers: []string{fixture.servers[0].URL},
+		PeerTransport: transport, BackoffMin: time.Millisecond, BackoffMax: time.Millisecond,
+	}, apply, installer)
 	done := make(chan error, 1)
 	go func() {
 		pumpStart.Store(int64(time.Since(callerBegan)))

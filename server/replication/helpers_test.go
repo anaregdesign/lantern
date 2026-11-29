@@ -101,7 +101,7 @@ func testGraphSnapshotSpoolConfig(t *testing.T) GraphSnapshotSpoolConfig {
 
 func testGraphOnlySnapshotInstaller(t *testing.T, apply MutationApplier, snap SnapshotApplier) SnapshotInstaller {
 	t.Helper()
-	return newGraphOnlySnapshotInstaller(apply, snap, testGraphSnapshotSpoolConfig(t))
+	return NewGraphOnlySnapshotInstaller(apply, snap, testGraphSnapshotSpoolConfig(t))
 }
 
 func (i *scriptedSnapshotInstaller) RequiredFormat() pb.SnapshotFormat {

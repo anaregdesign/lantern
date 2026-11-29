@@ -142,14 +142,6 @@ type AntiEntropyConfig struct {
 
 	// Metrics receives per-tick events. nopAntiEntropyMetrics{} when nil.
 	Metrics AntiEntropyMetrics
-
-	// SnapshotInstaller overrides the graph-only disk staging installer. nil uses
-	// SnapshotSpool and the apply/snap pair passed to NewAntiEntropy.
-	SnapshotInstaller SnapshotInstaller
-
-	// SnapshotSpool explicitly configures graph-only recovery when no custom
-	// installer is provided. No temporary path is inferred.
-	SnapshotSpool GraphSnapshotSpoolConfig
 }
 
 // AntiEntropy is the periodic convergence driver. Construct with
@@ -184,9 +176,9 @@ func (a *AntiEntropy) UsesPump(pump *Pump) bool {
 
 // NewAntiEntropy constructs the driver. local MUST be the same LanternService
 // that backs ApplyMutation so the watermark observed at compare-time matches
-// the state that newly-applied mutations will update. apply is also the
-// mutation target; snap is used only by the default graph-only installer.
-func NewAntiEntropy(cfg AntiEntropyConfig, local LocalStateProvider, apply MutationApplier, snap SnapshotApplier) *AntiEntropy {
+// the state that newly-applied mutations will update. The installer must use
+// the same local state and format as the Pump.
+func NewAntiEntropy(cfg AntiEntropyConfig, local LocalStateProvider, apply MutationApplier, installer SnapshotInstaller) *AntiEntropy {
 	if cfg.Interval < 0 {
 		cfg.Interval = 30 * time.Second
 	}
@@ -203,10 +195,6 @@ func NewAntiEntropy(cfg AntiEntropyConfig, local LocalStateProvider, apply Mutat
 		cfg.HTTPClient = cfg.PeerTransport.client
 	} else if cfg.HTTPClient == nil {
 		cfg.HTTPClient = defaultH2CClient()
-	}
-	installer := cfg.SnapshotInstaller
-	if installer == nil {
-		installer = newGraphOnlySnapshotInstaller(apply, snap, cfg.SnapshotSpool)
 	}
 	return &AntiEntropy{
 		cfg: cfg, local: local, apply: apply, installer: installer,
@@ -310,7 +298,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 	if !snapshotInstallerCompatible(a.installer, msg.GetRequiredSnapshotFormat()) {
 		log.Error("anti-entropy: peer Snapshot format is incompatible with installer",
 			slog.String("peer_format", msg.GetRequiredSnapshotFormat().String()),
-			slog.String("required_format", a.installer.RequiredFormat().String()))
+			slog.String("required_format", requiredSnapshotFormat(a.installer).String()))
 		a.cfg.Metrics.OnAntiEntropyError(addr, "snapshot_format_mismatch")
 		return
 	}
@@ -581,7 +569,7 @@ func (a *AntiEntropy) snapshotFrom(ctx context.Context, addr string) error {
 		return err
 	}
 	request := connect.NewRequest(&pb.SnapshotRequest{
-		RequiredFormat:  a.installer.RequiredFormat(),
+		RequiredFormat:  requiredSnapshotFormat(a.installer),
 		NamespaceFormat: a.cfg.NamespaceFormat,
 	})
 	reserveTail := a.cfg.PeerTransport != nil

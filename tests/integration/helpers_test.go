@@ -29,6 +29,13 @@ import (
 	"github.com/anaregdesign/lantern/server/service"
 )
 
+func freshSnapshotReceiptConfig(config service.ReceiptDatabaseConfig) provider.ReceiptConfig {
+	return provider.ReceiptConfig{
+		Mode: provider.ReceiptModeFresh, Epoch: config.Receipt.Epoch, Retention: config.Receipt.Retention,
+		MaxEntries: config.Receipt.MaxEntries, MaxBytes: int(config.Receipt.MaxBytes),
+	}
+}
+
 func graphSnapshotSpoolConfig(t testing.TB) replication.GraphSnapshotSpoolConfig {
 	t.Helper()
 	directory, err := filepath.EvalSymlinks(t.TempDir())

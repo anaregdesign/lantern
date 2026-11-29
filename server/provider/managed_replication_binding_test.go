@@ -34,11 +34,6 @@ func replicationBindingFixture(t *testing.T, projection security.OperationalPoli
 	return manager, authority, config, primary, certified, search
 }
 
-func constructReplicationBinding(t *testing.T, manager *ManagedOperationalRuntime, config *Config, primary *dataruntime.Executor, certified runtimeCertified, search managedSearchCertified) (managedReplicationCertified, error) {
-	t.Helper()
-	return NewManagedReplicationRuntime(t.Context(), manager, config.Peer, config.AntiEntropy, nil, config.Replication, nil, primary, certified.runtime.GraphCache(), nil, nil, nil, nil, certified, search)
-}
-
 func TestManagedReplicationBindingRestoresActualWorkersAndStagesOnly(t *testing.T) {
 	values, _ := operationalpolicy.Defaults(operationalpolicy.GroupReplication)
 	values.Replication.PumpBackoffMinMS = 17
@@ -140,7 +135,12 @@ func TestManagedReplicationBindingIdentityAndInvalidBootstrap(t *testing.T) {
 			t.Fatal("invalid composition bound an owner")
 		}
 		foreign := securityDataFixture(t)
-		if _, err := NewManagedReplicationRuntime(t.Context(), manager, config.Peer, config.AntiEntropy, nil, config.Replication, nil, primary, foreign.GraphCache(), nil, nil, nil, nil, runtime, search); err == nil {
+		installer, err := NewSnapshotInstallerSelection(config.Receipts, config.GraphSnapshotSpool, config.PeerPlane,
+			config.Cache, config.Search, runtime.runtime, primary, nil, runtime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewManagedReplicationRuntime(t.Context(), manager, config.Peer, config.AntiEntropy, nil, config.Replication, nil, primary, foreign.GraphCache(), nil, nil, nil, installer, runtime, search); err == nil {
 			t.Fatal("foreign graph cache accepted")
 		}
 		// An exact replay is intentionally a no-op. Stage a real successor

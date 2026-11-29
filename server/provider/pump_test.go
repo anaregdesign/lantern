@@ -17,6 +17,7 @@ type searchPeerTestFixture struct {
 	cache       *graphcache.GraphCache[string, *pb.Vertex]
 	certified   runtimeCertified
 	search      managedSearchCertified
+	installer   *SnapshotInstallerSelection
 	bootstrapFP string
 	recoveredFP string
 }
@@ -30,6 +31,11 @@ func newSearchPeerTestFixture(t *testing.T, recovered bool) searchPeerTestFixtur
 		t.Fatal(err)
 	}
 	f := searchPeerTestFixture{primary: primary, cache: data.GraphCache(), certified: certified, bootstrapFP: primary.SearchConfigFingerprint()}
+	f.installer, err = NewSnapshotInstallerSelection(ReceiptConfig{Mode: ReceiptModeGraphOnly}, GraphSnapshotSpoolConfig{}, PeerPlaneConfig{},
+		CacheConfig{}, SearchConfig{}, data, primary, nil, certified)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if recovered {
 		policy := managedSearchTestPolicy(t, primary, 7)
 		projection := operationalRuntimeTestPrepare(operationalRuntimeTestProjection(3), operationalpolicy.GroupSearch)
@@ -56,7 +62,7 @@ func newSearchPeerTestFixture(t *testing.T, recovered bool) searchPeerTestFixtur
 
 func (f searchPeerTestFixture) pump(t *testing.T) searchPumpCertified {
 	t.Helper()
-	result, err := NewSearchCertifiedReplicationPump(PeerConfig{}, nil, ReplicationConfig{}, nil, f.primary, f.cache, nil, nil, nil, f.certified, f.manager, f.search)
+	result, err := NewSearchCertifiedReplicationPump(PeerConfig{}, nil, ReplicationConfig{}, nil, f.primary, f.cache, nil, nil, f.installer, f.certified, f.manager, f.search)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +99,7 @@ func TestSearchCertifiedPumpUsesRecoveredFingerprintAndKeepsPendingInstallation(
 	if _, err := NewSearchReplicationPump(witness); err == nil {
 		t.Fatal("stale Search installation retained its worker selector")
 	}
-	if _, err := NewSearchCertifiedReplicationPump(PeerConfig{}, nil, ReplicationConfig{}, nil, f.primary, f.cache, nil, nil, nil, f.certified, f.manager, f.search); err == nil {
+	if _, err := NewSearchCertifiedReplicationPump(PeerConfig{}, nil, ReplicationConfig{}, nil, f.primary, f.cache, nil, nil, f.installer, f.certified, f.manager, f.search); err == nil {
 		t.Fatal("stale Search installation constructed another worker")
 	}
 }
@@ -105,6 +111,8 @@ func TestSearchCertifiedPumpRefusesForeignComposition(t *testing.T) {
 		t.Fatal("fixture must exercise equal-valued foreign resources")
 	}
 	for name, mutate := range map[string]func(*searchPeerTestFixture){
+		"missing Snapshot installer":  func(f *searchPeerTestFixture) { f.installer = nil },
+		"missing installer":           func(f *searchPeerTestFixture) { f.installer = nil },
 		"missing manager":             func(f *searchPeerTestFixture) { f.manager = nil },
 		"foreign manager":             func(f *searchPeerTestFixture) { f.manager = foreign.manager },
 		"missing primary":             func(f *searchPeerTestFixture) { f.primary = nil },
@@ -119,7 +127,7 @@ func TestSearchCertifiedPumpRefusesForeignComposition(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			wrong := f
 			mutate(&wrong)
-			if _, err := NewSearchCertifiedReplicationPump(PeerConfig{}, nil, ReplicationConfig{}, nil, wrong.primary, wrong.cache, nil, nil, nil, wrong.certified, wrong.manager, wrong.search); err == nil {
+			if _, err := NewSearchCertifiedReplicationPump(PeerConfig{}, nil, ReplicationConfig{}, nil, wrong.primary, wrong.cache, nil, nil, wrong.installer, wrong.certified, wrong.manager, wrong.search); err == nil {
 				t.Fatal("foreign Search worker composition accepted")
 			}
 		})
