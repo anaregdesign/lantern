@@ -207,7 +207,11 @@ func TestAdvanceDiskBaseStreamsForwardDeletes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	source := diskTestSource()
 	analyzer := NewAnalyzer(nil, WhitespaceTokenizer{}, nil)
 	terms := make([]string, 56)
@@ -244,8 +248,12 @@ func TestAdvanceDiskBaseStreamsForwardDeletes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer snap.Close()
-	oldIDs, newIDs := 0, 0
+	t.Cleanup(func() {
+		if err := snap.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	oldRows, newRows := 0, 0
 	prefix := diskKey(idx.BaseID(), diskForwardRow)
 	for row, err := range diskRange(ctx, snap, prefix) {
 		if err != nil {
@@ -253,12 +261,12 @@ func TestAdvanceDiskBaseStreamsForwardDeletes(t *testing.T) {
 		}
 		id := binary.BigEndian.Uint64(row.Key[len(prefix):])
 		if id <= uint64(len(docs)) {
-			oldIDs++
+			oldRows++
 		} else {
-			newIDs++
+			newRows++
 		}
 	}
-	if oldIDs != 0 || newIDs != len(docs)*(len(terms)+1) {
-		t.Fatalf("forward rows on the published cut: %d old, %d new", oldIDs, newIDs)
+	if oldRows != 0 || newRows != len(docs)*(len(terms)+1) {
+		t.Fatalf("forward rows on the published cut: %d old, %d new", oldRows, newRows)
 	}
 }
