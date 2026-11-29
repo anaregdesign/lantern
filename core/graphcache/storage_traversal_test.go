@@ -118,9 +118,21 @@ func TestStoredTraversalPinnedCutAndAdmission(t *testing.T) {
 		t.Fatalf("one reset Edge at the row budget = %v, %v", g, err)
 	}
 
-	reader = NewStoredTraversal(rows, view, now, scope, PPRWorkBudget{MaxTouchedEdges: 3})
-	if g, _, err := reader.Neighbor(ctx, "anchor", "v:", 1, 1, false); !errors.Is(err, ErrStoredTraversalBudgetExceeded) || g != nil {
-		t.Fatalf("budget exhaustion = %v, %v", g, err)
+	for _, tc := range []struct {
+		budget   PPRWorkBudget
+		resource storedTraversalLimit
+		limit    int
+	}{
+		{PPRWorkBudget{MaxTouchedEdges: 5}, storedTraversalRows, 5},
+		{PPRWorkBudget{MaxTouchedEdges: 6, MaxPushes: 1}, storedTraversalVertices, 1},
+	} {
+		reader = NewStoredTraversal(rows, view, now, scope, tc.budget)
+		g, _, err := reader.Neighbor(ctx, "anchor", other, 1, 1, false)
+		var exhaustion *storedTraversalBudgetError
+		if g != nil || !errors.Is(err, ErrStoredTraversalBudgetExceeded) || !errors.As(err, &exhaustion) ||
+			exhaustion.resource != tc.resource || exhaustion.limit != tc.limit || reader.storageRows != 5 {
+			t.Fatalf("budget exhaustion = %v, %v, after %d rows", g, err, reader.storageRows)
+		}
 	}
 	fresh, err := db.Read()
 	if err != nil {
@@ -136,6 +148,22 @@ func TestStoredTraversalPinnedCutAndAdmission(t *testing.T) {
 	}
 	if g, _, err := reader.Neighbor(ctx, "anchor", "v:", 1, 1, false); err != nil || len(g.Vertices) != 0 {
 		t.Fatalf("new generation = %v, %v", g, err)
+	}
+}
+
+func TestStoredTraversalStorageBytesDoNotConsumeRemainingRows(t *testing.T) {
+	reader := NewStoredTraversal[struct{}](nil, nil, time.Time{}, nil, PPRWorkBudget{MaxTouchedEdges: 2})
+	if err := reader.chargeStorageRow(maxStoredTraversalReadBytes); err != nil {
+		t.Fatal(err)
+	}
+	err := reader.chargeStorageRow(1)
+	var exhaustion *storedTraversalBudgetError
+	if !errors.Is(err, ErrStoredTraversalBudgetExceeded) || !errors.As(err, &exhaustion) ||
+		exhaustion.resource != storedTraversalBytes || exhaustion.limit != maxStoredTraversalReadBytes {
+		t.Fatalf("expected byte budget error, got %v", err)
+	}
+	if reader.storageRows != 1 || reader.storageBytes != maxStoredTraversalReadBytes {
+		t.Fatalf("rejected row charged counters: rows=%d bytes=%d", reader.storageRows, reader.storageBytes)
 	}
 }
 
@@ -431,10 +459,11 @@ func TestStoredPageRankRowReuse(t *testing.T) {
 			if err != nil || row.degree != len(keys) || row.weight != float64(len(keys)) {
 				t.Fatalf("normalization: degree=%d weight=%v error=%v", row.degree, row.weight, err)
 			}
-			left := reader.readLeft
+			previousRows, previousBytes := reader.storageRows, reader.storageBytes
 			row, err = reader.readPageRankRow(ctx, tail, "", visit, &cache)
-			if err != nil || reader.readLeft != left || calls != 2 {
-				t.Fatalf("cached normalizer: reads=%d visits=%d error=%v", left-reader.readLeft, calls, err)
+			if err != nil || reader.storageRows != previousRows || reader.storageBytes != previousBytes || calls != 2 {
+				t.Fatalf("cached normalizer: rows=%d bytes=%d logical visits=%d error=%v",
+					reader.storageRows-previousRows, reader.storageBytes-previousBytes, calls, err)
 			}
 			index := 0
 			for edge, err := range row.edges {
@@ -443,8 +472,10 @@ func TestStoredPageRankRowReuse(t *testing.T) {
 				}
 				index++
 			}
-			if index != len(keys) || (reader.readLeft == left) != (tail == "small") {
-				t.Fatalf("propagation: got %d neighbors, %d physical reads", index, left-reader.readLeft)
+			if index != len(keys) || (reader.storageRows == previousRows) != (tail == "small") ||
+				(reader.storageBytes == previousBytes) != (tail == "small") {
+				t.Fatalf("propagation: got %d neighbors, %d rows, %d bytes",
+					index, reader.storageRows-previousRows, reader.storageBytes-previousBytes)
 			}
 			rejected := errors.New("logical budget exhausted")
 			if _, err := reader.readPageRankRow(ctx, tail, "", func(uint64) error { return rejected }, &cache); !errors.Is(err, rejected) {
