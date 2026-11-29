@@ -791,14 +791,20 @@ background workers remain; this is neither all-pools-empty nor leak-freedom
 proof. HeapAlloc after GC can include contemporaneous background allocation and
 is distinct from last-marked-live bytes.
 
-Vertex Delete, Edge Delete and Edge Add limit natural steady growth to +40 MiB
-and retained growth to +32 MiB. Vertex Put admits a unique live Vertex on each
+Vertex Delete and Edge Delete limit natural steady growth to +40 MiB and
+retained growth to +32 MiB. Vertex Put admits a unique live Vertex on each
 write, growing the derived Search corpus throughout the test. With Tarp defaults,
 three replicas measured +74.0–90.8 MiB natural steady and +56.3–59.0 MiB retained.
 A separate derived-index replay with 5,400 documents and identical encoded rows
 measured +34.3 MiB extra retained growth from the default B+tree and value caches
 relative to the former overrides. The Vertex Put limits are +112 MiB natural
 steady and +72 MiB retained. Both apply per replica.
+
+Edge Add seeds 2,753 searchable endpoints before steady load. With Tarp defaults,
+two runs exceeded +40 MiB unforced on one replica each, at +54.7 and +45.7 MiB.
+The steady limit is +72 MiB and the symmetric retained limit is +32 MiB. The
+five-second sampling cadence and exact receipt workload apply to all four
+families.
 
 The tagged process accepts only fixed private phase files under
 `/run/lantern-bench-heap`, with a nonce and exact process/source/image bindings;

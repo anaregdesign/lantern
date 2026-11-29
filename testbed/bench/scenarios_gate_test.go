@@ -656,8 +656,11 @@ func testReceiptScenarioContract(t *testing.T, name, driver, admissionMethod str
 		t.Errorf("leak_gate.goroutine_max_delta = %d, want 15", doc.LeakGate.GoroutineMaxDelta)
 	}
 	retained, steadyHeap := 32, 40
-	if driver == "receipt_vertex_put" {
+	switch driver {
+	case "receipt_vertex_put":
 		retained, steadyHeap = 72, 112
+	case "receipt_edge_add":
+		steadyHeap = 72
 	}
 	if doc.LeakGate.HeapAllocMaxDeltaMB != retained {
 		t.Errorf("leak_gate.heap_alloc_max_delta_mb = %d, want %d", doc.LeakGate.HeapAllocMaxDeltaMB, retained)

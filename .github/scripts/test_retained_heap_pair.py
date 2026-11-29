@@ -99,6 +99,7 @@ def policy_scenario(name="receipt_admission_lookup"):
         "receipt_vertex_delete_admission_lookup": ("receipt_vertex_delete", "DeleteVertex"),
         "receipt_edge_add_admission_lookup": ("receipt_edge_add", "AddEdge"),
     }[name]
+    steady_limit = {"PutVertex": 112, "AddEdge": 72}.get(method, 40)
     return {"name": name, "description": "Synthetic independent reader fixture; not runtime evidence",
             "target": {"driver": family, "endpoints": ["localhost:6380", "localhost:6381", "localhost:6382"],
                        "calls": [{"name": "receipt_admission", "call": "graph.v1.LanternService/" + method, "rps": 100},
@@ -110,7 +111,7 @@ def policy_scenario(name="receipt_admission_lookup"):
                           "producers": {"receipt_admission": {"min_steady_rps": 75, "max_p99_ms": 500, "max_non_ok_ratio": 0},
                                         "receipt_lookup": {"min_steady_rps": 75, "max_p99_ms": 200, "max_non_ok_ratio": 0}}},
             "leak_gate": {"goroutine_max_delta": 15, "heap_alloc_max_delta_mb": 72 if method == "PutVertex" else 32,
-                          "steady_heap_alloc_max_delta_mb": 112 if method == "PutVertex" else 40, "steady_sample_interval": "5s"},
+                          "steady_heap_alloc_max_delta_mb": steady_limit, "steady_sample_interval": "5s"},
             "goroutine_policy": {"protocol": "receipt_goroutine_operational_v1", "sampled_absolute_max": 128,
                                  "post_max_delta": 15, "post_offsets_seconds": [5, 10], "capture_window_seconds": 3}}
 
@@ -389,30 +390,37 @@ class PairTest(unittest.TestCase):
         with self.assertRaisesRegex(pair.Incomplete, "32 MiB"):
             self.validate()
 
-    def test_vertex_put_binds_both_heap_limits_to_measured_samples_and_reports(self):
-        self.prepare_pair("receipt_vertex_put_admission_lookup")
+    def test_family_heap_limits_bind_measured_samples_and_reports(self):
         def steady_peak(delta):
             self.change_policy_file("runtime_steady.json", lambda value: value["samples"][2]["replicas"][0].update(
                 heap_alloc_bytes=1000 + delta))
 
-        steady_peak(112 * pair.MIB)
-        self.assertEqual([r["heap_alloc_delta_bytes"] for r in self.validate()["replicas"]], [72 * pair.MIB] * 3)
-        steady_peak(112 * pair.MIB + 1)
-        with self.assertRaisesRegex(pair.Incomplete, "112 MiB"):
-            self.validate()
-        steady_peak(112 * pair.MIB)
-        self.cuts["post"]["replicas"][0]["completion"]["memory"]["heap_alloc"] += 1
-        self.save()
-        with self.assertRaisesRegex(pair.Incomplete, "72 MiB"):
-            self.validate()
+        for name, retained, steady in (("receipt_vertex_put_admission_lookup", 72, 112),
+                                       ("receipt_edge_add_admission_lookup", 32, 72),
+                                       ("receipt_admission_lookup", 32, 40),
+                                       ("receipt_vertex_delete_admission_lookup", 32, 40)):
+            with self.subTest(name=name):
+                self.prepare_pair(name)
+                steady_peak(steady * pair.MIB)
+                self.assertEqual([r["heap_alloc_delta_bytes"] for r in self.validate()["replicas"]], [retained * pair.MIB] * 3)
+                steady_peak(steady * pair.MIB + 1)
+                with self.assertRaisesRegex(pair.Incomplete, f"{steady} MiB"):
+                    self.validate()
+                steady_peak(steady * pair.MIB)
+                self.cuts["post"]["replicas"][0]["completion"]["memory"]["heap_alloc"] += 1
+                self.save()
+                with self.assertRaisesRegex(pair.Incomplete, f"{retained} MiB"):
+                    self.validate()
 
-        for root in (self.tagged, self.normal):
-            path = root / "leak_gate.json"
-            report = json.loads(path.read_bytes())
-            report["thresholds"] = reported_thresholds(policy_scenario())
-            write(path, report)
-            with self.assertRaisesRegex(pair.Incomplete, "report thresholds differ"):
-                self.validate()
+                for lane, root in (("normal", self.normal), ("retained", self.tagged)):
+                    path = root / "leak_gate.json"
+                    original = path.read_bytes()
+                    report = json.loads(original)
+                    report["thresholds"]["steady_heap_alloc_max_delta_mb"] += 1
+                    write(path, report)
+                    with self.assertRaisesRegex(pair.Incomplete, f"{lane} report thresholds differ"):
+                        self.validate()
+                    path.write_bytes(original)
 
     def test_incomplete_asymmetric_active_and_cycle_drift_refuse(self):
         cases = (

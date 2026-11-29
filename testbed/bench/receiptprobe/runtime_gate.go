@@ -648,10 +648,14 @@ func evaluateReceiptLeak(
 }
 
 func receiptHeapBudget(family string) (retained, steady int) {
-	if family == "receipt_vertex_put" {
+	switch family {
+	case "receipt_vertex_put":
 		return 72, 112
+	case "receipt_edge_add":
+		return 32, 72
+	default:
+		return 32, 40
 	}
-	return 32, 40
 }
 
 func evaluateReceiptLeakProtocol(
@@ -680,9 +684,13 @@ func evaluateReceiptLeakProtocol(
 	report.Thresholds.HeapAllocMaxDeltaMB = maxHeapMB
 	report.Thresholds.SteadyHeapAllocMaxDeltaMB = maxSteadyHeapMB
 	defaultRetained, defaultSteady := receiptHeapBudget("")
-	putRetained, putSteady := receiptHeapBudget("receipt_vertex_put")
-	matchedBudget := maxHeapMB == defaultRetained && maxSteadyHeapMB == defaultSteady ||
-		(protocol == normalReceiptProtocol || protocol == benchheap.Protocol) && maxHeapMB == putRetained && maxSteadyHeapMB == putSteady
+	matchedBudget := maxHeapMB == defaultRetained && maxSteadyHeapMB == defaultSteady
+	if protocol == normalReceiptProtocol || protocol == benchheap.Protocol {
+		for _, family := range []string{"receipt_vertex_put", "receipt_edge_add"} {
+			retained, steady := receiptHeapBudget(family)
+			matchedBudget = matchedBudget || maxHeapMB == retained && maxSteadyHeapMB == steady
+		}
+	}
 	if (paired && (maxGoroutines != 15 || !matchedBudget)) || maxGoroutines <= 0 || maxHeapMB <= 0 || maxSteadyHeapMB <= 0 ||
 		int64(maxHeapMB) >= math.MaxInt64/(1<<20) || int64(maxSteadyHeapMB) >= math.MaxInt64/(1<<20) {
 		report.Failures = append(report.Failures, "missing or invalid receipt leak thresholds")

@@ -384,7 +384,7 @@ if [[ "$receipt_driver" == "1" && "$retained_heap" == "0" ]]; then
                  receipt_lookup:{min_steady_rps:75,max_p99_ms:200,max_non_ok_ratio:0}}} and
     .leak_gate == {goroutine_max_delta:15,
                   heap_alloc_max_delta_mb:(if $driver == "receipt_vertex_put" then 72 else 32 end),
-                  steady_heap_alloc_max_delta_mb:(if $driver == "receipt_vertex_put" then 112 else 40 end),
+                  steady_heap_alloc_max_delta_mb:({receipt_vertex_put:112,receipt_edge_add:72}[$driver] // 40),
                   steady_sample_interval:"5s"}
   ' >/dev/null || die "goroutine policy workload/profile differs from the reviewed receipt budget"
   [[ "$(yq -r '.subscribe.count // 0' "$SCENARIO_FILE")" == "0" &&

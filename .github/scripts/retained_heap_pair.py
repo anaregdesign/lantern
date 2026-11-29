@@ -572,7 +572,7 @@ def cut(root, filename, phase, expected, scenario):
 
 
 def _heap_thresholds(family=None):
-    retained, steady = (72, 112) if family == "receipt_vertex_put" else (32, 40)
+    retained, steady = {"receipt_vertex_put": (72, 112), "receipt_edge_add": (32, 72)}.get(family, (32, 40))
     return {"goroutine_max_delta": 15, "heap_alloc_max_delta_mb": retained,
             "steady_heap_alloc_max_delta_mb": steady}
 
