@@ -129,6 +129,13 @@ func (c *Cache[S, T]) Get(key S) (T, bool) {
 // the value-returning sibling of HasAt for compound reads that must apply one
 // liveness boundary across selection and hydration.
 func (c *Cache[S, T]) GetAt(key S, now time.Time) (T, bool) {
+	value, found, _ := c.GetAtChecked(key, now)
+	return value, found
+}
+
+// GetAtChecked returns a live value at now. Missing and expired entries return
+// found=false without loading a payload. An unreadable live payload returns an error.
+func (c *Cache[S, T]) GetAtChecked(key S, now time.Time) (T, bool, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
@@ -137,10 +144,10 @@ func (c *Cache[S, T]) GetAt(key S, now time.Time) (T, bool) {
 	if !ok || !IsLiveAt(v.expiration, now) {
 		// Expired entries are cleaned up by the periodic Flush in Watch;
 		// avoid spawning a goroutine per lookup.
-		return noop, false
+		return noop, false, nil
 	}
 	value, err := c.valueLocked(key, v)
-	return value, err == nil
+	return value, err == nil, err
 }
 
 // PeekWithExpiration returns the physically stored value and absolute

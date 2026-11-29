@@ -115,7 +115,10 @@ func (c *GraphCache[S, T]) StorageGenerationPublished() {
 // ReadVertex preserves the distinction between a missing vertex and an
 // unreadable payload for clients of a disk-backed GraphCache.
 func (c *GraphCache[S, T]) ReadVertex(key S) (T, bool, error) {
-	v, ok := c.GetVertex(key)
+	v, ok, err := c.getVertex(key)
+	if err != nil {
+		return v, ok, err
+	}
 	return v, ok, c.StorageError()
 }
 
