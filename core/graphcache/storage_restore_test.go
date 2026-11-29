@@ -155,3 +155,99 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 		t.Fatalf("cold loader TTL transition = %v, %v", sum, found)
 	}
 }
+
+func TestRestoreStorageProjectionFromHiddenCut(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := graphstore.EdgeKey[string]{Tail: "same", Head: "absent"}
+	expired := time.Unix(1, 0).UTC()
+	floor := hlc.Timestamp{WallNs: 1, NodeID: hlc.NodeID{1}}
+	write := func(gen uint64, w graphstore.Writer, text string, weight float32) error {
+		if err := rows.PutVertex(w, gen, "same", graphstore.Vertex[string]{Value: text}); err != nil {
+			return err
+		}
+		if err := rows.PutVertex(w, gen, "expired", graphstore.Vertex[string]{Value: "elapsed", Expiration: expired, HLC: floor}); err != nil {
+			return err
+		}
+		if err := rows.PutEdge(w, gen, edge, graphstore.Edge{LastOrdinal: 1}); err != nil {
+			return err
+		}
+		if err := rows.ReplaceSource(w, gen, edge, graphstore.SourceID{Ordinal: 1}, nil, &graphstore.Source{Weight: weight}); err != nil {
+			return err
+		}
+		if err := rows.MarkIncomingEdgeIndex(w, gen); err != nil {
+			return err
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}
+	if err := db.UpdateRows(ctx, func(id uint64, _ *tarp.Snapshot, w graphstore.Writer) error { return write(id, w, "active", 2) }); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(id uint64, w graphstore.Writer) error { return write(id, w, "hidden", 7) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	err = target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+		if err := staged.VerifyGraphMetadata(ctx); err != nil {
+			return err
+		}
+		candidate := NewGraphCacheWithStaging[string, string](time.Hour)
+		candidate.EnableSearchIndex(textExtract, compareStringID)
+		candidate.BeginSearchIndexRecovery()
+		// The projection builder has no live database, and hydrating a cold
+		// value during this walk would bypass its selected generation.
+		candidate.storage = &storageResidency[string, string]{rows: rows}
+		candidate.vertices.SetValueLoader(func(string, time.Time) (string, error) {
+			t.Fatal("hidden projection attempted to hydrate a Vertex")
+			return "", nil
+		})
+		if err := candidate.restoreStorage(ctx, rows.Recovery(staged)); err != nil {
+			return err
+		}
+		if results := candidate.SearchVertices("hidden", 3, ""); len(results) != 1 || results[0].ID != "same" {
+			t.Fatalf("hidden Search results = %+v", results)
+		}
+		if results := candidate.SearchVertices("active", 3, ""); len(results) != 0 {
+			t.Fatalf("active text entered hidden Search: %+v", results)
+		}
+		if _, _, present, cold := candidate.vertices.PeekResident("same"); !present || !cold {
+			t.Fatalf("hidden Vertex descriptor present=%t cold=%t", present, cold)
+		}
+		if _, _, present, _ := candidate.vertices.PeekResident("expired"); present || candidate.vertexCausalBarriers["expired"] != floor || !candidate.storage.recoveryExpired {
+			t.Fatal("hidden expiry floor was lost")
+		}
+		bucket := candidate.edges.bucket(edge.Tail, edge.Head)
+		if bucket == nil || !bucket.cold || len(bucket.values) != 0 || bucket.stored.Weight != 7 || bucket.stored.Count != 1 {
+			t.Fatalf("hidden Edge descriptor = %+v", bucket)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = view.Close() }()
+	// Reading the staged expiry floor must not reclaim the active payload.
+	v, found, err := rows.GetVertex(view.Snapshot, view.Generation, "expired")
+	if err != nil || !found || v.HLC != floor {
+		t.Fatalf("active expired row changed: %+v, %t, %v", v, found, err)
+	}
+}

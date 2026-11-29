@@ -14,6 +14,7 @@ import (
 type GenerationRows struct {
 	snapshot   *tarp.Snapshot
 	generation uint64
+	hidden     bool
 }
 
 // Rows binds row reads to this view's selected generation without another pin.
@@ -41,7 +42,7 @@ func (g *Generation) Inspect(ctx context.Context, inspect func(active, staged Ge
 		return err
 	}
 	defer func() { _ = active.Close() }()
-	if err := inspect(active.Rows(), GenerationRows{snapshot: active.rows.snapshot, generation: g.id}); err != nil {
+	if err := inspect(active.Rows(), GenerationRows{snapshot: active.rows.snapshot, generation: g.id, hidden: true}); err != nil {
 		return err
 	}
 	return ctx.Err()
