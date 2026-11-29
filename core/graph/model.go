@@ -149,31 +149,29 @@ func (g *Graph[S, T]) MaximumSpanningTreeContext(ctx context.Context, seed S) (*
 // is O(VE); traversal work limits bound this post-processing at the service
 // boundary.
 func (g *Graph[S, T]) spanningTreeContext(ctx context.Context, seed S, maximize bool) (*Graph[S, T], error) {
-	connected, err := g.ConnectedGraphContext(ctx, seed)
-	if err != nil {
-		return nil, err
-	}
-
 	mst := NewGraph[S, T]()
-	if len(connected.Vertices) == 0 {
-		return mst, nil
-	}
-
-	vertices := make([]S, 0, len(connected.Vertices))
-	index := make(map[S]int, len(connected.Vertices))
-	for vertex := range connected.Vertices {
-		index[vertex] = len(vertices)
-		vertices = append(vertices, vertex)
-	}
-	root := index[seed]
-	edges := make([]*directedArborescenceEdge, 0)
-	for tail, heads := range connected.Edges {
-		from := index[tail]
-		for head, weight := range heads {
-			to := index[head]
-			if from == to {
-				// A self-loop cannot belong to a rooted arborescence.
+	mst.PutVertex(seed, g.Vertices[seed])
+	const root = 0
+	vertices := []S{seed}
+	index := map[S]int{seed: root}
+	var edges []*directedArborescenceEdge
+	// vertices doubles as the reachability queue and maps solver IDs back to
+	// original keys. Keep only solver edges and the result's Vertex values.
+	for from := 0; from < len(vertices); from++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		tail := vertices[from]
+		for head, weight := range g.Edges[tail] {
+			if head == seed || head == tail {
 				continue
+			}
+			to, seen := index[head]
+			if !seen {
+				to = len(vertices)
+				index[head] = to
+				vertices = append(vertices, head)
+				mst.PutVertex(head, g.Vertices[head])
 			}
 			cost := weight
 			if maximize {
@@ -194,9 +192,6 @@ func (g *Graph[S, T]) spanningTreeContext(ctx context.Context, seed S, maximize 
 	selected, err := minimumDirectedArborescence(ctx, len(vertices), root, edges)
 	if err != nil {
 		return nil, err
-	}
-	for _, vertex := range vertices {
-		mst.PutVertex(vertex, connected.Vertices[vertex])
 	}
 	for _, edge := range selected {
 		mst.PutEdge(vertices[edge.from], vertices[edge.to], edge.originalWeight)

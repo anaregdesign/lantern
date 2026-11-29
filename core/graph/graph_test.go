@@ -261,6 +261,24 @@ func TestGraph_SpanningTree_DirectedArborescence(t *testing.T) {
 			"b": {"c": 2},
 		})
 	})
+
+	t.Run("keeps the seed and follows directly supplied reachable edges", func(t *testing.T) {
+		g := NewGraph[string, int]()
+		g.PutVertex("isolated", 5)
+		empty := g.MinimumSpanningTree("missing")
+		if value, ok := empty.Vertices["missing"]; !ok || value != 0 || len(empty.Vertices) != 1 || len(empty.Edges) != 0 {
+			t.Fatalf("absent seed changed the one-Vertex tree: %v", empty)
+		}
+		g.Edges["root"] = map[string]float32{"root": -100, "head": 3}
+		g.Edges["head"] = map[string]float32{"root": -100}
+		for _, build := range []func(string) *Graph[string, int]{g.MinimumSpanningTree, g.MaximumSpanningTree} {
+			got := build("root")
+			if value, ok := got.Vertices["head"]; !ok || value != 0 || len(got.Vertices) != 2 {
+				t.Fatalf("tree did not preserve reachable endpoints: %v", got)
+			}
+			assertDirectedTree(t, got, map[string]map[string]float32{"root": {"head": 3}})
+		}
+	})
 }
 
 func assertDirectedTree(t *testing.T, got *Graph[string, int], want map[string]map[string]float32) {
@@ -312,7 +330,7 @@ func BenchmarkGraph_MinimumSpanningTree_Directed(b *testing.B) {
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if got := g.MinimumSpanningTree(key(0)); len(g.Vertices) != vertices {
+		if got := g.MinimumSpanningTree(key(0)); len(got.Vertices) != vertices {
 			b.Fatalf("vertices = %d, want %d", len(got.Vertices), vertices)
 		}
 	}
