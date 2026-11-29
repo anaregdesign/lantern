@@ -5212,8 +5212,11 @@ func TestPublicVertexReceiptFrameAdmission_RealConnectWire(t *testing.T) {
 		prepare := func(sendLimit int, seed byte) (receiptProtocolWireServer, *pb.PutVerticesRequest) {
 			wire := newReceiptProtocolWireServerWithNet(t, node, 8, provider.NetConfig{MaxRecvMsgBytes: recvLimit, MaxSendMsgBytes: sendLimit})
 			capability := receiptProtocolCapability(t, wire)
-			existing := &pb.Vertex{Key: "frame/conditional", Value: &pb.Vertex_String_{String_: "old"}}
 			expiration := time.Now().Add(time.Hour)
+			existing := &pb.Vertex{
+				Key: "frame/conditional", Value: &pb.Vertex_String_{String_: "old"},
+				Expiration: timestamppb.New(expiration),
+			}
 			// The server's stored Vertex codec prefixes a present protobuf
 			// message with 1 to distinguish it from an implicit nil Vertex.
 			data, err := proto.MarshalOptions{Deterministic: true}.MarshalAppend([]byte{1}, existing)
@@ -5893,11 +5896,11 @@ func TestStagedPublicationWALSentinels_RealConnectWire(t *testing.T) {
 				request := &pb.CreateEdgesRequest{Edges: []*pb.Edge{{Tail: "tail", Head: "head", Weight: 7}}}
 				_, err := raw.CreateEdges(ctx, connect.NewRequest(request))
 				wantCode := connect.CodeUnavailable
-				if errors.Is(sentinel, mutationlog.ErrSeqExhausted) {
+				if definite && errors.Is(sentinel, mutationlog.ErrSeqExhausted) {
 					wantCode = connect.CodeResourceExhausted
 				}
 				if connect.CodeOf(err) != wantCode || wal.writes.Load() != 1 {
-					t.Fatalf("first Create = %v, writes=%d", err, wal.writes.Load())
+					t.Fatalf("first Create = %v, writes=%d, want code %v and one write", err, wal.writes.Load(), wantCode)
 				}
 				if _, live := cache.GetWeight("tail", "head"); live || log.Len() != 0 || svc.LocalSeq(node) != 0 {
 					t.Fatal("failed WAL published graph/log/origin state")
