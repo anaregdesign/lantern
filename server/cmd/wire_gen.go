@@ -220,7 +220,7 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 		cleanup()
 		return nil, nil, err
 	}
-	lifecycleConfig, err := provider.NewManagedLifecycleConfig(cacheConfig, managedLifecycleCertified)
+	lifecycleConfig, err := provider.NewManagedLifecycleConfig(managedLifecycleCertified)
 	if err != nil {
 		cleanup4()
 		cleanup3()

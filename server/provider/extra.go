@@ -19,17 +19,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/config"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/edgeweight"
-	"github.com/anaregdesign/lantern/server/service"
 )
-
-// NewLifecycleConfig forwards Config knobs into the service-layer lifecycle
-// struct. Kept narrow so server.go does not need to import provider.
-func NewLifecycleConfig(cache CacheConfig, shutdown ShutdownConfig) service.LifecycleConfig {
-	return service.LifecycleConfig{
-		GCInterval:      cache.GCInterval,
-		ShutdownTimeout: shutdown.Timeout,
-	}
-}
 
 // ---------------------------------------------------------------------------
 // Request validation

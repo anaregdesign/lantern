@@ -196,7 +196,7 @@ func TestWireRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
 		t.Fatal("generated injector does not share the certified Backup producer with App")
 	}
 	if strings.Contains(text, "provider.NewLifecycleConfig(") ||
-		!strings.Contains(text, "provider.NewManagedLifecycleConfig(cacheConfig, managedLifecycleCertified)") ||
+		!strings.Contains(text, "provider.NewManagedLifecycleConfig(managedLifecycleCertified)") ||
 		!strings.Contains(text, "provider.NewManagedShutdownPlan(managedLifecycleCertified)") ||
 		!strings.Contains(text, "readinessConfig, gate)") {
 		t.Fatal("generated injector does not share the actual readiness gate and shutdown plan")

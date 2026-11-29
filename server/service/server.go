@@ -28,7 +28,6 @@ type LanternServer struct {
 	listener        net.Listener
 	useTLS          bool
 	logger          *slog.Logger
-	gcInterval      time.Duration
 	shutdownTimeout time.Duration
 	shutdownPlan    *ShutdownPlan
 	health          HealthSetter
@@ -58,10 +57,9 @@ func (s *LanternServer) UsesShutdownPlan(plan *ShutdownPlan) bool {
 	return s != nil && plan != nil && s.shutdownPlan == plan
 }
 
-// Watcher is the lifecycle hook LanternServer uses to drive the cache GC
-// loop. *graphcache.GraphCache satisfies it; tests can stub it.
+// Watcher owns cache GC and its effective policy until the context stops.
 type Watcher interface {
-	Watch(ctx context.Context, interval time.Duration)
+	RunGC(ctx context.Context) error
 }
 
 // HealthSetter is the narrow surface of the health checker LanternServer
@@ -86,7 +84,6 @@ type Listener interface {
 // LifecycleConfig groups the tunables wire injects into LanternServer so the
 // constructor signature stays stable as new options are added.
 type LifecycleConfig struct {
-	GCInterval      time.Duration
 	ShutdownTimeout time.Duration
 	ShutdownPlan    *ShutdownPlan
 }
@@ -114,7 +111,6 @@ func NewLanternServer(
 		listener:        listener.Listener(),
 		useTLS:          listener.TLSEnabled(),
 		logger:          logger,
-		gcInterval:      cfg.GCInterval,
 		shutdownTimeout: cfg.ShutdownTimeout,
 		shutdownPlan:    cfg.ShutdownPlan,
 		health:          hs,
@@ -136,18 +132,12 @@ func (s *LanternServer) Run(ctx context.Context) error {
 	defer cancelOwned()
 	stopped := make(chan error, 1)
 	go func() { stopped <- s.gracefulShutdown(owned) }()
-	watched := make(chan struct{})
-	go func() {
-		defer close(watched)
-		if s.watcher != nil {
-			s.watcher.Watch(owned, s.gcInterval)
-		}
-	}()
+	watched := make(chan error, 1)
+	go s.runGC(owned, cancelOwned, watched)
 
 	s.logger.Info("lantern server starting",
 		slog.String("addr", s.listener.Addr().String()),
 		slog.Bool("tls", s.useTLS),
-		slog.Duration("gc_interval", s.gcInterval),
 		slog.Duration("shutdown_timeout", s.currentShutdownTimeout()),
 	)
 
@@ -163,21 +153,34 @@ func (s *LanternServer) Run(ctx context.Context) error {
 	// Serve returns when listeners close, before Shutdown has joined handlers.
 	// Keep ownership through that join and propagate timeout/forced-close errors.
 	if errors.Is(err, http.ErrServerClosed) {
-		if ctx.Err() == nil {
+		if owned.Err() == nil {
 			err = errors.New("public listener stopped without shutdown request")
 		} else {
 			err = nil
 		}
 	}
 	cancelOwned()
-	err = errors.Join(err, <-stopped)
-	<-watched
+	err = errors.Join(err, <-stopped, <-watched)
 
 	if s.health != nil {
 		s.health.SetServingStatus(ServiceName, grpchealth.StatusNotServing)
 		s.health.SetServingStatus(ReplicationServiceName, grpchealth.StatusNotServing)
 	}
 	return err
+}
+
+func (s *LanternServer) runGC(ctx context.Context, cancel context.CancelFunc, result chan<- error) {
+	var err error
+	if s.watcher != nil {
+		err = s.watcher.RunGC(ctx)
+		if err == nil && ctx.Err() == nil {
+			err = errors.New("cache GC stopped without a shutdown request")
+		}
+		if err != nil {
+			cancel()
+		}
+	}
+	result <- err
 }
 
 // gracefulShutdown waits for ctx to be cancelled, then drains in-flight
