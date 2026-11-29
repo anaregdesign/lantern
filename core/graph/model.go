@@ -319,19 +319,10 @@ func minimumDirectedArborescence(ctx context.Context, nodeCount, root int, edges
 	return selected, nil
 }
 
-// ShortestPathTree
-/*
- * ShortestPathTree returns a shortest path tree of the graph from the seed.
- * The costFunc is a function that returns the cost of the edge.
- * Typically, if the weight means like `importance`, the costFunc is a function that returns the 1 / weight.
- * It is calculated by Dijkstra's algorithm, so the costFunc must return a
- * finite, non-negative value. This convenience variant returns nil when that
- * precondition is violated; callers that need the typed error should use
- * ShortestPathTreeContext.
- */
-func (g *Graph[S, T]) ShortestPathTree(seed S, costFunc func(x float32) float32) *Graph[S, T] {
-	spt, _ := g.ShortestPathTreeContext(context.Background(), seed, costFunc)
-	return spt
+// ShortestPathTree returns the shortest path tree from seed. The cost function
+// maps each reachable Edge weight to a finite, non-negative cost.
+func (g *Graph[S, T]) ShortestPathTree(seed S, costFunc func(x float32) float32) (*Graph[S, T], error) {
+	return g.ShortestPathTreeContext(context.Background(), seed, costFunc)
 }
 
 // ShortestPathTreeContext is the context-aware variant of ShortestPathTree.
