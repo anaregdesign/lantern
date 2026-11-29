@@ -1426,7 +1426,7 @@ func TestOwnedComposeBindIdentityProof(t *testing.T) {
 		"exact", "file-pair", "directory-pair", "two-pairs", "collapse-original", "collapse-clone", "reverse-declared", "native-service-shadow",
 		"source-comma", "source-control", "source-quote", "probe-missing-source", "proof-marker-failure",
 		"undeclared-pair", "named-volume", "writable-bind", "changed-mode", "changed-propagation", "changed-extra-field", "missing-mount", "extra-mount", "duplicate-target",
-		"wrong-image-environment", "wrong-probe-image", "wrong-probe-command", "wrong-probe-entrypoint", "wrong-probe-environment",
+		"wrong-image-environment", "wrong-image-data-dir", "wrong-probe-image", "wrong-probe-command", "wrong-probe-entrypoint", "wrong-probe-environment",
 		"wrong-probe-network", "wrong-probe-readonly", "wrong-probe-capabilities", "wrong-probe-privileged", "wrong-probe-security-option", "wrong-probe-limit",
 		"wrong-probe-third-source", "wrong-probe-extra-field", "wrong-probe-extra-mount", "wrong-probe-writable-mount",
 		"wrong-probe-auto-create", "wrong-probe-request-flags", "wrong-probe-request-extra-field", "wrong-probe-request-writable", "wrong-probe-binds",
@@ -1499,7 +1499,11 @@ docker() {
   return
  fi
  if [[ "$1" == image ]]; then
-  if [[ "$CASE" == wrong-image-environment ]]; then printf '["LANTERN_SECURITY_CONFIG_JSON=secret-value"]\n'; else printf '["PATH=/usr/bin:/bin"]\n'; fi
+  case "$CASE" in
+    wrong-image-environment) printf '["LANTERN_SECURITY_CONFIG_JSON=secret-value"]\n' ;;
+    wrong-image-data-dir) printf '["LANTERN_DATA_DIR=/elsewhere"]\n' ;;
+    *) printf '["PATH=/usr/bin:/bin","LANTERN_DATA_DIR=/var/lib/lantern/runtime/graph"]\n' ;;
+  esac
   return
  fi
  if [[ "$1" == create ]]; then
@@ -1529,7 +1533,7 @@ docker() {
   jq -nc --arg project "$project" --arg image "$image" --arg id "$probe_id" --arg nonce "$nonce" --argjson targets "$bind_probe_targets" --argjson bindings "$(jq -nc --args '$ARGS.positional' -- "${bindings[@]}")" '
    ($bindings|map(split(",")|{Type:"bind",Source:.[1][7:],Target:.[2][7:],ReadOnly:true,BindOptions:{Propagation:"rprivate"}})) as $requests |
    {Id:$id,Name:("/"+$project+"-lantern-0-bind-proof"),Image:$image,
-    Config:{Image:$image,User:"501:20",Entrypoint:["/bin/busybox"],Cmd:(["stat","-c","%d:%i:%F"]+$targets),Env:["PATH=/usr/bin:/bin"],Volumes:null,
+    Config:{Image:$image,User:"501:20",Entrypoint:["/bin/busybox"],Cmd:(["stat","-c","%d:%i:%F"]+$targets),Env:["PATH=/usr/bin:/bin","LANTERN_DATA_DIR=/var/lib/lantern/runtime/graph"],Volumes:null,
      Labels:{"com.docker.compose.project":$project,"com.docker.compose.service":"lantern-0-bind-proof","com.docker.compose.oneoff":"True","lantern.owner":"compose-bind-identity-probe","lantern.initializer":$nonce}},
     HostConfig:{NetworkMode:"none",ReadonlyRootfs:true,Privileged:false,AutoRemove:false,CapDrop:["ALL"],CapAdd:null,SecurityOpt:["no-new-privileges:true"],Memory:33554432,NanoCpus:250000000,PidsLimit:16,
      Binds:null,Mounts:$requests,VolumesFrom:null,Tmpfs:null,Devices:null,DeviceRequests:null,DeviceCgroupRules:null,PidMode:"",UTSMode:"",UsernsMode:"",PublishAllPorts:false,PortBindings:{},RestartPolicy:{Name:"no",MaximumRetryCount:0}},
@@ -1637,7 +1641,7 @@ exit "$result"
 			beforeProbe := name == "undeclared-pair" || name == "named-volume" || name == "writable-bind" ||
 				strings.HasPrefix(name, "changed-") || name == "missing-mount" || name == "extra-mount" || name == "duplicate-target" ||
 				strings.HasPrefix(name, "source-") || name == "proof-marker-failure" ||
-				name == "wrong-image-environment" || name == "original-before-drift" || name == "clone-before-drift"
+				strings.HasPrefix(name, "wrong-image-") || name == "original-before-drift" || name == "clone-before-drift"
 			if beforeProbe && strings.Contains(string(actions), "create\n") {
 				t.Fatalf("unrelated owner/mount difference reached a probe: %s", actions)
 			}

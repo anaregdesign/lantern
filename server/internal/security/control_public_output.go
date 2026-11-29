@@ -36,6 +36,7 @@ type CurrentOutput struct {
 	mu                              sync.Mutex
 	connections                     map[net.Conn]*currentOutputConnection
 	bytes                           uint64
+	requestCapacityRefusals         uint64
 	active                          int
 	closed                          bool
 }
@@ -121,7 +122,11 @@ func (p *CurrentOutput) connState(c net.Conn, state http.ConnState) {
 func (p *CurrentOutput) reserve(c *currentOutputConnection, r *http.Request) (*currentOutputRequest, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if c == nil || c.owner != p || p.connections[c.conn] != c || p.closed || c.closed || c.sequence == ^uint64(0) || p.active >= currentOutputRequests || uint32(c.active) >= p.limits.ConcurrentStreams || p.bytes+p.requestCharge > currentOutputPoolBytes {
+	if c == nil || c.owner != p || p.connections[c.conn] != c || p.closed || c.closed || c.sequence == ^uint64(0) {
+		return nil, ErrControlReserve
+	}
+	if p.active >= currentOutputRequests || uint32(c.active) >= p.limits.ConcurrentStreams || p.bytes+p.requestCharge > currentOutputPoolBytes {
+		p.requestCapacityRefusals++
 		return nil, ErrControlReserve
 	}
 	c.sequence++
@@ -129,6 +134,14 @@ func (p *CurrentOutput) reserve(c *currentOutputConnection, r *http.Request) (*c
 	p.active++
 	p.bytes += p.requestCharge
 	return &currentOutputRequest{owner: p, connection: c, sequence: c.sequence, method: r.Method, path: r.URL.Path}, nil
+}
+
+// RequestCapacityRefusals counts requests rejected before their RPC handler
+// because the protected output owner's request, stream or byte budget was full.
+func (p *CurrentOutput) RequestCapacityRefusals() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.requestCapacityRefusals
 }
 
 func (p *CurrentOutput) release(r *currentOutputRequest) {

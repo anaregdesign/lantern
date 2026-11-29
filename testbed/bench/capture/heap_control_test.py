@@ -64,7 +64,7 @@ def write_probe(root,index,pairs):
             target=f'/proof/{side}-{i}'; source=pair[side+'_source']
             requests.append({'Type':'bind','Source':source,'Target':target,'ReadOnly':True,'BindOptions':{'Propagation':'rprivate'}})
             mounts.append({'Type':'bind','Source':source,'Destination':target,'Mode':'ro','RW':False,'Propagation':'rprivate'})
-    env=['PATH=/usr/local/bin:/usr/bin:/bin']
+    env=['PATH=/usr/local/bin:/usr/bin:/bin', 'LANTERN_DATA_DIR=/var/lib/lantern/runtime/graph']
     row.update(Id=cid,Name='/'+project+'-'+service)
     row['Config'].update(Env=env,Entrypoint=['/bin/busybox'],Cmd=['stat','-c','%d:%i:%F',*targets],Labels={'com.docker.compose.project':project,'com.docker.compose.service':service,'com.docker.compose.oneoff':'True','lantern.owner':'compose-bind-identity-probe','lantern.initializer':'lantern-owned-init.probe'+str(index)})
     row['HostConfig']={'NetworkMode':'none','ReadonlyRootfs':True,'Privileged':False,'AutoRemove':False,'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges:true'],'Memory':33554432,'NanoCpus':250000000,'PidsLimit':16,'PidMode':'','UTSMode':'','UsernsMode':'','PublishAllPorts':False,'CapAdd':None,'RestartPolicy':{'Name':'no','MaximumRetryCount':0},'Mounts':requests}

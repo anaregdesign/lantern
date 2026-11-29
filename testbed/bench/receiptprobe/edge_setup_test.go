@@ -196,6 +196,63 @@ func TestPrepareEdgeAddSeedsBoundedOrdinaryVerticesAndLoadsBothPhases(t *testing
 	}
 }
 
+func TestEdgeSetupSeedWaitsOnlyForDefiniteDiskSearchBackpressure(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		wire        bool
+		workKind    string
+		deadline    time.Duration
+		wantSuccess bool
+		wantRejects int
+	}{
+		{"same batch after refresh", true, "disk_read_bytes", time.Second, true, 1},
+		{"setup deadline", true, "disk_read_bytes", time.Millisecond, false, 1},
+		{"client-side error", false, "disk_read_bytes", time.Second, false, 0},
+		{"other server budget", true, "posting_visits", time.Second, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rejected := connect.NewError(connect.CodeResourceExhausted, errors.New("seed budget"))
+				if tc.wire {
+					rejected = connect.NewWireError(connect.CodeResourceExhausted, errors.New("seed budget"))
+				}
+				detail, err := connect.NewErrorDetail(&graphv1.SearchErrorDetail{
+					Reason: graphv1.SearchErrorReason_SEARCH_WORK_BUDGET_EXHAUSTED, WorkKind: tc.workKind,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rejected.AddDetail(detail)
+				fixture := newEdgeSetupFixture(t)
+				origin := fixture.endpoints[0].client.(*edgeSetupFakeClient)
+				accept := origin.put
+				var first *graphv1.PutVerticesRequest
+				origin.put = func(ctx context.Context, req *connect.Request[graphv1.PutVerticesRequest]) (*connect.Response[graphv1.PutVerticesResponse], error) {
+					if first == nil {
+						first = proto.CloneOf(req.Msg)
+						return nil, rejected
+					}
+					if !proto.Equal(req.Msg, first) {
+						t.Fatal("admission backpressure changed the conditional seed batch")
+					}
+					return accept(ctx, req)
+				}
+
+				ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
+				defer cancel()
+				rejections := 0
+				_, err = seedEdgeSetupBatch(ctx, origin, []*graphv1.Vertex{edgeSetupVertex(edgeSetupHead)}, "test-token", time.Second, &rejections)
+				if (err == nil) != tc.wantSuccess || rejections != tc.wantRejects || (len(fixture.vertices) == 1) != tc.wantSuccess {
+					t.Fatalf("err=%v, rejections=%d, accepted=%d", err, rejections, len(fixture.vertices))
+				}
+				if !tc.wantSuccess && !errors.Is(err, rejected) {
+					t.Fatalf("missing original rejection: %v", err)
+				}
+			})
+		})
+	}
+}
+
 func TestPrepareEdgeAddWaitsOnlyForMissingWithinOriginalDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newEdgeSetupFixture(t)

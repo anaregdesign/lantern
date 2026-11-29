@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -30,7 +31,9 @@ def provenance(receipt=False):
     for i, service in enumerate(qualification.SERVICES):
         row = {"service": service, "container_id": str(i + 1) * 64,
                "image_id": IMAGE, "image_ref": REFERENCE, "runtime_user": OWNER, "cpuset": "0-3"}
-        if not receipt:
+        if receipt:
+            row["rpc_message_limit_bytes"] = 4 << 20
+        else:
             row["graph_snapshot_spool"] = {"volume": f"manual-test-spool-{i}",
                 "target": "/var/lib/lantern-snapshot-spool", "runtime_user": OWNER,
                 "mode": "0700", "read_write": True, "configured_nocopy": True}
@@ -92,7 +95,7 @@ def bind_probe_identity(driver, pairs=1, service="lantern-0"):
         "ReadonlyRootfs": True, "Privileged": False, "AutoRemove": False,
         "CapDrop": ["ALL"], "CapAdd": None, "SecurityOpt": ["no-new-privileges:true"],
         "Memory": 33554432, "NanoCpus": 250000000, "PidsLimit": 16,
-        "VolumesFromCount": 0, "TmpfsCount": 0, "ConfigVolumeCount": 0,
+        "VolumesFromCount": 0, "NoTmpfs": True, "ConfigVolumeCount": 0,
         "DeviceCount": 0, "DeviceRequestCount": 0, "DeviceCgroupRuleCount": 0,
         "PidMode": "", "UTSMode": "", "UsernsMode": "", "PublishAllPorts": False,
         "PortBindingCount": 0, "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
@@ -230,6 +233,10 @@ class ArtifactTest(unittest.TestCase):
             self.validate(document)
 
     def test_source_image_container_and_spool_drift_refuse(self):
+        value = provenance(receipt=True)
+        value["replicas"][1]["rpc_message_limit_bytes"] = 16 << 20
+        with self.assertRaises(qualification.Refused):
+            qualification.validate_provenance(value, SHA, REFERENCE, IMAGE, OWNER, True)
         for field in ("source_commit", "image_id", "runtime_user"):
             value = provenance()
             value[field] = "wrong"
@@ -761,6 +768,35 @@ class CleanupAndOrderTest(unittest.TestCase):
                    "time-fixture", "4", driver.image_id, value["Name"], "bench-local-udp-fixture",
                    "False", "<no value>", '["/fixture/ntpfixture"]', json.dumps(value)]
             self.assertTrue(driver.owned_row(row))
+            # Run the actual go-template projection with the same strict missing-key
+            # behavior as Docker inspect, without contacting a daemon.
+            renderer = Path(temporary) / "render.go"
+            renderer.write_text('''package main
+import ("encoding/json"; "fmt"; "os"; "text/template")
+func main() {
+    var rows []map[string]any
+    if err := json.NewDecoder(os.Stdin).Decode(&rows); err != nil { panic(err) }
+    marshal := func(v any) (string, error) { b, err := json.Marshal(v); return string(b), err }
+    t := template.Must(template.New("inspect").Option("missingkey=error").
+        Funcs(template.FuncMap{"json": marshal}).Parse(os.Args[1]))
+    for _, row := range rows {
+        if err := t.Execute(os.Stdout, row); err != nil { panic(err) }
+        fmt.Println()
+    }
+}
+''')
+            host = dict(value["HostConfig"])
+            del host["Tmpfs"]
+            inputs = [dict(value, HostConfig=host)]
+            inputs += [dict(value, HostConfig=dict(host, Tmpfs=tmpfs)) for tmpfs in
+                       (None, {}, {"/scratch": "rw"}, [])]
+            def inspect(tool, command, flag, template, *ids, **kwargs):
+                self.assertEqual((tool, command, flag), ("docker", "inspect", "--format"))
+                return subprocess.check_output(["go", "run", str(renderer), template], cwd=temporary,
+                                               input=json.dumps(inputs), text=True)
+            driver.tool = inspect
+            projected = driver.identities([value["Id"]] * len(inputs), custody=True)
+            self.assertEqual([driver.owned_row(item) for item in projected], [True, True, True, False, False])
             for index, changed in ((1, "sha256:" + "0" * 64), (5, "foreign"), (6, "0"), (8, "/foreign"),
                                    (10, "True"), (12, '["/bin/sh"]')):
                 bad = list(row); bad[index] = changed
@@ -985,7 +1021,7 @@ class CleanupAndOrderTest(unittest.TestCase):
             cases = {"NetworkMode": "bridge", "ReadonlyRootfs": False, "Privileged": True,
                 "AutoRemove": True, "CapDrop": [], "CapAdd": ["SYS_ADMIN"], "SecurityOpt": [],
                 "Memory": 0, "NanoCpus": 0, "PidsLimit": 0,
-                "VolumesFromCount": 1, "TmpfsCount": 1, "ConfigVolumeCount": 1,
+                "VolumesFromCount": 1, "NoTmpfs": False, "ConfigVolumeCount": 1,
                 "DeviceCount": 1, "DeviceRequestCount": 1, "DeviceCgroupRuleCount": 1,
                 "PidMode": "host", "UTSMode": "host", "UsernsMode": "host",
                 "PublishAllPorts": True, "PortBindingCount": 1, "BindCount": 2,
@@ -1091,6 +1127,7 @@ class CleanupAndOrderTest(unittest.TestCase):
             self.assertEqual(args[:3], ("docker", "inspect", "--format"))
             self.assertNotIn(".Config.Env", args[3])
             self.assertNotIn(".Source", args[3])
+            self.assertIn('"NoTmpfs":{{eq (json (index .HostConfig "Tmpfs")) "null" "{}"}}', args[3])
             self.assertEqual(kwargs, {"timeout": 15, "cleanup": True, "custody": True})
 
     def test_volume_or_network_presence_and_lookup_failure_refuse_next_phase(self):

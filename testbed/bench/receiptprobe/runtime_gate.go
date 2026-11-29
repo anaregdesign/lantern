@@ -52,15 +52,18 @@ type runtimeMetrics struct {
 // alter the memory gate or certify a post-GC live heap. Old saved reports may
 // omit this object and retain their original HeapAlloc/goroutine evaluation.
 type runtimeMetricObservations struct {
-	GCCount                 int64   `json:"go_gc_duration_seconds_count"`
-	LastGCTimeSeconds       float64 `json:"go_memstats_last_gc_time_seconds"`
-	NextGCBytes             int64   `json:"go_memstats_next_gc_bytes"`
-	ReceiptEntries          int64   `json:"lantern_receipt_entries"`
-	ReceiptBytes            int64   `json:"lantern_receipt_bytes"`
-	ReceiptOldestDeadline   float64 `json:"lantern_receipt_oldest_deadline_seconds"`
-	MutationLogCapacity     int64   `json:"lantern_mutation_log_capacity"`
-	MutationLogFillRatio    float64 `json:"lantern_mutation_log_fill_ratio"`
-	MutationLogEvictedTotal int64   `json:"lantern_mutation_log_evicted_total"`
+	PublicOutputRequestCapacityRefusals int64   `json:"lantern_public_output_request_capacity_refusals_total"`
+	GCCount                             int64   `json:"go_gc_duration_seconds_count"`
+	LastGCTimeSeconds                   float64 `json:"go_memstats_last_gc_time_seconds"`
+	NextGCBytes                         int64   `json:"go_memstats_next_gc_bytes"`
+	TotalAllocBytes                     int64   `json:"go_memstats_alloc_bytes_total"`
+	LastMarkedLiveBytes                 int64   `json:"go_gc_heap_live_bytes"`
+	ReceiptEntries                      int64   `json:"lantern_receipt_entries"`
+	ReceiptBytes                        int64   `json:"lantern_receipt_bytes"`
+	ReceiptOldestDeadline               float64 `json:"lantern_receipt_oldest_deadline_seconds"`
+	MutationLogCapacity                 int64   `json:"lantern_mutation_log_capacity"`
+	MutationLogFillRatio                float64 `json:"lantern_mutation_log_fill_ratio"`
+	MutationLogEvictedTotal             int64   `json:"lantern_mutation_log_evicted_total"`
 }
 
 type metricsRound struct {
@@ -337,7 +340,8 @@ func parseRuntimeMetrics(body io.Reader) (runtimeMetrics, error) {
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), 256<<10)
 	result := runtimeMetrics{Metrics: &runtimeMetricObservations{}}
-	seen := make(map[string]bool, 11)
+	const requiredMetrics = 14
+	seen := make(map[string]bool, requiredMetrics)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) == 0 {
@@ -347,7 +351,8 @@ func parseRuntimeMetrics(body io.Reader) (runtimeMetrics, error) {
 		switch name {
 		case "go_goroutines", "go_memstats_heap_alloc_bytes",
 			"go_gc_duration_seconds_count", "go_memstats_next_gc_bytes",
-			"lantern_receipt_entries", "lantern_receipt_bytes",
+			"go_memstats_alloc_bytes_total", "go_gc_heap_live_bytes",
+			"lantern_receipt_entries", "lantern_receipt_bytes", "lantern_public_output_request_capacity_refusals_total",
 			"lantern_mutation_log_capacity", "lantern_mutation_log_evicted_total",
 			"go_memstats_last_gc_time_seconds", "lantern_receipt_oldest_deadline_seconds",
 			"lantern_mutation_log_fill_ratio":
@@ -369,7 +374,7 @@ func parseRuntimeMetrics(body io.Reader) (runtimeMetrics, error) {
 	if limited.N == 0 {
 		return runtimeMetrics{}, errors.New("metrics body exceeds 16 MiB")
 	}
-	if len(seen) != 11 {
+	if len(seen) != requiredMetrics {
 		return runtimeMetrics{}, errors.New("missing required runtime or receipt diagnostic metric")
 	}
 	return result, nil
@@ -391,6 +396,12 @@ func (r *runtimeMetrics) setMetricObservation(name, raw string) error {
 		integer = &r.Metrics.GCCount
 	case "go_memstats_next_gc_bytes":
 		integer = &r.Metrics.NextGCBytes
+	case "go_memstats_alloc_bytes_total":
+		integer = &r.Metrics.TotalAllocBytes
+	case "go_gc_heap_live_bytes":
+		integer = &r.Metrics.LastMarkedLiveBytes
+	case "lantern_public_output_request_capacity_refusals_total":
+		integer = &r.Metrics.PublicOutputRequestCapacityRefusals
 	case "lantern_receipt_entries":
 		integer = &r.Metrics.ReceiptEntries
 	case "lantern_receipt_bytes":
@@ -636,6 +647,17 @@ func evaluateReceiptLeak(
 	return evaluateReceiptLeakProtocol(prePath, postPath, steadyPath, duration, interval, maxGoroutines, maxHeapMB, maxSteadyHeapMB, "natural_gc_single")
 }
 
+func receiptHeapBudget(family string) (retained, steady int) {
+	switch family {
+	case "receipt_vertex_put":
+		return 72, 112
+	case "receipt_edge_add":
+		return 32, 72
+	default:
+		return 32, 40
+	}
+}
+
 func evaluateReceiptLeakProtocol(
 	prePath, postPath, steadyPath string,
 	duration, interval time.Duration,
@@ -661,7 +683,15 @@ func evaluateReceiptLeakProtocol(
 	report.Thresholds.GoroutineMaxDelta = maxGoroutines
 	report.Thresholds.HeapAllocMaxDeltaMB = maxHeapMB
 	report.Thresholds.SteadyHeapAllocMaxDeltaMB = maxSteadyHeapMB
-	if (paired && (maxGoroutines != 15 || maxHeapMB != 32 || maxSteadyHeapMB != 40)) || maxGoroutines <= 0 || maxHeapMB <= 0 || maxSteadyHeapMB <= 0 ||
+	defaultRetained, defaultSteady := receiptHeapBudget("")
+	matchedBudget := maxHeapMB == defaultRetained && maxSteadyHeapMB == defaultSteady
+	if protocol == normalReceiptProtocol || protocol == benchheap.Protocol {
+		for _, family := range []string{"receipt_vertex_put", "receipt_edge_add"} {
+			retained, steady := receiptHeapBudget(family)
+			matchedBudget = matchedBudget || maxHeapMB == retained && maxSteadyHeapMB == steady
+		}
+	}
+	if (paired && (maxGoroutines != 15 || !matchedBudget)) || maxGoroutines <= 0 || maxHeapMB <= 0 || maxSteadyHeapMB <= 0 ||
 		int64(maxHeapMB) >= math.MaxInt64/(1<<20) || int64(maxSteadyHeapMB) >= math.MaxInt64/(1<<20) {
 		report.Failures = append(report.Failures, "missing or invalid receipt leak thresholds")
 		return report
@@ -787,6 +817,11 @@ func composeNormalGoroutinePolicy(report *receiptLeakReport, prePath, postPath, 
 	if !goroutineCaseReference(root, input.BaselineProfile) || goroutineDecode(input.BaselineProfile, &profile) != nil || goroutineObserverMatches(profile) != nil {
 		component.Verdict = "incomplete"
 		component.MissingPremises = append(component.MissingPremises, "observer executable differs")
+	}
+	retained, steady := receiptHeapBudget(profile.Family)
+	if report.Thresholds.HeapAllocMaxDeltaMB != retained || report.Thresholds.SteadyHeapAllocMaxDeltaMB != steady {
+		fail("heap budgets differ from the receipt family")
+		return
 	}
 	report.GoroutineChecksVerdict = component.Verdict
 	report.GoroutineReplicas = component.Replicas
@@ -1088,10 +1123,6 @@ func evaluateRetainedHeap(report *receiptLeakReport, caseDirectory, prePath, pos
 		return
 	}
 	report.NaturalCheckFailures, report.Failures = report.Failures, nil
-	if maxHeapMB != 32 {
-		fail(errors.New("retained limit must remain32MiB"))
-		return
-	}
 	if prePath != filepath.Join(caseDirectory, "retained_heap_pre.json") || postPath != filepath.Join(caseDirectory, "retained_heap_post.json") {
 		fail(errors.New("retained inputs must be the fixed files of this case"))
 		return

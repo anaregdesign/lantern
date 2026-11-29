@@ -23,10 +23,17 @@ const (
 	// Folding groups one Edge at a time. Bound source scratch independently
 	// of the total request read budget so a hub cannot occupy the whole budget.
 	maxStoredTraversalEdgeBytes = 8 << 20
+
+	// One forward-push can revisit a tail many times. Bound its retained
+	// metadata separately from its positive adjacency and key bytes.
+	maxStoredPPRRows      = 256
+	maxStoredPPRNeighbors = 128
+	maxStoredPPRRowBytes  = 16 << 10
+	maxStoredPPRBytes     = 256 << 10
 )
 
 // StoredTraversal reads one admitted immutable cut. Its caller owns the view
-// and uses one reader per attempt. It does not retain loaded graph rows.
+// and uses one reader per attempt. Traversals retain no rows across calls.
 type StoredTraversal[V any] struct {
 	rows       *graphstore.Rows[string, V]
 	cut        *graphstore.ReadView
@@ -307,7 +314,7 @@ func (r *StoredTraversal[V]) PageRank(ctx context.Context, seed, headPrefix stri
 		return g, err
 	}
 	g.Vertices[seed] = value
-	mass, err := r.pageRankMass(ctx, seed, headPrefix, alpha, epsilon)
+	mass, _, err := r.pageRankMass(ctx, seed, headPrefix, alpha, epsilon)
 	if err != nil {
 		return nil, err
 	}
@@ -352,48 +359,94 @@ func positiveEdges(edges iter.Seq2[graphstore.FoldedEdge[string], error]) iter.S
 	}
 }
 
-func (r *StoredTraversal[V]) pageRankMass(ctx context.Context, seed, headPrefix string, alpha, epsilon float64) (map[string]float64, error) {
-	if err := r.loadTopology(); err != nil {
-		return nil, err
+type storedPPRRow struct {
+	pprRow[string]
+	retainedOut uint64 // logical work before liveness, ACL and prefix filtering
+}
+
+type storedPPRCache struct {
+	rows      map[string]storedPPRRow
+	bytesLeft int
+}
+
+func (r *StoredTraversal[V]) readPageRankRow(ctx context.Context, tail, headPrefix string, visit func(uint64) error, cache *storedPPRCache) (pprRow[string], error) {
+	var row pprRow[string]
+	if err := ctx.Err(); err != nil {
+		return row, err
 	}
-	return pushPageRank(ctx, seed, alpha, epsilon, r.budget, r.budget.MaxPushes, func(tail string, visit func(uint64) error) (pprRow[string], error) {
-		const retainedNeighbors = 32
-		var buffer []pprEdge[string]
-		var row pprRow[string]
-		degree, err := r.topologyDegree(tail)
+	if cached, ok := cache.rows[tail]; ok {
+		return cached.pprRow, visit(cached.retainedOut)
+	}
+	degree, err := r.topologyDegree(tail)
+	if err != nil {
+		return row, err
+	}
+	if degree.Out > r.topology.Edges || degree.Out > math.MaxInt {
+		return row, fmt.Errorf("%w: invalid topology out-degree", graphstore.ErrInvalidRow)
+	}
+	if err := visit(degree.Out); err != nil {
+		return row, err
+	}
+
+	// Cache keys and streamed iterators must not pin a larger string owned by a key codec.
+	if len(cache.rows) < maxStoredPPRRows && len(tail) <= cache.bytesLeft {
+		tail = strings.Clone(tail)
+	}
+	edges := positiveEdges(r.scoredOutgoing(tail, int(degree.Out), r.outgoing(ctx, tail, headPrefix)))
+	buffer := make([]pprEdge[string], 0, min(int(degree.Out), maxStoredPPRNeighbors))
+	// Reserve the backing array (a string header and float64 per slot).
+	// On overflow retain only the normalizer and stream propagation.
+	bufferBytes := 24 * cap(buffer)
+	stream := false
+	for edge, err := range edges {
 		if err != nil {
-			return row, err
+			return pprRow[string]{}, err
 		}
-		if degree.Out > r.topology.Edges {
-			return row, fmt.Errorf("%w: invalid topology out-degree", graphstore.ErrInvalidRow)
-		}
-		// RAM charges each retained bucket before liveness, ACL and prefix
-		// filters. Use the same cut's retained count so range seeks can skip
-		// denied rows without skipping their logical work charge.
-		if err := visit(degree.Out); err != nil {
-			return row, err
-		}
-		edges := positiveEdges(r.scoredOutgoing(tail, int(degree.Out), r.outgoing(ctx, tail, headPrefix)))
-		for edge, err := range edges {
-			if err != nil {
-				return pprRow[string]{}, err
-			}
-			row.weight += edge.weight
-			row.degree++
-			if len(buffer) < retainedNeighbors {
-				buffer = append(buffer, edge)
-			}
-		}
-		if uint64(row.degree) > degree.Out {
+		row.weight += edge.weight
+		row.degree++
+		if row.degree > int(degree.Out) {
 			return pprRow[string]{}, fmt.Errorf("%w: invalid topology out-degree", graphstore.ErrInvalidRow)
 		}
-		if row.degree <= retainedNeighbors {
-			row.edges = pprEdgesFromSlice(buffer)
-		} else {
-			row.edges = edges
+		if stream {
+			continue
 		}
-		return row, nil
+		if row.degree > cap(buffer) || len(edge.head) > maxStoredPPRRowBytes-bufferBytes {
+			stream, buffer, bufferBytes = true, nil, 0
+			continue
+		}
+		bufferBytes += len(edge.head)
+		// A custom key codec can return a substring of a larger allocation.
+		edge.head = strings.Clone(edge.head)
+		buffer = append(buffer, edge)
+	}
+	if stream {
+		row.edges = edges
+	} else {
+		row.edges = func(yield func(pprEdge[string], error) bool) {
+			if err := ctx.Err(); err != nil {
+				yield(pprEdge[string]{}, err)
+				return
+			}
+			pprEdgesFromSlice(buffer)(yield)
+		}
+	}
+	if len(cache.rows) < maxStoredPPRRows && len(tail) <= cache.bytesLeft-bufferBytes {
+		cache.rows[tail] = storedPPRRow{pprRow: row, retainedOut: degree.Out}
+		cache.bytesLeft -= len(tail) + bufferBytes
+	}
+	return row, nil
+}
+
+func (r *StoredTraversal[V]) pageRankMass(ctx context.Context, seed, headPrefix string, alpha, epsilon float64) (map[string]float64, map[string]storedPPRRow, error) {
+	if err := r.loadTopology(); err != nil {
+		return nil, nil, err
+	}
+	// Scope these rows to this exact cut, weighting, head prefix and ACL.
+	cache := storedPPRCache{rows: make(map[string]storedPPRRow), bytesLeft: maxStoredPPRBytes}
+	mass, err := pushPageRank(ctx, seed, alpha, epsilon, r.budget, r.budget.MaxPushes, func(tail string, visit func(uint64) error) (pprRow[string], error) {
+		return r.readPageRankRow(ctx, tail, headPrefix, visit, &cache)
 	})
+	return mass, cache.rows, err
 }
 
 // Community extracts a weighted community from the pinned graph.
@@ -410,7 +463,7 @@ func (r *StoredTraversal[V]) Community(ctx context.Context, seed, headPrefix str
 	if err != nil || !present {
 		return g, nil, err
 	}
-	mass, err := r.pageRankMass(ctx, seed, headPrefix, alpha, epsilon)
+	mass, cached, err := r.pageRankMass(ctx, seed, headPrefix, alpha, epsilon)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -422,18 +475,35 @@ func (r *StoredTraversal[V]) Community(ctx context.Context, seed, headPrefix str
 		touched = append(touched, key)
 	}
 	slices.Sort(touched)
+	// A prefix-exempt seed can add a back-edge to the sweep that was not
+	// eligible for forward-push. Its tail needs the wider range scan.
+	seedMatches := strings.HasPrefix(seed, headPrefix)
+	sweepRow := func(tail string) (storedPPRRow, bool) {
+		row, ok := cached[tail]
+		return row, ok && (seedMatches || !r.scope.Edge(tail, seed))
+	}
 	outgoing := func(tail string) iter.Seq2[pprEdge[string], error] {
+		if row, ok := sweepRow(tail); ok {
+			return row.edges
+		}
 		return positiveEdges(r.scoredOutgoing(tail, 0, r.outgoingRanges(ctx, tail, r.communityRanges(tail, headPrefix, seed), nil)))
 	}
 	degrees := make(map[string]float64, len(touched))
 	var volume float64
 	for _, tail := range touched {
-		var degree float64
-		for edge, err := range outgoing(tail) {
-			if err != nil {
-				return nil, nil, err
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		row, ok := sweepRow(tail)
+		degree := row.weight
+		if !ok {
+			degree = 0
+			for edge, err := range outgoing(tail) {
+				if err != nil {
+					return nil, nil, err
+				}
+				degree += edge.weight
 			}
-			degree += edge.weight
 		}
 		degrees[tail] = degree
 		volume += degree

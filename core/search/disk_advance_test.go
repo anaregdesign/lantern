@@ -142,6 +142,12 @@ func TestAdvanceDiskBasePublishesOneCompleteCut(t *testing.T) {
 	if !reaped.NextDeadline().IsZero() || reaped.footer.Records+2 != db.Stats().LiveKeys {
 		t.Fatal("TTL-only materialization must erase only the due document and its rows")
 	}
+	materialized, err := reaped.InspectAtWithChanges(ctx, reapedSource.Watermark, nil)
+	if err != nil || materialized.ExpirationQueueEntries != 0 || materialized.ExpiredDocuments != 0 ||
+		materialized.Documents != len(docs)-2 || materialized.PhysicalDocuments != materialized.Documents ||
+		materialized.RetainedOrdinals != len(docs)+3 {
+		t.Fatalf("index after TTL-only materialization = %+v, %v", materialized, err)
+	}
 	got, stats, err := reaped.Search(ctx, "fresh engine", 6, nil, MatchOptions{}, true, Budget{})
 	if err != nil || len(got) != 0 || stats.ExpirationVisits != 0 {
 		t.Fatalf("TTL-only materialized results = %v, statistics = %+v, error = %v", got, stats, err)

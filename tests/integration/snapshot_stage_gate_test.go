@@ -540,6 +540,12 @@ func TestSnapshotStageGateObserverAfterCallerDeadline(t *testing.T) {
 }
 
 func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
+	const (
+		sourceVertices = 65
+		seedBatchSize  = 3
+		sourceCommits  = (sourceVertices + seedBatchSize - 1) / seedBatchSize
+		relayCapacity  = 4
+	)
 	qualifiedUTC, began, owner := time.Now().UTC(), time.Now(), new(byte)
 	var graphs [2]*graphcache.GraphCache[string, *pb.Vertex]
 	var peer *snapshotStageGatePeer
@@ -550,7 +556,7 @@ func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
 			return peerWireObservation{owner, qualifiedUTC, qualifiedUTC, time.Since(began)}, nil
 		},
 		IssuedBefore: time.Minute,
-		LogOptions:   func(int) mutationlog.Options { return mutationlog.Options{Capacity: 4} },
+		LogOptions:   func(int) mutationlog.Options { return mutationlog.Options{Capacity: relayCapacity} },
 		Mount: func(f *peerSecurityFixture, index int, runtime *service.ServingRuntime, mux *http.ServeMux) {
 			graphs[index] = runtime.GraphCache()
 			if index != 0 {
@@ -574,23 +580,22 @@ func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
 	}
-	const sourceWrites = 65
 	type seedWriteTiming struct {
 		startAfter, duration time.Duration
 	}
-	var seedTimings [sourceWrites + 1]seedWriteTiming
+	var seedTimings [sourceCommits + 1]seedWriteTiming
 	attempted := 0
 	seedBegan := time.Now()
-	seedCtx, seedCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	seedCtx, seedCancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer seedCancel()
 	// A durable write can finish after the seed deadline. Keep earlier calls
 	// so the next call reporting expiration does not hide the time spent.
 	defer func() {
 		t.Logf("large native seed timing: attempted=%d/%d calls(start_after_ns,duration_ns)=%v", attempted, len(seedTimings), seedTimings[:attempted])
 	}()
-	seedVertex := func(node *service.LanternService, phase string, vertex *pb.Vertex) {
+	seedVertices := func(node *service.LanternService, phase string, vertices ...*pb.Vertex) {
 		began := time.Now()
-		_, err := node.PutVertex(seedCtx, &pb.PutVertexRequest{Vertex: vertex})
+		_, err := node.PutVertices(seedCtx, &pb.PutVerticesRequest{Vertices: vertices})
 		timing := seedWriteTiming{startAfter: began.Sub(seedBegan), duration: time.Since(began)}
 		seedTimings[attempted] = timing
 		attempted++
@@ -599,15 +604,21 @@ func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
 				phase, attempted, len(seedTimings), timing.startAfter, timing.duration, timing.startAfter+timing.duration, seedCtx.Err(), err)
 		}
 	}
-	for sequence := range sourceWrites {
-		seedVertex(fixture.primary[0], "source", &pb.Vertex{
-			Key: fmt.Sprintf("data:spool-large-%02d", sequence), Value: &pb.Vertex_Bytes{Bytes: payload},
-		})
+	// Each plural Put advances the source cursor once. The Snapshot still
+	// streams one full vertex per frame regardless of the seed batch size.
+	for start := 0; start < sourceVertices; start += seedBatchSize {
+		var batch []*pb.Vertex
+		for index := start; index < min(start+seedBatchSize, sourceVertices); index++ {
+			batch = append(batch, &pb.Vertex{
+				Key: fmt.Sprintf("data:spool-large-%02d", index), Value: &pb.Vertex_Bytes{Bytes: payload},
+			})
+		}
+		seedVertices(fixture.primary[0], "source", batch...)
 	}
-	seedVertex(fixture.primary[1], "resident", &pb.Vertex{
+	seedVertices(fixture.primary[1], "resident", &pb.Vertex{
 		Key: "data:spool-resident", Value: &pb.Vertex_String_{String_: "resident"},
 	})
-	if first, ok := fixture.firstSeq(0); !ok || first != 62 {
+	if first, ok := fixture.firstSeq(0); !ok || first != sourceCommits-relayCapacity+1 {
 		t.Fatalf("large source did not require Snapshot: retained first=%d present=%t", first, ok)
 	}
 	// Source preparation is outside this bounded native transfer. Its
@@ -668,8 +679,8 @@ func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("large native Snapshot did not finish within its original caller budget", ctx.Err())
 	}
-	if observed.err != nil || observed.contextErr != nil || !observed.completeEOF || observed.header.GetCutoffLocalSeq() != 65 ||
-		observed.footer.GetVertexCount() != 65 || observed.vertices != 65 || observed.transportBytes <= 64<<20 {
+	if observed.err != nil || observed.contextErr != nil || !observed.completeEOF || observed.header.GetCutoffLocalSeq() != sourceCommits ||
+		observed.footer.GetVertexCount() != sourceVertices || observed.vertices != sourceVertices || observed.transportBytes <= 64<<20 {
 		t.Fatalf("large native spool result: %+v", observed)
 	}
 	select {
@@ -696,17 +707,17 @@ func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
 		graph.indexBegins.Load() != 1 || graph.indexFinishes.Load() != 1 || fixture.primary[1].SnapshotRepairRequired() || fixture.primary[1].SnapshotInstallActive() {
 		t.Fatal("large native Snapshot did not have exactly one verified live install")
 	}
-	for sequence := range 65 {
-		key := fmt.Sprintf("data:spool-large-%02d", sequence)
+	for index := range sourceVertices {
+		key := fmt.Sprintf("data:spool-large-%02d", index)
 		response, err := fixture.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: key})
 		if err != nil || !bytes.Equal(response.GetVertex().GetBytes(), payload) {
-			t.Fatalf("large native Snapshot lost exact value %d: %v", sequence, err)
+			t.Fatalf("large native Snapshot lost exact value %d: %v", index, err)
 		}
 	}
 	resident, err := fixture.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: "data:spool-resident"})
-	if err != nil || resident.GetVertex().GetString_() != "resident" || fixture.primary[1].LocalSeq(hlc.NodeID{3}) != 65 || fixture.primary[1].LocalSeq(hlc.NodeID{4}) != 1 {
+	if err != nil || resident.GetVertex().GetString_() != "resident" || fixture.primary[1].LocalSeq(hlc.NodeID{3}) != sourceCommits || fixture.primary[1].LocalSeq(hlc.NodeID{4}) != 1 {
 		t.Fatalf("large native Snapshot lost resident or origin cursors: %v, %v", resident, err)
 	}
 	assertGraphSnapshotSpoolReleased(t, spool)
-	t.Logf("native Snapshot accepted %d protobuf payload bytes across 65 frames using explicit %d-byte disk quota; verified once, owners joined; no configured-source or load qualification", observed.transportBytes, spool.MaxDiskBytes)
+	t.Logf("native Snapshot accepted %d protobuf payload bytes across %d frames using explicit %d-byte disk quota; verified once, owners joined; no configured-source or load qualification", observed.transportBytes, observed.vertices, spool.MaxDiskBytes)
 }

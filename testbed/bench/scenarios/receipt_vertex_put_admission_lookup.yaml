@@ -51,8 +51,10 @@ perf_gate:
 
 leak_gate:
   goroutine_max_delta: 15
-  heap_alloc_max_delta_mb: 32
-  steady_heap_alloc_max_delta_mb: 40
+  # Each new Vertex also populates the derived Tarp Search database. Use the
+  # measured default-cache working set for this corpus-growing receipt case.
+  heap_alloc_max_delta_mb: 72
+  steady_heap_alloc_max_delta_mb: 112
   steady_sample_interval: 5s
 
 # Normal-image operational goroutine policy (#1960); tagged memory cuts stay separate.

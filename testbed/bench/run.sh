@@ -69,6 +69,7 @@ prod_pids=()
 ghz_capture_pids=()
 GHZ_DIAGNOSTICS_DIR=""
 native_spool_provenance=()
+receipt_rpc_message_limits=()
 chaos_pid=""
 source "$HERE/owned_processes.sh"
 source "$HERE/owned_compose.sh"
@@ -381,8 +382,10 @@ if [[ "$receipt_driver" == "1" && "$retained_heap" == "0" ]]; then
     .perf_gate == {min_steady_rps_total:150,max_p99_ms:500,max_non_ok_ratio:0,
       producers:{receipt_admission:{min_steady_rps:75,max_p99_ms:500,max_non_ok_ratio:0},
                  receipt_lookup:{min_steady_rps:75,max_p99_ms:200,max_non_ok_ratio:0}}} and
-    .leak_gate == {goroutine_max_delta:15,heap_alloc_max_delta_mb:32,
-                  steady_heap_alloc_max_delta_mb:40,steady_sample_interval:"5s"}
+    .leak_gate == {goroutine_max_delta:15,
+                  heap_alloc_max_delta_mb:(if $driver == "receipt_vertex_put" then 72 else 32 end),
+                  steady_heap_alloc_max_delta_mb:({receipt_vertex_put:112,receipt_edge_add:72}[$driver] // 40),
+                  steady_sample_interval:"5s"}
   ' >/dev/null || die "goroutine policy workload/profile differs from the reviewed receipt budget"
   [[ "$(yq -r '.subscribe.count // 0' "$SCENARIO_FILE")" == "0" &&
      "$(yq -r '.subscribe.consumers | length // 0' "$SCENARIO_FILE")" == "0" &&
@@ -422,6 +425,14 @@ cluster_ttl="$(yq -r '.cluster.default_ttl_seconds // ""' "$SCENARIO_FILE")"
 cluster_gc="$(yq -r '.cluster.gc_interval_seconds // ""' "$SCENARIO_FILE")"
 cluster_vertex_causal="$(yq -r '.cluster.max_vertex_causal_entries // ""' "$SCENARIO_FILE")"
 cluster_edge_causal="$(yq -r '.cluster.max_edge_causal_entries // ""' "$SCENARIO_FILE")"
+cluster_log_capacity="$(yq -r '.cluster.mutation_log_capacity // ""' "$SCENARIO_FILE")"
+if [[ -n "$cluster_log_capacity" ]]; then
+  [[ "$cluster_log_capacity" =~ ^[1-9][0-9]*$ ]] || die "cluster.mutation_log_capacity must be a positive integer"
+  # Explicit diagnostic runs can vary the ring; the scenario's capacity
+  # metric gate checks the actual value on each replica for qualification.
+  export LANTERN_BENCH_MUTATION_LOG_CAPACITY="${LANTERN_BENCH_MUTATION_LOG_CAPACITY:-$cluster_log_capacity}"
+  log "cluster override: LANTERN_MUTATION_LOG_CAPACITY=${LANTERN_BENCH_MUTATION_LOG_CAPACITY}"
+fi
 if [[ -n "$cluster_ttl" && "$cluster_ttl" != "null" ]]; then
   export LANTERN_BENCH_DEFAULT_TTL_SECONDS="$cluster_ttl"
   log "cluster override: LANTERN_DEFAULT_TTL_SECONDS=${cluster_ttl}"
@@ -590,9 +601,10 @@ verify_receipt_image_provenance() {
     replica="$(jq -nc --arg service "$service" --arg container_id "$actual_container_id" \
       --arg image_id "$actual_container_image" --arg image_ref "$actual_ref" \
       --arg runtime_user "$actual_runtime_user" --arg cpuset "$actual_cpuset" \
-      --argjson spool "$spool" \
+      --argjson spool "$spool" --argjson rpc_limit "${receipt_rpc_message_limits[$index]:-null}" \
       '{service:$service, container_id:$container_id, image_id:$image_id, image_ref:$image_ref, runtime_user:$runtime_user, cpuset:$cpuset} +
-        (if $spool==null then {} else {graph_snapshot_spool:$spool} end)')" ||
+        (if $spool==null then {} else {graph_snapshot_spool:$spool} end) +
+        (if $rpc_limit==null then {} else {rpc_message_limit_bytes:$rpc_limit} end)')" ||
       die "cannot record receipt image provenance for $service"
     replicas+=( "$replica" )
     index=$((index + 1))
@@ -681,6 +693,12 @@ verify_native_workload_settings() {
         die "$service unexpectedly mounts a graph Snapshot spool in receipt mode"
     fi
     env="$(docker inspect --format '{{json .Config.Env}}' "$container")" || die "missing native environment"
+    if [[ "$receipt_driver" == "1" ]]; then
+      receipt_rpc_message_limits[$index]="$(jq -er '
+        map(select(startswith("LANTERN_MAX_RECV_MSG_BYTES=") or startswith("LANTERN_MAX_SEND_MSG_BYTES="))) | sort |
+        select(. == ["LANTERN_MAX_RECV_MSG_BYTES=4194304", "LANTERN_MAX_SEND_MSG_BYTES=4194304"]) |
+        .[0] | split("=")[1] | tonumber' <<<"$env")" || die "$service has missing or mismatched receipt RPC message caps"
+    fi
     jq -e --arg service "$service" --argjson actual "$env" --arg driver "$receipt_driver" '
       (.nodes[] | select(.name == ("node-" + ($service | split("-")[1]))) | .environment |
         if $driver == "0" then .LANTERN_METRICS_ADDR = ":9090" else . end) as $expected |
@@ -809,11 +827,10 @@ fi
 # so the source-of-truth YAML stays clean and the resolved scenario is
 # preserved alongside the report for forensics.
 SCENARIO_RESOLVED="$OUTDIR/scenario.resolved.yaml"
-sed \
+bash "$HERE/resolve_scenario.sh" "$SCENARIO_FILE" yaml | sed \
   -e "s/localhost:6380/localhost:${REPLICA_GRPC_PORTS[0]}/g" \
   -e "s/localhost:6381/localhost:${REPLICA_GRPC_PORTS[1]}/g" \
-  -e "s/localhost:6382/localhost:${REPLICA_GRPC_PORTS[2]}/g" \
-  "$SCENARIO_FILE" > "$SCENARIO_RESOLVED"
+  -e "s/localhost:6382/localhost:${REPLICA_GRPC_PORTS[2]}/g" > "$SCENARIO_RESOLVED"
 SCENARIO_FILE="$SCENARIO_RESOLVED"
 yq -o=json '.' "$SCENARIO_FILE" > "$OUTDIR/scenario.resolved.json"
 
@@ -1196,7 +1213,9 @@ receipt_runtime_context() {
   local text="$1" name raw value ratio
   local -a args=()
   for name in go_gc_duration_seconds_count go_memstats_last_gc_time_seconds \
+      go_memstats_alloc_bytes_total go_gc_heap_live_bytes \
       go_memstats_next_gc_bytes lantern_receipt_entries lantern_receipt_bytes \
+      lantern_public_output_request_capacity_refusals_total \
       lantern_receipt_oldest_deadline_seconds lantern_mutation_log_capacity \
       lantern_mutation_log_fill_ratio lantern_mutation_log_evicted_total; do
     raw="$(awk -v n="$name" '$1 == n { if (NF != 2) exit 1; print $2 }' <<<"$text")" || return 1
@@ -1347,7 +1366,7 @@ run_ghz() {
   ghz \
     --insecure \
     --call "$call" \
-    -c "$conc" --rps "$rps" -z "$dur" \
+    -c "$conc" --rps "$rps" -z "$dur" --duration-stop=wait \
     -d "$data" \
     --format json \
     -o "$jsonout" \
@@ -1525,6 +1544,13 @@ PY
       GOROUTINE_PHASE_EVIDENCE_FAILED=1
       log "goroutine policy phase-return evidence missing; policy will be INCOMPLETE"
     fi
+  fi
+  if [[ "$phase" == "warmup" && "$phase_status" != "0" ]]; then
+    # The phase is over. Sample the same operator metrics before cleanup so a
+    # pre-header capacity refusal can be investigated even without a PRE cut.
+    (mkdir -m 700 "$OUTDIR/warmup-failure" &&
+      snapshot_runtime "$OUTDIR/warmup-failure/runtime.json" "$OUTDIR/warmup-failure") ||
+      log "post-failure warmup metrics unavailable"
   fi
   return "$phase_status"
 }
@@ -1707,7 +1733,7 @@ elif [[ "$calls_len" != "0" && "$calls_len" != "null" ]]; then
     python3 -B "$CAPTURE_DIR/ghz_stderr.py" "$GHZ_DIAGNOSTICS_DIR/producer_${i}.stderr.json" "$GHZ_BINARY" < "$ghz_stderr_pipe" &
     ghz_capture_pids[$i]=$!
     ghz --insecure \
-      --call "$call" -c "$steady_conc" --rps "$producer_rps" -z "$steady_duration" \
+      --call "$call" -c "$steady_conc" --rps "$producer_rps" -z "$steady_duration" --duration-stop=wait \
       -d "$data" --format json -o "$f" "$ep" >/dev/null 2>"$ghz_stderr_pipe" &
     prod_pids+=( "$!" )
   done

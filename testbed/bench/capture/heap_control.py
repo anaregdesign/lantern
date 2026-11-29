@@ -288,7 +288,10 @@ def validate_probe(probe, pairs, case, original):
         if row['Image'] != original['image'] or c['Image'] != original['image'] or c['User'] != original['user'] or c['Entrypoint'] != ['/bin/busybox'] or c['Cmd'] != ['stat', '-c', '%d:%i:%F', *targets] or c['Env'] != env:
             raise ValueError('stat identity/command/environment')
         allowed = ('PATH', 'LANTERN_DEFAULT_TTL_SECONDS', 'LANTERN_PORT', 'LANTERN_METRICS_ADDR', 'LANTERN_LOG_FORMAT', 'LANTERN_LOG_LEVEL', 'LANTERN_VERSION', 'LANTERN_COMMIT')
-        if not isinstance(env, list) or any(not isinstance(v, str) or '=' not in v or v.split('=', 1)[0] not in allowed or any(ch in v for ch in '\r\n\0') for v in env) or len({v.split('=', 1)[0] for v in env}) != len(env):
+        if (not isinstance(env, list) or any(
+                not isinstance(v, str) or '=' not in v or any(ch in v for ch in '\r\n\0')
+                or (v.split('=', 1)[0] not in allowed and v != 'LANTERN_DATA_DIR=/var/lib/lantern/runtime/graph')
+                for v in env) or len({v.split('=', 1)[0] for v in env}) != len(env)):
             raise ValueError('unsafe stat environment')
         fixed = {'NetworkMode': 'none', 'ReadonlyRootfs': True, 'Privileged': False, 'AutoRemove': False,
                  'CapDrop': ['ALL'], 'SecurityOpt': ['no-new-privileges:true'], 'Memory': 33554432,

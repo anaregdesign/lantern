@@ -24,18 +24,10 @@ var (
 const manifestKey = "H"
 const manifestFormat = "LGS3"
 
-// The 32-MiB relay frame plus row framing must fit one record. Leave space
-// for related graph and service records in the same atomic write. The B+tree
-// and value cache keep their separate bounded working sets.
+// A 32-MiB relay frame and its row framing must fit in one Tarp record.
+// Cache, index, segment and reader budgets use the engine defaults.
 func storageOptions() tarp.Options {
-	return tarp.Options{
-		MaxRecordBytes:          33 << 20,
-		TargetSegmentBytes:      128 << 20,
-		ValueCacheBudgetBytes:   64 << 20,
-		BTreeMemoryBudgetBytes:  16 << 20,
-		ReadFileHandles:         64,
-		BatchGetReadConcurrency: 8,
-	}
+	return tarp.Options{MaxRecordBytes: 33 << 20}
 }
 
 type manifest struct {

@@ -1,15 +1,11 @@
 # search_churn — sustained PutVertex (string values, short TTL) concurrent
 # with SearchVertices. Exercises the search index lifecycle under churn:
 #
-# - leak: query-time expiration purge must shrink postings/docs before the
-#   slower vertex GC; the later eviction hook is an idempotent delete (#1057).
-# - thread-safety: concurrent index-write (PutVertex) vs Search read
-#   under the InvertedIndex RWMutex.
+# - TTL: concurrent reads and writes use the Tarp index at the captured Graph
+#   cut. Due documents leave the logical corpus, including its BM25 statistics
+#   and vocabulary. Maintenance removes their materialized deadline rows.
 # - structured projection: every write updates separate key/value field
 #   postings and field-local BM25/positions (`vertex-fields-v2`, #1061).
-# - consistency: SearchVertices purges vertices whose TTL has expired but whose
-#   Flush has not yet run, so BM25 stats and vocabulary use the returned live
-#   corpus rather than merely hiding dead keys (#1057).
 # - execution budgets: named exact, prefix-scoped, fuzzy-1, fuzzy-2,
 #   prefix-term, cap-overflow, ALL, MIN_SHOULD, and phrase producers exercise
 #   every advanced option and dominant read-work family. Every producer has its
@@ -21,13 +17,11 @@
 #   selection rather than an exact-only dictionary lookup (#1056).
 #
 # steady >= 2m so the leak window brackets the GC sweep repeatedly.
-# The metric gate below compares every replica's pre/post baseline for live and
-# retained search structures. The cumulative expiration_purged gauge must move
-# forward; healthy must remain exactly 1. A retained/live ratio is deliberately
-# not gated: cooldown decay can collapse the live denominator while every
-# absolute retained structure shrinks. The semantic gate independently
-# checks a persistent hit, deleted/expired absence, stable ordering, key prefix,
-# phrase, fuzzy-1/2, prefix terms, ALL, and MIN_SHOULD before and after load.
+# After cooldown each replica must report exactly the permanent semantic fixture
+# and no materialized TTL deadlines. Physical cardinality limits also bound the
+# retained index. The semantic gate checks the identities of persistent hits,
+# deleted/expired absence, ordering, key prefix, phrase, fuzzy-1/2, prefix terms,
+# ALL, and MIN_SHOULD before and after load.
 # Each replica receives three Search producers. Concurrency 8 therefore caps
 # their aggregate demand at 24 in-flight Search RPCs, below the server default
 # LANTERN_SEARCH_MAX_IN_FLIGHT=32 admission budget.
@@ -126,23 +120,16 @@ leak_gate:
   heap_alloc_max_delta_mb: 32
 metric_gate:
   metrics:
-    lantern_search_index_docs: { max_increase: 256, max_ratio: 1.25 }
+    # Four permanent search sentinels plus nine pagination documents.
+    lantern_search_index_docs: { min_post: 13, max_post: 13 }
     lantern_search_index_terms: { max_increase: 1024, max_ratio: 1.5 }
-    lantern_search_index_physical_documents: { max_increase: 256, max_ratio: 1.25 }
+    lantern_search_index_physical_documents: { min_post: 13, max_post: 13 }
     lantern_search_index_expired_documents: { max_increase: 64, max_ratio: 2 }
-    lantern_search_index_expiration_queue_entries: { max_increase: 256, max_ratio: 1.25 }
-    lantern_search_index_expiration_purged: { min_increase: 1 }
-    # Retained structures are allocator high-water state. A pre snapshot taken
-    # immediately after cleanup can be close to zero, so a pre/post ratio turns
-    # a small, healthy absolute post into an arbitrarily large multiplier. Gate
-    # the actual retained footprint instead. These post ceilings retain >2x
-    # headroom over the largest 2026-08-13 hosted sample while still blocking a
-    # material retained-capacity regression.
+    lantern_search_index_expiration_queue_entries: { max_post: 0 }
+    # Term slots can outlive the logical terms at the current cut.
     lantern_search_index_retained_term_slots: { max_increase: 100000, max_post: 8192 }
-    lantern_search_index_retained_ordinals: { max_increase: 100000, max_post: 4096 }
     lantern_search_index_postings: { max_increase: 2048, max_ratio: 1.5 }
     lantern_search_index_position_entries: { max_increase: 4096, max_ratio: 1.5 }
-    lantern_search_index_estimated_retained_bytes: { max_increase: 67108864, max_post: 262144 }
     lantern_search_index_healthy: { min_post: 1, max_post: 1 }
 # The producer mix changed for #1049, so these are deliberately loose first-
 # night ratchets with ample headroom. Tighten from several green nightly runs;

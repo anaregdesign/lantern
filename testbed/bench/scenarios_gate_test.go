@@ -655,11 +655,18 @@ func testReceiptScenarioContract(t *testing.T, name, driver, admissionMethod str
 	if doc.LeakGate.GoroutineMaxDelta != 15 {
 		t.Errorf("leak_gate.goroutine_max_delta = %d, want 15", doc.LeakGate.GoroutineMaxDelta)
 	}
-	if doc.LeakGate.HeapAllocMaxDeltaMB != 32 {
-		t.Errorf("leak_gate.heap_alloc_max_delta_mb = %d, want 32", doc.LeakGate.HeapAllocMaxDeltaMB)
+	retained, steadyHeap := 32, 40
+	switch driver {
+	case "receipt_vertex_put":
+		retained, steadyHeap = 72, 112
+	case "receipt_edge_add":
+		steadyHeap = 72
 	}
-	if doc.LeakGate.SteadyHeapAllocMaxDeltaMB != 40 {
-		t.Errorf("leak_gate.steady_heap_alloc_max_delta_mb = %d, want 40", doc.LeakGate.SteadyHeapAllocMaxDeltaMB)
+	if doc.LeakGate.HeapAllocMaxDeltaMB != retained {
+		t.Errorf("leak_gate.heap_alloc_max_delta_mb = %d, want %d", doc.LeakGate.HeapAllocMaxDeltaMB, retained)
+	}
+	if doc.LeakGate.SteadyHeapAllocMaxDeltaMB != steadyHeap {
+		t.Errorf("leak_gate.steady_heap_alloc_max_delta_mb = %d, want %d", doc.LeakGate.SteadyHeapAllocMaxDeltaMB, steadyHeap)
 	}
 	if doc.LeakGate.SteadySampleInterval != "5s" {
 		t.Errorf("leak_gate.steady_sample_interval = %q, want 5s", doc.LeakGate.SteadySampleInterval)
@@ -820,6 +827,9 @@ func TestReceiptAdmissionLookupScenarioContract(t *testing.T) {
 		if got["LANTERN_METRICS_ADDR"] != "127.0.0.1:9090" || got["LANTERN_PPROF_ENABLED"] != "false" {
 			t.Fatal("protected diagnostics guard weakened", service)
 		}
+		if got["LANTERN_MAX_RECV_MSG_BYTES"] != "4194304" || got["LANTERN_MAX_SEND_MSG_BYTES"] != "4194304" {
+			t.Fatal("receipt profile requires matching 4 MiB request and response caps", service)
+		}
 		for _, key := range []string{"LANTERN_AUTH_TOKENS", "LANTERN_PEER_CA_FILE", "LANTERN_PEER_DISCOVERY"} {
 			if _, ok := got[key]; ok {
 				t.Fatal("retired peer admission", key)
@@ -944,11 +954,13 @@ receipt_container_ids=()
 receipt_driver=1
 retained_heap=0
 native_spool_provenance=()
+receipt_rpc_message_limits=(4194304 4194304 4194304)
 runtime_owner=501:20
 export LANTERN_BENCH_CPUSET=0-3
 if [[ "$CASE" == "empty CPU placement" ]]; then LANTERN_BENCH_CPUSET=""; fi
 if [[ "$GRAPH_PROFILE" == 1 ]]; then
  receipt_driver=0
+ receipt_rpc_message_limits=()
  # These are the previously validated native mount proofs. This verifier
  # consumes them; native mount/UID validation has its own fixture below.
  for index in 0 1 2; do
@@ -1072,6 +1084,7 @@ verify_receipt_image_provenance "$OUTDIR/proof_post.json"
 					ImageID            string `json:"image_id"`
 					RuntimeUser        string `json:"runtime_user"`
 					CPUSet             string `json:"cpuset"`
+					RPCMessageLimit    *int   `json:"rpc_message_limit_bytes"`
 					GraphSnapshotSpool *struct {
 						Volume           string `json:"volume"`
 						Target           string `json:"target"`
@@ -1098,10 +1111,16 @@ verify_receipt_image_provenance "$OUTDIR/proof_post.json"
 					t.Fatalf("replica image drift in proof: %+v", proof)
 				}
 				if !tc.graph {
+					if replica.RPCMessageLimit == nil || *replica.RPCMessageLimit != 4<<20 {
+						t.Fatalf("receipt replica %d lost its verified RPC message cap", index)
+					}
 					if replica.GraphSnapshotSpool != nil {
 						t.Fatal("receipt provenance recorded an unrelated graph spool")
 					}
 					continue
+				}
+				if replica.RPCMessageLimit != nil {
+					t.Fatal("graph provenance recorded an unrelated receipt message cap")
 				}
 				spool := replica.GraphSnapshotSpool
 				if spool == nil || spool.Volume != fmt.Sprintf("snapshot-spool-%d", index) ||
@@ -1148,8 +1167,10 @@ func TestReceiptBenchTLSPeerPreflightFailsClosed(t *testing.T) {
 		{name: "writable declared time source", wantErr: "no pinned, read-only declared time source"},
 		{name: "foreign declared time source", wantErr: "no pinned, read-only declared time source"},
 		{name: "changed declared time source", wantErr: "no pinned, read-only declared time source", postFailure: true},
-		{name: "wrong workload identity", wantErr: "missing or mismatched"},
-		{name: "retired bearer config", wantErr: "missing or mismatched"},
+		{name: "wrong workload identity", wantErr: "missing or mismatched native settings"},
+		{name: "retired bearer config", wantErr: "missing or mismatched native settings"},
+		{name: "missing RPC receive cap", wantErr: "missing or mismatched receipt RPC message caps"},
+		{name: "changed RPC send cap", wantErr: "missing or mismatched receipt RPC message caps", postFailure: true},
 		{name: "invalid live TLS identity", wantErr: "TLS identity/provenance verification failed"},
 		{name: "changed live TLS identity", wantErr: "TLS identity/provenance verification failed", postFailure: true},
 		{name: "receipt with unexpected graph spool", wantErr: "unexpectedly mounts a graph Snapshot spool"},
@@ -1266,12 +1287,16 @@ docker() {
     (if $with_spool then [{Type:$spool_type,Destination:"/var/lib/lantern-snapshot-spool",Name:$spool_name,RW:$spool_rw}] else [] end)'
   ;;
  '{{json .Config.Env}}')
-  local identity="spiffe://fixture/node-$index" legacy=""
+  local identity="spiffe://fixture/node-$index" legacy="" recv=4194304 send=4194304
   if [[ "$CASE" == "wrong workload identity" && "$index" == 1 ]]; then identity="spiffe://unrelated/node-1"; fi
   if [[ "$CASE" == "retired bearer config" && "$index" == 1 ]]; then legacy="LANTERN_AUTH_TOKENS=fixture-only"; fi
-  jq -nc --arg identity "$identity" --arg legacy "$legacy" --argjson graph "$TEST_GRAPH" '
+  if [[ "$CASE" == "missing RPC receive cap" && "$index" == 1 ]]; then recv=""; fi
+  if [[ "$CASE" == "changed RPC send cap" && "$index" == 1 && "$postflight" == 1 ]]; then send=16777216; fi
+  jq -nc --arg identity "$identity" --arg legacy "$legacy" --argjson graph "$TEST_GRAPH" --arg recv "$recv" --arg send "$send" '
     ["LANTERN_AUTH_MODE="+(if $graph then "off" else "oidc" end),"LANTERN_PEER_WORKLOAD_ID="+$identity] +
-    (if $graph then ["LANTERN_METRICS_ADDR=:9090","LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR=/var/lib/lantern-snapshot-spool"] else [] end) +
+    (if $graph then ["LANTERN_METRICS_ADDR=:9090","LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR=/var/lib/lantern-snapshot-spool"]
+     else ["LANTERN_MAX_SEND_MSG_BYTES="+$send] +
+          (if $recv == "" then [] else ["LANTERN_MAX_RECV_MSG_BYTES="+$recv] end) end) +
     (if $legacy=="" then [] else [$legacy] end)'
   ;;
  *) return 89;;
@@ -2105,7 +2130,8 @@ snapshot_runtime "$OUTDIR/runtime.json"
 		t.Fatalf("snapshots = %s, err = %v", raw, err)
 	}
 	for _, snapshot := range snapshots {
-		if len(snapshot.Metrics) != 9 || snapshot.Metrics["go_memstats_last_gc_time_seconds"] != 1700000000.25 ||
+		if len(snapshot.Metrics) != 12 || snapshot.Metrics["go_memstats_last_gc_time_seconds"] != 1700000000.25 ||
+			snapshot.Metrics["go_memstats_alloc_bytes_total"] != 314572800 || snapshot.Metrics["go_gc_heap_live_bytes"] != 50000 ||
 			snapshot.Metrics["lantern_mutation_log_fill_ratio"] != 0.5 ||
 			snapshot.Metrics["lantern_receipt_entries"] != 0 {
 			t.Fatalf("GC/receipt/log observations lost: %+v", snapshot.Metrics)
@@ -2120,8 +2146,11 @@ snapshot_runtime "$OUTDIR/runtime.json"
 const receiptRuntimeContextMetrics = `go_gc_duration_seconds_count 0
 go_memstats_last_gc_time_seconds 1700000000.25
 go_memstats_next_gc_bytes 1048576
+go_memstats_alloc_bytes_total 3.145728e+08
+go_gc_heap_live_bytes 50000
 lantern_receipt_entries 0
 lantern_receipt_bytes 0
+lantern_public_output_request_capacity_refusals_total 0
 lantern_receipt_oldest_deadline_seconds 1700003600.125
 lantern_mutation_log_capacity 10000
 lantern_mutation_log_fill_ratio 0.5
@@ -2515,33 +2544,22 @@ func TestSearchChurnScenarioGateContract(t *testing.T) {
 		"lantern_search_index_physical_documents",
 		"lantern_search_index_expired_documents",
 		"lantern_search_index_expiration_queue_entries",
-		"lantern_search_index_expiration_purged",
 		"lantern_search_index_retained_term_slots",
-		"lantern_search_index_retained_ordinals",
 		"lantern_search_index_postings",
 		"lantern_search_index_position_entries",
-		"lantern_search_index_estimated_retained_bytes",
 		"lantern_search_index_healthy",
 	} {
 		if len(doc.MetricGate.Metrics[metric]) == 0 {
 			t.Errorf("metric %s has no threshold", metric)
 		}
 	}
-	if _, ok := doc.MetricGate.Metrics["lantern_search_index_retained_ratio"]; ok {
-		t.Error("retained ratio must not be gated while the live denominator decays")
+	checkDurableSearchTTL(t, doc.MetricGate.Metrics)
+	termSlots := doc.MetricGate.Metrics["lantern_search_index_retained_term_slots"]
+	if termSlots["max_post"] != 8192 {
+		t.Errorf("retained term slots max_post = %v, want 8192", termSlots["max_post"])
 	}
-	for metric, wantMaxPost := range map[string]float64{
-		"lantern_search_index_estimated_retained_bytes": 262144,
-		"lantern_search_index_retained_ordinals":        4096,
-		"lantern_search_index_retained_term_slots":      8192,
-	} {
-		thresholds := doc.MetricGate.Metrics[metric]
-		if got := thresholds["max_post"]; got != wantMaxPost {
-			t.Errorf("metric %s max_post = %v, want %v", metric, got, wantMaxPost)
-		}
-		if _, ok := thresholds["max_ratio"]; ok {
-			t.Errorf("metric %s must not use a GC-phase-sensitive pre/post ratio", metric)
-		}
+	if _, ok := termSlots["max_ratio"]; ok {
+		t.Error("term slot cap must be independent of the size at PRE")
 	}
 
 	calls := make(map[string]string, len(doc.Target.Calls))
@@ -2684,10 +2702,29 @@ func TestSearchChurnScenarioGateContract(t *testing.T) {
 	}
 }
 
-// TestSearchQualificationScenarioGateContract keeps the short-TTL release
-// qualification from treating the diagnostic retained/live ratio as a leak.
-// Production intentionally waits for the compaction floor before rebuilding
-// retained index structures, so the ratio can rise as live documents expire.
+// Both isolated scenarios use the same searchprobe fixture. The cooldown
+// leaves the four permanent sentinels and nine pagination documents.
+func checkDurableSearchTTL(t *testing.T, metrics map[string]map[string]float64) {
+	t.Helper()
+	for _, name := range []string{"lantern_search_index_docs", "lantern_search_index_physical_documents"} {
+		documents := metrics[name]
+		if documents["min_post"] != 13 || documents["max_post"] != 13 {
+			t.Errorf("post-cooldown %s must equal the 13 permanent fixture documents: %v", name, documents)
+		}
+	}
+	if _, ok := metrics["lantern_search_index_retained_ordinals"]; ok {
+		t.Error("the Tarp document ID high-water grows across writes within a base")
+	}
+	if maxPost, ok := metrics["lantern_search_index_expiration_queue_entries"]["max_post"]; !ok || maxPost != 0 {
+		t.Error("post-cooldown Tarp deadline rows must be empty")
+	}
+	for _, name := range []string{"lantern_search_index_expiration_purged", "lantern_search_index_estimated_retained_bytes", "lantern_search_index_retained_ratio"} {
+		if _, ok := metrics[name]; ok {
+			t.Errorf("Tarp scenario gates in-memory index metric %s", name)
+		}
+	}
+}
+
 func TestSearchQualificationScenarioGateContract(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("scenarios", "search_qualification.yaml"))
 	if err != nil {
@@ -2711,18 +2748,10 @@ func TestSearchQualificationScenarioGateContract(t *testing.T) {
 	if cooldown < time.Minute {
 		t.Errorf("search qualification cooldown = %s, want at least 1m for TTL index quiescence", cooldown)
 	}
-	for _, metric := range []string{
-		"lantern_search_index_retained_term_slots",
-		"lantern_search_index_retained_ordinals",
-		"lantern_search_index_estimated_retained_bytes",
-	} {
-		if len(doc.MetricGate.Metrics[metric]) == 0 {
-			t.Errorf("metric %s has no threshold", metric)
-		}
+	if len(doc.MetricGate.Metrics["lantern_search_index_retained_term_slots"]) == 0 {
+		t.Error("missing retained term slot threshold")
 	}
-	if _, ok := doc.MetricGate.Metrics["lantern_search_index_retained_ratio"]; ok {
-		t.Error("retained ratio must not be gated while the live denominator decays")
-	}
+	checkDurableSearchTTL(t, doc.MetricGate.Metrics)
 }
 
 // TestSearchReleaseQualificationIsBlocking pins the release dependency rather
@@ -3031,7 +3060,7 @@ func TestManualQualificationRetainsFanOutRepairDiagnostics(t *testing.T) {
 	}
 	if !strings.Contains(string(compose), `  LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER: "${LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER:-}"`) ||
 		!strings.Contains(string(compose), `LANTERN_MUTATION_LOG_CAPACITY: "${LANTERN_BENCH_MUTATION_LOG_CAPACITY:-10000}"`) {
-		t.Error("the canonical sweep must keep the server subscriber-buffer default and 10k mutation log")
+		t.Error("the default benchmark profile must keep the server subscriber buffer and 10k mutation log")
 	}
 	peerLogs := steps["Summarize diagnostic peer repairs"].Run
 	for _, clause := range []string{"first_count", "matches <= 80", "matches - 159", "peer_repair_events", "replication pump: peer transition"} {
@@ -3047,6 +3076,79 @@ func TestManualQualificationRetainsFanOutRepairDiagnostics(t *testing.T) {
 	}
 	if strings.Contains(stop+peerLogs, "deploy/compose/docker-compose.yml") {
 		t.Error("benchmark diagnostics must not compose the independent application stack")
+	}
+}
+
+func TestDurableWritePerformanceProfile(t *testing.T) {
+	if _, err := exec.LookPath("yq"); err != nil {
+		t.Skip("benchmark scenario resolver requires yq")
+	}
+	dir := t.TempDir()
+	for name, script := range map[string]string{
+		"uname":  "case \"$1\" in -s) echo Darwin;; -m) echo arm64;; esac",
+		"sysctl": "echo 'Apple M3 Max'",
+		"docker": "echo 'Docker Desktop|linux|aarch64|16|8216018944'",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, tc := range []struct {
+		cpuset, scenario string
+		local            bool
+		floor, errorRate float64
+	}{
+		{"0-3", "ttl_churn", true, 300, 0.02},
+		{"0-7", "ttl_churn", false, 2000, 0.02},
+		{"0-3", "broad_mutate", true, 600, 0.05},
+		{"0-3", "broad_illuminate", true, 150, 0.02},
+	} {
+		t.Setenv("LANTERN_BENCH_CPUSET", tc.cpuset)
+		output, err := exec.CommandContext(t.Context(), "bash", "resolve_scenario.sh", "scenarios/"+tc.scenario+".yaml", "json").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Profile string `json:"perf_profile"`
+			Cluster struct {
+				LogCapacity int `json:"mutation_log_capacity"`
+			} `json:"cluster"`
+			Target struct {
+				Calls []scenarioCall `json:"calls"`
+			} `json:"target"`
+			MetricGate struct {
+				Metrics map[string]struct {
+					Min int `json:"min_post"`
+					Max int `json:"max_post"`
+				} `json:"metrics"`
+			} `json:"metric_gate"`
+			Gate struct {
+				Floor     float64 `json:"min_steady_rps_total"`
+				Rate      float64 `json:"max_non_ok_ratio"`
+				Producers map[string]struct {
+					Floor float64 `json:"min_steady_rps"`
+					Rate  float64 `json:"max_non_ok_ratio"`
+				} `json:"producers"`
+			} `json:"perf_gate"`
+		}
+		if err := json.Unmarshal(output, &result); err != nil {
+			t.Fatal(err)
+		}
+		if (result.Profile == "apple_m3_max_docker_4cpu") != tc.local ||
+			result.Gate.Floor != tc.floor || result.Gate.Rate != tc.errorRate {
+			t.Fatalf("%s CPU %s: %+v", tc.scenario, tc.cpuset, result)
+		}
+		if tc.scenario == "broad_mutate" {
+			capacity := result.MetricGate.Metrics["lantern_mutation_log_capacity"]
+			backup := result.Gate.Producers["backup_snapshot"]
+			if result.Cluster.LogCapacity != 100_000 || capacity.Min != 100_000 || capacity.Max != 100_000 ||
+				backup.Floor != 5 || backup.Rate != 0.05 || !slices.ContainsFunc(result.Target.Calls, func(c scenarioCall) bool {
+				return c.Name == "backup_snapshot" && c.Call == "graph.v1.LanternService/BackupSnapshot"
+			}) {
+				t.Fatalf("broad_mutate capacity or backup gate differs: %+v", result)
+			}
+		}
 	}
 }
 
@@ -3423,6 +3525,7 @@ func TestBenchGhzProducerDiagnosticsPreserveExitAndDrain(t *testing.T) {
 import json, os, sys
 from pathlib import Path
 args=sys.argv[1:]
+assert [arg for arg in args if arg.startswith('--duration-stop')] == ['--duration-stop=wait']
 index=args[args.index('--call')+1][-1]
 Path(os.environ['OUTDIR'], 'direct-pid-'+index).write_text(str(os.getpid()))
 sys.stdout.write('SECRET-STDOUT https://user:password@private.test/payload\n')

@@ -9,13 +9,7 @@
 # nine more calls there would re-split every call's rps and invalidate that
 # tuning. Keeping the new surface in its own scenario preserves broad_rw's
 # math and gives the edge/delete/backup paths their own, independently-sized
-# gate. The release driver reuses ONE compose stack across scenarios, so this
-# file is deliberately self-contained: it owns the `m-*` keyspace exclusively
-# (disjoint from broad_rw's `k-*`/`kb-*`/`del-*` and backup_under_load's
-# `bk-*`), every Delete* path targets a monotonic no-op space, and
-# DeleteVerticesByPrefix uses a per-request unique prefix so it can never wipe
-# another scenario's working set. See release-scenarios.txt's self-contained
-# rule.
+# gate. The scenario owns its fresh cluster and its `m-*` working set.
 #
 # Coverage (9-way fan-out) — the RPCs broad_rw does NOT exercise:
 #   PutEdge, GetEdge, PutEdges, AddEdges, DeleteEdge, DeleteEdges,
@@ -27,6 +21,10 @@
 #           that GetEdge reads back (keeping GetEdge's status codes OK rather
 #           than NotFound) and that BackupSnapshot streams. Keep it first.
 name: broad_mutate
+cluster:
+  # Measure mixed public RPC availability with the serving default. The
+  # smaller benchmark ring deliberately forces relay gaps during churn.
+  mutation_log_capacity: 100000
 phases:
   warmup:   { duration: 15s, concurrency: 16, rps: 1000 }
   steady:   { duration: 2m,  concurrency: 16, rps: 3600 }
@@ -105,7 +103,8 @@ target:
     #     endpoints match the prefix — hence head "m-h"). The streaming
     #     serialiser must not accumulate heap proportional to the number of
     #     backup calls; the leak gate below is the regression guard.
-    - call: graph.v1.LanternService/BackupSnapshot
+    - name: backup_snapshot
+      call: graph.v1.LanternService/BackupSnapshot
       data_template: |
         {"vertexPrefix":"m-"}
 # Heap profile: every write path here is bounded. The edge SET paths (call[0],
@@ -120,6 +119,9 @@ target:
 leak_gate:
   goroutine_max_delta: 40
   heap_alloc_max_delta_mb: 128
+metric_gate:
+  metrics:
+    lantern_mutation_log_capacity: { min_post: 100000, max_post: 100000 }
 # Floors from the 2026-06-29 → 2026-07-03 nightly baselines: aggregate steady
 # rps 3067–3202, non-OK 5–5528 of ~528k calls (the BackupSnapshot stream's
 # iteration accounting makes the non-OK count spiky — hence the looser ratio
@@ -129,3 +131,10 @@ leak_gate:
 perf_gate:
   min_steady_rps_total: 1500
   max_non_ok_ratio: 0.05
+  producers:
+    # At least 4.75 successful streams/s over the steady window, even if
+    # the other eight producers are all fast and successful.
+    backup_snapshot: { min_steady_rps: 5, max_non_ok_ratio: 0.05 }
+perf_profiles:
+  apple_m3_max_docker_4cpu:
+    min_steady_rps_total: 600

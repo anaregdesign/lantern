@@ -256,10 +256,9 @@ func (r *ServingRuntime) SearchIndexStats(ctx context.Context) search.IndexMemor
 	return stats
 }
 
-// advance publishes an incremental derived cut before selecting it in
-// Graph. Holding the reader gate keeps new captures from opening the old
-// handle after the derived footer has changed.
-func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, id uint64, analyzer search.Analyzer, scorer search.Scorer, budget search.Budget, opts ...search.IndexOption) error {
+// publishBase excludes new Search captures and holds local write admission
+// until the derived footer, durable Graph selector and reader handle agree.
+func (reader *tarpDiskSearchReader) publishBase(ctx context.Context, publish func() error) error {
 	release, err := reader.holdAdmission(ctx)
 	if err != nil {
 		return err
@@ -267,35 +266,46 @@ func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphsto
 	defer release()
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
-	view, err := graph.Read()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = view.Close() }()
-	index := reader.base.Load()
-	if index == nil {
-		return search.ErrIndexIncomplete
-	}
-	previous := index.Source()
-	now := time.Now()
-	input, err := captureTarpDiskSearchInput(ctx, view, previous.Corpus, previous.Fingerprint, now, reader.project)
-	if err != nil {
-		return err
-	}
-	deadline := index.NextDeadline()
-	if input.source.Sequence == previous.Sequence && input.source.Digest == previous.Digest && (deadline.IsZero() || now.Before(deadline)) {
+	return publish()
+}
+
+// advance returns the published reference, or a zero reference if the base
+// is already current. The worker reclaims the journal after publication.
+func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, id uint64, analyzer search.Analyzer, scorer search.Scorer, budget search.Budget, opts ...search.IndexOption) (tarpSearchBaseRef, error) {
+	var published tarpSearchBaseRef
+	err := reader.publishBase(ctx, func() error {
+		view, err := graph.Read()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = view.Close() }()
+		index := reader.base.Load()
+		if index == nil {
+			return search.ErrIndexIncomplete
+		}
+		previous := index.Source()
+		now := time.Now()
+		input, err := captureTarpDiskSearchInput(ctx, view, previous.Corpus, previous.Fingerprint, now, reader.project)
+		if err != nil {
+			return err
+		}
+		deadline := index.NextDeadline()
+		if input.source.Sequence == previous.Sequence && input.source.Digest == previous.Digest && (deadline.IsZero() || now.Before(deadline)) {
+			return nil
+		}
+		ref := tarpSearchBaseRef{ID: id, Source: input.source}
+		current, err := index.AdvanceDiskBase(ctx, input.source, input.changes(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys), budget)
+		if err != nil {
+			return err
+		}
+		if err := selectTarpSearchBase(ctx, graph, derived, ref, analyzer, scorer, reader.maxChangeBytes, reader.maxChangeKeys, opts...); err != nil {
+			return err
+		}
+		reader.base.Store(current)
+		published = ref
 		return nil
-	}
-	ref := tarpSearchBaseRef{ID: id, Source: input.source}
-	current, err := index.AdvanceDiskBase(ctx, input.source, input.changes(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys), budget)
-	if err != nil {
-		return err
-	}
-	if err := selectTarpSearchBase(ctx, graph, derived, ref, analyzer, scorer, reader.maxChangeBytes, reader.maxChangeKeys, opts...); err != nil {
-		return err
-	}
-	reader.base.Store(current)
-	return reclaimTarpSearchChanges(ctx, graph, ref)
+	})
+	return published, err
 }
 
 func checkTarpSearchTime(ctx context.Context, snapshot *tarp.Snapshot, generation uint64, at time.Time) error {

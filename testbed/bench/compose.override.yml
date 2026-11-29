@@ -14,7 +14,8 @@ x-lantern-bench-env: &lantern-bench-env
   # size. At 5k RPS for 5min the steady-state phase generates ~1.5M ops,
   # so a 10k ring overflows ~150x — exercising gap-fill / snapshot paths
   # while keeping legitimate ring retention well under the leak_gate
-  # heap budget. See issue #254.
+  # heap budget. broad_mutate explicitly selects the serving default to
+  # measure concurrent public backups. See issue #254.
   LANTERN_MUTATION_LOG_CAPACITY: "${LANTERN_BENCH_MUTATION_LOG_CAPACITY:-10000}"
   # Inherit only when explicitly set by a diagnostic; otherwise keep the
   # server default, including future default changes.

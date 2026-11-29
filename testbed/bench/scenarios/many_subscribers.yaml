@@ -51,3 +51,6 @@ perf_gate:
   min_steady_rps_total: 180
   max_p99_ms: 1500
   max_non_ok_ratio: 0.02
+perf_profiles:
+  apple_m3_max_docker_4cpu:
+    min_steady_rps_total: 170

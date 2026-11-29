@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/search"
 	graphv1 "github.com/anaregdesign/lantern/pb/graph/v1"
+	client "github.com/anaregdesign/lantern/sdks/go"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -221,18 +223,15 @@ func prepareEdgeAdd(ctx context.Context, endpoints []receiptEndpoint, token stri
 	if err := validateEdgeSetupManifest(manifest); err != nil {
 		return nil, err
 	}
+	seedStart := time.Now()
+	var acceptedBatches, acceptedVertices, budgetRejections int
 	origin := endpoints[0].client.(edgeSetupClient)
 	err = walkEdgeSetupBatches(manifest, func(keys []string) error {
 		vertices := make([]*graphv1.Vertex, len(keys))
 		for i, key := range keys {
 			vertices[i] = edgeSetupVertex(key)
 		}
-		rpcCtx, cancel := context.WithTimeout(ctx, requestTimeout)
-		response, err := origin.PutVertices(rpcCtx, authorizedRequest(&graphv1.PutVerticesRequest{Vertices: vertices, IfAbsent: true}, token))
-		if err == nil {
-			err = rpcCtx.Err()
-		}
-		cancel()
+		response, err := seedEdgeSetupBatch(ctx, origin, vertices, token, requestTimeout, &budgetRejections)
 		if err != nil {
 			return fmt.Errorf("seed edge fixture vertices: %w", err)
 		}
@@ -244,15 +243,55 @@ func prepareEdgeAdd(ctx context.Context, endpoints []receiptEndpoint, token stri
 				return errors.New("edge fixture PutVertices did not return APPLIED_AND_LIVE")
 			}
 		}
+		acceptedBatches++
+		acceptedVertices += len(vertices)
 		return nil
 	})
+	fmt.Fprintf(os.Stderr, "edge_fixture_seed elapsed_ms=%d accepted_batches=%d accepted_vertices=%d disk_budget_rejections=%d\n",
+		time.Since(seedStart).Milliseconds(), acceptedBatches, acceptedVertices, budgetRejections)
 	if err == nil {
+		verifyStart := time.Now()
 		err = verifyEdgeSetup(ctx, endpoints, token, requestTimeout, manifest)
+		fmt.Fprintf(os.Stderr, "edge_fixture_verify elapsed_ms=%d success=%t\n", time.Since(verifyStart).Milliseconds(), err == nil)
 	}
 	if err != nil {
 		return nil, err
 	}
 	return manifest, nil
+}
+
+// The authorized seed Put is outside both measured phases. Only a typed,
+// definite pre-commit disk Search admission rejection may await base refresh.
+// Ambiguous transport failures and every other response retain fail-fast behavior.
+func seedEdgeSetupBatch(
+	ctx context.Context, origin edgeSetupClient, vertices []*graphv1.Vertex, token string, timeout time.Duration, budgetRejections *int,
+) (*connect.Response[graphv1.PutVerticesResponse], error) {
+	delay := 50 * time.Millisecond
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rpcCtx, cancel := context.WithTimeout(ctx, timeout)
+		response, err := origin.PutVertices(rpcCtx, authorizedRequest(&graphv1.PutVerticesRequest{Vertices: vertices, IfAbsent: true}, token))
+		if err == nil {
+			err = rpcCtx.Err()
+		}
+		cancel()
+		if err == nil || !connect.IsWireError(err) || connect.CodeOf(err) != connect.CodeResourceExhausted ||
+			client.SearchFailureReason(err) != graphv1.SearchErrorReason_SEARCH_WORK_BUDGET_EXHAUSTED ||
+			client.SearchFailureWorkKind(err) != string(search.WorkDiskReadBytes) {
+			return response, err
+		}
+		(*budgetRejections)++
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, errors.Join(err, ctx.Err())
+		case <-timer.C:
+		}
+		delay = min(2*delay, 500*time.Millisecond)
+	}
 }
 
 func verifyEdgeSetup(ctx context.Context, endpoints []receiptEndpoint, token string, requestTimeout time.Duration, manifest *edgeSetupManifest) error {

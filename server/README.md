@@ -181,6 +181,22 @@ the existing startup and shutdown sequence.
 Tracing injects activation and protocol values; exporter destinations, TLS,
 headers and other standard options remain owned by the OpenTelemetry SDK.
 
+## Tarp storage budgets
+
+Each node opens its authoritative graph database and, when Search is enabled,
+a separate derived index database. Both use Tarp's default B+tree and value
+cache budgets, segment target, reusable file handles and BatchGet concurrency.
+With Tarp v0.17.0 each handle has a 128 MiB B+tree budget, a 128 MiB value
+cache budget, a 256 MiB segment target, up to 256 reusable handles and 16
+concurrent BatchGet reads. Allow for both handles and additional Go heap,
+replication and filesystem memory when sizing a node. These budgets grow
+with the workload. [Tarp storage limits](https://github.com/anaregdesign/tarp/blob/v0.17.0/README.md#limits)
+
+The graph allows 33 MiB records for a 32 MiB relay frame with framing, and
+Search allows 4 MiB records and indexed reopen for its rebuildable data.
+Graph backup and restore use the graph record limit. Generation installation
+retains its own bounded staging chunks.
+
 ## Environment variables
 
 The exhaustive, generated reference is [`docs/env.md`](../docs/env.md)
@@ -253,6 +269,13 @@ Replication-specific variables (`LANTERN_PEERS`, `LANTERN_MAX_REPLICATION_LAG`,
 anti-entropy intervals, etc.) are documented in
 [docs/replication.md](../docs/replication.md) and the runbook at
 [docs/ha-runbook.md](../docs/ha-runbook.md).
+
+OIDC public output reserves memory for each connection and in-flight request
+from a 2 GiB budget. Each request reserves space for decoding and encoding
+based on the configured receive and send caps. Larger caps can reduce admitted
+concurrency even for small messages. When sizing these settings, include the
+largest expected replication frame and monitor
+`lantern_public_output_request_capacity_refusals_total`.
 
 The receive and send caps are independent: a public request may fit
 `LANTERN_MAX_RECV_MSG_BYTES` while its mutation plus `SubscribeResponse`
@@ -330,18 +353,19 @@ runtime, process, and `grpc_server_*` collectors):
 | `lantern_search_work` | histogram | `kind`, `mode` | Deterministic work per attempt: query bytes/tokens/clauses/terms, dictionary visits, retained expansions, posting/position/expiration visits, candidate visits/skips. |
 | `lantern_search_rejections_total` | counter | `reason` | Rejected attempts split by bounded reason (`invalid_options`, capability/index state, admission, work budget, or `internal`). |
 | `lantern_search_index_docs` | gauge | — | Logical live index documents at the sampled time. |
-| `lantern_search_index_physical_documents` | gauge | — | Physical documents, including expired entries awaiting purge. |
-| `lantern_search_index_expired_documents` | gauge | — | Expired physical documents awaiting bounded query purge or background GC. |
-| `lantern_search_index_expiration_queue_entries` | gauge | — | Entries in the search expiration min-heap. |
-| `lantern_search_index_expiration_purged` | gauge | — | Cumulative documents removed by bounded query-time purge. |
-| `lantern_search_index_last_expiration_purge_duration_seconds` | gauge | — | Latest query-time expiration purge duration. |
+| `lantern_search_index_physical_documents` | gauge | — | Documents in the materialized index, including entries that have since expired. |
+| `lantern_search_index_expired_documents` | gauge | — | Expired documents still present in the materialized index. |
+| `lantern_search_index_expiration_queue_entries` | gauge | — | Materialized Tarp deadline rows or entries in the in-memory expiration heap. |
+| `lantern_public_output_request_capacity_refusals_total` | counter | — | Requests refused before RPC handling because the protected public output owner reached its request, stream or byte budget. |
+| `lantern_search_index_expiration_purged` | gauge | — | Documents removed by in-memory query-time purge. Tarp applies deadlines to each read cut and reports zero. |
+| `lantern_search_index_last_expiration_purge_duration_seconds` | gauge | — | Latest in-memory query-time purge duration. Tarp reports zero. |
 | `lantern_search_index_terms` | gauge | — | Logical live term count. |
 | `lantern_search_index_retained_term_slots` | gauge | — | Retained term-ID slots, including reusable tombstoned slots. |
-| `lantern_search_index_retained_ordinals` | gauge | — | Retained document ordinal high-water. |
+| `lantern_search_index_retained_ordinals` | gauge | — | Document ordinal high-water in the current base. Tarp allocates a fresh ID for each indexed document version and preserves the high-water on deletion. |
 | `lantern_search_index_postings` | gauge | — | Logical live posting count. |
 | `lantern_search_index_position_entries` | gauge | — | Logical live position-entry count. |
-| `lantern_search_index_estimated_live_bytes` | gauge | — | Estimated live index storage. |
-| `lantern_search_index_estimated_retained_bytes` | gauge | — | Estimated physical retained index storage. |
+| `lantern_search_index_estimated_live_bytes` | gauge | — | Estimated live in-memory index bytes. Tarp reports zero. |
+| `lantern_search_index_estimated_retained_bytes` | gauge | — | Estimated retained in-memory index bytes. Tarp reports zero. |
 | `lantern_search_index_retained_ratio` | gauge | — | Retained/live byte amplification (`retained / max(live, 1)`). |
 | `lantern_search_index_rebuild_count` | gauge | — | Completed index rebuilds. |
 | `lantern_search_index_last_rebuild_duration_seconds` | gauge | — | Latest rebuild duration. |

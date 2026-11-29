@@ -391,6 +391,7 @@ def validate_provenance(value, sha, image_ref, image_id, owner, receipt):
         spool = replica.get("graph_snapshot_spool")
         if receipt:
             require(spool is None, "receipt unexpectedly has graph staging")
+            require(replica.get("rpc_message_limit_bytes") == 4 << 20, "receipt RPC message caps differ")
         else:
             require(isinstance(spool, dict) and spool.get("runtime_user") == owner and
                     spool.get("mode") == "0700" and spool.get("read_write") is True and
@@ -770,7 +771,7 @@ class Qualification:
                      "AutoRemove": False, "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges:true"],
                      "Memory": 33554432, "NanoCpus": 250000000, "PidsLimit": 16,
                      "PidMode": "", "UTSMode": "", "UsernsMode": "", "PublishAllPorts": False,
-                     "VolumesFromCount": 0, "TmpfsCount": 0, "ConfigVolumeCount": 0,
+                     "VolumesFromCount": 0, "NoTmpfs": True, "ConfigVolumeCount": 0,
                      "DeviceCount": 0, "DeviceRequestCount": 0, "DeviceCgroupRuleCount": 0, "PortBindingCount": 0,
                      "BindCount": 0}
             if (set(profile) != set(fixed) | {"CapAdd", "Cmd", "RestartPolicy", "Mounts", "HostMounts"}
@@ -846,7 +847,10 @@ class Qualification:
         host_fields = ("NetworkMode", "ExtraHosts", "ReadonlyRootfs", "CapDrop", "SecurityOpt", "Sysctls",
                        "CpusetCpus", "NanoCpus", "Memory", "PidsLimit", "PortBindings", "Mounts", "Binds",
                        "Privileged", "AutoRemove", "PidMode", "IpcMode", "UTSMode", "UsernsMode", "RestartPolicy",
-                       "CapAdd", "Devices", "DeviceRequests", "DeviceCgroupRules", "VolumesFrom", "Tmpfs", "PublishAllPorts")
+                       "CapAdd", "Devices", "DeviceRequests", "DeviceCgroupRules", "VolumesFrom", "PublishAllPorts")
+        # Docker may omit Tmpfs when empty. Map lookup preserves actual mounts
+        # and yields JSON null for the omitted key even in strict inspect templates.
+        tmpfs = 'json (index .HostConfig "Tmpfs")'
         fixture = ('{"Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Image}},"RestartCount":{{json .RestartCount}},'
                    '"Config":{"Image":{{json .Config.Image}},"User":{{json .Config.User}},'
                    '"Entrypoint":{{json .Config.Entrypoint}},"Cmd":{{json .Config.Cmd}},"Labels":{' +
@@ -856,8 +860,8 @@ class Qualification:
                    ','.join('"' + key + '":{{json .State.' + key + '}}' for key in
                             ("Status", "Running", "Pid", "StartedAt", "OOMKilled", "ExitCode")) + '},"HostConfig":{' +
                    ','.join('"' + key + '":{{json .HostConfig.' + key + '}}' for key in host_fields) +
-                   '},"Mounts":{{json .Mounts}},"NetworkSettings":{"Networks":{{json .NetworkSettings.Networks}},'
-                   '"Ports":{{json .NetworkSettings.Ports}}}')
+                   ',"Tmpfs":{{' + tmpfs + '}}},"Mounts":{{json .Mounts}},"NetworkSettings":{"Networks":{{json .NetworkSettings.Networks}},'
+                   '"Ports":{{json .NetworkSettings.Ports}}}}')
         template = ('{{.Id}}|{{.Image}}|{{.Config.User}}|{{.State.Running}}|'
                     '{{index .Config.Labels "com.docker.compose.project"}}|'
                     '{{index .Config.Labels "com.docker.compose.service"}}|{{.HostConfig.CpusetCpus}}|'
@@ -875,7 +879,8 @@ class Qualification:
                     '"CapAdd":{{json .HostConfig.CapAdd}},"SecurityOpt":{{json .HostConfig.SecurityOpt}},'
                     '"Memory":{{json .HostConfig.Memory}},"NanoCpus":{{json .HostConfig.NanoCpus}},'
                     '"PidsLimit":{{json .HostConfig.PidsLimit}},'
-                    '"VolumesFromCount":{{len .HostConfig.VolumesFrom}},"TmpfsCount":{{len .HostConfig.Tmpfs}},'
+                    '"VolumesFromCount":{{len .HostConfig.VolumesFrom}},'
+                    '"NoTmpfs":{{eq (' + tmpfs + ') "null" "{}"}},'
                     '"ConfigVolumeCount":{{len .Config.Volumes}},"DeviceCount":{{len .HostConfig.Devices}},'
                     '"DeviceRequestCount":{{len .HostConfig.DeviceRequests}},'
                     '"DeviceCgroupRuleCount":{{len .HostConfig.DeviceCgroupRules}},"PidMode":{{json .HostConfig.PidMode}},'
@@ -1007,7 +1012,7 @@ class Qualification:
         require(re.fullmatch(r"[A-Za-z0-9._/:@-]+", self.prometheus_ref), "unexpected auxiliary image reference")
         for name in CANONICAL + RECEIPTS:
             path = self.source / "testbed/bench/scenarios" / (name + ".yaml")
-            self.tool("yq", "-o=json", ".", path, timeout=30)
+            self.tool("bash", "testbed/bench/resolve_scenario.sh", path, "json", timeout=30)
             self.documents[name] = read_json(self.evidence / self.state["steps"][-1]["log"])
         self.save()
 

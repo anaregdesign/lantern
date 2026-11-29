@@ -81,6 +81,9 @@ type generationWriter struct {
 	err   error
 }
 
+// Keep a generation chunk bounded independently of Tarp's physical segment target.
+const maxGenerationChunkBytes = 128<<20 - 64
+
 func (w *generationWriter) accepts(key, value []byte) bool {
 	if w.err != nil {
 		return false
@@ -94,7 +97,7 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 		return false
 	}
 	cost := uint64(len(key)) + uint64(len(value)) + 48
-	if cost > uint64(storageOptions().MaxRecordBytes) || cost > uint64(storageOptions().TargetSegmentBytes)-64-w.bytes {
+	if cost > uint64(storageOptions().MaxRecordBytes) || cost > maxGenerationChunkBytes-w.bytes {
 		w.err = fmt.Errorf("graphstore: oversized generation chunk: %w", tarp.ErrTooLarge)
 		return false
 	}
@@ -311,7 +314,8 @@ func (db *DB) reclaimLoop(ctx context.Context, initial layoutSample) {
 	defer close(db.reclaimDone)
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	layout := newLayoutSchedule(initial, time.Now(), 2*time.Minute, uint64(storageOptions().TargetSegmentBytes))
+	const minLayoutInputBytes = 128 << 20
+	layout := newLayoutSchedule(initial, time.Now(), 2*time.Minute, minLayoutInputBytes)
 	for {
 		select {
 		case <-ctx.Done():

@@ -6,6 +6,10 @@ x-protected-env: &protected-env
   LANTERN_MUTEX_PROFILE_FRACTION: "0"
   LANTERN_BLOCK_PROFILE_RATE: "0"
   LANTERN_BACKUP_RESTORE_ON_START: "false"
+  # Receipt RPCs and the 128-Vertex setup batches fit within this profile.
+  # Both public output reservations and private replication use these caps.
+  LANTERN_MAX_RECV_MSG_BYTES: "4194304"
+  LANTERN_MAX_SEND_MSG_BYTES: "4194304"
   LANTERN_RECEIPT_MAX_BYTES: "${LANTERN_BENCH_RECEIPT_MAX_BYTES:?receipt byte budget required}"
   LANTERN_RECEIPT_MAX_ENTRIES: "${LANTERN_BENCH_RECEIPT_MAX_ENTRIES:?receipt entry budget required}"
   LANTERN_RECEIPT_RETENTION: "${LANTERN_BENCH_RECEIPT_RETENTION:?receipt retention required}"

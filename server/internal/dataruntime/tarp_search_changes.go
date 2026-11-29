@@ -82,12 +82,17 @@ func stageTarpSearchChanges(b graphstore.Writer, gen uint64, cut tarpSearchCut, 
 	keys = slices.Clone(keys)
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
+	var chunkCapacity int
 	for _, key := range keys {
 		if key == "" || len(key) > searchChangeMaxKeyBytes {
 			// Some accepted graph effects cannot be represented by the
 			// Search index. Keep the graph commit and force a fresh base.
 			keys = nil
+			chunkCapacity = 0
 			break
+		}
+		if size := binary.MaxVarintLen64 + len(key); size <= searchChangeChunkBytes {
+			chunkCapacity = min(searchChangeChunkBytes, chunkCapacity+size)
 		}
 	}
 
@@ -100,7 +105,7 @@ func stageTarpSearchChanges(b graphstore.Writer, gen uint64, cut tarpSearchCut, 
 		h.Write([]byte("Lantern Search rebuild boundary 1"))
 	}
 	chunk := uint32(0)
-	payload := make([]byte, 0, searchChangeChunkBytes)
+	payload := make([]byte, 0, chunkCapacity)
 	writeChunk := func(data []byte) {
 		chunk++
 		b.Put(binary.BigEndian.AppendUint32(bytes.Clone(prefix), chunk), data)

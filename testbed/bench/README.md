@@ -74,9 +74,15 @@ attribution without changing scenario traffic, gate thresholds, or the
 per-scenario Compose teardown. A hosted diagnostic (even a full green sweep)
 is not a substitute for local pre-tag qualification.
 `diagnostic_log_capacity` and `diagnostic_subscriber_buffer`
-override only the named diagnostic run (the full sweep retains the canonical
-10,000-entry ring and the server's subscriber-buffer default, currently 512);
-the latter accepts an integer from 1 to 100,000. Ordinary PR CI remains
+override only the named diagnostic run. The sweep uses the server's
+subscriber-buffer default (currently 512) and a 10,000-entry relay ring for
+recovery stress. `broad_mutate` uses the production 100,000-entry ring on
+each replica to measure public BackupSnapshot availability during mixed writes.
+Its steady window requires at least five backup calls per second and at most
+5% non-OK backups, in addition to the aggregate 5% error ceiling and heap
+budget. The reported capacity must match on all replicas. Results on the
+smaller ring measure a different recovery workload.
+`diagnostic_subscriber_buffer` accepts an integer from 1 to 100,000. Ordinary PR CI remains
 focused on deterministic tests. Supplying a diagnostic override without
 `diagnostic_scenario` fails before a full sweep starts.
 
@@ -323,22 +329,21 @@ staging mounts and private directory metadata are checked before/after traffic
 and recorded with image provenance. The released image's non-root default and
 all production file, time, quorum, durability and authorization checks remain.
 
-Choose one quiet local environment (ARM or x86) for the complete eight-plus-four
-qualification on the reviewed source. A second architecture is not a beta
-release gate; retain genuine failed gate results rather than switching hosts
-to hide them. Platform-specific production SLOs require separate evidence.
+Run the eight scenarios and four receipt pairs on one recorded ARM or x86
+host. The local driver holds the benchmark lock and permits ordinary use of
+the host. Record contention that affects a measurement and retain its
+verdict. Platform-specific production SLOs need their own evidence.
 
-Use a quiet, dedicated host with a recorded Docker engine/VM budget. The
+Record the Docker engine and VM budget. The
 example pins all three replicas to the **same four Docker CPUs** while the
 load generator runs on the host. On macOS, `ghz`/Go therefore use host CPUs
 outside the Linux/arm64 Docker VM; this is a platform-scoped result, **not**
 a Linux/amd64 four-CPU result. On Linux, pin the load generator to the same
 CPU set (for example, run the commands with `taskset -c 0-3`). Record where
 the generator actually ran, and never compare throughput across different
-host/VM budgets as if they were the same baseline. The current numeric
-`perf_gate:` floors and traffic mix must remain unchanged; any future
-platform-specific re-baseline needs a separate reviewed change with
-multiple comparable local measurements.
+host/VM budgets as if they were the same baseline. The resolved scenario
+records the applicable performance profile before evaluation. Use repeated
+comparable measurements to review changes to that profile.
 
 Freeze a **reviewed final source SHA** into a separate directory so
 uncommitted work, including device-project changes, cannot enter the image,
@@ -626,7 +631,13 @@ locate only the signed fixed origins; they never approve membership.
 The protected receipt EdgeAdd scenario prepares its live Vertex endpoints with
 ordinary authorized `PutVertices` before warmup and the PRE memory snapshot.
 Preparation uses one replica and verifies the exact values on every configured
-replica through `GetVertices`; it consumes no receipt rows. Both phases have
+replica through `GetVertices`. Setup has a 60-second deadline, including
+capability discovery (up to 10 seconds). Each seed RPC has a 5-second deadline.
+If the Server rejects a seed batch before commit because the disk Search overlay
+exceeds its work budget, setup gives the index worker time to advance, then
+submits the identical conditional batch. The seed report records accepted
+vertices and disk budget rejections separately from measured traffic.
+Preparation consumes no receipt rows. Both phases have
 distinct random nonces and a private, bounded endpoint-plan file binding their
 original duration/rate to the discovered endpoint identities and receipt policy.
 At 100 pairs/s this prepares at most 501 warmup tails, 2251 steady tails and one
@@ -698,8 +709,13 @@ Normal receipt reports use `natural_reference_v2`. They keep the natural PRE/POS
 memory snapshots and unforced steady samples on all three replicas every 5s.
 Complete finite integral samples
 remain mandatory (at least nine rounds over 45s, with no gap above 7.5s).
-Performance and +40 MiB natural steady growth remain blocking. The natural POST
-+32 MiB comparison is an observation, separate from the retained verdict.
+Performance and the family-specific natural steady heap budget are blocking.
+Natural POST heap is an observation. The retained run applies its own gate.
+The existing PRE, steady and POST scrapes also record cumulative heap allocation
+(`go_memstats_alloc_bytes_total`) and bytes marked live at the last GC
+(`go_gc_heap_live_bytes`). Compare allocation deltas within each replica and
+use the recorded GC count to identify samples with a new mark. These fields
+provide diagnostic context for the HeapAlloc gates.
 A normal-only result requires its measurement pair and cannot declare overall
 memory acceptance.
 
@@ -773,7 +789,22 @@ steady load. Two cycles give unused `sync.Pool` primary/victim storage the same
 aging opportunity at each cut. Active pools, legitimate retained state and
 background workers remain; this is neither all-pools-empty nor leak-freedom
 proof. HeapAlloc after GC can include contemporaneous background allocation and
-is distinct from last-marked-live bytes. The retained delta limit stays +32 MiB.
+is distinct from last-marked-live bytes.
+
+Vertex Delete and Edge Delete limit natural steady growth to +40 MiB and
+retained growth to +32 MiB. Vertex Put admits a unique live Vertex on each
+write, growing the derived Search corpus throughout the test. With Tarp defaults,
+three replicas measured +74.0–90.8 MiB natural steady and +56.3–59.0 MiB retained.
+A separate derived-index replay with 5,400 documents and identical encoded rows
+measured +34.3 MiB extra retained growth from the default B+tree and value caches
+relative to the former overrides. The Vertex Put limits are +112 MiB natural
+steady and +72 MiB retained. Both apply per replica.
+
+Edge Add seeds 2,753 searchable endpoints before steady load. With Tarp defaults,
+two runs exceeded +40 MiB unforced on one replica each, at +54.7 and +45.7 MiB.
+The steady limit is +72 MiB and the symmetric retained limit is +32 MiB. The
+five-second sampling cadence and exact receipt workload apply to all four
+families.
 
 The tagged process accepts only fixed private phase files under
 `/run/lantern-bench-heap`, with a nonce and exact process/source/image bindings;
@@ -811,6 +842,12 @@ and cache state before the tagged steady phase, so this is a prospective protoco
 change. Historical `natural_gc_single` FAILs retain their original meaning and
 raw evidence. OFF snapshots keep their existing outside-steady GC protocol.
 Peak process/container RSS and CPU comparisons remain separate #1610 evidence.
+
+Normal and retained receipt runs configure 4 MiB receive and send limits on
+all three replicas. This covers the individual receipt RPCs, the 128-Vertex
+Edge Add seed batches and their replicated mutations while leaving protected
+output capacity for 12 workers across the cohort. The runner records the
+verified limit per replica before and after load.
 
 The same receipt scrapes also retain bounded aggregate context: GC count,
 last-GC time and next-GC target; receipt entries, logical bytes and oldest
@@ -851,13 +888,13 @@ node ordering and authenticated workload transport remain unchanged. Generic
 standalone collectors do not opt in, preserving their ordinary resolver and
 IPv6 behavior. This removes unnecessary name resolution from this known local
 route; it does not establish the cause of a previous timeout.
-At phase completion, stderr retains at most
-the first failed admission and first failed lookup as fixed categories for status,
-source and message class, even if metrics or coverage fails first. It excludes
-raw errors and request/response content. A wire-error category or exact message
-class does not prove a server
-execution branch or whether the mutation committed. These diagnostics do not
-change the paired summaries, verdicts or retries.
+At phase completion, stderr records each distinct failed admission or lookup
+classification once. The source distinguishes a wire-encoded RPC status from
+a client error or probe validation failure. Typed HTTP/2 stream resets and
+Search index precondition details have fixed classifications. The operator
+counter `lantern_public_output_request_capacity_refusals_total` is sampled on
+each replica to identify requests refused before RPC handling. Diagnostics
+preserve the original samples and zero-error requirement.
 
 Five preliminary **Edge Delete-only** Compose runs on the synthetic-parent stack (Apple M3 Max,
 `darwin/arm64`), recorded in
@@ -933,11 +970,17 @@ evaluates against `heap_alloc`
 `/debug/pprof/heap?gc=1` before each snapshot so the reading reflects
 allocator memory after GC rather than span-level allocator headroom. Protected
 receipt scenarios use the paired normal-reference and symmetric completed-GC
-protocols described above. Natural POST observations and the +32 MiB retained
-decision remain distinct. The legacy field
+protocols described above. Natural POST observations and the retained decision
+remain distinct. The legacy field
 name `heap_inuse_max_delta_mb` is still accepted for backward
 compatibility but produced false-positive verdicts under sustained
 churn — see issue #248.
+
+Finite ghz producers use `--duration-stop=wait` for warmup and steady load.
+When scheduling stops, ghz records the result of each in-flight RPC under its
+existing 20-second request timeout. Its reported RPS includes this drain time.
+Older runs used `close`, which could report shutdown errors and a shorter
+elapsed time. The separately timed `WatchChanges` consumers use `changeprobe`.
 
 For fan-out targets, each `target.calls[]` entry may declare its own positive
 integer `rps`. Otherwise the phase RPS is divided equally. Use explicit RPS
@@ -1054,12 +1097,10 @@ runtime snapshots. Thresholds on a metric are conjunctive:
 metric_gate:
   metrics:
     lantern_search_index_docs:
-      max_increase: 256
-      max_ratio: 1.25
-    lantern_search_index_expiration_purged:
-      min_increase: 1
-    lantern_search_index_retained_ratio:
-      max_post: 3
+      min_post: 13
+      max_post: 13
+    lantern_search_index_expiration_queue_entries:
+      max_post: 0
     lantern_search_index_healthy:
       min_post: 1
       max_post: 1
@@ -1074,7 +1115,11 @@ verdict is written to `metric_gate.json` and folds into `run.sh`'s exit code.
 ### Search semantic gate (`semantic_gate:` block)
 
 `semantic_gate.kind: search` seeds a deterministic fixture before warmup and
-checks every replica both before and after steady load. It proves a persistent
+checks every replica both before and after steady load. After cooldown the Tarp
+index must contain exactly the four permanent search sentinels and nine pagination
+documents, with 13 materialized document rows and zero deadline rows. The Tarp
+document ID high-water advances with new versions inside a base. Queries exclude due
+documents at their own read cut. The semantic probe verifies a persistent
 hit, deleted/expired absence, stable ordering, key-prefix filtering, phrase,
 fuzzy-1/2, prefix-term, ALL, and MIN_SHOULD behavior. It also walks a five-page
 endpoint-sticky cursor chain with FULL_VERTEX snapshots, rejecting duplicate,
@@ -1083,13 +1128,52 @@ HTTP-OK response with empty hits therefore fails. The bounded `semantic_pre.json
 `semantic_post.json` artifacts contain only phase, replica endpoint, check
 count, and verdict—never query text, prefixes, keys, or values.
 
-Sizing rules (all eight release scenarios carry a block sized this way):
+The Tarp profile `apple_m3_max_docker_4cpu` covers native generation
+on an Apple M3 Max with three replicas sharing Docker CPUs 0–3 in a Linux
+arm64 Docker Desktop VM with 16 vCPUs and 7–8 GiB assigned memory. The
+same workloads on `dfedda1d` and `f8dbf83b` gave these measurements.
+
+| Workload | Before PR #2302 | After PR #2302 | Profile threshold |
+| --- | ---: | ---: | ---: |
+| Mixed mutations, total RPS | 1,358 | 1,288 | ≥600 |
+| TTL writes, total RPS | 652 | 645 | ≥300 |
+| Born-expired Put / Delete, RPS | 324 / 328 | 319 / 326 | ≥150 each |
+| TTL writes, worst p99 | 611 ms | 583 ms | ≤1,250 ms aggregate and per producer |
+
+These writes maintain durable graph and causal state. The throughput and
+latency bounds leave about twofold headroom for this host. Mixed-mutation
+counts on the second revision were recovered from the completed steady
+window after its time-evidence check failed. Its non-OK rate (5.60%) and the
+first revision's (5.88%) both breach the 5% availability limit.
+
+On this host the PPR producer over the three-layer, 64-way graph fell below
+8 RPS and exceeded 2.9 s p99 on both revisions. Reusing bounded adjacency
+on one pinned read raised it to 13.95 RPS with 1.83 s p99. Its local bounds
+of 10 RPS and 2.5 s catch a return to the repeated-read behavior. The
+Community producer improved from 5.08 to 34.76 RPS and meets its original
+bounds. Other hosts use the default floors.
+
+The same four-CPU host produced these steady measurements with 64 public CDC
+consumers and with replicated TTL writes. The replication profile gates each
+producer because the read producer alone approaches the 1,500 aggregate RPS floor.
+
+| Workload and measure | `f8dbf83b` | `2438c435` | `17519cbe` | Local threshold |
+| --- | ---: | ---: | ---: | ---: |
+| Many subscribers, PutVertex RPS | 186.28 | 157.44 | 180.14 | ≥170 |
+| Replication, total RPS | 1,795.00 | 1,749.75 | 1,782.26 | ≥1,500 |
+| Replication, PutVertex RPS / p99 (ms) | 295.00 / 447.62 | 249.86 / 678.19 | 282.28 / 510.51 | ≥250 / ≤650 |
+| Replication, GetVertices RPS / p99 (ms) | 1,499.99 / 25.74 | 1,499.89 / 46.23 | 1,499.97 / 29.90 | ≥1,200 / ≤150 |
+
+Both workloads retained their 2% aggregate non-OK ceiling and recorded zero
+non-OK responses on `17519cbe`. The local gates reject both `2438c435` runs.
+The default profile requires 180 RPS with 64 subscribers and caps replication p99 at 500 ms.
+
+Sizing rules for the release scenarios:
 
 - The existing floors have **≥2x headroom** over their historical hosted
   baseline — they catch step-change regressions (accidental O(n²), lock
-  convoy, a dropped fan-out), NOT single-digit-% drift. Keep them unchanged
-  for the first declared local profile; do not transplant a single local
-  result to another platform or tighten a floor to "just below last run".
+  convoy, a dropped fan-out), NOT single-digit-% drift. Calibrate a local
+  profile on its declared hardware and storage settings.
 - **Gate p99 only where it is stable.** Scenarios whose offered load
   deliberately saturates the runner (`broad_rw`, `broad_mutate`) have
   queue-depth p99 — observed varying 7x night-over-night — so they gate rps

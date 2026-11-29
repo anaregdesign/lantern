@@ -65,6 +65,19 @@ func TestDiskExpiryUpdatesStatsAndVocabularyAtQueryCut(t *testing.T) {
 			}
 		}
 	}
+	// Querying at or after the deadline must leave the stored base and its
+	// earlier read cuts untouched. The gauges distinguish that base from the
+	// logical corpus at each sample.
+	for _, sample := range []struct {
+		at                time.Time
+		live, expiredDocs int
+	}{{deadline, 3, 2}, {source.Watermark, 5, 0}, {deadline, 3, 2}} {
+		stats, err := disk.InspectAtWithChanges(ctx, sample.at, nil)
+		if err != nil || stats.Documents != sample.live || stats.ExpiredDocuments != sample.expiredDocs ||
+			stats.PhysicalDocuments != 5 || stats.ExpirationQueueEntries != 2 || stats.ExpirationPurged != 0 {
+			t.Fatalf("index stats at %s = %+v, %v", sample.at, stats, err)
+		}
+	}
 	got, _, err := disk.SearchAt(ctx, "lantern", 10, nil, MatchOptions{}, false, Budget{MaxExpirationVisits: 1}, deadline)
 	if got != nil || !errors.Is(err, ErrBudgetExceeded) {
 		t.Fatalf("expiry cap returned %v, %v", got, err)

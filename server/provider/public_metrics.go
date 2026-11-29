@@ -32,6 +32,17 @@ func NewServingMetricsServer(config ObservabilityConfig, registry *prometheus.Re
 	}
 	server := NewMetricsServer(config, registry, gate, logger, certified)
 	if bound, ok := server.(*httpMetricsServer); ok {
+		if err := registry.Register(prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "lantern_public_output_request_capacity_refusals_total",
+			Help: "Public requests refused before RPC handling by the protected output request, stream or byte budget.",
+		}, func() float64 {
+			if runtime.output == nil {
+				return 0
+			}
+			return float64(runtime.output.RequestCapacityRefusals())
+		})); err != nil {
+			return nil, err
+		}
 		handler := bound.srv.Handler
 		bound.srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			if (req.URL.Path == "/readyz" || req.URL.Path == "/healthz/ready") && !runtime.Ready(req.Context()) {

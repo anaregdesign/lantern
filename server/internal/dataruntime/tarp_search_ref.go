@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -120,22 +121,11 @@ func reclaimTarpSearchChanges(ctx context.Context, graph *graphstore.DB, activat
 				done = true
 				return nil
 			}
-			// One original logical commit may contain many chunks. Its
-			// first-retained sequence advances with their atomic deletion.
-			prefix := tarpSearchSequencePrefix(gen, cut.first)
-			lower, upper := tarp.PrefixRange(prefix)
-			for key, err := range snapshot.KeysRange(ctx, lower, upper) {
-				if err != nil {
-					return err
-				}
-				if batch.Len() >= tarp.MaxWriteBatchEntries-2 {
-					// This is the one-record capacity reserved for the
-					// Search source row and the Graph manifest.
-					return errTarpSearchCut
-				}
-				batch.Delete(key)
+			// Reserve one entry each for the Search source and Graph manifest.
+			cut.first, err = stageTarpSearchReclaim(ctx, snapshot, batch, gen, cut.first, activated.Source.Sequence, tarp.MaxWriteBatchEntries-2)
+			if err != nil {
+				return err
 			}
-			cut.first++
 			batch.Put(tarpServiceKey(gen, tarpSearchSource), cut.encode())
 			done = cut.first > activated.Source.Sequence
 			return ctx.Err()
@@ -144,4 +134,39 @@ func reclaimTarpSearchChanges(ctx context.Context, graph *graphstore.DB, activat
 			return err
 		}
 	}
+}
+
+// stageTarpSearchReclaim deletes a prefix of whole covered sequences. Every
+// delete key has a fixed size, so even a full batch fits the Graph segment.
+func stageTarpSearchReclaim(ctx context.Context, snapshot *tarp.Snapshot, batch *tarp.WriteBatch, gen, first, through uint64, maxRows int) (uint64, error) {
+	lower := tarpSearchSequencePrefix(gen, first)
+	next := through + 1 // readTarpSearchCut rejects MaxUint64
+	upper := tarpSearchSequencePrefix(gen, next)
+	var keys [][]byte
+	var sequence uint64
+	var start int
+	for key, err := range snapshot.KeysRange(ctx, lower, upper) {
+		if err != nil {
+			return 0, err
+		}
+		if len(key) != len(lower)+4 {
+			return 0, errTarpSearchCut
+		}
+		seq := binary.BigEndian.Uint64(key[len(lower)-8:])
+		if seq != sequence {
+			sequence, start = seq, len(keys)
+		}
+		if len(keys) == maxRows {
+			if start == 0 {
+				return 0, errTarpSearchCut // One sequence exceeds an entire batch.
+			}
+			next, keys = seq, keys[:start]
+			break
+		}
+		keys = append(keys, key)
+	}
+	for _, key := range keys {
+		batch.Delete(key)
+	}
+	return next, ctx.Err()
 }

@@ -124,7 +124,9 @@ func TestNaturalReferenceSeparatesAdvisoryPostFromMandatoryChecks(t *testing.T) 
 const testRuntimeObservations = "go_gc_duration_seconds_count 7\n" +
 	"go_memstats_last_gc_time_seconds 1720000000.125\n" +
 	"go_memstats_next_gc_bytes 209715200\n" +
-	"lantern_receipt_entries 8\n" +
+	"go_memstats_alloc_bytes_total 3.145728e+08\n" +
+	"go_gc_heap_live_bytes 52428800\n" +
+	"lantern_public_output_request_capacity_refusals_total 3\nlantern_receipt_entries 8\n" +
 	"lantern_receipt_bytes 2048\n" +
 	"lantern_receipt_oldest_deadline_seconds 1720003600.5\n" +
 	"lantern_mutation_log_capacity 10000\n" +
@@ -264,6 +266,7 @@ func TestSampleSteadyMetricsScrapesAllThreeReplicas(t *testing.T) {
 				t.Fatalf("round %d replica %d = %+v", i, j, value)
 			}
 			if value.Metrics == nil || value.Metrics.GCCount != 7 || value.Metrics.LastGCTimeSeconds != 1720000000.125 ||
+				value.Metrics.TotalAllocBytes != 314572800 || value.Metrics.LastMarkedLiveBytes != 52428800 ||
 				value.Metrics.ReceiptEntries != 8 || value.Metrics.MutationLogFillRatio != 0.25 {
 				t.Fatalf("round %d replica %d observations = %+v", i, j, value.Metrics)
 			}
@@ -2020,5 +2023,19 @@ func TestPairedProtocolRejectsChangedThresholdsAndMissingGCInputs(t *testing.T) 
 	code := runReceiptLeakEvaluation([]string{"-pre", pre, "-post", post, "-steady", steady, "-duration", "45s", "-interval", "5s", "-max-goroutines", "15", "-max-heap-mb", "32", "-max-steady-heap-mb", "40", "-snapshot-protocol", benchheap.Protocol, "-out", out})
 	if code != 1 {
 		t.Fatalf("missing GC receipts returned%d", code)
+	}
+}
+
+func TestVertexPutNaturalMemoryBoundary(t *testing.T) {
+	pre, post, steady, samples := receiptLeakFixture(t)
+	retained, limit := receiptHeapBudget("receipt_vertex_put")
+	baseline := *testRuntimeSnapshots()[2].HeapAllocBytes
+	for extra := int64(0); extra <= 1; extra++ {
+		samples.Samples[4].Replicas[2].HeapAllocBytes = baseline + int64(limit)<<20 + extra
+		mustWriteReceiptArtifact(t, steady, samples)
+		got := evaluateReceiptLeakProtocol(pre, post, steady, 45*time.Second, 5*time.Second, 15, retained, limit, normalReceiptProtocol)
+		if (got.NaturalSteadyMemoryVerdict == "pass") != (extra == 0) {
+			t.Fatalf("bytes beyond Vertex Put budget = %d: %+v", extra, got)
+		}
 	}
 }

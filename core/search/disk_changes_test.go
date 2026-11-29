@@ -10,6 +10,68 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestDiskChangedPostingCapacityOnly(t *testing.T) {
+	term := preparedTerm{term: "receipt"}
+	term.fields[FieldKey] = preparedFieldTerm{frequency: 2, positions: []uint64{0, 3}}
+	term.fields[FieldValue] = preparedFieldTerm{frequency: 1, positions: []uint64{5}}
+	token := Token{Class: ClassWord, Term: term.term}
+	const positions = 3
+	charge := 256 + 64 + len(term.term) + 8*positions
+	for _, tc := range []struct {
+		name   string
+		start  int
+		budget Budget
+		want   WorkKind
+	}{
+		{name: "at byte limit", start: diskQueryOverlayBytes - charge},
+		{name: "position bytes exceed limit", start: diskQueryOverlayBytes - charge + 1, want: WorkDiskReadBytes},
+		{name: "posting visits exceed limit", budget: Budget{MaxPostingVisits: 1}, want: WorkPostingVisits},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, capacityOnly := range []bool{false, true} {
+				q := diskQuery{capacityOnly: capacityOnly, work: newWorkTracker(t.Context(), tc.budget)}
+				q.overlay = diskQueryOverlay{terms: make(map[Token]*diskOverlayTerm), bytes: tc.start}
+				err := q.addChangedPosting(1, ClassWord, term)
+				if tc.want != "" {
+					var exceeded *BudgetExceededError
+					if !errors.As(err, &exceeded) || exceeded.Kind != tc.want {
+						t.Fatalf("capacityOnly=%t: got %v, want budget %s", capacityOnly, err, tc.want)
+					}
+					continue
+				}
+				entry := q.overlay.terms[token]
+				if err != nil || q.overlay.bytes != diskQueryOverlayBytes || q.capacity.Postings != 2 || q.capacity.Positions != positions ||
+					q.work.stats.PostingVisits != 2 || entry.df[FieldKey] != 1 || entry.df[FieldValue] != 1 ||
+					(len(entry.postings) == 0) != capacityOnly {
+					t.Fatalf("capacityOnly=%t: capacity=%+v, bytes=%d, entry=%+v, err=%v", capacityOnly, q.capacity, q.overlay.bytes, entry, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkDiskChangedDocumentOverlay(b *testing.B) {
+	const key = "bench:receipt:0123456789abcdef:steady:4324"
+	doc := DiskDocument{Key: key, Document: Fields{{FieldKey, key}, {FieldValue, "receipt-bench"}}}
+	idx := NewInvertedIndex[string, Document](NewScriptAwareAnalyzer(), nil, strings.Compare, WithPositions())
+	prepared, _, err := idx.Prepare(doc.Document)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, name := range []string{"postings", "capacity"} {
+		b.Run(name, func(b *testing.B) {
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				q := diskQuery{capacityOnly: name == "capacity", work: newWorkTracker(ctx, Budget{})}
+				if err := q.addChangedDocument(1, doc, prepared); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestDiskSearchChangedPostimagesMatchDirectIndex(t *testing.T) {
 	ctx := t.Context()
 	source := diskTestSource()

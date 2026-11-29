@@ -13,6 +13,19 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func BenchmarkTarpSearchSingleKeyChange(b *testing.B) {
+	var batch tarp.WriteBatch
+	baseline := tarpSearchCut{epoch: 1, first: 1}
+	keys := []string{"bench:receipt:0123456789abcdef:steady:4324"}
+	b.ReportAllocs()
+	for b.Loop() {
+		batch.Reset()
+		if _, err := stageTarpSearchChanges(&batch, 1, baseline, [32]byte{}, keys); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestTarpSearchChangesFollowAtomicGraphCut(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

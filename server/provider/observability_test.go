@@ -10,6 +10,25 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+func TestPrometheusRegistryHeapMetrics(t *testing.T) {
+	families, err := NewPrometheusRegistry().Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"go_gc_heap_live_bytes": "GAUGE", "go_memstats_alloc_bytes_total": "COUNTER"}
+	for _, family := range families {
+		if typ, ok := want[family.GetName()]; ok {
+			if family.GetType().String() != typ || len(family.Metric) != 1 || len(family.Metric[0].Label) != 0 {
+				t.Fatalf("unexpected %s metric: %v", family.GetName(), family)
+			}
+			delete(want, family.GetName())
+		}
+	}
+	if len(want) > 0 {
+		t.Fatalf("missing heap metrics: %v", want)
+	}
+}
+
 // TestMetricsMux exercises metrics and readiness through the HTTP mux.
 func TestMetricsMux(t *testing.T) {
 	t.Run("ReadinessSingleInstance", func(t *testing.T) {

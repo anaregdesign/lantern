@@ -137,13 +137,10 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 				next[origin] = seq + 1
 			}
 		} else {
-			retained := h.svc.log.RetainedEntries()
-			if validateRetainedOriginResume(next, frontier, retained) != nil {
+			fromLocal, openErr = retainedResumeStart(next, frontier, h.svc.log.RetainedEntries(), fromLocal)
+			if openErr != nil {
 				openErr = changeGapError()
 				return
-			}
-			if len(retained) > 0 {
-				fromLocal = retained[0].Seq
 			}
 		}
 		// No policy, projection or value lookup inside dispatcher's subsMu.

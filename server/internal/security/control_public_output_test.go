@@ -171,7 +171,7 @@ func TestCurrentPublicOutputDefaultCapacityReleasesIdleConnection(t *testing.T) 
 		ctx := context.WithValue(request.Context(), currentOutputConnectionKey{}, connections[3])
 		p.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })).ServeHTTP(destination, request.WithContext(ctx))
 	}()
-	if called || destination.Flushed || destination.Body.Len() != 0 || len(destination.Header()) != 0 || p.active != 3 {
+	if called || destination.Flushed || destination.Body.Len() != 0 || len(destination.Header()) != 0 || p.active != 3 || p.RequestCapacityRefusals() != 2 {
 		t.Fatal("capacity refusal entered output or leaked a request reservation")
 	}
 	t.Logf(`current_output_capacity:{"reason":"pool","connections":%d,"active_requests":%d,"reserved_bytes":%d,"requested_bytes":%d,"pool_bytes":%d}`,

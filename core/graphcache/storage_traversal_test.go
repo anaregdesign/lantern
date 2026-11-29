@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -157,7 +158,7 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 		if err := rows.PutVertex(writer, gen, "origin", graphstore.Vertex[string]{Value: "seed"}); err != nil {
 			return err
 		}
-		// More neighbors than the stored PPR's normalization buffer.
+		// A moderately wide row linked back to the seed exercises repeated pushes.
 		for i := range 40 {
 			key := fmt.Sprintf("head:%02d", i)
 			weight := float32(i%3 + 1)
@@ -268,18 +269,25 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 			if err != nil || !maps.Equal(want.Vertices, got.Vertices) || !maps.Equal(want.Edges["origin"], got.Edges["origin"]) {
 				t.Fatalf("stored PageRank=%v err=%v, want %v", got, err, want)
 			}
-			want, wantExpires, err = ram.LocalCommunityContext(ctx, "origin", 10, DefaultPPRAlpha, DefaultPPREpsilon, tc.weighting, keep)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, gotExpires, err = newReader().Community(ctx, "origin", "head:", 10, DefaultPPRAlpha, DefaultPPREpsilon)
-			if err != nil || !maps.Equal(want.Vertices, got.Vertices) || !maps.EqualFunc(want.Edges, got.Edges, maps.Equal) ||
-				!maps.EqualFunc(wantExpires, gotExpires, func(a, b map[string]time.Time) bool { return maps.EqualFunc(a, b, time.Time.Equal) }) {
-				t.Fatalf("stored Community=%v %v err=%v, want %v %v", got, gotExpires, err, want, wantExpires)
-			}
-			for key := range got.Vertices {
-				if key != "origin" && got.Edges[key]["origin"] <= 0 {
-					t.Fatalf("induced community omitted the edge from %s to the prefix-exempt seed", key)
+			// With no prefix the sweep reuses the push rows. With "head:" it
+			// has to add the otherwise excluded edges back to the seed.
+			for _, filter := range []struct {
+				prefix string
+				keep   func(string) bool
+			}{{"", nil}, {"head:", keep}} {
+				want, wantExpires, err = ram.LocalCommunityContext(ctx, "origin", 10, DefaultPPRAlpha, DefaultPPREpsilon, tc.weighting, filter.keep)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, gotExpires, err = newReader().Community(ctx, "origin", filter.prefix, 10, DefaultPPRAlpha, DefaultPPREpsilon)
+				if err != nil || !maps.Equal(want.Vertices, got.Vertices) || !maps.EqualFunc(want.Edges, got.Edges, maps.Equal) ||
+					!maps.EqualFunc(wantExpires, gotExpires, func(a, b map[string]time.Time) bool { return maps.EqualFunc(a, b, time.Time.Equal) }) {
+					t.Fatalf("stored Community prefix %q=%v %v err=%v, want %v %v", filter.prefix, got, gotExpires, err, want, wantExpires)
+				}
+				for key := range got.Vertices {
+					if key != "origin" && got.Edges[key]["origin"] <= 0 {
+						t.Fatalf("induced community omitted the edge from %s to the seed", key)
+					}
 				}
 			}
 		})
@@ -304,4 +312,111 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A hub and a single long head both exceed the normalization buffer. They
+// reuse the sum while streaming propagation. A smaller row reuses both.
+func TestStoredPageRankRowReuse(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	heads := map[string][]string{"small": {"a", "b", "c"}, "long": {strings.Repeat("v", maxStoredPPRRowBytes)}}
+	for i := range maxStoredPPRNeighbors + 1 {
+		heads["hub"] = append(heads["hub"], fmt.Sprintf("vertex:%03d", i))
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for tail, keys := range heads {
+			for _, key := range append([]string{tail}, keys...) {
+				if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: "v"}); err != nil {
+					return err
+				}
+			}
+			for _, key := range keys {
+				if err := putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string]{Tail: tail, Head: key}, graphstore.Edge{}, graphstore.Source{Weight: 1}); err != nil {
+					return err
+				}
+			}
+		}
+		return rows.MarkIncomingEdgeIndex(w, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cut, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cut.Close()
+	reader := NewStoredTraversal(rows, cut, time.Now(), nil, PPRWorkBudget{})
+	if err := reader.loadTopology(); err != nil {
+		t.Fatal(err)
+	}
+
+	for tail, keys := range heads {
+		t.Run(tail, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cache := storedPPRCache{rows: make(map[string]storedPPRRow), bytesLeft: maxStoredPPRBytes}
+			calls := 0
+			visit := func(n uint64) error {
+				if int(n) != len(keys) {
+					t.Fatalf("charged %d logical edges, want %d", n, len(keys))
+				}
+				calls++
+				return nil
+			}
+			row, err := reader.readPageRankRow(ctx, tail, "", visit, &cache)
+			if err != nil || row.degree != len(keys) || row.weight != float64(len(keys)) {
+				t.Fatalf("normalization: degree=%d weight=%v error=%v", row.degree, row.weight, err)
+			}
+			left := reader.readLeft
+			row, err = reader.readPageRankRow(ctx, tail, "", visit, &cache)
+			if err != nil || reader.readLeft != left || calls != 2 {
+				t.Fatalf("cached normalizer: reads=%d visits=%d error=%v", left-reader.readLeft, calls, err)
+			}
+			index := 0
+			for edge, err := range row.edges {
+				if err != nil || index >= len(keys) || edge.head != keys[index] || edge.weight != 1 {
+					t.Fatalf("propagation at %d: %+v %v", index, edge, err)
+				}
+				index++
+			}
+			if index != len(keys) || (reader.readLeft == left) != (tail == "small") {
+				t.Fatalf("propagation: got %d neighbors, %d physical reads", index, left-reader.readLeft)
+			}
+			rejected := errors.New("logical budget exhausted")
+			if _, err := reader.readPageRankRow(ctx, tail, "", func(uint64) error { return rejected }, &cache); !errors.Is(err, rejected) {
+				t.Fatalf("cached budget error = %v", err)
+			}
+			cancel()
+			var replayErr error
+			for _, replayErr = range row.edges {
+				break
+			}
+			if !errors.Is(replayErr, context.Canceled) {
+				t.Fatalf("replaying after cancellation: %v", replayErr)
+			}
+		})
+	}
+	cache := storedPPRCache{rows: make(map[string]storedPPRRow), bytesLeft: len("small")}
+	visit := func(uint64) error { return nil }
+	if _, err := reader.readPageRankRow(ctx, "small", "", visit, &cache); err != nil || len(cache.rows) != 0 {
+		t.Fatalf("out of cache bytes: %d retained rows, %v", len(cache.rows), err)
+	}
+	cache.bytesLeft = maxStoredPPRBytes
+	for i := range maxStoredPPRRows {
+		cache.rows[fmt.Sprint(i)] = storedPPRRow{}
+	}
+	if _, err := reader.readPageRankRow(ctx, "small", "", visit, &cache); err != nil || len(cache.rows) != maxStoredPPRRows {
+		t.Fatalf("out of cache rows: %d retained rows, %v", len(cache.rows), err)
+	}
 }

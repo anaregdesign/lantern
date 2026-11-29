@@ -167,6 +167,7 @@ type diskQuery struct {
 	capacity     diskCapacity
 	overlay      diskQueryOverlay
 	keepVersions bool
+	capacityOnly bool // Admission and inspection charge every posting but need only its document frequencies.
 }
 
 func (q *diskQuery) read(key []byte) ([]byte, error) {
