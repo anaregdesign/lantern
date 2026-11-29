@@ -388,7 +388,8 @@ def _ntp_binding(root, entry, value, network, expected, service, initial):
     environment = raw("image_environment", "image-environment.json", 4096)
     env_keys = {"PATH", "LANTERN_DEFAULT_TTL_SECONDS", "LANTERN_PORT", "LANTERN_METRICS_ADDR", "LANTERN_LOG_FORMAT",
                 "LANTERN_LOG_LEVEL", "LANTERN_VERSION", "LANTERN_COMMIT"}
-    need(type(environment) is list and all(type(x) is str and "=" in x and x.split("=", 1)[0] in env_keys
+    need(type(environment) is list and all(type(x) is str and "=" in x
+         and (x.split("=", 1)[0] in env_keys or x == "LANTERN_DATA_DIR=/var/lib/lantern/runtime/graph")
          and not any(ord(c) < 32 or ord(c) == 127 for c in x) for x in environment)
          and len({x.split("=", 1)[0] for x in environment}) == len(environment), "time source utility environment differs")
     created = raw("probe_created", "probe-created.json")

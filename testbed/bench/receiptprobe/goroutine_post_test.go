@@ -153,7 +153,7 @@ type goroutineResponseBody struct {
 func (b *goroutineResponseBody) Close() error { b.closed = true; return b.closeErr }
 
 func TestGoroutinePostSingleScrapeProjection(t *testing.T) {
-	runtime := "go_goroutines 50\ngo_memstats_heap_alloc_bytes 100\ngo_gc_duration_seconds_count 1\ngo_memstats_next_gc_bytes 200\nlantern_receipt_entries 1\nlantern_receipt_bytes 100\nlantern_mutation_log_capacity 10000\nlantern_mutation_log_evicted_total 0\ngo_memstats_last_gc_time_seconds 1\nlantern_receipt_oldest_deadline_seconds 2\nlantern_mutation_log_fill_ratio 0.1\n"
+	runtime := "go_goroutines 50\ngo_memstats_heap_alloc_bytes 100\ngo_gc_duration_seconds_count 1\ngo_memstats_next_gc_bytes 200\nlantern_public_output_request_capacity_refusals_total 0\nlantern_receipt_entries 1\nlantern_receipt_bytes 100\nlantern_mutation_log_capacity 10000\nlantern_mutation_log_evicted_total 0\ngo_memstats_last_gc_time_seconds 1\nlantern_receipt_oldest_deadline_seconds 2\nlantern_mutation_log_fill_ratio 0.1\n"
 	for _, failClose := range []bool{false, true} {
 		body := &goroutineResponseBody{Reader: strings.NewReader(runtime + goroutineTestPassive())}
 		if failClose {

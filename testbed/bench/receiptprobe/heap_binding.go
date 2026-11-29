@@ -568,9 +568,13 @@ func validateRetainedMount(root, phase string, index int, node retainedHeapNode,
 			return bad
 		}
 		envSeen := map[string]bool{}
+		allowed := map[string]bool{
+			"PATH": true, "LANTERN_DEFAULT_TTL_SECONDS": true, "LANTERN_PORT": true, "LANTERN_METRICS_ADDR": true,
+			"LANTERN_LOG_FORMAT": true, "LANTERN_LOG_LEVEL": true, "LANTERN_VERSION": true, "LANTERN_COMMIT": true,
+		}
 		for _, v := range environment {
 			key, _, found := strings.Cut(v, "=")
-			if !found || envSeen[key] || !map[string]bool{"PATH": true, "LANTERN_DEFAULT_TTL_SECONDS": true, "LANTERN_PORT": true, "LANTERN_METRICS_ADDR": true, "LANTERN_LOG_FORMAT": true, "LANTERN_LOG_LEVEL": true, "LANTERN_VERSION": true, "LANTERN_COMMIT": true}[key] {
+			if !found || envSeen[key] || (!allowed[key] && v != "LANTERN_DATA_DIR=/var/lib/lantern/runtime/graph") {
 				return bad
 			}
 			for _, c := range v {

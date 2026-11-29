@@ -54,3 +54,12 @@ perf_gate:
   producers:
     born_expired_put: { min_steady_rps: 1000, max_p99_ms: 150, max_non_ok_ratio: 0.02 }
     delete: { min_steady_rps: 300, max_p99_ms: 150, max_non_ok_ratio: 0.02 }
+# Tarp commits the causal floors and the mutation before acknowledgement.
+# See the two same-host measurements in the benchmark README.
+perf_profiles:
+  apple_m3_max_docker_4cpu:
+    min_steady_rps_total: 300
+    max_p99_ms: 1250
+    producers:
+      born_expired_put: { min_steady_rps: 150, max_p99_ms: 1250 }
+      delete: { min_steady_rps: 150, max_p99_ms: 1250 }

@@ -330,18 +330,19 @@ runtime, process, and `grpc_server_*` collectors):
 | `lantern_search_work` | histogram | `kind`, `mode` | Deterministic work per attempt: query bytes/tokens/clauses/terms, dictionary visits, retained expansions, posting/position/expiration visits, candidate visits/skips. |
 | `lantern_search_rejections_total` | counter | `reason` | Rejected attempts split by bounded reason (`invalid_options`, capability/index state, admission, work budget, or `internal`). |
 | `lantern_search_index_docs` | gauge | — | Logical live index documents at the sampled time. |
-| `lantern_search_index_physical_documents` | gauge | — | Physical documents, including expired entries awaiting purge. |
-| `lantern_search_index_expired_documents` | gauge | — | Expired physical documents awaiting bounded query purge or background GC. |
-| `lantern_search_index_expiration_queue_entries` | gauge | — | Entries in the search expiration min-heap. |
-| `lantern_search_index_expiration_purged` | gauge | — | Cumulative documents removed by bounded query-time purge. |
-| `lantern_search_index_last_expiration_purge_duration_seconds` | gauge | — | Latest query-time expiration purge duration. |
+| `lantern_search_index_physical_documents` | gauge | — | Documents in the materialized index, including entries that have since expired. |
+| `lantern_search_index_expired_documents` | gauge | — | Expired documents still present in the materialized index. |
+| `lantern_search_index_expiration_queue_entries` | gauge | — | Materialized Tarp deadline rows or entries in the in-memory expiration heap. |
+| `lantern_public_output_request_capacity_refusals_total` | counter | — | Requests refused before RPC handling because the protected public output owner reached its request, stream or byte budget. |
+| `lantern_search_index_expiration_purged` | gauge | — | Documents removed by in-memory query-time purge. Tarp applies deadlines to each read cut and reports zero. |
+| `lantern_search_index_last_expiration_purge_duration_seconds` | gauge | — | Latest in-memory query-time purge duration. Tarp reports zero. |
 | `lantern_search_index_terms` | gauge | — | Logical live term count. |
 | `lantern_search_index_retained_term_slots` | gauge | — | Retained term-ID slots, including reusable tombstoned slots. |
 | `lantern_search_index_retained_ordinals` | gauge | — | Retained document ordinal high-water. |
 | `lantern_search_index_postings` | gauge | — | Logical live posting count. |
 | `lantern_search_index_position_entries` | gauge | — | Logical live position-entry count. |
-| `lantern_search_index_estimated_live_bytes` | gauge | — | Estimated live index storage. |
-| `lantern_search_index_estimated_retained_bytes` | gauge | — | Estimated physical retained index storage. |
+| `lantern_search_index_estimated_live_bytes` | gauge | — | Estimated live in-memory index bytes. Tarp reports zero. |
+| `lantern_search_index_estimated_retained_bytes` | gauge | — | Estimated retained in-memory index bytes. Tarp reports zero. |
 | `lantern_search_index_retained_ratio` | gauge | — | Retained/live byte amplification (`retained / max(live, 1)`). |
 | `lantern_search_index_rebuild_count` | gauge | — | Completed index rebuilds. |
 | `lantern_search_index_last_rebuild_duration_seconds` | gauge | — | Latest rebuild duration. |

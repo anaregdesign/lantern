@@ -2122,6 +2122,7 @@ go_memstats_last_gc_time_seconds 1700000000.25
 go_memstats_next_gc_bytes 1048576
 lantern_receipt_entries 0
 lantern_receipt_bytes 0
+lantern_public_output_request_capacity_refusals_total 0
 lantern_receipt_oldest_deadline_seconds 1700003600.125
 lantern_mutation_log_capacity 10000
 lantern_mutation_log_fill_ratio 0.5
@@ -2515,25 +2516,20 @@ func TestSearchChurnScenarioGateContract(t *testing.T) {
 		"lantern_search_index_physical_documents",
 		"lantern_search_index_expired_documents",
 		"lantern_search_index_expiration_queue_entries",
-		"lantern_search_index_expiration_purged",
 		"lantern_search_index_retained_term_slots",
 		"lantern_search_index_retained_ordinals",
 		"lantern_search_index_postings",
 		"lantern_search_index_position_entries",
-		"lantern_search_index_estimated_retained_bytes",
 		"lantern_search_index_healthy",
 	} {
 		if len(doc.MetricGate.Metrics[metric]) == 0 {
 			t.Errorf("metric %s has no threshold", metric)
 		}
 	}
-	if _, ok := doc.MetricGate.Metrics["lantern_search_index_retained_ratio"]; ok {
-		t.Error("retained ratio must not be gated while the live denominator decays")
-	}
+	checkDurableSearchTTL(t, doc.MetricGate.Metrics)
 	for metric, wantMaxPost := range map[string]float64{
-		"lantern_search_index_estimated_retained_bytes": 262144,
-		"lantern_search_index_retained_ordinals":        4096,
-		"lantern_search_index_retained_term_slots":      8192,
+		"lantern_search_index_retained_ordinals":   4096,
+		"lantern_search_index_retained_term_slots": 8192,
 	} {
 		thresholds := doc.MetricGate.Metrics[metric]
 		if got := thresholds["max_post"]; got != wantMaxPost {
@@ -2684,10 +2680,24 @@ func TestSearchChurnScenarioGateContract(t *testing.T) {
 	}
 }
 
-// TestSearchQualificationScenarioGateContract keeps the short-TTL release
-// qualification from treating the diagnostic retained/live ratio as a leak.
-// Production intentionally waits for the compaction floor before rebuilding
-// retained index structures, so the ratio can rise as live documents expire.
+// Both isolated scenarios use the same searchprobe fixture. The cooldown
+// leaves the four permanent sentinels and nine pagination documents.
+func checkDurableSearchTTL(t *testing.T, metrics map[string]map[string]float64) {
+	t.Helper()
+	documents := metrics["lantern_search_index_docs"]
+	if documents["min_post"] != 13 || documents["max_post"] != 13 {
+		t.Errorf("post-cooldown live corpus must equal the 13 permanent fixture documents: %v", documents)
+	}
+	if maxPost, ok := metrics["lantern_search_index_expiration_queue_entries"]["max_post"]; !ok || maxPost != 0 {
+		t.Error("post-cooldown Tarp deadline rows must be empty")
+	}
+	for _, name := range []string{"lantern_search_index_expiration_purged", "lantern_search_index_estimated_retained_bytes", "lantern_search_index_retained_ratio"} {
+		if _, ok := metrics[name]; ok {
+			t.Errorf("Tarp scenario gates in-memory index metric %s", name)
+		}
+	}
+}
+
 func TestSearchQualificationScenarioGateContract(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("scenarios", "search_qualification.yaml"))
 	if err != nil {
@@ -2714,15 +2724,12 @@ func TestSearchQualificationScenarioGateContract(t *testing.T) {
 	for _, metric := range []string{
 		"lantern_search_index_retained_term_slots",
 		"lantern_search_index_retained_ordinals",
-		"lantern_search_index_estimated_retained_bytes",
 	} {
 		if len(doc.MetricGate.Metrics[metric]) == 0 {
 			t.Errorf("metric %s has no threshold", metric)
 		}
 	}
-	if _, ok := doc.MetricGate.Metrics["lantern_search_index_retained_ratio"]; ok {
-		t.Error("retained ratio must not be gated while the live denominator decays")
-	}
+	checkDurableSearchTTL(t, doc.MetricGate.Metrics)
 }
 
 // TestSearchReleaseQualificationIsBlocking pins the release dependency rather
@@ -3047,6 +3054,53 @@ func TestManualQualificationRetainsFanOutRepairDiagnostics(t *testing.T) {
 	}
 	if strings.Contains(stop+peerLogs, "deploy/compose/docker-compose.yml") {
 		t.Error("benchmark diagnostics must not compose the independent application stack")
+	}
+}
+
+func TestDurableWritePerformanceProfile(t *testing.T) {
+	if _, err := exec.LookPath("yq"); err != nil {
+		t.Skip("benchmark scenario resolver requires yq")
+	}
+	dir := t.TempDir()
+	for name, script := range map[string]string{
+		"uname":  "case \"$1\" in -s) echo Darwin;; -m) echo arm64;; esac",
+		"sysctl": "echo 'Apple M3 Max'",
+		"docker": "echo 'Docker Desktop|linux|aarch64|16|8216018944'",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, tc := range []struct {
+		cpuset, scenario string
+		local            bool
+		floor, errorRate float64
+	}{
+		{"0-3", "ttl_churn", true, 300, 0.02},
+		{"0-7", "ttl_churn", false, 2000, 0.02},
+		{"0-3", "broad_mutate", true, 600, 0.05},
+		{"0-3", "broad_illuminate", false, 150, 0.02},
+	} {
+		t.Setenv("LANTERN_BENCH_CPUSET", tc.cpuset)
+		output, err := exec.CommandContext(t.Context(), "bash", "resolve_scenario.sh", "scenarios/"+tc.scenario+".yaml", "json").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Profile string `json:"perf_profile"`
+			Gate    struct {
+				Floor float64 `json:"min_steady_rps_total"`
+				Rate  float64 `json:"max_non_ok_ratio"`
+			} `json:"perf_gate"`
+		}
+		if err := json.Unmarshal(output, &result); err != nil {
+			t.Fatal(err)
+		}
+		if (result.Profile == "apple_m3_max_docker_4cpu") != tc.local ||
+			result.Gate.Floor != tc.floor || result.Gate.Rate != tc.errorRate {
+			t.Fatalf("%s CPU %s: %+v", tc.scenario, tc.cpuset, result)
+		}
 	}
 }
 

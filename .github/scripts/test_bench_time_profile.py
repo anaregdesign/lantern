@@ -211,7 +211,8 @@ def ntp_binding(root, expected, index=1, initializer_alias=False, structured=Fal
                 "type": "regular file", "uid": os.getuid(), "gid": os.getgid(), "mode": 0o644, "nlink": 1,
                 "size": 27, "mtime_ns": 1, "ctime_ns": 1, "sha256": profile.NTP_SHA}
     daemon = b"test-daemon-identity\n"
-    environment = ["PATH=/usr/bin:/bin", "LANTERN_COMMIT=" + expected["source_commit"]]
+    environment = ["PATH=/usr/bin:/bin", "LANTERN_COMMIT=" + expected["source_commit"],
+                   "LANTERN_DATA_DIR=/var/lib/lantern/runtime/graph"]
     probe = {"Id": "0" * 64, "Name": f"/{expected['project']}-{service}-bind-proof", "Image": expected["image_id"],
              "Config": {"Image": expected["image_id"], "User": expected["runtime_user"], "Entrypoint": ["/bin/busybox"],
                         "Cmd": ["stat", "-c", "%d:%i:%F", "/proof/original-0", "/proof/clone-0"], "Env": environment,

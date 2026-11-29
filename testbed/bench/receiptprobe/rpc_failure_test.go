@@ -2,13 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
+	graphv1 "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 )
 
 func TestClassifyRPCFailure(t *testing.T) {
@@ -77,6 +82,35 @@ func TestClassifyRPCFailureRejectsVariableMessages(t *testing.T) {
 	}
 }
 
+func TestReceiptClientSeesHTTP2AbortAndWirePrecondition(t *testing.T) {
+	handler := http.NewServeMux()
+	handler.Handle(graphv1connect.LanternServiceGetReceiptStatusProcedure, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+	handler.Handle(graphv1connect.LanternServicePutVertexProcedure, connect.NewUnaryHandler(graphv1connect.LanternServicePutVertexProcedure, func(context.Context, *connect.Request[graphv1.PutVertexRequest]) (*connect.Response[graphv1.PutVertexResponse], error) {
+		rpcErr := connect.NewError(connect.CodeFailedPrecondition, errors.New("bounded rejection"))
+		detail, err := connect.NewErrorDetail(&graphv1.SearchErrorDetail{Reason: graphv1.SearchErrorReason_SEARCH_INDEX_INCOMPLETE})
+		if err != nil {
+			return nil, err
+		}
+		rpcErr.AddDetail(detail)
+		return nil, rpcErr
+	}))
+	server := httptest.NewUnstartedServer(handler)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL)
+	_, err := client.GetReceiptStatus(t.Context(), connect.NewRequest(&graphv1.GetReceiptStatusRequest{}))
+	if got := classifyRPCFailure(err); connect.CodeOf(err) != connect.CodeInternal || got != (rpcFailureClassification{"client", "http2_internal_reset"}) {
+		t.Fatalf("HTTP/2 abort classified as %#v, code %v", got, connect.CodeOf(err))
+	}
+	_, err = client.PutVertex(t.Context(), connect.NewRequest(&graphv1.PutVertexRequest{}))
+	if got := classifyRPCFailure(err); got != (rpcFailureClassification{"wire", "search_index_incomplete"}) {
+		t.Fatalf("Search refusal classified as %#v", got)
+	}
+}
+
 func TestWriteRPCFailureDiagnostics(t *testing.T) {
 	t.Parallel()
 	const secret = "Bearer secret-token https://private.invalid/path payload=private op-id=123 digest=abcd"
@@ -84,6 +118,7 @@ func TestWriteRPCFailureDiagnostics(t *testing.T) {
 		{status: "OK", reason: secret},
 		{status: "Internal", reason: secret, failure: classifyRPCFailure(connect.NewWireError(connect.CodeInternal,
 			errors.New("receipt Edge Add could not stage contiguous origin seq")))},
+		{status: secret, reason: secret},
 		{status: secret, reason: secret},
 	}
 	lookup := []rpcSample{
@@ -94,12 +129,14 @@ func TestWriteRPCFailureDiagnostics(t *testing.T) {
 	var output bytes.Buffer
 	writeRPCFailureDiagnostics(&output, "steady", admission, lookup)
 	lines := strings.Split(strings.TrimSuffix(output.String(), "\n"), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("diagnostic lines = %d, want 2", len(lines))
+	if len(lines) != 4 {
+		t.Fatalf("diagnostic lines = %d, want 4", len(lines))
 	}
 	for i, want := range []map[string]string{
 		{"event": "rpc_failure", "phase": "steady", "stage": "admission", "status": "Internal", "source": "wire", "class": "origin_stage"},
+		{"event": "rpc_failure", "phase": "steady", "stage": "admission", "status": "Unknown", "source": "probe_validation", "class": "unclassified"},
 		{"event": "rpc_failure", "phase": "steady", "stage": "lookup", "status": "Internal", "source": "wire", "class": "unclassified"},
+		{"event": "rpc_failure", "phase": "steady", "stage": "lookup", "status": "Unavailable", "source": "probe_validation", "class": "unclassified"},
 	} {
 		var got map[string]string
 		if err := json.Unmarshal([]byte(lines[i]), &got); err != nil {

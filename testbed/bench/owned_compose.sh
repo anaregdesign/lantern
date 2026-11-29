@@ -336,6 +336,18 @@ validate_owned_compose_volume_initializer() {
   ' <<<"$initialized" >/dev/null
 }
 
+# The stat probe inherits the image environment, including the graph directory
+# declared by the production Dockerfile. Only that exact data path is allowed.
+validate_bind_probe_environment() {
+  jq -e '
+    type=="array" and all(.[];
+      type=="string" and (.=="LANTERN_DATA_DIR=/var/lib/lantern/runtime/graph" or
+        test("^(PATH|LANTERN_DEFAULT_TTL_SECONDS|LANTERN_PORT|LANTERN_METRICS_ADDR|LANTERN_LOG_FORMAT|LANTERN_LOG_LEVEL|LANTERN_VERSION|LANTERN_COMMIT)=")) and
+      ((contains("\r") or contains("\n") or contains("\u0000"))|not)) and
+    (map(split("=")[0])|unique|length)==length
+  ' >/dev/null
+}
+
 # Structural admission for the one measurement-only writable bind. A complete
 # original-first directory proof, not this shape check, admits its Source.
 validate_owned_compose_heap_mount() {
@@ -534,8 +546,7 @@ prove_owned_compose_heap_identity() {
     docker image inspect --format '{{json .Config.Env}}' "$image" > "$bind_proof_directory/image-environment.json" || return 1
     chmod 600 "$bind_proof_directory/image-environment.json" || return 1
     bind_probe_environment="$(cat "$bind_proof_directory/image-environment.json")"
-    jq -e 'type=="array" and all(.[]; type=="string" and test("^(PATH|LANTERN_DEFAULT_TTL_SECONDS|LANTERN_PORT|LANTERN_METRICS_ADDR|LANTERN_LOG_FORMAT|LANTERN_LOG_LEVEL|LANTERN_VERSION|LANTERN_COMMIT)=") and ((contains("\r") or contains("\n") or contains("\u0000"))|not)) and
-      (map(split("=")[0])|unique|length)==length' <<<"$bind_probe_environment" >/dev/null || return 1
+    validate_bind_probe_environment <<<"$bind_probe_environment" || return 1
     execute_owned_compose_bind_probe || return "$?"
   fi
   fresh="$(docker inspect --format '{{json .}}' "$original_id")" || return 1
@@ -591,8 +602,7 @@ prove_owned_compose_bind_identity() {
   daemon_before="$(cat "$bind_proof_directory/daemon-before")"; [[ -n "$daemon_before" && "$daemon_before" != *$'\n'* ]] || return 1
   initializer_command docker image inspect --format '{{json .Config.Env}}' "$image" > "$bind_proof_directory/image-environment.json" || return 1
   bind_probe_environment="$(cat "$bind_proof_directory/image-environment.json")"
-  jq -e 'type=="array" and all(.[]; type=="string" and test("^(PATH|LANTERN_DEFAULT_TTL_SECONDS|LANTERN_PORT|LANTERN_METRICS_ADDR|LANTERN_LOG_FORMAT|LANTERN_LOG_LEVEL|LANTERN_VERSION|LANTERN_COMMIT)=") and ((contains("\r") or contains("\n") or contains("\u0000"))|not)) and
-    (map(split("=")[0])|unique|length)==length' <<<"$bind_probe_environment" >/dev/null || return 1
+  validate_bind_probe_environment <<<"$bind_probe_environment" || return 1
   execute_owned_compose_bind_probe || return "$?"
   initializer_command docker inspect --format '{{json .}}' "$original_id" > "$bind_proof_directory/original-after.json" || return 1
   initializer_command docker inspect --format '{{json .}}' "$clone_id" > "$bind_proof_directory/clone-after.json" || return 1

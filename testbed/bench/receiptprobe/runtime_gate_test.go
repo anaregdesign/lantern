@@ -124,7 +124,7 @@ func TestNaturalReferenceSeparatesAdvisoryPostFromMandatoryChecks(t *testing.T) 
 const testRuntimeObservations = "go_gc_duration_seconds_count 7\n" +
 	"go_memstats_last_gc_time_seconds 1720000000.125\n" +
 	"go_memstats_next_gc_bytes 209715200\n" +
-	"lantern_receipt_entries 8\n" +
+	"lantern_public_output_request_capacity_refusals_total 3\nlantern_receipt_entries 8\n" +
 	"lantern_receipt_bytes 2048\n" +
 	"lantern_receipt_oldest_deadline_seconds 1720003600.5\n" +
 	"lantern_mutation_log_capacity 10000\n" +

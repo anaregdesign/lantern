@@ -809,11 +809,10 @@ fi
 # so the source-of-truth YAML stays clean and the resolved scenario is
 # preserved alongside the report for forensics.
 SCENARIO_RESOLVED="$OUTDIR/scenario.resolved.yaml"
-sed \
+bash "$HERE/resolve_scenario.sh" "$SCENARIO_FILE" yaml | sed \
   -e "s/localhost:6380/localhost:${REPLICA_GRPC_PORTS[0]}/g" \
   -e "s/localhost:6381/localhost:${REPLICA_GRPC_PORTS[1]}/g" \
-  -e "s/localhost:6382/localhost:${REPLICA_GRPC_PORTS[2]}/g" \
-  "$SCENARIO_FILE" > "$SCENARIO_RESOLVED"
+  -e "s/localhost:6382/localhost:${REPLICA_GRPC_PORTS[2]}/g" > "$SCENARIO_RESOLVED"
 SCENARIO_FILE="$SCENARIO_RESOLVED"
 yq -o=json '.' "$SCENARIO_FILE" > "$OUTDIR/scenario.resolved.json"
 
@@ -1197,6 +1196,7 @@ receipt_runtime_context() {
   local -a args=()
   for name in go_gc_duration_seconds_count go_memstats_last_gc_time_seconds \
       go_memstats_next_gc_bytes lantern_receipt_entries lantern_receipt_bytes \
+      lantern_public_output_request_capacity_refusals_total \
       lantern_receipt_oldest_deadline_seconds lantern_mutation_log_capacity \
       lantern_mutation_log_fill_ratio lantern_mutation_log_evicted_total; do
     raw="$(awk -v n="$name" '$1 == n { if (NF != 2) exit 1; print $2 }' <<<"$text")" || return 1
@@ -1525,6 +1525,13 @@ PY
       GOROUTINE_PHASE_EVIDENCE_FAILED=1
       log "goroutine policy phase-return evidence missing; policy will be INCOMPLETE"
     fi
+  fi
+  if [[ "$phase" == "warmup" && "$phase_status" != "0" ]]; then
+    # The phase is over. Sample the same operator metrics before cleanup so a
+    # pre-header capacity refusal can be investigated even without a PRE cut.
+    (mkdir -m 700 "$OUTDIR/warmup-failure" &&
+      snapshot_runtime "$OUTDIR/warmup-failure/runtime.json" "$OUTDIR/warmup-failure") ||
+      log "post-failure warmup metrics unavailable"
   fi
   return "$phase_status"
 }

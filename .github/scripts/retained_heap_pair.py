@@ -313,7 +313,8 @@ def mount_binding(root, replica, phase, context, index):
         need(isinstance(pcid, str) and HEX64.fullmatch(pcid) and pcid != cid, "mount probe identity differs")
         environment = raw(probe["environment_file"])
         allowed_env = {"PATH", "LANTERN_DEFAULT_TTL_SECONDS", "LANTERN_PORT", "LANTERN_METRICS_ADDR", "LANTERN_LOG_FORMAT", "LANTERN_LOG_LEVEL", "LANTERN_VERSION", "LANTERN_COMMIT"}
-        need(isinstance(environment, list) and all(isinstance(x, str) and "=" in x and x.split("=", 1)[0] in allowed_env
+        need(isinstance(environment, list) and all(isinstance(x, str) and "=" in x
+             and (x.split("=", 1)[0] in allowed_env or x == "LANTERN_DATA_DIR=/var/lib/lantern/runtime/graph")
              and not any(ord(c) < 32 or ord(c) == 127 for c in x) for x in environment)
              and len({x.split("=", 1)[0] for x in environment}) == len(environment), "mount probe environment differs")
         targets = [f"/proof/{side}-{i}" for i in range(len(pairs)) for side in ("original", "clone")]

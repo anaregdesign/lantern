@@ -53,9 +53,15 @@ func executeEdgeSetupCommand(args []string, token string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	start := time.Now()
+	defer func() {
+		fmt.Fprintf(os.Stderr, "edge_fixture_total elapsed_ms=%d\n", time.Since(start).Milliseconds())
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	endpoints, err := discoverEndpoints(ctx, httpClient, endpointAddresses, token, receiptEdgeAdd)
+	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, 10*time.Second)
+	endpoints, err := discoverEndpoints(discoveryCtx, httpClient, endpointAddresses, token, receiptEdgeAdd)
+	cancelDiscovery()
 	if err != nil {
 		return err
 	}

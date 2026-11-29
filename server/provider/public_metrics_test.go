@@ -65,6 +65,10 @@ func TestProtectedMetricsExposition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	refused := families["lantern_public_output_request_capacity_refusals_total"]
+	if refused == nil || len(refused.Metric) != 1 || refused.Metric[0].GetCounter() == nil || len(refused.Metric[0].Label) != 0 {
+		t.Fatal("missing unlabelled public output capacity counter")
+	}
 	family := families["lantern_test_calls_total"]
 	if family == nil || len(family.Metric) != 1 || family.Metric[0].GetCounter().GetValue() != 2 || len(family.Metric[0].Label) != 1 || family.Metric[0].Label[0].GetValue() != label {
 		t.Fatalf("metrics exposition did not round-trip: %v", family)

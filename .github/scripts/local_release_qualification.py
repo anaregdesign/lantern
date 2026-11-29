@@ -1007,7 +1007,7 @@ class Qualification:
         require(re.fullmatch(r"[A-Za-z0-9._/:@-]+", self.prometheus_ref), "unexpected auxiliary image reference")
         for name in CANONICAL + RECEIPTS:
             path = self.source / "testbed/bench/scenarios" / (name + ".yaml")
-            self.tool("yq", "-o=json", ".", path, timeout=30)
+            self.tool("bash", "testbed/bench/resolve_scenario.sh", path, "json", timeout=30)
             self.documents[name] = read_json(self.evidence / self.state["steps"][-1]["log"])
         self.save()
 

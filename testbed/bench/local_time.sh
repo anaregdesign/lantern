@@ -183,7 +183,7 @@ local_time_ntp_admit() {
   docker info --format '{{.ID}}' | local_time_write_new "$bind_proof_directory/daemon-before.txt" || return 1
   docker image inspect --format '{{json .Config.Env}}' "$image" | local_time_write_new "$bind_proof_directory/image-environment.json" || return 1
   bind_probe_environment="$(cat "$bind_proof_directory/image-environment.json")"
-  jq -e 'type=="array" and all(.[]; type=="string" and test("^(PATH|LANTERN_DEFAULT_TTL_SECONDS|LANTERN_PORT|LANTERN_METRICS_ADDR|LANTERN_LOG_FORMAT|LANTERN_LOG_LEVEL|LANTERN_VERSION|LANTERN_COMMIT)=") and ((contains("\r") or contains("\n") or contains("\u0000"))|not)) and (map(split("=")[0])|unique|length)==length' <<<"$bind_probe_environment" >/dev/null || return 1
+  validate_bind_probe_environment <<<"$bind_probe_environment" || return 1
   execute_owned_compose_bind_probe || return "$?"
   original_id="$(jq -er '.Id' "$bind_proof_directory/original-before.json")" || return 1
   fresh="$(docker inspect --format '{{json .}}' "$original_id")" || return 1
