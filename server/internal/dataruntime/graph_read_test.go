@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"slices"
 	"testing"
 	"time"
@@ -15,6 +16,52 @@ import (
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestVertexReadsTransferIndependentBytes(t *testing.T) {
+	for _, backend := range []struct {
+		name string
+		open func(*testing.T) *Executor
+	}{
+		{"RAM", func(t *testing.T) *Executor {
+			graph := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
+			graphcache.EnableStorageKeyPrefixIndex(graph)
+			return NewExecutor(graph)
+		}},
+		{"Tarp", func(t *testing.T) *Executor {
+			_, executor := openStoredPrefixRuntime(t)
+			return executor
+		}},
+	} {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx := t.Context()
+			executor := backend.open(t)
+			const key = "bytes:vertex"
+			want := []byte("value")
+			if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: bytes.Clone(want)}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			batch, err := executor.GetVertices(ctx, &pb.GetVerticesRequest{Keys: []string{key, key}})
+			if err != nil || len(batch.GetVertices()) != 2 || !bytes.Equal(batch.GetVertices()[0].GetBytes(), want) {
+				t.Fatalf("duplicate read: %v, %v", batch, err)
+			}
+			batch.GetVertices()[0].GetBytes()[0] = 0
+			if !bytes.Equal(batch.GetVertices()[1].GetBytes(), want) {
+				t.Fatal("duplicate request positions shared a Vertex value")
+			}
+			page, err := executor.ScanVertices(ctx, &pb.ScanVerticesRequest{Prefix: "bytes:"})
+			if err != nil || len(page.GetVertices()) != 1 || !bytes.Equal(page.GetVertices()[0].GetBytes(), want) {
+				t.Fatalf("scan did not see the committed Vertex: %v, %v", page, err)
+			}
+			page.GetVertices()[0].GetBytes()[0] = 0
+			followUp, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+			if err != nil || !bytes.Equal(followUp.GetVertex().GetBytes(), want) {
+				t.Fatalf("changing a scan response changed the committed Vertex: %v, %v", followUp, err)
+			}
+		})
+	}
+}
 
 func TestDiskGraphReadRPCs(t *testing.T) {
 	ctx := t.Context()

@@ -1045,14 +1045,14 @@ func (s *Executor) GetVertices(ctx context.Context, request *pb.GetVerticesReque
 	if err := s.withGraphRows(ctx, func(read graphRead) error {
 		resp.Vertices = resp.Vertices[:0]
 		resp.Missing = resp.Missing[:0]
-		return read.visitVertices(ctx, keys, func(k string, v *pb.Vertex, found bool) {
+		return read.visitOwnedVertices(ctx, keys, func(k string, v *pb.Vertex, found bool) {
 			switch {
 			case !found:
 				resp.Missing = append(resp.Missing, k)
 			case v == nil:
 				resp.Vertices = append(resp.Vertices, &pb.Vertex{Key: k, Value: &pb.Vertex_Nil{Nil: true}})
 			default:
-				resp.Vertices = append(resp.Vertices, detachedGraphVertex(v))
+				resp.Vertices = append(resp.Vertices, v)
 			}
 		})
 	}); err != nil {

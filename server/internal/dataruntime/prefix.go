@@ -72,7 +72,7 @@ func (s *Executor) ScanVertices(ctx context.Context, in *pb.ScanVerticesRequest)
 			if v == nil {
 				vertices = append(vertices, &pb.Vertex{Key: key, Value: &pb.Vertex_Nil{Nil: true}})
 			} else {
-				vertices = append(vertices, detachedGraphVertex(v))
+				vertices = append(vertices, v)
 			}
 			lastKey = key
 		})

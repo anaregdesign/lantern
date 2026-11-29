@@ -183,7 +183,7 @@ func (reader *tarpDiskSearchReader) capture(ctx context.Context, db *graphstore.
 				return result
 			}
 			if found && vertex != nil {
-				hit.Vertex = detachedGraphVertex(vertex)
+				hit.Vertex = vertex // VertexAt decoded an owned value from the pinned row.
 				hit.ProjectionStatus = pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_SNAPSHOT
 			} else {
 				hit.ProjectionStatus = pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_MISSING
