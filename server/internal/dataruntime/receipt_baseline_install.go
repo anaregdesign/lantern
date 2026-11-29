@@ -29,12 +29,19 @@ var errReceiptBaselineInstallDrift = errors.New("service: receipt baseline insta
 // it into this executor's identity-stable runtime objects. It is a private
 // in-process composition primitive; no public receipt RPC calls it.
 func (s *Executor) InstallReceiptBaseline(ctx context.Context, capture ReceiptWholeStateCapture) error {
-	return s.installReceiptBaseline(ctx, capture)
+	return s.installReceiptBaseline(ctx, capture, BorrowedGraphFrames)
+}
+
+// InstallOwnedReceiptBaseline consumes the private graph frames decoded from a
+// sealed native Snapshot. The sender relinquishes all access to those frames.
+func (s *Executor) InstallOwnedReceiptBaseline(ctx context.Context, capture ReceiptWholeStateCapture) error {
+	return s.installReceiptBaseline(ctx, capture, OwnedGraphFrames)
 }
 
 func (s *Executor) installReceiptBaseline(
 	ctx context.Context,
 	capture ReceiptWholeStateCapture,
+	ownership ReceiptBaselineGraphOwnership,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -71,6 +78,7 @@ func (s *Executor) installReceiptBaseline(
 	incoming, graphFrames, err := receiptRuntime.baselineCodec.StageReceiptBaselineCapture(
 		ctx,
 		capture,
+		ownership,
 		receiptRuntime.policy,
 		receiptRuntime.defaultTTL,
 		s.runtime.configureGraphCandidate,

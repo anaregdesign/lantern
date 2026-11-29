@@ -18,6 +18,14 @@ const (
 	ReceiptBaselineFormatCombined ReceiptBaselineFormat = 1
 )
 
+// ReceiptBaselineGraphOwnership is the graph-frame ownership contract for staging.
+type ReceiptBaselineGraphOwnership bool
+
+const (
+	BorrowedGraphFrames ReceiptBaselineGraphOwnership = false
+	OwnedGraphFrames    ReceiptBaselineGraphOwnership = true
+)
+
 // ReceiptBaselineArchiveCodec bridges the runtime to the canonical LANTARCH
 // active-section and combined-baseline implementations without making dataruntime
 // depend on backup.
@@ -29,6 +37,7 @@ type ReceiptBaselineArchiveCodec interface {
 	StageReceiptBaselineCapture(
 		context.Context,
 		ReceiptWholeStateCapture,
+		ReceiptBaselineGraphOwnership,
 		mutationreceipt.Config,
 		time.Duration,
 		func(*graphcache.GraphCache[string, *pb.Vertex]) error,

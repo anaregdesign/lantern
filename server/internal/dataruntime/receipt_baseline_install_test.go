@@ -54,6 +54,7 @@ func (c *receiptBaselineTestCodec) DigestCombinedReceiptBaseline(ctx context.Con
 func (c *receiptBaselineTestCodec) StageReceiptBaselineCapture(
 	ctx context.Context,
 	capture ReceiptWholeStateCapture,
+	_ ReceiptBaselineGraphOwnership,
 	_ mutationreceipt.Config,
 	_ time.Duration,
 	_ func(*graphcache.GraphCache[string, *pb.Vertex]) error,
@@ -1078,6 +1079,7 @@ type blockingReceiptBaselineCodec struct {
 func (c *blockingReceiptBaselineCodec) StageReceiptBaselineCapture(
 	ctx context.Context,
 	capture ReceiptWholeStateCapture,
+	ownership ReceiptBaselineGraphOwnership,
 	config mutationreceipt.Config,
 	defaultTTL time.Duration,
 	configureGraph func(*graphcache.GraphCache[string, *pb.Vertex]) error,
@@ -1088,7 +1090,7 @@ func (c *blockingReceiptBaselineCodec) StageReceiptBaselineCapture(
 		return nil, nil, ctx.Err()
 	case <-c.release:
 	}
-	return c.delegate.StageReceiptBaselineCapture(ctx, capture, config, defaultTTL, configureGraph)
+	return c.delegate.StageReceiptBaselineCapture(ctx, capture, ownership, config, defaultTTL, configureGraph)
 }
 
 func (c *blockingReceiptBaselineCodec) DigestCombinedReceiptBaseline(ctx context.Context, capture ReceiptWholeStateCapture) ([32]byte, uint64, error) {
