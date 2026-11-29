@@ -11,6 +11,19 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestGenerationChunkByteLimit(t *testing.T) {
+	key := append(ServicePrefix(1), 1)
+	writer := generationWriter{id: 1, bytes: maxGenerationChunkBytes - uint64(48+len(key))}
+	writer.Delete(key)
+	if writer.err != nil || writer.bytes != maxGenerationChunkBytes || writer.batch.Len() != 1 {
+		t.Fatalf("last record in chunk: bytes=%d entries=%d err=%v", writer.bytes, writer.batch.Len(), writer.err)
+	}
+	writer.Delete(key)
+	if !errors.Is(writer.err, tarp.ErrTooLarge) || writer.batch.Len() != 1 {
+		t.Fatalf("overfull chunk: entries=%d err=%v", writer.batch.Len(), writer.err)
+	}
+}
+
 func TestGenerationPublishAndReclaim(t *testing.T) {
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "store")

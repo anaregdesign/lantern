@@ -181,6 +181,22 @@ the existing startup and shutdown sequence.
 Tracing injects activation and protocol values; exporter destinations, TLS,
 headers and other standard options remain owned by the OpenTelemetry SDK.
 
+## Tarp storage budgets
+
+Each node opens its authoritative graph database and, when Search is enabled,
+a separate derived index database. Both use Tarp's default B+tree and value
+cache budgets, segment target, reusable file handles and BatchGet concurrency.
+With Tarp v0.17.0 each handle has a 128 MiB B+tree budget, a 128 MiB value
+cache budget, a 256 MiB segment target, up to 256 reusable handles and 16
+concurrent BatchGet reads. Allow for both handles and additional Go heap,
+replication and filesystem memory when sizing a node. These budgets grow
+with the workload. [Tarp storage limits](https://github.com/anaregdesign/tarp/blob/v0.17.0/README.md#limits)
+
+The graph allows 33 MiB records for a 32 MiB relay frame with framing, and
+Search allows 4 MiB records and indexed reopen for its rebuildable data.
+Graph backup and restore use the graph record limit. Generation installation
+retains its own bounded staging chunks.
+
 ## Environment variables
 
 The exhaustive, generated reference is [`docs/env.md`](../docs/env.md)

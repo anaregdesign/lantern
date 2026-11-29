@@ -84,11 +84,8 @@ func (r *ServingRuntime) StartDiskSearch(ctx context.Context, directory string, 
 
 func openTarpSearchStore(ctx context.Context, directory string) (*tarp.DB, error) {
 	return tarp.OpenContext(ctx, directory, tarp.Options{
-		OpenValidation:         tarp.Indexed,
-		BTreeMemoryBudgetBytes: 16 << 20,
-		ValueCacheBudgetBytes:  16 << 20,
-		ReadFileHandles:        32,
-		MaxRecordBytes:         4 << 20,
+		OpenValidation: tarp.Indexed,
+		MaxRecordBytes: 4 << 20,
 	})
 }
 

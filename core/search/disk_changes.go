@@ -157,14 +157,17 @@ func (q *diskQuery) addChangedPosting(id uint64, class TokenClass, term prepared
 			return err
 		}
 		entry.df[field]++
+		if len(occurrence.positions) > diskQueryOverlayBytes/8 {
+			return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: diskQueryOverlayBytes}
+		}
+		if err := q.overlay.reserve(8 * len(occurrence.positions)); err != nil {
+			return err
+		}
+		if q.capacityOnly {
+			continue
+		}
 		posting.frequency[field] = clampTF(occurrence.frequency)
 		if len(occurrence.positions) != 0 {
-			if len(occurrence.positions) > diskQueryOverlayBytes/8 {
-				return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: diskQueryOverlayBytes}
-			}
-			if err := q.overlay.reserve(8 * len(occurrence.positions)); err != nil {
-				return err
-			}
 			if posting.overlay == nil {
 				posting.overlay = new([numDocumentFields][]uint64)
 			}
@@ -172,6 +175,8 @@ func (q *diskQuery) addChangedPosting(id uint64, class TokenClass, term prepared
 			posting.overlay[field] = occurrence.positions
 		}
 	}
-	entry.postings = append(entry.postings, posting)
+	if !q.capacityOnly {
+		entry.postings = append(entry.postings, posting)
+	}
 	return nil
 }

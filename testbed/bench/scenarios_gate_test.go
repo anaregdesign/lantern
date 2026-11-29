@@ -3050,7 +3050,7 @@ func TestManualQualificationRetainsFanOutRepairDiagnostics(t *testing.T) {
 	}
 	if !strings.Contains(string(compose), `  LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER: "${LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER:-}"`) ||
 		!strings.Contains(string(compose), `LANTERN_MUTATION_LOG_CAPACITY: "${LANTERN_BENCH_MUTATION_LOG_CAPACITY:-10000}"`) {
-		t.Error("the canonical sweep must keep the server subscriber-buffer default and 10k mutation log")
+		t.Error("the default benchmark profile must keep the server subscriber buffer and 10k mutation log")
 	}
 	peerLogs := steps["Summarize diagnostic peer repairs"].Run
 	for _, clause := range []string{"first_count", "matches <= 80", "matches - 159", "peer_repair_events", "replication pump: peer transition"} {
@@ -3101,9 +3101,25 @@ func TestDurableWritePerformanceProfile(t *testing.T) {
 		}
 		var result struct {
 			Profile string `json:"perf_profile"`
-			Gate    struct {
-				Floor float64 `json:"min_steady_rps_total"`
-				Rate  float64 `json:"max_non_ok_ratio"`
+			Cluster struct {
+				LogCapacity int `json:"mutation_log_capacity"`
+			} `json:"cluster"`
+			Target struct {
+				Calls []scenarioCall `json:"calls"`
+			} `json:"target"`
+			MetricGate struct {
+				Metrics map[string]struct {
+					Min int `json:"min_post"`
+					Max int `json:"max_post"`
+				} `json:"metrics"`
+			} `json:"metric_gate"`
+			Gate struct {
+				Floor     float64 `json:"min_steady_rps_total"`
+				Rate      float64 `json:"max_non_ok_ratio"`
+				Producers map[string]struct {
+					Floor float64 `json:"min_steady_rps"`
+					Rate  float64 `json:"max_non_ok_ratio"`
+				} `json:"producers"`
 			} `json:"perf_gate"`
 		}
 		if err := json.Unmarshal(output, &result); err != nil {
@@ -3112,6 +3128,16 @@ func TestDurableWritePerformanceProfile(t *testing.T) {
 		if (result.Profile == "apple_m3_max_docker_4cpu") != tc.local ||
 			result.Gate.Floor != tc.floor || result.Gate.Rate != tc.errorRate {
 			t.Fatalf("%s CPU %s: %+v", tc.scenario, tc.cpuset, result)
+		}
+		if tc.scenario == "broad_mutate" {
+			capacity := result.MetricGate.Metrics["lantern_mutation_log_capacity"]
+			backup := result.Gate.Producers["backup_snapshot"]
+			if result.Cluster.LogCapacity != 100_000 || capacity.Min != 100_000 || capacity.Max != 100_000 ||
+				backup.Floor != 5 || backup.Rate != 0.05 || !slices.ContainsFunc(result.Target.Calls, func(c scenarioCall) bool {
+				return c.Name == "backup_snapshot" && c.Call == "graph.v1.LanternService/BackupSnapshot"
+			}) {
+				t.Fatalf("broad_mutate capacity or backup gate differs: %+v", result)
+			}
 		}
 	}
 }

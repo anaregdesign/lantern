@@ -74,9 +74,15 @@ attribution without changing scenario traffic, gate thresholds, or the
 per-scenario Compose teardown. A hosted diagnostic (even a full green sweep)
 is not a substitute for local pre-tag qualification.
 `diagnostic_log_capacity` and `diagnostic_subscriber_buffer`
-override only the named diagnostic run (the full sweep retains the canonical
-10,000-entry ring and the server's subscriber-buffer default, currently 512);
-the latter accepts an integer from 1 to 100,000. Ordinary PR CI remains
+override only the named diagnostic run. The sweep uses the server's
+subscriber-buffer default (currently 512) and a 10,000-entry relay ring for
+recovery stress. `broad_mutate` uses the production 100,000-entry ring on
+each replica to measure public BackupSnapshot availability during mixed writes.
+Its steady window requires at least five backup calls per second and at most
+5% non-OK backups, in addition to the aggregate 5% error ceiling and heap
+budget. The reported capacity must match on all replicas. Results on the
+smaller ring measure a different recovery workload.
+`diagnostic_subscriber_buffer` accepts an integer from 1 to 100,000. Ordinary PR CI remains
 focused on deterministic tests. Supplying a diagnostic override without
 `diagnostic_scenario` fails before a full sweep starts.
 

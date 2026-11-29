@@ -423,6 +423,14 @@ cluster_ttl="$(yq -r '.cluster.default_ttl_seconds // ""' "$SCENARIO_FILE")"
 cluster_gc="$(yq -r '.cluster.gc_interval_seconds // ""' "$SCENARIO_FILE")"
 cluster_vertex_causal="$(yq -r '.cluster.max_vertex_causal_entries // ""' "$SCENARIO_FILE")"
 cluster_edge_causal="$(yq -r '.cluster.max_edge_causal_entries // ""' "$SCENARIO_FILE")"
+cluster_log_capacity="$(yq -r '.cluster.mutation_log_capacity // ""' "$SCENARIO_FILE")"
+if [[ -n "$cluster_log_capacity" ]]; then
+  [[ "$cluster_log_capacity" =~ ^[1-9][0-9]*$ ]] || die "cluster.mutation_log_capacity must be a positive integer"
+  # Explicit diagnostic runs can vary the ring; the scenario's capacity
+  # metric gate checks the actual value on each replica for qualification.
+  export LANTERN_BENCH_MUTATION_LOG_CAPACITY="${LANTERN_BENCH_MUTATION_LOG_CAPACITY:-$cluster_log_capacity}"
+  log "cluster override: LANTERN_MUTATION_LOG_CAPACITY=${LANTERN_BENCH_MUTATION_LOG_CAPACITY}"
+fi
 if [[ -n "$cluster_ttl" && "$cluster_ttl" != "null" ]]; then
   export LANTERN_BENCH_DEFAULT_TTL_SECONDS="$cluster_ttl"
   log "cluster override: LANTERN_DEFAULT_TTL_SECONDS=${cluster_ttl}"

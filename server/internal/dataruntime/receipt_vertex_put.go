@@ -312,35 +312,39 @@ func identityIndexes(count int) []int {
 	return indexes
 }
 
-func originVertexPutEffects(
-	e *vertexPutReceiptEnvelope,
-) ([]graphcache.VertexItem[string, *pb.Vertex], []int, error) {
-	items := make([]graphcache.VertexItem[string, *pb.Vertex], 0, len(e.Receipts))
-	indexes := make([]int, 0, len(e.Receipts))
+// originVertexPutEffects visits original accepted mutations in request order.
+// Values are borrowed from the envelope. A caller publishing graph state takes
+// its own copy; sizing a possible relay only borrows the values.
+func originVertexPutEffects(e *vertexPutReceiptEnvelope, visit func(admittedVertexPut)) error {
+	if len(e.Receipts) != len(e.Original) {
+		return errors.New("receipt Vertex Put original alignment drift")
+	}
 	for i, receipt := range e.Receipts {
 		if len(receipt.Result) != 1 {
-			return nil, nil, errors.New("receipt Vertex Put original result is malformed")
+			return errors.New("receipt Vertex Put original result is malformed")
 		}
+		vertex := e.Original[i]
+		effect := admittedVertexPut{Index: i}
+		effect.Item.Key = vertex.GetKey()
 		switch pb.PutOutcome(receipt.Result[0]) {
 		case pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE:
-			vertex := proto.Clone(e.Original[i]).(*pb.Vertex)
-			items = append(items, graphcache.VertexItem[string, *pb.Vertex]{
-				Key: vertex.GetKey(), Value: vertex,
-				Expiration: prototime.Expiration(vertex.GetExpiration()),
-			})
-			indexes = append(indexes, i)
+			if vertex == nil {
+				return errors.New("receipt Vertex Put live original is missing")
+			}
+			effect.Outcome = graphcache.PutOutcomeAppliedAndLive
+			effect.Item.Value = vertex
+			effect.Item.Expiration = prototime.Expiration(vertex.GetExpiration())
 		case pb.PutOutcome_PUT_OUTCOME_EXPIRED:
-			items = append(items, graphcache.VertexItem[string, *pb.Vertex]{
-				Key: e.Original[i].GetKey(), CausalBarrier: true,
-			})
-			indexes = append(indexes, i)
-		case pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET,
-			pb.PutOutcome_PUT_OUTCOME_SUPERSEDED:
+			effect.Outcome = graphcache.PutOutcomeExpired
+			effect.Item.CausalBarrier = true
+		case pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET, pb.PutOutcome_PUT_OUTCOME_SUPERSEDED:
+			continue
 		default:
-			return nil, nil, errors.New("receipt Vertex Put original result is invalid")
+			return errors.New("receipt Vertex Put original result is invalid")
 		}
+		visit(effect)
 	}
-	return items, indexes, nil
+	return nil
 }
 
 func (c *receiptCoordinator) commitVertexPut(
@@ -401,12 +405,6 @@ func (c *receiptCoordinator) commitVertexPut(
 		IfAbsent: call.IfAbsent, Original: original, Accepted: accepted, Receipts: receipts,
 	}
 
-	if _, err := validateReceiptVertexPutWALEnvelope(envelope); err != nil {
-		if errors.Is(err, errReceiptVertexPutWireCapacity) {
-			return nil, s.replicationFrameCapacityError(err)
-		}
-		return nil, connect.NewError(connect.CodeInternal, err)
-	}
 	if err := s.validateReplicationFrame(envelope); err != nil {
 		return nil, err
 	}
@@ -448,7 +446,16 @@ func (c *receiptCoordinator) commitReplicatedVertexPut(
 	if err := pub.admitPeer(ctx, c.store, e, e.Receipts, ts); err != nil {
 		return err
 	}
-	items, indexes, err := originVertexPutEffects(e)
+	items := make([]graphcache.VertexItem[string, *pb.Vertex], 0, len(e.Receipts))
+	indexes := make([]int, 0, len(e.Receipts))
+	err := originVertexPutEffects(e, func(effect admittedVertexPut) {
+		item := effect.Item
+		if item.Value != nil {
+			item.Value = proto.Clone(item.Value).(*pb.Vertex)
+		}
+		items = append(items, item)
+		indexes = append(indexes, effect.Index)
+	})
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, err)
 	}
@@ -488,36 +495,17 @@ func (c *receiptCoordinator) commitReplicatedVertexPut(
 func maximalReceiptVertexPutEnvelope(
 	e *vertexPutReceiptEnvelope,
 ) (*vertexPutReceiptEnvelope, error) {
-	items, indexes, err := originVertexPutEffects(e)
+	// Frame admission only reads this projection. Keep the origin evidence
+	// borrowed and allocate only the receiver-specific accepted projection.
+	maximal := *e
+	maximal.Accepted = make([]admittedVertexPut, 0, len(e.Receipts))
+	err := originVertexPutEffects(e, func(effect admittedVertexPut) {
+		maximal.Accepted = append(maximal.Accepted, effect)
+	})
 	if err != nil {
 		return nil, err
 	}
-	accepted := make([]admittedVertexPut, len(items))
-	for i, item := range items {
-		outcome := graphcache.PutOutcomeAppliedAndLive
-		if item.CausalBarrier {
-			outcome = graphcache.PutOutcomeExpired
-		}
-		accepted[i] = admittedVertexPut{
-			Index:   indexes[i],
-			Item:    item,
-			Outcome: outcome,
-		}
-	}
-	maximal := &vertexPutReceiptEnvelope{
-		NamespaceFormat:   e.NamespaceFormat,
-		Origin:            e.Origin,
-		OriginSeq:         e.OriginSeq,
-		HLC:               e.HLC,
-		Epoch:             e.Epoch,
-		PolicyFingerprint: e.PolicyFingerprint,
-		IfAbsent:          e.IfAbsent,
-		Original:          cloneReceiptVertices(e.Original),
-		Accepted:          accepted,
-		Receipts:          cloneMutationReceipts(e.Receipts),
-	}
-
-	return maximal, nil
+	return &maximal, nil
 }
 
 func cloneReceiptVertices(vertices []*pb.Vertex) []*pb.Vertex {

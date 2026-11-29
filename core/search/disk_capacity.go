@@ -202,7 +202,7 @@ func (admission *DiskAdmission) Validate(ctx context.Context, now time.Time, cur
 	}
 	q := diskQuery{
 		index: idx, snap: admission.snapshot, work: work, now: now, stats: idx.footer.Stats,
-		capacity: idx.footer.Capacity,
+		capacity: idx.footer.Capacity, capacityOnly: true,
 	}
 	if err := q.applyChanges(mergeDiskPostimages(current, proposed)); err != nil {
 		return err
@@ -313,7 +313,7 @@ func (idx *DiskIndex) InspectAtWithChanges(ctx context.Context, now time.Time, c
 	defer func() { _ = view.Close() }()
 	q := diskQuery{
 		index: idx, snap: view.snapshot, work: newWorkTracker(ctx, diskBoundBudget(Budget{})),
-		now: now, stats: idx.footer.Stats, capacity: idx.footer.Capacity,
+		now: now, stats: idx.footer.Stats, capacity: idx.footer.Capacity, capacityOnly: true,
 	}
 	if err := q.applyChanges(changes); err != nil {
 		return IndexMemoryStats{}, err
