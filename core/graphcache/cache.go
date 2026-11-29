@@ -383,11 +383,16 @@ func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time) 
 // either the pre- or post-write state, which is the existing point-read
 // contract.
 func (c *GraphCache[S, T]) GetVertex(key S) (T, bool) {
+	value, found, _ := c.getVertex(key)
+	return value, found
+}
+
+func (c *GraphCache[S, T]) getVertex(key S) (T, bool, error) {
 	if c.publicationGate != nil {
 		c.publicationGate.RLock()
 		defer c.publicationGate.RUnlock()
 	}
-	return c.vertices.Get(key)
+	return c.vertices.GetAtChecked(key, time.Now())
 }
 
 // GetWeight returns the same live weight and visibility as GetEdgeDetail.
