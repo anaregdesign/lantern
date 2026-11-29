@@ -71,7 +71,7 @@ func TestVertexRowMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	backup := filepath.Join(t.TempDir(), "backup")
-	if _, err := db.Backup(ctx, backup, false, func(uint64, uint64, *tarp.Snapshot) error { return nil }); err != nil {
+	if _, err := db.Backup(ctx, backup, func(uint64, uint64, *tarp.Snapshot) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	dest := filepath.Join(t.TempDir(), "restored")
