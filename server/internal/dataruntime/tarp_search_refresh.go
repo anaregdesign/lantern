@@ -246,8 +246,13 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 			return err
 		}
 	}
-	err = reader.advance(ctx, w.relay.db, w.derived, selected.BaseID(), w.config.analyzer, w.config.scorer, search.Budget{}, w.config.options...)
+	published, err := reader.advance(ctx, w.relay.db, w.derived, selected.BaseID(), w.config.analyzer, w.config.scorer, search.Budget{}, w.config.options...)
 	if err == nil {
+		if published.ID != 0 {
+			if err := reclaimTarpSearchChanges(ctx, w.relay.db, published); err != nil {
+				return err
+			}
+		}
 		return w.reclaimAbandonedBase(ctx)
 	}
 	if ctx.Err() != nil {
@@ -335,24 +340,20 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInp
 	}
 	reader := w.relay.diskSearch
 	ref := tarpSearchBaseRef{ID: id, Source: input.source}
-	release, err := reader.holdAdmission(ctx)
-	if err != nil {
+	if err := reader.publishBase(ctx, func() error {
+		if err := selectTarpSearchBase(ctx, w.relay.db, w.derived, ref, w.config.analyzer, w.config.scorer,
+			w.config.maxChangeBytes, w.config.maxChangeKeys, w.config.options...); err != nil {
+			return err
+		}
+		selected, err := search.OpenDiskIndex(ctx, w.derived, id, ref.Source, w.config.analyzer, w.config.scorer, w.config.options...)
+		if err != nil {
+			return err
+		}
+		w.active, w.pending = id, old
+		reader.base.Store(selected)
+		return nil
+	}); err != nil {
 		return err
 	}
-	defer release()
-	reader.mu.Lock()
-	if err := selectTarpSearchBase(ctx, w.relay.db, w.derived, ref, w.config.analyzer, w.config.scorer,
-		w.config.maxChangeBytes, w.config.maxChangeKeys, w.config.options...); err != nil {
-		reader.mu.Unlock()
-		return err
-	}
-	selected, err := search.OpenDiskIndex(ctx, w.derived, id, ref.Source, w.config.analyzer, w.config.scorer, w.config.options...)
-	if err != nil {
-		reader.mu.Unlock()
-		return err
-	}
-	w.active, w.pending = id, old
-	reader.base.Store(selected)
-	reader.mu.Unlock()
 	return reclaimTarpSearchChanges(ctx, w.relay.db, ref)
 }

@@ -346,7 +346,8 @@ func TestTarpSearchAdmissionWaitsForTheSelectedRefreshBeforeStaging(t *testing.T
 	}
 	refreshDone := make(chan error, 1)
 	go func() {
-		refreshDone <- reader.advance(ctx, relay.db, derived, base.BaseID(), config.analyzer, nil, search.Budget{})
+		_, err := reader.advance(ctx, relay.db, derived, base.BaseID(), config.analyzer, nil, search.Budget{})
+		refreshDone <- err
 	}()
 	awaitSearchRefresh(t, func() bool {
 		_, err := search.OpenDiskIndex(ctx, derived, base.BaseID(), base.Source(), config.analyzer, nil)

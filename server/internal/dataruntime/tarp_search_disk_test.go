@@ -173,7 +173,11 @@ func TestTarpDiskSearchCaptureUsesCommittedChangesAndAdmittedKeys(t *testing.T) 
 	if err != nil || got.BackendError != nil || len(got.Hits) != 0 {
 		t.Fatalf("stale search result: %+v, %v", got, err)
 	}
-	if err := runtime.tarp.diskSearch.advance(ctx, runtime.GraphStore(), index, 1, analyzer, nil, search.Budget{}); err != nil {
+	published, err := runtime.tarp.diskSearch.advance(ctx, runtime.GraphStore(), index, 1, analyzer, nil, search.Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reclaimTarpSearchChanges(ctx, runtime.GraphStore(), published); err != nil {
 		t.Fatal(err)
 	}
 	advanced, err := runtime.GraphStore().Read()
