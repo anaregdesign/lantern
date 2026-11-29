@@ -46,13 +46,8 @@ func (c *GraphCache[S, T]) vertexTombstoneLocked(key S) (hlc.Timestamp, bool) {
 	return t.ts, true
 }
 
-// edgeTombstoneLocked is the edge sibling of vertexTombstoneLocked. The
-// tombstone is keyed on the full (tail, head) pair so deleting one
-// direction of a parallel pair never accidentally hides the other.
-func (c *GraphCache[S, T]) edgeTombstoneLocked(tail, head S) (hlc.Timestamp, bool) {
-	return c.edgeTombstoneLockedAt(tail, head, time.Now())
-}
-
+// Edge tombstones are keyed on the directed pair and read at the supplied
+// wall time so the expiry decision belongs to the caller's admission.
 func (c *GraphCache[S, T]) edgeTombstoneLockedAt(tail, head S, now time.Time) (hlc.Timestamp, bool) {
 	if c.edgeTombstones == nil {
 		return hlc.Timestamp{}, false
@@ -159,16 +154,7 @@ func (c *GraphCache[S, T]) edgeDeleteWriteAllowedLocked(tail, head S, ts hlc.Tim
 }
 
 func (c *GraphCache[S, T]) edgeDeleteWriteAllowedLockedAt(tail, head S, ts hlc.Timestamp, now time.Time) bool {
-	if tombstone, ok := c.edgeTombstoneLockedAt(tail, head, now); ok && ts.Less(tombstone) {
-		return false
-	}
-	if barrier, ok := c.edgeCausalBarriers[EdgeKey[S]{Tail: tail, Head: head}]; ok && ts.Less(barrier) {
-		return false
-	}
-	if live, ok := c.edges.lastPutHLC(tail, head); ok && ts.Less(live) {
-		return false
-	}
-	return true
+	return c.edgeWriteAllowedLockedAt(tail, head, ts, now, edgeReset)
 }
 
 // DeleteVertexHLC removes the vertex and stamps a tombstone so a late

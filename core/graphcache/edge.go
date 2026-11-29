@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
@@ -36,14 +37,10 @@ type weightValue struct {
 type weight struct {
 	// Cold buckets keep their lookup and causal metadata in RAM. Source
 	// payloads are borrowed from the active Tarp generation per operation.
-	load                 func(*time.Time) (storedWeight, error)
+	load                 func(storedWeightRead, time.Time) (storedWeight, error)
 	storedSummaryInvalid bool
 	cold                 bool
-	storedCount          int
-	storedExpiry         time.Time
-	storedExplicit       bool
-	storedSum            float32
-	storedLatest         time.Time
+	storedSummary        graphstore.EdgeSummary
 	changes              sourceChanges
 	lastOrdinal          uint64
 	mu                   sync.Mutex
@@ -78,12 +75,6 @@ type weight struct {
 	lastHLC hlc.Timestamp
 }
 
-// expires mirrors cache.IsLiveAt: only Go zero time is permanent. Even
-// epoch-range deadlines must trigger weight reconciliation.
-func expires(expiration time.Time) bool {
-	return !expiration.IsZero()
-}
-
 // weightCompactMin is the floor under the 2× growth trigger. Below this we
 // never compact — the slice header is already cheap and the linear walk would
 // dominate the add. Picked to roughly match an L1-resident weightValue slice.
@@ -97,7 +88,7 @@ func newWeight() *weight {
 // minExp. Caller must hold w.mu. Permanent contributions are ignored so they
 // never trip the reconcile-at-read trigger.
 func (w *weight) noteExpirationLocked(expiration time.Time) {
-	if !expires(expiration) {
+	if expiration.IsZero() {
 		return
 	}
 	if w.minExp.IsZero() || expiration.Before(w.minExp) {
@@ -114,26 +105,6 @@ func (w *weight) value() float32 {
 	defer w.releaseReadLocked()
 	w.flushLocked()
 	return w.sum
-}
-
-// latestExpiration returns the furthest-future expiration among the live
-// contributions, or the zero time when none remain. This is the moment after
-// which the edge weight is guaranteed to be zero.
-func (w *weight) latestExpiration() time.Time {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.loadLocked(time.Now()) {
-		return time.Time{}
-	}
-	defer w.releaseReadLocked()
-	w.flushLocked()
-	var latest time.Time
-	for _, v := range w.values {
-		if v.expiration.After(latest) {
-			latest = v.expiration
-		}
-	}
-	return latest
 }
 
 func (w *weight) addWithExpiration(value float32, expiration time.Time) {
@@ -188,7 +159,7 @@ func (w *weight) addWithExpirationContribHLCAt(value float32, expiration time.Ti
 	if !w.minExp.IsZero() && !now.Before(w.minExp) {
 		w.flushLockedAt(now)
 	}
-	if ts != (hlc.Timestamp{}) && w.lastHLC != (hlc.Timestamp{}) && !w.lastHLC.Less(ts) {
+	if ts != (hlc.Timestamp{}) && !edgeAdd.allows(ts, w.lastHLC) {
 		return false, w.sum
 	}
 	if !contribID.IsZero() {
@@ -254,7 +225,7 @@ func (w *weight) putWithExpirationHLCMode(value float32, expiration time.Time, t
 	if !w.editLocked(time.Now()) {
 		return false
 	}
-	if ts.Less(w.lastHLC) {
+	if !edgeReset.allows(ts, w.lastHLC) {
 		return false
 	}
 	// A Put is a reset floor, not an erasure of causally newer Adds that
@@ -275,7 +246,7 @@ func (w *weight) resetWithoutPutHLC(ts hlc.Timestamp) bool {
 	if !w.editLocked(time.Now()) {
 		return true
 	}
-	if ts.Less(w.lastHLC) {
+	if !edgeReset.allows(ts, w.lastHLC) {
 		return len(w.values) > 0
 	}
 	w.retainAddsNewerThanLocked(ts)
@@ -285,7 +256,7 @@ func (w *weight) resetWithoutPutHLC(ts hlc.Timestamp) bool {
 }
 
 // resetDeleteHLC leaves only Adds causally newer than an explicit Delete.
-// Delete's floor lives in the D4 tombstone, not in the permanent Put slot.
+// The D4 tombstone owns the Delete floor.
 func (w *weight) resetDeleteHLC(ts hlc.Timestamp) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -363,31 +334,15 @@ func (w *weight) isZeroAndPruned() (bool, int) {
 func (w *weight) isZeroAndPrunedAt(now time.Time) (bool, int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.cold && !w.storedSummaryInvalid && (w.storedExpiry.IsZero() || now.Before(w.storedExpiry)) {
-		return w.storedSum == 0 && !w.storedExplicit, 0
-	}
-	if !w.loadLocked(now) {
-		return false, 0
-	}
-	defer w.releaseReadLocked()
 	before := len(w.values)
 	if w.cold {
-		before = w.storedCount
+		before = w.storedSummary.Count
 	}
-	w.flushLockedAt(now)
-	pruned := before - len(w.values)
-	if w.sum != 0 {
-		return false, pruned
+	summary, ok := w.summaryLockedAt(now)
+	if !ok {
+		return false, 0
 	}
-	// A zero-sum bucket can still carry live replicated ContribIDs. Removing
-	// it would forget dedup evidence and allow one half of a cancelling pair
-	// to reappear when an old Add is replayed.
-	for _, v := range w.values {
-		if !v.contribID.IsZero() {
-			return false, pruned
-		}
-	}
-	return true, pruned
+	return summary.Reclaimable(), before - summary.Count
 }
 
 // replace atomically swaps all contributions for a single (value, expiration)
@@ -416,12 +371,9 @@ func (w *weight) replace(value float32, expiration time.Time) {
 	w.needsSort = false
 }
 
-// snapshot returns the cached sum, the furthest-future expiration among the
-// live contributions, and whether any live contributions remain — all under
-// a single lock acquisition and a single flush pass. Read-hot callers
-// (getDetail) should prefer this over chaining isZero / value /
-// latestExpiration, which triple-lock and triple-scan.
-func (w *weight) snapshot() (sum float32, latest time.Time, nonZero bool) {
+// snapshot returns the sum, source lifetime bound and nonzero decision under
+// one lock and in one pass.
+func (w *weight) snapshot() (sum float32, expiration time.Time, nonZero bool) {
 	return w.snapshotAt(time.Now())
 }
 
@@ -430,7 +382,7 @@ func (w *weight) snapshot() (sum float32, latest time.Time, nonZero bool) {
 // every visited edge, so (a) a walk over E' edges performs one clock read
 // instead of E', and (b) every edge in one walk decides liveness against the
 // same reference time instead of instants that drift as the walk progresses.
-func (w *weight) snapshotAt(now time.Time) (sum float32, latest time.Time, nonZero bool) {
+func (w *weight) snapshotAt(now time.Time) (sum float32, expiration time.Time, nonZero bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.snapshotLockedAt(now)
@@ -439,30 +391,20 @@ func (w *weight) snapshotAt(now time.Time) (sum float32, latest time.Time, nonZe
 // snapshotLockedAt is the shared body for a point read and a multi-edge read
 // that has locked all of its buckets before sampling one observation time.
 // Caller must hold w.mu.
-func (w *weight) snapshotLockedAt(now time.Time) (sum float32, latest time.Time, nonZero bool) {
+func (w *weight) snapshotLockedAt(now time.Time) (sum float32, expiration time.Time, nonZero bool) {
+	summary, ok := w.summaryLockedAt(now)
+	return summary.Weight, summary.Expiration(), ok && summary.Weight != 0
+}
+
+func (w *weight) summaryLockedAt(now time.Time) (graphstore.EdgeSummary, bool) {
+	if w.storedSummaryUsableAt(now) {
+		return w.storedSummary, true
+	}
 	if w.cold {
-		if !w.storedSummaryInvalid && (w.storedExpiry.IsZero() || now.Before(w.storedExpiry)) {
-			return w.storedSum, w.storedLatest, w.storedSum != 0
-		}
-		if w.storedSummaryInvalid {
-			state, err := w.load(&now)
-			if err != nil {
-				return 0, time.Time{}, false
-			}
-			return state.sum, state.latest, state.sum != 0
-		}
+		state, err := w.load(readStoredSummary, now)
+		return state.summary, err == nil
 	}
-	if !w.loadLocked(now) {
-		return 0, time.Time{}, false
-	}
-	defer w.releaseReadLocked()
-	w.flushLockedAt(now)
-	for _, v := range w.values {
-		if v.expiration.After(latest) {
-			latest = v.expiration
-		}
-	}
-	return w.sum, latest, w.sum != 0
+	return w.flushLockedAt(now), true
 }
 
 // snapshotEntry returns a copy of the bucket's live contributions, the
@@ -508,7 +450,7 @@ func (w *weight) flushLocked() {
 // flushLockedAt is flushLocked against a caller-supplied instant (#838).
 // Caller must hold w.mu. It also recomputes minExp over the survivors so the
 // reconcile-at-read trigger (#917) tracks the new earliest expiration.
-func (w *weight) flushLockedAt(now time.Time) {
+func (w *weight) flushLockedAt(now time.Time) graphstore.EdgeSummary {
 	if w.needsSort {
 		sort.SliceStable(w.values, func(i, j int) bool {
 			a, b := w.values[i], w.values[j]
@@ -520,24 +462,21 @@ func (w *weight) flushLockedAt(now time.Time) {
 		w.needsSort = false
 	}
 	write := 0
-	var sum float32
-	var minExp time.Time
+	var summary graphstore.EdgeSummary
 	for _, v := range w.values {
 		if cache.IsLiveAt(v.expiration, now) {
 			w.values[write] = v
 			write++
-			sum += v.value
-			if expires(v.expiration) && (minExp.IsZero() || v.expiration.Before(minExp)) {
-				minExp = v.expiration
-			}
+			summary.AddSource(v.value, v.expiration, !v.contribID.IsZero())
 		} else {
 			w.changes.note(v, true)
 		}
 	}
 	w.values = w.values[:write]
-	w.sum = sum
+	w.sum = summary.Weight
 	w.lastFlushLen = write
-	w.minExp = minExp
+	w.minExp = summary.Earliest
+	return summary
 }
 
 // edgeCache stores directed weighted edges using compact vertexID keys
@@ -626,8 +565,7 @@ func (c *edgeCache[S]) liveSumAt(tail, head S, now time.Time) float32 {
 	return sum
 }
 
-// getDetail returns the current weight and the latest contribution
-// expiration, so callers can surface the edge's effective deadline.
+// getDetail returns the current weight and its source lifetime bound.
 //
 // getDetail is a point read that does NOT require the caller to hold
 // GraphCache.mu: it pins both endpoint ids (pinBoth) so a concurrent

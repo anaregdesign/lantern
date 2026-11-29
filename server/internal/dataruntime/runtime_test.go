@@ -634,6 +634,15 @@ func TestServingRuntimePublicReceiptActivationProofs(t *testing.T) {
 	if err := fresh.ActivatePublicReceipts(primary, replication); err != nil {
 		t.Fatal(err)
 	}
+	other := NewExecutor(fresh.graph).WithReplication(fresh.log, fresh.clock, nil).WithTombstoneTTL(time.Hour)
+	other.runtime = fresh
+	other.receiptRetiredCatalog = fresh.receipt.retired
+	if err := other.ConfigureReceiptFollower(fresh.receipt.store); err != nil {
+		t.Fatal(err)
+	}
+	if other.publicReceiptRuntime() != nil {
+		t.Fatal("shared receipt state activated a different executor")
+	}
 	capability, err := primary.GetReceiptCapability(context.Background(), &pb.GetReceiptCapabilityRequest{})
 	if err != nil || !capability.GetEnabled() ||
 		!bytes.Equal(capability.GetPolicy().GetDeploymentEpoch(), config.Receipt.Epoch[:]) ||

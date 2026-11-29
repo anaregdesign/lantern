@@ -93,7 +93,7 @@ type SourceExpiry[K comparable] struct {
 type EdgeExpiry[K comparable] struct {
 	Key     EdgeKey[K]
 	Before  Edge
-	Removed bool // when false, only the Base was cleared
+	Removed bool // when false, only the reset source was cleared
 }
 
 // ReclaimExpired removes expired payloads and tombstones at a fixed recovery
@@ -190,8 +190,8 @@ func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now 
 		if err != nil {
 			return false, err
 		}
-		if edge.Base != nil {
-			return !cache.IsLiveAt(edge.Base.Expiration, now), nil
+		if edge.inlineSource != nil {
+			return !cache.IsLiveAt(edge.inlineSource.Expiration, now), nil
 		}
 		key, err := r.expiryEdgeKey(row.Key)
 		if err != nil {
@@ -310,7 +310,7 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 
 func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot, b Writer, now time.Time, gen uint64, row tarp.Entry, effects *ExpiryEffects[K]) error {
 	edge, err := decodeEdge(row.Value)
-	if err != nil || edge.Base != nil && cache.IsLiveAt(edge.Base.Expiration, now) {
+	if err != nil || edge.inlineSource != nil && cache.IsLiveAt(edge.inlineSource.Expiration, now) {
 		return err
 	}
 	key, err := r.expiryEdgeKey(row.Key)
@@ -322,11 +322,11 @@ func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot
 		return err
 	}
 	if hasSources {
-		if edge.Base == nil {
+		if edge.inlineSource == nil {
 			return nil
 		}
 		effects.Edges = append(effects.Edges, EdgeExpiry[K]{Key: key, Before: edge})
-		edge.Base = nil
+		edge.inlineSource = nil
 		return r.PutEdge(b, gen, key, edge)
 	}
 	if err := r.preserveExpiryBarrier(snap, b, gen, FloorKey[K]{Kind: EdgeBarrier, Tail: key.Tail, Head: key.Head}, edge.HLC); err != nil {

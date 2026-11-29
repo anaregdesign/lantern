@@ -75,9 +75,9 @@ func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, snap *tarp.Snapshot, g
 				return
 			}
 			if !keysOnly {
-				v.Value, err = r.values.Decode(row.Value[metadataSize:])
+				v, err = r.decodeVertexPayload(k, row.Value[metadataSize:], v.Expiration, v.HLC)
 				if err != nil {
-					yield(zero, fmt.Errorf("%w: decode vertex: %w", ErrInvalidRow, err))
+					yield(zero, err)
 					return
 				}
 			}

@@ -55,6 +55,30 @@ in the root module instead of under `server/`.
   concrete `GraphCache[string, *Vertex]`. Re-check this before trying to introduce
   generics in the provider graph.
 
+## Graph publication
+
+Every Edge weight is a Source. Put replaces the per-Edge reset Source and
+advances the reset floor. Add sources keep their own identities. Graphstore
+enumerates both through the same Source API and encodes the reset Source
+inline in the current Tarp format.
+
+A staged Edge Add result carries request-aligned weights and the indexes of
+receiver-local accepted effects. The original request supplies the identities
+and receipt intent. Local admission checks endpoint liveness when required.
+Replay applies the admitted endpoint-creation policy without checking the
+origin's liveness condition again.
+
+The WAL publication boundary commits the graph, receipts and origin continuity
+before releasing them and dispatching the log entry. The RAM prepared Vertex
+mutation owns its Search changes and restores its projections on abort.
+Durable Search consumes the final touched Vertex rows at the existing
+publication boundary.
+
+Receipt follower assembly binds the Store and its coordinators. Recovery,
+replication frame and backup certification bind the exact runtime. Obtaining a
+detached Snapshot source reads the current binding. Public receipt activation
+registers only the certified executor.
+
 ## Tests
 
 Follow the repo-wide 1:1 source↔test pairing (one `xxx_test.go` per `xxx.go`; sub-tests

@@ -13,6 +13,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestDiskGraphReadRPCs(t *testing.T) {
@@ -32,6 +33,7 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 			v := graphstore.Vertex[*pb.Vertex]{Value: &pb.Vertex{Key: key}}
 			if key == "d" {
 				v.Expiration = expired
+				v.Value.Expiration = timestamppb.New(expired)
 			}
 			if key == "a" {
 				v.Value = nil
@@ -42,7 +44,7 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 		}
 		for _, head := range []string{"a", "b", "b\x00", "c", "d", "missing", "z"} {
 			k := graphstore.EdgeKey[string]{Tail: "a", Head: head}
-			if err := rows.PutEdge(b, g, k, graphstore.Edge{LastOrdinal: 2, Base: &graphstore.Source{Weight: 1}}); err != nil {
+			if err := rows.PutEdge(b, g, k, graphstore.Edge{LastOrdinal: 2}.WithResetSource(&graphstore.Source{Weight: 1})); err != nil {
 				return err
 			}
 			w := float32(3)

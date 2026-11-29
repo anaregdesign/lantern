@@ -30,7 +30,7 @@ func TestStoredPrefixesReplaceBothRadixIndexes(t *testing.T) {
 			}
 		}
 		for _, head := range []string{"a", "a\x00", "b", "c"} {
-			if err := rows.PutEdge(b, g, graphstore.EdgeKey[string]{Tail: "a", Head: head}, graphstore.Edge{Base: &graphstore.Source{Weight: 1}}); err != nil {
+			if err := rows.PutEdge(b, g, graphstore.EdgeKey[string]{Tail: "a", Head: head}, graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: 1})); err != nil {
 				return err
 			}
 		}

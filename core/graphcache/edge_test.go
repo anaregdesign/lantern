@@ -451,7 +451,7 @@ func Test_weight_snapshot(t *testing.T) {
 			t.Fatalf("snapshot empty = (%v, %v, %v), want (0, zero, false)", sum, latest, nonZero)
 		}
 	})
-	t.Run("agrees with value/latestExpiration/isZero on live contributions", func(t *testing.T) {
+	t.Run("agrees with value and reclamation on live contributions", func(t *testing.T) {
 		w := newWeight()
 		w.addWithExpiration(1.5, now.Add(time.Minute))
 		w.addWithExpiration(2.5, now.Add(2*time.Minute))
@@ -460,11 +460,23 @@ func Test_weight_snapshot(t *testing.T) {
 		if got, want := sum, w.value(); got != want {
 			t.Errorf("snapshot.sum = %v, want %v", got, want)
 		}
-		if !latest.Equal(w.latestExpiration()) {
-			t.Errorf("snapshot.latest = %v, want %v", latest, w.latestExpiration())
+		if want := now.Add(2 * time.Minute); !latest.Equal(want) {
+			t.Errorf("snapshot.latest = %v, want %v", latest, want)
 		}
 		if nonZero == w.isZero() {
 			t.Errorf("snapshot.nonZero = %v, isZero = %v (should be opposite)", nonZero, w.isZero())
+		}
+	})
+	t.Run("permanent source outlives finite source", func(t *testing.T) {
+		w := newWeight()
+		deadline := now.Add(time.Minute)
+		w.addWithExpirationContribAt(1, time.Time{}, ContribID{}, now)
+		w.addWithExpirationContribAt(2, deadline, ContribID{}, now)
+		if sum, expiration, found := w.snapshotAt(now); sum != 3 || !expiration.IsZero() || !found {
+			t.Fatalf("mixed sources = (%v, %v, %v), want (3, zero, true)", sum, expiration, found)
+		}
+		if sum, expiration, found := w.snapshotAt(deadline); sum != 1 || !expiration.IsZero() || !found {
+			t.Fatalf("at expiry = (%v, %v, %v), want (1, zero, true)", sum, expiration, found)
 		}
 	})
 	t.Run("all expired collapses to zero", func(t *testing.T) {

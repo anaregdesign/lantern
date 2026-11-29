@@ -72,7 +72,7 @@ func (r *Rows[K, V]) Vertices(ctx context.Context, snap *tarp.Snapshot, gen uint
 				yield(zero, err)
 				return
 			}
-			value, err := r.decodeVertex(row.Value)
+			value, err := r.decodeVertex(key, row.Value)
 			if err != nil {
 				yield(zero, err)
 				return
@@ -199,6 +199,33 @@ func (r *Rows[K, V]) sourceBounds(gen uint64, k EdgeKey[K]) (scanBounds, error) 
 // HLC then ID order, independently of this storage enumeration order.
 func (r *Rows[K, V]) Sources(ctx context.Context, snap *tarp.Snapshot, gen uint64, k EdgeKey[K]) iter.Seq2[SourceEntry, error] {
 	return r.sources(ctx, snap, gen, k, nil)
+}
+
+// EdgeSources enumerates every retained contribution for an Edge on the
+// supplied cut, including the reset identity. This order is for transfer
+// and editing. Weight folds use canonical HLC and identity order.
+func (r *Rows[K, V]) EdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, k EdgeKey[K], edge Edge) iter.Seq2[SourceEntry, error] {
+	return r.edgeSources(ctx, snap, gen, k, edge, nil)
+}
+
+func (r *Rows[K, V]) edgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, k EdgeKey[K], edge Edge, charge func(int) error) iter.Seq2[SourceEntry, error] {
+	return func(yield func(SourceEntry, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(SourceEntry{}, err)
+			return
+		}
+		if source, exists := edge.ResetSource(); exists && !yield(SourceEntry{Source: source}, nil) {
+			return
+		}
+		for entry, err := range r.sources(ctx, snap, gen, k, charge) {
+			if err == nil && entry.ID.Ordinal > edge.LastOrdinal {
+				err = fmt.Errorf("%w: Add ordinal exceeds Edge high-water mark", ErrInvalidRow)
+			}
+			if !yield(entry, err) || err != nil {
+				return
+			}
+		}
+	}
 }
 
 func (r *Rows[K, V]) sources(ctx context.Context, snap *tarp.Snapshot, gen uint64, k EdgeKey[K], charge func(int) error) iter.Seq2[SourceEntry, error] {

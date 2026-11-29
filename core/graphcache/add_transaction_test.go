@@ -26,14 +26,13 @@ func TestEdgeAddTransaction(t *testing.T) {
 		if got, want := result.Effective, []float32{2, 5}; !equalFloat32s(got, want) {
 			t.Fatalf("Effective = %v, want %v", got, want)
 		}
-		if len(result.Accepted) != 2 || result.Accepted[0].Index != 0 || result.Accepted[1].Index != 1 {
-			t.Fatalf("Accepted = %+v", result.Accepted)
+		if len(result.AcceptedIndexes) != 2 || result.AcceptedIndexes[0] != 0 || result.AcceptedIndexes[1] != 1 {
+			t.Fatalf("Accepted = %+v", result.AcceptedIndexes)
 		}
 		result.Effective[0] = 99
-		result.Accepted[0].Index = 99
-		result.Accepted[0].Item.Weight = 99
+		result.AcceptedIndexes[0] = 99
 		if got := tx.Result(); !equalFloat32s(got.Effective, []float32{2, 5}) ||
-			got.Accepted[0].Index != 0 || got.Accepted[0].Item.Weight != 2 {
+			got.AcceptedIndexes[0] != 0 {
 			t.Fatalf("result aliases authoritative state: %+v", got)
 		}
 		tx.Commit()
@@ -76,7 +75,7 @@ func TestEdgeAddTransaction(t *testing.T) {
 			t.Fatal(err)
 		}
 		result := tx.Result()
-		if len(result.Accepted) != 0 || len(result.Effective) != 1 || result.Effective[0] != 4 {
+		if len(result.AcceptedIndexes) != 0 || len(result.Effective) != 1 || result.Effective[0] != 4 {
 			t.Fatalf("Result = %+v, want duplicate effective weight 4", result)
 		}
 		tx.Commit()
@@ -101,7 +100,7 @@ func TestEdgeAddTransaction(t *testing.T) {
 			t.Fatal(err)
 		}
 		result := tx.Result()
-		if len(result.Accepted) != 0 || !equalFloat32s(result.Effective, []float32{0}) {
+		if len(result.AcceptedIndexes) != 0 || !equalFloat32s(result.Effective, []float32{0}) {
 			t.Fatalf("Result = %+v, want rejected effective weight 0", result)
 		}
 		tx.Commit()
@@ -122,7 +121,7 @@ func TestEdgeAddTransaction(t *testing.T) {
 			t.Fatal(err)
 		}
 		result := tx.Result()
-		if len(result.Accepted) != 1 || !equalFloat32s(result.Effective, []float32{0}) {
+		if len(result.AcceptedIndexes) != 1 || !equalFloat32s(result.Effective, []float32{0}) {
 			t.Fatalf("Result = %+v, want accepted live effective weight 0", result)
 		}
 		tx.Commit()
@@ -226,7 +225,6 @@ func TestEdgeAddTransactionEndpointConstraints(t *testing.T) {
 	if after := captureStagedDeleteState(c); !reflect.DeepEqual(before, after) {
 		t.Fatal("abort changed retained endpoint/Edge state")
 	}
-	item.RequireLiveEndpoints = false
 	c.DeleteVertices([]string{"tail", "head"})
 	tx, err = c.BeginReplicatedEdgeAdd([]EdgeItem[string]{item}, hlc.Timestamp{})
 	if err != nil {

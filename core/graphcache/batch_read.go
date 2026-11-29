@@ -6,7 +6,9 @@ import (
 )
 
 // EdgeDetail is one request-index-aligned GetEdgeDetails result. Found is
-// false for an absent, expired, zero-sum, or dangling edge.
+// false for an absent, expired, zero-sum, or dangling edge. A visible edge's
+// Expiration is zero if any live source is permanent, or its last finite
+// source deadline otherwise.
 type EdgeDetail struct {
 	Weight     float32
 	Expiration time.Time

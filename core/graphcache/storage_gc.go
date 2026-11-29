@@ -215,7 +215,7 @@ func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance
 			edges += removedEdges
 			stats.ExpiredContributions += len(effects.Sources)
 			for _, edge := range effects.Edges {
-				if edge.Before.Base != nil {
+				if _, hadResetSource := edge.Before.ResetSource(); hadResetSource {
 					stats.ExpiredContributions++
 				}
 			}
@@ -359,8 +359,8 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 		c.mu.RUnlock()
 		if w != nil {
 			w.mu.Lock()
-			known = w.cold && !w.storedSummaryInvalid && (w.storedExpiry.IsZero() || now.Before(w.storedExpiry))
-			zero = w.storedSum == 0 && !w.storedExplicit
+			known = w.storedSummaryUsableAt(now)
+			zero = w.storedSummary.Reclaimable()
 			w.mu.Unlock()
 		}
 	}
@@ -369,7 +369,7 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 		if err != nil {
 			return structuralEdgeLive, err
 		}
-		zero = summary.Weight == 0 && !summary.Explicit
+		zero = summary.Reclaimable()
 	}
 	if zero {
 		return structuralEdgeZero, nil
@@ -490,10 +490,10 @@ func (c *GraphCache[S, T]) invalidateStoredExpirySource(key graphstore.EdgeKey[S
 	}
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
-	if !bucket.cold || bucket.storedCount < 1 {
+	if !bucket.cold || bucket.storedSummary.Count < 1 {
 		return fmt.Errorf("%w: expired Source disagrees with retained count", graphstore.ErrInvalidRow)
 	}
-	bucket.storedCount--
+	bucket.storedSummary.Count--
 	bucket.storedSummaryInvalid = true
 	return nil
 }

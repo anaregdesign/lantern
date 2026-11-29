@@ -9,7 +9,6 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
@@ -138,10 +137,7 @@ func (p *stagedPublication) commitStoredContributionDelete(
 	}
 	stage.Apply()
 	if err := p.commit(effect, ts, nil, stage.Commit, originTx, stage); err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return connect.NewError(connect.CodeUnavailable, err)
+		return stagedPublicationError(err)
 	}
 	return nil
 }

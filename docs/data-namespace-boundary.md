@@ -10,7 +10,16 @@ beginning with `sys:` or `data:` are ordinary distinct data keys. Prefixes, seed
 Edge endpoints, missing results, cursors, search and public exports use logical
 identities. Values and opaque credential/receipt bytes are never namespace-mapped.
 Typed `sys:` images remain outside graph mutations, search statistics and public
-export. Internal apply, WAL and private snapshots operate on physical identities.
+export.
+
+The public adapter classifies descriptor fields as identities or literal
+prefixes. It parses logical inputs before encoding and validates physical
+identities before decoding responses and export frames. `server/internal/keyspace`
+keeps these representations distinct. The adapter converts them to strings
+only when assigning protobuf fields or passing them to the generic graph.
+Authorization, receipt evidence, CDC and Search decode physical identities at
+their entry points. Internal apply, WAL and private snapshots validate physical
+identities without re-encoding them.
 
 Server admission captures one immutable policy cut before lookup or effect.
 Exact mixed-denied batches fail before any partial effect or existence disclosure.
@@ -27,6 +36,15 @@ and the actual lifecycle effect. Replay/status recheck current read, receipt and
 original mutation permissions before disclosing any original result; unproven
 legacy/unknown evidence is not a scoped wildcard. Original Add effective float32
 bytes, including non-finite accumulated results, remain authoritative.
+
+The Vertex disk row key owns physical identity. The row header owns expiration
+and HLC, and its atomically written metadata projection supports key-only and
+endpoint liveness checks. Writes and full payload reads validate that the
+embedded protobuf key and expiration agree with the row. That includes Search
+rebuild and private Snapshot capture. RPC and private Snapshot framing keep the
+original protobuf value and unknown fields. A stored nil payload is an implicit
+endpoint whose identity and expiration come from the row. Private backup keeps
+the current row encoding and verifies metadata when rebuilding the serving graph.
 
 The physical format is explicit on retained mutations, peer Subscribe/Snapshot/
 PeerStatus and whole-state recovery. Unknown or mismatched formats fail before

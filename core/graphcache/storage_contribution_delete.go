@@ -117,8 +117,7 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			plan.after = &weight{
 				lastHLC: bucket.header.HLC, lastOrdinal: bucket.header.LastOrdinal,
 				sum: retained.Weight, minExp: retained.Earliest, lastFlushLen: retained.Count,
-				storedSum: retained.Weight, storedCount: retained.Count, storedExpiry: retained.Earliest,
-				storedLatest: retained.Latest, storedExplicit: retained.Explicit,
+				storedSummary: retained,
 			}
 			storage.bindWeightLoader(physical, plan.after)
 		}
@@ -212,6 +211,8 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 }
 
 func sameContributionDeleteHeader(a, b graphstore.Edge) bool {
+	aSource, aPresent := a.ResetSource()
+	bSource, bPresent := b.ResetSource()
 	return a.HLC == b.HLC && a.LastOrdinal == b.LastOrdinal &&
-		(a.Base == nil && b.Base == nil || a.Base != nil && b.Base != nil && sameStoredSource(*a.Base, *b.Base))
+		aPresent == bPresent && (!aPresent || sameStoredSource(aSource, bSource))
 }

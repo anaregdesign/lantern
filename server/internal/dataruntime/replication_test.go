@@ -692,7 +692,7 @@ func TestLanternReplicationService_ReceiptSnapshotProducerUsesOneAtomicSourceCut
 	if _, err := f.coordinator.Commit(context.Background(), call); err != nil {
 		t.Fatal(err)
 	}
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := configureReceiptTestSource(f.service, f.coordinator.store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -816,7 +816,7 @@ func TestLanternReplicationService_ReceiptSnapshotConfigurationFailsClosed(t *te
 
 	t.Run("invalid policy", func(t *testing.T) {
 		f := newReceiptEdgeDeleteFixture(t, nil)
-		source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+		source, err := configureReceiptTestSource(f.service, f.coordinator.store)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -831,7 +831,7 @@ func TestLanternReplicationService_ReceiptSnapshotConfigurationFailsClosed(t *te
 		other := NewExecutor(f.cache).
 			WithReplication(f.service.log, f.service.clock, nil).
 			WithTombstoneTTL(time.Hour)
-		source, err := NewReceiptWholeStateSource(other, f.coordinator.store)
+		source, err := configureReceiptTestSource(other, f.coordinator.store)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -846,7 +846,7 @@ func TestLanternReplicationService_ReceiptSnapshotConfigurationFailsClosed(t *te
 
 	t.Run("different runtime", func(t *testing.T) {
 		f := newReceiptEdgeDeleteFixture(t, nil)
-		source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+		source, err := configureReceiptTestSource(f.service, f.coordinator.store)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -882,7 +882,7 @@ func TestLanternReplicationService_ReceiptSnapshotRejectsMalformedCutBeforeHeade
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newReceiptEdgeDeleteFixture(t, nil)
-			source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+			source, err := configureReceiptTestSource(f.service, f.coordinator.store)
 			if err != nil {
 				t.Fatal(err)
 			}

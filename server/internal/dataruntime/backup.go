@@ -145,10 +145,10 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 		}
 		return rows.HasVertexAt(cut.Snapshot, cut.Generation, key, now)
 	}
-	edges := rows.FoldedEdges(ctx, cut.Snapshot, cut.Generation, prefix, now)
+	edges := rows.BackupEdges(ctx, cut.Snapshot, cut.Generation, prefix, now)
 	if scope != nil {
-		reader := graphRead{cut: cut, rows: rows, now: now}
-		edges = reader.scopedEdges(ctx, prefix, prefix, "", "")
+		reader := graphRead{cut: cut, rows: rows, now: now, scope: scope}
+		edges = reader.scopedEdges(ctx, prefix, prefix, "", "", rows.BackupEdgeAt)
 	}
 	for e, err := range edges {
 		if err != nil {
@@ -184,24 +184,16 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 	return ctxToConnect(ctx.Err())
 }
 
-// foldBackupEdge collapses a snapshot edge's per-contribution
-// decomposition into the single wire Edge a backup carries: weight summed
-// across live contributions, expiration = the furthest-future contribution
-// (zero ⇒ permanent). This mirrors the fold in GraphCache.GetEdgeDetail
-// (core/graphcache weight.snapshot), so a dump→restore round-trip
-// reproduces the same GetEdge result.
+// foldBackupEdge uses the last finite deadline if one exists, so the
+// graph-only restore does not turn finite contributions into permanent ones.
 func foldBackupEdge(e graphcache.SnapshotEdge[string]) *pb.Edge {
-	var weight float32
-	var latest time.Time
+	var summary graphstore.EdgeSummary
 	for _, c := range e.Contributions {
-		weight += c.Weight
-		if c.Expiration.After(latest) {
-			latest = c.Expiration
-		}
+		summary.AddSource(c.Weight, c.Expiration, !c.ContribID.IsZero())
 	}
-	edge := &pb.Edge{Tail: e.Tail, Head: e.Head, Weight: weight}
-	if !latest.IsZero() {
-		edge.Expiration = timestamppb.New(latest)
+	edge := &pb.Edge{Tail: e.Tail, Head: e.Head, Weight: summary.Weight}
+	if !summary.Latest.IsZero() {
+		edge.Expiration = timestamppb.New(summary.Latest)
 	}
 	return edge
 }

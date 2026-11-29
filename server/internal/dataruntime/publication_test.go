@@ -1425,7 +1425,7 @@ func TestPublishRemoteMutationDurableClockFloorAfterWallRollback(t *testing.T) {
 		t.Fatalf("durable remote origin state = %+v", states)
 	}
 
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := configureReceiptTestSource(f.service, f.coordinator.store)
 	if err != nil {
 		t.Fatal(err)
 	}

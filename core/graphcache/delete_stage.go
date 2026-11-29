@@ -326,7 +326,7 @@ func cloneWeightForStaging(before *weight, now time.Time) *weight {
 	before.mu.Lock()
 	defer before.mu.Unlock()
 	if before.cold {
-		state, err := before.load(nil)
+		state, err := before.load(readStoredSources, now)
 		if err != nil {
 			return nil
 		}

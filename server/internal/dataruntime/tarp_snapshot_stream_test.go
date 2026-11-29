@@ -26,7 +26,7 @@ func TestTarpSnapshotStreamsPinnedGraphAndExactReceiptCut(t *testing.T) {
 				t.Fatal(err)
 			}
 			if r.receipt != nil {
-				source, err := NewReceiptWholeStateSource(s, r.receipt.store)
+				source, err := configureReceiptTestSource(s, r.receipt.store)
 				if err != nil {
 					t.Fatal(err)
 				}

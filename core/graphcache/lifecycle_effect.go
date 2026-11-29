@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
@@ -158,23 +159,18 @@ func (c *GraphCache[S, T]) edgeLifetimeLocked(key EdgeKey[S], now time.Time) lif
 	}
 	weight.mu.Lock()
 	defer weight.mu.Unlock()
-	if !weight.loadLocked(now) {
-		return lifetimeBefore{}
-	}
-	defer weight.releaseReadLocked()
-	var old lifetimeBefore
-	for _, value := range weight.values {
-		if !cache.IsLiveAt(value.expiration, now) {
-			continue
-		}
-		old.live = true
-		if value.expiration.IsZero() {
-			old.expiration = time.Time{}
-			return old
-		}
-		if value.expiration.After(old.expiration) {
-			old.expiration = value.expiration
+	var summary graphstore.EdgeSummary
+	if weight.cold {
+		summary, _ = weight.summaryLockedAt(now)
+	} else {
+		for _, value := range weight.values {
+			if cache.IsLiveAt(value.expiration, now) {
+				summary.AddSource(value.value, value.expiration, !value.contribID.IsZero())
+				if summary.Permanent {
+					break
+				}
+			}
 		}
 	}
-	return old
+	return lifetimeBefore{expiration: summary.Expiration(), live: summary.Count != 0}
 }

@@ -9,7 +9,6 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
@@ -113,14 +112,11 @@ func (s *Executor) CreateEdges(ctx context.Context, req *pb.CreateEdgesRequest) 
 			return nil, receiptStoreError(err)
 		}
 		defer storeTx.Abort()
-		classification, prior, err := storeTx.Classify(intents)
+		classification, prior, err := s.classifyReceiptCall(ctx, storeTx, intents)
 		if err != nil {
-			return nil, receiptStoreError(err)
+			return nil, err
 		}
 		if classification == mutationreceipt.Duplicate {
-			if err := s.authorizeReceiptRows(ctx, prior); err != nil {
-				return nil, err
-			}
 			return edgeCreateReceiptResponse(prior)
 		}
 		placeholders := make([][]byte, len(items))
@@ -207,10 +203,7 @@ func (s *Executor) CreateEdges(ctx context.Context, req *pb.CreateEdgesRequest) 
 	}
 	err = publication.commit(envelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
 	if err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return nil, connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return nil, connect.NewError(connect.CodeUnavailable, err)
+		return nil, stagedPublicationError(err)
 	}
 	return &pb.CreateEdgesResponse{Outcomes: outcomes}, nil
 }

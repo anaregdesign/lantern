@@ -99,13 +99,6 @@ type GraphCache[S comparable, T any] struct {
 	// this RLock through the query. Writers acquire mu before this barrier.
 	// Batch analysis is complete before the writer takes Lock.
 	searchCommitMu sync.RWMutex
-	// searchPreappliedEvictions suppresses the search-index portion of the
-	// synchronous vertex eviction hook when a prepared batch has already
-	// applied the same deletion through IndexManyPrepared. Dictionary and
-	// prefix cleanup still run normally. The separate mutex is required because
-	// eviction hooks may fire without GraphCache.mu.
-	searchEvictionMu          sync.Mutex
-	searchPreappliedEvictions map[S]int
 
 	// vertexHLC tracks the last HLC accepted by PutVertexWithExpirationHLC
 	// (the LWW replication apply path; #182). It is only populated when
@@ -442,9 +435,9 @@ func (c *GraphCache[S, T]) GetWeight(tail, head S) (float32, bool) {
 	return w, true
 }
 
-// GetEdgeDetail returns the current edge weight together with the latest
-// contribution expiration. The expiration is the moment after which the edge
-// is guaranteed to have decayed to zero. When no edge exists, ok is false.
+// GetEdgeDetail returns the current edge weight and the last live source
+// deadline. The deadline is zero when any live source is permanent. Earlier
+// source deadlines can change the weight. When no edge is visible, ok is false.
 //
 // Like GetWeight it is a lock-free point read (see edges.getDetail): it does
 // not take GraphCache.mu and may observe either the pre- or post-write state

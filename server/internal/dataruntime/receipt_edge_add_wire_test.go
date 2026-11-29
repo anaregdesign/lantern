@@ -376,14 +376,15 @@ func canonicalReceiptEdgeAddValidationEnvelope(tb testing.TB, count int) *graphA
 		Receipts:           make([]mutationreceipt.Receipt, count),
 	}
 	for i := range count {
-		tail, err := keyspace.DataKey("canonical:tail:" + string(rune('a'+i)))
+		tailKey, err := keyspace.ParseLogicalKey("canonical:tail:" + string(rune('a'+i)))
 		if err != nil {
 			tb.Fatal(err)
 		}
-		head, err := keyspace.DataKey("canonical:head")
+		headKey, err := keyspace.ParseLogicalKey("canonical:head")
 		if err != nil {
 			tb.Fatal(err)
 		}
+		tail, head := tailKey.DataKey().String(), headKey.DataKey().String()
 		edge := &pb.Edge{
 			Tail: tail, Head: head, Weight: 1.25,
 			Expiration: timestamppb.New(issued.Add(time.Hour)),
@@ -623,15 +624,15 @@ func TestReceiptEdgeAddValidationProjectionMatchesOwnedBytes(t *testing.T) {
 					e.AcceptedIndexes = nil
 					for i, edge := range e.Original {
 						if !profile.namespaced {
-							var err error
-							edge.Tail, err = keyspace.LogicalKey(edge.Tail)
+							tail, err := keyspace.DecodeDataKey(edge.Tail)
 							if err != nil {
 								t.Fatal(err)
 							}
-							edge.Head, err = keyspace.LogicalKey(edge.Head)
+							head, err := keyspace.DecodeDataKey(edge.Head)
 							if err != nil {
 								t.Fatal(err)
 							}
+							edge.Tail, edge.Head = tail.String(), head.String()
 						}
 						switch profile.expiration {
 						case "nil":

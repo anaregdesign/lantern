@@ -223,9 +223,6 @@ func (r *tarpSnapshotReader) body(ctx context.Context, send func(*pb.SnapshotRes
 			continue
 		}
 		data := replicationSnapshotVertex(graphcache.SnapshotVertex[string, *pb.Vertex]{Key: row.Key, Value: v.Value, Expiration: v.Expiration, HLC: v.HLC})
-		if data.GetKey() != row.Key {
-			return errors.New("stored Vertex identity differs from Snapshot row")
-		}
 		item := &pb.SnapshotVertex{Vertex: data, Hlc: hlcToProto(v.HLC)}
 		if r.format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
 			if !validReceiptSnapshotVertexValue(data) || !validOptionalReceiptSnapshotTimestamp(data.GetExpiration()) {
@@ -352,19 +349,17 @@ func (r *tarpSnapshotReader) edge(ctx context.Context, row graphstore.EdgeEntry[
 	if ok && e.HLC.Less(floor.HLC) {
 		e.HLC = floor.HLC
 	}
-	appendSource := func(id graphcache.ContribID, s graphstore.Source) {
-		if cache.IsLiveAt(s.Expiration, r.now) {
-			e.Contributions = append(e.Contributions, graphcache.SnapshotContribution{ContribID: id, HLC: s.HLC, Weight: s.Weight, Expiration: s.Expiration, DerivedAggregate: s.DerivedAggregate})
-		}
-	}
-	if row.Edge.Base != nil {
-		appendSource(graphcache.ContribID{}, *row.Edge.Base)
-	}
-	for source, err := range r.rows.Sources(ctx, snap, gen, k) {
+	for entry, err := range r.rows.EdgeSources(ctx, snap, gen, k, row.Edge) {
 		if err != nil {
 			return nil, err
 		}
-		appendSource(source.ID.ContribID, source.Source)
+		source := entry.Source
+		if cache.IsLiveAt(source.Expiration, r.now) {
+			e.Contributions = append(e.Contributions, graphcache.SnapshotContribution{
+				ContribID: entry.ID.ContribID, HLC: source.HLC, Weight: source.Weight,
+				Expiration: source.Expiration, DerivedAggregate: source.DerivedAggregate,
+			})
+		}
 	}
 	if len(e.Contributions) == 0 {
 		return nil, nil

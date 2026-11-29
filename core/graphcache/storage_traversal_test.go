@@ -39,7 +39,7 @@ func TestStoredTraversalPinnedCutAndAdmission(t *testing.T) {
 		}
 		put := func(tail, head string, weight float32) error {
 			return rows.PutEdge(w, gen, graphstore.EdgeKey[string]{Tail: tail, Head: head},
-				graphstore.Edge{Base: &graphstore.Source{Weight: weight, Expiration: deadline}})
+				graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: weight, Expiration: deadline}))
 		}
 		return errors.Join(put("anchor", smallest, -2), put("anchor", other, -2),
 			put("anchor", denied, -100), put("anchor", "v:expired", -100),
@@ -143,7 +143,7 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 		t.Fatal(err)
 	}
 	ram := NewGraphCache[string, string](0)
-	now := time.Now()
+	now := time.Unix(100, 0)
 	if err := ram.PutVertexWithExpiration("origin", "seed", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
@@ -160,15 +160,20 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 			}
 			ram.PutEdgeWithExpiration("origin", key, weight, time.Time{})
 			ram.PutEdgeWithExpiration(key, "origin", 1, time.Time{})
-			if err := rows.PutVertex(writer, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
+			var deadline time.Time
+			if i == 0 {
+				deadline = now.Add(time.Minute)
+				ram.vertices.PutWithExpiration(key, key, deadline)
+			}
+			if err := rows.PutVertex(writer, gen, key, graphstore.Vertex[string]{Value: key, Expiration: deadline}); err != nil {
 				return err
 			}
 			if err := rows.PutEdge(writer, gen, graphstore.EdgeKey[string]{Tail: "origin", Head: key},
-				graphstore.Edge{Base: &graphstore.Source{Weight: weight}}); err != nil {
+				graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: weight})); err != nil {
 				return err
 			}
 			if err := rows.PutEdge(writer, gen, graphstore.EdgeKey[string]{Tail: key, Head: "origin"},
-				graphstore.Edge{Base: &graphstore.Source{Weight: 1}}); err != nil {
+				graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: 1})); err != nil {
 				return err
 			}
 		}
@@ -184,7 +189,7 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 		} {
 			ram.edges.addWithExpirationContribAt(edge.tail, edge.head, 11, edge.deadline, ContribID{}, now.Add(-2*time.Hour))
 			if err := rows.PutEdge(writer, gen, graphstore.EdgeKey[string]{Tail: edge.tail, Head: edge.head},
-				graphstore.Edge{Base: &graphstore.Source{Weight: 11, Expiration: edge.deadline}}); err != nil {
+				graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: 11, Expiration: edge.deadline})); err != nil {
 				return err
 			}
 		}
@@ -197,7 +202,7 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 		ram.AddEdgeWithExpiration("head:01", "head:02", 1, time.Time{})
 		ram.AddEdgeWithExpiration("head:01", "head:02", -1, time.Time{})
 		zero := graphstore.EdgeKey[string]{Tail: "head:01", Head: "head:02"}
-		if err := rows.PutEdge(writer, gen, zero, graphstore.Edge{LastOrdinal: 1, Base: &graphstore.Source{Weight: 1}}); err != nil {
+		if err := rows.PutEdge(writer, gen, zero, graphstore.Edge{LastOrdinal: 1}.WithResetSource(&graphstore.Source{Weight: 1})); err != nil {
 			return err
 		}
 		if err := rows.PutSource(writer, gen, zero, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: -1}); err != nil {
@@ -221,6 +226,10 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx = WithQueryView(ctx, scope)
+	ram.mu.RLock()
+	defer ram.mu.RUnlock()
+	captured := ramTraversal[string, string]{cache: ram, now: now, scope: scope}
+	budget := PPRWorkBudget{}
 	keep := func(key string) bool { return strings.HasPrefix(key, "head:") }
 	for _, tc := range []struct {
 		name      string
@@ -234,7 +243,7 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 				}
 				return reader
 			}
-			want, wantExpires, err := ram.NeighborWithExpirationsContext(ctx, "origin", 2, 10, tc.weighting, false, keep)
+			want, wantExpires, err := captured.neighbor(ctx, "origin", 2, 10, tc.weighting, false, keep, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -246,7 +255,7 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 				!maps.EqualFunc(wantExpires, gotExpires, func(a, b map[string]time.Time) bool { return maps.EqualFunc(a, b, time.Time.Equal) }) {
 				t.Fatalf("stored BFS=%v %v err=%v, want %v %v", got, gotExpires, err, want, wantExpires)
 			}
-			want, err = ram.PersonalizedPageRankContext(ctx, "origin", 10, DefaultPPRAlpha, DefaultPPREpsilon, tc.weighting, keep)
+			want, err = captured.pageRank(ctx, "origin", 10, DefaultPPRAlpha, DefaultPPREpsilon, tc.weighting, keep, budget)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -254,7 +263,7 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 			if err != nil || !maps.Equal(want.Vertices, got.Vertices) || !maps.Equal(want.Edges["origin"], got.Edges["origin"]) {
 				t.Fatalf("stored PageRank=%v err=%v, want %v", got, err, want)
 			}
-			want, wantExpires, err = ram.LocalCommunityContext(ctx, "origin", 10, DefaultPPRAlpha, DefaultPPREpsilon, tc.weighting, keep)
+			want, wantExpires, err = captured.community(ctx, "origin", 10, DefaultPPRAlpha, DefaultPPREpsilon, tc.weighting, keep, budget)
 			if err != nil {
 				t.Fatal(err)
 			}

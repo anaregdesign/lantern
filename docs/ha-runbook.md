@@ -768,6 +768,11 @@ recovered position, and let the peer pump request the missing suffix or
 Snapshot. Check the original operation’s status before retrying a receipt
 mutation.
 
+Staged receipt writes report `RESOURCE_EXHAUSTED` for definite log sequence
+or receipt payload capacity rejection. Lost WAL acknowledgement or interrupted
+publication returns `UNAVAILABLE` and fences the runtime for recovery, even
+when the underlying error also reports a capacity limit.
+
 ### 9.3 Pod stuck `NOT_SERVING` after restart
 
 Check the rejected native mode/configuration, exact owned durable state,

@@ -15,16 +15,17 @@ func receiptResourceIdentity(format, key, head string) (mutationreceipt.Resource
 	if format != keyspace.Version {
 		return mutationreceipt.ResourceIdentity{}, keyspace.ErrInvalidKey
 	}
-	logical, err := keyspace.LogicalKey(key)
+	logical, err := keyspace.DecodeDataKey(key)
 	if err != nil {
 		return mutationreceipt.ResourceIdentity{}, err
 	}
-	resource := mutationreceipt.ResourceIdentity{Key: logical}
+	resource := mutationreceipt.ResourceIdentity{Key: logical.String()}
 	if head != "" {
-		resource.Head, err = keyspace.LogicalKey(head)
+		logicalHead, err := keyspace.DecodeDataKey(head)
 		if err != nil {
 			return mutationreceipt.ResourceIdentity{}, err
 		}
+		resource.Head = logicalHead.String()
 	}
 	return resource, nil
 }

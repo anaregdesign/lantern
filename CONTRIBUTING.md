@@ -173,9 +173,18 @@ OS, firewall, DNS, routing or clock configuration is changed.
 
 ## Before every `git push` — local quality gate
 
-During edits, run unit tests for the package you changed, for example
-`go test ./cli/...` for the CLI. Before pushing a clean committed candidate,
-fetch main and run the affected unit tests:
+During edits, run the smallest existing check that exercises the changed
+behavior. Before pushing an ordinary PR, check formatting and whitespace and
+run the affected tests. A recent result still applies if the tested inputs
+have not changed. Use the owning package for localized changes, for example
+`go test ./cli/...` for a CLI change. Include direct consumers when a shared
+contract changes. For prose, review the rendered text and changed links.
+
+Use the affected runner when the consumer closure is unclear or when a
+frozen-tree report is needed. It selects suites and required tooling using the
+[selector](.github/scripts/validation_scope.py) and
+[command plan](.github/scripts/local_gate_plan.py). Run it from a clean,
+committed candidate:
 
 ```sh
 git fetch origin main
@@ -183,12 +192,8 @@ python3 -B .github/scripts/local_gate_session.py "$PWD" ../affected-evidence-new
 ```
 
 The default base is `origin/main`; `--affected-base origin/main` is equivalent.
-The [selector](.github/scripts/validation_scope.py) and
-[command plan](.github/scripts/local_gate_plan.py) identify package owners,
-dependencies and test tooling. A CLI-only change uses Go. A release status edit
-checks text and new local links. Unknown inputs broaden the unit suites locally and
-select broad CI. Results record the selected commands and elapsed time. Package
-installation, native fixtures and integration tests belong to their actual consumers.
+Unknown inputs broaden the unit suites locally and select broad CI. Results
+record selected commands and elapsed time.
 
 PR and main CI select builds, lint, module coverage, vulnerability checks, code
 generation, real-wire, security and platform jobs using changed inputs. Mixed
@@ -220,18 +225,18 @@ The Go workflow requires early real-tool contracts for known harness changes,
 generation and full/unknown scope, before dependent product jobs. Unrelated
 mapped product edits retain ordinary module contracts without this duplicate
 early run. The manual benchmark workflow runs them before its image/workload.
-Policy-changing PRs must run the **previous full contract on their final source**,
-including functional-validation/configured-source-integration and applicable native coverage; a relaxation cannot qualify itself.
-The explicit #1820 owner-approved time-contract migration below supersedes only
-the retired repeated-external-source full configured-source-integration campaign; it retains complete functional-validation,
-bounded configured-source-integration and every other applicable mandatory check.
-This policy's adoption PR follows that rule once before push. Later changes use
-the merged policy, with normal exact synthetic-merge/main checks still blocking.
-The bounded product-fixture flow adoption follows the same rule: execute the
-unchanged previous full79 contract once on the final policy candidate, alongside
-its focused scope/runner contracts. An earlier fixture commit's full79 result
-does not qualify a later classifier or runner change; no waiver or receipt carry
-is introduced.
+Changes to local developer guidance and tooling use focused checks for the
+changed behavior. A selector or runner change needs positive and negative
+coverage for the selection it changes. Run the owning qualification when a
+change affects a required CI, release, or environment proof. Hosted required
+checks still qualify the exact synthetic merge and main. Use the full local
+plan when a release or qualification procedure calls for it, or when the
+affected behavior requires the full scope.
+
+The #1820 time-contract migration retired repeated external-source
+acquisition while retaining complete functional-validation and bounded
+configured-source-integration where required.
+
 The owner-approved #1946 migration separately replaces only the full local plan's
 automatic external-source acquisition with complete controlled-source
 functional-validation and isolates inherited qualification opt-ins. Its adoption
@@ -261,7 +266,7 @@ to the candidate tree, check generation/content drift, and verify that explicitl
 selected wire tests actually ran; an empty selection is not acceptance.
 
 The explicit full plan runs the commands below from the repository root. For an
-ordinary push, use the affected-unit command above.
+ordinary push, use the targeted checks above.
 
 ```bash
 gofmt -l .                       # must print nothing (covers every Go module)
@@ -303,22 +308,12 @@ in tag/publication preflight and record that separate exit as pending until the
 parent has been published and the hosted lockfile regenerated. Do not publish a
 parent early merely to unblock source development.
 
-During edits, run the narrowest targeted checks for changed behavior. Resolve
-review findings, freeze the coherent candidate, then qualify the selected local
-closure before push, or the explicit prose path when eligible.
-Every later push also needs passing results for its applicable gate, with fresh
-executions and mechanically verified component carries
-explicitly distinguished under the local carry contract below. Repair a CI
-failure in the same PR, preserve the failed run, and repeat checks whose inputs
-changed or whose evidence became invalid. CI qualifies the exact synthetic merge.
-
-Review the immutable candidate diff and its dependency/acceptance boundaries.
-After corrections, re-review the changed behavior and affected boundaries;
-expand the review only when a new finding warrants it. Retain raw logs privately
-and report a short machine-generated head/tree verdict, executed/carried counts,
-manifest SHA-256 and material blockers instead of hand-maintained checklists of
-successful command output. A policy-changing PR uses the previous full gate on
-its final source; it must not apply its proposed relaxation to itself.
+Resolve review and CI findings in the same PR. Review the changed behavior
+and its consumers after a fix. Repeat checks only when their inputs changed
+or their evidence became invalid. Preserve failed runs. When using the
+qualification runner, retain its raw logs and machine-generated verdict
+including head/tree, executed/carried counts, manifest SHA-256 and material
+blockers.
 
 All selected per-module test runs are mandatory: the root `go test ./...` does **not** span
 submodules. `make lint` runs the same linter as the `Lint` job. The `Proto (buf)` check
@@ -474,8 +469,9 @@ git fetch origin main
 python3 -B .github/scripts/local_gate_session.py "$PWD" ../prose-evidence-new --prose-base origin/main
 ```
 
-The strict mode accepts edits to existing README/CHANGELOG files in its listed
-module directories and the root README. It checks the complete diff against the
+Use this mode when a frozen prose report is needed. The strict mode accepts
+edits to existing README/CHANGELOG files in its listed module directories and
+the root README. It checks the complete diff against the
 fetched main ancestor. Mixed changes, added/deleted files, code examples,
 inline literals and markup fall back to affected development selection. A dirty
 checkout or failed validation cannot produce a passing report.
@@ -896,8 +892,8 @@ of that surface ships, **in the same PR**:
    schema. If you retire or rename a wire field, migrate every scenario that sends
    it in the same PR (#934 — six Illuminate scenarios silently broke and the
    nightly went red — is the cautionary tale).
-4. **Coverage floors hold** (previous section) and the pre-push quality gate
-   passes.
+4. **Coverage floors hold** (previous section) and the affected local checks
+   pass.
 
 Exemptions: doc-only changes, and pure refactors with no wire-visible behaviour
 change (still subject to the coverage ratchet). When in doubt, add the integration

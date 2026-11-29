@@ -167,7 +167,12 @@ and [the Lantern workload measurements](https://github.com/anaregdesign/lantern/
 `lantern-cli dump` streams a logical point-in-time graph in protobuf or
 NDJSON form. `lantern-cli restore` replays public Put operations with the
 caller’s current authority. The export contains effective Edge weights and
-the Vertex and Edge expiration times. Contribution identities, insertion
+the Vertex expiration times. Each exported Edge has one folded weight and
+uses the last finite source deadline if any source has one. A graph-only
+restore therefore cannot keep a finite contribution forever when it shared
+an Edge with a permanent source. Live Edge reads report no deadline in
+that mixed case because the permanent source can outlive each finite one.
+Contribution identities, insertion
 history, receipt results, causal floors and private replication positions are
 available through private node recovery. A folded non-finite Edge weight
 cannot be submitted as a new public Put.

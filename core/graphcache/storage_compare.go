@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -108,16 +107,13 @@ func (c *GraphCache[S, T]) MatchesStorageGeneration(ctx context.Context, rows *g
 func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K], scratch *[]graphstore.SourceEntry) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	edge, sources := row.Edge, row.Sources
+	edge := row.Edge
 	if w.lastHLC != edge.HLC || w.lastOrdinal != edge.LastOrdinal {
 		return false
 	}
-	want := len(sources)
-	if edge.Base != nil {
-		want++
-	}
+	want := row.SourceCount()
 	if w.cold {
-		if w.storedCount != want {
+		if w.storedSummary.Count != want {
 			return false
 		}
 		// Online reclamation can invalidate a derived summary without
@@ -126,20 +122,12 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 		if w.storedSummaryInvalid {
 			return true
 		}
-		detail, folded := row.RetainedDetail(*scratch)
+		summary, folded := row.RetainedSummary(*scratch)
 		*scratch = folded
-		var earliest time.Time
-		var explicit bool
-		for _, entry := range folded {
-			expires := entry.Source.Expiration
-			if !expires.IsZero() && (earliest.IsZero() || expires.Before(earliest)) {
-				earliest = expires
-			}
-			explicit = explicit || entry.ID.ContribID != ([24]byte{})
-		}
-		sameSum := w.storedSum == detail.Weight || math.IsNaN(float64(w.storedSum)) && math.IsNaN(float64(detail.Weight))
-		return sameSum &&
-			w.storedExpiry.Equal(earliest) && w.storedLatest.Equal(detail.Expiration) && w.storedExplicit == explicit
+		got := w.storedSummary
+		sameSum := got.Weight == summary.Weight || math.IsNaN(float64(got.Weight)) && math.IsNaN(float64(summary.Weight))
+		return sameSum && got.Earliest.Equal(summary.Earliest) && got.Latest.Equal(summary.Latest) &&
+			got.Explicit == summary.Explicit && got.Permanent == summary.Permanent
 	}
 	if len(w.values) != want {
 		return false
@@ -147,11 +135,8 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 	// Hot rows may have been changed by the failed attempt. Their causal
 	// fold order differs from their physical order, so match by source ID.
 	retained := make(map[graphstore.SourceID]graphstore.Source, want)
-	for _, item := range sources {
+	for item := range row.AllSources() {
 		retained[item.ID] = item.Source
-	}
-	if edge.Base != nil {
-		retained[graphstore.SourceID{}] = *edge.Base
 	}
 	for _, v := range w.values {
 		id := graphstore.SourceID{ContribID: v.contribID, Ordinal: v.ordinal}

@@ -27,7 +27,7 @@ func TestStoredSourceChangesCanBePreparedTwice(t *testing.T) {
 	if err := db.UpdateRows(t.Context(), func(g uint64, _ *tarp.Snapshot, b graphstore.Writer) error {
 		return errors.Join(
 			r.PutVertex(b, g, "x", graphstore.Vertex[string]{}), r.PutVertex(b, g, "y", graphstore.Vertex[string]{}),
-			r.PutEdge(b, g, k, graphstore.Edge{Base: &graphstore.Source{Weight: 3}, LastOrdinal: 4}),
+			r.PutEdge(b, g, k, graphstore.Edge{LastOrdinal: 4}.WithResetSource(&graphstore.Source{Weight: 3})),
 			r.PutSource(b, g, k, graphstore.SourceID{Ordinal: 4}, graphstore.Source{Weight: 4, Expiration: exp}),
 			r.PutSource(b, g, k, graphstore.SourceID{ContribID: [24]byte{1}}, graphstore.Source{Weight: 2}),
 		)

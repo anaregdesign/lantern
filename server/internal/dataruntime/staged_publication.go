@@ -4,6 +4,8 @@ import (
 	"errors"
 	"log/slog"
 
+	"connectrpc.com/connect"
+
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -66,24 +68,59 @@ func (p *stagedPublication) commit(
 	} else {
 		_, err = p.service.log.CommitWithPostRingPublication(op, ts, release)
 	}
-	if err != nil && stagedPublicationRequiresRecovery(err) {
+	if stagedPublicationRequiresRecovery(err) {
 		p.service.markReceiptCommitFaultLocked()
 	}
 	return err
 }
 
-// Uncertain outcomes take precedence over abort/readiness sentinels: a WAL can
-// return ErrClosed or ErrSeqExhausted as its underlying error, and the Log then
-// joins it with ErrWALIndeterminate. Family-specific response codes stay in the
-// adapters; they cannot certify whether the durable write was absent.
-func stagedPublicationRequiresRecovery(err error) bool {
-	if errors.Is(err, mutationlog.ErrWALIndeterminate) ||
-		errors.Is(err, mutationlog.ErrPublicationInterrupted) {
-		return true
+type publicationDisposition uint8
+
+const (
+	publicationPublished publicationDisposition = iota
+	publicationRejected
+	publicationIndeterminate
+	// A WAL write succeeded but its publication did not complete. The
+	// Log may already be fenced by an earlier attempt with this outcome.
+	publicationInterrupted
+)
+
+func classifyStagedPublication(err error) publicationDisposition {
+	switch {
+	case err == nil:
+		return publicationPublished
+	case errors.Is(err, mutationlog.ErrWALIndeterminate):
+		return publicationIndeterminate
+	case errors.Is(err, mutationlog.ErrPublicationInterrupted):
+		return publicationInterrupted
 	}
 	var definite *mutationlog.DefiniteWALAbort
-	return err != nil && !errors.As(err, &definite) &&
-		!errors.Is(err, mutationlog.ErrClosed) && !errors.Is(err, mutationlog.ErrSeqExhausted)
+	if errors.As(err, &definite) || errors.Is(err, mutationlog.ErrClosed) ||
+		errors.Is(err, mutationlog.ErrSeqExhausted) {
+		return publicationRejected
+	}
+	return publicationIndeterminate
+}
+
+func stagedPublicationRequiresRecovery(err error) bool {
+	disposition := classifyStagedPublication(err)
+	return disposition == publicationIndeterminate || disposition == publicationInterrupted
+}
+
+// A nested capacity or Search error only describes the rejection when the
+// log can prove the attempt did not apply. Recovery always takes precedence.
+func stagedPublicationError(err error) error {
+	if classifyStagedPublication(err) == publicationRejected {
+		if rejection := diskSearchWriteRejection(err); rejection != nil {
+			return rejection
+		}
+		if errors.Is(err, mutationlog.ErrSeqExhausted) ||
+			errors.Is(err, errReceiptEdgeContributionDeleteWALCapacity) ||
+			errors.Is(err, errReceiptEdgeDeleteWALCapacity) {
+			return connect.NewError(connect.CodeResourceExhausted, err)
+		}
+	}
+	return connect.NewError(connect.CodeUnavailable, err)
 }
 
 // markReceiptCommitFaultLocked has no local retry path: a generic WAL error

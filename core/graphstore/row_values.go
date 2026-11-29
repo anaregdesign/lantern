@@ -62,16 +62,30 @@ func (r *Rows[K, V]) encodeVertex(v Vertex[V]) ([]byte, error) {
 	buf := appendMetadata(make([]byte, 0, metadataSize+len(data)), v.Expiration, v.HLC)
 	return append(buf, data...), nil
 }
-func (r *Rows[K, V]) decodeVertex(data []byte) (Vertex[V], error) {
+func (r *Rows[K, V]) decodeVertex(key K, data []byte) (Vertex[V], error) {
 	expiry, ts, err := parseMetadata(data)
 	if err != nil {
 		return Vertex[V]{}, err
 	}
-	value, err := r.values.Decode(data[metadataSize:])
+	return r.decodeVertexPayload(key, data[metadataSize:], expiry, ts)
+}
+
+func (r *Rows[K, V]) decodeVertexPayload(key K, data []byte, expiry time.Time, ts hlc.Timestamp) (Vertex[V], error) {
+	value, err := r.values.Decode(data)
 	if err != nil {
 		return Vertex[V]{}, fmt.Errorf("%w: decode vertex: %w", ErrInvalidRow, err)
 	}
-	return Vertex[V]{value, expiry, ts}, nil
+	v := Vertex[V]{value, expiry, ts}
+	return v, r.validateVertexMetadata(key, v)
+}
+
+func (r *Rows[K, V]) validateVertexMetadata(key K, v Vertex[V]) error {
+	if r.checkVertex != nil {
+		if err := r.checkVertex(key, v); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidRow, err)
+		}
+	}
+	return nil
 }
 
 const sourceSize = metadataSize + 4 + 1
@@ -99,15 +113,15 @@ func decodeSource(data []byte) (Source, error) {
 func encodeEdge(e Edge) []byte {
 	buf := appendMetadata(nil, time.Time{}, e.HLC)
 	buf = binary.BigEndian.AppendUint64(buf, e.LastOrdinal)
-	if e.Base != nil {
-		buf = appendSource(buf, *e.Base)
+	if e.inlineSource != nil {
+		buf = appendSource(buf, *e.inlineSource)
 	}
 	return buf
 }
 
 func decodeEdge(data []byte) (Edge, error) {
-	const noBaseSize = metadataSize + 8
-	if len(data) != noBaseSize && len(data) != noBaseSize+sourceSize {
+	const headerSize = metadataSize + 8
+	if len(data) != headerSize && len(data) != headerSize+sourceSize {
 		return Edge{}, fmt.Errorf("%w: invalid edge size", ErrInvalidRow)
 	}
 	expires, ts, err := parseMetadata(data)
@@ -117,13 +131,13 @@ func decodeEdge(data []byte) (Edge, error) {
 	if !expires.IsZero() {
 		return Edge{}, fmt.Errorf("%w: edge header has expiration", ErrInvalidRow)
 	}
-	e := Edge{HLC: ts, LastOrdinal: binary.BigEndian.Uint64(data[metadataSize:noBaseSize])}
-	if len(data) > noBaseSize {
-		base, err := decodeSource(data[noBaseSize:])
+	e := Edge{HLC: ts, LastOrdinal: binary.BigEndian.Uint64(data[metadataSize:headerSize])}
+	if len(data) > headerSize {
+		source, err := decodeSource(data[headerSize:])
 		if err != nil {
 			return Edge{}, err
 		}
-		e.Base = &base
+		e.inlineSource = &source
 	}
 	return e, nil
 }

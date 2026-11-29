@@ -15,7 +15,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
@@ -265,14 +264,11 @@ func (c *edgeDeleteReceiptCoordinator) Commit(ctx context.Context, call receiptE
 		return nil, receiptStoreError(err)
 	}
 	defer tx.Abort()
-	classification, prior, err := tx.Classify(intents)
+	classification, prior, err := s.classifyReceiptCall(ctx, tx, intents)
 	if err != nil {
-		return nil, receiptStoreError(err)
+		return nil, err
 	}
 	if classification == mutationreceipt.Duplicate {
-		if err := c.service.authorizeReceiptRows(ctx, prior); err != nil {
-			return nil, err
-		}
 		return receiptDeleteResponse(prior)
 	}
 	clockFloor, err := receiptClockFloor(tx)
@@ -362,13 +358,7 @@ func (c *edgeDeleteReceiptCoordinator) Commit(ctx context.Context, call receiptE
 	graphTx.Apply()
 	err = publication.commit(envelope, ts, tx, graphTx.Commit, originTx, graphTx)
 	if err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return nil, connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		if errors.Is(err, errReceiptEdgeDeleteWALCapacity) {
-			return nil, connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return nil, connect.NewError(connect.CodeUnavailable, err)
+		return nil, stagedPublicationError(err)
 	}
 	return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: result.Existed}, nil
 }
@@ -495,13 +485,7 @@ func (c *edgeDeleteReceiptCoordinator) commitReplicated(
 	pending.receipts = localEnvelope
 	err = publication.commit(localEnvelope, ts, tx, graphTx.Commit, originTx, graphTx)
 	if err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		if errors.Is(err, errReceiptEdgeDeleteWALCapacity) {
-			return connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return connect.NewError(connect.CodeUnavailable, err)
+		return stagedPublicationError(err)
 	}
 	if err := s.clock.RestoreFloor(clockFloor); err != nil {
 		s.markReceiptCommitFaultLocked()

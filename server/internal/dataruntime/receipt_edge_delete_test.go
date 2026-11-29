@@ -193,7 +193,6 @@ func bindPublicReceiptFixtureForConcurrencyTest(
 		epoch: f.epoch, generation: [16]byte{0x7e},
 		operationAdmission: newReceiptOperationAdmission(),
 	}
-	receiptRuntime.publicEnabled.Store(true)
 	runtime := &ServingRuntime{
 		graph: f.cache, log: f.log, clock: f.service.clock,
 		origins: f.service.origins, receipt: receiptRuntime,
@@ -206,6 +205,7 @@ func bindPublicReceiptFixtureForConcurrencyTest(
 	if _, err := newEdgeContributionDeleteReceiptCoordinator(f.service, f.coordinator.store); err != nil {
 		t.Fatal(err)
 	}
+	receiptRuntime.publicOwner.Store(f.service)
 	return runtime
 }
 
@@ -618,7 +618,7 @@ func TestEdgeDeleteReceiptCoordinatorConcurrentFirstStoreBind(t *testing.T) {
 	if _, err := newEdgeDeleteReceiptCoordinator(svc, stores[second.index]); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("losing Store was accepted after first bind: %v", err)
 	}
-	source, err := NewReceiptWholeStateSource(svc, stores[first.index])
+	source, err := configureReceiptTestSource(svc, stores[first.index])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -736,7 +736,7 @@ func TestEdgeDeleteReceiptCoordinatorAlignsStoreClockBeforeReplication(t *testin
 		t.Fatalf("follower receipt after rollback-safe publication = %v, %v", status, err)
 	}
 
-	source, err := NewReceiptWholeStateSource(remote.service, remote.coordinator.store)
+	source, err := configureReceiptTestSource(remote.service, remote.coordinator.store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1495,7 +1495,7 @@ func TestEdgeDeleteReceiptFollowerUsesBoundedOriginFreshness(t *testing.T) {
 		if next := f.service.clock.Now(); !remoteStamp.Less(next) {
 			t.Fatalf("rollback clock %v did not advance beyond committed origin %v", next, remoteStamp)
 		}
-		source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+		source, err := configureReceiptTestSource(f.service, f.coordinator.store)
 		if err != nil {
 			t.Fatal(err)
 		}

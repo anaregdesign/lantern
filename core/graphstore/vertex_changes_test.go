@@ -34,7 +34,7 @@ func TestTrackVertexWritesComparesThePinnedPreimage(t *testing.T) {
 		tracker := rows.TrackVertexWrites(ctx, snap, writer, func(key string, changed bool, payload []byte) error {
 			e := effect{key: key, changed: changed}
 			if payload != nil {
-				p, err := rows.DecodeVertexPostimage(payload)
+				p, err := rows.DecodeVertexPostimage(key, payload)
 				if err != nil {
 					return err
 				}

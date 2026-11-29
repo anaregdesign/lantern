@@ -368,7 +368,7 @@ func (tx *VertexPutTransaction[S, T]) Abort() {
 	if tx == nil || tx.closed {
 		return
 	}
-	tx.stagedMutationLifecycle.abort(tx.stage.rollbackWithEvictionsLocked, tx.stage.release)
+	tx.stagedMutationLifecycle.abort(tx.stage.rollbackLocked, tx.stage.release)
 }
 
 // IndexedVertexDelete identifies one causally admitted Delete request item.
@@ -650,5 +650,5 @@ func (tx *VertexDeleteTransaction[S, T]) Abort() {
 	if tx == nil || tx.closed {
 		return
 	}
-	tx.stagedMutationLifecycle.abort(tx.stage.rollbackWithEvictionsLocked, tx.stage.release)
+	tx.stagedMutationLifecycle.abort(tx.stage.rollbackLocked, tx.stage.release)
 }

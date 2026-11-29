@@ -64,12 +64,12 @@ func TestMatchesStorageGenerationDoesNotCollectExpiredState(t *testing.T) {
 		t.Fatal("comparison mutated the expired Vertex")
 	}
 	w := c.edges.bucket("x", "y")
-	if !w.cold || w.values != nil || w.storedCount != 1 || c.edgeTombstones[EdgeKey[string]{"dead", "edge"}].ts != ts {
+	if !w.cold || w.values != nil || w.storedSummary.Count != 1 || c.edgeTombstones[EdgeKey[string]{"dead", "edge"}].ts != ts {
 		t.Fatal("comparison mutated the expired Source or tombstone")
 	}
-	w.storedSum++
+	w.storedSummary.Weight++
 	equal(false)
-	w.storedSum--
+	w.storedSummary.Weight--
 	// A partial Snapshot can change a value without changing the row count,
 	// physical key, timestamp or deadline.
 	c.vertices.UpsertWithExpiration("x", "partial", expiry)

@@ -24,11 +24,15 @@ func TestRowsPersistExactGraphAndDifferentiateFailures(t *testing.T) {
 	ts := hlc.Timestamp{WallNs: -2, Logical: 9, NodeID: hlc.NodeID{3}}
 	weight := math.Float32frombits(0x7fc00123)
 	key := EdgeKey[string]{"a\x00", "東"}
-	base := Source{Weight: weight, HLC: ts, Expiration: deadline, DerivedAggregate: true}
+	reset := Source{Weight: weight, HLC: ts, Expiration: deadline, DerivedAggregate: true}
 	var b tarp.WriteBatch
+	edge := Edge{HLC: ts, LastOrdinal: 2}
+	if err := rows.StageEdgeSource(&b, 1, key, &edge, SourceID{}, nil, &reset); err != nil || b.Len() != 0 {
+		t.Fatalf("inline source staged extra rows: writes=%d err=%v", b.Len(), err)
+	}
 	for _, err := range []error{
 		rows.PutVertex(&b, 1, key.Tail, Vertex[float32]{weight, deadline, ts}),
-		rows.PutEdge(&b, 1, key, Edge{HLC: ts, LastOrdinal: 2, Base: &base}),
+		rows.PutEdge(&b, 1, key, edge),
 		rows.PutSource(&b, 1, key, SourceID{Ordinal: 1}, Source{Weight: 1}),
 		rows.PutSource(&b, 1, key, SourceID{Ordinal: 2}, Source{Weight: 2}),
 		rows.PutSource(&b, 1, key, SourceID{ContribID: [24]byte{1}}, Source{Weight: 3, HLC: ts}),
@@ -57,21 +61,25 @@ func TestRowsPersistExactGraphAndDifferentiateFailures(t *testing.T) {
 	if err != nil || !found || vertex.HLC != ts || !vertex.Expiration.Equal(deadline) || math.Float32bits(vertex.Value) != math.Float32bits(weight) {
 		t.Fatalf("vertex %#v %v %v", vertex, found, err)
 	}
-	edge, found, err := rows.GetEdge(snap, 1, key)
-	if err != nil || !found || edge.Base == nil || !edge.Base.DerivedAggregate || edge.LastOrdinal != 2 || edge.HLC != ts || math.Float32bits(edge.Base.Weight) != math.Float32bits(weight) {
+	edge, found, err = rows.GetEdge(snap, 1, key)
+	if err != nil || !found || edge.LastOrdinal != 2 || edge.HLC != ts {
 		t.Fatalf("edge %#v %v %v", edge, found, err)
 	}
 	var count int
-	for entry, err := range rows.Sources(t.Context(), snap, 1, key) {
+	for entry, err := range rows.EdgeSources(t.Context(), snap, 1, key, edge) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		count++
-		if entry.Source.Weight != float32(count) {
-			t.Fatalf("source %#v", entry)
+		if count == 0 {
+			if !entry.ID.IsReset() || !entry.Source.DerivedAggregate || math.Float32bits(entry.Source.Weight) != math.Float32bits(weight) {
+				t.Fatalf("reset source = %#v", entry)
+			}
+		} else if entry.ID.IsReset() || entry.Source.Weight != float32(count) {
+			t.Fatalf("add source = %#v", entry)
 		}
+		count++
 	}
-	if count != 3 {
+	if count != 4 {
 		t.Fatalf("sources=%d", count)
 	}
 	if _, found, err := rows.GetVertex(snap, 2, key.Tail); err != nil || found {
@@ -80,7 +88,7 @@ func TestRowsPersistExactGraphAndDifferentiateFailures(t *testing.T) {
 	if err := rows.PutSource(&b, 1, key, SourceID{}, Source{}); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("invalid source %v", err)
 	}
-	if err := rows.PutSource(&b, 1, key, SourceID{Ordinal: 1}, base); !errors.Is(err, ErrInvalidRow) {
+	if err := rows.PutSource(&b, 1, key, SourceID{Ordinal: 1}, reset); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("invalid aggregate %v", err)
 	}
 

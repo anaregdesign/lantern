@@ -24,6 +24,27 @@ func sourceOrderKey(edge edgeTuple, stamp hlc.Timestamp, id SourceID) ([]byte, e
 	return sourceOrderCodec.Encode(sourceOrderTuple{edge, stamp, id.ContribID, id.Ordinal})
 }
 
+// StageEdgeSource stages a source change by identity. Separately stored
+// sources co-stage their order key. The reset source changes the supplied
+// header, which the caller writes in the same batch. Before is the value
+// on the read cut and after is the proposed value. A nil source means absence.
+func (r *Rows[K, V]) StageEdgeSource(b Writer, gen uint64, key EdgeKey[K], edge *Edge, id SourceID, before, after *Source) error {
+	if id.IsReset() {
+		if edge == nil {
+			return fmt.Errorf("%w: reset source requires an edge header", ErrInvalidRow)
+		}
+		edge.inlineSource = nil
+		if after != nil {
+			// Keep caller scratch on the stack for independently stored
+			// sources. Only the inline source belongs to the header.
+			source := *after
+			edge.inlineSource = &source
+		}
+		return nil
+	}
+	return r.ReplaceSource(b, gen, key, id, before, after)
+}
+
 // ReplaceSource co-stages a canonical Source and its ordering key. Before
 // describes this identity on the read cut. A nil value means absence.
 func (r *Rows[K, V]) ReplaceSource(b Writer, gen uint64, key EdgeKey[K], id SourceID, before, after *Source) error {
@@ -98,7 +119,7 @@ func (r *Rows[K, V]) HasSourceOrder(snap *tarp.Snapshot, gen uint64) (bool, erro
 }
 
 // SummarizeEdgeSources streams live weights and retained row counts for the
-// pinned Edge header, omitting the selected Add identities. The cut must have
+// pinned Edge header, omitting the selected source identities. The cut must have
 // a verified Source order. Endpoint liveness is independent of retained rows.
 func (r *Rows[K, V]) SummarizeEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, excluded map[SourceID]struct{}) (EdgeRecoverySummary[K], error) {
 	var zero EdgeRecoverySummary[K]
@@ -113,18 +134,21 @@ func (r *Rows[K, V]) SummarizeEdgeSources(ctx context.Context, snap *tarp.Snapsh
 		return zero, fmt.Errorf("%w: Source order missing at Edge summary cut", ErrInvalidRow)
 	}
 	var stats edgeRecoveryStats
-	fold := edgeSourceFold{base: edge.Base, now: now, recovery: &stats, excluded: excluded}
+	fold := edgeSourceFold{inline: edge.inlineSource, now: now, recovery: &stats, excluded: excluded}
+	if _, omitted := excluded[SourceID{}]; omitted {
+		fold.inline = nil
+	}
 	if err := r.scanOrderedEdgeSources(ctx, snap, gen, key, edge.LastOrdinal, nil, &fold); err != nil {
 		return zero, err
 	}
-	detail := fold.finish()
-	return orderedEdgeSummary(EdgeEntry[K]{Key: key, Edge: edge}, detail, stats), nil
+	summary := fold.finish()
+	return orderedEdgeSummary(EdgeEntry[K]{Key: key, Edge: edge}, summary, stats), nil
 }
 
-func (r *Rows[K, V]) foldOrderedSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error) (EdgeDetail, error) {
-	fold := edgeSourceFold{base: edge.Base, now: now}
+func (r *Rows[K, V]) foldOrderedSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error) (EdgeSummary, error) {
+	fold := edgeSourceFold{inline: edge.inlineSource, now: now}
 	if err := r.scanOrderedEdgeSources(ctx, snap, gen, key, edge.LastOrdinal, charge, &fold); err != nil {
-		return EdgeDetail{}, err
+		return EdgeSummary{}, err
 	}
 	return fold.finish(), nil
 }
@@ -155,9 +179,9 @@ func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snap
 }
 
 type edgeSourceFold struct {
-	base     *Source
+	inline   *Source
 	now      time.Time
-	detail   EdgeDetail
+	summary  EdgeSummary
 	recovery *edgeRecoveryStats
 	excluded map[SourceID]struct{}
 }
@@ -179,9 +203,11 @@ func (f *edgeSourceFold) add(snap *tarp.Snapshot, row sourceOrderTuple, lastOrdi
 	if f.recovery != nil {
 		f.recovery.sources++
 	}
-	if f.base != nil && !source.HLC.Less(f.base.HLC) {
-		f.addSource(*f.base, false)
-		f.base = nil
+	// The inline identity is zero and precedes local ordinals and
+	// replicated identities when their causal stamps are equal.
+	if f.inline != nil && !source.HLC.Less(f.inline.HLC) {
+		f.addSource(*f.inline, false)
+		f.inline = nil
 	}
 	f.addSource(source, row.Ordinal == 0)
 	return nil
@@ -190,18 +216,7 @@ func (f *edgeSourceFold) add(snap *tarp.Snapshot, row sourceOrderTuple, lastOrdi
 func (f *edgeSourceFold) addSource(source Source, explicit bool) {
 	stats := f.recovery
 	if stats != nil {
-		retained := &stats.retained
-		retained.Weight += source.Weight
-		retained.Count++
-		retained.Explicit = retained.Explicit || explicit
-		if deadline := source.Expiration; !deadline.IsZero() {
-			if retained.Earliest.IsZero() || deadline.Before(retained.Earliest) {
-				retained.Earliest = deadline
-			}
-			if deadline.After(retained.Latest) {
-				retained.Latest = deadline
-			}
-		}
+		stats.retained.AddSource(source.Weight, source.Expiration, explicit)
 	}
 	if !cache.IsLiveAt(source.Expiration, f.now) {
 		if stats != nil {
@@ -209,22 +224,14 @@ func (f *edgeSourceFold) addSource(source Source, explicit bool) {
 		}
 		return
 	}
-	f.detail.add(source)
-	if stats != nil {
-		stats.count++
-		stats.explicit = stats.explicit || explicit
-		if deadline := source.Expiration; !deadline.IsZero() && (stats.earliest.IsZero() || deadline.Before(stats.earliest)) {
-			stats.earliest = deadline
-		}
-	}
+	f.summary.AddSource(source.Weight, source.Expiration, explicit)
 }
 
-func (f *edgeSourceFold) finish() EdgeDetail {
-	if f.base != nil {
-		f.addSource(*f.base, false)
+func (f *edgeSourceFold) finish() EdgeSummary {
+	if f.inline != nil {
+		f.addSource(*f.inline, false)
 	}
-	f.detail.Found = f.detail.Weight != 0
-	return f.detail
+	return f.summary
 }
 
 func decodeSourceOrderKey(physical []byte) (sourceOrderTuple, error) {

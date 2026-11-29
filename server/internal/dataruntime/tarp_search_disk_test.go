@@ -13,6 +13,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestTarpDiskSearchPairsWithPinnedGraphSource(t *testing.T) {
@@ -241,7 +242,7 @@ func TestTarpDiskSearchFencesClockRollbackAfterPhysicalVertexExpiry(t *testing.T
 	deadline := now.Add(time.Minute)
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
 		return rows.PutVertex(writer, gen, "ttl", graphstore.Vertex[*pb.Vertex]{
-			Value: &pb.Vertex{Key: "ttl"}, Expiration: deadline,
+			Value: &pb.Vertex{Key: "ttl", Expiration: timestamppb.New(deadline)}, Expiration: deadline,
 		})
 	}); err != nil {
 		t.Fatal(err)

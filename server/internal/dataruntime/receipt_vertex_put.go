@@ -16,7 +16,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
@@ -411,14 +410,11 @@ func (c *vertexPutReceiptCoordinator) Commit(
 		return nil, receiptStoreError(err)
 	}
 	defer storeTx.Abort()
-	classification, prior, err := storeTx.Classify(intents)
+	classification, prior, err := s.classifyReceiptCall(ctx, storeTx, intents)
 	if err != nil {
-		return nil, receiptStoreError(err)
+		return nil, err
 	}
 	if classification == mutationreceipt.Duplicate {
-		if err := c.service.authorizeReceiptRows(ctx, prior); err != nil {
-			return nil, err
-		}
 		return receiptVertexPutResponse(prior)
 	}
 	placeholders := make([][]byte, len(items))
@@ -513,13 +509,7 @@ func (c *vertexPutReceiptCoordinator) Commit(
 	}
 	err = publication.commit(envelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
 	if err != nil {
-		if rejection := diskSearchWriteRejection(err); rejection != nil {
-			return nil, rejection
-		}
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return nil, connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return nil, connect.NewError(connect.CodeUnavailable, err)
+		return nil, stagedPublicationError(err)
 	}
 	return &pb.PutVerticesResponse{Outcomes: wireOutcomes}, nil
 }
@@ -638,10 +628,7 @@ func (c *vertexPutReceiptCoordinator) commitReplicated(
 	pending.receipts = localEnvelope
 	err = publication.commit(localEnvelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
 	if err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return connect.NewError(connect.CodeUnavailable, err)
+		return stagedPublicationError(err)
 	}
 	if err := s.clock.RestoreFloor(ts); err != nil {
 		s.markReceiptCommitFaultLocked()

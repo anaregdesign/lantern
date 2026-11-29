@@ -20,11 +20,7 @@ func (r *Rows[K, V]) VertexAt(snap *tarp.Snapshot, generation uint64, key K, now
 // decoding each stored row. A missing key charges its probe.
 func (r *Rows[K, V]) VertexAtWithReadCharge(snap *tarp.Snapshot, generation uint64, key K, now time.Time, charge func(int) error) (V, bool, error) {
 	var zero V
-	physical, err := r.vertexKey(generation, vertexFamily, key)
-	if err != nil {
-		return zero, false, err
-	}
-	v, found, err := readChargedRow(snap, physical, r.decodeVertex, charge)
+	v, found, err := r.getVertex(snap, generation, key, charge)
 	if err != nil || !found || !cache.IsLiveAt(v.Expiration, now) {
 		return zero, false, err
 	}
@@ -59,6 +55,8 @@ type EdgeDetail struct {
 // EdgeAt folds only this bucket's live sources and requires both endpoints in
 // the same snapshot. Replicated weights sum in deterministic HLC/identity
 // order; zero-HLC, zero-ID local events retain their insertion order.
+// Expiration is zero when any live source is permanent, or the last source
+// deadline otherwise. Earlier deadlines can change the visible weight.
 func (r *Rows[K, V]) EdgeAt(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], now time.Time) (EdgeDetail, error) {
 	return r.EdgeAtWithReadCharge(ctx, snap, gen, key, now, nil)
 }
@@ -67,7 +65,20 @@ func (r *Rows[K, V]) EdgeAt(ctx context.Context, snap *tarp.Snapshot, gen uint64
 // canonical Source row, including expired ones. The ordered lookup uses one
 // smaller derived key per Source in addition to the charged canonical row.
 func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], now time.Time, charge func(int) error) (EdgeDetail, error) {
-	var result EdgeDetail
+	summary, err := r.edgeSummaryAt(ctx, snap, gen, key, now, charge)
+	return summary.detail(), err
+}
+
+// BackupEdgeAt projects the visible aggregate for graph-only backup. The
+// folded value uses the last finite deadline if one exists, so it does not
+// restore a finite weight as a permanent one.
+func (r *Rows[K, V]) BackupEdgeAt(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], now time.Time) (EdgeDetail, error) {
+	summary, err := r.edgeSummaryAt(ctx, snap, gen, key, now, nil)
+	return summary.backupDetail(), err
+}
+
+func (r *Rows[K, V]) edgeSummaryAt(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], now time.Time, charge func(int) error) (EdgeSummary, error) {
+	var result EdgeSummary
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -85,6 +96,14 @@ func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, snap *tarp.Snapsh
 	if err != nil || !found {
 		return result, err
 	}
+	return r.FoldEdgeSources(ctx, snap, gen, key, edge, now, charge)
+}
+
+// FoldEdgeSources summarizes live sources for a header on the pinned cut.
+// Certified cuts stream the order projection. The caller owns any endpoint
+// visibility check and keeps the header, source reads and TTL instant aligned.
+func (r *Rows[K, V]) FoldEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error) (EdgeSummary, error) {
+	var result EdgeSummary
 	ordered, err := hasSourceOrder(snap, gen)
 	if err != nil {
 		return result, err
@@ -92,39 +111,20 @@ func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, snap *tarp.Snapsh
 	if ordered {
 		return r.foldOrderedSources(ctx, snap, gen, key, edge, now, charge)
 	}
-	sources := liveBase(nil, edge, now)
-	for entry, err := range r.sources(ctx, snap, gen, key, charge) {
+	var sources []SourceEntry
+	for entry, err := range r.edgeSources(ctx, snap, gen, key, edge, charge) {
 		if err != nil {
 			return result, err
 		}
-		sources, err = addLiveSource(sources, edge.LastOrdinal, entry, now)
-		if err != nil {
-			return result, err
+		if cache.IsLiveAt(entry.Source.Expiration, now) {
+			sources = append(sources, entry)
 		}
 	}
 	return foldSources(sources), nil
 }
 
-func liveBase(scratch []SourceEntry, e Edge, now time.Time) []SourceEntry {
-	sources := scratch[:0]
-	if e.Base != nil && cache.IsLiveAt(e.Base.Expiration, now) {
-		sources = append(sources, SourceEntry{Source: *e.Base})
-	}
-	return sources
-}
-
-func addLiveSource(sources []SourceEntry, lastOrdinal uint64, entry SourceEntry, now time.Time) ([]SourceEntry, error) {
-	if entry.ID.Ordinal > lastOrdinal {
-		return nil, ErrInvalidRow
-	}
-	if cache.IsLiveAt(entry.Source.Expiration, now) {
-		sources = append(sources, entry)
-	}
-	return sources, nil
-}
-
-func foldSources(sources []SourceEntry) EdgeDetail {
-	var result EdgeDetail
+func foldSources(sources []SourceEntry) EdgeSummary {
+	var result EdgeSummary
 	slices.SortStableFunc(sources, func(a, b SourceEntry) int {
 		if a.Source.HLC.Less(b.Source.HLC) {
 			return -1
@@ -135,15 +135,7 @@ func foldSources(sources []SourceEntry) EdgeDetail {
 		return bytes.Compare(a.ID.ContribID[:], b.ID.ContribID[:])
 	})
 	for _, entry := range sources {
-		result.add(entry.Source)
+		result.AddSource(entry.Source.Weight, entry.Source.Expiration, entry.ID.ContribID != ([24]byte{}))
 	}
-	result.Found = result.Weight != 0
 	return result
-}
-
-func (d *EdgeDetail) add(source Source) {
-	d.Weight += source.Weight
-	if source.Expiration.After(d.Expiration) {
-		d.Expiration = source.Expiration
-	}
 }

@@ -257,20 +257,20 @@ The load-bearing always-on essentials:
 - **One bounded implementation Issue → one cohesive PR** is the default. Include
   source, paired tests, documentation and generated consumers; fix review and CI
   findings within that PR. Epics and final acceptance owners keep separate exits.
-- **During edits and before push**, run affected unit tests. The local runner defaults to
-  the diff against fetched `origin/main`. Ordinary CLI changes need Go only. Status-only
-  prose uses text and link checks. Hosted CI selects integration, coverage, native and
-  security checks by consumer. The full local plan is explicit (`--full`).
+- **During edits and before push**, run the smallest checks that cover the
+  changed behavior and its affected consumers. Reuse a recent local result
+  whose inputs are unchanged. Use the affected runner when the scope is
+  unclear or a frozen-tree report is needed. Hosted CI selects integration,
+  coverage, native and security checks by consumer.
 - **Continue within existing authorization** through implementation, tests, review
   fixes, CI repair and ordinary integration. Do not ask again for an already
   authorized action. Surface actual permission/environment blockers precisely;
   do not change credentials, scopes, protections or production environments to
   bypass them.
-- **Keep review and evidence concise**: pin head/tree, review changed behavior and
-  its dependency boundaries, retain raw logs and a short machine-generated verdict
-  with hashes. Re-review changed inputs and their implications after a fix; expand
-  only for new findings or invalid evidence. Use normal implementation effort for
-  routine work; reserve Ultra for new safety invariants and proof questions.
+- **Keep review and evidence concise**. Review the changed behavior and its
+  consumers. For formal qualification, pin head/tree and retain raw logs and
+  the machine-generated verdict. Expand the review after a fix when new findings
+  or invalid evidence warrant it.
 - **Budget costly validation** in the driving Issue; pin final merged source,
   preflight required family boundaries and reuse one immutable image/setup.
   Repeat only after relevant changes, invalid evidence or predeclared stability
@@ -285,17 +285,14 @@ The load-bearing always-on essentials:
   the current full local79 runs complete functional-validation in `current-functional-wire`,
   strips inherited fixture/time/native/child activation controls and leaves required
   configured-source-integration independent. Dedicated runners set their own flags;
-  ordinary tool/dependency/application settings stay intact. Policy adoption uses
-  the prior contract subject to the scoped #1820/#1946 migrations above.
-- **Before every push**, satisfy the affected local or explicit pure-prose gate in
-  CONTRIBUTING. Unknown inputs expand local unit coverage and select broad hosted CI. Policy changes use the previous full
-  contract, except the explicit #1820 migration and #1946 local-only adoption use their
-  approved scoped contracts while retaining every other mandatory check. #1946
-  requires the current local gate without rerunning its retired local external-source bootstrap.
-  Hosted exact-merge/main,
-  release/environment configured-source-integration, archives
-  and physical evidence remain independent. Full Windows Rust compatibility moves
-  to manual/release; affected native ACL/filesystem/TLS/process checks still block.
+  ordinary tool/dependency/application settings stay intact.
+- **Match qualification to the change**. Verify local guidance and runner
+  changes with the focused contracts they affect. Required hosted checks,
+  release/environment configured-source-integration, archive and physical
+  evidence follow their own qualification procedures. Unknown inputs expand
+  local unit coverage and select broad hosted CI. Full Windows Rust
+  compatibility remains manual/release; affected native
+  ACL/filesystem/TLS/process checks still block.
 - **Never hand-edit generated code.** Regenerate `pb/**` with `go generate ./...` (buf,
   never `--clean`) and `server/cmd/wire_gen.go` from `server/` with `go tool wire ./cmd`.
 - **When your work surfaces a fact another open Issue needs, comment it on that Issue in

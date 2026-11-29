@@ -122,8 +122,8 @@ func TestAuth_ReservedSystemImageRemainsPrivateOverConnect(t *testing.T) {
 }
 
 func TestAuth_DataNamespacePublicConnectBoundary(t *testing.T) {
-	cache := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{})
-	svc := service.NewLanternService(cache).WithDataNamespace()
+	cache := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{Enabled: true})
+	svc := service.NewLanternService(cache).WithDataNamespace().WithSearchLimits(service.SearchLimits{Enabled: true})
 	srv := newConnectTestServer(t, svc, nil)
 	raw := graphv1connect.NewLanternServiceClient(h2cClient(), srv.url)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -165,6 +165,27 @@ func TestAuth_DataNamespacePublicConnectBoundary(t *testing.T) {
 	edge, err := raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: keys[0], Head: keys[1]}))
 	if err != nil || edge.Msg.GetEdge().GetTail() != keys[0] || edge.Msg.GetEdge().GetHead() != keys[1] {
 		t.Fatalf("edge endpoint decoding: %v", err)
+	}
+	path, err := raw.Illuminate(ctx, connect.NewRequest(&pb.IlluminateRequest{
+		Seed: keys[0], Params: &pb.IlluminateRequest_Bfs{Bfs: &pb.BfsParams{Step: 1, FanOut: 3}},
+	}))
+	if err != nil || len(path.Msg.GetGraph().GetEdges()) != 1 || path.Msg.GetGraph().GetEdges()[0].GetHead() != keys[1] {
+		t.Fatalf("logical seed or traversal result: %v, %v", path, err)
+	}
+	search, err := raw.SearchVertices(ctx, connect.NewRequest(&pb.SearchVerticesRequest{
+		Query: "literal", Prefix: "data:users:", Limit: 5, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+	}))
+	if err != nil || len(search.Msg.GetHits()) != 1 || search.Msg.GetHits()[0].GetKey() != keys[2] || search.Msg.GetHits()[0].GetVertex().GetKey() != keys[2] {
+		t.Fatalf("logical Search prefix or result: %v, %v", search, err)
+	}
+	backupVertices, backupEdges := drainBackup(t, ctx, raw, &pb.BackupSnapshotRequest{})
+	if len(backupVertices) != len(keys) || len(backupEdges) != 1 || backupEdges[keys[0]+"->"+keys[1]] == nil {
+		t.Fatalf("logical backup identities: %v, %v", backupVertices, backupEdges)
+	}
+	for _, key := range keys {
+		if backupVertices[key].GetKey() != key {
+			t.Fatalf("missing logical backup key %q", key)
+		}
 	}
 	first, err := raw.ScanVertexKeys(ctx, connect.NewRequest(&pb.ScanVertexKeysRequest{Limit: 1}))
 	if err != nil || len(first.Msg.GetKeys()) != 1 || len(first.Msg.GetNextCursor()) == 0 {

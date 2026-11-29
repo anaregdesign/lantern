@@ -344,7 +344,7 @@ func graphMutationProjection(result graphcache.GraphMutationResult[string, *pb.V
 	if err != nil {
 		return nil, err
 	}
-	out := make([]*pb.GraphMutationProjection, 0, len(accepted)+len(result.Edges.Accepted))
+	out := make([]*pb.GraphMutationProjection, 0, len(accepted)+len(result.Edges.AcceptedIndexes))
 	for _, v := range accepted {
 		effect := &pb.ReplicatedPutVertex{}
 		if v.Item.CausalBarrier {
@@ -354,11 +354,11 @@ func graphMutationProjection(result graphcache.GraphMutationResult[string, *pb.V
 		}
 		out = append(out, &pb.GraphMutationProjection{ItemIndex: uint32(v.Index), Effect: &pb.GraphMutationProjection_PutVertex{PutVertex: effect}})
 	}
-	for _, edge := range result.Edges.Accepted {
-		if edge.Index < 0 || edge.Index >= len(ei) {
+	for _, index := range result.Edges.AcceptedIndexes {
+		if index < 0 || index >= len(ei) {
 			return nil, fmt.Errorf("%w: Edge projection index", errGraphMutation)
 		}
-		out = append(out, &pb.GraphMutationProjection{ItemIndex: uint32(ei[edge.Index]), Effect: &pb.GraphMutationProjection_AddEdge{AddEdge: true}})
+		out = append(out, &pb.GraphMutationProjection{ItemIndex: uint32(ei[index]), Effect: &pb.GraphMutationProjection_AddEdge{AddEdge: true}})
 	}
 	return out, nil
 }

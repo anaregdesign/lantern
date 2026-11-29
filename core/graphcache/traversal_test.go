@@ -15,6 +15,72 @@ import (
 	"github.com/anaregdesign/lantern/core/graph"
 )
 
+func TestRAMTraversalUsesCapturedTTLForHydration(t *testing.T) {
+	ctx := t.Context()
+	queryTime := time.Unix(100, 0)
+	deadline := queryTime.Add(time.Second)
+	c := NewGraphCache[string, string](0)
+	c.PutEdgeWithExpiration("seed", "implicit", 2, time.Time{})
+	c.PutEdgeWithExpiration("implicit", "seed", 1, time.Time{})
+	c.edges.addWithExpirationContribAt("seed", "implicit", 100, queryTime, ContribID{}, queryTime.Add(-time.Second))
+	if err := c.PutVertexWithExpiration("seed", "anchor", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the edge-created endpoint's implicit value with a controlled TTL.
+	c.vertices.PutWithExpiration("implicit", "", deadline)
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	read := ramTraversal[string, string]{cache: c, now: queryTime}
+	budget := PPRWorkBudget{}
+	for _, family := range []string{"Neighbor", "PageRank", "Community"} {
+		t.Run(family, func(t *testing.T) {
+			checked := false
+			keep := func(key string) bool {
+				if key == "implicit" {
+					// The endpoint passed selection's liveness check at
+					// queryTime. A lookup at the expiry boundary omits it.
+					if _, found := c.vertices.GetAt(key, deadline); found {
+						t.Errorf("endpoint still live at %s", deadline)
+					}
+					checked = true
+				}
+				return true
+			}
+			var result *graph.Graph[string, string]
+			var err error
+			switch family {
+			case "Neighbor":
+				result, _, err = read.neighbor(ctx, "seed", 1, 2, WeightingRaw, false, keep, true)
+			case "PageRank":
+				result, err = read.pageRank(ctx, "seed", 2, DefaultPPRAlpha, DefaultPPREpsilon, WeightingRaw, keep, budget)
+			case "Community":
+				result, _, err = read.community(ctx, "seed", 2, DefaultPPRAlpha, DefaultPPREpsilon, WeightingRaw, keep, budget)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if value, found := result.Vertices["implicit"]; !checked || !found || value != "" || result.Vertices["seed"] != "anchor" {
+				t.Fatalf("captured endpoint values = %v (checked expiry: %t)", result.Vertices, checked)
+			}
+			weight := result.Edges["seed"]["implicit"]
+			if weight <= 0 || family != "PageRank" && weight != 2 {
+				t.Fatalf("captured edge weight = %v", weight)
+			}
+			for tail, heads := range result.Edges {
+				if _, found := result.Vertices[tail]; !found {
+					t.Fatalf("edge tail %q has no vertex", tail)
+				}
+				for head := range heads {
+					if _, found := result.Vertices[head]; !found {
+						t.Fatalf("edge head %q has no vertex", head)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestGraphCache_Neighbor(t *testing.T) {
 	type args[S comparable] struct {
 		seed           S

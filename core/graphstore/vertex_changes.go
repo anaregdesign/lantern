@@ -18,8 +18,8 @@ func (r *Rows[K, V]) TrackVertexWrites(ctx context.Context, preimage *tarp.Snaps
 
 // DecodeVertexPostimage decodes the value of a present Vertex row observed by
 // TrackVertexWrites. Deletion outcomes have no value to decode.
-func (r *Rows[K, V]) DecodeVertexPostimage(value []byte) (Vertex[V], error) {
-	return r.decodeVertex(value)
+func (r *Rows[K, V]) DecodeVertexPostimage(key K, value []byte) (Vertex[V], error) {
+	return r.decodeVertex(key, value)
 }
 
 // VertexWriteTracker forwards writes and records read or decoding errors

@@ -416,11 +416,51 @@ func TestDataBoundarySchemaCoverage(t *testing.T) {
 	if len(publicDataRequests) != service.Methods().Len() {
 		t.Fatal("public namespace boundary does not cover every RPC")
 	}
+	// Every public string must explicitly be an identity, prefix or ordinary
+	// string. This includes messages nested in both request and response bodies.
+	ordinaryStrings := map[protoreflect.FullName]bool{
+		"graph.v1.Vertex.string":                         true,
+		"graph.v1.SearchVerticesRequest.query":           true,
+		"graph.v1.GetServerStatusResponse.version":       true,
+		"graph.v1.GetServerStatusResponse.go_version":    true,
+		"graph.v1.SearchCapabilities.analyzer_version":   true,
+		"graph.v1.SearchCapabilities.projection_version": true,
+		"graph.v1.SearchCapabilities.config_fingerprint": true,
+		"graph.v1.GetReplicationStatusResponse.node_id":  true,
+		"graph.v1.ReplicationPeer.address":               true,
+		"graph.v1.ReplicationPeer.error":                 true,
+	}
+	seen := make(map[protoreflect.FullName]bool)
+	var checkFields func(protoreflect.MessageDescriptor)
+	checkFields = func(message protoreflect.MessageDescriptor) {
+		if seen[message.FullName()] {
+			return
+		}
+		seen[message.FullName()] = true
+		for i := range message.Fields().Len() {
+			field := message.Fields().Get(i)
+			if field.IsMap() {
+				t.Errorf("classify public map field: %s", field.FullName())
+				continue
+			}
+			switch field.Kind() {
+			case protoreflect.MessageKind:
+				checkFields(field.Message())
+			case protoreflect.StringKind:
+				_, identity := dataIdentityFields[message.FullName()][field.Name()]
+				if identity == ordinaryStrings[field.FullName()] {
+					t.Errorf("classify public string field exactly once: %s", field.FullName())
+				}
+			}
+		}
+	}
 	for i := range service.Methods().Len() {
 		method := service.Methods().Get(i)
 		if !publicDataRequests[method.Input().Name()] {
 			t.Errorf("missing RPC namespace boundary: %s", method.Name())
 		}
+		checkFields(method.Input())
+		checkFields(method.Output())
 	}
 	for name, fields := range dataIdentityFields {
 		descriptor, err := protoregistry.GlobalFiles.FindDescriptorByName(name)

@@ -61,7 +61,7 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	key := EdgeKey[string]{Tail: "dangling\x00tail", Head: "head"}
 	now := time.Unix(100, 0).UTC()
 	soon, later := now.Add(time.Minute), now.Add(time.Hour)
-	edge := Edge{Base: &Source{Weight: 1 << 50, Expiration: soon}, LastOrdinal: 1}
+	edge := Edge{inlineSource: &Source{Weight: 1 << 50, Expiration: soon}, LastOrdinal: 1}
 	removed := SourceEntry{ID: SourceID{ContribID: [24]byte{1}}, Source: Source{Weight: 4}}
 	live := SourceEntry{ID: SourceID{ContribID: [24]byte{2}}, Source: Source{Weight: 9, Expiration: later}}
 	expired := SourceEntry{ID: SourceID{ContribID: [24]byte{3}}, Source: Source{Weight: 100, Expiration: now}}
@@ -71,7 +71,7 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 			return err
 		}
 		for _, entry := range []SourceEntry{expired, live, removed, ordinal} {
-			if err := rows.ReplaceSource(b, gen, key, entry.ID, nil, &entry.Source); err != nil {
+			if err := rows.StageEdgeSource(b, gen, key, &edge, entry.ID, nil, &entry.Source); err != nil {
 				return err
 			}
 		}
@@ -109,6 +109,11 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	if retained := planned.Retained; retained.Weight != 109 || retained.Count != 4 ||
 		!retained.Explicit || !retained.Earliest.Equal(now) || !retained.Latest.Equal(later) {
 		t.Fatalf("retained summary: %+v", retained)
+	}
+	resetID := SourceID{}
+	withoutReset, err := rows.SummarizeEdgeSources(ctx, pinned.Snapshot, pinned.Generation, key, edge, now, map[SourceID]struct{}{resetID: {}})
+	if err != nil || withoutReset.Weight != -(1<<50) || withoutReset.Count != 3 || withoutReset.Retained.Count != 4 {
+		t.Fatalf("summary without reset identity: %+v, %v", withoutReset, err)
 	}
 	if got, err := rows.EdgeAt(ctx, pinned.Snapshot, pinned.Generation, key, now); err != nil || got.Found {
 		t.Fatalf("dangling edge exposed through public lookup: %+v, %v", got, err)
@@ -166,8 +171,8 @@ func TestSourceOrderFoldMatchesCanonicalFloat32AndReadBudget(t *testing.T) {
 			rows.PutVertex(b, gen, key.Tail, Vertex[string]{}),
 			rows.PutVertex(b, gen, key.Head, Vertex[string]{}),
 			rows.PutVertex(b, gen, nonfinite.Head, Vertex[string]{}),
-			rows.PutEdge(b, gen, key, Edge{Base: &base, LastOrdinal: count}),
-			rows.PutEdge(b, gen, nonfinite, Edge{Base: &Source{Weight: float32(math.Inf(1))}, LastOrdinal: 1}),
+			rows.PutEdge(b, gen, key, Edge{inlineSource: &base, LastOrdinal: count}),
+			rows.PutEdge(b, gen, nonfinite, Edge{inlineSource: &Source{Weight: float32(math.Inf(1))}, LastOrdinal: 1}),
 			rows.PutSource(b, gen, nonfinite, SourceID{Ordinal: 1}, Source{Weight: float32(math.Inf(-1))}),
 			rows.PutSource(b, gen, key, SourceID{Ordinal: 1}, Source{Weight: -(1 << 50)}),
 			rows.PutSource(b, gen, key, SourceID{Ordinal: 2}, Source{Weight: 9}),
@@ -227,12 +232,12 @@ func TestSourceOrderFoldMatchesCanonicalFloat32AndReadBudget(t *testing.T) {
 			t.Fatalf("%+v: ordered %v/%d/%d, legacy %v/%d/%d", k, got, gotCalls, gotBytes, want, wantCalls, wantBytes)
 		}
 	}
-	if got, _, _ := fold(ordered, key); got.Weight != 16 || !got.Expiration.Equal(later) {
+	if got, _, _ := fold(ordered, key); got.Weight != 16 || !got.Expiration.IsZero() {
 		t.Fatalf("canonical order = %+v", got)
 	}
 	for _, prefix := range []string{"", key.Tail} {
 		count := 0
-		for edge, err := range rows.FoldedEdges(ctx, ordered.Snapshot, ordered.Generation, prefix, now) {
+		for edge, err := range rows.BackupEdges(ctx, ordered.Snapshot, ordered.Generation, prefix, now) {
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -153,7 +153,7 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := NewReceiptWholeStateSource(s, rt.receipt.store)
+	source, err := configureReceiptTestSource(s, rt.receipt.store)
 	if err != nil {
 		t.Fatal(err)
 	}

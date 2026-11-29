@@ -257,46 +257,42 @@ func (c *GraphCache[S, T]) clearVertexTombstoneLocked(key S) {
 	c.reconcileVertexCausalUsageLocked(key)
 }
 
-func (c *GraphCache[S, T]) edgeWriteAllowedLocked(tail, head S, ts hlc.Timestamp) bool {
-	if tombTs, ok := c.edgeTombstoneLocked(tail, head); ok && ts.Less(tombTs) {
-		return false
+type edgeCausalWrite uint8
+
+const (
+	edgeReset edgeCausalWrite = iota
+	edgeAdd
+)
+
+// allows applies the same causal rule to a live Put floor, an expired Put
+// barrier, or a retained Delete tombstone. Reset replay may match its floor,
+// while a different Add must be strictly newer.
+func (write edgeCausalWrite) allows(ts, floor hlc.Timestamp) bool {
+	if write == edgeAdd {
+		return floor == (hlc.Timestamp{}) || floor.Less(ts)
 	}
-	if barrier, ok := c.edgeCausalBarriers[EdgeKey[S]{Tail: tail, Head: head}]; ok && ts.Less(barrier) {
-		return false
-	}
-	return true
+	return !ts.Less(floor)
 }
 
-// Add must be strictly newer than the winning Put/Delete reset. Equality is
-// reserved for replay of the reset mutation itself; a distinct Add carrying
-// the same HLC is not a valid history.
+func (c *GraphCache[S, T]) edgeWriteAllowedLockedAt(tail, head S, ts hlc.Timestamp, now time.Time, write edgeCausalWrite) bool {
+	if tombstone, ok := c.edgeTombstoneLockedAt(tail, head, now); ok && !write.allows(ts, tombstone) {
+		return false
+	}
+	if barrier, ok := c.edgeCausalBarriers[EdgeKey[S]{Tail: tail, Head: head}]; ok && !write.allows(ts, barrier) {
+		return false
+	}
+	floor, present := c.edges.lastPutHLC(tail, head)
+	return !present || write.allows(ts, floor)
+}
+
+// Check every floor before creating endpoints or applying an expired reset.
+// The bucket also checks its own floor when editing sources under its lock.
 func (c *GraphCache[S, T]) edgeAddWriteAllowedLocked(tail, head S, ts hlc.Timestamp) bool {
-	if tombTs, ok := c.edgeTombstoneLocked(tail, head); ok && !tombTs.Less(ts) {
-		return false
-	}
-	if barrier, ok := c.edgeCausalBarriers[EdgeKey[S]{Tail: tail, Head: head}]; ok && !barrier.Less(ts) {
-		return false
-	}
-	// Check before addEdgeContribHLCLocked revives endpoint vertices. The
-	// weight repeats this check under its own lock for direct callers.
-	if floor, ok := c.edges.lastPutHLC(tail, head); ok && floor != (hlc.Timestamp{}) && !floor.Less(ts) {
-		return false
-	}
-	return true
+	return c.edgeWriteAllowedLockedAt(tail, head, ts, time.Now(), edgeAdd)
 }
 
-// edgePutWriteAllowedLocked additionally compares the HLC carried by a live
-// edge bucket. The ordinary live Put path performs that comparison inside the
-// weight lock; the accepted-expired path deletes the bucket instead, so it must
-// validate the same floor before removal. Caller must hold c.mu.
 func (c *GraphCache[S, T]) edgePutWriteAllowedLocked(tail, head S, ts hlc.Timestamp) bool {
-	if !c.edgeWriteAllowedLocked(tail, head, ts) {
-		return false
-	}
-	if existing, ok := c.edges.lastPutHLC(tail, head); ok && ts.Less(existing) {
-		return false
-	}
-	return true
+	return c.edgeWriteAllowedLockedAt(tail, head, ts, time.Now(), edgeReset)
 }
 
 func (c *GraphCache[S, T]) recordEdgeCausalBarrierLocked(tail, head S, ts hlc.Timestamp) {

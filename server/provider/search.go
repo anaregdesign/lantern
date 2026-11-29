@@ -154,9 +154,9 @@ func vertexValueTexts(v *v1.Vertex) []string {
 // namespacedVertexSearchDocument keeps the storage-domain prefix out of query
 // tokens and BM25 length statistics. Logical data:/sys: remain ordinary text.
 func namespacedVertexSearchDocument(key string, vertex *v1.Vertex) search.Document {
-	logical, err := keyspace.LogicalKey(key)
+	logical, err := keyspace.DecodeDataKey(key)
 	if err != nil {
 		return vertexSearchProjection{}
 	}
-	return vertexSearchDocument(logical, vertex)
+	return vertexSearchDocument(logical.String(), vertex)
 }

@@ -14,7 +14,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
@@ -230,14 +229,11 @@ func (c *edgeContributionDeleteReceiptCoordinator) Commit(
 		return nil, receiptStoreError(err)
 	}
 	defer storeTx.Abort()
-	classification, prior, err := storeTx.Classify(intents)
+	classification, prior, err := s.classifyReceiptCall(ctx, storeTx, intents)
 	if err != nil {
-		return nil, receiptStoreError(err)
+		return nil, err
 	}
 	if classification == mutationreceipt.Duplicate {
-		if err := c.service.authorizeReceiptRows(ctx, prior); err != nil {
-			return nil, err
-		}
 		return receiptEdgeContributionDeleteResponse(prior)
 	}
 	placeholders := make([][]byte, len(keys))
@@ -343,11 +339,7 @@ func (c *edgeContributionDeleteReceiptCoordinator) Commit(
 	graphTx.Apply()
 	err = publication.commit(envelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
 	if err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) ||
-			errors.Is(err, errReceiptEdgeContributionDeleteWALCapacity) {
-			return nil, connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return nil, connect.NewError(connect.CodeUnavailable, err)
+		return nil, stagedPublicationError(err)
 	}
 	return &pb.DeleteEdgeContributionsResponse{Deleted: deleted, Existed: result.Existed}, nil
 }
@@ -467,11 +459,7 @@ func (c *edgeContributionDeleteReceiptCoordinator) commitReplicated(
 	pending.receipts = localEnvelope
 	err = publication.commit(localEnvelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
 	if err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) ||
-			errors.Is(err, errReceiptEdgeContributionDeleteWALCapacity) {
-			return connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return connect.NewError(connect.CodeUnavailable, err)
+		return stagedPublicationError(err)
 	}
 	if err := s.clock.RestoreFloor(clockFloor); err != nil {
 		s.markReceiptCommitFaultLocked()

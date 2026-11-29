@@ -92,6 +92,28 @@ func assertReceiptCaptureCut(t *testing.T, capture ReceiptWholeStateCapture, rec
 	}
 }
 
+func configureReceiptTestSource(s *Executor, store *mutationreceipt.Store) (*ReceiptWholeStateSource, error) {
+	if err := s.ConfigureReceiptFollower(store); err != nil {
+		return nil, err
+	}
+	return NewReceiptWholeStateSource(s, store)
+}
+
+func TestReceiptWholeStateSourceDoesNotInstallCoordinators(t *testing.T) {
+	f := newReceiptEdgeDeleteFixture(t, nil)
+	if f.service.receiptEdgeAddCoordinator != nil {
+		t.Fatal("fixture already has an Edge Add coordinator")
+	}
+	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source.owner != f.service || f.service.receiptEdgeDeleteCoordinator != f.coordinator ||
+		f.service.receiptEdgeAddCoordinator != nil || f.service.publicReceiptRuntime() != nil {
+		t.Fatal("Snapshot source changed the receipt follower or public admission")
+	}
+}
+
 func TestReceiptWholeStateCaptureBlocksHeldWALAndCopiesReceipts(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -109,7 +131,7 @@ func TestReceiptWholeStateCaptureBlocksHeldWALAndCopiesReceipts(t *testing.T) {
 	}))
 	f.cache.AddEdgeWithExpiration("tail", "head", 1, time.Now().Add(time.Hour))
 	policy := receiptCapturePolicy(f.epoch)
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := configureReceiptTestSource(f.service, f.coordinator.store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +234,7 @@ func TestReceiptWholeStateCapturePreservesVertexReceiptKindsAndOpaqueResults(t *
 	service := NewExecutor(cache).
 		WithReplication(log, hlc.New(hlc.NodeID{0x62}, hlc.Options{}), nil).
 		WithTombstoneTTL(time.Hour)
-	source, err := NewReceiptWholeStateSource(service, store)
+	source, err := configureReceiptTestSource(service, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +303,7 @@ func TestReceiptWholeStateCaptureReconcilesStoreClockIntoGraphCutoff(t *testing.
 	svc := NewExecutor(cache).
 		WithReplication(log, clock, nil).
 		WithTombstoneTTL(time.Hour)
-	source, err := NewReceiptWholeStateSource(svc, store)
+	source, err := configureReceiptTestSource(svc, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +321,7 @@ func TestReceiptWholeStateCaptureReconcilesStoreClockIntoGraphCutoff(t *testing.
 func TestReceiptWholeStateCaptureIncludesRetiredCatalogAtActiveHighWater(t *testing.T) {
 	f := newReceiptEdgeDeleteFixture(t, nil)
 	policy := receiptCapturePolicy(f.epoch)
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := configureReceiptTestSource(f.service, f.coordinator.store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +399,7 @@ func TestReceiptWholeStateCaptureRejectsRetiredClockAheadOfActiveStore(t *testin
 	}
 	f.service.receiptRetiredCatalog = retired
 	f.coordinator.retired = retired
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := configureReceiptTestSource(f.service, f.coordinator.store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,7 +428,7 @@ func TestReceiptWholeStateCaptureRejectsUnrepresentableClockHighWater(t *testing
 	svc := NewExecutor(cache).
 		WithReplication(log, clock, nil).
 		WithTombstoneTTL(time.Hour)
-	source, err := NewReceiptWholeStateSource(svc, store)
+	source, err := configureReceiptTestSource(svc, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,7 +609,7 @@ func TestReceiptWholeStateCaptureFrameValuesAreDetached(t *testing.T) {
 // production Snapshot and backup, independently of an Edge Delete adapter.
 func receiptCaptureSource(t *testing.T, f receiptEdgeDeleteFixture) *ReceiptWholeStateSource {
 	t.Helper()
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := configureReceiptTestSource(f.service, f.coordinator.store)
 	if err != nil {
 		t.Fatal(err)
 	}

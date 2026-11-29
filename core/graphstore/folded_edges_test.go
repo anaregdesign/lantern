@@ -30,10 +30,10 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 	if err := errors.Join(
 		rows.PutVertex(&b, 1, k.Tail, Vertex[string]{}),
 		rows.PutVertex(&b, 1, k.Head, Vertex[string]{}),
-		rows.PutEdge(&b, 1, EdgeKey[string]{"a", "outside"}, Edge{Base: &Source{Weight: 1}}),
-		rows.PutEdge(&b, 1, k, Edge{Base: &Source{Weight: 1 << 50}, LastOrdinal: 2}),
-		rows.PutEdge(&b, 1, next, Edge{Base: &Source{Weight: float32(math.Inf(-1)), DerivedAggregate: true}}),
-		rows.PutEdge(&b, 1, pairCancel, Edge{Base: &Source{Weight: 1}, LastOrdinal: 2}),
+		rows.PutEdge(&b, 1, EdgeKey[string]{"a", "outside"}, Edge{inlineSource: &Source{Weight: 1}}),
+		rows.PutEdge(&b, 1, k, Edge{inlineSource: &Source{Weight: 1 << 50}, LastOrdinal: 2}),
+		rows.PutEdge(&b, 1, next, Edge{inlineSource: &Source{Weight: float32(math.Inf(-1)), DerivedAggregate: true}}),
+		rows.PutEdge(&b, 1, pairCancel, Edge{inlineSource: &Source{Weight: 1}, LastOrdinal: 2}),
 		rows.PutSource(&b, 1, pairCancel, SourceID{Ordinal: 2}, Source{Weight: -1}),
 		rows.PutEdge(&b, 1, missing, Edge{LastOrdinal: 1}),
 		rows.PutSource(&b, 1, missing, SourceID{Ordinal: 1}, Source{Weight: 5, Expiration: later}),
@@ -52,7 +52,7 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 	}
 	defer snap.Close()
 	var found []FoldedEdge[string]
-	for row, err := range rows.FoldedEdges(t.Context(), snap, 1, "a\x00", now) {
+	for row, err := range rows.BackupEdges(t.Context(), snap, 1, "a\x00", now) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -64,8 +64,8 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 		t.Fatalf("folded rows: %+v", found)
 	}
 	point, err := rows.EdgeAt(t.Context(), snap, 1, k, now)
-	if err != nil || point != found[0].Detail {
-		t.Fatalf("point/scan mismatch: %+v, %v", point, err)
+	if err != nil || !point.Found || point.Weight != found[0].Detail.Weight || !point.Expiration.IsZero() {
+		t.Fatalf("point read did not retain the permanent source lifetime: %+v, %v", point, err)
 	}
 	var orphan tarp.WriteBatch
 	if err := rows.PutSource(&orphan, 1, EdgeKey[string]{"0", "x"}, SourceID{Ordinal: 1}, Source{Weight: 7}); err != nil {
@@ -80,7 +80,7 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 	}
 	defer latest.Close()
 	var scanErr error
-	for _, err := range rows.FoldedEdges(t.Context(), latest, 1, "", now) {
+	for _, err := range rows.BackupEdges(t.Context(), latest, 1, "", now) {
 		if err != nil {
 			scanErr = err
 		}

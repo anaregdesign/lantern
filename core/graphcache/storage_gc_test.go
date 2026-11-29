@@ -46,9 +46,9 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 			rows.PutVertex(w, g, "y", graphstore.Vertex[string]{Value: "head"}),
 			rows.PutVertex(w, g, "startup", graphstore.Vertex[string]{Value: "old", HLC: old, Expiration: start}),
 			rows.PutVertex(w, g, "tick", graphstore.Vertex[string]{Value: "old", HLC: old, Expiration: deadline}),
-			rows.PutEdge(w, g, pair, graphstore.Edge{LastOrdinal: 8, Base: &graphstore.Source{Weight: 1}}),
-			rows.PutEdge(w, g, startupEdge, graphstore.Edge{HLC: old, Base: &graphstore.Source{Weight: 1, Expiration: start}}),
-			rows.PutEdge(w, g, tickEdge, graphstore.Edge{HLC: old, Base: &graphstore.Source{Weight: 1, Expiration: deadline}}),
+			rows.PutEdge(w, g, pair, graphstore.Edge{LastOrdinal: 8}.WithResetSource(&graphstore.Source{Weight: 1})),
+			rows.PutEdge(w, g, startupEdge, graphstore.Edge{HLC: old}.WithResetSource(&graphstore.Source{Weight: 1, Expiration: start})),
+			rows.PutEdge(w, g, tickEdge, graphstore.Edge{HLC: old}.WithResetSource(&graphstore.Source{Weight: 1, Expiration: deadline})),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: 100, Expiration: start}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 7}, graphstore.Source{Weight: 10, Expiration: deadline}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 8}, graphstore.Source{Weight: 4}),
@@ -116,11 +116,11 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 		// The bounded path and clock-rollback reads must not hydrate an
 		// entire cold bucket to prune one row or fold the surviving rows.
 		load := w.load
-		w.load = func(summaryAt *time.Time) (storedWeight, error) {
-			if summaryAt == nil {
+		w.load = func(read storedWeightRead, at time.Time) (storedWeight, error) {
+			if read != readStoredSummary {
 				t.Fatal("online expiry hydrated a cold bucket")
 			}
-			return load(summaryAt)
+			return load(read, at)
 		}
 		gate := func(commit func() error) error { return commit() }
 		if vertices, edges, dangling, err := c.reclaimOnlineStorage(t.Context(), gate, now); err != nil || vertices != 1 || edges != 1 || dangling != 0 {
@@ -169,7 +169,8 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 			t.Fatalf("expired contribution tombstone found=%v err=%v", found, err)
 		}
 		e, found, err := rows.GetEdge(s, g, pair)
-		if err != nil || !found || e.LastOrdinal != 8 || e.Base == nil || e.Base.Weight != 1 {
+		source, hasSource := e.ResetSource()
+		if err != nil || !found || e.LastOrdinal != 8 || !hasSource || source.Weight != 1 {
 			t.Fatalf("edge = %+v, %v, %v", e, found, err)
 		}
 		var ordinals []uint64
@@ -215,7 +216,7 @@ func TestOnlineStorageStructuralExpiryRechecksEndpoint(t *testing.T) {
 			rows.PutEdge(w, g, pair, graphstore.Edge{LastOrdinal: 3}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: 2}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 3}, graphstore.Source{Weight: 3}),
-			rows.PutEdge(w, g, dangling, graphstore.Edge{Base: &graphstore.Source{Weight: 1}}),
+			rows.PutEdge(w, g, dangling, graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: 1})),
 		)
 	}); err != nil {
 		t.Fatal(err)

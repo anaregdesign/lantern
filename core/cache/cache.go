@@ -197,12 +197,26 @@ func (c *Cache[S, T]) Put(key S, value T) {
 // after c.mu is released (the batch hook with a one-element slice, else the
 // per-key hook).
 func (c *Cache[S, T]) Delete(key S) bool {
+	return c.delete(key, true)
+}
+
+// DeleteWithoutNotification removes a slot when the caller owns all removal
+// bookkeeping for this operation. It reports whether the slot was present.
+func (c *Cache[S, T]) DeleteWithoutNotification(key S) bool {
+	return c.delete(key, false)
+}
+
+func (c *Cache[S, T]) delete(key S, notify bool) bool {
 	c.mu.Lock()
 	if _, ok := c.cache[key]; !ok {
 		c.mu.Unlock()
 		return false
 	}
 	delete(c.cache, key)
+	if !notify {
+		c.mu.Unlock()
+		return true
+	}
 	one, many := c.snapshotHooks()
 	c.mu.Unlock()
 

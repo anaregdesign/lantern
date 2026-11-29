@@ -77,38 +77,22 @@ func (c *ReceiptWholeStateSource) belongsTo(replication *Replication) bool {
 		c.owner.receiptEdgeContributionDeleteCoordinator.store == c.store
 }
 
-// NewReceiptWholeStateSource exposes only the executor's detached capture,
-// never its commit or status operations. Runtime certification constructs the
-// production instance shared by replication Snapshot and backup; direct
-// callers do not gain receipt admission or restore authority. The service
-// binds its first Store pointer and rejects a different one, even when the
-// replacement has the same epoch and policy.
+// NewReceiptWholeStateSource exposes the executor's existing detached capture
+// binding. Startup configures receipt follower state before requesting a
+// source. Obtaining a source grants neither public admission nor restore
+// authority.
 func NewReceiptWholeStateSource(s *Executor, store *mutationreceipt.Store) (*ReceiptWholeStateSource, error) {
-	coordinator, err := newEdgeDeleteReceiptCoordinator(s, store)
-	if err != nil {
-		return nil, err
+	if s == nil || store == nil {
+		return nil, errors.New("receipt whole-state source requires an executor and Store")
 	}
-	s.replicationCutMu.Lock()
-	if s.receiptRetiredCatalog == nil {
-		s.receiptRetiredCatalog = &retiredReceiptCatalogSlot{}
-	}
-	retired := s.receiptRetiredCatalog
-	coordinator.retired = retired
-	s.replicationCutMu.Unlock()
-	if _, err := newVertexPutReceiptCoordinator(s, store); err != nil {
-		return nil, err
-	}
-	if _, err := newVertexDeleteReceiptCoordinator(s, store); err != nil {
-		return nil, err
-	}
-	if _, err := newEdgeAddReceiptCoordinator(s, store); err != nil {
-		return nil, err
-	}
-	if _, err := newEdgeContributionDeleteReceiptCoordinator(s, store); err != nil {
-		return nil, err
+	s.replicationCutMu.RLock()
+	defer s.replicationCutMu.RUnlock()
+	cache, ok := s.cache.(*graphcache.GraphCache[string, *pb.Vertex])
+	if !ok || s.receiptStore != store || s.receiptRetiredCatalog == nil {
+		return nil, errors.New("receipt whole-state source requires the executor's bound graph, Store, and retired catalog")
 	}
 	source := &ReceiptWholeStateSource{
-		owner: s, store: store, retired: retired, cache: coordinator.cache,
+		owner: s, store: store, retired: s.receiptRetiredCatalog, cache: cache,
 	}
 	source.capture = source.captureReceiptWholeState
 	return source, nil

@@ -14,7 +14,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
@@ -207,15 +206,15 @@ func receiptEdgeAddResults(effective []float32) [][]byte {
 	return results
 }
 
-func edgeAddAcceptedIndexes(accepted []graphcache.IndexedEdgeAdd[string]) ([]uint32, error) {
+func edgeAddAcceptedIndexes(accepted []int) ([]uint32, error) {
 	indexes := make([]uint32, len(accepted))
 	previous := -1
 	for i, item := range accepted {
-		if item.Index <= previous {
+		if item <= previous {
 			return nil, errors.New("staged Edge Add accepted index drift")
 		}
-		indexes[i] = uint32(item.Index)
-		previous = item.Index
+		indexes[i] = uint32(item)
+		previous = item
 	}
 	return indexes, nil
 }
@@ -246,14 +245,11 @@ func (c *edgeAddReceiptCoordinator) Commit(
 		return nil, receiptStoreError(err)
 	}
 	defer storeTx.Abort()
-	classification, prior, err := storeTx.Classify(intents)
+	classification, prior, err := s.classifyReceiptCall(ctx, storeTx, intents)
 	if err != nil {
-		return nil, receiptStoreError(err)
+		return nil, err
 	}
 	if classification == mutationreceipt.Duplicate {
-		if err := c.service.authorizeReceiptRows(ctx, prior); err != nil {
-			return nil, err
-		}
 		return receiptEdgeAddResponse(prior)
 	}
 	placeholders := make([][]byte, len(items))
@@ -306,7 +302,7 @@ func (c *edgeAddReceiptCoordinator) Commit(
 	if err != nil {
 		return nil, receiptStoreError(err)
 	}
-	acceptedIndexes, err := edgeAddAcceptedIndexes(result.Accepted)
+	acceptedIndexes, err := edgeAddAcceptedIndexes(result.AcceptedIndexes)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -346,13 +342,7 @@ func (c *edgeAddReceiptCoordinator) Commit(
 	}
 	err = publication.commit(envelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
 	if err != nil {
-		if rejection := diskSearchWriteRejection(err); rejection != nil {
-			return nil, rejection
-		}
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return nil, connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return nil, connect.NewError(connect.CodeUnavailable, err)
+		return nil, stagedPublicationError(err)
 	}
 	return &pb.AddEdgesResponse{
 		Written: int32(len(items)), EffectiveWeights: append([]float32(nil), result.Effective...),
@@ -453,7 +443,7 @@ func (c *edgeAddReceiptCoordinator) commitReplicated(
 		return searchIndexWriteError(err)
 	}
 	defer graphTx.Abort()
-	acceptedIndexes, err := edgeAddAcceptedIndexes(graphTx.Result().Accepted)
+	acceptedIndexes, err := edgeAddAcceptedIndexes(graphTx.Result().AcceptedIndexes)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, err)
 	}
@@ -494,10 +484,7 @@ func (c *edgeAddReceiptCoordinator) commitReplicated(
 	pending.receipts = localEnvelope
 	err = publication.commit(localEnvelope, ts, storeTx, graphTx.Commit, originTx, graphTx)
 	if err != nil {
-		if errors.Is(err, mutationlog.ErrSeqExhausted) {
-			return connect.NewError(connect.CodeResourceExhausted, err)
-		}
-		return connect.NewError(connect.CodeUnavailable, err)
+		return stagedPublicationError(err)
 	}
 	if err := s.clock.RestoreFloor(ts); err != nil {
 		s.markReceiptCommitFaultLocked()

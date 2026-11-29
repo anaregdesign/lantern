@@ -10,6 +10,7 @@ import (
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -61,6 +62,9 @@ func TestTarpSearchAdmissionUsesStagedGraphTimeAndDoesNotPublishRejectedRows(t *
 		node := r.db.NodeID()
 		clock := r.clock.Now()
 		vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: text}}
+		if !expiry.IsZero() {
+			vertex.Expiration = timestamppb.New(expiry)
+		}
 		tx, err := runtime.graph.BeginVertexPut([]graphcache.VertexItem[string, *pb.Vertex]{
 			{Key: key, Value: vertex, Expiration: expiry},
 		}, clock, false)

@@ -99,8 +99,7 @@ func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, rows *graphs
 		bucket := &weight{
 			lastHLC: entry.Edge.HLC, lastOrdinal: entry.Edge.LastOrdinal,
 			sum: entry.Weight, minExp: entry.Earliest, lastFlushLen: entry.Count,
-			storedSum: entry.Weight, storedCount: entry.Count, storedExpiry: entry.Earliest,
-			storedLatest: entry.Latest, storedExplicit: entry.Explicit,
+			storedSummary: entry.EdgeSummary,
 		}
 		c.storage.bindWeightLoader(entry.Key, bucket)
 		c.installRecoveredBucket(entry.Key, bucket)
@@ -117,17 +116,10 @@ func (c *GraphCache[S, T]) restoreLegacyStorageEdges(ctx context.Context, rows *
 			return err
 		}
 		bucket := &weight{lastHLC: entry.Edge.HLC, lastOrdinal: entry.Edge.LastOrdinal, needsSort: true}
-		if v := entry.Edge.Base; v != nil {
-			if cache.IsLiveAt(v.Expiration, now) {
-				bucket.values = append(bucket.values, weightValue{value: v.Weight, expiration: v.Expiration, hlc: v.HLC, derivedAggregate: v.DerivedAggregate})
-			} else {
-				c.storage.recoveryExpired = true
-			}
-		}
-		for _, s := range entry.Sources {
+		for s := range entry.AllSources() {
 			v := s.Source
 			if cache.IsLiveAt(v.Expiration, now) {
-				bucket.values = append(bucket.values, weightValue{value: v.Weight, expiration: v.Expiration, hlc: v.HLC, contribID: s.ID.ContribID, ordinal: s.ID.Ordinal})
+				bucket.values = append(bucket.values, weightValue{value: v.Weight, expiration: v.Expiration, hlc: v.HLC, contribID: s.ID.ContribID, ordinal: s.ID.Ordinal, derivedAggregate: v.DerivedAggregate})
 			} else {
 				c.storage.recoveryExpired = true
 			}

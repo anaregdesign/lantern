@@ -57,50 +57,72 @@ var publicDataRequests = map[protoreflect.Name]bool{
 	"GetReceiptStatusRequest": true, "GetReceiptStatusesRequest": true, "BackupSnapshotRequest": true,
 }
 
-// false is a nonempty identity; true is a literal prefix (including empty).
-var dataIdentityFields = map[protoreflect.FullName]map[protoreflect.Name]bool{
-	"graph.v1.Vertex": {"key": false}, "graph.v1.Edge": {"tail": false, "head": false},
-	"graph.v1.EdgeKey": {"tail": false, "head": false}, "graph.v1.EdgeContributionKey": {"tail": false, "head": false},
-	"graph.v1.IlluminateRequest": {"seed": false, "vertex_prefix": true},
-	"graph.v1.GetVertexRequest":  {"key": false}, "graph.v1.GetVerticesRequest": {"keys": false},
-	"graph.v1.DeleteVertexRequest": {"key": false}, "graph.v1.DeleteVerticesRequest": {"keys": false},
-	"graph.v1.GetVerticesResponse": {"missing": false},
-	"graph.v1.ScanVerticesRequest": {"prefix": true}, "graph.v1.ScanVertexKeysRequest": {"prefix": true},
-	"graph.v1.ScanVertexKeysResponse": {"keys": false},
-	"graph.v1.SearchVerticesRequest":  {"prefix": true}, "graph.v1.SearchHit": {"key": false},
-	"graph.v1.CountVerticesByPrefixRequest": {"prefix": true}, "graph.v1.DeleteVerticesByPrefixRequest": {"prefix": true},
-	"graph.v1.TopVerticesByDegreeRequest": {"prefix": true}, "graph.v1.TopVerticesByDegreeResponse.Entry": {"key": false},
-	"graph.v1.GetEdgeRequest": {"tail": false, "head": false}, "graph.v1.DeleteEdgeRequest": {"tail": false, "head": false},
-	"graph.v1.DeleteEdgeContributionRequest": {"tail": false, "head": false},
-	"graph.v1.ScanEdgesRequest":              {"tail_prefix": true, "head_prefix": true},
-	"graph.v1.DeleteEdgesByPrefixRequest":    {"tail_prefix": true, "head_prefix": true},
-	"graph.v1.BackupSnapshotRequest":         {"vertex_prefix": true},
+type dataFieldKind uint8
+
+const (
+	dataKeyField dataFieldKind = iota
+	dataPrefixField
+)
+
+var dataIdentityFields = map[protoreflect.FullName]map[protoreflect.Name]dataFieldKind{
+	"graph.v1.Vertex": {"key": dataKeyField}, "graph.v1.Edge": {"tail": dataKeyField, "head": dataKeyField},
+	"graph.v1.EdgeKey": {"tail": dataKeyField, "head": dataKeyField}, "graph.v1.EdgeContributionKey": {"tail": dataKeyField, "head": dataKeyField},
+	"graph.v1.IlluminateRequest": {"seed": dataKeyField, "vertex_prefix": dataPrefixField},
+	"graph.v1.GetVertexRequest":  {"key": dataKeyField}, "graph.v1.GetVerticesRequest": {"keys": dataKeyField},
+	"graph.v1.DeleteVertexRequest": {"key": dataKeyField}, "graph.v1.DeleteVerticesRequest": {"keys": dataKeyField},
+	"graph.v1.GetVerticesResponse": {"missing": dataKeyField},
+	"graph.v1.ScanVerticesRequest": {"prefix": dataPrefixField}, "graph.v1.ScanVertexKeysRequest": {"prefix": dataPrefixField},
+	"graph.v1.ScanVertexKeysResponse": {"keys": dataKeyField},
+	"graph.v1.SearchVerticesRequest":  {"prefix": dataPrefixField}, "graph.v1.SearchHit": {"key": dataKeyField},
+	"graph.v1.CountVerticesByPrefixRequest": {"prefix": dataPrefixField}, "graph.v1.DeleteVerticesByPrefixRequest": {"prefix": dataPrefixField},
+	"graph.v1.TopVerticesByDegreeRequest": {"prefix": dataPrefixField}, "graph.v1.TopVerticesByDegreeResponse.Entry": {"key": dataKeyField},
+	"graph.v1.GetEdgeRequest": {"tail": dataKeyField, "head": dataKeyField}, "graph.v1.DeleteEdgeRequest": {"tail": dataKeyField, "head": dataKeyField},
+	"graph.v1.DeleteEdgeContributionRequest": {"tail": dataKeyField, "head": dataKeyField},
+	"graph.v1.ScanEdgesRequest":              {"tail_prefix": dataPrefixField, "head_prefix": dataPrefixField},
+	"graph.v1.DeleteEdgesByPrefixRequest":    {"tail_prefix": dataPrefixField, "head_prefix": dataPrefixField},
+	"graph.v1.BackupSnapshotRequest":         {"vertex_prefix": dataPrefixField},
 }
 
-func mapDataIdentities(message protoreflect.Message, encode bool) error {
-	for name, prefix := range dataIdentityFields[message.Descriptor().FullName()] {
-		field := message.Descriptor().Fields().ByName(name)
-		if field == nil || field.Kind() != protoreflect.StringKind {
-			return errors.New("namespace schema mismatch")
+func encodeDataIdentity(value string, field dataFieldKind) (string, error) {
+	if field == dataPrefixField {
+		prefix, err := keyspace.ParseLogicalPrefix(value)
+		if err != nil {
+			return "", err
 		}
-		convert := keyspace.LogicalKey
-		if encode {
-			convert = keyspace.DataKey
-			if prefix {
-				convert = keyspace.DataKeyPrefix
-			}
+		return prefix.DataKeyPrefix().String(), nil
+	}
+	key, err := keyspace.ParseLogicalKey(value)
+	if err != nil {
+		return "", err
+	}
+	return key.DataKey().String(), nil
+}
+
+func decodeDataIdentity(value string, field dataFieldKind) (string, error) {
+	if field != dataKeyField {
+		return "", errors.New("unexpected prefix in data response")
+	}
+	key, err := keyspace.DecodeDataKey(value)
+	return key.String(), err
+}
+
+func mapDataIdentities(message protoreflect.Message, convert func(string, dataFieldKind) (string, error)) error {
+	for name, kind := range dataIdentityFields[message.Descriptor().FullName()] {
+		field := message.Descriptor().Fields().ByName(name)
+		if field == nil || field.IsMap() || field.Kind() != protoreflect.StringKind {
+			return errors.New("namespace schema mismatch")
 		}
 		if field.IsList() {
 			list := message.Mutable(field).List()
 			for i := range list.Len() {
-				mapped, err := convert(list.Get(i).String())
+				mapped, err := convert(list.Get(i).String(), kind)
 				if err != nil {
 					return err
 				}
 				list.Set(i, protoreflect.ValueOfString(mapped))
 			}
 		} else {
-			mapped, err := convert(message.Get(field).String())
+			mapped, err := convert(message.Get(field).String(), kind)
 			if err != nil {
 				return err
 			}
@@ -114,12 +136,12 @@ func mapDataIdentities(message protoreflect.Message, encode bool) error {
 		}
 		if field.IsList() {
 			for i := range value.List().Len() {
-				if failure = mapDataIdentities(value.List().Get(i).Message(), encode); failure != nil {
+				if failure = mapDataIdentities(value.List().Get(i).Message(), convert); failure != nil {
 					return false
 				}
 			}
 		} else {
-			failure = mapDataIdentities(value.Message(), encode)
+			failure = mapDataIdentities(value.Message(), convert)
 		}
 		return failure == nil
 	})
@@ -209,7 +231,7 @@ func (s *Executor) mapDataRequest(request proto.Message, scope ...[32]byte) (pro
 			m.Set(field, protoreflect.ValueOfBytes(plain))
 		}
 	}
-	if err := mapDataIdentities(m, true); err != nil {
+	if err := mapDataIdentities(m, encodeDataIdentity); err != nil {
 		return nil, nil, connect.NewError(connect.CodeInvalidArgument, keyspace.ErrInvalidKey)
 	}
 	return cloned, binding, nil
@@ -218,7 +240,7 @@ func (s *Executor) mapDataRequest(request proto.Message, scope ...[32]byte) (pro
 func (s *Executor) mapDataResponse(response proto.Message, binding []byte) (proto.Message, error) {
 	cloned := cloneDataEnvelope(response.ProtoReflect()).Interface()
 	m := cloned.ProtoReflect()
-	if err := mapDataIdentities(m, false); err != nil {
+	if err := mapDataIdentities(m, decodeDataIdentity); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("invalid internal data identity"))
 	}
 	if field := m.Descriptor().Fields().ByName("next_cursor"); field != nil {

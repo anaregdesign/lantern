@@ -1,5 +1,5 @@
 // Package keyspace defines the storage domains owned by the Server. Public
-// callers always supply logical data keys; internal callers use physical keys.
+// callers supply logical data keys; storage only uses physical keys.
 package keyspace
 
 import (
@@ -16,40 +16,59 @@ const (
 
 var ErrInvalidKey = errors.New("invalid storage key")
 
-// DataKey encodes a public identity exactly once. An apparent namespace in a
-// logical key is ordinary user data; it is never treated as an escape.
-func DataKey(logical string) (string, error) {
-	if logical == "" || !utf8.ValidString(logical) {
-		return "", ErrInvalidKey
+// LogicalKey and LogicalPrefix represent validated public inputs. A prefix may
+// be empty. Apparent namespaces in their text are ordinary user data.
+type LogicalKey struct{ value string }
+type LogicalPrefix struct{ value string }
+
+// DataKey and DataKeyPrefix represent the physical identities and literal
+// prefixes used by the generic graph.
+type DataKey struct{ value string }
+type DataKeyPrefix struct{ value string }
+
+func ParseLogicalKey(value string) (LogicalKey, error) {
+	if value == "" || !utf8.ValidString(value) {
+		return LogicalKey{}, ErrInvalidKey
 	}
-	return DataPrefix + logical, nil
+	return LogicalKey{value}, nil
 }
 
-// DataKeyPrefix encodes a literal public prefix. The empty prefix selects the
-// complete data domain, not the system domain.
-func DataKeyPrefix(logical string) (string, error) {
-	if !utf8.ValidString(logical) {
-		return "", ErrInvalidKey
+func ParseLogicalPrefix(value string) (LogicalPrefix, error) {
+	if !utf8.ValidString(value) {
+		return LogicalPrefix{}, ErrInvalidKey
 	}
-	return DataPrefix + logical, nil
+	return LogicalPrefix{value}, nil
 }
 
-// LogicalKey decodes only an internal data identity. Callers must never use
-// this function to decide whether a public key needs encoding.
-func LogicalKey(physical string) (string, error) {
-	logical, ok := strings.CutPrefix(physical, DataPrefix)
+func ParseDataKey(value string) (DataKey, error) {
+	logical, ok := strings.CutPrefix(value, DataPrefix)
 	if !ok || logical == "" || !utf8.ValidString(logical) {
-		return "", ErrInvalidKey
+		return DataKey{}, ErrInvalidKey
 	}
-	return logical, nil
+	return DataKey{value}, nil
 }
 
-// ValidateDataEdge rejects generic graph edges outside the data domain. System
-// records have typed transaction semantics and cannot join the business graph.
-func ValidateDataEdge(tail, head string) error {
-	if _, err := LogicalKey(tail); err != nil {
-		return err
+// DecodeDataKey validates the physical identity and exposes its public key.
+func DecodeDataKey(value string) (LogicalKey, error) {
+	physical, err := ParseDataKey(value)
+	if err != nil {
+		return LogicalKey{}, err
 	}
-	_, err := LogicalKey(head)
-	return err
+	return physical.LogicalKey(), nil
 }
+
+func (key LogicalKey) DataKey() DataKey {
+	return DataKey{DataPrefix + key.value}
+}
+
+func (prefix LogicalPrefix) DataKeyPrefix() DataKeyPrefix {
+	return DataKeyPrefix{DataPrefix + prefix.value}
+}
+
+func (key DataKey) LogicalKey() LogicalKey {
+	return LogicalKey{strings.TrimPrefix(key.value, DataPrefix)}
+}
+
+func (key LogicalKey) String() string       { return key.value }
+func (key DataKey) String() string          { return key.value }
+func (prefix DataKeyPrefix) String() string { return prefix.value }

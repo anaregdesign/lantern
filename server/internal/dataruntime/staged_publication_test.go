@@ -117,7 +117,7 @@ func TestStagedPublicationWALSentinelAcrossAdapters(t *testing.T) {
 						}
 						err := invoke()
 						wantCode := connect.CodeUnavailable
-						if errors.Is(failure.cause, mutationlog.ErrSeqExhausted) && (operation != "graph mutation" || !failure.uncertain) {
+						if errors.Is(failure.cause, mutationlog.ErrSeqExhausted) && !failure.uncertain {
 							wantCode = connect.CodeResourceExhausted
 						}
 						if writes != 1 || connect.CodeOf(err) != wantCode ||

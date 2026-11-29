@@ -2,6 +2,7 @@ package keyspace
 
 import (
 	"errors"
+
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -23,12 +24,12 @@ func ValidatePhysicalGraphMessage(message protoreflect.Message) error {
 			case "key", "tail", "head", "keys":
 				if field.IsList() {
 					for j := range value.List().Len() {
-						if _, err := LogicalKey(value.List().Get(j).String()); err != nil {
+						if _, err := ParseDataKey(value.List().Get(j).String()); err != nil {
 							return err
 						}
 					}
 				} else {
-					if _, err := LogicalKey(value.String()); err != nil {
+					if _, err := ParseDataKey(value.String()); err != nil {
 						return err
 					}
 				}

@@ -16,19 +16,26 @@ import (
 // can share one commit. The caller serializes conflicting read-modify-writes
 // and discards the entire batch on any preparation error.
 type Rows[K comparable, V any] struct {
-	keys   tarp.Codec[K]
-	values tarp.Codec[V]
+	keys        tarp.Codec[K]
+	values      tarp.Codec[V]
+	checkVertex func(K, Vertex[V]) error
 }
 
 // NewRows binds deterministic, reversible codecs. The key codec supplies the
 // projection whose byte order and raw byte prefixes scans use. StringCodec
 // is the identity projection for string keys. Value codecs must preserve all
 // distinct present values, including nil when supported by the application.
+// A value codec with ValidateVertexMetadata(K, Vertex[V]) error can check
+// metadata repeated in its payload against the authoritative key and header.
 func NewRows[K comparable, V any](keys tarp.Codec[K], values tarp.Codec[V]) (*Rows[K, V], error) {
 	if nilCodec(keys) || nilCodec(values) {
 		return nil, fmt.Errorf("%w: nil graph codec", ErrInvalidRow)
 	}
-	return &Rows[K, V]{keys, values}, nil
+	rows := &Rows[K, V]{keys: keys, values: values}
+	if codec, ok := values.(interface{ ValidateVertexMetadata(K, Vertex[V]) error }); ok {
+		rows.checkVertex = codec.ValidateVertexMetadata
+	}
+	return rows, nil
 }
 
 // ValueMatches compares an application value to its exact stored representation.
@@ -58,12 +65,28 @@ type Vertex[V any] struct {
 
 type EdgeKey[K comparable] struct{ Tail, Head K }
 
-// Edge holds a Put base and its surviving LWW floor. LastOrdinal is the
-// high-water mark for distinct zero-ID local Adds, independent of TTL.
+// Edge holds the surviving LWW floor and the high-water mark for distinct
+// local Adds. The reset source is encoded alongside this header to keep a
+// single-row fast path for an Edge written by Put alone.
 type Edge struct {
-	HLC         hlc.Timestamp
-	LastOrdinal uint64
-	Base        *Source
+	HLC          hlc.Timestamp
+	LastOrdinal  uint64
+	inlineSource *Source
+}
+
+// WithResetSource constructs a header with the supplied source at the reset
+// identity. Runtime writers staging multiple kinds use StageEdgeSource.
+func (e Edge) WithResetSource(source *Source) Edge {
+	e.inlineSource = source
+	return e
+}
+
+// ResetSource is a direct lookup of the source with the reset identity.
+func (e Edge) ResetSource() (Source, bool) {
+	if e.inlineSource == nil {
+		return Source{}, false
+	}
+	return *e.inlineSource, true
 }
 
 type Source struct {
@@ -73,12 +96,16 @@ type Source struct {
 	DerivedAggregate bool
 }
 
-// SourceID addresses one Add. Exactly one of ContribID and Ordinal is nonzero.
-// The base Put is stored separately on the Edge.
+// SourceID addresses one contribution within an Edge. The zero identity is
+// reserved for the contribution produced by a reset. An Add has either a
+// replicated identity or a positive local ordinal.
 type SourceID struct {
 	ContribID [24]byte
 	Ordinal   uint64
 }
+
+// IsReset reports whether the identity is assigned to a reset contribution.
+func (id SourceID) IsReset() bool { return id == (SourceID{}) }
 
 type FloorKey[K comparable] struct {
 	Kind            FloorKind
@@ -135,16 +162,25 @@ func readChargedRow[T any](snap *tarp.Snapshot, key []byte, decode func([]byte) 
 }
 
 func (r *Rows[K, V]) GetVertex(snap *tarp.Snapshot, gen uint64, k K) (Vertex[V], bool, error) {
+	return r.getVertex(snap, gen, k, nil)
+}
+
+func (r *Rows[K, V]) getVertex(snap *tarp.Snapshot, gen uint64, k K, charge func(int) error) (Vertex[V], bool, error) {
 	key, err := r.vertexKey(gen, vertexFamily, k)
 	if err != nil {
 		return Vertex[V]{}, false, err
 	}
-	return readRow(snap, key, r.decodeVertex)
+	return readChargedRow(snap, key, func(data []byte) (Vertex[V], error) {
+		return r.decodeVertex(k, data)
+	}, charge)
 }
 
 func (r *Rows[K, V]) PutVertex(b Writer, gen uint64, k K, v Vertex[V]) error {
 	key, err := r.vertexKey(gen, vertexFamily, k)
 	if err != nil {
+		return err
+	}
+	if err := r.validateVertexMetadata(k, v); err != nil {
 		return err
 	}
 	data, err := r.encodeVertex(v)

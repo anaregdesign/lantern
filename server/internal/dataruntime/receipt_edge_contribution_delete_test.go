@@ -219,7 +219,7 @@ func TestReceiptEdgeContributionDeleteSnapshotKeepsFalseAndTombstone(t *testing.
 		t.Fatalf("accepted absent-target Delete = %+v, %v", resp, err)
 	}
 	policy := receiptCapturePolicy(f.epoch)
-	source, err := NewReceiptWholeStateSource(f.service, f.coordinator.store)
+	source, err := configureReceiptTestSource(f.service, f.coordinator.store)
 	if err != nil {
 		t.Fatal(err)
 	}

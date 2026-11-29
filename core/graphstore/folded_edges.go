@@ -57,22 +57,45 @@ func scanOrderedSources(ctx context.Context, snap *tarp.Snapshot, bounds scanBou
 	}
 }
 
-// EdgeBucket groups a committed header with all of its retained Add rows.
-// Sources is borrowed until the caller advances the iterator.
+// EdgeBucket groups a committed header with its retained contributions.
+// The bucket is borrowed until the caller advances the iterator.
 type EdgeBucket[K comparable] struct {
 	EdgeEntry[K]
-	Sources []SourceEntry
+	sources []SourceEntry
 }
 
-// RetainedDetail folds every retained source, including those whose deadline
+// AllSources enumerates the borrowed bucket's contributions by identity.
+func (b EdgeBucket[K]) AllSources() iter.Seq[SourceEntry] {
+	return func(yield func(SourceEntry) bool) {
+		if source, exists := b.Edge.ResetSource(); exists && !yield(SourceEntry{Source: source}) {
+			return
+		}
+		for _, entry := range b.sources {
+			if !yield(entry) {
+				return
+			}
+		}
+	}
+}
+
+// SourceCount returns the retained contribution count including any reset.
+func (b EdgeBucket[K]) SourceCount() int {
+	count := len(b.sources)
+	if b.Edge.inlineSource != nil {
+		count++
+	}
+	return count
+}
+
+// RetainedSummary folds every retained source, including those whose deadline
 // passed after commit. The caller supplies scratch storage reusable across
 // buckets; the returned slice contains the sorted entries.
-func (b EdgeBucket[K]) RetainedDetail(scratch []SourceEntry) (EdgeDetail, []SourceEntry) {
+func (b EdgeBucket[K]) RetainedSummary(scratch []SourceEntry) (EdgeSummary, []SourceEntry) {
 	scratch = scratch[:0]
-	if b.Edge.Base != nil {
-		scratch = append(scratch, SourceEntry{Source: *b.Edge.Base})
+	if b.Edge.inlineSource != nil {
+		scratch = append(scratch, SourceEntry{Source: *b.Edge.inlineSource})
 	}
-	scratch = append(scratch, b.Sources...)
+	scratch = append(scratch, b.sources...)
 	return foldSources(scratch), scratch
 }
 
@@ -142,7 +165,7 @@ func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen u
 				yield(zero, fmt.Errorf("%w: decode edge identity: %w", ErrInvalidRow, err))
 				return
 			}
-			if !yield(EdgeBucket[K]{EdgeEntry: EdgeEntry[K]{k, edge}, Sources: scratch}, nil) {
+			if !yield(EdgeBucket[K]{EdgeEntry: EdgeEntry[K]{k, edge}, sources: scratch}, nil) {
 				return
 			}
 		}
@@ -154,9 +177,10 @@ func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen u
 	}
 }
 
-// FoldedEdges emits nonzero live sums and leaves endpoint visibility to the
-// caller. Certified cuts stream the order projection without bucket scratch.
-func (r *Rows[K, V]) FoldedEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix string, now time.Time) iter.Seq2[FoldedEdge[K], error] {
+// BackupEdges emits nonzero live sums with graph-only backup expiration.
+// The caller checks endpoint visibility. Certified cuts stream the order
+// projection without bucket scratch.
+func (r *Rows[K, V]) BackupEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix string, now time.Time) iter.Seq2[FoldedEdge[K], error] {
 	return func(yield func(FoldedEdge[K], error) bool) {
 		ready, err := hasSourceOrder(snap, gen)
 		if err != nil {
@@ -164,7 +188,8 @@ func (r *Rows[K, V]) FoldedEdges(ctx context.Context, snap *tarp.Snapshot, gen u
 			return
 		}
 		if ready {
-			err := r.walkOrderedEdges(ctx, snap, gen, tailPrefix, now, false, func(entry EdgeEntry[K], detail EdgeDetail, _ edgeRecoveryStats) bool {
+			err := r.walkOrderedEdges(ctx, snap, gen, tailPrefix, now, false, func(entry EdgeEntry[K], summary EdgeSummary, _ edgeRecoveryStats) bool {
+				detail := summary.backupDetail()
 				return !detail.Found || yield(FoldedEdge[K]{entry.Key, detail}, nil)
 			})
 			if err != nil {
@@ -178,20 +203,20 @@ func (r *Rows[K, V]) FoldedEdges(ctx context.Context, snap *tarp.Snapshot, gen u
 				yield(FoldedEdge[K]{}, err)
 				return
 			}
-			scratch = liveBase(scratch, bucket.Edge, now)
-			for _, source := range bucket.Sources {
+			scratch = scratch[:0]
+			for source := range bucket.AllSources() {
 				if cache.IsLiveAt(source.Source.Expiration, now) {
 					scratch = append(scratch, source)
 				}
 			}
-			if d := foldSources(scratch); d.Found && !yield(FoldedEdge[K]{bucket.Key, d}, nil) {
+			if d := foldSources(scratch).backupDetail(); d.Found && !yield(FoldedEdge[K]{bucket.Key, d}, nil) {
 				return
 			}
 		}
 	}
 }
 
-func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix string, now time.Time, recovery bool, yield func(EdgeEntry[K], EdgeDetail, edgeRecoveryStats) bool) error {
+func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix string, now time.Time, recovery bool, yield func(EdgeEntry[K], EdgeSummary, edgeRecoveryStats) bool) error {
 	order, err := familyPrefix(gen, sourceOrderFamily)
 	if err != nil {
 		return err
@@ -223,7 +248,7 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		fold := edgeSourceFold{base: edge.Base, now: now}
+		fold := edgeSourceFold{inline: edge.inlineSource, now: now}
 		var stats edgeRecoveryStats
 		if recovery {
 			fold.recovery = &stats

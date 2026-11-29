@@ -152,12 +152,12 @@ func (r *Rows[K, V]) VerifiedVertices(ctx context.Context, snap *tarp.Snapshot, 
 				yield(VertexEntry[K, V]{}, err)
 				return
 			}
-			v, err := r.values.Decode(row.Vertex.Value)
+			v, err := r.decodeVertexPayload(row.Key, row.Vertex.Value, row.Vertex.Expiration, row.Vertex.HLC)
 			if err != nil {
-				yield(VertexEntry[K, V]{}, fmt.Errorf("%w: decode vertex: %w", ErrInvalidRow, err))
+				yield(VertexEntry[K, V]{}, err)
 				return
 			}
-			if !yield(VertexEntry[K, V]{row.Key, Vertex[V]{v, row.Vertex.Expiration, row.Vertex.HLC}}, nil) {
+			if !yield(VertexEntry[K, V]{row.Key, v}, nil) {
 				return
 			}
 		}

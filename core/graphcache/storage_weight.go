@@ -8,12 +8,18 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-// The cold loader returns ordered aggregates for a time sample or raw
-// values when a writer needs to edit the bucket.
+type storedWeightRead uint8
+
+const (
+	readStoredSources storedWeightRead = iota
+	readStoredSummary
+)
+
+// Raw sources belong to the caller's temporary edit or snapshot. An ordered
+// summary can be read without borrowing source payloads into the weight.
 type storedWeight struct {
-	values []weightValue
-	sum    float32
-	latest time.Time
+	values  []weightValue
+	summary graphstore.EdgeSummary
 }
 
 // bindWeight installs a cold bucket descriptor after its exact contents have
@@ -26,21 +32,12 @@ func (s *storageResidency[S, T]) bindWeight(key graphstore.EdgeKey[S], w *weight
 		return
 	}
 	w.storedSummaryInvalid = false
-	w.storedCount = len(w.values)
-	w.storedSum = w.sum
-	w.storedLatest = time.Time{}
 	w.changes = nil
-	w.storedExplicit = false
-	w.storedExpiry = time.Time{}
+	w.storedSummary = graphstore.EdgeSummary{}
 	for _, v := range w.values {
-		w.storedExplicit = w.storedExplicit || !v.contribID.IsZero()
-		if v.expiration.After(w.storedLatest) {
-			w.storedLatest = v.expiration
-		}
-		if !v.expiration.IsZero() && (w.storedExpiry.IsZero() || v.expiration.Before(w.storedExpiry)) {
-			w.storedExpiry = v.expiration
-		}
+		w.storedSummary.AddSource(v.value, v.expiration, !v.contribID.IsZero())
 	}
+	w.storedSummary.Weight = w.sum
 	s.bindWeightLoader(key, w)
 }
 
@@ -51,7 +48,7 @@ func (s *storageResidency[S, T]) bindWeightLoader(key graphstore.EdgeKey[S], w *
 	if w.load != nil {
 		return
 	}
-	w.load = func(summaryAt *time.Time) (storedWeight, error) {
+	w.load = func(read storedWeightRead, now time.Time) (storedWeight, error) {
 		var state storedWeight
 		err := s.db.WithCommittedSnapshot(func(g uint64, snap *tarp.Snapshot) error {
 			e, found, err := s.rows.GetEdge(snap, g, key)
@@ -61,23 +58,16 @@ func (s *storageResidency[S, T]) bindWeightLoader(key graphstore.EdgeKey[S], w *
 			if !found {
 				return graphstore.ErrInvalidRow
 			}
-			if summaryAt != nil {
-				summary, err := s.rows.SummarizeEdgeSources(context.Background(), snap, g, key, e, *summaryAt, nil)
-				state.sum, state.latest = summary.Weight, summary.Latest
+			if read == readStoredSummary {
+				state.summary, err = s.rows.FoldEdgeSources(context.Background(), snap, g, key, e, now, nil)
 				return err
 			}
-			if base := e.Base; base != nil {
-				state.values = append(state.values, weightValue{value: base.Weight, expiration: base.Expiration, hlc: base.HLC, derivedAggregate: base.DerivedAggregate})
-			}
-			for row, err := range s.rows.Sources(context.Background(), snap, g, key) {
+			for row, err := range s.rows.EdgeSources(context.Background(), snap, g, key, e) {
 				if err != nil {
 					return err
 				}
-				if row.ID.Ordinal > e.LastOrdinal {
-					return graphstore.ErrInvalidRow
-				}
 				src := row.Source
-				state.values = append(state.values, weightValue{value: src.Weight, expiration: src.Expiration, hlc: src.HLC, contribID: row.ID.ContribID, ordinal: row.ID.Ordinal})
+				state.values = append(state.values, weightValue{value: src.Weight, expiration: src.Expiration, hlc: src.HLC, contribID: row.ID.ContribID, ordinal: row.ID.Ordinal, derivedAggregate: src.DerivedAggregate})
 			}
 			return nil
 		})
@@ -88,13 +78,18 @@ func (s *storageResidency[S, T]) bindWeightLoader(key graphstore.EdgeKey[S], w *
 	}
 }
 
+func (w *weight) storedSummaryUsableAt(now time.Time) bool {
+	deadline := w.storedSummary.Earliest
+	return w.cold && !w.storedSummaryInvalid && (deadline.IsZero() || now.Before(deadline))
+}
+
 // A read borrows one bucket for its duration. A writer retains the loaded
 // rows until the graph/relay commit succeeds or its staged candidate aborts.
 func (w *weight) loadLocked(now time.Time) bool {
 	if !w.cold || w.values != nil {
 		return true
 	}
-	state, err := w.load(nil)
+	state, err := w.load(readStoredSources, now)
 	if err != nil {
 		return false
 	}

@@ -245,6 +245,7 @@ func changeScope(access *security.Access, projection pb.ChangeProjection, edges 
 }
 
 func changeLogicalKey(physical, prefix string, scope *security.Scope) (string, bool) {
-	logical, err := keyspace.LogicalKey(physical)
+	key, err := keyspace.DecodeDataKey(physical)
+	logical := key.String()
 	return logical, err == nil && strings.HasPrefix(logical, prefix) && (scope == nil || scope.Contains(logical))
 }

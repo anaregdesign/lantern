@@ -51,7 +51,7 @@ type receiptServingRuntime struct {
 	configureGraph          func(*graphcache.GraphCache[string, *pb.Vertex]) error
 	installFault            func(receiptBaselineInstallFaultPoint) error
 	backupCertified         bool
-	publicEnabled           atomic.Bool
+	publicOwner             atomic.Pointer[Executor]
 	noLongerProvableLookups atomic.Uint64
 }
 
@@ -316,9 +316,8 @@ func (r *ServingRuntime) CertifyInstallationWithReplicationSendLimit(
 		return err
 	}
 	if r.receipt != nil {
-		source, err := NewReceiptWholeStateSource(primary, r.receipt.store)
-		if err != nil {
-			return fmt.Errorf("service: bind durable receipt follower and Snapshot source: %w", err)
+		if err := primary.ConfigureReceiptFollower(r.receipt.store); err != nil {
+			return fmt.Errorf("service: configure durable receipt follower: %w", err)
 		}
 		coordinator := primary.receiptEdgeDeleteCoordinator
 		if coordinator == nil || coordinator.service != primary || coordinator.cache != r.graph ||
@@ -346,6 +345,10 @@ func (r *ServingRuntime) CertifyInstallationWithReplicationSendLimit(
 			return errors.New("service: durable receipt Vertex Delete coordinator is not installed from the serving runtime")
 		}
 		if replication.receiptSnapshotSource == nil {
+			source, err := NewReceiptWholeStateSource(primary, r.receipt.store)
+			if err != nil {
+				return fmt.Errorf("service: bind durable receipt Snapshot source: %w", err)
+			}
 			if err := replication.ConfigureReceiptSnapshot(source, r.receipt.policy); err != nil {
 				return fmt.Errorf("service: configure durable receipt Snapshot: %w", err)
 			}
@@ -427,7 +430,7 @@ func (r *ServingRuntime) ActivatePublicReceipts(
 	primary *Executor,
 	replication *Replication,
 ) error {
-	if r == nil || r.closed.Load() || r.receipt == nil ||
+	if r == nil || r.closed.Load() || r.receipt == nil || primary == nil || replication == nil ||
 		!r.receipt.backupCertified {
 		return errors.New("service: public receipts require a live recovery- and backup-certified durable runtime")
 	}
@@ -441,7 +444,7 @@ func (r *ServingRuntime) ActivatePublicReceipts(
 	if _, _, err := r.ReceiptWholeStateBackupSource(primary, replication); err != nil {
 		return err
 	}
-	r.receipt.publicEnabled.Store(true)
+	r.receipt.publicOwner.Store(primary)
 	return nil
 }
 

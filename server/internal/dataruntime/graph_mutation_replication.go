@@ -108,7 +108,7 @@ func (s *Executor) commitReplicatedGraphMutation(ctx context.Context, origin hlc
 		return graphMutationError(err)
 	}
 	if err := publication.commit(local, ts, storeTx, graphTx.Commit, originTx, graphTx); err != nil {
-		return graphMutationPublicationError(err)
+		return stagedPublicationError(err)
 	}
 	if err := s.clock.RestoreFloor(ts); err != nil {
 		s.markReceiptCommitFaultLocked()
@@ -131,8 +131,8 @@ func maximalGraphMutationEnvelope(e *graphMutationEnvelope) (*graphMutationEnvel
 		}
 		result.Vertices.Accepted = append(result.Vertices.Accepted, graphcache.IndexedVertexPut[string, *pb.Vertex]{Index: i, Item: v, Outcome: outcome})
 	}
-	for i, e := range edges {
-		result.Edges.Accepted = append(result.Edges.Accepted, graphcache.IndexedEdgeAdd[string]{Index: i, Item: e})
+	for i := range edges {
+		result.Edges.AcceptedIndexes = append(result.Edges.AcceptedIndexes, i)
 	}
 	var err error
 	m.GetOp().GetGraphMutation().Projection, err = graphMutationProjection(result, vi, ei)
