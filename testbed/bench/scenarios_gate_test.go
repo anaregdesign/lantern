@@ -947,11 +947,13 @@ receipt_container_ids=()
 receipt_driver=1
 retained_heap=0
 native_spool_provenance=()
+receipt_rpc_message_limits=(4194304 4194304 4194304)
 runtime_owner=501:20
 export LANTERN_BENCH_CPUSET=0-3
 if [[ "$CASE" == "empty CPU placement" ]]; then LANTERN_BENCH_CPUSET=""; fi
 if [[ "$GRAPH_PROFILE" == 1 ]]; then
  receipt_driver=0
+ receipt_rpc_message_limits=()
  # These are the previously validated native mount proofs. This verifier
  # consumes them; native mount/UID validation has its own fixture below.
  for index in 0 1 2; do
@@ -1075,6 +1077,7 @@ verify_receipt_image_provenance "$OUTDIR/proof_post.json"
 					ImageID            string `json:"image_id"`
 					RuntimeUser        string `json:"runtime_user"`
 					CPUSet             string `json:"cpuset"`
+					RPCMessageLimit    *int   `json:"rpc_message_limit_bytes"`
 					GraphSnapshotSpool *struct {
 						Volume           string `json:"volume"`
 						Target           string `json:"target"`
@@ -1101,10 +1104,16 @@ verify_receipt_image_provenance "$OUTDIR/proof_post.json"
 					t.Fatalf("replica image drift in proof: %+v", proof)
 				}
 				if !tc.graph {
+					if replica.RPCMessageLimit == nil || *replica.RPCMessageLimit != 4<<20 {
+						t.Fatalf("receipt replica %d lost its verified RPC message cap", index)
+					}
 					if replica.GraphSnapshotSpool != nil {
 						t.Fatal("receipt provenance recorded an unrelated graph spool")
 					}
 					continue
+				}
+				if replica.RPCMessageLimit != nil {
+					t.Fatal("graph provenance recorded an unrelated receipt message cap")
 				}
 				spool := replica.GraphSnapshotSpool
 				if spool == nil || spool.Volume != fmt.Sprintf("snapshot-spool-%d", index) ||
@@ -1151,8 +1160,10 @@ func TestReceiptBenchTLSPeerPreflightFailsClosed(t *testing.T) {
 		{name: "writable declared time source", wantErr: "no pinned, read-only declared time source"},
 		{name: "foreign declared time source", wantErr: "no pinned, read-only declared time source"},
 		{name: "changed declared time source", wantErr: "no pinned, read-only declared time source", postFailure: true},
-		{name: "wrong workload identity", wantErr: "missing or mismatched"},
-		{name: "retired bearer config", wantErr: "missing or mismatched"},
+		{name: "wrong workload identity", wantErr: "missing or mismatched native settings"},
+		{name: "retired bearer config", wantErr: "missing or mismatched native settings"},
+		{name: "missing RPC receive cap", wantErr: "missing or mismatched receipt RPC message caps"},
+		{name: "changed RPC send cap", wantErr: "missing or mismatched receipt RPC message caps", postFailure: true},
 		{name: "invalid live TLS identity", wantErr: "TLS identity/provenance verification failed"},
 		{name: "changed live TLS identity", wantErr: "TLS identity/provenance verification failed", postFailure: true},
 		{name: "receipt with unexpected graph spool", wantErr: "unexpectedly mounts a graph Snapshot spool"},
@@ -1269,12 +1280,16 @@ docker() {
     (if $with_spool then [{Type:$spool_type,Destination:"/var/lib/lantern-snapshot-spool",Name:$spool_name,RW:$spool_rw}] else [] end)'
   ;;
  '{{json .Config.Env}}')
-  local identity="spiffe://fixture/node-$index" legacy=""
+  local identity="spiffe://fixture/node-$index" legacy="" recv=4194304 send=4194304
   if [[ "$CASE" == "wrong workload identity" && "$index" == 1 ]]; then identity="spiffe://unrelated/node-1"; fi
   if [[ "$CASE" == "retired bearer config" && "$index" == 1 ]]; then legacy="LANTERN_AUTH_TOKENS=fixture-only"; fi
-  jq -nc --arg identity "$identity" --arg legacy "$legacy" --argjson graph "$TEST_GRAPH" '
+  if [[ "$CASE" == "missing RPC receive cap" && "$index" == 1 ]]; then recv=""; fi
+  if [[ "$CASE" == "changed RPC send cap" && "$index" == 1 && "$postflight" == 1 ]]; then send=16777216; fi
+  jq -nc --arg identity "$identity" --arg legacy "$legacy" --argjson graph "$TEST_GRAPH" --arg recv "$recv" --arg send "$send" '
     ["LANTERN_AUTH_MODE="+(if $graph then "off" else "oidc" end),"LANTERN_PEER_WORKLOAD_ID="+$identity] +
-    (if $graph then ["LANTERN_METRICS_ADDR=:9090","LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR=/var/lib/lantern-snapshot-spool"] else [] end) +
+    (if $graph then ["LANTERN_METRICS_ADDR=:9090","LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR=/var/lib/lantern-snapshot-spool"]
+     else ["LANTERN_MAX_SEND_MSG_BYTES="+$send] +
+          (if $recv == "" then [] else ["LANTERN_MAX_RECV_MSG_BYTES="+$recv] end) end) +
     (if $legacy=="" then [] else [$legacy] end)'
   ;;
  *) return 89;;
@@ -2520,7 +2535,6 @@ func TestSearchChurnScenarioGateContract(t *testing.T) {
 		"lantern_search_index_expired_documents",
 		"lantern_search_index_expiration_queue_entries",
 		"lantern_search_index_retained_term_slots",
-		"lantern_search_index_retained_ordinals",
 		"lantern_search_index_postings",
 		"lantern_search_index_position_entries",
 		"lantern_search_index_healthy",
@@ -2530,17 +2544,12 @@ func TestSearchChurnScenarioGateContract(t *testing.T) {
 		}
 	}
 	checkDurableSearchTTL(t, doc.MetricGate.Metrics)
-	for metric, wantMaxPost := range map[string]float64{
-		"lantern_search_index_retained_ordinals":   4096,
-		"lantern_search_index_retained_term_slots": 8192,
-	} {
-		thresholds := doc.MetricGate.Metrics[metric]
-		if got := thresholds["max_post"]; got != wantMaxPost {
-			t.Errorf("metric %s max_post = %v, want %v", metric, got, wantMaxPost)
-		}
-		if _, ok := thresholds["max_ratio"]; ok {
-			t.Errorf("metric %s must not use a GC-phase-sensitive pre/post ratio", metric)
-		}
+	termSlots := doc.MetricGate.Metrics["lantern_search_index_retained_term_slots"]
+	if termSlots["max_post"] != 8192 {
+		t.Errorf("retained term slots max_post = %v, want 8192", termSlots["max_post"])
+	}
+	if _, ok := termSlots["max_ratio"]; ok {
+		t.Error("term slot cap must be independent of the size at PRE")
 	}
 
 	calls := make(map[string]string, len(doc.Target.Calls))
@@ -2687,9 +2696,14 @@ func TestSearchChurnScenarioGateContract(t *testing.T) {
 // leaves the four permanent sentinels and nine pagination documents.
 func checkDurableSearchTTL(t *testing.T, metrics map[string]map[string]float64) {
 	t.Helper()
-	documents := metrics["lantern_search_index_docs"]
-	if documents["min_post"] != 13 || documents["max_post"] != 13 {
-		t.Errorf("post-cooldown live corpus must equal the 13 permanent fixture documents: %v", documents)
+	for _, name := range []string{"lantern_search_index_docs", "lantern_search_index_physical_documents"} {
+		documents := metrics[name]
+		if documents["min_post"] != 13 || documents["max_post"] != 13 {
+			t.Errorf("post-cooldown %s must equal the 13 permanent fixture documents: %v", name, documents)
+		}
+	}
+	if _, ok := metrics["lantern_search_index_retained_ordinals"]; ok {
+		t.Error("the Tarp document ID high-water grows across writes within a base")
 	}
 	if maxPost, ok := metrics["lantern_search_index_expiration_queue_entries"]["max_post"]; !ok || maxPost != 0 {
 		t.Error("post-cooldown Tarp deadline rows must be empty")
@@ -2724,13 +2738,8 @@ func TestSearchQualificationScenarioGateContract(t *testing.T) {
 	if cooldown < time.Minute {
 		t.Errorf("search qualification cooldown = %s, want at least 1m for TTL index quiescence", cooldown)
 	}
-	for _, metric := range []string{
-		"lantern_search_index_retained_term_slots",
-		"lantern_search_index_retained_ordinals",
-	} {
-		if len(doc.MetricGate.Metrics[metric]) == 0 {
-			t.Errorf("metric %s has no threshold", metric)
-		}
+	if len(doc.MetricGate.Metrics["lantern_search_index_retained_term_slots"]) == 0 {
+		t.Error("missing retained term slot threshold")
 	}
 	checkDurableSearchTTL(t, doc.MetricGate.Metrics)
 }

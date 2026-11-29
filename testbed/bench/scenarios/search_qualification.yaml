@@ -47,11 +47,10 @@ metric_gate:
     # All timed writes expire. Four permanent sentinels and nine pagination documents remain.
     lantern_search_index_docs: { min_post: 13, max_post: 13 }
     lantern_search_index_terms: { max_increase: 512, max_ratio: 2 }
-    lantern_search_index_physical_documents: { max_increase: 128, max_ratio: 1.5 }
+    lantern_search_index_physical_documents: { min_post: 13, max_post: 13 }
     lantern_search_index_expired_documents: { max_increase: 64, max_ratio: 2 }
     lantern_search_index_expiration_queue_entries: { max_post: 0 }
     lantern_search_index_retained_term_slots: { max_increase: 20000, max_ratio: 3 }
-    lantern_search_index_retained_ordinals: { max_increase: 20000, max_ratio: 3 }
     lantern_search_index_postings: { max_increase: 1024, max_ratio: 2 }
     lantern_search_index_position_entries: { max_increase: 2048, max_ratio: 2 }
     lantern_search_index_healthy: { min_post: 1, max_post: 1 }

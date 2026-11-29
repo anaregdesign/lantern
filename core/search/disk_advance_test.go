@@ -144,7 +144,8 @@ func TestAdvanceDiskBasePublishesOneCompleteCut(t *testing.T) {
 	}
 	materialized, err := reaped.InspectAtWithChanges(ctx, reapedSource.Watermark, nil)
 	if err != nil || materialized.ExpirationQueueEntries != 0 || materialized.ExpiredDocuments != 0 ||
-		materialized.Documents != len(docs)-2 || materialized.PhysicalDocuments != materialized.Documents {
+		materialized.Documents != len(docs)-2 || materialized.PhysicalDocuments != materialized.Documents ||
+		materialized.RetainedOrdinals != len(docs)+3 {
 		t.Fatalf("index after TTL-only materialization = %+v, %v", materialized, err)
 	}
 	got, stats, err := reaped.Search(ctx, "fresh engine", 6, nil, MatchOptions{}, true, Budget{})

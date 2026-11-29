@@ -1091,7 +1091,8 @@ verdict is written to `metric_gate.json` and folds into `run.sh`'s exit code.
 `semantic_gate.kind: search` seeds a deterministic fixture before warmup and
 checks every replica both before and after steady load. After cooldown the Tarp
 index must contain exactly the four permanent search sentinels and nine pagination
-documents, with zero deadline rows in its materialized base. Queries exclude due
+documents, with 13 materialized document rows and zero deadline rows. The Tarp
+document ID high-water advances with new versions inside a base. Queries exclude due
 documents at their own read cut. The semantic probe verifies a persistent
 hit, deleted/expired absence, stable ordering, key-prefix filtering, phrase,
 fuzzy-1/2, prefix-term, ALL, and MIN_SHOULD behavior. It also walks a five-page

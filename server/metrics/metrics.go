@@ -632,7 +632,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		searchIndexExpirationPurged: prometheus.NewGauge(prometheus.GaugeOpts{Name: "lantern_search_index_expiration_purged", Help: "Cumulative documents removed by in-memory query-time purge. Tarp reads use a TTL overlay and report zero."}),
 		searchIndexPurgeDuration:    prometheus.NewGauge(prometheus.GaugeOpts{Name: "lantern_search_index_last_expiration_purge_duration_seconds", Help: "Duration of the latest in-memory query-time purge. Tarp reads report zero."}),
 		searchIndexRetainedTerms:    prometheus.NewGauge(prometheus.GaugeOpts{Name: "lantern_search_index_retained_term_slots", Help: "Retained term-ID slots, including reusable tombstoned slots."}),
-		searchIndexRetainedOrdinals: prometheus.NewGauge(prometheus.GaugeOpts{Name: "lantern_search_index_retained_ordinals", Help: "Retained document ordinal high-water after compaction."}),
+		searchIndexRetainedOrdinals: prometheus.NewGauge(prometheus.GaugeOpts{Name: "lantern_search_index_retained_ordinals", Help: "Document ordinal high-water of the current search index. Tarp advances it on each indexed document version."}),
 		searchIndexPostings:         prometheus.NewGauge(prometheus.GaugeOpts{Name: "lantern_search_index_postings", Help: "Live distinct term-document posting entries."}),
 		searchIndexPositions:        prometheus.NewGauge(prometheus.GaugeOpts{Name: "lantern_search_index_position_entries", Help: "Live positional entries retained by the search index."}),
 		searchIndexLiveBytes:        prometheus.NewGauge(prometheus.GaugeOpts{Name: "lantern_search_index_estimated_live_bytes", Help: "Estimated live in-memory search-index bytes. Tarp reports zero."}),

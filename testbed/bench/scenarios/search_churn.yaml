@@ -123,13 +123,11 @@ metric_gate:
     # Four permanent search sentinels plus nine pagination documents.
     lantern_search_index_docs: { min_post: 13, max_post: 13 }
     lantern_search_index_terms: { max_increase: 1024, max_ratio: 1.5 }
-    lantern_search_index_physical_documents: { max_increase: 256, max_ratio: 1.25 }
+    lantern_search_index_physical_documents: { min_post: 13, max_post: 13 }
     lantern_search_index_expired_documents: { max_increase: 64, max_ratio: 2 }
     lantern_search_index_expiration_queue_entries: { max_post: 0 }
-    # Absolute ceilings cover term slots and document ordinals even when
-    # the pre-load sample was taken just after a base refresh.
+    # Term slots can outlive the logical terms at the current cut.
     lantern_search_index_retained_term_slots: { max_increase: 100000, max_post: 8192 }
-    lantern_search_index_retained_ordinals: { max_increase: 100000, max_post: 4096 }
     lantern_search_index_postings: { max_increase: 2048, max_ratio: 1.5 }
     lantern_search_index_position_entries: { max_increase: 4096, max_ratio: 1.5 }
     lantern_search_index_healthy: { min_post: 1, max_post: 1 }

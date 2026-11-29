@@ -345,7 +345,7 @@ runtime, process, and `grpc_server_*` collectors):
 | `lantern_search_index_last_expiration_purge_duration_seconds` | gauge | — | Latest in-memory query-time purge duration. Tarp reports zero. |
 | `lantern_search_index_terms` | gauge | — | Logical live term count. |
 | `lantern_search_index_retained_term_slots` | gauge | — | Retained term-ID slots, including reusable tombstoned slots. |
-| `lantern_search_index_retained_ordinals` | gauge | — | Retained document ordinal high-water. |
+| `lantern_search_index_retained_ordinals` | gauge | — | Document ordinal high-water in the current base. Tarp allocates a fresh ID for each indexed document version and preserves the high-water on deletion. |
 | `lantern_search_index_postings` | gauge | — | Logical live posting count. |
 | `lantern_search_index_position_entries` | gauge | — | Logical live position-entry count. |
 | `lantern_search_index_estimated_live_bytes` | gauge | — | Estimated live in-memory index bytes. Tarp reports zero. |
