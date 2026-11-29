@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"iter"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/anaregdesign/tarp"
@@ -46,7 +45,7 @@ type DiskIndex struct {
 	db      *tarp.DB
 	base    uint64
 	footer  diskFooter
-	config  *InvertedIndex[string, Document]
+	config  *analysisConfig
 	seal    []byte
 	readers chan struct{}
 }
@@ -154,8 +153,8 @@ func sameDiskSource(a, b DiskSource) bool {
 		a.Epoch == b.Epoch && a.Sequence == b.Sequence && a.Digest == b.Digest && a.Watermark.Equal(b.Watermark)
 }
 
-func diskSearchConfig(analyzer Analyzer, scorer Scorer, opts []IndexOption) *InvertedIndex[string, Document] {
-	config := NewInvertedIndex[string, Document](analyzer, scorer, strings.Compare, opts...)
+func diskSearchConfig(analyzer Analyzer, scorer Scorer, opts []IndexOption) *analysisConfig {
+	config := newIndexConfig(analyzer, scorer, opts).analysisConfig
 	if config.limits.MaxDocumentBytes <= 0 {
 		config.limits.MaxDocumentBytes = diskMaxKeyBytes
 	}
@@ -165,7 +164,7 @@ func diskSearchConfig(analyzer Analyzer, scorer Scorer, opts []IndexOption) *Inv
 	if config.limits.MaxDocumentTerms <= 0 {
 		config.limits.MaxDocumentTerms = 100_000
 	}
-	return config
+	return &config
 }
 
 // OpenDiskIndex opens a completed base at an exact source cut. Query snapshots

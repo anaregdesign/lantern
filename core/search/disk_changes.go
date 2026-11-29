@@ -40,7 +40,7 @@ func (q *diskQuery) applyChanges(changes iter.Seq2[DiskDocument, error]) error {
 		if input.Document == nil || !expirationLiveAt(input.Expiration, q.now) {
 			continue
 		}
-		prepared, _, err := q.index.config.Prepare(input.Document)
+		prepared, _, err := prepareDocument(q.index.config, input.Document)
 		if err != nil {
 			return err
 		}

@@ -164,7 +164,7 @@ func BuildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 	return db.Put(diskKey(base, diskFooterRow), value)
 }
 
-func writeDiskDocuments(ctx context.Context, batch *diskBuildBatch, footer *diskFooter, config *InvertedIndex[string, Document], documents iter.Seq2[DiskDocument, error]) error {
+func writeDiskDocuments(ctx context.Context, batch *diskBuildBatch, footer *diskFooter, config *analysisConfig, documents iter.Seq2[DiskDocument, error]) error {
 	var previous string
 	for input, streamErr := range documents {
 		if streamErr != nil {
@@ -180,7 +180,7 @@ func writeDiskDocuments(ctx context.Context, batch *diskBuildBatch, footer *disk
 		if !expirationLiveAt(input.Expiration, footer.Source.Watermark) {
 			continue
 		}
-		prepared, _, err := config.Prepare(input.Document)
+		prepared, _, err := prepareDocument(config, input.Document)
 		if err != nil {
 			return err
 		}
