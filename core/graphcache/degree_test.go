@@ -1,7 +1,8 @@
 package graphcache
 
 import (
-	"sort"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -135,15 +136,8 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 		if len(got) != 4 {
 			t.Fatalf("k=4 returned %d entries, want 4", len(got))
 		}
-		// The two positive-degree vertices rank first; the two isolated ones
-		// (degree 0) fill the tail in arbitrary order.
-		if !equalSlices(degreeKeys(got)[:2], []string{"n:a", "n:b"}) {
-			t.Errorf("head = %v, want [n:a n:b]", degreeKeys(got)[:2])
-		}
-		tail := append([]string(nil), degreeKeys(got)[2:]...)
-		sort.Strings(tail)
-		if !equalSlices(tail, []string{"n:c", "n:d"}) {
-			t.Errorf("tail = %v, want [n:c n:d]", tail)
+		if want := []string{"n:a", "n:b", "n:c", "n:d"}; !equalSlices(degreeKeys(got), want) {
+			t.Errorf("keys = %v, want %v", degreeKeys(got), want)
 		}
 		if got[2].Degree != 0 || got[3].Degree != 0 {
 			t.Errorf("tail degrees = %d,%d, want 0,0", got[2].Degree, got[3].Degree)
@@ -175,6 +169,47 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 			t.Errorf("no-match prefix = %v, want nil", got)
 		}
 	})
+}
+
+type degreeTestKey string
+
+func (degreeTestKey) String() string { return "same display name" }
+
+func TestGraphCache_DegreeTieUsesOriginalKeyBytes(t *testing.T) {
+	c := NewGraphCache[degreeTestKey, string](0)
+	EnablePrefixIndex(c)
+	for _, key := range []degreeTestKey{"v:猫", "v:b", "v:a\x00", "v:a"} {
+		if err := c.PutVertexWithExpiration(key, "v", time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := c.TopVerticesByDegree("v:", 2, DegreeOut, true)
+	if len(got) != 2 || got[0].Key != "v:a" || got[1].Key != "v:a\x00" {
+		t.Fatalf("tied keys = %#v", got)
+	}
+}
+
+func TestDegreeRankingNumericBoundaries(t *testing.T) {
+	// Counts above 2^53 have distinct integer ranks even when they round to
+	// the same float64. Recovered non-finite weights also have a stable order.
+	candidates := []DegreeEntry[string]{
+		{Key: "b", Degree: 1<<53 + 1, WeightedDegree: math.NaN()},
+		{Key: "c", Degree: 1 << 53, WeightedDegree: math.Inf(-1)},
+		{Key: "a", Degree: 1 << 53, WeightedDegree: math.NaN()},
+		{Key: "d", Degree: 0, WeightedDegree: math.Inf(1)},
+	}
+	for _, tc := range []struct {
+		weighted bool
+		want     []string
+	}{{false, []string{"b", "a", "c"}}, {true, []string{"d", "c", "a"}}} {
+		ranking := degreeRanking[string]{limit: 3, weighted: tc.weighted, keyBytes: func(key string) string { return key }}
+		for _, entry := range candidates {
+			ranking.add(entry)
+		}
+		if got := degreeKeys(ranking.sorted()); !slices.Equal(got, tc.want) {
+			t.Errorf("weighted=%t: keys = %v, want %v", tc.weighted, got, tc.want)
+		}
+	}
 }
 
 // TestGraphCache_TopVerticesByDegree_LiveVisibility pins the #750 rule: an edge

@@ -276,6 +276,34 @@ func TestTarpWeightedGraphQueriesMatchRAMAfterReopen(t *testing.T) {
 				})
 			}
 		}
+		t.Run("DegreeTies", func(t *testing.T) {
+			// Seed and 猫 tie on OUT count. All three doc: vertices tie on
+			// OUT weight (5), so both membership and order depend on raw keys.
+			for _, backend := range []struct {
+				name   string
+				client graphv1connect.LanternServiceClient
+			}{{"RAM", ram}, {"Tarp", durable}} {
+				for _, tc := range []struct {
+					weighted bool
+					want     []string
+				}{{false, []string{"doc:seed"}}, {true, []string{"doc:b\x00c", "doc:seed"}}} {
+					req := &pb.TopVerticesByDegreeRequest{
+						Prefix: "doc:", K: uint32(len(tc.want)), Direction: pb.TopVerticesByDegreeRequest_DIRECTION_OUT, Weighted: tc.weighted,
+					}
+					resp, err := backend.client.TopVerticesByDegree(ctx, connect.NewRequest(req))
+					if err != nil {
+						t.Fatal(err)
+					}
+					var keys []string
+					for _, entry := range resp.Msg.GetEntries() {
+						keys = append(keys, entry.GetKey())
+					}
+					if !slices.Equal(keys, tc.want) {
+						t.Fatalf("%s OUT weighted=%t: got %q, want %q", backend.name, tc.weighted, keys, tc.want)
+					}
+				}
+			}
+		})
 		for _, direction := range []pb.TopVerticesByDegreeRequest_Direction{
 			pb.TopVerticesByDegreeRequest_DIRECTION_IN, pb.TopVerticesByDegreeRequest_DIRECTION_BOTH,
 		} {
