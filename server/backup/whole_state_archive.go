@@ -183,9 +183,12 @@ func validateWholeStateArchiveEncoding(ctx context.Context, a wholeStateArchive)
 	return nil
 }
 
+// The visitor consumes each payload before returning. The graph encoder
+// reuses a single frame buffer across validation, digest and archive writes.
 func visitWholeStateArchiveRecords(a wholeStateArchive, visit func(byte, []byte) error) error {
+	var scratch []byte
 	for _, frame := range a.Graph {
-		payload, err := (proto.MarshalOptions{Deterministic: true}).Marshal(frame)
+		payload, err := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(scratch[:0], frame)
 		if err != nil {
 			return wholeStateArchiveError("marshal graph frame: %v", err)
 		}
@@ -195,6 +198,7 @@ func visitWholeStateArchiveRecords(a wholeStateArchive, visit func(byte, []byte)
 		if err := visit(wholeStateGraphRecord, payload); err != nil {
 			return err
 		}
+		scratch = payload
 	}
 	for _, receipt := range a.Receipts.Receipts {
 		payload := encodeArchiveReceipt(receipt)

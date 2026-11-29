@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -15,11 +18,13 @@ func TestReceiptBaselineCaptureStagingOwnsInputs(t *testing.T) {
 	archive := wholeStateArchiveFixture(t)
 	capture := producerCapture(archive)
 	capture.Retired = producerRetiredSnapshot(t, archive.Policy, archive.Receipts.ClockHighWaterMillis, 0x72)
+	capture.Graph[1].GetVertex().GetVertex().Value = &pb.Vertex_Bytes{Bytes: []byte("first")}
+	capture.Graph[2].GetVertex().GetVertex().Value = &pb.Vertex_Bytes{Bytes: []byte("other")}
 	wantGraph := proto.CloneOf(capture.Graph[1].GetVertex().GetVertex())
 	wantReceipt := bytes.Clone(capture.Receipts.Receipts[0].Result)
 	wantRetired := bytes.Clone(capture.Retired.Epochs[0].State.Receipts[0].Result)
 	codec := ReceiptBaselineCodec{}
-	staged, frames, err := codec.StageReceiptBaselineCapture(t.Context(), capture, archive.Policy, time.Hour, nil)
+	staged, frames, err := codec.StageReceiptBaselineCapture(t.Context(), capture, dataruntime.BorrowedGraphFrames, archive.Policy, time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +40,7 @@ func TestReceiptBaselineCaptureStagingOwnsInputs(t *testing.T) {
 		}
 	}
 	capture.Graph[1].GetVertex().GetVertex().Key = "mutated"
+	capture.Graph[1].GetVertex().GetVertex().GetBytes()[0]++
 	capture.Receipts.Receipts[0].Result[0] ^= 1
 	capture.Retired.Epochs[0].State.Receipts[0].Result[0] ^= 1
 	capture.Origins[0].LastSeq++
@@ -58,7 +64,7 @@ func TestReceiptBaselineCaptureStagingRejectsMalformedCuts(t *testing.T) {
 	t.Run("missing footer", func(t *testing.T) {
 		capture := producerCapture(archive)
 		capture.Graph = capture.Graph[:len(capture.Graph)-1]
-		if result, frames, err := codec.StageReceiptBaselineCapture(t.Context(), capture, archive.Policy, time.Hour, nil); result != nil || frames != nil || !errors.Is(err, errWholeStateArchive) {
+		if result, frames, err := codec.StageReceiptBaselineCapture(t.Context(), capture, dataruntime.BorrowedGraphFrames, archive.Policy, time.Hour, nil); result != nil || frames != nil || !errors.Is(err, errWholeStateArchive) {
 			t.Fatalf("partial graph staged: %v, %v, %v", result, frames, err)
 		}
 	})
@@ -66,11 +72,75 @@ func TestReceiptBaselineCaptureStagingRejectsMalformedCuts(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		capture := producerCapture(archive)
-		if result, frames, err := codec.StageReceiptBaselineCapture(ctx, capture, archive.Policy, time.Hour, nil); result != nil || frames != nil || !errors.Is(err, context.Canceled) {
+		if result, frames, err := codec.StageReceiptBaselineCapture(ctx, capture, dataruntime.BorrowedGraphFrames, archive.Policy, time.Hour, nil); result != nil || frames != nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled baseline staged: %v, %v, %v", result, frames, err)
 		}
 		if digest, size, err := codec.DigestCombinedReceiptBaseline(ctx, capture); digest != [32]byte{} || size != 0 || !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled baseline published a digest: %x, %d, %v", digest, size, err)
 		}
 	})
+}
+
+func TestReceiptBaselineCaptureStagingTakesOwnedFrames(t *testing.T) {
+	archive := wholeStateArchiveFixture(t)
+	capture := producerCapture(archive)
+	codec := ReceiptBaselineCodec{}
+	wantDigest, wantSize, err := codec.DigestCombinedReceiptBaseline(t.Context(), capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, frames, err := codec.StageReceiptBaselineCapture(t.Context(), capture, dataruntime.OwnedGraphFrames, archive.Policy, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != len(capture.Graph) {
+		t.Fatalf("staged %d frames, want %d", len(frames), len(capture.Graph))
+	}
+	for i := range frames {
+		if frames[i] != capture.Graph[i] {
+			t.Fatalf("staging copied owned graph frame %d", i)
+		}
+	}
+	weight, _, ok := staged.Graph.GetEdgeDetail("tail", "head")
+	if !ok || weight != 1.5 {
+		t.Fatalf("staged Edge weight = %v, present = %v", weight, ok)
+	}
+	capture.Graph = frames
+	digest, size, err := codec.DigestCombinedReceiptBaseline(t.Context(), capture)
+	if err != nil || digest != wantDigest || size != wantSize {
+		t.Fatalf("staging changed canonical digest or size: %x, %d, %v", digest, size, err)
+	}
+}
+
+func TestReceiptBaselineCaptureOwnedFramesRequireCanonicalWire(t *testing.T) {
+	archive := wholeStateArchiveFixture(t)
+	capture := producerCapture(archive)
+	capture.Graph[1].GetVertex().GetVertex().ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
+	result, frames, err := (ReceiptBaselineCodec{}).StageReceiptBaselineCapture(t.Context(), capture, dataruntime.OwnedGraphFrames, archive.Policy, time.Hour, nil)
+	if result != nil || frames != nil || !errors.Is(err, errWholeStateArchive) {
+		t.Fatalf("staged graph with unknown Vertex field: candidate=%v frames=%d err=%v", result, len(frames), err)
+	}
+}
+
+func BenchmarkReceiptBaselineGraphFrames(b *testing.B) {
+	const vertices, valueBytes = 128, 64 << 10
+	archive := wholeStateArchive{Graph: make([]*pb.SnapshotResponse, 0, vertices)}
+	for i := range vertices {
+		vertex := &pb.Vertex{Key: strconv.Itoa(i), Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{byte(i)}, valueBytes)}}
+		archive.Graph = append(archive.Graph, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{Vertex: &pb.SnapshotVertex{Vertex: vertex}}})
+	}
+	for _, tc := range []struct {
+		name      string
+		ownership dataruntime.ReceiptBaselineGraphOwnership
+	}{{"Borrowed", dataruntime.BorrowedGraphFrames}, {"Owned", dataruntime.OwnedGraphFrames}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(vertices * valueBytes)
+			for b.Loop() {
+				if frames, err := prepareReceiptBaselineGraph(b.Context(), archive, tc.ownership); err != nil || len(frames) != vertices {
+					b.Fatalf("stage %d frames: %v", len(frames), err)
+				}
+			}
+		})
+	}
 }
