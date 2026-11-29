@@ -25,15 +25,20 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 	k := EdgeKey[string]{"a\x00", "a"}
 	next := EdgeKey[string]{"a\x00", "東"}
 	missing := EdgeKey[string]{"a\x00z", "dangling"}
+	outside := EdgeKey[string]{"a", "outside"}
 	var b tarp.WriteBatch
 	var pairCancel = EdgeKey[string]{"a\x00c", "d"}
 	if err := errors.Join(
 		rows.PutVertex(&b, 1, k.Tail, Vertex[string]{}),
 		rows.PutVertex(&b, 1, k.Head, Vertex[string]{}),
-		rows.PutEdge(&b, 1, EdgeKey[string]{"a", "outside"}, Edge{inlineSource: &Source{Weight: 1}}),
-		rows.PutEdge(&b, 1, k, Edge{inlineSource: &Source{Weight: 1 << 50}, LastOrdinal: 2}),
-		rows.PutEdge(&b, 1, next, Edge{inlineSource: &Source{Weight: float32(math.Inf(-1)), DerivedAggregate: true}}),
-		rows.PutEdge(&b, 1, pairCancel, Edge{inlineSource: &Source{Weight: 1}, LastOrdinal: 2}),
+		rows.PutEdge(&b, 1, outside, Edge{}),
+		rows.PutEdge(&b, 1, k, Edge{LastOrdinal: 2}),
+		rows.PutEdge(&b, 1, next, Edge{}),
+		rows.PutEdge(&b, 1, pairCancel, Edge{LastOrdinal: 2}),
+		rows.PutSource(&b, 1, outside, SourceID{}, Source{Weight: 1}),
+		rows.PutSource(&b, 1, k, SourceID{}, Source{Weight: 1 << 50}),
+		rows.PutSource(&b, 1, next, SourceID{}, Source{Weight: float32(math.Inf(-1)), DerivedAggregate: true}),
+		rows.PutSource(&b, 1, pairCancel, SourceID{}, Source{Weight: 1}),
 		rows.PutSource(&b, 1, pairCancel, SourceID{Ordinal: 2}, Source{Weight: -1}),
 		rows.PutEdge(&b, 1, missing, Edge{LastOrdinal: 1}),
 		rows.PutSource(&b, 1, missing, SourceID{Ordinal: 1}, Source{Weight: 5, Expiration: later}),

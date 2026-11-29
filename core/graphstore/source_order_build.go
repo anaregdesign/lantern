@@ -15,9 +15,9 @@ func (r *Rows[K, V]) EnsureSourceOrder(ctx context.Context, db *DB) error {
 	return r.buildSourceOrder(ctx, db, true)
 }
 
-// BuildSourceOrder backfills a legacy active generation before recovery pins
-// a read cut. A marked generation is validated by EdgeRecoverySummaries.
-// An empty Source family needs no migration before runtime certification.
+// BuildSourceOrder finishes an unmarked projection before recovery pins a
+// read cut. A marked generation is validated by EdgeRecoverySummaries.
+// An empty Source family needs no projection until runtime certification.
 func (r *Rows[K, V]) BuildSourceOrder(ctx context.Context, db *DB) error {
 	return r.buildSourceOrder(ctx, db, false)
 }
@@ -127,7 +127,7 @@ func walkExpectedSourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint6
 		if err != nil {
 			return 0, err
 		}
-		source, err := decodeAdd(row.Value)
+		source, err := decodeStoredSource(id, row.Value)
 		if err != nil {
 			return 0, err
 		}

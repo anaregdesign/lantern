@@ -84,7 +84,7 @@ func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, rows *graphs
 		return err
 	}
 	if !ordered {
-		return c.restoreLegacyStorageEdges(ctx, rows, view, now)
+		return c.restoreUnorderedStorageEdges(ctx, rows, view, now)
 	}
 	for entry, err := range rows.EdgeRecoverySummaries(ctx, view.Snapshot, view.Generation, now) {
 		if err != nil {
@@ -108,15 +108,15 @@ func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, rows *graphs
 	return nil
 }
 
-// An already pinned legacy cut cannot observe a new projection. Retain the
-// original recovery path for these callers. Serving builds before pinning.
-func (c *GraphCache[S, T]) restoreLegacyStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, now time.Time) error {
+// A pinned current-format cut cannot observe a projection built afterward.
+// Serving builds the order projection before pinning its recovery cut.
+func (c *GraphCache[S, T]) restoreUnorderedStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, now time.Time) error {
 	for entry, err := range rows.EdgeBuckets(ctx, view.Snapshot, view.Generation, "") {
 		if err != nil {
 			return err
 		}
 		bucket := &weight{lastHLC: entry.Edge.HLC, lastOrdinal: entry.Edge.LastOrdinal, needsSort: true}
-		for s := range entry.AllSources() {
+		for _, s := range entry.Sources {
 			v := s.Source
 			if cache.IsLiveAt(v.Expiration, now) {
 				bucket.values = append(bucket.values, weightValue{value: v.Weight, expiration: v.Expiration, hlc: v.HLC, contribID: s.ID.ContribID, ordinal: s.ID.Ordinal, derivedAggregate: v.DerivedAggregate})

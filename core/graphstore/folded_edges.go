@@ -45,7 +45,7 @@ func scanOrderedSources(ctx context.Context, snap *tarp.Snapshot, bounds scanBou
 				yield(orderedSource{}, err)
 				return
 			}
-			value, err := decodeAdd(row.Value)
+			value, err := decodeStoredSource(id, row.Value)
 			if err != nil {
 				yield(orderedSource{}, err)
 				return
@@ -58,49 +58,22 @@ func scanOrderedSources(ctx context.Context, snap *tarp.Snapshot, bounds scanBou
 }
 
 // EdgeBucket groups a committed header with its retained contributions.
-// The bucket is borrowed until the caller advances the iterator.
+// Sources is borrowed until the caller advances the iterator.
 type EdgeBucket[K comparable] struct {
 	EdgeEntry[K]
-	sources []SourceEntry
-}
-
-// AllSources enumerates the borrowed bucket's contributions by identity.
-func (b EdgeBucket[K]) AllSources() iter.Seq[SourceEntry] {
-	return func(yield func(SourceEntry) bool) {
-		if source, exists := b.Edge.ResetSource(); exists && !yield(SourceEntry{Source: source}) {
-			return
-		}
-		for _, entry := range b.sources {
-			if !yield(entry) {
-				return
-			}
-		}
-	}
-}
-
-// SourceCount returns the retained contribution count including any reset.
-func (b EdgeBucket[K]) SourceCount() int {
-	count := len(b.sources)
-	if b.Edge.inlineSource != nil {
-		count++
-	}
-	return count
+	Sources []SourceEntry
 }
 
 // RetainedSummary folds every retained source, including those whose deadline
 // passed after commit. The caller supplies scratch storage reusable across
 // buckets; the returned slice contains the sorted entries.
 func (b EdgeBucket[K]) RetainedSummary(scratch []SourceEntry) (EdgeSummary, []SourceEntry) {
-	scratch = scratch[:0]
-	if b.Edge.inlineSource != nil {
-		scratch = append(scratch, SourceEntry{Source: *b.Edge.inlineSource})
-	}
-	scratch = append(scratch, b.sources...)
+	scratch = append(scratch[:0], b.Sources...)
 	return foldSources(scratch), scratch
 }
 
 // EdgeBuckets merges the Edge and Source families in physical order, verifying
-// that every Add has an owning header and belongs to its ordinal range.
+// that every source has an owning header and belongs to its ordinal range.
 func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix string) iter.Seq2[EdgeBucket[K], error] {
 	return func(yield func(EdgeBucket[K], error) bool) {
 		var zero EdgeBucket[K]
@@ -165,7 +138,7 @@ func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen u
 				yield(zero, fmt.Errorf("%w: decode edge identity: %w", ErrInvalidRow, err))
 				return
 			}
-			if !yield(EdgeBucket[K]{EdgeEntry: EdgeEntry[K]{k, edge}, sources: scratch}, nil) {
+			if !yield(EdgeBucket[K]{EdgeEntry: EdgeEntry[K]{k, edge}, Sources: scratch}, nil) {
 				return
 			}
 		}
@@ -204,7 +177,7 @@ func (r *Rows[K, V]) BackupEdges(ctx context.Context, snap *tarp.Snapshot, gen u
 				return
 			}
 			scratch = scratch[:0]
-			for source := range bucket.AllSources() {
+			for _, source := range bucket.Sources {
 				if cache.IsLiveAt(source.Source.Expiration, now) {
 					scratch = append(scratch, source)
 				}
@@ -248,7 +221,7 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		fold := edgeSourceFold{inline: edge.inlineSource, now: now}
+		fold := edgeSourceFold{now: now}
 		var stats edgeRecoveryStats
 		if recovery {
 			fold.recovery = &stats
@@ -276,8 +249,7 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		detail := fold.finish()
-		if !yield(EdgeEntry[K]{key, edge}, detail, stats) {
+		if !yield(EdgeEntry[K]{key, edge}, fold.summary, stats) {
 			return nil
 		}
 	}

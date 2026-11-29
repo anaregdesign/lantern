@@ -28,6 +28,7 @@ func TestSourceOrderKeyMatchesSemanticTies(t *testing.T) {
 		id    SourceID
 	}{
 		{hlc.Timestamp{WallNs: -1}, SourceID{ContribID: [24]byte{9}}},
+		{hlc.Timestamp{}, SourceID{}},
 		{hlc.Timestamp{}, SourceID{Ordinal: 1}},
 		{hlc.Timestamp{}, SourceID{Ordinal: 4}},
 		{hlc.Timestamp{}, SourceID{ContribID: [24]byte{1}}},
@@ -61,7 +62,8 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	key := EdgeKey[string]{Tail: "dangling\x00tail", Head: "head"}
 	now := time.Unix(100, 0).UTC()
 	soon, later := now.Add(time.Minute), now.Add(time.Hour)
-	edge := Edge{inlineSource: &Source{Weight: 1 << 50, Expiration: soon}, LastOrdinal: 1}
+	edge := Edge{LastOrdinal: 1}
+	reset := SourceEntry{Source: Source{Weight: 1 << 50, Expiration: soon}}
 	removed := SourceEntry{ID: SourceID{ContribID: [24]byte{1}}, Source: Source{Weight: 4}}
 	live := SourceEntry{ID: SourceID{ContribID: [24]byte{2}}, Source: Source{Weight: 9, Expiration: later}}
 	expired := SourceEntry{ID: SourceID{ContribID: [24]byte{3}}, Source: Source{Weight: 100, Expiration: now}}
@@ -70,8 +72,8 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		if err := rows.PutEdge(b, gen, key, edge); err != nil {
 			return err
 		}
-		for _, entry := range []SourceEntry{expired, live, removed, ordinal} {
-			if err := rows.StageEdgeSource(b, gen, key, &edge, entry.ID, nil, &entry.Source); err != nil {
+		for _, entry := range []SourceEntry{expired, live, reset, removed, ordinal} {
+			if err := rows.ReplaceSource(b, gen, key, entry.ID, nil, &entry.Source); err != nil {
 				return err
 			}
 		}
@@ -102,7 +104,7 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if planned.Key != key || planned.Edge != edge || planned.Weight != 9 || planned.Count != 3 || planned.RetainedAdds != 3 ||
+	if planned.Key != key || planned.Edge != edge || planned.Weight != 9 || planned.Count != 3 ||
 		!planned.Explicit || !planned.Expired || !planned.Earliest.Equal(soon) || !planned.Latest.Equal(later) {
 		t.Fatalf("live summary: %+v", planned)
 	}
@@ -110,8 +112,7 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		!retained.Explicit || !retained.Earliest.Equal(now) || !retained.Latest.Equal(later) {
 		t.Fatalf("retained summary: %+v", retained)
 	}
-	resetID := SourceID{}
-	withoutReset, err := rows.SummarizeEdgeSources(ctx, pinned.Snapshot, pinned.Generation, key, edge, now, map[SourceID]struct{}{resetID: {}})
+	withoutReset, err := rows.SummarizeEdgeSources(ctx, pinned.Snapshot, pinned.Generation, key, edge, now, map[SourceID]struct{}{reset.ID: {}})
 	if err != nil || withoutReset.Weight != -(1<<50) || withoutReset.Count != 3 || withoutReset.Retained.Count != 4 {
 		t.Fatalf("summary without reset identity: %+v, %v", withoutReset, err)
 	}
@@ -125,7 +126,7 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	}
 	dead, err := rows.SummarizeEdgeSources(ctx, pinned.Snapshot, pinned.Generation, key, edge, later,
 		map[SourceID]struct{}{removed.ID: {}, ordinal.ID: {}})
-	if err != nil || dead.Count != 0 || dead.RetainedAdds != 2 || dead.Retained.Count != 3 || !dead.Expired || !dead.Retained.Explicit {
+	if err != nil || dead.Count != 0 || dead.Retained.Count != 3 || !dead.Expired || !dead.Retained.Explicit {
 		t.Fatalf("expired rows must remain represented: %+v, %v", dead, err)
 	}
 	canceled, cancel := context.WithCancel(ctx)
@@ -163,7 +164,7 @@ func TestSourceOrderFoldMatchesCanonicalFloat32AndReadBudget(t *testing.T) {
 	now := time.Unix(100, 0).UTC()
 	later := now.Add(time.Hour)
 	const count = 1536
-	base := Source{Weight: 1 << 50}
+	reset := Source{Weight: 1 << 50}
 	id := SourceID{ContribID: [24]byte{1}}
 	before := Source{Weight: 7, HLC: hlc.Timestamp{WallNs: 1}, Expiration: later}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
@@ -171,8 +172,10 @@ func TestSourceOrderFoldMatchesCanonicalFloat32AndReadBudget(t *testing.T) {
 			rows.PutVertex(b, gen, key.Tail, Vertex[string]{}),
 			rows.PutVertex(b, gen, key.Head, Vertex[string]{}),
 			rows.PutVertex(b, gen, nonfinite.Head, Vertex[string]{}),
-			rows.PutEdge(b, gen, key, Edge{inlineSource: &base, LastOrdinal: count}),
-			rows.PutEdge(b, gen, nonfinite, Edge{inlineSource: &Source{Weight: float32(math.Inf(1))}, LastOrdinal: 1}),
+			rows.PutEdge(b, gen, key, Edge{LastOrdinal: count}),
+			rows.PutEdge(b, gen, nonfinite, Edge{LastOrdinal: 1}),
+			rows.PutSource(b, gen, key, SourceID{}, reset),
+			rows.PutSource(b, gen, nonfinite, SourceID{}, Source{Weight: float32(math.Inf(1))}),
 			rows.PutSource(b, gen, nonfinite, SourceID{Ordinal: 1}, Source{Weight: float32(math.Inf(-1))}),
 			rows.PutSource(b, gen, key, SourceID{Ordinal: 1}, Source{Weight: -(1 << 50)}),
 			rows.PutSource(b, gen, key, SourceID{Ordinal: 2}, Source{Weight: 9}),

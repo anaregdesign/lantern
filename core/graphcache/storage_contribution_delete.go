@@ -182,7 +182,7 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 		if err != nil {
 			return err
 		}
-		if !present || !sameContributionDeleteHeader(header, bucket.header) {
+		if !present || header != bucket.header {
 			return fmt.Errorf("%w: contribution Delete header changed before publication", graphstore.ErrInvalidRow)
 		}
 		for id, original := range bucket.removed {
@@ -208,11 +208,4 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 		}
 	}
 	return ctx.Err()
-}
-
-func sameContributionDeleteHeader(a, b graphstore.Edge) bool {
-	aSource, aPresent := a.ResetSource()
-	bSource, bPresent := b.ResetSource()
-	return a.HLC == b.HLC && a.LastOrdinal == b.LastOrdinal &&
-		aPresent == bPresent && (!aPresent || sameStoredSource(aSource, bSource))
 }

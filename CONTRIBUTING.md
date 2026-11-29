@@ -315,8 +315,9 @@ qualification runner, retain its raw logs and machine-generated verdict
 including head/tree, executed/carried counts, manifest SHA-256 and material
 blockers.
 
-All selected per-module test runs are mandatory: the root `go test ./...` does **not** span
-submodules. `make lint` runs the same linter as the `Lint` job. The `Proto (buf)` check
+Full qualification runs each selected module independently because the root
+`go test ./...` covers only the root module. `make lint` runs the same linter
+as the `Lint` job. The `Proto (buf)` check
 uses the Buf version pinned in `generate.go`, `Makefile` and `.github/workflows/go.yml`.
 Run `go run github.com/bufbuild/buf/cmd/buf@v1.70.0 format -d --exit-code` and
 `go run github.com/bufbuild/buf/cmd/buf@v1.70.0 lint`, then require zero uncommitted
@@ -471,8 +472,8 @@ python3 -B .github/scripts/local_gate_session.py "$PWD" ../prose-evidence-new --
 
 Use this mode when a frozen prose report is needed. The strict mode accepts
 edits to existing README/CHANGELOG files in its listed module directories and
-the root README. It checks the complete diff against the
-fetched main ancestor. Mixed changes, added/deleted files, code examples,
+the root README. It checks the complete diff against the fetched main
+ancestor. Mixed changes, added/deleted files, code examples,
 inline literals and markup fall back to affected development selection. A dirty
 checkout or failed validation cannot produce a passing report.
 

@@ -35,6 +35,13 @@ after the new format is selected, restore the pre-upgrade recovery point to
 a fresh directory using the previous Lantern binary and follow the
 node and receipt epoch recovery rules below. See the [Tarp upgrade and rollback notes](https://github.com/anaregdesign/tarp/releases/tag/v0.17.0).
 
+Lantern's `LGS3` graph format stores Put and Add weights in the same Source
+family. The serving runtime and private restore require an `LGS3` manifest.
+They reject `LGS2` volumes and native recovery points. Keep existing volumes
+and their matching binaries together. A recovery plan for a new `LGS3` node
+must account for relay positions and receipt epoch continuity separately from
+a public graph export.
+
 The backup scheduler, manual backup and final shutdown backup produce a
 private `lantern-tarp-<instance hash>-<id>/` directory. Its `image/` contains
 a native Tarp backup. Its `cut.json` binds that image to the node, namespace,

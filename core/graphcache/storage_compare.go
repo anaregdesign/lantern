@@ -111,7 +111,7 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 	if w.lastHLC != edge.HLC || w.lastOrdinal != edge.LastOrdinal {
 		return false
 	}
-	want := row.SourceCount()
+	want := len(row.Sources)
 	if w.cold {
 		if w.storedSummary.Count != want {
 			return false
@@ -135,7 +135,7 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 	// Hot rows may have been changed by the failed attempt. Their causal
 	// fold order differs from their physical order, so match by source ID.
 	retained := make(map[graphstore.SourceID]graphstore.Source, want)
-	for item := range row.AllSources() {
+	for _, item := range row.Sources {
 		retained[item.ID] = item.Source
 	}
 	for _, v := range w.values {

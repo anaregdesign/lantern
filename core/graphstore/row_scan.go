@@ -194,16 +194,15 @@ func (r *Rows[K, V]) sourceBounds(gen uint64, k EdgeKey[K]) (scanBounds, error) 
 	return prefixBounds(p), err
 }
 
-// Sources enumerates each physically retained Add. Local sources are ordered
-// by ordinal; explicit sources are ordered by ID. Folding uses the graph's
-// HLC then ID order, independently of this storage enumeration order.
+// Sources enumerates retained contributions in primary row order. The reset
+// source sorts before positive local ordinals, then replicated sources sort
+// by identity. Folds use HLC then identity order.
 func (r *Rows[K, V]) Sources(ctx context.Context, snap *tarp.Snapshot, gen uint64, k EdgeKey[K]) iter.Seq2[SourceEntry, error] {
 	return r.sources(ctx, snap, gen, k, nil)
 }
 
-// EdgeSources enumerates every retained contribution for an Edge on the
-// supplied cut, including the reset identity. This order is for transfer
-// and editing. Weight folds use canonical HLC and identity order.
+// EdgeSources enumerates retained contributions and verifies their local
+// ordinals against the header on the supplied cut.
 func (r *Rows[K, V]) EdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, k EdgeKey[K], edge Edge) iter.Seq2[SourceEntry, error] {
 	return r.edgeSources(ctx, snap, gen, k, edge, nil)
 }
@@ -212,9 +211,6 @@ func (r *Rows[K, V]) edgeSources(ctx context.Context, snap *tarp.Snapshot, gen u
 	return func(yield func(SourceEntry, error) bool) {
 		if err := ctx.Err(); err != nil {
 			yield(SourceEntry{}, err)
-			return
-		}
-		if source, exists := edge.ResetSource(); exists && !yield(SourceEntry{Source: source}, nil) {
 			return
 		}
 		for entry, err := range r.sources(ctx, snap, gen, k, charge) {
@@ -247,7 +243,7 @@ func (r *Rows[K, V]) sources(ctx context.Context, snap *tarp.Snapshot, gen uint6
 	}
 }
 
-// DeleteSources stages removal of all previously committed Add rows for a
+// DeleteSources stages removal of all previously committed Source rows for a
 // bucket. Queue any replacement rows after this method. The caller must
 // serialize with other writes against the same snapshot.
 func (r *Rows[K, V]) DeleteSources(ctx context.Context, snap *tarp.Snapshot, b Writer, gen uint64, k EdgeKey[K]) error {

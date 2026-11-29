@@ -74,11 +74,11 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 			}
 		}
 		return errors.Join(
-			rows.PutEdge(b, g, zero, graphstore.Edge{HLC: floor, LastOrdinal: largeOrdinal}.WithResetSource(&graphstore.Source{Weight: 99, Expiration: now, HLC: floor})),
+			putStoredReset(rows, b, g, zero, graphstore.Edge{HLC: floor, LastOrdinal: largeOrdinal}, graphstore.Source{Weight: 99, Expiration: now, HLC: floor}),
 			rows.PutSource(b, g, zero, id, graphstore.Source{Weight: 5, Expiration: later, HLC: hlc.Timestamp{WallNs: 17}}),
 			rows.PutSource(b, g, zero, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: -5, Expiration: soon}),
-			rows.PutEdge(b, g, nan, graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: math.Float32frombits(0x7fc12345)})),
-			rows.PutEdge(b, g, dead, graphstore.Edge{HLC: floor, LastOrdinal: 1}.WithResetSource(&graphstore.Source{Weight: 1, Expiration: now, HLC: floor})),
+			putStoredReset(rows, b, g, nan, graphstore.Edge{}, graphstore.Source{Weight: math.Float32frombits(0x7fc12345)}),
+			putStoredReset(rows, b, g, dead, graphstore.Edge{HLC: floor, LastOrdinal: 1}, graphstore.Source{Weight: 1, Expiration: now, HLC: floor}),
 			rows.PutSource(b, g, dead, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: 1, Expiration: now}),
 		)
 	}); err != nil {

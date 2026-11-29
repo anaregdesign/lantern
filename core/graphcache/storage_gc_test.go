@@ -46,9 +46,9 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 			rows.PutVertex(w, g, "y", graphstore.Vertex[string]{Value: "head"}),
 			rows.PutVertex(w, g, "startup", graphstore.Vertex[string]{Value: "old", HLC: old, Expiration: start}),
 			rows.PutVertex(w, g, "tick", graphstore.Vertex[string]{Value: "old", HLC: old, Expiration: deadline}),
-			rows.PutEdge(w, g, pair, graphstore.Edge{LastOrdinal: 8}.WithResetSource(&graphstore.Source{Weight: 1})),
-			rows.PutEdge(w, g, startupEdge, graphstore.Edge{HLC: old}.WithResetSource(&graphstore.Source{Weight: 1, Expiration: start})),
-			rows.PutEdge(w, g, tickEdge, graphstore.Edge{HLC: old}.WithResetSource(&graphstore.Source{Weight: 1, Expiration: deadline})),
+			putStoredReset(rows, w, g, pair, graphstore.Edge{LastOrdinal: 8}, graphstore.Source{Weight: 1}),
+			putStoredReset(rows, w, g, startupEdge, graphstore.Edge{HLC: old}, graphstore.Source{Weight: 1, Expiration: start}),
+			putStoredReset(rows, w, g, tickEdge, graphstore.Edge{HLC: old}, graphstore.Source{Weight: 1, Expiration: deadline}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: 100, Expiration: start}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 7}, graphstore.Source{Weight: 10, Expiration: deadline}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 8}, graphstore.Source{Weight: 4}),
@@ -169,9 +169,12 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 			t.Fatalf("expired contribution tombstone found=%v err=%v", found, err)
 		}
 		e, found, err := rows.GetEdge(s, g, pair)
-		source, hasSource := e.ResetSource()
-		if err != nil || !found || e.LastOrdinal != 8 || !hasSource || source.Weight != 1 {
+		if err != nil || !found || e.LastOrdinal != 8 {
 			t.Fatalf("edge = %+v, %v, %v", e, found, err)
+		}
+		source, found, err := rows.GetSource(s, g, pair, graphstore.SourceID{})
+		if err != nil || !found || source.Weight != 1 {
+			t.Fatalf("reset source = %+v, %v, %v", source, found, err)
 		}
 		var ordinals []uint64
 		for entry, err := range rows.Sources(t.Context(), s, g, pair) {
@@ -180,7 +183,8 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 			}
 			ordinals = append(ordinals, entry.ID.Ordinal)
 		}
-		if len(ordinals) != 1 || ordinals[0] != 8 {
+		slices.Sort(ordinals)
+		if !slices.Equal(ordinals, []uint64{0, 8}) {
 			t.Fatalf("surviving ordinals %v", ordinals)
 		}
 		return nil
@@ -216,7 +220,7 @@ func TestOnlineStorageStructuralExpiryRechecksEndpoint(t *testing.T) {
 			rows.PutEdge(w, g, pair, graphstore.Edge{LastOrdinal: 3}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: 2}),
 			rows.PutSource(w, g, pair, graphstore.SourceID{Ordinal: 3}, graphstore.Source{Weight: 3}),
-			rows.PutEdge(w, g, dangling, graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: 1})),
+			putStoredReset(rows, w, g, dangling, graphstore.Edge{}, graphstore.Source{Weight: 1}),
 		)
 	}); err != nil {
 		t.Fatal(err)

@@ -64,7 +64,7 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 			}
 			src := v.storedSource()
 			id := graphstore.SourceID{ContribID: v.contribID, Ordinal: v.ordinal}
-			chunk.check(rows.StageEdgeSource(&chunk, g, key, &edge, id, nil, &src))
+			chunk.check(rows.ReplaceSource(&chunk, g, key, id, nil, &src))
 		}
 		w.releaseReadLocked()
 		w.mu.Unlock()
@@ -133,7 +133,7 @@ func (s *storageResidency[S, T]) streamColdEdge(chunk *storageChunk, rows *graph
 			return err
 		}
 		if cache.IsLiveAt(sourceRow.Source.Expiration, now) {
-			chunk.check(rows.StageEdgeSource(chunk, chunk.target.ID(), key, &edge, sourceRow.ID, nil, &sourceRow.Source))
+			chunk.check(rows.ReplaceSource(chunk, chunk.target.ID(), key, sourceRow.ID, nil, &sourceRow.Source))
 			if chunk.err != nil {
 				return nil
 			}

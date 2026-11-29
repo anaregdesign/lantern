@@ -231,7 +231,9 @@ func (w *weight) putWithExpirationHLCMode(value float32, expiration time.Time, t
 	// A Put is a reset floor, not an erasure of causally newer Adds that
 	// happened to arrive first through another replica.
 	w.retainAddsNewerThanLocked(ts)
-	w.values = append(w.values, weightValue{value: value, expiration: expiration, hlc: ts, derivedAggregate: derivedAggregate})
+	source := weightValue{value: value, expiration: expiration, hlc: ts, derivedAggregate: derivedAggregate}
+	w.values = append(w.values, source)
+	w.changes.note(source, false)
 	w.needsSort = true
 	w.flushLockedAt(time.Now())
 	w.lastHLC = ts

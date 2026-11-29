@@ -17,7 +17,7 @@ const (
 	expiryChunkBytes = 1 << 20
 )
 
-// Visit Sources before Edge headers so finding any remaining Add in a bucket
+// Visit Sources before Edge headers so finding any remaining Source in a bucket
 // needs just one keys-only seek. Permanent causal barriers have no deadline.
 var expiryFamilies = [...]byte{
 	vertexMetadataFamily, sourceFamily, edgeFamily,
@@ -91,9 +91,8 @@ type SourceExpiry[K comparable] struct {
 }
 
 type EdgeExpiry[K comparable] struct {
-	Key     EdgeKey[K]
-	Before  Edge
-	Removed bool // when false, only the reset source was cleared
+	Key    EdgeKey[K]
+	Before Edge
 }
 
 // ReclaimExpired removes expired payloads and tombstones at a fixed recovery
@@ -183,15 +182,16 @@ func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now 
 		expiry, _, err := parseVertexProjection(row.Value)
 		return !cache.IsLiveAt(expiry, now), err
 	case sourceFamily:
-		source, err := decodeAdd(row.Value)
+		source, err := decodeSource(row.Value)
+		// Only aggregate provenance depends on the identity here. Other
+		// Sources need just the deadline in the value for discovery.
+		if err == nil && source.DerivedAggregate {
+			_, _, err = expirySourceRow(row)
+		}
 		return !cache.IsLiveAt(source.Expiration, now), err
 	case edgeFamily:
-		edge, err := decodeEdge(row.Value)
-		if err != nil {
+		if _, err := decodeEdge(row.Value); err != nil {
 			return false, err
-		}
-		if edge.inlineSource != nil {
-			return !cache.IsLiveAt(edge.inlineSource.Expiration, now), nil
 		}
 		key, err := r.expiryEdgeKey(row.Key)
 		if err != nil {
@@ -272,26 +272,18 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 		effects.Vertices = append(effects.Vertices, VertexExpiry[K]{Key: key, Metadata: VertexMetadata{Expiration: expiry, HLC: ts}})
 		return r.DeleteVertex(b, gen, key)
 	case sourceFamily:
-		source, err := decodeAdd(row.Value)
-		if err != nil || cache.IsLiveAt(source.Expiration, now) {
-			return err
-		}
-		tuple, err := sourceTupleCodec.Decode(row.Key)
-		if err != nil {
-			return err
-		}
-		id, err := sourceIdentity(tuple)
-		if err != nil {
+		tuple, entry, err := expirySourceRow(row)
+		if err != nil || cache.IsLiveAt(entry.Source.Expiration, now) {
 			return err
 		}
 		key, err := r.decodeEdgeKey(tuple.Edge)
 		if err != nil {
 			return err
 		}
-		effects.Sources = append(effects.Sources, SourceExpiry[K]{Key: key, Source: SourceEntry{ID: id, Source: source}})
-		return replaceSource(b, tuple, id, &source, nil)
+		effects.Sources = append(effects.Sources, SourceExpiry[K]{Key: key, Source: entry})
+		return replaceSource(b, tuple, entry.ID, &entry.Source, nil)
 	case edgeFamily:
-		return r.reclaimExpiredEdge(ctx, snap, b, now, gen, row, effects)
+		return r.reclaimExpiredEdge(ctx, snap, b, gen, row, effects)
 	default:
 		kind := FloorKind(family)
 		floor, err := decodeFloor(kind, row.Value)
@@ -308,9 +300,22 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 	}
 }
 
-func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot, b Writer, now time.Time, gen uint64, row tarp.Entry, effects *ExpiryEffects[K]) error {
+func expirySourceRow(row tarp.Entry) (sourceTuple, SourceEntry, error) {
+	tuple, err := sourceTupleCodec.Decode(row.Key)
+	if err != nil {
+		return tuple, SourceEntry{}, err
+	}
+	id, err := sourceIdentity(tuple)
+	if err != nil {
+		return tuple, SourceEntry{}, err
+	}
+	source, err := decodeStoredSource(id, row.Value)
+	return tuple, SourceEntry{ID: id, Source: source}, err
+}
+
+func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot, b Writer, gen uint64, row tarp.Entry, effects *ExpiryEffects[K]) error {
 	edge, err := decodeEdge(row.Value)
-	if err != nil || edge.inlineSource != nil && cache.IsLiveAt(edge.inlineSource.Expiration, now) {
+	if err != nil {
 		return err
 	}
 	key, err := r.expiryEdgeKey(row.Key)
@@ -318,21 +323,13 @@ func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot
 		return err
 	}
 	hasSources, err := r.expiryEdgeHasSources(ctx, snap, gen, key)
-	if err != nil {
+	if err != nil || hasSources {
 		return err
-	}
-	if hasSources {
-		if edge.inlineSource == nil {
-			return nil
-		}
-		effects.Edges = append(effects.Edges, EdgeExpiry[K]{Key: key, Before: edge})
-		edge.inlineSource = nil
-		return r.PutEdge(b, gen, key, edge)
 	}
 	if err := r.preserveExpiryBarrier(snap, b, gen, FloorKey[K]{Kind: EdgeBarrier, Tail: key.Tail, Head: key.Head}, edge.HLC); err != nil {
 		return err
 	}
-	effects.Edges = append(effects.Edges, EdgeExpiry[K]{Key: key, Before: edge, Removed: true})
+	effects.Edges = append(effects.Edges, EdgeExpiry[K]{Key: key, Before: edge})
 	return r.DeleteEdge(b, gen, key)
 }
 

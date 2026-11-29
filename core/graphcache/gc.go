@@ -129,20 +129,15 @@ func (c *GraphCache[S, T]) migrateExpiredEdgeHLCToBarriersLocked(now time.Time) 
 	}
 	var hiddenBuckets []hidden
 	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
-		contribs, ts, nonEmpty := w.snapshotEntry(now)
-		visible := nonEmpty && (c.retainDanglingEdgeHistory || (c.vertices.HasAt(tail, now) && c.vertices.HasAt(head, now)))
-		if visible {
-			var sum float32
-			causalContribution := false
-			for _, contribution := range contribs {
-				sum += contribution.Weight
-				causalContribution = causalContribution || !contribution.ContribID.IsZero()
-			}
-			// A cancelling Add pair is hidden from reads but its ContribIDs
-			// remain essential dedup evidence until a later reset/expiry.
-			visible = sum != 0 || causalContribution
+		w.mu.Lock()
+		summary, ok := w.summaryLockedAt(now)
+		ts := w.lastHLC
+		w.mu.Unlock()
+		if !ok {
+			return false
 		}
-		if !visible {
+		liveEndpoints := c.retainDanglingEdgeHistory || (c.vertices.HasAt(tail, now) && c.vertices.HasAt(head, now))
+		if summary.Reclaimable() || !liveEndpoints {
 			// A retained barrier can coexist with an Add-only bucket, whose
 			// weight.lastHLC is zero. Once all Add rows are hidden at the
 			// snapshot instant, remove that physical bucket too; otherwise a

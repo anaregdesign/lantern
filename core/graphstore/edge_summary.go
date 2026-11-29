@@ -45,11 +45,15 @@ func (s EdgeSummary) Expiration() time.Time {
 	return s.Latest
 }
 
-// Reclaimable reports whether a live source set has zero weight and no
-// replicated Add identity to retain. Endpoint and causal-floor policies
-// remain independent of the source summary.
+// Reclaimable reports whether the sum can be discarded without losing a
+// replicated identity or a weight that can reappear after a source expires.
+// A zero sum with one common lifetime stays zero throughout that lifetime.
+// Endpoint and causal-floor policies remain independent.
 func (s EdgeSummary) Reclaimable() bool {
-	return s.Weight == 0 && !s.Explicit
+	if s.Weight != 0 || s.Explicit {
+		return false
+	}
+	return s.Earliest.IsZero() || !s.Permanent && s.Earliest.Equal(s.Latest)
 }
 
 func (s EdgeSummary) detail() EdgeDetail {

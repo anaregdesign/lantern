@@ -10,19 +10,16 @@ import (
 )
 
 // EdgeRecoverySummary describes one retained bucket at a pinned cut.
-// Count includes a live reset source. An Edge may have live Sources and zero weight.
-// RetainedAdds counts the physical Add rows, including expired rows.
-// Retained summarizes all retained contributions, including expired ones.
+// EdgeSummary includes contributions live at the cut's observation time.
+// Retained summarizes all stored contributions, including expired ones.
 type EdgeRecoverySummary[K comparable] struct {
 	EdgeEntry[K]
 	EdgeSummary
-	RetainedAdds uint64
-	Retained     EdgeSummary
-	Expired      bool
+	Retained EdgeSummary
+	Expired  bool
 }
 
 type edgeRecoveryStats struct {
-	sources  uint64
 	retained EdgeSummary
 	expired  bool
 }
@@ -44,7 +41,7 @@ func (r *Rows[K, V]) EdgeRecoverySummaries(ctx context.Context, snap *tarp.Snaps
 		var sources uint64
 		var stopped bool
 		err = r.walkOrderedEdges(ctx, snap, gen, "", now, true, func(edge EdgeEntry[K], summary EdgeSummary, stats edgeRecoveryStats) bool {
-			sources += stats.sources
+			sources += uint64(stats.retained.Count)
 			stopped = !yield(orderedEdgeSummary(edge, summary, stats), nil)
 			return !stopped
 		})
@@ -60,7 +57,7 @@ func (r *Rows[K, V]) EdgeRecoverySummaries(ctx context.Context, snap *tarp.Snaps
 func orderedEdgeSummary[K comparable](edge EdgeEntry[K], summary EdgeSummary, stats edgeRecoveryStats) EdgeRecoverySummary[K] {
 	return EdgeRecoverySummary[K]{
 		EdgeEntry: edge, EdgeSummary: summary,
-		RetainedAdds: stats.sources, Retained: stats.retained, Expired: stats.expired,
+		Retained: stats.retained, Expired: stats.expired,
 	}
 }
 

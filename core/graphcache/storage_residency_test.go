@@ -25,7 +25,7 @@ func TestStoredGraphStagingRestoresColdRowsOnAbort(t *testing.T) {
 		return errors.Join(
 			rows.PutVertex(w, gen, "x", graphstore.Vertex[string]{Value: "accepted"}),
 			rows.PutVertex(w, gen, "y", graphstore.Vertex[string]{}),
-			rows.PutEdge(w, gen, k, graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: 3})),
+			putStoredReset(rows, w, gen, k, graphstore.Edge{}, graphstore.Source{Weight: 3}),
 		)
 	}); err != nil {
 		t.Fatal(err)

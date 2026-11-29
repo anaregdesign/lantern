@@ -38,8 +38,8 @@ func TestStoredTraversalPinnedCutAndAdmission(t *testing.T) {
 			}
 		}
 		put := func(tail, head string, weight float32) error {
-			return rows.PutEdge(w, gen, graphstore.EdgeKey[string]{Tail: tail, Head: head},
-				graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: weight, Expiration: deadline}))
+			return putStoredReset(rows, w, gen, graphstore.EdgeKey[string]{Tail: tail, Head: head},
+				graphstore.Edge{}, graphstore.Source{Weight: weight, Expiration: deadline})
 		}
 		return errors.Join(put("anchor", smallest, -2), put("anchor", other, -2),
 			put("anchor", denied, -100), put("anchor", "v:expired", -100),
@@ -168,12 +168,12 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 			if err := rows.PutVertex(writer, gen, key, graphstore.Vertex[string]{Value: key, Expiration: deadline}); err != nil {
 				return err
 			}
-			if err := rows.PutEdge(writer, gen, graphstore.EdgeKey[string]{Tail: "origin", Head: key},
-				graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: weight})); err != nil {
+			if err := putStoredReset(rows, writer, gen, graphstore.EdgeKey[string]{Tail: "origin", Head: key},
+				graphstore.Edge{}, graphstore.Source{Weight: weight}); err != nil {
 				return err
 			}
-			if err := rows.PutEdge(writer, gen, graphstore.EdgeKey[string]{Tail: key, Head: "origin"},
-				graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: 1})); err != nil {
+			if err := putStoredReset(rows, writer, gen, graphstore.EdgeKey[string]{Tail: key, Head: "origin"},
+				graphstore.Edge{}, graphstore.Source{Weight: 1}); err != nil {
 				return err
 			}
 		}
@@ -188,8 +188,8 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 			{"head:00", "head:01", now.Add(-time.Hour)},
 		} {
 			ram.edges.addWithExpirationContribAt(edge.tail, edge.head, 11, edge.deadline, ContribID{}, now.Add(-2*time.Hour))
-			if err := rows.PutEdge(writer, gen, graphstore.EdgeKey[string]{Tail: edge.tail, Head: edge.head},
-				graphstore.Edge{}.WithResetSource(&graphstore.Source{Weight: 11, Expiration: edge.deadline})); err != nil {
+			if err := putStoredReset(rows, writer, gen, graphstore.EdgeKey[string]{Tail: edge.tail, Head: edge.head},
+				graphstore.Edge{}, graphstore.Source{Weight: 11, Expiration: edge.deadline}); err != nil {
 				return err
 			}
 		}
@@ -202,7 +202,7 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 		ram.AddEdgeWithExpiration("head:01", "head:02", 1, time.Time{})
 		ram.AddEdgeWithExpiration("head:01", "head:02", -1, time.Time{})
 		zero := graphstore.EdgeKey[string]{Tail: "head:01", Head: "head:02"}
-		if err := rows.PutEdge(writer, gen, zero, graphstore.Edge{LastOrdinal: 1}.WithResetSource(&graphstore.Source{Weight: 1})); err != nil {
+		if err := putStoredReset(rows, writer, gen, zero, graphstore.Edge{LastOrdinal: 1}, graphstore.Source{Weight: 1}); err != nil {
 			return err
 		}
 		if err := rows.PutSource(writer, gen, zero, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: -1}); err != nil {

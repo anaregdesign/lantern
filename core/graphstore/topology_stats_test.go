@@ -31,11 +31,13 @@ func TestTopologyStatsCoCommitFinalBucketTransitions(t *testing.T) {
 	cb := EdgeKey[string]{Tail: c, Head: b}
 	ba := EdgeKey[string]{Tail: b, Head: a}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		before, after := Source{Weight: 1}, Source{Weight: -1}
 		return errors.Join(
 			rows.PutEdge(w, gen, loop, Edge{}),
-			rows.PutEdge(w, gen, ab, Edge{inlineSource: &Source{Weight: 1}}),
+			rows.PutEdge(w, gen, ab, Edge{}),
+			rows.ReplaceSource(w, gen, ab, SourceID{}, nil, &before),
 			rows.PutEdge(w, gen, cb, Edge{}),
-			rows.PutEdge(w, gen, ab, Edge{inlineSource: &Source{Weight: -1}}),
+			rows.ReplaceSource(w, gen, ab, SourceID{}, &before, &after),
 		)
 	}); err != nil {
 		t.Fatal(err)

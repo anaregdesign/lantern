@@ -27,7 +27,7 @@ func TestStoredSourceChangesCanBePreparedTwice(t *testing.T) {
 	if err := db.UpdateRows(t.Context(), func(g uint64, _ *tarp.Snapshot, b graphstore.Writer) error {
 		return errors.Join(
 			r.PutVertex(b, g, "x", graphstore.Vertex[string]{}), r.PutVertex(b, g, "y", graphstore.Vertex[string]{}),
-			r.PutEdge(b, g, k, graphstore.Edge{LastOrdinal: 4}.WithResetSource(&graphstore.Source{Weight: 3})),
+			putStoredReset(r, b, g, k, graphstore.Edge{LastOrdinal: 4}, graphstore.Source{Weight: 3, Expiration: exp}),
 			r.PutSource(b, g, k, graphstore.SourceID{Ordinal: 4}, graphstore.Source{Weight: 4, Expiration: exp}),
 			r.PutSource(b, g, k, graphstore.SourceID{ContribID: [24]byte{1}}, graphstore.Source{Weight: 2}),
 		)
@@ -50,7 +50,7 @@ func TestStoredSourceChangesCanBePreparedTwice(t *testing.T) {
 	if v, _, _ := w.snapshotAt(now); v != 9 {
 		t.Fatalf("cached aggregate = %v", v)
 	}
-	if v, _, _ := w.snapshotAt(exp); v != 5 {
+	if v, _, _ := w.snapshotAt(exp); v != 2 {
 		t.Fatalf("aggregate at boundary = %v", v)
 	}
 	if v, _, _ := w.snapshotAt(now); v != 9 {
@@ -58,12 +58,13 @@ func TestStoredSourceChangesCanBePreparedTwice(t *testing.T) {
 	}
 	after := cloneWeightForStaging(w, exp)
 	applied, total := after.addWithExpirationContribAt(6, time.Time{}, ContribID{2}, exp)
-	if !applied || total != 11 {
+	if !applied || total != 8 {
 		t.Fatalf("candidate add = %v, %v", applied, total)
 	}
-	// Only the expired local Add and newly accepted explicit Add should be
-	// written with the header. The other explicit source stays on disk.
+	// The expired reset and local Add delete two rows each. The new Add
+	// writes its source and ordering key, and the unrelated Add stays on disk.
 	want := sourceChanges{
+		graphstore.SourceID{}:                       {source: graphstore.Source{Weight: 3, Expiration: exp.UTC()}, deleted: true},
 		graphstore.SourceID{Ordinal: 4}:             {source: graphstore.Source{Weight: 4, Expiration: exp.UTC()}, deleted: true},
 		graphstore.SourceID{ContribID: [24]byte{2}}: {source: graphstore.Source{Weight: 6}},
 	}
@@ -77,7 +78,7 @@ func TestStoredSourceChangesCanBePreparedTwice(t *testing.T) {
 	defer cut.Close()
 	for range 2 {
 		var b tarp.WriteBatch
-		if err := writeSourceChanges(after, r, cut.Snapshot, &b, cut.Generation, k); err != nil || b.Len() != 5 {
+		if err := writeSourceChanges(after, r, cut.Snapshot, &b, cut.Generation, k); err != nil || b.Len() != 7 {
 			t.Fatalf("prepare len=%d, err=%v", b.Len(), err)
 		}
 	}

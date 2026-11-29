@@ -12,19 +12,21 @@ import (
 // Fixed-width metadata precedes the Vertex payload, which the application
 // owns. Instants retain the complete time.Time seconds/nanoseconds range.
 // A separate bit distinguishes no expiration from Unix epoch.
-const metadataSize = 1 + 12 + 8 + 4 + 16
+const (
+	expirationSize = 1 + 12
+	timestampSize  = 8 + 4 + 16
+	metadataSize   = expirationSize + timestampSize
+)
 
 func appendMetadata(buf []byte, expiration time.Time, ts hlc.Timestamp) []byte {
 	if expiration.IsZero() {
-		buf = append(buf, make([]byte, 13)...)
+		buf = append(buf, make([]byte, expirationSize)...)
 	} else {
 		buf = append(buf, 1)
 		buf = binary.BigEndian.AppendUint64(buf, uint64(expiration.Unix()))
 		buf = binary.BigEndian.AppendUint32(buf, uint32(expiration.Nanosecond()))
 	}
-	buf = binary.BigEndian.AppendUint64(buf, uint64(ts.WallNs))
-	buf = binary.BigEndian.AppendUint32(buf, ts.Logical)
-	return append(buf, ts.NodeID[:]...)
+	return appendTimestamp(buf, ts)
 }
 
 func parseMetadata(buf []byte) (time.Time, hlc.Timestamp, error) {
@@ -50,8 +52,21 @@ func parseMetadata(buf []byte) (time.Time, hlc.Timestamp, error) {
 	default:
 		return expiry, hlc.Timestamp{}, fmt.Errorf("%w: unsupported deadline marker", ErrInvalidRow)
 	}
-	ts := hlc.Timestamp{WallNs: int64(binary.BigEndian.Uint64(buf[13:21])), Logical: binary.BigEndian.Uint32(buf[21:25]), NodeID: hlc.NodeID(buf[25:metadataSize])}
-	return expiry, ts, nil
+	return expiry, parseTimestamp(buf[expirationSize:metadataSize]), nil
+}
+
+func appendTimestamp(buf []byte, ts hlc.Timestamp) []byte {
+	buf = binary.BigEndian.AppendUint64(buf, uint64(ts.WallNs))
+	buf = binary.BigEndian.AppendUint32(buf, ts.Logical)
+	return append(buf, ts.NodeID[:]...)
+}
+
+func parseTimestamp(buf []byte) hlc.Timestamp {
+	return hlc.Timestamp{
+		WallNs:  int64(binary.BigEndian.Uint64(buf[:8])),
+		Logical: binary.BigEndian.Uint32(buf[8:12]),
+		NodeID:  hlc.NodeID(buf[12:timestampSize]),
+	}
 }
 
 func (r *Rows[K, V]) encodeVertex(v Vertex[V]) ([]byte, error) {
@@ -110,34 +125,34 @@ func decodeSource(data []byte) (Source, error) {
 	return Source{Weight: math.Float32frombits(binary.BigEndian.Uint32(data[metadataSize:])), Expiration: expiry, HLC: ts, DerivedAggregate: data[sourceSize-1] == 1}, nil
 }
 
-func encodeEdge(e Edge) []byte {
-	buf := appendMetadata(nil, time.Time{}, e.HLC)
-	buf = binary.BigEndian.AppendUint64(buf, e.LastOrdinal)
-	if e.inlineSource != nil {
-		buf = appendSource(buf, *e.inlineSource)
+func decodeStoredSource(id SourceID, data []byte) (Source, error) {
+	source, err := decodeSource(data)
+	if err != nil {
+		return Source{}, err
 	}
-	return buf
+	if err := validateSource(id, source); err != nil {
+		return Source{}, err
+	}
+	return source, nil
+}
+
+func validateSource(id SourceID, source Source) error {
+	if source.DerivedAggregate && !id.IsReset() {
+		return fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
+	}
+	return nil
+}
+
+const edgeSize = timestampSize + 8
+
+func encodeEdge(e Edge) []byte {
+	buf := appendTimestamp(make([]byte, 0, edgeSize), e.HLC)
+	return binary.BigEndian.AppendUint64(buf, e.LastOrdinal)
 }
 
 func decodeEdge(data []byte) (Edge, error) {
-	const headerSize = metadataSize + 8
-	if len(data) != headerSize && len(data) != headerSize+sourceSize {
+	if len(data) != edgeSize {
 		return Edge{}, fmt.Errorf("%w: invalid edge size", ErrInvalidRow)
 	}
-	expires, ts, err := parseMetadata(data)
-	if err != nil {
-		return Edge{}, err
-	}
-	if !expires.IsZero() {
-		return Edge{}, fmt.Errorf("%w: edge header has expiration", ErrInvalidRow)
-	}
-	e := Edge{HLC: ts, LastOrdinal: binary.BigEndian.Uint64(data[metadataSize:headerSize])}
-	if len(data) > headerSize {
-		source, err := decodeSource(data[headerSize:])
-		if err != nil {
-			return Edge{}, err
-		}
-		e.inlineSource = &source
-	}
-	return e, nil
+	return Edge{HLC: parseTimestamp(data[:timestampSize]), LastOrdinal: binary.BigEndian.Uint64(data[timestampSize:])}, nil
 }

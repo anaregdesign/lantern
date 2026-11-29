@@ -27,8 +27,8 @@ func TestRowsPersistExactGraphAndDifferentiateFailures(t *testing.T) {
 	reset := Source{Weight: weight, HLC: ts, Expiration: deadline, DerivedAggregate: true}
 	var b tarp.WriteBatch
 	edge := Edge{HLC: ts, LastOrdinal: 2}
-	if err := rows.StageEdgeSource(&b, 1, key, &edge, SourceID{}, nil, &reset); err != nil || b.Len() != 0 {
-		t.Fatalf("inline source staged extra rows: writes=%d err=%v", b.Len(), err)
+	if err := rows.ReplaceSource(&b, 1, key, SourceID{}, nil, &reset); err != nil || b.Len() != 2 {
+		t.Fatalf("reset source must stage its primary and locator: writes=%d err=%v", b.Len(), err)
 	}
 	for _, err := range []error{
 		rows.PutVertex(&b, 1, key.Tail, Vertex[float32]{weight, deadline, ts}),
@@ -85,7 +85,7 @@ func TestRowsPersistExactGraphAndDifferentiateFailures(t *testing.T) {
 	if _, found, err := rows.GetVertex(snap, 2, key.Tail); err != nil || found {
 		t.Fatalf("other generation returned %v %v", found, err)
 	}
-	if err := rows.PutSource(&b, 1, key, SourceID{}, Source{}); !errors.Is(err, ErrInvalidRow) {
+	if err := rows.PutSource(&b, 1, key, SourceID{ContribID: [24]byte{1}, Ordinal: 1}, Source{}); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("invalid source %v", err)
 	}
 	if err := rows.PutSource(&b, 1, key, SourceID{Ordinal: 1}, reset); !errors.Is(err, ErrInvalidRow) {
@@ -113,6 +113,9 @@ func TestRowsPersistExactGraphAndDifferentiateFailures(t *testing.T) {
 	}
 	if _, found, err := rows.GetSource(next, 1, key, SourceID{Ordinal: 1}); found || err != nil {
 		t.Fatalf("removed source returned %v %v", found, err)
+	}
+	if _, found, err := rows.GetSource(next, 1, key, SourceID{}); found || err != nil {
+		t.Fatalf("removed reset source returned %v %v", found, err)
 	}
 	if _, found, err := rows.GetSource(snap, 1, key, SourceID{Ordinal: 1}); !found || err != nil {
 		t.Fatalf("pinned source returned %v %v", found, err)

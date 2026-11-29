@@ -203,7 +203,7 @@ func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 		return errors.Join(
 			rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{Value: "tail"}),
 			rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{Value: "head"}),
-			rows.PutEdge(w, gen, key, graphstore.Edge{HLC: ts, LastOrdinal: survivors + 3}.WithResetSource(&graphstore.Source{Weight: 1, HLC: ts, Expiration: deadline})),
+			putStoredReset(rows, w, gen, key, graphstore.Edge{HLC: ts, LastOrdinal: survivors + 3}, graphstore.Source{Weight: 1, HLC: ts, Expiration: deadline}),
 			rows.PutSource(w, gen, key, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: 10, Expiration: deadline}),
 			rows.PutSource(w, gen, key, id, graphstore.Source{Weight: 7, HLC: hlc.Timestamp{WallNs: 8, NodeID: hlc.NodeID{1}}}),
 		)
@@ -242,9 +242,11 @@ func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 	}
 	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
 		edge, found, err := rows.GetEdge(snap, gen, key)
-		_, hasSource := edge.ResetSource()
-		if err != nil || !found || hasSource || edge.HLC != ts || edge.LastOrdinal != survivors+3 {
+		if err != nil || !found || edge.HLC != ts || edge.LastOrdinal != survivors+3 {
 			t.Fatalf("published Edge = %+v %v %v", edge, found, err)
+		}
+		if _, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{}); err != nil || found {
+			t.Fatalf("published generation retained the expired reset source: found=%v err=%v", found, err)
 		}
 		var count int
 		for source, err := range rows.Sources(ctx, snap, gen, key) {
@@ -264,9 +266,8 @@ func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	edge, found, err := rows.GetEdge(old.Snapshot, old.Generation, key)
-	_, hasSource := edge.ResetSource()
-	if err != nil || !found || !hasSource {
-		t.Fatalf("pinned source lost its base: %+v %v %v", edge, found, err)
+	source, found, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{})
+	if err != nil || !found || source.Weight != 1 || !source.Expiration.Equal(deadline) || source.HLC != ts {
+		t.Fatalf("pinned generation reset source = %+v %v %v", source, found, err)
 	}
 }

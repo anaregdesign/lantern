@@ -54,6 +54,11 @@ func TestDBOwnershipAndManifest(t *testing.T) {
 	}{
 		{"missing head", func(db *tarp.DB) error { return db.Delete([]byte(manifestKey)) }},
 		{"bad manifest", func(db *tarp.DB) error { return db.Put([]byte(manifestKey), []byte("other")) }},
+		{"previous graph format", func(db *tarp.DB) error {
+			previous := (manifest{node: id, active: 1, allocated: 1}).encode()
+			copy(previous, "LGS2")
+			return db.Put([]byte(manifestKey), previous)
+		}},
 		{"missing generation", func(db *tarp.DB) error { return db.Delete(generationMarker(1)) }},
 	} {
 		t.Run(test.name, func(t *testing.T) {

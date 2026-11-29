@@ -57,10 +57,11 @@ in the root module instead of under `server/`.
 
 ## Graph publication
 
-Every Edge weight is a Source. Put replaces the per-Edge reset Source and
-advances the reset floor. Add sources keep their own identities. Graphstore
-enumerates both through the same Source API and encodes the reset Source
-inline in the current Tarp format.
+Every Edge weight is a Source in the same Tarp row family. Put replaces the
+reserved Source ID for that Edge and advances the reset floor in the metadata
+row. Adds keep their original identities. Each Source and its order locator
+are written together. Expiry uses the Source rows, and an empty Edge retires
+its metadata while retaining a causal floor where required.
 
 A staged Edge Add result carries request-aligned weights and the indexes of
 receiver-local accepted effects. The original request supplies the identities

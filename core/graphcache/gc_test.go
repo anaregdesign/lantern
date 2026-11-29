@@ -135,6 +135,30 @@ func TestGraphCache_GCDoesNotPromoteZeroHLCToCausalBarrier(t *testing.T) {
 	}
 }
 
+func TestGraphCache_GCRetainsTemporarilyCancelledLocalSources(t *testing.T) {
+	c := NewGraphCache[string, string](time.Hour)
+	now := time.Now()
+	deadline := now.Add(time.Hour)
+	for _, key := range []string{"a", "b"} {
+		if err := c.PutVertexWithExpiration(key, key, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.AddEdgeWithExpiration("a", "b", 1, time.Time{})
+	c.AddEdgeWithExpiration("a", "b", -1, deadline)
+	c.flushAt(now)
+	if snapshot := c.SnapshotReplication(); len(snapshot.Graph.Edges) != 1 || len(snapshot.Graph.Edges[0].Contributions) != 2 {
+		t.Fatal("GC or Snapshot lost a temporarily cancelled edge")
+	}
+	bucket := c.edges.bucket("a", "b")
+	if weight, _, found := bucket.snapshotAt(now); found || weight != 0 {
+		t.Fatalf("weight before expiry = %v, found=%t", weight, found)
+	}
+	if weight, _, found := bucket.snapshotAt(deadline); !found || weight != 1 {
+		t.Fatalf("weight after expiry = %v, found=%t", weight, found)
+	}
+}
+
 func TestGraphCache_GCSweepStatsDistinguishesLiveContributionCompaction(t *testing.T) {
 	for _, budget := range []int{0, 1} {
 		t.Run(fmt.Sprintf("budget_%d", budget), func(t *testing.T) {

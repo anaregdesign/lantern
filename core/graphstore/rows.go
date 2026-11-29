@@ -66,27 +66,10 @@ type Vertex[V any] struct {
 type EdgeKey[K comparable] struct{ Tail, Head K }
 
 // Edge holds the surviving LWW floor and the high-water mark for distinct
-// local Adds. The reset source is encoded alongside this header to keep a
-// single-row fast path for an Edge written by Put alone.
+// local Adds. All contribution payloads belong to the Source family.
 type Edge struct {
-	HLC          hlc.Timestamp
-	LastOrdinal  uint64
-	inlineSource *Source
-}
-
-// WithResetSource constructs a header with the supplied source at the reset
-// identity. Runtime writers staging multiple kinds use StageEdgeSource.
-func (e Edge) WithResetSource(source *Source) Edge {
-	e.inlineSource = source
-	return e
-}
-
-// ResetSource is a direct lookup of the source with the reset identity.
-func (e Edge) ResetSource() (Source, bool) {
-	if e.inlineSource == nil {
-		return Source{}, false
-	}
-	return *e.inlineSource, true
+	HLC         hlc.Timestamp
+	LastOrdinal uint64
 }
 
 type Source struct {
@@ -242,8 +225,7 @@ func (r *Rows[K, V]) UpdateEdge(b Writer, gen uint64, k EdgeKey[K], e Edge) erro
 }
 
 // DeleteEdge stages deletion of the header and its incoming key. Call
-// DeleteSources when removing the bucket's Adds; resets can independently
-// preserve newer contributions.
+// DeleteSources when removing the bucket's contributions.
 func (r *Rows[K, V]) DeleteEdge(b Writer, gen uint64, k EdgeKey[K]) error {
 	key, incoming, err := r.edgeKeys(gen, k)
 	if err != nil {
@@ -254,27 +236,21 @@ func (r *Rows[K, V]) DeleteEdge(b Writer, gen uint64, k EdgeKey[K]) error {
 	return nil
 }
 
-func decodeAdd(data []byte) (Source, error) {
-	s, err := decodeSource(data)
-	if err == nil && s.DerivedAggregate {
-		return Source{}, fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
-	}
-	return s, err
-}
-
 func (r *Rows[K, V]) GetSource(snap *tarp.Snapshot, gen uint64, k EdgeKey[K], id SourceID) (Source, bool, error) {
 	key, err := r.sourceKey(gen, sourceFamily, k, id)
 	if err != nil {
 		return Source{}, false, err
 	}
-	return readRow(snap, key, decodeAdd)
+	return readRow(snap, key, func(data []byte) (Source, error) {
+		return decodeStoredSource(id, data)
+	})
 }
 
-// PutSource writes the original canonical row format without a derived
+// PutSource writes a canonical row without a derived
 // ordering key. Use ReplaceSource for writes to certified generations.
 func (r *Rows[K, V]) PutSource(b Writer, gen uint64, k EdgeKey[K], id SourceID, s Source) error {
-	if s.DerivedAggregate {
-		return fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
+	if err := validateSource(id, s); err != nil {
+		return err
 	}
 	key, err := r.sourceKey(gen, sourceFamily, k, id)
 	if err != nil {

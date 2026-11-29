@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 )
@@ -109,4 +110,11 @@ func equalVertexTransactionAbortState(left, right vertexTransactionState) bool {
 	right.search.WriteLockAcquisitions = 0
 	right.search.Generation = 0
 	return reflect.DeepEqual(left, right)
+}
+
+func putStoredReset(rows *graphstore.Rows[string, string], w graphstore.Writer, generation uint64, key graphstore.EdgeKey[string], edge graphstore.Edge, source graphstore.Source) error {
+	if err := rows.PutEdge(w, generation, key, edge); err != nil {
+		return err
+	}
+	return rows.ReplaceSource(w, generation, key, graphstore.SourceID{}, nil, &source)
 }

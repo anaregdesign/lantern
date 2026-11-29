@@ -130,11 +130,11 @@ func (id SourceID) diskIdentity() (byte, [24]byte, error) {
 	if id.ContribID != local && id.Ordinal == 0 {
 		return explicitSource, id.ContribID, nil
 	}
-	if id.ContribID == local && id.Ordinal != 0 {
+	if id.ContribID == local {
 		binary.BigEndian.PutUint64(local[16:], id.Ordinal)
 		return localSource, local, nil
 	}
-	return 0, local, fmt.Errorf("%w: source requires exactly one explicit ID or positive ordinal", ErrInvalidRow)
+	return 0, local, fmt.Errorf("%w: source identity specifies both a ContribID and ordinal", ErrInvalidRow)
 }
 
 func (r *Rows[K, V]) sourceKey(generation uint64, family byte, key EdgeKey[K], id SourceID) ([]byte, error) {
@@ -158,7 +158,7 @@ func sourceIdentity(k sourceTuple) (SourceID, error) {
 		}
 	case localSource:
 		ordinal := binary.BigEndian.Uint64(k.Identity[16:])
-		if ([16]byte)(k.Identity[:16]) == ([16]byte{}) && ordinal != 0 {
+		if ([16]byte)(k.Identity[:16]) == ([16]byte{}) {
 			return SourceID{Ordinal: ordinal}, nil
 		}
 	}

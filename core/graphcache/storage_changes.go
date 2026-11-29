@@ -20,7 +20,7 @@ func (v weightValue) storedSource() graphstore.Source {
 }
 
 func (changes sourceChanges) note(v weightValue, deleted bool) {
-	if changes == nil || v.contribID.IsZero() && v.ordinal == 0 {
+	if changes == nil {
 		return
 	}
 	id := graphstore.SourceID{ContribID: v.contribID, Ordinal: v.ordinal}
@@ -29,14 +29,6 @@ func (changes sourceChanges) note(v weightValue, deleted bool) {
 
 func writeSourceChanges[S comparable, T any](w *weight, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64, key graphstore.EdgeKey[S]) error {
 	edge := graphstore.Edge{HLC: w.lastHLC, LastOrdinal: w.lastOrdinal}
-	for _, v := range w.values {
-		id := graphstore.SourceID{ContribID: v.contribID, Ordinal: v.ordinal}
-		if id.IsReset() {
-			source := v.storedSource()
-			edge = edge.WithResetSource(&source)
-			break
-		}
-	}
 	for id, change := range w.changes {
 		old, found, err := rows.GetSource(snap, gen, key, id)
 		if err != nil {

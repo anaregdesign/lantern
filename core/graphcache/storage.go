@@ -165,12 +165,7 @@ func storageEdge(bucket *weight) (graphstore.Edge, map[graphstore.SourceID]graph
 	sources := make(map[graphstore.SourceID]graphstore.Source, len(bucket.values))
 	for _, v := range bucket.values {
 		id := graphstore.SourceID{ContribID: v.contribID, Ordinal: v.ordinal}
-		source := v.storedSource()
-		if id.IsReset() {
-			edge = edge.WithResetSource(&source)
-			continue
-		}
-		sources[id] = source
+		sources[id] = v.storedSource()
 	}
 	return edge, sources
 }
