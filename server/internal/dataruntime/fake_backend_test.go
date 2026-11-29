@@ -450,7 +450,7 @@ func (f *fakeBackend) Watch(ctx context.Context, interval time.Duration) {
 // GraphCache via the bufconn harness; the fake just walks its in-memory
 // map in lexicographic order so unit tests can still hit the wrappers
 // without standing up the cache.
-func (f *fakeBackend) ScanByPrefixPage(_ context.Context, prefix, after string, limit int, desc bool, fn func(string, string, *pb.Vertex) bool) (bool, bool) {
+func (f *fakeBackend) ScanByPrefixPage(ctx context.Context, prefix, after string, limit int, desc bool, fn func(string, string, *pb.Vertex) bool) (graphcache.PrefixScanResult, error) {
 	keys := make([]string, 0, len(f.vertices))
 	for k := range f.vertices {
 		if prefix != "" && (len(k) < len(prefix) || k[:len(prefix)] != prefix) {
@@ -482,17 +482,17 @@ func (f *fakeBackend) ScanByPrefixPage(_ context.Context, prefix, after string, 
 			keys[j-1], keys[j] = keys[j], keys[j-1]
 		}
 	}
-	more := false
+	result := graphcache.PrefixScanComplete
 	if limit > 0 && len(keys) > limit {
-		more = true
+		result = graphcache.PrefixScanMore
 		keys = keys[:limit]
 	}
 	for _, k := range keys {
 		if !fn(k, k, f.vertices[k]) {
-			return more, false
+			return graphcache.PrefixScanStopped, nil
 		}
 	}
-	return more, true
+	return result, ctx.Err()
 }
 
 func (f *fakeBackend) CountByPrefix(prefix string) int {

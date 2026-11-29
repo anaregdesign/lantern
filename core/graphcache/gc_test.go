@@ -100,11 +100,11 @@ func TestGraphCache_GCFlushMaintainsIndexesWatermarksAndDanglingEdges(t *testing
 	if got := collectScan(c, "tail", "head"); len(got) != 0 {
 		t.Fatalf("ScanEdgesByPrefix after dangling sweep = %v, want empty", got)
 	}
-	if completed := c.ScanByPrefix(context.Background(), "expired:", func(_, _ string, _ string) bool {
+	if result, err := c.ScanByPrefix(context.Background(), "expired:", func(_, _ string, _ string) bool {
 		t.Fatal("ScanByPrefix yielded an expired vertex after flush")
 		return false
-	}); !completed {
-		t.Fatal("ScanByPrefix after flush returned completed=false")
+	}); result != PrefixScanComplete || err != nil {
+		t.Fatalf("ScanByPrefix after flush = %v, %v", result, err)
 	}
 }
 

@@ -213,9 +213,9 @@ func (b *prefixCancelBackend) DeleteEdgesByPrefixHLCCheckedKeysWithPreflight(ctx
 func (b *prefixScanReapBackend) ScanByPrefixPage(
 	ctx context.Context, prefix, after string, limit int, desc bool,
 	fn func(string, string, *pb.Vertex) bool,
-) (bool, bool) {
+) (graphcache.PrefixScanResult, error) {
 	var first string
-	more, ok := b.GraphCache.ScanByPrefixPage(ctx, prefix, after, limit, desc, func(projected, key string, value *pb.Vertex) bool {
+	result, err := b.GraphCache.ScanByPrefixPage(ctx, prefix, after, limit, desc, func(projected, key string, value *pb.Vertex) bool {
 		if first == "" {
 			first = key
 		}
@@ -225,7 +225,7 @@ func (b *prefixScanReapBackend) ScanByPrefixPage(
 	if first != "" {
 		b.DeleteVertex(first)
 	}
-	return more, ok
+	return result, err
 }
 
 func (b *prefixScanReapBackend) ScanEdgesByPrefixPage(
@@ -245,6 +245,22 @@ func (b *prefixScanReapBackend) ScanEdgesByPrefixPage(
 		b.DeleteEdge(first.Tail, first.Head)
 	}
 	return more, ok
+}
+
+func TestVertexScanRequiresPrefixIndex(t *testing.T) {
+	graph := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
+	if err := graph.PutVertex("users/1", &pb.Vertex{Key: "users/1"}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewExecutor(graph)
+	for _, order := range []pb.ScanOrder{pb.ScanOrder_SCAN_ORDER_ASC, pb.ScanOrder_SCAN_ORDER_DESC} {
+		if resp, err := svc.ScanVertices(t.Context(), &pb.ScanVerticesRequest{Prefix: "users/", Order: order}); resp != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("ScanVertices(%v) with disabled index = %v, %v", order, resp, err)
+		}
+		if resp, err := svc.ScanVertexKeys(t.Context(), &pb.ScanVertexKeysRequest{Prefix: "users/", Order: order}); resp != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("ScanVertexKeys(%v) with disabled index = %v, %v", order, resp, err)
+		}
+	}
 }
 
 func TestScanVertices_BasicAndCursor(t *testing.T) {

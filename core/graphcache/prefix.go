@@ -6,11 +6,26 @@ import (
 	"time"
 )
 
+// PrefixScanResult describes a successful prefix scan.
+type PrefixScanResult uint8
+
+const (
+	// PrefixScanComplete means every matching row was visited.
+	PrefixScanComplete PrefixScanResult = iota + 1
+	// PrefixScanMore means the page was visited and a further live row exists.
+	PrefixScanMore
+	// PrefixScanStopped means the visitor requested an early exit.
+	PrefixScanStopped
+)
+
+// ErrPrefixIndexDisabled means a prefix scan was requested without an index.
+var ErrPrefixIndexDisabled = errors.New("graphcache: prefix index disabled")
+
 // ScanByPrefix iterates every live vertex whose projected key starts with
 // prefix, in lexicographic order, invoking fn for each one. fn may return
 // false to stop the walk early; iteration also stops when ctx is
-// cancelled. The boolean return is fn's last verdict (true means the
-// caller exhausted the result set without asking to stop).
+// cancelled. A completed walk returns PrefixScanComplete. A deliberate
+// visitor stop returns PrefixScanStopped, and cancellation returns ctx.Err().
 //
 // Consistency: ScanByPrefix takes a point-in-time snapshot of the
 // matching (projected, key, value) triples under c.mu.RLock and then
@@ -29,9 +44,7 @@ import (
 // cache. See #202.
 //
 // If the prefix index has not been enabled (see EnablePrefixIndex),
-// ScanByPrefix returns false immediately and invokes fn zero times. The
-// boolean is true if the prefix index is enabled and the walk completed
-// without fn requesting a stop.
+// ScanByPrefix returns ErrPrefixIndexDisabled and invokes fn zero times.
 //
 // Vertices whose TTL has already expired but which have not yet been
 // flushed are skipped at snapshot time \u2014 ScanByPrefix returns the same
@@ -39,9 +52,8 @@ import (
 // snapshot lock would have returned.
 //
 // fn receives the string form of the key, the original typed key and its value.
-func (c *GraphCache[S, T]) ScanByPrefix(ctx context.Context, prefix string, fn func(projected string, key S, value T) bool) bool {
-	_, ok := c.ScanByPrefixPage(ctx, prefix, "", 0, false, fn)
-	return ok
+func (c *GraphCache[S, T]) ScanByPrefix(ctx context.Context, prefix string, fn func(projected string, key S, value T) bool) (PrefixScanResult, error) {
+	return c.ScanByPrefixPage(ctx, prefix, "", 0, false, fn)
 }
 
 // ScanByPrefixPage is the paged form of ScanByPrefix (#836): it visits only
@@ -59,25 +71,24 @@ func (c *GraphCache[S, T]) ScanByPrefix(ctx context.Context, prefix string, fn f
 // is the previous page's last (smallest) key and the walk resumes strictly
 // below it; an empty `after` starts from the high end of the prefix range.
 //
-// more reports whether at least one further matching key exists beyond the
-// returned page — the signal a paginating caller uses to mint a next cursor
-// without a second walk. ok mirrors ScanByPrefix's return: false when the
-// prefix index is disabled, ctx was cancelled, or fn stopped early. Locking
-// and consistency semantics are unchanged from ScanByPrefix: rows are
-// collected into a point-in-time snapshot under c.mu.RLock and fn runs
-// after the lock is released.
-func (c *GraphCache[S, T]) ScanByPrefixPage(ctx context.Context, prefix, after string, limit int, desc bool, fn func(projected string, key S, value T) bool) (more, ok bool) {
+// PrefixScanMore requires a matching row beyond the fully visited page.
+// PrefixScanStopped takes precedence over continuation when fn returns false.
+// Rows are collected under the read lock and fn runs after it is released.
+func (c *GraphCache[S, T]) ScanByPrefixPage(ctx context.Context, prefix, after string, limit int, desc bool, fn func(projected string, key S, value T) bool) (PrefixScanResult, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	type entry struct {
 		projected string
 		key       S
 		value     T
 	}
 	var snapshot []entry
-	enabled := func() bool {
+	err := func() error {
 		c.mu.RLock()
 		defer c.mu.RUnlock()
 		if c.prefixKeys == nil {
-			return false
+			return ErrPrefixIndexDisabled
 		}
 		// Collect (projected, key, value) under the read lock. We
 		// cannot mutate the cache here \u2014 the visitor runs AFTER the
@@ -102,29 +113,29 @@ func (c *GraphCache[S, T]) ScanByPrefixPage(ctx context.Context, prefix, after s
 			return limit <= 0 || len(snapshot) <= limit
 		}
 		c.walkVertexPrefix(ctx, prefix, after, false, desc, false, collect)
-		return true
+		return c.StorageError()
 	}()
-	if !enabled {
-		return false, false
+	if err != nil {
+		return 0, err
 	}
-	// If snapshot collection was interrupted by ctx cancellation, report
-	// the walk as incomplete even when the visitor never ran.
-	if err := ctx.Err(); err != nil {
-		return false, false
-	}
+	result := PrefixScanComplete
 	if limit > 0 && len(snapshot) > limit {
-		more = true
+		result = PrefixScanMore
 		snapshot = snapshot[:limit]
 	}
 	for _, e := range snapshot {
 		if err := ctx.Err(); err != nil {
-			return more, false
+			return 0, err
 		}
 		if !fn(e.projected, e.key, e.value) {
-			return more, false
+			result = PrefixScanStopped
+			break
 		}
 	}
-	return more, true
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return result, nil
 }
 
 // CountByPrefix returns the number of LIVE vertices whose projected key starts

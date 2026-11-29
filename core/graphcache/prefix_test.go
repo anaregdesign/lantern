@@ -15,17 +15,17 @@ import (
 func TestGraphCache_PrefixDisabledByDefault(t *testing.T) {
 	c := NewGraphCache[string, string](time.Minute)
 	c.PutVertex("foo", "v")
-	// Without EnablePrefixIndex, all prefix methods are inert.
+	// The count is empty and a scan reports why it cannot enumerate the graph.
 	if got := c.CountByPrefix("f"); got != 0 {
 		t.Fatalf("CountByPrefix without enable: got %d want 0", got)
 	}
 	called := false
-	ok := c.ScanByPrefix(context.Background(), "f", func(string, string, string) bool {
+	result, err := c.ScanByPrefix(context.Background(), "f", func(string, string, string) bool {
 		called = true
 		return true
 	})
-	if ok || called {
-		t.Fatalf("ScanByPrefix without enable: ok=%v called=%v (want false, false)", ok, called)
+	if !errors.Is(err, ErrPrefixIndexDisabled) || called {
+		t.Fatalf("ScanByPrefix without index: result=%v err=%v called=%v", result, err, called)
 	}
 	if got := c.DeleteByPrefix(context.Background(), "f", 0); got != 0 {
 		t.Fatalf("DeleteByPrefix without enable: got %d want 0", got)
@@ -56,7 +56,7 @@ func TestGraphCache_ScanByPrefix_Basic(t *testing.T) {
 		c.PutVertex(k, "v-"+k)
 	}
 	var got []string
-	completed := c.ScanByPrefix(context.Background(), "user:", func(projected, key, value string) bool {
+	result, err := c.ScanByPrefix(context.Background(), "user:", func(projected, key, value string) bool {
 		if projected != key {
 			t.Fatalf("projected (%q) != key (%q) for identity extractor", projected, key)
 		}
@@ -66,8 +66,8 @@ func TestGraphCache_ScanByPrefix_Basic(t *testing.T) {
 		got = append(got, key)
 		return true
 	})
-	if !completed {
-		t.Fatal("ScanByPrefix did not complete")
+	if result != PrefixScanComplete || err != nil {
+		t.Fatalf("ScanByPrefix = %v, %v", result, err)
 	}
 	want := []string{"user:1", "user:2", "user:3"}
 	sort.Strings(got)
@@ -84,12 +84,12 @@ func TestGraphCache_ScanByPrefix_EarlyExitAndCancel(t *testing.T) {
 	}
 	// Early exit via fn.
 	visits := 0
-	completed := c.ScanByPrefix(context.Background(), "k", func(string, string, string) bool {
+	result, err := c.ScanByPrefix(context.Background(), "k", func(string, string, string) bool {
 		visits++
 		return visits < 3
 	})
-	if completed {
-		t.Fatal("expected completed=false when fn requests early exit")
+	if result != PrefixScanStopped || err != nil {
+		t.Fatalf("visitor stop = %v, %v", result, err)
 	}
 	if visits != 3 {
 		t.Fatalf("visits: got %d want 3", visits)
@@ -98,12 +98,12 @@ func TestGraphCache_ScanByPrefix_EarlyExitAndCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	visits = 0
-	completed = c.ScanByPrefix(ctx, "k", func(string, string, string) bool {
+	result, err = c.ScanByPrefix(ctx, "k", func(string, string, string) bool {
 		visits++
 		return true
 	})
-	if completed {
-		t.Fatal("expected completed=false on cancelled context")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled scan = %v, %v", result, err)
 	}
 	if visits != 0 {
 		t.Fatalf("visits on cancelled ctx: got %d want 0", visits)
@@ -515,11 +515,11 @@ func TestScanByPrefixPage(t *testing.T) {
 
 	for _, prefix := range []string{"", "ns1:", "ns1:key02", "missing:"} {
 		var want []string
-		if !c.ScanByPrefix(context.Background(), prefix, func(_ string, key string, _ string) bool {
+		if result, err := c.ScanByPrefix(context.Background(), prefix, func(_ string, key string, _ string) bool {
 			want = append(want, key)
 			return true
-		}) {
-			t.Fatalf("unpaged scan reported early stop")
+		}); result != PrefixScanComplete || err != nil {
+			t.Fatalf("unpaged scan = %v, %v", result, err)
 		}
 
 		for _, limit := range []int{1, 3, 7, len(want) + 5} {
@@ -527,18 +527,18 @@ func TestScanByPrefixPage(t *testing.T) {
 			after := ""
 			for page := 0; ; page++ {
 				var pageKeys []string
-				more, ok := c.ScanByPrefixPage(context.Background(), prefix, after, limit, false, func(_ string, key string, _ string) bool {
+				result, err := c.ScanByPrefixPage(context.Background(), prefix, after, limit, false, func(_ string, key string, _ string) bool {
 					pageKeys = append(pageKeys, key)
 					return true
 				})
-				if !ok {
-					t.Fatalf("prefix=%q limit=%d page=%d not ok", prefix, limit, page)
+				if err != nil || result == PrefixScanStopped {
+					t.Fatalf("prefix=%q limit=%d page=%d: %v, %v", prefix, limit, page, result, err)
 				}
 				if len(pageKeys) > limit {
 					t.Fatalf("prefix=%q limit=%d page=%d overflowed: %d rows", prefix, limit, page, len(pageKeys))
 				}
 				got = append(got, pageKeys...)
-				if !more {
+				if result == PrefixScanComplete {
 					break
 				}
 				if len(pageKeys) == 0 {
@@ -576,11 +576,11 @@ func TestScanByPrefixPageDesc(t *testing.T) {
 	for _, prefix := range []string{"", "ns1:", "ns1:key02", "missing:"} {
 		// Ground truth: ascending set, then reversed.
 		var asc []string
-		if !c.ScanByPrefix(context.Background(), prefix, func(_ string, key string, _ string) bool {
+		if result, err := c.ScanByPrefix(context.Background(), prefix, func(_ string, key string, _ string) bool {
 			asc = append(asc, key)
 			return true
-		}) {
-			t.Fatalf("unpaged scan reported early stop")
+		}); result != PrefixScanComplete || err != nil {
+			t.Fatalf("unpaged scan = %v, %v", result, err)
 		}
 		want := make([]string, 0, len(asc))
 		for i := len(asc) - 1; i >= 0; i-- {
@@ -595,12 +595,12 @@ func TestScanByPrefixPageDesc(t *testing.T) {
 			after := ""
 			for page := 0; ; page++ {
 				var pageKeys []string
-				more, ok := c.ScanByPrefixPage(context.Background(), prefix, after, limit, true, func(_ string, key string, _ string) bool {
+				result, err := c.ScanByPrefixPage(context.Background(), prefix, after, limit, true, func(_ string, key string, _ string) bool {
 					pageKeys = append(pageKeys, key)
 					return true
 				})
-				if !ok {
-					t.Fatalf("prefix=%q limit=%d page=%d not ok", prefix, limit, page)
+				if err != nil || result == PrefixScanStopped {
+					t.Fatalf("prefix=%q limit=%d page=%d: %v, %v", prefix, limit, page, result, err)
 				}
 				if len(pageKeys) > limit {
 					t.Fatalf("prefix=%q limit=%d page=%d overflowed: %d rows", prefix, limit, page, len(pageKeys))
@@ -610,7 +610,7 @@ func TestScanByPrefixPageDesc(t *testing.T) {
 					t.Fatalf("prefix=%q limit=%d page=%d not descending: %v", prefix, limit, page, pageKeys)
 				}
 				got = append(got, pageKeys...)
-				if !more {
+				if result == PrefixScanComplete {
 					break
 				}
 				if len(pageKeys) == 0 {
@@ -624,6 +624,44 @@ func TestScanByPrefixPageDesc(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("prefix=%q limit=%d descending:\n got  %v\n want %v", prefix, limit, got, want)
 			}
+		}
+	}
+}
+
+func TestScanByPrefixPageOutcome(t *testing.T) {
+	c := NewGraphCache[string, string](time.Hour)
+	EnablePrefixIndex(c)
+	for _, key := range []string{"p:a", "p:b", "p:c"} {
+		if err := c.PutVertex(key, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, desc := range []bool{false, true} {
+		// A page with exactly limit live rows left must not advertise another page.
+		for _, tc := range []struct {
+			limit int
+			want  PrefixScanResult
+		}{{2, PrefixScanMore}, {3, PrefixScanComplete}} {
+			calls := 0
+			result, err := c.ScanByPrefixPage(t.Context(), "p:", "", tc.limit, desc, func(_, _, _ string) bool {
+				calls++
+				return true
+			})
+			if result != tc.want || err != nil || calls != tc.limit {
+				t.Fatalf("desc=%t limit=%d: result=%v err=%v calls=%d", desc, tc.limit, result, err, calls)
+			}
+		}
+		// A visitor can stop even when a further row was observed. Cancellation
+		// on the final callback must be reported without needing another row.
+		stop := func(_, _, _ string) bool { return false }
+		if result, err := c.ScanByPrefixPage(t.Context(), "p:", "", 1, desc, stop); result != PrefixScanStopped || err != nil {
+			t.Fatalf("desc=%t visitor stop = %v, %v", desc, result, err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		result, err := c.ScanByPrefixPage(ctx, "p:", "", 1, desc, func(_, _, _ string) bool { cancel(); return true })
+		cancel()
+		if result != 0 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("desc=%t last callback cancel = %v, %v", desc, result, err)
 		}
 	}
 }
@@ -643,7 +681,7 @@ func TestPrefixIndexPreservesOriginalKey(t *testing.T) {
 	var seen []key
 	after := ""
 	for {
-		more, ok := c.ScanByPrefixPage(t.Context(), "", after, 1, false, func(projected string, k key, value string) bool {
+		result, err := c.ScanByPrefixPage(t.Context(), "", after, 1, false, func(projected string, k key, value string) bool {
 			if projected != string(k) || value != projected || (after != "" && projected <= after) {
 				t.Fatalf("cursor %q yielded (%q, %q, %q)", after, projected, k, value)
 			}
@@ -651,10 +689,10 @@ func TestPrefixIndexPreservesOriginalKey(t *testing.T) {
 			seen = append(seen, k)
 			return true
 		})
-		if !ok {
-			t.Fatal("prefix page did not complete")
+		if err != nil || result == PrefixScanStopped {
+			t.Fatalf("prefix page = %v, %v", result, err)
 		}
-		if !more {
+		if result == PrefixScanComplete {
 			break
 		}
 	}

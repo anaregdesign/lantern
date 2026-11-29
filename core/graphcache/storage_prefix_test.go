@@ -61,11 +61,11 @@ func TestStoredPrefixesReplaceBothRadixIndexes(t *testing.T) {
 		t.Fatalf("scoped count = %d", got)
 	}
 	var keys []string
-	if more, ok := c.ScanByPrefixPage(ctx, "", "c", 3, true, func(_ string, k, _ string) bool {
+	if result, err := c.ScanByPrefixPage(ctx, "", "c", 3, true, func(_ string, k, _ string) bool {
 		keys = append(keys, k)
 		return true
-	}); more || !ok || !reflect.DeepEqual(keys, []string{"a\x00", "a"}) {
-		t.Fatalf("reverse cursor scan = %q, more=%v ok=%v", keys, more, ok)
+	}); result != PrefixScanComplete || err != nil || !reflect.DeepEqual(keys, []string{"a\x00", "a"}) {
+		t.Fatalf("reverse cursor scan = %q, result=%v err=%v", keys, result, err)
 	}
 	var heads []string
 	if more, ok := c.ScanEdgesByPrefixPage(ctx, "a", "", "a", "a", 4, func(_ string, _ string, _ string, head string, _ float32, _ time.Time) bool {
@@ -80,6 +80,16 @@ func TestStoredPrefixesReplaceBothRadixIndexes(t *testing.T) {
 	victims, err := c.DeleteByPrefixKeysWithPreflight(ctx, "a", 1, func([]string) error { return nil })
 	if err != nil || !reflect.DeepEqual(victims, []string{"a"}) {
 		t.Fatalf("prefix delete = %q, %v", victims, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := c.ScanByPrefixPage(ctx, "a", "", 1, false, func(_, _, _ string) bool {
+		t.Fatal("closed storage yielded a vertex")
+		return true
+	})
+	if result != 0 || !errors.Is(err, tarp.ErrClosed) {
+		t.Fatalf("closed prefix storage = %v, %v", result, err)
 	}
 }
 
