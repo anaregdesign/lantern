@@ -217,6 +217,17 @@ func (s *WholeStateInstall[S, T]) Commit() {
 	s.cache.mu.Unlock()
 }
 
+// CommitStorageGeneration finishes an install after its durable generation
+// has been selected. Bind all cold reads to the receiver's store while graph
+// and search readers are still excluded.
+func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
+	if s == nil || s.closed {
+		return
+	}
+	s.cache.storageGenerationPublishedLocked()
+	s.Commit()
+}
+
 // Abort restores the exact pre-install state and releases the visibility
 // locks. It is safe after Commit and may be deferred as a panic guard.
 func (s *WholeStateInstall[S, T]) Abort() {

@@ -29,6 +29,22 @@ type storedEdgeReader[S comparable, T any] struct {
 func (s *storageResidency[S, T]) bindWeight(key graphstore.EdgeKey[S], w *weight) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	s.releaseWeightLocked(key, w)
+}
+
+// A whole-state install can transfer a cold descriptor from a detached
+// projection. Its summary still describes the selected rows, but future
+// source reads and faults now belong to the serving store.
+func (s *storageResidency[S, T]) bindGenerationWeight(key graphstore.EdgeKey[S], w *weight) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if r, ok := w.reader.(*storedEdgeReader[S, T]); !ok || r.store != s || r.key != key {
+		w.reader = &storedEdgeReader[S, T]{store: s, key: key}
+	}
+	s.releaseWeightLocked(key, w)
+}
+
+func (s *storageResidency[S, T]) releaseWeightLocked(key graphstore.EdgeKey[S], w *weight) {
 	if w.cold {
 		return
 	}
