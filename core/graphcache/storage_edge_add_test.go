@@ -17,7 +17,11 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +48,11 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer view.Close()
+	t.Cleanup(func() {
+		if err := view.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
 	c.applicationClock = func() time.Time { return now }
 	if err := c.RestoreStorage(ctx, rows, view); err != nil {
