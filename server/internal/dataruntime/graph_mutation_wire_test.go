@@ -1,7 +1,10 @@
 package dataruntime
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -47,6 +50,27 @@ func TestGraphMutationWireRoundTrip(t *testing.T) {
 	body, err := encodeGraphMutationWAL(e)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var persisted pb.Mutation
+	if err := proto.Unmarshal(body, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	// Canonical mixed-item digests for Put a="first", Put b="second" and
+	// Add a→b with weight 2 and contribution ID {1}.
+	wantDigests := []string{
+		"0f0781220002fa6c2a418c74dbff0ba094fe5ffcdf88791a4e93f47c3e446bc4",
+		"1c61b3557ab2d041c040ce8e96c030f55bf6048bf52d7b2479b922b8776b3570",
+		"fdd49fe9650007e64b08bd14ea2a4f7fe687d82f8ab8e6959a24b309c316c781",
+	}
+	persistedItems := persisted.GetOp().GetGraphMutation().GetItems()
+	if len(persistedItems) != len(wantDigests) {
+		t.Fatalf("persisted %d items, want %d", len(persistedItems), len(wantDigests))
+	}
+	for i, want := range wantDigests {
+		got := persistedItems[i].GetReceipt().GetIntentSha256()
+		if hex.EncodeToString(got) != want {
+			t.Fatalf("persisted item %d digest = %x, want %s", i, got, want)
+		}
 	}
 	// A new arm disguised as the frozen legacy graph kind must also fail.
 	graphBody := make([]byte, receiptWALGraphHeaderSize+len(body))
@@ -103,5 +127,71 @@ func TestGraphMutationWireRejectsOriginProjectionDrift(t *testing.T) {
 				t.Fatal("drift accepted")
 			}
 		})
+	}
+}
+
+func TestGraphMutationWireRechecksOriginalsAndOrderOnReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func([]*pb.ReplicatedGraphMutationItem)
+	}{
+		{"changed original", func(items []*pb.ReplicatedGraphMutationItem) {
+			items[0].Original.GetPutVertex().Value = &pb.Vertex_String_{String_: "changed"}
+		}},
+		{"Vertex follows Edge", func(items []*pb.ReplicatedGraphMutationItem) {
+			items[1], items[2] = items[2], items[1]
+			items[1].Receipt.ItemIndex, items[2].Receipt.ItemIndex = 1, 2
+		}},
+		{"duplicate Vertex key", func(items []*pb.ReplicatedGraphMutationItem) {
+			items[1].Original = items[0].Original
+			items[1].Receipt.IntentSha256 = items[0].Receipt.IntentSha256
+		}},
+		{"duplicate contribution ID", func(items []*pb.ReplicatedGraphMutationItem) {
+			items[1].Original = items[2].Original
+			items[1].Receipt.IntentSha256 = items[2].Receipt.IntentSha256
+			items[1].Receipt.OriginalResult = items[2].Receipt.OriginalResult
+			items[1].EdgeAccepted = true
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := graphMutationEnvelopeFixture(t).GraphMutation()
+			call := m.GetOp().GetGraphMutation()
+			call.Projection = nil
+			if _, err := decodeGraphMutation(m); err != nil {
+				t.Fatal(err)
+			}
+			tc.edit(call.Items)
+			if _, err := decodeGraphMutation(m); !errors.Is(err, errGraphMutation) {
+				t.Fatalf("wire decode = %v", err)
+			}
+			raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeGraphMutationWAL(raw); !errors.Is(err, errGraphMutation) {
+				t.Fatalf("WAL decode = %v", err)
+			}
+		})
+	}
+}
+
+func BenchmarkDecodeGraphMutationLargeVertex(b *testing.B) {
+	m := graphMutationEnvelopeFixture(b).GraphMutation()
+	call := m.GetOp().GetGraphMutation()
+	item := call.Items[0]
+	const payloadSize = 256 << 10
+	item.Original.GetPutVertex().Value = &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0xa5}, payloadSize)}
+	call.Projection[0].GetPutVertex().GetLive().Value = item.Original.GetPutVertex().Value
+	digest, _, err := graphMutationDigest(item.Original, m.GetNamespaceFormat())
+	if err != nil {
+		b.Fatal(err)
+	}
+	item.Receipt.IntentSha256 = digest[:]
+	b.SetBytes(payloadSize)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := decodeGraphMutation(m); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

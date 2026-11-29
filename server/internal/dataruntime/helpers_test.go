@@ -382,7 +382,7 @@ func graphMutationCommittedFixture(t *testing.T) (*ServingRuntime, *Executor, *g
 // graphMutationEnvelopeFixture supplies accepted wire data, not proof that a
 // live mutation committed. Codec and identity tests must not require completing
 // production admission within its wall-clock budget merely to obtain input.
-func graphMutationEnvelopeFixture(t *testing.T) *graphMutationEnvelope {
+func graphMutationEnvelopeFixture(t testing.TB) *graphMutationEnvelope {
 	t.Helper()
 	issued := time.Unix(1700000000, 0).UTC()
 	epoch := mutationreceipt.Epoch{0x42}

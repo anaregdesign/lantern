@@ -103,7 +103,9 @@ func graphMutationDigest(item *pb.GraphMutationItem, namespace string) ([32]byte
 	return mutationreceipt.IntentDigest(append([]byte("lantern/mixed-graph-item/v1\x00"), digest[:]...)), kind, nil
 }
 
-func validateGraphMutationItems(items []*pb.GraphMutationItem, namespace string) (int, error) {
+// During wire decode, record each original intent in its receipt slot. Admission
+// uses the same shape checks and independently binds the prepared request.
+func validateGraphMutationItems(items []*pb.GraphMutationItem, namespace string, receipts []mutationreceipt.Receipt) (int, error) {
 	if len(items) < 2 || len(items) > graphcache.GraphMutationMaxItems {
 		return 0, errGraphMutation
 	}
@@ -111,9 +113,12 @@ func validateGraphMutationItems(items []*pb.GraphMutationItem, namespace string)
 	keys := make(map[string]bool, len(items))
 	ids := make(map[graphcache.ContribID]bool, len(items))
 	for i, item := range items {
-		_, kind, err := graphMutationDigest(item, namespace)
+		digest, kind, err := graphMutationDigest(item, namespace)
 		if err != nil {
 			return 0, err
+		}
+		if receipts != nil {
+			receipts[i].Digest, receipts[i].Kind = digest, kind
 		}
 		if kind == mutationreceipt.PutVertex {
 			key := item.GetPutVertex().GetKey()
@@ -173,7 +178,8 @@ func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 		}
 		original[i] = item.GetOriginal()
 	}
-	vertexCount, err := validateGraphMutationItems(original, m.GetNamespaceFormat())
+	receipts := make([]mutationreceipt.Receipt, len(original))
+	vertexCount, err := validateGraphMutationItems(original, m.GetNamespaceFormat(), receipts)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +190,7 @@ func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 		},
 		Original:           original,
 		OriginEdgeAccepted: make([]bool, len(original)),
-		Receipts:           make([]mutationreceipt.Receipt, len(original)),
+		Receipts:           receipts,
 	}
 
 	var group mutationreceipt.GroupID
@@ -198,13 +204,7 @@ func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 		r := &e.Receipts[i]
 		copy(r.ID[:], wire.GetOperationId())
 		copy(r.Group[:], wire.GetLogicalCallId())
-		copy(r.Digest[:], wire.GetIntentSha256())
 		r.Index, r.Count, r.DeadlineMillis = wire.GetItemIndex(), wire.GetItemCount(), int64(wire.GetDeadlineUnixMs())
-		digest, kind, err := graphMutationDigest(original[i], m.GetNamespaceFormat())
-		if err != nil {
-			return nil, err
-		}
-		r.Kind = kind
 		r.Resource, err = graphMutationResource(original[i], m.GetNamespaceFormat())
 		if err != nil {
 			return nil, err
@@ -219,7 +219,7 @@ func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 		}
 		seen[r.ID] = true
 		// The shared row validator handles ID/epoch/group/index/digest/deadline.
-		horizon, err := validateReceiptVertexRow(*r, kind, i, len(original), epoch, digest)
+		horizon, err := validateReceiptVertexRow(*r, r.Kind, i, len(original), epoch, [32]byte(wire.GetIntentSha256()))
 		if err != nil || (i > 0 && horizon != retention) {
 			return nil, errGraphMutation
 		}
