@@ -12,6 +12,20 @@ import (
 	"time"
 )
 
+func applyReviewedChangeFixture(t *testing.T, ctx context.Context, public *CurrentAuthority, review CurrentReview, producer CurrentCredentialProducer) CurrentChangeResult {
+	t.Helper()
+	result, err := public.Apply(ctx, review, producer, [32]byte{})
+	initialProgress, initialErr := result.Progress, err
+	result, err = operationalPolicyCompleteFixture(ctx, review, result, err, public.Lookup,
+		operationalPolicyRetainedFixture(public, review), func(ctx context.Context) bool {
+			return s3aPause(ctx, public.origin.network.limits.Backoff)
+		})
+	if err != nil {
+		t.Fatal("reviewed native commit failed", "initial", initialProgress, initialErr, "final", result.Progress, err)
+	}
+	return result
+}
+
 // Automatic workers are deliberately blocked in these fixtures. A range RPC
 // can compete with an in-flight CHOSEN for the same finite per-peer ingress
 // credit. Retry only needed authenticated ranges in a bounded window, then

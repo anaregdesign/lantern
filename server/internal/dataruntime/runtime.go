@@ -164,10 +164,11 @@ func newReceiptRuntimeGeneration() ([16]byte, error) {
 	return generation, nil
 }
 
-// GraphCache returns the exact cache installed into every runtime consumer.
 // NodeID is the origin used by both local mutation stamps and replication.
 func (r *ServingRuntime) NodeID() hlc.NodeID { return r.clock.NodeID() }
 
+// GraphCache exposes the shared graph for provider wiring and snapshot installation.
+// Serving mutations go through Executor so the graph, durable rows, and log advance together.
 func (r *ServingRuntime) GraphCache() *graphcache.GraphCache[string, *pb.Vertex] {
 	return r.graph
 }

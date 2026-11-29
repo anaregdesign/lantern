@@ -34,10 +34,7 @@ func TestLogPolicyNativeExplicitAdoptionAndVerifiedRestart(t *testing.T) {
 	if err := public.BindLogPolicyRuntime(logger); err != nil {
 		t.Fatal(err)
 	}
-	result, err := public.Apply(ctx, review, producer, [32]byte{})
-	if err != nil || result.Progress != CurrentApplied || result.Original.Disposition() != S1Applied {
-		t.Fatal("native adoption failed", result.Progress, err)
-	}
+	result := applyReviewedChangeFixture(t, ctx, public, review, producer)
 	k := n.nodes[1].kernel
 	if k.logPolicyFloor.Index == 0 || k.logPolicyFloor.Chain == [32]byte{} || k.replayState.projection.snapshot.LogPolicy().Generation != 1 {
 		t.Fatal("committed without durable supported policy")
@@ -67,10 +64,7 @@ func TestLogPolicyNativeExplicitAdoptionAndVerifiedRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := public.Apply(ctx, otherReview, producer, [32]byte{})
-	if err != nil || other.Progress != CurrentApplied {
-		t.Fatal("ordinary security edit after policy failed", err)
-	}
+	applyReviewedChangeFixture(t, ctx, public, otherReview, producer)
 	projection, err = public.CurrentLogPolicy(ctx)
 	if err != nil || projection.Policy.Generation != 1 {
 		t.Fatal("unrelated edit changed policy", err)

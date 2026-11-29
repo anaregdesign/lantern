@@ -1311,6 +1311,28 @@ func requireReceiptAcceptanceGraph(
 	}
 }
 
+// Seed both edges through the receiver's normal graph and relay publication.
+// Their Put must precede the scripted Deletes, including an old receipt about
+// to leave its retention window.
+func seedReceiptPumpEdges(t *testing.T, ctx context.Context, target *connectTestServer, firstDelete time.Time, tail string, heads ...string) string {
+	t.Helper()
+	origin := hlc.NodeID{0x73}
+	edges := make([]*pb.Edge, 0, len(heads))
+	expiration := timestamppb.New(time.Now().Add(time.Hour))
+	for _, head := range heads {
+		edges = append(edges, &pb.Edge{Tail: tail, Head: head, Weight: 1, Expiration: expiration})
+	}
+	err := target.svc.ApplyMutation(ctx, &pb.Mutation{
+		Origin: origin[:], Seq: 1,
+		Hlc: &pb.HLCTimestamp{WallNs: firstDelete.Add(-time.Second).UnixNano(), NodeId: origin[:]},
+		Op:  &pb.MutationOp{Op: &pb.MutationOp_PutEdges{PutEdges: &pb.PutEdgesRequest{Edges: edges}}},
+	})
+	if err != nil {
+		t.Fatalf("seed receipt Pump edges: %v", err)
+	}
+	return hex.EncodeToString(origin[:])
+}
+
 func TestDurableReceiptWALRuntime_RealConnectWireOutOfOrderDuplicatePump(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1325,10 +1347,8 @@ func TestDurableReceiptWALRuntime_RealConnectWireOutOfOrderDuplicatePump(t *test
 
 	origin := hlc.NodeID{0x74}
 	const tail = "receipt-order/tail"
-	for _, head := range []string{"first", "second"} {
-		runtime.GraphCache().AddEdgeWithExpiration(tail, head, 1, time.Now().Add(time.Hour))
-	}
 	acceptedAt := time.Now().Add(-time.Second)
+	seed := seedReceiptPumpEdges(t, ctx, target, acceptedAt, tail, "first", "second")
 	first, _ := durableFollowerReceiptMutationAt(
 		t, config.Receipt, origin, 1, tail, "first", acceptedAt,
 	)
@@ -1395,9 +1415,9 @@ func TestDurableReceiptWALRuntime_RealConnectWireOutOfOrderDuplicatePump(t *test
 	if err != nil {
 		t.Fatalf("out-of-order PeerStatus: %v", err)
 	}
-	requireExactReceiptCut(t, "out-of-order seq2", pendingStatus.Msg, map[string]uint64{})
-	if length, capacity, evicted := runtime.MutationLogStats(); length != 0 || capacity != 16 || evicted != 0 {
-		t.Fatalf("out-of-order seq2 relay log = %d/%d/%d, want 0/16/0", length, capacity, evicted)
+	requireExactReceiptCut(t, "out-of-order seq2", pendingStatus.Msg, map[string]uint64{seed: 1})
+	if length, capacity, evicted := runtime.MutationLogStats(); length != 1 || capacity != 16 || evicted != 0 {
+		t.Fatalf("out-of-order seq2 relay log = %d/%d/%d, want 1/16/0", length, capacity, evicted)
 	}
 	for _, head := range []string{"first", "second"} {
 		if _, _, live := runtime.GraphCache().GetEdgeDetail(tail, head); !live {
@@ -1408,10 +1428,10 @@ func TestDurableReceiptWALRuntime_RealConnectWireOutOfOrderDuplicatePump(t *test
 	close(releaseContiguous)
 	waitForReceiptPumpApplies(t, ctx, "contiguous receipts and duplicates", metrics.applied, 3, 2*time.Second)
 	originKey := hex.EncodeToString(origin[:])
-	status := waitForDurableReceiptCut(t, ctx, "out-of-order receipt drain", target, runtime, map[string]uint64{originKey: 2}, 2*time.Second)
-	requireExactReceiptCut(t, "out-of-order receipt drain", status, map[string]uint64{originKey: 2})
-	if length, capacity, evicted := runtime.MutationLogStats(); length != 2 || capacity != 16 || evicted != 0 {
-		t.Fatalf("contiguous receipt relay log = %d/%d/%d, want exactly 2/16/0", length, capacity, evicted)
+	status := waitForDurableReceiptCut(t, ctx, "out-of-order receipt drain", target, runtime, map[string]uint64{seed: 1, originKey: 2}, 2*time.Second)
+	requireExactReceiptCut(t, "out-of-order receipt drain", status, map[string]uint64{seed: 1, originKey: 2})
+	if length, capacity, evicted := runtime.MutationLogStats(); length != 3 || capacity != 16 || evicted != 0 {
+		t.Fatalf("contiguous receipt relay log = %d/%d/%d, want exactly 3/16/0", length, capacity, evicted)
 	}
 	for _, head := range []string{"first", "second"} {
 		if _, _, live := runtime.GraphCache().GetEdgeDetail(tail, head); live {
@@ -1438,10 +1458,8 @@ func TestDurableReceiptWALRuntime_RealConnectWireCapacityStallRecoveryPump(t *te
 
 	origin := hlc.NodeID{0x75}
 	const tail = "receipt-capacity/tail"
-	for _, head := range []string{"seed", "pending"} {
-		runtime.GraphCache().AddEdgeWithExpiration(tail, head, 1, time.Now().Add(time.Hour))
-	}
 	firstAcceptedAt := time.Now().Add(2 * time.Second).Add(-config.Receipt.Retention).Add(time.Second)
+	seed := seedReceiptPumpEdges(t, ctx, target, firstAcceptedAt, tail, "seed", "pending")
 	first, _ := durableFollowerReceiptMutationAt(
 		t, config.Receipt, origin, 1, tail, "seed", firstAcceptedAt,
 	)
@@ -1503,10 +1521,10 @@ func TestDurableReceiptWALRuntime_RealConnectWireCapacityStallRecoveryPump(t *te
 		t.Fatalf("capacity seed receipt was not sent: %v", ctx.Err())
 	}
 	originKey := hex.EncodeToString(origin[:])
-	status := waitForDurableReceiptCut(t, ctx, "capacity seed receipt", target, runtime, map[string]uint64{originKey: 1}, 2*time.Second)
-	requireExactReceiptCut(t, "capacity seed receipt", status, map[string]uint64{originKey: 1})
-	if length, capacity, evicted := runtime.MutationLogStats(); length != 1 || capacity != 16 || evicted != 0 {
-		t.Fatalf("capacity seed relay log = %d/%d/%d, want 1/16/0", length, capacity, evicted)
+	status := waitForDurableReceiptCut(t, ctx, "capacity seed receipt", target, runtime, map[string]uint64{seed: 1, originKey: 1}, 2*time.Second)
+	requireExactReceiptCut(t, "capacity seed receipt", status, map[string]uint64{seed: 1, originKey: 1})
+	if length, capacity, evicted := runtime.MutationLogStats(); length != 2 || capacity != 16 || evicted != 0 {
+		t.Fatalf("capacity seed relay log = %d/%d/%d, want 2/16/0", length, capacity, evicted)
 	}
 	if _, _, live := runtime.GraphCache().GetEdgeDetail(tail, "seed"); live {
 		t.Fatal("capacity seed receipt did not delete its edge")
@@ -1538,9 +1556,9 @@ func TestDurableReceiptWALRuntime_RealConnectWireCapacityStallRecoveryPump(t *te
 	if err != nil {
 		t.Fatalf("capacity-stalled PeerStatus: %v", err)
 	}
-	requireExactReceiptCut(t, "capacity-stalled receipt", stalledStatus.Msg, map[string]uint64{originKey: 1})
-	if length, capacity, evicted := runtime.MutationLogStats(); length != 1 || capacity != 16 || evicted != 0 {
-		t.Fatalf("capacity stall relay log = %d/%d/%d, want unchanged 1/16/0", length, capacity, evicted)
+	requireExactReceiptCut(t, "capacity-stalled receipt", stalledStatus.Msg, map[string]uint64{seed: 1, originKey: 1})
+	if length, capacity, evicted := runtime.MutationLogStats(); length != 2 || capacity != 16 || evicted != 0 {
+		t.Fatalf("capacity stall relay log = %d/%d/%d, want unchanged 2/16/0", length, capacity, evicted)
 	}
 	if _, _, live := runtime.GraphCache().GetEdgeDetail(tail, "pending"); !live {
 		t.Fatal("capacity stall published pending seq2 graph effect")
@@ -1548,7 +1566,7 @@ func TestDurableReceiptWALRuntime_RealConnectWireCapacityStallRecoveryPump(t *te
 
 	recoveryCtx, cancelRecovery := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelRecovery()
-	status = waitForDurableReceiptCut(t, recoveryCtx, "capacity recovery", target, runtime, map[string]uint64{originKey: 2}, 5*time.Second)
+	status = waitForDurableReceiptCut(t, recoveryCtx, "capacity recovery", target, runtime, map[string]uint64{seed: 1, originKey: 2}, 5*time.Second)
 	var recovered receiptMutationObservation
 	select {
 	case recovered = <-observer.applied:
@@ -1558,9 +1576,9 @@ func TestDurableReceiptWALRuntime_RealConnectWireCapacityStallRecoveryPump(t *te
 	if recovered.err != nil || recovered.incomingSeq != 2 || recovered.before != 1 || recovered.after != 2 || recovered.stats.HighWaterMillis < firstDeadlineMS || recovered.stats.Entries != 1 {
 		t.Fatalf("capacity recovery = %+v, want cut 1->2 with one recovered receipt at/after seed deadline %d", recovered, firstDeadlineMS)
 	}
-	requireExactReceiptCut(t, "capacity recovery", status, map[string]uint64{originKey: 2})
-	if length, capacity, evicted := runtime.MutationLogStats(); length != 2 || capacity != 16 || evicted != 0 {
-		t.Fatalf("capacity recovery relay log = %d/%d/%d, want exactly 2/16/0", length, capacity, evicted)
+	requireExactReceiptCut(t, "capacity recovery", status, map[string]uint64{seed: 1, originKey: 2})
+	if length, capacity, evicted := runtime.MutationLogStats(); length != 3 || capacity != 16 || evicted != 0 {
+		t.Fatalf("capacity recovery relay log = %d/%d/%d, want exactly 3/16/0", length, capacity, evicted)
 	}
 	if _, _, live := runtime.GraphCache().GetEdgeDetail(tail, "pending"); live {
 		t.Fatal("capacity recovery did not publish pending seq2 graph effect")
@@ -1570,7 +1588,7 @@ func TestDurableReceiptWALRuntime_RealConnectWireCapacityStallRecoveryPump(t *te
 	}
 	requireDurableReceiptSnapshot(
 		t, ctx, "capacity recovery", target,
-		map[string]uint64{originKey: 2}, secondOperationID,
+		map[string]uint64{seed: 1, originKey: 2}, secondOperationID,
 	)
 }
 
@@ -2191,6 +2209,33 @@ func TestReceiptMutationFrameLimitRejectsBeforePublication_RealConnectWire(t *te
 	}
 }
 
+// Seed one origin's durable and resident causal floors without creating a relay
+// entry. Followers receive the original receipt group with their own graph cut.
+func seedReceiptRelayEdgeBarriers(t *testing.T, wire receiptProtocolWireServer, origin hlc.NodeID, keys []graphcache.EdgeKey[string]) {
+	t.Helper()
+	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	barrier := hlc.Timestamp{WallNs: time.Now().Add(time.Minute).UnixNano(), NodeID: origin}
+	if err := wire.runtime.GraphStore().UpdateRows(t.Context(), func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		for _, key := range keys {
+			floor := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
+			if err := rows.PutFloor(writer, gen, floor, graphstore.Floor{HLC: barrier}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if !wire.runtime.GraphCache().ApplyEdgeCausalBarrierHLC(key.Tail, key.Head, barrier) {
+			t.Fatalf("cannot seed Edge causal barrier for %v", key)
+		}
+	}
+}
+
 func TestPublicReceiptEdgeDeleteRelayMaximalFrame_RealConnectWire(t *testing.T) {
 	const (
 		itemCount = 16
@@ -2212,18 +2257,17 @@ func TestPublicReceiptEdgeDeleteRelayMaximalFrame_RealConnectWire(t *testing.T) 
 		)
 		edges := make([]*pb.EdgeKey, itemCount)
 		var liveEdges []*pb.EdgeKey
+		var protected []graphcache.EdgeKey[string]
 		for i := range edges {
 			key := fmt.Sprintf("receipt-relay-%02d-%s", i, strings.Repeat("k", 48))
 			edges[i] = &pb.EdgeKey{Tail: key, Head: "head"}
 			if i%2 == 0 {
-				barrier := hlc.Timestamp{WallNs: time.Now().Add(time.Minute).UnixNano(), NodeID: origin}
-				if !wire.runtime.GraphCache().ApplyEdgeCausalBarrierHLC(key, "head", barrier) {
-					t.Fatal("cannot install edge causal barrier")
-				}
+				protected = append(protected, graphcache.EdgeKey[string]{Tail: key, Head: "head"})
 				continue
 			}
 			liveEdges = append(liveEdges, edges[i])
 		}
+		seedReceiptRelayEdgeBarriers(t, wire, origin, protected)
 		putReceiptProtocolEdges(t, wire.raw, liveEdges...)
 		result := call{
 			wire: wire,
@@ -3188,22 +3232,17 @@ func TestPublicReceiptEdgeAddRelayMaximalFrame_RealConnectWire(t *testing.T) {
 		capability := receiptProtocolCapability(t, wire)
 		edges := make([]*pb.Edge, itemCount)
 		contribIDs := make([][]byte, itemCount)
+		var protected []graphcache.EdgeKey[string]
 		for i := range edges {
 			tail := fmt.Sprintf("receipt-add-relay-%02d-%s", i, strings.Repeat("k", 48))
 			edges[i] = &pb.Edge{Tail: tail, Head: "head", Weight: 1}
 			id := graphcache.ContribID{seed, byte(i + 1), 0xa5}
 			contribIDs[i] = append([]byte(nil), id[:]...)
-			if i%2 == 0 && !wire.runtime.GraphCache().ApplyEdgeCausalBarrierHLC(
-				tail,
-				"head",
-				hlc.Timestamp{
-					WallNs: time.Now().Add(time.Minute).UnixNano(),
-					NodeID: origin,
-				},
-			) {
-				t.Fatal("cannot install Add causal barrier")
+			if i%2 == 0 {
+				protected = append(protected, graphcache.EdgeKey[string]{Tail: tail, Head: "head"})
 			}
 		}
+		seedReceiptRelayEdgeBarriers(t, wire, origin, protected)
 		result := call{
 			wire: wire,
 			request: &pb.AddEdgesRequest{
