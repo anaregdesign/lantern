@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -382,6 +383,36 @@ func TestConvergence_MixedEdgeResetAndAdd(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConvergence_DisorderedStoredAddUsesCanonicalWeight(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	source := newCertifiedPumpNode(t, hlc.NodeID{0x71}, 2<<20, 0)
+	receiver := newCertifiedPumpNode(t, hlc.NodeID{0x72}, 2<<20, 0)
+	const large = 1 << 50
+	if _, err := receiver.sdk.PutEdge(ctx, "a", "b", large, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.sdk.AddEdge(ctx, "a", "b", -large, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	last := client.ContribID{0x73}
+	if weight, err := receiver.sdk.AddEdgeWithID(ctx, "a", "b", 1, time.Minute, last); err != nil || weight != large {
+		t.Fatalf("receiver Add before replication = %v, %v", weight, err)
+	}
+	// The earlier negative Source cancels the large reset before the final 1.
+	// Applying it to the cached effective weight would instead produce zero.
+	receiver.startPump(ctx, t, []string{source.url})
+	if got, ok := waitForWireEdge(t, ctx, receiver.raw, "a", "b", 1, 5*time.Second); !ok || got != 1 {
+		t.Fatalf("receiver Edge after the delayed Add = %v", got)
+	}
+	if existed, err := receiver.sdk.DeleteEdgeContribution(ctx, "a", "b", last); err != nil || !existed {
+		t.Fatalf("Delete final Source = %t, %v", existed, err)
+	}
+	if _, err := receiver.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: "a", Head: "b"})); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("zero-sum Edge after Delete = %v", err)
 	}
 }
 

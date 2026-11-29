@@ -1,7 +1,9 @@
 package graphcache
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -76,7 +78,13 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	// negative weight. Adding its 1 to the cached zero would be incorrect.
 	earlier := item
 	earlier.ContribID = ContribID{42}
-	prepare(earlier, stamp(3), true, 0, false).Abort()
+	before := c.edges.bucket("a", "b")
+	reader := before.reader
+	before.reader = summaryOnlyReader{reader, t}
+	prepare(earlier, stamp(3), true, 0, true).Abort()
+	// A strictly earlier HLC also sorts before the large negative Source.
+	prepare(item, stamp(2), true, 0, true).Abort()
+	before.reader = reader
 	prepare(item, stamp(1), false, 0, false).Abort()
 	expired := item
 	expired.Expiration = now
@@ -125,4 +133,79 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	newItem := item
 	newItem.ContribID = ContribID{101}
 	prepare(newItem, stamp(5), true, 1<<50, false).Abort()
+}
+
+// BenchmarkStoredSingleAdd measures planning and staging against the same
+// committed bucket. Abort leaves that cut intact for the next iteration.
+func BenchmarkStoredSingleAdd(b *testing.B) {
+	for _, count := range []int{8, 1024} {
+		b.Run(fmt.Sprintf("existing=%d", count), func(b *testing.B) {
+			ctx := b.Context()
+			db, err := graphstore.Open(ctx, b.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() {
+				if err := db.Close(); err != nil {
+					b.Error(err)
+				}
+			})
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			key := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+			stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				if err := putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp(1)}, graphstore.Source{Weight: 3, HLC: stamp(1)}); err != nil {
+					return err
+				}
+				for i := range count {
+					var id graphstore.SourceID
+					binary.BigEndian.PutUint32(id.ContribID[20:], uint32(i+1))
+					if err := rows.ReplaceSource(w, gen, key, id, nil, &graphstore.Source{Weight: 1, HLC: stamp(int64(i + 3))}); err != nil {
+						return err
+					}
+				}
+				return errors.Join(rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{}),
+					rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}), rows.MarkSourceOrder(w, gen))
+			}); err != nil {
+				b.Fatal(err)
+			}
+			view, err := db.Read()
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() {
+				if err := view.Close(); err != nil {
+					b.Error(err)
+				}
+			})
+			c := NewGraphCacheWithStaging[string, string](time.Hour)
+			if err := c.RestoreStorage(ctx, rows, view); err != nil {
+				b.Fatal(err)
+			}
+			item := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 2, ContribID: ContribID{0x90}}}
+			keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](key)}}
+			for _, tc := range []struct {
+				name string
+				at   int64
+			}{{"append", int64(count + 3)}, {"middle", int64(count/2 + 3)}} {
+				b.Run(tc.name, func(b *testing.B) {
+					b.ReportAllocs()
+					for b.Loop() {
+						tx, err := c.BeginStoredEdgeAdd(ctx, item, stamp(tc.at), nil)
+						if err != nil {
+							b.Fatal(err)
+						}
+						var batch tarp.WriteBatch
+						if err := tx.StoreRows(ctx, rows, view.Snapshot, &batch, view.Generation, keys); err != nil {
+							b.Fatal(err)
+						}
+						tx.Abort()
+					}
+				})
+			}
+		})
+	}
 }

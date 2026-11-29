@@ -95,6 +95,10 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	if _, err := rows.SourceFollowsBucket(ctx, legacy, key, removed.ID, removed.Source.HLC); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("unverified append ordering: %v", err)
 	}
+	inserted := SourceEntry{ID: SourceID{ContribID: [24]byte{2, 1}}, Source: Source{Weight: 5, Expiration: later}}
+	if _, err := rows.SummarizeEdgeWithAdd(ctx, legacy, key, edge, inserted, now); !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("unverified Add ordering: %v", err)
+	}
 	if _, err := rows.SummarizeEdgeSources(ctx, legacy.Snapshot, legacy.Generation, key, edge, now, nil); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("unverified source order: %v", err)
 	}
@@ -107,6 +111,11 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	pinned := read()
+	withAdd, err := rows.SummarizeEdgeWithAdd(ctx, pinned, key, edge, inserted, now)
+	if err != nil || withAdd.Count != 5 || withAdd.Weight != 18 || !withAdd.Permanent ||
+		!withAdd.Explicit || !withAdd.Earliest.Equal(soon) || !withAdd.Latest.Equal(later) {
+		t.Fatalf("ordered Add summary: %+v, %v", withAdd, err)
+	}
 	excluding := func(ids ...SourceID) func(SourceID, Source) bool {
 		return func(id SourceID, _ Source) bool { return !slices.Contains(ids, id) }
 	}

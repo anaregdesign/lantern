@@ -29,7 +29,8 @@ type storedEdgeAppendBucket[S comparable] struct {
 
 // Clean cold buckets have certified retained sums. When their Sources are
 // all live, requests that append strictly in canonical order can update each
-// sum with one float32 addition per item. Other requests use the full planner.
+// sum with one float32 addition per item. A single disordered Add can stream
+// the canonical fold without owning all of the old Sources.
 func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, now time.Time) (err error) {
 	c := s.cache
 	if c.storage == nil {
@@ -98,10 +99,17 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			}
 			return nil
 		}
+		row := graphstore.SourceEntry{
+			ID: id, Source: graphstore.Source{HLC: ts, Weight: item.Weight, Expiration: item.Expiration},
+		}
+		last := true
 		if len(bucket.sources) == 0 {
-			last, err := rows.SourceFollowsBucket(ctx, view, physical, id, ts)
-			if err != nil || !last {
+			last, err = rows.SourceFollowsBucket(ctx, view, physical, id, ts)
+			if err != nil {
 				return err
+			}
+			if !last && len(items) != 1 {
+				return nil
 			}
 		} else {
 			previous := bucket.sources[len(bucket.sources)-1].ID.ContribID
@@ -109,10 +117,15 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				return nil
 			}
 		}
-		bucket.sources = append(bucket.sources, graphstore.SourceEntry{
-			ID: id, Source: graphstore.Source{HLC: ts, Weight: item.Weight, Expiration: item.Expiration},
-		})
-		bucket.summary.AddSource(item.Weight, item.Expiration, true)
+		if last {
+			bucket.summary.AddSource(item.Weight, item.Expiration, true)
+		} else {
+			bucket.summary, err = rows.SummarizeEdgeWithAdd(ctx, view, physical, bucket.header, row, now)
+			if err != nil {
+				return err
+			}
+		}
+		bucket.sources = append(bucket.sources, row)
 		results[index] = EdgeAddOutcome{Effective: bucket.summary.Weight, Accepted: true}
 	}
 	for _, bucket := range buckets {
@@ -203,9 +216,14 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend() error {
 			source := weightFromSource(row)
 			bucket.values = append(bucket.values, source)
 			bucket.changes.note(source, false)
-			bucket.noteExpirationLocked(source.expiration)
 		}
-		bucket.sum = retained.summary.Weight
+		// A single new Source can sort between old ones. An intervening edit
+		// must observe the canonical slice as well as its original effective sum.
+		bucket.needsSort = true
+		bucket.flushLockedAt(now)
+		if len(bucket.values) != retained.summary.Count || math.Float32bits(bucket.sum) != math.Float32bits(retained.summary.Weight) {
+			return stage.cache.storage.fence(fmt.Errorf("%w: Edge Add recovery postimage changed", graphstore.ErrInvalidRow))
+		}
 		stage.cache.edges.mu.Lock()
 		stage.cache.edges.tf[plan.tailID][plan.headID] = bucket
 		stage.cache.edges.mu.Unlock()
