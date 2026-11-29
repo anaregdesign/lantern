@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -334,12 +335,30 @@ func TestAntiEntropySnapshotTailClaimedInSameTick(t *testing.T) {
 				subscribeMutation:  &pb.Mutation{Origin: append([]byte(nil), origin[:]...), Seq: 8},
 			}
 			server, transport := startTailMetadataPeer(t, peer)
+			next := transport.client.Transport
+			var original atomic.Pointer[snapshotResponseAdmission]
+			var claimUsedOriginal atomic.Bool
+			transport.client.Transport = snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				owner, _ := req.Context().Value(snapshotAdmissionContextKey{}).(*snapshotResponseAdmission)
+				switch req.URL.Path {
+				case graphv1connect.LanternReplicationServiceSnapshotProcedure:
+					original.Store(owner)
+				case graphv1connect.LanternReplicationServiceSubscribeProcedure:
+					if req.Header.Get(snapshotTailHeader) == token {
+						claimUsedOriginal.Store(owner != nil && owner == original.Load() && CheckSnapshotAdmission(req.Context()) == nil)
+					}
+				}
+				return next.RoundTrip(req)
+			})
 			installer := &scriptedSnapshotInstaller{required: format}
 			state := &tailAppliedState{origin: origin}
 			driver := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, SubscribeTimeout: time.Second}, state, state, installer)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			driver.tickPeer(ctx, server.URL)
+			if !claimUsedOriginal.Load() {
+				t.Fatal("tail claim lost the Snapshot request's original admission")
+			}
 			peer.mu.Lock()
 			defer peer.mu.Unlock()
 			if len(peer.snapshotTailMetadata) != 1 || len(peer.snapshotTailMetadata[0]) != 1 || peer.snapshotTailMetadata[0][0] != "reserve" {

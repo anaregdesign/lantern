@@ -559,45 +559,21 @@ func (a *AntiEntropy) snapshotAfterGap(ctx context.Context, addr string, reason 
 // Triggered by FailedPrecondition on Subscribe. After this returns, the next
 // anti-entropy tick will re-probe PeerStatus and resume normal catch-up.
 func (a *AntiEntropy) snapshotFrom(ctx context.Context, addr string) error {
-	baseURL, err := peerURL(addr, a.cfg.PeerTransport)
-	if err != nil {
-		return err
-	}
-	ctx, client := snapshotRequestContext(ctx, a.cfg.HTTPClient, a.cfg.PeerTransport != nil && a.cfg.PeerTransport.approvedOrigin != nil)
-	cli, err := newSnapshotClient(client, baseURL, a.installer)
-	if err != nil {
-		return err
-	}
-	request := connect.NewRequest(&pb.SnapshotRequest{
-		RequiredFormat:  requiredSnapshotFormat(a.installer),
-		NamespaceFormat: a.cfg.NamespaceFormat,
-	})
-	reserveTail := a.cfg.PeerTransport != nil
-	if reserveTail {
-		request.Header().Set(snapshotTailHeader, "reserve")
-	}
-	stream, err := cli.Snapshot(ctx, request)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = stream.Close() }()
-	tail := &snapshotTailStream{stream: stream, require: reserveTail}
-	result, err := installSnapshot(ctx, a.installer, &namespaceSnapshotStream{stream: tail, format: a.cfg.NamespaceFormat})
-	if err != nil {
-		return err
-	}
-	if result.searchIndexErr != nil {
-		a.cfg.Logger.Warn("anti-entropy: snapshot rebuilt graph but search index remains incomplete",
-			slog.Any("err", result.searchIndexErr))
-	}
-	resume := resumeAfterSnapshot(result.Header)
-	a.resumeMu.Lock()
-	a.resumeLocal[addr] = resume.local
-	a.resumeMu.Unlock()
-	if tail.token != "" {
-		return a.catchUpSnapshotTail(ctx, addr, baseURL, resume, tail.token)
-	}
-	return nil
+	return receivePeerSnapshot(ctx, addr, a.cfg.HTTPClient, a.cfg.PeerTransport, a.cfg.NamespaceFormat, a.installer, a.cfg.PeerTransport != nil,
+		func(ctx context.Context, snapshot installedPeerSnapshot) error {
+			if snapshot.searchIndexErr != nil {
+				a.cfg.Logger.Warn("anti-entropy: snapshot rebuilt graph but search index remains incomplete",
+					slog.Any("err", snapshot.searchIndexErr))
+			}
+			resume := resumeAfterSnapshot(snapshot.Header)
+			a.resumeMu.Lock()
+			a.resumeLocal[addr] = resume.local
+			a.resumeMu.Unlock()
+			if snapshot.tail != "" {
+				return a.catchUpSnapshotTail(ctx, addr, snapshot.baseURL, resume, snapshot.tail)
+			}
+			return nil
+		})
 }
 
 func (a *AntiEntropy) snapshotResumeLocal(addr string) uint64 {

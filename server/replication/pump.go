@@ -1571,41 +1571,19 @@ func (p *Pump) snapshotWithTail(ctx context.Context, addr string) (*pb.SnapshotH
 }
 
 func (p *Pump) snapshotCapture(ctx context.Context, addr string, reserveTail bool) (*pb.SnapshotHeader, string, error) {
-	baseURL, err := peerURL(addr, p.cfg.PeerTransport)
-	if err != nil {
-		return nil, "", err
-	}
-	ctx, client := snapshotRequestContext(ctx, p.cfg.HTTPClient, p.cfg.PeerTransport != nil && p.cfg.PeerTransport.approvedOrigin != nil)
-	cli, err := newSnapshotClient(client, baseURL, p.installer)
-	if err != nil {
-		return nil, "", err
-	}
-	request := connect.NewRequest(&pb.SnapshotRequest{
-		RequiredFormat:  requiredSnapshotFormat(p.installer),
-		NamespaceFormat: p.cfg.NamespaceFormat,
-	})
-	if reserveTail {
-		request.Header().Set(snapshotTailHeader, "reserve")
-	}
-	stream, err := cli.Snapshot(ctx, request)
-	if err != nil {
-		return nil, "", err
-	}
-	defer func() { _ = stream.Close() }()
-	start := time.Now()
-	tail := &snapshotTailStream{stream: stream, require: reserveTail}
-	result, err := installSnapshot(ctx, p.installer, &namespaceSnapshotStream{stream: tail, format: p.cfg.NamespaceFormat})
-	if err != nil {
-		return nil, "", err
-	}
-	if result.searchIndexErr != nil {
-		p.cfg.Logger.Warn("replication pump: snapshot rebuilt graph but search index remains incomplete",
-			slog.String("peer", addr), slog.Any("err", result.searchIndexErr))
-	}
-	p.cfg.Metrics.OnPumpSnapshotReplayed(
-		addr, result.Graph.Vertices, result.Graph.Edges, time.Since(start),
-	)
-	return result.Header, tail.token, nil
+	var header *pb.SnapshotHeader
+	var token string
+	err := receivePeerSnapshot(ctx, addr, p.cfg.HTTPClient, p.cfg.PeerTransport, p.cfg.NamespaceFormat, p.installer, reserveTail,
+		func(_ context.Context, snapshot installedPeerSnapshot) error {
+			if snapshot.searchIndexErr != nil {
+				p.cfg.Logger.Warn("replication pump: snapshot rebuilt graph but search index remains incomplete",
+					slog.String("peer", addr), slog.Any("err", snapshot.searchIndexErr))
+			}
+			p.cfg.Metrics.OnPumpSnapshotReplayed(addr, snapshot.Graph.Vertices, snapshot.Graph.Edges, time.Since(snapshot.started))
+			header, token = snapshot.Header, snapshot.tail
+			return nil
+		})
+	return header, token, err
 }
 
 type snapshotResumeCursor struct {
