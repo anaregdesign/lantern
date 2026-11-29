@@ -33,7 +33,6 @@ const (
 // The log mutex serializes Write and publication. Keep no additional copy of
 // the graph, receipt outcomes, or relay payloads in this owner.
 type tarpRelay struct {
-	lastReference   relayOrigin // writer and ring publication share the Log mutex
 	replayReadFault atomic.Pointer[error]
 	graph           *graphcache.GraphCache[string, *pb.Vertex]
 	receiptPolicy   *mutationreceipt.Config
@@ -147,18 +146,28 @@ func tarpEntryDigest(previous [32]byte, seq uint64, raw []byte) [32]byte {
 	return result
 }
 
-func (r *tarpRelay) Write(entry mutationlog.Entry) error { return r.write(entry, nil) }
+func (r *tarpRelay) Write(entry mutationlog.Entry) error {
+	_, err := r.write(entry, nil)
+	return err
+}
 
-func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+func (r *tarpRelay) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+	if wal != r {
+		return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("relay reference requires its Tarp WAL owner")}
+	}
+	return r.write(entry, nil)
+}
+
+func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex]) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
 	localVertex, _ := staged.(*localVertexWALWriter)
 	if localVertex != nil {
 		if !localVertex.matches(entry.Op) {
-			return abort(errors.New("local Vertex WAL writer does not own the mutation effect"))
+			return nil, abort(errors.New("local Vertex WAL writer does not own the mutation effect"))
 		}
 		if localVertex.repairing {
 			if r.diskAdmission && localVertex.requiresSearchAdmission() && !localVertex.approval.diskApproved {
-				return abort(search.ErrIndexIncomplete)
+				return nil, abort(search.ErrIndexIncomplete)
 			}
 		} else {
 			localVertex.approval.diskRequired = r.diskAdmission && localVertex.requiresSearchAdmission()
@@ -166,25 +175,25 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		}
 	}
 	if fault := r.replayReadFault.Load(); fault != nil {
-		return *fault
+		return nil, *fault
 	}
 	record, err := encodeRelayRecord(entry.Op, sha256.Size)
 	if err != nil {
-		return abort(err)
+		return nil, abort(err)
 	}
 	raw := record[sha256.Size:]
 	m, ok := graphMutationFromLog(entry.Op)
 	if !ok || entry.Seq == 0 || m.GetSeq() == 0 || len(m.GetOrigin()) != len(hlc.NodeID{}) || !bytes.Equal(m.GetOrigin(), m.GetHlc().GetNodeId()) || m.GetNamespaceFormat() != r.namespace || !hlcFromProto(m.GetHlc()).Equal(entry.HLC) {
-		return abort(errors.New("invalid operation/relay identity for graph publication"))
+		return nil, abort(errors.New("invalid operation/relay identity for graph publication"))
 	}
 	if r.namespace != "" {
 		if err := validatePhysicalDataIdentities(m.ProtoReflect()); err != nil {
-			return abort(err)
+			return nil, abort(err)
 		}
 	}
 	keys, err := tarpMutationKeys(m)
 	if err != nil {
-		return abort(err)
+		return nil, abort(err)
 	}
 	id := hlc.NodeID(m.GetOrigin())
 	// Graph-only live relay applies the skew clamp. Receipt-certified
@@ -196,7 +205,7 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		localFloor = r.clock.Update(entry.HLC)
 	}
 
-	var committedDigest [32]byte
+	var reference relayOrigin
 	var admissionIndex *search.DiskIndex
 	var admissionView *search.DiskAdmission
 	defer func() {
@@ -293,7 +302,7 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		copy(record[:sha256.Size], cut.digest[:])
 		batch.Put(tarpEntryKey(gen, entry.Seq), record)
 		cut.digest = tarpEntryDigest(cut.digest, entry.Seq, raw)
-		committedDigest = cut.digest
+		reference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: cut.digest}
 		cut.last = entry.Seq
 		if cut.last-cut.first+1 > r.capacity {
 			// Normal writes drop one row. A lowered runtime limit was already
@@ -305,28 +314,27 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		return nil
 	})
 	if err == nil {
-		r.lastReference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: committedDigest}
 		r.graph.StoragePublished(keys)
-		return nil
+		return reference, nil
 	}
 	// An old graph-first caller cannot roll back its in-memory effects. Fence
 	// that path even though the Tarp batch itself definitely did not commit.
 	if errors.Is(err, errUnstagedDiskSearchWrite) {
-		return errUnstagedDiskSearchWrite
+		return nil, errUnstagedDiskSearchWrite
 	}
 	// A callback failure never published, but a storage read fault or an
 	// unhealthy/uncertain DB still requires recovery by the serving runtime.
 	var opErr *tarp.OpError
 	if errors.As(err, &opErr) {
 		if opErr.Outcome == tarp.NotApplied && !errors.Is(err, tarp.ErrUnhealthy) {
-			return abort(err)
+			return nil, abort(err)
 		}
-		return err
+		return nil, err
 	}
 	if errors.Is(err, tarp.ErrTooLarge) {
-		return abort(err)
+		return nil, abort(err)
 	}
-	return err
+	return nil, err
 }
 
 func encodeTarpOrigin(seq uint64, ts hlc.Timestamp) []byte {

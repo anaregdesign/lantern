@@ -2,10 +2,16 @@ package dataruntime
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/tarp"
@@ -91,5 +97,82 @@ func TestTarpRetainedRelayReadErrorFencesServing(t *testing.T) {
 	}
 	if _, err = s.GetVertex(t.Context(), &pb.GetVertexRequest{Key: "original"}); err == nil {
 		t.Fatal("corrupt history left public reads open")
+	}
+}
+
+func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
+	dir := t.TempDir()
+	runtime, executor := openTarpTestRuntime(t, dir, 3)
+	stream, err := runtime.log.SubscribeStream(1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	revision := func() uint64 {
+		t.Helper()
+		view, err := runtime.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = view.Close() }()
+		return view.Revision
+	}
+	base := revision()
+	if _, err := executor.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "local"}}); err != nil {
+		t.Fatal(err)
+	}
+	before := runtime.log.RetainedEntries()
+	if len(before) != 1 || revision() != base+1 {
+		t.Fatalf("prepared write retained %d entries at revision %d", len(before), revision())
+	}
+
+	peer := hlc.NodeID{7}
+	remote := &pb.Mutation{
+		Origin: peer[:], Seq: 1, Hlc: newHLC(time.Now().UnixNano(), peer),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "remote"}}}},
+	}
+	fault := errors.New("reject staged relay rows")
+	stage := runtime.tarp.stage
+	runtime.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: fault}
+	}
+	if err := executor.ApplyMutation(t.Context(), remote); !errors.Is(err, fault) {
+		t.Fatalf("failed append = %v", err)
+	}
+	if got := runtime.log.RetainedEntries(); !slices.Equal(before, got) || revision() != base+1 {
+		t.Fatalf("failed append changed ring or revision: %v, %d", got, revision())
+	}
+	runtime.tarp.stage = stage
+	if err := executor.ApplyMutation(t.Context(), remote); err != nil {
+		t.Fatal(err)
+	}
+	refs := runtime.log.RetainedEntries()
+	if len(refs) != 2 || refs[0] != before[0] || revision() != base+2 {
+		t.Fatalf("retry retained %v at revision %d", refs, revision())
+	}
+
+	var digest [32]byte
+	for i, origin := range []hlc.NodeID{runtime.clock.NodeID(), peer} {
+		select {
+		case entry := <-stream.Entries():
+			raw, err := encodeRelayRecord(entry.Op, 0)
+			if err != nil {
+				t.Fatalf("live dispatch did not carry the full operation: %v", err)
+			}
+			digest = tarpEntryDigest(digest, entry.Seq, raw)
+			want := relayOrigin{Origin: origin, Seq: 1, Digest: digest}
+			if refs[i].Op != want || entry.Seq != uint64(i+1) || refs[i].Seq != entry.Seq || !refs[i].HLC.Equal(entry.HLC) {
+				t.Fatalf("reference at position %d = %+v, want %+v", entry.Seq, refs[i], want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing live operation %d", i+1)
+		}
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, _ = openTarpTestRuntime(t, dir, 3)
+	if got := runtime.log.RetainedEntries(); !slices.Equal(refs, got) || revision() != base+2 {
+		t.Fatalf("restored references = %v, revision %d", got, revision())
 	}
 }

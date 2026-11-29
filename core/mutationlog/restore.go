@@ -31,7 +31,7 @@ func ResumeRetained(opts Options, tip uint64, entries []Entry) (*Log, error) {
 		log.firstSeq = first
 	}
 	for _, entry := range entries {
-		log.storeLocked(entry)
+		log.storeCommittedLocked(entry, entry.Op)
 	}
 	log.mu.Unlock()
 	return log, nil

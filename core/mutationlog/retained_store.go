@@ -1,12 +1,29 @@
 package mutationlog
 
-// RetainedStore backs new Logs whose replay payloads already reside in the
-// application's atomic commit. Reference returns a compact immutable identity
-// and must also accept its own references when resuming a verified Log.
-// Pin samples the active durable cut while the Log mutex excludes commits.
+// RetainedStore shares the application's WAL commit. WriteReference writes
+// through the supplied WAL and returns the immutable identity from that commit.
+// CheckReference checks the entry against this result before ring publication.
+// It panics if the committed identity differs. During recovery both arguments
+// contain the verified reference. Pin samples the durable cut under the Log mutex.
 type RetainedStore interface {
-	Reference(Entry) MutationOp
+	WriteReference(WAL, Entry) (MutationOp, error)
+	CheckReference(Entry, MutationOp)
 	Pin() (RetainedReader, error)
+}
+
+func (l *Log) writeForRing(wal WAL, entry Entry) (MutationOp, error) {
+	if l.retained != nil {
+		return l.retained.WriteReference(wal, entry)
+	}
+	return nil, wal.Write(entry)
+}
+
+func (l *Log) storeCommittedLocked(entry Entry, reference MutationOp) {
+	if l.retained != nil {
+		l.retained.CheckReference(entry, reference)
+		entry.Op = reference
+	}
+	l.storeLocked(entry)
 }
 
 // RetainedReader resolves immutable references from a single durable cut.
