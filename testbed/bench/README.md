@@ -709,8 +709,8 @@ Normal receipt reports use `natural_reference_v2`. They keep the natural PRE/POS
 memory snapshots and unforced steady samples on all three replicas every 5s.
 Complete finite integral samples
 remain mandatory (at least nine rounds over 45s, with no gap above 7.5s).
-Performance and +40 MiB natural steady growth remain blocking. The natural POST
-+32 MiB comparison is an observation, separate from the retained verdict.
+Performance and the family-specific natural steady heap budget are blocking.
+Natural POST heap is an observation. The retained run applies its own gate.
 The existing PRE, steady and POST scrapes also record cumulative heap allocation
 (`go_memstats_alloc_bytes_total`) and bytes marked live at the last GC
 (`go_gc_heap_live_bytes`). Compare allocation deltas within each replica and
@@ -789,7 +789,16 @@ steady load. Two cycles give unused `sync.Pool` primary/victim storage the same
 aging opportunity at each cut. Active pools, legitimate retained state and
 background workers remain; this is neither all-pools-empty nor leak-freedom
 proof. HeapAlloc after GC can include contemporaneous background allocation and
-is distinct from last-marked-live bytes. The retained delta limit stays +32 MiB.
+is distinct from last-marked-live bytes.
+
+Vertex Delete, Edge Delete and Edge Add limit natural steady growth to +40 MiB
+and retained growth to +32 MiB. Vertex Put admits a unique live Vertex on each
+write, growing the derived Search corpus throughout the test. With Tarp defaults,
+three replicas measured +74.0–90.8 MiB natural steady and +56.3–59.0 MiB retained.
+A separate derived-index replay with 5,400 documents and identical encoded rows
+measured +34.3 MiB extra retained growth from the default B+tree and value caches
+relative to the former overrides. The Vertex Put limits are +112 MiB natural
+steady and +72 MiB retained. Both apply per replica.
 
 The tagged process accepts only fixed private phase files under
 `/run/lantern-bench-heap`, with a nonce and exact process/source/image bindings;
@@ -955,8 +964,8 @@ evaluates against `heap_alloc`
 `/debug/pprof/heap?gc=1` before each snapshot so the reading reflects
 allocator memory after GC rather than span-level allocator headroom. Protected
 receipt scenarios use the paired normal-reference and symmetric completed-GC
-protocols described above. Natural POST observations and the +32 MiB retained
-decision remain distinct. The legacy field
+protocols described above. Natural POST observations and the retained decision
+remain distinct. The legacy field
 name `heap_inuse_max_delta_mb` is still accepted for backward
 compatibility but produced false-positive verdicts under sustained
 churn — see issue #248.
@@ -1137,6 +1146,21 @@ on one pinned read raised it to 13.95 RPS with 1.83 s p99. Its local bounds
 of 10 RPS and 2.5 s catch a return to the repeated-read behavior. The
 Community producer improved from 5.08 to 34.76 RPS and meets its original
 bounds. Other hosts use the default floors.
+
+The same four-CPU host produced these steady measurements with 64 public CDC
+consumers and with replicated TTL writes. The replication profile gates each
+producer because the read producer alone approaches the 1,500 aggregate RPS floor.
+
+| Workload and measure | `f8dbf83b` | `2438c435` | `17519cbe` | Local threshold |
+| --- | ---: | ---: | ---: | ---: |
+| Many subscribers, PutVertex RPS | 186.28 | 157.44 | 180.14 | ≥170 |
+| Replication, total RPS | 1,795.00 | 1,749.75 | 1,782.26 | ≥1,500 |
+| Replication, PutVertex RPS / p99 (ms) | 295.00 / 447.62 | 249.86 / 678.19 | 282.28 / 510.51 | ≥250 / ≤650 |
+| Replication, GetVertices RPS / p99 (ms) | 1,499.99 / 25.74 | 1,499.89 / 46.23 | 1,499.97 / 29.90 | ≥1,200 / ≤150 |
+
+Both workloads retained their 2% aggregate non-OK ceiling and recorded zero
+non-OK responses on `17519cbe`. The local gates reject both `2438c435` runs.
+The default profile requires 180 RPS with 64 subscribers and caps replication p99 at 500 ms.
 
 Sizing rules for the release scenarios:
 

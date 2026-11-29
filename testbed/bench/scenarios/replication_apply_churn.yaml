@@ -37,13 +37,15 @@ target:
     #     writes/s) keeps the apply path continuously setting + sweeping
     #     vertexHLC at a bounded live cardinality. Bounded value vocabulary
     #     (mod 100) keeps any incidental indexing bounded.
-    - call: graph.v1.LanternService/PutVertex
+    - name: put_vertex
+      call: graph.v1.LanternService/PutVertex
       data_template: |
         {"vertex":{"key":"hlc-churn-{{mod .RequestNumber 30000}}","string":"v{{mod .RequestNumber 100}}","expiration":"{{ now | dateModify `15s` | date `2006-01-02T15:04:05.999999999Z07:00` }}"}}
     # [1] Plural read over the same key space — returns OK + `missing` (never
     #     NotFound) so reads add load without inflating the non-OK count as
     #     keys age out between rewrites.
-    - call: graph.v1.LanternService/GetVertices
+    - name: get_vertices
+      call: graph.v1.LanternService/GetVertices
       data_template: |
         {"keys":["hlc-churn-{{mod .RequestNumber 30000}}"]}
 leak_gate:
@@ -56,3 +58,9 @@ perf_gate:
   min_steady_rps_total: 1500
   max_p99_ms: 500
   max_non_ok_ratio: 0.02
+perf_profiles:
+  apple_m3_max_docker_4cpu:
+    max_p99_ms: 650
+    producers:
+      put_vertex: { min_steady_rps: 250, max_p99_ms: 650 }
+      get_vertices: { min_steady_rps: 1200, max_p99_ms: 150 }

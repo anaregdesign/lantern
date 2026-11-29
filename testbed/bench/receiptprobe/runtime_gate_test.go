@@ -2025,3 +2025,17 @@ func TestPairedProtocolRejectsChangedThresholdsAndMissingGCInputs(t *testing.T) 
 		t.Fatalf("missing GC receipts returned%d", code)
 	}
 }
+
+func TestVertexPutNaturalMemoryBoundary(t *testing.T) {
+	pre, post, steady, samples := receiptLeakFixture(t)
+	retained, limit := receiptHeapBudget("receipt_vertex_put")
+	baseline := *testRuntimeSnapshots()[2].HeapAllocBytes
+	for extra := int64(0); extra <= 1; extra++ {
+		samples.Samples[4].Replicas[2].HeapAllocBytes = baseline + int64(limit)<<20 + extra
+		mustWriteReceiptArtifact(t, steady, samples)
+		got := evaluateReceiptLeakProtocol(pre, post, steady, 45*time.Second, 5*time.Second, 15, retained, limit, normalReceiptProtocol)
+		if (got.NaturalSteadyMemoryVerdict == "pass") != (extra == 0) {
+			t.Fatalf("bytes beyond Vertex Put budget = %d: %+v", extra, got)
+		}
+	}
+}

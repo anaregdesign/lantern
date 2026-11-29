@@ -647,6 +647,13 @@ func evaluateReceiptLeak(
 	return evaluateReceiptLeakProtocol(prePath, postPath, steadyPath, duration, interval, maxGoroutines, maxHeapMB, maxSteadyHeapMB, "natural_gc_single")
 }
 
+func receiptHeapBudget(family string) (retained, steady int) {
+	if family == "receipt_vertex_put" {
+		return 72, 112
+	}
+	return 32, 40
+}
+
 func evaluateReceiptLeakProtocol(
 	prePath, postPath, steadyPath string,
 	duration, interval time.Duration,
@@ -672,7 +679,11 @@ func evaluateReceiptLeakProtocol(
 	report.Thresholds.GoroutineMaxDelta = maxGoroutines
 	report.Thresholds.HeapAllocMaxDeltaMB = maxHeapMB
 	report.Thresholds.SteadyHeapAllocMaxDeltaMB = maxSteadyHeapMB
-	if (paired && (maxGoroutines != 15 || maxHeapMB != 32 || maxSteadyHeapMB != 40)) || maxGoroutines <= 0 || maxHeapMB <= 0 || maxSteadyHeapMB <= 0 ||
+	defaultRetained, defaultSteady := receiptHeapBudget("")
+	putRetained, putSteady := receiptHeapBudget("receipt_vertex_put")
+	matchedBudget := maxHeapMB == defaultRetained && maxSteadyHeapMB == defaultSteady ||
+		(protocol == normalReceiptProtocol || protocol == benchheap.Protocol) && maxHeapMB == putRetained && maxSteadyHeapMB == putSteady
+	if (paired && (maxGoroutines != 15 || !matchedBudget)) || maxGoroutines <= 0 || maxHeapMB <= 0 || maxSteadyHeapMB <= 0 ||
 		int64(maxHeapMB) >= math.MaxInt64/(1<<20) || int64(maxSteadyHeapMB) >= math.MaxInt64/(1<<20) {
 		report.Failures = append(report.Failures, "missing or invalid receipt leak thresholds")
 		return report
@@ -798,6 +809,11 @@ func composeNormalGoroutinePolicy(report *receiptLeakReport, prePath, postPath, 
 	if !goroutineCaseReference(root, input.BaselineProfile) || goroutineDecode(input.BaselineProfile, &profile) != nil || goroutineObserverMatches(profile) != nil {
 		component.Verdict = "incomplete"
 		component.MissingPremises = append(component.MissingPremises, "observer executable differs")
+	}
+	retained, steady := receiptHeapBudget(profile.Family)
+	if report.Thresholds.HeapAllocMaxDeltaMB != retained || report.Thresholds.SteadyHeapAllocMaxDeltaMB != steady {
+		fail("heap budgets differ from the receipt family")
+		return
 	}
 	report.GoroutineChecksVerdict = component.Verdict
 	report.GoroutineReplicas = component.Replicas
@@ -1099,10 +1115,6 @@ func evaluateRetainedHeap(report *receiptLeakReport, caseDirectory, prePath, pos
 		return
 	}
 	report.NaturalCheckFailures, report.Failures = report.Failures, nil
-	if maxHeapMB != 32 {
-		fail(errors.New("retained limit must remain32MiB"))
-		return
-	}
 	if prePath != filepath.Join(caseDirectory, "retained_heap_pre.json") || postPath != filepath.Join(caseDirectory, "retained_heap_post.json") {
 		fail(errors.New("retained inputs must be the fixed files of this case"))
 		return

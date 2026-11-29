@@ -655,11 +655,15 @@ func testReceiptScenarioContract(t *testing.T, name, driver, admissionMethod str
 	if doc.LeakGate.GoroutineMaxDelta != 15 {
 		t.Errorf("leak_gate.goroutine_max_delta = %d, want 15", doc.LeakGate.GoroutineMaxDelta)
 	}
-	if doc.LeakGate.HeapAllocMaxDeltaMB != 32 {
-		t.Errorf("leak_gate.heap_alloc_max_delta_mb = %d, want 32", doc.LeakGate.HeapAllocMaxDeltaMB)
+	retained, steadyHeap := 32, 40
+	if driver == "receipt_vertex_put" {
+		retained, steadyHeap = 72, 112
 	}
-	if doc.LeakGate.SteadyHeapAllocMaxDeltaMB != 40 {
-		t.Errorf("leak_gate.steady_heap_alloc_max_delta_mb = %d, want 40", doc.LeakGate.SteadyHeapAllocMaxDeltaMB)
+	if doc.LeakGate.HeapAllocMaxDeltaMB != retained {
+		t.Errorf("leak_gate.heap_alloc_max_delta_mb = %d, want %d", doc.LeakGate.HeapAllocMaxDeltaMB, retained)
+	}
+	if doc.LeakGate.SteadyHeapAllocMaxDeltaMB != steadyHeap {
+		t.Errorf("leak_gate.steady_heap_alloc_max_delta_mb = %d, want %d", doc.LeakGate.SteadyHeapAllocMaxDeltaMB, steadyHeap)
 	}
 	if doc.LeakGate.SteadySampleInterval != "5s" {
 		t.Errorf("leak_gate.steady_sample_interval = %q, want 5s", doc.LeakGate.SteadySampleInterval)

@@ -350,12 +350,13 @@ func validateGoroutineScenario(caseRoot string, p goroutineProfile) error {
 		return errors.New("resolved scenario/family differs")
 	}
 	action := map[string]string{"receipt_vertex_put": "PutVertex", "receipt_vertex_delete": "DeleteVertex", "receipt_edge_delete": "DeleteEdge", "receipt_edge_add": "AddEdge"}[p.Family]
+	retained, steady := receiptHeapBudget(p.Family)
 	expected := map[string]string{
 		"target":           fmt.Sprintf(`{"driver":%q,"endpoints":["localhost:6380","localhost:6381","localhost:6382"],"calls":[{"name":"receipt_admission","call":%q,"rps":100},{"name":"receipt_lookup","call":"graph.v1.LanternService/GetReceiptStatus","rps":100}]}`, p.Family, "graph.v1.LanternService/"+action),
 		"cluster":          `{"receipt_wal":{"enabled":true,"retention":"1h","max_entries":8000,"max_bytes":16777216}}`,
 		"phases":           `{"warmup":{"duration":"10s","rps":200,"concurrency":12},"steady":{"duration":"45s","rps":200,"concurrency":12},"cooldown":"10s"}`,
 		"perf_gate":        `{"min_steady_rps_total":150,"max_p99_ms":500,"max_non_ok_ratio":0,"producers":{"receipt_admission":{"min_steady_rps":75,"max_p99_ms":500,"max_non_ok_ratio":0},"receipt_lookup":{"min_steady_rps":75,"max_p99_ms":200,"max_non_ok_ratio":0}}}`,
-		"leak_gate":        `{"goroutine_max_delta":15,"heap_alloc_max_delta_mb":32,"steady_heap_alloc_max_delta_mb":40,"steady_sample_interval":"5s"}`,
+		"leak_gate":        fmt.Sprintf(`{"goroutine_max_delta":15,"heap_alloc_max_delta_mb":%d,"steady_heap_alloc_max_delta_mb":%d,"steady_sample_interval":"5s"}`, retained, steady),
 		"goroutine_policy": `{"protocol":"receipt_goroutine_operational_v1","sampled_absolute_max":128,"post_max_delta":15,"post_offsets_seconds":[5,10],"capture_window_seconds":3}`,
 	}
 	for key, want := range expected {

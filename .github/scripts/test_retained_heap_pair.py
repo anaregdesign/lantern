@@ -109,10 +109,14 @@ def policy_scenario(name="receipt_admission_lookup"):
             "perf_gate": {"min_steady_rps_total": 150, "max_p99_ms": 500, "max_non_ok_ratio": 0,
                           "producers": {"receipt_admission": {"min_steady_rps": 75, "max_p99_ms": 500, "max_non_ok_ratio": 0},
                                         "receipt_lookup": {"min_steady_rps": 75, "max_p99_ms": 200, "max_non_ok_ratio": 0}}},
-            "leak_gate": {"goroutine_max_delta": 15, "heap_alloc_max_delta_mb": 32,
-                          "steady_heap_alloc_max_delta_mb": 40, "steady_sample_interval": "5s"},
+            "leak_gate": {"goroutine_max_delta": 15, "heap_alloc_max_delta_mb": 72 if method == "PutVertex" else 32,
+                          "steady_heap_alloc_max_delta_mb": 112 if method == "PutVertex" else 40, "steady_sample_interval": "5s"},
             "goroutine_policy": {"protocol": "receipt_goroutine_operational_v1", "sampled_absolute_max": 128,
                                  "post_max_delta": 15, "post_offsets_seconds": [5, 10], "capture_window_seconds": 3}}
+
+
+def reported_thresholds(scenario):
+    return {k: v for k, v in scenario["leak_gate"].items() if k != "steady_sample_interval"}
 
 
 def file_ref(path):
@@ -257,6 +261,9 @@ def policy_fixture(root, expected, scenario):
         "before_post_profile": before, "barrier": barrier, "posts": posts, "workload_report": workload, "owner_evidence": source_refs})
     report = json.loads((root / "leak_gate.json").read_bytes())
     report.pop("natural_checks_verdict", None)
+    # The synthetic normal POST grows by 33 MiB on one replica.
+    report.update(thresholds=reported_thresholds(scenario),
+                  natural_post_heap_observation_verdict="fail" if scenario["leak_gate"]["heap_alloc_max_delta_mb"] < 33 else "pass")
     report.update(snapshot_protocol=pair.OPERATIVE_NORMAL_PROTOCOL, natural_steady_memory_verdict="pass",
                   goroutine_checks_verdict="pass", goroutine_sampled_peak_limit=128, goroutine_post_residual_limit=15,
                   goroutine_policy_input=input_ref)
@@ -266,6 +273,9 @@ def policy_fixture(root, expected, scenario):
 
 class PairTest(unittest.TestCase):
     def setUp(self):
+        self.prepare_pair("receipt_admission_lookup")
+
+    def prepare_pair(self, scenario_name):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.normal = Path(self.temp.name).resolve() / "normal"
@@ -274,7 +284,7 @@ class PairTest(unittest.TestCase):
                          "normal_image_id": "sha256:" + "c" * 64,
                          "retained_image_id": "sha256:" + "d" * 64,
                          "runtime_user": "501:20", "cpuset": "0-3"}
-        self.scenario = policy_scenario()
+        self.scenario = policy_scenario(scenario_name)
         for root, image in ((self.normal, self.expected["normal_image_id"]),
                             (self.tagged, self.expected["retained_image_id"])):
             write(root / "scenario.resolved.json", self.scenario)
@@ -329,7 +339,7 @@ class PairTest(unittest.TestCase):
                            "phase": phase, "ordinal": 1 if phase == "baseline" else 2,
                            "expected_receipts": count,
                            "cut_nonce": f"{index + (1 if phase == 'baseline' else 4):064x}"}
-                heap = 1000 + (32 * pair.MIB if phase == "post" else 0)
+                heap = 1000 + (self.scenario["leak_gate"]["heap_alloc_max_delta_mb"] * pair.MIB if phase == "post" else 0)
                 collections = [{"started_ns": 250_000_000 + i * 2_000_000,
                     "returned_ns": 251_000_000 + i * 2_000_000,
                     "before": memory(cycle + i, forced + i, heap),
@@ -359,6 +369,7 @@ class PairTest(unittest.TestCase):
                 row["completion_file"] = write(directory / f"{phase}.complete.json", completion)
             refs[suffix] = write(self.tagged / f"retained_heap_{suffix}.json", cut)
         write(self.tagged / "leak_gate.json", {"snapshot_protocol": pair.PROTOCOL, "verdict": "pass",
+              "thresholds": reported_thresholds(self.scenario),
               "retained_verdict": "pass", "pair_required": True,
               "overall_memory_verdict": "requires_pair", "retained_inputs": refs})
 
@@ -377,6 +388,31 @@ class PairTest(unittest.TestCase):
         self.save()
         with self.assertRaisesRegex(pair.Incomplete, "32 MiB"):
             self.validate()
+
+    def test_vertex_put_binds_both_heap_limits_to_measured_samples_and_reports(self):
+        self.prepare_pair("receipt_vertex_put_admission_lookup")
+        def steady_peak(delta):
+            self.change_policy_file("runtime_steady.json", lambda value: value["samples"][2]["replicas"][0].update(
+                heap_alloc_bytes=1000 + delta))
+
+        steady_peak(112 * pair.MIB)
+        self.assertEqual([r["heap_alloc_delta_bytes"] for r in self.validate()["replicas"]], [72 * pair.MIB] * 3)
+        steady_peak(112 * pair.MIB + 1)
+        with self.assertRaisesRegex(pair.Incomplete, "112 MiB"):
+            self.validate()
+        steady_peak(112 * pair.MIB)
+        self.cuts["post"]["replicas"][0]["completion"]["memory"]["heap_alloc"] += 1
+        self.save()
+        with self.assertRaisesRegex(pair.Incomplete, "72 MiB"):
+            self.validate()
+
+        for root in (self.tagged, self.normal):
+            path = root / "leak_gate.json"
+            report = json.loads(path.read_bytes())
+            report["thresholds"] = reported_thresholds(policy_scenario())
+            write(path, report)
+            with self.assertRaisesRegex(pair.Incomplete, "report thresholds differ"):
+                self.validate()
 
     def test_incomplete_asymmetric_active_and_cycle_drift_refuse(self):
         cases = (
@@ -744,6 +780,7 @@ class PairTest(unittest.TestCase):
                 self.assertEqual(self.validate_policy()["verdict"], "pass")
                 old = self.policy_report()
                 old["snapshot_protocol"] = pair.NORMAL_PROTOCOL
+                old["thresholds"] = reported_thresholds(policy_scenario())
                 with self.assertRaisesRegex(pair.Incomplete, "goroutine growth exceeds 15"):
                     pair.normal_observations(self.normal, old)
 

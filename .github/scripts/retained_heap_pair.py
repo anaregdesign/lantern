@@ -571,10 +571,18 @@ def cut(root, filename, phase, expected, scenario):
     return value, digest
 
 
-def normal_observations(root, report, operative=False):
+def _heap_thresholds(family=None):
+    retained, steady = (72, 112) if family == "receipt_vertex_put" else (32, 40)
+    return {"goroutine_max_delta": 15, "heap_alloc_max_delta_mb": retained,
+            "steady_heap_alloc_max_delta_mb": steady}
+
+
+def normal_observations(root, report, family=None):
     """Recompute the normal lane's mandatory natural checks from raw samples."""
-    need(report.get("thresholds") == {"goroutine_max_delta": 15, "heap_alloc_max_delta_mb": 32,
-         "steady_heap_alloc_max_delta_mb": 40}, "paired thresholds changed")
+    thresholds = _heap_thresholds(family)
+    need(_policy_equal(report.get("thresholds"), thresholds), "normal report thresholds differ")
+    steady_limit = thresholds["steady_heap_alloc_max_delta_mb"]
+    retained_limit = thresholds["heap_alloc_max_delta_mb"]
     before, after = [read(root, f"runtime_{phase}.json")[0] for phase in ("pre", "post")]
     steady = read(root, "runtime_steady.json")[0]
     for rows in (before, after):
@@ -603,12 +611,12 @@ def normal_observations(root, report, operative=False):
     need(steady["duration_ms"] - previous <= 7500, "natural steady tail missing")
     observed_post_failure = False
     for slot, (pre, post) in enumerate(zip(before, after)):
-        if not operative:
+        if family is None:
             need(max(peaks_goroutines[slot], post["goroutines"]) - pre["goroutines"] <= 15,
                  "normal goroutine growth exceeds 15")
-        need(peaks_heap[slot] - pre["heap_alloc_bytes"] <= 40 * MIB,
-             "normal natural steady growth exceeds 40 MiB")
-        observed_post_failure |= post["heap_alloc_bytes"] - pre["heap_alloc_bytes"] > 32 * MIB
+        need(peaks_heap[slot] - pre["heap_alloc_bytes"] <= steady_limit * MIB,
+             f"normal natural steady growth exceeds {steady_limit} MiB")
+        observed_post_failure |= post["heap_alloc_bytes"] - pre["heap_alloc_bytes"] > retained_limit * MIB
     need(report.get("natural_post_heap_observation_verdict") == ("fail" if observed_post_failure else "pass"),
          "normal post observation was reclassified")
 
@@ -672,8 +680,7 @@ def _policy_scenario(scenario):
         "perf_gate": {"min_steady_rps_total": 150, "max_p99_ms": 500, "max_non_ok_ratio": 0,
                       "producers": {"receipt_admission": {"min_steady_rps": 75, "max_p99_ms": 500, "max_non_ok_ratio": 0},
                                     "receipt_lookup": {"min_steady_rps": 75, "max_p99_ms": 200, "max_non_ok_ratio": 0}}},
-        "leak_gate": {"goroutine_max_delta": 15, "heap_alloc_max_delta_mb": 32,
-                      "steady_heap_alloc_max_delta_mb": 40, "steady_sample_interval": "5s"},
+        "leak_gate": {**_heap_thresholds(family), "steady_sample_interval": "5s"},
         "goroutine_policy": {"protocol": GOROUTINE_PROTOCOL, "sampled_absolute_max": 128, "post_max_delta": 15,
                              "post_offsets_seconds": [5, 10], "capture_window_seconds": 3},
     }
@@ -844,9 +851,7 @@ def _validate_normal_policy(root, scenario, expected, report):
          and type(report.get("goroutine_sampled_peak_limit")) is int and report["goroutine_sampled_peak_limit"] == 128
          and type(report.get("goroutine_post_residual_limit")) is int and report["goroutine_post_residual_limit"] == 15,
          "normal operative component verdict incomplete")
-    need(_policy_equal(report.get("thresholds"), {"goroutine_max_delta": 15, "heap_alloc_max_delta_mb": 32,
-                         "steady_heap_alloc_max_delta_mb": 40}), "normal report thresholds differ")
-    normal_observations(root, report, operative=True)
+    normal_observations(root, report, family)
     resolved, scenario_sha = _policy_file(root, "scenario.resolved.json", private=False)
     need(_policy_equal(resolved, scenario), "resolved goroutine scenario differs")
     input_ref = report.get("goroutine_policy_input")
@@ -1048,6 +1053,8 @@ def _validate_pair(normal_root, retained_root, scenario, expected):
          and normal.get("pair_required") is True and normal.get("overall_memory_verdict") == "requires_pair",
          "normal lane cannot independently qualify retained memory")
     normal_policy = validate_normal_policy(normal_root, scenario, expected, normal)
+    need(_policy_equal(retained.get("thresholds"), normal["thresholds"]), "retained report thresholds differ")
+    retained_limit = scenario["leak_gate"]["heap_alloc_max_delta_mb"]
     need(retained.get("snapshot_protocol") == PROTOCOL and retained.get("verdict") == "pass"
          and retained.get("retained_verdict") == "pass" and retained.get("pair_required") is True
          and retained.get("overall_memory_verdict") == "requires_pair", "retained lane did not pass")
@@ -1108,7 +1115,7 @@ def _validate_pair(normal_root, retained_root, scenario, expected):
         need(b["collections"][0]["before"]["num_gc"] >= a["memory"]["num_gc"],
              "GC counters rolled back between cuts")
         delta = b["memory"]["heap_alloc"] - a["memory"]["heap_alloc"]
-        need(delta <= 32 * MIB, "retained HeapAlloc exceeds 32 MiB")
+        need(delta <= retained_limit * MIB, f"retained HeapAlloc exceeds {retained_limit} MiB")
         deltas.append({"endpoint": pre["endpoint"], "heap_alloc_delta_bytes": delta})
     result = {"schema": 1, "protocol": "source_paired_retained_v3" if time_profiles else "source_paired_retained_v2", "verdict": "pass",
             "scope": "normal-image checks plus same-source tagged retained measurement; no binary equivalence",
