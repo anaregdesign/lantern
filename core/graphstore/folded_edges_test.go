@@ -51,8 +51,9 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer snap.Close()
+	view := GenerationRows{&generationCut{snapshot: snap, generation: 1}}
 	var found []FoldedEdge[string]
-	for row, err := range rows.FoldedEdges(t.Context(), snap, 1, "a\x00", now) {
+	for row, err := range rows.FoldedEdges(t.Context(), view, "a\x00", now) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -63,7 +64,7 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 		found[2].Key != missing || found[2].Detail.Weight != 5 {
 		t.Fatalf("folded rows: %+v", found)
 	}
-	point, err := rows.EdgeAt(t.Context(), snap, 1, k, now)
+	point, err := rows.EdgeAt(t.Context(), view, k, now)
 	if err != nil || point != found[0].Detail {
 		t.Fatalf("point/scan mismatch: %+v, %v", point, err)
 	}
@@ -79,8 +80,9 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer latest.Close()
+	latestRows := GenerationRows{&generationCut{snapshot: latest, generation: 1}}
 	var scanErr error
-	for _, err := range rows.FoldedEdges(t.Context(), latest, 1, "", now) {
+	for _, err := range rows.FoldedEdges(t.Context(), latestRows, "", now) {
 		if err != nil {
 			scanErr = err
 		}

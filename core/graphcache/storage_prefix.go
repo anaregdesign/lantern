@@ -155,7 +155,7 @@ func (c *GraphCache[S, T]) walkStoredVertexKeys(ctx context.Context, prefix, aft
 func (c *GraphCache[S, T]) walkStoredTailHeads(ctx context.Context, tail S, tailProj, prefix, after string, now time.Time, visit func(string, S, string, S, float32, time.Time) bool) bool {
 	scope := queryViewFromContext(ctx)
 	remaining := true
-	err := c.storage.db.WithCommittedSnapshot(func(g uint64, snap *tarp.Snapshot) error {
+	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		for bounds := range scope.Ranges(prefix, true, false) {
 			lo := bounds.Lower
 			if after != "" {
@@ -164,7 +164,7 @@ func (c *GraphCache[S, T]) walkStoredTailHeads(ctx context.Context, tail S, tail
 			if bounds.Upper != "" && lo >= bounds.Upper {
 				continue
 			}
-			for head, err := range c.storage.rows.EdgeHeadsRange(ctx, snap, g, tail, lo, bounds.Upper, nil) {
+			for head, err := range c.storage.rows.EdgeHeadsRange(ctx, view.Snapshot, view.Generation, tail, lo, bounds.Upper, nil) {
 				if err != nil {
 					return err
 				}
@@ -172,7 +172,7 @@ func (c *GraphCache[S, T]) walkStoredTailHeads(ctx context.Context, tail S, tail
 				if !scope.Edge(tailProj, projected) {
 					continue
 				}
-				d, err := c.storage.rows.EdgeAt(ctx, snap, g, graphstore.EdgeKey[S]{Tail: tail, Head: head}, now)
+				d, err := c.storage.rows.EdgeAt(ctx, view.Rows(), graphstore.EdgeKey[S]{Tail: tail, Head: head}, now)
 				if err != nil {
 					return err
 				}

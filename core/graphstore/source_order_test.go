@@ -98,7 +98,7 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	if _, err := rows.SummarizeEdgeSources(ctx, legacy.Snapshot, legacy.Generation, key, edge, now, nil); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("unverified source order: %v", err)
 	}
-	if _, err := rows.LiveSourceSummary(ctx, legacy.Snapshot, legacy.Generation, EdgeEntry[string]{key, edge}, now, true); !errors.Is(err, ErrInvalidRow) {
+	if _, err := rows.LiveSourceSummary(ctx, legacy.Rows(), EdgeEntry[string]{key, edge}, now, true); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("missing certified source order: %v", err)
 	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
@@ -122,7 +122,7 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		!retained.Explicit || !retained.Earliest.Equal(now) || !retained.Latest.Equal(later) {
 		t.Fatalf("retained summary: %+v", retained)
 	}
-	if got, err := rows.EdgeAt(ctx, pinned.Snapshot, pinned.Generation, key, now); err != nil || got.Found {
+	if got, err := rows.EdgeAt(ctx, pinned.Rows(), key, now); err != nil || got.Found {
 		t.Fatalf("dangling edge exposed through public lookup: %+v, %v", got, err)
 	}
 	zero, err := rows.SummarizeEdgeSources(ctx, pinned.Snapshot, pinned.Generation, key, edge, now,
@@ -214,7 +214,7 @@ func TestSourceOrderFoldMatchesCanonicalFloat32AndReadBudget(t *testing.T) {
 	fold := func(cut *ReadView, k EdgeKey[string]) (EdgeDetail, int, int) {
 		t.Helper()
 		var calls, bytes int
-		detail, err := rows.EdgeAtWithReadCharge(ctx, cut.Snapshot, cut.Generation, k, now, func(n int) error {
+		detail, err := rows.EdgeAtWithReadCharge(ctx, cut.Rows(), k, now, func(n int) error {
 			calls++
 			bytes += n
 			return nil
@@ -244,7 +244,7 @@ func TestSourceOrderFoldMatchesCanonicalFloat32AndReadBudget(t *testing.T) {
 	}
 	for _, prefix := range []string{"", key.Tail} {
 		count := 0
-		for edge, err := range rows.FoldedEdges(ctx, ordered.Snapshot, ordered.Generation, prefix, now) {
+		for edge, err := range rows.FoldedEdges(ctx, ordered.Rows(), prefix, now) {
 			if err != nil {
 				t.Fatal(err)
 			}
