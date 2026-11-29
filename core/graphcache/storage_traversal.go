@@ -599,7 +599,7 @@ func (r *StoredTraversal[V]) Degree(ctx context.Context, prefix string, k int, d
 			return nil, fmt.Errorf("%w: missing incoming Edge projection", graphstore.ErrInvalidRow)
 		}
 	}
-	selected := pq.NewSelection[DegreeEntry[string], float64](k, false, func(a, b DegreeEntry[string]) bool { return a.Key < b.Key })
+	ranking := degreeRanking[string]{limit: k, weighted: weighted, keyBytes: func(key string) string { return key }}
 	for interval := range r.scope.Ranges(prefix, false, false) {
 		for tail, err := range r.rows.VertexKeysRange(ctx, r.cut.Snapshot, r.cut.Generation, interval.Lower, interval.Upper, nil, false) {
 			if err == nil {
@@ -636,14 +636,8 @@ func (r *StoredTraversal[V]) Degree(ctx context.Context, prefix string, k int, d
 					return nil, err
 				}
 			}
-			priority := float64(candidate.Degree)
-			if weighted {
-				priority = candidate.WeightedDegree
-			}
-			selected.Add(candidate, priority)
+			ranking.add(candidate)
 		}
 	}
-	var result []DegreeEntry[string]
-	selected.Visit(func(entry DegreeEntry[string], _ float64) { result = append(result, entry) })
-	return result, ctx.Err()
+	return ranking.sorted(), ctx.Err()
 }

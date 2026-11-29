@@ -148,7 +148,8 @@ type Backend interface {
 	// TopVerticesByDegree ranks the live vertices whose key starts with
 	// prefix by their degree in dir and returns the top k in descending
 	// order of the ranking metric (weighted edge-weight sum when weighted,
-	// else live edge count). k <= 0 returns nil. Counts honour the
+	// else live edge count), breaking ties by ascending key bytes before
+	// applying k. k <= 0 returns nil. Counts honour the
 	// live-visibility rule (#750) at one graph cut and TTL instant.
 	// The handler enforces the non-empty-prefix guard and the k clamp; this
 	// method imposes neither.

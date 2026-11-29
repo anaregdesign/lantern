@@ -3,7 +3,6 @@ package dataruntime
 import (
 	"context"
 	"errors"
-	"sort"
 	"time"
 
 	"connectrpc.com/connect"
@@ -14,7 +13,8 @@ import (
 
 // TopVerticesByDegree ranks the most-connected live vertices whose key starts
 // with the request prefix by their degree, returning the top k in descending
-// order of the ranking metric (#900). A non-empty prefix is REQUIRED — there is
+// order of the ranking metric with ascending key bytes on ties (#900).
+// A non-empty prefix is REQUIRED — there is
 // no whole-graph ranking, so an empty prefix is rejected with InvalidArgument.
 //
 // k is clamped with the shared scan knobs: zero falls back to ScanDefaultLimit
@@ -58,23 +58,6 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 	}); err != nil {
 		return nil, err
 	}
-
-	// The backend orders survivors by the ranking metric descending but breaks
-	// ties arbitrarily (its key type is only comparable). Impose a total order
-	// here — metric desc, then key ascending — so the wire output is stable for
-	// a given cache state.
-	sort.SliceStable(ranked, func(i, j int) bool {
-		var mi, mj float64
-		if in.GetWeighted() {
-			mi, mj = ranked[i].WeightedDegree, ranked[j].WeightedDegree
-		} else {
-			mi, mj = float64(ranked[i].Degree), float64(ranked[j].Degree)
-		}
-		if mi != mj {
-			return mi > mj
-		}
-		return ranked[i].Key < ranked[j].Key
-	})
 
 	entries := make([]*pb.TopVerticesByDegreeResponse_Entry, len(ranked))
 	for i, e := range ranked {

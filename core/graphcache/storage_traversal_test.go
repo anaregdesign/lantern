@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -150,6 +151,7 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 		t.Fatal(err)
 	}
 	ram := NewGraphCache[string, string](0)
+	EnablePrefixIndex(ram)
 	now := time.Now()
 	if err := ram.PutVertexWithExpiration("origin", "seed", time.Time{}); err != nil {
 		t.Fatal(err)
@@ -230,6 +232,44 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer view.Close()
+	t.Run("DegreeTies", func(t *testing.T) {
+		// head:10..19 each have one outgoing edge of weight 1 and
+		// one incoming edge of weight (i%3+1). More than k candidates tie.
+		allowed := []KeyRange{{Lower: "head:14", Upper: "head:2"}, {Lower: "origin", Upper: "origin\x00"}}
+		restricted, err := NewQueryView(allowed, allowed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name              string
+			scope             *QueryView
+			byCount, byWeight []string
+		}{
+			{"all", nil, []string{"head:10", "head:11"}, []string{"head:11", "head:14"}},
+			{"restricted", restricted, []string{"head:14", "head:15"}, []string{"head:14", "head:17"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				if tc.scope != nil {
+					ctx = WithQueryView(ctx, tc.scope)
+				}
+				for _, dir := range []DegreeDirection{DegreeIn, DegreeOut, DegreeBoth} {
+					for _, weighted := range []bool{false, true} {
+						want := tc.byCount
+						if weighted && dir != DegreeOut {
+							want = tc.byWeight
+						}
+						reader := NewStoredTraversal(rows, view, now, tc.scope, PPRWorkBudget{})
+						stored, err := reader.Degree(ctx, "head:1", 2, dir, weighted)
+						memory := ram.TopVerticesByDegreeContext(ctx, "head:1", 2, dir, weighted)
+						if err != nil || !slices.Equal(degreeKeys(stored), want) || !slices.Equal(memory, stored) {
+							t.Fatalf("dir=%d weighted=%t: RAM=%+v, stored=%+v err=%v, want keys %v", dir, weighted, memory, stored, err, want)
+						}
+					}
+				}
+			})
+		}
+	})
 	admitted := []KeyRange{{Lower: "head:", Upper: "head;"}, {Lower: "origin", Upper: "origin\x00"}}
 	scope, err := NewQueryView(admitted, admitted)
 	if err != nil {

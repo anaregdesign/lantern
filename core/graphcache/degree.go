@@ -1,11 +1,11 @@
 package graphcache
 
 import (
+	"cmp"
+	"container/heap"
 	"context"
-	"sort"
+	"slices"
 	"time"
-
-	"github.com/anaregdesign/lantern/core/collection/pq"
 )
 
 // DegreeDirection selects which incident edges count toward a vertex's degree
@@ -45,11 +45,10 @@ type DegreeEntry[S comparable] struct {
 // All directions observe one graph cut and TTL sample. OUT visits only candidate
 // tails. IN/BOTH scans the edge table once because RAM has no reverse index.
 // Accumulation uses O(candidates) memory and top-k selection uses a size-k
-// heap after releasing the cut. k <= 0 returns nil. Zero-degree candidates remain
-// eligible, so they surface only when fewer than k vertices under the prefix
-// carry any live incident edge. Ties at the k-th boundary are broken
-// arbitrarily; the returned slice is otherwise sorted by the ranking metric
-// descending (callers that need a total order should apply a key tie-break).
+// heap after releasing the cut. k <= 0 returns nil. Zero-degree candidates
+// remain eligible. Ties, including at the k-th boundary, are
+// resolved in ascending order of the original key bytes. NaN weighted degrees
+// follow numeric weights.
 //
 // The prefix index must be enabled (EnablePrefixIndex); otherwise the method
 // returns nil.
@@ -77,7 +76,8 @@ func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefi
 	countIn := dir == DegreeIn || dir == DegreeBoth
 
 	c.lockGraphRead()
-	if c.prefixKeys == nil {
+	keys := c.prefixKeys
+	if keys == nil {
 		c.unlockGraphRead()
 		return nil
 	}
@@ -85,7 +85,7 @@ func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefi
 	now := time.Now()
 	// 1. Enumerate the live vertices under prefix as ranking candidates.
 	c.walkVertexPrefix(ctx, prefix, "", true, false, false, func(projected string) bool {
-		if key := c.prefixKeys.decode(projected); c.vertices.HasAt(key, now) {
+		if key := keys.decode(projected); c.vertices.HasAt(key, now) {
 			if _, seen := accum[key]; !seen {
 				accum[key] = degreeAcc{}
 			}
@@ -161,32 +161,59 @@ func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefi
 		return nil
 	}
 
-	// 3. Size-k selection over the ranking metric, then order the survivors
-	// descending. Both steps are pure post-processing over plain numbers — no
-	// cache lock and no *weight pointers survive into the sort.
-	scores := pq.NewSortableMap[S, float64]()
+	// 3. Rank the detached counts and weights after releasing the read cut.
+	ranking := degreeRanking[S]{limit: k, weighted: weighted, keyBytes: keys.encode}
 	for key, a := range accum {
-		if weighted {
-			scores[key] = a.weight
-		} else {
-			scores[key] = float64(a.count)
-		}
+		ranking.add(DegreeEntry[S]{Key: key, Degree: a.count, WeightedDegree: a.weight})
 	}
-	top := scores.Top(k)
-	if view != nil {
-		top = scores.TopStable(k, stableKeyLess[S])
-	}
+	return ranking.sorted()
+}
 
-	entries := make([]DegreeEntry[S], 0, len(top))
-	for key := range top {
-		a := accum[key]
-		entries = append(entries, DegreeEntry[S]{Key: key, Degree: a.count, WeightedDegree: a.weight})
+// degreeRanking keeps the weakest retained entry at the heap root. The same
+// total order decides both membership at the limit and final result order.
+type degreeRanking[S comparable] struct {
+	entries  []DegreeEntry[S]
+	limit    int
+	weighted bool
+	keyBytes func(S) string
+}
+
+func (r *degreeRanking[S]) compare(a, b DegreeEntry[S]) int {
+	var metric int
+	if r.weighted {
+		metric = cmp.Compare(b.WeightedDegree, a.WeightedDegree)
+	} else {
+		metric = cmp.Compare(b.Degree, a.Degree)
 	}
-	sort.SliceStable(entries, func(i, j int) bool {
-		if weighted {
-			return entries[i].WeightedDegree > entries[j].WeightedDegree
+	if metric != 0 {
+		return metric
+	}
+	return cmp.Compare(r.keyBytes(a.Key), r.keyBytes(b.Key))
+}
+
+func (r *degreeRanking[S]) add(entry DegreeEntry[S]) {
+	if len(r.entries) < r.limit {
+		r.entries = append(r.entries, entry)
+		if len(r.entries) == r.limit {
+			heap.Init(r)
 		}
-		return entries[i].Degree > entries[j].Degree
-	})
-	return entries
+	} else if len(r.entries) != 0 && r.compare(entry, r.entries[0]) < 0 {
+		r.entries[0] = entry
+		heap.Fix(r, 0)
+	}
+}
+
+func (r *degreeRanking[S]) sorted() []DegreeEntry[S] {
+	slices.SortFunc(r.entries, r.compare)
+	return r.entries
+}
+
+func (r *degreeRanking[S]) Len() int           { return len(r.entries) }
+func (r *degreeRanking[S]) Less(i, j int) bool { return r.compare(r.entries[i], r.entries[j]) > 0 }
+func (r *degreeRanking[S]) Swap(i, j int)      { r.entries[i], r.entries[j] = r.entries[j], r.entries[i] }
+func (r *degreeRanking[S]) Push(x any)         { r.entries = append(r.entries, x.(DegreeEntry[S])) }
+func (r *degreeRanking[S]) Pop() any {
+	last := r.entries[len(r.entries)-1]
+	r.entries = r.entries[:len(r.entries)-1]
+	return last
 }
