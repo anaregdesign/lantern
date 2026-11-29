@@ -69,10 +69,10 @@ final class BfsOptions extends TraversalOptions {
 
 /// Personalized PageRank options.
 final class PprOptions extends TraversalOptions {
-  /// Creates PPR options. A zero [topN] retains every positive-mass vertex.
+  /// Creates PPR options.
   const PprOptions({this.topN = 0, this.restartProbability, this.epsilon});
 
-  /// Result cap; zero retains all positive mass.
+  /// Maximum number of non-seed results. Zero uses the server result limit.
   final int topN;
 
   /// Optional teleport probability in `(0, 1)`.

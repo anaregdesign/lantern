@@ -194,7 +194,7 @@ function PagerankControls({
         max={CLI_CLICK_TOP_N_MAX}
         testId="cli-axis-k"
         disabled={disabled}
-        title="0 returns every positive-mass vertex"
+        title="0 uses the server result limit"
         onValue={(topN) => setAxes({ ...axes, topN })}
       />
       <PushControls

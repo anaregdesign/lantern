@@ -50,7 +50,7 @@ var pagerankCmd = &cobra.Command{
 }
 
 func init() {
-	pagerankCmd.Flags().Uint32Var(&pagerankTopN, "top-n", 10, "cap the star to the top-N vertices by PPR mass (0 = all)")
+	pagerankCmd.Flags().Uint32Var(&pagerankTopN, "top-n", 10, "cap the star to the top-N vertices by PPR mass (0 uses the server result limit)")
 	pagerankCmd.Flags().Float32Var(&pagerankRestartProb, "restart-prob", 0, "restart prob α in (0,1); 0 = server default 0.15")
 	pagerankCmd.Flags().Float32Var(&pagerankEpsilon, "epsilon", 0, "residual threshold ε > 0; 0 = server default 1e-4")
 	pagerankCmd.Flags().StringVar(&pagerankWeightingStr, "weighting", "raw", "edge-weight transform before walk: raw|tfidf|bm25")

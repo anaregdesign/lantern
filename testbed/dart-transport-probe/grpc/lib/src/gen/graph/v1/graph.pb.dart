@@ -779,8 +779,7 @@ class LocalCommunityParams extends $pb.GeneratedMessage {
 
   /// max_size is an UPPER BOUND on community size — NOT an exact count. The
   /// sweep stops at the conductance minimum, which may come before max_size.
-  /// 0 = unbounded (the sweep alone decides). (The PPR family's top_n by
-  /// contrast always returns exactly N regardless of the natural boundary.)
+  /// Zero uses the configured Server traversal result limit.
   @$pb.TagNumber(1)
   $core.int get maxSize => $_getIZ(0);
   @$pb.TagNumber(1)
@@ -900,8 +899,8 @@ class PprParams extends $pb.GeneratedMessage {
       _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<PprParams>(create);
   static PprParams? _defaultInstance;
 
-  /// top_n caps the star to the top-N vertices by mass. 0 = every
-  /// positive-mass vertex. (Formerly the overloaded "k".)
+  /// top_n caps the number of non-seed vertices ranked by mass.
+  /// Zero uses the configured Server traversal result limit.
   @$pb.TagNumber(1)
   $core.int get topN => $_getIZ(0);
   @$pb.TagNumber(1)

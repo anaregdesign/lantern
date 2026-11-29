@@ -94,7 +94,7 @@ describe("buildTraversalResultModel", () => {
         command: {
           verb: "pagerank",
           seed: "seed",
-          topN: 2,
+          topN: 0,
           restartProb: 0.25,
           epsilon: 0.001,
           weighting: "raw",
@@ -104,6 +104,10 @@ describe("buildTraversalResultModel", () => {
       VIEW,
     );
     expect(result.familyLabel).toBe("Personalized PageRank");
+    expect(result.summary).toContainEqual({
+      label: "Top N",
+      value: "server result limit",
+    });
     expect(result.pageRank).toEqual([
       { rank: 1, key: "alpha", mass: 0.8 },
       { rank: 2, key: "bravo", mass: 0.2 },

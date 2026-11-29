@@ -108,7 +108,7 @@ export function buildTraversalResultModel(
             label: "Top N",
             value:
               traversal.command.topN === 0
-                ? "all positive mass"
+                ? "server result limit"
                 : String(traversal.command.topN),
           },
           {

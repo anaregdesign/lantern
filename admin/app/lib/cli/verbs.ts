@@ -679,7 +679,7 @@ export function parsePagerank(rest: string[]): ParseResult {
   }
   const seed = rest[0];
   // Only <seed> is required (#975); top_n is an optional positional int
-  // (default 10; 0 = every positive-mass vertex) or top_n= kwarg. Personalized
+  // (default 10, zero uses the server result limit) or top_n= kwarg. Personalized
   // PageRank returns a relevance star (already a tree), so there is no
   // reduction/objective knob. restart_prob (α) / epsilon (ε) default to 0,
   // which the server resolves to α=0.15 / ε=1e-4.

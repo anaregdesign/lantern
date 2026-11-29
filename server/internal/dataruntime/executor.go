@@ -476,14 +476,14 @@ func (s *Executor) WithTraversalLimits(l TraversalLimits) *Executor {
 	return s
 }
 
-func effectiveTraversalResultLimit(requested, maxResults int, field string) (int, error) {
+func effectiveTraversalResultLimit(requested uint32, maxResults int, field string) (int, error) {
 	if requested == 0 {
 		return maxResults, nil
 	}
-	if requested > maxResults {
+	if int64(requested) > int64(maxResults) {
 		return 0, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("%s %d exceeds traversal result cap %d", field, requested, maxResults))
 	}
-	return requested, nil
+	return int(requested), nil
 }
 
 // validateExpiration enforces the LANTERN_TOMBSTONE_TTL clamp on
@@ -834,7 +834,7 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 		// the star by mass. There is no expirations map because the star
 		// edges are synthetic.
 		ppr := params.Ppr
-		topN, limitErr := effectiveTraversalResultLimit(int(ppr.GetTopN()), policy.Traversal.MaxResults, "ppr.top_n")
+		topN, limitErr := effectiveTraversalResultLimit(ppr.GetTopN(), policy.Traversal.MaxResults, "ppr.top_n")
 		if limitErr != nil {
 			return nil, limitErr
 		}
@@ -873,7 +873,7 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 		// seed within the community stay as ISOLATED vertices rather than
 		// being dropped or wired up artificially.
 		comm := params.Community
-		maxSize, limitErr := effectiveTraversalResultLimit(int(comm.GetMaxSize()), policy.Traversal.MaxResults, "community.max_size")
+		maxSize, limitErr := effectiveTraversalResultLimit(comm.GetMaxSize(), policy.Traversal.MaxResults, "community.max_size")
 		if limitErr != nil {
 			return nil, limitErr
 		}

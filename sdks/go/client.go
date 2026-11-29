@@ -1172,8 +1172,8 @@ type BFSOpts struct {
 // is intrinsically a relevance maximiser with no per-hop step semantics,
 // which is why neither knob exists here.
 type PPROpts struct {
-	// TopN caps the star to the top-N vertices by mass. 0 = every
-	// positive-mass vertex. (Formerly the overloaded "k".)
+	// TopN caps the number of non-seed vertices ranked by mass.
+	// Zero uses the configured server traversal result limit.
 	TopN uint32
 	// RestartProb is the teleport-to-seed probability α — the locality
 	// knob: higher α (≈0.5) yields a tighter, seed-proximate set, lower α

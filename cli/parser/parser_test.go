@@ -641,7 +641,7 @@ func TestPagerankParam(t *testing.T) {
 		}
 	})
 
-	t.Run("top_n zero means all positive-mass vertices", func(t *testing.T) {
+	t.Run("top_n zero requests the server result limit", func(t *testing.T) {
 		for _, in := range []string{"alice 0", "alice top_n=0"} {
 			s, _ := NewSource(in)
 			m, err := PagerankParam(s)

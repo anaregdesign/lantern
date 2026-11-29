@@ -44,7 +44,7 @@ export interface BfsCliClickAxes extends TreeCliClickAxes {
 
 export interface PagerankCliClickAxes extends SharedCliClickAxes {
   family: "pagerank";
-  /** 0 returns every positive-mass vertex. */
+  /** Zero uses the server result limit. */
   topN: number;
   /** 0 delegates to the server default. */
   restartProb: number;

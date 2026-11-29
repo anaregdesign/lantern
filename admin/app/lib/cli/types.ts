@@ -144,8 +144,8 @@ export type Command =
       /**
        * pagerank family verb (#975): Personalized PageRank from the seed,
        * returning a relevance star (which is already a tree, so pagerank has
-       * no reduction/objective). `topN` caps the star (default 10; 0 = every
-       * positive-mass vertex). `restartProb` (α) and `epsilon` (ε) default to
+       * no reduction/objective). `topN` defaults to 10. Zero uses the
+       * server result limit. `restartProb` (α) and `epsilon` (ε) default to
        * 0, which the server resolves to α=0.15 / ε=1e-4.
        */
       verb: "pagerank";

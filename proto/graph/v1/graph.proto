@@ -155,8 +155,7 @@ message BfsParams {
 message LocalCommunityParams {
   // max_size is an UPPER BOUND on community size — NOT an exact count. The
   // sweep stops at the conductance minimum, which may come before max_size.
-  // 0 = unbounded (the sweep alone decides). (The PPR family's top_n by
-  // contrast always returns exactly N regardless of the natural boundary.)
+  // Zero uses the configured Server traversal result limit.
   uint32 max_size = 1;
   // restart_prob (α) — locality knob, same semantics and defaults as
   // PprParams.restart_prob: higher α → tighter, more seed-proximate
@@ -189,8 +188,8 @@ message LocalCommunityParams {
 // PPR is intrinsically a relevance maximiser and has no per-hop step
 // semantics, which is why neither knob exists here.
 message PprParams {
-  // top_n caps the star to the top-N vertices by mass. 0 = every
-  // positive-mass vertex. (Formerly the overloaded "k".)
+  // top_n caps the number of non-seed vertices ranked by mass.
+  // Zero uses the configured Server traversal result limit.
   uint32 top_n = 1;
   // restart_prob (α) is the teleport-to-seed probability — the locality
   // knob: higher α (≈0.5) yields a tighter, seed-proximate set, lower α
