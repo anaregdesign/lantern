@@ -1,14 +1,14 @@
 package backup
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
-	"reflect"
-	"slices"
 
-	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/replication"
@@ -108,15 +108,10 @@ func (i *ReceiptSnapshotInstaller) Install(
 		installErr = errors.Join(installErr, fmt.Errorf("backup: discard receipt Snapshot candidate: %w", closeErr))
 	}()
 
-	capture, err := candidate.installCapture(ctx)
+	capture, err := candidate.takeCapture(ctx)
 	if err != nil {
 		return result, fmt.Errorf("backup: decode validated RECEIPT candidate: %w", err)
 	}
-	// The detached validation graph has served its purpose. Release it
-	// before the target prepares its own graph and receipt publication cut.
-	candidate.mu.Lock()
-	candidate.stage = nil
-	candidate.mu.Unlock()
 	if err := i.target.InstallReceiptBaseline(ctx, capture); err != nil {
 		return result, fmt.Errorf("backup: install RECEIPT baseline: %w", err)
 	}
@@ -137,7 +132,7 @@ func (i *ReceiptSnapshotInstaller) Install(
 	return result, nil
 }
 
-func (c *ReceiptSnapshotCandidate) installCapture(ctx context.Context) (dataruntime.ReceiptWholeStateCapture, error) {
+func (c *ReceiptSnapshotCandidate) takeCapture(ctx context.Context) (dataruntime.ReceiptWholeStateCapture, error) {
 	if c == nil {
 		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: receipt Snapshot candidate is nil")
 	}
@@ -149,81 +144,36 @@ func (c *ReceiptSnapshotCandidate) installCapture(ctx context.Context) (datarunt
 	if err := ctx.Err(); err != nil {
 		return dataruntime.ReceiptWholeStateCapture{}, err
 	}
-	digest, size, err := digestReceiptSnapshotSpool(c.spool)
-	if err != nil {
-		return dataruntime.ReceiptWholeStateCapture{}, err
+	if len(c.capture.Graph) != 2 {
+		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: receipt Snapshot capture already taken")
 	}
-	if size != c.metadata.SpoolBytes || digest != c.metadata.SpoolSHA256 {
-		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: receipt Snapshot candidate spool changed after validation")
-	}
-	if _, err := c.spool.Seek(0, 0); err != nil {
+	if _, err := c.spool.Seek(0, io.SeekStart); err != nil {
 		return dataruntime.ReceiptWholeStateCapture{}, fmt.Errorf("backup: rewind receipt Snapshot candidate: %w", err)
 	}
-	frames, err := readReceiptSnapshotSpool(ctx, c.spool, c.frameCount, c.limits)
+	h := sha256.New()
+	graph := make([]*pb.SnapshotResponse, 0, int(c.frameCount-c.bodyStart+1))
+	graph = append(graph, c.capture.Graph[0])
+	err := visitReceiptSnapshotSpool(ctx, io.TeeReader(c.spool, h), c.frameCount, c.metadata.SpoolBytes, c.limits, func(index uint64, raw []byte) error {
+		if index < c.bodyStart || index == c.frameCount-1 {
+			return nil
+		}
+		frame, err := decodeReceiptSnapshotSpoolFrame(raw)
+		if err == nil {
+			graph = append(graph, frame)
+		}
+		return err
+	})
 	if err != nil {
 		return dataruntime.ReceiptWholeStateCapture{}, err
 	}
-	capture, err := dataruntime.DecodeOwnedReceiptSnapshotFrames(
-		ctx,
-		frames,
-		c.expectedPolicy,
-		c.retiredConfig,
-	)
-	if err != nil {
-		return dataruntime.ReceiptWholeStateCapture{}, err
-	}
-	if c.stage == nil || c.stage.receiptWholeStateStage == nil ||
-		c.stage.graph == nil || c.stage.receipts == nil || c.stage.retired == nil {
-		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: receipt Snapshot candidate stage changed after validation")
-	}
-	active, err := c.stage.receipts.Snapshot()
-	if err != nil {
-		return dataruntime.ReceiptWholeStateCapture{}, err
-	}
-	retired, err := c.stage.retired.Snapshot(capture.Receipts.ClockHighWater())
-	if err != nil {
-		return dataruntime.ReceiptWholeStateCapture{}, err
-	}
-	if !equalReceiptSnapshotState(active, capture.Receipts) {
-		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: staged active receipts differ from validated stream")
-	}
-	if !equalRetiredReceiptSnapshotState(retired, capture.Retired) {
-		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: staged retired receipts differ from validated stream")
-	}
-	if !slices.Equal(c.stage.origins, capture.Origins) {
-		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: staged origin vector differs from validated stream")
-	}
-	if c.stage.policy != capture.Policy {
-		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: staged receipt policy differs from validated stream")
-	}
-	if c.stage.cutoffLocalSeq != capture.Graph[0].GetHeader().GetCutoffLocalSeq() {
-		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: staged graph cutoff differs from validated stream")
+	if !bytes.Equal(h.Sum(nil), c.metadata.SpoolSHA256[:]) {
+		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: receipt Snapshot candidate spool changed after validation")
 	}
 	if err := ctx.Err(); err != nil {
 		return dataruntime.ReceiptWholeStateCapture{}, err
 	}
-	return capture, nil
-}
-
-func equalReceiptSnapshotState(left, right mutationreceipt.Snapshot) bool {
-	if len(left.Receipts) == 0 {
-		left.Receipts = nil
-	}
-	if len(right.Receipts) == 0 {
-		right.Receipts = nil
-	}
-	return reflect.DeepEqual(left, right)
-}
-
-func equalRetiredReceiptSnapshotState(
-	left,
-	right mutationreceipt.RetiredCatalogSnapshot,
-) bool {
-	if len(left.Epochs) == 0 {
-		left.Epochs = nil
-	}
-	if len(right.Epochs) == 0 {
-		right.Epochs = nil
-	}
-	return reflect.DeepEqual(left, right)
+	result := c.capture
+	result.Graph = append(graph, c.capture.Graph[1])
+	c.capture = dataruntime.ReceiptWholeStateCapture{}
+	return result, nil
 }

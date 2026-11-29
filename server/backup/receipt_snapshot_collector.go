@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -88,27 +89,19 @@ type ReceiptSnapshotCandidateMetadata struct {
 	SpoolBytes  uint64
 }
 
-// ReceiptSnapshotCandidate owns one validated canonical receipt frame spool and
-// one unpublished staged graph/Store/retired-catalog cut. Close removes the
-// temporary file.
-// The private stage is intentionally unavailable to production callers until
-// a separate atomic installer consumes it inside this package.
+// ReceiptSnapshotCandidate owns a verified spool and its detached receipt cut.
+// Only the graph header and footer stay resident between collection and install.
+// Close releases the cut and removes the spool.
 type ReceiptSnapshotCandidate struct {
-	mu             sync.Mutex
-	spool          *os.File
-	path           string
-	metadata       ReceiptSnapshotCandidateMetadata
-	stage          *receiptSnapshotStage
-	frameCount     uint64
-	limits         ReceiptSnapshotCollectorLimits
-	expectedPolicy mutationreceipt.Config
-	retiredConfig  mutationreceipt.RetiredCatalogConfig
-	closed         bool
-}
-
-type receiptSnapshotStage struct {
-	*receiptWholeStateStage
-	retired *mutationreceipt.RetiredCatalog
+	mu         sync.Mutex
+	spool      *os.File
+	path       string
+	metadata   ReceiptSnapshotCandidateMetadata
+	capture    dataruntime.ReceiptWholeStateCapture // Graph contains only its checked header and footer.
+	bodyStart  uint64                               // index of the first graph body frame, or the footer for an empty graph
+	frameCount uint64
+	limits     ReceiptSnapshotCollectorLimits
+	closed     bool
 }
 
 // NewReceiptSnapshotCollector validates the bounded collector configuration.
@@ -191,6 +184,7 @@ func (c *ReceiptSnapshotCollector) Collect(
 		}
 	}()
 
+	received := sha256.New()
 	var (
 		frameCount         uint64
 		canonicalSpoolSize uint64
@@ -233,6 +227,8 @@ func (c *ReceiptSnapshotCollector) Collect(
 		if err := writeReceiptSnapshotSpool(spool, size[:], raw); err != nil {
 			return nil, err
 		}
+		received.Write(size[:])
+		received.Write(raw)
 		frameCount++
 		canonicalSpoolSize += recordBytes
 	}
@@ -251,9 +247,22 @@ func (c *ReceiptSnapshotCollector) Collect(
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("backup: rewind receipt Snapshot spool: %w", err)
 	}
-	frames, err := readReceiptSnapshotSpool(ctx, spool, frameCount, c.config.Limits)
+	decoded := sha256.New()
+	frames := make([]*pb.SnapshotResponse, 0, int(frameCount))
+	err = visitReceiptSnapshotSpool(ctx, io.TeeReader(spool, decoded), frameCount, canonicalSpoolSize, c.config.Limits, func(_ uint64, raw []byte) error {
+		frame, err := decodeReceiptSnapshotSpoolFrame(raw)
+		if err == nil {
+			frames = append(frames, frame)
+		}
+		return err
+	})
 	if err != nil {
 		return nil, err
+	}
+	var digest [sha256.Size]byte
+	received.Sum(digest[:0])
+	if !bytes.Equal(decoded.Sum(nil), digest[:]) {
+		return nil, receiptSnapshotCollectError("canonical spool changed during collection")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -285,18 +294,7 @@ func (c *ReceiptSnapshotCollector) Collect(
 		uint64(len(capture.Graph)-2) > c.config.Limits.MaxGraphFrames {
 		return nil, receiptSnapshotCollectError("decoded section count exceeds limit")
 	}
-	digest, size, err := digestReceiptSnapshotSpool(spool)
-	if err != nil {
-		return nil, err
-	}
-	if size > c.config.Limits.MaxCanonicalSpoolBytes {
-		return nil, receiptSnapshotCollectError("canonical spool exceeds byte limit")
-	}
-	if _, err := spool.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("backup: rewind receipt Snapshot spool: %w", err)
-	}
-	stage, err := c.stageReceiptSnapshot(ctx, capture)
-	if err != nil {
+	if err := c.validateCapturedStage(ctx, capture); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -309,6 +307,10 @@ func (c *ReceiptSnapshotCollector) Collect(
 		return nil, fmt.Errorf("backup: rewind staged receipt Snapshot spool: %w", err)
 	}
 
+	// Graph payloads are replayed from the sealed spool. Drop every reference
+	// to the body, including its backing array and the validation GraphCache.
+	bodyStart := 1 + state.activeReceipts + state.retiredReceipts
+	capture.Graph = []*pb.SnapshotResponse{capture.Graph[0], capture.Graph[len(capture.Graph)-1]}
 	candidate := &ReceiptSnapshotCandidate{
 		spool: spool,
 		path:  spoolPath,
@@ -316,13 +318,12 @@ func (c *ReceiptSnapshotCollector) Collect(
 			Header:      wireHeader,
 			Policy:      capture.Policy,
 			SpoolSHA256: digest,
-			SpoolBytes:  size,
+			SpoolBytes:  canonicalSpoolSize,
 		},
-		stage:          stage,
-		frameCount:     frameCount,
-		limits:         c.config.Limits,
-		expectedPolicy: c.config.ExpectedPolicy,
-		retiredConfig:  retiredConfig,
+		capture:    capture,
+		bodyStart:  bodyStart,
+		frameCount: frameCount,
+		limits:     c.config.Limits,
 	}
 	keepSpool = true
 	return candidate, nil
@@ -508,55 +509,78 @@ func writeReceiptSnapshotSpool(file *os.File, chunks ...[]byte) error {
 	return nil
 }
 
-func readReceiptSnapshotSpool(
+func visitReceiptSnapshotSpool(
 	ctx context.Context,
-	file *os.File,
-	frameCount uint64,
+	reader io.Reader,
+	frameCount, spoolBytes uint64,
 	limits ReceiptSnapshotCollectorLimits,
-) ([]*pb.SnapshotResponse, error) {
-	if frameCount > uint64(^uint(0)>>1) {
-		return nil, receiptSnapshotCollectError("frame count is not representable")
+	visit func(uint64, []byte) error,
+) error {
+	if frameCount > limits.MaxFrames || spoolBytes > limits.MaxCanonicalSpoolBytes {
+		return receiptSnapshotCollectError("invalid spool dimensions")
 	}
-	frames := make([]*pb.SnapshotResponse, 0, int(frameCount))
+	var raw []byte
 	var total uint64
-	for range frameCount {
+	for index := range frameCount {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		var prefix [4]byte
-		if _, err := io.ReadFull(file, prefix[:]); err != nil {
-			return nil, receiptSnapshotCollectError("truncated frame prefix: %v", err)
+		if _, err := io.ReadFull(reader, prefix[:]); err != nil {
+			return receiptSnapshotCollectError("truncated frame prefix: %v", err)
 		}
 		size := uint64(binary.BigEndian.Uint32(prefix[:]))
 		if size == 0 || size > limits.MaxFrameBytes ||
-			size+4 > limits.MaxCanonicalSpoolBytes-total {
-			return nil, receiptSnapshotCollectError("invalid spooled frame length")
+			size+4 > spoolBytes-total {
+			return receiptSnapshotCollectError("invalid spooled frame length")
 		}
-		raw := make([]byte, int(size))
-		if _, err := io.ReadFull(file, raw); err != nil {
-			return nil, receiptSnapshotCollectError("truncated frame: %v", err)
+		if uint64(cap(raw)) < size {
+			raw = make([]byte, size)
 		}
-		if err := validateReceiptSnapshotFrameWire(raw); err != nil {
-			return nil, receiptSnapshotCollectError("invalid spooled frame wire: %v", err)
+		raw = raw[:size]
+		if _, err := io.ReadFull(reader, raw); err != nil {
+			return receiptSnapshotCollectError("truncated frame: %v", err)
 		}
-		frame := &pb.SnapshotResponse{}
-		if err := proto.Unmarshal(raw, frame); err != nil {
-			return nil, receiptSnapshotCollectError("decode spooled frame: %v", err)
+		if err := visit(index, raw); err != nil {
+			return err
 		}
-		if err := dataruntime.ValidateReceiptSnapshotFrame(frame); err != nil {
-			return nil, receiptSnapshotCollectError("%v", err)
-		}
-		frames = append(frames, frame)
 		total += size + 4
 	}
-	var trailing [1]byte
-	if n, err := file.Read(trailing[:]); err != io.EOF || n != 0 {
-		if err != nil {
-			return nil, receiptSnapshotCollectError("read trailing spool bytes: %v", err)
-		}
-		return nil, receiptSnapshotCollectError("trailing spool bytes")
+	if total != spoolBytes {
+		return receiptSnapshotCollectError("canonical spool size changed")
 	}
-	return frames, nil
+	var trailing [1]byte
+	if n, err := reader.Read(trailing[:]); err != io.EOF || n != 0 {
+		if err != nil {
+			return receiptSnapshotCollectError("read trailing spool bytes: %v", err)
+		}
+		return receiptSnapshotCollectError("trailing spool bytes")
+	}
+	return nil
+}
+
+func equalReceiptSnapshotState(left, right mutationreceipt.Snapshot) bool {
+	if len(left.Receipts) == 0 {
+		left.Receipts = nil
+	}
+	if len(right.Receipts) == 0 {
+		right.Receipts = nil
+	}
+	return reflect.DeepEqual(left, right)
+}
+
+func decodeReceiptSnapshotSpoolFrame(raw []byte) (*pb.SnapshotResponse, error) {
+	if err := validateReceiptSnapshotFrameWire(raw); err != nil {
+		return nil, receiptSnapshotCollectError("invalid spooled frame wire: %v", err)
+	}
+	frame := &pb.SnapshotResponse{}
+	if err := proto.Unmarshal(raw, frame); err != nil {
+		return nil, receiptSnapshotCollectError("decode spooled frame: %v", err)
+	}
+	if err := dataruntime.ValidateReceiptSnapshotFrame(frame); err != nil {
+		return nil, receiptSnapshotCollectError("%v", err)
+	}
+	return frame, nil
 }
 
 func validateReceiptSnapshotFrameWire(raw []byte) error {
@@ -567,16 +591,16 @@ func validateReceiptSnapshotFrameWire(raw []byte) error {
 	)
 }
 
-func (c *ReceiptSnapshotCollector) stageReceiptSnapshot(
+func (c *ReceiptSnapshotCollector) validateCapturedStage(
 	ctx context.Context,
 	capture dataruntime.ReceiptWholeStateCapture,
-) (*receiptSnapshotStage, error) {
+) error {
 	archive := wholeStateArchive{
 		Graph: capture.Graph, Receipts: capture.Receipts,
 		Policy: capture.Policy, Origins: capture.Origins,
 	}
 	if err := validateWholeStateArchiveEncoding(ctx, archive); err != nil {
-		return nil, err
+		return err
 	}
 	wholeState, err := stageDecodedReceiptWholeStateArchive(
 		ctx,
@@ -586,49 +610,33 @@ func (c *ReceiptSnapshotCollector) stageReceiptSnapshot(
 		c.config.ConfigureGraph,
 	)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	active, err := wholeState.receipts.Snapshot()
+	if err != nil {
+		return err
+	}
+	if !equalReceiptSnapshotState(active, capture.Receipts) {
+		return receiptSnapshotCollectError("staged active receipts differ from validated stream")
+	}
+	if !slices.Equal(wholeState.origins, capture.Origins) || wholeState.policy != capture.Policy ||
+		wholeState.cutoffLocalSeq != capture.Graph[0].GetHeader().GetCutoffLocalSeq() {
+		return receiptSnapshotCollectError("staged cut differs from validated stream")
 	}
 	retiredConfig := c.config.ExpectedRetiredConfig
 	retiredConfig.ClockHighWater = capture.Receipts.ClockHighWater()
 	retired, err := mutationreceipt.NewRetiredCatalogFromSnapshot(retiredConfig, capture.Retired)
 	if err != nil {
-		return nil, fmt.Errorf("backup: stage retired receipt catalog: %w", err)
+		return fmt.Errorf("backup: stage retired receipt catalog: %w", err)
 	}
 	canonical, err := retired.Snapshot(capture.Receipts.ClockHighWater())
 	if err != nil {
-		return nil, fmt.Errorf("backup: snapshot staged retired receipt catalog: %w", err)
+		return fmt.Errorf("backup: snapshot staged retired receipt catalog: %w", err)
 	}
 	if !reflect.DeepEqual(canonical, capture.Retired) {
-		return nil, receiptSnapshotCollectError("staged retired receipt catalog is not lossless")
+		return receiptSnapshotCollectError("staged retired receipt catalog is not lossless")
 	}
-	return &receiptSnapshotStage{
-		receiptWholeStateStage: wholeState,
-		retired:                retired,
-	}, nil
-}
-
-func digestReceiptSnapshotSpool(file *os.File) ([sha256.Size]byte, uint64, error) {
-	var digest [sha256.Size]byte
-	info, err := file.Stat()
-	if err != nil {
-		return digest, 0, fmt.Errorf("backup: stat receipt Snapshot spool: %w", err)
-	}
-	if info.Size() < 0 || uint64(info.Size()) > wholeStateArchiveMaxBytes {
-		return digest, 0, receiptSnapshotCollectError("canonical spool has invalid size")
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return digest, 0, fmt.Errorf("backup: rewind receipt Snapshot spool: %w", err)
-	}
-	hash := sha256.New()
-	n, err := io.Copy(hash, file)
-	if err != nil {
-		return digest, 0, fmt.Errorf("backup: hash receipt Snapshot spool: %w", err)
-	}
-	if n != info.Size() {
-		return digest, 0, receiptSnapshotCollectError("canonical spool size changed while hashing")
-	}
-	copy(digest[:], hash.Sum(nil))
-	return digest, uint64(n), nil
+	return nil
 }
 
 // Metadata returns an owned snapshot of the candidate's immutable cut.
@@ -695,6 +703,6 @@ func (c *ReceiptSnapshotCandidate) Close() error {
 		}
 		c.path = ""
 	}
-	c.stage = nil
+	c.capture = dataruntime.ReceiptWholeStateCapture{}
 	return err
 }
