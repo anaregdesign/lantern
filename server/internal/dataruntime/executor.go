@@ -903,30 +903,14 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 			if rerr != nil {
 				return nil, optimizerToConnect(rerr)
 			}
-			// Membership is preserved: re-add community members the tree
-			// could not reach as isolated vertices, then trim expirations to
-			// the surviving tree edges.
+			// Keep unreachable community members as isolated vertices.
+			// Response construction looks up expiration only for surviving edges.
 			for k, v := range g.Vertices {
 				if _, ok := reduced.Vertices[k]; !ok {
 					reduced.Vertices[k] = v
 				}
 			}
 			g = reduced
-			trimmed := make(map[string]map[string]time.Time, len(g.Edges))
-			for tail, heads := range g.Edges {
-				if expRow, ok := expirations[tail]; ok {
-					row := make(map[string]time.Time, len(heads))
-					for head := range heads {
-						if exp, has := expRow[head]; has {
-							row[head] = exp
-						}
-					}
-					if len(row) > 0 {
-						trimmed[tail] = row
-					}
-				}
-			}
-			expirations = trimmed
 			optimizeDur = time.Since(optStart)
 			phase = "response"
 		}
