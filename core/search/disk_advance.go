@@ -140,6 +140,10 @@ func (p *diskAdvancePlan) prepare() error {
 		if err := p.writeTerm(token, plan); err != nil {
 			return err
 		}
+		// The final encoded rows stay in the atomic batch plan. The forward
+		// references and decoded posting blocks belonged only to this term.
+		delete(p.terms, token)
+		p.bytes -= plan.scratchBytes
 	}
 	for class, stats := range q.stats {
 		for field, s := range stats {
@@ -199,18 +203,19 @@ func (p *diskAdvancePlan) removeDocument(id uint64) error {
 		if err != nil || int(suffix.Class) >= numTokenClasses || suffix.Term == "" {
 			return diskInvalid("malformed forward term reference")
 		}
-		d := diskDecoder{data: row.Value}
-		posting := decodeDiskPosting(&d)
-		if !d.success() {
-			return diskInvalid("malformed forward posting")
-		}
 		if err := p.row(row.Key, nil, true); err != nil {
 			return err
 		}
 		token := Token{Class: TokenClass(suffix.Class), Term: suffix.Term}
-		if err := p.removePosting(token, id, posting); err != nil {
+		term := p.term(token)
+		// A queued reference includes the encoded posting and room for the
+		// slice's backing array to grow.
+		size := 64 + len(row.Value)
+		if err := p.reserve(size); err != nil {
 			return err
 		}
+		term.scratchBytes += size
+		term.removals = append(term.removals, diskPostingRemoval{id: id, forward: bytes.Clone(row.Value)})
 	}
 	return nil
 }

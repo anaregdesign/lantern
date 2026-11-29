@@ -154,3 +154,48 @@ func TestAdvanceDiskBasePublishesOneCompleteCut(t *testing.T) {
 	}
 
 }
+
+func TestAdvanceDiskBaseBoundsSharedPostingBlockMemory(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	source := diskTestSource()
+	analyzer := NewAnalyzer(nil, UnicodeTokenizer{}, nil)
+	// Every term occupies one full block. Updating one document must fit the
+	// bounded plan even when those unrelated blocks cannot all fit in memory.
+	terms := make([]string, 96)
+	for i := range terms {
+		terms[i] = fmt.Sprintf("term%03d", i)
+	}
+	shared := strings.Join(terms, " ")
+	docs := make([]DiskDocument, diskPostingBlockDocs)
+	for i := range docs {
+		docs[i] = DiskDocument{Key: fmt.Sprintf("doc%03d", i), Document: Text(shared)}
+	}
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer, WithPositions()); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, WithPositions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := source
+	next.Sequence++
+	next.Digest[0]++
+	changes := []DiskDocument{{Key: docs[0].Key, Document: Text(shared + " changed")}}
+	commits := db.Stats().WriteCommits
+	updated, err := idx.AdvanceDiskBase(ctx, next, diskTestDocuments(changes), Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameDiskSource(updated.Source(), next) || updated.BaseID() != idx.BaseID() || db.Stats().WriteCommits != commits+1 {
+		t.Fatal("shared postings did not advance in a single commit")
+	}
+	hits, _, err := updated.Search(ctx, "changed", 2, nil, MatchOptions{}, false, Budget{})
+	if err != nil || len(hits) != 1 || hits[0].ID != docs[0].Key {
+		t.Fatalf("search for changed document returned %v, %v", hits, err)
+	}
+}

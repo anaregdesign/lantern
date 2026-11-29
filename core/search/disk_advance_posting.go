@@ -11,8 +11,14 @@ import (
 )
 
 type diskTermRewrite struct {
-	blocks  map[uint64]*diskRewriteBlock
-	removed uint64
+	blocks       map[uint64]*diskRewriteBlock
+	removals     []diskPostingRemoval
+	scratchBytes int
+}
+
+type diskPostingRemoval struct {
+	id      uint64
+	forward []byte
 }
 
 type diskRewriteBlock struct {
@@ -51,9 +57,11 @@ func (p *diskAdvancePlan) rawBlock(token Token, term *diskTermRewrite, id uint64
 		if err != nil {
 			return nil, err
 		}
-		if err := p.reserve(192*len(postings) + len(row.Value)); err != nil {
+		size := 192*len(postings) + len(row.Value)
+		if err := p.reserve(size); err != nil {
 			return nil, err
 		}
+		term.scratchBytes += size
 		block := &diskRewriteBlock{start: start, postings: postings}
 		term.blocks[start] = block
 		return block, nil
@@ -88,9 +96,14 @@ func decodeRewriteBlock(value []byte, start, largest uint64) ([]diskPosting, err
 	return postings, nil
 }
 
-func (p *diskAdvancePlan) removePosting(token Token, id uint64, forward diskPosting) error {
+func (p *diskAdvancePlan) removePosting(token Token, term *diskTermRewrite, removal diskPostingRemoval) error {
 	q := p.query
-	term := p.term(token)
+	id := removal.id
+	d := diskDecoder{data: removal.forward}
+	forward := decodeDiskPosting(&d)
+	if !d.success() {
+		return diskInvalid("malformed forward posting")
+	}
 	block, err := p.rawBlock(token, term, id)
 	if err != nil {
 		return err
@@ -117,13 +130,17 @@ func (p *diskAdvancePlan) removePosting(token Token, id uint64, forward diskPost
 			}
 		}
 	}
-	term.removed++
 	block.postings = slices.Delete(block.postings, i, i+1)
 	return nil
 }
 
 func (p *diskAdvancePlan) writeTerm(token Token, term *diskTermRewrite) error {
 	q := p.query
+	for _, removal := range term.removals {
+		if err := p.removePosting(token, term, removal); err != nil {
+			return err
+		}
+	}
 	key := diskKey(p.footer.Base, diskTermRow, uint8(token.Class), token.Term)
 	value, err := q.read(key)
 	var meta diskTermValue
@@ -136,10 +153,11 @@ func (p *diskAdvancePlan) writeTerm(token Token, term *diskTermRewrite) error {
 			return err
 		}
 	}
-	if term.removed > meta.documents {
+	removed := uint64(len(term.removals))
+	if removed > meta.documents {
 		return diskInvalid("term document count underflow")
 	}
-	meta.documents -= term.removed
+	meta.documents -= removed
 	added := q.overlay.terms[token]
 	if added != nil {
 		if uint64(len(added.postings)) > math.MaxUint64-meta.documents {
