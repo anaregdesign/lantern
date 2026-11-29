@@ -938,7 +938,8 @@ func sweepCommunity[S comparable](seed S, maxSize int, touched []S, p, dw map[S]
 	var cut, vol float64
 	bestPhi := math.Inf(1)
 	bestLen := 0
-	phis := make([]float64, 0, limit)
+	var previousPhi float64
+	nonIncreasing, nonDecreasing := true, true
 	for i := 0; i < limit; i++ {
 		v := order[i]
 		members[v] = true
@@ -972,7 +973,15 @@ func sweepCommunity[S comparable](seed S, maxSize int, touched []S, p, dw map[S]
 		default:
 			phi = cut / denom
 		}
-		phis = append(phis, phi)
+		if i > 0 {
+			if phi > previousPhi {
+				nonIncreasing = false
+			}
+			if phi < previousPhi {
+				nonDecreasing = false
+			}
+		}
+		previousPhi = phi
 		if phi < bestPhi {
 			bestPhi = phi
 			bestLen = i + 1
@@ -984,7 +993,7 @@ func sweepCommunity[S comparable](seed S, maxSize int, touched []S, p, dw map[S]
 	// vertices to define a boundary, or a monotone conductance profile (no
 	// interior minimum to call the community edge).
 	selected := order[:max(bestLen, 1)]
-	if len(touched) < 3 || isMonotone(phis) {
+	if len(touched) < 3 || limit < 3 || nonIncreasing || nonDecreasing {
 		// Deterministic mass ranking: (p desc, key asc). The pq.Top helper
 		// breaks score ties arbitrarily, which would make tied memberships
 		// flap across runs — the sweep's determinism contract covers the
@@ -1008,26 +1017,6 @@ func sweepCommunity[S comparable](seed S, maxSize int, touched []S, p, dw map[S]
 	}
 
 	return selected, nil
-}
-
-// isMonotone reports whether the conductance profile has no interior
-// minimum: non-increasing throughout or non-decreasing throughout. A
-// monotone profile means the sweep never found a boundary — the caller
-// falls back to mass-ranked selection.
-func isMonotone(phis []float64) bool {
-	if len(phis) < 3 {
-		return true
-	}
-	nonInc, nonDec := true, true
-	for i := 1; i < len(phis); i++ {
-		if phis[i] > phis[i-1] {
-			nonInc = false
-		}
-		if phis[i] < phis[i-1] {
-			nonDec = false
-		}
-	}
-	return nonInc || nonDec
 }
 
 // lessKey is the deterministic tie-breaker for the sweep ordering: a total
