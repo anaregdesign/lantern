@@ -1173,7 +1173,11 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 				}
 			}
 			var err error
-			storedOperation, err = s.commitReplicatedStoredDelete(ctx, m)
+			if isAnyGraphAdd(m) {
+				storedOperation, err = s.commitReplicatedStoredAdd(ctx, pending)
+			} else {
+				storedOperation, err = s.commitReplicatedStoredDelete(ctx, m)
+			}
 			if err != nil {
 				return err
 			}

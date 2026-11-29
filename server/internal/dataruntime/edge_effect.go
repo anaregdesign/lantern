@@ -1,11 +1,15 @@
 package dataruntime
 
 import (
+	"context"
+	"errors"
 	"fmt"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
 // No endpoint capacity is consumed by an immutable Edge-only effect.
@@ -37,6 +41,141 @@ func (s *Executor) applyLocalEdgeAdd(items []graphcache.EdgeItem[string], ts hlc
 		admission = &graphcache.WriteAdmission{RequireLiveEndpoints: true}
 	}
 	return s.cache.AddEdgesWithAdmission(items, ts, admission)
+}
+
+func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, error) {
+	var admission *graphcache.WriteAdmission
+	if s.dataAuthorization {
+		admission = &graphcache.WriteAdmission{RequireLiveEndpoints: true}
+	}
+	results, retained, err := s.tryPublishStoredEdgeAppend(ctx, m, items, ts, admission)
+	if retained != nil {
+		return nil, s.retainLocalGraphPublicationLocked(retained.GraphMutation(), retained, nil, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if results != nil {
+		if s.onAppend != nil {
+			s.onAppend()
+		}
+		return results, nil
+	}
+	results, err = s.cache.AddEdgesWithAdmission(items, ts, admission)
+	if err != nil {
+		return nil, writeError(err)
+	}
+	return results, s.publishLocalGraphAddLocked(m, results)
+}
+
+// Callers already own the serving cut. A definite WAL rejection leaves the
+// original accepted effect applied for append-only repair. An uncertain
+// publication fences the runtime and must be reconciled from storage.
+func (s *Executor) tryPublishStoredEdgeAppend(
+	ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission,
+) (graphcache.EdgeAddOutcomes, *graphAddEffectEnvelope, error) {
+	if len(items) != 1 {
+		return nil, nil, nil
+	}
+	graph := s.storedEdgeGraphLocked()
+	if graph == nil {
+		return nil, nil, nil
+	}
+	s.receiptOriginCutMu.Lock()
+	defer s.receiptOriginCutMu.Unlock()
+	publication := stagedPublication{service: s}
+	defer publication.failClosedOnPanic()
+	stage, err := graph.TryStoredEdgeAppend(context.WithoutCancel(ctx), items[0], ts, admission)
+	if err != nil {
+		return nil, nil, writeError(err)
+	}
+	if stage == nil {
+		return nil, nil, nil
+	}
+	defer stage.Abort()
+	results := stage.Result()
+	effect, err := newGraphAddEffectEnvelope(m, results)
+	if err != nil {
+		return nil, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("staged Edge Add evidence: %w", err))
+	}
+	origin, ok := s.origins.stageNext(hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
+	if !ok {
+		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("staged Edge Add could not reserve its origin sequence"))
+	}
+	defer origin.Abort()
+	err = publication.commit(effect, ts, nil, stage.Commit, origin, stage)
+	if err == nil {
+		return results, nil, nil
+	}
+	if s.receiptCommitFaulted {
+		return nil, nil, err
+	}
+	if retainErr := stage.RetainStoredEdgeAppend(); retainErr != nil {
+		s.markReceiptCommitFaultLocked()
+		return nil, nil, connect.NewError(connect.CodeUnavailable, errors.Join(err, retainErr))
+	}
+	stage.Commit()
+	return nil, effect, err
+}
+
+func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendingMutation) (string, error) {
+	m := pending.mutation
+	if plural := m.GetOp().GetAddEdges(); plural != nil && len(plural.GetEdges()) != 1 {
+		return "", nil
+	}
+	name, items := replicatedEdgeAddItems(m)
+	results, retained, err := s.tryPublishStoredEdgeAppend(ctx, m, items, hlcFromProto(m.GetHlc()), nil)
+	if retained != nil {
+		pending.applied = true
+		pending.opName = name
+		pending.walOp = retained
+		s.markPublicationFault(pending)
+		return "", connect.NewError(connect.CodeUnavailable,
+			fmt.Errorf("replication: relay log append for origin %x seq %d: %w", m.GetOrigin(), m.GetSeq(), err))
+	}
+	if results != nil {
+		return name, nil
+	}
+	return "", err
+}
+
+func replicatedEdgeAddItems(m *pb.Mutation) (string, []graphcache.EdgeItem[string]) {
+	op := m.GetOp()
+	var name string
+	var edges []*pb.Edge
+	var ids [][]byte
+	switch arm := op.GetOp().(type) {
+	case *pb.MutationOp_AddEdge:
+		edge := arm.AddEdge.GetEdge()
+		if edge == nil {
+			return "", nil
+		}
+		name, edges, ids = "AddEdge", []*pb.Edge{edge}, [][]byte{arm.AddEdge.GetContribId()}
+	case *pb.MutationOp_AddEdges:
+		name, edges, ids = "AddEdges", arm.AddEdges.GetEdges(), arm.AddEdges.GetContribIds()
+	default:
+		return "", nil
+	}
+	items := make([]graphcache.EdgeItem[string], 0, len(edges))
+	for index, edge := range edges {
+		if edge == nil {
+			continue
+		}
+		var id graphcache.ContribID
+		if index < len(ids) {
+			id = contribIDFromBytes(ids[index])
+		}
+		if id.IsZero() {
+			// Use the original wire index even when nil slots were skipped.
+			id = contribIDFor(m.GetOrigin(), m.GetSeq(), uint16(index))
+		}
+		items = append(items, graphcache.EdgeItem[string]{
+			NoEndpointCreation: op.GetNoEndpointCreation(),
+			Tail:               edge.GetTail(), Head: edge.GetHead(), Weight: edge.GetWeight(),
+			Expiration: prototime.Expiration(edge.GetExpiration()), ContribID: id,
+		})
+	}
+	return name, items
 }
 
 func edgeEffectMayCreateEndpoints(op *pb.MutationOp) bool {

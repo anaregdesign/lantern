@@ -14,7 +14,7 @@ import (
 
 // A graph-first mutation can still own an applied postimage missing from the
 // durable cut. Preserve the applied-view path until its exact append repairs it.
-func (s *Executor) storedEdgeDeleteGraphLocked() *graphcache.GraphCache[string, *pb.Vertex] {
+func (s *Executor) storedEdgeGraphLocked() *graphcache.GraphCache[string, *pb.Vertex] {
 	if s.log == nil || s.runtime == nil || s.runtime.tarp == nil {
 		return nil
 	}
@@ -97,7 +97,7 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 	if s.tombstoneTTL <= 0 {
 		return "", nil
 	}
-	graph := s.storedEdgeDeleteGraphLocked()
+	graph := s.storedEdgeGraphLocked()
 	if graph == nil {
 		return "", nil
 	}

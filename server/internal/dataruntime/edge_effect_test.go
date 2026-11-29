@@ -1,15 +1,151 @@
 package dataruntime
 
 import (
-	"connectrpc.com/connect"
 	"context"
 	"errors"
-	"github.com/anaregdesign/lantern/core/graphcache"
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"google.golang.org/protobuf/types/known/timestamppb"
+	"slices"
 	"testing"
 	"time"
+
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestStoredSingleAddRetainsSourceAcrossDefiniteWALRejection(t *testing.T) {
+	for _, viaPeer := range []bool{false, true} {
+		name := "local"
+		if viaPeer {
+			name = "peer"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+			s.WithTombstoneTTL(time.Hour)
+			seedStoredContributionDelete(t, s)
+
+			id := graphcache.ContribID{0x83}
+			add := &pb.AddEdgeRequest{
+				Edge:      &pb.Edge{Tail: "tail", Head: "head", Weight: 7},
+				ContribId: id[:],
+			}
+			origin := rt.clock.NodeID()
+			seq := s.LocalSeq(origin) + 1
+			stamp := time.Unix(0, rt.clock.Now().WallNs)
+			if viaPeer {
+				origin = hlc.NodeID{0x91}
+				seq = 1
+			}
+			remote := &pb.Mutation{
+				Origin: origin[:], Seq: seq, Hlc: newHLC(stamp.UnixNano()+1, origin),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: add}},
+			}
+
+			stage := rt.tarp.stage
+			attempts := 0
+			rejection := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("reject Add before publication")}
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if _, ok := writer.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); !ok {
+					t.Fatal("single Add bypassed the staged WAL writer")
+				}
+				attempts++
+				if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				return rejection
+			}
+			var err error
+			if viaPeer {
+				err = s.ApplyMutation(ctx, remote)
+			} else {
+				_, err = s.AddEdge(ctx, add)
+			}
+			rt.tarp.stage = stage
+			if !errors.Is(err, rejection) || connect.CodeOf(err) != connect.CodeUnavailable ||
+				attempts != 1 || s.LocalSeq(origin) != seq-1 || s.publicationFaultCount != 1 {
+				t.Fatalf("definite Add failure = %v, attempts=%d seq=%d faults=%d", err, attempts, s.LocalSeq(origin), s.publicationFaultCount)
+			}
+			pending := s.pendingLocalMutation
+			if viaPeer {
+				pending = s.pendingMutations[origin][seq]
+			}
+			if pending == nil || !pending.applied {
+				t.Fatalf("missing exact applied Add for repair: %+v", pending)
+			}
+			assertStoredContributionWeight(t, rt, 12)
+
+			// A different origin may edit this bucket before the Add is
+			// repaired. The already applied Source must be visible to it.
+			want := float32(12)
+			if viaPeer {
+				edges := rt.graph.SnapshotEdges()
+				if len(edges) != 1 || !slices.ContainsFunc(edges[0].Contributions, func(source graphcache.SnapshotContribution) bool {
+					return source.ContribID == id && source.Weight == 7
+				}) {
+					t.Fatalf("applied peer view lost the exact pending Source: %+v", edges)
+				}
+				deletingPeer := hlc.NodeID{0x92}
+				deletion := &pb.Mutation{
+					Origin: deletingPeer[:], Seq: 1,
+					Hlc:                 newHLC(stamp.Add(time.Millisecond).UnixNano(), deletingPeer),
+					TombstoneExpiration: timestamppb.New(stamp.Add(time.Hour)),
+					Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContribution{DeleteEdgeContribution: &pb.DeleteEdgeContributionRequest{
+						Tail: "tail", Head: "head", ContribId: id[:],
+					}}},
+				}
+				if err := s.ApplyMutation(ctx, deletion); err != nil {
+					t.Fatal(err)
+				}
+				want = 5
+				assertStoredContributionWeight(t, rt, want)
+				for range 2 {
+					if err := s.ApplyMutation(ctx, remote); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "unrelated"}}); err != nil {
+					t.Fatal(err)
+				}
+				retry, err := s.AddEdge(ctx, add)
+				if err != nil || retry.GetEffectiveWeight() != want {
+					t.Fatalf("deduplicated Add = %v, %v", retry, err)
+				}
+			}
+			if s.publicationFaultCount != 0 {
+				t.Fatalf("repair left %d publication faults", s.publicationFaultCount)
+			}
+			finalSeq := s.LocalSeq(origin)
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt, s = newStagedGraphFirstVertexRuntime(t, dir)
+			if s.LocalSeq(origin) != finalSeq {
+				t.Fatalf("reopened origin = %d, want %d", s.LocalSeq(origin), finalSeq)
+			}
+			assertStoredContributionWeight(t, rt, want)
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				row, found, err := rows.GetSource(snap, gen, graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}, graphstore.SourceID{ContribID: id})
+				if err == nil && (found == viaPeer || found && (row.Weight != 7 || !row.HLC.Equal(hlcFromProto(pending.mutation.GetHlc())))) {
+					t.Fatalf("reopened Source = %+v, found=%t, deleted=%t", row, found, viaPeer)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func TestEdgeOnlyOriginConstraints(t *testing.T) {
 	for _, method := range []string{"Add", "Put"} {
