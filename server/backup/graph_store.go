@@ -30,6 +30,10 @@ const privateGraphBackupFormat = "lantern-graph-store-1"
 const cutFile = "cut.json"
 const nativeImage = "image"
 
+// ErrPublicationUncertain means a point was renamed into place but syncing
+// the parent directory failed. Inspect the returned point ID before retrying.
+var ErrPublicationUncertain = errors.New("backup: recovery point publication is uncertain")
+
 type graphStoreCut struct {
 	Format          string
 	Instance        string
@@ -182,7 +186,7 @@ func (b *Backupper) backupGraphStore(ctx context.Context, source string, policy 
 	if err = errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
 		return stats, err
 	}
-	if err = privatefile.SyncDirectory(stage); err != nil {
+	if err = b.fs.syncPointDir(stage); err != nil {
 		return stats, err
 	}
 	size, err := graphPointBytes(ctx, stage)
@@ -196,43 +200,76 @@ func (b *Backupper) backupGraphStore(ctx context.Context, source string, policy 
 	if _, err = renameReceiptBackupExclusive(stage, final); err != nil {
 		return stats, err
 	}
-	if err = privatefile.SyncDirectory(b.cfg.Dir); err != nil {
-		return stats, err
+	stats.PointID = id
+	if err = b.fs.syncPointDir(b.cfg.Dir); err != nil {
+		return stats, fmt.Errorf("%w for %s: %w", ErrPublicationUncertain, tick, err)
 	}
 	stats.Bytes, stats.Members = size, 2
 	if b.metrics != nil {
 		b.metrics.observeBackup(stats, b.now().Sub(start), b.now())
 	}
 	b.logger.Info("backup: wrote private graph storage recovery point", "source", source, "point", tick, "tick_id", tick, "started_unix_ns", start.UnixNano(), "finished_unix_ns", b.now().UnixNano(), "bytes", size, "cut_sha256", fmt.Sprintf("%x", sha256.Sum256(raw)), "local_seq", cut.Application.LocalSeq, "took", b.now().Sub(start))
-	// Only independently verified, complete points owned by this node can
-	// count towards retention or be selected for removal.
-	if policy.Config.Retain > 0 && len(points) >= policy.Config.Retain {
-		keep := policy.Config.Retain - 1 // new point is valid and already published
-		for _, point := range points {
-			dir := filepath.Join(b.cfg.Dir, point.name)
-			old, _, _, e := loadGraphPoint(ctx, dir, b.cfg.InstanceID, point.id, b.cfg.NamespaceFormat)
-			if e != nil {
-				if err := ctx.Err(); err != nil {
-					return stats, err
-				}
-				continue
-			}
-			if old.Application.NodeID != b.graphStore.NodeID() {
-				continue
-			}
-			if keep > 0 {
-				keep--
-				continue
-			}
-			if err = os.RemoveAll(dir); err != nil {
-				return stats, err
-			}
-			if err = privatefile.SyncDirectory(b.cfg.Dir); err != nil {
-				return stats, err
-			}
+	if retain := policy.Config.Retain; retain > 0 && len(points) >= retain {
+		stats.RetentionError = b.pruneGraphPoints(ctx, points, retain-1)
+		if stats.RetentionError != nil {
+			b.logger.Warn("backup: retention failed after publication", "point", tick, "err", stats.RetentionError)
 		}
 	}
 	return stats, nil
+}
+
+// RetryRetention applies the current retention policy to existing recovery
+// points without capturing a new image. Publication and cleanup share the same
+// attempt guard.
+func (b *Backupper) RetryRetention(ctx context.Context) error {
+	if b == nil || b.graphStore == nil {
+		return ErrProductionUnavailable
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case b.attempt <- struct{}{}:
+	}
+	defer func() { <-b.attempt }()
+	retain := b.Production().Config.Retain
+	if retain == 0 {
+		return ctx.Err()
+	}
+	points, err := b.graphPoints(ctx)
+	if err != nil || len(points) == 0 {
+		return err
+	}
+	// Also make durable any earlier deletion whose directory sync failed.
+	if err := b.fs.syncPointDir(b.cfg.Dir); err != nil {
+		return err
+	}
+	return b.pruneGraphPoints(ctx, points, retain)
+}
+
+// Only independently verified, complete points owned by this node can count
+// toward retention or be removed. Points are ordered newest first.
+func (b *Backupper) pruneGraphPoints(ctx context.Context, points []graphPoint, keep int) error {
+	for _, point := range points {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dir := filepath.Join(b.cfg.Dir, point.name)
+		old, _, _, err := loadGraphPoint(ctx, dir, b.cfg.InstanceID, point.id, b.cfg.NamespaceFormat)
+		if err != nil || old.Application.NodeID != b.graphStore.NodeID() {
+			continue
+		}
+		if keep > 0 {
+			keep--
+			continue
+		}
+		if err := b.fs.removePoint(dir); err != nil {
+			return err
+		}
+		if err := b.fs.syncPointDir(b.cfg.Dir); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 func graphPointBytes(ctx context.Context, root string) (int64, error) {

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/anaregdesign/lantern/core/privatefile"
 )
 
 const (
@@ -22,14 +24,19 @@ type receiptBackupReadDir interface {
 	Close() error
 }
 type receiptBackupFS struct {
-	mkdir   func(string, os.FileMode) error
-	openDir func(string) (receiptBackupReadDir, error)
-	lstat   func(string) (os.FileInfo, error)
-	syncDir func(string) error
+	mkdir        func(string, os.FileMode) error
+	openDir      func(string) (receiptBackupReadDir, error)
+	lstat        func(string) (os.FileInfo, error)
+	syncDir      func(string) error
+	syncPointDir func(string) error
+	removePoint  func(string) error
 }
 
 func newReceiptBackupFS() receiptBackupFS {
-	return receiptBackupFS{mkdir: os.Mkdir, openDir: func(path string) (receiptBackupReadDir, error) { return os.Open(path) }, lstat: os.Lstat, syncDir: syncReceiptBackupDirectory}
+	return receiptBackupFS{
+		mkdir: os.Mkdir, openDir: func(path string) (receiptBackupReadDir, error) { return os.Open(path) },
+		lstat: os.Lstat, syncDir: syncReceiptBackupDirectory, syncPointDir: privatefile.SyncDirectory, removePoint: os.RemoveAll,
+	}
 }
 
 func (b *Backupper) ensureReceiptBackupDirectory() error {
