@@ -177,7 +177,7 @@ func (reader *tarpDiskSearchReader) capture(ctx context.Context, db *graphstore.
 	for _, rank := range ranked {
 		hit := &pb.SearchHit{Key: rank.ID, Score: rank.Score, ProjectionStatus: pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_KEY_SCORE}
 		if spec.Projection == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX {
-			vertex, found, err := input.rows.VertexAt(view.Snapshot, view.Generation, rank.ID, now)
+			vertex, found, err := input.rows.VertexAt(view.Rows(), rank.ID, now)
 			if err != nil {
 				result.BackendError = err
 				return result

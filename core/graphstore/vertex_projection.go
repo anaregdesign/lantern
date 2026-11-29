@@ -79,28 +79,11 @@ func (r *Rows[K, V]) VerifiedVertexBytes(ctx context.Context, snap *tarp.Snapsho
 			yield(zero, err)
 			return
 		}
-		watermark, err := familyPrefix(gen, vertexExpiryFamily)
-		if err != nil {
+		if err := verifyGraphFamilyBounds(ctx, snap, gen, first); err != nil {
 			yield(zero, err)
 			return
 		}
-		// The expiry watermark is the last graph family and owns one exact
-		// key. Reject undeclared families and any suffix on that key.
-		header := prefixBounds(first[:len(first)-1])
 		vertices, metadata := prefixBounds(first), prefixBounds(projection)
-		for _, bound := range []scanBounds{{header.lower, vertices.lower}, {append(bytes.Clone(watermark), 0), header.upper}} {
-			for _, err := range snap.KeysRange(ctx, bound.lower, bound.upper) {
-				if err == nil {
-					err = fmt.Errorf("%w: unknown graph row family", ErrInvalidRow)
-				}
-				yield(zero, err)
-				return
-			}
-		}
-		if _, err := VertexExpiryWatermark(ctx, snap, gen); err != nil {
-			yield(zero, err)
-			return
-		}
 		next, stop := iter.Pull2(snap.ScanRange(ctx, metadata.lower, metadata.upper))
 		defer stop()
 		for row, err := range snap.ScanRange(ctx, vertices.lower, vertices.upper) {
@@ -141,6 +124,25 @@ func (r *Rows[K, V]) VerifiedVertexBytes(ctx context.Context, snap *tarp.Snapsho
 			yield(zero, fmt.Errorf("%w: unowned vertex projection", ErrInvalidRow))
 		}
 	}
+}
+
+// The expiry watermark owns the final exact key in the graph row range.
+func verifyGraphFamilyBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64, first []byte) error {
+	watermark, err := familyPrefix(gen, vertexExpiryFamily)
+	if err != nil {
+		return err
+	}
+	header := prefixBounds(first[:len(first)-1])
+	for _, bound := range []scanBounds{{header.lower, first}, {append(watermark, 0), header.upper}} {
+		for _, err := range snap.KeysRange(ctx, bound.lower, bound.upper) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: unknown graph row family", ErrInvalidRow)
+		}
+	}
+	_, err = VertexExpiryWatermark(ctx, snap, gen)
+	return err
 }
 
 // VerifiedVertices is the recovery traversal. Each verified payload is

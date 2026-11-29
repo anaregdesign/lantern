@@ -240,7 +240,7 @@ type ReadView struct {
 	Revision   uint64
 	Snapshot   *tarp.Snapshot
 	db         *DB
-	generation uint64
+	rows       GenerationRows
 	closeOnce  sync.Once
 	closeErr   error
 }
@@ -270,7 +270,7 @@ func (db *DB) Read() (*ReadView, error) {
 		return nil, ErrInvalidManifest
 	}
 	db.pins[cut.active]++
-	return &ReadView{Generation: cut.active, Revision: cut.revision, Snapshot: snap, db: db, generation: cut.active}, nil
+	return &ReadView{Generation: cut.active, Revision: cut.revision, Snapshot: snap, db: db, rows: GenerationRows{snapshot: snap, generation: cut.active}}, nil
 }
 
 // WithCommittedSnapshot borrows the atomically selected generation and rows.
@@ -287,14 +287,14 @@ func (db *DB) WithCommittedSnapshot(read func(uint64, *tarp.Snapshot) error) err
 // Close releases the Tarp read view and its generation reclamation pin.
 func (v *ReadView) Close() error {
 	v.closeOnce.Do(func() {
-		v.closeErr = v.Snapshot.Close()
+		v.closeErr = v.rows.snapshot.Close()
 		v.db.pinMu.Lock()
 		defer v.db.pinMu.Unlock()
-		v.db.pins[v.generation]--
-		if v.db.pins[v.generation] == 0 {
-			delete(v.db.pins, v.generation)
-			if v.db.retiredPins[v.generation] {
-				delete(v.db.retiredPins, v.generation)
+		v.db.pins[v.rows.generation]--
+		if v.db.pins[v.rows.generation] == 0 {
+			delete(v.db.pins, v.rows.generation)
+			if v.db.retiredPins[v.rows.generation] {
+				delete(v.db.retiredPins, v.rows.generation)
 				v.db.requestReclamation()
 			}
 		}

@@ -1,0 +1,171 @@
+package graphstore
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+)
+
+func TestGenerationInspectBindsBothImagesToOneSnapshot(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(w Writer, id uint64, value string) error {
+		w.Put(append(ServicePrefix(id), 1), []byte(value))
+		return rows.PutVertex(w, id, "same", Vertex[string]{Value: value})
+	}
+	if err := db.Update(func(id uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error { return write(w, id, "old") }); err != nil {
+		t.Fatal(err)
+	}
+	g, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Abort()
+	if err := g.Apply(func(id uint64, w Writer) error { return write(w, id, "candidate") }); err != nil {
+		t.Fatal(err)
+	}
+	stopped := errors.New("visitor stopped")
+	var borrowed GenerationRows
+	err = g.Inspect(ctx, func(active, staged GenerationRows) error {
+		borrowed = staged
+		if active.snapshot != staged.snapshot || active.ID() == staged.ID() || len(db.pins) != 1 || db.pins[active.ID()] != 1 {
+			t.Fatalf("inspection did not share a single Snapshot: active=%d staged=%d pins=%v", active.ID(), staged.ID(), db.pins)
+		}
+		// The inspector does not own the writer gate. Both the active update
+		// and reclamation of the now-abandoned candidate can finish mid-scan.
+		if err := db.Update(func(id uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error { return write(w, id, "later") }); err != nil {
+			return err
+		}
+		if err := g.Publish(ctx, nil); !errors.Is(err, ErrGenerationChanged) {
+			t.Fatalf("stale publication = %v", err)
+		}
+		g.Abort()
+		if err := db.Reclaim(ctx); err != nil {
+			return err
+		}
+		for view, want := range map[GenerationRows]string{active: "old", staged: "candidate"} {
+			v, live, err := rows.VertexAt(view, "same", time.Time{})
+			if err != nil || !live || v != want {
+				t.Fatalf("Vertex at generation %d = %q, live=%v, err=%v", view.ID(), v, live, err)
+			}
+			raw, err := view.ServiceRecord(1)
+			if err != nil || string(raw) != want {
+				t.Fatalf("service record = %q, %v", raw, err)
+			}
+			var previous []byte
+			count := 0
+			for row, err := range view.Records(ctx) {
+				if err != nil || bytes.Compare(previous, row.Key) >= 0 || !bytes.Equal(row.Key[1:9], ServicePrefix(view.ID())[1:]) {
+					t.Fatalf("unscoped or unordered row %x, %v", row.Key, err)
+				}
+				previous = bytes.Clone(row.Key)
+				count++
+			}
+			if count != 3 {
+				t.Fatalf("generation %d returned %d records", view.ID(), count)
+			}
+		}
+		return stopped
+	})
+	if !errors.Is(err, stopped) || len(db.pins) != 0 {
+		t.Fatalf("inspection = %v, remaining pins %v", err, db.pins)
+	}
+	if _, err := borrowed.ServiceRecord(1); !errors.Is(err, tarp.ErrClosed) {
+		t.Fatalf("read after inspection = %v", err)
+	}
+	if err := g.Inspect(ctx, nil); !errors.Is(err, ErrGenerationClosed) {
+		t.Fatalf("inspection after abort = %v", err)
+	}
+}
+
+func TestGenerationRowsVerifyStagedGraphMetadata(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	for _, tc := range []struct {
+		name   string
+		family byte
+		value  []byte
+		suffix bool
+		remove bool
+	}{
+		{name: "ready"},
+		{name: "missing incoming", family: incomingEdgeFamily, remove: true},
+		{name: "missing order", family: sourceOrderFamily, remove: true},
+		{name: "missing topology", family: topologyFamily, remove: true},
+		{name: "corrupt incoming", family: incomingEdgeFamily, value: []byte{1}},
+		{name: "corrupt order", family: sourceOrderFamily, value: []byte{1}},
+		{name: "corrupt topology", family: topologyFamily, value: []byte{1}},
+		{name: "corrupt watermark", family: vertexExpiryFamily, value: []byte{1}},
+		{name: "extra watermark", family: vertexExpiryFamily, suffix: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer g.Abort()
+			if err := g.Apply(func(id uint64, w Writer) error {
+				for _, f := range []byte{incomingEdgeFamily, sourceOrderFamily, topologyFamily} {
+					key, err := familyPrefix(id, f)
+					if err != nil {
+						return err
+					}
+					var value []byte
+					if f == topologyFamily {
+						value = encodeTopologyCounts(0, 0)
+					}
+					w.Put(key, value)
+				}
+				if tc.family != 0 {
+					key, err := familyPrefix(id, tc.family)
+					if err != nil {
+						return err
+					}
+					if tc.suffix {
+						key = append(key, 1)
+					}
+					if tc.remove {
+						w.Delete(key)
+					} else {
+						w.Put(key, tc.value)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			writes := db.raw.Stats().WriteCommits
+			err = g.Inspect(ctx, func(active, staged GenerationRows) error {
+				if err := active.VerifyGraphMetadata(ctx); !errors.Is(err, ErrInvalidRow) {
+					t.Fatalf("active empty graph readiness = %v", err)
+				}
+				return staged.VerifyGraphMetadata(ctx)
+			})
+			if (tc.family == 0 && err != nil) || (tc.family != 0 && !errors.Is(err, ErrInvalidRow)) || writes != db.raw.Stats().WriteCommits {
+				t.Fatalf("staged validation = %v, writes before/after=%d/%d", err, writes, db.raw.Stats().WriteCommits)
+			}
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			if err := g.Inspect(cancelled, nil); !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled inspection = %v", err)
+			}
+		})
+	}
+}

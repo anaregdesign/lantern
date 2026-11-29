@@ -95,23 +95,11 @@ func (s *Executor) commitTarpGraphSnapshot(ctx context.Context, check func() err
 	if err = stageTarpOrigins(ctx, target, origins); err != nil {
 		return err
 	}
-	view, err := r.db.Read()
+	base, err := r.inspectSnapshotGraph(ctx, target)
 	if err != nil {
 		return err
 	}
-	defer view.Close()
-	old, err := r.readCut(view.Snapshot, view.Generation)
-	if err != nil {
-		return err
-	}
-	if old.last >= math.MaxUint64-1 {
-		return mutationlog.ErrSeqExhausted
-	}
-	digest, err := tarpGenerationDigest(ctx, target.ID(), view.Snapshot, old.digest)
-	if err != nil {
-		return err
-	}
-	next := tarpRelayCut{first: old.last + 2, last: old.last + 1, origins: uint64(len(origins)), floor: s.clock.Now(), digest: digest}
+	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(len(origins)), floor: s.clock.Now(), digest: base.graphDigest}
 	err = target.Apply(func(gen uint64, b graphstore.Writer) error {
 		b.Put(tarpServiceKey(gen, tarpRelayManifest), next.encode(r.namespace))
 		return nil
@@ -119,7 +107,7 @@ func (s *Executor) commitTarpGraphSnapshot(ctx context.Context, check func() err
 	if err != nil {
 		return err
 	}
-	_, err = s.log.CommitPreparedBoundary(digest, next.floor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
+	_, err = s.log.CommitPreparedBoundary(base.graphDigest, next.floor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
@@ -131,7 +119,7 @@ func (s *Executor) commitTarpGraphSnapshot(ctx context.Context, check func() err
 			if err != nil {
 				return err
 			}
-			if active != view.Generation || actual != next {
+			if active != base.generation || actual != next {
 				return errors.New("Tarp snapshot publication cut changed")
 			}
 			return nil
@@ -143,23 +131,54 @@ func (s *Executor) commitTarpGraphSnapshot(ctx context.Context, check func() err
 	return err
 }
 
-func tarpGenerationDigest(ctx context.Context, gen uint64, snap *tarp.Snapshot, previous [32]byte) ([32]byte, error) {
+type tarpSnapshotBase struct {
+	generation  uint64
+	relay       tarpRelayCut
+	graphDigest [32]byte
+}
+
+// Both native installers validate the staged graph and its active relay base
+// on one physical Snapshot. Graph-only installs also hash the staged rows.
+// Receipt installs bind their independently verified combined baseline digest.
+func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore.Generation) (tarpSnapshotBase, error) {
+	var base tarpSnapshotBase
+	err := target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
+		base.generation = active.ID()
+		raw, err := active.ServiceRecord(tarpRelayManifest)
+		if err != nil {
+			return err
+		}
+		base.relay, err = decodeTarpRelayCut(raw, r.namespace, r.db.NodeID())
+		if err != nil {
+			return err
+		}
+		if base.relay.last >= math.MaxUint64-1 {
+			return mutationlog.ErrSeqExhausted
+		}
+		if err := staged.VerifyGraphMetadata(ctx); err != nil {
+			return err
+		}
+		if r.receiptPolicy == nil {
+			base.graphDigest, err = tarpGenerationDigest(ctx, staged, base.relay.digest)
+		}
+		return err
+	})
+	return base, err
+}
+
+func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, previous [32]byte) ([32]byte, error) {
 	h := sha256.New()
 	h.Write([]byte("Lantern Tarp Snapshot 1"))
 	h.Write(previous[:])
-	for _, domain := range []byte{'G', 'S'} {
-		prefix := binary.BigEndian.AppendUint64([]byte{domain}, gen)
-		lo, hi := tarp.PrefixRange(prefix)
-		for row, e := range snap.ScanRange(ctx, lo, hi) {
-			if e != nil {
-				return [32]byte{}, fmt.Errorf("hash Tarp snapshot: %w", e)
-			}
-			for _, part := range [][]byte{row.Key, row.Value} {
-				var size [8]byte
-				binary.BigEndian.PutUint64(size[:], uint64(len(part)))
-				h.Write(size[:])
-				h.Write(part)
-			}
+	for row, err := range rows.Records(ctx) {
+		if err != nil {
+			return [32]byte{}, fmt.Errorf("hash Tarp snapshot: %w", err)
+		}
+		for _, part := range [][]byte{row.Key, row.Value} {
+			var size [8]byte
+			binary.BigEndian.PutUint64(size[:], uint64(len(part)))
+			h.Write(size[:])
+			h.Write(part)
 		}
 	}
 	var digest [32]byte
@@ -282,23 +301,19 @@ type tarpReceiptInstall struct {
 
 func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker, release func(mutationlog.Entry)) error {
 	r := s.runtime.tarp
-	view, err := r.db.Read()
+	base, err := r.inspectSnapshotGraph(ctx, stage.target)
 	if err != nil {
+		if errors.Is(err, graphstore.ErrInvalidRow) || ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			// The hidden image was rejected before attempting the marker.
+			return &mutationlog.DefiniteWALAbort{Cause: err}
+		}
 		return err
-	}
-	defer view.Close()
-	previous, err := r.readCut(view.Snapshot, view.Generation)
-	if err != nil {
-		return err
-	}
-	if previous.last >= math.MaxUint64-1 {
-		return mutationlog.ErrSeqExhausted
 	}
 	raw, err := marshalReceiptBaselineMarker(marker)
 	if err != nil {
 		return err
 	}
-	cut := tarpRelayCut{receipts: true, first: previous.last + 2, last: previous.last + 1, origins: uint64(stage.originCount), floor: marker.RestoreFloor, digest: tarpEntryDigest(previous.digest, previous.last+1, raw)}
+	cut := tarpRelayCut{receipts: true, first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(stage.originCount), floor: marker.RestoreFloor, digest: tarpEntryDigest(base.relay.digest, base.relay.last+1, raw)}
 	stage.ledger.endpoint = marker.RotatedGeneration
 	stage.ledger.baselineDigest = marker.Digest
 	err = stage.target.Apply(func(gen uint64, b graphstore.Writer) error {
@@ -315,7 +330,7 @@ func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpRe
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}
 		}
 		err := stage.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
-			if active != view.Generation {
+			if active != base.generation {
 				return graphstore.ErrGenerationChanged
 			}
 			got, err := r.readCut(snap, staged)

@@ -102,11 +102,16 @@ func (r *tarpRelay) readCut(snap *tarp.Snapshot, gen uint64) (tarpRelayCut, erro
 }
 
 func readTarpRelayCut(snap *tarp.Snapshot, gen uint64, namespace string, node hlc.NodeID) (tarpRelayCut, error) {
-	var cut tarpRelayCut
 	raw, err := snap.Get(tarpServiceKey(gen, tarpRelayManifest))
 	if err != nil {
-		return cut, err
+		return tarpRelayCut{}, err
 	}
+	return decodeTarpRelayCut(raw, namespace, node)
+}
+
+func decodeTarpRelayCut(raw []byte, namespace string, node hlc.NodeID) (tarpRelayCut, error) {
+	var cut tarpRelayCut
+	var err error
 	binding := sha256.Sum256([]byte(namespace))
 	if len(raw) != 5+32+24+12+32+1 || raw[105] > 1 || string(raw[:5]) != "LNRR1" || !bytes.Equal(raw[5:37], binding[:]) {
 		return cut, errors.New("invalid Tarp relay manifest or namespace binding")

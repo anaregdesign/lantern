@@ -94,7 +94,7 @@ func (r graphRead) visitVertices(ctx context.Context, keys []string, visit func(
 		if err := ctx.Err(); err != nil {
 			return ctxToConnect(err)
 		}
-		v, found, err := r.rows.VertexAt(r.cut.Snapshot, r.cut.Generation, key, r.now)
+		v, found, err := r.rows.VertexAt(r.cut.Rows(), key, r.now)
 		if err != nil {
 			return graphReadError(err)
 		}

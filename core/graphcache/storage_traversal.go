@@ -104,7 +104,7 @@ func (r *StoredTraversal[V]) loadTopology() error {
 }
 
 func (r *StoredTraversal[V]) vertex(key string) (V, bool, error) {
-	return r.rows.VertexAtWithReadCharge(r.cut.Snapshot, r.cut.Generation, key, r.now, r.charge)
+	return r.rows.VertexAtWithReadCharge(r.cut.Rows(), key, r.now, r.charge)
 }
 
 // Traversal starts at a live seed and reaches each neighbor through a checked
