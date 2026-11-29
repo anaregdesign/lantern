@@ -314,24 +314,30 @@ func TestSnapshotTailReplayPreservesPeerCursorAndGenerationGuards(t *testing.T) 
 }
 
 func TestSnapshotTailReplayDoesNotRenewOriginalDeadline(t *testing.T) {
-	fixture := newSnapshotTailReplayFixture(t, 2*maxSnapshotTailEntries)
-	auth := newSnapshotTailAdmissionFixture(t, 1)
-	original, _ := auth.context(t, 0, 2*time.Second)
-	token, header, tail := reserveSnapshotTail(t, fixture.replica, original)
-	appendSnapshotTailReplayWrites(t, fixture, maxSnapshotTailEntries+1)
-	requireSnapshotTailReplayStandby(t, tail)
-	select {
-	case <-original.Done():
-	case <-time.After(3 * time.Second):
-		t.Fatal("original finite Snapshot deadline did not expire")
-	}
-	current, _ := auth.context(t, 0, 10*time.Second)
-	claimed, err := snapshotTailReplayClaim(t, fixture, current, token, header, tail.fault)
-	if claimed != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("fresh admission renewed expired standby: claimed=%t err=%v", claimed != nil, err)
-	}
-	waitSnapshotTailStopped(t, tail)
-	assertSnapshotTailEmpty(t, fixture.replica)
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newSnapshotTailReplayFixture(t, 2*maxSnapshotTailEntries)
+		auth := newSnapshotTailAdmissionFixture(t, 1)
+		original, _ := auth.context(t, 0, 2*time.Second)
+		deadline, _ := original.Deadline()
+		token, header, tail := reserveSnapshotTail(t, fixture.replica, original)
+		// Build the actual queue overflow before allowing the original deadline to elapse.
+		appendSnapshotTailReplayWrites(t, fixture, maxSnapshotTailEntries+1)
+		requireSnapshotTailReplayStandby(t, tail)
+		if original.Err() != nil || !tail.deadline.Equal(deadline) {
+			t.Fatal("standby did not retain the live original deadline")
+		}
+		<-original.Done()
+		if !errors.Is(original.Err(), context.DeadlineExceeded) {
+			t.Fatalf("original Snapshot context ended with %v", original.Err())
+		}
+		current, _ := auth.context(t, 0, 10*time.Second)
+		claimed, err := snapshotTailReplayClaim(t, fixture, current, token, header, tail.fault)
+		if claimed != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("fresh admission renewed expired standby: claimed=%t err=%v", claimed != nil, err)
+		}
+		waitSnapshotTailStopped(t, tail)
+		assertSnapshotTailEmpty(t, fixture.replica)
+	})
 }
 
 func TestSnapshotTailReplayCannotRecoverClaimedQueueOverflow(t *testing.T) {
