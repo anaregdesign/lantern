@@ -122,17 +122,67 @@ func tarpMutationKeys(m *pb.Mutation) (graphcache.StorageKeys[string], error) {
 	return keys, nil
 }
 
-// Graph-only exact Vertex Delete publishes only the accepted positions from
-// the validated WAL envelope. Refreshing a rejected key from the applied
-// view could publish another origin's still-pending Vertex effect.
-func graphOnlyVertexDeleteStorageKeys(keys graphcache.StorageKeys[string], effect *graphDeleteEffectEnvelope) graphcache.StorageKeys[string] {
-	switch effect.GraphMutation().GetOp().GetOp().(type) {
+// Graph-only Put and exact Delete write only their accepted WAL positions.
+// Refreshing a rejected key from the applied graph could publish another
+// origin's pending update.
+func graphOnlyDeleteStorageKeys(keys graphcache.StorageKeys[string], effect *graphDeleteEffectEnvelope) graphcache.StorageKeys[string] {
+	switch mutation := effect.GraphMutation().GetOp().GetOp().(type) {
 	case *pb.MutationOp_DeleteVertex, *pb.MutationOp_DeleteVertices:
 		original := keys.Vertices
 		keys.Vertices = keys.Vertices[:0]
 		for _, index := range effect.AcceptedIndexes {
 			keys.Vertices = append(keys.Vertices, original[index])
 		}
+	case *pb.MutationOp_DeleteEdge:
+		keys.Edges = keys.Edges[:len(effect.AcceptedIndexes)]
+	case *pb.MutationOp_DeleteEdges:
+		// Storage keys omit nil wire slots. Use the original positions from
+		// the WAL rather than indexing into the compacted key slice.
+		keys.Edges = keys.Edges[:0]
+		for _, index := range effect.AcceptedIndexes {
+			if edge := mutation.DeleteEdges.GetEdges()[index]; edge != nil {
+				keys.Edges = append(keys.Edges, graphcache.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()})
+			}
+		}
 	}
 	return keys
+}
+
+func graphOnlyPutStorageKeys(keys graphcache.StorageKeys[string], effect *graphPutEffectEnvelope) (graphcache.StorageKeys[string], error) {
+	if len(effect.Accepted) == len(keys.Vertices)+len(keys.Edges) {
+		return keys, nil
+	}
+	if len(effect.Accepted) == 0 {
+		keys.Vertices, keys.Edges = keys.Vertices[:0], keys.Edges[:0]
+		return keys, nil
+	}
+	slots, err := graphPutSlots(effect.Mutation)
+	if err != nil {
+		return keys, err
+	}
+	if len(keys.Vertices) > 0 {
+		keys.Vertices = acceptedPutStorageKeys(keys.Vertices, slots, effect.Accepted)
+	} else {
+		keys.Edges = acceptedPutStorageKeys(keys.Edges, slots, effect.Accepted)
+	}
+	return keys, nil
+}
+
+func acceptedPutStorageKeys[K any](keys []K, slots []graphPutSlotKind, accepted []graphPutAcceptedEffect) []K {
+	selected := keys[:0]
+	compact := 0
+	for index, slot := range slots {
+		if len(accepted) == 0 {
+			break
+		}
+		if slot == graphPutSlotNil {
+			continue
+		}
+		if accepted[0].Index == uint32(index) {
+			selected = append(selected, keys[compact])
+			accepted = accepted[1:]
+		}
+		compact++
+	}
+	return selected
 }

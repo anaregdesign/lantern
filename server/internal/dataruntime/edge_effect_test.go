@@ -21,6 +21,86 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestDirtyPeerEdgeWritesDoNotPublishSupersededBucket(t *testing.T) {
+	t.Run("Put", func(t *testing.T) { checkDirtyPeerEdgeWriteIsolation(t, false) })
+	t.Run("Delete", func(t *testing.T) { checkDirtyPeerEdgeWriteIsolation(t, true) })
+}
+
+func checkDirtyPeerEdgeWriteIsolation(t *testing.T, deleting bool) {
+	t.Helper()
+	ctx := t.Context()
+	directory := t.TempDir()
+	rt, executor := newStagedGraphFirstVertexRuntime(t, directory)
+	executor.WithTombstoneTTL(time.Hour)
+	const tail, head, acceptedHead = "tail", "pending-head", "accepted-head"
+	if _, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: head, Weight: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: acceptedHead, Weight: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	owner, writer := hlc.NodeID{0x61}, hlc.NodeID{0x62}
+	stamp := rt.clock.Now().WallNs
+	pending := &pb.Mutation{Origin: owner[:], Seq: 1, Hlc: newHLC(stamp+2, owner), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: head, Weight: 7}}},
+	}}
+	original := rt.tarp.stage
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject first peer Put")}
+	rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		return rejected
+	}
+	err := executor.ApplyMutation(ctx, pending)
+	rt.tarp.stage = original
+	if !errors.Is(err, rejected) || executor.LocalSeq(owner) != 0 {
+		t.Fatalf("first Put = %v, origin %d", err, executor.LocalSeq(owner))
+	}
+	other := &pb.Mutation{Origin: writer[:], Seq: 1, Hlc: newHLC(stamp+1, writer), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_PutEdges{PutEdges: &pb.PutEdgesRequest{Edges: []*pb.Edge{
+			{Tail: tail, Head: head, Weight: 11}, nil, {Tail: tail, Head: acceptedHead, Weight: 3},
+		}}},
+	}}
+	if deleting {
+		other.TombstoneExpiration = timestamppb.New(time.Unix(0, stamp+1).Add(time.Minute))
+		other.Op.Op = &pb.MutationOp_DeleteEdges{DeleteEdges: &pb.DeleteEdgesRequest{Edges: []*pb.EdgeKey{
+			{Tail: tail, Head: head}, {Tail: tail, Head: acceptedHead},
+		}}}
+	}
+	if err := executor.ApplyMutation(ctx, other); err != nil || executor.LocalSeq(writer) != 1 || executor.LocalSeq(owner) != 0 {
+		t.Fatalf("second peer write = %v, origins %d/%d", err, executor.LocalSeq(writer), executor.LocalSeq(owner))
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, executor = newStagedGraphFirstVertexRuntime(t, directory)
+	if executor.LocalSeq(writer) != 1 || executor.LocalSeq(owner) != 0 {
+		t.Fatalf("reopened origins %d/%d", executor.LocalSeq(writer), executor.LocalSeq(owner))
+	}
+	checkEdge := func(target string, weight float32) {
+		t.Helper()
+		edge, err := executor.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: target})
+		if err != nil || edge.GetEdge().GetWeight() != weight {
+			t.Fatalf("Edge %q = %v, %v, want %g", target, edge, err, weight)
+		}
+	}
+	checkAccepted := func() {
+		t.Helper()
+		if deleting {
+			if _, err := executor.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: acceptedHead}); connect.CodeOf(err) != connect.CodeNotFound {
+				t.Fatalf("accepted Edge Delete = %v", err)
+			}
+			return
+		}
+		checkEdge(acceptedHead, 3)
+	}
+	checkEdge(head, 2)
+	checkAccepted()
+	if err := executor.ApplyMutation(ctx, pending); err != nil || executor.LocalSeq(owner) != 1 {
+		t.Fatalf("original Put repair = %v, origin %d", err, executor.LocalSeq(owner))
+	}
+	checkEdge(head, 7)
+	checkAccepted()
+}
+
 func TestStoredGraphFirstAddRepairsImplicitEndpointsWithoutSearchAdmission(t *testing.T) {
 	ctx := t.Context()
 	rt, service := newStagedGraphFirstVertexRuntime(t, t.TempDir())

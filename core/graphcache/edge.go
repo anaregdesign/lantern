@@ -227,7 +227,7 @@ func (w *weight) putWithExpirationHLCMode(value float32, expiration time.Time, t
 		return false
 	}
 	reset := weightValue{value: value, expiration: expiration, hlc: ts, derivedAggregate: derivedAggregate}
-	if handled, applied := w.applyStoredLiveResetLocked(reset, now); handled {
+	if handled, applied := w.applyStoredResetLocked(storedReset{dropThrough: ts, watermark: ts, replacement: reset, hasReplacement: true}, now); handled {
 		return applied
 	}
 	if !w.editForResetLocked(ts, now) {
@@ -252,6 +252,9 @@ func (w *weight) resetWithoutPutHLC(ts hlc.Timestamp, now time.Time) bool {
 		}
 		return len(w.values) > 0
 	}
+	if handled, retained := w.applyStoredResetLocked(storedReset{dropThrough: ts, watermark: ts}, now); handled {
+		return retained
+	}
 	if !w.editForResetLocked(ts, now) {
 		return true
 	}
@@ -266,6 +269,9 @@ func (w *weight) resetWithoutPutHLC(ts hlc.Timestamp, now time.Time) bool {
 func (w *weight) resetDeleteHLC(ts hlc.Timestamp, now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if handled, retained := w.applyStoredResetLocked(storedReset{dropThrough: ts}, now); handled {
+		return retained
+	}
 	if !w.editForResetLocked(ts, now) {
 		return true
 	}
