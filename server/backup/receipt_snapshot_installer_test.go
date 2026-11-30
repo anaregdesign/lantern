@@ -1,8 +1,10 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/replication"
+	"google.golang.org/protobuf/proto"
 )
 
 func newReceiptSnapshotInstallerFixture(
@@ -157,6 +160,77 @@ func TestReceiptSnapshotInstallerReturnsVerifiedCountsAfterHandoff(t *testing.T)
 	}
 	if result.Graph.Vertices != 2 || result.Graph.Edges != 1 || result.Graph.EdgeContributionTombstones != 1 {
 		t.Fatalf("installed counts = %+v", result.Graph)
+	}
+}
+
+type receiptInstallTargetFunc func(context.Context, dataruntime.ReceiptWholeStateCapture) error
+
+func (f receiptInstallTargetFunc) InstallOwnedReceiptBaseline(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
+	return f(ctx, capture)
+}
+
+func TestReceiptSnapshotInstallerReleasesSpoolBeforeTargetStaging(t *testing.T) {
+	frames, _ := receiptSnapshotCollectorFixture(t)
+	payload := bytes.Repeat([]byte{0x5a}, 512<<10)
+	var wantBytes int64
+	for _, frame := range frames {
+		if vertex := frame.GetVertex().GetVertex(); vertex != nil {
+			vertex.Value = &pb.Vertex_Bytes{Bytes: payload}
+		}
+		wantBytes += int64(4 + proto.Size(frame))
+	}
+	installer, runtime := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
+	collector := installer.collector
+	configure := collector.config.ConfigureGraph
+	var spoolPath string
+	collector.config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		paths, err := filepath.Glob(filepath.Join(collector.config.TempDir, ".lantern-receipt-snapshot-*.stream"))
+		if err != nil || len(paths) != 1 {
+			t.Fatalf("sealed input has %d spools, %v", len(paths), err)
+		}
+		spoolPath = paths[0]
+		info, err := os.Stat(spoolPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() != wantBytes {
+			t.Fatalf("spool size = %d, want %d", info.Size(), wantBytes)
+		}
+		return configure(graph)
+	}
+	target := installer.target
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var interrupt sync.Once
+	installer.target = receiptInstallTargetFunc(func(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
+		if info, err := os.Stat(spoolPath); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Fatalf("target staging overlaps %d bytes of sealed input", info.Size())
+		}
+		interrupt.Do(cancel)
+		return target.InstallOwnedReceiptBaseline(ctx, capture)
+	})
+	install := func(ctx context.Context) (replication.SnapshotInstallResult, error) {
+		return installer.Install(ctx, &receiptSnapshotDecodedTestStream{stream: &receiptSnapshotTestStream{frames: frames, current: -1}})
+	}
+	if result, err := install(ctx); !errors.Is(err, context.Canceled) || result.Header != nil {
+		t.Fatalf("canceled handoff = %+v, %v", result, err)
+	}
+	if _, present := runtime.GraphCache().GetVertex("head"); present {
+		t.Fatal("interrupted target published a Vertex")
+	}
+	// A new call collects a fresh spool and the consumed input can be installed.
+	result, err := install(t.Context())
+	if err != nil || result.Graph.Vertices != 2 || result.Header.GetCutoffLocalSeq() != 11 {
+		t.Fatalf("retried install = %+v, %v", result, err)
+	}
+	for _, key := range []string{"head", "tail"} {
+		vertex, present := runtime.GraphCache().GetVertex(key)
+		if !present || !bytes.Equal(vertex.GetBytes(), payload) {
+			t.Fatalf("restored payload for %q is incomplete", key)
+		}
 	}
 }
 

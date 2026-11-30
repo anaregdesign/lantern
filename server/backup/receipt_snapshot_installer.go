@@ -94,8 +94,11 @@ func (i *ReceiptSnapshotInstaller) Install(
 		return result, fmt.Errorf("backup: collect RECEIPT Snapshot: %w", err)
 	}
 	committed := false
+	var closeErr error
 	defer func() {
-		closeErr := candidate.Close()
+		if candidate != nil {
+			closeErr = candidate.Close()
+		}
 		if closeErr == nil {
 			return
 		}
@@ -113,6 +116,11 @@ func (i *ReceiptSnapshotInstaller) Install(
 	if err != nil {
 		return result, fmt.Errorf("backup: decode validated RECEIPT candidate: %w", err)
 	}
+	// All retry inputs now belong to the verified capture. Release the spool
+	// before the target starts allocating its hidden generation.
+	header := candidate.Metadata().Header
+	closeErr = candidate.Close()
+	candidate = nil
 	// The target owns the capture from handoff. Keep only the verified counts
 	// while its detached graph is staged and published.
 	footer := capture.Graph[len(capture.Graph)-1].GetFooter()
@@ -129,7 +137,7 @@ func (i *ReceiptSnapshotInstaller) Install(
 		return result, fmt.Errorf("backup: install RECEIPT baseline: %w", err)
 	}
 	committed = true
-	return replication.SnapshotInstallResult{Header: candidate.Metadata().Header, Graph: counts}, nil
+	return replication.SnapshotInstallResult{Header: header, Graph: counts}, nil
 }
 
 func (c *ReceiptSnapshotCandidate) takeCapture(ctx context.Context) (dataruntime.ReceiptWholeStateCapture, error) {
