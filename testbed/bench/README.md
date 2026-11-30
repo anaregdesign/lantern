@@ -1189,11 +1189,11 @@ Sizing rules for the release scenarios:
 
 ## Tarp rollout reference host (#2274)
 
-Use the workload's Linux arm64 cgroup and actual Graph, Search, staging and backup
-data mounts to record host evidence before a run. Repeat `--storage` for each
-distinct mount the workload will use. The command reads the environment and prints
-a JSON report, with a nonzero exit if the 8 vCPU, 8 GiB, no-swap cgroup or local
-PCIe NVMe backing cannot be verified from that execution namespace.
+Use the workload's Linux arm64 cgroup, CPU affinity, and actual Graph, Search,
+staging and backup data mounts to record host evidence before a run. Repeat
+`--storage` for each distinct mount the workload will use. The JSON report has a
+`matches_visible_profile` verdict for the 8 vCPU, 8 GiB, no-swap cgroup and
+Linux-visible PCIe NVMe devices. The command exits nonzero if the profile fails.
 
 ```sh
 python3 -B testbed/bench/capture/reference_host.py \

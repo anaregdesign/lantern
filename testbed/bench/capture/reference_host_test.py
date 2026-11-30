@@ -81,13 +81,13 @@ class ReferenceHostTest(unittest.TestCase):
             (members / virtio.name).symlink_to(virtio)
             result = reference_host.collect_storage(data, sysfs, problems)
             self.assertIn({"device": "vda", "transport": None}, result["backing_devices"])
-            self.assertTrue(any("local PCIe NVMe" in problem for problem in problems), problems)
+            self.assertTrue(any("Linux-visible PCIe NVMe" in problem for problem in problems), problems)
 
             (members / virtio.name).unlink()
             transport.write_text("tcp\n")
             missing = []
             reference_host.collect_storage(data, sysfs, missing)
-            self.assertTrue(any("local PCIe NVMe" in problem for problem in missing), missing)
+            self.assertTrue(any("Linux-visible PCIe NVMe" in problem for problem in missing), missing)
 
     def test_linux_probe_rejects_process_affinity_below_the_profile(self):
         with patch.object(reference_host.platform, "system", return_value="Linux"), \
@@ -95,12 +95,12 @@ class ReferenceHostTest(unittest.TestCase):
             report = reference_host.preflight([])
         self.assertEqual(report["process_affinity"], [0, 1, 2, 3])
         self.assertIn("the workload process must have affinity to at least 8 CPUs", report["problems"])
-        self.assertFalse(report["eligible"])
+        self.assertFalse(report["matches_visible_profile"])
 
     def test_non_linux_probe_returns_failure_evidence(self):
         with patch.object(reference_host.platform, "system", return_value="Darwin"):
             report = reference_host.preflight([Path("/tmp")])
-        self.assertFalse(report["eligible"])
+        self.assertFalse(report["matches_visible_profile"])
         self.assertEqual(report["problems"], ["the reference workload requires Linux arm64"])
 
 

@@ -117,7 +117,7 @@ def collect_storage(path, sysfs, problems):
     node = sysfs / "dev" / "block" / major_minor
     devices = backing_devices(node.resolve(strict=True), sysfs / "class" / "nvme") if node.exists() else []
     if not devices or any(d["transport"] != "pcie" for d in devices):
-        problems.append(f"storage for {path} does not resolve to local PCIe NVMe devices")
+        problems.append(f"storage for {path} does not resolve to Linux-visible PCIe NVMe devices")
     return {"path": str(path), "major_minor": major_minor, "backing_devices": devices}
 
 
@@ -148,7 +148,7 @@ def preflight(storage):
             except (OSError, ValueError) as err:
                 problems.append(f"cannot verify workload storage {path}: {err}")
     result["problems"] = problems
-    result["eligible"] = not problems
+    result["matches_visible_profile"] = not problems
     return result
 
 
@@ -158,7 +158,7 @@ def main():
                         help="existing directory for Graph, Search, staging, or backup data (repeat for each mount)")
     result = preflight(parser.parse_args().storage)
     print(json.dumps(result, indent=2, sort_keys=True))
-    return 0 if result["eligible"] else 1
+    return 0 if result["matches_visible_profile"] else 1
 
 
 if __name__ == "__main__":
