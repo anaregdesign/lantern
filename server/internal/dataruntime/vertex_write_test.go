@@ -135,7 +135,7 @@ func TestGraphFirstVertexPutPreservesAppliedPendingEffect(t *testing.T) {
 	}
 }
 
-func newStagedGraphFirstVertexRuntime(t *testing.T, dir string) (*ServingRuntime, *Executor) {
+func newStagedGraphFirstVertexRuntime(t testing.TB, dir string) (*ServingRuntime, *Executor) {
 	t.Helper()
 	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
 	rt, err := OpenGraphDatabase(t.Context(), dir, hlc.NodeID{1}, graph, mutationlog.Options{Capacity: 16}, "")

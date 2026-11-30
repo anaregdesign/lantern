@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	reverse := graphstore.EdgeKey[string]{Tail: "b", Head: "a"}
 	now := time.Unix(100, 0)
 	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
 	deadline := now.Add(time.Minute)
@@ -37,6 +39,8 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 			return err
 		}
 		return errors.Join(
+			putTestResetEdge(rows, w, gen, reverse, graphstore.Edge{HLC: stamp(1)}, graphstore.Source{Weight: 7, HLC: stamp(1)}),
+			rows.ReplaceSource(w, gen, reverse, graphstore.SourceID{ContribID: ContribID{51}}, nil, &graphstore.Source{Weight: 4, HLC: stamp(4)}),
 			rows.PutVertex(w, gen, "a", graphstore.Vertex[string]{}),
 			rows.PutVertex(w, gen, "b", graphstore.Vertex[string]{}),
 			rows.ReplaceSource(w, gen, key, graphstore.SourceID{ContribID: ContribID{50}}, nil, &graphstore.Source{Weight: -(1 << 50), HLC: stamp(3), Expiration: deadline}),
@@ -84,6 +88,34 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	prepare(earlier, stamp(3), true, 0, true).Abort()
 	// A strictly earlier HLC also sorts before the large negative Source.
 	prepare(item, stamp(2), true, 0, true).Abort()
+	other := EdgeItem[string]{Tail: reverse.Tail, Head: reverse.Head, Weight: 5, ContribID: ContribID{42}}
+	otherBucket := c.edges.bucket(reverse.Tail, reverse.Head)
+	otherReader := otherBucket.reader
+	otherBucket.reader = summaryOnlyReader{otherReader, t}
+	distinct := []EdgeItem[string]{other, earlier}
+	tryBatch := func(items []EdgeItem[string]) *EdgeAddTransaction[string, string] {
+		t.Helper()
+		tx, err := c.TryStoredEdgeAppend(ctx, items, stamp(3), &WriteAdmission{RequireLiveEndpoints: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tx != nil {
+			t.Cleanup(tx.Abort)
+		}
+		return tx
+	}
+	tx := tryBatch(distinct)
+	if tx == nil || !slices.Equal(tx.Result(), []EdgeAddOutcome{{Effective: 16, Accepted: true}, {Effective: 0, Accepted: true}}) {
+		t.Fatal("independent buckets did not preserve their request-order folds")
+	}
+	tx.Abort()
+	// A second Add to the first, disordered bucket needs its pending Source.
+	repeat := other
+	repeat.ContribID = ContribID{43}
+	if tryBatch([]EdgeItem[string]{other, earlier, repeat}) != nil {
+		t.Fatal("repeated disordered bucket used the independent fold")
+	}
+	otherBucket.reader = otherReader
 	before.reader = reader
 	prepare(item, stamp(1), false, 0, false).Abort()
 	expired := item
@@ -130,6 +162,9 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = deadline
+	if tryBatch(distinct) != nil {
+		t.Fatal("batch used a retained sum at its first Source deadline")
+	}
 	newItem := item
 	newItem.ContribID = ContribID{101}
 	prepare(newItem, stamp(5), true, 1<<50, false).Abort()

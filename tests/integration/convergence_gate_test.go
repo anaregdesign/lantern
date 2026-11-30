@@ -392,27 +392,43 @@ func TestConvergence_DisorderedStoredAddUsesCanonicalWeight(t *testing.T) {
 	source := newCertifiedPumpNode(t, hlc.NodeID{0x71}, 2<<20, 0)
 	receiver := newCertifiedPumpNode(t, hlc.NodeID{0x72}, 2<<20, 0)
 	const large = 1 << 50
-	if _, err := receiver.sdk.PutEdge(ctx, "a", "b", large, time.Minute); err != nil {
-		t.Fatal(err)
+	pairs := [][2]string{{"a", "b"}, {"c", "d"}, {"e", "f"}}
+	for _, pair := range pairs {
+		if _, err := receiver.sdk.PutEdge(ctx, pair[0], pair[1], large, time.Minute); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := source.sdk.AddEdge(ctx, "a", "b", -large, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	last := client.ContribID{0x73}
-	if weight, err := receiver.sdk.AddEdgeWithID(ctx, "a", "b", 1, time.Minute, last); err != nil || weight != large {
-		t.Fatalf("receiver Add before replication = %v, %v", weight, err)
+	deadline := time.Now().Add(time.Minute)
+	if _, err := source.sdk.AddEdges(ctx, []client.EdgeInput{
+		{Tail: "c", Head: "d", Weight: -large, Expiration: deadline},
+		{Tail: "e", Head: "f", Weight: -large, Expiration: deadline},
+	}); err != nil {
+		t.Fatal(err)
 	}
-	// The earlier negative Source cancels the large reset before the final 1.
-	// Applying it to the cached effective weight would instead produce zero.
+	for i, pair := range pairs {
+		id := client.ContribID{byte(0x73 + i)}
+		if weight, err := receiver.sdk.AddEdgeWithID(ctx, pair[0], pair[1], float32(i+1), time.Minute, id); err != nil || weight != large {
+			t.Fatalf("initial receiver Add on %v = %v, %v", pair, weight, err)
+		}
+	}
+	// Both the delayed singular Add and the original two-bucket batch must
+	// cancel the large reset before folding the receiver's later Source.
 	receiver.startPump(ctx, t, []string{source.url})
-	if got, ok := waitForWireEdge(t, ctx, receiver.raw, "a", "b", 1, 5*time.Second); !ok || got != 1 {
-		t.Fatalf("receiver Edge after the delayed Add = %v", got)
-	}
-	if existed, err := receiver.sdk.DeleteEdgeContribution(ctx, "a", "b", last); err != nil || !existed {
-		t.Fatalf("Delete final Source = %t, %v", existed, err)
-	}
-	if _, err := receiver.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: "a", Head: "b"})); connect.CodeOf(err) != connect.CodeNotFound {
-		t.Fatalf("zero-sum Edge after Delete = %v", err)
+	for i, pair := range pairs {
+		want := float32(i + 1)
+		if got, ok := waitForWireEdge(t, ctx, receiver.raw, pair[0], pair[1], want, 5*time.Second); !ok || got != want {
+			t.Fatalf("receiver Edge %v after replication = %v", pair, got)
+		}
+		id := client.ContribID{byte(0x73 + i)}
+		if existed, err := receiver.sdk.DeleteEdgeContribution(ctx, pair[0], pair[1], id); err != nil || !existed {
+			t.Fatalf("Delete final Source on %v = %t, %v", pair, existed, err)
+		}
+		if _, err := receiver.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: pair[0], Head: pair[1]})); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("zero-sum Edge %v after Delete = %v", pair, err)
+		}
 	}
 }
 

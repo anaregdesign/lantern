@@ -29,8 +29,8 @@ type storedEdgeAppendBucket[S comparable] struct {
 
 // Clean cold buckets have certified retained sums. When their Sources are
 // all live, requests that append strictly in canonical order can update each
-// sum with one float32 addition per item. A single disordered Add can stream
-// the canonical fold without owning all of the old Sources.
+// sum with one float32 addition per item. A bucket touched by one disordered
+// Add can stream its canonical fold without owning the old Sources.
 func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, now time.Time) (err error) {
 	c := s.cache
 	if c.storage == nil {
@@ -55,6 +55,11 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	byKey := make(map[EdgeKey[S]]*storedEdgeAppendBucket[S], len(items))
 	buckets := make([]*storedEdgeAppendBucket[S], 0, len(items))
 	results := make(EdgeAddOutcomes, len(items))
+	type insertion struct {
+		bucket *storedEdgeAppendBucket[S]
+		index  int
+	}
+	var insertions []insertion
 	for index, item := range items {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -108,25 +113,36 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			if err != nil {
 				return err
 			}
-			if !last && len(items) != 1 {
-				return nil
-			}
 		} else {
 			previous := bucket.sources[len(bucket.sources)-1].ID.ContribID
 			if bytes.Compare(previous[:], id.ContribID[:]) >= 0 {
 				return nil
 			}
 		}
-		if last {
-			bucket.summary.AddSource(item.Weight, item.Expiration, true)
-		} else {
-			bucket.summary, err = rows.SummarizeEdgeWithAdd(ctx, view, physical, bucket.header, row, now)
-			if err != nil {
-				return err
-			}
-		}
 		bucket.sources = append(bucket.sources, row)
+		if !last {
+			insertions = append(insertions, insertion{bucket, index})
+			continue
+		}
+		bucket.summary.AddSource(item.Weight, item.Expiration, true)
 		results[index] = EdgeAddOutcome{Effective: bucket.summary.Weight, Accepted: true}
+	}
+	// A disordered Add must be folded between the original Sources. If its
+	// bucket is touched again, later request outcomes also need that postimage.
+	// Leave those batches to the ordinary planner.
+	for _, insert := range insertions {
+		if len(insert.bucket.sources) != 1 {
+			return nil
+		}
+	}
+	for _, insert := range insertions {
+		bucket := insert.bucket
+		key := graphstore.EdgeKey[S](bucket.plan.key)
+		bucket.summary, err = rows.SummarizeEdgeWithAdd(ctx, view, key, bucket.header, bucket.sources[0], now)
+		if err != nil {
+			return err
+		}
+		results[insert.index] = EdgeAddOutcome{Effective: bucket.summary.Weight, Accepted: true}
 	}
 	for _, bucket := range buckets {
 		plan := bucket.plan
