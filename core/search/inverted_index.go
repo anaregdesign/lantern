@@ -3,9 +3,7 @@ package search
 import (
 	"container/heap"
 	"math"
-	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 )
@@ -36,27 +34,8 @@ import (
 // one, and text analysis runs outside the lock to keep the critical section
 // short.
 type InvertedIndex[S comparable, D Document] struct {
-	analyzer Analyzer
-	scorer   Scorer
-	// compareID defines the stable ascending typed-ID order used to break
-	// equal-score ties.
-	// It is required because comparable alone does not imply an order, and an
-	// internal document ordinal would make externally visible ranking depend on
-	// insertion/delete history.
-	compareID func(S, S) int
-	// positions is fixed at construction (WithPositions): when set, Index
-	// records each primary-channel (ClassWord) term's token positions so
-	// SearchPhrase and the proximity boost can tell an exact phrase from
-	// scattered matches. Read without the lock — it never changes after
-	// construction.
-	positions bool
-	// proximityWeight scales the proximity boost (see proximity.go); it
-	// defaults to proximityBoostWeight and is overridable with
-	// WithProximityWeight so the relevance harness can sweep it. 0 disables the
-	// boost. Read without the lock — it never changes after construction.
-	proximityWeight float64
-	limits          SearchAnalysisLimits
-	clock           func() time.Time
+	indexConfig
+	resultOrder[S]
 
 	mu sync.RWMutex
 	// classes holds one posting table per token class; a term's class is part
@@ -137,55 +116,6 @@ type docEntry[S comparable] struct {
 	expiry          *expiryRecord
 }
 
-// IndexOption configures an InvertedIndex at construction time.
-type IndexOption func(*indexConfig)
-
-// indexConfig holds the resolved construction options.
-type indexConfig struct {
-	positions       bool
-	proximityWeight float64
-	limits          SearchAnalysisLimits
-	clock           func() time.Time
-}
-
-// WithPositions makes the index record each term's token positions on the
-// primary word channel (ClassWord), which SearchPhrase and the proximity boost
-// need to tell an exact phrase from scattered term matches. It costs one
-// ascending []uint32 per (word term, document); an index left without it ranks
-// by the OR-union BM25 alone and stores no positions. The auxiliary gram
-// channel never carries positions: phrase and proximity are word-level, and a
-// CJK run's adjacency is already encoded by its overlapping bigrams on the
-// word channel, so pos+1 verification works there too (#889).
-func WithPositions() IndexOption {
-	return func(c *indexConfig) { c.positions = true }
-}
-
-// WithProximityWeight overrides the multiplier the proximity boost applies to a
-// multi-term query's OR-union scores (default proximityBoostWeight). It is the
-// injection point the relevance harness sweeps to justify the shipped value:
-// with it the boost's contribution is a measured number, not an unguarded
-// constant (#910). A weight of 0 disables the boost, making ranking pure
-// OR-union BM25 even under WithPositions; it is only meaningful together with
-// WithPositions, since the boost needs the positional postings.
-func WithProximityWeight(w float64) IndexOption {
-	return func(c *indexConfig) { c.proximityWeight = w }
-}
-
-// WithAnalysisLimits installs hard per-document and aggregate index budgets.
-func WithAnalysisLimits(limits SearchAnalysisLimits) IndexOption {
-	return func(c *indexConfig) { c.limits = limits }
-}
-
-// WithIndexClock overrides the wall clock used for expiration decisions. It is
-// primarily useful for deterministic tests; production callers normally use
-// the default time.Now clock.
-func WithIndexClock(clock func() time.Time) IndexOption {
-	if clock == nil {
-		panic("search: WithIndexClock clock must not be nil")
-	}
-	return func(c *indexConfig) { c.clock = clock }
-}
-
 // NewInvertedIndex returns an empty index that analyzes both documents and
 // queries with analyzer and ranks matches with scorer. Passing a nil scorer
 // installs BM25 with the standard parameters (K1 = 1.2, B = 0.75). compareID
@@ -197,26 +127,16 @@ func NewInvertedIndex[S comparable, D Document](analyzer Analyzer, scorer Scorer
 	if compareID == nil {
 		panic("search: NewInvertedIndex compareID must not be nil")
 	}
-	if scorer == nil {
-		scorer = BM25{K1: DefaultBM25K1, B: DefaultBM25B}
-	}
-	var cfg indexConfig
-	cfg.proximityWeight = proximityBoostWeight
-	cfg.clock = time.Now
-	for _, opt := range opts {
-		opt(&cfg)
-	}
+	return newEmptyInvertedIndex[S, D](newIndexConfig(analyzer, scorer, opts), compareID)
+}
+
+func newEmptyInvertedIndex[S comparable, D Document](config indexConfig, order resultOrder[S]) *InvertedIndex[S, D] {
 	idx := &InvertedIndex[S, D]{
-		analyzer:        analyzer,
-		scorer:          scorer,
-		compareID:       compareID,
-		positions:       cfg.positions,
-		proximityWeight: cfg.proximityWeight,
-		limits:          cfg.limits,
-		clock:           cfg.clock,
-		ords:            newOrdinals[S](),
-		docs:            make(map[uint32]docEntry[S]),
-		health:          IndexHealthy,
+		indexConfig: config,
+		resultOrder: order,
+		ords:        newOrdinals[S](),
+		docs:        make(map[uint32]docEntry[S]),
+		health:      IndexHealthy,
 	}
 	for class := range idx.classes {
 		idx.classes[class] = classPostings{
@@ -301,142 +221,7 @@ type PreparedItem[S comparable] struct {
 // AnalysisLimitError. The analyzer is immutable and stateless, so Prepare is
 // safe to call concurrently and from outside any of the caller's locks.
 func (idx *InvertedIndex[S, D]) Prepare(doc D) (PreparedDocument, AnalysisStats, error) {
-	if sized, ok := any(doc).(SizedDocument); ok {
-		hint := sized.SizeHint()
-		if err := limitError(LimitDocumentBytes, int64(hint), int64(idx.limits.MaxDocumentBytes)); err != nil {
-			return PreparedDocument{}, AnalysisStats{ProjectedBytes: hint}, err
-		}
-	}
-	fields := []DocumentField{{ID: FieldDefault, Text: doc.String()}}
-	if fielded, ok := any(doc).(FieldedDocument); ok {
-		fields = fielded.SearchFields()
-	}
-	var stats AnalysisStats
-	for _, field := range fields {
-		if field.ID >= numDocumentFields {
-			panic("search: document with undefined FieldID")
-		}
-		stats.ProjectedBytes += len(field.Text)
-	}
-	if err := limitError(LimitDocumentBytes, int64(stats.ProjectedBytes), int64(idx.limits.MaxDocumentBytes)); err != nil {
-		return PreparedDocument{}, stats, err
-	}
-	prepared := PreparedDocument{}
-	var occurrences []preparedOccurrence
-	var fieldInstances [numDocumentFields]uint32
-	for _, field := range fields {
-		instance := fieldInstances[field.ID]
-		fieldInstances[field.ID]++
-		remaining := 0
-		if idx.limits.MaxDocumentTokens > 0 {
-			remaining = idx.limits.MaxDocumentTokens - stats.Tokens
-			if remaining < 1 {
-				remaining = 1
-			}
-		}
-		var tokens []Token
-		if analyzer, ok := idx.analyzer.(boundedAnalyzer); ok {
-			var exceeded bool
-			tokens, exceeded = analyzer.AnalyzeBounded(field.Text, remaining)
-			if exceeded {
-				return PreparedDocument{}, stats, &AnalysisLimitError{Kind: LimitDocumentTokens, Got: int64(idx.limits.MaxDocumentTokens + 1), Limit: int64(idx.limits.MaxDocumentTokens)}
-			}
-		} else {
-			tokens = idx.analyzer.Analyze(field.Text)
-		}
-		stats.Tokens += len(tokens)
-		if err := limitError(LimitDocumentTokens, int64(stats.Tokens), int64(idx.limits.MaxDocumentTokens)); err != nil {
-			return PreparedDocument{}, stats, err
-		}
-		var wordPosition uint32
-		for _, token := range tokens {
-			if int(token.Class) >= numTokenClasses {
-				panic("search: token with undefined TokenClass")
-			}
-			occurrence := preparedOccurrence{token: token, field: field.ID}
-			if idx.positions && token.Class == ClassWord {
-				occurrence.position = uint64(instance)<<32 | uint64(wordPosition)
-				wordPosition++
-				prepared.positionEntries++
-			}
-			occurrences = append(occurrences, occurrence)
-			prepared.classes[token.Class].length++
-			prepared.classes[token.Class].fieldLengths[field.ID]++
-		}
-	}
-	slices.SortFunc(occurrences, func(a, b preparedOccurrence) int {
-		if a.token.Class < b.token.Class {
-			return -1
-		}
-		if a.token.Class > b.token.Class {
-			return 1
-		}
-		if cmp := strings.Compare(a.token.Term, b.token.Term); cmp != 0 {
-			return cmp
-		}
-		if a.field < b.field {
-			return -1
-		}
-		if a.field > b.field {
-			return 1
-		}
-		if a.position < b.position {
-			return -1
-		}
-		if a.position > b.position {
-			return 1
-		}
-		return 0
-	})
-	// Every output term owns a comparatively large field tuple. Count the
-	// already sorted Token groups before constructing them, avoiding repeated
-	// backing-array growth/copies while keeping grouping and admission intact.
-	var distinctTerms [numTokenClasses]int
-	for i := range occurrences {
-		if i == 0 || occurrences[i].token != occurrences[i-1].token {
-			distinctTerms[occurrences[i].token.Class]++
-		}
-	}
-	for class, count := range distinctTerms {
-		if count > 0 {
-			prepared.classes[class].terms = make([]preparedTerm, 0, count)
-		}
-	}
-	for i := 0; i < len(occurrences); {
-		j := i + 1
-		for j < len(occurrences) && occurrences[j].token == occurrences[i].token {
-			j++
-		}
-		class := occurrences[i].token.Class
-		term := preparedTerm{term: occurrences[i].token.Term, frequency: j - i}
-		for k := i; k < j; {
-			end := k + 1
-			for end < j && occurrences[end].field == occurrences[k].field {
-				end++
-			}
-			fieldTerm := &term.fields[occurrences[k].field]
-			fieldTerm.frequency = end - k
-			if idx.positions && class == ClassWord {
-				fieldTerm.positions = make([]uint64, 0, end-k)
-				for _, occurrence := range occurrences[k:end] {
-					fieldTerm.positions = append(fieldTerm.positions, occurrence.position)
-				}
-			}
-			prepared.postings++
-			k = end
-		}
-		prepared.classes[class].terms = append(prepared.classes[class].terms, term)
-		i = j
-	}
-	for class := range prepared.classes {
-		stats.UniqueTerms += len(prepared.classes[class].terms)
-	}
-	stats.Postings = prepared.postings
-	stats.PositionEntries = prepared.positionEntries
-	if err := limitError(LimitDocumentTerms, int64(stats.UniqueTerms), int64(idx.limits.MaxDocumentTerms)); err != nil {
-		return PreparedDocument{}, stats, err
-	}
-	return prepared, stats, nil
+	return prepareDocument(&idx.analysisConfig, doc)
 }
 
 // IndexPrepared records id's postings from a PreparedDocument produced by
@@ -836,13 +621,7 @@ func (idx *InvertedIndex[S, D]) RebuildDocuments(visit func(yield func(S, D, tim
 }
 
 func (idx *InvertedIndex[S, D]) emptyClone() *InvertedIndex[S, D] {
-	var opts []IndexOption
-	if idx.positions {
-		opts = append(opts, WithPositions())
-	}
-	opts = append(opts, WithProximityWeight(idx.proximityWeight), WithAnalysisLimits(idx.limits))
-	opts = append(opts, WithIndexClock(idx.clock))
-	return NewInvertedIndex[S, D](idx.analyzer, idx.scorer, idx.compareID, opts...)
+	return newEmptyInvertedIndex[S, D](idx.indexConfig, idx.resultOrder)
 }
 
 func (idx *InvertedIndex[S, D]) publishRebuild(tmp *InvertedIndex[S, D], start time.Time) {
@@ -942,13 +721,7 @@ func (idx *InvertedIndex[S, D]) compactLocked() {
 		}
 		items = append(items, PreparedItem[S]{ID: entry.id, Prepared: prepared, Expiration: expiration})
 	}
-	var opts []IndexOption
-	if idx.positions {
-		opts = append(opts, WithPositions())
-	}
-	opts = append(opts, WithProximityWeight(idx.proximityWeight), WithAnalysisLimits(idx.limits))
-	opts = append(opts, WithIndexClock(idx.clock))
-	tmp := NewInvertedIndex[S, D](idx.analyzer, idx.scorer, idx.compareID, opts...)
+	tmp := idx.emptyClone()
 	// The logical state already passed these limits; rebuilding cannot fail.
 	_ = tmp.IndexManyPrepared(items)
 	idx.classes, idx.ords, idx.docs, idx.expirations = tmp.classes, tmp.ords, tmp.docs, tmp.expirations
@@ -1005,13 +778,6 @@ func distinctQueryTerms(tokens []Token) []Token {
 		return queryTerms[i].Term < queryTerms[j].Term
 	})
 	return queryTerms
-}
-
-func (idx *InvertedIndex[S, D]) analyzeQuery(query string) []Token {
-	if analyzer, ok := idx.analyzer.(QueryAnalyzer); ok {
-		return analyzer.AnalyzeQuery(query)
-	}
-	return idx.analyzer.Analyze(query)
 }
 
 // scoreLocked computes the OR-union score map for a distinct query-term set;
@@ -1115,15 +881,6 @@ func dropNonFiniteScores(scores map[uint32]float64) {
 			delete(scores, ord)
 		}
 	}
-}
-
-// betterResult is the single external ranking contract: score descending,
-// then the caller-supplied document ID order ascending.
-func (idx *InvertedIndex[S, D]) betterResult(a, b Result[S]) bool {
-	if a.Score != b.Score {
-		return a.Score > b.Score
-	}
-	return idx.compareID(a.ID, b.ID) < 0
 }
 
 func (idx *InvertedIndex[S, D]) rankedResultsLocked(scores map[uint32]float64) []Result[S] {

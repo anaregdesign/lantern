@@ -8,6 +8,7 @@ import (
 	"iter"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/anaregdesign/tarp"
@@ -350,7 +351,7 @@ func (q *diskQuery) execute(plan diskPlan, k int, accept func(string) bool) ([]R
 		}
 	}
 	heap.Init(&cursors)
-	results := topKHeap[string]{entries: make([]Result[string], 0, min(k, 1024)), better: q.index.config.betterResult}
+	results := topKHeap[string]{entries: make([]Result[string], 0, min(k, 1024)), better: resultOrder[string](strings.Compare).betterResult}
 	for len(cursors) != 0 {
 		id := cursors[0].term.posting.id
 		if err := q.selectCandidate(plan, &results, k, id, accept); err != nil {
