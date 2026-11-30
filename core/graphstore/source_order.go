@@ -187,6 +187,20 @@ func (r *Rows[K, V]) SummarizeEdgeSources(ctx context.Context, snap *tarp.Snapsh
 	return orderedEdgeSummary(EdgeEntry[K]{Key: key, Edge: edge}, detail, stats), nil
 }
 
+// VisitOrderedEdgeSources visits retained Sources in their certified fold
+// order on view, including expired rows. A visitor error stops the scan.
+func (r *Rows[K, V]) VisitOrderedEdgeSources(ctx context.Context, view *ReadView, key EdgeKey[K], edge Edge, visit func(SourceID, Source) error) error {
+	cut := view.Rows()
+	ready, err := cut.hasSourceOrder()
+	if err != nil {
+		return err
+	}
+	if !ready {
+		return fmt.Errorf("%w: Source order missing at visit cut", ErrInvalidRow)
+	}
+	return r.scanOrderedEdgeSources(ctx, cut.snapshot, cut.generation, key, edge.LastOrdinal, nil, &edgeSourceFold{visit: visit})
+}
+
 func (r *Rows[K, V]) foldOrderedSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error) (graph.EdgeSummary, error) {
 	fold := edgeSourceFold{now: now}
 	if err := r.scanOrderedEdgeSources(ctx, snap, gen, key, edge.LastOrdinal, charge, &fold); err != nil {
@@ -225,6 +239,7 @@ type edgeSourceFold struct {
 	live     graph.EdgeSummary
 	recovery *edgeRecoveryStats
 	keep     func(SourceID, Source) bool
+	visit    func(SourceID, Source) error
 }
 
 // sourceKeyBuffer reuses the encoded endpoints and reserves the canonical
@@ -257,6 +272,9 @@ func (f *edgeSourceFold) add(snap *tarp.Snapshot, primary, suffix []byte, lastOr
 	}
 	if !found || source.HLC != stamp {
 		return fmt.Errorf("%w: Source order does not match primary", ErrInvalidRow)
+	}
+	if f.visit != nil {
+		return f.visit(id, source)
 	}
 	if f.keep == nil || f.keep(id, source) {
 		f.addSource(source, id.ContribID != ([24]byte{}))

@@ -47,8 +47,9 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 		w.mu.Lock()
 		if source != nil && w.cold {
 			edge.HLC, edge.LastOrdinal = w.lastHLC, w.lastOrdinal
+			pending, _ := w.reader.(*pendingStoredEdgeReader[S, T])
 			w.mu.Unlock()
-			err := c.storage.streamColdEdge(ctx, chunk, rows, source, key, edge, now)
+			err := c.storage.streamColdEdge(ctx, chunk, rows, source, key, edge, now, pending)
 			if err != nil && err != ctx.Err() {
 				err = c.storage.fence(err)
 			}
@@ -116,13 +117,29 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 
 // streamColdEdge copies a pinned bucket one Source at a time. The destination
 // remains hidden even when one bucket needs several durable staging chunks.
-func (s *storageResidency[S, T]) streamColdEdge(ctx context.Context, chunk *graphstore.GenerationBatch, rows *graphstore.Rows[S, T], source *graphstore.ReadView, key graphstore.EdgeKey[S], edge graphstore.Edge, now time.Time) error {
+func (s *storageResidency[S, T]) streamColdEdge(ctx context.Context, chunk *graphstore.GenerationBatch, rows *graphstore.Rows[S, T], source *graphstore.ReadView, key graphstore.EdgeKey[S], edge graphstore.Edge, now time.Time, pending *pendingStoredEdgeReader[S, T]) error {
 	stored, found, err := s.rows.GetEdge(source.Snapshot, source.Generation, key)
 	if err != nil {
 		return err
 	}
 	if !found || stored.HLC != edge.HLC || stored.LastOrdinal != edge.LastOrdinal {
 		return graphstore.ErrInvalidRow
+	}
+	if pending != nil {
+		// Copy the applied postimage, including Sources whose deadlines have
+		// elapsed since Add. This matches the resident dirty-bucket path.
+		err := pending.visitPinned(ctx, source, edge, func(id graphstore.SourceID, value graphstore.Source) error {
+			chunk.Check(rows.ReplaceSource(chunk, chunk.ID(), key, id, nil, &value))
+			return chunk.Err()
+		})
+		if chunk.Err() != nil {
+			return nil // The destination, not the source storage, owns this failure.
+		}
+		if err != nil {
+			return err
+		}
+		chunk.Check(rows.PutEdge(chunk, chunk.ID(), key, edge))
+		return nil
 	}
 	for row, err := range s.rows.Sources(ctx, source.Snapshot, source.Generation, key) {
 		if err != nil {

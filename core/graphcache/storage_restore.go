@@ -98,8 +98,9 @@ func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery gra
 			continue
 		}
 		c.storage.recoveryExpired = c.storage.recoveryExpired || entry.Expired
-		bucket := c.storage.projectStoredBucket(entry.Key, entry.Edge, entry.EdgeSummary)
-		c.installRecoveredBucket(entry.Key, bucket)
+		bucket := newStoredWeight(entry.Edge, entry.EdgeSummary)
+		canonical := c.installRecoveredBucket(entry.Key, bucket)
+		c.storage.bindWeightLoader(canonical, bucket)
 	}
 	c.storage.sourceOrderVerified.Store(true)
 	return nil
@@ -127,14 +128,16 @@ func (c *GraphCache[S, T]) restoreLegacyStorageEdges(ctx context.Context, recove
 			c.recordEdgeCausalBarrierLocked(entry.Key.Tail, entry.Key.Head, bucket.lastHLC)
 			continue
 		}
-		c.installRecoveredBucket(entry.Key, bucket)
-		c.storage.bindWeight(entry.Key, bucket)
+		canonical := c.installRecoveredBucket(entry.Key, bucket)
+		c.storage.bindWeight(canonical, bucket)
 	}
 	return ctx.Err()
 }
 
-func (c *GraphCache[S, T]) installRecoveredBucket(key graphstore.EdgeKey[S], bucket *weight) {
-	tail, head := c.edges.internEndpoints(key.Tail, key.Head)
+// Keep the dictionary's endpoint bytes in the cold loader. Otherwise a
+// recovered hub retains a second copy of its key for every incident Edge.
+func (c *GraphCache[S, T]) installRecoveredBucket(key graphstore.EdgeKey[S], bucket *weight) graphstore.EdgeKey[S] {
+	tail, head, canonical := c.dict.internPair(key.Tail, key.Head)
 	heads := c.edges.tf[tail]
 	if heads == nil {
 		heads = make(map[vertexID]*weight)
@@ -143,8 +146,9 @@ func (c *GraphCache[S, T]) installRecoveredBucket(key graphstore.EdgeKey[S], buc
 	heads[head] = bucket
 	c.edges.edgeCount++
 	c.edges.df[head]++
-	c.onEdgeAddedLocked(true, tail, head, key.Head)
-	c.reconcileEdgeCausalUsageLocked(EdgeKey[S]{Tail: key.Tail, Head: key.Head})
+	c.onEdgeAddedLocked(true, tail, head, canonical.Head)
+	c.reconcileEdgeCausalUsageLocked(canonical)
+	return graphstore.EdgeKey[S](canonical)
 }
 
 func (c *GraphCache[S, T]) restoreStorageFloor(k graphstore.FloorKey[S], f graphstore.Floor, now time.Time) {

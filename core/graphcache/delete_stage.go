@@ -328,7 +328,7 @@ func cloneWeightForStaging(before *weight, now time.Time) *weight {
 		}
 		// The detached candidate owns the decoded buffer. Its first fold
 		// also journals any expired sources to remove if this stage commits.
-		after := &weight{lastHLC: before.lastHLC, lastOrdinal: before.lastOrdinal, reader: before.reader}
+		after := &weight{lastHLC: before.lastHLC, lastOrdinal: before.lastOrdinal, reader: before.reader, changes: maps.Clone(before.changes)}
 		after.beginEdit(values, now)
 		return after
 	}

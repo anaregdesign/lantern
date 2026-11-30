@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"io"
 	"os"
@@ -1132,5 +1133,30 @@ func TestReceiptSnapshotCandidateRejectsSpoolTampering(t *testing.T) {
 				t.Fatalf("tampering returned a cut: graph frames=%d receipts=%d err=%v", len(capture.Graph), len(capture.Receipts.Receipts), err)
 			}
 		})
+	}
+}
+
+func TestVerifiedReceiptSnapshotSpoolReusesBoundedFrameStorage(t *testing.T) {
+	const firstSize, lastSize = 100, 149
+	var spool []byte
+	for size := firstSize; size <= lastSize; size++ {
+		spool = binary.BigEndian.AppendUint32(spool, uint32(size))
+		spool = append(spool, bytes.Repeat([]byte{byte(size)}, size)...)
+	}
+	limits := ReceiptSnapshotCollectorLimits{
+		MaxFrames: lastSize - firstSize + 1, MaxFrameBytes: lastSize, MaxCanonicalSpoolBytes: uint64(len(spool)),
+	}
+	storage := make(map[*byte]struct{})
+	reader := bytes.NewReader(spool)
+	err := visitVerifiedReceiptSnapshotSpool(t.Context(), reader, limits.MaxFrames, uint64(len(spool)), sha256.Sum256(spool), limits, func(index uint64, frame []byte) error {
+		size := firstSize + int(index)
+		if len(frame) != size || cap(frame) > lastSize || frame[len(frame)-1] != byte(size) {
+			t.Fatalf("frame %d: len=%d cap=%d", index, len(frame), cap(frame))
+		}
+		storage[&frame[0]] = struct{}{}
+		return nil
+	})
+	if err != nil || len(storage) != 2 {
+		t.Fatalf("visit returned %v with %d backing buffers, want two", err, len(storage))
 	}
 }

@@ -89,7 +89,19 @@ func newDictionary[S comparable]() *dictionary[S] {
 func (d *dictionary[S]) intern(key S) vertexID {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d.internLocked(key)
+}
 
+// internPair retains one reference for each endpoint and returns the canonical
+// keys under the same lock. The keys remain usable independently of ID reuse.
+func (d *dictionary[S]) internPair(tail, head S) (vertexID, vertexID, EdgeKey[S]) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tailID, headID := d.internLocked(tail), d.internLocked(head)
+	return tailID, headID, EdgeKey[S]{Tail: d.reverse[tailID], Head: d.reverse[headID]}
+}
+
+func (d *dictionary[S]) internLocked(key S) vertexID {
 	if id, ok := d.forward[key]; ok {
 		atomic.AddUint32(&d.refcount[id], 1)
 		return id

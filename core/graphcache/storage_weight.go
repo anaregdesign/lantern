@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -45,12 +46,15 @@ func (s *storageResidency[S, T]) bindGenerationWeight(key graphstore.EdgeKey[S],
 }
 
 func (s *storageResidency[S, T]) releaseWeightLocked(key graphstore.EdgeKey[S], w *weight) {
+	if pending, ok := w.reader.(*pendingStoredEdgeReader[S, T]); ok {
+		w.reader = pending.base
+	}
+	w.changes = nil
 	if w.cold {
 		return
 	}
 	w.storedSummaryInvalid = false
 	w.stored = graph.EdgeSummary{}
-	w.changes = nil
 	for _, v := range w.values {
 		w.stored.AddSource(v.value, v.expiration, !v.contribID.IsZero())
 	}
@@ -65,9 +69,13 @@ func (s *storageResidency[S, T]) projectStoredBucket(key graphstore.EdgeKey[S], 
 	if summary.Count == 0 {
 		return nil
 	}
-	bucket := &weight{lastHLC: header.HLC, lastOrdinal: header.LastOrdinal, sum: summary.Weight, minExp: summary.Earliest, lastFlushLen: summary.Count, stored: summary}
+	bucket := newStoredWeight(header, summary)
 	s.bindWeightLoader(key, bucket)
 	return bucket
+}
+
+func newStoredWeight(header graphstore.Edge, summary graph.EdgeSummary) *weight {
+	return &weight{lastHLC: header.HLC, lastOrdinal: header.LastOrdinal, sum: summary.Weight, minExp: summary.Earliest, lastFlushLen: summary.Count, stored: summary}
 }
 
 // Caller owns the bucket lock or a newly allocated, unpublished bucket.
@@ -146,6 +154,60 @@ func (r *storedEdgeReader[S, T]) values() ([]weightValue, error) {
 	return values, err
 }
 
+// pendingStoredEdgeReader owns the applied Add rows whose original WAL
+// append definitely failed. Other operations see those rows on top of the
+// same committed generation until a successful publication makes them durable.
+type pendingStoredEdgeReader[S comparable, T any] struct {
+	base       *storedEdgeReader[S, T]
+	generation uint64
+	appliedAt  time.Time
+	sources    []storedEdgeAppendSource
+}
+
+func (r *pendingStoredEdgeReader[S, T]) visitPinned(ctx context.Context, view *graphstore.ReadView, header graphstore.Edge, visit func(graphstore.SourceID, graphstore.Source) error) error {
+	if view.Generation != r.generation || view.Database() != r.base.store.db {
+		return graphstore.ErrGenerationChanged
+	}
+	return mergeStoredEdgeAppendSources(ctx, r.base.store.rows, view, r.base.key, header, r.sources,
+		func(id graphstore.SourceID, source graphstore.Source) error {
+			if !cache.IsLiveAt(source.Expiration, r.appliedAt) {
+				return nil
+			}
+			return visit(id, source)
+		}, func(row storedEdgeAppendSource) error { return visit(row.ID, row.Source) })
+}
+
+func (r *pendingStoredEdgeReader[S, T]) visit(visit func(graphstore.SourceID, graphstore.Source) error) error {
+	return r.base.read(func(view *graphstore.ReadView, header graphstore.Edge) error {
+		return r.visitPinned(context.Background(), view, header, visit)
+	})
+}
+
+func (r *pendingStoredEdgeReader[S, T]) summaryAt(now time.Time) (graph.EdgeSummary, error) {
+	var summary graph.EdgeSummary
+	err := r.visit(func(id graphstore.SourceID, source graphstore.Source) error {
+		if cache.IsLiveAt(source.Expiration, now) {
+			summary.AddSource(source.Weight, source.Expiration, id.ContribID != (ContribID{}))
+		}
+		return nil
+	})
+	return summary, err
+}
+
+func (r *pendingStoredEdgeReader[S, T]) values() ([]weightValue, error) {
+	var values []weightValue
+	err := r.visit(func(id graphstore.SourceID, source graphstore.Source) error {
+		values = append(values, weightFromSource(graphstore.SourceEntry{ID: id, Source: source}))
+		return nil
+	})
+	return values, err
+}
+
+func (r *pendingStoredEdgeReader[S, T]) resetFollowsSources(graphstore.Edge, hlc.Timestamp) (bool, error) {
+	// A reset must reconcile the journal's Sources as well as committed rows.
+	return false, nil
+}
+
 func (w *weight) coldSummaryLocked(now time.Time) (graph.EdgeSummary, error) {
 	if !w.storedSummaryInvalid && (w.stored.Earliest.IsZero() || now.Before(w.stored.Earliest)) {
 		return w.stored, nil
@@ -153,10 +215,13 @@ func (w *weight) coldSummaryLocked(now time.Time) (graph.EdgeSummary, error) {
 	return w.reader.summaryAt(now)
 }
 
-// beginEdit owns the retained rows and journals only identities changed by this edit.
+// beginEdit owns the retained rows and carries any already applied changes
+// into the next mutation journal.
 func (w *weight) beginEdit(values []weightValue, now time.Time) {
 	w.values = values
-	w.changes = make(sourceChanges)
+	if w.changes == nil {
+		w.changes = make(sourceChanges)
+	}
 	w.needsSort = true
 	w.cold = false
 	w.flushLockedAt(now)

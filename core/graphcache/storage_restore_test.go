@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -132,6 +133,19 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 			got.stored.Earliest != want.stored.Earliest || got.stored.Latest != want.stored.Latest || got.lastOrdinal != want.lastOrdinal ||
 			got.lastHLC != want.lastHLC || math.Float32bits(got.stored.Weight) != math.Float32bits(want.stored.Weight) {
 			t.Fatalf("%+v: streaming summary %+v, legacy %+v", k, got, want)
+		}
+		for _, cache := range []*GraphCache[string, string]{legacy, ordered} {
+			tailID, headID, ok := cache.edges.lookupIDs(k.Tail, k.Head)
+			if !ok {
+				t.Fatalf("missing recovered endpoints for %+v", k)
+			}
+			tail, _ := cache.dict.resolve(tailID)
+			head, _ := cache.dict.resolve(headID)
+			stored := cache.edges.bucket(k.Tail, k.Head).reader.(*storedEdgeReader[string, string])
+			if unsafe.StringData(stored.key.Tail) != unsafe.StringData(tail) ||
+				unsafe.StringData(stored.key.Head) != unsafe.StringData(head) {
+				t.Fatalf("recovered reader retained a separate endpoint key for %+v", k)
+			}
 		}
 	}
 	mixed := ordered.edges.bucket(zero.Tail, zero.Head)

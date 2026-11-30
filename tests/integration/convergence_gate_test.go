@@ -409,6 +409,18 @@ func TestConvergence_DisorderedStoredAddUsesCanonicalWeight(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := receiver.sdk.PutEdge(ctx, "i", "j", large, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.sdk.AddEdgesWithIDs(ctx, []client.EdgeAddInput{
+		{Edge: client.EdgeInput{Tail: "i", Head: "j", Weight: 1, Expiration: deadline}, ContribID: client.ContribID{0xf2}},
+		{Edge: client.EdgeInput{Tail: "i", Head: "j", Weight: -large, Expiration: deadline}, ContribID: client.ContribID{0xf1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if weight, err := receiver.sdk.AddEdge(ctx, "i", "j", 7, time.Minute); err != nil || weight != large {
+		t.Fatalf("later receiver Add = %v, %v", weight, err)
+	}
 	for i, pair := range pairs {
 		id := client.ContribID{byte(0x73 + i)}
 		if weight, err := receiver.sdk.AddEdgeWithID(ctx, pair[0], pair[1], float32(i+1), time.Minute, id); err != nil || weight != large {
@@ -445,6 +457,9 @@ func TestConvergence_DisorderedStoredAddUsesCanonicalWeight(t *testing.T) {
 	}
 	if got, ok := waitForWireEdge(t, ctx, receiver.raw, "g", "h", 1, 5*time.Second); !ok || got != 1 {
 		t.Fatalf("receiver inverted tail pair = %v, found %t", got, ok)
+	}
+	if got, ok := waitForWireEdge(t, ctx, receiver.raw, "i", "j", 8, 5*time.Second); !ok || got != 8 {
+		t.Fatalf("receiver interleaved batch = %v, found %t", got, ok)
 	}
 }
 

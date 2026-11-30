@@ -116,6 +116,20 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 		if w.stored.Count != want {
 			return false
 		}
+		if len(w.changes) > 0 {
+			matched := 0
+			for _, source := range sources {
+				if pending, ok := w.changes[source.ID]; ok {
+					if pending.deleted || !source.Source.Equal(pending.source) {
+						return false
+					}
+					matched++
+				}
+			}
+			if matched != len(w.changes) {
+				return false
+			}
+		}
 		// Online reclamation can invalidate a derived summary without
 		// retaining a second copy of the bucket. The outer comparison
 		// also verifies that this is the active committed storage cut.
