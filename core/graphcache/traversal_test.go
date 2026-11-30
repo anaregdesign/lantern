@@ -1233,3 +1233,99 @@ func TestTraversalPinsExistingEdgeWeightsAcrossConcurrentReaders(t *testing.T) {
 		t.Fatalf("fast Add after release = %v, %v, want 7, true", w, ok)
 	}
 }
+
+func TestNeighborFanOutKeepsSelectedExpirations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewGraphCache[string, int](0)
+		const seed = "public/seed"
+		now := time.Now()
+		hour := now.Add(time.Hour)
+		twoHours := now.Add(2 * time.Hour)
+		threeHours := now.Add(3 * time.Hour)
+		for _, edge := range []struct {
+			head       string
+			weight     float32
+			expiration time.Time
+		}{
+			{"public/a", 1, hour}, {"public/b", 1, twoHours},
+			{"public/c", 4, time.Time{}}, {"public/d", 4, threeHours},
+			{"private/high", 50, hour}, {"public/rejected", -10, hour},
+			{"public/expired", 100, now.Add(time.Second)},
+		} {
+			c.PutEdgeWithExpiration(seed, edge.head, edge.weight, edge.expiration)
+		}
+		time.Sleep(time.Second)
+		scope := []KeyRange{{Lower: "public/", Upper: "public0"}}
+		view, err := NewQueryView(scope, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := WithQueryView(t.Context(), view)
+		keep := func(head string) bool { return head != "public/rejected" }
+		for _, tc := range []struct {
+			k         int
+			smallest  bool
+			weights   map[string]float32
+			deadlines map[string]time.Time
+		}{
+			{1, true, map[string]float32{"public/a": 1}, map[string]time.Time{"public/a": hour}},
+			{1, false, map[string]float32{"public/c": 4}, map[string]time.Time{"public/c": {}}},
+			{
+				8, false,
+				map[string]float32{"public/a": 1, "public/b": 1, "public/c": 4, "public/d": 4},
+				map[string]time.Time{"public/a": hour, "public/b": twoHours, "public/c": {}, "public/d": threeHours},
+			},
+			{0, false, map[string]float32{}, map[string]time.Time{}},
+			{-1, true, map[string]float32{}, map[string]time.Time{}},
+		} {
+			g, deadlines, err := c.NeighborWithExpirationsContext(ctx, seed, 1, tc.k, WeightingRaw, tc.smallest, keep)
+			if err != nil || !reflect.DeepEqual(g.Edges[seed], tc.weights) || !reflect.DeepEqual(deadlines[seed], tc.deadlines) || len(g.Vertices) != len(tc.weights)+1 {
+				t.Fatalf("k=%d smallest=%t returned %v, %v, %v", tc.k, tc.smallest, g, deadlines, err)
+			}
+		}
+	})
+}
+
+func fanOutTestGraph(degree int) *GraphCache[string, int] {
+	c := NewGraphCache[string, int](time.Hour)
+	for i := range degree {
+		c.AddEdge("seed", fmt.Sprintf("head-%04d", i), float32(i%97+1))
+	}
+	return c
+}
+
+func TestNeighborFanOutAllocationBound(t *testing.T) {
+	const fanOut = 8
+	allocations := func(degree int) float64 {
+		c := fanOutTestGraph(degree)
+		return testing.AllocsPerRun(10, func() {
+			g, _, err := c.NeighborWithExpirationsContext(t.Context(), "seed", 1, fanOut, WeightingRaw, false, nil)
+			if err != nil || len(g.Edges["seed"]) != fanOut {
+				t.Fatalf("degree %d: unexpected neighbors %v, %v", degree, g, err)
+			}
+		})
+	}
+	small, large := allocations(16), allocations(4096)
+	if large > small+6 {
+		t.Fatalf("fan-out %d allocations grew from %.0f to %.0f with degree", fanOut, small, large)
+	}
+}
+
+func BenchmarkNeighborFanOut(b *testing.B) {
+	for _, degree := range []int{4, 16, 4096} {
+		b.Run(fmt.Sprintf("degree-%d", degree), func(b *testing.B) {
+			c := fanOutTestGraph(degree)
+			for _, expirations := range []bool{false, true} {
+				b.Run(fmt.Sprintf("ttl-%t", expirations), func(b *testing.B) {
+					b.ReportAllocs()
+					for b.Loop() {
+						g, _, err := c.neighborContext(b.Context(), "seed", 1, 8, WeightingRaw, false, nil, expirations)
+						if err != nil || len(g.Edges["seed"]) != min(8, degree) {
+							b.Fatal("unexpected neighbors", err)
+						}
+					}
+				})
+			}
+		})
+	}
+}

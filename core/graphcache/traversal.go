@@ -189,14 +189,30 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 		// once here so BM25 length-normalises every edge of the tail against
 		// the corpus mean (bm25AvgLen).
 		docLen := len(heads)
-		capacity := len(heads)
-		if view != nil {
-			capacity = min(capacity, max(k, 0))
+		type neighbor struct {
+			head       S
+			expiration time.Time
 		}
-		edges := make(pq.SortableMap[S, float32], capacity)
+		capacity := min(docLen, max(k, 0))
+		edges := make(map[S]float32, capacity)
 		var expRow map[S]time.Time
 		if collectExpirations {
 			expRow = make(map[S]time.Time, capacity)
+		}
+		record := func(head S, weight float32, expiration time.Time) {
+			edges[head] = weight
+			if expRow != nil {
+				expRow[head] = expiration
+			}
+		}
+		// A row that already fits can publish each eligible edge directly.
+		// Otherwise retain only the best k heads and their sampled expirations.
+		var selected *pq.Selection[neighbor, float32]
+		if docLen > k {
+			selection := pq.NewSelection[neighbor, float32](k, selectSmallest, func(a, b neighbor) bool {
+				return stableKeyLess(a.head, b.head)
+			})
+			selected = &selection
 		}
 		for headID, w := range heads {
 			head, ok := c.edges.resolveID(headID)
@@ -220,28 +236,15 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 			if !nonZero {
 				continue
 			}
-			edges[head] = c.scoreEdge(weighting, sum, headID, docLen, bm25N, bm25AvgLen)
-			if expRow != nil {
-				expRow[head] = latest
+			score := c.scoreEdge(weighting, sum, headID, docLen, bm25N, bm25AvgLen)
+			if selected == nil {
+				record(head, score, latest)
+			} else {
+				selected.Add(neighbor{head: head, expiration: latest}, score)
 			}
 		}
-
-		// Prune to the k edges at the Objective-selected extreme — the k
-		// smallest weights when selectSmallest (MINIMIZE), the k largest
-		// otherwise (#560) — then trim expirations to the survivors.
-		if selectSmallest {
-			edges = edges.BottomStable(k, stableKeyLess[S])
-		} else {
-			edges = edges.TopStable(k, stableKeyLess[S])
-		}
-		if expRow != nil {
-			filtered := make(map[S]time.Time, len(edges))
-			for head := range edges {
-				if exp, has := expRow[head]; has {
-					filtered[head] = exp
-				}
-			}
-			expRow = filtered
+		if selected != nil {
+			selected.Visit(func(n neighbor, score float32) { record(n.head, score, n.expiration) })
 		}
 
 		mu.Lock()
