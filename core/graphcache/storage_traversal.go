@@ -17,6 +17,26 @@ import (
 
 var ErrStoredTraversalBudgetExceeded = errors.New("stored graph read budget exhausted")
 
+type storedTraversalLimit string
+
+const (
+	storedTraversalRows      storedTraversalLimit = "storage rows"
+	storedTraversalBytes     storedTraversalLimit = "storage bytes"
+	storedTraversalEdgeBytes storedTraversalLimit = "single Edge storage bytes"
+	storedTraversalVertices  storedTraversalLimit = "retained Vertex states"
+)
+
+type storedTraversalBudgetError struct {
+	resource storedTraversalLimit
+	limit    int
+}
+
+func (e *storedTraversalBudgetError) Error() string {
+	return fmt.Sprintf("%v: %s limit %d", ErrStoredTraversalBudgetExceeded, e.resource, e.limit)
+}
+
+func (e *storedTraversalBudgetError) Unwrap() error { return ErrStoredTraversalBudgetExceeded }
+
 const (
 	// Includes graph headers, source payloads and returned Vertex payloads.
 	maxStoredTraversalReadBytes = 64 << 20
@@ -35,33 +55,39 @@ const (
 // StoredTraversal reads one admitted immutable cut. Its caller owns the view
 // and uses one reader per attempt. Traversals retain no rows across calls.
 type StoredTraversal[V any] struct {
-	rows       *graphstore.Rows[string, V]
-	cut        *graphstore.ReadView
-	now        time.Time
-	scope      *QueryView
-	readLeft   int
-	byteLeft   int
-	budget     PPRWorkBudget
-	weight     EdgeWeighting
-	topology   graphstore.TopologyStats
-	avgLen     float64
-	statsReady bool
+	rows           *graphstore.Rows[string, V]
+	cut            *graphstore.ReadView
+	now            time.Time
+	scope          *QueryView
+	maxStorageRows int
+	storageRows    int
+	storageBytes   int
+	budget         PPRWorkBudget
+	weight         EdgeWeighting
+	topology       graphstore.TopologyStats
+	avgLen         float64
+	statsReady     bool
 }
 
 func NewStoredTraversal[V any](rows *graphstore.Rows[string, V], cut *graphstore.ReadView, now time.Time, scope *QueryView, budget PPRWorkBudget) *StoredTraversal[V] {
 	budget = budget.normalized()
 	return &StoredTraversal[V]{
 		rows: rows, cut: cut, now: now, scope: scope,
-		readLeft: budget.MaxTouchedEdges, byteLeft: maxStoredTraversalReadBytes, budget: budget,
+		// Keep the existing row ceiling derived from the configured work
+		// limit. Storage charges are independent of forward-push touches.
+		maxStorageRows: budget.MaxTouchedEdges, budget: budget,
 	}
 }
 
-func (r *StoredTraversal[V]) charge(bytes int) error {
-	if r.readLeft == 0 || bytes > r.byteLeft {
-		return ErrStoredTraversalBudgetExceeded
+func (r *StoredTraversal[V]) chargeStorageRow(bytes int) error {
+	if r.storageRows == r.maxStorageRows {
+		return &storedTraversalBudgetError{storedTraversalRows, r.maxStorageRows}
 	}
-	r.readLeft--
-	r.byteLeft -= bytes
+	if bytes > maxStoredTraversalReadBytes-r.storageBytes {
+		return &storedTraversalBudgetError{storedTraversalBytes, maxStoredTraversalReadBytes}
+	}
+	r.storageRows++
+	r.storageBytes += bytes
 	return nil
 }
 
@@ -82,7 +108,7 @@ func (r *StoredTraversal[V]) loadTopology() error {
 		return nil
 	}
 	// The corpus record is a family header and two 64-bit counters.
-	if err := r.charge(26); err != nil {
+	if err := r.chargeStorageRow(26); err != nil {
 		return err
 	}
 	stats, ready, err := r.rows.GetTopologyStats(r.cut.Snapshot, r.cut.Generation)
@@ -104,7 +130,7 @@ func (r *StoredTraversal[V]) loadTopology() error {
 }
 
 func (r *StoredTraversal[V]) vertex(key string) (V, bool, error) {
-	return r.rows.VertexAtWithReadCharge(r.cut.Rows(), key, r.now, r.charge)
+	return r.rows.VertexAtWithReadCharge(r.cut.Rows(), key, r.now, r.chargeStorageRow)
 }
 
 // Traversal starts at a live seed and reaches each neighbor through a checked
@@ -113,10 +139,10 @@ func (r *StoredTraversal[V]) edgeFromLiveEndpoint(ctx context.Context, key graph
 	left := maxStoredTraversalEdgeBytes
 	detail, err := r.rows.EdgeAtFromLiveEndpoint(ctx, r.cut.Snapshot, r.cut.Generation, key, live, r.now, func(bytes int) error {
 		if bytes > left {
-			return ErrStoredTraversalBudgetExceeded
+			return &storedTraversalBudgetError{storedTraversalEdgeBytes, maxStoredTraversalEdgeBytes}
 		}
 		left -= bytes
-		return r.charge(bytes)
+		return r.chargeStorageRow(bytes)
 	})
 	return graphstore.FoldedEdge[string]{Key: key, Detail: detail}, err
 }
@@ -128,7 +154,7 @@ func (r *StoredTraversal[V]) outgoing(ctx context.Context, tail, headPrefix stri
 func (r *StoredTraversal[V]) topologyDegree(key string) (graphstore.TopologyDegree, error) {
 	// The ordered string field can take up to two bytes per input byte
 	// plus its terminator. Include the family header and both counters.
-	if err := r.charge(28 + 2*len(key)); err != nil {
+	if err := r.chargeStorageRow(28 + 2*len(key)); err != nil {
 		return graphstore.TopologyDegree{}, err
 	}
 	return r.rows.GetTopologyDegree(r.cut.Snapshot, r.cut.Generation, key)
@@ -179,7 +205,7 @@ func (r *StoredTraversal[V]) outgoingRanges(ctx context.Context, tail string, ra
 		for interval := range ranges {
 			for head, err := range r.rows.EdgeHeadsRange(ctx, r.cut.Snapshot, r.cut.Generation, tail, interval.Lower, interval.Upper, nil) {
 				if err == nil {
-					err = r.charge(len(tail) + len(head))
+					err = r.chargeStorageRow(len(tail) + len(head))
 				}
 				if err != nil {
 					yield(zero, err)
@@ -205,7 +231,7 @@ func (r *StoredTraversal[V]) incoming(ctx context.Context, head string) iter.Seq
 	return func(yield func(graphstore.FoldedEdge[string], error) bool) {
 		for key, err := range r.rows.IncomingEdges(ctx, r.cut.Snapshot, r.cut.Generation, head) {
 			if err == nil {
-				err = r.charge(len(key.Tail) + len(key.Head))
+				err = r.chargeStorageRow(len(key.Tail) + len(key.Head))
 			}
 			if err != nil {
 				yield(graphstore.FoldedEdge[string]{}, err)
@@ -280,7 +306,7 @@ func (r *StoredTraversal[V]) Neighbor(ctx context.Context, seed, headPrefix stri
 					continue
 				}
 				if len(g.Vertices) >= r.budget.MaxPushes {
-					return nil, nil, ErrStoredTraversalBudgetExceeded
+					return nil, nil, &storedTraversalBudgetError{storedTraversalVertices, r.budget.MaxPushes}
 				}
 				value, present, err := r.vertex(head)
 				if err != nil {
@@ -594,7 +620,7 @@ func (r *StoredTraversal[V]) communityRanges(tail, prefix, seed string) iter.Seq
 // require a complete incoming projection on this cut.
 func (r *StoredTraversal[V]) Degree(ctx context.Context, prefix string, k int, direction DegreeDirection, weighted bool) ([]DegreeEntry[string], error) {
 	if direction != DegreeOut {
-		if err := r.charge(10); err != nil {
+		if err := r.chargeStorageRow(10); err != nil {
 			return nil, err
 		}
 		ready, err := r.rows.HasIncomingEdgeIndex(r.cut.Snapshot, r.cut.Generation)
@@ -609,12 +635,12 @@ func (r *StoredTraversal[V]) Degree(ctx context.Context, prefix string, k int, d
 	for interval := range r.scope.Ranges(prefix, false, false) {
 		for tail, err := range r.rows.VertexKeysRange(ctx, r.cut.Snapshot, r.cut.Generation, interval.Lower, interval.Upper, nil, false) {
 			if err == nil {
-				err = r.charge(len(tail))
+				err = r.chargeStorageRow(len(tail))
 			}
 			if err != nil {
 				return nil, err
 			}
-			present, err := r.rows.HasVertexAtWithReadCharge(r.cut.Snapshot, r.cut.Generation, tail, r.now, r.charge)
+			present, err := r.rows.HasVertexAtWithReadCharge(r.cut.Snapshot, r.cut.Generation, tail, r.now, r.chargeStorageRow)
 			if err != nil {
 				return nil, err
 			}

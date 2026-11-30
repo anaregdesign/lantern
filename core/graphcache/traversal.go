@@ -674,7 +674,7 @@ func pushPageRank[S comparable](ctx context.Context, seed S, alpha, epsilon floa
 				}
 				if maxStates > 0 && len(residual) >= maxStates {
 					if _, exists := residual[edge.head]; !exists {
-						return nil, ErrStoredTraversalBudgetExceeded
+						return nil, &storedTraversalBudgetError{storedTraversalVertices, maxStates}
 					}
 				}
 				residual[edge.head] += spread * (edge.weight / row.weight)
