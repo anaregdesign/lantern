@@ -104,14 +104,13 @@ func storeFloor[S comparable, T any](rows *graphstore.Rows[S, T], batch graphsto
 }
 
 func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, key EdgeKey[S]) error {
-	k := graphstore.EdgeKey[S]{Tail: key.Tail, Head: key.Head}
 	bucket := c.edges.bucket(key.Tail, key.Head)
 	if bucket != nil {
 		bucket.mu.Lock()
 		cold := bucket.cold
 		if !cold && bucket.changes != nil {
 			defer bucket.mu.Unlock()
-			return writeSourceChanges(bucket, rows, snapshot, batch, generation, k)
+			return writeSourceChanges(bucket, rows, snapshot, batch, generation, key)
 		}
 		bucket.mu.Unlock()
 		if cold {
@@ -119,13 +118,13 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 		}
 	}
 	if bucket == nil {
-		if err := rows.DeleteSources(ctx, snapshot, batch, generation, k); err != nil {
+		if err := rows.DeleteSources(ctx, snapshot, batch, generation, key); err != nil {
 			return err
 		}
-		return rows.DeleteEdge(batch, generation, k)
+		return rows.DeleteEdge(batch, generation, key)
 	}
 	edge, sources := storageEdge(bucket)
-	for entry, err := range rows.Sources(ctx, snapshot, generation, k) {
+	for entry, err := range rows.Sources(ctx, snapshot, generation, key) {
 		if err != nil {
 			return err
 		}
@@ -138,16 +137,16 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 			}
 			after = &next
 		}
-		if err := rows.ReplaceSource(batch, generation, k, entry.ID, &entry.Source, after); err != nil {
+		if err := rows.ReplaceSource(batch, generation, key, entry.ID, &entry.Source, after); err != nil {
 			return err
 		}
 	}
 	for id, source := range sources {
-		if err := rows.ReplaceSource(batch, generation, k, id, nil, &source); err != nil {
+		if err := rows.ReplaceSource(batch, generation, key, id, nil, &source); err != nil {
 			return err
 		}
 	}
-	return rows.PutEdge(batch, generation, k, edge)
+	return rows.PutEdge(batch, generation, key, edge)
 }
 
 func storageEdge(bucket *weight) (graphstore.Edge, map[graphstore.SourceID]graphstore.Source) {

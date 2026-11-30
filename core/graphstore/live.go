@@ -52,11 +52,7 @@ func (r *Rows[K, V]) HasVertexAtWithReadCharge(snap *tarp.Snapshot, gen uint64, 
 	return found && cache.IsLiveAt(expiry, now), err
 }
 
-type EdgeDetail struct {
-	Weight     float32
-	Expiration time.Time
-	Found      bool
-}
+type EdgeDetail = graph.EdgeDetail
 
 // EdgeAt folds only this bucket's live sources and requires both endpoints in
 // the same snapshot. Replicated weights sum in deterministic HLC/identity

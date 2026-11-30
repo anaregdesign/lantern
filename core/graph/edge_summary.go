@@ -2,6 +2,20 @@ package graph
 
 import "time"
 
+// EdgeKey identifies one directed logical Edge.
+type EdgeKey[K comparable] struct {
+	Tail K
+	Head K
+}
+
+// EdgeDetail reports the live weight and expiration at the observed cut.
+// Found is false for absent, expired, zero-sum or dangling Edges.
+type EdgeDetail struct {
+	Weight     float32
+	Expiration time.Time
+	Found      bool
+}
+
 // EdgeSummary folds a caller-selected set of sources in canonical float32
 // accumulation order. Reads select sources live at their observation time.
 // Recovery can also fold retained rows before TTL reclamation.

@@ -141,7 +141,7 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 	if got := ordered.edges.bucket(nan.Tail, nan.Head); math.Float32bits(got.stored.Weight) != 0x7fc12345 {
 		t.Fatalf("NaN payload changed: %08x", math.Float32bits(got.stored.Weight))
 	}
-	if ordered.edges.bucket(dead.Tail, dead.Head) != nil || ordered.edgeCausalBarriers[EdgeKey[string]{dead.Tail, dead.Head}] != floor {
+	if ordered.edges.bucket(dead.Tail, dead.Head) != nil || ordered.edgeCausalBarriers[dead] != floor {
 		t.Fatal("expired bucket did not become a causal barrier")
 	}
 	if err := ordered.CompleteStorageRecovery(ctx); err != nil {

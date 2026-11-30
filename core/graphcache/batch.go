@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 )
@@ -57,10 +58,7 @@ func edgeItemLiveAt[S comparable](item EdgeItem[S], now time.Time) bool {
 }
 
 // EdgeKey identifies a directed edge for batch deletion via DeleteEdges.
-type EdgeKey[S comparable] struct {
-	Tail S
-	Head S
-}
+type EdgeKey[S comparable] = graph.EdgeKey[S]
 
 // EdgeContributionKey names one Add row rather than the entire edge. ContribID
 // must be nonzero; it is the Add identity, not a deletion operation ID.

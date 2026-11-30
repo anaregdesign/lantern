@@ -77,7 +77,7 @@ func (c *GraphCache[S, T]) flushAt(now time.Time) (zero, dangling int) {
 		if tail, tailOK := c.edges.resolveID(tailID); tailOK {
 			if head, headOK := c.edges.resolveID(headID); headOK {
 				if c.storage != nil {
-					c.storage.pending.edges = append(c.storage.pending.edges, EdgeKey[S]{tail, head})
+					c.storage.pending.edges = append(c.storage.pending.edges, EdgeKey[S]{Tail: tail, Head: head})
 				}
 				// Any physical bucket removal must retain its non-zero Put
 				// floor—not only TTL-zero removal. A zero-weight live Put,

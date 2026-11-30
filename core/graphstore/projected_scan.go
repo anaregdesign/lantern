@@ -196,7 +196,7 @@ func (r *Rows[K, V]) EdgeHeadsRange(ctx context.Context, snap *tarp.Snapshot, ge
 		}
 		bounds := projectedBounds(p, lower, upper)
 		if after != nil {
-			k, err := r.edgeKey(gen, edgeFamily, EdgeKey[K]{tail, *after})
+			k, err := r.edgeKey(gen, edgeFamily, EdgeKey[K]{Tail: tail, Head: *after})
 			if err != nil {
 				yield(zero, err)
 				return

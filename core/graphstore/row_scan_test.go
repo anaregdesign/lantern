@@ -26,7 +26,7 @@ func TestRowScanLexicalPrefixCursor(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, head := range keys {
-			if err := r.PutEdge(&batch, 7, EdgeKey[string]{tail, head}, Edge{}); err != nil {
+			if err := r.PutEdge(&batch, 7, EdgeKey[string]{Tail: tail, Head: head}, Edge{}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -71,7 +71,7 @@ func TestRowScanLexicalPrefixCursor(t *testing.T) {
 				t.Fatalf("prefix %q reverse=%t got %q want %q", prefix, reverse, got, want)
 			}
 		}
-		want := []EdgeKey[string]{{"a", "東"}, {"a", "東京"}, {"a\x00", "東"}, {"a\x00", "東京"}, {"ab", "東"}, {"ab", "東京"}}
+		want := []EdgeKey[string]{{Tail: "a", Head: "東"}, {Tail: "a", Head: "東京"}, {Tail: "a\x00", Head: "東"}, {Tail: "a\x00", Head: "東京"}, {Tail: "ab", Head: "東"}, {Tail: "ab", Head: "東京"}}
 		if reverse {
 			slices.Reverse(want)
 		}
