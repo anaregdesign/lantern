@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"bytes"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -74,6 +76,8 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const nanBits uint32 = 0x7fc12345
+	deadline := time.Now().Add(time.Hour).UTC()
 	expired := time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
 	if err := db.Update(func(g uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
 		for _, key := range []string{"a", "b", "b\x00", "c", "d", "z"} {
@@ -94,15 +98,19 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 			if err := rows.PutEdge(b, g, k, graphstore.Edge{LastOrdinal: 2}); err != nil {
 				return err
 			}
-			if err := rows.ReplaceSource(b, g, k, graphstore.SourceID{}, nil, &graphstore.Source{Weight: 1}); err != nil {
+			reset, add := graphstore.Source{Weight: 1}, graphstore.Source{Weight: 3}
+			switch head {
+			case "b\x00":
+				add.Weight = -1
+			case "z":
+				// A recovered historical weight must keep its float32 payload on reads.
+				reset = graphstore.Source{Weight: math.Float32frombits(nanBits), Expiration: deadline}
+				add.Expiration = deadline
+			}
+			if err := rows.ReplaceSource(b, g, k, graphstore.SourceID{}, nil, &reset); err != nil {
 				return err
 			}
-
-			w := float32(3)
-			if head == "b\x00" {
-				w = -1
-			}
-			if err := rows.PutSource(b, g, k, graphstore.SourceID{Ordinal: 1}, graphstore.Source{Weight: w}); err != nil {
+			if err := rows.PutSource(b, g, k, graphstore.SourceID{Ordinal: 1}, add); err != nil {
 				return err
 			}
 			if err := rows.PutSource(b, g, k, graphstore.SourceID{Ordinal: 2}, graphstore.Source{Weight: 100, Expiration: expired}); err != nil {
@@ -138,9 +146,22 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 		t.Fatalf("vertex batch=%v err=%v", vertices, err)
 	}
 	key := func(head string) *pb.EdgeKey { return &pb.EdgeKey{Tail: "a", Head: head} }
-	edges, err := s.GetEdges(ctx, &pb.GetEdgesRequest{Edges: []*pb.EdgeKey{key("a"), key("missing"), key("b\x00"), key("d"), key("a")}})
-	if err != nil || len(edges.GetEdges()) != 2 || edges.GetEdges()[1].GetWeight() != 4 || len(edges.GetMissing()) != 3 {
-		t.Fatalf("edge batch=%v err=%v", edges, err)
+	z := key("z")
+	request := []*pb.EdgeKey{z, key("missing"), key("a"), key("b\x00"), z, key("d"), key("absent"), key("missing")}
+	edges, err := s.GetEdges(ctx, &pb.GetEdgesRequest{Edges: request})
+	recovered := &pb.Edge{Tail: "a", Head: "z", Weight: math.Float32frombits(nanBits), Expiration: timestamppb.New(deadline)}
+	wantEdges := &pb.GetEdgesResponse{
+		Edges:   []*pb.Edge{recovered, {Tail: "a", Head: "a", Weight: 4}, recovered},
+		Missing: []*pb.EdgeKey{key("missing"), key("b\x00"), key("d"), key("absent"), key("missing")},
+	}
+	if err != nil || !proto.Equal(edges, wantEdges) {
+		t.Fatalf("edge batch=%v err=%v, want %v", edges, err, wantEdges)
+	}
+	// Protobuf equality treats all NaNs as equal. Check each duplicate's bits.
+	for _, i := range []int{0, 2} {
+		if bits := math.Float32bits(edges.Edges[i].Weight); bits != nanBits {
+			t.Fatalf("edge %d weight bits = %08x, want %08x", i, bits, nanBits)
+		}
 	}
 	ranges := []graphcache.KeyRange{{Lower: "a", Upper: "b"}, {Lower: "b\x00", Upper: "e"}}
 	view, err := graphcache.NewQueryView(ranges, ranges)
