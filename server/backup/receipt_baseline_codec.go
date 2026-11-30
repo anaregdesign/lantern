@@ -123,11 +123,15 @@ func validateReceiptBaselineCapture(ctx context.Context, capture dataruntime.Rec
 	if capture.Retired.ClockHighWaterMillis != capture.Receipts.ClockHighWaterMillis {
 		return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, fmt.Errorf("%w: active and retired high-water differ", errReceiptCombinedBaseline)
 	}
+	if _, sealed := capture.GraphSource.(*sealedReceiptGraph); capture.GraphSource != nil && !sealed {
+		return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, wholeStateArchiveError("graph source is not owned by the native collector")
+	}
 	archive := wholeStateArchive{
-		Graph:    capture.Graph,
-		Receipts: capture.Receipts,
-		Policy:   capture.Policy,
-		Origins:  capture.Origins,
+		Graph:       capture.Graph,
+		graphSource: capture.GraphSource,
+		Receipts:    capture.Receipts,
+		Policy:      capture.Policy,
+		Origins:     capture.Origins,
 	}
 	if err := validateWholeStateArchive(archive); err != nil {
 		return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, err
@@ -206,6 +210,7 @@ func receiptBaselineCandidate(archive wholeStateArchive, stage *receiptWholeStat
 	return &dataruntime.ReceiptBaselineCandidate{
 		NamespaceFormat: archive.Graph[0].GetHeader().GetNamespaceFormat(),
 		Graph:           stage.graph,
+		PrepareGraph:    stage.prepareGraph,
 		Receipts:        stage.receipts,
 		Retired:         retired,
 		Policy:          stage.policy,

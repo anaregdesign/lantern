@@ -13,6 +13,7 @@ import (
 type storageResidency[S comparable, T any] struct {
 	rows                *graphstore.Rows[S, T]
 	db                  *graphstore.DB
+	expectedGeneration  uint64
 	fault               atomic.Pointer[error]
 	recoveryAt          time.Time
 	recoveryExpired     bool
@@ -47,9 +48,23 @@ func (s *storageResidency[S, T]) fence(err error) error {
 	return err
 }
 
+func (s *storageResidency[S, T]) read() (*graphstore.ReadView, error) {
+	view, err := s.db.Read()
+	if err != nil {
+		return nil, err
+	}
+	if s.expectedGeneration != 0 && view.Generation != s.expectedGeneration {
+		return nil, errors.Join(graphstore.ErrGenerationChanged, view.Close())
+	}
+	return view, nil
+}
+
 func (s *storageResidency[S, T]) vertex(key S, expiry time.Time) (T, error) {
 	var value T
 	err := s.db.WithCommittedSnapshot(func(g uint64, snap *tarp.Snapshot) error {
+		if s.expectedGeneration != 0 && g != s.expectedGeneration {
+			return graphstore.ErrGenerationChanged
+		}
 		v, found, err := s.rows.GetVertex(snap, g, key)
 		if err != nil {
 			return err
@@ -126,11 +141,11 @@ func (c *GraphCache[S, T]) ReadVertex(key S) (T, bool, error) {
 	return v, ok, c.StorageError()
 }
 
-func (c *GraphCache[S, T]) bindStorage(rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	if rows == nil || view == nil || view.Database() == nil {
-		return errors.New("graphcache: storage requires bound rows and read view")
+func (c *GraphCache[S, T]) bindStorage(rows *graphstore.Rows[S, T], db *graphstore.DB) error {
+	if rows == nil || db == nil {
+		return errors.New("graphcache: storage requires bound rows and database")
 	}
-	c.storage = &storageResidency[S, T]{rows: rows, db: view.Database()}
+	c.storage = &storageResidency[S, T]{rows: rows, db: db}
 	c.vertices.SetValueLoader(c.storage.vertex)
 	c.bindStorageGCHooks()
 	c.releaseStorageIndexes()

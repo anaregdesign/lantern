@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -73,20 +74,54 @@ func (s *Executor) GetServerStatus(ctx context.Context, _ *pb.GetServerStatusReq
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	rt := s.runtime
+	if rt == nil || rt.tarp == nil || rt.tarp.diskSearch == nil {
+		return s.captureServerStatus(ctx, func() (search.IndexMemoryStats, error) {
+			return s.cache.SearchIndexMemoryStats(), nil
+		})
+	}
+	probe, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	disk := rt.tarp.diskSearch
+	sample := func() (search.IndexMemoryStats, error) {
+		if rt.closed.Load() {
+			return search.IndexMemoryStats{Health: search.IndexIncomplete}, nil
+		}
+		return disk.tryIndexStats(probe, rt.tarp.db)
+	}
+	for {
+		resp, err := s.captureServerStatus(ctx, sample)
+		if err != errDiskSearchPublishing {
+			return resp, err
+		}
+		// Leave both Graph read latches while waiting for refresh. Retry the
+		// full status cut, including on probe expiry, so a Graph fault still
+		// takes precedence over an incomplete index sample.
+		if err := disk.waitForPublication(probe); err != nil {
+			return s.captureServerStatus(ctx, sample)
+		}
+	}
+}
+
+func (s *Executor) captureServerStatus(ctx context.Context, searchStats func() (search.IndexMemoryStats, error)) (*pb.GetServerStatusResponse, error) {
 	s.snapshotReadCutMu.RLock()
 	defer s.snapshotReadCutMu.RUnlock()
 	var resp *pb.GetServerStatusResponse
 	err := s.withCommittedView(func() error {
-		resp = s.serverStatusSnapshot(ctx)
+		stats, err := searchStats()
+		if err != nil {
+			return err
+		}
+		resp = s.serverStatusSnapshot(ctx, stats)
 		return nil
 	})
 	return resp, err
 }
 
-// serverStatusSnapshot reads the graph, index, and causal counters under the
-// caller's committed view. Keeping the copy together prevents a direct
-// GetServerStatus caller from observing a receipt publication midpoint.
-func (s *Executor) serverStatusSnapshot(ctx context.Context) *pb.GetServerStatusResponse {
+// serverStatusSnapshot pairs Graph and causal counters with the Search stats
+// sampled under the same committed view. A direct GetServerStatus caller never
+// observes a receipt publication midpoint.
+func (s *Executor) serverStatusSnapshot(ctx context.Context, searchStats search.IndexMemoryStats) *pb.GetServerStatusResponse {
 	info := s.statusInfo
 	if snapshot, ok := RequestPolicyFromContext(ctx); ok {
 		info.MaxBatchSize = nonnegativeRequestLimit(snapshot.Policy.Validation.MaxBatchSize)
@@ -107,7 +142,7 @@ func (s *Executor) serverStatusSnapshot(ctx context.Context) *pb.GetServerStatus
 		ReplicationEnabled: info.ReplicationEnabled,
 		VertexCount:        uint64(s.cache.VertexCount()),
 		EdgeCount:          uint64(s.cache.EdgeCount()),
-		Search:             s.searchCapabilities(ctx),
+		Search:             query.Capabilities(s.effectiveSearchEngine().Limits(), searchStats),
 		CausalMetadata:     causalMetadataStatus(s.cache.CausalMetadataStats()),
 	}
 	if !s.startedAt.IsZero() {
@@ -172,16 +207,6 @@ func nonNegativeUint64(value int) uint64 {
 		return 0
 	}
 	return uint64(value)
-}
-
-func (s *Executor) searchCapabilities(ctx context.Context) *pb.SearchCapabilities {
-	limits := s.effectiveSearchEngine().Limits()
-	if s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.diskSearch != nil {
-		probe, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		return query.Capabilities(limits, s.runtime.SearchIndexStats(probe))
-	}
-	return query.Capabilities(limits, s.cache.SearchIndexMemoryStats())
 }
 
 // SearchConfigFingerprint returns the stable search-capability fingerprint

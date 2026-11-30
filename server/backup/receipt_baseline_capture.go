@@ -23,6 +23,9 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	defaultTTL time.Duration,
 	configureGraph func(*graphcache.GraphCache[string, *pb.Vertex]) error,
 ) (*dataruntime.ReceiptBaselineCandidate, []*pb.SnapshotResponse, error) {
+	if capture.GraphSource != nil && ownership != dataruntime.OwnedGraphFrames {
+		return nil, nil, wholeStateArchiveError("sealed graph requires owned native installation")
+	}
 	archive, retired, err := validateReceiptBaselineCapture(ctx, capture)
 	if err != nil {
 		return nil, nil, err
@@ -30,9 +33,12 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	if _, err := writeRetiredCatalogArchive(ctx, io.Discard, capture.Policy, retired); err != nil {
 		return nil, nil, err
 	}
-	frames, err := prepareReceiptBaselineGraph(ctx, archive, ownership)
-	if err != nil {
-		return nil, nil, err
+	frames := archive.Graph
+	if archive.graphSource == nil {
+		frames, err = prepareReceiptBaselineGraph(ctx, archive, ownership)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	archive.Graph = frames
 	archive.Policy.ClockHighWater = archive.Receipts.ClockHighWater()
@@ -52,7 +58,7 @@ func prepareReceiptBaselineGraph(ctx context.Context, archive wholeStateArchive,
 		frames = make([]*pb.SnapshotResponse, 0, len(archive.Graph))
 	}
 	size := wholeStateArchiveHeaderSize
-	if err := visitWholeStateArchiveRecords(archive, func(kind byte, payload []byte) error {
+	if err := visitWholeStateArchiveRecords(ctx, archive, func(kind byte, payload []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

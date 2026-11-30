@@ -131,20 +131,43 @@ func (in tarpDiskSearchInput) changes(ctx context.Context, base search.DiskSourc
 }
 
 type tarpDiskSearchReader struct {
-	mu             sync.RWMutex
-	admissionOnce  sync.Once
-	admissionSlot  chan struct{}
-	base           atomic.Pointer[search.DiskIndex]
-	badBase        atomic.Pointer[search.DiskIndex]
-	project        func(string, *pb.Vertex) search.Document
-	maxChangeBytes int
-	maxChangeKeys  int
+	mu              sync.RWMutex
+	publicationMu   sync.Mutex
+	publishing      bool
+	publicationDone chan struct{}
+	admissionOnce   sync.Once
+	admissionSlot   chan struct{}
+	base            atomic.Pointer[search.DiskIndex]
+	badBase         atomic.Pointer[search.DiskIndex]
+	project         func(string, *pb.Vertex) search.Document
+	maxChangeBytes  int
+	maxChangeKeys   int
 }
 
 var errDiskSearchPublishing = errors.New("disk Search publication in progress")
 
+// waitForPublication joins the current derived publisher outside Graph cuts.
+// Mutation admission can be occupied after the derived view becomes readable.
+func (reader *tarpDiskSearchReader) waitForPublication(ctx context.Context) error {
+	reader.publicationMu.Lock()
+	if !reader.publishing {
+		reader.publicationMu.Unlock()
+		return ctx.Err()
+	}
+	if reader.publicationDone == nil {
+		reader.publicationDone = make(chan struct{})
+	}
+	done := reader.publicationDone
+	reader.publicationMu.Unlock()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+	return ctx.Err()
+}
+
 // tryCapture separates refresh contention from backend failures. Search must
-// leave the Graph read cut before waiting for a refresh to release admission.
+// leave the Graph read cut before waiting for a refresh to finish publishing.
 func (reader *tarpDiskSearchReader) tryCapture(ctx context.Context, db *graphstore.DB, spec query.Spec) (query.CaptureResult, error) {
 	if !reader.mu.TryRLock() {
 		return query.CaptureResult{}, errDiskSearchPublishing
@@ -245,25 +268,42 @@ func (r *ServingRuntime) SearchIndexStats(ctx context.Context) search.IndexMemor
 		return r.graph.SearchIndexMemoryStats()
 	}
 	reader := r.tarp.diskSearch
-	reader.mu.RLock()
-	defer reader.mu.RUnlock()
+	for {
+		stats, err := reader.tryIndexStats(ctx, r.tarp.db)
+		if err == nil {
+			return stats
+		}
+		if r.closed.Load() || reader.waitForPublication(ctx) != nil {
+			return search.IndexMemoryStats{Health: search.IndexIncomplete}
+		}
+	}
+}
+
+func (reader *tarpDiskSearchReader) tryIndexStats(ctx context.Context, graph *graphstore.DB) (search.IndexMemoryStats, error) {
 	incomplete := search.IndexMemoryStats{Health: search.IndexIncomplete}
-	view, err := r.tarp.db.Read()
+	if ctx.Err() != nil {
+		return incomplete, nil
+	}
+	if !reader.mu.TryRLock() {
+		return incomplete, errDiskSearchPublishing
+	}
+	defer reader.mu.RUnlock()
+	view, err := graph.Read()
 	if err != nil {
-		return incomplete
+		return incomplete, nil
 	}
 	defer func() { _ = view.Close() }()
 	now := time.Now()
 	index, input, err := reader.readInput(ctx, view, now)
 	if err != nil {
-		return incomplete
+		return incomplete, nil
 	}
 	stats, err := index.InspectAtWithChanges(ctx, now, input.changes(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys))
 	if err != nil {
 		reader.noteDerivedFault(index, err)
-		return incomplete
+		return incomplete, nil
 	}
-	return stats
+	return stats, nil
 }
 
 // publishBase excludes new Search captures and holds local write admission
@@ -274,6 +314,18 @@ func (reader *tarpDiskSearchReader) publishBase(ctx context.Context, publish fun
 		return err
 	}
 	defer release()
+	reader.publicationMu.Lock()
+	reader.publishing = true
+	reader.publicationMu.Unlock()
+	defer func() {
+		reader.publicationMu.Lock()
+		defer reader.publicationMu.Unlock()
+		reader.publishing = false
+		if reader.publicationDone != nil {
+			close(reader.publicationDone)
+			reader.publicationDone = nil
+		}
+	}()
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
 	return publish()

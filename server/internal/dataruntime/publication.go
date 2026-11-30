@@ -330,6 +330,19 @@ func (s *Executor) BeginSnapshotInstallChecked(ctx context.Context, check func()
 				result = "validation_rejected"
 				return err
 			}
+			var prepared *preparedTarpGraphSnapshot
+			if s.runtime != nil && s.runtime.tarp != nil {
+				// Install custody is still held. The Snapshot fault
+				// excludes writes while the hidden generation is prepared.
+				s.snapshotGenerationAttempted = true
+				var err error
+				prepared, err = s.prepareTarpGraphSnapshot(ctx)
+				if err != nil {
+					result = "storage_install_failed"
+					return err
+				}
+				defer prepared.target.Abort()
+			}
 			s.snapshotReadCutMu.Lock()
 			gate, err := s.lockPublicationGateChecked("snapshot", false, validate)
 			if err != nil {
@@ -337,9 +350,8 @@ func (s *Executor) BeginSnapshotInstallChecked(ctx context.Context, check func()
 				result = "publication_gate_rejected"
 				return err
 			}
-			if s.runtime != nil && s.runtime.tarp != nil {
-				s.snapshotGenerationAttempted = true
-				if err := s.commitTarpGraphSnapshot(ctx, validate); err != nil {
+			if prepared != nil {
+				if err := s.publishTarpGraphSnapshot(ctx, prepared, validate); err != nil {
 					gate.Unlock()
 					s.snapshotReadCutMu.Unlock()
 					result = "storage_install_failed"

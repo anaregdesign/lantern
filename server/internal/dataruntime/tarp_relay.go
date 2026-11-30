@@ -165,6 +165,10 @@ func (r *tarpRelay) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry)
 
 func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex]) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
+	stagedSearchAdmission := staged != nil
+	if edgeAdd, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
+		stagedSearchAdmission = edgeAdd.RequiresSearchAdmission()
+	}
 	localVertex, _ := staged.(*localVertexWALWriter)
 	if localVertex != nil {
 		if !localVertex.matches(entry.Op) {
@@ -270,7 +274,7 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 				// Their accepted postimages are always in the Search journal.
 				op := m.GetOp()
 				switch {
-				case staged != nil:
+				case stagedSearchAdmission:
 					check = func(searchCut tarpSearchCut, proposal searchPostimages) error {
 						if freshLocalVertex && localVertex.dirtyCut {
 							return search.ErrIndexIncomplete

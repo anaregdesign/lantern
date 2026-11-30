@@ -105,6 +105,7 @@ type graphSnapshotStage struct {
 	index         uint64
 	replaying     bool
 	current       *pb.SnapshotResponse
+	raw           []byte
 	failure       error
 	complete      func() error
 	diagnostic    *snapshotInstallDiagnostic
@@ -189,6 +190,7 @@ func (s *graphSnapshotStage) receiveStaged() bool {
 		// this potentially blocking cleanup by the live validator.
 		s.failure = s.file.Close()
 		s.file = nil
+		s.raw = nil
 		if s.failure == nil && s.complete != nil {
 			s.failure = s.complete()
 		}
@@ -206,7 +208,14 @@ func (s *graphSnapshotStage) receiveStaged() bool {
 		s.failure = snapshotProtocolError("invalid staged frame length")
 		return false
 	}
-	raw := make([]byte, int(length))
+	sizeBytes := int(length)
+	if cap(s.raw) < sizeBytes {
+		// Unmarshal owns the decoded fields. Reuse the encoded frame
+		// buffer without retaining the previous decoded payload.
+		capacity := cap(s.raw) + min(cap(s.raw), s.maxFrameBytes-cap(s.raw))
+		s.raw = make([]byte, 0, max(sizeBytes, capacity))
+	}
+	raw := s.raw[:sizeBytes]
 	if _, s.failure = io.ReadFull(s.file, raw); s.failure != nil {
 		return false
 	}
@@ -308,4 +317,5 @@ func (s *graphSnapshotStage) release() {
 		s.file = nil
 	}
 	s.bytes, s.frameCount = 0, 0
+	s.raw = nil
 }

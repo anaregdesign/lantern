@@ -216,43 +216,32 @@ func TestRestoreStorageProjectionFromHiddenCut(t *testing.T) {
 	if err := target.BuildTopologyStats(ctx); err != nil {
 		t.Fatal(err)
 	}
-	err = target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
-		if err := staged.VerifyGraphMetadata(ctx); err != nil {
-			return err
-		}
-		candidate := NewGraphCacheWithStaging[string, string](time.Hour)
-		candidate.EnableSearchIndex(textExtract, compareStringID)
-		candidate.BeginSearchIndexRecovery()
-		// The projection builder has no live database, and hydrating a cold
-		// value during this walk would bypass its selected generation.
-		candidate.storage = &storageResidency[string, string]{rows: rows}
-		candidate.vertices.SetValueLoader(func(string, time.Time) (string, error) {
-			t.Fatal("hidden projection attempted to hydrate a Vertex")
-			return "", nil
-		})
-		if err := candidate.restoreStorage(ctx, rows.Recovery(staged)); err != nil {
-			return err
-		}
-		if results := candidate.SearchVertices("hidden", 3, ""); len(results) != 1 || results[0].ID != "same" {
-			t.Fatalf("hidden Search results = %+v", results)
-		}
-		if results := candidate.SearchVertices("active", 3, ""); len(results) != 0 {
-			t.Fatalf("active text entered hidden Search: %+v", results)
-		}
-		if _, _, present, cold := candidate.vertices.PeekResident("same"); !present || !cold {
-			t.Fatalf("hidden Vertex descriptor present=%t cold=%t", present, cold)
-		}
-		if _, _, present, _ := candidate.vertices.PeekResident("expired"); present || candidate.vertexCausalBarriers["expired"] != floor || !candidate.storage.recoveryExpired {
-			t.Fatal("hidden expiry floor was lost")
-		}
-		bucket := candidate.edges.bucket(edge.Tail, edge.Head)
-		if bucket == nil || !bucket.cold || len(bucket.values) != 0 || bucket.stored.Weight != 7 || bucket.stored.Count != 1 {
-			t.Fatalf("hidden Edge descriptor = %+v", bucket)
-		}
-		return nil
-	})
-	if err != nil {
+	candidate := NewGraphCacheWithStaging[string, string](time.Hour)
+	candidate.EnableSearchIndex(textExtract, compareStringID)
+	if err := candidate.RestoreStagedStorage(ctx, rows, target, time.Now()); err != nil {
 		t.Fatal(err)
+	}
+	if results := candidate.SearchVertices("hidden", 3, ""); len(results) != 1 || results[0].ID != "same" {
+		t.Fatalf("hidden Search results = %+v", results)
+	}
+	if results := candidate.SearchVertices("active", 3, ""); len(results) != 0 {
+		t.Fatalf("active text entered hidden Search: %+v", results)
+	}
+	if _, _, present, cold := candidate.vertices.PeekResident("same"); !present || !cold {
+		t.Fatalf("hidden Vertex descriptor present=%t cold=%t", present, cold)
+	}
+	if _, _, present, _ := candidate.vertices.PeekResident("expired"); present || candidate.vertexCausalBarriers["expired"] != floor || !candidate.storage.recoveryExpired {
+		t.Fatal("hidden expiry floor was lost")
+	}
+	bucket := candidate.edges.bucket(edge.Tail, edge.Head)
+	if bucket == nil || !bucket.cold || len(bucket.values) != 0 || bucket.stored.Weight != 7 || bucket.stored.Count != 1 {
+		t.Fatalf("hidden Edge descriptor = %+v", bucket)
+	}
+	if value, found, err := candidate.ReadVertex("same"); !errors.Is(err, graphstore.ErrGenerationChanged) || found || value != "" {
+		t.Fatalf("private staged reader used the active generation: %q, %t, %v", value, found, err)
+	}
+	if _, err := bucket.reader.values(); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("private staged Edge reader used the active generation: %v", err)
 	}
 	view, err := db.Read()
 	if err != nil {

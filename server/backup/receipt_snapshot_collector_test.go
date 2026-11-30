@@ -32,6 +32,25 @@ type receiptSnapshotTestStream struct {
 	before  func(int)
 }
 
+// The assertions in this file inspect the detached Graph values. The native
+// installer consumes the rewindable source without building this slice.
+func (c *ReceiptSnapshotCandidate) takeCapture(ctx context.Context) (dataruntime.ReceiptWholeStateCapture, error) {
+	capture, err := c.takeGraphSource(ctx)
+	if err != nil {
+		return dataruntime.ReceiptWholeStateCapture{}, err
+	}
+	graph := []*pb.SnapshotResponse{capture.Graph[0]}
+	for frame, err := range capture.GraphSource.Body(ctx) {
+		if err != nil {
+			return dataruntime.ReceiptWholeStateCapture{}, err
+		}
+		graph = append(graph, frame)
+	}
+	capture.Graph = append(graph, capture.Graph[1])
+	capture.GraphSource = nil
+	return capture, nil
+}
+
 type receiptSnapshotDecodedTestStream struct {
 	stream *receiptSnapshotTestStream
 }

@@ -29,7 +29,7 @@ func (tx *EdgeAddTransaction[S, T]) StoreRows(ctx context.Context, rows *graphst
 		return errStorageStageClosed
 	}
 	if tx.stage.storedAppend != nil {
-		if err := tx.stage.stageSourceAppend(rows, snapshot, batch, generation); err != nil {
+		if err := tx.stage.stageSourceAppend(ctx, rows, snapshot, batch, generation); err != nil {
 			return err
 		}
 	}
@@ -66,6 +66,11 @@ func (tx *EdgeContributionDeleteTransaction[S, T]) StoreRows(ctx context.Context
 func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
+	}
+	if tx.edge.storedAppend != nil {
+		if err := tx.edge.stageSourceAppend(ctx, rows, snapshot, batch, generation); err != nil {
+			return err
+		}
 	}
 	return tx.vertex.stage.cache.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
 }

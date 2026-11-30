@@ -1190,22 +1190,29 @@ Sizing rules for the release scenarios:
 ## Tarp rollout reference host (#2274)
 
 Use the workload's Linux arm64 cgroup, CPU affinity, and actual Graph, Search,
-staging and backup data mounts to record host evidence before a run. Repeat
-`--storage` for each distinct mount the workload will use. The JSON report has a
-`matches_visible_profile` verdict for the 8 vCPU, 8 GiB, no-swap cgroup and
-Linux-visible PCIe NVMe devices. The command exits nonzero if the profile fails.
+staging and backup data mounts to record host evidence before a run. The Docker
+Desktop reference mounts a Docker-managed volume and pins exactly eight guest
+CPUs, with an 8 vCPU quota, an 8 GiB cgroup and zero cgroup swap. Verify the
+volume type with `docker inspect`. Run the probe inside the workload cgroup.
+Repeat `--storage` for each distinct volume mounted into the workload.
 
 ```sh
 python3 -B testbed/bench/capture/reference_host.py \
+  --storage-profile docker-volume \
   --storage "$GRAPH_DATA" --storage "$SEARCH_DATA" --storage "$BACKUP_DATA" \
   > reference-host.json
 ```
 
 Retain the report with the frozen source and image identities, filesystem and
 cache state, three workload-specific controls and acceptance budgets in [#2274].
-The report covers Linux-visible limits and block-device backing. Confirm
-host-local storage and contention independently, and measure cold device I/O
-during the actual campaign.
+The report records the mount, filesystem, current space and how many additional
+bytes fit below 80% usable-volume utilization. Combine the expected peak growth
+from serving, staging, compaction and backup paths on the same volume before
+comparing against that headroom. Paths on the same volume share its capacity.
+Confirm host-local storage and contention independently, and record actual peak
+space and cgroup I/O during the campaign. The JSON `matches_visible_profile`
+field and exit status report the visible profile verdict. For a separate
+physical NVMe campaign, select `--storage-profile local-nvme`.
 
 [#2274]: https://github.com/anaregdesign/lantern/issues/2274
 

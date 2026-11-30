@@ -9,6 +9,8 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/tarp"
 )
 
 type statusBackend struct {
@@ -324,4 +326,110 @@ func TestLanternService_GetServerStatus(t *testing.T) {
 			t.Errorf("GetServerStatus: got nil err, want context.Canceled propagation")
 		}
 	})
+}
+
+func TestGetServerStatusWaitsForSearchOutsideGraphPublication(t *testing.T) {
+	for _, name := range []string{"recapture", "probe deadline", "publication fault"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			rt, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+			executor.WithSearchLimits(SearchLimits{Enabled: true})
+			put := func(key string) {
+				t.Helper()
+				_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{
+					Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			put("first")
+			derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = derived.Close() }()
+			config := tarpSearchStartup{
+				corpus: "docs", fingerprint: "test",
+				project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+				analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+				maxChangeBytes: 1 << 20, maxChangeKeys: 32,
+			}
+			if _, err := rt.tarp.openDiskSearch(ctx, derived, config); err != nil {
+				t.Fatal(err)
+			}
+			observer := &publicationReleaseObserver{category: "committed_view", released: make(chan struct{}, 1)}
+			executor.WithHotPathMetrics(observer)
+			releaseRefresh := holdTestSearchPublication(t, ctx, rt.tarp.diskSearch)
+			defer releaseRefresh()
+
+			type result struct {
+				response *pb.GetServerStatusResponse
+				err      error
+			}
+			finished := make(chan result, 1)
+			go func() {
+				response, err := executor.GetServerStatus(ctx, &pb.GetServerStatusRequest{})
+				finished <- result{response, err}
+			}()
+			select {
+			case <-observer.released:
+			case <-ctx.Done():
+				t.Fatal("GetServerStatus retained the Graph publication gate while Search refresh was held")
+			}
+
+			// A Put needs the publication gate, and a Snapshot install needs both
+			// latches. Wait for the function to leave its outer latch as well.
+			cutAvailable := make(chan struct{})
+			go func() {
+				executor.snapshotReadCutMu.Lock()
+				executor.replicationCutMu.Lock()
+				if name == "publication fault" {
+					executor.markPublicationFault(&pendingMutation{})
+				}
+				executor.replicationCutMu.Unlock()
+				executor.snapshotReadCutMu.Unlock()
+				close(cutAvailable)
+			}()
+			select {
+			case <-cutAvailable:
+			case <-ctx.Done():
+				t.Fatal("GetServerStatus retained a Graph read latch during refresh")
+			}
+
+			switch name {
+			case "recapture":
+				put("second")
+				releaseRefresh()
+			case "publication fault":
+				releaseRefresh()
+			}
+			var got result
+			select {
+			case got = <-finished:
+			case <-ctx.Done():
+				t.Fatal("GetServerStatus did not finish after refresh or the probe deadline")
+			}
+			if name == "publication fault" {
+				gap, detailErr := replicationstatus.IsTransientGap(got.err)
+				if got.response != nil || !gap || detailErr != nil {
+					t.Fatalf("publication fault: response=%v err=%v detail=%v", got.response, got.err, detailErr)
+				}
+				return
+			}
+			stats := got.response.GetSearch().GetIndexStats()
+			if name == "probe deadline" {
+				if got.err != nil || got.response.GetVertexCount() != 1 ||
+					stats.GetHealth() != pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_INCOMPLETE || stats.GetDocuments() != 0 {
+					t.Fatalf("timed out probe did not retain Graph status with an incomplete index: response=%v err=%v", got.response, got.err)
+				}
+				return
+			}
+			if got.err != nil || got.response.GetVertexCount() != 2 ||
+				stats.GetHealth() != pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_HEALTHY || stats.GetDocuments() != 2 {
+				t.Fatalf("status did not recapture a single Graph/Search cut: response=%v err=%v", got.response, got.err)
+			}
+		})
+	}
 }

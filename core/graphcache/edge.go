@@ -240,11 +240,14 @@ func (w *weight) putWithExpirationHLCMode(value float32, expiration time.Time, t
 func (w *weight) resetWithoutPutHLC(ts hlc.Timestamp, now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.editLocked(now) {
-		return true
-	}
 	if !resetWrite.admits(ts, w.lastHLC) {
+		if !w.editLocked(now) {
+			return true
+		}
 		return len(w.values) > 0
+	}
+	if !w.editForResetLocked(ts, now) {
+		return true
 	}
 	w.retainAddsNewerThanLocked(ts)
 	w.lastHLC = ts
@@ -257,7 +260,7 @@ func (w *weight) resetWithoutPutHLC(ts hlc.Timestamp, now time.Time) bool {
 func (w *weight) resetDeleteHLC(ts hlc.Timestamp, now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.editLocked(now) {
+	if !w.editForResetLocked(ts, now) {
 		return true
 	}
 	w.retainAddsNewerThanLocked(ts)

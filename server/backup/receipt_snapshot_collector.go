@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"reflect"
@@ -17,6 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -93,15 +95,23 @@ type ReceiptSnapshotCandidateMetadata struct {
 // Only the graph header and footer stay resident between collection and install.
 // Close releases the cut and removes the spool.
 type ReceiptSnapshotCandidate struct {
-	mu         sync.Mutex
-	spool      *os.File
-	path       string
-	metadata   ReceiptSnapshotCandidateMetadata
-	capture    dataruntime.ReceiptWholeStateCapture // Graph contains only its checked header and footer.
-	bodyStart  uint64                               // index of the first graph body frame, or the footer for an empty graph
-	frameCount uint64
-	limits     ReceiptSnapshotCollectorLimits
-	closed     bool
+	mu       sync.Mutex
+	spool    *os.File
+	path     string
+	metadata ReceiptSnapshotCandidateMetadata
+	capture  dataruntime.ReceiptWholeStateCapture // Graph contains only its checked header and footer.
+	sealed   *sealedReceiptGraph
+	closed   bool
+}
+
+type receiptSpoolSection struct {
+	offset, size, frames uint64
+	digest               [sha256.Size]byte
+}
+
+type receiptSpoolSectionWriter struct {
+	section receiptSpoolSection
+	hash    hash.Hash
 }
 
 // NewReceiptSnapshotCollector validates the bounded collector configuration.
@@ -164,6 +174,14 @@ func (c *ReceiptSnapshotCollector) Collect(
 	ctx context.Context,
 	stream ReceiptSnapshotStream,
 ) (*ReceiptSnapshotCandidate, error) {
+	return c.collect(ctx, stream, false)
+}
+
+func (c *ReceiptSnapshotCollector) collect(
+	ctx context.Context,
+	stream ReceiptSnapshotStream,
+	nativeInstall bool,
+) (*ReceiptSnapshotCandidate, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -185,6 +203,9 @@ func (c *ReceiptSnapshotCollector) Collect(
 	}()
 
 	received := sha256.New()
+	floorWriters := make(map[graphstore.FloorKind]*receiptSpoolSectionWriter)
+	var retainsDangling bool
+	var protected bool
 	var (
 		frameCount         uint64
 		canonicalSpoolSize uint64
@@ -229,6 +250,23 @@ func (c *ReceiptSnapshotCollector) Collect(
 		}
 		received.Write(size[:])
 		received.Write(raw)
+		if kind := receiptSpoolFloorKind(frame); kind != 0 {
+			w := floorWriters[kind]
+			if w == nil {
+				w = &receiptSpoolSectionWriter{section: receiptSpoolSection{offset: canonicalSpoolSize}, hash: sha256.New()}
+				floorWriters[kind] = w
+			}
+			w.section.frames++
+			w.section.size += recordBytes
+			w.hash.Write(size[:])
+			w.hash.Write(raw)
+		}
+		if edge := frame.GetEdge(); edge != nil {
+			retainsDangling = retainsDangling || frame.GetEdge().GetNoEndpointCreation()
+		}
+		if header := frame.GetHeader(); header != nil {
+			protected = nativeInstall && header.GetNamespaceFormat() != ""
+		}
 		frameCount++
 		canonicalSpoolSize += recordBytes
 	}
@@ -246,8 +284,26 @@ func (c *ReceiptSnapshotCollector) Collect(
 	}
 	var digest [sha256.Size]byte
 	received.Sum(digest[:0])
-	frames := make([]*pb.SnapshotResponse, 0, int(frameCount))
-	err = visitVerifiedReceiptSnapshotSpool(ctx, spool, frameCount, canonicalSpoolSize, digest, c.config.Limits, func(_ uint64, raw []byte) error {
+	bodyStart := 1 + state.activeReceipts + state.retiredReceipts
+	sealed := &sealedReceiptGraph{
+		spool: spool, bodyStart: bodyStart, limits: c.config.Limits,
+		full:            receiptSpoolSection{size: canonicalSpoolSize, frames: frameCount, digest: digest},
+		floors:          make(map[graphstore.FloorKind]receiptSpoolSection, len(floorWriters)),
+		retainsDangling: retainsDangling,
+	}
+	for kind, writer := range floorWriters {
+		writer.hash.Sum(writer.section.digest[:0])
+		sealed.floors[kind] = writer.section
+	}
+	decodeCount := frameCount
+	if protected {
+		decodeCount -= state.graphFrames
+	}
+	frames := make([]*pb.SnapshotResponse, 0, int(decodeCount))
+	err = visitVerifiedReceiptSnapshotSpool(ctx, spool, frameCount, canonicalSpoolSize, digest, c.config.Limits, func(index uint64, raw []byte) error {
+		if protected && index >= bodyStart && index < frameCount-1 {
+			return nil
+		}
 		frame, err := decodeReceiptSnapshotSpoolFrame(raw)
 		if err == nil {
 			frames = append(frames, frame)
@@ -260,12 +316,12 @@ func (c *ReceiptSnapshotCollector) Collect(
 	wireHeader := proto.Clone(frames[0].GetHeader()).(*pb.SnapshotHeader)
 	retiredConfig := c.config.ExpectedRetiredConfig
 	retiredConfig.ClockHighWater = time.Time{}
-	capture, err := dataruntime.DecodeOwnedReceiptSnapshotFrames(
-		ctx,
-		frames,
-		c.config.ExpectedPolicy,
-		retiredConfig,
-	)
+	var capture dataruntime.ReceiptWholeStateCapture
+	if protected {
+		capture, err = dataruntime.DecodeSealedReceiptSnapshot(ctx, frames, sealed, c.config.ExpectedPolicy, retiredConfig)
+	} else {
+		capture, err = dataruntime.DecodeOwnedReceiptSnapshotFrames(ctx, frames, c.config.ExpectedPolicy, retiredConfig)
+	}
 	if err != nil {
 		return nil, receiptSnapshotCollectError("%v", err)
 	}
@@ -281,11 +337,13 @@ func (c *ReceiptSnapshotCollector) Collect(
 		uint64(len(capture.Retired.Epochs)) > c.config.Limits.MaxRetiredEpochs ||
 		retiredReceipts > c.config.Limits.MaxRetiredReceipts ||
 		uint64(len(capture.Origins)) > c.config.Limits.MaxOrigins ||
-		uint64(len(capture.Graph)-2) > c.config.Limits.MaxGraphFrames {
+		uint64(sealed.BodyCount()) > c.config.Limits.MaxGraphFrames {
 		return nil, receiptSnapshotCollectError("decoded section count exceeds limit")
 	}
-	if err := c.validateCapturedStage(ctx, capture); err != nil {
-		return nil, err
+	if !protected {
+		if err := c.validateCapturedStage(ctx, capture); err != nil {
+			return nil, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -299,7 +357,6 @@ func (c *ReceiptSnapshotCollector) Collect(
 
 	// Graph payloads are replayed from the sealed spool. Drop every reference
 	// to the body, including its backing array and the validation GraphCache.
-	bodyStart := 1 + state.activeReceipts + state.retiredReceipts
 	capture.Graph = []*pb.SnapshotResponse{capture.Graph[0], capture.Graph[len(capture.Graph)-1]}
 	candidate := &ReceiptSnapshotCandidate{
 		spool: spool,
@@ -310,13 +367,28 @@ func (c *ReceiptSnapshotCollector) Collect(
 			SpoolSHA256: digest,
 			SpoolBytes:  canonicalSpoolSize,
 		},
-		capture:    capture,
-		bodyStart:  bodyStart,
-		frameCount: frameCount,
-		limits:     c.config.Limits,
+		capture: capture,
+		sealed:  sealed,
 	}
 	keepSpool = true
 	return candidate, nil
+}
+
+func receiptSpoolFloorKind(frame *pb.SnapshotResponse) graphstore.FloorKind {
+	switch frame.GetEntry().(type) {
+	case *pb.SnapshotResponse_VertexCausalBarrier:
+		return graphstore.VertexBarrier
+	case *pb.SnapshotResponse_EdgeCausalBarrier:
+		return graphstore.EdgeBarrier
+	case *pb.SnapshotResponse_VertexTombstone:
+		return graphstore.VertexTombstone
+	case *pb.SnapshotResponse_EdgeTombstone:
+		return graphstore.EdgeTombstone
+	case *pb.SnapshotResponse_EdgeContributionTombstone:
+		return graphstore.ContributionTombstone
+	default:
+		return 0
+	}
 }
 
 func receiptSnapshotFrameBytes(

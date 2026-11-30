@@ -32,7 +32,8 @@ func (results EdgeAddOutcomes) RejectedCount() int {
 // EdgeAddTransaction keeps Add effects hidden until the matching receipt/WAL
 // publication commits. Abort restores the exact touched graph and indexes.
 type EdgeAddTransaction[S comparable, T any] struct {
-	stage *stagedEdgeAdd[S, T]
+	stage      *stagedEdgeAdd[S, T]
+	graphFirst bool
 	stagedMutationLifecycle
 }
 
@@ -68,8 +69,8 @@ func (c *GraphCache[S, T]) BeginStoredEdgeAdd(ctx context.Context, items []EdgeI
 	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddCommittedView)
 }
 
-// TryStoredEdgeAppend stages new Sources against a clean
-// committed graph without touching Vertex state. A nil transaction leaves
+// TryStoredEdgeAppend stages new Sources and eligible implicit endpoints
+// against a clean committed graph. A nil transaction leaves
 // the caller on its normal Add path. The caller holds the publication gate.
 func (c *GraphCache[S, T]) TryStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (*EdgeAddTransaction[S, T], error) {
 	if len(items) == 0 {
@@ -163,20 +164,25 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		c.searchCommitMu.Lock()
 		lockState = 3
 		applicationTime := c.applicationTime()
-		if err := c.validateEdgeEndpointsLocked(items, applicationTime, admission); err != nil {
-			unlockAll()
-			return nil, err
-		}
 		stage := &stagedEdgeAdd[S, T]{cache: c}
 		if plan != edgeAddAppliedView && len(items) != 0 {
-			if err := stage.planStoredEdgeAppend(ctx, items, ts, applicationTime); err != nil {
+			if err := stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission); err != nil {
 				unlockAll()
 				return nil, err
 			}
 		}
-		if plan == edgeAddStoredAppend && stage.storedAppend == nil {
-			unlockAll()
-			return nil, nil
+		var committed map[S]bool
+		if stage.storedAppend != nil {
+			committed = stage.storedAppend.endpoints
+		} else {
+			if err := c.validateEdgeEndpointsLocked(items, applicationTime, admission); err != nil {
+				unlockAll()
+				return nil, err
+			}
+			if plan == edgeAddStoredAppend {
+				unlockAll()
+				return nil, nil
+			}
 		}
 		if stage.results == nil {
 			var err error
@@ -188,9 +194,9 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		}
 		finalEndpoints := append([]VertexItem[S, T](nil), endpoints...)
 		endpointIndexes := c.stagedEdgeAddEndpointItemsLocked(
-			items, stage.results, finalEndpoints, indexByKey, applicationTime,
+			items, stage.results, finalEndpoints, indexByKey, committed, applicationTime,
 		)
-		if plan == edgeAddStoredAppend && len(endpointIndexes) != 0 {
+		if plan == edgeAddStoredAppend && c.searchIndex != nil && len(endpointIndexes) != 0 {
 			unlockAll()
 			return nil, nil
 		}
@@ -244,7 +250,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		pending = stage
 		stage.applyLocked(finalEndpoints, endpointIndexes)
 		lockState = 0
-		return &EdgeAddTransaction[S, T]{stage: stage}, nil
+		return &EdgeAddTransaction[S, T]{stage: stage, graphFirst: plan == edgeAddStoredAppend}, nil
 	}
 }
 
@@ -252,6 +258,11 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 func (tx *EdgeAddTransaction[S, T]) Result() []EdgeAddOutcome {
 	return tx.stage.outcomes()
 }
+
+// RequiresSearchAdmission distinguishes receipt-backed staging from the
+// graph-first contract, which records implicit Vertex changes even when
+// Search cannot admit the new documents.
+func (tx *EdgeAddTransaction[S, T]) RequiresSearchAdmission() bool { return !tx.graphFirst }
 
 func (s *stagedEdgeAdd[S, T]) outcomes() []EdgeAddOutcome {
 	return append([]EdgeAddOutcome{}, s.results...)

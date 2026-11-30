@@ -100,6 +100,7 @@ func (c *GraphCache[S, T]) stagedEdgeAddEndpointItemsLocked(
 	results EdgeAddOutcomes,
 	endpoints []VertexItem[S, T],
 	indexByKey map[S]int,
+	committed map[S]bool,
 	now time.Time,
 ) []int {
 	live := make(map[S]bool, len(endpoints))
@@ -111,7 +112,11 @@ func (c *GraphCache[S, T]) stagedEdgeAddEndpointItemsLocked(
 		}
 		for _, endpoint := range [...]S{item.Tail, item.Head} {
 			if !initialized[endpoint] {
-				live[endpoint] = c.vertices.HasAt(endpoint, now)
+				if committed == nil {
+					live[endpoint] = c.vertices.HasAt(endpoint, now)
+				} else {
+					live[endpoint] = committed[endpoint]
+				}
 				initialized[endpoint] = true
 			}
 			if live[endpoint] {

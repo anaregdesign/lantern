@@ -4,8 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,14 +41,15 @@ func newReceiptSnapshotInstallerFixture(
 		return nil
 	}
 	config := dataruntime.ReceiptDatabaseConfig{
-		Path:           filepath.Join(dir, "graph"),
-		Receipt:        policy,
-		Log:            mutationlog.Options{Capacity: 8, SubscriberBuffer: 2},
-		DefaultTTL:     time.Hour,
-		ConfigureGraph: configureGraph,
-		NodeID:         hlc.NodeID{0x71},
-		Now:            policy.ClockHighWater,
-		BaselineCodec:  ReceiptBaselineCodec{},
+		Path:            filepath.Join(dir, "graph"),
+		Receipt:         policy,
+		NamespaceFormat: frames[0].GetHeader().GetNamespaceFormat(),
+		Log:             mutationlog.Options{Capacity: 8, SubscriberBuffer: 2},
+		DefaultTTL:      time.Hour,
+		ConfigureGraph:  configureGraph,
+		NodeID:          hlc.NodeID{0x71},
+		Now:             policy.ClockHighWater,
+		BaselineCodec:   ReceiptBaselineCodec{},
 	}
 	runtime, err := dataruntime.OpenReceiptDatabase(t.Context(), config, true)
 	if err != nil {
@@ -169,7 +178,7 @@ func (f receiptInstallTargetFunc) InstallOwnedReceiptBaseline(ctx context.Contex
 	return f(ctx, capture)
 }
 
-func TestReceiptSnapshotInstallerReleasesSpoolBeforeTargetStaging(t *testing.T) {
+func TestReceiptSnapshotInstallerKeepsOneRewindableSpoolThroughTargetStaging(t *testing.T) {
 	frames, _ := receiptSnapshotCollectorFixture(t)
 	payload := bytes.Repeat([]byte{0x5a}, 512<<10)
 	var wantBytes int64
@@ -203,11 +212,12 @@ func TestReceiptSnapshotInstallerReleasesSpoolBeforeTargetStaging(t *testing.T) 
 	defer cancel()
 	var interrupt sync.Once
 	installer.target = receiptInstallTargetFunc(func(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
-		if info, err := os.Stat(spoolPath); !errors.Is(err, os.ErrNotExist) {
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Fatalf("target staging overlaps %d bytes of sealed input", info.Size())
+		info, err := os.Stat(spoolPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() != wantBytes || len(capture.Graph) != 2 || capture.GraphSource == nil {
+			t.Fatalf("target has %d spool bytes and %d resident graph frames", info.Size(), len(capture.Graph))
 		}
 		interrupt.Do(cancel)
 		return target.InstallOwnedReceiptBaseline(ctx, capture)
@@ -221,10 +231,16 @@ func TestReceiptSnapshotInstallerReleasesSpoolBeforeTargetStaging(t *testing.T) 
 	if _, present := runtime.GraphCache().GetVertex("head"); present {
 		t.Fatal("interrupted target published a Vertex")
 	}
+	if _, err := os.Stat(spoolPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("aborted target retained the spool: %v", err)
+	}
 	// A new call collects a fresh spool and the consumed input can be installed.
 	result, err := install(t.Context())
 	if err != nil || result.Graph.Vertices != 2 || result.Header.GetCutoffLocalSeq() != 11 {
 		t.Fatalf("retried install = %+v, %v", result, err)
+	}
+	if _, err := os.Stat(spoolPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("committed target retained the spool: %v", err)
 	}
 	for _, key := range []string{"head", "tail"} {
 		vertex, present := runtime.GraphCache().GetVertex(key)
@@ -473,4 +489,242 @@ func TestReceiptSnapshotInstallerWaitHonorsCancellation(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+// This fixture exercises the physical row mapping for a namespaced native cut.
+// The collector's ordinary graph replay remains the reference for admission.
+func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	future, past := timestamppb.New(now.Add(time.Hour)), timestamppb.New(now.Add(-time.Hour))
+	frames, policy := receiptSnapshotCollectorFixture(t)
+	frames[0].GetHeader().NamespaceFormat = keyspace.Version
+	stamp := frames[0].GetHeader().GetCutoffHlc()
+	head, tail, edge := frames[2].GetVertex().Vertex, frames[3].GetVertex().Vertex, frames[4].GetEdge()
+	head.Key, tail.Key = "data:head", "data:tail"
+	head.Expiration, tail.Expiration = future, past
+	edge.Tail, edge.Head, edge.NoEndpointCreation = tail.Key, head.Key, true
+	expiring := proto.CloneOf(edge.Contributions[0])
+	expiring.Expiration, expiring.Weight = future, -2
+	expiring.ContribId[0]++
+	resetStamp := proto.CloneOf(stamp)
+	resetStamp.Logical--
+	edge.Hlc = resetStamp
+	edge.Contributions = append([]*pb.SnapshotEdgeContribution{{Weight: 3, Hlc: resetStamp}}, edge.Contributions...)
+	edge.Contributions = append(edge.Contributions, expiring)
+	deletedID := graphcache.ContribID{0x45}
+	floors := []*pb.SnapshotResponse{
+		{Entry: &pb.SnapshotResponse_VertexCausalBarrier{VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: head.Key, Hlc: stamp}}},
+		{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{EdgeCausalBarrier: &pb.SnapshotEdgeCausalBarrier{Tail: "data:barrier", Head: head.Key, Hlc: stamp}}},
+		{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{EdgeCausalBarrier: &pb.SnapshotEdgeCausalBarrier{Tail: tail.Key, Head: head.Key, Hlc: resetStamp}}},
+		{Entry: &pb.SnapshotResponse_VertexTombstone{VertexTombstone: &pb.SnapshotVertexTombstone{Key: "data:dead", Hlc: stamp, Expiration: future}}},
+		{Entry: &pb.SnapshotResponse_VertexTombstone{VertexTombstone: &pb.SnapshotVertexTombstone{Key: "data:elapsed", Hlc: stamp, Expiration: past}}},
+		{Entry: &pb.SnapshotResponse_EdgeTombstone{EdgeTombstone: &pb.SnapshotEdgeTombstone{Tail: "data:deleted", Head: head.Key, Hlc: stamp, Expiration: future}}},
+		{Entry: &pb.SnapshotResponse_EdgeContributionTombstone{EdgeContributionTombstone: &pb.SnapshotEdgeContributionTombstone{Tail: tail.Key, Head: head.Key, ContribId: deletedID[:], Hlc: stamp, Expiration: future}}},
+	}
+	frames = slices.Insert(frames, 2, floors...)
+	implicit := &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{Vertex: &pb.SnapshotVertex{
+		Vertex: &pb.Vertex{Key: "data:elapsed", Value: &pb.Vertex_Nil{Nil: true}},
+	}}}
+	vertices := []*pb.SnapshotResponse{implicit}
+	for i := range 550 {
+		vertices = append(vertices, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{Vertex: &pb.SnapshotVertex{
+			Vertex: &pb.Vertex{Key: fmt.Sprintf("data:extra-%03d", i), Value: &pb.Vertex_Nil{Nil: true}},
+		}}})
+	}
+	frames = slices.Insert(frames, 2+len(floors), vertices...)
+	footer := frames[len(frames)-1].GetFooter()
+	footer.VertexCount += uint64(len(vertices))
+	footer.VertexCausalBarrierCount, footer.EdgeCausalBarrierCount = 1, 2
+	footer.VertexTombstoneCount, footer.EdgeTombstoneCount, footer.EdgeContributionTombstoneCount = 2, 1, 1
+
+	limits := receiptSnapshotCollectorLimits()
+	limits.MaxGraphFrames = 1024
+	limits.MaxFrames, _ = receiptSnapshotFrameLimit(limits.MaxActiveReceipts, limits.MaxRetiredReceipts, limits.MaxGraphFrames)
+	collector := newReceiptSnapshotTestCollector(t, t.TempDir(), policy, limits)
+	var replayed *graphcache.GraphCache[string, *pb.Vertex]
+	collector.config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		replayed = graph
+		return nil
+	}
+	candidate, err := collector.Collect(ctx, &receiptSnapshotTestStream{frames: frames, current: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := candidate.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, _, found := replayed.GetEdgeDetail(tail.Key, head.Key); found {
+		t.Fatal("expired tail exposed the retained Edge")
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newTarget := func() (*graphstore.DB, *graphstore.Generation) {
+		t.Helper()
+		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		target, err := db.BeginGeneration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(target.Abort)
+		return db, target
+	}
+	readRows := func(target *graphstore.Generation) []tarp.Entry {
+		t.Helper()
+		var entries []tarp.Entry
+		if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+			if err := staged.VerifyGraphMetadata(ctx); err != nil {
+				return err
+			}
+			for row, err := range staged.Records(ctx) {
+				if err != nil {
+					return err
+				}
+				entries = append(entries, tarp.Entry{Key: bytes.Clone(row.Key), Value: bytes.Clone(row.Value)})
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return entries
+	}
+	_, reference := newTarget()
+	if err := replayed.WriteStorageGeneration(ctx, rows, reference); err != nil {
+		t.Fatal(err)
+	}
+	want := readRows(reference)
+	capture, err := candidate.takeGraphSource(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamed, _, err := (ReceiptBaselineCodec{}).StageReceiptBaselineCapture(ctx, capture, dataruntime.OwnedGraphFrames, policy, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if streamed.Graph != nil || streamed.PrepareGraph == nil {
+		t.Fatal("sealed namespaced receipt baselines must prepare their Graph directly")
+	}
+	_, direct := newTarget()
+	projection, err := streamed.PrepareGraph(ctx, direct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !projection.StorageBoundTo(direct.Database()) || projection.VertexCount() != 552 || projection.EdgeCount() != 1 {
+		t.Fatal("direct receipt staging did not recover its private cold projections")
+	}
+	got := readRows(direct)
+	if len(want) == 0 || !slices.EqualFunc(want, got, func(a, b tarp.Entry) bool {
+		return bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Value, b.Value)
+	}) {
+		t.Fatalf("physical rows differ:\nreplayed %x\nstreamed %x", want, got)
+	}
+	t.Logf("matched %d physical rows", len(got))
+
+	// A truncated footer follows complete graph frames and already-flushed
+	// hidden batches. None of these rows may be published or retained.
+	db, failed := newTarget()
+	if err := candidate.spool.Truncate(int64(candidate.metadata.SpoolBytes) - 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageNativeReceiptRows(ctx, capture.GraphSource.(*sealedReceiptGraph), rows, failed, now); err == nil {
+		t.Fatal("accepted truncated sealed spool")
+	}
+	if err := failed.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
+		if _, found, err := rows.VertexAt(staged, "data:extra-000", now); err != nil || !found {
+			t.Fatalf("fixture did not flush hidden Vertex before error: %t %v", found, err)
+		}
+		if _, found, err := rows.VertexAt(active, "data:extra-000", now); err != nil || found {
+			t.Fatalf("failed install changed active Vertex: %t %v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	failed.Abort()
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := failed.Publish(ctx, nil); !errors.Is(err, graphstore.ErrGenerationClosed) {
+		t.Fatalf("publish after abort = %v", err)
+	}
+
+	installer, runtime := newReceiptSnapshotInstallerFixture(t, frames, limits)
+	installer.collector.config.ConfigureGraph = func(*graphcache.GraphCache[string, *pb.Vertex]) error {
+		return errors.New("protected native install unexpectedly constructed a validation GraphCache")
+	}
+	mismatched := cloneReceiptSnapshotCollectorFrames(frames)
+	mismatched[2].GetVertexCausalBarrier().Hlc.Logical--
+	if result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: mismatched, current: -1}); result.Header != nil || err == nil ||
+		!strings.Contains(err.Error(), "implicit vertex HLC differs from its barrier") {
+		t.Fatalf("sealed cursor accepted mismatched inherited floor: %+v, %v", result, err)
+	}
+	overlapping := cloneReceiptSnapshotCollectorFrames(frames)
+	for _, frame := range overlapping {
+		if edge := frame.GetEdge(); edge != nil {
+			edge.Contributions[len(edge.Contributions)-1].ContribId = deletedID[:]
+		}
+	}
+	if result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: overlapping, current: -1}); result.Header != nil || err == nil ||
+		!strings.Contains(err.Error(), "live edge Add and contribution tombstone overlap") {
+		t.Fatalf("sealed cursor accepted overlapping Source removal: %+v, %v", result, err)
+	}
+	expired := cloneReceiptSnapshotCollectorFrames(frames)
+	for _, frame := range expired {
+		if edge := frame.GetEdge(); edge != nil {
+			edge.Contributions[0].Expiration = past
+		}
+	}
+	if result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: expired, current: -1}); result.Header != nil || err == nil ||
+		!strings.Contains(err.Error(), "staged edge Put was causally rejected") {
+		t.Fatalf("direct target accepted an expired Edge reset: %+v, %v", result, err)
+	}
+	if _, found := runtime.GraphCache().GetVertex(head.Key); found {
+		t.Fatal("expired Edge reset published a partial graph")
+	}
+	result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: frames, current: -1})
+	if err != nil || result.Graph.Vertices != footer.GetVertexCount() {
+		t.Fatalf("certified native direct install = %+v, %v", result, err)
+	}
+	checkPublished := func(r *dataruntime.ServingRuntime) {
+		t.Helper()
+		if installed, found, err := r.GraphCache().ReadVertex(head.Key); err != nil || !found || !proto.Equal(installed, head) {
+			t.Fatalf("published cold Vertex differs = %v, %v, %v", installed, found, err)
+		}
+		if _, _, found := r.GraphCache().GetEdgeDetail(tail.Key, head.Key); found {
+			t.Fatal("published protected Edge should remain undisclosed through its expired endpoint")
+		}
+		if got := r.GraphCache().SnapshotReplication().Tombstones.EdgeContributions; len(got) != 1 || got[0].ContribID != deletedID {
+			t.Fatalf("published removed Source floor = %+v", got)
+		}
+	}
+	checkPublished(runtime)
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := dataruntime.OpenReceiptDatabase(ctx, dataruntime.ReceiptDatabaseConfig{
+		Path: filepath.Join(installer.collector.config.TempDir, "graph"), Receipt: policy, NamespaceFormat: keyspace.Version,
+		Log: mutationlog.Options{Capacity: 8, SubscriberBuffer: 2}, DefaultTTL: time.Hour,
+		ConfigureGraph: func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+			graphcache.EnablePrefixIndex(graph)
+			return nil
+		},
+		NodeID: hlc.NodeID{0x71}, Now: policy.ClockHighWater, BaselineCodec: ReceiptBaselineCodec{},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	checkPublished(reopened)
 }

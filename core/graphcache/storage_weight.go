@@ -87,8 +87,14 @@ func (s *storageResidency[S, T]) bindWeightLoader(key graphstore.EdgeKey[S], w *
 	}
 }
 
-func (r *storedEdgeReader[S, T]) read(visit func(*graphstore.ReadView, graphstore.Edge) error) (err error) {
-	view, err := r.store.db.Read()
+func (r *storedEdgeReader[S, T]) read(visit func(*graphstore.ReadView, graphstore.Edge) error) error {
+	return r.readHeader(false, func(view *graphstore.ReadView, header graphstore.Edge, _ bool) error {
+		return visit(view, header)
+	})
+}
+
+func (r *storedEdgeReader[S, T]) readHeader(allowAbsent bool, visit func(*graphstore.ReadView, graphstore.Edge, bool) error) (err error) {
+	view, err := r.store.read()
 	if err != nil {
 		return r.store.fence(err)
 	}
@@ -101,10 +107,10 @@ func (r *storedEdgeReader[S, T]) read(visit func(*graphstore.ReadView, graphstor
 	if err != nil {
 		return r.store.fence(err)
 	}
-	if !found {
+	if !found && !allowAbsent {
 		return r.store.fence(graphstore.ErrInvalidRow)
 	}
-	if err := visit(view, header); err != nil {
+	if err := visit(view, header, found); err != nil {
 		return r.store.fence(err)
 	}
 	return nil
@@ -137,6 +143,25 @@ func (r *storedEdgeReader[S, T]) resetFollowsSources(expected graphstore.Edge, s
 	return follows, err
 }
 
+func (r *storedEdgeReader[S, T]) liveAddsAfterReset(expected graphstore.Edge, stamp hlc.Timestamp, now time.Time) ([]weightValue, bool, error) {
+	if !r.store.sourceOrderVerified.Load() {
+		return nil, false, nil
+	}
+	var values []weightValue
+	err := r.read(func(view *graphstore.ReadView, header graphstore.Edge) error {
+		if header != expected {
+			return graphstore.ErrInvalidRow
+		}
+		return r.store.rows.VisitOrderedEdgeSourcesAfter(context.Background(), view, r.key, header, stamp, func(id graphstore.SourceID, source graphstore.Source) error {
+			if id.ContribID != (ContribID{}) && cache.IsLiveAt(source.Expiration, now) {
+				values = append(values, weightFromSource(graphstore.SourceEntry{ID: id, Source: source}))
+			}
+			return nil
+		})
+	})
+	return values, true, err
+}
+
 func (r *storedEdgeReader[S, T]) values() ([]weightValue, error) {
 	var values []weightValue
 	err := r.read(func(view *graphstore.ReadView, header graphstore.Edge) error {
@@ -158,28 +183,36 @@ func (r *storedEdgeReader[S, T]) values() ([]weightValue, error) {
 // append definitely failed. Other operations see those rows on top of the
 // same committed generation until a successful publication makes them durable.
 type pendingStoredEdgeReader[S comparable, T any] struct {
-	base       *storedEdgeReader[S, T]
-	generation uint64
-	appliedAt  time.Time
-	sources    []storedEdgeAppendSource
+	base         *storedEdgeReader[S, T]
+	generation   uint64
+	appliedAt    time.Time
+	sources      []storedEdgeAppendSource
+	pruneExpired bool
+	created      bool
 }
 
-func (r *pendingStoredEdgeReader[S, T]) visitPinned(ctx context.Context, view *graphstore.ReadView, header graphstore.Edge, visit func(graphstore.SourceID, graphstore.Source) error) error {
+func (r *pendingStoredEdgeReader[S, T]) visitPinned(ctx context.Context, view *graphstore.ReadView, header graphstore.Edge, present bool, visit func(graphstore.SourceID, graphstore.Source) error) error {
 	if view.Generation != r.generation || view.Database() != r.base.store.db {
 		return graphstore.ErrGenerationChanged
 	}
-	return mergeStoredEdgeAppendSources(ctx, r.base.store.rows, view, r.base.key, header, r.sources,
-		func(id graphstore.SourceID, source graphstore.Source) error {
-			if !cache.IsLiveAt(source.Expiration, r.appliedAt) {
-				return nil
+	if !present {
+		if !r.created {
+			return graphstore.ErrInvalidRow
+		}
+		for _, row := range r.sources {
+			if err := visit(row.ID, row.Source); err != nil {
+				return err
 			}
-			return visit(id, source)
-		}, func(row storedEdgeAppendSource) error { return visit(row.ID, row.Source) })
+		}
+		return ctx.Err()
+	}
+	return mergeStoredEdgeAppendSources(ctx, r.base.store.rows, view, r.base.key, header, r.sources, r.appliedAt,
+		visit, func(row storedEdgeAppendSource) error { return visit(row.ID, row.Source) })
 }
 
 func (r *pendingStoredEdgeReader[S, T]) visit(visit func(graphstore.SourceID, graphstore.Source) error) error {
-	return r.base.read(func(view *graphstore.ReadView, header graphstore.Edge) error {
-		return r.visitPinned(context.Background(), view, header, visit)
+	return r.base.readHeader(r.created, func(view *graphstore.ReadView, header graphstore.Edge, present bool) error {
+		return r.visitPinned(context.Background(), view, header, present, visit)
 	})
 }
 
@@ -239,10 +272,23 @@ func (w *weight) editForResetLocked(ts hlc.Timestamp, now time.Time) bool {
 		return false
 	}
 	if !follows {
-		return w.editLocked(now)
+		reader, ordered := w.reader.(interface {
+			liveAddsAfterReset(graphstore.Edge, hlc.Timestamp, time.Time) ([]weightValue, bool, error)
+		})
+		if !ordered {
+			return w.editLocked(now)
+		}
+		kept, verified, err := reader.liveAddsAfterReset(header, ts, now)
+		if err != nil {
+			return false
+		}
+		if !verified {
+			return w.editLocked(now)
+		}
+		w.values = kept
 	}
-	// No old Source survives. The caller installs a complete resident postimage,
-	// which storeEdgeLocked can reconcile against disk on every WAL attempt.
+	// The caller installs a complete surviving postimage. storeEdgeLocked
+	// reconciles discarded physical Sources directly on every WAL attempt.
 	w.cold = false
 	return true
 }

@@ -17,20 +17,35 @@ import (
 
 type storedEdgeAppend[S comparable] struct {
 	generation uint64
+	appliedAt  time.Time
 	buckets    []*storedEdgeAppendBucket[S]
+	endpoints  map[S]bool
 }
 
 type storedEdgeAppendBucket[S comparable] struct {
-	plan    *stagedEdgeAddPlan[S]
-	header  graphstore.Edge
-	summary graph.EdgeSummary
-	sources []storedEdgeAppendSource
+	plan          *stagedEdgeAddPlan[S]
+	header        graphstore.Edge
+	present       bool
+	create        bool
+	state         causalState
+	summary       graph.EdgeSummary
+	initialWeight float32
+	sources       []storedEdgeAppendSource
+	identities    map[graphstore.SourceID]struct{}
+	mayExpire     bool
+	pruneExpired  bool
 }
 
 type storedEdgeAppendSource struct {
 	graphstore.SourceEntry
 	requestIndex int
 	prefixIndex  int
+	before       *graphstore.Source
+}
+
+type storedEdgeAddResult[S comparable] struct {
+	index, previous int
+	bucket          *storedEdgeAppendBucket[S]
 }
 
 func compareStoredAppendSources(a, b storedEdgeAppendSource) int {
@@ -42,7 +57,7 @@ func compareStoredAppendSources(a, b storedEdgeAppendSource) int {
 // sum with one float32 addition per item. For an inversion or an insert
 // before the committed tail, every request prefix gets its own exact fold.
 // Pending Sources stay in memory; committed Sources stream from the cut.
-func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, now time.Time) (err error) {
+func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, now time.Time, admission *WriteAdmission) (err error) {
 	c := s.cache
 	if c.storage == nil {
 		return errors.New("graphcache: committed Edge Add requires bound storage")
@@ -53,62 +68,132 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	if ts == (hlc.Timestamp{}) || c.storage.recoveryExpired || !c.storage.sourceOrderVerified.Load() {
 		return nil
 	}
-	var view *graphstore.ReadView
+	view, err := c.storage.read()
+	if err != nil {
+		return c.storage.fence(err)
+	}
 	defer func() {
-		if view != nil {
-			err = errors.Join(err, view.Close())
+		if closeErr := view.Close(); closeErr != nil {
+			err = c.storage.fence(errors.Join(err, closeErr))
+			return
 		}
-		if err != nil && !errors.Is(err, ctx.Err()) {
+		if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, ErrEdgeEndpointNotLive) {
 			err = c.storage.fence(err)
 		}
 	}()
 	rows := c.storage.rows
+	var endpoints map[S]bool
+	readEndpoints := func(item EdgeItem[S], requireLive bool) error {
+		if endpoints == nil {
+			endpoints = make(map[S]bool)
+		}
+		for _, key := range [...]S{item.Tail, item.Head} {
+			live, seen := endpoints[key]
+			if !seen {
+				var err error
+				live, err = rows.HasVertexAt(view.Rows(), key, now)
+				if err != nil {
+					return err
+				}
+				endpoints[key] = live
+			}
+			if requireLive && !live {
+				return ErrEdgeEndpointNotLive
+			}
+		}
+		return nil
+	}
+	if admission != nil && admission.RequireLiveEndpoints {
+		for _, item := range items {
+			if err := readEndpoints(item, true); err != nil {
+				return err
+			}
+		}
+	}
 	byKey := make(map[EdgeKey[S]]*storedEdgeAppendBucket[S], len(items))
 	buckets := make([]*storedEdgeAppendBucket[S], 0, len(items))
 	results := make(EdgeAddOutcomes, len(items))
+	var unchanged []storedEdgeAddResult[S]
 	for index, item := range items {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if item.ContribID.IsZero() || !cache.IsLiveAt(item.Expiration, now) ||
-			c.edgeAddEffectLocked(item.Tail, item.Head, item.ContribID, ts, now) != appendSource {
+		if item.ContribID.IsZero() {
 			return nil
 		}
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
 		physical := graphstore.EdgeKey[S](key)
 		bucket := byKey[key]
 		if bucket == nil {
-			bucket, err = s.prepareStoredAppendBucket(key, now)
-			if err != nil || bucket == nil {
-				return err
-			}
-			if view == nil {
-				view, err = c.storage.db.Read()
-				if err != nil {
-					return err
-				}
-			}
 			actual, found, err := rows.GetEdge(view.Snapshot, view.Generation, physical)
 			if err != nil {
 				return err
 			}
-			if !found || actual != bucket.header {
-				return fmt.Errorf("%w: committed Edge Add header differs from its projection", graphstore.ErrInvalidRow)
+			bucket, err = s.prepareStoredAppendBucket(key, actual, found, now)
+			if err != nil || bucket == nil {
+				return err
+			}
+			bucket.state, err = readStoredEdgeCausalState(rows, view, physical, actual)
+			if err != nil {
+				return err
+			}
+			if bucket.mayExpire {
+				observed, err := rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, actual, now, nil)
+				if err != nil {
+					return err
+				}
+				bucket.summary, bucket.mayExpire = observed.EdgeSummary, observed.Expired
 			}
 			byKey[key] = bucket
 			buckets = append(buckets, bucket)
 		}
 
-		id := graphstore.SourceID{ContribID: item.ContribID}
-		old, found, err := rows.GetSource(view.Snapshot, view.Generation, physical, id)
+		floor, _, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{
+			Kind: graphstore.ContributionTombstone, Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
+		})
 		if err != nil {
 			return err
 		}
-		if found {
-			if len(items) == 1 && cache.IsLiveAt(old.Expiration, now) {
-				s.results = EdgeAddOutcomes{{Effective: bucket.summary.Weight}}
+		state := bucket.state
+		state.contribution = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
+		id := graphstore.SourceID{ContribID: item.ContribID}
+		effect := state.transition(addWrite, ts, now)
+		var before *graphstore.Source
+		if effect == appendSource {
+			bucket.pruneExpired = bucket.mayExpire
+			if bucket.hasPendingSource(id) {
+				effect = duplicateSource
+			} else {
+				old, found, err := rows.GetSource(view.Snapshot, view.Generation, physical, id)
+				if err != nil {
+					return err
+				}
+				if found {
+					if !bucket.present {
+						return fmt.Errorf("%w: committed Add Source has no Edge header", graphstore.ErrInvalidRow)
+					}
+					if cache.IsLiveAt(old.Expiration, now) {
+						effect = duplicateSource
+					} else {
+						before = &old
+					}
+				}
 			}
-			return nil
+		}
+		results[index].Accepted = effect == appendSource
+		if results[index].Accepted && !item.NoEndpointCreation {
+			if err := readEndpoints(item, false); err != nil {
+				return err
+			}
+		}
+		bucket.create = bucket.create || !bucket.present && results[index].Accepted
+		if !results[index].Accepted || !cache.IsLiveAt(item.Expiration, now) {
+			previous := -1
+			if len(bucket.sources) != 0 {
+				previous = bucket.sources[len(bucket.sources)-1].requestIndex
+			}
+			unchanged = append(unchanged, storedEdgeAddResult[S]{index: index, previous: previous, bucket: bucket})
+			continue
 		}
 		bucket.sources = append(bucket.sources, storedEdgeAppendSource{
 			SourceEntry: graphstore.SourceEntry{ID: id, Source: graphstore.Source{
@@ -116,55 +201,108 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			}},
 			requestIndex: index,
 			prefixIndex:  len(bucket.sources),
+			before:       before,
 		})
-	}
-	for _, bucket := range buckets {
-		accepted, err := foldStoredEdgeAppend(ctx, rows, view, now, bucket, results)
-		if err != nil || !accepted {
-			return err
+		if bucket.identities != nil {
+			bucket.identities[id] = struct{}{}
 		}
 	}
+	writeBuckets := buckets[:0]
 	for _, bucket := range buckets {
+		bucket.initialWeight = bucket.summary.Weight
+		if len(bucket.sources) == 0 && !bucket.pruneExpired && !bucket.create {
+			continue
+		}
+		if len(bucket.sources) != 0 {
+			if err := foldStoredEdgeAppend(ctx, rows, view, now, bucket, results); err != nil {
+				return err
+			}
+		}
 		plan := bucket.plan
-		plan.after = c.storage.projectStoredBucket(graphstore.EdgeKey[S](plan.key), bucket.header, bucket.summary)
+		plan.after = newStoredWeight(bucket.header, bucket.summary)
+		c.storage.bindWeightLoader(graphstore.EdgeKey[S](plan.key), plan.after)
 		s.plans = append(s.plans, plan)
+		writeBuckets = append(writeBuckets, bucket)
 	}
-	s.storedAppend = &storedEdgeAppend[S]{generation: view.Generation, buckets: buckets}
+	for _, result := range unchanged {
+		weight := result.bucket.initialWeight
+		if result.previous >= 0 {
+			weight = results[result.previous].Effective
+		}
+		results[result.index].Effective = weight
+	}
+	s.storedAppend = &storedEdgeAppend[S]{generation: view.Generation, appliedAt: now, buckets: writeBuckets, endpoints: endpoints}
 	s.results = results
 	return nil
 }
 
-func foldStoredEdgeAppend[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, now time.Time, b *storedEdgeAppendBucket[S], results EdgeAddOutcomes) (bool, error) {
+func (b *storedEdgeAppendBucket[S]) hasPendingSource(id graphstore.SourceID) bool {
+	if b.identities != nil {
+		_, found := b.identities[id]
+		return found
+	}
+	if len(b.sources) == 0 {
+		return false
+	}
+	last := b.sources[len(b.sources)-1].ID
+	switch bytes.Compare(last.ContribID[:], id.ContribID[:]) {
+	case -1:
+		return false
+	case 0:
+		return true
+	}
+	b.identities = make(map[graphstore.SourceID]struct{}, len(b.sources)+1)
+	for _, source := range b.sources {
+		b.identities[source.ID] = struct{}{}
+	}
+	_, found := b.identities[id]
+	return found
+}
+
+func readStoredEdgeCausalState[S comparable, T any](rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], edge graphstore.Edge) (causalState, error) {
+	floorKey := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
+	barrier, _, err := rows.GetFloor(view.Snapshot, view.Generation, floorKey)
+	if err != nil {
+		return causalState{}, err
+	}
+	floorKey.Kind = graphstore.EdgeTombstone
+	tombstone, _, err := rows.GetFloor(view.Snapshot, view.Generation, floorKey)
+	if err != nil {
+		return causalState{}, err
+	}
+	return causalState{watermark: edge.HLC, barrier: barrier.HLC, tombstone: tombstoneEntry{ts: tombstone.HLC, expiration: tombstone.Expiration}}, nil
+}
+
+func foldStoredEdgeAppend[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, now time.Time, b *storedEdgeAppendBucket[S], results EdgeAddOutcomes) error {
 	sources := b.sources
 	ordered := slices.IsSortedFunc(sources, compareStoredAppendSources)
 	if !ordered {
 		slices.SortFunc(sources, compareStoredAppendSources)
 	}
-	for i := 1; i < len(sources); i++ {
-		if sources[i-1].ID == sources[i].ID {
-			return false, nil
-		}
-	}
 	key := graphstore.EdgeKey[S](b.plan.key)
 	first := sources[0]
-	tail, err := rows.SourceFollowsBucket(ctx, view, key, first.ID, first.Source.HLC)
-	if err != nil {
-		return false, err
+	tail := true
+	var err error
+	if b.present {
+		tail, err = rows.SourceFollowsBucket(ctx, view, key, first.ID, first.Source.HLC)
+		if err != nil {
+			return err
+		}
 	}
 	if tail && ordered {
 		for _, row := range sources {
 			b.summary.AddSource(row.Source.Weight, row.Source.Expiration, true)
 			results[row.requestIndex] = EdgeAddOutcome{Effective: b.summary.Weight, Accepted: true}
 		}
-		return true, nil
+		return nil
 	}
-	if len(sources) == 1 {
+	if len(sources) == 1 && !b.pruneExpired {
 		b.summary, err = rows.SummarizeEdgeWithAdd(ctx, view, key, b.header, first.SourceEntry, now)
 		if err != nil {
-			return false, err
+			return err
 		}
 		results[first.requestIndex] = EdgeAddOutcome{Effective: b.summary.Weight, Accepted: true}
-		return true, nil
+		return nil
 	}
 
 	// Earlier prefixes need only their rounded sum. The final prefix also
@@ -194,23 +332,21 @@ func foldStoredEdgeAppend[S comparable, T any](ctx context.Context, rows *graphs
 			addPending(row)
 		}
 	} else {
-		err := mergeStoredEdgeAppendSources(ctx, rows, view, key, b.header, sources, func(id graphstore.SourceID, old graphstore.Source) error {
-			if cache.IsLiveAt(old.Expiration, now) {
-				if started != 0 {
-					committedPrefix += old.Weight
-				}
-				for i := started; i < len(weights); i++ {
-					weights[i] += old.Weight
-				}
-				b.summary.AddSource(old.Weight, old.Expiration, id.ContribID != (ContribID{}))
+		err := mergeStoredEdgeAppendSources(ctx, rows, view, key, b.header, sources, now, func(id graphstore.SourceID, old graphstore.Source) error {
+			if started != 0 {
+				committedPrefix += old.Weight
 			}
+			for i := started; i < len(weights); i++ {
+				weights[i] += old.Weight
+			}
+			b.summary.AddSource(old.Weight, old.Expiration, id.ContribID != (ContribID{}))
 			return nil
 		}, func(row storedEdgeAppendSource) error {
 			addPending(row)
 			return nil
 		})
 		if err != nil {
-			return false, err
+			return err
 		}
 	}
 	for _, row := range sources {
@@ -220,14 +356,17 @@ func foldStoredEdgeAppend[S comparable, T any](ctx context.Context, rows *graphs
 		}
 		results[row.requestIndex] = EdgeAddOutcome{Effective: weight, Accepted: true}
 	}
-	return true, nil
+	return nil
 }
 
 // mergeStoredEdgeAppendSources merges ordered, explicit Adds with the pinned
 // rows. An identical publication already visible in storage is emitted once.
-func mergeStoredEdgeAppendSources[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], header graphstore.Edge, sources []storedEdgeAppendSource, stored func(graphstore.SourceID, graphstore.Source) error, pending func(storedEdgeAppendSource) error) error {
+func mergeStoredEdgeAppendSources[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], header graphstore.Edge, sources []storedEdgeAppendSource, cutoff time.Time, stored func(graphstore.SourceID, graphstore.Source) error, pending func(storedEdgeAppendSource) error) error {
 	next := 0
 	err := rows.VisitOrderedEdgeSources(ctx, view, key, header, func(id graphstore.SourceID, source graphstore.Source) error {
+		if !cache.IsLiveAt(source.Expiration, cutoff) {
+			return nil
+		}
 		for next < len(sources) {
 			row := sources[next]
 			if source.HLC.Less(row.Source.HLC) {
@@ -264,31 +403,38 @@ func mergeStoredEdgeAppendSources[S comparable, T any](ctx context.Context, rows
 	return ctx.Err()
 }
 
-func (s *stagedEdgeAdd[S, T]) prepareStoredAppendBucket(key EdgeKey[S], now time.Time) (*storedEdgeAppendBucket[S], error) {
+func (s *stagedEdgeAdd[S, T]) prepareStoredAppendBucket(key EdgeKey[S], committed graphstore.Edge, present bool, now time.Time) (*storedEdgeAppendBucket[S], error) {
 	c := s.cache
 	before := c.edges.bucket(key.Tail, key.Head)
 	if before == nil {
-		return nil, nil
+		if present {
+			return nil, fmt.Errorf("%w: committed Edge Add has no projection", graphstore.ErrInvalidRow)
+		}
+		return &storedEdgeAppendBucket[S]{plan: &stagedEdgeAddPlan[S]{key: key}}, nil
 	}
 	before.mu.Lock()
 	summary := before.stored
-	ready := before.cold && before.changes == nil && !before.storedSummaryInvalid && summary.Count > 0 && cache.IsLiveAt(summary.Earliest, now)
+	ready := before.cold && before.changes == nil
+	mayExpire := before.storedSummaryInvalid || !cache.IsLiveAt(summary.Earliest, now)
 	header := graphstore.Edge{HLC: before.lastHLC, LastOrdinal: before.lastOrdinal}
 	before.mu.Unlock()
 	if !ready {
 		return nil, nil
+	}
+	if !present || header != committed {
+		return nil, fmt.Errorf("%w: committed Edge Add header differs from its projection", graphstore.ErrInvalidRow)
 	}
 	tailID, headID, found := c.edges.lookupIDs(key.Tail, key.Head)
 	if !found {
 		return nil, fmt.Errorf("%w: committed Edge Add dictionary drift", graphstore.ErrInvalidRow)
 	}
 	plan := &stagedEdgeAddPlan[S]{key: key, tailID: tailID, headID: headID, before: before}
-	return &storedEdgeAppendBucket[S]{plan: plan, header: header, summary: summary}, nil
+	return &storedEdgeAppendBucket[S]{plan: plan, header: header, present: true, summary: summary, mayExpire: mayExpire}, nil
 }
 
 // The service publication gate keeps graph rows stable while Search may
 // advance a service-only revision. Recheck the affected header and identities.
-func (s *stagedEdgeAdd[S, T]) stageSourceAppend(rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64) error {
+func (s *stagedEdgeAdd[S, T]) stageSourceAppend(ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64) error {
 	e := s.storedAppend
 	if gen != e.generation {
 		return fmt.Errorf("%w: Edge Add crossed a graph generation", graphstore.ErrInvalidRow)
@@ -299,18 +445,35 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppend(rows *graphstore.Rows[S, T], sna
 		if err != nil {
 			return err
 		}
-		if !found || current != bucket.header {
+		if found != bucket.present || found && current != bucket.header {
 			return fmt.Errorf("%w: Edge Add header changed before publication", graphstore.ErrInvalidRow)
 		}
+		if bucket.pruneExpired {
+			replacements := make(map[graphstore.SourceID]struct{}, len(bucket.sources))
+			for _, source := range bucket.sources {
+				replacements[source.ID] = struct{}{}
+			}
+			if err := retireStoredEdgeSources(ctx, rows, snap, b, gen, key, e.appliedAt, func(id graphstore.SourceID) bool {
+				_, replacing := replacements[id]
+				return replacing
+			}); err != nil {
+				return err
+			}
+		}
 		for _, source := range bucket.sources {
-			_, found, err := rows.GetSource(snap, gen, key, source.ID)
+			actual, found, err := rows.GetSource(snap, gen, key, source.ID)
 			if err != nil {
 				return err
 			}
-			if found {
+			if found != (source.before != nil) || found && !actual.Equal(*source.before) {
 				return fmt.Errorf("%w: Edge Add source changed before publication", graphstore.ErrInvalidRow)
 			}
-			if err := rows.ReplaceSource(b, gen, key, source.ID, nil, &source.Source); err != nil {
+			if err := rows.ReplaceSource(b, gen, key, source.ID, source.before, &source.Source); err != nil {
+				return err
+			}
+		}
+		if bucket.create {
+			if err := rows.PutEdge(b, gen, key, bucket.header); err != nil {
 				return err
 			}
 		}
@@ -336,10 +499,12 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend() error {
 			bucket.changes[row.ID] = sourceChange{source: row.Source}
 		}
 		bucket.reader = &pendingStoredEdgeReader[S, T]{
-			base:       &storedEdgeReader[S, T]{store: stage.cache.storage, key: graphstore.EdgeKey[S](plan.key)},
-			generation: stage.storedAppend.generation,
-			appliedAt:  stage.vertex.applicationTime,
-			sources:    retained.sources,
+			base:         &storedEdgeReader[S, T]{store: stage.cache.storage, key: graphstore.EdgeKey[S](plan.key)},
+			generation:   stage.storedAppend.generation,
+			appliedAt:    stage.storedAppend.appliedAt,
+			sources:      retained.sources,
+			pruneExpired: retained.pruneExpired,
+			created:      retained.create,
 		}
 		bucket.mu.Unlock()
 	}

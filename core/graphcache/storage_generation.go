@@ -122,13 +122,13 @@ func (s *storageResidency[S, T]) streamColdEdge(ctx context.Context, chunk *grap
 	if err != nil {
 		return err
 	}
-	if !found || stored.HLC != edge.HLC || stored.LastOrdinal != edge.LastOrdinal {
+	if found && stored != edge || !found && (pending == nil || !pending.created) {
 		return graphstore.ErrInvalidRow
 	}
 	if pending != nil {
 		// Copy the applied postimage, including Sources whose deadlines have
 		// elapsed since Add. This matches the resident dirty-bucket path.
-		err := pending.visitPinned(ctx, source, edge, func(id graphstore.SourceID, value graphstore.Source) error {
+		err := pending.visitPinned(ctx, source, edge, found, func(id graphstore.SourceID, value graphstore.Source) error {
 			chunk.Check(rows.ReplaceSource(chunk, chunk.ID(), key, id, nil, &value))
 			return chunk.Err()
 		})

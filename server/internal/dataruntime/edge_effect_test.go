@@ -13,12 +13,60 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestStoredGraphFirstAddRepairsImplicitEndpointsWithoutSearchAdmission(t *testing.T) {
+	ctx := t.Context()
+	rt, service := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer derived.Close()
+	if _, err := rt.tarp.openDiskSearch(ctx, derived, tarpSearchStartup{
+		corpus: "test", fingerprint: "implicit-endpoints/v1",
+		project:        func(key string, _ *pb.Vertex) search.Document { return search.Text(key) },
+		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+		options: []search.IndexOption{search.WithAnalysisLimits(search.SearchAnalysisLimits{MaxLiveTerms: 1})},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rt.tarp.diskAdmission = true
+	request := &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 7}}
+	id := graphcache.ContribID{8}
+	request.ContribId = id[:]
+	rejected := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("reject new Edge")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 7, Accepted: true}}, rejected)
+	_, err = service.AddEdge(ctx, request)
+	restore()
+	if !errors.Is(err, rejected) || service.LocalSeq(rt.clock.NodeID()) != 0 {
+		t.Fatalf("definite publication rejection = %v, seq %d", err, service.LocalSeq(rt.clock.NodeID()))
+	}
+	if retry, err := service.AddEdge(ctx, request); err != nil || retry.GetEffectiveWeight() != 7 {
+		t.Fatalf("repaired Add followed by duplicate = %v, %v", retry, err)
+	}
+	for _, key := range []string{"tail", "head"} {
+		if _, err := service.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil {
+			t.Fatalf("implicit Vertex %q after repair: %v", key, err)
+		}
+	}
+	if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		cut, err := readTarpSearchCut(ctx, snap, gen)
+		if err == nil && cut.last != 1 {
+			t.Fatalf("implicit endpoint WAL repair journal last = %d", cut.last)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestStoredSingleAddRetainsSourceAcrossDefiniteWALRejection(t *testing.T) {
 	for _, name := range []string{"local", "peer", "disordered peer"} {

@@ -73,11 +73,9 @@ func (r searchReader) Capture(ctx context.Context, spec query.Spec) (query.Captu
 			if rt.closed.Load() {
 				return query.CaptureResult{BackendError: search.ErrIndexIncomplete}, nil
 			}
-			release, err := disk.holdAdmission(ctx)
-			if err != nil {
+			if err := disk.waitForPublication(ctx); err != nil {
 				return query.CaptureResult{BackendError: err}, nil
 			}
-			release()
 		default:
 			return query.CaptureResult{}, err
 		}

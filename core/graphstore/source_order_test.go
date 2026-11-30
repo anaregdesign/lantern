@@ -111,6 +111,19 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	pinned := read()
+	for _, tc := range []struct {
+		wall int64
+		want int
+	}{{-1, 5}, {0, 0}, {math.MaxInt64, 0}} {
+		count := 0
+		err := rows.VisitOrderedEdgeSourcesAfter(ctx, pinned, key, edge, hlc.Timestamp{WallNs: tc.wall, Logical: math.MaxUint16}, func(SourceID, Source) error {
+			count++
+			return nil
+		})
+		if err != nil || count != tc.want {
+			t.Fatalf("strict order seek after %d visited %d Sources, err %v", tc.wall, count, err)
+		}
+	}
 	withAdd, err := rows.SummarizeEdgeWithAdd(ctx, pinned, key, edge, inserted, now)
 	if err != nil || withAdd.Count != 5 || withAdd.Weight != 18 || !withAdd.Permanent ||
 		!withAdd.Explicit || !withAdd.Earliest.Equal(soon) || !withAdd.Latest.Equal(later) {
