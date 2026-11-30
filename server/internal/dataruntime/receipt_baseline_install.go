@@ -91,8 +91,13 @@ func (s *Executor) installReceiptBaseline(
 		incoming.Receipts.PolicyFingerprint() != policyStore.PolicyFingerprint() {
 		return fmt.Errorf("%w: incomplete or mismatched baseline candidate", errReceiptBaselineMarker)
 	}
-	if incoming.PrepareGraph != nil && (incoming.NamespaceFormat == "" || incoming.NamespaceFormat != s.runtime.DataNamespaceFormat()) {
-		return fmt.Errorf("%w: prepared graph namespace mismatch", errReceiptBaselineMarker)
+	if incoming.PrepareGraph != nil {
+		if capture.GraphSource == nil {
+			return fmt.Errorf("%w: prepared graph requires a verified native source", errReceiptBaselineMarker)
+		}
+		if incoming.NamespaceFormat != s.runtime.DataNamespaceFormat() {
+			return fmt.Errorf("%w: prepared graph namespace mismatch", errReceiptBaselineMarker)
+		}
 	}
 	incomingReceipts, err := incoming.Receipts.Snapshot()
 	if err != nil {
