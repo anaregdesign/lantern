@@ -1,6 +1,9 @@
 package dataruntime
 
 import (
+	"encoding/binary"
+	"errors"
+	"math"
 	"path/filepath"
 	"testing"
 
@@ -58,5 +61,44 @@ func TestTarpSearchStartupReopensSelectedBaseAndReplaysAcceptedSuffix(t *testing
 	if err != nil || got.BackendError != nil || len(got.Hits) != 1 ||
 		got.Hits[0].GetKey() != "after-base" || got.Hits[0].GetVertex().GetString_() != "retained" {
 		t.Fatalf("reopen lost accepted Search postimage: %+v, %v", got, err)
+	}
+}
+
+func TestReserveTarpSearchBaseSkipsOnlyTheSelectedIDAndNeverWraps(t *testing.T) {
+	ctx := t.Context()
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = derived.Close() })
+	key := []byte(diskSearchBaseCounter)
+	for _, tc := range []struct {
+		name                    string
+		counter, selected, want uint64
+	}{
+		{"collision", 0, 1, 2},
+		{"selected above next", 0, math.MaxUint64, 1},
+		{"selected below next", 7, 7, 8},
+		{"last available", math.MaxUint64 - 1, 1, math.MaxUint64},
+		{"last selected", math.MaxUint64 - 1, math.MaxUint64, 0},
+		{"exhausted", math.MaxUint64, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := derived.Put(key, binary.BigEndian.AppendUint64(nil, tc.counter)); err != nil {
+				t.Fatal(err)
+			}
+			id, err := reserveTarpSearchBase(ctx, derived, tc.selected)
+			if tc.want == 0 {
+				if id != 0 || !errors.Is(err, errTarpSearchCut) {
+					t.Fatalf("exhausted allocation = %d, %v", id, err)
+				}
+			} else if id != tc.want || err != nil {
+				t.Fatalf("allocated %d, %v; want %d", id, err, tc.want)
+			}
+			stored, err := derived.GetContext(ctx, key)
+			if err != nil || len(stored) != 8 || binary.BigEndian.Uint64(stored) != max(tc.counter, tc.want) {
+				t.Fatalf("stored counter = %x, %v", stored, err)
+			}
+		})
 	}
 }

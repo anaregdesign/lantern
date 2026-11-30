@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,7 +159,7 @@ func TestTarpSearchRefreshResolvesPendingSelectorBeforeRetirement(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	newID, _, err := runtime.tarp.buildTarpSearchBase(ctx, input, derived, config)
+	newID, _, err := runtime.tarp.buildTarpSearchBase(ctx, input, derived, config, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +222,7 @@ func TestOwnedTarpSearchRefreshRecoversBoundedLagAndRetiresCrashArtifacts(t *tes
 		t.Fatal(err)
 	}
 	base := runtime.tarp.diskSearch.base.Load()
-	abandoned, err := reserveTarpSearchBase(ctx, derived)
+	abandoned, err := reserveTarpSearchBase(ctx, derived, base.BaseID())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,5 +316,65 @@ func TestTarpSearchDerivedReadFaultRebuildsOnlyTheSelectedBase(t *testing.T) {
 	}
 	if !reader.noteDerivedFault(base, tarp.ErrDataUnavailable) || reader.badBase.Load() != nil {
 		t.Fatal("an obsolete handle requested rebuild of the new selection")
+	}
+}
+
+func TestTarpSearchRefreshRetriesInterruptedReplacementAfterSidecarLoss(t *testing.T) {
+	ctx := t.Context()
+	graphDir := t.TempDir()
+	runtime, executor := openTarpTestRuntime(t, graphDir, 16)
+	project := func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) }
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "docs:kept", Value: &pb.Vertex_String_{String_: "original accepted value exceeds the new limit"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.StartDiskSearch(ctx, t.TempDir(), false, search.SearchAnalysisLimits{}, project); err != nil {
+		t.Fatal(err)
+	}
+	awaitSearchRefresh(t, func() bool { return runtime.tarp.diskSearch.base.Load() != nil })
+	originalID := runtime.tarp.diskSearch.base.Load().BaseID()
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The fresh sidecar must rebuild the selected graph. Its first pinned
+	// postimage exceeds the new limit, so the build stops after its marker.
+	reopened, executor := openTarpTestRuntime(t, graphDir, 16)
+	var rebuilding atomic.Bool
+	observe := func(key string, v *pb.Vertex) search.Document {
+		if reopened.tarp.diskSearch != nil {
+			rebuilding.Store(true)
+		}
+		return project(key, v)
+	}
+	limits := search.SearchAnalysisLimits{MaxDocumentBytes: 16}
+	if err := reopened.StartDiskSearch(ctx, t.TempDir(), false, limits, observe); err != nil {
+		t.Fatal(err)
+	}
+	awaitSearchRefresh(t, rebuilding.Load)
+
+	// An accepted peer update fixes the postimage. The same worker must be
+	// able to retire the incomplete build and publish this newer Graph cut.
+	peer := hlc.NodeID{2}
+	stamp := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: peer}
+	if err := executor.ApplyMutation(ctx, &pb.Mutation{
+		Origin: peer[:], Seq: 1, Hlc: hlcToProto(stamp),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: "docs:kept", Value: &pb.Vertex_String_{String_: "retained"}},
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	awaitSearchRefresh(t, func() bool { return reopened.tarp.diskSearch.base.Load() != nil })
+	if id := reopened.tarp.diskSearch.base.Load().BaseID(); id == originalID {
+		t.Fatalf("replacement sidecar reused the lost base ID %d", id)
+	}
+	result, err := (searchReader{service: executor}).Capture(ctx, query.Spec{
+		Query: "retained", Limit: 5, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+	})
+	if err != nil || result.BackendError != nil || len(result.Hits) != 1 ||
+		result.Hits[0].GetKey() != "docs:kept" || result.Hits[0].GetVertex().GetString_() != "retained" {
+		t.Fatalf("recovered Search lost the authoritative vertex: %+v %v", result, err)
 	}
 }

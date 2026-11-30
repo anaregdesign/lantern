@@ -60,7 +60,7 @@ func (r *tarpRelay) openDiskSearch(ctx context.Context, derived *tarp.DB, config
 				return 0, search.ErrIndexIncomplete
 			}
 		}
-		id, base, err = r.buildTarpSearchBase(ctx, source, derived, config)
+		id, base, err = r.buildTarpSearchBase(ctx, source, derived, config, id)
 		if err != nil {
 			return 0, err
 		}
@@ -81,20 +81,20 @@ func reusableTarpSearchBase(ctx context.Context, view *graphstore.ReadView, inpu
 	}
 	base := ref.Source
 	if base.Store != input.source.Store || base.Corpus != config.corpus || base.Fingerprint != config.fingerprint || base.Epoch != input.source.Epoch || base.Watermark.After(input.source.Watermark) {
-		return 0, nil, search.ErrIndexIncomplete
+		return ref.ID, nil, search.ErrIndexIncomplete
 	}
 	if err := visitTarpSearchChanges(ctx, view.Snapshot, view.Generation, input.changeCut, base.Sequence, base.Digest, config.maxChangeBytes, config.maxChangeKeys, func(uint64, string) error { return nil }); err != nil {
 		if ctx.Err() != nil {
 			return 0, nil, ctx.Err()
 		}
-		return 0, nil, errors.Join(search.ErrIndexIncomplete, err)
+		return ref.ID, nil, errors.Join(search.ErrIndexIncomplete, err)
 	}
 	idx, err := openSelectedTarpSearchBase(ctx, view, derived, config.analyzer, config.scorer, config.options...)
 	return ref.ID, idx, err
 }
 
-func (r *tarpRelay) buildTarpSearchBase(ctx context.Context, input tarpDiskSearchInput, derived *tarp.DB, config tarpSearchStartup) (uint64, *search.DiskIndex, error) {
-	id, err := reserveTarpSearchBase(ctx, derived)
+func (r *tarpRelay) buildTarpSearchBase(ctx context.Context, input tarpDiskSearchInput, derived *tarp.DB, config tarpSearchStartup, selectedID uint64) (uint64, *search.DiskIndex, error) {
+	id, err := reserveTarpSearchBase(ctx, derived, selectedID)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -109,7 +109,9 @@ func (r *tarpRelay) buildTarpSearchBase(ctx context.Context, input tarpDiskSearc
 	return id, idx, err
 }
 
-func reserveTarpSearchBase(ctx context.Context, derived *tarp.DB) (uint64, error) {
+// reserveTarpSearchBase allocates monotonically within this sidecar. After
+// sidecar loss, only Graph's currently persisted selector reserves an old ID.
+func reserveTarpSearchBase(ctx context.Context, derived *tarp.DB, selectedID uint64) (uint64, error) {
 	key := []byte(diskSearchBaseCounter)
 	raw, err := derived.GetContext(ctx, key)
 	var id uint64
@@ -120,6 +122,9 @@ func reserveTarpSearchBase(ctx context.Context, derived *tarp.DB) (uint64, error
 		id = binary.BigEndian.Uint64(raw)
 	} else if !errors.Is(err, tarp.ErrNotFound) {
 		return 0, err
+	}
+	if selectedID != 0 && id == selectedID-1 {
+		id = selectedID
 	}
 	if id == math.MaxUint64 {
 		return 0, errTarpSearchCut
