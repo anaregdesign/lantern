@@ -11,17 +11,19 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
-// Backend is the narrow seam the executor depends on instead of the concrete
-// *graphcache.GraphCache. The interface is consumer-defined here so adding new
-// execution operations widens it deliberately, and tests can supply a fake.
+// Backend binds the executor's graph operations and narrower read consumers
+// to the same cache and publication cut.
 //
 // The batch types (graphcache.VertexItem, graphcache.EdgeItem, graphcache.EdgeKey) remain
 // imported as plain value structs — they describe data, not behavior, so
 // re-declaring them would just shuffle conversions without buying anything.
 type Backend interface {
+	graphReadBackend
+	searchGraphBackend
+	snapshotBackend
+
 	// vertex reads/writes
 	GetVertex(key string) (*pb.Vertex, bool)
-	VisitVertices(context.Context, []string, func(string, *pb.Vertex, bool)) error
 	PutVerticesWithExpirationOutcomesChecked(items []graphcache.VertexItem[string, *pb.Vertex], admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error)
 	// Both conditional Put paths return one disposition per input. EXPIRED
 	// replicates a delete-like effect. SUPERSEDED carries no effect.
@@ -31,7 +33,6 @@ type Backend interface {
 	DeleteVerticesOutcomes(keys []string) graphcache.DeleteOutcomes
 
 	// edge reads/writes
-	GetEdgeDetails(keys []graphcache.EdgeKey[string]) []graphcache.EdgeDetail
 	AddEdgesWithAdmission(items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission) (graphcache.EdgeAddOutcomes, error)
 	PutEdgesWithExpirationOutcomesChecked(items []graphcache.EdgeItem[string], admission *graphcache.WriteAdmission) ([]graphcache.PutOutcome, error)
 	DeleteEdges(keys []graphcache.EdgeKey[string]) int
@@ -124,28 +125,17 @@ type Backend interface {
 		budget graphcache.PPRWorkBudget,
 	) (*coregraph.Graph[string, *pb.Vertex], error)
 
-	// prefix scan / count / delete. ScanByPrefixPage (#836) invokes fn for
-	// each live vertex whose key starts with prefix AND sorts strictly
-	// after `after` (ascending) or strictly before it (descending, #898),
-	// in the requested key order, up to limit rows (limit <= 0
-	// = unbounded); fn returns false to stop early. desc selects reverse
-	// lexicographic order; in descending mode `after` is the previous
-	// page's smallest key and the walk resumes strictly below it.
-	// PrefixScanMore supplies the handler's next-cursor signal.
-	// CountByPrefix counts only live matching vertices.
+	// CountByPrefixContext counts only live matching vertices.
 	// DeleteByPrefix removes matching vertices up to limit (limit <= 0
 	// means unlimited) and returns how many were deleted.
-	ScanByPrefixPage(ctx context.Context, prefix, after string, limit int, desc bool, fn func(projected string, key string, value *pb.Vertex) bool) (graphcache.PrefixScanResult, error)
-	CountByPrefix(prefix string) int
 	CountByPrefixContext(ctx context.Context, prefix string) int
 	DeleteByPrefix(ctx context.Context, prefix string, limit int) int
-	DeleteByPrefixKeys(ctx context.Context, prefix string, limit int) []string
 	// The replicated local path must preflight the exact accepted identities
 	// while the backend's write lock excludes GC and other graph mutations.
 	// Callbacks must not re-enter the backend; a rejection changes nothing.
 	DeleteByPrefixKeysWithPreflight(ctx context.Context, prefix string, limit int, preflight func([]string) error) ([]string, error)
 
-	// TopVerticesByDegree ranks the live vertices whose key starts with
+	// TopVerticesByDegreeContext ranks the live vertices whose key starts with
 	// prefix by their degree in dir and returns the top k in descending
 	// order of the ranking metric (weighted edge-weight sum when weighted,
 	// else live edge count), breaking ties by ascending key bytes before
@@ -153,53 +143,18 @@ type Backend interface {
 	// live-visibility rule (#750) at one graph cut and TTL instant.
 	// The handler enforces the non-empty-prefix guard and the k clamp; this
 	// method imposes neither.
-	TopVerticesByDegree(prefix string, k int, dir graphcache.DegreeDirection, weighted bool) []graphcache.DegreeEntry[string]
 	TopVerticesByDegreeContext(ctx context.Context, prefix string, k int, dir graphcache.DegreeDirection, weighted bool) []graphcache.DegreeEntry[string]
 
-	// SearchVertices returns vertices ranked by full-text relevance over
-	// their indexed content, optionally scoped to keyPrefix, capped at
-	// limit (limit <= 0 returns nil). The returned slice uses the stable
-	// production order (score DESC, raw key ASC). It returns nil when the
-	// search index is disabled, the query has no analysable terms, or nothing
-	// matches — the three are indistinguishable here, so the handler decides
-	// FAILED_PRECONDITION from its own SearchConfig.Enabled flag, not this return
-	// value (#624).
-	SearchVertices(query string, limit int, keyPrefix string) []search.Result[string]
-	SearchVerticesMatch(query string, limit int, keyPrefix string, opts search.MatchOptions, phrase bool) []search.Result[string]
-	SearchVerticesMatchContext(ctx context.Context, query string, limit int, keyPrefix string, opts search.MatchOptions, phrase bool, budget search.Budget) ([]search.Result[string], search.Stats, error)
-	SearchVerticesSnapshotContext(ctx context.Context, query string, limit int, keyPrefix string, opts search.MatchOptions, phrase bool, budget search.Budget) ([]graphcache.SearchSnapshotHit[string, *pb.Vertex], search.Stats, error)
-
-	// edge-side prefix scan. ScanEdgesByPrefixPage (#836) invokes fn for
-	// each live edge whose tail starts with tailPrefix AND whose head
-	// starts with headPrefix, in ascending (tail, head) order, resuming
-	// strictly after the (afterTail, afterHead) pair and collecting at
-	// most limit rows (limit <= 0 = unbounded). Either prefix may be
-	// empty to disable the corresponding filter. more mirrors
-	// ScanByPrefixPage. DeleteEdgesByPrefix (#899) removes matching edges
+	// DeleteEdgesByPrefix (#899) removes matching edges
 	// up to limit (limit <= 0 = unbounded) and returns how many were
 	// deleted; the whole-graph-wipe guard (at least one prefix non-empty)
 	// is enforced by the handler, not here.
-	ScanEdgesByPrefixPage(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string, limit int, fn func(tailProjected string, tail string, headProjected string, head string, weight float32, expiration time.Time) bool) (more, ok bool)
 	DeleteEdgesByPrefix(ctx context.Context, tailPrefix, headPrefix string, limit int) int
-	DeleteEdgesByPrefixKeys(ctx context.Context, tailPrefix, headPrefix string, limit int) []graphcache.EdgeKey[string]
 	DeleteEdgesByPrefixKeysWithPreflight(ctx context.Context, tailPrefix, headPrefix string, limit int, preflight func([]graphcache.EdgeKey[string]) error) ([]graphcache.EdgeKey[string], error)
 
-	// background GC loop driven by service.LanternServer.
-	Watch(ctx context.Context, interval time.Duration)
-
-	// Snapshot* return materialised dumps of the live state for the
-	// replication bootstrap RPC (#184). Both calls are taken under the
-	// GraphCache write lock and are intended to be called once per
-	// bootstrapping peer (not on the hot path). The returned slices own
-	// their backing storage and are safe to iterate without further
-	// locking.
-	SnapshotVertices() []graphcache.SnapshotVertex[string, *pb.Vertex]
-	SnapshotEdges() []graphcache.SnapshotEdge[string]
-
-	// SnapshotGraph materialises both vertices and edges under a SINGLE
+	// SnapshotGraphContext materialises both vertices and edges under a SINGLE
 	// GraphCache lock (#689), so a whole-graph backup observes one
 	// point-in-time. Used by BackupSnapshot.
-	SnapshotGraph() graphcache.GraphSnapshot[string, *pb.Vertex]
 	SnapshotGraphContext(ctx context.Context) (graphcache.GraphSnapshot[string, *pb.Vertex], error)
 
 	// VertexCount and EdgeCount return the current number of live entries

@@ -32,6 +32,11 @@ type Sender[T any] interface {
 // satisfies it. Barriers and active Delete tombstones stream before live
 // entries, allowing a receiver to retain the older floor and then apply a
 // newer live value for the same identity without losing either fact.
+type snapshotBackend interface {
+	SnapshotVertices() []graphcache.SnapshotVertex[string, *pb.Vertex]
+	SnapshotEdges() []graphcache.SnapshotEdge[string]
+}
+
 type replicationSnapshotter interface {
 	SnapshotReplication() graphcache.ReplicationSnapshot[string, *pb.Vertex]
 }
@@ -157,7 +162,7 @@ type SearchConfigFingerprintProvider interface {
 type Replication struct {
 	namespaceFormat string
 	log             *mutationlog.Log
-	backend         Backend
+	backend         snapshotBackend
 	clock           *hlc.Clock
 	runtime         *ServingRuntime
 	frames          *certifiedReplicationFrames
@@ -180,7 +185,7 @@ type Replication struct {
 // the Snapshot RPC walks; clock supplies the cutoff HLC stamped into the
 // snapshot header. Both must be non-nil — Snapshot returns Unavailable
 // when backend is unset, mirroring how Subscribe handles a nil log.
-func NewReplication(log *mutationlog.Log, backend Backend, clock *hlc.Clock) *Replication {
+func NewReplication(log *mutationlog.Log, backend snapshotBackend, clock *hlc.Clock) *Replication {
 	return &Replication{
 		log:           log,
 		backend:       backend,
