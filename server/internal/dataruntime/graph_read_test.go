@@ -28,7 +28,7 @@ func TestVertexReadsTransferIndependentBytes(t *testing.T) {
 			return NewExecutor(graph)
 		}},
 		{"Tarp", func(t *testing.T) *Executor {
-			_, executor := openStoredPrefixRuntime(t)
+			_, executor := openStoredPrefixRuntime(t, t.TempDir())
 			return executor
 		}},
 	} {
