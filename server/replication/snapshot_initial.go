@@ -51,13 +51,14 @@ func (s *InitialGraphSnapshotSource) Check() error {
 // Edge must invoke the Source visitor synchronously and exactly once.
 // Success includes consuming EOF and closing all spool scratch.
 func (s *InitialGraphSnapshotSource) Replay(
+	edgeBarrier func(graphcache.SnapshotEdgeCausalBarrier[string]) error,
 	vertex func(graphcache.SnapshotVertex[string, *pb.Vertex]) error,
 	edge func(graphcache.EdgeKey[string], bool, func(func(graphcache.SnapshotContribution) error) error) error,
 ) error {
 	if err := s.Check(); err != nil {
 		return err
 	}
-	if s.started || s.stage.index != 0 || s.stage.file == nil || vertex == nil || edge == nil {
+	if s.started || s.stage.index != 0 || s.stage.file == nil || edgeBarrier == nil || vertex == nil || edge == nil {
 		return snapshotProtocolError("invalid initial graph replay")
 	}
 	s.started = true
@@ -69,6 +70,13 @@ func (s *InitialGraphSnapshotSource) Replay(
 		switch e := stage.Msg().GetEntry().(type) {
 		case *pb.SnapshotResponse_Header, *pb.SnapshotResponse_Footer:
 			// Header, footer and frame counts were checked during capture.
+		case *pb.SnapshotResponse_EdgeCausalBarrier:
+			barrier := e.EdgeCausalBarrier
+			if err := edgeBarrier(graphcache.SnapshotEdgeCausalBarrier[string]{
+				Tail: barrier.GetTail(), Head: barrier.GetHead(), HLC: snapshotHLC(barrier.GetHlc()),
+			}); err != nil {
+				return err
+			}
 		case *pb.SnapshotResponse_Vertex:
 			value := e.Vertex.GetVertex()
 			if err := vertex(graphcache.SnapshotVertex[string, *pb.Vertex]{
@@ -129,6 +137,7 @@ func (s *InitialGraphSnapshotSource) Replay(
 // initialGraphSnapshotEligibility records only scalar evidence during the
 // existing validation pass. It never retains a frame or an identity set.
 type initialGraphSnapshotEligibility struct {
+	lastBarrier      graphcache.EdgeKey[string]
 	lastVertex       string
 	earliestDeadline time.Time
 	ineligible       bool
@@ -137,8 +146,17 @@ type initialGraphSnapshotEligibility struct {
 func (s *initialGraphSnapshotEligibility) eligible(capture SnapshotInstallResult) bool {
 	counts := capture.Graph
 	return !s.ineligible && capture.Header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
-		counts.VertexCausalBarriers == 0 && counts.EdgeCausalBarriers == 0 &&
+		counts.VertexCausalBarriers == 0 &&
 		counts.VertexTombstones == 0 && counts.EdgeTombstones == 0 && counts.EdgeContributionTombstones == 0
+}
+
+func (s *initialGraphSnapshotEligibility) edgeBarrier(tail, head string) {
+	last := s.lastBarrier
+	if tail < last.Tail || tail == last.Tail && head <= last.Head {
+		s.ineligible = true
+		return
+	}
+	s.lastBarrier = graphcache.EdgeKey[string]{Tail: tail, Head: head}
 }
 
 func (s *initialGraphSnapshotEligibility) expiration(deadline time.Time) {

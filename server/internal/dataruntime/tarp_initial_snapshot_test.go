@@ -55,6 +55,9 @@ func TestTarpInitialGraphSnapshotPublishesColdCutAndReopens(t *testing.T) {
 	if _, err := writer.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: tail, Value: &pb.Vertex_String_{String_: "exact"}}}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := writer.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: head, Weight: 1}}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := writer.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{{Tail: tail, Head: head, Weight: 2.5}, {Tail: tail, Head: head, Weight: 4.25}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +81,7 @@ func TestTarpInitialGraphSnapshotPublishesColdCutAndReopens(t *testing.T) {
 	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
 	installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
 	result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
-	if err != nil || !probe.installed || result.Graph.Vertices != 2 || result.Graph.Edges != 1 {
+	if err != nil || !probe.installed || result.Graph.Vertices != 2 || result.Graph.Edges != 1 || result.Graph.EdgeCausalBarriers != 1 {
 		t.Fatalf("initial Snapshot = %+v, direct=%t, err=%v", result, probe.installed, err)
 	}
 	rows, err := graphstorage.Rows()
@@ -98,7 +101,7 @@ func TestTarpInitialGraphSnapshotPublishesColdCutAndReopens(t *testing.T) {
 			t.Fatalf("receiver Vertex = %v, %v", v, err)
 		}
 		edge, err := receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head})
-		if err != nil || edge.GetEdge().GetWeight() != 6.75 || receiver.LocalSeq(sourceID) != 2 {
+		if err != nil || edge.GetEdge().GetWeight() != 7.75 || receiver.LocalSeq(sourceID) != 3 {
 			t.Fatalf("receiver Edge = %v, %v, origin = %d", edge, err, receiver.LocalSeq(sourceID))
 		}
 	}

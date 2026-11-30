@@ -809,6 +809,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if err != nil || barrier.GetTail() == "" || barrier.GetHead() == "" {
 				return SnapshotInstallResult{}, snapshotProtocolError("invalid edge causal barrier")
 			}
+			if initial != nil {
+				initial.edgeBarrier(barrier.GetTail(), barrier.GetHead())
+			}
 			if publish {
 				i.snap.ApplyEdgeCausalBarrierHLC(barrier.GetTail(), barrier.GetHead(), ts)
 			}

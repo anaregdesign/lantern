@@ -89,7 +89,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 			_ = finish(false)
 		}
 	}()
-	if err := source.Replay(initial.stage.Vertex, initial.stage.Edge); err != nil {
+	if err := source.Replay(initial.stage.EdgeCausalBarrier, initial.stage.Vertex, initial.stage.Edge); err != nil {
 		return false, nil, err
 	}
 	if err := initial.stage.Finish(); err != nil {

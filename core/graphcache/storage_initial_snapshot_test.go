@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"reflect"
 	"testing"
 	"time"
 
@@ -222,5 +223,150 @@ func TestInitialGraphSnapshotNonemptyAndNoncanonicalCuts(t *testing.T) {
 	defer target.Abort()
 	if stage, eligible, err := BeginInitialGraphSnapshot(ctx, rows, target, now); stage != nil || eligible || err != nil {
 		t.Fatalf("retained causal floor overwritten: eligible=%t stage=%v err=%v", eligible, stage, err)
+	}
+}
+
+func TestInitialGraphSnapshotMatchesEdgeBarrierReplay(t *testing.T) {
+	ctx := t.Context()
+	open := func() *graphstore.DB {
+		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+	db := open()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	now := time.Unix(100, 0)
+	first, later := now.Add(time.Minute), now.Add(time.Hour)
+	stage, eligible, err := BeginInitialGraphSnapshot(ctx, rows, target, now)
+	if !eligible || err != nil {
+		t.Fatalf("empty graph eligible=%t: %v", eligible, err)
+	}
+	oracle := NewGraphCacheWithStaging[string, string](time.Hour)
+	oracle.applicationClock = func() time.Time { return now }
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall, NodeID: hlc.NodeID{2}} }
+	barrier := func(tail, head string, wall int64) SnapshotEdgeCausalBarrier[string] {
+		return SnapshotEdgeCausalBarrier[string]{Tail: tail, Head: head, HLC: stamp(wall)}
+	}
+	for _, floor := range []SnapshotEdgeCausalBarrier[string]{
+		barrier("add-only", "head", 20),
+		barrier("dormant", "head", 30),
+		barrier("equal-reset", "head", 10),
+		barrier("newer-reset", "head", 50),
+		barrier("old-reset", "head", 40),
+		barrier("protected", "missing", 60),
+		barrier("rejected", "missing", 70),
+	} {
+		if err := stage.EdgeCausalBarrier(floor); err != nil {
+			t.Fatal(err)
+		}
+		if !oracle.ApplyEdgeCausalBarrierHLC(floor.Tail, floor.Head, floor.HLC) {
+			t.Fatalf("oracle rejected Edge barrier %+v", floor)
+		}
+	}
+	add := func(id byte, wall int64, expiration time.Time) SnapshotContribution {
+		return SnapshotContribution{ContribID: ContribID{id}, HLC: stamp(wall), Weight: float32(id), Expiration: expiration}
+	}
+	reset := func(wall int64) SnapshotContribution {
+		return SnapshotContribution{HLC: stamp(wall), Weight: 3, Expiration: later}
+	}
+	for _, e := range []struct {
+		tail, head string
+		protected  bool
+		sources    []SnapshotContribution
+	}{
+		{"add-only", "head", false, []SnapshotContribution{add(1, 19, later), add(2, 20, later), add(3, 21, first), add(4, 22, later)}},
+		{"equal-reset", "head", false, []SnapshotContribution{add(5, 11, first), reset(10), add(6, 12, later)}},
+		{"newer-reset", "head", false, []SnapshotContribution{reset(55), add(7, 60, later)}},
+		{"old-reset", "head", false, []SnapshotContribution{reset(39), add(8, 42, later)}},
+		{"protected", "missing", true, []SnapshotContribution{add(9, 61, later)}},
+		{"rejected", "missing", false, []SnapshotContribution{add(10, 69, first), add(11, 70, later)}},
+	} {
+		key := EdgeKey[string]{Tail: e.tail, Head: e.head}
+		if err := stage.Edge(key, e.protected, func(yield func(SnapshotContribution) error) error {
+			for _, source := range e.sources {
+				if err := yield(source); err != nil {
+					return err
+				}
+				item := EdgeItem[string]{Tail: key.Tail, Head: key.Head, Weight: source.Weight,
+					Expiration: source.Expiration, ContribID: source.ContribID, NoEndpointCreation: e.protected}
+				if source.ContribID.IsZero() {
+					oracle.PutEdgesWithExpirationHLCOutcomes([]EdgeItem[string]{item}, source.HLC)
+				} else {
+					oracle.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{item}, source.HLC)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stage.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	want, err := open().BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer want.Abort()
+	if err := oracle.WriteStorageGeneration(ctx, rows, want); err != nil {
+		t.Fatal(err)
+	}
+	records := func(generation *graphstore.Generation) map[string]string {
+		t.Helper()
+		physical := make(map[string]string)
+		if err := generation.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
+			empty, err := active.EmptyGraph(ctx)
+			if !empty || err != nil {
+				t.Fatalf("active graph changed during staging: empty=%t/%v", empty, err)
+			}
+			if err := staged.VerifyGraphMetadata(ctx); err != nil {
+				return err
+			}
+			for row, err := range staged.Records(ctx) {
+				if err != nil {
+					return err
+				}
+				physical[string(row.Key)] = string(row.Value)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return physical
+	}
+	if got, expected := records(target), records(want); !reflect.DeepEqual(got, expected) {
+		for key, value := range got {
+			if expected[key] != value {
+				t.Errorf("unexpected hidden row %x = %x, want %x", key, value, expected[key])
+			}
+		}
+		for key, value := range expected {
+			if _, exists := got[key]; !exists {
+				t.Errorf("missing hidden row %x = %x", key, value)
+			}
+		}
+		t.FailNow()
+	}
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if empty, err := old.Rows().EmptyGraph(ctx); err != nil || !empty {
+		t.Fatalf("published Edge barriers changed the old pinned cut: empty=%t/%v", empty, err)
 	}
 }

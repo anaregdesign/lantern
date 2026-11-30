@@ -53,3 +53,8 @@ func (r RecoveryRows[K, V]) LegacyEdgeBuckets(ctx context.Context) iter.Seq2[Edg
 func (r RecoveryRows[K, V]) Floors(ctx context.Context) iter.Seq2[FloorEntry[K], error] {
 	return r.rows.Floors(ctx, r.cut.snapshot, r.cut.generation)
 }
+
+// GetFloor reads one causal record from the bound generation.
+func (r RecoveryRows[K, V]) GetFloor(key FloorKey[K]) (Floor, bool, error) {
+	return r.rows.GetFloor(r.cut.snapshot, r.cut.generation, key)
+}
