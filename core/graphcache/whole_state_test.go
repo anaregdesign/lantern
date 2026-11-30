@@ -3,6 +3,7 @@ package graphcache
 import (
 	"errors"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -125,6 +126,56 @@ func TestWholeStateInstallCommitAbortAndSearchRebuild(t *testing.T) {
 			t.Fatalf("whole-state install regressed receiver metrics: before=%+v after=%+v", before, after)
 		}
 	})
+}
+
+func TestWholeStateInstallKeepsIncrementalGCUntilCommit(t *testing.T) {
+	live := NewGraphCacheWithStaging[string, string](time.Hour)
+	live.SetGCEdgeBudget(1)
+	now := time.Now()
+	expiration := now.Add(time.Hour)
+	stamp := hlc.Timestamp{WallNs: now.UnixNano(), NodeID: hlc.NodeID{1}}
+	for _, tail := range []string{"first", "second", "third"} {
+		if !live.PutVertexWithExpirationHLC(tail, tail, expiration, stamp) ||
+			!live.PutEdgeWithExpirationHLC(tail, "head", 1, expiration, stamp) {
+			t.Fatalf("could not install tail %q", tail)
+		}
+	}
+	live.flushAt(now)
+	plan, position := slices.Clone(live.gcSweepPlan), live.gcSweepPos
+	if len(plan) != 3 || position != 1 || live.VertexHLCHighWater() != 3 {
+		t.Fatalf("unexpected fixture sweep: plan=%v position=%d high water=%d",
+			plan, position, live.VertexHLCHighWater())
+	}
+
+	candidate := NewGraphCacheWithStaging[string, string](time.Hour)
+	stage, err := live.BeginWholeStateInstall(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	stage.Abort()
+	if !slices.Equal(live.gcSweepPlan, plan) || live.gcSweepPos != position {
+		t.Fatalf("abort changed sweep: plan=%v position=%d, want %v at %d",
+			live.gcSweepPlan, live.gcSweepPos, plan, position)
+	}
+	live.flushAt(now)
+	if !slices.Equal(live.gcSweepPlan, plan) || live.gcSweepPos != position+1 {
+		t.Fatalf("sweep did not resume: plan=%v position=%d", live.gcSweepPlan, live.gcSweepPos)
+	}
+
+	stage, err = live.BeginWholeStateInstall(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	stage.Commit()
+	if live.gcSweepPlan != nil || live.gcSweepPos != 0 {
+		t.Fatalf("commit retained sweep for the previous graph: plan=%v position=%d",
+			live.gcSweepPlan, live.gcSweepPos)
+	}
+	if got := live.VertexHLCHighWater(); got != 3 {
+		t.Fatalf("commit Vertex HLC high water = %d, want 3", got)
+	}
 }
 
 func TestWholeStateInstallRequiresMatchingRetainedEdgePolicy(t *testing.T) {

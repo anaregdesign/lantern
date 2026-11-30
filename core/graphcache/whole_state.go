@@ -99,6 +99,7 @@ func (c *GraphCache[S, T]) BeginWholeStateInstall(candidate *GraphCache[S, T]) (
 		return nil, errors.New("graphcache: whole-state candidate policy differs")
 	}
 	previous := c.wholeStateLocked()
+	next.vertexHLCHighWater = max(next.vertexHLCHighWater, previous.vertexHLCHighWater)
 	next.vertexUsagePeak = max(next.vertexUsagePeak, previous.vertexUsagePeak)
 	next.edgeUsagePeak = max(next.edgeUsagePeak, previous.edgeUsagePeak)
 	next.vertexHighWater = max(next.vertexHighWater, previous.vertexHighWater)
@@ -199,18 +200,16 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.edgeCausalBytesHighWater = state.edgeBytesHighWater
 	c.vertexCausalRejected = state.vertexRejected
 	c.edgeCausalRejected = state.edgeRejected
-
-	// Incremental GC plans name dictionary IDs from the replaced state and
-	// cannot cross a whole-state boundary.
-	c.gcSweepPlan = nil
-	c.gcSweepPos = 0
 }
 
-// Commit publishes the staged state by releasing only already-held locks.
+// Commit publishes the staged state and releases the already-held locks.
 func (s *WholeStateInstall[S, T]) Commit() {
 	if s == nil || s.closed {
 		return
 	}
+	// The incremental sweep names dictionary IDs from the previous graph.
+	s.cache.gcSweepPlan = nil
+	s.cache.gcSweepPos = 0
 	s.closed = true
 	s.cache.searchCommitMu.Unlock()
 	s.cache.publicationGate.Unlock()
