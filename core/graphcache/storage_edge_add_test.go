@@ -109,6 +109,31 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 		t.Fatal("independent buckets did not preserve their request-order folds")
 	}
 	tx.Abort()
+	// Both incoming IDs follow the existing equal-HLC Source (50).
+	// The second public outcome includes both in canonical order.
+	upper, lower := item, item
+	upper.ContribID, lower.ContribID = ContribID{90}, ContribID{60}
+	upper.Weight, lower.Weight = 4, 3
+	lower.Expiration = deadline.Add(-time.Second)
+	tx = tryBatch([]EdgeItem[string]{upper, lower})
+	if tx == nil || !slices.Equal(tx.Result(), []EdgeAddOutcome{{Effective: 4, Accepted: true}, {Effective: 7, Accepted: true}}) {
+		t.Fatal("inverted tail pair did not stage both prefixes")
+	}
+	bucket := tx.stage.storedAppend.buckets[0]
+	if len(bucket.sources) != 2 || bucket.sources[0].ID.ContribID != lower.ContribID || bucket.sources[1].ID.ContribID != upper.ContribID ||
+		bucket.summary.Count != 4 || !bucket.summary.Earliest.Equal(lower.Expiration) || !bucket.summary.Permanent {
+		t.Fatalf("inverted pair has incorrect retained Sources or TTL: %+v", bucket)
+	}
+	tx.Abort()
+	third := upper
+	third.ContribID = ContribID{95}
+	elapsed := lower
+	elapsed.Expiration = now
+	for _, unsupported := range [][]EdgeItem[string]{{upper, earlier}, {upper, upper}, {upper, lower, third}, {upper, elapsed}} {
+		if tryBatch(unsupported) != nil {
+			t.Fatalf("staged an interleaved, duplicate, wider, or expired pair: %+v", unsupported)
+		}
+	}
 	// A second Add to the first, disordered bucket needs its pending Source.
 	repeat := other
 	repeat.ContribID = ContribID{43}
