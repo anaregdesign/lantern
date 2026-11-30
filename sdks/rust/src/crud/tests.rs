@@ -913,13 +913,19 @@ async fn real_wire_prepared_add_replays_only_inside_live_dedup_horizon() -> Test
     assert!(overflow.effective_weights[1].is_infinite());
 
     let expiring_id = ContribId::new([6; 24])?;
+    // Relative TTL starts at request preparation. Allow time for the live Add
+    // to reach storage before checking that real expiry releases the ID.
+    let ttl = Duration::from_secs(2);
     let expiring = AddInput::new(
-        EdgeInput::new("rust:add:t", "rust:add:h2", 5.0)
-            .with_expiration(Expiration::After(Duration::from_millis(60))),
+        EdgeInput::new("rust:add:t", "rust:add:h2", 5.0).with_expiration(Expiration::After(ttl)),
     )
     .with_contrib_id(expiring_id);
     assert_eq!(client.add_edge(expiring).await?, 8.0);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(ttl).await;
+    assert_eq!(
+        client.get_edge("rust:add:t", "rust:add:h2").await?.weight,
+        3.0
+    );
     let fresh = AddInput::new(EdgeInput::new("rust:add:t", "rust:add:h2", 1.0))
         .with_contrib_id(expiring_id);
     assert_eq!(
