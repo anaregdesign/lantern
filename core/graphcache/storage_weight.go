@@ -107,7 +107,7 @@ func (r *storedEdgeReader[S, T]) summaryAt(now time.Time) (graph.EdgeSummary, er
 	err := r.read(func(view *graphstore.ReadView, header graphstore.Edge) error {
 		var err error
 		edge := graphstore.EdgeEntry[S]{Key: r.key, Edge: header}
-		summary, err = r.store.rows.LiveSourceSummary(context.Background(), view.Snapshot, view.Generation, edge, now, r.store.sourceOrderVerified.Load())
+		summary, err = r.store.rows.LiveSourceSummary(context.Background(), view.Rows(), edge, now, r.store.sourceOrderVerified.Load())
 		return err
 	})
 	return summary, err

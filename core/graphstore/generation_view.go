@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"iter"
+	"sync"
+	"sync/atomic"
 
 	"github.com/anaregdesign/tarp"
 )
@@ -12,14 +14,22 @@ import (
 // GenerationRows borrows a single generation's rows from a pinned Snapshot.
 // It is valid only for the lifetime of the owning view or inspection.
 type GenerationRows struct {
-	snapshot   *tarp.Snapshot
-	generation uint64
-	hidden     bool
+	*generationCut
+}
+
+// Copies of GenerationRows share the marker proof for this exact snapshot
+// and generation. Active and hidden rows in one Snapshot own separate proofs.
+type generationCut struct {
+	snapshot      *tarp.Snapshot
+	generation    uint64
+	hidden        bool
+	orderVerified atomic.Bool
+	orderMu       sync.Mutex
 }
 
 // Rows binds row reads to this view's selected generation without another pin.
 func (v *ReadView) Rows() GenerationRows {
-	return v.rows
+	return GenerationRows{&v.rows}
 }
 
 // Inspect pins active and hidden rows at the same physical cut. It releases the
@@ -42,10 +52,29 @@ func (g *Generation) Inspect(ctx context.Context, inspect func(active, staged Ge
 		return err
 	}
 	defer func() { _ = active.Close() }()
-	if err := inspect(active.Rows(), GenerationRows{snapshot: active.rows.snapshot, generation: g.id, hidden: true}); err != nil {
+	staged := GenerationRows{&generationCut{snapshot: active.rows.snapshot, generation: g.id, hidden: true}}
+	if err := inspect(active.Rows(), staged); err != nil {
 		return err
 	}
 	return ctx.Err()
+}
+
+// Share only positive evidence. Callers handle a missing marker according to
+// their fold requirements, and failed storage reads can be retried.
+func (v GenerationRows) hasSourceOrder() (bool, error) {
+	if v.orderVerified.Load() {
+		return true, nil
+	}
+	v.orderMu.Lock()
+	defer v.orderMu.Unlock()
+	if v.orderVerified.Load() {
+		return true, nil
+	}
+	found, err := hasSourceOrder(v.snapshot, v.generation)
+	if found && err == nil {
+		v.orderVerified.Store(true)
+	}
+	return found, err
 }
 
 // ID identifies this generation within its database.
@@ -82,7 +111,7 @@ func (v GenerationRows) VerifyGraphMetadata(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ordered, err := hasSourceOrder(v.snapshot, v.generation)
+	ordered, err := v.hasSourceOrder()
 	if err != nil {
 		return err
 	}

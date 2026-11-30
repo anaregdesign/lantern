@@ -240,7 +240,7 @@ type ReadView struct {
 	Revision   uint64
 	Snapshot   *tarp.Snapshot
 	db         *DB
-	rows       GenerationRows
+	rows       generationCut
 	closeOnce  sync.Once
 	closeErr   error
 }
@@ -270,18 +270,23 @@ func (db *DB) Read() (*ReadView, error) {
 		return nil, ErrInvalidManifest
 	}
 	db.pins[cut.active]++
-	return &ReadView{Generation: cut.active, Revision: cut.revision, Snapshot: snap, db: db, rows: GenerationRows{snapshot: snap, generation: cut.active}}, nil
+	return &ReadView{Generation: cut.active, Revision: cut.revision, Snapshot: snap, db: db, rows: generationCut{snapshot: snap, generation: cut.active}}, nil
 }
 
 // WithCommittedSnapshot borrows the atomically selected generation and rows.
 // It never takes the writer gate and can run while a writer prepares changes.
 func (db *DB) WithCommittedSnapshot(read func(uint64, *tarp.Snapshot) error) error {
+	return db.WithReadView(func(view *ReadView) error { return read(view.Generation, view.Snapshot) })
+}
+
+// WithReadView borrows one read cut for the duration of read.
+func (db *DB) WithReadView(read func(*ReadView) error) error {
 	view, err := db.Read()
 	if err != nil {
 		return err
 	}
-	defer view.Close()
-	return read(view.Generation, view.Snapshot)
+	defer func() { _ = view.Close() }()
+	return read(view)
 }
 
 // Close releases the Tarp read view and its generation reclamation pin.

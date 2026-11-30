@@ -143,15 +143,15 @@ func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen u
 
 // FoldedEdges emits nonzero live sums and leaves endpoint visibility to the
 // caller. Certified cuts stream the order projection without bucket scratch.
-func (r *Rows[K, V]) FoldedEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix string, now time.Time) iter.Seq2[FoldedEdge[K], error] {
+func (r *Rows[K, V]) FoldedEdges(ctx context.Context, view GenerationRows, tailPrefix string, now time.Time) iter.Seq2[FoldedEdge[K], error] {
 	return func(yield func(FoldedEdge[K], error) bool) {
-		ready, err := hasSourceOrder(snap, gen)
+		ready, err := view.hasSourceOrder()
 		if err != nil {
 			yield(FoldedEdge[K]{}, err)
 			return
 		}
 		if ready {
-			err := r.walkOrderedEdges(ctx, snap, gen, tailPrefix, now, false, func(entry EdgeEntry[K], summary graph.EdgeSummary, _ edgeRecoveryStats) bool {
+			err := r.walkOrderedEdges(ctx, view.snapshot, view.generation, tailPrefix, now, false, func(entry EdgeEntry[K], summary graph.EdgeSummary, _ edgeRecoveryStats) bool {
 				return summary.Weight == 0 || yield(FoldedEdge[K]{entry.Key, sourceDetail(summary)}, nil)
 			})
 			if err != nil {
@@ -160,7 +160,7 @@ func (r *Rows[K, V]) FoldedEdges(ctx context.Context, snap *tarp.Snapshot, gen u
 			return
 		}
 		var scratch []SourceEntry
-		for bucket, err := range r.EdgeBuckets(ctx, snap, gen, tailPrefix) {
+		for bucket, err := range r.EdgeBuckets(ctx, view.snapshot, view.generation, tailPrefix) {
 			if err != nil {
 				yield(FoldedEdge[K]{}, err)
 				return

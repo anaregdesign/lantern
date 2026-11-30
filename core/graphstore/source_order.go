@@ -104,14 +104,15 @@ func (r *Rows[K, V]) HasSourceOrder(snap *tarp.Snapshot, gen uint64) (bool, erro
 // SourceFollowsBucket checks whether a proposed Source sorts after every row
 // in a verified order projection. The range needs at most its first key.
 func (r *Rows[K, V]) SourceFollowsBucket(ctx context.Context, view *ReadView, key EdgeKey[K], id SourceID, stamp hlc.Timestamp) (bool, error) {
-	ready, err := hasSourceOrder(view.Snapshot, view.Generation)
+	cut := view.Rows()
+	ready, err := cut.hasSourceOrder()
 	if err != nil {
 		return false, err
 	}
 	if !ready {
 		return false, fmt.Errorf("%w: Source order missing at append cut", ErrInvalidRow)
 	}
-	tuple, err := r.sourceTuple(view.Generation, sourceFamily, key, id)
+	tuple, err := r.sourceTuple(cut.generation, sourceFamily, key, id)
 	if err != nil {
 		return false, err
 	}
@@ -121,7 +122,7 @@ func (r *Rows[K, V]) SourceFollowsBucket(ctx context.Context, view *ReadView, ke
 	}
 	prefix := lower[:len(lower)-hlcSize-sourceIdentitySize]
 	_, upper := tarp.PrefixRange(prefix)
-	for _, err := range view.Snapshot.KeysRange(ctx, lower, upper) {
+	for _, err := range cut.snapshot.KeysRange(ctx, lower, upper) {
 		return false, err
 	}
 	return true, ctx.Err()

@@ -133,7 +133,8 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	if _, present, err := rows.GetSource(oldView.Snapshot, oldView.Generation, pair, graphstore.SourceID{ContribID: requested.ContribID}); err != nil || !present {
 		t.Fatalf("old reader lost its source: %v, %v", present, err)
 	}
-	if err := db.WithCommittedSnapshot(func(g uint64, s *tarp.Snapshot) error {
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		s, g := view.Snapshot, view.Generation
 		if _, present, err := rows.GetSource(s, g, pair, graphstore.SourceID{ContribID: requested.ContribID}); err != nil || present {
 			t.Fatalf("deleted source on disk: %v, %v", present, err)
 		}
@@ -153,11 +154,11 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 		if err != nil || !present || floor.HLC != stamp(1) {
 			t.Fatalf("last source lost its Put floor: %+v, %v, %v", floor, present, err)
 		}
-		oldTime, err := rows.EdgeAt(ctx, s, g, pair, deadline.Add(-time.Nanosecond))
+		oldTime, err := rows.EdgeAt(ctx, view.Rows(), pair, deadline.Add(-time.Nanosecond))
 		if err != nil || !oldTime.Found || oldTime.Weight != siblings {
 			t.Fatalf("unrelated source was physically reclaimed: %+v, %v", oldTime, err)
 		}
-		atDeadline, err := rows.EdgeAt(ctx, s, g, pair, deadline)
+		atDeadline, err := rows.EdgeAt(ctx, view.Rows(), pair, deadline)
 		if err != nil || atDeadline.Found {
 			t.Fatalf("expired siblings appeared live: %+v, %v", atDeadline, err)
 		}

@@ -61,28 +61,28 @@ type EdgeDetail struct {
 // EdgeAt folds only this bucket's live sources and requires both endpoints in
 // the same snapshot. Replicated weights sum in deterministic HLC/identity
 // order; zero-HLC, zero-ID local events retain their insertion order.
-func (r *Rows[K, V]) EdgeAt(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], now time.Time) (EdgeDetail, error) {
-	return r.EdgeAtWithReadCharge(ctx, snap, gen, key, now, nil)
+func (r *Rows[K, V]) EdgeAt(ctx context.Context, view GenerationRows, key EdgeKey[K], now time.Time) (EdgeDetail, error) {
+	return r.EdgeAtWithReadCharge(ctx, view, key, now, nil)
 }
 
 // EdgeAtWithReadCharge charges endpoint probes, the Edge header and every
 // canonical Source row, including expired ones. The ordered lookup uses one
 // smaller derived key per Source in addition to the charged canonical row.
-func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], now time.Time, charge func(int) error) (EdgeDetail, error) {
+func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, view GenerationRows, key EdgeKey[K], now time.Time, charge func(int) error) (EdgeDetail, error) {
 	if err := ctx.Err(); err != nil {
 		return EdgeDetail{}, err
 	}
-	found, err := r.HasVertexAtWithReadCharge(snap, gen, key.Tail, now, charge)
+	found, err := r.HasVertexAtWithReadCharge(view.snapshot, view.generation, key.Tail, now, charge)
 	if err != nil || !found {
 		return EdgeDetail{}, err
 	}
-	return r.EdgeAtFromLiveEndpoint(ctx, snap, gen, key, key.Tail, now, charge)
+	return r.EdgeAtFromLiveEndpoint(ctx, view, key, key.Tail, now, charge)
 }
 
 // EdgeAtFromLiveEndpoint reads a neighbor of an endpoint already observed
 // live on this snapshot, generation and time. It checks the other endpoint
 // and charges the header and all canonical sources on the same cut.
-func (r *Rows[K, V]) EdgeAtFromLiveEndpoint(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], live K, now time.Time, charge func(int) error) (EdgeDetail, error) {
+func (r *Rows[K, V]) EdgeAtFromLiveEndpoint(ctx context.Context, view GenerationRows, key EdgeKey[K], live K, now time.Time, charge func(int) error) (EdgeDetail, error) {
 	var result EdgeDetail
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -95,43 +95,43 @@ func (r *Rows[K, V]) EdgeAtFromLiveEndpoint(ctx context.Context, snap *tarp.Snap
 		other = key.Tail
 	}
 	if other != live {
-		found, err := r.HasVertexAtWithReadCharge(snap, gen, other, now, charge)
+		found, err := r.HasVertexAtWithReadCharge(view.snapshot, view.generation, other, now, charge)
 		if err != nil || !found {
 			return result, err
 		}
 	}
-	physical, err := r.edgeKey(gen, edgeFamily, key)
+	physical, err := r.edgeKey(view.generation, edgeFamily, key)
 	if err != nil {
 		return result, err
 	}
-	edge, found, err := readChargedRow(snap, physical, decodeEdge, charge)
+	edge, found, err := readChargedRow(view.snapshot, physical, decodeEdge, charge)
 	if err != nil || !found {
 		return result, err
 	}
-	summary, err := r.liveSourceSummary(ctx, snap, gen, key, edge, now, charge, false)
+	summary, err := r.liveSourceSummary(ctx, view, key, edge, now, charge, false)
 	return sourceDetail(summary), err
 }
 
 // LiveSourceSummary folds the sources in one pinned header at now, independent
 // of endpoint liveness. A caller that already certified the source order
 // requires its marker on the pinned cut, keeping that fold bounded.
-func (r *Rows[K, V]) LiveSourceSummary(ctx context.Context, snap *tarp.Snapshot, gen uint64, edge EdgeEntry[K], now time.Time, requireOrder bool) (graph.EdgeSummary, error) {
-	return r.liveSourceSummary(ctx, snap, gen, edge.Key, edge.Edge, now, nil, requireOrder)
+func (r *Rows[K, V]) LiveSourceSummary(ctx context.Context, view GenerationRows, edge EdgeEntry[K], now time.Time, requireOrder bool) (graph.EdgeSummary, error) {
+	return r.liveSourceSummary(ctx, view, edge.Key, edge.Edge, now, nil, requireOrder)
 }
 
-func (r *Rows[K, V]) liveSourceSummary(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error, requireOrder bool) (graph.EdgeSummary, error) {
-	ordered, err := hasSourceOrder(snap, gen)
+func (r *Rows[K, V]) liveSourceSummary(ctx context.Context, view GenerationRows, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error, requireOrder bool) (graph.EdgeSummary, error) {
+	ordered, err := view.hasSourceOrder()
 	if err != nil {
 		return graph.EdgeSummary{}, err
 	}
 	if ordered {
-		return r.foldOrderedSources(ctx, snap, gen, key, edge, now, charge)
+		return r.foldOrderedSources(ctx, view.snapshot, view.generation, key, edge, now, charge)
 	}
 	if requireOrder {
 		return graph.EdgeSummary{}, fmt.Errorf("%w: missing certified Source order", ErrInvalidRow)
 	}
 	var sources []SourceEntry
-	for entry, err := range r.sources(ctx, snap, gen, key, charge) {
+	for entry, err := range r.sources(ctx, view.snapshot, view.generation, key, charge) {
 		if err != nil {
 			return graph.EdgeSummary{}, err
 		}
