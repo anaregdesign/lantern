@@ -190,6 +190,7 @@ type pendingStoredEdgeReader[S comparable, T any] struct {
 	base         *storedEdgeReader[S, T]
 	generation   uint64
 	lineage      uint64
+	revision     uint64
 	header       graphstore.Edge
 	appliedAt    time.Time
 	sources      []storedEdgeAppendSource

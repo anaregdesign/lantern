@@ -1217,7 +1217,7 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 				return err
 			}
 			if storedOperation == "" {
-				if err := s.applyQueuedGraphMutation(origin, seq, pending); err != nil {
+				if err := s.applyQueuedGraphMutation(ctx, origin, seq, pending); err != nil {
 					return err
 				}
 			} else {
@@ -1257,8 +1257,8 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 	return nil
 }
 
-func (s *Executor) applyQueuedGraphMutation(origin hlc.NodeID, seq uint64, pending *pendingMutation) error {
-	result, err := s.applyOwnedMutationGraph(pending.mutation)
+func (s *Executor) applyQueuedGraphMutation(ctx context.Context, origin hlc.NodeID, seq uint64, pending *pendingMutation) error {
+	result, err := s.applyOwnedMutationGraph(ctx, pending.mutation)
 	if err != nil {
 		if s.ledger != nil {
 			s.receiptOriginCutMu.Lock()

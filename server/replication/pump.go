@@ -793,6 +793,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if err != nil || barrier.GetKey() == "" {
 				return SnapshotInstallResult{}, snapshotProtocolError("invalid vertex causal barrier")
 			}
+			if initial != nil {
+				initial.vertexBarrier(barrier.GetKey())
+			}
 			if publish {
 				i.snap.ApplyVertexCausalBarrierHLC(barrier.GetKey(), ts)
 			}

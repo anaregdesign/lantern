@@ -7,9 +7,9 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
-// tarpMutationKeys returns a conservative set of physical identities. It is
-// safe to refresh a rejected original item: the store reads the actual graph
-// state at publication. Prefix deletes are logged as their exact victims.
+// tarpMutationKeys returns a conservative set of physical identities. A
+// graph-first publication narrows it using the recorded decisions before
+// reading applied graph rows. Prefix deletes are logged as their exact victims.
 func tarpMutationKeys(m *pb.Mutation) (graphcache.StorageKeys[string], error) {
 	var keys graphcache.StorageKeys[string]
 	vertex := func(v *pb.Vertex) {
@@ -122,9 +122,24 @@ func tarpMutationKeys(m *pb.Mutation) (graphcache.StorageKeys[string], error) {
 	return keys, nil
 }
 
-// Graph-only Put and exact Delete write only their accepted WAL positions.
+// Graph-only Add, Put and exact Delete write only their accepted WAL positions.
 // Refreshing a rejected key from the applied graph could publish another
 // origin's pending update.
+func graphOnlyAddStorageKeys(keys graphcache.StorageKeys[string], effect *graphAddEffectEnvelope) graphcache.StorageKeys[string] {
+	if len(effect.AcceptedIndexes) == len(keys.Edges) {
+		return keys
+	}
+	keys.Edges = keys.Edges[:0]
+	// The original wire indexes can include nil slots omitted from keys.
+	// A singular Add has at most one key and uses the fast path if accepted.
+	edges := effect.GraphMutation().GetOp().GetAddEdges().GetEdges()
+	for _, index := range effect.AcceptedIndexes {
+		edge := edges[index]
+		keys.Edges = append(keys.Edges, graphcache.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()})
+	}
+	return keys
+}
+
 func graphOnlyDeleteStorageKeys(keys graphcache.StorageKeys[string], effect *graphDeleteEffectEnvelope) graphcache.StorageKeys[string] {
 	switch mutation := effect.GraphMutation().GetOp().GetOp().(type) {
 	case *pb.MutationOp_DeleteVertex, *pb.MutationOp_DeleteVertices:

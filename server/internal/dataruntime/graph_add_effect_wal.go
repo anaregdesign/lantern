@@ -62,6 +62,16 @@ func (e *graphAddEffectEnvelope) receiptBearing() bool {
 // from the final GraphCache application lock, before relay or retry can change
 // the source Mutation. A false result is an exact graph no-op (#1367).
 func newGraphAddEffectEnvelope(m *pb.Mutation, outcomes graphcache.EdgeAddOutcomes) (*graphAddEffectEnvelope, error) {
+	return buildGraphAddEffectEnvelope(m, outcomes, true)
+}
+
+// newOwnedGraphAddEffectEnvelope shares the immutable peer Mutation with its
+// queued effect, including during append-only repair after a WAL rejection.
+func newOwnedGraphAddEffectEnvelope(m *pb.Mutation, outcomes graphcache.EdgeAddOutcomes) (*graphAddEffectEnvelope, error) {
+	return buildGraphAddEffectEnvelope(m, outcomes, false)
+}
+
+func buildGraphAddEffectEnvelope(m *pb.Mutation, outcomes graphcache.EdgeAddOutcomes, cloneMutation bool) (*graphAddEffectEnvelope, error) {
 	if err := validateReceiptWALGraph(m); err != nil {
 		return nil, err
 	}
@@ -78,7 +88,10 @@ func newGraphAddEffectEnvelope(m *pb.Mutation, outcomes graphcache.EdgeAddOutcom
 	if len(outcomes) != nonNil {
 		return nil, receiptWALUnionError("graph Add result count differs from non-nil wire slots")
 	}
-	e := &graphAddEffectEnvelope{NamespaceFormat: m.GetNamespaceFormat(), graphOnly: cloneQueuedMutation(m)}
+	if cloneMutation {
+		m = cloneQueuedMutation(m)
+	}
+	e := &graphAddEffectEnvelope{NamespaceFormat: m.GetNamespaceFormat(), graphOnly: m}
 	compact := 0
 	for i, present := range slots {
 		if !present {

@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -280,6 +281,381 @@ func TestStoredSingleAddRetainsSourceAcrossDefiniteWALRejection(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestGraphOnlyForeignAddDoesNotPublishPendingSource(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		name := "singleton duplicate"
+		if mixed {
+			name = "disjoint mixed accepted and rejected wire slots"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+			seedStoredContributionDelete(t, s)
+			owner, foreign := hlc.NodeID{0x91}, hlc.NodeID{0x92}
+			id := graphcache.ContribID{0x83}
+			otherID := graphcache.ContribID{0x84}
+			disjointDuplicateID := graphcache.ContribID{0x85}
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			unrelated := graphstore.EdgeKey[string]{Tail: "other-tail", Head: "other-head"}
+			disjointDuplicate := &pb.Edge{Tail: "duplicate-tail", Head: "duplicate-head", Weight: 3}
+			if mixed {
+				if _, err := s.AddEdge(ctx, &pb.AddEdgeRequest{Edge: disjointDuplicate, ContribId: disjointDuplicateID[:]}); err != nil {
+					t.Fatal(err)
+				}
+				disjointDuplicate.Weight = 99
+			}
+			now := rt.clock.Now().WallNs
+			original := &pb.Mutation{
+				Origin: owner[:], Seq: 1, Hlc: newHLC(now, owner),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+					Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 7}, ContribId: id[:],
+				}}},
+			}
+			rejected := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("reject owner Add")}
+			restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 12, Accepted: true}}, rejected)
+			err := s.ApplyMutation(ctx, original)
+			restore()
+			if !errors.Is(err, rejected) || s.LocalSeq(owner) != 0 || s.publicationFaultCount != 1 {
+				t.Fatalf("original rejection = %v, owner seq = %d, faults = %d", err, s.LocalSeq(owner), s.publicationFaultCount)
+			}
+			pending := s.pendingMutations[owner][1]
+			if pending == nil {
+				t.Fatal("missing queued owner after WAL rejection")
+			}
+			if effect, ok := pending.walOp.(*graphAddEffectEnvelope); !ok || effect.GraphMutation() != pending.mutation {
+				t.Fatal("pending Add WAL does not reuse the immutable queued Mutation")
+			}
+
+			duplicate := &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 99}
+			other := &pb.Edge{Tail: unrelated.Tail, Head: unrelated.Head, Weight: 4}
+			m := &pb.Mutation{Origin: foreign[:], Seq: 1, Hlc: newHLC(now+1, foreign)}
+			var wantKeys []graphcache.EdgeKey[string]
+			if mixed {
+				m.Op = &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+					Edges: []*pb.Edge{nil, disjointDuplicate, other}, ContribIds: [][]byte{nil, disjointDuplicateID[:], otherID[:]},
+				}}}
+				wantKeys = []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](unrelated)}
+			} else {
+				m.Op = &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: duplicate, ContribId: id[:]}}}
+			}
+			stage := rt.tarp.stage
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if writer != nil || !slices.Equal(keys.Edges, wantKeys) || len(keys.Vertices)+len(keys.Contributions) != 0 {
+					t.Fatalf("foreign Add staged keys %+v with %T, want only %v", keys, writer, wantKeys)
+				}
+				return stage(ctx, gen, snap, batch, keys, writer)
+			}
+			err = s.ApplyMutation(ctx, m)
+			rt.tarp.stage = stage
+			if err != nil || s.LocalSeq(foreign) != 1 || s.LocalSeq(owner) != 0 || s.publicationFaultCount != 1 {
+				t.Fatalf("foreign Add = %v, foreign seq = %d, owner = %d, faults = %d", err, s.LocalSeq(foreign), s.LocalSeq(owner), s.publicationFaultCount)
+			}
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(wantOwner bool) {
+				t.Helper()
+				err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+					got, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{ContribID: id})
+					if err != nil || found != wantOwner || found && (got.Weight != 7 || !got.HLC.Equal(hlcFromProto(original.Hlc))) {
+						t.Errorf("owner Source = %+v, found %t, err %v, want present %t", got, found, err, wantOwner)
+					}
+					got, found, err = rows.GetSource(snap, gen, unrelated, graphstore.SourceID{ContribID: otherID})
+					if err != nil || found != mixed || found && got.Weight != 4 {
+						t.Errorf("unrelated Source = %+v, found %t, err %v, want present %t", got, found, err, mixed)
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(false)
+			assertStoredContributionWeight(t, rt, 12)
+			if err := s.ApplyMutation(ctx, original); err != nil || s.LocalSeq(owner) != 1 || s.publicationFaultCount != 0 {
+				t.Fatalf("original Add repair = %v, owner seq = %d, faults = %d", err, s.LocalSeq(owner), s.publicationFaultCount)
+			}
+			check(true)
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt, s = newStagedGraphFirstVertexRuntime(t, dir)
+			check(true)
+			if s.LocalSeq(owner) != 1 || s.LocalSeq(foreign) != 1 {
+				t.Fatal("reopen changed published origin positions")
+			}
+		})
+	}
+}
+
+func TestGraphOnlyOverlappingAddWaitsForPendingSourceOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mixed   bool
+		expired bool
+	}{
+		{name: "singleton new Source"},
+		{name: "duplicate and new Source", mixed: true},
+		{name: "duplicate and born-expired Source", mixed: true, expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			const large = 1 << 30
+			if _, err := s.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: large}}); err != nil {
+				t.Fatal(err)
+			}
+			owner, foreign, seedOrigin := hlc.NodeID{0xa1}, hlc.NodeID{0xa2}, hlc.NodeID{0xa3}
+			x, y, z := graphcache.ContribID{0xb1}, graphcache.ContribID{0xb2}, graphcache.ContribID{0xb3}
+			now := rt.clock.Now().WallNs
+			peerAdd := func(origin hlc.NodeID, at int64, id graphcache.ContribID, weight float32) *pb.Mutation {
+				return &pb.Mutation{
+					Origin: origin[:], Seq: 1, Hlc: newHLC(at, origin),
+					Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+						Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: weight}, ContribId: id[:],
+					}}},
+				}
+			}
+			// A late committed Source makes the exact applied fold observable
+			// even with X and Y rounding differently from the stored sum.
+			if err := s.ApplyMutation(ctx, peerAdd(seedOrigin, now+3, z, 11)); err != nil {
+				t.Fatal(err)
+			}
+			original := peerAdd(owner, now+1, x, -large)
+			following := peerAdd(foreign, now+2, y, 7)
+			yEdge := following.GetOp().GetAddEdge().GetEdge()
+			wantAccepted := []uint32{0}
+			if tc.expired {
+				yEdge.Expiration = timestamppb.New(time.Unix(0, now).Add(-time.Minute))
+			}
+			if tc.mixed {
+				following.Op = &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+					Edges:      []*pb.Edge{nil, {Tail: key.Tail, Head: key.Head, Weight: 99}, yEdge},
+					ContribIds: [][]byte{nil, x[:], y[:]},
+				}}}
+				wantAccepted[0] = 2
+			}
+			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject original Edge Add")}
+			restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 11}}, rejected)
+			err := s.ApplyMutation(ctx, original)
+			restore()
+			if !errors.Is(err, rejected) || s.LocalSeq(owner) != 0 {
+				t.Fatalf("owner rejection = %v, frontier = %d", err, s.LocalSeq(owner))
+			}
+			pendingOwner := s.pendingMutations[owner][1]
+			if pendingOwner == nil || !pendingOwner.applied {
+				t.Fatal("original owner lost its applied pending effect")
+			}
+			ownerBytes, err := encodeRelayRecord(pendingOwner.walOp, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkRows := func(wantX, wantY bool) {
+				t.Helper()
+				if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+					for _, check := range []struct {
+						id    graphcache.ContribID
+						want  bool
+						stamp hlc.Timestamp
+						value float32
+					}{
+						{x, wantX, hlcFromProto(original.Hlc), -large},
+						{y, wantY, hlcFromProto(following.Hlc), 7},
+					} {
+						got, present, err := rows.GetSource(snap, gen, key, graphstore.SourceID{ContribID: check.id})
+						if err != nil {
+							return err
+						}
+						want := graphstore.Source{HLC: check.stamp, Weight: check.value}
+						if present != check.want || present && !got.Equal(want) {
+							t.Fatalf("Source %x = %+v, present=%t, want %+v/%t", check.id, got, present, want, check.want)
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkRows(false, false)
+			if !tc.mixed {
+				local := rt.clock.NodeID()
+				before := s.LocalSeq(local)
+				_, err := s.AddEdge(ctx, &pb.AddEdgeRequest{Edge: yEdge, ContribId: y[:]})
+				if connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(local) != before || s.pendingLocalMutation != nil {
+					t.Fatalf("public overlap = %v, local frontier = %d (was %d), pending = %v",
+						err, s.LocalSeq(local), before, s.pendingLocalMutation)
+				}
+				checkRows(false, false)
+			}
+			if err := s.ApplyMutation(ctx, following); connect.CodeOf(err) != connect.CodeUnavailable {
+				t.Fatalf("overlap = %v, want unavailable", err)
+			}
+			if queued := s.pendingMutations[foreign][1]; queued == nil || queued.applied ||
+				s.LocalSeq(owner) != 0 || s.LocalSeq(foreign) != 0 || s.publicationFaultCount != 1 {
+				t.Fatalf("refused Add progressed: queued=%+v seq X=%d seq Y=%d faults=%d",
+					queued, s.LocalSeq(owner), s.LocalSeq(foreign), s.publicationFaultCount)
+			}
+			checkRows(false, false)
+			if got, live := rt.graph.GetWeight(key.Tail, key.Head); !live || got != 11 {
+				t.Fatalf("refused Add changed the applied fold: %g, live=%t", got, live)
+			}
+			if err := s.ApplyMutation(ctx, original); err != nil {
+				t.Fatal(err)
+			}
+			checkRows(true, false)
+			if err := s.ApplyMutation(ctx, following); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt, s = newStagedGraphFirstVertexRuntime(t, dir)
+			checkRows(true, !tc.expired)
+			if s.LocalSeq(owner) != 1 || s.LocalSeq(foreign) != 1 || s.publicationFaultCount != 0 {
+				t.Fatal("reopen changed the repaired origin cut")
+			}
+			wantWeight := float32(18)
+			if tc.expired {
+				wantWeight = 11
+			}
+			got, err := s.GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head})
+			if err != nil || got.GetEdge().GetWeight() != wantWeight {
+				t.Fatalf("reopen folded weight = %v/%v, want %g", got, err, wantWeight)
+			}
+			if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				cut, err := rt.tarp.readCut(snap, gen)
+				if err != nil {
+					return err
+				}
+				raw, err := snap.Get(tarpEntryKey(gen, cut.last-1))
+				if err != nil {
+					return err
+				}
+				if len(raw) < sha256.Size || !slices.Equal(raw[sha256.Size:], ownerBytes) {
+					t.Fatal("owner repair changed the original accepted relay bytes")
+				}
+				raw, err = snap.Get(tarpEntryKey(gen, cut.last))
+				if err != nil {
+					return err
+				}
+				if len(raw) < sha256.Size {
+					t.Fatal("truncated foreign Add relay")
+				}
+				op, err := decodeReceiptWALUnion(raw[sha256.Size:])
+				if err != nil {
+					return err
+				}
+				effect, ok := op.(*graphAddEffectEnvelope)
+				if !ok || !slices.Equal(effect.AcceptedIndexes, wantAccepted) || !proto.Equal(effect.GraphMutation(), following) {
+					t.Fatalf("foreign Add relay effect = %+v, want accepted slots %v", effect, wantAccepted)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestGraphOnlyAddWaitsForPendingImplicitEndpointOwner(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+	const head = "pending-head"
+	if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "a"}, {Key: "b"}}}); err != nil {
+		t.Fatal(err)
+	}
+	owner, foreign := hlc.NodeID{0xa1}, hlc.NodeID{0xa2}
+	x, y := graphcache.ContribID{0xb1}, graphcache.ContribID{0xb2}
+	now := rt.clock.Now().WallNs
+	originalKey := graphstore.EdgeKey[string]{Tail: "a", Head: head}
+	foreignKey := graphstore.EdgeKey[string]{Tail: "b", Head: head}
+	add := func(origin hlc.NodeID, stamp int64, key graphstore.EdgeKey[string], id graphcache.ContribID, weight float32, edgeOnly bool) *pb.Mutation {
+		return &pb.Mutation{
+			Origin: origin[:], Seq: 1, Hlc: newHLC(stamp, origin),
+			Op: &pb.MutationOp{NoEndpointCreation: edgeOnly, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+				Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: weight}, ContribId: id[:],
+			}}},
+		}
+	}
+	original := add(owner, now, originalKey, x, 3, false)
+	following := add(foreign, now+1, foreignKey, y, 5, true)
+	rejection := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject original implicit endpoint")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, rejection)
+	err := s.ApplyMutation(ctx, original)
+	restore()
+	if !errors.Is(err, rejection) || s.LocalSeq(owner) != 0 {
+		t.Fatalf("endpoint owner rejection = %v, frontier = %d", err, s.LocalSeq(owner))
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(wantOwner, wantForeign bool) {
+		t.Helper()
+		if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			if _, found, err := rows.GetVertex(snap, gen, head); err != nil || found != wantOwner {
+				t.Fatalf("implicit endpoint present = %t/%v, want %t", found, err, wantOwner)
+			}
+			for _, entry := range []struct {
+				key   graphstore.EdgeKey[string]
+				id    graphcache.ContribID
+				want  bool
+				stamp hlc.Timestamp
+				value float32
+			}{
+				{originalKey, x, wantOwner, hlcFromProto(original.Hlc), 3},
+				{foreignKey, y, wantForeign, hlcFromProto(following.Hlc), 5},
+			} {
+				row, found, err := rows.GetSource(snap, gen, entry.key, graphstore.SourceID{ContribID: entry.id})
+				want := graphstore.Source{Weight: entry.value, HLC: entry.stamp}
+				if err != nil || found != entry.want || found && !row.Equal(want) {
+					t.Fatalf("Source for %+v = %+v/%t/%v, want %+v/%t", entry.key, row, found, err, want, entry.want)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(false, false)
+	if err := s.ApplyMutation(ctx, following); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("foreign Edge-only Add = %v, want unavailable", err)
+	}
+	if pending := s.pendingMutations[foreign][1]; pending == nil || pending.applied ||
+		s.LocalSeq(owner) != 0 || s.LocalSeq(foreign) != 0 || s.publicationFaultCount != 1 {
+		t.Fatalf("deferred endpoint Add progressed: queued=%+v seq X=%d seq Y=%d faults=%d",
+			pending, s.LocalSeq(owner), s.LocalSeq(foreign), s.publicationFaultCount)
+	}
+	if got, live := rt.graph.GetWeight(foreignKey.Tail, foreignKey.Head); live {
+		t.Fatalf("deferred endpoint Add changed applied graph: %g", got)
+	}
+	check(false, false)
+	if err := s.ApplyMutation(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	check(true, false)
+	if err := s.ApplyMutation(ctx, following); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, s = newStagedGraphFirstVertexRuntime(t, dir)
+	check(true, true)
+	if s.LocalSeq(owner) != 1 || s.LocalSeq(foreign) != 1 || s.publicationFaultCount != 0 {
+		t.Fatal("reopen changed both repaired origin cuts")
 	}
 }
 

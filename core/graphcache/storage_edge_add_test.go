@@ -491,6 +491,165 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	}
 }
 
+func TestPendingStoredEdgeAddDuplicateLeavesOriginalOwnerCold(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}}
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	now := time.Unix(100, 0)
+	deadline := now.Add(time.Minute)
+	const large = 1 << 30
+	const suffix = 512
+	reset := graphstore.Source{Weight: large, HLC: stamp(1)}
+	opposite := graphstore.Source{Weight: -large, HLC: stamp(3)}
+	oppositeID := graphstore.SourceID{ContribID: ContribID{1}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for i := range suffix {
+			id := graphstore.SourceID{ContribID: ContribID{2, byte(i >> 8), byte(i)}}
+			source := graphstore.Source{Weight: 1, HLC: stamp(4)}
+			if i == 0 {
+				source.Expiration = deadline
+			}
+			if err := rows.ReplaceSource(w, gen, key, id, nil, &source); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp(1)}, reset),
+			rows.ReplaceSource(w, gen, key, oppositeID, nil, &opposite),
+			rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{}),
+			rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pin.Close() }()
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	c.applicationClock = func() time.Time { return now }
+	if err := c.RestoreStorage(ctx, rows, pin); err != nil {
+		t.Fatal(err)
+	}
+	item := EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{3}, Weight: 1}
+	id := graphstore.SourceID{ContribID: item.ContribID}
+	tx, err := c.TryStoredEdgeAppend(ctx, []EdgeItem[string]{item}, stamp(2), nil)
+	if err != nil || tx == nil {
+		t.Fatalf("prepare original Add = %v, %v", tx, err)
+	}
+	defer tx.Abort()
+	wantOwner := EdgeAddOutcome{Accepted: true, Effective: suffix}
+	if got := tx.Result()[0]; got != wantOwner {
+		t.Fatalf("original owner outcome = %+v, want %+v", got, wantOwner)
+	}
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject owner WAL")}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		if err := tx.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+			return err
+		}
+		return rejected
+	}); !errors.Is(err, rejected) {
+		t.Fatalf("original owner append = %v", err)
+	}
+	if err := tx.RetainStoredEdgeAppend(); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	bucket := c.edges.bucket(key.Tail, key.Head)
+	pending, ok := bucket.reader.(*pendingStoredEdgeReader[string, string])
+	if !ok || !bucket.cold || len(bucket.values) != 0 {
+		t.Fatal("failed initial Add did not leave a cold journal")
+	}
+
+	duplicate := item
+	duplicate.Weight = 5
+	duplicate.Expiration = deadline
+	got, err := c.TryPendingStoredEdgeAddDuplicate(ctx, duplicate, stamp(5))
+	if err != nil || got == nil || got.Accepted || math.Float32bits(got.Effective) != math.Float32bits(wantOwner.Effective) {
+		t.Fatalf("proven duplicate = %+v/%v, want rejected with %g", got, err, wantOwner.Effective)
+	}
+	if bucket.reader != pending || cap(bucket.values) != 0 || len(bucket.changes) != 1 || !bucket.cold {
+		t.Fatal("duplicate changed the owner journal or loaded committed Sources")
+	}
+	assertAbsent := func(view *graphstore.ReadView) {
+		t.Helper()
+		if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, id); err != nil || found {
+			t.Fatalf("owner Source escaped its publication: %t/%v", found, err)
+		}
+	}
+	assertAbsent(pin)
+	active, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertAbsent(active)
+	if err := active.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	other := duplicate
+	other.ContribID = ContribID{4}
+	if got, err := c.TryPendingStoredEdgeAddDuplicate(ctx, other, stamp(5)); got != nil || err != nil {
+		t.Fatalf("distinct Add = %+v/%v, want fallback", got, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got, err := c.TryPendingStoredEdgeAddDuplicate(canceled, duplicate, stamp(5)); got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled duplicate = %+v/%v", got, err)
+	}
+	beforeDeadline := now
+	now = deadline
+	if got, err := c.TryPendingStoredEdgeAddDuplicate(ctx, duplicate, stamp(5)); got != nil || err != nil {
+		t.Fatalf("duplicate after a Source deadline = %+v/%v, want fallback", got, err)
+	}
+	now = beforeDeadline
+	// The summary cannot certify the exact preimage if a different row
+	// changed in the same generation. A service-only commit is sufficient
+	// to invalidate that proof without changing the data under test.
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		w.Put(append(graphstore.ServicePrefix(gen), 0xfe), []byte("another revision"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.TryPendingStoredEdgeAddDuplicate(ctx, duplicate, stamp(5)); got != nil || err != nil {
+		t.Fatalf("duplicate across revision = %+v/%v, want fallback", got, err)
+	}
+	now = deadline
+	if got := c.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{duplicate}, stamp(5)); !slices.Equal(got, EdgeAddOutcomes{{Effective: suffix - 1}}) {
+		t.Fatalf("existing fallback after expiration = %+v", got)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return c.StoreRows(ctx, rows, snap, w, gen, keys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.StoragePublished(keys)
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		row, found, err := rows.GetSource(snap, gen, key, id)
+		want := graphstore.Source{Weight: item.Weight, HLC: stamp(2)}
+		if err != nil || !found || !row.Equal(want) {
+			t.Fatalf("owner repair Source = %+v/%t/%v, want %+v", row, found, err, want)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertAbsent(pin)
+}
+
 func TestStoredNewEdgeAddsKeepAbsentHeaderAndPendingSourcesSeparate(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(100, 0)
