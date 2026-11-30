@@ -118,29 +118,8 @@ func (c *GraphCache[S, T]) walkVertexPrefix(ctx context.Context, prefix, after s
 func (c *GraphCache[S, T]) walkStoredVertexKeys(ctx context.Context, prefix, after string, inclusive, reverse, edges bool, visit func(S) bool) {
 	scope := queryViewFromContext(ctx)
 	err := c.storage.db.WithCommittedSnapshot(func(g uint64, snap *tarp.Snapshot) error {
-		for interval := range scope.Ranges(prefix, edges, reverse) {
-			lo, hi := interval.Lower, interval.Upper
-			if after != "" {
-				// The immediate successor of any complete binary string is
-				// itself followed by NUL, independent of UTF-8 boundaries.
-				if reverse {
-					upper := after
-					if inclusive {
-						upper += "\x00"
-					}
-					hi = earlierEnd(hi, upper)
-				} else {
-					lower := after
-					if !inclusive {
-						lower += "\x00"
-					}
-					lo = max(lo, lower)
-				}
-			}
-			if hi != "" && lo >= hi {
-				continue
-			}
-			for key, err := range c.storage.rows.VertexKeysRange(ctx, snap, g, lo, hi, nil, reverse) {
+		for interval := range scope.RangesFrom(prefix, RangeCursor{Key: after, Inclusive: inclusive}, edges, reverse) {
+			for key, err := range c.storage.rows.VertexKeysRange(ctx, snap, g, interval.Lower, interval.Upper, nil, reverse) {
 				if err != nil {
 					return err
 				}
@@ -164,15 +143,8 @@ func (c *GraphCache[S, T]) walkStoredTailHeads(ctx context.Context, tail S, tail
 	scope := queryViewFromContext(ctx)
 	remaining := true
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
-		for bounds := range scope.Ranges(prefix, true, false) {
-			lo := bounds.Lower
-			if after != "" {
-				lo = max(lo, after+"\x00")
-			}
-			if bounds.Upper != "" && lo >= bounds.Upper {
-				continue
-			}
-			for head, err := range c.storage.rows.EdgeHeadsRange(ctx, view.Snapshot, view.Generation, tail, lo, bounds.Upper, nil) {
+		for bounds := range scope.RangesFrom(prefix, RangeCursor{Key: after}, true, false) {
+			for head, err := range c.storage.rows.EdgeHeadsRange(ctx, view.Snapshot, view.Generation, tail, bounds.Lower, bounds.Upper, nil) {
 				if err != nil {
 					return err
 				}

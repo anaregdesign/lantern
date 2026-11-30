@@ -302,40 +302,20 @@ func (r *radix) walkPrefixBound(prefix, bound string, inclusive bool, fn func(ke
 
 // walkRange combines the existing lower/upper seek with an opposite stop bound.
 // The stop callback never resolves a value outside the requested interval.
-func (r *radix) walkRange(lower, upper, after string, inclusive, desc bool, fn func(string) bool) {
+func (r *radix) walkRange(interval KeyRange, desc bool, fn func(string) bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	r.walkRangeLocked(lower, upper, after, inclusive, desc, fn)
-}
-
-func (r *radix) walkRangeLocked(lower, upper, after string, inclusive, desc bool, fn func(string) bool) {
 	buf := make([]byte, 0, 32)
 	if desc {
-		bound, boundInclusive := upper, false
-		if after != "" && (bound == "" || after < bound) {
-			bound, boundInclusive = after, inclusive
-		}
-		visit := func(key string) bool {
-			if key < lower {
-				return false
-			}
-			return fn(key)
-		}
-		if bound == "" {
+		visit := func(key string) bool { return key >= interval.Lower && fn(key) }
+		if interval.Upper == "" {
 			walkAllDesc(r.root, &buf, visit)
 		} else {
-			walkBoundDesc(r.root, &buf, bound, boundInclusive, visit)
+			walkBoundDesc(r.root, &buf, interval.Upper, false, visit)
 		}
 	} else {
-		bound, boundInclusive := lower, true
-		if after != "" && after >= lower {
-			bound, boundInclusive = after, inclusive
-		}
-		walkBound(r.root, &buf, bound, boundInclusive, func(key string) bool {
-			if upper != "" && key >= upper {
-				return false
-			}
-			return fn(key)
+		walkBound(r.root, &buf, interval.Lower, true, func(key string) bool {
+			return (interval.Upper == "" || key < interval.Upper) && fn(key)
 		})
 	}
 }
