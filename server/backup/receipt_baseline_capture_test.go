@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"reflect"
 	"strconv"
@@ -119,6 +120,54 @@ func TestReceiptBaselineCaptureOwnedFramesRequireCanonicalWire(t *testing.T) {
 	result, frames, err := (ReceiptBaselineCodec{}).StageReceiptBaselineCapture(t.Context(), capture, dataruntime.OwnedGraphFrames, archive.Policy, time.Hour, nil)
 	if result != nil || frames != nil || !errors.Is(err, errWholeStateArchive) {
 		t.Fatalf("staged graph with unknown Vertex field: candidate=%v frames=%d err=%v", result, len(frames), err)
+	}
+}
+
+func TestSealedReceiptBaselineSourcePreservesCanonicalDigestAndRetryInput(t *testing.T) {
+	ctx := t.Context()
+	frames, policy := receiptSnapshotCollectorFixtureWithContributionRemoval(t)
+	config := receiptSnapshotRetiredConfig(policy)
+	candidate, err := newReceiptSnapshotTestCollector(t, t.TempDir(), policy, receiptSnapshotCollectorLimits()).
+		Collect(ctx, &receiptSnapshotTestStream{frames: frames, current: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := candidate.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	streamed, err := candidate.takeGraphSource(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detached, err := dataruntime.DecodeReceiptSnapshotFrames(frames, policy, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := ReceiptBaselineCodec{}
+	for _, epoch := range []byte{0x71, 0x72} {
+		// A retry may use a different observed retired union. The Graph
+		// stays byte-identical and its replay input must remain readable.
+		retired := producerRetiredSnapshot(t, detached.Policy, detached.Receipts.ClockHighWaterMillis, epoch)
+		streamed.Retired, detached.Retired = retired, retired
+		want, err := codec.EncodeCombinedReceiptBaseline(ctx, detached)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotDigest, gotSize, err := codec.DigestCombinedReceiptBaseline(ctx, streamed)
+		if err != nil || gotSize != uint64(len(want)) || gotDigest != sha256.Sum256(want) {
+			t.Fatalf("streamed digest = %x, %d, %v", gotDigest, gotSize, err)
+		}
+	}
+	if len(streamed.Graph) != 2 {
+		t.Fatal("verified handoff retained body frames")
+	}
+	if _, err := candidate.spool.WriteAt([]byte{0xff}, int64(candidate.metadata.SpoolBytes-1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := codec.DigestCombinedReceiptBaseline(ctx, streamed); err == nil {
+		t.Fatal("digest accepted modified spool bytes on retry")
 	}
 }
 

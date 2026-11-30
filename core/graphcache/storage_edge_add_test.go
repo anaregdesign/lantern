@@ -129,11 +129,6 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	third.ContribID = ContribID{95}
 	elapsed := lower
 	elapsed.Expiration = now
-	for _, unsupported := range [][]EdgeItem[string]{{upper, upper}, {upper, lower, upper}, {upper, elapsed}} {
-		if tryBatch(unsupported) != nil {
-			t.Fatalf("staged a duplicate or expired Add: %+v", unsupported)
-		}
-	}
 	repeat := other
 	repeat.ContribID = ContribID{43}
 	for _, tc := range []struct {
@@ -143,6 +138,7 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	}{
 		{"wider tail inversion", []EdgeItem[string]{upper, lower, third}, []float32{4, 7, 11}},
 		{"interleaved Sources and buckets", []EdgeItem[string]{other, upper, earlier, repeat, lower}, []float32{16, 4, 4, 21, 7}},
+		{"born expired before live retry", []EdgeItem[string]{upper, elapsed, lower}, []float32{4, 4, 7}},
 	} {
 		tx = tryBatch(tc.items)
 		if tx == nil {
@@ -155,12 +151,21 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 		}
 		tx.Abort()
 	}
+	duplicateStored := upper
+	duplicateStored.ContribID = ContribID{50}
+	tx = tryBatch([]EdgeItem[string]{duplicateStored, upper, lower, upper, duplicateStored})
+	if tx == nil || !slices.Equal(tx.Result(), []EdgeAddOutcome{
+		{Effective: 0}, {Effective: 4, Accepted: true}, {Effective: 7, Accepted: true}, {Effective: 7}, {Effective: 7},
+	}) {
+		t.Fatal("duplicate IDs changed accepted Source rows or request-prefix outcomes")
+	}
+	tx.Abort()
 	otherBucket.reader = otherReader
 	before.reader = reader
-	prepare(item, stamp(1), false, 0, false).Abort()
+	prepare(item, stamp(1), false, 0, true).Abort()
 	expired := item
 	expired.Expiration = now
-	prepare(expired, stamp(4), true, 0, false).Abort()
+	prepare(expired, stamp(4), true, 0, true).Abort()
 
 	keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](key)}}
 	write := func(tx *EdgeAddTransaction[string, string], reject error) error {
@@ -183,7 +188,7 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	}
 	c.StoragePublished(keys)
 	applied.Commit()
-	duplicate := prepare(item, stamp(4), false, 1, false)
+	duplicate := prepare(item, stamp(4), false, 1, true)
 	if len(duplicate.stage.plans) != 0 {
 		t.Fatal("duplicate hydrated a projected bucket")
 	}
@@ -202,12 +207,14 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = deadline
-	if tryBatch(distinct) != nil {
-		t.Fatal("batch used a retained sum at its first Source deadline")
+	tx = tryBatch(distinct)
+	if tx == nil || !slices.Equal(tx.Result(), []EdgeAddOutcome{{Effective: 16, Accepted: true}, {Effective: 1 << 50, Accepted: true}}) {
+		t.Fatal("batch reused a stale retained sum at its first Source deadline")
 	}
+	tx.Abort()
 	newItem := item
 	newItem.ContribID = ContribID{101}
-	prepare(newItem, stamp(5), true, 1<<50, false).Abort()
+	prepare(newItem, stamp(5), true, 1<<50, true).Abort()
 
 	// A definite failure keeps a cold Source journal. Reads after the first
 	// pending expiry must still combine the permanent pending Source exactly
@@ -292,6 +299,157 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 		t.Fatal("committed repair retained the pending Sources in RAM")
 	}
 	checkExpiry()
+
+	// Replace a retained expired identity at its original canonical rank and
+	// drop the other expired row through append-only repair. Neither operation
+	// needs a materialized prior bucket or a list of expired identities.
+	now = deadline
+	replacement := item
+	replacement.ContribID, replacement.Weight = ContribID{50}, -(1 << 50)
+	failed = prepare(replacement, stamp(3), true, 8, true)
+	if err := write(failed, rejected); !errors.Is(err, rejected) {
+		t.Fatal(err)
+	}
+	if err := failed.RetainStoredEdgeAppend(); err != nil {
+		t.Fatal(err)
+	}
+	failed.Commit()
+	pendingBucket = c.edges.bucket(key.Tail, key.Head)
+	if !pendingBucket.cold || len(pendingBucket.values) != 0 || len(pendingBucket.changes) != 1 {
+		t.Fatal("expired-row WAL debt retained more than its replacement")
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return c.StoreRows(ctx, rows, snap, w, gen, keys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.StoragePublished(keys)
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		old, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{ContribID: replacement.ContribID})
+		if err != nil || !found || old.Weight != replacement.Weight || !old.Expiration.IsZero() || old.HLC != stamp(3) {
+			t.Fatalf("expired identity replacement = %+v, found %t, err %v", old, found, err)
+		}
+		if _, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{ContribID: short.ContribID}); err != nil || found {
+			t.Fatalf("expired unrelated Source retained = %t, err %v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, found := pendingBucket.snapshotAt(now); !found || got != 8 {
+		t.Fatalf("repaired replacement weight = %g, found %t", got, found)
+	}
+}
+
+func TestStoredNewEdgeAddsKeepAbsentHeaderAndPendingSourcesSeparate(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(100, 0)
+	stamp := hlc.Timestamp{WallNs: 3}
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(rows.PutVertex(w, gen, "a", graphstore.Vertex[string]{}),
+			rows.PutVertex(w, gen, "b", graphstore.Vertex[string]{}), rows.MarkSourceOrder(w, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	c.applicationClock = func() time.Time { return now }
+	if err := c.RestoreStorage(ctx, rows, view); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	empty := graphstore.EdgeKey[string]{Tail: "b", Head: "a"}
+	items := []EdgeItem[string]{
+		{Tail: key.Tail, Head: key.Head, ContribID: ContribID{9}, Weight: 5, Expiration: now.Add(time.Second)},
+		{Tail: empty.Tail, Head: empty.Head, ContribID: ContribID{8}, Weight: 1, Expiration: now},
+		{Tail: key.Tail, Head: key.Head, ContribID: ContribID{7}, Weight: 2},
+	}
+	tx, err := c.TryStoredEdgeAppend(ctx, items, stamp, &WriteAdmission{RequireLiveEndpoints: true})
+	if err != nil || tx == nil {
+		t.Fatalf("stage new Edges = %v, %v", tx, err)
+	}
+	defer tx.Abort()
+	if got := tx.Result(); !slices.Equal(got, []EdgeAddOutcome{
+		{Effective: 5, Accepted: true}, {Accepted: true}, {Effective: 7, Accepted: true},
+	}) {
+		t.Fatalf("new Edge outcomes = %v", got)
+	}
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](key), EdgeKey[string](empty)}}
+	rejected := errors.New("before new Edge publication")
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		if err := tx.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+			return err
+		}
+		return rejected
+	}); !errors.Is(err, rejected) {
+		t.Fatal(err)
+	}
+	if err := tx.RetainStoredEdgeAppend(); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	now = items[0].Expiration
+	if got, _, live := c.edges.bucket(key.Tail, key.Head).snapshotAt(now); got != 2 || !live {
+		t.Fatalf("pending Edge at first Source deadline = %v, %t", got, live)
+	}
+	func() {
+		target, err := db.BeginGeneration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer target.Abort()
+		if err := c.WriteStorageGeneration(ctx, rows, target); err != nil {
+			t.Fatal(err)
+		}
+		if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+			summary, err := rows.LiveSourceSummary(ctx, staged, graphstore.EdgeEntry[string]{Key: key}, now, true)
+			if err == nil && (summary.Count != 1 || summary.Weight != 2) {
+				t.Fatalf("hidden generation lost pending new Edge: %+v", summary)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return c.StoreRows(ctx, rows, snap, w, gen, keys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.StoragePublished(keys)
+	if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || found {
+		t.Fatalf("old pinned view found repaired key = %t, %v", found, err)
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		if degree, err := rows.GetTopologyDegree(snap, gen, key.Tail); err != nil || degree.Out != 1 || degree.In != 1 {
+			t.Fatalf("repaired new Edge topology = %+v, %v", degree, err)
+		}
+		if _, found, err := rows.GetEdge(snap, gen, empty); err != nil || !found {
+			t.Fatalf("accepted-born-expired Edge header missing = %t, %v", found, err)
+		}
+		if _, found, err := rows.GetSource(snap, gen, empty, graphstore.SourceID{ContribID: items[1].ContribID}); err != nil || found {
+			t.Fatalf("accepted-born-expired Source was retained = %t, %v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // BenchmarkStoredSingleAdd measures planning and staging against the same

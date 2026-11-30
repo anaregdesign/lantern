@@ -50,10 +50,11 @@ type wholeStateArchive struct {
 	// discards. The codec validates each graph payload but cannot prove that
 	// Graph, Receipts, and Origins came from one atomic publication cut; a
 	// producer and installer must establish that cut before serving.
-	Graph    []*pb.SnapshotResponse
-	Receipts mutationreceipt.Snapshot
-	Policy   mutationreceipt.Config
-	Origins  []dataruntime.OriginState
+	Graph       []*pb.SnapshotResponse
+	graphSource dataruntime.ReceiptBaselineGraphSource
+	Receipts    mutationreceipt.Snapshot
+	Policy      mutationreceipt.Config
+	Origins     []dataruntime.OriginState
 }
 
 func wholeStateArchiveError(format string, args ...any) error {
@@ -90,9 +91,13 @@ func writeValidatedWholeStateArchive(ctx context.Context, w io.Writer, a wholeSt
 	writeArchiveU64(&header, uint64(a.Policy.Retention/time.Millisecond))
 	writeArchiveU32(&header, uint32(a.Policy.MaxEntries))
 	writeArchiveU64(&header, a.Policy.MaxBytes)
-	counts := []uint64{uint64(len(a.Graph)), uint64(len(a.Receipts.Receipts)), uint64(len(a.Origins))}
+	graphCount := len(a.Graph)
+	if a.graphSource != nil {
+		graphCount += a.graphSource.BodyCount()
+	}
+	counts := []uint64{uint64(graphCount), uint64(len(a.Receipts.Receipts)), uint64(len(a.Origins))}
 	return writeArchiveSection(ctx, w, header.Bytes(), counts, func(visit func(byte, []byte) error) error {
-		return visitWholeStateArchiveRecords(a, visit)
+		return visitWholeStateArchiveRecords(ctx, a, visit)
 	})
 }
 
@@ -167,7 +172,7 @@ func validateWholeStateArchiveEncoding(ctx context.Context, a wholeStateArchive)
 		return err
 	}
 	size := wholeStateArchiveHeaderSize
-	if err := visitWholeStateArchiveRecords(a, func(_ byte, payload []byte) error {
+	if err := visitWholeStateArchiveRecords(ctx, a, func(_ byte, payload []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -185,9 +190,9 @@ func validateWholeStateArchiveEncoding(ctx context.Context, a wholeStateArchive)
 
 // The visitor consumes each payload before returning. The graph encoder
 // reuses a single frame buffer across validation, digest and archive writes.
-func visitWholeStateArchiveRecords(a wholeStateArchive, visit func(byte, []byte) error) error {
+func visitWholeStateArchiveRecords(ctx context.Context, a wholeStateArchive, visit func(byte, []byte) error) error {
 	var scratch []byte
-	for _, frame := range a.Graph {
+	writeGraphFrame := func(frame *pb.SnapshotResponse) error {
 		payload, err := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(scratch[:0], frame)
 		if err != nil {
 			return wholeStateArchiveError("marshal graph frame: %v", err)
@@ -199,6 +204,37 @@ func visitWholeStateArchiveRecords(a wholeStateArchive, visit func(byte, []byte)
 			return err
 		}
 		scratch = payload
+		return nil
+	}
+	if a.graphSource != nil {
+		if err := writeGraphFrame(a.Graph[0]); err != nil {
+			return err
+		}
+		var count int
+		for raw, err := range a.graphSource.BodyRecords(ctx) {
+			if err != nil {
+				return err
+			}
+			if err := validateArchiveGraphFrameWire(raw); err != nil {
+				return err
+			}
+			if err := visit(wholeStateGraphRecord, raw); err != nil {
+				return err
+			}
+			count++
+		}
+		if count != a.graphSource.BodyCount() {
+			return wholeStateArchiveError("streamed graph frame count changed")
+		}
+		if err := writeGraphFrame(a.Graph[1]); err != nil {
+			return err
+		}
+	} else {
+		for _, frame := range a.Graph {
+			if err := writeGraphFrame(frame); err != nil {
+				return err
+			}
+		}
 	}
 	for _, receipt := range a.Receipts.Receipts {
 		payload := encodeArchiveReceipt(receipt)
@@ -336,8 +372,15 @@ func validateWholeStateArchive(a wholeStateArchive) error {
 	if _, err := mutationreceipt.NewFromSnapshot(a.Policy, a.Receipts); err != nil {
 		return wholeStateArchiveError("invalid receipt snapshot: %v", err)
 	}
-	if err := validateArchiveGraph(a.Graph, a.Origins); err != nil {
-		return err
+	if a.graphSource == nil {
+		return validateArchiveGraph(a.Graph, a.Origins)
+	}
+	// The native collector validated the complete original cut before
+	// splitting the normalized envelope. Each reader independently checks
+	// that it consumed those same sealed bytes.
+	if len(a.Graph) != 2 || a.Graph[0].GetHeader() == nil || a.Graph[1].GetFooter() == nil ||
+		a.graphSource.BodyCount() < 0 || a.graphSource.BodyCount() > wholeStateArchiveMaxBytes-2 {
+		return wholeStateArchiveError("invalid sealed graph framing")
 	}
 	return nil
 }

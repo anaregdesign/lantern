@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -199,6 +200,36 @@ func (r *Rows[K, V]) VisitOrderedEdgeSources(ctx context.Context, view *ReadView
 		return fmt.Errorf("%w: Source order missing at visit cut", ErrInvalidRow)
 	}
 	return r.scanOrderedEdgeSources(ctx, cut.snapshot, cut.generation, key, edge.LastOrdinal, nil, &edgeSourceFold{visit: visit})
+}
+
+// VisitOrderedEdgeSourcesAfter visits only Sources strictly newer than the
+// supplied HLC. It seeks past the entire equal-HLC order-key prefix.
+func (r *Rows[K, V]) VisitOrderedEdgeSourcesAfter(ctx context.Context, view *ReadView, key EdgeKey[K], edge Edge, after hlc.Timestamp, visit func(SourceID, Source) error) error {
+	cut := view.Rows()
+	ready, err := cut.hasSourceOrder()
+	if err != nil {
+		return err
+	}
+	if !ready {
+		return fmt.Errorf("%w: Source order missing at reset cut", ErrInvalidRow)
+	}
+	tuple, err := r.edgeTuple(cut.generation, sourceOrderFamily, key)
+	if err != nil {
+		return err
+	}
+	prefix, err := edgeTupleCodec.Encode(tuple)
+	if err != nil {
+		return err
+	}
+	after.WallNs ^= math.MinInt64
+	_, lower := tarp.PrefixRange(appendHLC(slices.Grow(prefix, hlcSize), after))
+	bounds := prefixBounds(prefix)
+	if lower == nil || bytes.Compare(lower, bounds.upper) >= 0 {
+		return ctx.Err()
+	}
+	bounds.lower = lower
+	fold := edgeSourceFold{visit: visit}
+	return fold.scanRange(ctx, cut.snapshot, prefix, bounds, edge.LastOrdinal, nil)
 }
 
 func (r *Rows[K, V]) foldOrderedSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error) (graph.EdgeSummary, error) {

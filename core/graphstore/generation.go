@@ -37,6 +37,9 @@ type Generation struct {
 // ID returns the physical generation assigned to this image.
 func (g *Generation) ID() uint64 { return g.id }
 
+// Database identifies the owner that a successful publication will serve.
+func (g *Generation) Database() *DB { return g.db }
+
 // ServicePrefix returns the ordered prefix reserved for the caller's private
 // service records. Append a family byte and its key components before storing.
 func ServicePrefix(generation uint64) []byte {

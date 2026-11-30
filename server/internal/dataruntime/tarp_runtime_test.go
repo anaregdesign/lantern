@@ -211,6 +211,66 @@ func TestTarpFailedGraphSnapshotReopensOldCut(t *testing.T) {
 	}
 }
 
+func TestTarpGraphSnapshotDiscardsPreparedGenerationOnAuthorityLoss(t *testing.T) {
+	ctx := t.Context()
+	rt, service := openTarpTestRuntime(t, filepath.Join(t.TempDir(), "graph"), 3)
+	if _, err := service.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "before"}}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := rt.tarp.db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer before.Close()
+
+	var finishing bool
+	finishChecks := 0
+	revoked := errors.New("test: Snapshot authority revoked")
+	finish, err := service.BeginSnapshotInstallChecked(ctx, func() error {
+		if finishing {
+			finishChecks++
+			if finishChecks == 2 {
+				return revoked
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.graph.PutVertexWithExpirationHLC("hidden", &pb.Vertex{Key: "hidden"}, time.Time{}, hlc.Timestamp{WallNs: 1000, NodeID: hlc.NodeID{2}})
+	finishing = true
+	if err := finish(true); !errors.Is(err, revoked) {
+		t.Fatalf("finish = %v, want authority loss", err)
+	}
+	if !service.SnapshotRepairRequired() {
+		t.Fatal("authority loss cleared the Snapshot publication fault")
+	}
+	current, err := rt.tarp.db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Close()
+	if current.Generation != before.Generation || current.Revision != before.Revision {
+		t.Fatalf("authority loss changed cut to %d/%d", current.Generation, current.Revision)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := rows.GetVertex(current.Snapshot, current.Generation, "hidden"); err != nil || found {
+		t.Fatalf("unpublished Vertex became visible: found=%t err=%v", found, err)
+	}
+	next, err := rt.tarp.db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Abort()
+	if next.ID() != before.Generation+2 {
+		t.Fatalf("next generation = %d, want durable reservation then abort of the earlier stage", next.ID())
+	}
+}
+
 func TestTarpSnapshotRetryProvesCleanCut(t *testing.T) {
 	for _, mutation := range []string{"none", "overwrite", "delete", "watermark"} {
 		t.Run(mutation, func(t *testing.T) {
@@ -306,7 +366,12 @@ func TestTarpSnapshotProcessCrashWithPinnedReplay(t *testing.T) {
 		if phase == "staged" {
 			// Invoke the same durable commit used by finish, with an explicit
 			// crash at the last instruction before manifest publication.
-			t.Fatal("did not crash before publication", svc.commitTarpGraphSnapshot(t.Context(), crash))
+			prepared, err := svc.prepareTarpGraphSnapshot(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer prepared.target.Abort()
+			t.Fatal("did not crash before publication", svc.publishTarpGraphSnapshot(t.Context(), prepared, crash))
 		}
 		if err := finish(true); err != nil {
 			t.Fatal(err)

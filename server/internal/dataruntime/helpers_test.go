@@ -2,9 +2,11 @@ package dataruntime
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"math"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +19,51 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
+
+type publicationReleaseObserver struct {
+	testPublicationObserver
+	category string
+	released chan struct{}
+}
+
+func (o *publicationReleaseObserver) OnPublicationGate(category string, _, _, _ time.Duration) {
+	if category == o.category {
+		select {
+		case o.released <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func holdTestSearchPublication(t *testing.T, ctx context.Context, reader *tarpDiskSearchReader) func() {
+	t.Helper()
+	entered, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- reader.publishBase(ctx, func() error {
+			close(entered)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("refresh stopped before publication: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	return sync.OnceFunc(func() {
+		close(release)
+		if err := <-done; err != nil && ctx.Err() == nil {
+			t.Error(err)
+		}
+	})
+}
 
 // completeTestPublicationInterval exercises the gate's certificate transition,
 // including in tests that deliberately publish no graph or log mutation.

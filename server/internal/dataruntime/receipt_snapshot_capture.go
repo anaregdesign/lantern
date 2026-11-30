@@ -24,11 +24,14 @@ import (
 // only by RECEIPT. It is not proof that a WAL has the current frontier and
 // does not enable receipt writes or installation.
 type ReceiptWholeStateCapture struct {
-	Graph    []*pb.SnapshotResponse
-	Receipts mutationreceipt.Snapshot
-	Retired  mutationreceipt.RetiredCatalogSnapshot
-	Policy   mutationreceipt.Config
-	Origins  []OriginState
+	Graph []*pb.SnapshotResponse
+	// Native installation carries only the normalized Graph header and
+	// footer in Graph and keeps the verified body in GraphSource.
+	GraphSource ReceiptBaselineGraphSource
+	Receipts    mutationreceipt.Snapshot
+	Retired     mutationreceipt.RetiredCatalogSnapshot
+	Policy      mutationreceipt.Config
+	Origins     []OriginState
 }
 
 // ReceiptWholeStateSource binds a logical replication image to a single

@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"iter"
 	"log/slog"
+	"math"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/replication"
@@ -86,16 +90,16 @@ func (i *ReceiptSnapshotInstaller) Install(
 		i.gate <- struct{}{}
 	}()
 
-	candidate, err := i.collector.Collect(ctx, stream)
+	// Protected receipt installs validate application-time effects and the
+	// Search projection on the hidden generation, without an earlier RAM
+	// GraphCache replay. The collector still proves the complete wire cut.
+	candidate, err := i.collector.collect(ctx, stream, true)
 	if err != nil {
 		return result, fmt.Errorf("backup: collect RECEIPT Snapshot: %w", err)
 	}
 	committed := false
-	var closeErr error
 	defer func() {
-		if candidate != nil {
-			closeErr = candidate.Close()
-		}
+		closeErr := candidate.Close()
 		if closeErr == nil {
 			return
 		}
@@ -109,15 +113,11 @@ func (i *ReceiptSnapshotInstaller) Install(
 		installErr = errors.Join(installErr, fmt.Errorf("backup: discard receipt Snapshot candidate: %w", closeErr))
 	}()
 
-	capture, err := candidate.takeCapture(ctx)
+	capture, err := candidate.takeGraphSource(ctx)
 	if err != nil {
-		return result, fmt.Errorf("backup: decode validated RECEIPT candidate: %w", err)
+		return result, fmt.Errorf("backup: take validated RECEIPT candidate: %w", err)
 	}
-	// All retry inputs now belong to the verified capture. Release the spool
-	// before the target starts allocating its hidden generation.
 	header := candidate.Metadata().Header
-	closeErr = candidate.Close()
-	candidate = nil
 	// The target owns the capture from handoff. Keep only the verified counts
 	// while its detached graph is staged and published.
 	footer := capture.Graph[len(capture.Graph)-1].GetFooter()
@@ -137,7 +137,7 @@ func (i *ReceiptSnapshotInstaller) Install(
 	return replication.SnapshotInstallResult{Header: header, Graph: counts}, nil
 }
 
-func (c *ReceiptSnapshotCandidate) takeCapture(ctx context.Context) (dataruntime.ReceiptWholeStateCapture, error) {
+func (c *ReceiptSnapshotCandidate) takeGraphSource(ctx context.Context) (dataruntime.ReceiptWholeStateCapture, error) {
 	if c == nil {
 		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: receipt Snapshot candidate is nil")
 	}
@@ -152,23 +152,83 @@ func (c *ReceiptSnapshotCandidate) takeCapture(ctx context.Context) (dataruntime
 	if len(c.capture.Graph) != 2 {
 		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: receipt Snapshot capture already taken")
 	}
-	graph := make([]*pb.SnapshotResponse, 0, int(c.frameCount-c.bodyStart+1))
-	graph = append(graph, c.capture.Graph[0])
-	err := visitVerifiedReceiptSnapshotSpool(ctx, c.spool, c.frameCount, c.metadata.SpoolBytes, c.metadata.SpoolSHA256, c.limits, func(index uint64, raw []byte) error {
-		if index < c.bodyStart || index == c.frameCount-1 {
-			return nil
-		}
-		frame, err := decodeReceiptSnapshotSpoolFrame(raw)
-		if err == nil {
-			graph = append(graph, frame)
-		}
-		return err
-	})
-	if err != nil {
-		return dataruntime.ReceiptWholeStateCapture{}, err
-	}
 	result := c.capture
-	result.Graph = append(graph, c.capture.Graph[1])
+	result.GraphSource = c.sealed
 	c.capture = dataruntime.ReceiptWholeStateCapture{}
 	return result, nil
+}
+
+// Every pass reads an independent window over the same privately held file,
+// so the body and ordered floor cursors can advance together.
+type sealedReceiptGraph struct {
+	spool           io.ReaderAt
+	bodyStart       uint64
+	limits          ReceiptSnapshotCollectorLimits
+	full            receiptSpoolSection
+	floors          map[graphstore.FloorKind]receiptSpoolSection
+	retainsDangling bool
+}
+
+func (g *sealedReceiptGraph) BodyCount() int { return int(g.full.frames - g.bodyStart - 1) }
+
+func (g *sealedReceiptGraph) RetainsDanglingEdgeHistory() bool { return g.retainsDangling }
+
+func (g *sealedReceiptGraph) Body(ctx context.Context) iter.Seq2[*pb.SnapshotResponse, error] {
+	return decodeSealedGraphRecords(g.BodyRecords(ctx))
+}
+
+func (g *sealedReceiptGraph) BodyRecords(ctx context.Context) iter.Seq2[[]byte, error] {
+	return g.records(ctx, g.full, math.MaxInt64, g.bodyStart, g.full.frames-1)
+}
+
+func (g *sealedReceiptGraph) Floors(ctx context.Context, kind graphstore.FloorKind) iter.Seq2[*pb.SnapshotResponse, error] {
+	section, exists := g.floors[kind]
+	if !exists {
+		return func(func(*pb.SnapshotResponse, error) bool) {}
+	}
+	return decodeSealedGraphRecords(g.records(ctx, section, int64(section.size), 0, section.frames))
+}
+
+var errStopReceiptGraphIteration = errors.New("stop receipt Graph iteration")
+
+func (g *sealedReceiptGraph) records(ctx context.Context, section receiptSpoolSection, readerSize int64, start, end uint64) iter.Seq2[[]byte, error] {
+	return func(yield func([]byte, error) bool) {
+		if err := replication.CheckSnapshotAdmission(ctx); err != nil {
+			yield(nil, err)
+			return
+		}
+		reader := io.NewSectionReader(g.spool, int64(section.offset), readerSize)
+		err := visitVerifiedReceiptSnapshotSpool(ctx, reader, section.frames, section.size, section.digest, g.limits, func(i uint64, raw []byte) error {
+			if i < start || i >= end {
+				return nil
+			}
+			if !yield(raw, nil) {
+				return errStopReceiptGraphIteration
+			}
+			return nil
+		})
+		if errors.Is(err, errStopReceiptGraphIteration) {
+			return
+		}
+		if err == nil {
+			err = replication.CheckSnapshotAdmission(ctx)
+		}
+		if err != nil {
+			yield(nil, err)
+		}
+	}
+}
+
+func decodeSealedGraphRecords(records iter.Seq2[[]byte, error]) iter.Seq2[*pb.SnapshotResponse, error] {
+	return func(yield func(*pb.SnapshotResponse, error) bool) {
+		for raw, err := range records {
+			var frame *pb.SnapshotResponse
+			if err == nil {
+				frame, err = decodeReceiptSnapshotSpoolFrame(raw)
+			}
+			if !yield(frame, err) || err != nil {
+				return
+			}
+		}
+	}
 }

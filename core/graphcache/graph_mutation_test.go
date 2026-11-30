@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
+	"github.com/anaregdesign/tarp"
 )
 
 func TestGraphMutationCommitAndAbort(t *testing.T) {
@@ -61,6 +63,51 @@ func TestGraphMutationCommitAndAbort(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStoredGraphMutationStagesAddAlongsideItsVertexPut(t *testing.T) {
+	ctx := t.Context()
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	now := time.Now().UTC()
+	rows, cut := coldEdgePutRows(t, key, 128, now.Add(time.Hour))
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	c.applicationClock = func() time.Time { return now }
+	if err := c.RestoreStorage(ctx, rows, cut); err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 4}
+	id := ContribID{0x91}
+	tx, err := c.BeginGraphMutation(ctx, []VertexItem[string, string]{
+		{Key: key.Tail, Value: "new tail"}, {Key: key.Head, Value: "new head"},
+	}, []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 2, ContribID: id}}, stamp, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Abort()
+	if tx.edge.storedAppend == nil || !slices.Equal(tx.Result().Edges, []EdgeAddOutcome{{Effective: 150, Accepted: true}}) {
+		t.Fatalf("mixed mutation did not plan the durable source: %+v", tx.Result())
+	}
+	keys := StorageKeys[string]{Vertices: []string{key.Tail, key.Head}, Edges: []EdgeKey[string]{EdgeKey[string](key)}}
+	if err := cut.Database().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.StoragePublished(keys)
+	tx.Commit()
+	if err := cut.Database().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		for key, want := range map[string]string{key.Tail: "new tail", key.Head: "new head"} {
+			if row, found, err := rows.GetVertex(snap, gen, key); err != nil || !found || row.Value != want || row.HLC != stamp {
+				t.Fatalf("mixed Vertex %q = %+v, found %t, err %v", key, row, found, err)
+			}
+		}
+		if row, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{ContribID: id}); err != nil || !found || row.Weight != 2 || row.HLC != stamp {
+			t.Fatalf("mixed Source = %+v, found %t, err %v", row, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

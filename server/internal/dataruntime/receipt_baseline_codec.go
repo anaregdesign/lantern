@@ -2,13 +2,28 @@ package dataruntime
 
 import (
 	"context"
+	"iter"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
+
+// ReceiptBaselineGraphSource is the native installer's verified, rewindable
+// Graph body. A complete iteration reports any integrity or I/O failure.
+// The installer owns the source until the final install attempt returns.
+type ReceiptBaselineGraphSource interface {
+	Body(context.Context) iter.Seq2[*pb.SnapshotResponse, error]
+	// BodyRecords yields deterministic Graph-frame wire bytes. Each byte
+	// slice is valid only until its yield returns.
+	BodyRecords(context.Context) iter.Seq2[[]byte, error]
+	Floors(context.Context, graphstore.FloorKind) iter.Seq2[*pb.SnapshotResponse, error]
+	BodyCount() int
+	RetainsDanglingEdgeHistory() bool
+}
 
 // ReceiptBaselineFormat identifies the canonical whole-state representation
 // whose digest is bound to the published receipt generation.
@@ -49,10 +64,13 @@ type ReceiptBaselineArchiveCodec interface {
 type ReceiptBaselineCandidate struct {
 	NamespaceFormat string
 	Graph           *graphcache.GraphCache[string, *pb.Vertex]
-	Receipts        *mutationreceipt.Store
-	Retired         mutationreceipt.RetiredCatalogSnapshot
-	Policy          mutationreceipt.Config
-	Origins         []OriginState
-	CutoffLocalSeq  uint64
-	CutoffHLC       hlc.Timestamp
+	// PrepareGraph stages a native cut directly and returns only its cold
+	// projection. It is called per attempt with a new unpublished generation.
+	PrepareGraph   func(context.Context, *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], error)
+	Receipts       *mutationreceipt.Store
+	Retired        mutationreceipt.RetiredCatalogSnapshot
+	Policy         mutationreceipt.Config
+	Origins        []OriginState
+	CutoffLocalSeq uint64
+	CutoffHLC      hlc.Timestamp
 }

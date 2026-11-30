@@ -189,15 +189,24 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 	if err := m.reserveScratch(uint64(rows+len(m.edges)) * 512); err != nil {
 		return err
 	}
-	plans, results, err := c.planStagedEdgeAddLocked(m.edges, ts, vertex.applicationTime)
-	if err != nil {
-		return err
+	edges := &stagedEdgeAdd[S, T]{cache: c, vertex: vertex}
+	if c.storage != nil && len(m.edges) != 0 {
+		if err := edges.planStoredEdgeAppend(m.ctx, m.edges, ts, vertex.applicationTime, nil); err != nil {
+			return err
+		}
+	}
+	if edges.storedAppend == nil {
+		var err error
+		edges.plans, edges.results, err = c.planStagedEdgeAddLocked(m.edges, ts, vertex.applicationTime)
+		if err != nil {
+			return err
+		}
 	}
 	// Edge buckets can allocate dictionary references for untouched endpoints.
 	// Capture the full union before either family mutates that shared storage.
 	keys := m.unionKeys(vertices)
 	vertex.dict.capture(c.dict, keys, len(keys))
-	m.edgeStage = &stagedEdgeAdd[S, T]{cache: c, vertex: vertex, plans: plans, results: results}
+	m.edgeStage = edges
 	return m.checkBudget()
 }
 

@@ -16,11 +16,40 @@ func (c *GraphCache[S, T]) RestoreStorage(ctx context.Context, rows *graphstore.
 	if c.vertices.Count() != 0 || c.edges.count() != 0 {
 		return errors.New("graphcache: recovery requires an empty cache")
 	}
-	if err := c.bindStorage(rows, view); err != nil {
+	if view == nil {
+		return errors.New("graphcache: recovery requires an active read view")
+	}
+	if err := c.bindStorage(rows, view.Database()); err != nil {
 		return err
 	}
 	c.BeginSearchIndexRecovery()
 	return c.restoreStorage(ctx, rows.Recovery(view.Rows()))
+}
+
+// RestoreStagedStorage builds a cold candidate using only the unpublished
+// generation's exact row cut. The caller keeps the candidate private and
+// installs it with WholeStateInstall after publishing that generation.
+// Unlike startup recovery, this operation never reclaims the active rows.
+func (c *GraphCache[S, T]) RestoreStagedStorage(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time) error {
+	if c.vertices.Count() != 0 || c.edges.count() != 0 || c.storage != nil {
+		return errors.New("graphcache: staged recovery requires an unbound empty cache")
+	}
+	if target == nil {
+		return errors.New("graphcache: staged recovery requires a generation")
+	}
+	return target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+		if err := staged.VerifyGraphMetadata(ctx); err != nil {
+			return err
+		}
+		if err := c.bindStorage(rows, target.Database()); err != nil {
+			return err
+		}
+		c.storage.expectedGeneration = staged.ID()
+		c.BeginSearchIndexRecovery()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.restoreStorageLocked(ctx, rows.Recovery(staged), now)
+	})
 }
 
 // The row walk uses only this cut, including the payloads passed to Search.
@@ -28,7 +57,10 @@ func (c *GraphCache[S, T]) RestoreStorage(ctx context.Context, rows *graphstore.
 func (c *GraphCache[S, T]) restoreStorage(ctx context.Context, recovery graphstore.RecoveryRows[S, T]) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.applicationTime()
+	return c.restoreStorageLocked(ctx, recovery, c.applicationTime())
+}
+
+func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time) error {
 	if c.searchIndex == nil {
 		return c.restoreStorageRows(ctx, recovery, now, nil)
 	}

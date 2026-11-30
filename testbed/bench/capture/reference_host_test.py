@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import reference_host
@@ -41,6 +42,9 @@ class ReferenceHostTest(unittest.TestCase):
             recorded = reference_host.collect_cgroup(root, workload, problems)
             self.assertEqual(problems, [])
             self.assertEqual(recorded[0]["cpu.max"], "1600000 200000")
+            pinned = []
+            reference_host.collect_cgroup(root, workload, pinned, pinned=True)
+            self.assertEqual(pinned, ["the Docker workload cgroup must have exactly 8 effective CPUs"])
             (workload / "memory.swap.max").write_text("max")
             (root / "cpu.max").write_text("200000 100000")
             recorded = reference_host.collect_cgroup(root, workload, problems)
@@ -51,10 +55,11 @@ class ReferenceHostTest(unittest.TestCase):
     def test_storage_records_and_distinguishes_local_and_virtual_backing(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            data = root / "data"
+            data = root.resolve() / "data"
             data.mkdir()
             filesystem = data.stat().st_dev
             number = f"{os.major(filesystem)}:{os.minor(filesystem)}"
+            mountinfo = f"41 18 {number} / / rw - ext4 /dev/mapper/workload rw\n"
             sysfs = root / "sys"
             dev = sysfs / "dev" / "block" / number
             dev.parent.mkdir(parents=True)
@@ -72,21 +77,28 @@ class ReferenceHostTest(unittest.TestCase):
             dev.symlink_to(volume)
 
             problems = []
-            result = reference_host.collect_storage(data, sysfs, problems)
+            result = reference_host.collect_storage(data, sysfs, problems, mountinfo)
             self.assertEqual(problems, [])
             self.assertEqual(result["backing_devices"], [{"device": "nvme2n3", "transport": "pcie"}])
 
             virtio = sysfs / "devices" / "vda"
             virtio.mkdir()
             (members / virtio.name).symlink_to(virtio)
-            result = reference_host.collect_storage(data, sysfs, problems)
+            result = reference_host.collect_storage(data, sysfs, problems, mountinfo)
             self.assertIn({"device": "vda", "transport": None}, result["backing_devices"])
             self.assertTrue(any("Linux-visible PCIe NVMe" in problem for problem in problems), problems)
+
+            docker_mount = f"42 41 {number} /docker-volume {data} rw - ext4 /dev/vda1 rw\n"
+            docker = []
+            reference_host.collect_storage(data, sysfs, docker, docker_mount, reference_host.DOCKER_VOLUME)
+            self.assertEqual(docker, [])
+            reference_host.collect_storage(data, sysfs, docker, mountinfo, reference_host.DOCKER_VOLUME)
+            self.assertIn(f"storage for {data} must be a separate mounted Linux block volume", docker)
 
             (members / virtio.name).unlink()
             transport.write_text("tcp\n")
             missing = []
-            reference_host.collect_storage(data, sysfs, missing)
+            reference_host.collect_storage(data, sysfs, missing, mountinfo)
             self.assertTrue(any("Linux-visible PCIe NVMe" in problem for problem in missing), missing)
 
     def test_linux_probe_rejects_process_affinity_below_the_profile(self):
@@ -96,6 +108,26 @@ class ReferenceHostTest(unittest.TestCase):
         self.assertEqual(report["process_affinity"], [0, 1, 2, 3])
         self.assertIn("the workload process must have affinity to at least 8 CPUs", report["problems"])
         self.assertFalse(report["matches_visible_profile"])
+
+    def test_storage_mount_and_headroom(self):
+        mounts = (
+            "41 18 259:4 / / rw - ext4 /dev/nvme0n1p1 rw\n"
+            "42 41 259:5 / /scratch rw - xfs /dev/nvme0n1p2 rw\n"
+            "43 42 259:5 /backup /scratch/backup\\040data rw - xfs /dev/nvme0n1p2 rw\n"
+        )
+        self.assertEqual(
+            reference_host.storage_mount(Path("/scratch/backup data/cohort"), "259:5", mounts),
+            {"mount": "/scratch/backup data", "filesystem": "xfs"},
+        )
+        stats = SimpleNamespace(f_blocks=110, f_bfree=50, f_bavail=40, f_frsize=4096)
+        self.assertEqual(reference_host.storage_capacity(stats), {
+            "used_bytes": 60 * 4096,
+            "available_bytes": 40 * 4096,
+            "usable_bytes": 100 * 4096,
+            "additional_bytes_at_80_percent": 20 * 4096,
+        })
+        stats.f_bfree, stats.f_bavail = 20, 10
+        self.assertEqual(reference_host.storage_capacity(stats)["additional_bytes_at_80_percent"], 0)
 
     def test_non_linux_probe_returns_failure_evidence(self):
         with patch.object(reference_host.platform, "system", return_value="Darwin"):

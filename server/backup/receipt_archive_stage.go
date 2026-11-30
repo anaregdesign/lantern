@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -25,6 +26,7 @@ import (
 // publish all components under one new serving generation.
 type receiptWholeStateStage struct {
 	graph          *graphcache.GraphCache[string, *pb.Vertex]
+	prepareGraph   func(context.Context, *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], error)
 	receipts       *mutationreceipt.Store
 	policy         mutationreceipt.Config
 	origins        []dataruntime.OriginState
@@ -93,11 +95,64 @@ func stageDecodedReceiptWholeStateArchive(
 	if err != nil {
 		return nil, fmt.Errorf("backup: stage receipt Store: %w", err)
 	}
+	cutoff, ok := archiveHLC(archive.Graph[0].GetHeader().GetCutoffHlc())
+	if !ok {
+		return nil, wholeStateArchiveError("invalid staged HLC cutoff")
+	}
+	stage := &receiptWholeStateStage{
+		receipts: store, policy: archive.Policy, origins: append([]dataruntime.OriginState(nil), archive.Origins...),
+		cutoffLocalSeq: archive.Graph[0].GetHeader().GetCutoffLocalSeq(), cutoffHLC: cutoff,
+	}
+	if source, ok := archive.graphSource.(*sealedReceiptGraph); ok && archive.Graph[0].GetHeader().GetNamespaceFormat() != "" {
+		stage.prepareGraph = func(ctx context.Context, target *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], error) {
+			graph, err := newReceiptArchiveGraph(archive, defaultTTL, configureGraph)
+			if err != nil {
+				return nil, err
+			}
+			return prepareNativeReceiptGraph(ctx, source, graph, target)
+		}
+		return stage, nil
+	}
+	graph, err := newReceiptArchiveGraph(archive, defaultTTL, configureGraph)
+	if err != nil {
+		return nil, err
+	}
+	// The cache is detached, so no reader can see an intermediate index.
+	// Keep the index healthy for checked local Put replay (implicit endpoint
+	// vertices can coexist with retained causal floors), then require a full
+	// bounded rebuild before returning the candidate.
+	if err := replayReceiptArchiveGraph(ctx, graph, archive, time.Now()); err != nil {
+		return nil, err
+	}
+	if err := graph.CompleteSearchIndexRecovery(); err != nil {
+		return nil, fmt.Errorf("backup: rebuild staged search index: %w", err)
+	}
+	if err := validateStagedTombstones(ctx, graph, archive); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stage.graph = graph
+	return stage, nil
+}
+
+func newReceiptArchiveGraph(
+	archive wholeStateArchive,
+	defaultTTL time.Duration,
+	configureGraph func(*graphcache.GraphCache[string, *pb.Vertex]) error,
+) (*graphcache.GraphCache[string, *pb.Vertex], error) {
 	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](defaultTTL)
-	for _, frame := range archive.Graph {
-		if frame.GetEdge().GetNoEndpointCreation() {
+	if archive.graphSource != nil {
+		if archive.graphSource.RetainsDanglingEdgeHistory() {
 			graph.RetainDanglingEdgeHistory()
-			break
+		}
+	} else {
+		for _, frame := range archive.Graph {
+			if frame.GetEdge().GetNoEndpointCreation() {
+				graph.RetainDanglingEdgeHistory()
+				break
+			}
 		}
 	}
 	graphcache.EnablePrefixIndex(graph)
@@ -109,31 +164,7 @@ func stageDecodedReceiptWholeStateArchive(
 	if !emptyReceiptStageGraph(graph) {
 		return nil, wholeStateArchiveError("graph configurator populated the staged graph")
 	}
-	// The cache is detached, so no reader can see an intermediate index.
-	// Keep the index healthy for checked local Put replay (implicit endpoint
-	// vertices can coexist with retained causal floors), then require a full
-	// bounded rebuild before returning the candidate.
-	if err := replayReceiptArchiveGraph(ctx, graph, archive.Graph, time.Now()); err != nil {
-		return nil, err
-	}
-	if err := graph.CompleteSearchIndexRecovery(); err != nil {
-		return nil, fmt.Errorf("backup: rebuild staged search index: %w", err)
-	}
-	if err := validateStagedTombstones(ctx, graph, archive.Graph); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	cutoff, ok := archiveHLC(archive.Graph[0].GetHeader().GetCutoffHlc())
-	if !ok {
-		return nil, wholeStateArchiveError("invalid staged HLC cutoff")
-	}
-	return &receiptWholeStateStage{
-		graph: graph, receipts: store, policy: archive.Policy,
-		origins:        append([]dataruntime.OriginState(nil), archive.Origins...),
-		cutoffLocalSeq: archive.Graph[0].GetHeader().GetCutoffLocalSeq(), cutoffHLC: cutoff,
-	}, nil
+	return graph, nil
 }
 
 func emptyReceiptStageGraph(graph *graphcache.GraphCache[string, *pb.Vertex]) bool {
@@ -159,18 +190,33 @@ func emptyReceiptStageGraph(graph *graphcache.GraphCache[string, *pb.Vertex]) bo
 func replayReceiptArchiveGraph(
 	ctx context.Context,
 	graph *graphcache.GraphCache[string, *pb.Vertex],
-	frames []*pb.SnapshotResponse,
+	archive wholeStateArchive,
 	restoreNow time.Time,
 ) error {
 	var vertexBarriers, vertexTombstones archiveVertexFloorCursor
-	body := frames[1 : len(frames)-1]
-	for i, frame := range body {
+	body := archive.Graph[1 : len(archive.Graph)-1]
+	var streamedBarriers, streamedTombstones archiveVertexFloorStream
+	if archive.graphSource != nil {
+		readBarriers, stopBarriers := iter.Pull2(archive.graphSource.Floors(ctx, graphstore.VertexBarrier))
+		readTombstones, stopTombstones := iter.Pull2(archive.graphSource.Floors(ctx, graphstore.VertexTombstone))
+		defer stopBarriers()
+		defer stopTombstones()
+		streamedBarriers.next, streamedTombstones.next = readBarriers, readTombstones
+	}
+	i := -1
+	for frame, err := range archive.body(ctx) {
+		i++
+		if err != nil {
+			return err
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		switch entry := frame.GetEntry().(type) {
 		case *pb.SnapshotResponse_VertexCausalBarrier:
-			vertexBarriers.observe(body[i:])
+			if archive.graphSource == nil {
+				vertexBarriers.observe(body[i:])
+			}
 			item := entry.VertexCausalBarrier
 			ts, _ := archiveHLC(item.GetHlc())
 			if !graph.ApplyVertexCausalBarrierHLC(item.GetKey(), ts) {
@@ -183,7 +229,9 @@ func replayReceiptArchiveGraph(
 				return wholeStateArchiveError("staged edge barrier was rejected")
 			}
 		case *pb.SnapshotResponse_VertexTombstone:
-			vertexTombstones.observe(body[i:])
+			if archive.graphSource == nil {
+				vertexTombstones.observe(body[i:])
+			}
 			item := entry.VertexTombstone
 			ts, _ := archiveHLC(item.GetHlc())
 			expiration := item.GetExpiration().AsTime()
@@ -219,7 +267,19 @@ func replayReceiptArchiveGraph(
 			// barrier or Vertex Delete tombstone. Its snapshot HLC is the
 			// inherited floor, not a new Vertex Put that may clear that floor.
 			barrier := vertexBarriers.get(key)
-			if barrier != nil || vertexTombstones.get(key) != nil {
+			tombstone := vertexTombstones.get(key)
+			if archive.graphSource != nil {
+				var err error
+				barrier, err = streamedBarriers.get(key)
+				if err != nil {
+					return err
+				}
+				tombstone, err = streamedTombstones.get(key)
+				if err != nil {
+					return err
+				}
+			}
+			if barrier != nil || tombstone != nil {
 				if barrier != nil {
 					liveHLC, _ := archiveHLC(item.GetHlc())
 					floorHLC, _ := archiveHLC(barrier.GetVertexCausalBarrier().GetHlc())
@@ -272,6 +332,62 @@ func replayReceiptArchiveGraph(
 			}
 		default:
 			return wholeStateArchiveError("unexpected staged graph frame")
+		}
+	}
+	return errors.Join(streamedBarriers.finish(), streamedTombstones.finish(), ctx.Err())
+}
+
+func (a wholeStateArchive) body(ctx context.Context) iter.Seq2[*pb.SnapshotResponse, error] {
+	if a.graphSource != nil {
+		return a.graphSource.Body(ctx)
+	}
+	return func(yield func(*pb.SnapshotResponse, error) bool) {
+		for _, frame := range a.Graph[1 : len(a.Graph)-1] {
+			if !yield(frame, nil) {
+				return
+			}
+		}
+	}
+}
+
+type archiveVertexFloorStream struct {
+	next  func() (*pb.SnapshotResponse, error, bool)
+	frame *pb.SnapshotResponse
+}
+
+func (s *archiveVertexFloorStream) advance() error {
+	frame, err, ok := s.next()
+	if !ok {
+		s.next = nil
+	}
+	s.frame = frame
+	return err
+}
+
+func (s *archiveVertexFloorStream) get(key string) (*pb.SnapshotResponse, error) {
+	for s.next != nil {
+		if s.frame != nil {
+			cmp := strings.Compare(archiveVertexFloorKey(s.frame), key)
+			if cmp == 0 {
+				return s.frame, nil
+			}
+			if cmp > 0 {
+				break
+			}
+		}
+		if err := s.advance(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+// Drain even when no Vertex matched the floor. The last read verifies the
+// complete section digest before any staged graph can escape.
+func (s *archiveVertexFloorStream) finish() error {
+	for s.next != nil {
+		if err := s.advance(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -343,8 +459,8 @@ func (c *archiveVertexFloorCursor) get(key string) *pb.SnapshotResponse {
 // The replay API treats expired Delete markers as no-ops and returns no
 // outcome. Verify the complete set of retained D4 floors after replay using
 // the identities already checked for uniqueness during archive validation.
-func validateStagedTombstones(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], frames []*pb.SnapshotResponse) error {
-	matches, err := graph.MatchesUniqueReplicationTombstones(ctx, receiptArchiveTombstones(ctx, frames))
+func validateStagedTombstones(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], archive wholeStateArchive) error {
+	matches, err := graph.MatchesUniqueReplicationTombstones(ctx, receiptArchiveTombstones(ctx, archive))
 	if err != nil {
 		return err
 	}
@@ -354,10 +470,14 @@ func validateStagedTombstones(ctx context.Context, graph *graphcache.GraphCache[
 	return nil
 }
 
-func receiptArchiveTombstones(ctx context.Context, frames []*pb.SnapshotResponse) iter.Seq2[graphstore.FloorEntry[string], error] {
+func receiptArchiveTombstones(ctx context.Context, archive wholeStateArchive) iter.Seq2[graphstore.FloorEntry[string], error] {
 	return func(yield func(graphstore.FloorEntry[string], error) bool) {
-		for _, frame := range frames[1 : len(frames)-1] {
+		for frame, err := range archive.body(ctx) {
 			var row graphstore.FloorEntry[string]
+			if err != nil {
+				yield(row, err)
+				return
+			}
 			if err := ctx.Err(); err != nil {
 				yield(row, err)
 				return

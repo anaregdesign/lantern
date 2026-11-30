@@ -70,48 +70,64 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	return s.runtime.graph.MatchesStorageGeneration(ctx, rows, view)
 }
 
-// The snapshot guard has completed the graph-only HLC merge, checked EOF
-// and original authority, and holds the publication gate. No incoming frame
-// was written to the active database during replay. A crash leaves the old
-// state until the complete candidate graph and origin cut publish together.
-func (s *Executor) commitTarpGraphSnapshot(ctx context.Context, check func() error) error {
+type preparedTarpGraphSnapshot struct {
+	target         *graphstore.Generation
+	baseGeneration uint64
+	relay          tarpRelayCut
+}
+
+// prepareTarpGraphSnapshot encodes the completed graph-only replay into an
+// unpublished generation. Snapshot custody and the publication fault still
+// exclude writes while the bounded disk staging runs outside the final latch.
+func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *preparedTarpGraphSnapshot, err error) {
 	if s.runtime.ReceiptsEnabled() {
-		return errors.New("receipt database requires a whole-state Snapshot")
+		return nil, errors.New("receipt database requires a whole-state Snapshot")
 	}
 	r := s.runtime.tarp
 	target, err := r.db.BeginGeneration()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer target.Abort()
+	defer func() {
+		if prepared == nil {
+			target.Abort()
+		}
+	}()
 	rows, err := graphstorage.Rows()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err = s.runtime.graph.WriteStorageGeneration(ctx, rows, target); err != nil {
-		return err
+		return nil, err
 	}
 	origins := s.origins.States()
 	if err = stageTarpOrigins(ctx, target, origins); err != nil {
-		return err
+		return nil, err
 	}
 	base, err := r.inspectSnapshotGraph(ctx, target)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(len(origins)), floor: s.clock.Now(), digest: base.graphDigest}
-	err = target.Apply(func(gen uint64, b graphstore.Writer) error {
+	if err := target.Apply(func(gen uint64, b graphstore.Writer) error {
 		b.Put(tarpServiceKey(gen, tarpRelayManifest), next.encode(r.namespace))
 		return nil
-	})
-	if err != nil {
-		return err
+	}); err != nil {
+		return nil, err
 	}
-	_, err = s.log.CommitPreparedBoundary(base.graphDigest, next.floor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
+	return &preparedTarpGraphSnapshot{target: target, baseGeneration: base.generation, relay: next}, nil
+}
+
+// publishTarpGraphSnapshot runs under the final publication latch. The
+// generation checks its original active revision before selecting the target.
+func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *preparedTarpGraphSnapshot, check func() error) error {
+	r := s.runtime.tarp
+	next := prepared.relay
+	_, err := s.log.CommitPreparedBoundary(next.digest, next.floor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
-		return target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
+		return prepared.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if err := check(); err != nil {
 				return err
 			}
@@ -119,7 +135,7 @@ func (s *Executor) commitTarpGraphSnapshot(ctx context.Context, check func() err
 			if err != nil {
 				return err
 			}
-			if active != base.generation || actual != next {
+			if active != prepared.baseGeneration || actual != next {
 				return errors.New("Tarp snapshot publication cut changed")
 			}
 			return nil
@@ -200,12 +216,22 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 			target.Abort()
 		}
 	}()
-	rows, err := graphstorage.Rows()
-	if err != nil {
-		return nil, cut, err
-	}
-	if err = item.candidate.Graph.WriteStorageGeneration(ctx, rows, target); err != nil {
-		return nil, cut, err
+	if item.candidate.PrepareGraph != nil {
+		item.candidate.Graph, err = item.candidate.PrepareGraph(ctx, target)
+		if err != nil {
+			return nil, cut, err
+		}
+		if item.candidate.Graph == nil || !item.candidate.Graph.StorageBoundTo(target.Database()) {
+			return nil, cut, errors.New("service: prepared receipt graph lacks its target storage binding")
+		}
+	} else {
+		rows, err := graphstorage.Rows()
+		if err != nil {
+			return nil, cut, err
+		}
+		if err = item.candidate.Graph.WriteStorageGeneration(ctx, rows, target); err != nil {
+			return nil, cut, err
+		}
 	}
 	active := item.capture.Receipts
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -20,17 +19,17 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-type searchFallbackObserver struct {
-	testPublicationObserver
-	released chan struct{}
-}
-
-func (o *searchFallbackObserver) OnPublicationGate(category string, _, _, _ time.Duration) {
-	if category == "read_fallback" {
-		select {
-		case o.released <- struct{}{}:
-		default:
-		}
+func TestTarpDiskSearchPublicationWaitIgnoresMutationAdmission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	reader := &tarpDiskSearchReader{}
+	releaseAdmission, err := reader.holdAdmission(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseAdmission()
+	if err := reader.waitForPublication(ctx); err != nil {
+		t.Fatalf("waiting for a derived publisher was blocked by a staged mutation: %v", err)
 	}
 }
 
@@ -77,31 +76,11 @@ func TestTarpDiskSearchWaitsForRefreshOutsideGraphPublication(t *testing.T) {
 			if _, err := runtime.tarp.openDiskSearch(ctx, derived, config); err != nil {
 				t.Fatal(err)
 			}
-			observer := &searchFallbackObserver{released: make(chan struct{}, 1)}
+			observer := &publicationReleaseObserver{category: "read_fallback", released: make(chan struct{}, 1)}
 			executor.WithHotPathMetrics(observer)
 			waiting := publicationReadWaitBarrier(executor, "read_fallback")
-			publishing, release := make(chan struct{}), make(chan struct{})
-			releaseRefresh := sync.OnceFunc(func() { close(release) })
+			releaseRefresh := holdTestSearchPublication(t, ctx, runtime.tarp.diskSearch)
 			defer releaseRefresh()
-			published := make(chan error, 1)
-			go func() {
-				published <- runtime.tarp.diskSearch.publishBase(ctx, func() error {
-					close(publishing)
-					select {
-					case <-release:
-						return nil
-					case <-ctx.Done():
-						return ctx.Err()
-					}
-				})
-			}()
-			select {
-			case <-publishing:
-			case err := <-published:
-				t.Fatalf("refresh stopped before publication: %v", err)
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
 
 			type result struct {
 				response *pb.SearchVerticesResponse
@@ -153,9 +132,6 @@ func TestTarpDiskSearchWaitsForRefreshOutsideGraphPublication(t *testing.T) {
 				t.Fatal("Search did not complete with its own cancellation, deadline or recaptured cut")
 			}
 			releaseRefresh()
-			if err := <-published; err != nil {
-				t.Fatal(err)
-			}
 			if test.code == 0 {
 				hits := got.response.GetHits()
 				if got.err != nil || len(hits) != 1 || hits[0].GetKey() != "docs:current" || hits[0].GetVertex().GetString_() != "current replacement" {

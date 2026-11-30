@@ -110,7 +110,24 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 		cold := bucket.cold
 		if bucket.changes != nil {
 			defer bucket.mu.Unlock()
-			return writeSourceChanges(bucket, rows, snapshot, batch, generation, key)
+			pending, _ := bucket.reader.(*pendingStoredEdgeReader[S, T])
+			if pending != nil && pending.pruneExpired {
+				if err := retireStoredEdgeSources(ctx, rows, snapshot, batch, generation, key, pending.appliedAt, func(id graphstore.SourceID) bool {
+					_, replacing := bucket.changes[id]
+					return replacing
+				}); err != nil {
+					return err
+				}
+			}
+			present := true
+			if pending != nil && pending.created {
+				_, found, err := rows.GetEdge(snapshot, generation, graphstore.EdgeKey[S](key))
+				if err != nil {
+					return err
+				}
+				present = found
+			}
+			return writeSourceChanges(bucket, rows, snapshot, batch, generation, key, present)
 		}
 		bucket.mu.Unlock()
 		if cold {

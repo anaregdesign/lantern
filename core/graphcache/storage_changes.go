@@ -1,9 +1,30 @@
 package graphcache
 
 import (
+	"context"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/tarp"
 )
+
+// retireStoredEdgeSources deletes expired preimages without keeping a full
+// source bucket or a list of expired identities. Explicit replacements in the
+// same row plan update their primary keys and previous order keys separately.
+func retireStoredEdgeSources[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64, key graphstore.EdgeKey[S], cutoff time.Time, replaced func(graphstore.SourceID) bool) error {
+	for row, err := range rows.Sources(ctx, snap, gen, key) {
+		if err != nil {
+			return err
+		}
+		if !cache.IsLiveAt(row.Source.Expiration, cutoff) && !replaced(row.ID) {
+			if err := rows.ReplaceSource(b, gen, key, row.ID, &row.Source, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
 
 // A value loaded from the committed store has a known starting state. Track
 // only changed sources while editing that bucket, including TTL collection.
@@ -35,7 +56,7 @@ func (changes sourceChanges) note(v weightValue, deleted bool) {
 	changes[row.ID] = sourceChange{source: row.Source, deleted: deleted}
 }
 
-func writeSourceChanges[S comparable, T any](w *weight, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64, key graphstore.EdgeKey[S]) error {
+func writeSourceChanges[S comparable, T any](w *weight, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64, key graphstore.EdgeKey[S], present bool) error {
 	edge := graphstore.Edge{HLC: w.lastHLC, LastOrdinal: w.lastOrdinal}
 	for id, change := range w.changes {
 		old, found, err := rows.GetSource(snap, gen, key, id)
@@ -53,5 +74,8 @@ func writeSourceChanges[S comparable, T any](w *weight, rows *graphstore.Rows[S,
 			return err
 		}
 	}
-	return rows.UpdateEdge(b, gen, key, edge)
+	if present {
+		return rows.UpdateEdge(b, gen, key, edge)
+	}
+	return rows.PutEdge(b, gen, key, edge)
 }

@@ -78,7 +78,7 @@ func TestStoredSourceChangesCanBePreparedTwice(t *testing.T) {
 	defer cut.Close()
 	for range 2 {
 		var b tarp.WriteBatch
-		if err := writeSourceChanges(after, r, cut.Snapshot, &b, cut.Generation, k); err != nil || b.Len() != 5 {
+		if err := writeSourceChanges(after, r, cut.Snapshot, &b, cut.Generation, k, true); err != nil || b.Len() != 5 {
 			t.Fatalf("prepare len=%d, err=%v", b.Len(), err)
 		}
 	}

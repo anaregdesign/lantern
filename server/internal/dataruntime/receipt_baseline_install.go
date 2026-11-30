@@ -86,10 +86,13 @@ func (s *Executor) installReceiptBaseline(
 	if err != nil {
 		return fmt.Errorf("service: validate receipt baseline: %w", err)
 	}
-	if incoming == nil || incoming.Graph == nil || incoming.Receipts == nil ||
+	if incoming == nil || (incoming.Graph == nil) == (incoming.PrepareGraph == nil) || incoming.Receipts == nil ||
 		incoming.Policy.Epoch != receiptRuntime.epoch ||
 		incoming.Receipts.PolicyFingerprint() != policyStore.PolicyFingerprint() {
 		return fmt.Errorf("%w: incomplete or mismatched baseline candidate", errReceiptBaselineMarker)
+	}
+	if incoming.PrepareGraph != nil && (incoming.NamespaceFormat == "" || incoming.NamespaceFormat != s.runtime.DataNamespaceFormat()) {
+		return fmt.Errorf("%w: prepared graph namespace mismatch", errReceiptBaselineMarker)
 	}
 	incomingReceipts, err := incoming.Receipts.Snapshot()
 	if err != nil {
@@ -108,6 +111,7 @@ func (s *Executor) installReceiptBaseline(
 			incoming,
 			incomingReceipts,
 			graphFrames,
+			capture.GraphSource,
 		)
 		if err != nil {
 			return err
@@ -175,6 +179,7 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 	incoming *ReceiptBaselineCandidate,
 	incomingReceipts mutationreceipt.Snapshot,
 	graphFrames []*pb.SnapshotResponse,
+	graphSource ReceiptBaselineGraphSource,
 ) (receiptBaselineInstallObservation, preparedReceiptBaselineAttempt, error) {
 	var observed receiptBaselineInstallObservation
 	err := s.withExclusiveCommittedView(func() error {
@@ -252,14 +257,16 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 	activeConfig.ClockHighWater = time.UnixMilli(active.ClockHighWaterMillis)
 	return observed, preparedReceiptBaselineAttempt{
 		capture: ReceiptWholeStateCapture{
-			Policy:   activeConfig,
-			Graph:    graphFrames,
-			Receipts: active,
-			Retired:  retiredSnapshot,
-			Origins:  incoming.Origins,
+			Policy:      activeConfig,
+			Graph:       graphFrames,
+			GraphSource: graphSource,
+			Receipts:    active,
+			Retired:     retiredSnapshot,
+			Origins:     incoming.Origins,
 		},
 		candidate: &ReceiptBaselineCandidate{
 			Graph:          incoming.Graph,
+			PrepareGraph:   incoming.PrepareGraph,
 			Receipts:       activeStore,
 			Retired:        retiredSnapshot,
 			Policy:         activeConfig,

@@ -108,8 +108,8 @@ func TestColdEdgePutMatchesResidentReset(t *testing.T) {
 			if header != wantHeader || header.LastOrdinal != 5 || len(got) != tc.wantSources || !reflect.DeepEqual(got, want) || cold.sum != ordinary.sum {
 				t.Fatalf("stored postimage = %+v %v, sum %v; resident = %+v %v, sum %v", header, got, cold.sum, wantHeader, want, ordinary.sum)
 			}
-			if tc.complete && (cold.cold || cold.changes != nil || cap(cold.values) > 1) {
-				t.Fatalf("complete reset retained the preimage: cold=%t changes=%d capacity=%d", cold.cold, len(cold.changes), cap(cold.values))
+			if cold.cold || cold.changes != nil || cap(cold.values) > tc.wantSources {
+				t.Fatalf("reset retained discarded Sources: cold=%t changes=%d capacity=%d", cold.cold, len(cold.changes), cap(cold.values))
 			}
 			for _, endpoint := range []string{key.Tail, key.Head} {
 				if present := stored.vertices.HasAt(endpoint, now); present == tc.protected {
