@@ -22,7 +22,8 @@ func TestChangesBootstrapRetentionGapAndAdmission(t *testing.T) {
 	log := mutationlog.New(mutationlog.Options{Capacity: 1})
 	t.Cleanup(func() { _ = log.Close() })
 	clock := hlc.New(hlc.NodeID{1}, hlc.Options{})
-	svc := NewExecutor(graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)).WithReplication(log, clock, nil).WithDataNamespace()
+	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
+	svc := NewExecutor(cache).WithReplication(log, clock, nil).WithDataNamespace()
 	options := ChangeServiceOptions{CursorKeys: []ChangeCursorKey{{Version: 1, Key: [32]byte{1}}}, CurrentKeyVersion: 1}
 	handler, err := NewChangeService(svc, options)
 	if err != nil {
@@ -59,7 +60,7 @@ func TestChangesBootstrapRetentionGapAndAdmission(t *testing.T) {
 	if err := handler.watch(context.Background(), &pb.WatchChangesRequest{Projection: pb.ChangeProjection_CHANGE_PROJECTION_IDENTITY, Bootstrap: true}, changeTestSender(func(*pb.WatchChangesResponse) error { t.Fatal("anonymous protected CDC"); return stop })); connect.CodeOf(err) != connect.CodeUnauthenticated {
 		t.Fatal(err)
 	}
-	if _, err := NewChangeService(NewExecutor(svc.cache), options); err == nil {
+	if _, err := NewChangeService(NewExecutor(cache), options); err == nil {
 		t.Fatal("unnamespaced CDC enabled")
 	}
 }

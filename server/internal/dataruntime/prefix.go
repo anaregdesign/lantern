@@ -232,9 +232,9 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 		if graph := s.cleanStoredGraphLocked(); graph != nil && limit != 0 {
 			keys, err = graph.DeleteByPrefixFromCommittedCut(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
 		} else if s.tombstoneTTL > 0 {
-			keys, err = s.cache.DeleteByPrefixHLCCheckedKeysWithPreflight(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
+			keys, err = s.mutations.DeleteByPrefixHLCCheckedKeysWithPreflight(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
 		} else {
-			keys, err = s.cache.DeleteByPrefixKeysWithPreflight(ctx, in.GetPrefix(), int(limit), preflight)
+			keys, err = s.mutations.DeleteByPrefixKeysWithPreflight(ctx, in.GetPrefix(), int(limit), preflight)
 		}
 		if err != nil {
 			return nil, prefixDeleteError(err)
@@ -251,7 +251,7 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 		if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
 			return nil, err
 		}
-		deleted = s.cache.DeleteByPrefix(ctx, in.GetPrefix(), int(limit))
+		deleted = s.mutations.DeleteByPrefix(ctx, in.GetPrefix(), int(limit))
 	}
 	s.metrics.OnScan("DeleteVerticesByPrefix", deleted, time.Since(start))
 	return &pb.DeleteVerticesByPrefixResponse{Deleted: uint64(deleted)}, nil
@@ -335,9 +335,9 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 		}
 		var keys []graphcache.EdgeKey[string]
 		if s.tombstoneTTL > 0 {
-			keys, err = s.cache.DeleteEdgesByPrefixHLCCheckedKeysWithPreflight(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), int(limit), ts, tombExp, preflight)
+			keys, err = s.mutations.DeleteEdgesByPrefixHLCCheckedKeysWithPreflight(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), int(limit), ts, tombExp, preflight)
 		} else {
-			keys, err = s.cache.DeleteEdgesByPrefixKeysWithPreflight(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), int(limit), preflight)
+			keys, err = s.mutations.DeleteEdgesByPrefixKeysWithPreflight(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), int(limit), preflight)
 		}
 		if err != nil {
 			return nil, prefixDeleteError(err)
@@ -354,7 +354,7 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 		if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
 			return nil, err
 		}
-		deleted = s.cache.DeleteEdgesByPrefix(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), int(limit))
+		deleted = s.mutations.DeleteEdgesByPrefix(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), int(limit))
 	}
 	s.metrics.OnScan("DeleteEdgesByPrefix", deleted, time.Since(start))
 	return &pb.DeleteEdgesByPrefixResponse{Deleted: uint64(deleted)}, nil

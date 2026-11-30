@@ -525,7 +525,7 @@ func TestServingRuntimeGraphOnlyPreservesComposition(t *testing.T) {
 	if runtime.GraphCache() != graph || runtime.log != log || runtime.clock != clock {
 		t.Fatal("graph-only runtime replaced an existing state instance")
 	}
-	if primary.cache != graph || primary.log != log || primary.clock != clock ||
+	if primary.cache != graph || primary.mutations != graph || primary.log != log || primary.clock != clock ||
 		primary.runtime != runtime || primary.ledger != nil ||
 		primary.receipts != nil {
 		t.Fatal("primary service did not receive the exact graph-only bundle")
@@ -671,7 +671,7 @@ func TestServingRuntimeDurableFreshRestartCertifiesOneCut(t *testing.T) {
 		primary.replicationCutMu.readCertificate.Load() != certificate || primary.publicReceiptRuntime() != nil {
 		t.Fatalf("snapshot access changed binding or admission: %v", err)
 	}
-	if primary.cache != fresh.graph || primary.log != fresh.log || primary.clock != fresh.clock ||
+	if primary.cache != fresh.graph || primary.mutations != fresh.graph || primary.log != fresh.log || primary.clock != fresh.clock ||
 		primary.origins != fresh.origins || primary.ledger != fresh.receipt.receiptLedger ||
 		primary.runtime != fresh || primary.receipts == nil || primary.receipts.store != fresh.receipt.store || primary.receipts.retired != fresh.receipt.retired {
 		t.Fatal("primary service did not receive the certified durable bundle")

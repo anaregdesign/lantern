@@ -46,16 +46,16 @@ const ServiceName = "graph.v1.LanternService"
 // Canceled / DeadlineExceeded *connect.Error when a client already
 // gave up.
 //
-// The executor depends on the narrow Backend interface (see backend.go); a
-// wire binding maps it to *graphcache.GraphCache in production. Tests can supply
-// a fake without standing up the real cache.
+// NewExecutor binds reads and mutations to the same graph. A ServingRuntime
+// installs its owned GraphCache before any requests are served.
 type Executor struct {
 	edgeCreateHA           bool
 	dataAuthorization      bool
 	securityNow            func() time.Time
 	namespaceFormat        string
 	namespaceCursor        cipher.AEAD
-	cache                  Backend
+	cache                  executorReadBackend
+	mutations              graphMutationBackend
 	runtime                *ServingRuntime
 	scan                   ScanLimits
 	requestPolicies        RequestPolicySource
@@ -207,6 +207,7 @@ type SearchLimits = query.Limits
 func NewExecutor(cache Backend) *Executor {
 	s := &Executor{
 		cache:               cache,
+		mutations:           cache,
 		scan:                defaultScanLimits(),
 		search:              query.New(query.DefaultLimits()),
 		origins:             newOriginStateTracker(),
@@ -1093,7 +1094,7 @@ func (s *Executor) RestoreVertices(ctx context.Context, request *pb.PutVerticesR
 		}
 		items = append(items, graphcache.VertexItem[string, *pb.Vertex]{Key: vertex.GetKey(), Value: vertex, Expiration: expiration})
 	}
-	outcomes := s.cache.PutVerticesWithExpirationHLCOutcomes(items, hlc.Timestamp{})
+	outcomes := s.mutations.PutVerticesWithExpirationHLCOutcomes(items, hlc.Timestamp{})
 	wireOutcomes, err := putOutcomes(outcomes, len(items))
 	if err != nil {
 		return nil, err
@@ -1132,7 +1133,7 @@ func (s *Executor) RestoreEdges(ctx context.Context, request *pb.PutEdgesRequest
 			NoEndpointCreation: s.namespaceFormat != "",
 		})
 	}
-	outcomes := s.cache.PutEdgesWithExpirationHLCOutcomes(items, hlc.Timestamp{})
+	outcomes := s.mutations.PutEdgesWithExpirationHLCOutcomes(items, hlc.Timestamp{})
 	wireOutcomes, err := putOutcomes(outcomes, len(items))
 	if err != nil {
 		return nil, err
@@ -1197,9 +1198,9 @@ func (s *Executor) PutVertices(ctx context.Context, request *pb.PutVerticesReque
 	var outcomes []graphcache.PutOutcome
 	var err error
 	if request.GetIfAbsent() {
-		outcomes, err = s.cache.PutVerticesWithExpirationIfAbsentOutcomesChecked(items, admission)
+		outcomes, err = s.mutations.PutVerticesWithExpirationIfAbsentOutcomesChecked(items, admission)
 	} else {
-		outcomes, err = s.cache.PutVerticesWithExpirationOutcomesChecked(items, admission)
+		outcomes, err = s.mutations.PutVerticesWithExpirationOutcomesChecked(items, admission)
 	}
 	if err != nil {
 		return nil, searchIndexWriteError(err)
@@ -1424,7 +1425,7 @@ func (s *Executor) DeleteVertices(ctx context.Context, in *pb.DeleteVerticesRequ
 			// origin — divergence. Local expiration is best-effort wall clock.
 			return s.deleteLocalVerticesHLCLocked(ctx, mutationOp, ts, tombExp)
 		}
-		outcomes = s.cache.DeleteVerticesOutcomes(in.GetKeys()).Existed()
+		outcomes = s.mutations.DeleteVerticesOutcomes(in.GetKeys()).Existed()
 		deleted, err := checkedDeleteOutcomes(outcomes, len(in.GetKeys()))
 		if err != nil {
 			return nil, err
@@ -1439,7 +1440,7 @@ func (s *Executor) DeleteVertices(ctx context.Context, in *pb.DeleteVerticesRequ
 		if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
 			return nil, err
 		}
-		outcomes = s.cache.DeleteVerticesOutcomes(in.GetKeys()).Existed()
+		outcomes = s.mutations.DeleteVerticesOutcomes(in.GetKeys()).Existed()
 	}
 	deleted, err := checkedDeleteOutcomes(outcomes, len(in.GetKeys()))
 	if err != nil {
@@ -1757,7 +1758,7 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 		if err := s.preflightLocalGraphPutEdgesLocked(in, ts); err != nil {
 			return nil, err
 		}
-		outcomes, err := s.cache.PutEdgesWithExpirationHLCOutcomesChecked(items, ts, admission)
+		outcomes, err := s.mutations.PutEdgesWithExpirationHLCOutcomesChecked(items, ts, admission)
 		if err != nil {
 			return nil, writeError(err)
 		}
@@ -1772,7 +1773,7 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 		}
 		return &pb.PutEdgesResponse{Outcomes: wireOutcomes}, nil
 	}
-	outcomes, err := s.cache.PutEdgesWithExpirationOutcomesChecked(items, admission)
+	outcomes, err := s.mutations.PutEdgesWithExpirationOutcomesChecked(items, admission)
 	if err != nil {
 		return nil, writeError(err)
 	}
@@ -1854,13 +1855,13 @@ func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (
 		if s.tombstoneTTL > 0 {
 			// Share one commit HLC between the tombstone and the logged
 			// mutation (see DeleteVertices for the divergence this closes).
-			rows, err := s.cache.DeleteEdgesHLCDecisionsChecked(keys, ts, tombExp)
+			rows, err := s.mutations.DeleteEdgesHLCDecisionsChecked(keys, ts, tombExp)
 			if err != nil {
 				return nil, writeError(err)
 			}
 			outcomes, accepted = rows.Existed(), rows.AcceptedIndexes()
 		} else {
-			outcomes = s.cache.DeleteEdgesOutcomes(keys).Existed()
+			outcomes = s.mutations.DeleteEdgesOutcomes(keys).Existed()
 			accepted = allAcceptedIndexes(len(keys))
 		}
 		deleted, err := checkedDeleteOutcomes(outcomes, len(keys))
@@ -1877,7 +1878,7 @@ func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (
 		if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
 			return nil, err
 		}
-		outcomes = s.cache.DeleteEdgesOutcomes(keys).Existed()
+		outcomes = s.mutations.DeleteEdgesOutcomes(keys).Existed()
 	}
 	deleted, err := checkedDeleteOutcomes(outcomes, len(keys))
 	if err != nil {
@@ -1983,7 +1984,7 @@ func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdg
 		}
 		return &pb.DeleteEdgeContributionsResponse{Deleted: deleted, Existed: existed}, nil
 	}
-	rows, err := s.cache.DeleteEdgeContributionsHLCDecisionsChecked(keys, ts, tombExp)
+	rows, err := s.mutations.DeleteEdgeContributionsHLCDecisionsChecked(keys, ts, tombExp)
 	if err != nil {
 		return nil, writeError(err)
 	}
