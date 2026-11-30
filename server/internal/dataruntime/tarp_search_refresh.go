@@ -233,11 +233,11 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	if certified && reader.badBase.Load() == selected {
 		reader.base.CompareAndSwap(selected, nil)
 		reader.badBase.CompareAndSwap(selected, nil)
-		return w.rebuild(rebuildCtx, input, w.active)
+		return w.rebuild(rebuildCtx, input, ref.ID)
 	}
 	if !certified {
 		reader.base.Store(nil)
-		return w.rebuild(rebuildCtx, input, w.active)
+		return w.rebuild(rebuildCtx, input, ref.ID)
 	}
 	if input.changeCut.first <= ref.Source.Sequence {
 		// Reclamation may have stopped at the previous attempt deadline.
@@ -324,13 +324,13 @@ func (w *tarpSearchRefresh) resolvePending(ctx context.Context, graph *graphstor
 	return nil
 }
 
-func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInput, old uint64) error {
+func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInput, selectedID uint64) error {
 	if w.pending != 0 {
 		// Preserve a finite amount of staging after ambiguous selection or
 		// retirement. Do not allocate another generation until it is resolved.
 		return search.ErrIndexIncomplete
 	}
-	id, err := reserveTarpSearchBase(ctx, w.derived)
+	id, err := reserveTarpSearchBase(ctx, w.derived, selectedID)
 	if err != nil {
 		return err
 	}
@@ -349,7 +349,7 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInp
 		if err != nil {
 			return err
 		}
-		w.active, w.pending = id, old
+		w.active, w.pending = id, w.active
 		reader.base.Store(selected)
 		return nil
 	}); err != nil {
