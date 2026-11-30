@@ -890,6 +890,61 @@ func TestLanternService_PutEdge_Replaces(t *testing.T) {
 	}
 }
 
+func TestPutEdgesAdmissionOrderAndApplicationAcrossClockModes(t *testing.T) {
+	for _, replicated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replicated=%t", replicated), func(t *testing.T) {
+			ctx := t.Context()
+			graph := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
+			svc := NewExecutor(graph)
+			var log *mutationlog.Log
+			if replicated {
+				log = mutationlog.New(mutationlog.Options{Capacity: 16})
+				t.Cleanup(func() { _ = log.Close() })
+				svc.WithReplication(log, hlc.New(hlc.NodeID{1}, hlc.Options{}), nil)
+			}
+			request := &pb.PutEdgesRequest{Edges: []*pb.Edge{
+				{Tail: "a", Head: "b", Weight: 3},
+				{Tail: "a", Head: "b", Weight: 5, Expiration: timestamppb.New(time.Now().Add(-time.Hour))},
+			}}
+			for _, tc := range []struct {
+				limits CapacityLimits
+				reject string
+			}{
+				{CapacityLimits{MaxVertices: 1, MaxEdges: 1}, "LANTERN_MAX_VERTICES"},
+				{CapacityLimits{MaxVertices: 4, MaxEdges: 1}, "LANTERN_MAX_EDGES"},
+			} {
+				svc.WithCapacityLimits(tc.limits)
+				response, err := svc.PutEdges(ctx, request)
+				if response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), tc.reject) {
+					t.Fatalf("admission rejected in the wrong order: %v, %v", response, err)
+				}
+			}
+			if log != nil && len(log.RetainedEntries()) != 0 {
+				t.Fatal("capacity refusals appended a mutation")
+			}
+			svc.WithCapacityLimits(CapacityLimits{MaxVertices: 4, MaxEdges: 2})
+			response, err := svc.PutEdges(ctx, request)
+			want := []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE, pb.PutOutcome_PUT_OUTCOME_EXPIRED}
+			if err != nil || !slices.Equal(response.GetOutcomes(), want) {
+				t.Fatalf("PutEdges outcomes = %v, %v", response, err)
+			}
+			if log != nil && len(log.RetainedEntries()) != 1 {
+				t.Fatalf("PutEdges published %d records for one batch", len(log.RetainedEntries()))
+			}
+			if _, err := svc.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "a", Head: "b"}); connect.CodeOf(err) != connect.CodeNotFound {
+				t.Fatalf("expired overwrite left a live Edge: %v", err)
+			}
+			svc.WithCapacityLimits(CapacityLimits{MaxVertices: 1, MaxEdges: 1})
+			svc.replicationCutMu.Lock()
+			svc.markReceiptCommitFaultLocked()
+			svc.replicationCutMu.Unlock()
+			if _, err := svc.PutEdges(ctx, request); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("capacity masked the publication fault: %v", err)
+			}
+		})
+	}
+}
+
 func TestLanternService_EdgeWritesRejectNonFiniteSourceBeforePublication(t *testing.T) {
 	for _, weight := range []struct {
 		name  string

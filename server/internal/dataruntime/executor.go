@@ -1728,6 +1728,18 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 		})
 	}
 	admission := s.edgePutAdmission(ctx, items)
+	s.replicationCutMu.Lock()
+	defer s.replicationCutMu.Unlock()
+	if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
+		return nil, err
+	}
+	if err := s.checkEdgeEndpointCapacity(len(items), s.dataAuthorization); err != nil {
+		return nil, err
+	}
+	if err := s.checkEdgeCapacity(len(items)); err != nil {
+		return nil, err
+	}
+
 	// PutEdges*WithExpiration takes the cache write lock once for the whole
 	// batch, so concurrent GetEdge readers never observe a transient NotFound
 	// between the per-edge delete and add. When replication is enabled the
@@ -1738,18 +1750,6 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 	// (docs/replication.md "Higher HLC wins"). The non-replicated path (clock
 	// nil) keeps the cheaper watermark-free method.
 	if s.clock != nil {
-		s.replicationCutMu.Lock()
-		defer s.replicationCutMu.Unlock()
-		if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
-			return nil, err
-		}
-		// The capacity decision shares the Snapshot-fault gate with apply.
-		if err := s.checkEdgeEndpointCapacity(len(items), s.dataAuthorization); err != nil {
-			return nil, err
-		}
-		if err := s.checkEdgeCapacity(len(items)); err != nil {
-			return nil, err
-		}
 		if err := s.prepareLocalMutationLocked(); err != nil {
 			return nil, err
 		}
@@ -1771,28 +1771,16 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 			}
 		}
 		return &pb.PutEdgesResponse{Outcomes: wireOutcomes}, nil
-	} else {
-		s.replicationCutMu.Lock()
-		defer s.replicationCutMu.Unlock()
-		if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
-			return nil, err
-		}
-		if err := s.checkEdgeEndpointCapacity(len(items), s.dataAuthorization); err != nil {
-			return nil, err
-		}
-		if err := s.checkEdgeCapacity(len(items)); err != nil {
-			return nil, err
-		}
-		outcomes, err := s.cache.PutEdgesWithExpirationOutcomesChecked(items, admission)
-		if err != nil {
-			return nil, writeError(err)
-		}
-		wireOutcomes, err := putOutcomes(outcomes, len(in))
-		if err != nil {
-			return nil, err
-		}
-		return &pb.PutEdgesResponse{Outcomes: wireOutcomes}, nil
 	}
+	outcomes, err := s.cache.PutEdgesWithExpirationOutcomesChecked(items, admission)
+	if err != nil {
+		return nil, writeError(err)
+	}
+	wireOutcomes, err := putOutcomes(outcomes, len(in))
+	if err != nil {
+		return nil, err
+	}
+	return &pb.PutEdgesResponse{Outcomes: wireOutcomes}, nil
 }
 
 func (s *Executor) DeleteEdge(ctx context.Context, in *pb.DeleteEdgeRequest) (*pb.DeleteEdgeResponse, error) {
