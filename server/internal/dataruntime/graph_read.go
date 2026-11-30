@@ -171,7 +171,7 @@ func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit i
 	}
 	n := 0
 	for interval := range r.scope.RangesFrom(prefix, graphcache.RangeCursor{Key: after}, false, reverse) {
-		for row, err := range r.rows.LiveVertexRange(ctx, r.cut.Snapshot, r.cut.Generation, interval.Lower, interval.Upper, nil, reverse, keysOnly, r.now) {
+		for row, err := range r.rows.LiveVertexRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, keysOnly, r.now) {
 			if err != nil {
 				return false, graphReadError(err)
 			}
@@ -210,7 +210,7 @@ func (r graphRead) edgePage(ctx context.Context, tailPrefix, headPrefix, afterTa
 func (r graphRead) scopedEdges(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string) iter.Seq2[graphstore.FoldedEdge[string], error] {
 	return func(yield func(graphstore.FoldedEdge[string], error) bool) {
 		for tails := range r.scope.RangesFrom(tailPrefix, graphcache.RangeCursor{Key: afterTail, Inclusive: true}, true, false) {
-			for tail, err := range r.rows.EdgeTailsRange(ctx, r.cut.Snapshot, r.cut.Generation, tails.Lower, tails.Upper) {
+			for tail, err := range r.rows.EdgeTailsRange(ctx, r.cut.Rows(), tails.Lower, tails.Upper) {
 				if err != nil {
 					yield(graphstore.FoldedEdge[string]{}, err)
 					return
@@ -223,7 +223,7 @@ func (r graphRead) scopedEdges(ctx context.Context, tailPrefix, headPrefix, afte
 					cursor.Key = afterHead
 				}
 				for heads := range r.scope.RangesFrom(headPrefix, cursor, true, false) {
-					for head, err := range r.rows.EdgeHeadsRange(ctx, r.cut.Snapshot, r.cut.Generation, tail, heads.Lower, heads.Upper, nil) {
+					for head, err := range r.rows.EdgeHeadsRange(ctx, r.cut.Rows(), tail, heads.Lower, heads.Upper, nil) {
 						if err != nil {
 							yield(graphstore.FoldedEdge[string]{}, err)
 							return

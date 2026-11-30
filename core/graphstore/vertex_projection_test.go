@@ -47,7 +47,7 @@ func TestVertexProjectionTracksExpiryAndValidatesReopen(t *testing.T) {
 	checkKeys := func(s *tarp.Snapshot, want []string) {
 		t.Helper()
 		var n int
-		for entry, err := range rows.LiveVertexRange(t.Context(), s, 1, "", "", nil, false, true, now) {
+		for entry, err := range rows.LiveVertexRange(t.Context(), GenerationRows{&generationCut{snapshot: s, generation: 1}}, "", "", nil, false, true, now) {
 			if err != nil || n >= len(want) || entry.Key != want[n] || entry.Vertex.Value != "" {
 				t.Fatalf("projected row %d = %+v, err=%v", n, entry, err)
 			}
