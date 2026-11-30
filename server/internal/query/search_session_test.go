@@ -3,6 +3,8 @@ package query
 import (
 	"crypto/sha256"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,6 +107,36 @@ func TestSearchSessionStore(t *testing.T) {
 		}
 	})
 
+	t.Run("QueuedPageCanBeEvictedBeforeCloning", func(t *testing.T) {
+		store, now := newStore(1, 10, 1<<20)
+		hash := sha256.Sum256([]byte("request"))
+		cursor, admitted, err := store.create(hash, "config", hits(3), false, 1)
+		if err != nil || !admitted {
+			t.Fatalf("create: admitted=%t err=%v", admitted, err)
+		}
+		sampled := make(chan struct{})
+		signal := sync.OnceFunc(func() { close(sampled) })
+		store.now = func() time.Time {
+			signal()
+			return *now
+		}
+		store.pageCloneMu.Lock()
+		pageErr := make(chan error, 1)
+		go func() {
+			_, _, _, _, err := store.page(cursor, hash, "config", 1)
+			pageErr <- err
+		}()
+		<-sampled
+		_, admitted, err = store.create(hash, "config", hits(3), false, 1)
+		store.pageCloneMu.Unlock()
+		if err != nil || !admitted {
+			t.Fatalf("replacement: admitted=%t err=%v", admitted, err)
+		}
+		if err := <-pageErr; !errors.Is(err, errSearchCursorStale) {
+			t.Fatalf("queued page after eviction: %v", err)
+		}
+	})
+
 	t.Run("OversizedSnapshotIsNotAdmitted", func(t *testing.T) {
 		store, _ := newStore(4, 10, 1)
 		hash := sha256.Sum256([]byte("request"))
@@ -146,6 +178,113 @@ func TestSearchSessionStore(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestConcurrentSearchPagesSurviveEviction(t *testing.T) {
+	store := newSearchSessionStore(Limits{CursorTTL: time.Minute, MaxSessions: 1, MaxSessionHits: 8, MaxSessionBytes: 1 << 20})
+	store.now = func() time.Time { return time.Unix(1000, 0) }
+	hash := sha256.Sum256([]byte("paged query"))
+	input := make([]*pb.SearchHit, 5)
+	for i := range input {
+		input[i] = &pb.SearchHit{Vertex: &pb.Vertex{Value: &pb.Vertex_Bytes{Bytes: []byte{byte(i)}}}}
+	}
+	cursor, ok, err := store.create(hash, "config", input, true, 1)
+	if err != nil || !ok {
+		t.Fatalf("create: admitted=%t err=%v", ok, err)
+	}
+	const readers = 8
+	var pages [readers][]*pb.SearchHit
+	var ready, done sync.WaitGroup
+	ready.Add(readers)
+	raceEviction := make(chan struct{})
+	for i := range readers {
+		done.Go(func() {
+			page, next, truncated, limited, err := store.page(cursor, hash, "config", 2)
+			pages[i] = page
+			if err != nil || len(page) != 2 || len(next) == 0 || !truncated || !limited {
+				t.Errorf("admitted page: hits=%d next=%d flags=%t/%t err=%v", len(page), len(next), truncated, limited, err)
+				ready.Done()
+				return
+			}
+			// Each response owns the nested bytes even while peers clone the same page.
+			page[0].Vertex.GetBytes()[0] = byte(10 + i)
+			ready.Done()
+			<-raceEviction
+			tail, next, truncated, limited, err := store.page(next, hash, "config", 2)
+			switch {
+			case errors.Is(err, errSearchCursorStale):
+				if tail != nil || next != nil || truncated || limited {
+					t.Errorf("evicted page returned data or continuation flags")
+				}
+			case err != nil || len(tail) != 2 || len(next) != 0 || !truncated || !limited ||
+				tail[0].Vertex.GetBytes()[0] != 3 || tail[1].Vertex.GetBytes()[0] != 4:
+				t.Errorf("tail admitted before eviction: hits=%v next=%d flags=%t/%t err=%v", tail, len(next), truncated, limited, err)
+			}
+		})
+	}
+	ready.Wait()
+	close(raceEviction)
+	_, ok, err = store.create(hash, "config", input, false, 1)
+	done.Wait()
+	if err != nil || !ok {
+		t.Fatalf("replacement: admitted=%t err=%v", ok, err)
+	}
+	for i, page := range pages {
+		if len(page) != 2 || page[0].Vertex.GetBytes()[0] != byte(10+i) || page[1].Vertex.GetBytes()[0] != 2 {
+			t.Fatalf("reader %d lost its own page after eviction: %v", i, page)
+		}
+	}
+	if _, _, _, _, err := store.page(cursor, hash, "config", 2); !errors.Is(err, errSearchCursorStale) {
+		t.Fatalf("old cursor after replacement: %v", err)
+	}
+}
+
+// One session at a time fits in the LRU. Pages already admitted can finish
+// while the writer evicts their session and publishes its next signed cursor.
+func BenchmarkSearchPageWithEviction(b *testing.B) {
+	store := newSearchSessionStore(Limits{CursorTTL: time.Hour, MaxSessions: 1, MaxSessionHits: 64, MaxSessionBytes: 4 << 20})
+	input := make([]*pb.SearchHit, 64)
+	for i := range input {
+		input[i] = &pb.SearchHit{Vertex: &pb.Vertex{Value: &pb.Vertex_Bytes{Bytes: make([]byte, 32<<10)}}}
+	}
+	hash := sha256.Sum256([]byte("paged query"))
+	var current atomic.Pointer[[]byte]
+	replace := func() {
+		cursor, ok, err := store.create(hash, "config", input, false, 1)
+		if err != nil || !ok {
+			b.Fatalf("replacement: admitted=%t err=%v", ok, err)
+		}
+		current.Store(&cursor)
+	}
+	replace()
+	const readers = 8
+	var done sync.WaitGroup
+	start := make(chan struct{})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for worker := range readers {
+		done.Go(func() {
+			<-start
+			for i := worker; i < b.N; i += readers {
+				for {
+					hits, _, _, _, err := store.page(*current.Load(), hash, "config", 8)
+					if errors.Is(err, errSearchCursorStale) {
+						continue
+					}
+					if err != nil || len(hits) != 8 {
+						b.Errorf("page: hits=%d err=%v", len(hits), err)
+						return
+					}
+					break
+				}
+			}
+		})
+	}
+	close(start)
+	for i := 0; i < b.N; i += 16 {
+		replace()
+	}
+	done.Wait()
 }
 
 func FuzzSearchCursorDecode(f *testing.F) {

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +34,8 @@ var (
 // scenario mutates the index hundreds of times per second, which would make a
 // strict cursor stale between virtually every pair of pages (#1065).
 type searchSessionStore struct {
-	mu sync.Mutex
+	mu          sync.Mutex
+	pageCloneMu sync.Mutex
 
 	sessions map[string]*list.Element
 	lru      *list.List
@@ -49,6 +51,7 @@ type searchSessionStore struct {
 	now                 func() time.Time
 }
 
+// Entries and their owned hit payloads are immutable after insertion.
 type searchSessionEntry struct {
 	id          string
 	requestHash [32]byte
@@ -176,33 +179,51 @@ func (s *searchSessionStore) page(cursor []byte, requestHash [32]byte, configFin
 		return nil, nil, false, false, fmt.Errorf("%w: cursor expired", errSearchCursorStale)
 	}
 
+	hits, more, limited, err := s.clonePage(payload, requestHash, now, limit)
+	if err != nil {
+		return nil, nil, false, false, err
+	}
+	if more {
+		payload.Offset += len(hits)
+		next, err = s.encode(payload)
+		if err != nil {
+			return nil, nil, false, false, err
+		}
+	}
+	return hits, next, more || limited, limited, nil
+}
+
+// Acquire the clone slot before retaining any hit pointers. Queued readers
+// keep no evicted sessions alive, and create/remove never wait for a clone.
+func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash [32]byte, now time.Time, limit int) (hits []*pb.SearchHit, more, limited bool, err error) {
+	s.pageCloneMu.Lock()
+	defer s.pageCloneMu.Unlock()
+
 	s.mu.Lock()
 	s.purgeExpiredLocked(now)
 	element, ok := s.sessions[payload.SessionID]
 	if !ok {
 		s.mu.Unlock()
-		return nil, nil, false, false, fmt.Errorf("%w: session evicted or expired", errSearchCursorStale)
+		return nil, false, false, fmt.Errorf("%w: session evicted or expired", errSearchCursorStale)
 	}
 	entry := element.Value.(*searchSessionEntry)
 	if entry.requestHash != requestHash || entry.expiresAt.UnixNano() != payload.ExpiresUnixNano || payload.Offset <= 0 || payload.Offset >= len(entry.hits) {
 		s.mu.Unlock()
-		return nil, nil, false, false, fmt.Errorf("%w: session position mismatch", errSearchCursorInvalid)
+		return nil, false, false, fmt.Errorf("%w: session position mismatch", errSearchCursorInvalid)
 	}
 	start := payload.Offset
 	end := min(start+limit, len(entry.hits))
-	hits = cloneSearchHits(entry.hits[start:end])
+	// Pin just this page. Eviction can release all its other hits during cloning.
+	hits = slices.Clone(entry.hits[start:end])
 	limited = entry.limited
+	more = end < len(entry.hits)
 	s.lru.MoveToFront(element)
-	if end < len(entry.hits) {
-		next, err = s.encode(s.payload(entry, end, configFingerprint))
-		if err != nil {
-			s.mu.Unlock()
-			return nil, nil, false, false, err
-		}
-	}
-	truncated = end < len(entry.hits) || entry.limited
 	s.mu.Unlock()
-	return hits, next, truncated, limited, nil
+
+	for i, hit := range hits {
+		hits[i] = proto.Clone(hit).(*pb.SearchHit)
+	}
+	return hits, more, limited, nil
 }
 
 func (s *searchSessionStore) payload(entry *searchSessionEntry, offset int, configFingerprint string) searchCursorPayload {
