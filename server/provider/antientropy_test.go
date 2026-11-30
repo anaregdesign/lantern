@@ -22,7 +22,7 @@ func TestSearchCertifiedAntiEntropyUsesExactPumpAndEffectiveFingerprint(t *testi
 	if err := f.search.runtime.ApplyOperationalPolicy(*next); err != nil {
 		t.Fatal(err)
 	}
-	driver, err := NewSearchCertifiedAntiEntropyDriver(PeerConfig{}, nil, ReplicationConfig{}, AntiEntropyConfig{}, nil, f.primary, f.cache, pump, nil, nil, f.installer, f.certified, f.manager, f.search, witness)
+	driver, err := NewSearchCertifiedAntiEntropyDriver(PeerConfig{}, nil, ReplicationConfig{}, AntiEntropyConfig{}, nil, f.primary, f.cache, pump, nil, nil, nil, f.installer, f.certified, f.manager, f.search, witness)
 	if err != nil || !driver.UsesPump(pump) || driver.SearchConfigFingerprint() != f.recoveredFP ||
 		pump.SearchConfigFingerprint() != f.recoveredFP || !f.search.runtime.owner.Status().PendingRestart {
 		t.Fatal("anti-entropy did not retain the actual effective Search/Pump pair", err)
@@ -30,7 +30,7 @@ func TestSearchCertifiedAntiEntropyUsesExactPumpAndEffectiveFingerprint(t *testi
 	if err := f.search.runtime.owner.Restart(f.search.runtime.owner.Status().Desired); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewSearchCertifiedAntiEntropyDriver(PeerConfig{}, nil, ReplicationConfig{}, AntiEntropyConfig{}, nil, f.primary, f.cache, pump, nil, nil, f.installer, f.certified, f.manager, f.search, witness); err == nil {
+	if _, err := NewSearchCertifiedAntiEntropyDriver(PeerConfig{}, nil, ReplicationConfig{}, AntiEntropyConfig{}, nil, f.primary, f.cache, pump, nil, nil, nil, f.installer, f.certified, f.manager, f.search, witness); err == nil {
 		t.Fatal("stale Search installation constructed anti-entropy")
 	}
 }
@@ -68,7 +68,7 @@ func TestSearchCertifiedAntiEntropyRefusesEqualFingerprintForeignPump(t *testing
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := tc.fixture
-			if _, err := NewSearchCertifiedAntiEntropyDriver(PeerConfig{}, nil, ReplicationConfig{}, AntiEntropyConfig{}, nil, v.primary, v.cache, tc.pump, nil, nil, v.installer, v.certified, v.manager, v.search, tc.witness); err == nil {
+			if _, err := NewSearchCertifiedAntiEntropyDriver(PeerConfig{}, nil, ReplicationConfig{}, AntiEntropyConfig{}, nil, v.primary, v.cache, tc.pump, nil, nil, nil, v.installer, v.certified, v.manager, v.search, tc.witness); err == nil {
 				t.Fatal("foreign anti-entropy composition accepted")
 			}
 		})

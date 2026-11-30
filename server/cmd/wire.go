@@ -7,7 +7,10 @@ import (
 	"context"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/listenerlaunch"
+	"github.com/anaregdesign/lantern/server/metrics"
 	"github.com/anaregdesign/lantern/server/provider"
+	"github.com/anaregdesign/lantern/server/readiness"
+	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/lantern/server/service"
 	"github.com/google/wire"
 )
@@ -71,8 +74,9 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 		provider.WireDomainMetrics,
 		provider.WireCacheGCHooks,
 		provider.NewServingReadinessGate,
-		provider.NewPumpMetrics,
-		provider.NewAntiEntropyMetrics,
+		wire.Bind(new(replication.Metrics), new(*metrics.DomainMetrics)),
+		wire.Bind(new(replication.AntiEntropyMetrics), new(*metrics.DomainMetrics)),
+		wire.Bind(new(replication.LifecycleObserver), new(*readiness.Gate)),
 		provider.NewListener,
 		provider.NewPrometheusRegistry,
 		provider.NewPrometheusInterceptor,

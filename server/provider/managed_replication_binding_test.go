@@ -140,7 +140,7 @@ func TestManagedReplicationBindingIdentityAndInvalidBootstrap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := NewManagedReplicationRuntime(t.Context(), manager, config.Peer, config.AntiEntropy, nil, config.Replication, nil, primary, foreign.GraphCache(), nil, nil, nil, installer, runtime, search); err == nil {
+		if _, err := NewManagedReplicationRuntime(t.Context(), manager, config.Peer, config.AntiEntropy, nil, config.Replication, nil, primary, foreign.GraphCache(), nil, nil, nil, nil, installer, runtime, search); err == nil {
 			t.Fatal("foreign graph cache accepted")
 		}
 		// An exact replay is intentionally a no-op. Stage a real successor

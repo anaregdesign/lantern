@@ -25,10 +25,13 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	client "github.com/anaregdesign/lantern/sdks/go"
+	domainmetrics "github.com/anaregdesign/lantern/server/metrics"
 	"github.com/anaregdesign/lantern/server/provider"
 	"github.com/anaregdesign/lantern/server/readiness"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/lantern/server/service"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -699,10 +702,10 @@ func (n *pumpNode) startPump(ctx context.Context, t *testing.T, peers []string) 
 }
 
 func (n *pumpNode) startPumpWithMetrics(ctx context.Context, t *testing.T, peers []string, metrics replication.Metrics) {
-	n.startPumpWithMetricsAndTransport(ctx, t, peers, metrics, nil)
+	n.startPumpWithObservers(ctx, t, peers, metrics, nil)
 }
 
-func (n *pumpNode) startPumpWithMetricsAndTransport(ctx context.Context, t *testing.T, peers []string, metrics replication.Metrics, transport *replication.PeerTransport) {
+func (n *pumpNode) startPumpWithObservers(ctx context.Context, t *testing.T, peers []string, metrics replication.Metrics, lifecycle replication.LifecycleObserver) {
 	t.Helper()
 	p := replication.NewPump(replication.Config{
 		NodeID:                  n.nodeID,
@@ -712,7 +715,7 @@ func (n *pumpNode) startPumpWithMetricsAndTransport(ctx context.Context, t *test
 		HTTPClient:              h2cClient(),
 		SearchConfigFingerprint: n.svc.SearchConfigFingerprint(),
 		Metrics:                 metrics,
-		PeerTransport:           transport,
+		Lifecycle:               lifecycle,
 	}, n.svc, replication.NewGraphOnlySnapshotInstaller(n.svc, n.cache, graphSnapshotSpoolConfig(t)))
 	n.pump = p
 	pumpCtx, cancel := context.WithCancel(ctx)
@@ -731,32 +734,15 @@ func (n *pumpNode) startPumpWithMetricsAndTransport(ctx context.Context, t *test
 	})
 }
 
-type observedSearchConfigMetrics struct {
-	gate         *readiness.Gate
-	observations chan bool
-	snapshots    atomic.Int32
-}
+type snapshotCountMetrics struct{ snapshots atomic.Int32 }
 
-func (m *observedSearchConfigMetrics) OnPumpConnect(peer string) {
-	m.gate.OnPumpConnect(peer)
-}
-func (m *observedSearchConfigMetrics) OnPumpDisconnect(peer, reason string) {
-	m.gate.OnPumpDisconnect(peer, reason)
-}
-func (m *observedSearchConfigMetrics) OnPumpApply(peer string) { m.gate.OnPumpApply(peer) }
-func (m *observedSearchConfigMetrics) OnPumpDropSelfEcho(peer string) {
-	m.gate.OnPumpDropSelfEcho(peer)
-}
-func (m *observedSearchConfigMetrics) OnPumpSnapshotReplayed(peer string, vertices, edges uint64, duration time.Duration) {
+func (*snapshotCountMetrics) OnPumpConnect(string)            {}
+func (*snapshotCountMetrics) OnPumpDisconnect(string, string) {}
+func (*snapshotCountMetrics) OnPumpApply(string)              {}
+func (*snapshotCountMetrics) OnPumpDropSelfEcho(string)       {}
+func (*snapshotCountMetrics) OnSearchConfig(string, bool)     {}
+func (m *snapshotCountMetrics) OnPumpSnapshotReplayed(string, uint64, uint64, time.Duration) {
 	m.snapshots.Add(1)
-	m.gate.OnPumpSnapshotReplayed(peer, vertices, edges, duration)
-}
-func (m *observedSearchConfigMetrics) OnSearchConfig(peer string, matched bool) {
-	m.gate.OnSearchConfig(peer, matched)
-	select {
-	case m.observations <- matched:
-	default:
-	}
 }
 
 // waitForVertex polls cache.GetVertex until the key appears or the
@@ -2277,44 +2263,58 @@ func TestPeerPump_ForgedDeleteDeadlineRejectedAcrossWire(t *testing.T) {
 	}
 }
 
-func TestPeerPump_SearchConfigMismatchBlocksReadiness(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+func TestPeerPump_SearchConfigReadiness(t *testing.T) {
+	for _, telemetry := range []bool{false, true} {
+		for _, matched := range []bool{false, true} {
+			t.Run(fmt.Sprintf("metrics=%t/match=%t", telemetry, matched), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				primary := newPumpNodeWithSearch(t, hlc.NodeID{0xE1}, 1024, true)
+				follower := newPumpNodeWithSearch(t, hlc.NodeID{0xE2}, 1024, matched)
+				if _, err := primary.sdk.PutVertex(ctx, "search-proof", "graph still converges", time.Hour); err != nil {
+					t.Fatal(err)
+				}
+				status, err := newReplicationRawClient(t, primary.url).PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				remote := status.Msg.GetSearchConfigFingerprint()
+				if remote == "" || remote != primary.svc.SearchConfigFingerprint() || (remote == follower.svc.SearchConfigFingerprint()) != matched {
+					t.Fatalf("peer fingerprint %q, primary %q, follower %q", remote, primary.svc.SearchConfigFingerprint(), follower.svc.SearchConfigFingerprint())
+				}
 
-	primary := newPumpNodeWithSearch(t, hlc.NodeID{0xE1}, 1024, true)
-	follower := newPumpNodeWithSearch(t, hlc.NodeID{0xE2}, 1024, false)
-	if _, err := primary.sdk.PutVertex(ctx, "mismatch-proof", "graph still converges", time.Hour); err != nil {
-		t.Fatalf("primary PutVertex: %v", err)
-	}
-
-	peerStatus, err := newReplicationRawClient(t, primary.url).PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{}))
-	if err != nil {
-		t.Fatalf("PeerStatus: %v", err)
-	}
-	remoteFingerprint := peerStatus.Msg.GetSearchConfigFingerprint()
-	if remoteFingerprint == "" || remoteFingerprint != primary.svc.SearchConfigFingerprint() {
-		t.Fatalf("peer search fingerprint = %q, primary = %q", remoteFingerprint, primary.svc.SearchConfigFingerprint())
-	}
-	if remoteFingerprint == follower.svc.SearchConfigFingerprint() {
-		t.Fatal("positions mismatch produced identical search fingerprints")
-	}
-
-	gate := readiness.NewGate(100, true, nil)
-	metrics := &observedSearchConfigMetrics{gate: gate, observations: make(chan bool, 1)}
-	follower.startPumpWithMetrics(ctx, t, []string{primary.url}, metrics)
-	select {
-	case matched := <-metrics.observations:
-		if matched {
-			t.Fatal("pump reported mismatched search configs as compatible")
+				registry := prometheus.NewRegistry()
+				var metrics replication.Metrics
+				if telemetry {
+					metrics = domainmetrics.New(registry, domainmetrics.Options{})
+				}
+				gate := readiness.NewGate(100, true, nil)
+				follower.startPumpWithObservers(ctx, t, []string{primary.url}, metrics, gate)
+				if !waitForVertex(t, follower.cache, "search-proof", 3*time.Second) {
+					t.Fatal("graph replication did not converge")
+				}
+				if got := gate.Ready(); got != matched {
+					t.Fatalf("readiness after handshake = %t, want %t", got, matched)
+				}
+				// The completed handshake must also have bootstrapped a mismatched peer.
+				gate.SetSearchConfig(primary.url, true)
+				if !gate.Ready() {
+					t.Fatal("readiness did not recover when the search configurations agreed")
+				}
+				if telemetry {
+					scrape := httptest.NewRecorder()
+					promhttp.HandlerFor(registry, promhttp.HandlerOpts{}).ServeHTTP(scrape, httptest.NewRequest(http.MethodGet, "/", nil))
+					want := 0
+					if matched {
+						want = 1
+					}
+					wantGauge := fmt.Sprintf("lantern_search_config_match{peer=%q} %d", primary.url, want)
+					if !strings.Contains(scrape.Body.String(), wantGauge+"\n") {
+						t.Fatalf("missing telemetry sample %q", wantGauge)
+					}
+				}
+			})
 		}
-	case <-ctx.Done():
-		t.Fatal("pump did not publish search config comparison")
-	}
-	if !waitForVertex(t, follower.cache, "mismatch-proof", 3*time.Second) {
-		t.Fatal("graph replication stopped on a search config mismatch")
-	}
-	if gate.Ready() {
-		t.Fatal("heterogeneous search config masqueraded as ready")
 	}
 }
 
@@ -2380,9 +2380,7 @@ func TestPeerPump_GapRecoverySnapshot(t *testing.T) {
 	}
 
 	follower := newPumpNode(t, hlc.NodeID{0xA2})
-	metrics := &observedSearchConfigMetrics{
-		gate: readiness.NewGate(100, true, nil), observations: make(chan bool, 1),
-	}
+	metrics := &snapshotCountMetrics{}
 	follower.startPumpWithMetrics(ctx, t, []string{primary.url}, metrics)
 
 	// Snapshot should replay all 16 pre-existing vertices.
@@ -2621,9 +2619,7 @@ func TestPeerPump_ActiveLocalSnapshotDefersCompetingRepairOnRealWire(t *testing.
 					finish(false)
 				}
 			}()
-			metrics := &observedSearchConfigMetrics{
-				gate: readiness.NewGate(100, true, nil), observations: make(chan bool, 1),
-			}
+			metrics := &snapshotCountMetrics{}
 			receiver.startPumpWithMetrics(ctx, t, []string{source.url}, metrics)
 			for {
 				rows := receiver.pump.Snapshot()
@@ -3272,9 +3268,7 @@ func TestPeerPump_FailedSnapshotRecoversWithoutNewMutation(t *testing.T) {
 	if _, err := receiver.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "absent"})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("failed install public read = %v, want fail-closed", err)
 	}
-	metrics := &observedSearchConfigMetrics{
-		gate: readiness.NewGate(100, true, nil), observations: make(chan bool, 1),
-	}
+	metrics := &snapshotCountMetrics{}
 	receiver.startPumpWithMetrics(ctx, t, []string{source.url}, metrics)
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
@@ -3475,7 +3469,7 @@ func TestPeerPump_GraphOnlyBackupAggregateRelaysAcrossAuthenticatedSnapshots(t *
 			t.Fatalf("public GetEdge on %x = (%+v, %v), want +Inf with backup TTL", n.nodeID[:1], got, err)
 		}
 	}
-	awaitSnapshot := func(n *pumpNode, metrics *observedSearchConfigMetrics, origin hlc.NodeID, want uint64) {
+	awaitSnapshot := func(n *pumpNode, metrics *snapshotCountMetrics, origin hlc.NodeID, want uint64) {
 		t.Helper()
 		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
@@ -3491,7 +3485,7 @@ func TestPeerPump_GraphOnlyBackupAggregateRelaysAcrossAuthenticatedSnapshots(t *
 	assertAggregate(a, 1)
 	assertLive(a)
 	b := newNode(hlc.NodeID{0xD3})
-	bMetrics := &observedSearchConfigMetrics{gate: readiness.NewGate(100, true, nil)}
+	bMetrics := &snapshotCountMetrics{}
 	peerA := nativePeer(a)
 	startNativePump(b, peerA, bMetrics)
 	awaitSnapshot(b, bMetrics, a.nodeID, 5)
@@ -3504,7 +3498,7 @@ func TestPeerPump_GraphOnlyBackupAggregateRelaysAcrossAuthenticatedSnapshots(t *
 		}
 	}
 	c := newNode(hlc.NodeID{0xD4})
-	cMetrics := &observedSearchConfigMetrics{gate: readiness.NewGate(100, true, nil)}
+	cMetrics := &snapshotCountMetrics{}
 	peerB := nativePeer(b)
 	startNativePump(c, peerB, cMetrics)
 	awaitSnapshot(c, cMetrics, b.nodeID, 4)
@@ -3628,9 +3622,7 @@ func TestPeerPump_SnapshotCarriesDeleteTombstones(t *testing.T) {
 		t.Fatalf("tombstone frames=%d/%d footer=%+v", vertexFrames, edgeFrames, footer)
 	}
 	boot := newPumpNode(t, hlc.NodeID{0xD3})
-	metrics := &observedSearchConfigMetrics{
-		gate: readiness.NewGate(100, true, nil), observations: make(chan bool, 1),
-	}
+	metrics := &snapshotCountMetrics{}
 	boot.startPumpWithMetrics(ctx, t, []string{primary.url}, metrics)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) && metrics.snapshots.Load() == 0 {
@@ -4165,9 +4157,7 @@ func TestPeerPump_OutcomeAwarePutEdgesGapRecovery(t *testing.T) {
 		t.Fatalf("direct Subscribe gap error = %v (code %v), want FailedPrecondition", err, connect.CodeOf(err))
 	}
 
-	metrics := &observedSearchConfigMetrics{
-		gate: readiness.NewGate(100, true, nil), observations: make(chan bool, 1),
-	}
+	metrics := &snapshotCountMetrics{}
 	c.startPumpWithMetrics(ctx, t, []string{b.url}, metrics)
 	for _, edge := range expected {
 		if got, ok := waitForWireEdge(t, ctx, c.raw, edge.tail, edge.head, edge.weight, 8*time.Second); !ok || got != edge.weight {

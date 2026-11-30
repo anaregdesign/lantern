@@ -75,11 +75,12 @@ func NewReplicationPump(
 	peerTransport *replication.PeerTransport,
 	svc *dataruntime.Executor,
 	m replication.Metrics,
+	lifecycle replication.LifecycleObserver,
 	logger *slog.Logger,
 	installer *SnapshotInstallerSelection,
 	_ runtimeCertified,
 ) *replication.Pump {
-	cfg := newReplicationPumpConfig(pc, resolver, rc, peerTransport, svc, m, logger)
+	cfg := newReplicationPumpConfig(pc, resolver, rc, peerTransport, svc, m, lifecycle, logger)
 	return replication.NewPump(cfg, svc, installer.selected())
 }
 
@@ -126,6 +127,7 @@ func NewSearchCertifiedReplicationPump(
 	svc *dataruntime.Executor,
 	cache *graphcache.GraphCache[string, *v1.Vertex],
 	m replication.Metrics,
+	lifecycle replication.LifecycleObserver,
 	logger *slog.Logger,
 	installer *SnapshotInstallerSelection,
 	certified runtimeCertified,
@@ -136,7 +138,7 @@ func NewSearchCertifiedReplicationPump(
 		return searchPumpCertified{}, errManagedOperational
 	}
 	rc.NodeID = certified.runtime.NodeID()
-	pump := NewReplicationPump(pc, resolver, rc, peerTransport, svc, m, logger, installer, certified)
+	pump := NewReplicationPump(pc, resolver, rc, peerTransport, svc, m, lifecycle, logger, installer, certified)
 	result := searchPumpCertified{
 		manager: manager, primary: svc, cache: cache, certified: certified, search: search,
 		pump: pump, installer: installer, fingerprint: svc.SearchConfigFingerprint(),
@@ -163,6 +165,7 @@ func newReplicationPumpConfig(
 	peerTransport *replication.PeerTransport,
 	svc *dataruntime.Executor,
 	m replication.Metrics,
+	lifecycle replication.LifecycleObserver,
 	logger *slog.Logger,
 ) replication.Config {
 	cfg := replication.Config{
@@ -172,6 +175,7 @@ func newReplicationPumpConfig(
 		BackoffMax:              pc.BackoffMax,
 		Logger:                  logger,
 		Metrics:                 m,
+		Lifecycle:               lifecycle,
 		DiscoveryInterval:       pc.DiscoveryInterval,
 		PeerTransport:           peerTransport,
 		SearchConfigFingerprint: svc.SearchConfigFingerprint(),

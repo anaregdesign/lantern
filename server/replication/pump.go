@@ -992,11 +992,7 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 	}, nil
 }
 
-// Metrics is the narrow surface the pump uses to publish per-peer
-// counters. Wiring the prometheus collectors themselves lands in #187;
-// for now we expose just the hook signatures so the pump compiles in
-// isolation. Pass nopMetrics{} (the zero value via the default in
-// NewPump) when no metrics handle is wired.
+// Metrics receives per-peer telemetry from the pump.
 type Metrics interface {
 	OnPumpConnect(peer string)
 	OnPumpDisconnect(peer string, reason string)
@@ -1081,9 +1077,11 @@ type Config struct {
 	// warnings. slog.Default() is used when nil.
 	Logger *slog.Logger
 
-	// Metrics receives per-peer lifecycle events. nopMetrics{} is
-	// used when nil.
+	// Metrics receives per-peer telemetry when configured.
 	Metrics Metrics
+
+	// Lifecycle receives replication observations that affect serving.
+	Lifecycle LifecycleObserver
 }
 
 // Pump is the long-running peer-replication driver. Construct with
@@ -1121,6 +1119,9 @@ func NewPump(cfg Config, apply MutationApplier, installer SnapshotInstaller) *Pu
 	}
 	if cfg.Metrics == nil {
 		cfg.Metrics = nopMetrics{}
+	}
+	if cfg.Lifecycle == nil {
+		cfg.Lifecycle = nopLifecycle{}
 	}
 	if cfg.PeerTransport != nil {
 		cfg.HTTPClient = cfg.PeerTransport.client
@@ -1287,6 +1288,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 		remote := status.Msg.GetSearchConfigFingerprint()
 		matched := remote != "" && remote == p.cfg.SearchConfigFingerprint
 		p.cfg.Metrics.OnSearchConfig(addr, matched)
+		p.cfg.Lifecycle.SetSearchConfig(addr, matched)
 		if !matched {
 			log.Error("replication pump: search config mismatch",
 				slog.String("local_fingerprint", p.cfg.SearchConfigFingerprint),
@@ -1295,6 +1297,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	}
 
 	p.cfg.Metrics.OnPumpConnect(addr)
+	p.cfg.Lifecycle.MarkBootstrapped()
 	log.Info("replication pump: peer transition",
 		slog.String("transition", "connect"))
 
@@ -1580,6 +1583,7 @@ func (p *Pump) snapshotCapture(ctx context.Context, addr string, reserveTail boo
 					slog.String("peer", addr), slog.Any("err", snapshot.searchIndexErr))
 			}
 			p.cfg.Metrics.OnPumpSnapshotReplayed(addr, snapshot.Graph.Vertices, snapshot.Graph.Edges, time.Since(snapshot.started))
+			p.cfg.Lifecycle.MarkBootstrapped()
 			header, token = snapshot.Header, snapshot.tail
 			return nil
 		})

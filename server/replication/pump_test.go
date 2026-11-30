@@ -105,6 +105,13 @@ func TestPumpRejectsReceiptSnapshotRequirementBeforeSubscribe(t *testing.T) {
 	}
 }
 
+type bootstrapCount struct {
+	nopLifecycle
+	count int
+}
+
+func (b *bootstrapCount) MarkBootstrapped() { b.count++ }
+
 func TestPumpUsesInjectedSnapshotInstaller(t *testing.T) {
 	header := &pb.SnapshotHeader{
 		Format:             pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
@@ -120,7 +127,9 @@ func TestPumpUsesInjectedSnapshotInstaller(t *testing.T) {
 	installer := &scriptedSnapshotInstaller{
 		required: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
 	}
+	bootstrap := &bootstrapCount{}
 	config := Config{
+		Lifecycle:  bootstrap,
 		HTTPClient: defaultH2CClient(),
 	}
 	pump := NewPump(config, nil, installer)
@@ -134,6 +143,9 @@ func TestPumpUsesInjectedSnapshotInstaller(t *testing.T) {
 
 	if err := pump.session(ctx, server.URL); err != nil {
 		t.Fatalf("session with injected installer: %v", err)
+	}
+	if bootstrap.count != 2 {
+		t.Fatalf("bootstrap observations = %d, want handshake and completed Snapshot install", bootstrap.count)
 	}
 	if got := installer.installCount(); got != 1 {
 		t.Fatalf("installer calls = %d, want 1", got)
@@ -815,7 +827,9 @@ func TestPumpInjectedSnapshotInstallerRejectsIncompatibleFormats(t *testing.T) {
 				gapFirstSubscribe: true,
 			}
 			server := startInstallerTestPeer(t, peer)
+			bootstrap := &bootstrapCount{}
 			pump := NewPump(Config{
+				Lifecycle:  bootstrap,
 				HTTPClient: defaultH2CClient(),
 			}, nil, installer)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -824,6 +838,10 @@ func TestPumpInjectedSnapshotInstallerRejectsIncompatibleFormats(t *testing.T) {
 			err := pump.session(ctx, server.URL)
 			if connect.CodeOf(err) != connect.CodeFailedPrecondition {
 				t.Fatalf("incompatible format error = %v, want FailedPrecondition", err)
+			}
+			// Only a compatible handshake can bootstrap in these failed installs.
+			if bootstrap.count != tc.wantSubscribes {
+				t.Fatalf("bootstrap observations = %d, want %d", bootstrap.count, tc.wantSubscribes)
 			}
 			if got := installer.installCount(); got != 0 {
 				t.Fatalf("installer calls = %d, want 0 before mutation", got)

@@ -163,8 +163,6 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 		return nil, nil, err
 	}
 	graphCache := provider.NewRuntimeGraph(servingRuntime)
-	metrics := provider.NewPumpMetrics(domainMetrics, gate)
-	antiEntropyMetrics := provider.NewAntiEntropyMetrics(domainMetrics, gate)
 	v9 := provider.NewGraphSnapshotSpoolConfig(config)
 	snapshotInstallerSelection, err := provider.NewSnapshotInstallerSelection(receiptConfig, v9, peerPlaneConfig, cacheConfig, v2, servingRuntime, executor, logger, runtimeCertified)
 	if err != nil {
@@ -173,7 +171,7 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 		cleanup()
 		return nil, nil, err
 	}
-	managedReplicationCertified, err := provider.NewManagedReplicationRuntime(ctx, managedOperationalRuntime, peerConfig, antiEntropyConfig, peerResolver, replicationConfig, peerTransport, executor, graphCache, metrics, antiEntropyMetrics, logger, snapshotInstallerSelection, runtimeCertified, managedSearchCertified)
+	managedReplicationCertified, err := provider.NewManagedReplicationRuntime(ctx, managedOperationalRuntime, peerConfig, antiEntropyConfig, peerResolver, replicationConfig, peerTransport, executor, graphCache, domainMetrics, domainMetrics, gate, logger, snapshotInstallerSelection, runtimeCertified, managedSearchCertified)
 	if err != nil {
 		cleanup3()
 		cleanup2()

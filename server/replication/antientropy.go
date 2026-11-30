@@ -142,6 +142,9 @@ type AntiEntropyConfig struct {
 
 	// Metrics receives per-tick events. nopAntiEntropyMetrics{} when nil.
 	Metrics AntiEntropyMetrics
+
+	// Lifecycle receives replication observations that affect serving.
+	Lifecycle LifecycleObserver
 }
 
 // AntiEntropy is the periodic convergence driver. Construct with
@@ -190,6 +193,9 @@ func NewAntiEntropy(cfg AntiEntropyConfig, local LocalStateProvider, apply Mutat
 	}
 	if cfg.Metrics == nil {
 		cfg.Metrics = nopAntiEntropyMetrics{}
+	}
+	if cfg.Lifecycle == nil {
+		cfg.Lifecycle = nopLifecycle{}
 	}
 	if cfg.PeerTransport != nil {
 		cfg.HTTPClient = cfg.PeerTransport.client
@@ -306,6 +312,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		remote := msg.GetSearchConfigFingerprint()
 		matched := remote != "" && remote == a.cfg.SearchConfigFingerprint
 		a.cfg.Metrics.OnSearchConfig(addr, matched)
+		a.cfg.Lifecycle.SetSearchConfig(addr, matched)
 		if !matched {
 			log.Error("anti-entropy: search config mismatch",
 				slog.String("local_fingerprint", a.cfg.SearchConfigFingerprint),
@@ -363,6 +370,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 	gap := target - localSeq
 	originHex := hex.EncodeToString(peerNID[:])
 	a.cfg.Metrics.OnAntiEntropyBehind(addr, originHex, gap)
+	a.cfg.Lifecycle.SetLag(addr, originHex, gap)
 	log.Info("anti-entropy: peer ahead, catching up",
 		slog.Uint64("local_seq", localSeq),
 		slog.Uint64("peer_seq", target),
@@ -387,6 +395,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		return
 	}
 	a.cfg.Metrics.OnAntiEntropyCaughtUp(addr, originHex, applied)
+	a.cfg.Lifecycle.SetLag(addr, originHex, 0)
 	log.Info("anti-entropy: caught up",
 		slog.Uint64("applied", applied),
 		slog.Uint64("target_seq", target))

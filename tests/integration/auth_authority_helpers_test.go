@@ -447,7 +447,7 @@ func newAuthorityWireFixtureSeeded(t *testing.T, configure func(*oidcFixtureBoot
 	if err != nil {
 		t.Fatal("Snapshot installer selection", err)
 	}
-	replicationMarker, err := provider.NewManagedReplicationRuntime(t.Context(), operationalRuntime, startup.Peer, startup.AntiEntropy, nil, startup.Replication, nil, dataService, data.GraphCache(), nil, nil, servingLogger, installer, certified, searchMarker)
+	replicationMarker, err := provider.NewManagedReplicationRuntime(t.Context(), operationalRuntime, startup.Peer, startup.AntiEntropy, nil, startup.Replication, nil, dataService, data.GraphCache(), nil, nil, lifecycleGate, servingLogger, installer, certified, searchMarker)
 	if err != nil {
 		t.Fatal("actual replication scheduling recovery", err)
 	}

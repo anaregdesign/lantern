@@ -33,7 +33,7 @@ func TestNewReadinessGate(t *testing.T) {
 		if gate.Ready() {
 			t.Fatal("dynamic-peer readiness gate must wait for bootstrap")
 		}
-		gate.OnPumpConnect("peer:6380")
+		gate.MarkBootstrapped()
 		if !gate.Ready() {
 			t.Fatal("dynamic-peer readiness gate must become ready after bootstrap")
 		}
