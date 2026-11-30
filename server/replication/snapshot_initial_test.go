@@ -1,0 +1,224 @@
+package replication
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+type initialGraphSnapshotTestTarget func(context.Context, *InitialGraphSnapshotSource) (bool, error, error)
+
+func (f initialGraphSnapshotTestTarget) InstallInitialGraphSnapshot(ctx context.Context, source *InitialGraphSnapshotSource) (bool, error, error) {
+	return f(ctx, source)
+}
+
+func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
+	frames := snapshotStageTestFramesWithEdge()
+	deadline := time.Date(2037, time.April, 1, 0, 0, 0, 1, time.UTC)
+	frames[1].GetVertex().Vertex.Value = &pb.Vertex_String_{String_: "original"}
+	frames[1].GetVertex().Vertex.Expiration = timestamppb.New(deadline.Add(time.Hour))
+	edge := frames[2].GetEdge()
+	edge.Hlc = frames[0].GetHeader().GetCutoffHlc()
+	laterID, earlierID := graphcache.ContribID{2}, graphcache.ContribID{1}
+	edge.Contributions = []*pb.SnapshotEdgeContribution{
+		{Weight: 3, ContribId: laterID[:], Hlc: &pb.HLCTimestamp{WallNs: 32, NodeId: edge.Hlc.NodeId}},
+		{Weight: 1, Hlc: edge.Hlc},
+		{Weight: 2, ContribId: earlierID[:], Hlc: &pb.HLCTimestamp{WallNs: 31, NodeId: edge.Hlc.NodeId}, Expiration: timestamppb.New(deadline)},
+	}
+	stream := &snapshotStageObservedStream{
+		SnapshotStream: &snapshotSliceStream{frames: frames},
+		after: func(open bool) {
+			if !open {
+				// The transport can release and reuse decoded messages at EOF.
+				frames[0].GetHeader().CutoffSeqPerOrigin["origin-a"] = 99
+				frames[1].GetVertex().Vertex.Key = "reused"
+				edge.Contributions[0].Weight = 99
+			}
+		},
+	}
+	var events []string
+	apply := &snapshotLifecycleMutationApplier{events: &events}
+	graph := &snapshotLifecycleGraph{events: &events}
+	config := testGraphSnapshotSpoolConfig(t)
+	indexWarning := errors.New("controlled index warning after staging")
+	var source *InitialGraphSnapshotSource
+	var owner *snapshotScratch
+	target := initialGraphSnapshotTestTarget(func(_ context.Context, capture *InitialGraphSnapshotSource) (bool, error, error) {
+		source = capture
+		if stream.receives != len(frames)+1 || !source.EarliestDeadline().Equal(deadline) {
+			t.Fatalf("target received incomplete capture or wrong expiry: reads=%d expiry=%v", stream.receives, source.EarliestDeadline())
+		}
+		header := source.Header()
+		if header.GetCutoffSeqPerOrigin()["origin-a"] != 7 {
+			t.Fatalf("header reused transport data: %v", header)
+		}
+		header.CutoffSeqPerOrigin["origin-a"] = 42
+		var seen []string
+		err := source.Replay(
+			func(vertex graphcache.SnapshotVertex[string, *pb.Vertex]) error {
+				seen = append(seen, vertex.Key)
+				if vertex.Value.GetString_() != "original" || !vertex.Expiration.Equal(deadline.Add(time.Hour)) {
+					t.Fatalf("wrong verified Vertex: %v", vertex)
+				}
+				return nil
+			},
+			func(key graphcache.EdgeKey[string], protected bool, visit func(func(graphcache.SnapshotContribution) error) error) error {
+				seen = append(seen, key.Tail+"->"+key.Head)
+				if protected {
+					t.Fatal("unprotected Edge was marked protected")
+				}
+				return visit(func(row graphcache.SnapshotContribution) error {
+					seen = append(seen, fmt.Sprint(row.ContribID[0], "/", row.Weight, "/", row.HLC.WallNs))
+					return nil
+				})
+			},
+		)
+		if err != nil {
+			return false, nil, err
+		}
+		if !slices.Equal(seen, []string{"installed", "installed->other", "2/3/32", "0/1/30", "1/2/31"}) {
+			t.Fatalf("staged replay changed wire order or Source fields: %v", seen)
+		}
+		assertSnapshotStageScratchReleased(t, owner, config)
+		return true, indexWarning, source.Check()
+	})
+	installer := NewStoredGraphOnlySnapshotInstaller(apply, graph, target, config).(*graphOnlySnapshotInstaller)
+	installer.newScratch = func(ctx context.Context, config GraphSnapshotSpoolConfig) (*snapshotScratch, error) {
+		var err error
+		owner, err = newSnapshotScratch(ctx, config)
+		return owner, err
+	}
+	result, err := installer.Install(t.Context(), stream)
+	if err != nil || source == nil || len(events) != 0 || result.Graph != (SnapshotGraphCounts{Vertices: 1, Edges: 1}) ||
+		result.Header.GetCutoffSeqPerOrigin()["origin-a"] != 7 || !errors.Is(result.searchIndexErr, indexWarning) {
+		t.Fatalf("sealed dispatch did not return the validated cut: result=%+v live=%v err=%v", result, events, err)
+	}
+	if err := source.Check(); err == nil {
+		t.Fatal("target retained a live source after returning")
+	}
+}
+
+func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
+	for _, mode := range []string{"decline", "legacy wire", "earlier key", "duplicate key", "empty key", "causal floor", "derived aggregate", "failed EOF"} {
+		t.Run(mode, func(t *testing.T) {
+			frames := graphInstallerLifecycleFrames()
+			var terminal error
+			switch mode {
+			case "legacy wire":
+				frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
+			case "earlier key", "duplicate key", "empty key":
+				key := map[string]string{"earlier key": "a", "duplicate key": "installed", "empty key": ""}[mode]
+				frames[2].GetFooter().VertexCount++
+				frames = append(frames[:2:2], &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{
+					Vertex: &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: key}},
+				}}, frames[2])
+			case "causal floor":
+				frames[2].GetFooter().VertexCausalBarrierCount++
+				frames = append(frames[:1:1], &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexCausalBarrier{
+					VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: "prior", Hlc: frames[0].GetHeader().GetCutoffHlc()},
+				}}, frames[1], frames[2])
+			case "derived aggregate":
+				frames = snapshotStageTestFramesWithEdge()
+				edge := frames[2].GetEdge()
+				edge.Contributions = nil
+				edge.DerivedAggregate = &pb.SnapshotEdgeDerivedAggregate{Weight: float32(math.Inf(1))}
+			case "failed EOF":
+				terminal = connect.NewError(connect.CodeUnavailable, errors.New("controlled source final status"))
+			}
+			var events []string
+			apply := &snapshotLifecycleMutationApplier{events: &events}
+			graph := &snapshotLifecycleGraph{events: &events}
+			targetCalls := 0
+			target := initialGraphSnapshotTestTarget(func(context.Context, *InitialGraphSnapshotSource) (bool, error, error) {
+				targetCalls++
+				return false, nil, nil
+			})
+			installer := NewStoredGraphOnlySnapshotInstaller(apply, graph, target, testGraphSnapshotSpoolConfig(t))
+			result, err := installer.Install(t.Context(), &snapshotSliceStream{frames: frames, err: terminal})
+			if terminal != nil {
+				if !errors.Is(err, terminal) || targetCalls != 0 || len(events) != 0 {
+					t.Fatalf("failed EOF reached a publication path: target=%d live=%v err=%v", targetCalls, events, err)
+				}
+				return
+			}
+			wantCalls := 0
+			if mode == "decline" {
+				wantCalls = 1
+			}
+			if err != nil || targetCalls != wantCalls || !slices.Equal(apply.finishes, []bool{true}) ||
+				result.Graph.Vertices != frames[len(frames)-1].GetFooter().GetVertexCount() {
+				t.Fatalf("checked merge did not consume the untouched spool: result=%+v target=%d live=%v err=%v", result, targetCalls, events, err)
+			}
+		})
+	}
+}
+
+func TestInitialGraphSnapshotDispatchFailsClosedAfterReplayStarts(t *testing.T) {
+	for _, mode := range []string{"cancel", "skip Sources", "claim without replay", "decline after replay"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var events []string
+			apply := &snapshotLifecycleMutationApplier{events: &events}
+			graph := &snapshotLifecycleGraph{events: &events}
+			target := initialGraphSnapshotTestTarget(func(_ context.Context, source *InitialGraphSnapshotSource) (bool, error, error) {
+				if mode == "claim without replay" {
+					return true, nil, nil
+				}
+				err := source.Replay(
+					func(graphcache.SnapshotVertex[string, *pb.Vertex]) error {
+						if mode == "cancel" {
+							cancel()
+						}
+						return nil
+					},
+					func(_ graphcache.EdgeKey[string], _ bool, visit func(func(graphcache.SnapshotContribution) error) error) error {
+						if mode == "skip Sources" {
+							return nil
+						}
+						return visit(func(graphcache.SnapshotContribution) error { return nil })
+					},
+				)
+				return false, nil, err
+			})
+			config := testGraphSnapshotSpoolConfig(t)
+			installer := NewStoredGraphOnlySnapshotInstaller(apply, graph, target, config)
+			frames := snapshotStageTestFramesWithEdge()
+			result, err := installer.Install(ctx, &snapshotSliceStream{frames: frames})
+			switch mode {
+			case "cancel":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("seal lost original request cancellation: %v", err)
+				}
+			case "skip Sources":
+				if err == nil || !strings.Contains(err.Error(), "skipped Edge Sources") {
+					t.Fatalf("staged replay silently skipped Sources: %v", err)
+				}
+			default:
+				if connect.CodeOf(err) != connect.CodeInternal {
+					t.Fatalf("target protocol violation was not rejected: %v", err)
+				}
+			}
+			if result.Header != nil || len(events) != 0 {
+				t.Fatalf("rejected initial install entered live merge: result=%+v events=%v", result, events)
+			}
+			next, err := newSnapshotScratch(t.Context(), config)
+			if err != nil {
+				t.Fatalf("rejected initial install retained scratch: %v", err)
+			}
+			if err := next.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

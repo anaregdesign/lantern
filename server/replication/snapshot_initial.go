@@ -1,0 +1,176 @@
+package replication
+
+import (
+	"context"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/graphcache"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"google.golang.org/protobuf/proto"
+)
+
+// InitialGraphSnapshotTarget owns staging and atomic publication of eligible
+// GraphOnly images. A target may decline before Replay without changing the
+// serving cut. After consuming Replay it must either install the entire cut or
+// return an error. Any derived search index failure is reported separately.
+type InitialGraphSnapshotTarget interface {
+	InstallInitialGraphSnapshot(context.Context, *InitialGraphSnapshotSource) (installed bool, searchIndexErr, err error)
+}
+
+// InitialGraphSnapshotSource is the one-use replay of a sealed, validated
+// GraphOnly V1 image. Its target can decline before replay if the active cut
+// cannot take the initial install, or consume it into an unpublished graph.
+type InitialGraphSnapshotSource struct {
+	stage            *graphSnapshotStage
+	header           *pb.SnapshotHeader
+	earliestDeadline time.Time
+	started          bool
+	complete         bool
+}
+
+// Header returns a detached copy of the validated publication cutoffs.
+func (s *InitialGraphSnapshotSource) Header() *pb.SnapshotHeader {
+	return proto.CloneOf(s.header)
+}
+
+// EarliestDeadline is the minimum finite Vertex or Source expiry. The target
+// uses its own application clock to decide liveness up to publication.
+func (s *InitialGraphSnapshotSource) EarliestDeadline() time.Time { return s.earliestDeadline }
+
+// Check verifies the original request's cancellation and captured authority.
+// The target must call it again immediately before durable publication.
+func (s *InitialGraphSnapshotSource) Check() error {
+	if s == nil || s.stage == nil || !s.stage.replaying {
+		return snapshotProtocolError("initial graph source is not sealed")
+	}
+	return checkSnapshotContext(s.stage.ctx)
+}
+
+// Replay visits one decoded frame at a time in its validated wire order.
+// Edge must invoke the Source visitor synchronously and exactly once.
+// Success includes consuming EOF and closing all spool scratch.
+func (s *InitialGraphSnapshotSource) Replay(
+	vertex func(graphcache.SnapshotVertex[string, *pb.Vertex]) error,
+	edge func(graphcache.EdgeKey[string], bool, func(func(graphcache.SnapshotContribution) error) error) error,
+) error {
+	if err := s.Check(); err != nil {
+		return err
+	}
+	if s.started || s.stage.index != 0 || s.stage.file == nil || vertex == nil || edge == nil {
+		return snapshotProtocolError("invalid initial graph replay")
+	}
+	s.started = true
+	stage := s.stage
+	for stage.Receive() {
+		if stage.diagnostic != nil {
+			stage.diagnostic.liveFramesRead++
+		}
+		switch e := stage.Msg().GetEntry().(type) {
+		case *pb.SnapshotResponse_Header, *pb.SnapshotResponse_Footer:
+			// Header, footer and frame counts were checked during capture.
+		case *pb.SnapshotResponse_Vertex:
+			value := e.Vertex.GetVertex()
+			if err := vertex(graphcache.SnapshotVertex[string, *pb.Vertex]{
+				Key: value.GetKey(), Value: value, Expiration: prototime.Expiration(value.GetExpiration()),
+				HLC: snapshotHLC(e.Vertex.GetHlc()),
+			}); err != nil {
+				return err
+			}
+		case *pb.SnapshotResponse_Edge:
+			se := e.Edge
+			visited := false
+			var sourceErr error
+			err := edge(graphcache.EdgeKey[string]{Tail: se.GetTail(), Head: se.GetHead()}, se.GetNoEndpointCreation(),
+				func(visit func(graphcache.SnapshotContribution) error) error {
+					if visited || visit == nil {
+						sourceErr = snapshotProtocolError("invalid initial graph Source visitor")
+						return sourceErr
+					}
+					visited = true
+					sourceErr = walkSnapshotEdgeRows(se, func(row snapshotEdgeRow) error {
+						if err := stage.ctx.Err(); err != nil {
+							return err
+						}
+						return visit(graphcache.SnapshotContribution{
+							Weight: row.weight, Expiration: row.expiration, ContribID: row.contribID,
+							HLC: row.hlc, DerivedAggregate: row.derivedAggregate,
+						})
+					})
+					return sourceErr
+				},
+			)
+			if err != nil {
+				return err
+			}
+			if sourceErr != nil {
+				return sourceErr
+			}
+			if !visited {
+				return snapshotProtocolError("initial graph target skipped Edge Sources")
+			}
+		default:
+			return snapshotProtocolError("unexpected initial graph frame %T", e)
+		}
+	}
+	if err := stage.Err(); err != nil {
+		return err
+	}
+	if stage.index != stage.frameCount || stage.file != nil {
+		return snapshotProtocolError("incomplete initial graph replay")
+	}
+	if err := s.Check(); err != nil {
+		return err
+	}
+	s.complete = true
+	return nil
+}
+
+// initialGraphSnapshotEligibility records only scalar evidence during the
+// existing validation pass. It never retains a frame or an identity set.
+type initialGraphSnapshotEligibility struct {
+	lastVertex       string
+	earliestDeadline time.Time
+	ineligible       bool
+}
+
+func (s *initialGraphSnapshotEligibility) eligible(capture SnapshotInstallResult) bool {
+	counts := capture.Graph
+	return !s.ineligible && capture.Header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
+		counts.VertexCausalBarriers == 0 && counts.EdgeCausalBarriers == 0 &&
+		counts.VertexTombstones == 0 && counts.EdgeTombstones == 0 && counts.EdgeContributionTombstones == 0
+}
+
+func (s *initialGraphSnapshotEligibility) expiration(deadline time.Time) {
+	if !deadline.IsZero() && (s.earliestDeadline.IsZero() || deadline.Before(s.earliestDeadline)) {
+		s.earliestDeadline = deadline
+	}
+}
+
+func (s *initialGraphSnapshotEligibility) vertex(key string, stamp *pb.HLCTimestamp, expiration time.Time) {
+	if s.ineligible {
+		return
+	}
+	// The compatibility receiver also accepts older unordered Vertex frames.
+	if key <= s.lastVertex {
+		s.ineligible = true
+		return
+	}
+	if stamp != nil {
+		if _, err := snapshotFloorHLC(stamp); err != nil {
+			s.ineligible = true
+			return
+		}
+	}
+	s.lastVertex = key
+	s.expiration(expiration)
+}
+
+func (s *initialGraphSnapshotEligibility) source(row snapshotEdgeRow) {
+	if row.derivedAggregate {
+		s.ineligible = true
+	}
+	if !s.ineligible {
+		s.expiration(row.expiration)
+	}
+}

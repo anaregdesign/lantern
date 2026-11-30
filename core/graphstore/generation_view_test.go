@@ -11,6 +11,47 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestGenerationEmptyGraphAllowsOnlyEmptyIndexesAndService(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		if err := db.WithReadView(func(view *ReadView) error {
+			empty, err := view.Rows().EmptyGraph(ctx)
+			if err != nil || empty != want {
+				t.Fatalf("empty graph = %t/%v, want %t", empty, err, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		w.Put(append(ServicePrefix(gen), 1), []byte("private"))
+		return errors.Join(rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+		return StageVertexExpiryWatermark(ctx, snap, w, gen, time.Unix(100, 0))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
 func TestGenerationInspectBindsBothImagesToOneSnapshot(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})

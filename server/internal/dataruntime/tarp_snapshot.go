@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
@@ -74,6 +77,14 @@ type preparedTarpGraphSnapshot struct {
 	target         *graphstore.Generation
 	baseGeneration uint64
 	relay          tarpRelayCut
+	origins        map[hlc.NodeID]originRow
+	watermarks     *graphSnapshotWatermarks
+	graph          *graphcache.GraphCache[string, *pb.Vertex]
+}
+
+type graphSnapshotWatermarks struct {
+	cutoffs []snapshotOriginCutoff
+	stamp   hlc.Timestamp
 }
 
 // prepareTarpGraphSnapshot encodes the completed graph-only replay into an
@@ -100,22 +111,26 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 	if err = s.runtime.graph.WriteStorageGeneration(ctx, rows, target); err != nil {
 		return nil, err
 	}
-	origins := s.origins.States()
-	if err = stageTarpOrigins(ctx, target, origins); err != nil {
+	return s.prepareStagedTarpGraphSnapshot(ctx, target, nil)
+}
+
+func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *graphstore.Generation, graph *graphcache.GraphCache[string, *pb.Vertex]) (*preparedTarpGraphSnapshot, error) {
+	s.replicationCutMu.RLock()
+	var watermarks *graphSnapshotWatermarks
+	if attempt := s.activeSnapshotInstall.Load(); attempt != nil {
+		watermarks = attempt.watermarks
+	}
+	s.replicationCutMu.RUnlock()
+	origins := s.origins.prepareSnapshotCut(watermarks)
+	if err := stageTarpOrigins(ctx, target, sortedOriginStates(origins)); err != nil {
 		return nil, err
 	}
-	base, err := r.inspectSnapshotGraph(ctx, target)
+	base, err := s.runtime.tarp.inspectSnapshotGraph(ctx, target)
 	if err != nil {
 		return nil, err
 	}
-	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(len(origins)), floor: s.clock.Now(), digest: base.graphDigest}
-	if err := target.Apply(func(gen uint64, b graphstore.Writer) error {
-		b.Put(tarpServiceKey(gen, tarpRelayManifest), next.encode(r.namespace))
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return &preparedTarpGraphSnapshot{target: target, baseGeneration: base.generation, relay: next}, nil
+	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(len(origins)), digest: base.graphDigest}
+	return &preparedTarpGraphSnapshot{target: target, baseGeneration: base.generation, relay: next, origins: origins, watermarks: watermarks, graph: graph}, nil
 }
 
 // publishTarpGraphSnapshot runs under the final publication latch. The
@@ -123,25 +138,69 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *preparedTarpGraphSnapshot, check func() error) error {
 	r := s.runtime.tarp
 	next := prepared.relay
+	var remote hlc.Timestamp
+	if prepared.watermarks != nil {
+		remote = prepared.watermarks.stamp
+	}
+	s.receiptOriginCutMu.Lock()
+	defer s.receiptOriginCutMu.Unlock()
+	var graphStage *graphcache.WholeStateInstall[string, *pb.Vertex]
+	if prepared.graph != nil {
+		s.runtime.configureCandidateOperationalPolicy(prepared.graph)
+		var err error
+		graphStage, err = s.runtime.graph.BeginWholeStateInstall(prepared.graph)
+		if err != nil {
+			return err
+		}
+		defer graphStage.Abort()
+	}
+	clockStage := s.clock.BeginSnapshotCut(remote)
+	defer clockStage.Abort()
+	next.floor = clockStage.Floor()
+	if err := prepared.target.Apply(func(gen uint64, b graphstore.Writer) error {
+		b.Put(tarpServiceKey(gen, tarpRelayManifest), next.encode(r.namespace))
+		return nil
+	}); err != nil {
+		return err
+	}
 	_, err := s.log.CommitPreparedBoundary(next.digest, next.floor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
-		return prepared.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
+		err := prepared.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if err := check(); err != nil {
-				return err
+				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
 			actual, err := r.readCut(snap, staged)
 			if err != nil {
-				return err
+				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
 			if active != prepared.baseGeneration || actual != next {
-				return errors.New("Tarp snapshot publication cut changed")
+				return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot publication cut changed")}
 			}
 			return nil
 		})
-	}, nil)
-	if err == nil {
+		if errors.Is(err, graphstore.ErrGenerationChanged) {
+			return &mutationlog.DefiniteWALAbort{Cause: err}
+		}
+		return err
+	}, func(mutationlog.Entry) {
+		if graphStage != nil {
+			graphStage.CommitStorageGeneration()
+		}
+		s.origins.installSnapshotCut(prepared.origins)
+		if prepared.watermarks != nil {
+			for _, cutoff := range prepared.watermarks.cutoffs {
+				for seq := range s.pendingMutations[cutoff.origin] {
+					if seq <= cutoff.seq {
+						s.dropPending(cutoff.origin, seq)
+					}
+				}
+			}
+		}
+		clockStage.Commit()
+	})
+	if err == nil && graphStage == nil {
 		s.runtime.graph.StorageGenerationPublished()
 	}
 	return err

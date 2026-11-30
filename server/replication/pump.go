@@ -275,9 +275,10 @@ func beginSnapshotInstall(ctx context.Context, applier MutationApplier) (func(bo
 }
 
 type graphOnlySnapshotInstaller struct {
-	apply MutationApplier
-	snap  SnapshotApplier
-	marks snapshotWatermarkApplier
+	apply         MutationApplier
+	snap          SnapshotApplier
+	marks         snapshotWatermarkApplier
+	initialTarget InitialGraphSnapshotTarget
 
 	stageMu            sync.Mutex
 	spool              GraphSnapshotSpoolConfig
@@ -291,7 +292,18 @@ type graphOnlySnapshotInstaller struct {
 // invalid configuration rejects recovery before consuming any source frame;
 // there is no implicit memory, temporary-directory or receipt-WAL fallback.
 func NewGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, configs ...GraphSnapshotSpoolConfig) SnapshotInstaller {
-	installer := &graphOnlySnapshotInstaller{apply: apply, snap: snap, newScratch: newSnapshotScratch}
+	return newGraphOnlySnapshotInstaller(apply, snap, nil, configs...)
+}
+
+// NewStoredGraphOnlySnapshotInstaller lets a durable runtime stage eligible
+// GraphOnly images into an unpublished generation. Other images use the same
+// checked merge path as NewGraphOnlySnapshotInstaller.
+func NewStoredGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, target InitialGraphSnapshotTarget, config GraphSnapshotSpoolConfig) SnapshotInstaller {
+	return newGraphOnlySnapshotInstaller(apply, snap, target, config)
+}
+
+func newGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, target InitialGraphSnapshotTarget, configs ...GraphSnapshotSpoolConfig) SnapshotInstaller {
+	installer := &graphOnlySnapshotInstaller{apply: apply, snap: snap, initialTarget: target, newScratch: newSnapshotScratch}
 	if len(configs) == 1 {
 		installer.spool = configs[0]
 		installer.configurationError = installer.spool.Validate()
@@ -710,7 +722,7 @@ func walkSnapshotEdgeRows(edge *pb.SnapshotEdge, visit func(snapshotEdgeRow) err
 	return nil
 }
 
-func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream SnapshotStream, publish bool, identities *snapshotIdentityIndex, diagnostic *snapshotInstallDiagnostic) (SnapshotInstallResult, error) {
+func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream SnapshotStream, publish bool, identities *snapshotIdentityIndex, initial *initialGraphSnapshotEligibility, diagnostic *snapshotInstallDiagnostic) (SnapshotInstallResult, error) {
 	var started atomic.Bool
 	if publish {
 		ctx = context.WithValue(ctx, snapshotReplayKey{}, &started)
@@ -745,6 +757,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 				return SnapshotInstallResult{}, err
 			}
 			if !publish {
+				// The transport can reuse its Header before later causal
+				// checks and before the sealed source is passed to a target.
+				replay.header = proto.Clone(replay.header).(*pb.SnapshotHeader)
 				continue
 			}
 			if err := checkSnapshotContext(ctx); err != nil {
@@ -887,6 +902,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if err != nil {
 				return SnapshotInstallResult{}, snapshotProtocolError("invalid live vertex expiration: %v", err)
 			}
+			if initial != nil {
+				initial.vertex(v.GetKey(), sv.GetHlc(), expiration)
+			}
 			if publish {
 				i.snap.PutVertexWithExpirationHLC(
 					v.GetKey(), v, expiration,
@@ -914,6 +932,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 					return SnapshotInstallResult{}, err
 				}
 				if err := walkSnapshotEdgeRows(se, func(row snapshotEdgeRow) error {
+					if initial != nil {
+						initial.source(row)
+					}
 					if row.contribID.IsZero() {
 						return nil
 					}
@@ -953,7 +974,7 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 		return SnapshotInstallResult{}, err
 	}
 	if !publish {
-		return SnapshotInstallResult{}, nil
+		return SnapshotInstallResult{Header: replay.header, Graph: replay.counts.graphCounts()}, nil
 	}
 	diagnostic.enter("index_rebuild")
 	if recovery != nil {

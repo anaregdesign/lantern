@@ -3,14 +3,97 @@ package graphcache
 import (
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/search"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestGraphOnlyStorageCandidateKeepsGraphAfterSearchLimit(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(100, 0)
+	live := NewGraphCacheWithStaging[string, string](3 * time.Hour)
+	EnablePrefixIndex(live)
+	live.RetainDanglingEdgeHistory()
+	limits := CausalMetadataLimits{MaxVertexEntries: 20, MaxEdgeEntries: 30}
+	live.SetCausalMetadataLimits(limits)
+	live.SetGCEdgeBudget(23)
+	live.EnableSearchIndex(textExtract, compareStringID, WithoutSearchPositions(),
+		WithSearchAnalysisLimits(search.SearchAnalysisLimits{MaxDocumentBytes: 8}))
+	if !live.PutVertexWithExpirationHLC("prior", "old", time.Time{}, hlc.Timestamp{}) {
+		t.Fatal("live oracle setup")
+	}
+	candidate := live.NewStorageSnapshotCandidate()
+	if candidate.defaultTTL != live.defaultTTL || candidate.causalLimits != limits || candidate.gcEdgeBudget != 23 ||
+		!candidate.retainDanglingEdgeHistory || candidate.prefixKeys == nil || !candidate.SupportsMutationStaging() {
+		t.Fatal("candidate lost receiver policy")
+	}
+	if candidate.storage != nil || candidate.vertices.Count() != 0 || candidate.searchIndex == live.searchIndex {
+		t.Fatal("candidate retained shared serving state")
+	}
+	if _, docs := candidate.SearchIndexStats(); docs != 0 {
+		t.Fatalf("candidate already has %d Search documents", docs)
+	}
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	stage, eligible, err := BeginInitialGraphSnapshot(ctx, rows, target, now)
+	if err != nil || !eligible {
+		t.Fatalf("initial staging eligible=%t %v", eligible, err)
+	}
+	tooLarge := strings.Repeat("a", 9)
+	for _, vertex := range []SnapshotVertex[string, string]{
+		{Key: "a", Value: tooLarge},
+		{Key: "b", Value: "later"},
+	} {
+		if err := stage.Vertex(vertex); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stage.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	var limit *search.AnalysisLimitError
+	searchErr, err := candidate.RestoreStagedGraphOnlyStorage(ctx, rows, target, now)
+	if err != nil || !errors.As(searchErr, &limit) || limit.Kind != search.LimitDocumentBytes {
+		t.Fatalf("graph-only recovery graph=%v Search=%v", err, searchErr)
+	}
+	if candidate.vertices.Count() != 2 || candidate.SearchIndexMemoryStats().Health != search.IndexIncomplete {
+		t.Fatal("Search failure discarded graph rows or advertised partial postings")
+	}
+	strict := live.NewStorageSnapshotCandidate()
+	if err := strict.RestoreStagedStorage(ctx, rows, target, now); !errors.As(err, &limit) {
+		t.Fatalf("strict staged recovery accepted oversized Search input: %v", err)
+	}
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{"a": tooLarge, "b": "later"} {
+		value, found, err := candidate.ReadVertex(key)
+		if err != nil || !found || value != want {
+			t.Fatalf("published Vertex %q = %q/%t/%v", key, value, found, err)
+		}
+	}
+	if _, docs := live.SearchIndexStats(); docs != 1 {
+		t.Fatal("the detached projection changed the live Search")
+	}
+}
 
 func TestRestoreStorageRejectsUnownedSources(t *testing.T) {
 	for _, tail := range []string{"a", "m", "z"} {

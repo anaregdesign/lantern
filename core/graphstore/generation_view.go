@@ -85,6 +85,43 @@ func (v GenerationRows) ServiceRecord(family byte) ([]byte, error) {
 	return v.snapshot.Get(append(ServicePrefix(v.generation), family))
 }
 
+// EmptyGraph proves this cut has no graph state to merge. Only the normal
+// empty-index markers and zero topology totals may be present. Physical
+// expiry watermarks and causal floors prevent replacement, even if no
+// Vertex or Edge is currently visible.
+func (v GenerationRows) EmptyGraph(ctx context.Context) (bool, error) {
+	prefix := binary.BigEndian.AppendUint64([]byte{graphDomain}, v.generation)
+	lower, upper := tarp.PrefixRange(prefix)
+	for row, err := range v.snapshot.ScanRange(ctx, lower, upper) {
+		if err != nil {
+			return false, err
+		}
+		if len(row.Key) != len(prefix)+1 {
+			return false, nil
+		}
+		var marker bool
+		switch row.Key[len(prefix)] {
+		case incomingEdgeFamily:
+			marker, err = hasIncomingEdgeIndex(v.snapshot, v.generation)
+		case sourceOrderFamily:
+			marker, err = v.hasSourceOrder()
+		case topologyFamily:
+			var stats TopologyStats
+			stats, marker, err = readTopologyStats(v.snapshot, v.generation)
+			marker = marker && stats == (TopologyStats{})
+		default:
+			return false, nil
+		}
+		if err != nil || !marker {
+			return false, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // Records streams physical graph and service rows in canonical key order.
 func (v GenerationRows) Records(ctx context.Context) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
