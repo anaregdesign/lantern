@@ -686,9 +686,14 @@ func validateReceiptSnapshotGraphBody(
 					return fmt.Errorf("live vertex and tombstone overlap")
 				}
 			}
+			// An explicit Put clears its barrier. A coexisting Vertex carries
+			// the exact inherited barrier, even if it has expired in transit.
 			if barrier, exists := vertexBarriers[key]; exists {
 				if liveHLC.Less(barrier) {
 					return fmt.Errorf("live vertex is older than its causal barrier")
+				}
+				if liveHLC != barrier {
+					return fmt.Errorf("implicit vertex HLC differs from its barrier")
 				}
 			}
 		case *pb.SnapshotResponse_Edge:

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -160,20 +162,20 @@ func replayReceiptArchiveGraph(
 	frames []*pb.SnapshotResponse,
 	restoreNow time.Time,
 ) error {
-	vertexBarriers := make(map[string]hlc.Timestamp)
-	vertexTombstones := make(map[string]struct{})
-	for _, frame := range frames[1 : len(frames)-1] {
+	var vertexBarriers, vertexTombstones archiveVertexFloorCursor
+	body := frames[1 : len(frames)-1]
+	for i, frame := range body {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		switch entry := frame.GetEntry().(type) {
 		case *pb.SnapshotResponse_VertexCausalBarrier:
+			vertexBarriers.observe(body[i:])
 			item := entry.VertexCausalBarrier
 			ts, _ := archiveHLC(item.GetHlc())
 			if !graph.ApplyVertexCausalBarrierHLC(item.GetKey(), ts) {
 				return wholeStateArchiveError("staged vertex barrier was rejected")
 			}
-			vertexBarriers[item.GetKey()] = ts
 		case *pb.SnapshotResponse_EdgeCausalBarrier:
 			item := entry.EdgeCausalBarrier
 			ts, _ := archiveHLC(item.GetHlc())
@@ -181,13 +183,13 @@ func replayReceiptArchiveGraph(
 				return wholeStateArchiveError("staged edge barrier was rejected")
 			}
 		case *pb.SnapshotResponse_VertexTombstone:
+			vertexTombstones.observe(body[i:])
 			item := entry.VertexTombstone
 			ts, _ := archiveHLC(item.GetHlc())
 			expiration := item.GetExpiration().AsTime()
 			if restoreNow.Before(expiration) {
 				graph.ApplySnapshotVertexTombstoneHLC(item.GetKey(), ts, expiration)
 			}
-			vertexTombstones[item.GetKey()] = struct{}{}
 		case *pb.SnapshotResponse_EdgeTombstone:
 			item := entry.EdgeTombstone
 			expiration := item.GetExpiration().AsTime()
@@ -216,12 +218,12 @@ func replayReceiptArchiveGraph(
 			// An implicit endpoint can coexist with an older retained Put
 			// barrier or Vertex Delete tombstone. Its snapshot HLC is the
 			// inherited floor, not a new Vertex Put that may clear that floor.
-			barrier, hasBarrier := vertexBarriers[key]
-			_, hasTombstone := vertexTombstones[key]
-			if hasBarrier || hasTombstone {
-				if hasBarrier {
+			barrier := vertexBarriers.get(key)
+			if barrier != nil || vertexTombstones.get(key) != nil {
+				if barrier != nil {
 					liveHLC, _ := archiveHLC(item.GetHlc())
-					if liveHLC != barrier {
+					floorHLC, _ := archiveHLC(barrier.GetVertexCausalBarrier().GetHlc())
+					if liveHLC != floorHLC {
 						return wholeStateArchiveError("implicit vertex HLC differs from its barrier")
 					}
 				} else if item.GetHlc() != nil {
@@ -270,6 +272,69 @@ func replayReceiptArchiveGraph(
 			}
 		default:
 			return wholeStateArchiveError("unexpected staged graph frame")
+		}
+	}
+	return nil
+}
+
+// The validated archive groups each floor family contiguously. Borrow its
+// ordered frame prefix in place. Native replay then uses two forward cursors
+// with constant scratch. Unordered archive inputs index just the remaining
+// floors after the first inversion.
+type archiveVertexFloorCursor struct {
+	floors []*pb.SnapshotResponse
+	next   int
+	byKey  map[string]*pb.SnapshotResponse
+}
+
+func archiveVertexFloorKey(frame *pb.SnapshotResponse) string {
+	if b := frame.GetVertexCausalBarrier(); b != nil {
+		return b.GetKey()
+	}
+	return frame.GetVertexTombstone().GetKey()
+}
+
+func (c *archiveVertexFloorCursor) observe(remaining []*pb.SnapshotResponse) {
+	frame := remaining[0]
+	if len(c.floors) == 0 {
+		c.floors = remaining[:1]
+		return
+	}
+	key := archiveVertexFloorKey(frame)
+	if c.byKey == nil {
+		if archiveVertexFloorKey(c.floors[len(c.floors)-1]) < key {
+			c.floors = c.floors[:len(c.floors)+1]
+			return
+		}
+		c.byKey = make(map[string]*pb.SnapshotResponse)
+	}
+	c.byKey[key] = frame
+}
+
+func (c *archiveVertexFloorCursor) get(key string) *pb.SnapshotResponse {
+	if floor := c.byKey[key]; floor != nil {
+		return floor
+	}
+	// Native Vertices advance monotonically. For an out-of-order archive
+	// Vertex, search only the already-consumed floor prefix.
+	if c.next > 0 && key <= archiveVertexFloorKey(c.floors[c.next-1]) {
+		i, found := slices.BinarySearchFunc(c.floors[:c.next], key, func(frame *pb.SnapshotResponse, key string) int {
+			return strings.Compare(archiveVertexFloorKey(frame), key)
+		})
+		if found {
+			return c.floors[i]
+		}
+		return nil
+	}
+	for c.next < len(c.floors) {
+		floor := c.floors[c.next]
+		cmp := strings.Compare(archiveVertexFloorKey(floor), key)
+		if cmp > 0 {
+			return nil
+		}
+		c.next++
+		if cmp == 0 {
+			return floor
 		}
 	}
 	return nil

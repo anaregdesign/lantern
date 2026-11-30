@@ -879,6 +879,33 @@ func TestDecodeOwnedReceiptSnapshotFramesReusesGraphBodies(t *testing.T) {
 	}
 }
 
+func TestReceiptSnapshotVertexInheritsExactBarrier(t *testing.T) {
+	capture, policy := receiptSnapshotTestCapture(t, false, true)
+	vertex := capture.Graph[1].GetVertex()
+	stamp := proto.CloneOf(vertex.GetHlc())
+	barrier := &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexCausalBarrier{
+		VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: vertex.GetVertex().GetKey(), Hlc: stamp},
+	}}
+	capture.Graph = insertReceiptSnapshotFrames(capture.Graph, 1, barrier)
+	capture.Graph[len(capture.Graph)-1].GetFooter().VertexCausalBarrierCount++
+	wire, err := PrepareReceiptSnapshotFrames(capture, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retired := receiptSnapshotTestCatalogConfig(capture)
+	if _, err := DecodeOwnedReceiptSnapshotFrames(t.Context(), cloneReceiptSnapshotFrames(wire), policy, retired); err != nil {
+		t.Fatalf("equal inherited HLC rejected: %v", err)
+	}
+	for _, f := range wire {
+		if floor := f.GetVertexCausalBarrier(); floor != nil {
+			floor.Hlc.WallNs--
+		}
+	}
+	if got, err := DecodeOwnedReceiptSnapshotFrames(t.Context(), wire, policy, retired); err == nil || len(got.Graph) != 0 {
+		t.Fatalf("newer Vertex HLC produced %d frames: %v", len(got.Graph), err)
+	}
+}
+
 func TestPrepareReceiptSnapshotFramesReceiptOnlyAndZeroRows(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

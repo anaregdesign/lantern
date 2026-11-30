@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -413,8 +415,12 @@ func TestReceiptWholeStateArchiveStageRejectsInconsistentFloors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			archive := wholeStateArchiveFixture(t)
 			tc.edit(&archive)
-			raw := encodedWholeStateArchive(t, archive) // Valid container and checksum.
-			candidate, err := stageReceiptWholeStateArchive(context.Background(), bytes.NewReader(raw), archive.Policy, time.Hour, nil)
+			var raw bytes.Buffer
+			// Preserve the invalid graph inside a correctly checksummed container.
+			if _, err := writeValidatedWholeStateArchive(t.Context(), &raw, archive); err != nil {
+				t.Fatal(err)
+			}
+			candidate, err := stageReceiptWholeStateArchive(t.Context(), &raw, archive.Policy, time.Hour, nil)
 			if !errors.Is(err, errWholeStateArchive) || candidate != nil {
 				t.Fatalf("inconsistent archive yielded candidate=%p, err=%v", candidate, err)
 			}
@@ -536,5 +542,95 @@ func TestReceiptArchiveRetainsEdgeOnlyHistoryWithMissingHead(t *testing.T) {
 	var invalid bytes.Buffer
 	if err := encodeWholeStateArchive(&invalid, archive); err == nil {
 		t.Fatal("unflagged dangling history accepted")
+	}
+}
+
+func TestReceiptArchiveInheritedVertexExpiresInTransit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		archive := wholeStateArchiveFixtureAt(t, time.Now())
+		v := archive.Graph[1].GetVertex()
+		key := v.GetVertex().GetKey()
+		v.Vertex.Expiration = timestamppb.New(time.Now().Add(time.Minute))
+		barrier := &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexCausalBarrier{
+			VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: key, Hlc: v.Hlc},
+		}}
+		footer := archive.Graph[len(archive.Graph)-1]
+		footer.GetFooter().VertexCausalBarrierCount = 1
+		footer.GetFooter().EdgeCount = 0
+		archive.Graph = []*pb.SnapshotResponse{archive.Graph[0], barrier, archive.Graph[1], archive.Graph[2], footer}
+		raw := encodedWholeStateArchive(t, archive)
+		time.Sleep(time.Minute)
+		stage, err := stageReceiptWholeStateArchive(t.Context(), bytes.NewReader(raw), archive.Policy, time.Hour, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, _ := archiveHLC(v.Hlc)
+		floors := stage.graph.SnapshotCausalBarriers().Vertices
+		if _, found := stage.graph.GetVertex(key); found || len(floors) != 1 || floors[0].Key != key || floors[0].HLC != want {
+			t.Fatalf("at the deadline: live=%t, floors=%v, want %v", found, floors, want)
+		}
+	})
+}
+
+func TestArchiveVertexFloorCutAllowsUnorderedInput(t *testing.T) {
+	barrier := func(key string) *pb.SnapshotResponse {
+		return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexCausalBarrier{
+			VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: key},
+		}}
+	}
+	first, last := barrier("a"), barrier("z")
+	for _, floors := range [][]*pb.SnapshotResponse{{first, last}, {last, first}} {
+		var cursor archiveVertexFloorCursor
+		for i := range floors {
+			cursor.observe(floors[i:])
+		}
+		for _, query := range []struct {
+			key  string
+			want *pb.SnapshotResponse
+		}{{"b", nil}, {"z", last}, {"a", first}, {"zz", nil}, {"z", last}, {"0", nil}} {
+			if got := cursor.get(query.key); got != query.want {
+				t.Fatalf("lookup %q = %v, want %v", query.key, got, query.want)
+			}
+		}
+	}
+}
+
+func BenchmarkReceiptArchiveVertexFloorLookup(b *testing.B) {
+	const count = 4096
+	frames := []*pb.SnapshotResponse{{Entry: &pb.SnapshotResponse_Header{Header: &pb.SnapshotHeader{}}}}
+	var deletes []*pb.SnapshotResponse
+	keys := make([]string, count)
+	for i := range count {
+		key := fmt.Sprintf("data:%05d", i)
+		keys[i] = key
+		if i%2 == 0 {
+			frames = append(frames, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexCausalBarrier{
+				VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: key},
+			}})
+		} else {
+			deletes = append(deletes, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexTombstone{
+				VertexTombstone: &pb.SnapshotVertexTombstone{Key: key},
+			}})
+		}
+	}
+	frames = append(frames, deletes...)
+	frames = append(frames, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Footer{Footer: &pb.SnapshotFooter{
+		VertexCausalBarrierCount: count / 2, VertexTombstoneCount: count / 2,
+	}}})
+	b.ReportAllocs()
+	for b.Loop() {
+		var barriers, tombstones archiveVertexFloorCursor
+		for i := 1; i < len(frames)-1; i++ {
+			if frames[i].GetVertexCausalBarrier() != nil {
+				barriers.observe(frames[i:])
+			} else {
+				tombstones.observe(frames[i:])
+			}
+		}
+		for _, key := range keys {
+			if barriers.get(key) == nil && tombstones.get(key) == nil {
+				b.Fatal(key)
+			}
+		}
 	}
 }

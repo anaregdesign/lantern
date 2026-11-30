@@ -2,7 +2,15 @@ package dataruntime
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
@@ -71,5 +79,85 @@ func TestTarpSnapshotStreamsPinnedGraphAndExactReceiptCut(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+func TestTarpReceiptSnapshotEmitsInheritedVertexHLC(t *testing.T) {
+	ctx := t.Context()
+	cfg := durableRuntimeTestConfig("")
+	cfg.BaselineCodec = &receiptBaselineTestCodec{}
+	r, s := openTarpReceiptTestRuntime(t, filepath.Join(t.TempDir(), "store"), cfg, true)
+	const key = "implicit"
+	put, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: key, Value: &pb.Vertex_String_{String_: "expired"}, Expiration: timestamppb.New(time.Now().Add(-time.Hour)),
+	}})
+	if err != nil || put.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
+		t.Fatalf("expired Put = %v, %v", put, err)
+	}
+	if _, err := s.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: key, Head: "other", Weight: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want hlc.Timestamp
+	err = r.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		v, found, err := rows.GetVertex(snap, gen, key)
+		if err != nil || !found || v.HLC != (hlc.Timestamp{}) {
+			t.Fatalf("implicit durable Vertex = %v, %t, %v", v, found, err)
+		}
+		floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
+		if err != nil || !found {
+			t.Fatalf("durable barrier = %v, %t, %v", floor, found, err)
+		}
+		want = floor.HLC
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &replicationSnapshotRecorder{}
+	if err := r.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}, rec); err != nil {
+		t.Fatal(err)
+	}
+	var vertex, floor *pb.HLCTimestamp
+	for _, frame := range rec.frames {
+		if v := frame.GetVertex(); v.GetVertex().GetKey() == key {
+			vertex = v.GetHlc()
+		}
+		if v := frame.GetVertexCausalBarrier(); v.GetKey() == key {
+			floor = v.GetHlc()
+		}
+	}
+	if vertex == nil || !proto.Equal(vertex, floor) || want != hlcFromProto(vertex) {
+		t.Fatalf("sent Vertex %v + barrier %v, want %v", vertex, floor, want)
+	}
+	metadata := rec.frames[0].GetHeader().GetReceiptMetadata()
+	retired, _, err := retiredCatalogConfig(cfg.Receipt, int64(metadata.ClockHighWaterUnixMs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeOwnedReceiptSnapshotFrames(ctx, rec.frames, r.receipt.policy, retired); err != nil {
+		t.Fatalf("native receiving peer rejected pinned sender: %v", err)
+	}
+	// An explicit Put would clear the barrier. A contradictory durable row
+	// must fail the sender's preflight before the header is sent.
+	err = r.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		v, _, err := rows.GetVertex(snap, gen, key)
+		if err != nil {
+			return err
+		}
+		v.HLC = want
+		v.HLC.Logical++
+		return rows.PutVertex(w, gen, key, v)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = &replicationSnapshotRecorder{}
+	err = r.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}, rec)
+	if err == nil || !strings.Contains(err.Error(), "exceeds its causal barrier") || len(rec.frames) != 0 {
+		t.Fatalf("invalid sender emitted %d frames, error %v", len(rec.frames), err)
 	}
 }

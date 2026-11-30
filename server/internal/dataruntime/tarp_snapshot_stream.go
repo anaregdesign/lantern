@@ -214,6 +214,43 @@ func (r *tarpSnapshotReader) body(ctx context.Context, send func(*pb.SnapshotRes
 			}
 		}
 	}
+	if err := r.sendVertices(ctx, emit); err != nil {
+		return err
+	}
+	for row, err := range r.rows.Edges(ctx, snap, gen, "", "", nil, false) {
+		if err != nil {
+			return err
+		}
+		f, err := r.edge(ctx, row)
+		if err != nil {
+			return err
+		}
+		if f != nil {
+			if err = emit(f); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// A durable implicit Vertex inherits its wire HLC from the separate barrier
+// row on this pinned cut. Both families are ordered by the same Vertex key.
+func (r *tarpSnapshotReader) sendVertices(ctx context.Context, emit func(*pb.SnapshotResponse) error) error {
+	gen, snap := r.view.Generation, r.view.Snapshot
+	var nextBarrier func() (graphstore.FloorEntry[string], error, bool)
+	var barrier graphstore.FloorEntry[string]
+	var haveBarrier bool
+	if r.format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
+		var stop func()
+		nextBarrier, stop = iter.Pull2(r.rows.FloorsOfKind(ctx, snap, gen, graphstore.VertexBarrier))
+		defer stop()
+		var err error
+		barrier, err, haveBarrier = nextBarrier()
+		if err != nil {
+			return err
+		}
+	}
 	for row, err := range r.rows.Vertices(ctx, snap, gen, "", nil, false) {
 		if err != nil {
 			return err
@@ -221,6 +258,18 @@ func (r *tarpSnapshotReader) body(ctx context.Context, send func(*pb.SnapshotRes
 		v := row.Vertex
 		if !cache.IsLiveAt(v.Expiration, r.now) {
 			continue
+		}
+		for haveBarrier && barrier.Key.Key < row.Key {
+			barrier, err, haveBarrier = nextBarrier()
+			if err != nil {
+				return err
+			}
+		}
+		if haveBarrier && barrier.Key.Key == row.Key {
+			if barrier.Floor.HLC.Less(v.HLC) {
+				return errors.New("stored Snapshot Vertex HLC exceeds its causal barrier")
+			}
+			v.HLC = barrier.Floor.HLC
 		}
 		data := snapshotVertexValue(row.Key, v.Value, v.Expiration)
 		item := &pb.SnapshotVertex{Vertex: data, Hlc: hlcToProto(v.HLC)}
@@ -236,20 +285,6 @@ func (r *tarpSnapshotReader) body(ctx context.Context, send func(*pb.SnapshotRes
 		}
 		if err = emit(&pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{Vertex: item}}); err != nil {
 			return err
-		}
-	}
-	for row, err := range r.rows.Edges(ctx, snap, gen, "", "", nil, false) {
-		if err != nil {
-			return err
-		}
-		f, err := r.edge(ctx, row)
-		if err != nil {
-			return err
-		}
-		if f != nil {
-			if err = emit(f); err != nil {
-				return err
-			}
 		}
 	}
 	return ctx.Err()
