@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -414,6 +415,18 @@ func TestConvergence_DisorderedStoredAddUsesCanonicalWeight(t *testing.T) {
 			t.Fatalf("initial receiver Add on %v = %v, %v", pair, weight, err)
 		}
 	}
+	if _, err := source.sdk.PutEdge(ctx, "g", "h", large, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	// Opposite ID and request order make the first Add round away while the
+	// canonical fold of both Adds cancels the reset first.
+	weights, err := source.sdk.AddEdgesWithIDs(ctx, []client.EdgeAddInput{
+		{Edge: client.EdgeInput{Tail: "g", Head: "h", Weight: 1, Expiration: deadline}, ContribID: client.ContribID{0xf2}},
+		{Edge: client.EdgeInput{Tail: "g", Head: "h", Weight: -large, Expiration: deadline}, ContribID: client.ContribID{0xf1}},
+	})
+	if err != nil || !slices.Equal(weights, []float32{large, 1}) {
+		t.Fatalf("inverted tail pair outcomes = %v, %v", weights, err)
+	}
 	// Both the delayed singular Add and the original two-bucket batch must
 	// cancel the large reset before folding the receiver's later Source.
 	receiver.startPump(ctx, t, []string{source.url})
@@ -429,6 +442,9 @@ func TestConvergence_DisorderedStoredAddUsesCanonicalWeight(t *testing.T) {
 		if _, err := receiver.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: pair[0], Head: pair[1]})); connect.CodeOf(err) != connect.CodeNotFound {
 			t.Fatalf("zero-sum Edge %v after Delete = %v", pair, err)
 		}
+	}
+	if got, ok := waitForWireEdge(t, ctx, receiver.raw, "g", "h", 1, 5*time.Second); !ok || got != 1 {
+		t.Fatalf("receiver inverted tail pair = %v, found %t", got, ok)
 	}
 }
 

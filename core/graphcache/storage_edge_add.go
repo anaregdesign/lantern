@@ -29,8 +29,9 @@ type storedEdgeAppendBucket[S comparable] struct {
 
 // Clean cold buckets have certified retained sums. When their Sources are
 // all live, requests that append strictly in canonical order can update each
-// sum with one float32 addition per item. A bucket touched by one disordered
-// Add can stream its canonical fold without owning the old Sources.
+// sum with one float32 addition per item. Two new tail Sources can also be
+// folded in reverse request order. A bucket touched by one disordered Add
+// can stream its canonical fold without owning the old Sources.
 func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, now time.Time) (err error) {
 	c := s.cache
 	if c.storage == nil {
@@ -114,9 +115,27 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				return err
 			}
 		} else {
-			previous := bucket.sources[len(bucket.sources)-1].ID.ContribID
-			if bytes.Compare(previous[:], id.ContribID[:]) >= 0 {
+			previous := &bucket.sources[len(bucket.sources)-1]
+			switch bytes.Compare(previous.ID.ContribID[:], id.ContribID[:]) {
+			case 0:
 				return nil
+			case 1:
+				if len(items) != 2 {
+					return nil
+				}
+				// Both Adds have the same HLC. If the smaller ID follows the
+				// committed tail, only the two incoming Sources need reordering.
+				follows, err := rows.SourceFollowsBucket(ctx, view, physical, id, ts)
+				if err != nil || !follows {
+					return err
+				}
+				before := bucket.plan.before
+				before.mu.Lock()
+				bucket.summary = before.stored
+				before.mu.Unlock()
+				bucket.summary.AddSource(row.Source.Weight, row.Source.Expiration, true)
+				// The common append below folds the original first Add last.
+				row, bucket.sources[0] = bucket.sources[0], row
 			}
 		}
 		bucket.sources = append(bucket.sources, row)
@@ -124,7 +143,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			insertions = append(insertions, insertion{bucket, index})
 			continue
 		}
-		bucket.summary.AddSource(item.Weight, item.Expiration, true)
+		bucket.summary.AddSource(row.Source.Weight, row.Source.Expiration, true)
 		results[index] = EdgeAddOutcome{Effective: bucket.summary.Weight, Accepted: true}
 	}
 	// A disordered Add must be folded between the original Sources. If its

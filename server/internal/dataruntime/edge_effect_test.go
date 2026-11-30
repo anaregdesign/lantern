@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -167,12 +169,11 @@ func TestStoredBatchAddPreservesRequestOrderAndCanonicalFold(t *testing.T) {
 		t.Fatal(err)
 	}
 	original := rt.tarp.stage
-	wantStage := true
 	attempts := 0
 	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 		_, staged := writer.(*graphcache.EdgeAddTransaction[string, *pb.Vertex])
-		if staged != wantStage {
-			t.Fatalf("ordered Add staging = %t, want %t", staged, wantStage)
+		if !staged {
+			t.Fatal("eligible Add batch bypassed staged rows")
 		}
 		attempts++
 		return original(ctx, gen, snap, batch, keys, writer)
@@ -186,7 +187,6 @@ func TestStoredBatchAddPreservesRequestOrderAndCanonicalFold(t *testing.T) {
 	if err != nil || !slices.Equal(out.GetEffectiveWeights(), []float32{8, 13, 11}) || attempts != 1 {
 		t.Fatalf("ordered interleaved Add = %v, %v, attempts=%d", out, err, attempts)
 	}
-	wantStage = false
 	later, earlier := graphcache.ContribID{0xe0}, graphcache.ContribID{0xd0}
 	out, err = s.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{
 		{Tail: "x", Head: "y", Weight: 1},
@@ -232,23 +232,10 @@ func TestDisorderedPeerBatchRetainsDistinctSourcesAcrossDefiniteWALRejection(t *
 		{Tail: "a", Head: "b", Weight: -large, Expiration: deadline},
 	}}
 	m := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: stamp, Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: request}}}
-	stage := rt.tarp.stage
 	rejection := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("reject peer batch")}
-	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		tx, ok := writer.(*graphcache.EdgeAddTransaction[string, *pb.Vertex])
-		if !ok {
-			t.Fatal("distinct bucket batch bypassed staged rows")
-		}
-		if got := tx.Result(); !slices.Equal(got, []graphcache.EdgeAddOutcome{{Effective: 2, Accepted: true}, {Effective: 1, Accepted: true}}) {
-			t.Fatalf("original peer outcomes = %v", got)
-		}
-		if err := stage(ctx, gen, snap, w, keys, writer); err != nil {
-			return err
-		}
-		return rejection
-	}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 2, Accepted: true}, {Effective: 1, Accepted: true}}, rejection)
 	err = s.ApplyMutation(ctx, m)
-	rt.tarp.stage = stage
+	restore()
 	if !errors.Is(err, rejection) || connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(peer) != 0 || s.publicationFaultCount != 1 {
 		t.Fatalf("peer rejection = %v, seq %d, faults %d", err, s.LocalSeq(peer), s.publicationFaultCount)
 	}
@@ -296,6 +283,137 @@ func TestDisorderedPeerBatchRetainsDistinctSourcesAcrossDefiniteWALRejection(t *
 		t.Fatalf("reopened peer seq = %d", s.LocalSeq(peer))
 	}
 	check(true)
+}
+
+func rejectStoredAddStage(t *testing.T, rt *ServingRuntime, want []graphcache.EdgeAddOutcome, rejection error) func() {
+	t.Helper()
+	stage := rt.tarp.stage
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		tx, ok := writer.(*graphcache.EdgeAddTransaction[string, *pb.Vertex])
+		if !ok {
+			t.Fatal("Add batch bypassed staged rows")
+		}
+		if got := tx.Result(); !slices.Equal(got, want) {
+			t.Fatalf("original peer outcomes = %v, want %v", got, want)
+		}
+		if err := stage(ctx, gen, snap, w, keys, writer); err != nil {
+			return err
+		}
+		return rejection
+	}
+	return func() { rt.tarp.stage = stage }
+}
+
+func TestInvertedTailPairDefiniteWALFailureAndPeerRepair(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+	s.WithTombstoneTTL(time.Hour)
+	const large = 1 << 30
+	key := graphstore.EdgeKey[string]{Tail: "x", Head: "y"}
+	if _, err := s.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: large}}); err != nil {
+		t.Fatal(err)
+	}
+	peer := hlc.NodeID{0xa1}
+	stamp := newHLC(rt.clock.Now().WallNs, peer)
+	later, earlier := graphcache.ContribID{0xe0}, graphcache.ContribID{0xd0}
+	expiration := timestamppb.New(time.Unix(0, stamp.WallNs).Add(time.Hour))
+	m := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: stamp, Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+		Edges:      []*pb.Edge{{Tail: key.Tail, Head: key.Head, Weight: 1}, {Tail: key.Tail, Head: key.Head, Weight: -large, Expiration: expiration}},
+		ContribIds: [][]byte{later[:], earlier[:]},
+	}}}}
+	rejected := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("reject tail pair")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: large, Accepted: true}, {Effective: 1, Accepted: true}}, rejected)
+	err := s.ApplyMutation(ctx, m)
+	restore()
+	if !errors.Is(err, rejected) || connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(peer) != 0 || s.publicationFaultCount != 1 {
+		t.Fatalf("definite rejection = %v, seq %d, faults %d", err, s.LocalSeq(peer), s.publicationFaultCount)
+	}
+	pending := s.pendingMutations[peer][1]
+	if pending == nil || !pending.applied {
+		t.Fatal("rejected WAL lost the already applied pair")
+	}
+	effect, ok := pending.walOp.(*graphAddEffectEnvelope)
+	if !ok || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1}) || !proto.Equal(effect.GraphMutation(), m) {
+		t.Fatal("retained WAL changed the original Add slot order, HLC or TTL")
+	}
+	if got, ok := rt.graph.GetWeight(key.Tail, key.Head); !ok || got != 1 {
+		t.Fatalf("retained pair weight = %g, found %t", got, ok)
+	}
+	// A different origin deletes the finite negative Source while the original
+	// pair is awaiting WAL repair. Replaying the pair must not re-add it.
+	deleter := hlc.NodeID{0xa2}
+	remove := &pb.Mutation{Origin: deleter[:], Seq: 1, Hlc: newHLC(stamp.WallNs+1, deleter), TombstoneExpiration: expiration,
+		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContribution{DeleteEdgeContribution: &pb.DeleteEdgeContributionRequest{Tail: key.Tail, Head: key.Head, ContribId: earlier[:]}}}}
+	if err := s.ApplyMutation(ctx, remove); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.ApplyMutation(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, s = newStagedGraphFirstVertexRuntime(t, dir)
+	if s.LocalSeq(peer) != 1 || s.LocalSeq(deleter) != 1 || s.publicationFaultCount != 0 {
+		t.Fatal("origin progress or repair drifted")
+	}
+	if got, ok := rt.graph.GetWeight(key.Tail, key.Head); !ok || got != large {
+		t.Fatalf("reopened weight = %g, found %t", got, ok)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		for i, id := range []graphcache.ContribID{later, earlier} {
+			row, ok, err := rows.GetSource(snap, gen, key, graphstore.SourceID{ContribID: id})
+			if err != nil {
+				return err
+			}
+			if ok != (i == 0) || ok && (row.Weight != 1 || !row.Expiration.IsZero() || row.HLC != hlcFromProto(stamp)) {
+				t.Fatalf("reopened Source %x = %+v, found %t", id, row, ok)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkSameBucketTailPair(b *testing.B) {
+	for _, count := range []int{8, 1024} {
+		for _, order := range []string{"ordered", "inverted"} {
+			b.Run(fmt.Sprintf("seed=%d/%s", count, order), func(b *testing.B) {
+				ctx := b.Context()
+				_, s := newStagedGraphFirstVertexRuntime(b, b.TempDir())
+				edge := &pb.Edge{Tail: "a", Head: "b", Weight: 1}
+				seed := make([]*pb.Edge, count)
+				for i := range seed {
+					seed[i] = edge
+				}
+				if _, err := s.AddEdges(ctx, &pb.AddEdgesRequest{Edges: seed}); err != nil {
+					b.Fatal(err)
+				}
+				var seq uint64
+				b.ReportAllocs()
+				for b.Loop() {
+					seq++
+					lo, hi := graphcache.ContribID{0xa3}, graphcache.ContribID{0xa4}
+					binary.BigEndian.PutUint64(lo[16:], seq)
+					binary.BigEndian.PutUint64(hi[16:], seq)
+					if order == "inverted" {
+						lo, hi = hi, lo
+					}
+					if _, err := s.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{edge, edge}, ContribIds: [][]byte{lo[:], hi[:]}}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
 }
 
 // Two established buckets receive one new Source each per peer sequence.
