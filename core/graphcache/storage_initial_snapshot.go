@@ -11,7 +11,7 @@ import (
 )
 
 // InitialGraphSnapshot writes the normalized live GraphOnly replay into a
-// hidden generation. The caller supplies ordered Edge causal barriers and
+// hidden generation. The caller supplies ordered Vertex and Edge barriers and
 // verified live rows with unique Vertex, Edge and Source identities, then
 // rechecks the original authority and active revision before publication.
 type InitialGraphSnapshot[S ~string, T any] struct {
@@ -21,13 +21,14 @@ type InitialGraphSnapshot[S ~string, T any] struct {
 	batch  *graphstore.GenerationBatch
 	now    time.Time
 
-	lastBarrier   EdgeKey[S]
-	lastVertex    S
-	edges         bool
-	finished      bool
-	failure       error
-	endpoints     map[S]struct{}
-	endpointBytes int
+	lastVertexBarrier S
+	lastEdgeBarrier   EdgeKey[S]
+	lastVertex        S
+	edges             bool
+	finished          bool
+	failure           error
+	endpoints         map[S]struct{}
+	endpointBytes     int
 }
 
 // BeginInitialGraphSnapshot checks both cuts before creating a writer. When
@@ -71,20 +72,45 @@ func (s *InitialGraphSnapshot[S, T]) latch(err error) error {
 	return err
 }
 
+// VertexCausalBarrier stages a unique retained floor before Edge barriers
+// and live rows.
+func (s *InitialGraphSnapshot[S, T]) VertexCausalBarrier(barrier SnapshotVertexCausalBarrier[S]) error {
+	if err := s.check(); err != nil {
+		return err
+	}
+	if s.lastEdgeBarrier != (EdgeKey[S]{}) || s.lastVertex != "" || s.edges || barrier.Key <= s.lastVertexBarrier {
+		return s.latch(fmt.Errorf("%w: unordered initial graph Vertex barrier", graphstore.ErrInvalidRow))
+	}
+	s.lastVertexBarrier = barrier.Key
+	key := graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: barrier.Key}
+	s.batch.Check(s.rows.PutFloor(s.batch, s.batch.ID(), key, graphstore.Floor{HLC: barrier.HLC}))
+	return s.latch(s.batch.Err())
+}
+
 // EdgeCausalBarrier stages a unique retained floor before any live row.
 func (s *InitialGraphSnapshot[S, T]) EdgeCausalBarrier(barrier SnapshotEdgeCausalBarrier[S]) error {
 	if err := s.check(); err != nil {
 		return err
 	}
-	last := s.lastBarrier
+	last := s.lastEdgeBarrier
 	if s.lastVertex != "" || s.edges || barrier.Tail == "" || barrier.Head == "" ||
 		barrier.Tail < last.Tail || barrier.Tail == last.Tail && barrier.Head <= last.Head {
 		return s.latch(fmt.Errorf("%w: unordered initial graph Edge barrier", graphstore.ErrInvalidRow))
 	}
-	s.lastBarrier = EdgeKey[S]{Tail: barrier.Tail, Head: barrier.Head}
+	s.lastEdgeBarrier = EdgeKey[S]{Tail: barrier.Tail, Head: barrier.Head}
 	key := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: barrier.Tail, Head: barrier.Head}
 	s.batch.Check(s.rows.PutFloor(s.batch, s.batch.ID(), key, graphstore.Floor{HLC: barrier.HLC}))
 	return s.latch(s.batch.Err())
+}
+
+func (s *InitialGraphSnapshot[S, T]) stagedFloor(key graphstore.FloorKey[S]) (graphstore.Floor, error) {
+	var floor graphstore.Floor
+	err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
+		var readErr error
+		floor, _, readErr = s.rows.Recovery(staged).GetFloor(key)
+		return readErr
+	})
+	return floor, err
 }
 
 // Vertex stages a unique live Vertex. Vertices precede Edges and follow
@@ -96,7 +122,28 @@ func (s *InitialGraphSnapshot[S, T]) Vertex(vertex SnapshotVertex[S, T]) error {
 	if s.edges || vertex.Key <= s.lastVertex || !cache.IsLiveAt(vertex.Expiration, s.now) {
 		return s.latch(fmt.Errorf("%w: unordered or expired initial graph Vertex", graphstore.ErrInvalidRow))
 	}
+	first := s.lastVertex == ""
 	s.lastVertex = vertex.Key
+	if vertex.Key <= s.lastVertexBarrier {
+		if first {
+			// All barriers precede Vertices, so one flush exposes every floor.
+			if err := s.batch.Flush(); err != nil {
+				return s.latch(err)
+			}
+		}
+		key := graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: vertex.Key}
+		floor, err := s.stagedFloor(key)
+		if err != nil {
+			return s.latch(err)
+		}
+		state := causalState{barrier: floor.HLC}
+		if state.transition(resetWrite, vertex.HLC, s.now) != installPayload {
+			return nil
+		}
+		if floor.HLC != (hlc.Timestamp{}) {
+			s.batch.Check(s.rows.DeleteFloor(s.batch, s.batch.ID(), key))
+		}
+	}
 	s.batch.Check(s.rows.PutVertex(s.batch, s.batch.ID(), vertex.Key, graphstore.Vertex[T]{
 		Value: vertex.Value, Expiration: vertex.Expiration, HLC: vertex.HLC,
 	}))
@@ -122,14 +169,12 @@ func (s *InitialGraphSnapshot[S, T]) Edge(key EdgeKey[S], noEndpointCreation boo
 	}
 	state := causalState{}
 	floorKey := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
-	if s.lastBarrier != (EdgeKey[S]{}) {
-		if err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
-			floor, _, err := s.rows.Recovery(staged).GetFloor(floorKey)
-			state.barrier = floor.HLC
-			return err
-		}); err != nil {
+	if s.lastEdgeBarrier != (EdgeKey[S]{}) {
+		floor, err := s.stagedFloor(floorKey)
+		if err != nil {
 			return s.latch(err)
 		}
+		state.barrier = floor.HLC
 	}
 	retainedBarrier := state.barrier
 	var header graphstore.Edge

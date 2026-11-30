@@ -226,7 +226,7 @@ func TestInitialGraphSnapshotNonemptyAndNoncanonicalCuts(t *testing.T) {
 	}
 }
 
-func TestInitialGraphSnapshotMatchesEdgeBarrierReplay(t *testing.T) {
+func TestInitialGraphSnapshotMatchesCausalBarrierReplay(t *testing.T) {
 	ctx := t.Context()
 	open := func() *graphstore.DB {
 		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -260,6 +260,15 @@ func TestInitialGraphSnapshotMatchesEdgeBarrierReplay(t *testing.T) {
 	oracle := NewGraphCacheWithStaging[string, string](time.Hour)
 	oracle.applicationClock = func() time.Time { return now }
 	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall, NodeID: hlc.NodeID{2}} }
+	for _, key := range []string{"dormant-vertex", "equal-vertex", "newer-vertex", "old-vertex", "protected-vertex"} {
+		floor := SnapshotVertexCausalBarrier[string]{Key: key, HLC: stamp(100)}
+		if err := stage.VertexCausalBarrier(floor); err != nil {
+			t.Fatal(err)
+		}
+		if !oracle.ApplyVertexCausalBarrierHLC(floor.Key, floor.HLC) {
+			t.Fatalf("oracle rejected Vertex barrier %+v", floor)
+		}
+	}
 	barrier := func(tail, head string, wall int64) SnapshotEdgeCausalBarrier[string] {
 		return SnapshotEdgeCausalBarrier[string]{Tail: tail, Head: head, HLC: stamp(wall)}
 	}
@@ -279,6 +288,17 @@ func TestInitialGraphSnapshotMatchesEdgeBarrierReplay(t *testing.T) {
 			t.Fatalf("oracle rejected Edge barrier %+v", floor)
 		}
 	}
+	for _, vertex := range []SnapshotVertex[string, string]{
+		{Key: "equal-vertex", Value: "equal payload", HLC: stamp(100), Expiration: later},
+		{Key: "newer-vertex", Value: "newer payload", HLC: stamp(101), Expiration: later},
+		{Key: "old-vertex", Value: "superseded payload", HLC: stamp(99), Expiration: later},
+		{Key: "protected-vertex", Value: "superseded payload", HLC: stamp(99), Expiration: later},
+	} {
+		if err := stage.Vertex(vertex); err != nil {
+			t.Fatal(err)
+		}
+		oracle.PutVertexWithExpirationHLC(vertex.Key, vertex.Value, vertex.Expiration, vertex.HLC)
+	}
 	add := func(id byte, wall int64, expiration time.Time) SnapshotContribution {
 		return SnapshotContribution{ContribID: ContribID{id}, HLC: stamp(wall), Weight: float32(id), Expiration: expiration}
 	}
@@ -296,6 +316,8 @@ func TestInitialGraphSnapshotMatchesEdgeBarrierReplay(t *testing.T) {
 		{"old-reset", "head", false, []SnapshotContribution{reset(39), add(8, 42, later)}},
 		{"protected", "missing", true, []SnapshotContribution{add(9, 61, later)}},
 		{"rejected", "missing", false, []SnapshotContribution{add(10, 69, first), add(11, 70, later)}},
+		{"old-vertex", "implicit-neighbor", false, []SnapshotContribution{add(12, 110, first), add(13, 111, later)}},
+		{"protected-vertex", "no-endpoint", true, []SnapshotContribution{add(14, 110, first)}},
 	} {
 		key := EdgeKey[string]{Tail: e.tail, Head: e.head}
 		if err := stage.Edge(key, e.protected, func(yield func(SnapshotContribution) error) error {
@@ -367,6 +389,32 @@ func TestInitialGraphSnapshotMatchesEdgeBarrierReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	if empty, err := old.Rows().EmptyGraph(ctx); err != nil || !empty {
-		t.Fatalf("published Edge barriers changed the old pinned cut: empty=%t/%v", empty, err)
+		t.Fatalf("published causal barriers changed the old pinned cut: empty=%t/%v", empty, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		value, found, err := rows.GetVertex(view.Snapshot, view.Generation, "old-vertex")
+		if err != nil || !found || value.Value != "" || !value.Expiration.Equal(first) || value.HLC != (hlc.Timestamp{}) {
+			t.Fatalf("Vertex recreated by first accepted Edge Source = %+v/%t/%v", value, found, err)
+		}
+		for _, key := range []string{"old-vertex", "dormant-vertex", "protected-vertex"} {
+			floor, present, err := rows.Recovery(view.Rows()).GetFloor(graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
+			if err != nil || !present || floor.HLC != stamp(100) {
+				t.Fatalf("retained Vertex barrier %q = %+v/%t/%v", key, floor, present, err)
+			}
+		}
+		for _, key := range []string{"protected-vertex", "no-endpoint", "dormant-vertex"} {
+			if value, present, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil || present {
+				t.Fatalf("unexpected Vertex %q = %+v/%t/%v", key, value, present, err)
+			}
+		}
+		for _, key := range []string{"equal-vertex", "newer-vertex"} {
+			floor, present, err := rows.Recovery(view.Rows()).GetFloor(graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
+			if err != nil || present {
+				t.Fatalf("consumed Vertex barrier %q = %+v/%t/%v", key, floor, present, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

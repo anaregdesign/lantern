@@ -57,7 +57,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB)
 	return nil
 }
 
-// InstallInitialGraphSnapshot stages a sealed floor-free image directly when
+// InstallInitialGraphSnapshot stages an eligible sealed image directly when
 // the receiver has no physical graph state. Other verified images use causal
 // merge replay. The application clock sample governs the entire hidden cut.
 func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *replication.InitialGraphSnapshotSource) (installed bool, searchIndexErr, err error) {
@@ -89,7 +89,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 			_ = finish(false)
 		}
 	}()
-	if err := source.Replay(initial.stage.EdgeCausalBarrier, initial.stage.Vertex, initial.stage.Edge); err != nil {
+	if err := source.Replay(initial.stage.VertexCausalBarrier, initial.stage.EdgeCausalBarrier, initial.stage.Vertex, initial.stage.Edge); err != nil {
 		return false, nil, err
 	}
 	if err := initial.stage.Finish(); err != nil {
