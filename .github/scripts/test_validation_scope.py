@@ -122,7 +122,7 @@ class ValidationScopeTest(unittest.TestCase):
         fallback = {s.name for s in affected_steps(full, scope.full("unknown"))}
         self.assertTrue({"go-test-cli", "go-test-server", "dart-test", "admin-test", "rust-test"} <= fallback)
         self.assertFalse({"sqlite-performance-probe", "admin-playwright", "current-functional-wire"} & fallback)
-        self.assertEqual(len(full), 79)
+        self.assertEqual(len(full), 78)
 
     def test_host_routing_changes_run_only_their_contracts(self):
         routing = dict.fromkeys(scope.CI_ROUTING, "M")
@@ -222,7 +222,7 @@ class ValidationScopeTest(unittest.TestCase):
                                   "admin-playwright", "sqlite-performance-probe"} & set(names))
                 for status in ("A", "D", "T", "R100", "U", ""):
                     self.assertTrue(scope.affected({path: status})["full"], status)
-        self.assertEqual(len(full), 79)
+        self.assertEqual(len(full), 78)
         self.assertNotIn("sqlite-performance-probe", {s.name for s in affected_steps(full, scope.full("policy"))})
 
     def test_fixture_union_deduplicates_python_and_preserves_unknown_policy(self):

@@ -39,7 +39,6 @@ def steps(evidence: Path) -> tuple[Step, ...]:
     for name, cmd in [("buf-format", ["format", "-d", "--exit-code"]), ("buf-lint", ["lint"])]:
         add(name, ".", "go", "run", "github.com/bufbuild/buf/cmd/buf@v1.70.0", *cmd)
     add("go-generate", ".", "go", "generate", "./...")
-    add("wire-generate", "server", "go", "tool", "wire", "./cmd")
     add("envdoc-generate", "server", "go", "run", "./internal/envdoc/cmd", "-out", "../docs/env.md")
     add("node-generate", "sdks/node", "bun", "run", "codegen")
     add("dart-generate", ".", "bash", "sdks/dart/scripts/codegen.sh")
@@ -156,7 +155,7 @@ def affected_steps(plan, scope, base="origin/main"):
             selected += (step,)
     if "controlled-native-provider" not in fixtures:
         return selected
-    # These are affected-only product contracts. The canonical full79 commands
+    # These are affected-only product contracts. The full plan commands
     # stay unchanged, and no provider/serving child is selected by these patterns.
     python = () if "docs-tests" in names else (Step("controlled-native-python-contracts", ".", (
         "python3", "-B", "-m", "unittest", "discover", "-s", ".github/scripts", "-p",

@@ -689,7 +689,7 @@ class SessionTest(unittest.TestCase):
         self.assertIn("restart", result["error"])
 
     def test_docs_discovery_pattern_runs_from_repo_root_with_nested_test_files(self):
-        # Reproduce step 74's layout: no root test_*.py; five discovery files
+        # Reproduce the docs-tests layout: no root test_*.py; five discovery files
         # under .github/scripts. These are real unittest subprocesses, not a
         # mock success or imported gate receipt.
         names = ("test_ci_docs.py", "test_evidence_only_pr.py", "test_go_modules.py",
@@ -721,12 +721,12 @@ class SessionTest(unittest.TestCase):
             synthetic_prefix.append(step.name)
             log.write_text("Synthetic test prefix; no production qualification\n")
             return 0, True
-        # 76 mock prefix commands followed by the three real final subprocesses.
+        # Mock the prefix commands and run the three final subprocesses.
         # The temporary fixture report is only a regression test artifact.
         with patch.object(self.session, "run", side_effect=run):
             result = self.qualify()
-        self.assertEqual(len(synthetic_prefix), 76)
-        self.assertEqual((result["executed"], result["carried"]), (79, 0))
+        self.assertEqual(len(synthetic_prefix), len(self.session.plan) - 3)
+        self.assertEqual((result["executed"], result["carried"]), (78, 0))
         self.assertEqual([r["name"] for r in result["steps"][-3:]],
                          ["docs-tests", "final-diff", "final-clean"])
         log = Path(result["steps"][-3]["log"])
@@ -776,7 +776,7 @@ class PlanTest(unittest.TestCase):
             with self.subTest(indexes=indexes), self.assertRaises(ValueError):
                 Step("invalid", ".", ("fixture", "*.py"), glob_args=indexes)
 
-    def test_all_79_executor_calls_preserve_declared_argv_cwd_and_environment(self):
+    def test_executor_calls_preserve_declared_argv_cwd_and_environment(self):
         with tempfile.TemporaryDirectory(prefix="gate argv with spaces ") as directory:
             root = Path(directory) / "repo with spaces"
             root.mkdir()
@@ -797,7 +797,7 @@ class PlanTest(unittest.TestCase):
                     patch.object(session, "check_go_inputs") as check_inputs:
                 for index, step in enumerate(session.plan):
                     self.assertEqual(session.run(step, session.evidence / f"mock-{index}.log"), (0, True))
-            self.assertEqual(len(captured), 79)
+            self.assertEqual(len(captured), len(session.plan))
             self.assertEqual(check_inputs.call_count, 6)
             for step, (command, kwargs) in zip(session.plan, captured):
                 with self.subTest(step=step.name):
@@ -822,12 +822,15 @@ class PlanTest(unittest.TestCase):
 
     def test_complete_plan_keeps_install_order_generation_and_unsupported_qualification(self):
         plan = steps(Path("/tmp/fixture-evidence"))
-        self.assertEqual(len(plan), 79)
-        self.assertEqual(len({s.name for s in plan}), 79)
+        self.assertEqual(len(plan), 78)
+        self.assertEqual(len({s.name for s in plan}), len(plan))
         self.assertEqual([s.name for s in plan[:6]], ["harness-contracts", "node-frozen-install", "node-prebuild",
                          "admin-frozen-install", "example-frozen-preflight", "gofmt"])
         names = {s.name for s in plan}
         self.assertTrue(gate.ELIGIBLE <= names)
+        generation_checks = {"go-generate", "envdoc-generate", "generated-drift"}
+        self.assertEqual([s.name for s in plan if s.name in generation_checks],
+                         ["go-generate", "envdoc-generate", "generated-drift"])
         for name in ("generated-drift", "rust-real-wire", "current-functional-wire", "sqlite-performance-probe",
                      "admin-playwright", "final-clean", "go-test-."):
             self.assertIn(name, names)

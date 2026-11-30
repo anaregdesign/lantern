@@ -83,7 +83,7 @@ class BenchHeapVerificationTest(unittest.TestCase):
         step = next(item for item in plan if item.name == "server-bench-heap-tests")
         self.assertEqual(step.cwd, ".")
         self.assertEqual(step.command, ("python3", "-B", ".github/scripts/verify_bench_heap.py"))
-        self.assertEqual(len(plan), 79)
+        self.assertEqual(len(plan), 78)
         for path, selected in (("server/benchheap/observe.go", True),
                                ("server/cmd/bench_heap_disabled.go", True),
                                (".github/scripts/verify_bench_heap.py", True),

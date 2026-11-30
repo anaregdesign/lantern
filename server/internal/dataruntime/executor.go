@@ -174,9 +174,8 @@ func (noopHotPathMetrics) OnGetEdges(int, int)                 {}
 func (noopHotPathMetrics) OnEdgeContribDeduped(int)            {}
 
 // ScanLimits caps the per-call pagination knobs for the prefix RPCs. It is
-// a value struct rather than a pointer-to-provider type so the service
-// stays test-instantiable without the wire graph; production callers get
-// it from provider.ScanConfig via the adapter constructor below.
+// a value type. The Server composition derives it from provider.ScanConfig;
+// tests can construct an Executor directly.
 type ScanLimits struct {
 	ScanDefaultLimit           uint32
 	ScanMaxLimit               uint32
@@ -222,7 +221,7 @@ func NewExecutor(cache Backend) *Executor {
 }
 
 // WithScanLimits returns s with its prefix-RPC limits replaced. Intended
-// for the wire provider in package main to thread provider.ScanConfig into
+// for the Server composition to pass provider.ScanConfig into
 // the service without forcing every test caller to construct the struct.
 func (s *Executor) WithScanLimits(l ScanLimits) *Executor {
 	s.scan = l
@@ -230,7 +229,7 @@ func (s *Executor) WithScanLimits(l ScanLimits) *Executor {
 }
 
 // WithSearchLimits returns s with its SearchVertices configuration replaced.
-// Intended for the wire provider in package main to thread
+// Intended for the Server composition to pass
 // provider.SearchConfig into the service. Defaults leave search disabled so
 // unit tests that construct Executor directly get the FAILED_PRECONDITION
 // path until they opt in.
@@ -252,7 +251,7 @@ type CapacityLimits struct {
 }
 
 // WithCapacityLimits returns s with its aggregate capacity caps replaced.
-// Intended for the wire provider to thread provider.CacheConfig into the
+// Intended for the Server composition to pass provider.CacheConfig into the
 // service.
 func (s *Executor) WithCapacityLimits(l CapacityLimits) *Executor {
 	s.capacity.Store(&l)

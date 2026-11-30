@@ -24,16 +24,12 @@ The server imports `pb/` and `core/` only — **never** the client SDK. If a ser
 needs the client (e.g. a full-stack bufconn round-trip), put it in `tests/integration/`
 in the root module instead of under `server/`.
 
-## Dependency injection: google/wire
+## Dependency injection
 
-- [cmd/wire.go](cmd/wire.go) holds the provider list (hand-edited, build-tagged
-  `wireinject`).
-- [cmd/wire_gen.go](cmd/wire_gen.go) is generated — **never hand-edit it.** Regenerate
-  from this directory after changing providers:
-
-  ```bash
-  go tool wire ./cmd       # or: make wire (from repo root)
-  ```
+- [cmd/composition.go](cmd/composition.go) assembles the Server with explicit
+  constructor calls. Keep one composition root for normal startup and native
+  listener adoption. Preserve the typed certification dependencies and release
+  acquired resources in reverse order on startup failure.
 
 - **Providers take the focused sub-config slice they actually need** (e.g.
   `NewListener` takes `NetConfig` plus the private runtime-certification
@@ -59,13 +55,10 @@ in the root module instead of under `server/`.
   certification binds that source, and public activation binds the certified
   Executor after authentication setup. A detached capture carries graph and
   ledger data only.
-- **wire cannot handle generic type arguments**, so the cache provider returns the
-  concrete `GraphCache[string, *Vertex]`. Re-check this before trying to introduce
-  generics in the provider graph.
 
 ## Tests
 
 Follow the repo-wide 1:1 source↔test pairing (one `xxx_test.go` per `xxx.go`; sub-tests
-via `t.Run`, not `xxx_<concern>_test.go` siblings). The service/wire layers are
+via `t.Run`, not `xxx_<concern>_test.go` siblings). The service and composition layers are
 historically under-tested — add at least a minimal table test alongside any non-trivial
 change.

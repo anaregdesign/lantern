@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"net"
 	"os"
 	"path/filepath"
@@ -120,100 +124,208 @@ func reserveRuntimeTestPort(t *testing.T) (net.Listener, int) {
 	return listener, port
 }
 
-func TestWireRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
-	source, err := os.ReadFile("wire_gen.go")
+func TestCompositionRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
+	source, err := parser.ParseFile(token.NewFileSet(), "composition.go", nil, parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(source)
-	shutdownPlanName := ""
-	for _, line := range strings.Split(text, "\n") {
-		if strings.Contains(line, ":= provider.NewManagedShutdownPlan(managedLifecycleCertified)") {
-			shutdownPlanName = strings.TrimSpace(strings.SplitN(line, ",", 2)[0])
+	var composition *ast.BlockStmt
+	for _, declaration := range source.Decls {
+		if function, ok := declaration.(*ast.FuncDecl); ok && function.Name.Name == "initializeAppWithListeners" {
+			composition = function.Body
+			break
 		}
+	}
+	if composition == nil {
+		t.Fatal("missing initializeAppWithListeners")
+	}
+
+	type invocation struct {
+		call   *ast.CallExpr
+		assign *ast.AssignStmt
+	}
+	calls := make(map[string][]invocation)
+	callCounts := make(map[string]int)
+	ast.Inspect(composition, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallExpr); ok {
+			callCounts[types.ExprString(call.Fun)]++
+		}
+		assignment, ok := node.(*ast.AssignStmt)
+		if ok && len(assignment.Rhs) == 1 {
+			if call, ok := assignment.Rhs[0].(*ast.CallExpr); ok {
+				name := types.ExprString(call.Fun)
+				calls[name] = append(calls[name], invocation{call, assignment})
+			}
+		}
+		return true
+	})
+	oneCall := func(name string) invocation {
+		t.Helper()
+		if got := callCounts[name]; got != 1 {
+			t.Fatalf("composition calls %s %d times, want exactly once", name, got)
+		}
+		if len(calls[name]) != 1 {
+			t.Fatalf("composition does not bind the result of %s", name)
+		}
+		return calls[name][0]
 	}
 	ordered := []string{
-		"provider.NewServingRuntime(",
-		"newLanternService(",
-		"newLanternReplicationService(",
-		"provider.NewRuntimeCertified(",
-		"provider.NewBackupper(",
-		"provider.NewManagedLogRuntime(",
-		"provider.NewManagedOperationalRuntime(",
-		"provider.NewManagedSlowRPCRuntime(",
-		"provider.NewRateLimitInterceptorProvider(",
-		"provider.NewRateRecoveryRuntime(",
-		"provider.NewManagedRateRuntime(",
-		"provider.NewValidationInterceptorProvider(",
-		"provider.NewManagedRequestRuntime(",
-		"provider.NewManagedBackupRuntime(",
-		"provider.NewGraphPolicyOwner(",
-		"provider.NewManagedCapacityRuntime(",
-		"provider.NewServingReadinessGate(",
-		"provider.NewManagedLifecycleRuntime(",
-		"provider.NewManagedSearchRuntime(",
-		"provider.NewWorkloadPeerTransport(",
-		"provider.NewSnapshotInstallerSelection(",
-		"provider.NewManagedReplicationRuntime(",
-		"provider.NewManagedOperationalCertified(",
-		"provider.NewPublicSecurityCertified(",
-		"provider.NewOIDCPublicReceiptsCertified(",
-		"provider.NewListener(",
-		"provider.NewServingMetricsServer(",
-		"provider.NewManagedReplicationPump(",
-		"provider.NewManagedAntiEntropyDriver(",
+		"provider.NewServingRuntime",
+		"newLanternService",
+		"newLanternReplicationService",
+		"provider.NewRuntimeCertified",
+		"provider.NewSecurityRuntime",
+		"provider.NewBackupper",
+		"provider.NewWorkloadPeerIdentity",
+		"provider.NewManagedLogRuntime",
+		"provider.NewManagedOperationalRuntime",
+		"provider.NewManagedSlowRPCRuntime",
+		"provider.NewRateLimitInterceptorProvider",
+		"provider.NewRateRecoveryRuntime",
+		"provider.NewManagedRateRuntime",
+		"provider.NewValidationInterceptorProvider",
+		"provider.NewManagedRequestRuntime",
+		"provider.NewManagedBackupRuntime",
+		"provider.NewGraphPolicyOwner",
+		"provider.NewManagedCapacityRuntime",
+		"provider.NewServingReadinessGate",
+		"provider.NewManagedLifecycleRuntime",
+		"provider.NewManagedSearchRuntime",
+		"provider.NewWorkloadPeerTransport",
+		"provider.NewSnapshotInstallerSelection",
+		"provider.NewManagedReplicationRuntime",
+		"provider.NewManagedOperationalCertified",
+		"provider.NewPublicSecurityCertified",
+		"provider.NewOIDCPublicReceiptsCertified",
+		"provider.NewListener",
+		"provider.NewPublicLanternListener",
+		"provider.NewManagedLifecycleConfig",
+		"service.NewLanternServer",
+		"provider.NewManagedShutdownPlan",
+		"provider.NewServingMetricsServer",
+		"provider.NewManagedReplicationPump",
+		"provider.NewManagedAntiEntropyDriver",
+		"provider.NewPeerPlaneServer",
+		"newApp",
 	}
-	previous := -1
-	for _, needle := range ordered {
-		index := strings.Index(text, needle)
-		if index < 0 {
-			t.Fatalf("generated injector is missing %q", needle)
+	previous := token.NoPos
+	for _, name := range ordered {
+		position := oneCall(name).call.Pos()
+		if position <= previous {
+			t.Fatalf("composition calls %s out of certification order", name)
 		}
-		if index <= previous {
-			t.Fatalf("generated injector constructs %q out of certification order", needle)
+		previous = position
+	}
+
+	// Check argument identity through the binding returned by each constructor.
+	// This keeps the checks independent of local variable names and formatting.
+	bindings := []struct {
+		consumer string
+		start    int
+		sources  []string
+	}{
+		{"newLanternService", 0, []string{"provider.NewServingRuntime"}},
+		{"newLanternReplicationService", 0, []string{"provider.NewServingRuntime"}},
+		{"provider.NewRuntimeCertified", 0, []string{"provider.NewServingRuntime", "newLanternService", "newLanternReplicationService"}},
+		{"provider.NewManagedRequestRuntime", 1, []string{"provider.NewManagedOperationalRuntime", "newLanternService", "provider.NewValidationInterceptorProvider"}},
+		{"provider.NewManagedBackupRuntime", 1, []string{"provider.NewManagedOperationalRuntime", "provider.NewBackupper"}},
+		{"provider.NewGraphPolicyOwner", 1, []string{"provider.NewServingRuntime", "newLanternService", "provider.NewRuntimeCertified"}},
+		{"provider.NewManagedCapacityRuntime", 1, []string{"provider.NewManagedOperationalRuntime", "provider.NewGraphPolicyOwner"}},
+		{"provider.NewManagedLifecycleRuntime", 3, []string{"provider.NewReadinessConfig", "provider.NewServingReadinessGate"}},
+		{"provider.NewManagedSearchRuntime", 1, []string{"provider.NewManagedOperationalRuntime", "newLanternService"}},
+		{"provider.NewManagedReplicationRuntime", 2, []string{
+			"provider.NewPeerConfig", "provider.NewAntiEntropyConfig", "provider.NewWorkloadPeerResolver", "provider.NewReplicationConfig",
+			"provider.NewWorkloadPeerTransport", "newLanternService", "provider.NewRuntimeGraph", "provider.NewDomainMetrics", "provider.NewDomainMetrics",
+			"provider.NewServingReadinessGate", "provider.NewLogger", "provider.NewSnapshotInstallerSelection", "provider.NewRuntimeCertified", "provider.NewManagedSearchRuntime",
+		}},
+		{"provider.NewManagedOperationalCertified", 1, []string{
+			"provider.NewSecurityRuntime", "provider.NewManagedOperationalRuntime", "newLanternService",
+			"provider.NewManagedSlowRPCRuntime", "provider.NewManagedRateRuntime", "provider.NewManagedRequestRuntime", "provider.NewManagedBackupRuntime",
+			"provider.NewManagedCapacityRuntime", "provider.NewManagedLifecycleRuntime", "provider.NewManagedSearchRuntime", "provider.NewManagedReplicationRuntime",
+		}},
+		{"provider.NewPublicSecurityCertified", 5, []string{"provider.NewRuntimeCertified", "provider.NewManagedLogRuntime", "provider.NewManagedOperationalCertified"}},
+		{"provider.NewOIDCPublicReceiptsCertified", 0, []string{
+			"provider.NewReceiptConfig", "provider.NewSecurityRuntime", "provider.NewServingRuntime", "newLanternService",
+			"provider.NewBackupper", "provider.NewRuntimeCertified", "provider.NewPublicSecurityCertified",
+		}},
+		{"provider.NewListener", 1, []string{"provider.NewRuntimeCertified", "provider.NewOIDCPublicReceiptsCertified"}},
+		{"provider.NewPublicLanternListener", 0, []string{"provider.NewListener"}},
+		{"provider.NewManagedLifecycleConfig", 0, []string{"provider.NewManagedLifecycleRuntime"}},
+		{"service.NewLanternServer", 0, []string{
+			"provider.NewPublicLanternListener", "provider.NewLogger", "provider.NewManagedLifecycleConfig", "provider.NewHealthChecker",
+			"provider.NewGraphPolicyOwner", "newLanternService", "newLanternReplicationService",
+		}},
+		{"provider.NewManagedShutdownPlan", 0, []string{"provider.NewManagedLifecycleRuntime"}},
+		{"provider.NewManagedReplicationPump", 0, []string{"provider.NewManagedReplicationRuntime"}},
+		{"provider.NewManagedAntiEntropyDriver", 0, []string{"provider.NewManagedReplicationRuntime"}},
+		{"provider.NewPeerPlaneServer", 1, []string{"provider.NewWorkloadPeerIdentity", "newLanternReplicationService"}},
+		{"provider.NewPeerPlaneServer", 5, []string{"provider.NewRuntimeCertified"}},
+		{"newApp", 0, []string{
+			"provider.NewConfig", "provider.NewLogger", "newLanternService", "service.NewLanternServer", "provider.NewManagedShutdownPlan",
+			"provider.NewGraphPolicyOwner", "provider.NewServingMetricsServer",
+		}},
+		{"newApp", 10, []string{"provider.NewManagedReplicationPump", "provider.NewManagedAntiEntropyDriver", "provider.NewServingReadinessGate", "provider.NewShutdownConfig", "provider.NewBackupper"}},
+	}
+	for _, binding := range bindings {
+		arguments := oneCall(binding.consumer).call.Args
+		for offset, source := range binding.sources {
+			index := binding.start + offset
+			want := types.ExprString(oneCall(source).assign.Lhs[0])
+			if index >= len(arguments) {
+				t.Fatalf("%s is missing argument %d from %s", binding.consumer, index+1, source)
+			}
+			if got := types.ExprString(arguments[index]); got != want {
+				t.Errorf("%s argument %d = %s, want %s from %s", binding.consumer, index+1, got, want, source)
+			}
 		}
-		previous = index
 	}
-	for _, owner := range []string{"provider.NewBackupper(", "provider.NewRateLimitInterceptorProvider(", "provider.NewRateRecoveryRuntime(", "provider.NewManagedRateRuntime(", "provider.NewValidationInterceptorProvider(", "provider.NewManagedRequestRuntime(", "provider.NewManagedBackupRuntime(", "provider.NewGraphPolicyOwner(", "provider.NewManagedCapacityRuntime(", "provider.NewServingReadinessGate(", "provider.NewManagedLifecycleRuntime(", "provider.NewManagedShutdownPlan(", "provider.NewManagedLifecycleConfig(", "provider.NewManagedSearchRuntime(", "provider.NewManagedReplicationRuntime(", "provider.NewManagedReplicationPump(", "provider.NewManagedAntiEntropyDriver("} {
-		if strings.Count(text, owner) != 1 {
-			t.Fatalf("generated injector does not construct exactly one %q", owner)
+	for _, bypass := range []string{
+		"provider.NewLifecycleConfig", "provider.NewReplicationPump", "provider.NewAntiEntropyDriver",
+		"provider.NewSearchCertifiedReplicationPump", "provider.NewSearchCertifiedAntiEntropyDriver",
+	} {
+		if callCounts[bypass] != 0 {
+			t.Errorf("composition bypasses certified owners via %s", bypass)
 		}
 	}
-	if !strings.Contains(text, "provider.NewManagedRequestRuntime(ctx, managedOperationalRuntime, executor, validationInterceptor)") ||
-		!strings.Contains(text, "provider.NewManagedBackupRuntime(ctx, managedOperationalRuntime, backupper)") ||
-		!strings.Contains(text, "provider.NewGraphPolicyOwner(cacheConfig, servingRuntime, executor, runtimeCertified)") ||
-		!strings.Contains(text, "provider.NewManagedCapacityRuntime(ctx, managedOperationalRuntime, graphPolicyOwner)") ||
-		!strings.Contains(text, "provider.NewManagedSearchRuntime(ctx, managedOperationalRuntime, executor)") ||
-		!strings.Contains(text, "provider.NewManagedOperationalCertified(ctx, securityRuntime, managedOperationalRuntime, executor, managedSlowRPCCertified, managedRateCertified, managedRequestRuntime, managedBackupCertified, managedCapacityCertified, managedLifecycleCertified, managedSearchCertified, managedReplicationCertified)") {
-		t.Fatal("generated injector does not certify the actual Request executor and validator together")
+
+	owners := []string{"provider.NewServingRuntime", "provider.NewSecurityRuntime", "provider.NewWorkloadPeerIdentity", "provider.NewListener", "provider.NewPeerPlaneServer"}
+	registrations := calls["append"]
+	if len(registrations) != len(owners) {
+		t.Fatalf("composition registers %d resource cleanups, want %d", len(registrations), len(owners))
 	}
-	if !strings.Contains(text, "service.NewLanternServer(lanternListener, logger, lifecycleConfig, healthChecker, graphPolicyOwner, executor, replication)") ||
-		shutdownPlanName == "" || !strings.Contains(text, "newApp(config, logger, executor, lanternServer, "+shutdownPlanName+", graphPolicyOwner, metricsServer") {
-		t.Fatal("generated injector does not share one managed GC watcher with LanternServer and App")
+	cleanupStack := types.ExprString(registrations[0].assign.Lhs[0])
+	for i, owner := range owners {
+		acquisition := oneCall(owner)
+		if len(acquisition.assign.Lhs) < 2 {
+			t.Fatalf("%s does not return an owned cleanup", owner)
+		}
+		registration := registrations[i]
+		want := types.ExprString(acquisition.assign.Lhs[1])
+		arguments := registration.call.Args
+		if len(arguments) != 2 || types.ExprString(arguments[0]) != cleanupStack ||
+			types.ExprString(registration.assign.Lhs[0]) != cleanupStack || types.ExprString(arguments[1]) != want ||
+			registration.call.Pos() <= acquisition.call.Pos() {
+			t.Errorf("cleanup for %s is not appended to the shared stack after acquisition", owner)
+		}
 	}
-	if !strings.Contains(text, "provider.NewOIDCPublicReceiptsCertified(receiptConfig, securityRuntime, servingRuntime, executor, backupper, runtimeCertified, publicSecurityCertified)") ||
-		!strings.Contains(text, "backupper, peerConfig") {
-		t.Fatal("generated injector does not share the certified Backup producer with App")
-	}
-	if strings.Contains(text, "provider.NewLifecycleConfig(") ||
-		!strings.Contains(text, "provider.NewManagedLifecycleConfig(managedLifecycleCertified)") ||
-		!strings.Contains(text, "provider.NewManagedShutdownPlan(managedLifecycleCertified)") ||
-		!strings.Contains(text, "readinessConfig, gate)") {
-		t.Fatal("generated injector does not share the actual readiness gate and shutdown plan")
-	}
-	if !strings.Contains(text, "cleanup4()\n\t\tcleanup3()\n\t\tcleanup2()\n\t\tcleanup()") {
-		t.Fatal("generated injector does not release listener before the serving runtime")
-	}
-	if strings.Contains(text, "provider.NewReplicationPump(") || strings.Contains(text, "provider.NewAntiEntropyDriver(") ||
-		strings.Contains(text, "provider.NewSearchCertifiedReplicationPump(") || strings.Contains(text, "provider.NewSearchCertifiedAntiEntropyDriver(") ||
-		!strings.Contains(text, "provider.NewManagedReplicationPump(managedReplicationCertified)") ||
-		!strings.Contains(text, "provider.NewManagedAntiEntropyDriver(managedReplicationCertified)") {
-		t.Fatal("generated injector can bypass the actual managed replication bundle")
-	}
-	if strings.Count(text, "provider.NewSnapshotInstallerSelection(") != 1 ||
-		strings.Count(text, "provider.NewWorkloadPeerTransport(") != 1 ||
-		!strings.Contains(text, "peerConfig, antiEntropyConfig, peerResolver, replicationConfig, peerTransport, executor, graphCache, domainMetrics, domainMetrics, gate, logger, snapshotInstallerSelection, runtimeCertified, managedSearchCertified)") {
-		t.Fatal("generated injector does not share the transport, telemetry, readiness gate, installer and final Search installation with the worker pair")
+	reverseCleanup := false
+	ast.Inspect(composition, func(node ast.Node) bool {
+		loop, ok := node.(*ast.RangeStmt)
+		if !ok || loop.Value == nil || types.ExprString(loop.X) != "slices.Backward("+cleanupStack+")" {
+			return true
+		}
+		for _, statement := range loop.Body.List {
+			if expression, ok := statement.(*ast.ExprStmt); ok {
+				call, ok := expression.X.(*ast.CallExpr)
+				if ok && len(call.Args) == 0 && types.ExprString(call.Fun) == types.ExprString(loop.Value) {
+					reverseCleanup = true
+				}
+			}
+		}
+		return false
+	})
+	if !reverseCleanup {
+		t.Fatal("composition does not release its shared cleanup stack in reverse")
 	}
 }
 
@@ -580,7 +692,53 @@ func TestInitializeAppDurableFailureClosesPartialOwners(t *testing.T) {
 	}()
 	lease, err = graphstore.OpenExisting(t.Context(), path, hlc.NodeID{})
 	if err != nil {
-		t.Fatalf("injector cleanup leaked durable lease: %v", err)
+		t.Fatalf("composition cleanup leaked durable lease: %v", err)
+	}
+	if err := lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInitializeAppFailureAfterPublicListenerAdoptionReleasesOwners(t *testing.T) {
+	launch, err := listenerlaunch.Reserve(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer launch.Close()
+	public, _ := launch.Addresses()
+	address, err := net.ResolveTCPAddr("tcp", public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "graph")
+	setDurableRuntimeEnv(t, "fresh", path, address.Port)
+	// The LLM constructor runs after certified listener adoption and rejects
+	// the missing model locally before creating a client.
+	t.Setenv("LANTERN_LLM_PROVIDER", "openai")
+	t.Setenv("LANTERN_LLM_MODEL", "")
+
+	app, cleanup, err := initializeAppWithListeners(t.Context(), launch)
+	if app != nil || cleanup != nil || err == nil || !strings.Contains(err.Error(), "LANTERN_LLM_MODEL is required") {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatalf("initializeAppWithListeners after adoption = %p, %v, %v", app, cleanup != nil, err)
+	}
+	if err := launch.Adopted(); err != nil {
+		t.Fatalf("composition did not reach certified public listener adoption: %v", err)
+	}
+	// Rebind while the launch owner is still live so it cannot mask a missing
+	// composition rollback.
+	listener, err := net.Listen("tcp", public)
+	if err != nil {
+		t.Fatalf("late composition failure leaked public listener: %v", err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := graphstore.OpenExisting(t.Context(), path, hlc.NodeID{})
+	if err != nil {
+		t.Fatalf("late composition failure leaked durable lease: %v", err)
 	}
 	if err := lease.Close(); err != nil {
 		t.Fatal(err)
@@ -689,7 +847,7 @@ func TestInitializeAppGraphOnlyDefault(t *testing.T) {
 	cleanup()
 	listener, err := net.Listen("tcp", ":"+strconv.Itoa(port))
 	if err != nil {
-		t.Fatalf("graph-only injector cleanup leaked listener: %v", err)
+		t.Fatalf("graph-only composition cleanup leaked listener: %v", err)
 	}
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)

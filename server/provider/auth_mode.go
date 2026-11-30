@@ -10,7 +10,7 @@ import (
 // validateAuthMode rejects ignored trust settings before configuration is
 // published. Rejection depends on presence, including empty values and case
 // variants; retired settings are never parsed or registered as live defaults.
-// OIDC activation additionally requires the certified Wire graph.
+// OIDC activation additionally requires certified Server composition.
 func validateAuthMode(reader *envconfig.Reader) error {
 	mode := reader.String("LANTERN_AUTH_MODE", "off")
 	if mode != "off" && mode != "oidc" {

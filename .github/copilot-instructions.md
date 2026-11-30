@@ -20,8 +20,7 @@ current in-repo consumers with the change. See
 
 - `pb/**` — protobuf messages + Connect-Go stubs. Regenerate with `go generate ./...`
   (runs `buf generate`; **never** pass `--clean`).
-- `server/cmd/wire_gen.go` — google/wire output. Regenerate from `server/` with
-  `go tool wire ./cmd`.
+- `docs/env.md` — environment variable reference. Regenerate with `make envdoc`.
 - `sdks/dart/lib/src/gen/**` — Dart Protobuf + Connect stubs. Regenerate with
   `sdks/dart/scripts/codegen.sh` (which cleans only that generated directory).
 - `sdks/rust/src/generated/**` — private Tonic/Prost stubs. Regenerate from
@@ -45,6 +44,8 @@ current in-repo consumers with the change. See
   place that depends on everything. Cross-module Go integration tests live in
   `tests/integration/`, not under the producing package; standalone Node real-wire
   tests live in `sdks/node/test/` per `CONTRIBUTING.md`.
+- **Server DI uses explicit constructors.** Update [the composition root](../server/cmd/composition.go)
+  when provider dependencies change. Preserve typed certification and reverse-order cleanup.
 - **Rust is standalone.** `sdks/rust/` is a Cargo crate outside `go.work`,
   and its edition-2024 private module is `generated` (`gen` is reserved).
   No generated gRPC service clients are exported from the crate root.

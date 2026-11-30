@@ -785,9 +785,9 @@ live buffer alone does not make a retained replay gap.
 Handler implementation notes (issue #180):
 
 - The handler is `service.LanternReplicationService` in
-  `server/internal/dataruntime/replication.go`; it is wired in `server/cmd/wire.go`
-  alongside `LanternService` and shares the same `*mutationlog.Log` as
-  the write path.
+  `server/internal/dataruntime/replication.go`. The Server composes it alongside
+  `LanternService` in `server/cmd/composition.go` using the same
+  `*mutationlog.Log` as the write path.
 - The handler maps `mutationlog.ErrGapped` to `codes.FailedPrecondition`
   with the message `"gapped"` at subscribe time; only a live-channel
   overflow carries the typed transient reason. Both keep the existing

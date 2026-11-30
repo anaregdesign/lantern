@@ -43,11 +43,8 @@ func (s *Executor) WithStatusInfo(info StatusInfo) *Executor {
 
 // MarkStarted records the wall-clock instant the server began serving
 // requests. Intended to be called from the service.LanternServer lifecycle right
-// before the Connect listener starts accepting so the value reflects
-// "ready to serve" rather than wire-init time. Safe to call multiple
-// times — only the first call wins so a hot-reload that re-invokes Run
-// does not reset the uptime
-// gauge mid-flight.
+// before the Connect listener starts accepting. Only the first call sets
+// the timestamp, so a hot-reload that re-invokes Run preserves uptime.
 func (s *Executor) MarkStarted(t time.Time) {
 	s.startedAtOnce.Do(func() {
 		s.startedAt = t

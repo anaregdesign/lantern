@@ -179,7 +179,7 @@ jobs:
         env:
           CONTROLLED_GOOGLE_EXPECTED_REVISION: ${{ github.sha }}
         # Pure cases only: no opt-in child, provider, native time or listener.
-        # Keep the independent 79-step local plan and normal qualification intact.
+        # Keep the independent full local plan and normal qualification intact.
         run: |
           test -n "$CONTROLLED_GOOGLE_EXPECTED_REVISION"
           go test -tags=lantern_test_time -ldflags "-X github.com/anaregdesign/lantern/server/cmd.controlledGoogleRevision=$CONTROLLED_GOOGLE_EXPECTED_REVISION" -run '^TestControlledGoogle(BuildRevision|Counters|ExactDefaultGenesis|CaptureFailureFinalizes|InputFailsBeforeComposition|ReadinessContracts)$' -count=1 ./cmd
@@ -413,7 +413,7 @@ jobs:
       - name: buf lint
         if: needs.scope.outputs.docs_only != 'true' && needs.scope.outputs.evidence_only != 'true' && needs.scope.outputs.generation_required == 'true'
         run: buf lint
-      - name: Generated code is up to date (wire + buf + envdoc)
+      - name: Generated code is up to date (Buf + envdoc)
         if: needs.scope.outputs.docs_only != 'true' && needs.scope.outputs.evidence_only != 'true' && needs.scope.outputs.generation_required == 'true'
         env:
           GOWORK: 'off'
