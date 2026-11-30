@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
@@ -317,15 +318,19 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 		if err != nil {
 			return nil, err
 		}
+		if s.tombstoneTTL > 0 && limit != 0 {
+			if graph := s.storedEdgeGraphLocked(); graph != nil && graph.UsesStorageKeyPrefixIndex() {
+				deleted, err := s.commitStoredEdgePrefixDelete(ctx, graph, in, limit, ts, tombExp)
+				if err != nil {
+					return nil, err
+				}
+				s.metrics.OnScan("DeleteEdgesByPrefix", deleted, time.Since(start))
+				return &pb.DeleteEdgesByPrefixResponse{Deleted: uint64(deleted)}, nil
+			}
+		}
 		var mutationOp *pb.MutationOp
 		preflight := func(keys []graphcache.EdgeKey[string]) error {
-			edges := make([]*pb.EdgeKey, len(keys))
-			for i, key := range keys {
-				edges[i] = &pb.EdgeKey{Tail: key.Tail, Head: key.Head}
-			}
-			mutationOp = &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{
-				DeleteEdges: &pb.DeleteEdgesRequest{Edges: edges},
-			}}
+			mutationOp = edgePrefixDeleteOp(keys)
 			return s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp)
 		}
 		var keys []graphcache.EdgeKey[string]
@@ -353,6 +358,65 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 	}
 	s.metrics.OnScan("DeleteEdgesByPrefix", deleted, time.Since(start))
 	return &pb.DeleteEdgesByPrefixResponse{Deleted: uint64(deleted)}, nil
+}
+
+// The caller owns the publication write gate. Mutations, generation switches
+// and storage GC cannot advance the selected cut between discovery and staging.
+func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], in *pb.DeleteEdgesByPrefixRequest, limit uint32, ts hlc.Timestamp, expiration time.Time) (int, error) {
+	var candidates []graphcache.EdgeKey[string]
+	err := s.captureGraphRows(ctx, func(read graphRead) error {
+		for edge, err := range read.scopedEdges(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), "", "") {
+			if err != nil {
+				return graphReadError(err)
+			}
+			candidates = append(candidates, graphcache.EdgeKey[string](edge.Key))
+			if uint32(len(candidates)) == limit {
+				break
+			}
+		}
+		return ctxToConnect(ctx.Err())
+	})
+	if err != nil || len(candidates) == 0 {
+		return 0, err
+	}
+
+	s.receiptOriginCutMu.Lock()
+	defer s.receiptOriginCutMu.Unlock()
+	publication := stagedPublication{service: s}
+	defer publication.failClosedOnPanic()
+	stage, err := graph.PrepareStoredEdgeDelete(ctx, candidates, ts, expiration, true)
+	if err != nil {
+		return 0, writeError(err)
+	}
+	defer stage.Abort()
+
+	// The limit counts live candidates before causal filtering. The replicated
+	// operation contains only the accepted identities in their original order.
+	accepted := candidates[:0]
+	for i, outcome := range stage.Result() {
+		if outcome.Accepted {
+			accepted = append(accepted, candidates[i])
+		}
+	}
+	if len(accepted) == 0 {
+		return 0, ctxToConnect(ctx.Err())
+	}
+	op := edgePrefixDeleteOp(accepted)
+	if err := s.preflightLocalGraphDeleteLocked(op, ts, expiration); err != nil {
+		return 0, err
+	}
+	if err := publication.commitLocalStoredDelete(ctx, stage, op, ts, expiration, allAcceptedIndexes(len(accepted))); err != nil {
+		return 0, err
+	}
+	return len(accepted), nil
+}
+
+func edgePrefixDeleteOp(keys []graphcache.EdgeKey[string]) *pb.MutationOp {
+	edges := make([]*pb.EdgeKey, len(keys))
+	for i, key := range keys {
+		edges[i] = &pb.EdgeKey{Tail: key.Tail, Head: key.Head}
+	}
+	return &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{DeleteEdges: &pb.DeleteEdgesRequest{Edges: edges}}}
 }
 
 func prefixDeleteError(err error) error {

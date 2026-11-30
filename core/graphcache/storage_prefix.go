@@ -84,6 +84,14 @@ func EnableStorageKeyPrefixIndex[S ~string, T any](c *GraphCache[S, T]) {
 	c.storagePrefixOrder = true
 }
 
+// UsesStorageKeyPrefixIndex reports whether prefix operations use the ordered
+// keys of a bound graphstore. RAM-only prefix indexes use their radix instead.
+func (c *GraphCache[S, T]) UsesStorageKeyPrefixIndex() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.storage != nil && c.storagePrefixOrder
+}
+
 // Caller owns the fresh cache or its exclusive publication cut.
 func (c *GraphCache[S, T]) releaseStorageIndexes() {
 	// Public edge scans use the stored (tail, head) order. Internal scans

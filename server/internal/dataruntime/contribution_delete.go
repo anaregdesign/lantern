@@ -45,17 +45,24 @@ func (s *Executor) commitLocalStoredDelete(
 	if err != nil {
 		return nil, 0, err
 	}
-	effect, err := s.newLocalGraphDeleteEffectLocked(op, ts, expiration, result.AcceptedIndexes())
-	if err != nil {
+	if err := publication.commitLocalStoredDelete(ctx, stage, op, ts, expiration, result.AcceptedIndexes()); err != nil {
 		return nil, 0, err
-	}
-	if err := publication.commitStoredDelete(ctx, stage, effect, ts); err != nil {
-		return nil, 0, err
-	}
-	if s.onAppend != nil {
-		s.onAppend()
 	}
 	return existed, deleted, nil
+}
+
+func (p *stagedPublication) commitLocalStoredDelete(ctx context.Context, stage storedDeleteStage, op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time, accepted []int) error {
+	effect, err := p.service.newLocalGraphDeleteEffectLocked(op, ts, expiration, accepted)
+	if err != nil {
+		return err
+	}
+	if err := p.commitStoredDelete(ctx, stage, effect, ts); err != nil {
+		return err
+	}
+	if p.service.onAppend != nil {
+		p.service.onAppend()
+	}
+	return nil
 }
 
 func edgeContributionDeleteMutationKeys(op *pb.MutationOp) ([]graphcache.EdgeContributionKey[string], string, error) {

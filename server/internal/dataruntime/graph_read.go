@@ -77,22 +77,26 @@ func (s *Executor) withTraversal(ctx context.Context, weighting graphcache.EdgeW
 // Each attempt pins one generation behind the existing publication and
 // Snapshot-install checks. All liveness decisions share its operation time.
 func (s *Executor) withGraphRows(ctx context.Context, capture func(graphRead) error) error {
-	return s.withPublicGraphReadRetry(ctx, func() error {
-		db := s.runtime.GraphStore()
-		if db == nil {
-			return capture(graphRead{backend: s.cache})
-		}
-		rows, err := diskRows()
-		if err != nil {
-			return graphReadError(err)
-		}
-		cut, err := db.Read()
-		if err != nil {
-			return graphReadError(err)
-		}
-		defer cut.Close()
-		return capture(graphRead{cut: cut, rows: rows, now: time.Now(), scope: graphcache.AdmittedQueryView(ctx)})
-	})
+	return s.withPublicGraphReadRetry(ctx, func() error { return s.captureGraphRows(ctx, capture) })
+}
+
+// The caller owns either a certified public read attempt or the publication
+// write gate. One capture borrows one immutable graph generation.
+func (s *Executor) captureGraphRows(ctx context.Context, capture func(graphRead) error) error {
+	db := s.runtime.GraphStore()
+	if db == nil {
+		return capture(graphRead{backend: s.cache})
+	}
+	rows, err := diskRows()
+	if err != nil {
+		return graphReadError(err)
+	}
+	cut, err := db.Read()
+	if err != nil {
+		return graphReadError(err)
+	}
+	defer func() { _ = cut.Close() }()
+	return capture(graphRead{cut: cut, rows: rows, now: time.Now(), scope: graphcache.AdmittedQueryView(ctx)})
 }
 
 func (r graphRead) visitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
