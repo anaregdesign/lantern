@@ -1276,14 +1276,20 @@ async fn real_wire_authenticated_streams_have_independent_budgets_and_no_retry()
     assert!(bootstrap.next_frame().await?.bootstrap);
     drop(bootstrap);
     let seed_key = "rust:authenticated-stream:v";
+    // Seeding the backup is fixture setup. Keep the 100 ms client deadline
+    // for the stream-lifetime comparison below.
+    let setup_budget = CallOptions::After(DEFAULT_UNARY_TIMEOUT);
     let token_calls_before_seed = token.calls();
     let seed_started = Instant::now();
-    if let Err(error) = client.put_vertex(VertexInput::nil(seed_key)).await {
+    if let Err(error) = client
+        .put_vertex_with_options(VertexInput::nil(seed_key), setup_budget)
+        .await
+    {
         let seed_elapsed = seed_started.elapsed();
         let seed_token_calls = token.calls() - token_calls_before_seed;
         // One bounded read can witness a committed seed after a lost response.
         // An absent or failed probe gives no proof about request delivery.
-        let readback = match client.get_vertex(seed_key).await {
+        let readback = match client.get_vertex_with_options(seed_key, setup_budget).await {
             Ok(_) => "present_at_probe",
             Err(LanternError::NotFound) => "absent_at_probe",
             Err(_) => "unknown",
@@ -1291,7 +1297,7 @@ async fn real_wire_authenticated_streams_have_independent_budgets_and_no_retry()
         eprintln!(
             "fixture_phase=backup_seed rpc=PutVertices elapsed_us={} budget_us={} token_calls={} readback={}",
             seed_elapsed.as_micros(),
-            unary_timeout.as_micros(),
+            DEFAULT_UNARY_TIMEOUT.as_micros(),
             seed_token_calls,
             readback,
         );
