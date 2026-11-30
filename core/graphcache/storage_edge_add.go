@@ -18,6 +18,7 @@ import (
 type storedEdgeAppend[S comparable] struct {
 	generation uint64
 	lineage    uint64
+	revision   uint64
 	appliedAt  time.Time
 	buckets    []*storedEdgeAppendBucket[S]
 	endpoints  map[S]bool
@@ -232,7 +233,10 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 		}
 		results[result.index].Effective = weight
 	}
-	s.storedAppend = &storedEdgeAppend[S]{generation: view.Generation, lineage: view.Lineage(), appliedAt: now, buckets: writeBuckets, endpoints: endpoints}
+	s.storedAppend = &storedEdgeAppend[S]{
+		generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
+		appliedAt: now, buckets: writeBuckets, endpoints: endpoints,
+	}
 	s.results = results
 	return nil
 }
@@ -503,6 +507,7 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend() error {
 			base:         &storedEdgeReader[S, T]{store: stage.cache.storage, key: graphstore.EdgeKey[S](plan.key)},
 			generation:   stage.storedAppend.generation,
 			lineage:      stage.storedAppend.lineage,
+			revision:     stage.storedAppend.revision,
 			header:       retained.header,
 			appliedAt:    stage.storedAppend.appliedAt,
 			sources:      retained.sources,
@@ -513,4 +518,84 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend() error {
 	}
 	stage.storedAppend = nil
 	return nil
+}
+
+// TryPendingStoredEdgeAddDuplicate proves an applied-view rejection without
+// loading the committed Source bucket. The caller owns its serving publication
+// cut, validates request admission and appends the rejection without graph-row
+// or residency changes. A nil result leaves the operation on the usual path.
+func (c *GraphCache[S, T]) TryPendingStoredEdgeAddDuplicate(ctx context.Context, item EdgeItem[S], ts hlc.Timestamp) (result *EdgeAddOutcome, err error) {
+	if item.ContribID.IsZero() || ts == (hlc.Timestamp{}) || c.publicationGate == nil {
+		return nil, nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	c.publicationGate.Lock()
+	defer c.publicationGate.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	store := c.storage
+	if store == nil || store.recoveryExpired || !store.sourceOrderVerified.Load() {
+		return nil, nil
+	}
+	if err := c.StorageError(); err != nil {
+		return nil, err
+	}
+	bucket := c.edges.bucket(item.Tail, item.Head)
+	if bucket == nil {
+		return nil, nil
+	}
+	now := c.applicationTime()
+	bucket.mu.Lock()
+	defer bucket.mu.Unlock()
+	if !bucket.cold || bucket.storedSummaryInvalid || !cache.IsLiveAt(bucket.stored.Earliest, now) {
+		return nil, nil
+	}
+	pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
+	if !ok || pending.created || pending.pruneExpired || len(pending.sources) != 1 || len(bucket.changes) != 1 {
+		return nil, nil
+	}
+	key := graphstore.EdgeKey[S]{Tail: item.Tail, Head: item.Head}
+	header := graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}
+	id := graphstore.SourceID{ContribID: item.ContribID}
+	row := pending.sources[0]
+	change, changed := bucket.changes[id]
+	if pending.base.store != store || pending.base.key != key || pending.header != header ||
+		row.ID != id || row.before != nil || !cache.IsLiveAt(row.Source.Expiration, now) ||
+		!changed || change.deleted || !change.source.Equal(row.Source) {
+		return nil, nil
+	}
+
+	view, err := store.read()
+	if err != nil {
+		return nil, store.fence(err)
+	}
+	defer func() {
+		if closeErr := view.Close(); closeErr != nil {
+			result, err = nil, store.fence(errors.Join(err, closeErr))
+		}
+	}()
+	// The cached exact fold is certified at the original revision. A later
+	// revision could have changed a different Source without changing the
+	// Edge header or the requested identity.
+	if view.Generation != pending.generation || view.Lineage() != pending.lineage || view.Revision != pending.revision {
+		return nil, nil
+	}
+	committed, present, err := store.rows.GetEdge(view.Snapshot, view.Generation, key)
+	if err != nil {
+		return nil, store.fence(err)
+	}
+	if !present || committed != header {
+		return nil, nil
+	}
+	if _, present, err := store.rows.GetSource(view.Snapshot, view.Generation, key, id); err != nil {
+		return nil, store.fence(err)
+	} else if present {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &EdgeAddOutcome{Effective: bucket.stored.Weight}, nil
 }

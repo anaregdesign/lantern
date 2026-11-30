@@ -212,7 +212,7 @@ type graphApplyResult struct {
 	walOp  mutationlog.MutationOp
 }
 
-func (s *Executor) applyOwnedMutationGraph(m *pb.Mutation) (graphApplyResult, error) {
+func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) (graphApplyResult, error) {
 	if err := validateGenericGraphReceiptContext(m); err != nil {
 		return graphApplyResult{}, connect.NewError(
 			connect.CodeInvalidArgument,
@@ -389,13 +389,16 @@ func (s *Executor) applyOwnedMutationGraph(m *pb.Mutation) (graphApplyResult, er
 			return graphApplyResult{}, nil
 		}
 		// Put barriers fence older adds even when Delete tombstones are disabled.
-		results := s.mutations.AddEdgesWithExpirationContribHLC(items, ts)
+		results, err := s.applyReplicatedEdgeAdd(ctx, items, ts)
+		if err != nil {
+			return graphApplyResult{}, writeError(err)
+		}
 		if useTomb && s.onTombstoneClampReject != nil {
 			for range results.RejectedCount() {
 				s.onTombstoneClampReject()
 			}
 		}
-		effect, err := newGraphAddEffectEnvelope(m, results)
+		effect, err := newOwnedGraphAddEffectEnvelope(m, results)
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Add evidence: %w", err))
 		}

@@ -48,7 +48,7 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 	if s.dataAuthorization {
 		admission = &graphcache.WriteAdmission{RequireLiveEndpoints: true}
 	}
-	results, retained, err := s.tryPublishStoredEdgeAppend(ctx, m, items, ts, admission)
+	results, retained, err := s.tryPublishStoredEdgeAppend(ctx, m, items, ts, admission, true)
 	if retained != nil {
 		return nil, s.retainLocalGraphPublicationLocked(retained.GraphMutation(), retained, nil, err)
 	}
@@ -72,7 +72,7 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 // original accepted effect applied for append-only repair. An uncertain
 // publication fences the runtime and must be reconciled from storage.
 func (s *Executor) tryPublishStoredEdgeAppend(
-	ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission,
+	ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, cloneMutation bool,
 ) (graphcache.EdgeAddOutcomes, *graphAddEffectEnvelope, error) {
 	if len(items) == 0 {
 		return nil, nil, nil
@@ -94,7 +94,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	}
 	defer stage.Abort()
 	results := stage.Result()
-	effect, err := newGraphAddEffectEnvelope(m, results)
+	effect, err := buildGraphAddEffectEnvelope(m, results, cloneMutation)
 	if err != nil {
 		return nil, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("staged Edge Add evidence: %w", err))
 	}
@@ -121,7 +121,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendingMutation) (string, error) {
 	m := pending.mutation
 	name, items := replicatedEdgeAddItems(m)
-	results, retained, err := s.tryPublishStoredEdgeAppend(ctx, m, items, hlcFromProto(m.GetHlc()), nil)
+	results, retained, err := s.tryPublishStoredEdgeAppend(ctx, m, items, hlcFromProto(m.GetHlc()), nil, false)
 	if retained != nil {
 		pending.applied = true
 		pending.opName = name
@@ -134,6 +134,22 @@ func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendi
 		return name, nil
 	}
 	return "", err
+}
+
+func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, error) {
+	if len(items) == 1 && s.publicationFaultCount != 0 && s.runtime != nil &&
+		s.runtime.tarp != nil && !s.runtime.ReceiptsEnabled() {
+		if graph, ok := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex]); ok && s.runtime.graph == graph {
+			duplicate, err := graph.TryPendingStoredEdgeAddDuplicate(ctx, items[0], ts)
+			if err != nil {
+				return nil, err
+			}
+			if duplicate != nil {
+				return graphcache.EdgeAddOutcomes{*duplicate}, nil
+			}
+		}
+	}
+	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), nil
 }
 
 func replicatedEdgeAddItems(m *pb.Mutation) (string, []graphcache.EdgeItem[string]) {

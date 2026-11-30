@@ -211,6 +211,8 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 	}
 	if r.receiptPolicy == nil && staged == nil {
 		switch effect := entry.Op.(type) {
+		case *graphAddEffectEnvelope:
+			keys = graphOnlyAddStorageKeys(keys, effect)
 		case *graphPutEffectEnvelope:
 			keys, err = graphOnlyPutStorageKeys(keys, effect)
 			if err != nil {
