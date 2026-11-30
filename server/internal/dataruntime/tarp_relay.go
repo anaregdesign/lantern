@@ -211,6 +211,8 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 	}
 
 	var reference relayOrigin
+	var publication [sha256.Size]byte
+	var publicationReady bool
 	var admissionIndex *search.DiskIndex
 	var admissionView *search.DiskAdmission
 	defer func() {
@@ -248,12 +250,16 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 				return err
 			}
 		}
+		// UpdateRows may stage the postimage twice on this same pinned cut.
+		if !publicationReady {
+			publication = tarpEntryDigest(cut.digest, entry.Seq, raw)
+			publicationReady = true
+		}
 		if r.trackSearch {
 			freshLocalVertex := localVertex != nil && !localVertex.repairing && localVertex.requiresSearchAdmission()
 			if freshLocalVertex {
 				localVertex.approval.diskApproved = false
 			}
-			publication := tarpEntryDigest(cut.digest, entry.Seq, raw)
 			stageGraph := func(batch graphstore.Writer) error {
 				return r.stage(context.Background(), gen, snap, batch, keys, staged)
 			}
@@ -306,7 +312,7 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		batch.Put(tarpOriginKey(gen, id), encodeTarpOrigin(m.GetSeq(), entry.HLC))
 		copy(record[:sha256.Size], cut.digest[:])
 		batch.Put(tarpEntryKey(gen, entry.Seq), record)
-		cut.digest = tarpEntryDigest(cut.digest, entry.Seq, raw)
+		cut.digest = publication
 		reference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: cut.digest}
 		cut.last = entry.Seq
 		if cut.last-cut.first+1 > r.capacity {
