@@ -45,6 +45,17 @@ func (e *graphPutEffectEnvelope) GraphMutation() *pb.Mutation {
 // results back to their original positions. It copies the mutation before a
 // later relay or retry can mutate its backing slices.
 func newGraphPutEffectEnvelope(m *pb.Mutation, outcomes []graphcache.PutOutcome) (*graphPutEffectEnvelope, error) {
+	return buildGraphPutEffectEnvelope(m, outcomes, true)
+}
+
+// newOwnedGraphPutEffectEnvelope reuses the peer queue's immutable Mutation.
+// The queue and accepted decision share ownership until the relay append
+// succeeds, including append-only repair after a definite WAL rejection.
+func newOwnedGraphPutEffectEnvelope(m *pb.Mutation, outcomes []graphcache.PutOutcome) (*graphPutEffectEnvelope, error) {
+	return buildGraphPutEffectEnvelope(m, outcomes, false)
+}
+
+func buildGraphPutEffectEnvelope(m *pb.Mutation, outcomes []graphcache.PutOutcome, cloneMutation bool) (*graphPutEffectEnvelope, error) {
 	if err := validateReceiptWALGraph(m); err != nil {
 		return nil, err
 	}
@@ -61,7 +72,10 @@ func newGraphPutEffectEnvelope(m *pb.Mutation, outcomes []graphcache.PutOutcome)
 	if len(outcomes) != nonNil {
 		return nil, receiptWALUnionError("graph Put outcome count differs from non-nil wire slots")
 	}
-	e := &graphPutEffectEnvelope{Mutation: cloneQueuedMutation(m)}
+	if cloneMutation {
+		m = cloneQueuedMutation(m)
+	}
+	e := &graphPutEffectEnvelope{Mutation: m}
 	outcomeIndex := 0
 	for i, slot := range slots {
 		if slot == graphPutSlotNil {

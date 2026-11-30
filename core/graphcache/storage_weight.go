@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -46,7 +47,10 @@ func (s *storageResidency[S, T]) bindGenerationWeight(key graphstore.EdgeKey[S],
 }
 
 func (s *storageResidency[S, T]) releaseWeightLocked(key graphstore.EdgeKey[S], w *weight) {
-	if pending, ok := w.reader.(*pendingStoredEdgeReader[S, T]); ok {
+	switch pending := w.reader.(type) {
+	case *pendingStoredEdgeReader[S, T]:
+		w.reader = pending.base
+	case *pendingStoredResetReader[S, T]:
 		w.reader = pending.base
 	}
 	w.changes = nil
@@ -181,10 +185,12 @@ func (r *storedEdgeReader[S, T]) values() ([]weightValue, error) {
 
 // pendingStoredEdgeReader owns the applied Add rows whose original WAL
 // append definitely failed. Other operations see those rows on top of the
-// same committed generation until a successful publication makes them durable.
+// same committed graph lineage until a successful publication makes them durable.
 type pendingStoredEdgeReader[S comparable, T any] struct {
 	base         *storedEdgeReader[S, T]
 	generation   uint64
+	lineage      uint64
+	header       graphstore.Edge
 	appliedAt    time.Time
 	sources      []storedEdgeAppendSource
 	pruneExpired bool
@@ -192,8 +198,8 @@ type pendingStoredEdgeReader[S comparable, T any] struct {
 }
 
 func (r *pendingStoredEdgeReader[S, T]) visitPinned(ctx context.Context, view *graphstore.ReadView, header graphstore.Edge, present bool, visit func(graphstore.SourceID, graphstore.Source) error) error {
-	if view.Generation != r.generation || view.Database() != r.base.store.db {
-		return graphstore.ErrGenerationChanged
+	if err := r.validateBase(ctx, view, header, present); err != nil {
+		return err
 	}
 	if !present {
 		if !r.created {
@@ -208,6 +214,39 @@ func (r *pendingStoredEdgeReader[S, T]) visitPinned(ctx context.Context, view *g
 	}
 	return mergeStoredEdgeAppendSources(ctx, r.base.store.rows, view, r.base.key, header, r.sources, r.appliedAt,
 		visit, func(row storedEdgeAppendSource) error { return visit(row.ID, row.Source) })
+}
+
+// A physical copy can change the generation without replacing the applied
+// image. Prove the journal still applies to its exact affected rows. A
+// publication may already have written the exact pending postimage before
+// the graph stage releases the journal.
+func (r *pendingStoredEdgeReader[S, T]) validateBase(ctx context.Context, view *graphstore.ReadView, header graphstore.Edge, present bool) error {
+	if view.Database() != r.base.store.db || view.Lineage() != r.lineage {
+		return graphstore.ErrGenerationChanged
+	}
+	if view.Generation == r.generation {
+		return nil
+	}
+	if present && header != r.header || !present && !r.created {
+		return fmt.Errorf("%w: pending Add Edge header changed during physical replacement", graphstore.ErrInvalidRow)
+	}
+	for _, pending := range r.sources {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		source, found, err := r.base.store.rows.GetSource(view.Snapshot, view.Generation, r.base.key, pending.ID)
+		if err != nil {
+			return err
+		}
+		if found && present && (source.Equal(pending.Source) || pending.before != nil && source.Equal(*pending.before)) {
+			continue
+		}
+		if !found && pending.before == nil {
+			continue
+		}
+		return fmt.Errorf("%w: pending Add Source changed during physical replacement", graphstore.ErrInvalidRow)
+	}
+	return nil
 }
 
 func (r *pendingStoredEdgeReader[S, T]) visit(visit func(graphstore.SourceID, graphstore.Source) error) error {

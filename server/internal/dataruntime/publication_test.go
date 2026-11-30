@@ -25,6 +25,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -1172,6 +1173,115 @@ func TestPublishRemoteMutation_FailedAppendRetriesWithoutDoubleApply(t *testing.
 	}
 	if entry := mustMutationLogEntry(t, log, 1); entry.Op != pendingEffect {
 		t.Fatal("remote retry replaced the exact retained WAL envelope")
+	}
+}
+
+func TestPendingRemotePutDeleteOwnTheirWALBody(t *testing.T) {
+	for _, operation := range []string{"PutVertices", "DeleteVertices"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			rt, s := openTarpTestRuntime(t, dir, 4)
+			s.WithTombstoneTTL(time.Hour)
+			const key = "touched"
+			if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+				t.Fatal(err)
+			}
+			peer := hlc.NodeID{7}
+			stamp := time.Now().Add(time.Second)
+			payload := bytes.Repeat([]byte{0x4a}, 256<<10)
+			put := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{nil, {Key: key, Value: &pb.Vertex_Bytes{Bytes: payload}}}}
+			del := &pb.DeleteVerticesRequest{Keys: []string{key, "already-absent"}}
+			mutation := &pb.Mutation{
+				Origin: peer[:], Seq: 1, Hlc: newHLC(stamp.UnixNano(), peer),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: put}},
+			}
+			if operation == "DeleteVertices" {
+				mutation.Op = &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: del}}
+				mutation.TombstoneExpiration = timestamppb.New(stamp.Add(30 * time.Minute))
+			}
+			original := cloneQueuedMutation(mutation)
+			stage := rt.tarp.stage
+			rejected := errors.New("reject staged graph and relay publication")
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+			) error {
+				if err := stage(ctx, gen, snap, w, keys, writer); err != nil {
+					return err
+				}
+				return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: rejected}
+			}
+			if err := s.ApplyMutation(ctx, mutation); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, rejected) {
+				t.Fatalf("failed peer append = %v", err)
+			}
+			pending := s.pendingMutations[peer][1]
+			if pending == nil || !pending.applied || !pending.faulted || s.LocalSeq(peer) != 0 {
+				t.Fatalf("failed peer append changed the committed frontier or lost its pending effect: %+v", pending)
+			}
+			switch effect := pending.walOp.(type) {
+			case *graphPutEffectEnvelope:
+				if operation != "PutVertices" ||
+					!slices.Equal(effect.Accepted, []graphPutAcceptedEffect{{Index: 1, Kind: graphPutEffectLive}}) {
+					t.Fatalf("pending Put decision = %+v", effect.Accepted)
+				}
+			case *graphDeleteEffectEnvelope:
+				if operation != "DeleteVertices" || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1}) {
+					t.Fatalf("pending Delete decision = %v", effect.AcceptedIndexes)
+				}
+			default:
+				t.Fatalf("unexpected pending WAL decision %T", pending.walOp)
+			}
+			body, err := graphEffectMutation(pending.walOp)
+			if err != nil || body != pending.mutation || body == mutation || !proto.Equal(body, original) {
+				t.Fatalf("pending repair did not reuse the isolated queued mutation: %v", err)
+			}
+			wantRelay, err := encodeRelayRecord(pending.walOp, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if operation == "DeleteVertices" {
+				del.Keys[0] = "different-key"
+			} else {
+				payload[0]++
+			}
+			if err := s.ApplyMutation(ctx, mutation); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("conflicting duplicate = %v", err)
+			}
+			if _, err := s.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("pending graph effect escaped the public fence: %v", err)
+			}
+			rt.tarp.stage = stage
+			if err := s.ApplyMutation(ctx, original); err != nil || s.LocalSeq(peer) != 1 || s.pendingCount != 0 {
+				t.Fatalf("append-only repair = %v, seq=%d pending=%d", err, s.LocalSeq(peer), s.pendingCount)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt, s = openTarpTestRuntime(t, dir, 4)
+			if s.LocalSeq(peer) != 1 {
+				t.Fatal("reopen lost the durable peer position")
+			}
+			if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				got, err := snap.Get(tarpEntryKey(gen, 2))
+				if err != nil || len(got) < 32 || !bytes.Equal(got[32:], wantRelay) {
+					t.Fatalf("reopened WAL bytes differ from the original accepted decision: %v", err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			value, err := s.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+			if operation == "DeleteVertices" {
+				if connect.CodeOf(err) != connect.CodeNotFound {
+					t.Fatalf("reopened Delete target = %v, %v", value, err)
+				}
+			} else {
+				want := original.GetOp().GetPutVertices().GetVertices()[1].GetBytes()
+				if err != nil || !bytes.Equal(value.GetVertex().GetBytes(), want) {
+					t.Fatalf("reopened Put has the wrong payload: %v", err)
+				}
+			}
+		})
 	}
 }
 

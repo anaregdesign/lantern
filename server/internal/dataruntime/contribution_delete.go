@@ -132,6 +132,19 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 	return name, nil
 }
 
+// The graph-first route must keep the applied view for causal decisions, but
+// only this peer's exact captured row edits may cross its durable relay cut.
+func (s *Executor) applyReplicatedContributionDelete(
+	keys []graphcache.EdgeContributionKey[string], stamp hlc.Timestamp, expiration time.Time,
+) (graphcache.DeleteOutcomes, *graphcache.AppliedContributionDeletes[string, *pb.Vertex], error) {
+	if graph, ok := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex]); ok &&
+		s.runtime != nil && s.runtime.tarp != nil && s.runtime.graph == graph {
+		return graph.ApplyReplicatedEdgeContributionDeletes(keys, stamp, expiration)
+	}
+	outcomes, err := s.mutations.DeleteEdgeContributionsHLCDecisions(keys, stamp, expiration)
+	return outcomes, nil, err
+}
+
 type storedDeleteStage interface {
 	stagedGraph
 	Apply()

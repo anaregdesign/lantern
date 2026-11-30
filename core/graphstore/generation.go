@@ -178,7 +178,20 @@ func (g *Generation) Publish(ctx context.Context, validate func(active, staged u
 		return err
 	}
 	next.active = g.id
-	if err := db.commit(next, &tarp.WriteBatch{}); err != nil {
+	// A read can pin either manifest during the commit. Keep both lineage
+	// choices until the commit returns and any in-flight read has classified
+	// its cut. The writer gate prevents a concurrent publication.
+	db.pinMu.Lock()
+	db.publishing = g.id
+	db.pinMu.Unlock()
+	err := db.commit(next, &tarp.WriteBatch{})
+	db.pinMu.Lock()
+	if err == nil {
+		db.lineage = g.id
+	}
+	db.publishing = 0
+	db.pinMu.Unlock()
+	if err != nil {
 		return err
 	}
 	db.staging = nil

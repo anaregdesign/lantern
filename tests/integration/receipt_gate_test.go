@@ -6517,6 +6517,176 @@ func TestGraphMutationGoSDKRealConnectAndRestart(t *testing.T) {
 	}
 }
 
+func TestGraphMutationRetainedSourceBoundary_RealConnectWire(t *testing.T) {
+	const (
+		maxRows = 4096
+		batch   = 256
+		tail    = "mixed-boundary:tail"
+		head    = "mixed-boundary:head"
+		value   = "admitted"
+	)
+	ctx := t.Context()
+	node := hlc.NodeID{0x65}
+	wire := newReceiptProtocolWireServer(t, node, 32)
+	newSDK := func(target receiptProtocolWireServer) *client.Lantern {
+		t.Helper()
+		sdk, err := client.NewLantern(target.server.url, client.WithHTTPClient(h2cClient()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sdk.Close() })
+		return sdk
+	}
+	sdk := newSDK(wire)
+	if _, err := sdk.PutVertices(ctx, []client.VertexInput{{Key: tail, Value: "seed"}, {Key: head, Value: "head"}}); err != nil {
+		t.Fatal(err)
+	}
+	contribution := func(index int) client.ContribID {
+		var id client.ContribID
+		binary.BigEndian.PutUint64(id[len(id)-8:], uint64(index))
+		return id
+	}
+	edge := client.EdgeInput{Tail: tail, Head: head, Weight: 1}
+	seed := make([]client.EdgeAddInput, batch)
+	for base := 0; base < maxRows; base += batch {
+		for i := range seed {
+			seed[i] = client.EdgeAddInput{Edge: edge, ContribID: contribution(base + i + 1)}
+		}
+		weights, err := sdk.AddEdgesWithIDs(ctx, seed)
+		if err != nil || len(weights) != batch {
+			t.Fatalf("seed Sources %d–%d: weights=%d, error=%v", base+1, base+batch, len(weights), err)
+		}
+		for i, weight := range weights {
+			if want := float32(base + i + 1); weight != want {
+				t.Fatalf("seed Source %d: weight %v, want %v", base+i+1, weight, want)
+			}
+		}
+	}
+	requireSources := func(target receiptProtocolWireServer, count int) {
+		t.Helper()
+		edges := target.runtime.GraphCache().SnapshotReplication().Graph.Edges
+		if len(edges) != 1 || edges[0].Tail != tail || edges[0].Head != head || len(edges[0].Contributions) != count {
+			t.Fatalf("expected one %s -> %s bucket with %d retained Sources", tail, head, count)
+		}
+		seen := make(map[graphcache.ContribID]bool, count)
+		for _, source := range edges[0].Contributions {
+			seen[source.ContribID] = true
+		}
+		for i := 1; i <= count; i++ {
+			if !seen[graphcache.ContribID(contribution(i))] {
+				t.Fatalf("retained Source %d is missing", i)
+			}
+		}
+	}
+	requireSources(wire, maxRows)
+	readCut := func(target receiptProtocolWireServer) service.TarpBackupWitness {
+		t.Helper()
+		view, err := target.runtime.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cut, err := target.runtime.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err := errors.Join(err, view.Close()); err != nil {
+			t.Fatal(err)
+		}
+		// An admission attempt or reopen may durably advance trusted time.
+		cut.ReceiptHighWaterMillis = 0
+		return cut
+	}
+	before := readCut(wire)
+	capability, err := sdk.GetReceiptCapability(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := sdk.NewGraphMutationReceiptContext(capability, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused, err := sdk.NewGraphMutationReceiptContext(capability, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vertices := []client.VertexInput{{Key: tail, Value: value}}
+	edge.Weight = 2
+	adds := []client.EdgeAddReceiptInput{{Edge: edge, ContribID: contribution(maxRows + 1)}}
+	const aggregate = float32(maxRows + 2)
+	result, err := sdk.MutateGraph(ctx, vertices, adds, admitted)
+	if err != nil || len(result.Vertices) != 1 || len(result.Edges) != 1 ||
+		result.Vertices[0].OperationID != admitted.OperationIDs[0] || result.Vertices[0].Outcome != client.PutOutcomeAppliedAndLive ||
+		result.Edges[0].OperationID != admitted.OperationIDs[1] || result.Edges[0].ContribID != adds[0].ContribID ||
+		math.Float32bits(result.Edges[0].EffectiveWeight) != math.Float32bits(aggregate) {
+		t.Fatalf("mixed admission with %d retained Sources: result=%+v, error=%v", maxRows, result, err)
+	}
+	after := readCut(wire)
+	if after.LocalSeq != before.LocalSeq+1 || after.ReceiptCount != before.ReceiptCount+2 ||
+		after.Digest == before.Digest || after.ReceiptDigest == before.ReceiptDigest || wire.server.svc.LocalSeq(node) != after.LocalSeq {
+		t.Fatalf("mixed call did not publish one complete cut: before=%+v after=%+v", before, after)
+	}
+
+	admittedIDs := [][]byte{admitted.OperationIDs[0].Bytes(), admitted.OperationIDs[1].Bytes()}
+	refusedIDs := [][]byte{refused.OperationIDs[0].Bytes(), refused.OperationIDs[1].Bytes()}
+	confirmed := receiptProtocolStatuses(t, ctx, wire, admittedIDs)
+	for i, status := range confirmed {
+		receipt := status.GetReceipt()
+		if status.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
+			!bytes.Equal(status.GetOperationId(), admittedIDs[i]) || !bytes.Equal(receipt.GetOperationId(), admittedIDs[i]) ||
+			!bytes.Equal(receipt.GetLogicalCallId(), admitted.GroupID.Bytes()) ||
+			receipt.GetItemIndex() != uint32(i) || receipt.GetItemCount() != 2 {
+			t.Fatalf("confirmed receipt %d: %v", i, status)
+		}
+	}
+	if confirmed[0].GetReceipt().GetOriginalResult().GetPutVertexOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE ||
+		math.Float32bits(confirmed[1].GetReceipt().GetOriginalResult().GetAddEdgeEffectiveWeight()) != math.Float32bits(aggregate) {
+		t.Fatalf("confirmed original results: %v", confirmed)
+	}
+	assertUnchanged := func(target receiptProtocolWireServer, sdk *client.Lantern) {
+		t.Helper()
+		oversize := []client.EdgeAddReceiptInput{{Edge: edge, ContribID: contribution(maxRows + 2)}}
+		changed := []client.VertexInput{{Key: tail, Value: "refused"}}
+		if rejected, err := sdk.MutateGraph(ctx, changed, oversize, refused); !errors.Is(err, client.ErrResourceExhausted) ||
+			!strings.Contains(err.Error(), graphcache.ErrGraphMutationBudget.Error()) || len(rejected.Vertices)+len(rejected.Edges) != 0 {
+			t.Fatalf("mixed call with %d retained Sources: result=%+v, error=%v", maxRows+1, rejected, err)
+		}
+		for i, status := range receiptProtocolStatuses(t, ctx, target, refusedIDs) {
+			if status.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NOT_YET_OBSERVED || status.GetReceipt() != nil ||
+				!bytes.Equal(status.GetOperationId(), refusedIDs[i]) {
+				t.Fatalf("refused receipt %d: %v", i, status)
+			}
+		}
+		for i, status := range receiptProtocolStatuses(t, ctx, target, admittedIDs) {
+			if !proto.Equal(status, confirmed[i]) {
+				t.Fatalf("confirmed receipt %d changed: got %v, want %v", i, status, confirmed[i])
+			}
+		}
+		if replay, err := sdk.MutateGraph(ctx, vertices, adds, admitted); err != nil || !reflect.DeepEqual(replay, result) {
+			t.Fatalf("replay at the larger preimage: got %+v, want %+v, error=%v", replay, result, err)
+		}
+		if v, err := sdk.GetVertex(ctx, tail); err != nil || v.GetString_() != value {
+			t.Fatalf("committed vertex: %v, error=%v", v, err)
+		}
+		if e, err := sdk.GetEdge(ctx, tail, head); err != nil || math.Float32bits(e.GetWeight()) != math.Float32bits(aggregate) {
+			t.Fatalf("committed edge: %v, error=%v", e, err)
+		}
+		requireSources(target, maxRows+1)
+		if current := readCut(target); current != after || target.server.svc.LocalSeq(node) != after.LocalSeq {
+			t.Fatalf("refusal or replay changed the committed cut: got %+v, want %+v", current, after)
+		}
+	}
+	assertUnchanged(wire, sdk)
+
+	wire.server.srv.Close()
+	if err := wire.runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := service.OpenReceiptDatabase(ctx, wire.config, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = recovered.Close() })
+	reopened := mountReceiptProtocolWireRuntime(t, recovered, wire.config, provider.NetConfig{}, 2*time.Hour, provider.ReceiptModeRestart)
+	assertUnchanged(reopened, newSDK(reopened))
+}
+
 // This owner holds a fully collected/verified receipt candidate before the
 // durable install. It does not fake an install or weaken collector validation.
 type heldNativeReceiptInstallTarget struct {

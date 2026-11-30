@@ -444,6 +444,142 @@ func TestInterleavedStoredAddsDefiniteWALFailureAndPeerRepair(t *testing.T) {
 	}
 }
 
+func TestDirtyPeerContributionDeleteDoesNotPublishAnotherOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		survivor, liveRepair bool
+	}{
+		{name: "other committed source survives restart", survivor: true},
+		{name: "last committed source deleted before restart"},
+		{name: "repair recreates the emptied durable bucket", liveRepair: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testDirtyPeerContributionDelete(t, tc.survivor, tc.liveRepair)
+		})
+	}
+}
+
+func testDirtyPeerContributionDelete(t *testing.T, keepSurvivor, liveRepair bool) {
+	t.Helper()
+	ctx := t.Context()
+	dir := t.TempDir()
+	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+	s.WithTombstoneTTL(time.Hour)
+	const tail, head = "tail", "head"
+	removed, survivor, pendingID := graphcache.ContribID{0x23}, graphcache.ContribID{0x24}, graphcache.ContribID{0x25}
+	seeds := []struct {
+		id     graphcache.ContribID
+		weight float32
+	}{{removed, 2}, {survivor, 3}}
+	survivorWeight := float32(3)
+	if !keepSurvivor {
+		seeds = seeds[:1]
+		survivorWeight = 0
+	}
+	for _, seed := range seeds {
+		if _, err := s.AddEdge(ctx, &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: tail, Head: head, Weight: seed.weight}, ContribId: seed.id[:],
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner, deleter := hlc.NodeID{0x21}, hlc.NodeID{0x22}
+	stamp := rt.clock.Now().WallNs
+	add := &pb.Mutation{Origin: owner[:], Seq: 1, Hlc: newHLC(stamp, owner),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: tail, Head: head, Weight: 7}, ContribId: pendingID[:],
+		}}}}
+	refusal := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("retain Add without WAL")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 9 + survivorWeight, Accepted: true}}, refusal)
+	err := s.ApplyMutation(ctx, add)
+	restore()
+	if !errors.Is(err, refusal) || s.LocalSeq(owner) != 0 {
+		t.Fatalf("pending Add = %v, origin = %d", err, s.LocalSeq(owner))
+	}
+	deleteStamp := stamp + 1
+	deadline := time.Unix(0, deleteStamp).Add(time.Minute)
+	remove := &pb.Mutation{Origin: deleter[:], Seq: 1, Hlc: newHLC(deleteStamp, deleter), TombstoneExpiration: timestamppb.New(deadline),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContribution{DeleteEdgeContribution: &pb.DeleteEdgeContributionRequest{
+			Tail: tail, Head: head, ContribId: removed[:],
+		}}}}
+	if err := s.ApplyMutation(ctx, remove); err != nil || s.LocalSeq(deleter) != 1 || s.LocalSeq(owner) != 0 {
+		t.Fatalf("Delete publish = %v, origin positions %d/%d", err, s.LocalSeq(deleter), s.LocalSeq(owner))
+	}
+	if got, ok := rt.graph.GetWeight(tail, head); !ok || got != 7+survivorWeight {
+		t.Fatalf("applied weight after deleting the other Source = %v, %t", got, ok)
+	}
+	if liveRepair {
+		if err := s.ApplyMutation(ctx, add); err != nil || s.LocalSeq(owner) != 1 {
+			t.Fatalf("in-process repair after last committed Source Delete = %v, origin = %d", err, s.LocalSeq(owner))
+		}
+		rows, err := graphstorage.Rows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			var incoming []graphstore.EdgeKey[string]
+			for key, err := range rows.IncomingEdges(ctx, snap, gen, head) {
+				if err != nil {
+					return err
+				}
+				incoming = append(incoming, key)
+			}
+			if !slices.Equal(incoming, []graphstore.EdgeKey[string]{{Tail: tail, Head: head}}) {
+				t.Fatalf("repair did not recreate the incoming Edge: %v", incoming)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// When Add is still pending, simulate process loss. Only the Delete's graph
+	// effect is allowed to survive its independent origin publication.
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, s = newStagedGraphFirstVertexRuntime(t, dir)
+	if liveRepair {
+		if got, ok := rt.graph.GetWeight(tail, head); !ok || got != 7 ||
+			s.LocalSeq(owner) != 1 || s.LocalSeq(deleter) != 1 {
+			t.Fatalf("reopened repaired Edge = %v, %t, origins %d/%d",
+				got, ok, s.LocalSeq(owner), s.LocalSeq(deleter))
+		}
+		return
+	}
+	if s.LocalSeq(deleter) != 1 || s.LocalSeq(owner) != 0 {
+		t.Fatalf("reopened origin positions = %d/%d", s.LocalSeq(deleter), s.LocalSeq(owner))
+	}
+	if got, ok := rt.graph.GetWeight(tail, head); ok != keepSurvivor || got != survivorWeight {
+		t.Fatalf("reopened weight before Add repair = %v, %t, want %v, %t", got, ok, survivorWeight, keepSurvivor)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		edge := graphstore.EdgeKey[string]{Tail: tail, Head: head}
+		_, found, err := rows.GetSource(snap, gen, edge, graphstore.SourceID{ContribID: pendingID})
+		if err != nil || found {
+			t.Fatalf("unpublished Source reached disk: found=%t err=%v", found, err)
+		}
+		floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{
+			Kind: graphstore.ContributionTombstone, Tail: tail, Head: head, ContribID: removed,
+		})
+		if err != nil || !found || floor.HLC != hlcFromProto(remove.Hlc) || !floor.Expiration.Equal(deadline) {
+			t.Fatalf("published Delete floor = %+v, %t, %v", floor, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyMutation(ctx, add); err != nil || s.LocalSeq(owner) != 1 {
+		t.Fatalf("replayed Add = %v, origin = %d", err, s.LocalSeq(owner))
+	}
+	if got, ok := rt.graph.GetWeight(tail, head); !ok || got != 7+survivorWeight {
+		t.Fatalf("weight after replay = %v, %t", got, ok)
+	}
+}
+
 func BenchmarkSameBucketTailPair(b *testing.B) {
 	for _, count := range []int{8, 1024} {
 		for _, order := range []string{"ordered", "inverted"} {

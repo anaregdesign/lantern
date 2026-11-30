@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 
@@ -72,6 +73,7 @@ func (m *manifest) advance() error {
 type DB struct {
 	mu            sync.Mutex
 	raw           *tarp.DB
+	planDir       string // absolute, resolved database directory
 	node          hlc.NodeID
 	head          manifest
 	graphInput    uint64 // estimated bytes of committed graph-row mutations since Open
@@ -83,6 +85,8 @@ type DB struct {
 	cancelReclaim context.CancelFunc
 	ordering      *layoutTask // guarded by mu; maintenance holds no graph lock during Compact
 	reclaimDone   chan struct{}
+	lineage       uint64 // first physical generation of the selected graph image, guarded by pinMu
+	publishing    uint64 // explicit generation switch in progress, guarded by pinMu
 	closeOnce     sync.Once
 	fault         atomic.Pointer[admissionFailure]
 	closed        bool
@@ -97,7 +101,7 @@ func Open(ctx context.Context, dir string, expected hlc.NodeID) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := openDB(raw, expected, true)
+	db, err := openDB(raw, dir, expected, true)
 	if err != nil {
 		return nil, errors.Join(err, raw.Close())
 	}
@@ -111,14 +115,22 @@ func OpenExisting(ctx context.Context, dir string, expected hlc.NodeID) (*DB, er
 	if err != nil {
 		return nil, err
 	}
-	db, err := openDB(raw, expected, false)
+	db, err := openDB(raw, dir, expected, false)
 	if err != nil {
 		return nil, errors.Join(err, raw.Close())
 	}
 	return db, nil
 }
 
-func openDB(raw *tarp.DB, expected hlc.NodeID, initialize bool) (*DB, error) {
+func openDB(raw *tarp.DB, directory string, expected hlc.NodeID, initialize bool) (*DB, error) {
+	path, err := filepath.Abs(directory)
+	if err != nil {
+		return nil, err
+	}
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
 	snap, err := raw.Snapshot()
 	if err != nil {
 		return nil, err
@@ -158,7 +170,7 @@ func openDB(raw *tarp.DB, expected hlc.NodeID, initialize bool) (*DB, error) {
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
-	return &DB{raw: raw, node: head.node, head: head, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}, nil
+	return &DB{raw: raw, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}, nil
 }
 
 // NodeID returns the persistent identity bound to this directory.
@@ -241,12 +253,18 @@ type ReadView struct {
 	Snapshot   *tarp.Snapshot
 	db         *DB
 	rows       generationCut
+	lineage    uint64
 	closeOnce  sync.Once
 	closeErr   error
 }
 
 // Database returns the node database that owns this view.
 func (v *ReadView) Database() *DB { return v.db }
+
+// Lineage identifies the selected graph image within this database handle.
+// Row commits can change the preimage and physical generation without changing
+// lineage. Generation.Publish starts a different image.
+func (v *ReadView) Lineage() uint64 { return v.lineage }
 
 // Read obtains an active read cut while generation switches and writers run.
 func (db *DB) Read() (*ReadView, error) {
@@ -270,7 +288,11 @@ func (db *DB) Read() (*ReadView, error) {
 		return nil, ErrInvalidManifest
 	}
 	db.pins[cut.active]++
-	return &ReadView{Generation: cut.active, Revision: cut.revision, Snapshot: snap, db: db, rows: generationCut{snapshot: snap, generation: cut.active}}, nil
+	lineage := db.lineage
+	if cut.active == db.publishing {
+		lineage = cut.active
+	}
+	return &ReadView{Generation: cut.active, Revision: cut.revision, Snapshot: snap, db: db, rows: generationCut{snapshot: snap, generation: cut.active}, lineage: lineage}, nil
 }
 
 // WithCommittedSnapshot borrows the atomically selected generation and rows.

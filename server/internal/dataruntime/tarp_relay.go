@@ -21,7 +21,7 @@ import (
 )
 
 // TarpGraphStager queues the exact affected graph rows in a publication batch.
-// When writer is non-nil, it owns the staged graph locks for this operation.
+// A non-nil writer owns the staged graph or the exact detached row plan.
 type TarpGraphStager func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error
 
 const (
@@ -165,7 +165,12 @@ func (r *tarpRelay) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry)
 
 func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex]) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
-	stagedSearchAdmission := staged != nil
+	var appliedContributionDelete bool
+	if effect, ok := entry.Op.(*graphDeleteEffectEnvelope); staged == nil && ok && effect != nil && effect.contributionRows != nil {
+		staged = effect.contributionRows
+		appliedContributionDelete = true
+	}
+	stagedSearchAdmission := staged != nil && !appliedContributionDelete
 	if edgeAdd, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
 		stagedSearchAdmission = edgeAdd.RequiresSearchAdmission()
 	}
@@ -203,6 +208,9 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 	keys, err := tarpMutationKeys(m)
 	if err != nil {
 		return nil, abort(err)
+	}
+	if effect, ok := entry.Op.(*graphDeleteEffectEnvelope); ok && r.receiptPolicy == nil && staged == nil {
+		keys = graphOnlyVertexDeleteStorageKeys(keys, effect)
 	}
 	id := hlc.NodeID(m.GetOrigin())
 	// Graph-only live relay applies the skew clamp. Receipt-certified
@@ -329,7 +337,11 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		return nil
 	})
 	if err == nil {
-		r.graph.StoragePublished(keys)
+		// An exact contribution Delete publishes only its captured rows.
+		// Leave other pending effects in the affected Edge journals intact.
+		if !appliedContributionDelete {
+			r.graph.StoragePublished(keys)
+		}
 		return reference, nil
 	}
 	// An old graph-first caller cannot roll back its in-memory effects. Fence

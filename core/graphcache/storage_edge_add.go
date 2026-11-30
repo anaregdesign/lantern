@@ -17,6 +17,7 @@ import (
 
 type storedEdgeAppend[S comparable] struct {
 	generation uint64
+	lineage    uint64
 	appliedAt  time.Time
 	buckets    []*storedEdgeAppendBucket[S]
 	endpoints  map[S]bool
@@ -231,7 +232,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 		}
 		results[result.index].Effective = weight
 	}
-	s.storedAppend = &storedEdgeAppend[S]{generation: view.Generation, appliedAt: now, buckets: writeBuckets, endpoints: endpoints}
+	s.storedAppend = &storedEdgeAppend[S]{generation: view.Generation, lineage: view.Lineage(), appliedAt: now, buckets: writeBuckets, endpoints: endpoints}
 	s.results = results
 	return nil
 }
@@ -501,6 +502,8 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend() error {
 		bucket.reader = &pendingStoredEdgeReader[S, T]{
 			base:         &storedEdgeReader[S, T]{store: stage.cache.storage, key: graphstore.EdgeKey[S](plan.key)},
 			generation:   stage.storedAppend.generation,
+			lineage:      stage.storedAppend.lineage,
+			header:       retained.header,
 			appliedAt:    stage.storedAppend.appliedAt,
 			sources:      retained.sources,
 			pruneExpired: retained.pruneExpired,

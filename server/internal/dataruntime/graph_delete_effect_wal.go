@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
@@ -19,6 +20,10 @@ import (
 type graphDeleteEffectEnvelope struct {
 	Mutation        *pb.Mutation
 	AcceptedIndexes []uint32
+
+	// The receiver keeps this bounded row edit across an append-only retry.
+	// Encoded relay evidence consists only of Mutation and AcceptedIndexes.
+	contributionRows *graphcache.AppliedContributionDeletes[string, *pb.Vertex]
 }
 
 func (e *graphDeleteEffectEnvelope) GraphMutation() *pb.Mutation {
@@ -32,10 +37,23 @@ func (e *graphDeleteEffectEnvelope) GraphMutation() *pb.Mutation {
 // future WAL append or retry can observe caller mutation. The caller must get
 // acceptedIndexes from the same GraphCache lock as its Delete effect.
 func newGraphDeleteEffectEnvelope(m *pb.Mutation, acceptedIndexes []int) (*graphDeleteEffectEnvelope, error) {
+	return buildGraphDeleteEffectEnvelope(m, acceptedIndexes, true)
+}
+
+// newOwnedGraphDeleteEffectEnvelope reuses the peer queue's immutable
+// Mutation while detaching the receiver's exact accepted request indexes.
+func newOwnedGraphDeleteEffectEnvelope(m *pb.Mutation, acceptedIndexes []int) (*graphDeleteEffectEnvelope, error) {
+	return buildGraphDeleteEffectEnvelope(m, acceptedIndexes, false)
+}
+
+func buildGraphDeleteEffectEnvelope(m *pb.Mutation, acceptedIndexes []int, cloneMutation bool) (*graphDeleteEffectEnvelope, error) {
 	if err := validateReceiptWALGraph(m); err != nil {
 		return nil, err
 	}
-	e := &graphDeleteEffectEnvelope{Mutation: cloneQueuedMutation(m), AcceptedIndexes: make([]uint32, len(acceptedIndexes))}
+	if cloneMutation {
+		m = cloneQueuedMutation(m)
+	}
+	e := &graphDeleteEffectEnvelope{Mutation: m, AcceptedIndexes: make([]uint32, len(acceptedIndexes))}
 	for i, index := range acceptedIndexes {
 		if index < 0 || uint64(index) > math.MaxUint32 {
 			return nil, receiptWALUnionError("invalid accepted Delete index %d", index)

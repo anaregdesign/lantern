@@ -1235,7 +1235,7 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 }
 
 func (s *Executor) applyQueuedGraphMutation(origin hlc.NodeID, seq uint64, pending *pendingMutation) error {
-	result, err := s.applyMutationGraph(pending.mutation)
+	result, err := s.applyOwnedMutationGraph(pending.mutation)
 	if err != nil {
 		if s.ledger != nil {
 			s.receiptOriginCutMu.Lock()

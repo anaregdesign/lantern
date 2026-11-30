@@ -185,6 +185,63 @@ func TestWriteStorageGenerationStagesIncomingEdgeIndex(t *testing.T) {
 	}
 }
 
+func TestWriteStorageGenerationRejectsUnselectedDetachedSource(t *testing.T) {
+	ctx := t.Context()
+	source, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := source.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staged.Abort()
+	if err := staged.Apply(func(g uint64, w graphstore.Writer) error {
+		return errors.Join(rows.MarkIncomingEdgeIndex(w, g), rows.MarkSourceOrder(w, g))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := staged.BuildTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	if err := c.RestoreStagedStorage(ctx, rows, staged, time.Unix(100, 0)); err != nil {
+		t.Fatal(err)
+	}
+	other, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	dest, err := other.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.Abort()
+	if err := c.WriteStorageGeneration(ctx, rows, dest); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("empty, unselected source unexpectedly copied: %v", err)
+	}
+	if err := c.StorageError(); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("wrong storage cut did not fence the projection: %v", err)
+	}
+	if err := dest.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+		for _, err := range staged.Records(ctx) {
+			if err != nil {
+				return err
+			}
+			t.Fatal("storage source refusal wrote to the destination")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
