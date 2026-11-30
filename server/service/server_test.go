@@ -187,8 +187,49 @@ func TestLanternServerRunJoinsHandlersAndWatcher(t *testing.T) {
 
 type serverJoinWatcher struct{ stopped, release chan struct{} }
 
-func (w *serverJoinWatcher) Watch(ctx context.Context, _ time.Duration) {
+func (w *serverJoinWatcher) RunGC(ctx context.Context) error {
 	<-ctx.Done()
 	close(w.stopped)
 	<-w.release
+	return nil
+}
+
+type immediateGCResult struct{ err error }
+
+func (result immediateGCResult) RunGC(context.Context) error { return result.err }
+
+func TestLanternServerRunReportsEarlyGCExit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"duplicate owner", dataruntime.ErrGraphPolicyRunning},
+		{"stopped owner", dataruntime.ErrGraphPolicyStopped},
+		{"clean early exit", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			server := &LanternServer{
+				server:          &http.Server{},
+				listener:        listener,
+				logger:          slog.New(slog.DiscardHandler),
+				shutdownTimeout: time.Second,
+				watcher:         immediateGCResult{tc.err},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err = server.Run(ctx)
+			if err == nil || (tc.err != nil && !errors.Is(err, tc.err)) || ctx.Err() != nil {
+				t.Fatalf("Run did not report the early GC exit: result=%v, context=%v", err, ctx.Err())
+			}
+			if conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second); err == nil {
+				_ = conn.Close()
+				t.Fatal("listener was still open after GC exited")
+			}
+		})
+	}
 }

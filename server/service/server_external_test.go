@@ -71,7 +71,10 @@ func (f *fakeListenerWrapper) TLSEnabled() bool { return false }
 // noopWatcher satisfies service.Watcher without touching the cache.
 type noopWatcher struct{}
 
-func (noopWatcher) Watch(ctx context.Context, _ time.Duration) { <-ctx.Done() }
+func (noopWatcher) RunGC(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
 
 func TestLanternServer_Run_FlipsHealthOnServeReturn(t *testing.T) {
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
@@ -83,7 +86,7 @@ func TestLanternServer_Run_FlipsHealthOnServeReturn(t *testing.T) {
 	srv := service.NewLanternServer(
 		&fakeListenerWrapper{server: httpSrv, lis: lis},
 		slog.New(slog.NewTextHandler(discardWriter{}, nil)),
-		service.LifecycleConfig{GCInterval: time.Hour, ShutdownTimeout: time.Second},
+		service.LifecycleConfig{ShutdownTimeout: time.Second},
 		hs,
 		noopWatcher{},
 		svc,

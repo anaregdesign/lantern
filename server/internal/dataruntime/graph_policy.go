@@ -158,12 +158,6 @@ func (o *GraphPolicyOwner) Apply(next GraphPolicySnapshot) error {
 	return err
 }
 
-// Watch implements the existing listener lifecycle seam. The legacy interval
-// argument is intentionally superseded by the owner's effective snapshot.
-func (o *GraphPolicyOwner) Watch(ctx context.Context, _ time.Duration) {
-	_ = o.RunGC(ctx)
-}
-
 // RunGC owns one watcher until ctx cancellation and joins its final hooks.
 func (o *GraphPolicyOwner) RunGC(ctx context.Context) error {
 	o.mu.Lock()

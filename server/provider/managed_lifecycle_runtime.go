@@ -184,10 +184,10 @@ func NewManagedShutdownPlan(lifecycle managedLifecycleCertified) (*service.Shutd
 
 // NewManagedLifecycleConfig binds the same pre-listener plan into HTTP server
 // construction. App receives NewManagedShutdownPlan's exact pointer separately.
-func NewManagedLifecycleConfig(cache CacheConfig, lifecycle managedLifecycleCertified) (service.LifecycleConfig, error) {
+func NewManagedLifecycleConfig(lifecycle managedLifecycleCertified) (service.LifecycleConfig, error) {
 	plan, err := NewManagedShutdownPlan(lifecycle)
 	if err != nil {
 		return service.LifecycleConfig{}, err
 	}
-	return service.LifecycleConfig{GCInterval: cache.GCInterval, ShutdownTimeout: lifecycle.owner.LifecycleSnapshot().Policy.ShutdownTimeout, ShutdownPlan: plan}, nil
+	return service.LifecycleConfig{ShutdownTimeout: lifecycle.owner.LifecycleSnapshot().Policy.ShutdownTimeout, ShutdownPlan: plan}, nil
 }

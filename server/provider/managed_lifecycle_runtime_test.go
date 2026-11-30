@@ -222,8 +222,8 @@ func TestManagedLifecycleRuntimeConcurrentApplyAndBinding(t *testing.T) {
 		t.Fatal("out-of-order callback restored stale gate policy")
 	}
 	plan, err := NewManagedShutdownPlan(cert)
-	config, configErr := NewManagedLifecycleConfig(CacheConfig{GCInterval: time.Minute}, cert)
-	if err != nil || configErr != nil || plan != cert.plan || config.ShutdownPlan != plan || config.GCInterval != time.Minute {
+	config, configErr := NewManagedLifecycleConfig(cert)
+	if err != nil || configErr != nil || plan != cert.plan || config.ShutdownPlan != plan || config.ShutdownTimeout != cert.owner.LifecycleSnapshot().Policy.ShutdownTimeout {
 		t.Fatal("server configuration selected a foreign shutdown plan", err, configErr)
 	}
 	foreign := cert
@@ -255,7 +255,7 @@ func TestManagedLifecycleSelectorsRefuseSubstitutedPlanSource(t *testing.T) {
 	if _, err := NewManagedShutdownPlan(marker); err == nil {
 		t.Fatal("plan bound to a foreign owner selected")
 	}
-	if _, err := NewManagedLifecycleConfig(cfg.Cache, marker); err == nil {
+	if _, err := NewManagedLifecycleConfig(marker); err == nil {
 		t.Fatal("HTTP configuration selected a foreign lifecycle source")
 	}
 	if marker.adapter.AvailableOperationalPolicy(operationalpolicy.GroupLifecycle, operationalpolicy.Version) == nil {
