@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"sort"
 	"sync"
 
@@ -16,8 +17,8 @@ import (
 //
 //   - ApplyMutation calls Record after graph apply and relay-log append.
 //   - local publication calls Record after the local log append.
-//   - ApplySnapshotWatermarks calls AdvanceSnapshot after completing replay;
-//     a verified snapshot is the only way to skip a missing log prefix.
+//   - verified Snapshot publication advances origin cutoffs. This is the only
+//     way to skip a missing log prefix.
 //
 // Concurrency: a single RWMutex protects the map. Updates are O(1);
 // the snapshot returned by States() is a copy so callers can iterate
@@ -228,11 +229,47 @@ type OriginState struct {
 // Record.
 func (t *originStateTracker) States() []OriginState {
 	t.mu.RLock()
-	out := make([]OriginState, 0, len(t.m))
-	for id, row := range t.m {
+	rows := copyOriginStates(t.m)
+	t.mu.RUnlock()
+	sortOriginStates(rows)
+	return rows
+}
+
+func (t *originStateTracker) prepareSnapshotCut(watermarks *graphSnapshotWatermarks) map[hlc.NodeID]originRow {
+	t.mu.RLock()
+	rows := maps.Clone(t.m)
+	t.mu.RUnlock()
+	if watermarks != nil {
+		for _, cutoff := range watermarks.cutoffs {
+			if cutoff.seq > rows[cutoff.origin].seq {
+				rows[cutoff.origin] = originRow{seq: cutoff.seq, hlc: watermarks.stamp}
+			}
+		}
+	}
+	return rows
+}
+
+func (t *originStateTracker) installSnapshotCut(rows map[hlc.NodeID]originRow) {
+	t.mu.Lock()
+	t.m = rows
+	t.mu.Unlock()
+}
+
+func sortedOriginStates(rows map[hlc.NodeID]originRow) []OriginState {
+	out := copyOriginStates(rows)
+	sortOriginStates(out)
+	return out
+}
+
+func copyOriginStates(rows map[hlc.NodeID]originRow) []OriginState {
+	out := make([]OriginState, 0, len(rows))
+	for id, row := range rows {
 		out = append(out, OriginState{Origin: id, LastSeq: row.seq, LastHLC: row.hlc})
 	}
-	t.mu.RUnlock()
+	return out
+}
+
+func sortOriginStates(out []OriginState) {
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i].Origin, out[j].Origin
 		for k := range a {
@@ -242,7 +279,6 @@ func (t *originStateTracker) States() []OriginState {
 		}
 		return false
 	})
-	return out
 }
 
 // LocalSeq returns the contiguous committed cutoff for origin, or 0 when

@@ -10,6 +10,28 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 )
 
+// NewStorageSnapshotCandidate returns a detached, empty projection with the
+// receiver's graph and Search policy. Serving state, locks and hooks remain
+// owned by the receiver.
+func (c *GraphCache[S, T]) NewStorageSnapshotCandidate() *GraphCache[S, T] {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	candidate := NewGraphCacheWithStaging[S, T](c.defaultTTL)
+	candidate.retainDanglingEdgeHistory = c.retainDanglingEdgeHistory
+	candidate.causalLimits = c.causalLimits
+	candidate.gcEdgeBudget = c.gcEdgeBudget
+	if c.prefixKeys != nil {
+		candidate.prefixKeys = c.prefixKeys
+		candidate.prefixIndex = newRadix()
+		candidate.headByTail = make(map[vertexID]*headIndex)
+	}
+	if c.searchIndex != nil {
+		candidate.searchIndex = c.searchIndex.EmptyClone()
+		candidate.searchExtract = c.searchExtract
+	}
+	return candidate
+}
+
 // RestoreStorage rebuilds the derived graph indexes from one pinned generation.
 // The caller owns a fresh, private cache and discards it on any failure.
 func (c *GraphCache[S, T]) RestoreStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
@@ -31,6 +53,43 @@ func (c *GraphCache[S, T]) RestoreStorage(ctx context.Context, rows *graphstore.
 // installs it with WholeStateInstall after publishing that generation.
 // Unlike startup recovery, this operation never reclaims the active rows.
 func (c *GraphCache[S, T]) RestoreStagedStorage(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time) error {
+	return c.restoreStagedStorage(ctx, rows, target, func(recovery graphstore.RecoveryRows[S, T]) error {
+		return c.restoreStorageLocked(ctx, recovery, now)
+	})
+}
+
+// RestoreStagedGraphOnlyStorage preserves graph convergence when a local
+// Search limit prevents indexing. A Search error leaves the detached index
+// incomplete; a graph or storage error rejects the whole candidate. Both
+// returns must be interpreted before selecting the hidden generation.
+func (c *GraphCache[S, T]) RestoreStagedGraphOnlyStorage(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time) (searchErr, err error) {
+	err = c.restoreStagedStorage(ctx, rows, target, func(recovery graphstore.RecoveryRows[S, T]) error {
+		if c.searchIndex == nil {
+			return c.restoreStorageRows(ctx, recovery, now, nil)
+		}
+		c.searchCommitMu.Lock()
+		defer c.searchCommitMu.Unlock()
+		var graphErr error
+		searchErr = c.searchIndex.RebuildDocuments(func(yield func(S, search.Document, time.Time) error) error {
+			var indexingErr error
+			graphErr = c.restoreStorageRows(ctx, recovery, now, func(key S, doc search.Document, expiration time.Time) error {
+				if indexingErr == nil {
+					indexingErr = yield(key, doc, expiration)
+				}
+				return nil
+			})
+			return errors.Join(graphErr, indexingErr)
+		})
+		if graphErr != nil {
+			searchErr = nil
+			return graphErr
+		}
+		return nil
+	})
+	return searchErr, err
+}
+
+func (c *GraphCache[S, T]) restoreStagedStorage(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, restore func(graphstore.RecoveryRows[S, T]) error) error {
 	if c.vertices.Count() != 0 || c.edges.count() != 0 || c.storage != nil {
 		return errors.New("graphcache: staged recovery requires an unbound empty cache")
 	}
@@ -48,7 +107,7 @@ func (c *GraphCache[S, T]) RestoreStagedStorage(ctx context.Context, rows *graph
 		c.BeginSearchIndexRecovery()
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return c.restoreStorageLocked(ctx, rows.Recovery(staged), now)
+		return restore(rows.Recovery(staged))
 	})
 }
 
