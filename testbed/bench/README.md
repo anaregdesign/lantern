@@ -1187,6 +1187,28 @@ Sizing rules for the release scenarios:
   trade-off), adjust it **in the same PR** and say so in the PR body — same
   contract as the coverage-floor ratchet in CONTRIBUTING.md.
 
+## Tarp rollout reference host (#2274)
+
+Use the workload's Linux arm64 cgroup and actual Graph, Search, staging and backup
+data mounts to record host evidence before a run. Repeat `--storage` for each
+distinct mount the workload will use. The command reads the environment and prints
+a JSON report, with a nonzero exit if the 8 vCPU, 8 GiB, no-swap cgroup or local
+PCIe NVMe backing cannot be verified from that execution namespace.
+
+```sh
+python3 -B testbed/bench/capture/reference_host.py \
+  --storage "$GRAPH_DATA" --storage "$SEARCH_DATA" --storage "$BACKUP_DATA" \
+  > reference-host.json
+```
+
+Retain the report with the frozen source and image identities, filesystem and
+cache state, three workload-specific controls and acceptance budgets in [#2274].
+The report covers Linux-visible limits and block-device backing. Confirm
+host-local storage and contention independently, and measure cold device I/O
+during the actual campaign.
+
+[#2274]: https://github.com/anaregdesign/lantern/issues/2274
+
 ## Output layout
 
 ```

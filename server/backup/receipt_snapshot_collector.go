@@ -244,12 +244,10 @@ func (c *ReceiptSnapshotCollector) Collect(
 	if err := spool.Sync(); err != nil {
 		return nil, fmt.Errorf("backup: sync receipt Snapshot spool: %w", err)
 	}
-	if _, err := spool.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("backup: rewind receipt Snapshot spool: %w", err)
-	}
-	decoded := sha256.New()
+	var digest [sha256.Size]byte
+	received.Sum(digest[:0])
 	frames := make([]*pb.SnapshotResponse, 0, int(frameCount))
-	err = visitReceiptSnapshotSpool(ctx, io.TeeReader(spool, decoded), frameCount, canonicalSpoolSize, c.config.Limits, func(_ uint64, raw []byte) error {
+	err = visitVerifiedReceiptSnapshotSpool(ctx, spool, frameCount, canonicalSpoolSize, digest, c.config.Limits, func(_ uint64, raw []byte) error {
 		frame, err := decodeReceiptSnapshotSpoolFrame(raw)
 		if err == nil {
 			frames = append(frames, frame)
@@ -257,14 +255,6 @@ func (c *ReceiptSnapshotCollector) Collect(
 		return err
 	})
 	if err != nil {
-		return nil, err
-	}
-	var digest [sha256.Size]byte
-	received.Sum(digest[:0])
-	if !bytes.Equal(decoded.Sum(nil), digest[:]) {
-		return nil, receiptSnapshotCollectError("canonical spool changed during collection")
-	}
-	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	wireHeader := proto.Clone(frames[0].GetHeader()).(*pb.SnapshotHeader)
@@ -509,23 +499,32 @@ func writeReceiptSnapshotSpool(file *os.File, chunks ...[]byte) error {
 	return nil
 }
 
-func visitReceiptSnapshotSpool(
+// visitVerifiedReceiptSnapshotSpool checks the complete sealed bytes, including
+// sections that the visitor does not decode. Callers keep visited state private
+// until this returns successfully. The visitor borrows each frame until return.
+func visitVerifiedReceiptSnapshotSpool(
 	ctx context.Context,
-	reader io.Reader,
+	spool io.ReadSeeker,
 	frameCount, spoolBytes uint64,
+	digest [sha256.Size]byte,
 	limits ReceiptSnapshotCollectorLimits,
 	visit func(uint64, []byte) error,
 ) error {
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("backup: rewind receipt Snapshot spool: %w", err)
+	}
+	hash := sha256.New()
+	reader := io.TeeReader(spool, hash)
 	if frameCount > limits.MaxFrames || spoolBytes > limits.MaxCanonicalSpoolBytes {
 		return receiptSnapshotCollectError("invalid spool dimensions")
 	}
 	var raw []byte
+	var prefix [4]byte
 	var total uint64
 	for index := range frameCount {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var prefix [4]byte
 		if _, err := io.ReadFull(reader, prefix[:]); err != nil {
 			return receiptSnapshotCollectError("truncated frame prefix: %v", err)
 		}
@@ -535,7 +534,8 @@ func visitReceiptSnapshotSpool(
 			return receiptSnapshotCollectError("invalid spooled frame length")
 		}
 		if uint64(cap(raw)) < size {
-			raw = make([]byte, size)
+			capacity := min(limits.MaxFrameBytes, max(size, 2*uint64(cap(raw))))
+			raw = make([]byte, size, capacity)
 		}
 		raw = raw[:size]
 		if _, err := io.ReadFull(reader, raw); err != nil {
@@ -556,7 +556,10 @@ func visitReceiptSnapshotSpool(
 		}
 		return receiptSnapshotCollectError("trailing spool bytes")
 	}
-	return nil
+	if !bytes.Equal(hash.Sum(nil), digest[:]) {
+		return receiptSnapshotCollectError("canonical spool changed after validation")
+	}
+	return ctx.Err()
 }
 
 func equalReceiptSnapshotState(left, right mutationreceipt.Snapshot) bool {

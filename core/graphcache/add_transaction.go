@@ -168,7 +168,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			return nil, err
 		}
 		stage := &stagedEdgeAdd[S, T]{cache: c}
-		if plan == edgeAddStoredAppend || plan == edgeAddCommittedView && len(items) == 1 {
+		if plan != edgeAddAppliedView && len(items) != 0 {
 			if err := stage.planStoredEdgeAppend(ctx, items, ts, applicationTime); err != nil {
 				unlockAll()
 				return nil, err

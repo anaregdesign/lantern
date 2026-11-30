@@ -478,7 +478,9 @@ func ValidateReceiptSnapshotGraphCapture(frames []*pb.SnapshotResponse, origins 
 	if len(frames) < 2 {
 		return fmt.Errorf("receipt Snapshot graph capture lacks header or footer")
 	}
-	for _, frame := range frames {
+	var previous receiptGraphFrameIdentity
+	canonical := true
+	for i, frame := range frames {
 		if !validReceiptSnapshotFrameOneofs(frame) {
 			return fmt.Errorf("receipt Snapshot graph frame has a nil or unknown oneof")
 		}
@@ -487,6 +489,20 @@ func ValidateReceiptSnapshotGraphCapture(frames []*pb.SnapshotResponse, origins 
 		}
 		if err := rejectProtoUnknownFields(frame.ProtoReflect()); err != nil {
 			return fmt.Errorf("receipt Snapshot graph frame %v", err)
+		}
+		if canonical && i > 0 && i < len(frames)-1 {
+			identity := graphFrameIdentity(frame)
+			canonical = identity.rank > 0 && previous.compare(identity) < 0
+			previous = identity
+			if edge := frame.GetEdge(); canonical && edge != nil {
+				adds := edge.GetContributions()
+				for j := 1; j < len(adds); j++ {
+					if bytes.Compare(adds[j-1].GetContribId(), adds[j].GetContribId()) >= 0 {
+						canonical = false
+						break
+					}
+				}
+			}
 		}
 	}
 	if frames[0].GetHeader() == nil || frames[len(frames)-1].GetFooter() == nil {
@@ -516,7 +532,7 @@ func ValidateReceiptSnapshotGraphCapture(frames []*pb.SnapshotResponse, origins 
 		frames[1:len(frames)-1],
 		footer,
 		receiptSnapshotCausalBounds{cutoff: cutoff, originLast: originLast},
-		header.GetNamespaceFormat(), false,
+		header.GetNamespaceFormat(), canonical,
 	)
 }
 
@@ -550,12 +566,19 @@ func validateReceiptSnapshotGraphBody(
 	requireEdgeOnly := namespace != ""
 	var counts [7]uint64
 	var previous receiptGraphFrameIdentity
-	vertexBarriers := make(map[string]hlc.Timestamp)
-	edgeBarriers := make(map[receiptSnapshotEdgeKey]hlc.Timestamp)
-	vertexTombstones := make(map[string]struct{})
-	edgeTombstones := make(map[receiptSnapshotEdgeKey]hlc.Timestamp)
+	var vertexBarriers map[string]hlc.Timestamp
+	var edgeBarriers map[receiptSnapshotEdgeKey]hlc.Timestamp
+	var vertexTombstones map[string]struct{}
+	var edgeTombstones map[receiptSnapshotEdgeKey]hlc.Timestamp
+	var vertexBarrierForTombstone, vertexBarrierForVertex []*pb.SnapshotResponse
+	var edgeBarrierForTombstone, edgeBarrierForEdge []*pb.SnapshotResponse
+	var vertexTombstoneForVertex, edgeTombstoneForEdge []*pb.SnapshotResponse
 	var contributionTombstones receiptContributionTombstones
 	if !requireCanonical {
+		vertexBarriers = make(map[string]hlc.Timestamp)
+		edgeBarriers = make(map[receiptSnapshotEdgeKey]hlc.Timestamp)
+		vertexTombstones = make(map[string]struct{})
+		edgeTombstones = make(map[receiptSnapshotEdgeKey]hlc.Timestamp)
 		contributionTombstones.unordered = make(map[graphcache.EdgeContributionKey[string]]struct{})
 	}
 	// Strict order detects duplicates without a set. Logical-key fixtures
@@ -591,10 +614,15 @@ func validateReceiptSnapshotGraphBody(
 			if barrier == nil || barrier.GetKey() == "" || !ok {
 				return fmt.Errorf("invalid vertex causal barrier")
 			}
-			if _, exists := vertexBarriers[barrier.GetKey()]; exists {
-				return fmt.Errorf("duplicate vertex causal barrier")
+			if requireCanonical {
+				vertexBarrierForTombstone = frames[i-int(counts[rank-1]) : i+1]
+				vertexBarrierForVertex = vertexBarrierForTombstone
+			} else {
+				if _, exists := vertexBarriers[barrier.GetKey()]; exists {
+					return fmt.Errorf("duplicate vertex causal barrier")
+				}
+				vertexBarriers[barrier.GetKey()] = stamp
 			}
-			vertexBarriers[barrier.GetKey()] = stamp
 		case *pb.SnapshotResponse_EdgeCausalBarrier:
 			barrier := entry.EdgeCausalBarrier
 			stamp, ok := bounds.parse(barrier.GetHlc())
@@ -603,10 +631,15 @@ func validateReceiptSnapshotGraphBody(
 				return fmt.Errorf("invalid edge causal barrier")
 			}
 			key := receiptSnapshotEdgeKey{barrier.GetTail(), barrier.GetHead()}
-			if _, exists := edgeBarriers[key]; exists {
-				return fmt.Errorf("duplicate edge causal barrier")
+			if requireCanonical {
+				edgeBarrierForTombstone = frames[i-int(counts[rank-1]) : i+1]
+				edgeBarrierForEdge = edgeBarrierForTombstone
+			} else {
+				if _, exists := edgeBarriers[key]; exists {
+					return fmt.Errorf("duplicate edge causal barrier")
+				}
+				edgeBarriers[key] = stamp
 			}
-			edgeBarriers[key] = stamp
 		case *pb.SnapshotResponse_VertexTombstone:
 			marker := entry.VertexTombstone
 			_, ok := bounds.parse(marker.GetHlc())
@@ -614,13 +647,20 @@ func validateReceiptSnapshotGraphBody(
 				!validReceiptSnapshotTombstoneExpiration(marker.GetExpiration()) {
 				return fmt.Errorf("invalid vertex tombstone")
 			}
-			if _, exists := vertexTombstones[marker.GetKey()]; exists {
-				return fmt.Errorf("duplicate vertex tombstone")
+			if requireCanonical {
+				if advanceReceiptSnapshotFloor(&vertexBarrierForTombstone, receiptGraphFrameIdentity{rank: receiptVertexBarrierRank, first: marker.GetKey()}) != nil {
+					return fmt.Errorf("vertex causal barrier and tombstone overlap")
+				}
+				vertexTombstoneForVertex = frames[i-int(counts[rank-1]) : i+1]
+			} else {
+				if _, exists := vertexTombstones[marker.GetKey()]; exists {
+					return fmt.Errorf("duplicate vertex tombstone")
+				}
+				if _, exists := vertexBarriers[marker.GetKey()]; exists {
+					return fmt.Errorf("vertex causal barrier and tombstone overlap")
+				}
+				vertexTombstones[marker.GetKey()] = struct{}{}
 			}
-			if _, exists := vertexBarriers[marker.GetKey()]; exists {
-				return fmt.Errorf("vertex causal barrier and tombstone overlap")
-			}
-			vertexTombstones[marker.GetKey()] = struct{}{}
 		case *pb.SnapshotResponse_EdgeTombstone:
 			marker := entry.EdgeTombstone
 			stamp, ok := bounds.parse(marker.GetHlc())
@@ -630,13 +670,20 @@ func validateReceiptSnapshotGraphBody(
 				return fmt.Errorf("invalid edge tombstone")
 			}
 			key := receiptSnapshotEdgeKey{marker.GetTail(), marker.GetHead()}
-			if _, exists := edgeTombstones[key]; exists {
-				return fmt.Errorf("duplicate edge tombstone")
+			if requireCanonical {
+				if advanceReceiptSnapshotFloor(&edgeBarrierForTombstone, receiptGraphFrameIdentity{rank: receiptEdgeBarrierRank, first: key.tail, second: key.head}) != nil {
+					return fmt.Errorf("edge causal barrier and tombstone overlap")
+				}
+				edgeTombstoneForEdge = frames[i-int(counts[rank-1]) : i+1]
+			} else {
+				if _, exists := edgeTombstones[key]; exists {
+					return fmt.Errorf("duplicate edge tombstone")
+				}
+				if _, exists := edgeBarriers[key]; exists {
+					return fmt.Errorf("edge causal barrier and tombstone overlap")
+				}
+				edgeTombstones[key] = stamp
 			}
-			if _, exists := edgeBarriers[key]; exists {
-				return fmt.Errorf("edge causal barrier and tombstone overlap")
-			}
-			edgeTombstones[key] = stamp
 		case *pb.SnapshotResponse_EdgeContributionTombstone:
 			marker := entry.EdgeContributionTombstone
 			_, ok := bounds.parse(marker.GetHlc())
@@ -684,7 +731,14 @@ func validateReceiptSnapshotGraphBody(
 				}
 				vertices[key] = struct{}{}
 			}
-			if _, exists := vertexTombstones[key]; exists {
+			_, hasTombstone := vertexTombstones[key]
+			barrier, hasBarrier := vertexBarriers[key]
+			if requireCanonical {
+				hasTombstone = advanceReceiptSnapshotFloor(&vertexTombstoneForVertex, receiptGraphFrameIdentity{rank: receiptVertexTombstoneRank, first: key}) != nil
+				floor := advanceReceiptSnapshotFloor(&vertexBarrierForVertex, receiptGraphFrameIdentity{rank: receiptVertexBarrierRank, first: key})
+				barrier, hasBarrier = receiptSnapshotHLC(floor.GetVertexCausalBarrier().GetHlc())
+			}
+			if hasTombstone {
 				// AddEdge may recreate a structural endpoint after a Vertex
 				// Delete. Its canonical nil marker has no Vertex Put HLC and
 				// intentionally retains the tombstone floor; every explicit
@@ -695,7 +749,7 @@ func validateReceiptSnapshotGraphBody(
 			}
 			// An explicit Put clears its barrier. A coexisting Vertex carries
 			// the exact inherited barrier, even if it has expired in transit.
-			if barrier, exists := vertexBarriers[key]; exists {
+			if hasBarrier {
 				if liveHLC.Less(barrier) {
 					return fmt.Errorf("live vertex is older than its causal barrier")
 				}
@@ -709,9 +763,17 @@ func validateReceiptSnapshotGraphBody(
 				return fmt.Errorf("namespaced Snapshot requires an Edge-only effect")
 			}
 			key := receiptSnapshotEdgeKey{item.GetTail(), item.GetHead()}
+			tombstone := edgeTombstones[key]
+			barrier, hasBarrier := edgeBarriers[key]
+			if requireCanonical {
+				floor := advanceReceiptSnapshotFloor(&edgeTombstoneForEdge, receiptGraphFrameIdentity{rank: receiptEdgeTombstoneRank, first: key.tail, second: key.head})
+				tombstone, _ = receiptSnapshotHLC(floor.GetEdgeTombstone().GetHlc())
+				floor = advanceReceiptSnapshotFloor(&edgeBarrierForEdge, receiptGraphFrameIdentity{rank: receiptEdgeBarrierRank, first: key.tail, second: key.head})
+				barrier, hasBarrier = receiptSnapshotHLC(floor.GetEdgeCausalBarrier().GetHlc())
+			}
 			putFloor, err := validateReceiptSnapshotEdge(
 				item,
-				edgeTombstones[key],
+				tombstone,
 				&contributionTombstones,
 				bounds,
 				requireCanonical,
@@ -725,7 +787,7 @@ func validateReceiptSnapshotGraphBody(
 				}
 				edges[key] = struct{}{}
 			}
-			if barrier, exists := edgeBarriers[key]; exists {
+			if hasBarrier {
 				if putFloor != barrier {
 					return fmt.Errorf("live edge Put floor differs from its causal barrier")
 				}
@@ -824,7 +886,15 @@ func validReceiptSnapshotFrameOneofs(frame *pb.SnapshotResponse) bool {
 	}
 }
 
-const receiptContributionTombstoneRank = 5
+const (
+	receiptVertexBarrierRank = iota + 1
+	receiptEdgeBarrierRank
+	receiptVertexTombstoneRank
+	receiptEdgeTombstoneRank
+	receiptContributionTombstoneRank
+	receiptLiveVertexRank
+	receiptLiveEdgeRank
+)
 
 type receiptContributionTombstones struct {
 	ordered   []*pb.SnapshotResponse
@@ -841,17 +911,26 @@ func (c *receiptContributionTombstones) overlaps(key graphcache.EdgeContribution
 	}
 	// Both the validated tombstones and canonical Edge Adds advance by the
 	// same (tail, head, raw ID) tuple.
-	id := receiptGraphFrameIdentity{
+	return advanceReceiptSnapshotFloor(&c.ordered, receiptGraphFrameIdentity{
 		rank: receiptContributionTombstoneRank, first: key.Tail, second: key.Head, contribution: key.ContribID,
-	}
-	for len(c.ordered) > 0 {
-		cmp := graphFrameIdentity(c.ordered[0]).compare(id)
+	}) != nil
+}
+
+// Each cursor borrows one already validated family. Dependent native
+// families visit the same key order, so the total scan is linear.
+func advanceReceiptSnapshotFloor(frames *[]*pb.SnapshotResponse, id receiptGraphFrameIdentity) *pb.SnapshotResponse {
+	for len(*frames) > 0 {
+		frame := (*frames)[0]
+		cmp := graphFrameIdentity(frame).compare(id)
 		if cmp >= 0 {
-			return cmp == 0
+			if cmp == 0 {
+				return frame
+			}
+			return nil
 		}
-		c.ordered = c.ordered[1:]
+		*frames = (*frames)[1:]
 	}
-	return false
+	return nil
 }
 
 func validateReceiptSnapshotEdge(
@@ -953,20 +1032,20 @@ type receiptGraphFrameIdentity struct {
 func graphFrameIdentity(frame *pb.SnapshotResponse) receiptGraphFrameIdentity {
 	switch e := frame.GetEntry().(type) {
 	case *pb.SnapshotResponse_VertexCausalBarrier:
-		return receiptGraphFrameIdentity{rank: 1, first: e.VertexCausalBarrier.GetKey()}
+		return receiptGraphFrameIdentity{rank: receiptVertexBarrierRank, first: e.VertexCausalBarrier.GetKey()}
 	case *pb.SnapshotResponse_EdgeCausalBarrier:
-		return receiptGraphFrameIdentity{rank: 2, first: e.EdgeCausalBarrier.GetTail(), second: e.EdgeCausalBarrier.GetHead()}
+		return receiptGraphFrameIdentity{rank: receiptEdgeBarrierRank, first: e.EdgeCausalBarrier.GetTail(), second: e.EdgeCausalBarrier.GetHead()}
 	case *pb.SnapshotResponse_VertexTombstone:
-		return receiptGraphFrameIdentity{rank: 3, first: e.VertexTombstone.GetKey()}
+		return receiptGraphFrameIdentity{rank: receiptVertexTombstoneRank, first: e.VertexTombstone.GetKey()}
 	case *pb.SnapshotResponse_EdgeTombstone:
-		return receiptGraphFrameIdentity{rank: 4, first: e.EdgeTombstone.GetTail(), second: e.EdgeTombstone.GetHead()}
+		return receiptGraphFrameIdentity{rank: receiptEdgeTombstoneRank, first: e.EdgeTombstone.GetTail(), second: e.EdgeTombstone.GetHead()}
 	case *pb.SnapshotResponse_EdgeContributionTombstone:
 		m := e.EdgeContributionTombstone
 		return receiptGraphFrameIdentity{rank: receiptContributionTombstoneRank, first: m.GetTail(), second: m.GetHead(), contribution: contribIDFromBytes(m.GetContribId())}
 	case *pb.SnapshotResponse_Vertex:
-		return receiptGraphFrameIdentity{rank: 6, first: e.Vertex.GetVertex().GetKey()}
+		return receiptGraphFrameIdentity{rank: receiptLiveVertexRank, first: e.Vertex.GetVertex().GetKey()}
 	case *pb.SnapshotResponse_Edge:
-		return receiptGraphFrameIdentity{rank: 7, first: e.Edge.GetTail(), second: e.Edge.GetHead()}
+		return receiptGraphFrameIdentity{rank: receiptLiveEdgeRank, first: e.Edge.GetTail(), second: e.Edge.GetHead()}
 	default:
 		return receiptGraphFrameIdentity{}
 	}
@@ -1071,13 +1150,21 @@ func ValidateReceiptSnapshotFrame(frame *pb.SnapshotResponse) error {
 	return nil
 }
 
+type receiptSnapshotDecodeMode uint8
+
+const (
+	receiptSnapshotValidate receiptSnapshotDecodeMode = iota
+	receiptSnapshotCloneFrames
+	receiptSnapshotTakeFrames
+)
+
 // validateReceiptSnapshotFrames is the producer's final preflight.
 func validateReceiptSnapshotFrames(
 	frames []*pb.SnapshotResponse,
 	expected mutationreceipt.Config,
 	retiredConfig mutationreceipt.RetiredCatalogConfig,
 ) error {
-	_, err := decodeReceiptSnapshotFrames(context.Background(), frames, expected, retiredConfig, true)
+	_, err := decodeReceiptSnapshotFrames(context.Background(), frames, expected, retiredConfig, receiptSnapshotValidate)
 	return err
 }
 
@@ -1091,54 +1178,47 @@ func DecodeReceiptSnapshotFrames(
 	expected mutationreceipt.Config,
 	retiredConfig mutationreceipt.RetiredCatalogConfig,
 ) (ReceiptWholeStateCapture, error) {
-	return decodeReceiptSnapshotFrames(context.Background(), frames, expected, retiredConfig, false)
+	return decodeReceiptSnapshotFrames(context.Background(), frames, expected, retiredConfig, receiptSnapshotCloneFrames)
 }
 
 // DecodeOwnedReceiptSnapshotFrames validates canonical replay frames from a
-// private receiver spool. The caller gives up ownership of the frame bodies.
-// The detached capture reuses them instead of cloning the whole graph. The
-// graph decoder verifies their exact canonical order and original evidence;
-// only the receipt envelope needs reconstruction for the wire equality check.
+// private receiver spool. On success it consumes the caller's frame slice and
+// its graph body objects. The detached capture reuses the slice storage after
+// it has verified the graph and the original receipt envelope. On error the
+// original frame slice is unchanged.
 func DecodeOwnedReceiptSnapshotFrames(
 	ctx context.Context,
 	frames []*pb.SnapshotResponse,
 	expected mutationreceipt.Config,
 	retiredConfig mutationreceipt.RetiredCatalogConfig,
 ) (ReceiptWholeStateCapture, error) {
-	capture, err := decodeReceiptSnapshotFrames(ctx, frames, expected, retiredConfig, true)
-	if err != nil {
-		return ReceiptWholeStateCapture{}, err
-	}
+	return decodeReceiptSnapshotFrames(ctx, frames, expected, retiredConfig, receiptSnapshotTakeFrames)
+}
+
+func validateCanonicalReceiptEnvelope(ctx context.Context, capture ReceiptWholeStateCapture, frames []*pb.SnapshotResponse, bodyStart int) error {
 	rows := orderedReceiptSnapshotRows(capture)
-	frameCount, err := receiptSnapshotFrameCapacity(len(capture.Graph), len(rows))
-	if err != nil {
-		return ReceiptWholeStateCapture{}, err
-	}
-	if frameCount != len(frames) {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("canonical frame count changed after decode")
+	if len(rows) != bodyStart-1 {
+		return fmt.Errorf("canonical frame count changed after decode")
 	}
 	if !proto.Equal(receiptSnapshotHeaderFrame(capture), frames[0]) {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("frame 0 is not canonical")
+		return fmt.Errorf("frame 0 is not canonical")
 	}
 	for i, receipt := range rows {
 		if err := ctx.Err(); err != nil {
-			return ReceiptWholeStateCapture{}, err
+			return err
 		}
 		row, err := receiptSnapshotRow(receipt)
 		if err != nil {
-			return ReceiptWholeStateCapture{}, err
+			return err
 		}
 		if !proto.Equal(row, frames[i+1].GetReceipt()) {
-			return ReceiptWholeStateCapture{}, fmt.Errorf("frame %d is not canonical", i+1)
+			return fmt.Errorf("frame %d is not canonical", i+1)
 		}
 	}
 	if !proto.Equal(receiptSnapshotFooterFrame(capture, len(rows)), frames[len(frames)-1]) {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("frame %d is not canonical", len(frames)-1)
+		return fmt.Errorf("frame %d is not canonical", len(frames)-1)
 	}
-	if err := ctx.Err(); err != nil {
-		return ReceiptWholeStateCapture{}, err
-	}
-	return capture, nil
+	return ctx.Err()
 }
 
 func decodeReceiptSnapshotFrames(
@@ -1146,7 +1226,7 @@ func decodeReceiptSnapshotFrames(
 	frames []*pb.SnapshotResponse,
 	expected mutationreceipt.Config,
 	retiredConfig mutationreceipt.RetiredCatalogConfig,
-	owned bool,
+	mode receiptSnapshotDecodeMode,
 ) (ReceiptWholeStateCapture, error) {
 	if err := ctx.Err(); err != nil {
 		return ReceiptWholeStateCapture{}, err
@@ -1225,19 +1305,15 @@ func decodeReceiptSnapshotFrames(
 	}
 
 	var activeReceiptCount, retiredReceiptCount uint64
-	graphFrames := make([]*pb.SnapshotResponse, 0, len(frames))
-	headerFrame := proto.Clone(frames[0]).(*pb.SnapshotResponse)
-	headerFrame.GetHeader().ReceiptMetadata = nil
-	graphFrames = append(graphFrames, headerFrame)
-	graphStarted := false
+	bodyStart := len(frames) - 1
 	var previousID mutationreceipt.ID
 	havePreviousID := false
-	for _, frame := range frames[1 : len(frames)-1] {
+	for i, frame := range frames[1 : len(frames)-1] {
 		if err := ctx.Err(); err != nil {
 			return ReceiptWholeStateCapture{}, err
 		}
 		if row := frame.GetReceipt(); row != nil {
-			if graphStarted {
+			if bodyStart < len(frames)-1 {
 				return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot receipt row follows graph data")
 			}
 			receipt, err := receiptFromSnapshotRow(row)
@@ -1262,12 +1338,11 @@ func decodeReceiptSnapshotFrames(
 			}
 			continue
 		}
-		graphStarted = true
-		if !owned {
-			frame = proto.Clone(frame).(*pb.SnapshotResponse)
+		if bodyStart == len(frames)-1 {
+			bodyStart = i + 1
 		}
-		graphFrames = append(graphFrames, frame)
 	}
+	body := frames[bodyStart : len(frames)-1]
 	retiredState, err = canonicalReceiptSnapshotRetiredState(retiredConfig, retiredState)
 	if err != nil {
 		return ReceiptWholeStateCapture{}, err
@@ -1280,7 +1355,7 @@ func decodeReceiptSnapshotFrames(
 	}
 	if err := validateReceiptSnapshotGraphBody(
 		ctx,
-		graphFrames[1:],
+		body,
 		footer,
 		receiptSnapshotCausalBounds{cutoff: cutoff, originLast: originLast},
 		header.GetNamespaceFormat(), true,
@@ -1301,14 +1376,8 @@ func decodeReceiptSnapshotFrames(
 	if !equalRetiredCatalogSnapshot(canonicalRetired, retiredState) {
 		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot retired rows cannot be reconstructed losslessly")
 	}
-	footerFrame := proto.Clone(frames[len(frames)-1]).(*pb.SnapshotResponse)
-	footerFrame.GetFooter().ActiveReceiptCount = 0
-	footerFrame.GetFooter().RetiredEpochCount = 0
-	footerFrame.GetFooter().RetiredReceiptCount = 0
-	footerFrame.GetFooter().OriginCount = 0
-	graphFrames = append(graphFrames, footerFrame)
 	capture := ReceiptWholeStateCapture{
-		Graph: graphFrames, Receipts: state, Policy: config,
+		Receipts: state, Policy: config,
 		Retired: retiredState, Origins: origins,
 	}
 	// The wire pass already checked the graph body, origin cutoffs, namespace
@@ -1317,6 +1386,37 @@ func decodeReceiptSnapshotFrames(
 	if err := validateReceiptSnapshotLedger(capture, expected); err != nil {
 		return ReceiptWholeStateCapture{}, err
 	}
+	if mode == receiptSnapshotValidate {
+		return ReceiptWholeStateCapture{}, nil
+	}
+	headerFrame := proto.Clone(frames[0]).(*pb.SnapshotResponse)
+	headerFrame.GetHeader().ReceiptMetadata = nil
+	footerFrame := proto.Clone(frames[len(frames)-1]).(*pb.SnapshotResponse)
+	footerFrame.GetFooter().ActiveReceiptCount = 0
+	footerFrame.GetFooter().RetiredEpochCount = 0
+	footerFrame.GetFooter().RetiredReceiptCount = 0
+	footerFrame.GetFooter().OriginCount = 0
+	if mode == receiptSnapshotTakeFrames {
+		capture.Graph = []*pb.SnapshotResponse{headerFrame, footerFrame}
+		if err := validateCanonicalReceiptEnvelope(ctx, capture, frames, bodyStart); err != nil {
+			return ReceiptWholeStateCapture{}, err
+		}
+		// The canonical body is already contiguous. Reuse its adjacent
+		// envelope slots and release all original receipt frame references.
+		clear(frames[:bodyStart-1])
+		capture.Graph = frames[bodyStart-1 : len(frames) : len(frames)]
+		capture.Graph[0], capture.Graph[len(capture.Graph)-1] = headerFrame, footerFrame
+		return capture, nil
+	}
+	capture.Graph = make([]*pb.SnapshotResponse, 0, len(body)+2)
+	capture.Graph = append(capture.Graph, headerFrame)
+	for _, frame := range body {
+		if err := ctx.Err(); err != nil {
+			return ReceiptWholeStateCapture{}, err
+		}
+		capture.Graph = append(capture.Graph, proto.CloneOf(frame))
+	}
+	capture.Graph = append(capture.Graph, footerFrame)
 	return capture, nil
 }
 

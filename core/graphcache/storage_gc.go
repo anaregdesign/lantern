@@ -355,7 +355,7 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 		c.mu.RUnlock()
 		if w != nil {
 			w.mu.Lock()
-			known = w.cold && !w.storedSummaryInvalid && (w.stored.Earliest.IsZero() || now.Before(w.stored.Earliest))
+			known = w.cold && w.changes == nil && !w.storedSummaryInvalid && (w.stored.Earliest.IsZero() || now.Before(w.stored.Earliest))
 			zero = w.stored.Reclaimable()
 			w.mu.Unlock()
 		}

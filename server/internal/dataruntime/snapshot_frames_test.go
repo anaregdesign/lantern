@@ -854,28 +854,44 @@ func TestDecodeOwnedReceiptSnapshotFramesReusesGraphBodies(t *testing.T) {
 		t.Fatal(err)
 	}
 	retired := receiptSnapshotTestCatalogConfig(want)
+	wireHeader, wireBody, wireFooter := frames[0], frames[2], frames[3]
 	owned, err := DecodeOwnedReceiptSnapshotFrames(t.Context(), frames, policy, retired)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if owned.Graph[1] != frames[2] {
-		t.Fatal("receiver duplicated an owned graph frame")
+	if &owned.Graph[0] != &frames[1] || cap(owned.Graph) != len(owned.Graph) ||
+		owned.Graph[1] != wireBody || frames[0] != nil {
+		t.Fatal("receiver did not reuse the owned frame slice and release the receipt envelope")
 	}
-	if owned.Graph[0] == frames[0] || owned.Graph[2] == frames[3] ||
-		frames[0].GetHeader().GetReceiptMetadata() == nil ||
-		frames[3].GetFooter().GetActiveReceiptCount() != 1 {
-		t.Fatal("receipt envelope was changed when detaching the graph")
+	if owned.Graph[0] == wireHeader || owned.Graph[2] == wireFooter ||
+		wireHeader.GetHeader().GetReceiptMetadata() == nil ||
+		wireFooter.GetFooter().GetActiveReceiptCount() != 1 {
+		t.Fatal("receipt frame objects were changed when detaching the graph")
 	}
 	for i := range want.Graph {
 		if !proto.Equal(owned.Graph[i], want.Graph[i]) {
 			t.Fatalf("owned graph frame %d differs from archive capture", i)
 		}
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := DecodeOwnedReceiptSnapshotFrames(ctx, frames, policy, retired); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled receiver decode was not stopped: %v", err)
-	}
+	t.Run("failed validation preserves wire frame ownership", func(t *testing.T) {
+		frames, err := PrepareReceiptSnapshotFrames(want, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := DecodeOwnedReceiptSnapshotFrames(ctx, frames, policy, retired); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled receiver decode was not stopped: %v", err)
+		}
+		header, body, footer := frames[0], frames[2], frames[3]
+		footer.GetFooter().VertexCount++
+		if _, err := DecodeOwnedReceiptSnapshotFrames(t.Context(), frames, policy, retired); err == nil {
+			t.Fatal("inconsistent footer was accepted")
+		}
+		if frames[0] != header || frames[2] != body || frames[3] != footer || frames[1].GetReceipt() == nil {
+			t.Fatal("a failed decode consumed wire frame ownership")
+		}
+	})
 }
 
 func TestReceiptSnapshotVertexInheritsExactBarrier(t *testing.T) {
@@ -1493,7 +1509,7 @@ func TestReceiptSnapshotBodyUsesHeaderEndpointMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	retired := receiptSnapshotTestCatalogConfig(capture)
-	if _, err := DecodeOwnedReceiptSnapshotFrames(t.Context(), wire, policy, retired); err != nil {
+	if _, err := DecodeOwnedReceiptSnapshotFrames(t.Context(), cloneReceiptSnapshotFrames(wire), policy, retired); err != nil {
 		t.Fatal(err)
 	}
 	for _, frame := range wire {
@@ -1626,6 +1642,68 @@ func TestReceiptSnapshotOrderedContributionOverlap(t *testing.T) {
 	})
 }
 
+func TestReceiptSnapshotOrderedVertexAndEdgeFloorOverlap(t *testing.T) {
+	node := hlc.NodeID{1}
+	older := &pb.HLCTimestamp{WallNs: 1, NodeId: node[:]}
+	newer := &pb.HLCTimestamp{WallNs: 2, NodeId: node[:]}
+	cutoff := hlc.Timestamp{WallNs: 2, NodeID: node}
+	bounds := receiptSnapshotCausalBounds{cutoff: cutoff, originLast: map[hlc.NodeID]hlc.Timestamp{node: cutoff}}
+	expired := timestamppb.New(time.Unix(1, 0))
+	vertex := &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: "data:a", Value: &pb.Vertex_Nil{Nil: true}}, Hlc: older}
+	implicit := &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: "data:b", Value: &pb.Vertex_Nil{Nil: true}}}
+	vertexTombstone := &pb.SnapshotVertexTombstone{Key: "data:b", Hlc: older, Expiration: expired}
+	edgeTombstone := &pb.SnapshotEdgeTombstone{Tail: "data:b", Head: "data:a", Hlc: older, Expiration: expired}
+	put := receiptSnapshotPutEdgeFrame("data:a", "data:z")
+	put.GetEdge().NoEndpointCreation = true
+	put.GetEdge().Hlc = older
+	put.GetEdge().Contributions[0].Hlc = older
+	add := receiptSnapshotAddFrame("data:b", "data:a", newer, 1)
+	frames := []*pb.SnapshotResponse{
+		{Entry: &pb.SnapshotResponse_VertexCausalBarrier{VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: "data:a", Hlc: older}}},
+		{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{EdgeCausalBarrier: &pb.SnapshotEdgeCausalBarrier{Tail: "data:a", Head: "data:z", Hlc: older}}},
+		{Entry: &pb.SnapshotResponse_VertexTombstone{VertexTombstone: vertexTombstone}},
+		{Entry: &pb.SnapshotResponse_EdgeTombstone{EdgeTombstone: edgeTombstone}},
+		{Entry: &pb.SnapshotResponse_Vertex{Vertex: vertex}},
+		{Entry: &pb.SnapshotResponse_Vertex{Vertex: implicit}},
+		put,
+		add,
+	}
+	footer := &pb.SnapshotFooter{
+		VertexCausalBarrierCount: 1, EdgeCausalBarrierCount: 1, VertexTombstoneCount: 1, EdgeTombstoneCount: 1,
+		VertexCount: 2, EdgeCount: 2,
+	}
+	for _, tc := range []struct {
+		name string
+		edit func([]*pb.SnapshotResponse)
+		want string
+	}{
+		{"independent tombstone and live readers", nil, ""},
+		{"vertex barrier and tombstone", func(f []*pb.SnapshotResponse) { f[2].GetVertexTombstone().Key = "data:a" }, "vertex causal barrier and tombstone overlap"},
+		{"edge barrier and tombstone", func(f []*pb.SnapshotResponse) {
+			f[3].GetEdgeTombstone().Tail, f[3].GetEdgeTombstone().Head = "data:a", "data:z"
+		}, "edge causal barrier and tombstone overlap"},
+		{"implicit vertex and its barrier", func(f []*pb.SnapshotResponse) { f[4].GetVertex().Hlc = newer }, "implicit vertex HLC differs from its barrier"},
+		{"explicit vertex and elapsed tombstone", func(f []*pb.SnapshotResponse) { f[5].GetVertex().Hlc = newer }, "live vertex and tombstone overlap"},
+		{"put and its edge barrier", func(f []*pb.SnapshotResponse) {
+			f[6].GetEdge().Hlc, f[6].GetEdge().Contributions[0].Hlc = newer, newer
+		}, "live edge Put floor differs from its causal barrier"},
+		{"add and elapsed edge tombstone", func(f []*pb.SnapshotResponse) { f[7].GetEdge().Contributions[0].Hlc = older }, "live edge Add does not follow tombstone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := cloneReceiptSnapshotFrames(frames)
+			if tc.edit != nil {
+				tc.edit(body)
+			}
+			for _, canonical := range []bool{false, true} {
+				err := validateReceiptSnapshotGraphBody(t.Context(), body, footer, bounds, keyspace.Version, canonical)
+				if tc.want == "" && err != nil || tc.want != "" && (err == nil || err.Error() != tc.want) {
+					t.Fatalf("canonical=%t: got %v, want %q", canonical, err, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkReceiptSnapshotD4Overlap(b *testing.B) {
 	for _, n := range []int{0, 32, 4096, 32768} {
 		b.Run(fmt.Sprintf("tombstones-%d", n), func(b *testing.B) {
@@ -1650,5 +1728,48 @@ func BenchmarkReceiptSnapshotD4Overlap(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkReceiptSnapshotOrderedVertexEdgeFloors(b *testing.B) {
+	const n = 32768
+	node := hlc.NodeID{1}
+	stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
+	wire := &pb.HLCTimestamp{WallNs: stamp.WallNs, NodeId: node[:]}
+	bounds := receiptSnapshotCausalBounds{cutoff: stamp, originLast: map[hlc.NodeID]hlc.Timestamp{node: stamp}}
+	until := timestamppb.New(time.Unix(2, 0))
+	body := make([]*pb.SnapshotResponse, 0, 4*n)
+	for i := range n {
+		key := fmt.Sprintf("data:a%05d", i)
+		body = append(body, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexCausalBarrier{
+			VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: key, Hlc: wire},
+		}})
+	}
+	for i := range n {
+		key := fmt.Sprintf("data:a%05d", i)
+		body = append(body, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{
+			EdgeCausalBarrier: &pb.SnapshotEdgeCausalBarrier{Tail: key, Head: key, Hlc: wire},
+		}})
+	}
+	for i := range n {
+		key := fmt.Sprintf("data:b%05d", i)
+		body = append(body, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexTombstone{
+			VertexTombstone: &pb.SnapshotVertexTombstone{Key: key, Hlc: wire, Expiration: until},
+		}})
+	}
+	for i := range n {
+		key := fmt.Sprintf("data:b%05d", i)
+		body = append(body, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_EdgeTombstone{
+			EdgeTombstone: &pb.SnapshotEdgeTombstone{Tail: key, Head: key, Hlc: wire, Expiration: until},
+		}})
+	}
+	footer := &pb.SnapshotFooter{
+		VertexCausalBarrierCount: n, EdgeCausalBarrierCount: n, VertexTombstoneCount: n, EdgeTombstoneCount: n,
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := validateReceiptSnapshotGraphBody(b.Context(), body, footer, bounds, keyspace.Version, true); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

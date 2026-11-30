@@ -141,9 +141,19 @@ type tarpDiskSearchReader struct {
 	maxChangeKeys  int
 }
 
-func (reader *tarpDiskSearchReader) capture(ctx context.Context, db *graphstore.DB, spec query.Spec) query.CaptureResult {
-	reader.mu.RLock()
+var errDiskSearchPublishing = errors.New("disk Search publication in progress")
+
+// tryCapture separates refresh contention from backend failures. Search must
+// leave the Graph read cut before waiting for a refresh to release admission.
+func (reader *tarpDiskSearchReader) tryCapture(ctx context.Context, db *graphstore.DB, spec query.Spec) (query.CaptureResult, error) {
+	if !reader.mu.TryRLock() {
+		return query.CaptureResult{}, errDiskSearchPublishing
+	}
 	defer reader.mu.RUnlock()
+	return reader.captureLocked(ctx, db, spec), nil
+}
+
+func (reader *tarpDiskSearchReader) captureLocked(ctx context.Context, db *graphstore.DB, spec query.Spec) query.CaptureResult {
 	var result query.CaptureResult
 	view, err := db.Read()
 	if err != nil {

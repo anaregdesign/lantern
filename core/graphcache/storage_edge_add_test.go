@@ -129,16 +129,31 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	third.ContribID = ContribID{95}
 	elapsed := lower
 	elapsed.Expiration = now
-	for _, unsupported := range [][]EdgeItem[string]{{upper, earlier}, {upper, upper}, {upper, lower, third}, {upper, elapsed}} {
+	for _, unsupported := range [][]EdgeItem[string]{{upper, upper}, {upper, lower, upper}, {upper, elapsed}} {
 		if tryBatch(unsupported) != nil {
-			t.Fatalf("staged an interleaved, duplicate, wider, or expired pair: %+v", unsupported)
+			t.Fatalf("staged a duplicate or expired Add: %+v", unsupported)
 		}
 	}
-	// A second Add to the first, disordered bucket needs its pending Source.
 	repeat := other
 	repeat.ContribID = ContribID{43}
-	if tryBatch([]EdgeItem[string]{other, earlier, repeat}) != nil {
-		t.Fatal("repeated disordered bucket used the independent fold")
+	for _, tc := range []struct {
+		name  string
+		items []EdgeItem[string]
+		want  []float32
+	}{
+		{"wider tail inversion", []EdgeItem[string]{upper, lower, third}, []float32{4, 7, 11}},
+		{"interleaved Sources and buckets", []EdgeItem[string]{other, upper, earlier, repeat, lower}, []float32{16, 4, 4, 21, 7}},
+	} {
+		tx = tryBatch(tc.items)
+		if tx == nil {
+			t.Fatalf("%s: did not stream the stored bucket", tc.name)
+		}
+		for i, out := range tx.Result() {
+			if !out.Accepted || math.Float32bits(out.Effective) != math.Float32bits(tc.want[i]) {
+				t.Fatalf("%s outcome %d: %+v, want accepted with weight %v", tc.name, i, out, tc.want[i])
+			}
+		}
+		tx.Abort()
 	}
 	otherBucket.reader = otherReader
 	before.reader = reader
@@ -193,6 +208,90 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	newItem := item
 	newItem.ContribID = ContribID{101}
 	prepare(newItem, stamp(5), true, 1<<50, false).Abort()
+
+	// A definite failure keeps a cold Source journal. Reads after the first
+	// pending expiry must still combine the permanent pending Source exactly
+	// once, including during the durable-commit-to-journal-release boundary.
+	now = deadline.Add(-time.Minute)
+	short, permanent := item, item
+	short.ContribID, permanent.ContribID = ContribID{110}, ContribID{120}
+	short.Weight, permanent.Weight = 4, 7
+	short.Expiration = now.Add(time.Second)
+	pending := tryBatch([]EdgeItem[string]{permanent, short})
+	if pending == nil || !slices.Equal(pending.Result(), []EdgeAddOutcome{{Effective: 8, Accepted: true}, {Effective: 12, Accepted: true}}) {
+		t.Fatal("could not stage the pending Sources")
+	}
+	if err := write(pending, rejected); !errors.Is(err, rejected) {
+		t.Fatal(err)
+	}
+	if err := pending.RetainStoredEdgeAppend(); err != nil {
+		t.Fatal(err)
+	}
+	pending.Commit()
+	pendingBucket := c.edges.bucket(key.Tail, key.Head)
+	if !pendingBucket.cold || len(pendingBucket.values) != 0 || len(pendingBucket.changes) != 2 {
+		t.Fatalf("pending Source journal is not bounded to the incoming Adds")
+	}
+	checkExpiry := func() {
+		t.Helper()
+		if weight, _, ok := pendingBucket.snapshotAt(short.Expiration); !ok || weight != 8 {
+			t.Fatalf("weight at the pending Source deadline = %g, found %t", weight, ok)
+		}
+	}
+	checkExpiry()
+	checkMatch := func(want bool) {
+		t.Helper()
+		current, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer current.Close()
+		if got, err := c.MatchesStorageGeneration(ctx, rows, current); err != nil || got != want {
+			t.Fatalf("generation match = %t, %v; want %t", got, err, want)
+		}
+	}
+	checkMatch(false)
+	func() {
+		target, err := db.BeginGeneration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer target.Abort()
+		now = short.Expiration
+		if err := c.WriteStorageGeneration(ctx, rows, target); err != nil {
+			t.Fatal(err)
+		}
+		err = target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+			entry := graphstore.EdgeEntry[string]{Key: key, Edge: graphstore.Edge{HLC: stamp(1)}}
+			summary, err := rows.LiveSourceSummary(ctx, staged, entry, now.Add(-time.Nanosecond), true)
+			if err == nil && (summary.Count != 5 || summary.Weight != 12) {
+				t.Fatalf("hidden generation omitted retained pending Sources: %+v", summary)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return c.StoreRows(ctx, rows, snap, w, gen, keys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkExpiry()
+	checkMatch(true)
+	pendingID := graphstore.SourceID{ContribID: permanent.ContribID}
+	expected := pendingBucket.changes[pendingID]
+	wrong := expected
+	wrong.source.Weight++
+	pendingBucket.changes[pendingID] = wrong
+	checkMatch(false)
+	pendingBucket.changes[pendingID] = expected
+	c.StoragePublished(keys)
+	if _, pending := pendingBucket.reader.(*pendingStoredEdgeReader[string, string]); pending || len(pendingBucket.changes) != 0 {
+		t.Fatal("committed repair retained the pending Sources in RAM")
+	}
+	checkExpiry()
 }
 
 // BenchmarkStoredSingleAdd measures planning and staging against the same
@@ -247,6 +346,17 @@ func BenchmarkStoredSingleAdd(b *testing.B) {
 			}
 			item := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 2, ContribID: ContribID{0x90}}}
 			keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](key)}}
+			stage := func(b *testing.B, tx *EdgeAddTransaction[string, string], err error) {
+				b.Helper()
+				if err != nil {
+					b.Fatal(err)
+				}
+				var batch tarp.WriteBatch
+				if err := tx.StoreRows(ctx, rows, view.Snapshot, &batch, view.Generation, keys); err != nil {
+					b.Fatal(err)
+				}
+				tx.Abort()
+			}
 			for _, tc := range []struct {
 				name string
 				at   int64
@@ -255,17 +365,27 @@ func BenchmarkStoredSingleAdd(b *testing.B) {
 					b.ReportAllocs()
 					for b.Loop() {
 						tx, err := c.BeginStoredEdgeAdd(ctx, item, stamp(tc.at), nil)
-						if err != nil {
-							b.Fatal(err)
-						}
-						var batch tarp.WriteBatch
-						if err := tx.StoreRows(ctx, rows, view.Snapshot, &batch, view.Generation, keys); err != nil {
-							b.Fatal(err)
-						}
-						tx.Abort()
+						stage(b, tx, err)
 					}
 				})
 			}
+			items := []EdgeItem[string]{item[0], item[0], item[0]}
+			items[1].ContribID[0], items[2].ContribID[0] = 0x70, 0x80
+			middle := stamp(int64(count/2 + 3))
+			b.Run("interleaved/stream", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					tx, err := c.BeginStoredEdgeAdd(ctx, items, middle, nil)
+					stage(b, tx, err)
+				}
+			})
+			b.Run("interleaved/resident", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					tx, err := c.BeginReplicatedEdgeAdd(items, middle)
+					stage(b, tx, err)
+				}
+			})
 		})
 	}
 }

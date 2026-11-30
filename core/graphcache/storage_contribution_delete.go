@@ -121,7 +121,7 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 func matchesStoredDeleteHeader(bucket *weight, header graphstore.Edge) bool {
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
-	return bucket.cold && bucket.lastHLC == header.HLC && bucket.lastOrdinal == header.LastOrdinal
+	return bucket.cold && bucket.changes == nil && bucket.lastHLC == header.HLC && bucket.lastOrdinal == header.LastOrdinal
 }
 
 func (s *stagedEdgeContributionDelete[S, T]) storedDeleteAllowed(view *graphstore.ReadView, key EdgeContributionKey[S]) (bool, error) {

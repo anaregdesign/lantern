@@ -304,7 +304,7 @@ func rejectStoredAddStage(t *testing.T, rt *ServingRuntime, want []graphcache.Ed
 	return func() { rt.tarp.stage = stage }
 }
 
-func TestInvertedTailPairDefiniteWALFailureAndPeerRepair(t *testing.T) {
+func TestInterleavedStoredAddsDefiniteWALFailureAndPeerRepair(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
@@ -316,14 +316,23 @@ func TestInvertedTailPairDefiniteWALFailureAndPeerRepair(t *testing.T) {
 	}
 	peer := hlc.NodeID{0xa1}
 	stamp := newHLC(rt.clock.Now().WallNs, peer)
-	later, earlier := graphcache.ContribID{0xe0}, graphcache.ContribID{0xd0}
+	stored, later, earlier, middle := graphcache.ContribID{0xc0}, graphcache.ContribID{0xe0}, graphcache.ContribID{0xd0}, graphcache.ContribID{0xd8}
+	// The later stored Source must follow the delayed peer Adds in every
+	// prefix. It rounds away before -large is inserted, then contributes 7.
+	if out, err := s.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 7}, ContribId: stored[:]}); err != nil || out.GetEffectiveWeight() != large {
+		t.Fatalf("seed Add = %v, %v", out, err)
+	}
 	expiration := timestamppb.New(time.Unix(0, stamp.WallNs).Add(time.Hour))
 	m := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: stamp, Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
-		Edges:      []*pb.Edge{{Tail: key.Tail, Head: key.Head, Weight: 1}, {Tail: key.Tail, Head: key.Head, Weight: -large, Expiration: expiration}},
-		ContribIds: [][]byte{later[:], earlier[:]},
+		Edges: []*pb.Edge{
+			{Tail: key.Tail, Head: key.Head, Weight: 1},
+			{Tail: key.Tail, Head: key.Head, Weight: -large, Expiration: expiration},
+			{Tail: key.Tail, Head: key.Head, Weight: 3},
+		},
+		ContribIds: [][]byte{later[:], earlier[:], middle[:]},
 	}}}}
-	rejected := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("reject tail pair")}
-	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: large, Accepted: true}, {Effective: 1, Accepted: true}}, rejected)
+	rejected := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("reject interleaved batch")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: large, Accepted: true}, {Effective: 8, Accepted: true}, {Effective: 11, Accepted: true}}, rejected)
 	err := s.ApplyMutation(ctx, m)
 	restore()
 	if !errors.Is(err, rejected) || connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(peer) != 0 || s.publicationFaultCount != 1 {
@@ -331,17 +340,17 @@ func TestInvertedTailPairDefiniteWALFailureAndPeerRepair(t *testing.T) {
 	}
 	pending := s.pendingMutations[peer][1]
 	if pending == nil || !pending.applied {
-		t.Fatal("rejected WAL lost the already applied pair")
+		t.Fatal("rejected WAL lost the applied batch")
 	}
 	effect, ok := pending.walOp.(*graphAddEffectEnvelope)
-	if !ok || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1}) || !proto.Equal(effect.GraphMutation(), m) {
+	if !ok || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1, 2}) || !proto.Equal(effect.GraphMutation(), m) {
 		t.Fatal("retained WAL changed the original Add slot order, HLC or TTL")
 	}
-	if got, ok := rt.graph.GetWeight(key.Tail, key.Head); !ok || got != 1 {
-		t.Fatalf("retained pair weight = %g, found %t", got, ok)
+	if got, ok := rt.graph.GetWeight(key.Tail, key.Head); !ok || got != 11 {
+		t.Fatalf("retained batch weight = %g, found %t", got, ok)
 	}
 	// A different origin deletes the finite negative Source while the original
-	// pair is awaiting WAL repair. Replaying the pair must not re-add it.
+	// batch is awaiting WAL repair. Replaying the batch must not re-add it.
 	deleter := hlc.NodeID{0xa2}
 	remove := &pb.Mutation{Origin: deleter[:], Seq: 1, Hlc: newHLC(stamp.WallNs+1, deleter), TombstoneExpiration: expiration,
 		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContribution{DeleteEdgeContribution: &pb.DeleteEdgeContributionRequest{Tail: key.Tail, Head: key.Head, ContribId: earlier[:]}}}}
@@ -368,12 +377,16 @@ func TestInvertedTailPairDefiniteWALFailureAndPeerRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
-		for i, id := range []graphcache.ContribID{later, earlier} {
+		for _, expected := range []struct {
+			id     graphcache.ContribID
+			weight float32
+		}{{later, 1}, {earlier, 0}, {middle, 3}} {
+			id := expected.id
 			row, ok, err := rows.GetSource(snap, gen, key, graphstore.SourceID{ContribID: id})
 			if err != nil {
 				return err
 			}
-			if ok != (i == 0) || ok && (row.Weight != 1 || !row.Expiration.IsZero() || row.HLC != hlcFromProto(stamp)) {
+			if ok != (expected.weight != 0) || ok && (row.Weight != expected.weight || !row.Expiration.IsZero() || row.HLC != hlcFromProto(stamp)) {
 				t.Fatalf("reopened Source %x = %+v, found %t", id, row, ok)
 			}
 		}

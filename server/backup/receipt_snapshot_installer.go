@@ -1,12 +1,9 @@
 package backup
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -155,13 +152,9 @@ func (c *ReceiptSnapshotCandidate) takeCapture(ctx context.Context) (dataruntime
 	if len(c.capture.Graph) != 2 {
 		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: receipt Snapshot capture already taken")
 	}
-	if _, err := c.spool.Seek(0, io.SeekStart); err != nil {
-		return dataruntime.ReceiptWholeStateCapture{}, fmt.Errorf("backup: rewind receipt Snapshot candidate: %w", err)
-	}
-	h := sha256.New()
 	graph := make([]*pb.SnapshotResponse, 0, int(c.frameCount-c.bodyStart+1))
 	graph = append(graph, c.capture.Graph[0])
-	err := visitReceiptSnapshotSpool(ctx, io.TeeReader(c.spool, h), c.frameCount, c.metadata.SpoolBytes, c.limits, func(index uint64, raw []byte) error {
+	err := visitVerifiedReceiptSnapshotSpool(ctx, c.spool, c.frameCount, c.metadata.SpoolBytes, c.metadata.SpoolSHA256, c.limits, func(index uint64, raw []byte) error {
 		if index < c.bodyStart || index == c.frameCount-1 {
 			return nil
 		}
@@ -172,12 +165,6 @@ func (c *ReceiptSnapshotCandidate) takeCapture(ctx context.Context) (dataruntime
 		return err
 	})
 	if err != nil {
-		return dataruntime.ReceiptWholeStateCapture{}, err
-	}
-	if !bytes.Equal(h.Sum(nil), c.metadata.SpoolSHA256[:]) {
-		return dataruntime.ReceiptWholeStateCapture{}, errors.New("backup: receipt Snapshot candidate spool changed after validation")
-	}
-	if err := ctx.Err(); err != nil {
 		return dataruntime.ReceiptWholeStateCapture{}, err
 	}
 	result := c.capture

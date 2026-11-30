@@ -45,21 +45,43 @@ type searchGraphBackend interface {
 }
 
 func (r searchReader) Capture(ctx context.Context, spec query.Spec) (query.CaptureResult, error) {
+	rt := r.service.runtime
+	var disk *tarpDiskSearchReader
+	if rt != nil && rt.tarp != nil {
+		disk = rt.tarp.diskSearch
+	}
 	var captured query.CaptureResult
-	err := r.service.withPublicGraphReadRetry(ctx, func() error {
-		if rt := r.service.runtime; rt != nil && rt.tarp != nil && rt.tarp.diskSearch != nil {
-			captured = rt.tarp.diskSearch.capture(ctx, rt.tarp.db, spec)
-		} else {
-			captured = captureRAMSearch(ctx, r.service.cache, spec)
+	capture := func() error {
+		if disk != nil {
+			var err error
+			captured, err = disk.tryCapture(ctx, rt.tarp.db, spec)
+			return err
 		}
 		// Keep backend errors separate: a publication fault or conflict must
 		// still be checked before that error is exposed to the caller.
+		captured = captureRAMSearch(ctx, r.service.cache, spec)
 		return nil
-	})
-	if err != nil {
-		return query.CaptureResult{}, err
 	}
-	return captured, nil
+	for {
+		err := r.service.withPublicGraphReadRetry(ctx, capture)
+		switch err {
+		case nil:
+			return captured, nil
+		case errDiskSearchPublishing:
+			// The fallback may hold the Graph publication read gate. Wait
+			// for the refresh only after leaving that cut, then recapture.
+			if rt.closed.Load() {
+				return query.CaptureResult{BackendError: search.ErrIndexIncomplete}, nil
+			}
+			release, err := disk.holdAdmission(ctx)
+			if err != nil {
+				return query.CaptureResult{BackendError: err}, nil
+			}
+			release()
+		default:
+			return query.CaptureResult{}, err
+		}
+	}
 }
 
 // captureRAMSearch runs under the publication cut and detaches full Vertices
