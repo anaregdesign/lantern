@@ -18,12 +18,9 @@ import (
 )
 
 func TestStoredSingleAddRetainsSourceAcrossDefiniteWALRejection(t *testing.T) {
-	for _, viaPeer := range []bool{false, true} {
-		name := "local"
-		if viaPeer {
-			name = "peer"
-		}
+	for _, name := range []string{"local", "peer", "disordered peer"} {
 		t.Run(name, func(t *testing.T) {
+			viaPeer := name != "local"
 			ctx := t.Context()
 			dir := t.TempDir()
 			rt, s := newStagedGraphFirstVertexRuntime(t, dir)
@@ -41,6 +38,11 @@ func TestStoredSingleAddRetainsSourceAcrossDefiniteWALRejection(t *testing.T) {
 			if viaPeer {
 				origin = hlc.NodeID{0x91}
 				seq = 1
+			}
+			if name == "disordered peer" {
+				// This Add precedes both committed seed Sources and must stay
+				// in canonical order in the faulted applied view.
+				stamp = time.Unix(0, rt.graph.SnapshotEdges()[0].Contributions[0].HLC.WallNs-2)
 			}
 			remote := &pb.Mutation{
 				Origin: origin[:], Seq: seq, Hlc: newHLC(stamp.UnixNano()+1, origin),
@@ -89,6 +91,9 @@ func TestStoredSingleAddRetainsSourceAcrossDefiniteWALRejection(t *testing.T) {
 					return source.ContribID == id && source.Weight == 7
 				}) {
 					t.Fatalf("applied peer view lost the exact pending Source: %+v", edges)
+				}
+				if name == "disordered peer" && edges[0].Contributions[0].ContribID != id {
+					t.Fatalf("pending disordered Source is not first: %+v", edges[0].Contributions)
 				}
 				deletingPeer := hlc.NodeID{0x92}
 				deletion := &pb.Mutation{

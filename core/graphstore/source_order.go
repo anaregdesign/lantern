@@ -127,6 +127,41 @@ func (r *Rows[K, V]) SourceFollowsBucket(ctx context.Context, view *ReadView, ke
 	return true, ctx.Err()
 }
 
+// SummarizeEdgeWithAdd folds a new, absent identified Source into the
+// committed bucket at its encoded order key. The caller checks the identity
+// on this same pinned view before planning its row edit.
+func (r *Rows[K, V]) SummarizeEdgeWithAdd(ctx context.Context, view *ReadView, key EdgeKey[K], edge Edge, row SourceEntry, now time.Time) (graph.EdgeSummary, error) {
+	ready, err := hasSourceOrder(view.Snapshot, view.Generation)
+	if err != nil {
+		return graph.EdgeSummary{}, err
+	}
+	if !ready {
+		return graph.EdgeSummary{}, fmt.Errorf("%w: Source order missing at Add cut", ErrInvalidRow)
+	}
+	tuple, err := r.sourceTuple(view.Generation, sourceFamily, key, row.ID)
+	if err != nil {
+		return graph.EdgeSummary{}, err
+	}
+	if tuple.Kind != explicitSource || row.Source.DerivedAggregate {
+		return graph.EdgeSummary{}, fmt.Errorf("%w: expected an identified Add", ErrInvalidRow)
+	}
+	order, err := tuple.orderKey(row.Source.HLC)
+	if err != nil {
+		return graph.EdgeSummary{}, err
+	}
+	prefix := order[:len(order)-hlcSize-sourceIdentitySize]
+	bounds := prefixBounds(prefix)
+	fold := edgeSourceFold{now: now}
+	if err := fold.scanRange(ctx, view.Snapshot, prefix, scanBounds{bounds.lower, order}, edge.LastOrdinal, nil); err != nil {
+		return graph.EdgeSummary{}, err
+	}
+	fold.addSource(row.Source, true)
+	if err := fold.scanRange(ctx, view.Snapshot, prefix, scanBounds{order, bounds.upper}, edge.LastOrdinal, nil); err != nil {
+		return graph.EdgeSummary{}, err
+	}
+	return fold.live, nil
+}
+
 // SummarizeEdgeSources streams live weights and retained row counts for the
 // pinned Edge header, including sources accepted by keep (all if nil). The cut must have
 // a verified Source order. Endpoint liveness is independent of retained rows.
@@ -168,13 +203,16 @@ func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snap
 	if err != nil {
 		return err
 	}
-	bounds := prefixBounds(prefix)
+	return fold.scanRange(ctx, snap, prefix, prefixBounds(prefix), lastOrdinal, charge)
+}
+
+func (f *edgeSourceFold) scanRange(ctx context.Context, snap *tarp.Snapshot, prefix []byte, bounds scanBounds, lastOrdinal uint64, charge func(int) error) error {
 	primary := sourceKeyBuffer(prefix)
 	for physical, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
 		if err != nil {
 			return err
 		}
-		if err := fold.add(snap, primary, physical[len(prefix):], lastOrdinal, charge); err != nil {
+		if err := f.add(snap, primary, physical[len(prefix):], lastOrdinal, charge); err != nil {
 			return err
 		}
 	}

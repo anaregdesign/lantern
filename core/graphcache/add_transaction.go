@@ -41,7 +41,7 @@ type edgeAddPlan uint8
 const (
 	edgeAddAppliedView edgeAddPlan = iota
 	edgeAddCommittedView
-	edgeAddOrderedAppend
+	edgeAddStoredAppend
 )
 
 // BeginEdgeAdd stages a locally originated Add batch.
@@ -68,14 +68,14 @@ func (c *GraphCache[S, T]) BeginStoredEdgeAdd(ctx context.Context, items []EdgeI
 	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddCommittedView)
 }
 
-// TryStoredEdgeAppend stages an ordered Source append on a clean
+// TryStoredEdgeAppend stages new Sources against a clean
 // committed graph without touching Vertex state. A nil transaction leaves
 // the caller on its normal Add path. The caller holds the publication gate.
 func (c *GraphCache[S, T]) TryStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (*EdgeAddTransaction[S, T], error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
-	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddOrderedAppend)
+	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddStoredAppend)
 }
 
 func (c *GraphCache[S, T]) beginEdgeAdd(
@@ -152,7 +152,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		}
 		if c.searchIndex != nil && c.searchIndex.Health() != search.IndexHealthy {
 			unlockMu()
-			if plan == edgeAddOrderedAppend {
+			if plan == edgeAddStoredAppend {
 				return nil, nil
 			}
 			return nil, search.ErrIndexIncomplete
@@ -168,13 +168,13 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			return nil, err
 		}
 		stage := &stagedEdgeAdd[S, T]{cache: c}
-		if plan == edgeAddOrderedAppend || plan == edgeAddCommittedView && len(items) == 1 {
+		if plan == edgeAddStoredAppend || plan == edgeAddCommittedView && len(items) == 1 {
 			if err := stage.planStoredEdgeAppend(ctx, items, ts, applicationTime); err != nil {
 				unlockAll()
 				return nil, err
 			}
 		}
-		if plan == edgeAddOrderedAppend && stage.storedAppend == nil {
+		if plan == edgeAddStoredAppend && stage.storedAppend == nil {
 			unlockAll()
 			return nil, nil
 		}
@@ -190,7 +190,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		endpointIndexes := c.stagedEdgeAddEndpointItemsLocked(
 			items, stage.results, finalEndpoints, indexByKey, applicationTime,
 		)
-		if plan == edgeAddOrderedAppend && len(endpointIndexes) != 0 {
+		if plan == edgeAddStoredAppend && len(endpointIndexes) != 0 {
 			unlockAll()
 			return nil, nil
 		}
