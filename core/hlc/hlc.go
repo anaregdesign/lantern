@@ -168,11 +168,12 @@ func (c *Clock) restoreFloorLocked(floor Timestamp) {
 // validation before its WAL commit, then publish by only releasing locks.
 // Commit and Abort are idempotent; callers must finish the stage exactly once.
 type RestoreFloorStage struct {
-	clock      *Clock
-	previousW  int64
-	previousL  uint32
-	floor      Timestamp
-	terminated bool
+	clock       *Clock
+	previousW   int64
+	previousL   uint32
+	floor       Timestamp
+	observeSkew func()
+	terminated  bool
 }
 
 // BeginRestoreFloor stages max(current, floor) without changing the Clock
@@ -194,6 +195,22 @@ func (c *Clock) BeginRestoreFloor(floor Timestamp) (*RestoreFloorStage, error) {
 	return stage, nil
 }
 
+// BeginSnapshotCut stages a local Snapshot boundary using the same remote
+// skew clamp as Update. A zero remote stamp advances only the local clock.
+// Abort restores the initial state and suppresses the skew observation.
+func (c *Clock) BeginSnapshotCut(remote Timestamp) *RestoreFloorStage {
+	wall := c.now()
+	c.mu.Lock()
+	stage := &RestoreFloorStage{clock: c, previousW: c.wallNs, previousL: c.logical}
+	if remote != (Timestamp{}) {
+		if c.updateLocked(remote, wall) {
+			stage.observeSkew = func() { c.onSkewExceeded(remote, wall, ErrSkewExceeded) }
+		}
+	}
+	stage.floor = c.advanceLocked(wall)
+	return stage
+}
+
 // Floor returns the exact staged local floor.
 func (s *RestoreFloorStage) Floor() Timestamp {
 	if s == nil {
@@ -209,6 +226,9 @@ func (s *RestoreFloorStage) Commit() {
 	}
 	s.terminated = true
 	s.clock.mu.Unlock()
+	if s.observeSkew != nil {
+		s.observeSkew()
+	}
 }
 
 // Abort restores the prior wall/logical pair and releases the Clock lock.
@@ -244,7 +264,10 @@ func (c *Clock) Now() Timestamp {
 	wall := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.advanceLocked(wall)
+}
 
+func (c *Clock) advanceLocked(wall int64) Timestamp {
 	if wall > c.wallNs {
 		c.wallNs = wall
 		c.logical = 0
@@ -266,6 +289,17 @@ func (c *Clock) Now() Timestamp {
 // callback (typically wired to a counter).
 func (c *Clock) Update(remote Timestamp) Timestamp {
 	wall := c.now()
+	c.mu.Lock()
+	clamped := c.updateLocked(remote, wall)
+	out := Timestamp{WallNs: c.wallNs, Logical: c.logical, NodeID: c.nodeID}
+	c.mu.Unlock()
+	if clamped {
+		c.onSkewExceeded(remote, wall, ErrSkewExceeded)
+	}
+	return out
+}
+
+func (c *Clock) updateLocked(remote Timestamp, wall int64) bool {
 	// Saturate the skew ceiling instead of overflowing near MaxInt64.
 	ceiling := int64(math.MaxInt64)
 	if wall <= math.MaxInt64-c.maxSkewNs {
@@ -283,7 +317,6 @@ func (c *Clock) Update(remote Timestamp) Timestamp {
 		clamped = true
 	}
 
-	c.mu.Lock()
 	maxWall := wall
 	if effectiveRemoteWall > maxWall {
 		maxWall = effectiveRemoteWall
@@ -314,11 +347,5 @@ func (c *Clock) Update(remote Timestamp) Timestamp {
 		c.logical = 0
 	}
 
-	out := Timestamp{WallNs: c.wallNs, Logical: c.logical, NodeID: c.nodeID}
-	c.mu.Unlock()
-
-	if clamped {
-		c.onSkewExceeded(remote, wall, ErrSkewExceeded)
-	}
-	return out
+	return clamped
 }

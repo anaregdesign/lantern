@@ -607,21 +607,19 @@ func (s *Executor) LocalSeq(origin hlc.NodeID) uint64 {
 	return s.origins.LocalSeq(origin)
 }
 
-// ApplySnapshotWatermarks advances the per-origin dedup table to a completed
-// snapshot's cutoff. This lets the next Subscribe resume at cutoff+1 instead
-// of repeatedly falling back to the same snapshot, and makes PeerStatus
-// truthful immediately after bootstrap. The installer calls this only after
-// validating all frames; unlike ordinary peer admission, it may resolve
-// already accepted remote WAL-pending effects while the install is faulted.
+type snapshotOriginCutoff struct {
+	origin hlc.NodeID
+	seq    uint64
+}
+
+// ApplySnapshotWatermarks binds the verified origin cutoffs to the install.
+// For a durable graph the commit boundary advances the tracker and discards
+// obsolete pending effects, so a failed install keeps the previous resume cut.
 func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Timestamp) error {
 	if s.origins == nil {
 		return nil
 	}
-	type cutoff struct {
-		origin hlc.NodeID
-		seq    uint64
-	}
-	validated := make([]cutoff, 0, len(cutoffs))
+	validated := make([]snapshotOriginCutoff, 0, len(cutoffs))
 	for encoded, seq := range cutoffs {
 		decoded, err := hex.DecodeString(encoded)
 		if err != nil || len(decoded) != len(hlc.NodeID{}) {
@@ -632,14 +630,11 @@ func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Tim
 		if origin == (hlc.NodeID{}) {
 			return fmt.Errorf("snapshot cutoff origin %q is a forbidden zero NodeID", encoded)
 		}
-		validated = append(validated, cutoff{origin: origin, seq: seq})
+		validated = append(validated, snapshotOriginCutoff{origin: origin, seq: seq})
 	}
 	s.replicationCutMu.Lock()
 	defer s.replicationCutMu.Unlock()
 	tarpSnapshot := s.runtime != nil && s.runtime.tarp != nil
-	if tarpSnapshot && !s.snapshotInstallFaulted {
-		return errors.New("Tarp snapshot cutoffs require an active verified install")
-	}
 	if s.pendingLocalMutation != nil {
 		local := s.clock.NodeID()
 		for _, item := range validated {
@@ -648,6 +643,19 @@ func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Tim
 			}
 		}
 	}
+	if tarpSnapshot {
+		attempt := s.activeSnapshotInstall.Load()
+		if !s.snapshotInstallFaulted || attempt == nil || attempt.watermarks != nil || s.snapshotGenerationAttempted {
+			return errors.New("Tarp snapshot cutoffs require an active install without staged cutoffs")
+		}
+		for _, item := range validated {
+			if item.seq != 0 && (ts.WallNs <= 0 || ts.NodeID == (hlc.NodeID{})) {
+				return errors.New("Tarp snapshot cutoff has no valid timestamp")
+			}
+		}
+		attempt.watermarks = &graphSnapshotWatermarks{cutoffs: validated, stamp: ts}
+		return nil
+	}
 	for _, item := range validated {
 		s.origins.AdvanceSnapshot(item.origin, item.seq, ts)
 		for seq := range s.pendingMutations[item.origin] {
@@ -655,12 +663,6 @@ func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Tim
 				s.dropPending(item.origin, seq)
 			}
 		}
-	}
-	if tarpSnapshot {
-		if ts != (hlc.Timestamp{}) {
-			s.clock.Update(ts)
-		}
-		return nil // publish the verified merged generation before replaying its pending tail
 	}
 	for _, item := range validated {
 		if err := s.drainRemoteOrigin(context.Background(), item.origin); err != nil {

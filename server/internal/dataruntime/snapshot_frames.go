@@ -621,11 +621,18 @@ func validateReceiptSnapshotGraphRecords(
 		edgeTombstones = make(map[receiptSnapshotEdgeKey]hlc.Timestamp)
 		contributionTombstones.unordered = make(map[graphcache.EdgeContributionKey[string]]struct{})
 	}
-	// Strict order detects duplicates without a set. Logical-key fixtures
-	// additionally need Vertex membership to verify endpoint-creating Edges.
+	// Canonical order detects duplicates. A sealed logical source can test
+	// Vertex membership directly while legacy frame slices use their set.
 	var vertices map[string]struct{}
-	if !requireCanonical || !requireEdgeOnly {
+	if source == nil && (!requireCanonical || !requireEdgeOnly) {
 		vertices = make(map[string]struct{})
+	}
+	containsVertex := func(key string) (bool, error) {
+		if source != nil {
+			return source.ContainsVertex(ctx, key)
+		}
+		_, found := vertices[key]
+		return found, nil
 	}
 	var edges map[receiptSnapshotEdgeKey]struct{}
 	if !requireCanonical {
@@ -643,7 +650,7 @@ func validateReceiptSnapshotGraphRecords(
 		if frame == nil {
 			return fmt.Errorf("nil graph frame")
 		}
-		if source != nil {
+		if source != nil && requireEdgeOnly {
 			if err := validatePhysicalDataIdentities(frame.ProtoReflect()); err != nil {
 				return err
 			}
@@ -854,11 +861,17 @@ func validateReceiptSnapshotGraphRecords(
 			} else if putFloor != (hlc.Timestamp{}) {
 				return fmt.Errorf("live edge Put floor lacks a causal barrier")
 			}
-			if _, exists := vertices[key.tail]; !exists && !item.GetNoEndpointCreation() {
-				return fmt.Errorf("live edge tail is absent")
-			}
-			if _, exists := vertices[key.head]; !exists && !item.GetNoEndpointCreation() {
-				return fmt.Errorf("live edge head is absent")
+			if !item.GetNoEndpointCreation() {
+				if found, err := containsVertex(key.tail); err != nil {
+					return err
+				} else if !found {
+					return fmt.Errorf("live edge tail is absent")
+				}
+				if found, err := containsVertex(key.head); err != nil {
+					return err
+				} else if !found {
+					return fmt.Errorf("live edge head is absent")
+				}
 			}
 		}
 		counts[rank-1]++
@@ -1308,7 +1321,7 @@ func DecodeOwnedReceiptSnapshotFrames(
 	return decodeReceiptSnapshotFrames(ctx, frames, expected, retiredConfig, receiptSnapshotTakeFrames, nil)
 }
 
-// DecodeSealedReceiptSnapshot validates the native protected Snapshot without
+// DecodeSealedReceiptSnapshot validates the native Snapshot without
 // collecting a frame array for its Graph body. The caller supplies the exact
 // verified header, receipt rows and footer. The graph and its ordered floors
 // are consumed from independent integrity-checked spool ranges.
@@ -1319,8 +1332,8 @@ func DecodeSealedReceiptSnapshot(
 	expected mutationreceipt.Config,
 	retiredConfig mutationreceipt.RetiredCatalogConfig,
 ) (ReceiptWholeStateCapture, error) {
-	if source == nil || len(envelope) < 2 || envelope[0].GetHeader().GetNamespaceFormat() == "" {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot requires a protected graph envelope")
+	if source == nil || len(envelope) < 2 {
+		return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot requires a graph envelope")
 	}
 	return decodeReceiptSnapshotFrames(ctx, envelope, expected, retiredConfig, receiptSnapshotTakeFrames, source)
 }

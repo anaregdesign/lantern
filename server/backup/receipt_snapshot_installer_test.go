@@ -190,28 +190,20 @@ func TestReceiptSnapshotInstallerKeepsOneRewindableSpoolThroughTargetStaging(t *
 	}
 	installer, runtime := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
 	collector := installer.collector
-	configure := collector.config.ConfigureGraph
 	var spoolPath string
-	collector.config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
-		paths, err := filepath.Glob(filepath.Join(collector.config.TempDir, ".lantern-receipt-snapshot-*.stream"))
-		if err != nil || len(paths) != 1 {
-			t.Fatalf("sealed input has %d spools, %v", len(paths), err)
-		}
-		spoolPath = paths[0]
-		info, err := os.Stat(spoolPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Size() != wantBytes {
-			t.Fatalf("spool size = %d, want %d", info.Size(), wantBytes)
-		}
-		return configure(graph)
+	collector.config.ConfigureGraph = func(*graphcache.GraphCache[string, *pb.Vertex]) error {
+		return errors.New("logical native install unexpectedly constructed a validation GraphCache")
 	}
 	target := installer.target
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var interrupt sync.Once
 	installer.target = receiptInstallTargetFunc(func(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
+		paths, err := filepath.Glob(filepath.Join(collector.config.TempDir, ".lantern-receipt-snapshot-*.stream"))
+		if err != nil || len(paths) != 1 {
+			t.Fatalf("sealed input has %d spools, %v", len(paths), err)
+		}
+		spoolPath = paths[0]
 		info, err := os.Stat(spoolPath)
 		if err != nil {
 			t.Fatal(err)
@@ -563,48 +555,11 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	newTarget := func() (*graphstore.DB, *graphstore.Generation) {
-		t.Helper()
-		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if err := db.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-		target, err := db.BeginGeneration()
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(target.Abort)
-		return db, target
-	}
-	readRows := func(target *graphstore.Generation) []tarp.Entry {
-		t.Helper()
-		var entries []tarp.Entry
-		if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
-			if err := staged.VerifyGraphMetadata(ctx); err != nil {
-				return err
-			}
-			for row, err := range staged.Records(ctx) {
-				if err != nil {
-					return err
-				}
-				entries = append(entries, tarp.Entry{Key: bytes.Clone(row.Key), Value: bytes.Clone(row.Value)})
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return entries
-	}
-	_, reference := newTarget()
+	_, reference := newReceiptSnapshotTestGeneration(t)
 	if err := replayed.WriteStorageGeneration(ctx, rows, reference); err != nil {
 		t.Fatal(err)
 	}
-	want := readRows(reference)
+	want := receiptSnapshotTestPhysicalRows(t, reference)
 	capture, err := candidate.takeGraphSource(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -616,7 +571,7 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 	if streamed.Graph != nil || streamed.PrepareGraph == nil {
 		t.Fatal("sealed namespaced receipt baselines must prepare their Graph directly")
 	}
-	_, direct := newTarget()
+	_, direct := newReceiptSnapshotTestGeneration(t)
 	projection, err := streamed.PrepareGraph(ctx, direct)
 	if err != nil {
 		t.Fatal(err)
@@ -624,7 +579,7 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 	if !projection.StorageBoundTo(direct.Database()) || projection.VertexCount() != 552 || projection.EdgeCount() != 1 {
 		t.Fatal("direct receipt staging did not recover its private cold projections")
 	}
-	got := readRows(direct)
+	got := receiptSnapshotTestPhysicalRows(t, direct)
 	if len(want) == 0 || !slices.EqualFunc(want, got, func(a, b tarp.Entry) bool {
 		return bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Value, b.Value)
 	}) {
@@ -634,11 +589,11 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 
 	// A truncated footer follows complete graph frames and already-flushed
 	// hidden batches. None of these rows may be published or retained.
-	db, failed := newTarget()
+	db, failed := newReceiptSnapshotTestGeneration(t)
 	if err := candidate.spool.Truncate(int64(candidate.metadata.SpoolBytes) - 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := stageNativeReceiptRows(ctx, capture.GraphSource.(*sealedReceiptGraph), rows, failed, now); err == nil {
+	if err := stageNativeReceiptRows(ctx, capture.GraphSource.(*sealedReceiptGraph), rows, failed, now, false); err == nil {
 		t.Fatal("accepted truncated sealed spool")
 	}
 	if err := failed.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
@@ -727,4 +682,214 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = reopened.Close() })
 	checkPublished(reopened)
+}
+
+func newReceiptSnapshotTestGeneration(t *testing.T) (*graphstore.DB, *graphstore.Generation) {
+	ctx := t.Context()
+	t.Helper()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(target.Abort)
+	return db, target
+}
+func receiptSnapshotTestPhysicalRows(t *testing.T, target *graphstore.Generation) []tarp.Entry {
+	ctx := t.Context()
+	t.Helper()
+	var entries []tarp.Entry
+	if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+		if err := staged.VerifyGraphMetadata(ctx); err != nil {
+			return err
+		}
+		for row, err := range staged.Records(ctx) {
+			if err != nil {
+				return err
+			}
+			entries = append(entries, tarp.Entry{Key: bytes.Clone(row.Key), Value: bytes.Clone(row.Value)})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return entries
+}
+
+func TestSealedLogicalReceiptGraphStagesImplicitEndpoints(t *testing.T) {
+	ctx := t.Context()
+	frames, policy := receiptSnapshotCollectorFixture(t)
+	now := time.Now()
+	past, first := timestamppb.New(now.Add(-time.Hour)), timestamppb.New(now.Add(10*time.Minute))
+	long := timestamppb.New(now.Add(time.Hour))
+	const inherited, deleted, explicit, zeroEndpoint = "a-inherited", "b-deleted", "z-explicit", "zz-zero"
+	stamp := func(logical uint32) *pb.HLCTimestamp {
+		result := proto.CloneOf(frames[0].GetHeader().GetCutoffHlc())
+		result.Logical = logical
+		return result
+	}
+	body := []*pb.SnapshotResponse{
+		{Entry: &pb.SnapshotResponse_VertexCausalBarrier{VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: inherited, Hlc: stamp(1)}}},
+		{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{EdgeCausalBarrier: &pb.SnapshotEdgeCausalBarrier{Tail: inherited, Head: explicit, Hlc: stamp(1)}}},
+		{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{EdgeCausalBarrier: &pb.SnapshotEdgeCausalBarrier{Tail: zeroEndpoint, Head: explicit, Hlc: stamp(1)}}},
+		{Entry: &pb.SnapshotResponse_VertexTombstone{VertexTombstone: &pb.SnapshotVertexTombstone{Key: deleted, Hlc: stamp(1), Expiration: long}}},
+		{Entry: &pb.SnapshotResponse_EdgeTombstone{EdgeTombstone: &pb.SnapshotEdgeTombstone{Tail: deleted, Head: explicit, Hlc: stamp(1), Expiration: long}}},
+	}
+	vertex := func(key string, expiration *timestamppb.Timestamp, hlc *pb.HLCTimestamp) *pb.SnapshotResponse {
+		return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{Vertex: &pb.SnapshotVertex{
+			Vertex: &pb.Vertex{Key: key, Expiration: expiration, Value: &pb.Vertex_Nil{Nil: true}}, Hlc: hlc,
+		}}}
+	}
+	add := func(id byte, weight float32, logical uint32, expiration *timestamppb.Timestamp) *pb.SnapshotEdgeContribution {
+		var contribution graphcache.ContribID
+		contribution[0] = id
+		return &pb.SnapshotEdgeContribution{Weight: weight, ContribId: contribution[:], Hlc: stamp(logical), Expiration: expiration}
+	}
+	edge := func(tail, head string, reset *pb.HLCTimestamp, contributions ...*pb.SnapshotEdgeContribution) *pb.SnapshotResponse {
+		return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Edge{Edge: &pb.SnapshotEdge{
+			Tail: tail, Head: head, Hlc: reset, Contributions: contributions,
+		}}}
+	}
+	body = append(body, vertex(inherited, past, stamp(1)), vertex(deleted, past, nil))
+	const intermediate = 128
+	for i := range intermediate {
+		body = append(body, vertex(fmt.Sprintf("filler-%03d", i), nil, stamp(2)))
+	}
+	resident := vertex(explicit, long, stamp(2))
+	resident.GetVertex().GetVertex().Value = &pb.Vertex_String_{String_: "explicit value"}
+	body = append(body, resident, vertex(zeroEndpoint, past, stamp(2)))
+	// ID order determines endpoint creation. HLC order determines float32
+	// addition, and the expired first ID wins neither.
+	body = append(body, edge(inherited, deleted, nil,
+		add(1, 99, 0, past), add(2, 1, 2, first), add(3, 1<<30, 0, long), add(4, -(1<<30), 1, nil)))
+	for i := range intermediate {
+		body = append(body, edge(inherited, fmt.Sprintf("filler-%03d", i), nil, add(1, 1, 2, nil)))
+	}
+	// This frame occurs on a later hidden cut and still cannot renew the
+	// implicit tail. The explicit live head keeps its value and lifetime.
+	body = append(body, edge(inherited, explicit, stamp(1),
+		&pb.SnapshotEdgeContribution{Weight: 7, Hlc: stamp(1)}, add(1, 3, 2, nil)))
+	body = append(body, edge(deleted, explicit, nil, add(1, 4, 2, past)))
+	// A live zero reset creates its missing endpoint even though archive
+	// staging reclaims the zero-only bucket and retains its Put barrier.
+	body = append(body, edge(zeroEndpoint, explicit, stamp(1),
+		&pb.SnapshotEdgeContribution{Weight: 0, Hlc: stamp(1), Expiration: long}))
+	footer := frames[len(frames)-1].GetFooter()
+	footer.VertexCount = intermediate + 4
+	footer.EdgeCount = intermediate + 4
+	footer.VertexCausalBarrierCount, footer.VertexTombstoneCount = 1, 1
+	footer.EdgeCausalBarrierCount, footer.EdgeTombstoneCount = 2, 1
+	frames = append(append(frames[:2:2], body...), frames[len(frames)-1])
+
+	limits := receiptSnapshotCollectorLimits()
+	limits.MaxGraphFrames = 512
+	limits.MaxFrames, _ = receiptSnapshotFrameLimit(limits.MaxActiveReceipts, limits.MaxRetiredReceipts, limits.MaxGraphFrames)
+	collector := newReceiptSnapshotTestCollector(t, t.TempDir(), policy, limits)
+	var replayed *graphcache.GraphCache[string, *pb.Vertex]
+	collector.config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		replayed = graph
+		return nil
+	}
+	referenceInput, err := collector.Collect(ctx, &receiptSnapshotTestStream{frames: frames, current: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer referenceInput.Close()
+
+	collector.config.ConfigureGraph = func(*graphcache.GraphCache[string, *pb.Vertex]) error {
+		return errors.New("logical installer constructed a replay cache")
+	}
+	nativeInput, err := collector.collect(ctx, &receiptSnapshotTestStream{frames: frames, current: -1}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nativeInput.Close()
+	logical, err := nativeInput.takeGraphSource(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := referenceInput.takeCapture(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := ReceiptBaselineCodec{}
+	digest, size, err := codec.DigestCombinedReceiptBaseline(ctx, logical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDigest, legacySize, err := codec.DigestCombinedReceiptBaseline(ctx, legacy)
+	if err != nil || digest != legacyDigest || size != legacySize {
+		t.Fatalf("logical receipt digest or size differs from materialized replay: %v", err)
+	}
+	candidate, graphFrames, err := codec.StageReceiptBaselineCapture(ctx, logical, dataruntime.OwnedGraphFrames, policy, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if candidate.Graph != nil || candidate.PrepareGraph == nil || len(graphFrames) != 2 || logical.GraphSource == nil {
+		t.Fatal("logical native install retained a materialized intermediate")
+	}
+	_, staged := newReceiptSnapshotTestGeneration(t)
+	if _, err := candidate.PrepareGraph(ctx, staged); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, reference := newReceiptSnapshotTestGeneration(t)
+	if err := replayed.WriteStorageGeneration(ctx, rows, reference); err != nil {
+		t.Fatal(err)
+	}
+	want, got := receiptSnapshotTestPhysicalRows(t, reference), receiptSnapshotTestPhysicalRows(t, staged)
+	if !slices.EqualFunc(want, got, func(a, b tarp.Entry) bool {
+		return bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Value, b.Value)
+	}) {
+		for i := range min(len(want), len(got)) {
+			if !bytes.Equal(want[i].Key, got[i].Key) || !bytes.Equal(want[i].Value, got[i].Value) {
+				t.Fatalf("row %d differs: replayed %x=%x, direct %x=%x", i, want[i].Key, want[i].Value, got[i].Key, got[i].Value)
+			}
+		}
+		t.Fatalf("physical row count differs: replayed %d, direct %d", len(want), len(got))
+	}
+	if err := staged.Inspect(ctx, func(active, hidden graphstore.GenerationRows) error {
+		for _, key := range []string{inherited, deleted} {
+			value, present, err := rows.VertexAt(hidden, key, first.AsTime().Add(-time.Nanosecond))
+			if err != nil || !present || value != nil {
+				t.Fatalf("exact implicit endpoint %q = %v %t %v", key, value, present, err)
+			}
+			if live, err := rows.HasVertexAt(hidden, key, first.AsTime()); err != nil || live {
+				t.Fatalf("implicit endpoint %q outlived its first live Add: %t %v", key, live, err)
+			}
+			if live, err := rows.HasVertexAt(active, key, now); err != nil || live {
+				t.Fatalf("hidden replay changed the active endpoint %q: %t %v", key, live, err)
+			}
+		}
+		live, found, err := rows.VertexAt(hidden, explicit, first.AsTime())
+		if err != nil || !found || !proto.Equal(live, resident.GetVertex().GetVertex()) {
+			t.Fatalf("Edge replay changed explicit endpoint: %v %t %v", live, found, err)
+		}
+		zero, found, err := rows.VertexAt(hidden, zeroEndpoint, long.AsTime().Add(-time.Nanosecond))
+		if err != nil || !found || zero != nil {
+			t.Fatalf("zero reset's implicit endpoint = %v %t %v", zero, found, err)
+		}
+		if live, err := rows.HasVertexAt(hidden, zeroEndpoint, long.AsTime()); err != nil || live {
+			t.Fatalf("zero reset's implicit endpoint outlived its deadline: %t %v", live, err)
+		}
+		detail, err := rows.EdgeAt(ctx, hidden, graphstore.EdgeKey[string]{Tail: inherited, Head: deleted}, now)
+		if err != nil || !detail.Found || detail.Weight != 1 {
+			t.Fatalf("HLC-ordered Source weight = %+v %v", detail, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("matched %d physical rows across bounded logical chunks", len(got))
 }

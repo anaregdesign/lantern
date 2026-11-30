@@ -48,6 +48,8 @@ type ReceiptSnapshotWireStream interface {
 // MaxTransportBytes is the cumulative decompressed protobuf payload budget
 // enforced by production Snapshot clients before unmarshal. MaxCanonicalSpoolBytes
 // bounds the deterministic length-prefixed frames retained by this collector.
+// The logical-key membership index additionally holds at most that many key
+// bytes and 16 bytes per admitted Graph frame on disk.
 // Callers must choose all limits explicitly; zero never means unlimited.
 type ReceiptSnapshotCollectorLimits struct {
 	MaxFrameBytes          uint64
@@ -195,8 +197,10 @@ func (c *ReceiptSnapshotCollector) collect(
 	}
 	spoolPath := spool.Name()
 	keepSpool := false
+	var vertexIndex *receiptVertexIndex
 	defer func() {
 		if !keepSpool {
+			_ = vertexIndex.close()
 			_ = spool.Close()
 			_ = os.Remove(spoolPath)
 		}
@@ -205,7 +209,6 @@ func (c *ReceiptSnapshotCollector) collect(
 	received := sha256.New()
 	floorWriters := make(map[graphstore.FloorKind]*receiptSpoolSectionWriter)
 	var retainsDangling bool
-	var protected bool
 	var (
 		frameCount         uint64
 		canonicalSpoolSize uint64
@@ -264,8 +267,16 @@ func (c *ReceiptSnapshotCollector) collect(
 		if edge := frame.GetEdge(); edge != nil {
 			retainsDangling = retainsDangling || frame.GetEdge().GetNoEndpointCreation()
 		}
-		if header := frame.GetHeader(); header != nil {
-			protected = nativeInstall && header.GetNamespaceFormat() != ""
+		if header := frame.GetHeader(); header != nil && header.GetNamespaceFormat() == "" {
+			vertexIndex, err = newReceiptVertexIndex(c.config.TempDir, c.config.Limits)
+			if err != nil {
+				return nil, fmt.Errorf("backup: create receipt Snapshot Vertex index: %w", err)
+			}
+		}
+		if vertex := frame.GetVertex(); vertex != nil && vertexIndex != nil {
+			if err := vertexIndex.add(vertex.GetVertex().GetKey()); err != nil {
+				return nil, err
+			}
 		}
 		frameCount++
 		canonicalSpoolSize += recordBytes
@@ -282,6 +293,9 @@ func (c *ReceiptSnapshotCollector) collect(
 	if err := spool.Sync(); err != nil {
 		return nil, fmt.Errorf("backup: sync receipt Snapshot spool: %w", err)
 	}
+	if err := vertexIndex.seal(); err != nil {
+		return nil, fmt.Errorf("backup: seal receipt Snapshot Vertex index: %w", err)
+	}
 	var digest [sha256.Size]byte
 	received.Sum(digest[:0])
 	bodyStart := 1 + state.activeReceipts + state.retiredReceipts
@@ -290,18 +304,19 @@ func (c *ReceiptSnapshotCollector) collect(
 		full:            receiptSpoolSection{size: canonicalSpoolSize, frames: frameCount, digest: digest},
 		floors:          make(map[graphstore.FloorKind]receiptSpoolSection, len(floorWriters)),
 		retainsDangling: retainsDangling,
+		vertices:        vertexIndex,
 	}
 	for kind, writer := range floorWriters {
 		writer.hash.Sum(writer.section.digest[:0])
 		sealed.floors[kind] = writer.section
 	}
 	decodeCount := frameCount
-	if protected {
+	if nativeInstall {
 		decodeCount -= state.graphFrames
 	}
 	frames := make([]*pb.SnapshotResponse, 0, int(decodeCount))
 	err = visitVerifiedReceiptSnapshotSpool(ctx, spool, frameCount, canonicalSpoolSize, digest, c.config.Limits, func(index uint64, raw []byte) error {
-		if protected && index >= bodyStart && index < frameCount-1 {
+		if nativeInstall && index >= bodyStart && index < frameCount-1 {
 			return nil
 		}
 		frame, err := decodeReceiptSnapshotSpoolFrame(raw)
@@ -317,7 +332,7 @@ func (c *ReceiptSnapshotCollector) collect(
 	retiredConfig := c.config.ExpectedRetiredConfig
 	retiredConfig.ClockHighWater = time.Time{}
 	var capture dataruntime.ReceiptWholeStateCapture
-	if protected {
+	if nativeInstall {
 		capture, err = dataruntime.DecodeSealedReceiptSnapshot(ctx, frames, sealed, c.config.ExpectedPolicy, retiredConfig)
 	} else {
 		capture, err = dataruntime.DecodeOwnedReceiptSnapshotFrames(ctx, frames, c.config.ExpectedPolicy, retiredConfig)
@@ -340,7 +355,7 @@ func (c *ReceiptSnapshotCollector) collect(
 		uint64(sealed.BodyCount()) > c.config.Limits.MaxGraphFrames {
 		return nil, receiptSnapshotCollectError("decoded section count exceeds limit")
 	}
-	if !protected {
+	if !nativeInstall {
 		if err := c.validateCapturedStage(ctx, capture); err != nil {
 			return nil, err
 		}
@@ -768,8 +783,12 @@ func (c *ReceiptSnapshotCandidate) Close() error {
 	}
 	c.closed = true
 	var err error
+	if c.sealed != nil {
+		err = c.sealed.vertices.close()
+		c.sealed = nil
+	}
 	if c.spool != nil {
-		err = c.spool.Close()
+		err = errors.Join(err, c.spool.Close())
 		c.spool = nil
 	}
 	if c.path != "" {

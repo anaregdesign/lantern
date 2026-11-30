@@ -564,7 +564,7 @@ func (idx *InvertedIndex[S, D]) Compact() {
 // and swaps it in only after every aggregate limit succeeds. A failed rebuild
 // leaves the prior (possibly incomplete) index untouched and unhealthy.
 func (idx *InvertedIndex[S, D]) RebuildPrepared(items []PreparedItem[S]) error {
-	tmp := idx.emptyClone()
+	tmp := idx.EmptyClone()
 	start := time.Now()
 	if err := tmp.IndexManyPrepared(items); err != nil {
 		return err
@@ -585,7 +585,7 @@ func (idx *InvertedIndex[S, D]) RebuildDocuments(visit func(yield func(S, D, tim
 	if visit == nil {
 		panic("search: RebuildDocuments visit must not be nil")
 	}
-	tmp := idx.emptyClone()
+	tmp := idx.EmptyClone()
 	start := time.Now()
 	batch := make([]PreparedItem[S], 0, rebuildBatchSize)
 	flush := func() error {
@@ -620,7 +620,9 @@ func (idx *InvertedIndex[S, D]) RebuildDocuments(visit func(yield func(S, D, tim
 	return nil
 }
 
-func (idx *InvertedIndex[S, D]) emptyClone() *InvertedIndex[S, D] {
+// EmptyClone returns an independent index using the same analysis limits,
+// positioning policy, analyzer, scorer and result order.
+func (idx *InvertedIndex[S, D]) EmptyClone() *InvertedIndex[S, D] {
 	return newEmptyInvertedIndex[S, D](idx.indexConfig, idx.resultOrder)
 }
 
@@ -721,7 +723,7 @@ func (idx *InvertedIndex[S, D]) compactLocked() {
 		}
 		items = append(items, PreparedItem[S]{ID: entry.id, Prepared: prepared, Expiration: expiration})
 	}
-	tmp := idx.emptyClone()
+	tmp := idx.EmptyClone()
 	// The logical state already passed these limits; rebuilding cannot fail.
 	_ = tmp.IndexManyPrepared(items)
 	idx.classes, idx.ords, idx.docs, idx.expirations = tmp.classes, tmp.ords, tmp.docs, tmp.expirations

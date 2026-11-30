@@ -103,13 +103,14 @@ func stageDecodedReceiptWholeStateArchive(
 		receipts: store, policy: archive.Policy, origins: append([]dataruntime.OriginState(nil), archive.Origins...),
 		cutoffLocalSeq: archive.Graph[0].GetHeader().GetCutoffLocalSeq(), cutoffHLC: cutoff,
 	}
-	if source, ok := archive.graphSource.(*sealedReceiptGraph); ok && archive.Graph[0].GetHeader().GetNamespaceFormat() != "" {
+	if source, ok := archive.graphSource.(*sealedReceiptGraph); ok {
+		allowImplicitEndpoints := archive.Graph[0].GetHeader().GetNamespaceFormat() == ""
 		stage.prepareGraph = func(ctx context.Context, target *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], error) {
 			graph, err := newReceiptArchiveGraph(archive, defaultTTL, configureGraph)
 			if err != nil {
 				return nil, err
 			}
-			return prepareNativeReceiptGraph(ctx, source, graph, target)
+			return prepareNativeReceiptGraph(ctx, source, graph, target, allowImplicitEndpoints)
 		}
 		return stage, nil
 	}
@@ -279,24 +280,15 @@ func replayReceiptArchiveGraph(
 					return err
 				}
 			}
-			if barrier != nil || tombstone != nil {
-				if barrier != nil {
-					liveHLC, _ := archiveHLC(item.GetHlc())
-					floorHLC, _ := archiveHLC(barrier.GetVertexCausalBarrier().GetHlc())
-					if liveHLC != floorHLC {
-						return wholeStateArchiveError("implicit vertex HLC differs from its barrier")
-					}
-				} else if item.GetHlc() != nil {
-					return wholeStateArchiveError("implicit vertex retained HLC after Delete")
-				}
+			ts, inherited, err := receiptArchiveVertexStamp(item, barrier, tombstone)
+			if err != nil {
+				return err
+			}
+			if inherited {
 				if err := graph.PutVertexWithExpiration(key, vertex, prototime.Expiration(vertex.GetExpiration())); err != nil {
 					return fmt.Errorf("backup: stage implicit vertex: %w", err)
 				}
 				continue
-			}
-			ts := hlc.Timestamp{}
-			if item.GetHlc() != nil {
-				ts, _ = archiveHLC(item.GetHlc())
 			}
 			if !graph.PutVertexWithExpirationHLC(key, vertex, prototime.Expiration(vertex.GetExpiration()), ts) {
 				return wholeStateArchiveError("staged vertex was causally rejected")
@@ -335,6 +327,27 @@ func replayReceiptArchiveGraph(
 		}
 	}
 	return errors.Join(streamedBarriers.finish(), streamedTombstones.finish(), ctx.Err())
+}
+
+// A Vertex revived by an Edge retains its causal floor in a separate row.
+// Its live payload does not establish a new Vertex Put stamp.
+func receiptArchiveVertexStamp(item *pb.SnapshotVertex, barrier, tombstone *pb.SnapshotResponse) (hlc.Timestamp, bool, error) {
+	stamp, _ := archiveHLC(item.GetHlc())
+	switch {
+	case barrier != nil:
+		floor, _ := archiveHLC(barrier.GetVertexCausalBarrier().GetHlc())
+		if stamp != floor {
+			return hlc.Timestamp{}, false, wholeStateArchiveError("implicit vertex HLC differs from its barrier")
+		}
+		return hlc.Timestamp{}, true, nil
+	case tombstone != nil:
+		if item.GetHlc() != nil {
+			return hlc.Timestamp{}, false, wholeStateArchiveError("implicit vertex retained HLC after Delete")
+		}
+		return hlc.Timestamp{}, true, nil
+	default:
+		return stamp, false, nil
+	}
 }
 
 func (a wholeStateArchive) body(ctx context.Context) iter.Seq2[*pb.SnapshotResponse, error] {

@@ -209,8 +209,16 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 	if err != nil {
 		return nil, abort(err)
 	}
-	if effect, ok := entry.Op.(*graphDeleteEffectEnvelope); ok && r.receiptPolicy == nil && staged == nil {
-		keys = graphOnlyVertexDeleteStorageKeys(keys, effect)
+	if r.receiptPolicy == nil && staged == nil {
+		switch effect := entry.Op.(type) {
+		case *graphPutEffectEnvelope:
+			keys, err = graphOnlyPutStorageKeys(keys, effect)
+			if err != nil {
+				return nil, abort(err)
+			}
+		case *graphDeleteEffectEnvelope:
+			keys = graphOnlyDeleteStorageKeys(keys, effect)
+		}
 	}
 	id := hlc.NodeID(m.GetOrigin())
 	// Graph-only live relay applies the skew clamp. Receipt-certified

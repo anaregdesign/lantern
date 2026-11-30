@@ -173,7 +173,8 @@ func publicationGapError() error {
 }
 
 type snapshotInstallCompletion struct {
-	done chan struct{}
+	done       chan struct{}
+	watermarks *graphSnapshotWatermarks // replicationCutMu
 }
 
 // Wait for only the currently admitted attempt, without retaining any service
@@ -215,6 +216,10 @@ func (s *Executor) BeginSnapshotInstall() (func(verified bool), error) {
 // cannot renew authority or re-enter this executor. Normal replication uses
 // this checked boundary; BeginSnapshotInstall is the trusted in-process seam.
 func (s *Executor) BeginSnapshotInstallChecked(ctx context.Context, check func() error) (func(verified bool) error, error) {
+	return s.beginSnapshotInstallChecked(ctx, check, nil)
+}
+
+func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func() error, initial *initialTarpGraphSnapshot) (func(verified bool) error, error) {
 	if check == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("Snapshot install requires an authority check"))
 	}
@@ -253,6 +258,14 @@ func (s *Executor) BeginSnapshotInstallChecked(ctx context.Context, check func()
 				return nil, err
 			}
 			return nil, publicationGapError()
+		}
+	}
+	if initial != nil {
+		if err := initial.begin(ctx, s.runtime.tarp.db); err != nil {
+			gate.Unlock()
+			s.snapshotReadCutMu.Unlock()
+			s.snapshotInstallMu.Unlock()
+			return nil, err
 		}
 	}
 	s.snapshotReplayStarted = replication.SnapshotReplayStarted(ctx)
@@ -334,9 +347,15 @@ func (s *Executor) BeginSnapshotInstallChecked(ctx context.Context, check func()
 			if s.runtime != nil && s.runtime.tarp != nil {
 				// Install custody is still held. The Snapshot fault
 				// excludes writes while the hidden generation is prepared.
-				s.snapshotGenerationAttempted = true
 				var err error
-				prepared, err = s.prepareTarpGraphSnapshot(ctx)
+				if initial == nil {
+					s.replicationCutMu.Lock()
+					s.snapshotGenerationAttempted = true
+					s.replicationCutMu.Unlock()
+					prepared, err = s.prepareTarpGraphSnapshot(ctx)
+				} else {
+					prepared, err = s.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial.graph)
+				}
 				if err != nil {
 					result = "storage_install_failed"
 					return err
@@ -351,7 +370,11 @@ func (s *Executor) BeginSnapshotInstallChecked(ctx context.Context, check func()
 				return err
 			}
 			if prepared != nil {
+				s.snapshotGenerationAttempted = true
 				if err := s.publishTarpGraphSnapshot(ctx, prepared, validate); err != nil {
+					if initial != nil && !errors.Is(err, mutationlog.ErrWALIndeterminate) && !errors.Is(err, mutationlog.ErrPublicationInterrupted) {
+						s.snapshotGenerationAttempted = false
+					}
 					gate.Unlock()
 					s.snapshotReadCutMu.Unlock()
 					result = "storage_install_failed"

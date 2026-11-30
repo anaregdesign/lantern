@@ -152,6 +152,36 @@ func TestRestoreFloorStageCommitAndAbort(t *testing.T) {
 	stage.Abort()
 }
 
+func TestSnapshotCutStageCommitAndAbort(t *testing.T) {
+	local := NodeID{1}
+	remote := Timestamp{WallNs: 1000, Logical: 9, NodeID: NodeID{2}}
+	observed := 0
+	clock := New(local, Options{
+		Now:     func() int64 { return 100 },
+		MaxSkew: 10 * time.Nanosecond,
+		OnSkewExceeded: func(stamp Timestamp, wall int64, err error) {
+			if stamp != remote || wall != 100 || !errors.Is(err, ErrSkewExceeded) {
+				t.Fatalf("skew observation = %v/%d/%v", stamp, wall, err)
+			}
+			observed++
+		},
+	})
+	stage := clock.BeginSnapshotCut(remote)
+	want := Timestamp{WallNs: 110, Logical: 2, NodeID: local}
+	if got := stage.Floor(); got != want {
+		t.Fatalf("staged floor = %v, want %v", got, want)
+	}
+	stage.Abort()
+	if got := clock.Now(); got != (Timestamp{WallNs: 100, NodeID: local}) || observed != 0 {
+		t.Fatalf("abort left clock %v and %d skew observations", got, observed)
+	}
+	stage = clock.BeginSnapshotCut(remote)
+	stage.Commit()
+	if got := clock.Now(); !want.Less(got) || observed != 1 {
+		t.Fatalf("commit left clock %v and %d skew observations", got, observed)
+	}
+}
+
 func TestRestoreFloorAvoidsLogicalWraparound(t *testing.T) {
 	f := &fakeNow{}
 	f.set(time.Unix(0, 1))

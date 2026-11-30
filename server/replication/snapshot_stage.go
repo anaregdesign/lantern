@@ -74,7 +74,12 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 		return SnapshotInstallResult{}, err
 	}
 	diagnostic.enter("capture_and_validate")
-	if _, err := i.replaySnapshot(ctx, stage, false, identities, nil); err != nil {
+	var initial *initialGraphSnapshotEligibility
+	if i.initialTarget != nil {
+		initial = &initialGraphSnapshotEligibility{}
+	}
+	capture, err := i.replaySnapshot(ctx, stage, false, identities, initial, nil)
+	if err != nil {
 		return SnapshotInstallResult{}, err
 	}
 	diagnostic.enter("identity_index")
@@ -85,8 +90,27 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 	if err := stage.seal(); err != nil {
 		return SnapshotInstallResult{}, err
 	}
+	if initial != nil && initial.eligible(capture) {
+		diagnostic.enter("initial_stage")
+		source := &InitialGraphSnapshotSource{stage: stage, header: capture.Header, earliestDeadline: initial.earliestDeadline}
+		installed, indexErr, err := i.initialTarget.InstallInitialGraphSnapshot(ctx, source)
+		source.stage = nil
+		if err != nil {
+			return SnapshotInstallResult{}, err
+		}
+		if installed {
+			if !source.complete {
+				return SnapshotInstallResult{}, snapshotProtocolError("initial graph target did not complete sealed replay")
+			}
+			capture.searchIndexErr = indexErr
+			return capture, nil
+		}
+		if source.started || indexErr != nil {
+			return SnapshotInstallResult{}, snapshotProtocolError("initial graph target declined after beginning replay")
+		}
+	}
 	diagnostic.enter("live_begin")
-	return i.replaySnapshot(ctx, stage, true, nil, diagnostic)
+	return i.replaySnapshot(ctx, stage, true, nil, nil, diagnostic)
 }
 
 // graphSnapshotStage retains no dataset-sized frame slice. Each frame is

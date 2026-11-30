@@ -90,7 +90,7 @@ func (i *ReceiptSnapshotInstaller) Install(
 		i.gate <- struct{}{}
 	}()
 
-	// Protected receipt installs validate application-time effects and the
+	// Native receipt installs validate application-time effects and the
 	// Search projection on the hidden generation, without an earlier RAM
 	// GraphCache replay. The collector still proves the complete wire cut.
 	candidate, err := i.collector.collect(ctx, stream, true)
@@ -167,11 +167,19 @@ type sealedReceiptGraph struct {
 	full            receiptSpoolSection
 	floors          map[graphstore.FloorKind]receiptSpoolSection
 	retainsDangling bool
+	vertices        *receiptVertexIndex
 }
 
 func (g *sealedReceiptGraph) BodyCount() int { return int(g.full.frames - g.bodyStart - 1) }
 
 func (g *sealedReceiptGraph) RetainsDanglingEdgeHistory() bool { return g.retainsDangling }
+
+func (g *sealedReceiptGraph) ContainsVertex(ctx context.Context, key string) (bool, error) {
+	if err := replication.CheckSnapshotAdmission(ctx); err != nil {
+		return false, err
+	}
+	return g.vertices.contains(ctx, key)
+}
 
 func (g *sealedReceiptGraph) Body(ctx context.Context) iter.Seq2[*pb.SnapshotResponse, error] {
 	return decodeSealedGraphRecords(g.BodyRecords(ctx))

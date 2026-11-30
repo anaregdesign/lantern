@@ -22,11 +22,15 @@ import (
 
 func openTarpTestRuntime(t *testing.T, dir string, capacity int) (*ServingRuntime, *Executor) {
 	t.Helper()
-	db, err := graphstore.Open(t.Context(), dir, hlc.NodeID{1})
+	return openTarpTestGraph(t, dir, capacity, hlc.NodeID{1}, graphcache.NewGraphCache[string, *pb.Vertex](0))
+}
+
+func openTarpTestGraph(t *testing.T, dir string, capacity int, node hlc.NodeID, graph *graphcache.GraphCache[string, *pb.Vertex]) (*ServingRuntime, *Executor) {
+	t.Helper()
+	db, err := graphstore.Open(t.Context(), dir, node)
 	if err != nil {
 		t.Fatal(err)
 	}
-	graph := graphcache.NewGraphCache[string, *pb.Vertex](0)
 	rows, err := graphstorage.Rows()
 	if err != nil {
 		t.Fatal(err)
@@ -152,6 +156,9 @@ func TestTarpGraphSnapshotPreservesCutAcrossReopen(t *testing.T) {
 	if err = service.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(remote[:]): 9}, stamp); err != nil {
 		t.Fatal(err)
 	}
+	if got := service.LocalSeq(remote); got != 0 {
+		t.Fatalf("staged but uncommitted origin visible at %d", got)
+	}
 	if err = finish(true); err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +236,7 @@ func TestTarpGraphSnapshotDiscardsPreparedGenerationOnAuthorityLoss(t *testing.T
 	finish, err := service.BeginSnapshotInstallChecked(ctx, func() error {
 		if finishing {
 			finishChecks++
-			if finishChecks == 2 {
+			if finishChecks == 3 {
 				return revoked
 			}
 		}
@@ -238,13 +245,21 @@ func TestTarpGraphSnapshotDiscardsPreparedGenerationOnAuthorityLoss(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt.graph.PutVertexWithExpirationHLC("hidden", &pb.Vertex{Key: "hidden"}, time.Time{}, hlc.Timestamp{WallNs: 1000, NodeID: hlc.NodeID{2}})
+	remote := hlc.NodeID{2}
+	stamp := hlc.Timestamp{WallNs: 1000, NodeID: remote}
+	rt.graph.PutVertexWithExpirationHLC("hidden", &pb.Vertex{Key: "hidden"}, time.Time{}, stamp)
+	if err := service.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(remote[:]): 9}, stamp); err != nil {
+		t.Fatal(err)
+	}
 	finishing = true
 	if err := finish(true); !errors.Is(err, revoked) {
 		t.Fatalf("finish = %v, want authority loss", err)
 	}
 	if !service.SnapshotRepairRequired() {
 		t.Fatal("authority loss cleared the Snapshot publication fault")
+	}
+	if got := service.LocalSeq(remote); got != 0 {
+		t.Fatalf("authority loss exposed uncommitted origin at %d", got)
 	}
 	current, err := rt.tarp.db.Read()
 	if err != nil {
@@ -298,7 +313,7 @@ func TestTarpSnapshotRetryProvesCleanCut(t *testing.T) {
 				t.Fatal(err)
 			}
 			retry, err := s.BeginSnapshotInstallChecked(ctx, func() error { return nil })
-			if mutation != "none" {
+			if mutation == "overwrite" || mutation == "delete" {
 				if err == nil {
 					t.Fatal("retry accepted partial live state")
 				}
@@ -315,6 +330,9 @@ func TestTarpSnapshotRetryProvesCleanCut(t *testing.T) {
 			}
 			if _, err := s.GetVertex(ctx, &pb.GetVertexRequest{Key: "before"}); err != nil {
 				t.Fatal(err)
+			}
+			if got := s.LocalSeq(now.NodeID); got != 0 {
+				t.Fatalf("retry published a previous attempt's cutoff at %d", got)
 			}
 		})
 	}
