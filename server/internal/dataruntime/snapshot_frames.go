@@ -5,10 +5,8 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"iter"
 	"math"
 	"reflect"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -515,7 +513,7 @@ func ValidateReceiptSnapshotGraphCapture(frames []*pb.SnapshotResponse, origins 
 	}
 	return validateReceiptSnapshotGraphBody(
 		context.Background(),
-		slices.Values(frames[1:len(frames)-1]),
+		frames[1:len(frames)-1],
 		footer,
 		receiptSnapshotCausalBounds{cutoff: cutoff, originLast: originLast},
 		header.GetNamespaceFormat(), false,
@@ -543,7 +541,7 @@ func (b receiptSnapshotCausalBounds) parse(stamp *pb.HLCTimestamp) (hlc.Timestam
 
 func validateReceiptSnapshotGraphBody(
 	ctx context.Context,
-	frames iter.Seq[*pb.SnapshotResponse],
+	frames []*pb.SnapshotResponse,
 	footer *pb.SnapshotFooter,
 	bounds receiptSnapshotCausalBounds,
 	namespace string,
@@ -556,7 +554,10 @@ func validateReceiptSnapshotGraphBody(
 	edgeBarriers := make(map[receiptSnapshotEdgeKey]hlc.Timestamp)
 	vertexTombstones := make(map[string]struct{})
 	edgeTombstones := make(map[receiptSnapshotEdgeKey]hlc.Timestamp)
-	edgeContributionTombstones := make(map[graphcache.EdgeContributionKey[string]]struct{})
+	var contributionTombstones receiptContributionTombstones
+	if !requireCanonical {
+		contributionTombstones.unordered = make(map[graphcache.EdgeContributionKey[string]]struct{})
+	}
 	// Strict order detects duplicates without a set. Logical-key fixtures
 	// additionally need Vertex membership to verify endpoint-creating Edges.
 	var vertices map[string]struct{}
@@ -567,7 +568,7 @@ func validateReceiptSnapshotGraphBody(
 	if !requireCanonical {
 		edges = make(map[receiptSnapshotEdgeKey]struct{})
 	}
-	for frame := range frames {
+	for i, frame := range frames {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -651,10 +652,16 @@ func validateReceiptSnapshotGraphBody(
 			if key.ContribID.IsZero() {
 				return fmt.Errorf("zero edge contribution tombstone ContribID")
 			}
-			if _, exists := edgeContributionTombstones[key]; exists {
-				return fmt.Errorf("duplicate edge contribution tombstone")
+			if requireCanonical {
+				// This rank is contiguous. Borrow only validated markers,
+				// including elapsed ones, regardless of the wire footer.
+				contributionTombstones.ordered = frames[i-int(counts[rank-1]) : i+1]
+			} else {
+				if _, exists := contributionTombstones.unordered[key]; exists {
+					return fmt.Errorf("duplicate edge contribution tombstone")
+				}
+				contributionTombstones.unordered[key] = struct{}{}
 			}
-			edgeContributionTombstones[key] = struct{}{}
 		case *pb.SnapshotResponse_Vertex:
 			item := entry.Vertex
 			if item == nil || item.GetVertex() == nil || item.GetVertex().GetKey() == "" ||
@@ -705,7 +712,7 @@ func validateReceiptSnapshotGraphBody(
 			putFloor, err := validateReceiptSnapshotEdge(
 				item,
 				edgeTombstones[key],
-				edgeContributionTombstones,
+				&contributionTombstones,
 				bounds,
 				requireCanonical,
 			)
@@ -817,10 +824,40 @@ func validReceiptSnapshotFrameOneofs(frame *pb.SnapshotResponse) bool {
 	}
 }
 
+const receiptContributionTombstoneRank = 5
+
+type receiptContributionTombstones struct {
+	ordered   []*pb.SnapshotResponse
+	unordered map[graphcache.EdgeContributionKey[string]]struct{}
+}
+
+func (c *receiptContributionTombstones) overlaps(key graphcache.EdgeContributionKey[string]) bool {
+	if c == nil {
+		return false
+	}
+	if c.unordered != nil {
+		_, found := c.unordered[key]
+		return found
+	}
+	// Both the validated tombstones and canonical Edge Adds advance by the
+	// same (tail, head, raw ID) tuple.
+	id := receiptGraphFrameIdentity{
+		rank: receiptContributionTombstoneRank, first: key.Tail, second: key.Head, contribution: key.ContribID,
+	}
+	for len(c.ordered) > 0 {
+		cmp := graphFrameIdentity(c.ordered[0]).compare(id)
+		if cmp >= 0 {
+			return cmp == 0
+		}
+		c.ordered = c.ordered[1:]
+	}
+	return false
+}
+
 func validateReceiptSnapshotEdge(
 	edge *pb.SnapshotEdge,
 	tombstone hlc.Timestamp,
-	contributionTombstones map[graphcache.EdgeContributionKey[string]]struct{},
+	contributionTombstones *receiptContributionTombstones,
 	bounds receiptSnapshotCausalBounds,
 	requireCanonical bool,
 ) (hlc.Timestamp, error) {
@@ -887,9 +924,9 @@ func validateReceiptSnapshotEdge(
 				}
 				seenAdds[id] = struct{}{}
 			}
-			if _, exists := contributionTombstones[graphcache.EdgeContributionKey[string]{
+			if contributionTombstones.overlaps(graphcache.EdgeContributionKey[string]{
 				Tail: edge.GetTail(), Head: edge.GetHead(), ContribID: graphcache.ContribID(id),
-			}]; exists {
+			}) {
 				return hlc.Timestamp{}, fmt.Errorf("live edge Add and contribution tombstone overlap")
 			}
 			addHLC, ok := bounds.parse(contribution.GetHlc())
@@ -906,8 +943,7 @@ func validateReceiptSnapshotEdge(
 	return putFloor, nil
 }
 
-// A streaming receiver can reuse the complete frame after each callback. Only
-// its ordered identity is retained to check the next native frame.
+// Native graph frames are ordered by family and then by their full identity.
 type receiptGraphFrameIdentity struct {
 	rank          int
 	first, second string
@@ -926,7 +962,7 @@ func graphFrameIdentity(frame *pb.SnapshotResponse) receiptGraphFrameIdentity {
 		return receiptGraphFrameIdentity{rank: 4, first: e.EdgeTombstone.GetTail(), second: e.EdgeTombstone.GetHead()}
 	case *pb.SnapshotResponse_EdgeContributionTombstone:
 		m := e.EdgeContributionTombstone
-		return receiptGraphFrameIdentity{rank: 5, first: m.GetTail(), second: m.GetHead(), contribution: contribIDFromBytes(m.GetContribId())}
+		return receiptGraphFrameIdentity{rank: receiptContributionTombstoneRank, first: m.GetTail(), second: m.GetHead(), contribution: contribIDFromBytes(m.GetContribId())}
 	case *pb.SnapshotResponse_Vertex:
 		return receiptGraphFrameIdentity{rank: 6, first: e.Vertex.GetVertex().GetKey()}
 	case *pb.SnapshotResponse_Edge:
@@ -1244,7 +1280,7 @@ func decodeReceiptSnapshotFrames(
 	}
 	if err := validateReceiptSnapshotGraphBody(
 		ctx,
-		slices.Values(graphFrames[1:]),
+		graphFrames[1:],
 		footer,
 		receiptSnapshotCausalBounds{cutoff: cutoff, originLast: originLast},
 		header.GetNamespaceFormat(), true,
