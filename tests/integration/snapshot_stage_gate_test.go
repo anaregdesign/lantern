@@ -437,11 +437,14 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 					t.Fatal("pre-publication rejection changed graph or origin watermarks")
 				}
 			} else {
-				// The complete body and watermarks were applied while the
-				// original admission was valid. Its later expiry must leave
-				// these effects fenced behind the unresolved repair fault.
-				if len(graphs[1].SnapshotReplication().Graph.Vertices) != 9 || fixture.primary[1].LocalSeq(hlc.NodeID{3}) != 8 || fixture.primary[1].LocalSeq(hlc.NodeID{4}) != 1 {
-					t.Fatal("finish guard case did not reach complete graph/watermark replay")
+				// Graph replay completed and submitted the cutoffs while the
+				// original admission was valid. Expiry keeps the replay fenced
+				// and the last committed origin vector visible for recovery.
+				if len(graphs[1].SnapshotReplication().Graph.Vertices) != 9 {
+					t.Fatal("finish guard case did not reach complete graph replay")
+				}
+				if got := fixture.primary[1].OriginStates(); !reflect.DeepEqual(beforeOrigins, got) {
+					t.Fatalf("rejected finish published the staged origin cutoffs: got %+v, want %+v", got, beforeOrigins)
 				}
 				for sequence := range 8 {
 					key := fmt.Sprintf("data:stage-source-%d", sequence)
