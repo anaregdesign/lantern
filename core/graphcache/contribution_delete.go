@@ -129,7 +129,8 @@ func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[
 func (c *GraphCache[S, T]) DeleteEdgeContributionsHLCDecisionsChecked(
 	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (DeleteOutcomes, error) {
-	return c.deleteEdgeContributionsHLC(keys, ts, expiration, true)
+	outcomes, _, err := c.deleteEdgeContributionsHLC(keys, ts, expiration, true, false)
+	return outcomes, err
 }
 
 // DeleteEdgeContributionsHLCDecisions is the replication-safe counterpart:
@@ -137,14 +138,24 @@ func (c *GraphCache[S, T]) DeleteEdgeContributionsHLCDecisionsChecked(
 func (c *GraphCache[S, T]) DeleteEdgeContributionsHLCDecisions(
 	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (DeleteOutcomes, error) {
-	return c.deleteEdgeContributionsHLC(keys, ts, expiration, false)
+	outcomes, _, err := c.deleteEdgeContributionsHLC(keys, ts, expiration, false, false)
+	return outcomes, err
+}
+
+// ApplyReplicatedEdgeContributionDeletes applies peer input to the current
+// applied graph and returns its exact committed-row edit for WAL publication.
+// The serving caller must serialize plan, apply, and WAL repair.
+func (c *GraphCache[S, T]) ApplyReplicatedEdgeContributionDeletes(
+	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
+) (DeleteOutcomes, *AppliedContributionDeletes[S, T], error) {
+	return c.deleteEdgeContributionsHLC(keys, ts, expiration, false, true)
 }
 
 func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
-	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time, strict bool,
-) (DeleteOutcomes, error) {
+	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time, strict, capture bool,
+) (DeleteOutcomes, *AppliedContributionDeletes[S, T], error) {
 	if err := validateEdgeContributionKeys(keys, ts, expiration); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -159,7 +170,15 @@ func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 	}
 	if strict && ts != (hlc.Timestamp{}) && now.Before(expiration) {
 		if err := c.checkEdgeContributionCausalCapacityLocked(accepted); err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+	}
+	var storage *AppliedContributionDeletes[S, T]
+	if capture {
+		var err error
+		storage, err = c.captureAppliedContributionDeletes(accepted, ts, expiration, now)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 	outcomes := make(DeleteOutcomes, len(keys))
@@ -168,7 +187,7 @@ func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 		outcomes[index] = DeleteOutcome{Accepted: true, Existed: c.removeEdgeContributionLocked(key, now)}
 		c.setEdgeContributionTombstoneLocked(key, ts, expiration, now)
 	}
-	return outcomes, nil
+	return outcomes, storage, nil
 }
 
 // ApplySnapshotEdgeContributionTombstoneHLC installs an unexpired D4 floor

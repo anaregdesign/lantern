@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,6 +14,155 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestPendingStoredEdgeAddCertifiesPhysicalRebind(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](key)}}
+	now := time.Unix(100, 0)
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall} }
+	header := graphstore.Edge{HLC: stamp(1)}
+	base := graphstore.Source{Weight: 1, HLC: header.HLC}
+	old := graphstore.Source{Weight: 9, HLC: stamp(2), Expiration: now.Add(time.Second)}
+	id := graphstore.SourceID{ContribID: ContribID{1}}
+	seed := func(gen uint64, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{}),
+			rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}),
+			putTestResetEdge(rows, w, gen, key, header, base),
+			rows.ReplaceSource(w, gen, key, id, nil, &old),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error { return seed(gen, w) }); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	c.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(v *graphstore.ReadView) error { return c.RestoreStorage(ctx, rows, v) }); err != nil {
+		t.Fatal(err)
+	}
+	now = old.Expiration
+	item := EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: id.ContribID, Weight: 4, Expiration: now.Add(time.Second)}
+	stage, err := c.TryStoredEdgeAppend(ctx, []EdgeItem[string]{item}, stamp(3), nil)
+	if err != nil || stage == nil {
+		t.Fatalf("stored Add stage = %v, %v", stage, err)
+	}
+	defer stage.Abort()
+	if got := stage.Result()[0]; got != (EdgeAddOutcome{Accepted: true, Effective: 5}) {
+		t.Fatalf("pending Add outcome = %+v", got)
+	}
+	if err := stage.RetainStoredEdgeAppend(); err != nil {
+		t.Fatal(err)
+	}
+	stage.Commit()
+	w := c.edges.bucket(key.Tail, key.Head)
+	pending := w.reader.(*pendingStoredEdgeReader[string, string])
+	active, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Close()
+	if pending.generation != active.Generation || pending.lineage != active.Lineage() ||
+		len(pending.sources) != 1 || pending.sources[0].before == nil || !pending.sources[0].before.Equal(old) {
+		t.Fatal("pending Add did not retain its exact committed preimage and lineage")
+	}
+
+	// The graphstore tests exercise actual copy fallback. Here select the
+	// cross-physical proof against real pinned rows without forcing a huge batch.
+	pending.generation = active.Generation + 100
+	checkSum := func(view *graphstore.ReadView, want float32, wantErr error) {
+		t.Helper()
+		var got float32
+		err := pending.visitPinned(ctx, view, header, true, func(_ graphstore.SourceID, row graphstore.Source) error {
+			got += row.Weight
+			return nil
+		})
+		if !errors.Is(err, wantErr) || got != want {
+			t.Fatalf("pending sum = %g, %v; want %g, %v", got, err, want, wantErr)
+		}
+	}
+	checkSum(active, 5, nil)
+	if err := pending.validateBase(ctx, active, graphstore.Edge{}, true); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("different header accepted: %v", err)
+	}
+	if err := pending.validateBase(ctx, active, graphstore.Edge{}, false); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("missing header accepted: %v", err)
+	}
+	if got, err := pending.summaryAt(item.Expiration); err != nil || got.Weight != 1 {
+		t.Fatalf("pending Add at expiration = %+v, %v", got, err)
+	}
+	wrong := old
+	wrong.Weight++
+	changeSource := func(before, after *graphstore.Source) error {
+		return db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.ReplaceSource(w, gen, key, id, before, after)
+		})
+	}
+	repair := func(ctx context.Context) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return c.StoreRows(ctx, rows, snap, w, gen, keys)
+		})
+	}
+	if err := changeSource(&old, &wrong); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		checkSum(view, 0, graphstore.ErrInvalidRow)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repair(ctx); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("repair overwrote a changed preimage: %v", err)
+	}
+	checkSum(active, 5, nil)
+	if err := changeSource(&wrong, &old); err != nil {
+		t.Fatal(err)
+	}
+	if err := repair(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		// The exact postimage now exists on disk but the graph journal has
+		// not yet been released. Folding must still emit the Add only once.
+		checkSum(view, 5, nil)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	replacement, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Abort()
+	if err := replacement.Apply(seed); err != nil {
+		t.Fatal(err)
+	}
+	if err := replacement.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		checkSum(view, 0, graphstore.ErrGenerationChanged)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repair(ctx); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("repair crossed a logical replacement: %v", err)
+	}
+	checkSum(active, 5, nil)
+}
 
 func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	ctx := t.Context()
@@ -404,6 +554,11 @@ func TestStoredNewEdgeAddsKeepAbsentHeaderAndPendingSourcesSeparate(t *testing.T
 		t.Fatal(err)
 	}
 	tx.Commit()
+	for _, pendingKey := range []graphstore.EdgeKey[string]{key, empty} {
+		bucket := c.edges.bucket(pendingKey.Tail, pendingKey.Head)
+		pending := bucket.reader.(*pendingStoredEdgeReader[string, string])
+		pending.generation = view.Generation + 100
+	}
 	now = items[0].Expiration
 	if got, _, live := c.edges.bucket(key.Tail, key.Head).snapshotAt(now); got != 2 || !live {
 		t.Fatalf("pending Edge at first Source deadline = %v, %t", got, live)
@@ -431,6 +586,9 @@ func TestStoredNewEdgeAddsKeepAbsentHeaderAndPendingSourcesSeparate(t *testing.T
 		return c.StoreRows(ctx, rows, snap, w, gen, keys)
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := c.edges.bucket(key.Tail, key.Head).reader.summaryAt(now); err != nil || got.Count != 1 || got.Weight != 2 {
+		t.Fatalf("committed new Edge still carrying its journal = %+v, %v", got, err)
 	}
 	c.StoragePublished(keys)
 	if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || found {

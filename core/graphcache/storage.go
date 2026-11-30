@@ -108,9 +108,25 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 	if bucket != nil {
 		bucket.mu.Lock()
 		cold := bucket.cold
-		if bucket.changes != nil {
+		reset, retainedReset := bucket.reader.(*pendingStoredResetReader[S, T])
+		if cold && retainedReset {
+			defer bucket.mu.Unlock()
+			return reset.storeRows(ctx, rows, snapshot, batch, generation)
+		}
+		if retainedReset {
+			if err := reset.base.store.withBorrowedRows(snapshot, generation, reset.checkCut); err != nil {
+				bucket.mu.Unlock()
+				return err
+			}
+		}
+		if bucket.changes != nil && !retainedReset {
 			defer bucket.mu.Unlock()
 			pending, _ := bucket.reader.(*pendingStoredEdgeReader[S, T])
+			if pending != nil && generation != pending.generation {
+				if err := pending.validateRepairBase(ctx, snapshot, generation, cold); err != nil {
+					return err
+				}
+			}
 			if pending != nil && pending.pruneExpired {
 				if err := retireStoredEdgeSources(ctx, rows, snapshot, batch, generation, key, pending.appliedAt, func(id graphstore.SourceID) bool {
 					_, replacing := bucket.changes[id]
@@ -120,7 +136,9 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 				}
 			}
 			present := true
-			if pending != nil && pending.created {
+			// A scoped foreign delete can remove the final committed Source
+			// while this resident journal still has a pending local Source.
+			if !cold || pending != nil && pending.created {
 				_, found, err := rows.GetEdge(snapshot, generation, graphstore.EdgeKey[S](key))
 				if err != nil {
 					return err
@@ -164,6 +182,38 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 		}
 	}
 	return rows.PutEdge(batch, generation, key, edge)
+}
+
+func (r *pendingStoredEdgeReader[S, T]) validateRepairBase(ctx context.Context, snapshot *tarp.Snapshot, generation uint64, cold bool) (err error) {
+	return r.base.store.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+		if view.Lineage() != r.lineage {
+			return graphstore.ErrGenerationChanged
+		}
+		// Intervening edits may legitimately change the committed preimage of
+		// a resident bucket. Its current mutation journal owns the postimage.
+		if !cold {
+			return nil
+		}
+		header, found, err := r.base.store.rows.GetEdge(snapshot, generation, r.base.key)
+		if err != nil {
+			return err
+		}
+		return r.validateBase(ctx, view, header, found)
+	})
+}
+
+func (s *storageResidency[S, T]) withBorrowedRows(snapshot *tarp.Snapshot, generation uint64, visit func(*graphstore.ReadView) error) (err error) {
+	// UpdateRows holds the writer gate. Read pins the currently selected cut
+	// without taking that gate, so this certificate names the borrowed rows.
+	view, err := s.read()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, view.Close()) }()
+	if view.Generation != generation || view.Snapshot.Sequence() != snapshot.Sequence() {
+		return graphstore.ErrGenerationChanged
+	}
+	return visit(view)
 }
 
 func storageEdge(bucket *weight) (graphstore.Edge, map[graphstore.SourceID]graphstore.Source) {

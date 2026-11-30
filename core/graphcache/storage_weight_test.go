@@ -105,11 +105,25 @@ func TestColdEdgePutMatchesResidentReset(t *testing.T) {
 			}
 			wantHeader, want := storageEdge(ordinary)
 			header, got := storageEdge(cold)
+			if cold.cold {
+				sources, err := cold.reader.values()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, source := range sources {
+					row := source.sourceEntry()
+					got[row.ID] = row.Source
+				}
+			}
 			if header != wantHeader || header.LastOrdinal != 5 || len(got) != tc.wantSources || !reflect.DeepEqual(got, want) || cold.sum != ordinary.sum {
 				t.Fatalf("stored postimage = %+v %v, sum %v; resident = %+v %v, sum %v", header, got, cold.sum, wantHeader, want, ordinary.sum)
 			}
-			if cold.cold || cold.changes != nil || cap(cold.values) > tc.wantSources {
-				t.Fatalf("reset retained discarded Sources: cold=%t changes=%d capacity=%d", cold.cold, len(cold.changes), cap(cold.values))
+			if tc.wantSources == 1 {
+				if cold.cold || cold.changes != nil || cap(cold.values) > tc.wantSources {
+					t.Fatalf("complete reset kept discarded Sources: cold=%t changes=%d capacity=%d", cold.cold, len(cold.changes), cap(cold.values))
+				}
+			} else if !cold.cold || len(cold.changes) != 1 || cap(cold.values) != 0 {
+				t.Fatalf("delayed reset hydrated retained Sources: cold=%t changes=%d capacity=%d", cold.cold, len(cold.changes), cap(cold.values))
 			}
 			for _, endpoint := range []string{key.Tail, key.Head} {
 				if present := stored.vertices.HasAt(endpoint, now); present == tc.protected {

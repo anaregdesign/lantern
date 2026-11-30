@@ -121,3 +121,18 @@ func tarpMutationKeys(m *pb.Mutation) (graphcache.StorageKeys[string], error) {
 	}
 	return keys, nil
 }
+
+// Graph-only exact Vertex Delete publishes only the accepted positions from
+// the validated WAL envelope. Refreshing a rejected key from the applied
+// view could publish another origin's still-pending Vertex effect.
+func graphOnlyVertexDeleteStorageKeys(keys graphcache.StorageKeys[string], effect *graphDeleteEffectEnvelope) graphcache.StorageKeys[string] {
+	switch effect.GraphMutation().GetOp().GetOp().(type) {
+	case *pb.MutationOp_DeleteVertex, *pb.MutationOp_DeleteVertices:
+		original := keys.Vertices
+		keys.Vertices = keys.Vertices[:0]
+		for _, index := range effect.AcceptedIndexes {
+			keys.Vertices = append(keys.Vertices, original[index])
+		}
+	}
+	return keys
+}

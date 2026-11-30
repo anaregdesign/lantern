@@ -163,7 +163,7 @@ func TestUpdateRowsSegmentBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			db, err := openDB(raw, node, true)
+			db, err := openDB(raw, dir, node, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -230,7 +230,7 @@ func TestUpdateRowsCoalescesAbsentDeletesBeforeGenerationCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDB(raw, node, true)
+	db, err := openDB(raw, dir, node, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,5 +280,165 @@ func TestUpdateRowsCoalescesAbsentDeletesBeforeGenerationCopy(t *testing.T) {
 		if err != nil || string(value) != check.want {
 			t.Fatalf("id %d: got %q, %v; want %q", check.id, value, err, check.want)
 		}
+	}
+}
+
+func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	key := func(gen uint64, i uint32) []byte {
+		return binary.BigEndian.AppendUint32(append(ServicePrefix(gen), 1), i)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		w.Put(key(gen, 1), []byte("old"))
+		w.Put(key(gen, 2), []byte("carry"))
+		w.Put(key(gen, 3), []byte("remove"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	plan := rowUpdate{generation: old.Generation, rowSort: rowSort{ctx: ctx, dir: db.planDir}}
+	defer plan.close()
+	for i := uint32(4); i <= rowSortEntries+4; i++ {
+		plan.Put(key(old.Generation, i), []byte("added"))
+	}
+	plan.Put(key(old.Generation, 1), []byte("new"))
+	plan.Delete(key(old.Generation, 3))
+	if plan.err != nil {
+		t.Fatal(plan.err)
+	}
+	if err := plan.seal(); err != nil {
+		t.Fatal(err)
+	}
+	// Test the same copy path used after a definite ApplyStaged limit,
+	// without manufacturing a million-row input or running out of disk.
+	if err := func() error {
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		next := db.head
+		if err := next.advance(); err != nil {
+			return err
+		}
+		return db.replaceRows(ctx, old.Snapshot, &plan, next)
+	}(); err != nil {
+		t.Fatal(err)
+	}
+	copied, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer copied.Close()
+	if copied.Generation == old.Generation || copied.Lineage() == 0 || copied.Lineage() != old.Lineage() || copied.Revision != old.Revision+1 {
+		t.Fatalf("copy lost lineage: old (%d,%d,%d) new (%d,%d,%d)", old.Generation, old.Revision, old.Lineage(), copied.Generation, copied.Revision, copied.Lineage())
+	}
+	for i, want := range map[uint32]string{1: "new", 2: "carry", rowSortEntries + 4: "added"} {
+		got, err := copied.Snapshot.Get(key(copied.Generation, i))
+		if err != nil || string(got) != want {
+			t.Fatalf("copy row %d = %q %v, want %q", i, got, err, want)
+		}
+	}
+	if _, err := copied.Snapshot.Get(key(copied.Generation, 3)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("deleted row survived: %v", err)
+	}
+	if got, err := old.Snapshot.Get(key(old.Generation, 1)); err != nil || string(got) != "old" {
+		t.Fatalf("old pin was changed: %q %v", got, err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	wantReject := errors.New("invalid install")
+	if err := target.Publish(ctx, func(uint64, uint64, *tarp.Snapshot) error { return wantReject }); !errors.Is(err, wantReject) {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		if view.Lineage() != copied.Lineage() {
+			t.Fatalf("rejected publication changed lineage: %d", view.Lineage())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		if view.Lineage() != target.ID() || view.Lineage() == copied.Lineage() || copied.Lineage() != old.Lineage() {
+			t.Fatalf("explicit publication did not change lineage: old %d, copied %d, new %d", old.Lineage(), copied.Lineage(), view.Lineage())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCanceledSpillLeavesCommittedRowsUnchanged(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	baselineKey := func(gen uint64) []byte { return append(ServicePrefix(gen), 1) }
+	write := func(value string) error {
+		return db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+			w.Put(baselineKey(gen), []byte(value))
+			return nil
+		})
+	}
+	if err := write("committed"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	err = db.UpdateRows(request, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		absent := append(ServicePrefix(gen), 2)
+		for range tarp.MaxWriteBatchEntries {
+			w.Delete(absent)
+		}
+		w.Put(baselineKey(gen), []byte("unpublished"))
+		for i := range uint32(rowSortEntries + 1) {
+			w.Put(binary.BigEndian.AppendUint32(append(ServicePrefix(gen), 3), i), nil)
+		}
+		if plan, ok := w.(*rowUpdate); ok {
+			if plan.err != nil || len(plan.levels) == 0 {
+				t.Fatalf("expected scratch before cancellation: %v", plan.err)
+			}
+			cancel()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation returned %v", err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		if view.Generation != old.Generation || view.Revision != old.Revision || view.Lineage() != old.Lineage() {
+			t.Fatalf("canceled update selected a different cut: %+v", view)
+		}
+		got, err := view.Snapshot.Get(baselineKey(view.Generation))
+		if err != nil || string(got) != "committed" {
+			t.Fatalf("canceled update published a row: %q, %v", got, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := write("retry"); err != nil {
+		t.Fatal(err)
 	}
 }

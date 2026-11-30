@@ -24,7 +24,7 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 	var source *graphstore.ReadView
 	if c.storage != nil {
 		var err error
-		source, err = c.storage.db.Read()
+		source, err = c.storage.read()
 		if err != nil {
 			return c.storage.fence(err)
 		}
@@ -47,9 +47,9 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 		w.mu.Lock()
 		if source != nil && w.cold {
 			edge.HLC, edge.LastOrdinal = w.lastHLC, w.lastOrdinal
-			pending, _ := w.reader.(*pendingStoredEdgeReader[S, T])
+			reader := w.reader
 			w.mu.Unlock()
-			err := c.storage.streamColdEdge(ctx, chunk, rows, source, key, edge, now, pending)
+			err := c.storage.streamColdEdge(ctx, chunk, rows, source, key, edge, now, reader)
 			if err != nil && err != ctx.Err() {
 				err = c.storage.fence(err)
 			}
@@ -117,18 +117,27 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 
 // streamColdEdge copies a pinned bucket one Source at a time. The destination
 // remains hidden even when one bucket needs several durable staging chunks.
-func (s *storageResidency[S, T]) streamColdEdge(ctx context.Context, chunk *graphstore.GenerationBatch, rows *graphstore.Rows[S, T], source *graphstore.ReadView, key graphstore.EdgeKey[S], edge graphstore.Edge, now time.Time, pending *pendingStoredEdgeReader[S, T]) error {
+func (s *storageResidency[S, T]) streamColdEdge(ctx context.Context, chunk *graphstore.GenerationBatch, rows *graphstore.Rows[S, T], source *graphstore.ReadView, key graphstore.EdgeKey[S], edge graphstore.Edge, now time.Time, reader weightReader) error {
 	stored, found, err := s.rows.GetEdge(source.Snapshot, source.Generation, key)
 	if err != nil {
 		return err
 	}
-	if found && stored != edge || !found && (pending == nil || !pending.created) {
+	matches := found && stored == edge
+	switch pending := reader.(type) {
+	case *pendingStoredEdgeReader[S, T]:
+		matches = matches || !found && pending.created
+	case *pendingStoredResetReader[S, T]:
+		matches = found && edge == pending.after
+	}
+	if !matches {
 		return graphstore.ErrInvalidRow
 	}
-	if pending != nil {
+	if pending, ok := reader.(interface {
+		visitPinned(context.Context, *graphstore.ReadView, graphstore.Edge, bool, func(graphstore.SourceID, graphstore.Source) error) error
+	}); ok {
 		// Copy the applied postimage, including Sources whose deadlines have
-		// elapsed since Add. This matches the resident dirty-bucket path.
-		err := pending.visitPinned(ctx, source, edge, found, func(id graphstore.SourceID, value graphstore.Source) error {
+		// elapsed since application. This matches the resident dirty-bucket path.
+		err := pending.visitPinned(ctx, source, stored, found, func(id graphstore.SourceID, value graphstore.Source) error {
 			chunk.Check(rows.ReplaceSource(chunk, chunk.ID(), key, id, nil, &value))
 			return chunk.Err()
 		})

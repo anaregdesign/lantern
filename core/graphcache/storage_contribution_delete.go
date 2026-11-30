@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -201,4 +203,169 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 		}
 	}
 	return ctx.Err()
+}
+
+// AppliedContributionDeletes holds the committed preimages of the exact
+// identities accepted by a graph-first Delete. The applied Edge bucket can
+// contain unpublished effects from other origins and is never a row source.
+type AppliedContributionDeletes[S comparable, T any] struct {
+	storage                     *storageResidency[S, T]
+	lineage                     uint64
+	stamp                       hlc.Timestamp
+	expiration, applicationTime time.Time
+	buckets                     map[graphstore.EdgeKey[S]]map[graphstore.SourceID]appliedContributionSource
+}
+
+type appliedContributionSource struct {
+	source graphstore.Source
+	found  bool
+}
+
+func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
+	keys []EdgeContributionKey[S], stamp hlc.Timestamp, expiration, applicationTime time.Time,
+) (*AppliedContributionDeletes[S, T], error) {
+	if c.storage == nil {
+		return nil, errors.New("graphcache: applied contribution Delete requires bound storage")
+	}
+	if err := c.StorageError(); err != nil {
+		return nil, err
+	}
+	plan := &AppliedContributionDeletes[S, T]{
+		storage: c.storage, stamp: stamp, expiration: expiration, applicationTime: applicationTime,
+		buckets: make(map[graphstore.EdgeKey[S]]map[graphstore.SourceID]appliedContributionSource),
+	}
+	if len(keys) == 0 {
+		return plan, nil
+	}
+	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+		plan.lineage = view.Lineage()
+		for _, key := range keys {
+			edge := graphstore.EdgeKey[S]{Tail: key.Tail, Head: key.Head}
+			ids := plan.buckets[edge]
+			if ids == nil {
+				ids = make(map[graphstore.SourceID]appliedContributionSource)
+				plan.buckets[edge] = ids
+			}
+			id := graphstore.SourceID{ContribID: key.ContribID}
+			if _, exists := ids[id]; exists {
+				continue
+			}
+			before, found, err := c.storage.rows.GetSource(view.Snapshot, view.Generation, edge, id)
+			if err != nil {
+				return err
+			}
+			ids[id] = appliedContributionSource{source: before, found: found}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, c.storage.fence(err)
+	}
+	return plan, nil
+}
+
+// StoreRows stages a graph-first contribution Delete on the current commit
+// cut. A later committed replacement of the same identity is preserved during
+// retry. Other Sources and both endpoint rows are outside this operation.
+func (p *AppliedContributionDeletes[S, T]) StoreRows(
+	ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64,
+	_ StorageKeys[S],
+) error {
+	if fault := p.storage.fault.Load(); fault != nil {
+		return *fault
+	}
+	if len(p.buckets) == 0 {
+		return ctx.Err()
+	}
+	if err := p.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+		if view.Generation != generation || view.Lineage() != p.lineage {
+			return graphstore.ErrGenerationChanged
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for edge, ids := range p.buckets {
+		if err := p.storeBucket(ctx, rows, snapshot, batch, generation, edge, ids); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (p *AppliedContributionDeletes[S, T]) storeBucket(
+	ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64,
+	edge graphstore.EdgeKey[S], ids map[graphstore.SourceID]appliedContributionSource,
+) error {
+	removed := make(map[graphstore.SourceID]struct{})
+	for id, before := range ids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := p.storeFloor(rows, snapshot, batch, generation, edge, id); err != nil {
+			return err
+		}
+		if !before.found {
+			continue
+		}
+		source, found, err := rows.GetSource(snapshot, generation, edge, id)
+		if err != nil {
+			return err
+		}
+		if !found || !source.Equal(before.source) {
+			continue
+		}
+		if err := rows.ReplaceSource(batch, generation, edge, id, &source, nil); err != nil {
+			return err
+		}
+		removed[id] = struct{}{}
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	// A retained Source, even an expired one owned by GC, keeps its Edge
+	// header. Read only through the first survivor instead of hydrating.
+	for source, err := range rows.Sources(ctx, snapshot, generation, edge) {
+		if err != nil {
+			return err
+		}
+		if _, deleting := removed[source.ID]; !deleting {
+			return nil
+		}
+	}
+	header, present, err := rows.GetEdge(snapshot, generation, edge)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return fmt.Errorf("%w: contribution Delete found a Source without an Edge", graphstore.ErrInvalidRow)
+	}
+	if err := rows.DeleteEdge(batch, generation, edge); err != nil {
+		return err
+	}
+	floor := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: edge.Tail, Head: edge.Head}
+	old, _, err := rows.GetFloor(snapshot, generation, floor)
+	if err != nil || !old.HLC.Less(header.HLC) {
+		return err
+	}
+	return rows.PutFloor(batch, generation, floor, graphstore.Floor{HLC: header.HLC})
+}
+
+func (p *AppliedContributionDeletes[S, T]) storeFloor(
+	rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64,
+	edge graphstore.EdgeKey[S], id graphstore.SourceID,
+) error {
+	if !p.applicationTime.Before(p.expiration) {
+		return nil
+	}
+	key := contributionDeleteFloor(EdgeContributionKey[S]{Tail: edge.Tail, Head: edge.Head, ContribID: id.ContribID})
+	old, _, err := rows.GetFloor(snapshot, generation, key)
+	if err != nil {
+		return err
+	}
+	next, changed := (tombstoneEntry{ts: old.HLC, expiration: old.Expiration}).replace(p.stamp, p.expiration)
+	if !changed {
+		return nil
+	}
+	return storeFloor(rows, batch, generation, key, next)
 }

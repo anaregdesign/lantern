@@ -167,3 +167,70 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAppliedContributionDeleteRepairPreservesReplacementOfSameIdentity(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall, NodeID: hlc.NodeID{1}} }
+	key := EdgeContributionKey[string]{Tail: "tail", Head: "head", ContribID: ContribID{2}}
+	edge := graphstore.EdgeKey[string]{Tail: key.Tail, Head: key.Head}
+	id := graphstore.SourceID{ContribID: key.ContribID}
+	original := graphstore.Source{Weight: 2, HLC: stamp(1)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return errors.Join(
+			rows.PutEdge(writer, gen, edge, graphstore.Edge{}),
+			rows.ReplaceSource(writer, gen, edge, id, nil, &original),
+			rows.MarkSourceOrder(writer, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	deadline := now.Add(time.Second)
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	c.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return c.RestoreStorage(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	outcomes, plan, err := c.ApplyReplicatedEdgeContributionDeletes([]EdgeContributionKey[string]{key}, stamp(2), deadline)
+	if err != nil || !slices.Equal(outcomes, DeleteOutcomes{{Accepted: true, Existed: true}}) {
+		t.Fatalf("applied Delete = %v, %v", outcomes, err)
+	}
+	// The Delete is applied in RAM but its durable attempt is rejected.
+	// A new committed Source can reuse the identity after the D4 deadline.
+	now = deadline
+	replacement := graphstore.Source{Weight: 7, HLC: stamp(3)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.ReplaceSource(w, gen, edge, id, &original, &replacement)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snapshot *tarp.Snapshot, w graphstore.Writer) error {
+		return plan.StoreRows(ctx, rows, snapshot, w, gen, StorageKeys[string]{Contributions: []EdgeContributionKey[string]{key}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snapshot *tarp.Snapshot) error {
+		got, found, err := rows.GetSource(snapshot, gen, edge, id)
+		if err != nil || !found || !got.Equal(replacement) {
+			t.Fatalf("repair rewrote the replacement: %+v %t %v", got, found, err)
+		}
+		floor, found, err := rows.GetFloor(snapshot, gen, contributionDeleteFloor(key))
+		if err != nil || !found || floor.HLC != stamp(2) || !floor.Expiration.Equal(deadline) {
+			t.Fatalf("repair did not retain the originally applied deadline: %+v %t %v", floor, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

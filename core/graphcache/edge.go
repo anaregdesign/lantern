@@ -223,11 +223,17 @@ func (w *weight) addWithTTL(value float32, ttl time.Duration) {
 func (w *weight) putWithExpirationHLCMode(value float32, expiration time.Time, ts hlc.Timestamp, derivedAggregate bool, now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !resetWrite.admits(ts, w.lastHLC) || !w.editForResetLocked(ts, now) {
+	if !resetWrite.admits(ts, w.lastHLC) {
+		return false
+	}
+	reset := weightValue{value: value, expiration: expiration, hlc: ts, derivedAggregate: derivedAggregate}
+	if handled, applied := w.applyStoredLiveResetLocked(reset, now); handled {
+		return applied
+	}
+	if !w.editForResetLocked(ts, now) {
 		return false
 	}
 	w.retainAddsNewerThanLocked(ts)
-	reset := weightValue{value: value, expiration: expiration, hlc: ts, derivedAggregate: derivedAggregate}
 	w.values = append(w.values, reset)
 	w.changes.note(reset, false)
 	w.flushLockedAt(now)

@@ -422,3 +422,80 @@ func TestGraphFirstVertexDeleteStillAllowsIncompleteSearch(t *testing.T) {
 		t.Fatalf("Delete with incomplete Search did not publish: %v", err)
 	}
 }
+
+func TestDirtyPeerVertexDeleteDoesNotPublishRejectedSlot(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	rt, executor := newStagedGraphFirstVertexRuntime(t, dir)
+	executor.WithTombstoneTTL(time.Hour)
+	const victim, pendingKey = "committed-victim", "unpublished-vertex"
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: victim}}); err != nil {
+		t.Fatal(err)
+	}
+
+	owner, deleter := hlc.NodeID{0x45}, hlc.NodeID{0x46}
+	stamp := rt.clock.Now().WallNs
+	put := &pb.Mutation{Origin: owner[:], Seq: 1, Hlc: newHLC(stamp+2, owner), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: pendingKey, Value: &pb.Vertex_String_{String_: "not yet committed"},
+		}}},
+	}}
+	original := rt.tarp.stage
+	rejection := errors.New("reject newer peer Vertex Put")
+	rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: rejection}
+	}
+	putErr := executor.ApplyMutation(ctx, put)
+	rt.tarp.stage = original
+	if !errors.Is(putErr, rejection) || executor.LocalSeq(owner) != 0 {
+		t.Fatalf("peer Put = %v, seq %d", putErr, executor.LocalSeq(owner))
+	}
+
+	request := &pb.DeleteVerticesRequest{Keys: []string{victim, pendingKey, victim}}
+	deadline := time.Unix(0, stamp+1).Add(time.Minute)
+	del := &pb.Mutation{Origin: deleter[:], Seq: 1, Hlc: newHLC(stamp+1, deleter), TombstoneExpiration: timestamppb.New(deadline),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: request}}}
+	if err := executor.ApplyMutation(ctx, del); err != nil || executor.LocalSeq(deleter) != 1 || executor.LocalSeq(owner) != 0 {
+		t.Fatalf("peer Delete = %v, origins %d/%d", err, executor.LocalSeq(deleter), executor.LocalSeq(owner))
+	}
+	if _, exists := rt.graph.GetVertex(pendingKey); !exists {
+		t.Fatal("rejected Delete slot changed the applied view")
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, executor = newStagedGraphFirstVertexRuntime(t, dir)
+	if executor.LocalSeq(owner) != 0 || executor.LocalSeq(deleter) != 1 {
+		t.Fatalf("reopened origin positions %d/%d", executor.LocalSeq(owner), executor.LocalSeq(deleter))
+	}
+	for _, key := range request.Keys[:2] {
+		if v, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("reopened Vertex %q was unexpectedly present: %v, %v", key, v, err)
+		}
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		victimFloor := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: victim}
+		floor, found, err := rows.GetFloor(snap, gen, victimFloor)
+		if err != nil || !found || floor.HLC != hlcFromProto(del.Hlc) || !floor.Expiration.Equal(deadline) {
+			t.Fatalf("accepted Delete floor = %+v, %t, %v", floor, found, err)
+		}
+		victimFloor.Key = pendingKey
+		if _, found, err := rows.GetFloor(snap, gen, victimFloor); err != nil || found {
+			t.Fatalf("rejected Delete slot left a durable floor: %t, %v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.ApplyMutation(ctx, put); err != nil || executor.LocalSeq(owner) != 1 {
+		t.Fatalf("peer Put replay = %v, seq %d", err, executor.LocalSeq(owner))
+	}
+	got, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: pendingKey})
+	if err != nil || got.GetVertex().GetString_() != "not yet committed" {
+		t.Fatalf("peer Put replay payload = %v, %v", got, err)
+	}
+}
