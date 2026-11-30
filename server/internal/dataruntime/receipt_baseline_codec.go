@@ -21,6 +21,8 @@ type ReceiptBaselineGraphSource interface {
 	// slice is valid only until its yield returns.
 	BodyRecords(context.Context) iter.Seq2[[]byte, error]
 	Floors(context.Context, graphstore.FloorKind) iter.Seq2[*pb.SnapshotResponse, error]
+	// ContainsVertex verifies endpoint membership for logical-key Edges.
+	ContainsVertex(context.Context, string) (bool, error)
 	BodyCount() int
 	RetainsDanglingEdgeHistory() bool
 }
