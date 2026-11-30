@@ -22,14 +22,18 @@ type VertexMetadata struct {
 // GetVertexMetadata reports physical presence, including expired rows,
 // without loading the application payload.
 func (r *Rows[K, V]) GetVertexMetadata(snap *tarp.Snapshot, gen uint64, key K) (VertexMetadata, bool, error) {
+	return r.readVertexMetadata(snap, gen, key, nil)
+}
+
+func (r *Rows[K, V]) readVertexMetadata(snap *tarp.Snapshot, gen uint64, key K, charge func(int) error) (VertexMetadata, bool, error) {
 	physical, err := r.vertexKey(gen, vertexMetadataFamily, key)
 	if err != nil {
 		return VertexMetadata{}, false, err
 	}
-	return readRow(snap, physical, func(data []byte) (VertexMetadata, error) {
+	return readChargedRow(snap, physical, func(data []byte) (VertexMetadata, error) {
 		expiration, ts, err := parseVertexProjection(data)
 		return VertexMetadata{Expiration: expiration, HLC: ts}, err
-	})
+	}, charge)
 }
 
 func parseVertexProjection(data []byte) (time.Time, hlc.Timestamp, error) {

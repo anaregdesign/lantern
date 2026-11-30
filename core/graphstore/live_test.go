@@ -230,3 +230,66 @@ func TestEdgeSourceOrderCutTransitions(t *testing.T) {
 		t.Fatalf("required order accepted missing marker: %v", err)
 	}
 }
+
+func TestVertexLivenessChargesPinnedMetadata(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "vertex"
+	now := time.Unix(1, 0)
+	if err := db.UpdateRows(ctx, func(id uint64, _ *tarp.Snapshot, w Writer) error {
+		return rows.PutVertex(w, id, key, Vertex[string]{Value: "live payload"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	next, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Abort()
+	if err := next.Apply(func(id uint64, w Writer) error {
+		return rows.PutVertex(w, id, key, Vertex[string]{Value: "expired payload", Expiration: now})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Inspect(ctx, func(active, staged GenerationRows) error {
+		for _, tc := range []struct {
+			cut  GenerationRows
+			key  string
+			size int
+			live bool
+		}{
+			{active, key, metadataSize, true},
+			{staged, key, metadataSize, false},
+			{active, "missing", 0, false},
+		} {
+			physical, err := rows.vertexKey(tc.cut.ID(), vertexMetadataFamily, tc.key)
+			if err != nil {
+				return err
+			}
+			var charges []int
+			live, err := rows.HasVertexAtWithReadCharge(tc.cut, tc.key, now, func(bytes int) error {
+				charges = append(charges, bytes)
+				return nil
+			})
+			if err != nil || live != tc.live || len(charges) != 1 || charges[0] != len(physical)+tc.size {
+				t.Fatalf("generation %d key %q: live=%v charges=%v err=%v", tc.cut.ID(), tc.key, live, charges, err)
+			}
+		}
+		refused := errors.New("row charge refused")
+		live, err := rows.HasVertexAtWithReadCharge(active, key, now, func(int) error { return refused })
+		if live || !errors.Is(err, refused) {
+			t.Fatalf("refused charge: live=%v err=%v", live, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

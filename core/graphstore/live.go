@@ -9,7 +9,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
-	"github.com/anaregdesign/tarp"
 )
 
 // VertexAt reads through one pinned cut, keeping a live nil value distinct
@@ -35,21 +34,14 @@ func (r *Rows[K, V]) VertexAtWithReadCharge(view GenerationRows, key K, now time
 
 // HasVertexAt checks TTL from the row header without decoding the application
 // payload. It is used for keys-only scans and edge endpoint liveness.
-func (r *Rows[K, V]) HasVertexAt(snap *tarp.Snapshot, gen uint64, key K, now time.Time) (bool, error) {
-	return r.HasVertexAtWithReadCharge(snap, gen, key, now, nil)
+func (r *Rows[K, V]) HasVertexAt(view GenerationRows, key K, now time.Time) (bool, error) {
+	return r.HasVertexAtWithReadCharge(view, key, now, nil)
 }
 
 // HasVertexAtWithReadCharge charges only the Vertex metadata lookup.
-func (r *Rows[K, V]) HasVertexAtWithReadCharge(snap *tarp.Snapshot, gen uint64, key K, now time.Time, charge func(int) error) (bool, error) {
-	physical, err := r.vertexKey(gen, vertexMetadataFamily, key)
-	if err != nil {
-		return false, err
-	}
-	expiry, found, err := readChargedRow(snap, physical, func(data []byte) (time.Time, error) {
-		deadline, _, err := parseVertexProjection(data)
-		return deadline, err
-	}, charge)
-	return found && cache.IsLiveAt(expiry, now), err
+func (r *Rows[K, V]) HasVertexAtWithReadCharge(view GenerationRows, key K, now time.Time, charge func(int) error) (bool, error) {
+	meta, found, err := r.readVertexMetadata(view.snapshot, view.generation, key, charge)
+	return found && cache.IsLiveAt(meta.Expiration, now), err
 }
 
 type EdgeDetail = graph.EdgeDetail
@@ -68,7 +60,7 @@ func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, view GenerationRo
 	if err := ctx.Err(); err != nil {
 		return EdgeDetail{}, err
 	}
-	found, err := r.HasVertexAtWithReadCharge(view.snapshot, view.generation, key.Tail, now, charge)
+	found, err := r.HasVertexAtWithReadCharge(view, key.Tail, now, charge)
 	if err != nil || !found {
 		return EdgeDetail{}, err
 	}
@@ -91,7 +83,7 @@ func (r *Rows[K, V]) EdgeAtFromLiveEndpoint(ctx context.Context, view Generation
 		other = key.Tail
 	}
 	if other != live {
-		found, err := r.HasVertexAtWithReadCharge(view.snapshot, view.generation, other, now, charge)
+		found, err := r.HasVertexAtWithReadCharge(view, other, now, charge)
 		if err != nil || !found {
 			return result, err
 		}

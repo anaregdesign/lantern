@@ -127,7 +127,7 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 		if remaining > 0 {
 			return false, nil
 		}
-		return rows.HasVertexAt(cut.Snapshot, cut.Generation, key, now)
+		return rows.HasVertexAt(cut.Rows(), key, now)
 	}
 	edges := rows.FoldedEdges(ctx, cut.Rows(), prefix, now)
 	if scope != nil {

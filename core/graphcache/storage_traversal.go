@@ -640,7 +640,7 @@ func (r *StoredTraversal[V]) Degree(ctx context.Context, prefix string, k int, d
 			if err != nil {
 				return nil, err
 			}
-			present, err := r.rows.HasVertexAtWithReadCharge(r.cut.Snapshot, r.cut.Generation, tail, r.now, r.chargeStorageRow)
+			present, err := r.rows.HasVertexAtWithReadCharge(r.cut.Rows(), tail, r.now, r.chargeStorageRow)
 			if err != nil {
 				return nil, err
 			}
