@@ -2,6 +2,7 @@ package search
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -306,7 +307,63 @@ func (p *diskAdvancePlan) orderedChanges() iter.Seq2[diskAdvanceChange, error] {
 				}
 			}
 		}
+		for change, err := range p.newForwardRows() {
+			if !yield(change, err) || err != nil {
+				return
+			}
+		}
 		planned(keys[split:])
+	}
+}
+
+// newForwardRows emits the new forward family in ordered tuple order.
+// The advance owns the normalized overlay postings. Only references are
+// sorted here, after all the per-term rewrite scratch has been released.
+func (p *diskAdvancePlan) newForwardRows() iter.Seq2[diskAdvanceChange, error] {
+	return func(yield func(diskAdvanceChange, error) bool) {
+		type ref struct {
+			token   Token
+			posting *diskPosting
+		}
+		var n int
+		for _, term := range p.query.overlay.terms {
+			n += len(term.postings)
+		}
+		// A token (string header and class) and posting pointer use at most
+		// 32 bytes per reference on supported architectures.
+		if err := p.reserve(32 * n); err != nil {
+			yield(diskAdvanceChange{}, err)
+			return
+		}
+		refs := make([]ref, 0, n)
+		for token, term := range p.query.overlay.terms {
+			for i := range term.postings {
+				refs = append(refs, ref{token, &term.postings[i]})
+			}
+		}
+		slices.SortFunc(refs, func(a, b ref) int {
+			if a.posting.id != b.posting.id {
+				return cmp.Compare(a.posting.id, b.posting.id)
+			}
+			if a.token.Class != b.token.Class {
+				return cmp.Compare(a.token.Class, b.token.Class)
+			}
+			return cmp.Compare(a.token.Term, b.token.Term)
+		})
+		for _, r := range refs {
+			key := diskKey(p.footer.Base, diskForwardRow, r.posting.id, uint8(r.token.Class), r.token.Term)
+			row := diskAdvanceRow{value: encodeDiskPosting(nil, *r.posting)}
+			size := 64 + len(key) + len(row.value)
+			if err := p.reserve(size); err != nil {
+				yield(diskAdvanceChange{}, err)
+				return
+			}
+			more := yield(diskAdvanceChange{key: key, diskAdvanceRow: row}, nil)
+			p.bytes -= size
+			if !more {
+				return
+			}
+		}
 	}
 }
 

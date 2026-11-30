@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -269,4 +270,47 @@ func TestAdvanceDiskBaseStreamsForwardDeletes(t *testing.T) {
 	if oldRows != 0 || newRows != len(docs)*(len(terms)+1) {
 		t.Fatalf("forward rows on the published cut: %d old, %d new", oldRows, newRows)
 	}
+}
+
+func TestAdvanceNewForwardRowsOrderAndBudget(t *testing.T) {
+	// Include all tuple components that can distinguish two forward rows.
+	// The NUL extension comes immediately after its exact term.
+	terms := map[Token]*diskOverlayTerm{
+		{Term: "a", Class: ClassGram}:     {postings: []diskPosting{{id: 1}, {id: 257}}},
+		{Term: "a\x00", Class: ClassWord}: {postings: []diskPosting{{id: 1}}},
+		{Term: "a", Class: ClassWord}:     {postings: []diskPosting{{id: 1}, {id: 256}}},
+	}
+	p := diskAdvancePlan{query: &diskQuery{overlay: diskQueryOverlay{terms: terms}}, footer: diskFooter{Base: 7}}
+	type row struct{ key, value []byte }
+	var want []row
+	for tok, term := range terms {
+		for i := range term.postings {
+			posting := &term.postings[i]
+			posting.frequency[FieldValue] = 1
+			posting.positions[FieldValue] = 1
+			posting.inline[FieldValue] = []byte{byte(posting.id)}
+			want = append(want, row{diskKey(7, diskForwardRow, posting.id, uint8(tok.Class), tok.Term), encodeDiskPosting(nil, *posting)})
+		}
+	}
+	slices.SortFunc(want, func(a, b row) int { return bytes.Compare(a.key, b.key) })
+	var i int
+	for change, err := range p.newForwardRows() {
+		if err != nil || i >= len(want) || change.remove || !bytes.Equal(change.key, want[i].key) || !bytes.Equal(change.value, want[i].value) {
+			t.Fatalf("forward row %d = %+v, %v", i, change, err)
+		}
+		i++
+	}
+	if i != len(want) {
+		t.Fatalf("emitted %d forward rows, want %d", i, len(want))
+	}
+	// The reference index fits exactly. Its first encoded row must also fit
+	// before the publisher can use it in a batch.
+	p.bytes = diskBuildBatchBytes - 32*len(want)
+	for change, err := range p.newForwardRows() {
+		if !errors.Is(err, ErrBudgetExceeded) || change.key != nil {
+			t.Fatalf("expected working-row budget refusal, got %+v, %v", change, err)
+		}
+		return
+	}
+	t.Fatal("missing forward row budget refusal")
 }
