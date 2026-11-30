@@ -7,7 +7,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/tarp"
 )
 
 // DeleteByPrefixFromCommittedCut selects the exact bounded victims on the
@@ -39,9 +38,9 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 	now := time.Now()
 	var keys []S
 	var candidates uint64
-	err := c.storage.db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		for interval := range scope.Ranges(prefix, false, false) {
-			for row, err := range c.storage.rows.LiveVertexRange(ctx, snap, gen, interval.Lower, interval.Upper, nil, false, true, now) {
+			for row, err := range c.storage.rows.LiveVertexRange(ctx, view.Rows(), interval.Lower, interval.Upper, nil, false, true, now) {
 				if err != nil {
 					return err
 				}
@@ -53,7 +52,7 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 						meta:    graphstore.VertexMetadata{Expiration: row.Vertex.Expiration, HLC: row.Vertex.HLC},
 						present: true,
 					}
-					before, err := c.storage.readVertexFloors(snap, gen, row.Key, withoutFloors)
+					before, err := c.storage.readVertexFloors(view.Snapshot, view.Generation, row.Key, withoutFloors)
 					if err != nil {
 						return err
 					}
@@ -117,9 +116,9 @@ func (c *GraphCache[S, T]) walkVertexPrefix(ctx context.Context, prefix, after s
 
 func (c *GraphCache[S, T]) walkStoredVertexKeys(ctx context.Context, prefix, after string, inclusive, reverse, edges bool, visit func(S) bool) {
 	scope := queryViewFromContext(ctx)
-	err := c.storage.db.WithCommittedSnapshot(func(g uint64, snap *tarp.Snapshot) error {
+	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		for interval := range scope.RangesFrom(prefix, RangeCursor{Key: after, Inclusive: inclusive}, edges, reverse) {
-			for key, err := range c.storage.rows.VertexKeysRange(ctx, snap, g, interval.Lower, interval.Upper, nil, reverse) {
+			for key, err := range c.storage.rows.VertexKeysRange(ctx, view.Rows(), interval.Lower, interval.Upper, nil, reverse) {
 				if err != nil {
 					return err
 				}
@@ -144,7 +143,7 @@ func (c *GraphCache[S, T]) walkStoredTailHeads(ctx context.Context, tail S, tail
 	remaining := true
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		for bounds := range scope.RangesFrom(prefix, RangeCursor{Key: after}, true, false) {
-			for head, err := range c.storage.rows.EdgeHeadsRange(ctx, view.Snapshot, view.Generation, tail, bounds.Lower, bounds.Upper, nil) {
+			for head, err := range c.storage.rows.EdgeHeadsRange(ctx, view.Rows(), tail, bounds.Lower, bounds.Upper, nil) {
 				if err != nil {
 					return err
 				}

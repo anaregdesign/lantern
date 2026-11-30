@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
@@ -371,11 +372,11 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 	}
 	if !retainDangling {
 		for _, endpoint := range [...]S{entry.Key.Tail, entry.Key.Head} {
-			live, err := c.storage.rows.HasVertexAt(snap, gen, endpoint, now)
+			meta, found, err := c.storage.rows.GetVertexMetadata(snap, gen, endpoint)
 			if err != nil {
 				return structuralEdgeLive, err
 			}
-			if !live {
+			if !found || !cache.IsLiveAt(meta.Expiration, now) {
 				return structuralEdgeDangling, nil
 			}
 		}

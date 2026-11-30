@@ -103,7 +103,7 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 	live := make(map[string]struct{})
 	scope := graphcache.AdmittedQueryView(ctx)
 	for interval := range scope.Ranges(prefix, false, false) {
-		for row, err := range rows.LiveVertexRange(ctx, cut.Snapshot, cut.Generation, interval.Lower, interval.Upper, nil, false, false, now) {
+		for row, err := range rows.LiveVertexRange(ctx, cut.Rows(), interval.Lower, interval.Upper, nil, false, false, now) {
 			if err != nil {
 				return graphReadError(err)
 			}
@@ -127,7 +127,7 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 		if remaining > 0 {
 			return false, nil
 		}
-		return rows.HasVertexAt(cut.Snapshot, cut.Generation, key, now)
+		return rows.HasVertexAt(cut.Rows(), key, now)
 	}
 	edges := rows.FoldedEdges(ctx, cut.Rows(), prefix, now)
 	if scope != nil {

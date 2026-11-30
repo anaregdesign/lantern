@@ -203,7 +203,7 @@ func (r *StoredTraversal[V]) outgoingRanges(ctx context.Context, tail string, ra
 	return func(yield func(graphstore.FoldedEdge[string], error) bool) {
 		var zero graphstore.FoldedEdge[string]
 		for interval := range ranges {
-			for head, err := range r.rows.EdgeHeadsRange(ctx, r.cut.Snapshot, r.cut.Generation, tail, interval.Lower, interval.Upper, nil) {
+			for head, err := range r.rows.EdgeHeadsRange(ctx, r.cut.Rows(), tail, interval.Lower, interval.Upper, nil) {
 				if err == nil {
 					err = r.chargeStorageRow(len(tail) + len(head))
 				}
@@ -633,14 +633,14 @@ func (r *StoredTraversal[V]) Degree(ctx context.Context, prefix string, k int, d
 	}
 	ranking := degreeRanking[string]{limit: k, weighted: weighted, keyBytes: func(key string) string { return key }}
 	for interval := range r.scope.Ranges(prefix, false, false) {
-		for tail, err := range r.rows.VertexKeysRange(ctx, r.cut.Snapshot, r.cut.Generation, interval.Lower, interval.Upper, nil, false) {
+		for tail, err := range r.rows.VertexKeysRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, false) {
 			if err == nil {
 				err = r.chargeStorageRow(len(tail))
 			}
 			if err != nil {
 				return nil, err
 			}
-			present, err := r.rows.HasVertexAtWithReadCharge(r.cut.Snapshot, r.cut.Generation, tail, r.now, r.chargeStorageRow)
+			present, err := r.rows.HasVertexAtWithReadCharge(r.cut.Rows(), tail, r.now, r.chargeStorageRow)
 			if err != nil {
 				return nil, err
 			}

@@ -69,13 +69,13 @@ func TestStorageChunkStagesVertexPairsAndLargeRow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	check := func(snap *tarp.Snapshot, gen uint64, key, want string) {
+	check := func(view *graphstore.ReadView, key, want string) {
 		t.Helper()
-		got, found, err := rows.GetVertex(snap, gen, key)
+		got, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
 		if err != nil || !found || got.Value != want {
 			t.Fatalf("Vertex %q: length=%d, found=%t, err=%v; want %d matching bytes", key, len(got.Value), found, err, len(want))
 		}
-		if live, err := rows.HasVertexAt(snap, gen, key, time.Time{}); err != nil || !live {
+		if live, err := rows.HasVertexAt(view.Rows(), key, time.Time{}); err != nil || !live {
 			t.Fatalf("Vertex projection %q: live=%t, err=%v", key, live, err)
 		}
 	}
@@ -87,7 +87,7 @@ func TestStorageChunkStagesVertexPairsAndLargeRow(t *testing.T) {
 	if before.Generation == target.ID() || before.Revision != 1 {
 		t.Fatalf("staging changed the active cut: generation=%d, revision=%d", before.Generation, before.Revision)
 	}
-	check(before.Snapshot, before.Generation, "a", "active")
+	check(before, "a", "active")
 	if _, found, err := rows.GetVertex(before.Snapshot, before.Generation, "large"); err != nil || found {
 		t.Fatalf("hidden Vertex visible before publication: found=%t, err=%v", found, err)
 	}
@@ -104,10 +104,10 @@ func TestStorageChunkStagesVertexPairsAndLargeRow(t *testing.T) {
 		t.Fatalf("unexpected published cut: generation=%d, revision=%d", after.Generation, after.Revision)
 	}
 	for _, key := range []string{"a", "b", "c", "d"} {
-		check(after.Snapshot, after.Generation, key, payload)
+		check(after, key, payload)
 	}
-	check(after.Snapshot, after.Generation, "large", large)
-	check(before.Snapshot, before.Generation, "a", "active")
+	check(after, "large", large)
+	check(before, "a", "active")
 }
 
 func TestWriteStorageGenerationStagesIncomingEdgeIndex(t *testing.T) {
