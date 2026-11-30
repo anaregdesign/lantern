@@ -130,6 +130,10 @@ def preflight(storage):
     if system == "Linux":
         proc = Path("/proc")
         try:
+            affinity = sorted(os.sched_getaffinity(0))
+            result["process_affinity"] = affinity
+            if len(affinity) < CPUS:
+                problems.append("the workload process must have affinity to at least 8 CPUs")
             memtotal = next(line for line in (proc / "meminfo").read_text().splitlines() if line.startswith("MemTotal:"))
             result["host_memory_kib"] = int(memtotal.split()[1])
             if result["host_memory_kib"] * 1024 < MEMORY_BYTES:

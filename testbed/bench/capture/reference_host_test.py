@@ -89,6 +89,14 @@ class ReferenceHostTest(unittest.TestCase):
             reference_host.collect_storage(data, sysfs, missing)
             self.assertTrue(any("local PCIe NVMe" in problem for problem in missing), missing)
 
+    def test_linux_probe_rejects_process_affinity_below_the_profile(self):
+        with patch.object(reference_host.platform, "system", return_value="Linux"), \
+                patch.object(reference_host.os, "sched_getaffinity", return_value={0, 1, 2, 3}, create=True):
+            report = reference_host.preflight([])
+        self.assertEqual(report["process_affinity"], [0, 1, 2, 3])
+        self.assertIn("the workload process must have affinity to at least 8 CPUs", report["problems"])
+        self.assertFalse(report["eligible"])
+
     def test_non_linux_probe_returns_failure_evidence(self):
         with patch.object(reference_host.platform, "system", return_value="Darwin"):
             report = reference_host.preflight([Path("/tmp")])
