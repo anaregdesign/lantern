@@ -354,7 +354,7 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 			}
 			return graphApplyResult{opName: "DeleteVertex", walOp: effect}, nil
 		} else {
-			s.cache.DeleteVertices([]string{op.DeleteVertex.GetKey()})
+			s.mutations.DeleteVertices([]string{op.DeleteVertex.GetKey()})
 			effect, err := newGraphDeleteEffectEnvelope(m, []int{0})
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
@@ -374,7 +374,7 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 			}
 			return graphApplyResult{opName: "DeleteVertices", walOp: effect}, nil
 		} else {
-			s.cache.DeleteVertices(op.DeleteVertices.GetKeys())
+			s.mutations.DeleteVertices(op.DeleteVertices.GetKeys())
 			effect, err := newGraphDeleteEffectEnvelope(m, allAcceptedIndexes(len(op.DeleteVertices.GetKeys())))
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
@@ -388,7 +388,7 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 			return graphApplyResult{}, nil
 		}
 		// Put barriers fence older adds even when Delete tombstones are disabled.
-		results := s.cache.AddEdgesWithExpirationContribHLC(items, ts)
+		results := s.mutations.AddEdgesWithExpirationContribHLC(items, ts)
 		if useTomb && s.onTombstoneClampReject != nil {
 			for range results.RejectedCount() {
 				s.onTombstoneClampReject()
@@ -405,7 +405,7 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 		if e == nil {
 			return graphApplyResult{}, nil
 		}
-		outcomes := s.cache.PutEdgesWithExpirationHLCOutcomes([]graphcache.EdgeItem[string]{{
+		outcomes := s.mutations.PutEdgesWithExpirationHLCOutcomes([]graphcache.EdgeItem[string]{{
 			NoEndpointCreation: m.GetOp().GetNoEndpointCreation(),
 			Tail:               e.GetTail(), Head: e.GetHead(), Weight: e.GetWeight(),
 			Expiration: prototime.Expiration(e.GetExpiration()),
@@ -437,7 +437,7 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 				Expiration:         prototime.Expiration(e.GetExpiration()),
 			})
 		}
-		outcomes := s.cache.PutEdgesWithExpirationHLCOutcomes(items, ts)
+		outcomes := s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts)
 		if useTomb && s.onTombstoneClampReject != nil {
 			for _, outcome := range outcomes {
 				if outcome == graphcache.PutOutcomeSuperseded {
@@ -477,7 +477,7 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: ReplicatedPutEdge entry has no outcome"))
 			}
 		}
-		outcomes := s.cache.PutEdgesWithExpirationHLCOutcomes(items, ts)
+		outcomes := s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts)
 		if useTomb && s.onTombstoneClampReject != nil {
 			for _, outcome := range outcomes {
 				if outcome == graphcache.PutOutcomeSuperseded {
@@ -495,14 +495,14 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 	case *pb.MutationOp_DeleteEdge:
 		k := op.DeleteEdge
 		if useTomb {
-			rows := s.cache.DeleteEdgesHLCDecisions([]graphcache.EdgeKey[string]{{Tail: k.GetTail(), Head: k.GetHead()}}, ts, tombExp)
+			rows := s.mutations.DeleteEdgesHLCDecisions([]graphcache.EdgeKey[string]{{Tail: k.GetTail(), Head: k.GetHead()}}, ts, tombExp)
 			effect, err := newGraphDeleteEffectEnvelope(m, rows.AcceptedIndexes())
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 			}
 			return graphApplyResult{opName: "DeleteEdge", walOp: effect}, nil
 		} else {
-			s.cache.DeleteEdges([]graphcache.EdgeKey[string]{{Tail: k.GetTail(), Head: k.GetHead()}})
+			s.mutations.DeleteEdges([]graphcache.EdgeKey[string]{{Tail: k.GetTail(), Head: k.GetHead()}})
 			effect, err := newGraphDeleteEffectEnvelope(m, []int{0})
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
@@ -517,14 +517,14 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 			keys = append(keys, graphcache.EdgeKey[string]{Tail: e.GetTail(), Head: e.GetHead()})
 		}
 		if useTomb {
-			rows := s.cache.DeleteEdgesHLCDecisions(keys, ts, tombExp)
+			rows := s.mutations.DeleteEdgesHLCDecisions(keys, ts, tombExp)
 			effect, err := newGraphDeleteEffectEnvelope(m, rows.AcceptedIndexes())
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 			}
 			return graphApplyResult{opName: "DeleteEdges", walOp: effect}, nil
 		} else {
-			s.cache.DeleteEdges(keys)
+			s.mutations.DeleteEdges(keys)
 			effect, err := newGraphDeleteEffectEnvelope(m, allAcceptedIndexes(len(keys)))
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
@@ -541,7 +541,7 @@ func (s *Executor) applyMutationGraph(m *pb.Mutation) (graphApplyResult, error) 
 			return graphApplyResult{}, connect.NewError(connect.CodeFailedPrecondition,
 				errors.New("replication contribution Delete requires D4 tombstone retention"))
 		}
-		rows, err := s.cache.DeleteEdgeContributionsHLCDecisions(keys, ts, tombExp)
+		rows, err := s.mutations.DeleteEdgeContributionsHLCDecisions(keys, ts, tombExp)
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
 		}

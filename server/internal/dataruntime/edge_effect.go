@@ -40,7 +40,7 @@ func (s *Executor) applyLocalEdgeAdd(items []graphcache.EdgeItem[string], ts hlc
 	if s.dataAuthorization {
 		admission = &graphcache.WriteAdmission{RequireLiveEndpoints: true}
 	}
-	return s.cache.AddEdgesWithAdmission(items, ts, admission)
+	return s.mutations.AddEdgesWithAdmission(items, ts, admission)
 }
 
 func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, error) {
@@ -61,7 +61,7 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 		}
 		return results, nil
 	}
-	results, err = s.cache.AddEdgesWithAdmission(items, ts, admission)
+	results, err = s.mutations.AddEdgesWithAdmission(items, ts, admission)
 	if err != nil {
 		return nil, writeError(err)
 	}

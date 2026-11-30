@@ -782,32 +782,6 @@ func (f *fakeBackend) DeleteEdgesByPrefixKeysWithPreflight(ctx context.Context, 
 // Compile-time check that fakeBackend really satisfies Backend.
 var _ Backend = (*fakeBackend)(nil)
 
-// Replicated-write entry points (#182). The fake mirrors the production
-// semantics with a minimal in-memory model so service-level tests that
-// touch ApplyMutation can run against the fake without spinning up a
-// real GraphCache. It does not enforce HLC/ContribID dedup — tests that
-// care about convergence use the real backend.
-func (f *fakeBackend) AddEdgeWithExpirationContrib(tail, head string, w float32, _ time.Time, _ graphcache.ContribID) bool {
-	if f.edges[tail] == nil {
-		f.edges[tail] = map[string]float32{}
-	}
-	f.edges[tail][head] += w
-	return true
-}
-
-func (f *fakeBackend) PutVertexWithExpirationHLC(key string, value *pb.Vertex, _ time.Time, _ hlc.Timestamp) bool {
-	f.vertices[key] = value
-	return true
-}
-
-func (f *fakeBackend) PutEdgeWithExpirationHLC(tail, head string, w float32, _ time.Time, _ hlc.Timestamp) bool {
-	if f.edges[tail] == nil {
-		f.edges[tail] = map[string]float32{}
-	}
-	f.edges[tail][head] = w
-	return true
-}
-
 // batch HLC siblings driven by the LOCAL write path when replication is
 // enabled. The fake collapses the HLC bookkeeping into the non-HLC batch
 // siblings so the existing call counters and captured items stay observable
@@ -849,21 +823,9 @@ func (f *fakeBackend) PutEdgesWithExpirationHLCOutcomesChecked(items []graphcach
 	return f.PutEdgesWithExpirationHLCOutcomes(items, ts), nil
 }
 
-func (f *fakeBackend) ApplyVertexCausalBarrierHLC(key string, _ hlc.Timestamp) bool {
-	return f.DeleteVertices([]string{key}) > 0
-}
-
-func (f *fakeBackend) ApplyEdgeCausalBarrierHLC(tail, head string, _ hlc.Timestamp) bool {
-	return f.DeleteEdges([]graphcache.EdgeKey[string]{{Tail: tail, Head: head}}) > 0
-}
-
 // Tombstone-aware entry points (#183). The fake intentionally collapses
 // the tombstone bookkeeping into the underlying delete; service-level
 // tests that exercise tombstone semantics use the real backend.
-func (f *fakeBackend) AddEdgeWithExpirationContribHLC(tail, head string, w float32, exp time.Time, c graphcache.ContribID, _ hlc.Timestamp) bool {
-	return f.AddEdgeWithExpirationContrib(tail, head, w, exp, c)
-}
-
 func (f *fakeBackend) DeleteVertexHLC(key string, _ hlc.Timestamp, _ time.Time) bool {
 	return f.DeleteVertices([]string{key}) > 0
 }

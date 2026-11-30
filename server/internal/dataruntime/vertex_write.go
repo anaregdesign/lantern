@@ -35,16 +35,16 @@ func (s *Executor) putVertexBatchAtCut(items []graphcache.VertexItem[string, *pb
 		return graph.PutVerticesFromCommittedCut(context.Background(), items, ts, ifAbsent, admission)
 	}
 	if ifAbsent {
-		return s.cache.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items, ts, admission)
+		return s.mutations.PutVerticesWithExpirationIfAbsentHLCOutcomesChecked(items, ts, admission)
 	}
-	return s.cache.PutVerticesWithExpirationHLCOutcomesChecked(items, ts, admission)
+	return s.mutations.PutVerticesWithExpirationHLCOutcomesChecked(items, ts, admission)
 }
 
 func (s *Executor) applyVertexPutsAtCut(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp) ([]graphcache.PutOutcome, error) {
 	if graph := s.cleanStoredGraphLocked(); graph != nil {
 		return graph.ApplyVertexPutsFromCommittedCut(context.Background(), items, ts)
 	}
-	return s.cache.PutVerticesWithExpirationHLCOutcomes(items, ts), nil
+	return s.mutations.PutVerticesWithExpirationHLCOutcomes(items, ts), nil
 }
 
 func (s *Executor) deleteVertexBatchAtCut(keys []string, ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, error) {
@@ -52,9 +52,9 @@ func (s *Executor) deleteVertexBatchAtCut(keys []string, ts hlc.Timestamp, expir
 		return graph.DeleteVerticesFromCommittedCut(context.Background(), keys, ts, expiration, local)
 	}
 	if local {
-		return s.cache.DeleteVerticesHLCDecisionsChecked(keys, ts, expiration)
+		return s.mutations.DeleteVerticesHLCDecisionsChecked(keys, ts, expiration)
 	}
-	return s.cache.DeleteVerticesHLCDecisions(keys, ts, expiration), nil
+	return s.mutations.DeleteVerticesHLCDecisions(keys, ts, expiration), nil
 }
 
 // localVertexWALApproval binds Search admission to the exact owned local
