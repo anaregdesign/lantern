@@ -217,6 +217,9 @@ func (p *diskAdvancePlan) diskPosting(token Token, input diskPosting) (diskPosti
 		if len(positions) <= diskInlinePositions {
 			packed := packPositions(positions)
 			if len(packed) <= diskInlinePositions {
+				if err := p.reserve(cap(packed)); err != nil {
+					return diskPosting{}, err
+				}
 				posting.inline[field] = packed
 				continue
 			}
@@ -229,8 +232,7 @@ func (p *diskAdvancePlan) diskPosting(token Token, input diskPosting) (diskPosti
 			}
 		}
 	}
-	key := diskKey(p.footer.Base, diskForwardRow, posting.id, uint8(token.Class), token.Term)
-	return posting, p.row(key, encodeDiskPosting(nil, posting), false)
+	return posting, p.query.work.check()
 }
 
 func (p *diskAdvancePlan) appendPostings(token Token, term *diskTermRewrite, added *diskOverlayTerm, meta *diskTermValue) error {
@@ -249,11 +251,15 @@ func (p *diskAdvancePlan) appendPostings(token Token, term *diskTermRewrite, add
 		}
 	}
 	var pending []diskPosting
-	for _, source := range added.postings {
-		posting, err := p.diskPosting(token, source)
+	for i := range added.postings {
+		posting, err := p.diskPosting(token, added.postings[i])
 		if err != nil {
 			return err
 		}
+		// Keep the normalized value for its forward row. The term block and
+		// the forward index now share the inline bytes; external position
+		// chunks have already been planned.
+		added.postings[i] = posting
 		if posting.id <= previous {
 			return diskInvalid("unordered appended document ID")
 		}
