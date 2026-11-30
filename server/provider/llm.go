@@ -1,14 +1,8 @@
-// Package provider: llm.go wires the core/llm backends into the server's
-// DI graph (#828, follow-up to #818). LANTERN_LLM_* env config selects a
-// provider and auth mode; the result is a type-erased *LLMEngine that
-// google/wire can carry (wire cannot take type parameters), and the
-// generic BindLLM[T] adapter mints a concrete llm.Model[T] per call site —
-// the same workaround the GraphCache[string, *Vertex] binding uses.
+// Package provider: llm.go prepares the core/llm backends for Server startup
+// (#828). LANTERN_LLM_* selects a backend and auth mode. The adapter
+// BindLLM[T] binds the engine to an llm.Model[T] at each call site.
 //
-// LANTERN_LLM_PROVIDER=disabled (the default) yields a nil *LLMEngine and
-// wire still composes: nil-Engine is a first-class state, not an error.
-// No service handler consumes the Engine yet — the scope here is wiring
-// only; the first consumer arrives with a future feature.
+// LANTERN_LLM_PROVIDER=disabled (the default) yields a nil *LLMEngine.
 package provider
 
 import (
@@ -86,13 +80,12 @@ func loadLLMConfig(reader *envconfig.Reader) LLMConfig {
 	}
 }
 
-// NewLLMConfig is the wire selector for the LANTERN_LLM_* slice.
+// NewLLMConfig returns the LANTERN_LLM_* slice.
 func NewLLMConfig(c *Config) LLMConfig { return c.LLM }
 
-// LLMEngine is the type-erased, provider-bound handle the wire graph
-// carries. It captures exactly one constructed backend client plus the
-// shared knobs; BindLLM turns it into a concrete llm.Model[T] per call
-// site. A nil *LLMEngine means LANTERN_LLM_PROVIDER=disabled.
+// LLMEngine is the type-erased, provider-bound handle used at startup. It
+// captures one backend client and its settings. BindLLM supplies a concrete
+// llm.Model[T] per call site. A nil *LLMEngine means LANTERN_LLM_PROVIDER=disabled.
 type LLMEngine struct {
 	provider  string
 	openai    *openai.Client
@@ -108,9 +101,8 @@ func (e *LLMEngine) Provider() string {
 	return e.provider
 }
 
-// NewLLMEngine builds the engine from config. disabled → (nil, nil) so the
-// wire graph composes without an LLM; any other provider constructs its
-// client eagerly (fail-fast at boot for malformed config), including the
+// NewLLMEngine builds the engine from config. Disabled returns (nil, nil).
+// Other providers construct their clients eagerly during startup, including the
 // injectable-auth http.Client when Auth is not api-key.
 func NewLLMEngine(cfg LLMConfig) (*LLMEngine, error) {
 	switch cfg.Provider {
@@ -211,8 +203,7 @@ func llmAuthHTTPClient(cfg LLMConfig) (*http.Client, error) {
 // BindLLM mints a concrete llm.Model[T] from the type-erased engine: T
 // fixes the structured-output schema, instruction the task framing, and
 // effort ("minimal"|"low"|"medium"|"high"; "" = provider default) the
-// reasoning depth. Generic, so it lives OUTSIDE the wire graph — call
-// sites bind their own T against the injected engine.
+// reasoning depth. Call sites bind their own T against the supplied engine.
 //
 // A nil engine returns ErrLLMDisabled so features degrade explicitly
 // rather than nil-panicking at Generate time.

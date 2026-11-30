@@ -14,8 +14,8 @@ Lantern is a Tarp-backed graph KVS ("key-vertex-store") served over Connect/HTTP
 go build -v ./...                # build (same as CI)
 go test ./...                    # tests — root module only, does NOT span submodules
 go test -run TestName ./path/to/pkg  # single test (run from the owning module)
-go generate ./...                # regenerate wire_gen.go AND pb/ stubs (zero-install)
-make wire                        # just wire: cd server && go tool wire ./cmd
+go generate ./...                # regenerate pb/ stubs (zero-install)
+make envdoc                      # regenerate docs/env.md
 make proto                       # just buf generate (never pass --clean)
 make lint                        # golangci-lint (same as CI Lint job)
 go run ./server/cmd              # start the server (:6380)
@@ -29,7 +29,7 @@ run the affected unit tests. The default base is the fetched `origin/main`:
 python3 -B .github/scripts/local_gate_session.py "$PWD" ../affected-evidence-new
 ```
 
-Use `--full` for the complete 79-step plan. Policy
+Use `--full` for the complete 78-step plan. Policy
 adoption must use the previous full contract on its own final source. Eligible
 pure prose retains its explicit path. Omitted families are NOT_SELECTED, never
 passed or carried. Hosted exact-merge functional-validation/module coverage/boundary configured-source-integration remain blocking.
@@ -61,12 +61,13 @@ Multi-module Go workspace ([go.work](go.work)); dependency direction is a DAG wi
 | `pb/` | Generated protobuf + Connect-Go stubs (from `proto/` via buf). **Never hand-edit.** | (leaf) |
 | `core/` | Reusable graph/cache/collections/concurrency/NLP building blocks | (leaf) |
 | `sdks/go/` | Go client SDK (package name `client`) | `pb` only — never `core`/`server` |
-| `server/` | Connect server, DI via google/wire | `pb` + `core` only — **never the client SDK** |
+| `server/` | Connect server, explicit constructor injection | `pb` + `core` only — **never the client SDK** |
 | `mcp/` | MCP server exposing Lantern as a multi-agent shared working context (#851) — Streamable HTTP, `:6390/mcp` | `pb` + `sdks/go` |
 | `.` (root) | CLI (`cli/`) + cross-module tests (`tests/integration/`) | everything |
 
 - **Plural-first RPC surface** ([server/internal/dataruntime/executor.go](server/internal/dataruntime/executor.go)): every read/write/delete has singular + plural forms; the plural is the canonical implementation and the singular forwards a one-element batch to it. New write surface: implement plural first, singular as thin facade.
-- **Generated code**: `pb/**` (regen `go generate ./...`; buf `--clean` is forbidden — it would delete `pb/go.mod`) and `server/cmd/wire_gen.go` (regen from `server/`: `go tool wire ./cmd`). Wire cannot handle generic type arguments — providers return concrete types.
+- **Generated code**: Regenerate `pb/**` with `go generate ./...` and `docs/env.md` with `make envdoc`. Buf `--clean` would delete `pb/go.mod`.
+- **Server DI** uses explicit constructors in [server/cmd/composition.go](server/cmd/composition.go). Preserve typed certification and reverse-order cleanup.
 - **Standalone Rust crate**: `sdks/rust/` is outside `go.work`; generated code is checked in under `src/generated/`, with exact protobuf domain types and one-endpoint transport/Health, CRUD, queries/traversal, and status exported but generated service clients private. Rust edition 2024 reserves `gen`, so the private module is named `generated`.
 - **Providers** ([server/provider/provider.go](server/provider/provider.go)): config comes from `LANTERN_*` env vars, split into focused sub-configs (`NetConfig`, `TLSConfig`, …); each provider takes only the slice it needs, not `*Config`. Env-var contract: [server/internal/envconfig](server/internal/envconfig).
 - **SDK value accessors are free functions, not methods**: `Kind(v)`, `IntValue(v)`, `StringValue(v)`, etc. `client.Vertex`/`client.Edge` are true aliases of the `pb` types. Adding a value type updates three sites in [sdks/go/value.go](sdks/go/value.go).

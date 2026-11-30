@@ -27,9 +27,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// App is the composition root produced by wire. It owns every long-running
-// goroutine (lantern http server, metrics HTTP server) so main only has to
-// call Run.
+// App owns the Server lifecycle and long-running goroutines. The composition
+// root passes their dependencies to newApp before main calls Run.
 type App struct {
 	cfg             *provider.Config
 	logger          *slog.Logger
@@ -124,9 +123,8 @@ func newApp(
 		Enabled: enabled,
 	})
 
-	// The LLM engine has no service consumer yet (#828 is wiring only) —
-	// holding it here keeps it in the wire graph and gives operators a
-	// boot-time signal that their LANTERN_LLM_* config parsed.
+	// The LLM engine has no service consumer yet (#828). Keeping it on App
+	// gives operators a boot-time signal that their LANTERN_LLM_* config parsed.
 	logger.Info("llm engine", slog.String("provider", engine.Provider()))
 
 	return &App{
@@ -169,9 +167,8 @@ func clampU32(v int) uint32 {
 	return uint32(v)
 }
 
-// newLanternService is the wire seam between provider.ScanConfig and the
-// runtime ScanLimits value. Keeping the conversion here preserves the rule
-// that the runtime has zero imports from provider/.
+// newLanternService converts provider configuration to runtime options.
+// Keeping the conversion here lets the runtime stay independent of provider/.
 func newLanternService(
 	runtime *dataruntime.ServingRuntime,
 	sc provider.ScanConfig,
@@ -331,10 +328,9 @@ func (a *App) Run(ctx context.Context) (runErr error) {
 		})
 	}
 	// Ready-to-serve instant for GetServerStatus.started_at/uptime (#943).
-	// Set after graph recovery and runtime construction,
-	// right before the Connect listener starts accepting, so uptime reflects
-	// "ready to serve" rather than wire-init time. MarkStarted is
-	// sync.Once-guarded, so a hot-reload that re-enters Run does not reset it.
+	// Set after graph recovery and construction, just before the Connect
+	// listener starts accepting. MarkStarted uses sync.Once so a hot-reload
+	// that re-enters Run does not reset it.
 	a.svc.MarkStarted(time.Now())
 	g.Go(func() error { return a.server.Run(gctx) })
 	g.Go(func() error { return a.peerServer.Run(gctx) })

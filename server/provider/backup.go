@@ -78,7 +78,7 @@ func sanitizeInstanceID(s string) string {
 	return strings.Map(repl, s)
 }
 
-// NewBackupConfig is the wire selector for the resolved backup config.
+// NewBackupConfig returns the resolved backup config.
 func NewBackupConfig(c *Config) backup.Config { return c.Backup }
 
 // NewBackupper selects the exact certified node DB used by the serving

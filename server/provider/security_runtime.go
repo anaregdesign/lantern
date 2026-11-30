@@ -86,7 +86,7 @@ func NewSecurityRuntime(ctx context.Context, config SecurityConfig, data *dataru
 }
 
 // Close is abort cleanup. A partially constructed or failed runtime must never
-// create an orderly current-authority checkpoint. Wire may call it repeatedly.
+// create an orderly current-authority checkpoint. Close is safe to call repeatedly.
 func (r *SecurityRuntime) Close() error { return r.finish(false) }
 
 // Shutdown is the error-returning normal lifecycle used after App has joined

@@ -49,7 +49,7 @@ func loadAntiEntropyConfig(reader *envconfig.Reader) AntiEntropyConfig {
 // origin watermark exceeds the local one.
 //
 // Neither static peers nor a dynamic resolver, or a zero Interval, yields a
-// driver whose Run is a no-op (returns immediately), so the same wire graph
+// driver whose Run is a no-op (returns immediately), so the same composition
 // supports single-instance, pump-only, and full-HA topologies.
 func NewAntiEntropyDriver(
 	pc PeerConfig,

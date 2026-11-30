@@ -268,7 +268,7 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 	cleanup()
 	after := security.TimeAcquisitionCounts()
 	if after != before || after.InFlight || after.Failed || after.Denied || security.TimeAcquisitionCounts() != after {
-		t.Fatal("post-App/Wire counters missing or unstable", before, after)
+		t.Fatal("post-App cleanup counters missing or unstable", before, after)
 	}
 	if identity.CheckWorkload(context.Background()) == nil {
 		t.Fatal("post-close diagnostics revived workload authority")

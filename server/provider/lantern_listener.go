@@ -83,9 +83,7 @@ type LanternListener struct {
 // importing the provider package.
 func (l *LanternListener) Server() *http.Server { return l.server }
 
-// Listener returns the wire-injected net.Listener bound by NewListener.
-// Tests can swap it via wire.Bind(new(net.Listener), new(*bufconn.Listener))
-// to drive the server over bufconn without a real port.
+// Listener returns the net.Listener supplied at construction.
 func (l *LanternListener) Listener() net.Listener { return l.listener }
 
 // Addr is the listen address (host:port) the underlying listener is bound

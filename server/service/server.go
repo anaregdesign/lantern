@@ -81,8 +81,7 @@ type Listener interface {
 	TLSEnabled() bool
 }
 
-// LifecycleConfig groups the tunables wire injects into LanternServer so the
-// constructor signature stays stable as new options are added.
+// LifecycleConfig groups the lifecycle settings supplied to LanternServer.
 type LifecycleConfig struct {
 	ShutdownTimeout time.Duration
 	ShutdownPlan    *ShutdownPlan
@@ -93,10 +92,8 @@ type LifecycleConfig struct {
 // the lifecycle wiring. Run blocks until ctx is cancelled or the
 // server exits with an error.
 //
-// svc and rep are unused inside LanternServer (the Connect handlers
-// are mounted during listener construction) but accepted as parameters so
-// wire enforces construction order: both services must be wired before
-// the listener is created.
+// The composition supplies the data and replication services. LanternServer
+// serves the Connect handlers already mounted during listener construction.
 func NewLanternServer(
 	listener Listener,
 	logger *slog.Logger,

@@ -411,8 +411,9 @@ wire gate or final #1610 acceptance.
 
 ## Public OIDC composition
 
-The production Wire graph selects `SecurityRuntime.openAuthority`, which calls
-`LoadCurrentProvisioning` then `OpenCurrentAuthority`. The private listener and
+The production composition constructs `SecurityRuntime`. For OIDC,
+`SecurityRuntime.openAuthority` calls `LoadCurrentProvisioning` and then
+`OpenCurrentAuthority`. The private listener and
 workers start before public readiness, so peers can acquire quorum without a
 public-ready startup cycle. The actual public `http.Server` owns output credit
 through `ConnContext`/`ConnState`; copying only its Handler into another server

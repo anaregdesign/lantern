@@ -189,7 +189,7 @@ must retain their owned bounded lifecycle; do not disable host idle controls or
 adopt receipts from an earlier boot. Platforms without exposed mount flags report
 that limitation rather than claiming executable-scratch qualification.
 
-The complete 79-step plan is available with `--full`.
+The complete 78-step plan is available with `--full`.
 It runs bounded harness contracts before dependency setup and product work.
 The Go workflow requires early real-tool contracts for known harness changes,
 generation and full/unknown scope, before dependent product jobs. Unrelated
@@ -537,7 +537,7 @@ record and embed its content-free summary in schema-2 host evidence records;
 phone markers and the four/eight-file release-child paths remain unchanged.
 Legacy schema-1 records cannot claim controlled provenance. Rebuild from the
 new frozen merged source; preserve old binaries and FAILs without relabeling.
-The current local79 remains controlled; mandatory selected PR/main and exact
+The full local plan remains controlled; mandatory selected PR/main and exact
 release/selected-environment normal qualification remain blocking. No repeated
 normal physical bootstrap, ad hoc external NTP diagnostic or retry loop is added.
 
@@ -662,7 +662,7 @@ not authorize publishing during SDK development.
 ## Local validation carry
 
 The optional full-plan [live runner](.github/scripts/local_gate_session.py) owns a reviewed
-[79-step command plan](.github/scripts/local_gate_plan.py). It installs dependencies
+[78-step command plan](.github/scripts/local_gate_plan.py). It installs dependencies
 serially before Go traverses the workspace and executes the complete plan on its
 first candidate. It accepts no manifest, receipt, digest or success JSON as input.
 The external historical full-gate runner is not modified by this mechanism.
@@ -680,7 +680,7 @@ The initial eligible set is deliberately small: `go-test-core`, `go-test-mcp`,
 all Go workspace source/manifests, proto/generated inputs, shared fixtures under
 `tests/`, `testdata/` and `testbed/`, relevant root inputs, gate commands and
 configuration. Cross-module Go changes therefore invalidate these receipts
-conservatively. At most **6 of 79 steps** can carry; the other **73 steps execute
+conservatively. At most **6 of 78 steps** can carry; the other **72 steps execute
 again**. A useful case is a reviewed follow-up changing only `admin/app/` or
 `sdks/node/src/`, with locks, configuration, Go/shared inputs and the execution
 context unchanged while the original runner process remains alive. This saves
@@ -700,7 +700,7 @@ checkout bytes, hardlinks, symlinks, ignored fixtures and untracked files never
 enter it. A developer source edit followed by restoration cannot change these
 execution inputs. A required fixture outside this namespace fails qualification;
 nondefault GOFLAGS/overlays and external local module/workspace replacements have
-no support. The remaining 73 fresh steps keep the existing owner-frozen checkout
+no support. The remaining 72 fresh steps keep the existing owner-frozen checkout
 contract. Toolchain binary/source/tool files, actual Go version/settings,
 downloaded dependency integrity and effective environment are checked as well.
 The Go-generated decimal work-directory suffix in `GOGCCFLAGS` prefix maps is
@@ -878,7 +878,7 @@ test.
 ## After editing `.proto`
 
 ```bash
-go generate ./...                                # buf generate (NO --clean) + wire
+go generate ./...                                # buf generate (NO --clean)
 sdks/dart/scripts/codegen.sh
 (cd sdks/node && bun run codegen)
 (cd sdks/rust && cargo xtask codegen)
@@ -899,14 +899,12 @@ Never pass `--clean` to buf — its output root is `pb/`, so `--clean` would del
 If the wire shape consumed or shipped by `lantern_client` changes, cut an independent
 `sdks/dart/vX.Y.Z` release after the compatible server/proto change lands.
 
-## After editing wire providers (`server/provider/*`, `server/cmd/wire.go`)
+## After editing Server providers or composition
 
-```bash
-cd server && go tool wire ./cmd       # or: make wire
-```
-
-Commit the regenerated `server/cmd/wire_gen.go`; never hand-edit it. If you introduced a
-new sub-config, update the **Providers** note in `AGENTS.md`.
+Update the explicit constructor calls in [`server/cmd/composition.go`](server/cmd/composition.go)
+as needed and exercise startup, certification and cleanup through `go test ./cmd`
+from the Server module. If you introduced a new sub-config, update the
+**Providers** note in `AGENTS.md`.
 
 ## After renaming any public SDK / server symbol
 

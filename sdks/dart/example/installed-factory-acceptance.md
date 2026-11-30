@@ -145,7 +145,7 @@ The native profile's fixture Principals are registered through public
 Begin/Prepare/Apply against the existing PersonalUserRole before new native
 login credentials are exported. Serving lifecycle completion alone is a synthetic
 prerequisite, not configured-source-integration, real-provider or physical
-acceptance. The current full local79 runs controlled functional-validation;
+acceptance. The full local plan runs controlled functional-validation;
 mandatory normal selected PR/main, exact pre-tag and selected-environment
 configured-source-integration remain independent.
 

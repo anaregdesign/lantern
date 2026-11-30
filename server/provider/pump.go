@@ -66,7 +66,7 @@ func loadPeerConfig(reader *envconfig.Reader) PeerConfig {
 
 // NewReplicationPump constructs the peer-replication pump. Empty
 // PeerConfig.Peers yields a Pump whose Run is a no-op (returns
-// immediately) so the same wire graph supports both single-instance
+// immediately) so the same composition supports both single-instance
 // and multi-peer topologies.
 func NewReplicationPump(
 	pc PeerConfig,

@@ -165,7 +165,7 @@ func receiptGraphConfigurator(
 
 // runtimeCertified is an identity-bearing ordering marker that cannot be
 // constructed outside this package. Listener and replication providers
-// require it, so Wire cannot bind network-facing objects to foreign state.
+// require it to verify their dependencies belong to the certified runtime.
 type runtimeCertified struct {
 	valid                   bool
 	runtime                 *dataruntime.ServingRuntime
@@ -174,9 +174,9 @@ type runtimeCertified struct {
 	replicationSendMaxBytes int
 }
 
-// publicReceiptsCertified is the final pre-listener activation barrier. Wire
-// can construct it only after the exact runtime is certified and its
-// production backup path has been bound.
+// publicReceiptsCertified is the final pre-listener activation barrier.
+// Its constructor requires the exact certified runtime and its production
+// backup path.
 type publicReceiptsCertified struct {
 	valid bool
 }
