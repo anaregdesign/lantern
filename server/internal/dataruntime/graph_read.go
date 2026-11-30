@@ -99,9 +99,15 @@ func (s *Executor) captureGraphRows(ctx context.Context, capture func(graphRead)
 	return capture(graphRead{cut: cut, rows: rows, now: time.Now(), scope: graphcache.AdmittedQueryView(ctx)})
 }
 
-func (r graphRead) visitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
+// visitOwnedVertices transfers a separate Vertex for each visited position.
+func (r graphRead) visitOwnedVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
 	if r.cut == nil {
-		return graphReadError(r.backend.VisitVertices(ctx, keys, visit))
+		return graphReadError(r.backend.VisitVertices(ctx, keys, func(key string, v *pb.Vertex, found bool) {
+			if found {
+				v = detachedGraphVertex(v)
+			}
+			visit(key, v, found)
+		}))
 	}
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
@@ -140,10 +146,15 @@ func (r graphRead) edges(ctx context.Context, keys []graphcache.EdgeKey[string])
 	return result, nil
 }
 
+// vertexPage gives emit ownership of each decoded or copied Vertex.
 func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit int, reverse, keysOnly bool, emit func(string, *pb.Vertex)) (bool, error) {
 	if r.cut == nil {
 		result, err := r.backend.ScanByPrefixPage(ctx, prefix, after, limit, reverse, func(_ string, key string, v *pb.Vertex) bool {
-			emit(key, v)
+			if keysOnly {
+				emit(key, nil)
+			} else {
+				emit(key, detachedGraphVertex(v))
+			}
 			return true
 		})
 		if errors.Is(err, graphcache.ErrPrefixIndexDisabled) {

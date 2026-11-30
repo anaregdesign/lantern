@@ -113,7 +113,7 @@ func TestTarpDiskSearchCaptureUsesCommittedChangesAndAdmittedKeys(t *testing.T) 
 	put := func(key, value string) {
 		t.Helper()
 		_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{
-			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}},
+			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: []byte(value)}},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -126,7 +126,7 @@ func TestTarpDiskSearchCaptureUsesCommittedChangesAndAdmittedKeys(t *testing.T) 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = open.Close() })
-	project := func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) }
+	project := func(_ string, v *pb.Vertex) search.Document { return search.Text(string(v.GetBytes())) }
 	source, err := captureTarpDiskSearchInput(ctx, open, "docs", "text/v1", time.Now(), project)
 	if err != nil {
 		t.Fatal(err)
@@ -165,8 +165,13 @@ func TestTarpDiskSearchCaptureUsesCommittedChangesAndAdmittedKeys(t *testing.T) 
 	spec := query.Spec{Limit: 4, Prefix: "docs:", Query: "replacement", Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX}
 	got, err := reader.Capture(ctx, spec)
 	if err != nil || got.BackendError != nil || len(got.Hits) != 1 ||
-		got.Hits[0].GetKey() != "docs:allowed" || got.Hits[0].GetVertex().GetString_() != "replacement" {
+		got.Hits[0].GetKey() != "docs:allowed" || string(got.Hits[0].GetVertex().GetBytes()) != "replacement" {
 		t.Fatalf("capture did not read the same committed, permitted postimage: %+v, %v", got, err)
+	}
+	got.Hits[0].GetVertex().GetBytes()[0] = 0
+	got, err = reader.Capture(ctx, spec)
+	if err != nil || got.BackendError != nil || len(got.Hits) != 1 || string(got.Hits[0].GetVertex().GetBytes()) != "replacement" {
+		t.Fatalf("changing a previous hit changed a newly hydrated Vertex: %+v, %v", got, err)
 	}
 	spec.Query = "old"
 	got, err = reader.Capture(ctx, spec)
