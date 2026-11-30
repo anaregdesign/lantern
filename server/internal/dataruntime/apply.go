@@ -391,7 +391,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		// Put barriers fence older adds even when Delete tombstones are disabled.
 		results, err := s.applyReplicatedEdgeAdd(ctx, items, ts)
 		if err != nil {
-			return graphApplyResult{}, writeError(err)
+			return graphApplyResult{}, err
 		}
 		if useTomb && s.onTombstoneClampReject != nil {
 			for range results.RejectedCount() {

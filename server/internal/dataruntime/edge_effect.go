@@ -12,6 +12,8 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
+var errPendingEdgeAddRepair = errors.New("overlapping Edge Add is waiting for the original relay repair")
+
 // No endpoint capacity is consumed by an immutable Edge-only effect.
 func (s *Executor) checkEdgeEndpointCapacity(count int, noEndpointCreation bool) error {
 	if noEndpointCreation {
@@ -60,6 +62,9 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 			s.onAppend()
 		}
 		return results, nil
+	}
+	if s.overlapsPendingGraphAdd(items) {
+		return nil, connect.NewError(connect.CodeUnavailable, errPendingEdgeAddRepair)
 	}
 	results, err = s.mutations.AddEdgesWithAdmission(items, ts, admission)
 	if err != nil {
@@ -142,14 +147,73 @@ func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcach
 		if graph, ok := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex]); ok && s.runtime.graph == graph {
 			duplicate, err := graph.TryPendingStoredEdgeAddDuplicate(ctx, items[0], ts)
 			if err != nil {
-				return nil, err
+				return nil, writeError(err)
 			}
 			if duplicate != nil {
 				return graphcache.EdgeAddOutcomes{*duplicate}, nil
 			}
 		}
 	}
+	if s.overlapsPendingGraphAdd(items) {
+		return nil, connect.NewError(connect.CodeUnavailable, errPendingEdgeAddRepair)
+	}
 	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), nil
+}
+
+// A graph-first Add writes a whole touched bucket and can refresh both
+// endpoint rows. Until distinct accepted Sources have independent row owners,
+// leave an intersecting request queued before it changes the applied graph.
+// Only a pending owner's accepted Edge slots can have graph effects.
+func (s *Executor) overlapsPendingGraphAdd(items []graphcache.EdgeItem[string]) bool {
+	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
+		return false
+	}
+	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(items))
+	endpoints := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		edges[graphcache.EdgeKey[string]{Tail: item.Tail, Head: item.Head}] = struct{}{}
+		endpoints[item.Tail] = struct{}{}
+		endpoints[item.Head] = struct{}{}
+	}
+	overlaps := func(pending *pendingMutation) bool {
+		if pending == nil || !pending.applied || !pending.faulted {
+			return false
+		}
+		effect, ok := pending.walOp.(*graphAddEffectEnvelope)
+		if !ok || effect.receiptBearing() {
+			return false
+		}
+		op := effect.GraphMutation().GetOp()
+		plural := op.GetAddEdges().GetEdges()
+		single := op.GetAddEdge().GetEdge()
+		for _, index := range effect.AcceptedIndexes {
+			edge := single
+			if single == nil {
+				edge = plural[index]
+			}
+			key := graphcache.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()}
+			if _, found := edges[key]; found {
+				return true
+			}
+			if !op.GetNoEndpointCreation() {
+				_, tail := endpoints[key.Tail]
+				_, head := endpoints[key.Head]
+				if tail || head {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if overlaps(s.pendingLocalMutation) {
+		return true
+	}
+	for origin, queue := range s.pendingMutations {
+		if overlaps(queue[s.origins.LocalSeq(origin)+1]) {
+			return true
+		}
+	}
+	return false
 }
 
 func replicatedEdgeAddItems(m *pb.Mutation) (string, []graphcache.EdgeItem[string]) {
