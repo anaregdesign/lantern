@@ -185,7 +185,7 @@ func TestGraphMutationMaximumItemsAndPreflightBytes(t *testing.T) {
 		item.GetAddEdge().ContribId[0] = byte(i + 1)
 		request.Items = append(request.Items, item)
 	}
-	if vertices, err := validateGraphMutationItems(request.Items, ""); err != nil || vertices != 2 {
+	if vertices, err := validateGraphMutationItems(request.Items, "", nil); err != nil || vertices != 2 {
 		t.Fatal("64-item shape rejected", vertices, err)
 	}
 	before := runtime.graph.SnapshotReplication()
@@ -212,7 +212,7 @@ func TestGraphMutationMaximumItemsAndPreflightBytes(t *testing.T) {
 	extra.GetAddEdge().ContribId[0] = 64
 	request.Items = append(request.Items, extra)
 	request.ReceiptContext = publicReceiptContext(t, runtime, 0x69, 65)
-	if _, err := validateGraphMutationItems(request.Items, ""); err == nil {
+	if _, err := validateGraphMutationItems(request.Items, "", nil); err == nil {
 		t.Fatal("65-item shape accepted")
 	}
 	if _, err := svc.MutateGraph(t.Context(), request); connect.CodeOf(err) != connect.CodeInvalidArgument {

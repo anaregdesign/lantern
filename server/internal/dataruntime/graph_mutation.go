@@ -29,7 +29,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 	if request == nil || request.GetReceiptContext() == nil || proto.Size(request) > graphMutationMaxBytes || rejectProtoUnknownFields(request.ProtoReflect()) != nil {
 		return nil, invalidReceiptRequest(errGraphMutation)
 	}
-	vertexCount, err := validateGraphMutationItems(request.GetItems(), s.namespaceFormat)
+	vertexCount, err := validateGraphMutationItems(request.GetItems(), s.namespaceFormat, nil)
 	if err != nil {
 		return nil, invalidReceiptRequest(err)
 	}
