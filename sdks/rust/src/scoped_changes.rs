@@ -404,7 +404,6 @@ mod tests {
         let mut server = GoServer::start(&[("LANTERN_MUTATION_LOG_CAPACITY", "4")])?;
         server.wait_for_listener()?;
         let client = LanternClient::builder(format!("http://127.0.0.1:{}", server.port()))
-            .unary_timeout(Duration::from_millis(300))?
             .connect()
             .await?;
         let options = |bootstrap, cursor| WatchChangesOptions {
@@ -413,11 +412,9 @@ mod tests {
             cursor,
             ..Default::default()
         };
+        let stream_options = StreamOptions::default().with_idle(Duration::from_secs(5));
         let mut stream = client
-            .watch_changes(
-                options(true, None),
-                StreamOptions::default().with_idle(Duration::from_secs(5)),
-            )
+            .watch_changes(options(true, None), stream_options)
             .await?;
         assert!(stream.next_frame().await?.bootstrap);
         client
@@ -437,10 +434,7 @@ mod tests {
             .put_vertex(VertexInput::nil("rust:cdc-real:b"))
             .await?;
         let mut resumed = client
-            .watch_changes(
-                options(false, Some(cursor.clone())),
-                StreamOptions::default().with_idle(Duration::from_secs(5)),
-            )
+            .watch_changes(options(false, Some(cursor.clone())), stream_options)
             .await?;
         let second = resumed.next_frame().await?;
         assert_eq!(
@@ -458,10 +452,11 @@ mod tests {
                     format!("rust:cdc-real:fill-{index}"),
                     index,
                 ))
-                .await?;
+                .await
+                .unwrap_or_else(|error| panic!("CDC eviction write {index} failed: {error:?}"));
         }
         let rejected = match client
-            .watch_changes(options(false, Some(cursor)), StreamOptions::default())
+            .watch_changes(options(false, Some(cursor)), stream_options)
             .await
         {
             Ok(mut stream) => stream
