@@ -32,7 +32,11 @@ func TestStoredEdgeAddOwnersPublishOnlyTheirSource(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
+			defer func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 			if err != nil {
 				t.Fatal(err)
@@ -59,7 +63,11 @@ func TestStoredEdgeAddOwnersPublishOnlyTheirSource(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer old.Close()
+			defer func() {
+				if err := old.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			c := NewGraphCacheWithStaging[string, string](time.Hour)
 			c.applicationClock = func() time.Time { return now }
 			if err := c.RestoreStorage(ctx, rows, old); err != nil {
@@ -314,7 +322,11 @@ func TestStoredEdgeAddOwnerRepairsMultipleBucketsAtomically(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
+			defer func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 			if err != nil {
 				t.Fatal(err)
@@ -344,7 +356,11 @@ func TestStoredEdgeAddOwnerRepairsMultipleBucketsAtomically(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer old.Close()
+			defer func() {
+				if err := old.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			c := NewGraphCacheWithStaging[string, string](time.Hour)
 			c.applicationClock = func() time.Time { return now }
 			if err := c.RestoreStorage(ctx, rows, old); err != nil {
