@@ -172,19 +172,16 @@ func (s *Executor) dirtyGraphOnlyStoredEdgeGraphLocked() *graphcache.GraphCache[
 }
 
 func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, name string) (graphApplyResult, error) {
-	var owner *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
-	var outcome graphcache.PutOutcome
+	var owner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
+	var outcomes []graphcache.PutOutcome
 	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
 		var err error
-		owner, outcome, err = graph.TryApplyStoredEdgePutOverPending(ctx, items, ts)
+		owner, outcomes, err = graph.TryApplyStoredEdgePutOverPending(ctx, items, ts)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
 	}
-	var outcomes []graphcache.PutOutcome
-	if owner != nil {
-		outcomes = []graphcache.PutOutcome{outcome}
-	} else {
+	if owner == nil {
 		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
 			return graphApplyResult{}, err
 		}
@@ -206,7 +203,7 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 }
 
 func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutation, keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, name string) (graphApplyResult, error) {
-	var owner *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
+	var owner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 	if s.tombstoneTTL > 0 {
 		if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
 			var err error
@@ -219,7 +216,7 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 	var accepted []int
 	switch {
 	case owner != nil:
-		accepted = []int{0}
+		accepted = allAcceptedIndexes(len(keys))
 	default:
 		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
 			return graphApplyResult{}, err

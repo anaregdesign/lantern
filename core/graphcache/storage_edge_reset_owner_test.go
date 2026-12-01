@@ -335,19 +335,27 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 					}
 					apply := func(ts hlc.Timestamp) (*StoredEdgeResetOwner[string, string], error) {
 						if mode.op == deleteWrite {
-							return c.TryApplyStoredEdgeDeleteOverPending(ctx, keys.Edges, ts, resetDeadline)
-						}
-						owner, outcome, err := c.TryApplyStoredEdgePutOverPending(ctx, putItems, ts)
-						if owner != nil {
-							want := PutOutcomeAppliedAndLive
-							if mode.op == barrierWrite {
-								want = PutOutcomeExpired
+							owners, err := c.TryApplyStoredEdgeDeleteOverPending(ctx, keys.Edges, ts, resetDeadline)
+							if len(owners) == 0 {
+								return nil, err
 							}
-							if outcome != want {
-								t.Fatalf("accepted Put outcome = %v, want %v", outcome, want)
+							if len(owners) != 1 {
+								t.Fatalf("accepted Delete has %d owners, want one", len(owners))
 							}
+							return owners[0], err
 						}
-						return owner, err
+						owners, outcomes, err := c.TryApplyStoredEdgePutOverPending(ctx, putItems, ts)
+						if len(owners) == 0 {
+							return nil, err
+						}
+						want := PutOutcomeAppliedAndLive
+						if mode.op == barrierWrite {
+							want = PutOutcomeExpired
+						}
+						if len(owners) != 1 || len(outcomes) != 1 || outcomes[0] != want {
+							t.Fatalf("accepted Put outcomes = %v with %d owners, want one %v", outcomes, len(owners), want)
+						}
+						return owners[0], err
 					}
 					rejection := errors.New("definite WAL rejection")
 					write := func(owner StorageRowWriter[string, string], reject error) error {

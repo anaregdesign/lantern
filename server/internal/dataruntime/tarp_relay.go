@@ -167,7 +167,7 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
 	var appliedContributionDelete bool
 	var addOwner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
-	var resetOwner *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
+	var resetOwner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 	if effect, ok := entry.Op.(*graphDeleteEffectEnvelope); staged == nil && ok && effect != nil {
 		switch {
 		case effect.contributionRows != nil:
