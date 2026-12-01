@@ -43,6 +43,7 @@ const (
 	edgeAddAppliedView edgeAddPlan = iota
 	edgeAddCommittedView
 	edgeAddStoredAppend
+	edgeAddStoredAppendOverPending
 )
 
 // BeginEdgeAdd stages a locally originated Add batch.
@@ -77,6 +78,16 @@ func (c *GraphCache[S, T]) TryStoredEdgeAppend(ctx context.Context, items []Edge
 		return nil, nil
 	}
 	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddStoredAppend)
+}
+
+// TryStoredEdgeBatchAppendOverPending stages distinct live Sources for one
+// existing bucket. The request owns one row group and one exact outcome per
+// input. Mixed or unsupported inputs decline before changing the graph.
+func (c *GraphCache[S, T]) TryStoredEdgeBatchAppendOverPending(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeAddTransaction[S, T], error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	return c.beginEdgeAdd(ctx, items, ts, nil, edgeAddStoredAppendOverPending)
 }
 
 func (c *GraphCache[S, T]) beginEdgeAdd(
@@ -165,8 +176,15 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		lockState = 3
 		applicationTime := c.applicationTime()
 		stage := &stagedEdgeAdd[S, T]{cache: c}
+		graphFirst := plan == edgeAddStoredAppend || plan == edgeAddStoredAppendOverPending
 		if plan != edgeAddAppliedView && len(items) != 0 {
-			if err := stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission); err != nil {
+			var err error
+			if plan == edgeAddStoredAppendOverPending {
+				err = stage.planStoredEdgeAppendOverPending(ctx, items, ts, applicationTime)
+			} else {
+				err = stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission)
+			}
+			if err != nil {
 				unlockAll()
 				return nil, err
 			}
@@ -179,7 +197,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 				unlockAll()
 				return nil, err
 			}
-			if plan == edgeAddStoredAppend {
+			if graphFirst {
 				unlockAll()
 				return nil, nil
 			}
@@ -196,7 +214,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		endpointIndexes := c.stagedEdgeAddEndpointItemsLocked(
 			items, stage.results, finalEndpoints, indexByKey, committed, applicationTime,
 		)
-		if plan == edgeAddStoredAppend && c.searchIndex != nil && len(endpointIndexes) != 0 {
+		if graphFirst && c.searchIndex != nil && len(endpointIndexes) != 0 {
 			unlockAll()
 			return nil, nil
 		}
@@ -250,7 +268,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		pending = stage
 		stage.applyLocked(finalEndpoints, endpointIndexes)
 		lockState = 0
-		return &EdgeAddTransaction[S, T]{stage: stage, graphFirst: plan == edgeAddStoredAppend}, nil
+		return &EdgeAddTransaction[S, T]{stage: stage, graphFirst: graphFirst}, nil
 	}
 }
 

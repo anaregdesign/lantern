@@ -166,13 +166,21 @@ func (r *tarpRelay) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry)
 func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex]) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
 	var appliedContributionDelete bool
+	var addOwner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
 	if effect, ok := entry.Op.(*graphDeleteEffectEnvelope); staged == nil && ok && effect != nil && effect.contributionRows != nil {
 		staged = effect.contributionRows
 		appliedContributionDelete = true
 	}
-	stagedSearchAdmission := staged != nil && !appliedContributionDelete
+	if effect, ok := entry.Op.(*graphAddEffectEnvelope); staged == nil && ok && effect != nil &&
+		effect.ownedRows != nil && effect.ownedRows.RequiresIsolatedStorage() {
+		addOwner = effect.ownedRows
+		staged = addOwner
+	}
+	stagedSearchAdmission := staged != nil && !appliedContributionDelete && addOwner == nil
+	var overlapsAddOwner bool
 	if edgeAdd, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
 		stagedSearchAdmission = edgeAdd.RequiresSearchAdmission()
+		overlapsAddOwner = edgeAdd.OverlapsStoredEdgeAddOwner()
 	}
 	localVertex, _ := staged.(*localVertexWALWriter)
 	if localVertex != nil {
@@ -347,9 +355,12 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		return nil
 	})
 	if err == nil {
-		// An exact contribution Delete publishes only its captured rows.
-		// Leave other pending effects in the affected Edge journals intact.
-		if !appliedContributionDelete {
+		// A scoped writer publishes only its own rows. Leave other pending
+		// effects in the affected Edge journals intact.
+		switch {
+		case addOwner != nil:
+			addOwner.StoragePublished()
+		case !appliedContributionDelete && !overlapsAddOwner:
 			r.graph.StoragePublished(keys)
 		}
 		return reference, nil

@@ -43,6 +43,7 @@ type storedEdgeAppendSource struct {
 	requestIndex int
 	prefixIndex  int
 	before       *graphstore.Source
+	owner        *storedEdgeAddOwnership
 }
 
 type storedEdgeAddResult[S comparable] struct {
@@ -369,7 +370,7 @@ func foldStoredEdgeAppend[S comparable, T any](ctx context.Context, rows *graphs
 func mergeStoredEdgeAppendSources[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], header graphstore.Edge, sources []storedEdgeAppendSource, cutoff time.Time, stored func(graphstore.SourceID, graphstore.Source) error, pending func(storedEdgeAppendSource) error) error {
 	next := 0
 	err := rows.VisitOrderedEdgeSources(ctx, view, key, header, func(id graphstore.SourceID, source graphstore.Source) error {
-		if !cache.IsLiveAt(source.Expiration, cutoff) {
+		if !cutoff.IsZero() && !cache.IsLiveAt(source.Expiration, cutoff) {
 			return nil
 		}
 		for next < len(sources) {
@@ -495,6 +496,17 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend() error {
 		return errStorageStageClosed
 	}
 	stage := tx.stage
+	if stage.overlapsStoredOwner {
+		// Both effects now remain applied after a definite rejection.
+		// Neither retry may use the generic whole-bucket writer.
+		reader := stage.storedAppend.buckets[0].plan.after.reader.(*pendingStoredEdgeReader[S, T])
+		for _, row := range reader.sources {
+			row.owner.isolated.Store(true)
+		}
+		stage.storedAppend = nil
+		return nil
+	}
+	stage.captureStoredEdgeAddOwner()
 	for _, retained := range stage.storedAppend.buckets {
 		plan := retained.plan
 		bucket := plan.after

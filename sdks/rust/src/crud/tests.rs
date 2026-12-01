@@ -6,7 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use tokio::{sync::Notify, time};
@@ -18,6 +18,26 @@ use crate::{
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+const REAL_WIRE_LIVE_TTL: Duration = Duration::from_secs(2);
+
+async fn wait_for_wire_expiry(
+    expiry: Timestamp,
+    mut is_expired: impl AsyncFnMut() -> Result<bool, LanternError>,
+) -> TestResult {
+    let remaining = SystemTime::try_from(expiry)?
+        .duration_since(SystemTime::now())
+        .unwrap_or_default();
+    time::timeout(REAL_WIRE_LIVE_TTL + Duration::from_secs(2), async {
+        time::sleep(remaining).await;
+        while !is_expired().await? {
+            time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, LanternError>(())
+    })
+    .await??;
+    Ok(())
+}
 
 #[test]
 fn vertex_blind_replies_never_invent_outcomes_or_existence() {
@@ -404,16 +424,24 @@ async fn real_wire_delete_selected_contributions_preserves_put_base() -> TestRes
     assert!(client.delete_edge_contribution(fresh_ref).await?);
     let expiring = ContribId::new([0x78; 24])?;
     let expiring_ref = EdgeContributionRef::new(tail, head, expiring);
-    client
-        .add_edge(
-            AddInput::new(
-                EdgeInput::new(tail, head, 1.0)
-                    .with_expiration(Expiration::After(Duration::from_millis(80))),
-            )
-            .with_contrib_id(expiring),
-        )
-        .await?;
-    tokio::time::sleep(Duration::from_millis(130)).await;
+    let prepared = client.prepare_add([AddInput::new(
+        EdgeInput::new(tail, head, 1.0).with_expiration(Expiration::After(REAL_WIRE_LIVE_TTL)),
+    )
+    .with_contrib_id(expiring)])?;
+    let expiry = prepared.edges()[0]
+        .expiration
+        .ok_or("prepared Edge Add is missing its wire expiration")?;
+    assert_eq!(
+        client
+            .add_prepared_edges(&prepared)
+            .await?
+            .effective_weights,
+        [3.0]
+    );
+    wait_for_wire_expiry(expiry, async || {
+        Ok(client.get_edge(tail, head).await?.weight == 2.0)
+    })
+    .await?;
     assert!(!client.delete_edge_contribution(expiring_ref).await?);
     assert_eq!(client.get_edge(tail, head).await?.weight, 2.0);
     assert!(client.delete_edge(tail, head).await?);
@@ -557,21 +585,28 @@ async fn real_wire_all_exact_values_and_expiration_boundaries() -> TestResult {
     assert!(matches!(sentinel, Err(LanternError::InvalidInput(_))));
     assert!(client.get_vertex("rust:v:past").await?.is_nil());
 
-    let short = VertexInput::nil("rust:v:short")
-        .with_expiration(Expiration::After(Duration::from_millis(80)));
+    let short =
+        VertexInput::nil("rust:v:short").with_expiration(Expiration::After(REAL_WIRE_LIVE_TTL));
+    let before_put = SystemTime::now();
     assert_eq!(client.put_vertex(short).await?, PutOutcome::AppliedAndLive);
+    let after_put = SystemTime::now();
+    let expiry = client
+        .get_vertex("rust:v:short")
+        .await?
+        .expiration
+        .ok_or("stored Vertex is missing its wire expiration")?;
     assert!(
-        client
-            .get_vertex("rust:v:short")
-            .await?
-            .expiration
-            .is_some()
+        (before_put + REAL_WIRE_LIVE_TTL..=after_put + REAL_WIRE_LIVE_TTL)
+            .contains(&SystemTime::try_from(expiry)?)
     );
-    tokio::time::sleep(Duration::from_millis(130)).await;
-    assert!(matches!(
-        client.get_vertex("rust:v:short").await,
-        Err(LanternError::NotFound)
-    ));
+    wait_for_wire_expiry(expiry, async || {
+        match client.get_vertex("rust:v:short").await {
+            Err(LanternError::NotFound) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(error) => Err(error),
+        }
+    })
+    .await?;
 
     let chunked = LanternClient::builder(&endpoint)
         .batch_chunk_size(1)?

@@ -22,6 +22,7 @@ type graphAddEffectEnvelope struct {
 	NamespaceFormat    string
 	NoEndpointCreation bool
 	graphOnly          *pb.Mutation
+	ownedRows          *graphcache.StoredEdgeAddOwner[string, *pb.Vertex] // live repair only
 	AcceptedIndexes    []uint32
 	Origin             hlc.NodeID
 	OriginSeq          uint64

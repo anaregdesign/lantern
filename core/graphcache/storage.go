@@ -108,6 +108,11 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 	if bucket != nil {
 		bucket.mu.Lock()
 		cold := bucket.cold
+		pending, _ := bucket.reader.(*pendingStoredEdgeReader[S, T])
+		if pending != nil && pending.requiresOwnedStorage() {
+			bucket.mu.Unlock()
+			return errStoredEdgeAddNeedsOwner
+		}
 		reset, retainedReset := bucket.reader.(*pendingStoredResetReader[S, T])
 		if cold && retainedReset {
 			defer bucket.mu.Unlock()
@@ -121,7 +126,6 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 		}
 		if bucket.changes != nil && !retainedReset {
 			defer bucket.mu.Unlock()
-			pending, _ := bucket.reader.(*pendingStoredEdgeReader[S, T])
 			if pending != nil && generation != pending.generation {
 				if err := pending.validateRepairBase(ctx, snapshot, generation, cold); err != nil {
 					return err
