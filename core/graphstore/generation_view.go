@@ -155,7 +155,7 @@ func (v GenerationRows) VertexOnlyGraph(ctx context.Context) (bool, error) {
 		{family(byte(EdgeTombstone)), family(vertexMetadataFamily)},
 		{append(family(incomingEdgeFamily), 0), family(topologyFamily)},
 		{append(family(topologyFamily), 0), family(sourceOrderFamily)},
-		{append(family(sourceOrderFamily), 0), whole.upper},
+		{append(family(sourceOrderFamily), 0), family(vertexExpiryFamily)},
 	} {
 		for _, err := range v.snapshot.KeysRange(ctx, bounds.lower, bounds.upper) {
 			return false, err

@@ -151,6 +151,9 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 }
 
 func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *graphstore.Generation, graph *graphcache.GraphCache[string, *pb.Vertex]) (*preparedTarpGraphSnapshot, error) {
+	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
+		return nil, err
+	}
 	s.replicationCutMu.RLock()
 	var watermarks *graphSnapshotWatermarks
 	if attempt := s.activeSnapshotInstall.Load(); attempt != nil {
