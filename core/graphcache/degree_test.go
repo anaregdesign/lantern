@@ -410,6 +410,10 @@ func TestDegreeCanonicalFoldMatchesStored(t *testing.T) {
 	vertices["dead"] = now
 	vertices["rank:expired"] = now
 	vertices["rank:nonfinite:zero"] = time.Time{}
+	for _, key := range []string{"rank:isolated:a", "rank:isolated:a\x00", "rank:isolated:猫"} {
+		vertices[key] = time.Time{}
+	}
+	vertices["rank:isolated:expired"] = now
 	for _, tc := range []struct {
 		key     string
 		weights []float32
@@ -461,6 +465,12 @@ func TestDegreeCanonicalFoldMatchesStored(t *testing.T) {
 			t.Error(err)
 		}
 	}()
+	cold := NewGraphCacheWithStaging[string, string](time.Hour)
+	EnableStorageKeyPrefixIndex(cold)
+	cold.applicationClock = func() time.Time { return now }
+	if err := cold.RestoreStorage(ctx, rows, pinned); err != nil {
+		t.Fatal(err)
+	}
 	allowed := []KeyRange{{Lower: "dead", Upper: "s"}}
 	scope, err := NewQueryView(allowed, allowed)
 	if err != nil {
@@ -483,6 +493,10 @@ func TestDegreeCanonicalFoldMatchesStored(t *testing.T) {
 					expected := want(dir, weighted)
 					if !equalDegreeBits(stored, expected) {
 						t.Fatalf("direction %v, weighted %v, stored=%+v, want=%+v", dir, weighted, stored, expected)
+					}
+					durableFallback := cold.TopVerticesByDegreeContext(ctx, prefix, limit, dir, weighted)
+					if !equalDegreeBits(durableFallback, stored) {
+						t.Fatalf("direction %v, weighted %v, durable fallback=%+v, stored=%+v", dir, weighted, durableFallback, stored)
 					}
 					for range 24 {
 						memory := ram.TopVerticesByDegreeContext(ctx, prefix, limit, dir, weighted)
@@ -530,6 +544,23 @@ func TestDegreeCanonicalFoldMatchesStored(t *testing.T) {
 	check("expired candidates", "rank:expired", 1, nil, func(DegreeDirection, bool) []DegreeEntry[string] {
 		return nil
 	})
+	check("isolated original byte order", "rank:isolated:", 4, nil, func(DegreeDirection, bool) []DegreeEntry[string] {
+		return []DegreeEntry[string]{
+			{Key: "rank:isolated:a"}, {Key: "rank:isolated:a\x00"}, {Key: "rank:isolated:猫"},
+		}
+	})
+	isolatedScope, err := NewQueryView([]KeyRange{{Lower: "rank:isolated:a\x00", Upper: "rank:isolated:b"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("isolated scoped top-k", "rank:isolated:", 1, isolatedScope, func(DegreeDirection, bool) []DegreeEntry[string] {
+		return []DegreeEntry[string]{{Key: "rank:isolated:a\x00"}}
+	})
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got := cold.TopVerticesByDegreeContext(canceled, "rank:isolated:", 2, DegreeBoth, true); got != nil {
+		t.Fatalf("canceled durable fallback = %+v", got)
+	}
 	check("non-finite ordering", "rank:nonfinite:", 4, scope, func(dir DegreeDirection, weighted bool) []DegreeEntry[string] {
 		count := uint64(1)
 		if dir == DegreeBoth {

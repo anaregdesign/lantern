@@ -71,7 +71,11 @@ func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefi
 		return nil
 	}
 	ranking := degreeRanking[S]{limit: k, weighted: weighted, keyBytes: keys.encode}
-	c.rankDegreeLocked(ctx, prefix, dir, &ranking)
+	if c.storage == nil {
+		c.rankDegreeLocked(ctx, prefix, dir, &ranking)
+	} else {
+		c.rankStoredDegreeFallbackLocked(ctx, prefix, dir, &ranking)
+	}
 	c.unlockGraphRead()
 	if ctx.Err() != nil {
 		return nil
@@ -133,6 +137,45 @@ func (c *GraphCache[S, T]) rankDegreeLocked(ctx context.Context, prefix string, 
 
 	// Every candidate has a live vertex reference until the graph cut
 	// is released. Detach just the retained top-k from that dictionary.
+	c.dict.mu.RLock()
+	defer c.dict.mu.RUnlock()
+	for id, a := range accum {
+		ranking.add(DegreeEntry[S]{Key: c.dict.reverse[id], Degree: a.count, WeightedDegree: a.weight})
+	}
+}
+
+// Storage-bound fallback views use the same folds, but isolated Vertices
+// can lack a dictionary ID because the durable dictionary owns only Edges.
+func (c *GraphCache[S, T]) rankStoredDegreeFallbackLocked(ctx context.Context, prefix string, dir DegreeDirection, ranking *degreeRanking[S]) {
+	scope := queryViewFromContext(ctx)
+	now := c.applicationTime()
+	accum := make(map[vertexID]degreeAccum)
+	c.walkVertexPrefix(ctx, prefix, "", true, false, false, func(projected string) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		key := c.prefixKeys.decode(projected)
+		if c.vertices.HasAt(key, now) {
+			if id, ok := c.dict.lookup(key); ok {
+				accum[id] = degreeAccum{}
+			} else {
+				ranking.add(DegreeEntry[S]{Key: key})
+			}
+		}
+		return true
+	})
+	if len(accum) == 0 {
+		return
+	}
+	if dir == DegreeOut || dir == DegreeBoth {
+		c.foldDegreeOut(ctx, scope, now, accum)
+	}
+	if dir == DegreeIn || dir == DegreeBoth {
+		c.foldDegreeIn(ctx, scope, now, accum)
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	c.dict.mu.RLock()
 	defer c.dict.mu.RUnlock()
 	for id, a := range accum {
