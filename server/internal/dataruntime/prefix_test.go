@@ -210,41 +210,64 @@ func TestStoredEdgePrefixDeleteRollbackScopeAndReopen(t *testing.T) {
 }
 
 func TestEdgePrefixDeleteUsesAppliedViewWhilePeerDeleteAwaitsWAL(t *testing.T) {
-	ctx := t.Context()
-	rt, svc := openStoredPrefixRuntime(t, t.TempDir())
-	svc.WithTombstoneTTL(time.Hour)
-	if _, err := svc.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
-		{Tail: "p:a", Head: "head", Weight: 1}, {Tail: "p:b", Head: "head", Weight: 2},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	peer := hlc.NodeID{7}
-	now := time.Now()
-	remote := &pb.Mutation{
-		Origin: peer[:], Seq: 1, Hlc: newHLC(now.UnixNano(), peer), TombstoneExpiration: timestamppb.New(now.Add(time.Hour)),
-		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertex{DeleteVertex: &pb.DeleteVertexRequest{Key: "p:a"}}},
-	}
-	write := rt.tarp.stage
-	rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject peer WAL")}
-	}
-	if err := svc.ApplyMutation(ctx, remote); connect.CodeOf(err) != connect.CodeUnavailable {
-		t.Fatalf("peer WAL rejection = %v", err)
-	}
-	rt.tarp.stage = write
-	if pending := svc.pendingMutations[peer][1]; pending == nil || !pending.applied {
-		t.Fatal("no applied peer Delete awaiting WAL repair")
-	}
-	resp, err := svc.DeleteEdgesByPrefix(ctx, &pb.DeleteEdgesByPrefixRequest{TailPrefix: "p:", Limit: 1})
-	if err != nil || resp.GetDeleted() != 1 {
-		t.Fatalf("prefix Delete during pending WAL = %v, %v", resp, err)
-	}
-	victims := latestPrefixMutation(t, rt.log).GetOp().GetDeleteEdges().GetEdges()
-	if len(victims) != 1 || victims[0].Tail != "p:b" || victims[0].Head != "head" {
-		t.Fatalf("pending peer WAL changed prefix victims: %v", victims)
-	}
-	if err := svc.ApplyMutation(ctx, remote); err != nil || svc.LocalSeq(peer) != 1 || svc.publicationFaultCount != 0 {
-		t.Fatalf("peer repair = %v, seq=%d faults=%d", err, svc.LocalSeq(peer), svc.publicationFaultCount)
+	for _, deletedEndpoint := range []string{"tail", "head"} {
+		t.Run(deletedEndpoint, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			rt, svc := openStoredPrefixRuntime(t, dir)
+			svc.WithTombstoneTTL(time.Hour)
+			edges := []*pb.Edge{{Tail: "p:a", Head: "common", Weight: 1}, {Tail: "p:b", Head: "common", Weight: 2}}
+			request := &pb.DeleteEdgesByPrefixRequest{TailPrefix: "p:", Limit: 1}
+			if deletedEndpoint == "head" {
+				for _, edge := range edges {
+					edge.Tail, edge.Head = edge.Head, edge.Tail
+				}
+				request.TailPrefix, request.HeadPrefix = "", request.TailPrefix
+			}
+			if _, err := svc.PutEdges(ctx, &pb.PutEdgesRequest{Edges: edges}); err != nil {
+				t.Fatal(err)
+			}
+			peer := hlc.NodeID{7}
+			now := time.Now()
+			remote := &pb.Mutation{
+				Origin: peer[:], Seq: 1, Hlc: newHLC(now.UnixNano(), peer), TombstoneExpiration: timestamppb.New(now.Add(time.Hour)),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertex{DeleteVertex: &pb.DeleteVertexRequest{Key: "p:a"}}},
+			}
+			write := rt.tarp.stage
+			rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject peer WAL")}
+			}
+			if err := svc.ApplyMutation(ctx, remote); connect.CodeOf(err) != connect.CodeUnavailable {
+				t.Fatalf("peer WAL rejection = %v", err)
+			}
+			rt.tarp.stage = write
+			if pending := svc.pendingMutations[peer][1]; pending == nil || !pending.applied {
+				t.Fatal("no applied peer Delete awaiting WAL repair")
+			}
+			resp, err := svc.DeleteEdgesByPrefix(ctx, request)
+			if err != nil || resp.GetDeleted() != 1 {
+				t.Fatalf("prefix Delete during pending WAL = %v, %v", resp, err)
+			}
+			victims := latestPrefixMutation(t, rt.log).GetOp().GetDeleteEdges().GetEdges()
+			if len(victims) != 1 || victims[0].Tail != edges[1].Tail || victims[0].Head != edges[1].Head {
+				t.Fatalf("pending peer WAL changed prefix victims: %v", victims)
+			}
+			if err := svc.ApplyMutation(ctx, remote); err != nil || svc.LocalSeq(peer) != 1 || svc.publicationFaultCount != 0 {
+				t.Fatalf("peer repair = %v, seq=%d faults=%d", err, svc.LocalSeq(peer), svc.publicationFaultCount)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, reopened := openStoredPrefixRuntime(t, dir)
+			if got := reopened.LocalSeq(peer); got != 1 {
+				t.Fatalf("reopened owner sequence = %d", got)
+			}
+			for _, edge := range edges {
+				if _, err := reopened.GetEdge(ctx, &pb.GetEdgeRequest{Tail: edge.Tail, Head: edge.Head}); connect.CodeOf(err) != connect.CodeNotFound {
+					t.Fatalf("reopened Edge %s -> %s = %v", edge.Tail, edge.Head, err)
+				}
+			}
+		})
 	}
 }
 

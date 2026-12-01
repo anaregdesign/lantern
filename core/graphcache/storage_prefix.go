@@ -148,7 +148,9 @@ func (c *GraphCache[S, T]) walkStoredTailHeads(ctx context.Context, tail S, tail
 					return err
 				}
 				projected := c.prefixKeys.encode(head)
-				if !scope.Edge(tailProj, projected) {
+				// During WAL repair a Vertex Delete is already applied, even
+				// while the committed cut still contains its metadata.
+				if !scope.Edge(tailProj, projected) || !c.vertices.HasAt(head, now) {
 					continue
 				}
 				d, err := c.storage.rows.EdgeAt(ctx, view.Rows(), graphstore.EdgeKey[S]{Tail: tail, Head: head}, now)
