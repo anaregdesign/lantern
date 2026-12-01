@@ -1321,21 +1321,27 @@ func DecodeOwnedReceiptSnapshotFrames(
 	return decodeReceiptSnapshotFrames(ctx, frames, expected, retiredConfig, receiptSnapshotTakeFrames, nil)
 }
 
-// DecodeSealedReceiptSnapshot validates the native Snapshot without
-// collecting a frame array for its Graph body. The caller supplies the exact
-// verified header, receipt rows and footer. The graph and its ordered floors
-// are consumed from independent integrity-checked spool ranges.
+type sealedReceiptSnapshotInput struct {
+	graph ReceiptBaselineGraphSource
+	rows  iter.Seq2[*pb.SnapshotResponse, error]
+}
+
+// DecodeSealedReceiptSnapshot validates the native Snapshot with one receipt
+// frame at a time. The envelope holds the original header and footer, and
+// the receipt, Graph and floor readers check their privately sealed spool.
 func DecodeSealedReceiptSnapshot(
 	ctx context.Context,
-	envelope []*pb.SnapshotResponse,
+	envelope [2]*pb.SnapshotResponse,
+	rows iter.Seq2[*pb.SnapshotResponse, error],
 	source ReceiptBaselineGraphSource,
 	expected mutationreceipt.Config,
 	retiredConfig mutationreceipt.RetiredCatalogConfig,
 ) (ReceiptWholeStateCapture, error) {
-	if source == nil || len(envelope) < 2 {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot requires a graph envelope")
+	if source == nil || rows == nil {
+		return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot requires receipt and graph sources")
 	}
-	return decodeReceiptSnapshotFrames(ctx, envelope, expected, retiredConfig, receiptSnapshotTakeFrames, source)
+	return decodeReceiptSnapshotFrames(ctx, envelope[:], expected, retiredConfig, receiptSnapshotTakeFrames,
+		&sealedReceiptSnapshotInput{graph: source, rows: rows})
 }
 
 func validateCanonicalReceiptEnvelope(ctx context.Context, capture ReceiptWholeStateCapture, frames []*pb.SnapshotResponse, bodyStart int) error {
@@ -1370,7 +1376,7 @@ func decodeReceiptSnapshotFrames(
 	expected mutationreceipt.Config,
 	retiredConfig mutationreceipt.RetiredCatalogConfig,
 	mode receiptSnapshotDecodeMode,
-	source ReceiptBaselineGraphSource,
+	sealed *sealedReceiptSnapshotInput,
 ) (ReceiptWholeStateCapture, error) {
 	if err := ctx.Err(); err != nil {
 		return ReceiptWholeStateCapture{}, err
@@ -1452,47 +1458,85 @@ func decodeReceiptSnapshotFrames(
 	bodyStart := len(frames) - 1
 	var previousID mutationreceipt.ID
 	havePreviousID := false
-	for i, frame := range frames[1 : len(frames)-1] {
-		if err := ctx.Err(); err != nil {
-			return ReceiptWholeStateCapture{}, err
+	appendReceipt := func(row *pb.SnapshotReceipt) error {
+		receipt, err := receiptFromSnapshotRow(row)
+		if err != nil {
+			return err
 		}
-		if row := frame.GetReceipt(); row != nil {
-			if bodyStart < len(frames)-1 {
-				return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot receipt row follows graph data")
+		if havePreviousID && bytes.Compare(previousID[:], receipt.ID[:]) >= 0 {
+			return fmt.Errorf("receipt Snapshot rows are not in strict epoch and ID order")
+		}
+		previousID = receipt.ID
+		havePreviousID = true
+		if sealed != nil {
+			canonical, err := receiptSnapshotRow(receipt)
+			if err != nil {
+				return err
 			}
-			receipt, err := receiptFromSnapshotRow(row)
+			if !proto.Equal(canonical, row) {
+				return fmt.Errorf("sealed receipt Snapshot row is not canonical")
+			}
+		}
+		epoch := receiptSnapshotReceiptEpoch(receipt.ID)
+		if epoch == state.Epoch {
+			state.Receipts = append(state.Receipts, receipt)
+			activeReceiptCount++
+		} else if index, exists := retiredEpochs[epoch]; exists {
+			retiredState.Epochs[index].State.Receipts =
+				append(retiredState.Epochs[index].State.Receipts, receipt)
+			retiredReceiptCount++
+		} else {
+			return fmt.Errorf("receipt Snapshot row belongs to an undeclared epoch")
+		}
+		return nil
+	}
+	var source ReceiptBaselineGraphSource
+	if sealed != nil {
+		source = sealed.graph
+		for frame, err := range sealed.rows {
 			if err != nil {
 				return ReceiptWholeStateCapture{}, err
 			}
-			if havePreviousID && bytes.Compare(previousID[:], receipt.ID[:]) >= 0 {
-				return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot rows are not in strict epoch and ID order")
+			if err := ctx.Err(); err != nil {
+				return ReceiptWholeStateCapture{}, err
 			}
-			previousID = receipt.ID
-			havePreviousID = true
-			epoch := receiptSnapshotReceiptEpoch(receipt.ID)
-			if epoch == state.Epoch {
-				state.Receipts = append(state.Receipts, receipt)
-				activeReceiptCount++
-			} else if index, exists := retiredEpochs[epoch]; exists {
-				retiredState.Epochs[index].State.Receipts =
-					append(retiredState.Epochs[index].State.Receipts, receipt)
-				retiredReceiptCount++
-			} else {
-				return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot row belongs to an undeclared epoch")
+			if err := ValidateReceiptSnapshotFrame(frame); err != nil {
+				return ReceiptWholeStateCapture{}, err
 			}
-			continue
+			if header.GetNamespaceFormat() != "" {
+				if err := validatePhysicalDataIdentities(frame.ProtoReflect()); err != nil {
+					return ReceiptWholeStateCapture{}, fmt.Errorf("snapshot crosses physical data boundary: %w", err)
+				}
+			}
+			if err := appendReceipt(frame.GetReceipt()); err != nil {
+				return ReceiptWholeStateCapture{}, err
+			}
 		}
-		if bodyStart == len(frames)-1 {
-			bodyStart = i + 1
+	} else {
+		for i, frame := range frames[1 : len(frames)-1] {
+			if err := ctx.Err(); err != nil {
+				return ReceiptWholeStateCapture{}, err
+			}
+			if row := frame.GetReceipt(); row != nil {
+				if bodyStart < len(frames)-1 {
+					return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot receipt row follows graph data")
+				}
+				if err := appendReceipt(row); err != nil {
+					return ReceiptWholeStateCapture{}, err
+				}
+			} else if bodyStart == len(frames)-1 {
+				bodyStart = i + 1
+			}
 		}
 	}
 	body := frames[bodyStart : len(frames)-1]
-	if source != nil && len(body) != 0 {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot envelope contains graph body frames")
-	}
+	wireRetired := retiredState
 	retiredState, err = canonicalReceiptSnapshotRetiredState(retiredConfig, retiredState)
 	if err != nil {
 		return ReceiptWholeStateCapture{}, err
+	}
+	if sealed != nil && !equalRetiredCatalogSnapshot(retiredState, wireRetired) {
+		return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot retired rows changed during canonicalization")
 	}
 	if activeReceiptCount != footer.GetActiveReceiptCount() ||
 		retiredReceiptCount != footer.GetRetiredReceiptCount() ||
@@ -1544,6 +1588,19 @@ func decodeReceiptSnapshotFrames(
 	footerFrame.GetFooter().RetiredEpochCount = 0
 	footerFrame.GetFooter().RetiredReceiptCount = 0
 	footerFrame.GetFooter().OriginCount = 0
+	if sealed != nil {
+		capture.Graph = []*pb.SnapshotResponse{headerFrame, footerFrame}
+		total := activeReceiptCount + retiredReceiptCount
+		if total > uint64(math.MaxInt) ||
+			!proto.Equal(receiptSnapshotHeaderFrame(capture), frames[0]) ||
+			!proto.Equal(receiptSnapshotFooterFrame(capture, int(total)), frames[len(frames)-1]) {
+			return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot envelope is not canonical")
+		}
+		if err := ctx.Err(); err != nil {
+			return ReceiptWholeStateCapture{}, err
+		}
+		return capture, nil
+	}
 	if mode == receiptSnapshotTakeFrames {
 		capture.Graph = []*pb.SnapshotResponse{headerFrame, footerFrame}
 		if err := validateCanonicalReceiptEnvelope(ctx, capture, frames, bodyStart); err != nil {

@@ -182,7 +182,7 @@ func (g *sealedReceiptGraph) ContainsVertex(ctx context.Context, key string) (bo
 }
 
 func (g *sealedReceiptGraph) Body(ctx context.Context) iter.Seq2[*pb.SnapshotResponse, error] {
-	return decodeSealedGraphRecords(g.BodyRecords(ctx))
+	return decodeSealedReceiptRecords(g.BodyRecords(ctx))
 }
 
 func (g *sealedReceiptGraph) BodyRecords(ctx context.Context) iter.Seq2[[]byte, error] {
@@ -194,7 +194,13 @@ func (g *sealedReceiptGraph) Floors(ctx context.Context, kind graphstore.FloorKi
 	if !exists {
 		return func(func(*pb.SnapshotResponse, error) bool) {}
 	}
-	return decodeSealedGraphRecords(g.records(ctx, section, int64(section.size), 0, section.frames))
+	return decodeSealedReceiptRecords(g.records(ctx, section, int64(section.size), 0, section.frames))
+}
+
+func (g *sealedReceiptGraph) receiptRows(ctx context.Context) iter.Seq2[*pb.SnapshotResponse, error] {
+	// Only receipt frames are decoded. Integrity and EOF still cover the
+	// original complete spool, including the header, Graph and footer.
+	return decodeSealedReceiptRecords(g.records(ctx, g.full, math.MaxInt64, 1, g.bodyStart))
 }
 
 var errStopReceiptGraphIteration = errors.New("stop receipt Graph iteration")
@@ -227,7 +233,7 @@ func (g *sealedReceiptGraph) records(ctx context.Context, section receiptSpoolSe
 	}
 }
 
-func decodeSealedGraphRecords(records iter.Seq2[[]byte, error]) iter.Seq2[*pb.SnapshotResponse, error] {
+func decodeSealedReceiptRecords(records iter.Seq2[[]byte, error]) iter.Seq2[*pb.SnapshotResponse, error] {
 	return func(yield func(*pb.SnapshotResponse, error) bool) {
 		for raw, err := range records {
 			var frame *pb.SnapshotResponse

@@ -213,6 +213,7 @@ func (c *ReceiptSnapshotCollector) collect(
 		frameCount         uint64
 		canonicalSpoolSize uint64
 		state              receiptSnapshotCollectState
+		envelope           [2]*pb.SnapshotResponse
 	)
 	for stream.Receive() {
 		if err := ctx.Err(); err != nil {
@@ -245,6 +246,16 @@ func (c *ReceiptSnapshotCollector) collect(
 		}
 		if err := c.acceptReceiptSnapshotFrame(frame, frameCount, &state); err != nil {
 			return nil, err
+		}
+		if nativeInstall && (frame.GetHeader() != nil || frame.GetFooter() != nil) {
+			slot := 0
+			if frame.GetFooter() != nil {
+				slot = 1
+			}
+			envelope[slot], err = decodeReceiptSnapshotSpoolFrame(raw)
+			if err != nil {
+				return nil, err
+			}
 		}
 		var size [4]byte
 		binary.BigEndian.PutUint32(size[:], uint32(len(raw)))
@@ -310,35 +321,30 @@ func (c *ReceiptSnapshotCollector) collect(
 		writer.hash.Sum(writer.section.digest[:0])
 		sealed.floors[kind] = writer.section
 	}
-	decodeCount := frameCount
-	if nativeInstall {
-		decodeCount -= state.graphFrames
-	}
-	frames := make([]*pb.SnapshotResponse, 0, int(decodeCount))
-	err = visitVerifiedReceiptSnapshotSpool(ctx, spool, frameCount, canonicalSpoolSize, digest, c.config.Limits, func(index uint64, raw []byte) error {
-		if nativeInstall && index >= bodyStart && index < frameCount-1 {
-			return nil
-		}
-		frame, err := decodeReceiptSnapshotSpoolFrame(raw)
-		if err == nil {
-			frames = append(frames, frame)
-		}
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	wireHeader := proto.Clone(frames[0].GetHeader()).(*pb.SnapshotHeader)
+	var wireHeader *pb.SnapshotHeader
 	retiredConfig := c.config.ExpectedRetiredConfig
 	retiredConfig.ClockHighWater = time.Time{}
 	var capture dataruntime.ReceiptWholeStateCapture
 	if nativeInstall {
-		capture, err = dataruntime.DecodeSealedReceiptSnapshot(ctx, frames, sealed, c.config.ExpectedPolicy, retiredConfig)
+		wireHeader = envelope[0].GetHeader()
+		capture, err = dataruntime.DecodeSealedReceiptSnapshot(ctx, envelope, sealed.receiptRows(ctx), sealed, c.config.ExpectedPolicy, retiredConfig)
 	} else {
+		frames := make([]*pb.SnapshotResponse, 0, int(frameCount))
+		err = visitVerifiedReceiptSnapshotSpool(ctx, spool, frameCount, canonicalSpoolSize, digest, c.config.Limits, func(_ uint64, raw []byte) error {
+			frame, err := decodeReceiptSnapshotSpoolFrame(raw)
+			if err == nil {
+				frames = append(frames, frame)
+			}
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		wireHeader = proto.CloneOf(frames[0].GetHeader())
 		capture, err = dataruntime.DecodeOwnedReceiptSnapshotFrames(ctx, frames, c.config.ExpectedPolicy, retiredConfig)
 	}
 	if err != nil {
-		return nil, receiptSnapshotCollectError("%v", err)
+		return nil, fmt.Errorf("%w: %w", errReceiptSnapshotCollect, err)
 	}
 	var retiredReceipts uint64
 	for _, member := range capture.Retired.Epochs {
