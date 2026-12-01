@@ -229,6 +229,9 @@ class WorkflowRoutingTest(unittest.TestCase):
         build = text.split("  build:\n")[1].split("  rust-windows:")[0]
         self.assertIn("    if: always()\n", build)
         self.assertIn("run: python3 -B .github/scripts/current_qualification_result.py", build)
+        modules = text.split("  modules:\n")[1].split("  build:\n")[0]
+        self.assertIn("    if: ${{ !cancelled() }}\n", modules)
+        self.assertIn("needs.scope.result", modules)
         for name in ("lint", "proto", "govulncheck"):
             body = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  [\w-]+:\n|\Z)", text).group(1)
             self.assertIn("    if: always()\n", body)

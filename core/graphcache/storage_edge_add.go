@@ -368,11 +368,19 @@ func foldStoredEdgeAppend[S comparable, T any](ctx context.Context, rows *graphs
 // mergeStoredEdgeAppendSources merges ordered, explicit Adds with the pinned
 // rows. An identical publication already visible in storage is emitted once.
 func mergeStoredEdgeAppendSources[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], header graphstore.Edge, sources []storedEdgeAppendSource, cutoff time.Time, stored func(graphstore.SourceID, graphstore.Source) error, pending func(storedEdgeAppendSource) error) error {
+	return mergeStoredEdgeSources(ctx, sources, func(visit func(graphstore.SourceID, graphstore.Source) error) error {
+		return rows.VisitOrderedEdgeSources(ctx, view, key, header, func(id graphstore.SourceID, source graphstore.Source) error {
+			if !cutoff.IsZero() && !cache.IsLiveAt(source.Expiration, cutoff) {
+				return nil
+			}
+			return visit(id, source)
+		})
+	}, stored, pending)
+}
+
+func mergeStoredEdgeSources(ctx context.Context, sources []storedEdgeAppendSource, scan func(func(graphstore.SourceID, graphstore.Source) error) error, stored func(graphstore.SourceID, graphstore.Source) error, pending func(storedEdgeAppendSource) error) error {
 	next := 0
-	err := rows.VisitOrderedEdgeSources(ctx, view, key, header, func(id graphstore.SourceID, source graphstore.Source) error {
-		if !cutoff.IsZero() && !cache.IsLiveAt(source.Expiration, cutoff) {
-			return nil
-		}
+	err := scan(func(id graphstore.SourceID, source graphstore.Source) error {
 		for next < len(sources) {
 			row := sources[next]
 			if source.HLC.Less(row.Source.HLC) {
@@ -497,11 +505,13 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend() error {
 	}
 	stage := tx.stage
 	if stage.overlapsStoredOwner {
-		// Both effects now remain applied after a definite rejection.
-		// Neither retry may use the generic whole-bucket writer.
-		reader := stage.storedAppend.buckets[0].plan.after.reader.(*pendingStoredEdgeReader[S, T])
-		for _, row := range reader.sources {
-			row.owner.isolated.Store(true)
+		// Every affected row group remains applied. All owners sharing a
+		// group, including owners of other groups, must repair independently.
+		for _, bucket := range stage.storedAppend.buckets {
+			reader := bucket.plan.after.reader.(*pendingStoredEdgeReader[S, T])
+			for _, row := range reader.sources {
+				row.owner.isolated.Store(true)
+			}
 		}
 		stage.storedAppend = nil
 		return nil

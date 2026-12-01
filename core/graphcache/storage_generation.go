@@ -126,6 +126,9 @@ func (s *storageResidency[S, T]) streamColdEdge(ctx context.Context, chunk *grap
 	switch pending := reader.(type) {
 	case *pendingStoredEdgeReader[S, T]:
 		matches = matches || !found && pending.created
+		if pending.reset != nil {
+			matches = found && edge == pending.reset.after.header
+		}
 	case *pendingStoredResetReader[S, T]:
 		matches = found && edge == pending.after
 	}

@@ -191,7 +191,11 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	if op == nil {
 		return &pb.PutVerticesResponse{Outcomes: wireOutcomes}, nil
 	}
-	effect, err := newGraphPutEffectEnvelope(s.newLocalMutationLocked(op, ts), acceptedPutOutcomes(outcomes))
+	mutation := s.newLocalMutationLocked(op, ts)
+	if err := s.checkUnscopedOwnedEdgeOverlap(mutation); err != nil {
+		return nil, err
+	}
+	effect, err := newGraphPutEffectEnvelope(mutation, acceptedPutOutcomes(outcomes))
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("local Put publication evidence: %w", err))
 	}

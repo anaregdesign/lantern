@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
@@ -85,13 +88,8 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	graph := s.storedEdgeGraphLocked()
 	overPending := graph == nil
 	if overPending {
-		if s.publicationFaultCount == 0 ||
-			s.receiptCommitFaulted || s.snapshotInstallFaulted || s.log == nil ||
-			s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
-			return nil, nil, nil
-		}
-		graph, _ = s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
-		if graph == nil || graph != s.runtime.graph || !graph.SupportsMutationStaging() {
+		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+		if graph == nil {
 			return nil, nil, nil
 		}
 	}
@@ -160,6 +158,86 @@ func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendi
 	return "", err
 }
 
+func (s *Executor) dirtyGraphOnlyStoredEdgeGraphLocked() *graphcache.GraphCache[string, *pb.Vertex] {
+	if s.publicationFaultCount == 0 || s.receiptCommitFaulted || s.snapshotInstallFaulted || s.log == nil ||
+		s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
+		return nil
+	}
+	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
+	if graph == nil || graph != s.runtime.graph || !graph.SupportsMutationStaging() {
+		return nil
+	}
+	return graph
+}
+
+func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, name string) (graphApplyResult, error) {
+	var owner *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
+	var outcome graphcache.PutOutcome
+	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
+		var err error
+		owner, outcome, err = graph.TryApplyStoredEdgePutOverPending(ctx, items, ts)
+		if err != nil {
+			return graphApplyResult{}, writeError(err)
+		}
+	}
+	var outcomes []graphcache.PutOutcome
+	if owner != nil {
+		outcomes = []graphcache.PutOutcome{outcome}
+	} else {
+		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
+			return graphApplyResult{}, err
+		}
+		outcomes = s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts)
+		if s.tombstoneTTL > 0 && s.onTombstoneClampReject != nil {
+			for _, outcome := range outcomes {
+				if outcome == graphcache.PutOutcomeSuperseded {
+					s.onTombstoneClampReject()
+				}
+			}
+		}
+	}
+	effect, err := newOwnedGraphPutEffectEnvelope(m, outcomes)
+	if err != nil {
+		return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
+	}
+	effect.ownedReset = owner
+	return graphApplyResult{opName: name, walOp: effect}, nil
+}
+
+func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutation, keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, name string) (graphApplyResult, error) {
+	var owner *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
+	if s.tombstoneTTL > 0 {
+		if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
+			var err error
+			owner, err = graph.TryApplyStoredEdgeDeleteOverPending(ctx, keys, ts, expiration)
+			if err != nil {
+				return graphApplyResult{}, writeError(err)
+			}
+		}
+	}
+	var accepted []int
+	switch {
+	case owner != nil:
+		accepted = []int{0}
+	default:
+		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
+			return graphApplyResult{}, err
+		}
+		if s.tombstoneTTL > 0 {
+			accepted = s.mutations.DeleteEdgesHLCDecisions(keys, ts, expiration).AcceptedIndexes()
+		} else {
+			s.mutations.DeleteEdges(keys)
+			accepted = allAcceptedIndexes(len(keys))
+		}
+	}
+	effect, err := newOwnedGraphDeleteEffectEnvelope(m, accepted)
+	if err != nil {
+		return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
+	}
+	effect.ownedReset = owner
+	return graphApplyResult{opName: name, walOp: effect}, nil
+}
+
 func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, error) {
 	if len(items) == 1 && s.publicationFaultCount != 0 && s.runtime != nil &&
 		s.runtime.tarp != nil && !s.runtime.ReceiptsEnabled() {
@@ -194,6 +272,12 @@ func (s *Executor) overlapsPendingGraphAdd(items []graphcache.EdgeItem[string]) 
 		endpoints[item.Tail] = struct{}{}
 		endpoints[item.Head] = struct{}{}
 	}
+	if s.anyPendingOwnedEdgeReset(func(key graphcache.EdgeKey[string]) bool {
+		_, found := edges[key]
+		return found
+	}) {
+		return true
+	}
 	return s.anyPendingGraphAdd(func(effect *graphAddEffectEnvelope) bool {
 		return acceptedAddEdgeMatches(effect, func(key graphcache.EdgeKey[string]) bool {
 			if _, found := edges[key]; found {
@@ -226,12 +310,39 @@ func acceptedAddEdgeMatches(effect *graphAddEffectEnvelope, match func(graphcach
 }
 
 func (s *Executor) anyPendingGraphAdd(match func(*graphAddEffectEnvelope) bool) bool {
+	return s.anyPendingGraphEffect(func(effect mutationlog.MutationOp) bool {
+		add, ok := effect.(*graphAddEffectEnvelope)
+		return ok && add != nil && !add.receiptBearing() && !add.ownedRows.WALOnly() && match(add)
+	})
+}
+
+func (s *Executor) anyPendingOwnedEdgeReset(match func(graphcache.EdgeKey[string]) bool) bool {
+	return s.anyPendingGraphEffect(func(effect mutationlog.MutationOp) bool {
+		var mutation *pb.Mutation
+		switch entry := effect.(type) {
+		case *graphPutEffectEnvelope:
+			if entry != nil && entry.ownedReset != nil {
+				mutation = entry.GraphMutation()
+			}
+		case *graphDeleteEffectEnvelope:
+			if entry != nil && entry.ownedReset != nil {
+				mutation = entry.GraphMutation()
+			}
+		}
+		if mutation == nil {
+			return false
+		}
+		keys, err := tarpMutationKeys(mutation)
+		return err == nil && slices.ContainsFunc(keys.Edges, match)
+	})
+}
+
+func (s *Executor) anyPendingGraphEffect(match func(mutationlog.MutationOp) bool) bool {
 	overlaps := func(pending *pendingMutation) bool {
 		if pending == nil || !pending.applied || !pending.faulted {
 			return false
 		}
-		effect, ok := pending.walOp.(*graphAddEffectEnvelope)
-		return ok && effect != nil && !effect.receiptBearing() && match(effect)
+		return match(pending.walOp)
 	}
 	if overlaps(s.pendingLocalMutation) {
 		return true
@@ -244,10 +355,10 @@ func (s *Executor) anyPendingGraphAdd(match func(*graphAddEffectEnvelope) bool) 
 	return false
 }
 
-// Graph-first whole-bucket and endpoint edits need an independently scoped
-// writer before they can intersect a bucket with multiple unrepaired Adds.
+// Whole-bucket and endpoint edits can write applied state from another
+// operation. Protected contribution Deletes keep their existing point writer.
 // Prefix callers supply the exact preflight victims.
-func (s *Executor) checkUnscopedOwnedAddOverlap(m *pb.Mutation) error {
+func (s *Executor) checkUnscopedOwnedEdgeOverlap(m *pb.Mutation) error {
 	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
 		return nil
 	}
@@ -263,14 +374,17 @@ func (s *Executor) checkUnscopedOwnedAddOverlap(m *pb.Mutation) error {
 	for _, key := range keys.Vertices {
 		vertices[key] = struct{}{}
 	}
-	if s.anyPendingGraphAdd(func(effect *graphAddEffectEnvelope) bool {
-		return effect.ownedRows != nil && effect.ownedRows.RequiresIsolatedStorage() &&
-			acceptedAddEdgeMatches(effect, func(key graphcache.EdgeKey[string]) bool {
-				_, edge := edges[key]
-				_, tail := vertices[key.Tail]
-				_, head := vertices[key.Head]
-				return edge || tail || head
-			})
+	match := func(key graphcache.EdgeKey[string]) bool {
+		_, edge := edges[key]
+		_, tail := vertices[key.Tail]
+		_, head := vertices[key.Head]
+		return edge || tail || head
+	}
+	if s.anyPendingOwnedEdgeReset(match) || s.anyPendingGraphAdd(func(effect *graphAddEffectEnvelope) bool {
+		if len(keys.Contributions) != 0 && !effect.ownedRows.RequiresIsolatedStorage() {
+			return false
+		}
+		return acceptedAddEdgeMatches(effect, match)
 	}) {
 		return connect.NewError(connect.CodeUnavailable, errPendingEdgeAddRepair)
 	}

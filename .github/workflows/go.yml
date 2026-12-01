@@ -105,7 +105,9 @@ jobs:
   modules:
     name: Modules and coverage
     needs: scope
-    if: always()
+    # Report classification failures, but release the concurrency slot on
+    # cancellation so a superseding commit can start its required checks.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     env:
       GO_MODULES: ${{ needs.scope.outputs.go_modules }}

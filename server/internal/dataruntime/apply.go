@@ -228,8 +228,13 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 	if err != nil {
 		return graphApplyResult{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
 	}
-	if !isAnyGraphAdd(m) {
-		if err := s.checkUnscopedOwnedAddOverlap(m); err != nil {
+	switch m.GetOp().GetOp().(type) {
+	case *pb.MutationOp_AddEdge, *pb.MutationOp_AddEdges,
+		*pb.MutationOp_PutEdge, *pb.MutationOp_PutEdges, *pb.MutationOp_ReplicatedPutEdges,
+		*pb.MutationOp_DeleteEdge, *pb.MutationOp_DeleteEdges:
+		// The Edge apply route first tries to acquire independent row ownership.
+	default:
+		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
 			return graphApplyResult{}, err
 		}
 	}
@@ -414,20 +419,11 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		if e == nil {
 			return graphApplyResult{}, nil
 		}
-		outcomes := s.mutations.PutEdgesWithExpirationHLCOutcomes([]graphcache.EdgeItem[string]{{
+		return s.applyReplicatedEdgePuts(ctx, m, []graphcache.EdgeItem[string]{{
 			NoEndpointCreation: m.GetOp().GetNoEndpointCreation(),
 			Tail:               e.GetTail(), Head: e.GetHead(), Weight: e.GetWeight(),
 			Expiration: prototime.Expiration(e.GetExpiration()),
-		}}, ts)
-		if outcomes[0] == graphcache.PutOutcomeSuperseded && useTomb && s.onTombstoneClampReject != nil {
-			s.onTombstoneClampReject()
-		}
-		opName = "PutEdge"
-		effect, err := newOwnedGraphPutEffectEnvelope(m, outcomes)
-		if err != nil {
-			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
-		}
-		return graphApplyResult{opName: opName, walOp: effect}, nil
+		}}, ts, "PutEdge")
 
 	case *pb.MutationOp_PutEdges:
 		// Batch-routed (#840): one lock cycle; rejected counts tombstone-
@@ -446,20 +442,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 				Expiration:         prototime.Expiration(e.GetExpiration()),
 			})
 		}
-		outcomes := s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts)
-		if useTomb && s.onTombstoneClampReject != nil {
-			for _, outcome := range outcomes {
-				if outcome == graphcache.PutOutcomeSuperseded {
-					s.onTombstoneClampReject()
-				}
-			}
-		}
-		opName = "PutEdges"
-		effect, err := newOwnedGraphPutEffectEnvelope(m, outcomes)
-		if err != nil {
-			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
-		}
-		return graphApplyResult{opName: opName, walOp: effect}, nil
+		return s.applyReplicatedEdgePuts(ctx, m, items, ts, "PutEdges")
 
 	case *pb.MutationOp_ReplicatedPutEdges:
 		entries := op.ReplicatedPutEdges.GetEntries()
@@ -486,38 +469,11 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: ReplicatedPutEdge entry has no outcome"))
 			}
 		}
-		outcomes := s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts)
-		if useTomb && s.onTombstoneClampReject != nil {
-			for _, outcome := range outcomes {
-				if outcome == graphcache.PutOutcomeSuperseded {
-					s.onTombstoneClampReject()
-				}
-			}
-		}
-		opName = "ReplicatedPutEdges"
-		effect, err := newOwnedGraphPutEffectEnvelope(m, outcomes)
-		if err != nil {
-			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
-		}
-		return graphApplyResult{opName: opName, walOp: effect}, nil
+		return s.applyReplicatedEdgePuts(ctx, m, items, ts, "ReplicatedPutEdges")
 
 	case *pb.MutationOp_DeleteEdge:
 		k := op.DeleteEdge
-		if useTomb {
-			rows := s.mutations.DeleteEdgesHLCDecisions([]graphcache.EdgeKey[string]{{Tail: k.GetTail(), Head: k.GetHead()}}, ts, tombExp)
-			effect, err := newOwnedGraphDeleteEffectEnvelope(m, rows.AcceptedIndexes())
-			if err != nil {
-				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
-			}
-			return graphApplyResult{opName: "DeleteEdge", walOp: effect}, nil
-		} else {
-			s.mutations.DeleteEdges([]graphcache.EdgeKey[string]{{Tail: k.GetTail(), Head: k.GetHead()}})
-			effect, err := newOwnedGraphDeleteEffectEnvelope(m, []int{0})
-			if err != nil {
-				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
-			}
-			return graphApplyResult{opName: "DeleteEdge", walOp: effect}, nil
-		}
+		return s.applyReplicatedEdgeDeletes(ctx, m, []graphcache.EdgeKey[string]{{Tail: k.GetTail(), Head: k.GetHead()}}, ts, tombExp, "DeleteEdge")
 
 	case *pb.MutationOp_DeleteEdges:
 		in := op.DeleteEdges.GetEdges()
@@ -525,21 +481,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		for _, e := range in {
 			keys = append(keys, graphcache.EdgeKey[string]{Tail: e.GetTail(), Head: e.GetHead()})
 		}
-		if useTomb {
-			rows := s.mutations.DeleteEdgesHLCDecisions(keys, ts, tombExp)
-			effect, err := newOwnedGraphDeleteEffectEnvelope(m, rows.AcceptedIndexes())
-			if err != nil {
-				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
-			}
-			return graphApplyResult{opName: "DeleteEdges", walOp: effect}, nil
-		} else {
-			s.mutations.DeleteEdges(keys)
-			effect, err := newOwnedGraphDeleteEffectEnvelope(m, allAcceptedIndexes(len(keys)))
-			if err != nil {
-				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
-			}
-			return graphApplyResult{opName: "DeleteEdges", walOp: effect}, nil
-		}
+		return s.applyReplicatedEdgeDeletes(ctx, m, keys, ts, tombExp, "DeleteEdges")
 
 	case *pb.MutationOp_DeleteEdgeContribution, *pb.MutationOp_DeleteEdgeContributions:
 		keys, name, err := edgeContributionDeleteMutationKeys(m.GetOp())
