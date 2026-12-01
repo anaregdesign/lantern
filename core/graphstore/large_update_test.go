@@ -382,6 +382,28 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 	}
 }
 
+// ReplaceRowsForOwnerTest exercises the production generation copy without
+// manufacturing the engine's segment-count limit in a cross-package test.
+func ReplaceRowsForOwnerTest(ctx context.Context, db *DB) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	base, err := db.raw.Snapshot()
+	if err != nil {
+		return err
+	}
+	next := db.head
+	plan := rowUpdate{generation: next.active, rowSort: rowSort{ctx: ctx, dir: db.planDir}}
+	plan.Put(append(ServicePrefix(next.active), 0x6f), []byte("copy witness"))
+	err = errors.Join(plan.err, next.advance())
+	if err == nil {
+		err = plan.seal()
+	}
+	if err == nil {
+		err = db.replaceRows(ctx, base, &plan, next)
+	}
+	return errors.Join(err, plan.close(), base.Close())
+}
+
 func TestCanceledSpillLeavesCommittedRowsUnchanged(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})

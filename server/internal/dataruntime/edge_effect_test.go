@@ -607,8 +607,19 @@ func TestGraphOnlyOverlappingAddOwnsItsCommittedRows(t *testing.T) {
 }
 
 func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
-	for _, mode := range []string{"Put first", "Add first", "reopen after Put"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		addFirst bool
+		reopen   bool
+		masksAdd bool
+	}{
+		{name: "Put first"},
+		{name: "Add first", addFirst: true},
+		{name: "reopen after Put", reopen: true},
+		{name: "mask Add and repair Put first", masksAdd: true},
+		{name: "mask Add and repair Add first", masksAdd: true, addFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			directory := t.TempDir()
 			rt, service := newStagedGraphFirstVertexRuntime(t, directory)
@@ -625,7 +636,11 @@ func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
 					Edge: &pb.Edge{Tail: tail, Head: head, Weight: 7}, ContribId: sourceID[:],
 				}},
 			}}
-			put := &pb.Mutation{Origin: putOrigin[:], Seq: 1, Hlc: newHLC(stamp+1, putOrigin), Op: &pb.MutationOp{
+			putWall := stamp + 1
+			if tc.masksAdd {
+				putWall = stamp + 3
+			}
+			put := &pb.Mutation{Origin: putOrigin[:], Seq: 1, Hlc: newHLC(putWall, putOrigin), Op: &pb.MutationOp{
 				NoEndpointCreation: true, Op: &pb.MutationOp_PutEdges{PutEdges: &pb.PutEdgesRequest{
 					Edges: []*pb.Edge{nil, {Tail: tail, Head: head, Weight: 5}},
 				}},
@@ -637,7 +652,7 @@ func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
 			if !errors.Is(err, reject) || service.LocalSeq(addOrigin) != 0 {
 				t.Fatalf("original Add = %v, progress %d", err, service.LocalSeq(addOrigin))
 			}
-			if mode != "reopen after Put" {
+			if !tc.reopen {
 				stage := rt.tarp.stage
 				rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
 					keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
@@ -681,7 +696,7 @@ func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
 				}
 			}
 			check(2, false)
-			if mode == "Add first" {
+			if tc.addFirst {
 				if err := service.ApplyMutation(ctx, add); err != nil || service.LocalSeq(putOrigin) != 0 {
 					t.Fatalf("Add repaired ahead of pending Put: %v", err)
 				}
@@ -694,8 +709,8 @@ func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
 			if err := service.ApplyMutation(ctx, put); err != nil || service.LocalSeq(putOrigin) != 1 {
 				t.Fatalf("owned Put = %v, progress %d", err, service.LocalSeq(putOrigin))
 			}
-			check(5, mode == "Add first")
-			if mode == "reopen after Put" {
+			check(5, tc.addFirst && !tc.masksAdd)
+			if tc.reopen {
 				if err := rt.Close(); err != nil {
 					t.Fatal(err)
 				}
@@ -708,14 +723,18 @@ func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
 			if err := service.ApplyMutation(ctx, add); err != nil || service.LocalSeq(addOrigin) != 1 {
 				t.Fatalf("owned Add = %v, progress %d", err, service.LocalSeq(addOrigin))
 			}
-			check(5, true)
+			check(5, !tc.masksAdd)
 			if err := rt.Close(); err != nil {
 				t.Fatal(err)
 			}
 			_, service = newStagedGraphFirstVertexRuntime(t, directory)
 			got, err := service.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head})
-			if err != nil || got.GetEdge().GetWeight() != 12 {
-				t.Fatalf("reopened Edge = %v, %v", got, err)
+			want := float32(12)
+			if tc.masksAdd {
+				want = 5
+			}
+			if err != nil || got.GetEdge().GetWeight() != want {
+				t.Fatalf("reopened Edge = %v, %v, want weight %g", got, err, want)
 			}
 		})
 	}

@@ -444,6 +444,7 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 	if owned != len(ownedBucket.rows) {
 		return errStoredEdgeAddNeedsOwner
 	}
+	resetCommitted := false
 	if pending.reset == nil {
 		header, found, err := rows.GetEdge(snapshot, generation, ownedBucket.key)
 		if err != nil {
@@ -452,8 +453,15 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 		if !found || header != ownedBucket.header {
 			return errStoredEdgeAddNeedsOwner
 		}
-	} else if err := pending.reset.verifyRetainedAddCut(view, ownedBucket.header, ownedBucket.rows); err != nil {
-		return err
+	} else {
+		var err error
+		resetCommitted, err = pending.reset.verifyAddCut(view, ownedBucket.header)
+		if err != nil {
+			return err
+		}
+		if !pending.resetPending && !resetCommitted {
+			return errStoredEdgeAddNeedsOwner
+		}
 	}
 	for _, row := range ownedBucket.rows {
 		if err := ctx.Err(); err != nil {
@@ -472,6 +480,15 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 		actual, found, err := rows.GetSource(snapshot, generation, ownedBucket.key, row.ID)
 		if err != nil {
 			return err
+		}
+		// Before the reset is durable, the Add publishes its original
+		// Source even when the applied reset hides it. Afterward only the
+		// original WAL outcome advances for a masked Source.
+		if resetCommitted && !pending.reset.effect.keeps(row.ID, row.Source) {
+			if found {
+				return errStoredEdgeAddNeedsOwner
+			}
+			continue
 		}
 		if found {
 			if !actual.Equal(row.Source) {

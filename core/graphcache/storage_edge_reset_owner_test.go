@@ -107,7 +107,7 @@ func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 						t.Helper()
 						if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 							return storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
-								if err := owner.verifyRetainedAddCut(view, header, []storedEdgeAppendSource{{SourceEntry: pending}}); err != nil {
+								if _, err := owner.verifyAddCut(view, header); err != nil {
 									return err
 								}
 								return rows.ReplaceSource(w, gen, key, pending.ID, nil, &pending.Source)
@@ -223,7 +223,8 @@ func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 							t.Fatalf("changed reset bytes at the same header admitted: %v", err)
 						}
 						if err := db.WithReadView(func(view *graphstore.ReadView) error {
-							return owner.verifyRetainedAddCut(view, header, []storedEdgeAppendSource{{SourceEntry: pending}})
+							_, err := owner.verifyAddCut(view, header)
+							return err
 						}); !errors.Is(err, graphstore.ErrInvalidRow) {
 							t.Fatalf("Add adopted unrelated same-HLC header: %v", err)
 						}
@@ -239,11 +240,14 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 		name            string
 		op              causalWrite
 		explicitBarrier bool
+		masksAdd        bool
 	}{
 		{name: "live Put", op: resetWrite},
 		{name: "born-expired Put", op: barrierWrite},
 		{name: "explicit barrier", op: barrierWrite, explicitBarrier: true},
 		{name: "Delete", op: deleteWrite},
+		{name: "live Put masks an equal Add", op: resetWrite, masksAdd: true},
+		{name: "permanent barrier masks an older Add", op: barrierWrite, explicitBarrier: true, masksAdd: true},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			for _, resetFirst := range []bool{true, false} {
@@ -278,6 +282,12 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 					addID := graphstore.SourceID{ContribID: ContribID{3}}
 					add := graphstore.Source{HLC: stamp(5), Weight: 10, Expiration: now.Add(time.Minute)}
 					replacement := graphstore.Source{HLC: stamp(3), Weight: 20, Expiration: now.Add(time.Second)}
+					if mode.masksAdd {
+						add.HLC = replacement.HLC
+						if mode.op == barrierWrite {
+							add.HLC = stamp(2)
+						}
+					}
 					keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}}
 					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 						return errors.Join(
@@ -360,8 +370,10 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 					if addOwner == nil || addOwner.RequiresIsolatedStorage() {
 						t.Fatal("original Add did not supply an unarmed owner")
 					}
-					if owner, err := apply(add.HLC); err != nil || owner != nil {
-						t.Fatalf("reset masking equal Add returned %v/%v", owner, err)
+					if mode.op == deleteWrite {
+						if owner, err := apply(add.HLC); err != nil || owner != nil {
+							t.Fatalf("temporary Delete masking equal Add returned %v/%v", owner, err)
+						}
 					}
 					if mode.op != resetWrite {
 						if owner, err := apply(keep.HLC); err != nil || owner != nil {
@@ -381,7 +393,10 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 					}
 					checkVisible := func() {
 						t.Helper()
-						want := add.Weight + keep.Weight
+						want := keep.Weight
+						if !mode.masksAdd {
+							want += add.Weight
+						}
 						if mode.op == resetWrite {
 							want += replacement.Weight
 						}
@@ -389,7 +404,11 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 							t.Fatalf("applied weight = %g/%t, want %g", got, live, want)
 						}
 						// Force a new cold fold after the committed survivor expires.
-						if got, _, live := bucket.snapshotAt(now.Add(6 * time.Second)); !live || got != add.Weight {
+						wantAfterExpiry := add.Weight
+						if mode.masksAdd {
+							wantAfterExpiry = 0
+						}
+						if got, _, live := bucket.snapshotAt(now.Add(6 * time.Second)); live == mode.masksAdd || got != wantAfterExpiry {
 							t.Fatalf("streaming applied weight after expiry = %g/%t", got, live)
 						}
 						if !bucket.cold || cap(bucket.values) != 0 {
@@ -467,6 +486,23 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 						publishReset()
 						checkActive(true, false)
 						checkVisible()
+						if mode.masksAdd {
+							// The exact reset cut proves the masked row is gone.
+							// Do not acknowledge its Add if that row reappears.
+							changeMaskedSource := func(before, after *graphstore.Source) {
+								t.Helper()
+								if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+									return rows.ReplaceSource(w, gen, key, addID, before, after)
+								}); err != nil {
+									t.Fatal(err)
+								}
+							}
+							changeMaskedSource(nil, &add)
+							if err := write(addOwner, nil); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+								t.Fatalf("masked Add repair with conflicting committed Source = %v", err)
+							}
+							changeMaskedSource(&add, nil)
+						}
 						publishAdd()
 					} else {
 						publishAdd()
@@ -477,7 +513,7 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 						}
 						publishReset()
 					}
-					checkActive(true, true)
+					checkActive(true, !mode.masksAdd)
 					checkVisible()
 					checkCut(oldCut, false, false)
 					if _, pending := bucket.reader.(*pendingStoredEdgeReader[string, string]); pending || len(bucket.changes) != 0 {
