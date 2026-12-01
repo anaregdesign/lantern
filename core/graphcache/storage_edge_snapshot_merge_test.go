@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -11,6 +12,137 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestVertexGraphSnapshotMergesDerivedAggregateBits(t *testing.T) {
+	ctx := t.Context()
+	open := func() *graphstore.DB {
+		t.Helper()
+		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return db
+	}
+	db := open()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall, NodeID: hlc.NodeID{2}} }
+	key := func(tail string) EdgeKey[string] { return EdgeKey[string]{Tail: tail, Head: "head"} }
+	local := ContribID{1}
+	remote := ContribID{2}
+	expiration := now.Add(time.Hour)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		row := &graphstore.Source{Weight: 1, HLC: stamp(20), Expiration: expiration}
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, key("plus"), graphstore.Edge{}, graphstore.Source{Weight: 2, Expiration: expiration}),
+			rows.ReplaceSource(w, gen, key("plus"), graphstore.SourceID{ContribID: local}, nil, row),
+			rows.PutEdge(w, gen, key("nan"), graphstore.Edge{}),
+			rows.ReplaceSource(w, gen, key("nan"), graphstore.SourceID{ContribID: local}, nil, row),
+			putTestResetEdge(rows, w, gen, key("fenced"), graphstore.Edge{HLC: stamp(30)},
+				graphstore.Source{Weight: 9, HLC: stamp(30), Expiration: expiration}),
+			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	restore := func() *GraphCache[string, string] {
+		t.Helper()
+		c := NewGraphCacheWithStaging[string, string](0)
+		c.RetainDanglingEdgeHistory()
+		c.applicationClock = func() time.Time { return now }
+		if err := c.RestoreStorage(ctx, rows, old); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	live, replay := restore(), restore()
+	proof, err := live.CertifyColdVertexSnapshotBase(ctx, rows, old)
+	if err != nil || proof == nil {
+		t.Fatalf("cold aggregate proof = %v/%v", proof, err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	stage, eligible, err := BeginVertexGraphSnapshot(ctx, rows, target, now, proof)
+	if err != nil || !eligible {
+		t.Fatalf("derived aggregate base eligible=%t: %v", eligible, err)
+	}
+	defer func() {
+		if err := stage.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := stage.Seed(live); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		tail      string
+		bits      uint32
+		protected bool
+	}{
+		{"plus", 0x7f800000, false},
+		{"minus", 0xff800000, true},
+		{"nan", 0x7fc12345, false},
+		{"fenced", 0xffc54321, true},
+	} {
+		weight := math.Float32frombits(test.bits)
+		deadline := now.Add(time.Minute)
+		if err := stage.Edge(key(test.tail), test.protected, func(visit func(SnapshotContribution) error) error {
+			if err := visit(SnapshotContribution{Weight: weight, Expiration: deadline, DerivedAggregate: true}); err != nil {
+				return err
+			}
+			if test.protected {
+				replay.PutEdgesWithExpirationHLCOutcomes([]EdgeItem[string]{{Tail: test.tail, Head: "head", Weight: weight,
+					Expiration: deadline, DerivedAggregate: true, NoEndpointCreation: true}}, hlc.Timestamp{})
+			} else {
+				replay.PutEdgeDerivedAggregateWithExpirationHLC(test.tail, "head", weight, deadline, hlc.Timestamp{})
+			}
+			add := SnapshotContribution{Weight: 3, HLC: stamp(40), ContribID: remote, Expiration: expiration}
+			if err := visit(add); err != nil {
+				return err
+			}
+			replay.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{{Tail: test.tail, Head: "head", Weight: add.Weight,
+				Expiration: add.Expiration, ContribID: add.ContribID, NoEndpointCreation: test.protected}}, add.HLC)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stage.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	want, err := open().BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer want.Abort()
+	if err := replay.WriteStorageGeneration(ctx, rows, want); err != nil {
+		t.Fatal(err)
+	}
+	assertVertexSnapshotRowsMatch(t, target, want)
+}
 
 func TestVertexGraphSnapshotMergesOrdinaryEdgeEndpoints(t *testing.T) {
 	ctx := t.Context()

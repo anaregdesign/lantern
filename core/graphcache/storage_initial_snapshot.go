@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -186,6 +187,9 @@ func (s *InitialGraphSnapshot[S, T]) Edge(key EdgeKey[S], noEndpointCreation boo
 		if !cache.IsLiveAt(source.Expiration, s.now) {
 			return s.latch(fmt.Errorf("%w: expired initial graph Source", graphstore.ErrInvalidRow))
 		}
+		if source.DerivedAggregate && !validSnapshotAggregate(source) {
+			return s.latch(fmt.Errorf("%w: invalid initial graph derived aggregate", graphstore.ErrInvalidRow))
+		}
 		seen = true
 		if source.ContribID.IsZero() {
 			if hasReset {
@@ -198,7 +202,7 @@ func (s *InitialGraphSnapshot[S, T]) Edge(key EdgeKey[S], noEndpointCreation boo
 			header.HLC = source.HLC
 			state.barrier, state.watermark = hlc.Timestamp{}, source.HLC
 		} else {
-			if source.HLC == (hlc.Timestamp{}) || source.DerivedAggregate {
+			if source.HLC == (hlc.Timestamp{}) {
 				return s.latch(fmt.Errorf("%w: invalid initial graph Add", graphstore.ErrInvalidRow))
 			}
 			if state.transition(addWrite, source.HLC, s.now) != appendSource {
@@ -234,6 +238,11 @@ func (s *InitialGraphSnapshot[S, T]) Edge(key EdgeKey[S], noEndpointCreation boo
 	}
 	s.batch.Check(s.rows.PutEdge(s.batch, s.batch.ID(), graphstore.EdgeKey[S](key), header))
 	return s.latch(s.batch.Err())
+}
+
+func validSnapshotAggregate(source SnapshotContribution) bool {
+	weight := float64(source.Weight)
+	return source.ContribID.IsZero() && source.HLC == (hlc.Timestamp{}) && (math.IsNaN(weight) || math.IsInf(weight, 0))
 }
 
 func (s *InitialGraphSnapshot[S, T]) ensureEndpoints(key EdgeKey[S], deadline time.Time) error {

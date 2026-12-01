@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -48,6 +50,137 @@ func (p *initialSnapshotTargetProbe) InstallInitialGraphSnapshot(ctx context.Con
 	installed, searchErr, err := p.Executor.InstallInitialGraphSnapshot(ctx, source)
 	p.installed = installed
 	return installed, searchErr, err
+}
+
+func TestTarpDerivedAggregateSnapshotRetainsExactWireAndRows(t *testing.T) {
+	ctx := t.Context()
+	sourceID, targetID, upstream := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
+	source, producer := openTarpTestRuntime(t, filepath.Join(t.TempDir(), "source"), 8)
+	targetDir := filepath.Join(t.TempDir(), "target")
+	openTarget := func() (*ServingRuntime, *Executor) {
+		return openTarpTestGraph(t, targetDir, 8, targetID, graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0))
+	}
+	deadline := time.Now().Add(time.Hour)
+	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
+	cut := replicationSnapshotCut{
+		cutoffPerOrigin: map[string]uint64{hex.EncodeToString(upstream[:]): 1},
+		cutoffHLC:       hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: upstream},
+		cutoffLocalSeq:  1,
+	}
+	weights := map[string]uint32{"plus": 0x7f800000, "minus": 0xff800000, "nan": 0x7fc12345}
+	for _, tail := range []string{"minus", "nan", "plus"} {
+		cut.graph.Edges = append(cut.graph.Edges, graphcache.SnapshotEdge[string]{Tail: tail, Head: "head",
+			Contributions: []graphcache.SnapshotContribution{{
+				Weight: math.Float32frombits(weights[tail]), Expiration: deadline, DerivedAggregate: true,
+			}},
+		})
+	}
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
+	seed := new(snapshotFrameSink)
+	if err := sendSnapshotFrames(ctx, cut, format, seed); err != nil {
+		t.Fatal(err)
+	}
+	legacy := replication.NewGraphOnlySnapshotInstaller(producer, source.graph, spool)
+	if _, err := legacy.Install(ctx, &initialSnapshotTestStream{frames: seed.frames}); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver := openTarget()
+	sourceAdd, targetAdd := graphcache.ContribID{1}, graphcache.ContribID{2}
+	for _, tail := range []string{"minus", "nan", "plus"} {
+		if _, err := producer.AddEdge(ctx, &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: tail, Head: "head", Weight: 4}, ContribId: sourceAdd[:],
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := receiver.AddEdge(ctx, &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: tail, Head: "head", Weight: 7}, ContribId: targetAdd[:],
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget()
+	capture := func(runtime *ServingRuntime, addCount int) (*snapshotFrameSink, map[string][]byte) {
+		t.Helper()
+		sink := new(snapshotFrameSink)
+		if err := runtime.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: format}, sink); err != nil {
+			t.Fatal(err)
+		}
+		encoded := make(map[string][]byte)
+		for _, frame := range sink.frames {
+			edge := frame.GetEdge()
+			if edge == nil {
+				continue
+			}
+			aggregate := edge.GetDerivedAggregate()
+			if math.Float32bits(aggregate.GetWeight()) != weights[edge.GetTail()] || edge.GetHlc() != nil ||
+				len(edge.GetContributions()) != 0 || !aggregate.GetExpiration().AsTime().Equal(deadline) || len(aggregate.GetAdds()) != addCount {
+				t.Fatalf("native derived Edge changed provenance/float32 bits: %+v", edge)
+			}
+			wire := proto.CloneOf(edge)
+			adds := wire.GetDerivedAggregate().GetAdds()
+			if !bytes.Equal(adds[0].GetContribId(), sourceAdd[:]) || adds[0].GetWeight() != 4 ||
+				addCount == 2 && (!bytes.Equal(adds[1].GetContribId(), targetAdd[:]) || adds[1].GetWeight() != 7) {
+				t.Fatalf("native mixed Adds changed: %+v", adds)
+			}
+			wire.DerivedAggregate.Adds = adds[:1]
+			data, err := proto.Marshal(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded[edge.GetTail()] = data
+		}
+		if len(encoded) != len(weights) {
+			t.Fatalf("native derived Edge stream contained %d of %d expected Edges", len(encoded), len(weights))
+		}
+		return sink, encoded
+	}
+	native, expected := capture(source, 1)
+	probe := &initialSnapshotTargetProbe{Executor: receiver}
+	installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+	if result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: native.frames}); err != nil ||
+		!probe.installed || result.Graph.Edges != 3 {
+		t.Fatalf("native derived Snapshot = %+v, direct=%t, err=%v", result, probe.installed, err)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		if receiver.LocalSeq(sourceID) != 3 || receiver.LocalSeq(targetID) != 3 || receiver.LocalSeq(upstream) != 1 {
+			t.Fatalf("derived origin cut = %d/%d/%d", receiver.LocalSeq(sourceID), receiver.LocalSeq(targetID), receiver.LocalSeq(upstream))
+		}
+		_, actual := capture(target, 2)
+		if err := target.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			for tail, bits := range weights {
+				key := graphstore.EdgeKey[string]{Tail: tail, Head: "head"}
+				row, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{})
+				if err != nil || !found || !row.DerivedAggregate || row.HLC != (hlc.Timestamp{}) ||
+					math.Float32bits(row.Weight) != bits || !row.Expiration.Equal(deadline) || !bytes.Equal(expected[tail], actual[tail]) {
+					t.Fatalf("derived Edge %q changed raw reset or native wire: %+v/%t/%v", tail, row, found, err)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget()
+	check()
 }
 
 func TestTarpContributionTombstoneSnapshotMergesAndReopens(t *testing.T) {

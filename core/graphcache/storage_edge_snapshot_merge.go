@@ -303,10 +303,15 @@ func (s *VertexGraphSnapshot[S, T]) Edge(
 			if err := s.ctx.Err(); err != nil {
 				return err
 			}
-			if source.DerivedAggregate || !cache.IsLiveAt(source.Expiration, s.now) {
+			if !cache.IsLiveAt(source.Expiration, s.now) {
 				return fmt.Errorf("%w: unsupported seeded Edge Source", graphstore.ErrInvalidRow)
 			}
-			row := graphstore.Source{HLC: source.HLC, Weight: source.Weight, Expiration: source.Expiration}
+			if source.DerivedAggregate && !validSnapshotAggregate(source) {
+				return fmt.Errorf("%w: invalid seeded Edge derived aggregate", graphstore.ErrInvalidRow)
+			}
+			row := graphstore.Source{
+				HLC: source.HLC, Weight: source.Weight, Expiration: source.Expiration, DerivedAggregate: source.DerivedAggregate,
+			}
 			id := graphstore.SourceID{ContribID: source.ContribID}
 			if id.IsReset() {
 				if !first {

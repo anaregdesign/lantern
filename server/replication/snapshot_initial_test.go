@@ -134,7 +134,7 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 }
 
 func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
-	for _, mode := range []string{"decline", "legacy wire", "earlier key", "duplicate key", "empty key", "vertex tombstone with edge", "unordered vertex tombstone", "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier", "unordered edge barrier", "duplicate edge barrier", "derived aggregate", "failed EOF"} {
+	for _, mode := range []string{"decline", "legacy wire", "earlier key", "duplicate key", "empty key", "vertex tombstone with edge", "unordered vertex tombstone", "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier", "unordered edge barrier", "duplicate edge barrier", "derived aggregate", "finite derived aggregate", "stamped derived aggregate", "failed EOF"} {
 		t.Run(mode, func(t *testing.T) {
 			frames := graphInstallerLifecycleFrames()
 			var terminal error
@@ -193,11 +193,17 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 					head = "earlier"
 				}
 				frames = slices.Insert(frames, 1, entry("same"), entry(head))
-			case "derived aggregate":
+			case "derived aggregate", "finite derived aggregate", "stamped derived aggregate":
 				frames = snapshotStageTestFramesWithEdge()
 				edge := frames[2].GetEdge()
 				edge.Contributions = nil
 				edge.DerivedAggregate = &pb.SnapshotEdgeDerivedAggregate{Weight: float32(math.Inf(1))}
+				if mode == "finite derived aggregate" {
+					edge.DerivedAggregate.Weight = 10
+				}
+				if mode == "stamped derived aggregate" {
+					edge.Hlc = frames[0].GetHeader().GetCutoffHlc()
+				}
 			case "failed EOF":
 				terminal = connect.NewError(connect.CodeUnavailable, errors.New("controlled source final status"))
 			}
@@ -210,6 +216,9 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 				if mode == "vertex tombstone with edge" && (!source.SupportsSeededMerge() || source.ProtectedEdges()) {
 					t.Fatal("ordinary Edge with an ordered Vertex D4 did not qualify for seeded replay")
 				}
+				if mode == "derived aggregate" && !source.SupportsSeededMerge() {
+					t.Fatal("valid derived aggregate did not qualify for seeded replay")
+				}
 				return false, nil, nil
 			})
 			installer := NewStoredGraphOnlySnapshotInstaller(apply, graph, target, testGraphSnapshotSpoolConfig(t))
@@ -220,6 +229,12 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 				}
 				return
 			}
+			if mode == "finite derived aggregate" || mode == "stamped derived aggregate" {
+				if connect.CodeOf(err) != connect.CodeInternal || targetCalls != 0 || len(events) != 0 {
+					t.Fatalf("invalid provenance reached a publication path: target=%d live=%v err=%v", targetCalls, events, err)
+				}
+				return
+			}
 			if terminal != nil {
 				if !errors.Is(err, terminal) || targetCalls != 0 || len(events) != 0 {
 					t.Fatalf("failed EOF reached a publication path: target=%d live=%v err=%v", targetCalls, events, err)
@@ -227,7 +242,7 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 				return
 			}
 			wantCalls := 0
-			if mode == "decline" || mode == "vertex tombstone with edge" {
+			if mode == "decline" || mode == "vertex tombstone with edge" || mode == "derived aggregate" {
 				wantCalls = 1
 			}
 			if err != nil || targetCalls != wantCalls || !slices.Equal(apply.finishes, []bool{true}) ||

@@ -301,9 +301,6 @@ func (s *initialGraphSnapshotEligibility) source(row snapshotEdgeRow, first bool
 	if row.contribID.IsZero() && !first {
 		s.unsupportedEdge = true
 	}
-	if row.derivedAggregate {
-		s.ineligible = true
-	}
 	if !s.ineligible {
 		s.expiration(row.expiration)
 	}
