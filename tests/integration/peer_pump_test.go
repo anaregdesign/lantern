@@ -20,6 +20,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -30,6 +31,7 @@ import (
 	"github.com/anaregdesign/lantern/server/readiness"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/lantern/server/service"
+	"github.com/anaregdesign/tarp"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -5005,4 +5007,197 @@ func testPeerPumpMutualSnapshotInstall(t *testing.T, asymmetric bool) {
 		}
 	}
 	t.Logf("native GRAPH_ONLY final status preceded live publication; asymmetric=%t bounded_Snapshots=%v, invalid old reservations refused, ordinary Subscribe converged both origin10 cuts plus fresh public write, owners joined; no saved load-run attribution or external NTP", asymmetric, wantSnapshots)
+}
+
+type observedSeededSnapshotTarget struct {
+	*service.LanternService
+	result chan error
+}
+
+func (t *observedSeededSnapshotTarget) InstallInitialGraphSnapshot(ctx context.Context, source *replication.InitialGraphSnapshotSource) (bool, error, error) {
+	installed, searchErr, err := t.LanternService.InstallInitialGraphSnapshot(ctx, source)
+	observed := errors.Join(searchErr, err)
+	if observed == nil && (!source.ProtectedEdges() || !installed) {
+		observed = errors.New("protected Snapshot did not publish through the seeded durable target")
+	}
+	select {
+	case t.result <- observed:
+	default:
+	}
+	return installed, searchErr, err
+}
+
+func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+	observed := now.Add(2 * time.Second)
+	clockID := new(byte)
+	f := newPeerSecurityFixture(t, peerSecurityOptions{
+		Now:        func() time.Time { return observed },
+		TimeBounds: func() (time.Time, time.Time, error) { return observed, observed, nil },
+		Time: func() (provider.PeerTimeObservation, error) {
+			return peerWireObservation{clockID, observed, observed, 0}, nil
+		},
+		LogOptions: func(int) mutationlog.Options { return mutationlog.Options{Capacity: 4} },
+		Mount: func(_ *peerSecurityFixture, _ int, runtime *service.ServingRuntime, _ *http.ServeMux) {
+			runtime.GraphCache().RetainDanglingEdgeHistory()
+			t.Cleanup(runtime.Replication().CloseSnapshotTails)
+		},
+	})
+
+	const tail, head = "data:seeded-tail", "data:seeded-head"
+	for _, node := range f.primary {
+		for _, key := range []string{tail, head} {
+			if _, err := node.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := f.primary[1].PutVertex(ctx, &pb.PutVertexRequest{
+		Vertex: &pb.Vertex{Key: "data:receiver-only", Value: &pb.Vertex_String_{String_: "retained"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sender, receiver, shared := hlc.NodeID{0x21}, hlc.NodeID{0x22}, hlc.NodeID{0x23}
+	wall := now.Add(-time.Second).UnixNano()
+	apply := func(node int, origin hlc.NodeID, seq uint64, offset int64, weight float32, id graphcache.ContribID) {
+		t.Helper()
+		edge := &pb.Edge{Tail: tail, Head: head, Weight: weight}
+		op := &pb.MutationOp{NoEndpointCreation: true}
+		if id.IsZero() {
+			op.Op = &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: edge}}
+		} else {
+			op.Op = &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: edge, ContribId: id[:]}}
+		}
+		mutation := &pb.Mutation{NamespaceFormat: "namespaced-v1", Seq: seq, Origin: origin[:], Op: op,
+			Hlc: &pb.HLCTimestamp{WallNs: wall + offset, NodeId: origin[:]}}
+		if err := f.primary[node].ApplyMutation(ctx, mutation); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	older, incoming, retained, duplicate := graphcache.ContribID{1}, graphcache.ContribID{2}, graphcache.ContribID{3}, graphcache.ContribID{4}
+	apply(1, receiver, 1, 10, 2, graphcache.ContribID{})
+	apply(1, receiver, 2, 15, 4, older)
+	apply(1, receiver, 3, 40, 8, retained)
+	apply(0, sender, 1, 20, 7, graphcache.ContribID{})
+	apply(0, sender, 2, 30, 3, incoming)
+	for i := range f.primary {
+		apply(i, shared, 1, 35, 5, duplicate)
+	}
+	for i := range 6 {
+		if _, err := f.primary[0].PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: fmt.Sprintf("data:source-gap-%02d", i)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if first, ok := f.firstSeq(0); !ok || first <= 1 {
+		t.Fatalf("source did not evict first sequence: first=%d, present=%t", first, ok)
+	}
+	origin := hlc.NodeID{3}
+	sourceCut := f.primary[0].LocalSeq(origin)
+	receiverLocal := f.primary[1].LocalSeq(hlc.NodeID{4})
+	old, err := f.data[1].GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	target := &observedSeededSnapshotTarget{LanternService: f.primary[1], result: make(chan error, 1)}
+	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	installer := replication.NewStoredGraphOnlySnapshotInstaller(f.primary[1], f.data[1].GraphCache(), target, graphSnapshotSpoolConfig(t))
+	pump := replication.NewPump(replication.Config{
+		NodeID: hlc.NodeID{4}, NamespaceFormat: "namespaced-v1",
+		Peers: []string{f.servers[0].URL}, PeerTransport: transport,
+		BackoffMin: 5 * time.Millisecond, BackoffMax: 20 * time.Millisecond,
+	}, f.primary[1], installer)
+	done := make(chan error, 1)
+	go func() { done <- pump.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(time.Second):
+			t.Error("seeded Snapshot Pump did not stop")
+		}
+	}()
+	select {
+	case err := <-target.result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("native seeded target was not invoked", ctx.Err(), pump.Snapshot())
+	}
+
+	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: tail, Head: head}
+	check := func(view *graphstore.ReadView, want map[graphcache.ContribID]graphstore.Source) {
+		t.Helper()
+		for source, err := range rows.Sources(ctx, view.Snapshot, view.Generation, key) {
+			wantSource, found := want[source.ID.ContribID]
+			if err != nil || !found || !source.Source.Equal(wantSource) {
+				t.Fatalf("generation %d unexpected Source %+v: %v, want %+v", view.Generation, source, err, wantSource)
+			}
+			delete(want, source.ID.ContribID)
+		}
+		if len(want) != 0 {
+			t.Fatalf("generation %d missing Sources %v", view.Generation, want)
+		}
+	}
+	source := func(id hlc.NodeID, offset int64, weight float32) graphstore.Source {
+		return graphstore.Source{HLC: hlc.Timestamp{WallNs: wall + offset, NodeID: id}, Weight: weight}
+	}
+	check(old, map[graphcache.ContribID]graphstore.Source{
+		{}: source(receiver, 10, 2), older: source(receiver, 15, 4), retained: source(receiver, 40, 8), duplicate: source(shared, 35, 5),
+	})
+	if err := f.data[1].GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		if view.Generation == old.Generation || view.Revision <= old.Revision {
+			t.Fatalf("seeded Snapshot did not publish a fresh generation: old=%d/%d new=%d/%d", old.Generation, old.Revision, view.Generation, view.Revision)
+		}
+		check(view, map[graphcache.ContribID]graphstore.Source{
+			{}: source(sender, 20, 7), incoming: source(sender, 30, 3), retained: source(receiver, 40, 8), duplicate: source(shared, 35, 5),
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if weight, ok := f.data[1].GraphCache().GetWeight(tail, head); !ok || weight != 23 {
+		t.Fatalf("live seeded weight = %g/%t, want 23", weight, ok)
+	}
+	if got, err := f.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: "data:receiver-only"}); err != nil || got.GetVertex().GetString_() != "retained" {
+		t.Fatalf("receiver-only Vertex = %v/%v", got, err)
+	}
+	if incomingCut, ownCut, senderCut, sharedCut, residentCut := f.primary[1].LocalSeq(origin), f.primary[1].LocalSeq(hlc.NodeID{4}), f.primary[1].LocalSeq(sender), f.primary[1].LocalSeq(shared), f.primary[1].LocalSeq(receiver); incomingCut != sourceCut || ownCut != receiverLocal || senderCut != 2 || sharedCut != 1 || residentCut != 3 {
+		t.Fatalf("seeded origin frontiers = %d/%d/%d/%d/%d, want %d/%d/2/1/3", incomingCut, ownCut, senderCut, sharedCut, residentCut, sourceCut, receiverLocal)
+	}
+
+	apply(0, sender, 3, 45, 2, graphcache.ContribID{5})
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		weight, ok := f.data[1].GraphCache().GetWeight(tail, head)
+		if ok && weight == 25 && f.primary[1].LocalSeq(sender) == 3 {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("native Subscribe after seeded install: weight=%g/%t origin=%d pump=%v", weight, ok, f.primary[1].LocalSeq(sender), pump.Snapshot())
+		}
+	}
 }
