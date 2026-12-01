@@ -1,0 +1,440 @@
+package graphcache
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+)
+
+// ColdVertexSnapshotBase proves one pinned active revision uses the clean,
+// ordered storage projection. The serving owner keeps its revision and
+// publication fences through staging.
+type ColdVertexSnapshotBase struct {
+	db                            *graphstore.DB
+	generation, revision, lineage uint64
+}
+
+// Matches reports whether view is the exact active cut that was certified.
+func (b *ColdVertexSnapshotBase) Matches(view *graphstore.ReadView) bool {
+	return b != nil && view != nil && b.db == view.Database() &&
+		b.generation == view.Generation && b.revision == view.Revision && b.lineage == view.Lineage()
+}
+
+// CertifyColdVertexSnapshotBase verifies a general untouched Edge seed before
+// the receiver starts its Snapshot fence. A nil base leaves merge replay
+// available without changing graph or serving state.
+func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBase(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (*ColdVertexSnapshotBase, error) {
+	if rows == nil || view == nil {
+		return nil, fmt.Errorf("%w: missing cold Snapshot base", graphstore.ErrInvalidRow)
+	}
+	watermark, err := graphstore.VertexExpiryWatermark(ctx, view.Snapshot, view.Generation)
+	if err != nil || !watermark.IsZero() {
+		return nil, err
+	}
+	if err := view.Rows().VerifyGraphMetadata(ctx); err != nil {
+		return nil, err
+	}
+	matches, err := c.MatchesCleanStorageGeneration(ctx, rows, view)
+	if err != nil || !matches {
+		return nil, err
+	}
+	return &ColdVertexSnapshotBase{db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage()}, nil
+}
+
+// VertexGraphSnapshot stages ordered Vertex and protected Edge effects
+// over a checked active cut. The active revision stays selected until the
+// serving owner validates and publishes the complete hidden generation.
+type VertexGraphSnapshot[S ~string, T any] struct {
+	ctx    context.Context
+	rows   *graphstore.Rows[S, T]
+	target *graphstore.Generation
+	base   *graphstore.ReadView
+	batch  *graphstore.GenerationBatch
+	now    time.Time
+
+	coldBase          bool
+	elapsedVertices   bool
+	elapsedVertexD4   bool
+	elapsedEdgeD4     bool
+	elapsedSourceD4   bool
+	lastBarrier       S
+	lastEdgeBarrier   EdgeKey[S]
+	lastTombstone     S
+	lastEdgeD4        EdgeKey[S]
+	lastSourceD4      EdgeContributionKey[S]
+	contributionGroup snapshotContributionGroup
+	endpoints         snapshotEndpointWindow[S, T]
+	lastVertex        S
+	edges             bool
+	seeded            bool
+	finished          bool
+	failure           error
+}
+
+// BeginVertexGraphSnapshot binds one read to the exact generation base. A
+// mixed base requires a matching cold proof. The caller closes the stage.
+func BeginVertexGraphSnapshot[S ~string, T any](
+	ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time, cold *ColdVertexSnapshotBase,
+) (*VertexGraphSnapshot[S, T], bool, error) {
+	if rows == nil || target == nil || now.IsZero() {
+		return nil, false, fmt.Errorf("%w: missing Vertex Snapshot inputs", graphstore.ErrInvalidRow)
+	}
+	base, err := target.PinBase(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	eligible := cold.Matches(base)
+	if cold == nil {
+		eligible, err = base.Rows().VertexOnlyGraph(ctx)
+	}
+	if err != nil || !eligible {
+		return nil, false, errors.Join(err, base.Close())
+	}
+	err = target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+		empty, err := staged.EmptyGraph(ctx)
+		eligible = empty
+		return err
+	})
+	if err != nil || !eligible {
+		return nil, false, errors.Join(err, base.Close())
+	}
+	batch := target.NewBatch(ctx, 512, 4<<20)
+	return &VertexGraphSnapshot[S, T]{
+		ctx: ctx, rows: rows, target: target, base: base, batch: batch, now: now, coldBase: cold != nil,
+		endpoints: snapshotEndpointWindow[S, T]{rows: rows, batch: batch, now: now},
+	}, true, nil
+}
+
+// Close releases the pinned active cut on completion or abort.
+func (s *VertexGraphSnapshot[S, T]) Close() error {
+	if s.base == nil {
+		return nil
+	}
+	base := s.base
+	s.base = nil
+	return base.Close()
+}
+
+func (s *VertexGraphSnapshot[S, T]) latch(err error) error {
+	if err != nil && s.failure == nil {
+		s.failure = err
+	}
+	return err
+}
+
+// Seed copies the certified active cut in bounded batches. Elapsed
+// Vertex metadata remains visible to ordered replay until Finish. The caller holds
+// the serving Snapshot fence during this pass.
+func (s *VertexGraphSnapshot[S, T]) Seed(live *GraphCache[S, T]) (err error) {
+	if s.base == nil || s.seeded || s.finished || live == nil {
+		return s.latch(fmt.Errorf("%w: invalid Vertex Snapshot seed", graphstore.ErrInvalidRow))
+	}
+	defer func() { err = s.latch(errors.Join(err, s.Close())) }()
+	if !s.coldBase {
+		matches, err := live.MatchesStorageGeneration(s.ctx, s.rows, s.base)
+		if err != nil {
+			return err
+		}
+		if !matches {
+			return fmt.Errorf("%w: applied Vertex state differs from the committed Snapshot base", graphstore.ErrInvalidRow)
+		}
+	}
+	recovery := s.rows.Recovery(s.base.Rows())
+	gen := s.batch.ID()
+	for entry, err := range recovery.Floors(s.ctx) {
+		if err != nil {
+			return err
+		}
+		live := cache.IsLiveAt(entry.Floor.Expiration, s.now)
+		vertexD4 := entry.Key.Kind == graphstore.VertexTombstone
+		edgeD4 := entry.Key.Kind == graphstore.EdgeTombstone
+		sourceD4 := entry.Key.Kind == graphstore.ContributionTombstone
+		if !live {
+			// An elapsed high stamp still affects tombstone replacement.
+			// Preserve that witness until replay has finished.
+			s.elapsedVertexD4 = s.elapsedVertexD4 || vertexD4
+			s.elapsedEdgeD4 = s.elapsedEdgeD4 || edgeD4
+			s.elapsedSourceD4 = s.elapsedSourceD4 || sourceD4
+		}
+		if live || vertexD4 || edgeD4 || sourceD4 {
+			s.batch.Check(s.rows.PutFloor(s.batch, gen, entry.Key, entry.Floor))
+			if err := s.batch.Err(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := s.batch.Flush(); err != nil {
+		return err
+	}
+	for entry, err := range recovery.Vertices(s.ctx) {
+		if err != nil {
+			return err
+		}
+		v := entry.Vertex
+		if !cache.IsLiveAt(v.Expiration, s.now) {
+			// Replay may retain this stamp, but it can never read the old value.
+			var zero T
+			v.Value = zero
+			s.elapsedVertices = true
+		}
+		s.batch.Check(s.rows.PutVertex(s.batch, gen, entry.Key, v))
+		if err := s.batch.Err(); err != nil {
+			return err
+		}
+	}
+	if s.coldBase {
+		if err := s.seedEdges(recovery); err != nil {
+			return err
+		}
+	}
+	if err := s.batch.Flush(); err != nil {
+		return err
+	}
+	s.seeded = true
+	return nil
+}
+
+// seedEdges uses the same normalization as an untouched cold bucket in
+// WriteStorageGeneration. Its preimage and journal state are certified by
+// the caller before this pass.
+func (s *VertexGraphSnapshot[S, T]) seedEdges(recovery graphstore.RecoveryRows[S, T]) error {
+	gen := s.batch.ID()
+	for edge, err := range recovery.EdgeHeaders(s.ctx) {
+		if err != nil {
+			return err
+		}
+		s.batch.Check(s.rows.PutEdge(s.batch, gen, edge.Key, edge.Edge))
+		for source, err := range recovery.Sources(s.ctx, edge.Key) {
+			if err != nil {
+				return err
+			}
+			if source.ID.Ordinal > edge.Edge.LastOrdinal {
+				return graphstore.ErrInvalidRow
+			}
+			if cache.IsLiveAt(source.Source.Expiration, s.now) {
+				s.batch.Check(s.rows.ReplaceSource(s.batch, gen, edge.Key, source.ID, nil, &source.Source))
+				if err := s.batch.Err(); err != nil {
+					return err
+				}
+			}
+		}
+		if err := s.batch.Err(); err != nil {
+			return err
+		}
+	}
+	return s.ctx.Err()
+}
+
+// VertexCausalBarrier merges an ordered incoming floor before Vertex payloads.
+func (s *VertexGraphSnapshot[S, T]) VertexCausalBarrier(barrier SnapshotVertexCausalBarrier[S]) error {
+	if s.failure != nil {
+		return s.failure
+	}
+	if !s.seeded || s.finished || s.edges || s.lastEdgeBarrier != (EdgeKey[S]{}) || s.lastTombstone != "" ||
+		s.lastEdgeD4 != (EdgeKey[S]{}) || !s.lastSourceD4.ContribID.IsZero() || s.lastVertex != "" ||
+		barrier.Key <= s.lastBarrier || barrier.HLC == (hlc.Timestamp{}) {
+		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot barrier", graphstore.ErrInvalidRow))
+	}
+	s.lastBarrier = barrier.Key
+	return s.apply(SnapshotVertex[S, T]{Key: barrier.Key, HLC: barrier.HLC}, barrierWrite)
+}
+
+// VertexTombstone merges an ordered incoming Delete with its absolute D4
+// deadline. An elapsed input still participates in wire ordering.
+func (s *VertexGraphSnapshot[S, T]) VertexTombstone(marker SnapshotVertexTombstone[S]) error {
+	if s.failure != nil {
+		return s.failure
+	}
+	if !s.seeded || s.finished || s.edges || s.lastVertex != "" || s.lastEdgeD4 != (EdgeKey[S]{}) ||
+		!s.lastSourceD4.ContribID.IsZero() || marker.Key <= s.lastTombstone ||
+		marker.HLC == (hlc.Timestamp{}) || marker.Expiration.IsZero() {
+		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot tombstone", graphstore.ErrInvalidRow))
+	}
+	if s.lastTombstone == "" && s.lastBarrier != "" {
+		if err := s.batch.Flush(); err != nil {
+			return s.latch(err)
+		}
+	}
+	s.lastTombstone = marker.Key
+	if !s.now.Before(marker.Expiration) {
+		return s.latch(s.ctx.Err())
+	}
+	return s.apply(SnapshotVertex[S, T]{
+		Key: marker.Key, HLC: marker.HLC, Expiration: marker.Expiration,
+	}, deleteWrite)
+}
+
+// Vertex merges an explicit incoming Vertex by its original HLC and TTL.
+func (s *VertexGraphSnapshot[S, T]) Vertex(vertex SnapshotVertex[S, T]) error {
+	if s.failure != nil {
+		return s.failure
+	}
+	if !s.seeded || s.finished || s.edges || vertex.Key <= s.lastVertex {
+		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot merge", graphstore.ErrInvalidRow))
+	}
+	if s.lastVertex == "" {
+		if err := s.finishContributionDeleteGroup(); err != nil {
+			return s.latch(err)
+		}
+	}
+	if s.lastVertex == "" && (s.lastBarrier != "" || s.lastTombstone != "") {
+		// Incoming floors must be visible before the live phase.
+		if err := s.batch.Flush(); err != nil {
+			return s.latch(err)
+		}
+	}
+	s.lastVertex = vertex.Key
+	return s.apply(vertex, putWriteAt(vertex.Expiration, false, s.now))
+}
+
+func (s *VertexGraphSnapshot[S, T]) apply(vertex SnapshotVertex[S, T], write causalWrite) error {
+	key := graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: vertex.Key}
+	d4 := graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: vertex.Key}
+	var state causalState
+	var present bool
+	err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
+		recovery := s.rows.Recovery(staged)
+		meta, found, err := recovery.GetVertexMetadata(vertex.Key)
+		if err != nil {
+			return err
+		}
+		barrier, _, err := recovery.GetFloor(key)
+		if err != nil {
+			return err
+		}
+		tombstone, _, err := recovery.GetFloor(d4)
+		present = found
+		state = causalState{watermark: meta.HLC, barrier: barrier.HLC,
+			tombstone: tombstoneEntry{ts: tombstone.HLC, expiration: tombstone.Expiration}}
+		return err
+	})
+	if err != nil {
+		return s.latch(err)
+	}
+	gen := s.batch.ID()
+	switch state.transition(write, vertex.HLC, s.now) {
+	case supersededWrite:
+		return nil
+	case installPayload:
+		s.batch.Check(s.rows.PutVertex(s.batch, gen, vertex.Key, graphstore.Vertex[T]{
+			Value: vertex.Value, Expiration: vertex.Expiration, HLC: vertex.HLC,
+		}))
+		if state.barrier != (hlc.Timestamp{}) {
+			s.batch.Check(s.rows.DeleteFloor(s.batch, gen, key))
+		}
+	case installBarrier:
+		if present {
+			s.batch.Check(s.rows.DeleteVertex(s.batch, gen, vertex.Key))
+		}
+		if vertex.HLC != (hlc.Timestamp{}) {
+			s.batch.Check(s.rows.PutFloor(s.batch, gen, key, graphstore.Floor{HLC: vertex.HLC}))
+		}
+	case installDelete:
+		if present {
+			s.batch.Check(s.rows.DeleteVertex(s.batch, gen, vertex.Key))
+		}
+		if state.barrier != (hlc.Timestamp{}) {
+			s.batch.Check(s.rows.DeleteFloor(s.batch, gen, key))
+		}
+		if next, changed := state.tombstone.replace(vertex.HLC, vertex.Expiration); changed {
+			s.batch.Check(storeFloor(s.rows, s.batch, gen, d4, next))
+		}
+		return s.latch(s.batch.Err())
+	}
+	if state.tombstone.ts != (hlc.Timestamp{}) {
+		s.batch.Check(s.rows.DeleteFloor(s.batch, gen, d4))
+	}
+	return s.latch(s.batch.Err())
+}
+
+// Finish flushes the Vertex merge and certifies the Edge projections.
+func (s *VertexGraphSnapshot[S, T]) Finish() error {
+	if s.failure != nil {
+		return s.failure
+	}
+	if !s.seeded || s.finished {
+		return s.latch(graphstore.ErrGenerationClosed)
+	}
+	if err := s.finishContributionDeleteGroup(); err != nil {
+		return s.latch(err)
+	}
+	s.finished = true
+	s.batch.Check(s.rows.MarkIncomingEdgeIndex(s.batch, s.batch.ID()))
+	s.batch.Check(s.rows.MarkSourceOrder(s.batch, s.batch.ID()))
+	if err := s.batch.Flush(); err != nil {
+		return err
+	}
+	if s.elapsedVertices {
+		if err := s.sweepElapsedVertices(); err != nil {
+			return err
+		}
+	}
+	if s.elapsedVertexD4 {
+		if err := s.sweepElapsedTombstones(graphstore.VertexTombstone); err != nil {
+			return err
+		}
+	}
+	if s.elapsedEdgeD4 {
+		if err := s.sweepElapsedTombstones(graphstore.EdgeTombstone); err != nil {
+			return err
+		}
+	}
+	if s.elapsedSourceD4 {
+		if err := s.sweepElapsedTombstones(graphstore.ContributionTombstone); err != nil {
+			return err
+		}
+	}
+	if err := s.batch.Flush(); err != nil {
+		return err
+	}
+	return s.target.BuildTopologyStats(s.ctx)
+}
+
+func (s *VertexGraphSnapshot[S, T]) sweepElapsedVertices() error {
+	return s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
+		recovery := s.rows.Recovery(staged)
+		gen := s.batch.ID()
+		for entry, err := range recovery.ExpiredVertices(s.ctx, s.now) {
+			if err != nil {
+				return err
+			}
+			if stamp := entry.Metadata.HLC; stamp != (hlc.Timestamp{}) {
+				key := graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: entry.Key}
+				floor, _, err := recovery.GetFloor(key)
+				if err != nil {
+					return err
+				}
+				if floor.HLC.Less(stamp) {
+					s.batch.Check(s.rows.PutFloor(s.batch, gen, key, graphstore.Floor{HLC: stamp}))
+				}
+			}
+			s.batch.Check(s.rows.DeleteVertex(s.batch, gen, entry.Key))
+			if err := s.batch.Err(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *VertexGraphSnapshot[S, T]) sweepElapsedTombstones(kind graphstore.FloorKind) error {
+	return s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
+		for entry, err := range s.rows.Recovery(staged).FloorsOfKind(s.ctx, kind) {
+			if err != nil {
+				return err
+			}
+			if !s.now.Before(entry.Floor.Expiration) {
+				s.batch.Check(s.rows.DeleteFloor(s.batch, s.batch.ID(), entry.Key))
+				if err := s.batch.Err(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}

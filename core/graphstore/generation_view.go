@@ -32,6 +32,24 @@ func (v *ReadView) Rows() GenerationRows {
 	return GenerationRows{&v.rows}
 }
 
+// PinBase borrows the active revision this generation reserved. The caller
+// closes the view after using it to stage the replacement.
+func (g *Generation) PinBase(ctx context.Context) (*ReadView, error) {
+	db := g.db
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.staging != g {
+		return nil, ErrGenerationClosed
+	}
+	if db.head.revision != g.baseRevision {
+		return nil, ErrGenerationChanged
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return db.Read()
+}
+
 // Inspect pins active and hidden rows at the same physical cut. It releases the
 // writer gate before invoking inspect. The owner finishes staging before this
 // call; Publish still independently verifies the active revision at cutover.
@@ -92,15 +110,15 @@ func (v GenerationRows) ServiceRecord(family byte) ([]byte, error) {
 func (v GenerationRows) EmptyGraph(ctx context.Context) (bool, error) {
 	prefix := binary.BigEndian.AppendUint64([]byte{graphDomain}, v.generation)
 	lower, upper := tarp.PrefixRange(prefix)
-	for row, err := range v.snapshot.ScanRange(ctx, lower, upper) {
+	for key, err := range v.snapshot.KeysRange(ctx, lower, upper) {
 		if err != nil {
 			return false, err
 		}
-		if len(row.Key) != len(prefix)+1 {
+		if len(key) != len(prefix)+1 {
 			return false, nil
 		}
 		var marker bool
-		switch row.Key[len(prefix)] {
+		switch key[len(prefix)] {
 		case incomingEdgeFamily:
 			marker, err = hasIncomingEdgeIndex(v.snapshot, v.generation)
 		case sourceOrderFamily:
@@ -117,6 +135,37 @@ func (v GenerationRows) EmptyGraph(ctx context.Context) (bool, error) {
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// VertexOnlyGraph proves a physical cut contains only Vertex payloads,
+// metadata, Vertex floors, and complete empty Edge projections.
+func (v GenerationRows) VertexOnlyGraph(ctx context.Context) (bool, error) {
+	prefix := binary.BigEndian.AppendUint64([]byte{graphDomain}, v.generation)
+	whole := prefixBounds(prefix)
+	family := func(id byte) []byte {
+		return append(append([]byte(nil), prefix...), id)
+	}
+	for _, bounds := range []scanBounds{
+		{whole.lower, family(vertexFamily)},
+		{family(edgeFamily), family(byte(VertexBarrier))},
+		{family(byte(EdgeBarrier)), family(byte(VertexTombstone))},
+		{family(byte(EdgeTombstone)), family(vertexMetadataFamily)},
+		{append(family(incomingEdgeFamily), 0), family(topologyFamily)},
+		{append(family(topologyFamily), 0), family(sourceOrderFamily)},
+		{append(family(sourceOrderFamily), 0), whole.upper},
+	} {
+		for _, err := range v.snapshot.KeysRange(ctx, bounds.lower, bounds.upper) {
+			return false, err
+		}
+	}
+	stats, found, err := readTopologyStats(v.snapshot, v.generation)
+	if err != nil || !found || stats != (TopologyStats{}) {
+		return false, err
+	}
+	if err := v.VerifyGraphMetadata(ctx); err != nil {
 		return false, err
 	}
 	return true, nil

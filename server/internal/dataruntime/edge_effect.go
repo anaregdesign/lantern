@@ -129,11 +129,12 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	if s.receiptCommitFaulted {
 		return nil, nil, err
 	}
-	if retainErr := stage.RetainStoredEdgeAppend(); retainErr != nil {
+	scoped := !s.runtime.ReceiptsEnabled()
+	if retainErr := stage.RetainStoredEdgeAppend(scoped); retainErr != nil {
 		s.markReceiptCommitFaultLocked()
 		return nil, nil, connect.NewError(connect.CodeUnavailable, errors.Join(err, retainErr))
 	}
-	if s.runtime != nil && !s.runtime.ReceiptsEnabled() {
+	if scoped {
 		effect.ownedRows = stage.StoredEdgeAddOwner()
 	}
 	stage.Commit()

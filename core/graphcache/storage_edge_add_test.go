@@ -61,7 +61,7 @@ func TestPendingStoredEdgeAddCertifiesPhysicalRebind(t *testing.T) {
 	if got := stage.Result()[0]; got != (EdgeAddOutcome{Accepted: true, Effective: 5}) {
 		t.Fatalf("pending Add outcome = %+v", got)
 	}
-	if err := stage.RetainStoredEdgeAppend(); err != nil {
+	if err := stage.RetainStoredEdgeAppend(true); err != nil {
 		t.Fatal(err)
 	}
 	stage.Commit()
@@ -381,7 +381,7 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	if err := write(pending, rejected); !errors.Is(err, rejected) {
 		t.Fatal(err)
 	}
-	if err := pending.RetainStoredEdgeAppend(); err != nil {
+	if err := pending.RetainStoredEdgeAppend(true); err != nil {
 		t.Fatal(err)
 	}
 	pending.Commit()
@@ -460,7 +460,7 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	if err := write(failed, rejected); !errors.Is(err, rejected) {
 		t.Fatal(err)
 	}
-	if err := failed.RetainStoredEdgeAppend(); err != nil {
+	if err := failed.RetainStoredEdgeAppend(true); err != nil {
 		t.Fatal(err)
 	}
 	failed.Commit()
@@ -563,7 +563,7 @@ func TestPendingStoredEdgeAddDuplicateLeavesOriginalOwnerCold(t *testing.T) {
 	}); !errors.Is(err, rejected) {
 		t.Fatalf("original owner append = %v", err)
 	}
-	if err := tx.RetainStoredEdgeAppend(); err != nil {
+	if err := tx.RetainStoredEdgeAppend(true); err != nil {
 		t.Fatal(err)
 	}
 	tx.Commit()
@@ -709,7 +709,7 @@ func TestStoredNewEdgeAddsKeepAbsentHeaderAndPendingSourcesSeparate(t *testing.T
 	}); !errors.Is(err, rejected) {
 		t.Fatal(err)
 	}
-	if err := tx.RetainStoredEdgeAppend(); err != nil {
+	if err := tx.RetainStoredEdgeAppend(true); err != nil {
 		t.Fatal(err)
 	}
 	tx.Commit()

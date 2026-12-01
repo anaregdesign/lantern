@@ -69,6 +69,9 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 		if stream.receives != len(frames)+1 || !source.EarliestDeadline().Equal(deadline) {
 			t.Fatalf("target received incomplete capture or wrong expiry: reads=%d expiry=%v", stream.receives, source.EarliestDeadline())
 		}
+		if !source.SupportsSeededMerge() {
+			t.Fatal("valid Add before reset did not qualify for seeded replay")
+		}
 		header := source.Header()
 		if header.GetCutoffSeqPerOrigin()["origin-a"] != 7 {
 			t.Fatalf("header reused transport data: %v", header)
@@ -83,6 +86,11 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 			func(barrier graphcache.SnapshotEdgeCausalBarrier[string]) error {
 				seen = append(seen, fmt.Sprint("barrier:", barrier.Tail, "->", barrier.Head, "/", barrier.HLC.WallNs))
 				return nil
+			},
+			func(graphcache.SnapshotVertexTombstone[string]) error { return errors.New("unexpected Vertex D4") },
+			func(graphcache.SnapshotEdgeTombstone[string]) error { return errors.New("unexpected Edge D4") },
+			func(graphcache.SnapshotEdgeContributionTombstone[string]) error {
+				return errors.New("unexpected Contribution D4")
 			},
 			func(vertex graphcache.SnapshotVertex[string, *pb.Vertex]) error {
 				seen = append(seen, vertex.Key)
@@ -128,8 +136,55 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 	}
 }
 
+func TestInitialGraphSnapshotRejectsInvalidMidFrameReset(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*pb.SnapshotEdge)
+		want   string
+	}{
+		{"Add before reset at cutoff", func(edge *pb.SnapshotEdge) {
+			edge.Contributions[0].Hlc = edge.Hlc
+		}, "Add is not newer than the Put floor"},
+		{"Add after reset at cutoff", func(edge *pb.SnapshotEdge) {
+			edge.Contributions[2].Hlc = edge.Hlc
+		}, "Add is not newer than the Put floor"},
+		{"duplicate ID across reset", func(edge *pb.SnapshotEdge) {
+			edge.Contributions[2].ContribId = edge.Contributions[0].ContribId
+		}, "duplicate live edge contribution"},
+		{"duplicate reset", func(edge *pb.SnapshotEdge) {
+			edge.Contributions = append(edge.Contributions, edge.Contributions[1])
+		}, "duplicate or zero live edge Put identity"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			frames := snapshotStageTestFramesWithEdge()
+			stamp := frames[0].GetHeader().GetCutoffHlc()
+			edge := frames[2].GetEdge()
+			edge.Hlc = stamp
+			early, late := graphcache.ContribID{1}, graphcache.ContribID{2}
+			edge.Contributions = []*pb.SnapshotEdgeContribution{
+				{Weight: 2, ContribId: early[:], Hlc: &pb.HLCTimestamp{WallNs: stamp.GetWallNs() + 1, NodeId: stamp.GetNodeId()}},
+				{Weight: 3, Hlc: stamp},
+				{Weight: 5, ContribId: late[:], Hlc: &pb.HLCTimestamp{WallNs: stamp.GetWallNs() + 2, NodeId: stamp.GetNodeId()}},
+			}
+			test.change(edge)
+			var events []string
+			apply := &snapshotLifecycleMutationApplier{events: &events}
+			graph := &snapshotLifecycleGraph{events: &events}
+			target := initialGraphSnapshotTestTarget(func(context.Context, *InitialGraphSnapshotSource) (bool, error, error) {
+				t.Fatal("invalid Edge reached the sealed stage")
+				return false, nil, nil
+			})
+			installer := NewStoredGraphOnlySnapshotInstaller(apply, graph, target, testGraphSnapshotSpoolConfig(t))
+			result, err := installer.Install(t.Context(), &snapshotSliceStream{frames: frames})
+			if connect.CodeOf(err) != connect.CodeInternal || !strings.Contains(err.Error(), test.want) || result.Header != nil || len(events) != 0 {
+				t.Fatalf("invalid Edge crossed publication admission: result=%+v events=%v err=%v", result, events, err)
+			}
+		})
+	}
+}
+
 func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
-	for _, mode := range []string{"decline", "legacy wire", "earlier key", "duplicate key", "empty key", "vertex tombstone", "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier", "unordered edge barrier", "duplicate edge barrier", "derived aggregate", "failed EOF"} {
+	for _, mode := range []string{"decline", "legacy wire", "earlier key", "duplicate key", "empty key", "vertex tombstone with edge", "unordered vertex tombstone", "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier", "unordered edge barrier", "duplicate edge barrier", "derived aggregate", "finite derived aggregate", "stamped derived aggregate", "failed EOF"} {
 		t.Run(mode, func(t *testing.T) {
 			frames := graphInstallerLifecycleFrames()
 			var terminal error
@@ -142,14 +197,23 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 				frames = append(frames[:2:2], &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{
 					Vertex: &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: key}},
 				}}, frames[2])
-			case "vertex tombstone":
-				frames[2].GetFooter().VertexTombstoneCount = 1
-				frames = slices.Insert(frames, 1, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexTombstone{
-					VertexTombstone: &pb.SnapshotVertexTombstone{
-						Key: "prior", Hlc: frames[0].GetHeader().GetCutoffHlc(),
-						Expiration: timestamppb.New(time.Date(2037, time.April, 1, 0, 0, 0, 0, time.UTC)),
-					},
-				}})
+			case "vertex tombstone with edge", "unordered vertex tombstone":
+				makeTombstone := func(key string) *pb.SnapshotResponse {
+					return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexTombstone{
+						VertexTombstone: &pb.SnapshotVertexTombstone{
+							Key: key, Hlc: frames[0].GetHeader().GetCutoffHlc(),
+							Expiration: timestamppb.New(time.Date(2037, time.April, 1, 0, 0, 0, 0, time.UTC)),
+						},
+					}}
+				}
+				if mode == "vertex tombstone with edge" {
+					frames = snapshotStageTestFramesWithEdge()
+					frames[len(frames)-1].GetFooter().VertexTombstoneCount = 1
+					frames = slices.Insert(frames, 1, makeTombstone("prior"))
+				} else {
+					frames[2].GetFooter().VertexTombstoneCount = 2
+					frames = slices.Insert(frames, 1, makeTombstone("z"), makeTombstone("a"))
+				}
 			case "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier":
 				frames[2].GetFooter().VertexCausalBarrierCount = 2
 				stamp := frames[0].GetHeader().GetCutoffHlc()
@@ -179,11 +243,17 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 					head = "earlier"
 				}
 				frames = slices.Insert(frames, 1, entry("same"), entry(head))
-			case "derived aggregate":
+			case "derived aggregate", "finite derived aggregate", "stamped derived aggregate":
 				frames = snapshotStageTestFramesWithEdge()
 				edge := frames[2].GetEdge()
 				edge.Contributions = nil
 				edge.DerivedAggregate = &pb.SnapshotEdgeDerivedAggregate{Weight: float32(math.Inf(1))}
+				if mode == "finite derived aggregate" {
+					edge.DerivedAggregate.Weight = 10
+				}
+				if mode == "stamped derived aggregate" {
+					edge.Hlc = frames[0].GetHeader().GetCutoffHlc()
+				}
 			case "failed EOF":
 				terminal = connect.NewError(connect.CodeUnavailable, errors.New("controlled source final status"))
 			}
@@ -191,8 +261,14 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 			apply := &snapshotLifecycleMutationApplier{events: &events}
 			graph := &snapshotLifecycleGraph{events: &events}
 			targetCalls := 0
-			target := initialGraphSnapshotTestTarget(func(context.Context, *InitialGraphSnapshotSource) (bool, error, error) {
+			target := initialGraphSnapshotTestTarget(func(_ context.Context, source *InitialGraphSnapshotSource) (bool, error, error) {
 				targetCalls++
+				if mode == "vertex tombstone with edge" && (!source.SupportsSeededMerge() || source.ProtectedEdges()) {
+					t.Fatal("ordinary Edge with an ordered Vertex D4 did not qualify for seeded replay")
+				}
+				if mode == "derived aggregate" && !source.SupportsSeededMerge() {
+					t.Fatal("valid derived aggregate did not qualify for seeded replay")
+				}
 				return false, nil, nil
 			})
 			installer := NewStoredGraphOnlySnapshotInstaller(apply, graph, target, testGraphSnapshotSpoolConfig(t))
@@ -203,6 +279,12 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 				}
 				return
 			}
+			if mode == "finite derived aggregate" || mode == "stamped derived aggregate" {
+				if connect.CodeOf(err) != connect.CodeInternal || targetCalls != 0 || len(events) != 0 {
+					t.Fatalf("invalid provenance reached a publication path: target=%d live=%v err=%v", targetCalls, events, err)
+				}
+				return
+			}
 			if terminal != nil {
 				if !errors.Is(err, terminal) || targetCalls != 0 || len(events) != 0 {
 					t.Fatalf("failed EOF reached a publication path: target=%d live=%v err=%v", targetCalls, events, err)
@@ -210,7 +292,7 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 				return
 			}
 			wantCalls := 0
-			if mode == "decline" {
+			if mode == "decline" || mode == "vertex tombstone with edge" || mode == "derived aggregate" {
 				wantCalls = 1
 			}
 			if err != nil || targetCalls != wantCalls || !slices.Equal(apply.finishes, []bool{true}) ||
@@ -236,6 +318,9 @@ func TestInitialGraphSnapshotDispatchFailsClosedAfterReplayStarts(t *testing.T) 
 				err := source.Replay(
 					func(graphcache.SnapshotVertexCausalBarrier[string]) error { return nil },
 					func(graphcache.SnapshotEdgeCausalBarrier[string]) error { return nil },
+					func(graphcache.SnapshotVertexTombstone[string]) error { return nil },
+					func(graphcache.SnapshotEdgeTombstone[string]) error { return nil },
+					func(graphcache.SnapshotEdgeContributionTombstone[string]) error { return nil },
 					func(graphcache.SnapshotVertex[string, *pb.Vertex]) error {
 						if mode == "cancel" {
 							cancel()

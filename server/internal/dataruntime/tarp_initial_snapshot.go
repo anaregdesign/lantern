@@ -15,19 +15,48 @@ import (
 var errGraphSnapshotNeedsMerge = errors.New("GraphOnly Snapshot requires a causal merge")
 
 type initialTarpGraphSnapshot struct {
-	at       time.Time
-	deadline time.Time
-	rows     *graphstore.Rows[string, *pb.Vertex]
-	target   *graphstore.Generation
-	stage    *graphcache.InitialGraphSnapshot[string, *pb.Vertex]
-	graph    *graphcache.GraphCache[string, *pb.Vertex]
+	at          time.Time
+	deadline    time.Time
+	vertexOnly  bool
+	tombstones  bool
+	seededMerge bool
+	rows        *graphstore.Rows[string, *pb.Vertex]
+	target      *graphstore.Generation
+	stage       *graphcache.InitialGraphSnapshot[string, *pb.Vertex]
+	vertexMerge *graphcache.VertexGraphSnapshot[string, *pb.Vertex]
+	coldBase    *graphcache.ColdVertexSnapshotBase
+	graph       *graphcache.GraphCache[string, *pb.Vertex]
+}
+
+// certifyColdBase runs without the serving Snapshot fence. The final
+// reservation must still match the verified active revision.
+func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *graphstore.DB, live *graphcache.GraphCache[string, *pb.Vertex]) (err error) {
+	if !i.seededMerge {
+		return nil
+	}
+	view, err := db.Read()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, view.Close()) }()
+	empty, err := view.Rows().EmptyGraph(ctx)
+	if err != nil || empty {
+		return err
+	}
+	vertexOnly, err := view.Rows().VertexOnlyGraph(ctx)
+	if err != nil || vertexOnly {
+		return err
+	}
+	i.coldBase, err = live.CertifyColdVertexSnapshotBase(ctx, i.rows, view)
+	return err
 }
 
 // begin runs under the application publication gate, so an active write
 // cannot race the emptiness proof and the reservation of a hidden generation.
 func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB) error {
 	i.at = time.Now()
-	if !i.deadline.IsZero() && !i.at.Before(i.deadline) {
+	expired := !i.deadline.IsZero() && !i.at.Before(i.deadline)
+	if expired && !i.vertexOnly {
 		return errGraphSnapshotNeedsMerge
 	}
 	view, err := db.Read()
@@ -35,17 +64,30 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB)
 		return err
 	}
 	empty, err := view.Rows().EmptyGraph(ctx)
+	eligible := empty && (!expired || i.tombstones)
+	var cold *graphcache.ColdVertexSnapshotBase
+	if err == nil && !empty && i.seededMerge {
+		if i.coldBase.Matches(view) {
+			cold, eligible = i.coldBase, true
+		} else {
+			eligible, err = view.Rows().VertexOnlyGraph(ctx)
+		}
+	}
 	if err = errors.Join(err, view.Close()); err != nil {
 		return err
 	}
-	if !empty {
+	if !eligible {
 		return errGraphSnapshotNeedsMerge
 	}
 	target, err := db.BeginGeneration()
 	if err != nil {
 		return err
 	}
-	stage, eligible, err := graphcache.BeginInitialGraphSnapshot(ctx, i.rows, target, i.at)
+	if empty && !i.tombstones {
+		i.stage, eligible, err = graphcache.BeginInitialGraphSnapshot(ctx, i.rows, target, i.at)
+	} else {
+		i.vertexMerge, eligible, err = graphcache.BeginVertexGraphSnapshot(ctx, i.rows, target, i.at, cold)
+	}
 	if err != nil || !eligible {
 		target.Abort()
 		if err != nil {
@@ -53,18 +95,52 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB)
 		}
 		return errGraphSnapshotNeedsMerge
 	}
-	i.target, i.stage = target, stage
+	i.target = target
 	return nil
 }
 
+func (i *initialTarpGraphSnapshot) replay(
+	source *replication.InitialGraphSnapshotSource, live *graphcache.GraphCache[string, *pb.Vertex],
+) error {
+	if i.vertexMerge == nil {
+		if err := source.Replay(i.stage.VertexCausalBarrier, i.stage.EdgeCausalBarrier,
+			func(graphcache.SnapshotVertexTombstone[string]) error { return graphstore.ErrInvalidRow },
+			func(graphcache.SnapshotEdgeTombstone[string]) error { return graphstore.ErrInvalidRow },
+			func(graphcache.SnapshotEdgeContributionTombstone[string]) error { return graphstore.ErrInvalidRow },
+			i.stage.Vertex, i.stage.Edge); err != nil {
+			return err
+		}
+		return i.stage.Finish()
+	}
+	if err := i.vertexMerge.Seed(live); err != nil {
+		return err
+	}
+	err := source.Replay(
+		i.vertexMerge.VertexCausalBarrier,
+		i.vertexMerge.EdgeCausalBarrier,
+		i.vertexMerge.VertexTombstone,
+		i.vertexMerge.EdgeTombstone,
+		i.vertexMerge.EdgeContributionTombstone,
+		i.vertexMerge.Vertex,
+		i.vertexMerge.Edge,
+	)
+	if err != nil {
+		return err
+	}
+	return i.vertexMerge.Finish()
+}
+
 // InstallInitialGraphSnapshot stages an eligible sealed image directly when
-// the receiver has no physical graph state. Other verified images use causal
-// merge replay. The application clock sample governs the entire hidden cut.
+// the receiver is empty or with a checked active cut and ordered merge
+// effects. The application sample governs the hidden cut.
 func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *replication.InitialGraphSnapshotSource) (installed bool, searchIndexErr, err error) {
 	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() || !s.runtime.graph.SupportsMutationStaging() {
 		return false, nil, nil
 	}
 	if err := source.Check(); err != nil {
+		return false, nil, err
+	}
+	if err := s.storageFault(); err != nil {
 		return false, nil, err
 	}
 	header := source.Header()
@@ -75,7 +151,14 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err != nil {
 		return false, nil, err
 	}
-	initial := &initialTarpGraphSnapshot{deadline: source.EarliestDeadline(), rows: rows}
+	initial := &initialTarpGraphSnapshot{
+		deadline: source.EarliestDeadline(), vertexOnly: source.VertexOnly(),
+		tombstones: source.HasTombstones(), rows: rows,
+		seededMerge: source.SupportsSeededMerge(),
+	}
+	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
+		return false, nil, err
+	}
 	finish, err := s.beginSnapshotInstallChecked(ctx, source.Check, initial)
 	if errors.Is(err, errGraphSnapshotNeedsMerge) {
 		return false, nil, nil
@@ -84,15 +167,15 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		return false, nil, err
 	}
 	defer initial.target.Abort()
+	if initial.vertexMerge != nil {
+		defer func() { err = errors.Join(err, initial.vertexMerge.Close()) }()
+	}
 	defer func() {
 		if finish != nil {
 			_ = finish(false)
 		}
 	}()
-	if err := source.Replay(initial.stage.VertexCausalBarrier, initial.stage.EdgeCausalBarrier, initial.stage.Vertex, initial.stage.Edge); err != nil {
-		return false, nil, err
-	}
-	if err := initial.stage.Finish(); err != nil {
+	if err := initial.replay(source, s.runtime.graph); err != nil {
 		return false, nil, err
 	}
 	initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()

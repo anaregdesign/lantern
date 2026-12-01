@@ -214,19 +214,16 @@ func (o *StoredEdgeResetOwner[S, T]) verifiedCut(view *graphstore.ReadView) (own
 	return cut, nil
 }
 
-// verifyRetainedAddCut certifies an attached Add owner's original header or
-// this reset's exact postimage. The caller still proves that it owns that Add.
-func (o *StoredEdgeResetOwner[S, T]) verifyRetainedAddCut(view *graphstore.ReadView, original graphstore.Edge, adds []storedEdgeAppendSource) error {
+// verifyAddCut distinguishes the originally accepted Add preimage from
+// this reset's exact committed postimage. Retained D4 bytes remain evidence
+// after their deadline because mutation recovery excludes storage cleanup.
+// The caller proves Add ownership.
+func (o *StoredEdgeResetOwner[S, T]) verifyAddCut(view *graphstore.ReadView, original graphstore.Edge) (bool, error) {
 	if original != o.before.header {
-		return fmt.Errorf("%w: Add preimage differs from the owned Edge reset", graphstore.ErrInvalidRow)
+		return false, fmt.Errorf("%w: Add preimage differs from the owned Edge reset", graphstore.ErrInvalidRow)
 	}
-	for _, add := range adds {
-		if !o.effect.keeps(add.ID, add.Source) {
-			return fmt.Errorf("%w: Add is outside the retained Edge reset suffix", graphstore.ErrInvalidRow)
-		}
-	}
-	_, err := o.verifiedCut(view)
-	return err
+	cut, err := o.verifiedCut(view)
+	return err == nil && cut.equal(o.after), err
 }
 
 // StoreRows writes the owned reset and its exact floors against the WAL's
@@ -263,8 +260,8 @@ func (o *StoredEdgeResetOwner[S, T]) StoreRows(
 	})
 }
 
-// TryApplyStoredEdgePutOverPending applies one live or born-expired Put that
-// keeps every pending Add in an existing bucket. The caller holds the serving
+// TryApplyStoredEdgePutOverPending applies one live or born-expired Put over
+// owned Adds in an existing bucket. The caller holds the serving
 // publication cut and publishes the returned owner with the original WAL
 // operation. A nil owner declines before changing the applied graph.
 func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp) (*StoredEdgeResetOwner[S, T], PutOutcome, error) {
@@ -292,8 +289,8 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(ctx context.Context,
 }
 
 // TryApplyStoredEdgeDeleteOverPending applies one delayed Delete with a live
-// D4 deadline. A nonnil owner means the Delete was accepted and the Edge
-// existed. The caller holds the serving publication cut.
+// D4 deadline and a committed surviving Source. A nonnil owner means the
+// Delete was accepted and the Edge existed. The caller holds the serving cut.
 func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(ctx context.Context, keys []EdgeKey[S], stamp hlc.Timestamp, expiration time.Time) (*StoredEdgeResetOwner[S, T], error) {
 	if len(keys) != 1 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
 		return nil, nil
@@ -360,7 +357,7 @@ func (c *GraphCache[S, T]) applyStoredEdgeResetBucket(ctx context.Context, bucke
 	for _, row := range pending.sources {
 		change, found := bucket.changes[row.ID]
 		if row.owner == nil || row.before != nil || !found || change.deleted || !change.source.Equal(row.Source) ||
-			!keepsStoredResetSource(row.ID, row.Source, reset.dropThrough, now) {
+			!cache.IsLiveAt(row.Source.Expiration, now) {
 			return nil, nil
 		}
 	}
@@ -400,7 +397,7 @@ func (r *pendingStoredEdgeReader[S, T]) planOverlappingReset(ctx context.Context
 		return nil, summary, err
 	}
 	before := owner.before
-	if before.header != r.header || before.barrier != state.barrier || before.tombstone.ts != state.tombstone.ts ||
+	if before.equal(owner.after) || before.header != r.header || before.barrier != state.barrier || before.tombstone.ts != state.tombstone.ts ||
 		!before.tombstone.expiration.Equal(state.tombstone.expiration) {
 		return nil, summary, nil
 	}
@@ -455,7 +452,12 @@ func (r *pendingStoredEdgeReader[S, T]) walkReset(ctx context.Context, view *gra
 			}
 			return visit(id, row)
 		})
-	}, visit, func(row storedEdgeAppendSource) error { return visit(row.ID, row.Source) })
+	}, visit, func(row storedEdgeAppendSource) error {
+		if reset.keeps(row.ID, row.Source) {
+			return visit(row.ID, row.Source)
+		}
+		return nil
+	})
 }
 
 // StoragePublished acknowledges only this reset. Any pending Add keeps the

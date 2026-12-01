@@ -198,6 +198,7 @@ type pendingStoredEdgeReader[S comparable, T any] struct {
 	resetPending bool
 	pruneExpired bool
 	created      bool
+	sharedHeader bool
 }
 
 func (r *pendingStoredEdgeReader[S, T]) visitPinned(ctx context.Context, view *graphstore.ReadView, header graphstore.Edge, present bool, visit func(graphstore.SourceID, graphstore.Source) error) error {
@@ -230,11 +231,15 @@ func (r *pendingStoredEdgeReader[S, T]) validateBase(ctx context.Context, view *
 	if view.Database() != r.base.store.db || view.Lineage() != r.lineage {
 		return graphstore.ErrGenerationChanged
 	}
-	if view.Generation == r.generation {
-		return nil
+	sameGeneration := view.Generation == r.generation
+	if (r.sharedHeader || !sameGeneration) && (present && header != r.header || !present && !r.created) {
+		return fmt.Errorf("%w: pending Add Edge header changed before publication", graphstore.ErrInvalidRow)
 	}
-	if present && header != r.header || !present && !r.created {
-		return fmt.Errorf("%w: pending Add Edge header changed during physical replacement", graphstore.ErrInvalidRow)
+	if !present && r.sharedHeader {
+		return r.base.store.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, r.base.key)
+	}
+	if sameGeneration {
+		return nil
 	}
 	for _, pending := range r.sources {
 		if err := ctx.Err(); err != nil {

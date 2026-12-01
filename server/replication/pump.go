@@ -708,7 +708,8 @@ func walkSnapshotEdgeRows(edge *pb.SnapshotEdge, visit func(snapshotEdgeRow) err
 			if err != nil {
 				return snapshotProtocolError("invalid live edge Add HLC")
 			}
-			if putHLC != (hlc.Timestamp{}) && !putHLC.Less(addHLC) {
+			// The frame's reset cutoff is known even before reading its Put row.
+			if !putHLC.Less(addHLC) {
 				return snapshotProtocolError("live edge Add is not newer than the Put floor")
 			}
 			row.hlc = addHLC
@@ -831,6 +832,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if err != nil {
 				return SnapshotInstallResult{}, err
 			}
+			if initial != nil {
+				initial.vertexTombstone(marker.GetKey())
+			}
 			if publish {
 				i.snap.ApplySnapshotVertexTombstoneHLC(marker.GetKey(), ts, exp)
 			}
@@ -846,6 +850,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			ts, exp, err := snapshotTombstoneFields(marker.GetHlc(), marker.GetExpiration())
 			if err != nil {
 				return SnapshotInstallResult{}, err
+			}
+			if initial != nil {
+				initial.edgeTombstone(marker.GetTail(), marker.GetHead())
 			}
 			if publish {
 				i.snap.ApplySnapshotEdgeTombstoneHLC(marker.GetTail(), marker.GetHead(), ts, exp)
@@ -879,6 +886,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			}
 			key := graphcache.EdgeContributionKey[string]{
 				Tail: marker.GetTail(), Head: marker.GetHead(), ContribID: id,
+			}
+			if initial != nil {
+				initial.contributionTombstone(key)
 			}
 			if identities != nil {
 				if err := identities.AddContribution(key.Tail, key.Head, id, true); err != nil {
@@ -926,6 +936,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if replay.header.GetNamespaceFormat() != "" && !se.GetNoEndpointCreation() {
 				return SnapshotInstallResult{}, snapshotProtocolError("namespaced Snapshot requires an Edge-only effect")
 			}
+			if initial != nil && !se.GetNoEndpointCreation() {
+				initial.ordinaryEdge = true
+			}
 			// Preserve whole-frame syntax validation before staging any of
 			// its identities or applying any of its live effects. The second
 			// walk uses the same decoded frame and needs no row array.
@@ -938,8 +951,8 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 					return SnapshotInstallResult{}, err
 				}
 				if err := walkSnapshotEdgeRows(se, func(row snapshotEdgeRow) error {
-					if initial != nil {
-						initial.source(row)
+					if initial != nil && !initial.ineligible {
+						initial.expiration(row.expiration)
 					}
 					if row.contribID.IsZero() {
 						return nil

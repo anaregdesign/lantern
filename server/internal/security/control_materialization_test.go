@@ -170,34 +170,7 @@ func s2OwnerBudget(t *testing.T, g *s2TrustedGenesis, next S1CertifiedNext, shor
 	}
 	genesis := s2TestEncode(t, g.state, g.roots)
 	successor := s2TestEncode(t, result.State, g.roots)
-	measure := func() uint64 {
-		first := &s2LocalRecord{kind: s2LocalGenesis, scope: scope, scopeDigest: scope.digest(), localIndex: 1, capsuleDigest: s2LocalCapsuleDigest(genesis), capsule: string(genesis)}
-		second := &s2LocalRecord{kind: s2LocalApply, scopeDigest: scope.digest(), localIndex: 2, previousCapsuleDigest: first.capsuleDigest, capsuleDigest: s2LocalCapsuleDigest(successor), commit: next.certificate.commit, capsule: string(successor)}
-		a, e := s2EncodeLocalRecord(first, scope)
-		if e != nil {
-			t.Fatal(e)
-		}
-		b, e := s2EncodeLocalRecord(second, scope)
-		if e != nil {
-			t.Fatal(e)
-		}
-		return uint64(85 + len(a) + 88 + len(b) + 88)
-	}
-	// Digest arrays have variable-width decimal JSON elements, so changing the
-	// budget can change the next header's length. Search an exact native byte
-	// boundary instead of assuming decrementing a policy preserves its bytes.
-	center := measure()
-	for salt := byte(1); salt < 17; salt++ {
-		scope.StoreIdentity[1] = salt
-		for n := center - 256; n <= center+256; n++ {
-			scope.Storage.JournalBytes = n
-			if measure() == n+short {
-				return scope
-			}
-		}
-	}
-	t.Fatal("no exact budget fixture")
-	return scope
+	return s2TestExactJournalBudget(t, scope, 1, genesis, successor, next.certificate.commit, short)
 }
 
 func TestS2LocalOwnerExactQuotaAndFiniteExhaustion(t *testing.T) {

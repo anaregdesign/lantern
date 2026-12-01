@@ -125,3 +125,76 @@ func TestRowsPersistExactGraphAndDifferentiateFailures(t *testing.T) {
 		t.Fatalf("closed row returned %v %v", found, err)
 	}
 }
+
+func TestVerifyNoEdgeRowsChecksPrimaryAndProjections(t *testing.T) {
+	ctx := t.Context()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	old, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	var batch tarp.WriteBatch
+	keys := make([]EdgeKey[string], 0, 4)
+	for _, family := range [...]byte{edgeFamily, incomingEdgeFamily, sourceFamily, sourceOrderFamily} {
+		key := EdgeKey[string]{Tail: string(rune('a' + family)), Head: "shared head"}
+		keys = append(keys, key)
+		switch family {
+		case edgeFamily, incomingEdgeFamily:
+			header, incoming, err := rows.edgeKeys(1, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if family == edgeFamily {
+				batch.Put(header, encodeEdge(Edge{}))
+			} else {
+				batch.Put(incoming, nil)
+			}
+		case sourceFamily, sourceOrderFamily:
+			tuple, err := rows.sourceTuple(1, sourceFamily, key, SourceID{ContribID: [24]byte{1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if family == sourceFamily {
+				physical, err := sourceTupleCodec.Encode(tuple)
+				if err != nil {
+					t.Fatal(err)
+				}
+				batch.Put(physical, encodeSource(Source{Weight: 1}))
+			} else {
+				order, err := tuple.orderKey(hlc.Timestamp{WallNs: 10})
+				if err != nil {
+					t.Fatal(err)
+				}
+				batch.Put(order, nil)
+			}
+		}
+	}
+	if err := db.Apply(&batch); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Close()
+	for _, key := range keys {
+		if err := rows.VerifyNoEdgeRows(ctx, old, 1, key); err != nil {
+			t.Fatalf("old cut for %+v = %v", key, err)
+		}
+		if err := rows.VerifyNoEdgeRows(ctx, current, 1, key); !errors.Is(err, ErrInvalidRow) {
+			t.Fatalf("incomplete rows for %+v = %v, want invalid row", key, err)
+		}
+	}
+	if err := rows.VerifyNoEdgeRows(ctx, current, 1, EdgeKey[string]{Tail: "other", Head: "shared head"}); err != nil {
+		t.Fatal(err)
+	}
+}

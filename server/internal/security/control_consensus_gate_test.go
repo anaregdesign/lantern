@@ -512,10 +512,11 @@ func TestS2CGateClosedNativeRecovery(t *testing.T) {
 	}
 }
 
-// Measure real B framing from the pure evaluator, without constructing a
+// Find the B framing budget from the pure evaluator, without constructing a
 // certificate or calling ApplyS1/PrepareNext before a genuine quorum exists.
-func s2cGateBNeed(t *testing.T, trust *s2cTrust, scope s2LocalScope, historical *s2cHistoricalH) uint64 {
+func s2cGateBBudget(t *testing.T, trust *s2cTrust, scope s2LocalScope, historical *s2cHistoricalH, deficit uint64) s2LocalScope {
 	t.Helper()
+	scope.Storage.ReplayRecords = 2
 	g := trust.genesis
 	value := trust.noopValue()
 	var h *S1Handoff
@@ -529,37 +530,7 @@ func s2cGateBNeed(t *testing.T, trust *s2cTrust, scope s2LocalScope, historical 
 	}
 	initial := s2TestEncode(t, g.state, g.roots)
 	successor := s2TestEncode(t, result.State, g.roots)
-	first := &s2LocalRecord{kind: s2LocalGenesis, scope: scope, scopeDigest: scope.digest(), localIndex: 1, capsuleDigest: s2LocalCapsuleDigest(initial), capsule: string(initial)}
-	second := &s2LocalRecord{kind: s2LocalApply, scopeDigest: scope.digest(), localIndex: 2, previousCapsuleDigest: first.capsuleDigest, capsuleDigest: s2LocalCapsuleDigest(successor), commit: commit, capsule: string(successor)}
-	a, err := s2EncodeLocalRecord(first, scope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := s2EncodeLocalRecord(second, scope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return 85 + uint64(len(a)) + 88 + uint64(len(b)) + 88
-}
-
-func s2cGateBBudget(t *testing.T, trust *s2cTrust, scope s2LocalScope, historical *s2cHistoricalH, deficit uint64) s2LocalScope {
-	t.Helper()
-	scope.Storage.ReplayRecords = 2
-	center := s2cGateBNeed(t, trust, scope, historical)
-	// GENESIS contains policy, whose digest has variable-width JSON bytes.
-	// Search an actual fixed point rather than pretend a decremented quota
-	// leaves its own journal framing unchanged.
-	for salt := byte(1); salt < 17; salt++ {
-		scope.StoreIdentity[2] = salt
-		for budget := center - 256; budget <= center+256; budget++ {
-			scope.Storage.JournalBytes = budget
-			if s2cGateBNeed(t, trust, scope, historical) == budget+deficit {
-				return scope
-			}
-		}
-	}
-	t.Fatal("no exact native B byte-boundary fixture")
-	return scope
+	return s2TestExactJournalBudget(t, scope, 2, initial, successor, commit, deficit)
 }
 
 func TestS2CGateExactCompletionBudget(t *testing.T) {

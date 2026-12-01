@@ -54,7 +54,73 @@ func (r RecoveryRows[K, V]) Floors(ctx context.Context) iter.Seq2[FloorEntry[K],
 	return r.rows.Floors(ctx, r.cut.snapshot, r.cut.generation)
 }
 
+// FloorsOfKind streams one retained causal family from the pinned cut.
+func (r RecoveryRows[K, V]) FloorsOfKind(ctx context.Context, kind FloorKind) iter.Seq2[FloorEntry[K], error] {
+	return r.rows.FloorsOfKind(ctx, r.cut.snapshot, r.cut.generation, kind)
+}
+
 // GetFloor reads one causal record from the bound generation.
 func (r RecoveryRows[K, V]) GetFloor(key FloorKey[K]) (Floor, bool, error) {
 	return r.rows.GetFloor(r.cut.snapshot, r.cut.generation, key)
+}
+
+// GetVertexMetadata reads liveness and HLC without hydrating the payload.
+func (r RecoveryRows[K, V]) GetVertexMetadata(key K) (VertexMetadata, bool, error) {
+	return r.rows.GetVertexMetadata(r.cut.snapshot, r.cut.generation, key)
+}
+
+// ExpiredVertices streams elapsed Vertex metadata from a verified cut.
+// Replacing a payload does not require reading or decoding its prior value.
+func (r RecoveryRows[K, V]) ExpiredVertices(ctx context.Context, now time.Time) iter.Seq2[VertexExpiry[K], error] {
+	return func(yield func(VertexExpiry[K], error) bool) {
+		var zero VertexExpiry[K]
+		prefix, err := familyPrefix(r.cut.generation, vertexMetadataFamily)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		bounds := prefixBounds(prefix)
+		for row, err := range r.cut.snapshot.ScanRange(ctx, bounds.lower, bounds.upper) {
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			expiration, stamp, err := parseVertexProjection(row.Value)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if expiration.IsZero() || now.Before(expiration) {
+				continue
+			}
+			key, err := r.rows.decodeVertexKey(row.Key)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if !yield(VertexExpiry[K]{Key: key, Metadata: VertexMetadata{Expiration: expiration, HLC: stamp}}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// EdgeHeaders reads each physical Edge header from the pinned cut.
+func (r RecoveryRows[K, V]) EdgeHeaders(ctx context.Context) iter.Seq2[EdgeEntry[K], error] {
+	return r.rows.Edges(ctx, r.cut.snapshot, r.cut.generation, "", "", nil, false)
+}
+
+// GetEdge reads one physical Edge header from the bound cut.
+func (r RecoveryRows[K, V]) GetEdge(edge EdgeKey[K]) (Edge, bool, error) {
+	return r.rows.GetEdge(r.cut.snapshot, r.cut.generation, edge)
+}
+
+// GetSource reads one exact Source identity from the bound cut.
+func (r RecoveryRows[K, V]) GetSource(edge EdgeKey[K], id SourceID) (Source, bool, error) {
+	return r.rows.GetSource(r.cut.snapshot, r.cut.generation, edge, id)
+}
+
+// Sources reads the physical identities of an Edge one Source at a time.
+func (r RecoveryRows[K, V]) Sources(ctx context.Context, edge EdgeKey[K]) iter.Seq2[SourceEntry, error] {
+	return r.rows.Sources(ctx, r.cut.snapshot, r.cut.generation, edge)
 }

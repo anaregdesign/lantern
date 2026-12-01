@@ -52,6 +52,73 @@ func TestGenerationEmptyGraphAllowsOnlyEmptyIndexesAndService(t *testing.T) {
 	check(false)
 }
 
+func TestGenerationPinBaseAndVertexOnlyGraph(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 10, NodeID: hlc.NodeID{1}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		w.Put(append(ServicePrefix(gen), 1), []byte("private"))
+		return errors.Join(
+			rows.PutVertex(w, gen, "local", Vertex[string]{Value: "retained", HLC: stamp}),
+			rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexBarrier, Key: "floor"}, Floor{HLC: stamp}),
+			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer generation.Abort()
+	pin, err := generation.PinBase(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := pin.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if result, err := pin.Rows().VertexOnlyGraph(ctx); err != nil || !result {
+		t.Fatalf("Vertex-only pinned cut = %t/%v", result, err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return rows.PutFloor(w, gen, FloorKey[string]{Kind: EdgeBarrier, Tail: "a", Head: "b"}, Floor{HLC: stamp})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if stale, err := generation.PinBase(ctx); !errors.Is(err, ErrGenerationChanged) || stale != nil {
+		t.Fatalf("pin after active revision changed = %v/%v", stale, err)
+	}
+	if result, err := pin.Rows().VertexOnlyGraph(ctx); err != nil || !result {
+		t.Fatalf("previous pin changed after foreground mutation = %t/%v", result, err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		if result, err := view.Rows().VertexOnlyGraph(ctx); err != nil || result {
+			t.Fatalf("active Edge barrier admitted as Vertex-only = %t/%v", result, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGenerationInspectBindsBothImagesToOneSnapshot(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
