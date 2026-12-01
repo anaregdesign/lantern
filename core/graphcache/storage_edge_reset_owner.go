@@ -215,7 +215,9 @@ func (o *StoredEdgeResetOwner[S, T]) verifiedCut(view *graphstore.ReadView) (own
 }
 
 // verifyAddCut distinguishes the originally accepted Add preimage from
-// this reset's exact committed postimage. The caller proves Add ownership.
+// this reset's exact committed postimage. Retained D4 bytes remain evidence
+// after their deadline because mutation recovery excludes storage cleanup.
+// The caller proves Add ownership.
 func (o *StoredEdgeResetOwner[S, T]) verifyAddCut(view *graphstore.ReadView, original graphstore.Edge) (bool, error) {
 	if original != o.before.header {
 		return false, fmt.Errorf("%w: Add preimage differs from the owned Edge reset", graphstore.ErrInvalidRow)
@@ -286,8 +288,8 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(ctx context.Context,
 	return owner, effect.putOutcome(), nil
 }
 
-// TryApplyStoredEdgeDeleteOverPending applies one delayed Delete that keeps
-// every pending Add and has a live D4 deadline. A nonnil owner means the
+// TryApplyStoredEdgeDeleteOverPending applies one delayed Delete with a live
+// D4 deadline and a committed surviving Source. A nonnil owner means the
 // Delete was accepted and the Edge existed. The caller holds the serving cut.
 func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(ctx context.Context, keys []EdgeKey[S], stamp hlc.Timestamp, expiration time.Time) (*StoredEdgeResetOwner[S, T], error) {
 	if len(keys) != 1 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
@@ -355,8 +357,7 @@ func (c *GraphCache[S, T]) applyStoredEdgeResetBucket(ctx context.Context, bucke
 	for _, row := range pending.sources {
 		change, found := bucket.changes[row.ID]
 		if row.owner == nil || row.before != nil || !found || change.deleted || !change.source.Equal(row.Source) ||
-			!cache.IsLiveAt(row.Source.Expiration, now) ||
-			op == deleteWrite && !reset.dropThrough.Less(row.Source.HLC) {
+			!cache.IsLiveAt(row.Source.Expiration, now) {
 			return nil, nil
 		}
 	}

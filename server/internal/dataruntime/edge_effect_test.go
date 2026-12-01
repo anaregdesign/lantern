@@ -853,6 +853,161 @@ func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
 	}
 }
 
+func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
+	for _, deleteFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete first=%t", deleteFirst), func(t *testing.T) {
+			ctx := t.Context()
+			rt, s := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+			s.WithTombstoneTTL(time.Hour)
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			if _, err := s.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 2}}); err != nil {
+				t.Fatal(err)
+			}
+			wall := rt.clock.Now().WallNs
+			origins := [3]hlc.NodeID{{0x31}, {0x32}, {0x33}}
+			older, survivor := graphcache.ContribID{0x21}, graphcache.ContribID{0x23}
+			add := func(origin int, id graphcache.ContribID, weight float32) *pb.Mutation {
+				return &pb.Mutation{Origin: origins[origin][:], Seq: 1, Hlc: newHLC(wall+int64(origin)+1, origins[origin]),
+					Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{
+						AddEdge: &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: weight}, ContribId: id[:]},
+					}}}
+			}
+			kept := add(2, survivor, 3)
+			if err := s.ApplyMutation(ctx, kept); err != nil {
+				t.Fatal(err)
+			}
+			original := add(0, older, 7)
+			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject WAL")}
+			restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 12, Accepted: true}}, rejected)
+			err := s.ApplyMutation(ctx, original)
+			restore()
+			if !errors.Is(err, rejected) || s.LocalSeq(origins[0]) != 0 {
+				t.Fatalf("initial Add = %v, frontier=%d", err, s.LocalSeq(origins[0]))
+			}
+
+			deadline := time.Now().Add(time.Second)
+			deletion := &pb.Mutation{Origin: origins[1][:], Seq: 1, Hlc: newHLC(wall+2, origins[1]),
+				TombstoneExpiration: timestamppb.New(deadline), Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdge{
+					DeleteEdge: &pb.DeleteEdgeRequest{Tail: key.Tail, Head: key.Head},
+				}}}
+			stage := rt.tarp.stage
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if _, ok := writer.(*graphcache.StoredEdgeResetOwner[string, *pb.Vertex]); !ok {
+					t.Fatal("masking Delete bypassed the scoped row owner")
+				}
+				if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				return rejected
+			}
+			err = s.ApplyMutation(ctx, deletion)
+			rt.tarp.stage = stage
+			if !errors.Is(err, rejected) || s.LocalSeq(origins[1]) != 0 || s.publicationFaultCount != 2 {
+				t.Fatalf("initial Delete = %v, frontier=%d faults=%d", err, s.LocalSeq(origins[1]), s.publicationFaultCount)
+			}
+			if weight, ok := rt.graph.GetWeight(key.Tail, key.Head); !ok || weight != 3 {
+				t.Fatalf("applied deletion = %g/%t, want only the newer survivor", weight, ok)
+			}
+			var wal [2][]byte
+			for i := range wal {
+				effect := s.pendingMutations[origins[i]][1]
+				if effect == nil || !effect.applied {
+					t.Fatalf("owner %d did not retain its accepted operation", i)
+				}
+				wal[i], err = encodeRelayRecord(effect.walOp, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			expiry := time.NewTimer(time.Until(deadline))
+			defer expiry.Stop()
+			select {
+			case <-expiry.C:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if time.Now().Before(deadline) {
+				t.Fatal("D4 is still live before repair")
+			}
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			floorKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}
+			check := func(published [2]bool, last int) {
+				t.Helper()
+				if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+					floor, found, err := rows.GetFloor(snap, gen, floorKey)
+					if err != nil || found != published[1] ||
+						found && (floor.HLC != hlcFromProto(deletion.Hlc) || !floor.Expiration.Equal(deadline)) {
+						t.Fatalf("original D4 bytes = %+v/%t/%v, want present=%t", floor, found, err, published[1])
+					}
+					for _, claim := range []struct {
+						id      graphstore.SourceID
+						present bool
+						source  graphstore.Source
+					}{
+						{id: graphstore.SourceID{ContribID: older}, present: published[0] && !published[1], source: graphstore.Source{Weight: 7, HLC: hlcFromProto(original.Hlc)}},
+						{id: graphstore.SourceID{ContribID: survivor}, present: true, source: graphstore.Source{Weight: 3, HLC: hlcFromProto(kept.Hlc)}},
+					} {
+						got, found, err := rows.GetSource(snap, gen, key, claim.id)
+						if err != nil || found != claim.present || found && !got.Equal(claim.source) {
+							t.Fatalf("committed Source %x = %+v/%t/%v, want %+v/%t", claim.id.ContribID, got, found, err, claim.source, claim.present)
+						}
+					}
+					if last >= 0 {
+						cut, err := rt.tarp.readCut(snap, gen)
+						if err != nil {
+							return err
+						}
+						raw, err := snap.Get(tarpEntryKey(gen, cut.last))
+						if err != nil || len(raw) <= sha256.Size || !slices.Equal(raw[sha256.Size:], wal[last]) {
+							t.Fatalf("repaired owner %d changed original WAL bytes: %v", last, err)
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wantFaults := 2
+				for i, durable := range published {
+					var want uint64
+					if durable {
+						want = 1
+						wantFaults--
+					}
+					if got := s.LocalSeq(origins[i]); got != want {
+						t.Fatalf("owner %d frontier=%d, want %d", i, got, want)
+					}
+				}
+				if s.publicationFaultCount != wantFaults || s.LocalSeq(origins[2]) != 1 {
+					t.Fatalf("repair changed unrelated frontier or fault count: survivor=%d faults=%d want=%d",
+						s.LocalSeq(origins[2]), s.publicationFaultCount, wantFaults)
+				}
+			}
+			order := [2]int{0, 1}
+			if deleteFirst {
+				order = [2]int{1, 0}
+			}
+			mutations := [2]*pb.Mutation{original, deletion}
+			var published [2]bool
+			check(published, -1)
+			for _, i := range order {
+				if err := s.ApplyMutation(ctx, mutations[i]); err != nil {
+					t.Fatalf("repair owner %d after its D4 deadline: %v", i, err)
+				}
+				published[i] = true
+				check(published, i)
+			}
+			got, err := s.GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head})
+			if err != nil || got.GetEdge().GetWeight() != 3 {
+				t.Fatalf("Edge after both repairs = %+v/%v, want only the newer survivor", got, err)
+			}
+		})
+	}
+}
+
 func TestGraphOnlyDelayedBarrierAndDeleteOwnOnlyCommittedRows(t *testing.T) {
 	for _, deleting := range []bool{false, true} {
 		t.Run(fmt.Sprintf("delete=%t", deleting), func(t *testing.T) {

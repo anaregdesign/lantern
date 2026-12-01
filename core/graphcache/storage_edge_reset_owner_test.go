@@ -246,6 +246,7 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 		{name: "born-expired Put", op: barrierWrite},
 		{name: "explicit barrier", op: barrierWrite, explicitBarrier: true},
 		{name: "Delete", op: deleteWrite},
+		{name: "expired D4 still proves a masked Add", op: deleteWrite, masksAdd: true},
 		{name: "live Put masks an equal Add", op: resetWrite, masksAdd: true},
 		{name: "permanent barrier masks an older Add", op: barrierWrite, explicitBarrier: true, masksAdd: true},
 	} {
@@ -284,7 +285,7 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 					replacement := graphstore.Source{HLC: stamp(3), Weight: 20, Expiration: now.Add(time.Second)}
 					if mode.masksAdd {
 						add.HLC = replacement.HLC
-						if mode.op == barrierWrite {
+						if mode.op != resetWrite {
 							add.HLC = stamp(2)
 						}
 					}
@@ -311,7 +312,8 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 						}
 					}()
 					c := NewGraphCacheWithStaging[string, string](time.Hour)
-					c.applicationClock = func() time.Time { return now }
+					applicationTime := now
+					c.applicationClock = func() time.Time { return applicationTime }
 					if err := c.RestoreStorage(ctx, rows, oldCut); err != nil {
 						t.Fatal(err)
 					}
@@ -322,6 +324,9 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 						Tail: key.Tail, Head: key.Head, Weight: replacement.Weight, Expiration: replacement.Expiration,
 					}}
 					resetDeadline := now.Add(10 * time.Second)
+					if mode.op == deleteWrite && mode.masksAdd {
+						resetDeadline = now.Add(time.Second)
+					}
 					if mode.op == barrierWrite {
 						putItems[0].CausalBarrier = mode.explicitBarrier
 						if !mode.explicitBarrier {
@@ -369,11 +374,6 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 					addStage.Commit()
 					if addOwner == nil || addOwner.RequiresIsolatedStorage() {
 						t.Fatal("original Add did not supply an unarmed owner")
-					}
-					if mode.op == deleteWrite {
-						if owner, err := apply(add.HLC); err != nil || owner != nil {
-							t.Fatalf("temporary Delete masking equal Add returned %v/%v", owner, err)
-						}
 					}
 					if mode.op != resetWrite {
 						if owner, err := apply(keep.HLC); err != nil || owner != nil {
@@ -463,6 +463,12 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
+					if mode.op == deleteWrite && mode.masksAdd {
+						applicationTime = resetDeadline.Add(time.Nanosecond)
+						if got, _, live := bucket.snapshotAt(applicationTime); !live || got != keep.Weight {
+							t.Fatalf("applied Delete after its D4 deadline = %g/%t, want survivor %g", got, live, keep.Weight)
+						}
+					}
 					checkActive(false, false)
 					checkVisible()
 					if err := write(c, nil); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
@@ -486,6 +492,27 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 						publishReset()
 						checkActive(true, false)
 						checkVisible()
+						if mode.op == deleteWrite && mode.masksAdd {
+							// Even expired D4 must still identify the committed
+							// Delete. An altered preimage cannot mask the Add.
+							floor := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}
+							changeFloor := func(present bool) {
+								t.Helper()
+								if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+									if present {
+										return rows.PutFloor(w, gen, floor, graphstore.Floor{HLC: replacement.HLC, Expiration: resetDeadline})
+									}
+									return rows.DeleteFloor(w, gen, floor)
+								}); err != nil {
+									t.Fatal(err)
+								}
+							}
+							changeFloor(false)
+							if err := write(addOwner, nil); !errors.Is(err, graphstore.ErrInvalidRow) {
+								t.Fatalf("Add repair without its expired D4 witness = %v", err)
+							}
+							changeFloor(true)
+						}
 						if mode.masksAdd {
 							// The exact reset cut proves the masked row is gone.
 							// Do not acknowledge its Add if that row reappears.
