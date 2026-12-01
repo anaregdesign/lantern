@@ -258,10 +258,10 @@ func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcach
 	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), nil
 }
 
-// A graph-first Add writes a whole touched bucket and can refresh both
-// endpoint rows. Until distinct accepted Sources have independent row owners,
-// leave an intersecting request queued before it changes the applied graph.
-// Only a pending owner's accepted Edge slots can have graph effects.
+// The fallback graph-first Add writes a whole touched bucket and can refresh
+// both endpoint rows. Leave an intersecting request queued if scoped staging
+// could not prove independent row ownership. Only a pending owner's accepted
+// Edge slots can have graph effects.
 func (s *Executor) overlapsPendingGraphAdd(items []graphcache.EdgeItem[string]) bool {
 	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
 		return false

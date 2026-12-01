@@ -952,7 +952,7 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 				}
 				if err := walkSnapshotEdgeRows(se, func(row snapshotEdgeRow) error {
 					if initial != nil && !initial.ineligible {
-						initial.expiration(row.expiration)
+						initial.edgeSourceDeadline = earliestSnapshotDeadline(initial.edgeSourceDeadline, row.expiration)
 					}
 					if row.contribID.IsZero() {
 						return nil

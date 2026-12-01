@@ -15,17 +15,17 @@ import (
 var errGraphSnapshotNeedsMerge = errors.New("GraphOnly Snapshot requires a causal merge")
 
 type initialTarpGraphSnapshot struct {
-	at          time.Time
-	deadline    time.Time
-	vertexOnly  bool
-	tombstones  bool
-	seededMerge bool
-	rows        *graphstore.Rows[string, *pb.Vertex]
-	target      *graphstore.Generation
-	stage       *graphcache.InitialGraphSnapshot[string, *pb.Vertex]
-	vertexMerge *graphcache.VertexGraphSnapshot[string, *pb.Vertex]
-	coldBase    *graphcache.ColdVertexSnapshotBase
-	graph       *graphcache.GraphCache[string, *pb.Vertex]
+	at                 time.Time
+	vertexDeadline     time.Time
+	edgeSourceDeadline time.Time
+	tombstones         bool
+	seededMerge        bool
+	rows               *graphstore.Rows[string, *pb.Vertex]
+	target             *graphstore.Generation
+	stage              *graphcache.InitialGraphSnapshot[string, *pb.Vertex]
+	vertexMerge        *graphcache.VertexGraphSnapshot[string, *pb.Vertex]
+	coldBase           *graphcache.ColdVertexSnapshotBase
+	graph              *graphcache.GraphCache[string, *pb.Vertex]
 }
 
 // certifyColdBase runs without the serving Snapshot fence. The final
@@ -55,16 +55,14 @@ func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *grap
 // cannot race the emptiness proof and the reservation of a hidden generation.
 func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB) error {
 	i.at = time.Now()
-	expired := !i.deadline.IsZero() && !i.at.Before(i.deadline)
-	if expired && !i.vertexOnly {
-		return errGraphSnapshotNeedsMerge
-	}
+	elapsedVertex := !i.vertexDeadline.IsZero() && !i.at.Before(i.vertexDeadline)
+	elapsedEdge := !i.edgeSourceDeadline.IsZero() && !i.at.Before(i.edgeSourceDeadline)
 	view, err := db.Read()
 	if err != nil {
 		return err
 	}
 	empty, err := view.Rows().EmptyGraph(ctx)
-	eligible := empty && (!expired || i.tombstones)
+	eligible := empty
 	var cold *graphcache.ColdVertexSnapshotBase
 	if err == nil && !empty && i.seededMerge {
 		if i.coldBase.Matches(view) {
@@ -83,7 +81,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB)
 	if err != nil {
 		return err
 	}
-	if empty && !i.tombstones {
+	if empty && !i.tombstones && !elapsedVertex && !elapsedEdge {
 		i.stage, eligible, err = graphcache.BeginInitialGraphSnapshot(ctx, i.rows, target, i.at)
 	} else {
 		i.vertexMerge, eligible, err = graphcache.BeginVertexGraphSnapshot(ctx, i.rows, target, i.at, cold)
@@ -152,7 +150,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		return false, nil, err
 	}
 	initial := &initialTarpGraphSnapshot{
-		deadline: source.EarliestDeadline(), vertexOnly: source.VertexOnly(),
+		vertexDeadline: source.EarliestVertexDeadline(), edgeSourceDeadline: source.EarliestEdgeSourceDeadline(),
 		tombstones: source.HasTombstones(), rows: rows,
 		seededMerge: source.SupportsSeededMerge(),
 	}

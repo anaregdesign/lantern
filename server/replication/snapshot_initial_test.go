@@ -66,8 +66,10 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 	var owner *snapshotScratch
 	target := initialGraphSnapshotTestTarget(func(_ context.Context, capture *InitialGraphSnapshotSource) (bool, error, error) {
 		source = capture
-		if stream.receives != len(frames)+1 || !source.EarliestDeadline().Equal(deadline) {
-			t.Fatalf("target received incomplete capture or wrong expiry: reads=%d expiry=%v", stream.receives, source.EarliestDeadline())
+		if stream.receives != len(frames)+1 || !source.EarliestEdgeSourceDeadline().Equal(deadline) ||
+			!source.EarliestVertexDeadline().Equal(deadline.Add(time.Hour)) {
+			t.Fatalf("target received incomplete capture or wrong expiry: reads=%d Vertex=%v Edge=%v",
+				stream.receives, source.EarliestVertexDeadline(), source.EarliestEdgeSourceDeadline())
 		}
 		if !source.SupportsSeededMerge() {
 			t.Fatal("valid Add before reset did not qualify for seeded replay")

@@ -23,14 +23,15 @@ type InitialGraphSnapshotTarget interface {
 // GraphOnly V1 image. Its target can decline before replay if the active cut
 // cannot take the initial install, or consume it into an unpublished graph.
 type InitialGraphSnapshotSource struct {
-	stage            *graphSnapshotStage
-	header           *pb.SnapshotHeader
-	earliestDeadline time.Time
-	graph            SnapshotGraphCounts
-	protectedEdges   bool
-	seededMerge      bool
-	started          bool
-	complete         bool
+	stage              *graphSnapshotStage
+	header             *pb.SnapshotHeader
+	vertexDeadline     time.Time
+	edgeSourceDeadline time.Time
+	graph              SnapshotGraphCounts
+	protectedEdges     bool
+	seededMerge        bool
+	started            bool
+	complete           bool
 }
 
 // Header returns a detached copy of the validated publication cutoffs.
@@ -38,16 +39,16 @@ func (s *InitialGraphSnapshotSource) Header() *pb.SnapshotHeader {
 	return proto.CloneOf(s.header)
 }
 
-// EarliestDeadline is the minimum finite Vertex or Source expiry. The target
-// uses its own application clock to decide liveness up to publication.
-func (s *InitialGraphSnapshotSource) EarliestDeadline() time.Time { return s.earliestDeadline }
+// EarliestVertexDeadline is the minimum finite incoming Vertex expiry.
+func (s *InitialGraphSnapshotSource) EarliestVertexDeadline() time.Time { return s.vertexDeadline }
 
-// VertexOnly reports that the verified graph body consists of ordered
-// Vertex payloads, barriers and tombstones.
-func (s *InitialGraphSnapshotSource) VertexOnly() bool { return s.graph.vertexOnly() }
+// EarliestEdgeSourceDeadline is the minimum finite incoming Edge Source expiry.
+func (s *InitialGraphSnapshotSource) EarliestEdgeSourceDeadline() time.Time {
+	return s.edgeSourceDeadline
+}
 
 // ProtectedEdges reports that incoming Edge effects consist of ordered
-// barriers, tombstones and protected live Sources.
+// barriers, tombstones and protected Sources.
 func (s *InitialGraphSnapshotSource) ProtectedEdges() bool { return s.protectedEdges }
 
 // SupportsSeededMerge reports that the body's order supports a causal replay
@@ -200,15 +201,16 @@ func (s *InitialGraphSnapshotSource) Replay(
 // initialGraphSnapshotEligibility records only scalar evidence during the
 // existing validation pass. It never retains a frame or an identity set.
 type initialGraphSnapshotEligibility struct {
-	lastVertexBarrier string
-	lastEdgeBarrier   graphcache.EdgeKey[string]
-	lastVertexD4      string
-	lastEdgeD4        graphcache.EdgeKey[string]
-	lastSourceD4      graphcache.EdgeContributionKey[string]
-	lastVertex        string
-	earliestDeadline  time.Time
-	ineligible        bool
-	ordinaryEdge      bool
+	lastVertexBarrier  string
+	lastEdgeBarrier    graphcache.EdgeKey[string]
+	lastVertexD4       string
+	lastEdgeD4         graphcache.EdgeKey[string]
+	lastSourceD4       graphcache.EdgeContributionKey[string]
+	lastVertex         string
+	vertexDeadline     time.Time
+	edgeSourceDeadline time.Time
+	ineligible         bool
+	ordinaryEdge       bool
 }
 
 func (s *initialGraphSnapshotEligibility) eligible(capture SnapshotInstallResult) bool {
@@ -263,10 +265,11 @@ func (s *initialGraphSnapshotEligibility) contributionTombstone(key graphcache.E
 	s.lastSourceD4 = key
 }
 
-func (s *initialGraphSnapshotEligibility) expiration(deadline time.Time) {
-	if !deadline.IsZero() && (s.earliestDeadline.IsZero() || deadline.Before(s.earliestDeadline)) {
-		s.earliestDeadline = deadline
+func earliestSnapshotDeadline(earliest, deadline time.Time) time.Time {
+	if !deadline.IsZero() && (earliest.IsZero() || deadline.Before(earliest)) {
+		return deadline
 	}
+	return earliest
 }
 
 func (s *initialGraphSnapshotEligibility) vertex(key string, stamp *pb.HLCTimestamp, expiration time.Time) {
@@ -285,5 +288,5 @@ func (s *initialGraphSnapshotEligibility) vertex(key string, stamp *pb.HLCTimest
 		}
 	}
 	s.lastVertex = key
-	s.expiration(expiration)
+	s.vertexDeadline = earliestSnapshotDeadline(s.vertexDeadline, expiration)
 }

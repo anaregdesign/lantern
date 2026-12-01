@@ -5027,6 +5027,10 @@ func (t *observedSeededSnapshotTarget) InstallInitialGraphSnapshot(ctx context.C
 	return installed, searchErr, err
 }
 
+type peerBackupSender func(*pb.BackupSnapshotResponse) error
+
+func (s peerBackupSender) Send(frame *pb.BackupSnapshotResponse) error { return s(frame) }
+
 func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
@@ -5108,6 +5112,31 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 		}
 	}()
 
+	backupStarted, releaseBackup := make(chan struct{}), make(chan struct{})
+	backupDone := make(chan error, 1)
+	var oldBackup []*pb.BackupSnapshotResponse
+	go func() {
+		backupDone <- f.primary[1].BackupSnapshot(ctx, &pb.BackupSnapshotRequest{}, peerBackupSender(func(frame *pb.BackupSnapshotResponse) error {
+			if len(oldBackup) == 0 {
+				close(backupStarted)
+				select {
+				case <-releaseBackup:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			oldBackup = append(oldBackup, frame)
+			return nil
+		}))
+	}()
+	select {
+	case <-backupStarted:
+	case err := <-backupDone:
+		t.Fatalf("receiver Backup ended before its first frame: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("receiver Backup did not pin the old generation: %v", ctx.Err())
+	}
+
 	target := &observedSeededSnapshotTarget{LanternService: f.primary[1], result: make(chan error, 1)}
 	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
 	if err != nil {
@@ -5179,6 +5208,49 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	if weight, ok := f.data[1].GraphCache().GetWeight(tail, head); !ok || weight != 23 {
 		t.Fatalf("live seeded weight = %g/%t, want 23", weight, ok)
 	}
+	close(releaseBackup)
+	if err := <-backupDone; err != nil {
+		t.Fatal(err)
+	}
+	checkBackup := func(frames []*pb.BackupSnapshotResponse, keys []string, weight float32) {
+		t.Helper()
+		want := make(map[string]bool, len(keys))
+		for _, key := range keys {
+			want[key] = true
+		}
+		var vertices, edges int
+		for _, frame := range frames {
+			if vertex := frame.GetVertex(); vertex != nil {
+				if !want[vertex.GetKey()] {
+					t.Fatalf("unexpected Backup Vertex %q", vertex.GetKey())
+				}
+				delete(want, vertex.GetKey())
+				vertices++
+			}
+			if edge := frame.GetEdge(); edge != nil {
+				edges++
+				if edge.GetTail() != tail || edge.GetHead() != head || edge.GetWeight() != weight {
+					t.Fatalf("Backup Edge = %v, want %s to %s with weight %g", edge, tail, head, weight)
+				}
+			}
+		}
+		if len(want) != 0 || edges != 1 {
+			t.Fatalf("Backup has %d Vertices and %d Edges, missing %v", vertices, edges, want)
+		}
+	}
+	receiverKeys := []string{tail, head, "data:receiver-only"}
+	checkBackup(oldBackup, receiverKeys, 19)
+	var freshBackup []*pb.BackupSnapshotResponse
+	if err := f.primary[1].BackupSnapshot(ctx, &pb.BackupSnapshotRequest{}, peerBackupSender(func(frame *pb.BackupSnapshotResponse) error {
+		freshBackup = append(freshBackup, frame)
+		return nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 6 {
+		receiverKeys = append(receiverKeys, fmt.Sprintf("data:source-gap-%02d", i))
+	}
+	checkBackup(freshBackup, receiverKeys, 23)
 	if got, err := f.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: "data:receiver-only"}); err != nil || got.GetVertex().GetString_() != "retained" {
 		t.Fatalf("receiver-only Vertex = %v/%v", got, err)
 	}

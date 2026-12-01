@@ -197,6 +197,7 @@ type pendingStoredEdgeReader[S comparable, T any] struct {
 	reset        *StoredEdgeResetOwner[S, T]
 	resetPending bool
 	pruneExpired bool
+	expiryOwner  *storedEdgeAddOwnership
 	created      bool
 	sharedHeader bool
 }

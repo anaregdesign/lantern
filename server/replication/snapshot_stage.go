@@ -94,7 +94,8 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 		diagnostic.enter("initial_stage")
 		hasEdges := capture.Graph.hasEdgeEffects()
 		source := &InitialGraphSnapshotSource{
-			stage: stage, header: capture.Header, earliestDeadline: initial.earliestDeadline,
+			stage: stage, header: capture.Header,
+			vertexDeadline: initial.vertexDeadline, edgeSourceDeadline: initial.edgeSourceDeadline,
 			graph: capture.Graph, protectedEdges: !initial.ordinaryEdge && hasEdges,
 			seededMerge: capture.Graph.vertexOnly() || hasEdges,
 		}
