@@ -403,6 +403,7 @@ func TestGraphOnlyOverlappingAddOwnsItsCommittedRows(t *testing.T) {
 		batch         bool
 	}{
 		{name: "peer commits first"},
+		{name: "consecutive successful peers before original repair"},
 		{name: "peer commits before reopen", reopen: true},
 		{name: "foreign peer repairs first", reject: true},
 		{name: "original peer repairs first", reject: true, originalFirst: true},
@@ -524,6 +525,27 @@ func TestGraphOnlyOverlappingAddOwnsItsCommittedRows(t *testing.T) {
 				t.Fatalf("peer committed only its own Add: %v, frontier = %d", err, s.LocalSeq(owners[1]))
 			}
 			checkRows(tc.originalFirst, true)
+			if tc.name == "consecutive successful peers before original repair" {
+				thirdOrigin, thirdID := hlc.NodeID{0xd5}, graphcache.ContribID{0xe5}
+				third := &pb.Mutation{Origin: thirdOrigin[:], Seq: 1, Hlc: newHLC(now+4, thirdOrigin),
+					Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+						Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 13}, ContribId: thirdID[:],
+					}}}}
+				if err := s.ApplyMutation(ctx, third); err != nil || s.LocalSeq(thirdOrigin) != 1 || s.LocalSeq(owners[0]) != 0 {
+					t.Fatalf("third owner = %v, frontier %d, original frontier %d", err, s.LocalSeq(thirdOrigin), s.LocalSeq(owners[0]))
+				}
+				checkRows(false, true)
+				if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+					row, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{ContribID: thirdID})
+					if err != nil || !found || row.Weight != 13 {
+						t.Fatalf("third durable Source = %+v, present %t, error %v", row, found, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wantFold += 13
+			}
 			if weight, ok := rt.graph.GetWeight(key.Tail, key.Head); !ok || weight != wantFold {
 				t.Fatalf("applied fold with pending and durable Sources = %g, present %t", weight, ok)
 			}

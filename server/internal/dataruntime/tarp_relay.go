@@ -177,10 +177,11 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		staged = addOwner
 	}
 	stagedSearchAdmission := staged != nil && !appliedContributionDelete && addOwner == nil
-	var overlapsAddOwner bool
 	if edgeAdd, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
 		stagedSearchAdmission = edgeAdd.RequiresSearchAdmission()
-		overlapsAddOwner = edgeAdd.OverlapsStoredEdgeAddOwner()
+		if edgeAdd.OverlapsStoredEdgeAddOwner() {
+			addOwner = edgeAdd.StoredEdgeAddOwner()
+		}
 	}
 	localVertex, _ := staged.(*localVertexWALWriter)
 	if localVertex != nil {
@@ -360,7 +361,7 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		switch {
 		case addOwner != nil:
 			addOwner.StoragePublished()
-		case !appliedContributionDelete && !overlapsAddOwner:
+		case !appliedContributionDelete:
 			r.graph.StoragePublished(keys)
 		}
 		return reference, nil
