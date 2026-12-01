@@ -54,7 +54,27 @@ func (r RecoveryRows[K, V]) Floors(ctx context.Context) iter.Seq2[FloorEntry[K],
 	return r.rows.Floors(ctx, r.cut.snapshot, r.cut.generation)
 }
 
+// FloorsOfKind streams one retained causal family from the pinned cut.
+func (r RecoveryRows[K, V]) FloorsOfKind(ctx context.Context, kind FloorKind) iter.Seq2[FloorEntry[K], error] {
+	return r.rows.FloorsOfKind(ctx, r.cut.snapshot, r.cut.generation, kind)
+}
+
 // GetFloor reads one causal record from the bound generation.
 func (r RecoveryRows[K, V]) GetFloor(key FloorKey[K]) (Floor, bool, error) {
 	return r.rows.GetFloor(r.cut.snapshot, r.cut.generation, key)
+}
+
+// GetVertexMetadata reads liveness and HLC without hydrating the payload.
+func (r RecoveryRows[K, V]) GetVertexMetadata(key K) (VertexMetadata, bool, error) {
+	return r.rows.GetVertexMetadata(r.cut.snapshot, r.cut.generation, key)
+}
+
+// EdgeHeaders reads each physical Edge header from the pinned cut.
+func (r RecoveryRows[K, V]) EdgeHeaders(ctx context.Context) iter.Seq2[EdgeEntry[K], error] {
+	return r.rows.Edges(ctx, r.cut.snapshot, r.cut.generation, "", "", nil, false)
+}
+
+// Sources reads the physical identities of an Edge one Source at a time.
+func (r RecoveryRows[K, V]) Sources(ctx context.Context, edge EdgeKey[K]) iter.Seq2[SourceEntry, error] {
+	return r.rows.Sources(ctx, r.cut.snapshot, r.cut.generation, edge)
 }

@@ -93,3 +93,73 @@ func TestMatchesStorageGenerationDoesNotCollectExpiredState(t *testing.T) {
 	}
 	equal(false)
 }
+
+func TestMatchesCleanStorageGenerationUsesOrderedColdSources(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	expiration := now.Add(time.Hour)
+	edge := graphstore.EdgeKey[string]{Tail: "x", Head: "y"}
+	const count = 8192
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if err := errors.Join(rows.PutVertex(w, gen, edge.Tail, graphstore.Vertex[string]{}),
+			rows.PutVertex(w, gen, edge.Head, graphstore.Vertex[string]{}),
+			rows.PutEdge(w, gen, edge, graphstore.Edge{LastOrdinal: count}),
+			rows.MarkSourceOrder(w, gen)); err != nil {
+			return err
+		}
+		for ordinal := uint64(1); ordinal <= count; ordinal++ {
+			source := graphstore.Source{HLC: hlc.Timestamp{WallNs: int64(ordinal)}, Weight: float32(ordinal % 5), Expiration: expiration}
+			if err := rows.ReplaceSource(w, gen, edge, graphstore.SourceID{Ordinal: ordinal}, nil, &source); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return now }
+	if err := graph.RestoreStorage(ctx, rows, view); err != nil {
+		t.Fatal(err)
+	}
+	now = expiration.Add(time.Second)
+	check := func(want bool) {
+		t.Helper()
+		if equal, err := graph.MatchesCleanStorageGeneration(ctx, rows, view); err != nil || equal != want {
+			t.Fatalf("clean ordered proof = %t, %v, want %t", equal, err, want)
+		}
+	}
+	check(true)
+	bucket := graph.edges.bucket(edge.Tail, edge.Head)
+	if !bucket.cold || bucket.values != nil || bucket.stored.Count != count {
+		t.Fatal("comparison changed the retained bucket")
+	}
+	bucket.changes = sourceChanges{graphstore.SourceID{Ordinal: 1}: {deleted: true}}
+	check(false)
+	bucket.changes = nil
+	bucket.stored.Weight--
+	check(false)
+	bucket.stored.Weight++
+	check(true)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		w.Put(append(graphstore.ServicePrefix(gen), 42), []byte("new revision"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}

@@ -84,6 +84,7 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 				seen = append(seen, fmt.Sprint("barrier:", barrier.Tail, "->", barrier.Head, "/", barrier.HLC.WallNs))
 				return nil
 			},
+			func(graphcache.SnapshotVertexTombstone[string]) error { return errors.New("unexpected Vertex D4") },
 			func(vertex graphcache.SnapshotVertex[string, *pb.Vertex]) error {
 				seen = append(seen, vertex.Key)
 				if vertex.Value.GetString_() != "original" || !vertex.Expiration.Equal(deadline.Add(time.Hour)) {
@@ -129,7 +130,7 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 }
 
 func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
-	for _, mode := range []string{"decline", "legacy wire", "earlier key", "duplicate key", "empty key", "vertex tombstone", "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier", "unordered edge barrier", "duplicate edge barrier", "derived aggregate", "failed EOF"} {
+	for _, mode := range []string{"decline", "legacy wire", "earlier key", "duplicate key", "empty key", "vertex tombstone with edge", "unordered vertex tombstone", "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier", "unordered edge barrier", "duplicate edge barrier", "derived aggregate", "failed EOF"} {
 		t.Run(mode, func(t *testing.T) {
 			frames := graphInstallerLifecycleFrames()
 			var terminal error
@@ -142,14 +143,23 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 				frames = append(frames[:2:2], &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{
 					Vertex: &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: key}},
 				}}, frames[2])
-			case "vertex tombstone":
-				frames[2].GetFooter().VertexTombstoneCount = 1
-				frames = slices.Insert(frames, 1, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexTombstone{
-					VertexTombstone: &pb.SnapshotVertexTombstone{
-						Key: "prior", Hlc: frames[0].GetHeader().GetCutoffHlc(),
-						Expiration: timestamppb.New(time.Date(2037, time.April, 1, 0, 0, 0, 0, time.UTC)),
-					},
-				}})
+			case "vertex tombstone with edge", "unordered vertex tombstone":
+				makeTombstone := func(key string) *pb.SnapshotResponse {
+					return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexTombstone{
+						VertexTombstone: &pb.SnapshotVertexTombstone{
+							Key: key, Hlc: frames[0].GetHeader().GetCutoffHlc(),
+							Expiration: timestamppb.New(time.Date(2037, time.April, 1, 0, 0, 0, 0, time.UTC)),
+						},
+					}}
+				}
+				if mode == "vertex tombstone with edge" {
+					frames = snapshotStageTestFramesWithEdge()
+					frames[len(frames)-1].GetFooter().VertexTombstoneCount = 1
+					frames = slices.Insert(frames, 1, makeTombstone("prior"))
+				} else {
+					frames[2].GetFooter().VertexTombstoneCount = 2
+					frames = slices.Insert(frames, 1, makeTombstone("z"), makeTombstone("a"))
+				}
 			case "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier":
 				frames[2].GetFooter().VertexCausalBarrierCount = 2
 				stamp := frames[0].GetHeader().GetCutoffHlc()
@@ -236,6 +246,7 @@ func TestInitialGraphSnapshotDispatchFailsClosedAfterReplayStarts(t *testing.T) 
 				err := source.Replay(
 					func(graphcache.SnapshotVertexCausalBarrier[string]) error { return nil },
 					func(graphcache.SnapshotEdgeCausalBarrier[string]) error { return nil },
+					func(graphcache.SnapshotVertexTombstone[string]) error { return nil },
 					func(graphcache.SnapshotVertex[string, *pb.Vertex]) error {
 						if mode == "cancel" {
 							cancel()

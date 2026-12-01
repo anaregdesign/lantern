@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"math"
+	"time"
 
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
@@ -14,6 +16,17 @@ import (
 // attempt is faulted; elapsed rows still participate until GC has committed
 // their removal. This check never compacts, hydrates or changes the graph.
 func (c *GraphCache[S, T]) MatchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
+	return c.matchesStorageGeneration(ctx, rows, view, false)
+}
+
+// MatchesCleanStorageGeneration verifies a clean applied view for direct
+// Snapshot staging. The ordered Edge proof uses constant Source workspace
+// regardless of the largest retained bucket.
+func (c *GraphCache[S, T]) MatchesCleanStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
+	return c.matchesStorageGeneration(ctx, rows, view, true)
+}
+
+func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, clean bool) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -28,6 +41,9 @@ func (c *GraphCache[S, T]) MatchesStorageGeneration(ctx context.Context, rows *g
 	}
 	if err := c.StorageError(); err != nil {
 		return false, err
+	}
+	if clean && (c.storage == nil || view.Database() != c.storage.db) {
+		return false, nil
 	}
 	var vertices, clocks int
 	for row, err := range rows.VerifiedVertexBytes(ctx, view.Snapshot, view.Generation) {
@@ -52,20 +68,15 @@ func (c *GraphCache[S, T]) MatchesStorageGeneration(ctx context.Context, rows *g
 		return false, nil
 	}
 
-	var edges int
-	var scratch []graphstore.SourceEntry
-	for row, err := range rows.EdgeBuckets(ctx, view.Snapshot, view.Generation, "") {
-		if err != nil {
-			return false, err
-		}
-		bucket := c.edges.bucket(row.Key.Tail, row.Key.Head)
-		if bucket == nil || !matchesStorageWeight(bucket, row, &scratch) {
-			return false, nil
-		}
-		edges++
+	var matched bool
+	var err error
+	if clean {
+		matched, err = c.matchesCleanStorageEdges(ctx, rows.Recovery(view.Rows()))
+	} else {
+		matched, err = c.matchesStorageEdges(ctx, rows, view)
 	}
-	if edges != c.edges.count() {
-		return false, nil
+	if err != nil || !matched {
+		return false, err
 	}
 
 	var floors int
@@ -104,6 +115,50 @@ func (c *GraphCache[S, T]) MatchesStorageGeneration(ctx context.Context, rows *g
 	return true, nil
 }
 
+func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, recovery graphstore.RecoveryRows[S, T]) (bool, error) {
+	ordered, err := recovery.HasSourceOrder()
+	if err != nil || !ordered {
+		return false, err
+	}
+	var edges int
+	for row, err := range recovery.Edges(ctx, time.Time{}) {
+		if err != nil {
+			return false, err
+		}
+		bucket := c.edges.bucket(row.Key.Tail, row.Key.Head)
+		if bucket == nil {
+			return false, nil
+		}
+		bucket.mu.Lock()
+		reader, cold := bucket.reader.(*storedEdgeReader[S, T])
+		matches := bucket.cold && cold && reader.store == c.storage && reader.key == row.Key && len(bucket.changes) == 0 &&
+			bucket.lastHLC == row.Edge.HLC && bucket.lastOrdinal == row.Edge.LastOrdinal && bucket.stored.Count == row.Retained.Count &&
+			(bucket.storedSummaryInvalid || matchesStoredSummary(bucket.stored, row.Retained))
+		bucket.mu.Unlock()
+		if !matches {
+			return false, nil
+		}
+		edges++
+	}
+	return edges == c.edges.count(), nil
+}
+
+func (c *GraphCache[S, T]) matchesStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
+	var edges int
+	var scratch []graphstore.SourceEntry
+	for row, err := range rows.EdgeBuckets(ctx, view.Snapshot, view.Generation, "") {
+		if err != nil {
+			return false, err
+		}
+		bucket := c.edges.bucket(row.Key.Tail, row.Key.Head)
+		if bucket == nil || !matchesStorageWeight(bucket, row, &scratch) {
+			return false, nil
+		}
+		edges++
+	}
+	return edges == c.edges.count(), nil
+}
+
 func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K], scratch *[]graphstore.SourceEntry) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -138,10 +193,7 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 		}
 		summary, folded := row.RetainedSummary(*scratch)
 		*scratch = folded
-		cached := w.stored
-		sameWeight := cached.Weight == summary.Weight || math.IsNaN(float64(cached.Weight)) && math.IsNaN(float64(summary.Weight))
-		return sameWeight && cached.Explicit == summary.Explicit && cached.Permanent == summary.Permanent &&
-			cached.Earliest.Equal(summary.Earliest) && cached.Latest.Equal(summary.Latest)
+		return matchesStoredSummary(w.stored, summary)
 	}
 	if len(w.values) != want {
 		return false
@@ -160,6 +212,12 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 		delete(retained, entry.ID)
 	}
 	return len(retained) == 0
+}
+
+func matchesStoredSummary(cached, summary graph.EdgeSummary) bool {
+	sameWeight := cached.Weight == summary.Weight || math.IsNaN(float64(cached.Weight)) && math.IsNaN(float64(summary.Weight))
+	return sameWeight && cached.Explicit == summary.Explicit && cached.Permanent == summary.Permanent &&
+		cached.Earliest.Equal(summary.Earliest) && cached.Latest.Equal(summary.Latest)
 }
 
 func (c *GraphCache[S, T]) retainedFloor(k graphstore.FloorKey[S]) (tombstoneEntry, bool) {

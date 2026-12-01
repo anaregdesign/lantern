@@ -6,15 +6,19 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/replication"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -205,5 +209,207 @@ func TestTarpInitialGraphSnapshotRetriesAfterRejectedSelection(t *testing.T) {
 	}
 	if err := install(false); err != nil || receiver.LocalSeq(remote) != 3 || receiver.SnapshotRepairRequired() {
 		t.Fatalf("retry = %v, origin = %d, fault = %t", err, receiver.LocalSeq(remote), receiver.SnapshotRepairRequired())
+	}
+}
+
+func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
+	ctx := t.Context()
+	sourceID, targetID := hlc.NodeID{1}, hlc.NodeID{2}
+	source, writer := openTarpTestRuntime(t, filepath.Join(t.TempDir(), "source"), 8)
+	value := func(key, payload string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: payload}}
+	}
+	if _, err := writer.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		value("imported", "remoteneedle"), value("overlap", "stalevalue"),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "source-expired", Expiration: timestamppb.New(time.Now().Add(-time.Hour)),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	targetDir := filepath.Join(t.TempDir(), "target")
+	var abortInstall context.CancelFunc
+	openTarget := func() (*ServingRuntime, *Executor) {
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+		graph.EnableSearchIndex(func(key string, v *pb.Vertex) search.Document {
+			if key == "imported" && abortInstall != nil {
+				abortInstall()
+			}
+			return search.Text(v.GetString_())
+		}, strings.Compare)
+		return openTarpTestGraph(t, targetDir, 8, targetID, graph)
+	}
+	target, receiver := openTarget()
+	receiver.WithTombstoneTTL(time.Hour)
+	if _, err := receiver.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		value("overlap", "newerlocal"), value("resident", "localneedle"), value("d4-victim", "gonepayload"),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := receiver.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "deleted"}); err != nil {
+		t.Fatal(err)
+	}
+	writer.WithTombstoneTTL(time.Hour)
+	if _, err := writer.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "d4-victim"}); err != nil {
+		t.Fatal(err)
+	}
+	sink := new(snapshotFrameSink)
+	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
+		t.Fatal(err)
+	}
+	old, err := target.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	floor := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "deleted"}
+	importedFloor := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "source-expired"}
+	importedD4 := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "d4-victim"}
+	var wireD4 *pb.SnapshotVertexTombstone
+	for _, frame := range sink.frames {
+		if marker := frame.GetVertexTombstone(); marker.GetKey() == importedD4.Key {
+			wireD4 = marker
+		}
+	}
+	if wireD4 == nil {
+		t.Fatal("producer emitted no Vertex D4")
+	}
+	priorFloor, found, err := rows.GetFloor(old.Snapshot, old.Generation, floor)
+	if err != nil || !found {
+		t.Fatalf("seeded D4 = %+v/%t/%v", priorFloor, found, err)
+	}
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
+	probe := &initialSnapshotTargetProbe{Executor: receiver}
+	installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+	empty, emptyReceiver := openTarpTestGraph(t, filepath.Join(t.TempDir(), "empty-target"), 8, hlc.NodeID{3},
+		graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0))
+	emptyProbe := &initialSnapshotTargetProbe{Executor: emptyReceiver}
+	emptyInstaller := replication.NewStoredGraphOnlySnapshotInstaller(emptyReceiver, empty.graph, emptyProbe, spool)
+	if result, err := emptyInstaller.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil ||
+		!emptyProbe.installed || result.Graph.VertexTombstones != 1 {
+		t.Fatalf("Vertex D4 on empty target = %+v, direct=%t, err=%v", result, emptyProbe.installed, err)
+	}
+	if err := empty.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rejectedCtx, reject := context.WithCancel(ctx)
+	defer reject()
+	abortInstall = reject
+	rejected, err := installer.Install(rejectedCtx, &initialSnapshotTestStream{frames: sink.frames})
+	abortInstall = nil
+	if !errors.Is(err, context.Canceled) || rejected.Header != nil || probe.installed || !receiver.SnapshotRepairRequired() {
+		t.Fatalf("canceled seeded stage = %+v, direct=%t, err=%v", rejected, probe.installed, err)
+	}
+	view, err := target.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeGeneration, activeRevision := view.Generation, view.Revision
+	if err := view.Close(); err != nil || activeGeneration != old.Generation || activeRevision != old.Revision ||
+		receiver.LocalSeq(sourceID) != 0 || receiver.LocalSeq(targetID) != 2 {
+		t.Fatalf("canceled stage changed active generation/revision or origins: %d/%d, %v", activeGeneration, activeRevision, err)
+	}
+	result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
+	if err != nil || !probe.installed || result.Graph != (replication.SnapshotGraphCounts{Vertices: 2, VertexCausalBarriers: 1, VertexTombstones: 1}) {
+		t.Fatalf("seeded Snapshot = %+v, direct=%t, err=%v", result, probe.installed, err)
+	}
+	if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, "imported"); err != nil || found {
+		t.Fatalf("old pinned cut contains incoming Vertex: %t/%v", found, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		for key, want := range map[string]string{"imported": "remoteneedle", "resident": "localneedle", "overlap": "newerlocal"} {
+			got, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+			if err != nil || got.GetVertex().GetString_() != want {
+				t.Fatalf("Vertex %q = %v, %v want %q", key, got, err, want)
+			}
+		}
+		if receiver.LocalSeq(sourceID) != 3 || receiver.LocalSeq(targetID) != 2 {
+			t.Fatalf("seeded snapshot origins = %d/%d", receiver.LocalSeq(sourceID), receiver.LocalSeq(targetID))
+		}
+		opts := search.MatchOptions{Mode: search.MatchAll}
+		for query, key := range map[string]string{"remoteneedle": "imported", "localneedle": "resident", "newerlocal": "overlap"} {
+			if got := target.graph.SearchVerticesMatch(query, 3, "", opts, false); len(got) != 1 || got[0].ID != key {
+				t.Fatalf("Search %q = %+v, want %q", query, got, key)
+			}
+		}
+		if got := target.graph.SearchVerticesMatch("stalevalue", 3, "", opts, false); len(got) != 0 {
+			t.Fatalf("Search indexed suppressed Vertex: %+v", got)
+		}
+		if got, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: "d4-victim"}); connect.CodeOf(err) != connect.CodeNotFound || got != nil {
+			t.Fatalf("received Delete left a Vertex: %v/%v", got, err)
+		}
+		if err := target.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			got, found, err := rows.GetFloor(snap, gen, floor)
+			if err != nil || !found || got != priorFloor {
+				t.Fatalf("inherited D4 = %+v/%t/%v, want %+v", got, found, err, priorFloor)
+			}
+			got, found, err = rows.GetFloor(snap, gen, importedFloor)
+			if err != nil || !found || got.HLC.NodeID != sourceID || !got.Expiration.IsZero() {
+				t.Fatalf("imported VertexBarrier = %+v/%t/%v", got, found, err)
+			}
+			got, found, err = rows.GetFloor(snap, gen, importedD4)
+			if err != nil || !found || got.HLC != hlcFromProto(wireD4.GetHlc()) || !got.Expiration.Equal(wireD4.GetExpiration().AsTime()) {
+				t.Fatalf("imported VertexD4 = %+v/%t/%v", got, found, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget()
+	check()
+	// A clean cold mixed receiver still accepts a Vertex-only source.
+	if _, err := receiver.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "resident", Head: "overlap", Weight: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget()
+	probe = &initialSnapshotTargetProbe{Executor: receiver}
+	installer = replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
+		t.Fatalf("clean Edge-containing base = direct %t, err %v", probe.installed, err)
+	}
+	edge, err := receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "resident", Head: "overlap"})
+	if err != nil || edge.GetEdge().GetWeight() != 3 {
+		t.Fatalf("retained Edge after cold copy = %v, %v", edge, err)
+	}
+	// An incoming Edge requires causal Edge replay on a seeded receiver.
+	if _, err := writer.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "imported", Head: "overlap", Weight: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	mixed := new(snapshotFrameSink)
+	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, mixed); err != nil {
+		t.Fatal(err)
+	}
+	probe.installed = false
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: mixed.frames}); err != nil || probe.installed {
+		t.Fatalf("incoming Edge = direct %t, err %v", probe.installed, err)
+	}
+	edge, err = receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "imported", Head: "overlap"})
+	if err != nil || edge.GetEdge().GetWeight() != 2 {
+		t.Fatalf("incoming Edge after legacy fallback = %v, %v", edge, err)
 	}
 }

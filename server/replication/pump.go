@@ -831,6 +831,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if err != nil {
 				return SnapshotInstallResult{}, err
 			}
+			if initial != nil {
+				initial.vertexTombstone(marker.GetKey())
+			}
 			if publish {
 				i.snap.ApplySnapshotVertexTombstoneHLC(marker.GetKey(), ts, exp)
 			}
