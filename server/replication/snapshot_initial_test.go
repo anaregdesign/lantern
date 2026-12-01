@@ -205,8 +205,11 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 			apply := &snapshotLifecycleMutationApplier{events: &events}
 			graph := &snapshotLifecycleGraph{events: &events}
 			targetCalls := 0
-			target := initialGraphSnapshotTestTarget(func(context.Context, *InitialGraphSnapshotSource) (bool, error, error) {
+			target := initialGraphSnapshotTestTarget(func(_ context.Context, source *InitialGraphSnapshotSource) (bool, error, error) {
 				targetCalls++
+				if mode == "vertex tombstone with edge" && (!source.SupportsSeededMerge() || source.ProtectedEdges()) {
+					t.Fatal("ordinary Edge with an ordered Vertex D4 did not qualify for seeded replay")
+				}
 				return false, nil, nil
 			})
 			installer := NewStoredGraphOnlySnapshotInstaller(apply, graph, target, testGraphSnapshotSpoolConfig(t))
@@ -224,7 +227,7 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 				return
 			}
 			wantCalls := 0
-			if mode == "decline" {
+			if mode == "decline" || mode == "vertex tombstone with edge" {
 				wantCalls = 1
 			}
 			if err != nil || targetCalls != wantCalls || !slices.Equal(apply.finishes, []bool{true}) ||

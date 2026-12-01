@@ -58,6 +58,7 @@ type VertexGraphSnapshot[S ~string, T any] struct {
 	now    time.Time
 
 	coldBase          bool
+	elapsedVertices   bool
 	elapsedVertexD4   bool
 	elapsedEdgeD4     bool
 	elapsedSourceD4   bool
@@ -67,6 +68,7 @@ type VertexGraphSnapshot[S ~string, T any] struct {
 	lastEdgeD4        EdgeKey[S]
 	lastSourceD4      EdgeContributionKey[S]
 	contributionGroup snapshotContributionGroup
+	endpoints         snapshotEndpointWindow[S, T]
 	lastVertex        S
 	edges             bool
 	seeded            bool
@@ -101,8 +103,11 @@ func BeginVertexGraphSnapshot[S ~string, T any](
 	if err != nil || !eligible {
 		return nil, false, errors.Join(err, base.Close())
 	}
-	return &VertexGraphSnapshot[S, T]{ctx: ctx, rows: rows, target: target, base: base,
-		batch: target.NewBatch(ctx, 512, 4<<20), now: now, coldBase: cold != nil}, true, nil
+	batch := target.NewBatch(ctx, 512, 4<<20)
+	return &VertexGraphSnapshot[S, T]{
+		ctx: ctx, rows: rows, target: target, base: base, batch: batch, now: now, coldBase: cold != nil,
+		endpoints: snapshotEndpointWindow[S, T]{rows: rows, batch: batch, now: now},
+	}, true, nil
 }
 
 // Close releases the pinned active cut on completion or abort.
@@ -122,8 +127,8 @@ func (s *VertexGraphSnapshot[S, T]) latch(err error) error {
 	return err
 }
 
-// Seed copies the certified active cut in bounded batches, preserving
-// retained causal floors and normalizing elapsed rows. The caller holds
+// Seed copies the certified active cut in bounded batches. Elapsed
+// Vertex metadata remains visible to ordered replay until Finish. The caller holds
 // the serving Snapshot fence during this pass.
 func (s *VertexGraphSnapshot[S, T]) Seed(live *GraphCache[S, T]) (err error) {
 	if s.base == nil || s.seeded || s.finished || live == nil {
@@ -171,18 +176,13 @@ func (s *VertexGraphSnapshot[S, T]) Seed(live *GraphCache[S, T]) (err error) {
 			return err
 		}
 		v := entry.Vertex
-		if cache.IsLiveAt(v.Expiration, s.now) {
-			s.batch.Check(s.rows.PutVertex(s.batch, gen, entry.Key, v))
-		} else if v.HLC != (hlc.Timestamp{}) {
-			key := graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: entry.Key}
-			floor, _, err := recovery.GetFloor(key)
-			if err != nil {
-				return err
-			}
-			if floor.HLC.Less(v.HLC) {
-				s.batch.Check(s.rows.PutFloor(s.batch, gen, key, graphstore.Floor{HLC: v.HLC}))
-			}
+		if !cache.IsLiveAt(v.Expiration, s.now) {
+			// Replay may retain this stamp, but it can never read the old value.
+			var zero T
+			v.Value = zero
+			s.elapsedVertices = true
 		}
+		s.batch.Check(s.rows.PutVertex(s.batch, gen, entry.Key, v))
 		if err := s.batch.Err(); err != nil {
 			return err
 		}
@@ -369,6 +369,11 @@ func (s *VertexGraphSnapshot[S, T]) Finish() error {
 	if err := s.batch.Flush(); err != nil {
 		return err
 	}
+	if s.elapsedVertices {
+		if err := s.sweepElapsedVertices(); err != nil {
+			return err
+		}
+	}
 	if s.elapsedVertexD4 {
 		if err := s.sweepElapsedTombstones(graphstore.VertexTombstone); err != nil {
 			return err
@@ -388,6 +393,33 @@ func (s *VertexGraphSnapshot[S, T]) Finish() error {
 		return err
 	}
 	return s.target.BuildTopologyStats(s.ctx)
+}
+
+func (s *VertexGraphSnapshot[S, T]) sweepElapsedVertices() error {
+	return s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
+		recovery := s.rows.Recovery(staged)
+		gen := s.batch.ID()
+		for entry, err := range recovery.ExpiredVertices(s.ctx, s.now) {
+			if err != nil {
+				return err
+			}
+			if stamp := entry.Metadata.HLC; stamp != (hlc.Timestamp{}) {
+				key := graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: entry.Key}
+				floor, _, err := recovery.GetFloor(key)
+				if err != nil {
+					return err
+				}
+				if floor.HLC.Less(stamp) {
+					s.batch.Check(s.rows.PutFloor(s.batch, gen, key, graphstore.Floor{HLC: stamp}))
+				}
+			}
+			s.batch.Check(s.rows.DeleteVertex(s.batch, gen, entry.Key))
+			if err := s.batch.Err(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *VertexGraphSnapshot[S, T]) sweepElapsedTombstones(kind graphstore.FloorKind) error {

@@ -69,6 +69,42 @@ func (r RecoveryRows[K, V]) GetVertexMetadata(key K) (VertexMetadata, bool, erro
 	return r.rows.GetVertexMetadata(r.cut.snapshot, r.cut.generation, key)
 }
 
+// ExpiredVertices streams elapsed Vertex metadata from a verified cut.
+// Replacing a payload does not require reading or decoding its prior value.
+func (r RecoveryRows[K, V]) ExpiredVertices(ctx context.Context, now time.Time) iter.Seq2[VertexExpiry[K], error] {
+	return func(yield func(VertexExpiry[K], error) bool) {
+		var zero VertexExpiry[K]
+		prefix, err := familyPrefix(r.cut.generation, vertexMetadataFamily)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		bounds := prefixBounds(prefix)
+		for row, err := range r.cut.snapshot.ScanRange(ctx, bounds.lower, bounds.upper) {
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			expiration, stamp, err := parseVertexProjection(row.Value)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if expiration.IsZero() || now.Before(expiration) {
+				continue
+			}
+			key, err := r.rows.decodeVertexKey(row.Key)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if !yield(VertexExpiry[K]{Key: key, Metadata: VertexMetadata{Expiration: expiration, HLC: stamp}}, nil) {
+				return
+			}
+		}
+	}
+}
+
 // EdgeHeaders reads each physical Edge header from the pinned cut.
 func (r RecoveryRows[K, V]) EdgeHeaders(ctx context.Context) iter.Seq2[EdgeEntry[K], error] {
 	return r.rows.Edges(ctx, r.cut.snapshot, r.cut.generation, "", "", nil, false)

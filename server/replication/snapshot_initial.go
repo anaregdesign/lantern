@@ -28,6 +28,7 @@ type InitialGraphSnapshotSource struct {
 	earliestDeadline time.Time
 	graph            SnapshotGraphCounts
 	protectedEdges   bool
+	seededMerge      bool
 	started          bool
 	complete         bool
 }
@@ -48,6 +49,10 @@ func (s *InitialGraphSnapshotSource) VertexOnly() bool { return s.graph.vertexOn
 // ProtectedEdges reports that incoming Edge effects consist of ordered
 // barriers, tombstones and protected live Sources with any Reset first.
 func (s *InitialGraphSnapshotSource) ProtectedEdges() bool { return s.protectedEdges }
+
+// SupportsSeededMerge reports that the body's order supports a causal replay
+// over an existing pinned generation.
+func (s *InitialGraphSnapshotSource) SupportsSeededMerge() bool { return s.seededMerge }
 
 // HasTombstones selects the causal merge even on an empty receiver.
 func (s *InitialGraphSnapshotSource) HasTombstones() bool {
@@ -204,16 +209,21 @@ type initialGraphSnapshotEligibility struct {
 	earliestDeadline  time.Time
 	ineligible        bool
 	unsupportedEdge   bool
+	ordinaryEdge      bool
 }
 
 func (s *initialGraphSnapshotEligibility) eligible(capture SnapshotInstallResult) bool {
 	counts := capture.Graph
 	return !s.ineligible && capture.Header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
 		(counts.VertexTombstones == 0 && counts.EdgeTombstones == 0 && counts.EdgeContributionTombstones == 0 ||
-			counts.vertexOnly() || s.protectedEdges(counts))
+			s.supportsSeededMerge(counts))
 }
 
-func (s *initialGraphSnapshotEligibility) protectedEdges(counts SnapshotGraphCounts) bool {
+func (s *initialGraphSnapshotEligibility) supportsSeededMerge(counts SnapshotGraphCounts) bool {
+	return counts.vertexOnly() || s.supportsEdgeMerge(counts)
+}
+
+func (s *initialGraphSnapshotEligibility) supportsEdgeMerge(counts SnapshotGraphCounts) bool {
 	return !s.unsupportedEdge && (counts.Edges != 0 || counts.EdgeCausalBarriers != 0 || counts.EdgeTombstones != 0 ||
 		counts.EdgeContributionTombstones != 0)
 }

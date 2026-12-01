@@ -261,15 +261,16 @@ func (s *VertexGraphSnapshot[S, T]) finishContributionDeleteGroup() error {
 	return s.batch.Err()
 }
 
-// ProtectedEdge merges a frame of live Sources without changing endpoints.
+// Edge merges a frame of live Sources in wire order. An ordinary accepted
+// effect may create missing endpoints before later frames inspect them.
 // The sealed stream proves unique identities and places any Reset first.
-func (s *VertexGraphSnapshot[S, T]) ProtectedEdge(
+func (s *VertexGraphSnapshot[S, T]) Edge(
 	key EdgeKey[S], noEndpointCreation bool, sources func(func(SnapshotContribution) error) error,
 ) error {
 	if s.failure != nil {
 		return s.failure
 	}
-	if !s.seeded || s.finished || !noEndpointCreation || key.Tail == "" || key.Head == "" || sources == nil {
+	if !s.seeded || s.finished || key.Tail == "" || key.Head == "" || sources == nil {
 		return s.latch(fmt.Errorf("%w: unsupported seeded Edge Snapshot frame", graphstore.ErrInvalidRow))
 	}
 	if !s.edges {
@@ -278,6 +279,11 @@ func (s *VertexGraphSnapshot[S, T]) ProtectedEdge(
 		}
 		s.edges = true
 		if err := s.batch.Flush(); err != nil {
+			return s.latch(err)
+		}
+	}
+	if !noEndpointCreation {
+		if err := s.endpoints.prepare(key); err != nil {
 			return s.latch(err)
 		}
 	}
@@ -342,6 +348,11 @@ func (s *VertexGraphSnapshot[S, T]) ProtectedEdge(
 				cut.state.sourcePresent = found && (!reset || keepsStoredResetSource(id, before, cut.header.HLC, s.now))
 				if cut.state.transition(addWrite, source.HLC, s.now) != appendSource {
 					return nil
+				}
+			}
+			if !accepted && !noEndpointCreation {
+				if err := s.endpoints.ensure(recovery, key, row.Expiration); err != nil {
+					return err
 				}
 			}
 			accepted = true

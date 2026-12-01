@@ -27,8 +27,7 @@ type InitialGraphSnapshot[S ~string, T any] struct {
 	edges             bool
 	finished          bool
 	failure           error
-	endpoints         map[S]struct{}
-	endpointBytes     int
+	endpoints         snapshotEndpointWindow[S, T]
 }
 
 // BeginInitialGraphSnapshot checks both cuts before creating a writer. When
@@ -49,9 +48,10 @@ func BeginInitialGraphSnapshot[S ~string, T any](ctx context.Context, rows *grap
 	if err != nil || !eligible {
 		return nil, false, err
 	}
+	batch := target.NewBatch(ctx, 512, 4<<20)
 	return &InitialGraphSnapshot[S, T]{
-		ctx: ctx, rows: rows, target: target, batch: target.NewBatch(ctx, 512, 4<<20),
-		now: now, endpoints: make(map[S]struct{}),
+		ctx: ctx, rows: rows, target: target, batch: batch, now: now,
+		endpoints: snapshotEndpointWindow[S, T]{rows: rows, batch: batch, now: now},
 	}, true, nil
 }
 
@@ -237,41 +237,78 @@ func (s *InitialGraphSnapshot[S, T]) Edge(key EdgeKey[S], noEndpointCreation boo
 }
 
 func (s *InitialGraphSnapshot[S, T]) ensureEndpoints(key EdgeKey[S], deadline time.Time) error {
-	// Entries cover already-staged implicit Vertices and known-live rows.
-	// Clearing the window is safe only after those writes are visible.
-	const maxKeys, maxBytes = 128, 4 << 20
-	if len(s.endpoints) >= maxKeys || len(s.endpoints) > 0 && len(key.Tail)+len(key.Head) > maxBytes-s.endpointBytes {
-		if err := s.batch.Flush(); err != nil {
-			return err
-		}
-		clear(s.endpoints)
-		s.endpointBytes = 0
+	if err := s.endpoints.prepare(key); err != nil {
+		return err
 	}
-	_, hasTail := s.endpoints[key.Tail]
-	_, hasHead := s.endpoints[key.Head]
+	_, hasTail := s.endpoints.live[key.Tail]
+	_, hasHead := s.endpoints.live[key.Head]
 	if hasTail && hasHead {
 		return nil
 	}
 	return s.target.Inspect(s.ctx, func(_, cut graphstore.GenerationRows) error {
-		for _, endpoint := range [...]S{key.Tail, key.Head} {
-			if _, seen := s.endpoints[endpoint]; seen {
-				continue
-			}
-			live, err := s.rows.HasVertexAt(cut, endpoint, s.now)
-			if err != nil {
+		return s.endpoints.ensure(s.rows.Recovery(cut), key, deadline)
+	})
+}
+
+const snapshotEndpointKeys, snapshotEndpointBytes = 128, 4 << 20
+
+// snapshotEndpointWindow remembers known-live Vertices and queued implicit
+// writes while Edge frames run in wire order. All explicit Vertex effects
+// have already completed and the application clock stays fixed.
+type snapshotEndpointWindow[S ~string, T any] struct {
+	rows  *graphstore.Rows[S, T]
+	batch *graphstore.GenerationBatch
+	now   time.Time
+	live  map[S]struct{}
+	bytes int
+}
+
+// prepare runs before borrowing the next hidden cut. A forgotten pending
+// Vertex must be visible there so a later Source cannot extend its TTL.
+func (w *snapshotEndpointWindow[S, T]) prepare(key EdgeKey[S]) error {
+	if len(w.live) == 0 || (len(w.live)+2 <= snapshotEndpointKeys &&
+		len(key.Tail)+len(key.Head) <= snapshotEndpointBytes-w.bytes) {
+		return nil
+	}
+	if err := w.batch.Flush(); err != nil {
+		return err
+	}
+	clear(w.live)
+	w.bytes = 0
+	return nil
+}
+
+func (w *snapshotEndpointWindow[S, T]) ensure(recovery graphstore.RecoveryRows[S, T], key EdgeKey[S], deadline time.Time) error {
+	if w.live == nil {
+		w.live = make(map[S]struct{})
+	}
+	var flush bool
+	for i, endpoint := range [...]S{key.Tail, key.Head} {
+		if _, seen := w.live[endpoint]; seen || i == 1 && key.Head == key.Tail {
+			continue
+		}
+		meta, found, err := recovery.GetVertexMetadata(endpoint)
+		if err != nil {
+			return err
+		}
+		cacheKey := len(endpoint) <= snapshotEndpointBytes-w.bytes
+		if !found || !cache.IsLiveAt(meta.Expiration, w.now) {
+			w.batch.Check(w.rows.PutVertex(w.batch, w.batch.ID(), endpoint, graphstore.Vertex[T]{Expiration: deadline, HLC: meta.HLC}))
+			if err := w.batch.Err(); err != nil {
 				return err
 			}
-			if !live {
-				s.batch.Check(s.rows.PutVertex(s.batch, s.batch.ID(), endpoint, graphstore.Vertex[T]{Expiration: deadline}))
-				if err := s.batch.Err(); err != nil {
-					return err
-				}
-			}
-			s.endpoints[endpoint] = struct{}{}
-			s.endpointBytes += len(endpoint)
+			flush = flush || !cacheKey
 		}
-		return nil
-	})
+		if cacheKey {
+			w.live[endpoint] = struct{}{}
+			w.bytes += len(endpoint)
+		}
+	}
+	if flush {
+		// The frame itself may carry a key too large to retain in the window.
+		return w.batch.Flush()
+	}
+	return nil
 }
 
 // Finish seals the graph metadata after the caller verifies the source

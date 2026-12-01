@@ -305,7 +305,10 @@ func TestTarpInitialGraphSnapshotPublishesColdCutAndReopens(t *testing.T) {
 	if _, err := writer.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: tail, Value: &pb.Vertex_String_{String_: "exact"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writer.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: head, Weight: 1}}); err != nil {
+	resetDeadline := time.Now().Add(time.Hour)
+	if _, err := writer.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{
+		Tail: tail, Head: head, Weight: 1, Expiration: timestamppb.New(resetDeadline),
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := writer.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{{Tail: tail, Head: head, Weight: 2.5}, {Tail: tail, Head: head, Weight: 4.25}}}); err != nil {
@@ -388,13 +391,43 @@ func TestTarpInitialGraphSnapshotPublishesColdCutAndReopens(t *testing.T) {
 	}
 	target, receiver = openTarget()
 	check()
-	// The same image on a nonempty cut uses the ordinary causal merge.
+	// The sender's implicit zero-HLC Vertex cannot consume this newer
+	// receiver D4. Its accepted ordinary Edge reset recreates the endpoint.
+	receiver.WithTombstoneTTL(time.Hour)
+	if _, err := receiver.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: head}); err != nil {
+		t.Fatal(err)
+	}
+	d4 := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: head}
+	var wantD4 graphstore.Floor
+	if err := target.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		floor, found, err := rows.GetFloor(snap, gen, d4)
+		if err != nil || !found {
+			t.Fatalf("receiver endpoint D4 = %+v/%t/%v", floor, found, err)
+		}
+		wantD4 = floor
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	probe = &initialSnapshotTargetProbe{Executor: receiver}
 	installer = replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
-	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || probe.installed {
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
 		t.Fatalf("nonempty Snapshot = direct %t, err %v", probe.installed, err)
 	}
 	check()
+	if err := target.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		endpoint, found, err := rows.GetVertex(snap, gen, head)
+		if err != nil || !found || endpoint.Value != nil || endpoint.HLC != (hlc.Timestamp{}) || !endpoint.Expiration.Equal(resetDeadline) {
+			t.Fatalf("implicit endpoint = %+v/%t/%v, want pointerless and deadline %v", endpoint, found, err, resetDeadline)
+		}
+		floor, found, err := rows.GetFloor(snap, gen, d4)
+		if err != nil || !found || floor != wantD4 {
+			t.Fatalf("ordinary reset changed endpoint D4 = %+v/%t/%v, want %+v", floor, found, err, wantD4)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestTarpInitialGraphSnapshotRetriesAfterRejectedSelection(t *testing.T) {
@@ -651,12 +684,12 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 		t.Fatal(err)
 	}
 	probe.installed = false
-	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: mixed.frames}); err != nil || probe.installed {
-		t.Fatalf("incoming Edge = direct %t, err %v", probe.installed, err)
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: mixed.frames}); err != nil || !probe.installed {
+		t.Fatalf("incoming ordinary Edge = direct %t, err %v", probe.installed, err)
 	}
 	edge, err = receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "imported", Head: "overlap"})
 	if err != nil || edge.GetEdge().GetWeight() != 2 {
-		t.Fatalf("incoming Edge after legacy fallback = %v, %v", edge, err)
+		t.Fatalf("incoming ordinary Edge = %v, %v", edge, err)
 	}
 	if err := target.Close(); err != nil {
 		t.Fatal(err)
