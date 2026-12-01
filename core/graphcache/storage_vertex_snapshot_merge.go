@@ -46,9 +46,9 @@ func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBase(ctx context.Context, ro
 	return &ColdVertexSnapshotBase{db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage()}, nil
 }
 
-// VertexGraphSnapshot stages an ordered Vertex-only Snapshot over a checked
-// active cut. The active revision stays selected until the serving owner
-// validates and publishes the complete hidden generation.
+// VertexGraphSnapshot stages ordered Vertex effects and protected Edge Adds
+// over a checked active cut. The active revision stays selected until the
+// serving owner validates and publishes the complete hidden generation.
 type VertexGraphSnapshot[S ~string, T any] struct {
 	ctx    context.Context
 	rows   *graphstore.Rows[S, T]
@@ -62,6 +62,7 @@ type VertexGraphSnapshot[S ~string, T any] struct {
 	lastBarrier     S
 	lastTombstone   S
 	lastVertex      S
+	edges           bool
 	seeded          bool
 	finished        bool
 	failure         error
@@ -223,7 +224,7 @@ func (s *VertexGraphSnapshot[S, T]) VertexCausalBarrier(barrier SnapshotVertexCa
 	if s.failure != nil {
 		return s.failure
 	}
-	if !s.seeded || s.finished || s.lastTombstone != "" || s.lastVertex != "" ||
+	if !s.seeded || s.finished || s.edges || s.lastTombstone != "" || s.lastVertex != "" ||
 		barrier.Key <= s.lastBarrier || barrier.HLC == (hlc.Timestamp{}) {
 		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot barrier", graphstore.ErrInvalidRow))
 	}
@@ -237,7 +238,7 @@ func (s *VertexGraphSnapshot[S, T]) VertexTombstone(marker SnapshotVertexTombsto
 	if s.failure != nil {
 		return s.failure
 	}
-	if !s.seeded || s.finished || s.lastVertex != "" || marker.Key <= s.lastTombstone ||
+	if !s.seeded || s.finished || s.edges || s.lastVertex != "" || marker.Key <= s.lastTombstone ||
 		marker.HLC == (hlc.Timestamp{}) || marker.Expiration.IsZero() {
 		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot tombstone", graphstore.ErrInvalidRow))
 	}
@@ -260,7 +261,7 @@ func (s *VertexGraphSnapshot[S, T]) Vertex(vertex SnapshotVertex[S, T]) error {
 	if s.failure != nil {
 		return s.failure
 	}
-	if !s.seeded || s.finished || vertex.Key <= s.lastVertex {
+	if !s.seeded || s.finished || s.edges || vertex.Key <= s.lastVertex {
 		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot merge", graphstore.ErrInvalidRow))
 	}
 	if s.lastVertex == "" && (s.lastBarrier != "" || s.lastTombstone != "") {

@@ -19,6 +19,7 @@ type initialTarpGraphSnapshot struct {
 	deadline    time.Time
 	vertexOnly  bool
 	vertexD4    bool
+	seededMerge bool
 	rows        *graphstore.Rows[string, *pb.Vertex]
 	target      *graphstore.Generation
 	stage       *graphcache.InitialGraphSnapshot[string, *pb.Vertex]
@@ -30,7 +31,7 @@ type initialTarpGraphSnapshot struct {
 // certifyColdBase runs without the serving Snapshot fence. The final
 // reservation must still match the verified active revision.
 func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *graphstore.DB, live *graphcache.GraphCache[string, *pb.Vertex]) (err error) {
-	if !i.vertexOnly {
+	if !i.seededMerge {
 		return nil
 	}
 	view, err := db.Read()
@@ -65,7 +66,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB)
 	empty, err := view.Rows().EmptyGraph(ctx)
 	eligible := empty && (!expired || i.vertexD4)
 	var cold *graphcache.ColdVertexSnapshotBase
-	if err == nil && !empty && i.vertexOnly {
+	if err == nil && !empty && i.seededMerge {
 		if i.coldBase.Matches(view) {
 			cold, eligible = i.coldBase, true
 		} else {
@@ -117,9 +118,7 @@ func (i *initialTarpGraphSnapshot) replay(
 		func(graphcache.SnapshotEdgeCausalBarrier[string]) error { return graphstore.ErrInvalidRow },
 		i.vertexMerge.VertexTombstone,
 		i.vertexMerge.Vertex,
-		func(graphcache.EdgeKey[string], bool, func(func(graphcache.SnapshotContribution) error) error) error {
-			return graphstore.ErrInvalidRow
-		},
+		i.vertexMerge.ProtectedEdgeAdds,
 	)
 	if err != nil {
 		return err
@@ -128,8 +127,8 @@ func (i *initialTarpGraphSnapshot) replay(
 }
 
 // InstallInitialGraphSnapshot stages an eligible sealed image directly when
-// the receiver is empty, or for a Vertex-only source with a checked active cut.
-// The application clock sample governs the hidden cut.
+// the receiver is empty, or for ordered Vertex effects and protected Edge
+// Adds with a checked active cut. The application sample governs the hidden cut.
 func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *replication.InitialGraphSnapshotSource) (installed bool, searchIndexErr, err error) {
 	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() || !s.runtime.graph.SupportsMutationStaging() {
 		return false, nil, nil
@@ -151,6 +150,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	initial := &initialTarpGraphSnapshot{
 		deadline: source.EarliestDeadline(), vertexOnly: source.VertexOnly(),
 		vertexD4: source.HasVertexTombstones(), rows: rows,
+		seededMerge: source.VertexOnly() || source.ProtectedEdgeAdds(),
 	}
 	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
 		return false, nil, err

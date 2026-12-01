@@ -58,7 +58,11 @@ func TestGenerationPinBaseAndVertexOnlyGraph(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +90,11 @@ func TestGenerationPinBaseAndVertexOnlyGraph(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pin.Close()
+	defer func() {
+		if err := pin.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if result, err := pin.Rows().VertexOnlyGraph(ctx); err != nil || !result {
 		t.Fatalf("Vertex-only pinned cut = %t/%v", result, err)
 	}

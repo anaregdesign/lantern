@@ -263,7 +263,11 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	rows, err := graphstorage.Rows()
 	if err != nil {
 		t.Fatal(err)
@@ -411,5 +415,30 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	edge, err = receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "imported", Head: "overlap"})
 	if err != nil || edge.GetEdge().GetWeight() != 2 {
 		t.Fatalf("incoming Edge after legacy fallback = %v, %v", edge, err)
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget()
+	if _, err := writer.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "imported", Head: "overlap", Weight: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	protected := new(snapshotFrameSink)
+	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, protected); err != nil {
+		t.Fatal(err)
+	}
+	for _, frame := range protected.frames {
+		if edge := frame.GetEdge(); edge != nil {
+			edge.NoEndpointCreation = true
+		}
+	}
+	probe = &initialSnapshotTargetProbe{Executor: receiver}
+	installer = replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: protected.frames}); err != nil || !probe.installed {
+		t.Fatalf("incoming protected Adds = direct %t, err %v", probe.installed, err)
+	}
+	edge, err = receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "imported", Head: "overlap"})
+	if err != nil || edge.GetEdge().GetWeight() != 5 || receiver.LocalSeq(sourceID) != 5 {
+		t.Fatalf("protected Add overlap = %v, %v, source seq %d", edge, err, receiver.LocalSeq(sourceID))
 	}
 }

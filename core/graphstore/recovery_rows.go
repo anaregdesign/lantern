@@ -74,6 +74,16 @@ func (r RecoveryRows[K, V]) EdgeHeaders(ctx context.Context) iter.Seq2[EdgeEntry
 	return r.rows.Edges(ctx, r.cut.snapshot, r.cut.generation, "", "", nil, false)
 }
 
+// GetEdge reads one physical Edge header from the bound cut.
+func (r RecoveryRows[K, V]) GetEdge(edge EdgeKey[K]) (Edge, bool, error) {
+	return r.rows.GetEdge(r.cut.snapshot, r.cut.generation, edge)
+}
+
+// GetSource reads one exact Source identity from the bound cut.
+func (r RecoveryRows[K, V]) GetSource(edge EdgeKey[K], id SourceID) (Source, bool, error) {
+	return r.rows.GetSource(r.cut.snapshot, r.cut.generation, edge, id)
+}
+
 // Sources reads the physical identities of an Edge one Source at a time.
 func (r RecoveryRows[K, V]) Sources(ctx context.Context, edge EdgeKey[K]) iter.Seq2[SourceEntry, error] {
 	return r.rows.Sources(ctx, r.cut.snapshot, r.cut.generation, edge)

@@ -100,7 +100,11 @@ func TestMatchesCleanStorageGenerationUsesOrderedColdSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +134,11 @@ func TestMatchesCleanStorageGenerationUsesOrderedColdSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer view.Close()
+	defer func() {
+		if err := view.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	graph := NewGraphCacheWithStaging[string, string](0)
 	graph.applicationClock = func() time.Time { return now }
 	if err := graph.RestoreStorage(ctx, rows, view); err != nil {

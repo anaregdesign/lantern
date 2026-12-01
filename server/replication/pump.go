@@ -929,6 +929,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if replay.header.GetNamespaceFormat() != "" && !se.GetNoEndpointCreation() {
 				return SnapshotInstallResult{}, snapshotProtocolError("namespaced Snapshot requires an Edge-only effect")
 			}
+			if initial != nil && !se.GetNoEndpointCreation() {
+				initial.nonAddEdge = true
+			}
 			// Preserve whole-frame syntax validation before staging any of
 			// its identities or applying any of its live effects. The second
 			// walk uses the same decoded frame and needs no row array.

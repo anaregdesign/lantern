@@ -94,7 +94,7 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 		diagnostic.enter("initial_stage")
 		source := &InitialGraphSnapshotSource{
 			stage: stage, header: capture.Header, earliestDeadline: initial.earliestDeadline,
-			graph: capture.Graph,
+			graph: capture.Graph, protectedAdds: initial.protectedEdgeAdds(capture.Graph),
 		}
 		installed, indexErr, err := i.initialTarget.InstallInitialGraphSnapshot(ctx, source)
 		source.stage = nil
