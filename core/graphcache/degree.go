@@ -6,6 +6,8 @@ import (
 	"context"
 	"slices"
 	"time"
+
+	"github.com/anaregdesign/lantern/core/cache"
 )
 
 // DegreeDirection selects which incident edges count toward a vertex's degree
@@ -42,10 +44,11 @@ type DegreeEntry[S comparable] struct {
 // Live-visibility (#750): only live vertices are candidates, and an edge counts
 // only when BOTH endpoints are live and the edge has not fully decayed to zero.
 //
-// All directions observe one graph cut and TTL sample. OUT visits only candidate
-// tails. IN/BOTH scans the edge table once because RAM has no reverse index.
-// Accumulation uses O(candidates) memory and top-k selection uses a size-k
-// heap after releasing the cut. k <= 0 returns nil. Zero-degree candidates
+// All directions observe one graph cut and TTL sample. The weighted sum adds
+// outgoing heads in ascending key order, followed by incoming tails in
+// ascending key order. Temporary storage retains only candidates, the largest
+// candidate adjacency, or candidate-incident tails. Top-k selection uses a
+// size-k heap. The result is sorted after releasing the cut. k <= 0 returns nil. Zero-degree candidates
 // remain eligible. Ties, including at the k-th boundary, are
 // resolved in ascending order of the original key bytes. NaN weighted degrees
 // follow numeric weights.
@@ -58,115 +61,185 @@ func (c *GraphCache[S, T]) TopVerticesByDegree(prefix string, k int, dir DegreeD
 
 // TopVerticesByDegreeContext ranks the authorized induced graph only.
 func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefix string, k int, dir DegreeDirection, weighted bool) []DegreeEntry[S] {
-	view := queryViewFromContext(ctx)
-	if k <= 0 {
+	if k <= 0 || ctx.Err() != nil {
 		return nil
 	}
-
-	// A value-typed accumulator carries both metrics (the DegreeEntry result
-	// always reports Degree and WeightedDegree regardless of the ranking axis),
-	// while avoiding the per-candidate pointer allocation of a map[S]*degreeAcc.
-	type degreeAcc struct {
-		count  uint64
-		weight float64
-	}
-	accum := make(map[S]degreeAcc)
-
-	countOut := dir == DegreeOut || dir == DegreeBoth
-	countIn := dir == DegreeIn || dir == DegreeBoth
-
 	c.lockGraphRead()
 	keys := c.prefixKeys
 	if keys == nil {
 		c.unlockGraphRead()
 		return nil
 	}
-
-	now := time.Now()
-	// 1. Enumerate the live vertices under prefix as ranking candidates.
-	c.walkVertexPrefix(ctx, prefix, "", true, false, false, func(projected string) bool {
-		if key := keys.decode(projected); c.vertices.HasAt(key, now) {
-			if _, seen := accum[key]; !seen {
-				accum[key] = degreeAcc{}
-			}
-		}
-		return true
-	})
-	if len(accum) == 0 {
-		c.unlockGraphRead()
-		return nil
-	}
-
-	// 2. Accumulate live degree per candidate.
-	if dir == DegreeOut {
-		// OUT-only walks just the candidates' out-edges (O(sum of candidate
-		// out-degrees)) — cheap and already scoped — so it stays under the read
-		// lock and snapshots the weights in place.
-		for tail := range accum {
-			if ctx.Err() != nil {
-				break
-			}
-			heads, ok := c.edges.headsOf(tail)
-			if !ok {
-				continue
-			}
-			a := accum[tail]
-			for headID, w := range heads {
-				head, ok := c.edges.resolveID(headID)
-				if !ok || !c.vertices.HasAt(head, now) || !c.queryEdgeVisible(view, tail, head) {
-					continue
-				}
-				sum, _, nonZero := w.snapshotAt(now)
-				if !nonZero {
-					continue
-				}
-				a.count++
-				a.weight += float64(sum)
-			}
-			accum[tail] = a
-		}
-	} else {
-		c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
-			if ctx.Err() != nil {
-				return false
-			}
-			a, tailIn := accum[tail]
-			_, headIn := accum[head]
-			includeOut, includeIn := countOut && tailIn, countIn && headIn
-			if !includeOut && !includeIn || !c.queryEdgeVisible(view, tail, head) ||
-				!c.vertices.HasAt(tail, now) || !c.vertices.HasAt(head, now) {
-				return true
-			}
-			sum, _, nonZero := w.snapshotAt(now)
-			if !nonZero {
-				return true
-			}
-			if includeOut {
-				a.count++
-				a.weight += float64(sum)
-				accum[tail] = a
-			}
-			if includeIn {
-				// A self-loop adds to the same accumulator twice.
-				a := accum[head]
-				a.count++
-				a.weight += float64(sum)
-				accum[head] = a
-			}
-			return true
-		})
-	}
+	ranking := degreeRanking[S]{limit: k, weighted: weighted, keyBytes: keys.encode}
+	c.rankDegreeLocked(ctx, prefix, dir, &ranking)
 	c.unlockGraphRead()
 	if ctx.Err() != nil {
 		return nil
 	}
-
-	// 3. Rank the detached counts and weights after releasing the read cut.
-	ranking := degreeRanking[S]{limit: k, weighted: weighted, keyBytes: keys.encode}
-	for key, a := range accum {
-		ranking.add(DegreeEntry[S]{Key: key, Degree: a.count, WeightedDegree: a.weight})
+	ranked := ranking.sorted()
+	if ctx.Err() != nil {
+		return nil
 	}
-	return ranking.sorted()
+	return ranked
+}
+
+type degreeAccum struct {
+	count  uint64
+	weight float64
+}
+
+func (a degreeAccum) add(value float32) degreeAccum {
+	if value != 0 {
+		a.count++
+		a.weight += float64(value)
+	}
+	return a
+}
+
+type degreeHead[S comparable] struct {
+	key       S
+	projected string
+	id        vertexID
+	bucket    *weight
+}
+
+// rankDegreeLocked uses the RAM topology and one application time. Each
+// candidate sees its outgoing heads in original key order followed by its
+// incoming tails in original key order, matching the stored traversal.
+func (c *GraphCache[S, T]) rankDegreeLocked(ctx context.Context, prefix string, dir DegreeDirection, ranking *degreeRanking[S]) {
+	scope := queryViewFromContext(ctx)
+	now := c.applicationTime()
+	accum := make(map[vertexID]degreeAccum)
+	c.walkVertexPrefix(ctx, prefix, "", true, false, false, func(projected string) bool {
+		key := c.prefixKeys.decode(projected)
+		if id, ok := c.dict.lookup(key); ok && c.vertices.HasAt(key, now) {
+			accum[id] = degreeAccum{}
+		}
+		return true
+	})
+	if len(accum) == 0 {
+		return
+	}
+
+	if dir == DegreeOut || dir == DegreeBoth {
+		c.foldDegreeOut(ctx, scope, now, accum)
+	}
+	if dir == DegreeIn || dir == DegreeBoth {
+		c.foldDegreeIn(ctx, scope, now, accum)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	// Every candidate has a live vertex reference until the graph cut
+	// is released. Detach just the retained top-k from that dictionary.
+	c.dict.mu.RLock()
+	defer c.dict.mu.RUnlock()
+	for id, a := range accum {
+		ranking.add(DegreeEntry[S]{Key: c.dict.reverse[id], Degree: a.count, WeightedDegree: a.weight})
+	}
+}
+
+func (c *GraphCache[S, T]) foldDegreeOut(ctx context.Context, scope *QueryView, now time.Time, accum map[vertexID]degreeAccum) {
+	var scratch [32]degreeHead[S]
+	heads := scratch[:0]
+	encode := c.prefixKeys.encode
+	for tailID, a := range accum {
+		if ctx.Err() != nil {
+			return
+		}
+		adjacent := c.edges.tf[tailID]
+		if len(adjacent) == 0 {
+			continue
+		}
+		heads = heads[:0]
+		c.dict.mu.RLock()
+		tail := c.dict.reverse[tailID]
+		for id, bucket := range adjacent {
+			key := c.dict.reverse[id]
+			heads = append(heads, degreeHead[S]{key: key, projected: encode(key), id: id, bucket: bucket})
+		}
+		c.dict.mu.RUnlock()
+		slices.SortFunc(heads, func(a, b degreeHead[S]) int {
+			return cmp.Compare(a.projected, b.projected)
+		})
+		for _, head := range heads {
+			if ctx.Err() != nil {
+				return
+			}
+			_, candidate := accum[head.id]
+			if (candidate || c.vertices.HasAt(head.key, now)) && c.queryEdgeVisible(scope, tail, head.key) {
+				a = a.add(head.bucket.degreeWeightAt(now))
+			}
+		}
+		accum[tailID] = a
+	}
+}
+
+func (c *GraphCache[S, T]) foldDegreeIn(ctx context.Context, scope *QueryView, now time.Time, accum map[vertexID]degreeAccum) {
+	var scratch [32]vertexID
+	tails := scratch[:0]
+	for tailID, heads := range c.edges.tf {
+		if ctx.Err() != nil {
+			return
+		}
+		for headID := range heads {
+			if _, candidate := accum[headID]; candidate {
+				tails = append(tails, tailID)
+				break
+			}
+		}
+	}
+	if len(tails) > 1 {
+		c.dict.mu.RLock()
+		keys, encode := c.dict.reverse, c.prefixKeys.encode
+		slices.SortFunc(tails, func(a, b vertexID) int {
+			return cmp.Compare(encode(keys[a]), encode(keys[b]))
+		})
+		c.dict.mu.RUnlock()
+	}
+	for _, tailID := range tails {
+		if ctx.Err() != nil {
+			return
+		}
+		tail, resolved := c.edges.resolveID(tailID)
+		_, candidate := accum[tailID]
+		if !resolved || (!candidate && !c.vertices.HasAt(tail, now)) {
+			continue
+		}
+		// Each head receives at most one contribution from this tail,
+		// so the per-tail map's order cannot change any accumulator.
+		for headID, bucket := range c.edges.tf[tailID] {
+			if ctx.Err() != nil {
+				return
+			}
+			if a, candidate := accum[headID]; candidate {
+				if scope != nil {
+					head, resolved := c.edges.resolveID(headID)
+					if !resolved || !c.queryEdgeVisible(scope, tail, head) {
+						continue
+					}
+				}
+				accum[headID] = a.add(bucket.degreeWeightAt(now))
+			}
+		}
+	}
+}
+
+// degreeWeightAt needs only the effective weight. A single resident source
+// has no causal summation order or latest expiry to compute.
+func (w *weight) degreeWeightAt(now time.Time) float32 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.cold && len(w.values) == 1 {
+		source := w.values[0]
+		if cache.IsLiveAt(source.expiration, now) {
+			return source.value
+		}
+		return 0
+	}
+	sum, _, _ := w.snapshotLockedAt(now)
+	return sum
 }
 
 // degreeRanking keeps the weakest retained entry at the heap root. The same

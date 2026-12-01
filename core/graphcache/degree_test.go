@@ -1,6 +1,8 @@
 package graphcache
 
 import (
+	"context"
+	"errors"
 	"math"
 	"slices"
 	"strconv"
@@ -9,6 +11,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 // degreeKeys projects a []DegreeEntry into its key sequence so ordering
@@ -308,5 +314,269 @@ func BenchmarkTopVerticesByDegree_InNarrowPrefix(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		c.TopVerticesByDegree("user:", 10, DegreeIn, true)
+	}
+}
+
+func BenchmarkDegreeWeightProfiles(b *testing.B) {
+	for _, profile := range []struct {
+		name          string
+		nodes, fanout int
+		mixed         bool
+	}{
+		{"Low", 8, 2, false},
+		{"Broad", 512, 16, false},
+		{"BroadMixedExponents", 512, 16, true},
+	} {
+		b.Run(profile.name, func(b *testing.B) {
+			c := NewGraphCache[string, string](time.Hour)
+			EnablePrefixIndex(c)
+			for i := range profile.nodes {
+				if err := c.PutVertexWithExpiration("v:"+strconv.Itoa(i), "v", time.Time{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			for i := range profile.nodes {
+				for j := range profile.fanout {
+					w := float32(1+(i+j)%15) / 8
+					if profile.mixed {
+						w = []float32{math.MaxFloat32, 1, -math.MaxFloat32, math.SmallestNonzeroFloat32}[j%4]
+					}
+					c.AddEdgeWithExpiration("v:"+strconv.Itoa(i), "v:"+strconv.Itoa((i+j+1)%profile.nodes), w, time.Time{})
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				c.TopVerticesByDegree("v:", 10, DegreeBoth, true)
+			}
+		})
+	}
+}
+
+func TestDegreeCanonicalFoldMatchesStored(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ram := NewGraphCache[string, string](time.Hour)
+	EnablePrefixIndex(ram)
+	now := time.Now().Add(time.Minute)
+	applicationNow := now.Add(-time.Hour)
+	ram.applicationClock = func() time.Time { return applicationNow }
+	vertices := make(map[string]time.Time)
+	var edges []EdgeItem[string]
+	add := func(tail, head string, weight float32, expiry time.Time) {
+		vertices[tail] = time.Time{}
+		vertices[head] = time.Time{}
+		edges = append(edges, EdgeItem[string]{Tail: tail, Head: head, Weight: weight, Expiration: expiry})
+	}
+	fold3 := []float32{1e30, -1e30, 1}
+	fold4 := []float32{1e30, 1, -1e30, 10}
+	addDirections := func(key string, out, in []float32) {
+		neighbors := []string{"a", "a\x00", "z", "猫"}
+		// Seed in reverse; fold order must use original keys rather than IDs.
+		for i := len(out) - 1; i >= 0; i-- {
+			add(key, "out:"+neighbors[i], out[i], time.Time{})
+		}
+		for i := len(in) - 1; i >= 0; i-- {
+			add("in:"+neighbors[i], key, in[i], time.Time{})
+		}
+	}
+	for _, key := range []string{"rank:finite1:c", "rank:finite1:b", "rank:finite1:a"} {
+		addDirections(key, fold3, fold3)
+	}
+	const four = "rank:finite2:a"
+	addDirections(four, fold4, fold4)
+	addDirections("rank:both:a", fold3, fold4)
+	add("rank:self:a", "rank:self:a", 6, time.Time{})
+	for _, direction := range []struct{ tail, head string }{
+		{four, "out:expired"}, {"in:expired", four},
+	} {
+		add(direction.tail, direction.head, 500, now)
+	}
+	add(four, "dead", 500, time.Time{})
+	add("dead", four, 500, time.Time{})
+	add(four, "out:zero", 0, time.Time{})
+	vertices["dead"] = now
+	vertices["rank:expired"] = now
+	vertices["rank:nonfinite:zero"] = time.Time{}
+	for _, tc := range []struct {
+		key     string
+		weights []float32
+	}{
+		{"rank:nonfinite:positive", []float32{float32(math.Inf(1))}},
+		{"rank:nonfinite:negative", []float32{float32(math.Inf(-1))}},
+		{"rank:nonfinite:nan", []float32{float32(math.Inf(1)), float32(math.Inf(-1))}},
+	} {
+		addDirections(tc.key, tc.weights, tc.weights)
+	}
+	add("rank:private:a", "blocked", 17, time.Time{})
+	add("blocked", "rank:private:a", 19, time.Time{})
+	for key, expiry := range vertices {
+		if err := ram.PutVertexWithExpiration(key, key, expiry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, edge := range edges {
+		ram.PutEdgeWithExpiration(edge.Tail, edge.Head, edge.Weight, edge.Expiration)
+	}
+	applicationNow = now
+
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+		for key, expiry := range vertices {
+			if err := rows.PutVertex(batch, gen, key, graphstore.Vertex[string]{Value: key, Expiration: expiry}); err != nil {
+				return err
+			}
+		}
+		for _, edge := range edges {
+			key := graphstore.EdgeKey[string]{Tail: edge.Tail, Head: edge.Head}
+			if err := rows.PutEdge(batch, gen, key, graphstore.Edge{}); err != nil {
+				return err
+			}
+			source := graphstore.Source{Weight: edge.Weight, Expiration: edge.Expiration}
+			if err := rows.ReplaceSource(batch, gen, key, graphstore.SourceID{}, nil, &source); err != nil {
+				return err
+			}
+		}
+		return errors.Join(rows.MarkIncomingEdgeIndex(batch, gen), rows.MarkSourceOrder(batch, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := pinned.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	allowed := []KeyRange{{Lower: "dead", Upper: "s"}}
+	scope, err := NewQueryView(allowed, allowed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(name, prefix string, limit int, scope *QueryView, want func(DegreeDirection, bool) []DegreeEntry[string]) {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			if scope != nil {
+				ctx = WithQueryView(ctx, scope)
+			}
+			for _, dir := range []DegreeDirection{DegreeOut, DegreeIn, DegreeBoth} {
+				for _, weighted := range []bool{false, true} {
+					reader := NewStoredTraversal(rows, pinned, now, scope, PPRWorkBudget{})
+					stored, err := reader.Degree(ctx, prefix, limit, dir, weighted)
+					if err != nil {
+						t.Fatal(err)
+					}
+					expected := want(dir, weighted)
+					if !equalDegreeBits(stored, expected) {
+						t.Fatalf("direction %v, weighted %v, stored=%+v, want=%+v", dir, weighted, stored, expected)
+					}
+					for range 24 {
+						memory := ram.TopVerticesByDegreeContext(ctx, prefix, limit, dir, weighted)
+						if !equalDegreeBits(memory, stored) {
+							t.Fatalf("direction %v, weighted %v, RAM=%+v, stored=%+v", dir, weighted, memory, stored)
+						}
+					}
+				}
+			}
+		})
+	}
+	check("cancellation and boundary tie", "rank:finite1:", 2, nil, func(dir DegreeDirection, _ bool) []DegreeEntry[string] {
+		count := uint64(3)
+		if dir == DegreeBoth {
+			count = 6
+		}
+		return []DegreeEntry[string]{{"rank:finite1:a", count, 1}, {"rank:finite1:b", count, 1}}
+	})
+	check("stored rounding and expiry", "rank:finite2:", 1, scope, func(dir DegreeDirection, _ bool) []DegreeEntry[string] {
+		count := uint64(4)
+		if dir == DegreeBoth {
+			count = 8
+		}
+		return []DegreeEntry[string]{{four, count, 10}}
+	})
+	check("out before in", "rank:both:", 1, nil, func(dir DegreeDirection, _ bool) []DegreeEntry[string] {
+		entry := DegreeEntry[string]{Key: "rank:both:a", Degree: 3, WeightedDegree: 1}
+		switch dir {
+		case DegreeIn:
+			entry.Degree, entry.WeightedDegree = 4, 10
+		case DegreeBoth:
+			entry.Degree, entry.WeightedDegree = 7, 10
+		}
+		return []DegreeEntry[string]{entry}
+	})
+	check("self-loop", "rank:self:", 1, nil, func(dir DegreeDirection, _ bool) []DegreeEntry[string] {
+		if dir == DegreeBoth {
+			return []DegreeEntry[string]{{"rank:self:a", 2, 12}}
+		}
+		return []DegreeEntry[string]{{"rank:self:a", 1, 6}}
+	})
+	check("scope filters both endpoints", "rank:private:", 1, scope, func(DegreeDirection, bool) []DegreeEntry[string] {
+		return []DegreeEntry[string]{{Key: "rank:private:a"}}
+	})
+	check("expired candidates", "rank:expired", 1, nil, func(DegreeDirection, bool) []DegreeEntry[string] {
+		return nil
+	})
+	check("non-finite ordering", "rank:nonfinite:", 4, scope, func(dir DegreeDirection, weighted bool) []DegreeEntry[string] {
+		count := uint64(1)
+		if dir == DegreeBoth {
+			count = 2
+		}
+		positive := DegreeEntry[string]{"rank:nonfinite:positive", count, math.Inf(1)}
+		negative := DegreeEntry[string]{"rank:nonfinite:negative", count, math.Inf(-1)}
+		nan := DegreeEntry[string]{"rank:nonfinite:nan", 2 * count, math.NaN()}
+		zero := DegreeEntry[string]{Key: "rank:nonfinite:zero"}
+		if weighted {
+			return []DegreeEntry[string]{positive, zero, negative, nan}
+		}
+		return []DegreeEntry[string]{nan, negative, positive, zero}
+	})
+}
+
+func equalDegreeBits(a, b []DegreeEntry[string]) bool {
+	return slices.EqualFunc(a, b, func(a, b DegreeEntry[string]) bool {
+		return a.Key == b.Key && a.Degree == b.Degree &&
+			(math.Float64bits(a.WeightedDegree) == math.Float64bits(b.WeightedDegree) ||
+				math.IsNaN(a.WeightedDegree) && math.IsNaN(b.WeightedDegree))
+	})
+}
+
+type cancelDegreeContext struct {
+	context.Context
+	cancel context.CancelFunc
+	checks int
+}
+
+func (c *cancelDegreeContext) Err() error {
+	c.checks--
+	if c.checks == 0 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestDegreeCancellationDiscardsPartialResults(t *testing.T) {
+	ram := newDegreeGraph(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	during := &cancelDegreeContext{Context: ctx, cancel: cancel, checks: 5}
+	if got := ram.TopVerticesByDegreeContext(during, "n:", 3, DegreeBoth, true); got != nil || !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("canceled RAM fold = %+v, %v", got, ctx.Err())
+	}
+	if got := ram.TopVerticesByDegree("n:", 3, DegreeBoth, true); len(got) != 3 {
+		t.Fatalf("canceled RAM fold did not release the graph cut: %+v", got)
 	}
 }
