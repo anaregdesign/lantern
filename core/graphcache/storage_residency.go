@@ -146,6 +146,7 @@ func (c *GraphCache[S, T]) bindStorage(rows *graphstore.Rows[S, T], db *graphsto
 		return errors.New("graphcache: storage requires bound rows and database")
 	}
 	c.storage = &storageResidency[S, T]{rows: rows, db: db}
+	c.dict.edgeOnly = true
 	c.vertices.SetValueLoader(c.storage.vertex)
 	c.bindStorageGCHooks()
 	c.releaseStorageIndexes()

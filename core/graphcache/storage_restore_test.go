@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -236,6 +237,108 @@ func TestGraphOnlyStorageCandidateKeepsGraphAfterSearchLimit(t *testing.T) {
 	if _, docs := live.SearchIndexStats(); docs != 1 {
 		t.Fatal("the detached projection changed the live Search")
 	}
+}
+
+func TestRestoreStorageUsesEdgeOwnedDictionary(t *testing.T) {
+	ctx := t.Context()
+	node := hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, t.TempDir(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const isolated = 1024
+	vertexKey := func(i int) string { return "isolated:" + strconv.Itoa(i) }
+	pair := EdgeKey[string]{Tail: "tail:" + strings.Repeat("t", 256), Head: "head:" + strings.Repeat("h", 256)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for i := range isolated {
+			if err := rows.PutVertex(w, gen, vertexKey(i), graphstore.Vertex[string]{Value: "isolated"}); err != nil {
+				return err
+			}
+		}
+		if err := rows.PutEdge(w, gen, pair, graphstore.Edge{}); err != nil {
+			return err
+		}
+		return errors.Join(
+			rows.PutVertex(w, gen, pair.Tail, graphstore.Vertex[string]{Value: "tail"}),
+			rows.PutVertex(w, gen, pair.Head, graphstore.Vertex[string]{Value: "head"}),
+			rows.ReplaceSource(w, gen, pair, graphstore.SourceID{}, nil, &graphstore.Source{Weight: 3}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](0)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return c.RestoreStorage(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkSize := func(want int) {
+		t.Helper()
+		if got := c.dict.len(); got != want {
+			t.Fatalf("dictionary has %d keys, want %d", got, want)
+		}
+	}
+	checkSize(2)
+	if len(c.dict.reverse) != 2 || c.vertices.Count() != isolated+2 {
+		t.Fatalf("reverse dictionary slots / Vertex descriptors = %d/%d", len(c.dict.reverse), c.vertices.Count())
+	}
+	sharedKeys := 0
+	c.vertices.RangeAt(time.Now(), func(key, _ string, _ time.Time) bool {
+		if key == pair.Tail || key == pair.Head {
+			if unsafe.StringData(key) != unsafe.StringData(c.dict.canonicalKey(key)) {
+				t.Fatalf("connected Vertex %q retained a separate copy of its key", key[:5])
+			}
+			sharedKeys++
+		}
+		return true
+	})
+	if sharedKeys != 2 {
+		t.Fatalf("shared endpoint keys = %d/2", sharedKeys)
+	}
+	if weight, ok := c.GetWeight(pair.Tail, pair.Head); !ok || weight != 3 {
+		t.Fatalf("restored Edge = %v/%t", weight, ok)
+	}
+
+	stamp := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: node}
+	tx, err := c.BeginVertexDelete([]string{pair.Tail, vertexKey(0)}, stamp, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Abort()
+	checkSize(2)
+	tx.Abort()
+	if weight, ok := c.GetWeight(pair.Tail, pair.Head); !ok || weight != 3 {
+		t.Fatalf("Edge after staged Vertex rollback = %v/%t", weight, ok)
+	}
+	if value, ok := c.GetVertex(vertexKey(0)); !ok || value != "isolated" {
+		t.Fatalf("isolated Vertex after staged rollback = %q/%t", value, ok)
+	}
+	if !c.DeleteEdge(pair.Tail, pair.Head) {
+		t.Fatal("delete final bucket")
+	}
+	checkSize(0)
+	if value, ok := c.GetVertex(pair.Tail); !ok || value != "tail" {
+		t.Fatalf("Edge removal affected its Vertex = %q/%t", value, ok)
+	}
+	c.AddEdgeWithExpiration(vertexKey(0), vertexKey(0), 7, time.Time{})
+	checkSize(1)
+	if weight, ok := c.GetWeight(vertexKey(0), vertexKey(0)); !ok || weight != 7 {
+		t.Fatalf("self-loop on formerly isolated Vertex = %v/%t", weight, ok)
+	}
+	if !c.DeleteEdge(vertexKey(0), vertexKey(0)) {
+		t.Fatal("delete self-loop")
+	}
+	checkSize(0)
 }
 
 func TestRestoreStorageRejectsUnownedSources(t *testing.T) {

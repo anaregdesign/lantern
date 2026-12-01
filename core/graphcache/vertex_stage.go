@@ -160,6 +160,9 @@ func (u *stagedVertexDictionaryUndo[S]) capture(
 }
 
 func (u *stagedVertexDictionaryUndo[S]) restore(d *dictionary[S]) {
+	if u.keys == nil {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for key, old := range u.keys {
@@ -311,7 +314,9 @@ func (s *stagedVertexMutation[S, T]) upsertVertexLocked(
 	if s.cache.vertices.UpsertWithExpiration(key, value, expiration) {
 		return
 	}
-	s.cache.dict.intern(key)
+	if s.cache.hasVertexDictionaryRefs() {
+		s.cache.dict.intern(key)
+	}
 	if s.cache.prefixIndex != nil {
 		s.cache.prefixIndex.insert(s.cache.prefixKeys.encode(key))
 	}
@@ -321,11 +326,13 @@ func (s *stagedVertexMutation[S, T]) deleteVertexLocked(key S) bool {
 	if !s.cache.vertices.Detach(key) {
 		return false
 	}
-	id, ok := s.cache.dict.lookup(key)
-	if !ok {
-		panic("graphcache: staged vertex dictionary drift")
+	if s.cache.hasVertexDictionaryRefs() {
+		id, ok := s.cache.dict.lookup(key)
+		if !ok {
+			panic("graphcache: staged vertex dictionary drift")
+		}
+		s.cache.dict.release(id)
 	}
-	s.cache.dict.release(id)
 	if s.cache.prefixIndex != nil {
 		s.cache.prefixIndex.delete(s.cache.prefixKeys.encode(key))
 	}

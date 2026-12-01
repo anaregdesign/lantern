@@ -130,33 +130,33 @@ func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery gr
 	})
 }
 
-// Build the Vertex descriptors and search documents from the same decoded
-// payload, then verify the Edge/Source and floor families before publishing
-// the new search index.
+// Recover Edge endpoints first so connected Vertex descriptors can share
+// their key storage. Build Vertex descriptors and search documents from the
+// same decoded rows and verify floors before publishing the search index.
 func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, keepEmptyEdges bool, indexDocument func(S, search.Document, time.Time) error) error {
 	c.storage.recoveryAt = now
+	if err := c.restoreStorageEdges(ctx, recovery, now, keepEmptyEdges); err != nil {
+		return err
+	}
 	for entry, err := range recovery.Vertices(ctx) {
 		if err != nil {
 			return err
 		}
-		v := entry.Vertex
+		key, v := c.dict.canonicalKey(entry.Key), entry.Vertex
 		if !cache.IsLiveAt(v.Expiration, now) {
 			c.storage.recoveryExpired = true
-			c.recordVertexCausalBarrierLocked(entry.Key, v.HLC)
+			c.recordVertexCausalBarrierLocked(key, v.HLC)
 			continue
 		}
 		var zero T
-		c.upsertVertexStorageLocked(entry.Key, zero, v.Expiration)
-		c.vertices.ReleaseValue(entry.Key)
-		c.recordVertexHLCLocked(entry.Key, v.HLC)
+		c.upsertVertexStorageLocked(key, zero, v.Expiration)
+		c.vertices.ReleaseValue(key)
+		c.recordVertexHLCLocked(key, v.HLC)
 		if indexDocument != nil {
-			if err := indexDocument(entry.Key, c.searchExtract(entry.Key, v.Value), v.Expiration); err != nil {
+			if err := indexDocument(key, c.searchExtract(key, v.Value), v.Expiration); err != nil {
 				return err
 			}
 		}
-	}
-	if err := c.restoreStorageEdges(ctx, recovery, now, keepEmptyEdges); err != nil {
-		return err
 	}
 	for entry, err := range recovery.Floors(ctx) {
 		if err != nil {
