@@ -194,11 +194,16 @@ type pendingStoredEdgeReader[S comparable, T any] struct {
 	header       graphstore.Edge
 	appliedAt    time.Time
 	sources      []storedEdgeAppendSource
+	reset        *StoredEdgeResetOwner[S, T]
+	resetPending bool
 	pruneExpired bool
 	created      bool
 }
 
 func (r *pendingStoredEdgeReader[S, T]) visitPinned(ctx context.Context, view *graphstore.ReadView, header graphstore.Edge, present bool, visit func(graphstore.SourceID, graphstore.Source) error) error {
+	if r.reset != nil {
+		return r.visitResetPinned(ctx, view, header, present, visit)
+	}
 	if err := r.validateBase(ctx, view, header, present); err != nil {
 		return err
 	}

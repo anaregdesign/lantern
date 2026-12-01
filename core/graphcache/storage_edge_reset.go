@@ -174,7 +174,11 @@ func (r *pendingStoredResetReader[S, T]) committedReset(view *graphstore.ReadVie
 }
 
 func (r *pendingStoredResetReader[S, T]) keeps(id graphstore.SourceID, row graphstore.Source) bool {
-	return id.ContribID != (ContribID{}) && r.dropThrough.Less(row.HLC) && cache.IsLiveAt(row.Expiration, r.pruneThrough)
+	return keepsStoredResetSource(id, row, r.dropThrough, r.pruneThrough)
+}
+
+func keepsStoredResetSource(id graphstore.SourceID, row graphstore.Source, dropThrough hlc.Timestamp, pruneThrough time.Time) bool {
+	return id.ContribID != (ContribID{}) && dropThrough.Less(row.HLC) && cache.IsLiveAt(row.Expiration, pruneThrough)
 }
 
 func (r *pendingStoredResetReader[S, T]) walk(ctx context.Context, view *graphstore.ReadView, header graphstore.Edge, visit func(graphstore.SourceID, graphstore.Source) error) error {
@@ -250,35 +254,9 @@ func (r *pendingStoredResetReader[S, T]) storeRows(ctx context.Context, rows *gr
 		if err != nil {
 			return err
 		}
-		resetID := graphstore.SourceID{}
-		for row, err := range rows.Sources(ctx, snapshot, generation, key) {
-			if err != nil {
-				return err
-			}
-			if row.ID.Ordinal > header.LastOrdinal {
-				return graphstore.ErrInvalidRow
-			}
-			if row.ID != resetID && !r.keeps(row.ID, row.Source) {
-				if err := rows.ReplaceSource(batch, generation, key, row.ID, &row.Source, nil); err != nil {
-					return err
-				}
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if hadReset != r.hasReset || hadReset && !old.Equal(r.reset) {
-			var before, after *graphstore.Source
-			if hadReset {
-				before = &old
-			}
-			if r.hasReset {
-				after = &r.reset
-			}
-			if err := rows.ReplaceSource(batch, generation, key, resetID, before, after); err != nil {
-				return err
-			}
-		}
-		return rows.UpdateEdge(batch, generation, key, r.after)
+		return stageStoredEdgeResetRows(ctx, rows, view, batch, key, header,
+			storedResetSource{row: old, present: hadReset},
+			storedEdgeResetEffect{header: r.after, replacement: storedResetSource{row: r.reset, present: r.hasReset},
+				dropThrough: r.dropThrough, pruneThrough: r.pruneThrough})
 	})
 }

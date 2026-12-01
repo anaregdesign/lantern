@@ -1,0 +1,490 @@
+package graphcache
+
+import (
+	"encoding/binary"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+)
+
+func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   causalWrite
+	}{
+		{"Put", resetWrite},
+		{"barrier", barrierWrite},
+		{"Delete", deleteWrite},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, order := range []string{"reset first", "Add first", "reopen before Add repair"} {
+				t.Run(order, func(t *testing.T) {
+					ctx := t.Context()
+					dir := t.TempDir()
+					node := hlc.NodeID{1}
+					db, err := graphstore.Open(ctx, dir, node)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = db.Close() }()
+					rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					now := time.Unix(100, 0)
+					key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+					stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall, NodeID: node} }
+					header := graphstore.Edge{HLC: stamp(1), LastOrdinal: 1}
+					baseline := graphstore.Source{HLC: header.HLC, Weight: 8}
+					id := func(group byte, index int) graphstore.SourceID {
+						var id graphstore.SourceID
+						id.ContribID[0] = group
+						binary.BigEndian.PutUint64(id.ContribID[16:], uint64(index))
+						return id
+					}
+					keep := graphstore.SourceEntry{ID: id(2, 0), Source: graphstore.Source{
+						HLC: stamp(9), Weight: -3, Expiration: now.Add(time.Second),
+					}}
+					pending := graphstore.SourceEntry{ID: id(3, 0), Source: graphstore.Source{
+						HLC: stamp(10), Weight: 13, Expiration: now.Add(time.Minute),
+					}}
+					foreignFloor := graphstore.FloorKey[string]{Kind: graphstore.ContributionTombstone,
+						Tail: key.Tail, Head: key.Head, ContribID: id(4, 0).ContribID,
+					}
+					floor := graphstore.Floor{HLC: stamp(3), Expiration: now.Add(time.Hour)}
+					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+						for index := range 130 {
+							if err := rows.ReplaceSource(w, gen, key, id(1, index), nil, &graphstore.Source{HLC: stamp(6), Weight: 7}); err != nil {
+								return err
+							}
+						}
+						return errors.Join(
+							putTestResetEdge(rows, w, gen, key, header, baseline),
+							rows.ReplaceSource(w, gen, key, graphstore.SourceID{Ordinal: 1}, nil, &graphstore.Source{Weight: 5}),
+							rows.ReplaceSource(w, gen, key, keep.ID, nil, &keep.Source),
+							rows.ReplaceSource(w, gen, key, id(2, 1), nil, &graphstore.Source{HLC: stamp(8), Weight: 11, Expiration: now}),
+							rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{Value: "unchanged endpoint"}),
+							rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}),
+							rows.PutFloor(w, gen, foreignFloor, floor),
+							rows.MarkSourceOrder(w, gen),
+						)
+					}); err != nil {
+						t.Fatal(err)
+					}
+					storage := &storageResidency[string, string]{db: db, rows: rows}
+					base := &storedEdgeReader[string, string]{store: storage, key: key}
+					cutoff := stamp(6)
+					reset := storedReset{dropThrough: cutoff, watermark: cutoff}
+					var deadline time.Time
+					switch tc.op {
+					case resetWrite:
+						reset.hasReplacement = true
+						reset.replacement = weightValue{hlc: cutoff, value: 21, expiration: now.Add(2 * time.Second)}
+					case deleteWrite:
+						reset.watermark = hlc.Timestamp{}
+						deadline = now.Add(3 * time.Second)
+					}
+					var owner *StoredEdgeResetOwner[string, string]
+					if err := db.WithReadView(func(view *graphstore.ReadView) error {
+						owner, err = prepareStoredEdgeResetOwner(ctx, base, view, reset, tc.op, now, deadline)
+						return err
+					}); err != nil || owner == nil {
+						t.Fatalf("prepare reset owner = %v, %v", owner, err)
+					}
+					publishReset := func(reject error) error {
+						return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+							if err := owner.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{}); err != nil {
+								return err
+							}
+							return reject
+						})
+					}
+					publishAdd := func() {
+						t.Helper()
+						if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+							return storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+								if err := owner.verifyRetainedAddCut(view, header, []storedEdgeAppendSource{{SourceEntry: pending}}); err != nil {
+									return err
+								}
+								return rows.ReplaceSource(w, gen, key, pending.ID, nil, &pending.Source)
+							})
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					checkRows := func(resetCommitted, addCommitted bool) {
+						t.Helper()
+						if err := db.WithReadView(func(view *graphstore.ReadView) error {
+							gen, snap := view.Generation, view.Snapshot
+							expected := ownedEdgeResetCut{header: header, reset: storedResetSource{row: baseline, present: true}}
+							if resetCommitted {
+								expected.reset = storedResetSource{}
+								switch tc.op {
+								case resetWrite:
+									expected.header.HLC = cutoff
+									expected.reset = storedResetSource{row: graphstore.Source{
+										HLC: cutoff, Weight: 21, Expiration: now.Add(2 * time.Second),
+									}, present: true}
+								case barrierWrite:
+									expected.header.HLC, expected.barrier = cutoff, cutoff
+								case deleteWrite:
+									expected.header.HLC = hlc.Timestamp{}
+									expected.tombstone = tombstoneEntry{ts: cutoff, expiration: deadline}
+								}
+							}
+							header, present, err := rows.GetEdge(snap, gen, key)
+							if err != nil || !present || header != expected.header {
+								t.Fatalf("Edge header = %+v/%t/%v, want %+v", header, present, err, expected.header)
+							}
+							source, present, err := rows.GetSource(snap, gen, key, graphstore.SourceID{})
+							if err != nil || !(storedResetSource{row: source, present: present}).equal(expected.reset) {
+								t.Fatalf("reset Source = %+v/%t/%v, want %+v", source, present, err, expected.reset)
+							}
+							for _, source := range []graphstore.SourceEntry{keep, pending} {
+								wantPresent := source.ID != pending.ID || addCommitted
+								row, present, err := rows.GetSource(snap, gen, key, source.ID)
+								if err != nil || present != wantPresent || present && !row.Equal(source.Source) {
+									t.Fatalf("Source %x = %+v/%t/%v, want %+v/%t", source.ID.ContribID, row, present, err, source.Source, wantPresent)
+								}
+							}
+							for _, id := range []graphstore.SourceID{id(1, 0), id(1, 129), id(2, 1), {Ordinal: 1}} {
+								if row, present, err := rows.GetSource(snap, gen, key, id); err != nil || present == resetCommitted {
+									t.Fatalf("retired Source %+v = %+v/%t/%v with reset committed %t", id, row, present, err, resetCommitted)
+								}
+							}
+							state, err := readStoredEdgeCausalState(rows, view, key, header)
+							if err != nil || state.barrier != expected.barrier || state.tombstone.ts != expected.tombstone.ts ||
+								!state.tombstone.expiration.Equal(expected.tombstone.expiration) {
+								t.Fatalf("causal state = %+v/%v, want %+v", state, err, expected)
+							}
+							vertex, present, err := rows.GetVertex(snap, gen, key.Tail)
+							if err != nil || !present || vertex.Value != "unchanged endpoint" {
+								t.Fatalf("endpoint = %+v/%t/%v", vertex, present, err)
+							}
+							other, present, err := rows.GetFloor(snap, gen, foreignFloor)
+							if err != nil || !present || other.HLC != floor.HLC || !other.Expiration.Equal(floor.Expiration) {
+								t.Fatalf("unrelated contribution floor = %+v/%t/%v", other, present, err)
+							}
+							return nil
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					rejected := errors.New("injected definite reset rejection")
+					if err := publishReset(rejected); !errors.Is(err, rejected) {
+						t.Fatalf("rejected reset = %v", err)
+					}
+					checkRows(false, false)
+					if order == "Add first" {
+						publishAdd()
+						checkRows(false, true)
+					}
+					if err := publishReset(nil); err != nil {
+						t.Fatal(err)
+					}
+					checkRows(true, order == "Add first")
+					if order == "reopen before Add repair" {
+						if err := db.Close(); err != nil {
+							t.Fatal(err)
+						}
+						reopened, err := graphstore.Open(ctx, dir, node)
+						if err != nil {
+							t.Fatal(err)
+						}
+						db = reopened
+						checkRows(true, false)
+						return
+					}
+					if order == "reset first" {
+						publishAdd()
+					}
+					checkRows(true, true)
+					if err := publishReset(nil); err != nil {
+						t.Fatalf("repeat reset against exact postimage = %v", err)
+					}
+					checkRows(true, true)
+					if order == "reset first" && tc.op == resetWrite {
+						if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+							row, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{})
+							if err != nil || !found {
+								t.Fatalf("known reset Source = %+v/%t/%v", row, found, err)
+							}
+							foreign := row
+							foreign.Weight = 99
+							return rows.ReplaceSource(w, gen, key, graphstore.SourceID{}, &row, &foreign)
+						}); err != nil {
+							t.Fatal(err)
+						}
+						if err := publishReset(nil); !errors.Is(err, graphstore.ErrInvalidRow) {
+							t.Fatalf("changed reset bytes at the same header admitted: %v", err)
+						}
+						if err := db.WithReadView(func(view *graphstore.ReadView) error {
+							return owner.verifyRetainedAddCut(view, header, []storedEdgeAppendSource{{SourceEntry: pending}})
+						}); !errors.Is(err, graphstore.ErrInvalidRow) {
+							t.Fatalf("Add adopted unrelated same-HLC header: %v", err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
+	for _, mode := range []struct {
+		name            string
+		op              causalWrite
+		explicitBarrier bool
+	}{
+		{name: "live Put", op: resetWrite},
+		{name: "born-expired Put", op: barrierWrite},
+		{name: "explicit barrier", op: barrierWrite, explicitBarrier: true},
+		{name: "Delete", op: deleteWrite},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, resetFirst := range []bool{true, false} {
+				name := "Add repairs first"
+				if resetFirst {
+					name = "reset repairs first"
+				}
+				t.Run(name, func(t *testing.T) {
+					ctx := t.Context()
+					db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() {
+						if err := db.Close(); err != nil {
+							t.Error(err)
+						}
+					}()
+					rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					now := time.Unix(100, 0)
+					stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall} }
+					key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+					header := graphstore.Edge{HLC: stamp(1)}
+					base := graphstore.Source{HLC: stamp(1), Weight: 8}
+					oldID := graphstore.SourceID{ContribID: ContribID{1}}
+					oldRow := graphstore.Source{HLC: stamp(2), Weight: 3}
+					keepID := graphstore.SourceID{ContribID: ContribID{2}}
+					keep := graphstore.Source{HLC: stamp(4), Weight: 4, Expiration: now.Add(5 * time.Second)}
+					addID := graphstore.SourceID{ContribID: ContribID{3}}
+					add := graphstore.Source{HLC: stamp(5), Weight: 10, Expiration: now.Add(time.Minute)}
+					replacement := graphstore.Source{HLC: stamp(3), Weight: 20, Expiration: now.Add(time.Second)}
+					keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}}
+					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+						return errors.Join(
+							putTestResetEdge(rows, w, gen, key, header, base),
+							rows.ReplaceSource(w, gen, key, oldID, nil, &oldRow),
+							rows.ReplaceSource(w, gen, key, keepID, nil, &keep),
+							rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{Value: "tail"}),
+							rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{Value: "head"}),
+							rows.MarkSourceOrder(w, gen),
+						)
+					}); err != nil {
+						t.Fatal(err)
+					}
+					oldCut, err := db.Read()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() {
+						if err := oldCut.Close(); err != nil {
+							t.Error(err)
+						}
+					}()
+					c := NewGraphCacheWithStaging[string, string](time.Hour)
+					c.applicationClock = func() time.Time { return now }
+					if err := c.RestoreStorage(ctx, rows, oldCut); err != nil {
+						t.Fatal(err)
+					}
+					addItems := []EdgeItem[string]{{
+						Tail: key.Tail, Head: key.Head, Weight: add.Weight, Expiration: add.Expiration, ContribID: addID.ContribID,
+					}}
+					putItems := []EdgeItem[string]{{
+						Tail: key.Tail, Head: key.Head, Weight: replacement.Weight, Expiration: replacement.Expiration,
+					}}
+					resetDeadline := now.Add(10 * time.Second)
+					if mode.op == barrierWrite {
+						putItems[0].CausalBarrier = mode.explicitBarrier
+						if !mode.explicitBarrier {
+							putItems[0].Expiration = now
+						}
+					}
+					apply := func(ts hlc.Timestamp) (*StoredEdgeResetOwner[string, string], error) {
+						if mode.op == deleteWrite {
+							return c.TryApplyStoredEdgeDeleteOverPending(ctx, keys.Edges, ts, resetDeadline)
+						}
+						owner, outcome, err := c.TryApplyStoredEdgePutOverPending(ctx, putItems, ts)
+						if owner != nil {
+							want := PutOutcomeAppliedAndLive
+							if mode.op == barrierWrite {
+								want = PutOutcomeExpired
+							}
+							if outcome != want {
+								t.Fatalf("accepted Put outcome = %v, want %v", outcome, want)
+							}
+						}
+						return owner, err
+					}
+					rejection := errors.New("definite WAL rejection")
+					write := func(owner StorageRowWriter[string, string], reject error) error {
+						return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+							if err := owner.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+								return err
+							}
+							return reject
+						})
+					}
+					addStage, err := c.TryStoredEdgeAppend(ctx, addItems, add.HLC, nil)
+					if err != nil || addStage == nil {
+						t.Fatalf("original Add stage = %v/%v", addStage, err)
+					}
+					if err := write(addStage, rejection); !errors.Is(err, rejection) {
+						addStage.Abort()
+						t.Fatalf("original Add rejection = %v", err)
+					}
+					if err := addStage.RetainStoredEdgeAppend(); err != nil {
+						addStage.Abort()
+						t.Fatal(err)
+					}
+					addOwner := addStage.StoredEdgeAddOwner()
+					addStage.Commit()
+					if addOwner == nil || addOwner.RequiresIsolatedStorage() {
+						t.Fatal("original Add did not supply an unarmed owner")
+					}
+					if owner, err := apply(add.HLC); err != nil || owner != nil {
+						t.Fatalf("reset masking equal Add returned %v/%v", owner, err)
+					}
+					if mode.op != resetWrite {
+						if owner, err := apply(keep.HLC); err != nil || owner != nil {
+							t.Fatalf("reset without a committed survivor returned %v/%v", owner, err)
+						}
+					}
+					bucket := c.edges.bucket(key.Tail, key.Head)
+					if got, _, _ := bucket.snapshotAt(now); got != 25 {
+						t.Fatalf("declined Put changed the applied fold to %g", got)
+					}
+					resetOwner, err := apply(replacement.HLC)
+					if err != nil || resetOwner == nil || !addOwner.RequiresIsolatedStorage() {
+						t.Fatalf("reset did not apply with an exact owner: %v/%v", resetOwner, err)
+					}
+					if err := write(resetOwner, rejection); !errors.Is(err, rejection) {
+						t.Fatalf("reset rejection = %v", err)
+					}
+					checkVisible := func() {
+						t.Helper()
+						want := add.Weight + keep.Weight
+						if mode.op == resetWrite {
+							want += replacement.Weight
+						}
+						if got, _, live := bucket.snapshotAt(now); !live || got != want {
+							t.Fatalf("applied weight = %g/%t, want %g", got, live, want)
+						}
+						// Force a new cold fold after the committed survivor expires.
+						if got, _, live := bucket.snapshotAt(now.Add(6 * time.Second)); !live || got != add.Weight {
+							t.Fatalf("streaming applied weight after expiry = %g/%t", got, live)
+						}
+						if !bucket.cold || cap(bucket.values) != 0 {
+							t.Fatal("applied reset loaded the durable Source bucket")
+						}
+					}
+					checkCut := func(view *graphstore.ReadView, wantResetCommit, wantAdd bool) {
+						t.Helper()
+						wantHeader, wantReset := header, base
+						hasReset := !wantResetCommit || mode.op == resetWrite
+						if wantResetCommit {
+							wantHeader.HLC, wantReset = replacement.HLC, replacement
+							if mode.op == deleteWrite {
+								wantHeader.HLC = hlc.Timestamp{}
+							}
+						}
+						gotHeader, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+						if err != nil || !present || gotHeader != wantHeader {
+							t.Fatalf("committed header = %+v/%t/%v, want %+v", gotHeader, present, err, wantHeader)
+						}
+						for _, check := range []struct {
+							id   graphstore.SourceID
+							row  graphstore.Source
+							want bool
+						}{{graphstore.SourceID{}, wantReset, hasReset}, {oldID, oldRow, !wantResetCommit}, {keepID, keep, true}, {addID, add, wantAdd}} {
+							got, present, err := rows.GetSource(view.Snapshot, view.Generation, key, check.id)
+							if err != nil || present != check.want || present && !got.Equal(check.row) {
+								t.Fatalf("committed Source %+v = %+v/%t/%v, want %+v/%t", check.id, got, present, err, check.row, check.want)
+							}
+						}
+						for _, check := range []struct {
+							kind       graphstore.FloorKind
+							stamp      hlc.Timestamp
+							expiration time.Time
+							want       bool
+						}{
+							{kind: graphstore.EdgeBarrier, stamp: replacement.HLC, want: wantResetCommit && mode.op == barrierWrite},
+							{kind: graphstore.EdgeTombstone, stamp: replacement.HLC, expiration: resetDeadline, want: wantResetCommit && mode.op == deleteWrite},
+						} {
+							floor, present, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: check.kind, Tail: key.Tail, Head: key.Head})
+							if err != nil || present != check.want || present && (floor.HLC != check.stamp || !floor.Expiration.Equal(check.expiration)) {
+								t.Fatalf("committed floor %v = %+v/%t/%v", check.kind, floor, present, err)
+							}
+						}
+					}
+					checkActive := func(wantResetCommit, wantAdd bool) {
+						t.Helper()
+						if err := db.WithReadView(func(view *graphstore.ReadView) error {
+							checkCut(view, wantResetCommit, wantAdd)
+							return nil
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					checkActive(false, false)
+					checkVisible()
+					if err := write(c, nil); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+						t.Fatalf("generic writer crossed an owned reset: %v", err)
+					}
+					publishReset := func() {
+						t.Helper()
+						if err := write(resetOwner, nil); err != nil {
+							t.Fatal(err)
+						}
+						resetOwner.StoragePublished()
+					}
+					publishAdd := func() {
+						t.Helper()
+						if err := write(addOwner, nil); err != nil {
+							t.Fatal(err)
+						}
+						addOwner.StoragePublished()
+					}
+					if resetFirst {
+						publishReset()
+						checkActive(true, false)
+						checkVisible()
+						publishAdd()
+					} else {
+						publishAdd()
+						checkActive(false, true)
+						checkVisible()
+						if err := write(c, nil); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+							t.Fatalf("generic writer crossed a reset after Add repair: %v", err)
+						}
+						publishReset()
+					}
+					checkActive(true, true)
+					checkVisible()
+					checkCut(oldCut, false, false)
+					if _, pending := bucket.reader.(*pendingStoredEdgeReader[string, string]); pending || len(bucket.changes) != 0 {
+						t.Fatal("the final acknowledgment did not release the cold journal")
+					}
+				})
+			}
+		})
+	}
+}

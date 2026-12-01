@@ -18,6 +18,10 @@ import (
 type graphPutEffectEnvelope struct {
 	Mutation *pb.Mutation
 	Accepted []graphPutAcceptedEffect
+
+	// A graph-first delayed reset owns only its committed physical effects.
+	// The owner remains process-local and does not affect relay encoding.
+	ownedReset *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
 }
 
 type graphPutEffectKind uint8

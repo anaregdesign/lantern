@@ -167,16 +167,27 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
 	var appliedContributionDelete bool
 	var addOwner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
-	if effect, ok := entry.Op.(*graphDeleteEffectEnvelope); staged == nil && ok && effect != nil && effect.contributionRows != nil {
-		staged = effect.contributionRows
-		appliedContributionDelete = true
+	var resetOwner *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
+	if effect, ok := entry.Op.(*graphDeleteEffectEnvelope); staged == nil && ok && effect != nil {
+		switch {
+		case effect.contributionRows != nil:
+			staged = effect.contributionRows
+			appliedContributionDelete = true
+		case effect.ownedReset != nil:
+			resetOwner = effect.ownedReset
+			staged = resetOwner
+		}
 	}
 	if effect, ok := entry.Op.(*graphAddEffectEnvelope); staged == nil && ok && effect != nil &&
 		effect.ownedRows != nil && effect.ownedRows.RequiresIsolatedStorage() {
 		addOwner = effect.ownedRows
 		staged = addOwner
 	}
-	stagedSearchAdmission := staged != nil && !appliedContributionDelete && addOwner == nil
+	if effect, ok := entry.Op.(*graphPutEffectEnvelope); staged == nil && ok && effect != nil && effect.ownedReset != nil {
+		resetOwner = effect.ownedReset
+		staged = resetOwner
+	}
+	stagedSearchAdmission := staged != nil && !appliedContributionDelete && addOwner == nil && resetOwner == nil
 	if edgeAdd, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
 		stagedSearchAdmission = edgeAdd.RequiresSearchAdmission()
 		if edgeAdd.OverlapsStoredEdgeAddOwner() {
@@ -218,7 +229,9 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 	if err != nil {
 		return nil, abort(err)
 	}
-	if r.receiptPolicy == nil && staged == nil {
+	if addOwner.WALOnly() {
+		keys = graphcache.StorageKeys[string]{}
+	} else if r.receiptPolicy == nil && staged == nil {
 		switch effect := entry.Op.(type) {
 		case *graphAddEffectEnvelope:
 			keys = graphOnlyAddStorageKeys(keys, effect)
@@ -361,6 +374,8 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		switch {
 		case addOwner != nil:
 			addOwner.StoragePublished()
+		case resetOwner != nil:
+			resetOwner.StoragePublished()
 		case !appliedContributionDelete:
 			r.graph.StoragePublished(keys)
 		}
