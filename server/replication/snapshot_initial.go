@@ -3,9 +3,12 @@ package replication
 import (
 	"bytes"
 	"context"
+	"io"
+	"math"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/proto"
@@ -72,6 +75,45 @@ func (s *InitialGraphSnapshotSource) Check() error {
 		return snapshotProtocolError("initial graph source is not sealed")
 	}
 	return checkSnapshotContext(s.stage.ctx)
+}
+
+// ContainsProtectedSource checks one owned Source against sealed incoming
+// bytes. A ReaderAt cursor leaves the replay position and ownership intact.
+func (s *InitialGraphSnapshotSource) ContainsProtectedSource(key graphstore.EdgeKey[string], want graphstore.SourceEntry) (bool, error) {
+	if err := s.Check(); err != nil {
+		return false, err
+	}
+	stage := s.stage
+	if s.started || stage.index != 0 || stage.file == nil || stage.bytes > math.MaxInt64 ||
+		want.ID.Ordinal != 0 || want.ID.ContribID == (graphcache.ContribID{}) {
+		return false, snapshotProtocolError("invalid sealed Snapshot Source proof")
+	}
+	reader := io.NewSectionReader(stage.file, 0, int64(stage.bytes))
+	probe := graphSnapshotStage{ctx: stage.ctx, maxFrameBytes: stage.maxFrameBytes, bytes: stage.bytes, raw: stage.raw}
+	defer func() { stage.raw = probe.raw }()
+	for probe.index < stage.frameCount {
+		if err := s.Check(); err != nil {
+			return false, err
+		}
+		if !probe.readStagedFrame(reader) {
+			return false, probe.Err()
+		}
+		edge := probe.Msg().GetEdge()
+		if edge == nil || edge.GetTail() != key.Tail || edge.GetHead() != key.Head {
+			continue
+		}
+		var found bool
+		if err := walkSnapshotEdgeRows(edge, func(row snapshotEdgeRow) error {
+			if row.contribID == want.ID.ContribID {
+				actual := graphstore.Source{HLC: row.hlc, Expiration: row.expiration, Weight: row.weight, DerivedAggregate: row.derivedAggregate}
+				found = edge.GetNoEndpointCreation() && actual.Equal(want.Source)
+			}
+			return nil
+		}); err != nil || found {
+			return found, err
+		}
+	}
+	return false, nil
 }
 
 // Replay visits one decoded frame at a time in its validated wire order.

@@ -29,7 +29,8 @@ type initialTarpGraphSnapshot struct {
 	coldBase           *graphcache.ColdVertexSnapshotBase
 	graph              *graphcache.GraphCache[string, *pb.Vertex]
 	header             *pb.SnapshotHeader
-	supersedesWALOnly  bool
+	pendingAdd         *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
+	supersedesAdds     bool
 }
 
 func (i *initialTarpGraphSnapshot) coversPendingAdd(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
@@ -56,7 +57,11 @@ func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *grap
 	if err != nil || vertexOnly {
 		return err
 	}
-	i.coldBase, err = live.CertifyColdVertexSnapshotBase(ctx, i.rows, view)
+	if i.pendingAdd != nil {
+		i.coldBase, err = live.CertifyColdVertexSnapshotBaseOverAdd(ctx, i.rows, view, i.pendingAdd)
+	} else {
+		i.coldBase, err = live.CertifyColdVertexSnapshotBase(ctx, i.rows, view)
+	}
 	return err
 }
 
@@ -82,6 +87,9 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB)
 	}
 	if err = errors.Join(err, view.Close()); err != nil {
 		return err
+	}
+	if i.pendingAdd != nil && cold == nil {
+		return publicationGapError()
 	}
 	if !eligible {
 		return errGraphSnapshotNeedsMerge
@@ -164,8 +172,29 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		seededMerge: source.SupportsSeededMerge(),
 		header:      header,
 	}
+	s.replicationCutMu.RLock()
+	if owner, ok := s.coveredSnapshotAddRepairs(initial.coversPendingAdd); ok {
+		initial.pendingAdd = owner
+	}
+	s.replicationCutMu.RUnlock()
 	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
 		return false, nil, err
+	}
+	if initial.pendingAdd != nil {
+		if initial.coldBase == nil {
+			return false, nil, publicationGapError()
+		}
+		key, row, ok := initial.pendingAdd.SnapshotSource()
+		if !ok {
+			return false, nil, publicationGapError()
+		}
+		found, err := source.ContainsProtectedSource(key, row)
+		if err != nil {
+			return false, nil, err
+		}
+		if !found {
+			return false, nil, publicationGapError()
+		}
 	}
 	finish, err := s.beginSnapshotInstallChecked(ctx, source.Check, initial)
 	if errors.Is(err, errGraphSnapshotNeedsMerge) {

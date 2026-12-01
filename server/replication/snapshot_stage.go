@@ -229,8 +229,13 @@ func (s *graphSnapshotStage) receiveStaged() bool {
 		}
 		return false
 	}
+	return s.readStagedFrame(s.file)
+}
+
+func (s *graphSnapshotStage) readStagedFrame(reader io.Reader) bool {
+	s.current = nil
 	var size [8]byte
-	if _, s.failure = io.ReadFull(s.file, size[:]); s.failure != nil {
+	if _, s.failure = io.ReadFull(reader, size[:]); s.failure != nil {
 		return false
 	}
 	length := binary.BigEndian.Uint64(size[:])
@@ -246,11 +251,11 @@ func (s *graphSnapshotStage) receiveStaged() bool {
 		s.raw = make([]byte, 0, max(sizeBytes, capacity))
 	}
 	raw := s.raw[:sizeBytes]
-	if _, s.failure = io.ReadFull(s.file, raw); s.failure != nil {
+	if _, s.failure = io.ReadFull(reader, raw); s.failure != nil {
 		return false
 	}
 	var want [sha256.Size]byte
-	if _, s.failure = io.ReadFull(s.file, want[:]); s.failure != nil {
+	if _, s.failure = io.ReadFull(reader, want[:]); s.failure != nil {
 		return false
 	}
 	if sha256.Sum256(raw) != want {

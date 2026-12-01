@@ -16,17 +16,17 @@ import (
 // attempt is faulted; elapsed rows still participate until GC has committed
 // their removal. This check never compacts, hydrates or changes the graph.
 func (c *GraphCache[S, T]) MatchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
-	return c.matchesStorageGeneration(ctx, rows, view, false)
+	return c.matchesStorageGeneration(ctx, rows, view, false, nil)
 }
 
 // MatchesCleanStorageGeneration verifies a clean applied view for direct
 // Snapshot staging. The ordered Edge proof uses constant Source workspace
 // regardless of the largest retained bucket.
 func (c *GraphCache[S, T]) MatchesCleanStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
-	return c.matchesStorageGeneration(ctx, rows, view, true)
+	return c.matchesStorageGeneration(ctx, rows, view, true, nil)
 }
 
-func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, clean bool) (bool, error) {
+func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, clean bool, add *StoredEdgeAddOwner[S, T]) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -71,7 +71,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 	var matched bool
 	var err error
 	if clean {
-		matched, err = c.matchesCleanStorageEdges(ctx, rows.Recovery(view.Rows()))
+		matched, err = c.matchesCleanStorageEdges(ctx, rows, view, add)
 	} else {
 		matched, err = c.matchesStorageEdges(ctx, rows, view)
 	}
@@ -115,11 +115,17 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 	return true, nil
 }
 
-func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, recovery graphstore.RecoveryRows[S, T]) (bool, error) {
+func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, add *StoredEdgeAddOwner[S, T]) (bool, error) {
+	recovery := rows.Recovery(view.Rows())
 	ordered, err := recovery.HasSourceOrder()
 	if err != nil || !ordered {
 		return false, err
 	}
+	addKey, addSource, hasAdd := add.SnapshotSource()
+	if add != nil && (!hasAdd || add.cache != c || add.storage != c.storage || view.Lineage() != add.lineage) {
+		return false, nil
+	}
+	matchedAdd := false
 	var edges int
 	for row, err := range recovery.Edges(ctx, time.Time{}) {
 		if err != nil {
@@ -134,13 +140,49 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, recover
 		matches := bucket.cold && cold && reader.store == c.storage && reader.key == row.Key && len(bucket.changes) == 0 &&
 			bucket.lastHLC == row.Edge.HLC && bucket.lastOrdinal == row.Edge.LastOrdinal && bucket.stored.Count == row.Retained.Count &&
 			(bucket.storedSummaryInvalid || matchesStoredSummary(bucket.stored, row.Retained))
+		if hasAdd && row.Key == addKey {
+			matches, err = c.matchesSnapshotAddBucket(ctx, rows, view, add, row, bucket, addSource)
+			matchedAdd = matches
+		}
 		bucket.mu.Unlock()
-		if !matches {
-			return false, nil
+		if err != nil || !matches {
+			return false, err
 		}
 		edges++
 	}
-	return edges == c.edges.count(), nil
+	return edges == c.edges.count() && (!hasAdd || matchedAdd), nil
+}
+
+// The caller holds the bucket and graph locks. A trailing, permanent Source
+// on a permanent bucket lets the exact pending fold use the verified summary.
+func (c *GraphCache[S, T]) matchesSnapshotAddBucket(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
+	add *StoredEdgeAddOwner[S, T], row graphstore.EdgeRecoverySummary[S], bucket *weight, source graphstore.SourceEntry,
+) (bool, error) {
+	pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
+	if !ok || !bucket.cold || pending.base.store != c.storage || pending.base.key != row.Key ||
+		pending.generation != view.Generation || pending.lineage != view.Lineage() || pending.revision > view.Revision ||
+		pending.reset != nil || pending.resetPending || pending.pruneExpired || pending.expiryOwner != nil ||
+		pending.created || pending.sharedHeader || pending.header != row.Edge || add.buckets[0].header != row.Edge ||
+		bucket.lastHLC != row.Edge.HLC || bucket.lastOrdinal != row.Edge.LastOrdinal ||
+		len(pending.sources) != 1 || len(bucket.changes) != 1 || row.Retained.Count == 0 || !row.Retained.Earliest.IsZero() {
+		return false, nil
+	}
+	edit := pending.sources[0]
+	change, found := bucket.changes[source.ID]
+	if !add.matches(edit) || edit.ID != source.ID || !edit.Source.Equal(source.Source) || edit.before != nil ||
+		!found || change.deleted || !change.source.Equal(source.Source) {
+		return false, nil
+	}
+	if _, found, err := rows.GetSource(view.Snapshot, view.Generation, row.Key, source.ID); err != nil || found {
+		return false, err
+	}
+	tail, err := rows.SourceFollowsBucket(ctx, view, row.Key, source.ID, source.Source.HLC)
+	if err != nil || !tail {
+		return false, err
+	}
+	expected := row.Retained
+	expected.AddSource(source.Source.Weight, source.Source.Expiration, true)
+	return bucket.stored.Count == expected.Count && (bucket.storedSummaryInvalid || matchesStoredSummary(bucket.stored, expected)), nil
 }
 
 func (c *GraphCache[S, T]) matchesStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
