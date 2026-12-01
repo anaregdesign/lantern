@@ -1286,7 +1286,11 @@ func (s *Executor) preflightLocalGraphPutVerticesLocked(in []*pb.Vertex, ts hlc.
 	if op == nil {
 		return nil
 	}
-	if err := s.validateGraphPublicationShape(s.newLocalMutationLocked(op, ts)); err != nil {
+	mutation := s.newLocalMutationLocked(op, ts)
+	if err := s.checkUnscopedOwnedAddOverlap(mutation); err != nil {
+		return err
+	}
+	if err := s.validateGraphPublicationShape(mutation); err != nil {
 		return publicationShapeError("PutVertices", err)
 	}
 	return nil
@@ -1301,7 +1305,11 @@ func (s *Executor) preflightLocalGraphPutEdgesLocked(in []*pb.Edge, ts hlc.Times
 	if op == nil {
 		return nil
 	}
-	if err := s.validateGraphPublicationShape(s.newLocalMutationLocked(op, ts)); err != nil {
+	mutation := s.newLocalMutationLocked(op, ts)
+	if err := s.checkUnscopedOwnedAddOverlap(mutation); err != nil {
+		return err
+	}
+	if err := s.validateGraphPublicationShape(mutation); err != nil {
 		return publicationShapeError("PutEdges", err)
 	}
 	return nil
@@ -1311,6 +1319,9 @@ func (s *Executor) preflightLocalGraphDeleteLocked(op *pb.MutationOp, ts hlc.Tim
 	mutation := s.newLocalMutationLocked(op, ts)
 	if !expiration.IsZero() {
 		mutation.TombstoneExpiration = timestamppb.New(expiration)
+	}
+	if err := s.checkUnscopedOwnedAddOverlap(mutation); err != nil {
+		return err
 	}
 	if err := s.validateGraphPublicationShape(mutation); err != nil {
 		return publicationShapeError("Delete", err)

@@ -8,14 +8,18 @@ case "${1:-}" in
     directory="${4:?new private state directory required}"
     public_ports="${5:?public ports required}"
     peer_ports="${6:-}"
+    fixture_args=(-directory "$directory/trust" -public-ports "$public_ports"
+      -peer-ports "$peer_ports" -receipt -serve "$binary" -failure-report-fd3)
+    if [[ -n "${7:-}" ]]; then
+      fixture_args+=(-authority-provisioner "$7")
+    fi
     umask 077
     mkdir -m 700 "$directory"
     # Keep independent offsets for the supervisor and the failing caller.
     # The Server never gets the report path or either descriptor.
     exec 3>"$directory/failure-report" 4<"$directory/failure-report"
     rm "$directory/failure-report"
-    "$fixture_binary" -directory "$directory/trust" -public-ports "$public_ports" \
-      -peer-ports "$peer_ports" -receipt -serve "$binary" -failure-report-fd3 \
+    "$fixture_binary" "${fixture_args[@]}" \
       </dev/null > "$directory/metadata.json" 2> "$directory/supervisor.log" 4<&- &
     echo $! > "$directory/supervisor.pid"
     exec 3>&-
@@ -66,5 +70,5 @@ sys.stderr.buffer.write(raw if valid else b"authfixture_diagnostics:unavailable\
     fi
     rm -f "$directory/token"
     ;;
-  *) echo 'usage: native_receipt_fixture.sh start <Server> <authfixture> <state> <public-ports> [peer-ports] | stop <state>' >&2; exit 2 ;;
+  *) echo 'usage: native_receipt_fixture.sh start <Server> <authfixture> <state> <public-ports> [peer-ports] [authority-provisioner] | stop <state>' >&2; exit 2 ;;
 esac

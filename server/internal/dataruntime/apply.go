@@ -228,6 +228,11 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 	if err != nil {
 		return graphApplyResult{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
 	}
+	if !isAnyGraphAdd(m) {
+		if err := s.checkUnscopedOwnedAddOverlap(m); err != nil {
+			return graphApplyResult{}, err
+		}
+	}
 
 	// opName is set by each case after it commits to a backend call so
 	// the replication-apply hook only fires for genuinely-applied

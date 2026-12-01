@@ -12,7 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
-var errPendingEdgeAddRepair = errors.New("overlapping Edge Add is waiting for the original relay repair")
+var errPendingEdgeAddRepair = errors.New("mutation overlaps an unrepaired Edge Add")
 
 // No endpoint capacity is consumed by an immutable Edge-only effect.
 func (s *Executor) checkEdgeEndpointCapacity(count int, noEndpointCreation bool) error {
@@ -83,14 +83,30 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		return nil, nil, nil
 	}
 	graph := s.storedEdgeGraphLocked()
-	if graph == nil {
-		return nil, nil, nil
+	overPending := graph == nil
+	if overPending {
+		if s.publicationFaultCount == 0 ||
+			s.receiptCommitFaulted || s.snapshotInstallFaulted || s.log == nil ||
+			s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
+			return nil, nil, nil
+		}
+		graph, _ = s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
+		if graph == nil || graph != s.runtime.graph || !graph.SupportsMutationStaging() {
+			return nil, nil, nil
+		}
 	}
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
 	publication := stagedPublication{service: s}
 	defer publication.failClosedOnPanic()
-	stage, err := graph.TryStoredEdgeAppend(context.WithoutCancel(ctx), items, ts, admission)
+	ctx = context.WithoutCancel(ctx)
+	var stage *graphcache.EdgeAddTransaction[string, *pb.Vertex]
+	var err error
+	if overPending {
+		stage, err = graph.TryStoredEdgeBatchAppendOverPending(ctx, items, ts)
+	} else {
+		stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
+	}
 	if err != nil {
 		return nil, nil, writeError(err)
 	}
@@ -118,6 +134,9 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	if retainErr := stage.RetainStoredEdgeAppend(); retainErr != nil {
 		s.markReceiptCommitFaultLocked()
 		return nil, nil, connect.NewError(connect.CodeUnavailable, errors.Join(err, retainErr))
+	}
+	if s.runtime != nil && !s.runtime.ReceiptsEnabled() {
+		effect.ownedRows = stage.StoredEdgeAddOwner()
 	}
 	stage.Commit()
 	return nil, effect, err
@@ -175,35 +194,44 @@ func (s *Executor) overlapsPendingGraphAdd(items []graphcache.EdgeItem[string]) 
 		endpoints[item.Tail] = struct{}{}
 		endpoints[item.Head] = struct{}{}
 	}
+	return s.anyPendingGraphAdd(func(effect *graphAddEffectEnvelope) bool {
+		return acceptedAddEdgeMatches(effect, func(key graphcache.EdgeKey[string]) bool {
+			if _, found := edges[key]; found {
+				return true
+			}
+			if !effect.GraphMutation().GetOp().GetNoEndpointCreation() {
+				_, tail := endpoints[key.Tail]
+				_, head := endpoints[key.Head]
+				return tail || head
+			}
+			return false
+		})
+	})
+}
+
+func acceptedAddEdgeMatches(effect *graphAddEffectEnvelope, match func(graphcache.EdgeKey[string]) bool) bool {
+	op := effect.GraphMutation().GetOp()
+	plural := op.GetAddEdges().GetEdges()
+	single := op.GetAddEdge().GetEdge()
+	for _, index := range effect.AcceptedIndexes {
+		edge := single
+		if single == nil {
+			edge = plural[index]
+		}
+		if match(graphcache.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()}) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Executor) anyPendingGraphAdd(match func(*graphAddEffectEnvelope) bool) bool {
 	overlaps := func(pending *pendingMutation) bool {
 		if pending == nil || !pending.applied || !pending.faulted {
 			return false
 		}
 		effect, ok := pending.walOp.(*graphAddEffectEnvelope)
-		if !ok || effect.receiptBearing() {
-			return false
-		}
-		op := effect.GraphMutation().GetOp()
-		plural := op.GetAddEdges().GetEdges()
-		single := op.GetAddEdge().GetEdge()
-		for _, index := range effect.AcceptedIndexes {
-			edge := single
-			if single == nil {
-				edge = plural[index]
-			}
-			key := graphcache.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()}
-			if _, found := edges[key]; found {
-				return true
-			}
-			if !op.GetNoEndpointCreation() {
-				_, tail := endpoints[key.Tail]
-				_, head := endpoints[key.Head]
-				if tail || head {
-					return true
-				}
-			}
-		}
-		return false
+		return ok && effect != nil && !effect.receiptBearing() && match(effect)
 	}
 	if overlaps(s.pendingLocalMutation) {
 		return true
@@ -214,6 +242,39 @@ func (s *Executor) overlapsPendingGraphAdd(items []graphcache.EdgeItem[string]) 
 		}
 	}
 	return false
+}
+
+// Graph-first whole-bucket and endpoint edits need an independently scoped
+// writer before they can intersect a bucket with multiple unrepaired Adds.
+// Prefix callers supply the exact preflight victims.
+func (s *Executor) checkUnscopedOwnedAddOverlap(m *pb.Mutation) error {
+	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
+		return nil
+	}
+	keys, err := tarpMutationKeys(m)
+	if err != nil {
+		return nil // The caller validates the operation shape.
+	}
+	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(keys.Edges))
+	for _, key := range keys.Edges {
+		edges[key] = struct{}{}
+	}
+	vertices := make(map[string]struct{}, len(keys.Vertices))
+	for _, key := range keys.Vertices {
+		vertices[key] = struct{}{}
+	}
+	if s.anyPendingGraphAdd(func(effect *graphAddEffectEnvelope) bool {
+		return effect.ownedRows != nil && effect.ownedRows.RequiresIsolatedStorage() &&
+			acceptedAddEdgeMatches(effect, func(key graphcache.EdgeKey[string]) bool {
+				_, edge := edges[key]
+				_, tail := vertices[key.Tail]
+				_, head := vertices[key.Head]
+				return edge || tail || head
+			})
+	}) {
+		return connect.NewError(connect.CodeUnavailable, errPendingEdgeAddRepair)
+	}
+	return nil
 }
 
 func replicatedEdgeAddItems(m *pb.Mutation) (string, []graphcache.EdgeItem[string]) {

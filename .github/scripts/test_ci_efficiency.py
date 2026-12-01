@@ -199,19 +199,24 @@ sys.exit(23 if f'{module}:{args[0]}' == os.environ['FAILURE'] else 0)
 
     def test_receipt_startup_uses_the_dedicated_typed_report(self):
         script = ROOT / "testbed/scripts/native_receipt_fixture.sh"
+        dart_script = ROOT / "testbed/scripts/dart_receipt_fixture.sh"
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             fixture = root / "fixture"
             fixture.write_text("""#!/bin/sh
 case " $* " in *" -failure-report-fd3 "*) ;; *) exit 2 ;; esac
+while [ "$#" -gt 0 ] && [ "$1" != "-authority-provisioner" ]; do shift; done
+[ "$#" -eq 2 ] && [ "$2" = "$EXPECTED_PROVISIONER" ] || exit 2
 echo 'authfixture_readiness:private-token-key-body' >&2
 echo 'authfixture_failure:readiness' >&3
 echo 'authfixture_readiness:{"reason":"child_exit","child_exit_code":23,"http_status":0,"observation":{"status":"not_observed"}}' >&3
 exit 1
 """)
             fixture.chmod(0o700)
-            result = subprocess.run(["bash", str(script), "start", "unused", str(fixture),
-                                     str(root / "state"), "1234"], capture_output=True,
+            provisioner = str(root / "prebuilt authority provisioner")
+            result = subprocess.run(["bash", str(dart_script), "start", "unused",
+                                     str(root / "state"), "1234", "4321", str(fixture), provisioner],
+                                    env={**os.environ, "EXPECTED_PROVISIONER": provisioner}, capture_output=True,
                                     text=True, timeout=15)
             self.assertEqual(result.returncode, 1)
             self.assertIn("authfixture_failure:readiness", result.stderr)
