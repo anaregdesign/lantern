@@ -930,7 +930,7 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 				return SnapshotInstallResult{}, snapshotProtocolError("namespaced Snapshot requires an Edge-only effect")
 			}
 			if initial != nil && !se.GetNoEndpointCreation() {
-				initial.nonAddEdge = true
+				initial.unsupportedEdge = true
 			}
 			// Preserve whole-frame syntax validation before staging any of
 			// its identities or applying any of its live effects. The second
@@ -943,9 +943,11 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 				if err != nil {
 					return SnapshotInstallResult{}, err
 				}
+				first := true
 				if err := walkSnapshotEdgeRows(se, func(row snapshotEdgeRow) error {
 					if initial != nil {
-						initial.source(row)
+						initial.source(row, first)
+						first = false
 					}
 					if row.contribID.IsZero() {
 						return nil

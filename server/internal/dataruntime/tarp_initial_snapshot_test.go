@@ -441,4 +441,77 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	if err != nil || edge.GetEdge().GetWeight() != 5 || receiver.LocalSeq(sourceID) != 5 {
 		t.Fatalf("protected Add overlap = %v, %v, source seq %d", edge, err, receiver.LocalSeq(sourceID))
 	}
+
+	if _, err := writer.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "imported", Head: "overlap", Weight: 11}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "imported", Head: "overlap", Weight: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := receiver.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "imported", Head: "overlap", Weight: 7}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget()
+	reset := new(snapshotFrameSink)
+	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, reset); err != nil {
+		t.Fatal(err)
+	}
+	var wireBarrier *pb.SnapshotEdgeCausalBarrier
+	var wireEdge *pb.SnapshotEdge
+	for _, frame := range reset.frames {
+		if barrier := frame.GetEdgeCausalBarrier(); barrier.GetTail() == "imported" && barrier.GetHead() == "overlap" {
+			wireBarrier = barrier
+		}
+		if captured := frame.GetEdge(); captured.GetTail() == "imported" && captured.GetHead() == "overlap" {
+			wireEdge = captured
+			wireEdge.NoEndpointCreation = true
+		}
+	}
+	if wireBarrier == nil || wireEdge == nil || len(wireEdge.GetContributions()) != 2 ||
+		len(wireEdge.GetContributions()[0].GetContribId()) != 0 || len(wireEdge.GetContributions()[1].GetContribId()) == 0 {
+		t.Fatalf("source did not send a reset-first Edge and its barrier: %+v, %+v", wireEdge, wireBarrier)
+	}
+	probe = &initialSnapshotTargetProbe{Executor: receiver}
+	installer = replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+	if result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: reset.frames}); err != nil ||
+		!probe.installed || result.Graph.EdgeCausalBarriers != 1 || result.Graph.Edges != 1 {
+		t.Fatalf("protected reset Snapshot = %+v, direct=%t, err=%v", result, probe.installed, err)
+	}
+	checkReset := func() {
+		t.Helper()
+		got, err := receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "imported", Head: "overlap"})
+		if err != nil || got.GetEdge().GetWeight() != 22 || receiver.LocalSeq(sourceID) != 7 || receiver.LocalSeq(targetID) != 4 {
+			t.Fatalf("protected reset = %v/%v, origins=%d/%d", got, err, receiver.LocalSeq(sourceID), receiver.LocalSeq(targetID))
+		}
+		key := graphstore.EdgeKey[string]{Tail: "imported", Head: "overlap"}
+		if err := target.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			floor := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
+			if _, found, err := rows.GetFloor(snap, gen, floor); err != nil || found {
+				t.Fatalf("same-stamp reset left its causal barrier: found=%t, err=%v", found, err)
+			}
+			header, found, err := rows.GetEdge(snap, gen, key)
+			if err != nil || !found || header.HLC != hlcFromProto(wireBarrier.GetHlc()) {
+				t.Fatalf("retained reset header = %+v, found=%t, err=%v", header, found, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkReset()
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget()
+	checkReset()
+	wireEdge.Contributions[0], wireEdge.Contributions[1] = wireEdge.Contributions[1], wireEdge.Contributions[0]
+	probe = &initialSnapshotTargetProbe{Executor: receiver}
+	installer = replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: reset.frames}); err != nil || probe.installed {
+		t.Fatalf("reset after Add = direct %t, err %v", probe.installed, err)
+	}
+	checkReset()
 }

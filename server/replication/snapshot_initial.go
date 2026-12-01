@@ -26,7 +26,7 @@ type InitialGraphSnapshotSource struct {
 	header           *pb.SnapshotHeader
 	earliestDeadline time.Time
 	graph            SnapshotGraphCounts
-	protectedAdds    bool
+	protectedEdges   bool
 	started          bool
 	complete         bool
 }
@@ -44,9 +44,9 @@ func (s *InitialGraphSnapshotSource) EarliestDeadline() time.Time { return s.ear
 // Vertex payloads, barriers and tombstones.
 func (s *InitialGraphSnapshotSource) VertexOnly() bool { return s.graph.vertexOnly() }
 
-// ProtectedEdgeAdds reports that incoming Edge frames contain only protected
-// identified Adds and no independent Edge floors.
-func (s *InitialGraphSnapshotSource) ProtectedEdgeAdds() bool { return s.protectedAdds }
+// ProtectedEdges reports that incoming Edge effects consist of ordered
+// barriers and protected live Sources with any Reset first.
+func (s *InitialGraphSnapshotSource) ProtectedEdges() bool { return s.protectedEdges }
 
 // HasVertexTombstones selects the Vertex merge even on an empty receiver.
 func (s *InitialGraphSnapshotSource) HasVertexTombstones() bool { return s.graph.VertexTombstones != 0 }
@@ -178,18 +178,18 @@ type initialGraphSnapshotEligibility struct {
 	lastVertex        string
 	earliestDeadline  time.Time
 	ineligible        bool
-	nonAddEdge        bool
+	unsupportedEdge   bool
 }
 
 func (s *initialGraphSnapshotEligibility) eligible(capture SnapshotInstallResult) bool {
 	counts := capture.Graph
 	return !s.ineligible && capture.Header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
-		(counts.VertexTombstones == 0 || counts.vertexOnly() || s.protectedEdgeAdds(counts)) &&
+		(counts.VertexTombstones == 0 || counts.vertexOnly() || s.protectedEdges(counts)) &&
 		counts.EdgeTombstones == 0 && counts.EdgeContributionTombstones == 0
 }
 
-func (s *initialGraphSnapshotEligibility) protectedEdgeAdds(counts SnapshotGraphCounts) bool {
-	return !s.nonAddEdge && counts.Edges != 0 && counts.EdgeCausalBarriers == 0 &&
+func (s *initialGraphSnapshotEligibility) protectedEdges(counts SnapshotGraphCounts) bool {
+	return !s.unsupportedEdge && (counts.Edges != 0 || counts.EdgeCausalBarriers != 0) &&
 		counts.EdgeTombstones == 0 && counts.EdgeContributionTombstones == 0
 }
 
@@ -243,9 +243,9 @@ func (s *initialGraphSnapshotEligibility) vertex(key string, stamp *pb.HLCTimest
 	s.expiration(expiration)
 }
 
-func (s *initialGraphSnapshotEligibility) source(row snapshotEdgeRow) {
-	if row.contribID.IsZero() {
-		s.nonAddEdge = true
+func (s *initialGraphSnapshotEligibility) source(row snapshotEdgeRow, first bool) {
+	if row.contribID.IsZero() && !first {
+		s.unsupportedEdge = true
 	}
 	if row.derivedAggregate {
 		s.ineligible = true

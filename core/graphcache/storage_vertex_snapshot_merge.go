@@ -46,7 +46,7 @@ func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBase(ctx context.Context, ro
 	return &ColdVertexSnapshotBase{db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage()}, nil
 }
 
-// VertexGraphSnapshot stages ordered Vertex effects and protected Edge Adds
+// VertexGraphSnapshot stages ordered Vertex and protected Edge effects
 // over a checked active cut. The active revision stays selected until the
 // serving owner validates and publishes the complete hidden generation.
 type VertexGraphSnapshot[S ~string, T any] struct {
@@ -60,6 +60,7 @@ type VertexGraphSnapshot[S ~string, T any] struct {
 	coldBase        bool
 	elapsedVertexD4 bool
 	lastBarrier     S
+	lastEdgeBarrier EdgeKey[S]
 	lastTombstone   S
 	lastVertex      S
 	edges           bool
@@ -224,7 +225,7 @@ func (s *VertexGraphSnapshot[S, T]) VertexCausalBarrier(barrier SnapshotVertexCa
 	if s.failure != nil {
 		return s.failure
 	}
-	if !s.seeded || s.finished || s.edges || s.lastTombstone != "" || s.lastVertex != "" ||
+	if !s.seeded || s.finished || s.edges || s.lastEdgeBarrier != (EdgeKey[S]{}) || s.lastTombstone != "" || s.lastVertex != "" ||
 		barrier.Key <= s.lastBarrier || barrier.HLC == (hlc.Timestamp{}) {
 		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot barrier", graphstore.ErrInvalidRow))
 	}

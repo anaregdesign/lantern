@@ -115,10 +115,10 @@ func (i *initialTarpGraphSnapshot) replay(
 	}
 	err := source.Replay(
 		i.vertexMerge.VertexCausalBarrier,
-		func(graphcache.SnapshotEdgeCausalBarrier[string]) error { return graphstore.ErrInvalidRow },
+		i.vertexMerge.EdgeCausalBarrier,
 		i.vertexMerge.VertexTombstone,
 		i.vertexMerge.Vertex,
-		i.vertexMerge.ProtectedEdgeAdds,
+		i.vertexMerge.ProtectedEdge,
 	)
 	if err != nil {
 		return err
@@ -128,7 +128,7 @@ func (i *initialTarpGraphSnapshot) replay(
 
 // InstallInitialGraphSnapshot stages an eligible sealed image directly when
 // the receiver is empty, or for ordered Vertex effects and protected Edge
-// Adds with a checked active cut. The application sample governs the hidden cut.
+// Sources with a checked active cut. The application sample governs the hidden cut.
 func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *replication.InitialGraphSnapshotSource) (installed bool, searchIndexErr, err error) {
 	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() || !s.runtime.graph.SupportsMutationStaging() {
 		return false, nil, nil
@@ -150,7 +150,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	initial := &initialTarpGraphSnapshot{
 		deadline: source.EarliestDeadline(), vertexOnly: source.VertexOnly(),
 		vertexD4: source.HasVertexTombstones(), rows: rows,
-		seededMerge: source.VertexOnly() || source.ProtectedEdgeAdds(),
+		seededMerge: source.VertexOnly() || source.ProtectedEdges(),
 	}
 	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
 		return false, nil, err
