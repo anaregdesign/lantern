@@ -358,7 +358,11 @@ func TestDegreeCanonicalFoldMatchesStored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -452,7 +456,11 @@ func TestDegreeCanonicalFoldMatchesStored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pinned.Close()
+	defer func() {
+		if err := pinned.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	allowed := []KeyRange{{Lower: "dead", Upper: "s"}}
 	scope, err := NewQueryView(allowed, allowed)
 	if err != nil {
@@ -502,9 +510,10 @@ func TestDegreeCanonicalFoldMatchesStored(t *testing.T) {
 	})
 	check("out before in", "rank:both:", 1, nil, func(dir DegreeDirection, _ bool) []DegreeEntry[string] {
 		entry := DegreeEntry[string]{Key: "rank:both:a", Degree: 3, WeightedDegree: 1}
-		if dir == DegreeIn {
+		switch dir {
+		case DegreeIn:
 			entry.Degree, entry.WeightedDegree = 4, 10
-		} else if dir == DegreeBoth {
+		case DegreeBoth:
 			entry.Degree, entry.WeightedDegree = 7, 10
 		}
 		return []DegreeEntry[string]{entry}
