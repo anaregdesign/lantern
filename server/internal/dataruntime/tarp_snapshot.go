@@ -73,18 +73,20 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	return s.runtime.graph.MatchesStorageGeneration(ctx, rows, view)
 }
 
+type snapshotAddOwners = map[graphstore.EdgeKey[string]]*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
+
 // coveredSnapshotAddRepairs proves every applied fault belongs to an exact
-// peer frontier superseded by the proposed cut. One bound Source owner
-// additionally requires the independent seed and final row proofs.
+// peer frontier superseded by the proposed cut. Source-owning Adds in
+// distinct buckets additionally require seed and final row proofs.
 // Future unapplied queue entries keep their existing Snapshot watermark and
 // catch-up semantics. The caller holds the serving publication gate.
-func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc.Timestamp) bool) (*graphcache.StoredEdgeAddOwner[string, *pb.Vertex], bool) {
+func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc.Timestamp) bool) (snapshotAddOwners, bool) {
 	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() ||
 		s.publicationFaultCount == 0 || s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.storageFault() != nil {
 		return nil, false
 	}
 	owners := 0
-	var sourceOwner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
+	var sourceOwners snapshotAddOwners
 	for origin, queue := range s.pendingMutations {
 		for seq, pending := range queue {
 			if pending.receipt != nil || pending.localReceipt != nil {
@@ -100,10 +102,14 @@ func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc
 				return nil, false
 			}
 			if !add.ownedRows.WALOnly() {
-				if _, _, ok := add.ownedRows.SnapshotSource(); !ok || sourceOwner != nil || !add.GraphMutation().GetOp().GetNoEndpointCreation() {
+				key, _, ok := add.ownedRows.SnapshotSource()
+				if !ok || sourceOwners[key] != nil || !add.GraphMutation().GetOp().GetNoEndpointCreation() {
 					return nil, false
 				}
-				sourceOwner = add.ownedRows
+				if sourceOwners == nil {
+					sourceOwners = make(snapshotAddOwners)
+				}
+				sourceOwners[key] = add.ownedRows
 			}
 			owners++
 		}
@@ -114,7 +120,7 @@ func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc
 	if s.snapshotInstallFaulted {
 		owners++ // The detached install owns the other accounted fault.
 	}
-	return sourceOwner, s.publicationFaultCount == owners
+	return sourceOwners, s.publicationFaultCount == owners
 }
 
 type preparedTarpGraphSnapshot struct {
@@ -124,7 +130,7 @@ type preparedTarpGraphSnapshot struct {
 	origins        map[hlc.NodeID]originRow
 	watermarks     *graphSnapshotWatermarks
 	graph          *graphcache.GraphCache[string, *pb.Vertex]
-	pendingAdd     *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
+	pendingAdds    snapshotAddOwners
 }
 
 type graphSnapshotWatermarks struct {
@@ -219,8 +225,8 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 			if err := check(); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
-			if prepared.pendingAdd != nil {
-				if err := verifySnapshotPendingSource(snap, staged, prepared.pendingAdd); err != nil {
+			for _, owner := range prepared.pendingAdds {
+				if err := verifySnapshotPendingSource(snap, staged, owner); err != nil {
 					return &mutationlog.DefiniteWALAbort{Cause: err}
 				}
 			}

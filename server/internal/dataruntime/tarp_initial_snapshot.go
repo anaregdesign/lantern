@@ -29,7 +29,7 @@ type initialTarpGraphSnapshot struct {
 	coldBase           *graphcache.ColdVertexSnapshotBase
 	graph              *graphcache.GraphCache[string, *pb.Vertex]
 	header             *pb.SnapshotHeader
-	pendingAdd         *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
+	pendingAdds        snapshotAddOwners
 	supersedesAdds     bool
 }
 
@@ -57,8 +57,8 @@ func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *grap
 	if err != nil || vertexOnly {
 		return err
 	}
-	if i.pendingAdd != nil {
-		i.coldBase, err = live.CertifyColdVertexSnapshotBaseOverAdd(ctx, i.rows, view, i.pendingAdd)
+	if len(i.pendingAdds) != 0 {
+		i.coldBase, err = live.CertifyColdVertexSnapshotBaseOverAdds(ctx, i.rows, view, i.pendingAdds)
 	} else {
 		i.coldBase, err = live.CertifyColdVertexSnapshotBase(ctx, i.rows, view)
 	}
@@ -88,7 +88,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB)
 	if err = errors.Join(err, view.Close()); err != nil {
 		return err
 	}
-	if i.pendingAdd != nil && cold == nil {
+	if len(i.pendingAdds) != 0 && cold == nil {
 		return publicationGapError()
 	}
 	if !eligible {
@@ -173,22 +173,26 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		header:      header,
 	}
 	s.replicationCutMu.RLock()
-	if owner, ok := s.coveredSnapshotAddRepairs(initial.coversPendingAdd); ok {
-		initial.pendingAdd = owner
+	if owners, ok := s.coveredSnapshotAddRepairs(initial.coversPendingAdd); ok {
+		initial.pendingAdds = owners
 	}
 	s.replicationCutMu.RUnlock()
 	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
 		return false, nil, err
 	}
-	if initial.pendingAdd != nil {
+	if len(initial.pendingAdds) != 0 {
 		if initial.coldBase == nil {
 			return false, nil, publicationGapError()
 		}
-		key, row, ok := initial.pendingAdd.SnapshotSource()
-		if !ok {
-			return false, nil, publicationGapError()
+		expected := make(map[graphstore.EdgeKey[string]]graphstore.SourceEntry, len(initial.pendingAdds))
+		for key, owner := range initial.pendingAdds {
+			_, row, ok := owner.SnapshotSource()
+			if !ok {
+				return false, nil, publicationGapError()
+			}
+			expected[key] = row
 		}
-		found, err := source.ContainsProtectedSource(key, row)
+		found, err := source.ContainsProtectedSources(expected)
 		if err != nil {
 			return false, nil, err
 		}

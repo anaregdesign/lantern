@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync/atomic"
 	"time"
 
@@ -249,7 +250,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		retryable, err := s.canRetryTarpSnapshot(ctx)
 		if !retryable && err == nil && initial != nil &&
 			(!s.snapshotInstallFaulted || s.snapshotDetachedStaging && !s.snapshotGenerationAttempted) {
-			if owner, covered := s.coveredSnapshotAddRepairs(initial.coversPendingAdd); covered && owner == initial.pendingAdd {
+			if owners, covered := s.coveredSnapshotAddRepairs(initial.coversPendingAdd); covered && maps.Equal(owners, initial.pendingAdds) {
 				retryable = true
 				initial.supersedesAdds = true
 			}
@@ -379,16 +380,16 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			}
 			if prepared != nil {
 				if initial != nil && initial.supersedesAdds {
-					owner, covered := s.coveredSnapshotAddRepairs(func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
+					owners, covered := s.coveredSnapshotAddRepairs(func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
 						return prepared.watermarks != nil && prepared.origins[origin].seq >= seq && !prepared.watermarks.stamp.Less(stamp)
 					})
-					if !covered || owner != initial.pendingAdd {
+					if !covered || !maps.Equal(owners, initial.pendingAdds) {
 						gate.Unlock()
 						s.snapshotReadCutMu.Unlock()
 						result = "publication_gate_rejected"
 						return publicationGapError()
 					}
-					prepared.pendingAdd = owner
+					prepared.pendingAdds = owners
 				}
 				s.snapshotGenerationAttempted = true
 				if err := s.publishTarpGraphSnapshot(ctx, prepared, validate); err != nil {

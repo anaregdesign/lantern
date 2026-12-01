@@ -17,7 +17,7 @@ import (
 type ColdVertexSnapshotBase struct {
 	db                            *graphstore.DB
 	generation, revision, lineage uint64
-	seedAdd                       func(graphstore.Writer, uint64) error
+	seedAdds                      func(graphstore.Writer, uint64) error
 }
 
 // Matches reports whether view is the exact active cut that was certified.
@@ -33,30 +33,39 @@ func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBase(ctx context.Context, ro
 	return c.certifyColdVertexSnapshotBase(ctx, rows, view, nil)
 }
 
-// CertifyColdVertexSnapshotBaseOverAdd preserves the existing cold proof
-// for all rows except the supplied original Source-only owner.
-func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBaseOverAdd(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, add *StoredEdgeAddOwner[S, T]) (*ColdVertexSnapshotBase, error) {
-	if add == nil {
+// CertifyColdVertexSnapshotBaseOverAdds preserves the existing cold proof
+// apart from the supplied original Source-only owners in distinct buckets.
+func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBaseOverAdds(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[graphstore.EdgeKey[S]]*StoredEdgeAddOwner[S, T]) (*ColdVertexSnapshotBase, error) {
+	if len(adds) == 0 {
 		return nil, nil
 	}
-	return c.certifyColdVertexSnapshotBase(ctx, rows, view, add)
+	return c.certifyColdVertexSnapshotBase(ctx, rows, view, adds)
 }
 
-func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, add *StoredEdgeAddOwner[S, T]) (*ColdVertexSnapshotBase, error) {
+func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[graphstore.EdgeKey[S]]*StoredEdgeAddOwner[S, T]) (*ColdVertexSnapshotBase, error) {
 	if rows == nil || view == nil {
 		return nil, fmt.Errorf("%w: missing cold Snapshot base", graphstore.ErrInvalidRow)
 	}
 	if err := view.Rows().VerifyGraphMetadata(ctx); err != nil {
 		return nil, err
 	}
-	matches, err := c.matchesStorageGeneration(ctx, rows, view, true, add)
+	matches, err := c.matchesStorageGeneration(ctx, rows, view, true, adds)
 	if err != nil || !matches {
 		return nil, err
 	}
 	base := &ColdVertexSnapshotBase{db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage()}
-	if key, row, ok := add.SnapshotSource(); ok {
-		base.seedAdd = func(w graphstore.Writer, gen uint64) error {
-			return rows.ReplaceSource(w, gen, key, row.ID, nil, &row.Source)
+	if len(adds) != 0 {
+		base.seedAdds = func(w graphstore.Writer, gen uint64) error {
+			for key, add := range adds {
+				_, row, ok := add.SnapshotSource()
+				if !ok {
+					return fmt.Errorf("%w: invalid Snapshot Add owner", graphstore.ErrInvalidRow)
+				}
+				if err := rows.ReplaceSource(w, gen, key, row.ID, nil, &row.Source); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 	}
 	return base, nil
@@ -207,7 +216,7 @@ func (s *VertexGraphSnapshot[S, T]) Seed(live *GraphCache[S, T]) (err error) {
 		if err := s.seedEdges(recovery); err != nil {
 			return err
 		}
-		if seed := s.coldBase.seedAdd; seed != nil {
+		if seed := s.coldBase.seedAdds; seed != nil {
 			s.batch.Check(seed(s.batch, gen))
 		}
 	}
