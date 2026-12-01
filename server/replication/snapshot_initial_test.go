@@ -86,6 +86,9 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 			},
 			func(graphcache.SnapshotVertexTombstone[string]) error { return errors.New("unexpected Vertex D4") },
 			func(graphcache.SnapshotEdgeTombstone[string]) error { return errors.New("unexpected Edge D4") },
+			func(graphcache.SnapshotEdgeContributionTombstone[string]) error {
+				return errors.New("unexpected Contribution D4")
+			},
 			func(vertex graphcache.SnapshotVertex[string, *pb.Vertex]) error {
 				seen = append(seen, vertex.Key)
 				if vertex.Value.GetString_() != "original" || !vertex.Expiration.Equal(deadline.Add(time.Hour)) {
@@ -249,6 +252,7 @@ func TestInitialGraphSnapshotDispatchFailsClosedAfterReplayStarts(t *testing.T) 
 					func(graphcache.SnapshotEdgeCausalBarrier[string]) error { return nil },
 					func(graphcache.SnapshotVertexTombstone[string]) error { return nil },
 					func(graphcache.SnapshotEdgeTombstone[string]) error { return nil },
+					func(graphcache.SnapshotEdgeContributionTombstone[string]) error { return nil },
 					func(graphcache.SnapshotVertex[string, *pb.Vertex]) error {
 						if mode == "cancel" {
 							cancel()

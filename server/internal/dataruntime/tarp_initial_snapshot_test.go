@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -47,6 +48,130 @@ func (p *initialSnapshotTargetProbe) InstallInitialGraphSnapshot(ctx context.Con
 	installed, searchErr, err := p.Executor.InstallInitialGraphSnapshot(ctx, source)
 	p.installed = installed
 	return installed, searchErr, err
+}
+
+func TestTarpContributionTombstoneSnapshotMergesAndReopens(t *testing.T) {
+	ctx := t.Context()
+	sourceID, targetID := hlc.NodeID{1}, hlc.NodeID{2}
+	source, writer := openTarpTestRuntime(t, filepath.Join(t.TempDir(), "source"), 8)
+	writer.WithTombstoneTTL(time.Hour)
+	targetDir := filepath.Join(t.TempDir(), "target")
+	openTarget := func() (*ServingRuntime, *Executor) {
+		return openTarpTestGraph(t, targetDir, 8, targetID, graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0))
+	}
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "head"}
+	ids := []graphcache.ContribID{{1}, {2}, {3}}
+	target, receiver := openTarget()
+	for i, id := range ids {
+		if _, err := receiver.AddEdge(ctx, &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: float32(i + 1)}, ContribId: id[:],
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := writer.DeleteEdgeContributions(ctx, &pb.DeleteEdgeContributionsRequest{
+		Contributions: []*pb.EdgeContributionKey{
+			{Tail: key.Tail, Head: key.Head, ContribId: ids[0][:]},
+			{Tail: key.Tail, Head: key.Head, ContribId: ids[1][:]},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget()
+	sink := new(snapshotFrameSink)
+	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
+		t.Fatal(err)
+	}
+	var markers []int
+	for i, frame := range sink.frames {
+		if frame.GetEdgeContributionTombstone() != nil {
+			markers = append(markers, i)
+		}
+	}
+	if len(markers) != 2 || !bytes.Equal(sink.frames[markers[0]].GetEdgeContributionTombstone().GetContribId(), ids[0][:]) ||
+		!bytes.Equal(sink.frames[markers[1]].GetEdgeContributionTombstone().GetContribId(), ids[1][:]) {
+		t.Fatalf("expected ordered Contribution D4 frames, got %+v", sink.frames)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := target.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
+	install := func() (replication.SnapshotInstallResult, bool, error) {
+		probe := &initialSnapshotTargetProbe{Executor: receiver}
+		installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+		result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
+		return result, probe.installed, err
+	}
+	if result, installed, err := install(); err != nil || !installed || result.Graph.EdgeContributionTombstones != 2 {
+		t.Fatalf("Contribution D4 Snapshot = %+v, direct=%t, err=%v", result, installed, err)
+	}
+	if _, found, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{ContribID: ids[0]}); err != nil || !found {
+		t.Fatalf("old cut lost the original Source: %t/%v", found, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		edge, err := receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head})
+		if err != nil || edge.GetEdge().GetWeight() != 3 || receiver.LocalSeq(sourceID) != 1 || receiver.LocalSeq(targetID) != 3 {
+			t.Fatalf("surviving Add = %v/%v, origins=%d/%d", edge, err, receiver.LocalSeq(sourceID), receiver.LocalSeq(targetID))
+		}
+		if err := target.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			for _, i := range markers {
+				marker := sink.frames[i].GetEdgeContributionTombstone()
+				floorKey := graphstore.FloorKey[string]{Kind: graphstore.ContributionTombstone, Tail: key.Tail, Head: key.Head}
+				copy(floorKey.ContribID[:], marker.GetContribId())
+				got, found, err := rows.GetFloor(snap, gen, floorKey)
+				if err != nil || !found || got.HLC != hlcFromProto(marker.GetHlc()) || !got.Expiration.Equal(marker.GetExpiration().AsTime()) {
+					t.Fatalf("retained Contribution D4 = %+v/%t/%v, want %v", got, found, err, marker)
+				}
+				id := graphstore.SourceID{ContribID: floorKey.ContribID}
+				if _, found, err := rows.GetSource(snap, gen, key, id); err != nil || found {
+					t.Fatalf("targeted Source remains: %t/%v", found, err)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget()
+	check()
+	sink.frames[markers[0]], sink.frames[markers[1]] = sink.frames[markers[1]], sink.frames[markers[0]]
+	if result, installed, err := install(); err != nil || installed || result.Graph.EdgeContributionTombstones != 2 {
+		t.Fatalf("unordered Contribution D4 = %+v, direct=%t, err=%v", result, installed, err)
+	}
+	check()
+	sink.frames[markers[0]] = sink.frames[markers[1]]
+	if result, installed, err := install(); err == nil || !strings.Contains(err.Error(), "duplicate edge contribution tombstone") ||
+		installed || result.Header != nil {
+		t.Fatalf("duplicate Contribution D4 = %+v, direct=%t, err=%v", result, installed, err)
+	}
 }
 
 func TestTarpEdgeTombstoneSnapshotMergesAndReopens(t *testing.T) {

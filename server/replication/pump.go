@@ -886,6 +886,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			key := graphcache.EdgeContributionKey[string]{
 				Tail: marker.GetTail(), Head: marker.GetHead(), ContribID: id,
 			}
+			if initial != nil {
+				initial.contributionTombstone(key)
+			}
 			if identities != nil {
 				if err := identities.AddContribution(key.Tail, key.Head, id, true); err != nil {
 					return SnapshotInstallResult{}, err

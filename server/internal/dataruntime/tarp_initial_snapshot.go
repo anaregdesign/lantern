@@ -106,6 +106,7 @@ func (i *initialTarpGraphSnapshot) replay(
 		if err := source.Replay(i.stage.VertexCausalBarrier, i.stage.EdgeCausalBarrier,
 			func(graphcache.SnapshotVertexTombstone[string]) error { return graphstore.ErrInvalidRow },
 			func(graphcache.SnapshotEdgeTombstone[string]) error { return graphstore.ErrInvalidRow },
+			func(graphcache.SnapshotEdgeContributionTombstone[string]) error { return graphstore.ErrInvalidRow },
 			i.stage.Vertex, i.stage.Edge); err != nil {
 			return err
 		}
@@ -119,6 +120,7 @@ func (i *initialTarpGraphSnapshot) replay(
 		i.vertexMerge.EdgeCausalBarrier,
 		i.vertexMerge.VertexTombstone,
 		i.vertexMerge.EdgeTombstone,
+		i.vertexMerge.EdgeContributionTombstone,
 		i.vertexMerge.Vertex,
 		i.vertexMerge.ProtectedEdge,
 	)

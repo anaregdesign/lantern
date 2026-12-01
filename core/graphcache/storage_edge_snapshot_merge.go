@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -83,7 +84,8 @@ func (s *VertexGraphSnapshot[S, T]) EdgeCausalBarrier(barrier SnapshotEdgeCausal
 		return s.failure
 	}
 	last := s.lastEdgeBarrier
-	if !s.seeded || s.finished || s.edges || s.lastTombstone != "" || s.lastEdgeD4 != (EdgeKey[S]{}) || s.lastVertex != "" ||
+	if !s.seeded || s.finished || s.edges || s.lastTombstone != "" || s.lastEdgeD4 != (EdgeKey[S]{}) ||
+		!s.lastSourceD4.ContribID.IsZero() || s.lastVertex != "" ||
 		barrier.Tail == "" || barrier.Head == "" || barrier.HLC == (hlc.Timestamp{}) ||
 		barrier.Tail < last.Tail || barrier.Tail == last.Tail && barrier.Head <= last.Head {
 		return s.latch(fmt.Errorf("%w: unordered seeded Edge Snapshot barrier", graphstore.ErrInvalidRow))
@@ -114,7 +116,7 @@ func (s *VertexGraphSnapshot[S, T]) EdgeTombstone(marker SnapshotEdgeTombstone[S
 		return s.failure
 	}
 	last := s.lastEdgeD4
-	if !s.seeded || s.finished || s.edges || s.lastVertex != "" || marker.Tail == "" || marker.Head == "" ||
+	if !s.seeded || s.finished || s.edges || s.lastVertex != "" || !s.lastSourceD4.ContribID.IsZero() || marker.Tail == "" || marker.Head == "" ||
 		marker.Tail < last.Tail || marker.Tail == last.Tail && marker.Head <= last.Head ||
 		marker.HLC == (hlc.Timestamp{}) || marker.Expiration.IsZero() {
 		return s.latch(fmt.Errorf("%w: unordered seeded Edge Snapshot tombstone", graphstore.ErrInvalidRow))
@@ -150,6 +152,115 @@ func (s *VertexGraphSnapshot[S, T]) EdgeTombstone(marker SnapshotEdgeTombstone[S
 	return s.latch(err)
 }
 
+type snapshotContributionGroup struct {
+	cut       seededEdgeCut
+	remaining uint64
+	started   bool
+}
+
+// EdgeContributionTombstone replays ordered exact-identity Deletes. Their
+// causal decisions depend only on that identity, so a contiguous Edge group
+// can settle its header after all Source removals.
+func (s *VertexGraphSnapshot[S, T]) EdgeContributionTombstone(marker SnapshotEdgeContributionTombstone[S]) error {
+	if s.failure != nil {
+		return s.failure
+	}
+	last := s.lastSourceD4
+	if !s.seeded || s.finished || s.edges || s.lastVertex != "" ||
+		marker.Tail == "" || marker.Head == "" || marker.ContribID.IsZero() || marker.HLC == (hlc.Timestamp{}) || marker.Expiration.IsZero() ||
+		marker.Tail < last.Tail || marker.Tail == last.Tail && (marker.Head < last.Head ||
+		marker.Head == last.Head && bytes.Compare(marker.ContribID[:], last.ContribID[:]) <= 0) {
+		return s.latch(fmt.Errorf("%w: unordered seeded Snapshot contribution tombstone", graphstore.ErrInvalidRow))
+	}
+	if last.ContribID.IsZero() && (s.lastEdgeBarrier != (EdgeKey[S]{}) || s.lastEdgeD4 != (EdgeKey[S]{})) {
+		if err := s.batch.Flush(); err != nil {
+			return s.latch(err)
+		}
+	}
+	if marker.Tail != last.Tail || marker.Head != last.Head {
+		if err := s.finishContributionDeleteGroup(); err != nil {
+			return s.latch(err)
+		}
+	}
+	s.lastSourceD4 = marker.EdgeContributionKey
+	if !s.now.Before(marker.Expiration) {
+		return s.latch(s.ctx.Err())
+	}
+	err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
+		recovery := s.rows.Recovery(staged)
+		edge := graphstore.EdgeKey[S]{Tail: marker.Tail, Head: marker.Head}
+		key := graphstore.FloorKey[S]{Kind: graphstore.ContributionTombstone, Tail: edge.Tail, Head: edge.Head, ContribID: marker.ContribID}
+		floor, _, err := recovery.GetFloor(key)
+		if err != nil {
+			return err
+		}
+		old := tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
+		state := causalState{contribution: old}
+		if state.transition(contributionDeleteWrite, marker.HLC, s.now) != removeSource {
+			return nil
+		}
+		if !s.contributionGroup.started {
+			if err := s.beginContributionDeleteGroup(recovery, edge); err != nil {
+				return err
+			}
+		}
+		gen := s.batch.ID()
+		if s.contributionGroup.remaining != 0 {
+			id := graphstore.SourceID{ContribID: marker.ContribID}
+			row, found, err := recovery.GetSource(edge, id)
+			if err != nil {
+				return err
+			}
+			if found {
+				s.batch.Check(s.rows.ReplaceSource(s.batch, gen, edge, id, &row, nil))
+				s.contributionGroup.remaining--
+			}
+		}
+		if next, changed := old.replace(marker.HLC, marker.Expiration); changed {
+			s.batch.Check(storeFloor(s.rows, s.batch, gen, key, next))
+		}
+		return s.batch.Err()
+	})
+	return s.latch(err)
+}
+
+func (s *VertexGraphSnapshot[S, T]) beginContributionDeleteGroup(recovery graphstore.RecoveryRows[S, T], edge graphstore.EdgeKey[S]) error {
+	cut, err := readSeededEdgeCut(recovery, edge)
+	if err != nil {
+		return err
+	}
+	group := snapshotContributionGroup{cut: cut, started: true}
+	if cut.present {
+		for row, err := range recovery.Sources(s.ctx, edge) {
+			if err != nil {
+				return err
+			}
+			if row.ID.Ordinal > cut.header.LastOrdinal {
+				return graphstore.ErrInvalidRow
+			}
+			group.remaining++
+		}
+	}
+	s.contributionGroup = group
+	return s.ctx.Err()
+}
+
+func (s *VertexGraphSnapshot[S, T]) finishContributionDeleteGroup() error {
+	group := s.contributionGroup
+	s.contributionGroup = snapshotContributionGroup{}
+	if !group.cut.present || group.remaining != 0 {
+		return nil
+	}
+	gen := s.batch.ID()
+	edge := graphstore.EdgeKey[S]{Tail: s.lastSourceD4.Tail, Head: s.lastSourceD4.Head}
+	s.batch.Check(s.rows.DeleteEdge(s.batch, gen, edge))
+	if group.cut.state.barrier.Less(group.cut.header.HLC) {
+		key := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: edge.Tail, Head: edge.Head}
+		s.batch.Check(s.rows.PutFloor(s.batch, gen, key, graphstore.Floor{HLC: group.cut.header.HLC}))
+	}
+	return s.batch.Err()
+}
+
 // ProtectedEdge merges a frame of live Sources without changing endpoints.
 // The sealed stream proves unique identities and places any Reset first.
 func (s *VertexGraphSnapshot[S, T]) ProtectedEdge(
@@ -162,6 +273,9 @@ func (s *VertexGraphSnapshot[S, T]) ProtectedEdge(
 		return s.latch(fmt.Errorf("%w: unsupported seeded Edge Snapshot frame", graphstore.ErrInvalidRow))
 	}
 	if !s.edges {
+		if err := s.finishContributionDeleteGroup(); err != nil {
+			return s.latch(err)
+		}
 		s.edges = true
 		if err := s.batch.Flush(); err != nil {
 			return s.latch(err)
