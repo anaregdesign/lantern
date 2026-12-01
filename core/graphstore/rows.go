@@ -2,6 +2,7 @@ package graphstore
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -214,6 +215,36 @@ func (r *Rows[K, V]) GetEdge(snap *tarp.Snapshot, gen uint64, k EdgeKey[K]) (Edg
 		return Edge{}, false, err
 	}
 	return readRow(snap, key, decodeEdge)
+}
+
+// VerifyNoEdgeRows proves complete absence of the bucket, including the
+// incoming projection and both Source families, on one pinned cut.
+func (r *Rows[K, V]) VerifyNoEdgeRows(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K]) error {
+	primary, incoming, err := r.edgeKeys(gen, key)
+	if err != nil {
+		return err
+	}
+	for _, physical := range [][]byte{primary, incoming} {
+		if _, err := snap.Get(physical); err == nil {
+			return fmt.Errorf("%w: Edge bucket is not absent", ErrInvalidRow)
+		} else if !errors.Is(err, tarp.ErrNotFound) {
+			return err
+		}
+	}
+	for _, family := range [...]byte{sourceFamily, sourceOrderFamily} {
+		prefix, err := r.edgeKey(gen, family, key)
+		if err != nil {
+			return err
+		}
+		bounds := prefixBounds(prefix)
+		for _, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: orphan Source rows without an Edge", ErrInvalidRow)
+		}
+	}
+	return ctx.Err()
 }
 
 func (r *Rows[K, V]) PutEdge(b Writer, gen uint64, k EdgeKey[K], e Edge) error {

@@ -507,3 +507,116 @@ func TestStoredEdgeAddOwnerRepairsMultipleBucketsAtomically(t *testing.T) {
 		})
 	}
 }
+
+func TestStoredEdgeAddOwnerAcknowledgesSharedHeaderOnly(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{}),
+			rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	now := time.Now()
+	c.applicationClock = func() time.Time { return now }
+	if err := c.RestoreStorage(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	x := EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{1}, Weight: 2}
+	y := EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{2}, Weight: 3}
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall} }
+	write := func(owner StorageRowWriter[string, string], reject error) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := owner.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: []EdgeKey[string]{key}}); err != nil {
+				return err
+			}
+			return reject
+		})
+	}
+	stage, err := c.TryStoredEdgeAppend(ctx, []EdgeItem[string]{x}, stamp(1), nil)
+	if err != nil || stage == nil {
+		t.Fatalf("creator stage = %v/%v", stage, err)
+	}
+	defer stage.Abort()
+	rejected := errors.New("definite rejection")
+	if err := write(stage, rejected); !errors.Is(err, rejected) {
+		t.Fatal(err)
+	}
+	if err := stage.RetainStoredEdgeAppend(); err != nil {
+		t.Fatal(err)
+	}
+	xOwner := stage.StoredEdgeAddOwner()
+	stage.Commit()
+	if xOwner == nil || !xOwner.RequiresIsolatedStorage() {
+		t.Fatal("new header owner cannot repair independently")
+	}
+	before := c.edges.bucket(key.Tail, key.Head).reader.(*pendingStoredEdgeReader[string, string])
+	if !before.created || !before.sharedHeader {
+		t.Fatal("new Edge did not retain its absent header")
+	}
+
+	stage, err = c.TryStoredEdgeBatchAppendOverPending(ctx, []EdgeItem[string]{y}, stamp(2))
+	if err != nil || stage == nil {
+		t.Fatalf("peer stage = %v/%v", stage, err)
+	}
+	defer stage.Abort()
+	if err := write(stage, nil); err != nil {
+		t.Fatal(err)
+	}
+	stage.StoredEdgeAddOwner().StoragePublished()
+	stage.Commit()
+
+	remaining := c.edges.bucket(key.Tail, key.Head).reader.(*pendingStoredEdgeReader[string, string])
+	if remaining.created || !remaining.sharedHeader || len(remaining.sources) != 1 || remaining.sources[0].ID.ContribID != x.ContribID {
+		t.Fatalf("peer ACK consumed the original Source or retained its absent state: %+v", remaining)
+	}
+	check := func(view *graphstore.ReadView) error {
+		header, found, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+		if err != nil || !found || header != (graphstore.Edge{}) {
+			t.Fatalf("committed shared header = %+v/%t/%v", header, found, err)
+		}
+		if _, present, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: x.ContribID}); err != nil || present {
+			t.Fatalf("peer ACK published original Source: %t/%v", present, err)
+		}
+		return nil
+	}
+	if err := db.WithReadView(check); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, key); err != nil {
+		t.Fatalf("old pin unexpectedly contains the shared header: %v", err)
+	}
+	if err := write(xOwner, nil); err != nil {
+		t.Fatal(err)
+	}
+	xOwner.StoragePublished()
+	if got, _, live := c.edges.bucket(key.Tail, key.Head).snapshotAt(now); !live || got != 5 {
+		t.Fatalf("final live weight = %g/%t, want 5", got, live)
+	}
+}

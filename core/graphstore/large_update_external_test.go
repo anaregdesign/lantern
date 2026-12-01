@@ -12,6 +12,13 @@ import (
 )
 
 func TestReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T) {
+	t.Run("existing peer first", func(t *testing.T) { testReplacementGenerationPreservesPendingEdgeAddOwners(t, true, 1) })
+	t.Run("new edge original first", func(t *testing.T) { testReplacementGenerationPreservesPendingEdgeAddOwners(t, false, 0) })
+	t.Run("new edge peer first", func(t *testing.T) { testReplacementGenerationPreservesPendingEdgeAddOwners(t, false, 1) })
+}
+
+func testReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T, existing bool, firstOwner int) {
+	t.Helper()
 	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
 	db, err := graphstore.Open(ctx, dir, node)
 	if err != nil {
@@ -26,12 +33,17 @@ func TestReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T) {
 	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall, NodeID: node} }
 	base := graphstore.Source{Weight: 5, HLC: stamp(1)}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-		return errors.Join(
+		err := errors.Join(
 			rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{}),
 			rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}),
+			rows.MarkSourceOrder(w, gen),
+		)
+		if err != nil || !existing {
+			return err
+		}
+		return errors.Join(
 			rows.PutEdge(w, gen, key, graphstore.Edge{HLC: base.HLC}),
 			rows.ReplaceSource(w, gen, key, graphstore.SourceID{}, nil, &base),
-			rows.MarkSourceOrder(w, gen),
 		)
 	}); err != nil {
 		t.Fatal(err)
@@ -64,6 +76,16 @@ func TestReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T) {
 			t.Fatalf("prepare Add %d: %v", i, err)
 		}
 		defer stage.Abort()
+		want := float32(2)
+		if existing {
+			want += base.Weight
+		}
+		if i == 1 {
+			want += 3
+		}
+		if got := stage.Result()[0]; got != (graphcache.EdgeAddOutcome{Effective: want, Accepted: true}) {
+			t.Fatalf("Add %d outcome = %+v, want %g/accepted", i, got, want)
+		}
 		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 			if err := stage.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
 				return err
@@ -83,6 +105,25 @@ func TestReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T) {
 	}
 	checkSources := func(view *graphstore.ReadView, expected [2]bool) {
 		t.Helper()
+		wantHeader := graphstore.Edge{}
+		if existing {
+			wantHeader.HLC = base.HLC
+		}
+		wantPresent := existing || expected[0] || expected[1]
+		header, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+		if err != nil || present != wantPresent || present && header != wantHeader {
+			t.Fatalf("Edge header = %+v/%t/%v, want %+v/%t", header, present, err, wantHeader, wantPresent)
+		}
+		var wasIncoming bool
+		for incoming, err := range rows.IncomingEdges(ctx, view.Snapshot, view.Generation, key.Head) {
+			if err != nil || incoming != key || wasIncoming {
+				t.Fatalf("incoming locator = %+v/%v, duplicate=%t", incoming, err, wasIncoming)
+			}
+			wasIncoming = true
+		}
+		if wasIncoming != wantPresent {
+			t.Fatalf("incoming locator exists=%t, want %t", wasIncoming, wantPresent)
+		}
 		for i, id := range ids {
 			row, present, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: id})
 			want := graphstore.Source{Weight: float32(i + 2), HLC: stamp(int64(i + 2))}
@@ -110,7 +151,8 @@ func TestReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T) {
 		}
 	}
 	check(db, [2]bool{})
-	for _, i := range []int{1, 0} {
+	var published [2]bool
+	for _, i := range []int{firstOwner, 1 - firstOwner} {
 		owner := owners[i]
 		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 			return owner.StoreRows(ctx, rows, snap, w, gen, keys)
@@ -118,7 +160,8 @@ func TestReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T) {
 			t.Fatalf("repair Add %d after copy: %v", i, err)
 		}
 		owner.StoragePublished()
-		check(db, [2]bool{i == 0, true})
+		published[i] = true
+		check(db, published)
 		checkSources(old, [2]bool{})
 	}
 	if err := old.Close(); err != nil {

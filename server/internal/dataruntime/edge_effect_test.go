@@ -606,6 +606,119 @@ func TestGraphOnlyOverlappingAddOwnsItsCommittedRows(t *testing.T) {
 	}
 }
 
+func TestGraphOnlyOverlappingAddsShareNewEdgeHeader(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: key.Tail}, {Key: key.Head}}}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	checkOldPin := func() {
+		t.Helper()
+		if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, key); err != nil {
+			t.Fatalf("original pin no longer proves absent Edge: %v", err)
+		}
+	}
+	checkOldPin()
+	owners := [2]hlc.NodeID{{0xa1}, {0xa2}}
+	ids := [2]graphcache.ContribID{{0xb1}, {0xb2}}
+	weights := [2]float32{3, 5}
+	wall := rt.clock.Now().WallNs
+	deadline := time.Now().Add(time.Hour)
+	add := func(i int) *pb.Mutation {
+		return &pb.Mutation{
+			Origin: owners[i][:], Seq: 1, Hlc: newHLC(wall+int64(i), owners[i]),
+			Op: &pb.MutationOp{NoEndpointCreation: i != 0, Op: &pb.MutationOp_AddEdge{
+				AddEdge: &pb.AddEdgeRequest{
+					Edge:      &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: weights[i], Expiration: timestamppb.New(deadline)},
+					ContribId: ids[i][:],
+				},
+			}},
+		}
+	}
+	original, peer := add(0), add(1)
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject initial Edge header and Source")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: weights[0], Accepted: true}}, rejected)
+	err = s.ApplyMutation(ctx, original)
+	restore()
+	if !errors.Is(err, rejected) || s.LocalSeq(owners[0]) != 0 || s.publicationFaultCount != 1 {
+		t.Fatalf("initial Add rejection = %v, frontier=%d faults=%d", err, s.LocalSeq(owners[0]), s.publicationFaultCount)
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+	}); err != nil {
+		t.Fatalf("rejected Add left physical Edge rows: %v", err)
+	}
+	if err := s.ApplyMutation(ctx, peer); err != nil || s.LocalSeq(owners[0]) != 0 ||
+		s.LocalSeq(owners[1]) != 1 || s.publicationFaultCount != 1 {
+		t.Fatalf("peer Add = %v, frontiers=%d/%d faults=%d", err, s.LocalSeq(owners[0]), s.LocalSeq(owners[1]), s.publicationFaultCount)
+	}
+	checkOldPin()
+	checkCommitted := func(wantOriginal bool) {
+		t.Helper()
+		if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			header, found, err := rows.GetEdge(snap, gen, key)
+			if err != nil || !found || header != (graphstore.Edge{}) {
+				t.Fatalf("shared header = %+v/%t/%v", header, found, err)
+			}
+			want := map[graphstore.SourceID]graphstore.Source{
+				{ContribID: ids[1]}: {Weight: weights[1], HLC: hlcFromProto(peer.Hlc), Expiration: deadline},
+			}
+			if wantOriginal {
+				want[graphstore.SourceID{ContribID: ids[0]}] = graphstore.Source{Weight: weights[0], HLC: hlcFromProto(original.Hlc), Expiration: deadline}
+			}
+			for row, err := range rows.Sources(ctx, snap, gen, key) {
+				expected, found := want[row.ID]
+				if err != nil || !found || !row.Source.Equal(expected) {
+					t.Fatalf("unexpected committed Source %+v/%v, want %+v", row, err, expected)
+				}
+				delete(want, row.ID)
+			}
+			if len(want) != 0 {
+				t.Fatalf("missing committed Sources %+v", want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkCommitted(false)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, s = newStagedGraphFirstVertexRuntime(t, dir)
+	checkCommitted(false)
+	checkWeight := func(want float32) {
+		t.Helper()
+		got, err := s.GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head})
+		if err != nil || got.GetEdge().GetWeight() != want {
+			t.Fatalf("visible Edge = %v/%v, want weight %g", got, err, want)
+		}
+	}
+	checkWeight(weights[1])
+	if s.LocalSeq(owners[0]) != 0 || s.LocalSeq(owners[1]) != 1 {
+		t.Fatalf("reopened origin frontiers = %d/%d", s.LocalSeq(owners[0]), s.LocalSeq(owners[1]))
+	}
+	if err := s.ApplyMutation(ctx, original); err != nil || s.LocalSeq(owners[0]) != 1 || s.LocalSeq(owners[1]) != 1 {
+		t.Fatalf("original Add replay = %v, frontiers=%d/%d", err, s.LocalSeq(owners[0]), s.LocalSeq(owners[1]))
+	}
+	checkCommitted(true)
+	checkWeight(weights[0] + weights[1])
+}
+
 func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

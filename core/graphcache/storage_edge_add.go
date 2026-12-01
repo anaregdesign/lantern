@@ -29,6 +29,7 @@ type storedEdgeAppendBucket[S comparable] struct {
 	header        graphstore.Edge
 	present       bool
 	create        bool
+	sharedHeader  bool
 	state         causalState
 	summary       graph.EdgeSummary
 	initialWeight float32
@@ -140,6 +141,8 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			if err != nil {
 				return err
 			}
+			bucket.sharedHeader = !found && actual == (graphstore.Edge{}) && edgeAddFloorFree(bucket.state) &&
+				c.edgeCausalBarriers[key] == (hlc.Timestamp{}) && c.edgeTombstones[key].ts == (hlc.Timestamp{})
 			if bucket.mayExpire {
 				observed, err := rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, actual, now, nil)
 				if err != nil {
@@ -151,12 +154,14 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			buckets = append(buckets, bucket)
 		}
 
-		floor, _, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{
+		floor, floorFound, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{
 			Kind: graphstore.ContributionTombstone, Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
 		})
 		if err != nil {
 			return err
 		}
+		bucket.sharedHeader = bucket.sharedHeader && !floorFound &&
+			c.edgeContributionTombstones[EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: item.ContribID}].ts == (hlc.Timestamp{})
 		state := bucket.state
 		state.contribution = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
 		id := graphstore.SourceID{ContribID: item.ContribID}
@@ -215,6 +220,19 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 		bucket.initialWeight = bucket.summary.Weight
 		if len(bucket.sources) == 0 && !bucket.pruneExpired && !bucket.create {
 			continue
+		}
+		if bucket.sharedHeader && bucket.create && len(bucket.sources) != 0 {
+			key := bucket.plan.key
+			if err := readEndpoints(EdgeItem[S]{Tail: key.Tail, Head: key.Head}, false); err != nil {
+				return err
+			}
+			bucket.sharedHeader = endpoints[key.Tail] && endpoints[key.Head] &&
+				c.vertices.HasAt(key.Tail, now) && c.vertices.HasAt(key.Head, now)
+			if bucket.sharedHeader {
+				if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[S](key)); err != nil {
+					return err
+				}
+			}
 		}
 		if len(bucket.sources) != 0 {
 			if err := foldStoredEdgeAppend(ctx, rows, view, now, bucket, results); err != nil {
@@ -462,6 +480,11 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppend(ctx context.Context, rows *graph
 		if found != bucket.present || found && current != bucket.header {
 			return fmt.Errorf("%w: Edge Add header changed before publication", graphstore.ErrInvalidRow)
 		}
+		if bucket.create && bucket.sharedHeader {
+			if err := rows.VerifyNoEdgeRows(ctx, snap, gen, key); err != nil {
+				return err
+			}
+		}
 		if bucket.pruneExpired {
 			replacements := make(map[graphstore.SourceID]struct{}, len(bucket.sources))
 			for _, source := range bucket.sources {
@@ -535,6 +558,7 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend() error {
 			sources:      retained.sources,
 			pruneExpired: retained.pruneExpired,
 			created:      retained.create,
+			sharedHeader: retained.sharedHeader && stage.storedOwner != nil,
 		}
 		bucket.mu.Unlock()
 	}
