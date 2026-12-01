@@ -366,7 +366,7 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 						addStage.Abort()
 						t.Fatalf("original Add rejection = %v", err)
 					}
-					if err := addStage.RetainStoredEdgeAppend(); err != nil {
+					if err := addStage.RetainStoredEdgeAppend(true); err != nil {
 						addStage.Abort()
 						t.Fatal(err)
 					}

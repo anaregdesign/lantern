@@ -1957,3 +1957,58 @@ func TestProtectedPeerRejectsLegacyEndpointEffectsBeforeProgress(t *testing.T) {
 		t.Fatal("rejected legacy peer changed graph")
 	}
 }
+
+func TestGraphOnlyAddInReceiptRuntimeKeepsTheSupportedRepairWriter(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	config := durableRuntimeTestConfig("")
+	rt, service := openTarpReceiptTestRuntime(t, dir, config, true)
+	if _, err := service.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "a"}, {Key: "b"}, {Key: "c"}}}); err != nil {
+		t.Fatal(err)
+	}
+	origin := hlc.NodeID{0xa1}
+	ids := [2]graphcache.ContribID{{0xb1}, {0xb2}}
+	mutation := &pb.Mutation{
+		Origin: origin[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs, origin),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+			Edges:      []*pb.Edge{{Tail: "a", Head: "b", Weight: 3}, {Tail: "c", Head: "b", Weight: 5}},
+			ContribIds: [][]byte{ids[0][:], ids[1][:]},
+		}}},
+	}
+	rejection := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject peer Add in receipt runtime")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}, {Accepted: true, Effective: 5}}, rejection)
+	err := service.ApplyMutation(ctx, mutation)
+	restore()
+	if !errors.Is(err, rejection) || service.LocalSeq(origin) != 0 {
+		t.Fatalf("initial Add = %v, origin %d", err, service.LocalSeq(origin))
+	}
+	pending := service.pendingMutations[origin][1]
+	effect, ok := pending.walOp.(*graphAddEffectEnvelope)
+	if !ok || effect.ownedRows != nil || !proto.Equal(effect.GraphMutation(), mutation) {
+		t.Fatalf("unexpected retained Add %T", pending.walOp)
+	}
+	if err := service.ApplyMutation(ctx, mutation); err != nil || service.LocalSeq(origin) != 1 {
+		t.Fatalf("append-only repair = %v, origin %d", err, service.LocalSeq(origin))
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, service = openTarpReceiptTestRuntime(t, dir, config, false)
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		for i, edge := range mutation.Op.GetAddEdges().GetEdges() {
+			key := graphstore.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()}
+			row, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{ContribID: ids[i]})
+			if err != nil || !found || row.Weight != edge.GetWeight() || row.HLC != hlcFromProto(mutation.Hlc) {
+				t.Fatalf("reopened Source %d = %+v/%t/%v", i, row, found, err)
+			}
+		}
+		return nil
+	})
+	if err != nil || service.LocalSeq(origin) != 1 {
+		t.Fatalf("reopened state = %v, origin %d", err, service.LocalSeq(origin))
+	}
+}

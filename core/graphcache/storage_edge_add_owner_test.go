@@ -126,7 +126,7 @@ func TestStoredEdgeAddOwnersPublishOnlyTheirSource(t *testing.T) {
 			if err := write(ownerStage, rejected); !errors.Is(err, rejected) {
 				t.Fatalf("first rejection = %v", err)
 			}
-			if err := ownerStage.RetainStoredEdgeAppend(); err != nil {
+			if err := ownerStage.RetainStoredEdgeAppend(true); err != nil {
 				t.Fatal(err)
 			}
 			owner := ownerStage.StoredEdgeAddOwner()
@@ -170,7 +170,7 @@ func TestStoredEdgeAddOwnersPublishOnlyTheirSource(t *testing.T) {
 				if err := write(stage, rejected); !errors.Is(err, rejected) {
 					t.Fatalf("WAL-only rejection = %v", err)
 				}
-				if err := stage.RetainStoredEdgeAppend(); err != nil {
+				if err := stage.RetainStoredEdgeAppend(true); err != nil {
 					t.Fatal(err)
 				}
 				walOnly := stage.StoredEdgeAddOwner()
@@ -213,7 +213,7 @@ func TestStoredEdgeAddOwnersPublishOnlyTheirSource(t *testing.T) {
 				if err := write(peerStage, rejected); !errors.Is(err, rejected) {
 					t.Fatalf("second rejection = %v", err)
 				}
-				if err := peerStage.RetainStoredEdgeAppend(); err != nil {
+				if err := peerStage.RetainStoredEdgeAppend(true); err != nil {
 					t.Fatal(err)
 				}
 				peerStage.Commit()
@@ -280,7 +280,7 @@ func TestStoredEdgeAddOwnersPublishOnlyTheirSource(t *testing.T) {
 					if err := write(stage, rejected); !errors.Is(err, rejected) {
 						t.Fatalf("third publication rejection = %v", err)
 					}
-					if err := stage.RetainStoredEdgeAppend(); err != nil {
+					if err := stage.RetainStoredEdgeAppend(true); err != nil {
 						t.Fatal(err)
 					}
 					thirdOwner = stage.StoredEdgeAddOwner()
@@ -384,7 +384,7 @@ func TestStoredEdgeAddOwnerRepairsMultipleBucketsAtomically(t *testing.T) {
 				if err := write(stage, rejected); !errors.Is(err, rejected) {
 					t.Fatalf("definite rejection = %v", err)
 				}
-				if err := stage.RetainStoredEdgeAppend(); err != nil {
+				if err := stage.RetainStoredEdgeAppend(true); err != nil {
 					t.Fatal(err)
 				}
 				owner := stage.StoredEdgeAddOwner()
@@ -568,7 +568,7 @@ func TestStoredEdgeAddOwnerAcknowledgesSharedHeaderOnly(t *testing.T) {
 	if err := write(stage, rejected); !errors.Is(err, rejected) {
 		t.Fatal(err)
 	}
-	if err := stage.RetainStoredEdgeAppend(); err != nil {
+	if err := stage.RetainStoredEdgeAppend(true); err != nil {
 		t.Fatal(err)
 	}
 	xOwner := stage.StoredEdgeAddOwner()

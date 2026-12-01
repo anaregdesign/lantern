@@ -94,7 +94,7 @@ func testReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T, existi
 		}); !errors.Is(err, rejected) {
 			t.Fatalf("initial Add %d did not reach the intended rejection: %v", i, err)
 		}
-		if err := stage.RetainStoredEdgeAppend(); err != nil {
+		if err := stage.RetainStoredEdgeAppend(true); err != nil {
 			t.Fatal(err)
 		}
 		owners[i] = stage.StoredEdgeAddOwner()

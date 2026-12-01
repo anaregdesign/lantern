@@ -519,15 +519,18 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppend(ctx context.Context, rows *graph
 }
 
 // RetainStoredEdgeAppend keeps pending Sources in a cold applied-view journal
-// when their WAL write definitely did not publish. The ordinary repair writer
-// and any intervening peer edit see the same applied rows and exact outcomes.
-// The caller must still own the stage and the service publication gate.
-func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend() error {
+// when their WAL write definitely did not publish. scoped enables independent
+// owners when the caller can route exact WAL retries to those owners. The
+// caller must still own the stage and the service publication gate.
+func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 	if tx == nil || tx.closed || tx.stage.storedAppend == nil {
 		return errStorageStageClosed
 	}
 	stage := tx.stage
 	if stage.overlapsStoredOwner {
+		if !scoped {
+			return errStoredEdgeAddNeedsOwner
+		}
 		// Every affected row group remains applied. All owners sharing a
 		// group, including owners of other groups, must repair independently.
 		for _, bucket := range stage.storedAppend.buckets {
@@ -539,7 +542,9 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend() error {
 		stage.storedAppend = nil
 		return nil
 	}
-	stage.captureStoredEdgeAddOwner()
+	if scoped {
+		stage.captureStoredEdgeAddOwner()
+	}
 	for _, retained := range stage.storedAppend.buckets {
 		plan := retained.plan
 		bucket := plan.after
