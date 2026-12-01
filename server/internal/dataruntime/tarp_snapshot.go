@@ -73,6 +73,42 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	return s.runtime.graph.MatchesStorageGeneration(ctx, rows, view)
 }
 
+// coveredWALOnlySnapshotRepairs proves every applied fault has no graph rows,
+// and belongs to an exact peer frontier superseded by the proposed cut.
+// Future unapplied queue entries keep their existing Snapshot watermark and
+// catch-up semantics. The caller holds the serving publication gate.
+func (s *Executor) coveredWALOnlySnapshotRepairs(covers func(hlc.NodeID, uint64, hlc.Timestamp) bool) bool {
+	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() ||
+		s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.storageFault() != nil {
+		return false
+	}
+	owners := 0
+	for origin, queue := range s.pendingMutations {
+		for seq, pending := range queue {
+			if pending.receipt != nil || pending.localReceipt != nil {
+				return false
+			}
+			if !pending.applied && !pending.faulted {
+				continue
+			}
+			add, ok := pending.walOp.(*graphAddEffectEnvelope)
+			if !pending.applied || !pending.faulted || seq != s.origins.LocalSeq(origin)+1 ||
+				!ok || add == nil || add.receiptBearing() || add.GraphMutation() != pending.mutation ||
+				!add.ownedRows.WALOnly() || !covers(origin, seq, hlcFromProto(pending.mutation.GetHlc())) {
+				return false
+			}
+			owners++
+		}
+	}
+	if owners == 0 {
+		return false
+	}
+	if s.snapshotInstallFaulted {
+		owners++ // The detached install owns the other accounted fault.
+	}
+	return s.publicationFaultCount == owners
+}
+
 type preparedTarpGraphSnapshot struct {
 	target         *graphstore.Generation
 	baseGeneration uint64

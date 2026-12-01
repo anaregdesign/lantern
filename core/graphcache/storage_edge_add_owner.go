@@ -67,7 +67,7 @@ func (o *StoredEdgeAddOwner[S, T]) RequiresIsolatedStorage() bool {
 
 // WALOnly reports whether the original accepted outcomes need no graph rows.
 func (o *StoredEdgeAddOwner[S, T]) WALOnly() bool {
-	return o != nil && len(o.buckets) == 0
+	return o != nil && len(o.buckets) == 0 && len(o.endpoints) == 0
 }
 
 func (r *pendingStoredEdgeReader[S, T]) requiresOwnedStorage() bool {

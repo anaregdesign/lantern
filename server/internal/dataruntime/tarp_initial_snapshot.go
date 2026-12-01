@@ -2,11 +2,13 @@ package dataruntime
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/replication"
@@ -26,6 +28,13 @@ type initialTarpGraphSnapshot struct {
 	vertexMerge        *graphcache.VertexGraphSnapshot[string, *pb.Vertex]
 	coldBase           *graphcache.ColdVertexSnapshotBase
 	graph              *graphcache.GraphCache[string, *pb.Vertex]
+	header             *pb.SnapshotHeader
+	supersedesWALOnly  bool
+}
+
+func (i *initialTarpGraphSnapshot) coversPendingAdd(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
+	return i.header.GetCutoffSeqPerOrigin()[hex.EncodeToString(origin[:])] >= seq &&
+		!hlcFromProto(i.header.GetCutoffHlc()).Less(stamp)
 }
 
 // certifyColdBase runs without the serving Snapshot fence. The final
@@ -153,6 +162,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		vertexDeadline: source.EarliestVertexDeadline(), edgeSourceDeadline: source.EarliestEdgeSourceDeadline(),
 		tombstones: source.HasTombstones(), rows: rows,
 		seededMerge: source.SupportsSeededMerge(),
+		header:      header,
 	}
 	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
 		return false, nil, err
