@@ -283,7 +283,7 @@ func (owners StoredEdgeResetBatch[S, T]) StoragePublished() {
 }
 
 // TryApplyStoredEdgePutOverPending applies live and born-expired Puts to
-// distinct existing buckets whose pending Adds own their exact rows.
+// distinct existing buckets when at least one has independently owned Adds.
 // All plans use one committed cut. A nil batch declines before application.
 func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
@@ -302,6 +302,7 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(
 	now := c.applicationTime()
 	seen := make(map[EdgeKey[S]]struct{}, len(items))
 	plans := make([]plannedStoredEdgeReset[S, T], 0, len(items))
+	hasPendingAdds := false
 	for _, item := range items {
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
 		if item.DerivedAggregate {
@@ -321,10 +322,14 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(
 		if err != nil || plan.reader == nil {
 			return nil, nil, errors.Join(err, view.Close())
 		}
+		hasPendingAdds = hasPendingAdds || len(plan.reader.sources) != 0
 		plans = append(plans, plan)
 	}
 	if err := errors.Join(ctx.Err(), view.Close()); err != nil {
 		return nil, nil, err
+	}
+	if !hasPendingAdds {
+		return nil, nil, nil
 	}
 	owners := make(StoredEdgeResetBatch[S, T], len(plans))
 	outcomes := make([]PutOutcome, len(plans))
@@ -359,6 +364,7 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(
 	}
 	seen := make(map[EdgeKey[S]]struct{}, len(keys))
 	plans := make([]plannedStoredEdgeReset[S, T], 0, len(keys))
+	hasPendingAdds := false
 	for _, key := range keys {
 		if _, duplicate := seen[key]; duplicate {
 			return nil, view.Close()
@@ -368,10 +374,14 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(
 		if err != nil || plan.reader == nil {
 			return nil, errors.Join(err, view.Close())
 		}
+		hasPendingAdds = hasPendingAdds || len(plan.reader.sources) != 0
 		plans = append(plans, plan)
 	}
 	if err := errors.Join(ctx.Err(), view.Close()); err != nil {
 		return nil, err
+	}
+	if !hasPendingAdds {
+		return nil, nil
 	}
 	owners := make(StoredEdgeResetBatch[S, T], len(plans))
 	for i, plan := range plans {
@@ -424,11 +434,32 @@ func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
 	}
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
-	pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
-	if !ok || !bucket.cold || pending.created || pending.pruneExpired || pending.reset != nil ||
-		pending.base.store != c.storage || pending.base.key != graphstore.EdgeKey[S](key) ||
-		pending.header != (graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}) ||
-		now.Before(pending.appliedAt) || len(pending.sources) == 0 || len(pending.sources) != len(bucket.changes) {
+	if !bucket.cold {
+		return plan, nil
+	}
+	physicalKey := graphstore.EdgeKey[S](key)
+	header := graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}
+	var pending *pendingStoredEdgeReader[S, T]
+	switch reader := bucket.reader.(type) {
+	case *pendingStoredEdgeReader[S, T]:
+		if reader.created || reader.pruneExpired || reader.reset != nil ||
+			reader.header != header || now.Before(reader.appliedAt) ||
+			len(reader.sources) == 0 || len(reader.sources) != len(bucket.changes) {
+			return plan, nil
+		}
+		pending = reader
+	case *storedEdgeReader[S, T]:
+		if len(bucket.changes) != 0 {
+			return plan, nil
+		}
+		pending = &pendingStoredEdgeReader[S, T]{
+			base: reader, generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
+			header: header, appliedAt: now,
+		}
+	default:
+		return plan, nil
+	}
+	if pending.base.store != c.storage || pending.base.key != physicalKey {
 		return plan, nil
 	}
 	for _, row := range pending.sources {
@@ -453,6 +484,9 @@ func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[
 	bucket.mu.Lock()
 	next.reset.cache = c
 	bucket.reader = next
+	if bucket.changes == nil {
+		bucket.changes = make(sourceChanges, 1)
+	}
 	bucket.changes[graphstore.SourceID{}] = sourceChange{source: next.reset.after.reset.row, deleted: !next.reset.effect.replacement.present}
 	bucket.stored, bucket.storedSummaryInvalid = plan.summary, false
 	bucket.sum, bucket.minExp, bucket.lastFlushLen = plan.summary.Weight, plan.summary.Earliest, plan.summary.Count

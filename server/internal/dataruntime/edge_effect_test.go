@@ -1683,11 +1683,13 @@ func TestGraphOnlyAddInReceiptRuntimeKeepsTheSupportedRepairWriter(t *testing.T)
 }
 
 func TestGraphOnlyPeerResetBatchKeepsIndependentPendingAddRows(t *testing.T) {
-	t.Run("Put", func(t *testing.T) { checkGraphOnlyPeerResetBatch(t, false) })
-	t.Run("Delete", func(t *testing.T) { checkGraphOnlyPeerResetBatch(t, true) })
+	t.Run("Put", func(t *testing.T) { checkGraphOnlyPeerResetBatch(t, false, 2) })
+	t.Run("Delete", func(t *testing.T) { checkGraphOnlyPeerResetBatch(t, true, 2) })
+	t.Run("PutMixed", func(t *testing.T) { checkGraphOnlyPeerResetBatch(t, false, 1) })
+	t.Run("DeleteMixed", func(t *testing.T) { checkGraphOnlyPeerResetBatch(t, true, 1) })
 }
 
-func checkGraphOnlyPeerResetBatch(t *testing.T, deleting bool) {
+func checkGraphOnlyPeerResetBatch(t *testing.T, deleting bool, pendingBuckets int) {
 	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	rt, service := newStagedGraphFirstVertexRuntime(t, dir)
@@ -1711,8 +1713,15 @@ func checkGraphOnlyPeerResetBatch(t *testing.T, deleting bool) {
 		t.Fatal(err)
 	}
 	addBatch := add(addOrigin, 40, 5, pending)
+	adds := addBatch.GetOp().GetAddEdges()
+	adds.Edges = adds.Edges[:pendingBuckets]
+	adds.ContribIds = adds.ContribIds[:pendingBuckets]
+	addOutcomes := make([]graphcache.EdgeAddOutcome, pendingBuckets)
+	for i := range addOutcomes {
+		addOutcomes[i] = graphcache.EdgeAddOutcome{Accepted: true, Effective: 9}
+	}
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject the Add batch")}
-	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 9}, {Accepted: true, Effective: 9}}, rejected)
+	restore := rejectStoredAddStage(t, rt, addOutcomes, rejected)
 	err := service.ApplyMutation(ctx, addBatch)
 	restore()
 	if !errors.Is(err, rejected) || service.LocalSeq(addOrigin) != 0 {
@@ -1769,7 +1778,7 @@ func checkGraphOnlyPeerResetBatch(t *testing.T, deleting bool) {
 					id      graphcache.ContribID
 					weight  float32
 					present bool
-				}{{initial, 3, true}, {pending, 5, addStored}, {graphcache.ContribID{}, 1, !putStored}} {
+				}{{initial, 3, true}, {pending, 5, addStored && i < pendingBuckets}, {graphcache.ContribID{}, 1, !putStored}} {
 					if expected.id.IsZero() && putStored && i == 0 && !deleting {
 						expected.weight, expected.present = 7, true
 					}
