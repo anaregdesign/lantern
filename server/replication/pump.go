@@ -850,6 +850,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if err != nil {
 				return SnapshotInstallResult{}, err
 			}
+			if initial != nil {
+				initial.edgeTombstone(marker.GetTail(), marker.GetHead())
+			}
 			if publish {
 				i.snap.ApplySnapshotEdgeTombstoneHLC(marker.GetTail(), marker.GetHead(), ts, exp)
 			}

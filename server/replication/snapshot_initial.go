@@ -45,11 +45,13 @@ func (s *InitialGraphSnapshotSource) EarliestDeadline() time.Time { return s.ear
 func (s *InitialGraphSnapshotSource) VertexOnly() bool { return s.graph.vertexOnly() }
 
 // ProtectedEdges reports that incoming Edge effects consist of ordered
-// barriers and protected live Sources with any Reset first.
+// barriers, tombstones and protected live Sources with any Reset first.
 func (s *InitialGraphSnapshotSource) ProtectedEdges() bool { return s.protectedEdges }
 
-// HasVertexTombstones selects the Vertex merge even on an empty receiver.
-func (s *InitialGraphSnapshotSource) HasVertexTombstones() bool { return s.graph.VertexTombstones != 0 }
+// HasTombstones selects the causal merge even on an empty receiver.
+func (s *InitialGraphSnapshotSource) HasTombstones() bool {
+	return s.graph.VertexTombstones != 0 || s.graph.EdgeTombstones != 0
+}
 
 func (c SnapshotGraphCounts) vertexOnly() bool {
 	return c != (SnapshotGraphCounts{}) &&
@@ -72,6 +74,7 @@ func (s *InitialGraphSnapshotSource) Replay(
 	vertexBarrier func(graphcache.SnapshotVertexCausalBarrier[string]) error,
 	edgeBarrier func(graphcache.SnapshotEdgeCausalBarrier[string]) error,
 	vertexTombstone func(graphcache.SnapshotVertexTombstone[string]) error,
+	edgeTombstone func(graphcache.SnapshotEdgeTombstone[string]) error,
 	vertex func(graphcache.SnapshotVertex[string, *pb.Vertex]) error,
 	edge func(graphcache.EdgeKey[string], bool, func(func(graphcache.SnapshotContribution) error) error) error,
 ) error {
@@ -79,7 +82,7 @@ func (s *InitialGraphSnapshotSource) Replay(
 		return err
 	}
 	if s.started || s.stage.index != 0 || s.stage.file == nil ||
-		vertexBarrier == nil || edgeBarrier == nil || vertexTombstone == nil || vertex == nil || edge == nil {
+		vertexBarrier == nil || edgeBarrier == nil || vertexTombstone == nil || edgeTombstone == nil || vertex == nil || edge == nil {
 		return snapshotProtocolError("invalid initial graph replay")
 	}
 	s.started = true
@@ -109,6 +112,14 @@ func (s *InitialGraphSnapshotSource) Replay(
 			marker := e.VertexTombstone
 			if err := vertexTombstone(graphcache.SnapshotVertexTombstone[string]{
 				Key: marker.GetKey(), HLC: snapshotHLC(marker.GetHlc()), Expiration: prototime.Expiration(marker.GetExpiration()),
+			}); err != nil {
+				return err
+			}
+		case *pb.SnapshotResponse_EdgeTombstone:
+			marker := e.EdgeTombstone
+			if err := edgeTombstone(graphcache.SnapshotEdgeTombstone[string]{
+				Tail: marker.GetTail(), Head: marker.GetHead(),
+				HLC: snapshotHLC(marker.GetHlc()), Expiration: prototime.Expiration(marker.GetExpiration()),
 			}); err != nil {
 				return err
 			}
@@ -175,6 +186,7 @@ type initialGraphSnapshotEligibility struct {
 	lastVertexBarrier string
 	lastEdgeBarrier   graphcache.EdgeKey[string]
 	lastVertexD4      string
+	lastEdgeD4        graphcache.EdgeKey[string]
 	lastVertex        string
 	earliestDeadline  time.Time
 	ineligible        bool
@@ -184,13 +196,12 @@ type initialGraphSnapshotEligibility struct {
 func (s *initialGraphSnapshotEligibility) eligible(capture SnapshotInstallResult) bool {
 	counts := capture.Graph
 	return !s.ineligible && capture.Header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
-		(counts.VertexTombstones == 0 || counts.vertexOnly() || s.protectedEdges(counts)) &&
-		counts.EdgeTombstones == 0 && counts.EdgeContributionTombstones == 0
+		(counts.VertexTombstones == 0 && counts.EdgeTombstones == 0 || counts.vertexOnly() || s.protectedEdges(counts)) &&
+		counts.EdgeContributionTombstones == 0
 }
 
 func (s *initialGraphSnapshotEligibility) protectedEdges(counts SnapshotGraphCounts) bool {
-	return !s.unsupportedEdge && (counts.Edges != 0 || counts.EdgeCausalBarriers != 0) &&
-		counts.EdgeTombstones == 0 && counts.EdgeContributionTombstones == 0
+	return !s.unsupportedEdge && (counts.Edges != 0 || counts.EdgeCausalBarriers != 0 || counts.EdgeTombstones != 0)
 }
 
 func (s *initialGraphSnapshotEligibility) vertexTombstone(key string) {
@@ -216,6 +227,15 @@ func (s *initialGraphSnapshotEligibility) edgeBarrier(tail, head string) {
 		return
 	}
 	s.lastEdgeBarrier = graphcache.EdgeKey[string]{Tail: tail, Head: head}
+}
+
+func (s *initialGraphSnapshotEligibility) edgeTombstone(tail, head string) {
+	last := s.lastEdgeD4
+	if tail < last.Tail || tail == last.Tail && head <= last.Head {
+		s.ineligible = true
+		return
+	}
+	s.lastEdgeD4 = graphcache.EdgeKey[string]{Tail: tail, Head: head}
 }
 
 func (s *initialGraphSnapshotEligibility) expiration(deadline time.Time) {

@@ -18,7 +18,7 @@ type initialTarpGraphSnapshot struct {
 	at          time.Time
 	deadline    time.Time
 	vertexOnly  bool
-	vertexD4    bool
+	tombstones  bool
 	seededMerge bool
 	rows        *graphstore.Rows[string, *pb.Vertex]
 	target      *graphstore.Generation
@@ -64,7 +64,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB)
 		return err
 	}
 	empty, err := view.Rows().EmptyGraph(ctx)
-	eligible := empty && (!expired || i.vertexD4)
+	eligible := empty && (!expired || i.tombstones)
 	var cold *graphcache.ColdVertexSnapshotBase
 	if err == nil && !empty && i.seededMerge {
 		if i.coldBase.Matches(view) {
@@ -83,7 +83,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB)
 	if err != nil {
 		return err
 	}
-	if empty && !i.vertexD4 {
+	if empty && !i.tombstones {
 		i.stage, eligible, err = graphcache.BeginInitialGraphSnapshot(ctx, i.rows, target, i.at)
 	} else {
 		i.vertexMerge, eligible, err = graphcache.BeginVertexGraphSnapshot(ctx, i.rows, target, i.at, cold)
@@ -105,6 +105,7 @@ func (i *initialTarpGraphSnapshot) replay(
 	if i.vertexMerge == nil {
 		if err := source.Replay(i.stage.VertexCausalBarrier, i.stage.EdgeCausalBarrier,
 			func(graphcache.SnapshotVertexTombstone[string]) error { return graphstore.ErrInvalidRow },
+			func(graphcache.SnapshotEdgeTombstone[string]) error { return graphstore.ErrInvalidRow },
 			i.stage.Vertex, i.stage.Edge); err != nil {
 			return err
 		}
@@ -117,6 +118,7 @@ func (i *initialTarpGraphSnapshot) replay(
 		i.vertexMerge.VertexCausalBarrier,
 		i.vertexMerge.EdgeCausalBarrier,
 		i.vertexMerge.VertexTombstone,
+		i.vertexMerge.EdgeTombstone,
 		i.vertexMerge.Vertex,
 		i.vertexMerge.ProtectedEdge,
 	)
@@ -149,7 +151,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	}
 	initial := &initialTarpGraphSnapshot{
 		deadline: source.EarliestDeadline(), vertexOnly: source.VertexOnly(),
-		vertexD4: source.HasVertexTombstones(), rows: rows,
+		tombstones: source.HasTombstones(), rows: rows,
 		seededMerge: source.VertexOnly() || source.ProtectedEdges(),
 	}
 	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {

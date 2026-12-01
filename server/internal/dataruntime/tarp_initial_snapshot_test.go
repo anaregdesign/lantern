@@ -49,6 +49,123 @@ func (p *initialSnapshotTargetProbe) InstallInitialGraphSnapshot(ctx context.Con
 	return installed, searchErr, err
 }
 
+func TestTarpEdgeTombstoneSnapshotMergesAndReopens(t *testing.T) {
+	ctx := t.Context()
+	sourceID, targetID := hlc.NodeID{1}, hlc.NodeID{2}
+	source, writer := openTarpTestRuntime(t, filepath.Join(t.TempDir(), "source"), 8)
+	writer.WithTombstoneTTL(time.Hour)
+	targetDir := filepath.Join(t.TempDir(), "target")
+	openTarget := func() (*ServingRuntime, *Executor) {
+		return openTarpTestGraph(t, targetDir, 8, targetID, graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0))
+	}
+	target, receiver := openTarget()
+	if _, err := receiver.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "head", Weight: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tail := range []string{"a", "z"} {
+		if _, err := writer.DeleteEdge(ctx, &pb.DeleteEdgeRequest{Tail: tail, Head: "head"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := receiver.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "head", Weight: 7}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget()
+	sink := new(snapshotFrameSink)
+	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
+		t.Fatal(err)
+	}
+	var markers []int
+	for i, frame := range sink.frames {
+		if frame.GetEdgeTombstone() != nil {
+			markers = append(markers, i)
+		}
+	}
+	if len(markers) != 2 || sink.frames[markers[0]].GetEdgeTombstone().GetTail() != "a" ||
+		sink.frames[markers[1]].GetEdgeTombstone().GetTail() != "z" {
+		t.Fatalf("expected ordered Edge D4 frames, got %+v", sink.frames)
+	}
+	old, err := target.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "head"}
+	edgeD4 := func(tail string) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: tail, Head: "head"}
+	}
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
+	install := func(wantDirect bool) {
+		t.Helper()
+		probe := &initialSnapshotTargetProbe{Executor: receiver}
+		installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+		if result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil ||
+			probe.installed != wantDirect || result.Graph.EdgeTombstones != 2 {
+			t.Fatalf("Edge tombstone Snapshot = %+v, direct=%t, err=%v", result, probe.installed, err)
+		}
+	}
+	install(true)
+	if header, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || !found || header.HLC == (hlc.Timestamp{}) {
+		t.Fatalf("old cut lost the reset header: %+v/%t/%v", header, found, err)
+	}
+	if _, found, err := rows.GetFloor(old.Snapshot, old.Generation, edgeD4(key.Tail)); err != nil || found {
+		t.Fatalf("old cut contains published D4: %t/%v", found, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		edge, err := receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head})
+		if err != nil || edge.GetEdge().GetWeight() != 7 || receiver.LocalSeq(sourceID) != 2 || receiver.LocalSeq(targetID) != 2 {
+			t.Fatalf("surviving Add = %v/%v, origins=%d/%d", edge, err, receiver.LocalSeq(sourceID), receiver.LocalSeq(targetID))
+		}
+		if err := target.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			header, found, err := rows.GetEdge(snap, gen, key)
+			if err != nil || !found || header.HLC != (hlc.Timestamp{}) {
+				t.Fatalf("surviving header HLC = %+v/%t/%v", header, found, err)
+			}
+			for _, i := range markers {
+				marker := sink.frames[i].GetEdgeTombstone()
+				got, found, err := rows.GetFloor(snap, gen, edgeD4(marker.GetTail()))
+				if err != nil || !found || got.HLC != hlcFromProto(marker.GetHlc()) || !got.Expiration.Equal(marker.GetExpiration().AsTime()) {
+					t.Fatalf("retained Edge D4 = %+v/%t/%v, want %v", got, found, err, marker)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget()
+	check()
+	sink.frames[markers[0]], sink.frames[markers[1]] = sink.frames[markers[1]], sink.frames[markers[0]]
+	install(false)
+	check()
+}
+
 func TestTarpInitialGraphSnapshotPublishesColdCutAndReopens(t *testing.T) {
 	ctx := t.Context()
 	const tail, head = "a", "z"

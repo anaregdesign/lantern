@@ -11,6 +11,165 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestVertexGraphSnapshotMergesEdgeTombstoneWitnesses(t *testing.T) {
+	ctx := t.Context()
+	open := func() *graphstore.DB {
+		t.Helper()
+		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return db
+	}
+	db := open()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-time.Minute)
+	expires := now.Add(time.Hour)
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall, NodeID: hlc.NodeID{2}} }
+	edge := func(tail string) EdgeKey[string] { return EdgeKey[string]{Tail: tail, Head: "head"} }
+	floor := func(kind graphstore.FloorKind, tail string) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: kind, Tail: tail, Head: "head"}
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, init := range []struct {
+			tail string
+			wall int64
+		}{{"elapsed-incoming", 3}, {"elapsed-prior", 4}, {"keep-suffix", 7}, {"newer-reset", 15}} {
+			row := graphstore.Source{Weight: 1, HLC: stamp(init.wall), Expiration: expires}
+			if err := putTestResetEdge(rows, w, gen, edge(init.tail), graphstore.Edge{HLC: row.HLC}, row); err != nil {
+				return err
+			}
+		}
+		for i := range 600 {
+			id := graphstore.SourceID{ContribID: ContribID{1}}
+			binary.BigEndian.PutUint64(id.ContribID[16:], uint64(i))
+			if err := rows.ReplaceSource(w, gen, edge("keep-suffix"), id, nil,
+				&graphstore.Source{Weight: 2, HLC: stamp(9), Expiration: expires}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			rows.ReplaceSource(w, gen, edge("keep-suffix"), graphstore.SourceID{ContribID: ContribID{2}}, nil,
+				&graphstore.Source{Weight: 3, HLC: stamp(30), Expiration: expires}),
+			rows.PutFloor(w, gen, floor(graphstore.EdgeTombstone, "elapsed-prior"), graphstore.Floor{HLC: stamp(99), Expiration: now}),
+			rows.PutFloor(w, gen, floor(graphstore.EdgeTombstone, "equal-shortens"), graphstore.Floor{HLC: stamp(20), Expiration: expires}),
+			rows.PutFloor(w, gen, floor(graphstore.EdgeTombstone, "equal-retains"), graphstore.Floor{HLC: stamp(20), Expiration: expires}),
+			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	restore := func() *GraphCache[string, string] {
+		t.Helper()
+		c := NewGraphCacheWithStaging[string, string](0)
+		c.RetainDanglingEdgeHistory()
+		c.applicationClock = func() time.Time { return now.Add(-time.Second) }
+		if err := c.RestoreStorage(ctx, rows, old); err != nil {
+			t.Fatal(err)
+		}
+		c.applicationClock = func() time.Time { return now }
+		return c
+	}
+	live, replay := restore(), restore()
+	proof, err := live.CertifyColdVertexSnapshotBase(ctx, rows, old)
+	if err != nil || proof == nil {
+		t.Fatalf("cold Edge D4 proof = %v/%v", proof, err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	stage, eligible, err := BeginVertexGraphSnapshot(ctx, rows, target, now, proof)
+	if err != nil || !eligible {
+		t.Fatalf("Edge D4 base eligible=%t: %v", eligible, err)
+	}
+	defer func() {
+		if err := stage.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := stage.Seed(live); err != nil {
+		t.Fatal(err)
+	}
+	for _, init := range []struct {
+		tail string
+		wall int64
+	}{{"barrier-newer", 12}, {"equal-barrier", 12}, {"keep-suffix", 8}} {
+		barrier := SnapshotEdgeCausalBarrier[string]{Tail: init.tail, Head: "head", HLC: stamp(init.wall)}
+		if err := stage.EdgeCausalBarrier(barrier); err != nil {
+			t.Fatal(err)
+		}
+		replay.ApplyEdgeCausalBarrierHLC(barrier.Tail, barrier.Head, barrier.HLC)
+	}
+	for _, test := range []struct {
+		tail string
+		wall int64
+		exp  time.Time
+	}{
+		{"barrier-newer", 10, expires},
+		{"elapsed-incoming", 30, now},
+		{"elapsed-prior", 10, expires},
+		{"equal-barrier", 12, expires},
+		{"equal-retains", 20, expires.Add(time.Hour)},
+		{"equal-shortens", 20, expires.Add(-time.Minute)},
+		{"keep-suffix", 12, expires},
+		{"newer-reset", 10, expires},
+	} {
+		marker := SnapshotEdgeTombstone[string]{Tail: test.tail, Head: "head", HLC: stamp(test.wall), Expiration: test.exp}
+		if err := stage.EdgeTombstone(marker); err != nil {
+			t.Fatal(err)
+		}
+		replay.ApplySnapshotEdgeTombstoneHLC(marker.Tail, marker.Head, marker.HLC, marker.Expiration)
+	}
+	if err := stage.ProtectedEdge(edge("keep-suffix"), true, func(visit func(SnapshotContribution) error) error {
+		for i, wall := range []int64{12, 13} {
+			id := ContribID{3, byte(i)}
+			row := SnapshotContribution{Weight: 4, HLC: stamp(wall), Expiration: expires, ContribID: id}
+			if err := visit(row); err != nil {
+				return err
+			}
+			replay.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{{Tail: "keep-suffix", Head: "head",
+				Weight: row.Weight, Expiration: row.Expiration, ContribID: row.ContribID, NoEndpointCreation: true}}, row.HLC)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	want, err := open().BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer want.Abort()
+	if err := replay.WriteStorageGeneration(ctx, rows, want); err != nil {
+		t.Fatal(err)
+	}
+	assertVertexSnapshotRowsMatch(t, target, want)
+}
+
 func TestVertexGraphSnapshotMergesProtectedResetAndEdgeBarriers(t *testing.T) {
 	ctx := t.Context()
 	open := func() *graphstore.DB {

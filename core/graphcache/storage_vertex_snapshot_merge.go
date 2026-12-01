@@ -59,9 +59,11 @@ type VertexGraphSnapshot[S ~string, T any] struct {
 
 	coldBase        bool
 	elapsedVertexD4 bool
+	elapsedEdgeD4   bool
 	lastBarrier     S
 	lastEdgeBarrier EdgeKey[S]
 	lastTombstone   S
+	lastEdgeD4      EdgeKey[S]
 	lastVertex      S
 	edges           bool
 	seeded          bool
@@ -141,12 +143,14 @@ func (s *VertexGraphSnapshot[S, T]) Seed(live *GraphCache[S, T]) (err error) {
 			return err
 		}
 		live := cache.IsLiveAt(entry.Floor.Expiration, s.now)
-		if !live && entry.Key.Kind == graphstore.VertexTombstone {
+		vertexD4, edgeD4 := entry.Key.Kind == graphstore.VertexTombstone, entry.Key.Kind == graphstore.EdgeTombstone
+		if !live {
 			// An elapsed high stamp still affects tombstone replacement.
-			// Preserve it until all incoming Vertex effects have run.
-			s.elapsedVertexD4 = true
+			// Preserve that witness until replay has finished.
+			s.elapsedVertexD4 = s.elapsedVertexD4 || vertexD4
+			s.elapsedEdgeD4 = s.elapsedEdgeD4 || edgeD4
 		}
-		if live || entry.Key.Kind == graphstore.VertexTombstone {
+		if live || vertexD4 || edgeD4 {
 			s.batch.Check(s.rows.PutFloor(s.batch, gen, entry.Key, entry.Floor))
 			if err := s.batch.Err(); err != nil {
 				return err
@@ -225,7 +229,8 @@ func (s *VertexGraphSnapshot[S, T]) VertexCausalBarrier(barrier SnapshotVertexCa
 	if s.failure != nil {
 		return s.failure
 	}
-	if !s.seeded || s.finished || s.edges || s.lastEdgeBarrier != (EdgeKey[S]{}) || s.lastTombstone != "" || s.lastVertex != "" ||
+	if !s.seeded || s.finished || s.edges || s.lastEdgeBarrier != (EdgeKey[S]{}) || s.lastTombstone != "" ||
+		s.lastEdgeD4 != (EdgeKey[S]{}) || s.lastVertex != "" ||
 		barrier.Key <= s.lastBarrier || barrier.HLC == (hlc.Timestamp{}) {
 		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot barrier", graphstore.ErrInvalidRow))
 	}
@@ -239,7 +244,7 @@ func (s *VertexGraphSnapshot[S, T]) VertexTombstone(marker SnapshotVertexTombsto
 	if s.failure != nil {
 		return s.failure
 	}
-	if !s.seeded || s.finished || s.edges || s.lastVertex != "" || marker.Key <= s.lastTombstone ||
+	if !s.seeded || s.finished || s.edges || s.lastVertex != "" || s.lastEdgeD4 != (EdgeKey[S]{}) || marker.Key <= s.lastTombstone ||
 		marker.HLC == (hlc.Timestamp{}) || marker.Expiration.IsZero() {
 		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot tombstone", graphstore.ErrInvalidRow))
 	}
@@ -350,25 +355,34 @@ func (s *VertexGraphSnapshot[S, T]) Finish() error {
 		return err
 	}
 	if s.elapsedVertexD4 {
-		if err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
-			for entry, err := range s.rows.Recovery(staged).FloorsOfKind(s.ctx, graphstore.VertexTombstone) {
-				if err != nil {
-					return err
-				}
-				if !s.now.Before(entry.Floor.Expiration) {
-					s.batch.Check(s.rows.DeleteFloor(s.batch, s.batch.ID(), entry.Key))
-					if err := s.batch.Err(); err != nil {
-						return err
-					}
-				}
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-		if err := s.batch.Flush(); err != nil {
+		if err := s.sweepElapsedTombstones(graphstore.VertexTombstone); err != nil {
 			return err
 		}
 	}
+	if s.elapsedEdgeD4 {
+		if err := s.sweepElapsedTombstones(graphstore.EdgeTombstone); err != nil {
+			return err
+		}
+	}
+	if err := s.batch.Flush(); err != nil {
+		return err
+	}
 	return s.target.BuildTopologyStats(s.ctx)
+}
+
+func (s *VertexGraphSnapshot[S, T]) sweepElapsedTombstones(kind graphstore.FloorKind) error {
+	return s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
+		for entry, err := range s.rows.Recovery(staged).FloorsOfKind(s.ctx, kind) {
+			if err != nil {
+				return err
+			}
+			if !s.now.Before(entry.Floor.Expiration) {
+				s.batch.Check(s.rows.DeleteFloor(s.batch, s.batch.ID(), entry.Key))
+				if err := s.batch.Err(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }

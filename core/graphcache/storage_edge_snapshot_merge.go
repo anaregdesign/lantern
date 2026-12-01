@@ -57,13 +57,33 @@ func (s *VertexGraphSnapshot[S, T]) retireEdgeSources(
 	return retained, s.ctx.Err()
 }
 
+func (s *VertexGraphSnapshot[S, T]) keepEdgeSuffix(
+	recovery graphstore.RecoveryRows[S, T], edge graphstore.EdgeKey[S], cut seededEdgeCut, cutoff, watermark hlc.Timestamp,
+) error {
+	if !cut.present {
+		return s.batch.Err()
+	}
+	retained, err := s.retireEdgeSources(recovery, edge, cut.header, cutoff)
+	if err != nil {
+		return err
+	}
+	gen := s.batch.ID()
+	if retained {
+		cut.header.HLC = watermark
+		s.batch.Check(s.rows.UpdateEdge(s.batch, gen, edge, cut.header))
+	} else {
+		s.batch.Check(s.rows.DeleteEdge(s.batch, gen, edge))
+	}
+	return s.batch.Err()
+}
+
 // EdgeCausalBarrier merges an ordered permanent Edge floor before live rows.
 func (s *VertexGraphSnapshot[S, T]) EdgeCausalBarrier(barrier SnapshotEdgeCausalBarrier[S]) error {
 	if s.failure != nil {
 		return s.failure
 	}
 	last := s.lastEdgeBarrier
-	if !s.seeded || s.finished || s.edges || s.lastTombstone != "" || s.lastVertex != "" ||
+	if !s.seeded || s.finished || s.edges || s.lastTombstone != "" || s.lastEdgeD4 != (EdgeKey[S]{}) || s.lastVertex != "" ||
 		barrier.Tail == "" || barrier.Head == "" || barrier.HLC == (hlc.Timestamp{}) ||
 		barrier.Tail < last.Tail || barrier.Tail == last.Tail && barrier.Head <= last.Head {
 		return s.latch(fmt.Errorf("%w: unordered seeded Edge Snapshot barrier", graphstore.ErrInvalidRow))
@@ -83,19 +103,49 @@ func (s *VertexGraphSnapshot[S, T]) EdgeCausalBarrier(barrier SnapshotEdgeCausal
 			key.Kind = graphstore.EdgeTombstone
 			s.batch.Check(s.rows.DeleteFloor(s.batch, gen, key))
 		}
-		if cut.present {
-			retained, err := s.retireEdgeSources(recovery, edge, cut.header, barrier.HLC)
-			if err != nil {
-				return err
-			}
-			if retained {
-				cut.header.HLC = barrier.HLC
-				s.batch.Check(s.rows.UpdateEdge(s.batch, gen, edge, cut.header))
-			} else {
-				s.batch.Check(s.rows.DeleteEdge(s.batch, gen, edge))
-			}
+		return s.keepEdgeSuffix(recovery, edge, cut, barrier.HLC, barrier.HLC)
+	})
+	return s.latch(err)
+}
+
+// EdgeTombstone replays an ordered Delete with its original retention deadline.
+func (s *VertexGraphSnapshot[S, T]) EdgeTombstone(marker SnapshotEdgeTombstone[S]) error {
+	if s.failure != nil {
+		return s.failure
+	}
+	last := s.lastEdgeD4
+	if !s.seeded || s.finished || s.edges || s.lastVertex != "" || marker.Tail == "" || marker.Head == "" ||
+		marker.Tail < last.Tail || marker.Tail == last.Tail && marker.Head <= last.Head ||
+		marker.HLC == (hlc.Timestamp{}) || marker.Expiration.IsZero() {
+		return s.latch(fmt.Errorf("%w: unordered seeded Edge Snapshot tombstone", graphstore.ErrInvalidRow))
+	}
+	if last == (EdgeKey[S]{}) && s.lastEdgeBarrier != (EdgeKey[S]{}) {
+		if err := s.batch.Flush(); err != nil {
+			return s.latch(err)
 		}
-		return s.batch.Err()
+	}
+	edge := graphstore.EdgeKey[S]{Tail: marker.Tail, Head: marker.Head}
+	s.lastEdgeD4 = EdgeKey[S](edge)
+	if !s.now.Before(marker.Expiration) {
+		return s.latch(s.ctx.Err())
+	}
+	err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
+		recovery := s.rows.Recovery(staged)
+		cut, err := readSeededEdgeCut(recovery, edge)
+		if err != nil || cut.state.transition(deleteWrite, marker.HLC, s.now) != installDelete {
+			return err
+		}
+		gen := s.batch.ID()
+		key := graphstore.FloorKey[S]{Tail: edge.Tail, Head: edge.Head}
+		if next, changed := cut.state.tombstone.replace(marker.HLC, marker.Expiration); changed {
+			key.Kind = graphstore.EdgeTombstone
+			s.batch.Check(storeFloor(s.rows, s.batch, gen, key, next))
+		}
+		if cut.state.barrier != (hlc.Timestamp{}) {
+			key.Kind = graphstore.EdgeBarrier
+			s.batch.Check(s.rows.DeleteFloor(s.batch, gen, key))
+		}
+		return s.keepEdgeSuffix(recovery, edge, cut, marker.HLC, hlc.Timestamp{})
 	})
 	return s.latch(err)
 }
