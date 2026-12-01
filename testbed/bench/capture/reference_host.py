@@ -204,16 +204,73 @@ def preflight(storage, profile=LOCAL_NVME):
     return result
 
 
+def peak_storage_plan(storage, components):
+    """Charge additional coexisting bytes once per component on its filesystem."""
+    path_devices = {}
+    filesystems = {}
+    for sample in storage:
+        device = sample["major_minor"]
+        path_devices[sample["path"]] = device
+        # Keep the signed limit so a full filesystem also refuses zero growth.
+        headroom = sample["usable_bytes"] * 4 // 5 - sample["used_bytes"]
+        volume = filesystems.setdefault(device, {
+            "major_minor": device,
+            "filesystem": sample["filesystem"],
+            "paths": [],
+            "headroom_bytes": headroom,
+            "planned_growth_bytes": 0,
+        })
+        volume["headroom_bytes"] = min(volume["headroom_bytes"], headroom)
+        if sample["path"] not in volume["paths"]:
+            volume["paths"].append(sample["path"])
+
+    plan = {"components": [], "filesystems": list(filesystems.values()), "problems": []}
+    for name, path, size in components:
+        device = path_devices.get(path)
+        plan["components"].append({"name": name, "path": path, "bytes": size, "major_minor": device})
+        if device is None:
+            plan["problems"].append(f"peak growth for {name} has no storage sample for {path}")
+        else:
+            filesystems[device]["planned_growth_bytes"] += size
+
+    for volume in plan["filesystems"]:
+        remaining = volume["headroom_bytes"] - volume["planned_growth_bytes"]
+        volume["headroom_after_peak_bytes"] = remaining
+        if remaining < 0:
+            plan["problems"].append(
+                f"filesystem {volume['major_minor']} would exceed 80% usable capacity by {-remaining} B"
+            )
+    plan["fits"] = not plan["problems"]
+    return plan
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--storage-profile", choices=(DOCKER_VOLUME, LOCAL_NVME), default=LOCAL_NVME,
                         help="allow Linux block-backed Docker volumes or require Linux-visible PCIe NVMe")
     parser.add_argument("--storage", action="append", required=True, type=Path,
                         help="existing directory for Graph, Search, staging, or backup data (repeat for each mount)")
+    parser.add_argument("--peak-growth", nargs=3, action="append", default=[],
+                        metavar=("COMPONENT", "PATH", "BYTES"),
+                        help="additional coexisting bytes on a sampled storage path (repeat for each component)")
     args = parser.parse_args()
+    components = []
+    for name, path, raw_size in args.peak_growth:
+        try:
+            size = int(raw_size)
+            if size < 0:
+                raise ValueError("negative size")
+            path = str(Path(path).resolve())
+        except (ValueError, OSError, RuntimeError) as err:
+            parser.error(f"invalid --peak-growth for {name}: {err}")
+        components.append((name, path, size))
     result = preflight(args.storage, args.storage_profile)
+    fits = True
+    if components:
+        result["peak_storage_plan"] = peak_storage_plan(result["storage"], components)
+        fits = result["peak_storage_plan"]["fits"]
     print(json.dumps(result, indent=2, sort_keys=True))
-    return 0 if result["matches_visible_profile"] else 1
+    return 0 if result["matches_visible_profile"] and fits else 1
 
 
 if __name__ == "__main__":
