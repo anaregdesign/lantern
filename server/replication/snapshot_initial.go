@@ -47,7 +47,7 @@ func (s *InitialGraphSnapshotSource) EarliestDeadline() time.Time { return s.ear
 func (s *InitialGraphSnapshotSource) VertexOnly() bool { return s.graph.vertexOnly() }
 
 // ProtectedEdges reports that incoming Edge effects consist of ordered
-// barriers, tombstones and protected live Sources with any Reset first.
+// barriers, tombstones and protected live Sources.
 func (s *InitialGraphSnapshotSource) ProtectedEdges() bool { return s.protectedEdges }
 
 // SupportsSeededMerge reports that the body's order supports a causal replay
@@ -208,24 +208,15 @@ type initialGraphSnapshotEligibility struct {
 	lastVertex        string
 	earliestDeadline  time.Time
 	ineligible        bool
-	unsupportedEdge   bool
 	ordinaryEdge      bool
 }
 
 func (s *initialGraphSnapshotEligibility) eligible(capture SnapshotInstallResult) bool {
-	counts := capture.Graph
-	return !s.ineligible && capture.Header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
-		(counts.VertexTombstones == 0 && counts.EdgeTombstones == 0 && counts.EdgeContributionTombstones == 0 ||
-			s.supportsSeededMerge(counts))
+	return !s.ineligible && capture.Header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
 }
 
-func (s *initialGraphSnapshotEligibility) supportsSeededMerge(counts SnapshotGraphCounts) bool {
-	return counts.vertexOnly() || s.supportsEdgeMerge(counts)
-}
-
-func (s *initialGraphSnapshotEligibility) supportsEdgeMerge(counts SnapshotGraphCounts) bool {
-	return !s.unsupportedEdge && (counts.Edges != 0 || counts.EdgeCausalBarriers != 0 || counts.EdgeTombstones != 0 ||
-		counts.EdgeContributionTombstones != 0)
+func (c SnapshotGraphCounts) hasEdgeEffects() bool {
+	return c.Edges != 0 || c.EdgeCausalBarriers != 0 || c.EdgeTombstones != 0 || c.EdgeContributionTombstones != 0
 }
 
 func (s *initialGraphSnapshotEligibility) vertexTombstone(key string) {
@@ -295,13 +286,4 @@ func (s *initialGraphSnapshotEligibility) vertex(key string, stamp *pb.HLCTimest
 	}
 	s.lastVertex = key
 	s.expiration(expiration)
-}
-
-func (s *initialGraphSnapshotEligibility) source(row snapshotEdgeRow, first bool) {
-	if row.contribID.IsZero() && !first {
-		s.unsupportedEdge = true
-	}
-	if !s.ineligible {
-		s.expiration(row.expiration)
-	}
 }

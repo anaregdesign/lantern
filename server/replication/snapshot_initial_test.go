@@ -69,6 +69,9 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 		if stream.receives != len(frames)+1 || !source.EarliestDeadline().Equal(deadline) {
 			t.Fatalf("target received incomplete capture or wrong expiry: reads=%d expiry=%v", stream.receives, source.EarliestDeadline())
 		}
+		if !source.SupportsSeededMerge() {
+			t.Fatal("valid Add before reset did not qualify for seeded replay")
+		}
 		header := source.Header()
 		if header.GetCutoffSeqPerOrigin()["origin-a"] != 7 {
 			t.Fatalf("header reused transport data: %v", header)
@@ -130,6 +133,53 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 	}
 	if err := source.Check(); err == nil {
 		t.Fatal("target retained a live source after returning")
+	}
+}
+
+func TestInitialGraphSnapshotRejectsInvalidMidFrameReset(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*pb.SnapshotEdge)
+		want   string
+	}{
+		{"Add before reset at cutoff", func(edge *pb.SnapshotEdge) {
+			edge.Contributions[0].Hlc = edge.Hlc
+		}, "Add is not newer than the Put floor"},
+		{"Add after reset at cutoff", func(edge *pb.SnapshotEdge) {
+			edge.Contributions[2].Hlc = edge.Hlc
+		}, "Add is not newer than the Put floor"},
+		{"duplicate ID across reset", func(edge *pb.SnapshotEdge) {
+			edge.Contributions[2].ContribId = edge.Contributions[0].ContribId
+		}, "duplicate live edge contribution"},
+		{"duplicate reset", func(edge *pb.SnapshotEdge) {
+			edge.Contributions = append(edge.Contributions, edge.Contributions[1])
+		}, "duplicate or zero live edge Put identity"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			frames := snapshotStageTestFramesWithEdge()
+			stamp := frames[0].GetHeader().GetCutoffHlc()
+			edge := frames[2].GetEdge()
+			edge.Hlc = stamp
+			early, late := graphcache.ContribID{1}, graphcache.ContribID{2}
+			edge.Contributions = []*pb.SnapshotEdgeContribution{
+				{Weight: 2, ContribId: early[:], Hlc: &pb.HLCTimestamp{WallNs: stamp.GetWallNs() + 1, NodeId: stamp.GetNodeId()}},
+				{Weight: 3, Hlc: stamp},
+				{Weight: 5, ContribId: late[:], Hlc: &pb.HLCTimestamp{WallNs: stamp.GetWallNs() + 2, NodeId: stamp.GetNodeId()}},
+			}
+			test.change(edge)
+			var events []string
+			apply := &snapshotLifecycleMutationApplier{events: &events}
+			graph := &snapshotLifecycleGraph{events: &events}
+			target := initialGraphSnapshotTestTarget(func(context.Context, *InitialGraphSnapshotSource) (bool, error, error) {
+				t.Fatal("invalid Edge reached the sealed stage")
+				return false, nil, nil
+			})
+			installer := NewStoredGraphOnlySnapshotInstaller(apply, graph, target, testGraphSnapshotSpoolConfig(t))
+			result, err := installer.Install(t.Context(), &snapshotSliceStream{frames: frames})
+			if connect.CodeOf(err) != connect.CodeInternal || !strings.Contains(err.Error(), test.want) || result.Header != nil || len(events) != 0 {
+				t.Fatalf("invalid Edge crossed publication admission: result=%+v events=%v err=%v", result, events, err)
+			}
+		})
 	}
 }
 

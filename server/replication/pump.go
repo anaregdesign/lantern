@@ -708,7 +708,8 @@ func walkSnapshotEdgeRows(edge *pb.SnapshotEdge, visit func(snapshotEdgeRow) err
 			if err != nil {
 				return snapshotProtocolError("invalid live edge Add HLC")
 			}
-			if putHLC != (hlc.Timestamp{}) && !putHLC.Less(addHLC) {
+			// The frame's reset cutoff is known even before reading its Put row.
+			if !putHLC.Less(addHLC) {
 				return snapshotProtocolError("live edge Add is not newer than the Put floor")
 			}
 			row.hlc = addHLC
@@ -949,11 +950,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 				if err != nil {
 					return SnapshotInstallResult{}, err
 				}
-				first := true
 				if err := walkSnapshotEdgeRows(se, func(row snapshotEdgeRow) error {
-					if initial != nil {
-						initial.source(row, first)
-						first = false
+					if initial != nil && !initial.ineligible {
+						initial.expiration(row.expiration)
 					}
 					if row.contribID.IsZero() {
 						return nil

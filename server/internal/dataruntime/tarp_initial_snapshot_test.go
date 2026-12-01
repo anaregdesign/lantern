@@ -918,8 +918,14 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	wireEdge.Contributions[0], wireEdge.Contributions[1] = wireEdge.Contributions[1], wireEdge.Contributions[0]
 	probe = &initialSnapshotTargetProbe{Executor: receiver}
 	installer = replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
-	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: reset.frames}); err != nil || probe.installed {
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: reset.frames}); err != nil || !probe.installed {
 		t.Fatalf("reset after Add = direct %t, err %v", probe.installed, err)
+	}
+	checkReset()
+	wireEdge.Contributions[0].Expiration = timestamppb.New(time.Now().Add(-time.Hour))
+	probe.installed = false
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: reset.frames}); err != nil || probe.installed {
+		t.Fatalf("elapsed Add before reset = direct %t, err %v", probe.installed, err)
 	}
 	checkReset()
 }

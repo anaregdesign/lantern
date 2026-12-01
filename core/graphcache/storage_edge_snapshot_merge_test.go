@@ -13,6 +13,151 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestVertexGraphSnapshotMidFrameResetPreservesWireCausality(t *testing.T) {
+	ctx := t.Context()
+	open := func() *graphstore.DB {
+		t.Helper()
+		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return db
+	}
+	db := open()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	firstTTL, resetTTL, laterTTL := now.Add(time.Minute), now.Add(time.Hour), now.Add(2*time.Hour)
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall, NodeID: hlc.NodeID{2}} }
+	key := func(tail string) EdgeKey[string] { return EdgeKey[string]{Tail: tail, Head: tail + "-head"} }
+	reused := graphstore.SourceID{ContribID: ContribID{1}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, edge := range []EdgeKey[string]{key("before"), key("after")} {
+			if err := rows.PutEdge(w, gen, edge, graphstore.Edge{}); err != nil {
+				return err
+			}
+			if err := rows.ReplaceSource(w, gen, edge, reused, nil, &graphstore.Source{Weight: 1, HLC: stamp(5), Expiration: laterTTL}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	restore := func() *GraphCache[string, string] {
+		t.Helper()
+		c := NewGraphCacheWithStaging[string, string](0)
+		c.RetainDanglingEdgeHistory()
+		c.applicationClock = func() time.Time { return now }
+		if err := c.RestoreStorage(ctx, rows, old); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	live, replay := restore(), restore()
+	proof, err := live.CertifyColdVertexSnapshotBase(ctx, rows, old)
+	if err != nil || proof == nil {
+		t.Fatalf("cold mid-frame reset proof = %v/%v", proof, err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	stage, eligible, err := BeginVertexGraphSnapshot(ctx, rows, target, now, proof)
+	if err != nil || !eligible {
+		t.Fatalf("mid-frame reset base eligible=%t: %v", eligible, err)
+	}
+	defer func() {
+		if err := stage.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := stage.Seed(live); err != nil {
+		t.Fatal(err)
+	}
+	reset := SnapshotContribution{Weight: 5, HLC: stamp(10), Expiration: resetTTL}
+	duplicate := SnapshotContribution{Weight: 11, HLC: stamp(20), Expiration: now.Add(time.Second), ContribID: reused.ContribID}
+	first := SnapshotContribution{Weight: 7, HLC: stamp(21), Expiration: firstTTL, ContribID: ContribID{2}}
+	last := SnapshotContribution{Weight: 13, HLC: stamp(22), Expiration: laterTTL, ContribID: ContribID{3}}
+	for _, frame := range []struct {
+		key     EdgeKey[string]
+		sources []SnapshotContribution
+	}{
+		{key("before"), []SnapshotContribution{duplicate, first, reset, last}},
+		{key("after"), []SnapshotContribution{first, reset, duplicate, last}},
+	} {
+		if err := stage.Edge(frame.key, false, func(visit func(SnapshotContribution) error) error {
+			for _, row := range frame.sources {
+				if err := visit(row); err != nil {
+					return err
+				}
+				if row.ContribID.IsZero() {
+					replay.PutEdgeWithExpirationHLC(frame.key.Tail, frame.key.Head, row.Weight, row.Expiration, row.HLC)
+				} else {
+					replay.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{{Tail: frame.key.Tail, Head: frame.key.Head,
+						Weight: row.Weight, Expiration: row.Expiration, ContribID: row.ContribID}}, row.HLC)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stage.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	want, err := open().BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer want.Abort()
+	if err := replay.WriteStorageGeneration(ctx, rows, want); err != nil {
+		t.Fatal(err)
+	}
+	assertVertexSnapshotRowsMatch(t, target, want)
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		for _, test := range []struct {
+			tail  string
+			found bool
+		}{{"before", false}, {"after", true}} {
+			vertex, found, err := rows.GetVertex(snap, gen, test.tail)
+			if err != nil || !found || !vertex.Expiration.Equal(firstTTL) {
+				t.Fatalf("endpoint %q changed first accepted TTL: %+v/%t/%v", test.tail, vertex, found, err)
+			}
+			row, found, err := rows.GetSource(snap, gen, key(test.tail), reused)
+			if err != nil || found != test.found || found && (row.HLC != duplicate.HLC || row.Weight != duplicate.Weight) {
+				t.Fatalf("source reuse on %q: %+v/%t/%v", test.tail, row, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestVertexGraphSnapshotMergesDerivedAggregateBits(t *testing.T) {
 	ctx := t.Context()
 	open := func() *graphstore.DB {
