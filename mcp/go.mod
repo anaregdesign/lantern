@@ -6,7 +6,7 @@ require (
 	connectrpc.com/grpchealth v1.5.0
 	github.com/anaregdesign/lantern/pb v0.17.0
 	github.com/anaregdesign/lantern/sdks/go v0.28.0
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.0
 	google.golang.org/protobuf v1.36.12
 )
 
