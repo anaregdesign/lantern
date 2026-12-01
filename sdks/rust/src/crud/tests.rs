@@ -1,4 +1,15 @@
-use std::{error::Error, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    error::Error,
+    future::{Future, pending},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use tokio::{sync::Notify, time};
 
 use super::*;
 use crate::{
@@ -58,13 +69,37 @@ fn vertex_blind_replies_never_invent_outcomes_or_existence() {
     ));
 }
 
-struct DelayedToken(Duration);
+struct FixtureToken;
 
-impl TokenProvider for DelayedToken {
+impl TokenProvider for FixtureToken {
     fn token(&self) -> Pin<Box<dyn Future<Output = Result<String, TokenError>> + Send + '_>> {
-        Box::pin(async move {
-            tokio::time::sleep(self.0).await;
-            Ok(crate::test_server::TEST_TOKEN.into())
+        Box::pin(async { Ok(crate::test_server::TEST_TOKEN.into()) })
+    }
+}
+
+#[derive(Default)]
+struct ChunkDeadlineToken {
+    calls: AtomicUsize,
+    second_started: Notify,
+}
+
+impl TokenProvider for ChunkDeadlineToken {
+    fn token(&self) -> Pin<Box<dyn Future<Output = Result<String, TokenError>> + Send + '_>> {
+        Box::pin(async {
+            match self.calls.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    // Spend part of the SDK budget on authentication, then let
+                    // wall time progress normally during the first real RPC.
+                    time::advance(Duration::from_secs(20)).await;
+                    time::resume();
+                    Ok(crate::test_server::TEST_TOKEN.into())
+                }
+                1 => {
+                    self.second_started.notify_one();
+                    pending().await
+                }
+                _ => panic!("unexpected third token request"),
+            }
         })
     }
 }
@@ -942,32 +977,56 @@ async fn real_wire_one_deadline_covers_all_authenticated_chunks() -> TestResult 
     let mut server = GoServer::start_authenticated(&[], false, false)?;
     server.wait_for_listener()?;
     let endpoint = server.endpoint(0)?;
+    let token = Arc::new(ChunkDeadlineToken::default());
     let delayed = LanternClient::builder(endpoint)
-        .token_provider(Arc::new(DelayedToken(Duration::from_millis(200))))
+        .token_provider(token.clone())
         .tls_private_ca_pem(server.ca_pem()?)?
         .batch_chunk_size(1)?
         .connect()
         .await?;
     let observer = LanternClient::builder(endpoint)
-        .token_provider(Arc::new(DelayedToken(Duration::ZERO)))
+        .token_provider(Arc::new(FixtureToken))
         .tls_private_ca_pem(server.ca_pem()?)?
         .connect()
         .await?;
-    let result = delayed
-        .put_vertices_with_options(
-            [
-                VertexInput::nil("rust:deadline:first"),
-                VertexInput::nil("rust:deadline:second"),
-            ],
-            CallOptions::After(Duration::from_millis(350)),
-        )
-        .await;
-    assert!(matches!(
-        result,
-        Err(LanternError::Batch(ref batch))
-            if batch.completed_items == 1
-                && matches!(*batch.source, LanternError::DeadlineExceeded)
-    ));
+
+    let budget = Duration::from_secs(30);
+    time::pause();
+    let original_deadline = time::Instant::now() + budget;
+    let batch = delayed.put_vertices_with_options(
+        [
+            VertexInput::nil("rust:deadline:first"),
+            VertexInput::nil("rust:deadline:second"),
+        ],
+        CallOptions::After(budget),
+    );
+    tokio::pin!(batch);
+    tokio::select! {
+        () = token.second_started.notified() => {}
+        result = &mut batch => panic!("batch ended before authenticating chunk two: {result:?}"),
+    }
+
+    // The second provider is entered only after the first response. With
+    // network I/O complete, the clock can advance through the original limit.
+    time::pause();
+    let result = tokio::select! {
+        biased;
+        result = &mut batch => result,
+        () = time::sleep_until(original_deadline + Duration::from_secs(1)) => {
+            panic!("batch did not expire at its original deadline");
+        }
+    };
+    time::resume();
+    match result {
+        Err(LanternError::Batch(batch)) => {
+            assert_eq!(batch.completed_items, 1);
+            assert!(
+                matches!(*batch.source, LanternError::DeadlineExceeded),
+                "{batch:?}"
+            );
+        }
+        result => panic!("expected a partial batch deadline: {result:?}"),
+    }
     assert!(observer.get_vertex("rust:deadline:first").await?.is_nil());
     assert!(matches!(
         observer.get_vertex("rust:deadline:second").await,

@@ -139,6 +139,7 @@ jobs:
         run: |
           go test -c -tags=lantern_test_time -o "$RUNNER_TEMP/lantern" ./server/cmd
           go build -o "$RUNNER_TEMP/lantern-authfixture" ./server/cmd/authfixture
+          go test -c -buildvcs=true -o "$RUNNER_TEMP/lantern-dart-authority-provisioner" ./server/internal/security
           env LANTERN_PORT=6380 LANTERN_DATA_DIR="$RUNNER_TEMP/lantern-graph-6380" LANTERN_METRICS_ADDR=:9090 \
             "$RUNNER_TEMP/lantern" > "$RUNNER_TEMP/lantern-dart-enabled.log" 2>&1 &
           echo $! >> "$RUNNER_TEMP/lantern-dart.pids"
@@ -153,7 +154,8 @@ jobs:
             "$RUNNER_TEMP/lantern" > "$RUNNER_TEMP/lantern-dart-budget.log" 2>&1 &
           echo $! >> "$RUNNER_TEMP/lantern-dart.pids"
           bash testbed/scripts/dart_receipt_fixture.sh start "$RUNNER_TEMP/lantern" \
-            "$RUNNER_TEMP/lantern-dart-receipt" 6384 9094
+            "$RUNNER_TEMP/lantern-dart-receipt" 6384 9094 "$RUNNER_TEMP/lantern-authfixture" \
+            "$RUNNER_TEMP/lantern-dart-authority-provisioner"
           for attempt in $(seq 1 60); do
             ready=true
             for port in 6380 6381 6382 6383; do
