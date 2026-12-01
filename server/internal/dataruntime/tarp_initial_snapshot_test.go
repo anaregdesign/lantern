@@ -914,7 +914,11 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	last, _ := runtime.log.LastSeq()
 	snapshotStamp := hlc.Timestamp{WallNs: stamp + 10, NodeID: source}
 	const imported = "from-peer"
@@ -973,7 +977,11 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	if initial.vertexMerge == nil {
 		t.Fatal("expected a seeded detached merge")
 	}
-	defer initial.vertexMerge.Close()
+	defer func() {
+		if err := initial.vertexMerge.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	defer func() { _ = finish(false) }()
 	if err := initial.vertexMerge.Seed(runtime.graph); err != nil {
 		t.Fatal(err)
