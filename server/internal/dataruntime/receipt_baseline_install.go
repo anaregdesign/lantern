@@ -380,7 +380,7 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		case reuse == nil:
 			graphStage, err = s.runtime.graph.BeginWholeStateInstall(tarpInstall.graph)
 		case reuse.edgeInsertion != nil:
-			graphStage, err = s.runtime.graph.BeginSnapshotEdgeInsertionStorageGenerationInstall(tarpInstall.graph, reuse.base, reuse.edgeInsertion)
+			graphStage, err = s.runtime.graph.BeginSnapshotEdgeInsertionsStorageGenerationInstall(tarpInstall.graph, reuse.base, reuse.edgeInsertion, reuse.appends)
 		case reuse.vertexReplacement != nil:
 			graphStage, err = s.runtime.graph.BeginVertexReplacementStorageGenerationInstall(tarpInstall.graph, reuse.base, reuse.vertexReplacement, reuse.appends)
 		case reuse.appends != nil:

@@ -1293,7 +1293,7 @@ func checkOwnedPeerVertexAbsence(t *testing.T, localFirst, tombstone bool) {
 			if err := f.runtime.graph.StoreRows(ctx, f.rows, view.Snapshot, &batch, view.Generation, keys); err != nil {
 				return err
 			}
-			if batch.Len() != 3 { // Primary, projection and absent tombstone only.
+			if batch.Len() != 2 { // Primary and projection only.
 				t.Fatalf("owned D3 WAL did not clear its edit: staged rows=%d", batch.Len())
 			}
 			return nil

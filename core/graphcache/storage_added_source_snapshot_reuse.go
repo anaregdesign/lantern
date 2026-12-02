@@ -22,56 +22,11 @@ const (
 type snapshotAddedSources[S comparable] struct {
 	sources map[EdgeContributionKey[S]]graphstore.Source
 	counts  map[graphstore.EdgeKey[S]]int
+	newKeys map[graphstore.EdgeKey[S]]bool
 	bytes   int
 }
 
-type snapshotNewProtectedEdge[S comparable] struct {
-	key     graphstore.EdgeKey[S]
-	sources map[[24]byte]graphstore.Source
-}
-
-// Called only after accepting a protected Source on a previously absent
-// bucket. The witness covers a bounded Source set on exactly one new bucket.
-func (s *VertexGraphSnapshot[S, T]) recordNewProtectedEdge(key graphstore.EdgeKey[S], source graphstore.SourceEntry) {
-	if s.coldBase == nil || s.newEdgeIneligible {
-		return
-	}
-	plan := s.newProtectedEdge
-	var outsideBucket bool
-	if plan != nil {
-		_, duplicate := plan.sources[source.ID.ContribID]
-		outsideBucket = plan.key != key || duplicate || len(plan.sources) == maxSnapshotAddedSources
-	}
-	if outsideBucket || key.Tail == key.Head || source.ID.Ordinal != 0 || source.ID.ContribID == ([24]byte{}) ||
-		!source.Source.Expiration.IsZero() || source.Source.Weight == 0 || len(key.Tail)+len(key.Head) > maxSnapshotAddedBytes/8 {
-		s.newProtectedEdge = nil
-		s.newEdgeIneligible = true
-		return
-	}
-	if plan == nil {
-		plan = &snapshotNewProtectedEdge[S]{key: key, sources: make(map[[24]byte]graphstore.Source)}
-		s.newProtectedEdge = plan
-	}
-	plan.sources[source.ID.ContribID] = source.Source
-}
-
-// CompareNewProtectedEdge admits the raw insertion only if it is the exact
-// Source set accepted with NoEndpointCreation by this completed native replay.
-func (s *VertexGraphSnapshot[S, T]) CompareNewProtectedEdge(
-	active, staged graphstore.GenerationRows,
-) (*graphstore.SnapshotEdgeInsertion[S], error) {
-	proof := s.newProtectedEdge
-	if !s.finished || s.failure != nil || proof == nil {
-		return nil, nil
-	}
-	plan, err := s.rows.CompareSnapshotEdgeInsertion(s.ctx, active, staged, s.now)
-	if err != nil || !plan.MatchesSources(proof.key, proof.sources) {
-		return nil, err
-	}
-	return plan, nil
-}
-
-func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S], row graphstore.SourceEntry, protectedExisting bool) {
+func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S], row graphstore.SourceEntry, protected, existing bool) {
 	plan := s.addedSources
 	if plan == nil {
 		return
@@ -79,10 +34,14 @@ func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S],
 	identity := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: row.ID.ContribID}
 	_, duplicate := plan.sources[identity]
 	// Charge logical endpoint bytes per Source even when several Sources
-	// share the same frame or Edge key.
+	// share the same frame or Edge key. The raw proof further charges both
+	// complete canonical storage keys.
 	cost := len(key.Tail) + len(key.Head)
-	if !protectedExisting || row.ID.IsReset() || !cache.IsLiveAt(row.Source.Expiration, s.now) || duplicate ||
-		len(plan.sources) == maxSnapshotAddedSources || cost > maxSnapshotAddedBytes-plan.bytes {
+	if !protected || row.ID.Ordinal != 0 || row.ID.ContribID == ([24]byte{}) ||
+		!cache.IsLiveAt(row.Source.Expiration, s.now) || duplicate ||
+		len(plan.sources) == maxSnapshotAddedSources || cost > maxSnapshotAddedBytes-plan.bytes ||
+		!existing && (key.Tail == key.Head || !row.Source.Expiration.IsZero() || row.Source.Weight == 0) ||
+		plan.counts[key] != 0 && plan.newKeys[key] == existing {
 		s.addedSources = nil
 		return
 	}
@@ -90,9 +49,34 @@ func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S],
 		plan.sources = make(map[EdgeContributionKey[S]]graphstore.Source)
 		plan.counts = make(map[graphstore.EdgeKey[S]]int)
 	}
+	if !existing {
+		if plan.newKeys == nil {
+			plan.newKeys = make(map[graphstore.EdgeKey[S]]bool)
+		}
+		plan.newKeys[key] = true
+	}
 	plan.sources[identity] = row.Source
 	plan.counts[key]++
 	plan.bytes += cost
+}
+
+// CompareProtectedEdgeInsertions requires the exact protected Source effects
+// and newly created buckets from the completed native replay.
+func (s *VertexGraphSnapshot[S, T]) CompareProtectedEdgeInsertions(
+	active, staged graphstore.GenerationRows,
+) (*graphstore.SnapshotEdgeInsertions[S], error) {
+	proof := s.addedSources
+	if !s.finished || s.failure != nil || proof == nil || len(proof.newKeys) == 0 {
+		return nil, nil
+	}
+	plan, err := s.rows.CompareSnapshotEdgeInsertions(s.ctx, active, staged, s.now)
+	if err != nil || !plan.MatchesSources(proof.newKeys, len(proof.sources), func(key graphstore.EdgeKey[S], id [24]byte) (graphstore.Source, bool) {
+		row, found := proof.sources[EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}]
+		return row, found
+	}) {
+		return nil, err
+	}
+	return plan, nil
 }
 
 // AddedSourceInsertions describes the exact additional rows observed during
@@ -100,7 +84,7 @@ func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S],
 // prepare in-place changes to the serving graph.
 func (s *VertexGraphSnapshot[S, T]) AddedSourceInsertions() (*graphstore.GraphSourceInsertions, error) {
 	plan := s.addedSources
-	if !s.finished || s.failure != nil || plan == nil || len(plan.sources) == 0 {
+	if !s.finished || s.failure != nil || plan == nil || len(plan.sources) == 0 || len(plan.newKeys) != 0 {
 		return nil, nil
 	}
 	keys := make([]graphstore.EdgeKey[S], 0, len(plan.counts))
@@ -126,7 +110,7 @@ type snapshotAddedSourceFold[S comparable] struct {
 // the finished staged cut. Callers must already have proved the complete
 // raw Graph difference contains only AddedSourceInsertions.
 func (s *VertexGraphSnapshot[S, T]) PrepareAddedSourceReuse(c *GraphCache[S, T]) (func() (func(bool), error), error) {
-	if !s.finished || s.failure != nil || s.addedSources == nil {
+	if !s.finished || s.failure != nil || s.addedSources == nil || len(s.addedSources.newKeys) != 0 {
 		return nil, nil
 	}
 	var reuse *SnapshotAddedSourceReuse[S, T]

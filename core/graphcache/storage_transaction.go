@@ -124,7 +124,7 @@ func (s *stagedVertexMutation[S, T]) storageVerticesPublished(keys StorageKeys[S
 	for _, key := range keys.Vertices {
 		release(key)
 	}
-	s.cache.acknowledgeVertexBarrierEditsLocked(keys.Vertices, func(key S) bool {
+	s.cache.acknowledgeVertexFloorEditsLocked(keys.Vertices, func(key S) bool {
 		_, touched := s.slots[key]
 		return touched
 	})

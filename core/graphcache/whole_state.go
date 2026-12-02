@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"errors"
+	"iter"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -15,13 +16,13 @@ import (
 // pointer stays stable for long-lived readers. The caller must defer Abort
 // immediately and finish the stage exactly once.
 type WholeStateInstall[S comparable, T any] struct {
-	cache                      *GraphCache[S, T]
-	previous                   graphCacheWholeState[S, T]
-	reuseStorageProjection     bool
-	materializedVertexBarriers bool
-	finishSourceFolds          func(bool)
-	commitDescriptors          func()
-	closed                     bool
+	cache                    *GraphCache[S, T]
+	previous                 graphCacheWholeState[S, T]
+	reuseStorageProjection   bool
+	materializedVertexFloors materializedVertexFloors
+	finishSourceFolds        func(bool)
+	commitDescriptors        func()
+	closed                   bool
 }
 
 type graphCacheWholeState[S comparable, T any] struct {
@@ -38,6 +39,8 @@ type graphCacheWholeState[S comparable, T any] struct {
 	vertexHLC                      map[S]hlc.Timestamp
 	vertexHLCHighWater             int
 	vertexTombstones               map[S]tombstoneEntry
+	vertexTombstoneEdits           map[S]tombstoneEntry
+	vertexTombstoneRetention       map[S]time.Time
 	edgeTombstones                 map[EdgeKey[S]]tombstoneEntry
 	edgeContributionTombstones     map[EdgeContributionKey[S]]tombstoneEntry
 	vertexDeadlines                causalDeadlineHeap[S]
@@ -142,14 +145,15 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 	return stage, nil
 }
 
-// BeginSnapshotEdgeInsertionStorageGenerationInstall retains the existing
-// projection through selection. The owner uses insertion and base from
-// the same reserved cut and publishes only that hidden generation.
-func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionStorageGenerationInstall(
-	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, insertion *graphstore.SnapshotEdgeInsertion[S],
+// BeginSnapshotEdgeInsertionsStorageGenerationInstall retains the existing
+// projection through selection. The owner uses insertions and appends from
+// the same reserved cut as base and publishes only that hidden generation.
+func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionsStorageGenerationInstall(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, insertions *graphstore.SnapshotEdgeInsertions[S],
+	appends *SnapshotAddedSourceReuse[S, T],
 ) (*WholeStateInstall[S, T], error) {
-	if insertion == nil || base == nil || !base.reuseVertexReplacementDescriptors {
-		return nil, errors.New("graphcache: missing Snapshot Edge insertion")
+	if insertions == nil || base == nil || !base.reuseVertexReplacementDescriptors {
+		return nil, errors.New("graphcache: missing Snapshot Edge insertions")
 	}
 	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, nil)
 	if err != nil {
@@ -159,36 +163,76 @@ func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionStorageGenerationInstall(
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}
-	key, fold := insertion.Descriptor()
-	if c.edges.bucket(key.Tail, key.Head) != nil || c.edgeHasFloorsLocked(key) {
+	type coldBucket struct {
+		key    graphstore.EdgeKey[S]
+		weight *weight
+	}
+	var buckets []coldBucket
+	for key, fold := range insertions.Buckets() {
+		if !c.canInstallSnapshotEdgeLocked(key, insertions.SourceIDs(key)) {
+			stage.Abort()
+			return nil, graphstore.ErrGenerationChanged
+		}
+		bucket := projectStoredBucket(graphstore.Edge{}, fold)
+		if bucket == nil {
+			stage.Abort()
+			return nil, graphstore.ErrGenerationChanged
+		}
+		buckets = append(buckets, coldBucket{key, bucket})
+	}
+	if len(buckets) == 0 {
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}
-	for id := range insertion.SourceIDs() {
-		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}
-		if _, retained := c.edgeContributionTombstones[contribution]; retained {
+	expected := insertions.ExistingSourceAppends()
+	if (len(expected) != 0) != (appends != nil) {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	if appends != nil {
+		if len(expected) != len(appends.proofs) {
 			stage.Abort()
 			return nil, graphstore.ErrGenerationChanged
+		}
+		for _, proof := range appends.proofs {
+			if expected[proof.key] != proof.insertions {
+				stage.Abort()
+				return nil, graphstore.ErrGenerationChanged
+			}
+		}
+		stage.finishSourceFolds, err = appends.beginLocked(c)
+		if err != nil {
+			stage.Abort()
+			return nil, err
+		}
+	}
+	stage.commitDescriptors = func() {
+		c.edges.mu.Lock()
+		defer c.edges.mu.Unlock()
+		for _, bucket := range buckets {
+			c.installRecoveredBucket(bucket.key, bucket.weight)
+		}
+	}
+	return stage, nil
+}
+
+func (c *GraphCache[S, T]) canInstallSnapshotEdgeLocked(key graphstore.EdgeKey[S], sources iter.Seq[[24]byte]) bool {
+	if c.edges.bucket(key.Tail, key.Head) != nil || c.edgeHasFloorsLocked(key) {
+		return false
+	}
+	for id := range sources {
+		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}
+		if _, retained := c.edgeContributionTombstones[contribution]; retained {
+			return false
 		}
 	}
 	for _, endpoint := range [...]S{key.Tail, key.Head} {
 		_, expiration, present, cold := c.vertices.PeekResident(endpoint)
 		if !present || !cold || !expiration.IsZero() {
-			stage.Abort()
-			return nil, graphstore.ErrGenerationChanged
+			return false
 		}
 	}
-	bucket := projectStoredBucket(graphstore.Edge{}, fold)
-	if bucket == nil {
-		stage.Abort()
-		return nil, graphstore.ErrGenerationChanged
-	}
-	stage.commitDescriptors = func() {
-		c.edges.mu.Lock()
-		defer c.edges.mu.Unlock()
-		c.installRecoveredBucket(key, bucket)
-	}
-	return stage, nil
+	return true
 }
 
 // BeginStorageGenerationInstallWithSourceAppends holds the certified cold
@@ -234,13 +278,14 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	candidateHasPrefixIndex := candidate.prefixKeys != nil
 	candidateHasSearchIndex := candidate.searchIndex != nil
 	var next graphCacheWholeState[S, T]
-	materializedVertexBarriers := false
+	var materialized materializedVertexFloors
 	if equivalent == nil {
 		next = candidate.wholeStateLocked()
-		// Candidates emitted by WriteStorageGeneration encode all applied
-		// floors. Only a detached restore may have derived an additional
-		// floor from an expired but still-physical Vertex.
-		materializedVertexBarriers = candidate.storage != nil && candidate.storage.materializedVertexBarriers
+		// Only a detached restore can normalize floors that are still
+		// represented differently in its physical rows.
+		if candidate.storage != nil {
+			materialized = candidate.storage.materializedVertexFloors
+		}
 	}
 	candidate.searchCommitMu.RUnlock()
 	candidate.mu.RUnlock()
@@ -277,7 +322,7 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	next.edgeBytesHighWater = max(next.edgeBytesHighWater, previous.edgeBytesHighWater)
 	next.vertexRejected = previous.vertexRejected
 	next.edgeRejected = previous.edgeRejected
-	stage := &WholeStateInstall[S, T]{cache: c, previous: previous, materializedVertexBarriers: materializedVertexBarriers}
+	stage := &WholeStateInstall[S, T]{cache: c, previous: previous, materializedVertexFloors: materialized}
 	c.installWholeStateLocked(next)
 	return stage, nil
 }
@@ -296,6 +341,8 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		vertexHLC:                      c.vertexHLC,
 		vertexHLCHighWater:             c.vertexHLCHighWater,
 		vertexTombstones:               c.vertexTombstones,
+		vertexTombstoneEdits:           c.vertexTombstoneEdits,
+		vertexTombstoneRetention:       c.vertexTombstoneRetention,
 		edgeTombstones:                 c.edgeTombstones,
 		edgeContributionTombstones:     c.edgeContributionTombstones,
 		vertexDeadlines:                c.vertexTombstoneDeadlines,
@@ -340,6 +387,8 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.vertexHLC = state.vertexHLC
 	c.vertexHLCHighWater = state.vertexHLCHighWater
 	c.vertexTombstones = state.vertexTombstones
+	c.vertexTombstoneEdits = state.vertexTombstoneEdits
+	c.vertexTombstoneRetention = state.vertexTombstoneRetention
 	c.edgeTombstones = state.edgeTombstones
 	c.edgeContributionTombstones = state.edgeContributionTombstones
 	c.contributionTombstonesPresent.Store(len(state.edgeContributionTombstones) > 0)
@@ -409,7 +458,7 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 		s.cache.resetStorageGenerationMaintenanceLocked()
 	} else if s.cache.storage != nil {
 		s.cache.vertexHLCHighWater = max(s.cache.vertexHLCHighWater, len(s.previous.vertexHLC))
-		s.cache.storageGenerationPublishedLocked(s.materializedVertexBarriers)
+		s.cache.storageGenerationPublishedLocked(s.materializedVertexFloors)
 	}
 	s.Commit()
 }

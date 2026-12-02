@@ -135,13 +135,13 @@ func snapshotSourceAppendPairBytes(primaryKeyBytes int) int {
 func (r *Rows[K, V]) CompareGraphSourceAppends(
 	ctx context.Context, staged, active GenerationRows, at time.Time,
 ) (map[EdgeKey[K]]int, bool, error) {
-	return r.compareWithGraphSourceAppends(staged.ID(), at, func(inserts *GraphSourceInsertions) (bool, error) {
+	return r.compareWithGraphSourceAppends(staged.ID(), at, nil, func(inserts *GraphSourceInsertions) (bool, error) {
 		return staged.compareGraphRecords(ctx, active, inserts, nil)
 	})
 }
 
 func (r *Rows[K, V]) compareWithGraphSourceAppends(
-	generation uint64, at time.Time, compare func(*GraphSourceInsertions) (bool, error),
+	generation uint64, at time.Time, accept func(EdgeKey[K], SourceEntry) bool, compare func(*GraphSourceInsertions) (bool, error),
 ) (map[EdgeKey[K]]int, bool, error) {
 	var counts map[EdgeKey[K]]int
 	var pending map[string]struct{}
@@ -176,6 +176,9 @@ func (r *Rows[K, V]) compareWithGraphSourceAppends(
 				}
 				order, err := tuple.orderKey(entry.Source.HLC)
 				if err != nil {
+					return false
+				}
+				if accept != nil && !accept(key, entry) {
 					return false
 				}
 				if pending == nil {

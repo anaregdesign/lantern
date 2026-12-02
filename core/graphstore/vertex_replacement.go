@@ -69,7 +69,7 @@ func (r *Rows[K, V]) CompareGraphVertexReplacementWithSourceAppends(
 		return nil, nil, ctx.Err()
 	}
 	var plan *GraphVertexReplacement[K]
-	counts, matched, err := r.compareWithGraphSourceAppends(staged.ID(), at, func(inserts *GraphSourceInsertions) (bool, error) {
+	counts, matched, err := r.compareWithGraphSourceAppends(staged.ID(), at, nil, func(inserts *GraphSourceInsertions) (bool, error) {
 		var err error
 		plan, err = r.compareGraphVertexReplacementShape(ctx, active, staged, at, inserts)
 		return plan != nil, err

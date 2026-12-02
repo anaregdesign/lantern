@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -16,7 +17,12 @@ func (s *storageResidency[S, T]) tracksVertexBarrierEdits() bool {
 // recovery, materialized replay and a detached image whose floors require
 // physical expiry normalization still use the in-memory projection.
 func (s *storageResidency[S, T]) readsSettledVertexBarriers() bool {
-	return s.tracksVertexBarrierEdits() && !s.materializedVertexBarriers
+	return s.tracksVertexBarrierEdits() && !s.materializedVertexFloors.barriers
+}
+
+func (c *GraphCache[S, T]) readsSettledVertexTombstones() bool {
+	return c.vertexTombstoneRetention != nil && c.storage != nil &&
+		!c.storage.graphSnapshotReplay && !c.storage.materializedVertexFloors.tombstones
 }
 
 type appliedVertexBarrier[S comparable] struct {
@@ -71,7 +77,7 @@ func (c *GraphCache[S, T]) installSettledVertexBarrierLocked(key S, before, afte
 	}
 	c.vertexBarrierCount++
 	_, clocked := c.vertexHLC[key]
-	_, tombstone := c.vertexTombstones[key]
+	_, tombstone := c.vertexTombstoneDeadlineLocked(key)
 	c.updateVertexCausalIdentityLocked(key, knownIdentity || clocked || tombstone, true)
 }
 
@@ -110,6 +116,132 @@ func (c *GraphCache[S, T]) trackVertexBarrierEditLocked(key S, stamp hlc.Timesta
 	c.vertexBarrierEdits[key] = stamp
 }
 
+// Deadline membership stays in memory for the exact O(1) status minimum.
+// Settled HLCs belong to the certified cut; touches can override either
+// presence or absence while their WAL is pending.
+func (c *GraphCache[S, T]) vertexTombstoneDeadlineLocked(key S) (time.Time, bool) {
+	if c.vertexTombstoneRetention != nil {
+		deadline, present := c.vertexTombstoneRetention[key]
+		return deadline, present
+	}
+	marker, present := c.vertexTombstones[key]
+	return marker.expiration, present
+}
+
+func (c *GraphCache[S, T]) vertexTombstoneCountLocked() int {
+	if c.vertexTombstoneRetention != nil {
+		return len(c.vertexTombstoneRetention)
+	}
+	return len(c.vertexTombstones)
+}
+
+func (c *GraphCache[S, T]) rangeVertexTombstoneDeadlinesLocked(visit func(S, time.Time) bool) {
+	if c.vertexTombstoneRetention != nil {
+		for key, deadline := range c.vertexTombstoneRetention {
+			if !visit(key, deadline) {
+				return
+			}
+		}
+		return
+	}
+	for key, marker := range c.vertexTombstones {
+		if !visit(key, marker.expiration) {
+			return
+		}
+	}
+}
+
+func (c *GraphCache[S, T]) setVertexTombstoneProjectionLocked(key S, entry tombstoneEntry) {
+	if c.vertexTombstoneRetention != nil {
+		c.vertexTombstoneRetention[key] = entry.expiration
+	}
+	if !c.readsSettledVertexTombstones() {
+		if c.vertexTombstones == nil {
+			c.vertexTombstones = make(map[S]tombstoneEntry)
+		}
+		c.vertexTombstones[key] = entry
+	}
+}
+
+func (c *GraphCache[S, T]) dropVertexTombstoneProjectionLocked(key S) bool {
+	_, present := c.vertexTombstoneDeadlineLocked(key)
+	delete(c.vertexTombstones, key)
+	delete(c.vertexTombstoneRetention, key)
+	if present && c.vertexTombstoneRetention != nil && len(c.vertexTombstoneRetention) == 0 {
+		c.vertexTombstoneRetention = make(map[S]time.Time)
+	}
+	return present
+}
+
+func (c *GraphCache[S, T]) appliedVertexTombstoneFromCutLocked(view *graphstore.ReadView, key S) (graphstore.Floor, error) {
+	if !c.readsSettledVertexTombstones() {
+		return c.vertexTombstones[key].floor(), nil
+	}
+	if edit, changed := c.vertexTombstoneEdits[key]; changed {
+		return edit.floor(), nil
+	}
+	if len(c.vertexTombstoneRetention) == 0 {
+		return graphstore.Floor{}, nil
+	}
+	if view == nil {
+		if _, retained := c.vertexTombstoneRetention[key]; !retained {
+			return graphstore.Floor{}, nil
+		}
+		return graphstore.Floor{}, c.storage.fence(graphstore.ErrGenerationChanged)
+	}
+	floor, _, err := c.storage.rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: key})
+	if err != nil {
+		return graphstore.Floor{}, c.storage.fence(err)
+	}
+	return c.appliedVertexTombstoneFromCommittedLocked(key, floor)
+}
+
+func (c *GraphCache[S, T]) appliedVertexTombstoneFromCommittedLocked(key S, floor graphstore.Floor) (graphstore.Floor, error) {
+	if !c.readsSettledVertexTombstones() {
+		return c.vertexTombstones[key].floor(), nil
+	}
+	if edit, changed := c.vertexTombstoneEdits[key]; changed {
+		return edit.floor(), nil
+	}
+	if !c.matchesSettledVertexTombstoneLocked(key, floor) {
+		return graphstore.Floor{}, c.storage.fence(graphstore.ErrInvalidRow)
+	}
+	return floor, nil
+}
+
+func (c *GraphCache[S, T]) matchesSettledVertexTombstoneLocked(key S, floor graphstore.Floor) bool {
+	deadline, retained := c.vertexTombstoneRetention[key]
+	return retained == (floor.HLC != (hlc.Timestamp{})) && deadline.Equal(floor.Expiration)
+}
+
+func (c *GraphCache[S, T]) vertexTombstoneBeforeApplyLocked(key S, floor graphstore.Floor) tombstoneEntry {
+	if !c.readsSettledVertexTombstones() {
+		return c.vertexTombstones[key]
+	}
+	if edit, changed := c.vertexTombstoneEdits[key]; changed {
+		return edit
+	}
+	return tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
+}
+
+func (c *GraphCache[S, T]) trackVertexTombstoneEditLocked(key S, entry tombstoneEntry) {
+	if !c.readsSettledVertexTombstones() {
+		return
+	}
+	if c.vertexTombstoneEdits == nil {
+		c.vertexTombstoneEdits = make(map[S]tombstoneEntry)
+	}
+	c.vertexTombstoneEdits[key] = entry
+}
+
+func (old tombstoneEntry) floor() graphstore.Floor {
+	return graphstore.Floor{HLC: old.ts, Expiration: old.expiration}
+}
+
+func (old tombstoneEntry) matchesFloor(floor graphstore.Floor) bool {
+	return old.ts == floor.HLC && old.expiration.Equal(floor.Expiration)
+}
+
 // BeginStorageGraphSnapshotReplay reconstructs the mutable floor state needed
 // by legacy materialized replay, then suspends the ordinary WAL journal. The
 // serving owner excludes graph traffic until a full generation is selected.
@@ -119,20 +251,60 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 	if ctx.Err() != nil || c.storage == nil || c.storage.graphSnapshotReplay {
 		return ctx.Err()
 	}
-	if c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 {
-		floors := make(map[S]hlc.Timestamp, c.vertexBarrierCount)
-		if err := c.visitVertexBarriersLocked(ctx, nil, func(key S, stamp hlc.Timestamp) error {
-			floors[key] = stamp
+	if err := c.materializeVertexFloorsForReplayLocked(ctx); err != nil {
+		return err
+	}
+	c.storage.graphSnapshotReplay = true
+	return nil
+}
+
+func (c *GraphCache[S, T]) materializeVertexFloorsForReplayLocked(ctx context.Context) (err error) {
+	needBarriers := c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0
+	needTombstones := c.readsSettledVertexTombstones() && c.vertexTombstoneCountLocked() != 0
+	if !needBarriers && !needTombstones {
+		return nil
+	}
+	view, err := c.storage.read()
+	if err != nil {
+		return c.storage.fence(err)
+	}
+	defer func() {
+		if closeErr := view.Close(); closeErr != nil {
+			err = errors.Join(err, c.storage.fence(closeErr))
+		}
+	}()
+	var barriers map[S]hlc.Timestamp
+	var tombstones map[S]tombstoneEntry
+	if needBarriers {
+		barriers = make(map[S]hlc.Timestamp, c.vertexBarrierCount)
+		if err := c.visitVertexBarriersLocked(ctx, view, func(key S, stamp hlc.Timestamp) error {
+			barriers[key] = stamp
 			return nil
 		}); err != nil {
 			return err
 		}
-		if len(floors) != c.vertexBarrierCount {
+		if len(barriers) != c.vertexBarrierCount {
 			return c.storage.fence(graphstore.ErrInvalidRow)
 		}
-		c.vertexCausalBarriers = floors
 	}
-	c.storage.graphSnapshotReplay = true
+	if needTombstones {
+		tombstones = make(map[S]tombstoneEntry, c.vertexTombstoneCountLocked())
+		if err := c.visitVertexTombstonesLocked(ctx, view, func(key S, marker tombstoneEntry) error {
+			tombstones[key] = marker
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if err := view.Close(); err != nil {
+		return c.storage.fence(err)
+	}
+	if needBarriers {
+		c.vertexCausalBarriers = barriers
+	}
+	if needTombstones {
+		c.vertexTombstones = tombstones
+	}
 	return nil
 }
 
@@ -193,12 +365,90 @@ func (c *GraphCache[S, T]) visitVertexBarriersLocked(ctx context.Context, view *
 	return ctx.Err()
 }
 
-// StorageVertexBarrierPublished acknowledges the exact permanent floor
-// selected by an independently owned WAL writer.
-func (c *GraphCache[S, T]) StorageVertexBarrierPublished(key S, stamp hlc.Timestamp) {
+// visitVertexTombstonesLocked walks the full applied D4 family on one cut.
+// Temporary membership only tracks touched edits; settled stamps stay on disk.
+func (c *GraphCache[S, T]) visitVertexTombstonesLocked(ctx context.Context, view *graphstore.ReadView, visit func(S, tombstoneEntry) error) (err error) {
+	if !c.readsSettledVertexTombstones() {
+		for key, marker := range c.vertexTombstones {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := visit(key, marker); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	count := len(c.vertexTombstoneRetention)
+	if count == 0 && view == nil {
+		return ctx.Err()
+	}
+	if view == nil {
+		view, err = c.storage.read()
+		if err != nil {
+			return c.storage.fence(err)
+		}
+		defer func() {
+			if closeErr := view.Close(); closeErr != nil {
+				err = errors.Join(err, c.storage.fence(closeErr))
+			}
+		}()
+	}
+	var seen map[S]struct{}
+	emit := func(key S, floor graphstore.Floor) error {
+		if !c.matchesSettledVertexTombstoneLocked(key, floor) {
+			return c.storage.fence(graphstore.ErrInvalidRow)
+		}
+		if floor.HLC == (hlc.Timestamp{}) {
+			return nil
+		}
+		count--
+		return visit(key, tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration})
+	}
+	for row, err := range c.storage.rows.FloorsOfKind(ctx, view.Snapshot, view.Generation, graphstore.VertexTombstone) {
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		key := row.Key.Key
+		floor := row.Floor
+		if edit, changed := c.vertexTombstoneEdits[key]; changed {
+			if seen == nil {
+				seen = make(map[S]struct{})
+			}
+			seen[key] = struct{}{}
+			floor = edit.floor()
+		}
+		if err := emit(key, floor); err != nil {
+			return err
+		}
+	}
+	for key, edit := range c.vertexTombstoneEdits {
+		if _, done := seen[key]; !done {
+			if err := emit(key, edit.floor()); err != nil {
+				return err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if count != 0 {
+		return c.storage.fence(graphstore.ErrInvalidRow)
+	}
+	return nil
+}
+
+// StorageVertexFloorPublished acknowledges the exact terminal floor selected
+// by an independently owned WAL writer. The absolute deadline distinguishes
+// a D4 tombstone from a permanent D3 barrier and is part of the proof.
+func (c *GraphCache[S, T]) StorageVertexFloorPublished(key S, floor graphstore.Floor) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.releaseVertexBarrierEditLocked(key, stamp)
+	if floor.Expiration.IsZero() {
+		c.releaseVertexBarrierEditLocked(key, floor.HLC)
+	} else {
+		c.releaseVertexTombstoneEditLocked(key, floor)
+	}
 }
 
 func (c *GraphCache[S, T]) releaseVertexBarrierEditLocked(key S, stamp hlc.Timestamp) {
@@ -210,18 +460,32 @@ func (c *GraphCache[S, T]) releaseVertexBarrierEditLocked(key S, stamp hlc.Times
 	}
 }
 
-// Generic writers witness selection against the current cut. Hold only
-// request-sized matched keys and preserve pending edits on a failed proof.
-func (c *GraphCache[S, T]) acknowledgeVertexBarrierEditsLocked(keys []S, admitted func(S) bool) {
-	if len(c.vertexBarrierEdits) == 0 {
+func (c *GraphCache[S, T]) releaseVertexTombstoneEditLocked(key S, floor graphstore.Floor) {
+	if current, found := c.vertexTombstoneEdits[key]; found && current.matchesFloor(floor) {
+		delete(c.vertexTombstoneEdits, key)
+		if len(c.vertexTombstoneEdits) == 0 {
+			c.vertexTombstoneEdits = nil
+		}
+	}
+}
+
+// Generic writers witness both floor families on one selected cut. Hold only
+// request-sized matched keys and preserve pending edits on a failed read.
+func (c *GraphCache[S, T]) acknowledgeVertexFloorEditsLocked(keys []S, admitted func(S) bool) {
+	if len(c.vertexBarrierEdits) == 0 && len(c.vertexTombstoneEdits) == 0 {
 		return
 	}
+	type floorAck struct {
+		key                S
+		barrier, tombstone bool
+	}
 	var view *graphstore.ReadView
-	var matched []S
+	var matched []floorAck
 	var readErr error
 	for _, key := range keys {
-		stamp, changed := c.vertexBarrierEdits[key]
-		if !changed || admitted != nil && !admitted(key) {
+		stamp, barrierEdited := c.vertexBarrierEdits[key]
+		tombstone, tombstoneEdited := c.vertexTombstoneEdits[key]
+		if !barrierEdited && !tombstoneEdited || admitted != nil && !admitted(key) {
 			continue
 		}
 		if view == nil {
@@ -230,19 +494,36 @@ func (c *GraphCache[S, T]) acknowledgeVertexBarrierEditsLocked(keys []S, admitte
 				return
 			}
 		}
-		floor, found, err := c.storage.rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key})
-		if err != nil {
-			readErr = err
-			break
+		ack := floorAck{key: key}
+		if barrierEdited {
+			floor, found, err := c.storage.rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key})
+			if err != nil {
+				readErr = err
+				break
+			}
+			ack.barrier = stamp == floor.HLC && found == (stamp != (hlc.Timestamp{}))
 		}
-		if stamp == floor.HLC && found == (stamp != (hlc.Timestamp{})) {
-			matched = append(matched, key)
+		if tombstoneEdited {
+			floor, found, err := c.storage.rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: key})
+			if err != nil {
+				readErr = err
+				break
+			}
+			ack.tombstone = tombstone.matchesFloor(floor) && found == (tombstone.ts != (hlc.Timestamp{}))
+		}
+		if ack.barrier || ack.tombstone {
+			matched = append(matched, ack)
 		}
 	}
 	if view == nil || view.Close() != nil || readErr != nil {
 		return
 	}
-	for _, key := range matched {
-		c.releaseVertexBarrierEditLocked(key, c.vertexBarrierEdits[key])
+	for _, ack := range matched {
+		if ack.barrier {
+			c.releaseVertexBarrierEditLocked(ack.key, c.vertexBarrierEdits[ack.key])
+		}
+		if ack.tombstone {
+			c.releaseVertexTombstoneEditLocked(ack.key, c.vertexTombstoneEdits[ack.key].floor())
+		}
 	}
 }

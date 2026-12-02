@@ -7538,13 +7538,16 @@ func TestDurableReceiptSnapshotSignedWireInsertsProtectedEdge(t *testing.T) {
 	t.Run("canonical Source order", func(t *testing.T) {
 		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{addEdge: true, multiEdgeSources: true})
 	})
+	t.Run("new buckets and existing Source append", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{addEdge: true, mixedTopology: true})
+	})
 }
 
 type receiptSnapshotGraphChange struct {
 	appendSources, finiteSource     bool
 	replaceVertex, changeExpiration bool
 	addVertex, addEdge              bool
-	multiEdgeSources                bool
+	multiEdgeSources, mixedTopology bool
 }
 
 func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change receiptSnapshotGraphChange) {
@@ -7553,7 +7556,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	defer cancel()
 	const namespace, resident = "namespaced-v1", "equivalent-receipt-resident"
 	const addedKey, addedValue = "isolated-receipt-vertex", "new isolated receipt Vertex"
-	const edgeEndpoint = "new-protected-edge-endpoint"
+	const edgeEndpoint, thirdEndpoint = "new-protected-edge-endpoint", "third-protected-edge-endpoint"
 	now := time.Now().UTC()
 	observed, clockID := now.Add(2*time.Second), new(byte)
 	var configs [2]service.ReceiptDatabaseConfig
@@ -7632,6 +7635,9 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if change.addEdge {
 		vertices = append(vertices, &pb.Vertex{Key: edgeEndpoint, Value: &pb.Vertex_String_{String_: edgeEndpoint}})
 	}
+	if change.mixedTopology {
+		vertices = append(vertices, &pb.Vertex{Key: thirdEndpoint, Value: &pb.Vertex_String_{String_: thirdEndpoint}})
+	}
 	if _, err := source.raw.PutVertices(ctx, connect.NewRequest(&pb.PutVerticesRequest{
 		Vertices: vertices,
 	})); err != nil {
@@ -7641,9 +7647,11 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if change.addEdge {
 		edgeKey.Head = "data:" + edgeEndpoint
 	}
+	existingEdge := graphstore.EdgeKey[string]{Tail: edgeKey.Head, Head: "data:" + thirdEndpoint}
+	secondEdge := graphstore.EdgeKey[string]{Tail: edgeKey.Tail, Head: existingEdge.Head}
 	edgeOrigin := hlc.NodeID{0x2a}
 	edgeWall := now.Add(-time.Second).UnixNano()
-	add := func(seq uint64, weight float32, expiration *timestamppb.Timestamp) {
+	addAt := func(key graphstore.EdgeKey[string], seq uint64, weight float32, expiration *timestamppb.Timestamp) {
 		t.Helper()
 		id := graphcache.ContribID{byte(seq)}
 		if change.multiEdgeSources {
@@ -7656,12 +7664,19 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			Hlc: &pb.HLCTimestamp{WallNs: edgeWall + int64(seq), NodeId: edgeOrigin[:]},
 			Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{
 				AddEdge: &pb.AddEdgeRequest{Edge: &pb.Edge{
-					Tail: edgeKey.Tail, Head: edgeKey.Head, Weight: weight, Expiration: expiration,
+					Tail: key.Tail, Head: key.Head, Weight: weight, Expiration: expiration,
 				}, ContribId: id[:]},
 			}},
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	add := func(seq uint64, weight float32, expiration *timestamppb.Timestamp) {
+		t.Helper()
+		addAt(edgeKey, seq, weight, expiration)
+	}
+	if change.mixedTopology {
+		addAt(existingEdge, 1, 3, nil)
 	}
 	if change.appendSources {
 		add(1, 3, nil)
@@ -7674,6 +7689,11 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if change.appendSources {
 		if got, ok := waitForEdge(t, target.runtime.GraphCache(), edgeKey.Tail, edgeKey.Head, 3, 4*time.Second); !ok {
 			t.Fatalf("initial signed Subscribe Edge = %v", got)
+		}
+	}
+	if change.mixedTopology {
+		if got, ok := waitForEdge(t, target.runtime.GraphCache(), existingEdge.Tail, existingEdge.Head, 3, 4*time.Second); !ok {
+			t.Fatalf("initial established Edge = %v", got)
 		}
 	}
 	stopSeed()
@@ -7696,7 +7716,12 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 
 	var newEdgeSources uint64
 	var newEdgeWeight float32
-	if change.addEdge {
+	if change.mixedTopology {
+		add(2, 7, nil)
+		addAt(secondEdge, 3, 8, nil)
+		addAt(existingEdge, 4, 5, nil)
+		newEdgeSources, newEdgeWeight = 4, 7
+	} else if change.addEdge {
 		weights := []float32{7}
 		newEdgeWeight = 7
 		if change.multiEdgeSources {
@@ -7876,7 +7901,22 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		}
 		checkSources(old, true)
 	} else if change.addEdge {
-		if len(backup) != 2 || backup[1].GetVertex().GetKey() != edgeEndpoint {
+		if change.mixedTopology {
+			if len(backup) != 4 || backup[1].GetVertex().GetKey() != edgeEndpoint || backup[2].GetVertex().GetKey() != thirdEndpoint ||
+				backup[3].GetEdge().GetTail() != edgeEndpoint || backup[3].GetEdge().GetHead() != thirdEndpoint || backup[3].GetEdge().GetWeight() != 3 {
+				t.Fatalf("pinned Backup changed the prior mixed topology: %v", backup)
+			}
+			if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, secondEdge); err != nil {
+				t.Fatal(err)
+			}
+			source, found, err := rows.GetSource(old.Snapshot, old.Generation, existingEdge, graphstore.SourceID{ContribID: [24]byte{1}})
+			if err != nil || !found || source.Weight != 3 || source.HLC != (hlc.Timestamp{WallNs: edgeWall + 1, NodeID: edgeOrigin}) {
+				t.Fatalf("old receipt pin lost established Source: %+v/%t/%v", source, found, err)
+			}
+			if _, found, err := rows.GetSource(old.Snapshot, old.Generation, existingEdge, graphstore.SourceID{ContribID: [24]byte{4}}); err != nil || found {
+				t.Fatalf("old receipt pin contains appended Source: %t/%v", found, err)
+			}
+		} else if len(backup) != 2 || backup[1].GetVertex().GetKey() != edgeEndpoint {
 			t.Fatalf("pinned Backup changed the old endpoints or contained an Edge: %v", backup)
 		}
 		if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, edgeKey); err != nil {
@@ -7944,7 +7984,16 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 				t.Fatalf("selected protected Edge = %v/%v", edge, err)
 			}
 			graph := wire.runtime.GraphCache()
-			if graph.EdgeCount() != 1 || graph.VertexCount() != 2 || graph.CausalMetadataStats().EdgeEntries != 0 {
+			wantEdges, wantVertices := 1, 2
+			if change.mixedTopology {
+				wantEdges, wantVertices = 3, 3
+				for _, key := range []graphstore.EdgeKey[string]{existingEdge, secondEdge} {
+					if weight, found := graph.GetWeight(key.Tail, key.Head); !found || weight != 8 {
+						t.Fatalf("selected mixed Edge %+v = %v/%t", key, weight, found)
+					}
+				}
+			}
+			if graph.EdgeCount() != wantEdges || graph.VertexCount() != wantVertices || graph.CausalMetadataStats().EdgeEntries != 0 {
 				t.Fatalf("selected topology or Edge floor count = %d/%d/%+v", graph.EdgeCount(), graph.VertexCount(), graph.CausalMetadataStats())
 			}
 		}

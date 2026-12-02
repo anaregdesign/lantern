@@ -11,6 +11,13 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+// A detached candidate can normalize floors without changing the physical
+// rows it inspected. Retain its materialized authority until a full write.
+type materializedVertexFloors struct {
+	barriers   bool
+	tombstones bool
+}
+
 type storageResidency[S comparable, T any] struct {
 	rows               *graphstore.Rows[S, T]
 	db                 *graphstore.DB
@@ -22,7 +29,7 @@ type storageResidency[S comparable, T any] struct {
 	// transitions from committed chunks after the serving owner's admission.
 	recoveryVertexFloorsPending bool
 	trackVertexBarrierEdits     bool
-	materializedVertexBarriers  bool
+	materializedVertexFloors    materializedVertexFloors
 	graphSnapshotReplay         bool
 	sourceOrderVerified         atomic.Bool
 	pending                     storageSweep[S]
@@ -179,7 +186,7 @@ func (c *GraphCache[S, T]) StorageVertexRowsPublished(keys []S) {
 	defer c.mu.Unlock()
 	if c.storage != nil {
 		c.releasePublishedVerticesLocked(keys)
-		c.acknowledgeVertexBarrierEditsLocked(keys, nil)
+		c.acknowledgeVertexFloorEditsLocked(keys, nil)
 	}
 }
 
@@ -210,7 +217,7 @@ func (c *GraphCache[S, T]) compactPublishedVertexClocksLocked(before int) {
 func (c *GraphCache[S, T]) StorageGenerationPublished() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.storageGenerationPublishedLocked(false)
+	c.storageGenerationPublishedLocked(materializedVertexFloors{})
 }
 
 // EquivalentStorageGenerationPublished clears maintenance state after selecting
@@ -227,8 +234,12 @@ func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
 	if c.storage.graphSnapshotReplay {
 		c.storage.graphSnapshotReplay = false
 		c.vertexBarrierEdits = nil
+		c.vertexTombstoneEdits = nil
 		if c.storage.readsSettledVertexBarriers() {
 			c.vertexCausalBarriers = nil
+		}
+		if c.readsSettledVertexTombstones() {
+			c.vertexTombstones = nil
 		}
 	}
 	c.storage.pending = storageSweep[S]{}
@@ -237,7 +248,7 @@ func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
 	c.gcSweepPos = 0
 }
 
-func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materializedVertexBarriers bool) {
+func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materializedVertexFloors) {
 	if c.storage == nil {
 		return
 	}
@@ -246,10 +257,14 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materializedVertexBa
 	c.vertexHLCHighWater = max(c.vertexHLCHighWater, len(c.vertexHLC))
 	c.vertexHLC = nil
 	c.vertexBarrierEdits = nil
+	c.vertexTombstoneEdits = nil
 	c.storage.graphSnapshotReplay = false
-	c.storage.materializedVertexBarriers = materializedVertexBarriers
+	c.storage.materializedVertexFloors = materialized
 	if c.storage.readsSettledVertexBarriers() {
 		c.vertexCausalBarriers = nil
+	}
+	if c.readsSettledVertexTombstones() {
+		c.vertexTombstones = nil
 	}
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}

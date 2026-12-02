@@ -181,9 +181,10 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 			_, expiry, present, cold := s.cache.vertices.PeekResident(key)
 			floor, err := s.cache.appliedVertexBarrierFromCutLocked(view, key)
 			before, observed := s.storedAppend.endpointPreimages[key]
+			_, tombstone := s.cache.vertexTombstoneDeadlineLocked(key)
 			if !observed || before.present || s.vertex.slots[key].present || !present || cold ||
 				!cache.IsLiveAt(expiry, s.storedAppend.appliedAt) || s.cache.vertexHLC[key] != (hlc.Timestamp{}) ||
-				err != nil || floor.HLC != (hlc.Timestamp{}) || s.cache.vertexTombstones[key].ts != (hlc.Timestamp{}) {
+				err != nil || floor.HLC != (hlc.Timestamp{}) || tombstone {
 				return
 			}
 			endpoints[key] = expiry
@@ -633,8 +634,9 @@ func (o *StoredEdgeAddOwner[S, T]) storeImplicitEndpoints(
 			return err
 		}
 		_, expiry, applied, cold := o.cache.vertices.PeekResident(key)
+		_, tombstone := o.cache.vertexTombstoneDeadlineLocked(key)
 		if !applied || cold || !expiry.Equal(deadline) || o.cache.vertexHLC[key] != (hlc.Timestamp{}) ||
-			o.cache.vertexTombstones[key].ts != (hlc.Timestamp{}) {
+			tombstone {
 			return errStoredEdgeAddNeedsOwner
 		}
 		floor, err := o.cache.appliedVertexBarrierFromCutLocked(view, key)

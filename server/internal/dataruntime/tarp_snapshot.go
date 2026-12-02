@@ -204,7 +204,8 @@ type preparedTarpGraphSnapshot struct {
 	reuseGraphDescriptors bool
 	coldBase              *graphcache.ColdVertexSnapshotBase
 	vertexReplacement     *graphstore.GraphVertexReplacement[string]
-	edgeInsertion         *graphstore.SnapshotEdgeInsertion[string]
+	edgeInsertion         *graphstore.SnapshotEdgeInsertions[string]
+	topologyAppends       *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
 	coveredAddReuse       *graphcache.CoveredSnapshotAddReuse
 	beginAddedSourceReuse func() (func(bool), error)
 	pendingAdds           snapshotAddOwners
@@ -272,11 +273,19 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 				if !initial.coldBase.CanReuseVertexReplacementDescriptors(active) {
 					return nil
 				}
-				insertion, err := initial.vertexMerge.CompareNewProtectedEdge(active.Rows(), staged)
+				insertion, err := initial.vertexMerge.CompareProtectedEdgeInsertions(active.Rows(), staged)
 				if err != nil {
 					return s.snapshotShapeProbeError(ctx, err)
 				}
 				if insertion != nil {
+					counts := insertion.ExistingSourceAppends()
+					if len(counts) != 0 {
+						appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), initial.rows.Recovery(staged), counts, initial.at)
+						if err != nil || appends == nil {
+							return s.snapshotShapeProbeError(ctx, err)
+						}
+						base.topologyAppends = appends
+					}
 					base.edgeInsertion = insertion
 					return nil
 				}
@@ -323,6 +332,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 			prepared.coldBase = initial.coldBase
 			prepared.vertexReplacement = base.vertexReplacement
 			prepared.edgeInsertion = base.edgeInsertion
+			prepared.topologyAppends = base.topologyAppends
 		}
 		if initial.graph == nil && !base.equalGraph {
 			initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()
@@ -392,7 +402,7 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		case prepared.vertexReplacement != nil:
 			graphStage, err = s.runtime.graph.BeginVertexReplacementStorageGenerationInstall(prepared.graph, prepared.coldBase, prepared.vertexReplacement, nil)
 		case prepared.edgeInsertion != nil:
-			graphStage, err = s.runtime.graph.BeginSnapshotEdgeInsertionStorageGenerationInstall(prepared.graph, prepared.coldBase, prepared.edgeInsertion)
+			graphStage, err = s.runtime.graph.BeginSnapshotEdgeInsertionsStorageGenerationInstall(prepared.graph, prepared.coldBase, prepared.edgeInsertion, prepared.topologyAppends)
 		default:
 			graphStage, err = s.runtime.graph.BeginWholeStateInstall(prepared.graph)
 		}
@@ -527,7 +537,8 @@ type tarpSnapshotBase struct {
 	graphDigest       [32]byte
 	equalGraph        bool
 	vertexReplacement *graphstore.GraphVertexReplacement[string]
-	edgeInsertion     *graphstore.SnapshotEdgeInsertion[string]
+	edgeInsertion     *graphstore.SnapshotEdgeInsertions[string]
+	topologyAppends   *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
 }
 
 // Both native installers validate the staged graph and its active relay base
@@ -713,7 +724,7 @@ type receiptGraphReuse struct {
 	base              *graphcache.ColdVertexSnapshotBase
 	appends           *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
 	vertexReplacement *graphstore.GraphVertexReplacement[string]
-	edgeInsertion     *graphstore.SnapshotEdgeInsertion[string]
+	edgeInsertion     *graphstore.SnapshotEdgeInsertions[string]
 }
 
 // reusableReceiptGraph compares and certifies the prepared Graph on one
@@ -738,21 +749,25 @@ func (s *Executor) reusableReceiptGraph(
 			return s.snapshotGraphReuseProbeError(ctx, err)
 		}
 		var vertexReplacement *graphstore.GraphVertexReplacement[string]
-		var edgeInsertion *graphstore.SnapshotEdgeInsertion[string]
+		var edgeInsertion *graphstore.SnapshotEdgeInsertions[string]
 		if !matches {
 			if s.namespaceFormat != "" {
-				counts, vertexReplacement, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, at)
+				// The topology count declines other shapes by point read.
+				// Plan new buckets before scanning for Vertex changes.
+				edgeInsertion, err = rows.CompareSnapshotEdgeInsertions(ctx, active.Rows(), staged, at)
+				if err != nil {
+					return s.snapshotShapeProbeError(ctx, err)
+				}
+				if edgeInsertion != nil {
+					counts = edgeInsertion.ExistingSourceAppends()
+				} else {
+					counts, vertexReplacement, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, at)
+				}
 			} else {
 				vertexReplacement, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
 			}
 			if err != nil {
 				return s.snapshotShapeProbeError(ctx, err)
-			}
-			if vertexReplacement == nil && s.namespaceFormat != "" {
-				edgeInsertion, err = rows.CompareSnapshotEdgeInsertion(ctx, active.Rows(), staged, at)
-				if err != nil {
-					return s.snapshotShapeProbeError(ctx, err)
-				}
 			}
 			if vertexReplacement == nil && edgeInsertion == nil {
 				return nil

@@ -29,29 +29,28 @@ type tombstoneEntry struct {
 	expiration time.Time
 }
 
-// setVertexTombstoneLocked stamps a tombstone keyed on key. A newer
-// incoming HLC supersedes any older tombstone. Equal-HLC replay keeps the
-// earlier absolute expiration so repeated Snapshot cannot renew D4.
-func (c *GraphCache[S, T]) setVertexTombstoneLocked(key S, ts hlc.Timestamp, expiration time.Time) {
-	c.setVertexTombstoneWithIdentityLocked(key, ts, expiration, false)
-}
-
-func (c *GraphCache[S, T]) setVertexTombstoneWithIdentityLocked(key S, ts hlc.Timestamp, expiration time.Time, knownIdentity bool) {
-	previous, present := c.vertexTombstones[key]
-	retained, ok := previous.replace(ts, expiration)
-	if !ok {
+// Keep the earlier absolute expiration on equal-HLC replay.
+func (c *GraphCache[S, T]) setVertexTombstoneWithIdentityLocked(key S, ts hlc.Timestamp, expiration time.Time, before graphstore.Floor, knownIdentity bool) {
+	previous := c.vertexTombstoneBeforeApplyLocked(key, before)
+	retained, accepted := previous.replace(ts, expiration)
+	if !accepted {
 		return
 	}
-	before := knownIdentity || present || c.vertexHasCausalStateLocked(key)
-	if c.vertexTombstones == nil {
-		c.vertexTombstones = make(map[S]tombstoneEntry)
+	c.installVertexTombstoneLocked(key, retained, knownIdentity)
+	if !previous.matchesFloor(retained.floor()) {
+		c.trackVertexTombstoneEditLocked(key, retained)
 	}
-	c.vertexTombstones[key] = retained
+}
+
+// Recovery uses this projection path for already committed tombstone rows.
+func (c *GraphCache[S, T]) installVertexTombstoneLocked(key S, retained tombstoneEntry, knownIdentity bool) {
+	before := knownIdentity || c.vertexHasCausalStateLocked(key)
+	c.setVertexTombstoneProjectionLocked(key, retained)
 	c.trackVertexTombstoneDeadlineLocked(key, retained.expiration)
 	c.updateVertexCausalIdentityLocked(key, before, true)
 }
 
-// setEdgeTombstoneLocked is the edge sibling of setVertexTombstoneLocked.
+// setEdgeTombstoneLocked records the latest retained Delete for an Edge.
 func (c *GraphCache[S, T]) setEdgeTombstoneLocked(tail, head S, ts hlc.Timestamp, expiration time.Time) {
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	previous, found := c.edgeTombstones[key]
@@ -93,7 +92,7 @@ func (c *GraphCache[S, T]) applySnapshotVertexTombstoneHLC(key S, ts hlc.Timesta
 	c.applyVertexBarrierPreimageLocked(key, state.barrier)
 	defer c.releaseVertexBarrierPreimageLocked()
 	c.deleteVertexLocked(key)
-	c.recordVertexDeleteFloorsLocked(key, ts, expiration, coldClock)
+	c.recordVertexDeleteFloorsLocked(key, ts, expiration, state.tombstone.floor(), coldClock)
 	return nil
 }
 
@@ -223,7 +222,7 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 	}
 	for _, key := range accepted {
 		c.applyVertexBarrierPreimageLocked(key, before[key].barrier.HLC)
-		c.recordVertexDeleteFloorsLocked(key, ts, expiration, takeStoredVertexClock(before, key))
+		c.recordVertexDeleteFloorsLocked(key, ts, expiration, before[key].tombstone, takeStoredVertexClock(before, key))
 		c.releaseVertexBarrierPreimageLocked()
 	}
 	if !deferSearchRecovery {
@@ -232,8 +231,8 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 	return n, outcomes, nil
 }
 
-func (c *GraphCache[S, T]) recordVertexDeleteFloorsLocked(key S, ts hlc.Timestamp, expiration time.Time, coldClock bool) {
-	c.setVertexTombstoneWithIdentityLocked(key, ts, expiration, coldClock)
+func (c *GraphCache[S, T]) recordVertexDeleteFloorsLocked(key S, ts hlc.Timestamp, expiration time.Time, before graphstore.Floor, coldClock bool) {
+	c.setVertexTombstoneWithIdentityLocked(key, ts, expiration, before, coldClock)
 	if coldClock {
 		// Admission already compared this exact old clock to ts.
 		c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, true)
@@ -458,12 +457,14 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 	for i, key := range accepted {
 		coldClock := before[key].coldClocked
 		barrier := before[key].barrier.HLC
+		tombstone := before[key].tombstone
 		if useStorage {
 			coldClock = storedPlan.coldClocked[i]
 			barrier = storedPlan.barriers[key]
+			tombstone = storedPlan.tombstones[key]
 		}
 		c.applyVertexBarrierPreimageLocked(key, barrier)
-		c.recordVertexDeleteFloorsLocked(key, ts, expiration, coldClock)
+		c.recordVertexDeleteFloorsLocked(key, ts, expiration, tombstone, coldClock)
 		c.releaseVertexBarrierPreimageLocked()
 	}
 	c.rebuildIncompleteSearchLocked()
