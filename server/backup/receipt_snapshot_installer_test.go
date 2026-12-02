@@ -238,13 +238,15 @@ func TestReceiptSnapshotStreamedRowsRejectSelectionDriftAndReopen(t *testing.T) 
 	drift := true
 	var stages int
 	var candidateProjection *graphcache.GraphCache[string, *pb.Vertex]
+	var staleProjections []*graphcache.GraphCache[string, *pb.Vertex]
 	codec := receiptSnapshotSelectionCodec{afterGraph: func(ctx context.Context, target *graphstore.Generation, graph *graphcache.GraphCache[string, *pb.Vertex]) error {
 		stages++
 		candidateProjection = graph
 		if !drift {
 			return nil
 		}
-		// Advance the active revision after the hidden graph was verified,
+		staleProjections = append(staleProjections, graph)
+		// Advance the active revision after the hidden graph was staged,
 		// without changing its graph, receipt ledger, or relay state.
 		return target.Database().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
 			return rows.DeleteVertex(writer, gen, "absent-in-both-cuts")
@@ -306,6 +308,14 @@ func TestReceiptSnapshotStreamedRowsRejectSelectionDriftAndReopen(t *testing.T) 
 	if result, err := install(runtime); err == nil || !strings.Contains(err.Error(), "state drifted after 3 attempts") ||
 		result.Header != nil || stages != 3 {
 		t.Fatalf("native stale selection = %+v/%v, stages=%d", result, err, stages)
+	}
+	if len(staleProjections) != 3 {
+		t.Fatalf("stale native Graph attempts = %d, want 3", len(staleProjections))
+	}
+	for _, graph := range staleProjections {
+		if graph.StorageBoundTo(runtime.GraphStore()) || graph.VertexCount() != 0 || graph.EdgeCount() != 0 {
+			t.Fatal("stale preparation built a detached Graph before the retry")
+		}
 	}
 	check(runtime, false)
 	if err := runtime.Close(); err != nil {

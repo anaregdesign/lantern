@@ -489,3 +489,78 @@ func TestGenerationComparisonRequiresBothExactSourceInsertionRows(t *testing.T) 
 		})
 	}
 }
+
+func TestGenerationInspectBaseRejectsDriftAndSharesTheReservedSnapshot(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	writeActive := func(value string) error {
+		return db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+			w.Put(append(ServicePrefix(gen), 1), []byte(value))
+			return nil
+		})
+	}
+	if err := writeActive("before"); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w Writer) error {
+		w.Put(append(ServicePrefix(gen), 1), []byte("staged"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(view GenerationRows, want string) {
+		t.Helper()
+		raw, err := view.ServiceRecord(1)
+		if err != nil || string(raw) != want {
+			t.Fatalf("service record at %d = %q/%v, want %q", view.ID(), raw, err, want)
+		}
+	}
+	if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
+		if active.Revision != target.baseRevision || active.Snapshot != staged.snapshot ||
+			active.Generation == staged.ID() || len(db.pins) != 1 || db.pins[active.Generation] != 1 {
+			t.Fatal("inspection did not borrow the exact reserved cut and staged rows from one pin")
+		}
+		check(active.Rows(), "before")
+		check(staged, "staged")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var borrowed GenerationRows
+	if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
+		borrowed = staged
+		if err := writeActive("intervening write"); err != nil {
+			return err
+		}
+		check(active.Rows(), "before")
+		check(staged, "staged")
+		return nil
+	}); !errors.Is(err, ErrGenerationChanged) {
+		t.Fatalf("inspection with concurrent write = %v", err)
+	}
+	if _, err := borrowed.ServiceRecord(1); !errors.Is(err, tarp.ErrClosed) || len(db.pins) != 0 {
+		t.Fatalf("inspection leaked borrowed Snapshot or pin: %v, %v", err, db.pins)
+	}
+	if err := target.InspectBase(ctx, func(*ReadView, GenerationRows) error {
+		t.Fatal("stale base was handed to inspector")
+		return nil
+	}); !errors.Is(err, ErrGenerationChanged) {
+		t.Fatalf("inspection after active revision change = %v", err)
+	}
+	if err := target.Publish(ctx, nil); !errors.Is(err, ErrGenerationChanged) {
+		t.Fatalf("selector accepted stale generation after inspection: %v", err)
+	}
+}

@@ -649,46 +649,44 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}, nil
 }
 
-// reusableReceiptGraph binds exact physical equality to the same reserved
-// revision as the serving descriptor proof. Any subsequent active revision
-// change makes Generation.Publish refuse that attempt.
+// reusableReceiptGraph compares and certifies the prepared Graph on one
+// reserved cut. Drift retries before allocating a detached projection.
 func (s *Executor) reusableReceiptGraph(
 	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation,
-) (_ *graphcache.ColdVertexSnapshotBase, err error) {
-	var equal bool
-	err = target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
-		var compareErr error
-		equal, compareErr = staged.EqualGraph(ctx, active)
-		if compareErr != nil {
-			return s.receiptGraphReuseProbeError(ctx, compareErr)
+) (*graphcache.ColdVertexSnapshotBase, error) {
+	var reused *graphcache.ColdVertexSnapshotBase
+	err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
+		equal, err := staged.EqualGraph(ctx, active.Rows())
+		if err != nil {
+			return s.receiptGraphReuseProbeError(ctx, err)
 		}
-		if equal {
-			// Reuse skips detached recovery. Check its mandatory staged
-			// projection metadata on the very cut used for equality.
-			return staged.VerifyGraphMetadata(ctx)
+		if !equal {
+			return nil
+		}
+		// Reuse skips detached recovery, so its staged metadata must
+		// pass on the same pinned cut.
+		if err := staged.VerifyGraphMetadata(ctx); err != nil {
+			return err
+		}
+		certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, active)
+		if err != nil {
+			return s.receiptGraphReuseProbeError(ctx, err)
+		}
+		if certified.CanReuseDescriptors(active) {
+			reused = certified
 		}
 		return nil
 	})
-	if err != nil || !equal {
+	if err == graphstore.ErrGenerationChanged {
+		if canceled := ctx.Err(); canceled != nil {
+			return nil, canceled
+		}
+		return nil, errReceiptBaselineInstallDrift
+	}
+	if err != nil {
 		return nil, err
 	}
-	base, err := target.PinBase(ctx)
-	if errors.Is(err, graphstore.ErrGenerationChanged) {
-		// The existing selector retries against a fresh base after drift.
-		return nil, ctx.Err()
-	}
-	if err != nil {
-		return nil, s.receiptGraphReuseProbeError(ctx, err)
-	}
-	defer func() { err = errors.Join(err, base.Close()) }()
-	certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, base)
-	if err != nil {
-		return nil, s.receiptGraphReuseProbeError(ctx, err)
-	}
-	if !certified.CanReuseDescriptors(base) {
-		return nil, nil
-	}
-	return certified, nil
+	return reused, nil
 }
 
 // A localized sealed DATA read failure can disqualify the optional reuse

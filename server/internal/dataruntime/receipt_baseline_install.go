@@ -128,6 +128,9 @@ func (s *Executor) installReceiptBaseline(
 			return fmt.Errorf("service: identify combined receipt baseline: %w", err)
 		}
 		stage, err := s.stageTarpReceiptBaseline(ctx, prepared)
+		if errors.Is(err, errReceiptBaselineInstallDrift) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
