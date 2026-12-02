@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
@@ -45,31 +46,37 @@ type searchGraphBackend interface {
 }
 
 func (r searchReader) Capture(ctx context.Context, spec query.Spec) (query.CaptureResult, error) {
-	rt := r.service.runtime
-	var disk *tarpDiskSearchReader
-	if rt != nil && rt.tarp != nil {
-		disk = rt.tarp.diskSearch
-	}
+	s := r.service
+	rt := s.runtime
 	var captured query.CaptureResult
-	capture := func() error {
-		if disk != nil {
-			var err error
-			captured, err = disk.tryCapture(ctx, rt.tarp.db, spec)
-			return err
+	if rt == nil || rt.tarp == nil || rt.tarp.diskSearch == nil {
+		err := s.withPublicGraphReadRetry(ctx, func() error {
+			// Keep backend failures separate from Graph publication failures.
+			captured = captureRAMSearch(ctx, s.cache, spec)
+			return nil
+		})
+		if err != nil {
+			return query.CaptureResult{}, err
 		}
-		// Keep backend errors separate: a publication fault or conflict must
-		// still be checked before that error is exposed to the caller.
-		captured = captureRAMSearch(ctx, r.service.cache, spec)
-		return nil
+		return captured, nil
 	}
+	disk, db := rt.tarp.diskSearch, rt.tarp.db
 	for {
-		err := r.service.withPublicGraphReadRetry(ctx, capture)
+		var err error
+		if rt.ReceiptsEnabled() {
+			err = s.withPublicGraphReadRetry(ctx, func() error {
+				var captureErr error
+				captured, captureErr = disk.tryCapture(ctx, db, spec)
+				return captureErr
+			})
+		} else {
+			captured, err = s.capturePinnedDiskSearch(ctx, disk, db, spec)
+		}
 		switch err {
 		case nil:
 			return captured, nil
 		case errDiskSearchPublishing:
-			// The fallback may hold the Graph publication read gate. Wait
-			// for the refresh only after leaving that cut, then recapture.
+			// Wait outside the Graph and Snapshot latches, then recapture.
 			if rt.closed.Load() {
 				return query.CaptureResult{BackendError: search.ErrIndexIncomplete}, nil
 			}
@@ -80,6 +87,57 @@ func (r searchReader) Capture(ctx context.Context, spec query.Spec) (query.Captu
 			return query.CaptureResult{}, err
 		}
 	}
+}
+
+// Certify one exact Graph and Search pin under the publication gate.
+// A successful later write leaves the pinned results valid. A fault, even
+// one repaired before completion, still refuses the output.
+func (s *Executor) capturePinnedDiskSearch(ctx context.Context, disk *tarpDiskSearchReader, db *graphstore.DB, spec query.Spec) (query.CaptureResult, error) {
+	s.snapshotReadCutMu.RLock()
+	defer s.snapshotReadCutMu.RUnlock()
+	var pinned pinnedTarpDiskSearch
+	defer pinned.close()
+	var faulted <-chan struct{}
+	var captured query.CaptureResult
+	err := s.withCommittedView(func() error {
+		if err := ctx.Err(); err != nil {
+			return ctxToConnect(err)
+		}
+		var err error
+		pinned, err = disk.tryPin(ctx, db)
+		if err == errDiskSearchPublishing {
+			return err
+		}
+		faulted = s.publicationFaultCh
+		captured.BackendError = err
+		return nil
+	})
+	if err != nil {
+		return query.CaptureResult{}, err
+	}
+	if pinned.view == nil {
+		return captured, nil
+	}
+	// finish closes the pin and releases the disk reader before the Graph
+	// recheck. A Graph writer may be waiting for the Search publisher.
+	captured = pinned.finish(ctx, spec)
+	gate := s.lockPublicationGate("generation_probe", true)
+	defer gate.Unlock()
+	if fault := s.storageFault(); fault != nil {
+		return query.CaptureResult{}, graphReadError(fault)
+	}
+	select {
+	case <-faulted:
+		return query.CaptureResult{}, publicationGapError()
+	default:
+	}
+	if s.publicGraphFaultLocked() {
+		return query.CaptureResult{}, publicationGapError()
+	}
+	if captured.BackendError == nil && ctx.Err() != nil {
+		return query.CaptureResult{BackendError: ctx.Err()}, nil
+	}
+	return captured, nil
 }
 
 // captureRAMSearch runs under the publication cut and detaches full Vertices
