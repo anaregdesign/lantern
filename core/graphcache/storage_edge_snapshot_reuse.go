@@ -2,8 +2,10 @@ package graphcache
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -15,6 +17,7 @@ type CoveredSnapshotAddReuse struct {
 	begin      func() (func(bool), error)
 	insertions func(uint64) (*graphstore.GraphSourceInsertions, error)
 	owners     int
+	earliest   time.Time
 }
 
 // OwnerCount names the exact number of complete Graph WAL owners in this proof.
@@ -23,6 +26,12 @@ func (r *CoveredSnapshotAddReuse) OwnerCount() int {
 		return 0
 	}
 	return r.owners
+}
+
+// liveAt uses the receiver's fixed Snapshot application time. If any
+// owned Source was elapsed at that cut, normal restore must normalize it.
+func (r *CoveredSnapshotAddReuse) liveAt(at time.Time) bool {
+	return r != nil && !at.IsZero() && (r.earliest.IsZero() || at.Before(r.earliest))
 }
 
 // SourceInsertions gives the allowed additions to the original Graph.
@@ -48,6 +57,7 @@ type coveredSnapshotAddBucket[S comparable, T any] struct {
 // The certificate contains only the disjoint buckets named by complete owners.
 type coveredSnapshotAddReuse[S comparable, T any] struct {
 	ownerCount int
+	earliest   time.Time
 	byKey      map[graphstore.EdgeKey[S]]int
 	buckets    []coveredSnapshotAddBucket[S, T]
 }
@@ -93,8 +103,11 @@ func snapshotAddReuseCandidate[S comparable, T any](adds map[EdgeContributionKey
 			for j, row := range bucket.rows {
 				identity := EdgeContributionKey[S]{Tail: bucket.key.Tail, Head: bucket.key.Head, ContribID: row.ID.ContribID}
 				proof, ok := adds[identity]
-				if !ok || proof.owner != owner || proof.bucketIndex != i || proof.rowIndex != j || !row.Source.Expiration.IsZero() {
+				if !ok || proof.owner != owner || proof.bucketIndex != i || proof.rowIndex != j {
 					return nil
+				}
+				if deadline := row.Source.Expiration; !deadline.IsZero() && (reuse.earliest.IsZero() || deadline.Before(reuse.earliest)) {
+					reuse.earliest = deadline
 				}
 				count++
 			}
@@ -104,6 +117,24 @@ func snapshotAddReuseCandidate[S comparable, T any](adds map[EdgeContributionKey
 		return nil
 	}
 	return reuse
+}
+
+// permanentEndpoints limits the finite-Source lane to existing endpoints
+// whose liveness cannot change while the private Snapshot is prepared.
+func (r *coveredSnapshotAddReuse[S, T]) permanentEndpoints(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
+	for _, proof := range r.buckets {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		key := proof.owner.buckets[proof.ownerIndex].key
+		for _, endpoint := range [...]S{key.Tail, key.Head} {
+			meta, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, endpoint)
+			if err != nil || !found || !meta.Expiration.IsZero() {
+				return false, err
+			}
+		}
+	}
+	return true, ctx.Err()
 }
 
 // ready sets the weight-lock order to match GetEdgeDetails. The caller holds

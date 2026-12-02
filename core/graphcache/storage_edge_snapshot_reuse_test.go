@@ -7,7 +7,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 )
 
-func TestSnapshotAddReuseCandidateRequiresCompletePermanentExistingOwner(t *testing.T) {
+func TestSnapshotAddReuseCandidateRequiresCompleteExistingOwners(t *testing.T) {
 	type owner = StoredEdgeAddOwner[string, string]
 	type witness = StoredEdgeAddSnapshotSource[string, string]
 	type owners = map[EdgeContributionKey[string]]witness
@@ -60,7 +60,18 @@ func TestSnapshotAddReuseCandidateRequiresCompletePermanentExistingOwner(t *test
 	swapped := addsFor(multi)
 	swapped[secondIdentity] = witness{owner: multi, bucketIndex: 0}
 	finite := makeOwner()
-	finite.buckets[0].rows[1].Source.Expiration = time.Unix(100, 0)
+	deadline := time.Unix(100, 0)
+	finite.buckets[0].rows[0].Source.Expiration = deadline.Add(time.Second)
+	finite.buckets[0].rows[1].Source.Expiration = deadline
+	finiteProof := snapshotAddReuseCandidate(addsFor(finite))
+	if finiteProof == nil || !finiteProof.earliest.Equal(deadline) {
+		t.Fatal("finite owner did not preserve its earliest deadline")
+	}
+	window := &CoveredSnapshotAddReuse{earliest: finiteProof.earliest}
+	if !window.liveAt(deadline.Add(-time.Nanosecond)) || window.liveAt(deadline) ||
+		window.liveAt(deadline.Add(time.Nanosecond)) || window.liveAt(time.Time{}) {
+		t.Fatal("finite proof admitted an elapsed or missing frozen cut")
+	}
 	newBucket := makeOwner()
 	newBucket.buckets[0].sharedHeader = true
 	partial := addsFor(o)
@@ -74,7 +85,6 @@ func TestSnapshotAddReuseCandidateRequiresCompletePermanentExistingOwner(t *test
 		{"incomplete", partial},
 		{"missing later bucket", omitted},
 		{"wrong bucket witness", swapped},
-		{"finite source", addsFor(finite)},
 		{"new bucket", addsFor(newBucket)},
 		{"incomplete owners sharing one bucket", multiple},
 		{"complete owners sharing one bucket", overlap},

@@ -37,9 +37,10 @@ func (b *ColdVertexSnapshotBase) CanReuseDescriptors(view *graphstore.ReadView) 
 
 // CoveredAddReuse returns a checked publication stage for the certified
 // pending Source owners. The caller must prove the exact staged Graph delta
-// and recheck the owning WAL envelopes before beginning this stage.
-func (b *ColdVertexSnapshotBase) CoveredAddReuse(view *graphstore.ReadView) *CoveredSnapshotAddReuse {
-	if !b.Matches(view) {
+// and recheck the owning WAL envelopes before beginning this stage. The
+// application sample is shared with staging and final Source verification.
+func (b *ColdVertexSnapshotBase) CoveredAddReuse(view *graphstore.ReadView, at time.Time) *CoveredSnapshotAddReuse {
+	if !b.Matches(view) || !b.coveredAddReuse.liveAt(at) {
 		return nil
 	}
 	return b.coveredAddReuse
@@ -82,6 +83,15 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 	if err != nil || !matches {
 		return nil, err
 	}
+	if reuse != nil && !reuse.earliest.IsZero() {
+		permanent, err := reuse.permanentEndpoints(ctx, rows, view)
+		if err != nil {
+			return nil, err
+		}
+		if !permanent {
+			reuse = nil
+		}
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	reusable := c.searchIndex == nil && c.storage.expectedGeneration == 0
@@ -91,7 +101,7 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 	}
 	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
 		base.coveredAddReuse = &CoveredSnapshotAddReuse{
-			begin: reuse.begin, owners: reuse.ownerCount,
+			begin: reuse.begin, owners: reuse.ownerCount, earliest: reuse.earliest,
 			insertions: func(gen uint64) (*graphstore.GraphSourceInsertions, error) {
 				keys := make([]graphstore.EdgeKey[S], 0, len(reuse.buckets))
 				for _, proof := range reuse.buckets {

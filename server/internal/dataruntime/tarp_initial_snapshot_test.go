@@ -1469,6 +1469,19 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	t.Run("ExtraWALOnlyOwnerUsesDetachedRestore", func(t *testing.T) {
 		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "permanent-plus-wal-only")
 	})
+	t.Run("FiniteLiveReusesAndLaterExpires", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "finite-live")
+		})
+	})
+	t.Run("FiniteEqualityUsesDetachedRestore", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, true, "")
+		})
+	})
+	t.Run("FiniteEndpointUsesDetachedRestore", func(t *testing.T) {
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "finite-endpoint")
+	})
 	t.Run("ElapsedSameBucket", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true, true, "")
@@ -1503,7 +1516,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	multiBucket := batch == "multi-bucket"
 	walOnly := batch == "permanent-plus-wal-only"
 	permanent := batch == "permanent" || walOnly
-	wantReuse := permanent && !sameBucket && !walOnly
+	liveThenExpire := batch == "finite-live"
+	finiteEndpoint := batch == "finite-endpoint"
+	wantReuse := !sameBucket && !multiBucket && !walOnly && !elapsed && !finiteEndpoint
 	receiverNode, sourceNode, seedOrigin := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
 	ownerOrigin, otherOrigin := hlc.NodeID{4}, hlc.NodeID{5}
 	open := func(dir string, node hlc.NodeID) *ServingRuntime {
@@ -1549,7 +1564,11 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	put := func(origin hlc.NodeID, seq uint64, keys ...string) *pb.Mutation {
 		vertices := make([]*pb.Vertex, 0, len(keys))
 		for _, key := range keys {
-			vertices = append(vertices, &pb.Vertex{Key: key})
+			vertex := &pb.Vertex{Key: key}
+			if finiteEndpoint && key == otherKey.Tail {
+				vertex.Expiration = timestamppb.New(time.Now().Add(2 * time.Hour))
+			}
+			vertices = append(vertices, vertex)
 		}
 		return &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: seq, Hlc: newHLC(stamp+int64(seq), origin),
 			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}},
@@ -1598,6 +1617,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	originalIDs := [][]byte{id[:]}
 	originalOutcomes := graphcache.EdgeAddOutcomes{{Accepted: true, Effective: wantKeyWeight}}
 	otherAppliedWeight := wantOtherWeight
+	if elapsed && !sameBucket {
+		wantOtherWeight = 5
+	}
 	if multiBucket {
 		// Bucket order visits the wire positions 0, 2, 1. Both buckets
 		// keep their original permanent Source through the receiver cut.
@@ -1621,7 +1643,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			},
 			ContribIds: originalIDs,
 		}}
-	} else if batch != "" && !permanent {
+	} else if batch == "complete" || batch == "born-expired" || batch == "duplicate" {
 		// The second input sorts before the first within this HLC. The
 		// first request returns 64. In the second prefix, adding 100
 		// to 2^30 rounds to an increment of 128 before subtraction.
@@ -1991,6 +2013,36 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			t.Fatalf("old pin saw the new Source = %t/%v", found, err)
 		}
 	}
+	sourceProofAt := stageAt
+	if liveThenExpire {
+		if weight, found := target.graph.GetWeight(otherKey.Tail, otherKey.Head); !found || weight != 7 {
+			t.Fatalf("selected finite Source fold before expiry = %g/%t", weight, found)
+		}
+		proof := owners[graphcache.EdgeContributionKey[string]{Tail: otherKey.Tail, Head: otherKey.Head, ContribID: otherID}]
+		if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			return verifySnapshotPendingSource(ctx, view.Snapshot, view.Generation, proof, stageAt)
+		}); err != nil {
+			t.Fatalf("selector changed original expiration bytes: %v", err)
+		}
+		time.Sleep(time.Until(finiteDeadline))
+		sourceProofAt = time.Now()
+		if !sourceProofAt.Equal(finiteDeadline) {
+			t.Fatal("test did not reach the exact later TTL")
+		}
+		const originalFold = 5
+		if weight, found := target.graph.GetWeight(otherKey.Tail, otherKey.Head); !found || weight != originalFold {
+			t.Fatalf("reused descriptor fold at owned Source expiry = %g/%t", weight, found)
+		}
+		header, found, err := rows.GetEdge(old.Snapshot, old.Generation, otherKey)
+		if err != nil || !found {
+			t.Fatalf("old pinned Edge header = %+v/%t/%v", header, found, err)
+		}
+		prior, err := rows.LiveSourceSummary(ctx, old.Rows(), graphstore.EdgeEntry[string]{Key: otherKey, Edge: header}, sourceProofAt, true)
+		if err != nil || prior.Weight != originalFold || prior.Count != 1 {
+			t.Fatalf("old pinned fold = %+v/%v", prior, err)
+		}
+		wantOtherWeight = originalFold
+	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -2051,7 +2103,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	}
 	if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		for _, owner := range owners {
-			if err := verifySnapshotPendingSource(ctx, view.Snapshot, view.Generation, owner, stageAt); err != nil {
+			if err := verifySnapshotPendingSource(ctx, view.Snapshot, view.Generation, owner, sourceProofAt); err != nil {
 				return err
 			}
 		}
