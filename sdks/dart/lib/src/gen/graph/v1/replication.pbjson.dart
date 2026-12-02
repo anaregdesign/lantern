@@ -1299,6 +1299,7 @@ const SnapshotRequest$json = {
       '10': 'requiredFormat'
     },
     {'1': 'namespace_format', '3': 2, '4': 1, '5': 9, '10': 'namespaceFormat'},
+    {'1': 'max_frame_bytes', '3': 3, '4': 1, '5': 13, '10': 'maxFrameBytes'},
   ],
 };
 
@@ -1306,7 +1307,8 @@ const SnapshotRequest$json = {
 final $typed_data.Uint8List snapshotRequestDescriptor = $convert.base64Decode(
     'Cg9TbmFwc2hvdFJlcXVlc3QSQQoPcmVxdWlyZWRfZm9ybWF0GAEgASgOMhguZ3JhcGgudjEuU2'
     '5hcHNob3RGb3JtYXRSDnJlcXVpcmVkRm9ybWF0EikKEG5hbWVzcGFjZV9mb3JtYXQYAiABKAlS'
-    'D25hbWVzcGFjZUZvcm1hdA==');
+    'D25hbWVzcGFjZUZvcm1hdBImCg9tYXhfZnJhbWVfYnl0ZXMYAyABKA1SDW1heEZyYW1lQnl0ZX'
+    'M=');
 
 @$core.Deprecated('Use snapshotReceiptMetadataDescriptor instead')
 const SnapshotReceiptMetadata$json = {
@@ -1735,6 +1737,8 @@ const SnapshotEdge$json = {
       '5': 8,
       '10': 'noEndpointCreation'
     },
+    {'1': 'source_part', '3': 7, '4': 1, '5': 13, '10': 'sourcePart'},
+    {'1': 'last_source_part', '3': 8, '4': 1, '5': 8, '10': 'lastSourcePart'},
   ],
 };
 
@@ -1745,7 +1749,8 @@ final $typed_data.Uint8List snapshotEdgeDescriptor = $convert.base64Decode(
     'bnMYBCADKAsyIi5ncmFwaC52MS5TbmFwc2hvdEVkZ2VDb250cmlidXRpb25SDWNvbnRyaWJ1dG'
     'lvbnMSUwoRZGVyaXZlZF9hZ2dyZWdhdGUYBSABKAsyJi5ncmFwaC52MS5TbmFwc2hvdEVkZ2VE'
     'ZXJpdmVkQWdncmVnYXRlUhBkZXJpdmVkQWdncmVnYXRlEjAKFG5vX2VuZHBvaW50X2NyZWF0aW'
-    '9uGAYgASgIUhJub0VuZHBvaW50Q3JlYXRpb24=');
+    '9uGAYgASgIUhJub0VuZHBvaW50Q3JlYXRpb24SHwoLc291cmNlX3BhcnQYByABKA1SCnNvdXJj'
+    'ZVBhcnQSKAoQbGFzdF9zb3VyY2VfcGFydBgIIAEoCFIObGFzdFNvdXJjZVBhcnQ=');
 
 @$core.Deprecated('Use snapshotEdgeCausalBarrierDescriptor instead')
 const SnapshotEdgeCausalBarrier$json = {
