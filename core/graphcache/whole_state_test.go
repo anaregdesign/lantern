@@ -344,10 +344,48 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 	if err := live.WriteStorageGeneration(ctx, rows, next); err != nil {
 		t.Fatal(err)
 	}
+	if err := next.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
+		equal, err := staged.EqualGraph(ctx, active)
+		if err != nil || !equal {
+			t.Fatalf("equivalent generation requires exact raw Graph equality: %t/%v", equal, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base, err := next.PinBase(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certified, err := live.CertifyColdVertexSnapshotBase(ctx, rows, base)
+	if err = errors.Join(err, base.Close()); err != nil {
+		t.Fatal(err)
+	}
+	configured := NewGraphCacheWithStaging[string, string](time.Hour)
+	live.gcSweepPlan = []vertexID{id}
+	equivalent, err := live.BeginEquivalentStorageGenerationInstall(configured, certified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer equivalent.Abort()
+	refused := errors.New("test: reject equivalent selector")
+	err = next.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return refused })
+	equivalent.Abort()
+	if !errors.Is(err, refused) || len(live.gcSweepPlan) != 1 || live.gcSweepPlan[0] != id {
+		t.Fatalf("refused equivalent generation changed maintenance state: %v/%v", err, live.gcSweepPlan)
+	}
+	equivalent, err = live.BeginEquivalentStorageGenerationInstall(configured, certified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer equivalent.Abort()
 	if err := next.Publish(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	live.EquivalentStorageGenerationPublished()
+	equivalent.CommitStorageGeneration()
+	if live.gcSweepPlan != nil || live.edges.bucket("v", "v") != bucket {
+		t.Fatal("equivalent selection retained prior maintenance or replaced the existing bucket")
+	}
 	edges = live.SnapshotReplication().Graph.Edges
 	if len(edges) != 1 || len(edges[0].Contributions) != 1 {
 		t.Fatalf("equivalent generation lost cold Source authority: edges=%+v error=%v", edges, live.StorageError())

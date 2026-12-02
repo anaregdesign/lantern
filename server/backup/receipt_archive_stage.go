@@ -26,7 +26,7 @@ import (
 // publish all components under one new serving generation.
 type receiptWholeStateStage struct {
 	graph          *graphcache.GraphCache[string, *pb.Vertex]
-	prepareGraph   func(context.Context, *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], error)
+	prepareGraph   func(context.Context, *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], time.Time, error)
 	receipts       *mutationreceipt.Store
 	policy         mutationreceipt.Config
 	origins        []dataruntime.OriginState
@@ -105,12 +105,13 @@ func stageDecodedReceiptWholeStateArchive(
 	}
 	if source, ok := archive.graphSource.(*sealedReceiptGraph); ok {
 		allowImplicitEndpoints := archive.Graph[0].GetHeader().GetNamespaceFormat() == ""
-		stage.prepareGraph = func(ctx context.Context, target *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], error) {
+		stage.prepareGraph = func(ctx context.Context, target *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], time.Time, error) {
 			graph, err := newReceiptArchiveGraph(archive, defaultTTL, configureGraph)
 			if err != nil {
-				return nil, err
+				return nil, time.Time{}, err
 			}
-			return prepareNativeReceiptGraph(ctx, source, graph, target, allowImplicitEndpoints)
+			at, err := prepareNativeReceiptGraph(ctx, source, target, allowImplicitEndpoints)
+			return graph, at, err
 		}
 		return stage, nil
 	}

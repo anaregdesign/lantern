@@ -9,14 +9,15 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 )
 
-// WholeStateInstall is a reversible in-place replacement of every graph,
-// causal, prefix, and search-index datum. It keeps the GraphCache pointer and
-// its publication/search locks stable for long-lived readers. The caller must
-// defer Abort immediately and finish the stage exactly once.
+// WholeStateInstall holds a GraphCache's publication and search locks while
+// the caller selects a replacement or equivalent generation. The GraphCache
+// pointer stays stable for long-lived readers. The caller must defer Abort
+// immediately and finish the stage exactly once.
 type WholeStateInstall[S comparable, T any] struct {
-	cache    *GraphCache[S, T]
-	previous graphCacheWholeState[S, T]
-	closed   bool
+	cache             *GraphCache[S, T]
+	previous          graphCacheWholeState[S, T]
+	equivalentStorage bool
+	closed            bool
 }
 
 type graphCacheWholeState[S comparable, T any] struct {
@@ -67,6 +68,21 @@ type graphCacheWholeState[S comparable, T any] struct {
 // blocked until Commit or Abort, so no pointer outside GraphCache can observe
 // a partial replacement.
 func (c *GraphCache[S, T]) BeginWholeStateInstall(candidate *GraphCache[S, T]) (*WholeStateInstall[S, T], error) {
+	return c.beginWholeStateInstall(candidate, nil)
+}
+
+// BeginEquivalentStorageGenerationInstall holds the existing cold projection
+// through selection. The caller has certified the live projection against
+// the reserved active cut and proved the hidden Graph rows exactly equal.
+// The candidate supplies the same policy check as a normal replacement.
+func (c *GraphCache[S, T]) BeginEquivalentStorageGenerationInstall(candidate *GraphCache[S, T], base *ColdVertexSnapshotBase) (*WholeStateInstall[S, T], error) {
+	if base == nil || !base.reuseDescriptors {
+		return nil, errors.New("graphcache: missing certified equivalent storage base")
+	}
+	return c.beginWholeStateInstall(candidate, base)
+}
+
+func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], equivalent *ColdVertexSnapshotBase) (*WholeStateInstall[S, T], error) {
 	if c == nil || candidate == nil || c == candidate ||
 		c.publicationGate == nil || candidate.publicationGate == nil {
 		return nil, errors.New("graphcache: whole-state install requires distinct staged caches")
@@ -79,22 +95,36 @@ func (c *GraphCache[S, T]) BeginWholeStateInstall(candidate *GraphCache[S, T]) (
 	candidateCausalLimits := candidate.causalLimits
 	candidateHasPrefixIndex := candidate.prefixKeys != nil
 	candidateHasSearchIndex := candidate.searchIndex != nil
-	next := candidate.wholeStateLocked()
+	var next graphCacheWholeState[S, T]
+	if equivalent == nil {
+		next = candidate.wholeStateLocked()
+	}
 	candidate.searchCommitMu.RUnlock()
 	candidate.mu.RUnlock()
 
 	c.mu.Lock()
 	c.publicationGate.Lock()
 	c.searchCommitMu.Lock()
-	if c.retainDanglingEdgeHistory != candidateRetainsEdgeHistory ||
+	var err error
+	switch {
+	case c.retainDanglingEdgeHistory != candidateRetainsEdgeHistory ||
 		c.defaultTTL != candidateDefaultTTL ||
 		c.causalLimits != candidateCausalLimits ||
 		(c.prefixKeys != nil) != candidateHasPrefixIndex ||
-		(c.searchIndex != nil) != candidateHasSearchIndex {
+		(c.searchIndex != nil) != candidateHasSearchIndex:
+		err = errors.New("graphcache: whole-state candidate policy differs")
+	case equivalent != nil && (c.storage == nil || c.storage.db != equivalent.db || c.storage.expectedGeneration != 0 ||
+		c.searchIndex != nil || !c.storage.ownsEdgeReaders(c.edges) || c.storage.hasDetachedReset.Load()):
+		err = errors.New("graphcache: equivalent whole-state install requires the bound storage projection")
+	}
+	if err != nil {
 		c.searchCommitMu.Unlock()
 		c.publicationGate.Unlock()
 		c.mu.Unlock()
-		return nil, errors.New("graphcache: whole-state candidate policy differs")
+		return nil, err
+	}
+	if equivalent != nil {
+		return &WholeStateInstall[S, T]{cache: c, equivalentStorage: true}, nil
 	}
 	previous := c.wholeStateLocked()
 	next.vertexHLCHighWater = max(next.vertexHLCHighWater, previous.vertexHLCHighWater)
@@ -215,7 +245,11 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 	if s == nil || s.closed {
 		return
 	}
-	s.cache.storageGenerationPublishedLocked()
+	if s.equivalentStorage {
+		s.cache.resetStorageGenerationMaintenanceLocked()
+	} else {
+		s.cache.storageGenerationPublishedLocked()
+	}
 	s.Commit()
 }
 
@@ -225,7 +259,9 @@ func (s *WholeStateInstall[S, T]) Abort() {
 	if s == nil || s.closed {
 		return
 	}
-	s.cache.installWholeStateLocked(s.previous)
+	if !s.equivalentStorage {
+		s.cache.installWholeStateLocked(s.previous)
+	}
 	s.closed = true
 	s.cache.searchCommitMu.Unlock()
 	s.cache.publicationGate.Unlock()

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
-	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -16,19 +15,13 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func prepareNativeReceiptGraph(ctx context.Context, source *sealedReceiptGraph, graph *graphcache.GraphCache[string, *pb.Vertex], target *graphstore.Generation, allowImplicitEndpoints bool) (*graphcache.GraphCache[string, *pb.Vertex], error) {
+func prepareNativeReceiptGraph(ctx context.Context, source *sealedReceiptGraph, target *graphstore.Generation, allowImplicitEndpoints bool) (time.Time, error) {
 	rows, err := graphstorage.Rows()
 	if err != nil {
-		return nil, err
+		return time.Time{}, err
 	}
 	now := time.Now()
-	if err := stageNativeReceiptRows(ctx, source, rows, target, now, allowImplicitEndpoints); err != nil {
-		return nil, err
-	}
-	if err := graph.RestoreStagedStorage(ctx, rows, target, now); err != nil {
-		return nil, err
-	}
-	return graph, nil
+	return now, stageNativeReceiptRows(ctx, source, rows, target, now, allowImplicitEndpoints)
 }
 
 // The sealed native source already passed receipt envelope and cross-frame
