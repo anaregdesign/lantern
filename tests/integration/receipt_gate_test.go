@@ -32,6 +32,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	client "github.com/anaregdesign/lantern/sdks/go"
@@ -7520,6 +7521,11 @@ func TestDurableReceiptSnapshotSignedWireProtectedResetProjection(t *testing.T) 
 			resetCount: 1, finitePriorReset: true, failSelectedRead: true,
 		})
 	})
+	t.Run("selected disk Search races its worker", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{
+			resetCount: 1, finitePriorReset: true, replaceVertex: true, diskSearch: true,
+		})
+	})
 	t.Run("two permanent Resets", func(t *testing.T) {
 		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{resetCount: 2})
 	})
@@ -7626,6 +7632,7 @@ type receiptSnapshotGraphChange struct {
 	resetCount                      int
 	finitePriorReset                bool
 	failSelectedRead                bool
+	diskSearch                      bool
 }
 
 type receiptSelectedRebuildObserver struct {
@@ -7657,6 +7664,18 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	observed, clockID := now.Add(2*time.Second), new(byte)
 	var configs [2]service.ReceiptDatabaseConfig
 	var configuredTarget atomic.Pointer[graphcache.GraphCache[string, *pb.Vertex]]
+	startSearch := func(runtime *service.ServingRuntime, path string) error {
+		if !change.diskSearch {
+			return nil
+		}
+		limits := service.SearchLimits{Enabled: true, DefaultLimit: 5, MaxLimit: 25}
+		if err := runtime.StartDiskSearch(ctx, path+".search", false, limits.AnalysisLimits,
+			func(_ string, value *pb.Vertex) search.Document { return search.Text(value.GetString_()) }); err != nil {
+			return err
+		}
+		runtime.Executor().WithSearchLimits(limits)
+		return nil
+	}
 	f := newPeerSecurityFixture(t, peerSecurityOptions{
 		Now:        func() time.Time { return observed },
 		TimeBounds: func() (time.Time, time.Time, error) { return observed, observed, nil },
@@ -7683,6 +7702,9 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			runtime, err := service.OpenReceiptDatabase(ctx, config, true)
 			if err != nil {
 				return nil, err
+			}
+			if err := startSearch(runtime, path); err != nil {
+				return nil, errors.Join(err, runtime.Close())
 			}
 			runtime.Executor().WithTombstoneTTL(time.Hour)
 			return runtime, nil
@@ -7886,6 +7908,16 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	before, ok := f.lastSeq(1)
 	if !ok || target.server.svc.LocalSeq(configs[0].NodeID) != 1 {
 		t.Fatal("receiver did not commit the initial relay and origin")
+	}
+	var oldSearch search.IndexMemoryStats
+	if change.diskSearch {
+		if hits := waitForSearchConvergence(t, ctx, "equivalent", nil, source.raw, target.raw); len(hits) == 0 || hits[0].key != resident {
+			t.Fatalf("original receipt Search was not ready: %+v", hits)
+		}
+		oldSearch = target.runtime.SearchIndexStats(ctx)
+		if oldSearch.Health != search.IndexHealthy || oldSearch.Generation == 0 {
+			t.Fatalf("unverified old receipt disk Search base: %+v", oldSearch)
+		}
 	}
 	oldEndpoint := receiptProtocolCapability(t, target).GetEndpoint()
 	finishBackup := pinNativeSnapshotBackup(t, ctx, target.server.svc.Public().BackupSnapshot)
@@ -8132,7 +8164,24 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		if policy == nil || policy.StorageBoundTo(target.runtime.GraphStore()) || policy.VertexCount() != 0 || policy.EdgeCount() != 0 {
 			t.Fatal("signed Receipt built an overlapping Graph before the confirmed marker")
 		}
-		if revision := target.runtime.GraphStore().CommittedRevision(); revision != old.Revision+1 {
+		if change.diskSearch {
+			wait, stopWaiting := context.WithTimeout(ctx, 4*time.Second)
+			defer stopWaiting()
+			tick := time.NewTicker(10 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				stats := target.runtime.SearchIndexStats(wait)
+				revision := target.runtime.GraphStore().CommittedRevision()
+				if stats.Health == search.IndexHealthy && stats.Generation != oldSearch.Generation && revision > old.Revision+1 {
+					break
+				}
+				select {
+				case <-tick.C:
+				case <-wait.Done():
+					t.Fatalf("disk Search did not select its new base while Receipt Graph rebuild was held: %+v, revision %d", stats, revision)
+				}
+			}
+		} else if revision := target.runtime.GraphStore().CommittedRevision(); revision != old.Revision+1 {
 			t.Fatalf("selected Receipt rebuild started at revision %d, want %d", revision, old.Revision+1)
 		}
 		capability, err := target.raw.GetReceiptCapability(ctx, connect.NewRequest(&pb.GetReceiptCapabilityRequest{}))
@@ -8344,6 +8393,18 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	}
 	check := func(wire receiptProtocolWireServer) {
 		t.Helper()
+		if change.diskSearch {
+			result, err := wire.raw.SearchVertices(ctx, connect.NewRequest(&pb.SearchVerticesRequest{
+				Query: "replaced", Limit: 5, Prefix: resident, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hits := result.Msg.GetHits()
+			if len(hits) != 1 || hits[0].GetKey() != resident || hits[0].GetVertex().GetString_() != replacedValue {
+				t.Fatalf("selected receipt Search returned the wrong full Vertex: %+v", hits)
+			}
+		}
 		for i, id := range ids {
 			if got := status(wire.raw, id); !proto.Equal(got, original[i]) {
 				t.Fatalf("selected receipt %d = %v, want %v", i, got, original[i])
@@ -8558,6 +8619,9 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			t.Error(err)
 		}
 	})
+	if err := startSearch(reopened, config.Path); err != nil {
+		t.Fatal(err)
+	}
 	check(mountReceiptProtocolWireRuntime(t, reopened, config, provider.NetConfig{}, time.Hour, provider.ReceiptModeRestart))
 }
 

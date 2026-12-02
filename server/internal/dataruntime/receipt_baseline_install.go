@@ -389,7 +389,12 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		if graphStage == nil {
 			return errors.New("service: receipt Snapshot requires a staged graph")
 		}
-		defer graphStage.abort()
+		rebuild := graphStage.selectedRebuild(s.runtime.tarp.diskSearch != nil)
+		if rebuild != nil {
+			defer rebuild.abort()
+		} else {
+			defer graphStage.abort()
+		}
 		originStage, err := s.origins.stageWholeState(prepared.capture.Origins)
 		if err != nil {
 			return fmt.Errorf("service: stage origin baseline: %w", err)
@@ -444,14 +449,14 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			retiredStage.Commit()
 			storeStage.Commit()
 		}
-		err = s.publishTarpReceiptBaseline(ctx, tarpInstall, marker, release)
+		err = s.publishTarpReceiptBaseline(ctx, tarpInstall, marker, rebuild, release)
 		if err != nil {
 			if receiptBaselineCommitRequiresReopen(err) {
 				s.markReceiptCommitFaultLocked()
 			}
 			return fmt.Errorf("service: commit receipt baseline marker: %w", err)
 		}
-		if graphStage.rebuild != nil {
+		if rebuild != nil {
 			logger := s.logger
 			if logger == nil {
 				logger = slog.Default()
@@ -462,7 +467,7 @@ func (s *Executor) commitReceiptBaselineAttempt(
 				slog.Uint64("generation", tarpInstall.projection.stagedGeneration))
 			// The mutation Log has released its lock. Keep the exclusive
 			// committed view and the receipt admission through local restore.
-			if err := completeSelectedGraphRebuild(graphStage.rebuild.Complete); err != nil {
+			if err := completeSelectedGraphRebuild(rebuild.complete); err != nil {
 				s.markReceiptCommitFaultLocked()
 				selectedRebuildErr = fmt.Errorf("%w: %w", errReceiptBaselineSelectedRebuild, err)
 				return selectedRebuildErr

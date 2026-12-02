@@ -431,6 +431,30 @@ type selectedGraphSnapshotRebuild struct {
 	pinErr  error
 }
 
+func (s *snapshotProjectionStage) selectedRebuild(withPin bool) *selectedGraphSnapshotRebuild {
+	if s == nil || s.rebuild == nil {
+		return nil
+	}
+	return &selectedGraphSnapshotRebuild{stage: s.rebuild, withPin: withPin}
+}
+
+func (r *selectedGraphSnapshotRebuild) publish(
+	ctx context.Context, target *graphstore.Generation, validate func(active, staged uint64, snap *tarp.Snapshot) error,
+) error {
+	if r == nil || !r.withPin {
+		return target.Publish(ctx, validate)
+	}
+	view, selected, err := target.PublishAndPinSealedGraph(ctx, validate)
+	r.view = view
+	if selected {
+		// Even a failed pin follows a confirmed marker. Publish the
+		// ring, clock and origins once, then report local failure.
+		r.pinErr = err
+		return nil
+	}
+	return err
+}
+
 func (r *selectedGraphSnapshotRebuild) abort() {
 	r.stage.Abort()
 	if r.view != nil {
@@ -485,10 +509,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 	if err != nil {
 		return nil, err
 	}
-	var selectedRebuild *selectedGraphSnapshotRebuild
-	if graphStage != nil && graphStage.rebuild != nil {
-		selectedRebuild = &selectedGraphSnapshotRebuild{stage: graphStage.rebuild, withPin: r.diskSearch != nil}
-	}
+	selectedRebuild := graphStage.selectedRebuild(r.diskSearch != nil)
 	defer func() {
 		if rebuild != nil {
 			return
@@ -512,7 +533,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
-		validate := func(active, staged uint64, snap *tarp.Snapshot) error {
+		err := selectedRebuild.publish(ctx, projection.target, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if err := check(); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
@@ -538,20 +559,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 				}
 			}
 			return nil
-		}
-		var err error
-		if selectedRebuild != nil && selectedRebuild.withPin {
-			var selected bool
-			selectedRebuild.view, selected, err = projection.target.PublishAndPinSealedGraph(ctx, validate)
-			if selected {
-				// Even a failed pin follows a confirmed marker. Publish the
-				// ring, clock and origins once, then report local failure.
-				selectedRebuild.pinErr = err
-				return nil
-			}
-		} else {
-			err = projection.target.Publish(ctx, validate)
-		}
+		})
 		if errors.Is(err, graphstore.ErrGenerationChanged) || errors.Is(err, graphstore.ErrGenerationGraphUnverified) {
 			return &mutationlog.DefiniteWALAbort{Cause: err}
 		}
@@ -765,7 +773,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if err != nil {
 			return nil, err
 		}
-		if plannedGraph == nil && verifiedNative && s.runtime.tarp.diskSearch == nil {
+		if plannedGraph == nil && verifiedNative {
 			plannedGraph, err = s.prepareSelectedReceiptGraph(ctx, rows, target, at)
 			if err != nil {
 				return nil, err
@@ -1050,7 +1058,10 @@ type tarpReceiptInstall struct {
 	originCount int
 }
 
-func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker, release func(mutationlog.Entry)) error {
+func (s *Executor) publishTarpReceiptBaseline(
+	ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker,
+	rebuild *selectedGraphSnapshotRebuild, release func(mutationlog.Entry),
+) error {
 	r := s.runtime.tarp
 	projection := stage.projection
 	base, err := r.inspectSnapshotGraph(ctx, projection.target, false, nil, nil)
@@ -1081,7 +1092,7 @@ func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpRe
 		if w != r || entry.Seq != cut.last {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}
 		}
-		err := projection.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
+		err := rebuild.publish(ctx, projection.target, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if active != base.generation || !projection.matchesCuts(active, staged) {
 				return graphstore.ErrGenerationChanged
 			}
@@ -1112,6 +1123,9 @@ func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpRe
 		})
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
 			return &mutationlog.DefiniteWALAbort{Cause: errReceiptBaselineInstallDrift}
+		}
+		if errors.Is(err, graphstore.ErrGenerationGraphUnverified) {
+			return &mutationlog.DefiniteWALAbort{Cause: err}
 		}
 		return err
 	}, release)

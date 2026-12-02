@@ -104,7 +104,7 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 		stage, err := runtime.graph.BeginSelectedGraphOnlyStorageRebuild(p.coldBase, p.target, p.rebuildAt)
 		return prepareSnapshotSelectedRebuild(stage, err)
 	case snapshotProjectionReceiptSelectedRebuild:
-		if !runtime.ReceiptsEnabled() || runtime.tarp.diskSearch != nil || p.candidate == nil {
+		if !runtime.ReceiptsEnabled() || p.candidate == nil {
 			return nil, graphstore.ErrGenerationChanged
 		}
 		runtime.configureCandidateOperationalPolicy(p.candidate)
