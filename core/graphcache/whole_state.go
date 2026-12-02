@@ -439,18 +439,22 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 		return &WholeStateInstall[S, T]{cache: c, reuseStorageProjection: true}, nil
 	}
 	previous := c.wholeStateLocked()
-	next.vertexHLCHighWater = max(next.vertexHLCHighWater, previous.vertexHLCHighWater)
-	next.vertexHighWater = max(next.vertexHighWater, previous.vertexHighWater)
-	next.edgeHighWater = max(next.edgeHighWater, previous.edgeHighWater)
-	next.vertexBytesHighWater = max(next.vertexBytesHighWater, previous.vertexBytesHighWater)
-	next.edgeBytesHighWater = max(next.edgeBytesHighWater, previous.edgeBytesHighWater)
-	next.vertexRejected = previous.vertexRejected
-	next.edgeRejected = previous.edgeRejected
+	next.preserveLifetimeLocked(c)
 	stage := &WholeStateInstall[S, T]{
 		cache: c, previous: previous, materializedVertexFloors: materialized, requiresStorageSelector: target != nil,
 	}
 	c.installWholeStateLocked(next)
 	return stage, nil
+}
+
+func (state *graphCacheWholeState[S, T]) preserveLifetimeLocked(c *GraphCache[S, T]) {
+	state.vertexHLCHighWater = max(state.vertexHLCHighWater, c.vertexHLCHighWater)
+	state.vertexHighWater = max(state.vertexHighWater, c.vertexCausalHighWater)
+	state.edgeHighWater = max(state.edgeHighWater, c.edgeCausalHighWater)
+	state.vertexBytesHighWater = max(state.vertexBytesHighWater, c.vertexCausalBytesHighWater)
+	state.edgeBytesHighWater = max(state.edgeBytesHighWater, c.edgeCausalBytesHighWater)
+	state.vertexRejected = c.vertexCausalRejected
+	state.edgeRejected = c.edgeCausalRejected
 }
 
 func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {

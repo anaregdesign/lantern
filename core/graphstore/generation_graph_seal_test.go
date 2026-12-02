@@ -224,6 +224,12 @@ func TestSealStagedGraphFencesWritersAndSelection(t *testing.T) {
 	if err := service.Flush(); err != nil {
 		t.Fatal(err)
 	}
+	if view, err := target.PinSelectedSealedGraph(ctx); !errors.Is(err, ErrGenerationChanged) {
+		if view != nil {
+			_ = view.Close()
+		}
+		t.Fatalf("pin before selection: %v", err)
+	}
 	if err := target.Publish(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
 		if _, err := snap.Get(witness(staged, 1)); !errors.Is(err, tarp.ErrNotFound) {
 			t.Fatalf("rejected mixed Apply partially landed: %v", err)
@@ -239,6 +245,29 @@ func TestSealStagedGraphFencesWritersAndSelection(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	view, err := target.PinSelectedSealedGraph(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = view.Close() }()
+	if view.Generation != target.ID() || view.Revision != target.baseRevision+1 {
+		t.Fatalf("selected pin generation/revision = %d/%d", view.Generation, view.Revision)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		w.Put(witness(gen, 4), []byte("newer active revision"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := target.PinSelectedSealedGraph(ctx); !errors.Is(err, ErrGenerationChanged) {
+		if current != nil {
+			_ = current.Close()
+		}
+		t.Fatalf("pin after same-generation drift: %v", err)
+	}
+	if _, err := view.Snapshot.Get(witness(view.Generation, 4)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("selected pin gained newer rows: %v", err)
 	}
 }
 

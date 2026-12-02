@@ -31,6 +31,25 @@ func (r *Rows[K, V]) SealStagedGraph(ctx context.Context, target *Generation, at
 	})
 }
 
+// PinSelectedSealedGraph borrows the exact active revision produced by this
+// generation's selector. It refuses an unpublished, unsealed, or changed cut.
+func (g *Generation) PinSelectedSealedGraph(ctx context.Context) (*ReadView, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	db := g.db
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if g.graphSeal != generationGraphVerified || db.head.active != g.id || db.staging == g ||
+		db.head.revision != g.baseRevision+1 {
+		return nil, ErrGenerationChanged
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return db.Read()
+}
+
 func (g *Generation) sealGraph(ctx context.Context, verify func(GenerationRows) error) error {
 	db := g.db
 	db.mu.Lock()

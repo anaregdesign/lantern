@@ -342,6 +342,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		snapshotFaultRemaining := true
 		finishStateKnown := false
 		reusedGraphDescriptors := false
+		rebuiltGraphProjection := false
 		var receiptFaultAfter bool
 		var finishFaultCount int
 		defer func() {
@@ -355,7 +356,8 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 				slog.Bool("snapshot_fault_remaining", snapshotFaultRemaining),
 			}
 			if initial != nil && finishStateKnown {
-				attrs = append(attrs, slog.Bool("graph_descriptors_reused", reusedGraphDescriptors))
+				attrs = append(attrs, slog.Bool("graph_descriptors_reused", reusedGraphDescriptors),
+					slog.Bool("graph_projection_rebuilt", rebuiltGraphProjection))
 			}
 			// Rejected finishes do not sample current shared state. Sole
 			// installer custody proves only that this latch was not cleared.
@@ -411,7 +413,8 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					prepared.pendingAddsAt = initial.at
 				}
 				s.snapshotGenerationAttempted = true
-				if err := s.publishTarpGraphSnapshot(ctx, prepared, validate); err != nil {
+				rebuild, err := s.publishTarpGraphSnapshot(ctx, prepared, validate)
+				if err != nil {
 					if initial != nil && !errors.Is(err, mutationlog.ErrWALIndeterminate) && !errors.Is(err, mutationlog.ErrPublicationInterrupted) {
 						s.snapshotGenerationAttempted = false
 					}
@@ -419,6 +422,26 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					s.snapshotReadCutMu.Unlock()
 					result = "storage_install_failed"
 					return err
+				}
+				if rebuild != nil {
+					// The durable selector succeeded and the install still
+					// owns the fault. Committed-view callers can observe it
+					// while recovery builds the projection under the Core cut.
+					gate.Unlock()
+					s.snapshotReadCutMu.Unlock()
+					if err := rebuild(ctx); err != nil {
+						result = "selected_projection_rebuild_failed"
+						return err
+					}
+					s.snapshotReadCutMu.Lock()
+					gate = s.lockPublicationGate("snapshot", false)
+					if err := s.storageFault(); err != nil {
+						gate.Unlock()
+						s.snapshotReadCutMu.Unlock()
+						result = "selected_projection_rebuild_failed"
+						return err
+					}
+					rebuiltGraphProjection = true
 				}
 				reusedGraphDescriptors = prepared.projection.reusesDescriptors()
 			}

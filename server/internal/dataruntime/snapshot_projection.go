@@ -1,7 +1,9 @@
 package dataruntime
 
 import (
+	"context"
 	"errors"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -13,6 +15,7 @@ type snapshotProjectionMethod uint8
 const (
 	snapshotProjectionLiveReplay snapshotProjectionMethod = iota
 	snapshotProjectionDetached
+	snapshotProjectionSelectedRebuild
 	snapshotProjectionEquivalent
 	snapshotProjectionVertexReplacement
 	snapshotProjectionEdgeInsertion
@@ -33,6 +36,7 @@ type snapshotProjectionSelection struct {
 	activeGeneration, stagedGeneration uint64
 	method                             snapshotProjectionMethod
 	candidate                          *graphcache.GraphCache[string, *pb.Vertex]
+	rebuildAt                          time.Time
 	replayVertices                     *graphcache.GraphOnlyReplayVertexProjection[string, *pb.Vertex]
 	coldBase                           *graphcache.ColdVertexSnapshotBase
 	vertexReplacement                  *graphstore.GraphVertexReplacement[string]
@@ -64,7 +68,8 @@ func (p snapshotProjectionSelection) matchesCuts(active, staged uint64) bool {
 // snapshotProjectionStage adapts the existing WholeState and standalone
 // fold owners. Both keep the selected change private until commit.
 type snapshotProjectionStage struct {
-	finish func(bool)
+	finish  func(bool)
+	rebuild func(context.Context) error
 }
 
 func (s *snapshotProjectionStage) commit() {
@@ -92,6 +97,22 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 		return prepareSnapshotWholeState(stage, err)
 	}
 	switch p.method {
+	case snapshotProjectionSelectedRebuild:
+		if runtime.ReceiptsEnabled() || runtime.tarp.diskSearch != nil {
+			return nil, graphstore.ErrGenerationChanged
+		}
+		stage, err := runtime.graph.BeginSelectedGraphOnlyStorageRebuild(p.coldBase, p.target, p.rebuildAt)
+		if err != nil {
+			return nil, err
+		}
+		return &snapshotProjectionStage{
+			finish: func(selected bool) {
+				if !selected {
+					stage.Abort()
+				}
+			},
+			rebuild: stage.Complete,
+		}, nil
 	case snapshotProjectionEquivalent:
 		if p.candidate == nil {
 			return nil, nil
