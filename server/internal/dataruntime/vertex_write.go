@@ -360,16 +360,13 @@ func (s *Executor) deleteLocalVerticesWithoutTombstonesLocked(
 	ctx context.Context, op *pb.MutationOp, stamp hlc.Timestamp,
 ) (*pb.DeleteVerticesResponse, error) {
 	keys := op.GetDeleteVertices().GetKeys()
-	if graph := s.stagedLocalVertexGraphLocked(); graph != nil && s.publicationFaultCount == 0 && !s.runtime.ReceiptsEnabled() {
-		stage, err := graph.BeginStoredVertexDeleteWithoutTombstones(ctx, keys)
-		if err == nil {
-			defer stage.Abort()
-			return s.deleteStagedLocalVerticesLocked(stage, op, stamp, time.Time{}, false)
-		}
-		var limit *search.AnalysisLimitError
-		if !errors.Is(err, search.ErrIndexIncomplete) && !errors.As(err, &limit) {
-			return nil, writeError(err)
-		}
+	stage, err := s.beginFloorFreeVertexDeleteLocked(ctx, keys)
+	if err != nil {
+		return nil, writeError(err)
+	}
+	if stage != nil {
+		defer stage.Abort()
+		return s.deleteStagedLocalVerticesLocked(stage, op, stamp, time.Time{}, false)
 	}
 	outcomes, err := s.deleteVerticesWithoutTombstonesLocked(ctx, keys)
 	if err != nil {
@@ -384,6 +381,39 @@ func (s *Executor) deleteLocalVerticesWithoutTombstonesLocked(
 		return nil, err
 	}
 	return &pb.DeleteVerticesResponse{Deleted: deleted, Existed: existed}, nil
+}
+
+func (s *Executor) beginFloorFreeVertexDeleteLocked(ctx context.Context, keys []string) (*graphcache.VertexDeleteTransaction[string, *pb.Vertex], error) {
+	graph := s.stagedLocalVertexGraphLocked()
+	if graph == nil || s.publicationFaultCount != 0 || s.runtime.ReceiptsEnabled() {
+		return nil, nil
+	}
+	stage, err := graph.BeginStoredVertexDeleteWithoutTombstones(ctx, keys)
+	var limit *search.AnalysisLimitError
+	if errors.Is(err, search.ErrIndexIncomplete) || errors.As(err, &limit) {
+		// Graph-first Delete can recover an incomplete RAM Search projection.
+		return nil, nil
+	}
+	return stage, err
+}
+
+func (s *Executor) applyPeerFloorFreeVertexDelete(ctx context.Context, m *pb.Mutation, keys []string, opName string) (graphApplyResult, error) {
+	effect, err := newOwnedGraphDeleteEffectEnvelope(m, allAcceptedIndexes(len(keys)))
+	if err != nil {
+		return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
+	}
+	stage, err := s.beginFloorFreeVertexDeleteLocked(ctx, keys)
+	if err != nil {
+		return graphApplyResult{}, writeError(err)
+	}
+	if stage != nil {
+		defer stage.Abort()
+		effect.vertexAbsence = stage.StoredAbsence()
+		stage.Commit()
+	} else if _, err := s.deleteVerticesWithoutTombstonesLocked(ctx, keys); err != nil {
+		return graphApplyResult{}, writeError(err)
+	}
+	return graphApplyResult{opName: opName, walOp: effect}, nil
 }
 
 func (s *Executor) publishStagedLocalVertexWALLocked(
@@ -527,7 +557,7 @@ func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer
 	op := m.GetOp()
 	vertexPut := op.GetPutVertex() != nil || op.GetPutVertices() != nil || op.GetReplicatedPutVertices() != nil
 	exactDelete := op.GetDeleteVertex() != nil || op.GetDeleteVertices() != nil
-	if peer && (vertexPut || exactDelete) && s.pendingLocalNoD4VertexDeleteOverlaps(touched, !vertexPut) {
+	if (vertexPut || exactDelete) && s.pendingNoD4VertexDeleteOverlaps(touched, !vertexPut) {
 		return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexPutRepair)
 	}
 	vertexDelete := exactDelete && s.tombstoneTTL > 0
@@ -594,35 +624,33 @@ func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer
 	return cut, nil
 }
 
-// A floor-free local Delete replays unconditionally. Its original relay
-// position must select before a peer Put can change the same Vertex.
-func (s *Executor) pendingLocalNoD4VertexDeleteOverlaps(touched map[string]struct{}, onlyOwned bool) bool {
-	pending := s.pendingLocalMutation
-	if pending == nil || !pending.applied || !pending.faulted {
-		return false
-	}
-	effect, ok := pending.walOp.(*graphDeleteEffectEnvelope)
-	if !ok || effect == nil || effect.Mutation.GetTombstoneExpiration() != nil || onlyOwned && effect.vertexAbsence == nil {
-		return false
-	}
-	op := effect.Mutation.GetOp()
-	if op.GetDeleteVertex() == nil && op.GetDeleteVertices() == nil {
-		return false
-	}
-	keys, err := tarpMutationKeys(effect.Mutation)
-	if err != nil {
-		return true // An invalid retained effect cannot certify disjointness.
-	}
-	for _, key := range graphOnlyDeleteStorageKeys(keys, effect).Vertices {
-		if _, overlaps := touched[key]; overlaps {
-			return true
+// A floor-free Delete replays unconditionally. Its original relay position
+// must select before another Put can change the same Vertex.
+func (s *Executor) pendingNoD4VertexDeleteOverlaps(touched map[string]struct{}, onlyOwned bool) bool {
+	return s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		effect, ok := op.(*graphDeleteEffectEnvelope)
+		if !ok || effect == nil || effect.Mutation.GetTombstoneExpiration() != nil || onlyOwned && effect.vertexAbsence == nil {
+			return false
 		}
-	}
-	return false
+		mutation := effect.Mutation.GetOp()
+		if mutation.GetDeleteVertex() == nil && mutation.GetDeleteVertices() == nil {
+			return false
+		}
+		keys, err := tarpMutationKeys(effect.Mutation)
+		if err != nil {
+			return true // An invalid retained effect cannot certify disjointness.
+		}
+		for _, key := range graphOnlyDeleteStorageKeys(keys, effect).Vertices {
+			if _, overlaps := touched[key]; overlaps {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func (s *Executor) checkOwnedVertexAbsenceEdgeEndpoints(m *pb.Mutation) error {
-	if s.pendingLocalMutation == nil {
+	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
 		return nil
 	}
 	keys, err := tarpMutationKeys(m)
@@ -633,7 +661,7 @@ func (s *Executor) checkOwnedVertexAbsenceEdgeEndpoints(m *pb.Mutation) error {
 	for _, key := range keys.Edges {
 		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
 	}
-	if s.pendingLocalNoD4VertexDeleteOverlaps(endpoints, true) {
+	if s.pendingNoD4VertexDeleteOverlaps(endpoints, true) {
 		return connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
 	}
 	return nil
