@@ -225,33 +225,45 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 			continue
 		}
 		_, expiration, present, cold := c.vertices.PeekResident(key)
-		state := c.vertexCausalStateLocked(key)
-		item := storedVertexBefore{
-			present:   present,
-			meta:      graphstore.VertexMetadata{HLC: state.watermark, Expiration: expiration},
-			barrier:   graphstore.Floor{HLC: state.barrier},
-			tombstone: graphstore.Floor{HLC: state.tombstone.ts, Expiration: state.tombstone.expiration},
-		}
-		if cold {
-			if cut == nil {
-				cut, err = c.storage.read()
-				if err != nil {
-					return nil, c.storage.fence(err)
-				}
-			}
-			meta, exists, err := c.storage.rows.GetVertexMetadata(cut.Snapshot, cut.Generation, key)
+		if cold && cut == nil {
+			cut, err = c.storage.read()
 			if err != nil {
 				return nil, c.storage.fence(err)
 			}
-			if !exists || !meta.Expiration.Equal(expiration) {
-				return nil, c.storage.fence(graphstore.ErrInvalidRow)
-			}
-			item.meta = meta
-			item.coldClocked = meta.HLC != (hlc.Timestamp{})
+		}
+		item, err := c.appliedVertexPreimageLocked(cut, key, expiration, present, cold)
+		if err != nil {
+			return nil, err
 		}
 		before[key] = item
 	}
 	return before, ctx.Err()
+}
+
+// appliedVertexPreimageLocked resolves a resident slot under the graph lock.
+// A cold slot needs a pinned committed cut. Warm, absent, and floor state
+// may have already been applied in the current operation or Snapshot replay.
+func (c *GraphCache[S, T]) appliedVertexPreimageLocked(cut *graphstore.ReadView, key S, expiration time.Time, present, cold bool) (storedVertexBefore, error) {
+	tombstone := c.vertexTombstones[key]
+	item := storedVertexBefore{
+		present:   present,
+		barrier:   graphstore.Floor{HLC: c.vertexCausalBarriers[key]},
+		tombstone: graphstore.Floor{HLC: tombstone.ts, Expiration: tombstone.expiration},
+	}
+	if !cold {
+		item.meta = graphstore.VertexMetadata{HLC: c.vertexHLC[key], Expiration: expiration}
+		return item, nil
+	}
+	meta, exists, err := c.storage.rows.GetVertexMetadata(cut.Snapshot, cut.Generation, key)
+	if err != nil {
+		return storedVertexBefore{}, c.storage.fence(err)
+	}
+	if !exists || !meta.Expiration.Equal(expiration) {
+		return storedVertexBefore{}, c.storage.fence(graphstore.ErrInvalidRow)
+	}
+	item.meta = meta
+	item.coldClocked = meta.HLC != (hlc.Timestamp{})
+	return item, nil
 }
 
 // StoredVertexPutWitness identifies the exact applied payload of a pending

@@ -73,10 +73,26 @@ func (c *GraphCache[S, T]) setEdgeTombstoneLocked(tail, head S, ts hlc.Timestamp
 // not recreate a floor or extend its retention on the receiver. Like
 // Subscribe-applied Deletes, it is exempt from local causal admission limits.
 func (c *GraphCache[S, T]) ApplySnapshotVertexTombstoneHLC(key S, ts hlc.Timestamp, expiration time.Time) {
+	_ = c.applySnapshotVertexTombstoneHLC(key, ts, expiration, nil)
+}
+
+func (c *GraphCache[S, T]) applySnapshotVertexTombstoneHLC(key S, ts hlc.Timestamp, expiration time.Time, readBefore func() (storedVertexBefore, error)) error {
 	if !time.Now().Before(expiration) {
-		return
+		return nil
 	}
-	_, _, _ = c.deleteVerticesHLC([]S{key}, ts, expiration, false, true, false, nil)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.searchIndex != nil {
+		c.searchCommitMu.Lock()
+		defer c.searchCommitMu.Unlock()
+	}
+	state, coldClock, err := c.vertexReplayStateLocked(key, readBefore)
+	if err != nil || state.transition(deleteWrite, ts, c.applicationTime()) != installDelete {
+		return err
+	}
+	c.deleteVertexLocked(key)
+	c.recordVertexDeleteFloorsLocked(key, ts, expiration, coldClock)
+	return nil
 }
 
 // ApplySnapshotEdgeTombstoneHLC is the edge counterpart. Like other remote

@@ -3212,3 +3212,63 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 		})
 	}
 }
+
+func TestTarpFallbackSnapshotRejectsMissingCommittedVertexPreimage(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	sourceID, targetID := hlc.NodeID{1}, hlc.NodeID{2}
+	target, receiver := openTarpTestGraph(t, filepath.Join(dir, "target"), 8, targetID, graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0))
+	source, producer := openTarpTestGraph(t, filepath.Join(dir, "source"), 8, sourceID, graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0))
+	const key = "preimage"
+	for _, item := range []struct {
+		exec  *Executor
+		value string
+	}{{receiver, "original"}, {producer, "would overwrite"}} {
+		if _, err := item.exec.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: item.value}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sink := new(snapshotFrameSink)
+	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.GraphStore().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.DeleteVertex(w, gen, key)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cut, err := target.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cut.Close() }()
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
+	installer := replication.NewGraphOnlySnapshotInstaller(receiver, target.graph, spool)
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("fallback install error = %v, want unreadable cold preimage", err)
+	}
+	if receiver.LocalSeq(sourceID) != 0 || !receiver.SnapshotRepairRequired() || receiver.SnapshotInstallActive() ||
+		!errors.Is(target.graph.StorageError(), graphstore.ErrInvalidRow) {
+		t.Fatalf("failed fallback changed progress or custody: source=%d active=%t repair=%t storage=%v",
+			receiver.LocalSeq(sourceID), receiver.SnapshotInstallActive(), receiver.SnapshotRepairRequired(), target.graph.StorageError())
+	}
+	if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		if view.Generation != cut.Generation || view.Revision != cut.Revision {
+			t.Fatalf("failed fallback selected a new cut: was %d/%d, now %d/%d", cut.Generation, cut.Revision, view.Generation, view.Revision)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
