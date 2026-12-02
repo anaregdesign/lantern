@@ -527,7 +527,7 @@ func Test_edgeCache_putWithExpiration_inPlaceReplace(t *testing.T) {
 	c := newEdgeCache[string](time.Minute, d)
 	exp := time.Now().Add(time.Hour)
 
-	created, tailID, headID := c.putWithExpiration("a", "b", 1, exp)
+	created, tailID, headID, _ := c.putWithExpiration("a", "b", 1, exp)
 	if !created {
 		t.Fatalf("first putWithExpiration created=false, want true")
 	}
@@ -535,7 +535,7 @@ func Test_edgeCache_putWithExpiration_inPlaceReplace(t *testing.T) {
 	// ids, leave a single contribution, and not churn dict refcounts.
 	refTail := d.refcount[tailID]
 	refHead := d.refcount[headID]
-	created2, tailID2, headID2 := c.putWithExpiration("a", "b", 5, exp)
+	created2, tailID2, headID2, _ := c.putWithExpiration("a", "b", 5, exp)
 	if created2 {
 		t.Fatalf("replace reported created=true, want false")
 	}
@@ -735,10 +735,10 @@ func Test_edgeCache_edgeCount(t *testing.T) {
 		c.putWithExpirationHLC("c", "a", 1, exp, hlc.Timestamp{WallNs: 1})
 		check(t, c, 4)
 
-		if deleted, _, _ := c.delete("a", "b"); !deleted {
+		if removed, _, _ := c.delete("a", "b"); removed == nil {
 			t.Fatal("delete(a,b) = false")
 		}
-		if deleted, _, _ := c.delete("a", "b"); deleted {
+		if removed, _, _ := c.delete("a", "b"); removed != nil {
 			t.Fatal("double delete(a,b) = true")
 		}
 		check(t, c, 3)

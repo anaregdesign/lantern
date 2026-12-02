@@ -114,10 +114,9 @@ func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[
 	c.edges.mu.Unlock()
 	if empty {
 		if floor != (hlc.Timestamp{}) {
-			c.recordEdgeCausalBarrierLocked(key.Tail, key.Head, floor)
+			c.setEdgeCausalBarrierLocked(EdgeKey[S]{Tail: key.Tail, Head: key.Head}, floor)
 		}
 		c.onEdgeDeletedLocked(tailID, headID, key.Head)
-		c.reconcileEdgeCausalUsageLocked(EdgeKey[S]{Tail: key.Tail, Head: key.Head})
 	}
 	return existed
 }
@@ -467,12 +466,12 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 		}
 		if plan.after == nil {
 			if floor := plan.before.lastPutTimestamp(); floor != (hlc.Timestamp{}) {
-				c.recordEdgeCausalBarrierLocked(plan.key.Tail, plan.key.Head, floor)
+				c.setEdgeCausalBarrierLocked(plan.key, floor)
 			}
 			c.edges.mu.Lock()
 			deleted := c.edges.deleteLocked(plan.tailID, plan.headID)
 			c.edges.mu.Unlock()
-			if !deleted {
+			if deleted == nil {
 				panic("graphcache: staged contribution Delete bucket drift")
 			}
 			if c.headByTail != nil {
@@ -487,7 +486,6 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 			c.edges.tf[plan.tailID][plan.headID] = plan.after
 			c.edges.mu.Unlock()
 		}
-		c.reconcileStagedEdgeCausalUsageLocked(plan.key)
 	}
 	complete = true
 }

@@ -125,13 +125,13 @@ func (c *GraphCache[S, T]) putEdgeModeLockedAt(tail, head S, w float32, expirati
 		c.ensureVertexLocked(tail, expiration, now)
 		c.ensureVertexLocked(head, expiration, now)
 	}
-	created, tailID, headID := c.edges.putWithExpiration(tail, head, w, expiration)
+	created, tailID, headID, before := c.edges.putWithExpiration(tail, head, w, expiration)
 	c.onEdgeAddedLocked(created, tailID, headID, head)
-	c.reconcileEdgeCausalUsageLocked(EdgeKey[S]{Tail: tail, Head: head})
+	c.updateEdgeWatermarkUsageLocked(EdgeKey[S]{Tail: tail, Head: head}, before, hlc.Timestamp{})
 	return true
 }
 
-func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expiration time.Time, ts hlc.Timestamp, derivedAggregate, noEndpointCreation bool, now time.Time) bool {
+func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expiration time.Time, before, ts hlc.Timestamp, derivedAggregate, noEndpointCreation bool, now time.Time) bool {
 	created, tailID, headID, applied := c.edges.putWithExpirationHLCMode(tail, head, w, expiration, ts, derivedAggregate, now)
 	if !applied {
 		return false
@@ -143,7 +143,7 @@ func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expirat
 	if created {
 		c.onEdgeAddedLocked(true, tailID, headID, head)
 	}
-	c.reconcileEdgeCausalUsageLocked(EdgeKey[S]{Tail: tail, Head: head})
+	c.updateEdgeWatermarkUsageLocked(EdgeKey[S]{Tail: tail, Head: head}, before, ts)
 	return true
 }
 
@@ -151,10 +151,20 @@ func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expirat
 // indexes when the storage layer reports that a bucket was present. Caller
 // must hold c.mu.
 func (c *GraphCache[S, T]) deleteEdgeLocked(tail, head S) bool {
-	deleted, tailID, headID := c.edges.delete(tail, head)
-	if deleted {
+	bucket := c.removeEdgeBucketLocked(tail, head)
+	if bucket == nil {
+		return false
+	}
+	c.updateEdgeWatermarkUsageLocked(EdgeKey[S]{Tail: tail, Head: head}, bucket.lastPutTimestamp(), hlc.Timestamp{})
+	return true
+}
+
+// removeEdgeBucketLocked also updates the head index. Callers that change
+// the watermark before removing the bucket account for both steps together.
+func (c *GraphCache[S, T]) removeEdgeBucketLocked(tail, head S) *weight {
+	bucket, tailID, headID := c.edges.delete(tail, head)
+	if bucket != nil {
 		c.onEdgeDeletedLocked(tailID, headID, head)
 	}
-	c.reconcileEdgeCausalUsageLocked(EdgeKey[S]{Tail: tail, Head: head})
-	return deleted
+	return bucket
 }

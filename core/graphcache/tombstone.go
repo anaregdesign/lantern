@@ -48,16 +48,18 @@ func (c *GraphCache[S, T]) setVertexTombstoneLocked(key S, ts hlc.Timestamp, exp
 // setEdgeTombstoneLocked is the edge sibling of setVertexTombstoneLocked.
 func (c *GraphCache[S, T]) setEdgeTombstoneLocked(tail, head S, ts hlc.Timestamp, expiration time.Time) {
 	key := EdgeKey[S]{Tail: tail, Head: head}
-	retained, ok := c.edgeTombstones[key].replace(ts, expiration)
+	previous, found := c.edgeTombstones[key]
+	retained, ok := previous.replace(ts, expiration)
 	if !ok {
 		return
 	}
+	before := found || c.edgeHasCausalStateLocked(key)
 	if c.edgeTombstones == nil {
 		c.edgeTombstones = make(map[EdgeKey[S]]tombstoneEntry)
 	}
 	c.edgeTombstones[key] = retained
 	c.trackEdgeTombstoneDeadlineLocked(key, retained.expiration)
-	c.ensureEdgeCausalUsageLocked(key)
+	c.updateEdgeCausalIdentityLocked(key, before, true)
 }
 
 // ApplySnapshotVertexTombstoneHLC restores a Delete floor with its original
@@ -234,16 +236,7 @@ func (c *GraphCache[S, T]) DeleteEdgeHLC(tail, head S, ts hlc.Timestamp, expirat
 	if !c.edgeWriteAllowedLockedAt(deleteWrite, tail, head, ts, now) {
 		return false
 	}
-	existed := c.edges.bucket(tail, head) != nil
-	c.setEdgeTombstoneLocked(tail, head, ts, expiration)
-	if !c.edges.resetDeleteHLC(tail, head, ts, now) {
-		c.deleteEdgeLocked(tail, head)
-	}
-	key := EdgeKey[S]{Tail: tail, Head: head}
-	if barrier, ok := c.edgeCausalBarriers[key]; ok && !ts.Less(barrier) {
-		c.clearEdgeCausalBarrierLocked(tail, head)
-	}
-	return existed
+	return c.applyEdgeDeleteLocked(EdgeKey[S]{Tail: tail, Head: head}, ts, expiration, now)
 }
 
 // DeleteEdgesHLC is the batch sibling of DeleteEdgeHLC.
@@ -307,22 +300,32 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, e
 		outcomes = make(DeleteOutcomes, len(keys))
 	}
 	for i, k := range accepted {
-		existed := c.edges.bucket(k.Tail, k.Head) != nil
-		c.setEdgeTombstoneLocked(k.Tail, k.Head, ts, expiration)
-		if !c.edges.resetDeleteHLC(k.Tail, k.Head, ts, now) {
-			c.deleteEdgeLocked(k.Tail, k.Head)
-		}
+		existed := c.applyEdgeDeleteLocked(k, ts, expiration, now)
 		if existed {
 			n++
 		}
 		if withOutcomes {
 			outcomes[acceptedIndexes[i]] = DeleteOutcome{Accepted: true, Existed: existed}
 		}
-		if barrier, ok := c.edgeCausalBarriers[k]; ok && !ts.Less(barrier) {
-			c.clearEdgeCausalBarrierLocked(k.Tail, k.Head)
-		}
 	}
 	return n, outcomes, nil
+}
+
+func (c *GraphCache[S, T]) applyEdgeDeleteLocked(key EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time) bool {
+	tail, head := key.Tail, key.Head
+	bucket := c.edges.bucket(tail, head)
+	c.setEdgeTombstoneLocked(tail, head, ts, expiration)
+	if bucket != nil {
+		before := c.edgeHasCausalStateLocked(key)
+		if !bucket.resetDeleteHLC(ts, now) {
+			c.removeEdgeBucketLocked(tail, head)
+		}
+		c.updateEdgeCausalIdentityLocked(key, before, c.edgeHasCausalStateLocked(key))
+	}
+	if barrier, ok := c.edgeCausalBarriers[key]; ok && !ts.Less(barrier) {
+		c.clearEdgeCausalBarrierLocked(tail, head)
+	}
+	return bucket != nil
 }
 
 // DeleteByPrefixHLC is the tombstone-aware sibling of DeleteByPrefix:

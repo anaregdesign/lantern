@@ -84,7 +84,7 @@ func (c *GraphCache[S, T]) flushAt(now time.Time) (zero, dangling int) {
 				// cancelling contributions, or dangling endpoint sweep can also
 				// delete a bucket whose LWW metadata is still authoritative.
 				if ts := w.lastPutTimestamp(); ts != (hlc.Timestamp{}) {
-					c.recordEdgeCausalBarrierLocked(tail, head, ts)
+					c.setEdgeCausalBarrierLocked(EdgeKey[S]{Tail: tail, Head: head}, ts)
 				}
 			}
 		}

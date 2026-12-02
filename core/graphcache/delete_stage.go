@@ -56,10 +56,8 @@ type stagedEdgeDeleteUndo[S comparable] struct {
 	tombstones     map[EdgeKey[S]]stagedValue[tombstoneEntry]
 	barrierMap     map[EdgeKey[S]]hlc.Timestamp
 	barriers       map[EdgeKey[S]]stagedValue[hlc.Timestamp]
-	usageMap       map[EdgeKey[S]]uint64
-	usage          map[EdgeKey[S]]stagedValue[uint64]
+	usageCount     int
 	usageBytes     uint64
-	usagePeak      int
 	highWater      int
 	bytesHigh      uint64
 	deadlines      stagedIndexedDeadlineUndo[EdgeKey[S]]
@@ -357,10 +355,8 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	u.tombstones = make(map[EdgeKey[S]]stagedValue[tombstoneEntry], len(s.plans))
 	u.barrierMap = c.edgeCausalBarriers
 	u.barriers = make(map[EdgeKey[S]]stagedValue[hlc.Timestamp], len(s.plans))
-	u.usageMap = c.edgeCausalUsage
-	u.usage = make(map[EdgeKey[S]]stagedValue[uint64], len(s.plans))
+	u.usageCount = c.edgeCausalIdentityCount
 	u.usageBytes = c.edgeCausalUsageBytes
-	u.usagePeak = c.edgeCausalUsagePeak
 	u.highWater = c.edgeCausalHighWater
 	u.bytesHigh = c.edgeCausalBytesHighWater
 	u.deadlines.capture(&c.edgeTombstoneDeadlines)
@@ -378,8 +374,6 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 		u.tombstones[key] = stagedValue[tombstoneEntry]{v, ok}
 		b, ok := c.edgeCausalBarriers[key]
 		u.barriers[key] = stagedValue[hlc.Timestamp]{b, ok}
-		usage, ok := c.edgeCausalUsage[key]
-		u.usage[key] = stagedValue[uint64]{usage, ok}
 		if plan.before == nil {
 			continue
 		}
@@ -424,6 +418,7 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 	ts, expiration := s.ts, s.expireAt
 	for _, plan := range s.plans {
 		key := plan.key
+		before := c.edgeHasFloorsLocked(key) || plan.before.lastPutTimestamp() != (hlc.Timestamp{})
 		if retained, stamp := c.edgeTombstones[key].replace(ts, expiration); stamp {
 			if c.edgeTombstones == nil {
 				c.edgeTombstones = make(map[EdgeKey[S]]tombstoneEntry)
@@ -436,7 +431,7 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 				deleted := func() bool {
 					c.edges.mu.Lock()
 					defer c.edges.mu.Unlock()
-					return c.edges.deleteLocked(plan.tailID, plan.headID)
+					return c.edges.deleteLocked(plan.tailID, plan.headID) != nil
 				}()
 				if !deleted {
 					panic("graphcache: staged edge bucket drift")
@@ -462,19 +457,10 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 				c.edgeCausalBarriers = nil
 			}
 		}
-		c.reconcileStagedEdgeCausalUsageLocked(key)
+		after := c.edgeHasFloorsLocked(key) || plan.after.lastPutTimestamp() != (hlc.Timestamp{})
+		c.updateEdgeCausalIdentityLocked(key, before, after)
 	}
 	complete = true
-}
-
-func (c *GraphCache[S, T]) reconcileStagedEdgeCausalUsageLocked(key EdgeKey[S]) {
-	if c.edgeHasCausalStateLocked(key) {
-		c.ensureEdgeCausalUsageLocked(key)
-	} else if bytes, ok := c.edgeCausalUsage[key]; ok {
-		delete(c.edgeCausalUsage, key)
-		c.edgeCausalUsageBytes -= bytes
-		// Shrinking would rebuild the whole ledger and defeat sparse undo.
-	}
 }
 
 func (s *stagedEdgeDelete[S, T]) stageDeadlineLocked(key EdgeKey[S], deadline time.Time) {
@@ -526,21 +512,8 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 	if u.barrierMap == nil {
 		c.edgeCausalBarriers = nil
 	}
-	for key, old := range u.usage {
-		if old.set {
-			if c.edgeCausalUsage == nil {
-				c.edgeCausalUsage = u.usageMap
-			}
-			c.edgeCausalUsage[key] = old.value
-		} else {
-			delete(c.edgeCausalUsage, key)
-		}
-	}
-	if u.usageMap == nil {
-		c.edgeCausalUsage = nil
-	}
+	c.edgeCausalIdentityCount = u.usageCount
 	c.edgeCausalUsageBytes = u.usageBytes
-	c.edgeCausalUsagePeak = u.usagePeak
 	c.edgeCausalHighWater = u.highWater
 	c.edgeCausalBytesHighWater = u.bytesHigh
 	u.deadlines.restore(&c.edgeTombstoneDeadlines)

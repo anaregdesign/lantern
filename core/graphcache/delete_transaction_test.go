@@ -81,7 +81,7 @@ func TestEdgeDeleteTransactionPrepareDoesNotApply(t *testing.T) {
 				defer tx.Abort()
 				if strings.HasPrefix(action, "prepare") {
 					if c.edges.edgeCount != 1 || len(c.edgeTombstones) != 0 ||
-						len(c.edgeCausalBarriers) != 0 || len(c.edgeCausalUsage) != 0 {
+						len(c.edgeCausalBarriers) != 0 || c.edgeCausalIdentityCount != 0 {
 						t.Fatal("Prepare changed graph or causal state")
 					}
 					assertTransactionPanics(t, tx.Commit)

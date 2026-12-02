@@ -519,11 +519,13 @@ func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[
 	bucket.changes[graphstore.SourceID{}] = sourceChange{source: next.reset.after.reset.row, deleted: !next.reset.effect.replacement.present}
 	bucket.stored, bucket.storedSummaryInvalid = plan.summary, false
 	bucket.sum, bucket.minExp, bucket.lastFlushLen = plan.summary.Weight, plan.summary.Earliest, plan.summary.Count
-	bucket.lastHLC = next.reset.after.header.HLC
+	before, after := bucket.lastHLC, next.reset.after.header.HLC
+	bucket.lastHLC = after
 	for _, row := range next.sources {
 		row.owner.isolated.Store(true)
 	}
 	bucket.mu.Unlock()
+	c.updateEdgeWatermarkUsageLocked(plan.key, before, after)
 	if plan.op == barrierWrite {
 		c.recordEdgeCausalBarrierLocked(plan.key.Tail, plan.key.Head, plan.stamp)
 	} else {

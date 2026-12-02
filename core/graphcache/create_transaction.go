@@ -30,10 +30,8 @@ type EdgeCreateTransaction[S comparable, T any] struct {
 	dict   stagedVertexDictionaryUndo[S]
 	result []CreateOutcome
 
-	usageMap   map[EdgeKey[S]]uint64
-	usage      map[EdgeKey[S]]stagedValue[uint64]
+	usageCount int
 	usageBytes uint64
-	usagePeak  int
 	highWater  int
 	bytesHigh  uint64
 	stagedMutationLifecycle
@@ -135,12 +133,8 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		}
 	}
 	candidate := &EdgeCreateTransaction[S, T]{cache: c, stage: &stagedEdgeAdd[S, T]{cache: c, plans: plans, edgeCount: c.edges.edgeCount, dfBefore: make(map[vertexID]stagedValue[int]), applied: true}, result: result,
-		usageMap: c.edgeCausalUsage, usage: make(map[EdgeKey[S]]stagedValue[uint64], len(plans)), usageBytes: c.edgeCausalUsageBytes, usagePeak: c.edgeCausalUsagePeak, highWater: c.edgeCausalHighWater, bytesHigh: c.edgeCausalBytesHighWater}
+		usageCount: c.edgeCausalIdentityCount, usageBytes: c.edgeCausalUsageBytes, highWater: c.edgeCausalHighWater, bytesHigh: c.edgeCausalBytesHighWater}
 	candidate.dict.capture(c.dict, uniqueVertexKeys(keys), len(keys))
-	for _, plan := range plans {
-		value, present := c.edgeCausalUsage[plan.key]
-		candidate.usage[plan.key] = stagedValue[uint64]{value, present}
-	}
 	tx = candidate
 	for _, plan := range plans {
 		if plan.before != nil {
@@ -173,7 +167,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 				index.insert(plan.headID, c.prefixKeys.encode(plan.key.Head))
 			}
 		}
-		c.reconcileEdgeCausalUsageLocked(plan.key)
+		c.updateEdgeWatermarkUsageLocked(plan.key, plan.before.lastPutTimestamp(), ts)
 	}
 	owned = false
 	return tx, nil
@@ -206,15 +200,8 @@ func (tx *EdgeCreateTransaction[S, T]) Commit() {
 func (tx *EdgeCreateTransaction[S, T]) rollbackLocked() {
 	tx.stage.rollbackEdgesLocked()
 	tx.dict.restore(tx.cache.dict)
-	for key, before := range tx.usage {
-		if before.set {
-			tx.usageMap[key] = before.value
-		} else {
-			delete(tx.usageMap, key)
-		}
-	}
 	c := tx.cache
-	c.edgeCausalUsage, c.edgeCausalUsageBytes, c.edgeCausalUsagePeak = tx.usageMap, tx.usageBytes, tx.usagePeak
+	c.edgeCausalIdentityCount, c.edgeCausalUsageBytes = tx.usageCount, tx.usageBytes
 	c.edgeCausalHighWater, c.edgeCausalBytesHighWater = tx.highWater, tx.bytesHigh
 }
 func (tx *EdgeCreateTransaction[S, T]) Abort() {

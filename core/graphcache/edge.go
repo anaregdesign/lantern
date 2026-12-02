@@ -326,6 +326,9 @@ func (w *weight) removeContributionAt(id ContribID, now time.Time) (existed, emp
 // physically deleting a bucket, so a strictly older overwrite cannot erase a
 // newer live register merely because the candidate itself has no live value.
 func (w *weight) lastPutTimestamp() hlc.Timestamp {
+	if w == nil {
+		return hlc.Timestamp{}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.lastHLC
@@ -378,9 +381,10 @@ func (w *weight) isZeroAndPrunedAt(now time.Time) (bool, int) {
 // lastHLC is reset to the zero value so the resulting state is identical to
 // the fresh newWeight()+single-add the old delete+add path produced; the
 // replicated LWW path uses putWithExpirationHLC, not this helper.
-func (w *weight) replace(value float32, expiration time.Time) {
+func (w *weight) replace(value float32, expiration time.Time) hlc.Timestamp {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	before := w.lastHLC
 	w.cold = false
 	w.changes = nil // full replacement may remove a cold source set
 	w.values = w.values[:0]
@@ -391,6 +395,7 @@ func (w *weight) replace(value float32, expiration time.Time) {
 	w.noteExpirationLocked(expiration)
 	w.lastHLC = hlc.Timestamp{}
 	w.needsSort = false
+	return before
 }
 
 // snapshot returns the sum, expiration and visibility of one live source set.
@@ -884,11 +889,6 @@ func (c *edgeCache[S]) resetWithoutPutHLC(tail, head S, ts hlc.Timestamp, now ti
 	return w != nil && w.resetWithoutPutHLC(ts, now)
 }
 
-func (c *edgeCache[S]) resetDeleteHLC(tail, head S, ts hlc.Timestamp, now time.Time) bool {
-	w := c.bucket(tail, head)
-	return w != nil && w.resetDeleteHLC(ts, now)
-}
-
 func (c *edgeCache[S]) bucket(tail, head S) *weight {
 	tailID, headID, ok := c.lookupIDs(tail, head)
 	if !ok {
@@ -912,17 +912,16 @@ func (c *edgeCache[S]) internEndpoints(tail, head S) (vertexID, vertexID) {
 // never observes a transient missing edge — this is the local PutEdge
 // atomic-replace contract, previously enforced by holding GraphCache.mu across
 // a delete+add. When the bucket is absent it is created exactly like
-// addWithExpiration. Returns created plus the endpoint ids so the caller can
-// maintain side indexes without re-entering the dict.
-func (c *edgeCache[S]) putWithExpiration(tail, head S, w float32, expiration time.Time) (created bool, tailID, headID vertexID) {
+// addWithExpiration. Returns created and the endpoint IDs for side indexes,
+// plus the previous Put watermark for causal accounting.
+func (c *edgeCache[S]) putWithExpiration(tail, head S, w float32, expiration time.Time) (created bool, tailID, headID vertexID, before hlc.Timestamp) {
 	if c.dict != nil {
 		if tID, hID, okT, okH := c.dict.lookupBoth(tail, head); okT && okH {
 			c.mu.RLock()
 			if heads, ok := c.tf[tID]; ok {
 				if edge, ok := heads[hID]; ok {
 					c.mu.RUnlock()
-					edge.replace(w, expiration)
-					return false, tID, hID
+					return false, tID, hID, edge.replace(w, expiration)
 				}
 			}
 			c.mu.RUnlock()
@@ -950,8 +949,7 @@ func (c *edgeCache[S]) putWithExpiration(tail, head S, w float32, expiration tim
 		c.dict.release(tailID)
 		c.dict.release(headID)
 	}
-	edge.replace(w, expiration)
-	return created, tailID, headID
+	return created, tailID, headID, edge.replace(w, expiration)
 }
 
 // addExistingContribByIDAt appends to the weight of an already-present
@@ -1070,34 +1068,26 @@ func (c *edgeCache[S]) add(tail, head S, w float32) {
 	c.addWithTTL(tail, head, w, c.defaultTTL)
 }
 
-// delete removes the (tail, head) edge. It returns deleted=true together
-// with the resolved tail/head vertexIDs whenever the edge was present (so
-// callers can maintain side indexes keyed by ID without re-entering the
-// dict). On a successful removal it releases one dict reference per
-// endpoint.
-func (c *edgeCache[S]) delete(tail, head S) (deleted bool, tailID, headID vertexID) {
+// delete removes the Edge and returns its bucket and resolved IDs for
+// secondary indexes and causal accounting. Removal releases the endpoint references.
+func (c *edgeCache[S]) delete(tail, head S) (removed *weight, tailID, headID vertexID) {
 	tID, hID, ok := c.lookupIDs(tail, head)
 	if !ok {
-		return false, 0, 0
+		return nil, 0, 0
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.deleteLocked(tID, hID) {
-		return true, tID, hID
-	}
-	return false, tID, hID
+	return c.deleteLocked(tID, hID), tID, hID
 }
 
 // deleteLocked performs the same work as delete but assumes the caller already
 // holds c.mu in write mode AND has already resolved the endpoints to ids.
 // On a successful removal it releases one dict reference per endpoint.
-func (c *edgeCache[S]) deleteLocked(tailID, headID vertexID) bool {
-	heads, ok := c.tf[tailID]
-	if !ok {
-		return false
-	}
-	if _, ok := heads[headID]; !ok {
-		return false
+func (c *edgeCache[S]) deleteLocked(tailID, headID vertexID) *weight {
+	heads := c.tf[tailID]
+	removed := heads[headID]
+	if removed == nil {
+		return nil
 	}
 
 	delete(heads, headID)
@@ -1113,7 +1103,7 @@ func (c *edgeCache[S]) deleteLocked(tailID, headID vertexID) bool {
 		c.dict.release(tailID)
 		c.dict.release(headID)
 	}
-	return true
+	return removed
 }
 
 func (c *edgeCache[S]) flush() int {
@@ -1217,14 +1207,14 @@ func (c *edgeCache[S]) sweepHeadsLocked(tailID vertexID, heads map[vertexID]*wei
 			if onDelete != nil {
 				onDelete(tailID, headID, w)
 			}
-			if c.deleteLocked(tailID, headID) {
+			if c.deleteLocked(tailID, headID) != nil {
 				zero++
 			}
 		case keep != nil && !keep(tailID, headID):
 			if onDelete != nil {
 				onDelete(tailID, headID, w)
 			}
-			if c.deleteLocked(tailID, headID) {
+			if c.deleteLocked(tailID, headID) != nil {
 				dangling++
 			}
 		default:
