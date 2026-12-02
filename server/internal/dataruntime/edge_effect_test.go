@@ -2737,7 +2737,11 @@ func TestExactVertexDeleteRepairsAcrossProtectedAdd(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer old.Close()
+			defer func() {
+				if err := old.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			oldSearch, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
 			if err != nil {
 				t.Fatal(err)
