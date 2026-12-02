@@ -129,6 +129,18 @@ func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T
 		before["tombstone"].tombstone != retained {
 		t.Fatalf("applied Vertex absence preimages = %+v/%v", before, err)
 	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		candidate := hlc.Timestamp{WallNs: stamp.WallNs + 1}
+		peer, err := c.appliedStoredVertexBeforeLocked(view, "missing", candidate, StoredVertexPutWitness[string]{})
+		if err != nil || peer.present || peer.ownerWritable {
+			t.Fatalf("an accepted absent key became writable by a foreign peer: %+v/%v", peer, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	destination, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{2})
 	if err != nil {
 		t.Fatal(err)

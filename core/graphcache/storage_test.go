@@ -79,4 +79,18 @@ func TestStoreRowsKeepsImplicitEndpointsSeparateFromVertexFloorWrites(t *testing
 	// A mixed publication still owns the floors of explicitly named Vertices.
 	publish(StorageKeys[string]{Edges: []EdgeKey[string]{edge}, Vertices: []string{edge.Tail, edge.Head}})
 	check(updated, false)
+	if !c.DeleteVertex(edge.Head) {
+		t.Fatal("graph-first Vertex Delete did not change the applied graph")
+	}
+	publish(StorageKeys[string]{Edges: []EdgeKey[string]{edge}})
+	check(updated, false)
+	publish(StorageKeys[string]{Vertices: []string{edge.Head}})
+	if err := db.WithReadView(func(v *graphstore.ReadView) error {
+		if _, found, err := rows.GetVertex(v.Snapshot, v.Generation, edge.Head); err != nil || found {
+			t.Fatalf("explicit Vertex Delete did not own the endpoint row: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -10,8 +10,8 @@ import (
 )
 
 // StorageKeys identifies the graph portion of one service publication. Edge
-// keys may include both endpoint payloads. Only explicit Vertex keys include
-// their causal floors.
+// keys may include written endpoint payloads. Only explicit Vertex keys
+// authorize deleting a Vertex row or publishing its causal floors.
 type StorageKeys[S comparable] struct {
 	Vertices             []S
 	Edges                []EdgeKey[S]
@@ -83,11 +83,11 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 		if c.pendingVertexAbsenceLocked().owns(key) {
 			return ErrStoredVertexAbsencePending
 		}
-		value, expires, present, cold := c.vertices.PeekResident(key)
+		slot := c.appliedVertexSlotLocked(key)
 		var err error
-		if present && !cold {
-			err = rows.PutVertex(batch, generation, key, graphstore.Vertex[T]{Value: value, Expiration: expires, HLC: c.vertexHLC[key]})
-		} else if !present {
+		if slot.kind == appliedVertexWarm {
+			err = rows.PutVertex(batch, generation, key, graphstore.Vertex[T]{Value: slot.value, Expiration: slot.expiration, HLC: c.vertexHLC[key]})
+		} else if withFloors && slot.kind == appliedVertexMissing {
 			err = rows.DeleteVertex(batch, generation, key)
 		}
 		if err != nil {

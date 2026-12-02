@@ -206,77 +206,6 @@ func (c *GraphCache[S, T]) vertexStagePreimagesLocked(ctx context.Context, keys 
 	return c.storedVertexPreimagesLocked(ctx, keys)
 }
 
-func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, keys []S) (_ map[S]storedVertexBefore, err error) {
-	if c.storage == nil || len(keys) == 0 {
-		return nil, ctx.Err()
-	}
-	if err := c.StorageError(); err != nil {
-		return nil, err
-	}
-	before := make(map[S]storedVertexBefore, len(keys))
-	var cut *graphstore.ReadView
-	defer func() {
-		if cut != nil {
-			if closeErr := cut.Close(); closeErr != nil {
-				err = errors.Join(err, c.storage.fence(closeErr))
-			}
-		}
-	}()
-	for _, key := range keys {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if _, exists := before[key]; exists {
-			continue
-		}
-		_, expiration, present, cold := c.vertices.PeekResident(key)
-		_, barrierEdited := c.vertexBarrierEdits[key]
-		_, tombstoneEdited := c.vertexTombstoneEdits[key]
-		_, tombstoneRetained := c.vertexTombstoneRetention[key]
-		tombstoneNeedsCut := c.readsSettledVertexTombstones() && tombstoneRetained && !tombstoneEdited
-		ownedAbsence := !present && c.pendingVertexAbsenceLocked().owns(key)
-		if cut == nil && (cold || ownedAbsence || tombstoneNeedsCut || c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 && !barrierEdited) {
-			cut, err = c.storage.read()
-			if err != nil {
-				return nil, c.storage.fence(err)
-			}
-		}
-		item, err := c.appliedVertexPreimageLocked(cut, key, expiration, present, cold)
-		if err != nil {
-			return nil, err
-		}
-		before[key] = item
-	}
-	return before, ctx.Err()
-}
-
-// appliedVertexPreimageLocked resolves the graph under the mutation lock. A
-// cold payload stamp and an untouched D3 both come from the borrowed cut.
-func (c *GraphCache[S, T]) appliedVertexPreimageLocked(cut *graphstore.ReadView, key S, expiration time.Time, present, cold bool) (storedVertexBefore, error) {
-	if owner := c.pendingVertexAbsenceLocked(); !present && owner.owns(key) {
-		if cut == nil || cut.Database() != owner.storage.db || cut.Lineage() != owner.lineage {
-			return storedVertexBefore{}, graphstore.ErrGenerationChanged
-		}
-		return storedVertexBefore{tombstone: owner.before[key].preimage.tombstone}, nil
-	}
-	barrier, err := c.appliedVertexBarrierFromCutLocked(cut, key)
-	if err != nil {
-		return storedVertexBefore{}, err
-	}
-	tombstone, err := c.appliedVertexTombstoneFromCutLocked(cut, key)
-	if err != nil {
-		return storedVertexBefore{}, err
-	}
-	item := storedVertexBefore{present: present, barrier: barrier, tombstone: tombstone}
-	if !cold {
-		item.meta = graphstore.VertexMetadata{HLC: c.vertexHLC[key], Expiration: expiration}
-		return item, nil
-	}
-	item.meta, err = c.storage.readColdVertexMetadata(cut, key, expiration)
-	item.coldClocked = item.meta.HLC != (hlc.Timestamp{})
-	return item, err
-}
-
 func (s *storageResidency[S, T]) readColdVertexMetadata(cut *graphstore.ReadView, key S, expiration time.Time) (graphstore.VertexMetadata, error) {
 	meta, exists, err := s.rows.GetVertexMetadata(cut.Snapshot, cut.Generation, key)
 	if err != nil {
@@ -511,31 +440,18 @@ func (c *GraphCache[S, T]) appliedStoredVertexBeforeLocked(view *graphstore.Read
 	if err != nil {
 		return storedVertexBefore{}, c.storage.fence(err)
 	}
-	_, expiry, present, cold := c.vertices.PeekResident(key)
-	before := committed
-	if cold {
-		if !committed.present || !expiry.Equal(committed.meta.Expiration) {
-			return storedVertexBefore{}, ErrStoredVertexPutPreimage
-		}
-		before.coldClocked = committed.meta.HLC != (hlc.Timestamp{})
-	} else {
-		before.meta = graphstore.VertexMetadata{Expiration: expiry, HLC: c.vertexHLC[key]}
-		before.present = present
-	}
-	// The applied floors govern supersession. They can differ from the
-	// committed cut while a WAL owner is pending or recovery has normalized
-	// elapsed floors. Exact writers still require both views to be floor-free.
-	if barrier, overridden := c.appliedVertexBarrierOverrideLocked(key); overridden {
-		before.barrier = barrier
-	}
-	before.tombstone, err = c.appliedVertexTombstoneFromCommittedLocked(key, committed.tombstone)
+	slot := c.appliedVertexSlotLocked(key)
+	before, err := c.appliedVertexBeforeLocked(view, key, slot, &committed)
 	if err != nil {
 		return storedVertexBefore{}, err
 	}
-	if committed.hasFloors() || (committed.present && !committed.meta.HLC.Less(stamp)) || before.hasFloors() {
+	// A different WAL cannot write a Vertex while the floor-free owner
+	// holds its applied absence, even when the committed key is also absent.
+	if slot.kind == appliedVertexOwnedAbsence || committed.hasFloors() ||
+		(committed.present && !committed.meta.HLC.Less(stamp)) || before.hasFloors() {
 		return before, nil
 	}
-	if cold || (!present && !committed.present && before.meta.HLC == (hlc.Timestamp{})) {
+	if slot.kind == appliedVertexCold || (!before.present && !committed.present && before.meta.HLC == (hlc.Timestamp{})) {
 		before.ownerWritable = true
 	} else if owner.Matches != nil && owner.Stamp.Less(stamp) && !owner.Stamp.Less(committed.meta.HLC) {
 		before.ownerWritable = c.matchesStoredLiveVertexPutLocked(key, owner.Stamp, owner.Expiration, owner.Matches)
