@@ -2629,6 +2629,21 @@ func checkDisjointPendingPeerD3Owners(t *testing.T, order [2]int) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if i == 0 {
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			target := []graphcache.VertexItem[string, *pb.Vertex]{{Key: keys[1], CausalBarrier: true}}
+			s.replicationCutMu.Lock()
+			_, owner, err := s.applyVertexPutsAtCut(canceled, target, hlcFromProto(mutations[0].GetHlc()), nil)
+			s.replicationCutMu.Unlock()
+			if owner != nil || !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled dirty D3 acquired a target owner: %+v, %v", owner, err)
+			}
+			if value, live := rt.graph.GetVertex(keys[1]); !live || !graphstorage.EqualVertexBytes(value, values[1]) ||
+				rt.graph.VertexCount() != 1 || s.publicationFaultCount != 1 {
+				t.Fatal("canceled dirty D3 changed the target or unrelated pending effect")
+			}
+		}
 	}
 	if rt.graph.VertexCount() != 0 || s.publicationFaultCount != 2 {
 		t.Fatal("the pending Graph effects did not both apply")

@@ -76,7 +76,11 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 	}
 	if len(items) == 1 && items[0].CausalBarrier && !s.runtime.ReceiptsEnabled() &&
 		(!dirty || graph.StorageBoundTo(s.runtime.GraphStore()) && s.canOwnDisjointVertexBarrierLocked(items[0].Key)) {
-		outcomes, absence, err := graph.TryApplyOwnedPeerD3Put(context.Background(), items[0].Key, ts)
+		applyCtx := ctx
+		if !dirty {
+			applyCtx = context.Background()
+		}
+		outcomes, absence, err := graph.TryApplyOwnedPeerD3Put(applyCtx, items[0].Key, ts)
 		if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
 			return nil, nil, errPendingVertexPutRepair
 		}
