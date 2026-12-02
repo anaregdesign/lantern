@@ -239,6 +239,7 @@ class ScopeTest(unittest.TestCase):
             "core/graphcache/storage_compare.go",
             "server/internal/dataruntime/tarp_snapshot.go",
             "server/replication/snapshot_stage.go",
+            "tests/integration/client_test.go",
             "tests/integration/helpers_test.go",
             "tests/integration/peer_pump_test.go",
             "tests/integration/peer_security_gate_test.go",

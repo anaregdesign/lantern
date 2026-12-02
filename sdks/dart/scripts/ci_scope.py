@@ -60,6 +60,7 @@ HOST_FIXTURES = {
     "tests/integration/auth_authority_helpers_test.go": WIRE,
     # These Go test files can be linked into the SQLite host integration
     # test binary. The emulators instead build and run server/cmd.
+    "tests/integration/client_test.go": WIRE,
     "tests/integration/helpers_test.go": WIRE,
     "tests/integration/peer_pump_test.go": WIRE,
     "tests/integration/peer_security_gate_test.go": WIRE,
