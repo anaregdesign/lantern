@@ -123,6 +123,10 @@ const (
 	MaxSnapshotSourceAppendKeyBytes = 4 << 20
 )
 
+func snapshotSourceAppendPairBytes(primaryKeyBytes int) int {
+	return primaryKeyBytes*2 + hlcSize
+}
+
 // CompareGraphSourceAppends compares staged with active, allowing only exact
 // canonical primary/order pairs for additional explicit Sources that are
 // still live at the Snapshot application time.
@@ -152,7 +156,7 @@ func (r *Rows[K, V]) compareWithGraphSourceAppends(
 			}
 			switch row.Key[familyOffset] {
 			case sourceFamily:
-				cost := 2*len(row.Key) + hlcSize
+				cost := snapshotSourceAppendPairBytes(len(row.Key))
 				if added == MaxSnapshotSourceAppends || cost > MaxSnapshotSourceAppendKeyBytes-keyBytes {
 					return false
 				}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"iter"
+	"maps"
 	"math"
 	"time"
 
@@ -15,20 +16,25 @@ import (
 // SnapshotEdgeInsertion is the single cold bucket certified by a complete
 // comparison on one reserved generation cut.
 type SnapshotEdgeInsertion[K comparable] struct {
-	key    EdgeKey[K]
-	source SourceEntry
-	fold   graph.EdgeSummary
+	key     EdgeKey[K]
+	sources map[[24]byte]Source
+	fold    graph.EdgeSummary
 }
 
 // Descriptor exposes only the cold bucket state needed during activation.
-func (p *SnapshotEdgeInsertion[K]) Descriptor() (EdgeKey[K], SourceID, graph.EdgeSummary) {
-	return p.key, p.source.ID, p.fold
+func (p *SnapshotEdgeInsertion[K]) Descriptor() (EdgeKey[K], graph.EdgeSummary) {
+	return p.key, p.fold
 }
 
-// MatchesSource binds the canonical disk proof to the caller's protected
-// Source witness, including its full HLC, deadline and weight bits.
-func (p *SnapshotEdgeInsertion[K]) MatchesSource(key EdgeKey[K], source SourceEntry) bool {
-	return p != nil && p.key == key && p.source.ID == source.ID && p.source.Source.Equal(source.Source)
+// SourceIDs visits the inserted Contribution identities for final floor checks.
+func (p *SnapshotEdgeInsertion[K]) SourceIDs() iter.Seq[[24]byte] {
+	return maps.Keys(p.sources)
+}
+
+// MatchesSources binds the whole canonical disk proof to the caller's
+// protected Source witnesses, including full HLC, deadlines and weight bits.
+func (p *SnapshotEdgeInsertion[K]) MatchesSources(key EdgeKey[K], sources map[[24]byte]Source) bool {
+	return p != nil && p.key == key && maps.EqualFunc(p.sources, sources, Source.Equal)
 }
 
 // CompareSnapshotEdgeInsertion allows one new non-self protected Add-only
@@ -81,41 +87,59 @@ func (r *Rows[K, V]) CompareSnapshotEdgeInsertion(
 	if err != nil || !found || header != (Edge{}) {
 		return nil, err
 	}
-	var source SourceEntry
+	prefix, err := r.edgeKey(staged.generation, sourceFamily, key)
+	if err != nil {
+		return nil, err
+	}
+	pairBytes := snapshotSourceAppendPairBytes(len(prefix) + sourceIdentitySize)
+	sourceLimit := min(MaxSnapshotSourceAppends, MaxSnapshotSourceAppendKeyBytes/pairBytes)
+	sources := make(map[[24]byte]Source)
 	hidden := r.Recovery(staged)
 	for row, err := range hidden.Sources(ctx, key) {
 		if err != nil {
 			return nil, err
 		}
-		if !source.ID.IsReset() || row.ID.Ordinal != 0 || row.ID.ContribID == ([24]byte{}) ||
+		if len(sources) == sourceLimit || row.ID.Ordinal != 0 || row.ID.ContribID == ([24]byte{}) ||
 			row.Source.HLC == (hlc.Timestamp{}) || row.Source.DerivedAggregate || !row.Source.Expiration.IsZero() ||
 			row.Source.Weight == 0 || math.IsNaN(float64(row.Source.Weight)) || math.IsInf(float64(row.Source.Weight), 0) {
 			return nil, nil
 		}
-		source = row
+		if _, duplicate := sources[row.ID.ContribID]; duplicate {
+			return nil, nil
+		}
+		sources[row.ID.ContribID] = row.Source
 	}
-	if source.ID.IsReset() {
+	if len(sources) == 0 {
 		return nil, nil
 	}
 	before, after, err := r.snapshotEdgeTopologyChanges(active, staged, key, oldStats, newStats)
 	if err != nil || before == nil {
 		return nil, err
 	}
-	if err := r.stageExpectedSnapshotEdgeRows(staged.generation, key, source, after); err != nil {
+	primary, incoming, err := r.edgeKeys(staged.generation, key)
+	if err != nil {
+		return nil, err
+	}
+	after[string(primary)] = encodeEdge(header)
+	after[string(incoming)] = nil
+	insertions, err := r.SourceInsertions(staged.generation, key, len(sources), func(id [24]byte) (Source, bool) {
+		source, found := sources[id]
+		return source, found
+	})
+	if err != nil {
 		return nil, err
 	}
 	matched, err := compareGraphRecords(ctx,
 		withoutSnapshotEdgeRecords(staged.domainRecords(ctx, graphDomain), after),
-		withoutSnapshotEdgeRecords(active.domainRecords(ctx, graphDomain), before), nil, nil)
+		withoutSnapshotEdgeRecords(active.domainRecords(ctx, graphDomain), before), insertions, nil)
 	if err != nil || !matched || len(before) != 0 || len(after) != 0 {
 		return nil, err
 	}
 	fold, err := hidden.SummarizeEdgeSources(ctx, key, header, at)
-	if err != nil || fold.Count != 1 || fold.Retained.Count != 1 ||
-		math.Float32bits(fold.Weight) != math.Float32bits(source.Source.Weight) {
+	if err != nil || fold.Count != len(sources) || fold.Retained.Count != len(sources) {
 		return nil, err
 	}
-	return &SnapshotEdgeInsertion[K]{key: key, source: source, fold: fold.EdgeSummary}, nil
+	return &SnapshotEdgeInsertion[K]{key: key, sources: sources, fold: fold.EdgeSummary}, nil
 }
 
 func (r *Rows[K, V]) firstInsertedEdge(ctx context.Context, active, staged GenerationRows) (EdgeKey[K], bool, error) {
@@ -168,7 +192,7 @@ func (r *Rows[K, V]) firstInsertedEdge(ctx context.Context, active, staged Gener
 func (r *Rows[K, V]) snapshotEdgeTopologyChanges(
 	active, staged GenerationRows, key EdgeKey[K], oldStats, newStats TopologyStats,
 ) (before, after map[string][]byte, err error) {
-	before, after = make(map[string][]byte, 3), make(map[string][]byte, 7)
+	before, after = make(map[string][]byte, 3), make(map[string][]byte, 5)
 	want := oldStats
 	want.Edges++
 	for i, endpoint := range [...]K{key.Tail, key.Head} {
@@ -205,30 +229,6 @@ func (r *Rows[K, V]) snapshotEdgeTopologyChanges(
 	before[string(prior)] = encodeTopologyCounts(oldStats.NonemptyTails, oldStats.Edges)
 	after[string(next)] = encodeTopologyCounts(want.NonemptyTails, want.Edges)
 	return before, after, nil
-}
-
-func (r *Rows[K, V]) stageExpectedSnapshotEdgeRows(gen uint64, key EdgeKey[K], source SourceEntry, expect map[string][]byte) error {
-	primary, incoming, err := r.edgeKeys(gen, key)
-	if err != nil {
-		return err
-	}
-	tuple, err := r.sourceTuple(gen, sourceFamily, key, source.ID)
-	if err != nil {
-		return err
-	}
-	sourceKey, err := sourceTupleCodec.Encode(tuple)
-	if err != nil {
-		return err
-	}
-	order, err := tuple.orderKey(source.Source.HLC)
-	if err != nil {
-		return err
-	}
-	expect[string(primary)] = encodeEdge(Edge{})
-	expect[string(incoming)] = nil
-	expect[string(sourceKey)] = encodeSource(source.Source)
-	expect[string(order)] = nil
-	return nil
 }
 
 func withoutSnapshotEdgeRecords(records iter.Seq2[tarp.Entry, error], expect map[string][]byte) iter.Seq2[tarp.Entry, error] {

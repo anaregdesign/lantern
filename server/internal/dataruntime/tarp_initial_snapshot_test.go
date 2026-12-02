@@ -3375,15 +3375,21 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			stamp := hlc.Timestamp{WallNs: seed.GetHlc().GetWallNs() + 1, NodeID: winnerID}
-			source := graphcache.SnapshotContribution{ContribID: graphcache.ContribID{1}, HLC: stamp, Weight: 7}
-			add := &pb.Mutation{NamespaceFormat: namespace, Origin: winnerID[:], Seq: 1, Hlc: hlcToProto(stamp),
-				Op: &pb.MutationOp{NoEndpointCreation: tc.protected, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
-					Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: source.Weight}, ContribId: source.ContribID[:],
-				}}},
+			wall := seed.GetHlc().GetWallNs()
+			sources := []graphcache.SnapshotContribution{
+				{ContribID: graphcache.ContribID{2}, HLC: hlc.Timestamp{WallNs: wall + 1, NodeID: winnerID}, Weight: 1 << 30},
+				{ContribID: graphcache.ContribID{3}, HLC: hlc.Timestamp{WallNs: wall + 2, NodeID: winnerID}, Weight: -(1 << 30)},
+				{ContribID: graphcache.ContribID{1}, HLC: hlc.Timestamp{WallNs: wall + 3, NodeID: winnerID}, Weight: 1},
 			}
-			if err := sender.Executor().ApplyMutation(ctx, add); err != nil {
-				t.Fatal(err)
+			for i, source := range sources {
+				add := &pb.Mutation{NamespaceFormat: namespace, Origin: winnerID[:], Seq: uint64(i + 1), Hlc: hlcToProto(source.HLC),
+					Op: &pb.MutationOp{NoEndpointCreation: tc.protected, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+						Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: source.Weight}, ContribId: source.ContribID[:],
+					}}},
+				}
+				if err := sender.Executor().ApplyMutation(ctx, add); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := target.tarp.ensureTarpSearchSource(ctx); err != nil {
 				t.Fatal(err)
@@ -3433,10 +3439,16 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 					edge = frame.GetEdge()
 				}
 			}
-			if edge == nil || edge.GetNoEndpointCreation() != tc.protected || len(edge.GetContributions()) != 1 ||
-				!bytes.Equal(edge.GetContributions()[0].GetContribId(), source.ContribID[:]) ||
-				hlcFromProto(edge.GetContributions()[0].GetHlc()) != source.HLC {
+			wireSources := []graphcache.SnapshotContribution{sources[2], sources[0], sources[1]}
+			if edge == nil || edge.GetNoEndpointCreation() != tc.protected || len(edge.GetContributions()) != len(wireSources) {
 				t.Fatalf("unexpected native Source provenance: %+v", edge)
+			}
+			for i, source := range wireSources {
+				row := edge.GetContributions()[i]
+				if !bytes.Equal(row.GetContribId(), source.ContribID[:]) || hlcFromProto(row.GetHlc()) != source.HLC ||
+					math.Float32bits(row.GetWeight()) != math.Float32bits(source.Weight) {
+					t.Fatalf("native contribution %d lost its Source identity: %+v", i, row)
+				}
 			}
 			if tc.revoke {
 				func() {
@@ -3468,7 +3480,12 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 						t.Fatal(err)
 					}
 					if err := initial.vertexMerge.Edge(key, edge.GetNoEndpointCreation(), func(yield func(graphcache.SnapshotContribution) error) error {
-						return yield(source)
+						for _, source := range wireSources {
+							if err := yield(source); err != nil {
+								return err
+							}
+						}
+						return nil
 					}); err != nil {
 						t.Fatal(err)
 					}
@@ -3511,14 +3528,14 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 			}
 			check := func(rt *ServingRuntime) {
 				t.Helper()
-				wantSeq := uint64(1)
+				wantSeq := uint64(len(sources))
 				if tc.revoke {
 					wantSeq = 0
 				}
 				if got := rt.Executor().LocalSeq(winnerID); got != wantSeq {
 					t.Fatalf("selected origin = %d, want %d", got, wantSeq)
 				}
-				if got, found := rt.graph.GetWeight(key.Tail, key.Head); found == tc.revoke || found && got != source.Weight {
+				if got, found := rt.graph.GetWeight(key.Tail, key.Head); found == tc.revoke || found && got != 1 {
 					t.Fatalf("selected Edge = %v/%t", got, found)
 				}
 				if err := rt.GraphStore().WithReadView(func(active *graphstore.ReadView) error {

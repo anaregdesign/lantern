@@ -159,12 +159,17 @@ func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionStorageGenerationInstall(
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}
-	key, id, fold := insertion.Descriptor()
-	contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id.ContribID}
-	_, retained := c.edgeContributionTombstones[contribution]
-	if c.edges.bucket(key.Tail, key.Head) != nil || c.edgeHasFloorsLocked(key) || retained {
+	key, fold := insertion.Descriptor()
+	if c.edges.bucket(key.Tail, key.Head) != nil || c.edgeHasFloorsLocked(key) {
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
+	}
+	for id := range insertion.SourceIDs() {
+		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}
+		if _, retained := c.edgeContributionTombstones[contribution]; retained {
+			stage.Abort()
+			return nil, graphstore.ErrGenerationChanged
+		}
 	}
 	for _, endpoint := range [...]S{key.Tail, key.Head} {
 		_, expiration, present, cold := c.vertices.PeekResident(endpoint)

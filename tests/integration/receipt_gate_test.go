@@ -7532,13 +7532,19 @@ func TestDurableReceiptSnapshotSignedWireInsertsIsolatedVertex(t *testing.T) {
 }
 
 func TestDurableReceiptSnapshotSignedWireInsertsProtectedEdge(t *testing.T) {
-	testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{addEdge: true})
+	t.Run("single Source", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{addEdge: true})
+	})
+	t.Run("canonical Source order", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{addEdge: true, multiEdgeSources: true})
+	})
 }
 
 type receiptSnapshotGraphChange struct {
 	appendSources, finiteSource     bool
 	replaceVertex, changeExpiration bool
 	addVertex, addEdge              bool
+	multiEdgeSources                bool
 }
 
 func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change receiptSnapshotGraphChange) {
@@ -7640,6 +7646,11 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	add := func(seq uint64, weight float32, expiration *timestamppb.Timestamp) {
 		t.Helper()
 		id := graphcache.ContribID{byte(seq)}
+		if change.multiEdgeSources {
+			// Contribution order differs from HLC order. Folding the wire
+			// order loses the last unit.
+			id[0] = [...]byte{2, 3, 1}[seq-1]
+		}
 		if err := f.primary[0].ApplyMutation(ctx, &pb.Mutation{
 			NamespaceFormat: namespace, Seq: seq, Origin: edgeOrigin[:],
 			Hlc: &pb.HLCTimestamp{WallNs: edgeWall + int64(seq), NodeId: edgeOrigin[:]},
@@ -7683,8 +7694,19 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	})
 	defer closeOld()
 
+	var newEdgeSources uint64
+	var newEdgeWeight float32
 	if change.addEdge {
-		add(1, 7, nil)
+		weights := []float32{7}
+		newEdgeWeight = 7
+		if change.multiEdgeSources {
+			weights = []float32{1 << 30, -(1 << 30), 1}
+			newEdgeWeight = 1
+		}
+		newEdgeSources = uint64(len(weights))
+		for i, weight := range weights {
+			add(uint64(i+1), weight, nil)
+		}
 	}
 	if change.appendSources {
 		var deadline *timestamppb.Timestamp
@@ -7914,11 +7936,11 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			}
 		}
 		if change.addEdge {
-			if got := wire.server.svc.LocalSeq(edgeOrigin); got != 1 {
-				t.Fatalf("inserted Edge origin frontier = %d, want 1", got)
+			if got := wire.server.svc.LocalSeq(edgeOrigin); got != newEdgeSources {
+				t.Fatalf("inserted Edge origin frontier = %d, want %d", got, newEdgeSources)
 			}
 			edge, err := wire.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: resident, Head: edgeEndpoint}))
-			if err != nil || edge.Msg.GetEdge().GetWeight() != 7 || edge.Msg.GetEdge().GetExpiration() != nil {
+			if err != nil || edge.Msg.GetEdge().GetWeight() != newEdgeWeight || edge.Msg.GetEdge().GetExpiration() != nil {
 				t.Fatalf("selected protected Edge = %v/%v", edge, err)
 			}
 			graph := wire.runtime.GraphCache()
