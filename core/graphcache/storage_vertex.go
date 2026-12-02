@@ -352,6 +352,83 @@ func (c *GraphCache[S, T]) DeleteVerticesFromAppliedCut(ctx context.Context, key
 	return outcomes, err
 }
 
+// TryApplyOwnedPeerD4Delete applies a singleton Delete of a verified cold
+// Vertex on a clean serving cut. The serving caller retains the owner until
+// the exact WAL selects. A nil owner leaves the ordinary path available.
+func (c *GraphCache[S, T]) TryApplyOwnedPeerD4Delete(ctx context.Context, key S, stamp hlc.Timestamp, expiration time.Time) (DeleteOutcomes, *StoredVertexAbsence[S, T], error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.storage == nil || c.storage.expectedGeneration != 0 || c.storage.recoveryExpired ||
+		c.searchIndex != nil || !c.storage.readsSettledVertexBarriers() || !c.readsSettledVertexTombstones() ||
+		stamp == (hlc.Timestamp{}) || expiration.IsZero() {
+		return nil, nil, nil
+	}
+	if err := c.StorageError(); err != nil {
+		return nil, nil, err
+	}
+	if c.pendingVertexAbsenceLocked() != nil {
+		return nil, nil, ErrStoredVertexAbsencePending
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	slot := c.appliedVertexSlotLocked(key)
+	if slot.kind != appliedVertexCold {
+		return nil, nil, nil
+	}
+	owner, before, err := c.prepareOwnedPeerD4DeleteLocked(ctx, key, slot, stamp, expiration)
+	if err != nil || owner == nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	keys := []S{key}
+	outcomes, accepted := c.planExactVertexDeleteLocked(keys, stamp, map[S]storedVertexBefore{key: before}, false)
+	if len(accepted) == 0 {
+		return nil, nil, nil
+	}
+	c.storage.vertexAbsence = owner
+	c.deleteVerticesLocked(keys, false)
+	c.applyVertexBarrierPreimageLocked(key, before.barrier.HLC)
+	c.recordVertexDeleteFloorsLocked(key, stamp, expiration, before.tombstone, before.coldClocked)
+	c.releaseVertexBarrierPreimageLocked()
+	return outcomes, owner, nil
+}
+
+func (c *GraphCache[S, T]) prepareOwnedPeerD4DeleteLocked(ctx context.Context, key S, slot appliedVertexSlot[T], stamp hlc.Timestamp, expiration time.Time) (_ *StoredVertexAbsence[S, T], _ storedVertexBefore, err error) {
+	view, err := c.storage.read()
+	if err != nil {
+		return nil, storedVertexBefore{}, c.storage.fence(err)
+	}
+	defer func() {
+		if closeErr := view.Close(); closeErr != nil {
+			err = errors.Join(err, c.storage.fence(closeErr))
+		}
+	}()
+	committed, err := c.storage.readStoredVertexBefore(view.Snapshot, view.Generation, key)
+	if err != nil {
+		return nil, storedVertexBefore{}, c.onlineStorageError(ctx, err)
+	}
+	if !committed.present || committed.hasFloors() || !committed.meta.HLC.Less(stamp) || !committed.meta.Expiration.Equal(slot.expiration) {
+		return nil, storedVertexBefore{}, nil
+	}
+	before, err := c.appliedVertexBeforeLocked(view, key, slot, &committed)
+	if err != nil || before.hasFloors() {
+		return nil, storedVertexBefore{}, err
+	}
+	owner := &StoredVertexAbsence[S, T]{
+		cache: c, storage: c.storage, lineage: view.Lineage(),
+		d4: tombstoneEntry{ts: stamp, expiration: expiration},
+	}
+	row, err := owner.physicalRowFromMetadata(view, key, committed)
+	if err != nil {
+		return nil, storedVertexBefore{}, c.onlineStorageError(ctx, err)
+	}
+	owner.before = map[S]storedVertexAbsenceRow{key: row}
+	return owner, before, nil
+}
+
 // ApplyStoredReplicatedVertexDeletes plans an exact peer Delete on a durable
 // cut overlaid with the witnessed postimages of older pending Put owners.
 // The serving publisher serializes this call with owner repair and excludes

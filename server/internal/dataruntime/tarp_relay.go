@@ -404,6 +404,10 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 			resetOwner.StoragePublished()
 		case vertexWrite != nil:
 			owner := vertexWrite.owner
+			if owner.absence != nil {
+				owner.absence.StorageVerticesPublished(keys)
+				break
+			}
 			for _, i := range vertexWrite.wrote {
 				item := owner.items[i]
 				r.graph.StorageLiveVertexPutPublished(item.key, owner.stamp, item.expiration, item.matches)

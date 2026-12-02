@@ -101,7 +101,7 @@ func (c *GraphCache[S, T]) appliedVertexBeforeLocked(cut *graphstore.ReadView, k
 		if cut == nil || cut.Database() != owner.storage.db || cut.Lineage() != owner.lineage {
 			return storedVertexBefore{}, graphstore.ErrGenerationChanged
 		}
-		return storedVertexBefore{tombstone: owner.before[key].preimage.tombstone}, nil
+		return storedVertexBefore{tombstone: owner.afterTombstone(key)}, nil
 	}
 	if slot.kind == appliedVertexCold && committed != nil &&
 		(!committed.present || !slot.expiration.Equal(committed.meta.Expiration)) {

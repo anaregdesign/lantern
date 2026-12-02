@@ -10,13 +10,14 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-// StoredVertexAbsence owns one local floor-free Delete until its WAL selects.
-// Only that Delete can write its physical removal and clear its applied absence.
+// StoredVertexAbsence owns an applied Delete until its WAL selects. Only
+// that Delete can write its physical removal and clear the applied absence.
 type StoredVertexAbsence[S comparable, T any] struct {
 	cache   *GraphCache[S, T]
 	storage *storageResidency[S, T]
 	lineage uint64
 	before  map[S]storedVertexAbsenceRow
+	d4      tombstoneEntry // Set by the scoped singleton D4 writer.
 }
 
 type storedVertexAbsenceRow struct {
@@ -39,6 +40,28 @@ func (o *StoredVertexAbsence[S, T]) owns(key S) bool {
 	}
 	_, found := o.before[key]
 	return found
+}
+
+func (o *StoredVertexAbsence[S, T]) afterTombstone(key S) graphstore.Floor {
+	if o.d4.ts != (hlc.Timestamp{}) {
+		return o.d4.floor()
+	}
+	return o.before[key].preimage.tombstone
+}
+
+// CheckD4Preimage verifies the original singleton owner on the caller's
+// borrowed WAL cut. It does not select rows or release the applied absence.
+func (o *StoredVertexAbsence[S, T]) CheckD4Preimage(ctx context.Context, view *graphstore.ReadView, key S, floor graphstore.Floor) error {
+	o.cache.mu.RLock()
+	defer o.cache.mu.RUnlock()
+	if o.cache.pendingVertexAbsenceLocked() != o || len(o.before) != 1 || !o.owns(key) ||
+		o.d4.ts == (hlc.Timestamp{}) || !o.d4.matchesFloor(floor) || !o.cache.vertexTombstoneEdits[key].matchesFloor(floor) {
+		return ErrStoredVertexAbsencePending
+	}
+	if _, _, present, _ := o.cache.vertices.PeekResident(key); present {
+		return ErrStoredVertexAbsencePending
+	}
+	return o.checkPinned(ctx, view)
 }
 
 func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context, keys []S, before map[S]storedVertexBefore) (_ *StoredVertexAbsence[S, T], err error) {
@@ -92,6 +115,10 @@ func (o *StoredVertexAbsence[S, T]) physicalRow(view *graphstore.ReadView, key S
 	if err != nil {
 		return storedVertexAbsenceRow{}, err
 	}
+	return o.physicalRowFromMetadata(view, key, before)
+}
+
+func (o *StoredVertexAbsence[S, T]) physicalRowFromMetadata(view *graphstore.ReadView, key S, before storedVertexBefore) (storedVertexAbsenceRow, error) {
 	vertex, found, err := o.storage.rows.GetVertexBytes(view.Snapshot, view.Generation, key)
 	if err != nil {
 		return storedVertexAbsenceRow{}, err
@@ -143,7 +170,7 @@ func (o *StoredVertexAbsence[S, T]) StoreRows(ctx context.Context, rows *graphst
 }
 
 func (o *StoredVertexAbsence[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
-	if o.cache.pendingVertexAbsenceLocked() != o || !o.matchesScope(keys) {
+	if o.cache.pendingVertexAbsenceLocked() != o || !o.matchesScope(keys) || o.d4.ts != (hlc.Timestamp{}) {
 		return ErrStoredVertexAbsencePending
 	}
 	return o.storage.withBorrowedRows(snap, generation, func(view *graphstore.ReadView) error {
@@ -189,10 +216,11 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 		_ = o.storage.fence(errors.Join(graphstore.ErrGenerationChanged, view.Close()))
 		return
 	}
-	for key, before := range o.before {
+	for key := range o.before {
 		after, err := o.physicalRow(view, key)
+		want := o.afterTombstone(key)
 		if err == nil && (after.preimage.present || after.preimage.barrier.HLC != (hlc.Timestamp{}) ||
-			after.preimage.tombstone != before.preimage.tombstone) {
+			after.preimage.tombstone.HLC != want.HLC || !after.preimage.tombstone.Expiration.Equal(want.Expiration)) {
 			err = graphstore.ErrInvalidRow
 		}
 		if err != nil {
@@ -206,6 +234,9 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 	}
 	for key := range o.before {
 		o.cache.releaseVertexBarrierEditLocked(key, hlc.Timestamp{})
+		if o.d4.ts != (hlc.Timestamp{}) {
+			o.cache.releaseVertexTombstoneEditLocked(key, o.d4.floor())
+		}
 	}
 	o.storage.vertexAbsence = nil
 }

@@ -102,6 +102,25 @@ func (s *Executor) deleteVertexBatchAtCut(ctx context.Context, keys []string, ts
 
 func (s *Executor) applyOwnedVertexDeletes(ctx context.Context, keys []string, stamp hlc.Timestamp, expiration time.Time, cut *pendingVertexPutCut, local bool) (graphcache.DeleteOutcomes, *storedVertexEffects, error) {
 	if cut == nil {
+		if !local && len(keys) == 1 && !expiration.IsZero() && s.runtime != nil && !s.runtime.ReceiptsEnabled() {
+			if graph := s.cleanStoredGraphLocked(); graph != nil {
+				// Like the ordinary committed-cut path, this admitted peer
+				// effect stays owned through its WAL attempt.
+				outcomes, absence, err := graph.TryApplyOwnedPeerD4Delete(context.Background(), keys[0], stamp, expiration)
+				if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+					return nil, nil, errPendingVertexPutRepair
+				}
+				if err != nil {
+					return nil, nil, err
+				}
+				if absence != nil {
+					return outcomes, &storedVertexEffects{
+						stamp: stamp, tombstoneExpiration: expiration,
+						items: []storedVertexEffect{{key: keys[0]}}, absence: absence,
+					}, nil
+				}
+			}
+		}
 		outcomes, err := s.deleteVertexBatchAtCut(ctx, keys, stamp, expiration, local)
 		return outcomes, nil, err
 	}
@@ -462,6 +481,7 @@ type storedVertexEffects struct {
 	lineage             uint64
 	tombstoneExpiration time.Time
 	items               []storedVertexEffect
+	absence             *graphcache.StoredVertexAbsence[string, *pb.Vertex]
 }
 
 type storedVertexEffect struct {
@@ -758,7 +778,8 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 		return err
 	}
 	defer func() { err = errors.Join(err, view.Close()) }()
-	if view.Generation != generation || view.Snapshot.Sequence() != snap.Sequence() || view.Lineage() != owner.lineage {
+	if view.Generation != generation || view.Snapshot.Sequence() != snap.Sequence() ||
+		owner.absence == nil && view.Lineage() != owner.lineage {
 		return graphstore.ErrGenerationChanged
 	}
 	for i, item := range owner.items {
@@ -771,6 +792,19 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 		}
 		delete(touched, key)
 		tombstoneKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
+		if owner.absence != nil {
+			floor := graphstore.Floor{HLC: owner.stamp, Expiration: owner.tombstoneExpiration}
+			if item.vertex != nil || len(owner.items) != 1 || floor.Expiration.IsZero() {
+				return graphstore.ErrInvalidRow
+			}
+			if err := owner.absence.CheckD4Preimage(ctx, view, key, floor); err != nil {
+				return err
+			}
+			if err := rows.DeleteVertex(batch, generation, key); err != nil {
+				return err
+			}
+			return rows.PutFloor(batch, generation, tombstoneKey, floor)
+		}
 		tombstone, tombstoneFound, err := rows.GetFloor(snap, generation, tombstoneKey)
 		if err != nil {
 			return err

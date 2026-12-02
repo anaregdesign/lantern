@@ -1922,3 +1922,134 @@ func TestPendingPeerFloorFreeVertexDeleteSelectsBeforeOverlappingWrites(t *testi
 		}
 	}
 }
+
+func TestPendingPeerD4DeleteOwnsExactCommittedAbsence(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	runtime, executor := newStagedGraphFirstVertexRuntime(t, dir)
+	executor.WithTombstoneTTL(time.Hour)
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "shared"
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	}
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(key, "seed")}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	deleteOrigin, putOrigin, otherOrigin := hlc.NodeID{2}, hlc.NodeID{3}, hlc.NodeID{4}
+	at := runtime.clock.Now().WallNs
+	deadline := time.Unix(0, at).Add(time.Minute)
+	remove := &pb.Mutation{Origin: deleteOrigin[:], Seq: 1, Hlc: newHLC(at, deleteOrigin), TombstoneExpiration: timestamppb.New(deadline),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{key}}}}}
+	put := func(origin hlc.NodeID, key, value string) *pb.Mutation {
+		return &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(at+1, origin),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: vertex(key, value)}}}}
+	}
+	stage := runtime.tarp.stage
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject scoped peer D4 Delete")}
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		return rejected
+	}
+	for range 2 {
+		if err := executor.ApplyMutation(ctx, remove); connect.CodeOf(err) != connect.CodeUnavailable || executor.LocalSeq(deleteOrigin) != 0 {
+			t.Fatalf("rejected D4 Delete = %v, origin=%d", err, executor.LocalSeq(deleteOrigin))
+		}
+	}
+	runtime.tarp.stage = stage
+	pending := executor.pendingMutations[deleteOrigin][1]
+	if pending == nil || !pending.applied || runtime.graph.VertexCount() != 0 {
+		t.Fatalf("expected one applied, uncommitted absence, pending=%+v count=%d", pending, runtime.graph.VertexCount())
+	}
+	original, err := encodeRelayRecord(pending.walOp, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
+		return runtime.graph.StoreRows(ctx, rows, snap, b, gen, graphcache.StorageKeys[string]{Vertices: []string{key}})
+	}); !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+		t.Fatalf("generic writer could select the pending peer D4: %v", err)
+	}
+	replacement := put(putOrigin, key, "replacement")
+	if err := executor.ApplyMutation(ctx, replacement); connect.CodeOf(err) != connect.CodeUnavailable || executor.LocalSeq(putOrigin) != 0 {
+		t.Fatalf("overlapping peer Put escaped the pending D4: %v", err)
+	}
+	if queued := executor.pendingMutations[putOrigin][1]; queued == nil || queued.applied {
+		t.Fatalf("intersecting peer changed applied state: %+v", queued)
+	}
+	if err := executor.ApplyMutation(ctx, put(otherOrigin, "other", "disjoint")); err != nil || executor.LocalSeq(otherOrigin) != 1 {
+		t.Fatalf("disjoint peer could not publish independently: %v", err)
+	}
+	floorKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
+	check := func(view *graphstore.ReadView, selected bool) {
+		t.Helper()
+		v, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+		if err != nil || found == selected || found && v.Value.GetString_() != "seed" {
+			t.Fatalf("Vertex at selection %t = %+v/%t/%v", selected, v, found, err)
+		}
+		f, found, err := rows.GetFloor(view.Snapshot, view.Generation, floorKey)
+		if err != nil || found != selected || found && (f.HLC != hlcFromProto(remove.GetHlc()) || !f.Expiration.Equal(deadline)) {
+			t.Fatalf("D4 at selection %t = %+v/%t/%v", selected, f, found, err)
+		}
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		check(view, false)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.ApplyMutation(ctx, remove); err != nil || executor.LocalSeq(deleteOrigin) != 1 {
+		t.Fatalf("exact D4 repair = %v", err)
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		check(view, true)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(old, false)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, receiver := newStagedGraphFirstVertexRuntime(t, dir)
+	receiver.WithTombstoneTTL(time.Hour)
+	if err := reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		check(view, true)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if receiver.LocalSeq(deleteOrigin) != 1 || receiver.LocalSeq(putOrigin) != 0 || receiver.LocalSeq(otherOrigin) != 1 || reopened.graph.VertexCount() != 1 {
+		t.Fatal("reopen changed the original, deferred or disjoint peer frontier/count")
+	}
+	var matched bool
+	if err := reopened.log.VisitRetained(func(entry mutationlog.Entry) error {
+		if m, ok := graphMutationFromLog(entry.Op); ok && hlc.NodeID(m.GetOrigin()) == deleteOrigin {
+			stored, err := encodeRelayRecord(entry.Op, 0)
+			if err != nil || !bytes.Equal(stored, original) {
+				t.Fatalf("reopened relay changed the original D4 frame: %v", err)
+			}
+			matched = true
+		}
+		return nil
+	}); err != nil || !matched {
+		t.Fatalf("reopened D4 frame = %t/%v", matched, err)
+	}
+	if err := receiver.ApplyMutation(ctx, replacement); err != nil || receiver.LocalSeq(putOrigin) != 1 {
+		t.Fatalf("newer peer could not write after D4 selected: %v", err)
+	}
+}
