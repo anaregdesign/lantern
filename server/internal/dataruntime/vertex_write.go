@@ -616,12 +616,16 @@ func bindRejectedLocalVertexTombstone(ctx context.Context, stage *graphcache.Ver
 	if err != nil || absence == nil {
 		return err
 	}
+	effect.ownedVertices = storedVertexTombstoneEffects(keys, floor, absence)
+	return nil
+}
+
+func storedVertexTombstoneEffects(keys []string, floor graphstore.Floor, absence *graphcache.StoredVertexAbsence[string, *pb.Vertex]) *storedVertexEffects {
 	items := make([]storedVertexEffect, 0, len(keys))
 	for _, key := range keys {
 		items = append(items, storedVertexEffect{key: key})
 	}
-	effect.ownedVertices = &storedVertexEffects{stamp: floor.HLC, tombstoneExpiration: floor.Expiration, items: items, absence: absence}
-	return nil
+	return &storedVertexEffects{stamp: floor.HLC, tombstoneExpiration: floor.Expiration, items: items, absence: absence}
 }
 
 func (s *Executor) bindRejectedLocalVertexPut(ctx context.Context, effect *graphPutEffectEnvelope) error {
