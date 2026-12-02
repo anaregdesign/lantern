@@ -112,7 +112,9 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 				}
 			}
 		}
+		var expiredFloors []graphstore.FloorExpiry[S]
 		err := c.storage.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
+			expiredFloors = expiredFloors[:0]
 			if err := c.storeRowsLocked(ctx, c.storage.rows, snap, b, gen, keys); err != nil {
 				return err
 			}
@@ -132,15 +134,12 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 				}
 			}
 			for _, k := range floors {
-				active, found, err := c.storage.rows.GetFloor(snap, gen, k)
+				effect, deleted, err := c.storage.rows.StageExpiredFloor(snap, b, gen, k, now)
 				if err != nil {
 					return err
 				}
-				// The identity may have been renewed between startup and GC.
-				if found && !active.Expiration.IsZero() && !now.Before(active.Expiration) {
-					if err := c.storage.rows.DeleteFloor(b, gen, k); err != nil {
-						return err
-					}
+				if deleted && k.Kind == graphstore.VertexTombstone {
+					expiredFloors = append(expiredFloors, effect)
 				}
 			}
 			return nil
@@ -149,6 +148,9 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 			return c.storage.fence(err)
 		}
 		c.StoragePublished(keys)
+		for _, effect := range expiredFloors {
+			c.installExpiryFloorLocked(effect)
+		}
 		return nil
 	}
 	for group := range slices.Chunk(work.vertices, 128) {
@@ -163,6 +165,25 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 	}
 	for group := range slices.Chunk(work.floors, 128) {
 		if err := apply(StorageKeys[S]{}, group); err != nil {
+			return err
+		}
+	}
+	const floorChunkRows = 128
+	var vertexFloors []graphstore.FloorKey[S]
+	for key, floor := range c.vertexTombstones {
+		if cache.IsLiveAt(floor.expiration, now) {
+			continue
+		}
+		vertexFloors = append(vertexFloors, graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: key})
+		if len(vertexFloors) == floorChunkRows {
+			if err := apply(StorageKeys[S]{}, vertexFloors); err != nil {
+				return err
+			}
+			vertexFloors = vertexFloors[:0]
+		}
+	}
+	if len(vertexFloors) != 0 {
+		if err := apply(StorageKeys[S]{}, vertexFloors); err != nil {
 			return err
 		}
 	}
@@ -464,17 +485,21 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 		c.removeStoredEdgeLocked(edge.Key, edge.Before.HLC)
 	}
 	for _, floor := range effects.Floors {
-		key := floor.Key
-		switch key.Kind {
-		case graphstore.VertexTombstone:
-			c.clearVertexTombstoneLocked(key.Key)
-		case graphstore.EdgeTombstone:
-			c.clearEdgeTombstoneLocked(key.Tail, key.Head)
-		case graphstore.ContributionTombstone:
-			c.clearEdgeContributionTombstoneLocked(EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: key.ContribID})
-		}
+		c.installExpiryFloorLocked(floor)
 	}
 	return len(effects.Edges), nil
+}
+
+func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry[S]) {
+	key := floor.Key
+	switch key.Kind {
+	case graphstore.VertexTombstone:
+		c.clearVertexTombstoneWithRetainedClockLocked(key.Key, floor.RetainedVertexClock)
+	case graphstore.EdgeTombstone:
+		c.clearEdgeTombstoneLocked(key.Tail, key.Head)
+	case graphstore.ContributionTombstone:
+		c.clearEdgeContributionTombstoneLocked(EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: key.ContribID})
+	}
 }
 
 // Once one Source is removed, the old aggregate may be wrong even at an

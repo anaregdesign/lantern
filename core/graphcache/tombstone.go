@@ -456,12 +456,13 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 // passed. Invoked from flush() so reaping rides on the existing GC tick
 // rather than introducing a separate timer. Caller must hold c.mu.Lock.
 func (c *GraphCache[S, T]) sweepExpiredTombstonesLocked(now time.Time) {
-	for k, t := range c.vertexTombstones {
-		if !t.expiration.IsZero() && !now.Before(t.expiration) {
-			if c.storage != nil {
-				c.storage.pending.floors = append(c.storage.pending.floors, graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: k})
+	// Storage GC clears a Vertex tombstone only after the durable writer
+	// checks whether the same identity still has an acknowledged clock.
+	if c.storage == nil {
+		for k, t := range c.vertexTombstones {
+			if !t.expiration.IsZero() && !now.Before(t.expiration) {
+				c.clearVertexTombstoneLocked(k)
 			}
-			c.clearVertexTombstoneLocked(k)
 		}
 	}
 	for k, t := range c.edgeTombstones {

@@ -488,3 +488,97 @@ func TestGenerationInheritVertexExpiryWatermark(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReclaimExpiredVertexTombstoneUsesTheWriterClockPreimage(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(4000, 0).UTC()
+	deadline := now.Add(time.Hour)
+	old := hlc.Timestamp{WallNs: 1}
+	clock := hlc.Timestamp{WallNs: 2}
+	retained := FloorKey[string]{Kind: VertexTombstone, Key: "retained"}
+	clockless := FloorKey[string]{Kind: VertexTombstone, Key: "clockless"}
+	renewed := FloorKey[string]{Kind: VertexTombstone, Key: "renewed"}
+	tombstone := Floor{HLC: old, Expiration: now}
+	err = db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
+		return errors.Join(
+			rows.PutVertex(b, gen, retained.Key, Vertex[string]{Value: "old", Expiration: deadline}),
+			rows.PutVertex(b, gen, clockless.Key, Vertex[string]{Value: "clockless", Expiration: deadline}),
+			rows.PutFloor(b, gen, retained, tombstone),
+			rows.PutFloor(b, gen, clockless, tombstone),
+			rows.PutFloor(b, gen, renewed, tombstone),
+		)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cursor ExpiryCursor
+	var plan ExpiryPlan
+	for !cursor.Done() {
+		plan, err = rows.DiscoverExpiryChunk(ctx, db, now, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.Pending() {
+			break
+		}
+		cursor = plan.Next()
+	}
+	if !plan.Pending() || plan.family != byte(VertexTombstone) {
+		t.Fatalf("no Vertex tombstone expiry plan: %+v", plan)
+	}
+	// Discovery saw no retained clock. The same D4 can coexist with an
+	// authoritative HLC by the time its exact removal commits.
+	err = db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
+		return errors.Join(
+			rows.PutVertex(b, gen, retained.Key, Vertex[string]{Value: "new", Expiration: deadline, HLC: clock}),
+			rows.PutFloor(b, gen, renewed, Floor{HLC: clock, Expiration: deadline}),
+		)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := db.head.revision
+	if _, effects, err := rows.ReclaimExpiredChunk(ctx, db, now.Add(-time.Nanosecond), plan); err != nil ||
+		len(effects.Floors) != 0 || db.head.revision != revision {
+		t.Fatalf("clock rollback changed the floor cut: %+v/%v", effects, err)
+	}
+	_, effects, err := rows.ReclaimExpiredChunk(ctx, db, now, plan)
+	if err != nil || len(effects.Floors) != 2 {
+		t.Fatalf("committed Vertex tombstone effects = %+v/%v", effects, err)
+	}
+	for _, effect := range effects.Floors {
+		if effect.Floor != tombstone ||
+			(effect.Key != retained && effect.Key != clockless) ||
+			effect.RetainedVertexClock != (effect.Key == retained) {
+			t.Fatalf("expired floor did not use the same writer's Vertex preimage: %+v", effect)
+		}
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		for _, key := range []FloorKey[string]{retained, clockless, renewed} {
+			got, found, err := rows.GetFloor(snap, gen, key)
+			if err != nil || found != (key == renewed) || found && got != (Floor{HLC: clock, Expiration: deadline}) {
+				t.Fatalf("post-commit floor for %v = %+v/%t/%v", key, got, found, err)
+			}
+		}
+		metadata, found, err := rows.GetVertexMetadata(snap, gen, retained.Key)
+		if err != nil || !found || metadata.HLC != clock || !metadata.Expiration.Equal(deadline) {
+			t.Fatalf("kept Vertex metadata = %+v/%t/%v", metadata, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
