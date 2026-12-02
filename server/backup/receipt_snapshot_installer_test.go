@@ -1168,3 +1168,131 @@ func TestSealedLogicalReceiptGraphStagesImplicitEndpoints(t *testing.T) {
 	}
 	t.Logf("matched %d physical rows across bounded logical chunks", len(got))
 }
+
+func TestReceiptSnapshotInstallsIntoSparseReceiptStartup(t *testing.T) {
+	frames, policy := receiptSnapshotCollectorFixtureWithRetired(t)
+	ctx := t.Context()
+	stamp := frames[0].GetHeader().GetCutoffHlc()
+	large := strings.Repeat("l", 16<<10)
+	deadline := timestamppb.New(time.Now().UTC().Add(time.Hour))
+	vertex := func(key, payload string, expiry *timestamppb.Timestamp) *pb.SnapshotResponse {
+		return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{Vertex: &pb.SnapshotVertex{
+			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: payload}, Expiration: expiry}, Hlc: stamp,
+		}}}
+	}
+	first := slices.IndexFunc(frames, func(frame *pb.SnapshotResponse) bool { return frame.GetVertex() != nil })
+	frames = slices.Insert(frames, first+1, vertex("large", large, nil))
+	frames = slices.Insert(frames, first+3, vertex("tiny", "finite", deadline))
+	frames[len(frames)-1].GetFooter().VertexCount += 2
+	capture, err := dataruntime.DecodeReceiptSnapshotFrames(frames, policy, receiptSnapshotRetiredConfig(policy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, native := range []bool{true, false} {
+		name := "borrowed archive"
+		if native {
+			name = "native checked stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := dataruntime.ReceiptDatabaseConfig{
+				Path: filepath.Join(t.TempDir(), "graph"), Receipt: policy, DefaultTTL: time.Hour,
+				Log: mutationlog.Options{Capacity: 8, SubscriberBuffer: 2}, NodeID: hlc.NodeID{0x71},
+				Now: policy.ClockHighWater, BaselineCodec: ReceiptBaselineCodec{},
+				ConfigureGraph: func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+					graphcache.EnableStorageKeyPrefixIndex(graph)
+					return nil
+				},
+			}
+			openRuntime := func(fresh bool) *dataruntime.ServingRuntime {
+				t.Helper()
+				db, err := graphstore.Open(ctx, cfg.Path, cfg.NodeID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = db.Close() })
+				graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+				if err := cfg.ConfigureGraph(graph); err != nil {
+					t.Fatal(err)
+				}
+				if err := rows.BuildSourceOrder(ctx, db); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					return graph.RestoreReceiptStorageForServing(ctx, rows, view)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				stage := func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+					if writer == nil {
+						writer = graph
+					}
+					return writer.StoreRows(ctx, rows, snap, batch, gen, keys)
+				}
+				runtime, err := dataruntime.NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, fresh)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = runtime.Close() })
+				executor := runtime.Executor().WithTombstoneTTL(time.Hour)
+				if err := runtime.CertifyInstallation(executor, runtime.Replication()); err != nil {
+					t.Fatal(err)
+				}
+				return runtime
+			}
+			runtime := openRuntime(true)
+			old, err := runtime.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			if native {
+				collector, err := NewReceiptSnapshotCollector(ReceiptSnapshotCollectorConfig{
+					TempDir: t.TempDir(), Limits: receiptSnapshotCollectorLimits(), ExpectedPolicy: policy,
+					ExpectedRetiredConfig: receiptSnapshotRetiredConfig(policy), DefaultTTL: cfg.DefaultTTL, ConfigureGraph: cfg.ConfigureGraph,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				installer, err := NewReceiptSnapshotInstaller(collector, runtime.Executor(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: frames, current: -1}); err != nil || result.Header == nil {
+					t.Fatalf("native Receipt install: %v, %v", result, err)
+				}
+			} else if err := runtime.Executor().InstallReceiptBaseline(ctx, capture); err != nil {
+				t.Fatalf("private archive install: %v", err)
+			}
+			check := func(runtime *dataruntime.ServingRuntime) {
+				t.Helper()
+				if !runtime.GraphCache().OmitsPermanentIsolatedVertices() || runtime.GraphCache().VertexCount() != 4 || runtime.ReceiptStats().Entries != len(capture.Receipts.Receipts) {
+					t.Fatal("Snapshot changed Receipt projection policy or row census")
+				}
+				for _, want := range []*pb.Vertex{vertex("large", large, nil).GetVertex().GetVertex(), vertex("tiny", "finite", deadline).GetVertex().GetVertex()} {
+					got, err := runtime.Executor().GetVertex(ctx, &pb.GetVertexRequest{Key: want.GetKey()})
+					if err != nil || !proto.Equal(got.GetVertex(), want) {
+						t.Fatalf("selected Vertex %q: exact=%t err=%v", want.GetKey(), proto.Equal(got.GetVertex(), want), err)
+					}
+				}
+				if weight, found := runtime.GraphCache().GetWeight("tail", "head"); !found || weight != 1.5 {
+					t.Fatalf("selected Edge: %g/%t", weight, found)
+				}
+			}
+			check(runtime)
+			if empty, err := old.Rows().EmptyGraph(ctx); err != nil || !empty {
+				t.Fatalf("old pinned Graph changed: %t/%v", empty, err)
+			}
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.Close(); err != nil {
+				t.Fatal(err)
+			}
+			check(openRuntime(false))
+		})
+	}
+}

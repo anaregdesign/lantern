@@ -147,29 +147,47 @@ func (c *GraphCache[S, T]) RestoreStagedStorage(ctx context.Context, rows *graph
 	})
 }
 
-// RestoreReceiptStorageSnapshotCandidate builds the private Receipt projection
-// from its staged rows at the application sample used by the native decoder.
-// Receipt recovery normalizes expired storage and does not retain empty Edges.
-func (c *GraphCache[S, T]) RestoreReceiptStorageSnapshotCandidate(
+// PrepareReceiptStorageSnapshotCandidate restores native rows at their fixed
+// application sample using the receiver's storage policy. A zero sample
+// denotes a materialized archive: export it at one sample and retain the dense
+// candidate only when the receiver also uses dense descriptors.
+func (c *GraphCache[S, T]) PrepareReceiptStorageSnapshotCandidate(
 	ctx context.Context, candidate *GraphCache[S, T], rows *graphstore.Rows[S, T], target *graphstore.Generation, at time.Time,
-) error {
-	if candidate == nil || candidate == c || at.IsZero() {
-		return graphstore.ErrGenerationChanged
+) (*GraphCache[S, T], error) {
+	if candidate == nil || candidate == c {
+		return nil, graphstore.ErrGenerationChanged
 	}
 	c.mu.RLock()
 	mode := c.storage.vertexOmissionPolicy()
 	c.mu.RUnlock()
 	if mode.sparse() && !candidate.supportsSparseStorageRestore() {
-		return errors.New("graphcache: sparse recovery requires storage-backed query projections")
+		return nil, errors.New("graphcache: sparse recovery requires storage-backed query projections")
 	}
-	return candidate.restoreStagedStorage(ctx, rows, target, func(recovery graphstore.RecoveryRows[S, T]) error {
+	if at.IsZero() {
+		if !mode.sparse() {
+			return candidate, candidate.WriteStorageGeneration(ctx, rows, target)
+		}
+		if err := candidate.writeStorageGeneration(ctx, rows, target, &at, false); err != nil {
+			return nil, err
+		}
+		if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
+			return nil, err
+		}
+		// The archive's original candidate can be used again after drift.
+		// Only the fresh projection belongs to this reservation.
+		candidate = candidate.NewStorageSnapshotCandidate()
+	}
+	if err := candidate.restoreStagedStorage(ctx, rows, target, func(recovery graphstore.RecoveryRows[S, T]) error {
 		if err := candidate.restoreStorageLocked(ctx, recovery, at, mode); err != nil {
 			return err
 		}
 		candidate.storage.omitsPermanentIsolatedVertices = mode.sparse()
 		candidate.storage.omitsFiniteIsolatedVertices = mode.finite()
 		return nil
-	})
+	}); err != nil {
+		return nil, err
+	}
+	return candidate, nil
 }
 
 // PrepareGraphOnlyStorageSnapshotCandidate restores the exact hidden cut with

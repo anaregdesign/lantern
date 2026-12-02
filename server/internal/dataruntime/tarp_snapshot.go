@@ -806,7 +806,8 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 			}
 		}
 		if plannedGraph == nil {
-			if err := s.runtime.graph.RestoreReceiptStorageSnapshotCandidate(ctx, graph, rows, target, at); err != nil {
+			graph, err = s.runtime.graph.PrepareReceiptStorageSnapshotCandidate(ctx, graph, rows, target, at)
+			if err != nil {
 				return nil, err
 			}
 			if !graph.StorageBoundTo(target.Database()) {
@@ -815,8 +816,11 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		} else {
 			projection = *plannedGraph
 		}
-	} else if err := graph.WriteStorageGeneration(ctx, rows, target); err != nil {
-		return nil, err
+	} else {
+		graph, err = s.runtime.graph.PrepareReceiptStorageSnapshotCandidate(ctx, graph, rows, target, time.Time{})
+		if err != nil {
+			return nil, receiptBaselineGraphStageError(ctx, err)
+		}
 	}
 	projection.candidate = graph
 	active := item.capture.Receipts

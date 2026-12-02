@@ -15,18 +15,18 @@ import (
 // decides when to publish.
 // Space used for encoding is bounded by a chunk plus the current row.
 func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation) error {
-	return c.writeStorageGeneration(ctx, rows, target, nil)
+	return c.writeStorageGeneration(ctx, rows, target, nil, false)
 }
 
 // WriteGraphOnlyReplayStorageGeneration reports the exact export sample so the
 // detached restore of this normalized replay cannot reinterpret expiry.
 func (c *GraphCache[S, T]) WriteGraphOnlyReplayStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation) (time.Time, error) {
 	var at time.Time
-	err := c.writeStorageGeneration(ctx, rows, target, &at)
+	err := c.writeStorageGeneration(ctx, rows, target, &at, true)
 	return at, err
 }
 
-func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, replayAt *time.Time) error {
+func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, exportAt *time.Time, graphOnlyReplay bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.publicationGate != nil {
@@ -59,11 +59,11 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 	chunk := target.NewBatch(ctx, 512, 4<<20)
 	g := target.ID()
 	now := c.applicationTime()
-	if replayAt != nil {
-		if c.storage == nil || !c.storage.graphSnapshotReplay {
-			return graphstore.ErrGenerationChanged
-		}
-		*replayAt = now
+	if graphOnlyReplay && (c.storage == nil || !c.storage.graphSnapshotReplay) {
+		return graphstore.ErrGenerationChanged
+	}
+	if exportAt != nil {
+		*exportAt = now
 	}
 	if err := c.checkPendingVertexAbsencesLocked(ctx, source); err != nil {
 		return err
