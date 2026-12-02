@@ -23,6 +23,7 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 		old  bool
 	}{
 		{name: "local staged D4", kind: graphstore.VertexTombstone, old: true},
+		{name: "local staged D3", kind: graphstore.VertexBarrier, old: true},
 		{name: "peer D4", kind: graphstore.VertexTombstone, old: true},
 		{name: "peer D3 on cold primary", kind: graphstore.VertexBarrier, old: true},
 		{name: "peer D3 on absent primary", kind: graphstore.VertexBarrier},
@@ -81,6 +82,21 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 					t.Fatalf("canceled handoff = %v/%v", owner, err)
 				}
 				owner, err = tx.OwnRejectedTombstone(ctx, key, post)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tx.Commit()
+			case "local staged D3":
+				items := []VertexItem[string, string]{{Key: key, Expiration: now.Add(-time.Second)}}
+				tx, err := graph.BeginVertexPutContext(ctx, items, stamp, false, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Abort()
+				if owner, err := tx.OwnRejectedBarrier(ctx, key, before.HLC); owner != nil || err != nil {
+					t.Fatalf("an older D3 acquired ownership: %v/%v", owner, err)
+				}
+				owner, err = tx.OwnRejectedBarrier(ctx, key, stamp)
 				if err != nil {
 					t.Fatal(err)
 				}
