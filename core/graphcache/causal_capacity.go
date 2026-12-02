@@ -269,8 +269,8 @@ func (c *GraphCache[S, T]) removeEdgeTombstoneDeadlineLocked(key EdgeKey[S]) {
 func (c *GraphCache[S, T]) refreshOldestVertexTombstoneDeadlineLocked() {
 	for len(c.vertexTombstoneDeadlines) > 0 {
 		entry := c.vertexTombstoneDeadlines[0]
-		current, ok := c.vertexTombstones[entry.key]
-		if ok && !current.expiration.IsZero() && current.expiration.Equal(entry.deadline) {
+		current, ok := c.vertexTombstoneDeadlineLocked(entry.key)
+		if ok && !current.IsZero() && current.Equal(entry.deadline) {
 			c.oldestVertexTombstoneDeadline = entry.deadline
 			return
 		}
@@ -289,21 +289,17 @@ func (c *GraphCache[S, T]) refreshOldestEdgeTombstoneDeadlineLocked() {
 }
 
 func (c *GraphCache[S, T]) compactVertexTombstoneDeadlinesLocked() {
-	if len(c.vertexTombstoneDeadlines) <= 2*len(c.vertexTombstones)+causalDeadlineCompactSlack {
+	count := c.vertexTombstoneCountLocked()
+	if len(c.vertexTombstoneDeadlines) <= 2*count+causalDeadlineCompactSlack {
 		return
 	}
-	deadlineCount := 0
-	for _, tombstone := range c.vertexTombstones {
-		if !tombstone.expiration.IsZero() {
-			deadlineCount++
+	rebuilt := make(causalDeadlineHeap[S], 0, count)
+	c.rangeVertexTombstoneDeadlinesLocked(func(key S, deadline time.Time) bool {
+		if !deadline.IsZero() {
+			rebuilt = append(rebuilt, causalDeadlineEntry[S]{key: key, deadline: deadline})
 		}
-	}
-	rebuilt := make(causalDeadlineHeap[S], 0, deadlineCount)
-	for key, tombstone := range c.vertexTombstones {
-		if !tombstone.expiration.IsZero() {
-			rebuilt = append(rebuilt, causalDeadlineEntry[S]{key: key, deadline: tombstone.expiration})
-		}
-	}
+		return true
+	})
 	heap.Init(&rebuilt)
 	c.vertexTombstoneDeadlines = rebuilt
 	c.vertexTombstoneDeadlineBytes = 0
@@ -402,7 +398,7 @@ func (c *GraphCache[S, T]) vertexHasFloorsLocked(key S) bool {
 	if c.vertexBarrierForApplyLocked(key) != (hlc.Timestamp{}) {
 		return true
 	}
-	_, ok := c.vertexTombstones[key]
+	_, ok := c.vertexTombstoneDeadlineLocked(key)
 	return ok
 }
 

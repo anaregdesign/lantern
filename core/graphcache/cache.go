@@ -123,7 +123,8 @@ type GraphCache[S comparable, T any] struct {
 	// resurrecting freshly-deleted data. Tombstones are reaped on the
 	// regular GC tick (sweepExpiredTombstonesLocked); steady-state cost
 	// for non-replicated workloads is one nil check per write.
-	vertexTombstones           map[S]tombstoneEntry
+	vertexTombstones           map[S]tombstoneEntry // RAM and materialized images.
+	vertexTombstoneRetention   map[S]time.Time      // Non-nil for a durable deadline projection.
 	vertexTombstoneEdits       map[S]tombstoneEntry // Missing is settled; the zero entry clears D4.
 	edgeTombstones             map[EdgeKey[S]]tombstoneEntry
 	edgeContributionTombstones map[EdgeContributionKey[S]]tombstoneEntry

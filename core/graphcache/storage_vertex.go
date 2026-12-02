@@ -145,10 +145,9 @@ func (c *GraphCache[S, T]) storedVertexPreimagesLocked(ctx context.Context, keys
 			if err != nil {
 				return err
 			}
-			if _, overridden := c.appliedVertexTombstoneOverrideLocked(key); !overridden {
-				if _, err := c.checkedSettledVertexTombstoneLocked(key, entry.tombstone); err != nil {
-					return err
-				}
+			if _, edited := c.vertexTombstoneEdits[key]; c.readsSettledVertexTombstones() && !edited &&
+				!c.matchesSettledVertexTombstoneLocked(key, entry.tombstone) {
+				return graphstore.ErrInvalidRow
 			}
 			before[key] = entry
 		}
@@ -232,8 +231,10 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 		}
 		_, expiration, present, cold := c.vertices.PeekResident(key)
 		_, barrierEdited := c.vertexBarrierEdits[key]
-		_, tombstoneKnown := c.appliedVertexTombstoneOverrideLocked(key)
-		if cut == nil && (cold || !tombstoneKnown || c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 && !barrierEdited) {
+		_, tombstoneEdited := c.vertexTombstoneEdits[key]
+		_, tombstoneRetained := c.vertexTombstoneRetention[key]
+		tombstoneNeedsCut := c.readsSettledVertexTombstones() && tombstoneRetained && !tombstoneEdited
+		if cut == nil && (cold || tombstoneNeedsCut || c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 && !barrierEdited) {
 			cut, err = c.storage.read()
 			if err != nil {
 				return nil, c.storage.fence(err)
@@ -520,9 +521,8 @@ func (c *GraphCache[S, T]) appliedStoredVertexBeforeLocked(view *graphstore.Read
 	if barrier, overridden := c.appliedVertexBarrierOverrideLocked(key); overridden {
 		before.barrier = barrier
 	}
-	if tombstone, overridden := c.appliedVertexTombstoneOverrideLocked(key); overridden {
-		before.tombstone = tombstone
-	} else if _, err := c.checkedSettledVertexTombstoneLocked(key, committed.tombstone); err != nil {
+	before.tombstone, err = c.appliedVertexTombstoneFromCommittedLocked(key, committed.tombstone)
+	if err != nil {
 		return storedVertexBefore{}, err
 	}
 	if committed.hasFloors() || (committed.present && !committed.meta.HLC.Less(stamp)) || before.hasFloors() {

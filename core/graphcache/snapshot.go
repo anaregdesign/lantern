@@ -180,7 +180,7 @@ func (c *GraphCache[S, T]) SnapshotReplication() ReplicationSnapshot[S, T] {
 func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 	ctx context.Context,
 	expected iter.Seq2[graphstore.FloorEntry[S], error],
-) (bool, error) {
+) (matched bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -189,15 +189,37 @@ func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 	now := time.Now()
 	c.migrateExpiredVertexHLCToBarriersLocked(now, nil)
 	c.migrateExpiredEdgeHLCToBarriersLocked(now)
+	var view *graphstore.ReadView
+	defer func() {
+		if view != nil {
+			if closeErr := view.Close(); closeErr != nil {
+				matched, err = false, errors.Join(err, c.storage.fence(closeErr))
+			}
+		}
+	}()
 	wantCount := 0
 	for want, err := range expected {
 		if err != nil {
 			return false, err
 		}
+		live := now.Before(want.Floor.Expiration)
 		var actual tombstoneEntry
 		switch want.Key.Kind {
 		case graphstore.VertexTombstone:
-			actual = c.vertexTombstones[want.Key.Key]
+			if !live {
+				continue
+			}
+			if view == nil && c.readsSettledVertexTombstones() && c.vertexTombstoneCountLocked() != 0 {
+				view, err = c.storage.read()
+				if err != nil {
+					return false, c.storage.fence(err)
+				}
+			}
+			floor, err := c.appliedVertexTombstoneFromCutLocked(view, want.Key.Key)
+			if err != nil {
+				return false, err
+			}
+			actual = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
 		case graphstore.EdgeTombstone:
 			actual = c.edgeTombstones[EdgeKey[S]{Tail: want.Key.Tail, Head: want.Key.Head}]
 		case graphstore.ContributionTombstone:
@@ -207,16 +229,22 @@ func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 		default:
 			return false, nil
 		}
-		if !now.Before(want.Floor.Expiration) {
+		if !live {
 			continue
 		}
-		if actual.ts != want.Floor.HLC || !actual.expiration.Equal(want.Floor.Expiration) {
+		if !actual.matchesFloor(want.Floor) {
 			return false, nil
 		}
 		wantCount++
 	}
-	vertices, err := countLiveSnapshotTombstones(ctx, c.vertexTombstones, now)
-	if err != nil {
+	var vertices int
+	c.rangeVertexTombstoneDeadlinesLocked(func(_ S, deadline time.Time) bool {
+		if now.Before(deadline) {
+			vertices++
+		}
+		return ctx.Err() == nil
+	})
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	edges, err := countLiveSnapshotTombstones(ctx, c.edgeTombstones, now)
@@ -245,15 +273,17 @@ func countLiveSnapshotTombstones[K comparable](ctx context.Context, markers map[
 
 func (c *GraphCache[S, T]) snapshotTombstonesRLocked(now time.Time) TombstoneSnapshot[S] {
 	out := TombstoneSnapshot[S]{
-		Vertices:          make([]SnapshotVertexTombstone[S], 0, len(c.vertexTombstones)),
+		Vertices:          make([]SnapshotVertexTombstone[S], 0, c.vertexTombstoneCountLocked()),
 		Edges:             make([]SnapshotEdgeTombstone[S], 0, len(c.edgeTombstones)),
 		EdgeContributions: make([]SnapshotEdgeContributionTombstone[S], 0, len(c.edgeContributionTombstones)),
 	}
-	for key, tombstone := range c.vertexTombstones {
-		if tombstone.expiration.IsZero() || !now.Before(tombstone.expiration) {
-			continue
+	if err := c.visitVertexTombstonesLocked(context.Background(), nil, func(key S, tombstone tombstoneEntry) error {
+		if now.Before(tombstone.expiration) {
+			out.Vertices = append(out.Vertices, SnapshotVertexTombstone[S]{Key: key, HLC: tombstone.ts, Expiration: tombstone.expiration})
 		}
-		out.Vertices = append(out.Vertices, SnapshotVertexTombstone[S]{Key: key, HLC: tombstone.ts, Expiration: tombstone.expiration})
+		return nil
+	}); err != nil {
+		return TombstoneSnapshot[S]{}
 	}
 	for key, tombstone := range c.edgeTombstones {
 		if tombstone.expiration.IsZero() || !now.Before(tombstone.expiration) {

@@ -112,12 +112,20 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 			}
 			expected, ok = tombstoneEntry{ts: barrier}, barrier != (hlc.Timestamp{})
 		}
+		if row.Key.Kind == graphstore.VertexTombstone && c.readsSettledVertexTombstones() {
+			if edit, edited := c.vertexTombstoneEdits[row.Key.Key]; edited {
+				expected, ok = edit, edit.ts != (hlc.Timestamp{})
+			} else {
+				expected = tombstoneEntry{ts: row.Floor.HLC, expiration: row.Floor.Expiration}
+				ok = c.matchesSettledVertexTombstoneLocked(row.Key.Key, row.Floor)
+			}
+		}
 		if !ok || expected.ts != row.Floor.HLC || !expected.expiration.Equal(row.Floor.Expiration) {
 			return false, nil
 		}
 		floors++
 	}
-	if floors != c.vertexBarrierCount+len(c.edgeCausalBarriers)+len(c.vertexTombstones)+len(c.edgeTombstones)+len(c.edgeContributionTombstones) {
+	if floors != c.vertexBarrierCount+len(c.edgeCausalBarriers)+c.vertexTombstoneCountLocked()+len(c.edgeTombstones)+len(c.edgeContributionTombstones) {
 		return false, nil
 	}
 	// Nonresident payloads belong to the active durable revision. A retired

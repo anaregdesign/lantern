@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 )
@@ -36,6 +37,8 @@ type stagedVertexCausalUndo[S comparable] struct {
 	hlcs             map[S]stagedValue[hlc.Timestamp]
 	tombstoneMap     map[S]tombstoneEntry
 	tombstones       map[S]stagedValue[tombstoneEntry]
+	retentionMap     map[S]time.Time
+	retention        map[S]stagedValue[time.Time]
 	tombstoneEditMap map[S]tombstoneEntry
 	tombstoneEdits   map[S]stagedValue[tombstoneEntry]
 	barrierMap       map[S]hlc.Timestamp
@@ -193,7 +196,13 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 	u.hlcMap = c.vertexHLC
 	u.hlcs = make(map[S]stagedValue[hlc.Timestamp], len(keys))
 	u.tombstoneMap = c.vertexTombstones
-	u.tombstones = make(map[S]stagedValue[tombstoneEntry], len(keys))
+	u.retentionMap = c.vertexTombstoneRetention
+	if u.tombstoneMap != nil {
+		u.tombstones = make(map[S]stagedValue[tombstoneEntry], len(keys))
+	}
+	if u.retentionMap != nil {
+		u.retention = make(map[S]stagedValue[time.Time], len(keys))
+	}
 	u.tombstoneEditMap = c.vertexTombstoneEdits
 	if u.tombstoneEditMap != nil {
 		u.tombstoneEdits = make(map[S]stagedValue[tombstoneEntry], len(keys))
@@ -208,8 +217,14 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 	for _, key := range keys {
 		value, ok := c.vertexHLC[key]
 		u.hlcs[key] = stagedValue[hlc.Timestamp]{value: value, set: ok}
-		tombstone, ok := c.vertexTombstones[key]
-		u.tombstones[key] = stagedValue[tombstoneEntry]{value: tombstone, set: ok}
+		if u.tombstones != nil {
+			tombstone, present := c.vertexTombstones[key]
+			u.tombstones[key] = stagedValue[tombstoneEntry]{value: tombstone, set: present}
+		}
+		if u.retention != nil {
+			deadline, present := c.vertexTombstoneRetention[key]
+			u.retention[key] = stagedValue[time.Time]{value: deadline, set: present}
+		}
 		if u.tombstoneEdits != nil {
 			floor, changed := c.vertexTombstoneEdits[key]
 			u.tombstoneEdits[key] = stagedValue[tombstoneEntry]{value: floor, set: changed}
@@ -255,6 +270,7 @@ func restoreStagedVertexCausalUndo[S comparable, T any](
 ) {
 	restoreStagedValues(&c.vertexHLC, u.hlcMap, u.hlcs)
 	restoreStagedValues(&c.vertexTombstones, u.tombstoneMap, u.tombstones)
+	restoreStagedValues(&c.vertexTombstoneRetention, u.retentionMap, u.retention)
 	restoreStagedValues(&c.vertexTombstoneEdits, u.tombstoneEditMap, u.tombstoneEdits)
 	restoreStagedValues(&c.vertexCausalBarriers, u.barrierMap, u.barriers)
 	c.vertexBarrierCount = u.barrierCount
@@ -319,7 +335,7 @@ func (s *stagedVertexMutation[S, T]) applyDeleteLocked(
 			s.cache.applyVertexBarrierPreimageLocked(key, before[key].barrier.HLC)
 			coldClock := s.takeColdClockLocked(key, before)
 			s.deleteVertexLocked(key)
-			s.setVertexTombstoneLocked(key, ts, expiration, coldClock)
+			s.setVertexTombstoneLocked(key, ts, expiration, before[key].tombstone, coldClock)
 			if coldClock {
 				// Planning already checked this exact committed HLC.
 				s.cache.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, true)
@@ -385,19 +401,16 @@ func (s *stagedVertexMutation[S, T]) deleteVertexLocked(key S) bool {
 }
 
 func (s *stagedVertexMutation[S, T]) setVertexTombstoneLocked(
-	key S, ts hlc.Timestamp, expiration time.Time, knownIdentity bool,
+	key S, ts hlc.Timestamp, expiration time.Time, preimage graphstore.Floor, knownIdentity bool,
 ) {
 	c := s.cache
-	previous, present := c.vertexTombstones[key]
+	previous := c.vertexTombstoneBeforeApplyLocked(key, preimage)
 	retained, ok := previous.replace(ts, expiration)
 	if !ok {
 		return
 	}
-	before := knownIdentity || present || c.vertexHasCausalStateLocked(key)
-	if c.vertexTombstones == nil {
-		c.vertexTombstones = make(map[S]tombstoneEntry)
-	}
-	c.vertexTombstones[key] = retained
+	before := knownIdentity || c.vertexHasCausalStateLocked(key)
+	c.setVertexTombstoneProjectionLocked(key, retained)
 	if !previous.matchesFloor(retained.floor()) {
 		c.trackVertexTombstoneEditLocked(key, retained)
 	}
@@ -416,8 +429,7 @@ func (s *stagedVertexMutation[S, T]) setVertexTombstoneLocked(
 
 func (s *stagedVertexMutation[S, T]) clearVertexTombstoneLocked(key S) {
 	c := s.cache
-	_, present := c.vertexTombstones[key]
-	delete(c.vertexTombstones, key)
+	present := c.dropVertexTombstoneProjectionLocked(key)
 	s.refreshOldestVertexTombstoneDeadlineLocked()
 	if present {
 		c.trackVertexTombstoneEditLocked(key, tombstoneEntry{})
@@ -429,8 +441,8 @@ func (s *stagedVertexMutation[S, T]) refreshOldestVertexTombstoneDeadlineLocked(
 	c := s.cache
 	for len(c.vertexTombstoneDeadlines) > 0 {
 		entry := c.vertexTombstoneDeadlines[0]
-		current, ok := c.vertexTombstones[entry.key]
-		if ok && !current.expiration.IsZero() && current.expiration.Equal(entry.deadline) {
+		current, ok := c.vertexTombstoneDeadlineLocked(entry.key)
+		if ok && !current.IsZero() && current.Equal(entry.deadline) {
 			c.oldestVertexTombstoneDeadline = entry.deadline
 			return
 		}

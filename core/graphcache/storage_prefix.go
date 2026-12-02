@@ -31,6 +31,7 @@ type storedPrefixDeletePlan[S comparable] struct {
 	keys          []S
 	coldClocked   []bool // Aligned with keys, in the disjoint range scan order.
 	barriers      map[S]hlc.Timestamp
+	tombstones    map[S]graphstore.Floor
 	newIdentities int
 	hadCandidates bool
 }
@@ -63,6 +64,9 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 					if err != nil {
 						return err
 					}
+					if c.readsSettledVertexTombstones() && !c.matchesSettledVertexTombstoneLocked(row.Key, before.tombstone) {
+						return graphstore.ErrInvalidRow
+					}
 					accepted = before.causalState().transition(deleteWrite, *ts, now) == installDelete
 				} else if c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 {
 					before.barrier, err = c.appliedVertexBarrierFromCutLocked(view, row.Key)
@@ -81,6 +85,12 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 						plan.barriers[row.Key] = before.barrier.HLC
 					}
 					if ts != nil {
+						if c.readsSettledVertexTombstones() && before.tombstone.HLC != (hlc.Timestamp{}) {
+							if plan.tombstones == nil {
+								plan.tombstones = make(map[S]graphstore.Floor)
+							}
+							plan.tombstones[row.Key] = before.tombstone
+						}
 						hasIdentity := before.hasRetainedCausalState()
 						if c.storage.recoveryExpired {
 							// Physically elapsed D4 may have been normalized out

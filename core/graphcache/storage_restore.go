@@ -152,9 +152,13 @@ func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery gr
 // the same verified Vertex rows.
 func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode, indexDocument func(S, search.Document, time.Time) error) error {
 	c.storage.recoveryAt = now
+	if mode == restoreStorageStartup || c.storage.expectedGeneration != 0 {
+		c.vertexTombstoneRetention = make(map[S]time.Time)
+	}
 	if err := c.restoreStorageEdges(ctx, recovery, now, mode == restoreStorageGraphOnlySnapshot); err != nil {
 		return err
 	}
+	var unnormalizedHiddenD4 bool
 	for kind := graphstore.EdgeBarrier; kind <= graphstore.ContributionTombstone; kind++ {
 		for entry, err := range recovery.FloorsOfKind(ctx, kind) {
 			if err != nil {
@@ -163,11 +167,25 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			if !cache.IsLiveAt(entry.Floor.Expiration, now) {
 				c.storage.recoveryExpired = true
 				if kind == graphstore.VertexTombstone && c.storage.expectedGeneration != 0 {
-					c.storage.materializedVertexFloors.tombstones = true
+					unnormalizedHiddenD4 = true
 				}
 				continue
 			}
 			c.restoreStorageFloor(entry.Key, entry.Floor, now)
+		}
+	}
+	if unnormalizedHiddenD4 {
+		c.storage.materializedVertexFloors.tombstones = true
+		// An unnormalized hidden cut needs its legacy applied HLCs. Do
+		// this pass while the candidate is private, before selection.
+		c.vertexTombstones = make(map[S]tombstoneEntry, len(c.vertexTombstoneRetention))
+		for entry, err := range recovery.FloorsOfKind(ctx, graphstore.VertexTombstone) {
+			if err != nil {
+				return err
+			}
+			if cache.IsLiveAt(entry.Floor.Expiration, now) {
+				c.vertexTombstones[entry.Key.Key] = tombstoneEntry{ts: entry.Floor.HLC, expiration: entry.Floor.Expiration}
+			}
 		}
 	}
 	return recovery.VisitVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], hasBarrier bool) error {
@@ -193,7 +211,7 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 		c.vertices.ReleaseValue(key)
 		// The committed row already owns this cold clock. Count it once
 		// in the causal union without adding a resident watermark.
-		_, hasTombstone := c.vertexTombstones[key]
+		_, hasTombstone := c.vertexTombstoneDeadlineLocked(key)
 		if v.HLC != (hlc.Timestamp{}) && !hasBarrier && !hasTombstone {
 			c.updateVertexCausalIdentityLocked(key, false, true)
 		}
@@ -285,7 +303,7 @@ func (c *GraphCache[S, T]) restoreStorageFloor(k graphstore.FloorKey[S], f graph
 	case graphstore.EdgeBarrier:
 		c.recordEdgeCausalBarrierLocked(k.Tail, k.Head, f.HLC)
 	case graphstore.VertexTombstone:
-		c.installVertexTombstoneLocked(k.Key, f.HLC, f.Expiration, false)
+		c.installVertexTombstoneLocked(k.Key, tombstoneEntry{ts: f.HLC, expiration: f.Expiration}, false)
 	case graphstore.EdgeTombstone:
 		c.setEdgeTombstoneLocked(k.Tail, k.Head, f.HLC, f.Expiration)
 	case graphstore.ContributionTombstone:

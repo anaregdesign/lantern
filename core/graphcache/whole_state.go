@@ -40,6 +40,7 @@ type graphCacheWholeState[S comparable, T any] struct {
 	vertexHLCHighWater             int
 	vertexTombstones               map[S]tombstoneEntry
 	vertexTombstoneEdits           map[S]tombstoneEntry
+	vertexTombstoneRetention       map[S]time.Time
 	edgeTombstones                 map[EdgeKey[S]]tombstoneEntry
 	edgeContributionTombstones     map[EdgeContributionKey[S]]tombstoneEntry
 	vertexDeadlines                causalDeadlineHeap[S]
@@ -341,6 +342,7 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		vertexHLCHighWater:             c.vertexHLCHighWater,
 		vertexTombstones:               c.vertexTombstones,
 		vertexTombstoneEdits:           c.vertexTombstoneEdits,
+		vertexTombstoneRetention:       c.vertexTombstoneRetention,
 		edgeTombstones:                 c.edgeTombstones,
 		edgeContributionTombstones:     c.edgeContributionTombstones,
 		vertexDeadlines:                c.vertexTombstoneDeadlines,
@@ -386,6 +388,7 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.vertexHLCHighWater = state.vertexHLCHighWater
 	c.vertexTombstones = state.vertexTombstones
 	c.vertexTombstoneEdits = state.vertexTombstoneEdits
+	c.vertexTombstoneRetention = state.vertexTombstoneRetention
 	c.edgeTombstones = state.edgeTombstones
 	c.edgeContributionTombstones = state.edgeContributionTombstones
 	c.contributionTombstonesPresent.Store(len(state.edgeContributionTombstones) > 0)

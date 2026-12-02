@@ -106,7 +106,7 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 		}
 		fk.Kind = graphstore.VertexTombstone
 		tombstone, writeTombstone := c.vertexTombstones[key], true
-		if c.storage.tracksVertexTombstoneEdits() {
+		if c.readsSettledVertexTombstones() {
 			tombstone, writeTombstone = c.vertexTombstoneEdits[key]
 		}
 		if writeTombstone {

@@ -105,13 +105,16 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 		}
 		chunk.Check(rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: k.Tail, Head: k.Head}, graphstore.Floor{HLC: ts}))
 	}
-	for k, t := range c.vertexTombstones {
-		if chunk.Err() != nil {
-			return chunk.Err()
+	if err := c.visitVertexTombstonesLocked(ctx, source, func(k S, t tombstoneEntry) error {
+		if err := chunk.Err(); err != nil {
+			return err
 		}
 		if t.expiration.After(now) {
-			chunk.Check(rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: k}, graphstore.Floor{HLC: t.ts, Expiration: t.expiration}))
+			return rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: k}, t.floor())
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	for k, t := range c.edgeTombstones {
 		if chunk.Err() != nil {

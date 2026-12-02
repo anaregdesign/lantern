@@ -936,7 +936,8 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 
 func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing.T) {
 	ctx := t.Context()
-	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	dir := t.TempDir()
+	db, err := graphstore.Open(ctx, dir, hlc.NodeID{1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -963,6 +964,8 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 	newer := hlc.Timestamp{WallNs: 2}
 	expired := time.Unix(1, 0).UTC()
 	elapsedD4 := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "elapsed-delete"}
+	liveD4 := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "retained-delete"}
+	retention := time.Now().Add(time.Hour).UTC()
 	target, err := db.BeginGeneration()
 	if err != nil {
 		t.Fatal(err)
@@ -973,6 +976,7 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 			rows.PutVertex(w, gen, "elapsed", graphstore.Vertex[string]{HLC: newer, Expiration: expired}),
 			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "elapsed"}, graphstore.Floor{HLC: old}),
 			rows.PutFloor(w, gen, elapsedD4, graphstore.Floor{HLC: old, Expiration: expired}),
+			rows.PutFloor(w, gen, liveD4, graphstore.Floor{HLC: newer, Expiration: retention}),
 			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
 		)
 	}); err != nil {
@@ -998,7 +1002,7 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 		tx.CommitStorageGeneration()
 	}
 	selectGeneration(target, candidate)
-	if live.storage.readsSettledVertexBarriers() || live.storage.tracksVertexTombstoneEdits() ||
+	if live.storage.readsSettledVertexBarriers() || live.readsSettledVertexTombstones() ||
 		live.vertexCausalBarriers["elapsed"] != newer ||
 		live.PutVertexWithExpirationHLC("elapsed", "delayed", time.Time{}, old) {
 		t.Fatal("the detached derived barrier was replaced by its weaker raw preimage")
@@ -1036,12 +1040,48 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 	if err := recovered.RestoreStagedStorage(ctx, rows, normalized, expired.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	if recovered.vertexTombstones != nil || !recovered.vertexTombstoneRetention[liveD4.Key].Equal(retention) {
+		t.Fatal("normal hidden recovery retained a committed D4 stamp before publication")
+	}
 	selectGeneration(normalized, recovered)
-	if !live.storage.readsSettledVertexBarriers() || !live.storage.tracksVertexTombstoneEdits() ||
+	if !live.storage.readsSettledVertexBarriers() || !live.readsSettledVertexTombstones() ||
 		live.vertexCausalBarriers != nil || live.vertexBarrierCount != 1 ||
 		live.PutVertexWithExpirationHLC("elapsed", "delayed", time.Time{}, old) {
 		t.Fatal("exact new selection did not retire the derived floor's mirror")
 	}
+	checkTombstone := func(g *GraphCache[string, string]) {
+		t.Helper()
+		if g.vertexTombstones != nil || g.vertexTombstoneEdits != nil || !g.CausalMetadataStats().OldestVertexRetentionDeadline.Equal(retention) {
+			t.Fatal("selected D4 must retain only deadline membership")
+		}
+		before, err := g.appliedVertexPreimagesLocked(ctx, []string{liveD4.Key})
+		if err != nil || before[liveD4.Key].tombstone.HLC != newer || !before[liveD4.Key].tombstone.Expiration.Equal(retention) {
+			t.Fatalf("selected D4 preimage = %+v/%v", before[liveD4.Key], err)
+		}
+	}
+	checkTombstone(live)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := graphstore.OpenExisting(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	restored := NewGraphCacheWithStaging[string, string](0)
+	if err := reopened.WithReadView(func(view *graphstore.ReadView) error {
+		return restored.RestoreStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkTombstone(restored)
 }
 
 func TestWholeStateInstallPublishesSnapshotEdgeInsertionOnce(t *testing.T) {

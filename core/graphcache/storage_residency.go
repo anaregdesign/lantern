@@ -238,6 +238,9 @@ func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
 		if c.storage.readsSettledVertexBarriers() {
 			c.vertexCausalBarriers = nil
 		}
+		if c.readsSettledVertexTombstones() {
+			c.vertexTombstones = nil
+		}
 	}
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}
@@ -259,6 +262,9 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 	c.storage.materializedVertexFloors = materialized
 	if c.storage.readsSettledVertexBarriers() {
 		c.vertexCausalBarriers = nil
+	}
+	if c.readsSettledVertexTombstones() {
+		c.vertexTombstones = nil
 	}
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}

@@ -322,8 +322,7 @@ func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedClockLocked(key S, re
 }
 
 func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedIdentityLocked(key S, retainsIdentity bool) bool {
-	_, present := c.vertexTombstones[key]
-	delete(c.vertexTombstones, key)
+	present := c.dropVertexTombstoneProjectionLocked(key)
 	c.compactVertexTombstoneDeadlinesLocked()
 	c.refreshOldestVertexTombstoneDeadlineLocked()
 	if present {
