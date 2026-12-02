@@ -38,6 +38,12 @@ func (c *GraphCache[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[
 }
 
 func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
+	return c.storeRowsWithVertexRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, nil)
+}
+
+// An open Vertex stage supplies its final accepted removals. Legacy writers
+// with a complete resident projection still own removals of explicit keys.
+func (c *GraphCache[S, T]) storeRowsWithVertexRemovalsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S], ownsRemoval func(S) bool) error {
 	vertices := make(map[S]bool, len(keys.Vertices))
 	edges := make(map[EdgeKey[S]]struct{}, len(keys.Edges))
 	for _, key := range keys.Vertices {
@@ -88,6 +94,9 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 		if slot.kind == appliedVertexWarm {
 			err = rows.PutVertex(batch, generation, key, graphstore.Vertex[T]{Value: slot.value, Expiration: slot.expiration, HLC: c.vertexHLC[key]})
 		} else if withFloors && slot.kind == appliedVertexMissing {
+			if ownsRemoval != nil && !ownsRemoval(key) {
+				continue // A staged operation did not accept this absence.
+			}
 			err = rows.DeleteVertex(batch, generation, key)
 		}
 		if err != nil {

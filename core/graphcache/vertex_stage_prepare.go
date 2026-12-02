@@ -10,10 +10,11 @@ import (
 )
 
 type stagedVertexSlot[T any] struct {
-	value      T
-	expiration time.Time
-	present    bool
-	cold       bool
+	value         T
+	expiration    time.Time
+	present       bool
+	cold          bool
+	removePayload bool // The final accepted mutation removes the payload row.
 }
 
 type stagedVertexSearchBefore[T any] struct {
