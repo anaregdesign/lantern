@@ -241,11 +241,7 @@ func (r *Rows[K, V]) foldOrderedSources(ctx context.Context, snap *tarp.Snapshot
 }
 
 func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], lastOrdinal uint64, charge func(int) error, fold *edgeSourceFold) error {
-	tuple, err := r.edgeTuple(gen, sourceOrderFamily, key)
-	if err != nil {
-		return err
-	}
-	prefix, err := edgeTupleCodec.Encode(tuple)
+	prefix, err := r.edgeKey(gen, sourceOrderFamily, key)
 	if err != nil {
 		return err
 	}

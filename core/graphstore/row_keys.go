@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/anaregdesign/tarp"
 )
@@ -119,7 +120,8 @@ func (r *Rows[K, V]) vertexKey(generation uint64, family byte, key K) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	return vertexTupleCodec.Encode(vertexTuple{h, p})
+	encoded := appendRowHeader(make([]byte, 0, 12+len(p)), h)
+	return appendRowKeyString(encoded, p), nil
 }
 
 func (r *Rows[K, V]) edgeTuple(generation uint64, family byte, k EdgeKey[K]) (edgeTuple, error) {
@@ -143,7 +145,35 @@ func (r *Rows[K, V]) edgeKey(generation uint64, family byte, key EdgeKey[K]) ([]
 	if err != nil {
 		return nil, err
 	}
-	return edgeTupleCodec.Encode(tuple)
+	return encodeEdgeRowKey(tuple), nil
+}
+
+// encodeEdgeRowKey emits the fixed graph row tuple without reflection. Its
+// bytes must match NewOrderedCodec[edgeTuple] (the persisted decoder).
+func encodeEdgeRowKey(tuple edgeTuple) []byte {
+	out := appendRowHeader(make([]byte, 0, 14+len(tuple.Tail)+len(tuple.Head)), tuple.Header)
+	out = appendRowKeyString(out, tuple.Tail)
+	return appendRowKeyString(out, tuple.Head)
+}
+
+func appendRowHeader(dst []byte, header rowHeader) []byte {
+	dst = append(dst, header.Domain)
+	dst = binary.BigEndian.AppendUint64(dst, header.Generation)
+	return append(dst, header.Family)
+}
+
+// Match tarp.OrderedStringCodec, including byte keys with embedded NUL.
+func appendRowKeyString(dst []byte, key string) []byte {
+	for {
+		at := strings.IndexByte(key, 0)
+		if at < 0 {
+			dst = append(dst, key...)
+			return append(dst, 0, 0)
+		}
+		dst = append(dst, key[:at]...)
+		dst = append(dst, 0, 0xff)
+		key = key[at+1:]
+	}
 }
 
 func (id SourceID) diskIdentity() (byte, [24]byte, error) {
