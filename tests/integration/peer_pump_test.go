@@ -5065,6 +5065,13 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	const loopWeight = 6
+	if result, err := f.primary[1].PutEdge(ctx, &pb.PutEdgeRequest{
+		Edge: &pb.Edge{Tail: tail, Head: tail, Weight: loopWeight},
+	}); err != nil || result.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatalf("seed receiver self-loop: %v, %v", result, err)
+	}
+
 	sender, receiver, shared := hlc.NodeID{0x21}, hlc.NodeID{0x22}, hlc.NodeID{0x23}
 	wall := now.Add(-time.Second).UnixNano()
 	apply := func(node int, origin hlc.NodeID, seq uint64, offset int64, weight float32, id graphcache.ContribID) {
@@ -5115,6 +5122,48 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 
 	finishBackup := pinNativeSnapshotBackup(t, ctx, f.primary[1].BackupSnapshot)
 
+	entered := map[string]chan struct{}{
+		"joint-admitted": make(chan struct{}), "joint-canceled": make(chan struct{}),
+	}
+	observeWait := connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+			put, ok := req.Any().(*pb.PutVertexRequest)
+			if !ok || entered[put.GetVertex().GetKey()] == nil {
+				return next(ctx, req)
+			}
+			return next(&wireSnapshotWaitContext{Context: ctx, entered: entered[put.GetVertex().GetKey()]}, req)
+		}
+	})
+	wire := newConnectTestServer(t, f.primary[1], nil, observeWait)
+	raw := graphv1connect.NewLanternServiceClient(h2cClient(), wire.url)
+	checkDegree := func(callCtx context.Context, client graphv1connect.LanternServiceClient, edgeWeight float64) {
+		t.Helper()
+		for _, want := range []struct {
+			prefix    string
+			direction pb.TopVerticesByDegreeRequest_Direction
+			count     uint64
+			weight    float64
+		}{
+			{"seeded-tail", pb.TopVerticesByDegreeRequest_DIRECTION_OUT, 2, edgeWeight + loopWeight},
+			{"seeded-tail", pb.TopVerticesByDegreeRequest_DIRECTION_IN, 1, loopWeight},
+			{"seeded-tail", pb.TopVerticesByDegreeRequest_DIRECTION_BOTH, 3, edgeWeight + 2*loopWeight},
+			{"seeded-head", pb.TopVerticesByDegreeRequest_DIRECTION_IN, 1, edgeWeight},
+		} {
+			got, err := client.TopVerticesByDegree(callCtx, connect.NewRequest(&pb.TopVerticesByDegreeRequest{
+				Prefix: want.prefix, K: 1, Direction: want.direction, Weighted: true,
+			}))
+			if err != nil {
+				t.Fatalf("degree %v: %v", want.direction, err)
+			}
+			entries := got.Msg.GetEntries()
+			if len(entries) != 1 || entries[0].GetKey() != want.prefix ||
+				entries[0].GetDegree() != want.count || entries[0].GetWeightedDegree() != want.weight {
+				t.Fatalf("degree %v for %q with Edge weight %g = %v, want count %d and weight %g", want.direction, want.prefix, edgeWeight, entries, want.count, want.weight)
+			}
+		}
+	}
+	checkDegree(ctx, raw, 19)
+
 	target := &observedSeededSnapshotTarget{LanternService: f.primary[1], result: make(chan error, 1)}
 	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
 	if err != nil {
@@ -5147,20 +5196,6 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("native GraphOnly stage never reached detached indexing", ctx.Err())
 	}
-	entered := map[string]chan struct{}{
-		"joint-admitted": make(chan struct{}), "joint-canceled": make(chan struct{}),
-	}
-	observeWait := connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
-		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-			put, ok := req.Any().(*pb.PutVertexRequest)
-			if !ok || entered[put.GetVertex().GetKey()] == nil {
-				return next(ctx, req)
-			}
-			return next(&wireSnapshotWaitContext{Context: ctx, entered: entered[put.GetVertex().GetKey()]}, req)
-		}
-	})
-	wire := newConnectTestServer(t, f.primary[1], nil, observeWait)
-	raw := graphv1connect.NewLanternServiceClient(h2cClient(), wire.url)
 	putResult := func(callCtx context.Context, key string, done chan<- error) {
 		result, err := raw.PutVertex(callCtx, connect.NewRequest(&pb.PutVertexRequest{
 			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}},
@@ -5216,6 +5251,8 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("queued foreground write did not return", ctx.Err())
 	}
+
+	checkDegree(ctx, raw, 23)
 
 	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
 	if err != nil {
@@ -5276,6 +5313,7 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 		for _, key := range keys {
 			want[key] = true
 		}
+		wantEdges := map[[2]string]float32{{tail, head}: weight, {tail, tail}: loopWeight}
 		var vertices, edges int
 		for _, frame := range frames {
 			if vertex := frame.GetVertex(); vertex != nil {
@@ -5287,13 +5325,15 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 			}
 			if edge := frame.GetEdge(); edge != nil {
 				edges++
-				if edge.GetTail() != tail || edge.GetHead() != head || edge.GetWeight() != weight {
-					t.Fatalf("Backup Edge = %v, want %s to %s with weight %g", edge, tail, head, weight)
+				key := [2]string{edge.GetTail(), edge.GetHead()}
+				if expected, ok := wantEdges[key]; !ok || edge.GetWeight() != expected {
+					t.Fatalf("Backup Edge = %v, remaining = %v", edge, wantEdges)
 				}
+				delete(wantEdges, key)
 			}
 		}
-		if len(want) != 0 || edges != 1 {
-			t.Fatalf("Backup has %d Vertices and %d Edges, missing %v", vertices, edges, want)
+		if len(want) != 0 || len(wantEdges) != 0 {
+			t.Fatalf("Backup has %d Vertices and %d Edges, missing Vertices %v and Edges %v", vertices, edges, want, wantEdges)
 		}
 	}
 	receiverKeys := []string{tail, head, "data:receiver-only"}
@@ -5330,6 +5370,7 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 			t.Fatalf("native Subscribe after seeded install: weight=%g/%t origin=%d pump=%v", weight, ok, f.primary[1].LocalSeq(sender), pump.Snapshot())
 		}
 	}
+	checkDegree(ctx, raw, 25)
 	stopPump()
 	if err := f.data[1].Close(); err != nil {
 		t.Fatal(err)
@@ -5351,6 +5392,7 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	}
 	reopenWire := newConnectTestServer(t, primary, nil)
 	reopenRaw := graphv1connect.NewLanternServiceClient(h2cClient(), reopenWire.url)
+	checkDegree(t.Context(), reopenRaw, 25)
 	committed, err := reopenRaw.GetVertex(t.Context(), connect.NewRequest(&pb.GetVertexRequest{Key: "joint-admitted"}))
 	if err != nil || committed.Msg.GetVertex().GetString_() != "joint-admitted" {
 		t.Fatalf("reopen lost exact queued Put: %+v, %v", committed, err)
