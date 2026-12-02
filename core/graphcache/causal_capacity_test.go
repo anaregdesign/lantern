@@ -70,6 +70,48 @@ func TestCausalMetadataCapacityVertex(t *testing.T) {
 		}
 	})
 
+	t.Run("live watermarks and floor-only keys are disjoint", func(t *testing.T) {
+		c := NewGraphCache[string, string](time.Hour)
+		c.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: 1})
+		now := time.Unix(100, 0)
+		c.applicationClock = func() time.Time { return now }
+		const key = "retained"
+		logicalBytes := causalVertexIdentityBaseBytes + uint64(len(key))
+		write := func(stamp int64, expiry time.Time, want PutOutcome) {
+			t.Helper()
+			got, err := c.PutVerticesWithExpirationHLCOutcomesChecked(
+				[]VertexItem[string, string]{{Key: key, Value: "value", Expiration: expiry}},
+				hlc.Timestamp{WallNs: stamp}, nil,
+			)
+			if err != nil || len(got) != 1 || got[0] != want {
+				t.Fatalf("Put at %d = %v/%v, want %v", stamp, got, err, want)
+			}
+		}
+		check := func(floorOnly bool) {
+			t.Helper()
+			_, hasFloorEntry := c.vertexFloorUsage[key]
+			_, hasClock := c.vertexHLC[key]
+			stats := c.CausalMetadataStats()
+			if hasFloorEntry != floorOnly || hasClock == floorOnly ||
+				stats.VertexEntries != 1 || stats.VertexEstimatedBytes != logicalBytes ||
+				stats.VertexEntriesHighWater != 1 || stats.VertexEstimatedBytesHighWater != logicalBytes {
+				t.Fatalf("floor-only=%t, watermark=%t, stats=%+v", hasFloorEntry, hasClock, stats)
+			}
+		}
+		write(10, now.Add(time.Hour), PutOutcomeAppliedAndLive)
+		check(false)
+		write(20, now, PutOutcomeExpired)
+		check(true)
+		// A nonexpiring tombstone overlaps the barrier until the transition
+		// clears it. Their shared identity must still count once.
+		if _, err := c.DeleteVerticesHLCChecked([]string{key}, hlc.Timestamp{WallNs: 30}, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		check(true)
+		write(40, now.Add(time.Hour), PutOutcomeAppliedAndLive)
+		check(false)
+	})
+
 	t.Run("barrier to tombstone transition keeps one slot", func(t *testing.T) {
 		c := NewGraphCache[string, string](time.Hour)
 		c.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: 1})

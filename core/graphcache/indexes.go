@@ -64,10 +64,10 @@ func (c *GraphCache[S, T]) insertVertexPrefixLocked(key S) {
 	}
 }
 
-// removeVertexMembershipLocked releases one dictionary reference and prefix
-// entry per removed physical slot. The caller owns the Search projection.
+// removeVertexMembershipLocked releases any standalone dictionary references
+// and prefix entries per physical slot. The caller owns the Search projection.
 func (c *GraphCache[S, T]) removeVertexMembershipLocked(keys []S) {
-	if c.dict != nil {
+	if c.hasVertexDictionaryRefs() {
 		c.dict.releaseKeys(keys)
 	}
 	if c.prefixIndex != nil {

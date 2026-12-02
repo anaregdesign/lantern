@@ -42,7 +42,7 @@ func (c *GraphCache[S, T]) setVertexTombstoneLocked(key S, ts hlc.Timestamp, exp
 	}
 	c.vertexTombstones[key] = retained
 	c.trackVertexTombstoneDeadlineLocked(key, retained.expiration)
-	c.ensureVertexCausalUsageLocked(key)
+	c.reconcileVertexFloorUsageLocked(key)
 }
 
 // setEdgeTombstoneLocked is the edge sibling of setVertexTombstoneLocked.

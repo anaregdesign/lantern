@@ -238,19 +238,28 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 	if !input.PutEdgeWithExpirationHLC("v", "v", 7, expiry, stamp) || !input.PutVertexWithExpirationHLC("v", "new", expiry, stamp) {
 		t.Fatal("input not installed")
 	}
+	legacy, err := live.BeginWholeStateInstall(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Abort()
+	if !live.hasVertexDictionaryRefs() || live.dict.len() != 1 {
+		t.Fatal("standalone candidate lost its dictionary ownership during selection")
+	}
+	legacy.Abort()
+	if live.hasVertexDictionaryRefs() || live.dict.len() != 0 {
+		t.Fatal("aborted selection did not restore the edge-owned dictionary")
+	}
 	if err := input.WriteStorageGeneration(ctx, rows, target); err != nil {
 		t.Fatal(err)
 	}
 	candidate := NewGraphCacheWithStaging[string, string](time.Hour)
-	candidate.storage = &storageResidency[string, string]{rows: rows}
+	if err := candidate.RestoreStagedStorage(ctx, rows, target, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	candidate.vertices.SetValueLoader(func(string, time.Time) (string, error) {
 		return "", errors.New("detached Vertex loader invoked")
 	})
-	if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
-		return candidate.restoreStorage(ctx, rows.Recovery(staged))
-	}); err != nil {
-		t.Fatal(err)
-	}
 
 	stage, err := live.BeginWholeStateInstall(candidate)
 	if err != nil {
@@ -300,6 +309,9 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 	<-done
 	if readerAdmitted {
 		t.Fatal("direct reader admitted before loader rebinding finished")
+	}
+	if live.hasVertexDictionaryRefs() || live.dict.len() != 1 {
+		t.Fatal("selected storage candidate changed dictionary ownership")
 	}
 	if value, ok, err := live.ReadVertex("v"); err != nil || !ok || value != "new" {
 		t.Fatalf("published Vertex = %q, %t, %v", value, ok, err)

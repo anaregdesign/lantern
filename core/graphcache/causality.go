@@ -198,22 +198,33 @@ func (c *GraphCache[S, T]) vertexWriteAllowedLockedAt(key S, ts hlc.Timestamp, n
 }
 
 func (c *GraphCache[S, T]) recordVertexHLCLocked(key S, ts hlc.Timestamp) {
-	if ts == (hlc.Timestamp{}) {
-		c.clearVertexHLCLocked(key)
-		return
+	if c.setVertexWatermarkLocked(key, ts) {
+		c.shrinkVertexFloorUsageLocked()
 	}
-	if c.vertexHLC == nil {
-		c.vertexHLC = make(map[S]hlc.Timestamp)
-	}
-	c.vertexHLC[key] = ts
-	c.reconcileVertexCausalUsageLocked(key)
 }
 
 func (c *GraphCache[S, T]) clearVertexHLCLocked(key S) {
-	if c.vertexHLC != nil {
+	c.recordVertexHLCLocked(key, hlc.Timestamp{})
+}
+
+// setVertexWatermarkLocked reports when the floor-only set lost a key.
+// Staged mutations keep their rollback workspace bounded by deferring map
+// shrink until a nonstaged transition.
+func (c *GraphCache[S, T]) setVertexWatermarkLocked(key S, ts hlc.Timestamp) bool {
+	_, wasClocked := c.vertexHLC[key]
+	clocked := ts != (hlc.Timestamp{})
+	if clocked {
+		if c.vertexHLC == nil {
+			c.vertexHLC = make(map[S]hlc.Timestamp)
+		}
+		c.vertexHLC[key] = ts
+	} else {
 		delete(c.vertexHLC, key)
 	}
-	c.reconcileVertexCausalUsageLocked(key)
+	if wasClocked == clocked {
+		return false
+	}
+	return c.updateVertexCausalUsageLocked(key, wasClocked, clocked)
 }
 
 // recordVertexCausalBarrierLocked retains the greatest accepted dead-on-arrival
@@ -231,7 +242,7 @@ func (c *GraphCache[S, T]) recordVertexCausalBarrierLocked(key S, ts hlc.Timesta
 		return
 	}
 	c.vertexCausalBarriers[key] = ts
-	c.ensureVertexCausalUsageLocked(key)
+	c.reconcileVertexFloorUsageLocked(key)
 }
 
 func (c *GraphCache[S, T]) clearVertexCausalBarrierLocked(key S) {
@@ -241,7 +252,7 @@ func (c *GraphCache[S, T]) clearVertexCausalBarrierLocked(key S) {
 			c.vertexCausalBarriers = nil
 		}
 	}
-	c.reconcileVertexCausalUsageLocked(key)
+	c.reconcileVertexFloorUsageLocked(key)
 }
 
 func (c *GraphCache[S, T]) clearVertexTombstoneLocked(key S) {
@@ -250,7 +261,7 @@ func (c *GraphCache[S, T]) clearVertexTombstoneLocked(key S) {
 	}
 	c.compactVertexTombstoneDeadlinesLocked()
 	c.refreshOldestVertexTombstoneDeadlineLocked()
-	c.reconcileVertexCausalUsageLocked(key)
+	c.reconcileVertexFloorUsageLocked(key)
 }
 
 func (c *GraphCache[S, T]) edgeCausalStateLocked(tail, head S) causalState {

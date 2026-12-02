@@ -213,7 +213,7 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 	stats := CausalMetadataStats{
 		MaxVertexEntries:              c.causalLimits.MaxVertexEntries,
 		MaxEdgeEntries:                c.causalLimits.MaxEdgeEntries,
-		VertexEntries:                 len(c.vertexCausalUsage),
+		VertexEntries:                 c.vertexCausalEntriesLocked(),
 		EdgeEntries:                   c.edgeCausalEntriesLocked(),
 		VertexEstimatedBytes:          c.vertexCausalEstimatedBytesLocked(),
 		EdgeEstimatedBytes:            c.edgeCausalEstimatedBytesLocked(),
@@ -354,23 +354,58 @@ func causalEdgeEstimatedBytes[S comparable](key EdgeKey[S]) uint64 {
 	return causalEdgeIdentityBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
 }
 
-func (c *GraphCache[S, T]) ensureVertexCausalUsageLocked(key S) {
-	if _, ok := c.vertexCausalUsage[key]; ok {
-		return
+func (c *GraphCache[S, T]) vertexCausalEntriesLocked() int {
+	return len(c.vertexHLC) + len(c.vertexFloorUsage)
+}
+
+// updateVertexCausalUsageLocked maintains the identity union after the
+// watermark, barrier or tombstone has changed. A watermark already owns
+// membership, so only floor-only identities need a companion set.
+func (c *GraphCache[S, T]) updateVertexCausalUsageLocked(key S, wasClocked, clocked bool) (removedFloorOnly bool) {
+	_, wasFloorOnly := c.vertexFloorUsage[key]
+	floorOnly := !clocked && c.vertexHasFloorsLocked(key)
+	if floorOnly && !wasFloorOnly {
+		if c.vertexFloorUsage == nil {
+			c.vertexFloorUsage = make(map[S]struct{})
+		}
+		c.vertexFloorUsage[key] = struct{}{}
+		c.vertexFloorUsagePeak = max(c.vertexFloorUsagePeak, len(c.vertexFloorUsage))
 	}
-	if c.vertexCausalUsage == nil {
-		c.vertexCausalUsage = make(map[S]uint64)
+	if wasFloorOnly && !floorOnly {
+		delete(c.vertexFloorUsage, key)
+		removedFloorOnly = true
+		if len(c.vertexFloorUsage) == 0 {
+			c.vertexFloorUsage = nil
+			c.vertexFloorUsagePeak = 0
+		}
 	}
-	bytes := causalVertexIdentityBaseBytes + causalKeyPayloadBytes(key)
-	c.vertexCausalUsage[key] = bytes
-	c.vertexCausalUsageBytes += bytes
-	if len(c.vertexCausalUsage) > c.vertexCausalUsagePeak {
-		c.vertexCausalUsagePeak = len(c.vertexCausalUsage)
+	wasRetained := wasClocked || wasFloorOnly
+	retained := clocked || floorOnly
+	if retained != wasRetained {
+		bytes := causalVertexIdentityBaseBytes + causalKeyPayloadBytes(key)
+		if retained {
+			c.vertexCausalUsageBytes += bytes
+			c.vertexCausalHighWater = max(c.vertexCausalHighWater, c.vertexCausalEntriesLocked())
+			c.updateVertexCausalBytesHighWaterLocked()
+		} else {
+			c.vertexCausalUsageBytes -= bytes
+		}
 	}
-	if len(c.vertexCausalUsage) > c.vertexCausalHighWater {
-		c.vertexCausalHighWater = len(c.vertexCausalUsage)
+	return removedFloorOnly
+}
+
+// Floor-only changes cannot change membership while a live watermark owns it.
+func (c *GraphCache[S, T]) updateVertexFloorUsageLocked(key S) bool {
+	if _, clocked := c.vertexHLC[key]; clocked {
+		return false
 	}
-	c.updateVertexCausalBytesHighWaterLocked()
+	return c.updateVertexCausalUsageLocked(key, false, false)
+}
+
+func (c *GraphCache[S, T]) reconcileVertexFloorUsageLocked(key S) {
+	if c.updateVertexFloorUsageLocked(key) {
+		c.shrinkVertexFloorUsageLocked()
+	}
 }
 
 func (c *GraphCache[S, T]) ensureEdgeCausalUsageLocked(key EdgeKey[S]) {
@@ -390,10 +425,7 @@ func (c *GraphCache[S, T]) ensureEdgeCausalUsageLocked(key EdgeKey[S]) {
 	c.updateEdgeCausalBytesHighWaterLocked()
 }
 
-func (c *GraphCache[S, T]) vertexHasCausalStateLocked(key S) bool {
-	if ts, ok := c.vertexHLC[key]; ok && ts != (hlc.Timestamp{}) {
-		return true
-	}
+func (c *GraphCache[S, T]) vertexHasFloorsLocked(key S) bool {
 	if _, ok := c.vertexCausalBarriers[key]; ok {
 		return true
 	}
@@ -412,20 +444,6 @@ func (c *GraphCache[S, T]) edgeHasCausalStateLocked(key EdgeKey[S]) bool {
 	return ok
 }
 
-func (c *GraphCache[S, T]) reconcileVertexCausalUsageLocked(key S) {
-	if c.vertexHasCausalStateLocked(key) {
-		c.ensureVertexCausalUsageLocked(key)
-		return
-	}
-	bytes, ok := c.vertexCausalUsage[key]
-	if !ok {
-		return
-	}
-	delete(c.vertexCausalUsage, key)
-	c.vertexCausalUsageBytes -= bytes
-	c.shrinkVertexCausalUsageLocked()
-}
-
 func (c *GraphCache[S, T]) reconcileEdgeCausalUsageLocked(key EdgeKey[S]) {
 	if c.edgeHasCausalStateLocked(key) {
 		c.ensureEdgeCausalUsageLocked(key)
@@ -440,22 +458,17 @@ func (c *GraphCache[S, T]) reconcileEdgeCausalUsageLocked(key EdgeKey[S]) {
 	c.shrinkEdgeCausalUsageLocked()
 }
 
-func (c *GraphCache[S, T]) shrinkVertexCausalUsageLocked() {
-	after := len(c.vertexCausalUsage)
-	if after == 0 {
-		c.vertexCausalUsage = nil
-		c.vertexCausalUsagePeak = 0
+func (c *GraphCache[S, T]) shrinkVertexFloorUsageLocked() {
+	after := len(c.vertexFloorUsage)
+	if c.vertexFloorUsagePeak < causalUsageShrinkFloor || after > c.vertexFloorUsagePeak/causalUsageShrinkDivisor {
 		return
 	}
-	if c.vertexCausalUsagePeak < causalUsageShrinkFloor || after > c.vertexCausalUsagePeak/causalUsageShrinkDivisor {
-		return
+	rebuilt := make(map[S]struct{}, after)
+	for key := range c.vertexFloorUsage {
+		rebuilt[key] = struct{}{}
 	}
-	rebuilt := make(map[S]uint64, after)
-	for key, bytes := range c.vertexCausalUsage {
-		rebuilt[key] = bytes
-	}
-	c.vertexCausalUsage = rebuilt
-	c.vertexCausalUsagePeak = after
+	c.vertexFloorUsage = rebuilt
+	c.vertexFloorUsagePeak = after
 }
 
 func (c *GraphCache[S, T]) shrinkEdgeCausalUsageLocked() {
@@ -488,18 +501,21 @@ func (c *GraphCache[S, T]) checkVertexCausalCapacityLocked(keys []S) error {
 			continue
 		}
 		seen[key] = struct{}{}
-		if _, retained := c.vertexCausalUsage[key]; !retained {
-			requested++
+		if _, clocked := c.vertexHLC[key]; !clocked {
+			if _, floorOnly := c.vertexFloorUsage[key]; !floorOnly {
+				requested++
+			}
 		}
 	}
 	if requested == 0 {
 		return nil
 	}
-	if len(c.vertexCausalUsage)+requested <= limit {
+	current := c.vertexCausalEntriesLocked()
+	if current+requested <= limit {
 		return nil
 	}
 	c.vertexCausalRejected++
-	return &CausalMetadataCapacityError{Kind: "vertex", Current: len(c.vertexCausalUsage), Requested: requested, Limit: limit}
+	return &CausalMetadataCapacityError{Kind: "vertex", Current: current, Requested: requested, Limit: limit}
 }
 
 func (c *GraphCache[S, T]) checkEdgeCausalCapacityLocked(keys []EdgeKey[S]) error {

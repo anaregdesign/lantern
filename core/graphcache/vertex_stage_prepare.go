@@ -177,7 +177,9 @@ func (c *GraphCache[S, T]) prepareStagedVertexMutationLocked(
 			stage.prefixBefore[projected] = c.prefixIndex.contains(projected)
 		}
 	}
-	stage.dict.capture(c.dict, unique, len(keys))
+	if c.hasVertexDictionaryRefs() {
+		stage.dict.capture(c.dict, unique, len(keys))
+	}
 	captureStagedVertexCausalUndo(&stage.causal, c, unique)
 	return stage, nil
 }

@@ -24,12 +24,9 @@ type vertexID uint32
 // when the id is handed out again.
 const freedRefcount = ^uint32(0)
 
-// dictionary[S] is a bidirectional, refcounted key↔id table shared by the
-// vertex cache and the edge cache inside a single GraphCache. Centralising
-// the table guarantees that "the vertex with key K" and "the edge endpoint
-// with key K" always resolve to the same vertexID — which is what lets
-// edges store endpoints as 4 B integers without losing the auto-create
-// invariant.
+// dictionary[S] is a bidirectional, refcounted key↔id table for one graph.
+// Edges store endpoints as 4 B integers while sharing keys across buckets.
+// Standalone vertex slots can retain their own references to the same IDs.
 //
 // Concurrency (#837): the RWMutex protects the STRUCTURE — the forward map,
 // the reverse/refcount slice headers, and the freelist. Refcounts themselves
@@ -65,6 +62,7 @@ type dictionary[S comparable] struct {
 	reverse  []S
 	refcount []uint32
 	free     []vertexID
+	edgeOnly bool // Set before restoring storage into a fresh graph.
 }
 
 // newDictionary returns an empty dictionary. Capacity hints can be added
@@ -148,6 +146,16 @@ func (d *dictionary[S]) lookup(key S) (vertexID, bool) {
 
 	id, ok := d.forward[key]
 	return id, ok
+}
+
+// canonicalKey returns the retained key storage without owning its ID.
+func (d *dictionary[S]) canonicalKey(key S) S {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if id, ok := d.forward[key]; ok {
+		return d.reverse[id]
+	}
+	return key
 }
 
 // lookupBoth resolves both keys to vertexIDs under a single RLock cycle.

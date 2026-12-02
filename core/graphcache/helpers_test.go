@@ -44,7 +44,7 @@ type vertexTransactionState struct {
 	vertexHLC          map[string]hlc.Timestamp
 	vertexTombstones   map[string]tombstoneEntry
 	vertexBarriers     map[string]hlc.Timestamp
-	vertexCausalUsage  map[string]uint64
+	vertexFloorUsage   map[string]struct{}
 }
 
 func captureVertexTransactionState(c *GraphCache[string, string]) vertexTransactionState {
@@ -65,7 +65,7 @@ func captureVertexTransactionState(c *GraphCache[string, string]) vertexTransact
 	state.vertexHLC = mapsClone(c.vertexHLC)
 	state.vertexTombstones = mapsClone(c.vertexTombstones)
 	state.vertexBarriers = mapsClone(c.vertexCausalBarriers)
-	state.vertexCausalUsage = mapsClone(c.vertexCausalUsage)
+	state.vertexFloorUsage = mapsClone(c.vertexFloorUsage)
 	c.mu.RUnlock()
 	c.dict.mu.RLock()
 	state.dictReverse = append([]string(nil), c.dict.reverse...)

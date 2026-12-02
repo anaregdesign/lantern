@@ -35,11 +35,9 @@ type GraphCache[S comparable, T any] struct {
 	// held by outcome-bearing Put batches. Nil selects time.Now. Tests replace
 	// it to pin expiry-boundary behavior without sleeping.
 	applicationClock func() time.Time
-	// dict is the shared vertex-id allocator. Both the vertex cache and the
-	// edge cache reference each key through this dictionary so the heavy
-	// edge maps can be keyed by uint32 instead of S. The vertex cache holds
-	// one reference per retained vertex slot. The edge cache holds one per
-	// endpoint per retained edge.
+	// Edge buckets use uint32 IDs and own one dictionary reference per
+	// endpoint. Standalone graph state also retains a reference per Vertex
+	// slot. Storage-bound restoration starts with edge-owned IDs only.
 	dict *dictionary[S]
 
 	// GC observability hooks. Both are optional; the cache stays metrics-free
@@ -166,11 +164,11 @@ type GraphCache[S comparable, T any] struct {
 	// admission but still updates these ledgers so operators can observe an
 	// over-limit converged replica.
 	causalLimits               CausalMetadataLimits
-	vertexCausalUsage          map[S]uint64
+	vertexFloorUsage           map[S]struct{} // Identities with a barrier or tombstone and no vertexHLC entry.
 	edgeCausalUsage            map[EdgeKey[S]]uint64
 	vertexCausalUsageBytes     uint64
 	edgeCausalUsageBytes       uint64
-	vertexCausalUsagePeak      int
+	vertexFloorUsagePeak       int
 	edgeCausalUsagePeak        int
 	vertexCausalHighWater      int
 	edgeCausalHighWater        int
@@ -277,10 +275,8 @@ func (c *GraphCache[S, T]) putVertexLocked(key S, value T, expiration time.Time)
 // upsertVertexLocked stores/refreshes the vertex and updates its secondary
 // indexes in a single inner-cache lock cycle. physicallyExisted (true when a
 // slot for key was present even if already expired) drives the once-per-slot
-// side effects — dictionary interning and prefix insertion — so an
-// expired-but-not-yet-flushed overwrite neither re-interns the key (which would
-// inflate its dictionary refcount past the single live slot) nor re-inserts it
-// into the prefix index. The singular path analyzes the document inline;
+// prefix insertion and any standalone Vertex dictionary reference. The
+// singular path analyzes the document inline;
 // prepared batch paths call upsertVertexStorageLocked directly after their one
 // IndexManyPrepared mutation. Caller must hold c.mu (#739, #1051).
 func (c *GraphCache[S, T]) upsertVertexLocked(key S, value T, expiration time.Time) {
@@ -295,11 +291,15 @@ func (c *GraphCache[S, T]) upsertVertexLocked(key S, value T, expiration time.Ti
 func (c *GraphCache[S, T]) upsertVertexStorageLocked(key S, value T, expiration time.Time) {
 	physicallyExisted := c.vertices.UpsertWithExpiration(key, value, expiration)
 	if !physicallyExisted {
-		if c.dict != nil {
+		if c.hasVertexDictionaryRefs() {
 			c.dict.intern(key)
 		}
 		c.insertVertexPrefixLocked(key)
 	}
+}
+
+func (c *GraphCache[S, T]) hasVertexDictionaryRefs() bool {
+	return c.dict != nil && !c.dict.edgeOnly
 }
 
 // putLocalVertexLocked is the client-write entry that backs
@@ -351,8 +351,7 @@ func (c *GraphCache[S, T]) putLocalVertexLockedAtMode(key S, value T, expiration
 }
 
 // ensureVertexLocked auto-creates an endpoint vertex (used by edge writes)
-// without overwriting an existing value. The dict reference is taken only
-// on the first insertion so refcount tracks the cache contents 1:1.
+// without overwriting an existing value.
 func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time) {
 	if c.vertices.HasAt(key, now) {
 		return
@@ -365,7 +364,7 @@ func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time) 
 	}
 	var value T
 	physicallyExisted := c.vertices.UpsertWithExpiration(key, value, expiration)
-	if !physicallyExisted && c.dict != nil {
+	if !physicallyExisted && c.hasVertexDictionaryRefs() {
 		c.dict.intern(key)
 	}
 	c.onEndpointVertexCreatedLocked(key, expiration, !physicallyExisted)
