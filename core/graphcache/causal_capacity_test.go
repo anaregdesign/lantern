@@ -70,7 +70,7 @@ func TestCausalMetadataCapacityVertex(t *testing.T) {
 		}
 	})
 
-	t.Run("live watermarks and floor-only keys are disjoint", func(t *testing.T) {
+	t.Run("one identity moves between a watermark and floors", func(t *testing.T) {
 		c := NewGraphCache[string, string](time.Hour)
 		c.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: 1})
 		now := time.Unix(100, 0)
@@ -89,13 +89,13 @@ func TestCausalMetadataCapacityVertex(t *testing.T) {
 		}
 		check := func(floorOnly bool) {
 			t.Helper()
-			_, hasFloorEntry := c.vertexFloorUsage[key]
+			hasFloor := c.vertexHasFloorsLocked(key)
 			_, hasClock := c.vertexHLC[key]
 			stats := c.CausalMetadataStats()
-			if hasFloorEntry != floorOnly || hasClock == floorOnly ||
+			if hasFloor != floorOnly || hasClock == floorOnly ||
 				stats.VertexEntries != 1 || stats.VertexEstimatedBytes != logicalBytes ||
 				stats.VertexEntriesHighWater != 1 || stats.VertexEstimatedBytesHighWater != logicalBytes {
-				t.Fatalf("floor-only=%t, watermark=%t, stats=%+v", hasFloorEntry, hasClock, stats)
+				t.Fatalf("floor=%t, watermark=%t, stats=%+v", hasFloor, hasClock, stats)
 			}
 		}
 		write(10, now.Add(time.Hour), PutOutcomeAppliedAndLive)
@@ -209,7 +209,7 @@ func TestCausalMetadataCapacityEdge(t *testing.T) {
 		if _, _, ok := c.GetEdgeDetail(key.Tail, key.Head); ok {
 			t.Fatalf("rejected batch stored edge %v", key)
 		}
-		if _, ok := c.edgeCausalUsage[key]; ok {
+		if c.edgeHasCausalStateLocked(key) {
 			t.Fatalf("rejected batch retained causal identity %v", key)
 		}
 	}
@@ -230,6 +230,94 @@ func TestCausalMetadataCapacityEdge(t *testing.T) {
 	if stats := zero.CausalMetadataStats(); stats.EdgeEntries != 0 || stats.EdgeRejected != 0 {
 		t.Fatalf("zero-HLC edge Delete stats = %+v", stats)
 	}
+}
+
+func TestEdgeCausalCounterTracksTheRetainedUnion(t *testing.T) {
+	c := NewGraphCache[string, string](time.Hour)
+	now := time.Unix(1700000000, 0)
+	c.applicationClock = func() time.Time { return now }
+	stamp := func(value int64) hlc.Timestamp { return hlc.Timestamp{WallNs: value} }
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	source := EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{1}}
+	check := func(want int) {
+		t.Helper()
+		// Compute the union from the bucket, floor and contribution records.
+		// An elapsed D4 is still retained until the sweep removes it.
+		keys := make(map[EdgeKey[string]]bool)
+		c.edges.rangeBuckets(func(tail, head string, w *weight) bool {
+			if w.lastPutTimestamp() != (hlc.Timestamp{}) {
+				keys[EdgeKey[string]{Tail: tail, Head: head}] = true
+			}
+			return true
+		})
+		for k := range c.edgeCausalBarriers {
+			keys[k] = true
+		}
+		var bytes uint64
+		for k, floor := range c.edgeTombstones {
+			keys[k] = true
+			if !floor.expiration.IsZero() {
+				bytes += causalEdgeDeadlineEntryBaseBytes + uint64(len(k.Tail)+len(k.Head))
+			}
+		}
+		for k := range keys {
+			bytes += causalEdgeIdentityBaseBytes + uint64(len(k.Tail)+len(k.Head))
+		}
+		for k := range c.edgeContributionTombstones {
+			bytes += causalEdgeContributionBaseBytes + causalEdgeContributionDeadlineBaseBytes +
+				2*uint64(len(k.Tail)+len(k.Head))
+		}
+		got := c.CausalMetadataStats()
+		if fromRows := len(keys) + len(c.edgeContributionTombstones); fromRows != want ||
+			got.EdgeEntries != want || got.EdgeEstimatedBytes != bytes ||
+			got.EdgeEntriesHighWater < want || got.EdgeEstimatedBytesHighWater < bytes {
+			t.Fatalf("retained union=%d/%d bytes, counters=%d/%d bytes, high-water=%d/%d bytes, want %d entries",
+				fromRows, bytes, got.EdgeEntries, got.EdgeEstimatedBytes,
+				got.EdgeEntriesHighWater, got.EdgeEstimatedBytesHighWater, want)
+		}
+	}
+	c.AddEdgeWithExpiration(key.Tail, key.Head, 1, time.Time{})
+	check(0)
+	if !c.PutEdgeWithExpirationHLC(key.Tail, key.Head, 1, time.Time{}, stamp(10)) ||
+		!c.AddEdgeWithExpirationContribHLC(key.Tail, key.Head, 2, time.Time{}, source.ContribID, stamp(40)) {
+		t.Fatal("seed Put or newer Add was rejected")
+	}
+	check(1)
+	if !c.PutEdgeWithExpirationHLC(key.Tail, key.Head, 1, now, stamp(20)) {
+		t.Fatal("born-expired Put was rejected")
+	}
+	check(1)
+	deadline := now.Add(time.Minute)
+	if !c.DeleteEdgeHLC(key.Tail, key.Head, stamp(30), deadline) {
+		t.Fatal("Delete did not observe the retained Source")
+	}
+	check(1)
+	now = deadline
+	check(1)
+	c.flushAt(now)
+	check(0)
+	if got, found := c.GetWeight(key.Tail, key.Head); !found || got != 2 {
+		t.Fatalf("newer Add after D4 sweep = %g/%t, want 2/true", got, found)
+	}
+	outcomes, err := c.DeleteEdgeContributionsHLCDecisions([]EdgeContributionKey[string]{source}, stamp(50), now.Add(time.Minute))
+	if err != nil || len(outcomes) != 1 || !outcomes[0].Existed {
+		t.Fatalf("Delete contribution outcomes = %+v/%v", outcomes, err)
+	}
+	check(1)
+	c.flushAt(now.Add(time.Minute))
+	check(0)
+	if !c.PutEdgeWithExpirationHLC(key.Tail, key.Head, 0, time.Time{}, stamp(60)) {
+		t.Fatal("zero-weight watermark Put was rejected")
+	}
+	c.flushAt(now)
+	check(1)
+	c.DeleteEdge(key.Tail, key.Head)
+	check(0)
+	if !c.PutEdgeWithExpirationHLC(key.Tail, key.Head, 1, time.Time{}, stamp(70)) {
+		t.Fatal("watermark Put was rejected")
+	}
+	c.PutEdgeWithExpiration(key.Tail, key.Head, 2, time.Time{})
+	check(0)
 }
 
 func TestCausalMetadataOldestDeadlineIsCached(t *testing.T) {

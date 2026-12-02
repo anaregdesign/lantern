@@ -155,21 +155,19 @@ type GraphCache[S comparable, T any] struct {
 	vertexCausalBarriers map[S]hlc.Timestamp
 	edgeCausalBarriers   map[EdgeKey[S]]hlc.Timestamp
 
-	// causalLimits and the usage ledgers implement the separate HA metadata
-	// budget (#1204). A ledger entry represents one causal identity regardless
+	// causalLimits and the usage counters implement the separate HA metadata
+	// budget (#1204). One slot represents one causal identity regardless
 	// of whether its current floor is carried by a live HLC watermark, an
 	// accepted-expired Put barrier, or a Delete tombstone. Keeping transitions
 	// in one slot prevents TTL GC and barrier→tombstone replacement from
 	// bypassing the configured limit. Replication apply deliberately bypasses
-	// admission but still updates these ledgers so operators can observe an
+	// admission but still updates these counters so operators can observe an
 	// over-limit converged replica.
 	causalLimits               CausalMetadataLimits
-	vertexFloorUsage           map[S]struct{} // Identities with a barrier or tombstone and no vertexHLC entry.
-	edgeCausalUsage            map[EdgeKey[S]]uint64
+	vertexCausalIdentityCount  int
+	edgeCausalIdentityCount    int
 	vertexCausalUsageBytes     uint64
 	edgeCausalUsageBytes       uint64
-	vertexFloorUsagePeak       int
-	edgeCausalUsagePeak        int
 	vertexCausalHighWater      int
 	edgeCausalHighWater        int
 	vertexCausalBytesHighWater uint64
@@ -403,7 +401,7 @@ func (c *GraphCache[S, T]) GetWeight(tail, head S) (float32, bool) {
 //
 // The endpoint membership and the contribution fold use one TTL instant.
 // A concurrent write may be observed before or after application. The point
-// read pins both dictionary IDs without acquiring GraphCache.mu.
+// read resolves the bucket without acquiring GraphCache.mu.
 func (c *GraphCache[S, T]) GetEdgeDetail(tail, head S) (float32, time.Time, bool) {
 	if c.publicationGate != nil {
 		c.publicationGate.RLock()

@@ -171,11 +171,10 @@ func (e *CausalMetadataCapacityError) Error() string {
 	return fmt.Sprintf("%s causal metadata capacity: %d retained + %d new would exceed %s=%d", e.Kind, e.Current, e.Requested, knob, e.Limit)
 }
 
-// The estimates deliberately include the authoritative causal record, budget
-// ledger entry, and deadline-index entries. String payload bytes are
-// added separately. These constants are versioned observability units rather
-// than allocator-specific claims, so dashboards remain comparable across Go
-// releases.
+// These stable weights cover retained causal identities and deadline-index
+// entries. String payload bytes are added separately. The weights stay
+// independent of their in-memory representation so dashboard trends stay
+// comparable across implementation changes and Go releases.
 const (
 	causalVertexIdentityBaseBytes           uint64 = 96
 	causalEdgeIdentityBaseBytes             uint64 = 160
@@ -213,7 +212,7 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 	stats := CausalMetadataStats{
 		MaxVertexEntries:              c.causalLimits.MaxVertexEntries,
 		MaxEdgeEntries:                c.causalLimits.MaxEdgeEntries,
-		VertexEntries:                 c.vertexCausalEntriesLocked(),
+		VertexEntries:                 c.vertexCausalIdentityCount,
 		EdgeEntries:                   c.edgeCausalEntriesLocked(),
 		VertexEstimatedBytes:          c.vertexCausalEstimatedBytesLocked(),
 		EdgeEstimatedBytes:            c.edgeCausalEstimatedBytesLocked(),
@@ -322,7 +321,7 @@ func (c *GraphCache[S, T]) edgeCausalEstimatedBytesLocked() uint64 {
 }
 
 func (c *GraphCache[S, T]) edgeCausalEntriesLocked() int {
-	return len(c.edgeCausalUsage) + len(c.edgeContributionTombstones)
+	return c.edgeCausalIdentityCount + len(c.edgeContributionTombstones)
 }
 
 func (c *GraphCache[S, T]) updateEdgeCausalHighWaterLocked() {
@@ -354,75 +353,48 @@ func causalEdgeEstimatedBytes[S comparable](key EdgeKey[S]) uint64 {
 	return causalEdgeIdentityBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
 }
 
-func (c *GraphCache[S, T]) vertexCausalEntriesLocked() int {
-	return len(c.vertexHLC) + len(c.vertexFloorUsage)
-}
-
-// updateVertexCausalUsageLocked maintains the identity union after the
-// watermark, barrier or tombstone has changed. A watermark already owns
-// membership, so only floor-only identities need a companion set.
-func (c *GraphCache[S, T]) updateVertexCausalUsageLocked(key S, wasClocked, clocked bool) (removedFloorOnly bool) {
-	_, wasFloorOnly := c.vertexFloorUsage[key]
-	floorOnly := !clocked && c.vertexHasFloorsLocked(key)
-	if floorOnly && !wasFloorOnly {
-		if c.vertexFloorUsage == nil {
-			c.vertexFloorUsage = make(map[S]struct{})
-		}
-		c.vertexFloorUsage[key] = struct{}{}
-		c.vertexFloorUsagePeak = max(c.vertexFloorUsagePeak, len(c.vertexFloorUsage))
-	}
-	if wasFloorOnly && !floorOnly {
-		delete(c.vertexFloorUsage, key)
-		removedFloorOnly = true
-		if len(c.vertexFloorUsage) == 0 {
-			c.vertexFloorUsage = nil
-			c.vertexFloorUsagePeak = 0
-		}
-	}
-	wasRetained := wasClocked || wasFloorOnly
-	retained := clocked || floorOnly
-	if retained != wasRetained {
-		bytes := causalVertexIdentityBaseBytes + causalKeyPayloadBytes(key)
-		if retained {
-			c.vertexCausalUsageBytes += bytes
-			c.vertexCausalHighWater = max(c.vertexCausalHighWater, c.vertexCausalEntriesLocked())
-			c.updateVertexCausalBytesHighWaterLocked()
-		} else {
-			c.vertexCausalUsageBytes -= bytes
-		}
-	}
-	return removedFloorOnly
-}
-
-// Floor-only changes cannot change membership while a live watermark owns it.
-func (c *GraphCache[S, T]) updateVertexFloorUsageLocked(key S) bool {
-	if _, clocked := c.vertexHLC[key]; clocked {
-		return false
-	}
-	return c.updateVertexCausalUsageLocked(key, false, false)
-}
-
-func (c *GraphCache[S, T]) reconcileVertexFloorUsageLocked(key S) {
-	if c.updateVertexFloorUsageLocked(key) {
-		c.shrinkVertexFloorUsageLocked()
-	}
-}
-
-func (c *GraphCache[S, T]) ensureEdgeCausalUsageLocked(key EdgeKey[S]) {
-	if _, ok := c.edgeCausalUsage[key]; ok {
+// updateVertexCausalIdentityLocked counts the union of a watermark, barrier,
+// and retained D4. The caller supplies membership on both sides of a change.
+func (c *GraphCache[S, T]) updateVertexCausalIdentityLocked(key S, before, after bool) {
+	if before == after {
 		return
 	}
-	if c.edgeCausalUsage == nil {
-		c.edgeCausalUsage = make(map[EdgeKey[S]]uint64)
+	bytes := causalVertexIdentityBaseBytes + causalKeyPayloadBytes(key)
+	if after {
+		c.vertexCausalIdentityCount++
+		c.vertexCausalUsageBytes += bytes
+		c.vertexCausalHighWater = max(c.vertexCausalHighWater, c.vertexCausalIdentityCount)
+		c.updateVertexCausalBytesHighWaterLocked()
+	} else {
+		c.vertexCausalIdentityCount--
+		c.vertexCausalUsageBytes -= bytes
+	}
+}
+
+// updateEdgeCausalIdentityLocked records the union of the retained bucket HLC,
+// barrier, and D4. The mutation caller supplies the exact before and after
+// membership under c.mu, so the counters own no per-Edge key copy.
+func (c *GraphCache[S, T]) updateEdgeCausalIdentityLocked(key EdgeKey[S], before, after bool) {
+	if before == after {
+		return
 	}
 	bytes := causalEdgeEstimatedBytes(key)
-	c.edgeCausalUsage[key] = bytes
-	c.edgeCausalUsageBytes += bytes
-	if len(c.edgeCausalUsage) > c.edgeCausalUsagePeak {
-		c.edgeCausalUsagePeak = len(c.edgeCausalUsage)
+	if after {
+		c.edgeCausalIdentityCount++
+		c.edgeCausalUsageBytes += bytes
+		c.updateEdgeCausalHighWaterLocked()
+		c.updateEdgeCausalBytesHighWaterLocked()
+	} else {
+		c.edgeCausalIdentityCount--
+		c.edgeCausalUsageBytes -= bytes
 	}
-	c.updateEdgeCausalHighWaterLocked()
-	c.updateEdgeCausalBytesHighWaterLocked()
+}
+
+func (c *GraphCache[S, T]) updateEdgeWatermarkUsageLocked(key EdgeKey[S], before, after hlc.Timestamp) {
+	had, has := before != (hlc.Timestamp{}), after != (hlc.Timestamp{})
+	if had != has && !c.edgeHasFloorsLocked(key) {
+		c.updateEdgeCausalIdentityLocked(key, had, has)
+	}
 }
 
 func (c *GraphCache[S, T]) vertexHasFloorsLocked(key S) bool {
@@ -433,10 +405,13 @@ func (c *GraphCache[S, T]) vertexHasFloorsLocked(key S) bool {
 	return ok
 }
 
-func (c *GraphCache[S, T]) edgeHasCausalStateLocked(key EdgeKey[S]) bool {
-	if ts, ok := c.edges.lastPutHLC(key.Tail, key.Head); ok && ts != (hlc.Timestamp{}) {
-		return true
-	}
+func (c *GraphCache[S, T]) vertexHasCausalStateLocked(key S) bool {
+	// An elapsed D4 still owns a slot until reclamation removes the record.
+	_, clocked := c.vertexHLC[key]
+	return clocked || c.vertexHasFloorsLocked(key)
+}
+
+func (c *GraphCache[S, T]) edgeHasFloorsLocked(key EdgeKey[S]) bool {
 	if _, ok := c.edgeCausalBarriers[key]; ok {
 		return true
 	}
@@ -444,49 +419,12 @@ func (c *GraphCache[S, T]) edgeHasCausalStateLocked(key EdgeKey[S]) bool {
 	return ok
 }
 
-func (c *GraphCache[S, T]) reconcileEdgeCausalUsageLocked(key EdgeKey[S]) {
-	if c.edgeHasCausalStateLocked(key) {
-		c.ensureEdgeCausalUsageLocked(key)
-		return
+func (c *GraphCache[S, T]) edgeHasCausalStateLocked(key EdgeKey[S]) bool {
+	if c.edgeHasFloorsLocked(key) {
+		return true
 	}
-	bytes, ok := c.edgeCausalUsage[key]
-	if !ok {
-		return
-	}
-	delete(c.edgeCausalUsage, key)
-	c.edgeCausalUsageBytes -= bytes
-	c.shrinkEdgeCausalUsageLocked()
-}
-
-func (c *GraphCache[S, T]) shrinkVertexFloorUsageLocked() {
-	after := len(c.vertexFloorUsage)
-	if c.vertexFloorUsagePeak < causalUsageShrinkFloor || after > c.vertexFloorUsagePeak/causalUsageShrinkDivisor {
-		return
-	}
-	rebuilt := make(map[S]struct{}, after)
-	for key := range c.vertexFloorUsage {
-		rebuilt[key] = struct{}{}
-	}
-	c.vertexFloorUsage = rebuilt
-	c.vertexFloorUsagePeak = after
-}
-
-func (c *GraphCache[S, T]) shrinkEdgeCausalUsageLocked() {
-	after := len(c.edgeCausalUsage)
-	if after == 0 {
-		c.edgeCausalUsage = nil
-		c.edgeCausalUsagePeak = 0
-		return
-	}
-	if c.edgeCausalUsagePeak < causalUsageShrinkFloor || after > c.edgeCausalUsagePeak/causalUsageShrinkDivisor {
-		return
-	}
-	rebuilt := make(map[EdgeKey[S]]uint64, after)
-	for key, bytes := range c.edgeCausalUsage {
-		rebuilt[key] = bytes
-	}
-	c.edgeCausalUsage = rebuilt
-	c.edgeCausalUsagePeak = after
+	stamp, _ := c.edges.lastPutHLC(key.Tail, key.Head)
+	return stamp != (hlc.Timestamp{})
 }
 
 func (c *GraphCache[S, T]) checkVertexCausalCapacityLocked(keys []S) error {
@@ -501,16 +439,14 @@ func (c *GraphCache[S, T]) checkVertexCausalCapacityLocked(keys []S) error {
 			continue
 		}
 		seen[key] = struct{}{}
-		if _, clocked := c.vertexHLC[key]; !clocked {
-			if _, floorOnly := c.vertexFloorUsage[key]; !floorOnly {
-				requested++
-			}
+		if !c.vertexHasCausalStateLocked(key) {
+			requested++
 		}
 	}
 	if requested == 0 {
 		return nil
 	}
-	current := c.vertexCausalEntriesLocked()
+	current := c.vertexCausalIdentityCount
 	if current+requested <= limit {
 		return nil
 	}
@@ -530,7 +466,7 @@ func (c *GraphCache[S, T]) checkEdgeCausalCapacityLocked(keys []EdgeKey[S]) erro
 			continue
 		}
 		seen[key] = struct{}{}
-		if _, retained := c.edgeCausalUsage[key]; !retained {
+		if !c.edgeHasCausalStateLocked(key) {
 			requested++
 		}
 	}

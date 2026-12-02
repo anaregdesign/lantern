@@ -53,8 +53,10 @@ func TestStagedVertexMutationUsesStoredPreimage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := c.CausalMetadataStats().VertexEntries; got != 4 || c.VertexHLCCount() != 2 || len(c.vertexFloorUsage) != 2 {
-		t.Fatalf("recovered Vertex causal entries = %d, watermark/floor-only=%d/%d", got, c.VertexHLCCount(), len(c.vertexFloorUsage))
+	if got := c.CausalMetadataStats().VertexEntries; got != 4 || c.VertexHLCCount() != 2 ||
+		!c.vertexHasFloorsLocked(barrierKey) || !c.vertexHasFloorsLocked(deletedKey) {
+		t.Fatalf("recovered Vertex causal entries = %d, watermarks=%d, barrier=%v, D4=%v",
+			got, c.VertexHLCCount(), c.vertexCausalBarriers[barrierKey], c.vertexTombstones[deletedKey])
 	}
 
 	// Deliberately erase the mirror's admission inputs. The narrow Tarp
@@ -140,5 +142,124 @@ func TestStagedVertexMutationUsesStoredPreimage(t *testing.T) {
 	}
 	if !errors.Is(c.StorageError(), tarp.ErrClosed) {
 		t.Fatalf("storage fence lost read error: %v", c.StorageError())
+	}
+}
+
+func TestStagedVertexCausalUsageAfterStorageAbortAndRecovery(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0).UTC()
+	oldDeadline := now.Add(time.Minute)
+	oldStamp := hlc.Timestamp{WallNs: 10}
+	const renewed, barrier, added = "renewed", "barrier", "added"
+	oldD4 := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: renewed}
+	oldBarrier := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: barrier}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutFloor(w, gen, oldD4, graphstore.Floor{HLC: oldStamp, Expiration: oldDeadline}),
+			rows.PutFloor(w, gen, oldBarrier, graphstore.Floor{HLC: oldStamp}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recoverCache := func() *GraphCache[string, string] {
+		t.Helper()
+		c := NewGraphCacheWithStaging[string, string](time.Hour)
+		c.applicationClock = func() time.Time { return now }
+		c.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: 3})
+		view, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(c.RestoreStorage(ctx, rows, view), view.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := recoverCache()
+	now = oldDeadline.Add(time.Second)
+	keys := []string{renewed, barrier, added}
+	newStamp := hlc.Timestamp{WallNs: 20}
+	newDeadline := now.Add(time.Hour)
+	tx, err := c.BeginVertexDeleteContext(ctx, []string{renewed, barrier, added, added, "rejected"}, newStamp, newDeadline)
+	if tx != nil {
+		tx.Abort()
+		t.Fatal("unswept elapsed D4 did not reserve a capacity slot")
+	}
+	var capacityErr *CausalMetadataCapacityError
+	if !errors.As(err, &capacityErr) || capacityErr.Current != 2 || capacityErr.Requested != 2 {
+		t.Fatalf("capacity error with elapsed D4 = %v", err)
+	}
+	before := c.CausalMetadataStats()
+	if before.VertexEntries != 2 || before.VertexRejected != 1 || !before.OldestVertexRetentionDeadline.Equal(oldDeadline) {
+		t.Fatalf("causal usage before stage = %+v", before)
+	}
+	stageDelete := func() *VertexDeleteTransaction[string, string] {
+		t.Helper()
+		tx, err := c.BeginVertexDeleteContext(ctx, keys, newStamp, newDeadline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	selected := StorageKeys[string]{Vertices: keys}
+	rejected := errors.New("reject graph writer batch")
+	tx = stageDelete()
+	if c.vertexCausalIdentityCount != 3 || c.vertexCausalHighWater != 3 ||
+		c.vertexCausalBytesHighWater <= before.VertexEstimatedBytesHighWater {
+		tx.Abort()
+		t.Fatal("staged Delete did not exercise identity and byte high-water rollback")
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		if err := tx.StoreRows(ctx, rows, snap, w, gen, selected); err != nil {
+			return err
+		}
+		return rejected
+	}); !errors.Is(err, rejected) {
+		tx.Abort()
+		t.Fatalf("staged storage failure = %v, want %v", err, rejected)
+	}
+	tx.Abort()
+	if got := c.CausalMetadataStats(); got != before {
+		t.Fatalf("causal usage after abort = %+v, want %+v", got, before)
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		for _, key := range []graphstore.FloorKey[string]{oldD4, oldBarrier} {
+			floor, found, err := rows.GetFloor(snap, gen, key)
+			if err != nil || !found || floor.HLC != oldStamp {
+				t.Fatalf("committed floor %v after abort = %+v/%t/%v", key, floor, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tx = stageDelete()
+	defer tx.Abort()
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, selected)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	got := c.CausalMetadataStats()
+	want := recoverCache().CausalMetadataStats()
+	if got.VertexEntries != 3 || got.VertexEntriesHighWater != 3 || got.VertexRejected != 1 ||
+		got.VertexEntries != want.VertexEntries || got.VertexEstimatedBytes != want.VertexEstimatedBytes ||
+		!got.OldestVertexRetentionDeadline.Equal(newDeadline) ||
+		!got.OldestVertexRetentionDeadline.Equal(want.OldestVertexRetentionDeadline) {
+		t.Fatalf("causal usage after retry = %+v, recovered = %+v", got, want)
 	}
 }

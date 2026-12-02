@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -74,6 +75,10 @@ func TestGraphOnlyStorageCandidatePreservesEmptyPhysicalBucket(t *testing.T) {
 		if bucket == nil || !bucket.cold || bucket.lastHLC != header.HLC || bucket.lastOrdinal != header.LastOrdinal || bucket.stored.Count != 0 ||
 			len(candidate.edgeCausalBarriers) != 0 {
 			t.Fatalf("candidate changed empty physical bucket: %+v", bucket)
+		}
+		head, found := candidate.dict.lookup(key.Head)
+		if !found || candidate.edges.docFreq(head) != 1 || candidate.edges.df != nil {
+			t.Fatal("the empty physical Edge must count toward structural DF")
 		}
 		return target, candidate
 	}
@@ -339,6 +344,205 @@ func TestRestoreStorageUsesEdgeOwnedDictionary(t *testing.T) {
 		t.Fatal("delete self-loop")
 	}
 	checkSize(0)
+}
+
+func TestRestoreStorageDerivesIncomingDegreeFromEndpoints(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vertices := []string{"root", "peer", "shared", "other", "pending", "old-tail", "old-head", "new-tail", "new-head"}
+	edges := []struct {
+		tail, head string
+		weight     float32
+	}{
+		{"root", "shared", 7},
+		{"peer", "shared", 3},
+		{"shared", "shared", 2},
+		{"shared", "other", 3},
+		{"root", "other", 6},
+		{"old-tail", "old-head", 1},
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range vertices {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
+				return err
+			}
+		}
+		for _, edge := range edges {
+			key := graphstore.EdgeKey[string]{Tail: edge.tail, Head: edge.head}
+			if err := putTestResetEdge(rows, w, gen, key, graphstore.Edge{}, graphstore.Source{Weight: edge.weight}); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](0)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return c.RestoreStorage(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ram := NewGraphCache[string, string](0)
+	for _, key := range vertices {
+		if err := ram.PutVertexWithExpiration(key, key, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, edge := range edges {
+		ram.PutEdgeWithExpiration(edge.tail, edge.head, edge.weight, time.Time{})
+	}
+	checkDegree := func(key string, expected int) vertexID {
+		t.Helper()
+		id, found := c.dict.lookup(key)
+		if !found {
+			t.Fatalf("expected an endpoint ID for %q", key)
+		}
+		if got := c.edges.docFreq(id); got != expected {
+			t.Fatalf("DF for %q = %d, want %d", key, got, expected)
+		}
+		return id
+	}
+	checkScoring := func() {
+		t.Helper()
+		for _, weighting := range []EdgeWeighting{WeightingTFIDF, WeightingBM25} {
+			got, err := c.NeighborContext(ctx, "root", 2, 10, weighting, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := ram.NeighborContext(ctx, "root", 2, 10, weighting, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("weighting %v: got %+v, want %+v", weighting, got, want)
+			}
+		}
+	}
+	checkDegree("root", 0)
+	checkDegree("shared", 3)
+	checkDegree("other", 2)
+	checkScoring()
+
+	now := time.Now()
+	stamp := hlc.Timestamp{WallNs: now.UnixNano(), NodeID: hlc.NodeID{1}}
+	remove := EdgeKey[string]{Tail: "shared", Head: "shared"}
+	deletion, err := c.BeginEdgeDelete([]EdgeKey[string]{remove}, stamp, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deletion.Abort()
+	if got := deletion.Result()[0]; got != (DeleteOutcome{Accepted: true, Existed: true}) {
+		t.Fatalf("staged Delete = %+v", got)
+	}
+	checkDegree("shared", 2)
+	deletion.Abort()
+	checkDegree("shared", 3)
+
+	// A staged Add owns references as soon as it creates its bucket. Abort
+	// removes them. A retained pending WAL effect remains in the Core view
+	// even though its Edge is absent from committed topology.
+	items := []EdgeItem[string]{{Tail: "pending", Head: "shared", Weight: 4, ContribID: ContribID{7}}}
+	stageAdd := func() *EdgeAddTransaction[string, string] {
+		t.Helper()
+		stage, err := c.TryStoredEdgeAppend(ctx, items, stamp, &WriteAdmission{RequireLiveEndpoints: true})
+		if err != nil || stage == nil {
+			t.Fatalf("stage new Edge = %v, %v", stage, err)
+		}
+		return stage
+	}
+	add := stageAdd()
+	defer add.Abort()
+	checkDegree("shared", 4)
+	add.Abort()
+	checkDegree("shared", 3)
+	if _, found := c.dict.lookup("pending"); found {
+		t.Fatal("aborted Add retained an endpoint reference")
+	}
+
+	add = stageAdd()
+	defer add.Abort()
+	if err := add.RetainStoredEdgeAppend(true); err != nil {
+		t.Fatal(err)
+	}
+	add.Commit()
+	ram.AddEdgeWithExpiration("pending", "shared", 4, time.Time{})
+	checkDegree("shared", 4)
+	checkScoring()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, "shared")
+		if err != nil {
+			return err
+		}
+		if degree.In != 3 {
+			t.Fatalf("committed incoming degree = %d, want 3", degree.In)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct point reads and the existing Edge fast Add leave DF intact.
+	for _, g := range []*GraphCache[string, string]{c, ram} {
+		g.AddEdgeWithExpiration("root", "other", 1, time.Time{})
+		if weight, ok := g.GetWeight("root", "other"); !ok || weight != 7 {
+			t.Fatalf("point read after existing Add = %g/%t", weight, ok)
+		}
+	}
+	checkDegree("other", 2)
+
+	oldTail := checkDegree("old-tail", 0)
+	oldHead := checkDegree("old-head", 1)
+	for _, g := range []*GraphCache[string, string]{c, ram} {
+		if !g.DeleteEdge("old-tail", "old-head") {
+			t.Fatal("delete original Edge")
+		}
+		g.AddEdgeWithExpiration("new-tail", "new-head", 5, time.Time{})
+	}
+	if tail, head := checkDegree("new-tail", 0), checkDegree("new-head", 1); tail != oldHead || head != oldTail {
+		t.Fatalf("endpoint IDs were not recycled: (%d, %d) -> (%d, %d)", oldTail, oldHead, tail, head)
+	}
+	if _, found := c.GetWeight("old-tail", "old-head"); found {
+		t.Fatal("point read resolved recycled endpoint IDs under an old key")
+	}
+	checkScoring()
+	if c.edges.df != nil || ram.edges.df == nil {
+		t.Fatal("durable restore must omit DF and standalone RAM must own it")
+	}
+
+	results := make(chan bool, 1)
+	go func() {
+		for range 64 {
+			old, haveOld := c.GetWeight("old-tail", "old-head")
+			next, haveNext := c.GetWeight("new-tail", "new-head")
+			if (haveOld && old != 1) || (haveNext && next != 5) {
+				results <- false
+				return
+			}
+		}
+		results <- true
+	}()
+	for range 64 {
+		c.DeleteEdge("new-tail", "new-head")
+		c.AddEdgeWithExpiration("old-tail", "old-head", 1, time.Time{})
+		c.DeleteEdge("old-tail", "old-head")
+		c.AddEdgeWithExpiration("new-tail", "new-head", 5, time.Time{})
+	}
+	if !<-results {
+		t.Fatal("concurrent point read resolved a bucket under the wrong key")
+	}
+	checkDegree("new-head", 1)
 }
 
 func TestRestoreStorageRejectsUnownedSources(t *testing.T) {

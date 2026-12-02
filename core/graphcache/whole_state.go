@@ -49,12 +49,10 @@ type graphCacheWholeState[S comparable, T any] struct {
 	vertexBarriers map[S]hlc.Timestamp
 	edgeBarriers   map[EdgeKey[S]]hlc.Timestamp
 
-	vertexFloorUsage     map[S]struct{}
-	edgeUsage            map[EdgeKey[S]]uint64
+	vertexIdentities     int
+	edgeIdentities       int
 	vertexUsageBytes     uint64
 	edgeUsageBytes       uint64
-	vertexFloorUsagePeak int
-	edgeUsagePeak        int
 	vertexHighWater      int
 	edgeHighWater        int
 	vertexBytesHighWater uint64
@@ -100,8 +98,6 @@ func (c *GraphCache[S, T]) BeginWholeStateInstall(candidate *GraphCache[S, T]) (
 	}
 	previous := c.wholeStateLocked()
 	next.vertexHLCHighWater = max(next.vertexHLCHighWater, previous.vertexHLCHighWater)
-	next.vertexFloorUsagePeak = max(next.vertexFloorUsagePeak, previous.vertexFloorUsagePeak)
-	next.edgeUsagePeak = max(next.edgeUsagePeak, previous.edgeUsagePeak)
 	next.vertexHighWater = max(next.vertexHighWater, previous.vertexHighWater)
 	next.edgeHighWater = max(next.edgeHighWater, previous.edgeHighWater)
 	next.vertexBytesHighWater = max(next.vertexBytesHighWater, previous.vertexBytesHighWater)
@@ -143,12 +139,10 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		vertexBarriers: c.vertexCausalBarriers,
 		edgeBarriers:   c.edgeCausalBarriers,
 
-		vertexFloorUsage:     c.vertexFloorUsage,
-		edgeUsage:            c.edgeCausalUsage,
+		vertexIdentities:     c.vertexCausalIdentityCount,
+		edgeIdentities:       c.edgeCausalIdentityCount,
 		vertexUsageBytes:     c.vertexCausalUsageBytes,
 		edgeUsageBytes:       c.edgeCausalUsageBytes,
-		vertexFloorUsagePeak: c.vertexFloorUsagePeak,
-		edgeUsagePeak:        c.edgeCausalUsagePeak,
 		vertexHighWater:      c.vertexCausalHighWater,
 		edgeHighWater:        c.edgeCausalHighWater,
 		vertexBytesHighWater: c.vertexCausalBytesHighWater,
@@ -188,12 +182,10 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.vertexCausalBarriers = state.vertexBarriers
 	c.edgeCausalBarriers = state.edgeBarriers
 
-	c.vertexFloorUsage = state.vertexFloorUsage
-	c.edgeCausalUsage = state.edgeUsage
+	c.vertexCausalIdentityCount = state.vertexIdentities
+	c.edgeCausalIdentityCount = state.edgeIdentities
 	c.vertexCausalUsageBytes = state.vertexUsageBytes
 	c.edgeCausalUsageBytes = state.edgeUsageBytes
-	c.vertexFloorUsagePeak = state.vertexFloorUsagePeak
-	c.edgeCausalUsagePeak = state.edgeUsagePeak
 	c.vertexCausalHighWater = state.vertexHighWater
 	c.edgeCausalHighWater = state.edgeHighWater
 	c.vertexCausalBytesHighWater = state.vertexBytesHighWater

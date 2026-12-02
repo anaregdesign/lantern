@@ -138,7 +138,7 @@ func TestStagedEdgeDeleteSparseRollback(t *testing.T) {
 		t.Fatal("self-loop lost its endpoint ID before staging")
 	}
 	// A born-expired Put retains a barrier without a bucket. Staged Delete
-	// must replace it with a tombstone and rollback its usage ledger exactly.
+	// must replace it with a tombstone and restore its usage counters on abort.
 	if !c.PutEdgeWithExpirationHLC("barrier", "head-3", 1, time.Now().Add(-time.Hour), old) {
 		t.Fatal("barrier seed rejected")
 	}
@@ -160,7 +160,7 @@ func TestStagedEdgeDeleteSparseRollback(t *testing.T) {
 		if _, exists := c.edgeTombstones[EdgeKey[string]{Tail: "barrier", Head: "head-3"}]; !exists {
 			t.Fatal("staged tombstone missing")
 		}
-		if _, exists := c.edgeCausalUsage[EdgeKey[string]{Tail: "missing", Head: "edge"}]; !exists ||
+		if c.edgeCausalIdentityCount != before.stats.EdgeEntries+3 ||
 			c.edgeCausalHighWater <= before.stats.EdgeEntriesHighWater {
 			t.Fatal("new tombstone was not counted in staged causal usage")
 		}
@@ -241,7 +241,7 @@ func TestStagedEdgeDeleteCausalCapacity(t *testing.T) {
 	c.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: 1})
 	before := captureStagedDeleteState(c)
 	got := stageAndRollbackForTest(t, c, []EdgeKey[string]{first, first}, hlc.Timestamp{WallNs: 20}, expiration, func(*stagedEdgeDelete[string, string]) {
-		if len(c.edgeCausalUsage) != 1 || c.edgeCausalRejected != 0 {
+		if c.edgeCausalIdentityCount != 1 || c.edgeCausalRejected != 0 {
 			t.Fatal("duplicate accepted key consumed more than one causal slot")
 		}
 	})
@@ -381,11 +381,11 @@ func TestStagedEdgeDeleteRollbackRestoresNilCausalMaps(t *testing.T) {
 	c := newGraphCacheWithStaging[string, string](time.Hour)
 	expiration := time.Now().Add(time.Hour)
 	stageAndRollbackForTest(t, c, []EdgeKey[string]{{Tail: "absent", Head: "edge"}}, hlc.Timestamp{WallNs: 20}, expiration, func(*stagedEdgeDelete[string, string]) {
-		if c.edgeTombstones == nil || c.edgeCausalUsage == nil {
+		if c.edgeTombstones == nil || c.edgeCausalIdentityCount == 0 {
 			t.Fatal("stage did not create tombstone and causal usage")
 		}
 	})
-	if c.edgeTombstones != nil || c.edgeCausalBarriers != nil || c.edgeCausalUsage != nil ||
+	if c.edgeTombstones != nil || c.edgeCausalBarriers != nil || c.edgeCausalIdentityCount != 0 ||
 		c.edgeCausalUsageBytes != 0 || c.edgeCausalHighWater != 0 || c.edgeCausalBytesHighWater != 0 ||
 		c.edgeTombstoneDeadlines.Len() != 0 || c.edgeTombstoneDeadlines.positions != nil ||
 		c.edgeTombstoneDeadlineBytes != 0 || !c.oldestEdgeTombstoneDeadline.IsZero() {

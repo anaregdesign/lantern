@@ -1395,7 +1395,7 @@ Retention and memory:
   `over_limit`; zero-HLC backup restore creates live state without a causal
   floor and therefore affects live/legacy capacity rather than this budget.
 - The causal gauges/status report current entries, a stable logical byte
-  estimate covering causal records, the budget ledger, and deadline index,
+  estimate covering retained causal identities and deadline-index entries,
   all-time high-water, local rejects, configured limit, over-limit state, and
   the oldest bounded tombstone deadline. They deliberately separate logical
   accounting from Go heap bytes; pair them with `go_memstats_*` and

@@ -243,11 +243,11 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer legacy.Abort()
-	if !live.hasVertexDictionaryRefs() || live.dict.len() != 1 {
+	if !live.hasVertexDictionaryRefs() || live.dict.len() != 1 || live.edges.df == nil {
 		t.Fatal("standalone candidate lost its dictionary ownership during selection")
 	}
 	legacy.Abort()
-	if live.hasVertexDictionaryRefs() || live.dict.len() != 0 {
+	if live.hasVertexDictionaryRefs() || live.dict.len() != 0 || live.edges.df != nil {
 		t.Fatal("aborted selection did not restore the edge-owned dictionary")
 	}
 	if err := input.WriteStorageGeneration(ctx, rows, target); err != nil {
@@ -310,8 +310,12 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 	if readerAdmitted {
 		t.Fatal("direct reader admitted before loader rebinding finished")
 	}
-	if live.hasVertexDictionaryRefs() || live.dict.len() != 1 {
+	if live.hasVertexDictionaryRefs() || live.dict.len() != 1 || live.edges.df != nil {
 		t.Fatal("selected storage candidate changed dictionary ownership")
+	}
+	id, found := live.dict.lookup("v")
+	if !found || live.edges.docFreq(id) != 1 {
+		t.Fatal("selected storage candidate lost its self-loop incoming degree")
 	}
 	if value, ok, err := live.ReadVertex("v"); err != nil || !ok || value != "new" {
 		t.Fatalf("published Vertex = %q, %t, %v", value, ok, err)
