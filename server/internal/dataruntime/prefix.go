@@ -339,7 +339,7 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 	if err != nil {
 		return 0, err
 	}
-	if err := publication.publishGraph(ctx, effect, ts); err != nil {
+	if err := publication.publishLocalGraph(ctx, effect, ts, stage); err != nil {
 		return 0, err
 	}
 	return len(keys), nil

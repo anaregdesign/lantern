@@ -335,7 +335,7 @@ type stagedGraph interface {
 
 // publishGraph commits an already-staged receipt-less effect with its origin
 // and relay. The caller owns the publication cut and staged graph.
-func (p *stagedPublication) publishGraph(ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp) error {
+func (p *stagedPublication) publishGraph(ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp, writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 	m := effect.GraphMutation()
 	origin, ok := p.service.origins.stageNext(hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
 	if !ok {
@@ -345,7 +345,17 @@ func (p *stagedPublication) publishGraph(ctx context.Context, effect interface{ 
 	if err := ctx.Err(); err != nil {
 		return ctxToConnect(err)
 	}
-	return p.commit(effect, ts, nil, p.graph.Commit, origin, p.graph)
+	return p.commit(effect, ts, nil, p.graph.Commit, origin, writer)
+}
+
+func (p *stagedPublication) publishLocalGraph(ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp, writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+	if err := p.publishGraph(ctx, effect, ts, writer); err != nil {
+		return err
+	}
+	if p.service.onAppend != nil {
+		p.service.onAppend()
+	}
+	return nil
 }
 
 func (p *stagedPublication) mark(ctx context.Context, stage string) {
