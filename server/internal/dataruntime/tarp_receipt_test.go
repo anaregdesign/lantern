@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"path/filepath"
@@ -8,16 +9,24 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func openTarpReceiptTestRuntime(t *testing.T, dir string, cfg ReceiptDatabaseConfig, fresh bool) (*ServingRuntime, *Executor) {
+	t.Helper()
+	return openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, fresh, false)
+}
+
+func openTarpReceiptTestRuntimeWithStoragePolicy(t *testing.T, dir string, cfg ReceiptDatabaseConfig, fresh, sparse bool) (*ServingRuntime, *Executor) {
 	t.Helper()
 	db, err := graphstore.Open(t.Context(), dir, cfg.NodeID)
 	if err != nil {
@@ -27,23 +36,14 @@ func openTarpReceiptTestRuntime(t *testing.T, dir string, cfg ReceiptDatabaseCon
 	if err = cfg.ConfigureGraph(graph); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := graphstorage.Rows()
+	restore := graph.RestoreStorage
+	if sparse {
+		restore = graph.RestoreGraphOnlyStorageForServing
+	}
+	stage, err := restoreGraphStorage(t.Context(), graph, db, restore)
 	if err != nil {
+		_ = db.Close()
 		t.Fatal(err)
-	}
-	view, err := db.Read()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = graph.RestoreStorage(t.Context(), rows, view); err != nil {
-		t.Fatal(err)
-	}
-	_ = view.Close()
-	stage := func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		if writer == nil {
-			writer = graph
-		}
-		return writer.StoreRows(ctx, rows, snap, batch, gen, keys)
 	}
 	r, err := NewTarpReceiptServingRuntime(t.Context(), graph, db, stage, cfg, fresh)
 	if err != nil {
