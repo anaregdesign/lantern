@@ -58,11 +58,7 @@ func (q *diskQuery) applyDueDeadlines() error {
 			return diskInvalid("expiry references an unknown document")
 		}
 
-		value, err := q.required(diskKey(q.index.base, diskDocIDRow, id))
-		if err != nil {
-			return err
-		}
-		doc, err := decodeDiskDoc(value)
+		doc, err := q.document(id, "")
 		if err != nil {
 			return err
 		}

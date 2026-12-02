@@ -177,7 +177,7 @@ func (p *diskAdvancePlan) addDocument(id uint64, doc diskDocValue) error {
 func (p *diskAdvancePlan) removeDocument(id uint64) error {
 	q := p.query
 	base := p.footer.Base
-	doc, err := q.document(id)
+	doc, err := q.document(id, "")
 	if err != nil {
 		return err
 	}

@@ -2890,3 +2890,325 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 		})
 	}
 }
+
+func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		multiple, changedVertex, revoke bool
+	}{
+		{name: "exact Source insertion"},
+		{name: "two Sources in one existing bucket", multiple: true},
+		{name: "final selector authority revoked with two Sources", multiple: true, revoke: true},
+		{name: "mixed Graph change falls back", multiple: true, changedVertex: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			sourceID, targetID, seedID, winnerID := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}, hlc.NodeID{4}
+			open := func(dir string, id hlc.NodeID) *ServingRuntime {
+				t.Helper()
+				graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+				rt, err := OpenGraphDatabase(ctx, dir, id, graph, mutationlog.Options{Capacity: 16}, keyspace.Version)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = rt.Close() })
+				return rt
+			}
+			dir := t.TempDir()
+			source, target := open(t.TempDir(), sourceID), open(dir, targetID)
+			receiver := target.Executor()
+			key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+			now := target.clock.Now().WallNs
+			peer := func(origin hlc.NodeID, seq uint64, offset int64, op *pb.MutationOp) *pb.Mutation {
+				return &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: seq, Hlc: newHLC(now+offset, origin), Op: op}
+			}
+			put := func(keys ...string) *pb.MutationOp {
+				vertices := make([]*pb.Vertex, 0, len(keys))
+				for _, k := range keys {
+					vertices = append(vertices, &pb.Vertex{Key: k})
+				}
+				return &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}}
+			}
+			add := func(id graphcache.ContribID, weight float32) *pb.MutationOp {
+				return &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+					Edges:      []*pb.Edge{{Tail: key.Tail, Head: key.Head, Weight: weight}},
+					ContribIds: [][]byte{id[:]},
+				}}}
+			}
+			const large = 1 << 30
+			seed := []*pb.Mutation{
+				peer(seedID, 1, 10, put(key.Tail, key.Head)),
+				peer(seedID, 2, 20, add(graphcache.ContribID{1}, large)),
+				peer(seedID, 3, 40, add(graphcache.ContribID{2}, -large)),
+				peer(seedID, 4, 50, add(graphcache.ContribID{3}, 3)),
+			}
+			for _, executor := range []*Executor{source.Executor(), receiver} {
+				for _, mutation := range seed {
+					if err := executor.ApplyMutation(ctx, mutation); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			// The larger ID has the earlier HLC. Both new Sources belong
+			// between the old cancelling pair in the durable fold.
+			added := []graphcache.SnapshotContribution{
+				{ContribID: graphcache.ContribID{5}, HLC: hlc.Timestamp{WallNs: now + 30, NodeID: winnerID}, Weight: 100},
+			}
+			wantFold := float32(131)
+			if tc.multiple {
+				added = append(added, graphcache.SnapshotContribution{
+					ContribID: graphcache.ContribID{4}, HLC: hlc.Timestamp{WallNs: now + 35, NodeID: winnerID}, Weight: 64,
+				})
+				wantFold = 259
+			}
+			for i, row := range added {
+				mutation := peer(winnerID, uint64(i+1), row.HLC.WallNs-now, add(row.ContribID, row.Weight))
+				if err := source.Executor().ApplyMutation(ctx, mutation); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantSeq := uint64(len(added))
+			if tc.changedVertex {
+				wantSeq++
+				if err := source.Executor().ApplyMutation(ctx, peer(winnerID, wantSeq, 60, put("data:new"))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := target.tarp.ensureTarpSearchSource(ctx); err != nil {
+				t.Fatal(err)
+			}
+			last, _ := target.log.LastSeq()
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := target.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldOpen := true
+			defer func() {
+				if oldOpen {
+					if err := old.Close(); err != nil {
+						t.Error(err)
+					}
+				}
+			}()
+			oldSearch, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertOld := func() {
+				t.Helper()
+				for _, row := range added {
+					rawID := graphstore.SourceID{ContribID: [24]byte(row.ContribID)}
+					absent, err := rows.SourceAbsentAtOrder(ctx, old.Snapshot, old.Generation, key, rawID, row.HLC)
+					if err != nil || !absent {
+						t.Fatalf("pinned predecessor Source %v absent = %t/%v", rawID, absent, err)
+					}
+				}
+				recovery := rows.Recovery(old.Rows())
+				header, found, err := recovery.GetEdge(key)
+				if err != nil || !found {
+					t.Fatalf("pinned predecessor Edge = %t/%v", found, err)
+				}
+				fold, err := recovery.SummarizeEdgeSources(ctx, key, header, time.Now())
+				if err != nil || fold.Count != 3 || fold.Weight != 3 {
+					t.Fatalf("pinned predecessor fold = %+v/%v", fold.EdgeSummary, err)
+				}
+				if got, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation); err != nil || got != oldSearch {
+					t.Fatalf("pinned predecessor Search cut = %+v/%v, want %+v", got, err, oldSearch)
+				}
+			}
+			assertFold := func(rt *ServingRuntime, want float32) {
+				t.Helper()
+				if fold, live := rt.graph.GetWeight(key.Tail, key.Head); !live || math.Float32bits(fold) != math.Float32bits(want) {
+					t.Fatalf("live fold = %g/%t, want %g", fold, live, want)
+				}
+			}
+			assertOld()
+			assertFold(target, 3)
+			// The 64 rounds up after the earlier 100 rounds to 128.
+			// Reversing those two Sources would leave the fold at 131.
+			assertFold(source, wantFold)
+			sink := new(snapshotFrameSink)
+			if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+				RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: keyspace.Version,
+			}, sink); err != nil {
+				t.Fatal(err)
+			}
+			if tc.multiple {
+				var wireOrder []graphcache.ContribID
+				for _, frame := range sink.frames {
+					for _, source := range frame.GetEdge().GetContributions() {
+						for _, row := range added {
+							if bytes.Equal(source.GetContribId(), row.ContribID[:]) {
+								wireOrder = append(wireOrder, row.ContribID)
+							}
+						}
+					}
+				}
+				if !slices.Equal(wireOrder, []graphcache.ContribID{added[1].ContribID, added[0].ContribID}) {
+					t.Fatalf("wire must exercise reverse order of the two added HLCs, got %v", wireOrder)
+				}
+			}
+			if tc.revoke {
+				func() {
+					header := sink.frames[0].GetHeader()
+					initial := &initialTarpGraphSnapshot{rows: rows, header: header, seededMerge: true}
+					if err := initial.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil {
+						t.Fatal(err)
+					}
+					revoked := errors.New("test: withdraw final selection authority")
+					reachedSelector := false
+					finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error {
+						if receiver.snapshotGenerationAttempted {
+							reachedSelector = true
+							return revoked
+						}
+						return nil
+					}, initial)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = finish(false) }()
+					defer initial.target.Abort()
+					defer func() {
+						if err := initial.vertexMerge.Close(); err != nil {
+							t.Error(err)
+						}
+					}()
+					if err := initial.vertexMerge.Seed(target.graph); err != nil {
+						t.Fatal(err)
+					}
+					if err := initial.vertexMerge.Edge(key, true, func(yield func(graphcache.SnapshotContribution) error) error {
+						for _, row := range slices.Backward(added) {
+							if err := yield(row); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := initial.vertexMerge.Finish(); err != nil {
+						t.Fatal(err)
+					}
+					if err := receiver.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), hlcFromProto(header.GetCutoffHlc())); err != nil {
+						t.Fatal(err)
+					}
+					// This also proves the staged cut can take the changed-Graph
+					// reuse route immediately before asking it to select.
+					prepared, err := receiver.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if prepared.beginAddedSourceReuse == nil || !prepared.reuseGraphDescriptors || prepared.graph != nil {
+						t.Fatal("refusal fixture is not a changed-Graph reuse cut")
+					}
+					if err := finish(true); !reachedSelector || !errors.Is(err, revoked) {
+						t.Fatalf("final selector refusal = %t/%v", reachedSelector, err)
+					}
+				}()
+				if receiver.LocalSeq(winnerID) != 0 || receiver.publicationFaultCount != 1 {
+					t.Fatal("selector refusal advanced the winner or cleared the fence")
+				}
+				if tip, _ := target.log.LastSeq(); tip != last {
+					t.Fatal("selector refusal advanced the relay")
+				}
+				if err := target.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+					if active.Generation != old.Generation || active.Revision != old.Revision {
+						t.Fatal("selector refusal published the hidden generation")
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				assertFold(target, 3)
+				assertOld()
+				if err := old.Close(); err != nil {
+					t.Fatal(err)
+				}
+				oldOpen = false
+				if err := target.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened := open(dir, targetID)
+				assertFold(reopened, 3)
+				if reopened.Executor().LocalSeq(winnerID) != 0 {
+					t.Fatal("reopen advanced the rejected winner")
+				}
+				if tip, _ := reopened.log.LastSeq(); tip != last {
+					t.Fatal("reopen advanced the rejected relay")
+				}
+				return
+			}
+			var events bytes.Buffer
+			receiver.logger = slog.New(slog.NewTextHandler(&events, nil))
+			scratch, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(scratch, 0700); err != nil {
+				t.Fatal(err)
+			}
+			probe := &initialSnapshotTargetProbe{Executor: receiver}
+			installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe,
+				replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+			if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
+				t.Fatalf("native install = %t/%v; %s", probe.installed, err, &events)
+			}
+			if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", !tc.changedVertex)) {
+				t.Fatalf("wrong descriptor route: %s", &events)
+			}
+			checkSelected := func(rt *ServingRuntime) {
+				t.Helper()
+				assertFold(rt, wantFold)
+				graph := rt.graph.SnapshotReplication().Graph
+				if len(graph.Edges) != 1 || len(graph.Edges[0].Contributions) != 3+len(added) || rt.graph.StorageError() != nil {
+					t.Fatalf("active cold reader did not see all selected Sources: %+v/%v", graph.Edges, rt.graph.StorageError())
+				}
+				for _, row := range added {
+					if !slices.ContainsFunc(graph.Edges[0].Contributions, func(c graphcache.SnapshotContribution) bool {
+						return c.ContribID == row.ContribID && c.HLC == row.HLC && c.Weight == row.Weight && c.Expiration.IsZero()
+					}) {
+						t.Fatalf("active cold reader lost exact Source %+v", row)
+					}
+				}
+				if seq := rt.Executor().LocalSeq(winnerID); seq != wantSeq {
+					t.Fatalf("selected origin frontier = %d, want %d", seq, wantSeq)
+				}
+				if tip, _ := rt.log.LastSeq(); tip != last+1 {
+					t.Fatalf("selected relay = %d, want %d", tip, last+1)
+				}
+				if err := rt.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+					if active.Generation == old.Generation {
+						t.Fatal("selector did not advance")
+					}
+					if _, err := readTarpSearchCut(ctx, active.Snapshot, active.Generation); !errors.Is(err, tarp.ErrNotFound) {
+						t.Fatalf("selected generation inherited Search epoch: %v", err)
+					}
+					return source.GraphStore().WithReadView(func(expected *graphstore.ReadView) error {
+						equal, err := active.Rows().EqualGraph(ctx, expected.Rows())
+						if err != nil || !equal {
+							t.Fatalf("selected physical Graph differs from sender: %t/%v", equal, err)
+						}
+						return nil
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkSelected(target)
+			assertOld()
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			oldOpen = false
+			if err := target.Close(); err != nil {
+				t.Fatal(err)
+			}
+			checkSelected(open(dir, targetID))
+		})
+	}
+}

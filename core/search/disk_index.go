@@ -273,9 +273,12 @@ func encodeDiskDoc(doc diskDocValue) []byte {
 	return buf
 }
 
-func decodeDiskDoc(value []byte) (diskDocValue, error) {
+// decodeDiskDocWithinPrefix validates the full row and keeps the logical key
+// only when it can match the prefix. Empty key then means a valid filtered row.
+func decodeDiskDocWithinPrefix(value []byte, keyPrefix string) (diskDocValue, error) {
 	d := diskDecoder{data: value}
-	doc := diskDocValue{key: string(d.bytes(diskMaxKeyBytes)), version: d.bytes(diskMaxKeyBytes)}
+	key := d.bytes(diskMaxKeyBytes)
+	doc := diskDocValue{version: d.bytes(diskMaxKeyBytes)}
 	if expiry := d.bytes(12); len(expiry) != 0 {
 		var err error
 		doc.expiration, err = (tarp.OrderedTimeCodec{}).Decode(expiry)
@@ -292,8 +295,11 @@ func decodeDiskDoc(value []byte) (diskDocValue, error) {
 			doc.lengths[class][field], doc.terms[class][field] = int(n), int(terms)
 		}
 	}
-	if !d.success() || doc.key == "" {
+	if !d.success() || len(key) == 0 {
 		return diskDocValue{}, diskInvalid("malformed document row")
+	}
+	if len(key) >= len(keyPrefix) && string(key[:len(keyPrefix)]) == keyPrefix {
+		doc.key = string(key)
 	}
 	return doc, nil
 }

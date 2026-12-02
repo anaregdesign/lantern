@@ -22,7 +22,7 @@ type graphPutEffectEnvelope struct {
 	// Graph-first owners write only their exact physical effects and remain
 	// process-local. The original wire mutation and accepted slots encode the WAL.
 	ownedReset    graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
-	ownedVertices *storedVertexPuts
+	ownedVertices *storedVertexEffects
 }
 
 type graphPutEffectKind uint8

@@ -212,3 +212,121 @@ func assertVertexSnapshotRowsMatch(t *testing.T, target, want *graphstore.Genera
 		t.FailNow()
 	}
 }
+
+func TestVertexGraphSnapshotNormalizesMixedColdBase(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(100, 0)
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	expiredID := graphstore.SourceID{ContribID: ContribID{1}}
+	stamp := hlc.Timestamp{WallNs: 1, NodeID: hlc.NodeID{1}}
+	edgeD4 := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: "deleted", Head: "head"}
+	sourceD4 := graphstore.FloorKey[string]{Kind: graphstore.ContributionTombstone, Tail: key.Tail, Head: key.Head, ContribID: ContribID{2}}
+	retainedD4 := sourceD4
+	retainedD4.ContribID = ContribID{3}
+	elapsed := graphstore.Floor{HLC: stamp, Expiration: now}
+	retained := graphstore.Floor{HLC: stamp, Expiration: now.Add(time.Minute)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{Value: "tail"}),
+			rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{Value: "head"}),
+			putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 3, HLC: stamp}),
+			rows.ReplaceSource(w, gen, key, expiredID, nil, &graphstore.Source{Weight: 2, Expiration: now, HLC: stamp}),
+			rows.PutFloor(w, gen, edgeD4, elapsed),
+			rows.PutFloor(w, gen, sourceD4, elapsed),
+			rows.PutFloor(w, gen, retainedD4, retained),
+			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := view.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	c := NewGraphCacheWithStaging[string, string](0)
+	c.applicationClock = func() time.Time { return now.Add(-time.Second) }
+	if err := c.RestoreStorage(ctx, rows, view); err != nil {
+		t.Fatal(err)
+	}
+	cold, err := c.CertifyColdVertexSnapshotBase(ctx, rows, view)
+	if err != nil || !cold.CanReuseDescriptors(view) {
+		t.Fatalf("clean cold proof = %v, %v", cold, err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if stage, ok, err := BeginVertexGraphSnapshot(ctx, rows, target, now, nil); stage != nil || ok || err != nil {
+		t.Fatalf("mixed cut without its proof = %v/%t/%v", stage, ok, err)
+	}
+	stage, ok, err := BeginVertexGraphSnapshot(ctx, rows, target, now, cold)
+	if err != nil || !ok {
+		t.Fatalf("mixed cut with proof = %t/%v", ok, err)
+	}
+	defer func() {
+		if err := stage.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := stage.Seed(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Inspect(ctx, func(base, staged graphstore.GenerationRows) error {
+		if equal, err := staged.EqualGraph(ctx, base); err != nil {
+			return err
+		} else if equal {
+			t.Fatal("normalization must invalidate exact descriptor reuse")
+		}
+		recovery := rows.Recovery(staged)
+		for _, floor := range []graphstore.FloorKey[string]{edgeD4, sourceD4, retainedD4} {
+			got, found, err := recovery.GetFloor(floor)
+			if want := floor == retainedD4; err != nil || found != want || (found && (got.HLC != retained.HLC || !got.Expiration.Equal(retained.Expiration))) {
+				t.Errorf("staged floor %+v = %+v/%t/%v, want retained=%t", floor, got, found, err, want)
+			}
+		}
+		var count int
+		for source, err := range recovery.Sources(ctx, key) {
+			if err != nil {
+				return err
+			}
+			count++
+			if source.ID == expiredID || source.Source.Weight != 3 || source.Source.HLC != stamp {
+				t.Errorf("unexpected retained Source: %+v", source)
+			}
+		}
+		if count != 1 {
+			t.Errorf("staged Sources = %d, want one", count)
+		}
+		return staged.VerifyGraphMetadata(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, expiredID); err != nil || !found || got.Weight != 2 {
+		t.Fatalf("original pinned Source = %+v/%t/%v", got, found, err)
+	}
+}

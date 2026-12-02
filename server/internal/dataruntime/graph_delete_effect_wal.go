@@ -25,6 +25,7 @@ type graphDeleteEffectEnvelope struct {
 	// Encoded relay evidence consists only of Mutation and AcceptedIndexes.
 	contributionRows *graphcache.AppliedContributionDeletes[string, *pb.Vertex]
 	ownedReset       graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
+	ownedVertices    *storedVertexEffects
 }
 
 func (e *graphDeleteEffectEnvelope) GraphMutation() *pb.Mutation {

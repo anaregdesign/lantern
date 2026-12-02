@@ -362,7 +362,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 
 	case *pb.MutationOp_DeleteVertex:
 		if useTomb {
-			rows, err := s.deleteVertexBatchAtCut([]string{op.DeleteVertex.GetKey()}, ts, tombExp, false)
+			rows, owner, err := s.applyOwnedVertexDeletes(ctx, []string{op.DeleteVertex.GetKey()}, ts, tombExp, vertexCut)
 			if err != nil {
 				return graphApplyResult{}, writeError(err)
 			}
@@ -370,6 +370,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 			}
+			effect.ownedVertices = owner
 			return graphApplyResult{opName: "DeleteVertex", walOp: effect}, nil
 		} else {
 			s.mutations.DeleteVertices([]string{op.DeleteVertex.GetKey()})
@@ -382,7 +383,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 
 	case *pb.MutationOp_DeleteVertices:
 		if useTomb {
-			rows, err := s.deleteVertexBatchAtCut(op.DeleteVertices.GetKeys(), ts, tombExp, false)
+			rows, owner, err := s.applyOwnedVertexDeletes(ctx, op.DeleteVertices.GetKeys(), ts, tombExp, vertexCut)
 			if err != nil {
 				return graphApplyResult{}, writeError(err)
 			}
@@ -390,6 +391,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 			if err != nil {
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 			}
+			effect.ownedVertices = owner
 			return graphApplyResult{opName: "DeleteVertices", walOp: effect}, nil
 		} else {
 			s.mutations.DeleteVertices(op.DeleteVertices.GetKeys())

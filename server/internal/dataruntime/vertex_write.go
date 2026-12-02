@@ -46,7 +46,7 @@ func (s *Executor) putVertexBatchAtCut(items []graphcache.VertexItem[string, *pb
 
 var errPendingVertexPutRepair = errors.New("Vertex Put overlaps an unrepaired Vertex write")
 
-func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, cut *pendingVertexPutCut) ([]graphcache.PutOutcome, *storedVertexPuts, error) {
+func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, cut *pendingVertexPutCut) ([]graphcache.PutOutcome, *storedVertexEffects, error) {
 	if cut != nil {
 		graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
 		if graph == nil || graph != s.runtime.graph {
@@ -59,9 +59,9 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 		if err != nil || len(final) == 0 {
 			return outcomes, nil, err
 		}
-		owner := &storedVertexPuts{stamp: ts, lineage: cut.lineage, items: make([]storedVertexPut, len(final))}
+		owner := &storedVertexEffects{stamp: ts, lineage: cut.lineage, items: make([]storedVertexEffect, len(final))}
 		for n, i := range final {
-			owner.items[n] = storedVertexPut{key: items[i].Key, vertex: items[i].Value, expiration: items[i].Expiration}
+			owner.items[n] = storedVertexEffect{key: items[i].Key, vertex: items[i].Value, expiration: items[i].Expiration}
 		}
 		return outcomes, owner, nil
 	}
@@ -80,6 +80,34 @@ func (s *Executor) deleteVertexBatchAtCut(keys []string, ts hlc.Timestamp, expir
 		return s.mutations.DeleteVerticesHLCDecisionsChecked(keys, ts, expiration)
 	}
 	return s.mutations.DeleteVerticesHLCDecisions(keys, ts, expiration), nil
+}
+
+func (s *Executor) applyOwnedVertexDeletes(ctx context.Context, keys []string, stamp hlc.Timestamp, expiration time.Time, cut *pendingVertexPutCut) (graphcache.DeleteOutcomes, *storedVertexEffects, error) {
+	if cut == nil {
+		outcomes, err := s.deleteVertexBatchAtCut(keys, stamp, expiration, false)
+		return outcomes, nil, err
+	}
+	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
+	if graph == nil || graph != s.runtime.graph {
+		return nil, nil, errPendingVertexPutRepair
+	}
+	outcomes, err := graph.ApplyStoredReplicatedVertexDeletes(ctx, keys, stamp, expiration, cut.lineage, cut.owners)
+	if errors.Is(err, graphcache.ErrStoredVertexPutPreimage) {
+		return nil, nil, errPendingVertexPutRepair
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	owner := &storedVertexEffects{stamp: stamp, lineage: cut.lineage, tombstoneExpiration: expiration}
+	seen := make(map[string]struct{}, len(keys))
+	for _, index := range outcomes.AcceptedIndexes() {
+		key := keys[index]
+		if _, found := seen[key]; !found {
+			seen[key] = struct{}{}
+			owner.items = append(owner.items, storedVertexEffect{key: key})
+		}
+	}
+	return outcomes, owner, nil
 }
 
 // localVertexWALApproval binds Search admission to the exact owned local
@@ -336,21 +364,23 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 	return nil
 }
 
-// storedVertexPuts owns the final immutable effect for each accepted key.
+// storedVertexEffects owns the final immutable Vertex effect for each accepted key.
+// A nonzero tombstoneExpiration denotes an exact Delete owner.
 // The queue or local envelope retains the original wire slots separately.
-type storedVertexPuts struct {
-	stamp   hlc.Timestamp
-	lineage uint64
-	items   []storedVertexPut
+type storedVertexEffects struct {
+	stamp               hlc.Timestamp
+	lineage             uint64
+	tombstoneExpiration time.Time
+	items               []storedVertexEffect
 }
 
-type storedVertexPut struct {
+type storedVertexEffect struct {
 	key        string
-	vertex     *pb.Vertex // nil represents an explicit permanent barrier
+	vertex     *pb.Vertex // nil represents an accepted absence
 	expiration time.Time
 }
 
-func (o storedVertexPut) matches(value *pb.Vertex) bool {
+func (o storedVertexEffect) matches(value *pb.Vertex) bool {
 	return graphstorage.EqualVertexBytes(o.vertex, value)
 }
 
@@ -385,9 +415,23 @@ func (s *Executor) bindRejectedLocalVertexPut(ctx context.Context, effect *graph
 		if len(effect.Accepted) != 1 || effect.Accepted[0] != (graphPutAcceptedEffect{Kind: graphPutEffectLive}) {
 			panic("dataruntime: invalid accepted live Vertex Put")
 		}
-		effect.ownedVertices = &storedVertexPuts{stamp: stamp, lineage: lineage, items: []storedVertexPut{{key: vertex.GetKey(), vertex: vertex, expiration: expiration}}}
+		effect.ownedVertices = &storedVertexEffects{stamp: stamp, lineage: lineage, items: []storedVertexEffect{{key: vertex.GetKey(), vertex: vertex, expiration: expiration}}}
 	}
 	return err
+}
+
+func ownedVertexEffect(op mutationlog.MutationOp) *storedVertexEffects {
+	switch effect := op.(type) {
+	case *graphPutEffectEnvelope:
+		if effect != nil {
+			return effect.ownedVertices
+		}
+	case *graphDeleteEffectEnvelope:
+		if effect != nil {
+			return effect.ownedVertices
+		}
+	}
+	return nil
 }
 
 type pendingVertexPutCut struct {
@@ -396,9 +440,9 @@ type pendingVertexPutCut struct {
 }
 
 // pendingVertexPutCut selects the latest pending postimage for each intersecting
-// key. Core verifies the accepted keys at application. A pending permanent
-// barrier keeps later writes off that identity until its WAL publishes.
-// Put slots strictly older than an applied owner remain normal causal no-ops.
+// key. Core verifies the accepted keys at application. A pending absence
+// owner keeps later writes off that identity until its WAL publishes.
+// Older Put slots bypass repair only while the applied state still fences them.
 // Local callers use accepted positions after staging, so conditional no-ops
 // leave the owner untouched.
 func (s *Executor) pendingVertexPutCut(m *pb.Mutation, peer bool) (*pendingVertexPutCut, error) {
@@ -416,27 +460,28 @@ func (s *Executor) pendingVertexPutCut(m *pb.Mutation, peer bool) (*pendingVerte
 	stamp := hlcFromProto(m.GetHlc())
 	op := m.GetOp()
 	vertexPut := op.GetPutVertex() != nil || op.GetPutVertices() != nil || op.GetReplicatedPutVertices() != nil
+	vertexDelete := (op.GetDeleteVertex() != nil || op.GetDeleteVertices() != nil) && s.tombstoneTTL > 0
+	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
 	var cut *pendingVertexPutCut
 	blocked := s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
-		current, ok := op.(*graphPutEffectEnvelope)
-		if !ok || current == nil || current.ownedVertices == nil {
+		owner := ownedVertexEffect(op)
+		if owner == nil {
 			return false
 		}
-		owner := current.ownedVertices
 		for _, item := range owner.items {
 			key := item.key
 			if _, overlaps := touched[key]; !overlaps {
 				continue
 			}
 			if item.vertex == nil {
-				// Keep a pending permanent barrier terminal until its exact
-				// floor is selected. Existing owners can still repair their WAL.
+				// Keep pending absence terminal until its floor is selected.
+				// Earlier owners can still repair their WAL.
 				return true
 			}
-			if vertexPut && stamp.Less(owner.stamp) {
+			if peer && vertexPut && stamp.Less(owner.stamp) && graph != nil && graph == s.runtime.graph && graph.VertexPutSupersededByAppliedFloor(key, stamp) {
 				continue
 			}
-			if !peer || !vertexPut || !owner.stamp.Less(stamp) || cut != nil && cut.lineage != owner.lineage {
+			if !peer || (!vertexPut && !vertexDelete) || !owner.stamp.Less(stamp) || cut != nil && cut.lineage != owner.lineage {
 				return true
 			}
 			if cut == nil {
@@ -496,7 +541,7 @@ func unownedGraphWriteTouchesVertices(op mutationlog.MutationOp, touched map[str
 // GraphStore may stage it twice on that cut. Keep acknowledgements local to
 // this attempt and leave the retained owner immutable.
 type storedVertexWALWrite struct {
-	owner *storedVertexPuts
+	owner *storedVertexEffects
 	db    *graphstore.DB
 	wrote []int
 }
@@ -531,10 +576,10 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 			return graphstore.ErrInvalidRow
 		}
 		delete(touched, key)
-		if _, found, err := rows.GetFloor(snap, generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}); err != nil {
+		tombstoneKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
+		tombstone, tombstoneFound, err := rows.GetFloor(snap, generation, tombstoneKey)
+		if err != nil {
 			return err
-		} else if found {
-			return graphstore.ErrInvalidRow
 		}
 		barrierKey := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
 		barrier, barrierFound, err := rows.GetFloor(snap, generation, barrierKey)
@@ -545,8 +590,14 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 		if err != nil {
 			return err
 		}
+		if tombstoneFound {
+			if found || barrierFound || !owner.tombstoneExpiration.IsZero() || !owner.stamp.Less(tombstone.HLC) {
+				return graphstore.ErrInvalidRow
+			}
+			continue // A strictly newer Delete already owns the absence.
+		}
 		if barrierFound {
-			if found || !owner.stamp.Less(barrier.HLC) {
+			if found || !owner.tombstoneExpiration.IsZero() || !owner.stamp.Less(barrier.HLC) {
 				return graphstore.ErrInvalidRow
 			}
 			continue // A strictly newer permanent barrier already owns the absence.
@@ -556,6 +607,9 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 				return graphstore.ErrInvalidRow
 			}
 			if owner.stamp.Less(meta.HLC) {
+				if !owner.tombstoneExpiration.IsZero() {
+					return graphstore.ErrInvalidRow
+				}
 				continue // A strictly newer owner already committed this key.
 			}
 		}
@@ -565,7 +619,11 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 					return err
 				}
 			}
-			if err := rows.PutFloor(batch, generation, barrierKey, graphstore.Floor{HLC: owner.stamp}); err != nil {
+			floorKey := barrierKey
+			if !owner.tombstoneExpiration.IsZero() {
+				floorKey = tombstoneKey
+			}
+			if err := rows.PutFloor(batch, generation, floorKey, graphstore.Floor{HLC: owner.stamp, Expiration: owner.tombstoneExpiration}); err != nil {
 				return err
 			}
 			continue
