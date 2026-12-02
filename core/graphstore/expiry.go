@@ -369,6 +369,26 @@ func VertexExpiryWatermark(ctx context.Context, snap *tarp.Snapshot, generation 
 	return time.Unix(int64(binary.BigEndian.Uint64(value[:8])), int64(binary.BigEndian.Uint32(value[8:]))).UTC(), nil
 }
 
+// InheritVertexExpiryWatermark carries the selected base's reclaimed Vertex
+// deadline into a hidden generation without lowering a newer staged deadline.
+func (g *Generation) InheritVertexExpiryWatermark(ctx context.Context) (err error) {
+	base, err := g.PinBase(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, base.Close()) }()
+	deadline, err := VertexExpiryWatermark(ctx, base.Snapshot, base.Generation)
+	if err != nil || deadline.IsZero() {
+		return err
+	}
+	return g.Apply(func(gen uint64, writer Writer) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return StageVertexExpiryWatermark(ctx, base.Snapshot, writer, gen, deadline)
+	})
+}
+
 // StageVertexExpiryWatermark advances the watermark in the same batch as
 // physically reclaimed Vertex rows.
 func StageVertexExpiryWatermark(ctx context.Context, snap *tarp.Snapshot, writer Writer, generation uint64, now time.Time) error {

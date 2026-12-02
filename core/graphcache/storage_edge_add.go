@@ -16,12 +16,13 @@ import (
 )
 
 type storedEdgeAppend[S comparable] struct {
-	generation uint64
-	lineage    uint64
-	revision   uint64
-	appliedAt  time.Time
-	buckets    []*storedEdgeAppendBucket[S]
-	endpoints  map[S]bool
+	generation   uint64
+	lineage      uint64
+	revision     uint64
+	appliedAt    time.Time
+	buckets      []*storedEdgeAppendBucket[S]
+	endpoints    map[S]bool
+	newEndpoints map[S]bool
 }
 
 type storedEdgeAppendBucket[S comparable] struct {
@@ -30,6 +31,7 @@ type storedEdgeAppendBucket[S comparable] struct {
 	present       bool
 	create        bool
 	sharedHeader  bool
+	edgeOnly      bool
 	state         causalState
 	summary       graph.EdgeSummary
 	initialWeight float32
@@ -37,6 +39,7 @@ type storedEdgeAppendBucket[S comparable] struct {
 	identities    map[graphstore.SourceID]struct{}
 	mayExpire     bool
 	pruneExpired  bool
+	pruneDigest   *graphstore.ExpiredSourceDigest
 }
 
 type storedEdgeAppendSource struct {
@@ -87,6 +90,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	}()
 	rows := c.storage.rows
 	var endpoints map[S]bool
+	var newEndpoints map[S]bool
 	readEndpoints := func(item EdgeItem[S], requireLive bool) error {
 		if endpoints == nil {
 			endpoints = make(map[S]bool)
@@ -94,12 +98,18 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 		for _, key := range [...]S{item.Tail, item.Head} {
 			live, seen := endpoints[key]
 			if !seen {
-				var err error
-				live, err = rows.HasVertexAt(view.Rows(), key, now)
+				metadata, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
 				if err != nil {
 					return err
 				}
+				live = found && cache.IsLiveAt(metadata.Expiration, now)
 				endpoints[key] = live
+				if !found {
+					if newEndpoints == nil {
+						newEndpoints = make(map[S]bool)
+					}
+					newEndpoints[key] = true
+				}
 			}
 			if requireLive && !live {
 				return ErrEdgeEndpointNotLive
@@ -226,12 +236,8 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			if err := readEndpoints(EdgeItem[S]{Tail: key.Tail, Head: key.Head}, false); err != nil {
 				return err
 			}
-			bucket.sharedHeader = endpoints[key.Tail] && endpoints[key.Head] &&
-				c.vertices.HasAt(key.Tail, now) && c.vertices.HasAt(key.Head, now)
-			if bucket.sharedHeader {
-				if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[S](key)); err != nil {
-					return err
-				}
+			if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[S](key)); err != nil {
+				return err
 			}
 		}
 		if len(bucket.sources) != 0 {
@@ -254,7 +260,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	}
 	s.storedAppend = &storedEdgeAppend[S]{
 		generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
-		appliedAt: now, buckets: writeBuckets, endpoints: endpoints,
+		appliedAt: now, buckets: writeBuckets, endpoints: endpoints, newEndpoints: newEndpoints,
 	}
 	s.results = results
 	return nil
@@ -485,7 +491,11 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppend(ctx context.Context, rows *graph
 				return err
 			}
 		}
-		if bucket.pruneExpired {
+		if bucket.pruneDigest != nil {
+			if err := stageOwnedExpiredEdgeSources(ctx, rows, snap, b, gen, key, e.appliedAt, *bucket.pruneDigest, bucket.sources); err != nil {
+				return err
+			}
+		} else if bucket.pruneExpired {
 			replacements := make(map[graphstore.SourceID]struct{}, len(bucket.sources))
 			for _, source := range bucket.sources {
 				replacements[source.ID] = struct{}{}

@@ -261,7 +261,7 @@ func (s *VertexGraphSnapshot[S, T]) finishContributionDeleteGroup() error {
 	return s.batch.Err()
 }
 
-// Edge merges a frame of live Sources in wire order. An ordinary accepted
+// Edge merges a frame of Sources in wire order. An ordinary live accepted
 // effect may create missing endpoints before later frames inspect them.
 // The sealed stream proves unique identities and Add HLCs above any Reset.
 func (s *VertexGraphSnapshot[S, T]) Edge(
@@ -296,15 +296,13 @@ func (s *VertexGraphSnapshot[S, T]) Edge(
 		}
 		gen := s.batch.ID()
 		floorKey := graphstore.FloorKey[S]{Kind: graphstore.ContributionTombstone, Tail: key.Tail, Head: key.Head}
-		var seen, accepted, seenReset, resetApplied bool
+		original := cut
+		var seen, acceptedLive, seenReset, resetApplied bool
 		var earliestAdd, resetStamp hlc.Timestamp
 		err = sources(func(source SnapshotContribution) error {
 			seen = true
 			if err := s.ctx.Err(); err != nil {
 				return err
-			}
-			if !cache.IsLiveAt(source.Expiration, s.now) {
-				return fmt.Errorf("%w: unsupported seeded Edge Source", graphstore.ErrInvalidRow)
 			}
 			if source.DerivedAggregate && !validSnapshotAggregate(source) {
 				return fmt.Errorf("%w: invalid seeded Edge derived aggregate", graphstore.ErrInvalidRow)
@@ -313,31 +311,47 @@ func (s *VertexGraphSnapshot[S, T]) Edge(
 				HLC: source.HLC, Weight: source.Weight, Expiration: source.Expiration, DerivedAggregate: source.DerivedAggregate,
 			}
 			id := graphstore.SourceID{ContribID: source.ContribID}
+			live := cache.IsLiveAt(source.Expiration, s.now)
 			if id.IsReset() {
 				if seenReset || earliestAdd != (hlc.Timestamp{}) && !source.HLC.Less(earliestAdd) {
 					return fmt.Errorf("%w: invalid seeded Edge reset order", graphstore.ErrInvalidRow)
 				}
 				seenReset, resetStamp = true, source.HLC
-				if cut.state.transition(resetWrite, source.HLC, s.now) != installPayload {
+				effect := cut.state.transition(putWriteAt(row.Expiration, false, s.now), row.HLC, s.now)
+				if effect == supersededWrite {
 					return nil
 				}
-				if cut.present {
+				var retained bool
+				if original.present {
 					// Retire only the preframe rows. Every earlier accepted
 					// Add is strictly newer than this reset and survives.
-					if _, err := s.retireEdgeSources(recovery, edge, cut.header, source.HLC); err != nil {
+					var err error
+					retained, err = s.retireEdgeSources(recovery, edge, original.header, row.HLC)
+					if err != nil {
 						return err
 					}
 				}
-				if cut.state.barrier != (hlc.Timestamp{}) {
-					key := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: edge.Tail, Head: edge.Head}
-					s.batch.Check(s.rows.DeleteFloor(s.batch, gen, key))
+				barrierKey := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: edge.Tail, Head: edge.Head}
+				var barrier hlc.Timestamp
+				if effect == installBarrier {
+					barrier = row.HLC
+					if barrier != (hlc.Timestamp{}) {
+						s.batch.Check(s.rows.PutFloor(s.batch, gen, barrierKey, graphstore.Floor{HLC: barrier}))
+					}
+				} else if cut.state.barrier != (hlc.Timestamp{}) {
+					s.batch.Check(s.rows.DeleteFloor(s.batch, gen, barrierKey))
 				}
 				if cut.state.tombstone.ts != (hlc.Timestamp{}) {
 					key := graphstore.FloorKey[S]{Kind: graphstore.EdgeTombstone, Tail: edge.Tail, Head: edge.Head}
 					s.batch.Check(s.rows.DeleteFloor(s.batch, gen, key))
 				}
-				cut.header.HLC = source.HLC
-				cut.state = causalState{watermark: source.HLC, hasWatermark: true}
+				cut.present = live || retained || acceptedLive
+				if cut.present {
+					cut.header.HLC = row.HLC
+				} else {
+					cut.header = graphstore.Edge{}
+				}
+				cut.state = causalState{watermark: cut.header.HLC, hasWatermark: cut.present, barrier: barrier}
 				resetApplied = true
 			} else {
 				if source.HLC == (hlc.Timestamp{}) || seenReset && !resetStamp.Less(source.HLC) {
@@ -356,17 +370,23 @@ func (s *VertexGraphSnapshot[S, T]) Edge(
 					return err
 				}
 				cut.state.contribution = tombstoneEntry{ts: d4.HLC, expiration: d4.Expiration}
-				cut.state.sourcePresent = found && (!resetApplied || keepsStoredResetSource(id, before, cut.header.HLC, s.now))
+				cut.state.sourcePresent = found && (!resetApplied || keepsStoredResetSource(id, before, resetStamp, s.now))
 				if cut.state.transition(addWrite, source.HLC, s.now) != appendSource {
 					return nil
 				}
+				// Replay can create a physical bucket even when this Add is
+				// already elapsed. Only live Sources can supply endpoint TTL.
+				cut.present = true
 			}
-			if !accepted && !noEndpointCreation {
+			if !live {
+				return s.batch.Err()
+			}
+			if !acceptedLive && !noEndpointCreation {
 				if err := s.endpoints.ensure(recovery, key, row.Expiration); err != nil {
 					return err
 				}
 			}
-			accepted = true
+			acceptedLive = true
 			s.batch.Check(s.rows.ReplaceSource(s.batch, gen, edge, id, nil, &row))
 			return s.batch.Err()
 		})
@@ -376,10 +396,13 @@ func (s *VertexGraphSnapshot[S, T]) Edge(
 		if !seen {
 			return fmt.Errorf("%w: seeded Edge frame has no Sources", graphstore.ErrInvalidRow)
 		}
-		if accepted && !cut.present {
+		switch {
+		case cut.present && !original.present:
 			s.batch.Check(s.rows.PutEdge(s.batch, gen, edge, cut.header))
-		} else if resetApplied {
+		case cut.present && cut.header != original.header:
 			s.batch.Check(s.rows.UpdateEdge(s.batch, gen, edge, cut.header))
+		case !cut.present && original.present:
+			s.batch.Check(s.rows.DeleteEdge(s.batch, gen, edge))
 		}
 		return s.batch.Err()
 	})

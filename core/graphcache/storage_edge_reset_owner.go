@@ -260,39 +260,94 @@ func (o *StoredEdgeResetOwner[S, T]) StoreRows(
 	})
 }
 
-// TryApplyStoredEdgePutOverPending applies one live or born-expired Put over
-// owned Adds in an existing bucket. The caller holds the serving
-// publication cut and publishes the returned owner with the original WAL
-// operation. A nil owner declines before changing the applied graph.
-func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp) (*StoredEdgeResetOwner[S, T], PutOutcome, error) {
-	if len(items) != 1 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil || items[0].DerivedAggregate {
-		return nil, 0, nil
+// StoredEdgeResetBatch retains the independently verified reset effects of
+// one WAL operation. It writes all members within the caller's one batch.
+type StoredEdgeResetBatch[S comparable, T any] []*StoredEdgeResetOwner[S, T]
+
+func (owners StoredEdgeResetBatch[S, T]) StoreRows(
+	ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer,
+	generation uint64, keys StorageKeys[S],
+) error {
+	for _, owner := range owners {
+		if err := owner.StoreRows(ctx, rows, snapshot, batch, generation, keys); err != nil {
+			return err
+		}
 	}
-	item := items[0]
+	return nil
+}
+
+func (owners StoredEdgeResetBatch[S, T]) StoragePublished() {
+	for _, owner := range owners {
+		owner.StoragePublished()
+	}
+}
+
+// TryApplyStoredEdgePutOverPending applies live and born-expired Puts to
+// distinct existing buckets when at least one has independently owned Adds.
+// All plans use one committed cut. A nil batch declines before application.
+func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(
+	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
+) (StoredEdgeResetBatch[S, T], []PutOutcome, error) {
+	if len(items) == 0 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
+		return nil, nil, nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.publicationGate.Lock()
 	defer c.publicationGate.Unlock()
+	view, err := c.storedEdgeResetView()
+	if err != nil || view == nil {
+		return nil, nil, err
+	}
 	now := c.applicationTime()
-	key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
-	op := putWriteAt(item.Expiration, item.CausalBarrier, now)
-	reset := storedReset{dropThrough: stamp, watermark: stamp}
-	if op == resetWrite {
-		reset.hasReplacement = true
-		reset.replacement = weightValue{value: item.Weight, expiration: item.Expiration, hlc: stamp}
+	seen := make(map[EdgeKey[S]]struct{}, len(items))
+	plans := make([]plannedStoredEdgeReset[S, T], 0, len(items))
+	hasPendingAdds := false
+	for _, item := range items {
+		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
+		if item.DerivedAggregate {
+			return nil, nil, view.Close()
+		}
+		if _, duplicate := seen[key]; duplicate {
+			return nil, nil, view.Close()
+		}
+		seen[key] = struct{}{}
+		op := putWriteAt(item.Expiration, item.CausalBarrier, now)
+		reset := storedReset{dropThrough: stamp, watermark: stamp}
+		if op == resetWrite {
+			reset.hasReplacement = true
+			reset.replacement = weightValue{value: item.Weight, expiration: item.Expiration, hlc: stamp}
+		}
+		plan, err := c.planStoredEdgeResetOverPending(ctx, view, key, reset, op, now, time.Time{})
+		if err != nil || plan.reader == nil {
+			return nil, nil, errors.Join(err, view.Close())
+		}
+		hasPendingAdds = hasPendingAdds || len(plan.reader.sources) != 0
+		plans = append(plans, plan)
 	}
-	owner, effect, err := c.applyStoredEdgeResetOverPendingLocked(ctx, key, reset, op, now, time.Time{})
-	if err != nil || owner == nil {
-		return nil, 0, err
+	if err := errors.Join(ctx.Err(), view.Close()); err != nil {
+		return nil, nil, err
 	}
-	return owner, effect.putOutcome(), nil
+	if !hasPendingAdds {
+		return nil, nil, nil
+	}
+	owners := make(StoredEdgeResetBatch[S, T], len(plans))
+	outcomes := make([]PutOutcome, len(plans))
+	for i, plan := range plans {
+		c.applyStoredEdgeResetPlan(plan)
+		owners[i] = plan.reader.reset
+		outcomes[i] = plan.effect.putOutcome()
+	}
+	return owners, outcomes, nil
 }
 
-// TryApplyStoredEdgeDeleteOverPending applies one delayed Delete with a live
-// D4 deadline and a committed surviving Source. A nonnil owner means the
-// Delete was accepted and the Edge existed. The caller holds the serving cut.
-func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(ctx context.Context, keys []EdgeKey[S], stamp hlc.Timestamp, expiration time.Time) (*StoredEdgeResetOwner[S, T], error) {
-	if len(keys) != 1 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
+// TryApplyStoredEdgeDeleteOverPending applies delayed Deletes to distinct
+// existing buckets with live D4 and committed surviving Sources. A nonnil
+// batch means every Delete was accepted under the caller's serving cut.
+func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(
+	ctx context.Context, keys []EdgeKey[S], stamp hlc.Timestamp, expiration time.Time,
+) (StoredEdgeResetBatch[S, T], error) {
+	if len(keys) == 0 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
 		return nil, nil
 	}
 	c.mu.Lock()
@@ -303,92 +358,159 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(ctx context.Conte
 	if !now.Before(expiration) {
 		return nil, nil
 	}
-	owner, _, err := c.applyStoredEdgeResetOverPendingLocked(ctx, keys[0], storedReset{dropThrough: stamp}, deleteWrite, now, expiration)
-	return owner, err
+	view, err := c.storedEdgeResetView()
+	if err != nil || view == nil {
+		return nil, err
+	}
+	seen := make(map[EdgeKey[S]]struct{}, len(keys))
+	plans := make([]plannedStoredEdgeReset[S, T], 0, len(keys))
+	hasPendingAdds := false
+	for _, key := range keys {
+		if _, duplicate := seen[key]; duplicate {
+			return nil, view.Close()
+		}
+		seen[key] = struct{}{}
+		plan, err := c.planStoredEdgeResetOverPending(ctx, view, key, storedReset{dropThrough: stamp}, deleteWrite, now, expiration)
+		if err != nil || plan.reader == nil {
+			return nil, errors.Join(err, view.Close())
+		}
+		hasPendingAdds = hasPendingAdds || len(plan.reader.sources) != 0
+		plans = append(plans, plan)
+	}
+	if err := errors.Join(ctx.Err(), view.Close()); err != nil {
+		return nil, err
+	}
+	if !hasPendingAdds {
+		return nil, nil
+	}
+	owners := make(StoredEdgeResetBatch[S, T], len(plans))
+	for i, plan := range plans {
+		c.applyStoredEdgeResetPlan(plan)
+		owners[i] = plan.reader.reset
+	}
+	return owners, nil
 }
 
-func (c *GraphCache[S, T]) applyStoredEdgeResetOverPendingLocked(ctx context.Context, key EdgeKey[S], reset storedReset, op causalWrite, now, deadline time.Time) (*StoredEdgeResetOwner[S, T], causalEffect, error) {
+func (c *GraphCache[S, T]) storedEdgeResetView() (*graphstore.ReadView, error) {
 	store := c.storage
 	if store == nil || store.recoveryExpired || !store.sourceOrderVerified.Load() {
-		return nil, supersededWrite, nil
+		return nil, nil
 	}
 	if err := c.StorageError(); err != nil {
-		return nil, supersededWrite, err
+		return nil, err
 	}
+	view, err := store.read()
+	if err != nil {
+		return nil, store.fence(err)
+	}
+	return view, nil
+}
+
+type plannedStoredEdgeReset[S comparable, T any] struct {
+	key      EdgeKey[S]
+	bucket   *weight
+	reader   *pendingStoredEdgeReader[S, T]
+	summary  graph.EdgeSummary
+	op       causalWrite
+	effect   causalEffect
+	stamp    hlc.Timestamp
+	deadline time.Time
+}
+
+func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], reset storedReset, op causalWrite, now, deadline time.Time,
+) (plan plannedStoredEdgeReset[S, T], err error) {
 	if reset.hasReplacement && (!c.vertices.HasAt(key.Tail, now) || !c.vertices.HasAt(key.Head, now)) {
-		return nil, supersededWrite, nil
+		return plan, nil
 	}
 	state := c.edgeCausalStateLocked(key.Tail, key.Head)
 	effect := state.transition(op, reset.dropThrough, now)
 	if effect == supersededWrite || !state.watermark.Less(reset.dropThrough) {
-		return nil, supersededWrite, nil
+		return plan, nil
 	}
 	bucket := c.edges.bucket(key.Tail, key.Head)
 	if bucket == nil {
-		return nil, supersededWrite, nil
+		return plan, nil
 	}
-	owner, err := c.applyStoredEdgeResetBucket(ctx, bucket, graphstore.EdgeKey[S](key), reset, state, op, now, deadline)
-	if err != nil || owner == nil {
-		return nil, supersededWrite, err
-	}
-	if op == barrierWrite {
-		c.recordEdgeCausalBarrierLocked(key.Tail, key.Head, reset.dropThrough)
-	} else {
-		c.clearEdgeCausalBarrierLocked(key.Tail, key.Head)
-	}
-	if op == deleteWrite {
-		c.setEdgeTombstoneLocked(key.Tail, key.Head, reset.dropThrough, deadline)
-	} else {
-		c.clearEdgeTombstoneLocked(key.Tail, key.Head)
-	}
-	return owner, effect, nil
-}
-
-func (c *GraphCache[S, T]) applyStoredEdgeResetBucket(ctx context.Context, bucket *weight, key graphstore.EdgeKey[S], reset storedReset, state causalState, op causalWrite, now, deadline time.Time) (*StoredEdgeResetOwner[S, T], error) {
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
-	pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
-	if !ok || !bucket.cold || pending.created || pending.pruneExpired || pending.reset != nil ||
-		pending.base.store != c.storage || pending.base.key != key ||
-		pending.header != (graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}) ||
-		now.Before(pending.appliedAt) || len(pending.sources) == 0 || len(pending.sources) != len(bucket.changes) {
-		return nil, nil
+	if !bucket.cold {
+		return plan, nil
+	}
+	physicalKey := graphstore.EdgeKey[S](key)
+	header := graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}
+	var pending *pendingStoredEdgeReader[S, T]
+	switch reader := bucket.reader.(type) {
+	case *pendingStoredEdgeReader[S, T]:
+		if reader.created || reader.pruneExpired || reader.reset != nil ||
+			reader.header != header || now.Before(reader.appliedAt) ||
+			len(reader.sources) == 0 || len(reader.sources) != len(bucket.changes) {
+			return plan, nil
+		}
+		pending = reader
+	case *storedEdgeReader[S, T]:
+		if len(bucket.changes) != 0 {
+			return plan, nil
+		}
+		pending = &pendingStoredEdgeReader[S, T]{
+			base: reader, generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
+			header: header, appliedAt: now,
+		}
+	default:
+		return plan, nil
+	}
+	if pending.base.store != c.storage || pending.base.key != physicalKey {
+		return plan, nil
 	}
 	for _, row := range pending.sources {
 		change, found := bucket.changes[row.ID]
 		if row.owner == nil || row.before != nil || !found || change.deleted || !change.source.Equal(row.Source) ||
 			!cache.IsLiveAt(row.Source.Expiration, now) {
-			return nil, nil
+			return plan, nil
 		}
 	}
-	next, summary, err := pending.planOverlappingReset(ctx, reset, state, op, now, deadline)
-	if err != nil {
-		if errors.Is(err, ctx.Err()) {
-			return nil, err
-		}
-		return nil, c.storage.fence(err)
+	reader, summary, err := pending.planOverlappingReset(ctx, view, reset, state, op, now, deadline)
+	if err != nil && !errors.Is(err, ctx.Err()) {
+		err = c.storage.fence(err)
 	}
-	if next == nil {
-		return nil, nil
-	}
+	return plannedStoredEdgeReset[S, T]{
+		key: key, bucket: bucket, reader: reader, summary: summary,
+		op: op, effect: effect, stamp: reset.dropThrough, deadline: deadline,
+	}, err
+}
+
+func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[S, T]) {
+	bucket, next := plan.bucket, plan.reader
+	bucket.mu.Lock()
 	next.reset.cache = c
 	bucket.reader = next
-	bucket.changes[graphstore.SourceID{}] = sourceChange{source: next.reset.after.reset.row, deleted: !reset.hasReplacement}
-	bucket.stored, bucket.storedSummaryInvalid = summary, false
-	bucket.sum, bucket.minExp, bucket.lastFlushLen = summary.Weight, summary.Earliest, summary.Count
-	bucket.lastHLC = reset.watermark
+	if bucket.changes == nil {
+		bucket.changes = make(sourceChanges, 1)
+	}
+	bucket.changes[graphstore.SourceID{}] = sourceChange{source: next.reset.after.reset.row, deleted: !next.reset.effect.replacement.present}
+	bucket.stored, bucket.storedSummaryInvalid = plan.summary, false
+	bucket.sum, bucket.minExp, bucket.lastFlushLen = plan.summary.Weight, plan.summary.Earliest, plan.summary.Count
+	bucket.lastHLC = next.reset.after.header.HLC
 	for _, row := range next.sources {
 		row.owner.isolated.Store(true)
 	}
-	return next.reset, nil
+	bucket.mu.Unlock()
+	if plan.op == barrierWrite {
+		c.recordEdgeCausalBarrierLocked(plan.key.Tail, plan.key.Head, plan.stamp)
+	} else {
+		c.clearEdgeCausalBarrierLocked(plan.key.Tail, plan.key.Head)
+	}
+	if plan.op == deleteWrite {
+		c.setEdgeTombstoneLocked(plan.key.Tail, plan.key.Head, plan.stamp, plan.deadline)
+	} else {
+		c.clearEdgeTombstoneLocked(plan.key.Tail, plan.key.Head)
+	}
 }
 
-func (r *pendingStoredEdgeReader[S, T]) planOverlappingReset(ctx context.Context, reset storedReset, state causalState, op causalWrite, now, deadline time.Time) (next *pendingStoredEdgeReader[S, T], summary graph.EdgeSummary, err error) {
-	view, err := r.base.store.read()
-	if err != nil {
-		return nil, summary, err
-	}
-	defer func() { err = errors.Join(err, view.Close()) }()
+func (r *pendingStoredEdgeReader[S, T]) planOverlappingReset(
+	ctx context.Context, view *graphstore.ReadView, reset storedReset, state causalState, op causalWrite, now, deadline time.Time,
+) (*pendingStoredEdgeReader[S, T], graph.EdgeSummary, error) {
+	var summary graph.EdgeSummary
 	if view.Lineage() != r.lineage {
 		return nil, summary, graphstore.ErrGenerationChanged
 	}

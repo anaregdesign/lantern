@@ -620,3 +620,204 @@ func TestStoredEdgeAddOwnerAcknowledgesSharedHeaderOnly(t *testing.T) {
 		t.Fatalf("final live weight = %g/%t, want 5", got, live)
 	}
 }
+
+func TestStoredEdgeAddOwnerRepairsExpiredSourcesIndependently(t *testing.T) {
+	for _, peerFirst := range []bool{false, true} {
+		name := "original first"
+		if peerFirst {
+			name = "pruning owner first"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(100, 0)
+			pruneAt, originalExpires := now.Add(time.Second), now.Add(2*time.Second)
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall} }
+			header := graphstore.Edge{HLC: stamp(1)}
+			base := graphstore.Source{Weight: 2, HLC: stamp(1)}
+			oldID := graphstore.SourceID{ContribID: ContribID{3}}
+			renewedID := graphstore.SourceID{ContribID: ContribID{4}}
+			survivorID := graphstore.SourceID{ContribID: ContribID{5}}
+			originalID := graphstore.SourceID{ContribID: ContribID{2}}
+			old := graphstore.Source{Weight: 3, HLC: stamp(3), Expiration: pruneAt}
+			renewed := graphstore.Source{Weight: 5, HLC: stamp(4), Expiration: pruneAt}
+			survivor := graphstore.Source{Weight: 11, HLC: stamp(5)}
+			original := graphstore.Source{Weight: 7, HLC: stamp(2), Expiration: originalExpires}
+			next := graphstore.Source{Weight: 13, HLC: renewed.HLC}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(
+					putTestResetEdge(rows, w, gen, key, header, base),
+					rows.ReplaceSource(w, gen, key, oldID, nil, &old),
+					rows.ReplaceSource(w, gen, key, renewedID, nil, &renewed),
+					rows.ReplaceSource(w, gen, key, survivorID, nil, &survivor),
+					rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{}),
+					rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}),
+					rows.MarkSourceOrder(w, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			oldCut, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := oldCut.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			c := NewGraphCacheWithStaging[string, string](time.Hour)
+			c.applicationClock = func() time.Time { return now }
+			if err := c.RestoreStorage(ctx, rows, oldCut); err != nil {
+				t.Fatal(err)
+			}
+			rejection := errors.New("definite WAL rejection")
+			write := func(owner StorageRowWriter[string, string], reject error) error {
+				return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}}
+					if err := owner.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+						return err
+					}
+					return reject
+				})
+			}
+			retain := func(stage *EdgeAddTransaction[string, string], want EdgeAddOutcomes) *StoredEdgeAddOwner[string, string] {
+				t.Helper()
+				defer stage.Abort()
+				if got := stage.Result(); !slices.Equal(got, want) {
+					t.Fatalf("Add outcomes %+v, want %+v", got, want)
+				}
+				if err := write(stage, rejection); !errors.Is(err, rejection) {
+					t.Fatal(err)
+				}
+				if err := stage.RetainStoredEdgeAppend(true); err != nil {
+					t.Fatal(err)
+				}
+				owner := stage.StoredEdgeAddOwner()
+				stage.Commit()
+				if owner == nil {
+					t.Fatal("no retained Add owner")
+				}
+				return owner
+			}
+			item := func(id graphstore.SourceID, row graphstore.Source) EdgeItem[string] {
+				return EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: id.ContribID, Weight: row.Weight, Expiration: row.Expiration}
+			}
+			x := item(originalID, original)
+			stage, err := c.TryStoredEdgeAppend(ctx, []EdgeItem[string]{x}, stamp(2), nil)
+			if err != nil || stage == nil {
+				t.Fatalf("original Add stage = %v/%v", stage, err)
+			}
+			xOwner := retain(stage, EdgeAddOutcomes{{Accepted: true, Effective: 28}})
+
+			now = pruneAt
+			if rejected, err := c.TryStoredEdgeBatchAppendOverPending(ctx, []EdgeItem[string]{x}, next.HLC); err != nil || rejected != nil {
+				t.Fatalf("prune-only duplicate should decline: %v/%v", rejected, err)
+			}
+			y := item(renewedID, next)
+			stage, err = c.TryStoredEdgeBatchAppendOverPending(ctx, []EdgeItem[string]{x, y}, next.HLC)
+			if err != nil || stage == nil {
+				t.Fatalf("renewal and expiry stage = %v/%v", stage, err)
+			}
+			yOwner := retain(stage, EdgeAddOutcomes{{Effective: 20}, {Accepted: true, Effective: 33}})
+			if !xOwner.RequiresIsolatedStorage() || !yOwner.RequiresIsolatedStorage() {
+				t.Fatal("overlapping prune did not arm both WAL owners")
+			}
+			if another, err := c.TryStoredEdgeBatchAppendOverPending(ctx, []EdgeItem[string]{item(oldID, next)}, stamp(7)); err != nil || another != nil {
+				t.Fatalf("second outstanding prune did not decline: %v/%v", another, err)
+			}
+			now = originalExpires
+			checkVisible := func() {
+				t.Helper()
+				bucket := c.edges.bucket(key.Tail, key.Head)
+				if got, _, live := bucket.snapshotAt(now); !live || got != 26 || !bucket.cold || len(bucket.values) != 0 {
+					t.Fatalf("post-expiry projection = %g/%t, cold=%t, resident=%d", got, live, bucket.cold, len(bucket.values))
+				}
+			}
+			checkVisible()
+			checkCut := func(view *graphstore.ReadView, wantX, wantY bool) {
+				t.Helper()
+				want := map[graphstore.SourceID]graphstore.Source{{}: base, survivorID: survivor}
+				if wantX {
+					want[originalID] = original
+				}
+				if wantY {
+					want[renewedID] = next
+				} else {
+					want[oldID], want[renewedID] = old, renewed
+				}
+				if err := rows.VisitOrderedEdgeSources(ctx, view, key, header, func(id graphstore.SourceID, got graphstore.Source) error {
+					row, found := want[id]
+					if !found || !row.Equal(got) {
+						t.Fatalf("ordered Source %+v = %+v, want %+v/%t", id, got, row, found)
+					}
+					delete(want, id)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if len(want) != 0 {
+					t.Fatalf("missing ordered Sources %+v", want)
+				}
+				if headerAfter, present, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || !present || headerAfter != header {
+					t.Fatalf("pruning changed Edge header: %+v/%t/%v", headerAfter, present, err)
+				}
+			}
+			checkCommitted := func(wantX, wantY bool) {
+				t.Helper()
+				if err := db.WithReadView(func(view *graphstore.ReadView) error { checkCut(view, wantX, wantY); return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkCommitted(false, false)
+
+			conflict := old
+			conflict.Weight++
+			editConflict := func(before, after graphstore.Source) {
+				t.Helper()
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+					return rows.ReplaceSource(writer, gen, key, oldID, &before, &after)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			editConflict(old, conflict)
+			if err := write(yOwner, nil); !errors.Is(err, graphstore.ErrInvalidRow) {
+				t.Fatalf("changed but still expired Source admitted: %v", err)
+			}
+			editConflict(conflict, old)
+			checkCommitted(false, false)
+
+			first, second := xOwner, yOwner
+			if peerFirst {
+				first, second = second, first
+			}
+			if err := write(first, nil); err != nil {
+				t.Fatal(err)
+			}
+			first.StoragePublished()
+			checkCommitted(!peerFirst, peerFirst)
+			checkVisible()
+			if err := write(second, nil); err != nil {
+				t.Fatal(err)
+			}
+			second.StoragePublished()
+			checkCommitted(true, true)
+			checkCut(oldCut, false, false)
+			checkVisible()
+		})
+	}
+}

@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -286,16 +287,17 @@ func validateReceiptBaselineDominance(
 	candidate mutationreceipt.Snapshot,
 	current mutationreceipt.Snapshot,
 ) error {
-	rows := make(map[mutationreceipt.ID]mutationreceipt.Receipt, len(candidate.Receipts))
-	for _, receipt := range candidate.Receipts {
-		rows[receipt.ID] = receipt
-	}
+	// Both Store snapshots are in canonical operation ID order.
+	rows := candidate.Receipts
+	next := 0
 	for _, receipt := range current.Receipts {
 		if receipt.DeadlineMillis <= candidate.ClockHighWaterMillis {
 			continue
 		}
-		replacement, ok := rows[receipt.ID]
-		if !ok || !sameReceiptWALDecision(replacement, receipt) {
+		for next < len(rows) && bytes.Compare(rows[next].ID[:], receipt.ID[:]) < 0 {
+			next++
+		}
+		if next == len(rows) || rows[next].ID != receipt.ID || !sameReceiptWALDecision(rows[next], receipt) {
 			return mutationreceipt.ErrSnapshotDoesNotDominate
 		}
 	}

@@ -409,3 +409,82 @@ func TestReclaimExpiredChunkRevalidatesSelectedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGenerationInheritVertexExpiryWatermark(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	first := time.Unix(123, 456)
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+		return StageVertexExpiryWatermark(ctx, snap, w, gen, first)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	check := func(want time.Time) {
+		t.Helper()
+		if err := target.Inspect(ctx, func(active, hidden GenerationRows) error {
+			for cut, expected := range map[GenerationRows]time.Time{active: first, hidden: want} {
+				got, err := VertexExpiryWatermark(ctx, cut.snapshot, cut.ID())
+				if err != nil || !got.Equal(expected) {
+					t.Fatalf("generation %d expiry watermark = %v/%v, want %v", cut.ID(), got, err, expected)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(time.Time{})
+	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(first)
+	later := first.Add(time.Nanosecond)
+	if err := target.Inspect(ctx, func(_, hidden GenerationRows) error {
+		return target.Apply(func(gen uint64, w Writer) error {
+			return StageVertexExpiryWatermark(ctx, hidden.snapshot, w, gen, later)
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(later)
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := VertexExpiryWatermark(ctx, old.Snapshot, old.Generation); err != nil || !got.Equal(first) {
+		t.Fatalf("old pin watermark = %v/%v, want %v", got, err, first)
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		got, err := VertexExpiryWatermark(ctx, snap, gen)
+		if err != nil || !got.Equal(later) {
+			t.Fatalf("selected watermark = %v/%v, want %v", got, err, later)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

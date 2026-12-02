@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"math"
 	"strings"
@@ -13,6 +14,148 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestGraphOnlyStorageCandidatePreservesEmptyPhysicalBucket(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	node := hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	now := time.Unix(100, 0)
+	live := NewGraphCacheWithStaging[string, string](0)
+	live.applicationClock = func() time.Time { return now }
+	if err := live.RestoreStorage(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	header := graphstore.Edge{HLC: hlc.Timestamp{WallNs: 5, NodeID: node}, LastOrdinal: 9}
+	floor := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
+	prepare := func() (*graphstore.Generation, *GraphCache[string, string]) {
+		t.Helper()
+		target, err := db.BeginGeneration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(target.Abort)
+		if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+			return errors.Join(rows.PutEdge(w, gen, key, header), rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := target.BuildTopologyStats(ctx); err != nil {
+			t.Fatal(err)
+		}
+		candidate := live.NewStorageSnapshotCandidate()
+		if searchErr, err := candidate.RestoreStagedGraphOnlyStorage(ctx, rows, target, now); searchErr != nil || err != nil {
+			t.Fatalf("empty descriptor staging = %v/%v", searchErr, err)
+		}
+		bucket := candidate.edges.bucket(key.Tail, key.Head)
+		if bucket == nil || !bucket.cold || bucket.lastHLC != header.HLC || bucket.lastOrdinal != header.LastOrdinal || bucket.stored.Count != 0 ||
+			len(candidate.edgeCausalBarriers) != 0 {
+			t.Fatalf("candidate changed empty physical bucket: %+v", bucket)
+		}
+		return target, candidate
+	}
+	target, candidate := prepare()
+	rejected, err := live.BeginWholeStateInstall(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rejected.Abort()
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := target.Publish(cancelled, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled selection = %v", err)
+	}
+	rejected.Abort()
+	target.Abort()
+	if live.edges.bucket(key.Tail, key.Head) != nil || len(live.edgeCausalBarriers) != 0 {
+		t.Fatal("canceled selection installed the empty descriptor")
+	}
+	target, candidate = prepare()
+	installed, err := live.BeginWholeStateInstall(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer installed.Abort()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	installed.CommitStorageGeneration()
+	if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || found {
+		t.Fatalf("pinned old cut saw empty bucket: %t/%v", found, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	active, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches, compareErr := live.MatchesCleanStorageGeneration(ctx, rows, active)
+	if err := errors.Join(compareErr, active.Close()); !matches || err != nil {
+		t.Fatalf("selected empty descriptor does not match storage: %t/%v", matches, err)
+	}
+	if !live.ApplyEdgeCausalBarrierHLC(key.Tail, key.Head, header.HLC) || live.edges.bucket(key.Tail, key.Head) != nil ||
+		live.edgeCausalBarriers[key] != header.HLC {
+		t.Fatal("equal reset did not retire the selected empty bucket")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := graphstore.Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := restarted.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	active, err = restarted.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := active.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	got, found, err := rows.GetEdge(active.Snapshot, active.Generation, key)
+	if err != nil || !found || got != header {
+		t.Fatalf("reopened physical header = %+v/%t/%v", got, found, err)
+	}
+	if _, found, err := rows.GetFloor(active.Snapshot, active.Generation, floor); err != nil || found {
+		t.Fatalf("reopening changed the physical floor: %t/%v", found, err)
+	}
+	reopened := NewGraphCacheWithStaging[string, string](0)
+	if err := reopened.RestoreStorage(ctx, rows, active); err != nil {
+		t.Fatal(err)
+	}
+	if reopened.edges.bucket(key.Tail, key.Head) != nil || reopened.edgeCausalBarriers[key] != header.HLC || !reopened.storage.recoveryExpired {
+		t.Fatal("startup did not retain its existing empty bucket reclamation behavior")
+	}
+}
 
 func TestGraphOnlyStorageCandidateKeepsGraphAfterSearchLimit(t *testing.T) {
 	ctx := t.Context()

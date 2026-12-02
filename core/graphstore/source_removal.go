@@ -2,9 +2,11 @@ package graphstore
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/tarp"
 )
@@ -88,4 +90,36 @@ func (r *Rows[K, V]) StageSourceRemoval(ctx context.Context, snap *tarp.Snapshot
 		return r.UpdateEdge(b, gen, plan.key, plan.after)
 	}
 	return nil
+}
+
+// ExpiredSourceDigest identifies exact selected Source bytes independently of
+// the physical generation. It excludes every Source live at the cutoff.
+type ExpiredSourceDigest [sha256.Size]byte
+
+// WalkExpiredEdgeSources visits expired rows in identity order and returns
+// their digest. A visitor may prepare row edits, which the caller must discard
+// if this operation fails or its digest differs from the planned preimage.
+func (r *Rows[K, V]) WalkExpiredEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], cutoff time.Time, visit func(SourceEntry) error) (ExpiredSourceDigest, error) {
+	digest := sha256.New()
+	for row, err := range r.Sources(ctx, snap, gen, key) {
+		if err != nil {
+			return ExpiredSourceDigest{}, err
+		}
+		if cache.IsLiveAt(row.Source.Expiration, cutoff) {
+			continue
+		}
+		kind, identity, err := row.ID.diskIdentity()
+		if err != nil {
+			return ExpiredSourceDigest{}, err
+		}
+		digest.Write([]byte{kind})
+		digest.Write(identity[:])
+		digest.Write(encodeSource(row.Source))
+		if visit != nil {
+			if err := visit(row); err != nil {
+				return ExpiredSourceDigest{}, err
+			}
+		}
+	}
+	return ExpiredSourceDigest(digest.Sum(nil)), ctx.Err()
 }

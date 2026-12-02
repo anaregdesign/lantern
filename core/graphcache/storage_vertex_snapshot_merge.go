@@ -32,10 +32,6 @@ func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBase(ctx context.Context, ro
 	if rows == nil || view == nil {
 		return nil, fmt.Errorf("%w: missing cold Snapshot base", graphstore.ErrInvalidRow)
 	}
-	watermark, err := graphstore.VertexExpiryWatermark(ctx, view.Snapshot, view.Generation)
-	if err != nil || !watermark.IsZero() {
-		return nil, err
-	}
 	if err := view.Rows().VerifyGraphMetadata(ctx); err != nil {
 		return nil, err
 	}

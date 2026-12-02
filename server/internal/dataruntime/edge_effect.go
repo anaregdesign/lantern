@@ -172,19 +172,16 @@ func (s *Executor) dirtyGraphOnlyStoredEdgeGraphLocked() *graphcache.GraphCache[
 }
 
 func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, name string) (graphApplyResult, error) {
-	var owner *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
-	var outcome graphcache.PutOutcome
+	var owner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
+	var outcomes []graphcache.PutOutcome
 	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
 		var err error
-		owner, outcome, err = graph.TryApplyStoredEdgePutOverPending(ctx, items, ts)
+		owner, outcomes, err = graph.TryApplyStoredEdgePutOverPending(ctx, items, ts)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
 	}
-	var outcomes []graphcache.PutOutcome
-	if owner != nil {
-		outcomes = []graphcache.PutOutcome{outcome}
-	} else {
+	if owner == nil {
 		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
 			return graphApplyResult{}, err
 		}
@@ -206,7 +203,7 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 }
 
 func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutation, keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, name string) (graphApplyResult, error) {
-	var owner *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
+	var owner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 	if s.tombstoneTTL > 0 {
 		if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
 			var err error
@@ -219,7 +216,7 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 	var accepted []int
 	switch {
 	case owner != nil:
-		accepted = []int{0}
+		accepted = allAcceptedIndexes(len(keys))
 	default:
 		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
 			return graphApplyResult{}, err
@@ -258,10 +255,10 @@ func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcach
 	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), nil
 }
 
-// A graph-first Add writes a whole touched bucket and can refresh both
-// endpoint rows. Until distinct accepted Sources have independent row owners,
-// leave an intersecting request queued before it changes the applied graph.
-// Only a pending owner's accepted Edge slots can have graph effects.
+// The fallback graph-first Add writes a whole touched bucket and can refresh
+// both endpoint rows. Leave an intersecting request queued if scoped staging
+// could not prove independent row ownership. Only a pending owner's accepted
+// Edge slots can have graph effects.
 func (s *Executor) overlapsPendingGraphAdd(items []graphcache.EdgeItem[string]) bool {
 	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
 		return false

@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -24,6 +25,28 @@ func retireStoredEdgeSources[S comparable, T any](ctx context.Context, rows *gra
 		}
 	}
 	return ctx.Err()
+}
+
+func stageOwnedExpiredEdgeSources[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, key graphstore.EdgeKey[S], cutoff time.Time, want graphstore.ExpiredSourceDigest, replacements []storedEdgeAppendSource) error {
+	replaced := make(map[graphstore.SourceID]struct{}, len(replacements))
+	for _, row := range replacements {
+		if row.before != nil {
+			replaced[row.ID] = struct{}{}
+		}
+	}
+	got, err := rows.WalkExpiredEdgeSources(ctx, snap, generation, key, cutoff, func(row graphstore.SourceEntry) error {
+		if _, keep := replaced[row.ID]; keep {
+			return nil
+		}
+		return rows.ReplaceSource(batch, generation, key, row.ID, &row.Source, nil)
+	})
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("%w: expired Edge Sources changed before Add publication", graphstore.ErrInvalidRow)
+	}
+	return nil
 }
 
 // A value loaded from the committed store has a known starting state. Track

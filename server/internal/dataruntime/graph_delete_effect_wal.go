@@ -24,7 +24,7 @@ type graphDeleteEffectEnvelope struct {
 	// The receiver keeps this bounded row edit across an append-only retry.
 	// Encoded relay evidence consists only of Mutation and AcceptedIndexes.
 	contributionRows *graphcache.AppliedContributionDeletes[string, *pb.Vertex]
-	ownedReset       *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
+	ownedReset       graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 }
 
 func (e *graphDeleteEffectEnvelope) GraphMutation() *pb.Mutation {

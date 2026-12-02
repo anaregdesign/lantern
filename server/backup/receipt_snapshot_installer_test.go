@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -34,6 +35,16 @@ func newReceiptSnapshotInstallerFixture(
 	limits ReceiptSnapshotCollectorLimits,
 ) (*ReceiptSnapshotInstaller, *dataruntime.ServingRuntime) {
 	t.Helper()
+	return newReceiptSnapshotInstallerWithCodec(t, frames, limits, ReceiptBaselineCodec{})
+}
+
+func newReceiptSnapshotInstallerWithCodec(
+	t *testing.T,
+	frames []*pb.SnapshotResponse,
+	limits ReceiptSnapshotCollectorLimits,
+	codec dataruntime.ReceiptBaselineArchiveCodec,
+) (*ReceiptSnapshotInstaller, *dataruntime.ServingRuntime) {
+	t.Helper()
 	policy := receiptSnapshotPolicyFromHeader(t, frames[0].GetHeader())
 	dir := t.TempDir()
 	configureGraph := func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
@@ -49,7 +60,7 @@ func newReceiptSnapshotInstallerFixture(
 		ConfigureGraph:  configureGraph,
 		NodeID:          hlc.NodeID{0x71},
 		Now:             policy.ClockHighWater,
-		BaselineCodec:   ReceiptBaselineCodec{},
+		BaselineCodec:   codec,
 	}
 	runtime, err := dataruntime.OpenReceiptDatabase(t.Context(), config, true)
 	if err != nil {
@@ -176,6 +187,190 @@ type receiptInstallTargetFunc func(context.Context, dataruntime.ReceiptWholeStat
 
 func (f receiptInstallTargetFunc) InstallOwnedReceiptBaseline(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
 	return f(ctx, capture)
+}
+
+type receiptSnapshotSelectionCodec struct {
+	ReceiptBaselineCodec
+	afterGraph func(context.Context, *graphstore.Generation) error
+}
+
+func (c receiptSnapshotSelectionCodec) StageReceiptBaselineCapture(
+	ctx context.Context,
+	capture dataruntime.ReceiptWholeStateCapture,
+	ownership dataruntime.ReceiptBaselineGraphOwnership,
+	config mutationreceipt.Config,
+	ttl time.Duration,
+	configureGraph func(*graphcache.GraphCache[string, *pb.Vertex]) error,
+) (*dataruntime.ReceiptBaselineCandidate, []*pb.SnapshotResponse, error) {
+	candidate, frames, err := c.ReceiptBaselineCodec.StageReceiptBaselineCapture(ctx, capture, ownership, config, ttl, configureGraph)
+	if err != nil {
+		return nil, nil, err
+	}
+	prepare := candidate.PrepareGraph
+	if capture.GraphSource == nil || prepare == nil || candidate.Graph != nil {
+		return nil, nil, errors.New("test expected sealed direct native graph staging")
+	}
+	candidate.PrepareGraph = func(ctx context.Context, target *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], error) {
+		graph, err := prepare(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.afterGraph(ctx, target); err != nil {
+			return nil, err
+		}
+		return graph, nil
+	}
+	return candidate, frames, nil
+}
+
+func TestReceiptSnapshotStreamedRowsRejectSelectionDriftAndReopen(t *testing.T) {
+	ctx := t.Context()
+	frames, _ := receiptSnapshotCollectorFixtureWithRetired(t)
+	policy := receiptSnapshotPolicyFromHeader(t, frames[0].GetHeader())
+	expected, err := dataruntime.DecodeReceiptSnapshotFrames(frames, policy, receiptSnapshotRetiredConfig(policy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	drift := true
+	var stages int
+	codec := receiptSnapshotSelectionCodec{afterGraph: func(ctx context.Context, target *graphstore.Generation) error {
+		stages++
+		if !drift {
+			return nil
+		}
+		// Advance the active revision after the hidden graph was verified,
+		// without changing its graph, receipt ledger, or relay state.
+		return target.Database().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+			return rows.DeleteVertex(writer, gen, "absent-in-both-cuts")
+		})
+	}}
+	installer, runtime := newReceiptSnapshotInstallerWithCodec(t, frames, receiptSnapshotCollectorLimits(), codec)
+	config := dataruntime.ReceiptDatabaseConfig{
+		Path: filepath.Join(installer.collector.config.TempDir, "graph"), Receipt: policy,
+		NamespaceFormat: frames[0].GetHeader().GetNamespaceFormat(),
+		Log:             mutationlog.Options{Capacity: 8, SubscriberBuffer: 2}, DefaultTTL: time.Hour,
+		ConfigureGraph: func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+			graphcache.EnablePrefixIndex(graph)
+			return nil
+		},
+		NodeID: hlc.NodeID{0x71}, Now: policy.ClockHighWater, BaselineCodec: codec,
+	}
+	reopen := func() *dataruntime.ServingRuntime {
+		t.Helper()
+		r, err := dataruntime.OpenReceiptDatabase(ctx, config, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := r.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := r.CertifyInstallation(r.Executor().WithTombstoneTTL(time.Hour), r.Replication()); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	check := func(runtime *dataruntime.ServingRuntime, published bool) {
+		t.Helper()
+		if _, _, found := runtime.GraphCache().GetEdgeDetail("tail", "head"); found != published {
+			t.Fatalf("Graph published=%t, want %t", found, published)
+		}
+		source, err := runtime.Executor().ReceiptWholeStateSource()
+		if err != nil {
+			t.Fatal(err)
+		}
+		capture, err := source.Capture(ctx, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if published {
+			if !equalReceiptSnapshotState(capture.Receipts, expected.Receipts) ||
+				!reflect.DeepEqual(capture.Retired, expected.Retired) || !slices.Equal(capture.Origins, expected.Origins) {
+				t.Fatalf("selected receipt, retired or origin rows differ: %+v", capture)
+			}
+		} else if len(capture.Receipts.Receipts) != 0 || len(capture.Retired.Epochs) != 0 || len(capture.Origins) != 0 {
+			t.Fatalf("failed selection changed receipt cut: %+v", capture)
+		}
+	}
+	install := func(runtime *dataruntime.ServingRuntime) (replication.SnapshotInstallResult, error) {
+		installer.target = runtime.Executor()
+		return installer.Install(ctx, &receiptSnapshotTestStream{frames: frames, current: -1})
+	}
+	if result, err := install(runtime); err == nil || !strings.Contains(err.Error(), "state drifted after 3 attempts") ||
+		result.Header != nil || stages != 3 {
+		t.Fatalf("native stale selection = %+v/%v, stages=%d", result, err, stages)
+	}
+	check(runtime, false)
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime = reopen()
+	check(runtime, false)
+	drift = false
+	if result, err := install(runtime); err != nil || result.Header == nil || stages != 4 {
+		t.Fatalf("native selection retry = %+v/%v, stages=%d", result, err, stages)
+	}
+	check(runtime, true)
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime = reopen()
+	check(runtime, true)
+	if result, err := install(runtime); err != nil || result.Header == nil || stages != 5 {
+		t.Fatalf("native replacement over exact existing receipt cut = %+v/%v, stages=%d", result, err, stages)
+	}
+	check(runtime, true)
+}
+
+func TestReceiptSnapshotStreamedRowsVerifySealAfterLastReceipt(t *testing.T) {
+	frames, _ := receiptSnapshotCollectorFixtureWithRetired(t)
+	installer, _ := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
+	installer.target = receiptInstallTargetFunc(func(context.Context, dataruntime.ReceiptWholeStateCapture) error {
+		t.Fatal("receipt rows escaped before the spool was verified")
+		return nil
+	})
+	stream := &receiptSnapshotTestStream{frames: frames, current: -1, before: func(index int) {
+		if index != len(frames) {
+			return
+		}
+		paths, err := filepath.Glob(filepath.Join(installer.collector.config.TempDir, ".lantern-receipt-snapshot-*.stream"))
+		if err != nil || len(paths) != 1 {
+			t.Fatalf("private spool = %v/%v", paths, err)
+		}
+		file, err := os.OpenFile(paths[0], os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := file.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		info, err := file.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var last [1]byte
+		if _, err := file.ReadAt(last[:], info.Size()-1); err != nil {
+			t.Fatal(err)
+		}
+		last[0] ^= 1
+		if _, err := file.WriteAt(last[:], info.Size()-1); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if result, err := installer.Install(t.Context(), stream); err == nil || !strings.Contains(err.Error(), "canonical spool changed after validation") ||
+		result.Header != nil {
+		t.Fatalf("modified suffix after receipt rows = %+v/%v", result, err)
+	}
+	if paths, err := filepath.Glob(filepath.Join(installer.collector.config.TempDir, ".lantern-receipt-snapshot-*.stream")); err != nil || len(paths) != 0 {
+		t.Fatalf("rejected stream left spools: %v/%v", paths, err)
+	}
 }
 
 func TestReceiptSnapshotInstallerKeepsOneRewindableSpoolThroughTargetStaging(t *testing.T) {

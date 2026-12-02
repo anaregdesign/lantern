@@ -16,7 +16,6 @@ import (
 )
 
 var errStoredEdgeAddNeedsOwner = errors.New("graphcache: pending Edge Add requires its original row owner")
-var errExpiredStoredEdgeAddPreimage = errors.New("graphcache: owned Edge Add requires a live Source preimage")
 
 type storedEdgeAddOwnership struct {
 	isolated atomic.Bool
@@ -32,13 +31,16 @@ type StoredEdgeAddOwner[S comparable, T any] struct {
 	appliedAt time.Time
 	token     *storedEdgeAddOwnership
 	buckets   []ownedStoredEdgeAppend[S]
+	endpoints map[S]time.Time
 }
 
 type ownedStoredEdgeAppend[S comparable] struct {
 	key          graphstore.EdgeKey[S]
 	header       graphstore.Edge
 	rows         []storedEdgeAppendSource
+	pruneDigest  *graphstore.ExpiredSourceDigest
 	sharedHeader bool
+	edgeOnly     bool
 }
 
 // StoredEdgeAddOwner returns the exact runtime row owner, when available.
@@ -65,11 +67,11 @@ func (o *StoredEdgeAddOwner[S, T]) RequiresIsolatedStorage() bool {
 
 // WALOnly reports whether the original accepted outcomes need no graph rows.
 func (o *StoredEdgeAddOwner[S, T]) WALOnly() bool {
-	return o != nil && len(o.buckets) == 0
+	return o != nil && len(o.buckets) == 0 && len(o.endpoints) == 0
 }
 
 func (r *pendingStoredEdgeReader[S, T]) requiresOwnedStorage() bool {
-	if r.resetPending {
+	if r.resetPending || r.expiryOwner != nil {
 		return true
 	}
 	for _, row := range r.sources {
@@ -80,14 +82,27 @@ func (r *pendingStoredEdgeReader[S, T]) requiresOwnedStorage() bool {
 	return false
 }
 
-// captureStoredEdgeAddOwner tags explicit Source appends that own no
-// endpoint, reset or expiry effects. A new bucket can share its empty header
-// only after proving complete physical absence and committed endpoints.
+// captureStoredEdgeAddOwner tags explicit Source appends without reset or
+// expiry edits. A newly created implicit Vertex can be owned independently
+// when its physical preimage is absent and its original deadline is retained.
 func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
+	var endpoints map[S]time.Time
 	if len(s.vertex.keys) != 0 {
-		return
+		endpoints = make(map[S]time.Time, len(s.vertex.keys))
+		for _, key := range s.vertex.keys {
+			_, expiry, present, cold := s.cache.vertices.PeekResident(key)
+			if !s.storedAppend.newEndpoints[key] || s.vertex.slots[key].present || !present || cold ||
+				!cache.IsLiveAt(expiry, s.storedAppend.appliedAt) || s.cache.vertexHLC[key] != (hlc.Timestamp{}) ||
+				s.cache.vertexCausalBarriers[key] != (hlc.Timestamp{}) || s.cache.vertexTombstones[key].ts != (hlc.Timestamp{}) {
+				return
+			}
+			endpoints[key] = expiry
+		}
 	}
 	if len(s.storedAppend.buckets) == 0 {
+		if len(endpoints) != 0 {
+			return
+		}
 		s.storedOwner = newNoRowStoredEdgeAddOwner[S, T]()
 		return
 	}
@@ -97,13 +112,24 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 			slices.ContainsFunc(bucket.sources, func(row storedEdgeAppendSource) bool { return row.before != nil }) {
 			return
 		}
+		if bucket.create {
+			for _, key := range [...]S{bucket.plan.key.Tail, bucket.plan.key.Head} {
+				if _, owned := endpoints[key]; owned {
+					continue
+				}
+				if !s.storedAppend.endpoints[key] || !s.cache.vertices.HasAt(key, s.storedAppend.appliedAt) {
+					return
+				}
+			}
+		}
 		createsSharedHeader = createsSharedHeader || bucket.create
 	}
 	token := &storedEdgeAddOwnership{}
 	// A mixed owner must keep every bucket repairable from its first
 	// rejection. A later peer may touch only one member of its row group.
-	token.isolated.Store(createsSharedHeader || len(s.storedAppend.buckets) > 1)
+	token.isolated.Store(createsSharedHeader || len(s.storedAppend.buckets) > 1 || len(endpoints) != 0)
 	s.storedOwner = s.newStoredEdgeAddOwner(token)
+	s.storedOwner.endpoints = endpoints
 }
 
 func (s *stagedEdgeAdd[S, T]) newStoredEdgeAddOwner(token *storedEdgeAddOwnership) *StoredEdgeAddOwner[S, T] {
@@ -116,7 +142,8 @@ func (s *stagedEdgeAdd[S, T]) newStoredEdgeAddOwner(token *storedEdgeAddOwnershi
 			bucket.sources[i].owner = token
 		}
 		owner.buckets = append(owner.buckets, ownedStoredEdgeAppend[S]{
-			key: graphstore.EdgeKey[S](bucket.plan.key), header: bucket.header, rows: bucket.sources, sharedHeader: bucket.sharedHeader,
+			key: graphstore.EdgeKey[S](bucket.plan.key), header: bucket.header, rows: bucket.sources,
+			pruneDigest: bucket.pruneDigest, sharedHeader: bucket.sharedHeader, edgeOnly: bucket.edgeOnly,
 		})
 	}
 	return owner
@@ -174,22 +201,25 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppendOverPending(ctx context.Contex
 	token := &storedEdgeAddOwnership{}
 	results := make(EdgeAddOutcomes, len(items))
 	for _, key := range order {
-		for _, endpoint := range [...]S{key.Tail, key.Head} {
-			if appendPlan.endpoints[endpoint] {
-				continue
-			}
-			if !c.vertices.HasAt(endpoint, now) {
-				return nil
-			}
-			live, err := store.rows.HasVertexAt(view.Rows(), endpoint, now)
-			if err != nil || !live {
-				return err
-			}
-			appendPlan.endpoints[endpoint] = true
-		}
 		slots := grouped[key]
+		edgeOnly := !slices.ContainsFunc(slots, func(index int) bool { return !items[index].NoEndpointCreation })
+		if !edgeOnly {
+			for _, endpoint := range [...]S{key.Tail, key.Head} {
+				if appendPlan.endpoints[endpoint] {
+					continue
+				}
+				if !c.vertices.HasAt(endpoint, now) {
+					return nil
+				}
+				live, err := store.rows.HasVertexAt(view.Rows(), endpoint, now)
+				if err != nil || !live {
+					return err
+				}
+				appendPlan.endpoints[endpoint] = true
+			}
+		}
 		bucketResults := make(EdgeAddOutcomes, len(slots))
-		bucket, err := c.planScopedEdgeAppendBucket(ctx, view, key, items, slots, bucketResults, token, stamp, now)
+		bucket, err := c.planScopedEdgeAppendBucket(ctx, view, key, items, slots, bucketResults, token, stamp, now, edgeOnly)
 		if err != nil || bucket == nil {
 			return err
 		}
@@ -213,39 +243,63 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppendOverPending(ctx context.Contex
 
 // A nonnil bucket with no Sources conveys a proven result without any graph
 // edits. Nil declines this group and therefore the entire original request.
-func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view *graphstore.ReadView, key graphstore.EdgeKey[S], items []EdgeItem[S], slots []int, results EdgeAddOutcomes, token *storedEdgeAddOwnership, stamp hlc.Timestamp, now time.Time) (*storedEdgeAppendBucket[S], error) {
+func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view *graphstore.ReadView, key graphstore.EdgeKey[S], items []EdgeItem[S], slots []int, results EdgeAddOutcomes, token *storedEdgeAddOwnership, stamp hlc.Timestamp, now time.Time, edgeOnly bool) (*storedEdgeAppendBucket[S], error) {
 	before := c.edges.bucket(key.Tail, key.Head)
-	if before == nil {
-		return nil, nil
-	}
-	before.mu.Lock()
-	defer before.mu.Unlock()
-	if !before.cold || before.storedSummaryInvalid || !cache.IsLiveAt(before.stored.Earliest, now) {
-		return nil, nil
-	}
 	store := c.storage
-	header := graphstore.Edge{HLC: before.lastHLC, LastOrdinal: before.lastOrdinal}
-	pending, dirty := before.reader.(*pendingStoredEdgeReader[S, T])
-	if dirty {
-		if pending.pruneExpired || pending.reset != nil || pending.header != header ||
-			len(pending.sources) == 0 || len(pending.sources) != len(before.changes) {
+	var storedSummary graph.EdgeSummary
+	var changes sourceChanges
+	var header graphstore.Edge
+	var pending *pendingStoredEdgeReader[S, T]
+	var dirty bool
+	plan := &stagedEdgeAddPlan[S]{key: EdgeKey[S](key), before: before}
+	if before == nil {
+		// An already accepted protected peer Add owns no Vertex rows,
+		// even when another pending Add created one of its endpoints.
+		if !edgeOnly {
 			return nil, nil
 		}
-		if view.Lineage() != pending.lineage {
-			return nil, graphstore.ErrGenerationChanged
+		pending = &pendingStoredEdgeReader[S, T]{
+			base:    &storedEdgeReader[S, T]{store: store, key: key},
+			lineage: view.Lineage(), created: true, sharedHeader: true,
 		}
 	} else {
-		base, ok := before.reader.(*storedEdgeReader[S, T])
-		if !ok || len(before.changes) != 0 {
+		before.mu.Lock()
+		defer before.mu.Unlock()
+		if !before.cold || before.storedSummaryInvalid {
 			return nil, nil
 		}
-		pending = &pendingStoredEdgeReader[S, T]{base: base, lineage: view.Lineage(), header: header}
+		storedSummary, changes = before.stored, before.changes
+		header = graphstore.Edge{HLC: before.lastHLC, LastOrdinal: before.lastOrdinal}
+		pending, dirty = before.reader.(*pendingStoredEdgeReader[S, T])
+		if dirty {
+			if pending.pruneExpired || pending.reset != nil || pending.header != header ||
+				len(pending.sources) == 0 || len(pending.sources) != len(changes) {
+				return nil, nil
+			}
+			if view.Lineage() != pending.lineage {
+				return nil, graphstore.ErrGenerationChanged
+			}
+		} else {
+			base, ok := before.reader.(*storedEdgeReader[S, T])
+			if !ok || len(changes) != 0 {
+				return nil, nil
+			}
+			pending = &pendingStoredEdgeReader[S, T]{base: base, lineage: view.Lineage(), header: header}
+		}
+		tailID, headID, found := c.edges.lookupIDs(key.Tail, key.Head)
+		if !found {
+			return nil, fmt.Errorf("%w: owned Edge Add dictionary drift", graphstore.ErrInvalidRow)
+		}
+		plan.tailID, plan.headID = tailID, headID
 	}
 	if pending.base.store != store || pending.base.key != key {
 		return nil, nil
 	}
 	rows := store.rows
 	committed, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+	if err == nil && present && before == nil {
+		return nil, fmt.Errorf("%w: committed Edge Add has no projection", graphstore.ErrInvalidRow)
+	}
 	if err != nil || present && committed != header || !present && !pending.created {
 		return nil, err
 	}
@@ -266,7 +320,7 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 		return nil, nil
 	}
 	for _, row := range pending.sources {
-		change, exists := before.changes[row.ID]
+		change, exists := changes[row.ID]
 		if row.owner == nil || row.before != nil || !exists || change.deleted || !row.Source.Equal(change.source) ||
 			!cache.IsLiveAt(row.Source.Expiration, now) {
 			return nil, nil
@@ -299,7 +353,7 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 		if effect != appendSource {
 			return nil, nil
 		}
-		if _, pendingDuplicate := before.changes[id]; pendingDuplicate {
+		if _, pendingDuplicate := changes[id]; pendingDuplicate {
 			continue
 		}
 		if _, requestDuplicate := selected[id]; requestDuplicate {
@@ -309,11 +363,12 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 		if err != nil {
 			return nil, err
 		}
+		var replaced *graphstore.Source
 		if found {
-			if !cache.IsLiveAt(old.Expiration, now) {
-				return nil, nil
+			if cache.IsLiveAt(old.Expiration, now) {
+				continue
 			}
-			continue
+			replaced = &old
 		}
 		results[i].Accepted = true
 		if !cache.IsLiveAt(item.Expiration, now) {
@@ -324,7 +379,7 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			SourceEntry: graphstore.SourceEntry{
 				ID: id, Source: graphstore.Source{HLC: stamp, Weight: item.Weight, Expiration: item.Expiration},
 			},
-			requestIndex: i, owner: token,
+			requestIndex: i, owner: token, before: replaced,
 		})
 	}
 	owned := pending.sources
@@ -342,43 +397,53 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			return compareStoredAppendSources(a, b)
 		})
 	}
-	summary := before.stored
-	if dirty && len(added) == 0 && view.Generation == pending.generation && view.Revision == pending.revision {
+	summary := storedSummary
+	var expired bool
+	if dirty && len(added) == 0 && cache.IsLiveAt(summary.Earliest, now) &&
+		view.Generation == pending.generation && view.Revision == pending.revision {
 		for i := range results {
 			results[i].Effective = summary.Weight
 		}
 	} else {
-		summary, err = foldOwnedEdgeAppend(ctx, rows, view, key, header, present, owned, token, results, now)
-		if errors.Is(err, errExpiredStoredEdgeAddPreimage) {
-			return nil, nil
-		}
+		summary, expired, err = foldOwnedEdgeAppend(ctx, rows, view, key, header, present, owned, token, results, now)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	if len(added) == 0 {
+		if before == nil || expired {
+			// The Server scopes graph effects by accepted Add slots.
+			// An empty header or an independent prune needs its own owner.
+			return nil, nil
+		}
 		return &storedEdgeAppendBucket[S]{}, nil
 	}
-	tailID, headID, found := c.edges.lookupIDs(key.Tail, key.Head)
-	if !found {
-		return nil, fmt.Errorf("%w: owned Edge Add dictionary drift", graphstore.ErrInvalidRow)
+	var prune *graphstore.ExpiredSourceDigest
+	if expired {
+		digest, err := rows.WalkExpiredEdgeSources(ctx, view.Snapshot, view.Generation, key, now, nil)
+		if err != nil {
+			return nil, err
+		}
+		prune = &digest
 	}
 	after := newStoredWeight(header, summary)
 	next := *pending
 	next.generation, next.revision, next.appliedAt, next.sources = view.Generation, view.Revision, now, owned
 	next.created = !present
+	if prune != nil {
+		next.pruneExpired, next.expiryOwner = true, token
+	}
 	after.reader = &next
 	after.cold = true
 	after.changes = make(sourceChanges, len(owned))
 	for _, row := range owned {
 		after.changes[row.ID] = sourceChange{source: row.Source}
 	}
-	plan := &stagedEdgeAddPlan[S]{
-		key: EdgeKey[S](key), tailID: tailID, headID: headID, before: before, after: after,
-	}
+	plan.after = after
 	return &storedEdgeAppendBucket[S]{
-		plan: plan, header: header, present: present, create: !present, sharedHeader: !present, sources: added,
+		plan: plan, header: header, present: present, create: !present, sharedHeader: !present,
+		edgeOnly: edgeOnly, sources: added, pruneDigest: prune,
 	}, nil
 }
 
@@ -389,12 +454,10 @@ func edgeAddFloorFree(state causalState) bool {
 // foldOwnedEdgeAppend gives each input its request-prefix weight in the
 // canonical Source order. Previous owners and committed Sources are visible in
 // every prefix. Future inputs in this request are excluded.
-func foldOwnedEdgeAppend[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], header graphstore.Edge, present bool, sources []storedEdgeAppendSource, owner *storedEdgeAddOwnership, results EdgeAddOutcomes, now time.Time) (graph.EdgeSummary, error) {
+func foldOwnedEdgeAppend[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], header graphstore.Edge, present bool, sources []storedEdgeAppendSource, owner *storedEdgeAddOwnership, results EdgeAddOutcomes, now time.Time) (graph.EdgeSummary, bool, error) {
 	var summary graph.EdgeSummary
+	expired := false
 	accumulate := func(id graphstore.SourceID, row graphstore.Source, firstResult int) error {
-		if !cache.IsLiveAt(row.Expiration, now) {
-			return errExpiredStoredEdgeAddPreimage
-		}
 		for i := firstResult; i < len(results)-1; i++ {
 			results[i].Effective += row.Weight
 		}
@@ -410,9 +473,15 @@ func foldOwnedEdgeAppend[S comparable, T any](ctx context.Context, rows *graphst
 	}
 	var err error
 	if present {
-		err = mergeStoredEdgeAppendSources(ctx, rows, view, key, header, sources, time.Time{},
-			func(id graphstore.SourceID, row graphstore.Source) error { return accumulate(id, row, 0) },
-			accumulatePending)
+		err = mergeStoredEdgeSources(ctx, sources, func(visit func(graphstore.SourceID, graphstore.Source) error) error {
+			return rows.VisitOrderedEdgeSources(ctx, view, key, header, func(id graphstore.SourceID, row graphstore.Source) error {
+				if !cache.IsLiveAt(row.Expiration, now) {
+					expired = true
+					return nil
+				}
+				return visit(id, row)
+			})
+		}, func(id graphstore.SourceID, row graphstore.Source) error { return accumulate(id, row, 0) }, accumulatePending)
 	} else {
 		for _, row := range sources {
 			if err = accumulatePending(row); err != nil {
@@ -422,12 +491,12 @@ func foldOwnedEdgeAppend[S comparable, T any](ctx context.Context, rows *graphst
 	}
 
 	results[len(results)-1].Effective = summary.Weight
-	return summary, err
+	return summary, expired, err
 }
 
 // StoreRows repairs this accepted operation against its current applied
-// identity and the corresponding pinned physical preimage. It never writes
-// another Source, endpoint, or floor.
+// identity and the corresponding pinned physical preimage. It writes only
+// the owned Sources and any certified new implicit Vertex rows.
 func (o *StoredEdgeAddOwner[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, _ StorageKeys[S]) error {
 	if !o.RequiresIsolatedStorage() {
 		return errStoredEdgeAddNeedsOwner
@@ -458,8 +527,37 @@ func (o *StoredEdgeAddOwner[S, T]) StoreRows(ctx context.Context, rows *graphsto
 				return err
 			}
 		}
-		return nil
+		return o.storeImplicitEndpoints(ctx, rows, view, batch)
 	})
+}
+
+func (o *StoredEdgeAddOwner[S, T]) storeImplicitEndpoints(
+	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, batch graphstore.Writer,
+) error {
+	for key, deadline := range o.endpoints {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, expiry, applied, cold := o.cache.vertices.PeekResident(key)
+		if !applied || cold || !expiry.Equal(deadline) || o.cache.vertexHLC[key] != (hlc.Timestamp{}) ||
+			o.cache.vertexCausalBarriers[key] != (hlc.Timestamp{}) || o.cache.vertexTombstones[key].ts != (hlc.Timestamp{}) {
+			return errStoredEdgeAddNeedsOwner
+		}
+		if _, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key); err != nil {
+			return err
+		} else if found {
+			return errStoredEdgeAddNeedsOwner
+		}
+		if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil {
+			return err
+		} else if found {
+			return errStoredEdgeAddNeedsOwner
+		}
+		if err := rows.PutVertex(batch, view.Generation, key, graphstore.Vertex[T]{Expiration: deadline}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, batch graphstore.Writer, ownedBucket ownedStoredEdgeAppend[S]) error {
@@ -481,7 +579,7 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 			owned++
 		}
 	}
-	if owned != len(ownedBucket.rows) {
+	if owned != len(ownedBucket.rows) || ownedBucket.pruneDigest != nil && pending.expiryOwner != o.token {
 		return errStoredEdgeAddNeedsOwner
 	}
 	resetCommitted, createHeader := false, false
@@ -523,14 +621,24 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 		if !edgeAddFloorFree(state) {
 			return errStoredEdgeAddNeedsOwner
 		}
-		for _, endpoint := range [...]S{ownedBucket.key.Tail, ownedBucket.key.Head} {
-			live, err := rows.HasVertexAt(view.Rows(), endpoint, o.appliedAt)
-			if err != nil {
-				return err
+		if !ownedBucket.edgeOnly {
+			for _, endpoint := range [...]S{ownedBucket.key.Tail, ownedBucket.key.Head} {
+				if _, owned := o.endpoints[endpoint]; owned {
+					continue
+				}
+				live, err := rows.HasVertexAt(view.Rows(), endpoint, o.appliedAt)
+				if err != nil {
+					return err
+				}
+				if !live {
+					return errStoredEdgeAddNeedsOwner
+				}
 			}
-			if !live {
-				return errStoredEdgeAddNeedsOwner
-			}
+		}
+	}
+	if ownedBucket.pruneDigest != nil {
+		if err := stageOwnedExpiredEdgeSources(ctx, rows, snapshot, batch, generation, ownedBucket.key, o.appliedAt, *ownedBucket.pruneDigest, ownedBucket.rows); err != nil {
+			return err
 		}
 	}
 	for _, row := range ownedBucket.rows {
@@ -574,13 +682,13 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 			}
 			continue
 		}
-		if found {
-			if !actual.Equal(row.Source) {
-				return errStoredEdgeAddNeedsOwner
-			}
+		if found && actual.Equal(row.Source) {
 			continue
 		}
-		if err := rows.ReplaceSource(batch, generation, ownedBucket.key, row.ID, nil, &row.Source); err != nil {
+		if found != (row.before != nil) || found && !actual.Equal(*row.before) {
+			return errStoredEdgeAddNeedsOwner
+		}
+		if err := rows.ReplaceSource(batch, generation, ownedBucket.key, row.ID, row.before, &row.Source); err != nil {
 			return err
 		}
 	}
@@ -604,6 +712,9 @@ func (o *StoredEdgeAddOwner[S, T]) StoragePublished() {
 	for _, ownedBucket := range o.buckets {
 		o.releaseBucket(ownedBucket.key)
 	}
+	for key := range o.endpoints {
+		o.cache.vertices.ReleaseValue(key)
+	}
 }
 
 func (o *StoredEdgeAddOwner[S, T]) releaseBucket(key graphstore.EdgeKey[S]) {
@@ -621,6 +732,9 @@ func (o *StoredEdgeAddOwner[S, T]) releaseBucket(key graphstore.EdgeKey[S]) {
 	// Any acknowledged Source has a committed header. Remaining owners
 	// must now compare that header instead of allowing its absence.
 	next.created = false
+	if next.expiryOwner == o.token {
+		next.pruneExpired, next.expiryOwner = false, nil
+	}
 	next.sources = slices.DeleteFunc(slices.Clone(pending.sources), func(row storedEdgeAppendSource) bool {
 		if !o.matches(row) {
 			return false

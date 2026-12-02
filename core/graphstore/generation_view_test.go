@@ -50,6 +50,15 @@ func TestGenerationEmptyGraphAllowsOnlyEmptyIndexesAndService(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false)
+	if err := db.WithReadView(func(view *ReadView) error {
+		vertexOnly, err := view.Rows().VertexOnlyGraph(ctx)
+		if err != nil || !vertexOnly {
+			t.Fatalf("watermark-only graph excluded from Vertex staging: %t/%v", vertexOnly, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestGenerationPinBaseAndVertexOnlyGraph(t *testing.T) {

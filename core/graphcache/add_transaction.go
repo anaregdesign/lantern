@@ -80,9 +80,10 @@ func (c *GraphCache[S, T]) TryStoredEdgeAppend(ctx context.Context, items []Edge
 	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddStoredAppend)
 }
 
-// TryStoredEdgeBatchAppendOverPending stages a request on existing clean or
-// owned dirty buckets, with exact outcomes for live, duplicate and born-expired
-// inputs. Unsupported effects decline the entire request before applying it.
+// TryStoredEdgeBatchAppendOverPending stages a request on clean or owned
+// dirty buckets with exact outcomes for live, duplicate and born-expired
+// inputs. Protected peer requests can also create a header without endpoint
+// edits. Unsupported effects decline the entire request before applying it.
 func (c *GraphCache[S, T]) TryStoredEdgeBatchAppendOverPending(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeAddTransaction[S, T], error) {
 	if len(items) == 0 {
 		return nil, nil
