@@ -20,6 +20,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func certifiedSnapshotInstallerRuntime(
@@ -317,10 +318,11 @@ func TestSnapshotInstallerSelectionReceiptWithProductionDiskSearch(t *testing.T)
 			}
 		}
 	}
+	deadline := timestamppb.New(time.Now().Add(time.Hour))
 	put := func(text string, receipt *pb.MutationReceiptContext) {
 		t.Helper()
 		result, err := sender.PutVertex(ctx, &pb.PutVertexRequest{
-			Vertex:         &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: text}},
+			Vertex:         &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: text}, Expiration: deadline},
 			ReceiptContext: receipt,
 		})
 		if err != nil || result.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {

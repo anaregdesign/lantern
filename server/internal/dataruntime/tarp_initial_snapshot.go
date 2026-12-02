@@ -59,10 +59,6 @@ func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *grap
 		i.coldBase, err = live.CertifyColdVertexSnapshotBaseOverAdds(ctx, i.rows, view, i.pendingAdds)
 		return err
 	}
-	vertexOnly, err := view.Rows().VertexOnlyGraph(ctx)
-	if err != nil || vertexOnly {
-		return err
-	}
 	i.coldBase, err = live.CertifyColdVertexSnapshotBase(ctx, i.rows, view)
 	return err
 }

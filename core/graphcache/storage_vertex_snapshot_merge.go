@@ -15,11 +15,12 @@ import (
 // ordered storage projection. The serving owner keeps its revision and
 // publication fences through staging.
 type ColdVertexSnapshotBase struct {
-	db                            *graphstore.DB
-	generation, revision, lineage uint64
-	reuseDescriptors              bool
-	coveredAddReuse               *CoveredSnapshotAddReuse
-	seedAdds                      func(graphstore.Writer, uint64, time.Time) error
+	db                                *graphstore.DB
+	generation, revision, lineage     uint64
+	reuseDescriptors                  bool
+	reuseVertexReplacementDescriptors bool
+	coveredAddReuse                   *CoveredSnapshotAddReuse
+	seedAdds                          func(graphstore.Writer, uint64, time.Time) error
 }
 
 // Matches reports whether view is the exact active cut that was certified.
@@ -33,6 +34,13 @@ func (b *ColdVertexSnapshotBase) Matches(view *graphstore.ReadView) bool {
 // separately prove the entire staged Graph equals this cut.
 func (b *ColdVertexSnapshotBase) CanReuseDescriptors(view *graphstore.ReadView) bool {
 	return b.Matches(view) && b.reuseDescriptors
+}
+
+// CanReuseVertexReplacementDescriptors reports whether this active revision
+// owns every Vertex payload and clock in storage. A same-cut shape comparison
+// must separately prove that the staged rows preserve resident graph metadata.
+func (b *ColdVertexSnapshotBase) CanReuseVertexReplacementDescriptors(view *graphstore.ReadView) bool {
+	return b.Matches(view) && b.reuseVertexReplacementDescriptors
 }
 
 // CoveredAddReuse returns a checked publication stage for the certified
@@ -79,7 +87,8 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 		return nil, err
 	}
 	reuse := snapshotAddReuseCandidate(adds)
-	matches, err := c.matchesStorageGeneration(ctx, rows, view, true, adds, reuse)
+	var coldVertices bool
+	matches, err := c.matchesStorageGeneration(ctx, rows, view, true, adds, reuse, &coldVertices)
 	if err != nil || !matches {
 		return nil, err
 	}
@@ -94,10 +103,11 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	reusable := c.searchIndex == nil && c.storage.expectedGeneration == 0
+	reusable := c.searchIndex == nil && c.storage != nil && c.storage.expectedGeneration == 0
 	base := &ColdVertexSnapshotBase{
 		db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage(),
-		reuseDescriptors: reusable && len(adds) == 0,
+		reuseDescriptors:                  reusable && len(adds) == 0,
+		reuseVertexReplacementDescriptors: reusable && len(adds) == 0 && coldVertices && c.hasReusableVertexStorageLocked(),
 	}
 	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
 		base.coveredAddReuse = &CoveredSnapshotAddReuse{

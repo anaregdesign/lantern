@@ -202,6 +202,7 @@ type preparedTarpGraphSnapshot struct {
 	watermarks            *graphSnapshotWatermarks
 	graph                 *graphcache.GraphCache[string, *pb.Vertex]
 	reuseGraphDescriptors bool
+	vertexReplacementBase *graphcache.ColdVertexSnapshotBase
 	coveredAddReuse       *graphcache.CoveredSnapshotAddReuse
 	beginAddedSourceReuse func() (func(bool), error)
 	pendingAdds           snapshotAddOwners
@@ -248,6 +249,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	var coveredAddReuse *graphcache.CoveredSnapshotAddReuse
 	var insertions *graphstore.GraphSourceInsertions
 	compareAddedSources := false
+	var compareVertexReplacement func(*graphstore.ReadView, graphstore.GenerationRows) (bool, error)
 	if initial != nil {
 		var err error
 		compareGraph, coveredAddReuse, err = initial.canReuseProjection(ctx)
@@ -263,6 +265,18 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		if err != nil {
 			return nil, err
 		}
+		if compareGraph && initial.vertexMerge != nil && insertions == nil && len(initial.pendingAdds) == 0 {
+			compareVertexReplacement = func(active *graphstore.ReadView, staged graphstore.GenerationRows) (bool, error) {
+				if !initial.coldBase.CanReuseVertexReplacementDescriptors(active) {
+					return false, nil
+				}
+				matches, err := initial.rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, initial.at)
+				if err != nil {
+					return false, s.vertexReplacementProbeError(ctx, err)
+				}
+				return matches, nil
+			}
+		}
 	}
 	s.replicationCutMu.RLock()
 	var watermarks *graphSnapshotWatermarks
@@ -274,7 +288,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err := stageTarpOrigins(ctx, target, sortedOriginStates(origins)); err != nil {
 		return nil, err
 	}
-	base, err := s.runtime.tarp.inspectSnapshotGraph(ctx, target, compareGraph, insertions)
+	base, err := s.runtime.tarp.inspectSnapshotGraph(ctx, target, compareGraph, insertions, compareVertexReplacement)
 	if err != nil {
 		return nil, err
 	}
@@ -286,16 +300,21 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		}
 		base.equalGraph = prepared.beginAddedSourceReuse != nil
 	}
-	prepared.reuseGraphDescriptors = base.equalGraph
+	prepared.reuseGraphDescriptors = base.equalGraph || base.replacesVertices
 	if base.equalGraph {
 		prepared.coveredAddReuse = coveredAddReuse
 	}
 	if initial != nil {
+		if base.replacesVertices {
+			prepared.vertexReplacementBase = initial.coldBase
+		}
 		if initial.graph == nil && !base.equalGraph {
 			initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()
-			initial.searchIndexErr, err = initial.graph.RestoreStagedGraphOnlyStorage(ctx, initial.rows, target, initial.at)
-			if err != nil {
-				return nil, err
+			if !base.replacesVertices {
+				initial.searchIndexErr, err = initial.graph.RestoreStagedGraphOnlyStorage(ctx, initial.rows, target, initial.at)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 		prepared.graph = initial.graph
@@ -353,7 +372,14 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 	if prepared.graph != nil {
 		s.runtime.configureCandidateOperationalPolicy(prepared.graph)
 		var err error
-		graphStage, err = s.runtime.graph.BeginWholeStateInstall(prepared.graph)
+		if prepared.vertexReplacementBase == nil {
+			graphStage, err = s.runtime.graph.BeginWholeStateInstall(prepared.graph)
+		} else {
+			graphStage, err = s.runtime.graph.BeginVertexReplacementStorageGenerationInstall(prepared.graph, prepared.vertexReplacementBase)
+		}
+		if errors.Is(err, graphstore.ErrGenerationChanged) {
+			return publicationGapError()
+		}
 		if err != nil {
 			return err
 		}
@@ -477,18 +503,22 @@ func verifySnapshotPendingSource(ctx context.Context, snap *tarp.Snapshot, gener
 }
 
 type tarpSnapshotBase struct {
-	generation  uint64
-	relay       tarpRelayCut
-	graphDigest [32]byte
-	equalGraph  bool
+	generation       uint64
+	relay            tarpRelayCut
+	graphDigest      [32]byte
+	equalGraph       bool
+	replacesVertices bool
 }
 
 // Both native installers validate the staged graph and its active relay base
 // on one physical Snapshot. Graph-only installs also hash the staged rows.
 // Receipt installs bind their independently verified combined baseline digest.
-func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore.Generation, compareGraph bool, inserts *graphstore.GraphSourceInsertions) (tarpSnapshotBase, error) {
+func (r *tarpRelay) inspectSnapshotGraph(
+	ctx context.Context, target *graphstore.Generation, compareGraph bool, inserts *graphstore.GraphSourceInsertions,
+	compareVertexReplacement func(*graphstore.ReadView, graphstore.GenerationRows) (bool, error),
+) (tarpSnapshotBase, error) {
 	var base tarpSnapshotBase
-	err := target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
+	inspect := func(active, staged graphstore.GenerationRows) error {
 		base.generation = active.ID()
 		raw, err := active.ServiceRecord(tarpRelayManifest)
 		if err != nil {
@@ -511,6 +541,18 @@ func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore
 			}
 			base.graphDigest, base.equalGraph, err = tarpGenerationDigest(ctx, staged, base.relay.digest, compare, inserts)
 		}
+		return err
+	}
+	if compareVertexReplacement == nil {
+		err := target.Inspect(ctx, inspect)
+		return base, err
+	}
+	err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
+		if err := inspect(active.Rows(), staged); err != nil || base.equalGraph {
+			return err
+		}
+		var err error
+		base.replacesVertices, err = compareVertexReplacement(active, staged)
 		return err
 	})
 	return base, err
@@ -650,8 +692,9 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 }
 
 type receiptGraphReuse struct {
-	base    *graphcache.ColdVertexSnapshotBase
-	appends *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
+	base             *graphcache.ColdVertexSnapshotBase
+	appends          *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
+	replacesVertices bool
 }
 
 // reusableReceiptGraph compares and certifies the prepared Graph on one
@@ -673,10 +716,21 @@ func (s *Executor) reusableReceiptGraph(
 			matches, err = staged.EqualGraph(ctx, active.Rows())
 		}
 		if err != nil {
-			return s.receiptGraphReuseProbeError(ctx, err)
+			return s.snapshotGraphReuseProbeError(ctx, err)
 		}
+		var replacesVertices bool
 		if !matches {
-			return nil
+			if s.namespaceFormat != "" {
+				counts, replacesVertices, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, at)
+			} else {
+				replacesVertices, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
+			}
+			if err != nil {
+				return s.vertexReplacementProbeError(ctx, err)
+			}
+			if !replacesVertices {
+				return nil
+			}
 		}
 		// Reuse skips detached recovery, so its staged metadata must
 		// pass on the same pinned cut.
@@ -685,22 +739,21 @@ func (s *Executor) reusableReceiptGraph(
 		}
 		certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, active)
 		if err != nil {
-			return s.receiptGraphReuseProbeError(ctx, err)
+			return s.snapshotGraphReuseProbeError(ctx, err)
 		}
-		if !certified.CanReuseDescriptors(active) {
+		if !certified.CanReuseDescriptors(active) ||
+			replacesVertices && !certified.CanReuseVertexReplacementDescriptors(active) {
 			return nil
 		}
-		if len(counts) == 0 {
-			reused = &receiptGraphReuse{base: certified}
-			return nil
+		reuse := &receiptGraphReuse{base: certified, replacesVertices: replacesVertices}
+		if len(counts) != 0 {
+			appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), rows.Recovery(staged), counts, at)
+			if err != nil || appends == nil {
+				return err
+			}
+			reuse.appends = appends
 		}
-		appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), rows.Recovery(staged), counts, at)
-		if err != nil {
-			return err
-		}
-		if appends != nil {
-			reused = &receiptGraphReuse{base: certified, appends: appends}
-		}
+		reused = reuse
 		return nil
 	})
 	if err == graphstore.ErrGenerationChanged {
@@ -715,10 +768,20 @@ func (s *Executor) reusableReceiptGraph(
 	return reused, nil
 }
 
+func (s *Executor) vertexReplacementProbeError(ctx context.Context, err error) error {
+	if errors.Is(err, graphstore.ErrInvalidRow) && !errors.Is(err, tarp.ErrUnhealthy) &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// The optional comparison can encounter malformed active
+		// rows which a valid detached replacement can repair.
+		return ctx.Err()
+	}
+	return s.snapshotGraphReuseProbeError(ctx, err)
+}
+
 // A localized sealed DATA read failure can disqualify the optional reuse
 // proof without fencing the database. The caller still has to complete
 // normal detached recovery of every required staged row before selection.
-func (s *Executor) receiptGraphReuseProbeError(ctx context.Context, err error) error {
+func (s *Executor) snapshotGraphReuseProbeError(ctx context.Context, err error) error {
 	if !errors.Is(err, tarp.ErrDataUnavailable) || errors.Is(err, tarp.ErrUnhealthy) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
@@ -757,7 +820,7 @@ type tarpReceiptInstall struct {
 
 func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker, release func(mutationlog.Entry)) error {
 	r := s.runtime.tarp
-	base, err := r.inspectSnapshotGraph(ctx, stage.target, false, nil)
+	base, err := r.inspectSnapshotGraph(ctx, stage.target, false, nil, nil)
 	if err != nil {
 		if errors.Is(err, graphstore.ErrInvalidRow) || ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			// The hidden image was rejected before attempting the marker.

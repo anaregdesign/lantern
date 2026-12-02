@@ -218,6 +218,114 @@ func TestImplicitPeerEdgeWaitsForPendingVertexEndpoint(t *testing.T) {
 	}
 }
 
+func TestGraphFirstPeerEdgeRevivalAcknowledgesOnlyItsEndpointClock(t *testing.T) {
+	for _, operation := range []string{"Add", "Put"} {
+		t.Run(operation, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				dir := t.TempDir()
+				rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+				const revived, other = "revived", "other-owner"
+				oldDeadline := time.Now().Add(time.Second)
+				original := ownedBarrierTestVertex(revived, "original")
+				original.Expiration = timestamppb.New(oldDeadline)
+				if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: original}); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := graphstorage.Rows()
+				if err != nil {
+					t.Fatal(err)
+				}
+				old, err := rt.GraphStore().Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := old.Close(); err != nil {
+						t.Error(err)
+					}
+				}()
+				before, found, err := rows.GetVertex(old.Snapshot, old.Generation, revived)
+				if err != nil || !found || before.HLC == (hlc.Timestamp{}) || rt.graph.VertexHLCCount() != 0 {
+					t.Fatalf("expected an acknowledged cold Vertex, got %+v/%t/%v", before, found, err)
+				}
+				time.Sleep(time.Until(oldDeadline))
+				at := rt.clock.Now().WallNs
+				otherOrigin, edgeOrigin := hlc.NodeID{0xb1}, hlc.NodeID{0xb2}
+				pending := &pb.Mutation{Origin: otherOrigin[:], Seq: 1, Hlc: newHLC(at, otherOrigin), Op: &pb.MutationOp{
+					Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: ownedBarrierTestVertex(other, "pending")}},
+				}}
+				deadline := time.Now().Add(time.Hour)
+				edge := &pb.Edge{Tail: revived, Head: "new-zero-clock", Weight: 9, Expiration: timestamppb.New(deadline)}
+				write := &pb.Mutation{Origin: edgeOrigin[:], Seq: 1, Hlc: newHLC(at+1, edgeOrigin), Op: &pb.MutationOp{
+					Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: edge}},
+				}}
+				if operation == "Add" {
+					write.Op.Op = &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: edge}}
+				}
+				stage := rt.tarp.stage
+				rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject graph-first WAL")}
+				rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+					if len(keys.Edges) != 0 && writer != nil {
+						t.Fatal("test requires ordinary graph-first Edge rows")
+					}
+					if err := stage(ctx, gen, snap, w, keys, writer); err != nil {
+						return err
+					}
+					return rejected
+				}
+				for _, m := range []*pb.Mutation{pending, write} {
+					if err := s.ApplyMutation(ctx, m); !errors.Is(err, rejected) {
+						t.Fatalf("expected definite WAL rejection: %v", err)
+					}
+				}
+				rt.tarp.stage = stage
+				if got := rt.graph.VertexHLCCount(); got != 2 || s.LocalSeq(edgeOrigin) != 0 || s.LocalSeq(otherOrigin) != 0 {
+					t.Fatalf("definite rejection acknowledged a Vertex clock or origin: clocks=%d", got)
+				}
+				expectRows := func(selected, unrelated bool) {
+					t.Helper()
+					if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+						row, found, err := rows.GetVertex(snap, gen, revived)
+						if err != nil || !found || row.HLC != before.HLC || selected && (row.Value != nil || !row.Expiration.Equal(deadline)) ||
+							!selected && (row.Value.GetString_() != "original" || !row.Expiration.Equal(oldDeadline)) {
+							t.Fatalf("revived durable endpoint selected=%t is %+v/%t/%v", selected, row, found, err)
+						}
+						if _, found, err := rows.GetVertex(snap, gen, other); err != nil || found != unrelated {
+							t.Fatalf("unrelated durable endpoint=%t/%v, want %t", found, err, unrelated)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				expectRows(false, false)
+				if err := s.ApplyMutation(ctx, write); err != nil || s.LocalSeq(edgeOrigin) != 1 || s.LocalSeq(otherOrigin) != 0 {
+					t.Fatalf("Edge retry = %v, origins=%d/%d", err, s.LocalSeq(edgeOrigin), s.LocalSeq(otherOrigin))
+				}
+				if got := rt.graph.VertexHLCCount(); got != 1 || rt.graph.CausalMetadataStats().VertexEntries != 2 {
+					t.Fatalf("Edge acknowledgement should drain only its warm clock, got %d, causal stats %+v", got, rt.graph.CausalMetadataStats())
+				}
+				expectRows(true, false)
+				if row, found, err := rows.GetVertex(old.Snapshot, old.Generation, revived); err != nil || !found || row.HLC != before.HLC || !row.Expiration.Equal(oldDeadline) || row.Value.GetString_() != "original" {
+					t.Fatalf("old pin changed after revival: %+v/%t/%v", row, found, err)
+				}
+				if err := s.ApplyMutation(ctx, pending); err != nil || rt.graph.VertexHLCCount() != 0 {
+					t.Fatalf("unrelated Vertex retry = %v", err)
+				}
+				if err := errors.Join(old.Close(), rt.Close()); err != nil {
+					t.Fatal(err)
+				}
+				rt, s = newStagedGraphFirstVertexRuntime(t, dir)
+				expectRows(true, true)
+				if s.LocalSeq(edgeOrigin) != 1 || s.LocalSeq(otherOrigin) != 1 || rt.graph.VertexHLCCount() != 0 {
+					t.Fatalf("reopened origins and clocks = %d/%d/%d", s.LocalSeq(edgeOrigin), s.LocalSeq(otherOrigin), rt.graph.VertexHLCCount())
+				}
+			})
+		})
+	}
+}
+
 func checkDirtyPeerEdgeWriteIsolation(t *testing.T, deleting bool) {
 	t.Helper()
 	ctx := t.Context()

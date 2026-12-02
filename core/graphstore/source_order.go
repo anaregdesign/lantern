@@ -130,6 +130,14 @@ const (
 func (r *Rows[K, V]) CompareGraphSourceAppends(
 	ctx context.Context, staged, active GenerationRows,
 ) (map[EdgeKey[K]]int, bool, error) {
+	return r.compareWithGraphSourceAppends(staged.ID(), func(inserts *GraphSourceInsertions) (bool, error) {
+		return staged.compareGraphRecords(ctx, active, inserts, nil)
+	})
+}
+
+func (r *Rows[K, V]) compareWithGraphSourceAppends(
+	generation uint64, compare func(*GraphSourceInsertions) (bool, error),
+) (map[EdgeKey[K]]int, bool, error) {
 	var counts map[EdgeKey[K]]int
 	var pending map[string]struct{}
 	var added, keyBytes int
@@ -157,7 +165,7 @@ func (r *Rows[K, V]) CompareGraphSourceAppends(
 				if err != nil {
 					return false
 				}
-				primary, err := r.sourceKey(staged.ID(), sourceFamily, key, entry.ID)
+				primary, err := r.sourceKey(generation, sourceFamily, key, entry.ID)
 				if err != nil || !bytes.Equal(primary, row.Key) {
 					return false
 				}
@@ -185,7 +193,7 @@ func (r *Rows[K, V]) CompareGraphSourceAppends(
 			}
 		},
 	}
-	matches, err := staged.compareGraphRecords(ctx, active, insertions, nil)
+	matches, err := compare(insertions)
 	if err != nil || !matches {
 		return nil, false, err
 	}

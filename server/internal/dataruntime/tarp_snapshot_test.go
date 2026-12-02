@@ -133,7 +133,7 @@ func TestReceiptGraphReuseProbeError(t *testing.T) {
 				relay.replayReadFault.Store(&tc.latched)
 			}
 			executor := &Executor{runtime: &ServingRuntime{tarp: relay}}
-			if err := executor.receiptGraphReuseProbeError(tc.ctx, tc.err); !errors.Is(err, tc.want) {
+			if err := executor.snapshotGraphReuseProbeError(tc.ctx, tc.err); !errors.Is(err, tc.want) {
 				t.Fatalf("reuse-probe error = %v, want %v", err, tc.want)
 			}
 		})

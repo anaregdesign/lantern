@@ -557,12 +557,13 @@ func (s *Executor) prepareLocalMutationLocked() error {
 // publishLocalGraphMutationLocked runs after a successful local graph apply
 // while the caller still holds replicationCutMu. A failed WAL append leaves
 // one owned, exact mutation for append-only repair and poisons CDC until then.
-func (s *Executor) publishLocalGraphPutLocked(op *pb.MutationOp, ts hlc.Timestamp, outcomes []graphcache.PutOutcome) error {
+func (s *Executor) publishLocalGraphPutLocked(op *pb.MutationOp, ts hlc.Timestamp, outcomes []graphcache.PutOutcome, revivals graphcache.EdgeEndpointRevivals[string]) error {
 	mutation := s.newLocalMutationLocked(op, ts)
 	effect, err := newGraphPutEffectEnvelope(mutation, outcomes)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("local Put publication evidence: %w", err))
 	}
+	effect.endpointRevivals = revivals
 	return s.publishLocalGraphEffectLocked(effect)
 }
 
@@ -588,11 +589,12 @@ func (s *Executor) newLocalGraphDeleteEffectLocked(op *pb.MutationOp, ts hlc.Tim
 	return effect, nil
 }
 
-func (s *Executor) publishLocalGraphAddLocked(mutation *pb.Mutation, accepted graphcache.EdgeAddOutcomes) error {
+func (s *Executor) publishLocalGraphAddLocked(mutation *pb.Mutation, accepted graphcache.EdgeAddOutcomes, revivals graphcache.EdgeEndpointRevivals[string]) error {
 	effect, err := newGraphAddEffectEnvelope(mutation, accepted)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("local Add publication evidence: %w", err))
 	}
+	effect.endpointRevivals = revivals
 	return s.publishLocalGraphEffectLocked(effect)
 }
 

@@ -133,6 +133,10 @@ func (s *storageResidency[S, T]) readColdVertex(snap *tarp.Snapshot, generation 
 // StoragePublished drops the payloads in a freshly committed publication
 // without entering the aggregate graph lock, which a staged writer can own.
 func (c *GraphCache[S, T]) StoragePublished(keys StorageKeys[S]) {
+	c.storagePublished(keys, nil)
+}
+
+func (c *GraphCache[S, T]) storagePublished(keys StorageKeys[S], revivals EdgeEndpointRevivals[S]) {
 	if c.storage == nil {
 		return
 	}
@@ -144,8 +148,11 @@ func (c *GraphCache[S, T]) StoragePublished(keys StorageKeys[S]) {
 			bindWeight(w)
 		}
 		if !keys.SkipImplicitVertices {
-			c.vertices.ReleaseValue(tail)
-			c.vertices.ReleaseValue(head)
+			for _, key := range [...]S{tail, head} {
+				if _, captured := revivals[key]; !captured {
+					c.vertices.ReleaseValue(key)
+				}
+			}
 		}
 	}
 	for _, e := range keys.Edges {

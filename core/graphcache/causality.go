@@ -165,16 +165,16 @@ func (c *GraphCache[S, T]) putEdgeWithExpirationHLC(tail, head S, w float32, exp
 	defer c.mu.Unlock()
 	now := c.applicationTime()
 	item := EdgeItem[S]{Tail: tail, Head: head, Weight: w, Expiration: expiration, DerivedAggregate: derivedAggregate}
-	return c.applyEdgePutLocked(item, ts, now) != PutOutcomeSuperseded
+	return c.applyEdgePutLocked(item, ts, now, nil) != PutOutcomeSuperseded
 }
 
-func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp, now time.Time) PutOutcome {
+func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp, now time.Time, revivals *EdgeEndpointRevivals[S]) PutOutcome {
 	tail, head := item.Tail, item.Head
 	state := c.edgeCausalStateLocked(tail, head)
 	effect := state.transition(putWriteAt(item.Expiration, item.CausalBarrier, now), ts, now)
 	switch effect {
 	case installPayload:
-		if !c.putEdgeHLCModeLocked(tail, head, item.Weight, item.Expiration, state.watermark, ts, item.DerivedAggregate, item.NoEndpointCreation, now) {
+		if !c.putEdgeHLCModeLocked(tail, head, item.Weight, item.Expiration, state.watermark, ts, item.DerivedAggregate, item.NoEndpointCreation, now, revivals) {
 			return PutOutcomeSuperseded
 		}
 		c.clearEdgeCausalBarrierLocked(tail, head)

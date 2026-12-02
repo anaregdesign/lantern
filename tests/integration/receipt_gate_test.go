@@ -7489,19 +7489,37 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 }
 
 func TestDurableReceiptSnapshotSignedWireReusesEquivalentGraph(t *testing.T) {
-	testDurableReceiptSnapshotSignedWireGraphProjection(t, false, false)
+	testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{})
 }
 
 func TestDurableReceiptSnapshotSignedWireAppendedSourceProjection(t *testing.T) {
 	t.Run("permanent", func(t *testing.T) {
-		testDurableReceiptSnapshotSignedWireGraphProjection(t, true, false)
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{appendSources: true})
 	})
 	t.Run("finite fallback", func(t *testing.T) {
-		testDurableReceiptSnapshotSignedWireGraphProjection(t, true, true)
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{appendSources: true, finiteSource: true})
 	})
 }
 
-func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSources, finiteSource bool) {
+func TestDurableReceiptSnapshotSignedWireReplacedVertexProjection(t *testing.T) {
+	t.Run("same expiration", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true})
+	})
+	t.Run("changed expiration fallback", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true, changeExpiration: true})
+	})
+}
+
+func TestDurableReceiptSnapshotSignedWireReusesMixedVertexAndSourceProjection(t *testing.T) {
+	testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true, appendSources: true})
+}
+
+type receiptSnapshotGraphChange struct {
+	appendSources, finiteSource     bool
+	replaceVertex, changeExpiration bool
+}
+
+func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change receiptSnapshotGraphChange) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -7570,7 +7588,12 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSou
 			}
 		})
 	}
-	expiration := timestamppb.New(now.Add(time.Hour))
+	expiration := timestamppb.New(now.Add(30 * time.Minute))
+	selectedExpiration := expiration
+	if change.changeExpiration {
+		selectedExpiration = timestamppb.New(expiration.AsTime().Add(time.Minute))
+	}
+	const replacedValue = "replaced receipt Vertex"
 	if _, err := source.raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{
 		Vertex: &pb.Vertex{Key: resident, Value: &pb.Vertex_String_{String_: resident}, Expiration: expiration},
 	})); err != nil {
@@ -7594,7 +7617,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSou
 			t.Fatal(err)
 		}
 	}
-	if appendSources {
+	if change.appendSources {
 		add(1, 3, nil)
 	}
 	stopSeed := start()
@@ -7602,7 +7625,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSou
 	if !waitForVertex(t, target.runtime.GraphCache(), "data:"+resident, 4*time.Second) {
 		t.Fatal("initial signed Subscribe did not deliver the Graph")
 	}
-	if appendSources {
+	if change.appendSources {
 		if got, ok := waitForEdge(t, target.runtime.GraphCache(), edgeKey.Tail, edgeKey.Head, 3, 4*time.Second); !ok {
 			t.Fatalf("initial signed Subscribe Edge = %v", got)
 		}
@@ -7625,9 +7648,9 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSou
 	})
 	defer closeOld()
 
-	if appendSources {
+	if change.appendSources {
 		var deadline *timestamppb.Timestamp
-		if finiteSource {
+		if change.finiteSource {
 			deadline = expiration
 		}
 		add(2, 7, deadline)
@@ -7649,7 +7672,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSou
 				continue
 			}
 			var deadline time.Time
-			if seq == 1 && finiteSource {
+			if seq == 1 && change.finiteSource {
 				deadline = expiration.AsTime()
 			}
 			if err != nil || !found || got.Weight != weight || !got.Expiration.Equal(deadline) ||
@@ -7671,34 +7694,57 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSou
 	var ids [][]byte
 	for nonce := byte(0x61); nonce <= 0x64; nonce++ {
 		receipt := receiptProtocolContext(t, sourceCapability, nonce, 1, now)
-		response, err := source.raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{
+		put := &pb.PutVertexRequest{
 			Vertex:         &pb.Vertex{Key: resident, Value: &pb.Vertex_String_{String_: "condition did not apply"}},
 			IfAbsent:       true,
 			ReceiptContext: receipt,
-		}))
-		if err != nil || response.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET {
-			t.Fatalf("receipt-only Put = %v/%v", response, err)
+		}
+		want := pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET
+		if change.replaceVertex && nonce == 0x61 {
+			put.Vertex.Value = &pb.Vertex_String_{String_: replacedValue}
+			put.Vertex.Expiration = selectedExpiration
+			put.IfAbsent = false
+			want = pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE
+		}
+		response, err := source.raw.PutVertex(ctx, connect.NewRequest(put))
+		if err != nil || response.Msg.GetOutcome() != want {
+			t.Fatalf("source receipt Put = %v/%v, want %v", response, err, want)
 		}
 		id := receipt.GetOperationIds()[0]
 		got := status(source.raw, id)
 		if got.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED {
-			t.Fatalf("source receipt-only decision not confirmed: %v", got)
+			t.Fatalf("source receipt decision not confirmed: %v", got)
 		}
 		original, ids = append(original, got), append(ids, id)
 	}
 	sourceOrigin := configs[0].NodeID
 	cutoff := source.server.svc.LocalSeq(sourceOrigin)
 	if first, ok := f.firstSeq(0); !ok || first <= before+1 || cutoff != 5 {
-		t.Fatalf("receipt-only commits did not produce a relay gap: %d/%t cutoff=%d", first, ok, cutoff)
+		t.Fatalf("receipt commits did not produce a relay gap: %d/%t cutoff=%d", first, ok, cutoff)
+	}
+	var oldVertex, selectedVertex graphstore.VertexMetadata
+	vertexMeta := func(view *graphstore.ReadView, expiration *timestamppb.Timestamp) graphstore.VertexMetadata {
+		t.Helper()
+		got, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, "data:"+resident)
+		if err != nil || !found || !got.Expiration.Equal(expiration.AsTime()) || got.HLC == (hlc.Timestamp{}) {
+			t.Fatalf("Vertex metadata = %+v/%t/%v, want expiration %v with nonzero HLC", got, found, err, expiration)
+		}
+		return got
 	}
 	if err := source.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		equal, err := old.Rows().EqualGraph(ctx, view.Rows())
-		if err != nil || equal == appendSources {
-			t.Fatalf("sender Graph byte equality = %t/%v, with Source appends %t", equal, err, appendSources)
+		if err != nil || equal != (!change.appendSources && !change.replaceVertex) {
+			t.Fatalf("sender Graph byte equality = %t/%v under %+v", equal, err, change)
 		}
-		if appendSources {
+		if change.appendSources {
 			checkSources(old, true)
 			checkSources(view, false)
+		}
+		if change.replaceVertex {
+			oldVertex, selectedVertex = vertexMeta(old, expiration), vertexMeta(view, selectedExpiration)
+			if !oldVertex.HLC.Less(selectedVertex.HLC) {
+				t.Fatalf("Vertex replacement clock did not advance: %+v → %+v", oldVertex, selectedVertex)
+			}
 		}
 		return nil
 	}); err != nil {
@@ -7722,9 +7768,13 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSou
 	if projected == nil || projected == target.runtime.GraphCache() {
 		t.Fatal("signed Snapshot did not configure a separate candidate")
 	}
-	if finiteSource {
-		if projected.VertexCount() != 1 || projected.EdgeCount() != 1 {
-			t.Fatal("finite Source Snapshot did not use the detached projection")
+	if change.finiteSource || change.changeExpiration {
+		wantEdges := 0
+		if change.appendSources {
+			wantEdges = 1
+		}
+		if projected.VertexCount() != 1 || projected.EdgeCount() != wantEdges {
+			t.Fatalf("Snapshot with %+v did not use the detached projection", change)
 		}
 	} else if projected.StorageBoundTo(target.runtime.GraphStore()) || projected.VertexCount() != 0 || projected.EdgeCount() != 0 {
 		t.Fatal("signed Snapshot constructed detached Graph descriptors")
@@ -7748,10 +7798,11 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSou
 	}
 	backup := finishBackup()
 	if len(backup) == 0 || backup[0].GetVertex().GetKey() != resident ||
+		backup[0].GetVertex().GetString_() != resident ||
 		!proto.Equal(backup[0].GetVertex().GetExpiration(), expiration) {
 		t.Fatalf("pinned Backup lost original vertex: %v", backup)
 	}
-	if appendSources {
+	if change.appendSources {
 		if len(backup) != 2 || backup[1].GetEdge().GetWeight() != 3 ||
 			backup[1].GetEdge().GetTail() != resident || backup[1].GetEdge().GetHead() != resident {
 			t.Fatalf("pinned Backup contains a changed Edge: %v", backup)
@@ -7761,7 +7812,10 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSou
 		t.Fatalf("pinned Backup gained rows: %v", backup)
 	}
 	if newEndpoint := receiptProtocolCapability(t, target).GetEndpoint(); proto.Equal(newEndpoint, oldEndpoint) {
-		t.Fatal("equivalent Graph selector did not rotate the receipt endpoint")
+		t.Fatal("native Graph selector did not rotate the receipt endpoint")
+	}
+	if change.replaceVertex && vertexMeta(old, expiration) != oldVertex {
+		t.Fatal("selected replacement changed the old pinned Vertex")
 	}
 	check := func(wire receiptProtocolWireServer) {
 		t.Helper()
@@ -7773,7 +7827,25 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSou
 		if got := wire.server.svc.LocalSeq(sourceOrigin); got != cutoff {
 			t.Fatalf("installed source frontier = %d, want %d", got, cutoff)
 		}
-		if appendSources {
+		if change.replaceVertex {
+			value, err := wire.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: resident}))
+			if err != nil || value.Msg.GetVertex().GetString_() != replacedValue ||
+				!proto.Equal(value.Msg.GetVertex().GetExpiration(), selectedExpiration) {
+				t.Fatalf("selected Vertex replacement = %v/%v", value, err)
+			}
+			if got := wire.runtime.GraphCache().CausalMetadataStats().VertexEntries; got != 1 {
+				t.Fatalf("Vertex replacement changed causal membership: %d", got)
+			}
+			if err := wire.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				if got := vertexMeta(view, selectedExpiration); got != selectedVertex {
+					t.Fatalf("selected exact Vertex metadata = %+v, want %+v", got, selectedVertex)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if change.appendSources {
 			if got := wire.server.svc.LocalSeq(edgeOrigin); got != 3 {
 				t.Fatalf("installed edge frontier = %d, want 3", got)
 			}

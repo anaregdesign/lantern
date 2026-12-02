@@ -399,6 +399,12 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 }
 
 func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
+	t.Run("Source append", func(t *testing.T) { testWholeStateInstallSourceAppendsFollowDurableSelection(t, false) })
+	t.Run("Source append and Vertex replacement", func(t *testing.T) { testWholeStateInstallSourceAppendsFollowDurableSelection(t, true) })
+}
+
+func testWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T, replaceVertex bool) {
+	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -417,8 +423,13 @@ func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
 	oldID, newID := graphstore.SourceID{ContribID: [24]byte{1}}, graphstore.SourceID{ContribID: [24]byte{2}}
 	oldSource := graphstore.Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 3}
 	newSource := graphstore.Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 7}
-	seed := func(gen uint64, w graphstore.Writer) error {
-		if err := rows.PutVertex(w, gen, "v", graphstore.Vertex[string]{Value: "kept"}); err != nil {
+	oldVertex := graphstore.Vertex[string]{Value: "kept", HLC: hlc.Timestamp{WallNs: 3}}
+	newVertex := oldVertex
+	if replaceVertex {
+		newVertex.Value, newVertex.HLC = "replaced", hlc.Timestamp{WallNs: 4}
+	}
+	seed := func(gen uint64, w graphstore.Writer, vertex graphstore.Vertex[string]) error {
+		if err := rows.PutVertex(w, gen, "v", vertex); err != nil {
 			return err
 		}
 		if err := rows.PutEdge(w, gen, key, graphstore.Edge{}); err != nil {
@@ -433,7 +444,7 @@ func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
 		return rows.MarkSourceOrder(w, gen)
 	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-		return seed(gen, w)
+		return seed(gen, w, oldVertex)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +466,8 @@ func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
 	}
 	configured := live.NewStorageSnapshotCandidate()
 	base, err := live.CertifyColdVertexSnapshotBase(ctx, rows, old)
-	if err != nil || !base.CanReuseDescriptors(old) {
+	if err != nil || !base.CanReuseDescriptors(old) ||
+		replaceVertex && !base.CanReuseVertexReplacementDescriptors(old) {
 		t.Fatalf("could not certify old Graph: %v/%v", base, err)
 	}
 	bucket := live.edges.bucket("v", "v")
@@ -471,7 +483,7 @@ func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
 	}
 	defer target.Abort()
 	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
-		if err := seed(gen, w); err != nil {
+		if err := seed(gen, w, newVertex); err != nil {
 			return err
 		}
 		return rows.ReplaceSource(w, gen, key, newID, nil, &newSource)
@@ -483,7 +495,14 @@ func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
 	}
 	var appended *SnapshotAddedSourceReuse[string, string]
 	if err := target.InspectBase(ctx, func(base *graphstore.ReadView, staged graphstore.GenerationRows) error {
-		counts, exact, err := rows.CompareGraphSourceAppends(ctx, staged, base.Rows())
+		var counts map[graphstore.EdgeKey[string]]int
+		var exact bool
+		var err error
+		if replaceVertex {
+			counts, exact, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, base.Rows(), staged, time.Now())
+		} else {
+			counts, exact, err = rows.CompareGraphSourceAppends(ctx, staged, base.Rows())
+		}
 		if err != nil || !exact || counts[key] != 1 {
 			t.Fatalf("raw append proof = %v/%t/%v", counts, exact, err)
 		}
@@ -495,7 +514,11 @@ func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
 
 	start := func() *WholeStateInstall[string, string] {
 		t.Helper()
-		stage, err := live.BeginStorageGenerationInstallWithSourceAppends(configured, base, appended)
+		begin := live.BeginStorageGenerationInstallWithSourceAppends
+		if replaceVertex {
+			begin = live.BeginVertexReplacementStorageGenerationInstallWithSourceAppends
+		}
+		stage, err := begin(configured, base, appended)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -508,6 +531,16 @@ func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
 		}
 		if live.edges.bucket("v", "v") != bucket || (live.gcSweepPlan == nil) != selected {
 			t.Fatal("Source append replaced the old descriptor or reset GC at the wrong cut")
+		}
+		wantVertex := oldVertex
+		if selected {
+			wantVertex = newVertex
+		}
+		if got, found, err := live.ReadVertex("v"); got != wantVertex.Value || !found || err != nil {
+			t.Fatalf("serving Vertex = %q/%t/%v, want %q", got, found, err, wantVertex.Value)
+		}
+		if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, "v"); !found || err != nil || got != oldVertex {
+			t.Fatalf("old pinned Vertex = %+v/%t/%v", got, found, err)
 		}
 		if err := db.WithReadView(func(view *graphstore.ReadView) error {
 			got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, newID)
@@ -663,5 +696,122 @@ func TestWholeStateInstallElidesWarmClocksOnlyAfterDurableSelection(t *testing.T
 	if v, found, err := rows.GetVertex(pin.Snapshot, pin.Generation, "old-1"); err != nil || !found ||
 		v.Value != "old-1" || v.HLC != oldStamp {
 		t.Fatalf("old pin moved with Vertex elision: %+v/%t/%v", v, found, err)
+	}
+}
+
+func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	deadline := at.Add(time.Hour)
+	old := graphstore.Vertex[string]{Value: "old", Expiration: deadline, HLC: hlc.Timestamp{WallNs: 1}}
+	replacement := graphstore.Vertex[string]{Value: "new", Expiration: deadline, HLC: hlc.Timestamp{WallNs: 2}}
+	write := func(gen uint64, w graphstore.Writer, row graphstore.Vertex[string]) error {
+		return errors.Join(rows.PutVertex(w, gen, "stamped", row),
+			rows.PutVertex(w, gen, "zero", graphstore.Vertex[string]{Value: "implicit"}),
+			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen))
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return write(gen, w, old)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := view.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	graph := NewGraphCacheWithStaging[string, string](0)
+	if err := graph.RestoreStorage(ctx, rows, view); err != nil {
+		t.Fatal(err)
+	}
+	certify := func(replacement bool) *ColdVertexSnapshotBase {
+		t.Helper()
+		base, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, view)
+		if err != nil || !base.CanReuseDescriptors(view) || base.CanReuseVertexReplacementDescriptors(view) != replacement {
+			t.Fatalf("descriptor certificate = %+v, %v; want replacement = %t", base, err, replacement)
+		}
+		return base
+	}
+	config := graph.NewStorageSnapshotCandidate()
+	descriptors := graph.vertices
+	// An identical warm zero-HLC value can prove exact equality, but could mask
+	// an adopted payload change even with no resident watermark.
+	graph.vertices.UpsertWithExpiration("zero", "implicit", time.Time{})
+	if stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, certify(false)); stage != nil || err == nil {
+		t.Fatalf("warm replacement stage = %v/%v", stage, err)
+	}
+	graph.vertices.ReleaseValue("zero")
+	base := certify(true)
+	graph.vertexHLC = map[string]hlc.Timestamp{"stamped": old.HLC}
+	certify(false)
+	if stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, base); stage != nil || !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("drifted replacement stage = %v/%v", stage, err)
+	}
+	graph.vertexHLC = nil
+	base = certify(true)
+	oldCausalUsage := graph.CausalMetadataStats()
+
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		return write(gen, w, replacement)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
+		matched, err := rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
+		if !matched || !base.CanReuseVertexReplacementDescriptors(active) {
+			t.Fatalf("staged replacement proof = %t/%v", matched, err)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	stage.CommitStorageGeneration()
+	if got, found, err := graph.ReadVertex("stamped"); got != replacement.Value || !found || err != nil || graph.vertices != descriptors {
+		t.Fatalf("selected cold value and descriptor identity = %q/%t/%v/%t", got, found, err, graph.vertices == descriptors)
+	}
+	if graph.CausalMetadataStats() != oldCausalUsage {
+		t.Fatal("a same-shape replacement changed causal usage")
+	}
+	if graph.PutVertexWithExpirationHLC("stamped", "stale", deadline, old.HLC) {
+		t.Fatal("a following write compared against the old cold watermark")
+	}
+	if got, found, err := rows.GetVertex(view.Snapshot, view.Generation, "stamped"); got != old || !found || err != nil {
+		t.Fatalf("old pinned value = %+v/%t/%v", got, found, err)
 	}
 }

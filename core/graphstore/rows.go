@@ -167,6 +167,21 @@ func (r *Rows[K, V]) GetVertex(snap *tarp.Snapshot, gen uint64, k K) (Vertex[V],
 	return readRow(snap, key, func(data []byte) (Vertex[V], error) { return r.decodeVertex(k, data) })
 }
 
+// GetVertexBytes reads a physical Vertex and its original application bytes.
+func (r *Rows[K, V]) GetVertexBytes(snap *tarp.Snapshot, gen uint64, k K) (Vertex[[]byte], bool, error) {
+	key, err := r.vertexKey(gen, vertexFamily, k)
+	if err != nil {
+		return Vertex[[]byte]{}, false, err
+	}
+	return readRow(snap, key, func(data []byte) (Vertex[[]byte], error) {
+		expiration, stamp, err := parseMetadata(data)
+		if err != nil {
+			return Vertex[[]byte]{}, err
+		}
+		return Vertex[[]byte]{Value: data[metadataSize:], Expiration: expiration, HLC: stamp}, nil
+	})
+}
+
 func (r *Rows[K, V]) PutVertex(b Writer, gen uint64, k K, v Vertex[V]) error {
 	key, err := r.vertexKey(gen, vertexFamily, k)
 	if err != nil {

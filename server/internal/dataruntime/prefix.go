@@ -161,25 +161,44 @@ func (s *Executor) ScanVertexKeys(ctx context.Context, in *pb.ScanVertexKeysRequ
 	return resp, nil
 }
 
-// CountVerticesByPrefix returns the indexed count of vertex keys starting
-// with the request prefix. The count is best-effort: it reflects entries in
-// the prefix index, which may include vertices whose TTL has expired but
-// have not yet been flushed by the GC tick. For most workloads the skew is
-// bounded by LANTERN_GC_INTERVAL_SECONDS.
+// CountVerticesByPrefix counts admitted keys live at the read's time sample.
 func (s *Executor) CountVerticesByPrefix(ctx context.Context, in *pb.CountVerticesByPrefixRequest) (*pb.CountVerticesByPrefixResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, ctxToConnect(err)
 	}
 	start := time.Now()
-	var n int
-	if err := s.withPublicGraphReadRetry(ctx, func() error {
-		n = s.cache.CountByPrefixContext(ctx, in.GetPrefix())
-		return nil
-	}); err != nil {
+	n, err := s.countAdmittedVertices(ctx, in.GetPrefix(), 0)
+	if err != nil {
 		return nil, err
 	}
-	s.metrics.OnScan("CountVerticesByPrefix", n, time.Since(start))
-	return &pb.CountVerticesByPrefixResponse{Count: uint64(n)}, nil
+	s.metrics.OnScan("CountVerticesByPrefix", int(n), time.Since(start))
+	return &pb.CountVerticesByPrefixResponse{Count: n}, nil
+}
+
+// A zero limit counts the entire range. A bounded dry run can stop as soon as
+// it finds enough live keys in the pinned metadata projection.
+func (s *Executor) countAdmittedVertices(ctx context.Context, prefix string, limit uint64) (uint64, error) {
+	var count uint64
+	err := s.withGraphRows(ctx, func(read graphRead) error {
+		if read.cut == nil {
+			count = uint64(s.cache.CountByPrefixContext(ctx, prefix))
+			return ctxToConnect(ctx.Err())
+		}
+		count = 0
+		for bounds := range read.scope.Ranges(prefix, false, false) {
+			for _, err := range read.rows.LiveVertexRange(ctx, read.cut.Rows(), bounds.Lower, bounds.Upper, nil, false, true, read.now) {
+				if err != nil {
+					return graphReadError(err)
+				}
+				count++
+				if count == limit {
+					return ctxToConnect(ctx.Err())
+				}
+			}
+		}
+		return ctxToConnect(ctx.Err())
+	})
+	return count, err
 }
 
 // DeleteVerticesByPrefix removes vertices matching the request prefix, up
@@ -187,8 +206,7 @@ func (s *Executor) CountVerticesByPrefix(ctx context.Context, in *pb.CountVertic
 // DeleteByPrefixDefaultLimit).
 //
 // When DryRun is set, no deletion happens — the response reports how many
-// vertices *would* be deleted, capped at the same effective limit. The dry
-// run uses CountByPrefix and so inherits its bounded-skew semantics.
+// live, admitted vertices would be deleted, capped at the effective limit.
 func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVerticesByPrefixRequest) (*pb.DeleteVerticesByPrefixResponse, error) {
 	ctx = s.captureRequestPolicy(ctx)
 	scan := s.requestPolicy(ctx).Scan
@@ -199,16 +217,11 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 	limit := clampLimit(in.GetLimit(), scan.DeleteByPrefixDefaultLimit, scan.DeleteByPrefixMaxLimit)
 
 	if in.GetDryRun() {
-		var n uint64
-		if err := s.withPublicGraphReadRetry(ctx, func() error {
-			n = uint64(s.cache.CountByPrefixContext(ctx, in.GetPrefix()))
-			return nil
-		}); err != nil {
+		n, err := s.countAdmittedVertices(ctx, in.GetPrefix(), uint64(limit))
+		if err != nil {
 			return nil, err
 		}
-		if n > uint64(limit) {
-			n = uint64(limit)
-		}
+		n = min(n, uint64(limit))
 		s.metrics.OnScan("DeleteVerticesByPrefix", int(n), time.Since(start))
 		return &pb.DeleteVerticesByPrefixResponse{Deleted: n}, nil
 	}
