@@ -31,7 +31,7 @@ func (s *stagedEdgeContributionDelete[S, T]) planStoredLocked(ctx context.Contex
 	if err := c.StorageError(); err != nil {
 		return err
 	}
-	view, err := c.storage.db.Read()
+	view, err := c.storage.read()
 	if err != nil {
 		return c.storage.fence(err)
 	}
@@ -41,7 +41,7 @@ func (s *stagedEdgeContributionDelete[S, T]) planStoredLocked(ctx context.Contex
 		}
 	}()
 	err = s.prepareStoredBuckets(ctx, view, keys)
-	if err != nil && !errors.Is(err, ctx.Err()) {
+	if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, errStoredEdgeAddNeedsOwner) {
 		return c.storage.fence(err)
 	}
 	return err
@@ -71,8 +71,12 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			if err != nil {
 				return err
 			}
-			resident := s.base.cache.edges.bucket(pair.Tail, pair.Head)
-			if present != (resident != nil) || present && !matchesStoredDeleteHeader(resident, header) {
+			c := s.base.cache
+			preimage := c.appliedEdgePreimageLocked(pair, c.edges.bucket(pair.Tail, pair.Head))
+			if preimage.kind == appliedEdgeOwnedAbsence {
+				return errStoredEdgeAddNeedsOwner
+			}
+			if !preimage.agreesWithCommitted(header, present) {
 				return fmt.Errorf("%w: committed contribution bucket differs from the cache", graphstore.ErrInvalidRow)
 			}
 			bucket = &storedContributionBucket{header: header, present: present}
@@ -118,12 +122,6 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		s.base.plans = append(s.base.plans, plan)
 	}
 	return ctx.Err()
-}
-
-func matchesStoredDeleteHeader(bucket *weight, header graphstore.Edge) bool {
-	bucket.mu.Lock()
-	defer bucket.mu.Unlock()
-	return bucket.cold && bucket.changes == nil && bucket.lastHLC == header.HLC && bucket.lastOrdinal == header.LastOrdinal
 }
 
 func (s *stagedEdgeContributionDelete[S, T]) storedDeleteAllowed(view *graphstore.ReadView, key EdgeContributionKey[S]) (bool, error) {
