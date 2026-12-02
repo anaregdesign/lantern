@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -38,12 +39,18 @@ func (c *GraphCache[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[
 }
 
 func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
-	return c.storeRowsWithVertexRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, nil)
+	return c.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{})
 }
 
-// An open Vertex stage supplies its final accepted removals. Legacy writers
-// with a complete resident projection still own removals of explicit keys.
-func (c *GraphCache[S, T]) storeRowsWithVertexRemovalsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S], ownsRemoval func(S) bool) error {
+// An open stage can prove which physical rows it removed. The zero Edge
+// scope preserves legacy writers that still own a complete projection.
+type storageRemovals[S comparable] struct {
+	ownsVertexRemoval func(S) bool
+	edges             map[EdgeKey[S]]struct{}
+	exactEdges        bool
+}
+
+func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S], removals storageRemovals[S]) error {
 	vertices := make(map[S]bool, len(keys.Vertices))
 	edges := make(map[EdgeKey[S]]struct{}, len(keys.Edges))
 	for _, key := range keys.Vertices {
@@ -70,7 +77,7 @@ func (c *GraphCache[S, T]) storeRowsWithVertexRemovalsLocked(ctx context.Context
 				}
 			}
 		}
-		if err := c.storeEdgeLocked(ctx, rows, snapshot, batch, generation, key); err != nil {
+		if err := c.storeEdgeLocked(ctx, rows, snapshot, batch, generation, key, removals); err != nil {
 			return err
 		}
 		fk := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
@@ -94,7 +101,7 @@ func (c *GraphCache[S, T]) storeRowsWithVertexRemovalsLocked(ctx context.Context
 		if slot.kind == appliedVertexWarm {
 			err = rows.PutVertex(batch, generation, key, graphstore.Vertex[T]{Value: slot.value, Expiration: slot.expiration, HLC: c.vertexHLC[key]})
 		} else if withFloors && slot.kind == appliedVertexMissing {
-			if ownsRemoval != nil && !ownsRemoval(key) {
+			if removals.ownsVertexRemoval != nil && !removals.ownsVertexRemoval(key) {
 				continue // A staged operation did not accept this absence.
 			}
 			err = rows.DeleteVertex(batch, generation, key)
@@ -140,7 +147,7 @@ func storeFloor[S comparable, T any](rows *graphstore.Rows[S, T], batch graphsto
 	return rows.PutFloor(batch, generation, key, graphstore.Floor{HLC: entry.ts, Expiration: entry.expiration})
 }
 
-func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, key EdgeKey[S]) error {
+func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, key EdgeKey[S], removals storageRemovals[S]) error {
 	if c.storage != nil && c.storage.detachedReset(graphstore.EdgeKey[S](key)) != nil {
 		return errStoredEdgeAddNeedsOwner
 	}
@@ -197,6 +204,20 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 		}
 	}
 	if bucket == nil {
+		if c.storage != nil && removals.exactEdges {
+			if _, removed := removals.edges[key]; !removed {
+				// A staged floor-only effect may target a truly absent row.
+				// A missing descriptor cannot remove a still-selected Edge.
+				_, found, err := rows.GetEdge(snapshot, generation, graphstore.EdgeKey[S](key))
+				if err != nil {
+					return err
+				}
+				if found {
+					return fmt.Errorf("%w: committed Edge has no applied removal", graphstore.ErrInvalidRow)
+				}
+				return nil
+			}
+		}
 		if err := rows.DeleteSources(ctx, snapshot, batch, generation, key); err != nil {
 			return err
 		}

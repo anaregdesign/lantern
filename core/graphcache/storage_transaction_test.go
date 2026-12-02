@@ -373,3 +373,97 @@ func TestFiniteVertexPublicationReleasesOnlySelectedIsolatedDescriptors(t *testi
 		t.Fatal(err)
 	}
 }
+
+func TestStagedEdgeDeleteRequiresAppliedRemovalForCommittedRows(t *testing.T) {
+	for _, label := range []string{"AppliedRemoval", "MissingDescriptor", "Unbound"} {
+		t.Run(label, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := EdgeKey[string]{Tail: "tail", Head: "head"}
+			physical := graphstore.EdgeKey[string](key)
+			oldStamp, stamp := hlc.Timestamp{WallNs: 1}, hlc.Timestamp{WallNs: 2}
+			source := graphstore.Source{Weight: 5, HLC: oldStamp}
+			if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return putTestResetEdge(rows, w, g, physical, graphstore.Edge{HLC: oldStamp}, source)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			graph := NewGraphCacheWithStaging[string, string](time.Hour)
+			graph.RetainDanglingEdgeHistory()
+			now := time.Unix(100, 0)
+			graph.applicationClock = func() time.Time { return now }
+			if label != "Unbound" {
+				if err := graph.RestoreStorage(ctx, rows, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if label == "MissingDescriptor" {
+				// Keep the actual committed Edge and remove its descriptor.
+				// This simulates a future omitted Edge on an unqualified lane.
+				if bucket, _, _ := graph.edges.delete(key.Tail, key.Head); bucket == nil {
+					t.Fatal("missing setup Edge descriptor")
+				}
+			}
+			absent := EdgeKey[string]{Tail: "unseen", Head: "head"}
+			keys := []EdgeKey[string]{key, absent}
+			deadline := now.Add(time.Hour)
+			stage, err := graph.PrepareEdgeDelete(keys, stamp, deadline)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stage.Abort()
+			outcomes := stage.Result()
+			if !outcomes[0].Accepted || outcomes[0].Existed != (label == "AppliedRemoval") || !outcomes[1].Accepted || outcomes[1].Existed {
+				t.Fatalf("staged outcomes %+v", outcomes)
+			}
+			stage.Apply()
+			err = db.UpdateRows(ctx, func(g uint64, cut *tarp.Snapshot, w graphstore.Writer) error {
+				return stage.StoreRows(ctx, rows, cut, w, g, StorageKeys[string]{Edges: keys, SkipImplicitVertices: true})
+			})
+			wantRemoval := label != "MissingDescriptor"
+			if wantRemoval && err != nil || !wantRemoval && !errors.Is(err, graphstore.ErrInvalidRow) {
+				t.Fatalf("store applied removal=%t, got %v", wantRemoval, err)
+			}
+			if wantRemoval {
+				stage.Commit()
+			} else {
+				stage.Abort()
+			}
+			if err := db.WithReadView(func(selected *graphstore.ReadView) error {
+				_, present, err := rows.GetEdge(selected.Snapshot, selected.Generation, physical)
+				if err != nil || present == wantRemoval {
+					t.Fatalf("selected Edge present=%t, err %v", present, err)
+				}
+				got, found, err := rows.GetSource(selected.Snapshot, selected.Generation, physical, graphstore.SourceID{})
+				if err != nil || found != present || found && !got.Equal(source) {
+					t.Fatalf("selected Source %+v/%t/%v", got, found, err)
+				}
+				for _, k := range keys {
+					floor, found, err := rows.GetFloor(selected.Snapshot, selected.Generation, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: k.Tail, Head: k.Head})
+					if err != nil || found != wantRemoval || found && (floor.HLC != stamp || !floor.Expiration.Equal(deadline)) {
+						t.Fatalf("D4 for %+v = %+v/%t/%v", k, floor, found, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got, present, err := rows.GetSource(old.Snapshot, old.Generation, physical, graphstore.SourceID{}); err != nil || !present || !got.Equal(source) {
+				t.Fatalf("old pinned Source %+v/%t/%v", got, present, err)
+			}
+		})
+	}
+}

@@ -286,6 +286,24 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	return stage, nil
 }
 
+// A staged Delete owns only the retained buckets its accepted plans removed.
+// An accepted floor-only operation does not claim an unrelated primary row.
+func (stage *stagedEdgeDelete[S, T]) storageRemovals() storageRemovals[S] {
+	removals := storageRemovals[S]{exactEdges: true}
+	if stage.cache.storage == nil {
+		return removals
+	}
+	for _, plan := range stage.plans {
+		if plan.before != nil && plan.after == nil {
+			if removals.edges == nil {
+				removals.edges = make(map[EdgeKey[S]]struct{})
+			}
+			removals.edges[plan.key] = struct{}{}
+		}
+	}
+	return removals
+}
+
 func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], now time.Time) error {
 	c, ts := stage.cache, stage.ts
 	byKey := make(map[EdgeKey[S]]*stagedEdgeDeletePlan[S], len(keys))
