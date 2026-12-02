@@ -105,6 +105,34 @@ func ValidateSnapshot(config Config, state Snapshot) error {
 	return err
 }
 
+// ValidateCanonicalSnapshot checks exact opaque results at the supplied
+// policy's original clock, without advancing or normalizing the snapshot.
+// Empty outer receipt slices may be nil or non-nil.
+func ValidateCanonicalSnapshot(config Config, state Snapshot) error {
+	if err := ValidateSnapshot(config, state); err != nil {
+		return err
+	}
+	var configuredHighWater int64
+	if !config.ClockHighWater.IsZero() {
+		configuredHighWater = config.ClockHighWater.UnixMilli()
+	}
+	if configuredHighWater != state.ClockHighWaterMillis || !hasCanonicalSnapshotResults(state) {
+		return ErrInvalidSnapshot
+	}
+	return nil
+}
+
+// cloneReceipt preserves every scalar and normalizes only zero-length
+// result slices. Snapshot validation already certified ordering and expiry.
+func hasCanonicalSnapshotResults(state Snapshot) bool {
+	for _, row := range state.Receipts {
+		if row.Result != nil && len(row.Result) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // NewFromSnapshot validates and rebuilds the bounded indexes for a complete
 // Store snapshot of the same active epoch and policy. A higher caller-supplied
 // ClockHighWater expires old rows without reopening their IDs. It cannot

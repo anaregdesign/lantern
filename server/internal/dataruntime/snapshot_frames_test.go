@@ -806,6 +806,13 @@ func TestReceiptSnapshotRejectsMalformedRetiredEvidence(t *testing.T) {
 			}
 		})
 	}
+	t.Run("independent retired receive capacity", func(t *testing.T) {
+		receiver := receiptSnapshotTestCatalogConfig(capture)
+		receiver.MaxEntries = 1
+		if _, err := DecodeReceiptSnapshotFrames(valid, policy, receiver); !errors.Is(err, mutationreceipt.ErrRetiredCatalogCapacity) {
+			t.Fatalf("received two retired epochs within a one-entry budget: %v", err)
+		}
+	})
 }
 
 func TestDecodeReceiptSnapshotFramesReturnsDetachedArchiveCapture(t *testing.T) {
@@ -1334,6 +1341,9 @@ func TestPrepareReceiptSnapshotFramesRejectsMalformedCapture(t *testing.T) {
 		{"zero retired catalog", func(c *ReceiptWholeStateCapture) {
 			c.Retired = mutationreceipt.RetiredCatalogSnapshot{}
 		}},
+		{"empty but present active result", func(c *ReceiptWholeStateCapture) {
+			c.Receipts.Receipts[0].Result = []byte{}
+		}},
 		{"lower retired high-water", func(c *ReceiptWholeStateCapture) {
 			c.Retired = lowerRetired
 		}},
@@ -1483,6 +1493,9 @@ func TestPrepareReceiptSnapshotFramesRejectsMalformedRetiredCapture(t *testing.T
 		}},
 		{"empty retired epoch", func(c *ReceiptWholeStateCapture) {
 			c.Retired.Epochs[0].State.Receipts = nil
+		}},
+		{"empty but present retired result", func(c *ReceiptWholeStateCapture) {
+			c.Retired.Epochs[0].State.Receipts[0].Result = []byte{}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

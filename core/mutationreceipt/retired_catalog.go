@@ -132,14 +132,26 @@ func NewRetiredCatalog(config RetiredCatalogConfig) (*RetiredCatalog, error) {
 	}, nil
 }
 
-// ValidateRetiredCatalogSnapshot checks a complete snapshot against the
-// supplied policy and clock floor without building a second catalog.
-func ValidateRetiredCatalogSnapshot(config RetiredCatalogConfig, state RetiredCatalogSnapshot) error {
+// ValidateCanonicalRetiredCatalogSnapshot checks exact same-clock rows
+// without pruning any retained receipt or changing its opaque result.
+// Empty outer epoch slices may be nil or non-nil.
+func ValidateCanonicalRetiredCatalogSnapshot(config RetiredCatalogConfig, state RetiredCatalogSnapshot) error {
 	catalog, err := NewRetiredCatalog(config)
 	if err != nil {
 		return err
 	}
-	return catalog.validateSnapshot(state)
+	if err := catalog.validateSnapshot(state); err != nil {
+		return err
+	}
+	if catalog.highWaterMS != state.ClockHighWaterMillis {
+		return ErrInvalidRetiredCatalogSnapshot
+	}
+	for _, member := range state.Epochs {
+		if !hasCanonicalSnapshotResults(member.State) {
+			return ErrInvalidRetiredCatalogSnapshot
+		}
+	}
+	return nil
 }
 
 // NewRetiredCatalogFromSnapshot atomically validates and imports a complete

@@ -550,21 +550,12 @@ func validateRetiredCatalogArchive(
 	if err != nil {
 		return err
 	}
-	if err := mutationreceipt.ValidateRetiredCatalogSnapshot(config, state); err != nil {
+	if err := mutationreceipt.ValidateCanonicalRetiredCatalogSnapshot(config, state); err != nil {
 		return errors.Join(errReceiptCombinedBaseline, err)
 	}
-	// Validation proves the same-clock rows, policies and canonical order.
-	// An exported empty catalog uses a non-nil epoch slice; an empty opaque
-	// result is nil after copying. Preserve those representation checks.
+	// The archive's empty catalog uses a non-nil epoch slice.
 	if state.Epochs == nil {
 		return fmt.Errorf("%w: retired catalog is not canonical", errReceiptCombinedBaseline)
-	}
-	for _, member := range state.Epochs {
-		for _, receipt := range member.State.Receipts {
-			if len(receipt.Result) == 0 && receipt.Result != nil {
-				return fmt.Errorf("%w: retired catalog is not canonical", errReceiptCombinedBaseline)
-			}
-		}
 	}
 	return nil
 }

@@ -358,6 +358,19 @@ func TestSnapshotRestoreRejectsCorruptOrIncompatibleState(t *testing.T) {
 	if err := ValidateSnapshot(config, state); err != nil {
 		t.Fatalf("validate valid snapshot: %v", err)
 	}
+	sameClock := config
+	sameClock.ClockHighWater = state.ClockHighWater()
+	if err := ValidateCanonicalSnapshot(sameClock, state); err != nil {
+		t.Fatalf("validate canonical snapshot: %v", err)
+	}
+	noncanonical := cloneSnapshot(state)
+	noncanonical.Receipts[0].Result = []byte{}
+	if err := ValidateSnapshot(sameClock, noncanonical); err != nil {
+		t.Fatalf("ordinary restore no longer accepts a normalizable result: %v", err)
+	}
+	if err := ValidateCanonicalSnapshot(sameClock, noncanonical); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("canonical validation accepted a normalizable result: %v", err)
+	}
 	cases := []struct {
 		name   string
 		mutate func(*Snapshot)
@@ -412,6 +425,9 @@ func TestSnapshotRestoreRejectsCorruptOrIncompatibleState(t *testing.T) {
 	config.ClockHighWater = testStart.Add(time.Hour + 30*time.Second)
 	if err := ValidateSnapshot(config, state); err != nil {
 		t.Fatalf("validate with newer clock: %v", err)
+	}
+	if err := ValidateCanonicalSnapshot(config, state); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("same-clock validation accepted a newer floor: %v", err)
 	}
 	if err := ValidateSnapshot(config, duplicate); !errors.Is(err, ErrInvalidSnapshot) {
 		t.Fatalf("validate corrupt expired binding = %v", err)
