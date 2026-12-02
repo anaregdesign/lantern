@@ -245,8 +245,10 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		switch effect := entry.Op.(type) {
 		case *graphAddEffectEnvelope:
 			keys = graphOnlyAddStorageKeys(keys, effect)
+			keys.EdgeRemovals = graphcache.EdgeWritesWithoutRemovals[string]()
 			endpointRevivals = effect.endpointRevivals
 		case *graphPutEffectEnvelope:
+			keys.EdgeRemovals = effect.edgeRemovals
 			endpointRevivals = effect.endpointRevivals
 			keys, err = graphOnlyPutStorageKeys(keys, effect)
 			if err != nil {
@@ -254,6 +256,7 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 			}
 		case *graphDeleteEffectEnvelope:
 			keys = graphOnlyDeleteStorageKeys(keys, effect)
+			keys.EdgeRemovals = effect.edgeRemovals
 		}
 	}
 	var vertexWrite *storedVertexWALWrite

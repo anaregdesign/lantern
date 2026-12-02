@@ -411,7 +411,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 			return graphApplyResult{}, connect.NewError(connect.CodeFailedPrecondition,
 				errors.New("replication contribution Delete requires D4 tombstone retention"))
 		}
-		rows, storage, err := s.applyReplicatedContributionDelete(keys, ts, tombExp)
+		rows, storage, err := s.applyGraphFirstContributionDelete(keys, ts, tombExp, false)
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
 		}

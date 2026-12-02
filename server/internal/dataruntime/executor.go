@@ -1788,7 +1788,7 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 		if err := s.preflightLocalGraphPutEdgesLocked(in, ts); err != nil {
 			return nil, err
 		}
-		outcomes, revivals, err := s.applyGraphFirstEdgePuts(items, ts, admission, true)
+		outcomes, effects, err := s.applyGraphFirstEdgePuts(items, ts, admission, true)
 		if err != nil {
 			return nil, writeError(err)
 		}
@@ -1797,7 +1797,7 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 			return nil, err
 		}
 		if mutation := replicatedPutEdgesMutation(in, outcomes, s.dataAuthorization); mutation != nil {
-			if err := s.publishLocalGraphPutLocked(mutation, ts, acceptedPutOutcomes(outcomes), revivals); err != nil {
+			if err := s.publishLocalGraphPutLocked(mutation, ts, acceptedPutOutcomes(outcomes), effects); err != nil {
 				return nil, err
 			}
 		}
@@ -1881,24 +1881,25 @@ func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (
 				return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: existed}, nil
 			}
 		}
-		var accepted []int
-		if s.tombstoneTTL > 0 {
-			// Share one commit HLC between the tombstone and the logged
-			// mutation (see DeleteVertices for the divergence this closes).
-			rows, err := s.mutations.DeleteEdgesHLCDecisionsChecked(keys, ts, tombExp)
-			if err != nil {
-				return nil, writeError(err)
-			}
-			outcomes, accepted = rows.Existed(), rows.AcceptedIndexes()
-		} else {
-			outcomes = s.mutations.DeleteEdgesOutcomes(keys).Existed()
-			accepted = allAcceptedIndexes(len(keys))
+		rows, removals, err := s.applyGraphFirstEdgeDeletes(keys, ts, tombExp, true)
+		if err != nil {
+			return nil, writeError(err)
 		}
+		outcomes = rows.Existed()
 		deleted, err := checkedDeleteOutcomes(outcomes, len(keys))
 		if err != nil {
 			return nil, err
 		}
-		if err := s.publishLocalGraphDeleteLocked(mutationOp, ts, tombExp, accepted); err != nil {
+		accepted := rows.AcceptedIndexes()
+		if s.tombstoneTTL <= 0 {
+			accepted = allAcceptedIndexes(len(keys))
+		}
+		effect, err := s.newLocalGraphDeleteEffectLocked(mutationOp, ts, tombExp, accepted)
+		if err != nil {
+			return nil, err
+		}
+		effect.edgeRemovals = removals
+		if err := s.publishLocalGraphEffectLocked(effect); err != nil {
 			return nil, err
 		}
 		return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: outcomes}, nil
@@ -2014,7 +2015,7 @@ func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdg
 		}
 		return &pb.DeleteEdgeContributionsResponse{Deleted: deleted, Existed: existed}, nil
 	}
-	rows, err := s.mutations.DeleteEdgeContributionsHLCDecisionsChecked(keys, ts, tombExp)
+	rows, storage, err := s.applyGraphFirstContributionDelete(keys, ts, tombExp, true)
 	if err != nil {
 		return nil, writeError(err)
 	}
@@ -2023,7 +2024,12 @@ func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdg
 	if err != nil {
 		return nil, err
 	}
-	if err := s.publishLocalGraphDeleteLocked(mutationOp, ts, tombExp, accepted); err != nil {
+	effect, err := s.newLocalGraphDeleteEffectLocked(mutationOp, ts, tombExp, accepted)
+	if err != nil {
+		return nil, err
+	}
+	effect.contributionRows = storage
+	if err := s.publishLocalGraphEffectLocked(effect); err != nil {
 		return nil, err
 	}
 	return &pb.DeleteEdgeContributionsResponse{Deleted: deleted, Existed: outcomes}, nil

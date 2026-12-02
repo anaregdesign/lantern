@@ -177,10 +177,10 @@ func (c *GraphCache[S, T]) putEdgeWithExpirationHLC(tail, head S, w float32, exp
 	if err != nil {
 		return false
 	}
-	return c.applyEdgePutLocked(item, ts, now, nil, omitted) != PutOutcomeSuperseded
+	return c.applyEdgePutLocked(item, ts, now, nil, omitted, nil) != PutOutcomeSuperseded
 }
 
-func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp, now time.Time, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S]) PutOutcome {
+func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp, now time.Time, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S], removals *AppliedEdgeRemovals[S]) PutOutcome {
 	tail, head := item.Tail, item.Head
 	state := c.edgeCausalStateLocked(tail, head)
 	effect := state.transition(putWriteAt(item.Expiration, item.CausalBarrier, now), ts, now)
@@ -191,8 +191,13 @@ func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp
 		}
 		c.clearEdgeCausalBarrierLocked(tail, head)
 		c.clearEdgeTombstoneLocked(tail, head)
+		if removals != nil {
+			delete(removals.byKey, EdgeKey[S]{Tail: tail, Head: head})
+		}
 	case installBarrier:
-		c.applyEdgeCausalBarrierLocked(tail, head, ts, now)
+		if c.applyEdgeCausalBarrierLocked(tail, head, ts, now) && removals != nil {
+			removals.record(EdgeKey[S]{Tail: tail, Head: head})
+		}
 		c.clearEdgeTombstoneLocked(tail, head)
 	}
 	return effect.putOutcome()
@@ -213,14 +218,15 @@ func (c *GraphCache[S, T]) ApplyEdgeCausalBarrierHLC(tail, head S, ts hlc.Timest
 	return true
 }
 
-func (c *GraphCache[S, T]) applyEdgeCausalBarrierLocked(tail, head S, ts hlc.Timestamp, now time.Time) {
+func (c *GraphCache[S, T]) applyEdgeCausalBarrierLocked(tail, head S, ts hlc.Timestamp, now time.Time) (removed bool) {
 	c.recordEdgeCausalBarrierLocked(tail, head, ts)
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	before := c.edgeHasCausalStateLocked(key)
 	if !c.edges.resetWithoutPutHLC(tail, head, ts, now) {
-		c.removeEdgeBucketLocked(tail, head)
+		removed = c.removeEdgeBucketLocked(tail, head) != nil
 	}
 	c.updateEdgeCausalIdentityLocked(key, before, c.edgeHasCausalStateLocked(key))
+	return removed
 }
 
 func (c *GraphCache[S, T]) vertexCausalStateLocked(key S) causalState {

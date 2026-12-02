@@ -44,14 +44,14 @@ func (tx *EdgeAddTransaction[S, T]) StoreRows(ctx context.Context, rows *graphst
 			return nil
 		}
 	}
-	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{exactEdges: true})
+	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{edge: EdgeWritesWithoutRemovals[S]()})
 }
 
 func (tx *EdgeCreateTransaction[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	return tx.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{exactEdges: true})
+	return tx.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{edge: EdgeWritesWithoutRemovals[S]()})
 }
 
 func (tx *EdgeDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
@@ -85,7 +85,7 @@ func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *g
 	}
 	vertex := tx.vertex.stage
 	return vertex.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{
-		ownsVertexRemoval: vertex.ownsVertexRemoval, exactEdges: true,
+		ownsVertexRemoval: vertex.ownsVertexRemoval, edge: EdgeWritesWithoutRemovals[S](),
 	})
 }
 

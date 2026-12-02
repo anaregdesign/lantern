@@ -1472,11 +1472,11 @@ func testFirstEdgeResolvesOmittedFiniteEndpoint(t *testing.T, lane string, impli
 	default:
 		var revivals EdgeEndpointRevivals[string]
 		if lane == "direct-put" {
-			result, observed, err := graph.PutEdgesCapturingEndpointRevivals([]EdgeItem[string]{item}, stamp, admission, false)
+			result, effects, err := graph.PutEdgesCapturingStorageEffects([]EdgeItem[string]{item}, stamp, admission, false)
 			if err != nil || !slices.Equal(result, []PutOutcome{PutOutcomeAppliedAndLive}) {
 				t.Fatalf("direct Put = %v/%v", result, err)
 			}
-			revivals = observed
+			revivals = effects.EndpointRevivals
 		} else {
 			result, observed, err := graph.AddEdgesCapturingEndpointRevivals([]EdgeItem[string]{item}, stamp, admission)
 			if err != nil || !slices.Equal(result, EdgeAddOutcomes{{Accepted: true, Effective: 3}}) {

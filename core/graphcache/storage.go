@@ -12,12 +12,14 @@ import (
 
 // StorageKeys identifies the graph portion of one service publication. Edge
 // keys may include written endpoint payloads. Only explicit Vertex keys
-// authorize deleting a Vertex row or publishing its causal floors.
+// authorize deleting a Vertex row or publishing its causal floors. An
+// applied Edge removal scope belongs to the original graph-first publication.
 type StorageKeys[S comparable] struct {
 	Vertices             []S
 	Edges                []EdgeKey[S]
 	Contributions        []EdgeContributionKey[S]
 	SkipImplicitVertices bool
+	EdgeRemovals         AppliedEdgeRemovals[S]
 }
 
 // StorageRowWriter adds graph rows to the caller's commit alongside its log
@@ -39,15 +41,36 @@ func (c *GraphCache[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[
 }
 
 func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
-	return c.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{})
+	return c.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{edge: keys.EdgeRemovals})
+}
+
+// AppliedEdgeRemovals records which retained Edge buckets a graph-first
+// mutation removed. Its zero value carries no ownership information.
+// The serving owner holds the graph publication cut through apply and uses
+// this evidence only for the original mutation's WAL append and repair.
+type AppliedEdgeRemovals[S comparable] struct {
+	byKey map[EdgeKey[S]]struct{}
+	exact bool
+}
+
+// EdgeWritesWithoutRemovals proves a write leaves Edge removals to other
+// owners. Add cannot remove a bucket even when it retires expired Sources.
+func EdgeWritesWithoutRemovals[S comparable]() AppliedEdgeRemovals[S] {
+	return AppliedEdgeRemovals[S]{exact: true}
+}
+
+func (r *AppliedEdgeRemovals[S]) record(key EdgeKey[S]) {
+	if r.byKey == nil {
+		r.byKey = make(map[EdgeKey[S]]struct{})
+	}
+	r.byKey[key] = struct{}{}
 }
 
 // An open stage can prove which physical rows it removed. The zero Edge
 // scope preserves legacy writers that still own a complete projection.
 type storageRemovals[S comparable] struct {
 	ownsVertexRemoval func(S) bool
-	edges             map[EdgeKey[S]]struct{}
-	exactEdges        bool
+	edge              AppliedEdgeRemovals[S]
 }
 
 func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S], removals storageRemovals[S]) error {
@@ -204,8 +227,8 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 		}
 	}
 	if bucket == nil {
-		if c.storage != nil && removals.exactEdges {
-			if _, removed := removals.edges[key]; !removed {
+		if c.storage != nil && removals.edge.exact {
+			if _, removed := removals.edge.byKey[key]; !removed {
 				// A staged floor-only effect may target a truly absent row.
 				// A missing descriptor cannot remove a still-selected Edge.
 				_, found, err := rows.GetEdge(snapshot, generation, graphstore.EdgeKey[S](key))
