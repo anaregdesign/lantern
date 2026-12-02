@@ -656,8 +656,17 @@ func (s *Executor) reusableReceiptGraph(
 ) (_ *graphcache.ColdVertexSnapshotBase, err error) {
 	var equal bool
 	err = target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
-		equal, err = staged.EqualGraph(ctx, active)
-		return err
+		var compareErr error
+		equal, compareErr = staged.EqualGraph(ctx, active)
+		if compareErr != nil {
+			return s.receiptGraphReuseProbeError(ctx, compareErr)
+		}
+		if equal {
+			// Reuse skips detached recovery. Check its mandatory staged
+			// projection metadata on the very cut used for equality.
+			return staged.VerifyGraphMetadata(ctx)
+		}
+		return nil
 	})
 	if err != nil || !equal {
 		return nil, err
@@ -665,20 +674,34 @@ func (s *Executor) reusableReceiptGraph(
 	base, err := target.PinBase(ctx)
 	if errors.Is(err, graphstore.ErrGenerationChanged) {
 		// The existing selector retries against a fresh base after drift.
-		return nil, nil
+		return nil, ctx.Err()
 	}
 	if err != nil {
-		return nil, err
+		return nil, s.receiptGraphReuseProbeError(ctx, err)
 	}
 	defer func() { err = errors.Join(err, base.Close()) }()
 	certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, base)
 	if err != nil {
-		return nil, err
+		return nil, s.receiptGraphReuseProbeError(ctx, err)
 	}
 	if !certified.CanReuseDescriptors(base) {
 		return nil, nil
 	}
 	return certified, nil
+}
+
+// A localized sealed DATA read failure can disqualify the optional reuse
+// proof without fencing the database. The caller still has to complete
+// normal detached recovery of every required staged row before selection.
+func (s *Executor) receiptGraphReuseProbeError(ctx context.Context, err error) error {
+	if !errors.Is(err, tarp.ErrDataUnavailable) || errors.Is(err, tarp.ErrUnhealthy) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if canceled := ctx.Err(); canceled != nil {
+		return canceled
+	}
+	return s.storageFault()
 }
 
 func stageTarpOrigins(ctx context.Context, target *graphstore.Generation, origins []OriginState) error {
