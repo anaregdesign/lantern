@@ -1924,6 +1924,14 @@ func TestPendingPeerFloorFreeVertexDeleteSelectsBeforeOverlappingWrites(t *testi
 }
 
 func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
+	t.Run("singleton", func(t *testing.T) { checkRejectedLocalD3Put(t, []string{"terminal"}, []string{"terminal"}) })
+	t.Run("batch", func(t *testing.T) {
+		checkRejectedLocalD3Put(t, []string{"terminal", "other"}, []string{"terminal", "other", "terminal"})
+	})
+}
+
+func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string) {
+	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
 	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
@@ -1945,11 +1953,14 @@ func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const key = "terminal"
 	vertex := func(key, value string) *pb.Vertex {
 		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
 	}
-	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(key, "selected before Put")}); err != nil {
+	initial := make([]*pb.Vertex, 0, len(keys))
+	for _, key := range keys {
+		initial = append(initial, vertex(key, "selected before Put "+key))
+	}
+	if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: initial}); err != nil {
 		t.Fatal(err)
 	}
 	old, err := rt.GraphStore().Read()
@@ -1957,9 +1968,13 @@ func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = old.Close() }()
-	preimage, found, err := rows.GetVertexBytes(old.Snapshot, old.Generation, key)
-	if err != nil || !found {
-		t.Fatalf("old pinned Vertex: %t, %v", found, err)
+	preimages := make(map[string]graphstore.Vertex[[]byte], len(keys))
+	for _, key := range keys {
+		preimage, found, err := rows.GetVertexBytes(old.Snapshot, old.Generation, key)
+		if err != nil || !found {
+			t.Fatalf("old pinned Vertex %q: %t, %v", key, found, err)
+		}
+		preimages[key] = preimage
 	}
 	searchBefore, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
 	if err != nil {
@@ -2008,19 +2023,36 @@ func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
 		}
 		return nil
 	}
-	expired := vertex(key, "never live")
-	expired.Expiration = timestamppb.New(time.Now().Add(-time.Minute))
-	request := &pb.PutVertexRequest{Vertex: expired}
-	if _, err := s.PutVertex(ctx, request); connect.CodeOf(err) != connect.CodeUnavailable {
+	expiration := timestamppb.New(time.Now().Add(-time.Minute))
+	request := &pb.PutVerticesRequest{}
+	for _, key := range wireKeys {
+		expired := vertex(key, "never live")
+		expired.Expiration = expiration
+		request.Vertices = append(request.Vertices, expired)
+	}
+	attempt := func() error {
+		if len(wireKeys) == 1 {
+			_, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: request.Vertices[0]})
+			return err
+		}
+		_, err := s.PutVertices(ctx, request)
+		return err
+	}
+	if err := attempt(); connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("rejected terminal Put before Search approval = %v", err)
 	}
 	local := rt.clock.NodeID()
-	if _, present := rt.graph.GetVertex(key); !present || rt.graph.VertexCount() != 1 ||
-		s.pendingLocalMutation != nil || s.LocalSeq(local) != 1 || s.publicationFaultCount != 0 {
+	if rt.graph.VertexCount() != len(keys) || s.pendingLocalMutation != nil ||
+		s.LocalSeq(local) != 1 || s.publicationFaultCount != 0 {
 		t.Fatal("failure before Search approval escaped graph rollback")
 	}
+	for _, key := range keys {
+		if _, present := rt.graph.GetVertex(key); !present {
+			t.Fatalf("rollback left %q absent", key)
+		}
+	}
 	fault = afterAdmission
-	if _, err := s.PutVertex(ctx, request); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, tarp.ErrTooLarge) {
+	if err := attempt(); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, tarp.ErrTooLarge) {
 		t.Fatalf("rejected terminal Put after Search approval = %v", err)
 	}
 	pending := s.pendingLocalMutation
@@ -2030,25 +2062,33 @@ func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
 	}
 	envelope, ok := pending.walOp.(*graphPutEffectEnvelope)
 	entries := pending.mutation.GetOp().GetReplicatedPutVertices().GetEntries()
-	if !ok || !slices.Equal(envelope.Accepted, []graphPutAcceptedEffect{{Index: 0, Kind: graphPutEffectBarrier}}) ||
-		len(entries) != 1 || entries[0].GetCausalBarrier().GetKey() != key {
-		t.Fatalf("terminal Put lost the exact accepted barrier slot: %+v", pending.walOp)
+	if !ok || len(entries) != len(wireKeys) || len(envelope.Accepted) != len(wireKeys) {
+		t.Fatalf("terminal Put lost accepted barrier slots: %+v", pending.walOp)
+	}
+	for i, key := range wireKeys {
+		if entries[i].GetCausalBarrier().GetKey() != key ||
+			envelope.Accepted[i] != (graphPutAcceptedEffect{Index: uint32(i), Kind: graphPutEffectBarrier}) {
+			t.Fatalf("terminal Put changed accepted barrier slot %d for %q", i, key)
+		}
 	}
 	original, err := encodeRelayRecord(envelope, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
-		return rt.graph.StoreRows(ctx, rows, snap, b, gen, graphcache.StorageKeys[string]{Vertices: []string{key}})
-	}); !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
-		t.Fatalf("generic writer could select the pending local D3 Put: %v", err)
+	for _, key := range keys {
+		if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
+			return rt.graph.StoreRows(ctx, rows, snap, b, gen, graphcache.StorageKeys[string]{Vertices: []string{key}})
+		}); !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+			t.Fatalf("generic writer could select pending local D3 for %q: %v", key, err)
+		}
 	}
-	if _, err := s.PutVertex(ctx, request); connect.CodeOf(err) != connect.CodeUnavailable ||
+	if err := attempt(); connect.CodeOf(err) != connect.CodeUnavailable ||
 		s.pendingLocalMutation != pending || s.LocalSeq(local) != 1 {
 		t.Fatalf("rejected repair replaced or advanced the original local owner: %v", err)
 	}
-	check := func(view *graphstore.ReadView, selected bool) {
+	checkKey := func(view *graphstore.ReadView, key string, selected bool) {
 		t.Helper()
+		preimage := preimages[key]
 		got, present, err := rows.GetVertexBytes(view.Snapshot, view.Generation, key)
 		if err != nil || present == selected || present && (got.HLC != preimage.HLC ||
 			!got.Expiration.Equal(preimage.Expiration) || !bytes.Equal(got.Value, preimage.Value)) {
@@ -2064,6 +2104,12 @@ func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
 		}
 		if _, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}); err != nil || found {
 			t.Fatalf("unexpected D4: %t, %v", found, err)
+		}
+	}
+	check := func(view *graphstore.ReadView, selected bool) {
+		t.Helper()
+		for _, key := range keys {
+			checkKey(view, key, selected)
 		}
 	}
 	checkCommitted := func(runtime *ServingRuntime, selected bool) {
@@ -2127,7 +2173,7 @@ func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
 	newer := &pb.Mutation{
 		Origin: peer[:], Seq: 1, Hlc: newHLC(envelope.Mutation.GetHlc().GetWallNs()+1, peer),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
-			Vertex: vertex(key, "newer"),
+			Vertex: vertex(keys[len(keys)-1], "newer"),
 		}}},
 	}
 	if err := receiver.ApplyMutation(ctx, newer); err != nil || receiver.LocalSeq(peer) != 1 {

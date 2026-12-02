@@ -524,17 +524,32 @@ func (o storedVertexEffect) matches(value *pb.Vertex) bool {
 
 func bindRejectedLocalVertexBarrier(ctx context.Context, stage *graphcache.VertexPutTransaction[string, *pb.Vertex], effect *graphPutEffectEnvelope) error {
 	entries := effect.Mutation.GetOp().GetReplicatedPutVertices().GetEntries()
-	if len(entries) != 1 || len(effect.Accepted) != 1 ||
-		effect.Accepted[0] != (graphPutAcceptedEffect{Index: 0, Kind: graphPutEffectBarrier}) || entries[0].GetCausalBarrier() == nil {
+	if len(entries) == 0 || len(entries) != len(effect.Accepted) {
 		return nil
 	}
-	key := entries[0].GetCausalBarrier().GetKey()
+	for i, entry := range entries {
+		if effect.Accepted[i] != (graphPutAcceptedEffect{Index: uint32(i), Kind: graphPutEffectBarrier}) || entry.GetCausalBarrier() == nil {
+			return nil
+		}
+	}
+	keys := make([]string, 0, len(entries))
+	items := make([]storedVertexEffect, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		key := entry.GetCausalBarrier().GetKey()
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+		items = append(items, storedVertexEffect{key: key})
+	}
 	stamp := hlcFromProto(effect.Mutation.GetHlc())
-	absence, err := stage.OwnRejectedBarrier(ctx, key, stamp)
+	absence, err := stage.OwnRejectedBarriers(ctx, keys, stamp)
 	if err != nil || absence == nil {
 		return err
 	}
-	effect.ownedVertices = &storedVertexEffects{stamp: stamp, items: []storedVertexEffect{{key: key}}, absence: absence}
+	effect.ownedVertices = &storedVertexEffects{stamp: stamp, items: items, absence: absence}
 	return nil
 }
 
@@ -856,6 +871,17 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 		owner.absence == nil && view.Lineage() != owner.lineage {
 		return graphstore.ErrGenerationChanged
 	}
+	if owner.absence != nil {
+		for _, item := range owner.items {
+			if _, found := touched[item.key]; !found || item.vertex != nil {
+				return graphstore.ErrInvalidRow
+			}
+			delete(touched, item.key)
+		}
+		floor := graphstore.Floor{HLC: owner.stamp, Expiration: owner.tombstoneExpiration}
+		return owner.absence.StoreTerminalRows(ctx, view, rows, batch, keys, floor)
+	}
+
 	for i, item := range owner.items {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -867,26 +893,7 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 		delete(touched, key)
 		tombstoneKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
 		barrierKey := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
-		if owner.absence != nil {
-			floor := graphstore.Floor{HLC: owner.stamp, Expiration: owner.tombstoneExpiration}
-			if item.vertex != nil || len(owner.items) != 1 {
-				return graphstore.ErrInvalidRow
-			}
-			present, err := owner.absence.CheckTerminalPreimage(ctx, view, key, floor)
-			if err != nil {
-				return err
-			}
-			if present {
-				if err := rows.DeleteVertex(batch, generation, key); err != nil {
-					return err
-				}
-			}
-			floorKey := barrierKey
-			if !floor.Expiration.IsZero() {
-				floorKey = tombstoneKey
-			}
-			return rows.PutFloor(batch, generation, floorKey, floor)
-		}
+
 		tombstone, tombstoneFound, err := rows.GetFloor(snap, generation, tombstoneKey)
 		if err != nil {
 			return err

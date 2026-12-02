@@ -24,7 +24,7 @@ type VertexPutStageResult struct {
 type VertexPutTransaction[S comparable, T any] struct {
 	stage    *stagedVertexMutation[S, T]
 	result   VertexPutStageResult
-	terminal *storedVertexTerminalPreimage[S]
+	terminal *storedVertexTerminalPreimage
 	stagedMutationLifecycle
 }
 
@@ -170,8 +170,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 
 		var cut storedVertexCut
 		var capture *storedVertexCut
-		if local && !appliedView && mixed == nil && len(items) == 1 &&
-			!items[0].Expiration.IsZero() && c.supportsStagedVertexTerminalLocked() {
+		if local && !appliedView && mixed == nil && c.supportsStagedVertexTerminalLocked() {
 			capture = &cut
 		}
 		before, err := c.vertexStagePreimagesLocked(ctx, vertexKeys, appliedView, capture)
@@ -285,10 +284,9 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			}
 		}
 		pendingStage = stage
-		var terminal *storedVertexTerminalPreimage[S]
-		if capture != nil && outcomes[0] == PutOutcomeExpired {
-			key := items[0].Key
-			terminal = stage.storedTerminalPreimage(key, cut, before[key], graphstore.Floor{HLC: ts})
+		var terminal *storedVertexTerminalPreimage
+		if capture != nil && allTerminalVertexPuts(applied, outcomes) {
+			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts})
 		}
 		stage.applyPutLocked(items, applied, outcomes, ts, before)
 		if mixed != nil {
@@ -307,6 +305,15 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			},
 		}, nil
 	}
+}
+
+func allTerminalVertexPuts(applied []int, outcomes []PutOutcome) bool {
+	for _, index := range applied {
+		if outcomes[index] != PutOutcomeExpired {
+			return false
+		}
+	}
+	return len(applied) != 0
 }
 
 func (c *GraphCache[S, T]) planStagedVertexPutLocked(
@@ -354,7 +361,7 @@ type IndexedVertexDelete[S comparable] = IndexedDelete[S]
 type VertexDeleteTransaction[S comparable, T any] struct {
 	stage    *stagedVertexMutation[S, T]
 	result   DeleteOutcomes
-	terminal *storedVertexTerminalPreimage[S]
+	terminal *storedVertexTerminalPreimage
 	stagedMutationLifecycle
 }
 
@@ -548,10 +555,9 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, err
 		}
 		pendingStage = stage
-		var terminal *storedVertexTerminalPreimage[S]
+		var terminal *storedVertexTerminalPreimage
 		if capture != nil {
-			key := keys[0]
-			terminal = stage.storedTerminalPreimage(key, cut, before[key], graphstore.Floor{HLC: ts, Expiration: expiration})
+			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts, Expiration: expiration})
 		}
 		if withoutTombstones {
 			owner, err := c.prepareStoredVertexAbsenceLocked(ctx, acceptedKeys, before)

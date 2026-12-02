@@ -63,7 +63,6 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 			if tc.kind == graphstore.VertexTombstone {
 				post.Expiration = now.Add(2 * time.Hour)
 			}
-			floorKey := graphstore.FloorKey[string]{Kind: tc.kind, Key: key}
 			keys := StorageKeys[string]{Vertices: []string{key}}
 			var owner *StoredVertexAbsence[string, string]
 			switch tc.name {
@@ -93,10 +92,10 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 					t.Fatal(err)
 				}
 				defer tx.Abort()
-				if owner, err := tx.OwnRejectedBarrier(ctx, key, before.HLC); owner != nil || err != nil {
+				if owner, err := tx.OwnRejectedBarriers(ctx, keys.Vertices, before.HLC); owner != nil || err != nil {
 					t.Fatalf("an older D3 acquired ownership: %v/%v", owner, err)
 				}
-				owner, err = tx.OwnRejectedBarrier(ctx, key, stamp)
+				owner, err = tx.OwnRejectedBarriers(ctx, keys.Vertices, stamp)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -117,25 +116,23 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 			if owner == nil || graph.pendingVertexAbsenceLocked() != owner {
 				t.Fatal("accepted terminal effect has no owner")
 			}
-			if _, err := owner.CheckTerminalPreimage(ctx, old, key, graphstore.Floor{HLC: before.HLC, Expiration: post.Expiration}); !errors.Is(err, ErrStoredVertexAbsencePending) {
+			publish := func(scope StorageKeys[string], floor graphstore.Floor) error {
+				return db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+					return owner.StoreTerminalRows(ctx, old, rows, batch, scope, floor)
+				})
+			}
+			if err := publish(keys, graphstore.Floor{HLC: before.HLC, Expiration: post.Expiration}); !errors.Is(err, ErrStoredVertexAbsencePending) {
 				t.Fatalf("wrong deadline or stamp accepted: %v", err)
 			}
-			if present, err := owner.CheckTerminalPreimage(ctx, old, key, post); err != nil || present != tc.old {
-				t.Fatalf("exact terminal preimage = %t/%v, want %t", present, err, tc.old)
+			if err := publish(StorageKeys[string]{Vertices: []string{key, "foreign"}}, post); !errors.Is(err, ErrStoredVertexAbsencePending) {
+				t.Fatalf("wrong terminal scope accepted: %v", err)
 			}
 			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 				return graph.StoreRows(ctx, rows, snap, batch, gen, keys)
 			}); !errors.Is(err, ErrStoredVertexAbsencePending) {
 				t.Fatalf("generic writer selected the terminal effect: %v", err)
 			}
-			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
-				if tc.old {
-					if err := rows.DeleteVertex(batch, gen, key); err != nil {
-						return err
-					}
-				}
-				return rows.PutFloor(batch, gen, floorKey, post)
-			}); err != nil {
+			if err := publish(keys, post); err != nil {
 				t.Fatal(err)
 			}
 			owner.StorageVerticesPublished(keys)
