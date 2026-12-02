@@ -10,7 +10,8 @@ import (
 )
 
 // StorageKeys identifies the graph portion of one service publication. Edge
-// keys include both endpoint rows when the operation may have created them.
+// keys may include both endpoint payloads. Only explicit Vertex keys include
+// their causal floors.
 type StorageKeys[S comparable] struct {
 	Vertices             []S
 	Edges                []EdgeKey[S]
@@ -35,10 +36,10 @@ func (c *GraphCache[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[
 }
 
 func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
-	vertices := make(map[S]struct{}, len(keys.Vertices))
+	vertices := make(map[S]bool, len(keys.Vertices))
 	edges := make(map[EdgeKey[S]]struct{}, len(keys.Edges))
 	for _, key := range keys.Vertices {
-		vertices[key] = struct{}{}
+		vertices[key] = true
 	}
 	for _, key := range keys.Edges {
 		edges[key] = struct{}{}
@@ -55,8 +56,11 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 			return err
 		}
 		if !keys.SkipImplicitVertices {
-			vertices[key.Tail] = struct{}{}
-			vertices[key.Head] = struct{}{}
+			for _, endpoint := range [...]S{key.Tail, key.Head} {
+				if !vertices[endpoint] {
+					vertices[endpoint] = false
+				}
+			}
 		}
 		if err := c.storeEdgeLocked(ctx, rows, snapshot, batch, generation, key); err != nil {
 			return err
@@ -70,7 +74,7 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 			return err
 		}
 	}
-	for key := range vertices {
+	for key, withFloors := range vertices {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -83,6 +87,10 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 		}
 		if err != nil {
 			return err
+		}
+		if !withFloors {
+			// Reviving an endpoint preserves any accepted Vertex floors.
+			continue
 		}
 		fk := graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key}
 		if err := storeFloor(rows, batch, generation, fk, tombstoneEntry{ts: c.vertexCausalBarriers[key]}); err != nil {
