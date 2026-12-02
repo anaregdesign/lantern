@@ -100,11 +100,19 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 	if base == nil || !base.reuseVertexReplacementDescriptors || replacement == nil {
 		return nil, errors.New("graphcache: missing certified cold Vertex replacement base")
 	}
-	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, appends)
+	var folds *snapshotSourceFoldReuse[S, T]
+	if appends != nil {
+		folds = &appends.snapshotSourceFoldReuse
+	}
+	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, folds)
 	if err != nil {
 		return nil, err
 	}
 	if !c.hasReusableVertexStorageLocked() {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	if replacement.ChangesVertexMembership() && (!base.reuseVertexMembershipDescriptors || c.hasVertexDictionaryRefs()) {
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}
@@ -122,16 +130,46 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 		for addition := range additions {
 			_, _, present, _ := c.vertices.PeekResident(addition.Key)
 			_, shared := c.dict.lookup(addition.Key)
-			if present || shared || c.vertexHasFloorsLocked(addition.Key) || c.hasVertexDictionaryRefs() {
+			if present || shared || c.vertexHasFloorsLocked(addition.Key) {
 				stage.Abort()
 				return nil, graphstore.ErrGenerationChanged
 			}
 		}
 	}
-	if renew != nil || additions != nil {
+	removals := replacement.VertexRemovals()
+	if removals != nil {
+		for removal := range removals {
+			_, expiration, present, cold := c.vertices.PeekResident(removal.Key)
+			_, shared := c.dict.lookup(removal.Key)
+			if !present || !cold || !expiration.Equal(removal.Expiration) || shared || c.vertexHasFloorsLocked(removal.Key) {
+				stage.Abort()
+				return nil, graphstore.ErrGenerationChanged
+			}
+		}
+	}
+	if renew != nil || additions != nil || removals != nil {
 		stage.commitDescriptors = func() {
 			if renew != nil {
 				renew()
+			}
+			if removals != nil {
+				for removal := range removals {
+					c.deleteVertexStoragePreindexedLocked(removal.Key)
+					hasFloor := removal.Tombstone != (graphstore.Floor{})
+					if hasFloor {
+						deadline := removal.Tombstone.Expiration
+						c.setVertexTombstoneProjectionLocked(removal.Key, tombstoneEntry{
+							ts: removal.Tombstone.HLC, expiration: deadline,
+						})
+						// Only the changed deadlines belong to the selector.
+						// Normal maintenance can compact stale entries.
+						c.pushVertexTombstoneDeadlineLocked(removal.Key, deadline)
+						if c.oldestVertexTombstoneDeadline.IsZero() || deadline.Before(c.oldestVertexTombstoneDeadline) {
+							c.oldestVertexTombstoneDeadline = deadline
+						}
+					}
+					c.updateVertexCausalIdentityLocked(removal.Key, removal.Clocked, hasFloor)
+				}
 			}
 			if additions != nil {
 				for addition := range additions {
@@ -244,20 +282,31 @@ func (c *GraphCache[S, T]) BeginStorageGenerationInstallWithSourceAppends(
 	if appends == nil {
 		return nil, errors.New("graphcache: missing certified Source appends")
 	}
-	return c.beginReusedStorageGenerationInstall(candidate, base, appends)
+	return c.beginReusedStorageGenerationInstall(candidate, base, &appends.snapshotSourceFoldReuse)
+}
+
+// BeginStorageGenerationInstallWithEdgeReset keeps the verified Reset
+// replacement private until the same selector that publishes the baseline.
+func (c *GraphCache[S, T]) BeginStorageGenerationInstallWithEdgeReset(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, reset *SnapshotEdgeResetReuse[S, T],
+) (*WholeStateInstall[S, T], error) {
+	if reset == nil || reset.snapshotSourceFoldReuse == nil {
+		return nil, errors.New("graphcache: missing certified Edge Reset")
+	}
+	return c.beginReusedStorageGenerationInstall(candidate, base, reset.snapshotSourceFoldReuse)
 }
 
 func (c *GraphCache[S, T]) beginReusedStorageGenerationInstall(
-	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, appends *SnapshotAddedSourceReuse[S, T],
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, folds *snapshotSourceFoldReuse[S, T],
 ) (*WholeStateInstall[S, T], error) {
 	if base == nil || !base.reuseDescriptors {
 		return nil, errors.New("graphcache: missing certified storage projection base")
 	}
 	stage, err := c.beginWholeStateInstall(candidate, base)
-	if err != nil || appends == nil {
+	if err != nil || folds == nil {
 		return stage, err
 	}
-	stage.finishSourceFolds, err = appends.beginLocked(c)
+	stage.finishSourceFolds, err = folds.beginLocked(c)
 	if err != nil {
 		stage.Abort()
 		return nil, err

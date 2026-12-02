@@ -256,19 +256,22 @@ def changed(root, base, head="HEAD"):
     return changes
 
 
-def classify_revisions(root, base, head):
-    """Return one dependency decision for the complete committed range."""
+def classify_revisions(root, base, head, *, ignore_modified=()):
+    """Classify a committed range with optional consumer-specific exclusions."""
     try:
         changes = changed(root, base, head)
-        semantic, owners = dependency_scope.classify(root, base, head, changes, GO_CONSUMERS)
-        result = affected(changes, semantic, owners)
+        # Apply consumer exclusions only after validating both tree modes.
+        scoped = {path: status for path, status in changes.items()
+                  if status != "M" or path not in ignore_modified}
+        semantic, owners = dependency_scope.classify(root, base, head, scoped, GO_CONSUMERS)
+        result = affected(scoped, semantic, owners)
         # Dart knows the consumers of some shared integration fixtures. Keep
         # verified host workflow edits independent of those fixtures. Dependency
         # narrowing still needs the complete module decision from affected().
         if result["full"]:
             result["semantic"] = {p: kind for p, kind in semantic.items()
                                   if kind in {"ci-routing", "workflow-steps"}}
-        return result | hosted(result, changes) | {"evidence_candidate": evidence_only_pr.is_candidate(changes)}
+        return result | hosted(result, scoped) | {"evidence_candidate": evidence_only_pr.is_candidate(changes)}
     except (ValueError, OSError, AttributeError, IndexError, TypeError, subprocess.CalledProcessError) as error:
         result = full(f"classification unavailable: {type(error).__name__}")
         return result | hosted(result, {})

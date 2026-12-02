@@ -1356,7 +1356,11 @@ snapshot_runtime() {
         --argjson metrics "$metric_samples" \
       '{endpoint: $ep, goroutines: $g, heap_inuse_bytes: $hi, heap_alloc_bytes: $ha, heap_objects: $ho, vertex_hlc_entries: $vhe, vertex_hlc_high_water: $vhw, metrics: $metrics}')" )
   done
-  printf '%s\n' "${samples[@]}" | jq -s '.' > "$out"
+  (
+    # The operative goroutine checker requires private PRE and POST evidence.
+    if [[ "$goroutine_policy" == "1" ]]; then umask 077; fi
+    printf '%s\n' "${samples[@]}" | jq -s '.' > "$out"
+  )
 }
 
 run_ghz() {

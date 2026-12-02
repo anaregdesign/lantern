@@ -70,7 +70,7 @@ func compareStoredAppendSources(a, b storedEdgeAppendSource) int {
 // sum with one float32 addition per item. For an inversion or an insert
 // before the committed tail, every request prefix gets its own exact fold.
 // Pending Sources stay in memory; committed Sources stream from the cut.
-func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, now time.Time, admission *WriteAdmission) (err error) {
+func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, now time.Time, admission *WriteAdmission, view *graphstore.ReadView) (err error) {
 	c := s.cache
 	if c.storage == nil {
 		return errors.New("graphcache: committed Edge Add requires bound storage")
@@ -84,15 +84,18 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	if ts == (hlc.Timestamp{}) || c.storage.recoveryExpired || !c.storage.sourceOrderVerified.Load() {
 		return nil
 	}
-	view, err := c.storage.read()
-	if err != nil {
-		return c.storage.fence(err)
+	if view == nil {
+		view, err = c.storage.read()
+		if err != nil {
+			return c.storage.fence(err)
+		}
+		defer func() {
+			if closeErr := view.Close(); closeErr != nil {
+				err = errors.Join(err, c.storage.fence(closeErr))
+			}
+		}()
 	}
 	defer func() {
-		if closeErr := view.Close(); closeErr != nil {
-			err = c.storage.fence(errors.Join(err, closeErr))
-			return
-		}
 		if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, ErrEdgeEndpointNotLive) {
 			err = c.storage.fence(err)
 		}

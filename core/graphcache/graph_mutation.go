@@ -6,6 +6,8 @@ import (
 	"math"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
@@ -139,25 +141,22 @@ func (m *stagedGraphMutation[S, T]) checkBudget() error {
 	return nil
 }
 
-func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices []VertexItem[S, T], applied []int, outcomes []PutOutcome, vertex *stagedVertexMutation[S, T], ts hlc.Timestamp, local bool) error {
+func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices []VertexItem[S, T], applied []int, outcomes []PutOutcome, vertex *stagedVertexMutation[S, T], ts hlc.Timestamp, local bool) (err error) {
 	if err := m.checkBudget(); err != nil {
 		return err
 	}
+	var cut *graphstore.ReadView
 	if local {
-		final := make(map[S]bool, len(applied))
-		for _, i := range applied {
-			final[vertices[i].Key] = outcomes[i] == PutOutcomeAppliedAndLive
+		cut, err = m.validateEndpointsLocked(c, vertices, applied, outcomes, vertex.applicationTime)
+		if cut != nil {
+			defer func() {
+				if closeErr := cut.Close(); closeErr != nil {
+					err = errors.Join(err, c.storage.fence(closeErr))
+				}
+			}()
 		}
-		for _, edge := range m.edges {
-			for _, key := range [...]S{edge.Tail, edge.Head} {
-				live, planned := final[key]
-				if !planned {
-					live = c.vertices.HasAt(key, vertex.applicationTime)
-				}
-				if !live {
-					return ErrEdgeEndpointNotLive
-				}
-			}
+		if err != nil {
+			return err
 		}
 	}
 	// Count retained rows, including expired ones, before the shared planner
@@ -191,7 +190,7 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 	}
 	edges := &stagedEdgeAdd[S, T]{cache: c, vertex: vertex}
 	if c.storage != nil && len(m.edges) != 0 {
-		if err := edges.planStoredEdgeAppend(m.ctx, m.edges, ts, vertex.applicationTime, nil); err != nil {
+		if err := edges.planStoredEdgeAppend(m.ctx, m.edges, ts, vertex.applicationTime, nil, cut); err != nil {
 			return err
 		}
 	}
@@ -208,6 +207,53 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 	vertex.dict.capture(c.dict, keys, len(keys))
 	m.edgeStage = edges
 	return m.checkBudget()
+}
+
+// Mixed Add admits endpoints from the final applied Vertex view. Borrow one
+// cut for all untouched cold endpoints and the subsequent stored Edge plan.
+// The caller closes any returned cut, including on error.
+func (m *stagedGraphMutation[S, T]) validateEndpointsLocked(c *GraphCache[S, T], vertices []VertexItem[S, T], applied []int, outcomes []PutOutcome, now time.Time) (*graphstore.ReadView, error) {
+	liveByKey := make(map[S]bool, len(applied))
+	for _, i := range applied {
+		liveByKey[vertices[i].Key] = outcomes[i] == PutOutcomeAppliedAndLive
+	}
+	var cut *graphstore.ReadView
+	for _, edge := range m.edges {
+		if err := m.checkBudget(); err != nil {
+			return cut, err
+		}
+		for _, key := range [...]S{edge.Tail, edge.Head} {
+			live, known := liveByKey[key]
+			if !known {
+				slot := c.appliedVertexSlotLocked(key)
+				switch slot.kind {
+				case appliedVertexWarm:
+					live = cache.IsLiveAt(slot.expiration, now)
+				case appliedVertexCold:
+					if cut == nil {
+						if err := c.StorageError(); err != nil {
+							return nil, err
+						}
+						var err error
+						cut, err = c.storage.read()
+						if err != nil {
+							return nil, c.storage.fence(err)
+						}
+					}
+					meta, err := c.storage.readColdVertexMetadata(cut, key, slot.expiration)
+					if err != nil {
+						return cut, err
+					}
+					live = cache.IsLiveAt(meta.Expiration, now)
+				}
+				liveByKey[key] = live
+			}
+			if !live {
+				return cut, ErrEdgeEndpointNotLive
+			}
+		}
+	}
+	return cut, nil
 }
 
 func (tx *GraphMutationTransaction[S, T]) Result() GraphMutationResult {

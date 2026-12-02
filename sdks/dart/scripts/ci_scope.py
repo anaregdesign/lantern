@@ -23,6 +23,11 @@ WIRE = {"parent", "offline", "sqlite"}
 # These Core packages have no Flutter platform inputs. Their consumer-visible
 # behavior still runs against the Dart parent and Offline real-wire clients on PRs.
 CORE_STORAGE = ("core/graphcache/", "core/graphstore/")
+# The benchmark runner and its scenario contracts have no Dart job consumers.
+BENCHMARK_HOST = {
+    "testbed/bench/run.sh",
+    "testbed/bench/scenarios_gate_test.go",
+}
 IOS_HARNESS = {
     "sdks/dart/example/test/ios_smoke_ci_test.dart",
     "sdks/dart/example/tool/ios_backend_observation.py",
@@ -68,6 +73,9 @@ def selected_jobs(changes, impact, *, pull_request=False):
     paths.difference_update(path for path, kind in semantics.items() if kind in {"ci-routing", "workflow-steps"})
     if not paths:
         return jobs, "host workflow and routing contracts"
+    paths.difference_update(path for path in BENCHMARK_HOST if changes.get(path) == "M")
+    if not paths:
+        return jobs, "Go benchmark host inputs"
     if paths <= EXAMPLE_DEPENDENCIES and all(semantics.get(path) == "package-dependency" for path in paths):
         jobs.add("example_lock")
     if "release-host" in impact.get("fixture_contracts", ()):
@@ -162,7 +170,7 @@ def main():
             if docs_only or evidence_only:
                 jobs, reason = set(), "documentation or physical evidence"
             else:
-                impact = validation_scope.classify_revisions(Path.cwd(), *revisions)
+                impact = validation_scope.classify_revisions(Path.cwd(), *revisions, ignore_modified=BENCHMARK_HOST)
                 jobs, reason = selected_jobs(paths, impact, pull_request=env["GITHUB_EVENT_NAME"] == "pull_request")
     except (KeyError, UnicodeError, ValueError, OSError, subprocess.CalledProcessError):
         jobs, reason = JOBS.copy(), "unavailable change range"

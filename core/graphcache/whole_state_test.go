@@ -754,7 +754,10 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen))
 	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-		return write(gen, w, old)
+		return errors.Join(write(gen, w, old),
+			rows.PutVertex(w, gen, "removed", graphstore.Vertex[string]{
+				Value: "old isolated", Expiration: deadline, HLC: hlc.Timestamp{WallNs: 1},
+			}))
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -795,15 +798,15 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	}
 	graph.vertices.ReleaseValue("zero")
 	base := certify(true)
-	if !base.CanReuseVertexInsertionDescriptors(view) {
-		t.Fatal("edge-only projection must allow isolated Vertex insertions")
+	if !base.CanReuseVertexMembershipDescriptors(view) {
+		t.Fatal("edge-only projection must allow isolated Vertex membership changes")
 	}
 	// A whole-state install from a materialized graph can retain dictionary
 	// ownership for standalone Vertices. Updating its existing descriptors
 	// does not require the ownership proof needed for new keys.
 	graph.dict.edgeOnly = false
-	if materialized := certify(true); materialized.CanReuseVertexInsertionDescriptors(view) {
-		t.Fatal("materialized projection must fall back for isolated Vertex insertions")
+	if materialized := certify(true); materialized.CanReuseVertexMembershipDescriptors(view) {
+		t.Fatal("materialized projection must fall back for isolated Vertex membership changes")
 	}
 	graph.dict.edgeOnly = true
 	graph.vertexHLC = map[string]hlc.Timestamp{"stamped": old.HLC}
@@ -834,7 +837,8 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	if err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		var err error
 		shape, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
-		if shape == nil || shape.ExpirationChanges() == nil || shape.VertexInsertions() == nil || !base.CanReuseVertexReplacementDescriptors(active) {
+		if shape == nil || shape.ExpirationChanges() == nil || shape.VertexInsertions() == nil ||
+			shape.VertexRemovals() == nil || !base.CanReuseVertexReplacementDescriptors(active) {
 			t.Fatalf("staged replacement proof = %v/%v", shape, err)
 		}
 		return err
@@ -869,6 +873,9 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 		}
 		if _, _, present, _ := descriptors.PeekResident("inserted"); present {
 			t.Fatal("unselected Vertex had a resident descriptor")
+		}
+		if _, expiry, present, cold := descriptors.PeekResident("removed"); !present || !cold || !expiry.Equal(deadline) {
+			t.Fatalf("unselected removal changed the old Vertex: expiration=%v present=%t cold=%t", expiry, present, cold)
 		}
 	}
 	stage := begin()
@@ -918,11 +925,17 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 		descriptors.HasAt("inserted", deadline) {
 		t.Fatalf("isolated Vertex value/deadline = %q/%t/%v", value, live, err)
 	}
+	if _, present, err := graph.ReadVertex("removed"); err != nil || present {
+		t.Fatalf("selected removal still reads as present: %t/%v", present, err)
+	}
+	if row, present, err := rows.GetVertex(view.Snapshot, view.Generation, "removed"); err != nil || !present || row.Value != "old isolated" {
+		t.Fatalf("old pinned View lost the removed Vertex: %+v/%t/%v", row, present, err)
+	}
 	if graph.VertexHLCCount() != 0 || graph.VertexCount() != 4 {
 		t.Fatalf("selected Vertex descriptor count = %d; resident clocks = %d", graph.VertexCount(), graph.VertexHLCCount())
 	}
-	if got := graph.CausalMetadataStats(); got.VertexEntries != oldCausalUsage.VertexEntries+1 || !got.VertexOverLimit ||
-		got.VertexEstimatedBytes != oldCausalUsage.VertexEstimatedBytes+causalVertexIdentityBaseBytes+causalKeyPayloadBytes("inserted") {
+	if got := graph.CausalMetadataStats(); got.VertexEntries != oldCausalUsage.VertexEntries || !got.VertexOverLimit ||
+		got.VertexEstimatedBytes != oldCausalUsage.VertexEstimatedBytes+causalKeyPayloadBytes("inserted")-causalKeyPayloadBytes("removed") {
 		t.Fatalf("isolated Vertex causal usage = %+v, previous %+v", got, oldCausalUsage)
 	}
 	oracle := NewGraphCacheWithStaging[string, string](0)

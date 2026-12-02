@@ -36,6 +36,7 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 	newClock := hlc.Timestamp{WallNs: 3}
 	deadline := at.Add(time.Minute)
 	edge := EdgeKey[string]{Tail: "a\x00", Head: "b"}
+	const isolated = "ab-isolated"
 	dangling := EdgeKey[string]{Tail: "dangling\x00tail", Head: "dangling-head"}
 	id := SourceID{ContribID: [24]byte{1}}
 	cut := FloorKey[string]{Kind: VertexBarrier, Key: edge.Tail}
@@ -44,6 +45,7 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 		return errors.Join(
 			rows.PutVertex(w, gen, edge.Tail, v),
 			rows.PutVertex(w, gen, edge.Head, Vertex[string]{Value: permanent}),
+			rows.PutVertex(w, gen, isolated, Vertex[string]{Value: "isolated", HLC: newClock}),
 			rows.PutEdge(w, gen, edge, Edge{}),
 			rows.ReplaceSource(w, gen, edge, id, nil, &source),
 			rows.PutEdge(w, gen, dangling, Edge{}),
@@ -62,6 +64,11 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 	if err := db.EnsureTopologyStats(ctx); err != nil {
 		t.Fatal(err)
 	}
+	retainedDelete := Floor{HLC: hlc.Timestamp{WallNs: newClock.WallNs + 1}, Expiration: deadline}
+	deleteIsolated := func(gen uint64, w Writer, f Floor) error {
+		return errors.Join(rows.DeleteVertex(w, gen, isolated),
+			rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexTombstone, Key: isolated}, f))
+	}
 	for _, tc := range []struct {
 		name            string
 		change          func(uint64, Writer) error
@@ -71,6 +78,8 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 		deadlineAfter   time.Time
 		changesDeadline bool
 		insertKey       string
+		remove          bool
+		removeFloor     Floor
 		want            error
 	}{
 		{name: "payload and clock changes", match: true},
@@ -113,6 +122,22 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 		}},
 		{name: "missing vertex", change: func(gen uint64, w Writer) error {
 			return rows.DeleteVertex(w, gen, edge.Head)
+		}},
+		{name: "isolated floor-free removal", match: true, remove: true, change: func(gen uint64, w Writer) error {
+			return rows.DeleteVertex(w, gen, isolated)
+		}},
+		{name: "isolated removal with live D4", match: true, remove: true, removeFloor: retainedDelete, change: func(gen uint64, w Writer) error {
+			return deleteIsolated(gen, w, retainedDelete)
+		}},
+		{name: "isolated removal with stale D4 HLC", change: func(gen uint64, w Writer) error {
+			return deleteIsolated(gen, w, Floor{HLC: hlc.Timestamp{WallNs: newClock.WallNs - 1}, Expiration: deadline})
+		}},
+		{name: "isolated removal with elapsed D4", change: func(gen uint64, w Writer) error {
+			return deleteIsolated(gen, w, Floor{HLC: retainedDelete.HLC, Expiration: at})
+		}},
+		{name: "unrelated D4 accompanies isolated removal", change: func(gen uint64, w Writer) error {
+			return errors.Join(deleteIsolated(gen, w, retainedDelete),
+				rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexTombstone, Key: "unrelated"}, retainedDelete))
 		}},
 		{name: "changed vertex identity", change: func(gen uint64, w Writer) error {
 			return errors.Join(rows.DeleteVertex(w, gen, edge.Head),
@@ -185,6 +210,16 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 					t.Fatalf("replacement shape = %v/%v, want match %t/%v", replacement, err, tc.match, tc.want)
 				}
 				if replacement != nil {
+					removals := replacement.VertexRemovals()
+					if (removals != nil) != tc.remove {
+						t.Fatalf("unexpected removal plan: %t", removals != nil)
+					}
+					if removals != nil {
+						got := slices.Collect(removals)
+						if len(got) != 1 || got[0].Key != isolated || !got[0].Expiration.IsZero() || !got[0].Clocked || got[0].Tombstone != tc.removeFloor {
+							t.Fatalf("isolated Vertex removals = %+v", got)
+						}
+					}
 					additions := replacement.VertexInsertions()
 					if (additions != nil) != (tc.insertKey != "") {
 						t.Fatalf("unexpected insertion plan: %t", additions != nil)

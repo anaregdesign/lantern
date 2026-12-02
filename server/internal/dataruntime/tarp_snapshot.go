@@ -296,7 +296,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 				if err != nil {
 					return s.snapshotShapeProbeError(ctx, err)
 				}
-				if replacement != nil && replacement.VertexInsertions() != nil && !initial.coldBase.CanReuseVertexInsertionDescriptors(active) {
+				if replacement != nil && replacement.ChangesVertexMembership() && !initial.coldBase.CanReuseVertexMembershipDescriptors(active) {
 					return nil
 				}
 				if replacement != nil {
@@ -644,7 +644,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if graph == nil || at.IsZero() {
 			return nil, errors.New("service: incomplete prepared receipt graph")
 		}
-		reusedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at)
+		reusedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at, item.capture.GraphSource != nil)
 		if err != nil {
 			return nil, err
 		}
@@ -722,18 +722,29 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 // reusableReceiptGraph compares and certifies the prepared Graph on one
 // reserved cut. Drift retries before allocating a detached projection.
 func (s *Executor) reusableReceiptGraph(
-	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time,
+	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time, verifiedNative bool,
 ) (*snapshotProjectionSelection, error) {
 	var reused *snapshotProjectionSelection
 	err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		var counts map[graphstore.EdgeKey[string]]int
+		var reset *graphstore.SnapshotEdgeReset[string]
 		var matches bool
 		var err error
 		if s.namespaceFormat != "" {
 			// Native namespaced receipt staging accepts only protected
 			// Edge frames. The complete raw proof keeps all other Graph
 			// rows, including the Edge headers and endpoint metadata.
-			counts, matches, err = rows.CompareGraphSourceAppends(ctx, staged, active.Rows(), at)
+			if verifiedNative {
+				// The sealed native stage rejects unprotected frames in this
+				// namespace. Its retained Reset row comes from those same
+				// validated bytes, without a merge or endpoint synthesis.
+				counts, reset, matches, err = rows.CompareGraphSourceAppendsOrReset(ctx, staged, active.Rows(), at)
+				if err != nil {
+					return s.snapshotShapeProbeError(ctx, err)
+				}
+			} else {
+				counts, matches, err = rows.CompareGraphSourceAppends(ctx, staged, active.Rows(), at)
+			}
 		} else {
 			matches, err = staged.EqualGraph(ctx, active.Rows())
 		}
@@ -776,13 +787,19 @@ func (s *Executor) reusableReceiptGraph(
 		}
 		if !certified.CanReuseDescriptors(active) ||
 			(vertexReplacement != nil || edgeInsertion != nil) && !certified.CanReuseVertexReplacementDescriptors(active) ||
-			vertexReplacement != nil && vertexReplacement.VertexInsertions() != nil && !certified.CanReuseVertexInsertionDescriptors(active) {
+			vertexReplacement != nil && vertexReplacement.ChangesVertexMembership() && !certified.CanReuseVertexMembershipDescriptors(active) {
 			return nil
 		}
 		reuse := &snapshotProjectionSelection{
 			method: snapshotProjectionEquivalent, coldBase: certified, vertexReplacement: vertexReplacement, edgeInsertion: edgeInsertion,
 		}
 		switch {
+		case reset != nil:
+			reuse.edgeReset = s.runtime.graph.PrepareSnapshotEdgeResetReuse(active.Database(), reset)
+			if reuse.edgeReset == nil {
+				return nil
+			}
+			reuse.method = snapshotProjectionReceiptReset
 		case edgeInsertion != nil:
 			reuse.method = snapshotProjectionEdgeInsertion
 		case vertexReplacement != nil:

@@ -193,7 +193,10 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		resetOwner = effect.ownedReset
 		staged = resetOwner
 	}
-	stagedSearchAdmission := staged != nil && !appliedContributionDelete && addOwner == nil && resetOwner == nil
+	// A selected absence can remove Search documents and still contributes to
+	// the journal. It cannot introduce a document that requires admission.
+	_, appliedVertexAbsence := staged.(*graphcache.StoredVertexAbsence[string, *pb.Vertex])
+	stagedSearchAdmission := staged != nil && !appliedContributionDelete && !appliedVertexAbsence && addOwner == nil && resetOwner == nil
 	if edgeAdd, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
 		stagedSearchAdmission = edgeAdd.RequiresSearchAdmission()
 		if edgeAdd.OverlapsStoredEdgeAddOwner() {

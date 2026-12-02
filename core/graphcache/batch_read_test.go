@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"runtime"
 	"slices"
@@ -10,6 +11,10 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 func TestVisitVerticesSharesTTLAcrossTheBatch(t *testing.T) {
@@ -81,6 +86,109 @@ func TestVisitVerticesColdReadError(t *testing.T) {
 			t.Fatalf("single: loaded=%v, visited=%v, err=%v", loaded, visited, err)
 		}
 	})
+}
+
+func newStoredVertexVisitTest(t *testing.T, values map[string]string) (*GraphCache[string, string], *graphstore.DB, *graphstore.Rows[string, string]) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for key, value := range values {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: value}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return c.RestoreStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return c, db, rows
+}
+
+func TestVisitStoredVerticesKeepsPinnedAppliedView(t *testing.T) {
+	c, db, rows := newStoredVertexVisitTest(t, map[string]string{
+		"warm": "superseded", "cold": "prior cut", "owned": "owned Delete", "legacy": "legacy Delete",
+	})
+	ctx := t.Context()
+	if !c.PutVertexWithExpirationHLC("warm", "applied warm", time.Time{}, hlc.Timestamp{WallNs: 1}) {
+		t.Fatal("could not apply warm postimage")
+	}
+	deleteStage, err := c.BeginStoredVertexDeleteWithoutTombstones(ctx, []string{"owned"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteStage.Commit()
+	if !c.DeleteVertex("legacy") {
+		t.Fatal("could not apply legacy removal")
+	}
+	keys := []string{"warm", "cold", "owned", "legacy", "cold"}
+	want := []string{"applied warm", "prior cut", "", "", "prior cut"}
+	i := 0
+	if err := c.VisitVertices(ctx, keys, func(key, value string, found bool) {
+		if key != keys[i] || value != want[i] || found != (want[i] != "") {
+			t.Fatalf("slot %d = %q/%q/%t, want %q/%q/%t", i, key, value, found, keys[i], want[i], want[i] != "")
+		}
+		if i == 0 {
+			// This write only advances the physical storage. The callback
+			// does not reenter the graph or cache.
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return rows.PutVertex(w, gen, "cold", graphstore.Vertex[string]{Value: "later cut"})
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		i++
+	}); err != nil || i != len(keys) {
+		t.Fatalf("visit count %d, error %v", i, err)
+	}
+	if value, found, err := c.ReadVertex("cold"); value != "later cut" || !found || err != nil {
+		t.Fatalf("next visit should follow the newer cut: %q/%t/%v", value, found, err)
+	}
+}
+
+func TestVisitStoredVerticesStopsAtCanceledOrInvalidRow(t *testing.T) {
+	c, db, rows := newStoredVertexVisitTest(t, map[string]string{"first": "ok", "unreadable": "retained"})
+	if err := db.UpdateRows(t.Context(), func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		broken := &corruptVertexRowWriter{Writer: w, corruptAt: 1}
+		return rows.PutVertex(broken, gen, "unreadable", graphstore.Vertex[string]{Value: "retained"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"first", "unreadable", "first"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var visited []string
+	err := c.VisitVertices(ctx, keys, func(key, _ string, _ bool) {
+		visited = append(visited, key)
+		cancel()
+	})
+	if !errors.Is(err, context.Canceled) || !slices.Equal(visited, keys[:1]) || c.StorageError() != nil {
+		t.Fatalf("canceled visit: keys %v, error %v, fault %v", visited, err, c.StorageError())
+	}
+	visited = nil
+	err = c.VisitVertices(t.Context(), keys, func(key, _ string, _ bool) {
+		visited = append(visited, key)
+	})
+	if !errors.Is(err, graphstore.ErrInvalidRow) || !slices.Equal(visited, keys[:1]) || !errors.Is(c.StorageError(), graphstore.ErrInvalidRow) {
+		t.Fatalf("malformed visit: keys %v, error %v, fault %v", visited, err, c.StorageError())
+	}
 }
 
 func TestGetEdgeDetailsRequestAlignmentAndVisibility(t *testing.T) {

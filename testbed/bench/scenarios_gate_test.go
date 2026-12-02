@@ -4603,6 +4603,7 @@ local_time_capture() {
 	t.Run("PRE reuses exactly one original response", func(t *testing.T) {
 		dir := t.TempDir()
 		fixture := `set -euo pipefail
+umask 022
 goroutine_policy=1
 receipt_driver=1
 REPLICA_METRICS_PORTS=(9390 9391 9392)
@@ -4616,17 +4617,32 @@ curl() {
  printf '%s\n' "$CONTEXT_METRICS"
  printf '%s\n' 'lantern_changes_active_streams 0' 'lantern_subscribe_active_streams 2' 'lantern_anti_entropy_cycles_total 1' 'lantern_peer_connected{peer="https://peer-1:6381"} 1' 'lantern_peer_connected{peer="https://peer-2:6381"} 1' 'arbitrary_private_metric{value="do-not-retain"} 1'
 }
-` + receiptSnapshotShellFunctions(t) + "\nsnapshot_runtime \"$OUTDIR/runtime_pre.json\"\n"
+` + receiptSnapshotShellFunctions(t) + `
+attempt="$OUTDIR/goroutine_policy_pre_attempts/001"
+mkdir -p "$attempt"
+snapshot_runtime "$attempt/runtime_pre.json" "$attempt"
+snapshot_runtime "$OUTDIR/runtime_post.json"
+`
 		output, _, err := runGoroutinePolicyShell(t, fixture, "OUTDIR="+dir, "CONTEXT_METRICS="+receiptRuntimeContextMetrics)
 		if err != nil {
 			t.Fatalf("same-response PRE: %v %s", err, output)
 		}
 		calls, err := os.ReadFile(filepath.Join(dir, "scrapes"))
-		if err != nil || len(strings.Split(strings.TrimSpace(string(calls)), "\n")) != 3 {
-			t.Fatalf("PRE added a scrape: %s %v", calls, err)
+		if err != nil || len(strings.Split(strings.TrimSpace(string(calls)), "\n")) != 6 {
+			t.Fatalf("expected one scrape per replica in PRE and POST: %s %v", calls, err)
+		}
+		attempt := filepath.Join(dir, "goroutine_policy_pre_attempts", "001")
+		for _, path := range []string{filepath.Join(attempt, "runtime_pre.json"), filepath.Join(dir, "runtime_post.json")} {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("operative runtime evidence %s has mode %03o, require 600", filepath.Base(path), info.Mode().Perm())
+			}
 		}
 		for _, port := range []int{9390, 9391, 9392} {
-			raw, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("goroutine_policy_pre_%d.prom", port)))
+			raw, err := os.ReadFile(filepath.Join(attempt, fmt.Sprintf("goroutine_policy_pre_%d.prom", port)))
 			if err != nil || len(strings.Split(strings.TrimSpace(string(raw)), "\n")) != 5 || strings.Contains(string(raw), "arbitrary_private") || strings.Contains(string(raw), "do-not-retain") {
 				t.Fatalf("passive allowlist: %s %v", raw, err)
 			}

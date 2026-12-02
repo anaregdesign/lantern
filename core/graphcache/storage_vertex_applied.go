@@ -34,6 +34,10 @@ func (k appliedVertexKind) requiresCut() bool {
 // payload row. A warm postimage takes priority over its committed preimage.
 func (c *GraphCache[S, T]) appliedVertexSlotLocked(key S) appliedVertexSlot[T] {
 	value, expiration, present, cold := c.vertices.PeekResident(key)
+	return c.appliedVertexSlotFromResidentLocked(key, value, expiration, present, cold)
+}
+
+func (c *GraphCache[S, T]) appliedVertexSlotFromResidentLocked(key S, value T, expiration time.Time, present, cold bool) appliedVertexSlot[T] {
 	switch {
 	case cold:
 		return appliedVertexSlot[T]{kind: appliedVertexCold, expiration: expiration}

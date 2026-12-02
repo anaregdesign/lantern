@@ -111,6 +111,132 @@ func TestStoredGraphMutationStagesAddAlongsideItsVertexPut(t *testing.T) {
 	}
 }
 
+func TestStoredGraphMutationUntouchedEndpointUsesAppliedCut(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{name: "cold endpoint plus staged insertion"},
+		{name: "warm endpoint overrides elapsed committed row"},
+		{name: "exact deadline", want: ErrEdgeEndpointNotLive},
+		{name: "pending absence masks committed endpoint", want: ErrEdgeEndpointNotLive},
+		{name: "missing committed metadata", want: graphstore.ErrInvalidRow},
+		{name: "changed committed deadline", want: graphstore.ErrInvalidRow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			deadline := now.Add(time.Hour)
+			prior := graphstore.Vertex[string]{Value: "untouched", Expiration: deadline}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(rows.PutVertex(w, gen, "tail", prior), rows.MarkSourceOrder(w, gen))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+			c := NewGraphCacheWithStaging[string, string](time.Hour)
+			c.applicationClock = func() time.Time { return now }
+			if err := c.RestoreStorageForServing(ctx, rows, old); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			switch tc.name {
+			case "warm endpoint overrides elapsed committed row":
+				if !c.PutVertexWithExpirationHLC("tail", "warm", deadline.Add(time.Hour), hlc.Timestamp{WallNs: 1}) {
+					t.Fatal("could not install the applied warm endpoint")
+				}
+				now = deadline
+			case "exact deadline":
+				now = deadline
+			case "pending absence masks committed endpoint":
+				deletion, err := c.BeginStoredVertexDeleteWithoutTombstones(ctx, []string{"tail"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				deletion.Commit()
+				if c.pendingVertexAbsenceLocked() != deletion.StoredAbsence() {
+					t.Fatal("staged Delete did not retain its unacknowledged owner")
+				}
+			case "missing committed metadata", "changed committed deadline":
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					if tc.name == "missing committed metadata" {
+						return rows.DeleteVertex(w, gen, "tail")
+					}
+					changed := prior
+					changed.Expiration = deadline.Add(time.Hour)
+					return rows.PutVertex(w, gen, "tail", changed)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			stamp, id := hlc.Timestamp{WallNs: 2}, ContribID{1}
+			edge := EdgeKey[string]{Tail: "tail", Head: "new"}
+			tx, err := c.BeginGraphMutation(ctx, []VertexItem[string, string]{{Key: edge.Head, Value: "staged"}}, []EdgeItem[string]{
+				{Tail: edge.Tail, Head: edge.Head, Weight: 2, ContribID: id},
+			}, stamp, 0, nil)
+			if !errors.Is(err, tc.want) || (tx == nil) != (tc.want != nil) {
+				if tx != nil {
+					tx.Abort()
+				}
+				t.Fatalf("mixed stage error = %v, want %v", err, tc.want)
+			}
+			if tx == nil {
+				if _, _, present, _ := c.vertices.PeekResident(edge.Head); present || c.edges.bucket(edge.Tail, edge.Head) != nil {
+					t.Fatal("endpoint refusal left a partial mixed graph")
+				}
+				if wantFence := errors.Is(tc.want, graphstore.ErrInvalidRow); (c.StorageError() != nil) != wantFence {
+					t.Fatalf("storage fault = %v, want fence %t", c.StorageError(), wantFence)
+				}
+				return
+			}
+			defer tx.Abort()
+			if tx.edge.storedAppend == nil || !slices.Equal(tx.Result().Edges, []EdgeAddOutcome{{Effective: 2, Accepted: true}}) {
+				t.Fatalf("mixed stage did not retain its bounded Source plan: %+v", tx.Result())
+			}
+			if tc.name == "warm endpoint overrides elapsed committed row" {
+				return
+			}
+			keys := StorageKeys[string]{Vertices: []string{edge.Head}, Edges: []EdgeKey[string]{edge}}
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			tx.StorageVerticesPublished(keys)
+			tx.Commit()
+			if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				tail, found, err := rows.GetVertex(snap, gen, edge.Tail)
+				if err != nil || !found || tail.Value != prior.Value || !tail.Expiration.Equal(prior.Expiration) || tail.HLC != prior.HLC {
+					t.Fatalf("mixed stage rewrote untouched endpoint: %+v, found %t, err %v", tail, found, err)
+				}
+				row, found, err := rows.GetSource(snap, gen, graphstore.EdgeKey[string](edge), graphstore.SourceID{ContribID: id})
+				if err != nil || !found || row.Weight != 2 || row.HLC != stamp {
+					t.Fatalf("mixed Source = %+v, found %t, err %v", row, found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // This context cancels exactly after the new Vertex becomes hidden. It checks
 // the underlying slot directly, without reentering the graph visibility lock.
 type graphMutationCancelAfterApply struct {

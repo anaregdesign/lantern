@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/tarp"
@@ -145,6 +147,202 @@ func TestDeleteVerticesByPrefix_PreservesAppliedPendingRemoteDelete(t *testing.T
 		if _, err := svc.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); connect.CodeOf(err) != connect.CodeNotFound {
 			t.Fatalf("removed key %q after repair = %v", key, err)
 		}
+	}
+}
+
+func TestFloorFreePrefixDeleteOwnsExactVictimsUntilWALRepair(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	runtime, svc := openStoredPrefixRuntime(t, dir)
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	victims := []string{"p:a", "p:b"}
+	seed := func(key string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}}
+	}
+	if _, err := svc.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{seed(victims[0]), seed(victims[1]), seed("p:keep")}}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	stage := runtime.tarp.stage
+	var rejectedCalls int
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, b graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, b, keys, writer); err != nil {
+			return err
+		}
+		rejectedCalls++
+		return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject exact prefix Delete")}
+	}
+	request := &pb.DeleteVerticesByPrefixRequest{Prefix: "p:", Limit: 2}
+	if _, err := svc.DeleteVerticesByPrefix(ctx, request); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("rejected prefix Delete = %v", err)
+	}
+	pending := svc.pendingLocalMutation
+	if pending == nil || !pending.applied || !slices.Equal(pending.mutation.GetOp().GetDeleteVertices().GetKeys(), victims) {
+		t.Fatalf("retained prefix effect = %+v", pending)
+	}
+	if count := runtime.graph.VertexCount(); count != 1 {
+		t.Fatalf("applied Vertex count after the rejected append = %d", count)
+	}
+	original, err := encodeRelayRecord(pending.walOp, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PutVertex(ctx, &pb.PutVertexRequest{Vertex: seed("blocked-retry")}); connect.CodeOf(err) != connect.CodeUnavailable ||
+		svc.pendingLocalMutation != pending || svc.LocalSeq(runtime.clock.NodeID()) != 1 || rejectedCalls != 2 {
+		t.Fatalf("second WAL refusal changed its owner: %v, calls %d", err, rejectedCalls)
+	}
+	runtime.tarp.stage = stage
+	stamp := pending.mutation.GetHlc().GetWallNs() + 1
+	edgePeer := hlc.NodeID{2}
+	contribution := graphcache.ContribID{1}
+	implicit := &pb.Mutation{
+		Origin: edgePeer[:], Seq: 1, Hlc: newHLC(stamp, edgePeer),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: victims[0], Head: "implicit-endpoint", Weight: 2}, ContribId: contribution[:],
+		}}},
+	}
+	put := func(peer hlc.NodeID, key string) *pb.Mutation {
+		return &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: newHLC(stamp, peer),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: seed(key)}}},
+		}
+	}
+	for _, peer := range []*pb.Mutation{implicit, put(hlc.NodeID{3}, victims[1])} {
+		id := hlc.NodeID(peer.GetOrigin())
+		if err := svc.ApplyMutation(ctx, peer); connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("peer %x crossed an unrepaired prefix victim: %v", id, err)
+		}
+		if queued := svc.pendingMutations[id][1]; queued == nil || queued.applied || svc.LocalSeq(id) != 0 {
+			t.Fatalf("intersecting peer %x changed its applied/durable state: %+v", id, queued)
+		}
+	}
+	if err := svc.ApplyMutation(ctx, put(hlc.NodeID{4}, "outside")); err != nil || svc.LocalSeq(hlc.NodeID{4}) != 1 || svc.pendingLocalMutation != pending {
+		t.Fatalf("disjoint peer did not publish independently: %v", err)
+	}
+	checkRows := func(view *graphstore.ReadView, present bool) {
+		t.Helper()
+		for _, key := range victims {
+			vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+			if err != nil || found != present || found && vertex.Value.GetString_() != key {
+				t.Fatalf("victim %q row: %v/%t/%v, want presence %t", key, vertex, found, err, present)
+			}
+		}
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		checkRows(view, true)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
+		return runtime.graph.StoreRows(ctx, rows, snap, b, gen, graphcache.StorageKeys[string]{Vertices: victims})
+	}); !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+		t.Fatalf("a generic writer could publish pending prefix victims: %v", err)
+	}
+	if _, err := svc.PutVertex(ctx, &pb.PutVertexRequest{Vertex: seed("repair-trigger")}); err != nil || svc.pendingLocalMutation != nil {
+		t.Fatalf("original Delete did not repair: %v", err)
+	}
+	checkRows(old, true)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, serving := openStoredPrefixRuntime(t, dir)
+	if err := reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		checkRows(view, false)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"p:keep", "outside", "repair-trigger"} {
+		if got, err := serving.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil || got.GetVertex().GetString_() != key {
+			t.Fatalf("unrelated reopened Vertex %q = %v/%v", key, got, err)
+		}
+	}
+	var matched bool
+	if err := reopened.log.VisitRetained(func(entry mutationlog.Entry) error {
+		m, ok := graphMutationFromLog(entry.Op)
+		if ok && hlc.NodeID(m.GetOrigin()) == runtime.clock.NodeID() && m.GetSeq() == pending.mutation.GetSeq() {
+			actual, err := encodeRelayRecord(entry.Op, 0)
+			if err != nil || !bytes.Equal(actual, original) {
+				t.Fatalf("repaired prefix relay changed the original frame: %v", err)
+			}
+			matched = true
+		}
+		return nil
+	}); err != nil || !matched {
+		t.Fatalf("exact repaired prefix frame missing after reopen: %t/%v", matched, err)
+	}
+}
+
+func TestOwnedFloorFreePrefixDeletePublishesDiskSearchRemoval(t *testing.T) {
+	ctx := t.Context()
+	runtime, svc := openStoredPrefixRuntime(t, t.TempDir())
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = derived.Close() }()
+	config := tarpSearchStartup{
+		corpus: "test", fingerprint: "prefix/v1",
+		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+		options: []search.IndexOption{search.WithAnalysisLimits(search.SearchAnalysisLimits{MaxLiveTerms: 1})},
+	}
+	if _, err := runtime.tarp.openDiskSearch(ctx, derived, config); err != nil {
+		t.Fatal(err)
+	}
+	runtime.tarp.diskAdmission = true
+	const key = "p:a"
+	if _, err := svc.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "alpha"}}}); err != nil {
+		t.Fatal(err)
+	}
+	var before tarpSearchCut
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) (err error) {
+		before, err = readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stage := runtime.tarp.stage
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, b graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if _, owned := writer.(*graphcache.StoredVertexAbsence[string, *pb.Vertex]); !owned {
+			t.Fatalf("prefix Delete used %T, want an exact absence writer", writer)
+		}
+		return stage(ctx, gen, snap, b, keys, writer)
+	}
+	if result, err := svc.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "p:", Limit: 1}); err != nil || result.GetDeleted() != 1 {
+		t.Fatalf("owned prefix Delete with Search admission = %v/%v", result, err)
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		cut, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil || cut.last != before.last+1 {
+			t.Fatalf("Search cut = %+v/%v, prior %+v", cut, err, before)
+		}
+		var changed []string
+		err = visitTarpSearchChanges(ctx, view.Snapshot, view.Generation, cut, before.last, before.digest,
+			config.maxChangeBytes, config.maxChangeKeys, func(_ uint64, key string) error {
+				changed = append(changed, key)
+				return nil
+			})
+		if err != nil || !slices.Equal(changed, []string{key}) {
+			t.Fatalf("Search journal after exact prefix Delete = %v/%v", changed, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

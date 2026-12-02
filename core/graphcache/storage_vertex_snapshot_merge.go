@@ -19,7 +19,7 @@ type ColdVertexSnapshotBase struct {
 	generation, revision, lineage     uint64
 	reuseDescriptors                  bool
 	reuseVertexReplacementDescriptors bool
-	reuseVertexInsertionDescriptors   bool
+	reuseVertexMembershipDescriptors  bool
 	coveredAddReuse                   *CoveredSnapshotAddReuse
 	seedAdds                          func(graphstore.Writer, uint64, time.Time) error
 }
@@ -44,10 +44,10 @@ func (b *ColdVertexSnapshotBase) CanReuseVertexReplacementDescriptors(view *grap
 	return b.Matches(view) && b.reuseVertexReplacementDescriptors
 }
 
-// CanReuseVertexInsertionDescriptors reports whether the cold projection can
-// add new Vertex slots without changing standalone dictionary ownership.
-func (b *ColdVertexSnapshotBase) CanReuseVertexInsertionDescriptors(view *graphstore.ReadView) bool {
-	return b.CanReuseVertexReplacementDescriptors(view) && b.reuseVertexInsertionDescriptors
+// CanReuseVertexMembershipDescriptors reports whether the cold projection can
+// change isolated Vertex slots without standalone dictionary ownership.
+func (b *ColdVertexSnapshotBase) CanReuseVertexMembershipDescriptors(view *graphstore.ReadView) bool {
+	return b.CanReuseVertexReplacementDescriptors(view) && b.reuseVertexMembershipDescriptors
 }
 
 // CoveredAddReuse returns a checked publication stage for the certified
@@ -115,7 +115,7 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 		db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage(),
 		reuseDescriptors:                  reusable && len(adds) == 0,
 		reuseVertexReplacementDescriptors: reusable && len(adds) == 0 && coldVertices && c.hasReusableVertexStorageLocked(),
-		reuseVertexInsertionDescriptors:   !c.hasVertexDictionaryRefs(),
+		reuseVertexMembershipDescriptors:  !c.hasVertexDictionaryRefs(),
 	}
 	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
 		base.coveredAddReuse = &CoveredSnapshotAddReuse{

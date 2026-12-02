@@ -19,10 +19,11 @@ const (
 )
 
 // GraphVertexReplacement proves the existing live Vertex descriptors can be
-// kept, with bounded deadline updates and isolated live insertions.
+// kept, with bounded deadline updates and isolated membership changes.
 type GraphVertexReplacement[K comparable] struct {
 	expirations []cache.ColdExpirationChange[K]
 	insertions  []SnapshotVertexInsertion[K]
+	removals    []SnapshotVertexRemoval[K]
 }
 
 // SnapshotVertexInsertion carries the cold membership needed after selection.
@@ -31,6 +32,15 @@ type SnapshotVertexInsertion[K comparable] struct {
 	Key        K
 	Expiration time.Time
 	Clocked    bool
+}
+
+// SnapshotVertexRemoval carries the predecessor descriptor and an optional
+// committed Delete tombstone that replaces the removed causal identity.
+type SnapshotVertexRemoval[K comparable] struct {
+	Key        K
+	Expiration time.Time
+	Clocked    bool
+	Tombstone  Floor
 }
 
 // ExpirationChanges returns nil when the current deadlines can be kept.
@@ -49,11 +59,25 @@ func (r *GraphVertexReplacement[K]) VertexInsertions() iter.Seq[SnapshotVertexIn
 	return slices.Values(r.insertions)
 }
 
+// VertexRemovals returns nil when no existing descriptor can be detached.
+func (r *GraphVertexReplacement[K]) VertexRemovals() iter.Seq[SnapshotVertexRemoval[K]] {
+	if len(r.removals) == 0 {
+		return nil
+	}
+	return slices.Values(r.removals)
+}
+
+// ChangesVertexMembership reports whether an isolated descriptor is added or removed.
+func (r *GraphVertexReplacement[K]) ChangesVertexMembership() bool {
+	return len(r.insertions)+len(r.removals) != 0
+}
+
 // CompareGraphVertexReplacementShape compares cuts borrowed from InspectBase.
 // The caller must supply a verified hidden graph normalized at the application
-// time. Existing Vertex identities, liveness and clock membership must remain
-// intact. A new identity must be live, isolated and free of Vertex floors.
-// All non-Vertex records must stay exact. A nil plan leaves ordinary recovery available.
+// time. Shared Vertices must preserve liveness and clock membership. Added or
+// removed identities must be live on their respective cuts, isolated and free
+// of prior Vertex floors. A removal may supply its exact live Delete tombstone.
+// Other non-Vertex records must stay exact. A nil plan leaves normal recovery available.
 func (r *Rows[K, V]) CompareGraphVertexReplacementShape(ctx context.Context, active, staged GenerationRows, at time.Time) (*GraphVertexReplacement[K], error) {
 	return r.compareGraphVertexReplacementShape(ctx, active, staged, at, nil)
 }
@@ -92,9 +116,10 @@ func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 		return nil, nil
 	}
 	var plan GraphVertexReplacement[K]
+	var removalFloors map[string]struct{}
 	var keyBytes int
 	reserve := func(encodedKey []byte) bool {
-		if len(plan.expirations)+len(plan.insertions) == maxSnapshotVertexDescriptorChanges ||
+		if len(plan.expirations)+len(plan.insertions)+len(plan.removals) == maxSnapshotVertexDescriptorChanges ||
 			len(encodedKey) > maxSnapshotVertexDescriptorKeyBytes-keyBytes {
 			return false
 		}
@@ -107,6 +132,43 @@ func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 	if err != nil {
 		return nil, err
 	}
+	remove := func() (bool, error) {
+		before := old.entry.Vertex
+		if !cache.IsLiveAt(before.Expiration, at) || !reserve(old.encodedKey) {
+			return false, ctx.Err()
+		}
+		isolated, err := active.isolatedVertex(ctx, old.encodedKey)
+		if err != nil || !isolated {
+			return false, err
+		}
+		floorKey := FloorKey[K]{Kind: VertexTombstone, Key: old.entry.Key}
+		tombstone, found, err := r.GetFloor(staged.snapshot, staged.generation, floorKey)
+		if err != nil {
+			return false, err
+		}
+		if found {
+			if !cache.IsLiveAt(tombstone.Expiration, at) || tombstone.HLC.Less(before.HLC) {
+				return false, ctx.Err()
+			}
+			rawKey, err := r.floorKey(staged.generation, floorKey)
+			if err != nil {
+				return false, err
+			}
+			if len(rawKey) > maxSnapshotVertexDescriptorKeyBytes-keyBytes {
+				return false, ctx.Err()
+			}
+			keyBytes += len(rawKey)
+			if removalFloors == nil {
+				removalFloors = make(map[string]struct{})
+			}
+			removalFloors[string(rawKey)] = struct{}{}
+		}
+		plan.removals = append(plan.removals, SnapshotVertexRemoval[K]{
+			Key: old.entry.Key, Expiration: before.Expiration, Clocked: before.HLC != (hlc.Timestamp{}), Tombstone: tombstone,
+		})
+		old, err, more = next()
+		return err == nil, err
+	}
 	for replacement, err := range r.verifiedVertexRecords(ctx, staged.snapshot, staged.generation) {
 		if err != nil {
 			return nil, err
@@ -115,14 +177,12 @@ func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 		if !cache.IsLiveAt(after.Expiration, at) {
 			return nil, ctx.Err()
 		}
-		order := -1
-		if more {
-			order = bytes.Compare(replacement.encodedKey, old.encodedKey)
+		for more && bytes.Compare(old.encodedKey, replacement.encodedKey) < 0 {
+			if ok, err := remove(); !ok {
+				return nil, err
+			}
 		}
-		if order > 0 {
-			return nil, ctx.Err()
-		}
-		if order < 0 {
+		if !more || !bytes.Equal(replacement.encodedKey, old.encodedKey) {
 			if !reserve(replacement.encodedKey) {
 				return nil, ctx.Err()
 			}
@@ -168,10 +228,12 @@ func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 			return nil, err
 		}
 	}
-	if more {
-		return nil, ctx.Err()
+	for more {
+		if ok, err := remove(); !ok {
+			return nil, err
+		}
 	}
-	matched, err := compareGraphRecords(ctx, staged.nonVertexGraphRecords(ctx), active.nonVertexGraphRecords(ctx), inserts, nil)
+	matched, err := compareGraphRecords(ctx, staged.nonVertexGraphRecords(ctx, removalFloors), active.nonVertexGraphRecords(ctx, nil), inserts, nil)
 	if !matched || err != nil {
 		return nil, err
 	}
@@ -197,10 +259,15 @@ func (v GenerationRows) isolatedVertex(ctx context.Context, encodedKey []byte) (
 // The Vertex and metadata ranges were already verified as pairs. Visit the
 // remaining ranges in one key order, including Source primary and order
 // families on opposite sides of the Vertex metadata.
-func (v GenerationRows) nonVertexGraphRecords(ctx context.Context) iter.Seq2[tarp.Entry, error] {
+func (v GenerationRows) nonVertexGraphRecords(ctx context.Context, removalFloors map[string]struct{}) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
 		for _, bounds := range v.nonVertexGraphBounds() {
 			for row, err := range v.snapshot.ScanRange(ctx, bounds.lower, bounds.upper) {
+				if err == nil && len(removalFloors) != 0 {
+					if _, matched := removalFloors[string(row.Key)]; matched {
+						continue
+					}
+				}
 				if !yield(row, err) || err != nil {
 					return
 				}

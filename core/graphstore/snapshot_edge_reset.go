@@ -3,9 +3,82 @@ package graphstore
 import (
 	"context"
 	"math"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
+
+// SnapshotEdgeReset is the exact Source replacement proved on one pair of
+// Graph cuts. It does not grant permission to reuse a serving projection.
+type SnapshotEdgeReset[K comparable] struct {
+	key           EdgeKey[K]
+	before, after Source
+}
+
+// Sources returns the Edge key and its exact prior and selected Reset rows.
+func (p *SnapshotEdgeReset[K]) Sources() (EdgeKey[K], Source, Source) {
+	return p.key, p.before, p.after
+}
+
+// CompareGraphSourceAppendsOrReset accepts the existing protected append
+// shapes or one exact permanent Reset replacement. The caller certifies
+// protected native input. Candidate discovery uses only the append probe's
+// first changed row, so equal and append-only cuts do no second scan.
+func (r *Rows[K, V]) CompareGraphSourceAppendsOrReset(
+	ctx context.Context, staged, active GenerationRows, at time.Time,
+) (map[EdgeKey[K]]int, *SnapshotEdgeReset[K], bool, error) {
+	if !snapshotResetCutsMatch(active, staged) {
+		return nil, nil, false, ctx.Err()
+	}
+	var key EdgeKey[K]
+	var candidate bool
+	counts, matched, err := r.compareWithGraphSourceAppends(staged.generation, at, nil, func(inserts *GraphSourceInsertions) (bool, error) {
+		return compareGraphRecordsWithChange(ctx, staged.domainRecords(ctx, graphDomain), active.domainRecords(ctx, graphDomain), inserts, nil,
+			func(next, previous tarp.Entry) {
+				key, candidate = r.changedSnapshotResetKey(next, previous)
+			})
+	})
+	if err != nil || matched || !candidate {
+		return counts, nil, matched, err
+	}
+	next, found, err := r.GetSource(staged.snapshot, staged.generation, key, SourceID{})
+	if err != nil || !found {
+		return nil, nil, false, err
+	}
+	before, matched, err := r.CompareSnapshotEdgeReset(ctx, active, staged, key, next)
+	if err != nil || !matched {
+		return nil, nil, false, err
+	}
+	return nil, &SnapshotEdgeReset[K]{key: key, before: before, after: next}, true, nil
+}
+
+func (r *Rows[K, V]) changedSnapshotResetKey(next, previous tarp.Entry) (EdgeKey[K], bool) {
+	var zero EdgeKey[K]
+	const familyOffset = 1 + 8
+	if len(next.Key) <= familyOffset || next.Key[familyOffset] != edgeFamily {
+		return zero, false
+	}
+	after, err := decodeEdge(next.Value)
+	if err != nil || after.LastOrdinal != 0 {
+		return zero, false
+	}
+	before, err := decodeEdge(previous.Value)
+	if err != nil || before.LastOrdinal != 0 || before.HLC == (hlc.Timestamp{}) || !before.HLC.Less(after.HLC) {
+		return zero, false
+	}
+	tuple, err := edgeTupleCodec.Decode(next.Key)
+	if err != nil {
+		return zero, false
+	}
+	key, err := r.decodeEdgeKey(tuple)
+	return key, err == nil
+}
+
+func snapshotResetCutsMatch(active, staged GenerationRows) bool {
+	return active.generationCut != nil && staged.generationCut != nil && active.snapshot != nil &&
+		active.snapshot == staged.snapshot && active.generation != staged.generation && !active.hidden && staged.hidden
+}
 
 // CompareSnapshotEdgeReset proves that the entire Graph change replaces one
 // permanent Reset Source in an existing bucket. The caller owns wire
@@ -17,9 +90,7 @@ func (r *Rows[K, V]) CompareSnapshotEdgeReset(
 	if err := ctx.Err(); err != nil {
 		return Source{}, false, err
 	}
-	if active.generationCut == nil || staged.generationCut == nil || active.snapshot == nil ||
-		active.snapshot != staged.snapshot || active.generation == staged.generation || active.hidden || !staged.hidden ||
-		key.Tail == key.Head || !isPermanentSnapshotReset(next) {
+	if !snapshotResetCutsMatch(active, staged) || key.Tail == key.Head || !isPermanentSnapshotReset(next) {
 		return Source{}, false, nil
 	}
 	previous, found, err := r.singleSnapshotReset(ctx, active, key)

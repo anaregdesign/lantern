@@ -246,6 +246,87 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(ci_scope.selected_jobs(changes, impact, pull_request=True)[0], ci_scope.WIRE)
         self.assertEqual(ci_scope.selected_jobs(changes, impact)[0], ci_scope.WIRE)
 
+    def test_modified_benchmark_host_inputs_keep_other_consumers(self):
+        bench = {"testbed/bench/run.sh": "M", "testbed/bench/scenarios_gate_test.go": "M"}
+        for extra, pr, main in (
+            ({}, set(), set()),
+            ({"core/graphcache/cache.go": "M"}, {"parent", "offline"}, ci_scope.WIRE),
+            ({"server/replication/snapshot_stage.go": "M"}, ci_scope.WIRE, ci_scope.WIRE),
+            ({"sdks/dart/example/ios/Runner/Info.plist": "M"}, {"ios"}, {"ios"}),
+            ({"sdks/dart/example/evidence/2026/os.json": "M"}, ci_scope.WIRE | {"full"}, ci_scope.WIRE | {"full"}),
+            ({"sdks/dart/lib/transport.dart": "M"}, ci_scope.JOBS, ci_scope.JOBS),
+            ({"testbed/bench/unmapped.sh": "M"}, ci_scope.JOBS, ci_scope.JOBS),
+        ):
+            with self.subTest(extra=extra):
+                changes = bench | extra
+                impact = ci_scope.validation_scope.affected(changes)
+                self.assertEqual(ci_scope.selected_jobs(changes, impact, pull_request=True)[0], pr)
+                self.assertEqual(ci_scope.selected_jobs(changes, impact)[0], main)
+
+    def test_benchmark_host_exclusion_only_accepts_regular_file_modifications(self):
+        for path in ci_scope.BENCHMARK_HOST:
+            for status in ("A", "D", "R100"):
+                with self.subTest(path=path, status=status):
+                    changes = {path: status}
+                    impact = ci_scope.validation_scope.affected(changes)
+                    self.assertEqual(ci_scope.selected_jobs(changes, impact)[0], ci_scope.JOBS)
+        unavailable = ci_scope.validation_scope.full("classification unavailable: ValueError")
+        self.assertEqual(ci_scope.selected_jobs({"testbed/bench/run.sh": "M"}, unavailable)[0],
+                         ci_scope.JOBS)
+
+    def test_benchmark_host_edits_preserve_verified_release_and_lockfile_routing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=CI test", "-c", "user.email=ci@example.test",
+                     "-c", "commit.gpgsign=false", *args],
+                    cwd=root,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ).strip()
+
+            git("init", "-q")
+            runner = root / "testbed/bench/run.sh"
+            lock = root / "sdks/dart/example/pubspec.lock"
+            release = root / "sdks/dart/offline/tool/physical_release_source.py"
+            git("config", "core.fileMode", "true")
+            for path in (runner, lock, release):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("original\n")
+            runner.chmod(0o755)
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            for path in (runner, lock):
+                path.write_text("updated\n")
+            git("add", ".")
+            git("commit", "-qm", "benchmark and example lock")
+
+            scope = ci_scope.validation_scope
+            changes = scope.changed(root, base)
+            self.assertTrue(scope.classify_revisions(root, base, "HEAD")["full"])
+            impact = scope.classify_revisions(root, base, "HEAD", ignore_modified=ci_scope.BENCHMARK_HOST)
+            jobs, _ = ci_scope.selected_jobs(changes, impact, pull_request=True)
+            self.assertEqual(jobs, ci_scope.MOBILE | {"example_lock", "full", "sqlite"})
+
+            previous = git("rev-parse", "HEAD")
+            for path in (runner, release):
+                path.write_text("next update\n")
+            git("add", ".")
+            git("commit", "-qm", "benchmark and physical release tool")
+            impact = scope.classify_revisions(root, previous, "HEAD", ignore_modified=ci_scope.BENCHMARK_HOST)
+            jobs, _ = ci_scope.selected_jobs(scope.changed(root, previous), impact, pull_request=True)
+            self.assertEqual(jobs, {"release_host"})
+
+            runner.chmod(0o644)
+            git("add", "testbed/bench/run.sh")
+            git("commit", "-qm", "change runner mode")
+            impact = scope.classify_revisions(root, base, "HEAD", ignore_modified=ci_scope.BENCHMARK_HOST)
+            self.assertTrue(impact["reason"].startswith("classification unavailable"))
+            self.assertEqual(ci_scope.selected_jobs(changes, impact)[0], ci_scope.JOBS)
+
     def test_modified_host_reader_does_not_hide_deleted_or_renamed_release_tool(self):
         reader = "sdks/dart/offline/tool/physical_release_source.py"
         removed = "sdks/dart/offline/tool/physical_receipt_attestation.py"

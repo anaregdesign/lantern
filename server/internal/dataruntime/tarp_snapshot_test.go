@@ -186,7 +186,7 @@ func TestReusableReceiptGraphRequiresStagedMetadata(t *testing.T) {
 	// Missing mandatory staged projections must stop the attempt before the
 	// optional serving-descriptor certification runs.
 	executor := &Executor{}
-	if proof, err := executor.reusableReceiptGraph(ctx, rows, target, time.Now()); proof != nil || !errors.Is(err, graphstore.ErrInvalidRow) {
+	if proof, err := executor.reusableReceiptGraph(ctx, rows, target, time.Now(), false); proof != nil || !errors.Is(err, graphstore.ErrInvalidRow) {
 		t.Fatalf("reuse of incomplete matching Graph rows = %v/%v", proof, err)
 	}
 }

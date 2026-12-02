@@ -2,10 +2,13 @@ package graphcache
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/graphstore"
 )
 
 // VisitVertices reads the requested keys in order under one graph cut and TTL
@@ -27,6 +30,9 @@ func (c *GraphCache[S, T]) VisitVertices(ctx context.Context, keys []S, visit fu
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	now := time.Now()
+	if c.storage != nil && len(keys) != 0 {
+		return c.visitStoredVerticesLocked(ctx, keys, now, visit)
+	}
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -38,6 +44,64 @@ func (c *GraphCache[S, T]) VisitVertices(ctx context.Context, keys []S, visit fu
 		visit(key, value, found)
 	}
 	return c.StorageError()
+}
+
+func (c *GraphCache[S, T]) visitStoredVerticesLocked(ctx context.Context, keys []S, now time.Time, visit func(S, T, bool)) error {
+	// Storage publication can cool a warm key without taking c.mu. Keep the
+	// applied residency stable across callbacks and pin before yielding any
+	// item when this request includes a cold payload.
+	return c.vertices.WithResidentRead(func(lookup func(S) (T, time.Time, bool, bool)) (err error) {
+		var cut *graphstore.ReadView
+		var pinErr error
+		for _, key := range keys {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			_, expiry, _, cold := lookup(key)
+			if cold && cache.IsLiveAt(expiry, now) {
+				cut, pinErr = c.storage.read()
+				break
+			}
+		}
+		if cut != nil {
+			defer func() {
+				if closeErr := cut.Close(); closeErr != nil {
+					err = errors.Join(err, c.storage.fence(closeErr))
+				}
+			}()
+		}
+
+		var zero T
+		for _, key := range keys {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			value, expiration, present, cold := lookup(key)
+			slot := c.appliedVertexSlotFromResidentLocked(key, value, expiration, present, cold)
+			if !cache.IsLiveAt(slot.expiration, now) {
+				visit(key, zero, false)
+				continue
+			}
+			switch slot.kind {
+			case appliedVertexWarm:
+				visit(key, slot.value, true)
+			case appliedVertexCold:
+				if pinErr != nil {
+					return c.storage.fence(pinErr)
+				}
+				row, err := c.storage.readColdVertex(cut.Snapshot, cut.Generation, key, slot.expiration)
+				if err != nil {
+					return c.storage.fence(err)
+				}
+				visit(key, row.Value, true)
+			case appliedVertexOwnedAbsence, appliedVertexMissing:
+				// Legacy missing slots remain absent. The committed row of an
+				// exact pending Delete must not undo its applied absence.
+				visit(key, zero, false)
+			}
+		}
+		return c.StorageError()
+	})
 }
 
 // EdgeDetail is one request-index-aligned GetEdgeDetails result. Found is

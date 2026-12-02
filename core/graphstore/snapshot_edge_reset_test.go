@@ -96,6 +96,18 @@ func TestCompareSnapshotEdgeReset(t *testing.T) {
 				if err != nil || matched != (mode == "exact") || matched && !got.Equal(previous) {
 					t.Fatalf("certified previous Reset = %+v/%t/%v", got, matched, err)
 				}
+				if mode != "wrong source" {
+					counts, reset, matched, err := rows.CompareGraphSourceAppendsOrReset(ctx, staged, active.Rows(), time.Unix(100, 0))
+					if err != nil || matched != (mode == "exact") || (reset != nil) != matched || len(counts) != 0 {
+						t.Fatalf("discovered Reset = %v/%t/%v (Source counts %v)", reset, matched, err, counts)
+					}
+					if reset != nil {
+						edge, old, selected := reset.Sources()
+						if edge != key || !old.Equal(previous) || !selected.Equal(next) {
+							t.Fatalf("discovered different Reset: %v %+v → %+v", edge, old, selected)
+						}
+					}
+				}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
