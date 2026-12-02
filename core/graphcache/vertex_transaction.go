@@ -86,7 +86,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent, local bool, view stagedVertexPreimageView,
 	mixed *stagedGraphMutation[S, T],
 	admission *WriteAdmission,
-) (*VertexPutTransaction[S, T], error) {
+) (_ *VertexPutTransaction[S, T], err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -138,6 +138,26 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			pendingStage.rollbackLocked()
 		}
 	}()
+	var mixedCut *graphstore.ReadView
+	var mixedStorage *storageResidency[S, T]
+	closeMixedCut := func() error {
+		if mixedCut == nil {
+			return nil
+		}
+		closeErr := mixedCut.Close()
+		mixedCut = nil
+		if closeErr != nil {
+			return mixedStorage.fence(closeErr)
+		}
+		return nil
+	}
+	if mixed != nil && mixed.stored {
+		defer func() {
+			if closeErr := closeMixedCut(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}()
+	}
 	unlockMu := func() {
 		lockState = 0
 		c.mu.Unlock()
@@ -182,7 +202,13 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		if local && view == vertexPreimageExactCommitted && mixed == nil && c.supportsStagedVertexTerminalLocked() {
 			capture = &cut
 		}
-		before, err := c.vertexStagePreimagesLocked(ctx, vertexKeys, view, capture)
+		var before map[S]storedVertexBefore
+		if mixed != nil && mixed.stored {
+			mixedStorage = c.storage
+			mixedCut, before, err = mixed.readStoredPreimagesLocked(c, items)
+		} else {
+			before, err = c.vertexStagePreimagesLocked(ctx, vertexKeys, view, capture)
+		}
 		if err != nil {
 			unlockMu()
 			return nil, err
@@ -192,6 +218,9 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		missing := missingPreparedIndexesAt(preparation, items, final, time.Now())
 		oldMissing := c.missingStagedVertexSearchBeforeLocked(vertexKeysAt(items, final), oldSearch)
 		if len(missing) > 0 || len(oldMissing) > 0 {
+			if err := closeMixedCut(); err != nil {
+				return nil, err
+			}
 			unlockMu()
 			if mixed != nil {
 				if err := mixed.prepareSearch(items, missing, time.Now(), preparation, oldMissing, oldSearch); err != nil {
@@ -244,6 +273,9 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		missing = missingPreparedIndexesAt(preparation, items, final, applicationTime)
 		oldMissing = c.missingStagedVertexSearchBeforeLocked(vertexKeysAt(items, final), oldSearch)
 		if len(missing) > 0 || len(oldMissing) > 0 {
+			if err := closeMixedCut(); err != nil {
+				return nil, err
+			}
 			unlockAll()
 			if mixed != nil {
 				if err := mixed.prepareSearch(items, missing, applicationTime, preparation, oldMissing, oldSearch); err != nil {
@@ -287,10 +319,13 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			return nil, err
 		}
 		if mixed != nil {
-			if err := mixed.prepareLocked(c, items, applied, outcomes, stage, ts, local); err != nil {
+			if err := mixed.prepareLocked(c, items, applied, outcomes, stage, ts, local, mixedCut, before); err != nil {
 				unlockAll()
 				return nil, err
 			}
+		}
+		if err := closeMixedCut(); err != nil {
+			return nil, err
 		}
 		pendingStage = stage
 		var terminal *storedVertexTerminalPreimage

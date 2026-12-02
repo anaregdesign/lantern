@@ -105,7 +105,14 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 		return nil, ctxToConnect(err)
 	}
 	pub.releaseSearch = releaseSearch
-	graphTx, err := s.receipts.cache.BeginGraphMutation(ctx, vertices, edges, ts, uint64(4*worst), s.vertexWriteAdmission(ctx, vertices, s.namespaceFormat != ""))
+	begin := s.receipts.cache.BeginGraphMutation
+	if s.sparseReceiptVertexGraph() != nil {
+		if s.cleanStoredGraphLocked() != s.receipts.cache {
+			return nil, publicationGapError()
+		}
+		begin = s.receipts.cache.BeginStoredGraphMutation
+	}
+	graphTx, err := begin(ctx, vertices, edges, ts, uint64(4*worst), s.vertexWriteAdmission(ctx, vertices, s.namespaceFormat != ""))
 	if err != nil {
 		return nil, graphMutationError(err)
 	}
@@ -238,5 +245,5 @@ func graphMutationError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return ctxToConnect(err)
 	}
-	return searchIndexWriteError(err)
+	return localVertexStageWriteError(err)
 }

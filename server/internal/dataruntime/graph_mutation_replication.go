@@ -52,7 +52,14 @@ func (s *Executor) commitReplicatedGraphMutation(ctx context.Context, origin hlc
 	// advanced since a rejected preflight or definite WAL abort, so reconsider
 	// the immutable origin effects rather than the last provisional projection.
 	vertices, vi, edges, ei := graphMutationEffects(e, false)
-	graphTx, err := s.receipts.cache.BeginReplicatedGraphMutation(ctx, vertices, edges, ts, uint64(4*e.wireSize))
+	begin := s.receipts.cache.BeginReplicatedGraphMutation
+	if s.sparseReceiptVertexGraph() != nil {
+		if s.cleanStoredGraphLocked() != s.receipts.cache {
+			return publicationGapError()
+		}
+		begin = s.receipts.cache.BeginStoredReplicatedGraphMutation
+	}
+	graphTx, err := begin(ctx, vertices, edges, ts, uint64(4*e.wireSize))
 	if err != nil {
 		return graphMutationError(err)
 	}

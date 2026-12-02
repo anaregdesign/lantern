@@ -46,6 +46,7 @@ type stagedGraphMutation[S comparable, T any] struct {
 	deadline     time.Time
 	lockedAt     time.Time
 	attempts     int
+	stored       bool
 	edges        []EdgeItem[S]
 	edgeStage    *stagedEdgeAdd[S, T]
 	scratchBytes uint64
@@ -57,7 +58,7 @@ type stagedGraphMutation[S comparable, T any] struct {
 // ownedPayloadBytes reserves the caller's immutable input, result/envelope and
 // encoding scratch in the same fixed budget before graph preparation begins.
 func (c *GraphCache[S, T]) BeginGraphMutation(ctx context.Context, vertices []VertexItem[S, T], edges []EdgeItem[S], ts hlc.Timestamp, ownedPayloadBytes uint64, admission *WriteAdmission) (*GraphMutationTransaction[S, T], error) {
-	return c.beginGraphMutation(ctx, vertices, edges, ts, true, ownedPayloadBytes, admission)
+	return c.beginGraphMutation(ctx, vertices, edges, ts, true, false, ownedPayloadBytes, admission)
 }
 
 // BeginReplicatedGraphMutation stages trusted origin effects using receiver
@@ -65,10 +66,22 @@ func (c *GraphCache[S, T]) BeginGraphMutation(ctx context.Context, vertices []Ve
 // repeated, and delayed contributions never revive an endpoint.
 // ownedPayloadBytes has the same meaning as on BeginGraphMutation.
 func (c *GraphCache[S, T]) BeginReplicatedGraphMutation(ctx context.Context, vertices []VertexItem[S, T], edges []EdgeItem[S], ts hlc.Timestamp, ownedPayloadBytes uint64) (*GraphMutationTransaction[S, T], error) {
-	return c.beginGraphMutation(ctx, vertices, edges, ts, false, ownedPayloadBytes, nil)
+	return c.beginGraphMutation(ctx, vertices, edges, ts, false, false, ownedPayloadBytes, nil)
 }
 
-func (c *GraphCache[S, T]) beginGraphMutation(ctx context.Context, vertices []VertexItem[S, T], edges []EdgeItem[S], ts hlc.Timestamp, local bool, ownedPayloadBytes uint64, admission *WriteAdmission) (*GraphMutationTransaction[S, T], error) {
+// BeginStoredGraphMutation stages a mixed local mutation from the committed
+// storage cut. The caller owns that cut until the transaction publishes.
+func (c *GraphCache[S, T]) BeginStoredGraphMutation(ctx context.Context, vertices []VertexItem[S, T], edges []EdgeItem[S], ts hlc.Timestamp, ownedPayloadBytes uint64, admission *WriteAdmission) (*GraphMutationTransaction[S, T], error) {
+	return c.beginGraphMutation(ctx, vertices, edges, ts, true, true, ownedPayloadBytes, admission)
+}
+
+// BeginStoredReplicatedGraphMutation stages trusted origin effects from the
+// same committed cut without repeating the origin's endpoint admission.
+func (c *GraphCache[S, T]) BeginStoredReplicatedGraphMutation(ctx context.Context, vertices []VertexItem[S, T], edges []EdgeItem[S], ts hlc.Timestamp, ownedPayloadBytes uint64) (*GraphMutationTransaction[S, T], error) {
+	return c.beginGraphMutation(ctx, vertices, edges, ts, false, true, ownedPayloadBytes, nil)
+}
+
+func (c *GraphCache[S, T]) beginGraphMutation(ctx context.Context, vertices []VertexItem[S, T], edges []EdgeItem[S], ts hlc.Timestamp, local, stored bool, ownedPayloadBytes uint64, admission *WriteAdmission) (*GraphMutationTransaction[S, T], error) {
 	started := time.Now()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -93,7 +106,7 @@ func (c *GraphCache[S, T]) beginGraphMutation(ctx context.Context, vertices []Ve
 		}
 		ids[edge.ContribID] = true
 	}
-	mixed := &stagedGraphMutation[S, T]{ctx: ctx, deadline: started.Add(graphMutationLifetime), scratchBytes: ownedPayloadBytes}
+	mixed := &stagedGraphMutation[S, T]{ctx: ctx, deadline: started.Add(graphMutationLifetime), stored: stored, scratchBytes: ownedPayloadBytes}
 	if err := mixed.reserveScratch(uint64(len(edges)) * 256); err != nil {
 		return nil, err
 	}
@@ -119,6 +132,36 @@ func (m *stagedGraphMutation[S, T]) unionKeys(vertices []VertexItem[S, T]) []S {
 	return uniqueVertexKeys(keys)
 }
 
+// The Vertex preimages and first Edge bucket plan must witness one graph
+// generation at one committed revision. The caller releases this pin.
+func (m *stagedGraphMutation[S, T]) readStoredPreimagesLocked(c *GraphCache[S, T], vertices []VertexItem[S, T]) (*graphstore.ReadView, map[S]storedVertexBefore, error) {
+	if !c.supportsStagedVertexTerminalLocked() || c.storage.hasDetachedReset.Load() || !c.storage.sourceOrderVerified.Load() {
+		return nil, nil, ErrStoredVertexPutPreimage
+	}
+	if c.hasPendingVertexAbsencesLocked() {
+		return nil, nil, ErrStoredVertexAbsencePending
+	}
+	if err := c.StorageError(); err != nil {
+		return nil, nil, err
+	}
+	keys := m.unionKeys(vertices)
+	if err := m.reserveScratch(uint64(len(keys)) * 128); err != nil {
+		return nil, nil, err
+	}
+	cut, err := c.storage.read()
+	if err != nil {
+		return nil, nil, c.storage.fence(err)
+	}
+	before, err := c.exactVertexPreimagesOnCutLocked(m.ctx, cut, keys, m.reserveScratch)
+	if err == nil && before == nil {
+		err = ErrStoredVertexPutPreimage
+	}
+	if err != nil && !errors.Is(err, ErrStoredVertexPutPreimage) && !errors.Is(err, ErrStoredVertexAbsencePending) && !errors.Is(err, ErrGraphMutationBudget) {
+		err = c.onlineStorageError(m.ctx, err)
+	}
+	return cut, before, err
+}
+
 func (m *stagedGraphMutation[S, T]) checkPreparation() error {
 	m.lockedAt = time.Time{}
 	m.attempts++
@@ -141,14 +184,14 @@ func (m *stagedGraphMutation[S, T]) checkBudget() error {
 	return nil
 }
 
-func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices []VertexItem[S, T], applied []int, outcomes []PutOutcome, vertex *stagedVertexMutation[S, T], ts hlc.Timestamp, local bool) (err error) {
+func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices []VertexItem[S, T], applied []int, outcomes []PutOutcome, vertex *stagedVertexMutation[S, T], ts hlc.Timestamp, local bool, cut *graphstore.ReadView, before map[S]storedVertexBefore) (err error) {
 	if err := m.checkBudget(); err != nil {
 		return err
 	}
-	var cut *graphstore.ReadView
 	if local {
-		cut, err = m.validateEndpointsLocked(c, vertices, applied, outcomes, vertex.applicationTime)
-		if cut != nil {
+		borrowed := cut != nil
+		cut, err = m.validateEndpointsLocked(c, vertices, applied, outcomes, vertex.applicationTime, cut, before)
+		if cut != nil && !borrowed {
 			defer func() {
 				if closeErr := cut.Close(); closeErr != nil {
 					err = errors.Join(err, c.storage.fence(closeErr))
@@ -193,6 +236,17 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 		if err := edges.planStoredEdgeAppend(m.ctx, m.edges, ts, vertex.applicationTime, nil, cut); err != nil {
 			return err
 		}
+		if m.stored {
+			if edges.storedAppend == nil {
+				return ErrStoredVertexPutPreimage
+			}
+			// An applied Vertex owns its final slot. A peer's terminal Put
+			// can leave a retained dangling Source, so the first bucket may
+			// promote only untouched committed endpoints.
+			for _, i := range applied {
+				delete(edges.storedAppend.endpointPromotions, vertices[i].Key)
+			}
+		}
 	}
 	if edges.storedAppend == nil {
 		var err error
@@ -212,18 +266,22 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 // Mixed Add admits endpoints from the final applied Vertex view. Borrow one
 // cut for all untouched cold endpoints and the subsequent stored Edge plan.
 // The caller closes any returned cut, including on error.
-func (m *stagedGraphMutation[S, T]) validateEndpointsLocked(c *GraphCache[S, T], vertices []VertexItem[S, T], applied []int, outcomes []PutOutcome, now time.Time) (*graphstore.ReadView, error) {
+func (m *stagedGraphMutation[S, T]) validateEndpointsLocked(c *GraphCache[S, T], vertices []VertexItem[S, T], applied []int, outcomes []PutOutcome, now time.Time, cut *graphstore.ReadView, before map[S]storedVertexBefore) (*graphstore.ReadView, error) {
 	liveByKey := make(map[S]bool, len(applied))
 	for _, i := range applied {
 		liveByKey[vertices[i].Key] = outcomes[i] == PutOutcomeAppliedAndLive
 	}
-	var cut *graphstore.ReadView
 	for _, edge := range m.edges {
 		if err := m.checkBudget(); err != nil {
 			return cut, err
 		}
 		for _, key := range [...]S{edge.Tail, edge.Head} {
 			live, known := liveByKey[key]
+			if !known && m.stored {
+				row := before[key]
+				live = row.present && cache.IsLiveAt(row.meta.Expiration, now)
+				liveByKey[key], known = live, true
+			}
 			if !known {
 				slot := c.appliedVertexSlotLocked(key)
 				switch slot.kind {

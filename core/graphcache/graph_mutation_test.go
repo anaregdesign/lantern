@@ -425,3 +425,136 @@ func TestGraphMutationPreparationReentryAndBounds(t *testing.T) {
 		t.Fatal(tx, err)
 	}
 }
+
+func TestSparseStoredGraphMutationKeepsTerminalEndpointAbsent(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	id := hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tail, head = "omitted-tail", "omitted-head"
+	now := time.Now().UTC()
+	prior := graphstore.Vertex[string]{Value: strings.Repeat("old", 1024), Expiration: now.Add(time.Hour), HLC: hlc.Timestamp{WallNs: 5, NodeID: id}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(rows.PutVertex(w, gen, tail, prior), rows.PutVertex(w, gen, head, prior), rows.MarkSourceOrder(w, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restore := func(db *graphstore.DB) *GraphCache[string, string] {
+		t.Helper()
+		c := NewGraphCacheWithStaging[string, string](0)
+		c.applicationClock = func() time.Time { return now }
+		c.RetainDanglingEdgeHistory()
+		EnableStorageKeyPrefixIndex(c)
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return c.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := restore(db)
+	assertBefore := func() {
+		t.Helper()
+		if c.VertexCount() != 2 || c.vertices.Count() != 0 || c.EdgeCount() != 0 || c.StorageError() != nil {
+			t.Fatalf("unpublished mixed mutation changed sparse graph: %d/%d/%d/%v",
+				c.VertexCount(), c.vertices.Count(), c.EdgeCount(), c.StorageError())
+		}
+		if value, found, err := c.ReadVertex(head); err != nil || !found || value != prior.Value {
+			t.Fatalf("old finite Vertex = %q/%t/%v", value, found, err)
+		}
+	}
+	assertBefore()
+	stamp := hlc.Timestamp{WallNs: 9, NodeID: id}
+	vertices := []VertexItem[string, string]{{Key: head, Value: "expired-at-apply", Expiration: now}}
+	sourceID := ContribID{3}
+	edges := []EdgeItem[string]{{Tail: tail, Head: head, Weight: 2, ContribID: sourceID}}
+	if tx, err := c.BeginStoredGraphMutation(ctx, vertices, edges, stamp, 0, nil); tx != nil || !errors.Is(err, ErrEdgeEndpointNotLive) {
+		if tx != nil {
+			tx.Abort()
+		}
+		t.Fatalf("local Add admitted equality-expired final endpoint: %v/%v", tx, err)
+	}
+	if tx, err := c.BeginStoredReplicatedGraphMutation(ctx, vertices, edges, stamp, GraphMutationMaxScratchBytes-1024); tx != nil || !errors.Is(err, ErrGraphMutationBudget) {
+		if tx != nil {
+			tx.Abort()
+		}
+		t.Fatalf("mixed omitted preimages escaped scratch limit: %v/%v", tx, err)
+	}
+	assertBefore()
+	begin := func() *GraphMutationTransaction[string, string] {
+		t.Helper()
+		tx, err := c.BeginStoredReplicatedGraphMutation(ctx, vertices, edges, stamp, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		result := tx.Result()
+		if !slices.Equal(result.Vertices.Outcomes, []PutOutcome{PutOutcomeExpired}) ||
+			!slices.Equal(result.Edges, []EdgeAddOutcome{{Effective: 2, Accepted: true}}) ||
+			!slices.Equal(tx.edge.promotedEndpoints, []string{tail}) {
+			t.Fatalf("receiver restored a removed endpoint or lost its Source: %+v, promoted %v", result, tx.edge.promotedEndpoints)
+		}
+		return tx
+	}
+	begin().Abort()
+	assertBefore()
+	tx := begin()
+	pair := EdgeKey[string]{Tail: tail, Head: head}
+	keys := StorageKeys[string]{Vertices: []string{head}, Edges: []EdgeKey[string]{pair}, SkipImplicitVertices: true}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tx.StorageVerticesPublished(keys)
+	tx.Commit()
+	assertSelected := func() {
+		t.Helper()
+		if c.VertexCount() != 1 || c.vertices.Count() != 1 || c.EdgeCount() != 1 {
+			t.Fatalf("mixed physical Vertex/resident Vertex/retained Edge counts = %d/%d/%d", c.VertexCount(), c.vertices.Count(), c.EdgeCount())
+		}
+		if _, found, err := c.ReadVertex(head); err != nil || found {
+			t.Fatalf("terminal endpoint became readable: %t/%v", found, err)
+		}
+		if _, found := c.GetWeight(tail, head); found {
+			t.Fatal("dangling peer Source became a public Edge")
+		}
+	}
+	assertSelected()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = graphstore.Open(ctx, dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = restore(db)
+	assertSelected()
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		unchanged, found, err := rows.GetVertex(snap, gen, tail)
+		if err != nil || !found || unchanged.Value != prior.Value || unchanged.HLC != prior.HLC || !unchanged.Expiration.Equal(prior.Expiration) {
+			t.Fatalf("untouched promoted endpoint = %+v/%t/%v", unchanged, found, err)
+		}
+		floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: head})
+		if err != nil || !found || floor.HLC != stamp {
+			t.Fatalf("reopened D3 = %+v/%t/%v", floor, found, err)
+		}
+		source, found, err := rows.GetSource(snap, gen, graphstore.EdgeKey[string](pair), graphstore.SourceID{ContribID: sourceID})
+		if err != nil || !found || source.HLC != stamp || source.Weight != 2 {
+			t.Fatalf("reopened dangling Source = %+v/%t/%v", source, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
