@@ -275,6 +275,9 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 				if err != nil {
 					return nil, s.snapshotShapeProbeError(ctx, err)
 				}
+				if replacement != nil && replacement.VertexInsertions() != nil && !initial.coldBase.CanReuseVertexInsertionDescriptors(active) {
+					return nil, nil
+				}
 				return replacement, nil
 			}
 		}
@@ -752,7 +755,8 @@ func (s *Executor) reusableReceiptGraph(
 			return s.snapshotGraphReuseProbeError(ctx, err)
 		}
 		if !certified.CanReuseDescriptors(active) ||
-			(vertexReplacement != nil || edgeInsertion != nil) && !certified.CanReuseVertexReplacementDescriptors(active) {
+			(vertexReplacement != nil || edgeInsertion != nil) && !certified.CanReuseVertexReplacementDescriptors(active) ||
+			vertexReplacement != nil && vertexReplacement.VertexInsertions() != nil && !certified.CanReuseVertexInsertionDescriptors(active) {
 			return nil
 		}
 		reuse := &receiptGraphReuse{base: certified, vertexReplacement: vertexReplacement, edgeInsertion: edgeInsertion}

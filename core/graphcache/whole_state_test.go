@@ -783,6 +783,17 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	}
 	graph.vertices.ReleaseValue("zero")
 	base := certify(true)
+	if !base.CanReuseVertexInsertionDescriptors(view) {
+		t.Fatal("edge-only projection must allow isolated Vertex insertions")
+	}
+	// A whole-state install from a materialized graph can retain dictionary
+	// ownership for standalone Vertices. Updating its existing descriptors
+	// does not require the ownership proof needed for new keys.
+	graph.dict.edgeOnly = false
+	if materialized := certify(true); materialized.CanReuseVertexInsertionDescriptors(view) {
+		t.Fatal("materialized projection must fall back for isolated Vertex insertions")
+	}
+	graph.dict.edgeOnly = true
 	graph.vertexHLC = map[string]hlc.Timestamp{"stamped": old.HLC}
 	certify(false)
 	if stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, base, shape, nil); stage != nil || !errors.Is(err, graphstore.ErrGenerationChanged) {

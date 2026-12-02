@@ -19,6 +19,7 @@ type ColdVertexSnapshotBase struct {
 	generation, revision, lineage     uint64
 	reuseDescriptors                  bool
 	reuseVertexReplacementDescriptors bool
+	reuseVertexInsertionDescriptors   bool
 	coveredAddReuse                   *CoveredSnapshotAddReuse
 	seedAdds                          func(graphstore.Writer, uint64, time.Time) error
 }
@@ -41,6 +42,12 @@ func (b *ColdVertexSnapshotBase) CanReuseDescriptors(view *graphstore.ReadView) 
 // must separately prove that the staged rows preserve resident graph metadata.
 func (b *ColdVertexSnapshotBase) CanReuseVertexReplacementDescriptors(view *graphstore.ReadView) bool {
 	return b.Matches(view) && b.reuseVertexReplacementDescriptors
+}
+
+// CanReuseVertexInsertionDescriptors reports whether the cold projection can
+// add new Vertex slots without changing standalone dictionary ownership.
+func (b *ColdVertexSnapshotBase) CanReuseVertexInsertionDescriptors(view *graphstore.ReadView) bool {
+	return b.CanReuseVertexReplacementDescriptors(view) && b.reuseVertexInsertionDescriptors
 }
 
 // CoveredAddReuse returns a checked publication stage for the certified
@@ -108,6 +115,7 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 		db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage(),
 		reuseDescriptors:                  reusable && len(adds) == 0,
 		reuseVertexReplacementDescriptors: reusable && len(adds) == 0 && coldVertices && c.hasReusableVertexStorageLocked(),
+		reuseVertexInsertionDescriptors:   !c.hasVertexDictionaryRefs(),
 	}
 	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
 		base.coveredAddReuse = &CoveredSnapshotAddReuse{
