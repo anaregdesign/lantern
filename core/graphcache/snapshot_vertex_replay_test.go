@@ -94,3 +94,21 @@ func TestStoredSnapshotVertexReplayUsesColdClockAndWarmEffects(t *testing.T) {
 		t.Fatalf("applied stats=%+v barriers=%v tombstones=%v", stats, c.vertexCausalBarriers, c.vertexTombstones)
 	}
 }
+
+func TestStandaloneBoundVertexReplayRejectsOlderColdEffects(t *testing.T) {
+	c, cold, _ := newColdSnapshotTestGraph(t)
+	old := hlc.Timestamp{WallNs: cold.HLC.WallNs - 1}
+	if c.PutVertexWithExpirationHLC(cold.Key, "older", cold.Expiration, old) {
+		t.Fatal("an older direct Put replaced the durable cold watermark")
+	}
+	if c.ApplyVertexCausalBarrierHLC(cold.Key, old) {
+		t.Fatal("an older direct D3 replaced the durable cold watermark")
+	}
+	c.ApplySnapshotVertexTombstoneHLC(cold.Key, old, time.Now().Add(time.Hour))
+	if err := c.StorageError(); err != nil {
+		t.Fatal(err)
+	}
+	if got := vertexByKey(c.SnapshotVertices())[cold.Key]; got != cold {
+		t.Fatalf("older direct replay changed the cold Vertex: %+v", got)
+	}
+}

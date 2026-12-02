@@ -28,7 +28,7 @@ func (c *GraphCache[S, T]) VertexHLCCount() int {
 }
 
 // VertexHLCHighWater reports the largest resident watermark count observed
-// before a GC sweep or a committed complete-generation drain (#727). The
+// before a GC sweep or a committed publication drain (#727). The
 // count is monotonic over the GraphCache's lifetime. It is zero before any
 // such observation and does not measure retained heap.
 func (c *GraphCache[S, T]) VertexHLCHighWater() int {

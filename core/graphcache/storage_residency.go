@@ -130,17 +130,14 @@ func (s *storageResidency[S, T]) readColdVertex(snap *tarp.Snapshot, generation 
 	return vertex, nil
 }
 
-// StoragePublished releases the exact rows committed by an unstaged
-// publisher. Staged writers acknowledge their Vertex slots while already
-// holding the graph lock and pass only the remaining Edge keys here.
+// StoragePublished drops the payloads in a freshly committed publication
+// without entering the aggregate graph lock, which a staged writer can own.
 func (c *GraphCache[S, T]) StoragePublished(keys StorageKeys[S]) {
 	if c.storage == nil {
 		return
 	}
-	if len(keys.Vertices) != 0 {
-		c.mu.Lock()
-		c.releasePublishedVerticesLocked(keys.Vertices)
-		c.mu.Unlock()
+	for _, key := range keys.Vertices {
+		c.vertices.ReleaseValue(key)
 	}
 	releaseEdge := func(tail, head S) {
 		if w := c.edges.bucket(tail, head); w != nil {
@@ -156,6 +153,19 @@ func (c *GraphCache[S, T]) StoragePublished(keys StorageKeys[S]) {
 	}
 	for _, e := range keys.Contributions {
 		releaseEdge(e.Tail, e.Head)
+	}
+}
+
+// StorageVertexRowsPublished releases payloads and clocks for the exact
+// Vertex rows committed by a writer that does not hold the graph lock.
+func (c *GraphCache[S, T]) StorageVertexRowsPublished(keys []S) {
+	if len(keys) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.storage != nil {
+		c.releasePublishedVerticesLocked(keys)
 	}
 }
 

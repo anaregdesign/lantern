@@ -220,12 +220,8 @@ type DomainMetrics struct {
 	// the vertexHLC leak (issue #700).
 	vertexHLCEntries prometheus.Gauge
 
-	// Companion high-water gauge for the LWW watermark map (#727). Sampled
-	// off GraphCache.VertexHLCHighWater(): the per-GC-cycle peak len(vertexHLC)
-	// before the sweep drains it. vertexHLCEntries reports the post-sweep len
-	// (which reads low right after a drain); this records the peak that sizes
-	// the map's retained bucket array, which Go never shrinks after delete. The
-	// pairing confirms the born-expired ttl_churn heap retention (#700/#719).
+	// Peak resident LWW watermarks observed before GC or committed
+	// publication drains. Sampled from GraphCache.VertexHLCHighWater().
 	vertexHLCHighWater                    prometheus.Gauge
 	vertexCausalBarriers                  prometheus.Gauge
 	edgeCausalBarriers                    prometheus.Gauge
@@ -651,7 +647,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		}),
 		vertexHLCHighWater: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_vertex_hlc_entries_high_water",
-			Help: "Largest resident per-key LWW watermark count observed before a GC sweep or a committed complete-generation drain (#727). Monotonic over the graph lifetime.",
+			Help: "Largest resident per-key LWW watermark count observed before a GC sweep or a committed publication drain (#727). Monotonic over the graph lifetime.",
 		}),
 		vertexCausalBarriers: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_vertex_causal_barrier_entries",

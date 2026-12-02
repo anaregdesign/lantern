@@ -124,7 +124,7 @@ func TestStorageVertexAcknowledgementDistinguishesCommitAndWAL(t *testing.T) {
 	if err := publish(c, keys, nil); err != nil {
 		t.Fatal(err)
 	}
-	c.StoragePublished(keys)
+	c.StorageVertexRowsPublished(keys.Vertices)
 	captured := vertexByKey(c.SnapshotVertices())
 	if captured["new"].HLC != stamp || captured["ordinary"].HLC != stamp ||
 		captured["item"].HLC != stamp || c.VertexHLCCount() != 1 ||

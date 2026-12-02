@@ -215,6 +215,7 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 		return nil, nil
 	}
 	var victims []S
+	var before map[S]storedVertexBefore
 	var storedPlan storedPrefixDeletePlan[S]
 	useStorage := c.storedPrefixDeleteEnabledLocked(stored)
 	if useStorage {
@@ -227,6 +228,11 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 	} else {
 		victims = c.cachedPrefixDeleteVictimsLocked(ctx, prefix, limit)
 		if err := c.StorageError(); err != nil {
+			return nil, err
+		}
+		var err error
+		before, err = c.appliedVertexPreimagesLocked(ctx, victims)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -252,7 +258,10 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 	// for those exact victims in no-tombstone mode. Barrier-only identities
 	// are intentionally undiscoverable here and require exact Delete.
 	for i, key := range victims {
-		coldClock := useStorage && storedPlan.coldClocked[i]
+		coldClock := before[key].coldClocked
+		if useStorage {
+			coldClock = storedPlan.coldClocked[i]
+		}
 		c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, coldClock)
 		c.clearVertexCausalBarrierLocked(key)
 	}

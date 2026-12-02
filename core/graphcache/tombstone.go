@@ -114,25 +114,7 @@ func (c *GraphCache[S, T]) ApplySnapshotEdgeTombstoneHLC(tail, head S, ts hlc.Ti
 // Callers that need full subgraph fencing should pair this with
 // DeleteEdgesHLC for the relevant (tail, head) pairs.
 func (c *GraphCache[S, T]) DeleteVertexHLC(key S, ts hlc.Timestamp, expiration time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.searchIndex != nil {
-		c.searchCommitMu.Lock()
-		defer c.searchCommitMu.Unlock()
-	}
-	if !c.vertexWriteAllowedLockedAt(key, ts, c.applicationTime()) {
-		return false
-	}
-	existed := c.deleteVertexLocked(key)
-	c.setVertexTombstoneLocked(key, ts, expiration)
-	if barrier, ok := c.vertexCausalBarriers[key]; ok && !ts.Less(barrier) {
-		c.clearVertexCausalBarrierLocked(key)
-	}
-	if live, ok := c.vertexHLC[key]; ok && !ts.Less(live) {
-		c.clearVertexHLCLocked(key)
-	}
-	c.rebuildIncompleteSearchLocked()
-	return existed
+	return c.DeleteVerticesHLC([]S{key}, ts, expiration) != 0
 }
 
 // DeleteVerticesHLC is the batch sibling of DeleteVertexHLC. Every key
@@ -184,6 +166,9 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 		defer c.searchCommitMu.Unlock()
 	}
 	before, err := readBefore.read()
+	if readBefore == nil && c.storage != nil {
+		before, err = c.appliedVertexPreimagesLocked(context.Background(), keys)
+	}
 	if err != nil {
 		return 0, nil, err
 	}
@@ -403,6 +388,7 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 	}
 	useStorage := c.storedPrefixDeleteEnabledLocked(stored)
 	var victims, accepted []S
+	var before map[S]storedVertexBefore
 	var storedPlan storedPrefixDeletePlan[S]
 	var hadVictims bool
 	if useStorage {
@@ -418,6 +404,11 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 		if err := c.StorageError(); err != nil {
 			return nil, err
 		}
+		var err error
+		before, err = c.appliedVertexPreimagesLocked(ctx, victims)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -430,7 +421,7 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 		accepted = victims[:0]
 		now := c.applicationTime()
 		for _, k := range victims {
-			if c.vertexWriteAllowedLockedAt(k, ts, now) {
+			if c.vertexStateAtCut(k, before).transition(deleteWrite, ts, now) == installDelete {
 				accepted = append(accepted, k)
 			}
 		}
@@ -440,7 +431,7 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 		if useStorage {
 			err = c.checkVertexCausalIdentityGrowthLocked(storedPlan.newIdentities)
 		} else {
-			err = c.checkVertexCausalCapacityLocked(accepted, nil)
+			err = c.checkVertexCausalCapacityLocked(accepted, before)
 		}
 		if err != nil {
 			return nil, err
@@ -461,7 +452,10 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 	}
 	c.deleteVerticesLocked(accepted, false)
 	for i, key := range accepted {
-		coldClock := useStorage && storedPlan.coldClocked[i]
+		coldClock := before[key].coldClocked
+		if useStorage {
+			coldClock = storedPlan.coldClocked[i]
+		}
 		c.recordVertexDeleteFloorsLocked(key, ts, expiration, coldClock)
 	}
 	c.rebuildIncompleteSearchLocked()

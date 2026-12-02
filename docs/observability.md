@@ -438,7 +438,7 @@ being suppressed (not double-counting weight, #588).
 *Persona P5 · role: RCA + regression watch.* The per-structure cardinality
 gauges `lantern_vertex_hlc_entries` and `lantern_vertex_hlc_entries_high_water`
 track resident LWW watermarks. The high-water gauge samples the map before
-GC sweeps and committed complete-generation drains. Cold Vertex clocks remain
+GC sweeps and committed publication drains. Cold Vertex clocks remain
 in durable metadata and contribute to causal identity usage. The standard
 `go_*` (goroutines, heap, GC) and `process_*` (RSS, CPU, FDs) collectors track
 runtime and process resources.

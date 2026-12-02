@@ -428,6 +428,9 @@ func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], 
 			return nil, nil, search.ErrIndexIncomplete
 		}
 		before, err := readBefore.read()
+		if readBefore == nil && c.storage != nil {
+			before, err = c.appliedVertexPreimagesLocked(context.Background(), vertexItemKeys(items))
+		}
 		if err != nil {
 			unlock()
 			return nil, nil, err
@@ -881,6 +884,9 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 			continue
 		}
 		before, err := readBefore.read()
+		if readBefore == nil && c.storage != nil {
+			before, err = c.appliedVertexPreimagesLocked(context.Background(), vertexItemKeys(items))
+		}
 		if err != nil {
 			c.mu.Unlock()
 			return 0, err

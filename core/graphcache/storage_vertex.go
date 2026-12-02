@@ -96,7 +96,7 @@ func (b storedVertexBefore) hasFloors() bool {
 // An elapsed Vertex or tombstone still owns its causal slot until its
 // physical record is reclaimed.
 func (b storedVertexBefore) hasRetainedCausalState() bool {
-	return b.present && b.meta.HLC != (hlc.Timestamp{}) || b.hasFloors()
+	return b.meta.HLC != (hlc.Timestamp{}) || b.hasFloors()
 }
 
 func (c *GraphCache[S, T]) hasStoredVertexClockLocked(key S, row storedVertexBefore) bool {

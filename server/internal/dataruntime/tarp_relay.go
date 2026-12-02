@@ -411,6 +411,9 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 				vertexStage.StorageVerticesPublished(keys)
 				keys.Vertices = nil
 				keys.SkipImplicitVertices = true
+			} else if staged == nil || localVertex != nil && localVertex.repairing {
+				r.graph.StorageVertexRowsPublished(keys.Vertices)
+				keys.Vertices = nil
 			}
 			r.graph.StoragePublished(keys)
 		}
