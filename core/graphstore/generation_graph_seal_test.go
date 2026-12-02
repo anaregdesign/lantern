@@ -10,6 +10,108 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.T) {
+	ctx := t.Context()
+	db, rows := openGraphSealTestStore(t)
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		return rows.PutVertex(batch, gen, "key", Vertex[string]{Value: "previous"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := previous.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	service := append(ServicePrefix(target.ID()), 'k')
+	if err := target.Apply(func(gen uint64, writer Writer) error {
+		writer.Put(service, []byte("staged"))
+		return errors.Join(rows.PutVertex(writer, gen, "key", Vertex[string]{Value: "selected"}),
+			rows.MarkIncomingEdgeIndex(writer, gen), rows.MarkSourceOrder(writer, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if view, selected, err := target.PublishAndPinSealedGraph(ctx, nil); view != nil || selected || !errors.Is(err, ErrGenerationGraphUnverified) {
+		t.Fatalf("unsealed publish = %v/%t/%v", view, selected, err)
+	}
+	if err := rows.SealStagedGraph(ctx, target, time.Unix(100, 0)); err != nil {
+		t.Fatal(err)
+	}
+	denied := errors.New("selection denied")
+	validate := func(active, staged uint64, snapshot *tarp.Snapshot) error {
+		if active != previous.Generation || staged != target.ID() {
+			t.Fatalf("unexpected cuts %d → %d", active, staged)
+		}
+		return denied
+	}
+	if view, selected, err := target.PublishAndPinSealedGraph(ctx, validate); view != nil || selected || !errors.Is(err, denied) {
+		t.Fatalf("refused publish = %v/%t/%v", view, selected, err)
+	}
+	view, selected, err := target.PublishAndPinSealedGraph(ctx, nil)
+	if err != nil || !selected || view == nil {
+		t.Fatalf("publish and pin = %v/%t/%v", view, selected, err)
+	}
+	defer func() {
+		if err := view.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if view.Generation != target.ID() || view.Lineage() != target.ID() || view.Revision != target.baseRevision+1 {
+		t.Fatalf("selected cut = %d/%d/%d", view.Generation, view.Lineage(), view.Revision)
+	}
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		if gen != target.ID() {
+			t.Fatalf("service update selected generation %d", gen)
+		}
+		batch.Put(service, []byte("advanced"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !target.MatchesSelectedRead(view) || target.MatchesSelectedRead(previous) {
+		t.Fatal("selected read check accepted the predecessor or rejected the immutable marker pin")
+	}
+	if late, err := target.PinSelectedSealedGraph(ctx); late != nil || !errors.Is(err, ErrGenerationChanged) {
+		t.Fatalf("late pin = %v/%v", late, err)
+	}
+	for _, cut := range []struct {
+		view *ReadView
+		want string
+	}{{previous, "previous"}, {view, "selected"}} {
+		vertex, present, err := rows.GetVertex(cut.view.Snapshot, cut.view.Generation, "key")
+		if err != nil || !present || vertex.Value != cut.want {
+			t.Fatalf("pinned Vertex = %+v/%t/%v, want %q", vertex, present, err, cut.want)
+		}
+	}
+	if got, err := view.Snapshot.Get(service); err != nil || string(got) != "staged" {
+		t.Fatalf("pinned Service row = %q/%v", got, err)
+	}
+	if err := db.WithReadView(func(current *ReadView) error {
+		if target.MatchesSelectedRead(current) {
+			t.Fatal("selected read check accepted a later Service revision")
+		}
+		got, err := current.Snapshot.Get(service)
+		if err != nil || string(got) != "advanced" || current.Revision != view.Revision+1 {
+			t.Fatalf("active Service row = %q/%v at revision %d", got, err, current.Revision)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
 	ctx := t.Context()
 	db, rows := openGraphSealTestStore(t)

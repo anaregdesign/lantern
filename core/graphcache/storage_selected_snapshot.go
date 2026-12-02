@@ -72,7 +72,31 @@ func (s *SelectedStorageRebuild[S, T]) Abort() {
 
 // Complete reads the one exactly selected Graph. A failure after the confirmed
 // marker fences this runtime, so the committed rows can be recovered on reopen.
-func (s *SelectedStorageRebuild[S, T]) Complete(ctx context.Context) (err error) {
+func (s *SelectedStorageRebuild[S, T]) Complete(ctx context.Context) error {
+	return s.complete(ctx, func() (*graphstore.ReadView, error) {
+		return s.target.PinSelectedSealedGraph(ctx)
+	})
+}
+
+// CompletePinned consumes the exact pin taken under the selector's writer
+// gate, or fences the runtime if selection succeeded without obtaining it.
+// A later active Service revision leaves this immutable Graph cut valid.
+func (s *SelectedStorageRebuild[S, T]) CompletePinned(ctx context.Context, view *graphstore.ReadView, pinErr error) error {
+	if s.stage.closed && view != nil {
+		return errors.Join(graphstore.ErrGenerationChanged, view.Close())
+	}
+	return s.complete(ctx, func() (*graphstore.ReadView, error) {
+		if pinErr != nil {
+			return view, pinErr
+		}
+		if !s.target.MatchesSelectedRead(view) {
+			return view, graphstore.ErrGenerationChanged
+		}
+		return view, nil
+	})
+}
+
+func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() (*graphstore.ReadView, error)) (err error) {
 	if s.stage.closed {
 		return graphstore.ErrGenerationChanged
 	}
@@ -88,16 +112,21 @@ func (s *SelectedStorageRebuild[S, T]) Complete(ctx context.Context) (err error)
 			}
 		}
 	}()
-	view, err := s.target.PinSelectedSealedGraph(ctx)
+	view, err := pin()
+	if view != nil {
+		defer func() {
+			if closeErr := view.Close(); closeErr != nil {
+				completed = false
+				err = errors.Join(err, closeErr)
+			}
+		}()
+	}
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if closeErr := view.Close(); closeErr != nil {
-			completed = false
-			err = errors.Join(err, closeErr)
-		}
-	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	rows := c.storage.rows
 	candidate := s.candidate

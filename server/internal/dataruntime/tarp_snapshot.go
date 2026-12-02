@@ -76,6 +76,28 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	return s.runtime.graph.MatchesStorageGeneration(ctx, rows, view)
 }
 
+// rememberDefiniteSnapshotRefusal records only the still-published cut. The
+// rejected hidden generation and its proof belong to the failed attempt. The
+// caller holds the serving publication gate after all prepared stages unwind.
+func (s *Executor) rememberDefiniteSnapshotRefusal(initial *initialTarpGraphSnapshot, selectionErr error) {
+	var definite *mutationlog.DefiniteWALAbort
+	if !errors.As(selectionErr, &definite) || !s.snapshotDetachedStaging ||
+		!s.snapshotInstallFaulted || s.publicationFaultCount != 1 ||
+		s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.storageFault() != nil ||
+		initial.supersedesAdds || initial.coldBase == nil {
+		return
+	}
+	view, err := s.runtime.tarp.db.Read()
+	if err != nil {
+		return
+	}
+	matches := initial.coldBase.CanReuseDescriptors(view)
+	revision := view.Revision
+	if err := view.Close(); err == nil && matches {
+		s.snapshotRefusedRevision = revision
+	}
+}
+
 type snapshotAddSource = graphcache.StoredEdgeAddSnapshotSource[string, *pb.Vertex]
 type snapshotAddOwners = map[graphcache.EdgeContributionKey[string]]snapshotAddSource
 
@@ -195,12 +217,13 @@ func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) b
 }
 
 type preparedTarpGraphSnapshot struct {
-	projection    snapshotProjectionSelection
-	relay         tarpRelayCut
-	origins       map[hlc.NodeID]originRow
-	watermarks    *graphSnapshotWatermarks
-	pendingAdds   snapshotAddOwners
-	pendingAddsAt time.Time
+	projection        snapshotProjectionSelection
+	relay             tarpRelayCut
+	origins           map[hlc.NodeID]originRow
+	watermarks        *graphSnapshotWatermarks
+	pendingAdds       snapshotAddOwners
+	pendingAddsAt     time.Time
+	walOnlyAddRepairs int
 }
 
 type graphSnapshotWatermarks struct {
@@ -256,14 +279,14 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 		return nil, err
 	}
-	compareGraph := false
+	var compareGraph, rebuildProjection bool
 	var coveredAddReuse *graphcache.CoveredSnapshotAddReuse
 	var insertions *graphstore.GraphSourceInsertions
 	compareAddedSources := false
 	var compareChangedGraph func(*graphstore.ReadView, graphstore.GenerationRows, *tarpSnapshotBase) error
 	if initial != nil {
 		var err error
-		compareGraph, coveredAddReuse, err = initial.canReuseProjection(ctx)
+		compareGraph, coveredAddReuse, rebuildProjection, err = initial.projectionEvidence(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -358,7 +381,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	}
 	projection := base.projection
 	if initial != nil {
-		projection, err = s.prepareInitialSnapshotProjection(ctx, initial, base, coveredAddReuse, compareGraph, compareAddedSources)
+		projection, err = s.prepareInitialSnapshotProjection(ctx, initial, base, coveredAddReuse, rebuildProjection, compareAddedSources)
 		if err != nil {
 			return nil, err
 		}
@@ -369,7 +392,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 
 func (s *Executor) prepareInitialSnapshotProjection(
 	ctx context.Context, initial *initialTarpGraphSnapshot, base tarpSnapshotBase,
-	covered *graphcache.CoveredSnapshotAddReuse, compareGraph, compareAddedSources bool,
+	covered *graphcache.CoveredSnapshotAddReuse, rebuildProjection, compareAddedSources bool,
 ) (snapshotProjectionSelection, error) {
 	projection := base.projection
 	if base.equalGraph {
@@ -402,8 +425,7 @@ func (s *Executor) prepareInitialSnapshotProjection(
 		projection.candidate = s.runtime.graph.NewStorageSnapshotCandidate()
 		return projection, nil
 	}
-	if initial.graph == nil && compareGraph && !initial.supersedesAdds && len(initial.pendingAdds) == 0 &&
-		s.runtime.tarp.diskSearch == nil {
+	if rebuildProjection {
 		if err := initial.rows.SealStagedGraph(ctx, projection.target, initial.at); err != nil {
 			return snapshotProjectionSelection{}, err
 		}
@@ -423,11 +445,61 @@ func (s *Executor) prepareInitialSnapshotProjection(
 	return projection, nil
 }
 
+// selectedGraphSnapshotRebuild owns both the Graph stage and the pin, if
+// the selector took one before Search could advance its Service revision.
+type selectedGraphSnapshotRebuild struct {
+	stage   *graphcache.SelectedStorageRebuild[string, *pb.Vertex]
+	withPin bool
+	view    *graphstore.ReadView
+	pinErr  error
+}
+
+func (s *snapshotProjectionStage) selectedRebuild(withPin bool) *selectedGraphSnapshotRebuild {
+	if s == nil || s.rebuild == nil {
+		return nil
+	}
+	return &selectedGraphSnapshotRebuild{stage: s.rebuild, withPin: withPin}
+}
+
+func (r *selectedGraphSnapshotRebuild) publish(
+	ctx context.Context, target *graphstore.Generation, validate func(active, staged uint64, snap *tarp.Snapshot) error,
+) error {
+	if r == nil || !r.withPin {
+		return target.Publish(ctx, validate)
+	}
+	view, selected, err := target.PublishAndPinSealedGraph(ctx, validate)
+	r.view = view
+	if selected {
+		// Even a failed pin follows a confirmed marker. Publish the
+		// ring, clock and origins once, then report local failure.
+		r.pinErr = err
+		return nil
+	}
+	return err
+}
+
+func (r *selectedGraphSnapshotRebuild) abort() {
+	r.stage.Abort()
+	if r.view != nil {
+		_ = r.view.Close()
+		r.view = nil
+	}
+}
+
+func (r *selectedGraphSnapshotRebuild) complete(ctx context.Context) error {
+	if !r.withPin {
+		return r.stage.Complete(ctx)
+	}
+	view := r.view
+	r.view = nil
+	return r.stage.CompletePinned(ctx, view, r.pinErr)
+}
+
 // publishTarpGraphSnapshot runs under the final publication latch. The
 // generation checks its original active revision before selecting the target.
 func (s *Executor) publishTarpGraphSnapshot(
 	ctx context.Context, prepared *preparedTarpGraphSnapshot, check func() error,
-) (rebuild func(context.Context) error, _ error) {
+) (rebuild *selectedGraphSnapshotRebuild, _ error) {
 	r := s.runtime.tarp
 	next := prepared.relay
 	var remote hlc.Timestamp
@@ -439,6 +511,9 @@ func (s *Executor) publishTarpGraphSnapshot(
 	projection := prepared.projection
 	if projection.reusesDescriptors() || projection.method == snapshotProjectionSelectedRebuild {
 		wantFaults := 1
+		if projection.method == snapshotProjectionSelectedRebuild {
+			wantFaults += prepared.walOnlyAddRepairs
+		}
 		if projection.method == snapshotProjectionCoveredAdds {
 			owners := projection.coveredAdds.OwnerCount()
 			if owners == 0 || len(prepared.pendingAdds) < owners {
@@ -460,8 +535,14 @@ func (s *Executor) publishTarpGraphSnapshot(
 	if err != nil {
 		return nil, err
 	}
+	selectedRebuild := graphStage.selectedRebuild(r.diskSearch != nil)
 	defer func() {
-		if rebuild == nil {
+		if rebuild != nil {
+			return
+		}
+		if selectedRebuild != nil {
+			selectedRebuild.abort()
+		} else {
 			graphStage.abort()
 		}
 	}()
@@ -478,7 +559,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
-		err := projection.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
+		err := selectedRebuild.publish(ctx, projection.target, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if err := check(); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
@@ -505,7 +586,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			}
 			return nil
 		})
-		if errors.Is(err, graphstore.ErrGenerationChanged) {
+		if errors.Is(err, graphstore.ErrGenerationChanged) || errors.Is(err, graphstore.ErrGenerationGraphUnverified) {
 			return &mutationlog.DefiniteWALAbort{Cause: err}
 		}
 		return err
@@ -523,10 +604,10 @@ func (s *Executor) publishTarpGraphSnapshot(
 		}
 		clockStage.Commit()
 	})
-	if err == nil && graphStage != nil && graphStage.rebuild != nil {
+	if err == nil && selectedRebuild != nil {
 		// Keep the Core publication locks until the caller completes local
 		// recovery. The Log lock has already been released.
-		return graphStage.rebuild, nil
+		return selectedRebuild, nil
 	}
 	if err == nil && graphStage == nil {
 		if projection.reusesDescriptors() {
@@ -718,7 +799,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if err != nil {
 			return nil, err
 		}
-		if plannedGraph == nil && verifiedNative && s.runtime.tarp.diskSearch == nil {
+		if plannedGraph == nil && verifiedNative {
 			plannedGraph, err = s.prepareSelectedReceiptGraph(ctx, rows, target, at)
 			if err != nil {
 				return nil, err
@@ -1003,7 +1084,10 @@ type tarpReceiptInstall struct {
 	originCount int
 }
 
-func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker, release func(mutationlog.Entry)) error {
+func (s *Executor) publishTarpReceiptBaseline(
+	ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker,
+	rebuild *selectedGraphSnapshotRebuild, release func(mutationlog.Entry),
+) error {
 	r := s.runtime.tarp
 	projection := stage.projection
 	base, err := r.inspectSnapshotGraph(ctx, projection.target, false, nil, nil)
@@ -1034,7 +1118,7 @@ func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpRe
 		if w != r || entry.Seq != cut.last {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}
 		}
-		err := projection.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
+		err := rebuild.publish(ctx, projection.target, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if active != base.generation || !projection.matchesCuts(active, staged) {
 				return graphstore.ErrGenerationChanged
 			}
@@ -1065,6 +1149,9 @@ func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpRe
 		})
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
 			return &mutationlog.DefiniteWALAbort{Cause: errReceiptBaselineInstallDrift}
+		}
+		if errors.Is(err, graphstore.ErrGenerationGraphUnverified) {
+			return &mutationlog.DefiniteWALAbort{Cause: err}
 		}
 		return err
 	}, release)

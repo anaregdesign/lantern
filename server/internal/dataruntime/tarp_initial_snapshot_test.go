@@ -27,6 +27,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -1230,7 +1231,7 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 		}
 	}
 
-	// Refuse the exact final selector after the detached image, origin rows
+	// Refuse the exact final selector after the hidden image, origin rows
 	// and relay boundary are staged. The existing repair row must survive.
 	sink := rawSnapshot(owner, 1, snapshotStamp)
 	rows, err := graphstorage.Rows()
@@ -1270,16 +1271,14 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	if err := initial.vertexMerge.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	candidate, searchErr, err := runtime.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, initial.target, initial.at)
-	if searchErr != nil || err != nil {
-		t.Fatalf("restore detached candidate = %v/%v", searchErr, err)
-	}
-	initial.graph = candidate
 	if err := receiver.ApplySnapshotWatermarks(initial.header.GetCutoffSeqPerOrigin(), snapshotStamp); err != nil {
 		t.Fatal(err)
 	}
 	if err := finish(true); !errors.Is(err, revoked) {
 		t.Fatalf("first selection = %v, want authority rejection", err)
+	}
+	if initial.graph != nil {
+		t.Fatal("covered WAL-only Add built a detached Graph before the marker")
 	}
 	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		if view.Generation != old.Generation || view.Revision != old.Revision {
@@ -1295,9 +1294,14 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	}
 	checkTail()
 
+	var events bytes.Buffer
+	receiver.WithLogger(slog.New(slog.NewTextHandler(&events, nil)))
 	if result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil ||
 		!probe.installed || result.Graph.Vertices != 1 {
 		t.Fatalf("same-runtime sealed retry = %+v/direct=%t/%v", result, probe.installed, err)
+	}
+	if !strings.Contains(events.String(), "graph_projection_rebuilt=true") {
+		t.Fatalf("covered WAL-only retry did not rebuild the selected projection: %s", &events)
 	}
 	if got, _ := runtime.log.LastSeq(); got != last+1 || runtime.log.Len() != 0 ||
 		receiver.LocalSeq(owner) != 1 || receiver.LocalSeq(unrelated) != 0 ||
@@ -2045,9 +2049,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			t.Fatal(err)
 		}
 		if edit == nil {
-			eligible, reuse, err := initial.canReuseProjection(ctx)
-			if err != nil || !eligible || reuse.OwnerCount() != 2 {
-				t.Fatalf("final authority fixture did not stage both owners: %t/%d/%v", eligible, reuse.OwnerCount(), err)
+			eligible, reuse, rebuild, err := initial.projectionEvidence(ctx)
+			if err != nil || !eligible || reuse.OwnerCount() != 2 || rebuild {
+				t.Fatalf("final authority fixture did not stage both owners: compare=%t owners=%d rebuild=%t err=%v", eligible, reuse.OwnerCount(), rebuild, err)
 			}
 		} else {
 			candidate, indexErr, err := target.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, initial.target, initial.at)
@@ -2896,8 +2900,8 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 					if err := initial.vertexMerge.Finish(); err != nil {
 						t.Fatal(err)
 					}
-					if eligible, begin, err := initial.canReuseProjection(ctx); err != nil || !eligible || begin == nil {
-						t.Fatalf("refusal fixture did not reach covered reuse: %t/%v", eligible, err)
+					if eligible, begin, rebuild, err := initial.projectionEvidence(ctx); err != nil || !eligible || begin == nil || rebuild {
+						t.Fatalf("refusal fixture did not reach covered reuse: compare=%t rebuild=%t err=%v", eligible, rebuild, err)
 					}
 					if err := receiver.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), hlcFromProto(header.GetCutoffHlc())); err != nil {
 						t.Fatal(err)
@@ -3708,7 +3712,8 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 	for _, mode := range []string{
 		"permanent", "finite selected rebuild", "selector refusal", "finite selector refusal",
-		"postselector peer cancellation", "postselector selected read failure",
+		"finite retry on refused cut", "finite retry after intervening revision",
+		"postselector peer cancellation", "postselector selected read failure", "finite selected rebuild with disk Search",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
@@ -3760,12 +3765,45 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				}
 				put(executor, seedID, 2, before)
 			}
-			refused := strings.HasSuffix(mode, "selector refusal")
+			withDiskSearch := mode == "finite selected rebuild with disk Search"
+			searchConfig := tarpSearchStartup{
+				corpus: "test", fingerprint: "search/v1", maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+				project:  func(_ string, value *pb.Vertex) search.Document { return search.Text(value.GetString_()) },
+				analyzer: search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+			}
+			var indexDirectory string
+			if withDiskSearch {
+				indexDirectory = filepath.Join(t.TempDir(), "search")
+			}
+			startSearch := func(runtime *ServingRuntime) {
+				t.Helper()
+				derived, err := tarp.Open(indexDirectory, tarp.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := runtime.startOwnedDiskSearch(ctx, derived, searchConfig, 10*time.Millisecond, 4*time.Second); err != nil {
+					t.Fatal(errors.Join(err, derived.Close()))
+				}
+			}
+			interveningRevision := mode == "finite retry after intervening revision"
+			retry := mode == "finite retry on refused cut" || interveningRevision
+			refused := strings.HasSuffix(mode, "selector refusal") || retry
 			rebuildFailed := mode == "postselector selected read failure"
 			if strings.HasPrefix(mode, "finite ") || strings.HasPrefix(mode, "postselector ") {
 				after.Expiration = now.Add(time.Hour)
 			}
 			put(sender.Executor(), sourceID, 1, after)
+			if withDiskSearch {
+				startSearch(target)
+				if err := sender.Executor().ApplyMutation(ctx, &pb.Mutation{
+					NamespaceFormat: namespace, Origin: sourceID[:], Seq: 2, Hlc: newHLC(now.UnixNano()+3, sourceID),
+					Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+						Vertex: &pb.Vertex{Key: key.Head, Value: &pb.Vertex_String_{String_: "selected"}},
+					}}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			baseCausal := target.graph.CausalMetadataStats()
 			old, err := target.GraphStore().Read()
 			if err != nil {
@@ -3804,6 +3842,10 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				t.Fatalf("wrong protected Reset wire identity: %v", wire)
 			}
 
+			var finishOldBackup func()
+			if retry {
+				finishOldBackup = pinGraphOnlyResetBackup(t, ctx, receiver)
+			}
 			if refused {
 				header := sink.frames[0].GetHeader()
 				initial := &initialTarpGraphSnapshot{rows: rows, header: header, seededMerge: true}
@@ -3833,6 +3875,14 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
+				if retry {
+					const discarded = "data:rejected-attempt-only"
+					if err := initial.vertexMerge.Vertex(graphcache.SnapshotVertex[string, *pb.Vertex]{
+						Key: discarded, Value: &pb.Vertex{Key: discarded}, HLC: after.HLC,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if err := initial.vertexMerge.Edge(graphcache.EdgeKey[string](key), true, func(visit func(graphcache.SnapshotContribution) error) error {
 					return visit(graphcache.SnapshotContribution{HLC: after.HLC, Weight: after.Weight, Expiration: after.Expiration})
 				}); err != nil {
@@ -3856,7 +3906,32 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				if initial.graph != nil {
 					t.Fatal("Reset allocated a detached Graph before the refused selector")
 				}
-			} else {
+				if retry {
+					db := target.GraphStore()
+					if err := db.WithReadView(func(current *graphstore.ReadView) error {
+						if current.Generation != old.Generation || current.Revision != old.Revision {
+							return errors.New("rejected Snapshot advanced the active cut")
+						}
+						equal, err := current.Rows().EqualGraph(ctx, old.Rows())
+						if err == nil && !equal {
+							return errors.New("rejected Snapshot changed the old Graph")
+						}
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if receiver.LocalSeq(sourceID) != 0 || receiver.snapshotGenerationAttempted {
+						t.Fatal("rejected Snapshot exposed the sender cutoff or an uncertain selector")
+					}
+					if _, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: key.Head}); connect.CodeOf(err) != connect.CodeOf(publicationGapError()) {
+						t.Fatalf("rejected Snapshot cleared the serving fence: %v", err)
+					}
+					if interveningRevision {
+						advanceSnapshotTestServiceRevision(t, db)
+					}
+				}
+			}
+			if !refused || retry {
 				var events bytes.Buffer
 				receiver.logger = slog.New(slog.NewTextHandler(&events, nil))
 				scratch, err := filepath.EvalSymlinks(t.TempDir())
@@ -3869,7 +3944,17 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				probe := &initialSnapshotTargetProbe{Executor: receiver}
 				installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe,
 					replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
-				if mode == "permanent" {
+				if retry {
+					if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed || receiver.SnapshotRepairRequired() {
+						t.Fatalf("refused-cut retry = direct %t fault %t error %v; %s", probe.installed, receiver.SnapshotRepairRequired(), err, &events)
+					}
+					want := fmt.Sprintf("graph_projection_rebuilt=%t", !interveningRevision)
+					if !strings.Contains(events.String(), want) {
+						t.Fatalf("refused-cut retry projection did not match its active revision: %s", &events)
+					}
+					refused = false
+					finishOldBackup()
+				} else if mode == "permanent" {
 					if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
 						t.Fatalf("native Reset = %t/%v; %s", probe.installed, err, &events)
 					}
@@ -3903,6 +3988,16 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 			checkSelected := func(runtime *ServingRuntime) {
 				t.Helper()
 				want, seq := after, uint64(1)
+				if withDiskSearch {
+					seq = 2
+					hits, err := (searchReader{service: runtime.Executor()}).Capture(ctx, query.Spec{
+						Query: "selected", Limit: 5, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+					})
+					if err != nil || hits.BackendError != nil || len(hits.Hits) != 1 || hits.Hits[0].GetKey() != key.Head ||
+						hits.Hits[0].GetVertex().GetString_() != "selected" {
+						t.Fatalf("Search did not select the rebuilt Graph: %+v/%v", hits, err)
+					}
+				}
 				if refused {
 					want, seq = before, 0
 				}
@@ -3941,7 +4036,11 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 			if err := errors.Join(old.Close(), target.Close()); err != nil {
 				t.Fatal(err)
 			}
-			checkSelected(open(dir, targetID))
+			reopened := open(dir, targetID)
+			if withDiskSearch {
+				startSearch(reopened)
+			}
+			checkSelected(reopened)
 		})
 	}
 }
@@ -3969,6 +4068,14 @@ func testSelectedGraphOnlyProjectionWindow(
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	disk := receiver.runtime.tarp.diskSearch
+	var oldSearch *search.DiskIndex
+	if disk != nil {
+		oldSearch = disk.base.Load()
+		if oldSearch == nil || oldSearch.Source().Epoch != old.Generation {
+			t.Fatal("initial disk Search generation is unverified")
+		}
+	}
 	selected, releaseRebuild := make(chan struct{}), make(chan struct{})
 	resumeRebuild := sync.OnceFunc(func() { close(releaseRebuild) })
 	defer resumeRebuild()
@@ -3979,27 +4086,7 @@ func testSelectedGraphOnlyProjectionWindow(
 			<-releaseRebuild
 		},
 	})
-	pinned, releaseBackup := make(chan struct{}), make(chan struct{})
-	resumeBackup := sync.OnceFunc(func() { close(releaseBackup) })
-	defer resumeBackup()
-	backup := new(recordingSender)
-	backup.onSend = func(*pb.BackupSnapshotResponse) error {
-		backup.onSend = nil
-		close(pinned)
-		<-releaseBackup
-		return nil
-	}
-	backupDone := make(chan error, 1)
-	go func() {
-		backupDone <- receiver.Public().BackupSnapshot(ctx, &pb.BackupSnapshotRequest{}, backup)
-	}()
-	select {
-	case <-pinned:
-	case err := <-backupDone:
-		t.Fatalf("old Backup failed to pin: %v", err)
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
+	finishOldBackup := pinGraphOnlyResetBackup(t, ctx, receiver)
 	installCtx, cancelInstall := context.WithCancel(ctx)
 	defer cancelInstall()
 	installed := make(chan error, 1)
@@ -4016,7 +4103,34 @@ func testSelectedGraphOnlyProjectionWindow(
 	}
 	db := receiver.runtime.GraphStore()
 	wantRevision := old.Revision + 1
-	if revision := db.CommittedRevision(); revision != wantRevision {
+	if disk != nil {
+		awaitSearchRefresh(t, func() bool {
+			active := disk.base.Load()
+			return active != nil && active.BaseID() != oldSearch.BaseID() && active.Source().Epoch != oldSearch.Source().Epoch
+		})
+		if err := db.WithReadView(func(active *graphstore.ReadView) error {
+			if active.Generation == old.Generation || active.Revision <= old.Revision+1 {
+				return fmt.Errorf("Search did not advance the active revision during rebuild: %d/%d → %d/%d",
+					old.Generation, old.Revision, active.Generation, active.Revision)
+			}
+			ref, err := readTarpSearchBaseRef(ctx, active)
+			if selected := disk.base.Load(); err != nil || selected == nil || ref.ID != selected.BaseID() || ref.Source.Epoch != active.Generation {
+				return fmt.Errorf("worker selected wrong Search authority during rebuild: %+v/%v", ref, err)
+			}
+			wantRevision = active.Revision
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		oldRef, err := readTarpSearchBaseRef(ctx, old)
+		if err != nil || oldRef.ID != oldSearch.BaseID() || oldRef.Source.Epoch != old.Generation {
+			t.Fatalf("new Search selection crossed old pinned Graph: %+v/%v", oldRef, err)
+		}
+		_, err = (searchReader{service: receiver}).Capture(ctx, query.Spec{Query: "selected", Limit: 2})
+		if connect.CodeOf(err) != connect.CodeOf(publicationGapError()) {
+			t.Fatalf("Search served during selected Graph rebuild: %v", err)
+		}
+	} else if revision := db.CommittedRevision(); revision != wantRevision {
 		t.Fatalf("rebuild started at revision %d, want %d", revision, wantRevision)
 	}
 
@@ -4035,31 +4149,12 @@ func testSelectedGraphOnlyProjectionWindow(
 	case <-ctx.Done():
 		t.Fatal("committed read did not observe the active Snapshot fence")
 	}
-	resumeBackup()
-	if err := <-backupDone; err != nil {
-		t.Fatal(err)
-	}
-	_, edges := splitBackupSnapshotResponses(backup.records)
-	if len(edges) != 1 || edges["tail->head"].GetWeight() != 7 {
-		t.Fatalf("old Backup streamed selected Edge during rebuild: %v", edges)
-	}
+	finishOldBackup()
 	switch mode {
 	case "postselector peer cancellation":
 		cancelInstall()
 	case "postselector selected read failure":
-		// Inject exact active-revision drift without changing any relay or
-		// Graph bytes. The selected-read admission must refuse this cut.
-		if err := db.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
-			key := tarpServiceKey(gen, tarpRelayManifest)
-			value, err := snapshot.Get(key)
-			if err != nil {
-				return err
-			}
-			batch.Put(key, value)
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+		advanceSnapshotTestServiceRevision(t, db)
 		wantRevision++
 	}
 	resumeRebuild()
@@ -4080,6 +4175,58 @@ func testSelectedGraphOnlyProjectionWindow(
 	}
 	if revision := db.CommittedRevision(); revision != wantRevision {
 		t.Fatalf("postselector work advanced revision to %d, want %d", revision, wantRevision)
+	}
+}
+
+func pinGraphOnlyResetBackup(t *testing.T, ctx context.Context, receiver *Executor) func() {
+	t.Helper()
+	pinned, releaseBackup := make(chan struct{}), make(chan struct{})
+	resumeBackup := sync.OnceFunc(func() { close(releaseBackup) })
+	t.Cleanup(resumeBackup)
+	backup := new(recordingSender)
+	backup.onSend = func(*pb.BackupSnapshotResponse) error {
+		backup.onSend = nil
+		close(pinned)
+		<-releaseBackup
+		return nil
+	}
+	backupDone := make(chan error, 1)
+	go func() {
+		backupDone <- receiver.Public().BackupSnapshot(ctx, &pb.BackupSnapshotRequest{}, backup)
+	}()
+	select {
+	case <-pinned:
+	case err := <-backupDone:
+		t.Fatalf("old Backup failed to pin: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	return func() {
+		t.Helper()
+		resumeBackup()
+		if err := <-backupDone; err != nil {
+			t.Fatal(err)
+		}
+		_, edges := splitBackupSnapshotResponses(backup.records)
+		if len(edges) != 1 || edges["tail->head"].GetWeight() != 7 {
+			t.Fatalf("old Backup streamed selected Edge during publication: %v", edges)
+		}
+	}
+}
+
+func advanceSnapshotTestServiceRevision(t *testing.T, db *graphstore.DB) {
+	t.Helper()
+	// Change the active revision without changing relay or Graph bytes.
+	if err := db.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		key := tarpServiceKey(gen, tarpRelayManifest)
+		value, err := snapshot.Get(key)
+		if err != nil {
+			return err
+		}
+		batch.Put(key, value)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

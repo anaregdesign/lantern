@@ -280,12 +280,21 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 	}
 	if initial != nil {
+		if s.snapshotInstallFaulted && s.snapshotDetachedStaging && !s.snapshotGenerationAttempted &&
+			s.publicationFaultCount == 1 && !initial.supersedesAdds {
+			initial.refusedRevision = s.snapshotRefusedRevision
+		}
 		ownerFaults := s.publicationFaultCount
 		if s.snapshotInstallFaulted {
 			ownerFaults--
 		}
 		initial.allowDescriptorReuse = s.publicationFaultCount == 0 ||
 			initial.supersedesAdds && ownerFaults > 0 && ownerFaults == initial.coldBase.CoveredAddOwnerCount()
+		if initial.supersedesAdds && len(initial.pendingAdds) == 0 {
+			// The admission census above accounted for every Add. An empty
+			// Source witness set means all admitted repairs are WAL-only.
+			initial.walOnlyAddRepairs = ownerFaults
+		}
 		if err := initial.begin(ctx, s.runtime.tarp.db, time.Now()); err != nil {
 			gate.Unlock()
 			s.snapshotReadCutMu.Unlock()
@@ -303,6 +312,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 	}
 	s.snapshotReplayStarted = replication.SnapshotReplayStarted(ctx)
 	s.snapshotGenerationAttempted = false
+	s.snapshotRefusedRevision = 0
 	s.snapshotDetachedStaging = initial != nil
 	s.snapshotInstallSequence++
 	attemptID := s.snapshotInstallSequence
@@ -414,7 +424,8 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					owners, covered := s.coveredSnapshotAddRepairs(func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
 						return prepared.watermarks != nil && prepared.origins[origin].seq >= seq && !prepared.watermarks.stamp.Less(stamp)
 					})
-					if !covered || !maps.Equal(owners, initial.pendingAdds) {
+					if !covered || !maps.Equal(owners, initial.pendingAdds) ||
+						initial.walOnlyAddRepairs > 0 && s.publicationFaultCount != 1+initial.walOnlyAddRepairs {
 						gate.Unlock()
 						s.snapshotReadCutMu.Unlock()
 						result = "publication_gate_rejected"
@@ -422,12 +433,14 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					}
 					prepared.pendingAdds = owners
 					prepared.pendingAddsAt = initial.at
+					prepared.walOnlyAddRepairs = initial.walOnlyAddRepairs
 				}
 				s.snapshotGenerationAttempted = true
 				rebuild, err := s.publishTarpGraphSnapshot(ctx, prepared, validate)
 				if err != nil {
 					if initial != nil && !errors.Is(err, mutationlog.ErrWALIndeterminate) && !errors.Is(err, mutationlog.ErrPublicationInterrupted) {
 						s.snapshotGenerationAttempted = false
+						s.rememberDefiniteSnapshotRefusal(initial, err)
 					}
 					gate.Unlock()
 					s.snapshotReadCutMu.Unlock()
@@ -435,6 +448,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					return err
 				}
 				if rebuild != nil {
+					defer rebuild.abort()
 					// The durable selector succeeded and the install still
 					// owns the fault. Committed-view callers can observe it
 					// while recovery builds the projection under the Core cut.
@@ -444,7 +458,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 						slog.String("event", "snapshot_selected_projection_rebuild_start"),
 						slog.String("fault_source", "snapshot_install"),
 						slog.Uint64("attempt_id", attemptID))
-					if err := completeSelectedGraphRebuild(rebuild); err != nil {
+					if err := completeSelectedGraphRebuild(rebuild.complete); err != nil {
 						result = "selected_projection_rebuild_failed"
 						return err
 					}

@@ -31,6 +31,25 @@ func (r *Rows[K, V]) SealStagedGraph(ctx context.Context, target *Generation, at
 	})
 }
 
+// PublishAndPinSealedGraph holds the writer gate until the selected revision
+// has a read pin. A later service-row commit cannot change that cut. Selected
+// remains true if publication succeeded and obtaining the pin then failed.
+func (g *Generation) PublishAndPinSealedGraph(
+	ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error,
+) (view *ReadView, selected bool, err error) {
+	db := g.db
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if g.graphSeal != generationGraphVerified {
+		return nil, false, ErrGenerationGraphUnverified
+	}
+	if err := g.publishLocked(ctx, validate); err != nil {
+		return nil, false, err
+	}
+	view, err = g.pinSelectedSealedGraphLocked()
+	return view, true, err
+}
+
 // PinSelectedSealedGraph borrows the exact active revision produced by this
 // generation's selector. It refuses an unpublished, unsealed, or changed cut.
 func (g *Generation) PinSelectedSealedGraph(ctx context.Context) (*ReadView, error) {
@@ -40,14 +59,26 @@ func (g *Generation) PinSelectedSealedGraph(ctx context.Context) (*ReadView, err
 	db := g.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return g.pinSelectedSealedGraphLocked()
+}
+
+func (g *Generation) pinSelectedSealedGraphLocked() (*ReadView, error) {
+	db := g.db
 	if g.graphSeal != generationGraphVerified || db.head.active != g.id || db.staging == g ||
 		db.head.revision != g.baseRevision+1 {
 		return nil, ErrGenerationChanged
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	return db.Read()
+}
+
+// MatchesSelectedRead verifies the immutable cut bound by this selector.
+// The active revision may already have moved after this view was pinned.
+func (g *Generation) MatchesSelectedRead(view *ReadView) bool {
+	return view != nil && view.db == g.db && view.Snapshot == view.rows.snapshot &&
+		view.Generation == g.id && view.rows.generation == g.id && view.Revision == g.baseRevision+1
 }
 
 func (g *Generation) sealGraph(ctx context.Context, verify func(GenerationRows) error) error {

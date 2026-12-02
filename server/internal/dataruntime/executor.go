@@ -96,6 +96,7 @@ type Executor struct {
 	snapshotReplayStarted       func() bool
 	snapshotGenerationAttempted bool
 	snapshotDetachedStaging     bool
+	snapshotRefusedRevision     uint64
 	// Completion belongs to one admitted live install. Public unary callers
 	// may wait for that attempt, then run their original admission checks.
 	activeSnapshotInstall atomic.Pointer[snapshotInstallCompletion]

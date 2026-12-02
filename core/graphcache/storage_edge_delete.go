@@ -45,13 +45,15 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 	if err := c.StorageError(); err != nil {
 		return err
 	}
-	view, err := c.storage.db.Read()
+	view, err := c.storage.read()
 	if err != nil {
 		return c.storage.fence(err)
 	}
 	defer func() {
-		err = errors.Join(err, view.Close())
-		if err != nil && !errors.Is(err, ctx.Err()) {
+		if closeErr := view.Close(); closeErr != nil {
+			err = errors.Join(err, c.storage.fence(closeErr))
+		}
+		if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, errStoredEdgeAddNeedsOwner) {
 			err = c.storage.fence(err)
 		}
 	}()
@@ -68,7 +70,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			s.outcomes[i].Existed = remains
 		} else {
 			physical := graphstore.EdgeKey[S](key)
-			decision, err := planCommittedEdgeDelete(ctx, c.storage.rows, view, physical, s.ts, now)
+			decision, err := readCommittedEdgeDelete(c.storage.rows, view, physical, s.ts, now)
 			if err != nil {
 				return err
 			}
@@ -79,12 +81,24 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			if err != nil {
 				return err
 			}
-			if decision.present != (plan.before != nil) || decision.present && !matchesStoredDeleteHeader(plan.before, decision.header) {
+			preimage := c.appliedEdgePreimageLocked(key, plan.before)
+			if preimage.kind == appliedEdgeOwnedAbsence {
+				return errStoredEdgeAddNeedsOwner
+			}
+			if !preimage.agreesWithCommitted(decision.header, decision.present) {
 				return fmt.Errorf("%w: committed Edge differs from its projection", graphstore.ErrInvalidRow)
 			}
 			if decision.present {
-				s.stored.edits[key] = decision.edit
-				plan.after = projectStoredBucket(decision.edit.Header(), decision.edit.Remaining())
+				keep := func(id graphstore.SourceID, source graphstore.Source) bool {
+					return id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, s.ts) && cache.IsLiveAt(source.Expiration, now)
+				}
+				after := graphstore.Edge{LastOrdinal: decision.header.LastOrdinal}
+				edit, err := c.storage.rows.PlanSourceRemoval(ctx, view, physical, decision.header, after, now, keep)
+				if err != nil {
+					return err
+				}
+				s.stored.edits[key] = edit
+				plan.after = projectStoredBucket(edit.Header(), edit.Remaining())
 			}
 			s.plans = append(s.plans, plan)
 			s.outcomes[i].Existed = decision.present
@@ -96,41 +110,24 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 	return ctx.Err()
 }
 
-type committedEdgeDelete[S comparable] struct {
+type committedEdgeDelete struct {
 	header            graphstore.Edge
 	present, accepted bool
-	edit              graphstore.SourceRemoval[S]
 }
 
-// The authoritative decision and source edit use only the pinned rows. The
-// caller reflects the result in the existing RAM topology for its other users.
-func planCommittedEdgeDelete[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], ts hlc.Timestamp, now time.Time) (committedEdgeDelete[S], error) {
-	var plan committedEdgeDelete[S]
+// Prove the header and causal decision before scanning any retained Sources.
+// The caller must also match the applied topology on this view.
+func readCommittedEdgeDelete[S comparable, T any](rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], ts hlc.Timestamp, now time.Time) (committedEdgeDelete, error) {
 	header, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
 	if err != nil {
-		return plan, err
+		return committedEdgeDelete{}, err
 	}
-	fk := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
-	barrier, _, err := rows.GetFloor(view.Snapshot, view.Generation, fk)
+	state, err := readStoredEdgeCausalState(rows, view, key, header)
 	if err != nil {
-		return plan, err
+		return committedEdgeDelete{}, err
 	}
-	fk.Kind = graphstore.EdgeTombstone
-	tomb, _, err := rows.GetFloor(view.Snapshot, view.Generation, fk)
-	if err != nil {
-		return plan, err
-	}
-	state := causalState{watermark: header.HLC, hasWatermark: present, barrier: barrier.HLC, tombstone: tombstoneEntry{ts: tomb.HLC, expiration: tomb.Expiration}}
-	plan.header, plan.present = header, present
-	plan.accepted = state.transition(deleteWrite, ts, now) == installDelete
-	if !plan.accepted || !present {
-		return plan, nil
-	}
-	keep := func(id graphstore.SourceID, source graphstore.Source) bool {
-		return id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, ts) && cache.IsLiveAt(source.Expiration, now)
-	}
-	plan.edit, err = rows.PlanSourceRemoval(ctx, view, key, header, graphstore.Edge{LastOrdinal: header.LastOrdinal}, now, keep)
-	return plan, err
+	state.hasWatermark = present
+	return committedEdgeDelete{header: header, present: present, accepted: state.transition(deleteWrite, ts, now) == installDelete}, nil
 }
 
 func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64) error {

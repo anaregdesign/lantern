@@ -121,10 +121,17 @@ func (s *storageResidency[S, T]) read() (*graphstore.ReadView, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.expectedGeneration != 0 && view.Generation != s.expectedGeneration {
-		return nil, errors.Join(graphstore.ErrGenerationChanged, view.Close())
+	if err := s.checkReadView(view); err != nil {
+		return nil, errors.Join(err, view.Close())
 	}
 	return view, nil
+}
+
+func (s *storageResidency[S, T]) checkReadView(view *graphstore.ReadView) error {
+	if view == nil || view.Database() != s.db || s.expectedGeneration != 0 && view.Generation != s.expectedGeneration {
+		return graphstore.ErrGenerationChanged
+	}
+	return nil
 }
 
 func (s *storageResidency[S, T]) vertex(key S, expiry time.Time) (T, error) {
