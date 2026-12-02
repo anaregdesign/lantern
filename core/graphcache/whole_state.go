@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"errors"
+	"iter"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -142,14 +143,15 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 	return stage, nil
 }
 
-// BeginSnapshotEdgeInsertionStorageGenerationInstall retains the existing
-// projection through selection. The owner uses insertion and base from
-// the same reserved cut and publishes only that hidden generation.
-func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionStorageGenerationInstall(
-	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, insertion *graphstore.SnapshotEdgeInsertion[S],
+// BeginSnapshotEdgeInsertionsStorageGenerationInstall retains the existing
+// projection through selection. The owner uses insertions and appends from
+// the same reserved cut as base and publishes only that hidden generation.
+func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionsStorageGenerationInstall(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, insertions *graphstore.SnapshotEdgeInsertions[S],
+	appends *SnapshotAddedSourceReuse[S, T],
 ) (*WholeStateInstall[S, T], error) {
-	if insertion == nil || base == nil || !base.reuseVertexReplacementDescriptors {
-		return nil, errors.New("graphcache: missing Snapshot Edge insertion")
+	if insertions == nil || base == nil || !base.reuseVertexReplacementDescriptors {
+		return nil, errors.New("graphcache: missing Snapshot Edge insertions")
 	}
 	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, nil)
 	if err != nil {
@@ -159,36 +161,76 @@ func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionStorageGenerationInstall(
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}
-	key, fold := insertion.Descriptor()
-	if c.edges.bucket(key.Tail, key.Head) != nil || c.edgeHasFloorsLocked(key) {
+	type coldBucket struct {
+		key    graphstore.EdgeKey[S]
+		weight *weight
+	}
+	var buckets []coldBucket
+	for key, fold := range insertions.Buckets() {
+		if !c.canInstallSnapshotEdgeLocked(key, insertions.SourceIDs(key)) {
+			stage.Abort()
+			return nil, graphstore.ErrGenerationChanged
+		}
+		bucket := projectStoredBucket(graphstore.Edge{}, fold)
+		if bucket == nil {
+			stage.Abort()
+			return nil, graphstore.ErrGenerationChanged
+		}
+		buckets = append(buckets, coldBucket{key, bucket})
+	}
+	if len(buckets) == 0 {
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}
-	for id := range insertion.SourceIDs() {
-		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}
-		if _, retained := c.edgeContributionTombstones[contribution]; retained {
+	expected := insertions.ExistingSourceAppends()
+	if (len(expected) != 0) != (appends != nil) {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	if appends != nil {
+		if len(expected) != len(appends.proofs) {
 			stage.Abort()
 			return nil, graphstore.ErrGenerationChanged
+		}
+		for _, proof := range appends.proofs {
+			if expected[proof.key] != proof.insertions {
+				stage.Abort()
+				return nil, graphstore.ErrGenerationChanged
+			}
+		}
+		stage.finishSourceFolds, err = appends.beginLocked(c)
+		if err != nil {
+			stage.Abort()
+			return nil, err
+		}
+	}
+	stage.commitDescriptors = func() {
+		c.edges.mu.Lock()
+		defer c.edges.mu.Unlock()
+		for _, bucket := range buckets {
+			c.installRecoveredBucket(bucket.key, bucket.weight)
+		}
+	}
+	return stage, nil
+}
+
+func (c *GraphCache[S, T]) canInstallSnapshotEdgeLocked(key graphstore.EdgeKey[S], sources iter.Seq[[24]byte]) bool {
+	if c.edges.bucket(key.Tail, key.Head) != nil || c.edgeHasFloorsLocked(key) {
+		return false
+	}
+	for id := range sources {
+		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}
+		if _, retained := c.edgeContributionTombstones[contribution]; retained {
+			return false
 		}
 	}
 	for _, endpoint := range [...]S{key.Tail, key.Head} {
 		_, expiration, present, cold := c.vertices.PeekResident(endpoint)
 		if !present || !cold || !expiration.IsZero() {
-			stage.Abort()
-			return nil, graphstore.ErrGenerationChanged
+			return false
 		}
 	}
-	bucket := projectStoredBucket(graphstore.Edge{}, fold)
-	if bucket == nil {
-		stage.Abort()
-		return nil, graphstore.ErrGenerationChanged
-	}
-	stage.commitDescriptors = func() {
-		c.edges.mu.Lock()
-		defer c.edges.mu.Unlock()
-		c.installRecoveredBucket(key, bucket)
-	}
-	return stage, nil
+	return true
 }
 
 // BeginStorageGenerationInstallWithSourceAppends holds the certified cold

@@ -31,6 +31,8 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 	existing := EdgeKey[string]{Tail: "a", Head: "c"}
 	added := EdgeKey[string]{Tail: "a", Head: "b"}
 	marked := EdgeKey[string]{Tail: "c", Head: "b"}
+	mixedA := EdgeKey[string]{Tail: "b", Head: "a"}
+	mixedB := EdgeKey[string]{Tail: "b", Head: "c"}
 	longKey := EdgeKey[string]{Tail: strings.Repeat("z", 64<<10), Head: "b"}
 	prefix, err := rows.edgeKey(1, sourceFamily, longKey)
 	if err != nil {
@@ -64,12 +66,14 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 		key          EdgeKey[string]
 		source       *Source
 		cancellation bool
+		mixed        bool
 		sourceCount  int
 		change       func(uint64, Writer) error
 		match        bool
 	}{
 		{name: "existing tail", key: added, match: true},
-		{name: "first outgoing Edge", key: EdgeKey[string]{Tail: "b", Head: "a"}, match: true},
+		{name: "first outgoing Edge", key: mixedA, match: true},
+		{name: "shared tail and an existing Source append", key: mixedA, mixed: true, match: true},
 		{name: "canonical float32 fold", key: added, cancellation: true, match: true},
 		{name: "bounded Sources", key: added, sourceCount: MaxSnapshotSourceAppends, match: true},
 		{name: "Source count exceeded", key: added, sourceCount: MaxSnapshotSourceAppends + 1},
@@ -156,6 +160,13 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 						return err
 					}
 				}
+				if tc.mixed {
+					return errors.Join(
+						rows.PutEdge(w, gen, mixedB, Edge{}),
+						rows.ReplaceSource(w, gen, mixedB, id, nil, &source),
+						rows.ReplaceSource(w, gen, existing, SourceID{ContribID: [24]byte{9}}, nil, &source),
+					)
+				}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
@@ -169,28 +180,58 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 				}
 			}
 			if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
-				plan, err := rows.CompareSnapshotEdgeInsertion(ctx, active.Rows(), staged, at)
+				plan, err := rows.CompareSnapshotEdgeInsertions(ctx, active.Rows(), staged, at)
 				if err != nil || (plan != nil) != tc.match {
 					t.Fatalf("insertion proof = %v/%v, want admitted %t", plan, err, tc.match)
 				}
 				if plan != nil {
-					key, fold := plan.Descriptor()
-					if key != tc.key || fold.Count != len(exact) || fold.Weight != wantWeight ||
-						!fold.Earliest.IsZero() {
-						t.Fatalf("insertion descriptor = %+v/%+v", key, fold)
+					want := map[EdgeKey[string]]bool{tc.key: true}
+					wantCount := len(exact)
+					if tc.mixed {
+						want[mixedB] = true
+						wantCount += 2
 					}
-					if !plan.MatchesSources(tc.key, exact) {
+					seen := 0
+					for key, fold := range plan.Buckets() {
+						seen++
+						if !want[key] || fold.Count != len(exact) || fold.Weight != wantWeight || !fold.Earliest.IsZero() {
+							t.Fatalf("insertion descriptor = %+v/%+v", key, fold)
+						}
+					}
+					if seen != len(want) {
+						t.Fatalf("new buckets = %d, want %d", seen, len(want))
+					}
+					appends := plan.ExistingSourceAppends()
+					if tc.mixed && (len(appends) != 1 || appends[existing] != 1) || !tc.mixed && len(appends) != 0 {
+						t.Fatalf("existing Source appends = %v", appends)
+					}
+					matchSources := func(rows map[[24]byte]Source) bool {
+						return plan.MatchesSources(want, wantCount-len(exact)+len(rows), func(key EdgeKey[string], id [24]byte) (Source, bool) {
+							switch key {
+							case tc.key:
+								row, ok := rows[id]
+								return row, ok
+							case mixedB:
+								return source, tc.mixed && id == [24]byte{1}
+							case existing:
+								return source, tc.mixed && id == [24]byte{9}
+							default:
+								return Source{}, false
+							}
+						})
+					}
+					if !matchSources(exact) {
 						t.Fatal("canonical Sources did not match their provenance")
 					}
 					other := maps.Clone(exact)
 					for id, row := range exact {
 						row.HLC.Logical++
 						other[id] = row
-						if plan.MatchesSources(tc.key, other) {
+						if matchSources(other) {
 							t.Fatal("different Source HLC matched protected provenance")
 						}
 						delete(other, id)
-						if plan.MatchesSources(tc.key, other) {
+						if matchSources(other) {
 							t.Fatal("partial Source set matched protected provenance")
 						}
 						break

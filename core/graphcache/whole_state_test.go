@@ -1080,11 +1080,11 @@ func TestWholeStateInstallPublishesSnapshotEdgeInsertionOnce(t *testing.T) {
 	if err := target.BuildTopologyStats(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var insertion *graphstore.SnapshotEdgeInsertion[string]
+	var insertion *graphstore.SnapshotEdgeInsertions[string]
 	var base *ColdVertexSnapshotBase
 	if err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		var err error
-		insertion, err = rows.CompareSnapshotEdgeInsertion(ctx, active.Rows(), staged, time.Now())
+		insertion, err = rows.CompareSnapshotEdgeInsertions(ctx, active.Rows(), staged, time.Now())
 		if err != nil || insertion == nil {
 			t.Fatalf("sealed Edge insertion = %v/%v", insertion, err)
 		}
@@ -1096,7 +1096,7 @@ func TestWholeStateInstallPublishesSnapshotEdgeInsertionOnce(t *testing.T) {
 	config := live.NewStorageSnapshotCandidate()
 	begin := func() *WholeStateInstall[string, string] {
 		t.Helper()
-		stage, err := live.BeginSnapshotEdgeInsertionStorageGenerationInstall(config, base, insertion)
+		stage, err := live.BeginSnapshotEdgeInsertionsStorageGenerationInstall(config, base, insertion, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
