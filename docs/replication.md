@@ -971,6 +971,8 @@ enum SnapshotFormat {
 
 message SnapshotRequest {
   SnapshotFormat required_format = 1;
+  string namespace_format = 2;
+  uint32 max_frame_bytes = 3;
 }
 
 message SnapshotReceiptMetadata {
@@ -1077,6 +1079,9 @@ message SnapshotEdge {
   HLCTimestamp hlc = 3;
   repeated SnapshotEdgeContribution contributions = 4;
   SnapshotEdgeDerivedAggregate derived_aggregate = 5; // graph-only folded base
+  bool no_endpoint_creation = 6;
+  uint32 source_part = 7;
+  bool last_source_part = 8;
 }
 
 message SnapshotEdgeContribution {
@@ -1272,9 +1277,16 @@ Framing contract:
   Private Tarp recovery preserves the rows and keyed floors. Replay follows the existing remote-apply rule:
   it may exceed a locally configured causal budget rather than diverging from
   a peer that already committed the Delete.
-- Ordinary Snapshot edges preserve **per-contribution decomposition**:
-  each `SnapshotEdge` carries its full list of live `SnapshotEdgeContribution`
-  rows rather than a pre-summed weight. A zero-`ContribID` row represents the
+- Native Snapshot Edges preserve each live `SnapshotEdgeContribution`. A
+  complete Edge uses the zero part number. A split Edge starts at part one,
+  repeats the identity, Put floor and endpoint mode in consecutive frames,
+  and marks the final part. Continuation frames contain identified Adds.
+  The footer counts logical Edges, and the frame and spool limits charge
+  every encoded part. The receiver provides its frame limit in the request.
+  The sender honors the smaller effective limit and bounds its Source
+  buffer. Incomplete, reordered and duplicate parts fail before the
+  receiver selects the new generation.
+  A zero-`ContribID` row represents the
   LWW Put value and is restored through `PutEdgeWithExpirationHLC`; non-zero
   rows retain their original Add HLC and are restored through
   `AddEdgeWithExpirationContribHLC`. `SnapshotEdge.hlc` carries the winning Put
