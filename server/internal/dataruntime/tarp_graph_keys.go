@@ -11,7 +11,7 @@ import (
 // graph-first publication narrows it using the recorded decisions before
 // reading applied graph rows. Prefix deletes are logged as their exact victims.
 func tarpMutationKeys(m *pb.Mutation) (graphcache.StorageKeys[string], error) {
-	var keys graphcache.StorageKeys[string]
+	keys := graphcache.StorageKeys[string]{SkipImplicitVertices: m.GetOp().GetNoEndpointCreation()}
 	vertex := func(v *pb.Vertex) {
 		if v != nil {
 			keys.Vertices = append(keys.Vertices, v.GetKey())
@@ -69,28 +69,34 @@ func tarpMutationKeys(m *pb.Mutation) (graphcache.StorageKeys[string], error) {
 			}
 		}
 	case *pb.MutationOp_DeleteEdge:
+		keys.SkipImplicitVertices = true
 		edge(op.DeleteEdge.GetTail(), op.DeleteEdge.GetHead())
 	case *pb.MutationOp_DeleteEdges:
+		keys.SkipImplicitVertices = true
 		for _, e := range op.DeleteEdges.GetEdges() {
 			if e != nil {
 				edge(e.GetTail(), e.GetHead())
 			}
 		}
 	case *pb.MutationOp_DeleteEdgeContribution:
+		keys.SkipImplicitVertices = true
 		e := op.DeleteEdgeContribution
 		contribution(e.GetTail(), e.GetHead(), e.GetContribId())
 	case *pb.MutationOp_DeleteEdgeContributions:
+		keys.SkipImplicitVertices = true
 		for _, e := range op.DeleteEdgeContributions.GetContributions() {
 			if e != nil {
 				contribution(e.GetTail(), e.GetHead(), e.GetContribId())
 			}
 		}
 	case *pb.MutationOp_ReplicatedReceiptEdgeDelete:
+		keys.SkipImplicitVertices = true
 		for _, item := range op.ReplicatedReceiptEdgeDelete.GetItems() {
 			e := item.GetKey()
 			edge(e.GetTail(), e.GetHead())
 		}
 	case *pb.MutationOp_ReplicatedReceiptEdgeContributionDelete:
+		keys.SkipImplicitVertices = true
 		for _, item := range op.ReplicatedReceiptEdgeContributionDelete.GetItems() {
 			e := item.GetKey()
 			contribution(e.GetTail(), e.GetHead(), e.GetContribId())
@@ -108,6 +114,7 @@ func tarpMutationKeys(m *pb.Mutation) (graphcache.StorageKeys[string], error) {
 			value(item.GetOriginal())
 		}
 	case *pb.MutationOp_EdgeCreateEffect:
+		keys.SkipImplicitVertices = true
 		for _, item := range op.EdgeCreateEffect.GetItems() {
 			value(item.GetOriginal())
 		}

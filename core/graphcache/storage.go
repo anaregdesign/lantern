@@ -10,11 +10,12 @@ import (
 )
 
 // StorageKeys identifies the graph portion of one service publication. Edge
-// keys include both endpoint rows, since accepting an edge can create them.
+// keys include both endpoint rows when the operation may have created them.
 type StorageKeys[S comparable] struct {
-	Vertices      []S
-	Edges         []EdgeKey[S]
-	Contributions []EdgeContributionKey[S]
+	Vertices             []S
+	Edges                []EdgeKey[S]
+	Contributions        []EdgeContributionKey[S]
+	SkipImplicitVertices bool
 }
 
 // StorageRowWriter adds graph rows to the caller's commit alongside its log
@@ -53,8 +54,10 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		vertices[key.Tail] = struct{}{}
-		vertices[key.Head] = struct{}{}
+		if !keys.SkipImplicitVertices {
+			vertices[key.Tail] = struct{}{}
+			vertices[key.Head] = struct{}{}
+		}
 		if err := c.storeEdgeLocked(ctx, rows, snapshot, batch, generation, key); err != nil {
 			return err
 		}

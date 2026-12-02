@@ -27,6 +27,92 @@ func TestDirtyPeerEdgeWritesDoNotPublishSupersededBucket(t *testing.T) {
 	t.Run("Delete", func(t *testing.T) { checkDirtyPeerEdgeWriteIsolation(t, true) })
 }
 
+func TestDirtyPeerEdgeWritesPreservePendingEndpointOwner(t *testing.T) {
+	for _, operation := range []string{"Delete", "ProtectedPut"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+			s.WithTombstoneTTL(time.Hour)
+			const tail, head = "endpoint-owned-elsewhere", "head"
+			vertex := func(value string) *pb.Vertex {
+				return &pb.Vertex{Key: tail, Value: &pb.Vertex_String_{String_: value}}
+			}
+			if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex("committed")}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: head, Weight: 3}}); err != nil {
+				t.Fatal(err)
+			}
+			owner, edgeOwner := hlc.NodeID{0x61}, hlc.NodeID{0x62}
+			stamp := rt.clock.Now().WallNs
+			put := &pb.Mutation{Origin: owner[:], Seq: 1, Hlc: newHLC(stamp+1, owner), Op: &pb.MutationOp{
+				Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: vertex("pending")}},
+			}}
+			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject endpoint owner")}
+			stage := rt.tarp.stage
+			rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				return rejected
+			}
+			err := s.ApplyMutation(ctx, put)
+			rt.tarp.stage = stage
+			if !errors.Is(err, rejected) || s.LocalSeq(owner) != 0 {
+				t.Fatalf("endpoint owner initial Put = %v, seq %d", err, s.LocalSeq(owner))
+			}
+			pending := s.pendingMutations[owner][1]
+			if pending == nil || !pending.applied || !pending.faulted {
+				t.Fatal("no applied pending endpoint owner")
+			}
+			cut := newHLC(stamp+2, edgeOwner)
+			edgeMutation := &pb.Mutation{Origin: edgeOwner[:], Seq: 1, Hlc: cut, TombstoneExpiration: timestamppb.New(time.Unix(0, stamp+2).Add(time.Hour)),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdge{DeleteEdge: &pb.DeleteEdgeRequest{Tail: tail, Head: head}}}}
+			if operation == "ProtectedPut" {
+				edgeMutation.TombstoneExpiration = nil
+				edgeMutation.Op = &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{
+					Edge: &pb.Edge{Tail: tail, Head: head, Weight: 9},
+				}}}
+			}
+			if err := s.ApplyMutation(ctx, edgeMutation); err != nil || s.LocalSeq(edgeOwner) != 1 || s.pendingMutations[owner][1] != pending {
+				t.Fatalf("peer Edge write = %v, frontier %d", err, s.LocalSeq(edgeOwner))
+			}
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				value, found, err := rows.GetVertex(snap, gen, tail)
+				if err != nil || !found || value.Value.GetString_() != "committed" {
+					t.Fatalf("Edge write selected pending endpoint: %v/%t/%v", value.Value, found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if value, found := rt.graph.GetVertex(tail); !found || value.GetString_() != "pending" {
+				t.Fatalf("Edge write released the pending endpoint payload: %v/%t", value, found)
+			}
+			if err := s.ApplyMutation(ctx, put); err != nil || s.LocalSeq(owner) != 1 || s.publicationFaultCount != 0 {
+				t.Fatalf("endpoint owner repair = %v, seq %d faults %d", err, s.LocalSeq(owner), s.publicationFaultCount)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, reopened := newStagedGraphFirstVertexRuntime(t, dir)
+			if value, err := reopened.GetVertex(ctx, &pb.GetVertexRequest{Key: tail}); err != nil || value.GetVertex().GetString_() != "pending" {
+				t.Fatalf("reopened endpoint = %v/%v", value, err)
+			}
+			response, err := reopened.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head})
+			if operation == "Delete" {
+				if connect.CodeOf(err) != connect.CodeNotFound {
+					t.Fatalf("reopened deleted Edge = %v/%v", response, err)
+				}
+			} else if err != nil || response.GetEdge().GetWeight() != 9 {
+				t.Fatalf("reopened protected Edge = %v/%v", response, err)
+			}
+		})
+	}
+}
+
 func checkDirtyPeerEdgeWriteIsolation(t *testing.T, deleting bool) {
 	t.Helper()
 	ctx := t.Context()
