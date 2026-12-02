@@ -164,6 +164,10 @@ func (r *tarpRelay) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry)
 }
 
 func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex]) (mutationlog.MutationOp, error) {
+	return r.writeWithApplyWindow(entry, staged, nil)
+}
+
+func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
 	var appliedContributionDelete bool
 	var addOwner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
@@ -278,7 +282,7 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 			_ = admissionView.Close()
 		}
 	}()
-	err = r.db.UpdateRows(context.Background(), func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+	err = r.db.UpdateRowsWithApplyWindow(context.Background(), func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 		cut, err := r.readCut(snap, gen)
 		if err != nil {
 			return err
@@ -381,7 +385,7 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		}
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
 		return nil
-	})
+	}, window)
 	if err == nil {
 		// A scoped writer publishes only its own rows. Leave other pending
 		// effects in the affected Edge journals intact.

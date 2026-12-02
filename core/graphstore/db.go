@@ -76,7 +76,8 @@ type DB struct {
 	planDir       string // absolute, resolved database directory
 	node          hlc.NodeID
 	head          manifest
-	graphInput    uint64 // estimated bytes of committed graph-row mutations since Open
+	revision      atomic.Uint64 // selected GraphStore revision after a successful commit
+	graphInput    uint64        // estimated bytes of committed graph-row mutations since Open
 	staging       *Generation
 	pinMu         sync.Mutex
 	pins          map[uint64]int
@@ -170,11 +171,26 @@ func openDB(raw *tarp.DB, directory string, expected hlc.NodeID, initialize bool
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
-	return &DB{raw: raw, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}, nil
+	db := &DB{raw: raw, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}
+	db.revision.Store(head.revision)
+	return db, nil
 }
 
 // NodeID returns the persistent identity bound to this directory.
 func (db *DB) NodeID() hlc.NodeID { return db.node }
+
+// CommittedRevision returns the last successful active application revision.
+// An immutable reader must still read and compare a pinned manifest. This
+// sample grants no read access during a commit or after a storage fault.
+func (db *DB) CommittedRevision() uint64 { return db.revision.Load() }
+
+func (db *DB) setCommittedHead(next manifest) {
+	previous := db.head.revision
+	db.head = next
+	if previous != next.revision {
+		db.revision.Store(next.revision)
+	}
+}
 
 type admissionFailure struct{ err error }
 
@@ -209,7 +225,7 @@ func (db *DB) commit(next manifest, batch *tarp.WriteBatch) error {
 	if err := db.apply(batch); err != nil {
 		return err
 	}
-	db.head = next
+	db.setCommittedHead(next)
 	return nil
 }
 

@@ -2,8 +2,11 @@ package dataruntime
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"math"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,6 +65,159 @@ func TestVertexReadsTransferIndependentBytes(t *testing.T) {
 				t.Fatalf("changing a scan response changed the committed Vertex: %v, %v", followUp, err)
 			}
 		})
+	}
+}
+
+func TestGraphOnlyPointReadUsesInheritedApplyCut(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	rt, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	vertex := func(value string) *pb.Vertex {
+		return &pb.Vertex{Key: "key", Value: &pb.Vertex_String_{String_: value}}
+	}
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex("before")}); err != nil {
+		t.Fatal(err)
+	}
+	db := rt.GraphStore()
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherited := db.CommittedRevision()
+	entered := make(chan *priorGraphReadWindow, 1)
+	selected := make(chan struct{})
+	allowApply, allowRelease := make(chan struct{}), make(chan struct{})
+	var applyOnce, releaseOnce sync.Once
+	resumeApply := func() { applyOnce.Do(func() { close(allowApply) }) }
+	resumeRelease := func() { releaseOnce.Do(func() { close(allowRelease) }) }
+	done := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		defer close(done)
+		gate := executor.lockPublicationGate("local_put", false)
+		defer gate.Unlock()
+		executor.inheritGraphReadCutLocked()
+		result <- db.UpdateRowsWithApplyWindow(ctx, func(g uint64, _ *tarp.Snapshot, out graphstore.Writer) error {
+			return rows.PutVertex(out, g, "key", graphstore.Vertex[*pb.Vertex]{Value: vertex("after")})
+		}, func(g, rev uint64, active bool) {
+			if active {
+				executor.replicationCutMu.observePriorGraphApply(g, rev, true)
+				entered <- executor.replicationCutMu.priorGraphRead.Load()
+				<-allowApply
+				return
+			}
+			// Hold the old window past storage selection deliberately. The
+			// reader must still refuse a newly selected revision.
+			close(selected)
+			<-allowRelease
+			executor.replicationCutMu.observePriorGraphApply(g, rev, false)
+		})
+	}()
+	defer func() { resumeApply(); resumeRelease(); <-done }()
+	var window *priorGraphReadWindow
+	select {
+	case window = <-entered:
+	case <-ctx.Done():
+		t.Fatal("writer did not reach ordinary Apply", ctx.Err())
+	}
+	if window == nil || window.db != db || window.revision != inherited {
+		t.Fatalf("writer exposed the wrong inherited cut: %+v", window)
+	}
+	type readResult struct {
+		value *pb.GetVertexResponse
+		err   error
+	}
+	read := make(chan readResult, 1)
+	go func() {
+		v, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "key"})
+		read <- readResult{v, err}
+	}()
+	select {
+	case got := <-read:
+		if got.err != nil || got.value.GetVertex().GetString_() != "before" {
+			t.Fatalf("stopped writer read = %v/%v", got.value, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("exact stopped writer point read waited for the publication gate", ctx.Err())
+	}
+	resumeApply()
+	select {
+	case <-selected:
+	case <-ctx.Done():
+		t.Fatal("writer did not select the new storage revision", ctx.Err())
+	}
+	if db.CommittedRevision() != inherited+1 {
+		t.Fatalf("GraphStore revision = %d, prior %d", db.CommittedRevision(), inherited)
+	}
+	if used, err := executor.capturePriorGraphRows(ctx, window, func(graphRead) error {
+		t.Fatal("reader captured an unacknowledged new revision using the old window")
+		return nil
+	}); used || err != nil {
+		t.Fatalf("new storage revision used old authorization: %v/%v", used, err)
+	}
+	resumeRelease()
+	<-done
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if executor.replicationCutMu.priorGraphRead.Load() != nil {
+		t.Fatal("Apply window outlived its publication owner")
+	}
+	got, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "key"})
+	if err != nil || got.GetVertex().GetString_() != "after" {
+		t.Fatalf("committed new revision = %v/%v", got, err)
+	}
+}
+
+func TestGraphOnlyPointReadFencesRejectedApply(t *testing.T) {
+	ctx := t.Context()
+	rt, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	put := func(value string) error {
+		_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: "key", Value: &pb.Vertex_String_{String_: value},
+		}})
+		return err
+	}
+	if err := put("before"); err != nil {
+		t.Fatal(err)
+	}
+	db := rt.GraphStore()
+	inherited := db.CommittedRevision()
+	stage := rt.tarp.stage
+	reject := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("inject rejected Vertex publication")}
+	rt.tarp.stage = func(ctx context.Context, g uint64, snap *tarp.Snapshot, out graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		if executor.replicationCutMu.priorGraphRead.Load() != nil {
+			t.Fatal("preparation published an Apply window")
+		}
+		if err := stage(ctx, g, snap, out, keys, writer); err != nil {
+			return err
+		}
+		return reject
+	}
+	if err := put("rejected"); !errors.Is(err, reject) || connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("rejected Put = %v", err)
+	}
+	rt.tarp.stage = stage
+	if db.CommittedRevision() != inherited || executor.replicationCutMu.priorGraphRead.Load() != nil {
+		t.Fatal("rejected Set changed the selected revision or left a read window")
+	}
+	if got, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "key"}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("point reader bypassed established publication fault: %v/%v", got, err)
+	}
+	func() {
+		gate := executor.lockPublicationGate("local_put", false)
+		defer gate.Unlock()
+		executor.inheritGraphReadCutLocked()
+		executor.replicationCutMu.observePriorGraphApply(1, inherited, true)
+		if executor.replicationCutMu.priorGraphRead.Load() != nil {
+			t.Fatal("a later owner borrowed the already-faulted cut")
+		}
+	}()
+	if err := put("repaired"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "key"}); err != nil || got.GetVertex().GetString_() != "repaired" {
+		t.Fatalf("ordinary repair did not reopen point read: %v/%v", got, err)
 	}
 }
 

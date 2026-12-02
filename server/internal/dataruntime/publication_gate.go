@@ -3,6 +3,8 @@ package dataruntime
 import (
 	"sync"
 	"sync/atomic"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
 )
 
 // A reader retains its typed before-pointer until comparison. Every stable
@@ -24,6 +26,37 @@ type publicationGate struct {
 	owner           *Executor
 	readCertificate atomic.Pointer[publicationReadCertificate]
 	generation      uint64 // read under RLock, changed before exclusive Unlock
+
+	priorGraph         *graphstore.DB // inherited by the exclusive local Put owner
+	priorGraphRevision uint64
+	priorGraphRead     atomic.Pointer[priorGraphReadWindow]
+}
+
+type priorGraphReadWindow struct {
+	db                   *graphstore.DB
+	generation, revision uint64
+}
+
+// Certification happens before the fresh local Put stages any graph effect.
+// Only the active owner's exact ordinary Apply can expose this prior cut.
+func (s *Executor) inheritGraphReadCutLocked() {
+	if s.runtime == nil || s.runtime.ReceiptsEnabled() || s.publicGraphFaultLocked() {
+		return
+	}
+	if db := s.runtime.GraphStore(); db != nil {
+		g := &s.replicationCutMu
+		g.priorGraph, g.priorGraphRevision = db, db.CommittedRevision()
+	}
+}
+
+func (g *publicationGate) observePriorGraphApply(generation, revision uint64, active bool) {
+	if !active {
+		g.priorGraphRead.Store(nil)
+		return
+	}
+	if g.priorGraph != nil && g.priorGraphRevision == revision {
+		g.priorGraphRead.Store(&priorGraphReadWindow{db: g.priorGraph, generation: generation, revision: revision})
+	}
 }
 
 func (g *publicationGate) initialize(owner *Executor) {
@@ -74,6 +107,10 @@ func (g *publicationGate) Unlock() {
 // finish before this store, and only mutex handoff may follow it. Storing after
 // raw Unlock could overwrite the next writer's active marker with false proof.
 func (g *publicationGate) completePublicationLocked() {
+	if g.priorGraph != nil {
+		g.priorGraphRead.Store(nil)
+		g.priorGraph = nil
+	}
 	g.generation++
 	if g.owner == nil {
 		// A narrow zero-value construction has no optimistic proof owner.

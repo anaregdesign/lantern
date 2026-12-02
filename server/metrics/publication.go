@@ -13,7 +13,7 @@ var publicationCategories = []string{
 	"read_fallback", "committed_view", "source_cut", "snapshot",
 }
 
-var publicationReadOutcomes = []string{"consistent", "conflict", "capture_error", "fault"}
+var publicationReadOutcomes = []string{"consistent", "conflict", "capture_error", "fault", "prior_cut"}
 var publicationDeliveries = []string{"unclassified", "new_sequence", "committed_duplicate", "pending_duplicate"}
 var publicationApplyOutcomes = []string{"rejected", "cancelled", "ignored", "committed", "committed_duplicate", "pending_duplicate", "queued"}
 

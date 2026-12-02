@@ -80,6 +80,60 @@ func (s *Executor) withGraphRows(ctx context.Context, capture func(graphRead) er
 	return s.withPublicGraphReadRetry(ctx, func() error { return s.captureGraphRows(ctx, capture) })
 }
 
+// Point reads can linearize on a previously certified immutable Tarp cut
+// while its fresh local writer is still waiting for ordinary Apply. Other
+// observations retain the existing publication boundary.
+func (s *Executor) withGraphPointRows(ctx context.Context, capture func(graphRead) error) error {
+	if window := s.replicationCutMu.priorGraphRead.Load(); window != nil {
+		if used, err := s.capturePriorGraphRows(ctx, window, capture); used {
+			return err
+		}
+	}
+	return s.withGraphRows(ctx, capture)
+}
+
+func (s *Executor) capturePriorGraphRows(ctx context.Context, window *priorGraphReadWindow, capture func(graphRead) error) (bool, error) {
+	s.snapshotReadCutMu.RLock()
+	defer s.snapshotReadCutMu.RUnlock()
+	if s.replicationCutMu.priorGraphRead.Load() != window {
+		return false, nil
+	}
+	rows, err := diskRows()
+	if err != nil {
+		return false, nil
+	}
+	cut, err := window.db.Read()
+	if err != nil {
+		return false, nil
+	}
+	defer cut.Close()
+	if cut.Generation != window.generation || cut.Revision != window.revision || s.replicationCutMu.priorGraphRead.Load() != window {
+		return false, nil
+	}
+	started := s.publicationCaptureStart()
+	err = s.captureGraphStorage(func() error {
+		if err := ctx.Err(); err != nil {
+			return ctxToConnect(err)
+		}
+		return capture(graphRead{cut: cut, rows: rows, now: time.Now(), scope: graphcache.AdmittedQueryView(ctx)})
+	})
+	_ = cut.Close()
+	finished := s.publicationCaptureStart()
+	if s.replicationCutMu.priorGraphRead.Load() == window && window.db.CommittedRevision() == window.revision && s.storageFault() == nil {
+		outcome := "prior_cut"
+		if err != nil {
+			outcome = "capture_error"
+		}
+		s.observePublicationRead(1, outcome, started, finished)
+		return true, err
+	}
+	if err != nil {
+		// Preserve fault priority without replaying a failed capture.
+		return true, s.withCommittedView(func() error { return err })
+	}
+	return false, nil
+}
+
 // The caller owns either a certified public read attempt or the publication
 // write gate. One capture borrows one immutable graph generation.
 func (s *Executor) captureGraphRows(ctx context.Context, capture func(graphRead) error) error {
