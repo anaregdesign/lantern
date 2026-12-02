@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 )
@@ -78,6 +79,25 @@ func (c *GraphCache[S, T]) BeginWholeStateInstall(candidate *GraphCache[S, T]) (
 // The candidate supplies the same policy check as a normal replacement.
 func (c *GraphCache[S, T]) BeginEquivalentStorageGenerationInstall(candidate *GraphCache[S, T], base *ColdVertexSnapshotBase) (*WholeStateInstall[S, T], error) {
 	return c.beginReusedStorageGenerationInstall(candidate, base, nil)
+}
+
+// BeginVertexReplacementStorageGenerationInstall keeps the existing cold
+// descriptors through selection. The serving owner must keep the applied
+// graph fenced from certification through selection and prove the staged
+// Vertex replacement shape against the same active revision.
+func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(candidate *GraphCache[S, T], base *ColdVertexSnapshotBase) (*WholeStateInstall[S, T], error) {
+	if base == nil || !base.reuseVertexReplacementDescriptors {
+		return nil, errors.New("graphcache: missing certified cold Vertex replacement base")
+	}
+	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !c.hasReusableVertexStorageLocked() {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	return stage, nil
 }
 
 // BeginStorageGenerationInstallWithSourceAppends holds the certified cold

@@ -72,7 +72,22 @@ func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBound
 // the payload. Expired records are included.
 func (r *Rows[K, V]) VerifiedVertexBytes(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[VertexEntry[K, []byte], error] {
 	return func(yield func(VertexEntry[K, []byte], error) bool) {
-		var zero VertexEntry[K, []byte]
+		for row, err := range r.verifiedVertexRecords(ctx, snap, gen) {
+			if !yield(row.entry, err) || err != nil {
+				return
+			}
+		}
+	}
+}
+
+type verifiedVertexRecord[K comparable] struct {
+	encodedKey []byte
+	entry      VertexEntry[K, []byte]
+}
+
+func (r *Rows[K, V]) verifiedVertexRecords(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[verifiedVertexRecord[K], error] {
+	return func(yield func(verifiedVertexRecord[K], error) bool) {
+		var zero verifiedVertexRecord[K]
 		first, err := familyPrefix(gen, vertexFamily)
 		if err != nil {
 			yield(zero, err)
@@ -109,7 +124,8 @@ func (r *Rows[K, V]) VerifiedVertexBytes(ctx context.Context, snap *tarp.Snapsho
 				yield(zero, err)
 				return
 			}
-			if !bytes.Equal(row.Key[len(first):], meta.Key[len(projection):]) || !bytes.Equal(row.Value[:metadataSize], meta.Value) {
+			encodedKey := row.Key[len(first):]
+			if !bytes.Equal(encodedKey, meta.Key[len(projection):]) || !bytes.Equal(row.Value[:metadataSize], meta.Value) {
 				yield(zero, fmt.Errorf("%w: mismatched vertex projection", ErrInvalidRow))
 				return
 			}
@@ -118,7 +134,9 @@ func (r *Rows[K, V]) VerifiedVertexBytes(ctx context.Context, snap *tarp.Snapsho
 				yield(zero, err)
 				return
 			}
-			if !yield(VertexEntry[K, []byte]{Key: k, Vertex: Vertex[[]byte]{Value: row.Value[metadataSize:], Expiration: expiry, HLC: ts}}, nil) {
+			if !yield(verifiedVertexRecord[K]{encodedKey, VertexEntry[K, []byte]{
+				Key: k, Vertex: Vertex[[]byte]{Value: row.Value[metadataSize:], Expiration: expiry, HLC: ts},
+			}}, nil) {
 				return
 			}
 		}

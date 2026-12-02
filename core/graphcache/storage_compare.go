@@ -16,17 +16,23 @@ import (
 // attempt is faulted; elapsed rows still participate until GC has committed
 // their removal. This check never compacts, hydrates or changes the graph.
 func (c *GraphCache[S, T]) MatchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
-	return c.matchesStorageGeneration(ctx, rows, view, false, nil, nil)
+	return c.matchesStorageGeneration(ctx, rows, view, false, nil, nil, nil)
 }
 
 // MatchesCleanStorageGeneration verifies a clean applied view for direct
 // Snapshot staging. The ordered Edge proof uses constant Source workspace
 // regardless of the largest retained bucket.
 func (c *GraphCache[S, T]) MatchesCleanStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
-	return c.matchesStorageGeneration(ctx, rows, view, true, nil, nil)
+	return c.matchesStorageGeneration(ctx, rows, view, true, nil, nil, nil)
 }
 
-func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, clean bool, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T], reuse *coveredSnapshotAddReuse[S, T]) (bool, error) {
+func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
+	clean bool, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T], reuse *coveredSnapshotAddReuse[S, T],
+	coldVertices *bool,
+) (bool, error) {
+	if coldVertices != nil {
+		*coldVertices = false
+	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -51,6 +57,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		return false, nil
 	}
 	var vertices, clocks int
+	allCold := coldVertices != nil && c.hasReusableVertexStorageLocked()
 	for row, err := range rows.VerifiedVertexBytes(ctx, view.Snapshot, view.Generation) {
 		if err != nil {
 			return false, err
@@ -66,6 +73,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 			return false, nil
 		}
 		if !cold {
+			allCold = false
 			if equal, err := rows.ValueMatches(value, row.Vertex.Value); !equal || err != nil {
 				return false, err
 			}
@@ -123,7 +131,14 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if coldVertices != nil {
+		*coldVertices = allCold
+	}
 	return true, nil
+}
+
+func (c *GraphCache[S, T]) hasReusableVertexStorageLocked() bool {
+	return c.storage != nil && c.storage.expectedGeneration == 0 && !c.storage.recoveryExpired && len(c.vertexHLC) == 0
 }
 
 func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T], reuse *coveredSnapshotAddReuse[S, T]) (bool, error) {
