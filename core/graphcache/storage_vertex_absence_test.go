@@ -184,6 +184,109 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 	}
 }
 
+func TestStoredVertexTerminalBatchRetainsExactD4Predecessors(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(4120, 0).UTC()
+	now := base
+	floor := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 20}, Expiration: base.Add(time.Hour)}
+	cases := []struct {
+		key    string
+		kind   graphstore.FloorKind
+		before graphstore.Floor
+		after  graphstore.Floor
+	}{
+		{key: "plain", after: floor},
+		{key: "older-d3", kind: graphstore.VertexBarrier, before: graphstore.Floor{HLC: hlc.Timestamp{WallNs: 10}}, after: floor},
+		{key: "equal-d4", kind: graphstore.VertexTombstone, before: graphstore.Floor{HLC: floor.HLC, Expiration: base.Add(time.Minute)},
+			after: graphstore.Floor{HLC: floor.HLC, Expiration: base.Add(time.Minute)}},
+		{key: "elapsed-newer-d4", kind: graphstore.VertexTombstone, before: graphstore.Floor{HLC: hlc.Timestamp{WallNs: 30}, Expiration: base.Add(time.Second)},
+			after: graphstore.Floor{HLC: hlc.Timestamp{WallNs: 30}, Expiration: base.Add(time.Second)}},
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+		for _, tc := range cases {
+			if tc.kind != 0 {
+				key := graphstore.FloorKey[string]{Kind: tc.kind, Key: tc.key}
+				if err := rows.PutFloor(batch, gen, key, tc.before); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return now }
+	if err := graph.RestoreStorageForServing(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now = base.Add(2 * time.Second)
+	keys := StorageKeys[string]{}
+	for _, tc := range cases {
+		keys.Vertices = append(keys.Vertices, tc.key)
+	}
+	tx, err := graph.BeginVertexDeleteContext(ctx, keys.Vertices, floor.HLC, floor.Expiration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Abort()
+	for i, outcome := range tx.Result() {
+		if !outcome.Accepted || outcome.Existed {
+			t.Fatalf("Delete result for %q = %+v", keys.Vertices[i], outcome)
+		}
+	}
+	owner, err := tx.OwnRejectedTombstones(ctx, keys.Vertices, floor)
+	if err != nil || owner == nil {
+		t.Fatalf("exact per-key terminal custody: %p, %v", owner, err)
+	}
+	tx.Commit()
+	if err := db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+		return owner.StoreTerminalRows(ctx, old, rows, batch, keys, floor)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	owner.StorageVerticesPublished(keys)
+	if graph.hasPendingVertexAbsencesLocked() || graph.StorageError() != nil {
+		t.Fatalf("exact terminal publication did not settle: %v", graph.StorageError())
+	}
+	current, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = current.Close() }()
+	checkFloor := func(view *graphstore.ReadView, kind graphstore.FloorKind, key string, want graphstore.Floor) {
+		t.Helper()
+		actual, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: kind, Key: key})
+		if err != nil || found != (want.HLC != (hlc.Timestamp{})) || actual.HLC != want.HLC || !actual.Expiration.Equal(want.Expiration) {
+			t.Fatalf("floor %d on %q = %+v/%t/%v, expected %+v", kind, key, actual, found, err, want)
+		}
+	}
+	for _, tc := range cases {
+		if tc.kind != 0 {
+			checkFloor(old, tc.kind, tc.key, tc.before)
+		}
+		checkFloor(current, graphstore.VertexBarrier, tc.key, graphstore.Floor{})
+		checkFloor(current, graphstore.VertexTombstone, tc.key, tc.after)
+	}
+}
+
 func TestStoredVertexRejectedPutClearsItsCanceledBarrier(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

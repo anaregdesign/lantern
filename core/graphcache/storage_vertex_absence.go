@@ -44,7 +44,7 @@ func (s *stagedVertexMutation[S, T]) storedTerminalPreimage(cut storedVertexCut,
 	candidate := &storedVertexTerminalPreimage{cut: cut, floor: floor, before: make([]storedVertexBefore, len(s.keys))}
 	for i, key := range s.keys {
 		prior, slot := before[key], s.slots[key]
-		if prior.hasFloors() || prior.present != slot.present ||
+		if prior.present != slot.present ||
 			prior.present && (!slot.cold || !slot.expiration.Equal(prior.meta.Expiration) || !prior.meta.HLC.Less(floor.HLC)) {
 			return nil
 		}
@@ -70,13 +70,10 @@ func (tx *VertexPutTransaction[S, T]) OwnRejectedPutEffects(ctx context.Context,
 			return 0, nil, nil
 		}
 		if effect.CausalBarrier {
-			if stage.cache.vertexBarrierEdits[effect.Key] != stamp {
-				return 0, nil, nil
-			}
 			terminal = append(terminal, i)
 			continue
 		}
-		if equal == nil || !stage.cache.matchesStoredLiveVertexPutLocked(effect.Key, stamp, effect.Expiration, func(value T) bool {
+		if tx.terminal.before[i].hasFloors() || equal == nil || !stage.cache.matchesStoredLiveVertexPutLocked(effect.Key, stamp, effect.Expiration, func(value T) bool {
 			return equal(effect.Value, value)
 		}) {
 			return 0, nil, nil
@@ -109,10 +106,7 @@ func (tx *VertexDeleteTransaction[S, T]) OwnRejectedTombstones(ctx context.Conte
 		return nil, nil
 	}
 	terminal := make([]int, len(keys))
-	for i, key := range keys {
-		if !tx.stage.cache.vertexTombstoneEdits[key].matchesFloor(floor) {
-			return nil, nil
-		}
+	for i := range keys {
 		terminal[i] = i
 	}
 	_, owner, err := tx.stage.ownRejectedVertexEffects(ctx, tx.terminal, terminal)
@@ -126,8 +120,7 @@ func (s *stagedVertexMutation[S, T]) ownRejectedVertexEffects(ctx context.Contex
 	}
 	for _, i := range terminal {
 		key := s.keys[i]
-		if _, _, present, _ := c.vertices.PeekResident(key); present || !s.ownsVertexRemoval(key) ||
-			candidate.floor.Expiration.IsZero() && !candidate.before[i].present {
+		if !s.ownsVertexRemoval(key) {
 			return 0, nil, nil
 		}
 	}
@@ -172,6 +165,11 @@ func (s *stagedVertexMutation[S, T]) ownRejectedVertexEffects(ctx context.Contex
 		return 0, nil, err
 	}
 	if owner != nil {
+		for key := range owner.before {
+			if !owner.matchesAppliedTerminalLocked(key) {
+				return 0, nil, nil
+			}
+		}
 		if err := owner.registerLocked(); err != nil {
 			return 0, nil, err
 		}
@@ -245,18 +243,46 @@ func (o *StoredVertexAbsence[S, T]) owns(key S) bool {
 	return found
 }
 
-func (o *StoredVertexAbsence[S, T]) afterBarrier() graphstore.Floor {
-	if o.terminal.expiration.IsZero() {
-		return o.terminal.floor()
-	}
-	return graphstore.Floor{}
+type storedVertexFloors struct {
+	barrier, tombstone graphstore.Floor
 }
 
-func (o *StoredVertexAbsence[S, T]) afterTombstone(key S) graphstore.Floor {
-	if !o.terminal.expiration.IsZero() {
-		return o.terminal.floor()
+func (o *StoredVertexAbsence[S, T]) afterFloors(key S) storedVertexFloors {
+	before := o.before[key].preimage
+	switch {
+	case o.terminal.ts == (hlc.Timestamp{}):
+		// The floor-free Delete clears D3 and preserves D4.
+		return storedVertexFloors{tombstone: before.tombstone}
+	case o.terminal.expiration.IsZero():
+		// An accepted born-expired Put places D3 and clears D4.
+		return storedVertexFloors{barrier: o.terminal.floor()}
+	default:
+		// An accepted Delete clears D3. D4 can keep an earlier deadline
+		// at equal HLC or keep a higher elapsed predecessor altogether.
+		old := tombstoneEntry{ts: before.tombstone.HLC, expiration: before.tombstone.Expiration}
+		retained, _ := old.replace(o.terminal.ts, o.terminal.expiration)
+		return storedVertexFloors{tombstone: retained.floor()}
 	}
-	return o.before[key].preimage.tombstone
+}
+
+func equalStoredVertexFloor(a, b graphstore.Floor) bool {
+	return a.HLC == b.HLC && a.Expiration.Equal(b.Expiration)
+}
+
+func (o *StoredVertexAbsence[S, T]) matchesAppliedTerminalLocked(key S) bool {
+	c := o.cache
+	if _, _, present, _ := c.vertices.PeekResident(key); present || c.vertexHLC[key] != (hlc.Timestamp{}) {
+		return false
+	}
+	before := o.before[key].preimage
+	barrier := before.barrier
+	if edit, changed := c.appliedVertexBarrierOverrideLocked(key); changed {
+		barrier = edit
+	}
+	tombstone := c.vertexTombstoneBeforeApplyLocked(key, before.tombstone)
+	want := o.afterFloors(key)
+	return equalStoredVertexFloor(barrier, want.barrier) && tombstone.matchesFloor(want.tombstone) &&
+		c.matchesSettledVertexTombstoneLocked(key, want.tombstone)
 }
 
 // StoreTerminalRows stages the exact D3 or D4 effect after verifying the
@@ -268,16 +294,8 @@ func (o *StoredVertexAbsence[S, T]) StoreTerminalRows(ctx context.Context, view 
 		o.terminal.ts == (hlc.Timestamp{}) || !o.terminal.matchesFloor(floor) {
 		return ErrStoredVertexAbsencePending
 	}
-	kind := graphstore.VertexTombstone
-	if floor.Expiration.IsZero() {
-		kind = graphstore.VertexBarrier
-	}
 	for key := range o.before {
-		if _, _, present, _ := o.cache.vertices.PeekResident(key); present {
-			return ErrStoredVertexAbsencePending
-		}
-		if kind == graphstore.VertexBarrier && o.cache.vertexBarrierEdits[key] != floor.HLC ||
-			kind == graphstore.VertexTombstone && !o.cache.vertexTombstoneEdits[key].matchesFloor(floor) {
+		if !o.matchesAppliedTerminalLocked(key) {
 			return ErrStoredVertexAbsencePending
 		}
 	}
@@ -293,11 +311,24 @@ func (o *StoredVertexAbsence[S, T]) StoreTerminalRows(ctx context.Context, view 
 				return err
 			}
 		}
-		if err := rows.PutFloor(batch, view.Generation, graphstore.FloorKey[S]{Kind: kind, Key: key}, floor); err != nil {
+		after := o.afterFloors(key)
+		floorKey := graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key}
+		if err := storeOwnedVertexFloor(rows, batch, view.Generation, floorKey, before.preimage.barrier, after.barrier); err != nil {
+			return err
+		}
+		floorKey.Kind = graphstore.VertexTombstone
+		if err := storeOwnedVertexFloor(rows, batch, view.Generation, floorKey, before.preimage.tombstone, after.tombstone); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
+}
+
+func storeOwnedVertexFloor[S comparable, T any](rows *graphstore.Rows[S, T], batch graphstore.Writer, generation uint64, key graphstore.FloorKey[S], before, after graphstore.Floor) error {
+	if equalStoredVertexFloor(before, after) {
+		return nil
+	}
+	return storeFloor(rows, batch, generation, key, tombstoneEntry{ts: after.HLC, expiration: after.Expiration})
 }
 
 func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context, keys []S, before map[S]storedVertexBefore) (_ *StoredVertexAbsence[S, T], err error) {
@@ -481,9 +512,9 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 	}
 	for key := range o.before {
 		after, err := o.physicalRow(view, key)
-		barrier, tombstone := o.afterBarrier(), o.afterTombstone(key)
-		if err == nil && (after.preimage.present || after.preimage.barrier != barrier ||
-			after.preimage.tombstone.HLC != tombstone.HLC || !after.preimage.tombstone.Expiration.Equal(tombstone.Expiration)) {
+		want := o.afterFloors(key)
+		if err == nil && (after.preimage.present || !equalStoredVertexFloor(after.preimage.barrier, want.barrier) ||
+			!equalStoredVertexFloor(after.preimage.tombstone, want.tombstone)) {
 			err = graphstore.ErrInvalidRow
 		}
 		if err != nil {
@@ -496,9 +527,10 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 		return
 	}
 	for key := range o.before {
-		o.cache.releaseVertexBarrierEditLocked(key, o.afterBarrier().HLC)
-		if !o.terminal.expiration.IsZero() {
-			o.cache.releaseVertexTombstoneEditLocked(key, o.terminal.floor())
+		after := o.afterFloors(key)
+		o.cache.releaseVertexBarrierEditLocked(key, after.barrier.HLC)
+		if o.terminal.ts != (hlc.Timestamp{}) {
+			o.cache.releaseVertexTombstoneEditLocked(key, after.tombstone)
 		}
 	}
 	o.releaseLocked()
