@@ -147,38 +147,18 @@ func (i *initialTarpGraphSnapshot) replay(
 	return i.vertexMerge.Finish()
 }
 
-// prepareProjection runs once replay and expiry watermark inheritance have
-// finished writing Graph rows. The active revision remains subject to the
-// final selector check after this inspection.
-func (i *initialTarpGraphSnapshot) prepareProjection(
-	ctx context.Context, live *graphcache.GraphCache[string, *pb.Vertex],
-) (reuse bool, err error) {
-	if i.graph != nil {
+// canReuseProjection checks the clean projection proof against the reserved
+// base. The digest pass must still compare the Graph and the selector must
+// check the original active revision after preparation.
+func (i *initialTarpGraphSnapshot) canReuseProjection(ctx context.Context) (bool, error) {
+	if i.graph != nil || !i.allowDescriptorReuse || i.coldBase == nil {
 		return false, nil
 	}
-	if i.allowDescriptorReuse && i.coldBase != nil {
-		base, err := i.target.PinBase(ctx)
-		if err != nil {
-			return false, err
-		}
-		eligible := i.coldBase.CanReuseDescriptors(base)
-		if err := base.Close(); err != nil {
-			return false, err
-		}
-		if eligible {
-			err := i.target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
-				var err error
-				reuse, err = active.EqualGraph(ctx, staged)
-				return err
-			})
-			if reuse || err != nil {
-				return reuse, err
-			}
-		}
+	base, err := i.target.PinBase(ctx)
+	if err != nil {
+		return false, err
 	}
-	i.graph = live.NewStorageSnapshotCandidate()
-	i.searchIndexErr, err = i.graph.RestoreStagedGraphOnlyStorage(ctx, i.rows, i.target, i.at)
-	return false, err
+	return i.coldBase.CanReuseDescriptors(base), base.Close()
 }
 
 // InstallInitialGraphSnapshot stages an eligible sealed image directly when

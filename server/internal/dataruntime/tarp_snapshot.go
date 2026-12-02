@@ -240,13 +240,13 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 		return nil, err
 	}
-	prepared := &preparedTarpGraphSnapshot{target: target}
+	compareGraph := false
 	if initial != nil {
-		reuse, err := initial.prepareProjection(ctx, s.runtime.graph)
+		var err error
+		compareGraph, err = initial.canReuseProjection(ctx)
 		if err != nil {
 			return nil, err
 		}
-		prepared.graph, prepared.reuseGraphDescriptors = initial.graph, reuse
 	}
 	s.replicationCutMu.RLock()
 	var watermarks *graphSnapshotWatermarks
@@ -258,9 +258,20 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err := stageTarpOrigins(ctx, target, sortedOriginStates(origins)); err != nil {
 		return nil, err
 	}
-	base, err := s.runtime.tarp.inspectSnapshotGraph(ctx, target)
+	base, err := s.runtime.tarp.inspectSnapshotGraph(ctx, target, compareGraph)
 	if err != nil {
 		return nil, err
+	}
+	prepared := &preparedTarpGraphSnapshot{target: target, reuseGraphDescriptors: base.equalGraph}
+	if initial != nil {
+		if initial.graph == nil && !base.equalGraph {
+			initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()
+			initial.searchIndexErr, err = initial.graph.RestoreStagedGraphOnlyStorage(ctx, initial.rows, target, initial.at)
+			if err != nil {
+				return nil, err
+			}
+		}
+		prepared.graph = initial.graph
 	}
 	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(len(origins)), digest: base.graphDigest}
 	prepared.baseGeneration, prepared.relay = base.generation, next
@@ -401,12 +412,13 @@ type tarpSnapshotBase struct {
 	generation  uint64
 	relay       tarpRelayCut
 	graphDigest [32]byte
+	equalGraph  bool
 }
 
 // Both native installers validate the staged graph and its active relay base
 // on one physical Snapshot. Graph-only installs also hash the staged rows.
 // Receipt installs bind their independently verified combined baseline digest.
-func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore.Generation) (tarpSnapshotBase, error) {
+func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore.Generation, compareGraph bool) (tarpSnapshotBase, error) {
 	var base tarpSnapshotBase
 	err := target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
 		base.generation = active.ID()
@@ -425,21 +437,22 @@ func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore
 			return err
 		}
 		if r.receiptPolicy == nil {
-			base.graphDigest, err = tarpGenerationDigest(ctx, staged, base.relay.digest)
+			var compare *graphstore.GenerationRows
+			if compareGraph {
+				compare = &active
+			}
+			base.graphDigest, base.equalGraph, err = tarpGenerationDigest(ctx, staged, base.relay.digest, compare)
 		}
 		return err
 	})
 	return base, err
 }
 
-func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, previous [32]byte) ([32]byte, error) {
+func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, previous [32]byte, compare *graphstore.GenerationRows) ([32]byte, bool, error) {
 	h := sha256.New()
 	h.Write([]byte("Lantern Tarp Snapshot 1"))
 	h.Write(previous[:])
-	for row, err := range rows.Records(ctx) {
-		if err != nil {
-			return [32]byte{}, fmt.Errorf("hash Tarp snapshot: %w", err)
-		}
+	write := func(row tarp.Entry) {
 		for _, part := range [][]byte{row.Key, row.Value} {
 			var size [8]byte
 			binary.BigEndian.PutUint64(size[:], uint64(len(part)))
@@ -447,9 +460,24 @@ func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, p
 			h.Write(part)
 		}
 	}
+	var equal bool
+	if compare != nil {
+		var err error
+		equal, err = rows.VisitRecordsComparingGraph(ctx, *compare, write)
+		if err != nil {
+			return [32]byte{}, false, fmt.Errorf("hash Tarp snapshot: %w", err)
+		}
+	} else {
+		for row, err := range rows.Records(ctx) {
+			if err != nil {
+				return [32]byte{}, false, fmt.Errorf("hash Tarp snapshot: %w", err)
+			}
+			write(row)
+		}
+	}
 	var digest [32]byte
 	h.Sum(digest[:0])
-	return digest, ctx.Err()
+	return digest, equal, ctx.Err()
 }
 
 // stageTarpReceiptBaseline stores only the detached, verified candidate.
@@ -564,7 +592,7 @@ type tarpReceiptInstall struct {
 
 func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker, release func(mutationlog.Entry)) error {
 	r := s.runtime.tarp
-	base, err := r.inspectSnapshotGraph(ctx, stage.target)
+	base, err := r.inspectSnapshotGraph(ctx, stage.target, false)
 	if err != nil {
 		if errors.Is(err, graphstore.ErrInvalidRow) || ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			// The hidden image was rejected before attempting the marker.
