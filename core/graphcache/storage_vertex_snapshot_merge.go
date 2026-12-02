@@ -36,13 +36,22 @@ func (b *ColdVertexSnapshotBase) CanReuseDescriptors(view *graphstore.ReadView) 
 }
 
 // CoveredAddReuse returns a checked publication stage for the certified
-// pending Source owner. The caller must prove the exact staged Graph delta
-// and recheck the owning WAL envelope before beginning this stage.
+// pending Source owners. The caller must prove the exact staged Graph delta
+// and recheck the owning WAL envelopes before beginning this stage.
 func (b *ColdVertexSnapshotBase) CoveredAddReuse(view *graphstore.ReadView) *CoveredSnapshotAddReuse {
 	if !b.Matches(view) {
 		return nil
 	}
 	return b.coveredAddReuse
+}
+
+// CoveredAddOwnerCount reports the number of fully proved pending Graph
+// owners. A zero count does not authorize descriptor reuse across a fault.
+func (b *ColdVertexSnapshotBase) CoveredAddOwnerCount() int {
+	if b == nil {
+		return 0
+	}
+	return b.coveredAddReuse.OwnerCount()
 }
 
 // CertifyColdVertexSnapshotBase verifies a general untouched Edge seed before
@@ -82,11 +91,11 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 	}
 	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
 		base.coveredAddReuse = &CoveredSnapshotAddReuse{
-			begin: reuse.begin,
+			begin: reuse.begin, owners: reuse.ownerCount,
 			insertions: func(gen uint64) (*graphstore.GraphSourceInsertions, error) {
-				keys := make([]graphstore.EdgeKey[S], 0, len(reuse.owner.buckets))
-				for _, bucket := range reuse.owner.buckets {
-					keys = append(keys, bucket.key)
+				keys := make([]graphstore.EdgeKey[S], 0, len(reuse.buckets))
+				for _, proof := range reuse.buckets {
+					keys = append(keys, proof.owner.buckets[proof.ownerIndex].key)
 				}
 				return rows.SourceInsertionsForEdges(gen, keys, len(adds), func(key graphstore.EdgeKey[S], id [24]byte) (graphstore.Source, bool) {
 					identity := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}

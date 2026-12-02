@@ -10,10 +10,19 @@ import (
 )
 
 // CoveredSnapshotAddReuse ties the exact permitted Graph delta to the
-// in-memory acknowledgment of its one certified pending owner.
+// in-memory acknowledgment of its certified, disjoint pending owners.
 type CoveredSnapshotAddReuse struct {
 	begin      func() (func(bool), error)
 	insertions func(uint64) (*graphstore.GraphSourceInsertions, error)
+	owners     int
+}
+
+// OwnerCount names the exact number of complete Graph WAL owners in this proof.
+func (r *CoveredSnapshotAddReuse) OwnerCount() int {
+	if r == nil {
+		return 0
+	}
+	return r.owners
 }
 
 // SourceInsertions gives the allowed additions to the original Graph.
@@ -27,6 +36,7 @@ func (r *CoveredSnapshotAddReuse) Begin() (finish func(selected bool), err error
 }
 
 type coveredSnapshotAddBucket[S comparable, T any] struct {
+	owner          *StoredEdgeAddOwner[S, T]
 	ownerIndex     int
 	bucket         *weight
 	pending        *pendingStoredEdgeReader[S, T]
@@ -35,41 +45,59 @@ type coveredSnapshotAddBucket[S comparable, T any] struct {
 }
 
 // The cold-base scan certifies each affected bucket on one active revision.
-// The certificate contains only buckets and Sources defined by the owner.
+// The certificate contains only the disjoint buckets named by complete owners.
 type coveredSnapshotAddReuse[S comparable, T any] struct {
-	owner   *StoredEdgeAddOwner[S, T]
-	byKey   map[graphstore.EdgeKey[S]]int
-	buckets []coveredSnapshotAddBucket[S, T]
+	ownerCount int
+	byKey      map[graphstore.EdgeKey[S]]int
+	buckets    []coveredSnapshotAddBucket[S, T]
 }
 
 func snapshotAddReuseCandidate[S comparable, T any](adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T]) *coveredSnapshotAddReuse[S, T] {
-	var owner *StoredEdgeAddOwner[S, T]
+	var cache *GraphCache[S, T]
+	var storage *storageResidency[S, T]
+	owners := make(map[*StoredEdgeAddOwner[S, T]]struct{})
+	bucketCount := 0
 	for _, proof := range adds {
-		owner = proof.owner
-		break
+		owner := proof.owner
+		if owner == nil || len(owner.buckets) == 0 {
+			return nil
+		}
+		if _, seen := owners[owner]; seen {
+			continue
+		}
+		if len(owners) == 0 {
+			cache, storage = owner.cache, owner.storage
+		}
+		if owner.cache != cache || owner.storage != storage || len(owner.buckets) > len(adds)-bucketCount {
+			return nil
+		}
+		owners[owner] = struct{}{}
+		bucketCount += len(owner.buckets)
 	}
-	if owner == nil || len(owner.buckets) == 0 || len(owner.buckets) > len(adds) {
+	if bucketCount == 0 {
 		return nil
 	}
 	reuse := &coveredSnapshotAddReuse[S, T]{
-		owner: owner, byKey: make(map[graphstore.EdgeKey[S]]int, len(owner.buckets)),
-		buckets: make([]coveredSnapshotAddBucket[S, T], len(owner.buckets)),
+		ownerCount: len(owners), byKey: make(map[graphstore.EdgeKey[S]]int, bucketCount),
+		buckets: make([]coveredSnapshotAddBucket[S, T], 0, bucketCount),
 	}
 	count := 0
-	for i, bucket := range owner.buckets {
-		_, duplicate := reuse.byKey[bucket.key]
-		if duplicate || bucket.sharedHeader || len(bucket.rows) == 0 {
-			return nil
-		}
-		reuse.byKey[bucket.key] = i
-		reuse.buckets[i].ownerIndex = i
-		for j, row := range bucket.rows {
-			identity := EdgeContributionKey[S]{Tail: bucket.key.Tail, Head: bucket.key.Head, ContribID: row.ID.ContribID}
-			proof, ok := adds[identity]
-			if !ok || proof.owner != owner || proof.bucketIndex != i || proof.rowIndex != j || !row.Source.Expiration.IsZero() {
+	for owner := range owners {
+		for i, bucket := range owner.buckets {
+			_, overlap := reuse.byKey[bucket.key]
+			if overlap || bucket.sharedHeader || len(bucket.rows) == 0 {
 				return nil
 			}
-			count++
+			reuse.byKey[bucket.key] = len(reuse.buckets)
+			reuse.buckets = append(reuse.buckets, coveredSnapshotAddBucket[S, T]{owner: owner, ownerIndex: i})
+			for j, row := range bucket.rows {
+				identity := EdgeContributionKey[S]{Tail: bucket.key.Tail, Head: bucket.key.Head, ContribID: row.ID.ContribID}
+				proof, ok := adds[identity]
+				if !ok || proof.owner != owner || proof.bucketIndex != i || proof.rowIndex != j || !row.Source.Expiration.IsZero() {
+					return nil
+				}
+				count++
+			}
 		}
 	}
 	if count != len(adds) {
@@ -91,7 +119,7 @@ func (r *coveredSnapshotAddReuse[S, T]) ready(c *GraphCache[S, T]) bool {
 			return false
 		}
 		seen[proof.bucket] = struct{}{}
-		key := r.owner.buckets[proof.ownerIndex].key
+		key := proof.owner.buckets[proof.ownerIndex].key
 		tail, head, ok := c.edges.lookupIDs(key.Tail, key.Head)
 		if !ok {
 			return false
@@ -111,7 +139,8 @@ func (r *coveredSnapshotAddReuse[S, T]) ready(c *GraphCache[S, T]) bool {
 // begin takes the Graph and weight locks before the caller enters the log.
 // Validation does no DB I/O and the publication callback acquires no locks.
 func (r *coveredSnapshotAddReuse[S, T]) begin() (func(bool), error) {
-	c := r.owner.cache
+	first := r.buckets[0].owner
+	c := first.cache
 	c.mu.Lock()
 	c.publicationGate.Lock()
 	locked := 0
@@ -126,14 +155,14 @@ func (r *coveredSnapshotAddReuse[S, T]) begin() (func(bool), error) {
 		release()
 		return nil, err
 	}
-	if c.searchIndex != nil || c.storage != r.owner.storage || c.storage.expectedGeneration != 0 ||
+	if c.searchIndex != nil || c.storage != first.storage || c.storage.expectedGeneration != 0 ||
 		!c.storage.sourceOrderVerified.Load() || !c.storage.ownsEdgeReaders(c.edges) || c.storage.hasDetachedReset.Load() {
 		release()
 		return nil, graphstore.ErrGenerationChanged
 	}
 	// Resolve every identity before taking the first weight lock.
 	for _, proof := range r.buckets {
-		key := r.owner.buckets[proof.ownerIndex].key
+		key := proof.owner.buckets[proof.ownerIndex].key
 		tail, head, ok := c.edges.lookupIDs(key.Tail, key.Head)
 		if !ok || tail != proof.tailID || head != proof.headID || c.edges.bucket(key.Tail, key.Head) != proof.bucket {
 			release()
@@ -143,7 +172,7 @@ func (r *coveredSnapshotAddReuse[S, T]) begin() (func(bool), error) {
 	for _, proof := range r.buckets {
 		proof.bucket.mu.Lock()
 		locked++
-		if !proof.matches(r.owner.buckets[proof.ownerIndex]) {
+		if !proof.matches(proof.owner.buckets[proof.ownerIndex]) {
 			release()
 			return nil, graphstore.ErrGenerationChanged
 		}

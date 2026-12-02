@@ -1460,6 +1460,15 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	t.Run("SameBucket", func(t *testing.T) {
 		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true, false, "")
 	})
+	t.Run("PermanentDisjointOwnersReuseDescriptors", func(t *testing.T) {
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "permanent")
+	})
+	t.Run("PermanentOverlappingOwnersUseDetachedRestore", func(t *testing.T) {
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true, false, "permanent")
+	})
+	t.Run("ExtraWALOnlyOwnerUsesDetachedRestore", func(t *testing.T) {
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "permanent-plus-wal-only")
+	})
 	t.Run("ElapsedSameBucket", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true, true, "")
@@ -1492,6 +1501,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	t.Helper()
 	ctx := t.Context()
 	multiBucket := batch == "multi-bucket"
+	walOnly := batch == "permanent-plus-wal-only"
+	permanent := batch == "permanent" || walOnly
+	wantReuse := permanent && !sameBucket && !walOnly
 	receiverNode, sourceNode, seedOrigin := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
 	ownerOrigin, otherOrigin := hlc.NodeID{4}, hlc.NodeID{5}
 	open := func(dir string, node hlc.NodeID) *ServingRuntime {
@@ -1519,6 +1531,8 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	}
 	key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
 	otherKey := graphstore.EdgeKey[string]{Tail: "data:other-tail", Head: "data:other-head"}
+	walKey := graphstore.EdgeKey[string]{Tail: key.Tail, Head: otherKey.Head}
+	walOrigin, walContribution := hlc.NodeID{7}, graphcache.ContribID{0xd1}
 	stamp := target.clock.Now().WallNs
 	baseWeight, addWeight, otherWeight := float32(3), float32(7), float32(2)
 	addStamp, otherStamp := stamp+3, stamp+4
@@ -1555,6 +1569,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	if !sameBucket {
 		seeds = append(seeds, add(otherKey, seedOrigin, 3, stamp+3, graphcache.ContribID{0xb1}, 5))
 	}
+	if walOnly {
+		seeds = append(seeds, add(walKey, seedOrigin, 4, stamp+4, walContribution, 5))
+	}
 	for _, s := range targets {
 		for _, m := range seeds {
 			if err := s.ApplyMutation(ctx, m); err != nil {
@@ -1573,7 +1590,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	original := add(key, ownerOrigin, 1, addStamp, id, addWeight)
 	other := add(otherKey, otherOrigin, 1, otherStamp, otherID, otherWeight)
 	finiteDeadline := time.Now().UTC().Add(time.Hour)
-	other.GetOp().GetAddEdge().GetEdge().Expiration = timestamppb.New(finiteDeadline)
+	if !permanent {
+		other.GetOp().GetAddEdge().GetEdge().Expiration = timestamppb.New(finiteDeadline)
+	}
 	originalRowCount := 1
 	extraID := graphcache.ContribID{0xa0}
 	originalIDs := [][]byte{id[:]}
@@ -1602,7 +1621,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			},
 			ContribIds: originalIDs,
 		}}
-	} else if batch != "" {
+	} else if batch != "" && !permanent {
 		// The second input sorts before the first within this HLC. The
 		// first request returns 64. In the second prefix, adding 100
 		// to 2^30 rounds to an increment of 128 before subtraction.
@@ -1695,6 +1714,23 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			}
 		}
 	}
+	var walPending *pendingMutation
+	if walOnly {
+		wire := add(walKey, walOrigin, 1, stamp+6, walContribution, 99)
+		restore := rejectStoredAddStage(t, target, []graphcache.EdgeAddOutcome{{Effective: 5}}, rejected)
+		err := receiver.ApplyMutation(ctx, wire)
+		restore()
+		if !errors.Is(err, rejected) {
+			t.Fatalf("extra WAL-only owner = %v", err)
+		}
+		walPending = receiver.pendingMutations[walOrigin][1]
+		if walPending == nil || !walPending.walOp.(*graphAddEffectEnvelope).ownedRows.WALOnly() {
+			t.Fatal("extra fault did not retain an exact WAL-only owner")
+		}
+		if err := source.Executor().ApplyMutation(ctx, wire); err != nil {
+			t.Fatal(err)
+		}
+	}
 	sink := new(snapshotFrameSink)
 	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{
 		RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: keyspace.Version,
@@ -1718,6 +1754,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	checkOld := func(wantSnapshotFault bool) {
 		t.Helper()
 		tip, _ := target.log.LastSeq()
+		if walOnly && (receiver.pendingMutations[walOrigin][1] != walPending || receiver.LocalSeq(walOrigin) != 0) {
+			t.Fatal("rejected Snapshot changed the additional WAL-only owner")
+		}
 		if tip != before || receiver.LocalSeq(ownerOrigin) != 0 || receiver.LocalSeq(otherOrigin) != 0 ||
 			receiver.pendingMutations[ownerOrigin][1] != pending[ownerOrigin] || receiver.pendingMutations[otherOrigin][1] != pending[otherOrigin] ||
 			receiver.pendingMutations[ownerOrigin][2] != pendingTail || pendingTail.applied || !proto.Equal(pendingTail.mutation, tail) ||
@@ -1849,8 +1888,8 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	}
 	stageAt := time.Now()
 
-	// Alter a successfully restored hidden candidate before selection. The
-	// exact Source postimage and its Edge witness are independently checked.
+	// Exercise the final authority check on the reuse path and reject
+	// changed Source postimages after detached restoration.
 	otherIdentity := graphcache.EdgeContributionKey[string]{Tail: otherKey.Tail, Head: otherKey.Head, ContribID: proofID}
 	_, exact, _ := owners[otherIdentity].Source()
 	rejectStaged := func(edit func(uint64, graphstore.Writer) error) {
@@ -1859,7 +1898,13 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		if err := initial.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil {
 			t.Fatal(err)
 		}
-		finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error { return nil }, initial)
+		revoked := errors.New("test: final authority withdrawn with multiple pending owners")
+		finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error {
+			if edit == nil && receiver.snapshotGenerationAttempted {
+				return revoked
+			}
+			return nil
+		}, initial)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1876,20 +1921,35 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		if err := initial.vertexMerge.Finish(); err != nil {
 			t.Fatal(err)
 		}
-		initial.graph = target.graph.NewStorageSnapshotCandidate()
-		if indexErr, err := initial.graph.RestoreStagedGraphOnlyStorage(ctx, rows, initial.target, initial.at); indexErr != nil || err != nil {
-			t.Fatalf("restore detached test image: %v/%v", indexErr, err)
-		}
-		if err := initial.target.Apply(edit); err != nil {
-			t.Fatal(err)
+		if edit == nil {
+			eligible, reuse, err := initial.canReuseProjection(ctx)
+			if err != nil || !eligible || reuse.OwnerCount() != 2 {
+				t.Fatalf("final authority fixture did not stage both owners: %t/%d/%v", eligible, reuse.OwnerCount(), err)
+			}
+		} else {
+			initial.graph = target.graph.NewStorageSnapshotCandidate()
+			if indexErr, err := initial.graph.RestoreStagedGraphOnlyStorage(ctx, rows, initial.target, initial.at); indexErr != nil || err != nil {
+				t.Fatalf("restore detached test image: %v/%v", indexErr, err)
+			}
+			if err := initial.target.Apply(edit); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := receiver.ApplySnapshotWatermarks(initial.header.GetCutoffSeqPerOrigin(), hlcFromProto(initial.header.GetCutoffHlc())); err != nil {
 			t.Fatal(err)
 		}
-		if err := finish(true); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		err = finish(true)
+		if edit == nil {
+			if !errors.Is(err, revoked) {
+				t.Fatalf("multi-owner final authority refusal = %v", err)
+			}
+		} else if connect.CodeOf(err) != connect.CodeFailedPrecondition {
 			t.Fatalf("changed staged Source proof selected = %v", err)
 		}
 		checkOld(true)
+	}
+	if wantReuse {
+		rejectStaged(nil)
 	}
 	if elapsed {
 		rejectStaged(func(gen uint64, w graphstore.Writer) error {
@@ -1914,8 +1974,16 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		})
 	}
 
+	var events bytes.Buffer
+	receiver.logger = slog.New(slog.NewTextHandler(&events, nil))
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
 		t.Fatalf("exact same-runtime Snapshot retry = %t/%v", probe.installed, err)
+	}
+	if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", wantReuse)) {
+		t.Fatalf("descriptor reuse = %t wanted, events: %s", wantReuse, &events)
+	}
+	if walOnly && receiver.LocalSeq(walOrigin) != 1 {
+		t.Fatal("detached selection did not acknowledge the additional WAL-only owner")
 	}
 	for _, owner := range owners {
 		key, exact, _ := owner.Source()
@@ -1959,6 +2027,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		t.Fatal(err)
 	}
 	target = open(dir, receiverNode)
+	if walOnly && target.Executor().LocalSeq(walOrigin) != 1 {
+		t.Fatal("reopen lost the additional WAL-only owner cutoff")
+	}
 	if target.Executor().LocalSeq(ownerOrigin) != 2 || target.Executor().LocalSeq(otherOrigin) != 1 {
 		t.Fatal("reopen lost covered owner or tail cutoff")
 	}
