@@ -1029,7 +1029,7 @@ func (s *Executor) GetVertices(ctx context.Context, request *pb.GetVerticesReque
 	resp := &pb.GetVerticesResponse{
 		Vertices: make([]*pb.Vertex, 0, len(keys)),
 	}
-	if err := s.withGraphPointRows(ctx, func(read graphRead) error {
+	if err := s.withPriorGraphRows(ctx, func(read graphRead) error {
 		resp.Vertices = resp.Vertices[:0]
 		resp.Missing = resp.Missing[:0]
 		return read.visitOwnedVertices(ctx, keys, func(k string, v *pb.Vertex, found bool) {
@@ -1501,7 +1501,7 @@ func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (*
 	for i, k := range in {
 		keys[i] = graphcache.EdgeKey[string]{Tail: k.GetTail(), Head: k.GetHead()}
 	}
-	if err := s.withGraphPointRows(ctx, func(read graphRead) error {
+	if err := s.withPriorGraphRows(ctx, func(read graphRead) error {
 		resp.Edges = resp.Edges[:0]
 		resp.Missing = resp.Missing[:0]
 		details, err := read.edges(ctx, keys)
@@ -1642,6 +1642,7 @@ func (s *Executor) AddEdges(ctx context.Context, request *pb.AddEdgesRequest) (*
 	if s.clock != nil {
 		gate := s.lockPublicationGate("local_add", false)
 		defer gate.Unlock()
+		s.inheritGraphReadCutLocked()
 		if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
 			return nil, err
 		}

@@ -49,11 +49,24 @@ func (s *Executor) withPublicGraphRead(capture func() error) error {
 // If writes overlap all optimistic attempts, the final capture holds the
 // publication read cut instead of returning an error for healthy contention.
 func (s *Executor) withPublicGraphReadRetry(ctx context.Context, capture func() error) error {
+	return s.withGraphReadRetry(ctx, capture, nil)
+}
+
+// Only a row-only caller supplies priorRows. Its capture consumes an existing
+// optimistic attempt rather than increasing the traversal retry budget.
+func (s *Executor) withGraphReadRetry(ctx context.Context, capture func() error, priorRows func(graphRead) error) error {
 	s.snapshotReadCutMu.RLock()
 	defer s.snapshotReadCutMu.RUnlock()
 	for attempt := 1; attempt <= 3; attempt++ {
 		before := s.replicationCutMu.readCertificate.Load()
 		if !before.stable() {
+			if priorRows != nil {
+				if window := s.replicationCutMu.priorGraphRead.Load(); window != nil {
+					if used, err := s.capturePriorGraphRowsLocked(ctx, window, attempt, priorRows); used {
+						return err
+					}
+				}
+			}
 			return s.capturePublicGraphFallback(ctx, capture)
 		}
 		if before.faulted {

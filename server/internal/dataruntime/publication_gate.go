@@ -27,7 +27,7 @@ type publicationGate struct {
 	readCertificate atomic.Pointer[publicationReadCertificate]
 	generation      uint64 // read under RLock, changed before exclusive Unlock
 
-	priorGraph         *graphstore.DB // inherited by the exclusive local Put owner
+	priorGraph         *graphstore.DB // inherited by the exclusive local writer
 	priorGraphRevision uint64
 	priorGraphRead     atomic.Pointer[priorGraphReadWindow]
 }
@@ -37,7 +37,7 @@ type priorGraphReadWindow struct {
 	generation, revision uint64
 }
 
-// Certification happens before the fresh local Put stages any graph effect.
+// Certification happens before the fresh local writer stages any graph effect.
 // Only the active owner's exact ordinary Apply can expose this prior cut.
 func (s *Executor) inheritGraphReadCutLocked() {
 	if s.runtime == nil || s.runtime.ReceiptsEnabled() || s.publicGraphFaultLocked() {
@@ -47,6 +47,13 @@ func (s *Executor) inheritGraphReadCutLocked() {
 		g := &s.replicationCutMu
 		g.priorGraph, g.priorGraphRevision = db, db.CommittedRevision()
 	}
+}
+
+func (g *publicationGate) priorGraphApplyWindow(db *graphstore.DB) graphstore.RowApplyWindow {
+	if db != nil && g.priorGraph == db {
+		return g.observePriorGraphApply
+	}
+	return nil
 }
 
 func (g *publicationGate) observePriorGraphApply(generation, revision uint64, active bool) {

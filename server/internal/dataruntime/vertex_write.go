@@ -138,8 +138,8 @@ func (s *Executor) commitLocalVertexWALLocked(
 	}()
 	relay := s.runtime.tarp
 	var window graphstore.RowApplyWindow
-	if !writer.repairing && writer.requiresSearchAdmission() && s.replicationCutMu.priorGraph == relay.db {
-		window = s.replicationCutMu.observePriorGraphApply
+	if !writer.repairing && writer.requiresSearchAdmission() {
+		window = s.replicationCutMu.priorGraphApplyWindow(relay.db)
 	}
 	_, err := s.log.CommitPrepared(effect, ts, func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
 		if wal != relay || !writer.matches(entry.Op) {

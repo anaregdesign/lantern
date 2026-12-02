@@ -62,7 +62,7 @@ func (r graphRead) traversal(budget graphcache.PPRWorkBudget) *graphcache.Stored
 }
 
 func (s *Executor) withTraversal(ctx context.Context, weighting graphcache.EdgeWeighting, budget graphcache.PPRWorkBudget, cached func() error, stored func(*graphcache.StoredTraversal[*pb.Vertex]) error) error {
-	return s.withGraphRows(ctx, func(read graphRead) error {
+	return s.withPriorGraphRows(ctx, func(read graphRead) error {
 		if read.cut == nil {
 			return cached()
 		}
@@ -80,21 +80,15 @@ func (s *Executor) withGraphRows(ctx context.Context, capture func(graphRead) er
 	return s.withPublicGraphReadRetry(ctx, func() error { return s.captureGraphRows(ctx, capture) })
 }
 
-// Point reads can linearize on a previously certified immutable Tarp cut
-// while its fresh local writer is still waiting for ordinary Apply. Other
-// observations retain the existing publication boundary.
-func (s *Executor) withGraphPointRows(ctx context.Context, capture func(graphRead) error) error {
-	if window := s.replicationCutMu.priorGraphRead.Load(); window != nil {
-		if used, err := s.capturePriorGraphRows(ctx, window, capture); used {
-			return err
-		}
-	}
-	return s.withGraphRows(ctx, capture)
+// Point reads and durable Illuminate can use a previously certified Tarp cut
+// during a fresh local Apply. Their RAM fallback and the other graph readers
+// keep the ordinary publication boundary.
+func (s *Executor) withPriorGraphRows(ctx context.Context, capture func(graphRead) error) error {
+	return s.withGraphReadRetry(ctx, func() error { return s.captureGraphRows(ctx, capture) }, capture)
 }
 
-func (s *Executor) capturePriorGraphRows(ctx context.Context, window *priorGraphReadWindow, capture func(graphRead) error) (bool, error) {
-	s.snapshotReadCutMu.RLock()
-	defer s.snapshotReadCutMu.RUnlock()
+// The caller holds the Snapshot read latch across this capture.
+func (s *Executor) capturePriorGraphRowsLocked(ctx context.Context, window *priorGraphReadWindow, attempt int, capture func(graphRead) error) (bool, error) {
 	if s.replicationCutMu.priorGraphRead.Load() != window {
 		return false, nil
 	}
@@ -124,7 +118,7 @@ func (s *Executor) capturePriorGraphRows(ctx context.Context, window *priorGraph
 		if err != nil {
 			outcome = "capture_error"
 		}
-		s.observePublicationRead(1, outcome, started, finished)
+		s.observePublicationRead(attempt, outcome, started, finished)
 		return true, err
 	}
 	if err != nil {

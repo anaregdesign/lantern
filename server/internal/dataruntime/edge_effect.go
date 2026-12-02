@@ -83,7 +83,7 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 // original accepted effect applied for append-only repair. An uncertain
 // publication fences the runtime and must be reconciled from storage.
 func (s *Executor) tryPublishStoredEdgeAppend(
-	ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, cloneMutation bool,
+	ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, local bool,
 ) (graphcache.EdgeAddOutcomes, *graphAddEffectEnvelope, error) {
 	if len(items) == 0 {
 		return nil, nil, nil
@@ -99,6 +99,9 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
 	publication := stagedPublication{service: s}
+	if local && !overPending {
+		publication.applyWindow = s.replicationCutMu.priorGraphApplyWindow(s.runtime.GraphStore())
+	}
 	defer publication.failClosedOnPanic()
 	ctx = context.WithoutCancel(ctx)
 	var stage *graphcache.EdgeAddTransaction[string, *pb.Vertex]
@@ -116,7 +119,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	}
 	defer stage.Abort()
 	results := stage.Result()
-	effect, err := buildGraphAddEffectEnvelope(m, results, cloneMutation)
+	effect, err := buildGraphAddEffectEnvelope(m, results, local)
 	if err != nil {
 		return nil, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("staged Edge Add evidence: %w", err))
 	}
