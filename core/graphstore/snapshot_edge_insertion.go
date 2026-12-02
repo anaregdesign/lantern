@@ -3,6 +3,7 @@ package graphstore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"iter"
 	"maps"
 	"time"
@@ -66,6 +67,41 @@ func (p *SnapshotEdgeInsertions[K]) MatchesSources(newKeys map[EdgeKey[K]]bool, 
 		}
 	}
 	return matched == count
+}
+
+// VerifySnapshotInsertedSources rechecks the accepted additions at selection.
+// The complete raw comparison has already proved the other Graph rows on this
+// reserved generation. These point reads only visit the bounded witness.
+func (r *Rows[K, V]) VerifySnapshotInsertedSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, plan *SnapshotEdgeInsertions[K]) error {
+	if plan == nil || len(plan.buckets) == 0 {
+		return ErrGenerationChanged
+	}
+	for edge, sources := range plan.sources {
+		for id, source := range sources {
+			tuple, err := r.sourceTuple(gen, sourceFamily, edge, SourceID{ContribID: id})
+			if err != nil {
+				return err
+			}
+			primary, err := sourceTupleCodec.Encode(tuple)
+			if err != nil {
+				return err
+			}
+			order, err := tuple.orderKey(source.HLC)
+			if err != nil {
+				return err
+			}
+			for _, row := range [...]struct{ key, value []byte }{{primary, encodeSource(source)}, {order, nil}} {
+				actual, err := snap.GetContext(ctx, row.key)
+				if errors.Is(err, tarp.ErrNotFound) || err == nil && !bytes.Equal(actual, row.value) {
+					return ErrGenerationChanged
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return ctx.Err()
 }
 
 // CompareSnapshotEdgeInsertions allows bounded new non-self protected Add-only

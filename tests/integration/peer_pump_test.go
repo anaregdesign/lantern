@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -5026,6 +5027,159 @@ func (t *observedSeededSnapshotTarget) InstallInitialGraphSnapshot(ctx context.C
 	default:
 	}
 	return installed, searchErr, err
+}
+
+func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T) {
+	for _, incident := range []bool{false, true} {
+		name := "isolated insertion"
+		if incident {
+			name = "incident replacement detaches"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			const namespace, tail, head, isolated = "namespaced-v1", "data:mixed-tail", "data:mixed-head", "data:mixed-isolated"
+			clockID, at := new(byte), time.Now().UTC().Add(2*time.Second)
+			newGraph := func() *graphcache.GraphCache[string, *pb.Vertex] {
+				graph := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{})
+				graph.RetainDanglingEdgeHistory()
+				return graph
+			}
+			f := newPeerSecurityFixture(t, peerSecurityOptions{
+				Now:        func() time.Time { return at },
+				TimeBounds: func() (time.Time, time.Time, error) { return at, at, nil },
+				Time: func() (provider.PeerTimeObservation, error) {
+					return peerWireObservation{clockID, at, at, 0}, nil
+				},
+				LogOptions: func(int) mutationlog.Options { return mutationlog.Options{Capacity: 2} },
+				OpenData: func(_ int, path string, id hlc.NodeID, log mutationlog.Options) (*service.ServingRuntime, error) {
+					return service.OpenGraphDatabase(ctx, path, id, newGraph(), log, namespace)
+				},
+			})
+			origin := hlc.NodeID{21}
+			apply := func(node int, seq uint64, op *pb.MutationOp) {
+				t.Helper()
+				stamp := &pb.HLCTimestamp{WallNs: at.Add(-time.Second).UnixNano() + int64(seq), NodeId: origin[:]}
+				if err := f.primary[node].ApplyMutation(ctx, &pb.Mutation{
+					NamespaceFormat: namespace, Origin: origin[:], Seq: seq, Hlc: stamp, Op: op,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put := func(vertices ...*pb.Vertex) *pb.MutationOp {
+				return &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}}
+			}
+			vertex := func(key, value string) *pb.Vertex {
+				return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+			}
+			for _, node := range []int{0, 1} {
+				apply(node, 1, put(vertex(tail, "old tail"), vertex(head, "head")))
+			}
+			wantTail := "old tail"
+			changed := []*pb.Vertex{vertex(isolated, "isolated")}
+			if incident {
+				wantTail = "new tail"
+				changed = append(changed, vertex(tail, wantTail))
+			}
+			apply(0, 2, put(changed...))
+			for i, weight := range []float32{1 << 30, -(1 << 30), 1} {
+				id := graphcache.ContribID{byte(3 - i)}
+				apply(0, uint64(i)+3, &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+					Edge: &pb.Edge{Tail: tail, Head: head, Weight: weight}, ContribId: id[:],
+				}}})
+			}
+			if first, ok := f.firstSeq(0); !ok || first <= 2 {
+				t.Fatalf("donor has not gapped receiver: first=%d/%t", first, ok)
+			}
+			finishBackup := pinNativeSnapshotBackup(t, ctx, f.primary[1].BackupSnapshot)
+			var audit bytes.Buffer
+			f.primary[1].WithLogger(slog.New(slog.NewTextHandler(&audit, nil)))
+			transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := &observedSeededSnapshotTarget{LanternService: f.primary[1], result: make(chan error, 1)}
+			installer := replication.NewStoredGraphOnlySnapshotInstaller(f.primary[1], f.data[1].GraphCache(), target, graphSnapshotSpoolConfig(t))
+			pump := replication.NewPump(replication.Config{
+				NodeID: hlc.NodeID{4}, NamespaceFormat: namespace, Peers: []string{f.servers[0].URL}, PeerTransport: transport,
+				BackoffMin: 5 * time.Millisecond, BackoffMax: 20 * time.Millisecond,
+			}, f.primary[1], installer)
+			done := make(chan error, 1)
+			go func() { done <- pump.Run(ctx) }()
+			stop := sync.OnceFunc(func() {
+				cancel()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Error(err)
+					}
+				case <-time.After(time.Second):
+					t.Error("Snapshot Pump did not stop")
+				}
+			})
+			defer stop()
+			select {
+			case err := <-target.result:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			prior := make(map[string]string)
+			for _, frame := range finishBackup() {
+				if v := frame.GetVertex(); v != nil {
+					prior[v.GetKey()] = v.GetString_()
+				}
+				if frame.GetEdge() != nil {
+					t.Fatalf("pinned predecessor exposed selected Edge: %v", frame)
+				}
+			}
+			if len(prior) != 2 || prior[tail] != "old tail" || prior[head] != "head" {
+				t.Fatalf("pinned predecessor Vertices = %v", prior)
+			}
+			stop()
+			if !strings.Contains(audit.String(), fmt.Sprintf("graph_descriptors_reused=%t", !incident)) {
+				t.Fatalf("unexpected signed Graph projection: %s", &audit)
+			}
+			check := func(runtime *service.ServingRuntime) {
+				t.Helper()
+				if got, found := runtime.GraphCache().GetWeight(tail, head); !found || got != 1 || runtime.Executor().LocalSeq(origin) != 5 {
+					t.Fatalf("selected fold or origin changed: %g/%t seq=%d", got, found, runtime.Executor().LocalSeq(origin))
+				}
+				for key, want := range map[string]string{tail: wantTail, isolated: "isolated"} {
+					response, err := runtime.Executor().WithDataNamespace().GetVertex(t.Context(), &pb.GetVertexRequest{Key: key})
+					if err != nil || response.GetVertex().GetString_() != want {
+						t.Fatalf("selected Vertex %q = %v/%v, want %q", key, response, err, want)
+					}
+				}
+				if err := runtime.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+					return f.data[0].GraphStore().WithReadView(func(donor *graphstore.ReadView) error {
+						if equal, err := active.Rows().EqualGraph(t.Context(), donor.Rows()); err != nil || !equal {
+							return fmt.Errorf("selected raw Graph differs from donor: %t/%v", equal, err)
+						}
+						return nil
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(f.data[1])
+			if err := f.data[1].Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := service.OpenGraphDatabase(t.Context(), f.dataDirs[1], hlc.NodeID{4}, newGraph(), mutationlog.Options{Capacity: 2}, namespace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := reopened.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			check(reopened)
+		})
+	}
 }
 
 func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {

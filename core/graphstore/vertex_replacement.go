@@ -135,14 +135,7 @@ type SnapshotGraphEdits[K comparable] struct {
 func (r *Rows[K, V]) CompareSnapshotGraphEdits(
 	ctx context.Context, active, staged GenerationRows, at time.Time,
 ) (*SnapshotGraphEdits[K], error) {
-	if at.IsZero() || !snapshotResetCutsMatch(active, staged) {
-		return nil, ctx.Err()
-	}
-	oldStats, found, err := readTopologyStats(active.snapshot, active.generation)
-	if err != nil || !found {
-		return nil, err
-	}
-	newStats, found, err := readTopologyStats(staged.snapshot, staged.generation)
+	oldStats, newStats, found, err := snapshotGraphEditTopology(ctx, active, staged, at)
 	if err != nil || !found {
 		return nil, err
 	}
@@ -153,6 +146,38 @@ func (r *Rows[K, V]) CompareSnapshotGraphEdits(
 		}
 		return &SnapshotGraphEdits[K]{Vertices: vertices, Resets: resets, Appends: counts}, nil
 	}
+	return r.compareSnapshotGraphInsertions(ctx, active, staged, at, oldStats, newStats)
+}
+
+// CompareSnapshotGraphInsertions only considers the new-bucket part of the
+// Snapshot edit plan. The caller must match its Sources to the accepted replay.
+// A changed Edge count rules out a pure Vertex replacement even if no plan fits.
+func (r *Rows[K, V]) CompareSnapshotGraphInsertions(
+	ctx context.Context, active, staged GenerationRows, at time.Time,
+) (plan *SnapshotGraphEdits[K], edgeCountChanged bool, err error) {
+	oldStats, newStats, found, err := snapshotGraphEditTopology(ctx, active, staged, at)
+	if err != nil || !found || oldStats.Edges == newStats.Edges {
+		return nil, false, err
+	}
+	plan, err = r.compareSnapshotGraphInsertions(ctx, active, staged, at, oldStats, newStats)
+	return plan, true, err
+}
+
+func snapshotGraphEditTopology(ctx context.Context, active, staged GenerationRows, at time.Time) (oldStats, newStats TopologyStats, found bool, err error) {
+	if at.IsZero() || !snapshotResetCutsMatch(active, staged) {
+		return oldStats, newStats, false, ctx.Err()
+	}
+	oldStats, found, err = readTopologyStats(active.snapshot, active.generation)
+	if err != nil || !found {
+		return oldStats, newStats, found, err
+	}
+	newStats, found, err = readTopologyStats(staged.snapshot, staged.generation)
+	return oldStats, newStats, found, err
+}
+
+func (r *Rows[K, V]) compareSnapshotGraphInsertions(
+	ctx context.Context, active, staged GenerationRows, at time.Time, oldStats, newStats TopologyStats,
+) (*SnapshotGraphEdits[K], error) {
 	if newStats.Edges <= oldStats.Edges || newStats.Edges-oldStats.Edges > MaxSnapshotSourceAppends {
 		return nil, ctx.Err()
 	}

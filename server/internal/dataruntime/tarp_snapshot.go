@@ -274,22 +274,26 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 					base.projection.beginEdgeFold = reset
 					return nil
 				}
-				insertion, err := initial.vertexMerge.CompareProtectedEdgeInsertions(active.Rows(), staged)
+				edits, edgeCountChanged, err := initial.vertexMerge.CompareProtectedGraphInsertions(active.Rows(), staged)
 				if err != nil {
 					return s.snapshotShapeProbeError(ctx, err)
 				}
-				if insertion != nil {
+				if edgeCountChanged {
+					if edits == nil || edits.Vertices != nil && edits.Vertices.ChangesVertexMembership() &&
+						!initial.coldBase.CanReuseVertexMembershipDescriptors(active) {
+						return nil
+					}
 					var appends *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
-					counts := insertion.ExistingSourceAppends()
-					if len(counts) != 0 {
-						appends, err = s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), initial.rows.Recovery(staged), counts, initial.at)
+					if len(edits.Appends) != 0 {
+						appends, err = s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), initial.rows.Recovery(staged), edits.Appends, initial.at)
 						if err != nil || appends == nil {
 							return s.snapshotShapeProbeError(ctx, err)
 						}
 					}
 					base.projection.method = snapshotProjectionEdgeInsertion
 					base.projection.coldBase = initial.coldBase
-					base.projection.edgeInsertion, base.projection.appends = insertion, appends
+					base.projection.vertexReplacement = edits.Vertices
+					base.projection.edgeInsertion, base.projection.appends = edits.Insertions, appends
 					return nil
 				}
 				replacement, err := initial.rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, initial.at)
@@ -443,6 +447,15 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 			}
 			if !projection.matchesCuts(active, staged) || actual != next {
 				return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot publication cut changed")}
+			}
+			if projection.method == snapshotProjectionEdgeInsertion {
+				rows, err := diskRows()
+				if err == nil {
+					err = rows.VerifySnapshotInsertedSources(ctx, snap, staged, projection.edgeInsertion)
+				}
+				if err != nil {
+					return &mutationlog.DefiniteWALAbort{Cause: err}
+				}
 			}
 			return nil
 		})
