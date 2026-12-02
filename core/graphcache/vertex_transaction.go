@@ -212,7 +212,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		}
 		if local && ts != (hlc.Timestamp{}) {
 			keys := vertexKeysAt(items, applied)
-			if err := c.checkVertexCausalCapacityLocked(keys); err != nil {
+			if err := c.checkVertexCausalCapacityLocked(keys, before); err != nil {
 				unlockAll()
 				return nil, err
 			}
@@ -485,7 +485,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		outcomes, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before)
 		acceptedKeys = vertexKeysAtIndexes(keys, acceptedIndexes)
 		if strict && ts != (hlc.Timestamp{}) {
-			if err := c.checkVertexCausalCapacityLocked(acceptedKeys); err != nil {
+			if err := c.checkVertexCausalCapacityLocked(acceptedKeys, before); err != nil {
 				unlockAll()
 				return nil, err
 			}

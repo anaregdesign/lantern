@@ -74,6 +74,16 @@ func (b storedVertexBefore) lifetime(now time.Time) lifetimeBefore {
 	return lifetimeBefore{expiration: b.meta.Expiration, live: b.present && cache.IsLiveAt(b.meta.Expiration, now)}
 }
 
+func (b storedVertexBefore) hasFloors() bool {
+	return b.barrier.HLC != (hlc.Timestamp{}) || b.tombstone.HLC != (hlc.Timestamp{})
+}
+
+// An elapsed Vertex or tombstone still owns its causal slot until its
+// physical record is reclaimed.
+func (b storedVertexBefore) hasRetainedCausalState() bool {
+	return b.present && b.meta.HLC != (hlc.Timestamp{}) || b.hasFloors()
+}
+
 // Read only the touched Vertex metadata and floors from one committed cut.
 // The caller holds the graph lock and the serving publisher serializes
 // durable graph changes. Search preparation may release the graph lock and
@@ -97,12 +107,7 @@ func (c *GraphCache[S, T]) storedVertexPreimagesLocked(ctx context.Context, keys
 			if _, ok := before[key]; ok {
 				continue
 			}
-			meta, present, err := c.storage.rows.GetVertexMetadata(snap, gen, key)
-			if err != nil {
-				return err
-			}
-			withoutFloors := storedVertexBefore{meta: meta, present: present}
-			entry, err := c.storage.readVertexFloors(snap, gen, key, withoutFloors)
+			entry, err := c.storage.readStoredVertexBefore(snap, gen, key)
 			if err != nil {
 				return err
 			}
@@ -114,6 +119,14 @@ func (c *GraphCache[S, T]) storedVertexPreimagesLocked(ctx context.Context, keys
 		return nil, c.storage.fence(err)
 	}
 	return before, ctx.Err()
+}
+
+func (s *storageResidency[S, T]) readStoredVertexBefore(snap *tarp.Snapshot, gen uint64, key S) (storedVertexBefore, error) {
+	meta, present, err := s.rows.GetVertexMetadata(snap, gen, key)
+	if err != nil {
+		return storedVertexBefore{}, err
+	}
+	return s.readVertexFloors(snap, gen, key, storedVertexBefore{meta: meta, present: present})
 }
 
 func (s *storageResidency[S, T]) readVertexFloors(snap *tarp.Snapshot, gen uint64, key S, before storedVertexBefore) (storedVertexBefore, error) {
@@ -206,15 +219,11 @@ func (c *GraphCache[S, T]) certifyStoredVertexPutPreimagesLocked(ctx context.Con
 			return err
 		}
 		key := items[i].Key
-		meta, present, err := c.storage.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+		before, err := c.storage.readStoredVertexBefore(view.Snapshot, view.Generation, key)
 		if err != nil {
 			return c.storage.fence(err)
 		}
-		before, err := c.storage.readVertexFloors(view.Snapshot, view.Generation, key, storedVertexBefore{meta: meta, present: present})
-		if err != nil {
-			return c.storage.fence(err)
-		}
-		if before.barrier.HLC != (hlc.Timestamp{}) || before.tombstone.HLC != (hlc.Timestamp{}) ||
+		if before.hasFloors() ||
 			before.present && !before.meta.HLC.Less(stamp) || c.vertexHasFloorsLocked(key) {
 			return ErrStoredVertexPutPreimage
 		}
@@ -250,19 +259,14 @@ func (c *GraphCache[S, T]) OwnStoredLiveVertexPut(ctx context.Context, key S, st
 	if err != nil {
 		return 0, false, c.storage.fence(err)
 	}
-	meta, found, readErr := c.storage.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
-	var before storedVertexBefore
-	if readErr == nil {
-		before, readErr = c.storage.readVertexFloors(view.Snapshot, view.Generation, key, storedVertexBefore{meta: meta, present: found})
-	}
+	before, readErr := c.storage.readStoredVertexBefore(view.Snapshot, view.Generation, key)
 	if err := errors.Join(readErr, view.Close()); err != nil {
 		return 0, false, c.storage.fence(err)
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
 	}
-	if before.barrier.HLC != (hlc.Timestamp{}) || before.tombstone.HLC != (hlc.Timestamp{}) ||
-		before.present && !before.meta.HLC.Less(stamp) {
+	if before.hasFloors() || before.present && !before.meta.HLC.Less(stamp) {
 		return 0, false, nil
 	}
 	c.vertices.PutWithExpiration(key, owned, expiration)

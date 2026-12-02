@@ -159,13 +159,14 @@ func TestStagedVertexCausalUsageAfterStorageAbortAndRecovery(t *testing.T) {
 	now := time.Unix(100, 0).UTC()
 	oldDeadline := now.Add(time.Minute)
 	oldStamp := hlc.Timestamp{WallNs: 10}
-	const renewed, barrier, added = "renewed", "barrier", "added"
+	const renewed, barrier, elapsed, added = "renewed", "barrier", "elapsed", "added"
 	oldD4 := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: renewed}
 	oldBarrier := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: barrier}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		return errors.Join(
 			rows.PutFloor(w, gen, oldD4, graphstore.Floor{HLC: oldStamp, Expiration: oldDeadline}),
 			rows.PutFloor(w, gen, oldBarrier, graphstore.Floor{HLC: oldStamp}),
+			rows.PutVertex(w, gen, elapsed, graphstore.Vertex[string]{Value: "retained", Expiration: oldDeadline, HLC: oldStamp}),
 		)
 	}); err != nil {
 		t.Fatal(err)
@@ -174,7 +175,7 @@ func TestStagedVertexCausalUsageAfterStorageAbortAndRecovery(t *testing.T) {
 		t.Helper()
 		c := NewGraphCacheWithStaging[string, string](time.Hour)
 		c.applicationClock = func() time.Time { return now }
-		c.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: 3})
+		c.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: 4})
 		view, err := db.Read()
 		if err != nil {
 			t.Fatal(err)
@@ -188,21 +189,25 @@ func TestStagedVertexCausalUsageAfterStorageAbortAndRecovery(t *testing.T) {
 		return c
 	}
 	c := recoverCache()
-	now = oldDeadline.Add(time.Second)
-	keys := []string{renewed, barrier, added}
+	now = oldDeadline
+	keys := []string{renewed, barrier, elapsed, added}
 	newStamp := hlc.Timestamp{WallNs: 20}
 	newDeadline := now.Add(time.Hour)
-	tx, err := c.BeginVertexDeleteContext(ctx, []string{renewed, barrier, added, added, "rejected"}, newStamp, newDeadline)
+	// Keep the scalar count but withhold the elapsed Vertex's mirrored HLC
+	// for this rejected admission. The exact cut still owns its slot.
+	delete(c.vertexHLC, elapsed)
+	tx, err := c.BeginVertexDeleteContext(ctx, []string{renewed, barrier, elapsed, added, added, "rejected"}, newStamp, newDeadline)
 	if tx != nil {
 		tx.Abort()
-		t.Fatal("unswept elapsed D4 did not reserve a capacity slot")
+		t.Fatal("distinct new keys did not exceed the capacity")
 	}
+	c.vertexHLC[elapsed] = oldStamp
 	var capacityErr *CausalMetadataCapacityError
-	if !errors.As(err, &capacityErr) || capacityErr.Current != 2 || capacityErr.Requested != 2 {
-		t.Fatalf("capacity error with elapsed D4 = %v", err)
+	if !errors.As(err, &capacityErr) || capacityErr.Current != 3 || capacityErr.Requested != 2 {
+		t.Fatalf("capacity error with physically retained elapsed Vertex and D4 = %v", err)
 	}
 	before := c.CausalMetadataStats()
-	if before.VertexEntries != 2 || before.VertexRejected != 1 || !before.OldestVertexRetentionDeadline.Equal(oldDeadline) {
+	if before.VertexEntries != 3 || before.VertexRejected != 1 || !before.OldestVertexRetentionDeadline.Equal(oldDeadline) {
 		t.Fatalf("causal usage before stage = %+v", before)
 	}
 	stageDelete := func() *VertexDeleteTransaction[string, string] {
@@ -216,7 +221,7 @@ func TestStagedVertexCausalUsageAfterStorageAbortAndRecovery(t *testing.T) {
 	selected := StorageKeys[string]{Vertices: keys}
 	rejected := errors.New("reject graph writer batch")
 	tx = stageDelete()
-	if c.vertexCausalIdentityCount != 3 || c.vertexCausalHighWater != 3 ||
+	if c.vertexCausalIdentityCount != 4 || c.vertexCausalHighWater != 4 ||
 		c.vertexCausalBytesHighWater <= before.VertexEstimatedBytesHighWater {
 		tx.Abort()
 		t.Fatal("staged Delete did not exercise identity and byte high-water rollback")
@@ -256,7 +261,7 @@ func TestStagedVertexCausalUsageAfterStorageAbortAndRecovery(t *testing.T) {
 	tx.Commit()
 	got := c.CausalMetadataStats()
 	want := recoverCache().CausalMetadataStats()
-	if got.VertexEntries != 3 || got.VertexEntriesHighWater != 3 || got.VertexRejected != 1 ||
+	if got.VertexEntries != 4 || got.VertexEntriesHighWater != 4 || got.VertexRejected != 1 ||
 		got.VertexEntries != want.VertexEntries || got.VertexEstimatedBytes != want.VertexEstimatedBytes ||
 		!got.OldestVertexRetentionDeadline.Equal(newDeadline) ||
 		!got.OldestVertexRetentionDeadline.Equal(want.OldestVertexRetentionDeadline) {
