@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import ast
+import json
 import os
 from pathlib import Path
 import re
@@ -27,6 +29,11 @@ CORE_STORAGE = ("core/graphcache/", "core/graphstore/")
 BENCHMARK_HOST = {
     "testbed/bench/run.sh",
     "testbed/bench/scenarios_gate_test.go",
+}
+RUST_ROUTING_INPUTS = {
+    ".github/scripts/test_ci_efficiency.py",
+    ".github/workflows/rust-sdk.yml",
+    ".github/workflows/validation-scope.yml",
 }
 IOS_HARNESS = {
     "sdks/dart/example/test/ios_smoke_ci_test.dart",
@@ -61,7 +68,61 @@ HOST_FIXTURES = {
 }
 
 
-def selected_jobs(changes, impact, *, pull_request=False):
+def outside_rust_routing(path, source):
+    if path == ".github/scripts/test_ci_efficiency.py":
+        tree = ast.parse(source)
+        tests = [method for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name == "RepresentativeCoverageTest"
+                 for method in cls.body if isinstance(method, ast.FunctionDef)
+                 and method.name == "test_rust_source_and_release_cover_msrv_and_every_native_platform"]
+        if len(tests) != 1 or tests[0].decorator_list:
+            raise ValueError("unknown Rust CI test contract")
+        test = tests[0]
+        lines = source.splitlines(keepends=True)
+        return lines[:test.lineno - 1], lines[test.end_lineno:]
+
+    query = ('[([... | select(kind == "alias" or anchor != "")] | length), '
+             '([... | select(kind == "map") | keys | select(length != (unique | length))] | length), .]')
+    raw = subprocess.check_output(["yq", "-o=json", query, "-"], input=source, stderr=subprocess.DEVNULL)
+    aliases, duplicates, workflow = json.loads(raw)
+    if aliases or duplicates or not isinstance(workflow, dict):
+        raise ValueError("ambiguous workflow input")
+    if path == ".github/workflows/rust-sdk.yml":
+        strategy = workflow["jobs"]["test"]["strategy"]
+        if not isinstance(strategy, dict) or not isinstance(strategy.pop("matrix"), dict):
+            raise ValueError("unknown Rust matrix structure")
+    elif path == ".github/workflows/validation-scope.yml":
+        caller = workflow["on"]["workflow_call"]["outputs"]
+        selector = workflow["jobs"]["select"]["outputs"]
+        key = "rust_macos_required"
+        if not isinstance(caller, dict) or not isinstance(selector, dict):
+            raise ValueError("unknown scope output structure")
+        if (key in caller) != (key in selector):
+            raise ValueError("incomplete Rust scope output")
+        if key in caller:
+            if (caller.pop(key) != {"value": "${{ jobs.select.outputs.rust_macos_required }}"}
+                    or selector.pop(key) != "${{ steps.scope.outputs.rust_macos_required }}"):
+                raise ValueError("unknown Rust scope output")
+    else:
+        raise ValueError("unknown Rust routing workflow")
+    return json.dumps(workflow, sort_keys=True)
+
+
+def verified_rust_routing(revisions, changes):
+    ignored = set()
+    for path in RUST_ROUTING_INPUTS:
+        if changes.get(path) != "M":
+            continue
+        try:
+            before, after = (outside_rust_routing(path, subprocess.check_output(["git", "show", f"{ref}:{path}"]))
+                             for ref in revisions)
+        except (KeyError, OSError, SyntaxError, TypeError, ValueError, subprocess.CalledProcessError):
+            continue
+        if before == after:
+            ignored.add(path)
+    return ignored
+
+
+def selected_jobs(changes, impact, *, pull_request=False, rust_routing=()):
     if not changes or impact["reason"].startswith("classification unavailable"):
         return JOBS.copy(), "unavailable change range"
     paths = {path for path in changes if not ci_docs.is_document(path)}
@@ -71,6 +132,7 @@ def selected_jobs(changes, impact, *, pull_request=False):
     jobs = WIRE.copy() if impact.get("backend_dependencies") else set()
     paths.difference_update(path for path in validation_scope.CI_ROUTING if changes.get(path) == "M")
     paths.difference_update(path for path, kind in semantics.items() if kind in {"ci-routing", "workflow-steps"})
+    paths.difference_update(rust_routing)
     if not paths:
         return jobs, "host workflow and routing contracts"
     paths.difference_update(path for path in BENCHMARK_HOST if changes.get(path) == "M")
@@ -170,8 +232,10 @@ def main():
             if docs_only or evidence_only:
                 jobs, reason = set(), "documentation or physical evidence"
             else:
-                impact = validation_scope.classify_revisions(Path.cwd(), *revisions, ignore_modified=BENCHMARK_HOST)
-                jobs, reason = selected_jobs(paths, impact, pull_request=env["GITHUB_EVENT_NAME"] == "pull_request")
+                rust_routing = verified_rust_routing(revisions, paths)
+                impact = validation_scope.classify_revisions(Path.cwd(), *revisions, ignore_modified=BENCHMARK_HOST | rust_routing)
+                jobs, reason = selected_jobs(paths, impact, pull_request=env["GITHUB_EVENT_NAME"] == "pull_request",
+                                             rust_routing=rust_routing)
     except (KeyError, UnicodeError, ValueError, OSError, subprocess.CalledProcessError):
         jobs, reason = JOBS.copy(), "unavailable change range"
         docs_only = evidence_only = False
