@@ -599,6 +599,100 @@ func TestExpiredPeerVertexOwnerRetriesThroughOrdinaryBarrier(t *testing.T) {
 	})
 }
 
+func TestEqualHLCPeerVertexPutDefersBeforeApply(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	rt, executor := newStagedGraphFirstVertexRuntime(t, dir)
+	const key = "equal"
+	local := &pb.PutVertexRequest{IfAbsent: true, Vertex: &pb.Vertex{
+		Key: key, Value: &pb.Vertex_String_{String_: "pending local"},
+	}}
+	stage := rt.tarp.stage
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject original local WAL")}
+	rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		return rejected
+	}
+	_, err := executor.PutVertex(ctx, local)
+	rt.tarp.stage = stage
+	if connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, rejected) {
+		t.Fatalf("initial local Put = %v", err)
+	}
+	pending := executor.pendingLocalMutation
+	if pending == nil {
+		t.Fatal("local Put was not retained")
+	}
+	origin, peer := rt.clock.NodeID(), hlc.NodeID{7}
+	stamp := newHLC(pending.mutation.GetHlc().GetWallNs(), peer)
+	stamp.Logical = pending.mutation.GetHlc().GetLogical()
+	put := func(seq uint64, value string) *pb.Mutation {
+		return &pb.Mutation{Origin: peer[:], Seq: seq, Hlc: stamp, Op: &pb.MutationOp{
+			Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
+				Key: key, Value: &pb.Vertex_String_{String_: value},
+			}}},
+		}}
+	}
+	if err := executor.ApplyMutation(ctx, put(1, "first peer")); err != nil || executor.LocalSeq(peer) != 1 {
+		t.Fatalf("first peer Put = %v, origin %d", err, executor.LocalSeq(peer))
+	}
+	equal := put(2, "equal later peer")
+	err = executor.ApplyMutation(ctx, equal)
+	queued := executor.pendingMutations[peer][2]
+	value, found := rt.graph.GetVertex(key)
+	if connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, errPendingVertexPutRepair) ||
+		queued == nil || queued.applied || queued.faulted || queued.walOp != nil ||
+		executor.LocalSeq(peer) != 1 || executor.LocalSeq(origin) != 0 || executor.publicationFaultCount != 1 ||
+		!found || value.GetString_() != "first peer" {
+		t.Fatalf("equal Put after first commit = %v, queue %+v, origins %d/%d, faults %d, applied %v/%t",
+			err, queued, executor.LocalSeq(origin), executor.LocalSeq(peer), executor.publicationFaultCount, value, found)
+	}
+
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSelected := func(want string, wantPeerSeq uint64) {
+		t.Helper()
+		if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			stored, found, err := rows.GetVertex(snap, gen, key)
+			if err != nil || !found || stored.Value.GetString_() != want || stored.HLC != hlcFromProto(stamp) {
+				t.Fatalf("selected Vertex = %+v/%t/%v, want %q at %+v", stored, found, err, want, stamp)
+			}
+			raw, err := snap.Get(tarpOriginKey(gen, peer))
+			if err != nil {
+				return err
+			}
+			cursor, err := readTarpOrigin(raw, peer)
+			if err != nil || cursor.LastSeq != wantPeerSeq {
+				t.Fatalf("selected peer seq = %d/%v, want %d", cursor.LastSeq, err, wantPeerSeq)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkSelected("first peer", 1)
+	out, err := executor.PutVertex(ctx, local)
+	if err != nil || out.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET ||
+		executor.LocalSeq(origin) != 1 || executor.publicationFaultCount != 0 {
+		t.Fatalf("repair original local Put = %v/%v", out, err)
+	}
+	checkSelected("first peer", 1)
+	if err := executor.ApplyMutation(ctx, equal); err != nil || executor.LocalSeq(peer) != 2 {
+		t.Fatalf("ordinary equal-HLC replay = %v, origin %d", err, executor.LocalSeq(peer))
+	}
+	checkSelected("equal later peer", 2)
+
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, reopened := newStagedGraphFirstVertexRuntime(t, dir)
+	got, err := reopened.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+	if err != nil || got.GetVertex().GetString_() != "equal later peer" ||
+		reopened.LocalSeq(origin) != 1 || reopened.LocalSeq(peer) != 2 {
+		t.Fatalf("reopened equal-HLC Vertex = %v/%v, origins %d/%d", got, err, reopened.LocalSeq(origin), reopened.LocalSeq(peer))
+	}
+}
+
 type rejectedLocalGraphWrite struct{}
 
 func (rejectedLocalGraphWrite) Error() string { return "injected admission rejection" }

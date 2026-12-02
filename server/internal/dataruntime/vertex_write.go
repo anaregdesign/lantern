@@ -45,15 +45,20 @@ func (s *Executor) putVertexBatchAtCut(items []graphcache.VertexItem[string, *pb
 	return s.mutations.PutVerticesWithExpirationHLCOutcomesChecked(items, ts, admission)
 }
 
-func (s *Executor) applyVertexPutsAtCut(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, overlapsVertexOwner bool) ([]graphcache.PutOutcome, error) {
-	if overlapsVertexOwner {
+var errPendingVertexPutRepair = errors.New("Vertex Put overlaps an unrepaired Vertex write")
+
+func (s *Executor) applyVertexPutsAtCut(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, vertexLineage uint64) ([]graphcache.PutOutcome, error) {
+	if vertexLineage != 0 {
 		if len(items) != 1 {
-			return nil, errPendingVertexEndpointRepair
+			return nil, errPendingVertexPutRepair
+		}
+		if err := s.checkStoredVertexPutPreimage(items[0].Key, ts, vertexLineage); err != nil {
+			return nil, err
 		}
 		if !items[0].Expiration.IsZero() {
 			graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
 			if graph == nil || graph != s.runtime.graph {
-				return nil, errPendingVertexEndpointRepair
+				return nil, errPendingVertexPutRepair
 			}
 			outcome, err := graph.ApplyReplicatedLiveVertexPut(items[0], ts)
 			return []graphcache.PutOutcome{outcome}, err
@@ -63,6 +68,29 @@ func (s *Executor) applyVertexPutsAtCut(items []graphcache.VertexItem[string, *p
 		return graph.ApplyVertexPutsFromCommittedCut(context.Background(), items, ts)
 	}
 	return s.mutations.PutVerticesWithExpirationHLCOutcomes(items, ts), nil
+}
+
+// The publication gate keeps this cut stable through application. Distinct
+// operations from one origin can share a full HLC. The owned writer cannot
+// order those postimages, so wait for ordinary reset semantics to resume.
+func (s *Executor) checkStoredVertexPutPreimage(key string, stamp hlc.Timestamp, lineage uint64) error {
+	rows, err := diskRows()
+	if err != nil {
+		return err
+	}
+	return s.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		if view.Lineage() != lineage {
+			return errPendingVertexPutRepair
+		}
+		meta, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+		if err != nil {
+			return err
+		}
+		if found && meta.HLC == stamp {
+			return errPendingVertexPutRepair
+		}
+		return nil
+	})
 }
 
 func (s *Executor) deleteVertexBatchAtCut(keys []string, ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, error) {

@@ -1339,7 +1339,8 @@ func writeError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return ctxToConnect(err)
 	}
-	if errors.Is(err, graphcache.ErrReplicatedVertexPutExpired) || errors.Is(err, errPendingVertexEndpointRepair) {
+	if errors.Is(err, graphcache.ErrReplicatedVertexPutExpired) ||
+		errors.Is(err, errPendingVertexEndpointRepair) || errors.Is(err, errPendingVertexPutRepair) {
 		return connect.NewError(connect.CodeUnavailable, err)
 	}
 	if errors.Is(err, graphcache.ErrEdgeEndpointNotLive) {
