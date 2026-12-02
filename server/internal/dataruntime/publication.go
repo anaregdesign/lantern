@@ -286,6 +286,11 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 		initial.allowDescriptorReuse = s.publicationFaultCount == 0 ||
 			initial.supersedesAdds && ownerFaults > 0 && ownerFaults == initial.coldBase.CoveredAddOwnerCount()
+		if initial.supersedesAdds && len(initial.pendingAdds) == 0 {
+			// The admission census above accounted for every Add. An empty
+			// Source witness set means all admitted repairs are WAL-only.
+			initial.walOnlyAddRepairs = ownerFaults
+		}
 		if err := initial.begin(ctx, s.runtime.tarp.db, time.Now()); err != nil {
 			gate.Unlock()
 			s.snapshotReadCutMu.Unlock()
@@ -414,7 +419,8 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					owners, covered := s.coveredSnapshotAddRepairs(func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
 						return prepared.watermarks != nil && prepared.origins[origin].seq >= seq && !prepared.watermarks.stamp.Less(stamp)
 					})
-					if !covered || !maps.Equal(owners, initial.pendingAdds) {
+					if !covered || !maps.Equal(owners, initial.pendingAdds) ||
+						initial.walOnlyAddRepairs > 0 && s.publicationFaultCount != 1+initial.walOnlyAddRepairs {
 						gate.Unlock()
 						s.snapshotReadCutMu.Unlock()
 						result = "publication_gate_rejected"
@@ -422,6 +428,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					}
 					prepared.pendingAdds = owners
 					prepared.pendingAddsAt = initial.at
+					prepared.walOnlyAddRepairs = initial.walOnlyAddRepairs
 				}
 				s.snapshotGenerationAttempted = true
 				rebuild, err := s.publishTarpGraphSnapshot(ctx, prepared, validate)

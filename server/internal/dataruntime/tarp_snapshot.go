@@ -195,12 +195,13 @@ func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) b
 }
 
 type preparedTarpGraphSnapshot struct {
-	projection    snapshotProjectionSelection
-	relay         tarpRelayCut
-	origins       map[hlc.NodeID]originRow
-	watermarks    *graphSnapshotWatermarks
-	pendingAdds   snapshotAddOwners
-	pendingAddsAt time.Time
+	projection        snapshotProjectionSelection
+	relay             tarpRelayCut
+	origins           map[hlc.NodeID]originRow
+	watermarks        *graphSnapshotWatermarks
+	pendingAdds       snapshotAddOwners
+	pendingAddsAt     time.Time
+	walOnlyAddRepairs int
 }
 
 type graphSnapshotWatermarks struct {
@@ -256,14 +257,14 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 		return nil, err
 	}
-	compareGraph := false
+	var compareGraph, rebuildProjection bool
 	var coveredAddReuse *graphcache.CoveredSnapshotAddReuse
 	var insertions *graphstore.GraphSourceInsertions
 	compareAddedSources := false
 	var compareChangedGraph func(*graphstore.ReadView, graphstore.GenerationRows, *tarpSnapshotBase) error
 	if initial != nil {
 		var err error
-		compareGraph, coveredAddReuse, err = initial.canReuseProjection(ctx)
+		compareGraph, coveredAddReuse, rebuildProjection, err = initial.projectionEvidence(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -358,7 +359,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	}
 	projection := base.projection
 	if initial != nil {
-		projection, err = s.prepareInitialSnapshotProjection(ctx, initial, base, coveredAddReuse, compareGraph, compareAddedSources)
+		projection, err = s.prepareInitialSnapshotProjection(ctx, initial, base, coveredAddReuse, rebuildProjection, compareAddedSources)
 		if err != nil {
 			return nil, err
 		}
@@ -369,7 +370,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 
 func (s *Executor) prepareInitialSnapshotProjection(
 	ctx context.Context, initial *initialTarpGraphSnapshot, base tarpSnapshotBase,
-	covered *graphcache.CoveredSnapshotAddReuse, compareGraph, compareAddedSources bool,
+	covered *graphcache.CoveredSnapshotAddReuse, rebuildProjection, compareAddedSources bool,
 ) (snapshotProjectionSelection, error) {
 	projection := base.projection
 	if base.equalGraph {
@@ -402,7 +403,7 @@ func (s *Executor) prepareInitialSnapshotProjection(
 		projection.candidate = s.runtime.graph.NewStorageSnapshotCandidate()
 		return projection, nil
 	}
-	if initial.graph == nil && compareGraph && !initial.supersedesAdds && len(initial.pendingAdds) == 0 {
+	if rebuildProjection {
 		if err := initial.rows.SealStagedGraph(ctx, projection.target, initial.at); err != nil {
 			return snapshotProjectionSelection{}, err
 		}
@@ -488,6 +489,9 @@ func (s *Executor) publishTarpGraphSnapshot(
 	projection := prepared.projection
 	if projection.reusesDescriptors() || projection.method == snapshotProjectionSelectedRebuild {
 		wantFaults := 1
+		if projection.method == snapshotProjectionSelectedRebuild {
+			wantFaults += prepared.walOnlyAddRepairs
+		}
 		if projection.method == snapshotProjectionCoveredAdds {
 			owners := projection.coveredAdds.OwnerCount()
 			if owners == 0 || len(prepared.pendingAdds) < owners {

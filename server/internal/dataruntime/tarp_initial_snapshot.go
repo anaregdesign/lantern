@@ -31,6 +31,7 @@ type initialTarpGraphSnapshot struct {
 	header               *pb.SnapshotHeader
 	pendingAdds          snapshotAddOwners
 	supersedesAdds       bool
+	walOnlyAddRepairs    int
 	allowDescriptorReuse bool
 	searchIndexErr       error
 }
@@ -143,19 +144,23 @@ func (i *initialTarpGraphSnapshot) replay(
 	return i.vertexMerge.Finish()
 }
 
-// canReuseProjection checks the clean projection proof against the reserved
-// base. The digest pass must still compare the Graph and the selector must
-// check the original active revision after preparation.
-func (i *initialTarpGraphSnapshot) canReuseProjection(ctx context.Context) (bool, *graphcache.CoveredSnapshotAddReuse, error) {
-	if i.graph != nil || !i.allowDescriptorReuse || i.coldBase == nil {
-		return false, nil, nil
+// projectionEvidence checks the exact reserved old cut. Descriptor reuse
+// keeps its own shape proof. A covered WAL-only Add changes no rows, so its
+// fully certified old Graph can be retired after the selector as well.
+func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (compareGraph bool, covered *graphcache.CoveredSnapshotAddReuse, rebuild bool, err error) {
+	if i.graph != nil || i.coldBase == nil || !i.allowDescriptorReuse && i.walOnlyAddRepairs == 0 {
+		return false, nil, false, nil
 	}
 	base, err := i.target.PinBase(ctx)
 	if err != nil {
-		return false, nil, err
+		return false, nil, false, err
 	}
-	covered := i.coldBase.CoveredAddReuse(base, i.at)
-	return covered != nil || i.coldBase.CanReuseDescriptors(base), covered, base.Close()
+	clean := i.coldBase.CanReuseDescriptors(base)
+	if i.walOnlyAddRepairs != 0 {
+		return false, nil, clean && len(i.pendingAdds) == 0, base.Close()
+	}
+	covered = i.coldBase.CoveredAddReuse(base, i.at)
+	return covered != nil || clean, covered, clean && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()
 }
 
 // InstallInitialGraphSnapshot stages an eligible sealed image directly when

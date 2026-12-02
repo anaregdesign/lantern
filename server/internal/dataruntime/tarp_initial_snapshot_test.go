@@ -1231,7 +1231,7 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 		}
 	}
 
-	// Refuse the exact final selector after the detached image, origin rows
+	// Refuse the exact final selector after the hidden image, origin rows
 	// and relay boundary are staged. The existing repair row must survive.
 	sink := rawSnapshot(owner, 1, snapshotStamp)
 	rows, err := graphstorage.Rows()
@@ -1271,16 +1271,14 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	if err := initial.vertexMerge.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	candidate, searchErr, err := runtime.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, initial.target, initial.at)
-	if searchErr != nil || err != nil {
-		t.Fatalf("restore detached candidate = %v/%v", searchErr, err)
-	}
-	initial.graph = candidate
 	if err := receiver.ApplySnapshotWatermarks(initial.header.GetCutoffSeqPerOrigin(), snapshotStamp); err != nil {
 		t.Fatal(err)
 	}
 	if err := finish(true); !errors.Is(err, revoked) {
 		t.Fatalf("first selection = %v, want authority rejection", err)
+	}
+	if initial.graph != nil {
+		t.Fatal("covered WAL-only Add built a detached Graph before the marker")
 	}
 	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		if view.Generation != old.Generation || view.Revision != old.Revision {
@@ -1296,9 +1294,14 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	}
 	checkTail()
 
+	var events bytes.Buffer
+	receiver.WithLogger(slog.New(slog.NewTextHandler(&events, nil)))
 	if result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil ||
 		!probe.installed || result.Graph.Vertices != 1 {
 		t.Fatalf("same-runtime sealed retry = %+v/direct=%t/%v", result, probe.installed, err)
+	}
+	if !strings.Contains(events.String(), "graph_projection_rebuilt=true") {
+		t.Fatalf("covered WAL-only retry did not rebuild the selected projection: %s", &events)
 	}
 	if got, _ := runtime.log.LastSeq(); got != last+1 || runtime.log.Len() != 0 ||
 		receiver.LocalSeq(owner) != 1 || receiver.LocalSeq(unrelated) != 0 ||
@@ -2046,9 +2049,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			t.Fatal(err)
 		}
 		if edit == nil {
-			eligible, reuse, err := initial.canReuseProjection(ctx)
-			if err != nil || !eligible || reuse.OwnerCount() != 2 {
-				t.Fatalf("final authority fixture did not stage both owners: %t/%d/%v", eligible, reuse.OwnerCount(), err)
+			eligible, reuse, rebuild, err := initial.projectionEvidence(ctx)
+			if err != nil || !eligible || reuse.OwnerCount() != 2 || rebuild {
+				t.Fatalf("final authority fixture did not stage both owners: compare=%t owners=%d rebuild=%t err=%v", eligible, reuse.OwnerCount(), rebuild, err)
 			}
 		} else {
 			candidate, indexErr, err := target.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, initial.target, initial.at)
@@ -2897,8 +2900,8 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 					if err := initial.vertexMerge.Finish(); err != nil {
 						t.Fatal(err)
 					}
-					if eligible, begin, err := initial.canReuseProjection(ctx); err != nil || !eligible || begin == nil {
-						t.Fatalf("refusal fixture did not reach covered reuse: %t/%v", eligible, err)
+					if eligible, begin, rebuild, err := initial.projectionEvidence(ctx); err != nil || !eligible || begin == nil || rebuild {
+						t.Fatalf("refusal fixture did not reach covered reuse: compare=%t rebuild=%t err=%v", eligible, rebuild, err)
 					}
 					if err := receiver.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), hlcFromProto(header.GetCutoffHlc())); err != nil {
 						t.Fatal(err)
