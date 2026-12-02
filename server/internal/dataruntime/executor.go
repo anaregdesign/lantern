@@ -1326,6 +1326,9 @@ func (s *Executor) preflightLocalGraphDeleteLocked(op *pb.MutationOp, ts hlc.Tim
 	if err := s.checkUnscopedOwnedEdgeOverlap(mutation); err != nil {
 		return err
 	}
+	if _, err := s.pendingVertexPutLineage(mutation, false); err != nil {
+		return err
+	}
 	if err := s.validateGraphPublicationShape(mutation); err != nil {
 		return publicationShapeError("Delete", err)
 	}

@@ -2,6 +2,7 @@ package graphstorage
 
 import (
 	"errors"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -31,6 +32,18 @@ func TestVertexCodec(t *testing.T) {
 	for _, invalid := range [][]byte{nil, {0, 1}, {2}, {1, 0xff}} {
 		if _, err := codec.Decode(invalid); err == nil {
 			t.Errorf("accepted invalid bytes %x", invalid)
+		}
+	}
+}
+
+func TestEqualVertexBytes(t *testing.T) {
+	vertex := func(bits uint64) *pb.Vertex {
+		return &pb.Vertex{Key: "k", Value: &pb.Vertex_Float64{Float64: math.Float64frombits(bits)}}
+	}
+	for _, bits := range [][2]uint64{{0, 1 << 63}, {0x7ff8000000000001, 0x7ff8000000000002}} {
+		left, right := vertex(bits[0]), vertex(bits[1])
+		if !EqualVertexBytes(left, vertex(bits[0])) || EqualVertexBytes(left, right) {
+			t.Fatalf("encoded comparison did not preserve %x and %x", bits[0], bits[1])
 		}
 	}
 }

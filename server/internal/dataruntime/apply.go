@@ -228,6 +228,10 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 	if err != nil {
 		return graphApplyResult{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
 	}
+	vertexLineage, err := s.pendingVertexPutLineage(m, true)
+	if err != nil {
+		return graphApplyResult{}, err
+	}
 	switch m.GetOp().GetOp().(type) {
 	case *pb.MutationOp_AddEdge, *pb.MutationOp_AddEdges,
 		*pb.MutationOp_PutEdge, *pb.MutationOp_PutEdges, *pb.MutationOp_ReplicatedPutEdges,
@@ -267,6 +271,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 		}
+		effect.bindPermanentVertexPut(vertexLineage)
 		return graphApplyResult{opName: opName, walOp: effect}, nil
 
 	case *pb.MutationOp_PutVertices:
@@ -305,6 +310,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 		}
+		effect.bindPermanentVertexPut(vertexLineage)
 		return graphApplyResult{opName: opName, walOp: effect}, nil
 
 	case *pb.MutationOp_ReplicatedPutVertices:
@@ -351,6 +357,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 		}
+		effect.bindPermanentVertexPut(vertexLineage)
 		return graphApplyResult{opName: opName, walOp: effect}, nil
 
 	case *pb.MutationOp_DeleteVertex:

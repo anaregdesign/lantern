@@ -4,14 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/tarp"
 )
 
 // The caller owns the serving publication gate. A failed append can leave
@@ -195,6 +199,9 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	if err := s.checkUnscopedOwnedEdgeOverlap(mutation); err != nil {
 		return nil, err
 	}
+	if _, err := s.pendingVertexPutLineage(mutation, false); err != nil {
+		return nil, err
+	}
 	effect, err := newGraphPutEffectEnvelope(mutation, acceptedPutOutcomes(outcomes))
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("local Put publication evidence: %w", err))
@@ -294,7 +301,162 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 		// failure leaves the graph-applied candidate for append-only repair.
 		// An unknown result is fenced by commitLocalVertexWALLocked.
 		commit()
+		if !dirty && abort != nil && !stagedPublicationRequiresRecovery(err) && !s.runtime.ReceiptsEnabled() {
+			if put, ok := effect.(*graphPutEffectEnvelope); ok {
+				err = errors.Join(err, s.bindRejectedLocalVertexPut(context.Background(), put))
+			}
+		}
 		return s.retainLocalGraphPublicationLocked(effect.GraphMutation(), effect, approval, err)
 	}
+	return nil
+}
+
+// storedPermanentVertexPut owns immutable application bytes and a certified
+// floor-free lineage. The envelope owns the Vertex payload across a retry.
+type storedPermanentVertexPut struct {
+	vertex  *pb.Vertex
+	stamp   hlc.Timestamp
+	lineage uint64
+}
+
+func (o *storedPermanentVertexPut) matches(value *pb.Vertex) bool {
+	return graphstorage.EqualVertexBytes(o.vertex, value)
+}
+
+func permanentVertexPut(m *pb.Mutation) *pb.Vertex {
+	var vertex *pb.Vertex
+	switch op := m.GetOp().GetOp().(type) {
+	case *pb.MutationOp_PutVertex:
+		vertex = op.PutVertex.GetVertex()
+	case *pb.MutationOp_PutVertices:
+		if vertices := op.PutVertices.GetVertices(); len(vertices) == 1 {
+			vertex = vertices[0]
+		}
+	case *pb.MutationOp_ReplicatedPutVertices:
+		if entries := op.ReplicatedPutVertices.GetEntries(); len(entries) == 1 {
+			vertex = entries[0].GetLive()
+		}
+	}
+	if vertex == nil || vertex.GetExpiration() != nil {
+		return nil
+	}
+	return vertex
+}
+
+func (e *graphPutEffectEnvelope) bindPermanentVertexPut(lineage uint64) {
+	if lineage == 0 || len(e.Accepted) == 0 {
+		return
+	}
+	vertex := permanentVertexPut(e.Mutation)
+	if vertex == nil || len(e.Accepted) != 1 || e.Accepted[0] != (graphPutAcceptedEffect{Kind: graphPutEffectLive}) {
+		panic("dataruntime: invalid accepted permanent Vertex Put")
+	}
+	e.ownedVertex = &storedPermanentVertexPut{vertex: vertex, stamp: hlcFromProto(e.Mutation.GetHlc()), lineage: lineage}
+}
+
+func (s *Executor) bindRejectedLocalVertexPut(ctx context.Context, effect *graphPutEffectEnvelope) error {
+	vertex := permanentVertexPut(effect.Mutation)
+	if vertex == nil {
+		return nil
+	}
+	stamp := hlcFromProto(effect.Mutation.GetHlc())
+	lineage, eligible, err := s.runtime.graph.CertifyStoredPermanentVertexPut(ctx, vertex.GetKey(), stamp, func(value *pb.Vertex) bool {
+		return graphstorage.EqualVertexBytes(vertex, value)
+	})
+	if eligible {
+		effect.bindPermanentVertexPut(lineage)
+	}
+	return err
+}
+
+// pendingVertexPutLineage admits a strict singleton peer overwrite of the
+// same applied owner. Older Put slots are already rejected by the stable
+// applied watermark. Local callers use accepted positions after staging, so
+// conditional no-ops leave the owner untouched.
+func (s *Executor) pendingVertexPutLineage(m *pb.Mutation, peer bool) (uint64, error) {
+	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
+		return 0, nil
+	}
+	keys, err := tarpMutationKeys(m)
+	if err != nil || len(keys.Vertices) == 0 {
+		return 0, nil // The operation validator owns malformed requests.
+	}
+	stamp := hlcFromProto(m.GetHlc())
+	intent := permanentVertexPut(m)
+	op := m.GetOp()
+	vertexPut := op.GetPutVertex() != nil || op.GetPutVertices() != nil || op.GetReplicatedPutVertices() != nil
+	var lineage uint64
+	blocked := s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		current, ok := op.(*graphPutEffectEnvelope)
+		if !ok || current == nil || current.ownedVertex == nil {
+			return false
+		}
+		owner := current.ownedVertex
+		if !slices.Contains(keys.Vertices, owner.vertex.GetKey()) || vertexPut && stamp.Less(owner.stamp) {
+			return false
+		}
+		if !peer || intent == nil || intent.GetKey() != owner.vertex.GetKey() || !owner.stamp.Less(stamp) ||
+			lineage != 0 && lineage != owner.lineage {
+			return true
+		}
+		lineage = owner.lineage
+		return false
+	})
+	if blocked {
+		return 0, connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
+	}
+	return lineage, nil
+}
+
+// A publication attempt computes one postimage on the borrowed WAL cut. The
+// GraphStore may stage it twice on that same cut. Keep acknowledgement local
+// to this attempt and do not mutate the retained owner inside the callback.
+type storedVertexWALWrite struct {
+	owner *storedPermanentVertexPut
+	db    *graphstore.DB
+	wrote bool
+}
+
+func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys graphcache.StorageKeys[string]) (err error) {
+	owner := w.owner
+	key := owner.vertex.GetKey()
+	if len(keys.Vertices) != 1 || keys.Vertices[0] != key || len(keys.Edges) != 0 || len(keys.Contributions) != 0 {
+		return graphstore.ErrInvalidRow
+	}
+	view, err := w.db.Read()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, view.Close()) }()
+	if view.Generation != generation || view.Snapshot.Sequence() != snap.Sequence() || view.Lineage() != owner.lineage {
+		return graphstore.ErrGenerationChanged
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, kind := range [...]graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+		if _, found, err := rows.GetFloor(snap, generation, graphstore.FloorKey[string]{Kind: kind, Key: key}); err != nil {
+			return err
+		} else if found {
+			return graphstore.ErrInvalidRow
+		}
+	}
+	meta, found, err := rows.GetVertexMetadata(snap, generation, key)
+	if err != nil {
+		return err
+	}
+	if found {
+		if !meta.Expiration.IsZero() || meta.HLC == owner.stamp {
+			return graphstore.ErrInvalidRow
+		}
+		if owner.stamp.Less(meta.HLC) {
+			// A strictly newer owner already committed this key.
+			return nil
+		}
+	}
+	if err := rows.PutVertex(batch, generation, key, graphstore.Vertex[*pb.Vertex]{Value: owner.vertex, HLC: owner.stamp}); err != nil {
+		return err
+	}
+	w.wrote = true
 	return nil
 }
