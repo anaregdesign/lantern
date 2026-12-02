@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
@@ -319,7 +321,7 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 			return nil, err
 		}
 		if s.tombstoneTTL > 0 && limit != 0 {
-			if graph := s.storedEdgeGraphLocked(); graph != nil && graph.UsesStorageKeyPrefixIndex() {
+			if graph := s.storedEdgePrefixDeleteGraphLocked(ctx, in); graph != nil {
 				deleted, err := s.commitStoredEdgePrefixDelete(ctx, graph, in, limit, ts, tombExp)
 				if err != nil {
 					return nil, err
@@ -358,6 +360,45 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 	}
 	s.metrics.OnScan("DeleteEdgesByPrefix", deleted, time.Since(start))
 	return &pb.DeleteEdgesByPrefixResponse{Deleted: uint64(deleted)}, nil
+}
+
+func (s *Executor) storedEdgePrefixDeleteGraphLocked(ctx context.Context, in *pb.DeleteEdgesByPrefixRequest) *graphcache.GraphCache[string, *pb.Vertex] {
+	graph := s.storedEdgeGraphLocked()
+	if graph == nil {
+		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+		if graph == nil || !s.prefixDeleteIndependentOfPendingAdds(ctx, in) {
+			return nil
+		}
+	}
+	if !graph.UsesStorageKeyPrefixIndex() {
+		return nil
+	}
+	return graph
+}
+
+// A protected Add owns no endpoint changes. A WAL-only Add owns no graph
+// changes at all. When these account for every applied fault outside the
+// admitted prefix, the pinned graph contains the exact victim preimages.
+func (s *Executor) prefixDeleteIndependentOfPendingAdds(ctx context.Context, in *pb.DeleteEdgesByPrefixRequest) bool {
+	scope := graphcache.AdmittedQueryView(ctx)
+	covered := 0
+	blocked := s.anyPendingGraphEffect(func(effect mutationlog.MutationOp) bool {
+		add, ok := effect.(*graphAddEffectEnvelope)
+		if !ok || add == nil || add.ownedRows == nil || add.receiptBearing() {
+			return true
+		}
+		covered++
+		if add.ownedRows.WALOnly() {
+			return false
+		}
+		if !add.GraphMutation().GetOp().GetNoEndpointCreation() {
+			return true
+		}
+		return acceptedAddEdgeMatches(add, func(key graphcache.EdgeKey[string]) bool {
+			return strings.HasPrefix(key.Tail, in.GetTailPrefix()) && strings.HasPrefix(key.Head, in.GetHeadPrefix()) && scope.Edge(key.Tail, key.Head)
+		})
+	})
+	return !blocked && covered == s.publicationFaultCount
 }
 
 // The caller owns the publication write gate. Mutations, generation switches
