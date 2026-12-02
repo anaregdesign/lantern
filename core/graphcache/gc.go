@@ -2,8 +2,10 @@ package graphcache
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 )
@@ -110,8 +112,8 @@ func (c *GraphCache[S, T]) flushAt(now time.Time) (zero, dangling int) {
 // retained store as soon as its value is no longer visible. This is the key
 // resurrection invariant: TTL expiry may remove the payload, never its last
 // replicated Put floor. Caller must hold c.mu.Lock.
-func (c *GraphCache[S, T]) migrateExpiredVertexHLCToBarriersLocked(now time.Time) {
-	if len(c.vertexHLC) != 0 && c.searchIndex != nil {
+func (c *GraphCache[S, T]) migrateExpiredVertexHLCToBarriersLocked(now time.Time, view *graphstore.ReadView) {
+	if (len(c.vertexHLC) != 0 || c.storage != nil) && c.searchIndex != nil {
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
@@ -120,6 +122,53 @@ func (c *GraphCache[S, T]) migrateExpiredVertexHLCToBarriersLocked(now time.Time
 			c.applyVertexCausalBarrierLocked(key, ts)
 		}
 	}
+	if c.storage != nil {
+		c.removeVertexProjectionsLocked(c.detachExpiredStoredVerticesLocked(now, view, true))
+	}
+}
+
+// detachExpiredStoredVerticesLocked transfers the already-counted HLC
+// before an acknowledged cold slot is detached. A generation copy supplies
+// its existing pin. Standalone maintenance opens one lazily for the batch.
+// Snapshot only detaches slots that need a causal floor.
+func (c *GraphCache[S, T]) detachExpiredStoredVerticesLocked(now time.Time, view *graphstore.ReadView, clockedColdOnly bool) []S {
+	borrowed := view != nil
+	var err error
+	removed := c.vertices.DetachExpiredMatchingAt(now, func(key S, expiration time.Time, cold bool) bool {
+		if err != nil {
+			return false
+		}
+		if _, clocked := c.vertexHLC[key]; !cold || clocked {
+			return !clockedColdOnly
+		}
+		if view == nil {
+			view, err = c.storage.read()
+			if err != nil {
+				return false
+			}
+		}
+		metadata, found, readErr := c.storage.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+		if readErr != nil {
+			err = readErr
+			return false
+		}
+		if !found || !metadata.Expiration.Equal(expiration) {
+			err = graphstore.ErrInvalidRow
+			return false
+		}
+		if metadata.HLC == (hlc.Timestamp{}) {
+			return !clockedColdOnly
+		}
+		c.recordVertexCausalBarrierWithIdentityLocked(key, metadata.HLC, true)
+		return true
+	})
+	if !borrowed && view != nil {
+		err = errors.Join(err, view.Close())
+	}
+	if err != nil {
+		_ = c.storage.fence(err)
+	}
+	return removed
 }
 
 // migrateExpiredEdgeHLCToBarriersLocked is the edge counterpart used by
@@ -339,8 +388,11 @@ func (c *GraphCache[S, T]) flushVerticesAt(now time.Time) int {
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
-	removed := c.vertices.DetachExpiredAt(now)
-	if c.storage != nil {
+	var removed []S
+	if c.storage == nil {
+		removed = c.vertices.DetachExpiredAt(now)
+	} else {
+		removed = c.detachExpiredStoredVerticesLocked(now, nil, false)
 		c.storage.pending.vertices = append(c.storage.pending.vertices, removed...)
 	}
 	c.removeVertexProjectionsLocked(removed)

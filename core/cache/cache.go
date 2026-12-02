@@ -349,7 +349,7 @@ func (c *Cache[S, T]) FlushAt(now time.Time) int {
 	c.mu.Lock()
 	one, many := c.snapshotHooks()
 	if one != nil || many != nil {
-		evicted := c.detachExpiredLocked(now)
+		evicted := c.detachExpiredLocked(now, nil)
 		c.mu.Unlock()
 		c.fireEvicted(one, many, evicted)
 		return len(evicted)
@@ -368,13 +368,22 @@ func (c *Cache[S, T]) FlushAt(now time.Time) int {
 func (c *Cache[S, T]) DetachExpiredAt(now time.Time) []S {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.detachExpiredLocked(now)
+	return c.detachExpiredLocked(now, nil)
 }
 
-func (c *Cache[S, T]) detachExpiredLocked(now time.Time) []S {
+// DetachExpiredMatchingAt removes expired slots accepted by match. The
+// predicate sees the original deadline and residency and must not reenter
+// the cache.
+func (c *Cache[S, T]) DetachExpiredMatchingAt(now time.Time, match func(S, time.Time, bool) bool) []S {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.detachExpiredLocked(now, match)
+}
+
+func (c *Cache[S, T]) detachExpiredLocked(now time.Time, match func(S, time.Time, bool) bool) []S {
 	var removed []S
 	for key, slot := range c.cache {
-		if !IsLiveAt(slot.expiration, now) {
+		if !IsLiveAt(slot.expiration, now) && (match == nil || match(key, slot.expiration, slot.cold)) {
 			delete(c.cache, key)
 			removed = append(removed, key)
 		}

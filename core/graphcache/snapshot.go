@@ -155,7 +155,7 @@ func (c *GraphCache[S, T]) SnapshotReplication() ReplicationSnapshot[S, T] {
 	c.edges.pinWeights()
 	defer c.edges.unpinWeights()
 	now := time.Now()
-	c.migrateExpiredVertexHLCToBarriersLocked(now)
+	c.migrateExpiredVertexHLCToBarriersLocked(now, nil)
 	c.migrateExpiredEdgeHLCToBarriersLocked(now)
 	edges := c.snapshotEdgesModeRLocked(now, !c.retainDanglingEdgeHistory)
 	return ReplicationSnapshot[S, T]{
@@ -184,7 +184,7 @@ func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
-	c.migrateExpiredVertexHLCToBarriersLocked(now)
+	c.migrateExpiredVertexHLCToBarriersLocked(now, nil)
 	c.migrateExpiredEdgeHLCToBarriersLocked(now)
 	wantCount := 0
 	for want, err := range expected {

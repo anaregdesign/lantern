@@ -387,7 +387,11 @@ func TestOwnedPeerVertexPutsPlanAllSlotsFromPinnedPreimages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -409,7 +413,11 @@ func TestOwnedPeerVertexPutsPlanAllSlotsFromPinnedPreimages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cut.Close()
+	t.Cleanup(func() {
+		if err := cut.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	c := NewGraphCacheWithStaging[string, string](0)
 	c.applicationClock = func() time.Time { return now }
 	if err := c.RestoreStorage(ctx, rows, cut); err != nil {

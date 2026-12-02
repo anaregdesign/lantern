@@ -118,14 +118,13 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 	}
 	defer pinned.Close()
 	w := c.edges.bucket(pair.Tail, pair.Head)
+	// Only the stored preimage retains the cold Vertex's exact clock.
+	delete(c.vertexHLC, "tick")
 	if online {
 		// The bounded path and clock-rollback reads must not hydrate an
 		// entire cold bucket to prune one row or fold the surviving rows.
 		reader := w.reader
 		w.reader = summaryOnlyReader{c.edges.edgeReader(pair.Tail, pair.Head).load(), t}
-		// Model a cold Vertex with correct aggregate accounting whose
-		// exact watermark lives only in the stored metadata preimage.
-		delete(c.vertexHLC, "tick")
 		gate := func(commit func() error) error { return commit() }
 		if vertices, edges, dangling, err := c.reclaimOnlineStorage(t.Context(), gate, now); err != nil || vertices != 1 || edges != 1 || dangling != 0 {
 			t.Fatalf("online expired vertices=%d edges=%d dangling=%d err=%v", vertices, edges, dangling, err)
