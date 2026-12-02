@@ -70,32 +70,52 @@ func (o *StoredEdgeAddOwner[S, T]) WALOnly() bool {
 	return o != nil && len(o.buckets) == 0 && len(o.endpoints) == 0
 }
 
-// SnapshotSource describes the supported Source-only repair shape. The
-// caller still needs a pinned proof of the original graph delta and the
-// Source's staged postimage at the Snapshot application time.
-func (o *StoredEdgeAddOwner[S, T]) SnapshotSource() (graphstore.EdgeKey[S], graphstore.SourceEntry, bool) {
-	var key graphstore.EdgeKey[S]
-	var source graphstore.SourceEntry
-	if o == nil || len(o.buckets) != 1 || len(o.endpoints) != 0 {
-		return key, source, false
-	}
-	bucket := o.buckets[0]
-	if bucket.sharedHeader || bucket.pruneDigest != nil || len(bucket.rows) != 1 {
-		return key, source, false
-	}
-	row := bucket.rows[0]
-	if row.before != nil || row.ID.Ordinal != 0 || row.ID.ContribID == (ContribID{}) ||
-		row.Source.DerivedAggregate || !o.matches(row) {
-		return key, source, false
-	}
-	return bucket.key, row.SourceEntry, true
+// StoredEdgeAddSnapshotSource witnesses one immutable Source and the original
+// bucket header of a covered peer Add. Its owner and row position are part of
+// the identity rechecked under the Snapshot publication cut.
+type StoredEdgeAddSnapshotSource[S comparable, T any] struct {
+	owner *StoredEdgeAddOwner[S, T]
+	index int
 }
 
-// MatchesSnapshotSourceHeader checks the original committed Edge header.
-// A covered elapsed Source cannot vouch for removing or replacing it.
-func (o *StoredEdgeAddOwner[S, T]) MatchesSnapshotSourceHeader(header graphstore.Edge) bool {
-	_, _, ok := o.SnapshotSource()
-	return ok && o.buckets[0].header == header
+// SnapshotSourceCount admits only Source inserts over one preexisting bucket.
+// Callers must still prove complete original request coverage and compare the
+// pending overlay with the pinned committed base.
+func (o *StoredEdgeAddOwner[S, T]) SnapshotSourceCount() int {
+	if o == nil || o.token == nil || len(o.buckets) != 1 || len(o.endpoints) != 0 {
+		return 0
+	}
+	bucket := o.buckets[0]
+	if bucket.sharedHeader || bucket.pruneDigest != nil {
+		return 0
+	}
+	return len(bucket.rows)
+}
+
+// SnapshotSource returns an exact original row witness in constant time.
+func (o *StoredEdgeAddOwner[S, T]) SnapshotSource(index int) (StoredEdgeAddSnapshotSource[S, T], bool) {
+	if uint(index) >= uint(o.SnapshotSourceCount()) {
+		return StoredEdgeAddSnapshotSource[S, T]{}, false
+	}
+	row := o.buckets[0].rows[index]
+	if row.before != nil || row.ID.Ordinal != 0 || row.ID.ContribID == (ContribID{}) ||
+		row.Source.DerivedAggregate || !o.matches(row) {
+		return StoredEdgeAddSnapshotSource[S, T]{}, false
+	}
+	return StoredEdgeAddSnapshotSource[S, T]{owner: o, index: index}, true
+}
+
+// Source returns the original graph identity, exact row and request position.
+func (s StoredEdgeAddSnapshotSource[S, T]) Source() (graphstore.EdgeKey[S], graphstore.SourceEntry, int) {
+	bucket := s.owner.buckets[0]
+	row := bucket.rows[s.index]
+	return bucket.key, row.SourceEntry, row.requestIndex
+}
+
+// MatchesHeader checks the original committed Edge header. A covered elapsed
+// Source cannot vouch for removing or replacing that header.
+func (s StoredEdgeAddSnapshotSource[S, T]) MatchesHeader(header graphstore.Edge) bool {
+	return s.owner.buckets[0].header == header
 }
 
 func (r *pendingStoredEdgeReader[S, T]) requiresOwnedStorage() bool {

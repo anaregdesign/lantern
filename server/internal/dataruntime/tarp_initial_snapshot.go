@@ -186,10 +186,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		}
 		expected := make(map[graphcache.EdgeContributionKey[string]]graphstore.Source, len(initial.pendingAdds))
 		for key, owner := range initial.pendingAdds {
-			_, row, ok := owner.SnapshotSource()
-			if !ok {
-				return false, nil, publicationGapError()
-			}
+			_, row, _ := owner.Source()
 			expected[key] = row.Source
 		}
 		found, err := source.ContainsProtectedSources(expected)

@@ -27,7 +27,7 @@ func (c *GraphCache[S, T]) MatchesCleanStorageGeneration(ctx context.Context, ro
 	return c.matchesStorageGeneration(ctx, rows, view, true, nil)
 }
 
-func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, clean bool, adds map[EdgeContributionKey[S]]*StoredEdgeAddOwner[S, T]) (bool, error) {
+func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, clean bool, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T]) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -121,16 +121,18 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 	return true, nil
 }
 
-func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[EdgeContributionKey[S]]*StoredEdgeAddOwner[S, T]) (bool, error) {
+func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T]) (bool, error) {
 	recovery := rows.Recovery(view.Rows())
 	ordered, err := recovery.HasSourceOrder()
 	if err != nil || !ordered {
 		return false, err
 	}
 	for key, add := range adds {
-		actualKey, source, ok := add.SnapshotSource()
-		if !ok || actualKey.Tail != key.Tail || actualKey.Head != key.Head || source.ID.ContribID != key.ContribID ||
-			add.cache != c || add.storage != c.storage || view.Lineage() != add.lineage {
+		if add.owner == nil || add.owner.cache != c || add.owner.storage != c.storage || view.Lineage() != add.owner.lineage {
+			return false, nil
+		}
+		actualKey, source, _ := add.Source()
+		if actualKey.Tail != key.Tail || actualKey.Head != key.Head || source.ID.ContribID != key.ContribID {
 			return false, nil
 		}
 	}
@@ -167,7 +169,7 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 // Snapshot staging evaluates Source liveness separately at its frozen time.
 func (c *GraphCache[S, T]) matchesSnapshotAddBucket(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
 	row graphstore.EdgeRecoverySummary[S], bucket *weight, pending *pendingStoredEdgeReader[S, T],
-	adds map[EdgeContributionKey[S]]*StoredEdgeAddOwner[S, T],
+	adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T],
 ) (bool, error) {
 	if !bucket.cold || pending.base.store != c.storage || pending.base.key != row.Key ||
 		pending.generation != view.Generation || pending.lineage != view.Lineage() || pending.revision > view.Revision ||
@@ -192,11 +194,14 @@ func (c *GraphCache[S, T]) matchesSnapshotAddBucket(ctx context.Context, rows *g
 				return false, nil
 			}
 		}
-		add := adds[EdgeContributionKey[S]{Tail: row.Key.Tail, Head: row.Key.Head, ContribID: edit.ID.ContribID}]
-		if add == nil || !add.matches(edit) || add.buckets[0].header != row.Edge {
+		add, ok := adds[EdgeContributionKey[S]{Tail: row.Key.Tail, Head: row.Key.Head, ContribID: edit.ID.ContribID}]
+		if !ok || !add.owner.matches(edit) || !add.MatchesHeader(row.Edge) {
 			return false, nil
 		}
-		_, source, _ := add.SnapshotSource() // Shape checked on this cut above.
+		_, source, requestIndex := add.Source()
+		if edit.requestIndex != requestIndex {
+			return false, nil
+		}
 		change, found := bucket.changes[source.ID]
 		if edit.ID != source.ID || !edit.Source.Equal(source.Source) || edit.before != nil ||
 			!found || change.deleted || !change.source.Equal(source.Source) {

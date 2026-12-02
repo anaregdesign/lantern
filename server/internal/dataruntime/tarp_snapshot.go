@@ -17,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -75,7 +76,8 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	return s.runtime.graph.MatchesStorageGeneration(ctx, rows, view)
 }
 
-type snapshotAddOwners = map[graphcache.EdgeContributionKey[string]]*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
+type snapshotAddSource = graphcache.StoredEdgeAddSnapshotSource[string, *pb.Vertex]
+type snapshotAddOwners = map[graphcache.EdgeContributionKey[string]]snapshotAddSource
 
 // coveredSnapshotAddRepairs proves every applied fault belongs to an exact
 // peer frontier superseded by the proposed cut. Source-owning Adds
@@ -104,15 +106,12 @@ func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc
 				return nil, false
 			}
 			if !add.ownedRows.WALOnly() {
-				key, row, ok := add.ownedRows.SnapshotSource()
-				identity := graphcache.EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: row.ID.ContribID}
-				if !ok || sourceOwners[identity] != nil || !add.GraphMutation().GetOp().GetNoEndpointCreation() {
-					return nil, false
-				}
 				if sourceOwners == nil {
 					sourceOwners = make(snapshotAddOwners)
 				}
-				sourceOwners[identity] = add.ownedRows
+				if !add.collectSnapshotSources(sourceOwners) {
+					return nil, false
+				}
 			}
 			owners++
 		}
@@ -124,6 +123,73 @@ func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc
 		owners++ // The detached install owns the other accounted fault.
 	}
 	return sourceOwners, s.publicationFaultCount == owners
+}
+
+// collectSnapshotSources accounts for every original wire slot of a graph
+// effect. An accepted born-expired Add or a rejected/omitted slot can lack
+// physical rows, so the whole operation is ineligible even if other rows
+// have exact Source proofs.
+func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) bool {
+	m := e.GraphMutation()
+	op := m.GetOp()
+	if !op.GetNoEndpointCreation() {
+		return false
+	}
+	count := e.ownedRows.SnapshotSourceCount()
+	var edges []*pb.Edge
+	var ids [][]byte
+	switch arm := op.GetOp().(type) {
+	case *pb.MutationOp_AddEdge:
+		edges, ids = []*pb.Edge{arm.AddEdge.GetEdge()}, [][]byte{arm.AddEdge.GetContribId()}
+	case *pb.MutationOp_AddEdges:
+		edges, ids = arm.AddEdges.GetEdges(), arm.AddEdges.GetContribIds()
+	}
+	if count == 0 || len(edges) != count || len(e.AcceptedIndexes) != count ||
+		len(ids) > count || count > 1 && len(ids) != count {
+		return false
+	}
+	for i, index := range e.AcceptedIndexes {
+		if index != uint32(i) {
+			return false
+		}
+	}
+	stamp := hlcFromProto(m.GetHlc())
+	for i := range count {
+		proof, ok := e.ownedRows.SnapshotSource(i)
+		if !ok {
+			return false
+		}
+		key, row, index := proof.Source()
+		if uint(index) >= uint(count) {
+			return false
+		}
+		edge := edges[index]
+		id := graphcache.ContribID{}
+		if index < len(ids) {
+			raw := ids[index]
+			if len(raw) != 0 && len(raw) != len(id) {
+				return false
+			}
+			id = contribIDFromBytes(raw)
+		}
+		if id.IsZero() {
+			if count != 1 {
+				return false
+			}
+			id = contribIDFor(m.GetOrigin(), m.GetSeq(), uint16(index))
+		}
+		want := graphstore.Source{HLC: stamp, Weight: edge.GetWeight(), Expiration: prototime.Expiration(edge.GetExpiration())}
+		if edge == nil || key.Tail != edge.GetTail() || key.Head != edge.GetHead() ||
+			row.ID.ContribID != id || !row.Source.Equal(want) {
+			return false
+		}
+		identity := graphcache.EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: id}
+		if _, duplicate := dst[identity]; duplicate {
+			return false
+		}
+		dst[identity] = proof
+	}
+	return true
 }
 
 type preparedTarpGraphSnapshot struct {
@@ -269,11 +335,11 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 	return err
 }
 
-func verifySnapshotPendingSource(ctx context.Context, snap *tarp.Snapshot, generation uint64, owner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex], at time.Time) error {
-	key, want, ok := owner.SnapshotSource()
-	if !ok || at.IsZero() {
+func verifySnapshotPendingSource(ctx context.Context, snap *tarp.Snapshot, generation uint64, owner snapshotAddSource, at time.Time) error {
+	if at.IsZero() {
 		return publicationGapError()
 	}
+	key, want, _ := owner.Source()
 	rows, err := diskRows()
 	if err != nil {
 		return err
@@ -286,7 +352,7 @@ func verifySnapshotPendingSource(ctx context.Context, snap *tarp.Snapshot, gener
 		return publicationGapError()
 	}
 	if !cache.IsLiveAt(want.Source.Expiration, at) {
-		if !owner.MatchesSnapshotSourceHeader(header) {
+		if !owner.MatchesHeader(header) {
 			return publicationGapError()
 		}
 		absent, err := rows.SourceAbsentAtOrder(ctx, snap, generation, key, want.ID, want.Source.HLC)
