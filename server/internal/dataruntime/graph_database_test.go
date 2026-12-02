@@ -104,7 +104,11 @@ func TestRestoreGraphStorageCommitsExpiryAfterRuntimeIdentityCheck(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer old.Close()
+		defer func() {
+			if err := old.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
 		original, found, err := rows.GetVertexMetadata(old.Snapshot, old.Generation, key)
 		if err != nil || !found || original.HLC == (hlc.Timestamp{}) || !original.Expiration.Equal(deadline) {
 			t.Fatalf("expected the elapsed stamped Vertex before certification: %+v/%t/%v", original, found, err)

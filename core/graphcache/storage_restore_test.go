@@ -58,7 +58,11 @@ func TestServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	now := at
 	graph := NewGraphCacheWithStaging[string, string](time.Hour)
 	graph.applicationClock = func() time.Time { return now }
