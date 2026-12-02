@@ -69,7 +69,16 @@ func TestDeleteVerticesByPrefix_StoredCutFiltersAndPublishesExactOrderedVictims(
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, err := svc.DeleteVerticesByPrefix(graphcache.WithQueryView(ctx, admitted), &pb.DeleteVerticesByPrefixRequest{Prefix: "p:", Limit: 20})
+	scoped := graphcache.WithQueryView(ctx, admitted)
+	count, err := svc.CountVerticesByPrefix(scoped, &pb.CountVerticesByPrefixRequest{Prefix: "p:"})
+	if err != nil || count.GetCount() != 3 {
+		t.Fatalf("prefix Count = %v, %v", count, err)
+	}
+	dryRun, err := svc.DeleteVerticesByPrefix(scoped, &pb.DeleteVerticesByPrefixRequest{Prefix: "p:", Limit: 20, DryRun: true})
+	if err != nil || dryRun.GetDeleted() != 2 || runtime.GraphStore().CommittedRevision() != old.Revision {
+		t.Fatalf("prefix Delete dry run changed the cut or returned the wrong count: %v, %v", dryRun, err)
+	}
+	reply, err := svc.DeleteVerticesByPrefix(scoped, &pb.DeleteVerticesByPrefixRequest{Prefix: "p:", Limit: 20})
 	if err != nil || reply.GetDeleted() != 2 {
 		t.Fatalf("prefix Delete = %v, %v", reply, err)
 	}
