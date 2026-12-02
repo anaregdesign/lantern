@@ -194,14 +194,13 @@ func TestStagedVertexCausalUsageAfterStorageAbortAndRecovery(t *testing.T) {
 	newStamp := hlc.Timestamp{WallNs: 20}
 	newDeadline := now.Add(time.Hour)
 	// Keep the scalar count but withhold the elapsed Vertex's mirrored HLC
-	// for this rejected admission. The exact cut still owns its slot.
+	// during both rejection and publication. The exact cut owns its slot.
 	delete(c.vertexHLC, elapsed)
 	tx, err := c.BeginVertexDeleteContext(ctx, []string{renewed, barrier, elapsed, added, added, "rejected"}, newStamp, newDeadline)
 	if tx != nil {
 		tx.Abort()
 		t.Fatal("distinct new keys did not exceed the capacity")
 	}
-	c.vertexHLC[elapsed] = oldStamp
 	var capacityErr *CausalMetadataCapacityError
 	if !errors.As(err, &capacityErr) || capacityErr.Current != 3 || capacityErr.Requested != 2 {
 		t.Fatalf("capacity error with physically retained elapsed Vertex and D4 = %v", err)
@@ -236,6 +235,9 @@ func TestStagedVertexCausalUsageAfterStorageAbortAndRecovery(t *testing.T) {
 		t.Fatalf("staged storage failure = %v, want %v", err, rejected)
 	}
 	tx.Abort()
+	if _, mirrored := c.vertexHLC[elapsed]; mirrored {
+		t.Fatal("abort unexpectedly materialized the committed watermark")
+	}
 	if got := c.CausalMetadataStats(); got != before {
 		t.Fatalf("causal usage after abort = %+v, want %+v", got, before)
 	}

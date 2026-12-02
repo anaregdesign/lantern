@@ -281,7 +281,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			}
 		}
 		pendingStage = stage
-		stage.applyPutLocked(items, applied, outcomes, ts)
+		stage.applyPutLocked(items, applied, outcomes, ts, before)
 		if mixed != nil {
 			mixed.edgeStage.applyOnlyEdgesLocked()
 			if err := mixed.checkBudget(); err != nil {
@@ -527,7 +527,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, err
 		}
 		pendingStage = stage
-		stage.applyDeleteLocked(keys, acceptedIndexes, ts, expiration)
+		stage.applyDeleteLocked(keys, acceptedIndexes, ts, expiration, before)
 		lockState = 0
 		return &VertexDeleteTransaction[S, T]{
 			stage:  stage,
