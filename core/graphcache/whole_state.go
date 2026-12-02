@@ -112,6 +112,10 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}
+	if replacement.ChangesVertexMembership() && (!base.reuseVertexMembershipDescriptors || c.hasVertexDictionaryRefs()) {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
 	var renew func()
 	if changes := replacement.ExpirationChanges(); changes != nil {
 		commit, ok := c.vertices.PrepareColdExpirationChanges(changes)
@@ -126,16 +130,39 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 		for addition := range additions {
 			_, _, present, _ := c.vertices.PeekResident(addition.Key)
 			_, shared := c.dict.lookup(addition.Key)
-			if present || shared || c.vertexHasFloorsLocked(addition.Key) || c.hasVertexDictionaryRefs() {
+			if present || shared || c.vertexHasFloorsLocked(addition.Key) {
 				stage.Abort()
 				return nil, graphstore.ErrGenerationChanged
 			}
 		}
 	}
-	if renew != nil || additions != nil {
+	removals := replacement.VertexRemovals()
+	if removals != nil {
+		for removal := range removals {
+			_, expiration, present, cold := c.vertices.PeekResident(removal.Key)
+			_, shared := c.dict.lookup(removal.Key)
+			if !present || !cold || !expiration.Equal(removal.Expiration) || shared || c.vertexHasFloorsLocked(removal.Key) {
+				stage.Abort()
+				return nil, graphstore.ErrGenerationChanged
+			}
+		}
+	}
+	if renew != nil || additions != nil || removals != nil {
 		stage.commitDescriptors = func() {
 			if renew != nil {
 				renew()
+			}
+			if removals != nil {
+				for removal := range removals {
+					c.deleteVertexStoragePreindexedLocked(removal.Key)
+					if removal.Tombstone == (graphstore.Floor{}) {
+						c.updateVertexCausalIdentityLocked(removal.Key, removal.Clocked, false)
+					} else {
+						c.installVertexTombstoneLocked(removal.Key, tombstoneEntry{
+							ts: removal.Tombstone.HLC, expiration: removal.Tombstone.Expiration,
+						}, removal.Clocked)
+					}
+				}
 			}
 			if additions != nil {
 				for addition := range additions {
