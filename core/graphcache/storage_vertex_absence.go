@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -93,16 +94,23 @@ func (tx *VertexPutTransaction[S, T]) OwnRejectedPutEffects(ctx context.Context,
 	return owner.lineage, owner, nil
 }
 
-// OwnRejectedTombstone transfers an already-applied singleton Delete to its
-// WAL owner after an admitted, definitely rejected append. The caller owns
-// the serving publication gate and this stage's locks until it commits.
-func (tx *VertexDeleteTransaction[S, T]) OwnRejectedTombstone(ctx context.Context, key S, floor graphstore.Floor) (*StoredVertexAbsence[S, T], error) {
-	if tx == nil || tx.closed || tx.terminal == nil || len(tx.stage.keys) != 1 || tx.stage.keys[0] != key ||
-		tx.terminal.floor.HLC != floor.HLC || !tx.terminal.floor.Expiration.Equal(floor.Expiration) ||
-		!tx.stage.cache.vertexTombstoneEdits[key].matchesFloor(floor) {
+// OwnRejectedTombstones transfers the accepted applied D4 postimages of
+// an admitted, definitely rejected Delete to its original WAL. Keys are the
+// unique accepted wire keys, in first-appearance order. The caller owns the
+// serving publication gate and this stage's locks until it commits.
+func (tx *VertexDeleteTransaction[S, T]) OwnRejectedTombstones(ctx context.Context, keys []S, floor graphstore.Floor) (*StoredVertexAbsence[S, T], error) {
+	if tx == nil || tx.closed || tx.terminal == nil || !slices.Equal(tx.stage.keys, keys) ||
+		floor.Expiration.IsZero() || tx.terminal.floor.HLC != floor.HLC || !tx.terminal.floor.Expiration.Equal(floor.Expiration) {
 		return nil, nil
 	}
-	return tx.stage.ownRejectedVertexTerminal(ctx, tx.terminal, []int{0})
+	terminal := make([]int, len(keys))
+	for i, key := range keys {
+		if !tx.stage.cache.vertexTombstoneEdits[key].matchesFloor(floor) {
+			return nil, nil
+		}
+		terminal[i] = i
+	}
+	return tx.stage.ownRejectedVertexTerminal(ctx, tx.terminal, terminal)
 }
 
 func (s *stagedVertexMutation[S, T]) ownRejectedVertexTerminal(ctx context.Context, candidate *storedVertexTerminalPreimage, terminal []int) (*StoredVertexAbsence[S, T], error) {
@@ -112,7 +120,8 @@ func (s *stagedVertexMutation[S, T]) ownRejectedVertexTerminal(ctx context.Conte
 	}
 	for _, i := range terminal {
 		key := s.keys[i]
-		if _, _, present, _ := c.vertices.PeekResident(key); present || !s.ownsVertexRemoval(key) || !candidate.before[i].present {
+		if _, _, present, _ := c.vertices.PeekResident(key); present || !s.ownsVertexRemoval(key) ||
+			candidate.floor.Expiration.IsZero() && !candidate.before[i].present {
 			return nil, nil
 		}
 	}

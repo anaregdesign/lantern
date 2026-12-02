@@ -572,23 +572,35 @@ func bindRejectedLocalVertexPutEffects(ctx context.Context, stage *graphcache.Ve
 }
 
 func bindRejectedLocalVertexTombstone(ctx context.Context, stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex], effect *graphDeleteEffectEnvelope) error {
-	keys := effect.Mutation.GetOp().GetDeleteVertices().GetKeys()
-	if len(keys) != 1 || len(effect.AcceptedIndexes) != 1 || effect.AcceptedIndexes[0] != 0 ||
-		effect.Mutation.GetTombstoneExpiration() == nil {
+	original := effect.Mutation.GetOp().GetDeleteVertices().GetKeys()
+	if len(effect.AcceptedIndexes) == 0 || effect.Mutation.GetTombstoneExpiration() == nil {
 		return nil
+	}
+	keys := make([]string, 0, len(effect.AcceptedIndexes))
+	seen := make(map[string]struct{}, len(effect.AcceptedIndexes))
+	for _, index := range effect.AcceptedIndexes {
+		if uint64(index) >= uint64(len(original)) {
+			return nil
+		}
+		key := original[index]
+		if _, exists := seen[key]; !exists {
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+		}
 	}
 	floor := graphstore.Floor{
 		HLC:        hlcFromProto(effect.Mutation.GetHlc()),
 		Expiration: effect.Mutation.GetTombstoneExpiration().AsTime(),
 	}
-	absence, err := stage.OwnRejectedTombstone(ctx, keys[0], floor)
+	absence, err := stage.OwnRejectedTombstones(ctx, keys, floor)
 	if err != nil || absence == nil {
 		return err
 	}
-	effect.ownedVertices = &storedVertexEffects{
-		stamp: floor.HLC, tombstoneExpiration: floor.Expiration,
-		items: []storedVertexEffect{{key: keys[0]}}, absence: absence,
+	items := make([]storedVertexEffect, 0, len(keys))
+	for _, key := range keys {
+		items = append(items, storedVertexEffect{key: key})
 	}
+	effect.ownedVertices = &storedVertexEffects{stamp: floor.HLC, tombstoneExpiration: floor.Expiration, items: items, absence: absence}
 	return nil
 }
 

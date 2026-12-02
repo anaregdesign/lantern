@@ -72,15 +72,15 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 					t.Fatal(err)
 				}
 				defer tx.Abort()
-				if owner, err := tx.OwnRejectedTombstone(ctx, key, graphstore.Floor{HLC: before.HLC, Expiration: post.Expiration}); owner != nil || err != nil {
+				if owner, err := tx.OwnRejectedTombstones(ctx, keys.Vertices, graphstore.Floor{HLC: before.HLC, Expiration: post.Expiration}); owner != nil || err != nil {
 					t.Fatalf("an older D4 acquired ownership: %v/%v", owner, err)
 				}
 				canceled, cancel := context.WithCancel(ctx)
 				cancel()
-				if owner, err := tx.OwnRejectedTombstone(canceled, key, post); owner != nil || !errors.Is(err, context.Canceled) {
+				if owner, err := tx.OwnRejectedTombstones(canceled, keys.Vertices, post); owner != nil || !errors.Is(err, context.Canceled) {
 					t.Fatalf("canceled handoff = %v/%v", owner, err)
 				}
-				owner, err = tx.OwnRejectedTombstone(ctx, key, post)
+				owner, err = tx.OwnRejectedTombstones(ctx, keys.Vertices, post)
 				if err != nil {
 					t.Fatal(err)
 				}

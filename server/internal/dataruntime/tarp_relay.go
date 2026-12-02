@@ -263,6 +263,9 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		case staged == nil:
 			staged = vertexWrite
 		case localVertex != nil && localVertex.repairing:
+			if effect, ok := entry.Op.(*graphDeleteEffectEnvelope); ok && r.receiptPolicy == nil && vertexOwner.absence != nil {
+				keys = graphOnlyDeleteStorageKeys(keys, effect)
+			}
 			repair := *localVertex
 			repair.StorageRowWriter = vertexWrite
 			staged = &repair

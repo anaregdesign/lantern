@@ -484,7 +484,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 
 		var cut storedVertexCut
 		var capture *storedVertexCut
-		if strict && !appliedView && !expiration.IsZero() && len(keys) == 1 && c.supportsStagedVertexTerminalLocked() {
+		if strict && !appliedView && !expiration.IsZero() && c.supportsStagedVertexTerminalLocked() {
 			capture = &cut
 		}
 		before, err := c.vertexStagePreimagesLocked(ctx, keys, appliedView, capture)
