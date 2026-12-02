@@ -63,17 +63,7 @@ func hasIncomingEdgeIndex(snap *tarp.Snapshot, gen uint64) (bool, error) {
 // and use the primary rows to evaluate Edge liveness.
 func (r *Rows[K, V]) IncomingEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, head K) iter.Seq2[EdgeKey[K], error] {
 	return func(yield func(EdgeKey[K], error) bool) {
-		h, err := header(gen, incomingEdgeFamily)
-		if err != nil {
-			yield(EdgeKey[K]{}, err)
-			return
-		}
-		encoded, err := r.encodeKey(head)
-		if err != nil {
-			yield(EdgeKey[K]{}, err)
-			return
-		}
-		prefix, err := vertexTupleCodec.Encode(vertexTuple{h, encoded})
+		prefix, err := r.vertexKey(gen, incomingEdgeFamily, head)
 		if err != nil {
 			yield(EdgeKey[K]{}, err)
 			return
