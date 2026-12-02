@@ -202,7 +202,13 @@ func (c *GraphCache[S, T]) vertexWriteAllowedLockedAt(key S, ts hlc.Timestamp, n
 }
 
 func (c *GraphCache[S, T]) recordVertexHLCLocked(key S, ts hlc.Timestamp) {
-	_, wasClocked := c.vertexHLC[key]
+	c.recordVertexHLCWithKnownClockLocked(key, ts, false)
+}
+
+func (c *GraphCache[S, T]) recordVertexHLCWithKnownClockLocked(key S, ts hlc.Timestamp, wasClocked bool) {
+	if !wasClocked {
+		_, wasClocked = c.vertexHLC[key]
+	}
 	clocked := ts != (hlc.Timestamp{})
 	if clocked {
 		if c.vertexHLC == nil {

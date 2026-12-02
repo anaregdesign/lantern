@@ -378,3 +378,97 @@ func TestOwnedVertexDeleteMovesPinnedColdWatermarkToD4(t *testing.T) {
 		t.Fatalf("unrelated warm effect reached disk: present=%t err=%v", ok, err)
 	}
 }
+
+func TestOwnedPeerVertexPutsPlanAllSlotsFromPinnedPreimages(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	deadline := now.Add(time.Hour)
+	old, pending, incoming, newer := hlc.Timestamp{WallNs: 10}, hlc.Timestamp{WallNs: 20}, hlc.Timestamp{WallNs: 30}, hlc.Timestamp{WallNs: 40}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for key, stamp := range map[string]hlc.Timestamp{"clocked": old, "ahead": newer, "implicit": {}, "barriered": old, "owner": old} {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key, HLC: stamp, Expiration: deadline}); err != nil {
+				return err
+			}
+		}
+		return rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "d4"}, graphstore.Floor{HLC: newer, Expiration: deadline})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cut, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cut.Close()
+	c := NewGraphCacheWithStaging[string, string](0)
+	c.applicationClock = func() time.Time { return now }
+	if err := c.RestoreStorage(ctx, rows, cut); err != nil {
+		t.Fatal(err)
+	}
+	if !c.PutVertexWithExpirationHLC("owner", "unacknowledged", deadline, pending) ||
+		!c.PutVertexWithExpirationHLC("warm-ahead", "pending newer", deadline, newer) {
+		t.Fatal("failed to apply warm pending values")
+	}
+	// Keep the counted identities and elide only redundant acknowledged clocks.
+	for _, key := range []string{"clocked", "ahead", "barriered"} {
+		delete(c.vertexHLC, key)
+	}
+	origStats := c.CausalMetadataStats()
+	owners := map[string]StoredVertexPutWitness[string]{"owner": {
+		Stamp: pending, Expiration: deadline, Matches: func(value string) bool { return value == "unacknowledged" },
+	}}
+	items := []VertexItem[string, string]{
+		{Key: "ahead", Value: "superseded on disk", Expiration: deadline},
+		{Key: "clocked", Value: "first", Expiration: deadline},
+		{Key: "owner", Value: "peer", Expiration: deadline},
+		{Key: "clocked", Value: "last", Expiration: deadline},
+		{Key: "d4", Value: "superseded by D4", Expiration: deadline},
+		{Key: "implicit", Value: "first clock", Expiration: deadline},
+		{Key: "implicit", Value: "clocked now", Expiration: deadline},
+		{Key: "warm-ahead", Value: "superseded by warm", Expiration: deadline},
+	}
+	checkRefusal := func(input []VertexItem[string, string], ts hlc.Timestamp, witnessed map[string]StoredVertexPutWitness[string], want error) {
+		t.Helper()
+		if _, final, err := c.ApplyStoredReplicatedVertexPuts(ctx, input, ts, cut.Lineage(), witnessed); final != nil || !errors.Is(err, want) {
+			t.Fatalf("refusal for %v = %v/%v, want %v", input, final, err, want)
+		}
+		if _, _, present, cold := c.vertices.PeekResident("clocked"); !present || !cold || c.CausalMetadataStats() != origStats {
+			t.Fatal("refusal partially applied accepted slots")
+		}
+	}
+	checkRefusal(items, incoming, nil, ErrStoredVertexPutPreimage)
+	checkRefusal(items[1:2], old, nil, ErrStoredVertexPutPreimage)
+	expired := append([]VertexItem[string, string](nil), items...)
+	expired[2].Expiration = now
+	checkRefusal(expired, incoming, owners, ErrReplicatedVertexPutExpired)
+
+	outcomes, final, err := c.ApplyStoredReplicatedVertexPuts(ctx, items, incoming, cut.Lineage(), owners)
+	live, oldResult := PutOutcomeAppliedAndLive, PutOutcomeSuperseded
+	if err != nil || !slices.Equal(outcomes, []PutOutcome{oldResult, live, live, live, oldResult, live, live, oldResult}) || !slices.Equal(final, []int{2, 3, 6}) {
+		t.Fatalf("peer Put outcomes=%v final=%v err=%v", outcomes, final, err)
+	}
+	for key, want := range map[string]string{"clocked": "last", "ahead": "ahead", "owner": "peer", "warm-ahead": "pending newer", "implicit": "clocked now"} {
+		if got, found, err := c.ReadVertex(key); err != nil || !found || got != want {
+			t.Fatalf("applied %q = %q/%t/%v, want %q", key, got, found, err, want)
+		}
+	}
+	if stats := c.CausalMetadataStats(); stats.VertexEntries != origStats.VertexEntries+1 {
+		t.Fatalf("Put incorrectly counted existing cold identity: %+v, was %+v", stats, origStats)
+	}
+
+	outcomes, final, err = c.ApplyStoredReplicatedVertexPuts(ctx, []VertexItem[string, string]{{Key: "barriered", CausalBarrier: true}}, incoming, cut.Lineage(), nil)
+	if err != nil || !slices.Equal(outcomes, []PutOutcome{PutOutcomeExpired}) || !slices.Equal(final, []int{0}) || c.vertexCausalBarriers["barriered"] != incoming {
+		t.Fatalf("peer barrier outcomes=%v final=%v floor=%v err=%v", outcomes, final, c.vertexCausalBarriers["barriered"], err)
+	}
+	if stats := c.CausalMetadataStats(); stats.VertexEntries != origStats.VertexEntries+1 {
+		t.Fatalf("barrier incorrectly counted existing cold identity: %+v, was %+v", stats, origStats)
+	}
+}

@@ -219,7 +219,7 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 		n, _ = c.deleteVerticesLocked(accepted, false)
 	}
 	for _, k := range accepted {
-		if before != nil && before[k].coldDeleteClock {
+		if before != nil && before[k].coldClocked {
 			// The exact owned preimage is floor-free and its HLC is
 			// strictly older than this nonzero Delete. Transfer the counted
 			// identity to D4, including on repeated request positions.

@@ -849,7 +849,7 @@ func (c *GraphCache[S, T]) ApplyReplicatedLiveVertexPut(item VertexItem[S, T], t
 	return outcomes[0], err
 }
 
-func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T], ts hlc.Timestamp, mode vertexPutHLCMode, outcomes []PutOutcome, readBefore vertexPreimageReader[S], admission *WriteAdmission, authorizeFinal func([]int) error) (rejected int, err error) {
+func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T], ts hlc.Timestamp, mode vertexPutHLCMode, outcomes []PutOutcome, readBefore vertexPreimageReader[S], admission *WriteAdmission, authorizeFinal func([]int, map[S]storedVertexBefore) error) (rejected int, err error) {
 	if len(items) == 0 {
 		return 0, nil
 	}
@@ -924,7 +924,7 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 			}
 		}
 		if authorizeFinal != nil && len(final) != 0 {
-			if err := authorizeFinal(final); err != nil {
+			if err := authorizeFinal(final, before); err != nil {
 				if c.searchIndex != nil {
 					c.searchCommitMu.Unlock()
 				}
@@ -954,13 +954,14 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 		}
 		for _, i := range accepted {
 			item := items[i]
+			coldClocked := authorizeFinal != nil && before[item.Key].coldClocked
 			if vertexItemLiveAt(item, applicationTime) {
 				c.upsertVertexStorageLocked(item.Key, item.Value, item.Expiration)
-				c.recordVertexHLCLocked(item.Key, ts)
+				c.recordVertexHLCWithKnownClockLocked(item.Key, ts, coldClocked)
 				c.clearVertexCausalBarrierLocked(item.Key)
 			} else {
 				c.deleteVertexStoragePreindexedLocked(item.Key)
-				c.recordVertexCausalBarrierLocked(item.Key, ts)
+				c.recordVertexCausalBarrierWithIdentityLocked(item.Key, ts, coldClocked)
 				c.clearVertexHLCLocked(item.Key)
 			}
 			c.clearVertexTombstoneLocked(item.Key)
