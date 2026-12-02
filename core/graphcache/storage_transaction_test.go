@@ -246,3 +246,130 @@ func TestStagedVertexWALOwnsOnlyFinalAcceptedRemovals(t *testing.T) {
 	remove.Commit()
 	check(false, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "missing"}, stamp)
 }
+
+func TestFiniteVertexPublicationReleasesOnlySelectedIsolatedDescriptors(t *testing.T) {
+	ctx := t.Context()
+	node := hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, t.TempDir(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	deadline := at.Add(time.Hour)
+	original := graphstore.Vertex[string]{Value: "original", Expiration: deadline, HLC: hlc.Timestamp{WallNs: 1, NodeID: node}}
+	edge := graphstore.EdgeKey[string]{Tail: "incident", Head: "head"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range []string{"pending", edge.Tail, edge.Head} {
+			if err := rows.PutVertex(w, gen, key, original); err != nil {
+				return err
+			}
+		}
+		source := graphstore.Source{Weight: 2, HLC: original.HLC}
+		return putTestResetEdge(rows, w, gen, edge, graphstore.Edge{HLC: original.HLC}, source)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](0)
+	c.applicationClock = func() time.Time { return at }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return c.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	publish := func(stage StorageRowWriter[string, string], keys StorageKeys[string], reject error) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return errors.Join(stage.StoreRows(ctx, rows, snap, w, gen, keys), reject)
+		})
+	}
+	stamp := hlc.Timestamp{WallNs: 2, NodeID: node}
+	selectedDeadline := deadline.Add(time.Hour)
+	pending := VertexItem[string, string]{Key: "pending", Value: "repair", Expiration: selectedDeadline}
+	pendingKeys := StorageKeys[string]{Vertices: []string{pending.Key}}
+	rejected, err := c.BeginVertexPut([]VertexItem[string, string]{pending}, stamp, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rejected.Abort()
+	refusal := errors.New("refuse original WAL")
+	if err := publish(rejected, pendingKeys, refusal); !errors.Is(err, refusal) {
+		t.Fatalf("original WAL refusal = %v", err)
+	}
+	rejected.Commit()
+	assertWarmPending := func() {
+		t.Helper()
+		value, expiry, present, cold := c.vertices.PeekResident(pending.Key)
+		if !present || cold || value != pending.Value || !expiry.Equal(pending.Expiration) || c.vertexHLC[pending.Key] != stamp {
+			t.Fatalf("pending postimage lost exact warm ownership: %s/%v/%t/%t", value, expiry, present, cold)
+		}
+	}
+	assertWarmPending()
+
+	items := []VertexItem[string, string]{
+		{Key: "new", Value: "isolated WAL", Expiration: selectedDeadline},
+		{Key: edge.Tail, Value: "incident WAL", Expiration: selectedDeadline},
+	}
+	tx, err := c.BeginVertexPut(items, stamp, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Abort()
+	if err := publish(tx, StorageKeys[string]{Vertices: []string{items[0].Key, items[1].Key}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tx.StorageVerticesPublished(StorageKeys[string]{Vertices: []string{items[0].Key, items[1].Key, pending.Key}})
+	tx.Commit()
+	assertWarmPending()
+	if _, _, present, _ := c.vertices.PeekResident(items[0].Key); present {
+		t.Fatal("selected isolated Vertex retained a descriptor")
+	}
+	if _, expiry, present, cold := c.vertices.PeekResident(edge.Tail); !present || !cold || !expiry.Equal(selectedDeadline) {
+		t.Fatalf("selected incident Vertex lost its exact cold descriptor: %v/%t/%t", expiry, present, cold)
+	}
+
+	if err := publish(c, pendingKeys, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.StorageLiveVertexPutPublished(pending.Key, stamp, pending.Expiration, func(value string) bool { return value == "other operation" })
+	assertWarmPending()
+	c.StorageLiveVertexPutPublished(pending.Key, stamp, pending.Expiration, func(value string) bool { return value == pending.Value })
+	if _, _, present, _ := c.vertices.PeekResident(pending.Key); present ||
+		c.VertexCount() != 4 || c.vertices.Count() != 2 || c.VertexHLCCount() != 0 || c.CausalMetadataStats().VertexEntries != 4 {
+		t.Fatalf("exact WAL left mismatched applied ownership: present=%t count=%d slots=%d clocks=%d causal=%+v",
+			present, c.VertexCount(), c.vertices.Count(), c.VertexHLCCount(), c.CausalMetadataStats())
+	}
+
+	if value, found, err := rows.GetVertex(old.Snapshot, old.Generation, pending.Key); err != nil || !found || value != original {
+		t.Fatalf("old pin changed: %+v/%t/%v", value, found, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for _, item := range append(items, pending) {
+			value, found, err := rows.GetVertex(view.Snapshot, view.Generation, item.Key)
+			if err != nil || !found || value.Value != item.Value || !value.Expiration.Equal(item.Expiration) || value.HLC != stamp {
+				t.Fatalf("selected primary %q = %+v/%t/%v", item.Key, value, found, err)
+			}
+			meta, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, item.Key)
+			if err != nil || !found || !meta.Expiration.Equal(item.Expiration) || meta.HLC != stamp {
+				t.Fatalf("selected projection %q = %+v/%t/%v", item.Key, meta, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

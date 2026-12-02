@@ -54,7 +54,7 @@ func (c *GraphCache[S, T]) appliedVertexSlotFromResidentLocked(key S, value T, e
 
 // Read the physical pair for an eligible missing descriptor. Callers first
 // resolve the resident slot and pending absence, then keep this cut pinned.
-func (c *GraphCache[S, T]) readOmittedVertexLocked(cut *graphstore.ReadView, key S, before *storedVertexBefore) (graphstore.Vertex[[]byte], bool, error) {
+func (c *GraphCache[S, T]) readOmittedVertexLocked(cut *graphstore.ReadView, key S, before *storedVertexBefore, allowFinite bool) (graphstore.Vertex[[]byte], bool, error) {
 	if cut == nil || cut.Database() != c.storage.db {
 		return graphstore.Vertex[[]byte]{}, false, graphstore.ErrGenerationChanged
 	}
@@ -73,16 +73,21 @@ func (c *GraphCache[S, T]) readOmittedVertexLocked(cut *graphstore.ReadView, key
 	if err != nil || !present {
 		return vertex, present, err
 	}
-	if !c.permanentIsolatedVertexLocked(key, meta.Expiration) {
+	if !c.canOmitVertexDescriptorLocked(key, meta.Expiration, allowFinite) {
 		return graphstore.Vertex[[]byte]{}, false, fmt.Errorf("%w: ineligible omitted Vertex descriptor", graphstore.ErrInvalidRow)
 	}
 	return vertex, true, nil
 }
 
 func (c *GraphCache[S, T]) permanentIsolatedVertexLocked(key S, expiration time.Time) bool {
-	if !expiration.IsZero() {
-		return false
-	}
+	return c.canOmitVertexDescriptorLocked(key, expiration, false)
+}
+
+func (c *GraphCache[S, T]) canOmitVertexDescriptorLocked(key S, expiration time.Time, allowFinite bool) bool {
+	return (expiration.IsZero() || allowFinite) && c.isolatedVertexLocked(key)
+}
+
+func (c *GraphCache[S, T]) isolatedVertexLocked(key S) bool {
 	_, incident := c.dict.lookup(key)
 	return !incident
 }
@@ -126,7 +131,7 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 		slot := c.appliedVertexSlotLocked(key)
 		_, barrierEdited := c.vertexBarrierEdits[key]
 		_, tombstoneEdited := c.vertexTombstoneEdits[key]
-		_, tombstoneRetained := c.vertexTombstoneRetention[key]
+		_, tombstoneRetained := c.vertexTombstoneDeadlines.deadline(key)
 		tombstoneNeedsCut := c.readsSettledVertexTombstones() && tombstoneRetained && !tombstoneEdited
 		if cut == nil && (slot.kind.requiresCut() || tombstoneNeedsCut || c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 && !barrierEdited) {
 			cut, err = c.storage.read()

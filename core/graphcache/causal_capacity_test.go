@@ -345,7 +345,7 @@ func TestCausalMetadataOldestDeadlineIsCached(t *testing.T) {
 	}
 
 	// Replacing the current minimum and clearing an unrelated kind must both
-	// update the cached O(1) status value while lazy heap entries remain safe.
+	// update the cached O(1) status value.
 	if _, err := c.DeleteVerticesHLCChecked(
 		[]string{"early"}, hlc.Timestamp{WallNs: 4}, base.Add(4*time.Hour),
 	); err != nil {
@@ -360,17 +360,16 @@ func TestCausalMetadataOldestDeadlineIsCached(t *testing.T) {
 		t.Fatalf("updated oldest deadlines = (%v, %v)", stats.OldestVertexRetentionDeadline, stats.OldestEdgeRetentionDeadline)
 	}
 
-	// Repeated renewal of one identity must compact stale heap entries rather
-	// than making the deadline index itself an unbounded retention surface.
-	for i := 0; i < 2*causalDeadlineCompactSlack; i++ {
+	// Renewal updates the existing deadline entry for that identity.
+	for i := range 2048 {
 		if _, err := c.DeleteVerticesHLCChecked(
 			[]string{"late"}, hlc.Timestamp{WallNs: int64(10 + i)}, base.Add(time.Duration(5+i)*time.Hour),
 		); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got, max := len(c.vertexTombstoneDeadlines), 2*len(c.vertexTombstones)+causalDeadlineCompactSlack; got > max {
-		t.Fatalf("deadline heap len = %d, want <= %d", got, max)
+	if got := c.vertexTombstoneDeadlines.Len(); got != 2 {
+		t.Fatalf("deadline heap len = %d, want 2", got)
 	}
 }
 
@@ -389,7 +388,7 @@ func TestSetCausalMetadataLimitsNormalizesNegativeToUnlimited(t *testing.T) {
 func TestCausalMetadataDeadlineHeapReleasesBackingStorage(t *testing.T) {
 	c := NewGraphCache[string, string](time.Hour)
 	base := time.Unix(1_000, 0).UTC()
-	const count = 2 * causalDeadlineCompactSlack
+	const count = 2048
 	for i := 0; i < count; i++ {
 		key := fmt.Sprintf("key-%05d", i)
 		if _, err := c.DeleteVerticesHLCChecked(
@@ -400,11 +399,12 @@ func TestCausalMetadataDeadlineHeapReleasesBackingStorage(t *testing.T) {
 	}
 	c.mu.Lock()
 	c.sweepExpiredTombstonesLocked(base.Add((count + 1) * time.Second))
-	gotLen, gotCap := len(c.vertexTombstoneDeadlines), cap(c.vertexTombstoneDeadlines)
+	gotLen, gotCap := c.vertexTombstoneDeadlines.Len(), cap(c.vertexTombstoneDeadlines.entries)
+	gotPositions := c.vertexTombstoneDeadlines.positions
 	gotBytes := c.vertexTombstoneDeadlineBytes
 	c.mu.Unlock()
-	if gotLen != 0 || gotCap != 0 || gotBytes != 0 {
-		t.Fatalf("drained deadline heap = len %d cap %d bytes %d, want 0/0/0", gotLen, gotCap, gotBytes)
+	if gotLen != 0 || gotCap != 0 || gotBytes != 0 || gotPositions != nil {
+		t.Fatalf("drained deadline heap = len %d cap %d bytes %d positions %v", gotLen, gotCap, gotBytes, gotPositions)
 	}
 }
 

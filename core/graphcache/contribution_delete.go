@@ -100,7 +100,7 @@ func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[
 		return false
 	}
 	c.edges.mu.Lock()
-	bucket := c.edges.tf[tailID][headID]
+	bucket := c.edges.tf[tailID].get(headID)
 	if bucket == nil {
 		c.edges.mu.Unlock()
 		return false
@@ -483,7 +483,7 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 			}
 		} else {
 			c.edges.mu.Lock()
-			c.edges.tf[plan.tailID][plan.headID] = plan.after
+			c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.after)
 			c.edges.mu.Unlock()
 		}
 	}

@@ -113,11 +113,11 @@ func (c *GraphCache[S, T]) visitStoredVerticesLocked(ctx context.Context, keys [
 				if pinErr != nil {
 					return c.storage.fence(pinErr)
 				}
-				raw, found, err := c.readOmittedVertexLocked(cut, key, nil)
+				raw, found, err := c.readOmittedVertexLocked(cut, key, nil, c.storage.omitsFiniteIsolatedVertices)
 				if err != nil {
 					return c.storage.fence(err)
 				}
-				if !found {
+				if !found || !cache.IsLiveAt(raw.Expiration, now) {
 					visit(key, zero, false)
 					continue
 				}
@@ -176,9 +176,7 @@ func (c *GraphCache[S, T]) GetEdgeDetails(keys []EdgeKey[S]) []EdgeDetail {
 		entry := edgeReadBucket[S]{key: key}
 		if tailID, headID, ok := c.edges.lookupIDs(key.Tail, key.Head); ok {
 			c.edges.mu.RLock()
-			if heads := c.edges.tf[tailID]; heads != nil {
-				entry.weight = heads[headID]
-			}
+			entry.weight = c.edges.tf[tailID].get(headID)
 			c.edges.mu.RUnlock()
 			if entry.weight != nil {
 				entry.tailID, entry.headID = tailID, headID

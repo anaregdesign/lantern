@@ -20,7 +20,7 @@ type ColdVertexSnapshotBase struct {
 	reuseDescriptors                  bool
 	reuseVertexReplacementDescriptors bool
 	reuseVertexMembershipDescriptors  bool
-	reusePermanentVertexPayloads      bool
+	reuseSparseColdProjection         bool
 	coveredAddReuse                   *CoveredSnapshotAddReuse
 	seedAdds                          func(graphstore.Writer, uint64, time.Time) error
 }
@@ -45,10 +45,10 @@ func (b *ColdVertexSnapshotBase) CanReuseVertexReplacementDescriptors(view *grap
 	return b.Matches(view) && b.reuseVertexReplacementDescriptors
 }
 
-// CanReusePermanentVertexPayloads accepts acknowledged resident and omitted
-// payloads. The caller must prove permanent-only replacements on the same cut.
-func (b *ColdVertexSnapshotBase) CanReusePermanentVertexPayloads(view *graphstore.ReadView) bool {
-	return b.Matches(view) && b.reusePermanentVertexPayloads
+// CanReuseSparseColdProjection certifies committed resident and omitted
+// payloads on this cut. Each publication still needs a supported change proof.
+func (b *ColdVertexSnapshotBase) CanReuseSparseColdProjection(view *graphstore.ReadView) bool {
+	return b.Matches(view) && b.reuseSparseColdProjection
 }
 
 // CanReuseVertexMembershipDescriptors reports whether the cold projection can
@@ -126,7 +126,7 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 		reuseDescriptors:                  reusable && len(adds) == 0,
 		reuseVertexReplacementDescriptors: coldPayloads && !sparse,
 		reuseVertexMembershipDescriptors:  !c.hasVertexDictionaryRefs(),
-		reusePermanentVertexPayloads:      coldPayloads && sparse,
+		reuseSparseColdProjection:         coldPayloads && sparse,
 	}
 	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
 		base.coveredAddReuse = &CoveredSnapshotAddReuse{
@@ -530,9 +530,10 @@ func (s *VertexGraphSnapshot[S, T]) Finish() error {
 }
 
 func (s *VertexGraphSnapshot[S, T]) sweepElapsedVertices() error {
-	return s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
+	return s.target.InspectBase(s.ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		recovery := s.rows.Recovery(staged)
 		gen := s.batch.ID()
+		var reclaimed time.Time
 		for entry, err := range recovery.ExpiredVertices(s.ctx, s.now) {
 			if err != nil {
 				return err
@@ -548,11 +549,21 @@ func (s *VertexGraphSnapshot[S, T]) sweepElapsedVertices() error {
 				}
 			}
 			s.batch.Check(s.rows.DeleteVertex(s.batch, gen, entry.Key))
+			if entry.Metadata.Expiration.After(reclaimed) {
+				reclaimed = entry.Metadata.Expiration
+			}
 			if err := s.batch.Err(); err != nil {
 				return err
 			}
 		}
-		return nil
+		if reclaimed.IsZero() {
+			return nil
+		}
+		// Incoming expired Puts are floors and implicit endpoints have
+		// live Source deadlines. Only physical rows left from Seed enter
+		// this sweep and advance the receiver's Search time floor.
+		s.batch.Check(graphstore.StageVertexExpiryWatermark(s.ctx, active.Snapshot, s.batch, gen, reclaimed))
+		return s.batch.Err()
 	})
 }
 

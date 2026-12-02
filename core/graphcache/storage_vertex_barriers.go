@@ -22,7 +22,7 @@ func (s *storageResidency[S, T]) readsSettledVertexBarriers() bool {
 }
 
 func (c *GraphCache[S, T]) readsSettledVertexTombstones() bool {
-	return c.vertexTombstoneRetention != nil && c.storage != nil &&
+	return c.vertexDeadlinesOwnMembership && c.storage != nil &&
 		!c.storage.graphSnapshotReplay && !c.storage.materializedVertexFloors.tombstones
 }
 
@@ -121,24 +121,26 @@ func (c *GraphCache[S, T]) trackVertexBarrierEditLocked(key S, stamp hlc.Timesta
 // Settled HLCs belong to the certified cut; touches can override either
 // presence or absence while their WAL is pending.
 func (c *GraphCache[S, T]) vertexTombstoneDeadlineLocked(key S) (time.Time, bool) {
-	if c.vertexTombstoneRetention != nil {
-		deadline, present := c.vertexTombstoneRetention[key]
-		return deadline, present
+	if c.vertexDeadlinesOwnMembership {
+		return c.vertexTombstoneDeadlines.deadline(key)
 	}
 	marker, present := c.vertexTombstones[key]
 	return marker.expiration, present
 }
 
 func (c *GraphCache[S, T]) vertexTombstoneCountLocked() int {
-	if c.vertexTombstoneRetention != nil {
-		return len(c.vertexTombstoneRetention)
+	if c.vertexDeadlinesOwnMembership {
+		return c.vertexTombstoneDeadlines.Len()
 	}
 	return len(c.vertexTombstones)
 }
 
 func (c *GraphCache[S, T]) rangeVertexTombstoneDeadlinesLocked(visit func(S, time.Time) bool) {
-	if c.vertexTombstoneRetention != nil {
-		for key, deadline := range c.vertexTombstoneRetention {
+	if c.vertexDeadlinesOwnMembership {
+		// Standalone reclamation can remove visited keys and move heap
+		// entries. Iterate the position map to keep unvisited keys stable.
+		for key := range c.vertexTombstoneDeadlines.positions {
+			deadline, _ := c.vertexTombstoneDeadlines.deadline(key)
 			if !visit(key, deadline) {
 				return
 			}
@@ -153,24 +155,21 @@ func (c *GraphCache[S, T]) rangeVertexTombstoneDeadlinesLocked(visit func(S, tim
 }
 
 func (c *GraphCache[S, T]) setVertexTombstoneProjectionLocked(key S, entry tombstoneEntry) {
-	if c.vertexTombstoneRetention != nil {
-		c.vertexTombstoneRetention[key] = entry.expiration
-	}
 	if !c.readsSettledVertexTombstones() {
 		if c.vertexTombstones == nil {
 			c.vertexTombstones = make(map[S]tombstoneEntry)
 		}
 		c.vertexTombstones[key] = entry
 	}
+	// The durable codec requires a finite D4 deadline. Direct Core writes
+	// can still carry an untimed applied floor before storage admission.
+	c.updateVertexTombstoneDeadlineLocked(key, entry.expiration, c.vertexDeadlinesOwnMembership || !entry.expiration.IsZero())
 }
 
 func (c *GraphCache[S, T]) dropVertexTombstoneProjectionLocked(key S) bool {
 	_, present := c.vertexTombstoneDeadlineLocked(key)
 	delete(c.vertexTombstones, key)
-	delete(c.vertexTombstoneRetention, key)
-	if present && c.vertexTombstoneRetention != nil && len(c.vertexTombstoneRetention) == 0 {
-		c.vertexTombstoneRetention = make(map[S]time.Time)
-	}
+	c.updateVertexTombstoneDeadlineLocked(key, time.Time{}, false)
 	return present
 }
 
@@ -181,11 +180,11 @@ func (c *GraphCache[S, T]) appliedVertexTombstoneFromCutLocked(view *graphstore.
 	if edit, changed := c.vertexTombstoneEdits[key]; changed {
 		return edit.floor(), nil
 	}
-	if len(c.vertexTombstoneRetention) == 0 {
+	if c.vertexTombstoneDeadlines.Len() == 0 {
 		return graphstore.Floor{}, nil
 	}
 	if view == nil {
-		if _, retained := c.vertexTombstoneRetention[key]; !retained {
+		if _, retained := c.vertexTombstoneDeadlines.deadline(key); !retained {
 			return graphstore.Floor{}, nil
 		}
 		return graphstore.Floor{}, c.storage.fence(graphstore.ErrGenerationChanged)
@@ -211,7 +210,7 @@ func (c *GraphCache[S, T]) appliedVertexTombstoneFromCommittedLocked(key S, floo
 }
 
 func (c *GraphCache[S, T]) matchesSettledVertexTombstoneLocked(key S, floor graphstore.Floor) bool {
-	deadline, retained := c.vertexTombstoneRetention[key]
+	deadline, retained := c.vertexTombstoneDeadlines.deadline(key)
 	return retained == (floor.HLC != (hlc.Timestamp{})) && deadline.Equal(floor.Expiration)
 }
 
@@ -396,7 +395,7 @@ func (c *GraphCache[S, T]) visitVertexTombstonesLocked(ctx context.Context, view
 		}
 		return ctx.Err()
 	}
-	count := len(c.vertexTombstoneRetention)
+	count := c.vertexTombstoneDeadlines.Len()
 	if count == 0 && view == nil {
 		return ctx.Err()
 	}

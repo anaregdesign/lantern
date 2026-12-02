@@ -50,8 +50,23 @@ var errPendingVertexPutRepair = errors.New("Vertex Put overlaps an unrepaired Ve
 func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, cut *pendingVertexPutCut) ([]graphcache.PutOutcome, *storedVertexEffects, error) {
 	if cut != nil {
 		graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
-		if graph == nil || graph != s.runtime.graph || graph.OmitsPermanentIsolatedVertices() {
+		if graph == nil || graph != s.runtime.graph {
 			return nil, nil, errPendingVertexPutRepair
+		}
+		if graph.OmitsPermanentIsolatedVertices() {
+			if !cut.oneLivePut || len(items) != 1 || !items[0].CausalBarrier {
+				return nil, nil, errPendingVertexPutRepair
+			}
+			key := items[0].Key
+			absence, err := graph.ApplyOwnedPeerVertexBarrierOverLivePut(ctx, key, ts, cut.lineage, cut.owners[key])
+			if errors.Is(err, graphcache.ErrStoredVertexPutPreimage) || errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+				return nil, nil, errPendingVertexPutRepair
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			owner := &storedVertexEffects{stamp: ts, lineage: cut.lineage, items: []storedVertexEffect{{key: key}}, absence: absence}
+			return []graphcache.PutOutcome{graphcache.PutOutcomeExpired}, owner, nil
 		}
 		outcomes, final, err := graph.ApplyStoredReplicatedVertexPuts(ctx, items, ts, cut.lineage, cut.owners)
 		if errors.Is(err, graphcache.ErrStoredVertexPutPreimage) {
@@ -809,8 +824,9 @@ func ownedVertexEffect(op mutationlog.MutationOp) *storedVertexEffects {
 }
 
 type pendingVertexPutCut struct {
-	lineage uint64
-	owners  map[string]graphcache.StoredVertexPutWitness[*pb.Vertex]
+	lineage    uint64
+	owners     map[string]graphcache.StoredVertexPutWitness[*pb.Vertex]
+	oneLivePut bool
 }
 
 // pendingVertexPutCut selects the latest pending postimage for each intersecting
@@ -871,7 +887,12 @@ func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer
 				return true
 			}
 			if cut == nil {
-				cut = &pendingVertexPutCut{lineage: owner.lineage, owners: make(map[string]graphcache.StoredVertexPutWitness[*pb.Vertex])}
+				cut = &pendingVertexPutCut{
+					lineage: owner.lineage, owners: make(map[string]graphcache.StoredVertexPutWitness[*pb.Vertex]),
+					oneLivePut: len(owner.items) == 1,
+				}
+			} else {
+				cut.oneLivePut = false
 			}
 			if previous, found := cut.owners[key]; !found || previous.Stamp.Less(owner.stamp) {
 				cut.owners[key] = graphcache.StoredVertexPutWitness[*pb.Vertex]{
@@ -885,6 +906,9 @@ func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer
 		return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
 	}
 	if len(olderKeys) != 0 {
+		if cut != nil {
+			cut.oneLivePut = false
+		}
 		keys := make([]string, 0, len(olderKeys))
 		for key := range olderKeys {
 			keys = append(keys, key)

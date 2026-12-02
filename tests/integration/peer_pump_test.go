@@ -5030,12 +5030,15 @@ func (t *observedSeededSnapshotTarget) InstallInitialGraphSnapshot(ctx context.C
 }
 
 func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T) {
-	for _, incident := range []bool{false, true} {
-		name := "isolated insertion"
-		if incident {
-			name = "incident replacement detaches"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		incident, finite bool
+	}{
+		{name: "isolated insertion"},
+		{name: "incident replacement detaches", incident: true},
+		{name: "provider finite endpoint and isolated replacement detach", finite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			const namespace, tail, head, isolated = "namespaced-v1", "data:mixed-tail", "data:mixed-head", "data:mixed-isolated"
@@ -5045,39 +5048,88 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 				graph.RetainDanglingEdgeHistory()
 				return graph
 			}
+			origin := hlc.NodeID{21}
+			mutation := func(seq uint64, op *pb.MutationOp) *pb.Mutation {
+				stamp := &pb.HLCTimestamp{WallNs: at.Add(-time.Second).UnixNano() + int64(seq), NodeId: origin[:]}
+				return &pb.Mutation{NamespaceFormat: namespace, Origin: origin[:], Seq: seq, Hlc: stamp, Op: op}
+			}
+			put := func(vertices ...*pb.Vertex) *pb.MutationOp {
+				return &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}}
+			}
+			deadline := timestamppb.New(at.Add(time.Hour))
+			vertex := func(key, value string) *pb.Vertex {
+				v := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+				if tc.finite && (key == tail || key == isolated) {
+					v.Expiration = deadline
+				}
+				return v
+			}
+			logOptions := mutationlog.Options{Capacity: 2}
+			openData := func(path string, id hlc.NodeID, log mutationlog.Options) (*service.ServingRuntime, error) {
+				if !tc.finite {
+					return service.OpenGraphDatabase(t.Context(), path, id, newGraph(), log, namespace)
+				}
+				t.Setenv("LANTERN_NODE_ID", hex.EncodeToString(id[:]))
+				cfg, err := provider.NewConfig()
+				if err != nil {
+					return nil, err
+				}
+				cfg.Cache.DataDir = path
+				cfg.Search.Enabled = false
+				cfg.MutationLog.Capacity = log.Capacity
+				cfg.MutationLog.SubscriberBuffer = log.SubscriberBuffer
+				rt, _, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+				return rt, err
+			}
+			if tc.finite {
+				t.Setenv("LANTERN_AUTH_MODE", "off")
+				t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
+			}
 			f := newPeerSecurityFixture(t, peerSecurityOptions{
 				Now:        func() time.Time { return at },
 				TimeBounds: func() (time.Time, time.Time, error) { return at, at, nil },
 				Time: func() (provider.PeerTimeObservation, error) {
 					return peerWireObservation{clockID, at, at, 0}, nil
 				},
-				LogOptions: func(int) mutationlog.Options { return mutationlog.Options{Capacity: 2} },
+				LogOptions: func(int) mutationlog.Options { return logOptions },
 				OpenData: func(_ int, path string, id hlc.NodeID, log mutationlog.Options) (*service.ServingRuntime, error) {
-					return service.OpenGraphDatabase(ctx, path, id, newGraph(), log, namespace)
+					runtime, err := openData(path, id, log)
+					if err != nil || !tc.finite {
+						return runtime, err
+					}
+					// Reopen before mounting the signed peer handler so both
+					// finite rows are restored from a committed provider cut.
+					seed := mutation(1, put(vertex(tail, "old tail"), vertex(head, "head"), vertex(isolated, "old isolated")))
+					if err := errors.Join(runtime.Executor().ApplyMutation(ctx, seed), runtime.Close()); err != nil {
+						return nil, err
+					}
+					return openData(path, id, log)
 				},
 			})
-			origin := hlc.NodeID{21}
 			apply := func(node int, seq uint64, op *pb.MutationOp) {
 				t.Helper()
-				stamp := &pb.HLCTimestamp{WallNs: at.Add(-time.Second).UnixNano() + int64(seq), NodeId: origin[:]}
-				if err := f.primary[node].ApplyMutation(ctx, &pb.Mutation{
-					NamespaceFormat: namespace, Origin: origin[:], Seq: seq, Hlc: stamp, Op: op,
-				}); err != nil {
+				if err := f.primary[node].ApplyMutation(ctx, mutation(seq, op)); err != nil {
 					t.Fatal(err)
 				}
 			}
-			put := func(vertices ...*pb.Vertex) *pb.MutationOp {
-				return &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}}
-			}
-			vertex := func(key, value string) *pb.Vertex {
-				return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
-			}
 			for _, node := range []int{0, 1} {
-				apply(node, 1, put(vertex(tail, "old tail"), vertex(head, "head")))
+				if tc.finite {
+					graph := f.data[node].GraphCache()
+					if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != 3 {
+						t.Fatalf("node %d did not restore the provider GraphOnly census", node)
+					}
+					// The Core helper walks resident descriptors. The backup
+					// acquired below must instead include all three stored rows.
+					if resident := graph.SnapshotVertices(); len(resident) != 0 {
+						t.Fatalf("node %d retained isolated descriptors: %v", node, resident)
+					}
+				} else {
+					apply(node, 1, put(vertex(tail, "old tail"), vertex(head, "head")))
+				}
 			}
 			wantTail := "old tail"
 			changed := []*pb.Vertex{vertex(isolated, "isolated")}
-			if incident {
+			if tc.incident {
 				wantTail = "new tail"
 				changed = append(changed, vertex(tail, wantTail))
 			}
@@ -5126,20 +5178,29 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			prior := make(map[string]string)
+			prior := make(map[string]*pb.Vertex)
 			for _, frame := range finishBackup() {
 				if v := frame.GetVertex(); v != nil {
-					prior[v.GetKey()] = v.GetString_()
+					prior[v.GetKey()] = v
 				}
 				if frame.GetEdge() != nil {
 					t.Fatalf("pinned predecessor exposed selected Edge: %v", frame)
 				}
 			}
-			if len(prior) != 2 || prior[tail] != "old tail" || prior[head] != "head" {
+			wantPrior := map[string]string{tail: "old tail", head: "head"}
+			if tc.finite {
+				wantPrior[isolated] = "old isolated"
+			}
+			if len(prior) != len(wantPrior) {
 				t.Fatalf("pinned predecessor Vertices = %v", prior)
 			}
+			for key, value := range wantPrior {
+				if got := prior[key]; got.GetString_() != value || !proto.Equal(got.GetExpiration(), vertex(key, value).GetExpiration()) {
+					t.Fatalf("pinned predecessor Vertex %q = %v", key, got)
+				}
+			}
 			stop()
-			if !strings.Contains(audit.String(), fmt.Sprintf("graph_descriptors_reused=%t", !incident)) {
+			if !strings.Contains(audit.String(), fmt.Sprintf("graph_descriptors_reused=%t", !tc.incident && !tc.finite)) {
 				t.Fatalf("unexpected signed Graph projection: %s", &audit)
 			}
 			check := func(runtime *service.ServingRuntime) {
@@ -5147,9 +5208,23 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 				if got, found := runtime.GraphCache().GetWeight(tail, head); !found || got != 1 || runtime.Executor().LocalSeq(origin) != 5 {
 					t.Fatalf("selected fold or origin changed: %g/%t seq=%d", got, found, runtime.Executor().LocalSeq(origin))
 				}
+				if runtime.GraphCache().VertexCount() != 3 {
+					t.Fatalf("selected Vertex census = %d", runtime.GraphCache().VertexCount())
+				}
+				if tc.finite {
+					resident := make(map[string]time.Time)
+					for _, v := range runtime.GraphCache().SnapshotVertices() {
+						resident[v.Key] = v.Expiration
+					}
+					headDeadline, headResident := resident[head]
+					if len(resident) != 2 || !headResident || !headDeadline.IsZero() || !resident[tail].Equal(deadline.AsTime()) {
+						t.Fatalf("selected descriptors = %v, want only the two live Edge endpoints", resident)
+					}
+				}
 				for key, want := range map[string]string{tail: wantTail, isolated: "isolated"} {
 					response, err := runtime.Executor().WithDataNamespace().GetVertex(t.Context(), &pb.GetVertexRequest{Key: key})
-					if err != nil || response.GetVertex().GetString_() != want {
+					if err != nil || response.GetVertex().GetString_() != want ||
+						!proto.Equal(response.GetVertex().GetExpiration(), vertex(key, want).GetExpiration()) {
 						t.Fatalf("selected Vertex %q = %v/%v, want %q", key, response, err, want)
 					}
 				}
@@ -5168,7 +5243,7 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 			if err := f.data[1].Close(); err != nil {
 				t.Fatal(err)
 			}
-			reopened, err := service.OpenGraphDatabase(t.Context(), f.dataDirs[1], hlc.NodeID{4}, newGraph(), mutationlog.Options{Capacity: 2}, namespace)
+			reopened, err := openData(f.dataDirs[1], hlc.NodeID{4}, logOptions)
 			if err != nil {
 				t.Fatal(err)
 			}

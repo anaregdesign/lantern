@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/tarp"
 )
@@ -31,13 +32,13 @@ func (c *GraphCache[S, T]) validateEdgeEndpointsLocked(items []EdgeItem[S], now 
 	return c.validateEdgeEndpointsFromPlanLocked(items, now, admission, nil)
 }
 
-func (c *GraphCache[S, T]) validateEdgeEndpointsFromPlanLocked(items []EdgeItem[S], now time.Time, admission *WriteAdmission, omitted map[S]bool) error {
+func (c *GraphCache[S, T]) validateEdgeEndpointsFromPlanLocked(items []EdgeItem[S], now time.Time, admission *WriteAdmission, omitted omittedEdgeEndpoints[S]) error {
 	if admission == nil || !admission.RequireLiveEndpoints {
 		return nil
 	}
 	for _, item := range items {
 		for _, key := range [...]S{item.Tail, item.Head} {
-			if !omitted[key] && !c.vertices.HasAt(key, now) {
+			if !c.edgeEndpointLiveLocked(key, omitted, now) {
 				return ErrEdgeEndpointNotLive
 			}
 		}
@@ -45,9 +46,20 @@ func (c *GraphCache[S, T]) validateEdgeEndpointsFromPlanLocked(items []EdgeItem[
 	return nil
 }
 
+// An omitted endpoint's stored expiration and clock travel with its presence
+// proof. The same application sample controls admission and implicit revival.
+type omittedEdgeEndpoints[S comparable] map[S]storedEdgeEndpointBefore
+
+func (c *GraphCache[S, T]) edgeEndpointLiveLocked(key S, omitted omittedEdgeEndpoints[S], now time.Time) bool {
+	if row := omitted[key]; row.present {
+		return cache.IsLiveAt(row.meta.Expiration, now)
+	}
+	return c.vertices.HasAt(key, now)
+}
+
 // Check every potentially omitted endpoint on one cut before applying this batch.
 // An exact pending Delete has no live endpoint to materialize.
-func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]) (_ map[S]bool, err error) {
+func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]) (_ omittedEdgeEndpoints[S], err error) {
 	if !c.storage.readsOmittedVertexSlots() {
 		return nil, nil
 	}
@@ -59,7 +71,7 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 			}
 		}
 	}()
-	var omitted map[S]bool
+	var omitted omittedEdgeEndpoints[S]
 	for _, item := range items {
 		for _, key := range [...]S{item.Tail, item.Head} {
 			if _, checked := omitted[key]; checked || c.appliedVertexSlotLocked(key).kind != appliedVertexMissing {
@@ -70,13 +82,20 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 				if err != nil {
 					return nil, c.storage.fence(err)
 				}
-				omitted = make(map[S]bool)
+				omitted = make(omittedEdgeEndpoints[S])
 			}
-			_, present, err := c.readOmittedVertexLocked(view, key, nil)
+			row, present, err := c.readOmittedVertexLocked(view, key, nil, c.storage.omitsFiniteIsolatedVertices)
 			if err != nil {
 				return nil, c.storage.fence(err)
 			}
-			omitted[key] = present
+			if present && !row.Expiration.IsZero() {
+				if err := checkStoredEndpointIsolation(c.storage.rows, view.Snapshot, view.Generation, key); err != nil {
+					return nil, c.storage.fence(err)
+				}
+			}
+			omitted[key] = storedEdgeEndpointBefore{
+				meta: graphstore.VertexMetadata{HLC: row.HLC, Expiration: row.Expiration}, present: present,
+			}
 		}
 	}
 	return omitted, nil
@@ -84,31 +103,32 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 
 // Once an Edge is retained, its endpoints need resident liveness descriptors.
 // The primary rows already belong to the applied count and keep their payloads.
-func (c *GraphCache[S, T]) promoteOmittedEdgeEndpointsLocked(tail, head S, omitted map[S]bool) {
+func (c *GraphCache[S, T]) promoteOmittedEdgeEndpointsLocked(tail, head S, omitted omittedEdgeEndpoints[S]) {
 	for _, key := range [...]S{tail, head} {
-		if omitted[key] {
-			c.materializePermanentEndpointLocked(key)
+		if row := omitted[key]; row.present {
+			c.materializeOmittedEndpointLocked(key, row.meta.Expiration)
 			delete(omitted, key)
 		}
 	}
 }
 
-func (c *GraphCache[S, T]) materializePermanentEndpointLocked(key S) {
+func (c *GraphCache[S, T]) materializeOmittedEndpointLocked(key S, expiration time.Time) {
 	key = c.dict.canonicalKey(key)
 	var zero T
-	c.vertices.UpsertWithExpiration(key, zero, time.Time{})
+	c.vertices.UpsertWithExpiration(key, zero, expiration)
 	c.vertices.ReleaseValue(key)
 }
 
-// Check whether one committed permanent Vertex may be missing its cache
+// Check whether one committed isolated Vertex may be missing its cache
 // descriptor before a newly retained bucket makes it an endpoint.
 func (c *GraphCache[S, T]) checkStoredFirstBucketEndpointLocked(
-	view *graphstore.ReadView, key S, kind appliedVertexKind, before storedEdgeEndpointBefore,
+	view *graphstore.ReadView, key S, kind appliedVertexKind, before storedEdgeEndpointBefore, allowFinite bool,
 ) error {
-	if !c.storage.omitsPermanentIsolatedVertices || kind != appliedVertexMissing || !before.present || !before.meta.Expiration.IsZero() {
+	if !c.storage.readsOmittedVertexSlots() || kind != appliedVertexMissing || !before.present ||
+		!before.meta.Expiration.IsZero() && !allowFinite {
 		return fmt.Errorf("%w: new Edge endpoint has no applied Vertex slot", graphstore.ErrInvalidRow)
 	}
-	if _, incident := c.dict.lookup(key); incident {
+	if !c.isolatedVertexLocked(key) {
 		return fmt.Errorf("%w: retained Edge endpoint has no applied Vertex slot", graphstore.ErrInvalidRow)
 	}
 	return checkStoredIsolatedEndpoint(c.storage.rows, view.Snapshot, view.Generation, key, before)
@@ -118,6 +138,10 @@ func checkStoredIsolatedEndpoint[S comparable, T any](rows *graphstore.Rows[S, T
 	if _, err := readVertexPrimaryMatching(rows, snap, gen, key, before.meta, before.present); err != nil {
 		return err
 	}
+	return checkStoredEndpointIsolation(rows, snap, gen, key)
+}
+
+func checkStoredEndpointIsolation[S comparable, T any](rows *graphstore.Rows[S, T], snap *tarp.Snapshot, gen uint64, key S) error {
 	ready, err := rows.HasTopologyStats(snap, gen)
 	if err != nil {
 		return err

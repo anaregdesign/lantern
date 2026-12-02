@@ -14,11 +14,19 @@ import (
 // StoredVertexAbsence owns an applied terminal Vertex effect until its WAL
 // selects. Only that effect can write the removal and clear the absence.
 type StoredVertexAbsence[S comparable, T any] struct {
-	cache    *GraphCache[S, T]
-	storage  *storageResidency[S, T]
-	lineage  uint64
-	before   map[S]storedVertexPhysicalRow
-	terminal tombstoneEntry // A zero deadline denotes a permanent D3 barrier.
+	cache      *GraphCache[S, T]
+	storage    *storageResidency[S, T]
+	lineage    uint64
+	before     map[S]storedVertexPhysicalRow
+	terminal   tombstoneEntry // A zero deadline denotes a permanent D3 barrier.
+	earlierPut *storedVertexEarlierPut[T]
+}
+
+// An overlapping singleton D3 can select before or after its witnessed live
+// Put. No other successor to the original committed preimage is admissible.
+type storedVertexEarlierPut[T any] struct {
+	meta  graphstore.VertexMetadata
+	value T
 }
 
 type storedVertexPhysicalRow struct {
@@ -44,8 +52,11 @@ func (s *stagedVertexMutation[S, T]) storedTerminalPreimage(cut storedVertexCut,
 	candidate := &storedVertexTerminalPreimage{cut: cut, floor: floor, before: make([]storedVertexBefore, len(s.keys))}
 	for i, key := range s.keys {
 		prior, slot := before[key], s.slots[key]
+		// The checked committed preimage carries the deadline when no slot
+		// exists. Only a resident cold descriptor can witness it separately.
 		if prior.present != (slot.present || slot.omitted) || prior.omitted != slot.omitted ||
-			prior.present && (!slot.cold && !slot.omitted || !slot.expiration.Equal(prior.meta.Expiration) || !prior.meta.HLC.Less(floor.HLC)) {
+			prior.present && (!prior.meta.HLC.Less(floor.HLC) ||
+				!slot.omitted && (!slot.cold || !slot.expiration.Equal(prior.meta.Expiration))) {
 			return nil
 		}
 		candidate.before[i] = prior
@@ -413,7 +424,23 @@ func (o *StoredVertexAbsence[S, T]) checkPinnedRow(ctx context.Context, view *gr
 	if err != nil {
 		return err
 	}
-	if physical != expected {
+	if physical == expected {
+		return nil
+	}
+	earlier := o.earlierPut
+	if earlier == nil || len(o.before) != 1 || !physical.preimage.present || physical.preimage.hasFloors() ||
+		physical.preimage.meta.HLC != earlier.meta.HLC || !physical.preimage.meta.Expiration.Equal(earlier.meta.Expiration) {
+		return graphstore.ErrInvalidRow
+	}
+	row, err := readVertexPrimaryMatching(o.storage.rows, view.Snapshot, view.Generation, key, earlier.meta, true)
+	if err != nil {
+		return err
+	}
+	matches, err := o.storage.rows.ValueMatches(earlier.value, row.Value)
+	if err != nil {
+		return err
+	}
+	if !matches {
 		return graphstore.ErrInvalidRow
 	}
 	return nil

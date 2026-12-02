@@ -279,7 +279,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		if compareGraph && initial.vertexMerge != nil && insertions == nil && len(initial.pendingAdds) == 0 {
 			compareChangedGraph = func(active *graphstore.ReadView, staged graphstore.GenerationRows, base *tarpSnapshotBase) error {
 				broad := initial.coldBase.CanReuseVertexReplacementDescriptors(active)
-				if !broad && !initial.coldBase.CanReusePermanentVertexPayloads(active) {
+				if !broad && !initial.coldBase.CanReuseSparseColdProjection(active) {
 					return nil
 				}
 				if broad {
@@ -293,28 +293,35 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 						base.projection.beginEdgeFold = reset
 						return nil
 					}
-					edits, edgeCountChanged, err := initial.vertexMerge.CompareProtectedGraphInsertions(active.Rows(), staged)
-					if err != nil {
-						return s.snapshotShapeProbeError(ctx, err)
-					}
-					if edgeCountChanged {
-						if edits == nil || edits.Vertices != nil && edits.Vertices.ChangesVertexMembership() &&
-							!initial.coldBase.CanReuseVertexMembershipDescriptors(active) {
-							return nil
-						}
-						var appends *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
-						if len(edits.Appends) != 0 {
-							appends, err = s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), initial.rows.Recovery(staged), edits.Appends, initial.at)
-							if err != nil || appends == nil {
-								return s.snapshotShapeProbeError(ctx, err)
-							}
-						}
-						base.projection.method = snapshotProjectionEdgeInsertion
-						base.projection.coldBase = initial.coldBase
-						base.projection.vertexReplacement = edits.Vertices
-						base.projection.edgeInsertion, base.projection.appends = edits.Insertions, appends
+				}
+				edits, edgeCountChanged, err := initial.vertexMerge.CompareProtectedGraphInsertions(active.Rows(), staged)
+				if err != nil {
+					return s.snapshotShapeProbeError(ctx, err)
+				}
+				if edgeCountChanged {
+					if edits == nil || edits.Vertices != nil && edits.Vertices.ChangesVertexMembership() &&
+						!initial.coldBase.CanReuseVertexMembershipDescriptors(active) {
 						return nil
 					}
+					if !broad {
+						promotion, err := s.runtime.graph.PrepareSparseSnapshotEdgeInsertion(active, initial.coldBase, target, edits)
+						if err != nil || promotion == nil {
+							return s.snapshotShapeProbeError(ctx, err)
+						}
+						base.projection.sparseEdgeInsertion = promotion
+					}
+					var appends *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
+					if len(edits.Appends) != 0 {
+						appends, err = s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), initial.rows.Recovery(staged), edits.Appends, initial.at)
+						if err != nil || appends == nil {
+							return s.snapshotShapeProbeError(ctx, err)
+						}
+					}
+					base.projection.method = snapshotProjectionEdgeInsertion
+					base.projection.coldBase = initial.coldBase
+					base.projection.vertexReplacement = edits.Vertices
+					base.projection.edgeInsertion, base.projection.appends = edits.Insertions, appends
+					return nil
 				}
 				replacement, err := initial.rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, initial.at)
 				if err != nil {
@@ -795,6 +802,7 @@ func (s *Executor) reusableReceiptGraph(
 		}
 		var vertexReplacement *graphstore.GraphVertexReplacement[string]
 		var edgeInsertion *graphstore.SnapshotEdgeInsertions[string]
+		var edgeRemoval *graphstore.SnapshotEdgeRemoval[string]
 		if !matches {
 			switch {
 			case s.namespaceFormat != "" && verifiedNative:
@@ -802,6 +810,7 @@ func (s *Executor) reusableReceiptGraph(
 				edits, err = rows.CompareSnapshotGraphEdits(ctx, active.Rows(), staged, at)
 				if edits != nil {
 					counts, vertexReplacement, resets, edgeInsertion = edits.Appends, edits.Vertices, edits.Resets, edits.Insertions
+					edgeRemoval = edits.Removal
 				}
 			case s.namespaceFormat != "":
 				edgeInsertion, err = rows.CompareSnapshotEdgeInsertions(ctx, active.Rows(), staged, at)
@@ -819,7 +828,7 @@ func (s *Executor) reusableReceiptGraph(
 			if err != nil {
 				return s.snapshotShapeProbeError(ctx, err)
 			}
-			if vertexReplacement == nil && edgeInsertion == nil {
+			if vertexReplacement == nil && edgeInsertion == nil && edgeRemoval == nil {
 				return nil
 			}
 		}
@@ -838,7 +847,8 @@ func (s *Executor) reusableReceiptGraph(
 			return nil
 		}
 		reuse := &snapshotProjectionSelection{
-			method: snapshotProjectionEquivalent, coldBase: certified, vertexReplacement: vertexReplacement, edgeInsertion: edgeInsertion,
+			method: snapshotProjectionEquivalent, coldBase: certified, vertexReplacement: vertexReplacement,
+			edgeInsertion: edgeInsertion, edgeRemoval: edgeRemoval,
 		}
 		switch {
 		case resets != nil:
@@ -852,6 +862,8 @@ func (s *Executor) reusableReceiptGraph(
 			}
 		case edgeInsertion != nil:
 			reuse.method = snapshotProjectionEdgeInsertion
+		case edgeRemoval != nil:
+			reuse.method = snapshotProjectionReceiptEdgeRemoval
 		case vertexReplacement != nil:
 			reuse.method = snapshotProjectionVertexReplacement
 		case len(counts) != 0:
@@ -977,6 +989,15 @@ func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpRe
 			}
 			if got != cut || ledger != stage.ledger {
 				return errors.New("Tarp receipt baseline cut mismatch")
+			}
+			if projection.edgeRemoval != nil {
+				rows, err := diskRows()
+				if err == nil {
+					err = rows.VerifySnapshotEdgeRemoval(ctx, snap, staged, projection.edgeRemoval)
+				}
+				if err != nil {
+					return &mutationlog.DefiniteWALAbort{Cause: err}
+				}
 			}
 			if err := replication.CheckSnapshotAdmission(ctx); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}

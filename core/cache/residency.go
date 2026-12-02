@@ -80,6 +80,19 @@ func (c *Cache[S, T]) ReleaseValues() {
 	}
 }
 
+// RangeResident visits physical slots, including elapsed slots, without
+// loading cold payloads. The visitor borrows the read lock and must not
+// reenter the cache.
+func (c *Cache[S, T]) RangeResident(visit func(key S, value T, expiration time.Time, cold bool) bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for key, entry := range c.cache {
+		if !visit(key, entry.value, entry.expiration, entry.cold) {
+			return
+		}
+	}
+}
+
 // RangeResidentAt visits live slots at now without calling the value loader.
 // A cold slot supplies the zero value. Like RangeAt, the visitor owns a
 // borrowed read lock and must not reenter the cache.

@@ -147,11 +147,16 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 }
 
 func TestStoredEdgeDeleteRetiresOnlyCommittedTerminalEndpoints(t *testing.T) {
-	t.Run("publish", func(t *testing.T) { testStoredTerminalEndpointRetirement(t, false) })
-	t.Run("interrupt before ring", func(t *testing.T) { testStoredTerminalEndpointRetirement(t, true) })
+	for _, name := range []string{"permanent", "finite"} {
+		t.Run(name, func(t *testing.T) {
+			finite := name == "finite"
+			t.Run("publish", func(t *testing.T) { testStoredTerminalEndpointRetirement(t, finite, false) })
+			t.Run("interrupt before ring", func(t *testing.T) { testStoredTerminalEndpointRetirement(t, finite, true) })
+		})
+	}
 }
 
-func testStoredTerminalEndpointRetirement(t *testing.T, interrupt bool) {
+func testStoredTerminalEndpointRetirement(t *testing.T, finite, interrupt bool) {
 	t.Helper()
 	ctx := t.Context()
 	node := hlc.NodeID{1}
@@ -174,10 +179,20 @@ func testStoredTerminalEndpointRetirement(t *testing.T, interrupt bool) {
 	warmTerminal := graphstore.EdgeKey[string]{Tail: "warm", Head: "cold"}
 	survives := graphstore.EdgeKey[string]{Tail: "shared", Head: "survivor"}
 	vertices := []string{"a", "shared", "warm", "cold", "survivor", "unused"}
+	mode := restoreStorageSparseStartup
+	deadlines := map[string]time.Time{}
+	if finite {
+		mode |= restoreStorageOmitFinite
+		terminal.Head = terminal.Tail // Two references to one retiring endpoint.
+		for _, key := range vertices {
+			deadlines[key] = now.Add(time.Hour)
+		}
+		deadlines["cold"] = now.Add(time.Minute)
+	}
 	newer := graphstore.SourceID{ContribID: [24]byte{3}}
 	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		for _, key := range vertices {
-			if err := rows.PutVertex(w, g, key, graphstore.Vertex[string]{Value: "original " + key, HLC: stamp(1)}); err != nil {
+			if err := rows.PutVertex(w, g, key, graphstore.Vertex[string]{Value: "original " + key, HLC: stamp(1), Expiration: deadlines[key]}); err != nil {
 				return err
 			}
 		}
@@ -197,13 +212,17 @@ func testStoredTerminalEndpointRetirement(t *testing.T, interrupt bool) {
 	graph.applicationClock = func() time.Time { return now }
 	EnableStorageKeyPrefixIndex(graph)
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+		return graph.restoreActiveStorage(ctx, rows, view, mode)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := graph.CompleteStorageRecovery(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if finite {
+		now = deadlines["cold"] // Elapsed but physically retained until Vertex GC.
+	}
+	stats := graph.CausalMetadataStats()
 	old, err := db.Read()
 	if err != nil {
 		t.Fatal(err)
@@ -232,8 +251,8 @@ func testStoredTerminalEndpointRetirement(t *testing.T, interrupt bool) {
 			t.Fatalf("Delete outcomes = %v, want %v", got, want)
 		}
 		tx.Apply()
-		if graph.vertices.Count() != 5 {
-			t.Fatal("tentative Delete demoted an endpoint before durable selection")
+		if graph.vertices.Count() != 5 || graph.vertexCountLocked() != len(vertices) {
+			t.Fatal("tentative Delete demoted or recounted an endpoint before durable selection")
 		}
 		return tx
 	}
@@ -251,7 +270,7 @@ func testStoredTerminalEndpointRetirement(t *testing.T, interrupt bool) {
 		t.Fatalf("staged Edge Delete refusal = %v", err)
 	}
 	tx.Abort()
-	if graph.EdgeCount() != 3 || graph.vertices.Count() != 5 {
+	if graph.EdgeCount() != 3 || graph.vertices.Count() != 5 || graph.VertexCount() != len(vertices) {
 		t.Fatal("aborted Delete changed the applied topology or resident endpoints")
 	}
 	tx = prepare()
@@ -260,6 +279,9 @@ func testStoredTerminalEndpointRetirement(t *testing.T, interrupt bool) {
 	}
 	tx.StorageEdgesPublished()
 	graph.StoragePublished(scope)
+	if got := len(tx.stage.undo.retiredEndpoints); got != 2 {
+		t.Errorf("recorded %d retiring endpoint slots, want 2 distinct endpoints", got)
+	}
 	for _, key := range []string{"a", "cold", "unused"} {
 		if _, _, present, _ := graph.vertices.PeekResident(key); present {
 			t.Errorf("isolated endpoint %q remained resident", key)
@@ -277,12 +299,12 @@ func testStoredTerminalEndpointRetirement(t *testing.T, interrupt bool) {
 		// The outer log fences serving after a committed WAL whose ring
 		// publication is interrupted. Its caller still unwinds this stage.
 		tx.Abort()
-		if graph.EdgeCount() != 3 || graph.vertices.Count() != 5 {
+		if graph.EdgeCount() != 3 || graph.vertices.Count() != 5 || graph.VertexCount() != len(vertices) {
 			t.Fatal("interrupted publication did not undo the applied topology and slots")
 		}
 		for _, key := range []string{"a", "cold"} {
-			if _, expiry, present, cold := graph.vertices.PeekResident(key); !present || !cold || !expiry.IsZero() {
-				t.Errorf("interrupted publication did not restore cold permanent descriptor %q", key)
+			if _, expiry, present, cold := graph.vertices.PeekResident(key); !present || !cold || !expiry.Equal(deadlines[key]) {
+				t.Errorf("interrupted publication did not restore cold descriptor %q at %v", key, deadlines[key])
 			}
 		}
 	} else {
@@ -290,11 +312,20 @@ func testStoredTerminalEndpointRetirement(t *testing.T, interrupt bool) {
 		if graph.VertexCount() != len(vertices) || graph.EdgeCount() != 1 {
 			t.Fatalf("Vertex/Edge counts after Delete = %d/%d", graph.VertexCount(), graph.EdgeCount())
 		}
-		for _, key := range []string{"a", "cold", "unused"} {
-			if got, ok := graph.GetVertex(key); !ok || got != "original "+key {
-				t.Errorf("isolated Vertex %q cannot resolve its original payload: %q/%t", key, got, ok)
+		graph.mu.RLock()
+		err := graph.visitStoredVerticesLocked(ctx, []string{"a", "cold", "unused"}, now, func(key, value string, found bool) {
+			live := !finite || key != "cold"
+			if found != live || found && value != "original "+key {
+				t.Errorf("isolated Vertex %q at the Delete sample = %q/%t", key, value, found)
 			}
+		})
+		graph.mu.RUnlock()
+		if err != nil {
+			t.Fatal(err)
 		}
+	}
+	if got := graph.CausalMetadataStats(); got.VertexEntries != stats.VertexEntries || got.VertexEstimatedBytes != stats.VertexEstimatedBytes {
+		t.Fatalf("Edge selection changed Vertex causal accounting: before=%+v after=%+v", stats, got)
 	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
 		for _, key := range vertices {
@@ -321,5 +352,21 @@ func testStoredTerminalEndpointRetirement(t *testing.T, interrupt bool) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if finite && !interrupt {
+		item := EdgeItem[string]{Tail: terminal.Tail, Head: terminal.Head, Weight: 2,
+			ContribID: ContribID{4}, NoEndpointCreation: true, Expiration: now.Add(time.Hour)}
+		add, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{item}, stamp(4), &WriteAdmission{RequireLiveEndpoints: true})
+		if err != nil || add == nil {
+			t.Fatalf("new protected Edge over retired endpoint = %v/%v", add, err)
+		}
+		defer add.Abort()
+		if _, expiry, present, cold := graph.vertices.PeekResident(terminal.Tail); !present || !cold || !expiry.Equal(deadlines[terminal.Tail]) {
+			t.Fatalf("new first Edge changed the retired endpoint deadline: %v/%t/%t", expiry, present, cold)
+		}
+		add.Abort()
+		if _, _, present, _ := graph.vertices.PeekResident(terminal.Tail); present || graph.VertexCount() != len(vertices) {
+			t.Fatal("aborted first Edge retained or recounted its endpoint descriptor")
+		}
 	}
 }

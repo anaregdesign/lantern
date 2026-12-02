@@ -25,7 +25,7 @@ type storedEdgeAppend[S comparable] struct {
 	// Only non-live endpoints can be changed by an implicit Add.
 	endpointPreimages map[S]storedEdgeEndpointBefore
 	// These committed Vertices acquire a descriptor with their first
-	// retained bucket. They own no Vertex row writes.
+	// retained bucket. The Vertex stage owns any implicit revival.
 	endpointPromotions map[S]storedEdgeEndpointBefore
 }
 
@@ -282,7 +282,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				if !live && !before.present {
 					continue
 				}
-				if err := c.checkStoredFirstBucketEndpointLocked(view, endpoint, kind, before); err != nil {
+				if err := c.checkStoredFirstBucketEndpointLocked(view, endpoint, kind, before, c.storage.omitsFiniteIsolatedVertices); err != nil {
 					return err
 				}
 				if endpointPromotions == nil {
@@ -532,7 +532,7 @@ func (s *stagedEdgeAdd[S, T]) prepareStoredAppendBucket(key EdgeKey[S], committe
 
 // storedAppendEndpointClocks takes revival stamps from the same committed
 // cut that decided liveness. The existing undo slots must agree before
-// applying an endpoint postimage. A warm or detached applied slot can only
+// applying an endpoint postimage. An incompatible applied slot can only
 // be planned by the ordinary applied-view route.
 func (s *stagedEdgeAdd[S, T]) storedAppendEndpointClocks(vertex *stagedVertexMutation[S, T]) (map[S]hlc.Timestamp, error) {
 	var clocks map[S]hlc.Timestamp
@@ -542,7 +542,7 @@ func (s *stagedEdgeAdd[S, T]) storedAppendEndpointClocks(vertex *stagedVertexMut
 		if !observed || slot.cold && (!before.present || !slot.expiration.Equal(before.meta.Expiration)) {
 			return nil, s.cache.storage.fence(fmt.Errorf("%w: Edge Add endpoint differs from its selected preimage", graphstore.ErrInvalidRow))
 		}
-		if slot.present != before.present || slot.present && !slot.cold {
+		if (slot.present || slot.omitted) != before.present || slot.present && !slot.cold {
 			return nil, graphstore.ErrGenerationChanged
 		}
 		if before.meta.HLC != (hlc.Timestamp{}) {

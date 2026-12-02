@@ -48,24 +48,46 @@ func (c *GraphCache[S, T]) RestoreStorageForServing(ctx context.Context, rows *g
 }
 
 // RestoreGraphOnlyStorageForServing validates a private startup cut for a
-// GraphOnly runtime with storage-backed queries. Permanent isolated Vertex
-// primaries stay on disk. CompleteStorageRecovery must succeed before serving.
+// GraphOnly runtime with storage-backed queries. Isolated Vertex primaries
+// stay on disk. CompleteStorageRecovery must succeed before serving.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	return c.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+	return c.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup|restoreStorageOmitFinite)
 }
 
 type storageRestoreMode uint8
 
 const (
-	restoreStorageDefault storageRestoreMode = iota
-	restoreStorageStartup
+	restoreStorageStartup storageRestoreMode = 1 << iota
 	restoreStorageGraphOnlySnapshot
-	restoreStorageSparseStartup
-	restoreStorageSparseGraphOnlySnapshot
+	restoreStorageOmitPermanent
+	restoreStorageOmitFinite
+
+	restoreStorageDefault                 storageRestoreMode = 0
+	restoreStorageSparseStartup                              = restoreStorageStartup | restoreStorageOmitPermanent
+	restoreStorageSparseGraphOnlySnapshot                    = restoreStorageGraphOnlySnapshot | restoreStorageOmitPermanent
 )
 
 func (m storageRestoreMode) sparse() bool {
-	return m == restoreStorageSparseStartup || m == restoreStorageSparseGraphOnlySnapshot
+	return m&restoreStorageOmitPermanent != 0
+}
+
+func (m storageRestoreMode) finite() bool {
+	return m&restoreStorageOmitFinite != 0
+}
+
+// vertexOmissionPolicy is read under the graph lock. Only the policy travels
+// between GraphOnly startup, preparation and the durable selector.
+func (s *storageResidency[S, T]) vertexOmissionPolicy() storageRestoreMode {
+	var mode storageRestoreMode
+	if s != nil {
+		if s.omitsPermanentIsolatedVertices {
+			mode |= restoreStorageOmitPermanent
+		}
+		if s.omitsFiniteIsolatedVertices {
+			mode |= restoreStorageOmitFinite
+		}
+	}
+	return mode
 }
 
 func (c *GraphCache[S, T]) supportsSparseStorageRestore() bool {
@@ -73,7 +95,7 @@ func (c *GraphCache[S, T]) supportsSparseStorageRestore() bool {
 }
 
 func (m storageRestoreMode) startup() bool {
-	return m == restoreStorageStartup || m == restoreStorageSparseStartup
+	return m&restoreStorageStartup != 0
 }
 
 func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, mode storageRestoreMode) error {
@@ -100,6 +122,7 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 		return err
 	}
 	c.storage.omitsPermanentIsolatedVertices = mode.sparse()
+	c.storage.omitsFiniteIsolatedVertices = mode.finite()
 	return nil
 }
 
@@ -120,10 +143,9 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyStorageSnapshotCandidate(
 	ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time,
 ) (candidate *GraphCache[S, T], searchErr, err error) {
 	candidate = c.NewStorageSnapshotCandidate()
-	mode := restoreStorageGraphOnlySnapshot
-	if c.OmitsPermanentIsolatedVertices() {
-		mode = restoreStorageSparseGraphOnlySnapshot
-	}
+	c.mu.RLock()
+	mode := restoreStorageGraphOnlySnapshot | c.storage.vertexOmissionPolicy()
+	c.mu.RUnlock()
 	searchErr, err = candidate.restoreStagedGraphOnlyStorage(ctx, rows, target, now, mode)
 	if err != nil {
 		return nil, nil, err
@@ -141,6 +163,7 @@ func (c *GraphCache[S, T]) restoreStagedGraphOnlyStorage(ctx context.Context, ro
 				return err
 			}
 			c.storage.omitsPermanentIsolatedVertices = mode.sparse()
+			c.storage.omitsFiniteIsolatedVertices = mode.finite()
 			return nil
 		}
 		c.searchCommitMu.Lock()
@@ -207,9 +230,9 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 	c.storage.recoveryAt = now
 	startup := mode.startup()
 	if startup || c.storage.expectedGeneration != 0 {
-		c.vertexTombstoneRetention = make(map[S]time.Time)
+		c.vertexDeadlinesOwnMembership = true
 	}
-	if err := c.restoreStorageEdges(ctx, recovery, now, mode == restoreStorageGraphOnlySnapshot || mode == restoreStorageSparseGraphOnlySnapshot); err != nil {
+	if err := c.restoreStorageEdges(ctx, recovery, now, mode&restoreStorageGraphOnlySnapshot != 0); err != nil {
 		return err
 	}
 	var unnormalizedHiddenD4 bool
@@ -232,7 +255,7 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 		c.storage.materializedVertexFloors.tombstones = true
 		// An unnormalized hidden cut needs its legacy applied HLCs. Do
 		// this pass while the candidate is private, before selection.
-		c.vertexTombstones = make(map[S]tombstoneEntry, len(c.vertexTombstoneRetention))
+		c.vertexTombstones = make(map[S]tombstoneEntry, c.vertexTombstoneDeadlines.Len())
 		for entry, err := range recovery.FloorsOfKind(ctx, graphstore.VertexTombstone) {
 			if err != nil {
 				return err
@@ -260,7 +283,7 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			return nil
 		}
 		key := entry.Key
-		if mode.sparse() && c.permanentIsolatedVertexLocked(key, v.Expiration) {
+		if mode.sparse() && c.canOmitVertexDescriptorLocked(key, v.Expiration, mode.finite()) {
 			// The verified row contributes to the applied census and clock
 			// union without a descriptor. Restored Edge buckets already own
 			// their endpoints in the dictionary.
@@ -348,12 +371,7 @@ func (c *GraphCache[S, T]) restoreLegacyStorageEdges(ctx context.Context, recove
 
 func (c *GraphCache[S, T]) installRecoveredBucket(key graphstore.EdgeKey[S], bucket *weight) {
 	tail, head, canonical := c.dict.internPair(key.Tail, key.Head)
-	heads := c.edges.tf[tail]
-	if heads == nil {
-		heads = make(map[vertexID]*weight)
-		c.edges.tf[tail] = heads
-	}
-	heads[head] = bucket
+	c.edges.insertBucketLocked(tail, head, bucket)
 	c.edges.edgeCount++
 	c.edges.noteIncomingEdgeLocked(head)
 	c.onEdgeAddedLocked(true, tail, head, canonical.Head)

@@ -278,6 +278,7 @@ func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance
 	zero, dangling, err := c.reclaimStoredStructuralEdges(ctx, maintenance, now, &stats)
 	c.mu.Lock()
 	c.shrinkVertexHLCLocked(vertexHLCBefore)
+	c.vertexTombstoneDeadlines.shrink()
 	c.edgeTombstoneDeadlines.shrink()
 	c.edgeContributionDeadlines.shrink()
 	stats.ZeroRemoved, stats.DanglingRemoved = edges+zero, dangling
@@ -492,6 +493,13 @@ func (c *GraphCache[S, T]) onlineStorageError(ctx context.Context, err error) er
 // installExpiryEffectsLocked is called only after a durable chunk commits
 // under the serving maintenance gate, which excludes unpublished effects.
 func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryEffects[S]) (int, error) {
+	if len(effects.Vertices) != 0 && c.storage.omitsFiniteIsolatedVertices {
+		omitted, err := c.countOmittedVertexExpiryLocked(effects.Vertices)
+		if err != nil {
+			return 0, err
+		}
+		c.storage.vertexCount -= omitted
+	}
 	for _, v := range effects.Vertices {
 		c.deleteVertexLocked(v.Key)
 		// A nonzero watermark in the exact reclaimed preimage already
@@ -512,6 +520,40 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 		c.installExpiryFloorLocked(floor, true)
 	}
 	return len(effects.Edges), nil
+}
+
+// The selected writer cut proved each expired physical row is removed.
+// Verify that it belonged to the applied census even when there is no
+// descriptor to detach. Startup excludes elapsed rows before counting them
+// and deliberately installs its expiry effects through a separate path.
+func (c *GraphCache[S, T]) countOmittedVertexExpiryLocked(effects []graphstore.VertexExpiryEffect[S]) (int, error) {
+	if !c.storage.readsOmittedVertexSlots() || c.storage.expectedGeneration != 0 ||
+		c.storage.recoveryExpired || c.storage.hasDetachedReset.Load() || c.hasPendingVertexAbsencesLocked() {
+		return 0, graphstore.ErrGenerationChanged
+	}
+	omitted := 0
+	for _, effect := range effects {
+		key := effect.Key
+		_, clockEdited := c.vertexHLC[key]
+		_, barrierEdited := c.vertexBarrierEdits[key]
+		_, tombstoneEdited := c.vertexTombstoneEdits[key]
+		if effect.Metadata.Expiration.IsZero() || clockEdited || barrierEdited || tombstoneEdited {
+			return 0, fmt.Errorf("%w: expired Vertex has no settled finite preimage", graphstore.ErrInvalidRow)
+		}
+		slot := c.appliedVertexSlotLocked(key)
+		switch {
+		case slot.kind == appliedVertexCold && slot.expiration.Equal(effect.Metadata.Expiration):
+			// The resident deletion accounts for this row.
+		case slot.kind == appliedVertexMissing && c.isolatedVertexLocked(key):
+			omitted++
+		default:
+			return 0, fmt.Errorf("%w: expired Vertex disagrees with applied membership", graphstore.ErrInvalidRow)
+		}
+	}
+	if omitted > c.storage.vertexCount-c.vertices.Count() {
+		return 0, fmt.Errorf("%w: expired omitted Vertices exceed the applied census", graphstore.ErrInvalidRow)
+	}
+	return omitted, nil
 }
 
 func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry[S], clean bool) {
@@ -573,19 +615,27 @@ func (c *GraphCache[S, T]) removeStoredEdgeLocked(key graphstore.EdgeKey[S], sta
 	}
 }
 
-func (c *GraphCache[S, T]) retireIsolatedStoredEndpointLocked(endpoint S) bool {
+func (c *GraphCache[S, T]) retireIsolatedStoredEndpointLocked(endpoint S) (time.Time, bool) {
 	// A detached pending reset can still own committed incidence outside
 	// the settled dictionary. Leave its endpoint descriptors in place.
-	if !c.storage.omitsPermanentIsolatedVertices || c.storage.hasDetachedReset.Load() {
-		return false
+	if !c.storage.readsOmittedVertexSlots() || c.storage.hasDetachedReset.Load() {
+		return time.Time{}, false
 	}
 	_, expiry, present, cold := c.vertices.PeekResident(endpoint)
 	_, pendingClock := c.vertexHLC[endpoint]
 	if !present || !cold || pendingClock || c.pendingVertexAbsenceLocked(endpoint) != nil ||
-		!c.permanentIsolatedVertexLocked(endpoint, expiry) {
-		return false
+		!c.canOmitVertexDescriptorLocked(endpoint, expiry, c.storage.omitsFiniteIsolatedVertices) {
+		return time.Time{}, false
+	}
+	if !expiry.IsZero() {
+		_, barrierEdited := c.vertexBarrierEdits[endpoint]
+		_, tombstoneEdited := c.vertexTombstoneEdits[endpoint]
+		if c.storage.expectedGeneration != 0 || c.storage.recoveryExpired || barrierEdited || tombstoneEdited {
+			return time.Time{}, false
+		}
 	}
 	// Drop only the descriptor. The untouched primary row still owns
-	// the physical Vertex count and causal identity.
-	return c.vertices.Detach(endpoint)
+	// the physical Vertex count and causal identity. The Delete stage
+	// retains the original deadline for rollback after WAL selection.
+	return expiry, c.vertices.Detach(endpoint)
 }

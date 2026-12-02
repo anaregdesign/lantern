@@ -18,7 +18,7 @@ func RestoreGraphStorage(ctx context.Context, graph *graphcache.GraphCache[strin
 	return restoreGraphStorage(ctx, graph, db, graph.RestoreStorageForServing)
 }
 
-// RestoreGraphOnlyStorage keeps permanent isolated Vertex descriptors in
+// RestoreGraphOnlyStorage keeps isolated Vertex primaries in
 // Tarp for the production GraphOnly runtime with storage-backed queries.
 func RestoreGraphOnlyStorage(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB) (TarpGraphStager, error) {
 	return restoreGraphStorage(ctx, graph, db, graph.RestoreGraphOnlyStorageForServing)

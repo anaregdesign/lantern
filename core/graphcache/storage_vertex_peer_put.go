@@ -150,3 +150,74 @@ func (c *GraphCache[S, T]) capturePeerVertexPutRepairLocked(
 	}
 	return repair, nil
 }
+
+// ApplyOwnedPeerVertexBarrierOverLivePut admits one strictly newer explicit
+// D3 over the only pending live WAL on a previously committed finite isolated
+// Vertex. The serving publisher excludes other writes to this key. Either
+// owner may select first while the D3 masks both possible durable preimages.
+func (c *GraphCache[S, T]) ApplyOwnedPeerVertexBarrierOverLivePut(
+	ctx context.Context, key S, stamp hlc.Timestamp, lineage uint64, earlier StoredVertexPutWitness[T],
+) (*StoredVertexAbsence[S, T], error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.supportsStagedVertexTerminalLocked() || !c.storage.readsOmittedVertexSlots() ||
+		!c.storage.omitsFiniteIsolatedVertices || c.storage.hasDetachedReset.Load() ||
+		earlier.Stamp == (hlc.Timestamp{}) || !earlier.Stamp.Less(stamp) || earlier.Expiration.IsZero() ||
+		earlier.Matches == nil || !c.isolatedVertexLocked(key) {
+		return nil, ErrStoredVertexPutPreimage
+	}
+	if c.publicationGate != nil {
+		c.publicationGate.Lock()
+		defer c.publicationGate.Unlock()
+	}
+	if c.pendingVertexAbsenceLocked(key) != nil ||
+		!c.matchesStoredLiveVertexPutLocked(key, earlier.Stamp, earlier.Expiration, earlier.Matches) {
+		return nil, ErrStoredVertexPutPreimage
+	}
+
+	var physical storedVertexPhysicalRow
+	err := c.withStoredVertexPreimageCut(ctx, lineage, func(view *graphstore.ReadView) error {
+		var err error
+		physical, err = c.storage.physicalVertexRow(view, key)
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	before := physical.preimage
+	if !before.present || before.hasFloors() || before.meta.Expiration.IsZero() || !before.meta.HLC.Less(earlier.Stamp) {
+		return nil, ErrStoredVertexPutPreimage
+	}
+	slot := c.appliedVertexSlotLocked(key)
+	applied := map[S]storedVertexBefore{key: {present: true, meta: graphstore.VertexMetadata{
+		HLC: earlier.Stamp, Expiration: earlier.Expiration,
+	}}}
+	items := []VertexItem[S, T]{{Key: key, CausalBarrier: true}}
+	outcomes := []PutOutcome{PutOutcomeSuperseded}
+	now := c.applicationTime()
+	accepted, _ := c.planVertexPutsLocked(items, stamp, applied, now, outcomes)
+	if len(accepted) != 1 || outcomes[0] != PutOutcomeExpired {
+		return nil, ErrStoredVertexPutPreimage
+	}
+	stage, err := c.prepareStagedVertexMutationLocked([]S{key}, nil, nil, now, applied)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	owner := &StoredVertexAbsence[S, T]{
+		cache: c, storage: c.storage, lineage: lineage, terminal: tombstoneEntry{ts: stamp},
+		before:     map[S]storedVertexPhysicalRow{key: physical},
+		earlierPut: &storedVertexEarlierPut[T]{meta: applied[key].meta, value: slot.value},
+	}
+	if err := owner.registerLocked(); err != nil {
+		return nil, err
+	}
+	stage.absence = owner
+	stage.applyPutLocked(items, accepted, outcomes, stamp, applied)
+	return owner, nil
+}

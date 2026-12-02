@@ -15,7 +15,7 @@ type stagedEdgeAdd[S comparable, T any] struct {
 	results             EdgeAddOutcomes
 	edgeCount           int
 	dfBefore            map[vertexID]stagedValue[int]
-	omittedEndpoints    map[S]bool
+	omittedEndpoints    omittedEdgeEndpoints[S]
 	promotedEndpoints   []S
 	applied             bool
 	storedAppend        *storedEdgeAppend[S]
@@ -105,7 +105,8 @@ func (c *GraphCache[S, T]) stagedEdgeAddEndpointItemsLocked(
 	results EdgeAddOutcomes,
 	endpoints []VertexItem[S, T],
 	indexByKey map[S]int,
-	committed, omitted map[S]bool,
+	committed map[S]bool,
+	omitted omittedEdgeEndpoints[S],
 	now time.Time,
 ) []int {
 	live := make(map[S]bool, len(endpoints))
@@ -118,7 +119,7 @@ func (c *GraphCache[S, T]) stagedEdgeAddEndpointItemsLocked(
 		for _, endpoint := range [...]S{item.Tail, item.Head} {
 			if !initialized[endpoint] {
 				if committed == nil {
-					live[endpoint] = omitted[endpoint] || c.vertices.HasAt(endpoint, now)
+					live[endpoint] = c.edgeEndpointLiveLocked(endpoint, omitted, now)
 				} else {
 					live[endpoint] = committed[endpoint]
 				}
@@ -140,6 +141,25 @@ func (c *GraphCache[S, T]) stagedEdgeAddEndpointItemsLocked(
 		}
 	}
 	return indexes
+}
+
+// A revived omitted endpoint already owns a physical Vertex row. Transfer
+// that exact preimage to the existing undo journal before taking the slot.
+func (s *stagedEdgeAdd[S, T]) omittedVertexPreimages(keys []S) map[S]storedVertexBefore {
+	omitted := s.omittedEndpoints
+	if s.storedAppend != nil {
+		omitted = s.storedAppend.endpointPromotions
+	}
+	var preimages map[S]storedVertexBefore
+	for _, key := range keys {
+		if row := omitted[key]; row.present {
+			if preimages == nil {
+				preimages = make(map[S]storedVertexBefore)
+			}
+			preimages[key] = storedVertexBefore{omitted: true, meta: row.meta, present: true}
+		}
+	}
+	return preimages
 }
 
 func (s *stagedEdgeAdd[S, T]) applyLocked(
@@ -171,8 +191,8 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 	c := s.cache
 	s.edgeCount = c.edges.edgeCount
 	if s.storedAppend != nil {
-		for key := range s.storedAppend.endpointPromotions {
-			s.promoteEndpointLocked(key)
+		for key, before := range s.storedAppend.endpointPromotions {
+			s.promoteEndpointLocked(key, before.meta.Expiration)
 		}
 	}
 	if c.edges.df != nil {
@@ -181,7 +201,7 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 	for _, plan := range s.plans {
 		if plan.before != nil {
 			c.edges.mu.Lock()
-			c.edges.tf[plan.tailID][plan.headID] = plan.after
+			c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.after)
 			c.edges.mu.Unlock()
 			continue
 		}
@@ -190,24 +210,19 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 		plan.headID = c.dict.intern(plan.key.Head)
 		if len(s.omittedEndpoints) != 0 {
 			for _, key := range [...]S{plan.key.Tail, plan.key.Head} {
-				if s.omittedEndpoints[key] {
-					s.promoteEndpointLocked(key)
+				if before := s.omittedEndpoints[key]; before.present {
+					s.promoteEndpointLocked(key, before.meta.Expiration)
 					delete(s.omittedEndpoints, key)
 				}
 			}
 		}
 		s.captureIncomingBefore(plan.headID)
 		c.edges.mu.Lock()
-		heads := c.edges.tf[plan.tailID]
-		if heads == nil {
-			heads = make(map[vertexID]*weight)
-			c.edges.tf[plan.tailID] = heads
-		}
-		if heads[plan.headID] != nil {
+		if c.edges.tf[plan.tailID].get(plan.headID) != nil {
 			c.edges.mu.Unlock()
 			panic("graphcache: staged Add edge bucket drift")
 		}
-		heads[plan.headID] = plan.after
+		c.edges.insertBucketLocked(plan.tailID, plan.headID, plan.after)
 		c.edges.noteIncomingEdgeLocked(plan.headID)
 		c.edges.edgeCount++
 		c.edges.mu.Unlock()
@@ -237,12 +252,12 @@ func (s *stagedEdgeAdd[S, T]) applyOnlyEdgesLocked() {
 	s.applyEdgesLocked()
 }
 
-func (s *stagedEdgeAdd[S, T]) promoteEndpointLocked(key S) {
+func (s *stagedEdgeAdd[S, T]) promoteEndpointLocked(key S, expiration time.Time) {
 	if _, _, present, _ := s.cache.vertices.PeekResident(key); present {
-		return // An explicit Vertex in the same stage already installed the slot.
+		return // The Vertex stage already installed the slot.
 	}
 	s.promotedEndpoints = append(s.promotedEndpoints, key)
-	s.cache.materializePermanentEndpointLocked(key)
+	s.cache.materializeOmittedEndpointLocked(key, expiration)
 }
 
 func (s *stagedEdgeAdd[S, T]) rollbackEdgesLocked() {
@@ -253,20 +268,15 @@ func (s *stagedEdgeAdd[S, T]) rollbackEdgesLocked() {
 	c.edges.mu.Lock()
 	for _, plan := range s.plans {
 		if plan.before != nil {
-			if heads := c.edges.tf[plan.tailID]; heads != nil {
-				heads[plan.headID] = plan.before
+			if c.edges.tf[plan.tailID].count() != 0 {
+				c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.before)
 			}
 			continue
 		}
 		if !plan.created {
 			continue
 		}
-		if heads := c.edges.tf[plan.tailID]; heads != nil {
-			delete(heads, plan.headID)
-			if len(heads) == 0 {
-				delete(c.edges.tf, plan.tailID)
-			}
-		}
+		c.edges.removeBucketLocked(plan.tailID, plan.headID)
 	}
 	for headID, before := range s.dfBefore {
 		if before.set {

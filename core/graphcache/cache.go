@@ -124,22 +124,21 @@ type GraphCache[S comparable, T any] struct {
 	// resurrecting freshly-deleted data. Tombstones are reaped on the
 	// regular GC tick (sweepExpiredTombstonesLocked); steady-state cost
 	// for non-replicated workloads is one nil check per write.
-	vertexTombstones           map[S]tombstoneEntry // RAM and materialized images.
-	vertexTombstoneRetention   map[S]time.Time      // Non-nil for a durable deadline projection.
-	vertexTombstoneEdits       map[S]tombstoneEntry // Missing is settled; the zero entry clears D4.
-	edgeTombstones             map[EdgeKey[S]]tombstoneEntry
-	edgeContributionTombstones map[EdgeContributionKey[S]]tombstoneEntry
+	vertexTombstones             map[S]tombstoneEntry // RAM and materialized images.
+	vertexDeadlinesOwnMembership bool                 // Durable D4 membership comes from the deadline index.
+	vertexTombstoneEdits         map[S]tombstoneEntry // Missing is settled; the zero entry clears D4.
+	edgeTombstones               map[EdgeKey[S]]tombstoneEntry
+	edgeContributionTombstones   map[EdgeContributionKey[S]]tombstoneEntry
 	// Once a contribution floor exists, the non-HLC Add fast path must use
 	// the aggregate lock to consult it before appending to a live bucket.
 	contributionTombstonesPresent  atomic.Bool
-	vertexTombstoneDeadlines       causalDeadlineHeap[S]
+	vertexTombstoneDeadlines       indexedCausalDeadlineHeap[S]
 	edgeTombstoneDeadlines         indexedCausalDeadlineHeap[EdgeKey[S]]
 	edgeContributionDeadlines      indexedCausalDeadlineHeap[EdgeContributionKey[S]]
 	vertexTombstoneDeadlineBytes   uint64
 	edgeTombstoneDeadlineBytes     uint64
 	edgeContributionDeadlineBytes  uint64
 	edgeContributionTombstoneBytes uint64
-	oldestVertexTombstoneDeadline  time.Time
 	oldestEdgeTombstoneDeadline    time.Time
 	oldestEdgeContributionDeadline time.Time
 

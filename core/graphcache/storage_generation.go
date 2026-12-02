@@ -36,12 +36,23 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 		c.edges.pinWeights()
 		defer c.edges.unpinWeights()
 	}
+	finite := c.storage != nil && c.storage.omitsPermanentIsolatedVertices && c.storage.omitsFiniteIsolatedVertices
 	var source *graphstore.ReadView
 	if c.storage != nil {
 		var err error
-		source, err = c.storage.read()
-		if err != nil {
-			return c.storage.fence(err)
+		if finite {
+			if target.Database() != c.storage.db || c.storage.expectedGeneration != 0 {
+				return graphstore.ErrGenerationChanged
+			}
+			source, err = target.PinBase(ctx)
+			if err != nil {
+				return err
+			}
+		} else {
+			source, err = c.storage.read()
+			if err != nil {
+				return c.storage.fence(err)
+			}
 		}
 		defer source.Close()
 	}
@@ -57,12 +68,21 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 	if err := c.checkPendingVertexAbsencesLocked(ctx, source); err != nil {
 		return err
 	}
-	c.migrateExpiredVertexHLCToBarriersLocked(now, source)
-	if err := c.StorageError(); err != nil {
-		return err
-	}
-	if err := c.writeStorageGenerationVertices(ctx, rows, chunk, source, now); err != nil {
-		return err
+	if finite {
+		if err := c.writeStorageGenerationVertexBarriers(ctx, rows, chunk, source); err != nil {
+			return err
+		}
+		if err := c.writeStorageGenerationFiniteVertices(ctx, rows, chunk, source, now); err != nil {
+			return err
+		}
+	} else {
+		c.migrateExpiredVertexHLCToBarriersLocked(now, source)
+		if err := c.StorageError(); err != nil {
+			return err
+		}
+		if err := c.writeStorageGenerationVertices(ctx, rows, chunk, source, now); err != nil {
+			return err
+		}
 	}
 	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
 		if chunk.Err() != nil {
@@ -94,13 +114,10 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 		chunk.Check(rows.PutEdge(chunk, g, key, edge))
 		return chunk.Err() == nil
 	})
-	if err := c.visitVertexBarriersLocked(ctx, source, func(k S, ts hlc.Timestamp) error {
-		if err := chunk.Err(); err != nil {
+	if !finite {
+		if err := c.writeStorageGenerationVertexBarriers(ctx, rows, chunk, source); err != nil {
 			return err
 		}
-		return rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: k}, graphstore.Floor{HLC: ts})
-	}); err != nil {
-		return err
 	}
 	for k, ts := range c.edgeCausalBarriers {
 		if chunk.Err() != nil {
@@ -144,6 +161,113 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 		return err
 	}
 	return target.BuildTopologyStats(ctx)
+}
+
+func (c *GraphCache[S, T]) writeStorageGenerationVertexBarriers(ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView) error {
+	return c.visitVertexBarriersLocked(ctx, source, func(key S, stamp hlc.Timestamp) error {
+		if err := chunk.Err(); err != nil {
+			return err
+		}
+		return rows.PutFloor(chunk, chunk.ID(), graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key}, graphstore.Floor{HLC: stamp})
+	})
+}
+
+// The finite omission path normalizes expiry only in the unpublished cut.
+// Walk the applied D3 family first, then let larger elapsed Vertex clocks
+// overwrite it while streaming primary/projection pairs. No expired-key map
+// or second pass over Vertex rows is needed.
+func (c *GraphCache[S, T]) writeStorageGenerationFiniteVertices(ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView, now time.Time) error {
+	sparse := c.storage.readsOmittedVertexSlots()
+	omitted := c.vertexCountLocked() - c.vertices.Count()
+	if omitted < 0 || !sparse && omitted != 0 {
+		return c.storage.fence(fmt.Errorf("%w: Vertex residency disagrees with the applied census", graphstore.ErrInvalidRow))
+	}
+	expectedCold := 0
+	c.vertices.RangeResident(func(key S, value T, expiry time.Time, cold bool) bool {
+		if chunk.Err() != nil {
+			return false
+		}
+		if cold {
+			expectedCold++
+			return true
+		}
+		stamp := c.vertexHLC[key]
+		if cache.IsLiveAt(expiry, now) {
+			chunk.Check(rows.PutVertex(chunk, chunk.ID(), key, graphstore.Vertex[T]{Value: value, Expiration: expiry, HLC: stamp}))
+		} else {
+			chunk.Check(c.stageStorageGenerationExpiryBarrier(rows, chunk, source, key, stamp))
+		}
+		return chunk.Err() == nil
+	})
+	if err := chunk.Err(); err != nil {
+		return err
+	}
+	selectCold := func(key S) bool {
+		if c.pendingVertexAbsenceLocked(key) != nil {
+			return false
+		}
+		_, _, present, cold := c.vertices.PeekResident(key)
+		return sparse && !present || cold
+	}
+	var reclaimed time.Time
+	seenCold, seenOmitted := 0, 0
+	for raw, err := range c.storage.rows.VerifiedVertexBytesMatching(ctx, source.Snapshot, source.Generation, selectCold) {
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		_, expiry, present, _ := c.vertices.PeekResident(raw.Key)
+		if present {
+			if !expiry.Equal(raw.Vertex.Expiration) {
+				return c.storage.fence(fmt.Errorf("%w: cold Vertex deadline changed", graphstore.ErrInvalidRow))
+			}
+			seenCold++
+		} else {
+			if !c.isolatedVertexLocked(raw.Key) {
+				return c.storage.fence(fmt.Errorf("%w: incident Vertex has no descriptor", graphstore.ErrInvalidRow))
+			}
+			seenOmitted++
+		}
+		if !cache.IsLiveAt(raw.Vertex.Expiration, now) {
+			if raw.Vertex.Expiration.After(reclaimed) {
+				reclaimed = raw.Vertex.Expiration
+			}
+			chunk.Check(c.stageStorageGenerationExpiryBarrier(rows, chunk, source, raw.Key, raw.Vertex.HLC))
+		} else {
+			value, err := c.storage.rows.DecodeVertexBytes(raw.Key, raw.Vertex)
+			if err != nil {
+				return c.storage.fence(err)
+			}
+			chunk.Check(rows.PutVertex(chunk, chunk.ID(), raw.Key, value))
+		}
+		if err := chunk.Err(); err != nil {
+			return err
+		}
+	}
+	if seenCold != expectedCold || seenOmitted != omitted {
+		return c.storage.fence(fmt.Errorf("%w: committed cold Vertex rows disagree with the applied census", graphstore.ErrInvalidRow))
+	}
+	inherited, err := graphstore.VertexExpiryWatermark(ctx, source.Snapshot, source.Generation)
+	if err != nil {
+		return c.onlineStorageError(ctx, err)
+	}
+	if inherited.After(reclaimed) {
+		reclaimed = inherited
+	}
+	if reclaimed.IsZero() {
+		return ctx.Err()
+	}
+	return graphstore.StageVertexExpiryWatermark(ctx, source.Snapshot, chunk, chunk.ID(), reclaimed)
+}
+
+func (c *GraphCache[S, T]) stageStorageGenerationExpiryBarrier(rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView, key S, stamp hlc.Timestamp) error {
+	if stamp == (hlc.Timestamp{}) {
+		return nil
+	}
+	prior, err := c.appliedVertexBarrierFromCutLocked(source, key)
+	if err != nil || prior.HLC != (hlc.Timestamp{}) && !prior.HLC.Less(stamp) {
+		return err
+	}
+	return rows.PutFloor(chunk, chunk.ID(), graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key}, graphstore.Floor{HLC: stamp})
 }
 
 func (c *GraphCache[S, T]) writeStorageGenerationVertices(ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView, now time.Time) error {

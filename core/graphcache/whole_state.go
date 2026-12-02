@@ -42,17 +42,16 @@ type graphCacheWholeState[S comparable, T any] struct {
 	vertexHLCHighWater             int
 	vertexTombstones               map[S]tombstoneEntry
 	vertexTombstoneEdits           map[S]tombstoneEntry
-	vertexTombstoneRetention       map[S]time.Time
+	vertexDeadlinesOwnMembership   bool
 	edgeTombstones                 map[EdgeKey[S]]tombstoneEntry
 	edgeContributionTombstones     map[EdgeContributionKey[S]]tombstoneEntry
-	vertexDeadlines                causalDeadlineHeap[S]
+	vertexDeadlines                indexedCausalDeadlineHeap[S]
 	edgeDeadlines                  indexedCausalDeadlineHeap[EdgeKey[S]]
 	edgeContributionDeadlines      indexedCausalDeadlineHeap[EdgeContributionKey[S]]
 	vertexDeadlineBytes            uint64
 	edgeDeadlineBytes              uint64
 	edgeContributionDeadlineBytes  uint64
 	edgeContributionTombstoneBytes uint64
-	oldestVertex                   time.Time
 	oldestEdge                     time.Time
 	oldestEdgeContribution         time.Time
 
@@ -133,7 +132,7 @@ func (c *GraphCache[S, T]) beginVertexReplacementStorageGenerationInstall(
 	folds *snapshotSourceFoldReuse[S, T],
 ) (*WholeStateInstall[S, T], error) {
 	if base == nil || replacement == nil || !base.reuseVertexReplacementDescriptors &&
-		(!base.reusePermanentVertexPayloads || !replacement.OnlyPermanentPayloadReplacements() || folds != nil) {
+		(!base.reuseSparseColdProjection || !replacement.OnlyPermanentPayloadReplacements() || folds != nil) {
 		return nil, errors.New("graphcache: missing certified cold Vertex replacement base")
 	}
 	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, folds)
@@ -199,16 +198,9 @@ func (c *GraphCache[S, T]) prepareSnapshotVertexDescriptorsLocked(
 					c.deleteVertexStoragePreindexedLocked(removal.Key)
 					hasFloor := removal.Tombstone != (graphstore.Floor{})
 					if hasFloor {
-						deadline := removal.Tombstone.Expiration
 						c.setVertexTombstoneProjectionLocked(removal.Key, tombstoneEntry{
-							ts: removal.Tombstone.HLC, expiration: deadline,
+							ts: removal.Tombstone.HLC, expiration: removal.Tombstone.Expiration,
 						})
-						// Only the changed deadlines belong to the selector.
-						// Normal maintenance can compact stale entries.
-						c.pushVertexTombstoneDeadlineLocked(removal.Key, deadline)
-						if c.oldestVertexTombstoneDeadline.IsZero() || deadline.Before(c.oldestVertexTombstoneDeadline) {
-							c.oldestVertexTombstoneDeadline = deadline
-						}
 					}
 					c.updateVertexCausalIdentityLocked(removal.Key, removal.Clocked, hasFloor)
 				}
@@ -318,7 +310,7 @@ func (c *GraphCache[S, T]) BeginSnapshotGraphEditsStorageGenerationInstall(
 	return stage, nil
 }
 
-func (c *GraphCache[S, T]) canInstallSnapshotEdgeLocked(key graphstore.EdgeKey[S], sources iter.Seq[[24]byte]) bool {
+func (c *GraphCache[S, T]) canInstallSnapshotEdgeBucketLocked(key graphstore.EdgeKey[S], sources iter.Seq[[24]byte]) bool {
 	if c.edges.bucket(key.Tail, key.Head) != nil || c.edgeHasFloorsLocked(key) {
 		return false
 	}
@@ -327,6 +319,13 @@ func (c *GraphCache[S, T]) canInstallSnapshotEdgeLocked(key graphstore.EdgeKey[S
 		if _, retained := c.edgeContributionTombstones[contribution]; retained {
 			return false
 		}
+	}
+	return true
+}
+
+func (c *GraphCache[S, T]) canInstallSnapshotEdgeLocked(key graphstore.EdgeKey[S], sources iter.Seq[[24]byte]) bool {
+	if !c.canInstallSnapshotEdgeBucketLocked(key, sources) {
+		return false
 	}
 	for _, endpoint := range [...]S{key.Tail, key.Head} {
 		_, expiration, present, cold := c.vertices.PeekResident(endpoint)
@@ -392,7 +391,7 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	candidateHasSearchIndex := candidate.searchIndex != nil
 	candidateHasAbsences := candidate.hasPendingVertexAbsencesLocked()
 	candidateStore := candidate.storage
-	candidateSparse := candidateStore != nil && candidateStore.omitsPermanentIsolatedVertices
+	candidateOmission := candidateStore.vertexOmissionPolicy()
 	var next graphCacheWholeState[S, T]
 	var materialized materializedVertexFloors
 	if equivalent == nil {
@@ -410,7 +409,7 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	c.publicationGate.Lock()
 	c.searchCommitMu.Lock()
 	var err error
-	receiverSparse := c.storage != nil && c.storage.omitsPermanentIsolatedVertices
+	receiverOmission := c.storage.vertexOmissionPolicy()
 	switch {
 	case c.hasPendingVertexAbsencesLocked() || candidateHasAbsences:
 		err = ErrStoredVertexAbsencePending
@@ -422,9 +421,9 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 		err = errors.New("graphcache: whole-state candidate policy differs")
 	case target != nil && (c.storage == nil || c.storage.db != target.Database() || c.storage.expectedGeneration != 0 ||
 		candidateStore == nil || candidateStore.db != target.Database() || candidateStore.expectedGeneration != target.ID() ||
-		receiverSparse != candidateSparse):
+		receiverOmission != candidateOmission):
 		err = graphstore.ErrGenerationChanged
-	case target == nil && equivalent == nil && (receiverSparse || candidateSparse):
+	case target == nil && equivalent == nil && (receiverOmission != 0 || candidateOmission != 0):
 		err = graphstore.ErrGenerationChanged
 	case equivalent != nil && (c.storage == nil || c.storage.db != equivalent.db || c.storage.expectedGeneration != 0 ||
 		c.searchIndex != nil || !c.storage.ownsEdgeReaders(c.edges) || c.storage.hasDetachedReset.Load()):
@@ -470,7 +469,7 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		vertexHLCHighWater:             c.vertexHLCHighWater,
 		vertexTombstones:               c.vertexTombstones,
 		vertexTombstoneEdits:           c.vertexTombstoneEdits,
-		vertexTombstoneRetention:       c.vertexTombstoneRetention,
+		vertexDeadlinesOwnMembership:   c.vertexDeadlinesOwnMembership,
 		edgeTombstones:                 c.edgeTombstones,
 		edgeContributionTombstones:     c.edgeContributionTombstones,
 		vertexDeadlines:                c.vertexTombstoneDeadlines,
@@ -480,7 +479,6 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		edgeDeadlineBytes:              c.edgeTombstoneDeadlineBytes,
 		edgeContributionDeadlineBytes:  c.edgeContributionDeadlineBytes,
 		edgeContributionTombstoneBytes: c.edgeContributionTombstoneBytes,
-		oldestVertex:                   c.oldestVertexTombstoneDeadline,
 		oldestEdge:                     c.oldestEdgeTombstoneDeadline,
 		oldestEdgeContribution:         c.oldestEdgeContributionDeadline,
 
@@ -519,7 +517,7 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.vertexHLCHighWater = state.vertexHLCHighWater
 	c.vertexTombstones = state.vertexTombstones
 	c.vertexTombstoneEdits = state.vertexTombstoneEdits
-	c.vertexTombstoneRetention = state.vertexTombstoneRetention
+	c.vertexDeadlinesOwnMembership = state.vertexDeadlinesOwnMembership
 	c.edgeTombstones = state.edgeTombstones
 	c.edgeContributionTombstones = state.edgeContributionTombstones
 	c.contributionTombstonesPresent.Store(len(state.edgeContributionTombstones) > 0)
@@ -530,7 +528,6 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.edgeTombstoneDeadlineBytes = state.edgeDeadlineBytes
 	c.edgeContributionDeadlineBytes = state.edgeContributionDeadlineBytes
 	c.edgeContributionTombstoneBytes = state.edgeContributionTombstoneBytes
-	c.oldestVertexTombstoneDeadline = state.oldestVertex
 	c.oldestEdgeTombstoneDeadline = state.oldestEdge
 	c.oldestEdgeContributionDeadline = state.oldestEdgeContribution
 

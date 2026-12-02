@@ -233,8 +233,22 @@ func checkStoredPrefixDeleteCandidateCap(t *testing.T, owned bool) {
 }
 
 func TestOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T) {
-	for _, name := range []string{"floor-free", "D4", "pending D4"} {
-		t.Run(name, func(t *testing.T) {
+	t.Run("permanent", func(t *testing.T) { testOwnedStoredPrefixDeleteIncludesOmittedVictims(t, false) })
+	t.Run("finite", func(t *testing.T) { testOwnedStoredPrefixDeleteIncludesOmittedVictims(t, true) })
+}
+
+func testOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T, finite bool) {
+	type testCase struct {
+		name    string
+		causal  bool
+		pending bool
+	}
+	cases := []testCase{{"floor-free", false, false}, {"D4", true, false}, {"pending D4", true, true}}
+	if finite {
+		cases = append(cases, testCase{"floor-free with pending D4", false, true})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 			if err != nil {
@@ -246,16 +260,29 @@ func TestOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T) {
 				t.Fatal(err)
 			}
 			const omitted, resident, untouched, masked = "target:a", "target:b", "other:a", "target:0"
+			const elapsed, later = "target:!", "target:c"
 			initial := []string{omitted, resident, untouched}
 			omissions := []string{omitted, untouched}
-			if name == "pending D4" {
+			if tc.pending {
 				initial = append(initial, masked)
 				omissions = append(omissions, masked)
 			}
+			at := time.Now().UTC()
 			before := graphstore.Vertex[string]{Value: "original", HLC: hlc.Timestamp{WallNs: 2}}
+			if finite {
+				before.Expiration = at.Add(time.Hour)
+				initial = append(initial, elapsed, later)
+				omissions = append(omissions, elapsed, later)
+			}
+			elapsedBefore := before
+			elapsedBefore.Expiration = at.Add(-time.Hour)
 			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 				for _, key := range initial {
-					if err := rows.PutVertex(w, gen, key, before); err != nil {
+					row := before
+					if key == elapsed {
+						row = elapsedBefore
+					}
+					if err := rows.PutVertex(w, gen, key, row); err != nil {
 						return err
 					}
 				}
@@ -265,6 +292,11 @@ func TestOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T) {
 			}
 			graph := NewGraphCacheWithStaging[string, string](time.Hour)
 			EnableStorageKeyPrefixIndex(graph)
+			if finite {
+				// Keep the elapsed key physically retained, as it would be
+				// between its deadline and the normal online GC cut.
+				graph.applicationClock = func() time.Time { return at.Add(-2 * time.Hour) }
+			}
 			if err := db.WithReadView(func(view *graphstore.ReadView) error {
 				return graph.RestoreStorageForServing(ctx, rows, view)
 			}); err != nil {
@@ -273,7 +305,9 @@ func TestOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T) {
 			if err := graph.CompleteStorageRecovery(ctx); err != nil {
 				t.Fatal(err)
 			}
+			graph.applicationClock = nil
 			graph.storage.omitsPermanentIsolatedVertices = true
+			graph.storage.omitsFiniteIsolatedVertices = finite
 			for _, key := range omissions {
 				if !graph.vertices.Detach(key) {
 					t.Fatalf("missing original descriptor for %s", key)
@@ -284,16 +318,37 @@ func TestOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = old.Close() }()
+			if finite {
+				firstLive := omitted
+				if tc.pending {
+					firstLive = masked
+				}
+				for _, sample := range []struct {
+					at   time.Time
+					want string
+				}{{elapsedBefore.Expiration.Add(-time.Nanosecond), elapsed}, {elapsedBefore.Expiration, firstLive}} {
+					graph.mu.Lock()
+					plan, err := graph.storedPrefixDeleteVictimsOnCutLocked(ctx, old, "target:", 1, nil, sample.at, nil)
+					graph.mu.Unlock()
+					if err != nil || !slices.Equal(plan.keys, []string{sample.want}) {
+						t.Fatalf("oldest cutoff at %v = %q/%v, want %q", sample.at, plan.keys, err, sample.want)
+					}
+				}
+			}
 			var floor graphstore.Floor
-			wantCausal := 1
-			if name != "floor-free" {
-				floor = graphstore.Floor{HLC: hlc.Timestamp{WallNs: 3}, Expiration: time.Now().Add(time.Hour).UTC()}
-				wantCausal = 3
+			wantCausal, wantPhysical := 1, 1
+			if finite {
+				wantCausal += 2
+				wantPhysical += 2
+			}
+			if tc.causal {
+				floor = graphstore.Floor{HLC: hlc.Timestamp{WallNs: 3}, Expiration: at.Add(time.Hour)}
+				wantCausal += 2
 			}
 			var pending *StoredVertexAbsence[string, string]
 			var pendingFloor graphstore.Floor
-			if name == "pending D4" {
-				pendingFloor = graphstore.Floor{HLC: hlc.Timestamp{WallNs: 4}, Expiration: floor.Expiration}
+			if tc.pending {
+				pendingFloor = graphstore.Floor{HLC: hlc.Timestamp{WallNs: 4}, Expiration: at.Add(time.Hour)}
 				outcomes, owner, err := graph.TryApplyOwnedPeerVertexDeletes(ctx, []string{masked}, pendingFloor.HLC, pendingFloor.Expiration)
 				if err != nil || owner == nil || !slices.Equal(outcomes, DeleteOutcomes{{Accepted: true, Existed: true}}) {
 					t.Fatalf("original pending mask = %v/%v/%v", outcomes, owner, err)
@@ -311,7 +366,7 @@ func TestOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T) {
 			if err != nil || !used || owner == nil || !slices.Equal(victims, scope.Vertices) {
 				t.Fatalf("prefix owner = %v/%t/%v, victims %q", owner, used, err, victims)
 			}
-			if graph.VertexCount() != 1 || graph.vertices.Count() != 0 || graph.CausalMetadataStats().VertexEntries != wantCausal {
+			if graph.VertexCount() != wantPhysical || graph.vertices.Count() != 0 || graph.CausalMetadataStats().VertexEntries != wantCausal {
 				t.Fatal("prefix victims changed the physical/resident census or the retained causal union incorrectly")
 			}
 			for _, key := range scope.Vertices {
@@ -336,6 +391,14 @@ func TestOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T) {
 					row, found, err := rows.GetVertex(view.Snapshot, view.Generation, masked)
 					if err != nil || !found || row != before || graph.pendingVertexAbsenceLocked(masked) != pending {
 						t.Fatalf("new prefix WAL changed the earlier pending owner: %+v/%t/%v", row, found, err)
+					}
+				}
+				if finite {
+					for key, want := range map[string]graphstore.Vertex[string]{elapsed: elapsedBefore, later: before} {
+						row, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+						if err != nil || !found || row != want {
+							t.Fatalf("uncaptured finite key %s = %+v/%t/%v, want %+v", key, row, found, err, want)
+						}
 					}
 				}
 				for _, key := range scope.Vertices {
@@ -370,6 +433,14 @@ func TestOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T) {
 			}
 			if value, found, err := graph.ReadVertex(untouched); err != nil || !found || value != before.Value {
 				t.Fatalf("out-of-scope omitted Vertex was changed: %q/%t/%v", value, found, err)
+			}
+			if finite {
+				if _, found, err := graph.ReadVertex(elapsed); err != nil || found {
+					t.Fatalf("elapsed physical row was exposed: %t/%v", found, err)
+				}
+				if value, found, err := graph.ReadVertex(later); err != nil || !found || value != before.Value {
+					t.Fatalf("later omitted Vertex failed to survive victim cap: %q/%t/%v", value, found, err)
+				}
 			}
 		})
 	}

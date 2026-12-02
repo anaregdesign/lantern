@@ -163,7 +163,7 @@ func (c *GraphCache[S, T]) edgeLifetimeLocked(key EdgeKey[S], now time.Time) lif
 		return lifetimeBefore{}
 	}
 	c.edges.mu.RLock()
-	weight := c.edges.tf[tail][head]
+	weight := c.edges.tf[tail].get(head)
 	c.edges.mu.RUnlock()
 	if weight == nil {
 		return lifetimeBefore{}

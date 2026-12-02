@@ -14,26 +14,6 @@ type causalDeadlineEntry[K comparable] struct {
 	deadline time.Time
 }
 
-type causalDeadlineHeap[K comparable] []causalDeadlineEntry[K]
-
-func (h causalDeadlineHeap[K]) Len() int           { return len(h) }
-func (h causalDeadlineHeap[K]) Less(i, j int) bool { return h[i].deadline.Before(h[j].deadline) }
-func (h causalDeadlineHeap[K]) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *causalDeadlineHeap[K]) Push(value any)    { *h = append(*h, value.(causalDeadlineEntry[K])) }
-func (h *causalDeadlineHeap[K]) Pop() any {
-	old := *h
-	last := len(old) - 1
-	value := old[last]
-	var zero causalDeadlineEntry[K]
-	old[last] = zero
-	if last == 0 {
-		*h = nil
-	} else {
-		*h = old[:last]
-	}
-	return value
-}
-
 // indexedCausalDeadlineHeap keeps exactly one deadline per key. The position
 // map follows heap swaps so a renewal or removal touches only its own heap
 // path, regardless of how many other tombstones are retained.
@@ -45,7 +25,9 @@ type indexedCausalDeadlineHeap[K comparable] struct {
 
 func (h indexedCausalDeadlineHeap[K]) Len() int { return len(h.entries) }
 func (h indexedCausalDeadlineHeap[K]) Less(i, j int) bool {
-	return h.entries[i].deadline.Before(h.entries[j].deadline)
+	a, b := h.entries[i].deadline, h.entries[j].deadline
+	// An untimed applied Vertex floor sorts after every finite deadline.
+	return !a.IsZero() && (b.IsZero() || a.Before(b))
 }
 func (h indexedCausalDeadlineHeap[K]) Swap(i, j int) {
 	h.entries[i], h.entries[j] = h.entries[j], h.entries[i]
@@ -99,6 +81,14 @@ func (h *indexedCausalDeadlineHeap[K]) remove(key K) bool {
 	}
 	heap.Remove(h, pos)
 	return true
+}
+
+func (h *indexedCausalDeadlineHeap[K]) deadline(key K) (time.Time, bool) {
+	pos, ok := h.positions[key]
+	if !ok {
+		return time.Time{}, false
+	}
+	return h.entries[pos].deadline, true
 }
 
 // shrink releases backing storage after a large fall in retained deadlines.
@@ -226,7 +216,9 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 	}
 	stats.VertexOverLimit = stats.MaxVertexEntries > 0 && stats.VertexEntries > stats.MaxVertexEntries
 	stats.EdgeOverLimit = stats.MaxEdgeEntries > 0 && stats.EdgeEntries > stats.MaxEdgeEntries
-	stats.OldestVertexRetentionDeadline = c.oldestVertexTombstoneDeadline
+	if c.vertexTombstoneDeadlines.Len() > 0 {
+		stats.OldestVertexRetentionDeadline = c.vertexTombstoneDeadlines.entries[0].deadline
+	}
 	stats.OldestEdgeRetentionDeadline = c.oldestEdgeTombstoneDeadline
 	if deadline := c.oldestEdgeContributionDeadline; !deadline.IsZero() &&
 		(stats.OldestEdgeRetentionDeadline.IsZero() || deadline.Before(stats.OldestEdgeRetentionDeadline)) {
@@ -235,19 +227,18 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 	return stats
 }
 
-const causalDeadlineCompactSlack = 1024
-
-func (c *GraphCache[S, T]) trackVertexTombstoneDeadlineLocked(key S, deadline time.Time) {
-	c.pushVertexTombstoneDeadlineLocked(key, deadline)
-	c.compactVertexTombstoneDeadlinesLocked()
-	c.refreshOldestVertexTombstoneDeadlineLocked()
-}
-
-func (c *GraphCache[S, T]) pushVertexTombstoneDeadlineLocked(key S, deadline time.Time) {
-	if !deadline.IsZero() {
-		heap.Push(&c.vertexTombstoneDeadlines, causalDeadlineEntry[S]{key: key, deadline: deadline})
+func (c *GraphCache[S, T]) updateVertexTombstoneDeadlineLocked(key S, deadline time.Time, retained bool) {
+	previous, _ := c.vertexTombstoneDeadlines.deadline(key)
+	if retained {
+		c.vertexTombstoneDeadlines.upsert(key, deadline)
+	} else {
+		c.vertexTombstoneDeadlines.remove(key)
+	}
+	if previous.IsZero() && !deadline.IsZero() {
 		c.vertexTombstoneDeadlineBytes += causalVertexDeadlineEntryBaseBytes + causalKeyPayloadBytes(key)
 		c.updateVertexCausalBytesHighWaterLocked()
+	} else if !previous.IsZero() && deadline.IsZero() {
+		c.vertexTombstoneDeadlineBytes -= causalVertexDeadlineEntryBaseBytes + causalKeyPayloadBytes(key)
 	}
 }
 
@@ -270,45 +261,11 @@ func (c *GraphCache[S, T]) removeEdgeTombstoneDeadlineLocked(key EdgeKey[S]) {
 	c.refreshOldestEdgeTombstoneDeadlineLocked()
 }
 
-func (c *GraphCache[S, T]) refreshOldestVertexTombstoneDeadlineLocked() {
-	for len(c.vertexTombstoneDeadlines) > 0 {
-		entry := c.vertexTombstoneDeadlines[0]
-		current, ok := c.vertexTombstoneDeadlineLocked(entry.key)
-		if ok && !current.IsZero() && current.Equal(entry.deadline) {
-			c.oldestVertexTombstoneDeadline = entry.deadline
-			return
-		}
-		removed := heap.Pop(&c.vertexTombstoneDeadlines).(causalDeadlineEntry[S])
-		c.vertexTombstoneDeadlineBytes -= causalVertexDeadlineEntryBaseBytes + causalKeyPayloadBytes(removed.key)
-	}
-	c.oldestVertexTombstoneDeadline = time.Time{}
-}
-
 func (c *GraphCache[S, T]) refreshOldestEdgeTombstoneDeadlineLocked() {
 	if c.edgeTombstoneDeadlines.Len() > 0 {
 		c.oldestEdgeTombstoneDeadline = c.edgeTombstoneDeadlines.entries[0].deadline
 	} else {
 		c.oldestEdgeTombstoneDeadline = time.Time{}
-	}
-}
-
-func (c *GraphCache[S, T]) compactVertexTombstoneDeadlinesLocked() {
-	count := c.vertexTombstoneCountLocked()
-	if len(c.vertexTombstoneDeadlines) <= 2*count+causalDeadlineCompactSlack {
-		return
-	}
-	rebuilt := make(causalDeadlineHeap[S], 0, count)
-	c.rangeVertexTombstoneDeadlinesLocked(func(key S, deadline time.Time) bool {
-		if !deadline.IsZero() {
-			rebuilt = append(rebuilt, causalDeadlineEntry[S]{key: key, deadline: deadline})
-		}
-		return true
-	})
-	heap.Init(&rebuilt)
-	c.vertexTombstoneDeadlines = rebuilt
-	c.vertexTombstoneDeadlineBytes = 0
-	for _, entry := range rebuilt {
-		c.vertexTombstoneDeadlineBytes += causalVertexDeadlineEntryBaseBytes + causalKeyPayloadBytes(entry.key)
 	}
 }
 

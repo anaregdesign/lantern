@@ -182,13 +182,13 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 			return
 		}
 		heads, ok := c.edges.headsOf(t)
-		if !ok || len(heads) == 0 {
+		if !ok || heads.count() == 0 {
 			return
 		}
 		// docLen is this tail's out-degree — the BM25 document length. Read
 		// once here so BM25 length-normalises every edge of the tail against
 		// the corpus mean (bm25AvgLen).
-		docLen := len(heads)
+		docLen := heads.count()
 		type neighbor struct {
 			head       S
 			expiration time.Time
@@ -214,7 +214,7 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 			})
 			selected = &selection
 		}
-		for headID, w := range heads {
+		for headID, w := range heads.all {
 			head, ok := c.edges.resolveID(headID)
 			if !ok {
 				continue
@@ -552,12 +552,12 @@ func (c *GraphCache[S, T]) pprPushLocked(ctx context.Context, seed S, alpha, eps
 		if !ok {
 			return row, nil
 		}
-		capacity := len(heads)
+		capacity := heads.count()
 		if view != nil {
 			capacity = min(capacity, 64)
 		}
 		edges := make([]pprEdge[S], 0, capacity)
-		for headID, w := range heads {
+		for headID, w := range heads.all {
 			if err := visit(1); err != nil {
 				return pprRow[S]{}, err
 			}
@@ -569,7 +569,7 @@ func (c *GraphCache[S, T]) pprPushLocked(ctx context.Context, seed S, alpha, eps
 			if !nonZero {
 				continue
 			}
-			weight := float64(c.scoreEdge(weighting, sum, headID, len(heads), bm25N, bm25AvgLen))
+			weight := float64(c.scoreEdge(weighting, sum, headID, heads.count(), bm25N, bm25AvgLen))
 			if weight <= 0 {
 				continue
 			}
@@ -806,8 +806,8 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 	for _, u := range touched {
 		var outs []pprEdge[S]
 		if heads, ok := c.edges.headsOf(u); ok {
-			docLen := len(heads)
-			for headID, w := range heads {
+			docLen := heads.count()
+			for headID, w := range heads.all {
 				head, ok := c.edges.resolveID(headID)
 				if !ok {
 					continue
@@ -873,10 +873,10 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 		}
 		// docLen is v's full out-degree — the BM25 document length, read the
 		// same way the sweep's adjacency pass and the BFS walk read it.
-		docLen := len(heads)
+		docLen := heads.count()
 		row := make(map[S]float32)
 		expRow := make(map[S]time.Time)
-		for headID, w := range heads {
+		for headID, w := range heads.all {
 			head, ok := c.edges.resolveID(headID)
 			if !ok || !inS[head] || !c.queryEdgeVisible(view, v, head) {
 				continue

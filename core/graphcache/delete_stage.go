@@ -45,14 +45,19 @@ type stagedDictRef[S comparable] struct {
 	count uint32
 }
 
+type retiredEdgeEndpoint[S comparable] struct {
+	key        S
+	expiration time.Time
+}
+
 type stagedEdgeDeleteUndo[S comparable] struct {
 	oldEdgeCount     int
-	tailMaps         map[vertexID]map[vertexID]*weight
+	tailsBefore      map[vertexID]edgeHeadSet
 	df               map[vertexID]stagedValue[int]
 	headIndexes      map[vertexID]*headIndex
 	dictRefs         map[vertexID]stagedDictRef[S]
 	dictFree         []vertexID
-	retiredEndpoints []S
+	retiredEndpoints []retiredEdgeEndpoint[S]
 
 	tombstoneMap   map[EdgeKey[S]]tombstoneEntry
 	tombstones     map[EdgeKey[S]]stagedValue[tombstoneEntry]
@@ -276,7 +281,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 		}
 	}
 	if stage.stored != nil && c.storage.omitsPermanentIsolatedVertices && len(needed) != 0 {
-		stage.undo.retiredEndpoints = make([]S, 0, len(needed))
+		stage.undo.retiredEndpoints = make([]retiredEdgeEndpoint[S], 0, len(needed))
 	}
 	return stage, nil
 }
@@ -360,7 +365,7 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	c := s.cache
 	u := &s.undo
 	u.oldEdgeCount = c.edges.edgeCount
-	u.tailMaps = make(map[vertexID]map[vertexID]*weight)
+	u.tailsBefore = make(map[vertexID]edgeHeadSet)
 	if c.edges.df != nil {
 		u.df = make(map[vertexID]stagedValue[int])
 	}
@@ -392,7 +397,7 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 		if plan.before == nil {
 			continue
 		}
-		u.tailMaps[plan.tailID] = c.edges.tf[plan.tailID]
+		u.tailsBefore[plan.tailID] = c.edges.tf[plan.tailID]
 		if u.df != nil {
 			if _, seen := u.df[plan.headID]; !seen {
 				count, present := c.edges.df[plan.headID]
@@ -464,7 +469,7 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 				func() {
 					c.edges.mu.Lock()
 					defer c.edges.mu.Unlock()
-					c.edges.tf[plan.tailID][plan.headID] = plan.after
+					c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.after)
 				}()
 			}
 		}
@@ -548,16 +553,17 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 		}
 		d.mu.Unlock()
 	}
-	for _, key := range u.retiredEndpoints {
-		c.materializePermanentEndpointLocked(key)
+	for _, endpoint := range u.retiredEndpoints {
+		c.materializeOmittedEndpointLocked(endpoint.key, endpoint.expiration)
 	}
 	c.edges.mu.Lock()
-	for tailID, heads := range u.tailMaps {
+	// Reattach the original container before restoring touched bucket pointers.
+	for tailID, heads := range u.tailsBefore {
 		c.edges.tf[tailID] = heads
 	}
 	for _, plan := range s.plans {
 		if plan.before != nil {
-			c.edges.tf[plan.tailID][plan.headID] = plan.before
+			c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.before)
 		}
 	}
 	for headID, old := range u.df {

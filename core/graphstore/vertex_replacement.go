@@ -136,13 +136,15 @@ type SnapshotGraphEdits[K comparable] struct {
 	Vertices   *GraphVertexReplacement[K]
 	Insertions *SnapshotEdgeInsertions[K]
 	Resets     *SnapshotEdgeResets[K]
+	Removal    *SnapshotEdgeRemoval[K]
 	Appends    map[EdgeKey[K]]int
 }
 
 // CompareSnapshotGraphEdits admits bounded existing Source edits and isolated
 // Vertex descriptor edits. New protected Add-only buckets may coexist with
 // isolated live Vertex insertions or replacements that leave their endpoints
-// unchanged. The caller verifies sealed native Edge provenance.
+// unchanged. A whole Edge removal must be the only change. The caller
+// verifies sealed native Edge provenance.
 func (r *Rows[K, V]) CompareSnapshotGraphEdits(
 	ctx context.Context, active, staged GenerationRows, at time.Time,
 ) (*SnapshotGraphEdits[K], error) {
@@ -156,6 +158,13 @@ func (r *Rows[K, V]) CompareSnapshotGraphEdits(
 			return nil, err
 		}
 		return &SnapshotGraphEdits[K]{Vertices: vertices, Resets: resets, Appends: counts}, nil
+	}
+	if newStats.Edges < oldStats.Edges {
+		removal, err := r.compareSnapshotEdgeRemoval(ctx, active, staged, at, oldStats, newStats)
+		if err != nil || removal == nil {
+			return nil, err
+		}
+		return &SnapshotGraphEdits[K]{Removal: removal}, nil
 	}
 	return r.compareSnapshotGraphInsertions(ctx, active, staged, at, oldStats, newStats)
 }

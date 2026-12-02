@@ -710,3 +710,250 @@ func TestWriteStorageGenerationIncludesOmittedVertexAndMasksPendingDelete(t *tes
 		t.Fatalf("missing pair was not recorded as a storage fault: %v", c.StorageError())
 	}
 }
+
+type finiteExportProbeCodec struct {
+	tarp.StringCodec
+	beforeDecode func(string) error
+}
+
+func (c *finiteExportProbeCodec) Decode(data []byte) (string, error) {
+	value := string(data)
+	if c.beforeDecode == nil {
+		return value, nil
+	}
+	return value, c.beforeDecode(value)
+}
+
+func TestWriteStorageGenerationFiniteOmittedVertices(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	open := func() *graphstore.DB {
+		t.Helper()
+		db, err := graphstore.Open(ctx, dir, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+	db := open()
+	codec := new(finiteExportProbeCodec)
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, codec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Now().UTC().Truncate(time.Second)
+	inherited := cutoff.Add(-time.Hour)
+	now := cutoff.Add(-time.Minute)
+	clock := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall, NodeID: node} }
+	floorKey := func(key string) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
+	}
+	future := cutoff.Add(time.Hour)
+	seed := map[string]graphstore.Vertex[string]{
+		"elapsed-raise":    {Value: "elapsed prior lower", Expiration: cutoff.Add(-time.Second), HLC: clock(12)},
+		"elapsed-keep":     {Value: "elapsed prior higher", Expiration: cutoff.Add(-time.Second), HLC: clock(12)},
+		"elapsed-zero":     {Value: "elapsed zero stamp", Expiration: cutoff},
+		"elapsed-resident": {Value: "elapsed resident", Expiration: cutoff.Add(-time.Second), HLC: clock(14)},
+		"future-isolated":  {Value: "live finite", Expiration: future, HLC: clock(16)},
+		"permanent":        {Value: "live permanent", HLC: clock(18)},
+		"z-cancel":         {Value: "cancel at live payload"},
+	}
+	const fillers = 260 // Forces a hidden batch flush before the last Vertex.
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		for key, row := range seed {
+			if err := rows.PutVertex(w, gen, key, row); err != nil {
+				return err
+			}
+		}
+		for i := range fillers {
+			if err := rows.PutVertex(w, gen, fmt.Sprintf("a-live-%03d", i), graphstore.Vertex[string]{Value: "filler", Expiration: future}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			rows.PutFloor(w, gen, floorKey("elapsed-raise"), graphstore.Floor{HLC: clock(10)}),
+			rows.PutFloor(w, gen, floorKey("elapsed-keep"), graphstore.Floor{HLC: clock(20)}),
+			graphstore.StageVertexExpiryWatermark(ctx, snap, w, gen, inherited),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restore := func(db *graphstore.DB) *GraphCache[string, string] {
+		t.Helper()
+		graph := NewGraphCacheWithStaging[string, string](0)
+		graph.applicationClock = func() time.Time { return now }
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	graph := restore(db)
+	graph.storage.omitsFiniteIsolatedVertices = true
+	for _, key := range []string{"elapsed-raise", "elapsed-keep", "elapsed-zero", "future-isolated"} {
+		if !graph.vertices.Detach(key) {
+			t.Fatalf("missing acknowledged finite slot %q", key)
+		}
+	}
+	if !graph.PutVertexWithExpirationHLC("warm-only", "elapsed warm", cutoff.Add(time.Second), clock(22)) {
+		t.Fatal("warm-only fixture was refused")
+	}
+	now = cutoff.Add(time.Second)
+	applied, resident, causal := graph.VertexCount(), graph.vertices.Count(), graph.CausalMetadataStats()
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	assertUnchanged := func() {
+		t.Helper()
+		if graph.VertexCount() != applied || graph.vertices.Count() != resident || graph.CausalMetadataStats() != causal || graph.StorageError() != nil {
+			t.Fatal("generation preparation changed its serving preimage")
+		}
+		if err := db.WithReadView(func(active *graphstore.ReadView) error {
+			if active.Generation != old.Generation || active.Revision != old.Revision {
+				t.Fatal("generation preparation changed the selected cut")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	begin := func() *graphstore.Generation {
+		t.Helper()
+		target, err := db.BeginGeneration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(target.Abort)
+		return target
+	}
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	codec.beforeDecode = func(value string) error {
+		if strings.HasPrefix(value, "elapsed") {
+			return errors.New("export decoded an elapsed payload")
+		}
+		if value == "cancel at live payload" {
+			cancel()
+		}
+		return nil
+	}
+	canceled := begin()
+	if err := graph.WriteStorageGeneration(cancelCtx, rows, canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("late export cancellation = %v", err)
+	}
+	if err := canceled.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+		if _, found, err := rows.Recovery(staged).GetVertexMetadata("a-live-000"); err != nil || !found {
+			t.Fatalf("test did not flush a hidden batch before cancellation: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	canceled.Abort()
+	assertUnchanged()
+	target := begin()
+	if err := graph.WriteStorageGeneration(ctx, rows, target); err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("test: reject finite export selection")
+	if err := target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return refused }); !errors.Is(err, refused) {
+		t.Fatalf("selector refusal = %v", err)
+	}
+	assertUnchanged()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	codec.beforeDecode = nil
+	for key, want := range seed {
+		if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !found || got != want {
+			t.Fatalf("old pinned %q changed: %+v/%t/%v", key, got, found, err)
+		}
+	}
+	if mark, err := graphstore.VertexExpiryWatermark(ctx, old.Snapshot, old.Generation); err != nil || !mark.Equal(inherited) {
+		t.Fatalf("old expiry watermark = %v/%v", mark, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := open()
+	if err := reopened.WithReadView(func(active *graphstore.ReadView) error {
+		for _, key := range []string{"elapsed-raise", "elapsed-keep", "elapsed-zero", "elapsed-resident", "warm-only"} {
+			if _, found, err := rows.GetVertex(active.Snapshot, active.Generation, key); err != nil || found {
+				t.Fatalf("elapsed Vertex %q selected: %t/%v", key, found, err)
+			}
+		}
+		for _, key := range []string{"future-isolated", "permanent"} {
+			if got, found, err := rows.GetVertex(active.Snapshot, active.Generation, key); err != nil || !found || got != seed[key] {
+				t.Fatalf("live Vertex %q changed: %+v/%t/%v", key, got, found, err)
+			}
+		}
+		for key, stamp := range map[string]hlc.Timestamp{"elapsed-raise": clock(12), "elapsed-keep": clock(20), "elapsed-zero": {}, "elapsed-resident": clock(14), "warm-only": clock(22)} {
+			if floor, found, err := rows.GetFloor(active.Snapshot, active.Generation, floorKey(key)); err != nil || found != (stamp != (hlc.Timestamp{})) || floor.HLC != stamp {
+				t.Fatalf("selected D3 %q = %+v/%t/%v, want %v", key, floor, found, err, stamp)
+			}
+		}
+		if mark, err := graphstore.VertexExpiryWatermark(ctx, active.Snapshot, active.Generation); err != nil || !mark.Equal(cutoff) {
+			t.Fatalf("selected expiry watermark = %v/%v, want latest committed deadline %v", mark, err, cutoff)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if restored := restore(reopened); restored.VertexCount() != fillers+3 || restored.storage.omitsFiniteIsolatedVertices {
+		t.Fatalf("normal reopen census = %d, finite omission=%t", restored.VertexCount(), restored.storage.omitsFiniteIsolatedVertices)
+	}
+}
+
+func TestWriteStorageGenerationFiniteOmittedRejectsMissingElapsedPair(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Unix(5000, 0).UTC()
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.PutVertex(w, gen, "omitted", graphstore.Vertex[string]{Value: "old", Expiration: deadline})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	at := deadline.Add(-time.Second)
+	graph.applicationClock = func() time.Time { return at }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph.storage.omitsFiniteIsolatedVertices = true
+	if !graph.vertices.Detach("omitted") {
+		t.Fatal("fixture did not have a finite descriptor to omit")
+	}
+	at = deadline
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.DeleteVertex(w, gen, "omitted")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := graph.WriteStorageGeneration(ctx, rows, target); !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) {
+		t.Fatalf("missing elapsed pair escaped physical census: export=%v, fault=%v", err, graph.StorageError())
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -22,6 +23,7 @@ func TestOwnedPeerVertexPutUpdatesOmittedAndEqualHLCPrimaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	stamp := hlc.Timestamp{WallNs: 5}
+	deadline := time.Now().UTC().Add(time.Hour)
 	original := graphstore.Vertex[string]{Value: "original", HLC: stamp}
 	keys := []string{"delete", "replace"}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
@@ -40,20 +42,17 @@ func TestOwnedPeerVertexPutUpdatesOmittedAndEqualHLCPrimaries(t *testing.T) {
 	}
 	defer func() { _ = old.Close() }()
 	graph := NewGraphCacheWithStaging[string, string](0)
-	if err := graph.RestoreStorageForServing(ctx, rows, old); err != nil {
+	if err := graph.RestoreGraphOnlyStorageForServing(ctx, rows, old); err != nil {
 		t.Fatal(err)
 	}
 	if err := graph.CompleteStorageRecovery(ctx); err != nil {
 		t.Fatal(err)
 	}
-	graph.storage.omitsPermanentIsolatedVertices = true
-	for _, key := range keys {
-		if !graph.vertices.Detach(key) {
-			t.Fatalf("expected omitted positive seed for %q", key)
-		}
+	if graph.vertices.Count() != 0 || graph.VertexCount() != 2 {
+		t.Fatal("expected both selected preimages without descriptors")
 	}
 	items := []VertexItem[string, string]{
-		{Key: "delete", CausalBarrier: true}, {Key: "replace", Value: "replacement"},
+		{Key: "delete", CausalBarrier: true}, {Key: "replace", Value: "replacement", Expiration: deadline},
 	}
 	outcomes, final, owner, err := graph.TryApplyOwnedPeerVertexPuts(ctx, items, stamp, func(a, b string) bool { return a == b })
 	if err != nil || owner == nil || !owner.HoldsLivePreimage("replace") || owner.Absence() == nil ||
@@ -82,6 +81,9 @@ func TestOwnedPeerVertexPutUpdatesOmittedAndEqualHLCPrimaries(t *testing.T) {
 	if !owner.StorageLiveReplacementPublished("replace") || graph.StorageError() != nil || graph.hasPendingVertexAbsencesLocked() {
 		t.Fatalf("exact ack did not settle both keys: %v", graph.StorageError())
 	}
+	if graph.vertices.Count() != 0 || graph.VertexCount() != 1 || graph.VertexHLCCount() != 0 {
+		t.Fatal("exact peer repair retained the isolated finite descriptor or lost its census")
+	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
 		for _, key := range keys {
 			before, found, err := rows.GetVertex(old.Snapshot, old.Generation, key)
@@ -89,7 +91,7 @@ func TestOwnedPeerVertexPutUpdatesOmittedAndEqualHLCPrimaries(t *testing.T) {
 				t.Fatalf("old pin %q changed: %+v/%t/%v", key, before, found, err)
 			}
 			selected, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
-			if err != nil || found != (key == "replace") || found && (selected.HLC != stamp || selected.Value != "replacement") {
+			if err != nil || found != (key == "replace") || found && (selected.HLC != stamp || selected.Value != "replacement" || !selected.Expiration.Equal(deadline)) {
 				t.Fatalf("exact selected row %q = %+v/%t/%v", key, selected, found, err)
 			}
 		}

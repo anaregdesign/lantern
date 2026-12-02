@@ -256,12 +256,13 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			}
 		}
 
+		omittedPreimages := stage.omittedVertexPreimages(touchedVertices)
 		vertexStage, err := c.prepareStagedVertexMutationLocked(
 			touchedVertices,
 			searchBefore,
 			searchAfter,
 			applicationTime,
-			nil,
+			omittedPreimages,
 		)
 		if err != nil {
 			unlockAll()
@@ -274,6 +275,9 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		var clocks map[S]hlc.Timestamp
 		if stage.storedAppend == nil {
 			clocks, err = c.coldVertexClocksLocked(touchedVertices, nil)
+			for key, row := range omittedPreimages {
+				clocks = retainOmittedEndpointClock(clocks, key, row.meta.HLC)
+			}
 		} else {
 			clocks, err = stage.storedAppendEndpointClocks(vertexStage)
 			if graphFirst && errors.Is(err, graphstore.ErrGenerationChanged) {

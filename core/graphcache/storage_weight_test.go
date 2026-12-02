@@ -211,14 +211,14 @@ func BenchmarkColdEdgePut(b *testing.B) {
 				b.Fatal(err)
 			}
 			tail, head, _ := c.edges.lookupIDs(key.Tail, key.Head)
-			before := c.edges.tf[tail][head]
+			before := c.edges.tf[tail].get(head)
 			header := graphstore.Edge{HLC: before.lastHLC, LastOrdinal: before.lastOrdinal}
 			item := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 9}}
 			keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](key)}}
 			stamp := hlc.Timestamp{WallNs: 4}
 			b.ReportAllocs()
 			for b.Loop() {
-				c.edges.tf[tail][head] = projectStoredBucket(header, before.fold)
+				c.edges.replaceBucketLocked(tail, head, projectStoredBucket(header, before.fold))
 				outcomes := c.PutEdgesWithExpirationHLCOutcomes(item, stamp)
 				if outcomes[0] != PutOutcomeAppliedAndLive {
 					b.Fatal(outcomes)

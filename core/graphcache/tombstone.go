@@ -46,7 +46,6 @@ func (c *GraphCache[S, T]) setVertexTombstoneWithIdentityLocked(key S, ts hlc.Ti
 func (c *GraphCache[S, T]) installVertexTombstoneLocked(key S, retained tombstoneEntry, knownIdentity bool) {
 	before := knownIdentity || c.vertexHasCausalStateLocked(key)
 	c.setVertexTombstoneProjectionLocked(key, retained)
-	c.trackVertexTombstoneDeadlineLocked(key, retained.expiration)
 	c.updateVertexCausalIdentityLocked(key, before, true)
 }
 
@@ -510,4 +509,5 @@ func (c *GraphCache[S, T]) sweepExpiredTombstonesLocked(now time.Time) {
 	}
 	c.edgeTombstoneDeadlines.shrink()
 	c.edgeContributionDeadlines.shrink()
+	c.vertexTombstoneDeadlines.shrink()
 }

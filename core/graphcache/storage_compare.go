@@ -69,7 +69,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		value, expiry, present, cold := c.vertices.PeekResident(row.Key)
 		if !present {
 			if !c.storage.readsOmittedVertexSlots() ||
-				!c.permanentIsolatedVertexLocked(row.Key, row.Vertex.Expiration) {
+				!c.canOmitVertexDescriptorLocked(row.Key, row.Vertex.Expiration, c.storage.omitsFiniteIsolatedVertices) {
 				return false, nil
 			}
 			// This payload is committed and verified even without a slot.

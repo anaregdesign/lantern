@@ -164,6 +164,7 @@ func TestVertexGraphSnapshotMatchesCausalReplayOnSeededCut(t *testing.T) {
 	if err := replay.WriteStorageGeneration(ctx, rows, want); err != nil {
 		t.Fatal(err)
 	}
+	stageExpectedSnapshotExpiryWatermark(t, want, now)
 	assertVertexSnapshotRowsMatch(t, target, want)
 	if matches, err := live.MatchesStorageGeneration(ctx, rows, old); !matches || err != nil {
 		t.Fatalf("staging changed the serving graph: matches=%t, err=%v", matches, err)
@@ -328,5 +329,141 @@ func TestVertexGraphSnapshotNormalizesMixedColdBase(t *testing.T) {
 	}
 	if got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, expiredID); err != nil || !found || got.Weight != 2 {
 		t.Fatalf("original pinned Source = %+v/%t/%v", got, found, err)
+	}
+}
+
+func TestVertexGraphSnapshotExpiryWatermarkCountsOnlyReclaimedRows(t *testing.T) {
+	for _, reclaim := range []bool{true, false} {
+		name := "incoming born-expired only"
+		if reclaim {
+			name = "seeded Vertex at exact expiry"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+			db, err := graphstore.Open(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := time.Unix(10000, 0).UTC()
+			prior := at.Add(-time.Hour)
+			deadline, want := at.Add(time.Hour), prior
+			if reclaim {
+				deadline, want = at, at
+			}
+			original := graphstore.Vertex[string]{Value: "original", Expiration: deadline, HLC: hlc.Timestamp{WallNs: 1, NodeID: node}}
+			incoming := hlc.Timestamp{WallNs: 2, NodeID: node}
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(rows.PutVertex(w, gen, "seeded", original),
+					graphstore.StageVertexExpiryWatermark(ctx, snap, w, gen, prior))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			restore := func(db *graphstore.DB) *GraphCache[string, string] {
+				t.Helper()
+				g := NewGraphCacheWithStaging[string, string](0)
+				g.applicationClock = func() time.Time { return at.Add(-time.Nanosecond) }
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					return g.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := g.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return g
+			}
+			live := restore(db)
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(target.Abort)
+			replay, eligible, err := BeginVertexGraphSnapshot(ctx, rows, target, at, nil)
+			if err != nil || !eligible {
+				t.Fatalf("ordered Snapshot eligible=%t: %v", eligible, err)
+			}
+			t.Cleanup(func() { _ = replay.Close() })
+			if err := replay.Seed(live); err != nil {
+				t.Fatal(err)
+			}
+			if err := replay.Vertex(SnapshotVertex[string, string]{Key: "born-expired", Value: "incoming", HLC: incoming, Expiration: at}); err != nil {
+				t.Fatal(err)
+			}
+			if err := replay.Finish(); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
+				t.Fatal(err)
+			}
+			candidate, searchErr, err := live.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, target, at)
+			if err != nil || searchErr != nil {
+				t.Fatalf("detached candidate = %v/%v", searchErr, err)
+			}
+			stage, err := live.BeginGraphOnlyStorageGenerationInstall(candidate, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stage.Abort()
+			if err := target.Publish(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			stage.CommitStorageGeneration()
+
+			if watermark, err := graphstore.VertexExpiryWatermark(ctx, old.Snapshot, old.Generation); err != nil || !watermark.Equal(prior) {
+				t.Fatalf("old pin watermark = %v/%v, want %v", watermark, err, prior)
+			}
+			if value, found, err := rows.GetVertex(old.Snapshot, old.Generation, "seeded"); err != nil || !found || value != original {
+				t.Fatalf("old pin Vertex = %+v/%t/%v", value, found, err)
+			}
+			check := func(db *graphstore.DB, g *GraphCache[string, string]) {
+				t.Helper()
+				wantCount := 1
+				if reclaim {
+					wantCount = 0
+				}
+				if g.VertexCount() != wantCount || g.vertices.Count() != 0 {
+					t.Fatalf("selected census = %d/%d, want %d/0", g.VertexCount(), g.vertices.Count(), wantCount)
+				}
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					watermark, err := graphstore.VertexExpiryWatermark(ctx, view.Snapshot, view.Generation)
+					if err != nil || !watermark.Equal(want) {
+						t.Fatalf("selected expiry watermark = %v/%v, want %v", watermark, err, want)
+					}
+					for key, stamp := range map[string]hlc.Timestamp{"seeded": original.HLC, "born-expired": incoming} {
+						physical := key == "seeded" && !reclaim
+						if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil || found != physical {
+							t.Fatalf("selected physical Vertex %q = %t/%v, want %t", key, found, err, physical)
+						}
+						floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
+						if err != nil || found == physical || found && floor.HLC != stamp {
+							t.Fatalf("selected Vertex floor %q = %+v/%t/%v", key, floor, found, err)
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(db, live)
+			if err := errors.Join(old.Close(), db.Close()); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := graphstore.OpenExisting(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reopened.Close() })
+			check(reopened, restore(reopened))
+		})
 	}
 }

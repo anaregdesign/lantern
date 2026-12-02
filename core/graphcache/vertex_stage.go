@@ -39,8 +39,6 @@ type stagedVertexCausalUndo[S comparable] struct {
 	hlcs             map[S]stagedValue[hlc.Timestamp]
 	tombstoneMap     map[S]tombstoneEntry
 	tombstones       map[S]stagedValue[tombstoneEntry]
-	retentionMap     map[S]time.Time
-	retention        map[S]stagedValue[time.Time]
 	tombstoneEditMap map[S]tombstoneEntry
 	tombstoneEdits   map[S]stagedValue[tombstoneEntry]
 	barrierMap       map[S]hlc.Timestamp
@@ -56,82 +54,8 @@ type stagedVertexCausalUndo[S comparable] struct {
 	bytesHighWater uint64
 	rejected       uint64
 
-	deadlines      stagedDeadlineHeapUndo[S]
-	deadlineBytes  uint64
-	oldestDeadline time.Time
-}
-
-type stagedDeadlineHeapUndo[K comparable] struct {
-	entries causalDeadlineHeap[K]
-	cells   map[int]causalDeadlineEntry[K]
-}
-
-func (u *stagedDeadlineHeapUndo[K]) capture(h *causalDeadlineHeap[K]) {
-	u.entries = *h
-	u.cells = make(map[int]causalDeadlineEntry[K])
-}
-
-func (u *stagedDeadlineHeapUndo[K]) touch(index int) {
-	if index >= len(u.entries) {
-		return
-	}
-	if _, ok := u.cells[index]; !ok {
-		u.cells[index] = u.entries[index]
-	}
-}
-
-func (u *stagedDeadlineHeapUndo[K]) swap(h *causalDeadlineHeap[K], i, j int) {
-	u.touch(i)
-	u.touch(j)
-	(*h)[i], (*h)[j] = (*h)[j], (*h)[i]
-}
-
-func (u *stagedDeadlineHeapUndo[K]) push(h *causalDeadlineHeap[K], entry causalDeadlineEntry[K]) {
-	*h = append(*h, entry)
-	index := len(*h) - 1
-	for index > 0 {
-		parent := (index - 1) / 2
-		if !(*h)[index].deadline.Before((*h)[parent].deadline) {
-			break
-		}
-		u.swap(h, index, parent)
-		index = parent
-	}
-}
-
-func (u *stagedDeadlineHeapUndo[K]) pop(h *causalDeadlineHeap[K]) causalDeadlineEntry[K] {
-	last := len(*h) - 1
-	u.swap(h, 0, last)
-	u.touch(last)
-	entry := (*h)[last]
-	var zero causalDeadlineEntry[K]
-	(*h)[last] = zero
-	*h = (*h)[:last]
-	index := 0
-	for {
-		left := 2*index + 1
-		if left >= len(*h) {
-			break
-		}
-		child := left
-		if right := left + 1; right < len(*h) &&
-			(*h)[right].deadline.Before((*h)[left].deadline) {
-			child = right
-		}
-		if !(*h)[child].deadline.Before((*h)[index].deadline) {
-			break
-		}
-		u.swap(h, index, child)
-		index = child
-	}
-	return entry
-}
-
-func (u *stagedDeadlineHeapUndo[K]) restore(h *causalDeadlineHeap[K]) {
-	for index, entry := range u.cells {
-		u.entries[index] = entry
-	}
-	*h = u.entries
+	deadlines     map[S]time.Time
+	deadlineBytes uint64
 }
 
 func (u *stagedVertexDictionaryUndo[S]) capture(
@@ -198,12 +122,8 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 	u.hlcMap = c.vertexHLC
 	u.hlcs = make(map[S]stagedValue[hlc.Timestamp], len(keys))
 	u.tombstoneMap = c.vertexTombstones
-	u.retentionMap = c.vertexTombstoneRetention
 	if u.tombstoneMap != nil {
 		u.tombstones = make(map[S]stagedValue[tombstoneEntry], len(keys))
-	}
-	if u.retentionMap != nil {
-		u.retention = make(map[S]stagedValue[time.Time], len(keys))
 	}
 	u.tombstoneEditMap = c.vertexTombstoneEdits
 	if u.tombstoneEditMap != nil {
@@ -223,9 +143,11 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 			tombstone, present := c.vertexTombstones[key]
 			u.tombstones[key] = stagedValue[tombstoneEntry]{value: tombstone, set: present}
 		}
-		if u.retention != nil {
-			deadline, present := c.vertexTombstoneRetention[key]
-			u.retention[key] = stagedValue[time.Time]{value: deadline, set: present}
+		if deadline, present := c.vertexTombstoneDeadlines.deadline(key); present {
+			if u.deadlines == nil {
+				u.deadlines = make(map[S]time.Time)
+			}
+			u.deadlines[key] = deadline
 		}
 		if u.tombstoneEdits != nil {
 			floor, changed := c.vertexTombstoneEdits[key]
@@ -244,9 +166,7 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 	u.highWater = c.vertexCausalHighWater
 	u.bytesHighWater = c.vertexCausalBytesHighWater
 	u.rejected = c.vertexCausalRejected
-	u.deadlines.capture(&c.vertexTombstoneDeadlines)
 	u.deadlineBytes = c.vertexTombstoneDeadlineBytes
-	u.oldestDeadline = c.oldestVertexTombstoneDeadline
 }
 
 func restoreStagedValues[K comparable, V any](
@@ -272,7 +192,6 @@ func restoreStagedVertexCausalUndo[S comparable, T any](
 ) {
 	restoreStagedValues(&c.vertexHLC, u.hlcMap, u.hlcs)
 	restoreStagedValues(&c.vertexTombstones, u.tombstoneMap, u.tombstones)
-	restoreStagedValues(&c.vertexTombstoneRetention, u.retentionMap, u.retention)
 	restoreStagedValues(&c.vertexTombstoneEdits, u.tombstoneEditMap, u.tombstoneEdits)
 	restoreStagedValues(&c.vertexCausalBarriers, u.barrierMap, u.barriers)
 	c.vertexBarrierCount = u.barrierCount
@@ -283,9 +202,14 @@ func restoreStagedVertexCausalUndo[S comparable, T any](
 	c.vertexCausalHighWater = u.highWater
 	c.vertexCausalBytesHighWater = u.bytesHighWater
 	c.vertexCausalRejected = u.rejected
-	u.deadlines.restore(&c.vertexTombstoneDeadlines)
+	for key := range u.hlcs {
+		if deadline, retained := u.deadlines[key]; retained {
+			c.vertexTombstoneDeadlines.upsert(key, deadline)
+		} else {
+			c.vertexTombstoneDeadlines.remove(key)
+		}
+	}
 	c.vertexTombstoneDeadlineBytes = u.deadlineBytes
-	c.oldestVertexTombstoneDeadline = u.oldestDeadline
 }
 
 // takeColdClockLocked consumes the committed watermark as prior membership
@@ -460,42 +384,16 @@ func (s *stagedVertexMutation[S, T]) setVertexTombstoneLocked(
 	if !previous.matchesFloor(retained.floor()) {
 		c.trackVertexTombstoneEditLocked(key, retained)
 	}
-	expiration = retained.expiration
-	if !expiration.IsZero() {
-		s.causal.deadlines.push(
-			&c.vertexTombstoneDeadlines,
-			causalDeadlineEntry[S]{key: key, deadline: expiration},
-		)
-		c.vertexTombstoneDeadlineBytes += causalVertexDeadlineEntryBaseBytes + causalKeyPayloadBytes(key)
-		c.updateVertexCausalBytesHighWaterLocked()
-	}
-	s.refreshOldestVertexTombstoneDeadlineLocked()
 	c.updateVertexCausalIdentityLocked(key, before, true)
 }
 
 func (s *stagedVertexMutation[S, T]) clearVertexTombstoneLocked(key S) {
 	c := s.cache
 	present := c.dropVertexTombstoneProjectionLocked(key)
-	s.refreshOldestVertexTombstoneDeadlineLocked()
 	if present {
 		c.trackVertexTombstoneEditLocked(key, tombstoneEntry{})
 		c.updateVertexCausalIdentityLocked(key, true, c.vertexHasCausalStateLocked(key))
 	}
-}
-
-func (s *stagedVertexMutation[S, T]) refreshOldestVertexTombstoneDeadlineLocked() {
-	c := s.cache
-	for len(c.vertexTombstoneDeadlines) > 0 {
-		entry := c.vertexTombstoneDeadlines[0]
-		current, ok := c.vertexTombstoneDeadlineLocked(entry.key)
-		if ok && !current.IsZero() && current.Equal(entry.deadline) {
-			c.oldestVertexTombstoneDeadline = entry.deadline
-			return
-		}
-		removed := s.causal.deadlines.pop(&c.vertexTombstoneDeadlines)
-		c.vertexTombstoneDeadlineBytes -= causalVertexDeadlineEntryBaseBytes + causalKeyPayloadBytes(removed.key)
-	}
-	c.oldestVertexTombstoneDeadline = time.Time{}
 }
 
 func (s *stagedVertexMutation[S, T]) rollbackLocked() {
