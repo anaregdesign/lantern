@@ -54,6 +54,13 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 	return c.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup|restoreStorageOmitFinite)
 }
 
+// RestoreReceiptStorageForServing uses sparse descriptors without charging
+// pre-existing large payloads to the bounded mixed mutation's primary proof.
+// CompleteStorageRecovery must succeed before the private cache can serve.
+func (c *GraphCache[S, T]) RestoreReceiptStorageForServing(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
+	return c.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup|restoreStorageOmitFinite|restoreStorageLimitOmittedPayload)
+}
+
 type storageRestoreMode uint8
 
 const (
@@ -61,6 +68,7 @@ const (
 	restoreStorageGraphOnlySnapshot
 	restoreStorageOmitPermanent
 	restoreStorageOmitFinite
+	restoreStorageLimitOmittedPayload
 
 	restoreStorageDefault                 storageRestoreMode = 0
 	restoreStorageSparseStartup                              = restoreStorageStartup | restoreStorageOmitPermanent
@@ -76,7 +84,7 @@ func (m storageRestoreMode) finite() bool {
 }
 
 // vertexOmissionPolicy is read under the graph lock. Only the policy travels
-// between GraphOnly startup, preparation and the durable selector.
+// between startup, snapshot preparation and the durable selector.
 func (s *storageResidency[S, T]) vertexOmissionPolicy() storageRestoreMode {
 	var mode storageRestoreMode
 	if s != nil {
@@ -85,6 +93,9 @@ func (s *storageResidency[S, T]) vertexOmissionPolicy() storageRestoreMode {
 		}
 		if s.omitsFiniteIsolatedVertices {
 			mode |= restoreStorageOmitFinite
+		}
+		if s.limitOmittedVertexPayload {
+			mode |= restoreStorageLimitOmittedPayload
 		}
 	}
 	return mode
@@ -228,6 +239,7 @@ func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery gr
 // the same verified Vertex rows.
 func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode, indexDocument func(S, search.Document, time.Time) error) error {
 	c.storage.recoveryAt = now
+	c.storage.limitOmittedVertexPayload = mode&restoreStorageLimitOmittedPayload != 0
 	startup := mode.startup()
 	if startup || c.storage.expectedGeneration != 0 {
 		c.vertexDeadlinesOwnMembership = true
@@ -265,7 +277,7 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			}
 		}
 	}
-	return recovery.VisitVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], hasBarrier bool) error {
+	return recovery.VisitSizedVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], payloadSize int, hasBarrier bool) error {
 		v := entry.Vertex
 		if !cache.IsLiveAt(v.Expiration, now) {
 			c.storage.recoveryExpired = true
@@ -283,6 +295,10 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			return nil
 		}
 		key := entry.Key
+		if c.storage.limitOmittedVertexPayload && payloadSize > maxOmittedReceiptVertexPayload {
+			key = c.dict.canonicalKey(key)
+			c.storage.retainLargeVertexDescriptor(key, true)
+		}
 		if mode.sparse() && c.canOmitVertexDescriptorLocked(key, v.Expiration, mode.finite()) {
 			// The verified row contributes to the applied census and clock
 			// union without a descriptor. Restored Edge buckets already own

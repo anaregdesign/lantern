@@ -576,7 +576,7 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppend(ctx context.Context, rows *graph
 		if !before.matches(meta, found) {
 			return s.cache.storage.fence(fmt.Errorf("%w: promoted Edge endpoint changed before publication", graphstore.ErrInvalidRow))
 		}
-		if err := checkStoredIsolatedEndpoint(rows, snap, gen, key, before); err != nil {
+		if err := checkStoredIsolatedEndpoint(rows, snap, gen, key, before, s.cache.storage.limitOmittedVertexPayload); err != nil {
 			return s.cache.storage.fence(err)
 		}
 	}

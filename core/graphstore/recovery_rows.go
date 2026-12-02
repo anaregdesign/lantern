@@ -32,6 +32,14 @@ func (r RecoveryRows[K, V]) Vertices(ctx context.Context) iter.Seq2[VertexEntry[
 // the Vertex visitor learns whether the same key has a floor. The streams
 // share one cut and retain only the current records.
 func (r RecoveryRows[K, V]) VisitVerticesWithBarriers(ctx context.Context, visitVertex func(VertexEntry[K, V], bool) error, visitBarrier func(FloorEntry[K]) error) error {
+	return r.VisitSizedVerticesWithBarriers(ctx, func(row VertexEntry[K, V], _ int, hasBarrier bool) error {
+		return visitVertex(row, hasBarrier)
+	}, visitBarrier)
+}
+
+// VisitSizedVerticesWithBarriers includes the exact encoded payload length
+// from the verified primary, without re-encoding or retaining that payload.
+func (r RecoveryRows[K, V]) VisitSizedVerticesWithBarriers(ctx context.Context, visitVertex func(VertexEntry[K, V], int, bool) error, visitBarrier func(FloorEntry[K]) error) error {
 	next, stop := iter.Pull2(r.FloorsOfKind(ctx, VertexBarrier))
 	defer stop()
 	var barrier FloorEntry[K]
@@ -49,10 +57,15 @@ func (r RecoveryRows[K, V]) VisitVerticesWithBarriers(ctx context.Context, visit
 	if err := advance(); err != nil {
 		return err
 	}
-	for v, err := range r.Vertices(ctx) {
+	for raw, err := range r.rows.VerifiedVertexBytes(ctx, r.cut.snapshot, r.cut.generation) {
 		if err != nil {
 			return err
 		}
+		vertex, err := r.rows.DecodeVertexBytes(raw.Key, raw.Vertex)
+		if err != nil {
+			return err
+		}
+		v := VertexEntry[K, V]{Key: raw.Key, Vertex: vertex}
 		matched := false
 		if more {
 			vertexKey, err := r.rows.encodeKey(v.Key)
@@ -73,7 +86,7 @@ func (r RecoveryRows[K, V]) VisitVerticesWithBarriers(ctx context.Context, visit
 				}
 			}
 		}
-		if err := visitVertex(v, matched); err != nil {
+		if err := visitVertex(v, len(raw.Vertex.Value), matched); err != nil {
 			return err
 		}
 	}

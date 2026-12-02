@@ -502,6 +502,9 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 	}
 	for _, v := range effects.Vertices {
 		c.deleteVertexLocked(v.Key)
+		if c.storage.limitOmittedVertexPayload {
+			c.storage.retainLargeVertexDescriptor(v.Key, false)
+		}
 		// A nonzero watermark in the exact reclaimed preimage already
 		// owns a causal identity. Moving it to a permanent floor leaves
 		// the scalar unchanged even without a resident watermark entry.

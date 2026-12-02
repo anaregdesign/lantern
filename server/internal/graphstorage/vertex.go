@@ -58,6 +58,10 @@ func EqualVertexBytes(left, right *pb.Vertex) bool {
 
 type vertexCodec struct{}
 
+func (vertexCodec) EncodedSize(vertex *pb.Vertex) int {
+	return 1 + proto.Size(vertex)
+}
+
 func (vertexCodec) Encode(vertex *pb.Vertex) ([]byte, error) {
 	if vertex == nil {
 		return []byte{0}, nil
