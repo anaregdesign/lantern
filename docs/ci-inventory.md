@@ -46,6 +46,18 @@ cannot verify the scope. Edits to the shared mobile smoke select Android and
 iOS. On the iOS simulator the app test has a three-minute budget, matching Android. The
 simulator runner also bounds build, launch and the overall attempt.
 
+The Dart Gate now routes Android and iOS independently. Native project-only
+changes run their own smoke, and verified Go-only peer and receipt fixtures
+run the Dart wire jobs. In the [#2380 PR run](https://github.com/anaregdesign/lantern/actions/runs/46780375191),
+shared Go test files had selected 7m53s of Android and 19m33s of iOS runner
+time. The SQLite host job took 9m33s and remains selected for that fixture.
+These recorded durations show the old selection, while savings depend on
+the actual change and runner. For a Core-storage-only Go PR, Dart and Offline
+keep their real-wire checks before merge. The SQLite host suite runs on the
+affected main push. This suite took [8m02s in a prior main run](https://github.com/anaregdesign/lantern/actions/runs/46788188935).
+Each main push runs independently of later pushes. Manual and release-tag
+gates retain both native smokes.
+
 ## Claims, inputs and invalidation — #1974
 
 Use this bounded map with the existing [local gate](../CONTRIBUTING.md#local-checks-before-push)

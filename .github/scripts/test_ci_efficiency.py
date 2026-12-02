@@ -342,10 +342,16 @@ exit 1
         for key in ("test", "offline-test", "offline-sqlite", "android", "ios"):
             self.assertIn(key, job(production, "gate"))
         for key in ("android", "ios"):
-            self.assertIn("needs.changes.outputs.mobile == 'true'", job(production, key))
+            self.assertIn(f"needs.changes.outputs.{key} == 'true'", job(production, key))
+        ios = job(production, "ios")
+        self.assertIn("flutter pub get --enforce-lockfile", ios)
+        checks = ios.split("- name: Check iOS-only example changes", 1)[1].split("- name:", 1)[0]
+        self.assertIn("if: needs.changes.outputs.android == 'false'", checks)
+        self.assertIn("flutter analyze --no-pub", checks)
+        self.assertIn("flutter test --no-pub test/ios_smoke_ci_test.dart", checks)
 
     def test_cancellation_is_limited_to_superseded_prs(self):
-        for name in ("rust-sdk", "node-sdk", "admin"):
+        for name in ("rust-sdk", "node-sdk", "admin", "dart-sdk"):
             with self.subTest(workflow=name):
                 text = workflow(name)
                 group = next(line for line in text.splitlines() if line.startswith("  group:"))

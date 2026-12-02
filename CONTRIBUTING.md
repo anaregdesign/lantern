@@ -292,10 +292,21 @@ remain available for diagnostics.
 
 The Dart selector routes package tests, archive rules and external Action pins
 to the jobs that consume them. A CLI-only Go dependency update skips Dart.
-A verified `setup-dart` pin runs the Dart jobs using that Action. Flutter source,
-mobile fixtures, proto/codegen, unclassified policy changes and release tags
-select the affected platform jobs. The stable `Gate` checks each selected
-job's outcome. The experimental
+A verified `setup-dart` pin runs the Dart jobs using that Action. Android and
+iOS native project files select their own platform. Shared Flutter or mobile
+fixture changes select both platforms. Audited Go-only peer and receipt test
+fixtures run the Dart wire lanes. When both platforms run, the Android job
+checks the shared example package. The iOS job resolves its pinned dependencies
+and runs the native smoke on every selected revision.
+
+PRs with only Core GraphCache or GraphStore Go changes keep the Dart SDK and
+Offline real-wire jobs. The SQLite host suite runs on the affected main push.
+PRs that also affect SQLite, its app composition or the native wire boundary
+keep their pre-merge SQLite coverage. Unknown or unavailable diffs select the
+full gate. Each main push has independent workflow concurrency, so a later
+unrelated push leaves its selected SQLite validation running. Manual and
+release-tag runs still select both platforms and full package coverage. The
+stable `Gate` checks each selected job's outcome. The experimental
 `sdks/dart/offline/` child runs from its own working directory at minimum/current
 Dart, including locked paired-source resolution, fresh-process canonical snapshot
 tests and real-server committed-response-loss replay. These checks and the isolated parent archive precede
@@ -380,9 +391,9 @@ These records distinguish operation evidence, not the cause of historical stalls
 Diagnostic capture errors cannot erase the original failure classification. Each attempt
 builds the integration-test app and installs it on its
 own simulator before native launch. The simulator build compiles the native host
-and platform SQLite plugin. Ordinary PR/main runs analyze the production Dart app
-and compile `main.dart` through widget tests; the separate production/device iOS
-build remains mandatory on SDK release tags.
+and platform SQLite plugin. Shared app changes analyze the production Dart app
+and compile `main.dart` through widget tests on the Android job. The separate
+production/device iOS build remains mandatory on SDK release tags.
 
 The iOS helper uses Python 3's standard library to retain at most 256 KiB per
 redacted log on disk throughout the attempt. The authenticated VM Service URL
@@ -408,7 +419,7 @@ owning checks. Weekly CodeQL and exact tag qualification keep their own scope.
 The historical Connect/gRPC transport comparison is manual-only. Production
 Dart SDK, offline/SQLite and native Android/iOS conformance remain in
 `dart-sdk.yml`; dispatch the comparison when evaluating a fallback or changing
-the probe itself. Rust, Node and Admin cancel only superseded PR runs. Main
+the probe itself. Dart, Rust, Node and Admin cancel only superseded PR runs. Main
 qualification and release runs remain independent. See the
 [CI inventory and reduction rationale](docs/ci-inventory.md).
 

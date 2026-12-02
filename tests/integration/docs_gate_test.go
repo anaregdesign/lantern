@@ -850,7 +850,8 @@ func TestDartWorkflowGate(t *testing.T) {
 	text := string(workflow)
 	for _, contract := range []string{
 		"name: Classify changes",
-		"mobile: ${{ steps.scope.outputs.mobile }}",
+		"android: ${{ steps.scope.outputs.android }}",
+		"ios: ${{ steps.scope.outputs.ios }}",
 		"docs_only: ${{ steps.scope.outputs.docs_only }}",
 		"name: Test gate scope classifier",
 		"python3 -B -m unittest discover -s sdks/dart/scripts -p ci_scope_test.py",
@@ -903,9 +904,10 @@ func TestDartWorkflowGate(t *testing.T) {
 		"require_selected offline-minimum-dart \"$OFFLINE_MINIMUM_DART_RESULT\" \"$OFFLINE\"",
 		"require_selected offline-sqlite \"$OFFLINE_SQLITE_RESULT\" \"$SQLITE\"",
 		"require_selected minimum-dart \"$MINIMUM_DART_RESULT\" \"$PARENT\"",
-		"require_selected android \"$ANDROID_RESULT\" \"$MOBILE\"",
-		"require_selected ios \"$IOS_RESULT\" \"$MOBILE\"",
-		"MOBILE: ${{ needs.changes.outputs.mobile }}",
+		"require_selected android \"$ANDROID_RESULT\" \"$ANDROID\"",
+		"require_selected ios \"$IOS_RESULT\" \"$IOS\"",
+		"ANDROID: ${{ needs.changes.outputs.android }}",
+		"IOS: ${{ needs.changes.outputs.ios }}",
 		"needs: [gate, configured-source-integration]",
 	} {
 		if !strings.Contains(text, contract) {
@@ -946,8 +948,8 @@ func TestDartWorkflowGate(t *testing.T) {
 		if steps := strings.Index(jobHeader, "\n    steps:"); steps >= 0 {
 			jobHeader = jobHeader[:steps]
 		}
-		if !strings.Contains(jobHeader, "if: needs.changes.outputs.mobile == 'true'") {
-			t.Errorf("%s job is not guarded by the native mobile scope", jobName)
+		if !strings.Contains(jobHeader, "if: needs.changes.outputs."+jobName+" == 'true'") {
+			t.Errorf("%s job is missing its platform scope", jobName)
 		}
 	}
 	gateStart := strings.Index(text, "\n  gate:\n")
@@ -958,9 +960,11 @@ func TestDartWorkflowGate(t *testing.T) {
 	gate := text[gateStart:releaseStart]
 	fullBranch := strings.Index(gate, `if [[ "$FULL" == true ]]; then`)
 	minimumResult := strings.Index(gate, `require_selected minimum-dart "$MINIMUM_DART_RESULT" "$PARENT"`)
-	androidResult := strings.Index(gate, `require_selected android "$ANDROID_RESULT" "$MOBILE"`)
+	androidResult := strings.Index(gate, `require_selected android "$ANDROID_RESULT" "$ANDROID"`)
+	iosResult := strings.Index(gate, `require_selected ios "$IOS_RESULT" "$IOS"`)
 	endFullBranch := strings.Index(gate[max(0, minimumResult):], "\n          fi")
-	if fullBranch < 0 || minimumResult <= fullBranch || endFullBranch < 0 || androidResult <= minimumResult+endFullBranch {
+	if fullBranch < 0 || minimumResult <= fullBranch || endFullBranch < 0 ||
+		androidResult <= minimumResult+endFullBranch || iosResult <= minimumResult+endFullBranch {
 		t.Error("aggregate gate does not enforce package and native-mobile results independently")
 	}
 
@@ -980,7 +984,8 @@ func TestDartWorkflowGate(t *testing.T) {
 		"name: Set up Flutter",
 		"name: Prepare iOS simulator data",
 		"name: Start Lantern",
-		"name: Check iOS example",
+		"name: Resolve frozen iOS example dependencies",
+		"name: Check iOS-only example changes",
 		"name: Build production iOS example for release",
 		"name: Run attached iOS native smoke",
 		"name: Create independently clean retry simulator",
@@ -1002,6 +1007,8 @@ func TestDartWorkflowGate(t *testing.T) {
 		"timeout-minutes: 60",
 		"- name: Select unbooted iOS simulator\n        timeout-minutes: 5",
 		"- name: Prepare iOS simulator data\n        timeout-minutes: 10",
+		"- name: Check iOS-only example changes\n        if: needs.changes.outputs.android == 'false'",
+		"flutter test --no-pub test/ios_smoke_ci_test.dart",
 		"- name: Build production iOS example for release\n        if: startsWith(github.ref, 'refs/tags/sdks/dart/v')",
 		"flutter build ios --debug --no-codesign --no-pub",
 		"IOS_SMOKE_BUILD_TIMEOUT_SECONDS: 540",
@@ -1089,8 +1096,8 @@ func TestDartWorkflowGate(t *testing.T) {
 	for _, contract := range []string{
 		"routes backend/search-only changes through the current-Dart unit and real-wire gates",
 		"A CLI-only Go dependency update skips Dart",
-		"The stable `Gate` checks each selected",
-		"separate production/device iOS",
+		"`Gate` checks each selected job's outcome",
+		"production/device iOS build remains mandatory on SDK release tags",
 		"Only `launch_stall` or `attach_stall` may retry",
 		"full attempt 720 seconds",
 		"cold test-app build 540 seconds",
