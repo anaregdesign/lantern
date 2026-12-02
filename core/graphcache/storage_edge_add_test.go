@@ -1033,3 +1033,118 @@ func TestStoredEdgeAppendUsesSelectedImplicitEndpointPreimages(t *testing.T) {
 		})
 	}
 }
+
+func TestStoredFirstEdgeCertifiesMissingEndpoint(t *testing.T) {
+	for _, scope := range []string{"implicit", "protected"} {
+		for _, state := range []string{"absent", "unprojected"} {
+			t.Run(scope+"/"+state, func(t *testing.T) {
+				ctx := t.Context()
+				now := time.Unix(100, 0).UTC()
+				deadline := now.Add(time.Hour)
+				stamp := hlc.Timestamp{WallNs: 3}
+				key := graphstore.EdgeKey[string]{Tail: "existing", Head: "other"}
+				original := graphstore.Vertex[string]{Value: "original", HLC: stamp, Expiration: deadline}
+				db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := db.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+				rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					return errors.Join(rows.PutVertex(w, gen, key.Tail, original), rows.MarkSourceOrder(w, gen))
+				}); err != nil {
+					t.Fatal(err)
+				}
+				old, err := db.Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := old.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+				c := NewGraphCacheWithStaging[string, string](time.Hour)
+				c.RetainDanglingEdgeHistory()
+				c.applicationClock = func() time.Time { return now }
+				if err := c.RestoreStorageForServing(ctx, rows, old); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+				foreign := graphstore.Vertex[string]{Value: "unprojected", HLC: stamp, Expiration: deadline}
+				if state == "unprojected" {
+					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+						return rows.PutVertex(w, gen, key.Head, foreign)
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				protected := scope == "protected"
+				add := EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{1}, Weight: 2,
+					Expiration: deadline.Add(time.Minute), NoEndpointCreation: protected}
+				addStamp := hlc.Timestamp{WallNs: 4}
+				tx, err := c.TryStoredEdgeAppend(ctx, []EdgeItem[string]{add}, addStamp, nil)
+				if tx != nil {
+					defer tx.Abort()
+				}
+				if state == "unprojected" {
+					if tx != nil || !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(c.StorageError(), graphstore.ErrInvalidRow) {
+						t.Fatalf("first Edge did not refuse the unprojected Vertex: %v/%v (storage %v)", tx, err, c.StorageError())
+					}
+					if c.EdgeCount() != 0 || c.VertexCount() != 1 {
+						t.Fatal("refusal changed the applied counts")
+					}
+				} else {
+					if err != nil || tx == nil || tx.Result()[0] != (EdgeAddOutcome{Accepted: true, Effective: 2}) {
+						t.Fatalf("first Edge with a truly missing endpoint: %v/%v", tx, err)
+					}
+					keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](key)}, SkipImplicitVertices: protected}
+					if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+						return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+					}); err != nil {
+						t.Fatal(err)
+					}
+					tx.StorageVerticesPublished(keys)
+					tx.Commit()
+				}
+				check := func(view *graphstore.ReadView, endpoint graphstore.Vertex[string], exists, edge bool) {
+					t.Helper()
+					if got, found, err := rows.GetVertex(view.Snapshot, view.Generation, key.Tail); err != nil || !found || got != original {
+						t.Fatalf("original endpoint = %+v/%t/%v", got, found, err)
+					}
+					if got, found, err := rows.GetVertex(view.Snapshot, view.Generation, key.Head); err != nil || found != exists || got != endpoint {
+						t.Fatalf("touched endpoint = %+v/%t/%v, want %+v/%t", got, found, err, endpoint, exists)
+					}
+					id := graphstore.SourceID{ContribID: add.ContribID}
+					if got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, id); err != nil || found != edge || found &&
+						!got.Equal(graphstore.Source{Weight: add.Weight, Expiration: add.Expiration, HLC: addStamp}) {
+						t.Fatalf("Source = %+v/%t/%v, want present=%t", got, found, err, edge)
+					}
+				}
+				check(old, graphstore.Vertex[string]{}, false, false)
+				if err := db.WithReadView(func(active *graphstore.ReadView) error {
+					switch {
+					case state == "unprojected":
+						check(active, foreign, true, false)
+					case protected:
+						check(active, graphstore.Vertex[string]{}, false, true)
+					default:
+						check(active, graphstore.Vertex[string]{Expiration: add.Expiration}, true, true)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}

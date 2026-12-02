@@ -241,17 +241,23 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 	if !input.PutEdgeWithExpirationHLC("v", "v", 7, expiry, stamp) || !input.PutVertexWithExpirationHLC("v", "new", expiry, stamp) {
 		t.Fatal("input not installed")
 	}
+	if !input.PutVertexWithExpirationHLC("isolated", "new separate Vertex", expiry, stamp) {
+		t.Fatal("isolated input not installed")
+	}
 	legacy, err := live.BeginWholeStateInstall(input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer legacy.Abort()
-	if !live.hasVertexDictionaryRefs() || live.dict.len() != 1 || live.edges.df == nil {
+	if !live.hasVertexDictionaryRefs() || live.dict.len() != 2 || live.edges.df == nil || live.vertexCountLocked() != 2 {
 		t.Fatal("standalone candidate lost its dictionary ownership during selection")
 	}
 	legacy.Abort()
 	if live.hasVertexDictionaryRefs() || live.dict.len() != 0 || live.edges.df != nil {
 		t.Fatal("aborted selection did not restore the edge-owned dictionary")
+	}
+	if got := live.VertexCount(); got != 1 {
+		t.Fatalf("aborted candidate count = %d, want 1", got)
 	}
 	if err := input.WriteStorageGeneration(ctx, rows, target); err != nil {
 		t.Fatal(err)
@@ -270,6 +276,9 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 	}
 	stage.Abort()
 	stage.CommitStorageGeneration()
+	if got := live.VertexCount(); got != 1 {
+		t.Fatalf("aborted durable candidate count = %d, want 1", got)
+	}
 	if value, ok, err := live.ReadVertex("v"); err != nil || !ok || value != "old" {
 		t.Fatalf("aborted install = %q, %t, %v", value, ok, err)
 	}
@@ -315,6 +324,9 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 	}
 	if live.hasVertexDictionaryRefs() || live.dict.len() != 1 || live.edges.df != nil {
 		t.Fatal("selected storage candidate changed dictionary ownership")
+	}
+	if got := live.VertexCount(); got != 2 {
+		t.Fatalf("selected candidate count = %d, want 2", got)
 	}
 	id, found := live.dict.lookup("v")
 	if !found || live.edges.docFreq(id) != 1 {

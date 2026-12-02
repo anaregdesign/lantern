@@ -355,6 +355,22 @@ func TestSnapshotRefusesRetiredEpochRowsWithoutPartialExport(t *testing.T) {
 
 func TestSnapshotRestoreRejectsCorruptOrIncompatibleState(t *testing.T) {
 	config, state, _, _ := snapshotFixture(t)
+	if err := ValidateSnapshot(config, state); err != nil {
+		t.Fatalf("validate valid snapshot: %v", err)
+	}
+	sameClock := config
+	sameClock.ClockHighWater = state.ClockHighWater()
+	if err := ValidateCanonicalSnapshot(sameClock, state); err != nil {
+		t.Fatalf("validate canonical snapshot: %v", err)
+	}
+	noncanonical := cloneSnapshot(state)
+	noncanonical.Receipts[0].Result = []byte{}
+	if err := ValidateSnapshot(sameClock, noncanonical); err != nil {
+		t.Fatalf("ordinary restore no longer accepts a normalizable result: %v", err)
+	}
+	if err := ValidateCanonicalSnapshot(sameClock, noncanonical); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("canonical validation accepted a normalizable result: %v", err)
+	}
 	cases := []struct {
 		name   string
 		mutate func(*Snapshot)
@@ -390,6 +406,9 @@ func TestSnapshotRestoreRejectsCorruptOrIncompatibleState(t *testing.T) {
 			if _, err := NewFromSnapshot(config, corrupt); !errors.Is(err, ErrInvalidSnapshot) {
 				t.Fatalf("restore error = %v, want invalid snapshot", err)
 			}
+			if err := ValidateSnapshot(config, corrupt); !errors.Is(err, ErrInvalidSnapshot) {
+				t.Fatalf("validation error = %v, want invalid snapshot", err)
+			}
 		})
 	}
 	changedPolicy := config
@@ -404,6 +423,15 @@ func TestSnapshotRestoreRejectsCorruptOrIncompatibleState(t *testing.T) {
 	duplicate.Receipts[1].HasContrib = true
 	duplicate.Receipts[1].ContribID = duplicate.Receipts[0].ContribID
 	config.ClockHighWater = testStart.Add(time.Hour + 30*time.Second)
+	if err := ValidateSnapshot(config, state); err != nil {
+		t.Fatalf("validate with newer clock: %v", err)
+	}
+	if err := ValidateCanonicalSnapshot(config, state); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("same-clock validation accepted a newer floor: %v", err)
+	}
+	if err := ValidateSnapshot(config, duplicate); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("validate corrupt expired binding = %v", err)
+	}
 	if _, err := NewFromSnapshot(config, duplicate); !errors.Is(err, ErrInvalidSnapshot) {
 		t.Fatalf("corrupt expired binding = %v", err)
 	}

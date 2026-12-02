@@ -25,6 +25,9 @@ type storageResidency[S comparable, T any] struct {
 	fault              atomic.Pointer[error]
 	recoveryAt         time.Time
 	recoveryExpired    bool
+	// Count the applied physical Vertex set independently of payload residency.
+	// The graph lock covers its mutation, rollback and whole-state replacement.
+	vertexCount int
 	// Startup has validated elapsed Vertex payloads and will install their D3
 	// transitions from committed chunks after the serving owner's admission.
 	recoveryVertexFloorsPending bool

@@ -415,9 +415,8 @@ func validateReceiptSnapshotLedger(capture ReceiptWholeStateCapture, requested m
 		capture.Policy.ClockHighWater.UnixMilli() != capture.Receipts.ClockHighWaterMillis {
 		return fmt.Errorf("receipt Snapshot clock high-water mismatch: %w", mutationreceipt.ErrInvalidSnapshot)
 	}
-	active, err := mutationreceipt.NewFromSnapshot(capture.Policy, capture.Receipts)
-	if err != nil {
-		return fmt.Errorf("receipt Snapshot has invalid Store state: %w", err)
+	if err := mutationreceipt.ValidateCanonicalSnapshot(capture.Policy, capture.Receipts); err != nil {
+		return fmt.Errorf("receipt Snapshot has invalid or noncanonical Store state: %w", err)
 	}
 	retiredConfig, _, err := retiredCatalogConfig(
 		capture.Policy,
@@ -426,51 +425,13 @@ func validateReceiptSnapshotLedger(capture ReceiptWholeStateCapture, requested m
 	if err != nil {
 		return fmt.Errorf("receipt Snapshot has invalid retired catalog policy: %w", err)
 	}
-	canonicalActive, err := active.Snapshot()
-	if err != nil {
-		return fmt.Errorf("receipt Snapshot canonicalize Store state: %w", err)
-	}
-	if !equalReceiptSnapshot(canonicalActive, capture.Receipts) {
-		return fmt.Errorf("receipt Snapshot Store state is not lossless and canonical: %w", mutationreceipt.ErrInvalidSnapshot)
-	}
 	if capture.Retired.ClockHighWaterMillis != capture.Receipts.ClockHighWaterMillis {
 		return fmt.Errorf("receipt Snapshot retired catalog metadata mismatch: %w", mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
 	}
-	retired, err := mutationreceipt.NewRetiredCatalogFromSnapshot(retiredConfig, capture.Retired)
-	if err != nil {
-		return fmt.Errorf("receipt Snapshot has invalid retired catalog: %w", err)
-	}
-	canonicalRetired, err := retired.Snapshot(capture.Receipts.ClockHighWater())
-	if err != nil {
-		return fmt.Errorf("receipt Snapshot canonicalize retired catalog: %w", err)
-	}
-	if !equalRetiredCatalogSnapshot(canonicalRetired, capture.Retired) {
-		return fmt.Errorf("receipt Snapshot retired catalog is not lossless and canonical: %w", mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
+	if err := mutationreceipt.ValidateCanonicalRetiredCatalogSnapshot(retiredConfig, capture.Retired); err != nil {
+		return fmt.Errorf("receipt Snapshot has invalid or noncanonical retired catalog: %w", err)
 	}
 	return nil
-}
-
-func equalReceiptSnapshot(left, right mutationreceipt.Snapshot) bool {
-	if len(left.Receipts) == 0 {
-		left.Receipts = nil
-	}
-	if len(right.Receipts) == 0 {
-		right.Receipts = nil
-	}
-	return reflect.DeepEqual(left, right)
-}
-
-func equalRetiredCatalogSnapshot(
-	left,
-	right mutationreceipt.RetiredCatalogSnapshot,
-) bool {
-	if len(left.Epochs) == 0 {
-		left.Epochs = nil
-	}
-	if len(right.Epochs) == 0 {
-		right.Epochs = nil
-	}
-	return reflect.DeepEqual(left, right)
 }
 
 // ValidateReceiptSnapshotGraphCapture validates the detached graph component
@@ -1530,13 +1491,11 @@ func decodeReceiptSnapshotFrames(
 		}
 	}
 	body := frames[bodyStart : len(frames)-1]
-	wireRetired := retiredState
-	retiredState, err = canonicalReceiptSnapshotRetiredState(retiredConfig, retiredState)
-	if err != nil {
-		return ReceiptWholeStateCapture{}, err
-	}
-	if sealed != nil && !equalRetiredCatalogSnapshot(retiredState, wireRetired) {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot retired rows changed during canonicalization")
+	// The row decoder already owns each opaque result with the canonical
+	// nil representation. Validate the exact wire receipt cut against the
+	// configured receiver budget without reconstructing an intermediate catalog.
+	if err := mutationreceipt.ValidateCanonicalRetiredCatalogSnapshot(retiredConfig, retiredState); err != nil {
+		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot retired rows are invalid: %w", err)
 	}
 	if activeReceiptCount != footer.GetActiveReceiptCount() ||
 		retiredReceiptCount != footer.GetRetiredReceiptCount() ||
@@ -1553,20 +1512,6 @@ func decodeReceiptSnapshotFrames(
 		header.GetNamespaceFormat(), true,
 	); err != nil {
 		return ReceiptWholeStateCapture{}, err
-	}
-	if _, err := mutationreceipt.NewFromSnapshot(config, state); err != nil {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot active rows are invalid: %w", err)
-	}
-	retiredCatalog, err := mutationreceipt.NewRetiredCatalogFromSnapshot(retiredConfig, retiredState)
-	if err != nil {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot retired rows are invalid: %w", err)
-	}
-	canonicalRetired, err := retiredCatalog.Snapshot(state.ClockHighWater())
-	if err != nil {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot canonicalize retired rows: %w", err)
-	}
-	if !equalRetiredCatalogSnapshot(canonicalRetired, retiredState) {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot retired rows cannot be reconstructed losslessly")
 	}
 	capture := ReceiptWholeStateCapture{
 		Receipts: state, Policy: config,
@@ -1709,48 +1654,6 @@ func receiptSnapshotRetiredState(
 		})
 	}
 	return state, byEpoch, nil
-}
-
-func canonicalReceiptSnapshotRetiredState(
-	retiredConfig mutationreceipt.RetiredCatalogConfig,
-	decoded mutationreceipt.RetiredCatalogSnapshot,
-) (mutationreceipt.RetiredCatalogSnapshot, error) {
-	empty, err := mutationreceipt.NewRetiredCatalog(retiredConfig)
-	if err != nil {
-		return mutationreceipt.RetiredCatalogSnapshot{}, err
-	}
-	canonical, err := empty.Snapshot(retiredConfig.ClockHighWater)
-	if err != nil {
-		return mutationreceipt.RetiredCatalogSnapshot{}, err
-	}
-	canonical.Epochs = make(
-		[]mutationreceipt.RetiredEpochSnapshot,
-		0,
-		len(decoded.Epochs),
-	)
-	for _, member := range decoded.Epochs {
-		memberConfig := mutationreceipt.Config{
-			Epoch:          member.Policy.Epoch,
-			Retention:      member.Policy.Retention,
-			MaxEntries:     member.Policy.MaxEntries,
-			MaxBytes:       member.Policy.MaxBytes,
-			ClockHighWater: retiredConfig.ClockHighWater,
-		}
-		converted, err := mutationreceipt.RetiredCatalogSnapshotFromActive(
-			memberConfig,
-			member.State,
-		)
-		if err != nil {
-			return mutationreceipt.RetiredCatalogSnapshot{},
-				fmt.Errorf("receipt Snapshot retired policy has no valid rows: %w", err)
-		}
-		if len(converted.Epochs) != 1 {
-			return mutationreceipt.RetiredCatalogSnapshot{},
-				fmt.Errorf("receipt Snapshot retired policy has no valid rows: %w", mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
-		}
-		canonical.Epochs = append(canonical.Epochs, converted.Epochs[0])
-	}
-	return canonical, nil
 }
 
 func receiptSnapshotReceiptEpoch(id mutationreceipt.ID) mutationreceipt.Epoch {

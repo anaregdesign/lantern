@@ -389,6 +389,12 @@ func (s *VertexGraphSnapshot[S, T]) Edge(
 			acceptedLive = true
 			s.batch.Check(s.rows.ReplaceSource(s.batch, gen, edge, id, nil, &row))
 			if s.batch.Err() == nil {
+				if id.IsReset() {
+					// A wire barrier may already have retired this bucket in
+					// the hidden generation. The reset proof checks the original
+					// bucket against the reserved active cut instead.
+					s.recordProtectedReset(edge, row, noEndpointCreation)
+				}
 				s.recordAddedSource(edge, graphstore.SourceEntry{ID: id, Source: row}, noEndpointCreation, original.present)
 			}
 			return s.batch.Err()

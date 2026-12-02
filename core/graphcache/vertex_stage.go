@@ -20,6 +20,7 @@ type stagedVertexMutation[S comparable, T any] struct {
 	searchBefore    []search.PreparedItem[S]
 	searchAfter     []search.PreparedItem[S]
 	applicationTime time.Time
+	vertexCount     int
 	applied         bool
 	absence         *StoredVertexAbsence[S, T]
 }
@@ -313,10 +314,12 @@ func (s *stagedVertexMutation[S, T]) applyPutLocked(
 			s.cache.applyVertexBarrierPreimageLocked(item.Key, before[item.Key].barrier.HLC)
 			coldClock := s.takeColdClockLocked(item.Key, before)
 			if outcomes[index] == PutOutcomeAppliedAndLive {
+				s.recordVertexRemovalLocked(item.Key, false)
 				s.upsertVertexLocked(item.Key, item.Value, item.Expiration)
 				s.cache.recordVertexHLCWithKnownClockLocked(item.Key, ts, coldClock)
 				s.cache.clearVertexCausalBarrierLocked(item.Key)
 			} else {
+				s.recordVertexRemovalLocked(item.Key, true)
 				s.deleteVertexLocked(item.Key)
 				s.cache.recordVertexCausalBarrierWithIdentityLocked(item.Key, ts, coldClock)
 				s.cache.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClock)
@@ -335,6 +338,7 @@ func (s *stagedVertexMutation[S, T]) applyDeleteLocked(
 			key := keys[index]
 			s.cache.applyVertexBarrierPreimageLocked(key, before[key].barrier.HLC)
 			coldClock := s.takeColdClockLocked(key, before)
+			s.recordVertexRemovalLocked(key, true)
 			s.deleteVertexLocked(key)
 			s.setVertexTombstoneLocked(key, ts, expiration, before[key].tombstone, coldClock)
 			if coldClock {
@@ -349,6 +353,18 @@ func (s *stagedVertexMutation[S, T]) applyDeleteLocked(
 			s.cache.releaseVertexBarrierPreimageLocked()
 		}
 	})
+}
+
+func (s *stagedVertexMutation[S, T]) recordVertexRemovalLocked(key S, remove bool) {
+	slot := s.slots[key]
+	if slot.removePayload != remove {
+		slot.removePayload = remove
+		s.slots[key] = slot
+	}
+}
+
+func (s *stagedVertexMutation[S, T]) ownsVertexRemoval(key S) bool {
+	return s.slots[key].removePayload
 }
 
 func (s *stagedVertexMutation[S, T]) applyLocked(apply func()) {
@@ -389,20 +405,15 @@ func (s *stagedVertexMutation[S, T]) applyStoredAbsenceLocked(owner *StoredVerte
 func (s *stagedVertexMutation[S, T]) upsertVertexLocked(
 	key S, value T, expiration time.Time,
 ) {
-	if s.cache.vertices.UpsertWithExpiration(key, value, expiration) {
-		return
-	}
-	if s.cache.hasVertexDictionaryRefs() {
-		s.cache.dict.intern(key)
-	}
-	if s.cache.prefixIndex != nil {
-		s.cache.prefixIndex.insert(s.cache.prefixKeys.encode(key))
-	}
+	s.cache.upsertVertexStorageLocked(key, value, expiration)
 }
 
 func (s *stagedVertexMutation[S, T]) deleteVertexLocked(key S) bool {
 	if !s.cache.vertices.Detach(key) {
 		return false
+	}
+	if s.cache.storage != nil {
+		s.cache.storage.vertexCount--
 	}
 	if s.cache.hasVertexDictionaryRefs() {
 		id, ok := s.cache.dict.lookup(key)
@@ -474,6 +485,9 @@ func (s *stagedVertexMutation[S, T]) rollbackLocked() {
 		return
 	}
 	c := s.cache
+	if c.storage != nil {
+		c.storage.vertexCount = s.vertexCount
+	}
 	if s.absence != nil && c.pendingVertexAbsenceLocked() == s.absence {
 		c.storage.vertexAbsence = nil
 	}

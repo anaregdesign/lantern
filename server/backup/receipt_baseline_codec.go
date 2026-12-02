@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"reflect"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -136,11 +135,10 @@ func validateReceiptBaselineCapture(ctx context.Context, capture dataruntime.Rec
 	if err := validateWholeStateArchive(archive); err != nil {
 		return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, err
 	}
-	retired, err := canonicalRetiredCatalogArchive(capture.Policy, capture.Receipts.ClockHighWaterMillis, capture.Retired)
-	if err != nil {
+	if err := validateRetiredCatalogArchive(capture.Policy, capture.Receipts.ClockHighWaterMillis, capture.Retired); err != nil {
 		return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, err
 	}
-	return archive, retired, ctx.Err()
+	return archive, capture.Retired, ctx.Err()
 }
 
 func encodeReceiptBaselineSections(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) ([]byte, []byte, error) {
@@ -545,34 +543,21 @@ func validateRetiredCatalogArchive(
 	activeHighWaterMillis int64,
 	state mutationreceipt.RetiredCatalogSnapshot,
 ) error {
-	_, err := canonicalRetiredCatalogArchive(active, activeHighWaterMillis, state)
-	return err
-}
-
-func canonicalRetiredCatalogArchive(
-	active mutationreceipt.Config,
-	activeHighWaterMillis int64,
-	state mutationreceipt.RetiredCatalogSnapshot,
-) (mutationreceipt.RetiredCatalogSnapshot, error) {
 	if state.ClockHighWaterMillis != activeHighWaterMillis {
-		return mutationreceipt.RetiredCatalogSnapshot{}, fmt.Errorf("%w: retired high-water differs from active Store", errReceiptCombinedBaseline)
+		return fmt.Errorf("%w: retired high-water differs from active Store", errReceiptCombinedBaseline)
 	}
 	config, err := retiredCatalogConfigFromActive(active, activeHighWaterMillis)
 	if err != nil {
-		return mutationreceipt.RetiredCatalogSnapshot{}, err
+		return err
 	}
-	catalog, err := mutationreceipt.NewRetiredCatalogFromSnapshot(config, state)
-	if err != nil {
-		return mutationreceipt.RetiredCatalogSnapshot{}, errors.Join(errReceiptCombinedBaseline, err)
+	if err := mutationreceipt.ValidateCanonicalRetiredCatalogSnapshot(config, state); err != nil {
+		return errors.Join(errReceiptCombinedBaseline, err)
 	}
-	canonical, err := catalog.Snapshot(time.UnixMilli(activeHighWaterMillis))
-	if err != nil {
-		return mutationreceipt.RetiredCatalogSnapshot{}, errors.Join(errReceiptCombinedBaseline, err)
+	// The archive's empty catalog uses a non-nil epoch slice.
+	if state.Epochs == nil {
+		return fmt.Errorf("%w: retired catalog is not canonical", errReceiptCombinedBaseline)
 	}
-	if !reflect.DeepEqual(canonical, state) {
-		return mutationreceipt.RetiredCatalogSnapshot{}, fmt.Errorf("%w: retired catalog is not canonical", errReceiptCombinedBaseline)
-	}
-	return canonical, nil
+	return nil
 }
 
 func retiredCatalogConfigFromActive(

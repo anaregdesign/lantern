@@ -10,10 +10,11 @@ import (
 )
 
 type stagedVertexSlot[T any] struct {
-	value      T
-	expiration time.Time
-	present    bool
-	cold       bool
+	value         T
+	expiration    time.Time
+	present       bool
+	cold          bool
+	removePayload bool // The final accepted mutation removes the payload row.
 }
 
 type stagedVertexSearchBefore[T any] struct {
@@ -166,6 +167,9 @@ func (c *GraphCache[S, T]) prepareStagedVertexMutationLocked(
 		searchBefore:    searchBefore,
 		searchAfter:     searchAfter,
 		applicationTime: applicationTime,
+	}
+	if c.storage != nil {
+		stage.vertexCount = c.storage.vertexCount
 	}
 	for _, key := range unique {
 		value, expiration, present, cold := c.vertices.PeekResident(key)

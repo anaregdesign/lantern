@@ -78,8 +78,7 @@ func (r *StoredSnapshotVertexReplay[S, T]) beforeLocked(key S) (storedVertexBefo
 	if err := r.cache.StorageError(); err != nil {
 		return storedVertexBefore{}, err
 	}
-	_, expiration, present, cold := r.cache.vertices.PeekResident(key)
-	return r.cache.appliedVertexPreimageLocked(r.view, key, expiration, present, cold)
+	return r.cache.appliedVertexBeforeLocked(r.view, key, r.cache.appliedVertexSlotLocked(key), nil)
 }
 
 func (c *GraphCache[S, T]) vertexReplayStateLocked(key S, readBefore func() (storedVertexBefore, error)) (causalState, bool, error) {

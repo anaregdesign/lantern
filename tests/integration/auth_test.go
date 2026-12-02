@@ -3370,9 +3370,31 @@ func TestAuth_OIDCHeadManagedEdgesRealConnect(t *testing.T) {
 			}
 		}
 	}
-	degree, err := f.data.TopVerticesByDegree(ctx, securityWireRequest(reader, &pb.TopVerticesByDegreeRequest{Prefix: "users:1", K: 1, Weighted: true}))
-	if err != nil || len(degree.Msg.Entries) != 1 || degree.Msg.Entries[0].Degree != 3 || degree.Msg.Entries[0].WeightedDegree != 104 {
-		t.Fatal("Head degree included hidden edges", degree, err)
+	if _, err := f.data.PutEdge(ctx, securityWireRequest(writer, &pb.PutEdgeRequest{
+		Edge: &pb.Edge{Tail: "targets:private:1", Head: "users:1", Weight: 99},
+	})); err != nil {
+		t.Fatal("seed hidden incoming Edge", err)
+	}
+	for _, want := range []struct {
+		direction pb.TopVerticesByDegreeRequest_Direction
+		count     uint64
+		weight    float64
+	}{
+		{pb.TopVerticesByDegreeRequest_DIRECTION_OUT, 3, 104},
+		{pb.TopVerticesByDegreeRequest_DIRECTION_IN, 1, 99},
+		{pb.TopVerticesByDegreeRequest_DIRECTION_BOTH, 4, 203},
+	} {
+		degree, err := f.data.TopVerticesByDegree(ctx, securityWireRequest(reader, &pb.TopVerticesByDegreeRequest{
+			Prefix: "users:1", K: 1, Direction: want.direction, Weighted: true,
+		}))
+		if err != nil {
+			t.Fatalf("restricted degree %v: %v", want.direction, err)
+		}
+		entries := degree.Msg.GetEntries()
+		if len(entries) != 1 || entries[0].GetKey() != "users:1" ||
+			entries[0].GetDegree() != want.count || entries[0].GetWeightedDegree() != want.weight {
+			t.Fatalf("restricted degree %v = %v, want count %d and weight %g", want.direction, entries, want.count, want.weight)
+		}
 	}
 	readerIdentity := &pb.SecurityIdentity{Kind: pb.SecurityPrincipalKind_SECURITY_PRINCIPAL_KIND_OIDC, Issuer: f.provider.URL, Subject: "head_reader"}
 	for _, test := range []struct {

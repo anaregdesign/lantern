@@ -26,9 +26,10 @@ type WholeStateInstall[S comparable, T any] struct {
 }
 
 type graphCacheWholeState[S comparable, T any] struct {
-	vertices *cache.Cache[S, T]
-	edges    *edgeCache[S]
-	dict     *dictionary[S]
+	vertices    *cache.Cache[S, T]
+	vertexCount int
+	edges       *edgeCache[S]
+	dict        *dictionary[S]
 
 	prefixIndex *radix
 	headByTail  map[vertexID]*headIndex
@@ -329,9 +330,10 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 
 func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 	return graphCacheWholeState[S, T]{
-		vertices: c.vertices,
-		edges:    c.edges,
-		dict:     c.dict,
+		vertices:    c.vertices,
+		vertexCount: c.vertexCountLocked(),
+		edges:       c.edges,
+		dict:        c.dict,
 
 		prefixIndex:   c.prefixIndex,
 		headByTail:    c.headByTail,
@@ -376,6 +378,9 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 
 func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S, T]) {
 	c.vertices = state.vertices
+	if c.storage != nil {
+		c.storage.vertexCount = state.vertexCount
+	}
 	c.edges = state.edges
 	c.dict = state.dict
 

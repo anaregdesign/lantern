@@ -369,7 +369,7 @@ func validateWholeStateArchive(a wholeStateArchive) error {
 	if _, err := archiveMaxEntries(a.Policy.MaxEntries); err != nil {
 		return err
 	}
-	if _, err := mutationreceipt.NewFromSnapshot(a.Policy, a.Receipts); err != nil {
+	if err := mutationreceipt.ValidateSnapshot(a.Policy, a.Receipts); err != nil {
 		return wholeStateArchiveError("invalid receipt snapshot: %v", err)
 	}
 	if a.graphSource == nil {

@@ -100,25 +100,32 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	rows := c.storage.rows
 	var endpoints map[S]bool
 	var endpointPreimages map[S]storedEdgeEndpointBefore
-	readEndpoints := func(item EdgeItem[S], requireLive bool) error {
+	readEndpoint := func(key S) (bool, error) {
+		if live, seen := endpoints[key]; seen {
+			return live, nil
+		}
+		metadata, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+		if err != nil {
+			return false, err
+		}
+		live := found && cache.IsLiveAt(metadata.Expiration, now)
 		if endpoints == nil {
 			endpoints = make(map[S]bool)
 		}
+		endpoints[key] = live
+		if !live {
+			if endpointPreimages == nil {
+				endpointPreimages = make(map[S]storedEdgeEndpointBefore)
+			}
+			endpointPreimages[key] = storedEdgeEndpointBefore{meta: metadata, present: found}
+		}
+		return live, nil
+	}
+	readEndpoints := func(item EdgeItem[S], requireLive bool) error {
 		for _, key := range [...]S{item.Tail, item.Head} {
-			live, seen := endpoints[key]
-			if !seen {
-				metadata, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
-				if err != nil {
-					return err
-				}
-				live = found && cache.IsLiveAt(metadata.Expiration, now)
-				endpoints[key] = live
-				if !live {
-					if endpointPreimages == nil {
-						endpointPreimages = make(map[S]storedEdgeEndpointBefore)
-					}
-					endpointPreimages[key] = storedEdgeEndpointBefore{meta: metadata, present: found}
-				}
+			live, err := readEndpoint(key)
+			if err != nil {
+				return err
 			}
 			if requireLive && !live {
 				return ErrEdgeEndpointNotLive
@@ -241,6 +248,25 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 		bucket.initialWeight = bucket.summary.Weight
 		if len(bucket.sources) == 0 && !bucket.pruneExpired && !bucket.create {
 			continue
+		}
+		if bucket.create {
+			// A clean cut still retains every physical Vertex slot. Check
+			// missing endpoints before adding their first bucket. Protected
+			// replay can retain a Source even when an endpoint is truly absent.
+			key := bucket.plan.key
+			for _, endpoint := range [...]S{key.Tail, key.Head} {
+				switch c.appliedVertexSlotLocked(endpoint).kind {
+				case appliedVertexWarm, appliedVertexCold:
+					continue
+				}
+				live, err := readEndpoint(endpoint)
+				if err != nil {
+					return err
+				}
+				if live || endpointPreimages[endpoint].present {
+					return fmt.Errorf("%w: new Edge endpoint has no applied Vertex slot", graphstore.ErrInvalidRow)
+				}
+			}
 		}
 		if bucket.sharedHeader && bucket.create && len(bucket.sources) != 0 {
 			key := bucket.plan.key

@@ -93,6 +93,11 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	if len(items) == 0 {
 		return nil, nil, nil
 	}
+	if local {
+		if err := s.checkOwnedVertexAbsenceEdgeEndpoints(m); err != nil {
+			return nil, nil, err
+		}
+	}
 	graph := s.storedEdgeGraphLocked()
 	overPending := graph == nil
 	if overPending {

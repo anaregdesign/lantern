@@ -180,6 +180,8 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		case effect.ownedReset != nil:
 			resetOwner = effect.ownedReset
 			staged = resetOwner
+		case effect.vertexAbsence != nil:
+			staged = effect.vertexAbsence
 		}
 	}
 	if effect, ok := entry.Op.(*graphAddEffectEnvelope); staged == nil && ok && effect != nil &&

@@ -1826,3 +1826,99 @@ func TestDirtyPeerVertexDeleteDoesNotPublishRejectedSlot(t *testing.T) {
 		t.Fatalf("peer Put replay payload = %v, %v", got, err)
 	}
 }
+
+func TestPendingPeerFloorFreeVertexDeleteSelectsBeforeOverlappingWrites(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	runtime, executor := newStagedGraphFirstVertexRuntime(t, dir)
+	const key = "shared"
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: key, Value: &pb.Vertex_String_{String_: "seed"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	deleteOrigin, putOrigin, otherOrigin := hlc.NodeID{2}, hlc.NodeID{3}, hlc.NodeID{4}
+	at := runtime.clock.Now().WallNs
+	remove := &pb.Mutation{Origin: deleteOrigin[:], Seq: 1, Hlc: newHLC(at, deleteOrigin),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{
+			Keys: []string{key, key, "missing"},
+		}}}}
+	put := func(origin hlc.NodeID, key, value string) *pb.Mutation {
+		return &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(at+1, origin),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}},
+			}}}}
+	}
+	restore := runtime.tarp.stage
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject floor-free peer Delete")}
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := restore(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		return rejected
+	}
+	for range 2 {
+		if err := executor.ApplyMutation(ctx, remove); connect.CodeOf(err) != connect.CodeUnavailable || executor.LocalSeq(deleteOrigin) != 0 {
+			t.Fatalf("original peer Delete rejection = %v, seq=%d", err, executor.LocalSeq(deleteOrigin))
+		}
+	}
+	runtime.tarp.stage = restore
+	pending := executor.pendingMutations[deleteOrigin][1]
+	if pending == nil || !pending.applied {
+		t.Fatalf("peer Delete was not retained for exact repair: %+v", pending)
+	}
+	replacement := put(putOrigin, key, "peer replacement")
+	if err := executor.ApplyMutation(ctx, replacement); connect.CodeOf(err) != connect.CodeUnavailable || executor.LocalSeq(putOrigin) != 0 {
+		t.Fatalf("overlapping peer Put went ahead of the rejected Delete: %v, seq=%d", err, executor.LocalSeq(putOrigin))
+	}
+	if queued := executor.pendingMutations[putOrigin][1]; queued == nil || queued.applied {
+		t.Fatalf("overlapping peer did not stay unapplied: %+v", queued)
+	}
+	if _, err := executor.PutVertex(ctx, replacement.GetOp().GetPutVertex()); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("overlapping local Put was allowed to publish: %v", err)
+	}
+	id := graphcache.ContribID{7}
+	if _, err := executor.AddEdge(ctx, &pb.AddEdgeRequest{
+		Edge: &pb.Edge{Tail: key, Head: "implicit", Weight: 1}, ContribId: id[:],
+	}); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("overlapping local implicit Add was allowed to publish: %v", err)
+	}
+	if err := executor.ApplyMutation(ctx, put(otherOrigin, "other", "disjoint")); err != nil {
+		t.Fatalf("disjoint peer Put did not publish: %v", err)
+	}
+	if effect, ok := pending.walOp.(*graphDeleteEffectEnvelope); !ok || effect.vertexAbsence == nil ||
+		!slices.Equal(effect.AcceptedIndexes, []uint32{0, 1, 2}) {
+		t.Fatalf("peer Delete did not retain exact absence and request slots: %+v", pending.walOp)
+	}
+	if err := executor.ApplyMutation(ctx, remove); err != nil || executor.LocalSeq(deleteOrigin) != 1 {
+		t.Fatalf("original peer Delete repair = %v", err)
+	}
+	if _, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("original peer Delete did not select physical absence: %v", err)
+	}
+	if err := executor.ApplyMutation(ctx, replacement); err != nil || executor.LocalSeq(putOrigin) != 1 {
+		t.Fatalf("peer Put after original Delete = %v", err)
+	}
+	_, follower := openTarpTestGraph(t, t.TempDir(), 16, hlc.NodeID{9}, graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour))
+	if err := runtime.log.VisitRetained(func(entry mutationlog.Entry) error {
+		mutation, ok := graphMutationFromLog(entry.Op)
+		if !ok {
+			t.Fatalf("missing relayed operation at %d", entry.Seq)
+		}
+		return follower.ApplyMutation(ctx, mutation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, reopened := newStagedGraphFirstVertexRuntime(t, dir)
+	for _, receiver := range []*Executor{follower, reopened} {
+		got, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		if err != nil || got.GetVertex().GetString_() != "peer replacement" {
+			t.Fatalf("relay or reopen selected a different Vertex: %v/%v", got, err)
+		}
+	}
+}

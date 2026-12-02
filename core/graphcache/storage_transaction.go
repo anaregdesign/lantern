@@ -14,7 +14,7 @@ func (tx *VertexPutTransaction[S, T]) StoreRows(ctx context.Context, rows *graph
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	return tx.stage.cache.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
+	return tx.stage.cache.storeRowsWithVertexRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, tx.stage.ownsVertexRemoval)
 }
 
 func (tx *VertexDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
@@ -24,7 +24,7 @@ func (tx *VertexDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *gr
 	if tx.stage.absence != nil {
 		return tx.stage.absence.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
 	}
-	return tx.stage.cache.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
+	return tx.stage.cache.storeRowsWithVertexRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, tx.stage.ownsVertexRemoval)
 }
 
 func (tx *EdgeAddTransaction[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
@@ -83,7 +83,7 @@ func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *g
 			return err
 		}
 	}
-	return tx.vertex.stage.cache.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
+	return tx.vertex.StoreRows(ctx, rows, snapshot, batch, generation, keys)
 }
 
 // StorageVerticesPublished acknowledges only Vertex writes owned by this

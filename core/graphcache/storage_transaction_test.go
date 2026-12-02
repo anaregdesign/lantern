@@ -132,3 +132,117 @@ func TestStorageVertexAcknowledgementDistinguishesCommitAndWAL(t *testing.T) {
 		t.Fatalf("acknowledgements changed exact clocks or accounting: %+v, resident=%d", captured, c.VertexHLCCount())
 	}
 }
+
+func TestStagedVertexWALOwnsOnlyFinalAcceptedRemovals(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(4000, 0)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		for _, key := range []string{"unowned", "live", "expired"} {
+			if err := rows.PutVertex(writer, gen, key, graphstore.Vertex[string]{Value: "committed " + key}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	c.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return c.RestoreStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.ApplyVertexCausalBarrierHLC("unowned", hlc.Timestamp{WallNs: 9, NodeID: hlc.NodeID{1}}) {
+		t.Fatal("independent graph-first expiration did not apply")
+	}
+
+	write := func(stage StorageRowWriter[string, string], keys StorageKeys[string]) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+			return stage.StoreRows(ctx, rows, snap, writer, gen, keys)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stamp := hlc.Timestamp{WallNs: 5, NodeID: hlc.NodeID{1}}
+	put, err := c.BeginVertexPutInAppliedViewContext(ctx, []VertexItem[string, string]{
+		{Key: "live", Expiration: now}, {Key: "live", Value: "last live"},
+		{Key: "expired", Value: "first live"}, {Key: "expired", Expiration: now},
+		{Key: "unowned", Expiration: now},
+	}, stamp, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer put.Abort()
+	wantOutcomes := []PutOutcome{PutOutcomeExpired, PutOutcomeAppliedAndLive, PutOutcomeAppliedAndLive, PutOutcomeExpired, PutOutcomeSuperseded}
+	if got := put.Result().Outcomes; !slices.Equal(got, wantOutcomes) {
+		t.Fatalf("staged Put outcomes = %v, want %v", got, wantOutcomes)
+	}
+	if put.stage.ownsVertexRemoval("live") || !put.stage.ownsVertexRemoval("expired") || put.stage.ownsVertexRemoval("unowned") {
+		t.Fatal("removal authority does not match final accepted request order")
+	}
+	putKeys := StorageKeys[string]{Vertices: []string{"unowned", "live", "expired", "live", "expired"}}
+	write(put, putKeys)
+	put.StorageVerticesPublished(putKeys)
+	put.Commit()
+
+	check := func(wantLive bool, floorKey graphstore.FloorKey[string], floorStamp hlc.Timestamp) {
+		t.Helper()
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			gen, snap := view.Generation, view.Snapshot
+			untouched, found, err := rows.GetVertex(snap, gen, "unowned")
+			if err != nil || !found || untouched.Value != "committed unowned" {
+				t.Fatalf("stage published another operation's absence: %+v/%t/%v", untouched, found, err)
+			}
+			unownedFloor := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "unowned"}
+			if _, found, err := rows.GetFloor(snap, gen, unownedFloor); err != nil || found {
+				t.Fatalf("stage published another operation's floor: %t/%v", found, err)
+			}
+			live, found, err := rows.GetVertex(snap, gen, "live")
+			if err != nil || found != wantLive || found && live.Value != "last live" {
+				t.Fatalf("duplicate Put wrote the wrong final payload: %+v/%t/%v", live, found, err)
+			}
+			if _, found, err := rows.GetVertex(snap, gen, "expired"); err != nil || found {
+				t.Fatalf("accepted terminal Put left its payload behind: %t/%v", found, err)
+			}
+			if floor, found, err := rows.GetFloor(snap, gen, floorKey); err != nil || !found || floor.HLC != floorStamp {
+				t.Fatalf("accepted absence lost its causal floor: %+v/%t/%v", floor, found, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(true, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "expired"}, stamp)
+
+	stamp.WallNs++
+	remove, err := c.BeginVertexDeleteInAppliedViewContext(ctx, []string{"live", "live", "missing", "unowned"}, stamp, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remove.Abort()
+	if got := remove.Result().Existed(); !slices.Equal(got, []bool{true, false, false, false}) {
+		t.Fatalf("Delete existed = %v", got)
+	}
+	if got := remove.Result().AcceptedIndexes(); !slices.Equal(got, []int{0, 1, 2}) {
+		t.Fatalf("Delete accepted = %v", got)
+	}
+	if !remove.stage.ownsVertexRemoval("live") || !remove.stage.ownsVertexRemoval("missing") || remove.stage.ownsVertexRemoval("unowned") {
+		t.Fatal("accepted Delete did not retain its exact removals")
+	}
+	deleteKeys := StorageKeys[string]{Vertices: []string{"unowned", "live", "missing", "live"}}
+	write(remove, deleteKeys)
+	remove.StorageVerticesPublished(deleteKeys)
+	remove.Commit()
+	check(false, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "missing"}, stamp)
+}
