@@ -76,6 +76,28 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	return s.runtime.graph.MatchesStorageGeneration(ctx, rows, view)
 }
 
+// rememberDefiniteSnapshotRefusal records only the still-published cut. The
+// rejected hidden generation and its proof belong to the failed attempt. The
+// caller holds the serving publication gate after all prepared stages unwind.
+func (s *Executor) rememberDefiniteSnapshotRefusal(initial *initialTarpGraphSnapshot, selectionErr error) {
+	var definite *mutationlog.DefiniteWALAbort
+	if !errors.As(selectionErr, &definite) || !s.snapshotDetachedStaging ||
+		!s.snapshotInstallFaulted || s.publicationFaultCount != 1 ||
+		s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.storageFault() != nil ||
+		initial.supersedesAdds || initial.coldBase == nil {
+		return
+	}
+	view, err := s.runtime.tarp.db.Read()
+	if err != nil {
+		return
+	}
+	matches := initial.coldBase.CanReuseDescriptors(view)
+	revision := view.Revision
+	if err := view.Close(); err == nil && matches {
+		s.snapshotRefusedRevision = revision
+	}
+}
+
 type snapshotAddSource = graphcache.StoredEdgeAddSnapshotSource[string, *pb.Vertex]
 type snapshotAddOwners = map[graphcache.EdgeContributionKey[string]]snapshotAddSource
 

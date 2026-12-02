@@ -280,6 +280,10 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 	}
 	if initial != nil {
+		if s.snapshotInstallFaulted && s.snapshotDetachedStaging && !s.snapshotGenerationAttempted &&
+			s.publicationFaultCount == 1 && !initial.supersedesAdds {
+			initial.refusedRevision = s.snapshotRefusedRevision
+		}
 		ownerFaults := s.publicationFaultCount
 		if s.snapshotInstallFaulted {
 			ownerFaults--
@@ -308,6 +312,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 	}
 	s.snapshotReplayStarted = replication.SnapshotReplayStarted(ctx)
 	s.snapshotGenerationAttempted = false
+	s.snapshotRefusedRevision = 0
 	s.snapshotDetachedStaging = initial != nil
 	s.snapshotInstallSequence++
 	attemptID := s.snapshotInstallSequence
@@ -435,6 +440,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 				if err != nil {
 					if initial != nil && !errors.Is(err, mutationlog.ErrWALIndeterminate) && !errors.Is(err, mutationlog.ErrPublicationInterrupted) {
 						s.snapshotGenerationAttempted = false
+						s.rememberDefiniteSnapshotRefusal(initial, err)
 					}
 					gate.Unlock()
 					s.snapshotReadCutMu.Unlock()

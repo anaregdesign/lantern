@@ -33,6 +33,7 @@ type initialTarpGraphSnapshot struct {
 	supersedesAdds       bool
 	walOnlyAddRepairs    int
 	allowDescriptorReuse bool
+	refusedRevision      uint64
 	searchIndexErr       error
 }
 
@@ -147,8 +148,10 @@ func (i *initialTarpGraphSnapshot) replay(
 // projectionEvidence checks the exact reserved old cut. Descriptor reuse
 // keeps its own shape proof. A covered WAL-only Add changes no rows, so its
 // fully certified old Graph can be retired after the selector as well.
+// A definitely refused selector can reuse this route only at the same clean
+// published revision, with a new reservation and its own staged proof.
 func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (compareGraph bool, covered *graphcache.CoveredSnapshotAddReuse, rebuild bool, err error) {
-	if i.graph != nil || i.coldBase == nil || !i.allowDescriptorReuse && i.walOnlyAddRepairs == 0 {
+	if i.graph != nil || i.coldBase == nil || !i.allowDescriptorReuse && i.walOnlyAddRepairs == 0 && i.refusedRevision == 0 {
 		return false, nil, false, nil
 	}
 	base, err := i.target.PinBase(ctx)
@@ -156,6 +159,9 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 		return false, nil, false, err
 	}
 	clean := i.coldBase.CanReuseDescriptors(base)
+	if i.refusedRevision != 0 {
+		return false, nil, clean && base.Revision == i.refusedRevision && len(i.pendingAdds) == 0, base.Close()
+	}
 	if i.walOnlyAddRepairs != 0 {
 		return false, nil, clean && len(i.pendingAdds) == 0, base.Close()
 	}
