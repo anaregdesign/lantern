@@ -18,6 +18,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -992,8 +993,39 @@ func TestDirtyPeerVertexBatchDefersUnsupportedPreimages(t *testing.T) {
 }
 
 func TestOwnedPeerVertexBarrierRepairsEitherOrder(t *testing.T) {
-	t.Run("EarlierPutRepairsFirst", func(t *testing.T) { checkOwnedPeerVertexBarrier(t, true) })
-	t.Run("BarrierRepairsFirst", func(t *testing.T) { checkOwnedPeerVertexBarrier(t, false) })
+	t.Run("EarlierPutRepairsFirst", func(t *testing.T) { checkOwnedPeerVertexAbsence(t, true, false) })
+	t.Run("BarrierRepairsFirst", func(t *testing.T) { checkOwnedPeerVertexAbsence(t, false, false) })
+}
+
+func TestOwnedPeerVertexDeleteRepairsEitherOrder(t *testing.T) {
+	t.Run("EarlierPutRepairsFirst", func(t *testing.T) { checkOwnedPeerVertexAbsence(t, true, true) })
+	t.Run("DeleteRepairsFirst", func(t *testing.T) { checkOwnedPeerVertexAbsence(t, false, true) })
+}
+
+func TestOwnedPeerVertexDeleteMasksOlderPutAfterD4(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		f := newOwnedPeerVertexAbsenceTest(t, t.TempDir(), true)
+		if err := f.executor.ApplyMutation(ctx, f.barrier); err != nil {
+			t.Fatalf("select Delete before older Put repair: %v", err)
+		}
+		stamp := hlcFromProto(f.barrier.GetHlc())
+		f.check("", hlc.Timestamp{}, stamp, f.localSeq, 1)
+		time.Sleep(time.Until(f.barrier.GetTombstoneExpiration().AsTime()) + time.Nanosecond)
+
+		older := hlc.NodeID{6}
+		in := ownedBarrierTestPeerPut(older, 1, newHLC(f.localStamp.WallNs-1, older), "obsolete")
+		if err := f.executor.ApplyMutation(ctx, in); connect.CodeOf(err) != connect.CodeUnavailable || f.executor.LocalSeq(older) != 0 {
+			t.Fatalf("old Put bypassed the unresolved owner after D4: %v", err)
+		}
+		f.check("", hlc.Timestamp{}, stamp, f.localSeq, 1)
+		f.repairLocal()
+		f.check("", hlc.Timestamp{}, stamp, f.localSeq+1, 1)
+		if err := f.executor.ApplyMutation(ctx, in); err != nil || f.executor.LocalSeq(older) != 1 {
+			t.Fatalf("queued Put may apply under ordinary expired-D4 rules after repair: %v", err)
+		}
+		f.check("obsolete", hlcFromProto(in.GetHlc()), hlc.Timestamp{}, f.localSeq+1, 1)
+	})
 }
 
 type ownedPeerVertexBarrierTest struct {
@@ -1015,7 +1047,7 @@ func ownedBarrierTestVertex(key, value string) *pb.Vertex {
 	return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
 }
 
-func newOwnedPeerVertexBarrierTest(t *testing.T, dir string) *ownedPeerVertexBarrierTest {
+func newOwnedPeerVertexAbsenceTest(t *testing.T, dir string, tombstone bool) *ownedPeerVertexBarrierTest {
 	t.Helper()
 	ctx := t.Context()
 	rt, executor := newStagedGraphFirstVertexRuntime(t, dir)
@@ -1064,11 +1096,26 @@ func newOwnedPeerVertexBarrierTest(t *testing.T, dir string) *ownedPeerVertexBar
 			{Outcome: &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: ownedBarrierKey}}},
 		}},
 	}}}
+	if tombstone {
+		executor.WithTombstoneTTL(time.Hour)
+		f.barrier.TombstoneExpiration = timestamppb.New(time.Unix(0, stamp.GetWallNs()).Add(time.Hour))
+		f.barrier.Op = &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{
+			DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{ownedBarrierKey, "unseen", ownedBarrierKey}},
+		}}
+	}
 	if err := executor.ApplyMutation(ctx, f.barrier); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, reject) {
 		t.Fatalf("barrier did not reach its own WAL: %v", err)
 	}
-	if pending := executor.pendingMutations[f.peer][1]; pending == nil || !pending.applied || !pending.faulted {
-		t.Fatalf("barrier did not retain its owned applied effect: %+v", pending)
+	pending := executor.pendingMutations[f.peer][1]
+	if pending == nil || !pending.applied || !pending.faulted {
+		t.Fatalf("absence did not retain its owned applied effect: %+v", pending)
+	}
+	if tombstone {
+		effect, ok := pending.walOp.(*graphDeleteEffectEnvelope)
+		if !ok || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1, 2}) || effect.ownedVertices == nil || len(effect.ownedVertices.items) != 2 ||
+			!proto.Equal(effect.GraphMutation(), f.barrier) {
+			t.Fatalf("retained Delete differs from the original duplicate wire slots: %+v", pending.walOp)
+		}
 	}
 	return f
 }
@@ -1079,9 +1126,23 @@ func (f *ownedPeerVertexBarrierTest) checkRows(gen uint64, snap *tarp.Snapshot, 
 	if err != nil || found != (value != "") || found && (stored.Value.GetString_() != value || stamp != (hlc.Timestamp{}) && stored.HLC != stamp) {
 		f.t.Fatalf("selected Vertex = %+v/%t/%v, want %q at %+v", stored, found, err, value, stamp)
 	}
-	floor, found, err := f.rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: ownedBarrierKey})
-	if err != nil || found != (floorStamp != (hlc.Timestamp{})) || found && (floor.HLC != floorStamp || !floor.Expiration.IsZero()) {
-		f.t.Fatalf("selected barrier = %+v/%t/%v, want %+v", floor, found, err, floorStamp)
+	kind := graphstore.VertexBarrier
+	var deadline time.Time
+	if deadlineProto := f.barrier.GetTombstoneExpiration(); deadlineProto != nil {
+		kind, deadline = graphstore.VertexTombstone, deadlineProto.AsTime()
+		if _, found, err := f.rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: ownedBarrierKey}); found || err != nil {
+			f.t.Fatalf("Delete created an unexpected permanent barrier: %t/%v", found, err)
+		}
+	}
+	floor, found, err := f.rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: kind, Key: ownedBarrierKey})
+	if err != nil || found != (floorStamp != (hlc.Timestamp{})) || found && (floor.HLC != floorStamp || !floor.Expiration.Equal(deadline)) {
+		f.t.Fatalf("selected floor = %+v/%t/%v, want %+v at %v", floor, found, err, floorStamp, deadline)
+	}
+	if found && kind == graphstore.VertexTombstone {
+		unseen, found, err := f.rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: kind, Key: "unseen"})
+		if !found || err != nil || unseen.HLC != floorStamp || !unseen.Expiration.Equal(deadline) {
+			f.t.Fatalf("Delete missing absent-key tombstone: %+v/%t/%v", unseen, found, err)
+		}
 	}
 	if _, found, err := f.rows.GetEdge(snap, gen, graphstore.EdgeKey[string]{Tail: ownedBarrierKey, Head: "anchor"}); err != nil || !found {
 		f.t.Fatalf("barrier changed incident Edge row: %v/%v", found, err)
@@ -1136,11 +1197,11 @@ func (f *ownedPeerVertexBarrierTest) checkSearchChangeCount(changes uint64) {
 	}
 }
 
-func checkOwnedPeerVertexBarrier(t *testing.T, localFirst bool) {
+func checkOwnedPeerVertexAbsence(t *testing.T, localFirst, tombstone bool) {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
-	f := newOwnedPeerVertexBarrierTest(t, dir)
+	f := newOwnedPeerVertexAbsenceTest(t, dir, tombstone)
 	if v, found := f.runtime.graph.GetVertex(ownedBarrierKey); found || len(f.runtime.graph.SearchVertices("cobalt", 10, ownedBarrierKey)) != 0 {
 		t.Fatalf("applied barrier left Vertex or Search membership: %v/%t", v, found)
 	}
@@ -1180,6 +1241,9 @@ func checkOwnedPeerVertexBarrier(t *testing.T, localFirst bool) {
 		t.Fatal(err)
 	}
 	f.runtime, f.executor = newStagedGraphFirstVertexRuntime(t, dir)
+	if tombstone {
+		f.executor.WithTombstoneTTL(time.Hour)
+	}
 	f.check("", hlc.Timestamp{}, floor, f.localSeq+1, 1)
 	f.checkOrdinaryWrites(next)
 }

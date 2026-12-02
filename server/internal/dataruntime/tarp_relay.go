@@ -249,8 +249,8 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		}
 	}
 	var vertexWrite *storedVertexWALWrite
-	if effect, ok := entry.Op.(*graphPutEffectEnvelope); ok && effect != nil && effect.ownedVertices != nil {
-		vertexWrite = &storedVertexWALWrite{owner: effect.ownedVertices, db: r.db}
+	if vertexOwner := ownedVertexEffect(entry.Op); vertexOwner != nil {
+		vertexWrite = &storedVertexWALWrite{owner: vertexOwner, db: r.db}
 		switch {
 		case staged == nil:
 			staged = vertexWrite
