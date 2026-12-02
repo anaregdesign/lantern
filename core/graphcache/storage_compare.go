@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
@@ -26,7 +27,7 @@ func (c *GraphCache[S, T]) MatchesCleanStorageGeneration(ctx context.Context, ro
 	return c.matchesStorageGeneration(ctx, rows, view, true, nil)
 }
 
-func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, clean bool, adds map[graphstore.EdgeKey[S]]*StoredEdgeAddOwner[S, T]) (bool, error) {
+func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, clean bool, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T]) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -120,15 +121,18 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 	return true, nil
 }
 
-func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[graphstore.EdgeKey[S]]*StoredEdgeAddOwner[S, T]) (bool, error) {
+func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T]) (bool, error) {
 	recovery := rows.Recovery(view.Rows())
 	ordered, err := recovery.HasSourceOrder()
 	if err != nil || !ordered {
 		return false, err
 	}
 	for key, add := range adds {
-		actualKey, _, ok := add.SnapshotSource()
-		if !ok || actualKey != key || add.cache != c || add.storage != c.storage || view.Lineage() != add.lineage {
+		if add.owner == nil || add.owner.cache != c || add.owner.storage != c.storage || view.Lineage() != add.owner.lineage {
+			return false, nil
+		}
+		actualKey, source, _ := add.Source()
+		if actualKey.Tail != key.Tail || actualKey.Head != key.Head || source.ID.ContribID != key.ContribID {
 			return false, nil
 		}
 	}
@@ -145,12 +149,11 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 		bucket.mu.Lock()
 		reader, cold := bucket.reader.(*storedEdgeReader[S, T])
 		matches := bucket.cold && cold && reader.store == c.storage && reader.key == row.Key && len(bucket.changes) == 0 &&
-			bucket.lastHLC == row.Edge.HLC && bucket.lastOrdinal == row.Edge.LastOrdinal && bucket.stored.Count == row.Retained.Count &&
-			(bucket.storedSummaryInvalid || matchesStoredSummary(bucket.stored, row.Retained))
-		if add := adds[row.Key]; add != nil {
-			_, addSource, _ := add.SnapshotSource() // Shape checked on this cut above.
-			matches, err = c.matchesSnapshotAddBucket(ctx, rows, view, add, row, bucket, addSource)
-			matchedAdds++
+			bucket.lastHLC == row.Edge.HLC && bucket.lastOrdinal == row.Edge.LastOrdinal && bucket.fold.Count == row.Retained.Count &&
+			(bucket.storedSummaryInvalid || matchesStoredSummary(bucket.fold, row.Retained))
+		if pending, dirty := bucket.reader.(*pendingStoredEdgeReader[S, T]); dirty && len(adds) != 0 {
+			matches, err = c.matchesSnapshotAddBucket(ctx, rows, view, row, bucket, pending, adds)
+			matchedAdds += len(pending.sources)
 		}
 		bucket.mu.Unlock()
 		if err != nil || !matches {
@@ -161,37 +164,55 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 	return edges == c.edges.count() && matchedAdds == len(adds), nil
 }
 
-// The caller holds the bucket and graph locks. A trailing Source on a
-// permanent bucket lets the exact retained fold use the verified summary.
-// Snapshot admission separately checks the Source at its application time.
+// The caller holds the bucket and graph locks. A trailing ordered suffix on
+// a permanent bucket lets the retained fold reuse the verified summary.
+// Snapshot staging evaluates Source liveness separately at its frozen time.
 func (c *GraphCache[S, T]) matchesSnapshotAddBucket(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
-	add *StoredEdgeAddOwner[S, T], row graphstore.EdgeRecoverySummary[S], bucket *weight, source graphstore.SourceEntry,
+	row graphstore.EdgeRecoverySummary[S], bucket *weight, pending *pendingStoredEdgeReader[S, T],
+	adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T],
 ) (bool, error) {
-	pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
-	if !ok || !bucket.cold || pending.base.store != c.storage || pending.base.key != row.Key ||
+	if !bucket.cold || pending.base.store != c.storage || pending.base.key != row.Key ||
 		pending.generation != view.Generation || pending.lineage != view.Lineage() || pending.revision > view.Revision ||
 		pending.reset != nil || pending.resetPending || pending.pruneExpired || pending.expiryOwner != nil ||
-		pending.created || pending.sharedHeader || pending.header != row.Edge || add.buckets[0].header != row.Edge ||
+		pending.created || pending.sharedHeader || pending.header != row.Edge ||
 		bucket.lastHLC != row.Edge.HLC || bucket.lastOrdinal != row.Edge.LastOrdinal ||
-		len(pending.sources) != 1 || len(bucket.changes) != 1 || row.Retained.Count == 0 || !row.Retained.Earliest.IsZero() {
+		len(pending.sources) == 0 || len(pending.sources) != len(bucket.changes) ||
+		row.Retained.Count == 0 || !row.Retained.Earliest.IsZero() {
 		return false, nil
 	}
-	edit := pending.sources[0]
-	change, found := bucket.changes[source.ID]
-	if !add.matches(edit) || edit.ID != source.ID || !edit.Source.Equal(source.Source) || edit.before != nil ||
-		!found || change.deleted || !change.source.Equal(source.Source) {
-		return false, nil
-	}
-	if _, found, err := rows.GetSource(view.Snapshot, view.Generation, row.Key, source.ID); err != nil || found {
-		return false, err
-	}
-	tail, err := rows.SourceFollowsBucket(ctx, view, row.Key, source.ID, source.Source.HLC)
+	first := pending.sources[0]
+	tail, err := rows.SourceFollowsBucket(ctx, view, row.Key, first.ID, first.Source.HLC)
 	if err != nil || !tail {
 		return false, err
 	}
 	expected := row.Retained
-	expected.AddSource(source.Source.Weight, source.Source.Expiration, true)
-	return bucket.stored.Count == expected.Count && (bucket.storedSummaryInvalid || matchesStoredSummary(bucket.stored, expected)), nil
+	for i, edit := range pending.sources {
+		if i != 0 {
+			prev := pending.sources[i-1]
+			if edit.Source.HLC.Less(prev.Source.HLC) ||
+				(edit.Source.HLC == prev.Source.HLC && bytes.Compare(prev.ID.ContribID[:], edit.ID.ContribID[:]) >= 0) {
+				return false, nil
+			}
+		}
+		add, ok := adds[EdgeContributionKey[S]{Tail: row.Key.Tail, Head: row.Key.Head, ContribID: edit.ID.ContribID}]
+		if !ok || !add.owner.matches(edit) || !add.MatchesHeader(row.Edge) {
+			return false, nil
+		}
+		_, source, requestIndex := add.Source()
+		if edit.requestIndex != requestIndex {
+			return false, nil
+		}
+		change, found := bucket.changes[source.ID]
+		if edit.ID != source.ID || !edit.Source.Equal(source.Source) || edit.before != nil ||
+			!found || change.deleted || !change.source.Equal(source.Source) {
+			return false, nil
+		}
+		if _, found, err := rows.GetSource(view.Snapshot, view.Generation, row.Key, source.ID); err != nil || found {
+			return false, err
+		}
+		expected.AddSource(source.Source.Weight, source.Source.Expiration, true)
+	}
+	return bucket.fold.Count == expected.Count && (bucket.storedSummaryInvalid || matchesStoredSummary(bucket.fold, expected)), nil
 }
 
 func (c *GraphCache[S, T]) matchesStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
@@ -219,7 +240,7 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 	}
 	want := len(sources)
 	if w.cold {
-		if w.stored.Count != want {
+		if w.fold.Count != want {
 			return false
 		}
 		if len(w.changes) > 0 {
@@ -244,7 +265,7 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 		}
 		summary, folded := row.RetainedSummary(*scratch)
 		*scratch = folded
-		return matchesStoredSummary(w.stored, summary)
+		return matchesStoredSummary(w.fold, summary)
 	}
 	if len(w.values) != want {
 		return false

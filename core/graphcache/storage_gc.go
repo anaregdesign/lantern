@@ -355,8 +355,8 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 		c.mu.RUnlock()
 		if w != nil {
 			w.mu.Lock()
-			known = w.cold && w.changes == nil && !w.storedSummaryInvalid && (w.stored.Earliest.IsZero() || now.Before(w.stored.Earliest))
-			zero = w.stored.Reclaimable()
+			known = w.cold && w.changes == nil && !w.storedSummaryInvalid && (w.fold.Earliest.IsZero() || now.Before(w.fold.Earliest))
+			zero = w.fold.Reclaimable()
 			w.mu.Unlock()
 		}
 	}
@@ -480,10 +480,10 @@ func (c *GraphCache[S, T]) invalidateStoredExpirySource(key graphstore.EdgeKey[S
 	}
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
-	if !bucket.cold || bucket.stored.Count < 1 {
+	if !bucket.cold || bucket.fold.Count < 1 {
 		return fmt.Errorf("%w: expired Source disagrees with retained count", graphstore.ErrInvalidRow)
 	}
-	bucket.stored.Count--
+	bucket.fold.Count--
 	bucket.storedSummaryInvalid = true
 	return nil
 }

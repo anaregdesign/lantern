@@ -124,7 +124,7 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 		t.Fatal("committed contribution Delete retained its source edits")
 	}
 	kept := c.edges.bucket(pair.Tail, pair.Head)
-	if kept == nil || !kept.cold || len(kept.values) != 0 || kept.stored.Count != siblings || kept.stored.Weight != siblings || !kept.stored.Earliest.Equal(deadline) {
+	if kept == nil || !kept.cold || len(kept.values) != 0 || kept.fold.Count != siblings || kept.fold.Weight != siblings || !kept.fold.Earliest.Equal(deadline) {
 		t.Fatalf("unexpected retained bucket: %+v", kept)
 	}
 	if c.edges.bucket(emptyPair.Tail, emptyPair.Head) != nil {

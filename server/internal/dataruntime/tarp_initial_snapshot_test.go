@@ -5,11 +5,16 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -52,6 +57,177 @@ func (p *initialSnapshotTargetProbe) InstallInitialGraphSnapshot(ctx context.Con
 	installed, searchErr, err := p.Executor.InstallInitialGraphSnapshot(ctx, source)
 	p.installed = installed
 	return installed, searchErr, err
+}
+
+func TestTarpGraphSnapshotReusesEquivalentDescriptors(t *testing.T) {
+	ctx := t.Context()
+	sourceID, targetID, thirdID := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
+	dir := t.TempDir()
+	source, producer := openTarpTestRuntime(t, filepath.Join(dir, "source"), 8)
+	openTarget := func(name string) (*ServingRuntime, *Executor) {
+		return openTarpTestGraph(t, filepath.Join(dir, name), 8, targetID, graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0))
+	}
+	target, receiver := openTarget("target")
+	oracle, oracleReceiver := openTarget("oracle")
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
+	var events bytes.Buffer
+	receiver.logger = slog.New(slog.NewTextHandler(&events, nil))
+	probe := &initialSnapshotTargetProbe{Executor: receiver}
+	native := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+	ordinary := replication.NewGraphOnlySnapshotInstaller(oracleReceiver, oracle.graph, spool)
+	put := func(key, value string) *pb.PutVertexRequest {
+		return &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}}
+	}
+	for _, request := range []*pb.PutVertexRequest{put("tail", "original"), put("head", "head")} {
+		if _, err := producer.PutVertex(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := graphcache.ContribID{1}
+	if _, err := producer.AddEdge(ctx, &pb.AddEdgeRequest{
+		Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 3}, ContribId: id[:],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	capture := func() []*pb.SnapshotResponse {
+		t.Helper()
+		sink := new(snapshotFrameSink)
+		if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
+			t.Fatal(err)
+		}
+		return sink.frames
+	}
+	install := func(frames []*pb.SnapshotResponse, wantReuse bool) {
+		t.Helper()
+		events.Reset()
+		if _, err := native.Install(ctx, &initialSnapshotTestStream{frames: frames}); err != nil || !probe.installed {
+			t.Fatalf("native direct install = %t/%v", probe.installed, err)
+		}
+		if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", wantReuse)) {
+			t.Fatalf("native reuse, want %t: %s", wantReuse, &events)
+		}
+		if _, err := ordinary.Install(ctx, &initialSnapshotTestStream{frames: frames}); err != nil {
+			t.Fatalf("ordinary replay: %v", err)
+		}
+	}
+	compare := func(left, right graphstore.GenerationRows, want bool) {
+		t.Helper()
+		equal, err := left.EqualGraph(ctx, right)
+		if err != nil || equal != want {
+			t.Fatalf("physical Graph equality = %t/%v, want %t", equal, err, want)
+		}
+	}
+	compareOracle := func() {
+		t.Helper()
+		if err := target.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+			return oracle.GraphStore().WithReadView(func(other *graphstore.ReadView) error {
+				compare(active.Rows(), other.Rows(), true)
+				return nil
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	install(capture(), false)
+	compareOracle()
+	if _, err := producer.PutVertex(ctx, put("tail", "older foreign value")); err != nil {
+		t.Fatal(err)
+	}
+	frames := capture()
+	newer := hlcFromProto(frames[0].GetHeader().GetCutoffHlc())
+	newer.NodeID = thirdID
+	newer.Logical++
+	mutation := &pb.Mutation{Origin: thirdID[:], Seq: 1, Hlc: hlcToProto(newer), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_PutVertex{PutVertex: put("tail", "later receiver value")},
+	}}
+	for _, executor := range []*Executor{receiver, oracleReceiver} {
+		if err := executor.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The existing replacement behavior starts a new Search source epoch.
+	// Preserve that behavior even when every Graph row is identical.
+	if err := target.tarp.ensureTarpSearchSource(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.GraphStore().WithReadView(func(old *graphstore.ReadView) error {
+		oldRelay, err := target.tarp.readCut(old.Snapshot, old.Generation)
+		if err != nil {
+			return err
+		}
+		oldSearch, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
+		if err != nil {
+			return err
+		}
+		install(frames, true)
+		if got := receiver.LocalSeq(sourceID); got != 4 || oracleReceiver.LocalSeq(sourceID) != got || receiver.LocalSeq(thirdID) != 1 {
+			t.Fatalf("selected origins = %d/%d, oracle = %d", got, receiver.LocalSeq(thirdID), oracleReceiver.LocalSeq(sourceID))
+		}
+		return target.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+			next, err := target.tarp.readCut(active.Snapshot, active.Generation)
+			if err != nil {
+				return err
+			}
+			if active.Generation == old.Generation || next.last != oldRelay.last+1 || next.digest == oldRelay.digest || next.floor.Less(oldRelay.floor) {
+				t.Fatalf("selected relay = %+v generation %d, old = %+v generation %d", next, active.Generation, oldRelay, old.Generation)
+			}
+			compare(old.Rows(), active.Rows(), true)
+			if _, err := readTarpSearchCut(ctx, active.Snapshot, active.Generation); !errors.Is(err, tarp.ErrNotFound) {
+				t.Fatalf("selected Snapshot reused the prior Search epoch: %v", err)
+			}
+			if got, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation); err != nil || got != oldSearch {
+				t.Fatalf("old pinned Search source = %+v/%v, want %+v", got, err, oldSearch)
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	compareOracle()
+	if value, found, err := target.graph.ReadVertex("tail"); err != nil || !found || value.GetString_() != "later receiver value" {
+		t.Fatalf("reused cold Vertex reader = %v/%t/%v", value, found, err)
+	}
+	if weight, found := target.graph.GetWeight("tail", "head"); !found || weight != 3 {
+		t.Fatalf("reused cold Edge reader = %v/%t", weight, found)
+	}
+	if _, err := producer.PutVertex(ctx, put("new", "new graph content")); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.GraphStore().WithReadView(func(old *graphstore.ReadView) error {
+		install(capture(), false)
+		return target.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+			compare(old.Rows(), active.Rows(), false)
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	compareOracle()
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget("target")
+	if receiver.LocalSeq(sourceID) != 5 || receiver.LocalSeq(thirdID) != 1 {
+		t.Fatalf("reopened origins = %d/%d", receiver.LocalSeq(sourceID), receiver.LocalSeq(thirdID))
+	}
+	for key, expected := range map[string]string{"tail": "later receiver value", "new": "new graph content"} {
+		value, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		if err != nil || value.GetVertex().GetString_() != expected {
+			t.Fatalf("reopened Vertex %q = %v/%v, want %q", key, value, err, expected)
+		}
+	}
+	edge, err := receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "head"})
+	if err != nil || edge.GetEdge().GetWeight() != 3 {
+		t.Fatalf("reopened Edge = %v/%v", edge, err)
+	}
+	compareOracle()
 }
 
 func TestTarpElapsedAddSnapshotRetainsEmptyBucketAndReopens(t *testing.T) {
@@ -1079,7 +1255,44 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 }
 
 func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
+	t.Run("DistinctBuckets", func(t *testing.T) {
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "")
+	})
+	t.Run("SameBucket", func(t *testing.T) {
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true, false, "")
+	})
+	t.Run("ElapsedSameBucket", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true, true, "")
+		})
+	})
+	t.Run("BatchSameBucket", func(t *testing.T) {
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true, false, "complete")
+	})
+	t.Run("ElapsedBatchSameBucket", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true, true, "complete")
+		})
+	})
+	t.Run("BatchDistinctBuckets", func(t *testing.T) {
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "multi-bucket")
+	})
+	t.Run("ElapsedBatchDistinctBuckets", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, true, "multi-bucket")
+		})
+	})
+	for _, elision := range []string{"born-expired", "duplicate"} {
+		t.Run("RefusesBatchWith/"+elision, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true, false, elision)
+		})
+	}
+}
+
+func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBucket, elapsed bool, batch string) {
+	t.Helper()
 	ctx := t.Context()
+	multiBucket := batch == "multi-bucket"
 	receiverNode, sourceNode, seedOrigin := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
 	ownerOrigin, otherOrigin := hlc.NodeID{4}, hlc.NodeID{5}
 	open := func(dir string, node hlc.NodeID) *ServingRuntime {
@@ -1099,9 +1312,27 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	dir := t.TempDir()
 	target, source := open(dir, receiverNode), open(t.TempDir(), sourceNode)
 	receiver := target.Executor()
+	targets := []*Executor{receiver, source.Executor()}
+	var replay *ServingRuntime
+	if elapsed || multiBucket {
+		replay = open(t.TempDir(), hlc.NodeID{6})
+		targets = append(targets, replay.Executor())
+	}
 	key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
 	otherKey := graphstore.EdgeKey[string]{Tail: "data:other-tail", Head: "data:other-head"}
 	stamp := target.clock.Now().WallNs
+	baseWeight, addWeight, otherWeight := float32(3), float32(7), float32(2)
+	addStamp, otherStamp := stamp+3, stamp+4
+	wantKeyWeight, wantOtherWeight := float32(10), float32(7)
+	if sameBucket {
+		otherKey = key
+		// The second arrival sorts before the first. Folding in arrival
+		// order would return 71, instead of the canonical retained 64.
+		const large = 1 << 30
+		baseWeight, addWeight, otherWeight = large, -large+64, 7
+		addStamp, otherStamp = stamp+4, stamp+3
+		wantKeyWeight, wantOtherWeight = 64, 64
+	}
 	put := func(origin hlc.NodeID, seq uint64, keys ...string) *pb.Mutation {
 		vertices := make([]*pb.Vertex, 0, len(keys))
 		for _, key := range keys {
@@ -1118,12 +1349,15 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 			}}},
 		}
 	}
-	for _, s := range []*Executor{receiver, source.Executor()} {
-		for _, m := range []*pb.Mutation{
-			put(seedOrigin, 1, key.Tail, key.Head, otherKey.Tail, otherKey.Head),
-			add(key, seedOrigin, 2, stamp+2, graphcache.ContribID{0xa1}, 3),
-			add(otherKey, seedOrigin, 3, stamp+3, graphcache.ContribID{0xb1}, 5),
-		} {
+	seeds := []*pb.Mutation{
+		put(seedOrigin, 1, key.Tail, key.Head, otherKey.Tail, otherKey.Head),
+		add(key, seedOrigin, 2, stamp+2, graphcache.ContribID{0xa1}, baseWeight),
+	}
+	if !sameBucket {
+		seeds = append(seeds, add(otherKey, seedOrigin, 3, stamp+3, graphcache.ContribID{0xb1}, 5))
+	}
+	for _, s := range targets {
+		for _, m := range seeds {
 			if err := s.ApplyMutation(ctx, m); err != nil {
 				t.Fatal(err)
 			}
@@ -1137,19 +1371,79 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	}
 	pendingTail := receiver.pendingMutations[ownerOrigin][2]
 	id, otherID := graphcache.ContribID{0xa2}, graphcache.ContribID{0xb2}
-	original := add(key, ownerOrigin, 1, stamp+3, id, 7)
-	other := add(otherKey, otherOrigin, 1, stamp+4, otherID, 2)
+	original := add(key, ownerOrigin, 1, addStamp, id, addWeight)
+	other := add(otherKey, otherOrigin, 1, otherStamp, otherID, otherWeight)
 	finiteDeadline := time.Now().UTC().Add(time.Hour)
 	other.GetOp().GetAddEdge().GetEdge().Expiration = timestamppb.New(finiteDeadline)
+	originalRowCount := 1
+	extraID := graphcache.ContribID{0xa0}
+	originalIDs := [][]byte{id[:]}
+	originalOutcomes := graphcache.EdgeAddOutcomes{{Accepted: true, Effective: wantKeyWeight}}
+	otherAppliedWeight := wantOtherWeight
+	if multiBucket {
+		// Bucket order visits the wire positions 0, 2, 1. Both buckets
+		// keep their original permanent Source through the receiver cut.
+		lastID := graphcache.ContribID{0xa3}
+		originalIDs = append(originalIDs, extraID[:], lastID[:])
+		originalRowCount = len(originalIDs)
+		originalOutcomes = append(originalOutcomes,
+			graphcache.EdgeAddOutcome{Accepted: true, Effective: 105},
+			graphcache.EdgeAddOutcome{Accepted: true, Effective: 14},
+		)
+		otherAppliedWeight = 107
+		wantKeyWeight, wantOtherWeight = 14, otherAppliedWeight
+		if elapsed {
+			wantOtherWeight = 5
+		}
+		original.Op.Op = &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+			Edges: []*pb.Edge{
+				original.GetOp().GetAddEdge().GetEdge(),
+				{Tail: otherKey.Tail, Head: otherKey.Head, Weight: 100, Expiration: timestamppb.New(finiteDeadline)},
+				{Tail: key.Tail, Head: key.Head, Weight: 4},
+			},
+			ContribIds: originalIDs,
+		}}
+	} else if batch != "" {
+		// The second input sorts before the first within this HLC. The
+		// first request returns 64. In the second prefix, adding 100
+		// to 2^30 rounds to an increment of 128 before subtraction.
+		extra := &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 100, Expiration: timestamppb.New(finiteDeadline)}
+		secondEffective := wantKeyWeight
+		switch batch {
+		case "born-expired":
+			extra.Expiration = timestamppb.New(time.Now().Add(-time.Second))
+		case "duplicate":
+			extraID = id
+		case "complete":
+			originalRowCount++
+			secondEffective += 128
+			otherAppliedWeight = secondEffective
+			if !elapsed {
+				wantKeyWeight, wantOtherWeight = secondEffective, secondEffective
+			}
+		}
+		originalIDs = append(originalIDs, extraID[:])
+		originalOutcomes = append(originalOutcomes, graphcache.EdgeAddOutcome{
+			Accepted: batch != "duplicate", Effective: secondEffective,
+		})
+		original.Op.Op = &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+			Edges:      []*pb.Edge{original.GetOp().GetAddEdge().GetEdge(), extra},
+			ContribIds: originalIDs,
+		}}
+	}
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("test: original Add rejected")}
 	owners := make(snapshotAddOwners)
 	pending := make(map[hlc.NodeID]*pendingMutation)
 	for _, fixture := range []struct {
-		key       graphstore.EdgeKey[string]
-		mutation  *pb.Mutation
-		effective float32
-	}{{key, original, 10}, {otherKey, other, 7}} {
-		restore := rejectStoredAddStage(t, target, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: fixture.effective}}, rejected)
+		mutation *pb.Mutation
+		ids      [][]byte
+		outcomes graphcache.EdgeAddOutcomes
+		count    int
+	}{
+		{original, originalIDs, originalOutcomes, originalRowCount},
+		{other, [][]byte{otherID[:]}, graphcache.EdgeAddOutcomes{{Accepted: true, Effective: otherAppliedWeight}}, 1},
+	} {
+		restore := rejectStoredAddStage(t, target, fixture.outcomes, rejected)
 		err := receiver.ApplyMutation(ctx, fixture.mutation)
 		restore()
 		if !errors.Is(err, rejected) {
@@ -1160,14 +1454,46 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 		if owned == nil || !owned.applied || !owned.faulted {
 			t.Fatal("original Source owner was not retained")
 		}
-		owner := owned.walOp.(*graphAddEffectEnvelope).ownedRows
-		actualKey, exact, ok := owner.SnapshotSource()
-		if !ok || actualKey != fixture.key || !bytes.Equal(exact.ID.ContribID[:], fixture.mutation.GetOp().GetAddEdge().GetContribId()) {
-			t.Fatalf("Source owner = %+v/%t", exact, ok)
+		effect := owned.walOp.(*graphAddEffectEnvelope)
+		var accepted []uint32
+		for index, outcome := range fixture.outcomes {
+			if outcome.Accepted {
+				accepted = append(accepted, uint32(index))
+			}
 		}
-		owners[fixture.key], pending[origin] = owner, owned
+		if !proto.Equal(effect.GraphMutation(), fixture.mutation) || !slices.Equal(effect.AcceptedIndexes, accepted) {
+			t.Fatal("retained peer WAL changed the original request or accepted slot order")
+		}
+		op := fixture.mutation.GetOp()
+		edges := op.GetAddEdges().GetEdges()
+		if op.GetAddEdge() != nil {
+			edges = []*pb.Edge{op.GetAddEdge().GetEdge()}
+		}
+		var visited []int
+		if !effect.ownedRows.WalkSnapshotSources(func(proof snapshotAddSource) bool {
+			actualKey, exact, index := proof.Source()
+			if index < 0 || index >= len(fixture.ids) || actualKey.Tail != edges[index].GetTail() ||
+				actualKey.Head != edges[index].GetHead() || !bytes.Equal(exact.ID.ContribID[:], fixture.ids[index]) {
+				t.Fatalf("Source owner = %+v at index %d", exact, index)
+			}
+			visited = append(visited, index)
+			identity := graphcache.EdgeContributionKey[string]{Tail: actualKey.Tail, Head: actualKey.Head, ContribID: exact.ID.ContribID}
+			owners[identity] = proof
+			return true
+		}) || len(visited) != fixture.count {
+			t.Fatalf("physical owner visited %v, want %d rows", visited, fixture.count)
+		}
+		if multiBucket && fixture.mutation == original && !slices.Equal(visited, []int{0, 2, 1}) {
+			t.Fatalf("physical owner visited %v, want interleaved wire slots", visited)
+		}
+		pending[origin] = owned
 		if err := source.Executor().ApplyMutation(ctx, fixture.mutation); err != nil {
 			t.Fatal(err)
+		}
+		if replay != nil {
+			if err := replay.Executor().ApplyMutation(ctx, fixture.mutation); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	sink := new(snapshotFrameSink)
@@ -1203,8 +1529,8 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 			if view.Generation != old.Generation || view.Revision != old.Revision {
 				t.Fatal("rejected Snapshot selected another cut")
 			}
-			for key, owner := range owners {
-				_, exact, _ := owner.SnapshotSource()
+			for _, owner := range owners {
+				key, exact, _ := owner.Source()
 				if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, exact.ID); err != nil || found {
 					t.Fatalf("rejected Snapshot published pending Source: %t/%v", found, err)
 				}
@@ -1224,11 +1550,54 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	probe := &initialSnapshotTargetProbe{Executor: receiver}
 	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
 	installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+	if batch == "born-expired" || batch == "duplicate" {
+		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); connect.CodeOf(err) != connect.CodeFailedPrecondition || probe.installed {
+			t.Fatalf("Snapshot took an operation with an elided row = %t/%v", probe.installed, err)
+		}
+		checkOld(false)
+		return
+	}
+	proofID := otherID
+	if batch == "complete" || multiBucket {
+		proofID = extraID
+		effect := pending[ownerOrigin].walOp.(*graphAddEffectEnvelope)
+		if multiBucket {
+			identity := graphcache.EdgeContributionKey[string]{Tail: otherKey.Tail, Head: otherKey.Head, ContribID: proofID}
+			duplicate := snapshotAddOwners{identity: owners[identity]}
+			if effect.collectSnapshotSources(duplicate) {
+				t.Fatal("collected a duplicate Source identity in a later bucket")
+			}
+			checkOld(false)
+		}
+		indexes := effect.AcceptedIndexes
+		effect.AcceptedIndexes = indexes[:1]
+		_, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
+		effect.AcceptedIndexes = indexes
+		if connect.CodeOf(err) != connect.CodeFailedPrecondition || probe.installed {
+			t.Fatalf("Snapshot took an incomplete retained acceptance vector = %t/%v", probe.installed, err)
+		}
+		checkOld(false)
+
+		omitted := make([]*pb.SnapshotResponse, len(sink.frames))
+		for index, frame := range sink.frames {
+			copy := proto.CloneOf(frame)
+			if edge := copy.GetEdge(); edge != nil {
+				edge.Contributions = slices.DeleteFunc(edge.Contributions, func(row *pb.SnapshotEdgeContribution) bool {
+					return bytes.Equal(row.GetContribId(), proofID[:])
+				})
+			}
+			omitted[index] = copy
+		}
+		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: omitted}); connect.CodeOf(err) != connect.CodeFailedPrecondition || probe.installed {
+			t.Fatalf("Snapshot took only part of one peer operation = %t/%v", probe.installed, err)
+		}
+		checkOld(false)
+	}
 	wrong := make([]*pb.SnapshotResponse, 0, len(sink.frames))
 	for _, frame := range sink.frames {
 		copy := proto.CloneOf(frame)
 		for _, row := range copy.GetEdge().GetContributions() {
-			if bytes.Equal(row.GetContribId(), otherID[:]) {
+			if bytes.Equal(row.GetContribId(), proofID[:]) {
 				row.Weight = math.Float32frombits(math.Float32bits(row.GetWeight()) ^ 1)
 			}
 		}
@@ -1239,56 +1608,118 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	}
 	checkOld(false)
 
-	// A valid detached base and relay cut alone cannot replace the owner:
-	// the exact row must also survive in the generation selected by the WAL.
-	initial := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, header: sink.frames[0].GetHeader(), pendingAdds: owners}
-	if err := initial.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil {
-		t.Fatal(err)
+	onlyOne := make(snapshotAddOwners, 1)
+	identity := graphcache.EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: id}
+	onlyOne[identity] = owners[identity]
+	incomplete := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, header: sink.frames[0].GetHeader(), pendingAdds: onlyOne}
+	if err := incomplete.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil || incomplete.coldBase != nil {
+		t.Fatalf("partial pending owner set = %v/%v", incomplete.coldBase, err)
 	}
-	if err := initial.begin(ctx, target.GraphStore(), finiteDeadline); connect.CodeOf(err) != connect.CodeFailedPrecondition || initial.target != nil {
-		t.Fatalf("Snapshot starting exactly at its pending Source deadline = %v, target %v", err, initial.target)
-	}
-	checkOld(false)
-	finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error { return nil }, initial)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = finish(false) }()
-	defer initial.target.Abort()
-	defer func() {
-		if err := initial.vertexMerge.Close(); err != nil {
-			t.Error(err)
+
+	if elapsed {
+		time.Sleep(time.Until(finiteDeadline))
+		if !time.Now().Equal(finiteDeadline) {
+			t.Fatal("test did not reach the exact receiver expiry boundary")
 		}
-	}()
-	if err := initial.vertexMerge.Seed(target.graph); err != nil {
-		t.Fatal(err)
+		omitted := new(snapshotFrameSink)
+		if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+			RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: keyspace.Version,
+		}, omitted); err != nil {
+			t.Fatal(err)
+		}
+		for _, frame := range omitted.frames {
+			for _, row := range frame.GetEdge().GetContributions() {
+				if bytes.Equal(row.GetContribId(), otherID[:]) {
+					t.Fatal("sender retained an elapsed Source in its new Snapshot")
+				}
+			}
+		}
+		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: omitted.frames}); connect.CodeOf(err) != connect.CodeFailedPrecondition || probe.installed {
+			t.Fatalf("covering Snapshot after the sender omitted the original Source = %t/%v", probe.installed, err)
+		}
+		checkOld(false)
 	}
-	if err := initial.vertexMerge.Finish(); err != nil {
-		t.Fatal(err)
+	if replay != nil {
+		ordinary := replication.NewGraphOnlySnapshotInstaller(replay.Executor(), replay.graph, spool)
+		if _, err := ordinary.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil {
+			t.Fatal(err)
+		}
+		if err := replay.Executor().ApplyMutation(ctx, tail); err != nil {
+			t.Fatal(err)
+		}
 	}
-	_, exact, _ := owners[otherKey].SnapshotSource()
-	if err := initial.target.Apply(func(gen uint64, w graphstore.Writer) error {
-		return rows.ReplaceSource(w, gen, otherKey, exact.ID, &exact.Source, nil)
-	}); err != nil {
-		t.Fatal(err)
+	stageAt := time.Now()
+
+	// Alter a successfully restored hidden candidate before selection. The
+	// exact Source postimage and its Edge witness are independently checked.
+	otherIdentity := graphcache.EdgeContributionKey[string]{Tail: otherKey.Tail, Head: otherKey.Head, ContribID: proofID}
+	_, exact, _ := owners[otherIdentity].Source()
+	rejectStaged := func(edit func(uint64, graphstore.Writer) error) {
+		t.Helper()
+		initial := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, header: sink.frames[0].GetHeader(), pendingAdds: owners}
+		if err := initial.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil {
+			t.Fatal(err)
+		}
+		finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error { return nil }, initial)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = finish(false) }()
+		defer initial.target.Abort()
+		defer func() {
+			if err := initial.vertexMerge.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		if err := initial.vertexMerge.Seed(target.graph); err != nil {
+			t.Fatal(err)
+		}
+		if err := initial.vertexMerge.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		initial.graph = target.graph.NewStorageSnapshotCandidate()
+		if indexErr, err := initial.graph.RestoreStagedGraphOnlyStorage(ctx, rows, initial.target, initial.at); indexErr != nil || err != nil {
+			t.Fatalf("restore detached test image: %v/%v", indexErr, err)
+		}
+		if err := initial.target.Apply(edit); err != nil {
+			t.Fatal(err)
+		}
+		if err := receiver.ApplySnapshotWatermarks(initial.header.GetCutoffSeqPerOrigin(), hlcFromProto(initial.header.GetCutoffHlc())); err != nil {
+			t.Fatal(err)
+		}
+		if err := finish(true); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("changed staged Source proof selected = %v", err)
+		}
+		checkOld(true)
 	}
-	initial.graph = target.graph.NewStorageSnapshotCandidate()
-	if indexErr, err := initial.graph.RestoreStagedGraphOnlyStorage(ctx, rows, initial.target, initial.at); indexErr != nil || err != nil {
-		t.Fatalf("restore detached test image: %v/%v", indexErr, err)
+	if elapsed {
+		rejectStaged(func(gen uint64, w graphstore.Writer) error {
+			return rows.PutSource(w, gen, otherKey, exact.ID, exact.Source)
+		})
+		rejectStaged(func(gen uint64, w graphstore.Writer) error {
+			if err := rows.ReplaceSource(w, gen, otherKey, exact.ID, nil, &exact.Source); err != nil {
+				return err
+			}
+			// Delete only the primary and an unrelated order key. The known
+			// original order key must independently prevent selection.
+			different := exact.Source
+			different.HLC.Logical++
+			return rows.ReplaceSource(w, gen, otherKey, exact.ID, &different, nil)
+		})
+		rejectStaged(func(gen uint64, w graphstore.Writer) error {
+			return rows.UpdateEdge(w, gen, otherKey, graphstore.Edge{LastOrdinal: 1})
+		})
+	} else {
+		rejectStaged(func(gen uint64, w graphstore.Writer) error {
+			return rows.ReplaceSource(w, gen, otherKey, exact.ID, &exact.Source, nil)
+		})
 	}
-	if err := receiver.ApplySnapshotWatermarks(initial.header.GetCutoffSeqPerOrigin(), hlcFromProto(initial.header.GetCutoffHlc())); err != nil {
-		t.Fatal(err)
-	}
-	if err := finish(true); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("selection without exact retained Source = %v", err)
-	}
-	checkOld(true)
 
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
 		t.Fatalf("exact same-runtime Snapshot retry = %t/%v", probe.installed, err)
 	}
-	for key, owner := range owners {
-		_, exact, _ := owner.SnapshotSource()
+	for _, owner := range owners {
+		key, exact, _ := owner.Source()
 		if _, found, err := rows.GetSource(old.Snapshot, old.Generation, key, exact.ID); err != nil || found {
 			t.Fatalf("old pin saw the new Source = %t/%v", found, err)
 		}
@@ -1302,6 +1733,29 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	if tip != before+2 || receiver.LocalSeq(ownerOrigin) != 2 || receiver.LocalSeq(otherOrigin) != 1 || receiver.pendingCount != 0 || receiver.publicationFaultCount != 0 {
 		t.Fatalf("selected cut has tip=%d origin=%d pending=%d faults=%d", tip, receiver.LocalSeq(ownerOrigin), receiver.pendingCount, receiver.publicationFaultCount)
 	}
+	if replay != nil {
+		graphRows := func(runtime *ServingRuntime) map[string][]byte {
+			t.Helper()
+			result := make(map[string][]byte)
+			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				for row, err := range view.Rows().Records(ctx) {
+					if err != nil {
+						return err
+					}
+					if row.Key[0] == 'G' {
+						result[string(row.Key[9:])] = bytes.Clone(row.Value)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return result
+		}
+		if got, want := graphRows(target), graphRows(replay); !maps.EqualFunc(got, want, bytes.Equal) {
+			t.Fatalf("covered Source changed ordinary GraphOnly durable replay: got %x, want %x", got, want)
+		}
+	}
 	if err := target.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1309,11 +1763,11 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	if target.Executor().LocalSeq(ownerOrigin) != 2 || target.Executor().LocalSeq(otherOrigin) != 1 {
 		t.Fatal("reopen lost covered owner or tail cutoff")
 	}
-	if weight, found := target.graph.GetWeight(key.Tail, key.Head); !found || weight != 10 {
-		t.Fatalf("reopened Edge = %g/%t", weight, found)
+	if weight, found := target.graph.GetWeight(key.Tail, key.Head); !found || weight != wantKeyWeight {
+		t.Fatalf("reopened Edge = %g/%t, want weight %g", weight, found, wantKeyWeight)
 	}
-	if weight, found := target.graph.GetWeight(otherKey.Tail, otherKey.Head); !found || weight != 7 {
-		t.Fatalf("reopened other Edge = %g/%t", weight, found)
+	if weight, found := target.graph.GetWeight(otherKey.Tail, otherKey.Head); !found || weight != wantOtherWeight {
+		t.Fatalf("reopened other Edge = %g/%t, want weight %g", weight, found, wantOtherWeight)
 	}
 	if _, found := target.graph.GetVertex(deferredKey); !found {
 		t.Fatal("reopen lost the original queued tail")
@@ -1327,7 +1781,7 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	}
 	if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		for _, owner := range owners {
-			if err := verifySnapshotPendingSource(view.Snapshot, view.Generation, owner); err != nil {
+			if err := verifySnapshotPendingSource(ctx, view.Snapshot, view.Generation, owner, stageAt); err != nil {
 				return err
 			}
 		}

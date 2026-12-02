@@ -244,6 +244,20 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 			keys = graphOnlyDeleteStorageKeys(keys, effect)
 		}
 	}
+	var vertexWrite *storedVertexWALWrite
+	if effect, ok := entry.Op.(*graphPutEffectEnvelope); ok && effect != nil && effect.ownedVertex != nil {
+		vertexWrite = &storedVertexWALWrite{owner: effect.ownedVertex, db: r.db}
+		switch {
+		case staged == nil:
+			staged = vertexWrite
+		case localVertex != nil && localVertex.repairing:
+			repair := *localVertex
+			repair.StorageRowWriter = vertexWrite
+			staged = &repair
+		default:
+			return nil, abort(errors.New("accepted Vertex owner conflicts with the staged WAL writer"))
+		}
+	}
 	id := hlc.NodeID(m.GetOrigin())
 	// Graph-only live relay applies the skew clamp. Receipt-certified
 	// publication instead restores the exact accepted HLC floor. Keep the
@@ -376,6 +390,11 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 			addOwner.StoragePublished()
 		case resetOwner != nil:
 			resetOwner.StoragePublished()
+		case vertexWrite != nil:
+			if vertexWrite.wrote {
+				owner := vertexWrite.owner
+				r.graph.StorageLiveVertexPutPublished(owner.vertex.GetKey(), owner.stamp, owner.expiration, owner.matches)
+			}
 		case !appliedContributionDelete:
 			r.graph.StoragePublished(keys)
 		}

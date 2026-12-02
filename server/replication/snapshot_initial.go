@@ -78,10 +78,9 @@ func (s *InitialGraphSnapshotSource) Check() error {
 	return checkSnapshotContext(s.stage.ctx)
 }
 
-// ContainsProtectedSources checks owned Sources in distinct buckets in one
-// pass over the sealed incoming bytes. A ReaderAt cursor leaves the replay
-// position and ownership intact.
-func (s *InitialGraphSnapshotSource) ContainsProtectedSources(wants map[graphstore.EdgeKey[string]]graphstore.SourceEntry) (bool, error) {
+// ContainsProtectedSources checks owned Sources in one pass over the sealed
+// incoming bytes. A ReaderAt cursor leaves replay position and ownership intact.
+func (s *InitialGraphSnapshotSource) ContainsProtectedSources(wants map[graphcache.EdgeContributionKey[string]]graphstore.Source) (bool, error) {
 	if err := s.Check(); err != nil {
 		return false, err
 	}
@@ -89,10 +88,12 @@ func (s *InitialGraphSnapshotSource) ContainsProtectedSources(wants map[graphsto
 	if s.started || stage.index != 0 || stage.file == nil || stage.bytes > math.MaxInt64 {
 		return false, snapshotProtocolError("invalid sealed Snapshot Source proof")
 	}
-	for _, want := range wants {
-		if want.ID.Ordinal != 0 || want.ID.ContribID == (graphcache.ContribID{}) {
+	requiredEdges := make(map[graphstore.EdgeKey[string]]struct{})
+	for key := range wants {
+		if key.ContribID == (graphcache.ContribID{}) {
 			return false, snapshotProtocolError("invalid sealed Snapshot Source proof")
 		}
+		requiredEdges[graphstore.EdgeKey[string]{Tail: key.Tail, Head: key.Head}] = struct{}{}
 	}
 	remaining := maps.Clone(wants)
 	reader := io.NewSectionReader(stage.file, 0, int64(stage.bytes))
@@ -109,15 +110,15 @@ func (s *InitialGraphSnapshotSource) ContainsProtectedSources(wants map[graphsto
 		if edge == nil || !edge.GetNoEndpointCreation() {
 			continue
 		}
-		key := graphstore.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()}
-		want, required := remaining[key]
-		if !required {
+		edgeKey := graphstore.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()}
+		if _, required := requiredEdges[edgeKey]; !required {
 			continue
 		}
 		if err := walkSnapshotEdgeRows(edge, func(row snapshotEdgeRow) error {
-			if row.contribID == want.ID.ContribID {
+			key := graphcache.EdgeContributionKey[string]{Tail: edgeKey.Tail, Head: edgeKey.Head, ContribID: row.contribID}
+			if want, required := remaining[key]; required {
 				actual := graphstore.Source{HLC: row.hlc, Expiration: row.expiration, Weight: row.weight, DerivedAggregate: row.derivedAggregate}
-				if actual.Equal(want.Source) {
+				if actual.Equal(want) {
 					delete(remaining, key)
 				}
 			}

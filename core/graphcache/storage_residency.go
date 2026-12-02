@@ -154,6 +154,19 @@ func (c *GraphCache[S, T]) StorageGenerationPublished() {
 	c.storageGenerationPublishedLocked()
 }
 
+// EquivalentStorageGenerationPublished clears maintenance state after selecting
+// a generation with the exact same Graph rows as the serving clean projection.
+// The publisher owns the exclusive serving cut and has proved descriptor
+// equivalence. The existing cold readers already follow the active store.
+func (c *GraphCache[S, T]) EquivalentStorageGenerationPublished() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.storage.pending = storageSweep[S]{}
+	c.storage.structuralCursor = storageStructuralCursor[S]{}
+	c.gcSweepPlan = nil
+	c.gcSweepPos = 0
+}
+
 func (c *GraphCache[S, T]) storageGenerationPublishedLocked() {
 	if c.storage == nil {
 		return

@@ -44,16 +44,32 @@ func (p *changeProjection) vertex(ctx context.Context, physical string) (*pb.Cha
 	if p.value {
 		// This is a current local image, never the original hidden batch or
 		// receipt result. Natural TTL absence needs no synthetic Delete event.
-		if err := p.svc.withCommittedView(func() error {
-			vertex, live := p.svc.cache.GetVertex(physical)
-			if live {
-				if proto.Size(vertex) > maxChangeFrameBytes-changeCursorWireReserve {
-					return changeFrameError()
+		if err := p.withCommittedRows(ctx, func(read graphRead) error {
+			var vertex *pb.Vertex
+			var found bool
+			if read.cut == nil {
+				vertex, found = p.svc.cache.GetVertex(physical)
+			} else {
+				var err error
+				vertex, found, err = read.rows.VertexAt(read.cut.Rows(), physical, read.now)
+				if err != nil {
+					return graphReadError(err)
 				}
-				clone := proto.Clone(vertex).(*pb.Vertex)
-				clone.Key = logical
-				item.CurrentImage = &pb.ChangeInvalidation_Vertex{Vertex: clone}
 			}
+			if !found {
+				return nil
+			}
+			if vertex == nil {
+				vertex = &pb.Vertex{Key: physical, Value: &pb.Vertex_Nil{Nil: true}}
+			}
+			if proto.Size(vertex) > maxChangeFrameBytes-changeCursorWireReserve {
+				return changeFrameError()
+			}
+			if read.cut == nil {
+				vertex = detachedGraphVertex(vertex)
+			}
+			vertex.Key = logical
+			item.CurrentImage = &pb.ChangeInvalidation_Vertex{Vertex: vertex}
 			return nil
 		}); err != nil {
 			return nil, err
@@ -74,8 +90,11 @@ func (p *changeProjection) edge(ctx context.Context, physical *pb.EdgeKey) (*pb.
 	}
 	item := &pb.ChangeInvalidation{Identity: &pb.ChangeInvalidation_EdgeKey{EdgeKey: &pb.EdgeKey{Tail: tail, Head: head}}}
 	if p.value {
-		if err := p.svc.withCommittedView(func() error {
-			details := p.svc.cache.GetEdgeDetails([]graphcache.EdgeKey[string]{{Tail: physical.GetTail(), Head: physical.GetHead()}})
+		if err := p.withCommittedRows(ctx, func(read graphRead) error {
+			details, err := read.edges(ctx, []graphcache.EdgeKey[string]{{Tail: physical.GetTail(), Head: physical.GetHead()}})
+			if err != nil {
+				return err
+			}
 			if len(details) != 1 {
 				return changeGapError()
 			}
@@ -92,6 +111,14 @@ func (p *changeProjection) edge(ctx context.Context, physical *pb.EdgeKey) (*pb.
 		}
 	}
 	return item, ctx.Err()
+}
+
+// Keep each current image within its existing one-shot publication check.
+// A durable runtime resolves it from the selected storage rows in that cut.
+func (p *changeProjection) withCommittedRows(ctx context.Context, capture func(graphRead) error) error {
+	return p.svc.withCommittedView(func() error {
+		return p.svc.captureGraphRows(ctx, capture)
+	})
 }
 
 func changeFrameError() error {

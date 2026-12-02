@@ -17,20 +17,22 @@ import (
 var errGraphSnapshotNeedsMerge = errors.New("GraphOnly Snapshot requires a causal merge")
 
 type initialTarpGraphSnapshot struct {
-	at                 time.Time
-	vertexDeadline     time.Time
-	edgeSourceDeadline time.Time
-	tombstones         bool
-	seededMerge        bool
-	rows               *graphstore.Rows[string, *pb.Vertex]
-	target             *graphstore.Generation
-	stage              *graphcache.InitialGraphSnapshot[string, *pb.Vertex]
-	vertexMerge        *graphcache.VertexGraphSnapshot[string, *pb.Vertex]
-	coldBase           *graphcache.ColdVertexSnapshotBase
-	graph              *graphcache.GraphCache[string, *pb.Vertex]
-	header             *pb.SnapshotHeader
-	pendingAdds        snapshotAddOwners
-	supersedesAdds     bool
+	at                   time.Time
+	vertexDeadline       time.Time
+	edgeSourceDeadline   time.Time
+	tombstones           bool
+	seededMerge          bool
+	rows                 *graphstore.Rows[string, *pb.Vertex]
+	target               *graphstore.Generation
+	stage                *graphcache.InitialGraphSnapshot[string, *pb.Vertex]
+	vertexMerge          *graphcache.VertexGraphSnapshot[string, *pb.Vertex]
+	coldBase             *graphcache.ColdVertexSnapshotBase
+	graph                *graphcache.GraphCache[string, *pb.Vertex]
+	header               *pb.SnapshotHeader
+	pendingAdds          snapshotAddOwners
+	supersedesAdds       bool
+	allowDescriptorReuse bool
+	searchIndexErr       error
 }
 
 func (i *initialTarpGraphSnapshot) coversPendingAdd(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
@@ -88,7 +90,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	if err = errors.Join(err, view.Close()); err != nil {
 		return err
 	}
-	if len(i.pendingAdds) != 0 && !cold.PendingSourcesLiveAt(i.at) {
+	if len(i.pendingAdds) != 0 && cold == nil {
 		return publicationGapError()
 	}
 	if !eligible {
@@ -145,6 +147,20 @@ func (i *initialTarpGraphSnapshot) replay(
 	return i.vertexMerge.Finish()
 }
 
+// canReuseProjection checks the clean projection proof against the reserved
+// base. The digest pass must still compare the Graph and the selector must
+// check the original active revision after preparation.
+func (i *initialTarpGraphSnapshot) canReuseProjection(ctx context.Context) (bool, error) {
+	if i.graph != nil || !i.allowDescriptorReuse || i.coldBase == nil {
+		return false, nil
+	}
+	base, err := i.target.PinBase(ctx)
+	if err != nil {
+		return false, err
+	}
+	return i.coldBase.CanReuseDescriptors(base), base.Close()
+}
+
 // InstallInitialGraphSnapshot stages an eligible sealed image directly when
 // the receiver is empty or with a checked active cut and ordered merge
 // effects. The application sample governs the hidden cut.
@@ -184,13 +200,10 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		if initial.coldBase == nil {
 			return false, nil, publicationGapError()
 		}
-		expected := make(map[graphstore.EdgeKey[string]]graphstore.SourceEntry, len(initial.pendingAdds))
+		expected := make(map[graphcache.EdgeContributionKey[string]]graphstore.Source, len(initial.pendingAdds))
 		for key, owner := range initial.pendingAdds {
-			_, row, ok := owner.SnapshotSource()
-			if !ok {
-				return false, nil, publicationGapError()
-			}
-			expected[key] = row
+			_, row, _ := owner.Source()
+			expected[key] = row.Source
 		}
 		found, err := source.ContainsProtectedSources(expected)
 		if err != nil {
@@ -219,11 +232,6 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err := initial.replay(source, s.runtime.graph); err != nil {
 		return false, nil, err
 	}
-	initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()
-	searchIndexErr, err = initial.graph.RestoreStagedGraphOnlyStorage(ctx, rows, initial.target, initial.at)
-	if err != nil {
-		return false, nil, err
-	}
 	if err := source.Check(); err != nil {
 		return false, nil, err
 	}
@@ -235,5 +243,5 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err := complete(true); err != nil {
 		return false, nil, err
 	}
-	return true, searchIndexErr, nil
+	return true, initial.searchIndexErr, nil
 }

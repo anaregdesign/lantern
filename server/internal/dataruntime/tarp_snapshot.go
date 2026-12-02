@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -15,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -73,11 +76,12 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	return s.runtime.graph.MatchesStorageGeneration(ctx, rows, view)
 }
 
-type snapshotAddOwners = map[graphstore.EdgeKey[string]]*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
+type snapshotAddSource = graphcache.StoredEdgeAddSnapshotSource[string, *pb.Vertex]
+type snapshotAddOwners = map[graphcache.EdgeContributionKey[string]]snapshotAddSource
 
 // coveredSnapshotAddRepairs proves every applied fault belongs to an exact
-// peer frontier superseded by the proposed cut. Source-owning Adds in
-// distinct buckets additionally require seed and final row proofs.
+// peer frontier superseded by the proposed cut. Source-owning Adds
+// additionally require seed and final row proofs.
 // Future unapplied queue entries keep their existing Snapshot watermark and
 // catch-up semantics. The caller holds the serving publication gate.
 func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc.Timestamp) bool) (snapshotAddOwners, bool) {
@@ -102,14 +106,12 @@ func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc
 				return nil, false
 			}
 			if !add.ownedRows.WALOnly() {
-				key, _, ok := add.ownedRows.SnapshotSource()
-				if !ok || sourceOwners[key] != nil || !add.GraphMutation().GetOp().GetNoEndpointCreation() {
-					return nil, false
-				}
 				if sourceOwners == nil {
 					sourceOwners = make(snapshotAddOwners)
 				}
-				sourceOwners[key] = add.ownedRows
+				if !add.collectSnapshotSources(sourceOwners) {
+					return nil, false
+				}
 			}
 			owners++
 		}
@@ -123,14 +125,85 @@ func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc
 	return sourceOwners, s.publicationFaultCount == owners
 }
 
+// collectSnapshotSources accounts for every original wire slot of a graph
+// effect. An accepted born-expired Add or a rejected/omitted slot can lack
+// physical rows, so the whole operation is ineligible even if other rows
+// have exact Source proofs. The caller discards dst on false.
+func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) bool {
+	m := e.GraphMutation()
+	op := m.GetOp()
+	if !op.GetNoEndpointCreation() {
+		return false
+	}
+	var edges []*pb.Edge
+	var ids [][]byte
+	switch arm := op.GetOp().(type) {
+	case *pb.MutationOp_AddEdge:
+		edges, ids = []*pb.Edge{arm.AddEdge.GetEdge()}, [][]byte{arm.AddEdge.GetContribId()}
+	case *pb.MutationOp_AddEdges:
+		edges, ids = arm.AddEdges.GetEdges(), arm.AddEdges.GetContribIds()
+	}
+	count := len(edges)
+	if count == 0 || len(e.AcceptedIndexes) != count || len(ids) > count || count > 1 && len(ids) != count {
+		return false
+	}
+	for i, index := range e.AcceptedIndexes {
+		if index != uint32(i) {
+			return false
+		}
+	}
+	stamp := hlcFromProto(m.GetHlc())
+	matched := 0
+	complete := e.ownedRows.WalkSnapshotSources(func(proof snapshotAddSource) bool {
+		if matched == count {
+			return false
+		}
+		key, row, index := proof.Source()
+		if uint(index) >= uint(count) {
+			return false
+		}
+		edge := edges[index]
+		id := graphcache.ContribID{}
+		if index < len(ids) {
+			raw := ids[index]
+			if len(raw) != 0 && len(raw) != len(id) {
+				return false
+			}
+			id = contribIDFromBytes(raw)
+		}
+		if id.IsZero() {
+			if count != 1 {
+				return false
+			}
+			id = contribIDFor(m.GetOrigin(), m.GetSeq(), uint16(index))
+		}
+		want := graphstore.Source{HLC: stamp, Weight: edge.GetWeight(), Expiration: prototime.Expiration(edge.GetExpiration())}
+		if edge == nil || key.Tail != edge.GetTail() || key.Head != edge.GetHead() ||
+			row.ID.ContribID != id || !row.Source.Equal(want) {
+			return false
+		}
+		identity := graphcache.EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: id}
+		// A repeated wire slot also repeats this exact physical identity.
+		if _, duplicate := dst[identity]; duplicate {
+			return false
+		}
+		dst[identity] = proof
+		matched++
+		return true
+	})
+	return complete && matched == count
+}
+
 type preparedTarpGraphSnapshot struct {
-	target         *graphstore.Generation
-	baseGeneration uint64
-	relay          tarpRelayCut
-	origins        map[hlc.NodeID]originRow
-	watermarks     *graphSnapshotWatermarks
-	graph          *graphcache.GraphCache[string, *pb.Vertex]
-	pendingAdds    snapshotAddOwners
+	target                *graphstore.Generation
+	baseGeneration        uint64
+	relay                 tarpRelayCut
+	origins               map[hlc.NodeID]originRow
+	watermarks            *graphSnapshotWatermarks
+	graph                 *graphcache.GraphCache[string, *pb.Vertex]
+	reuseGraphDescriptors bool
+	pendingAdds           snapshotAddOwners
+	pendingAddsAt         time.Time
 }
 
 type graphSnapshotWatermarks struct {
@@ -165,9 +238,17 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 	return s.prepareStagedTarpGraphSnapshot(ctx, target, nil)
 }
 
-func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *graphstore.Generation, graph *graphcache.GraphCache[string, *pb.Vertex]) (*preparedTarpGraphSnapshot, error) {
+func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *graphstore.Generation, initial *initialTarpGraphSnapshot) (*preparedTarpGraphSnapshot, error) {
 	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 		return nil, err
+	}
+	compareGraph := false
+	if initial != nil {
+		var err error
+		compareGraph, err = initial.canReuseProjection(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	s.replicationCutMu.RLock()
 	var watermarks *graphSnapshotWatermarks
@@ -179,12 +260,25 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err := stageTarpOrigins(ctx, target, sortedOriginStates(origins)); err != nil {
 		return nil, err
 	}
-	base, err := s.runtime.tarp.inspectSnapshotGraph(ctx, target)
+	base, err := s.runtime.tarp.inspectSnapshotGraph(ctx, target, compareGraph)
 	if err != nil {
 		return nil, err
 	}
+	prepared := &preparedTarpGraphSnapshot{target: target, reuseGraphDescriptors: base.equalGraph}
+	if initial != nil {
+		if initial.graph == nil && !base.equalGraph {
+			initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()
+			initial.searchIndexErr, err = initial.graph.RestoreStagedGraphOnlyStorage(ctx, initial.rows, target, initial.at)
+			if err != nil {
+				return nil, err
+			}
+		}
+		prepared.graph = initial.graph
+	}
 	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(len(origins)), digest: base.graphDigest}
-	return &preparedTarpGraphSnapshot{target: target, baseGeneration: base.generation, relay: next, origins: origins, watermarks: watermarks, graph: graph}, nil
+	prepared.baseGeneration, prepared.relay = base.generation, next
+	prepared.origins, prepared.watermarks = origins, watermarks
+	return prepared, nil
 }
 
 // publishTarpGraphSnapshot runs under the final publication latch. The
@@ -198,6 +292,14 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 	}
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
+	if prepared.reuseGraphDescriptors {
+		if s.publicationFaultCount != 1 || !s.snapshotInstallFaulted || s.receiptCommitFaulted {
+			return publicationGapError()
+		}
+		if err := s.storageFault(); err != nil {
+			return err
+		}
+	}
 	var graphStage *graphcache.WholeStateInstall[string, *pb.Vertex]
 	if prepared.graph != nil {
 		s.runtime.configureCandidateOperationalPolicy(prepared.graph)
@@ -226,7 +328,7 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
 			for _, owner := range prepared.pendingAdds {
-				if err := verifySnapshotPendingSource(snap, staged, owner); err != nil {
+				if err := verifySnapshotPendingSource(ctx, snap, staged, owner, prepared.pendingAddsAt); err != nil {
 					return &mutationlog.DefiniteWALAbort{Cause: err}
 				}
 			}
@@ -260,24 +362,43 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		clockStage.Commit()
 	})
 	if err == nil && graphStage == nil {
-		s.runtime.graph.StorageGenerationPublished()
+		if prepared.reuseGraphDescriptors {
+			s.runtime.graph.EquivalentStorageGenerationPublished()
+		} else {
+			s.runtime.graph.StorageGenerationPublished()
+		}
 	}
 	return err
 }
 
-func verifySnapshotPendingSource(snap *tarp.Snapshot, generation uint64, owner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]) error {
-	key, want, ok := owner.SnapshotSource()
-	if !ok {
+func verifySnapshotPendingSource(ctx context.Context, snap *tarp.Snapshot, generation uint64, owner snapshotAddSource, at time.Time) error {
+	if at.IsZero() {
 		return publicationGapError()
 	}
+	key, want, _ := owner.Source()
 	rows, err := diskRows()
 	if err != nil {
 		return err
 	}
-	if _, found, err := rows.GetEdge(snap, generation, key); err != nil {
+	header, found, err := rows.GetEdge(snap, generation, key)
+	if err != nil {
 		return err
-	} else if !found {
+	}
+	if !found {
 		return publicationGapError()
+	}
+	if !cache.IsLiveAt(want.Source.Expiration, at) {
+		if !owner.MatchesHeader(header) {
+			return publicationGapError()
+		}
+		absent, err := rows.SourceAbsentAtOrder(ctx, snap, generation, key, want.ID, want.Source.HLC)
+		if err != nil {
+			return err
+		}
+		if !absent {
+			return publicationGapError()
+		}
+		return nil
 	}
 	actual, found, err := rows.GetSource(snap, generation, key, want.ID)
 	if err != nil {
@@ -293,12 +414,13 @@ type tarpSnapshotBase struct {
 	generation  uint64
 	relay       tarpRelayCut
 	graphDigest [32]byte
+	equalGraph  bool
 }
 
 // Both native installers validate the staged graph and its active relay base
 // on one physical Snapshot. Graph-only installs also hash the staged rows.
 // Receipt installs bind their independently verified combined baseline digest.
-func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore.Generation) (tarpSnapshotBase, error) {
+func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore.Generation, compareGraph bool) (tarpSnapshotBase, error) {
 	var base tarpSnapshotBase
 	err := target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
 		base.generation = active.ID()
@@ -317,21 +439,22 @@ func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore
 			return err
 		}
 		if r.receiptPolicy == nil {
-			base.graphDigest, err = tarpGenerationDigest(ctx, staged, base.relay.digest)
+			var compare *graphstore.GenerationRows
+			if compareGraph {
+				compare = &active
+			}
+			base.graphDigest, base.equalGraph, err = tarpGenerationDigest(ctx, staged, base.relay.digest, compare)
 		}
 		return err
 	})
 	return base, err
 }
 
-func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, previous [32]byte) ([32]byte, error) {
+func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, previous [32]byte, compare *graphstore.GenerationRows) ([32]byte, bool, error) {
 	h := sha256.New()
 	h.Write([]byte("Lantern Tarp Snapshot 1"))
 	h.Write(previous[:])
-	for row, err := range rows.Records(ctx) {
-		if err != nil {
-			return [32]byte{}, fmt.Errorf("hash Tarp snapshot: %w", err)
-		}
+	write := func(row tarp.Entry) {
 		for _, part := range [][]byte{row.Key, row.Value} {
 			var size [8]byte
 			binary.BigEndian.PutUint64(size[:], uint64(len(part)))
@@ -339,9 +462,24 @@ func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, p
 			h.Write(part)
 		}
 	}
+	var equal bool
+	if compare != nil {
+		var err error
+		equal, err = rows.VisitRecordsComparingGraph(ctx, *compare, write)
+		if err != nil {
+			return [32]byte{}, false, fmt.Errorf("hash Tarp snapshot: %w", err)
+		}
+	} else {
+		for row, err := range rows.Records(ctx) {
+			if err != nil {
+				return [32]byte{}, false, fmt.Errorf("hash Tarp snapshot: %w", err)
+			}
+			write(row)
+		}
+	}
 	var digest [32]byte
 	h.Sum(digest[:0])
-	return digest, ctx.Err()
+	return digest, equal, ctx.Err()
 }
 
 // stageTarpReceiptBaseline stores only the detached, verified candidate.
@@ -456,7 +594,7 @@ type tarpReceiptInstall struct {
 
 func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker, release func(mutationlog.Entry)) error {
 	r := s.runtime.tarp
-	base, err := r.inspectSnapshotGraph(ctx, stage.target)
+	base, err := r.inspectSnapshotGraph(ctx, stage.target, false)
 	if err != nil {
 		if errors.Is(err, graphstore.ErrInvalidRow) || ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			// The hidden image was rejected before attempting the marker.

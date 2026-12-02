@@ -2,6 +2,7 @@
 package graphstorage
 
 import (
+	"bytes"
 	"errors"
 	"time"
 
@@ -38,6 +39,21 @@ func validateVertex(key string, value *pb.Vertex, expiry time.Time) error {
 		return errors.New("vertex expiration differs from graph row")
 	}
 	return nil
+}
+
+// EqualVertexBytes compares the actual encoded payload, including floating
+// point bits and unknown fields.
+func EqualVertexBytes(left, right *pb.Vertex) bool {
+	if left == right {
+		return true
+	}
+	codec := vertexCodec{}
+	a, err := codec.Encode(left)
+	if err != nil {
+		return false
+	}
+	b, err := codec.Encode(right)
+	return err == nil && bytes.Equal(a, b)
 }
 
 type vertexCodec struct{}

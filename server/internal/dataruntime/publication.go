@@ -269,6 +269,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 	}
 	if initial != nil {
+		initial.allowDescriptorReuse = s.publicationFaultCount == 0
 		if err := initial.begin(ctx, s.runtime.tarp.db, time.Now()); err != nil {
 			gate.Unlock()
 			s.snapshotReadCutMu.Unlock()
@@ -327,6 +328,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		result := "unverified"
 		snapshotFaultRemaining := true
 		finishStateKnown := false
+		reusedGraphDescriptors := false
 		var receiptFaultAfter bool
 		var finishFaultCount int
 		defer func() {
@@ -338,6 +340,9 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 				slog.String("result", result),
 				slog.Bool("snapshot_fault_remaining_known", true),
 				slog.Bool("snapshot_fault_remaining", snapshotFaultRemaining),
+			}
+			if initial != nil && finishStateKnown {
+				attrs = append(attrs, slog.Bool("graph_descriptors_reused", reusedGraphDescriptors))
 			}
 			// Rejected finishes do not sample current shared state. Sole
 			// installer custody proves only that this latch was not cleared.
@@ -363,7 +368,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					s.replicationCutMu.Unlock()
 					prepared, err = s.prepareTarpGraphSnapshot(ctx)
 				} else {
-					prepared, err = s.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial.graph)
+					prepared, err = s.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial)
 				}
 				if err != nil {
 					result = "storage_install_failed"
@@ -390,6 +395,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 						return publicationGapError()
 					}
 					prepared.pendingAdds = owners
+					prepared.pendingAddsAt = initial.at
 				}
 				s.snapshotGenerationAttempted = true
 				if err := s.publishTarpGraphSnapshot(ctx, prepared, validate); err != nil {
@@ -401,6 +407,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					result = "storage_install_failed"
 					return err
 				}
+				reusedGraphDescriptors = prepared.reuseGraphDescriptors
 			}
 			s.snapshotInstallFaulted = false
 			s.publicationFaultCount--

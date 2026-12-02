@@ -42,30 +42,18 @@ type weight struct {
 	reader               weightReader
 	storedSummaryInvalid bool
 	cold                 bool
-	stored               graph.EdgeSummary
-	changes              sourceChanges
-	lastOrdinal          uint64
-	mu                   sync.Mutex
-	values               []weightValue
-	sum                  float32
-	// lastFlushLen is len(values) immediately after the most recent
-	// flushLocked. It anchors the amortized-compaction trigger in
-	// addWithExpiration: a flush fires when len(values) exceeds
-	// max(weightCompactMin, 2*lastFlushLen). This keeps memory within
-	// ~2× the working set even on write-only hot edges that no reader
-	// touches between GC ticks, while keeping the amortized add cost O(1).
-	lastFlushLen int
-	// minExp is the earliest expiration among the *expiring* contributions
-	// currently in values (permanent zero-time contributions are excluded).
-	// The zero value means "nothing here can expire". It gates
-	// the reconcile-at-read in addWithExpirationContribAt (#917): the moment
-	// now reaches minExp at least one contribution has decayed, so the
-	// cached sum must be flushed before it is returned as effective. When
-	// now is still before minExp, sum is already exact and the read stays
-	// O(1). The invariant that keeps this correct is minExp must never be
-	// *later* than the true earliest expiration: stale-early costs one
-	// wasted flush, stale-late would leak expired weight back into the sum.
-	minExp time.Time
+	// A cold fold describes retained Sources. Count remains exact even
+	// when reclamation invalidates the rest of the summary.
+	//
+	// A resident fold caches Weight and the earliest finite deadline.
+	// Count is the length at the last compaction. Add uses
+	// max(weightCompactMin, 2*Count) to keep write-only buckets bounded.
+	// Publication recomputes the other fields from the resident Sources.
+	fold        graph.EdgeSummary
+	changes     sourceChanges
+	lastOrdinal uint64
+	mu          sync.Mutex
+	values      []weightValue
 	// A read/compaction sums replicated rows in canonical causal order so
 	// every replica rounds a float32 sum in the same order. Local rows carry
 	// zero HLC and retain insertion order.
@@ -99,8 +87,8 @@ func (w *weight) noteExpirationLocked(expiration time.Time) {
 	if !expires(expiration) {
 		return
 	}
-	if w.minExp.IsZero() || expiration.Before(w.minExp) {
-		w.minExp = expiration
+	if w.fold.Earliest.IsZero() || expiration.Before(w.fold.Earliest) {
+		w.fold.Earliest = expiration
 	}
 }
 
@@ -138,12 +126,11 @@ func (w *weight) addWithExpirationContrib(value float32, expiration time.Time, c
 //
 // The returned `effective` is always the exact live sum (#917). Before reading
 // sum back, the method reconciles expired-but-unflushed contributions, but only
-// when minExp shows something has actually decayed — so the live-dominated hot
+// when the earliest deadline has arrived, so the live-dominated hot
 // path (nothing expired) still returns in O(1) with no flush, while the
 // short-TTL rolling-window counter no longer reports a sum inflated by expired
 // contributions lingering below the compaction floor. Both return paths are
-// exact: the applied path (`true, w.sum`) and the ContribID-dedup no-op path
-// (`false, w.sum`).
+// exact: the applied path and the ContribID-dedup no-op path.
 func (w *weight) addWithExpirationContribAt(value float32, expiration time.Time, contribID ContribID, now time.Time) (applied bool, effective float32) {
 	return w.addWithExpirationContribHLCAt(value, expiration, contribID, hlc.Timestamp{}, now)
 }
@@ -156,9 +143,9 @@ func (w *weight) addWithExpirationContribHLCAt(value float32, expiration time.Ti
 	}
 	// Reconcile before we read sum back: once now reaches the earliest
 	// expiration, at least one contribution has decayed and sum is stale.
-	// This is a single compare when nothing has expired (minExp in the
+	// This is a single compare when nothing has expired (deadline in the
 	// future or absent), and a bounded flush exactly when staleness exists.
-	if !w.minExp.IsZero() && !now.Before(w.minExp) {
+	if !w.fold.Earliest.IsZero() && !now.Before(w.fold.Earliest) {
 		w.flushLockedAt(now)
 	}
 	if !contribID.IsZero() || ts != (hlc.Timestamp{}) {
@@ -175,7 +162,7 @@ func (w *weight) addWithExpirationContribHLCAt(value float32, expiration time.Ti
 			}
 		}
 		if state.transition(addWrite, ts, now) != appendSource {
-			return false, w.sum
+			return false, w.fold.Weight
 		}
 	}
 	var ordinal uint64
@@ -183,7 +170,7 @@ func (w *weight) addWithExpirationContribHLCAt(value float32, expiration time.Ti
 		// A uint64 cannot be exhausted by practical workloads. Refuse a
 		// saturated restored bucket without reusing an existing identity.
 		if w.lastOrdinal == ^uint64(0) {
-			return false, w.sum
+			return false, w.fold.Weight
 		}
 		w.lastOrdinal++
 		ordinal = w.lastOrdinal
@@ -203,13 +190,13 @@ func (w *weight) addWithExpirationContribHLCAt(value float32, expiration time.Ti
 			w.needsSort = true
 		}
 	}
-	w.sum += value
+	w.fold.Weight += value
 	w.noteExpirationLocked(expiration)
 	if n := len(w.values); !cache.IsLiveAt(expiration, now) ||
-		w.needsSort || (n > weightCompactMin && n > 2*w.lastFlushLen) {
+		w.needsSort || (n > weightCompactMin && n > 2*w.fold.Count) {
 		w.flushLockedAt(now)
 	}
-	return true, w.sum
+	return true, w.fold.Weight
 }
 
 func (w *weight) addWithTTL(value float32, ttl time.Duration) {
@@ -363,7 +350,7 @@ func (w *weight) isZeroAndPrunedAt(now time.Time) (bool, int) {
 		if err != nil {
 			return false, 0
 		}
-		return summary.Reclaimable(), w.stored.Count - summary.Count
+		return summary.Reclaimable(), w.fold.Count - summary.Count
 	}
 	before := len(w.values)
 	summary := w.flushLockedAt(now)
@@ -389,9 +376,7 @@ func (w *weight) replace(value float32, expiration time.Time) hlc.Timestamp {
 	w.changes = nil // full replacement may remove a cold source set
 	w.values = w.values[:0]
 	w.values = append(w.values, weightValue{value: value, expiration: expiration})
-	w.sum = value
-	w.lastFlushLen = 1
-	w.minExp = time.Time{}
+	w.fold = graph.EdgeSummary{Weight: value, Count: 1}
 	w.noteExpirationLocked(expiration)
 	w.lastHLC = hlc.Timestamp{}
 	w.needsSort = false
@@ -478,9 +463,7 @@ func (w *weight) liveSummaryLocked(now time.Time) (graph.EdgeSummary, error) {
 func (w *weight) flushLockedAt(now time.Time) graph.EdgeSummary {
 	summary := w.foldLockedAt(now, true)
 	w.values = w.values[:summary.Count]
-	w.sum = summary.Weight
-	w.lastFlushLen = summary.Count
-	w.minExp = summary.Earliest
+	w.fold = summary
 	return summary
 }
 

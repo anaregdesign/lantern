@@ -137,8 +137,8 @@ func TestInitialGraphSnapshotMatchesFloorFreeReplay(t *testing.T) {
 			wantHeader, want := storageEdge(bucket)
 			h := graphstore.EdgeEntry[string]{Key: graphstore.EdgeKey[string](e.key), Edge: wantHeader}
 			summary, err := rows.LiveSourceSummary(ctx, staged, h, now, true)
-			if err != nil || math.Float32bits(summary.Weight) != math.Float32bits(bucket.sum) || summary.Count != len(want) {
-				t.Fatalf("Edge %v summary=%+v/%v want=%g/%d", e.key, summary, err, bucket.sum, len(want))
+			if err != nil || math.Float32bits(summary.Weight) != math.Float32bits(bucket.fold.Weight) || summary.Count != len(want) {
+				t.Fatalf("Edge %v summary=%+v/%v want=%g/%d", e.key, summary, err, bucket.fold.Weight, len(want))
 			}
 		}
 		return nil

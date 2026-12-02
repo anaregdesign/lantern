@@ -21,7 +21,8 @@ type graphPutEffectEnvelope struct {
 
 	// A graph-first delayed reset owns only its committed physical effects.
 	// The owner remains process-local and does not affect relay encoding.
-	ownedReset graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
+	ownedReset  graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
+	ownedVertex *storedLiveVertexPut
 }
 
 type graphPutEffectKind uint8

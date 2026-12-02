@@ -1326,6 +1326,9 @@ func (s *Executor) preflightLocalGraphDeleteLocked(op *pb.MutationOp, ts hlc.Tim
 	if err := s.checkUnscopedOwnedEdgeOverlap(mutation); err != nil {
 		return err
 	}
+	if _, err := s.pendingVertexPutLineage(mutation, false); err != nil {
+		return err
+	}
 	if err := s.validateGraphPublicationShape(mutation); err != nil {
 		return publicationShapeError("Delete", err)
 	}
@@ -1335,6 +1338,10 @@ func (s *Executor) preflightLocalGraphDeleteLocked(op *pb.MutationOp, ts hlc.Tim
 func writeError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return ctxToConnect(err)
+	}
+	if errors.Is(err, graphcache.ErrReplicatedVertexPutExpired) ||
+		errors.Is(err, errPendingVertexEndpointRepair) || errors.Is(err, errPendingVertexPutRepair) {
+		return connect.NewError(connect.CodeUnavailable, err)
 	}
 	if errors.Is(err, graphcache.ErrEdgeEndpointNotLive) {
 		return connect.NewError(connect.CodeFailedPrecondition, err)

@@ -30,7 +30,7 @@ func (c *GraphCache[S, T]) PutVerticesFromCommittedCut(ctx context.Context, item
 		_, _, err := c.putVerticesIfAbsentChecked(items, ts, true, nil, outcomes, readBefore, admission)
 		return outcomes, err
 	}
-	_, err := c.putVerticesWithExpirationHLC(items, ts, true, outcomes, readBefore, admission)
+	_, err := c.putVerticesWithExpirationHLC(items, ts, checkedVertexPutHLC, outcomes, readBefore, admission)
 	return outcomes, err
 }
 
@@ -39,7 +39,7 @@ func (c *GraphCache[S, T]) PutVerticesFromCommittedCut(ctx context.Context, item
 // search behavior. It requires the same clean write cut as a local Put.
 func (c *GraphCache[S, T]) ApplyVertexPutsFromCommittedCut(ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	_, err := c.putVerticesWithExpirationHLC(items, ts, false, outcomes, c.vertexPreimageReader(ctx, vertexItemKeys(items)), nil)
+	_, err := c.putVerticesWithExpirationHLC(items, ts, replicatedVertexPutHLC, outcomes, c.vertexPreimageReader(ctx, vertexItemKeys(items)), nil)
 	return outcomes, err
 }
 
@@ -144,4 +144,59 @@ func (c *GraphCache[S, T]) vertexStateAtCut(key S, before map[S]storedVertexBefo
 		return before[key].causalState()
 	}
 	return c.vertexCausalStateLocked(key)
+}
+
+// CertifyStoredLiveVertexPut binds a graph-applied singleton Put to a
+// committed floor-free lineage after a definite rejection. The expiration
+// is the exact accepted deadline, which may already have elapsed. The serving
+// owner excludes other graph publications across the check. False leaves the
+// caller on its existing repair path.
+func (c *GraphCache[S, T]) CertifyStoredLiveVertexPut(ctx context.Context, key S, stamp hlc.Timestamp, expiration time.Time, matches func(T) bool) (uint64, bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.matchesStoredLiveVertexPutLocked(key, stamp, expiration, matches) {
+		return 0, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	view, err := c.storage.read()
+	if err != nil {
+		return 0, false, c.storage.fence(err)
+	}
+	meta, found, readErr := c.storage.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+	var before storedVertexBefore
+	if readErr == nil {
+		before, readErr = c.storage.readVertexFloors(view.Snapshot, view.Generation, key, storedVertexBefore{meta: meta, present: found})
+	}
+	if err := errors.Join(readErr, view.Close()); err != nil {
+		return 0, false, c.storage.fence(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	if before.barrier.HLC != (hlc.Timestamp{}) || before.tombstone.HLC != (hlc.Timestamp{}) ||
+		before.present && !before.meta.HLC.Less(stamp) {
+		return 0, false, nil
+	}
+	return view.Lineage(), true, nil
+}
+
+// StorageLiveVertexPutPublished releases the value only if the caller's
+// exact committed postimage still owns the applied Vertex. The service keeps
+// its publication cut until this acknowledgement returns.
+func (c *GraphCache[S, T]) StorageLiveVertexPutPublished(key S, stamp hlc.Timestamp, expiration time.Time, matches func(T) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.matchesStoredLiveVertexPutLocked(key, stamp, expiration, matches) {
+		c.vertices.ReleaseValue(key)
+	}
+}
+
+func (c *GraphCache[S, T]) matchesStoredLiveVertexPutLocked(key S, stamp hlc.Timestamp, expiration time.Time, matches func(T) bool) bool {
+	if c.storage == nil || stamp == (hlc.Timestamp{}) || c.vertexHLC[key] != stamp || c.vertexHasFloorsLocked(key) {
+		return false
+	}
+	value, expiry, present, cold := c.vertices.PeekResident(key)
+	return present && !cold && expiry.Equal(expiration) && matches(value)
 }

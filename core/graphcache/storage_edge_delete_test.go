@@ -82,7 +82,7 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := ram.Result()
-	wantBits := math.Float32bits(ram.stage.plans[0].after.sum)
+	wantBits := math.Float32bits(ram.stage.plans[0].after.fold.Weight)
 	ram.Abort()
 	before := c.edges.bucket(key.Tail, key.Head)
 	before.reader = summaryOnlyReader{before.reader, t}

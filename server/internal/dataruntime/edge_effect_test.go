@@ -115,6 +115,107 @@ func TestDirtyPeerEdgeWritesPreservePendingEndpointOwner(t *testing.T) {
 	}
 }
 
+func TestImplicitPeerEdgeWaitsForPendingVertexEndpoint(t *testing.T) {
+	for _, operation := range []string{"Put", "Add"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+			const tail, head = "pending-endpoint", "committed-endpoint"
+			if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: head}}); err != nil {
+				t.Fatal(err)
+			}
+
+			stamp := rt.clock.Now().WallNs
+			owner, edgeOwner := hlc.NodeID{0x63}, hlc.NodeID{0x64}
+			put := &pb.Mutation{Origin: owner[:], Seq: 1, Hlc: newHLC(stamp+1, owner), Op: &pb.MutationOp{
+				Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
+					Key: tail, Value: &pb.Vertex_String_{String_: "pending payload"},
+				}}},
+			}}
+			stage := rt.tarp.stage
+			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject Vertex WAL")}
+			rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				return rejected
+			}
+			err := s.ApplyMutation(ctx, put)
+			rt.tarp.stage = stage
+			pending := s.pendingMutations[owner][1]
+			if !errors.Is(err, rejected) || pending == nil || !pending.applied || !pending.faulted {
+				t.Fatalf("Vertex WAL rejection = %v, pending = %+v", err, pending)
+			}
+
+			edge := &pb.Edge{Tail: tail, Head: head, Weight: 9}
+			write := &pb.Mutation{Origin: edgeOwner[:], Seq: 1, Hlc: newHLC(stamp+2, edgeOwner), Op: &pb.MutationOp{
+				Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: edge}},
+			}}
+			if operation == "Add" {
+				write.Op.Op = &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: edge}}
+			}
+			peerErr := s.ApplyMutation(ctx, write)
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				if value, found, err := rows.GetVertex(snap, gen, tail); err != nil || found {
+					t.Fatalf("foreign WAL selected pending Vertex %q/%t/%v, peer result %v, origins %d/%d",
+						value.Value.GetString_(), found, err, peerErr, s.LocalSeq(owner), s.LocalSeq(edgeOwner))
+				}
+				if _, found, err := rows.GetEdge(snap, gen, graphstore.EdgeKey[string]{Tail: tail, Head: head}); err != nil || found {
+					t.Fatalf("the foreign WAL selected the deferred Edge: %t/%v", found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if connect.CodeOf(peerErr) != connect.CodeUnavailable {
+				t.Fatalf("overlapping Edge returned %v, want Unavailable before apply", peerErr)
+			}
+			if operation == "Put" {
+				_, err = s.PutEdge(ctx, write.GetOp().GetPutEdge())
+			} else {
+				_, err = s.AddEdge(ctx, write.GetOp().GetAddEdge())
+			}
+			if connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(rt.clock.NodeID()) != 1 {
+				t.Fatalf("overlapping public Edge returned %v, local origin %d", err, s.LocalSeq(rt.clock.NodeID()))
+			}
+			queued := s.pendingMutations[edgeOwner][1]
+			if queued == nil || queued.applied || queued.faulted || s.pendingMutations[owner][1] != pending ||
+				s.LocalSeq(owner) != 0 || s.LocalSeq(edgeOwner) != 0 || s.publicationFaultCount != 1 {
+				t.Fatalf("the overlapping Edge altered pending ownership: edge=%+v, origins=%d/%d, faults=%d",
+					queued, s.LocalSeq(owner), s.LocalSeq(edgeOwner), s.publicationFaultCount)
+			}
+			if value, found := rt.graph.GetVertex(tail); !found || value.GetString_() != "pending payload" {
+				t.Fatalf("foreign Edge lost the applied Vertex: %v/%t", value, found)
+			}
+			if _, found := rt.graph.GetWeight(tail, head); found {
+				t.Fatal("deferred Edge became applied")
+			}
+
+			if err := s.ApplyMutation(ctx, put); err != nil || s.LocalSeq(owner) != 1 || s.LocalSeq(edgeOwner) != 0 {
+				t.Fatalf("repair original Vertex = %v, origins=%d/%d", err, s.LocalSeq(owner), s.LocalSeq(edgeOwner))
+			}
+			if err := s.ApplyMutation(ctx, write); err != nil || s.LocalSeq(edgeOwner) != 1 || s.publicationFaultCount != 0 {
+				t.Fatalf("retry foreign Edge = %v, origin=%d, faults=%d", err, s.LocalSeq(edgeOwner), s.publicationFaultCount)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, reopened := newStagedGraphFirstVertexRuntime(t, dir)
+			if reopened.LocalSeq(owner) != 1 || reopened.LocalSeq(edgeOwner) != 1 {
+				t.Fatalf("reopened origins = %d/%d", reopened.LocalSeq(owner), reopened.LocalSeq(edgeOwner))
+			}
+			if got, err := reopened.GetVertex(ctx, &pb.GetVertexRequest{Key: tail}); err != nil || got.GetVertex().GetString_() != "pending payload" {
+				t.Fatalf("reopened Vertex = %v/%v", got, err)
+			}
+			if got, err := reopened.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head}); err != nil || got.GetEdge().GetWeight() != 9 {
+				t.Fatalf("reopened Edge = %v/%v", got, err)
+			}
+		})
+	}
+}
+
 func checkDirtyPeerEdgeWriteIsolation(t *testing.T, deleting bool) {
 	t.Helper()
 	ctx := t.Context()

@@ -863,10 +863,18 @@ func Test_weight_effectiveExcludesExpired(t *testing.T) {
 			w.addWithExpirationContribAt(1, exp, ContribID{}, base)
 		}
 		w.mu.Lock()
-		n, flushed := len(w.values), w.lastFlushLen
+		n, flushed := len(w.values), w.fold.Count
 		w.mu.Unlock()
 		if n != 60 || flushed != 0 {
 			t.Fatalf("values=%d lastFlushLen=%d — live-dominated adds must stay O(1), no flush (minExp trigger must not fire when nothing expired)", n, flushed)
+		}
+		for _, check := range []struct{ adds, compacted int }{{5, 65}, {65, 65}, {1, 131}} {
+			for range check.adds {
+				w.addWithExpirationContribAt(1, exp, ContribID{}, base)
+			}
+			if w.fold.Count != check.compacted {
+				t.Fatalf("after %d live Sources, last compacted length = %d, want %d", len(w.values), w.fold.Count, check.compacted)
+			}
 		}
 	})
 }

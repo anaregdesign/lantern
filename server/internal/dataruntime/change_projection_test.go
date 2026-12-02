@@ -3,15 +3,20 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/security"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestChangeProjectionExactScopesAndCurrentImage(t *testing.T) {
@@ -77,6 +82,97 @@ func TestChangeProjectionExactScopesAndCurrentImage(t *testing.T) {
 	edges.Op = &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgesByPrefix{DeleteEdgesByPrefix: &pb.DeleteEdgesByPrefixRequest{TailPrefix: "data:orders:"}}}
 	if err := p.project(ctx, edges, func(bool) ([]byte, error) { t.Fatal("unproven progress advanced"); return nil, nil }, func(*pb.WatchChangesResponse) error { return nil }); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatal(err)
+	}
+}
+
+func TestChangeProjectionUsesCommittedTarpRows(t *testing.T) {
+	ctx := t.Context()
+	rt, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	const tail, head, expired = "data:public:tail", "data:public:head", "data:public:expired"
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: tail, Value: &pb.Vertex_String_{String_: "previous"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Hour).Round(0)
+	elapsed := deadline.Add(-2 * time.Hour)
+	tailValue := &pb.Vertex{Key: tail, Value: &pb.Vertex_String_{String_: "committed"}, Expiration: timestamppb.New(deadline)}
+	expiredValue := &pb.Vertex{Key: expired, Expiration: timestamppb.New(elapsed)}
+	edgeKey := graphstore.EdgeKey[string]{Tail: tail, Head: head}
+	expiredEndpoint := graphstore.EdgeKey[string]{Tail: tail, Head: expired}
+	// Write the selected cut independently of the resident read projection.
+	// This makes a resident fallback observable even when the RPC succeeds.
+	if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, tail, graphstore.Vertex[*pb.Vertex]{Value: tailValue, Expiration: deadline}),
+			rows.PutVertex(w, gen, head, graphstore.Vertex[*pb.Vertex]{}),
+			rows.PutVertex(w, gen, expired, graphstore.Vertex[*pb.Vertex]{Value: expiredValue, Expiration: elapsed}),
+			rows.PutEdge(w, gen, edgeKey, graphstore.Edge{}),
+			rows.ReplaceSource(w, gen, edgeKey, graphstore.SourceID{}, nil, &graphstore.Source{Weight: 7, Expiration: deadline}),
+			rows.PutEdge(w, gen, expiredEndpoint, graphstore.Edge{}),
+			rows.ReplaceSource(w, gen, expiredEndpoint, graphstore.SourceID{}, nil, &graphstore.Source{Weight: 3, Expiration: deadline}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newChangeProjection(executor, &pb.WatchChangesRequest{
+		Prefix: "public:", Projection: pb.ChangeProjection_CHANGE_PROJECTION_VALUE,
+	}, nil)
+	item, err := p.vertex(ctx, tail)
+	want := proto.Clone(tailValue).(*pb.Vertex)
+	want.Key = "public:tail"
+	if err != nil || item.GetVertexKey() != want.Key || !proto.Equal(item.GetVertex(), want) {
+		t.Fatalf("current Tarp Vertex = %v/%v, want %v", item, err, want)
+	}
+	item.GetVertex().Key = "caller mutated"
+	item, err = p.vertex(ctx, tail)
+	if err != nil || !proto.Equal(item.GetVertex(), want) {
+		t.Fatalf("caller changed the next current image: %v/%v", item, err)
+	}
+	item, err = p.vertex(ctx, head)
+	if err != nil || item.GetVertex().GetKey() != "public:head" || !item.GetVertex().GetNil() {
+		t.Fatalf("implicit Tarp Vertex = %v/%v", item, err)
+	}
+	item, err = p.vertex(ctx, expired)
+	if err != nil || item.GetVertexKey() != "public:expired" || item.GetCurrentImage() != nil {
+		t.Fatalf("expired Tarp Vertex = %v/%v", item, err)
+	}
+	item, err = p.edge(ctx, &pb.EdgeKey{Tail: tail, Head: head})
+	wantEdge := &pb.Edge{Tail: "public:tail", Head: "public:head", Weight: 7, Expiration: timestamppb.New(deadline)}
+	if err != nil || !proto.Equal(item.GetEdge(), wantEdge) {
+		t.Fatalf("current Tarp Edge = %v/%v, want %v", item, err, wantEdge)
+	}
+	item, err = p.edge(ctx, &pb.EdgeKey{Tail: tail, Head: expired})
+	if err != nil || item.GetEdgeKey().GetHead() != "public:expired" || item.GetCurrentImage() != nil {
+		t.Fatalf("Edge with an expired endpoint = %v/%v", item, err)
+	}
+
+	finish, err := executor.BeginSnapshotInstallChecked(ctx, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = finish(false) }()
+	origin := rt.clock.NodeID()
+	mutation := &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(time.Now().UnixNano(), origin), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: tailValue}},
+	}}
+	if err := p.project(ctx, mutation, func(bool) ([]byte, error) {
+		t.Fatal("a faulted publication advanced the cursor")
+		return nil, nil
+	}, func(*pb.WatchChangesResponse) error {
+		t.Fatal("a faulted publication sent an image")
+		return nil
+	}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("faulted current image = %v, want a redacted CDC gap", err)
+	}
+	if item, err := p.vertex(ctx, "data:private:other"); err != nil || item != nil {
+		t.Fatalf("hidden identity reached the publication cut: %v/%v", item, err)
 	}
 }
 

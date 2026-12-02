@@ -331,15 +331,13 @@ func cloneWeightForStaging(before *weight, now time.Time) *weight {
 		return after
 	}
 	return &weight{
-		reader:       before.reader,
-		changes:      maps.Clone(before.changes),
-		values:       append([]weightValue(nil), before.values...),
-		sum:          before.sum,
-		lastFlushLen: before.lastFlushLen,
-		minExp:       before.minExp,
-		needsSort:    before.needsSort,
-		lastHLC:      before.lastHLC,
-		lastOrdinal:  before.lastOrdinal,
+		reader:      before.reader,
+		changes:     maps.Clone(before.changes),
+		values:      append([]weightValue(nil), before.values...),
+		fold:        before.fold,
+		needsSort:   before.needsSort,
+		lastHLC:     before.lastHLC,
+		lastOrdinal: before.lastOrdinal,
 	}
 }
 

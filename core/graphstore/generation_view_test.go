@@ -11,6 +11,84 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestGenerationRowsEqualGraph(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := func(gen uint64, w Writer, service string) error {
+		w.Put(append(ServicePrefix(gen), 1), []byte(service))
+		if err := rows.MarkIncomingEdgeIndex(w, gen); err != nil {
+			return err
+		}
+		if err := rows.MarkSourceOrder(w, gen); err != nil {
+			return err
+		}
+		return rows.PutVertex(w, gen, "key", Vertex[string]{Value: "value"})
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return stage(gen, w, "active service cut")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w Writer) error {
+		return stage(gen, w, "staged service cut")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertEqual := func(expect bool) {
+		t.Helper()
+		if err := target.Inspect(ctx, func(active, staged GenerationRows) error {
+			if active.ID() == staged.ID() {
+				t.Fatal("same generation used for both row iterators")
+			}
+			equal, err := active.EqualGraph(ctx, staged)
+			if err != nil || equal != expect {
+				t.Fatalf("Graph equality = %t/%v, want %t", equal, err, expect)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertEqual(true)
+	if err := target.Apply(func(gen uint64, w Writer) error {
+		return rows.PutVertex(w, gen, "key", Vertex[string]{Value: "changed"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertEqual(false)
+	if err := target.Apply(func(gen uint64, w Writer) error {
+		if err := stage(gen, w, "staged service cut"); err != nil {
+			return err
+		}
+		watermark, err := familyPrefix(gen, vertexExpiryFamily)
+		if err != nil {
+			return err
+		}
+		w.Put(watermark, make([]byte, 12))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertEqual(false)
+}
+
 func TestGenerationEmptyGraphAllowsOnlyEmptyIndexesAndService(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})

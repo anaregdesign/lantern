@@ -173,7 +173,7 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 		if bucket := c.edges.bucket(edge.Tail, edge.Head); bucket != nil {
 			bucket.mu.Lock()
 			if bucket.cold {
-				rows += bucket.stored.Count
+				rows += bucket.fold.Count
 			} else {
 				rows += len(bucket.values)
 			}
