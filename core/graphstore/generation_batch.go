@@ -11,7 +11,7 @@ import (
 // Publish selects the generation. The owner discards it on any stream error.
 type GenerationBatch struct {
 	ctx               context.Context
-	apply             func(*tarp.WriteBatch) error
+	apply             func(*generationWriter) error
 	maxRows, maxBytes int
 	rows              generationWriter
 	err               error
@@ -20,12 +20,12 @@ type GenerationBatch struct {
 // NewBatch bounds each write by row count and encoded row cost. A single legal
 // row larger than maxBytes occupies its own batch and is never split.
 func (g *Generation) NewBatch(ctx context.Context, maxRows, maxBytes int) *GenerationBatch {
-	return newGenerationBatch(ctx, g.id, maxRows, maxBytes, func(batch *tarp.WriteBatch) error {
-		return g.applyBatch(ctx, batch)
+	return newGenerationBatch(ctx, g.id, maxRows, maxBytes, func(writer *generationWriter) error {
+		return g.applyBatch(ctx, writer)
 	})
 }
 
-func newGenerationBatch(ctx context.Context, id uint64, maxRows, maxBytes int, apply func(*tarp.WriteBatch) error) *GenerationBatch {
+func newGenerationBatch(ctx context.Context, id uint64, maxRows, maxBytes int, apply func(*generationWriter) error) *GenerationBatch {
 	b := &GenerationBatch{ctx: ctx, maxRows: maxRows, maxBytes: maxBytes, rows: generationWriter{id: id}, apply: apply}
 	if maxRows <= 0 || maxRows > tarp.MaxWriteBatchEntries || maxBytes <= 0 || maxBytes > maxGenerationChunkBytes {
 		b.err = errors.New("graphstore: invalid generation batch limits")
@@ -81,7 +81,7 @@ func (b *GenerationBatch) Flush() error {
 	if err := b.Err(); err != nil || b.rows.batch.Len() == 0 {
 		return err
 	}
-	if err := b.apply(&b.rows.batch); err != nil {
+	if err := b.apply(&b.rows); err != nil {
 		b.Check(err)
 		return err
 	}
@@ -93,10 +93,11 @@ func (b *GenerationBatch) Flush() error {
 		b.rows.batch.Reset()
 	}
 	b.rows.bytes = 0
+	b.rows.graph = false
 	return nil
 }
 
-func (g *Generation) applyBatch(ctx context.Context, batch *tarp.WriteBatch) error {
+func (g *Generation) applyBatch(ctx context.Context, writer *generationWriter) error {
 	db := g.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -109,5 +110,5 @@ func (g *Generation) applyBatch(ctx context.Context, batch *tarp.WriteBatch) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return db.apply(batch)
+	return g.applyWriterLocked(writer)
 }

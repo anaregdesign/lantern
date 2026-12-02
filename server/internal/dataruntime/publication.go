@@ -173,6 +173,17 @@ func publicationGapError() error {
 		errors.New("gapped: mutation publication or Snapshot install requires repair before reading, subscribing, or taking a snapshot"))
 }
 
+// The selected image passed a streaming scan within the native 30-second
+// admission window. Bound the cancellable local restore with an independent
+// budget of the same size. Shutdown joins the owning replication worker.
+const selectedGraphRebuildTimeout = 30 * time.Second
+
+func completeSelectedGraphRebuild(rebuild func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), selectedGraphRebuildTimeout)
+	defer cancel()
+	return rebuild(ctx)
+}
+
 type snapshotInstallCompletion struct {
 	done       chan struct{}
 	watermarks *graphSnapshotWatermarks // replicationCutMu
@@ -342,6 +353,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		snapshotFaultRemaining := true
 		finishStateKnown := false
 		reusedGraphDescriptors := false
+		rebuiltGraphProjection := false
 		var receiptFaultAfter bool
 		var finishFaultCount int
 		defer func() {
@@ -355,7 +367,8 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 				slog.Bool("snapshot_fault_remaining", snapshotFaultRemaining),
 			}
 			if initial != nil && finishStateKnown {
-				attrs = append(attrs, slog.Bool("graph_descriptors_reused", reusedGraphDescriptors))
+				attrs = append(attrs, slog.Bool("graph_descriptors_reused", reusedGraphDescriptors),
+					slog.Bool("graph_projection_rebuilt", rebuiltGraphProjection))
 			}
 			// Rejected finishes do not sample current shared state. Sole
 			// installer custody proves only that this latch was not cleared.
@@ -411,7 +424,8 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					prepared.pendingAddsAt = initial.at
 				}
 				s.snapshotGenerationAttempted = true
-				if err := s.publishTarpGraphSnapshot(ctx, prepared, validate); err != nil {
+				rebuild, err := s.publishTarpGraphSnapshot(ctx, prepared, validate)
+				if err != nil {
 					if initial != nil && !errors.Is(err, mutationlog.ErrWALIndeterminate) && !errors.Is(err, mutationlog.ErrPublicationInterrupted) {
 						s.snapshotGenerationAttempted = false
 					}
@@ -419,6 +433,30 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					s.snapshotReadCutMu.Unlock()
 					result = "storage_install_failed"
 					return err
+				}
+				if rebuild != nil {
+					// The durable selector succeeded and the install still
+					// owns the fault. Committed-view callers can observe it
+					// while recovery builds the projection under the Core cut.
+					gate.Unlock()
+					s.snapshotReadCutMu.Unlock()
+					logger.Warn("publication fault transition",
+						slog.String("event", "snapshot_selected_projection_rebuild_start"),
+						slog.String("fault_source", "snapshot_install"),
+						slog.Uint64("attempt_id", attemptID))
+					if err := completeSelectedGraphRebuild(rebuild); err != nil {
+						result = "selected_projection_rebuild_failed"
+						return err
+					}
+					s.snapshotReadCutMu.Lock()
+					gate = s.lockPublicationGate("snapshot", false)
+					if err := s.storageFault(); err != nil {
+						gate.Unlock()
+						s.snapshotReadCutMu.Unlock()
+						result = "selected_projection_rebuild_failed"
+						return err
+					}
+					rebuiltGraphProjection = true
 				}
 				reusedGraphDescriptors = prepared.projection.reusesDescriptors()
 			}

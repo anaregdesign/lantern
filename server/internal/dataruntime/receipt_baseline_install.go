@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"reflect"
 	"time"
@@ -25,7 +26,10 @@ const (
 	receiptBaselineInstallMaxAttempts                                        = 3
 )
 
-var errReceiptBaselineInstallDrift = errors.New("service: receipt baseline install state drifted")
+var (
+	errReceiptBaselineInstallDrift    = errors.New("service: receipt baseline install state drifted")
+	errReceiptBaselineSelectedRebuild = errors.New("service: selected receipt baseline requires reopen after Graph rebuild failure")
+)
 
 // InstallReceiptBaseline validates a detached combined receipt capture and installs
 // it into this executor's identity-stable runtime objects. It is a private
@@ -155,7 +159,7 @@ func (s *Executor) installReceiptBaseline(
 			receiptRuntime.committedBaseline = digest
 			return nil
 		}
-		if !errors.Is(err, errReceiptBaselineInstallDrift) {
+		if errors.Is(err, errReceiptBaselineSelectedRebuild) || !errors.Is(err, errReceiptBaselineInstallDrift) {
 			return err
 		}
 	}
@@ -322,8 +326,9 @@ func (s *Executor) commitReceiptBaselineAttempt(
 	size uint64,
 	digest [32]byte,
 	tarpInstall *tarpReceiptInstall,
-) (err error) {
-	return s.withExclusiveCommittedView(func() (installErr error) {
+) error {
+	var selectedRebuildErr error
+	err := s.withExclusiveCommittedView(func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -446,11 +451,34 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			}
 			return fmt.Errorf("service: commit receipt baseline marker: %w", err)
 		}
+		if graphStage.rebuild != nil {
+			logger := s.logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Warn("publication fault transition",
+				slog.String("event", "snapshot_selected_projection_rebuild_start"),
+				slog.String("fault_source", "receipt_baseline"),
+				slog.Uint64("generation", tarpInstall.projection.stagedGeneration))
+			// The mutation Log has released its lock. Keep the exclusive
+			// committed view and the receipt admission through local restore.
+			if err := completeSelectedGraphRebuild(graphStage.rebuild); err != nil {
+				s.markReceiptCommitFaultLocked()
+				selectedRebuildErr = fmt.Errorf("%w: %w", errReceiptBaselineSelectedRebuild, err)
+				return selectedRebuildErr
+			}
+		}
 		if fault := receiptRuntime.injectInstallFault(receiptBaselineAfterPublish); fault != nil {
 			panic(fault)
 		}
 		return nil
 	})
+	// The committed view prioritizes a newly fenced Graph for ordinary
+	// reads. The installer needs the terminal marker outcome for retry.
+	if selectedRebuildErr != nil {
+		return selectedRebuildErr
+	}
+	return err
 }
 
 func receiptBaselineCommitRequiresReopen(err error) bool {

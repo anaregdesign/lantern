@@ -223,6 +223,18 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
+	} else if len(items) == 1 && (items[0].CausalBarrier || !items[0].Expiration.IsZero()) &&
+		s.runtime != nil && !s.runtime.ReceiptsEnabled() {
+		if graph := s.storedEdgeGraphLocked(); graph != nil {
+			terminal, err := graph.TryApplyStoredTerminalEdgePut(ctx, items[0], ts)
+			if err != nil {
+				return graphApplyResult{}, writeError(err)
+			}
+			if terminal != nil {
+				owner = graphcache.StoredEdgeResetBatch[string, *pb.Vertex]{terminal}
+				outcomes = []graphcache.PutOutcome{graphcache.PutOutcomeExpired}
+			}
+		}
 	}
 	if owner == nil {
 		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {

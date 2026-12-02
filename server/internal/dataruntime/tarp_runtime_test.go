@@ -389,7 +389,8 @@ func TestTarpSnapshotProcessCrashWithPinnedReplay(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer prepared.projection.target.Abort()
-			t.Fatal("did not crash before publication", svc.publishTarpGraphSnapshot(t.Context(), prepared, crash))
+			_, err = svc.publishTarpGraphSnapshot(t.Context(), prepared, crash)
+			t.Fatal("did not crash before publication", err)
 		}
 		if err := finish(true); err != nil {
 			t.Fatal(err)

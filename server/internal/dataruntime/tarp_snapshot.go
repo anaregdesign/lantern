@@ -358,7 +358,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	}
 	projection := base.projection
 	if initial != nil {
-		projection, err = s.prepareInitialSnapshotProjection(ctx, initial, base, coveredAddReuse, compareAddedSources)
+		projection, err = s.prepareInitialSnapshotProjection(ctx, initial, base, coveredAddReuse, compareGraph, compareAddedSources)
 		if err != nil {
 			return nil, err
 		}
@@ -369,7 +369,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 
 func (s *Executor) prepareInitialSnapshotProjection(
 	ctx context.Context, initial *initialTarpGraphSnapshot, base tarpSnapshotBase,
-	covered *graphcache.CoveredSnapshotAddReuse, compareAddedSources bool,
+	covered *graphcache.CoveredSnapshotAddReuse, compareGraph, compareAddedSources bool,
 ) (snapshotProjectionSelection, error) {
 	projection := base.projection
 	if base.equalGraph {
@@ -402,6 +402,15 @@ func (s *Executor) prepareInitialSnapshotProjection(
 		projection.candidate = s.runtime.graph.NewStorageSnapshotCandidate()
 		return projection, nil
 	}
+	if initial.graph == nil && compareGraph && !initial.supersedesAdds && len(initial.pendingAdds) == 0 &&
+		s.runtime.tarp.diskSearch == nil {
+		if err := initial.rows.SealStagedGraph(ctx, projection.target, initial.at); err != nil {
+			return snapshotProjectionSelection{}, err
+		}
+		projection.method = snapshotProjectionSelectedRebuild
+		projection.coldBase, projection.rebuildAt = initial.coldBase, initial.at
+		return projection, nil
+	}
 	if initial.graph == nil {
 		var err error
 		initial.graph, initial.searchIndexErr, err = s.runtime.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, initial.rows, projection.target, initial.at)
@@ -416,7 +425,9 @@ func (s *Executor) prepareInitialSnapshotProjection(
 
 // publishTarpGraphSnapshot runs under the final publication latch. The
 // generation checks its original active revision before selecting the target.
-func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *preparedTarpGraphSnapshot, check func() error) error {
+func (s *Executor) publishTarpGraphSnapshot(
+	ctx context.Context, prepared *preparedTarpGraphSnapshot, check func() error,
+) (rebuild func(context.Context) error, _ error) {
 	r := s.runtime.tarp
 	next := prepared.relay
 	var remote hlc.Timestamp
@@ -426,30 +437,34 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
 	projection := prepared.projection
-	if projection.reusesDescriptors() {
+	if projection.reusesDescriptors() || projection.method == snapshotProjectionSelectedRebuild {
 		wantFaults := 1
 		if projection.method == snapshotProjectionCoveredAdds {
 			owners := projection.coveredAdds.OwnerCount()
 			if owners == 0 || len(prepared.pendingAdds) < owners {
-				return publicationGapError()
+				return nil, publicationGapError()
 			}
 			wantFaults += owners
 		}
 		if s.publicationFaultCount != wantFaults || !s.snapshotInstallFaulted || s.receiptCommitFaulted {
-			return publicationGapError()
+			return nil, publicationGapError()
 		}
 		if err := s.storageFault(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	graphStage, err := projection.begin(s.runtime)
 	if errors.Is(err, graphstore.ErrGenerationChanged) {
-		return publicationGapError()
+		return nil, publicationGapError()
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer graphStage.abort()
+	defer func() {
+		if rebuild == nil {
+			graphStage.abort()
+		}
+	}()
 	clockStage := s.clock.BeginSnapshotCut(remote)
 	defer clockStage.Abort()
 	next.floor = clockStage.Floor()
@@ -457,7 +472,7 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		b.Put(tarpServiceKey(gen, tarpRelayManifest), next.encode(r.namespace))
 		return nil
 	}); err != nil {
-		return err
+		return nil, err
 	}
 	_, err = s.log.CommitPreparedBoundary(next.digest, next.floor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || next.last != entry.Seq {
@@ -508,6 +523,11 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		}
 		clockStage.Commit()
 	})
+	if err == nil && graphStage != nil && graphStage.rebuild != nil {
+		// Keep the Core publication locks until the caller completes local
+		// recovery. The Log lock has already been released.
+		return graphStage.rebuild, nil
+	}
 	if err == nil && graphStage == nil {
 		if projection.reusesDescriptors() {
 			s.runtime.graph.EquivalentStorageGenerationPublished()
@@ -515,7 +535,7 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 			s.runtime.graph.StorageGenerationPublished()
 		}
 	}
-	return err
+	return nil, err
 }
 
 func verifySnapshotPendingSource(ctx context.Context, snap *tarp.Snapshot, generation uint64, owner snapshotAddSource, at time.Time) error {
@@ -693,11 +713,18 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 			return nil, receiptBaselineGraphStageError(ctx, err)
 		}
-		reusedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at, item.capture.GraphSource != nil)
+		verifiedNative := item.capture.GraphSource != nil
+		plannedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at, verifiedNative)
 		if err != nil {
 			return nil, err
 		}
-		if reusedGraph == nil {
+		if plannedGraph == nil && verifiedNative && s.runtime.tarp.diskSearch == nil {
+			plannedGraph, err = s.prepareSelectedReceiptGraph(ctx, rows, target, at)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if plannedGraph == nil {
 			if err := graph.RestoreStagedStorage(ctx, rows, target, at); err != nil {
 				return nil, err
 			}
@@ -705,7 +732,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 				return nil, errors.New("service: prepared receipt graph lacks its target storage binding")
 			}
 		} else {
-			projection = *reusedGraph
+			projection = *plannedGraph
 		}
 	} else if err := graph.WriteStorageGeneration(ctx, rows, target); err != nil {
 		return nil, err
@@ -766,6 +793,38 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	return &tarpReceiptInstall{
 		projection: projection, ledger: cut, originCount: len(item.capture.Origins),
 	}, nil
+}
+
+// A nonempty clean base can release its descriptors after a verified native
+// selector. Initial and unsupported receivers still use detached recovery.
+func (s *Executor) prepareSelectedReceiptGraph(
+	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time,
+) (*snapshotProjectionSelection, error) {
+	var planned *snapshotProjectionSelection
+	err := target.InspectBase(ctx, func(active *graphstore.ReadView, _ graphstore.GenerationRows) error {
+		empty, err := active.Rows().EmptyGraph(ctx)
+		if err != nil || empty {
+			return err
+		}
+		certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, active)
+		if err != nil {
+			return s.snapshotShapeProbeError(ctx, err)
+		}
+		if certified.CanReuseDescriptors(active) {
+			planned = &snapshotProjectionSelection{
+				method: snapshotProjectionReceiptSelectedRebuild, coldBase: certified, rebuildAt: at,
+			}
+			planned.bind(target, active.Generation)
+		}
+		return nil
+	})
+	if err != nil || planned == nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
+	}
+	if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
+	}
+	return planned, nil
 }
 
 // reusableReceiptGraph compares and certifies the prepared Graph on one
