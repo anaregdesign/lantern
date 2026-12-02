@@ -18,8 +18,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  # Each main push qualifies its own diff. A later unrelated push must
+  # leave an earlier selected main-only SQLite check running.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   configured-source-integration:
@@ -35,7 +37,8 @@ jobs:
       sqlite: ${{ steps.scope.outputs.sqlite }}
       full: ${{ steps.scope.outputs.full }}
       resource_profile: ${{ steps.scope.outputs.resource_profile }}
-      mobile: ${{ steps.scope.outputs.mobile }}
+      android: ${{ steps.scope.outputs.android }}
+      ios: ${{ steps.scope.outputs.ios }}
       evidence_only: ${{ steps.scope.outputs.evidence_only }}
       docs_only: ${{ steps.scope.outputs.docs_only }}
     steps:
@@ -757,7 +760,7 @@ jobs:
   android:
     name: Android emulator real-wire example
     needs: changes
-    if: needs.changes.outputs.mobile == 'true'
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -910,7 +913,7 @@ jobs:
   ios:
     name: iOS simulator real-wire example
     needs: changes
-    if: needs.changes.outputs.mobile == 'true'
+    if: needs.changes.outputs.ios == 'true'
     runs-on: macos-15-intel
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
@@ -967,11 +970,20 @@ jobs:
             "$RUNNER_TEMP/lantern" > "$RUNNER_TEMP/ios-server.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/ios-server.pid"
 
-      - name: Check iOS example
+      - name: Resolve frozen iOS example dependencies
+        working-directory: sdks/dart/example
+        run: flutter pub get --enforce-lockfile
+
+      # The Android job already checks these common package sources and tests
+      # with the pinned Flutter toolchain when both platforms are selected.
+      - name: Check iOS-only example changes
+        if: needs.changes.outputs.android == 'false'
         working-directory: sdks/dart/example
         run: |
-          flutter pub get --enforce-lockfile
+          dart format --output=none --set-exit-if-changed \
+            lib test integration_test test_driver
           flutter analyze --no-pub
+          flutter test --no-pub test/ios_smoke_ci_test.dart
 
       # The attached smoke builds the simulator Runner.app with the same native
       # plugins. Keep the separate production/device target for SDK releases.
@@ -1258,7 +1270,8 @@ jobs:
           OFFLINE: ${{ needs.changes.outputs.offline }}
           SQLITE: ${{ needs.changes.outputs.sqlite }}
           FULL: ${{ needs.changes.outputs.full }}
-          MOBILE: ${{ needs.changes.outputs.mobile }}
+          ANDROID: ${{ needs.changes.outputs.android }}
+          IOS: ${{ needs.changes.outputs.ios }}
           EVIDENCE_ONLY: ${{ needs.changes.outputs.evidence_only }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           DOCS_RESULT: ${{ needs.documentation.result }}
@@ -1328,9 +1341,9 @@ jobs:
             require_result minimum-dart "$MINIMUM_DART_RESULT" skipped
             require_result offline-minimum-dart "$OFFLINE_MINIMUM_DART_RESULT" skipped
           fi
-          require_selected android "$ANDROID_RESULT" "$MOBILE"
-          require_selected ios "$IOS_RESULT" "$MOBILE"
-          echo "Parent=$PARENT Offline=$OFFLINE SQLite=$SQLITE Mobile=$MOBILE Full=$FULL" >> "$GITHUB_STEP_SUMMARY"
+          require_selected android "$ANDROID_RESULT" "$ANDROID"
+          require_selected ios "$IOS_RESULT" "$IOS"
+          echo "Parent=$PARENT Offline=$OFFLINE SQLite=$SQLITE Android=$ANDROID iOS=$IOS Full=$FULL" >> "$GITHUB_STEP_SUMMARY"
 
   release-preflight:
     name: Verify parent release candidate

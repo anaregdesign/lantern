@@ -194,6 +194,58 @@ class ReleaseConditionsTest(unittest.TestCase):
 
 
 class ScopeTest(unittest.TestCase):
+    def test_native_jobs_follow_platform_local_and_shared_inputs(self):
+        android = "sdks/dart/example/android/app/build.gradle.kts"
+        ios = "sdks/dart/example/ios/Runner/Info.plist"
+        smoke = "sdks/dart/example/integration_test/mobile_smoke_test.dart"
+        for paths, expected in (
+            ([android], {"android"}),
+            ([ios], {"ios"}),
+            ([android, ios], ci_scope.MOBILE),
+            ([android, "sdks/dart/example/tool/ios_smoke_ci.sh"], ci_scope.MOBILE),
+            (["sdks/dart/example/tool/ios_smoke_attach.py"], {"ios"}),
+            ([ios, smoke], ci_scope.MOBILE),
+            ([android, "sdks/dart/example/lib/main.dart"], ci_scope.MOBILE | {"sqlite", "full"}),
+            ([ios, "proto/graph/v1/service.proto"], ci_scope.JOBS),
+            ([android, ".github/workflows/unmapped.yml"], ci_scope.JOBS),
+        ):
+            with self.subTest(paths=paths):
+                changes = dict.fromkeys(paths, "M")
+                impact = ci_scope.validation_scope.affected(changes)
+                self.assertEqual(ci_scope.selected_jobs(changes, impact, pull_request=True)[0], expected)
+
+    def test_core_storage_pr_keeps_dart_wire_and_defers_only_sqlite(self):
+        core = "core/graphcache/edge_causal.go"
+        fixture = "tests/integration/peer_pump_test.go"
+        native = "server/replication/snapshot_stage.go"
+        for changes, pr, main in (
+            ({core: "A"}, {"parent", "offline"}, ci_scope.WIRE),
+            ({core: "M", "core/graphstore/edge.go": "D"}, {"parent", "offline"}, ci_scope.WIRE),
+            ({core: "M", fixture: "M"}, ci_scope.WIRE, ci_scope.WIRE),
+            ({core: "M", native: "M"}, ci_scope.WIRE, ci_scope.WIRE),
+            ({core: "M", "tests/integration/unmapped_test.go": "M"}, ci_scope.JOBS, ci_scope.JOBS),
+            ({core: "M", "sdks/dart/offline_sqlite/lib/store.dart": "M"},
+             ci_scope.WIRE | ci_scope.MOBILE | {"full"}, ci_scope.WIRE | ci_scope.MOBILE | {"full"}),
+        ):
+            with self.subTest(changes=changes):
+                impact = ci_scope.validation_scope.affected(changes)
+                self.assertEqual(ci_scope.selected_jobs(changes, impact, pull_request=True)[0], pr)
+                self.assertEqual(ci_scope.selected_jobs(changes, impact)[0], main)
+
+    def test_snapshot_go_fixtures_keep_wire_jobs_without_emulators(self):
+        changes = dict.fromkeys((
+            "core/graphcache/storage_compare.go",
+            "server/internal/dataruntime/tarp_snapshot.go",
+            "server/replication/snapshot_stage.go",
+            "tests/integration/helpers_test.go",
+            "tests/integration/peer_pump_test.go",
+            "tests/integration/peer_security_gate_test.go",
+            "tests/integration/receipt_gate_test.go",
+        ), "M")
+        impact = ci_scope.validation_scope.affected(changes)
+        self.assertEqual(ci_scope.selected_jobs(changes, impact, pull_request=True)[0], ci_scope.WIRE)
+        self.assertEqual(ci_scope.selected_jobs(changes, impact)[0], ci_scope.WIRE)
+
     def test_modified_host_reader_does_not_hide_deleted_or_renamed_release_tool(self):
         reader = "sdks/dart/offline/tool/physical_release_source.py"
         removed = "sdks/dart/offline/tool/physical_receipt_attestation.py"
@@ -201,7 +253,7 @@ class ScopeTest(unittest.TestCase):
             changes = {reader: "M", removed: status}
             scope = ci_scope.validation_scope.affected(changes)
             jobs, _ = ci_scope.selected_jobs(changes, scope)
-            self.assertEqual(jobs, {"release_host", "offline", "sqlite", "mobile", "full"})
+            self.assertEqual(jobs, {"release_host", "offline", "sqlite", "full"} | ci_scope.MOBILE)
 
     def test_routing_contracts_do_not_schedule_native_jobs_or_hide_native_inputs(self):
         routing = dict.fromkeys(ci_scope.validation_scope.CI_ROUTING | {ci_scope.DART_WORKFLOW}, "M")
@@ -210,8 +262,8 @@ class ScopeTest(unittest.TestCase):
             ({}, set()),
             ({"docs/ci-inventory.md": "M"}, set()),
             ({"sdks/dart/example/integration_test/mobile_smoke_test.dart": "M",
-              "sdks/dart/example/test/direct_launch_test.dart": "M"}, {"mobile"}),
-            ({"sdks/dart/example/lib/main.dart": "M"}, {"mobile", "sqlite", "full"}),
+              "sdks/dart/example/test/direct_launch_test.dart": "M"}, ci_scope.MOBILE),
+            ({"sdks/dart/example/lib/main.dart": "M"}, {"sqlite", "full"} | ci_scope.MOBILE),
             ({"sdks/dart/lib/src/gen/graph.pb.dart": "M"}, ci_scope.JOBS),
             ({"tests/integration/dart_identity_offline_sqlite_test.dart": "M"}, {"sqlite"}),
             ({".github/workflows/unmapped.yml": "M"}, ci_scope.JOBS),
@@ -229,7 +281,7 @@ class ScopeTest(unittest.TestCase):
         skill = ".github/skills/react-router-app-architecture/SKILL.md"
         for additional, expected in (
             ({}, set()),
-            ({"sdks/dart/example/integration_test/mobile_smoke_test.dart": "M"}, {"mobile"}),
+            ({"sdks/dart/example/integration_test/mobile_smoke_test.dart": "M"}, ci_scope.MOBILE),
             ({".github/workflows/unmapped.yml": "M"}, ci_scope.JOBS),
         ):
             with self.subTest(additional=additional):
@@ -245,9 +297,9 @@ class ScopeTest(unittest.TestCase):
             (["go.mod", "go.sum"], set()),
             ([action, reused], {"parent", "offline", "full"}),
             ([reused], set()),
-            ([action, "sdks/dart/example/lib/view.dart"], {"parent", "offline", "full", "mobile", "sqlite"}),
+            ([action, "sdks/dart/example/lib/view.dart"], {"parent", "offline", "full", "sqlite"} | ci_scope.MOBILE),
             (["README.md", "server/service/edge.go"], ci_scope.WIRE),
-            (["sdks/dart/offline/lib/session.dart"], {"offline", "sqlite", "mobile", "full"}),
+            (["sdks/dart/offline/lib/session.dart"], {"offline", "sqlite", "full"} | ci_scope.MOBILE),
             (["sdks/dart/.pubignore"], {"parent", "offline", "full"}),
             (["sdks/dart/scripts/release.py"], {"release_host", "parent", "offline", "full"}),
             (["sdks/dart/scripts/release.py", "sdks/dart/offline/tool/physical_release_source.py"],
@@ -264,12 +316,12 @@ class ScopeTest(unittest.TestCase):
             (["tests/integration/dart_data_client_test.dart"], {"parent"}),
             (["tests/integration/dart_contribution_delete_test.dart"], {"parent"}),
             (["sdks/dart/offline/test/support/traversal_contract.dart"],
-             {"offline", "sqlite", "mobile", "full"}),
+             {"offline", "sqlite", "full"} | ci_scope.MOBILE),
             (["sdks/dart/offline_sqlite/test/support/confirmation_wire.dart"],
-             {"sqlite", "mobile", "full"}),
+             {"sqlite", "full"} | ci_scope.MOBILE),
             (["sdks/dart/lib/transport.dart"], ci_scope.JOBS),
             (["proto/graph/v1/service.proto"], ci_scope.JOBS),
-            (["sdks/dart/example/lib/view.dart"], {"sqlite", "mobile", "full"}),
+            (["sdks/dart/example/lib/view.dart"], {"sqlite", "full"} | ci_scope.MOBILE),
             (["buf.gen.yaml"], ci_scope.JOBS),
             (["docs/decisions/0001-dart-mobile-transport.md"], set()),
             ([".github/workflows/unmapped.yml"], ci_scope.JOBS),
@@ -281,7 +333,7 @@ class ScopeTest(unittest.TestCase):
         for path, owners, expected in (
             ("server/go.mod", {"server"}, ci_scope.WIRE),
             ("mcp/go.mod", {"mcp"}, set()),
-            ("sdks/dart/offline/pubspec.lock", set(), {"offline", "sqlite", "mobile", "full"}),
+            ("sdks/dart/offline/pubspec.lock", set(), {"offline", "sqlite", "full"} | ci_scope.MOBILE),
             ("admin/bun.lock", set(), set()),
         ):
             with self.subTest(path=path):
@@ -299,7 +351,7 @@ class ScopeTest(unittest.TestCase):
         self.assertIn(condition, setup.split("      - name: Set up Flutter for example", 1)[1])
         self.assertIn(condition, resolve.split("      - name:", 1)[0])
         self.assertIn("working-directory: sdks/dart/example\n        run: flutter pub get --enforce-lockfile", resolve)
-        for name, flag in (("android", "mobile"), ("ios", "mobile"), ("offline-sqlite", "sqlite")):
+        for name, flag in (("android", "android"), ("ios", "ios"), ("offline-sqlite", "sqlite")):
             consumer = workflow.split(f"  {name}:\n", 1)[1].split("    steps:\n", 1)[0]
             self.assertIn("    needs: changes\n", consumer)
             self.assertEqual(release_condition(name), f"needs.changes.outputs.{flag} == 'true'")
@@ -311,7 +363,7 @@ class ScopeTest(unittest.TestCase):
         script = '\n'.join(line[10:] for line in script.splitlines())
         with tempfile.TemporaryDirectory() as directory:
             env = os.environ.copy()
-            env.update(FULL='false', MOBILE='false', EVIDENCE_ONLY='false',
+            env.update(FULL='false', ANDROID='false', IOS='false', EVIDENCE_ONLY='false',
                        DOCS_ONLY='true', DOCS_RESULT='success', CHANGES_RESULT='success',
                        GITHUB_STEP_SUMMARY=str(Path(directory) / 'summary'))
             for name in ('EVIDENCE_RESULT', 'TEST_RESULT', 'MINIMUM_DART_RESULT',
@@ -331,7 +383,8 @@ class ScopeTest(unittest.TestCase):
         gate = workflow.read_text().split('  gate:\n')[1].split('  release-preflight:\n')[0]
         script = '\n'.join(line[10:] for line in gate.split('        run: |\n')[1].splitlines())
         with tempfile.TemporaryDirectory() as directory:
-            env = dict(os.environ, FULL='true', MOBILE='true', PARENT='true', OFFLINE='true', SQLITE='true', EVIDENCE_ONLY='false', DOCS_ONLY='false',
+            env = dict(os.environ, FULL='true', ANDROID='true', IOS='true', PARENT='true',
+                       OFFLINE='true', SQLITE='true', EVIDENCE_ONLY='false', DOCS_ONLY='false',
                        DOCS_RESULT='skipped', EVIDENCE_RESULT='skipped',
                        GITHUB_STEP_SUMMARY=str(Path(directory) / 'summary'))
             required = ('CHANGES_RESULT', 'TEST_RESULT', 'MINIMUM_DART_RESULT', 'OFFLINE_TEST_RESULT',
@@ -359,7 +412,7 @@ class ScopeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             env = dict(os.environ, DOCS_ONLY="false", EVIDENCE_ONLY="false",
                        CHANGES_RESULT="success", DOCS_RESULT="skipped", EVIDENCE_RESULT="skipped",
-                       FULL="true", MOBILE="false", PARENT="true", OFFLINE="true", SQLITE="false",
+                       FULL="true", ANDROID="false", IOS="false", PARENT="true", OFFLINE="true", SQLITE="false",
                        TEST_RESULT="success", MINIMUM_DART_RESULT="success",
                        OFFLINE_TEST_RESULT="success", OFFLINE_MINIMUM_DART_RESULT="success",
                        OFFLINE_SQLITE_RESULT="skipped", ANDROID_RESULT="skipped", IOS_RESULT="skipped",
@@ -373,24 +426,27 @@ class ScopeTest(unittest.TestCase):
 
             # Host-only and mobile-only selections both require a successful
             # Linux classifier and reject any unexpected package execution.
-            for mobile in (False, True):
-                native_result = "success" if mobile else "skipped"
+            for platforms in (set(), {"android"}, {"ios"}, ci_scope.MOBILE):
+                android, ios = "android" in platforms, "ios" in platforms
                 selected = dict(env, FULL="false", PARENT="false", OFFLINE="false",
-                                MOBILE=str(mobile).lower(), TEST_RESULT="skipped",
+                                ANDROID=str(android).lower(), IOS=str(ios).lower(), TEST_RESULT="skipped",
                                 MINIMUM_DART_RESULT="skipped", OFFLINE_TEST_RESULT="skipped",
-                                OFFLINE_MINIMUM_DART_RESULT="skipped", ANDROID_RESULT=native_result,
-                                IOS_RESULT=native_result)
+                                OFFLINE_MINIMUM_DART_RESULT="skipped",
+                                ANDROID_RESULT="success" if android else "skipped",
+                                IOS_RESULT="success" if ios else "skipped")
                 self.assertEqual(subprocess.run(["bash", "-c", script], env=selected,
                                                 capture_output=True).returncode, 0)
                 for wrong in ({"CHANGES_RESULT": "failure"}, {"OFFLINE_SQLITE_RESULT": "success"},
-                              {"IOS_RESULT": "skipped" if mobile else "success"}):
+                              {"ANDROID_RESULT": "skipped" if android else "success"},
+                              {"IOS_RESULT": "skipped" if ios else "success"},
+                              {"ANDROID": ""}, {"IOS": ""}):
                     self.assertNotEqual(subprocess.run(["bash", "-c", script], env=selected | wrong,
                                                        capture_output=True).returncode, 0)
 
     def test_event_routing_manual_tag_evidence_and_unavailable_base(self):
         example = dict.fromkeys(ci_scope.EXAMPLE_DEPENDENCIES, "M")
         semantic = dict.fromkeys(example, "package-dependency")
-        consumers = {"mobile", "sqlite", "full"}
+        consumers = {"sqlite", "full"} | ci_scope.MOBILE
         for event, ref, ranges, paths, evidence, expected, profile in (
             ("pull_request", "refs/pull/1/merge", ("a", "b"), example, False,
              consumers | {"example_lock"}, "unit-contracts"),
@@ -400,9 +456,15 @@ class ScopeTest(unittest.TestCase):
              False, consumers, "unit-contracts"),
             ("workflow_dispatch", "refs/heads/main", None, {}, False, ci_scope.JOBS, "unit-contracts"),
             ("push", "refs/tags/sdks/dart/offline/v0.6.0", None, {}, False, ci_scope.JOBS, "full"),
+            ("push", "refs/tags/sdks/dart/v0.5.0", None, {}, False, ci_scope.JOBS, "parent-contracts"),
+            ("pull_request", "refs/pull/1/merge", ("a", "b"),
+             {"core/graphcache/cache.go": "M"}, False, {"parent", "offline"}, "unit-contracts"),
+            ("push", "refs/heads/main", ("a", "b"),
+             {"core/graphcache/cache.go": "M"}, False, ci_scope.WIRE, "unit-contracts"),
             ("pull_request", "refs/pull/1/merge", ("a", "b"),
              dict.fromkeys(ci_scope.evidence_only_pr.REQUIRED, "A"), True, set(), "unit-contracts"),
             ("push", "refs/heads/main", None, {}, False, ci_scope.JOBS, "unit-contracts"),
+            ("pull_request", "refs/pull/1/merge", None, {}, False, ci_scope.JOBS, "unit-contracts"),
         ):
             with self.subTest(event=event, ref=ref), tempfile.TemporaryDirectory() as directory:
                 output = Path(directory) / "output"
