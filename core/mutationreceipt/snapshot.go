@@ -98,12 +98,23 @@ func NewFromSnapshotWithClockHighWaterSink(config Config, state Snapshot, sink C
 	return s, nil
 }
 
+// ValidateSnapshot checks the same complete active-epoch snapshot contract as
+// NewFromSnapshot without importing receipts or retaining their result bytes.
+func ValidateSnapshot(config Config, state Snapshot) error {
+	_, err := inspectSnapshot(config, state, false)
+	return err
+}
+
 // NewFromSnapshot validates and rebuilds the bounded indexes for a complete
 // Store snapshot of the same active epoch and policy. A higher caller-supplied
 // ClockHighWater expires old rows without reopening their IDs. It cannot
 // establish that this snapshot includes every committed WAL envelope or the
 // matching graph cut; the caller must perform those checks before serving.
 func NewFromSnapshot(config Config, state Snapshot) (*Store, error) {
+	return inspectSnapshot(config, state, true)
+}
+
+func inspectSnapshot(config Config, state Snapshot, restore bool) (*Store, error) {
 	if state.Version != snapshotVersion || state.Epoch == (Epoch{}) ||
 		state.ClockHighWaterMillis < 0 || config.Epoch != state.Epoch {
 		return nil, ErrInvalidSnapshot
@@ -141,24 +152,27 @@ func NewFromSnapshot(config Config, state Snapshot) (*Store, error) {
 		// Expiry caused by a newer caller-owned clock is safe to apply during
 		// restore. The old ID remains non-executable because the high-water is
 		// retained even after its bytes are removed.
-		if receipt.DeadlineMillis <= s.highWaterMS {
-			continue
+		if restore && receipt.DeadlineMillis > s.highWaterMS {
+			s.restoreSnapshotReceipt(receipt, cost)
 		}
-		if receipt.HasContrib {
-			s.contributions[receipt.ContribID] = receipt.ID
-		}
-		owned := cloneReceipt(receipt)
-		s.receipts[owned.ID] = owned
-		liveGroup := s.groups[owned.Group]
-		if liveGroup == nil {
-			liveGroup = newGroupReceiptRows(owned.Count, 0)
-			s.groups[owned.Group] = liveGroup
-		}
-		liveGroup.put(owned.Index, owned.ID)
-		s.deadlines.insert(deadlineEntry{id: owned.ID, deadlineMS: owned.DeadlineMillis})
-		s.bytes += owned.cost()
 	}
 	return s, nil
+}
+
+func (s *Store) restoreSnapshotReceipt(receipt Receipt, cost uint64) {
+	if receipt.HasContrib {
+		s.contributions[receipt.ContribID] = receipt.ID
+	}
+	owned := cloneReceipt(receipt)
+	s.receipts[owned.ID] = owned
+	liveGroup := s.groups[owned.Group]
+	if liveGroup == nil {
+		liveGroup = newGroupReceiptRows(owned.Count, 0)
+		s.groups[owned.Group] = liveGroup
+	}
+	liveGroup.put(owned.Index, owned.ID)
+	s.deadlines.insert(deadlineEntry{id: owned.ID, deadlineMS: owned.DeadlineMillis})
+	s.bytes += cost
 }
 
 func validateSnapshotRelationships(receipts []Receipt) error {

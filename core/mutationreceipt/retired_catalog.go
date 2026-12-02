@@ -3,6 +3,7 @@ package mutationreceipt
 import (
 	"bytes"
 	"errors"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -131,6 +132,16 @@ func NewRetiredCatalog(config RetiredCatalogConfig) (*RetiredCatalog, error) {
 	}, nil
 }
 
+// ValidateRetiredCatalogSnapshot checks a complete snapshot against the
+// supplied policy and clock floor without building a second catalog.
+func ValidateRetiredCatalogSnapshot(config RetiredCatalogConfig, state RetiredCatalogSnapshot) error {
+	catalog, err := NewRetiredCatalog(config)
+	if err != nil {
+		return err
+	}
+	return catalog.validateSnapshot(state)
+}
+
 // NewRetiredCatalogFromSnapshot atomically validates and imports a complete
 // multi-epoch snapshot. The caller's clock high-water may advance the
 // snapshot's floor and omit rows that expired in the meantime, but it may
@@ -140,14 +151,52 @@ func NewRetiredCatalogFromSnapshot(config RetiredCatalogConfig, state RetiredCat
 	if err != nil {
 		return nil, err
 	}
+	if err := catalog.validateSnapshot(state); err != nil {
+		return nil, err
+	}
+	for _, member := range state.Epochs {
+		capacity := 0
+		if catalog.highWaterMS == state.ClockHighWaterMillis {
+			capacity = len(member.State.Receipts)
+		}
+		rows := make(map[ID]Receipt, capacity)
+		for _, receipt := range member.State.Receipts {
+			if receipt.DeadlineMillis > catalog.highWaterMS {
+				rows[receipt.ID] = cloneReceipt(receipt)
+			}
+		}
+		if len(rows) != 0 {
+			catalog.epochs[member.Policy.Epoch] = retiredCatalogEpoch{
+				policy:      member.Policy,
+				fingerprint: member.State.PolicyFingerprint,
+				receipts:    rows,
+			}
+		}
+	}
+	return catalog, nil
+}
+
+// Clone returns a detached copy of the Snapshot, including opaque result bytes.
+func (state RetiredCatalogSnapshot) Clone() RetiredCatalogSnapshot {
+	state.Epochs = slices.Clone(state.Epochs)
+	for i := range state.Epochs {
+		receipts := state.Epochs[i].State.Receipts
+		if receipts != nil {
+			state.Epochs[i].State.Receipts = cloneReceipts(receipts)
+		}
+	}
+	return state
+}
+
+func (c *RetiredCatalog) validateSnapshot(state RetiredCatalogSnapshot) error {
 	if state.Version != retiredCatalogSnapshotVersion || state.ClockHighWaterMillis < 0 {
-		return nil, ErrInvalidRetiredCatalogSnapshot
+		return ErrInvalidRetiredCatalogSnapshot
 	}
-	if catalog.highWaterMS < state.ClockHighWaterMillis {
-		return nil, ErrRetiredCatalogClockRollback
+	if c.highWaterMS < state.ClockHighWaterMillis {
+		return ErrRetiredCatalogClockRollback
 	}
-	if len(state.Epochs) > catalog.maxEntries {
-		return nil, ErrRetiredCatalogCapacity
+	if len(state.Epochs) > c.maxEntries {
+		return ErrRetiredCatalogCapacity
 	}
 
 	inputEntries := 0
@@ -158,24 +207,24 @@ func NewRetiredCatalogFromSnapshot(config RetiredCatalogConfig, state RetiredCat
 		if member.State.Epoch != epoch ||
 			member.State.ClockHighWaterMillis != state.ClockHighWaterMillis ||
 			len(member.State.Receipts) == 0 {
-			return nil, ErrInvalidRetiredCatalogSnapshot
+			return ErrInvalidRetiredCatalogSnapshot
 		}
-		if epoch == catalog.activeEpoch {
-			return nil, ErrActiveEpochReceipt
+		if epoch == c.activeEpoch {
+			return ErrActiveEpochReceipt
 		}
 		if i != 0 && bytes.Compare(previousEpoch[:], epoch[:]) >= 0 {
-			return nil, ErrInvalidRetiredCatalogSnapshot
+			return ErrInvalidRetiredCatalogSnapshot
 		}
 		previousEpoch = epoch
 
-		if len(member.State.Receipts) > catalog.maxEntries-inputEntries {
-			return nil, ErrRetiredCatalogCapacity
+		if len(member.State.Receipts) > c.maxEntries-inputEntries {
+			return ErrRetiredCatalogCapacity
 		}
 		inputEntries += len(member.State.Receipts)
 		for _, receipt := range member.State.Receipts {
 			cost := receipt.cost()
-			if cost > catalog.maxBytes || inputBytes > catalog.maxBytes-cost {
-				return nil, ErrRetiredCatalogCapacity
+			if cost > c.maxBytes || inputBytes > c.maxBytes-cost {
+				return ErrRetiredCatalogCapacity
 			}
 			inputBytes += cost
 		}
@@ -185,32 +234,13 @@ func NewRetiredCatalogFromSnapshot(config RetiredCatalogConfig, state RetiredCat
 			Retention:      member.Policy.Retention,
 			MaxEntries:     member.Policy.MaxEntries,
 			MaxBytes:       member.Policy.MaxBytes,
-			ClockHighWater: time.UnixMilli(catalog.highWaterMS),
+			ClockHighWater: time.UnixMilli(c.highWaterMS),
 		}
-		validated, err := NewFromSnapshot(epochConfig, member.State)
-		if err != nil {
-			return nil, errors.Join(ErrInvalidRetiredCatalogSnapshot, err)
-		}
-		canonical, err := validated.Snapshot()
-		if err != nil {
-			return nil, errors.Join(ErrInvalidRetiredCatalogSnapshot, err)
-		}
-		if len(canonical.Receipts) == 0 {
-			continue
-		}
-
-		rows := make(map[ID]Receipt, len(canonical.Receipts))
-		for _, receipt := range canonical.Receipts {
-			owned := cloneReceipt(receipt)
-			rows[owned.ID] = owned
-		}
-		catalog.epochs[epoch] = retiredCatalogEpoch{
-			policy:      member.Policy,
-			fingerprint: canonical.PolicyFingerprint,
-			receipts:    rows,
+		if err := ValidateSnapshot(epochConfig, member.State); err != nil {
+			return errors.Join(ErrInvalidRetiredCatalogSnapshot, err)
 		}
 	}
-	return catalog, nil
+	return nil
 }
 
 // NewRetiredCatalogFromUnion returns the exact union of complete retired
@@ -228,7 +258,7 @@ func NewRetiredCatalogFromUnion(
 		return nil, err
 	}
 	for _, state := range states {
-		if _, err := NewRetiredCatalogFromSnapshot(config, state); err != nil {
+		if err := empty.validateSnapshot(state); err != nil {
 			return nil, err
 		}
 	}
@@ -267,8 +297,8 @@ func NewRetiredCatalogFromUnion(
 				}
 				entries++
 				byteCount += cost
-				owned := cloneReceipt(receipt)
-				merged.receipts[owned.ID] = owned
+				// Borrow exact evidence until the final catalog owns the live rows.
+				merged.receipts[receipt.ID] = receipt
 			}
 		}
 	}

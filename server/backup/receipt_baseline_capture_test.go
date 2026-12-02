@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"google.golang.org/protobuf/proto"
@@ -67,6 +68,57 @@ func TestReceiptBaselineCaptureStagingRejectsMalformedCuts(t *testing.T) {
 		capture.Graph = capture.Graph[:len(capture.Graph)-1]
 		if result, frames, err := codec.StageReceiptBaselineCapture(t.Context(), capture, dataruntime.BorrowedGraphFrames, archive.Policy, time.Hour, nil); result != nil || frames != nil || !errors.Is(err, errWholeStateArchive) {
 			t.Fatalf("partial graph staged: %v, %v, %v", result, frames, err)
+		}
+	})
+	// Both archive checks must preserve the exact detached evidence contract,
+	// including canonical zero values previously checked by rebuilding a Store.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*dataruntime.ReceiptWholeStateCapture)
+		want   error
+	}{
+		{"active invalid deadline", func(c *dataruntime.ReceiptWholeStateCapture) {
+			c.Receipts.Receipts[0].DeadlineMillis++
+		}, errWholeStateArchive},
+		{"retired invalid deadline", func(c *dataruntime.ReceiptWholeStateCapture) {
+			c.Retired.Epochs[0].State.Receipts[0].DeadlineMillis++
+		}, errReceiptCombinedBaseline},
+		{"nil retired catalog", func(c *dataruntime.ReceiptWholeStateCapture) {
+			c.Retired.Epochs = nil
+		}, errReceiptCombinedBaseline},
+		{"empty but present retired result", func(c *dataruntime.ReceiptWholeStateCapture) {
+			c.Retired.Epochs[0].State.Receipts[0].Result = []byte{}
+		}, errReceiptCombinedBaseline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := producerCapture(wholeStateArchiveFixture(t))
+			capture.Retired = producerRetiredSnapshot(t, capture.Policy, capture.Receipts.ClockHighWaterMillis, 0x72)
+			tc.mutate(&capture)
+			if result, frames, err := codec.StageReceiptBaselineCapture(t.Context(), capture, dataruntime.BorrowedGraphFrames,
+				capture.Policy, time.Hour, nil); result != nil || frames != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("invalid baseline staged: %v, %v, %v", result, frames, err)
+			}
+			if digest, size, err := codec.DigestCombinedReceiptBaseline(t.Context(), capture); digest != [32]byte{} || size != 0 ||
+				!errors.Is(err, tc.want) {
+				t.Fatalf("invalid baseline produced digest: %x, %d, %v", digest, size, err)
+			}
+		})
+	}
+	t.Run("canonical empty retired result", func(t *testing.T) {
+		capture := producerCapture(wholeStateArchiveFixture(t))
+		capture.Retired = producerRetiredSnapshot(t, capture.Policy, capture.Receipts.ClockHighWaterMillis, 0x72)
+		member := &capture.Retired.Epochs[0]
+		if member.State.Receipts[0].Kind != mutationreceipt.PutVertex {
+			t.Fatal("fixture must use an opaque result")
+		}
+		member.State.Receipts[0].Result = nil
+		want, err := codec.EncodeCombinedReceiptBaseline(t.Context(), capture)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest, size, err := codec.DigestCombinedReceiptBaseline(t.Context(), capture)
+		if err != nil || digest != sha256.Sum256(want) || size != uint64(len(want)) {
+			t.Fatalf("nil opaque result changed archive digest: %x, %d, %v", digest, size, err)
 		}
 	})
 	t.Run("canceled", func(t *testing.T) {

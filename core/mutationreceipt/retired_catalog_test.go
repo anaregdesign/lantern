@@ -586,7 +586,10 @@ func TestRetiredCatalogUnionEmptyInputs(t *testing.T) {
 
 func TestRetiredCatalogMultiEpochRoundTripAndCopySafety(t *testing.T) {
 	config, state, intents := retiredCatalogFixture(t)
-	canonical := cloneRetiredCatalogSnapshot(state)
+	canonical := state.Clone()
+	if err := ValidateRetiredCatalogSnapshot(config, state); err != nil {
+		t.Fatalf("validate valid catalog: %v", err)
+	}
 	catalog, err := NewRetiredCatalogFromSnapshot(config, state)
 	if err != nil {
 		t.Fatal(err)
@@ -829,6 +832,9 @@ func TestRetiredCatalogRejectsMalformedConflictingOrUnorderedImport(t *testing.T
 			catalog, err := NewRetiredCatalogFromSnapshot(config, corrupt)
 			if catalog != nil || !errors.Is(err, tc.want) {
 				t.Fatalf("import = %p, %v, want nil and %v", catalog, err, tc.want)
+			}
+			if err := ValidateRetiredCatalogSnapshot(config, corrupt); !errors.Is(err, tc.want) {
+				t.Fatalf("validation = %v, want %v", err, tc.want)
 			}
 		})
 	}

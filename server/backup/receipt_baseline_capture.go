@@ -33,6 +33,9 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	if _, err := writeRetiredCatalogArchive(ctx, io.Discard, capture.Policy, retired); err != nil {
 		return nil, nil, err
 	}
+	// The install candidate keeps independent receipt evidence. Digest and
+	// encoding calls only borrow the checked rows for their current pass.
+	retired = retired.Clone()
 	frames := archive.Graph
 	if archive.graphSource == nil {
 		frames, err = prepareReceiptBaselineGraph(ctx, archive, ownership)
