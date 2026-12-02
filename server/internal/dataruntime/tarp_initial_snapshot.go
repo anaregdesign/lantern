@@ -17,20 +17,22 @@ import (
 var errGraphSnapshotNeedsMerge = errors.New("GraphOnly Snapshot requires a causal merge")
 
 type initialTarpGraphSnapshot struct {
-	at                 time.Time
-	vertexDeadline     time.Time
-	edgeSourceDeadline time.Time
-	tombstones         bool
-	seededMerge        bool
-	rows               *graphstore.Rows[string, *pb.Vertex]
-	target             *graphstore.Generation
-	stage              *graphcache.InitialGraphSnapshot[string, *pb.Vertex]
-	vertexMerge        *graphcache.VertexGraphSnapshot[string, *pb.Vertex]
-	coldBase           *graphcache.ColdVertexSnapshotBase
-	graph              *graphcache.GraphCache[string, *pb.Vertex]
-	header             *pb.SnapshotHeader
-	pendingAdds        snapshotAddOwners
-	supersedesAdds     bool
+	at                   time.Time
+	vertexDeadline       time.Time
+	edgeSourceDeadline   time.Time
+	tombstones           bool
+	seededMerge          bool
+	rows                 *graphstore.Rows[string, *pb.Vertex]
+	target               *graphstore.Generation
+	stage                *graphcache.InitialGraphSnapshot[string, *pb.Vertex]
+	vertexMerge          *graphcache.VertexGraphSnapshot[string, *pb.Vertex]
+	coldBase             *graphcache.ColdVertexSnapshotBase
+	graph                *graphcache.GraphCache[string, *pb.Vertex]
+	header               *pb.SnapshotHeader
+	pendingAdds          snapshotAddOwners
+	supersedesAdds       bool
+	allowDescriptorReuse bool
+	searchIndexErr       error
 }
 
 func (i *initialTarpGraphSnapshot) coversPendingAdd(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
@@ -145,6 +147,40 @@ func (i *initialTarpGraphSnapshot) replay(
 	return i.vertexMerge.Finish()
 }
 
+// prepareProjection runs once replay and expiry watermark inheritance have
+// finished writing Graph rows. The active revision remains subject to the
+// final selector check after this inspection.
+func (i *initialTarpGraphSnapshot) prepareProjection(
+	ctx context.Context, live *graphcache.GraphCache[string, *pb.Vertex],
+) (reuse bool, err error) {
+	if i.graph != nil {
+		return false, nil
+	}
+	if i.allowDescriptorReuse && i.coldBase != nil {
+		base, err := i.target.PinBase(ctx)
+		if err != nil {
+			return false, err
+		}
+		eligible := i.coldBase.CanReuseDescriptors(base)
+		if err := base.Close(); err != nil {
+			return false, err
+		}
+		if eligible {
+			err := i.target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
+				var err error
+				reuse, err = active.EqualGraph(ctx, staged)
+				return err
+			})
+			if reuse || err != nil {
+				return reuse, err
+			}
+		}
+	}
+	i.graph = live.NewStorageSnapshotCandidate()
+	i.searchIndexErr, err = i.graph.RestoreStagedGraphOnlyStorage(ctx, i.rows, i.target, i.at)
+	return false, err
+}
+
 // InstallInitialGraphSnapshot stages an eligible sealed image directly when
 // the receiver is empty or with a checked active cut and ordered merge
 // effects. The application sample governs the hidden cut.
@@ -216,11 +252,6 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err := initial.replay(source, s.runtime.graph); err != nil {
 		return false, nil, err
 	}
-	initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()
-	searchIndexErr, err = initial.graph.RestoreStagedGraphOnlyStorage(ctx, rows, initial.target, initial.at)
-	if err != nil {
-		return false, nil, err
-	}
 	if err := source.Check(); err != nil {
 		return false, nil, err
 	}
@@ -232,5 +263,5 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err := complete(true); err != nil {
 		return false, nil, err
 	}
-	return true, searchIndexErr, nil
+	return true, initial.searchIndexErr, nil
 }

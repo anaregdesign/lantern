@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"os"
@@ -55,6 +57,177 @@ func (p *initialSnapshotTargetProbe) InstallInitialGraphSnapshot(ctx context.Con
 	installed, searchErr, err := p.Executor.InstallInitialGraphSnapshot(ctx, source)
 	p.installed = installed
 	return installed, searchErr, err
+}
+
+func TestTarpGraphSnapshotReusesEquivalentDescriptors(t *testing.T) {
+	ctx := t.Context()
+	sourceID, targetID, thirdID := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
+	dir := t.TempDir()
+	source, producer := openTarpTestRuntime(t, filepath.Join(dir, "source"), 8)
+	openTarget := func(name string) (*ServingRuntime, *Executor) {
+		return openTarpTestGraph(t, filepath.Join(dir, name), 8, targetID, graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0))
+	}
+	target, receiver := openTarget("target")
+	oracle, oracleReceiver := openTarget("oracle")
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
+	var events bytes.Buffer
+	receiver.logger = slog.New(slog.NewTextHandler(&events, nil))
+	probe := &initialSnapshotTargetProbe{Executor: receiver}
+	native := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+	ordinary := replication.NewGraphOnlySnapshotInstaller(oracleReceiver, oracle.graph, spool)
+	put := func(key, value string) *pb.PutVertexRequest {
+		return &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}}
+	}
+	for _, request := range []*pb.PutVertexRequest{put("tail", "original"), put("head", "head")} {
+		if _, err := producer.PutVertex(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := graphcache.ContribID{1}
+	if _, err := producer.AddEdge(ctx, &pb.AddEdgeRequest{
+		Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 3}, ContribId: id[:],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	capture := func() []*pb.SnapshotResponse {
+		t.Helper()
+		sink := new(snapshotFrameSink)
+		if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
+			t.Fatal(err)
+		}
+		return sink.frames
+	}
+	install := func(frames []*pb.SnapshotResponse, wantReuse bool) {
+		t.Helper()
+		events.Reset()
+		if _, err := native.Install(ctx, &initialSnapshotTestStream{frames: frames}); err != nil || !probe.installed {
+			t.Fatalf("native direct install = %t/%v", probe.installed, err)
+		}
+		if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", wantReuse)) {
+			t.Fatalf("native reuse, want %t: %s", wantReuse, &events)
+		}
+		if _, err := ordinary.Install(ctx, &initialSnapshotTestStream{frames: frames}); err != nil {
+			t.Fatalf("ordinary replay: %v", err)
+		}
+	}
+	compare := func(left, right graphstore.GenerationRows, want bool) {
+		t.Helper()
+		equal, err := left.EqualGraph(ctx, right)
+		if err != nil || equal != want {
+			t.Fatalf("physical Graph equality = %t/%v, want %t", equal, err, want)
+		}
+	}
+	compareOracle := func() {
+		t.Helper()
+		if err := target.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+			return oracle.GraphStore().WithReadView(func(other *graphstore.ReadView) error {
+				compare(active.Rows(), other.Rows(), true)
+				return nil
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	install(capture(), false)
+	compareOracle()
+	if _, err := producer.PutVertex(ctx, put("tail", "older foreign value")); err != nil {
+		t.Fatal(err)
+	}
+	frames := capture()
+	newer := hlcFromProto(frames[0].GetHeader().GetCutoffHlc())
+	newer.NodeID = thirdID
+	newer.Logical++
+	mutation := &pb.Mutation{Origin: thirdID[:], Seq: 1, Hlc: hlcToProto(newer), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_PutVertex{PutVertex: put("tail", "later receiver value")},
+	}}
+	for _, executor := range []*Executor{receiver, oracleReceiver} {
+		if err := executor.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The existing replacement behavior starts a new Search source epoch.
+	// Preserve that behavior even when every Graph row is identical.
+	if err := target.tarp.ensureTarpSearchSource(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.GraphStore().WithReadView(func(old *graphstore.ReadView) error {
+		oldRelay, err := target.tarp.readCut(old.Snapshot, old.Generation)
+		if err != nil {
+			return err
+		}
+		oldSearch, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
+		if err != nil {
+			return err
+		}
+		install(frames, true)
+		if got := receiver.LocalSeq(sourceID); got != 4 || oracleReceiver.LocalSeq(sourceID) != got || receiver.LocalSeq(thirdID) != 1 {
+			t.Fatalf("selected origins = %d/%d, oracle = %d", got, receiver.LocalSeq(thirdID), oracleReceiver.LocalSeq(sourceID))
+		}
+		return target.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+			next, err := target.tarp.readCut(active.Snapshot, active.Generation)
+			if err != nil {
+				return err
+			}
+			if active.Generation == old.Generation || next.last != oldRelay.last+1 || next.digest == oldRelay.digest || next.floor.Less(oldRelay.floor) {
+				t.Fatalf("selected relay = %+v generation %d, old = %+v generation %d", next, active.Generation, oldRelay, old.Generation)
+			}
+			compare(old.Rows(), active.Rows(), true)
+			if _, err := readTarpSearchCut(ctx, active.Snapshot, active.Generation); !errors.Is(err, tarp.ErrNotFound) {
+				t.Fatalf("selected Snapshot reused the prior Search epoch: %v", err)
+			}
+			if got, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation); err != nil || got != oldSearch {
+				t.Fatalf("old pinned Search source = %+v/%v, want %+v", got, err, oldSearch)
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	compareOracle()
+	if value, found, err := target.graph.ReadVertex("tail"); err != nil || !found || value.GetString_() != "later receiver value" {
+		t.Fatalf("reused cold Vertex reader = %v/%t/%v", value, found, err)
+	}
+	if weight, found := target.graph.GetWeight("tail", "head"); !found || weight != 3 {
+		t.Fatalf("reused cold Edge reader = %v/%t", weight, found)
+	}
+	if _, err := producer.PutVertex(ctx, put("new", "new graph content")); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.GraphStore().WithReadView(func(old *graphstore.ReadView) error {
+		install(capture(), false)
+		return target.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+			compare(old.Rows(), active.Rows(), false)
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	compareOracle()
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target, receiver = openTarget("target")
+	if receiver.LocalSeq(sourceID) != 5 || receiver.LocalSeq(thirdID) != 1 {
+		t.Fatalf("reopened origins = %d/%d", receiver.LocalSeq(sourceID), receiver.LocalSeq(thirdID))
+	}
+	for key, expected := range map[string]string{"tail": "later receiver value", "new": "new graph content"} {
+		value, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		if err != nil || value.GetVertex().GetString_() != expected {
+			t.Fatalf("reopened Vertex %q = %v/%v, want %q", key, value, err, expected)
+		}
+	}
+	edge, err := receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "head"})
+	if err != nil || edge.GetEdge().GetWeight() != 3 {
+		t.Fatalf("reopened Edge = %v/%v", edge, err)
+	}
+	compareOracle()
 }
 
 func TestTarpElapsedAddSnapshotRetainsEmptyBucketAndReopens(t *testing.T) {

@@ -17,6 +17,7 @@ import (
 type ColdVertexSnapshotBase struct {
 	db                            *graphstore.DB
 	generation, revision, lineage uint64
+	reuseDescriptors              bool
 	seedAdds                      func(graphstore.Writer, uint64, time.Time) error
 }
 
@@ -24,6 +25,13 @@ type ColdVertexSnapshotBase struct {
 func (b *ColdVertexSnapshotBase) Matches(view *graphstore.ReadView) bool {
 	return b != nil && view != nil && b.db == view.Database() &&
 		b.generation == view.Generation && b.revision == view.Revision && b.lineage == view.Lineage()
+}
+
+// CanReuseDescriptors reports whether the certified cut can keep its resident
+// descriptors and requires no in-memory Search rebuild. The installer must
+// separately prove the entire staged Graph equals this cut.
+func (b *ColdVertexSnapshotBase) CanReuseDescriptors(view *graphstore.ReadView) bool {
+	return b.Matches(view) && b.reuseDescriptors
 }
 
 // CertifyColdVertexSnapshotBase verifies a general untouched Edge seed before
@@ -53,7 +61,13 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 	if err != nil || !matches {
 		return nil, err
 	}
-	base := &ColdVertexSnapshotBase{db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage()}
+	c.mu.RLock()
+	reuseDescriptors := len(adds) == 0 && c.searchIndex == nil && c.storage.expectedGeneration == 0
+	c.mu.RUnlock()
+	base := &ColdVertexSnapshotBase{
+		db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage(),
+		reuseDescriptors: reuseDescriptors,
+	}
 	if len(adds) != 0 {
 		base.seedAdds = func(w graphstore.Writer, gen uint64, now time.Time) error {
 			for _, add := range adds {

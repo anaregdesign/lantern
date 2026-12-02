@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -174,16 +175,50 @@ func (v GenerationRows) VertexOnlyGraph(ctx context.Context) (bool, error) {
 // Records streams physical graph and service rows in canonical key order.
 func (v GenerationRows) Records(ctx context.Context) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
-		for _, domain := range []byte{'G', 'S'} {
-			prefix := binary.BigEndian.AppendUint64([]byte{domain}, v.generation)
-			lo, hi := tarp.PrefixRange(prefix)
-			for row, err := range v.snapshot.ScanRange(ctx, lo, hi) {
+		for _, domain := range []byte{graphDomain, 'S'} {
+			for row, err := range v.domainRecords(ctx, domain) {
 				if !yield(row, err) || err != nil {
 					return
 				}
 			}
 		}
 	}
+}
+
+func (v GenerationRows) domainRecords(ctx context.Context, domain byte) iter.Seq2[tarp.Entry, error] {
+	prefix := binary.BigEndian.AppendUint64([]byte{domain}, v.generation)
+	lo, hi := tarp.PrefixRange(prefix)
+	return v.snapshot.ScanRange(ctx, lo, hi)
+}
+
+// EqualGraph compares the exact physical Graph rows, including projection
+// keys and their completion records. Generation IDs and service rows do not
+// contribute to this comparison.
+func (v GenerationRows) EqualGraph(ctx context.Context, other GenerationRows) (bool, error) {
+	next, stop := iter.Pull2(other.domainRecords(ctx, graphDomain))
+	defer stop()
+	const generationPrefixSize = 1 + 8
+	for left, err := range v.domainRecords(ctx, graphDomain) {
+		if err != nil {
+			return false, err
+		}
+		right, err, more := next()
+		if err != nil {
+			return false, err
+		}
+		if !more || !bytes.Equal(left.Key[generationPrefixSize:], right.Key[generationPrefixSize:]) ||
+			!bytes.Equal(left.Value, right.Value) {
+			return false, ctx.Err()
+		}
+	}
+	_, err, more := next()
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return !more, nil
 }
 
 // VerifyGraphMetadata checks the generation builder's projection completion

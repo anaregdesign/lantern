@@ -193,14 +193,15 @@ func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) b
 }
 
 type preparedTarpGraphSnapshot struct {
-	target         *graphstore.Generation
-	baseGeneration uint64
-	relay          tarpRelayCut
-	origins        map[hlc.NodeID]originRow
-	watermarks     *graphSnapshotWatermarks
-	graph          *graphcache.GraphCache[string, *pb.Vertex]
-	pendingAdds    snapshotAddOwners
-	pendingAddsAt  time.Time
+	target                *graphstore.Generation
+	baseGeneration        uint64
+	relay                 tarpRelayCut
+	origins               map[hlc.NodeID]originRow
+	watermarks            *graphSnapshotWatermarks
+	graph                 *graphcache.GraphCache[string, *pb.Vertex]
+	reuseGraphDescriptors bool
+	pendingAdds           snapshotAddOwners
+	pendingAddsAt         time.Time
 }
 
 type graphSnapshotWatermarks struct {
@@ -235,9 +236,17 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 	return s.prepareStagedTarpGraphSnapshot(ctx, target, nil)
 }
 
-func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *graphstore.Generation, graph *graphcache.GraphCache[string, *pb.Vertex]) (*preparedTarpGraphSnapshot, error) {
+func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *graphstore.Generation, initial *initialTarpGraphSnapshot) (*preparedTarpGraphSnapshot, error) {
 	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 		return nil, err
+	}
+	prepared := &preparedTarpGraphSnapshot{target: target}
+	if initial != nil {
+		reuse, err := initial.prepareProjection(ctx, s.runtime.graph)
+		if err != nil {
+			return nil, err
+		}
+		prepared.graph, prepared.reuseGraphDescriptors = initial.graph, reuse
 	}
 	s.replicationCutMu.RLock()
 	var watermarks *graphSnapshotWatermarks
@@ -254,7 +263,9 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		return nil, err
 	}
 	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(len(origins)), digest: base.graphDigest}
-	return &preparedTarpGraphSnapshot{target: target, baseGeneration: base.generation, relay: next, origins: origins, watermarks: watermarks, graph: graph}, nil
+	prepared.baseGeneration, prepared.relay = base.generation, next
+	prepared.origins, prepared.watermarks = origins, watermarks
+	return prepared, nil
 }
 
 // publishTarpGraphSnapshot runs under the final publication latch. The
@@ -268,6 +279,14 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 	}
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
+	if prepared.reuseGraphDescriptors {
+		if s.publicationFaultCount != 1 || !s.snapshotInstallFaulted || s.receiptCommitFaulted {
+			return publicationGapError()
+		}
+		if err := s.storageFault(); err != nil {
+			return err
+		}
+	}
 	var graphStage *graphcache.WholeStateInstall[string, *pb.Vertex]
 	if prepared.graph != nil {
 		s.runtime.configureCandidateOperationalPolicy(prepared.graph)
@@ -330,7 +349,11 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		clockStage.Commit()
 	})
 	if err == nil && graphStage == nil {
-		s.runtime.graph.StorageGenerationPublished()
+		if prepared.reuseGraphDescriptors {
+			s.runtime.graph.EquivalentStorageGenerationPublished()
+		} else {
+			s.runtime.graph.StorageGenerationPublished()
+		}
 	}
 	return err
 }
