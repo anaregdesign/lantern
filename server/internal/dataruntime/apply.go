@@ -259,7 +259,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		}
 		outcomes, err := s.applyVertexPutsAtCut([]graphcache.VertexItem[string, *pb.Vertex]{{
 			Key: v.GetKey(), Value: v, Expiration: prototime.Expiration(v.GetExpiration()),
-		}}, ts)
+		}}, ts, vertexLineage != 0)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
@@ -294,7 +294,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 				Expiration: prototime.Expiration(v.GetExpiration()),
 			})
 		}
-		outcomes, err := s.applyVertexPutsAtCut(items, ts)
+		outcomes, err := s.applyVertexPutsAtCut(items, ts, vertexLineage != 0)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
@@ -341,7 +341,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: ReplicatedPutVertex entry has no outcome"))
 			}
 		}
-		outcomes, err := s.applyVertexPutsAtCut(items, ts)
+		outcomes, err := s.applyVertexPutsAtCut(items, ts, vertexLineage != 0)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}

@@ -610,6 +610,48 @@ func TestPutVertexSearchPreparationRevalidatesClockRollback(t *testing.T) {
 	})
 }
 
+func TestApplyReplicatedLiveVertexPutUsesLockedExpiry(t *testing.T) {
+	c := NewGraphCache[string, string](time.Hour)
+	c.EnableSearchIndex(func(_ string, value string) search.Document {
+		return search.Text(value)
+	}, strings.Compare)
+	stamp := hlc.Timestamp{WallNs: 10}
+	c.PutVerticesWithExpirationHLC([]VertexItem[string, string]{{Key: "k", Value: "original"}}, stamp)
+	deadline := time.Now().Add(time.Hour) // Optimistic Search preparation still sees it live.
+	c.applicationClock = func() time.Time { return deadline }
+	item := VertexItem[string, string]{Key: "k", Value: "replacement", Expiration: deadline}
+	peer := hlc.Timestamp{WallNs: 20}
+	outcome, err := c.ApplyReplicatedLiveVertexPut(item, peer)
+	if outcome != PutOutcomeExpired || !errors.Is(err, ErrReplicatedVertexPutExpired) {
+		t.Fatalf("live-only application at exact expiry = %v/%v", outcome, err)
+	}
+	if got, found := c.GetVertex(item.Key); !found || got != "original" {
+		t.Fatalf("expired intent changed Vertex: %q/%t", got, found)
+	}
+	state := c.vertexCausalStateLocked(item.Key)
+	if state.watermark != stamp || state.barrier != (hlc.Timestamp{}) {
+		t.Fatalf("expired intent changed causal state: %+v", state)
+	}
+	if got := c.SearchVertices("original", 10, ""); len(got) != 1 || got[0].ID != item.Key {
+		t.Fatalf("expired intent changed the original Search document: %v", got)
+	}
+	if got := c.SearchVertices("replacement", 10, ""); len(got) != 0 || c.searchIndex.Health() != search.IndexHealthy {
+		t.Fatalf("expired intent changed Search: %v, health %v", got, c.searchIndex.Health())
+	}
+
+	// A live peer Put still follows ordinary replica convergence when
+	// the derived Search index is incomplete.
+	c.applicationClock = func() time.Time { return deadline.Add(-time.Nanosecond) }
+	c.searchIndex.MarkIncomplete()
+	outcome, err = c.ApplyReplicatedLiveVertexPut(item, peer)
+	if outcome != PutOutcomeAppliedAndLive || err != nil {
+		t.Fatalf("live peer Put under incomplete Search = %v/%v", outcome, err)
+	}
+	if got, found := c.GetVertex(item.Key); !found || got != "replacement" {
+		t.Fatalf("live peer Put did not converge: %q/%t", got, found)
+	}
+}
+
 func TestReplicatedOrderedVertexBarriersKeepSearchConsistent(t *testing.T) {
 	newCache := func() *GraphCache[string, string] {
 		c := NewGraphCache[string, string](time.Hour)

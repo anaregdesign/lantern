@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"errors"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -799,7 +800,7 @@ func (c *GraphCache[S, T]) deleteEdges(keys []EdgeKey[S], withOutcomes bool) (in
 // the replication apply path (#840) can fire its clamp-reject metric once per
 // rejected item with the same meaning the per-item loop had.
 func (c *GraphCache[S, T]) PutVerticesWithExpirationHLC(items []VertexItem[S, T], ts hlc.Timestamp) (rejected int) {
-	rejected, _ = c.putVerticesWithExpirationHLC(items, ts, false, nil, nil, nil)
+	rejected, _ = c.putVerticesWithExpirationHLC(items, ts, replicatedVertexPutHLC, nil, nil, nil)
 	return rejected
 }
 
@@ -807,28 +808,51 @@ func (c *GraphCache[S, T]) PutVerticesWithExpirationHLC(items []VertexItem[S, T]
 // path with one exact outcome per input.
 func (c *GraphCache[S, T]) PutVerticesWithExpirationHLCOutcomes(items []VertexItem[S, T], ts hlc.Timestamp) []PutOutcome {
 	outcomes := make([]PutOutcome, len(items))
-	_, _ = c.putVerticesWithExpirationHLC(items, ts, false, outcomes, nil, nil)
+	_, _ = c.putVerticesWithExpirationHLC(items, ts, replicatedVertexPutHLC, outcomes, nil, nil)
 	return outcomes
 }
 
 // PutVerticesWithExpirationHLCChecked is used for locally-originated writes:
 // unlike replication apply it rejects a budget overflow atomically.
 func (c *GraphCache[S, T]) PutVerticesWithExpirationHLCChecked(items []VertexItem[S, T], ts hlc.Timestamp) (rejected int, err error) {
-	return c.putVerticesWithExpirationHLC(items, ts, true, nil, nil, nil)
+	return c.putVerticesWithExpirationHLC(items, ts, checkedVertexPutHLC, nil, nil, nil)
 }
 
 // PutVerticesWithExpirationHLCOutcomesChecked is the strict local HLC path
 // with an exact, index-aligned result for every item.
 func (c *GraphCache[S, T]) PutVerticesWithExpirationHLCOutcomesChecked(items []VertexItem[S, T], ts hlc.Timestamp, admission *WriteAdmission) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	_, err := c.putVerticesWithExpirationHLC(items, ts, true, outcomes, nil, admission)
+	_, err := c.putVerticesWithExpirationHLC(items, ts, checkedVertexPutHLC, outcomes, nil, admission)
 	return outcomes, err
 }
 
-func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T], ts hlc.Timestamp, strict bool, outcomes []PutOutcome, readBefore vertexPreimageReader[S], admission *WriteAdmission) (rejected int, err error) {
+type vertexPutHLCMode uint8
+
+const (
+	replicatedVertexPutHLC vertexPutHLCMode = iota
+	checkedVertexPutHLC
+	replicatedLiveVertexPutHLC
+)
+
+// ErrReplicatedVertexPutExpired reports that an applied-view live-only Put
+// would install a barrier at the authoritative sample. No effect was applied.
+var ErrReplicatedVertexPutExpired = errors.New("graphcache: live-only Vertex Put expired at application")
+
+// ApplyReplicatedLiveVertexPut applies a singleton peer Put using its final
+// application sample and the already-applied graph. It leaves an expired
+// intent unapplied so its caller can retry the barrier on the ordinary path
+// after the intersecting WAL owner has finished. A superseded Put is a no-op.
+func (c *GraphCache[S, T]) ApplyReplicatedLiveVertexPut(item VertexItem[S, T], ts hlc.Timestamp) (PutOutcome, error) {
+	var outcomes [1]PutOutcome
+	_, err := c.putVerticesWithExpirationHLC([]VertexItem[S, T]{item}, ts, replicatedLiveVertexPutHLC, outcomes[:], nil, nil)
+	return outcomes[0], err
+}
+
+func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T], ts hlc.Timestamp, mode vertexPutHLCMode, outcomes []PutOutcome, readBefore vertexPreimageReader[S], admission *WriteAdmission) (rejected int, err error) {
 	if len(items) == 0 {
 		return 0, nil
 	}
+	strict := mode == checkedVertexPutHLC
 	preparation := c.newSearchPreparation(len(items))
 	for {
 		c.mu.Lock()
@@ -860,6 +884,13 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 		}
 		applicationTime := c.applicationTime()
 		accepted, rejected := c.planVertexPutsLocked(items, ts, before, applicationTime, outcomes)
+		if mode == replicatedLiveVertexPutHLC && outcomes[0] == PutOutcomeExpired {
+			if c.searchIndex != nil {
+				c.searchCommitMu.Unlock()
+			}
+			c.mu.Unlock()
+			return rejected, ErrReplicatedVertexPutExpired
+		}
 		if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxVertexEntries > 0 {
 			if err := c.checkVertexCausalCapacityLocked(vertexKeysAt(items, accepted)); err != nil {
 				if c.searchIndex != nil {

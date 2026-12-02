@@ -148,8 +148,8 @@ func newStagedGraphFirstVertexRuntime(t testing.TB, dir string) (*ServingRuntime
 }
 
 func TestStagedGraphFirstVertexRepairWithNewerPendingPeer(t *testing.T) {
-	t.Run("LocalRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, false, time.Time{}) })
-	t.Run("PeerRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, true, time.Time{}) })
+	t.Run("LocalRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, false, time.Time{}, false) })
+	t.Run("PeerRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, true, time.Time{}, false) })
 	for _, peerFirst := range []bool{false, true} {
 		name := "ElapsedLocalRepairsFirst"
 		if peerFirst {
@@ -157,13 +157,24 @@ func TestStagedGraphFirstVertexRepairWithNewerPendingPeer(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				checkExactVertexPutRepair(t, peerFirst, time.Now().Add(time.Second+789*time.Nanosecond))
+				checkExactVertexPutRepair(t, peerFirst, time.Now().Add(time.Second+789*time.Nanosecond), false)
+			})
+		})
+	}
+	for _, peerFirst := range []bool{false, true} {
+		name := "FinitePeerLocalRepairsFirst"
+		if peerFirst {
+			name = "FinitePeerRepairsFirst"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkExactVertexPutRepair(t, peerFirst, time.Time{}, true)
 			})
 		})
 	}
 }
 
-func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time) {
+func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time, finitePeer bool) {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -234,6 +245,11 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time)
 	// The complete HLC, including the NodeID tie-breaker, decides which
 	// publication can skip a newer selected row.
 	remote.Hlc.Logical = pending.mutation.Hlc.GetLogical()
+	var peerDeadline time.Time
+	if finitePeer {
+		peerDeadline = time.Now().Add(time.Second + 456*time.Nanosecond)
+		remote.GetOp().GetPutVertex().Vertex.Expiration = timestamppb.New(peerDeadline)
+	}
 	if err := s.ApplyMutation(ctx, remote); connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("failed peer publication = %v", err)
 	}
@@ -241,7 +257,8 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time)
 	if peerPending == nil {
 		t.Fatal("the peer Put was not queued")
 	}
-	if peerPut, ok := peerPending.walOp.(*graphPutEffectEnvelope); !ok || peerPut.ownedVertex == nil {
+	if peerPut, ok := peerPending.walOp.(*graphPutEffectEnvelope); !ok || peerPut.ownedVertex == nil ||
+		!peerPut.ownedVertex.expiration.Equal(peerDeadline) {
 		t.Fatal("the newer pending peer Put did not keep its own accepted postimage")
 	}
 	deleter := hlc.NodeID{8}
@@ -269,6 +286,8 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time)
 			var wantDeadline time.Time
 			if wantValue == "local" {
 				wantDeadline = deadline
+			} else if wantValue == "peer" {
+				wantDeadline = peerDeadline
 			}
 			if err != nil || found != (wantValue != "") ||
 				found && (stored.Value.GetString_() != wantValue || !stored.Expiration.Equal(wantDeadline)) {
@@ -314,15 +333,31 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time)
 	}
 
 	if peerFirst {
+		if finitePeer {
+			time.Sleep(time.Until(peerDeadline))
+		}
 		peerCanCommit = true
 		if err := s.ApplyMutation(ctx, remote); err != nil {
 			t.Fatal(err)
 		}
 		checkCut("peer", 0, 1)
 	}
-	out, err := s.PutVertex(ctx, local)
-	if err != nil || out.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET || !repaired {
-		t.Fatalf("retry = %v, %v, repaired=%t", out, err, repaired)
+	if finitePeer && peerFirst {
+		// The peer is already expired. Repair the older WAL without
+		// submitting a fresh conditional Put that could now succeed.
+		err := func() error {
+			gate := s.lockPublicationGate("test_vertex_repair", false)
+			defer gate.Unlock()
+			return s.prepareLocalMutationLocked()
+		}()
+		if err != nil || !repaired {
+			t.Fatalf("older owner repair = %v, repaired=%t", err, repaired)
+		}
+	} else {
+		out, err := s.PutVertex(ctx, local)
+		if err != nil || out.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET || !repaired {
+			t.Fatalf("retry = %v, %v, repaired=%t", out, err, repaired)
+		}
 	}
 	if s.pendingLocalMutation != nil {
 		t.Fatal("local repair remained pending")
@@ -337,6 +372,9 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time)
 		if applied, found := rt.graph.GetVertex(key); !found || applied.GetString_() != "peer" {
 			t.Fatalf("local repair released the newer pending payload: %v/%t", applied, found)
 		}
+		if finitePeer {
+			time.Sleep(time.Until(peerDeadline))
+		}
 		peerCanCommit = true
 		if err := s.ApplyMutation(ctx, remote); err != nil {
 			t.Fatal(err)
@@ -349,10 +387,28 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time)
 	if err := rt.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_, reopened := newStagedGraphFirstVertexRuntime(t, dir)
+	rt, reopened := newStagedGraphFirstVertexRuntime(t, dir)
+	if reopened.LocalSeq(origin) != 1 || reopened.LocalSeq(peer) != 1 {
+		t.Fatalf("reopened origins = %d/%d", reopened.LocalSeq(origin), reopened.LocalSeq(peer))
+	}
 	stored, err := reopened.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
-	if err != nil || stored.GetVertex().GetString_() != "peer" || reopened.LocalSeq(origin) != 1 || reopened.LocalSeq(peer) != 1 {
-		t.Fatalf("reopen = %v, %v", stored, err)
+	if !finitePeer {
+		if err != nil || stored.GetVertex().GetString_() != "peer" {
+			t.Fatalf("reopened Vertex = %v/%v", stored, err)
+		}
+		return
+	}
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("reopened elapsed peer Vertex = %v/%v", stored, err)
+	}
+	if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
+		if err != nil || !found || floor.HLC != hlcFromProto(remote.Hlc) || !floor.Expiration.IsZero() {
+			t.Fatalf("reclamation changed the peer's original HLC: %+v/%t/%v", floor, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -407,7 +463,7 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 				Key: key, Expiration: timestamppb.New(deadline),
 			}}},
 		}}
-		if err := executor.ApplyMutation(ctx, finitePeer); connect.CodeOf(err) != connect.CodeUnavailable {
+		if err := executor.ApplyMutation(ctx, finitePeer); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, graphcache.ErrReplicatedVertexPutExpired) {
 			t.Fatalf("elapsed finite peer intent = %v, want deferred before producing a barrier", err)
 		}
 		if queued := executor.pendingMutations[peer][1]; queued == nil || queued.applied || executor.LocalSeq(peer) != 0 {
@@ -468,6 +524,73 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 			}
 			if _, visible, err := rows.VertexAt(view.Rows(), key, deadline.Add(-time.Nanosecond)); err != nil || visible {
 				t.Fatalf("earlier wall reading resurrected a reclaimed Vertex: %t/%v", visible, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestExpiredPeerVertexOwnerRetriesThroughOrdinaryBarrier(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		rt, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+		stage := rt.tarp.stage
+		rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject first local WAL")}
+		rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+			return rejected
+		}
+		local := &pb.PutVertexRequest{IfAbsent: true, Vertex: &pb.Vertex{
+			Key: "k", Value: &pb.Vertex_String_{String_: "pending local"},
+		}}
+		_, err := executor.PutVertex(ctx, local)
+		rt.tarp.stage = stage
+		if connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, rejected) {
+			t.Fatalf("failed original Put = %v", err)
+		}
+		peer := hlc.NodeID{7}
+		deadline := time.Now().Add(time.Second)
+		stamp := newHLC(deadline.UnixNano(), peer)
+		write := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: stamp, Op: &pb.MutationOp{
+			Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
+				Key: "k", Expiration: timestamppb.New(deadline),
+			}}},
+		}}
+		time.Sleep(time.Until(deadline))
+		err = executor.ApplyMutation(ctx, write)
+		if connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, graphcache.ErrReplicatedVertexPutExpired) {
+			t.Fatalf("overlapping Put at expiry = %v", err)
+		}
+		queued := executor.pendingMutations[peer][1]
+		if queued == nil || queued.applied || queued.faulted || queued.walOp != nil || executor.LocalSeq(peer) != 0 ||
+			executor.publicationFaultCount != 1 {
+			t.Fatalf("expired Put changed pending state = %+v", queued)
+		}
+		if value, found := rt.graph.GetVertex("k"); !found || value.GetString_() != "pending local" ||
+			len(rt.graph.SnapshotCausalBarriers().Vertices) != 0 {
+			t.Fatalf("expired Put changed the graph: %v/%t", value, found)
+		}
+
+		out, err := executor.PutVertex(ctx, local)
+		if err != nil || out.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET ||
+			executor.LocalSeq(rt.clock.NodeID()) != 1 || executor.publicationFaultCount != 0 {
+			t.Fatalf("local owner's repair = %v/%v", out, err)
+		}
+		if err := executor.ApplyMutation(ctx, write); err != nil || executor.LocalSeq(peer) != 1 {
+			t.Fatalf("ordinary retry after local repair = %v, origin %d", err, executor.LocalSeq(peer))
+		}
+		rows, err := graphstorage.Rows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			if _, found, err := rows.GetVertexMetadata(snap, gen, "k"); err != nil || found {
+				t.Fatalf("expired retry retained a Vertex row: %t/%v", found, err)
+			}
+			floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "k"})
+			if err != nil || !found || floor.HLC != hlcFromProto(stamp) || !floor.Expiration.IsZero() {
+				t.Fatalf("expired retry lost its authoritative barrier: %+v/%t/%v", floor, found, err)
 			}
 			return nil
 		}); err != nil {

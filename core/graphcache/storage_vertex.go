@@ -30,7 +30,7 @@ func (c *GraphCache[S, T]) PutVerticesFromCommittedCut(ctx context.Context, item
 		_, _, err := c.putVerticesIfAbsentChecked(items, ts, true, nil, outcomes, readBefore, admission)
 		return outcomes, err
 	}
-	_, err := c.putVerticesWithExpirationHLC(items, ts, true, outcomes, readBefore, admission)
+	_, err := c.putVerticesWithExpirationHLC(items, ts, checkedVertexPutHLC, outcomes, readBefore, admission)
 	return outcomes, err
 }
 
@@ -39,7 +39,7 @@ func (c *GraphCache[S, T]) PutVerticesFromCommittedCut(ctx context.Context, item
 // search behavior. It requires the same clean write cut as a local Put.
 func (c *GraphCache[S, T]) ApplyVertexPutsFromCommittedCut(ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	_, err := c.putVerticesWithExpirationHLC(items, ts, false, outcomes, c.vertexPreimageReader(ctx, vertexItemKeys(items)), nil)
+	_, err := c.putVerticesWithExpirationHLC(items, ts, replicatedVertexPutHLC, outcomes, c.vertexPreimageReader(ctx, vertexItemKeys(items)), nil)
 	return outcomes, err
 }
 

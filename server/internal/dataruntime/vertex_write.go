@@ -45,7 +45,20 @@ func (s *Executor) putVertexBatchAtCut(items []graphcache.VertexItem[string, *pb
 	return s.mutations.PutVerticesWithExpirationHLCOutcomesChecked(items, ts, admission)
 }
 
-func (s *Executor) applyVertexPutsAtCut(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp) ([]graphcache.PutOutcome, error) {
+func (s *Executor) applyVertexPutsAtCut(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, overlapsVertexOwner bool) ([]graphcache.PutOutcome, error) {
+	if overlapsVertexOwner {
+		if len(items) != 1 {
+			return nil, errPendingVertexEndpointRepair
+		}
+		if !items[0].Expiration.IsZero() {
+			graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
+			if graph == nil || graph != s.runtime.graph {
+				return nil, errPendingVertexEndpointRepair
+			}
+			outcome, err := graph.ApplyReplicatedLiveVertexPut(items[0], ts)
+			return []graphcache.PutOutcome{outcome}, err
+		}
+	}
 	if graph := s.cleanStoredGraphLocked(); graph != nil {
 		return graph.ApplyVertexPutsFromCommittedCut(context.Background(), items, ts)
 	}
@@ -372,11 +385,10 @@ func (s *Executor) bindRejectedLocalVertexPut(ctx context.Context, effect *graph
 	return err
 }
 
-// pendingVertexPutLineage admits a strictly newer, permanent singleton peer
-// Put over the applied owner. Finite peer intents can become barriers at
-// application time. Older Put slots are already rejected by the stable
-// applied watermark. Local callers use accepted positions after staging, so
-// conditional no-ops leave the owner untouched.
+// pendingVertexPutLineage admits a strictly newer singleton peer Put over
+// the applied owner. The live-only lane decides finite expiry at application.
+// The applied watermark rejects older Put slots. Local callers use accepted
+// positions after staging, so conditional no-ops leave the owner untouched.
 func (s *Executor) pendingVertexPutLineage(m *pb.Mutation, peer bool) (uint64, error) {
 	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
 		return 0, nil
@@ -399,7 +411,7 @@ func (s *Executor) pendingVertexPutLineage(m *pb.Mutation, peer bool) (uint64, e
 		if !slices.Contains(keys.Vertices, owner.vertex.GetKey()) || vertexPut && stamp.Less(owner.stamp) {
 			return false
 		}
-		if !peer || intent == nil || intent.GetExpiration() != nil || intent.GetKey() != owner.vertex.GetKey() || !owner.stamp.Less(stamp) ||
+		if !peer || intent == nil || intent.GetKey() != owner.vertex.GetKey() || !owner.stamp.Less(stamp) ||
 			lineage != 0 && lineage != owner.lineage {
 			return true
 		}
