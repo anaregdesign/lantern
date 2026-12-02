@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -1024,11 +1025,23 @@ func TestGraphOnlyOverlappingAddOwnsExpiredRenewal(t *testing.T) {
 }
 
 func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
-	for _, deleteFirst := range []bool{false, true} {
-		t.Run(fmt.Sprintf("delete first=%t", deleteFirst), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		deleteFirst, survivor bool
+	}{
+		{name: "Add first with survivor", survivor: true},
+		{name: "Delete first with survivor", deleteFirst: true, survivor: true},
+		{name: "Add first with no survivor"},
+		{name: "Delete first with no survivor", deleteFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			rt, s := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+			dir := t.TempDir()
+			rt, s := newStagedGraphFirstVertexRuntime(t, dir)
 			s.WithTombstoneTTL(time.Hour)
+			if !tc.survivor {
+				graphcache.EnableStorageKeyPrefixIndex(rt.graph)
+			}
 			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
 			if _, err := s.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 2}}); err != nil {
 				t.Fatal(err)
@@ -1043,13 +1056,23 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 					}}}
 			}
 			kept := add(2, survivor, 3)
-			if err := s.ApplyMutation(ctx, kept); err != nil {
+			var keptFrontier uint64
+			effective := float32(9)
+			if tc.survivor {
+				if err := s.ApplyMutation(ctx, kept); err != nil {
+					t.Fatal(err)
+				}
+				effective, keptFrontier = 12, 1
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
 				t.Fatal(err)
 			}
+			defer func() { _ = old.Close() }()
 			original := add(0, older, 7)
 			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject WAL")}
-			restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 12, Accepted: true}}, rejected)
-			err := s.ApplyMutation(ctx, original)
+			restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: effective, Accepted: true}}, rejected)
+			err = s.ApplyMutation(ctx, original)
 			restore()
 			if !errors.Is(err, rejected) || s.LocalSeq(origins[0]) != 0 {
 				t.Fatalf("initial Add = %v, frontier=%d", err, s.LocalSeq(origins[0]))
@@ -1075,8 +1098,8 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 			if !errors.Is(err, rejected) || s.LocalSeq(origins[1]) != 0 || s.publicationFaultCount != 2 {
 				t.Fatalf("initial Delete = %v, frontier=%d faults=%d", err, s.LocalSeq(origins[1]), s.publicationFaultCount)
 			}
-			if weight, ok := rt.graph.GetWeight(key.Tail, key.Head); !ok || weight != 3 {
-				t.Fatalf("applied deletion = %g/%t, want only the newer survivor", weight, ok)
+			if weight, ok := rt.graph.GetWeight(key.Tail, key.Head); ok != tc.survivor || ok && weight != 3 || !ok && rt.graph.EdgeCount() != 0 {
+				t.Fatalf("applied deletion = %g/%t, applied topology=%d, want survivor=%t", weight, ok, rt.graph.EdgeCount(), tc.survivor)
 			}
 			var wal [2][]byte
 			for i := range wal {
@@ -1113,13 +1136,18 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 						found && (floor.HLC != hlcFromProto(deletion.Hlc) || !floor.Expiration.Equal(deadline)) {
 						t.Fatalf("original D4 bytes = %+v/%t/%v, want present=%t", floor, found, err, published[1])
 					}
+					if !tc.survivor && published[1] {
+						if err := rows.VerifyNoEdgeRows(ctx, snap, gen, key); err != nil {
+							t.Fatalf("terminal Delete retained graph rows: %v", err)
+						}
+					}
 					for _, claim := range []struct {
 						id      graphstore.SourceID
 						present bool
 						source  graphstore.Source
 					}{
 						{id: graphstore.SourceID{ContribID: older}, present: published[0] && !published[1], source: graphstore.Source{Weight: 7, HLC: hlcFromProto(original.Hlc)}},
-						{id: graphstore.SourceID{ContribID: survivor}, present: true, source: graphstore.Source{Weight: 3, HLC: hlcFromProto(kept.Hlc)}},
+						{id: graphstore.SourceID{ContribID: survivor}, present: tc.survivor, source: graphstore.Source{Weight: 3, HLC: hlcFromProto(kept.Hlc)}},
 					} {
 						got, found, err := rows.GetSource(snap, gen, key, claim.id)
 						if err != nil || found != claim.present || found && !got.Equal(claim.source) {
@@ -1151,30 +1179,144 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 						t.Fatalf("owner %d frontier=%d, want %d", i, got, want)
 					}
 				}
-				if s.publicationFaultCount != wantFaults || s.LocalSeq(origins[2]) != 1 {
+				if s.publicationFaultCount != wantFaults || s.LocalSeq(origins[2]) != keptFrontier {
 					t.Fatalf("repair changed unrelated frontier or fault count: survivor=%d faults=%d want=%d",
 						s.LocalSeq(origins[2]), s.publicationFaultCount, wantFaults)
 				}
 			}
 			order := [2]int{0, 1}
-			if deleteFirst {
+			if tc.deleteFirst {
 				order = [2]int{1, 0}
 			}
 			mutations := [2]*pb.Mutation{original, deletion}
 			var published [2]bool
 			check(published, -1)
+			if !tc.survivor {
+				checkDetachedEdgeThirdWrites(t, rt, s, key, original, deletion, kept, false)
+				check(published, -1)
+			}
 			for _, i := range order {
 				if err := s.ApplyMutation(ctx, mutations[i]); err != nil {
 					t.Fatalf("repair owner %d after its D4 deadline: %v", i, err)
 				}
 				published[i] = true
 				check(published, i)
+				if !tc.survivor && (!published[0] || !published[1]) {
+					checkDetachedEdgeThirdWrites(t, rt, s, key, original, deletion, kept, published[1])
+					check(published, -1)
+				}
 			}
-			got, err := s.GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head})
-			if err != nil || got.GetEdge().GetWeight() != 3 {
-				t.Fatalf("Edge after both repairs = %+v/%v, want only the newer survivor", got, err)
+			if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || !found {
+				t.Fatalf("old pinned Edge = present %t/%v", found, err)
+			}
+			if source, found, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{}); err != nil || !found || source.Weight != 2 {
+				t.Fatalf("old pinned reset Source = %+v/%t/%v", source, found, err)
+			}
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			edge := &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head}
+			got, err := s.GetEdge(ctx, edge)
+			if tc.survivor {
+				if err != nil || got.GetEdge().GetWeight() != 3 {
+					t.Fatalf("Edge after both repairs = %+v/%v, want the newer survivor", got, err)
+				}
+				return
+			}
+			if connect.CodeOf(err) != connect.CodeNotFound {
+				t.Fatalf("terminal Edge after both repairs = %+v/%v", got, err)
+			}
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				matches, err := rt.graph.MatchesCleanStorageGeneration(ctx, rows, view)
+				if err != nil || !matches {
+					t.Fatalf("completed terminal owners still block the clean cut: %t/%v", matches, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, s = newStagedGraphFirstVertexRuntime(t, dir)
+			if got, err := s.GetEdge(ctx, edge); connect.CodeOf(err) != connect.CodeNotFound || s.LocalSeq(origins[0]) != 1 || s.LocalSeq(origins[1]) != 1 {
+				t.Fatalf("terminal Edge reopened = %+v/%v, frontiers=%d/%d", got, err, s.LocalSeq(origins[0]), s.LocalSeq(origins[1]))
 			}
 		})
+	}
+}
+
+func checkDetachedEdgeThirdWrites(t *testing.T, rt *ServingRuntime, s *Executor, key graphstore.EdgeKey[string], original, deletion, peerAdd *pb.Mutation, deleteCommitted bool) {
+	t.Helper()
+	ctx := t.Context()
+	edge := &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 5}
+	wantBlocked := func(name string, err error) {
+		t.Helper()
+		if connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("%s on detached Edge = %v, want Unavailable", name, err)
+		}
+	}
+	_, err := s.AddEdge(ctx, &pb.AddEdgeRequest{Edge: edge})
+	wantBlocked("local Add", err)
+	_, err = s.PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge})
+	wantBlocked("local Put", err)
+	_, err = s.DeleteEdge(ctx, &pb.DeleteEdgeRequest{Tail: key.Tail, Head: key.Head})
+	wantBlocked("local Edge Delete", err)
+	_, err = s.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: key.Tail})
+	wantBlocked("local endpoint Delete", err)
+	_, err = s.DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{
+		Tail: key.Tail, Head: key.Head, ContribId: original.GetOp().GetAddEdge().GetContribId(),
+	})
+	wantBlocked("local contribution Delete", err)
+	prefix, err := s.DeleteEdgesByPrefix(ctx, &pb.DeleteEdgesByPrefixRequest{TailPrefix: key.Tail})
+	if deleteCommitted {
+		if err != nil || prefix.GetDeleted() != 0 {
+			t.Fatalf("prefix Delete after terminal rows were removed = %+v/%v", prefix, err)
+		}
+	} else {
+		wantBlocked("prefix Delete", err)
+	}
+	remotePut, remoteDelete := hlc.NodeID{0x41}, hlc.NodeID{0x42}
+	stamp := peerAdd.GetHlc().GetWallNs()
+	peerPut := &pb.Mutation{Origin: remotePut[:], Seq: 1, Hlc: newHLC(stamp+1, remotePut), Op: &pb.MutationOp{
+		NoEndpointCreation: true, Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: edge}},
+	}}
+	peerDelete := &pb.Mutation{Origin: remoteDelete[:], Seq: 1, Hlc: newHLC(stamp+2, remoteDelete),
+		TombstoneExpiration: timestamppb.New(time.Unix(0, stamp).Add(time.Hour / 2)), Op: &pb.MutationOp{
+			Op: &pb.MutationOp_DeleteEdge{DeleteEdge: &pb.DeleteEdgeRequest{Tail: key.Tail, Head: key.Head}},
+		}}
+	for _, peer := range []*pb.Mutation{peerAdd, peerPut, peerDelete} {
+		wantBlocked("new peer operation", s.ApplyMutation(ctx, peer))
+		if seq := s.LocalSeq(hlc.NodeID(peer.Origin)); seq != 0 {
+			t.Fatalf("third peer origin advanced to %d", seq)
+		}
+	}
+	initial := &initialTarpGraphSnapshot{header: &pb.SnapshotHeader{
+		CutoffHlc: peerAdd.GetHlc(),
+		CutoffSeqPerOrigin: map[string]uint64{
+			hex.EncodeToString(original.GetOrigin()): original.GetSeq(),
+			hex.EncodeToString(deletion.GetOrigin()): deletion.GetSeq(),
+		},
+	}}
+	finish, err := s.beginSnapshotInstallChecked(ctx, func() error { return nil }, initial)
+	if finish != nil {
+		_ = finish(false)
+	}
+	if finish != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("covering GraphOnly Snapshot on detached Edge = %v, want FailedPrecondition", err)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		matches, err := rt.graph.MatchesCleanStorageGeneration(ctx, rows, view)
+		if err != nil || matches {
+			t.Fatalf("detached Edge certified a clean generation: %t/%v", matches, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

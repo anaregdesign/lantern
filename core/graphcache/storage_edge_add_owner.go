@@ -272,6 +272,9 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 	var pending *pendingStoredEdgeReader[S, T]
 	var dirty bool
 	plan := &stagedEdgeAddPlan[S]{key: EdgeKey[S](key), before: before}
+	if store.detachedReset(key) != nil {
+		return nil, nil // The original Add/terminal Delete still owns this key.
+	}
 	if before == nil {
 		// An already accepted protected peer Add owns no Vertex rows,
 		// even when another pending Add created one of its endpoints.
@@ -585,6 +588,9 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 	snapshot, generation := view.Snapshot, view.Generation
 	bucket := c.edges.bucket(ownedBucket.key.Tail, ownedBucket.key.Head)
 	if bucket == nil {
+		bucket = o.storage.detachedReset(ownedBucket.key)
+	}
+	if bucket == nil {
 		return errStoredEdgeAddNeedsOwner
 	}
 	bucket.mu.Lock()
@@ -624,7 +630,7 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 		}
 	} else {
 		var err error
-		resetCommitted, err = pending.reset.verifyAddCut(view, ownedBucket.header)
+		resetCommitted, err = pending.reset.verifyAddCut(ctx, view, ownedBucket.header)
 		if err != nil {
 			return err
 		}
@@ -740,6 +746,9 @@ func (o *StoredEdgeAddOwner[S, T]) StoragePublished() {
 func (o *StoredEdgeAddOwner[S, T]) releaseBucket(key graphstore.EdgeKey[S]) {
 	bucket := o.cache.edges.bucket(key.Tail, key.Head)
 	if bucket == nil {
+		bucket = o.storage.detachedReset(key)
+	}
+	if bucket == nil {
 		return
 	}
 	bucket.mu.Lock()
@@ -767,6 +776,10 @@ func (o *StoredEdgeAddOwner[S, T]) releaseBucket(key graphstore.EdgeKey[S]) {
 	}
 	if len(next.sources) != 0 || next.resetPending {
 		bucket.reader = &next
+		return
+	}
+	if pending.reset != nil && pending.reset.effect.removeHeader {
+		o.storage.releaseDetachedReset(key, bucket)
 		return
 	}
 	bucket.reader = pending.base

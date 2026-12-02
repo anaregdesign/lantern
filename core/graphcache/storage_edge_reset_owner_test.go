@@ -107,7 +107,7 @@ func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 						t.Helper()
 						if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 							return storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
-								if _, err := owner.verifyAddCut(view, header); err != nil {
+								if _, err := owner.verifyAddCut(ctx, view, header); err != nil {
 									return err
 								}
 								return rows.ReplaceSource(w, gen, key, pending.ID, nil, &pending.Source)
@@ -120,7 +120,7 @@ func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 						t.Helper()
 						if err := db.WithReadView(func(view *graphstore.ReadView) error {
 							gen, snap := view.Generation, view.Snapshot
-							expected := ownedEdgeResetCut{header: header, reset: storedResetSource{row: baseline, present: true}}
+							expected := ownedEdgeResetCut{present: true, header: header, reset: storedResetSource{row: baseline, present: true}}
 							if resetCommitted {
 								expected.reset = storedResetSource{}
 								switch tc.op {
@@ -223,7 +223,7 @@ func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 							t.Fatalf("changed reset bytes at the same header admitted: %v", err)
 						}
 						if err := db.WithReadView(func(view *graphstore.ReadView) error {
-							_, err := owner.verifyAddCut(view, header)
+							_, err := owner.verifyAddCut(ctx, view, header)
 							return err
 						}); !errors.Is(err, graphstore.ErrInvalidRow) {
 							t.Fatalf("Add adopted unrelated same-HLC header: %v", err)
@@ -233,6 +233,114 @@ func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStoredEdgeTerminalDeleteRequiresExactAbsenceAndD4(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	floor := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}
+	header := graphstore.Edge{HLC: hlc.Timestamp{WallNs: 1}}
+	initial := graphstore.Source{HLC: header.HLC, Weight: 2}
+	newID := graphstore.SourceID{ContribID: ContribID{1}}
+	newer := graphstore.Source{HLC: hlc.Timestamp{WallNs: 3}, Weight: 5}
+	cutoff := hlc.Timestamp{WallNs: 2}
+	now := time.Unix(100, 0)
+	deadline := now.Add(time.Second)
+	apply := func(stage func(uint64, *tarp.Snapshot, graphstore.Writer) error) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, stage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return errors.Join(putTestResetEdge(rows, writer, gen, key, header, initial), rows.MarkSourceOrder(writer, gen))
+	})
+	base := &storedEdgeReader[string, string]{store: &storageResidency[string, string]{rows: rows, db: db}, key: key}
+	prepare := func() *StoredEdgeResetOwner[string, string] {
+		t.Helper()
+		var owner *StoredEdgeResetOwner[string, string]
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			var err error
+			owner, err = prepareStoredEdgeResetOwner(ctx, base, view, storedReset{dropThrough: cutoff}, deleteWrite, now, deadline)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return owner
+	}
+	apply(func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return rows.PutFloor(writer, gen, floor, graphstore.Floor{HLC: newer.HLC, Expiration: now})
+	})
+	if owner := prepare(); owner != nil {
+		t.Fatal("terminal Delete can reproduce absence with an unrelated expired D4")
+	}
+	apply(func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return rows.DeleteFloor(writer, gen, floor)
+	})
+	owner := prepare()
+	if owner == nil || !owner.effect.removeHeader {
+		t.Fatal("missing terminal owner")
+	}
+	putForeign := func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return rows.ReplaceSource(writer, gen, key, newID, nil, &newer)
+	}
+	removeForeign := func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return rows.ReplaceSource(writer, gen, key, newID, &newer, nil)
+	}
+	write := func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+		return owner.StoreRows(ctx, rows, snap, writer, gen, StorageKeys[string]{})
+	}
+	apply(putForeign)
+	if err := db.UpdateRows(ctx, write); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("terminal Delete consumed an unexpected survivor: %v", err)
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		for _, want := range []graphstore.SourceEntry{{Source: initial}, {ID: newID, Source: newer}} {
+			got, found, err := rows.GetSource(snap, gen, key, want.ID)
+			if err != nil || !found || !got.Equal(want.Source) {
+				t.Fatalf("refused Delete changed Source %v: %+v/%t/%v", want.ID, got, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	apply(removeForeign)
+	apply(write)
+	checkWitness := func(want bool) {
+		t.Helper()
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			committed, err := owner.verifyAddCut(ctx, view, header)
+			if want && (err != nil || !committed) || !want && !errors.Is(err, graphstore.ErrInvalidRow) {
+				t.Fatalf("scope proof = %t/%v, want exact absent after-cut=%t", committed, err, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkWitness(true)
+	apply(putForeign) // Same-lineage D4 survives, but there is now an orphan Source.
+	checkWitness(false)
+	apply(removeForeign)
+	checkWitness(true)
+	apply(func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return rows.PutFloor(writer, gen, floor, graphstore.Floor{HLC: cutoff, Expiration: deadline.Add(time.Second)})
+	})
+	checkWitness(false)
 }
 
 func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
@@ -383,7 +491,7 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 					if addOwner == nil || addOwner.RequiresIsolatedStorage() {
 						t.Fatal("original Add did not supply an unarmed owner")
 					}
-					if mode.op != resetWrite {
+					if mode.op == barrierWrite || mode.op == deleteWrite && !mode.masksAdd {
 						if owner, err := apply(keep.HLC); err != nil || owner != nil {
 							t.Fatalf("reset without a committed survivor returned %v/%v", owner, err)
 						}
