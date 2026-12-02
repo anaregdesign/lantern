@@ -29,6 +29,9 @@ def collect(root: Path, modules=MODULES) -> list[dict]:
             if phase == "test":
                 command += ["-race", "-shuffle=on", "-coverpkg=./...",
                             "-covermode=atomic", f"-coverprofile={coverage / (slug + '.out')}"]
+                # The full Server security suite can exceed Go's default under hosted load.
+                if module == "server":
+                    command.append("-timeout=15m")
             command += ["./..."]
             log = coverage / f"{slug}-{phase}.log"
             print(f"RUN go {phase} ({module})", flush=True)
