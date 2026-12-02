@@ -263,7 +263,19 @@ func testTarpGraphSnapshotReusesVertexDescriptors(t *testing.T, withEdge bool) {
 	if _, err := producer.PutVertex(ctx, update); err != nil {
 		t.Fatal(err)
 	}
-	install(capture(), false)
+	if err := target.GraphStore().WithReadView(func(old *graphstore.ReadView) error {
+		install(capture(), true)
+		pinned, found, err := rows.GetVertex(old.Snapshot, old.Generation, "tail")
+		if err != nil || !found || !pinned.Expiration.Equal(seedExpiration.AsTime()) || pinned.Value.GetString_() != "replacement value" {
+			t.Fatalf("old pin after TTL renewal = %+v/%t/%v", pinned, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: "tail"}); err != nil || !proto.Equal(got.GetVertex(), update.Vertex) {
+		t.Fatalf("selected TTL renewal = %v/%v, want %v", got, err, update.Vertex)
+	}
 	compareOracle()
 	if _, err := producer.PutVertex(ctx, put("new", "new graph content")); err != nil {
 		t.Fatal(err)

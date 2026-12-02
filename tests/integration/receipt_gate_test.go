@@ -7505,13 +7505,18 @@ func TestDurableReceiptSnapshotSignedWireReplacedVertexProjection(t *testing.T) 
 	t.Run("same expiration", func(t *testing.T) {
 		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true})
 	})
-	t.Run("changed expiration fallback", func(t *testing.T) {
+	t.Run("renewed expiration", func(t *testing.T) {
 		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true, changeExpiration: true})
 	})
 }
 
 func TestDurableReceiptSnapshotSignedWireReusesMixedVertexAndSourceProjection(t *testing.T) {
-	testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true, appendSources: true})
+	t.Run("same expiration", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true, appendSources: true})
+	})
+	t.Run("renewed expiration", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true, changeExpiration: true, appendSources: true})
+	})
 }
 
 type receiptSnapshotGraphChange struct {
@@ -7768,7 +7773,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if projected == nil || projected == target.runtime.GraphCache() {
 		t.Fatal("signed Snapshot did not configure a separate candidate")
 	}
-	if change.finiteSource || change.changeExpiration {
+	if change.finiteSource {
 		wantEdges := 0
 		if change.appendSources {
 			wantEdges = 1

@@ -5,17 +5,38 @@ import (
 	"context"
 	"encoding/binary"
 	"iter"
+	"slices"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
+const (
+	maxSnapshotVertexExpirationChanges  = 512
+	maxSnapshotVertexExpirationKeyBytes = 4 << 20
+)
+
+// GraphVertexReplacement proves unchanged descriptor membership, with a
+// bounded plan for live expiration changes on existing keys.
+type GraphVertexReplacement[K comparable] struct {
+	expirations []cache.ColdExpirationChange[K]
+}
+
+// ExpirationChanges returns nil when the current deadlines can be kept.
+func (r *GraphVertexReplacement[K]) ExpirationChanges() iter.Seq[cache.ColdExpirationChange[K]] {
+	if len(r.expirations) == 0 {
+		return nil
+	}
+	return slices.Values(r.expirations)
+}
+
 // CompareGraphVertexReplacementShape compares cuts borrowed from InspectBase.
 // The caller must supply a verified hidden graph normalized at the application
-// time. Vertex payloads and nonzero HLCs may change. Vertex identities, deadlines,
-// clock membership, and all other Graph record keys and values must stay exact.
-func (r *Rows[K, V]) CompareGraphVertexReplacementShape(ctx context.Context, active, staged GenerationRows, at time.Time) (bool, error) {
+// time. Vertex identities, liveness, clock membership and all other Graph
+// records must stay exact. A nil plan leaves ordinary recovery available.
+func (r *Rows[K, V]) CompareGraphVertexReplacementShape(ctx context.Context, active, staged GenerationRows, at time.Time) (*GraphVertexReplacement[K], error) {
 	return r.compareGraphVertexReplacementShape(ctx, active, staged, at, nil)
 }
 
@@ -24,58 +45,81 @@ func (r *Rows[K, V]) CompareGraphVertexReplacementShape(ctx context.Context, act
 // protected Edge provenance and certify the active projection independently.
 func (r *Rows[K, V]) CompareGraphVertexReplacementWithSourceAppends(
 	ctx context.Context, active, staged GenerationRows, at time.Time,
-) (map[EdgeKey[K]]int, bool, error) {
+) (map[EdgeKey[K]]int, *GraphVertexReplacement[K], error) {
 	// The comparison checks cut validity before the insertion proof uses ID.
 	if staged.generationCut == nil {
-		return nil, false, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
-	return r.compareWithGraphSourceAppends(staged.ID(), func(inserts *GraphSourceInsertions) (bool, error) {
-		return r.compareGraphVertexReplacementShape(ctx, active, staged, at, inserts)
+	var plan *GraphVertexReplacement[K]
+	counts, matched, err := r.compareWithGraphSourceAppends(staged.ID(), func(inserts *GraphSourceInsertions) (bool, error) {
+		var err error
+		plan, err = r.compareGraphVertexReplacementShape(ctx, active, staged, at, inserts)
+		return plan != nil, err
 	})
+	if !matched || err != nil {
+		return nil, nil, err
+	}
+	return counts, plan, nil
 }
 
 func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 	ctx context.Context, active, staged GenerationRows, at time.Time, inserts *GraphSourceInsertions,
-) (bool, error) {
+) (*GraphVertexReplacement[K], error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return nil, err
 	}
 	if at.IsZero() || active.generationCut == nil || staged.generationCut == nil ||
 		active.snapshot == nil || active.snapshot != staged.snapshot || active.generation == staged.generation ||
 		active.hidden || !staged.hidden {
-		return false, nil
+		return nil, nil
 	}
+	var plan GraphVertexReplacement[K]
+	var expirationKeyBytes int
 	next, stop := iter.Pull2(r.verifiedVertexRecords(ctx, staged.snapshot, staged.generation))
 	defer stop()
 	for old, err := range r.verifiedVertexRecords(ctx, active.snapshot, active.generation) {
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		replacement, err, more := next()
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if !more || !bytes.Equal(old.encodedKey, replacement.encodedKey) {
-			return false, ctx.Err()
+			return nil, ctx.Err()
 		}
 		before, after := old.entry.Vertex, replacement.entry.Vertex
-		if !before.Expiration.Equal(after.Expiration) ||
-			(!after.Expiration.IsZero() && !after.Expiration.After(at)) ||
+		if !cache.IsLiveAt(before.Expiration, at) || !cache.IsLiveAt(after.Expiration, at) ||
 			(before.HLC == (hlc.Timestamp{})) != (after.HLC == (hlc.Timestamp{})) {
-			return false, ctx.Err()
+			return nil, ctx.Err()
 		}
-		if !bytes.Equal(before.Value, after.Value) {
+		expirationChanged := !before.Expiration.Equal(after.Expiration)
+		if expirationChanged {
+			keyBytes := len(replacement.encodedKey)
+			if len(plan.expirations) == maxSnapshotVertexExpirationChanges || keyBytes > maxSnapshotVertexExpirationKeyBytes-expirationKeyBytes {
+				return nil, ctx.Err()
+			}
+			expirationKeyBytes += keyBytes
+			plan.expirations = append(plan.expirations, cache.ColdExpirationChange[K]{
+				Key: replacement.entry.Key, Before: before.Expiration, After: after.Expiration,
+			})
+		}
+		if expirationChanged || !bytes.Equal(before.Value, after.Value) {
 			if _, err := r.decodeVertexValue(replacement.entry.Key, after.Expiration, after.Value); err != nil {
-				return false, err
+				return nil, err
 			}
 		}
 	}
 	if _, err, more := next(); err != nil {
-		return false, err
+		return nil, err
 	} else if more {
-		return false, ctx.Err()
+		return nil, ctx.Err()
 	}
-	return compareGraphRecords(ctx, staged.nonVertexGraphRecords(ctx), active.nonVertexGraphRecords(ctx), inserts, nil)
+	matched, err := compareGraphRecords(ctx, staged.nonVertexGraphRecords(ctx), active.nonVertexGraphRecords(ctx), inserts, nil)
+	if !matched || err != nil {
+		return nil, err
+	}
+	return &plan, nil
 }
 
 // The Vertex and metadata ranges were already verified as pairs. Visit the

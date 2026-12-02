@@ -494,12 +494,14 @@ func testWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T, repl
 		t.Fatal(err)
 	}
 	var appended *SnapshotAddedSourceReuse[string, string]
+	var replacement *graphstore.GraphVertexReplacement[string]
 	if err := target.InspectBase(ctx, func(base *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		var counts map[graphstore.EdgeKey[string]]int
 		var exact bool
 		var err error
 		if replaceVertex {
-			counts, exact, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, base.Rows(), staged, time.Now())
+			counts, replacement, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, base.Rows(), staged, time.Now())
+			exact = replacement != nil
 		} else {
 			counts, exact, err = rows.CompareGraphSourceAppends(ctx, staged, base.Rows())
 		}
@@ -514,11 +516,13 @@ func testWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T, repl
 
 	start := func() *WholeStateInstall[string, string] {
 		t.Helper()
-		begin := live.BeginStorageGenerationInstallWithSourceAppends
+		var stage *WholeStateInstall[string, string]
+		var err error
 		if replaceVertex {
-			begin = live.BeginVertexReplacementStorageGenerationInstallWithSourceAppends
+			stage, err = live.BeginVertexReplacementStorageGenerationInstall(configured, base, replacement, appended)
+		} else {
+			stage, err = live.BeginStorageGenerationInstallWithSourceAppends(configured, base, appended)
 		}
-		stage, err := begin(configured, base, appended)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -717,7 +721,7 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	at := time.Now().UTC()
 	deadline := at.Add(time.Hour)
 	old := graphstore.Vertex[string]{Value: "old", Expiration: deadline, HLC: hlc.Timestamp{WallNs: 1}}
-	replacement := graphstore.Vertex[string]{Value: "new", Expiration: deadline, HLC: hlc.Timestamp{WallNs: 2}}
+	replacement := graphstore.Vertex[string]{Value: "new", Expiration: deadline.Add(time.Hour), HLC: hlc.Timestamp{WallNs: 2}}
 	write := func(gen uint64, w graphstore.Writer, row graphstore.Vertex[string]) error {
 		return errors.Join(rows.PutVertex(w, gen, "stamped", row),
 			rows.PutVertex(w, gen, "zero", graphstore.Vertex[string]{Value: "implicit"}),
@@ -757,14 +761,15 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	// An identical warm zero-HLC value can prove exact equality, but could mask
 	// an adopted payload change even with no resident watermark.
 	graph.vertices.UpsertWithExpiration("zero", "implicit", time.Time{})
-	if stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, certify(false)); stage != nil || err == nil {
+	shape := new(graphstore.GraphVertexReplacement[string])
+	if stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, certify(false), shape, nil); stage != nil || err == nil {
 		t.Fatalf("warm replacement stage = %v/%v", stage, err)
 	}
 	graph.vertices.ReleaseValue("zero")
 	base := certify(true)
 	graph.vertexHLC = map[string]hlc.Timestamp{"stamped": old.HLC}
 	certify(false)
-	if stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, base); stage != nil || !errors.Is(err, graphstore.ErrGenerationChanged) {
+	if stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, base, shape, nil); stage != nil || !errors.Is(err, graphstore.ErrGenerationChanged) {
 		t.Fatalf("drifted replacement stage = %v/%v", stage, err)
 	}
 	graph.vertexHLC = nil
@@ -785,18 +790,63 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 		t.Fatal(err)
 	}
 	if err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
-		matched, err := rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
-		if !matched || !base.CanReuseVertexReplacementDescriptors(active) {
-			t.Fatalf("staged replacement proof = %t/%v", matched, err)
+		var err error
+		shape, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
+		if shape == nil || shape.ExpirationChanges() == nil || !base.CanReuseVertexReplacementDescriptors(active) {
+			t.Fatalf("staged replacement proof = %v/%v", shape, err)
 		}
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, base)
-	if err != nil {
+	driftedDeadline := deadline.Add(time.Nanosecond)
+	descriptors.UpsertWithExpiration("stamped", old.Value, driftedDeadline)
+	descriptors.ReleaseValue("stamped")
+	if stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, base, shape, nil); stage != nil || !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("drifted deadline stage = %v/%v", stage, err)
+	}
+	descriptors.UpsertWithExpiration("stamped", old.Value, deadline)
+	descriptors.ReleaseValue("stamped")
+	begin := func() *WholeStateInstall[string, string] {
+		t.Helper()
+		stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, base, shape, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stage
+	}
+	checkOldExpiry := func() {
+		t.Helper()
+		if _, expiry, found, cold := descriptors.PeekResident("stamped"); !found || !cold || !expiry.Equal(deadline) {
+			t.Fatalf("unselected resident deadline = %v/%t/%t", expiry, found, cold)
+		}
+	}
+	stage := begin()
+	defer stage.Abort()
+	stage.Commit()
+	checkOldExpiry()
+
+	stage = begin()
+	defer stage.Abort()
+	refused := errors.New("test: reject Vertex deadline selector")
+	err = target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error {
+		checkOldExpiry()
+		return refused
+	})
+	stage.Abort()
+	if !errors.Is(err, refused) {
+		t.Fatalf("selector refusal = %v", err)
+	}
+	checkOldExpiry()
+	if err := db.WithReadView(func(current *graphstore.ReadView) error {
+		if current.Generation != view.Generation || current.Revision != view.Revision {
+			t.Fatal("selector refusal advanced the active cut")
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
+	stage = begin()
 	defer stage.Abort()
 	if err := target.Publish(ctx, nil); err != nil {
 		t.Fatal(err)
@@ -804,6 +854,12 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	stage.CommitStorageGeneration()
 	if got, found, err := graph.ReadVertex("stamped"); got != replacement.Value || !found || err != nil || graph.vertices != descriptors {
 		t.Fatalf("selected cold value and descriptor identity = %q/%t/%v/%t", got, found, err, graph.vertices == descriptors)
+	}
+	if value, live, err := descriptors.GetAtChecked("stamped", deadline); err != nil || !live || value != replacement.Value {
+		t.Fatalf("renewed Vertex at its previous deadline = %q/%t/%v", value, live, err)
+	}
+	if descriptors.HasAt("stamped", replacement.Expiration) {
+		t.Fatal("renewed Vertex survived its replacement deadline")
 	}
 	if graph.CausalMetadataStats() != oldCausalUsage {
 		t.Fatal("a same-shape replacement changed causal usage")
