@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/search"
@@ -50,7 +51,23 @@ func selectTarpSearchBase(ctx context.Context, graph *graphstore.DB, derived *ta
 	return selectTarpSearchBaseWithRetry(ctx, graph, derived, ref, nil, analyzer, scorer, maxBytes, maxKeys, options...)
 }
 
+// The committed advance can finish during shutdown under a detached context.
+// Its timer may notify later than the original one, so the absolute deadline
+// also gates selector admission.
+func tarpSearchSelectorContextError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, ref tarpSearchBaseRef, retry *tarpSearchAdvanceSelection, analyzer search.Analyzer, scorer search.Scorer, maxBytes, maxKeys int, options ...search.IndexOption) error {
+	if err := tarpSearchSelectorContextError(ctx); err != nil {
+		return err
+	}
 	if ref.ID == 0 || ref.Source.Watermark.IsZero() || ref.Source.Digest == ([32]byte{}) {
 		return errTarpSearchCut
 	}
@@ -72,6 +89,9 @@ func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, de
 		return errTarpSearchCut
 	}
 	return graph.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		if err := tarpSearchSelectorContextError(ctx); err != nil {
+			return err
+		}
 		var alreadySelected bool
 		if retry != nil {
 			var err error
@@ -92,7 +112,7 @@ func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, de
 		}); err != nil {
 			return err
 		}
-		if err := ctx.Err(); err != nil {
+		if err := tarpSearchSelectorContextError(ctx); err != nil {
 			return err
 		}
 		if !alreadySelected {

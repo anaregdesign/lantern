@@ -28,6 +28,17 @@ func TestTarpSearchGracefulCloseFinishesOnlyCommittedAdvance(t *testing.T) {
 	})
 }
 
+// The selector's timer may still be waiting to deliver its deadline even
+// though the originating refresh timer has already notified its caller.
+type tarpSearchLateDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c tarpSearchLateDeadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
 func TestTarpSearchAdvanceDeadlineAfterDerivedCommit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -191,6 +202,16 @@ func TestTarpSearchAdvanceDeadlineAfterDerivedCommit(t *testing.T) {
 	}
 	if reader.badBase.Load() != nil || existingProjections.Load() != 0 {
 		t.Fatal("admission, rather than the next refresh, changed rebuild state")
+	}
+
+	deadline, _ := attempt.Deadline()
+	late := tarpSearchLateDeadlineContext{Context: ctx, deadline: deadline}
+	if late.Err() != nil {
+		t.Fatal("fixture must keep deadline notification pending")
+	}
+	if err := worker.refreshWithin(late, ctx); !errors.Is(err, context.DeadlineExceeded) ||
+		sample() != old || worker.advanceRetry != retry || reader.base.Load() != oldIndex {
+		t.Fatalf("elapsed but unnotified deadline changed the pending selector: %v", err)
 	}
 
 	if err := worker.refreshWithin(ctx, ctx); err != nil {
