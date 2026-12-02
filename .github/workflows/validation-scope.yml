@@ -9,6 +9,8 @@ on:
         value: ${{ jobs.select.outputs.node_required }}
       rust_required:
         value: ${{ jobs.select.outputs.rust_required }}
+      rust_macos_required:
+        value: ${{ jobs.select.outputs.rust_macos_required }}
       codeql_languages:
         value: ${{ jobs.select.outputs.codeql_languages }}
 
@@ -22,6 +24,7 @@ jobs:
       admin_required: ${{ steps.scope.outputs.admin_required }}
       node_required: ${{ steps.scope.outputs.node_required }}
       rust_required: ${{ steps.scope.outputs.rust_required }}
+      rust_macos_required: ${{ steps.scope.outputs.rust_macos_required }}
       codeql_languages: ${{ steps.scope.outputs.codeql_languages }}
     steps:
       - uses: actions/checkout@v7

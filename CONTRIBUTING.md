@@ -464,8 +464,9 @@ codegen with bundled `protoc`). Commit `Cargo.lock` for repository CI; the
 library archive builds without the Go workspace, root `proto/`, Buf, a system
 `protoc`, or a generator build script. `.github/workflows/rust-sdk.yml` checks
 codegen drift, formatting, warnings-denied Clippy, tests, example compilation,
-and warning-free docs on three routine lanes: Rust 1.88 on Linux,
-plus stable on Linux and macOS for affected ordinary source changes. Full Windows
+and warning-free docs on Rust 1.88 and stable on Linux for affected changes.
+The stable macOS lane runs for Rust, schema and owning workflow inputs, and
+when the input scope is unknown. Full Windows
 Rust compatibility runs on explicit `workflow_dispatch` and exact release source;
 MSRV remains represented on Linux. This schedules beta development coverage and
 does not claim every ordinary build is qualified on every platform.
@@ -476,7 +477,7 @@ listener/process ownership, native TLS roots/rejection and native value behavior
 Shared callers and generic native files count, not just `_windows` filenames.
 Selected tests must actually execute; empty/skipped selections fail. Unknown
 native impact selects coverage. Full native release conformance remains intact.
-Each selected full stable lane builds the production Go server/authfixture and runs the opt-in
+The selected stable Linux lane builds the production Go server/authfixture and runs the opt-in
 real-wire h2c/TLS/auth/CRUD/query suite, including failure paths. Locally,
 build the server from the root and run that suite from the crate:
 
