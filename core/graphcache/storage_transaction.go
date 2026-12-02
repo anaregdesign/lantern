@@ -29,6 +29,11 @@ func (tx *EdgeAddTransaction[S, T]) StoreRows(ctx context.Context, rows *graphst
 		return errStorageStageClosed
 	}
 	if tx.stage.storedAppend != nil {
+		if !tx.stage.overlapsStoredOwner && generation == tx.stage.storedAppend.generation {
+			if err := tx.stage.checkStoredAppendEndpointPreimages(ctx, rows, snapshot, generation); err != nil {
+				return err
+			}
+		}
 		if err := tx.stage.stageSourceAppend(ctx, rows, snapshot, batch, generation); err != nil {
 			return err
 		}

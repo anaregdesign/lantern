@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 )
@@ -263,7 +264,16 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		// vertices were already live, so the rollback journal covers every
 		// endpoint rather than only vertices that need revival.
 		vertexStage.dict.capture(c.dict, endpointKeys, len(endpointKeys))
-		clocks, err := c.coldVertexClocksLocked(touchedVertices, nil)
+		var clocks map[S]hlc.Timestamp
+		if stage.storedAppend == nil {
+			clocks, err = c.coldVertexClocksLocked(touchedVertices, nil)
+		} else {
+			clocks, err = stage.storedAppendEndpointClocks(vertexStage)
+			if graphFirst && errors.Is(err, graphstore.ErrGenerationChanged) {
+				unlockAll()
+				return nil, nil
+			}
+		}
 		if err != nil {
 			unlockAll()
 			return nil, err

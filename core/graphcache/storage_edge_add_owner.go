@@ -180,7 +180,8 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 		for _, key := range s.vertex.keys {
 			_, expiry, present, cold := s.cache.vertices.PeekResident(key)
 			floor, err := s.cache.appliedVertexBarrierFromCutLocked(view, key)
-			if !s.storedAppend.newEndpoints[key] || s.vertex.slots[key].present || !present || cold ||
+			before, observed := s.storedAppend.endpointPreimages[key]
+			if !observed || before.present || s.vertex.slots[key].present || !present || cold ||
 				!cache.IsLiveAt(expiry, s.storedAppend.appliedAt) || s.cache.vertexHLC[key] != (hlc.Timestamp{}) ||
 				err != nil || floor.HLC != (hlc.Timestamp{}) || s.cache.vertexTombstones[key].ts != (hlc.Timestamp{}) {
 				return

@@ -16,13 +16,19 @@ import (
 )
 
 type storedEdgeAppend[S comparable] struct {
-	generation   uint64
-	lineage      uint64
-	revision     uint64
-	appliedAt    time.Time
-	buckets      []*storedEdgeAppendBucket[S]
-	endpoints    map[S]bool
-	newEndpoints map[S]bool
+	generation uint64
+	lineage    uint64
+	revision   uint64
+	appliedAt  time.Time
+	buckets    []*storedEdgeAppendBucket[S]
+	endpoints  map[S]bool
+	// Only non-live endpoints can be changed by an implicit Add.
+	endpointPreimages map[S]storedEdgeEndpointBefore
+}
+
+type storedEdgeEndpointBefore struct {
+	meta    graphstore.VertexMetadata
+	present bool
 }
 
 type storedEdgeAppendBucket[S comparable] struct {
@@ -93,7 +99,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	}()
 	rows := c.storage.rows
 	var endpoints map[S]bool
-	var newEndpoints map[S]bool
+	var endpointPreimages map[S]storedEdgeEndpointBefore
 	readEndpoints := func(item EdgeItem[S], requireLive bool) error {
 		if endpoints == nil {
 			endpoints = make(map[S]bool)
@@ -107,11 +113,11 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				}
 				live = found && cache.IsLiveAt(metadata.Expiration, now)
 				endpoints[key] = live
-				if !found {
-					if newEndpoints == nil {
-						newEndpoints = make(map[S]bool)
+				if !live {
+					if endpointPreimages == nil {
+						endpointPreimages = make(map[S]storedEdgeEndpointBefore)
 					}
-					newEndpoints[key] = true
+					endpointPreimages[key] = storedEdgeEndpointBefore{meta: metadata, present: found}
 				}
 			}
 			if requireLive && !live {
@@ -265,7 +271,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	}
 	s.storedAppend = &storedEdgeAppend[S]{
 		generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
-		appliedAt: now, buckets: writeBuckets, endpoints: endpoints, newEndpoints: newEndpoints,
+		appliedAt: now, buckets: writeBuckets, endpoints: endpoints, endpointPreimages: endpointPreimages,
 	}
 	s.results = results
 	return nil
@@ -473,6 +479,53 @@ func (s *stagedEdgeAdd[S, T]) prepareStoredAppendBucket(key EdgeKey[S], committe
 	}
 	plan := &stagedEdgeAddPlan[S]{key: key, tailID: tailID, headID: headID, before: before}
 	return &storedEdgeAppendBucket[S]{plan: plan, header: header, present: true, summary: summary, mayExpire: mayExpire}, nil
+}
+
+// storedAppendEndpointClocks takes revival stamps from the same committed
+// cut that decided liveness. The existing undo slots must agree before
+// applying an endpoint postimage. A warm or detached applied slot can only
+// be planned by the ordinary applied-view route.
+func (s *stagedEdgeAdd[S, T]) storedAppendEndpointClocks(vertex *stagedVertexMutation[S, T]) (map[S]hlc.Timestamp, error) {
+	var clocks map[S]hlc.Timestamp
+	for _, key := range vertex.keys {
+		before, observed := s.storedAppend.endpointPreimages[key]
+		slot := vertex.slots[key]
+		if !observed || slot.cold && (!before.present || !slot.expiration.Equal(before.meta.Expiration)) {
+			return nil, s.cache.storage.fence(fmt.Errorf("%w: Edge Add endpoint differs from its selected preimage", graphstore.ErrInvalidRow))
+		}
+		if slot.present != before.present || slot.present && !slot.cold {
+			return nil, graphstore.ErrGenerationChanged
+		}
+		if before.meta.HLC != (hlc.Timestamp{}) {
+			if clocks == nil {
+				clocks = make(map[S]hlc.Timestamp)
+			}
+			clocks[key] = before.meta.HLC
+		}
+	}
+	return clocks, nil
+}
+
+// The writer borrows a later physical revision if unrelated service rows
+// advanced the store. A changed endpoint cannot authorize replaying the
+// old implicit Vertex postimage onto that cut.
+func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointPreimages(
+	ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, gen uint64,
+) error {
+	for _, key := range s.vertex.keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		before := s.storedAppend.endpointPreimages[key]
+		meta, found, err := rows.GetVertexMetadata(snap, gen, key)
+		if err != nil {
+			return s.cache.storage.fence(err)
+		}
+		if found != before.present || found && (meta.HLC != before.meta.HLC || !meta.Expiration.Equal(before.meta.Expiration)) {
+			return s.cache.storage.fence(fmt.Errorf("%w: Edge Add endpoint changed before publication", graphstore.ErrInvalidRow))
+		}
+	}
+	return nil
 }
 
 // The service publication gate keeps graph rows stable while Search may
