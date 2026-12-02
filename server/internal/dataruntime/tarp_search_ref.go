@@ -71,6 +71,9 @@ func selectTarpSearchBase(ctx context.Context, graph *graphstore.DB, derived *ta
 		}); err != nil {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		batch.Put(tarpServiceKey(gen, tarpSearchBase), encoded)
 		return nil
 	})

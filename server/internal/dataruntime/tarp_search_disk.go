@@ -360,7 +360,16 @@ func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphsto
 		if err != nil {
 			return err
 		}
-		if err := selectTarpSearchBase(ctx, graph, derived, ref, analyzer, scorer, reader.maxChangeBytes, reader.maxChangeKeys, opts...); err != nil {
+		selectionCtx := ctx
+		if deadline, ok := ctx.Deadline(); current != index && ok {
+			// The committed footer has superseded the selected one. The
+			// owned refresh can finish the selector during shutdown within
+			// its original deadline. Close joins it before closing either DB.
+			var cancel context.CancelFunc
+			selectionCtx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline)
+			defer cancel()
+		}
+		if err := selectTarpSearchBase(selectionCtx, graph, derived, ref, analyzer, scorer, reader.maxChangeBytes, reader.maxChangeKeys, opts...); err != nil {
 			return err
 		}
 		reader.base.Store(current)
