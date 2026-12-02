@@ -405,8 +405,7 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		case vertexWrite != nil:
 			owner := vertexWrite.owner
 			if owner.absence != nil {
-				owner.absence.StorageVerticesPublished(keys)
-				break
+				owner.absence.StorageVerticesPublished(graphcache.StorageKeys[string]{Vertices: vertexWrite.terminal})
 			}
 			for _, i := range vertexWrite.wrote {
 				item := owner.items[i]

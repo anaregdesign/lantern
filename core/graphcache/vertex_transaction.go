@@ -285,7 +285,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		}
 		pendingStage = stage
 		var terminal *storedVertexTerminalPreimage
-		if capture != nil && allTerminalVertexPuts(applied, outcomes) {
+		if capture != nil && hasTerminalVertexPut(applied, outcomes) {
 			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts})
 		}
 		stage.applyPutLocked(items, applied, outcomes, ts, before)
@@ -307,13 +307,13 @@ func (c *GraphCache[S, T]) beginVertexPut(
 	}
 }
 
-func allTerminalVertexPuts(applied []int, outcomes []PutOutcome) bool {
+func hasTerminalVertexPut(applied []int, outcomes []PutOutcome) bool {
 	for _, index := range applied {
-		if outcomes[index] != PutOutcomeExpired {
-			return false
+		if outcomes[index] == PutOutcomeExpired {
+			return true
 		}
 	}
-	return len(applied) != 0
+	return false
 }
 
 func (c *GraphCache[S, T]) planStagedVertexPutLocked(

@@ -92,10 +92,11 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 					t.Fatal(err)
 				}
 				defer tx.Abort()
-				if owner, err := tx.OwnRejectedBarriers(ctx, keys.Vertices, before.HLC); owner != nil || err != nil {
+				effects := []VertexItem[string, string]{{Key: key, CausalBarrier: true}}
+				if _, owner, err := tx.OwnRejectedPutEffects(ctx, effects, before.HLC, nil); owner != nil || err != nil {
 					t.Fatalf("an older D3 acquired ownership: %v/%v", owner, err)
 				}
-				owner, err = tx.OwnRejectedBarriers(ctx, keys.Vertices, stamp)
+				_, owner, err = tx.OwnRejectedPutEffects(ctx, effects, stamp, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
