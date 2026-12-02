@@ -390,7 +390,10 @@ func (s *VertexGraphSnapshot[S, T]) Edge(
 			s.batch.Check(s.rows.ReplaceSource(s.batch, gen, edge, id, nil, &row))
 			if s.batch.Err() == nil {
 				if id.IsReset() {
-					s.recordProtectedReset(edge, row, noEndpointCreation && original.present)
+					// A wire barrier may already have retired this bucket in
+					// the hidden generation. The reset proof checks the original
+					// bucket against the reserved active cut instead.
+					s.recordProtectedReset(edge, row, noEndpointCreation)
 				}
 				s.recordAddedSource(edge, graphstore.SourceEntry{ID: id, Source: row}, noEndpointCreation, original.present)
 			}

@@ -3708,7 +3708,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer old.Close()
+			defer func() { _ = old.Close() }()
 			rows, err := graphstorage.Rows()
 			if err != nil {
 				t.Fatal(err)
@@ -3720,13 +3720,20 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				t.Fatal(err)
 			}
 			var edge *pb.SnapshotEdge
+			var barrier *pb.SnapshotEdgeCausalBarrier
 			for _, frame := range sink.frames {
 				if row := frame.GetEdge(); row != nil {
 					edge = row
 				}
+				if floor := frame.GetEdgeCausalBarrier(); floor != nil {
+					barrier = floor
+				}
 			}
 			if edge == nil || !edge.GetNoEndpointCreation() || len(edge.GetContributions()) != 1 {
 				t.Fatalf("sender did not seal one protected Reset: %v", edge)
+			}
+			if barrier == nil || barrier.GetTail() != key.Tail || barrier.GetHead() != key.Head || hlcFromProto(barrier.GetHlc()) != after.HLC {
+				t.Fatalf("sender did not seal the Reset's implicit causal barrier: %v", barrier)
 			}
 			wire := edge.GetContributions()[0]
 			if !contribIDFromBytes(wire.GetContribId()).IsZero() || hlcFromProto(wire.GetHlc()) != after.HLC ||
@@ -3752,10 +3759,15 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer finish(false)
+				defer func() { _ = finish(false) }()
 				defer initial.target.Abort()
-				defer initial.vertexMerge.Close()
+				defer func() { _ = initial.vertexMerge.Close() }()
 				if err := initial.vertexMerge.Seed(target.graph); err != nil {
+					t.Fatal(err)
+				}
+				if err := initial.vertexMerge.EdgeCausalBarrier(graphcache.SnapshotEdgeCausalBarrier[string]{
+					Tail: barrier.GetTail(), Head: barrier.GetHead(), HLC: hlcFromProto(barrier.GetHlc()),
+				}); err != nil {
 					t.Fatal(err)
 				}
 				if err := initial.vertexMerge.Edge(graphcache.EdgeKey[string](key), true, func(visit func(graphcache.SnapshotContribution) error) error {
