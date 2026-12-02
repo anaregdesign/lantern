@@ -25,6 +25,10 @@ var (
 	ErrGenerationBusy = errors.New("graphstore: generation install in progress")
 	// ErrGenerationClosed means the staging handle was published or aborted.
 	ErrGenerationClosed = errors.New("graphstore: generation install is closed")
+	// ErrGenerationGraphSealed means verification has frozen the hidden Graph.
+	ErrGenerationGraphSealed = errors.New("graphstore: staged Graph is sealed")
+	// ErrGenerationGraphUnverified means a frozen Graph did not pass verification.
+	ErrGenerationGraphUnverified = errors.New("graphstore: sealed Graph is not verified")
 )
 
 // Generation owns an unpublished replacement image. Writes to the active graph
@@ -32,6 +36,7 @@ var (
 type Generation struct {
 	db               *DB
 	id, baseRevision uint64
+	graphSeal        generationGraphSeal // guarded by db.mu
 }
 
 // ID returns the physical generation assigned to this image.
@@ -82,6 +87,7 @@ type generationWriter struct {
 	batch tarp.WriteBatch
 	bytes uint64
 	err   error
+	graph bool
 }
 
 // Keep a generation chunk bounded independently of Tarp's physical segment target.
@@ -91,7 +97,7 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 	if w.err != nil {
 		return false
 	}
-	if len(key) < 10 || (key[0] != 'G' && key[0] != 'S') || binary.BigEndian.Uint64(key[1:9]) != w.id {
+	if len(key) < 10 || (key[0] != graphDomain && key[0] != 'S') || binary.BigEndian.Uint64(key[1:9]) != w.id {
 		w.err = errors.New("graphstore: staged key outside its generation")
 		return false
 	}
@@ -105,6 +111,7 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 		return false
 	}
 	w.bytes += cost
+	w.graph = w.graph || key[0] == graphDomain
 	return true
 }
 func (w *generationWriter) Put(key, value []byte) {
@@ -138,7 +145,15 @@ func (g *Generation) Apply(prepare func(uint64, Writer) error) error {
 	if writer.err != nil {
 		return writer.err
 	}
-	return db.apply(&writer.batch)
+	return g.applyWriterLocked(&writer)
+}
+
+// The caller holds db.mu and owns this generation.
+func (g *Generation) applyWriterLocked(writer *generationWriter) error {
+	if g.graphSeal != generationGraphOpen && writer.graph {
+		return ErrGenerationGraphSealed
+	}
+	return g.db.apply(&writer.batch)
 }
 
 // Publish verifies the immutable active and staged state under the writer
@@ -156,6 +171,9 @@ func (g *Generation) Publish(ctx context.Context, validate func(active, staged u
 	}
 	if db.head.revision != g.baseRevision {
 		return ErrGenerationChanged
+	}
+	if g.graphSeal == generationGraphFrozen {
+		return ErrGenerationGraphUnverified
 	}
 	if err := ctx.Err(); err != nil {
 		return err

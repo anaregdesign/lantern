@@ -18,6 +18,71 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestStagedGraphSealSharesRestoreValidation(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	writeRows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := graphstore.NewValidatedRows[string, string](tarp.StringCodec{}, tarp.StringCodec{}, func(key, value string, _ time.Time) error {
+		if key != value {
+			return fmt.Errorf("%w: payload does not match its Vertex key", graphstore.ErrInvalidRow)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(100, 5).UTC()
+	edge := graphstore.EdgeKey[string]{Tail: "expired", Head: "present"}
+	stamp := hlc.Timestamp{WallNs: 10, NodeID: hlc.NodeID{1}}
+	for _, tc := range []struct {
+		name, value string
+		wantErr     error
+	}{
+		{name: "valid physical elapsed payload and empty Edge", value: edge.Tail},
+		{name: "bad elapsed payload must still be validated", value: "wrong", wantErr: graphstore.ErrInvalidRow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+				return errors.Join(
+					writeRows.PutVertex(w, gen, edge.Tail, graphstore.Vertex[string]{Value: tc.value, HLC: stamp, Expiration: at}),
+					writeRows.PutVertex(w, gen, edge.Head, graphstore.Vertex[string]{Value: edge.Head}),
+					writeRows.PutEdge(w, gen, edge, graphstore.Edge{HLC: stamp}),
+					writeRows.MarkIncomingEdgeIndex(w, gen), writeRows.MarkSourceOrder(w, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.BuildTopologyStats(ctx); err != nil {
+				t.Fatal(err)
+			}
+			receipt := NewGraphCacheWithStaging[string, string](0)
+			receiptErr := receipt.RestoreStagedStorage(ctx, rows, target, at)
+			graphOnly := NewGraphCacheWithStaging[string, string](0)
+			_, searchErr, graphOnlyErr := graphOnly.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, target, at)
+			verifyErr := rows.SealStagedGraph(ctx, target, at)
+			if !errors.Is(verifyErr, tc.wantErr) || !errors.Is(receiptErr, tc.wantErr) || !errors.Is(graphOnlyErr, tc.wantErr) || searchErr != nil {
+				t.Fatalf("seal/Receipt/GraphOnly/Search validation = %v/%v/%v/%v, want %v", verifyErr, receiptErr, graphOnlyErr, searchErr, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

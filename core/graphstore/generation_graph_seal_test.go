@@ -1,0 +1,304 @@
+package graphstore
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+)
+
+func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
+	ctx := t.Context()
+	db, rows := openGraphSealTestStore(t)
+	at := time.Unix(100, 10).UTC()
+	edge := EdgeKey[string]{Tail: "a\x00", Head: "b"}
+	other := EdgeKey[string]{Tail: "c", Head: "d"}
+	stamp := hlc.Timestamp{WallNs: 5, Logical: 1, NodeID: hlc.NodeID{1}}
+	floor := FloorKey[string]{Kind: VertexTombstone, Key: "deleted"}
+	id := SourceID{ContribID: [24]byte{1}}
+	value := Source{HLC: stamp, Weight: 7, Expiration: at}
+
+	for _, tc := range []struct {
+		name   string
+		tamper func(uint64, Writer) error
+	}{
+		{name: "missing exact incoming pairs despite equal degrees", tamper: func(gen uint64, w Writer) error {
+			// Swap the two incoming tails' heads. Every degree and total
+			// remains correct, but the physical pairing has been corrupted.
+			_, oldFirst, err := rows.edgeKeys(gen, edge)
+			if err != nil {
+				return err
+			}
+			_, oldSecond, err := rows.edgeKeys(gen, other)
+			if err != nil {
+				return err
+			}
+			_, aliasFirst, err := rows.edgeKeys(gen, EdgeKey[string]{Tail: edge.Tail, Head: other.Head})
+			if err != nil {
+				return err
+			}
+			_, aliasSecond, err := rows.edgeKeys(gen, EdgeKey[string]{Tail: other.Tail, Head: edge.Head})
+			if err != nil {
+				return err
+			}
+			w.Delete(oldFirst)
+			w.Delete(oldSecond)
+			w.Put(aliasFirst, nil)
+			w.Put(aliasSecond, nil)
+			return nil
+		}},
+		{name: "nonempty incoming projection", tamper: func(gen uint64, w Writer) error {
+			_, key, err := rows.edgeKeys(gen, edge)
+			if err == nil {
+				w.Put(key, []byte{1})
+			}
+			return err
+		}},
+		{name: "wrong degree value", tamper: func(gen uint64, w Writer) error {
+			key, err := topologyKey(gen, edge.Tail)
+			if err == nil {
+				w.Put(key, encodeTopologyCounts(1, 1))
+			}
+			return err
+		}},
+		{name: "otherwise valid extra degree", tamper: func(gen uint64, w Writer) error {
+			key, err := topologyKey(gen, "z")
+			if err == nil {
+				w.Put(key, encodeTopologyCounts(1, 0))
+			}
+			return err
+		}},
+		{name: "incorrect totals", tamper: func(gen uint64, w Writer) error {
+			key, err := familyPrefix(gen, topologyFamily)
+			if err == nil {
+				w.Put(key, encodeTopologyCounts(1, 2))
+			}
+			return err
+		}},
+		{name: "wrong Source order HLC", tamper: func(gen uint64, w Writer) error {
+			tuple, err := rows.sourceTuple(gen, sourceFamily, edge, id)
+			if err != nil {
+				return err
+			}
+			current, err := tuple.orderKey(stamp)
+			if err != nil {
+				return err
+			}
+			alias, err := tuple.orderKey(hlc.Timestamp{WallNs: stamp.WallNs + 1})
+			if err != nil {
+				return err
+			}
+			w.Delete(current)
+			w.Put(alias, nil)
+			return nil
+		}},
+		{name: "wrong Vertex projection HLC or TTL", tamper: func(gen uint64, w Writer) error {
+			key, err := rows.vertexKey(gen, vertexMetadataFamily, edge.Tail)
+			if err == nil {
+				w.Put(key, appendMetadata(nil, at.Add(time.Nanosecond), hlc.Timestamp{}))
+			}
+			return err
+		}},
+		{name: "untimed D4", tamper: func(gen uint64, w Writer) error {
+			key, err := rows.floorKey(gen, floor)
+			if err == nil {
+				w.Put(key, appendMetadata(nil, time.Time{}, stamp))
+			}
+			return err
+		}},
+		{name: "exact bounded cut with mixed TTLs, D3 and D4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				return errors.Join(
+					rows.PutVertex(w, gen, edge.Tail, Vertex[string]{Value: "finite", Expiration: at, HLC: stamp}),
+					rows.PutVertex(w, gen, edge.Head, Vertex[string]{Value: "permanent", HLC: stamp}),
+					rows.PutEdge(w, gen, edge, Edge{}), rows.PutEdge(w, gen, other, Edge{}),
+					rows.ReplaceSource(w, gen, edge, id, nil, &value),
+					rows.PutFloor(w, gen, floor, Floor{HLC: stamp, Expiration: at.Add(time.Second)}),
+					rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexBarrier, Key: edge.Tail}, Floor{HLC: stamp}),
+					rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.BuildTopologyStats(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if tc.tamper != nil {
+				if err := target.Apply(tc.tamper); err != nil {
+					t.Fatal(err)
+				}
+				if err := rows.SealStagedGraph(ctx, target, at); !errors.Is(err, ErrInvalidRow) {
+					t.Fatalf("malformed Graph seal = %v", err)
+				}
+				if err := target.Publish(ctx, nil); !errors.Is(err, ErrGenerationGraphUnverified) {
+					t.Fatalf("failed verification allowed Publish: %v", err)
+				}
+				return
+			}
+			if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.Publish(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(func(view *ReadView) error {
+				v, found, err := rows.GetVertex(view.Snapshot, view.Generation, edge.Tail)
+				if err != nil || !found || v.HLC != stamp || !v.Expiration.Equal(at) {
+					t.Fatalf("preflight altered an elapsed Vertex: %+v/%t/%v", v, found, err)
+				}
+				fold, err := rows.Recovery(view.Rows()).SummarizeEdgeSources(ctx, edge, Edge{}, at)
+				if err != nil || fold.Count != 0 || fold.Retained.Count != 1 || fold.Retained.Weight != value.Weight {
+					t.Fatalf("preflight changed expired Source: %+v/%v", fold, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSealStagedGraphFencesWritersAndSelection(t *testing.T) {
+	ctx := t.Context()
+	db, rows := openGraphSealTestStore(t)
+	at := time.Unix(100, 0)
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w Writer) error {
+		return errors.Join(rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	service := target.NewBatch(ctx, 8, 4096)
+	if err := rows.PutVertex(service, target.ID(), "before", Vertex[string]{Value: "before"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	queued := target.NewBatch(ctx, 8, 4096)
+	if err := rows.PutVertex(queued, target.ID(), "late", Vertex[string]{Value: "late"}); err != nil {
+		t.Fatal(err)
+	}
+	witness := func(gen uint64, family byte) []byte { return append(ServicePrefix(gen), family) }
+	if err := target.sealGraph(ctx, func(cut GenerationRows) error {
+		if err := target.Publish(ctx, nil); !errors.Is(err, ErrGenerationGraphUnverified) {
+			t.Fatalf("Publish during verification = %v", err)
+		}
+		if err := target.Apply(func(gen uint64, w Writer) error {
+			w.Put(witness(gen, 1), []byte("mixed"))
+			return rows.PutVertex(w, gen, "late", Vertex[string]{Value: "late"})
+		}); !errors.Is(err, ErrGenerationGraphSealed) {
+			t.Fatalf("mixed Apply during seal = %v", err)
+		}
+		if err := queued.Flush(); !errors.Is(err, ErrGenerationGraphSealed) {
+			t.Fatalf("previously queued Graph batch during seal = %v", err)
+		}
+		if err := target.Apply(func(gen uint64, w Writer) error {
+			w.Put(witness(gen, 2), []byte("service during seal"))
+			return nil
+		}); err != nil {
+			return err
+		}
+		return rows.Recovery(cut).verifyGraph(ctx, at)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	service.Put(witness(target.ID(), 3), []byte("service after seal"))
+	if err := service.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Publish(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
+		if _, err := snap.Get(witness(staged, 1)); !errors.Is(err, tarp.ErrNotFound) {
+			t.Fatalf("rejected mixed Apply partially landed: %v", err)
+		}
+		for family, want := range map[byte]string{2: "service during seal", 3: "service after seal"} {
+			if actual, err := snap.Get(witness(staged, family)); err != nil || string(actual) != want {
+				t.Fatalf("Service row %d = %q/%v", family, actual, err)
+			}
+		}
+		if _, found, err := rows.GetVertex(snap, staged, "late"); err != nil || found {
+			t.Fatalf("sealed Graph gained queued Vertex: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSealStagedGraphRejectsInterruptedVerification(t *testing.T) {
+	for _, name := range []string{"canceled", "stale active revision"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			db, rows := openGraphSealTestStore(t)
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				return errors.Join(rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.BuildTopologyStats(ctx); err != nil {
+				t.Fatal(err)
+			}
+			wantErr, wantPublish := context.Canceled, ErrGenerationGraphUnverified
+			err = target.sealGraph(ctx, func(cut GenerationRows) error {
+				if err := rows.Recovery(cut).verifyGraph(ctx, time.Unix(100, 0)); err != nil {
+					return err
+				}
+				if name == "canceled" {
+					cancel()
+					return nil
+				}
+				wantErr, wantPublish = ErrGenerationChanged, ErrGenerationChanged
+				return db.UpdateRows(ctx, func(active uint64, _ *tarp.Snapshot, w Writer) error {
+					return rows.PutVertex(w, active, "newer", Vertex[string]{Value: "active"})
+				})
+			})
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("interrupted seal = %v, want %v", err, wantErr)
+			}
+			if err := target.Publish(t.Context(), nil); !errors.Is(err, wantPublish) {
+				t.Fatalf("interrupted verification allowed publication: %v, want %v", err, wantPublish)
+			}
+		})
+	}
+}
+
+func openGraphSealTestStore(t *testing.T) (*DB, *Rows[string, string]) {
+	t.Helper()
+	db, err := Open(t.Context(), t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db, rows
+}

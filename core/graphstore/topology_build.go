@@ -19,7 +19,9 @@ func (db *DB) EnsureTopologyStats(ctx context.Context) error {
 		return err
 	}
 	defer snap.Close()
-	return buildTopologyStats(ctx, snap, db.head.active, db.apply)
+	return buildTopologyStats(ctx, snap, db.head.active, func(writer *generationWriter) error {
+		return db.apply(&writer.batch)
+	})
 }
 
 // BuildTopologyStats certifies a hidden generation after all of its Edge
@@ -38,8 +40,8 @@ func (g *Generation) BuildTopologyStats(ctx context.Context) error {
 		return err
 	}
 	defer snap.Close()
-	apply := func(batch *tarp.WriteBatch) error {
-		return g.applyBatch(ctx, batch)
+	apply := func(writer *generationWriter) error {
+		return g.applyBatch(ctx, writer)
 	}
 	return buildTopologyStats(ctx, snap, g.id, apply)
 }
@@ -55,7 +57,7 @@ func (db *DB) derivedBuildSnapshot(ctx context.Context) (*tarp.Snapshot, error) 
 	return db.raw.Snapshot()
 }
 
-func buildTopologyStats(ctx context.Context, snap *tarp.Snapshot, gen uint64, apply func(*tarp.WriteBatch) error) error {
+func buildTopologyStats(ctx context.Context, snap *tarp.Snapshot, gen uint64, apply func(*generationWriter) error) error {
 	if _, ready, err := readTopologyStats(snap, gen); err != nil || ready {
 		return err
 	}

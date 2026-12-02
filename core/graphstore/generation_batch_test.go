@@ -125,10 +125,10 @@ func TestGenerationBatchRejectsForeignAndClosedGeneration(t *testing.T) {
 
 func TestGenerationBatchStopsAfterWriteFailure(t *testing.T) {
 	var commits int
-	writer := newGenerationBatch(t.Context(), 1, 1, 512, func(batch *tarp.WriteBatch) error {
+	writer := newGenerationBatch(t.Context(), 1, 1, 512, func(writer *generationWriter) error {
 		commits++
-		if batch.Len() != 1 {
-			t.Fatalf("submitted %d rows", batch.Len())
+		if writer.batch.Len() != 1 {
+			t.Fatalf("submitted %d rows", writer.batch.Len())
 		}
 		if commits == 2 {
 			return syscall.ENOSPC
