@@ -349,7 +349,38 @@ func (s *Executor) deleteStagedLocalVerticesLocked(
 	if err != nil {
 		return nil, err
 	}
+	effect.vertexAbsence = stage.StoredAbsence()
 	if err := s.publishStagedLocalVertexWALLocked(effect, stage, stage.Commit, dirty); err != nil {
+		return nil, err
+	}
+	return &pb.DeleteVerticesResponse{Deleted: deleted, Existed: existed}, nil
+}
+
+func (s *Executor) deleteLocalVerticesWithoutTombstonesLocked(
+	ctx context.Context, op *pb.MutationOp, stamp hlc.Timestamp,
+) (*pb.DeleteVerticesResponse, error) {
+	keys := op.GetDeleteVertices().GetKeys()
+	if graph := s.stagedLocalVertexGraphLocked(); graph != nil && s.publicationFaultCount == 0 && !s.runtime.ReceiptsEnabled() {
+		stage, err := graph.BeginStoredVertexDeleteWithoutTombstones(context.WithoutCancel(ctx), keys)
+		if err == nil {
+			defer stage.Abort()
+			return s.deleteStagedLocalVerticesLocked(stage, op, stamp, time.Time{}, false)
+		}
+		var limit *search.AnalysisLimitError
+		if !errors.Is(err, search.ErrIndexIncomplete) && !errors.As(err, &limit) {
+			return nil, writeError(err)
+		}
+	}
+	outcomes, err := s.deleteVerticesWithoutTombstonesLocked(ctx, keys)
+	if err != nil {
+		return nil, writeError(err)
+	}
+	existed := outcomes.Existed()
+	deleted, err := checkedDeleteOutcomes(existed, len(keys))
+	if err != nil {
+		return nil, err
+	}
+	if err := s.publishLocalGraphDeleteLocked(op, stamp, time.Time{}, allAcceptedIndexes(len(keys))); err != nil {
 		return nil, err
 	}
 	return &pb.DeleteVerticesResponse{Deleted: deleted, Existed: existed}, nil
@@ -495,10 +526,11 @@ func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer
 	stamp := hlcFromProto(m.GetHlc())
 	op := m.GetOp()
 	vertexPut := op.GetPutVertex() != nil || op.GetPutVertices() != nil || op.GetReplicatedPutVertices() != nil
-	if peer && vertexPut && s.pendingLocalNoD4VertexDeleteOverlaps(touched) {
+	exactDelete := op.GetDeleteVertex() != nil || op.GetDeleteVertices() != nil
+	if peer && (vertexPut || exactDelete) && s.pendingLocalNoD4VertexDeleteOverlaps(touched, !vertexPut) {
 		return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexPutRepair)
 	}
-	vertexDelete := (op.GetDeleteVertex() != nil || op.GetDeleteVertices() != nil) && s.tombstoneTTL > 0
+	vertexDelete := exactDelete && s.tombstoneTTL > 0
 	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
 	var cut *pendingVertexPutCut
 	var olderKeys map[string]struct{}
@@ -564,13 +596,13 @@ func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer
 
 // A floor-free local Delete replays unconditionally. Its original relay
 // position must select before a peer Put can change the same Vertex.
-func (s *Executor) pendingLocalNoD4VertexDeleteOverlaps(touched map[string]struct{}) bool {
+func (s *Executor) pendingLocalNoD4VertexDeleteOverlaps(touched map[string]struct{}, onlyOwned bool) bool {
 	pending := s.pendingLocalMutation
 	if pending == nil || !pending.applied || !pending.faulted {
 		return false
 	}
 	effect, ok := pending.walOp.(*graphDeleteEffectEnvelope)
-	if !ok || effect == nil || effect.Mutation.GetTombstoneExpiration() != nil {
+	if !ok || effect == nil || effect.Mutation.GetTombstoneExpiration() != nil || onlyOwned && effect.vertexAbsence == nil {
 		return false
 	}
 	op := effect.Mutation.GetOp()
@@ -587,6 +619,24 @@ func (s *Executor) pendingLocalNoD4VertexDeleteOverlaps(touched map[string]struc
 		}
 	}
 	return false
+}
+
+func (s *Executor) checkOwnedVertexAbsenceEdgeEndpoints(m *pb.Mutation) error {
+	if s.pendingLocalMutation == nil {
+		return nil
+	}
+	keys, err := tarpMutationKeys(m)
+	if err != nil || keys.SkipImplicitVertices || len(keys.Edges) == 0 {
+		return nil // Operation validation owns malformed requests.
+	}
+	endpoints := make(map[string]struct{}, 2*len(keys.Edges))
+	for _, key := range keys.Edges {
+		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
+	}
+	if s.pendingLocalNoD4VertexDeleteOverlaps(endpoints, true) {
+		return connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
+	}
+	return nil
 }
 
 // Exact Vertex mutations can cross independently owned Edge-only Adds in a

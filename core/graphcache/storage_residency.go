@@ -35,6 +35,7 @@ type storageResidency[S comparable, T any] struct {
 	pending                     storageSweep[S]
 	structuralCursor            storageStructuralCursor[S]
 	maintenance                 func(func() error) error
+	vertexAbsence               *StoredVertexAbsence[S, T]
 
 	// A terminal scoped Delete removes the applied topology immediately.
 	// Pending WAL owners alone retain its old bucket journal until each

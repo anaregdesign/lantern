@@ -21,6 +21,7 @@ type stagedVertexMutation[S comparable, T any] struct {
 	searchAfter     []search.PreparedItem[S]
 	applicationTime time.Time
 	applied         bool
+	absence         *StoredVertexAbsence[S, T]
 }
 
 type stagedVertexDictionaryUndo[S comparable] struct {
@@ -369,6 +370,22 @@ func (s *stagedVertexMutation[S, T]) applyLocked(apply func()) {
 	complete = true
 }
 
+func (s *stagedVertexMutation[S, T]) applyStoredAbsenceLocked(owner *StoredVertexAbsence[S, T]) {
+	s.absence = owner
+	s.applyLocked(func() {
+		c := s.cache
+		c.storage.vertexAbsence = owner
+		for _, key := range s.keys {
+			before := owner.before[key].preimage
+			c.applyVertexBarrierPreimageLocked(key, before.barrier.HLC)
+			s.deleteVertexLocked(key)
+			c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, before.meta.HLC != (hlc.Timestamp{}))
+			c.clearVertexCausalBarrierLocked(key)
+			c.releaseVertexBarrierPreimageLocked()
+		}
+	})
+}
+
 func (s *stagedVertexMutation[S, T]) upsertVertexLocked(
 	key S, value T, expiration time.Time,
 ) {
@@ -457,6 +474,9 @@ func (s *stagedVertexMutation[S, T]) rollbackLocked() {
 		return
 	}
 	c := s.cache
+	if s.absence != nil && c.pendingVertexAbsenceLocked() == s.absence {
+		c.storage.vertexAbsence = nil
+	}
 	for _, key := range s.keys {
 		before := s.slots[key]
 		if before.present {

@@ -355,7 +355,16 @@ func (c *GraphCache[S, T]) BeginVertexDelete(
 func (c *GraphCache[S, T]) BeginVertexDeleteContext(
 	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time,
 ) (*VertexDeleteTransaction[S, T], error) {
-	return c.beginVertexDelete(ctx, keys, ts, expiration, true, false)
+	return c.beginVertexDelete(ctx, keys, ts, expiration, true, false, false)
+}
+
+// BeginStoredVertexDeleteWithoutTombstones stages an unconditional local
+// Delete. The caller owns a clean serving cut and preserves the original WAL
+// owner if a definite write rejection leaves its graph change applied.
+func (c *GraphCache[S, T]) BeginStoredVertexDeleteWithoutTombstones(
+	ctx context.Context, keys []S,
+) (*VertexDeleteTransaction[S, T], error) {
+	return c.beginVertexDelete(ctx, keys, hlc.Timestamp{}, time.Time{}, false, false, true)
 }
 
 // BeginVertexDeleteInAppliedViewContext stages an exact local Delete against
@@ -364,7 +373,7 @@ func (c *GraphCache[S, T]) BeginVertexDeleteContext(
 func (c *GraphCache[S, T]) BeginVertexDeleteInAppliedViewContext(
 	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time,
 ) (*VertexDeleteTransaction[S, T], error) {
-	return c.beginVertexDelete(ctx, keys, ts, expiration, true, true)
+	return c.beginVertexDelete(ctx, keys, ts, expiration, true, true, false)
 }
 
 // BeginReplicatedVertexDelete stages a certified remote exact Delete without
@@ -381,11 +390,11 @@ func (c *GraphCache[S, T]) BeginReplicatedVertexDelete(
 func (c *GraphCache[S, T]) BeginReplicatedVertexDeleteContext(
 	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time,
 ) (*VertexDeleteTransaction[S, T], error) {
-	return c.beginVertexDelete(ctx, keys, ts, expiration, false, false)
+	return c.beginVertexDelete(ctx, keys, ts, expiration, false, false, false)
 }
 
 func (c *GraphCache[S, T]) beginVertexDelete(
-	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time, strict, appliedView bool,
+	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time, strict, appliedView, withoutTombstones bool,
 ) (*VertexDeleteTransaction[S, T], error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -456,7 +465,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			unlockMu()
 			return nil, err
 		}
-		_, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before)
+		_, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before, withoutTombstones)
 		acceptedKeys := vertexKeysAtIndexes(keys, acceptedIndexes)
 		oldMissing := c.missingStagedVertexSearchBeforeLocked(acceptedKeys, oldSearch)
 		if len(oldMissing) > 0 {
@@ -474,7 +483,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, err
 		}
 		applicationTime := c.applicationTime()
-		outcomes, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before)
+		outcomes, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before, withoutTombstones)
 		acceptedKeys = vertexKeysAtIndexes(keys, acceptedIndexes)
 		if strict && ts != (hlc.Timestamp{}) {
 			if err := c.checkVertexCausalCapacityLocked(acceptedKeys, before); err != nil {
@@ -519,7 +528,16 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, err
 		}
 		pendingStage = stage
-		stage.applyDeleteLocked(keys, acceptedIndexes, ts, expiration, before)
+		if withoutTombstones {
+			owner, err := c.prepareStoredVertexAbsenceLocked(ctx, acceptedKeys, before)
+			if err != nil {
+				unlockAll()
+				return nil, err
+			}
+			stage.applyStoredAbsenceLocked(owner)
+		} else {
+			stage.applyDeleteLocked(keys, acceptedIndexes, ts, expiration, before)
+		}
 		lockState = 0
 		return &VertexDeleteTransaction[S, T]{
 			stage:  stage,
@@ -529,7 +547,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 }
 
 func (c *GraphCache[S, T]) planExactVertexDeleteLocked(
-	keys []S, ts hlc.Timestamp, before map[S]storedVertexBefore,
+	keys []S, ts hlc.Timestamp, before map[S]storedVertexBefore, withoutTombstones bool,
 ) (outcomes DeleteOutcomes, accepted []int) {
 	outcomes = make(DeleteOutcomes, len(keys))
 	accepted = make([]int, 0, len(keys))
@@ -546,7 +564,7 @@ func (c *GraphCache[S, T]) planExactVertexDeleteLocked(
 	}
 	now := c.applicationTime()
 	for i, key := range keys {
-		if c.vertexStateAtCut(key, before).transition(deleteWrite, ts, now) != installDelete {
+		if !withoutTombstones && c.vertexStateAtCut(key, before).transition(deleteWrite, ts, now) != installDelete {
 			continue
 		}
 		accepted = append(accepted, i)
@@ -554,6 +572,11 @@ func (c *GraphCache[S, T]) planExactVertexDeleteLocked(
 		present[key] = false
 	}
 	return outcomes, accepted
+}
+
+// StoredAbsence returns the row owner for an accepted floor-free staged Delete.
+func (tx *VertexDeleteTransaction[S, T]) StoredAbsence() *StoredVertexAbsence[S, T] {
+	return tx.stage.absence
 }
 
 // Result returns detached request-aligned acceptance and existence observations.

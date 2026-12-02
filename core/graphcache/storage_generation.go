@@ -36,6 +36,12 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 	chunk := target.NewBatch(ctx, 512, 4<<20)
 	g := target.ID()
 	now := c.applicationTime()
+	absence := c.pendingVertexAbsenceLocked()
+	if absence != nil {
+		if err := absence.checkPinned(ctx, source); err != nil {
+			return err
+		}
+	}
 	c.migrateExpiredVertexHLCToBarriersLocked(now, source)
 	if err := c.StorageError(); err != nil {
 		return err
@@ -151,7 +157,7 @@ func (c *GraphCache[S, T]) writeStorageGenerationVertices(ctx context.Context, r
 	// Warm replacements and new Vertices were written above.
 	selectCold := func(key S) bool {
 		_, expiry, present, cold := c.vertices.PeekResident(key)
-		return present && cold && cache.IsLiveAt(expiry, now)
+		return present && cold && !c.pendingVertexAbsenceLocked().owns(key) && cache.IsLiveAt(expiry, now)
 	}
 	copiedCold := 0
 	for raw, err := range c.storage.rows.VerifiedVertexBytesMatching(ctx, source.Snapshot, source.Generation, selectCold) {

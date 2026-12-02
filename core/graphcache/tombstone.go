@@ -180,7 +180,7 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 	var acceptedIndexes []int
 	var outcomes DeleteOutcomes
 	if before != nil {
-		outcomes, acceptedIndexes = c.planExactVertexDeleteLocked(keys, ts, before)
+		outcomes, acceptedIndexes = c.planExactVertexDeleteLocked(keys, ts, before, false)
 		accepted = vertexKeysAtIndexes(keys, acceptedIndexes)
 	} else {
 		accepted = make([]S, 0, len(keys))

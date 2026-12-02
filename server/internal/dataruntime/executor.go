@@ -1461,19 +1461,7 @@ func (s *Executor) DeleteVertices(ctx context.Context, in *pb.DeleteVerticesRequ
 			// origin — divergence. Local expiration is best-effort wall clock.
 			return s.deleteLocalVerticesHLCLocked(ctx, mutationOp, ts, tombExp, cut)
 		}
-		rows, err := s.deleteVerticesWithoutTombstonesLocked(ctx, in.GetKeys())
-		if err != nil {
-			return nil, writeError(err)
-		}
-		outcomes = rows.Existed()
-		deleted, err := checkedDeleteOutcomes(outcomes, len(in.GetKeys()))
-		if err != nil {
-			return nil, err
-		}
-		if err := s.publishLocalGraphDeleteLocked(mutationOp, ts, tombExp, allAcceptedIndexes(len(in.GetKeys()))); err != nil {
-			return nil, err
-		}
-		return &pb.DeleteVerticesResponse{Deleted: deleted, Existed: outcomes}, nil
+		return s.deleteLocalVerticesWithoutTombstonesLocked(ctx, mutationOp, ts)
 	} else {
 		gate := s.lockPublicationGate("local_delete", false)
 		defer gate.Unlock()

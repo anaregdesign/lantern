@@ -26,6 +26,7 @@ type graphDeleteEffectEnvelope struct {
 	contributionRows *graphcache.AppliedContributionDeletes[string, *pb.Vertex]
 	ownedReset       graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 	ownedVertices    *storedVertexEffects
+	vertexAbsence    *graphcache.StoredVertexAbsence[string, *pb.Vertex]
 }
 
 func (e *graphDeleteEffectEnvelope) GraphMutation() *pb.Mutation {
