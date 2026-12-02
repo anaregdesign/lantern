@@ -216,11 +216,11 @@ func (c *GraphCache[S, T]) vertexStateAtCut(key S, before map[S]storedVertexBefo
 
 // vertexStagePreimagesLocked reads either the clean committed view or the
 // graph-applied view used while unrelated WAL owners remain pending.
-func (c *GraphCache[S, T]) vertexStagePreimagesLocked(ctx context.Context, keys []S, appliedView bool) (map[S]storedVertexBefore, error) {
+func (c *GraphCache[S, T]) vertexStagePreimagesLocked(ctx context.Context, keys []S, appliedView bool, cut *storedVertexCut) (map[S]storedVertexBefore, error) {
 	if appliedView {
 		return c.appliedVertexPreimagesLocked(ctx, keys)
 	}
-	return c.storedVertexPreimagesLocked(ctx, keys)
+	return c.storedVertexPreimagesWithCutLocked(ctx, keys, cut)
 }
 
 func (s *storageResidency[S, T]) readColdVertexMetadata(cut *graphstore.ReadView, key S, expiration time.Time) (graphstore.VertexMetadata, error) {

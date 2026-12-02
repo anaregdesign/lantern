@@ -479,15 +479,20 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 		// An unknown result is fenced by commitLocalVertexWALLocked.
 		ownsDefiniteRejection := !dirty && abort != nil && !stagedPublicationRequiresRecovery(err) && !s.runtime.ReceiptsEnabled()
 		if ownsDefiniteRejection {
-			if del, ok := effect.(*graphDeleteEffectEnvelope); ok {
+			switch op := effect.(type) {
+			case *graphPutEffectEnvelope:
+				if tx, ok := stage.(*graphcache.VertexPutTransaction[string, *pb.Vertex]); ok {
+					err = errors.Join(err, bindRejectedLocalVertexBarrier(context.Background(), tx, op))
+				}
+			case *graphDeleteEffectEnvelope:
 				if tx, ok := stage.(*graphcache.VertexDeleteTransaction[string, *pb.Vertex]); ok {
-					err = errors.Join(err, bindRejectedLocalVertexTombstone(context.Background(), tx, del))
+					err = errors.Join(err, bindRejectedLocalVertexTombstone(context.Background(), tx, op))
 				}
 			}
 		}
 		commit()
 		if ownsDefiniteRejection {
-			if put, ok := effect.(*graphPutEffectEnvelope); ok {
+			if put, ok := effect.(*graphPutEffectEnvelope); ok && put.ownedVertices == nil {
 				err = errors.Join(err, s.bindRejectedLocalVertexPut(context.Background(), put))
 			}
 		}
@@ -515,6 +520,22 @@ type storedVertexEffect struct {
 
 func (o storedVertexEffect) matches(value *pb.Vertex) bool {
 	return graphstorage.EqualVertexBytes(o.vertex, value)
+}
+
+func bindRejectedLocalVertexBarrier(ctx context.Context, stage *graphcache.VertexPutTransaction[string, *pb.Vertex], effect *graphPutEffectEnvelope) error {
+	entries := effect.Mutation.GetOp().GetReplicatedPutVertices().GetEntries()
+	if len(entries) != 1 || len(effect.Accepted) != 1 ||
+		effect.Accepted[0] != (graphPutAcceptedEffect{Index: 0, Kind: graphPutEffectBarrier}) || entries[0].GetCausalBarrier() == nil {
+		return nil
+	}
+	key := entries[0].GetCausalBarrier().GetKey()
+	stamp := hlcFromProto(effect.Mutation.GetHlc())
+	absence, err := stage.OwnRejectedBarrier(ctx, key, stamp)
+	if err != nil || absence == nil {
+		return err
+	}
+	effect.ownedVertices = &storedVertexEffects{stamp: stamp, items: []storedVertexEffect{{key: key}}, absence: absence}
+	return nil
 }
 
 func bindRejectedLocalVertexTombstone(ctx context.Context, stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex], effect *graphDeleteEffectEnvelope) error {

@@ -1923,6 +1923,218 @@ func TestPendingPeerFloorFreeVertexDeleteSelectsBeforeOverlappingWrites(t *testi
 	}
 }
 
+func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = derived.Close() }()
+	config := tarpSearchStartup{
+		corpus: "local-terminal", fingerprint: "local-terminal/v1",
+		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+	}
+	if _, err := rt.tarp.openDiskSearch(ctx, derived, config); err != nil {
+		t.Fatal(err)
+	}
+	rt.tarp.diskAdmission = true
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "terminal"
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	}
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(key, "selected before Put")}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	preimage, found, err := rows.GetVertexBytes(old.Snapshot, old.Generation, key)
+	if err != nil || !found {
+		t.Fatalf("old pinned Vertex: %t, %v", found, err)
+	}
+	searchBefore, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := rt.tarp.stage
+	const beforeAdmission, afterAdmission, allowRepair = 0, 1, 2
+	fault := beforeAdmission
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject before Search admission")}
+	var originalApproval *localVertexWALApproval
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		local, ok := writer.(*localVertexWALWriter)
+		if !ok {
+			return nil
+		}
+		if local.repairing {
+			if local.approval != originalApproval || !local.approval.diskApproved {
+				t.Fatal("repair did not use the original Disk Search approval")
+			}
+			effect := local.approval.effect.(*graphPutEffectEnvelope)
+			if scoped, ok := local.StorageRowWriter.(*storedVertexWALWrite); !ok || scoped.owner != effect.ownedVertices {
+				t.Fatal("repair did not use the original exact terminal owner")
+			}
+			if fault == afterAdmission {
+				return rejected
+			}
+			return nil
+		}
+		if !local.approval.diskRequired || local.approval.diskApproved {
+			t.Fatal("fresh terminal Put started with a different Disk Search admission state")
+		}
+		if fault == beforeAdmission {
+			return rejected
+		}
+		if fault == afterAdmission {
+			originalApproval = local.approval
+			// The update records the oversized-row error internally. Search
+			// can still approve the real Vertex removal before Tarp refuses
+			// this batch. The service row can never select.
+			batch.Put(tarpServiceKey(gen, 0xff), make([]byte, 33<<20))
+		}
+		return nil
+	}
+	expired := vertex(key, "never live")
+	expired.Expiration = timestamppb.New(time.Now().Add(-time.Minute))
+	request := &pb.PutVertexRequest{Vertex: expired}
+	if _, err := s.PutVertex(ctx, request); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("rejected terminal Put before Search approval = %v", err)
+	}
+	local := rt.clock.NodeID()
+	if _, present := rt.graph.GetVertex(key); !present || rt.graph.VertexCount() != 1 ||
+		s.pendingLocalMutation != nil || s.LocalSeq(local) != 1 || s.publicationFaultCount != 0 {
+		t.Fatal("failure before Search approval escaped graph rollback")
+	}
+	fault = afterAdmission
+	if _, err := s.PutVertex(ctx, request); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, tarp.ErrTooLarge) {
+		t.Fatalf("rejected terminal Put after Search approval = %v", err)
+	}
+	pending := s.pendingLocalMutation
+	if pending == nil || !pending.applied || pending.vertexApproval != originalApproval ||
+		originalApproval == nil || !originalApproval.diskApproved || s.LocalSeq(local) != 1 || rt.graph.VertexCount() != 0 {
+		t.Fatal("definite failure did not retain the originally approved applied effect")
+	}
+	envelope, ok := pending.walOp.(*graphPutEffectEnvelope)
+	entries := pending.mutation.GetOp().GetReplicatedPutVertices().GetEntries()
+	if !ok || !slices.Equal(envelope.Accepted, []graphPutAcceptedEffect{{Index: 0, Kind: graphPutEffectBarrier}}) ||
+		len(entries) != 1 || entries[0].GetCausalBarrier().GetKey() != key {
+		t.Fatalf("terminal Put lost the exact accepted barrier slot: %+v", pending.walOp)
+	}
+	original, err := encodeRelayRecord(envelope, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
+		return rt.graph.StoreRows(ctx, rows, snap, b, gen, graphcache.StorageKeys[string]{Vertices: []string{key}})
+	}); !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+		t.Fatalf("generic writer could select the pending local D3 Put: %v", err)
+	}
+	if _, err := s.PutVertex(ctx, request); connect.CodeOf(err) != connect.CodeUnavailable ||
+		s.pendingLocalMutation != pending || s.LocalSeq(local) != 1 {
+		t.Fatalf("rejected repair replaced or advanced the original local owner: %v", err)
+	}
+	check := func(view *graphstore.ReadView, selected bool) {
+		t.Helper()
+		got, present, err := rows.GetVertexBytes(view.Snapshot, view.Generation, key)
+		if err != nil || present == selected || present && (got.HLC != preimage.HLC ||
+			!got.Expiration.Equal(preimage.Expiration) || !bytes.Equal(got.Value, preimage.Value)) {
+			t.Fatalf("primary after selection=%t: %+v, %t, %v", selected, got, present, err)
+		}
+		meta, projected, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+		if err != nil || projected != present || present && (meta.HLC != got.HLC || !meta.Expiration.Equal(got.Expiration)) {
+			t.Fatalf("metadata after selection=%t: %+v, %t, %v", selected, meta, projected, err)
+		}
+		f, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
+		if err != nil || found != selected || found && (f.HLC != hlcFromProto(envelope.Mutation.GetHlc()) || !f.Expiration.IsZero()) {
+			t.Fatalf("D3 after selection=%t: %+v, %t, %v", selected, f, found, err)
+		}
+		if _, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}); err != nil || found {
+			t.Fatalf("unexpected D4: %t, %v", found, err)
+		}
+	}
+	checkCommitted := func(runtime *ServingRuntime, selected bool) {
+		t.Helper()
+		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			check(view, selected)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkCommitted(rt, false)
+	fault = allowRepair
+	// The new local Put selects the old owner before obtaining its own
+	// Search approval. Its key and postimage are independent.
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex("new", "independent")}); err != nil {
+		t.Fatalf("repair before next local Put: %v", err)
+	}
+	if s.pendingLocalMutation != nil || s.LocalSeq(local) != 3 || rt.graph.VertexCount() != 1 {
+		t.Fatal("repair changed an unrelated graph effect or skipped relay position")
+	}
+	checkCommitted(rt, true)
+	check(old, false)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		after, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil || after.last != searchBefore.last+2 {
+			t.Fatalf("repair and next Write did not each publish the expected Search change: %+v, %v", after, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, receiver := newStagedGraphFirstVertexRuntime(t, dir)
+	if _, err := reopened.tarp.openDiskSearch(ctx, derived, config); err != nil {
+		t.Fatal(err)
+	}
+	checkCommitted(reopened, true)
+	if receiver.LocalSeq(local) != 3 || reopened.graph.VertexCount() != 1 {
+		t.Fatal("reopen changed the local origin or graph count")
+	}
+	var matched bool
+	if err := reopened.log.VisitRetained(func(entry mutationlog.Entry) error {
+		if m, ok := graphMutationFromLog(entry.Op); ok && hlc.NodeID(m.GetOrigin()) == local && m.GetSeq() == 2 {
+			payload, err := encodeRelayRecord(entry.Op, 0)
+			if err != nil || !bytes.Equal(payload, original) {
+				t.Fatalf("reopened relay changed original local D3 Put bytes: %v", err)
+			}
+			matched = true
+		}
+		return nil
+	}); err != nil || !matched {
+		t.Fatalf("original local D3 Put relay not found: %t, %v", matched, err)
+	}
+	peer := hlc.NodeID{2}
+	newer := &pb.Mutation{
+		Origin: peer[:], Seq: 1, Hlc: newHLC(envelope.Mutation.GetHlc().GetWallNs()+1, peer),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+			Vertex: vertex(key, "newer"),
+		}}},
+	}
+	if err := receiver.ApplyMutation(ctx, newer); err != nil || receiver.LocalSeq(peer) != 1 {
+		t.Fatalf("newer Put could not publish after D3 repair and reopen: %v", err)
+	}
+}
+
 func TestRejectedLocalD4DeleteOwnsExactCommittedAbsence(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	rt, s := newStagedGraphFirstVertexRuntime(t, dir)

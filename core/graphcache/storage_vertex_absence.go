@@ -25,25 +25,54 @@ type storedVertexAbsenceRow struct {
 	payload  [sha256.Size]byte
 }
 
-type storedVertexDeletePreimage[S comparable] struct {
+type storedVertexTerminalPreimage[S comparable] struct {
 	key    S
 	cut    storedVertexCut
 	before storedVertexBefore
 	floor  graphstore.Floor
 }
 
+func (c *GraphCache[S, T]) supportsStagedVertexTerminalLocked() bool {
+	return c.storage != nil && c.storage.expectedGeneration == 0 && !c.storage.recoveryExpired &&
+		c.searchIndex == nil && c.storage.readsSettledVertexBarriers() && c.readsSettledVertexTombstones()
+}
+
+func (s *stagedVertexMutation[S, T]) storedTerminalPreimage(key S, cut storedVertexCut, before storedVertexBefore, floor graphstore.Floor) *storedVertexTerminalPreimage[S] {
+	slot := s.slots[key]
+	if !before.present || !slot.present || !slot.cold || !slot.expiration.Equal(before.meta.Expiration) ||
+		before.hasFloors() || !before.meta.HLC.Less(floor.HLC) || floor.HLC == (hlc.Timestamp{}) {
+		return nil
+	}
+	return &storedVertexTerminalPreimage[S]{key: key, cut: cut, before: before, floor: floor}
+}
+
+// OwnRejectedBarrier transfers an already-applied singleton expired Put to its
+// WAL owner after an admitted, definitely rejected append. The caller owns
+// the serving publication gate and this stage's locks until it commits.
+func (tx *VertexPutTransaction[S, T]) OwnRejectedBarrier(ctx context.Context, key S, stamp hlc.Timestamp) (*StoredVertexAbsence[S, T], error) {
+	if tx == nil || tx.closed || tx.terminal == nil || tx.terminal.key != key ||
+		tx.terminal.floor.HLC != stamp || !tx.terminal.floor.Expiration.IsZero() ||
+		tx.stage.cache.vertexBarrierEdits[key] != stamp {
+		return nil, nil
+	}
+	return tx.stage.ownRejectedVertexTerminal(ctx, tx.terminal)
+}
+
 // OwnRejectedTombstone transfers an already-applied singleton Delete to its
 // WAL owner after an admitted, definitely rejected append. The caller owns
 // the serving publication gate and this stage's locks until it commits.
 func (tx *VertexDeleteTransaction[S, T]) OwnRejectedTombstone(ctx context.Context, key S, floor graphstore.Floor) (*StoredVertexAbsence[S, T], error) {
-	if tx == nil || tx.closed || tx.terminal == nil || tx.terminal.key != key {
+	if tx == nil || tx.closed || tx.terminal == nil || tx.terminal.key != key ||
+		tx.terminal.floor.HLC != floor.HLC || !tx.terminal.floor.Expiration.Equal(floor.Expiration) ||
+		!tx.stage.cache.vertexTombstoneEdits[key].matchesFloor(floor) {
 		return nil, nil
 	}
-	stage, candidate := tx.stage, tx.terminal
-	c := stage.cache
-	if !stage.applied || !stage.ownsVertexRemoval(key) || candidate.floor.HLC != floor.HLC ||
-		!candidate.floor.Expiration.Equal(floor.Expiration) || c.pendingVertexAbsenceLocked() != nil ||
-		!c.vertexTombstoneEdits[key].matchesFloor(floor) {
+	return tx.stage.ownRejectedVertexTerminal(ctx, tx.terminal)
+}
+
+func (s *stagedVertexMutation[S, T]) ownRejectedVertexTerminal(ctx context.Context, candidate *storedVertexTerminalPreimage[S]) (*StoredVertexAbsence[S, T], error) {
+	c, key := s.cache, candidate.key
+	if !s.applied || !s.ownsVertexRemoval(key) || c.pendingVertexAbsenceLocked() != nil {
 		return nil, nil
 	}
 	if _, _, present, _ := c.vertices.PeekResident(key); present {
@@ -64,7 +93,7 @@ func (tx *VertexDeleteTransaction[S, T]) OwnRejectedTombstone(ctx context.Contex
 	}
 	owner := &StoredVertexAbsence[S, T]{
 		cache: c, storage: c.storage, lineage: view.Lineage(),
-		terminal: tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration},
+		terminal: tombstoneEntry{ts: candidate.floor.HLC, expiration: candidate.floor.Expiration},
 	}
 	row, err := owner.physicalRowFromMetadata(view, key, candidate.before)
 	if err = errors.Join(err, view.Close()); err != nil {
@@ -75,7 +104,7 @@ func (tx *VertexDeleteTransaction[S, T]) OwnRejectedTombstone(ctx context.Contex
 	}
 	owner.before = map[S]storedVertexAbsenceRow{key: row}
 	c.storage.vertexAbsence = owner
-	stage.absence = owner
+	s.absence = owner
 	return owner, nil
 }
 
