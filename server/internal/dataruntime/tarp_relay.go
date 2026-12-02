@@ -412,7 +412,9 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 			}
 			for _, i := range vertexWrite.wrote {
 				item := owner.items[i]
-				r.graph.StorageLiveVertexPutPublished(item.key, owner.stamp, item.expiration, item.matches)
+				if !owner.putRepair.StorageLiveFloorClearPublished(item.key) {
+					r.graph.StorageLiveVertexPutPublished(item.key, owner.stamp, item.expiration, item.matches)
+				}
 			}
 			for _, i := range vertexWrite.floorWrote {
 				r.graph.StorageVertexFloorPublished(owner.items[i].key, graphstore.Floor{HLC: owner.stamp, Expiration: owner.tombstoneExpiration})

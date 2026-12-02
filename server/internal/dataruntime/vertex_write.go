@@ -531,6 +531,7 @@ type storedVertexEffects struct {
 	tombstoneExpiration time.Time
 	items               []storedVertexEffect
 	absence             *graphcache.StoredVertexAbsence[string, *pb.Vertex]
+	putRepair           *graphcache.StoredVertexPutRepair[string, *pb.Vertex]
 }
 
 type storedVertexEffect struct {
@@ -578,15 +579,15 @@ func bindRejectedLocalVertexPutEffects(ctx context.Context, stage *graphcache.Ve
 		}
 	}
 	stamp := hlcFromProto(effect.Mutation.GetHlc())
-	lineage, absence, err := stage.OwnRejectedPutEffects(ctx, effects, stamp, graphstorage.EqualVertexBytes)
-	if err != nil || lineage == 0 {
+	repair, err := stage.OwnRejectedPutEffects(ctx, effects, stamp, graphstorage.EqualVertexBytes)
+	if err != nil || repair == nil {
 		return err
 	}
 	items := make([]storedVertexEffect, 0, len(effects))
 	for _, item := range effects {
 		items = append(items, storedVertexEffect{key: item.Key, vertex: item.Value, expiration: item.Expiration})
 	}
-	effect.ownedVertices = &storedVertexEffects{stamp: stamp, lineage: lineage, items: items, absence: absence}
+	effect.ownedVertices = &storedVertexEffects{stamp: stamp, lineage: repair.Lineage(), items: items, absence: repair.Absence(), putRepair: repair}
 	return nil
 }
 
@@ -933,6 +934,12 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 		delete(touched, key)
 		if owner.absence != nil && item.vertex == nil {
 			w.terminal = append(w.terminal, key)
+			continue
+		}
+		if handled, err := owner.putRepair.StoreLiveFloorClear(ctx, view, rows, batch, key); err != nil {
+			return err
+		} else if handled {
+			w.wrote = append(w.wrote, i)
 			continue
 		}
 		tombstoneKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}

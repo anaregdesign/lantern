@@ -477,11 +477,11 @@ func (c *GraphCache[S, T]) prepareOwnedPeerTerminalLocked(ctx context.Context, k
 		cache: c, storage: c.storage, lineage: view.Lineage(),
 		terminal: tombstoneEntry{ts: stamp, expiration: expiration},
 	}
-	row, err := owner.physicalRowFromMetadata(view, key, committed)
+	row, err := c.storage.physicalVertexRowFromMetadata(view, key, committed)
 	if err != nil {
 		return nil, storedVertexBefore{}, c.onlineStorageError(ctx, err)
 	}
-	owner.before = map[S]storedVertexAbsenceRow{key: row}
+	owner.before = map[S]storedVertexPhysicalRow{key: row}
 	return owner, before, nil
 }
 

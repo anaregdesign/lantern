@@ -1959,9 +1959,20 @@ func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
 	t.Run("same key D3 then live", func(t *testing.T) {
 		checkRejectedLocalD3Put(t, []string{"terminal"}, []string{"terminal", "terminal"}, "terminal", false, 1)
 	})
+	t.Run("mixed live clears committed D3", func(t *testing.T) {
+		checkRejectedLocalD3PutWithFloor(t, []string{"terminal", "live"}, []string{"terminal", "live", "live"}, "live", false, graphstore.VertexBarrier, 2)
+	})
+	t.Run("mixed live clears committed D4", func(t *testing.T) {
+		checkRejectedLocalD3PutWithFloor(t, []string{"terminal", "live"}, []string{"terminal", "live"}, "live", false, graphstore.VertexTombstone, 1)
+	})
 }
 
 func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey string, supersedeLive bool, liveSlots ...int) {
+	t.Helper()
+	checkRejectedLocalD3PutWithFloor(t, keys, wireKeys, liveKey, supersedeLive, 0, liveSlots...)
+}
+
+func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liveKey string, supersedeLive bool, predecessor graphstore.FloorKind, liveSlots ...int) {
 	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
@@ -1989,10 +2000,22 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 	}
 	initial := make([]*pb.Vertex, 0, len(keys))
 	for _, key := range keys {
+		if predecessor != 0 && key == liveKey {
+			continue
+		}
 		initial = append(initial, vertex(key, "selected before Put "+key))
 	}
 	if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: initial}); err != nil {
 		t.Fatal(err)
+	}
+	var priorFloor graphstore.Floor
+	if predecessor != 0 {
+		s.WithTombstoneTTL(time.Hour)
+		prior, deadline := peerTerminalVertexMutation(hlc.NodeID{6}, rt.clock.Now().WallNs, liveKey, predecessor)
+		priorFloor = graphstore.Floor{HLC: hlcFromProto(prior.GetHlc()), Expiration: deadline}
+		if err := s.ApplyMutation(ctx, prior); err != nil {
+			t.Fatal(err)
+		}
 	}
 	old, err := rt.GraphStore().Read()
 	if err != nil {
@@ -2002,10 +2025,12 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 	preimages := make(map[string]graphstore.Vertex[[]byte], len(keys))
 	for _, key := range keys {
 		preimage, found, err := rows.GetVertexBytes(old.Snapshot, old.Generation, key)
-		if err != nil || !found {
+		if err != nil || found != (predecessor == 0 || key != liveKey) {
 			t.Fatalf("old pinned Vertex %q: %t, %v", key, found, err)
 		}
-		preimages[key] = preimage
+		if found {
+			preimages[key] = preimage
+		}
 	}
 	searchBefore, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
 	if err != nil {
@@ -2095,13 +2120,13 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 		t.Fatalf("rejected terminal Put before Search approval = %v", err)
 	}
 	local := rt.clock.NodeID()
-	if rt.graph.VertexCount() != len(keys) || s.pendingLocalMutation != nil ||
+	if rt.graph.VertexCount() != len(initial) || s.pendingLocalMutation != nil ||
 		s.LocalSeq(local) != 1 || s.publicationFaultCount != 0 {
 		t.Fatal("failure before Search approval escaped graph rollback")
 	}
 	for _, key := range keys {
-		if _, present := rt.graph.GetVertex(key); !present {
-			t.Fatalf("rollback left %q absent", key)
+		if _, present := rt.graph.GetVertex(key); present != (predecessor == 0 || key != liveKey) {
+			t.Fatalf("rollback changed Vertex membership for %q", key)
 		}
 	}
 	fault = afterAdmission
@@ -2153,10 +2178,10 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 	searchChanges := uint64(2) // Original repair plus the next fresh local Put.
 	checkKey := func(view *graphstore.ReadView, key string, selected bool) {
 		t.Helper()
-		preimage := preimages[key]
+		preimage, wasPresent := preimages[key]
 		got, present, err := rows.GetVertexBytes(view.Snapshot, view.Generation, key)
-		wantPresent := !selected || key == liveKey
-		if err != nil || present != wantPresent || !selected && (got.HLC != preimage.HLC ||
+		wantPresent := !selected && wasPresent || selected && key == liveKey
+		if err != nil || present != wantPresent || !selected && wasPresent && (got.HLC != preimage.HLC ||
 			!got.Expiration.Equal(preimage.Expiration) || !bytes.Equal(got.Value, preimage.Value)) {
 			t.Fatalf("primary %q after selection=%t: %+v, %t, %v", key, selected, got, present, err)
 		}
@@ -2171,12 +2196,17 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 		if err != nil || projected != present || present && (meta.HLC != got.HLC || !meta.Expiration.Equal(got.Expiration)) {
 			t.Fatalf("metadata after selection=%t: %+v, %t, %v", selected, meta, projected, err)
 		}
-		f, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
-		if err != nil || found != (selected && key != liveKey) || found && (f.HLC != hlcFromProto(envelope.Mutation.GetHlc()) || !f.Expiration.IsZero()) {
-			t.Fatalf("D3 after selection=%t: %+v, %t, %v", selected, f, found, err)
-		}
-		if _, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}); err != nil || found {
-			t.Fatalf("unexpected D4: %t, %v", found, err)
+		for _, kind := range []graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+			want := graphstore.Floor{}
+			if !selected && key == liveKey && kind == predecessor {
+				want = priorFloor
+			} else if selected && key != liveKey && kind == graphstore.VertexBarrier {
+				want.HLC = hlcFromProto(envelope.Mutation.GetHlc())
+			}
+			f, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: kind, Key: key})
+			if err != nil || found != (want.HLC != (hlc.Timestamp{})) || f.HLC != want.HLC || !f.Expiration.Equal(want.Expiration) {
+				t.Fatalf("floor %d for %q after selection=%t: %+v/%t/%v", kind, key, selected, f, found, err)
+			}
 		}
 	}
 	check := func(view *graphstore.ReadView, selected bool) {
@@ -2195,6 +2225,28 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 		}
 	}
 	checkCommitted(rt, false)
+	var deferred *pb.Mutation
+	if predecessor != 0 {
+		peer, independent := hlc.NodeID{3}, hlc.NodeID{7}
+		wall := envelope.Mutation.GetHlc().GetWallNs()
+		deferred = &pb.Mutation{
+			Origin: peer[:], Seq: 1, Hlc: newHLC(wall+1, peer),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+				Vertex: vertex(liveKey, "newer peer"),
+			}}},
+		}
+		if err := s.ApplyMutation(ctx, deferred); connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(peer) != 0 {
+			t.Fatalf("newer peer crossed the original live floor clear: %v", err)
+		}
+		if applied := s.pendingMutations[peer][1]; applied == nil || applied.applied {
+			t.Fatal("deferred peer already applied a warm postimage")
+		}
+		disjoint, _ := peerTerminalVertexMutation(independent, wall+2, "independent-floor", graphstore.VertexBarrier)
+		if err := s.ApplyMutation(ctx, disjoint); err != nil || s.LocalSeq(independent) != 1 {
+			t.Fatalf("disjoint peer could not publish during the original Put fault: %v", err)
+		}
+		checkCommitted(rt, false)
+	}
 	if supersedeLive {
 		peer := hlc.NodeID{3}
 		expectedLive = vertex(liveKey, "newer peer value")
@@ -2300,6 +2352,11 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 	}
 	if err := receiver.ApplyMutation(ctx, newer); err != nil || receiver.LocalSeq(peer) != 1 {
 		t.Fatalf("newer Put could not publish after D3 repair and reopen: %v", err)
+	}
+	if deferred != nil {
+		if err := receiver.ApplyMutation(ctx, deferred); err != nil || receiver.LocalSeq(hlc.NodeID{3}) != 1 {
+			t.Fatalf("deferred peer could not publish after the original live floor clear: %v", err)
+		}
 	}
 }
 

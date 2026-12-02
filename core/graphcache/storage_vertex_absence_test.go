@@ -16,9 +16,9 @@ func TestStoredVertexAbsenceRegistrationRejectsOverlapAtomically(t *testing.T) {
 	graph := NewGraphCacheWithStaging[string, string](0)
 	graph.storage = &storageResidency[string, string]{}
 	makeOwner := func(keys ...string) *StoredVertexAbsence[string, string] {
-		owner := &StoredVertexAbsence[string, string]{cache: graph, storage: graph.storage, before: make(map[string]storedVertexAbsenceRow)}
+		owner := &StoredVertexAbsence[string, string]{cache: graph, storage: graph.storage, before: make(map[string]storedVertexPhysicalRow)}
 		for _, key := range keys {
-			owner.before[key] = storedVertexAbsenceRow{}
+			owner.before[key] = storedVertexPhysicalRow{}
 		}
 		return owner
 	}
@@ -129,12 +129,15 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 				}
 				defer tx.Abort()
 				effects := []VertexItem[string, string]{{Key: key, CausalBarrier: true}}
-				if _, owner, err := tx.OwnRejectedPutEffects(ctx, effects, before.HLC, nil); owner != nil || err != nil {
-					t.Fatalf("an older D3 acquired ownership: %v/%v", owner, err)
+				if repair, err := tx.OwnRejectedPutEffects(ctx, effects, before.HLC, nil); repair != nil || err != nil {
+					t.Fatalf("an older D3 acquired ownership: %v/%v", repair, err)
 				}
-				_, owner, err = tx.OwnRejectedPutEffects(ctx, effects, stamp, nil)
+				repair, err := tx.OwnRejectedPutEffects(ctx, effects, stamp, nil)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if repair != nil {
+					owner = repair.Absence()
 				}
 				tx.Commit()
 			case "peer D4":
@@ -336,16 +339,16 @@ func TestStoredVertexRejectedPutClearsItsCanceledBarrier(t *testing.T) {
 	}
 	equal := func(a, b string) bool { return a == b }
 	wrong := []VertexItem[string, string]{{Key: key, Value: "foreign"}}
-	if lineage, owner, err := stage.OwnRejectedPutEffects(ctx, wrong, stamp, equal); lineage != 0 || owner != nil || err != nil {
-		t.Fatalf("foreign live postimage acquired ownership: %d, %v, %v", lineage, owner, err)
+	if repair, err := stage.OwnRejectedPutEffects(ctx, wrong, stamp, equal); repair != nil || err != nil {
+		t.Fatalf("foreign live postimage acquired ownership: %v, %v", repair, err)
 	}
 	if _, found := graph.vertexBarrierEdits[key]; !found {
 		t.Fatal("unproved ownership discarded the staged cancellation")
 	}
 	effects := []VertexItem[string, string]{live}
-	lineage, owner, err := stage.OwnRejectedPutEffects(ctx, effects, stamp, equal)
-	if lineage == 0 || owner != nil || err != nil || graph.hasPendingVertexAbsencesLocked() {
-		t.Fatalf("could not certify live-only final scope: %d, %v, %v", lineage, owner, err)
+	repair, err := stage.OwnRejectedPutEffects(ctx, effects, stamp, equal)
+	if repair == nil || repair.Lineage() == 0 || repair.Absence() != nil || err != nil || graph.hasPendingVertexAbsencesLocked() {
+		t.Fatalf("could not certify live-only final scope: %v, %v", repair, err)
 	}
 	if _, found := graph.vertexBarrierEdits[key]; found || graph.vertexBarrierCount != 0 {
 		t.Fatal("ownership handoff retained an intra-request D3 cancellation")
