@@ -343,6 +343,19 @@ func (c *GraphCache[S, T]) putVerticesWithExpiration(items []VertexItem[S, T], o
 				unlock()
 				return err
 			}
+		}
+		if c.storage != nil {
+			clocks, err := c.coldVertexClocksLocked(vertexItemKeys(items), nil)
+			if err != nil {
+				if c.searchIndex != nil {
+					c.searchCommitMu.Unlock()
+				}
+				unlock()
+				return err
+			}
+			c.retainColdVertexClocksLocked(clocks)
+		}
+		if c.searchIndex != nil {
 			c.searchIndex.IndexManyPreparedValidatedAt(indexItems, applicationTime)
 		}
 		for i := range items {
@@ -501,6 +514,19 @@ func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], 
 				unlock()
 				return nil, nil, err
 			}
+		}
+		if !useHLC && c.storage != nil {
+			clocks, err := c.coldVertexClocksLocked(vertexKeysAt(items, finalApplied), nil)
+			if err != nil {
+				if c.searchIndex != nil {
+					c.searchCommitMu.Unlock()
+				}
+				unlock()
+				return nil, nil, err
+			}
+			c.retainColdVertexClocksLocked(clocks)
+		}
+		if c.searchIndex != nil {
 			c.searchIndex.IndexManyPreparedValidatedAt(indexItems, applicationTime)
 		}
 		for _, i := range finalApplied {

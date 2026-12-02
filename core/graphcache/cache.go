@@ -350,7 +350,7 @@ func (c *GraphCache[S, T]) putLocalVertexLockedAtMode(key S, value T, expiration
 
 // ensureVertexLocked auto-creates an endpoint vertex (used by edge writes)
 // without overwriting an existing value.
-func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time) {
+func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time, coldClock hlc.Timestamp) {
 	if c.vertices.HasAt(key, now) {
 		return
 	}
@@ -360,6 +360,7 @@ func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time) 
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
+	c.retainColdVertexClockLocked(key, coldClock)
 	var value T
 	physicallyExisted := c.vertices.UpsertWithExpiration(key, value, expiration)
 	if !physicallyExisted && c.hasVertexDictionaryRefs() {
@@ -438,6 +439,11 @@ func (c *GraphCache[S, T]) PutVertexWithExpirationIfAbsent(key S, value T, expir
 	if c.vertices.Has(key) {
 		return false
 	}
+	clocks, err := c.coldVertexClocksLocked([]S{key}, nil)
+	if err != nil {
+		return false
+	}
+	c.retainColdVertexClocksLocked(clocks)
 	return c.putLocalVertexLocked(key, value, expiration)
 }
 

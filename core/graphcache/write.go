@@ -28,11 +28,15 @@ func (c *GraphCache[S, T]) addEdgeContribHLCModeLocked(tail, head S, w float32, 
 	if !contribID.IsZero() && c.edgeContributionTombstoneLockedAt(EdgeContributionKey[S]{Tail: tail, Head: head, ContribID: contribID}, now) {
 		return false, c.edges.liveSumAt(tail, head, now)
 	}
+	clocks, err := c.implicitEdgeVertexClocksLocked(tail, head, now, noEndpointCreation)
+	if err != nil {
+		return false, 0
+	}
 	created, tailID, headID, applied, effective := c.edges.addWithExpirationContribHLCAt(tail, head, w, expiration, contribID, ts, now)
 	if applied || created {
 		if !noEndpointCreation {
-			c.ensureVertexLocked(tail, expiration, now)
-			c.ensureVertexLocked(head, expiration, now)
+			c.ensureVertexLocked(tail, expiration, now, clocks[tail])
+			c.ensureVertexLocked(head, expiration, now, clocks[head])
 		}
 		c.onEdgeAddedLocked(created, tailID, headID, head)
 	}
@@ -126,9 +130,13 @@ func (c *GraphCache[S, T]) putEdgeModeLockedAt(tail, head S, w float32, expirati
 		c.deleteEdgeLocked(tail, head)
 		return false
 	}
+	clocks, err := c.implicitEdgeVertexClocksLocked(tail, head, now, noEndpointCreation)
+	if err != nil {
+		return false
+	}
 	if !noEndpointCreation {
-		c.ensureVertexLocked(tail, expiration, now)
-		c.ensureVertexLocked(head, expiration, now)
+		c.ensureVertexLocked(tail, expiration, now, clocks[tail])
+		c.ensureVertexLocked(head, expiration, now, clocks[head])
 	}
 	created, tailID, headID, before := c.edges.putWithExpiration(tail, head, w, expiration)
 	c.onEdgeAddedLocked(created, tailID, headID, head)
@@ -137,19 +145,30 @@ func (c *GraphCache[S, T]) putEdgeModeLockedAt(tail, head S, w float32, expirati
 }
 
 func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expiration time.Time, before, ts hlc.Timestamp, derivedAggregate, noEndpointCreation bool, now time.Time) bool {
+	clocks, err := c.implicitEdgeVertexClocksLocked(tail, head, now, noEndpointCreation)
+	if err != nil {
+		return false
+	}
 	created, tailID, headID, applied := c.edges.putWithExpirationHLCMode(tail, head, w, expiration, ts, derivedAggregate, now)
 	if !applied {
 		return false
 	}
 	if !noEndpointCreation {
-		c.ensureVertexLocked(tail, expiration, now)
-		c.ensureVertexLocked(head, expiration, now)
+		c.ensureVertexLocked(tail, expiration, now, clocks[tail])
+		c.ensureVertexLocked(head, expiration, now, clocks[head])
 	}
 	if created {
 		c.onEdgeAddedLocked(true, tailID, headID, head)
 	}
 	c.updateEdgeWatermarkUsageLocked(EdgeKey[S]{Tail: tail, Head: head}, before, ts)
 	return true
+}
+
+func (c *GraphCache[S, T]) implicitEdgeVertexClocksLocked(tail, head S, now time.Time, noEndpointCreation bool) (map[S]hlc.Timestamp, error) {
+	if noEndpointCreation {
+		return nil, nil
+	}
+	return c.coldVertexClocksLocked([]S{tail, head}, &now)
 }
 
 // deleteEdgeLocked removes one edge and updates all edge-owned secondary

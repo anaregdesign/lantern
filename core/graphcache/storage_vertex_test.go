@@ -625,3 +625,117 @@ func TestAppliedVertexCutUsesDurableColdAndPendingWarmClocks(t *testing.T) {
 		t.Fatalf("newer Delete counted a cold identity twice: %d, want %d", got, initial)
 	}
 }
+
+func TestNoncausalColdVertexWritesRetainCommittedClocks(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wall := time.Now().UTC()
+	elapsed, deadline := wall.Add(-time.Second), wall.Add(time.Hour)
+	stamp := hlc.Timestamp{WallNs: 10, NodeID: hlc.NodeID{1}}
+	keys := []string{"ordinary", "conditional", "batch-conditional", "born", "add", "put", "staged"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range keys {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key, HLC: stamp, Expiration: elapsed}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	now := elapsed.Add(-time.Second)
+	graph.applicationClock = func() time.Time { return now }
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.RestoreStorage(ctx, rows, view), view.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if len(graph.vertexHLC) != 0 {
+		t.Fatal("fixture retained a resident cold clock")
+	}
+	now = wall
+	if err := graph.PutVertexWithExpiration("ordinary", "replaced", deadline); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.PutVertexWithExpirationIfAbsent("conditional", "replaced", deadline) {
+		t.Fatal("elapsed Vertex blocked singular ifAbsent")
+	}
+	if written, skips, err := graph.PutVerticesWithExpirationIfAbsentChecked([]VertexItem[string, string]{{Key: "batch-conditional", Value: "replaced", Expiration: deadline}, {Key: "ordinary"}}); err != nil || written != 1 || !slices.Equal(skips, []string{"ordinary"}) {
+		t.Fatalf("batch ifAbsent written=%d skipped=%v err=%v", written, skips, err)
+	}
+	if err := graph.PutVertexWithExpiration("born", "expired", elapsed); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.AddEdgeWithExpirationContrib("add", "new", 2, deadline, ContribID{1}) {
+		t.Fatal("Edge Add did not revive its endpoint")
+	}
+	graph.PutEdgeWithExpiration("put", "new", 3, deadline)
+	add := []EdgeItem[string]{{Tail: "staged", Head: "new", Weight: 5, Expiration: deadline, ContribID: ContribID{2}}}
+	tx, err := graph.BeginEdgeAdd(add, stamp, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.Abort()
+	if _, deadline, present, cold := graph.vertices.PeekResident("staged"); !present || !cold || !deadline.Equal(elapsed) || graph.vertexHLC["staged"] != (hlc.Timestamp{}) {
+		t.Fatalf("aborted endpoint changed residency: deadline=%v present=%t cold=%t clock=%v", deadline, present, cold, graph.vertexHLC["staged"])
+	}
+	tx, err = graph.BeginEdgeAdd(add, stamp, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Abort()
+	tx.Commit()
+	if stats := graph.CausalMetadataStats(); stats.VertexEntries != len(keys) || stats.VertexEntriesHighWater != len(keys) {
+		t.Fatalf("warming duplicated causal identities: %+v", stats)
+	}
+	for _, key := range keys {
+		if got := graph.vertexHLC[key]; got != stamp {
+			t.Fatalf("warm clock for %q = %v, want %v", key, got, stamp)
+		}
+	}
+	if _, _, present, _ := graph.vertices.PeekResident("born"); present {
+		t.Fatal("born-expired unsigned Put left a payload")
+	}
+	if got := graph.vertexHLC["new"]; got != (hlc.Timestamp{}) {
+		t.Fatalf("new implicit endpoint acquired a clock: %v", got)
+	}
+	changed := StorageKeys[string]{Vertices: keys, Edges: []EdgeKey[string]{{Tail: "add", Head: "new"}, {Tail: "put", Head: "new"}, {Tail: "staged", Head: "new"}}}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return graph.StoreRows(ctx, rows, snap, w, gen, changed)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		for _, key := range keys {
+			meta, found, err := rows.GetVertexMetadata(snap, gen, key)
+			if err != nil || found != (key != "born") || found && (meta.HLC != stamp || !meta.Expiration.Equal(deadline)) {
+				t.Fatalf("durable %q = %+v/%t/%v", key, meta, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Closed storage makes any unexpected pin fail. Warm and absent targets
+	// still use the same in-memory writes as before.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.PutVertexWithExpiration("ordinary", "still warm", deadline); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.AddEdgeWithExpirationContrib("ordinary", "another-new", 1, deadline, ContribID{3}) || graph.StorageError() != nil {
+		t.Fatalf("warm/absent targets unexpectedly used storage: %v", graph.StorageError())
+	}
+}

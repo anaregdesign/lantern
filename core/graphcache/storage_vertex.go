@@ -266,6 +266,62 @@ func (c *GraphCache[S, T]) appliedVertexPreimageLocked(cut *graphstore.ReadView,
 	return item, nil
 }
 
+// coldVertexClocksLocked reads clocks for slots about to become warm without
+// a Vertex HLC of their own. An endpoint sample excludes live endpoints,
+// which the implicit write leaves in place. Warm and absent slots need no pin.
+func (c *GraphCache[S, T]) coldVertexClocksLocked(keys []S, endpointAt *time.Time) (_ map[S]hlc.Timestamp, err error) {
+	if c.storage == nil {
+		return nil, nil
+	}
+	var cut *graphstore.ReadView
+	defer func() {
+		if cut != nil {
+			if closeErr := cut.Close(); closeErr != nil {
+				err = errors.Join(err, c.storage.fence(closeErr))
+			}
+		}
+	}()
+	var clocks map[S]hlc.Timestamp
+	for _, key := range keys {
+		if _, found := clocks[key]; found {
+			continue
+		}
+		_, expiration, present, cold := c.vertices.PeekResident(key)
+		if !cold || endpointAt != nil && cache.IsLiveAt(expiration, *endpointAt) {
+			continue
+		}
+		if cut == nil {
+			if err := c.StorageError(); err != nil {
+				return nil, err
+			}
+			cut, err = c.storage.read()
+			if err != nil {
+				return nil, c.storage.fence(err)
+			}
+			clocks = make(map[S]hlc.Timestamp)
+		}
+		before, err := c.appliedVertexPreimageLocked(cut, key, expiration, present, cold)
+		if err != nil {
+			return nil, err
+		}
+		clocks[key] = before.meta.HLC
+	}
+	return clocks, nil
+}
+
+func (c *GraphCache[S, T]) retainColdVertexClocksLocked(clocks map[S]hlc.Timestamp) {
+	for key, stamp := range clocks {
+		c.retainColdVertexClockLocked(key, stamp)
+	}
+}
+
+func (c *GraphCache[S, T]) retainColdVertexClockLocked(key S, stamp hlc.Timestamp) {
+	if stamp != (hlc.Timestamp{}) {
+		// The pin proved an identity already included in causal accounting.
+		c.recordVertexHLCWithKnownClockLocked(key, stamp, true)
+	}
+}
+
 // StoredVertexPutWitness identifies the exact applied payload of a pending
 // WAL owner. A missing witness permits only a clean durable preimage.
 type StoredVertexPutWitness[T any] struct {
