@@ -154,3 +154,48 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 		t.Fatal("ordinary floor journaling did not resume after durable selection")
 	}
 }
+
+func TestAppliedVertexBarrierPreimagesUseCommittedFloorsAndExplicitClears(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp, later := hlc.Timestamp{WallNs: 4}, hlc.Timestamp{WallNs: 5}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "absent"}, graphstore.Floor{HLC: stamp}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "cold"}, graphstore.Floor{HLC: stamp}),
+			rows.PutVertex(w, gen, "cold", graphstore.Vertex[string]{Value: "before", HLC: later}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorageForServing(ctx, rows, view) }); err != nil {
+		t.Fatal(err)
+	}
+	// Remove the mirror to make accidental reads from it observable. The
+	// slice under test is the preimage, so no accepted mutation follows.
+	graph.vertexCausalBarriers = nil
+	if graph.PutVertexWithExpirationHLC("absent", "stale", time.Time{}, hlc.Timestamp{WallNs: 3}) {
+		t.Fatal("an absent Vertex bypassed its committed D3")
+	}
+	graph.vertexBarrierEdits = map[string]hlc.Timestamp{"absent": {}, "pending": later}
+	before, err := graph.appliedVertexPreimagesLocked(ctx, []string{"absent", "pending", "cold", "cold"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before) != 3 || before["absent"].hasFloors() || before["pending"].barrier.HLC != later || before["cold"].barrier.HLC != stamp ||
+		before["cold"].meta.HLC != later || !before["cold"].coldClocked {
+		t.Fatalf("invalid applied D3/Vertex preimages: %+v", before)
+	}
+	if !takeStoredVertexClock(before, "cold") || takeStoredVertexClock(before, "cold") || before["cold"].barrier.HLC != stamp {
+		t.Fatal("duplicate slot consumption lost the earlier floor witness")
+	}
+}

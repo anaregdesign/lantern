@@ -109,7 +109,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		}
 		floors++
 	}
-	if floors != len(c.vertexCausalBarriers)+len(c.edgeCausalBarriers)+len(c.vertexTombstones)+len(c.edgeTombstones)+len(c.edgeContributionTombstones) {
+	if floors != c.vertexBarrierCount+len(c.edgeCausalBarriers)+len(c.vertexTombstones)+len(c.edgeTombstones)+len(c.edgeContributionTombstones) {
 		return false, nil
 	}
 	// Nonresident payloads belong to the active durable revision. A retired

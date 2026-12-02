@@ -167,7 +167,7 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 		keys.Vertices = nil
 		c.StoragePublished(keys)
 		for _, effect := range expiredFloors {
-			c.installExpiryFloorLocked(effect)
+			c.installExpiryFloorLocked(effect, false)
 		}
 		return nil
 	}
@@ -503,16 +503,20 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 		c.removeStoredEdgeLocked(edge.Key, edge.Before.HLC)
 	}
 	for _, floor := range effects.Floors {
-		c.installExpiryFloorLocked(floor)
+		c.installExpiryFloorLocked(floor, true)
 	}
 	return len(effects.Edges), nil
 }
 
-func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry[S]) {
+func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry[S], clean bool) {
 	key := floor.Key
 	switch key.Kind {
 	case graphstore.VertexTombstone:
-		c.clearVertexTombstoneWithRetainedClockLocked(key.Key, floor.RetainedVertexClock)
+		if clean {
+			c.clearVertexTombstoneWithRetainedIdentityLocked(key.Key, floor.RetainedVertexClock || floor.RetainedVertexBarrier)
+		} else {
+			c.clearVertexTombstoneWithRetainedClockLocked(key.Key, floor.RetainedVertexClock)
+		}
 	case graphstore.EdgeTombstone:
 		c.clearEdgeTombstoneLocked(key.Tail, key.Head)
 	case graphstore.ContributionTombstone:

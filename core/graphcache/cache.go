@@ -154,6 +154,7 @@ type GraphCache[S comparable, T any] struct {
 	// Replication snapshots export them separately from the live graph.
 	vertexCausalBarriers map[S]hlc.Timestamp
 	vertexBarrierEdits   map[S]hlc.Timestamp // Missing is settled, zero stages a floor removal.
+	vertexBarrierCount   int
 	edgeCausalBarriers   map[EdgeKey[S]]hlc.Timestamp
 
 	// causalLimits and the usage counters implement the separate HA metadata

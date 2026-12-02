@@ -9,6 +9,28 @@ func (s *storageResidency[S, T]) tracksVertexBarrierEdits() bool {
 	return s != nil && s.trackVertexBarrierEdits && !s.graphSnapshotReplay
 }
 
+func (c *GraphCache[S, T]) appliedVertexBarrierOverrideLocked(key S) (graphstore.Floor, bool) {
+	if !c.storage.tracksVertexBarrierEdits() {
+		return graphstore.Floor{HLC: c.vertexCausalBarriers[key]}, true
+	}
+	stamp, changed := c.vertexBarrierEdits[key]
+	return graphstore.Floor{HLC: stamp}, changed
+}
+
+func (c *GraphCache[S, T]) appliedVertexBarrierFromCutLocked(view *graphstore.ReadView, key S) (graphstore.Floor, error) {
+	if floor, overridden := c.appliedVertexBarrierOverrideLocked(key); overridden {
+		return floor, nil
+	}
+	if view == nil {
+		return graphstore.Floor{}, c.storage.fence(graphstore.ErrGenerationChanged)
+	}
+	floor, _, err := c.storage.rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key})
+	if err != nil {
+		return graphstore.Floor{}, c.storage.fence(err)
+	}
+	return floor, nil
+}
+
 func (c *GraphCache[S, T]) trackVertexBarrierEditLocked(key S, stamp hlc.Timestamp) {
 	if !c.storage.tracksVertexBarrierEdits() {
 		return

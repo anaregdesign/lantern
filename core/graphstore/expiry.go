@@ -103,11 +103,12 @@ type EdgeExpiry[K comparable] struct {
 	Before Edge
 }
 
-// FloorExpiry records the deleted floor and whether its Vertex still
-// owns a retained causal clock on the writer's cut.
+// FloorExpiry records the deleted floor and any Vertex identity that
+// survives it. When there is no retained Vertex clock, check for a D3.
 type FloorExpiry[K comparable] struct {
 	FloorEntry[K]
-	RetainedVertexClock bool
+	RetainedVertexClock   bool
+	RetainedVertexBarrier bool
 }
 
 // ReclaimExpired removes expired payloads and tombstones at a fixed recovery
@@ -355,6 +356,9 @@ func (r *Rows[K, V]) expiredFloorEffect(snap *tarp.Snapshot, gen uint64, key Flo
 	// pass transfers it to a barrier or physically removes the row.
 	metadata, found, err := r.GetVertexMetadata(snap, gen, key.Key)
 	effect.RetainedVertexClock = found && metadata.HLC != (hlc.Timestamp{})
+	if err == nil && !effect.RetainedVertexClock {
+		_, effect.RetainedVertexBarrier, err = r.GetFloor(snap, gen, FloorKey[K]{Kind: VertexBarrier, Key: key.Key})
+	}
 	return effect, err
 }
 

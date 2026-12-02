@@ -110,8 +110,9 @@ func (c *GraphCache[S, T]) hasStoredVertexClockLocked(key S, row storedVertexBef
 // An application can consume the prior clock only once. Later slots for the
 // same key use the preceding applied state.
 func takeStoredVertexClock[S comparable](before map[S]storedVertexBefore, key S) bool {
-	if before != nil && before[key].coldClocked {
-		delete(before, key)
+	if state := before[key]; state.coldClocked {
+		state.coldClocked = false
+		before[key] = state
 		return true
 	}
 	return false
@@ -225,7 +226,8 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 			continue
 		}
 		_, expiration, present, cold := c.vertices.PeekResident(key)
-		if cold && cut == nil {
+		_, barrierEdited := c.vertexBarrierEdits[key]
+		if cut == nil && (cold || c.storage.tracksVertexBarrierEdits() && !barrierEdited) {
 			cut, err = c.storage.read()
 			if err != nil {
 				return nil, c.storage.fence(err)
@@ -240,30 +242,37 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 	return before, ctx.Err()
 }
 
-// appliedVertexPreimageLocked resolves a resident slot under the graph lock.
-// A cold slot needs a pinned committed cut. Warm, absent, and floor state
-// may have already been applied in the current operation or Snapshot replay.
+// appliedVertexPreimageLocked resolves the graph under the mutation lock. A
+// cold payload stamp and an untouched D3 both come from the borrowed cut.
 func (c *GraphCache[S, T]) appliedVertexPreimageLocked(cut *graphstore.ReadView, key S, expiration time.Time, present, cold bool) (storedVertexBefore, error) {
 	tombstone := c.vertexTombstones[key]
 	item := storedVertexBefore{
 		present:   present,
-		barrier:   graphstore.Floor{HLC: c.vertexCausalBarriers[key]},
 		tombstone: graphstore.Floor{HLC: tombstone.ts, Expiration: tombstone.expiration},
 	}
+	barrier, err := c.appliedVertexBarrierFromCutLocked(cut, key)
+	if err != nil {
+		return storedVertexBefore{}, err
+	}
+	item.barrier = barrier
 	if !cold {
 		item.meta = graphstore.VertexMetadata{HLC: c.vertexHLC[key], Expiration: expiration}
 		return item, nil
 	}
-	meta, exists, err := c.storage.rows.GetVertexMetadata(cut.Snapshot, cut.Generation, key)
+	item.meta, err = c.storage.readColdVertexMetadata(cut, key, expiration)
+	item.coldClocked = item.meta.HLC != (hlc.Timestamp{})
+	return item, err
+}
+
+func (s *storageResidency[S, T]) readColdVertexMetadata(cut *graphstore.ReadView, key S, expiration time.Time) (graphstore.VertexMetadata, error) {
+	meta, exists, err := s.rows.GetVertexMetadata(cut.Snapshot, cut.Generation, key)
 	if err != nil {
-		return storedVertexBefore{}, c.storage.fence(err)
+		return graphstore.VertexMetadata{}, s.fence(err)
 	}
 	if !exists || !meta.Expiration.Equal(expiration) {
-		return storedVertexBefore{}, c.storage.fence(graphstore.ErrInvalidRow)
+		return graphstore.VertexMetadata{}, s.fence(graphstore.ErrInvalidRow)
 	}
-	item.meta = meta
-	item.coldClocked = meta.HLC != (hlc.Timestamp{})
-	return item, nil
+	return meta, nil
 }
 
 // coldVertexClocksLocked reads clocks for slots about to become warm without
@@ -286,7 +295,7 @@ func (c *GraphCache[S, T]) coldVertexClocksLocked(keys []S, endpointAt *time.Tim
 		if _, found := clocks[key]; found {
 			continue
 		}
-		_, expiration, present, cold := c.vertices.PeekResident(key)
+		_, expiration, _, cold := c.vertices.PeekResident(key)
 		if !cold || endpointAt != nil && cache.IsLiveAt(expiration, *endpointAt) {
 			continue
 		}
@@ -300,11 +309,11 @@ func (c *GraphCache[S, T]) coldVertexClocksLocked(keys []S, endpointAt *time.Tim
 			}
 			clocks = make(map[S]hlc.Timestamp)
 		}
-		before, err := c.appliedVertexPreimageLocked(cut, key, expiration, present, cold)
+		metadata, err := c.storage.readColdVertexMetadata(cut, key, expiration)
 		if err != nil {
 			return nil, err
 		}
-		clocks[key] = before.meta.HLC
+		clocks[key] = metadata.HLC
 	}
 	return clocks, nil
 }
@@ -503,10 +512,12 @@ func (c *GraphCache[S, T]) appliedStoredVertexBeforeLocked(view *graphstore.Read
 	// The applied floors govern supersession. They can differ from the
 	// committed cut while a WAL owner is pending or recovery has normalized
 	// elapsed floors. Exact writers still require both views to be floor-free.
-	before.barrier = graphstore.Floor{HLC: c.vertexCausalBarriers[key]}
+	if barrier, overridden := c.appliedVertexBarrierOverrideLocked(key); overridden {
+		before.barrier = barrier
+	}
 	tombstone := c.vertexTombstones[key]
 	before.tombstone = graphstore.Floor{HLC: tombstone.ts, Expiration: tombstone.expiration}
-	if committed.hasFloors() || (committed.present && !committed.meta.HLC.Less(stamp)) || c.vertexHasFloorsLocked(key) {
+	if committed.hasFloors() || (committed.present && !committed.meta.HLC.Less(stamp)) || before.hasFloors() {
 		return before, nil
 	}
 	if cold || (!present && !committed.present && before.meta.HLC == (hlc.Timestamp{})) {

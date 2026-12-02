@@ -272,6 +272,9 @@ func (c *GraphCache[S, T]) installVertexCausalBarrierLocked(key S, ts hlc.Timest
 		c.vertexCausalBarriers = make(map[S]hlc.Timestamp)
 	}
 	c.vertexCausalBarriers[key] = ts
+	if !present {
+		c.vertexBarrierCount++
+	}
 	c.updateVertexCausalIdentityLocked(key, before, true)
 	return true
 }
@@ -281,6 +284,7 @@ func (c *GraphCache[S, T]) clearVertexCausalBarrierLocked(key S) {
 		return
 	}
 	delete(c.vertexCausalBarriers, key)
+	c.vertexBarrierCount--
 	if len(c.vertexCausalBarriers) == 0 {
 		c.vertexCausalBarriers = nil
 	}
@@ -293,12 +297,18 @@ func (c *GraphCache[S, T]) clearVertexTombstoneLocked(key S) {
 }
 
 func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedClockLocked(key S, retainedClock bool) {
+	_, clocked := c.vertexHLC[key]
+	_, hasBarrier := c.vertexCausalBarriers[key]
+	c.clearVertexTombstoneWithRetainedIdentityLocked(key, retainedClock || clocked || hasBarrier)
+}
+
+func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedIdentityLocked(key S, retainsIdentity bool) {
 	_, present := c.vertexTombstones[key]
 	delete(c.vertexTombstones, key)
 	c.compactVertexTombstoneDeadlinesLocked()
 	c.refreshOldestVertexTombstoneDeadlineLocked()
 	if present {
-		c.updateVertexCausalIdentityLocked(key, true, retainedClock || c.vertexHasCausalStateLocked(key))
+		c.updateVertexCausalIdentityLocked(key, true, retainsIdentity)
 	}
 }
 

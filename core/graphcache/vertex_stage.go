@@ -40,6 +40,7 @@ type stagedVertexCausalUndo[S comparable] struct {
 	barriers       map[S]stagedValue[hlc.Timestamp]
 	barrierEditMap map[S]hlc.Timestamp
 	barrierEdits   map[S]stagedValue[hlc.Timestamp]
+	barrierCount   int
 
 	hlcHighWater   int
 	identities     int
@@ -192,6 +193,7 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 	u.tombstoneMap = c.vertexTombstones
 	u.tombstones = make(map[S]stagedValue[tombstoneEntry], len(keys))
 	u.barrierMap = c.vertexCausalBarriers
+	u.barrierCount = c.vertexBarrierCount
 	u.barriers = make(map[S]stagedValue[hlc.Timestamp], len(keys))
 	u.barrierEditMap = c.vertexBarrierEdits
 	if u.barrierEditMap != nil {
@@ -244,6 +246,7 @@ func restoreStagedVertexCausalUndo[S comparable, T any](
 	restoreStagedValues(&c.vertexHLC, u.hlcMap, u.hlcs)
 	restoreStagedValues(&c.vertexTombstones, u.tombstoneMap, u.tombstones)
 	restoreStagedValues(&c.vertexCausalBarriers, u.barrierMap, u.barriers)
+	c.vertexBarrierCount = u.barrierCount
 	restoreStagedValues(&c.vertexBarrierEdits, u.barrierEditMap, u.barrierEdits)
 	c.vertexHLCHighWater = u.hlcHighWater
 	c.vertexCausalIdentityCount = u.identities

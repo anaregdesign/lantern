@@ -338,12 +338,15 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 			clock := hlc.Timestamp{WallNs: 2}
 			key := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "clocked"}
 			zero := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "clockless"}
+			barrier := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "barrier"}
 			err = db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 				return errors.Join(
 					rows.PutVertex(w, gen, key.Key, graphstore.Vertex[string]{Value: "kept", Expiration: ttl, HLC: clock}),
 					rows.PutVertex(w, gen, zero.Key, graphstore.Vertex[string]{Value: "unclocked", Expiration: ttl}),
 					rows.PutFloor(w, gen, key, tombstone),
 					rows.PutFloor(w, gen, zero, tombstone),
+					rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: clock}),
+					rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: barrier.Key}, tombstone),
 				)
 			})
 			if err != nil {
@@ -379,7 +382,7 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				t.Fatal("fixture did not recover the acknowledged Vertex without a resident clock")
 			}
 			before := c.CausalMetadataStats()
-			if before.VertexEntries != 2 || !before.OldestVertexRetentionDeadline.Equal(d4Deadline) {
+			if before.VertexEntries != 3 || !before.OldestVertexRetentionDeadline.Equal(d4Deadline) {
 				t.Fatalf("initial causal stats = %+v", before)
 			}
 			checkBefore := func() {
@@ -400,6 +403,9 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 			gate := func(commit func() error) error { return commit() }
 			now = d4Deadline.Add(-time.Nanosecond)
 			if mode == "online" {
+				// Online maintenance already has the exact writer's D3 witness.
+				// Force it to prove survival without consulting the mirror.
+				delete(c.vertexCausalBarriers, barrier.Key)
 				if _, _, _, err := c.reclaimOnlineStorage(ctx, gate, now); err != nil {
 					t.Fatal(err)
 				}
@@ -432,7 +438,7 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 
 			now = d4Deadline.Add(-time.Second)
 			after := c.CausalMetadataStats()
-			if after.VertexEntries != 1 || !after.OldestVertexRetentionDeadline.IsZero() ||
+			if after.VertexEntries != 2 || !after.OldestVertexRetentionDeadline.IsZero() ||
 				after.VertexEntriesHighWater != before.VertexEntriesHighWater || c.VertexHLCCount() != 0 {
 				t.Fatalf("expiry removed the surviving cold causal membership: %+v", after)
 			}

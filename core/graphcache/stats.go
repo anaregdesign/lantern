@@ -43,7 +43,7 @@ func (c *GraphCache[S, T]) VertexHLCHighWater() int {
 func (c *GraphCache[S, T]) CausalBarrierCounts() (vertices, edges int) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return len(c.vertexCausalBarriers), len(c.edgeCausalBarriers)
+	return c.vertexBarrierCount, len(c.edgeCausalBarriers)
 }
 
 // CapacityFootprint returns the identities retained by the live graph or by
@@ -55,7 +55,7 @@ func (c *GraphCache[S, T]) CausalBarrierCounts() (vertices, edges int) {
 func (c *GraphCache[S, T]) CapacityFootprint() (vertices, edges int) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.vertices.Count() + len(c.vertexCausalBarriers), c.edges.count() + len(c.edgeCausalBarriers)
+	return c.vertices.Count() + c.vertexBarrierCount, c.edges.count() + len(c.edgeCausalBarriers)
 }
 
 // SearchIndexStats returns the current number of distinct terms and indexed

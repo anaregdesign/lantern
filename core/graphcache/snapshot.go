@@ -130,7 +130,7 @@ func (c *GraphCache[S, T]) SnapshotCausalBarriers() CausalBarrierSnapshot[S] {
 
 func (c *GraphCache[S, T]) snapshotCausalBarriersRLocked() CausalBarrierSnapshot[S] {
 	out := CausalBarrierSnapshot[S]{
-		Vertices: make([]SnapshotVertexCausalBarrier[S], 0, len(c.vertexCausalBarriers)),
+		Vertices: make([]SnapshotVertexCausalBarrier[S], 0, c.vertexBarrierCount),
 		Edges:    make([]SnapshotEdgeCausalBarrier[S], 0, len(c.edgeCausalBarriers)),
 	}
 	for key, ts := range c.vertexCausalBarriers {

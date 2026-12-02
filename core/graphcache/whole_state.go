@@ -52,6 +52,7 @@ type graphCacheWholeState[S comparable, T any] struct {
 
 	vertexBarriers     map[S]hlc.Timestamp
 	vertexBarrierEdits map[S]hlc.Timestamp
+	vertexBarrierCount int
 	edgeBarriers       map[EdgeKey[S]]hlc.Timestamp
 
 	vertexIdentities     int
@@ -255,6 +256,7 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 
 		vertexBarriers:     c.vertexCausalBarriers,
 		vertexBarrierEdits: c.vertexBarrierEdits,
+		vertexBarrierCount: c.vertexBarrierCount,
 		edgeBarriers:       c.edgeCausalBarriers,
 
 		vertexIdentities:     c.vertexCausalIdentityCount,
@@ -299,6 +301,7 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 
 	c.vertexCausalBarriers = state.vertexBarriers
 	c.vertexBarrierEdits = state.vertexBarrierEdits
+	c.vertexBarrierCount = state.vertexBarrierCount
 	c.edgeCausalBarriers = state.edgeBarriers
 
 	c.vertexCausalIdentityCount = state.vertexIdentities
