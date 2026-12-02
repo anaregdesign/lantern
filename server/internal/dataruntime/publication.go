@@ -173,6 +173,17 @@ func publicationGapError() error {
 		errors.New("gapped: mutation publication or Snapshot install requires repair before reading, subscribing, or taking a snapshot"))
 }
 
+// The selected image passed a streaming scan within the native 30-second
+// admission window. Bound the cancellable local restore with an independent
+// budget of the same size. Shutdown joins the owning replication worker.
+const selectedGraphRebuildTimeout = 30 * time.Second
+
+func completeSelectedGraphRebuild(rebuild func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), selectedGraphRebuildTimeout)
+	defer cancel()
+	return rebuild(ctx)
+}
+
 type snapshotInstallCompletion struct {
 	done       chan struct{}
 	watermarks *graphSnapshotWatermarks // replicationCutMu
@@ -429,7 +440,11 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					// while recovery builds the projection under the Core cut.
 					gate.Unlock()
 					s.snapshotReadCutMu.Unlock()
-					if err := rebuild(ctx); err != nil {
+					logger.Warn("publication fault transition",
+						slog.String("event", "snapshot_selected_projection_rebuild_start"),
+						slog.String("fault_source", "snapshot_install"),
+						slog.Uint64("attempt_id", attemptID))
+					if err := completeSelectedGraphRebuild(rebuild); err != nil {
 						result = "selected_projection_rebuild_failed"
 						return err
 					}

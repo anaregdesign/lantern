@@ -3706,7 +3706,10 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 }
 
 func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
-	for _, mode := range []string{"permanent", "finite fallback", "selector refusal", "finite selector refusal", "postselector cancellation"} {
+	for _, mode := range []string{
+		"permanent", "finite selected rebuild", "selector refusal", "finite selector refusal",
+		"postselector peer cancellation", "postselector selected read failure",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			sourceID, targetID, seedID := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
@@ -3758,8 +3761,8 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				put(executor, seedID, 2, before)
 			}
 			refused := strings.HasSuffix(mode, "selector refusal")
-			cancelRebuild := mode == "postselector cancellation"
-			if strings.HasPrefix(mode, "finite ") || cancelRebuild {
+			rebuildFailed := mode == "postselector selected read failure"
+			if strings.HasPrefix(mode, "finite ") || strings.HasPrefix(mode, "postselector ") {
 				after.Expiration = now.Add(time.Hour)
 			}
 			put(sender.Executor(), sourceID, 1, after)
@@ -3850,6 +3853,9 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				if err := finish(true); !selector || !errors.Is(err, denied) || !receiver.SnapshotRepairRequired() {
 					t.Fatalf("Reset selector = %t/%v", selector, err)
 				}
+				if initial.graph != nil {
+					t.Fatal("Reset allocated a detached Graph before the refused selector")
+				}
 			} else {
 				var events bytes.Buffer
 				receiver.logger = slog.New(slog.NewTextHandler(&events, nil))
@@ -3871,12 +3877,12 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 						t.Fatalf("wrong Reset projection: %s", &events)
 					}
 				} else {
-					testSelectedGraphOnlyProjectionWindow(t, receiver, installer, sink.frames, old, cancelRebuild)
+					testSelectedGraphOnlyProjectionWindow(t, receiver, installer, sink.frames, old, mode)
 					want := "graph_projection_rebuilt=true"
-					if cancelRebuild {
+					if rebuildFailed {
 						want = "result=selected_projection_rebuild_failed"
 					}
-					if probe.installed == cancelRebuild || !strings.Contains(events.String(), want) {
+					if probe.installed == rebuildFailed || !strings.Contains(events.String(), want) {
 						t.Fatalf("wrong selected Graph rebuild: %t; %s", probe.installed, &events)
 					}
 				}
@@ -3928,7 +3934,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if !cancelRebuild {
+			if !rebuildFailed {
 				checkSelected(target)
 			}
 			checkRows(old, before)
@@ -3940,30 +3946,39 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 	}
 }
 
-// Observe the first cancellation check after the exact durable revision
-// changes. The fixture can hold that local rebuild window without a runtime
-// test hook or weakening the original verification context.
-type selectedGraphOnlySnapshotTestContext struct {
-	context.Context
-	db       *graphstore.DB
-	before   uint64
+type selectedGraphOnlySnapshotTestHandler struct {
+	slog.Handler
 	selected func()
 }
 
-func (c *selectedGraphOnlySnapshotTestContext) Err() error {
-	if c.db.CommittedRevision() != c.before {
-		c.selected()
-	}
-	return c.Context.Err()
+func (h selectedGraphOnlySnapshotTestHandler) Handle(ctx context.Context, record slog.Record) error {
+	record.Attrs(func(attr slog.Attr) bool {
+		if attr.Key == "event" && attr.Value.String() == "snapshot_selected_projection_rebuild_start" {
+			h.selected()
+			return false
+		}
+		return true
+	})
+	return h.Handler.Handle(ctx, record)
 }
 
 func testSelectedGraphOnlyProjectionWindow(
 	t *testing.T, receiver *Executor, installer replication.SnapshotInstaller,
-	frames []*pb.SnapshotResponse, old *graphstore.ReadView, cancelRebuild bool,
+	frames []*pb.SnapshotResponse, old *graphstore.ReadView, mode string,
 ) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	selected, releaseRebuild := make(chan struct{}), make(chan struct{})
+	resumeRebuild := sync.OnceFunc(func() { close(releaseRebuild) })
+	defer resumeRebuild()
+	receiver.logger = slog.New(selectedGraphOnlySnapshotTestHandler{
+		Handler: receiver.logger.Handler(),
+		selected: func() {
+			close(selected)
+			<-releaseRebuild
+		},
+	})
 	pinned, releaseBackup := make(chan struct{}), make(chan struct{})
 	resumeBackup := sync.OnceFunc(func() { close(releaseBackup) })
 	defer resumeBackup()
@@ -3985,26 +4000,11 @@ func testSelectedGraphOnlyProjectionWindow(
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	selected, releaseRebuild := make(chan struct{}), make(chan struct{})
-	resumeRebuild := sync.OnceFunc(func() { close(releaseRebuild) })
-	defer resumeRebuild()
 	installCtx, cancelInstall := context.WithCancel(ctx)
 	defer cancelInstall()
-	probe := &selectedGraphOnlySnapshotTestContext{
-		Context: installCtx,
-		db:      receiver.runtime.GraphStore(),
-		before:  old.Revision,
-		selected: sync.OnceFunc(func() {
-			close(selected)
-			<-releaseRebuild
-			if cancelRebuild {
-				cancelInstall()
-			}
-		}),
-	}
 	installed := make(chan error, 1)
 	go func() {
-		_, err := installer.Install(probe, &initialSnapshotTestStream{frames: frames})
+		_, err := installer.Install(installCtx, &initialSnapshotTestStream{frames: frames})
 		installed <- err
 	}()
 	select {
@@ -4013,6 +4013,11 @@ func testSelectedGraphOnlyProjectionWindow(
 		t.Fatalf("native install never entered selected rebuild: %v", err)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	db := receiver.runtime.GraphStore()
+	wantRevision := old.Revision + 1
+	if revision := db.CommittedRevision(); revision != wantRevision {
+		t.Fatalf("rebuild started at revision %d, want %d", revision, wantRevision)
 	}
 
 	committedRead := make(chan error, 1)
@@ -4038,19 +4043,43 @@ func testSelectedGraphOnlyProjectionWindow(
 	if len(edges) != 1 || edges["tail->head"].GetWeight() != 7 {
 		t.Fatalf("old Backup streamed selected Edge during rebuild: %v", edges)
 	}
+	switch mode {
+	case "postselector peer cancellation":
+		cancelInstall()
+	case "postselector selected read failure":
+		// Inject exact active-revision drift without changing any relay or
+		// Graph bytes. The selected-read admission must refuse this cut.
+		if err := db.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			key := tarpServiceKey(gen, tarpRelayManifest)
+			value, err := snapshot.Get(key)
+			if err != nil {
+				return err
+			}
+			batch.Put(key, value)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wantRevision++
+	}
 	resumeRebuild()
-	if err := <-installed; cancelRebuild {
-		if !errors.Is(err, context.Canceled) || !receiver.SnapshotRepairRequired() || !receiver.snapshotGenerationAttempted {
-			t.Fatalf("canceled selected rebuild released its fence: %v", err)
+	if err := <-installed; mode == "postselector selected read failure" {
+		if !errors.Is(err, graphstore.ErrGenerationChanged) || !receiver.SnapshotRepairRequired() || !receiver.snapshotGenerationAttempted {
+			t.Fatalf("selected-read failure released its fence: %v", err)
 		}
 		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: frames}); err == nil {
-			t.Fatal("canceled selected rebuild retried the old Snapshot")
+			t.Fatal("failed selected read retried the old Snapshot")
 		}
-		if revision := probe.db.CommittedRevision(); revision != old.Revision+1 {
-			t.Fatalf("failed local rebuild moved durable revision: %d, want %d", revision, old.Revision+1)
+	} else {
+		if err != nil || receiver.SnapshotRepairRequired() {
+			t.Fatalf("owned rebuild failed to resume service: %v", err)
 		}
-	} else if err != nil {
-		t.Fatal(err)
+		if _, err := receiver.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "head"}); err != nil {
+			t.Fatalf("public read after owned rebuild: %v", err)
+		}
+	}
+	if revision := db.CommittedRevision(); revision != wantRevision {
+		t.Fatalf("postselector work advanced revision to %d, want %d", revision, wantRevision)
 	}
 }
 

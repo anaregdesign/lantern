@@ -95,6 +95,9 @@ func (s *SelectedGraphOnlyStorageRebuild[S, T]) Complete(ctx context.Context) (e
 	if err := candidate.restoreStorageRows(ctx, rows.Recovery(view.Rows()), s.at, mode, nil); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	next := candidate.wholeStateLocked()
 	next.preserveLifetimeLocked(c)
 	c.installWholeStateLocked(next)
