@@ -1118,8 +1118,16 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.publicationGate != nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
+		c.publicationGate.Lock()
+		defer c.publicationGate.Unlock()
+	}
 	now := c.applicationTime()
-	if err := c.validateEdgeEndpointsLocked(items, now, admission); err != nil {
+	omitted, err := c.prepareOmittedEdgeEndpointsLocked(items)
+	if err != nil {
+		return 0, err
+	}
+	if err := c.validateEdgeEndpointsFromPlanLocked(items, now, admission, omitted); err != nil {
 		return 0, err
 	}
 	if err := c.validateEdgeHLCLifecycleLocked(items, ts, now, admission); err != nil {
@@ -1137,7 +1145,7 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc
 		}
 	}
 	for i, it := range items {
-		outcome := c.applyEdgePutLocked(it, ts, now, revivals)
+		outcome := c.applyEdgePutLocked(it, ts, now, revivals, omitted)
 		if outcome == PutOutcomeSuperseded {
 			rejected++
 		}
@@ -1196,8 +1204,16 @@ func (c *GraphCache[S, T]) addEdgesHLC(items []EdgeItem[S], ts hlc.Timestamp, ad
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.publicationGate != nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
+		c.publicationGate.Lock()
+		defer c.publicationGate.Unlock()
+	}
 	now := c.applicationTime()
-	if err := c.validateEdgeEndpointsLocked(items, now, admission); err != nil {
+	omitted, err := c.prepareOmittedEdgeEndpointsLocked(items)
+	if err != nil {
+		return err
+	}
+	if err := c.validateEdgeEndpointsFromPlanLocked(items, now, admission, omitted); err != nil {
 		return err
 	}
 	for i, it := range items {
@@ -1210,7 +1226,7 @@ func (c *GraphCache[S, T]) addEdgesHLC(items []EdgeItem[S], ts hlc.Timestamp, ad
 			}
 			continue
 		}
-		applied, eff := c.addEdgeContribHLCModeLocked(it.Tail, it.Head, it.Weight, it.Expiration, it.ContribID, ts, now, it.NoEndpointCreation, revivals)
+		applied, eff := c.addEdgeContribHLCModeLocked(it.Tail, it.Head, it.Weight, it.Expiration, it.ContribID, ts, now, it.NoEndpointCreation, revivals, omitted)
 		if outcomes != nil {
 			outcomes[i] = EdgeAddOutcome{Effective: eff, Accepted: applied}
 		}

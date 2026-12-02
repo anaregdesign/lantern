@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
+	"github.com/anaregdesign/tarp"
 )
 
 func TestAddEdgesWithExpirationContribHLC_DedupDoesNotReviveEndpoint(t *testing.T) {
@@ -822,5 +824,81 @@ func TestDeleteVerticesWithoutD4ConsumesCommittedColdMembershipOnce(t *testing.T
 				t.Fatalf("plain Delete changed unexpected slots: %+v", vertices)
 			}
 		})
+	}
+}
+
+func TestPutEdgesFromOmittedPermanentEndpoints(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoints := []string{"tail", "head", "fenced"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range endpoints {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key, HLC: hlc.Timestamp{WallNs: 1}}); err != nil {
+				return err
+			}
+		}
+		return rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: "fenced", Head: "head"},
+			graphstore.Floor{HLC: hlc.Timestamp{WallNs: 3}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.RetainDanglingEdgeHistory()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph.storage.omitsPermanentIsolatedVertices = true
+	for _, key := range endpoints {
+		if !graph.vertices.Detach(key) {
+			t.Fatalf("missing original descriptor for %s", key)
+		}
+	}
+	stamp := hlc.Timestamp{WallNs: 2}
+	admission := &WriteAdmission{RequireLiveEndpoints: true}
+	expiry := time.Now().Add(time.Hour)
+	allowed := EdgeItem[string]{Tail: "tail", Head: "head", Weight: 5, Expiration: expiry, NoEndpointCreation: true}
+	missing := allowed
+	missing.Head = "missing"
+	if _, _, err := graph.PutEdgesCapturingEndpointRevivals([]EdgeItem[string]{allowed, missing}, stamp, admission, true); !errors.Is(err, ErrEdgeEndpointNotLive) {
+		t.Fatalf("mixed batch with unavailable endpoint = %v", err)
+	}
+	if graph.edges.count() != 0 || graph.vertices.Count() != 0 {
+		t.Fatal("rejected batch published an Edge or materialized an endpoint")
+	}
+	fenced := allowed
+	fenced.Tail = "fenced"
+	outcomes, revivals, err := graph.PutEdgesCapturingEndpointRevivals([]EdgeItem[string]{fenced, allowed}, stamp, admission, true)
+	if err != nil || !slices.Equal(outcomes, []PutOutcome{PutOutcomeSuperseded, PutOutcomeAppliedAndLive}) || len(revivals) != 0 {
+		t.Fatalf("sparse Edge Put = %v, revivals %v, error %v", outcomes, revivals, err)
+	}
+	if graph.VertexCount() != 3 || graph.vertices.Count() != 2 {
+		t.Fatal("first retained Edge changed the physical count or materialized a superseded endpoint")
+	}
+	for _, key := range []string{"tail", "head"} {
+		if _, expiry, present, cold := graph.vertices.PeekResident(key); !present || !cold || !expiry.IsZero() {
+			t.Fatalf("endpoint %s did not retain its permanent cold descriptor", key)
+		}
+		if value, found, err := graph.ReadVertex(key); err != nil || !found || value != key {
+			t.Fatalf("endpoint %s = %q/%t/%v", key, value, found, err)
+		}
+	}
+	if weight, _, found := graph.GetEdgeDetail("tail", "head"); !found || weight != 5 {
+		t.Fatalf("protected first Edge = %v/%t", weight, found)
+	}
+	if _, _, present, _ := graph.vertices.PeekResident("fenced"); present {
+		t.Fatal("superseded Edge put materialized its isolated endpoint")
 	}
 }

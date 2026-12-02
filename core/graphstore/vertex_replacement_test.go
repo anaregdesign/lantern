@@ -74,6 +74,7 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 		change          func(uint64, Writer) error
 		at              time.Time
 		match           bool
+		permanentOnly   bool
 		added           int
 		deadlineAfter   time.Time
 		changesDeadline bool
@@ -83,6 +84,12 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 		want            error
 	}{
 		{name: "payload and clock changes", match: true},
+		{name: "permanent payload and clock changes only", match: true, permanentOnly: true, change: func(gen uint64, w Writer) error {
+			return errors.Join(
+				rows.PutVertex(w, gen, edge.Tail, Vertex[string]{Value: "old", Expiration: deadline, HLC: hlc.Timestamp{WallNs: 2}}),
+				rows.PutVertex(w, gen, isolated, Vertex[string]{Value: "isolated", HLC: hlc.Timestamp{WallNs: 4}}),
+			)
+		}},
 		{name: "expiration elapsed at application", at: deadline},
 		{name: "renewed deadline", match: true, changesDeadline: true, deadlineAfter: deadline.Add(time.Nanosecond), change: func(gen uint64, w Writer) error {
 			return rows.PutVertex(w, gen, edge.Tail, Vertex[string]{Value: "new", Expiration: deadline.Add(time.Nanosecond), HLC: newClock})
@@ -208,6 +215,9 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 				replacement, err := rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, sample)
 				if (replacement != nil) != tc.match || !errors.Is(err, tc.want) {
 					t.Fatalf("replacement shape = %v/%v, want match %t/%v", replacement, err, tc.match, tc.want)
+				}
+				if replacement.OnlyPermanentPayloadReplacements() != tc.permanentOnly {
+					t.Fatalf("permanent payload classification = %t, want %t", replacement.OnlyPermanentPayloadReplacements(), tc.permanentOnly)
 				}
 				if replacement != nil {
 					removals := replacement.VertexRemovals()

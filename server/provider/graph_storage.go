@@ -72,12 +72,16 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 
 func restoreTarpRuntime(ctx context.Context, db *graphstore.DB, receipt ReceiptConfig, cacheConfig CacheConfig, search SearchConfig, logOptions mutationlog.Options) (*dataruntime.ServingRuntime, error) {
 	graph := NewGraphCache(cacheConfig, search)
+	if receipt.Mode == ReceiptModeGraphOnly {
+		stage, err := dataruntime.RestoreGraphOnlyStorage(ctx, graph, db)
+		if err != nil {
+			return nil, err
+		}
+		return dataruntime.NewTarpGraphServingRuntime(ctx, graph, db, logOptions, stage, cacheConfig.namespaceFormat)
+	}
 	stage, err := dataruntime.RestoreGraphStorage(ctx, graph, db)
 	if err != nil {
 		return nil, err
-	}
-	if receipt.Mode == ReceiptModeGraphOnly {
-		return dataruntime.NewTarpGraphServingRuntime(ctx, graph, db, logOptions, stage, cacheConfig.namespaceFormat)
 	}
 	now := time.Now()
 	config := dataruntime.ReceiptDatabaseConfig{

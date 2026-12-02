@@ -67,7 +67,15 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 			return false, err
 		}
 		value, expiry, present, cold := c.vertices.PeekResident(row.Key)
-		if !present || !expiry.Equal(row.Vertex.Expiration) {
+		if !present {
+			if !c.storage.readsOmittedVertexSlots() ||
+				!c.permanentIsolatedVertexLocked(row.Key, row.Vertex.Expiration) {
+				return false, nil
+			}
+			// This payload is committed and verified even without a slot.
+			// Only the narrow payload replacement claim can use that fact.
+			cold = true
+		} else if !expiry.Equal(row.Vertex.Expiration) {
 			return false, nil
 		}
 		// The exact active cut certifies an acknowledged cold watermark.

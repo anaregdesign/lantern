@@ -20,6 +20,7 @@ type ColdVertexSnapshotBase struct {
 	reuseDescriptors                  bool
 	reuseVertexReplacementDescriptors bool
 	reuseVertexMembershipDescriptors  bool
+	reusePermanentVertexPayloads      bool
 	coveredAddReuse                   *CoveredSnapshotAddReuse
 	seedAdds                          func(graphstore.Writer, uint64, time.Time) error
 }
@@ -42,6 +43,12 @@ func (b *ColdVertexSnapshotBase) CanReuseDescriptors(view *graphstore.ReadView) 
 // must separately prove that the staged rows preserve resident graph metadata.
 func (b *ColdVertexSnapshotBase) CanReuseVertexReplacementDescriptors(view *graphstore.ReadView) bool {
 	return b.Matches(view) && b.reuseVertexReplacementDescriptors
+}
+
+// CanReusePermanentVertexPayloads accepts acknowledged resident and omitted
+// payloads. The caller must prove permanent-only replacements on the same cut.
+func (b *ColdVertexSnapshotBase) CanReusePermanentVertexPayloads(view *graphstore.ReadView) bool {
+	return b.Matches(view) && b.reusePermanentVertexPayloads
 }
 
 // CanReuseVertexMembershipDescriptors reports whether the cold projection can
@@ -110,12 +117,16 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	reusable := c.searchIndex == nil && c.storage != nil && c.storage.expectedGeneration == 0
+	reusable := c.searchIndex == nil && c.storage != nil && c.storage.expectedGeneration == 0 &&
+		(!c.storage.omitsPermanentIsolatedVertices || !c.storage.graphSnapshotReplay)
+	coldPayloads := reusable && len(adds) == 0 && coldVertices && c.hasReusableVertexStorageLocked()
+	sparse := c.storage.readsOmittedVertexSlots()
 	base := &ColdVertexSnapshotBase{
 		db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage(),
 		reuseDescriptors:                  reusable && len(adds) == 0,
-		reuseVertexReplacementDescriptors: reusable && len(adds) == 0 && coldVertices && c.hasReusableVertexStorageLocked(),
+		reuseVertexReplacementDescriptors: coldPayloads && !sparse,
 		reuseVertexMembershipDescriptors:  !c.hasVertexDictionaryRefs(),
+		reusePermanentVertexPayloads:      coldPayloads && sparse,
 	}
 	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
 		base.coveredAddReuse = &CoveredSnapshotAddReuse{

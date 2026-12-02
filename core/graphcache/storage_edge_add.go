@@ -24,11 +24,18 @@ type storedEdgeAppend[S comparable] struct {
 	endpoints  map[S]bool
 	// Only non-live endpoints can be changed by an implicit Add.
 	endpointPreimages map[S]storedEdgeEndpointBefore
+	// These committed Vertices acquire a descriptor with their first
+	// retained bucket. They own no Vertex row writes.
+	endpointPromotions map[S]storedEdgeEndpointBefore
 }
 
 type storedEdgeEndpointBefore struct {
 	meta    graphstore.VertexMetadata
 	present bool
+}
+
+func (b storedEdgeEndpointBefore) matches(meta graphstore.VertexMetadata, found bool) bool {
+	return found == b.present && (!found || meta.HLC == b.meta.HLC && meta.Expiration.Equal(b.meta.Expiration))
 }
 
 type storedEdgeAppendBucket[S comparable] struct {
@@ -116,7 +123,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			endpoints = make(map[S]bool)
 		}
 		endpoints[key] = live
-		if !live {
+		if !live || c.storage.omitsPermanentIsolatedVertices && c.appliedVertexSlotLocked(key).kind == appliedVertexMissing {
 			if endpointPreimages == nil {
 				endpointPreimages = make(map[S]storedEdgeEndpointBefore)
 			}
@@ -247,18 +254,23 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 		}
 	}
 	writeBuckets := buckets[:0]
+	var endpointPromotions map[S]storedEdgeEndpointBefore
 	for _, bucket := range buckets {
 		bucket.initialWeight = bucket.summary.Weight
 		if len(bucket.sources) == 0 && !bucket.pruneExpired && !bucket.create {
 			continue
 		}
 		if bucket.create {
-			// A clean cut still retains every physical Vertex slot. Check
-			// missing endpoints before adding their first bucket. Protected
-			// replay can retain a Source even when an endpoint is truly absent.
+			// Protected replay may retain a Source with a truly absent
+			// endpoint. A committed omitted endpoint needs its descriptor
+			// before the first retained bucket becomes visible.
 			key := bucket.plan.key
 			for _, endpoint := range [...]S{key.Tail, key.Head} {
-				switch c.appliedVertexSlotLocked(endpoint).kind {
+				if _, planned := endpointPromotions[endpoint]; planned {
+					continue
+				}
+				kind := c.appliedVertexSlotLocked(endpoint).kind
+				switch kind {
 				case appliedVertexWarm, appliedVertexCold:
 					continue
 				}
@@ -266,9 +278,17 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				if err != nil {
 					return err
 				}
-				if live || endpointPreimages[endpoint].present {
-					return fmt.Errorf("%w: new Edge endpoint has no applied Vertex slot", graphstore.ErrInvalidRow)
+				before := endpointPreimages[endpoint]
+				if !live && !before.present {
+					continue
 				}
+				if err := c.checkStoredFirstBucketEndpointLocked(view, endpoint, kind, before); err != nil {
+					return err
+				}
+				if endpointPromotions == nil {
+					endpointPromotions = make(map[S]storedEdgeEndpointBefore)
+				}
+				endpointPromotions[endpoint] = before
 			}
 		}
 		if bucket.sharedHeader && bucket.create && len(bucket.sources) != 0 {
@@ -300,7 +320,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	}
 	s.storedAppend = &storedEdgeAppend[S]{
 		generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
-		appliedAt: now, buckets: writeBuckets, endpoints: endpoints, endpointPreimages: endpointPreimages,
+		appliedAt: now, buckets: writeBuckets, endpoints: endpoints, endpointPreimages: endpointPreimages, endpointPromotions: endpointPromotions,
 	}
 	s.results = results
 	return nil
@@ -550,7 +570,7 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointPreimages(
 		if err != nil {
 			return s.cache.storage.fence(err)
 		}
-		if found != before.present || found && (meta.HLC != before.meta.HLC || !meta.Expiration.Equal(before.meta.Expiration)) {
+		if !before.matches(meta, found) {
 			return s.cache.storage.fence(fmt.Errorf("%w: Edge Add endpoint changed before publication", graphstore.ErrInvalidRow))
 		}
 	}
@@ -563,6 +583,21 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppend(ctx context.Context, rows *graph
 	e := s.storedAppend
 	if gen != e.generation {
 		return fmt.Errorf("%w: Edge Add crossed a graph generation", graphstore.ErrInvalidRow)
+	}
+	for key, before := range e.endpointPromotions {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		meta, found, err := rows.GetVertexMetadata(snap, gen, key)
+		if err != nil {
+			return s.cache.storage.fence(err)
+		}
+		if !before.matches(meta, found) {
+			return s.cache.storage.fence(fmt.Errorf("%w: promoted Edge endpoint changed before publication", graphstore.ErrInvalidRow))
+		}
+		if err := checkStoredIsolatedEndpoint(rows, snap, gen, key, before); err != nil {
+			return s.cache.storage.fence(err)
+		}
 	}
 	for _, bucket := range e.buckets {
 		key := graphstore.EdgeKey[S](bucket.plan.key)

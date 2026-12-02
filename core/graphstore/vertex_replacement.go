@@ -21,9 +21,10 @@ const (
 // GraphVertexReplacement proves the existing live Vertex descriptors can be
 // kept, with bounded deadline updates and isolated membership changes.
 type GraphVertexReplacement[K comparable] struct {
-	expirations []cache.ColdExpirationChange[K]
-	insertions  []SnapshotVertexInsertion[K]
-	removals    []SnapshotVertexRemoval[K]
+	expirations               []cache.ColdExpirationChange[K]
+	insertions                []SnapshotVertexInsertion[K]
+	removals                  []SnapshotVertexRemoval[K]
+	onlyPermanentReplacements bool
 }
 
 // SnapshotVertexInsertion carries the cold membership needed after selection.
@@ -72,6 +73,13 @@ func (r *GraphVertexReplacement[K]) ChangesVertexMembership() bool {
 	return len(r.insertions)+len(r.removals) != 0
 }
 
+// OnlyPermanentPayloadReplacements reports whether the exact cut changed only
+// existing permanent Vertex payloads or HLCs, preserving clock membership.
+// Finite rows and all non-Vertex records must be byte-identical.
+func (r *GraphVertexReplacement[K]) OnlyPermanentPayloadReplacements() bool {
+	return r != nil && r.onlyPermanentReplacements
+}
+
 // CompareGraphVertexReplacementShape compares cuts borrowed from InspectBase.
 // The caller must supply a verified hidden graph normalized at the application
 // time. Shared Vertices must preserve liveness and clock membership. Added or
@@ -115,7 +123,10 @@ func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 	if !matched || err != nil {
 		return nil, err
 	}
-	return &comparison.plan, nil
+	plan := &comparison.plan
+	plan.onlyPermanentReplacements = inserts == nil && comparison.replacedPermanent && !comparison.replacedFinite &&
+		len(plan.expirations) == 0 && !plan.ChangesVertexMembership()
+	return plan, nil
 }
 
 // SnapshotGraphEdits holds the complete descriptor changes proved from one
@@ -268,8 +279,10 @@ func (d *snapshotVertexEdits) isolated(ctx context.Context, active, staged Gener
 }
 
 type graphVertexReplacementComparison[K comparable] struct {
-	plan          GraphVertexReplacement[K]
-	removalFloors map[string]struct{}
+	plan              GraphVertexReplacement[K]
+	removalFloors     map[string]struct{}
+	replacedPermanent bool
+	replacedFinite    bool
 }
 
 func (r *Rows[K, V]) planGraphVertexReplacement(
@@ -281,7 +294,8 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 	if at.IsZero() || !snapshotResetCutsMatch(active, staged) {
 		return nil, nil
 	}
-	var plan GraphVertexReplacement[K]
+	var comparison graphVertexReplacementComparison[K]
+	plan := &comparison.plan
 	var removalFloors map[string]struct{}
 	var keyBytes int
 	reserve := func(encodedKey []byte) bool {
@@ -388,6 +402,11 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 		valueChanged := !bytes.Equal(before.Value, after.Value)
 		if expirationChanged || valueChanged || before.HLC != after.HLC {
 			mixed.add(replacement.encodedKey)
+			if before.Expiration.IsZero() && after.Expiration.IsZero() {
+				comparison.replacedPermanent = true
+			} else {
+				comparison.replacedFinite = true
+			}
 		}
 		if expirationChanged || valueChanged {
 			if _, err := r.decodeVertexValue(replacement.entry.Key, after.Expiration, after.Value); err != nil {
@@ -404,7 +423,8 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 			return nil, err
 		}
 	}
-	return &graphVertexReplacementComparison[K]{plan: plan, removalFloors: removalFloors}, nil
+	comparison.removalFloors = removalFloors
+	return &comparison, nil
 }
 
 // Check physical adjacency in both directions, including dangling and empty

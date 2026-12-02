@@ -26,7 +26,9 @@ func (c *GraphCache[S, T]) DeleteByPrefixFromCommittedCut(ctx context.Context, p
 
 // TryOwnedPrefixDelete applies the selected prefix victims and
 // transfers their exact row removals to one WAL owner. The serving caller
-// holds a clean GraphOnly publication cut and retains the owner on rejection.
+// holds the GraphOnly publication gate and certifies that pending writers
+// either cannot edit the admitted prefix or own exact Vertex absences.
+// The caller retains the owner on rejection.
 // A declined call has no effects and can use the ordinary prefix route.
 func (c *GraphCache[S, T]) TryOwnedPrefixDelete(
 	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error,
@@ -37,8 +39,7 @@ func (c *GraphCache[S, T]) TryOwnedPrefixDelete(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.storedPrefixDeleteEnabledLocked(true) || c.prefixKeys == nil || c.searchIndex != nil ||
-		c.storage.expectedGeneration != 0 || c.storage.recoveryExpired || !c.storage.readsSettledVertexBarriers() ||
-		len(c.vertexBarrierEdits) != 0 || len(c.vertexTombstoneEdits) != 0 {
+		c.storage.expectedGeneration != 0 || c.storage.recoveryExpired || !c.storage.readsSettledVertexBarriers() {
 		return nil, nil, false, nil
 	}
 	var causal *hlc.Timestamp
@@ -50,9 +51,6 @@ func (c *GraphCache[S, T]) TryOwnedPrefixDelete(
 	}
 	if err := c.StorageError(); err != nil {
 		return nil, nil, true, err
-	}
-	if c.hasPendingVertexAbsencesLocked() {
-		return nil, nil, true, ErrStoredVertexAbsencePending
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, true, err
@@ -74,6 +72,9 @@ func (c *GraphCache[S, T]) TryOwnedPrefixDelete(
 	if err := owner.registerLocked(); err != nil {
 		return nil, nil, true, err
 	}
+	// The resident Delete updates its own count. The original bounded
+	// owner also holds the omitted physical victims.
+	c.storage.vertexCount -= plan.omittedCount
 	if causal != nil {
 		c.applyCausalPrefixDeleteLocked(plan.keys, stamp, expiration, nil, &plan)
 	} else {
@@ -92,16 +93,34 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 			err = errors.Join(err, c.storage.fence(closeErr))
 		}
 	}()
-	plan, err := c.storedPrefixDeleteVictimsOnCutLocked(ctx, view, prefix, uint64(limit), causal, now)
+	appliedMask := func(key S) (bool, error) {
+		return c.ownedPrefixDeleteMaskLocked(ctx, view, key)
+	}
+	plan, err := c.storedPrefixDeleteVictimsOnCutLocked(ctx, view, prefix, uint64(limit), causal, now, appliedMask)
 	if err != nil {
+		if errors.Is(err, ErrStoredVertexAbsencePending) {
+			return plan, nil, err
+		}
 		return plan, nil, c.onlineStorageError(ctx, err)
 	}
-	for _, key := range plan.keys {
-		if _, _, _, cold := c.vertices.PeekResident(key); !cold {
-			// A legacy or independently changed projection cannot transfer
+	var omitted map[S]int
+	for i, key := range plan.keys {
+		_, _, present, cold := c.vertices.PeekResident(key)
+		if cold {
+			continue
+		}
+		if present || !c.storage.omitsPermanentIsolatedVertices {
+			// A warm or independently changed projection cannot transfer
 			// custody through this checked owner.
 			return plan, nil, nil
 		}
+		if omitted == nil {
+			omitted = make(map[S]int)
+		}
+		omitted[key] = i
+	}
+	if len(omitted) != 0 && len(plan.keys) > c.storage.vertexCount {
+		return plan, nil, c.storage.fence(graphstore.ErrInvalidRow)
 	}
 	if causal != nil {
 		if err := c.checkVertexCausalIdentityGrowthLocked(plan.newIdentities); err != nil {
@@ -111,15 +130,49 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 	if err := checkVertexPrefixDelete(ctx, plan.keys, preflight); err != nil || len(plan.keys) == 0 {
 		return plan, nil, err
 	}
-	owner, err := c.prepareStoredVertexAbsenceOnCutLocked(ctx, view, plan.keys, func(key S, before storedVertexBefore) bool {
-		return before.present && cache.IsLiveAt(before.meta.Expiration, now) && before.barrier.HLC == plan.barriers[key] &&
-			(causal == nil || equalStoredVertexFloor(before.tombstone, plan.tombstones[key])) &&
-			(!c.readsSettledVertexTombstones() || c.matchesSettledVertexTombstoneLocked(key, before.tombstone))
-	})
+	matches := func(key S, before storedVertexBefore) bool {
+		if !before.present || !cache.IsLiveAt(before.meta.Expiration, now) || before.barrier.HLC != plan.barriers[key] ||
+			causal != nil && !equalStoredVertexFloor(before.tombstone, plan.tombstones[key]) ||
+			c.readsSettledVertexTombstones() && !c.matchesSettledVertexTombstoneLocked(key, before.tombstone) {
+			return false
+		}
+		if i, absent := omitted[key]; absent {
+			if !c.permanentIsolatedVertexLocked(key, before.meta.Expiration) {
+				return false
+			}
+			plan.coldClocked[i] = before.meta.HLC != (hlc.Timestamp{})
+		}
+		return true
+	}
+	var isOmitted func(S) bool
+	if len(omitted) != 0 {
+		isOmitted = func(key S) bool {
+			_, found := omitted[key]
+			return found
+		}
+	}
+	owner, err := c.prepareStoredVertexAbsenceOnCutLocked(ctx, view, plan.keys, matches, isOmitted)
 	if err != nil {
 		return plan, nil, c.onlineStorageError(ctx, err)
 	}
+	plan.omittedCount = len(omitted)
 	return plan, owner, nil
+}
+
+func (c *GraphCache[S, T]) ownedPrefixDeleteMaskLocked(ctx context.Context, view *graphstore.ReadView, key S) (bool, error) {
+	if owner := c.pendingVertexAbsenceLocked(key); owner != nil {
+		before, found := owner.before[key]
+		if !found || !owner.matchesCut(view) {
+			return false, graphstore.ErrGenerationChanged
+		}
+		return true, owner.checkPinnedRow(ctx, view, key, before)
+	}
+	_, barrierChanged := c.vertexBarrierEdits[key]
+	_, tombstoneChanged := c.vertexTombstoneEdits[key]
+	if barrierChanged || tombstoneChanged {
+		return false, ErrStoredVertexAbsencePending
+	}
+	return false, nil
 }
 
 func (c *GraphCache[S, T]) storedPrefixDeleteEnabledLocked(requested bool) bool {
@@ -132,6 +185,7 @@ type storedPrefixDeletePlan[S comparable] struct {
 	barriers      map[S]hlc.Timestamp
 	tombstones    map[S]graphstore.Floor
 	newIdentities int
+	omittedCount  int
 	hadCandidates bool
 }
 
@@ -145,7 +199,7 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 	now := time.Now()
 	var plan storedPrefixDeletePlan[S]
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) (err error) {
-		plan, err = c.storedPrefixDeleteVictimsOnCutLocked(ctx, view, prefix, limit, ts, now)
+		plan, err = c.storedPrefixDeleteVictimsOnCutLocked(ctx, view, prefix, limit, ts, now, nil)
 		return err
 	})
 	if err != nil && err != ctx.Err() {
@@ -154,7 +208,9 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 	return plan, ctx.Err()
 }
 
-func (c *GraphCache[S, T]) storedPrefixDeleteVictimsOnCutLocked(ctx context.Context, view *graphstore.ReadView, prefix string, limit uint64, ts *hlc.Timestamp, now time.Time) (storedPrefixDeletePlan[S], error) {
+func (c *GraphCache[S, T]) storedPrefixDeleteVictimsOnCutLocked(
+	ctx context.Context, view *graphstore.ReadView, prefix string, limit uint64, ts *hlc.Timestamp, now time.Time, appliedMask func(S) (bool, error),
+) (storedPrefixDeletePlan[S], error) {
 	scope := queryViewFromContext(ctx)
 	var plan storedPrefixDeletePlan[S]
 	var candidates uint64
@@ -162,6 +218,16 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsOnCutLocked(ctx context.Cont
 		for row, err := range c.storage.rows.LiveVertexRange(ctx, view.Rows(), interval.Lower, interval.Upper, nil, false, true, now) {
 			if err != nil {
 				return storedPrefixDeletePlan[S]{}, err
+			}
+			if appliedMask != nil {
+				masked, err := appliedMask(row.Key)
+				if err != nil {
+					return storedPrefixDeletePlan[S]{}, err
+				}
+				if masked {
+					// An applied absence does not consume a victim slot.
+					continue
+				}
 			}
 			candidates++
 			before := storedVertexBefore{

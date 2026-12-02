@@ -53,12 +53,13 @@ func (c *GraphCache[S, T]) visitStoredVerticesLocked(ctx context.Context, keys [
 	return c.vertices.WithResidentRead(func(lookup func(S) (T, time.Time, bool, bool)) (err error) {
 		var cut *graphstore.ReadView
 		var pinErr error
+		sparse := c.storage.readsOmittedVertexSlots()
 		for _, key := range keys {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			_, expiry, _, cold := lookup(key)
-			if cold && cache.IsLiveAt(expiry, now) {
+			_, expiry, present, cold := lookup(key)
+			if cold && cache.IsLiveAt(expiry, now) || sparse && !present {
 				cut, pinErr = c.storage.read()
 				break
 			}
@@ -94,10 +95,37 @@ func (c *GraphCache[S, T]) visitStoredVerticesLocked(ctx context.Context, keys [
 					return c.storage.fence(err)
 				}
 				visit(key, row.Value, true)
-			case appliedVertexOwnedAbsence, appliedVertexMissing:
-				// Legacy missing slots remain absent. The committed row of an
-				// exact pending Delete must not undo its applied absence.
+			case appliedVertexOwnedAbsence:
+				if sparse {
+					if pinErr != nil {
+						return c.storage.fence(pinErr)
+					}
+					if !c.pendingVertexAbsenceLocked(key).matchesCut(cut) {
+						return c.storage.fence(graphstore.ErrGenerationChanged)
+					}
+				}
 				visit(key, zero, false)
+			case appliedVertexMissing:
+				if !sparse {
+					visit(key, zero, false)
+					continue
+				}
+				if pinErr != nil {
+					return c.storage.fence(pinErr)
+				}
+				raw, found, err := c.readOmittedVertexLocked(cut, key, nil)
+				if err != nil {
+					return c.storage.fence(err)
+				}
+				if !found {
+					visit(key, zero, false)
+					continue
+				}
+				row, err := c.storage.rows.DecodeVertexBytes(key, raw)
+				if err != nil {
+					return c.storage.fence(err)
+				}
+				visit(key, row.Value, true)
 			}
 		}
 		return c.StorageError()

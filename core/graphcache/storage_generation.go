@@ -15,6 +15,18 @@ import (
 // decides when to publish.
 // Space used for encoding is bounded by a chunk plus the current row.
 func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation) error {
+	return c.writeStorageGeneration(ctx, rows, target, nil)
+}
+
+// WriteGraphOnlyReplayStorageGeneration reports the exact export sample so the
+// detached restore of this normalized replay cannot reinterpret expiry.
+func (c *GraphCache[S, T]) WriteGraphOnlyReplayStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation) (time.Time, error) {
+	var at time.Time
+	err := c.writeStorageGeneration(ctx, rows, target, &at)
+	return at, err
+}
+
+func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, replayAt *time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.publicationGate != nil {
@@ -36,6 +48,12 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 	chunk := target.NewBatch(ctx, 512, 4<<20)
 	g := target.ID()
 	now := c.applicationTime()
+	if replayAt != nil {
+		if c.storage == nil || !c.storage.graphSnapshotReplay {
+			return graphstore.ErrGenerationChanged
+		}
+		*replayAt = now
+	}
 	if err := c.checkPendingVertexAbsencesLocked(ctx, source); err != nil {
 		return err
 	}
@@ -143,27 +161,47 @@ func (c *GraphCache[S, T]) writeStorageGenerationVertices(ctx context.Context, r
 		}
 		return chunk.Err() == nil
 	})
-	if err := chunk.Err(); err != nil || liveCold == 0 {
+	sparse := c.storage.readsOmittedVertexSlots()
+	if err := chunk.Err(); err != nil || liveCold == 0 && !sparse {
 		return err
 	}
 	if source == nil {
 		return graphstore.ErrInvalidRow
 	}
+	if sparse {
+		omitted := c.vertexCountLocked() - c.vertices.Count()
+		if omitted < 0 {
+			return c.storage.fence(fmt.Errorf("%w: Vertex residency exceeds the applied census", graphstore.ErrInvalidRow))
+		}
+		// Omitted vertices are permanent and the applied count already
+		// excludes exact pending removals.
+		liveCold += omitted
+	}
 
-	// A missing slot can be an applied Delete, even without a floor.
-	// Warm replacements and new Vertices were written above.
+	// Warm replacements and new Vertices were written above. An exact
+	// pending Delete suppresses its original row, including when its
+	// descriptor was omitted before the Delete.
 	selectCold := func(key S) bool {
+		if c.pendingVertexAbsenceLocked(key) != nil {
+			return false
+		}
 		_, expiry, present, cold := c.vertices.PeekResident(key)
-		return present && cold && c.pendingVertexAbsenceLocked(key) == nil && cache.IsLiveAt(expiry, now)
+		if !present {
+			return sparse
+		}
+		return cold && cache.IsLiveAt(expiry, now)
 	}
 	copiedCold := 0
 	for raw, err := range c.storage.rows.VerifiedVertexBytesMatching(ctx, source.Snapshot, source.Generation, selectCold) {
 		if err != nil {
 			return c.onlineStorageError(ctx, err)
 		}
-		_, expiry, _, _ := c.vertices.PeekResident(raw.Key)
-		if !raw.Vertex.Expiration.Equal(expiry) {
+		_, expiry, present, _ := c.vertices.PeekResident(raw.Key)
+		if present && !raw.Vertex.Expiration.Equal(expiry) {
 			return c.storage.fence(fmt.Errorf("%w: cold Vertex deadline changed", graphstore.ErrInvalidRow))
+		}
+		if !present && !c.permanentIsolatedVertexLocked(raw.Key, raw.Vertex.Expiration) {
+			return c.storage.fence(fmt.Errorf("%w: ineligible omitted Vertex descriptor", graphstore.ErrInvalidRow))
 		}
 		vertex, err := c.storage.rows.DecodeVertexBytes(raw.Key, raw.Vertex)
 		if err != nil {
@@ -175,10 +213,11 @@ func (c *GraphCache[S, T]) writeStorageGenerationVertices(ctx context.Context, r
 		}
 		copiedCold++
 	}
-	// The verified scan emits each physical key once, and the key codec is
-	// reversible. Counting the matched cold slots also catches missing rows.
+	// The verified primary/projection walk emits each physical key once.
+	// The applied count also catches a missing pair or an unowned old row
+	// for which no descriptor is available to cross-check the lookup.
 	if copiedCold != liveCold {
-		return c.storage.fence(fmt.Errorf("%w: missing committed row for a live cold Vertex", graphstore.ErrInvalidRow))
+		return c.storage.fence(fmt.Errorf("%w: committed cold Vertex rows disagree with the applied census", graphstore.ErrInvalidRow))
 	}
 	return ctx.Err()
 }

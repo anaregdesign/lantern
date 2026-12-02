@@ -231,3 +231,146 @@ func checkStoredPrefixDeleteCandidateCap(t *testing.T, owned bool) {
 		t.Fatalf("no-D4 prefix Delete did not remove the cold causal identity: %+v", stats)
 	}
 }
+
+func TestOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T) {
+	for _, name := range []string{"floor-free", "D4", "pending D4"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const omitted, resident, untouched, masked = "target:a", "target:b", "other:a", "target:0"
+			initial := []string{omitted, resident, untouched}
+			omissions := []string{omitted, untouched}
+			if name == "pending D4" {
+				initial = append(initial, masked)
+				omissions = append(omissions, masked)
+			}
+			before := graphstore.Vertex[string]{Value: "original", HLC: hlc.Timestamp{WallNs: 2}}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				for _, key := range initial {
+					if err := rows.PutVertex(w, gen, key, before); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			graph := NewGraphCacheWithStaging[string, string](time.Hour)
+			EnableStorageKeyPrefixIndex(graph)
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				return graph.RestoreStorageForServing(ctx, rows, view)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			graph.storage.omitsPermanentIsolatedVertices = true
+			for _, key := range omissions {
+				if !graph.vertices.Detach(key) {
+					t.Fatalf("missing original descriptor for %s", key)
+				}
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+			var floor graphstore.Floor
+			wantCausal := 1
+			if name != "floor-free" {
+				floor = graphstore.Floor{HLC: hlc.Timestamp{WallNs: 3}, Expiration: time.Now().Add(time.Hour).UTC()}
+				wantCausal = 3
+			}
+			var pending *StoredVertexAbsence[string, string]
+			var pendingFloor graphstore.Floor
+			if name == "pending D4" {
+				pendingFloor = graphstore.Floor{HLC: hlc.Timestamp{WallNs: 4}, Expiration: floor.Expiration}
+				outcomes, owner, err := graph.TryApplyOwnedPeerVertexDeletes(ctx, []string{masked}, pendingFloor.HLC, pendingFloor.Expiration)
+				if err != nil || owner == nil || !slices.Equal(outcomes, DeleteOutcomes{{Accepted: true, Existed: true}}) {
+					t.Fatalf("original pending mask = %v/%v/%v", outcomes, owner, err)
+				}
+				pending = owner
+				wantCausal++
+			}
+			scope := StorageKeys[string]{Vertices: []string{omitted, resident}}
+			victims, owner, used, err := graph.TryOwnedPrefixDelete(ctx, "target:", 2, floor.HLC, floor.Expiration, func(keys []string) error {
+				if !slices.Equal(keys, scope.Vertices) {
+					t.Fatalf("admitted prefix victims = %q, want %q", keys, scope.Vertices)
+				}
+				return nil
+			})
+			if err != nil || !used || owner == nil || !slices.Equal(victims, scope.Vertices) {
+				t.Fatalf("prefix owner = %v/%t/%v, victims %q", owner, used, err, victims)
+			}
+			if graph.VertexCount() != 1 || graph.vertices.Count() != 0 || graph.CausalMetadataStats().VertexEntries != wantCausal {
+				t.Fatal("prefix victims changed the physical/resident census or the retained causal union incorrectly")
+			}
+			for _, key := range scope.Vertices {
+				if _, found, err := graph.ReadVertex(key); err != nil || found {
+					t.Fatalf("accepted prefix victim %s was exposed while awaiting its WAL: %t/%v", key, found, err)
+				}
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				if floor.Expiration.IsZero() {
+					return owner.StoreRows(ctx, rows, snap, w, gen, scope)
+				}
+				return owner.StoreTerminalRows(ctx, old, rows, w, scope, floor)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			owner.StorageVerticesPublished(scope)
+			if graph.StorageError() != nil || graph.hasPendingVertexAbsencesLocked() != (pending != nil) {
+				t.Fatalf("acknowledging exact prefix victims left invalid state: %v", graph.StorageError())
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if pending != nil {
+					row, found, err := rows.GetVertex(view.Snapshot, view.Generation, masked)
+					if err != nil || !found || row != before || graph.pendingVertexAbsenceLocked(masked) != pending {
+						t.Fatalf("new prefix WAL changed the earlier pending owner: %+v/%t/%v", row, found, err)
+					}
+				}
+				for _, key := range scope.Vertices {
+					if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !found || got != before {
+						t.Fatalf("old pinned victim %s = %+v/%t/%v", key, got, found, err)
+					}
+					if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil || found {
+						t.Fatalf("published victim %s remains present: %t/%v", key, found, err)
+					}
+					fk := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
+					if got, found, err := rows.GetFloor(view.Snapshot, view.Generation, fk); err != nil || found == floor.Expiration.IsZero() || !equalStoredVertexFloor(got, floor) {
+						t.Fatalf("published victim %s floor = %+v/%t/%v, want %+v", key, got, found, err, floor)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if pending != nil {
+				pendingScope := StorageKeys[string]{Vertices: []string{masked}}
+				if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					return graph.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+						return pending.StoreTerminalRows(ctx, view, rows, w, pendingScope, pendingFloor)
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				pending.StorageVerticesPublished(pendingScope)
+				if graph.hasPendingVertexAbsencesLocked() || graph.StorageError() != nil {
+					t.Fatalf("original D4 could not settle: %v", graph.StorageError())
+				}
+			}
+			if value, found, err := graph.ReadVertex(untouched); err != nil || !found || value != before.Value {
+				t.Fatalf("out-of-scope omitted Vertex was changed: %q/%t/%v", value, found, err)
+			}
+		})
+	}
+}

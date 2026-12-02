@@ -3,10 +3,12 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 type appliedVertexKind uint8
@@ -48,6 +50,54 @@ func (c *GraphCache[S, T]) appliedVertexSlotFromResidentLocked(key S, value T, e
 	default:
 		return appliedVertexSlot[T]{}
 	}
+}
+
+// Read the physical pair for an eligible missing descriptor. Callers first
+// resolve the resident slot and pending absence, then keep this cut pinned.
+func (c *GraphCache[S, T]) readOmittedVertexLocked(cut *graphstore.ReadView, key S, before *storedVertexBefore) (graphstore.Vertex[[]byte], bool, error) {
+	if cut == nil || cut.Database() != c.storage.db {
+		return graphstore.Vertex[[]byte]{}, false, graphstore.ErrGenerationChanged
+	}
+	var meta graphstore.VertexMetadata
+	var present bool
+	if before == nil {
+		var err error
+		meta, present, err = c.storage.rows.GetVertexMetadata(cut.Snapshot, cut.Generation, key)
+		if err != nil {
+			return graphstore.Vertex[[]byte]{}, false, err
+		}
+	} else {
+		meta, present = before.meta, before.present
+	}
+	vertex, err := readVertexPrimaryMatching(c.storage.rows, cut.Snapshot, cut.Generation, key, meta, present)
+	if err != nil || !present {
+		return vertex, present, err
+	}
+	if !c.permanentIsolatedVertexLocked(key, meta.Expiration) {
+		return graphstore.Vertex[[]byte]{}, false, fmt.Errorf("%w: ineligible omitted Vertex descriptor", graphstore.ErrInvalidRow)
+	}
+	return vertex, true, nil
+}
+
+func (c *GraphCache[S, T]) permanentIsolatedVertexLocked(key S, expiration time.Time) bool {
+	if !expiration.IsZero() {
+		return false
+	}
+	_, incident := c.dict.lookup(key)
+	return !incident
+}
+
+func readVertexPrimaryMatching[S comparable, T any](
+	rows *graphstore.Rows[S, T], snap *tarp.Snapshot, gen uint64, key S, meta graphstore.VertexMetadata, present bool,
+) (graphstore.Vertex[[]byte], error) {
+	vertex, found, err := rows.GetVertexBytes(snap, gen, key)
+	if err != nil {
+		return graphstore.Vertex[[]byte]{}, err
+	}
+	if found != present || found && (vertex.HLC != meta.HLC || !vertex.Expiration.Equal(meta.Expiration)) {
+		return graphstore.Vertex[[]byte]{}, fmt.Errorf("%w: Vertex primary differs from its projection", graphstore.ErrInvalidRow)
+	}
+	return vertex, nil
 }
 
 func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, keys []S) (_ map[S]storedVertexBefore, err error) {

@@ -32,6 +32,7 @@ type snapshotProjectionSelection struct {
 	activeGeneration, stagedGeneration uint64
 	method                             snapshotProjectionMethod
 	candidate                          *graphcache.GraphCache[string, *pb.Vertex]
+	replayVertices                     *graphcache.GraphOnlyReplayVertexProjection[string, *pb.Vertex]
 	coldBase                           *graphcache.ColdVertexSnapshotBase
 	vertexReplacement                  *graphstore.GraphVertexReplacement[string]
 	edgeInsertion                      *graphstore.SnapshotEdgeInsertions[string]
@@ -80,9 +81,14 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 		p.reusesDescriptors() && (p.coldBase == nil || p.activeGeneration == 0) {
 		return nil, graphstore.ErrGenerationChanged
 	}
+	if p.method == snapshotProjectionLiveReplay {
+		if p.replayVertices == nil {
+			return nil, nil
+		}
+		stage, err := p.replayVertices.Begin(runtime.graph, p.target)
+		return prepareSnapshotWholeState(stage, err)
+	}
 	switch p.method {
-	case snapshotProjectionLiveReplay:
-		return nil, nil
 	case snapshotProjectionEquivalent:
 		if p.candidate == nil {
 			return nil, nil
@@ -106,7 +112,11 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 	var err error
 	switch p.method {
 	case snapshotProjectionDetached:
-		stage, err = runtime.graph.BeginWholeStateInstall(p.candidate)
+		if runtime.ReceiptsEnabled() {
+			stage, err = runtime.graph.BeginWholeStateInstall(p.candidate)
+		} else {
+			stage, err = runtime.graph.BeginGraphOnlyStorageGenerationInstall(p.candidate, p.target)
+		}
 	case snapshotProjectionEquivalent:
 		stage, err = runtime.graph.BeginEquivalentStorageGenerationInstall(p.candidate, p.coldBase)
 	case snapshotProjectionVertexReplacement:
@@ -122,6 +132,10 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 	default:
 		return nil, errors.New("service: unknown Snapshot projection method")
 	}
+	return prepareSnapshotWholeState(stage, err)
+}
+
+func prepareSnapshotWholeState(stage *graphcache.WholeStateInstall[string, *pb.Vertex], err error) (*snapshotProjectionStage, error) {
 	if err != nil {
 		return nil, err
 	}

@@ -88,6 +88,23 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	}
 }
 
+func TestGraphStoreReceiptKeepsDenseVertexProjection(t *testing.T) {
+	cache := CacheConfig{CacheSettings: CacheSettings{DataDir: filepath.Join(t.TempDir(), "receipt"), TTL: time.Hour}}
+	replication := ReplicationConfig{NodeID: hlc.NodeID{0x52}, nodeIDExplicit: true}
+	log := MutationLogConfig{Capacity: 8, SubscriberBuffer: 2}
+	for _, mode := range []ReceiptMode{ReceiptModeFresh, ReceiptModeRestart} {
+		receipt := validReceiptProviderConfig(mode)
+		runtime, closeRuntime, err := NewServingRuntime(receipt, cache, SearchConfig{}, log, replication, backup.Config{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GraphCache().OmitsPermanentIsolatedVertices() {
+			t.Errorf("Receipt mode %v selected the sparse Vertex projection", mode)
+		}
+		closeRuntime()
+	}
+}
+
 func TestGraphStoreProductionSearchReopensWithoutRAMPostings(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "graph")
 	t.Setenv("LANTERN_DATA_DIR", dir)

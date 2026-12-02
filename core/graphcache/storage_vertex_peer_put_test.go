@@ -1,0 +1,100 @@
+package graphcache
+
+import (
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+)
+
+func TestOwnedPeerVertexPutUpdatesOmittedAndEqualHLCPrimaries(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 5}
+	original := graphstore.Vertex[string]{Value: "original", HLC: stamp}
+	keys := []string{"delete", "replace"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range keys {
+			if err := rows.PutVertex(w, gen, key, original); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	graph := NewGraphCacheWithStaging[string, string](0)
+	if err := graph.RestoreStorageForServing(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph.storage.omitsPermanentIsolatedVertices = true
+	for _, key := range keys {
+		if !graph.vertices.Detach(key) {
+			t.Fatalf("expected omitted positive seed for %q", key)
+		}
+	}
+	items := []VertexItem[string, string]{
+		{Key: "delete", CausalBarrier: true}, {Key: "replace", Value: "replacement"},
+	}
+	outcomes, final, owner, err := graph.TryApplyOwnedPeerVertexPuts(ctx, items, stamp, func(a, b string) bool { return a == b })
+	if err != nil || owner == nil || !owner.HoldsLivePreimage("replace") || owner.Absence() == nil ||
+		!slices.Equal(outcomes, []PutOutcome{PutOutcomeExpired, PutOutcomeAppliedAndLive}) || !slices.Equal(final, []int{0, 1}) {
+		t.Fatalf("equal-HLC exact peer effects = %v/%v/%v", outcomes, final, err)
+	}
+	if graph.VertexCount() != 1 {
+		t.Fatal("omitted replacement and removal changed physical census incorrectly")
+	}
+	if _, _, duplicate, err := graph.TryApplyOwnedPeerVertexPuts(ctx, items, stamp, func(a, b string) bool { return a == b }); duplicate != nil || !errors.Is(err, ErrStoredVertexAbsencePending) {
+		t.Fatalf("overlapping batch bypassed pending absence: %v", err)
+	}
+	terminalScope := StorageKeys[string]{Vertices: []string{"delete"}}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return graph.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+			handled, err := owner.StoreLiveReplacement(ctx, view, rows, w, "replace")
+			if err != nil || !handled {
+				t.Fatalf("equal-HLC replacement writer = %t/%v", handled, err)
+			}
+			return owner.Absence().StoreTerminalRows(ctx, view, rows, w, terminalScope, graphstore.Floor{HLC: stamp})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	owner.Absence().StorageVerticesPublished(terminalScope)
+	if !owner.StorageLiveReplacementPublished("replace") || graph.StorageError() != nil || graph.hasPendingVertexAbsencesLocked() {
+		t.Fatalf("exact ack did not settle both keys: %v", graph.StorageError())
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for _, key := range keys {
+			before, found, err := rows.GetVertex(old.Snapshot, old.Generation, key)
+			if err != nil || !found || before != original {
+				t.Fatalf("old pin %q changed: %+v/%t/%v", key, before, found, err)
+			}
+			selected, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+			if err != nil || found != (key == "replace") || found && (selected.HLC != stamp || selected.Value != "replacement") {
+				t.Fatalf("exact selected row %q = %+v/%t/%v", key, selected, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

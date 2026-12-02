@@ -63,7 +63,7 @@ func TestStoredVertexLiveFloorClearRequiresExactPredecessor(t *testing.T) {
 				if gen != view.Generation || snap.Sequence() != view.Snapshot.Sequence() {
 					return graphstore.ErrGenerationChanged
 				}
-				handled, err := repair.StoreLiveFloorClear(writeCtx, view, rows, batch, key)
+				handled, err := repair.StoreLiveReplacement(writeCtx, view, rows, batch, key)
 				if !handled {
 					t.Fatal("original WAL did not own the live floor clear")
 				}
@@ -89,7 +89,7 @@ func TestStoredVertexLiveFloorClearRequiresExactPredecessor(t *testing.T) {
 	if err := publish(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !repair.StorageLiveFloorClearPublished(key) || graph.StorageError() != nil ||
+	if !repair.StorageLiveReplacementPublished(key) || graph.StorageError() != nil ||
 		len(graph.vertexTombstoneEdits) != 0 || graph.VertexHLCCount() != 0 {
 		t.Fatalf("validated selected postimage did not release applied state: %v", graph.StorageError())
 	}

@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"errors"
 	"math"
 	"reflect"
 	"slices"
@@ -9,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 func TestEdgeCreateTransaction(t *testing.T) {
@@ -244,5 +247,205 @@ func TestEdgeCreateReplayPreservesAbsenceAndFloors(t *testing.T) {
 	}
 	if weight, _ := c.GetWeight("b", "a"); weight != 3 {
 		t.Fatal(weight)
+	}
+}
+
+func TestEdgeCreateWithSparseStoredEndpoints(t *testing.T) {
+	for _, mode := range []string{"local", "replay"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			at := time.Unix(100, 0)
+			node := hlc.NodeID{1}
+			ts := hlc.Timestamp{WallNs: at.UnixNano(), Logical: 1, NodeID: node}
+			dir := t.TempDir()
+			db, err := graphstore.Open(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if db != nil {
+					if err := db.Close(); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			seeds := map[string]graphstore.Vertex[string]{
+				"tail":   {Value: "original tail", HLC: hlc.Timestamp{WallNs: 8}},
+				"head":   {Value: "original head", HLC: hlc.Timestamp{WallNs: 9}},
+				"unused": {Value: "still isolated", HLC: hlc.Timestamp{WallNs: 10}},
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				for key, seed := range seeds {
+					if err := rows.PutVertex(w, gen, key, seed); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rows.BuildSourceOrder(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			restore := func() *GraphCache[string, string] {
+				t.Helper()
+				graph := NewGraphCacheWithStaging[string, string](0)
+				graph.applicationClock = func() time.Time { return at }
+				EnableStorageKeyPrefixIndex(graph)
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := graph.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return graph
+			}
+			graph := restore()
+			checkProjection := func(wantResident, wantEdges int) {
+				t.Helper()
+				if graph.VertexCount() != len(seeds) || graph.vertices.Count() != wantResident ||
+					graph.EdgeCount() != wantEdges || graph.dict.len() != wantResident || graph.VertexHLCCount() != 0 {
+					t.Fatalf("applied Vertices=%d resident=%d dictionary=%d Edges=%d resident clocks=%d",
+						graph.VertexCount(), graph.vertices.Count(), graph.dict.len(), graph.EdgeCount(), graph.VertexHLCCount())
+				}
+			}
+			checkProjection(0, 0)
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if old != nil {
+					if err := old.Close(); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			items := []EdgeItem[string]{
+				{Tail: "tail", Head: "head", Weight: 2},
+				{Tail: "head", Head: "head", Weight: 3},
+				{Tail: "unused", Head: "tail", Weight: 4, Expiration: at},
+				{Tail: "absent", Head: "unused", Weight: 5},
+			}
+			want := []CreateOutcome{CreateOutcomeCreatedAndLive, CreateOutcomeCreatedAndLive, CreateOutcomeExpired, CreateOutcomeEndpointNotLive}
+			scope := StorageKeys[string]{SkipImplicitVertices: true}
+			for _, item := range items {
+				scope.Edges = append(scope.Edges, EdgeKey[string]{Tail: item.Tail, Head: item.Head})
+			}
+			begin := func() *EdgeCreateTransaction[string, string] {
+				t.Helper()
+				makeTx := graph.BeginEdgeCreate
+				if mode == "replay" {
+					makeTx = graph.BeginEdgeCreateReplay
+				}
+				tx, err := makeTx(items, ts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(tx.Abort)
+				if got := tx.Result(); !slices.Equal(got, want) {
+					t.Fatalf("Create outcomes = %v, want %v", got, want)
+				}
+				if graph.vertexCountLocked() != len(seeds) || graph.vertices.Count() != 2 {
+					t.Fatal("Create duplicated physical membership or promoted a rejected endpoint")
+				}
+				for _, key := range []string{"tail", "head"} {
+					if _, expiration, present, cold := graph.vertices.PeekResident(key); !present || !cold || !expiration.IsZero() {
+						t.Fatalf("accepted endpoint %q did not become a permanent cold descriptor", key)
+					}
+				}
+				return tx
+			}
+			rejected := errors.New("reject staged Create")
+			publish := func(tx *EdgeCreateTransaction[string, string], reject error) error {
+				return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					if err := tx.StoreRows(ctx, rows, snap, w, gen, scope); err != nil {
+						return err
+					}
+					return reject
+				})
+			}
+			tx := begin()
+			if err := publish(tx, rejected); !errors.Is(err, rejected) {
+				t.Fatalf("staged rejection = %v", err)
+			}
+			tx.Abort()
+			checkProjection(0, 0)
+			if view, err := db.Read(); err != nil {
+				t.Fatal(err)
+			} else {
+				if view.Revision != old.Revision {
+					t.Errorf("staged rejection advanced revision from %d to %d", old.Revision, view.Revision)
+				}
+				if err := view.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tx = begin()
+			if err := publish(tx, nil); err != nil {
+				t.Fatal(err)
+			}
+			graph.StoragePublished(scope)
+			tx.Commit()
+			checkProjection(2, 2)
+
+			rawBefore := make(map[string]graphstore.Vertex[[]byte], len(seeds))
+			for key := range seeds {
+				got, found, err := rows.GetVertexBytes(old.Snapshot, old.Generation, key)
+				if err != nil || !found {
+					t.Fatalf("old Vertex %q absent: %v", key, err)
+				}
+				rawBefore[key] = got
+			}
+			checkDurable := func(view *graphstore.ReadView, committed bool) {
+				t.Helper()
+				for key := range seeds {
+					raw, found, err := rows.GetVertexBytes(view.Snapshot, view.Generation, key)
+					if err != nil || !found || !reflect.DeepEqual(raw, rawBefore[key]) {
+						t.Fatalf("Vertex %q diverged from old cut: %+v/%t/%v", key, raw, found, err)
+					}
+				}
+				for i, item := range items {
+					key := graphstore.EdgeKey[string](scope.Edges[i])
+					requireFound := committed && want[i] == CreateOutcomeCreatedAndLive
+					source, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{})
+					if err != nil || found != requireFound || found && (source.HLC != ts || source.Weight != item.Weight || !source.Expiration.IsZero()) {
+						t.Fatalf("stored Source %v = %+v/%t/%v, want accepted=%t", key, source, found, err, requireFound)
+					}
+				}
+			}
+			checkDurable(old, false)
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			old = nil
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db = nil
+			db, err = graphstore.OpenExisting(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			graph = restore()
+			checkProjection(2, 2)
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				checkDurable(view, true)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for key, seed := range seeds {
+				if got, found := graph.GetVertex(key); !found || got != seed.Value {
+					t.Fatalf("reopened Vertex %q = %q/%t", key, got, found)
+				}
+			}
+		})
 	}
 }

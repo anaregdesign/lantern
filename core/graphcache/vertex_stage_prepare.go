@@ -14,6 +14,7 @@ type stagedVertexSlot[T any] struct {
 	expiration    time.Time
 	present       bool
 	cold          bool
+	omitted       bool // The physically present primary still has no slot.
 	removePayload bool // The final accepted mutation removes the payload row.
 }
 
@@ -153,6 +154,7 @@ func (c *GraphCache[S, T]) prepareStagedVertexMutationLocked(
 	keys []S,
 	searchBefore, searchAfter []search.PreparedItem[S],
 	applicationTime time.Time,
+	before map[S]storedVertexBefore,
 ) (*stagedVertexMutation[S, T], error) {
 	if c.dict == nil || c.edges == nil {
 		return nil, errors.New("graphcache: staged vertex mutation requires graph indexes")
@@ -174,7 +176,7 @@ func (c *GraphCache[S, T]) prepareStagedVertexMutationLocked(
 	for _, key := range unique {
 		value, expiration, present, cold := c.vertices.PeekResident(key)
 		stage.slots[key] = stagedVertexSlot[T]{
-			value: value, expiration: expiration, present: present, cold: cold,
+			value: value, expiration: expiration, present: present, cold: cold, omitted: before[key].omitted,
 		}
 		if c.prefixIndex != nil {
 			projected := c.prefixKeys.encode(key)

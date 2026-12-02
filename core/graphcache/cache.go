@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -376,11 +377,9 @@ func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time, 
 	return true
 }
 
-// GetVertex returns the live value stored for key. It is a point read that
-// does not take GraphCache.mu: the inner vertex cache has its own RWMutex and
-// hides expired entries, so a point lookup needs no aggregate-lock
-// consistency with the prefix/search/edge indexes. Dropping c.mu here keeps
-// hot reads from serializing behind unrelated writes, long scans, and GC
+// GetVertex returns the live value stored for key. The inner cache protects
+// resident point reads with its own RWMutex and hides expired entries.
+// This keeps hot reads from serializing behind unrelated writes, long scans, and GC
 // (#740). A read may race a concurrent Put/Delete on the same key and observe
 // either the pre- or post-write state, which is the existing point-read
 // contract.
@@ -390,11 +389,28 @@ func (c *GraphCache[S, T]) GetVertex(key S) (T, bool) {
 }
 
 func (c *GraphCache[S, T]) getVertex(key S) (T, bool, error) {
-	if c.publicationGate != nil {
-		c.publicationGate.RLock()
-		defer c.publicationGate.RUnlock()
+	if c.publicationGate == nil {
+		return c.vertices.GetAtChecked(key, time.Now())
 	}
-	return c.vertices.GetAtChecked(key, time.Now())
+	c.publicationGate.RLock()
+	if c.storage == nil || !c.storage.omitsPermanentIsolatedVertices {
+		defer c.publicationGate.RUnlock()
+		return c.vertices.GetAtChecked(key, time.Now())
+	}
+	// The sparse reader takes mu before a durable pin, like the batch
+	// reader. A staged publisher may already hold mu in this interval.
+	c.publicationGate.RUnlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.storage == nil {
+		return c.vertices.GetAtChecked(key, time.Now())
+	}
+	var value T
+	var found bool
+	err := c.visitStoredVerticesLocked(context.Background(), []S{key}, time.Now(), func(_ S, v T, ok bool) {
+		value, found = v, ok
+	})
+	return value, found, err
 }
 
 // GetWeight returns the same live weight and visibility as GetEdgeDetail.

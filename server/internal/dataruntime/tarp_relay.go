@@ -412,7 +412,7 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 			}
 			for _, i := range vertexWrite.wrote {
 				item := owner.items[i]
-				if !owner.putRepair.StorageLiveFloorClearPublished(item.key) {
+				if !owner.putRepair.StorageLiveReplacementPublished(item.key) {
 					r.graph.StorageLiveVertexPutPublished(item.key, owner.stamp, item.expiration, item.matches)
 				}
 			}
@@ -420,6 +420,9 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 				r.graph.StorageVertexFloorPublished(owner.items[i].key, graphstore.Floor{HLC: owner.stamp, Expiration: owner.tombstoneExpiration})
 			}
 		case !appliedContributionDelete:
+			if edgeDelete, ok := staged.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); ok {
+				edgeDelete.StorageEdgesPublished()
+			}
 			acker := staged
 			if localVertex != nil {
 				acker = localVertex.StorageRowWriter

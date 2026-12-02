@@ -229,10 +229,27 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 	if err != nil {
 		return nil, err
 	}
-	if err = s.runtime.graph.WriteStorageGeneration(ctx, rows, target); err != nil {
+	graph := s.runtime.graph
+	var at time.Time
+	if graph.OmitsPermanentIsolatedVertices() {
+		at, err = graph.WriteGraphOnlyReplayStorageGeneration(ctx, rows, target)
+	} else {
+		err = graph.WriteStorageGeneration(ctx, rows, target)
+	}
+	if err != nil {
 		return nil, err
 	}
-	return s.prepareStagedTarpGraphSnapshot(ctx, target, nil)
+	next, err := s.prepareStagedTarpGraphSnapshot(ctx, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !at.IsZero() {
+		next.projection.replayVertices, err = graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, at)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return next, nil
 }
 
 func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *graphstore.Generation, initial *initialTarpGraphSnapshot) (*preparedTarpGraphSnapshot, error) {
@@ -261,44 +278,50 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		}
 		if compareGraph && initial.vertexMerge != nil && insertions == nil && len(initial.pendingAdds) == 0 {
 			compareChangedGraph = func(active *graphstore.ReadView, staged graphstore.GenerationRows, base *tarpSnapshotBase) error {
-				if !initial.coldBase.CanReuseVertexReplacementDescriptors(active) {
+				broad := initial.coldBase.CanReuseVertexReplacementDescriptors(active)
+				if !broad && !initial.coldBase.CanReusePermanentVertexPayloads(active) {
 					return nil
 				}
-				reset, err := initial.vertexMerge.PrepareProtectedResetReuse(s.runtime.graph, active, staged)
-				if err != nil {
-					return s.snapshotShapeProbeError(ctx, err)
-				}
-				if reset != nil {
-					base.projection.method = snapshotProjectionEdgeFold
-					base.projection.coldBase = initial.coldBase
-					base.projection.beginEdgeFold = reset
-					return nil
-				}
-				edits, edgeCountChanged, err := initial.vertexMerge.CompareProtectedGraphInsertions(active.Rows(), staged)
-				if err != nil {
-					return s.snapshotShapeProbeError(ctx, err)
-				}
-				if edgeCountChanged {
-					if edits == nil || edits.Vertices != nil && edits.Vertices.ChangesVertexMembership() &&
-						!initial.coldBase.CanReuseVertexMembershipDescriptors(active) {
+				if broad {
+					reset, err := initial.vertexMerge.PrepareProtectedResetReuse(s.runtime.graph, active, staged)
+					if err != nil {
+						return s.snapshotShapeProbeError(ctx, err)
+					}
+					if reset != nil {
+						base.projection.method = snapshotProjectionEdgeFold
+						base.projection.coldBase = initial.coldBase
+						base.projection.beginEdgeFold = reset
 						return nil
 					}
-					var appends *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
-					if len(edits.Appends) != 0 {
-						appends, err = s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), initial.rows.Recovery(staged), edits.Appends, initial.at)
-						if err != nil || appends == nil {
-							return s.snapshotShapeProbeError(ctx, err)
-						}
+					edits, edgeCountChanged, err := initial.vertexMerge.CompareProtectedGraphInsertions(active.Rows(), staged)
+					if err != nil {
+						return s.snapshotShapeProbeError(ctx, err)
 					}
-					base.projection.method = snapshotProjectionEdgeInsertion
-					base.projection.coldBase = initial.coldBase
-					base.projection.vertexReplacement = edits.Vertices
-					base.projection.edgeInsertion, base.projection.appends = edits.Insertions, appends
-					return nil
+					if edgeCountChanged {
+						if edits == nil || edits.Vertices != nil && edits.Vertices.ChangesVertexMembership() &&
+							!initial.coldBase.CanReuseVertexMembershipDescriptors(active) {
+							return nil
+						}
+						var appends *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
+						if len(edits.Appends) != 0 {
+							appends, err = s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), initial.rows.Recovery(staged), edits.Appends, initial.at)
+							if err != nil || appends == nil {
+								return s.snapshotShapeProbeError(ctx, err)
+							}
+						}
+						base.projection.method = snapshotProjectionEdgeInsertion
+						base.projection.coldBase = initial.coldBase
+						base.projection.vertexReplacement = edits.Vertices
+						base.projection.edgeInsertion, base.projection.appends = edits.Insertions, appends
+						return nil
+					}
 				}
 				replacement, err := initial.rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, initial.at)
 				if err != nil {
 					return s.snapshotShapeProbeError(ctx, err)
+				}
+				if !broad && !replacement.OnlyPermanentPayloadReplacements() {
+					return nil
 				}
 				if replacement != nil && replacement.ChangesVertexMembership() && !initial.coldBase.CanReuseVertexMembershipDescriptors(active) {
 					return nil
@@ -366,19 +389,20 @@ func (s *Executor) prepareInitialSnapshotProjection(
 	if projection.method == snapshotProjectionEdgeFold {
 		return projection, nil
 	}
+	if projection.reusesDescriptors() {
+		// This empty candidate owns policy only. Caching it as the restored
+		// graph would prevent a subsequent preparation from rechecking reuse.
+		projection.candidate = s.runtime.graph.NewStorageSnapshotCandidate()
+		return projection, nil
+	}
 	if initial.graph == nil {
-		initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()
-		if !projection.reusesDescriptors() {
-			var err error
-			initial.searchIndexErr, err = initial.graph.RestoreStagedGraphOnlyStorage(ctx, initial.rows, projection.target, initial.at)
-			if err != nil {
-				return snapshotProjectionSelection{}, err
-			}
+		var err error
+		initial.graph, initial.searchIndexErr, err = s.runtime.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, initial.rows, projection.target, initial.at)
+		if err != nil {
+			return snapshotProjectionSelection{}, err
 		}
 	}
-	if !projection.reusesDescriptors() {
-		projection.method = snapshotProjectionDetached
-	}
+	projection.method = snapshotProjectionDetached
 	projection.candidate = initial.graph
 	return projection, nil
 }
