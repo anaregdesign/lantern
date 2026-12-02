@@ -1994,7 +1994,7 @@ func TestPublishRemoteMutation_GlobalPendingBudgetRejectsBeforeApply(t *testing.
 	}
 }
 
-func TestColdEdgePutRepairIncludesNewerAppliedPeerAdd(t *testing.T) {
+func TestColdEdgePutRepairDefersOverlappingPeerAdd(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
@@ -2009,6 +2009,15 @@ func TestColdEdgePutRepairIncludesNewerAppliedPeerAdd(t *testing.T) {
 	if _, err := s.AddEdges(ctx, adds); err != nil {
 		t.Fatal(err)
 	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
 	origin := rt.clock.NodeID()
 	before := s.LocalSeq(origin)
 	stage := rt.tarp.stage
@@ -2034,6 +2043,10 @@ func TestColdEdgePutRepairIncludesNewerAppliedPeerAdd(t *testing.T) {
 	if !ok || !slices.Equal(effect.Accepted, []graphPutAcceptedEffect{{0, graphPutEffectLive}, {1, graphPutEffectBarrier}}) {
 		t.Fatalf("pending mixed Put effects = %+v", pending.walOp)
 	}
+	ownerBytes, err := encodeRelayRecord(effect, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	assertStoredContributionWeight(t, rt, 7)
 	peer := hlc.NodeID{0x74}
 	id := graphcache.ContribID{0x75}
@@ -2041,10 +2054,40 @@ func TestColdEdgePutRepairIncludesNewerAppliedPeerAdd(t *testing.T) {
 		Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
 			Edge: &pb.Edge{Tail: target.Tail, Head: target.Head, Weight: 3, Expiration: deadline}, ContribId: id[:],
 		}}}}
-	if err := s.ApplyMutation(ctx, m); connect.CodeOf(err) != connect.CodeUnavailable {
-		t.Fatalf("failed peer Add = %v", err)
+	if err := s.ApplyMutation(ctx, m); !errors.Is(err, errPendingGraphFirstEdgeRepair) ||
+		connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(origin) != before || s.LocalSeq(peer) != 0 {
+		t.Fatalf("deferred peer Add = %v, origins %d/%d", err, s.LocalSeq(origin), s.LocalSeq(peer))
 	}
-	assertStoredContributionWeight(t, rt, 10)
+	if queued := s.pendingMutations[peer][1]; queued == nil || queued.applied || queued.faulted ||
+		!proto.Equal(queued.mutation, m) || s.pendingLocalMutation != pending {
+		t.Fatalf("peer Add changed original WAL custody: %+v", queued)
+	}
+	assertStoredContributionWeight(t, rt, 7)
+	key := graphstore.EdgeKey[string]{Tail: target.Tail, Head: target.Head}
+	checkRows := func(view *graphstore.ReadView, sources int, weight float32, hasPeer bool) error {
+		t.Helper()
+		header, found, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+		if err != nil || !found {
+			t.Fatalf("committed Edge header = %+v/%t/%v", header, found, err)
+		}
+		fold, err := rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, key, header, time.Now(), nil)
+		if err != nil || fold.Retained.Count != sources || fold.Weight != weight {
+			t.Fatalf("committed fold = %+v/%v, want %d Sources with weight %g", fold, err, sources, weight)
+		}
+		row, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: id})
+		if err != nil || found != hasPeer || found && (row.Weight != 3 || row.HLC != hlcFromProto(m.GetHlc())) {
+			t.Fatalf("committed peer Source = %+v/%t/%v, want presence %t", row, found, err, hasPeer)
+		}
+		return nil
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		if view.Revision != old.Revision {
+			t.Fatalf("overlapping Add advanced the committed revision %d -> %d", old.Revision, view.Revision)
+		}
+		return checkRows(view, 128, 128, false)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	rt.tarp.stage = stage
 	// A condition that cannot succeed drives append-only repair of the original
 	// local Put without issuing any new local mutation.
@@ -2052,16 +2095,44 @@ func TestColdEdgePutRepairIncludesNewerAppliedPeerAdd(t *testing.T) {
 	if err != nil || out.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET || s.LocalSeq(origin) != before+1 || s.LocalSeq(peer) != 0 {
 		t.Fatalf("local repair = %v, %v, origins %d/%d", out, err, s.LocalSeq(origin), s.LocalSeq(peer))
 	}
-	if err := s.ApplyMutation(ctx, m); err != nil {
-		t.Fatalf("peer append-only repair = %v", err)
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		return checkRows(view, 1, 7, false)
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if err := rt.Close(); err != nil {
+	if err := s.ApplyMutation(ctx, m); err != nil || s.LocalSeq(peer) != 1 {
+		t.Fatalf("deferred peer Add retry = %v, origin %d", err, s.LocalSeq(peer))
+	}
+	if err := checkRows(old, 128, 128, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(old.Close(), rt.Close()); err != nil {
 		t.Fatal(err)
 	}
 	rt, s = newStagedGraphFirstVertexRuntime(t, dir)
 	s.WithTombstoneTTL(time.Hour)
 	if s.LocalSeq(origin) != before+1 || s.LocalSeq(peer) != 1 {
 		t.Fatalf("reopened origins = %d/%d", s.LocalSeq(origin), s.LocalSeq(peer))
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		return checkRows(view, 2, 10, true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var sawOwner bool
+	if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+		mutation, ok := graphMutationFromLog(entry.Op)
+		if !ok || hlc.NodeID(mutation.GetOrigin()) != origin || mutation.GetSeq() != before+1 {
+			return nil
+		}
+		sawOwner = true
+		got, err := encodeRelayRecord(entry.Op, 0)
+		if err != nil || !bytes.Equal(got, ownerBytes) {
+			t.Fatalf("original local Put WAL changed: %v", err)
+		}
+		return nil
+	}); err != nil || !sawOwner {
+		t.Fatalf("original local Put relay missing or unreadable: %t/%v", sawOwner, err)
 	}
 	if got, exp, found := rt.graph.GetEdgeDetail(target.Tail, target.Head); !found || got != 10 || !exp.Equal(deadline.AsTime()) {
 		t.Fatalf("reopened Edge = %v, %v, %t", got, exp, found)
