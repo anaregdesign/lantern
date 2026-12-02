@@ -495,6 +495,9 @@ func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer
 	stamp := hlcFromProto(m.GetHlc())
 	op := m.GetOp()
 	vertexPut := op.GetPutVertex() != nil || op.GetPutVertices() != nil || op.GetReplicatedPutVertices() != nil
+	if peer && vertexPut && s.pendingLocalNoD4VertexDeleteOverlaps(touched) {
+		return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexPutRepair)
+	}
 	vertexDelete := (op.GetDeleteVertex() != nil || op.GetDeleteVertices() != nil) && s.tombstoneTTL > 0
 	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
 	var cut *pendingVertexPutCut
@@ -557,6 +560,33 @@ func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer
 		return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexPutRepair)
 	}
 	return cut, nil
+}
+
+// A floor-free local Delete replays unconditionally. Its original relay
+// position must select before a peer Put can change the same Vertex.
+func (s *Executor) pendingLocalNoD4VertexDeleteOverlaps(touched map[string]struct{}) bool {
+	pending := s.pendingLocalMutation
+	if pending == nil || !pending.applied || !pending.faulted {
+		return false
+	}
+	effect, ok := pending.walOp.(*graphDeleteEffectEnvelope)
+	if !ok || effect == nil || effect.Mutation.GetTombstoneExpiration() != nil {
+		return false
+	}
+	op := effect.Mutation.GetOp()
+	if op.GetDeleteVertex() == nil && op.GetDeleteVertices() == nil {
+		return false
+	}
+	keys, err := tarpMutationKeys(effect.Mutation)
+	if err != nil {
+		return true // An invalid retained effect cannot certify disjointness.
+	}
+	for _, key := range graphOnlyDeleteStorageKeys(keys, effect).Vertices {
+		if _, overlaps := touched[key]; overlaps {
+			return true
+		}
+	}
+	return false
 }
 
 // Exact Vertex mutations can cross independently owned Edge-only Adds in a
