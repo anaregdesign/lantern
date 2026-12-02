@@ -151,6 +151,243 @@ func newStagedGraphFirstVertexRuntime(t testing.TB, dir string) (*ServingRuntime
 	return rt, rt.Executor()
 }
 
+func TestSparseLocalVerticesOwnDisjointRowsDuringPeerAddRejection(t *testing.T) {
+	t.Run("Put and repair", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, true, true, false) })
+	t.Run("Put with Disk Search", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, true, true, true) })
+	t.Run("D4 Delete", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, false, true, false) })
+	t.Run("floor-free Delete", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, false, false, false) })
+}
+
+func checkSparseLocalVertexWritesDuringPeerAddRejection(t *testing.T, put, d4, diskSearch bool) {
+	t.Helper()
+	ctx, dir := t.Context(), t.TempDir()
+	open := func() (*ServingRuntime, *Executor) {
+		t.Helper()
+		db, err := graphstore.Open(ctx, dir, hlc.NodeID{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		stage, err := RestoreGraphOnlyStorage(ctx, graph, db)
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		rt, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, "")
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		if !graph.OmitsPermanentIsolatedVertices() {
+			t.Fatal("test requires actual sparse startup")
+		}
+		executor := rt.Executor()
+		if d4 {
+			executor.WithTombstoneTTL(time.Hour)
+		}
+		if diskSearch {
+			err := rt.StartDiskSearch(ctx, dir+".search", true, search.SearchAnalysisLimits{},
+				func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) })
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		return rt, executor
+	}
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	}
+	rt, s := open()
+	if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex("target", "before"), vertex("repair", "before")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, s = open()
+	local := rt.clock.NodeID()
+	start := s.LocalSeq(local)
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := graphstore.EdgeKey[string]{Tail: "pending:tail", Head: "pending:head"}
+	stage := rt.tarp.stage
+	rejectPeer, rejectLocal := true, false
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject independent original WAL")}
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+		scope graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, w, scope, writer); err != nil {
+			return err
+		}
+		if rejectLocal && slices.Contains(scope.Vertices, "repair") ||
+			rejectPeer && slices.Contains(scope.Edges, graphcache.EdgeKey[string](edge)) {
+			return rejected
+		}
+		return nil
+	}
+	peer, contribution := hlc.NodeID{0x74}, graphcache.ContribID{9}
+	add := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs, peer),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: edge.Tail, Head: edge.Head, Weight: 4}, ContribId: contribution[:],
+		}}}}
+	if err := s.ApplyMutation(ctx, add); connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(peer) != 0 || s.publicationFaultCount != 1 {
+		t.Fatalf("peer Add did not leave exactly one applied publication fault: %v", err)
+	}
+	if pending := s.pendingMutations[peer][1]; pending == nil || !pending.applied {
+		t.Fatalf("peer Add is not held for exact repair: %+v", pending)
+	}
+	apply := func(key string, wantErr connect.Code) {
+		t.Helper()
+		if put {
+			reply, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(key, "after")})
+			if wantErr != 0 {
+				if connect.CodeOf(err) != wantErr {
+					t.Fatalf("rejected local Put %q = %v/%v", key, reply, err)
+				}
+			} else if err != nil || reply.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("disjoint local Put %q = %v/%v", key, reply, err)
+			}
+			return
+		}
+		reply, err := s.DeleteVertices(ctx, &pb.DeleteVerticesRequest{Keys: []string{key, key}})
+		if wantErr != 0 {
+			if connect.CodeOf(err) != wantErr {
+				t.Fatalf("rejected local Delete %q = %v/%v", key, reply, err)
+			}
+		} else if err != nil || reply.GetDeleted() != 1 || !slices.Equal(reply.GetExisted(), []bool{true, false}) {
+			t.Fatalf("disjoint local Delete %q = %v/%v", key, reply, err)
+		}
+	}
+	checkRows := func(view *graphstore.ReadView, selected int, selectedPeer bool) {
+		t.Helper()
+		for i, key := range []string{"target", "repair"} {
+			value, present, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+			wantPresent, wantValue := true, "before"
+			if i < selected {
+				wantPresent, wantValue = put, "after"
+			}
+			if err != nil || present != wantPresent || present && value.Value.GetString_() != wantValue {
+				t.Fatalf("Vertex %q after %d local selections = %+v/%t/%v", key, selected, value, present, err)
+			}
+			floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key})
+			if err != nil || found != (d4 && !put && i < selected) || found && floor.Expiration.IsZero() {
+				t.Fatalf("D4 floor %q after %d local selections = %+v/%t/%v", key, selected, floor, found, err)
+			}
+		}
+		if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, edge); err != nil || found != selectedPeer {
+			t.Fatalf("pending peer Edge leaked across local scoped WAL: %t/%v", found, err)
+		}
+		for _, key := range []string{edge.Tail, edge.Head} {
+			if _, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key); err != nil || found != selectedPeer {
+				t.Fatalf("pending peer endpoint %q leaked across local scoped WAL: %t/%v", key, found, err)
+			}
+		}
+	}
+	checkActive := func(selected int, selectedPeer bool) {
+		t.Helper()
+		if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			checkRows(view, selected, selectedPeer)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkActive(0, false)
+	apply("target", 0)
+	checkActive(1, false)
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(edge.Tail, "must wait")}); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("overlapping Vertex Put did not defer: %v", err)
+	}
+	if _, err := s.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: edge.Head}); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("overlapping Vertex Delete did not defer: %v", err)
+	}
+	committed := 1
+	var originalFrame []byte
+	if !diskSearch {
+		rejectLocal = true
+		apply("repair", connect.CodeUnavailable)
+		pending := s.pendingLocalMutation
+		if pending == nil || !pending.applied || s.publicationFaultCount != 2 {
+			t.Fatalf("local rejection failed to retain original scoped effect: %+v", pending)
+		}
+		switch effect := pending.walOp.(type) {
+		case *graphPutEffectEnvelope:
+			if effect.ownedVertices == nil {
+				t.Fatal("Put retry lost exact live ownership")
+			}
+		case *graphDeleteEffectEnvelope:
+			if d4 && (effect.ownedVertices == nil || effect.ownedVertices.absence == nil) || !d4 && effect.vertexAbsence == nil {
+				t.Fatal("Delete retry lost exact absence ownership")
+			}
+		default:
+			t.Fatalf("unexpected pending WAL %T", effect)
+		}
+		originalFrame, err = encodeRelayRecord(pending.walOp, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkActive(1, false)
+		rejectLocal = false
+		if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{}); err != nil {
+			t.Fatalf("retry original local owner while peer remains pending: %v", err)
+		}
+		committed++
+		checkActive(committed, false)
+	}
+	if s.LocalSeq(peer) != 0 || s.LocalSeq(local) != start+uint64(committed) || s.publicationFaultCount != 1 {
+		t.Fatal("disjoint local scope changed the peer frontier or lost an original local position")
+	}
+	rejectPeer = false
+	if err := s.ApplyMutation(ctx, add); err != nil || s.LocalSeq(peer) != 1 || s.publicationFaultCount != 0 {
+		t.Fatalf("original pending peer did not repair separately: %v", err)
+	}
+	checkActive(committed, true)
+	checkRows(old, 0, false)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wantCount := 4
+	if !put {
+		wantCount -= committed
+	}
+	if rt.graph.VertexCount() != wantCount {
+		t.Fatalf("applied count = %d, want %d", rt.graph.VertexCount(), wantCount)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, s = open()
+	checkActive(committed, true)
+	if rt.graph.VertexCount() != wantCount || s.LocalSeq(peer) != 1 || s.LocalSeq(local) != start+uint64(committed) {
+		t.Fatal("reopen changed the physical census or either exact origin")
+	}
+	if originalFrame != nil {
+		var matched bool
+		if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+			mutation, ok := graphMutationFromLog(entry.Op)
+			if ok && hlc.NodeID(mutation.GetOrigin()) == local && mutation.GetSeq() == start+uint64(committed) {
+				frame, err := encodeRelayRecord(entry.Op, 0)
+				if err != nil || !bytes.Equal(frame, originalFrame) {
+					t.Fatalf("reopened WAL changed original local acceptance: %v", err)
+				}
+				matched = true
+			}
+			return nil
+		}); err != nil || !matched {
+			t.Fatalf("missing original local acceptance after reopen: %v", err)
+		}
+	}
+}
+
 type queuedFloorFreeDeleteMetrics struct {
 	noopHotPathMetrics
 	started chan struct{}
@@ -2967,6 +3204,479 @@ func checkDisjointPendingPeerD3Owners(t *testing.T, order [2]int) {
 		return nil
 	}); err != nil || matched != ([2]bool{true, true}) {
 		t.Fatalf("missing retained D3 frames: %v, %v", matched, err)
+	}
+}
+
+func TestDisjointPendingPeerMixedPutsSelectOnlyOriginalRows(t *testing.T) {
+	for _, variant := range []struct {
+		name   string
+		legacy bool
+	}{{"explicit effects", false}, {"legacy slots", true}} {
+		t.Run(variant.name, func(t *testing.T) {
+			for _, order := range [][2]int{{0, 1}, {1, 0}} {
+				t.Run([]string{"first then mixed", "mixed then first"}[order[0]], func(t *testing.T) {
+					checkDisjointPendingPeerMixedPut(t, variant.legacy, order)
+				})
+			}
+		})
+	}
+}
+
+func checkDisjointPendingPeerMixedPut(t *testing.T, legacy bool, order [2]int) {
+	t.Helper()
+	ctx, dir := t.Context(), t.TempDir()
+	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+	s.WithTombstoneTTL(time.Hour)
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	}
+	if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		vertex("first", "original"), vertex("terminal", "original"), vertex("skipped", "original"),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	at := rt.clock.Now().WallNs
+	floor, oldDeadline := peerTerminalVertexMutation(hlc.NodeID{7}, at, "live", graphstore.VertexTombstone)
+	if err := s.ApplyMutation(ctx, floor); err != nil {
+		t.Fatal(err)
+	}
+	put := func(peer hlc.NodeID, wall int64, key, value string) *pb.Mutation {
+		return &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: newHLC(wall, peer),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: vertex(key, value)}}}}
+	}
+	if err := s.ApplyMutation(ctx, put(hlc.NodeID{8}, at+10, "skipped", "newer")); err != nil {
+		t.Fatal(err)
+	}
+	ids := [2]hlc.NodeID{{2}, {3}}
+	first, _ := peerTerminalVertexMutation(ids[0], at+1, "first", graphstore.VertexBarrier)
+	mixed := &pb.Mutation{Origin: ids[1][:], Seq: 1, Hlc: newHLC(at+2, ids[1]), Op: &pb.MutationOp{}}
+	live := vertex("live", "final payload")
+	var skipped uint32
+	if legacy {
+		expired := func(key string) *pb.Vertex {
+			v := vertex(key, "expired")
+			v.Expiration = timestamppb.New(time.Unix(0, at).Add(-time.Minute))
+			return v
+		}
+		mixed.Op.Op = &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+			vertex("terminal", "intermediate"), nil, expired("live"), expired("terminal"), live, vertex("skipped", "must not win"),
+		}}}
+		skipped = 1 // The nil slot must remain in the original wire evidence.
+	} else {
+		asLive := func(v *pb.Vertex) *pb.ReplicatedPutVertex {
+			return &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_Live{Live: v}}
+		}
+		asBarrier := func(key string) *pb.ReplicatedPutVertex {
+			return &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: key}}}
+		}
+		mixed.Op.Op = &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: []*pb.ReplicatedPutVertex{
+			asLive(vertex("terminal", "intermediate")), asBarrier("live"), asBarrier("terminal"), asLive(live), asLive(vertex("skipped", "must not win")),
+		}}}
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+
+	stage := rt.tarp.stage
+	denied := [2]bool{true, true}
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject exact peer Put")}
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+		scope graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, w, scope, writer); err != nil {
+			return err
+		}
+		if denied[0] && slices.Contains(scope.Vertices, "first") || denied[1] && slices.Contains(scope.Vertices, "terminal") {
+			return rejected
+		}
+		return nil
+	}
+	mutations := [2]*pb.Mutation{first, mixed}
+	for i, mutation := range mutations {
+		if err := s.ApplyMutation(ctx, mutation); connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(ids[i]) != 0 {
+			t.Fatalf("rejected Put %d changed its frontier: %v", i, err)
+		}
+	}
+	if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return rt.graph.StoreRows(ctx, rows, snap, w, gen, graphcache.StorageKeys[string]{Vertices: []string{"terminal"}})
+	}); !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+		t.Fatalf("generic writer could select pending mixed Put terminal: %v", err)
+	}
+	wantAccepted := []graphPutAcceptedEffect{{0, graphPutEffectLive}, {1 + skipped, graphPutEffectBarrier},
+		{2 + skipped, graphPutEffectBarrier}, {3 + skipped, graphPutEffectLive}}
+	var frames [2][]byte
+	for i, id := range ids {
+		pending := s.pendingMutations[id][1]
+		if pending == nil || !pending.applied {
+			t.Fatalf("Put %d was not graph-applied: %+v", i, pending)
+		}
+		effect, ok := pending.walOp.(*graphPutEffectEnvelope)
+		if !ok || effect.ownedVertices == nil || effect.ownedVertices.absence == nil || !proto.Equal(effect.Mutation, mutations[i]) {
+			t.Fatalf("Put %d lost original WAL ownership: %+v", i, pending.walOp)
+		}
+		if i == 1 && !slices.Equal(effect.Accepted, wantAccepted) {
+			t.Fatalf("mixed Put lost original request positions: %+v", effect)
+		}
+		if frames[i], err = encodeRelayRecord(pending.walOp, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	overlapID := hlc.NodeID{9}
+	overlap := put(overlapID, at+11, "live", "later")
+	if err := s.ApplyMutation(ctx, overlap); connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(overlapID) != 0 {
+		t.Fatalf("intersecting Put escaped predecessor floor custody: %v", err)
+	}
+	if queued := s.pendingMutations[overlapID][1]; queued == nil || queued.applied {
+		t.Fatalf("intersecting Put changed applied state: %+v", queued)
+	}
+	check := func(view *graphstore.ReadView, selected [2]bool) {
+		t.Helper()
+		for i, key := range []string{"first", "terminal"} {
+			v, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+			if err != nil || found == selected[i] || found && v.Value.GetString_() != "original" {
+				t.Fatalf("%q row selected under wrong origin: %+v/%t/%v", key, v, found, err)
+			}
+			f, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
+			if err != nil || found != selected[i] || found && f.HLC != hlcFromProto(mutations[i].GetHlc()) {
+				t.Fatalf("%q D3 selected under wrong origin: %+v/%t/%v", key, f, found, err)
+			}
+		}
+		v, found, err := rows.GetVertex(view.Snapshot, view.Generation, "live")
+		if err != nil || found != selected[1] || found && (!proto.Equal(v.Value, live) || v.HLC != hlcFromProto(mixed.GetHlc())) {
+			t.Fatalf("final-live row at %v: %+v/%t/%v", selected, v, found, err)
+		}
+		f, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "live"})
+		if err != nil || found == selected[1] || found && (f.HLC != hlcFromProto(floor.GetHlc()) || !f.Expiration.Equal(oldDeadline)) {
+			t.Fatalf("live predecessor D4 at %v: %+v/%t/%v", selected, f, found, err)
+		}
+		v, found, err = rows.GetVertex(view.Snapshot, view.Generation, "skipped")
+		if err != nil || !found || v.Value.GetString_() != "newer" {
+			t.Fatalf("superseded input changed its primary: %+v/%t/%v", v, found, err)
+		}
+	}
+	var selected [2]bool
+	checkActive := func(runtime *ServingRuntime) {
+		t.Helper()
+		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			check(view, selected)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkActive(rt)
+	for _, i := range order {
+		denied[i] = false
+		if err := s.ApplyMutation(ctx, mutations[i]); err != nil || s.LocalSeq(ids[i]) != 1 {
+			t.Fatalf("original Put %d repair: %v", i, err)
+		}
+		selected[i] = true
+		checkActive(rt)
+	}
+	check(old, [2]bool{})
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, receiver := newStagedGraphFirstVertexRuntime(t, dir)
+	checkActive(reopened)
+	var matched [2]bool
+	if err := reopened.log.VisitRetained(func(entry mutationlog.Entry) error {
+		if m, ok := graphMutationFromLog(entry.Op); ok {
+			for i, id := range ids {
+				if hlc.NodeID(m.GetOrigin()) == id {
+					frame, err := encodeRelayRecord(entry.Op, 0)
+					if err != nil || !bytes.Equal(frame, frames[i]) || receiver.LocalSeq(id) != 1 {
+						t.Fatalf("reopened Put %d lost exact origin evidence: %v", i, err)
+					}
+					matched[i] = true
+				}
+			}
+		}
+		return nil
+	}); err != nil || matched != [2]bool{true, true} {
+		t.Fatalf("reopen lost original Put frames: %v/%v", matched, err)
+	}
+	if err := receiver.ApplyMutation(ctx, overlap); err != nil || receiver.LocalSeq(overlapID) != 1 {
+		t.Fatalf("deferred Put could not retry after owner selection: %v", err)
+	}
+}
+
+func TestDisjointPendingPeerD4BatchesRepairInEitherOrder(t *testing.T) {
+	for _, order := range [][2]int{{0, 1}, {1, 0}} {
+		t.Run([]string{"first then second", "second then first"}[order[0]], func(t *testing.T) {
+			checkDisjointPendingPeerVertexDeleteBatches(t, order, true)
+		})
+	}
+}
+
+func TestDisjointPendingPeerFloorFreeBatchesRepairInEitherOrder(t *testing.T) {
+	for _, order := range [][2]int{{0, 1}, {1, 0}} {
+		t.Run([]string{"first then second", "second then first"}[order[0]], func(t *testing.T) {
+			checkDisjointPendingPeerVertexDeleteBatches(t, order, false)
+		})
+	}
+}
+
+func checkDisjointPendingPeerVertexDeleteBatches(t *testing.T, order [2]int, withTombstone bool) {
+	t.Helper()
+	ctx, dir := t.Context(), t.TempDir()
+	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
+	s.WithTombstoneTTL(time.Hour)
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := [2][]string{{"first"}, {"second", "third"}}
+	peers := [2]hlc.NodeID{{2}, {3}}
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	}
+	if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		vertex("first", "original"), vertex("second", "original"), vertex("third", "original"), vertex("keep", "old"),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for i, kind := range []graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+		m, _ := peerTerminalVertexMutation(hlc.NodeID{byte(5 + i)}, rt.clock.Now().WallNs, keys[1][i], kind)
+		if err := s.ApplyMutation(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A normal implicit endpoint revival preserves the previous D3 and D4.
+	if _, err := s.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "second", Head: "third", Weight: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	at := rt.clock.Now().WallNs
+	put := func(peer hlc.NodeID, wall int64, key, value string) *pb.Mutation {
+		return &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: newHLC(wall, peer),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: vertex(key, value)}}}}
+	}
+	if err := s.ApplyMutation(ctx, put(hlc.NodeID{7}, at+10, "keep", "newer")); err != nil {
+		t.Fatal(err)
+	}
+	if !withTombstone {
+		// Floor-free receivers preserve an already-retained D4.
+		s.WithTombstoneTTL(0)
+		keys[1] = append(keys[1], "missing")
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	type stored struct {
+		vertex graphstore.Vertex[[]byte]
+		found  bool
+		floor  [2]graphstore.Floor
+	}
+	read := func(view *graphstore.ReadView, key string) stored {
+		t.Helper()
+		row, found, err := rows.GetVertexBytes(view.Snapshot, view.Generation, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := stored{vertex: row, found: found}
+		for i, kind := range []graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+			if result.floor[i], _, err = rows.GetFloor(view.Snapshot, view.Generation,
+				graphstore.FloorKey[string]{Kind: kind, Key: key}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return result
+	}
+	before := make(map[string]stored)
+	for _, key := range []string{"first", "second", "third", "keep"} {
+		before[key] = read(old, key)
+		if !before[key].found {
+			t.Fatalf("missing seed Vertex %q", key)
+		}
+	}
+	if !withTombstone && read(old, "missing").found {
+		t.Fatal("the absent request position already has a primary")
+	}
+	if before["second"].floor[0].HLC == (hlc.Timestamp{}) || before["third"].floor[1].HLC == (hlc.Timestamp{}) {
+		t.Fatal("missing retained predecessor floors")
+	}
+	stage := rt.tarp.stage
+	denied := [2]bool{true, true}
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject exact peer Vertex Delete batch")}
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+		scope graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, w, scope, writer); err != nil {
+			return err
+		}
+		for i, group := range keys {
+			if denied[i] && slices.Contains(scope.Vertices, group[0]) {
+				return rejected
+			}
+		}
+		return nil
+	}
+	var mutations [2]*pb.Mutation
+	var deadlines [2]time.Time
+	var frames [2][]byte
+	for i, group := range keys {
+		mutations[i], deadlines[i] = peerTerminalVertexMutation(peers[i], at+int64(i)+1, group[0], graphstore.VertexTombstone)
+		if !withTombstone {
+			mutations[i].TombstoneExpiration = nil
+		}
+		if i == 1 {
+			wireKeys := []string{"second", "keep", "second", "third"}
+			if !withTombstone {
+				wireKeys[1] = "missing"
+			}
+			mutations[i].GetOp().GetDeleteVertices().Keys = wireKeys
+		}
+		if err := s.ApplyMutation(ctx, mutations[i]); connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(peers[i]) != 0 {
+			t.Fatalf("rejected Delete group %q changed its frontier: %v", group, err)
+		}
+	}
+	checkGenericRefusal := func(i int) {
+		t.Helper()
+		err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return rt.graph.StoreRows(ctx, rows, snap, w, gen, graphcache.StorageKeys[string]{Vertices: keys[i]})
+		})
+		if !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+			t.Fatalf("generic WAL writer could select disjoint pending Delete group %q: %v", keys[i], err)
+		}
+	}
+	// Check the dirty batch first so the old generic writer leak is the failure.
+	checkGenericRefusal(1)
+	for i, accepted := range [2][]uint32{{0}, {0, 2, 3}} {
+		if !withTombstone && i == 1 {
+			accepted = []uint32{0, 1, 2, 3}
+		}
+		pending := s.pendingMutations[peers[i]][1]
+		if pending == nil || !pending.applied {
+			t.Fatalf("Delete group %q did not apply before rejection: %+v", keys[i], pending)
+		}
+		effect, ok := pending.walOp.(*graphDeleteEffectEnvelope)
+		if !ok || !slices.Equal(effect.AcceptedIndexes, accepted) || !proto.Equal(effect.Mutation, mutations[i]) {
+			t.Fatalf("Delete group %q lost original positions: %+v", keys[i], pending.walOp)
+		}
+		if withTombstone && (effect.ownedVertices == nil || effect.ownedVertices.absence == nil) ||
+			!withTombstone && effect.vertexAbsence == nil {
+			t.Fatalf("Delete group %q lost exact owner: %+v", keys[i], effect)
+		}
+		if frames[i], err = encodeRelayRecord(pending.walOp, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	overlapOrigin := hlc.NodeID{8}
+	overlap := put(overlapOrigin, at+11, "third", "later")
+	if err := s.ApplyMutation(ctx, overlap); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("intersecting peer crossed pending Delete: %v", err)
+	}
+	if waiting := s.pendingMutations[overlapOrigin][1]; waiting == nil || waiting.applied || s.LocalSeq(overlapOrigin) != 0 {
+		t.Fatalf("intersecting peer changed applied state/frontier: %+v", waiting)
+	}
+	var selected [2]bool
+	check := func(view *graphstore.ReadView, selected [2]bool) {
+		t.Helper()
+		checkRow := func(key string, want stored) {
+			t.Helper()
+			got := read(view, key)
+			if got.found != want.found || got.vertex.HLC != want.vertex.HLC ||
+				!got.vertex.Expiration.Equal(want.vertex.Expiration) || !bytes.Equal(got.vertex.Value, want.vertex.Value) {
+				t.Fatalf("%q primary after selections %v: %+v, want %+v", key, selected, got, want)
+			}
+			for i, floor := range got.floor {
+				if floor.HLC != want.floor[i].HLC || !floor.Expiration.Equal(want.floor[i].Expiration) {
+					t.Fatalf("%q floor index %d after selections %v: %+v, want %+v", key, i, selected, floor, want.floor[i])
+				}
+			}
+		}
+		for i, group := range keys {
+			for _, key := range group {
+				want := before[key]
+				if selected[i] {
+					want = stored{floor: [2]graphstore.Floor{{}, want.floor[1]}}
+					if withTombstone {
+						want.floor[1] = graphstore.Floor{HLC: hlcFromProto(mutations[i].GetHlc()), Expiration: deadlines[i]}
+					}
+				}
+				checkRow(key, want)
+			}
+		}
+		checkRow("keep", before["keep"])
+	}
+	checkCommitted := func(runtime *ServingRuntime) {
+		t.Helper()
+		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			check(view, selected)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkCommitted(rt)
+	for _, i := range order {
+		if err := s.ApplyMutation(ctx, mutations[i]); connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("repeated WAL rejection for group %q: %v", keys[i], err)
+		}
+		checkCommitted(rt)
+		denied[i] = false
+		if err := s.ApplyMutation(ctx, mutations[i]); err != nil || s.LocalSeq(peers[i]) != 1 {
+			t.Fatalf("original Delete group %q could not repair: %v", keys[i], err)
+		}
+		selected[i] = true
+		checkCommitted(rt)
+		if other := 1 - i; !selected[other] {
+			checkGenericRefusal(other)
+			if s.LocalSeq(peers[other]) != 0 || s.publicationFaultCount != 1 {
+				t.Fatal("repair advanced the unrelated pending origin")
+			}
+		}
+	}
+	check(old, [2]bool{})
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, receiver := newStagedGraphFirstVertexRuntime(t, dir)
+	checkCommitted(reopened)
+	if receiver.LocalSeq(peers[0]) != 1 || receiver.LocalSeq(peers[1]) != 1 || reopened.graph.VertexCount() != 1 {
+		t.Fatal("reopen changed either original frontier or the final Vertex count")
+	}
+	var matched [2]bool
+	if err := reopened.log.VisitRetained(func(entry mutationlog.Entry) error {
+		if m, ok := graphMutationFromLog(entry.Op); ok {
+			for i, peer := range peers {
+				if hlc.NodeID(m.GetOrigin()) == peer {
+					frame, err := encodeRelayRecord(entry.Op, 0)
+					if err != nil || !bytes.Equal(frame, frames[i]) {
+						t.Fatalf("reopened Delete frame for group %q changed: %v", keys[i], err)
+					}
+					matched[i] = true
+				}
+			}
+		}
+		return nil
+	}); err != nil || matched != ([2]bool{true, true}) {
+		t.Fatalf("missing retained Delete frames: %v, %v", matched, err)
+	}
+	if err := receiver.ApplyMutation(ctx, overlap); err != nil || receiver.LocalSeq(overlapOrigin) != 1 {
+		t.Fatalf("originally deferred peer failed after both owners repaired: %v", err)
+	}
+	if !withTombstone {
+		if err := receiver.ApplyMutation(ctx, mutations[1]); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: "third"}); err != nil || result.GetVertex().GetString_() != "later" {
+			t.Fatalf("duplicate unconditional Delete erased a later committed Put: %v/%v", result, err)
+		}
 	}
 }
 

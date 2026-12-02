@@ -141,17 +141,18 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 				}
 				tx.Commit()
 			case "peer D4":
-				result, repair, err := graph.TryApplyOwnedPeerD4Delete(ctx, key, stamp, post.Expiration)
+				result, repair, err := graph.TryApplyOwnedPeerVertexDeletes(ctx, []string{key}, stamp, post.Expiration)
 				if err != nil || !slices.Equal(result, DeleteOutcomes{{Accepted: true, Existed: true}}) {
 					t.Fatalf("applied peer D4 = %v/%v", result, err)
 				}
 				owner = repair
 			default:
-				result, repair, err := graph.TryApplyOwnedPeerD3Put(ctx, key, stamp)
-				if err != nil || !slices.Equal(result, []PutOutcome{PutOutcomeExpired}) {
+				result, _, repair, err := graph.TryApplyOwnedPeerVertexPuts(ctx, []VertexItem[string, string]{{Key: key, CausalBarrier: true}}, stamp,
+					func(a, b string) bool { return a == b })
+				if err != nil || repair == nil || !slices.Equal(result, []PutOutcome{PutOutcomeExpired}) {
 					t.Fatalf("applied peer D3 = %v/%v", result, err)
 				}
-				owner = repair
+				owner = repair.Absence()
 			}
 			if owner == nil || graph.pendingVertexAbsenceLocked(key) != owner {
 				t.Fatal("accepted terminal effect has no owner")

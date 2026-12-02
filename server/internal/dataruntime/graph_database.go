@@ -15,6 +15,19 @@ import (
 // RestoreGraphStorage validates startup's private graph and returns its row
 // writer. Runtime certification completes expiry before serving either.
 func RestoreGraphStorage(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB) (TarpGraphStager, error) {
+	return restoreGraphStorage(ctx, graph, db, graph.RestoreStorageForServing)
+}
+
+// RestoreGraphOnlyStorage keeps permanent isolated Vertex descriptors in
+// Tarp for the production GraphOnly runtime with storage-backed queries.
+func RestoreGraphOnlyStorage(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB) (TarpGraphStager, error) {
+	return restoreGraphStorage(ctx, graph, db, graph.RestoreGraphOnlyStorageForServing)
+}
+
+func restoreGraphStorage(
+	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB,
+	restore func(context.Context, *graphstore.Rows[string, *pb.Vertex], *graphstore.ReadView) error,
+) (TarpGraphStager, error) {
 	rows, err := diskRows()
 	if err != nil {
 		return nil, err
@@ -26,7 +39,7 @@ func RestoreGraphStorage(ctx context.Context, graph *graphcache.GraphCache[strin
 	if err != nil {
 		return nil, err
 	}
-	err = graph.RestoreStorageForServing(ctx, rows, view)
+	err = restore(ctx, rows, view)
 	if err = errors.Join(err, view.Close()); err != nil {
 		return nil, err
 	}

@@ -28,6 +28,9 @@ type storageResidency[S comparable, T any] struct {
 	// Count the applied physical Vertex set independently of payload residency.
 	// The graph lock covers its mutation, rollback and whole-state replacement.
 	vertexCount int
+	// Omission is allowed only with a serving projection that owns every
+	// applied Vertex absence and resolves a missing isolated slot on disk.
+	omitsPermanentIsolatedVertices bool
 	// Startup has validated elapsed Vertex payloads and will install their D3
 	// transitions from committed chunks after the serving owner's admission.
 	recoveryVertexFloorsPending bool
@@ -46,6 +49,12 @@ type storageResidency[S comparable, T any] struct {
 	hasDetachedReset atomic.Bool
 	detachedMu       sync.RWMutex
 	detachedResets   map[graphstore.EdgeKey[S]]*weight
+}
+
+// During legacy Snapshot replay a missing slot is an applied absence. Its
+// committed preimage may still exist until the replacement generation wins.
+func (s *storageResidency[S, T]) readsOmittedVertexSlots() bool {
+	return s != nil && s.omitsPermanentIsolatedVertices && !s.graphSnapshotReplay
 }
 
 func (s *storageResidency[S, T]) detachedReset(key graphstore.EdgeKey[S]) *weight {
@@ -204,8 +213,15 @@ func (c *GraphCache[S, T]) releasePublishedVerticesLocked(keys []S) {
 
 // The exact durable row retains the clock and owns its counted identity.
 func (c *GraphCache[S, T]) releasePublishedVertexLocked(key S) {
-	c.vertices.ReleaseValue(key)
 	delete(c.vertexHLC, key)
+	if c.storage.omitsPermanentIsolatedVertices {
+		_, expiration, present, _ := c.vertices.PeekResident(key)
+		if present && c.permanentIsolatedVertexLocked(key, expiration) {
+			c.vertices.Detach(key)
+			return
+		}
+	}
+	c.vertices.ReleaseValue(key)
 }
 
 func (c *GraphCache[S, T]) compactPublishedVertexClocksLocked(before int) {
@@ -299,6 +315,14 @@ func (c *GraphCache[S, T]) ReadVertex(key S) (T, bool, error) {
 		return v, ok, err
 	}
 	return v, ok, c.StorageError()
+}
+
+// OmitsPermanentIsolatedVertices reports whether unresolved missing
+// descriptors need checked durable primary membership during application.
+func (c *GraphCache[S, T]) OmitsPermanentIsolatedVertices() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.storage != nil && c.storage.omitsPermanentIsolatedVertices
 }
 
 func (c *GraphCache[S, T]) bindStorage(rows *graphstore.Rows[S, T], db *graphstore.DB) error {

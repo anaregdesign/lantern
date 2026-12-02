@@ -297,7 +297,7 @@ func (s *stagedVertexMutation[S, T]) takeColdClockLocked(key S, before map[S]sto
 		return false
 	}
 	slot := s.slots[key]
-	if !slot.cold || !slot.expiration.Equal(row.meta.Expiration) {
+	if !slot.omitted && (!slot.cold || !slot.expiration.Equal(row.meta.Expiration)) {
 		return false
 	}
 	row.meta.HLC = hlc.Timestamp{}
@@ -408,11 +408,16 @@ func (s *stagedVertexMutation[S, T]) applyStoredAbsenceLocked(owner *StoredVerte
 func (s *stagedVertexMutation[S, T]) upsertVertexLocked(
 	key S, value T, expiration time.Time,
 ) {
+	if s.consumeOmittedVertexLocked(key) {
+		s.cache.vertices.PutWithExpiration(key, value, expiration)
+		return
+	}
 	s.cache.upsertVertexStorageLocked(key, value, expiration)
 }
 
 func (s *stagedVertexMutation[S, T]) deleteVertexLocked(key S) bool {
-	if !s.cache.vertices.Detach(key) {
+	omitted := s.consumeOmittedVertexLocked(key)
+	if !s.cache.vertices.Detach(key) && !omitted {
 		return false
 	}
 	if s.cache.storage != nil {
@@ -428,6 +433,16 @@ func (s *stagedVertexMutation[S, T]) deleteVertexLocked(key S) bool {
 	if s.cache.prefixIndex != nil {
 		s.cache.prefixIndex.delete(s.cache.prefixKeys.encode(key))
 	}
+	return true
+}
+
+func (s *stagedVertexMutation[S, T]) consumeOmittedVertexLocked(key S) bool {
+	slot := s.slots[key]
+	if !slot.omitted {
+		return false
+	}
+	slot.omitted = false
+	s.slots[key] = slot
 	return true
 }
 

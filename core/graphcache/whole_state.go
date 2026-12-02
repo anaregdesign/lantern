@@ -19,6 +19,7 @@ type WholeStateInstall[S comparable, T any] struct {
 	cache                    *GraphCache[S, T]
 	previous                 graphCacheWholeState[S, T]
 	reuseStorageProjection   bool
+	requiresStorageSelector  bool
 	materializedVertexFloors materializedVertexFloors
 	finishSourceFolds        func(bool)
 	commitDescriptors        func()
@@ -78,7 +79,17 @@ type graphCacheWholeState[S comparable, T any] struct {
 // blocked until Commit or Abort, so no pointer outside GraphCache can observe
 // a partial replacement.
 func (c *GraphCache[S, T]) BeginWholeStateInstall(candidate *GraphCache[S, T]) (*WholeStateInstall[S, T], error) {
-	return c.beginWholeStateInstall(candidate, nil)
+	return c.beginWholeStateInstall(candidate, nil, nil)
+}
+
+// BeginGraphOnlyStorageGenerationInstall stages a detached projection built
+// from the same hidden generation the caller is about to select. Omitted
+// descriptors require the agreed storage policy and the durable selector.
+func (c *GraphCache[S, T]) BeginGraphOnlyStorageGenerationInstall(candidate *GraphCache[S, T], target *graphstore.Generation) (*WholeStateInstall[S, T], error) {
+	if target == nil {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	return c.beginWholeStateInstall(candidate, nil, target)
 }
 
 // BeginEquivalentStorageGenerationInstall holds the existing cold projection
@@ -121,12 +132,17 @@ func (c *GraphCache[S, T]) beginVertexReplacementStorageGenerationInstall(
 	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, replacement *graphstore.GraphVertexReplacement[S],
 	folds *snapshotSourceFoldReuse[S, T],
 ) (*WholeStateInstall[S, T], error) {
-	if base == nil || !base.reuseVertexReplacementDescriptors || replacement == nil {
+	if base == nil || replacement == nil || !base.reuseVertexReplacementDescriptors &&
+		(!base.reusePermanentVertexPayloads || !replacement.OnlyPermanentPayloadReplacements() || folds != nil) {
 		return nil, errors.New("graphcache: missing certified cold Vertex replacement base")
 	}
 	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, folds)
 	if err != nil {
 		return nil, err
+	}
+	if !base.reuseVertexReplacementDescriptors && !c.storage.readsOmittedVertexSlots() {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
 	}
 	stage.commitDescriptors, err = c.prepareSnapshotVertexDescriptorsLocked(base, replacement)
 	if err != nil {
@@ -349,7 +365,7 @@ func (c *GraphCache[S, T]) beginReusedStorageGenerationInstall(
 	if base == nil || !base.reuseDescriptors {
 		return nil, errors.New("graphcache: missing certified storage projection base")
 	}
-	stage, err := c.beginWholeStateInstall(candidate, base)
+	stage, err := c.beginWholeStateInstall(candidate, base, nil)
 	if err != nil || folds == nil {
 		return stage, err
 	}
@@ -361,7 +377,7 @@ func (c *GraphCache[S, T]) beginReusedStorageGenerationInstall(
 	return stage, nil
 }
 
-func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], equivalent *ColdVertexSnapshotBase) (*WholeStateInstall[S, T], error) {
+func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], equivalent *ColdVertexSnapshotBase, target *graphstore.Generation) (*WholeStateInstall[S, T], error) {
 	if c == nil || candidate == nil || c == candidate ||
 		c.publicationGate == nil || candidate.publicationGate == nil {
 		return nil, errors.New("graphcache: whole-state install requires distinct staged caches")
@@ -375,6 +391,8 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	candidateHasPrefixIndex := candidate.prefixKeys != nil
 	candidateHasSearchIndex := candidate.searchIndex != nil
 	candidateHasAbsences := candidate.hasPendingVertexAbsencesLocked()
+	candidateStore := candidate.storage
+	candidateSparse := candidateStore != nil && candidateStore.omitsPermanentIsolatedVertices
 	var next graphCacheWholeState[S, T]
 	var materialized materializedVertexFloors
 	if equivalent == nil {
@@ -392,6 +410,7 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	c.publicationGate.Lock()
 	c.searchCommitMu.Lock()
 	var err error
+	receiverSparse := c.storage != nil && c.storage.omitsPermanentIsolatedVertices
 	switch {
 	case c.hasPendingVertexAbsencesLocked() || candidateHasAbsences:
 		err = ErrStoredVertexAbsencePending
@@ -401,6 +420,12 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 		(c.prefixKeys != nil) != candidateHasPrefixIndex ||
 		(c.searchIndex != nil) != candidateHasSearchIndex:
 		err = errors.New("graphcache: whole-state candidate policy differs")
+	case target != nil && (c.storage == nil || c.storage.db != target.Database() || c.storage.expectedGeneration != 0 ||
+		candidateStore == nil || candidateStore.db != target.Database() || candidateStore.expectedGeneration != target.ID() ||
+		receiverSparse != candidateSparse):
+		err = graphstore.ErrGenerationChanged
+	case target == nil && equivalent == nil && (receiverSparse || candidateSparse):
+		err = graphstore.ErrGenerationChanged
 	case equivalent != nil && (c.storage == nil || c.storage.db != equivalent.db || c.storage.expectedGeneration != 0 ||
 		c.searchIndex != nil || !c.storage.ownsEdgeReaders(c.edges) || c.storage.hasDetachedReset.Load()):
 		err = errors.New("graphcache: equivalent whole-state install requires the bound storage projection")
@@ -422,7 +447,9 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	next.edgeBytesHighWater = max(next.edgeBytesHighWater, previous.edgeBytesHighWater)
 	next.vertexRejected = previous.vertexRejected
 	next.edgeRejected = previous.edgeRejected
-	stage := &WholeStateInstall[S, T]{cache: c, previous: previous, materializedVertexFloors: materialized}
+	stage := &WholeStateInstall[S, T]{
+		cache: c, previous: previous, materializedVertexFloors: materialized, requiresStorageSelector: target != nil,
+	}
 	c.installWholeStateLocked(next)
 	return stage, nil
 }
@@ -529,8 +556,8 @@ func (s *WholeStateInstall[S, T]) Commit() {
 	if s == nil || s.closed {
 		return
 	}
-	if s.finishSourceFolds != nil || s.commitDescriptors != nil {
-		// Reused descriptors must follow the durable selector.
+	if s.requiresStorageSelector || s.finishSourceFolds != nil || s.commitDescriptors != nil {
+		// A stored image or reused descriptors must follow the durable selector.
 		s.Abort()
 		return
 	}
@@ -564,6 +591,7 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 		s.cache.vertexHLCHighWater = max(s.cache.vertexHLCHighWater, len(s.previous.vertexHLC))
 		s.cache.storageGenerationPublishedLocked(s.materializedVertexFloors)
 	}
+	s.requiresStorageSelector = false
 	s.Commit()
 }
 

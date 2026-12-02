@@ -173,7 +173,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		if local && !appliedView && mixed == nil && c.supportsStagedVertexTerminalLocked() {
 			capture = &cut
 		}
-		before, err := c.vertexStagePreimagesLocked(ctx, vertexKeys, appliedView, capture)
+		before, err := c.vertexStagePreimagesLocked(ctx, vertexKeys, appliedView, capture, local && mixed == nil)
 		if err != nil {
 			unlockMu()
 			return nil, err
@@ -271,7 +271,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			reductions = vertexLifecycleReductions(items, applied, applicationTime, readLifetime, admission)
 		}
 		stage, err := c.prepareStagedVertexMutationLocked(
-			vertexKeysAt(items, applied), searchBefore, searchAfter, applicationTime,
+			vertexKeysAt(items, applied), searchBefore, searchAfter, applicationTime, before,
 		)
 		if err != nil {
 			unlockAll()
@@ -285,7 +285,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		}
 		pendingStage = stage
 		var terminal *storedVertexTerminalPreimage
-		if capture != nil && hasTerminalVertexPut(applied, outcomes) {
+		if capture != nil && (c.storage.omitsPermanentIsolatedVertices || hasTerminalVertexPut(applied, outcomes)) {
 			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts})
 		}
 		stage.applyPutLocked(items, applied, outcomes, ts, before)
@@ -484,15 +484,16 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 
 		var cut storedVertexCut
 		var capture *storedVertexCut
-		if strict && !appliedView && !expiration.IsZero() && c.supportsStagedVertexTerminalLocked() {
+		if strict && !appliedView && !expiration.IsZero() && c.supportsStagedVertexTerminalLocked() ||
+			withoutTombstones && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
 			capture = &cut
 		}
-		before, err := c.vertexStagePreimagesLocked(ctx, keys, appliedView, capture)
+		before, err := c.vertexStagePreimagesLocked(ctx, keys, appliedView, capture, strict || withoutTombstones)
 		if err != nil {
 			unlockMu()
 			return nil, err
 		}
-		_, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before, withoutTombstones)
+		_, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before, withoutTombstones, c.applicationTime())
 		acceptedKeys := vertexKeysAtIndexes(keys, acceptedIndexes)
 		oldMissing := c.missingStagedVertexSearchBeforeLocked(acceptedKeys, oldSearch)
 		if len(oldMissing) > 0 {
@@ -510,7 +511,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, err
 		}
 		applicationTime := c.applicationTime()
-		outcomes, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before, withoutTombstones)
+		outcomes, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before, withoutTombstones, applicationTime)
 		acceptedKeys = vertexKeysAtIndexes(keys, acceptedIndexes)
 		if strict && ts != (hlc.Timestamp{}) {
 			if err := c.checkVertexCausalCapacityLocked(acceptedKeys, before); err != nil {
@@ -548,7 +549,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		}
 
 		stage, err := c.prepareStagedVertexMutationLocked(
-			acceptedKeys, searchBefore, searchAfter, applicationTime,
+			acceptedKeys, searchBefore, searchAfter, applicationTime, before,
 		)
 		if err != nil {
 			unlockAll()
@@ -560,7 +561,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts, Expiration: expiration})
 		}
 		if withoutTombstones {
-			owner, err := c.prepareStoredVertexAbsenceLocked(ctx, acceptedKeys, before)
+			owner, err := c.prepareStoredVertexAbsenceLocked(ctx, acceptedKeys, before, capture)
 			if err != nil {
 				unlockAll()
 				return nil, err
@@ -582,7 +583,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 }
 
 func (c *GraphCache[S, T]) planExactVertexDeleteLocked(
-	keys []S, ts hlc.Timestamp, before map[S]storedVertexBefore, withoutTombstones bool,
+	keys []S, ts hlc.Timestamp, before map[S]storedVertexBefore, withoutTombstones bool, now time.Time,
 ) (outcomes DeleteOutcomes, accepted []int) {
 	outcomes = make(DeleteOutcomes, len(keys))
 	accepted = make([]int, 0, len(keys))
@@ -597,7 +598,6 @@ func (c *GraphCache[S, T]) planExactVertexDeleteLocked(
 			_, _, present[key], _ = c.vertices.PeekResident(key)
 		}
 	}
-	now := c.applicationTime()
 	for i, key := range keys {
 		if !withoutTombstones && c.vertexStateAtCut(key, before).transition(deleteWrite, ts, now) != installDelete {
 			continue

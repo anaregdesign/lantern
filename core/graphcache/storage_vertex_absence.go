@@ -44,8 +44,8 @@ func (s *stagedVertexMutation[S, T]) storedTerminalPreimage(cut storedVertexCut,
 	candidate := &storedVertexTerminalPreimage{cut: cut, floor: floor, before: make([]storedVertexBefore, len(s.keys))}
 	for i, key := range s.keys {
 		prior, slot := before[key], s.slots[key]
-		if prior.present != slot.present ||
-			prior.present && (!slot.cold || !slot.expiration.Equal(prior.meta.Expiration) || !prior.meta.HLC.Less(floor.HLC)) {
+		if prior.present != (slot.present || slot.omitted) || prior.omitted != slot.omitted ||
+			prior.present && (!slot.cold && !slot.omitted || !slot.expiration.Equal(prior.meta.Expiration) || !prior.meta.HLC.Less(floor.HLC)) {
 			return nil
 		}
 		candidate.before[i] = prior
@@ -73,10 +73,15 @@ func (tx *VertexDeleteTransaction[S, T]) OwnRejectedTombstones(ctx context.Conte
 	return repair.absence, err
 }
 
-func (s *stagedVertexMutation[S, T]) ownRejectedVertexEffects(ctx context.Context, candidate *storedVertexTerminalPreimage, terminal, liveFloors []int) (*StoredVertexPutRepair[S, T], error) {
+func (s *stagedVertexMutation[S, T]) ownRejectedVertexEffects(ctx context.Context, candidate *storedVertexTerminalPreimage, terminal, liveReplacements []int) (*StoredVertexPutRepair[S, T], error) {
 	c := s.cache
-	if !s.applied || c.hasPendingVertexAbsencesLocked() {
+	if !s.applied {
 		return nil, nil
+	}
+	for _, key := range s.keys {
+		if c.pendingVertexAbsenceLocked(key) != nil {
+			return nil, ErrStoredVertexAbsencePending
+		}
 	}
 	for _, i := range terminal {
 		key := s.keys[i]
@@ -99,16 +104,16 @@ func (s *stagedVertexMutation[S, T]) ownRejectedVertexEffects(ctx context.Contex
 	}
 	lineage := view.Lineage()
 	repair := &StoredVertexPutRepair[S, T]{lineage: lineage}
-	if len(liveFloors) != 0 {
+	if len(liveReplacements) != 0 {
 		repair.cache, repair.storage, repair.stamp = c, c.storage, candidate.floor.HLC
-		repair.liveFloors = make(map[S]storedVertexLiveFloorClear[T], len(liveFloors))
-		for _, i := range liveFloors {
+		repair.liveReplacements = make(map[S]storedVertexLiveReplacement[T], len(liveReplacements))
+		for _, i := range liveReplacements {
 			var before storedVertexPhysicalRow
 			before, err = s.captureOwnedVertexRow(ctx, view, candidate, i)
 			if err != nil {
 				break
 			}
-			repair.liveFloors[s.keys[i]] = storedVertexLiveFloorClear[T]{before: before}
+			repair.liveReplacements[s.keys[i]] = storedVertexLiveReplacement[T]{before: before}
 		}
 	}
 	var owner *StoredVertexAbsence[S, T]
@@ -310,11 +315,11 @@ func storeOwnedVertexFloor[S comparable, T any](rows *graphstore.Rows[S, T], bat
 	return storeFloor(rows, batch, generation, key, tombstoneEntry{ts: after.HLC, expiration: after.Expiration})
 }
 
-func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context, keys []S, before map[S]storedVertexBefore) (_ *StoredVertexAbsence[S, T], err error) {
+func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context, keys []S, before map[S]storedVertexBefore, cut *storedVertexCut) (_ *StoredVertexAbsence[S, T], err error) {
 	if c.storage == nil {
 		return nil, errors.New("graphcache: floor-free staging requires bound storage")
 	}
-	if c.hasPendingVertexAbsencesLocked() {
+	if cut == nil && c.hasPendingVertexAbsencesLocked() {
 		return nil, ErrStoredVertexAbsencePending
 	}
 	view, err := c.storage.read()
@@ -322,15 +327,19 @@ func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context,
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, view.Close()) }()
+	if cut != nil && *cut != vertexCutOf(view) {
+		return nil, graphstore.ErrGenerationChanged
+	}
 	return c.prepareStoredVertexAbsenceOnCutLocked(ctx, view, keys, func(key S, physical storedVertexBefore) bool {
-		return physical == before[key]
+		return physical == before[key].physicalOnly()
+	}, func(key S) bool {
+		return before[key].omitted
 	})
 }
 
-func (c *GraphCache[S, T]) prepareStoredVertexAbsenceOnCutLocked(ctx context.Context, view *graphstore.ReadView, keys []S, matches func(S, storedVertexBefore) bool) (*StoredVertexAbsence[S, T], error) {
-	if c.hasPendingVertexAbsencesLocked() {
-		return nil, ErrStoredVertexAbsencePending
-	}
+func (c *GraphCache[S, T]) prepareStoredVertexAbsenceOnCutLocked(
+	ctx context.Context, view *graphstore.ReadView, keys []S, matches func(S, storedVertexBefore) bool, omitted func(S) bool,
+) (*StoredVertexAbsence[S, T], error) {
 	owner := &StoredVertexAbsence[S, T]{
 		cache: c, storage: c.storage, lineage: view.Lineage(),
 		before: make(map[S]storedVertexPhysicalRow, len(keys)),
@@ -338,6 +347,9 @@ func (c *GraphCache[S, T]) prepareStoredVertexAbsenceOnCutLocked(ctx context.Con
 	for _, key := range keys {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if c.pendingVertexAbsenceLocked(key) != nil {
+			return nil, ErrStoredVertexAbsencePending
 		}
 		if owner.owns(key) {
 			continue
@@ -347,8 +359,10 @@ func (c *GraphCache[S, T]) prepareStoredVertexAbsenceOnCutLocked(ctx context.Con
 			return nil, err
 		}
 		_, expiry, present, cold := c.vertices.PeekResident(key)
+		physicallyOmitted := omitted != nil && omitted(key)
 		if !matches(key, physical.preimage) ||
-			present != physical.preimage.present || present && (!cold || !expiry.Equal(physical.preimage.meta.Expiration)) {
+			(present || physicallyOmitted) != physical.preimage.present ||
+			present && (physicallyOmitted || !cold || !expiry.Equal(physical.preimage.meta.Expiration)) {
 			return nil, graphstore.ErrInvalidRow
 		}
 		owner.before[key] = physical
@@ -372,7 +386,7 @@ func (s *storageResidency[S, T]) physicalVertexRowFromMetadata(view *graphstore.
 	if found != before.present || found && (vertex.HLC != before.meta.HLC || !vertex.Expiration.Equal(before.meta.Expiration)) {
 		return storedVertexPhysicalRow{}, graphstore.ErrInvalidRow
 	}
-	return storedVertexPhysicalRow{preimage: before, payload: sha256.Sum256(vertex.Value)}, nil
+	return storedVertexPhysicalRow{preimage: before.physicalOnly(), payload: sha256.Sum256(vertex.Value)}, nil
 }
 
 func (o *StoredVertexAbsence[S, T]) matchesCut(view *graphstore.ReadView) bool {

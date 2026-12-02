@@ -177,3 +177,57 @@ func TestMatchesCleanStorageGenerationUsesOrderedColdSources(t *testing.T) {
 	}
 	check(false)
 }
+
+func TestCertifyColdVertexSnapshotBaseChecksOmittedDescriptors(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(6000, 0)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, "permanent", graphstore.Vertex[string]{Value: "permanent", HLC: hlc.Timestamp{WallNs: 9}}),
+			rows.PutVertex(w, gen, "finite", graphstore.Vertex[string]{Value: "finite", Expiration: now.Add(time.Hour)}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph.storage.omitsPermanentIsolatedVertices = true
+	if !graph.vertices.Detach("permanent") {
+		t.Fatal("missing original permanent descriptor")
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = view.Close() }()
+	base, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, view)
+	if err != nil || !base.CanReuseDescriptors(view) {
+		t.Fatalf("exact active cut with an omitted permanent descriptor was refused: %v", err)
+	}
+	if base.CanReuseVertexReplacementDescriptors(view) {
+		t.Fatal("existing descriptor rewrite path accepted a sparse comparison")
+	}
+	if !graph.vertices.Detach("finite") {
+		t.Fatal("missing original finite descriptor")
+	}
+	if base, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, view); err != nil || base != nil {
+		t.Fatalf("mismatch with an omitted finite descriptor certified an active cut: %v/%v", base, err)
+	}
+}

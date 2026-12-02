@@ -2,11 +2,157 @@ package graphcache
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
+
+// prepareDenseVertexReplayProjectionLocked restores the exact committed
+// descriptors needed by the legacy replay and its in-place Delete rules. It
+// builds a private corpus-sized map; cancellation leaves the serving map intact.
+func (c *GraphCache[S, T]) prepareDenseVertexReplayProjectionLocked(ctx context.Context) (_ *cache.Cache[S, T], err error) {
+	if err := c.StorageError(); err != nil {
+		return nil, err
+	}
+	if c.storage.expectedGeneration != 0 || c.storage.hasDetachedReset.Load() || c.hasPendingVertexAbsencesLocked() {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	view, err := c.storage.read()
+	if err != nil {
+		return nil, c.onlineStorageError(ctx, err)
+	}
+	defer func() {
+		if closeErr := view.Close(); closeErr != nil {
+			err = errors.Join(err, c.storage.fence(closeErr))
+		}
+	}()
+	dense := cache.NewCache[S, T](c.defaultTTL)
+	dense.SetValueLoader(c.storage.vertex)
+	var seen, resident, clocks int
+	for row, err := range c.storage.rows.VerifiedVertexBytes(ctx, view.Snapshot, view.Generation) {
+		if err != nil {
+			return nil, c.onlineStorageError(ctx, err)
+		}
+		key := row.Key
+		value, expiration, present, cold := c.vertices.PeekResident(key)
+		stamp, clocked := c.vertexHLC[key]
+		if clocked {
+			clocks++
+		}
+		if present {
+			resident++
+			if !expiration.Equal(row.Vertex.Expiration) || (clocked || !cold) && stamp != row.Vertex.HLC {
+				return nil, graphstore.ErrGenerationChanged
+			}
+			if !cold {
+				equal, err := c.storage.rows.ValueMatches(value, row.Vertex.Value)
+				if err != nil {
+					return nil, c.onlineStorageError(ctx, err)
+				}
+				if !equal {
+					return nil, graphstore.ErrGenerationChanged
+				}
+			}
+			key = c.dict.canonicalKey(key)
+		} else {
+			if clocked || !c.permanentIsolatedVertexLocked(key, row.Vertex.Expiration) {
+				return nil, c.storage.fence(fmt.Errorf("%w: ineligible omitted Vertex before GraphOnly replay", graphstore.ErrInvalidRow))
+			}
+			if _, err := c.storage.rows.DecodeVertexBytes(key, row.Vertex); err != nil {
+				return nil, c.onlineStorageError(ctx, err)
+			}
+			cold = true
+		}
+		dense.UpsertWithExpiration(key, value, row.Vertex.Expiration)
+		if cold {
+			dense.ReleaseValue(key)
+		}
+		seen++
+	}
+	if seen != c.vertexCountLocked() || resident != c.vertices.Count() || clocks != len(c.vertexHLC) {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	return dense, ctx.Err()
+}
+
+// GraphOnlyReplayVertexProjection owns only the compact Vertex slots of a
+// materialized replay. Its Edge and floor state stays with the replay owner.
+// The caller excludes all other publication from export through selection.
+type GraphOnlyReplayVertexProjection[S comparable, T any] struct {
+	graph       *GraphCache[S, T]
+	store       *storageResidency[S, T]
+	target      *graphstore.Generation
+	before      *cache.Cache[S, T]
+	vertices    *cache.Cache[S, T]
+	vertexCount int
+}
+
+// PrepareGraphOnlyReplayVertexProjection verifies the normalized hidden cut at
+// the export sample. Keep finite slots and the exact live replay's retained
+// endpoints. Each other permanent Vertex needs only its committed row.
+func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Context, target *graphstore.Generation, at time.Time) (*GraphOnlyReplayVertexProjection[S, T], error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	store := c.storage
+	if target == nil || at.IsZero() || store == nil || store.db != target.Database() ||
+		!store.graphSnapshotReplay || !store.omitsPermanentIsolatedVertices || c.hasPendingVertexAbsencesLocked() {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	if err := c.StorageError(); err != nil {
+		return nil, err
+	}
+	projection := &GraphOnlyReplayVertexProjection[S, T]{
+		graph: c, store: store, target: target, before: c.vertices, vertices: cache.NewCache[S, T](c.defaultTTL),
+	}
+	projection.vertices.SetValueLoader(store.vertex)
+	if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+		for row, err := range store.rows.Recovery(staged).Vertices(ctx) {
+			if err != nil {
+				return err
+			}
+			if !cache.IsLiveAt(row.Vertex.Expiration, at) {
+				return fmt.Errorf("%w: elapsed Vertex after GraphOnly replay export", graphstore.ErrInvalidRow)
+			}
+			if !c.permanentIsolatedVertexLocked(row.Key, row.Vertex.Expiration) {
+				key := c.dict.canonicalKey(row.Key)
+				var zero T
+				projection.vertices.UpsertWithExpiration(key, zero, row.Vertex.Expiration)
+				projection.vertices.ReleaseValue(key)
+			}
+			projection.vertexCount++
+		}
+		return ctx.Err()
+	}); err != nil {
+		return nil, err
+	}
+	return projection, nil
+}
+
+// Begin binds the prepared Vertex projection to the original Graph and
+// generation. Only the durable selector may release it to serving readers.
+func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], target *graphstore.Generation) (*WholeStateInstall[S, T], error) {
+	if p == nil || p.graph != graph || p.target != target || graph.publicationGate == nil {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	graph.mu.Lock()
+	graph.publicationGate.Lock()
+	graph.searchCommitMu.Lock()
+	if graph.storage != p.store || graph.vertices != p.before || !p.store.graphSnapshotReplay || graph.hasPendingVertexAbsencesLocked() ||
+		graph.StorageError() != nil {
+		graph.searchCommitMu.Unlock()
+		graph.publicationGate.Unlock()
+		graph.mu.Unlock()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	stage := &WholeStateInstall[S, T]{cache: graph, previous: graph.wholeStateLocked(), requiresStorageSelector: true}
+	graph.vertices = p.vertices
+	graph.storage.vertexCount = p.vertexCount
+	return stage, nil
+}
 
 // StoredSnapshotVertexReplay shares one committed base across live Snapshot
 // frames. It is single-owner. The caller excludes competing graph publication

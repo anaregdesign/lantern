@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
@@ -251,8 +252,24 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 	if ctx.Err() != nil || c.storage == nil || c.storage.graphSnapshotReplay {
 		return ctx.Err()
 	}
+	var dense *cache.Cache[S, T]
+	if c.storage.omitsPermanentIsolatedVertices {
+		if c.publicationGate == nil {
+			return graphstore.ErrGenerationChanged
+		}
+		c.publicationGate.Lock()
+		defer c.publicationGate.Unlock()
+		var err error
+		dense, err = c.prepareDenseVertexReplayProjectionLocked(ctx)
+		if err != nil {
+			return err
+		}
+	}
 	if err := c.materializeVertexFloorsForReplayLocked(ctx); err != nil {
 		return err
+	}
+	if dense != nil {
+		c.vertices = dense
 	}
 	c.storage.graphSnapshotReplay = true
 	return nil

@@ -15,6 +15,148 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestStoredFirstEdgePromotesOmittedPermanentEndpoints(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tail, head = "tail", "head"
+	vertices := []string{tail, head}
+	before := map[string]graphstore.Vertex[string]{
+		tail: {Value: "committed tail", HLC: hlc.Timestamp{WallNs: 8}},
+		head: {Value: "committed head", HLC: hlc.Timestamp{WallNs: 9}},
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		for _, key := range vertices {
+			if err := rows.PutVertex(writer, gen, key, before[key]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.RetainDanglingEdgeHistory()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorageForServing(ctx, rows, view) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph.storage.omitsPermanentIsolatedVertices = true
+	for _, key := range vertices {
+		if !graph.vertices.Detach(key) {
+			t.Fatalf("expected initially resident %q", key)
+		}
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	items := []EdgeItem[string]{
+		{Tail: tail, Head: head, Weight: 2, ContribID: ContribID{1}, NoEndpointCreation: true},
+		{Tail: head, Head: head, Weight: 3, ContribID: ContribID{2}, NoEndpointCreation: true},
+	}
+	scope := StorageKeys[string]{Edges: []EdgeKey[string]{{Tail: tail, Head: head}, {Tail: head, Head: head}}, SkipImplicitVertices: true}
+	generic, err := graph.BeginEdgeAdd(items, hlc.Timestamp{WallNs: 20}, &WriteAdmission{RequireLiveEndpoints: true})
+	if err != nil || generic == nil {
+		t.Fatalf("applied-view Add with omitted endpoints = %v/%v", generic, err)
+	}
+	t.Cleanup(generic.Abort)
+	if graph.vertexCountLocked() != 2 || graph.vertices.Count() != 2 {
+		t.Fatal("applied-view Add did not promote exactly two retained endpoint descriptors")
+	}
+	generic.Abort()
+	if graph.VertexCount() != 2 || graph.vertices.Count() != 0 || graph.edges.count() != 0 {
+		t.Fatal("aborting the applied-view Add did not restore the sparse state")
+	}
+	begin := func() *EdgeAddTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.TryStoredEdgeAppend(ctx, items, hlc.Timestamp{WallNs: 20}, &WriteAdmission{RequireLiveEndpoints: true})
+		if err != nil || tx == nil {
+			t.Fatalf("first Edge with omitted endpoints = %v, %v", tx, err)
+		}
+		if got := tx.Result(); !slices.Equal(got, EdgeAddOutcomes{
+			{Accepted: true, Effective: 2}, {Accepted: true, Effective: 3},
+		}) || len(tx.stage.promotedEndpoints) != 2 || graph.vertexCountLocked() != 2 {
+			t.Fatalf("first Edge repeated or recounted an endpoint: %+v, promoted %v", got, tx.stage.promotedEndpoints)
+		}
+		for _, key := range vertices {
+			if _, expiration, present, cold := graph.vertices.PeekResident(key); !present || !cold || !expiration.IsZero() {
+				t.Fatalf("committed endpoint %q was not promoted as cold", key)
+			}
+		}
+		return tx
+	}
+	tx := begin()
+	tx.Abort()
+	if graph.vertices.Count() != 0 || graph.VertexCount() != 2 || graph.EdgeCount() != 0 {
+		t.Fatal("abort changed physical Vertex count or left hydrated endpoints")
+	}
+	tx = begin()
+	defer tx.Abort()
+	rejected := errors.New("reject original staged selection")
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+		if err := tx.StoreRows(ctx, rows, snap, writer, gen, scope); err != nil {
+			return err
+		}
+		return rejected
+	}); !errors.Is(err, rejected) {
+		t.Fatalf("staged refusal = %v", err)
+	}
+	if err := tx.RetainStoredEdgeAppend(true); err != nil {
+		t.Fatal(err)
+	}
+	owner := tx.StoredEdgeAddOwner()
+	if !owner.RequiresIsolatedStorage() || !owner.PreservesEndpoints() {
+		t.Fatal("repair incorrectly claimed Vertex writes")
+	}
+	tx.Commit()
+	if value, ok := graph.GetVertex(tail); !ok || value != before[tail].Value {
+		t.Fatalf("applied cold tail was replaced: %q, %t", value, ok)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+		return owner.StoreRows(ctx, rows, snap, writer, gen, scope)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	owner.StoragePublished()
+	if graph.StorageError() != nil || graph.VertexCount() != 2 || graph.EdgeCount() != 2 {
+		t.Fatalf("exact first-bucket repair changed the graph projection: %v", graph.StorageError())
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for _, key := range vertices {
+			got, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+			if err != nil || !found || got != before[key] {
+				t.Fatalf("repair changed committed endpoint %q: %+v/%t/%v", key, got, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, graphstore.EdgeKey[string]{Tail: tail, Head: head}); err != nil || found {
+		t.Fatalf("old cut acquired the new bucket: %t/%v", found, err)
+	}
+	dangling := EdgeItem[string]{Tail: tail, Head: "missing", Weight: 4, ContribID: ContribID{3}, NoEndpointCreation: true}
+	tx, err = graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{dangling}, hlc.Timestamp{WallNs: 30}, nil)
+	if err != nil || tx == nil {
+		t.Fatalf("protected dangling replay = %v, %v", tx, err)
+	}
+	defer tx.Abort()
+	if !tx.Result()[0].Accepted || len(tx.stage.promotedEndpoints) != 0 || graph.vertices.Has("missing") {
+		t.Fatal("protected replay changed the absent endpoint")
+	}
+}
+
 func TestPendingStoredEdgeAddCertifiesPhysicalRebind(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

@@ -25,8 +25,10 @@ WIRE = {"parent", "offline", "sqlite"}
 # These Core packages have no Flutter platform inputs. Their consumer-visible
 # behavior still runs against the Dart parent and Offline real-wire clients on PRs.
 CORE_STORAGE = ("core/graphcache/", "core/graphstore/")
-# The benchmark runner and its scenario contracts have no Dart job consumers.
-BENCHMARK_HOST = {
+# These Go benchmark and coverage runners have no Dart job consumers.
+GO_HOST_TOOLS = {
+    ".github/scripts/go_modules.py",
+    ".github/scripts/test_go_modules.py",
     "testbed/bench/run.sh",
     "testbed/bench/scenarios_gate_test.go",
 }
@@ -60,6 +62,7 @@ HOST_FIXTURES = {
     "tests/integration/auth_authority_helpers_test.go": WIRE,
     # These Go test files can be linked into the SQLite host integration
     # test binary. The emulators instead build and run server/cmd.
+    "tests/integration/client_test.go": WIRE,
     "tests/integration/helpers_test.go": WIRE,
     "tests/integration/peer_pump_test.go": WIRE,
     "tests/integration/peer_security_gate_test.go": WIRE,
@@ -135,9 +138,9 @@ def selected_jobs(changes, impact, *, pull_request=False, rust_routing=()):
     paths.difference_update(rust_routing)
     if not paths:
         return jobs, "host workflow and routing contracts"
-    paths.difference_update(path for path in BENCHMARK_HOST if changes.get(path) == "M")
+    paths.difference_update(path for path in GO_HOST_TOOLS if changes.get(path) == "M")
     if not paths:
-        return jobs, "Go benchmark host inputs"
+        return jobs, "Go host tooling"
     if paths <= EXAMPLE_DEPENDENCIES and all(semantics.get(path) == "package-dependency" for path in paths):
         jobs.add("example_lock")
     if "release-host" in impact.get("fixture_contracts", ()):
@@ -233,7 +236,7 @@ def main():
                 jobs, reason = set(), "documentation or physical evidence"
             else:
                 rust_routing = verified_rust_routing(revisions, paths)
-                impact = validation_scope.classify_revisions(Path.cwd(), *revisions, ignore_modified=BENCHMARK_HOST | rust_routing)
+                impact = validation_scope.classify_revisions(Path.cwd(), *revisions, ignore_modified=GO_HOST_TOOLS | rust_routing)
                 jobs, reason = selected_jobs(paths, impact, pull_request=env["GITHUB_EVENT_NAME"] == "pull_request",
                                              rust_routing=rust_routing)
     except (KeyError, UnicodeError, ValueError, OSError, subprocess.CalledProcessError):

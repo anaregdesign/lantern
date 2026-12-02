@@ -1269,10 +1269,11 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	if err := initial.vertexMerge.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	initial.graph = runtime.graph.NewStorageSnapshotCandidate()
-	if searchErr, err := initial.graph.RestoreStagedGraphOnlyStorage(ctx, rows, initial.target, initial.at); searchErr != nil || err != nil {
+	candidate, searchErr, err := runtime.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, initial.target, initial.at)
+	if searchErr != nil || err != nil {
 		t.Fatalf("restore detached candidate = %v/%v", searchErr, err)
 	}
+	initial.graph = candidate
 	if err := receiver.ApplySnapshotWatermarks(initial.header.GetCutoffSeqPerOrigin(), snapshotStamp); err != nil {
 		t.Fatal(err)
 	}
@@ -2048,10 +2049,11 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 				t.Fatalf("final authority fixture did not stage both owners: %t/%d/%v", eligible, reuse.OwnerCount(), err)
 			}
 		} else {
-			initial.graph = target.graph.NewStorageSnapshotCandidate()
-			if indexErr, err := initial.graph.RestoreStagedGraphOnlyStorage(ctx, rows, initial.target, initial.at); indexErr != nil || err != nil {
+			candidate, indexErr, err := target.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, initial.target, initial.at)
+			if indexErr != nil || err != nil {
 				t.Fatalf("restore detached test image: %v/%v", indexErr, err)
 			}
+			initial.graph = candidate
 			if err := initial.target.Apply(edit); err != nil {
 				t.Fatal(err)
 			}
@@ -3924,5 +3926,318 @@ func TestTarpFallbackSnapshotRejectsMissingCommittedVertexPreimage(t *testing.T)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type sparseLegacySnapshotReceiver struct {
+	*Executor
+	onBegin func()
+}
+
+func (r *sparseLegacySnapshotReceiver) BeginSnapshotInstallChecked(ctx context.Context, check func() error) (func(bool) error, error) {
+	finish, err := r.Executor.BeginSnapshotInstallChecked(ctx, check)
+	if err == nil && r.onBegin != nil {
+		r.onBegin()
+	}
+	return finish, err
+}
+
+func openSparseTarpGraphOnlyTestRuntime(t *testing.T, path string, node byte) *ServingRuntime {
+	ctx := t.Context()
+	t.Helper()
+	db, err := graphstore.Open(ctx, path, hlc.NodeID{node})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	graphcache.EnableStorageKeyPrefixIndex(g)
+	stage, err := RestoreGraphOnlyStorage(ctx, g, db)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	rt, err := NewTarpGraphServingRuntime(ctx, g, db, mutationlog.Options{Capacity: 16}, stage, "")
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	if !rt.graph.OmitsPermanentIsolatedVertices() {
+		t.Fatal("activation is not sparse")
+	}
+	return rt
+}
+
+func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
+	ctx := t.Context()
+	open := func(path string, node byte) *ServingRuntime { return openSparseTarpGraphOnlyTestRuntime(t, path, node) }
+	source := open(t.TempDir(), 1)
+	targetPath := t.TempDir()
+	target := open(targetPath, 2)
+	at := time.Now().Add(-time.Minute).UnixNano()
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	}
+	apply := func(rt *ServingRuntime, node byte, offset int64, vertices ...*pb.Vertex) {
+		t.Helper()
+		id := hlc.NodeID{node}
+		mutation := &pb.Mutation{
+			Origin: id[:], Seq: 1, Hlc: &pb.HLCTimestamp{WallNs: at + offset, NodeId: id[:]},
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}},
+		}
+		if err := rt.Executor().ApplyMutation(ctx, mutation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(source, 3, 1, vertex("keep", "older donor"), vertex("new", "imported"))
+	apply(target, 4, 2, vertex("keep", "newer resident"), vertex("receiver-only", "retained"))
+	old, err := target.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	sink := new(snapshotFrameSink)
+	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.frames) != 4 || sink.frames[1].GetVertex() == nil || sink.frames[2].GetVertex() == nil {
+		t.Fatal("expected ordered baseline body")
+	}
+	// A valid body with unordered Vertices must use the legacy replay.
+	sink.frames[1], sink.frames[2] = sink.frames[2], sink.frames[1]
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	applier := &sparseLegacySnapshotReceiver{Executor: target.Executor()}
+	probe := &initialSnapshotTargetProbe{Executor: target.Executor()}
+	installer := replication.NewStoredGraphOnlySnapshotInstaller(applier, target.graph, probe, replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	applier.onBegin = cancel
+	if _, err := installer.Install(canceled, &initialSnapshotTestStream{frames: sink.frames}); !errors.Is(err, context.Canceled) || !target.Executor().SnapshotRepairRequired() {
+		t.Fatalf("pre-replay cancellation = %v repair=%t", err, target.Executor().SnapshotRepairRequired())
+	}
+	if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		if view.Generation != old.Generation || view.Revision != old.Revision || target.Executor().LocalSeq(hlc.NodeID{3}) != 0 {
+			t.Fatal("pre-replay cancellation changed the selected cut or donor frontier")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	applier.onBegin = nil
+	result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
+	if err != nil || probe.installed || result.Graph.Vertices != 2 || target.Executor().SnapshotRepairRequired() {
+		t.Fatalf("unordered replay failed: result=%+v direct=%t error=%v", result, probe.installed, err)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(rt *ServingRuntime) {
+		t.Helper()
+		if !rt.graph.OmitsPermanentIsolatedVertices() || rt.graph.VertexCount() != 3 ||
+			rt.Executor().LocalSeq(hlc.NodeID{3}) != 1 || rt.Executor().LocalSeq(hlc.NodeID{4}) != 1 {
+			t.Fatalf("wrong selected sparse policy, census or frontier: %d", rt.graph.VertexCount())
+		}
+		if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			for _, want := range []struct {
+				key, value string
+				stamp      hlc.Timestamp
+			}{
+				{"keep", "newer resident", hlc.Timestamp{WallNs: at + 2, NodeID: hlc.NodeID{4}}},
+				{"receiver-only", "retained", hlc.Timestamp{WallNs: at + 2, NodeID: hlc.NodeID{4}}},
+				{"new", "imported", hlc.Timestamp{WallNs: at + 1, NodeID: hlc.NodeID{3}}},
+			} {
+				got, found, err := rt.graph.ReadVertex(want.key)
+				if err != nil || !found || got.GetString_() != want.value {
+					t.Fatalf("selected %q = %v/%t/%v", want.key, got, found, err)
+				}
+				meta, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, want.key)
+				if err != nil || !found || meta.HLC != want.stamp {
+					t.Fatalf("selected %q metadata = %+v/%t/%v", want.key, meta, found, err)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(target)
+	if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, "new"); err != nil || found {
+		t.Fatalf("old pin changed: %t/%v", found, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(open(targetPath, 2))
+}
+
+func TestTarpSparseGraphOnlySnapshotReusesPermanentPayloads(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, value string
+		wantReuse        bool
+		refuse           bool
+	}{
+		{name: "permanent payload", key: "permanent", value: "new payload", wantReuse: true},
+		{name: "permanent clock only", key: "permanent", value: "old payload", wantReuse: true},
+		{name: "finite payload with same deadline detaches", key: "finite", value: "new payload"},
+		{name: "isolated insertion detaches", key: "extra", value: "new payload"},
+		{name: "selector refusal retries detached", key: "permanent", value: "new payload", refuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			donor := openSparseTarpGraphOnlyTestRuntime(t, t.TempDir(), 1)
+			target := openSparseTarpGraphOnlyTestRuntime(t, dir, 2)
+			receiver := target.Executor()
+			origin := hlc.NodeID{3}
+			at := time.Now().Add(-time.Minute)
+			deadline := timestamppb.New(at.Add(time.Hour))
+			vertex := func(key, value string) *pb.Vertex {
+				v := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+				if key == "finite" {
+					v.Expiration = deadline
+				}
+				return v
+			}
+			apply := func(runtime *ServingRuntime, seq uint64, vertices ...*pb.Vertex) {
+				t.Helper()
+				stamp := hlc.Timestamp{WallNs: at.UnixNano() + int64(seq), NodeID: origin}
+				mutation := &pb.Mutation{Origin: origin[:], Seq: seq, Hlc: hlcToProto(stamp),
+					Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}}}
+				if err := runtime.Executor().ApplyMutation(ctx, mutation); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, runtime := range []*ServingRuntime{donor, target} {
+				apply(runtime, 1, vertex("permanent", "old payload"), vertex("finite", "old payload"))
+			}
+			apply(donor, 2, vertex(tc.key, tc.value))
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := target.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+			sink := new(snapshotFrameSink)
+			if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
+				t.Fatal(err)
+			}
+			if tc.refuse {
+				func() {
+					header := sink.frames[0].GetHeader()
+					initial := &initialTarpGraphSnapshot{rows: rows, header: header, seededMerge: true}
+					if err := initial.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil {
+						t.Fatal(err)
+					}
+					denied := errors.New("test: refuse sparse selector")
+					finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error {
+						if receiver.snapshotGenerationAttempted {
+							return denied
+						}
+						return nil
+					}, initial)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = finish(false) }()
+					defer initial.target.Abort()
+					defer func() { _ = initial.vertexMerge.Close() }()
+					if err := initial.vertexMerge.Seed(target.graph); err != nil {
+						t.Fatal(err)
+					}
+					for _, frame := range sink.frames {
+						if vertex := frame.GetVertex(); vertex != nil {
+							value := vertex.GetVertex()
+							row := graphcache.SnapshotVertex[string, *pb.Vertex]{Key: value.GetKey(), Value: value, HLC: hlcFromProto(vertex.GetHlc())}
+							if deadline := value.GetExpiration(); deadline != nil {
+								row.Expiration = deadline.AsTime()
+							}
+							if err := initial.vertexMerge.Vertex(row); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					if err := initial.vertexMerge.Finish(); err != nil {
+						t.Fatal(err)
+					}
+					if err := receiver.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), hlcFromProto(header.GetCutoffHlc())); err != nil {
+						t.Fatal(err)
+					}
+					prepared, err := receiver.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial)
+					if err != nil || prepared.projection.method != snapshotProjectionVertexReplacement {
+						t.Fatalf("selector case did not prepare permanent replacement: %v", err)
+					}
+					if err := finish(true); !errors.Is(err, denied) {
+						t.Fatalf("selector refusal = %v", err)
+					}
+				}()
+				if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					if view.Generation != old.Generation || view.Revision != old.Revision || receiver.LocalSeq(origin) != 1 {
+						t.Fatal("refused selector changed the committed cut or frontier")
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			scratch, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(scratch, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var events bytes.Buffer
+			receiver.WithLogger(slog.New(slog.NewTextHandler(&events, nil)))
+			probe := &initialSnapshotTargetProbe{Executor: receiver}
+			installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe,
+				replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+			if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
+				t.Fatalf("ordered sparse install = %t/%v", probe.installed, err)
+			}
+			if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", tc.wantReuse)) {
+				t.Fatalf("wanted descriptor reuse=%t: %s", tc.wantReuse, &events)
+			}
+			checkSelected := func(runtime *ServingRuntime) {
+				t.Helper()
+				value, found, err := runtime.graph.ReadVertex(tc.key)
+				if err != nil || !found || value.GetString_() != tc.value || runtime.Executor().LocalSeq(origin) != 2 {
+					t.Fatalf("selected %q = %v/%t/%v, origin=%d", tc.key, value, found, err, runtime.Executor().LocalSeq(origin))
+				}
+				if err := runtime.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+					return donor.GraphStore().WithReadView(func(expected *graphstore.ReadView) error {
+						equal, err := active.Rows().EqualGraph(ctx, expected.Rows())
+						if err != nil || !equal || active.Generation == old.Generation {
+							t.Fatalf("selected Graph differs from the donor: %t/%v", equal, err)
+						}
+						return nil
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkSelected(target)
+			before, found, err := rows.GetVertex(old.Snapshot, old.Generation, tc.key)
+			if err != nil || found != (tc.key != "extra") || found && (before.Value.GetString_() != "old payload" || before.HLC.WallNs != at.UnixNano()+1) {
+				t.Fatalf("old pinned %q changed: %+v/%t/%v", tc.key, before, found, err)
+			}
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.Close(); err != nil {
+				t.Fatal(err)
+			}
+			checkSelected(openSparseTarpGraphOnlyTestRuntime(t, dir, 2))
+		})
 	}
 }

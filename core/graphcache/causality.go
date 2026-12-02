@@ -167,18 +167,26 @@ func (c *GraphCache[S, T]) PutEdgeDerivedAggregateWithExpirationHLC(tail, head S
 func (c *GraphCache[S, T]) putEdgeWithExpirationHLC(tail, head S, w float32, expiration time.Time, ts hlc.Timestamp, derivedAggregate bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.publicationGate != nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
+		c.publicationGate.Lock()
+		defer c.publicationGate.Unlock()
+	}
 	now := c.applicationTime()
 	item := EdgeItem[S]{Tail: tail, Head: head, Weight: w, Expiration: expiration, DerivedAggregate: derivedAggregate}
-	return c.applyEdgePutLocked(item, ts, now, nil) != PutOutcomeSuperseded
+	omitted, err := c.prepareOmittedEdgeEndpointsLocked([]EdgeItem[S]{item})
+	if err != nil {
+		return false
+	}
+	return c.applyEdgePutLocked(item, ts, now, nil, omitted) != PutOutcomeSuperseded
 }
 
-func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp, now time.Time, revivals *EdgeEndpointRevivals[S]) PutOutcome {
+func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp, now time.Time, revivals *EdgeEndpointRevivals[S], omitted map[S]bool) PutOutcome {
 	tail, head := item.Tail, item.Head
 	state := c.edgeCausalStateLocked(tail, head)
 	effect := state.transition(putWriteAt(item.Expiration, item.CausalBarrier, now), ts, now)
 	switch effect {
 	case installPayload:
-		if !c.putEdgeHLCModeLocked(tail, head, item.Weight, item.Expiration, state.watermark, ts, item.DerivedAggregate, item.NoEndpointCreation, now, revivals) {
+		if !c.putEdgeHLCModeLocked(tail, head, item.Weight, item.Expiration, state.watermark, ts, item.DerivedAggregate, item.NoEndpointCreation, now, revivals, omitted) {
 			return PutOutcomeSuperseded
 		}
 		c.clearEdgeCausalBarrierLocked(tail, head)

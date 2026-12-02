@@ -195,10 +195,16 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		if stage.storedAppend != nil {
 			committed = stage.storedAppend.endpoints
 		} else {
-			if err := c.validateEdgeEndpointsLocked(items, applicationTime, admission); err != nil {
+			omitted, err := c.prepareOmittedEdgeEndpointsLocked(items)
+			if err != nil {
 				unlockAll()
 				return nil, err
 			}
+			if err := c.validateEdgeEndpointsFromPlanLocked(items, applicationTime, admission, omitted); err != nil {
+				unlockAll()
+				return nil, err
+			}
+			stage.omittedEndpoints = omitted
 			if graphFirst {
 				unlockAll()
 				return nil, nil
@@ -214,7 +220,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		}
 		finalEndpoints := append([]VertexItem[S, T](nil), endpoints...)
 		endpointIndexes := c.stagedEdgeAddEndpointItemsLocked(
-			items, stage.results, finalEndpoints, indexByKey, committed, applicationTime,
+			items, stage.results, finalEndpoints, indexByKey, committed, stage.omittedEndpoints, applicationTime,
 		)
 		if graphFirst && c.searchIndex != nil && len(endpointIndexes) != 0 {
 			unlockAll()
@@ -255,6 +261,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			searchBefore,
 			searchAfter,
 			applicationTime,
+			nil,
 		)
 		if err != nil {
 			unlockAll()

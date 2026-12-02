@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -246,18 +247,33 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 		}
 		var keys []string
 		var owner *graphcache.StoredVertexAbsence[string, *pb.Vertex]
-		if graph := s.cleanStoredGraphLocked(); graph != nil && limit != 0 {
-			var handled bool
-			if !s.runtime.ReceiptsEnabled() {
+		var handled bool
+		graph := s.cleanStoredGraphLocked()
+		if graph == nil {
+			graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+		}
+		if graph != nil && limit != 0 {
+			pending := s.publicationFaultCount != 0
+			if !s.runtime.ReceiptsEnabled() && graph.StorageBoundTo(s.runtime.GraphStore()) &&
+				(!pending || s.prefixDeleteHasExactPendingVertices(ctx, in.GetPrefix())) {
 				keys, owner, handled, err = graph.TryOwnedPrefixDelete(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
 			}
 			if !handled && err == nil {
-				keys, err = graph.DeleteByPrefixFromCommittedCut(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
+				if graph.OmitsPermanentIsolatedVertices() {
+					return nil, prefixDeleteError(graphcache.ErrStoredVertexAbsencePending)
+				}
+				if !pending {
+					keys, err = graph.DeleteByPrefixFromCommittedCut(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
+					handled = true
+				}
 			}
-		} else if s.tombstoneTTL > 0 {
-			keys, err = s.mutations.DeleteByPrefixHLCCheckedKeysWithPreflight(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
-		} else {
-			keys, err = s.mutations.DeleteByPrefixKeysWithPreflight(ctx, in.GetPrefix(), int(limit), preflight)
+		}
+		if !handled && err == nil {
+			if s.tombstoneTTL > 0 {
+				keys, err = s.mutations.DeleteByPrefixHLCCheckedKeysWithPreflight(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
+			} else {
+				keys, err = s.mutations.DeleteByPrefixKeysWithPreflight(ctx, in.GetPrefix(), int(limit), preflight)
+			}
 		}
 		if err != nil {
 			return nil, prefixDeleteError(err)
@@ -289,6 +305,49 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 	}
 	s.metrics.OnScan("DeleteVerticesByPrefix", deleted, time.Since(start))
 	return &pb.DeleteVerticesByPrefixResponse{Deleted: uint64(deleted)}, nil
+}
+
+// The pinned row walk can mask exact owned absences. A pending positive or
+// an uncertified effect on an admitted key would change the victim census.
+func (s *Executor) prefixDeleteHasExactPendingVertices(ctx context.Context, prefix string) bool {
+	view := graphcache.AdmittedQueryView(ctx)
+	admitted := func(key string) bool { return strings.HasPrefix(key, prefix) && view.Vertex(key) }
+	covered := 0
+	blocked := s.anyPendingGraphEffect(func(effect mutationlog.MutationOp) bool {
+		covered++
+		if owner := ownedVertexEffect(effect); owner != nil {
+			return slices.ContainsFunc(owner.items, func(item storedVertexEffect) bool {
+				return admitted(item.key) && (item.vertex != nil || owner.absence == nil)
+			})
+		}
+		if desc, ok := effect.(*graphDeleteEffectEnvelope); ok && desc != nil && desc.vertexAbsence != nil {
+			return false
+		}
+		m, ok := graphMutationFromLog(effect)
+		if !ok {
+			return true
+		}
+		keys, err := tarpMutationKeys(m)
+		if err != nil {
+			return true
+		}
+		switch op := effect.(type) {
+		case *graphPutEffectEnvelope:
+			keys, err = graphOnlyPutStorageKeys(keys, op)
+			if err != nil {
+				return true
+			}
+		case *graphDeleteEffectEnvelope:
+			keys = graphOnlyDeleteStorageKeys(keys, op)
+		case *graphAddEffectEnvelope:
+			keys = graphOnlyAddStorageKeys(keys, op)
+		}
+		return slices.ContainsFunc(keys.Vertices, admitted) ||
+			!keys.SkipImplicitVertices && slices.ContainsFunc(keys.Edges, func(edge graphcache.EdgeKey[string]) bool {
+				return admitted(edge.Tail) || admitted(edge.Head)
+			})
+	})
+	return !blocked && covered == s.publicationFaultCount
 }
 
 // DeleteEdgesByPrefix removes live edges whose tail key starts with
@@ -493,6 +552,9 @@ func edgePrefixDeleteOp(keys []graphcache.EdgeKey[string]) *pb.MutationOp {
 }
 
 func prefixDeleteError(err error) error {
+	if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+		return connect.NewError(connect.CodeUnavailable, err)
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return ctxToConnect(err)
 	}

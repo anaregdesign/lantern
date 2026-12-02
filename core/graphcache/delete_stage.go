@@ -46,12 +46,13 @@ type stagedDictRef[S comparable] struct {
 }
 
 type stagedEdgeDeleteUndo[S comparable] struct {
-	oldEdgeCount int
-	tailMaps     map[vertexID]map[vertexID]*weight
-	df           map[vertexID]stagedValue[int]
-	headIndexes  map[vertexID]*headIndex
-	dictRefs     map[vertexID]stagedDictRef[S]
-	dictFree     []vertexID
+	oldEdgeCount     int
+	tailMaps         map[vertexID]map[vertexID]*weight
+	df               map[vertexID]stagedValue[int]
+	headIndexes      map[vertexID]*headIndex
+	dictRefs         map[vertexID]stagedDictRef[S]
+	dictFree         []vertexID
+	retiredEndpoints []S
 
 	tombstoneMap   map[EdgeKey[S]]tombstoneEntry
 	tombstones     map[EdgeKey[S]]stagedValue[tombstoneEntry]
@@ -273,6 +274,9 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 		if current == freedRefcount || current < count {
 			return nil, errors.New("graphcache: staged edge dictionary refcount drift")
 		}
+	}
+	if stage.stored != nil && c.storage.omitsPermanentIsolatedVertices && len(needed) != 0 {
+		stage.undo.retiredEndpoints = make([]S, 0, len(needed))
 	}
 	return stage, nil
 }
@@ -543,6 +547,9 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 			atomic.StoreUint32(&d.refcount[id], old.count)
 		}
 		d.mu.Unlock()
+	}
+	for _, key := range u.retiredEndpoints {
+		c.materializePermanentEndpointLocked(key)
 	}
 	c.edges.mu.Lock()
 	for tailID, heads := range u.tailMaps {

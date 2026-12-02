@@ -74,3 +74,72 @@ func TestStoredGraphStagingRestoresColdRowsOnAbort(t *testing.T) {
 		t.Fatalf("missing backing row = %v, %v (fence=%v)", ok, err, c.StorageError())
 	}
 }
+
+func TestSparsePublishedVertexDropsOnlyPermanentIsolatedDescriptor(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const isolated, endpoint, finite = "isolated", "edge-endpoint", "finite"
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		key := graphstore.EdgeKey[string]{Tail: endpoint, Head: endpoint}
+		return errors.Join(rows.PutVertex(w, gen, endpoint, graphstore.Vertex[string]{Value: "before"}),
+			putTestResetEdge(rows, w, gen, key, graphstore.Edge{}, graphstore.Source{Weight: 1}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 10}
+	items := []VertexItem[string, string]{{Key: isolated, Value: "first"}, {Key: endpoint, Value: "updated"},
+		{Key: finite, Value: "finite", Expiration: time.Now().Add(time.Hour)}, {Key: isolated, Value: "last"}}
+	keys := StorageKeys[string]{Vertices: []string{isolated, endpoint, finite}}
+	stage, err := graph.BeginVertexPut(items, stamp, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stage.Abort)
+	if value, _, present, cold := graph.vertices.PeekResident(isolated); !present || cold || value != "last" {
+		t.Fatalf("unpublished postimage = %q/%t/%t", value, present, cold)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snapshot *tarp.Snapshot, w graphstore.Writer) error {
+		return stage.StoreRows(ctx, rows, snapshot, w, gen, keys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stage.StorageVerticesPublished(keys)
+	stage.Commit()
+	if graph.VertexCount() != 3 || graph.VertexHLCCount() != 0 || graph.vertices.Count() != 2 {
+		t.Fatalf("published count=%d slots=%d HLCs=%d", graph.VertexCount(), graph.vertices.Count(), graph.VertexHLCCount())
+	}
+	for _, key := range []string{endpoint, finite} {
+		if _, _, present, cold := graph.vertices.PeekResident(key); !present || !cold {
+			t.Fatalf("acknowledgement lost required descriptor for %q", key)
+		}
+	}
+	if got, found, err := graph.ReadVertex(isolated); err != nil || !found || got != "last" {
+		t.Fatalf("packed read = %q/%t/%v", got, found, err)
+	}
+	retry, err := graph.BeginVertexPut([]VertexItem[string, string]{{Key: isolated, Value: "ignore"}}, hlc.Timestamp{WallNs: 11}, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := retry.Result().Outcomes; len(got) != 1 || got[0] != PutOutcomeConditionNotMet {
+		retry.Abort()
+		t.Fatal("conditional Put missed the packed published row")
+	}
+	retry.Abort()
+}

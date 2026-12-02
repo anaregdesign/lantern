@@ -17,6 +17,26 @@ type storedEdgeDeletes[S comparable] struct {
 	edits      map[EdgeKey[S]]graphstore.SourceRemoval[S]
 }
 
+// StorageEdgesPublished acknowledges a successful durable commit while the
+// transaction still owns graph visibility. Only certified terminal edits can
+// release endpoint descriptors.
+func (tx *EdgeDeleteTransaction[S, T]) StorageEdgesPublished() {
+	if tx == nil || tx.closed || !tx.stage.applied || tx.stage.undo.retiredEndpoints == nil {
+		return
+	}
+	s := tx.stage
+	for _, plan := range s.plans {
+		if plan.before == nil || plan.after != nil {
+			continue
+		}
+		for _, endpoint := range [...]S{plan.key.Tail, plan.key.Head} {
+			if s.cache.retireIsolatedStoredEndpointLocked(endpoint) {
+				s.undo.retiredEndpoints = append(s.undo.retiredEndpoints, endpoint)
+			}
+		}
+	}
+}
+
 func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []EdgeKey[S], now time.Time) (err error) {
 	c := s.cache
 	if c.storage == nil {

@@ -597,3 +597,116 @@ func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 	}
 
 }
+
+func TestWriteStorageGenerationIncludesOmittedVertexAndMasksPendingDelete(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(5000, 0)
+	before := map[string]graphstore.Vertex[string]{
+		"omitted": {Value: "old permanent", HLC: hlc.Timestamp{WallNs: 8}},
+		"masked":  {Value: "old pending Delete"},
+		"finite":  {Value: "old finite", Expiration: now.Add(time.Hour).UTC()},
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for key, row := range before {
+			if err := rows.PutVertex(w, gen, key, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](0)
+	c.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return c.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rejected := errors.New("reject original Vertex Delete WAL")
+	stage, err := c.BeginStoredVertexDeleteWithoutTombstones(ctx, []string{"masked"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	scope := StorageKeys[string]{Vertices: []string{"masked"}}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		if err := stage.StoreRows(ctx, rows, snap, w, gen, scope); err != nil {
+			return err
+		}
+		return rejected
+	}); !errors.Is(err, rejected) || stage.StoredAbsence() == nil {
+		t.Fatalf("pending owner = %v, WAL returned %v", stage.StoredAbsence(), err)
+	}
+	stage.Commit()
+	if c.VertexCount() != 2 || c.vertices.Count() != 1 {
+		t.Fatal("accepted Delete changed the retained and resident counts incorrectly")
+	}
+	pin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pin.Close() }()
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := c.WriteStorageGeneration(ctx, rows, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+		for _, key := range []string{"omitted", "finite"} {
+			got, found, err := rows.VertexAt(staged, key, now)
+			want := before[key]
+			if err != nil || !found || got != want.Value {
+				t.Fatalf("staged %s = %q/%t/%v, want %q", key, got, found, err, want.Value)
+			}
+			metadata, found, err := rows.Recovery(staged).GetVertexMetadata(key)
+			if err != nil || !found || metadata.HLC != want.HLC || !metadata.Expiration.Equal(want.Expiration) {
+				t.Fatalf("staged %s metadata = %+v/%t/%v, want %+v", key, metadata, found, err, want)
+			}
+		}
+		if _, found, err := rows.VertexAt(staged, "masked", now); err != nil || found {
+			t.Fatalf("pending accepted Delete returned to the hidden cut: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := rows.GetVertex(pin.Snapshot, pin.Generation, "masked"); err != nil || !found || got != before["masked"] {
+		t.Fatalf("hidden export changed the pinned committed Vertex: %+v/%t/%v", got, found, err)
+	}
+
+	target.Abort()
+	// A self-consistent missing primary/projection pair must still be
+	// detectable by the applied census when it has no resident descriptor.
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.DeleteVertex(w, gen, "omitted")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inconsistent, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inconsistent.Abort()
+	if err := c.WriteStorageGeneration(ctx, rows, inconsistent); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("omitted pair disappeared without fencing export: %v", err)
+	}
+	if !errors.Is(c.StorageError(), graphstore.ErrInvalidRow) {
+		t.Fatalf("missing pair was not recorded as a storage fault: %v", c.StorageError())
+	}
+}

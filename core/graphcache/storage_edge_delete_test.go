@@ -145,3 +145,181 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStoredEdgeDeleteRetiresOnlyCommittedTerminalEndpoints(t *testing.T) {
+	t.Run("publish", func(t *testing.T) { testStoredTerminalEndpointRetirement(t, false) })
+	t.Run("interrupt before ring", func(t *testing.T) { testStoredTerminalEndpointRetirement(t, true) })
+}
+
+func testStoredTerminalEndpointRetirement(t *testing.T, interrupt bool) {
+	t.Helper()
+	ctx := t.Context()
+	node := hlc.NodeID{1}
+	now := time.Unix(100, 0)
+	stamp := func(tick int64) hlc.Timestamp { return hlc.Timestamp{WallNs: tick, NodeID: node} }
+	db, err := graphstore.Open(ctx, t.TempDir(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal := graphstore.EdgeKey[string]{Tail: "a", Head: "shared"}
+	warmTerminal := graphstore.EdgeKey[string]{Tail: "warm", Head: "cold"}
+	survives := graphstore.EdgeKey[string]{Tail: "shared", Head: "survivor"}
+	vertices := []string{"a", "shared", "warm", "cold", "survivor", "unused"}
+	newer := graphstore.SourceID{ContribID: [24]byte{3}}
+	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range vertices {
+			if err := rows.PutVertex(w, g, key, graphstore.Vertex[string]{Value: "original " + key, HLC: stamp(1)}); err != nil {
+				return err
+			}
+		}
+		for _, key := range []graphstore.EdgeKey[string]{terminal, warmTerminal, survives} {
+			if err := putTestResetEdge(rows, w, g, key, graphstore.Edge{HLC: stamp(1)}, graphstore.Source{Weight: 1, HLC: stamp(1)}); err != nil {
+				return err
+			}
+		}
+		return rows.ReplaceSource(w, g, survives, newer, nil, &graphstore.Source{Weight: 4, HLC: stamp(3)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return now }
+	EnableStorageKeyPrefixIndex(graph)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	// The isolated test leaves one applied Vertex value outside the durable
+	// Edge owner. The acknowledgement must leave that value warm.
+	if err := graph.PutVertexWithExpiration("warm", "new applied value", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	keys := []EdgeKey[string]{EdgeKey[string](terminal), EdgeKey[string](warmTerminal), EdgeKey[string](survives), {Tail: "unused", Head: "missing"}}
+	scope := StorageKeys[string]{Edges: keys, SkipImplicitVertices: true}
+	prepare := func() *EdgeDeleteTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.PrepareStoredEdgeDelete(ctx, keys, stamp(2), now.Add(time.Hour), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true, Existed: true}, {Accepted: true, Existed: true}, {Accepted: true}}
+		if got := tx.Result(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("Delete outcomes = %v, want %v", got, want)
+		}
+		tx.Apply()
+		if graph.vertices.Count() != 5 {
+			t.Fatal("tentative Delete demoted an endpoint before durable selection")
+		}
+		return tx
+	}
+	write := func(tx *EdgeDeleteTransaction[string, string], reject error) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := tx.StoreRows(ctx, rows, snap, w, gen, scope); err != nil {
+				return err
+			}
+			return reject
+		})
+	}
+	rejected := errors.New("definite Edge Delete refusal")
+	tx := prepare()
+	if err := write(tx, rejected); !errors.Is(err, rejected) {
+		t.Fatalf("staged Edge Delete refusal = %v", err)
+	}
+	tx.Abort()
+	if graph.EdgeCount() != 3 || graph.vertices.Count() != 5 {
+		t.Fatal("aborted Delete changed the applied topology or resident endpoints")
+	}
+	tx = prepare()
+	if err := write(tx, nil); err != nil {
+		t.Fatal(err)
+	}
+	tx.StorageEdgesPublished()
+	graph.StoragePublished(scope)
+	for _, key := range []string{"a", "cold", "unused"} {
+		if _, _, present, _ := graph.vertices.PeekResident(key); present {
+			t.Errorf("isolated endpoint %q remained resident", key)
+		}
+	}
+	for _, key := range []string{"shared", "survivor"} {
+		if _, _, present, cold := graph.vertices.PeekResident(key); !present || !cold {
+			t.Errorf("endpoint %q of retained Source became nonresident", key)
+		}
+	}
+	if got, _, present, cold := graph.vertices.PeekResident("warm"); !present || cold || got != "new applied value" {
+		t.Errorf("Edge Delete changed uncommitted Vertex: %q/%t/%t", got, present, cold)
+	}
+	if interrupt {
+		// The outer log fences serving after a committed WAL whose ring
+		// publication is interrupted. Its caller still unwinds this stage.
+		tx.Abort()
+		if graph.EdgeCount() != 3 || graph.vertices.Count() != 5 {
+			t.Fatal("interrupted publication did not undo the applied topology and slots")
+		}
+		for _, key := range []string{"a", "cold"} {
+			if _, expiry, present, cold := graph.vertices.PeekResident(key); !present || !cold || !expiry.IsZero() {
+				t.Errorf("interrupted publication did not restore cold permanent descriptor %q", key)
+			}
+		}
+	} else {
+		tx.Commit()
+		if graph.VertexCount() != len(vertices) || graph.EdgeCount() != 1 {
+			t.Fatalf("Vertex/Edge counts after Delete = %d/%d", graph.VertexCount(), graph.EdgeCount())
+		}
+		for _, key := range []string{"a", "cold", "unused"} {
+			if got, ok := graph.GetVertex(key); !ok || got != "original "+key {
+				t.Errorf("isolated Vertex %q cannot resolve its original payload: %q/%t", key, got, ok)
+			}
+		}
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for _, key := range vertices {
+			before, found, err := rows.GetVertexBytes(old.Snapshot, old.Generation, key)
+			if err != nil || !found {
+				t.Fatalf("old Vertex %q = %t/%v", key, found, err)
+			}
+			after, found, err := rows.GetVertexBytes(view.Snapshot, view.Generation, key)
+			if err != nil || !found || !reflect.DeepEqual(before, after) {
+				t.Errorf("Edge Delete changed primary for %q: %+v/%t/%v", key, after, found, err)
+			}
+		}
+		for _, key := range []graphstore.EdgeKey[string]{terminal, warmTerminal} {
+			if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || !found {
+				t.Errorf("old pin lost %v: %t/%v", key, found, err)
+			}
+			if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || found {
+				t.Errorf("new cut retained terminal bucket %v: %t/%v", key, found, err)
+			}
+		}
+		if got, found, err := rows.GetSource(view.Snapshot, view.Generation, survives, newer); err != nil || !found || got.HLC != stamp(3) || got.Weight != 4 {
+			t.Errorf("newer Source did not survive: %+v/%t/%v", got, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -567,5 +567,25 @@ func (c *GraphCache[S, T]) invalidateStoredExpirySource(key graphstore.EdgeKey[S
 
 func (c *GraphCache[S, T]) removeStoredEdgeLocked(key graphstore.EdgeKey[S], stamp hlc.Timestamp) {
 	c.recordEdgeCausalBarrierLocked(key.Tail, key.Head, stamp)
-	c.deleteEdgeLocked(key.Tail, key.Head)
+	if c.deleteEdgeLocked(key.Tail, key.Head) {
+		c.retireIsolatedStoredEndpointLocked(key.Tail)
+		c.retireIsolatedStoredEndpointLocked(key.Head)
+	}
+}
+
+func (c *GraphCache[S, T]) retireIsolatedStoredEndpointLocked(endpoint S) bool {
+	// A detached pending reset can still own committed incidence outside
+	// the settled dictionary. Leave its endpoint descriptors in place.
+	if !c.storage.omitsPermanentIsolatedVertices || c.storage.hasDetachedReset.Load() {
+		return false
+	}
+	_, expiry, present, cold := c.vertices.PeekResident(endpoint)
+	_, pendingClock := c.vertexHLC[endpoint]
+	if !present || !cold || pendingClock || c.pendingVertexAbsenceLocked(endpoint) != nil ||
+		!c.permanentIsolatedVertexLocked(endpoint, expiry) {
+		return false
+	}
+	// Drop only the descriptor. The untouched primary row still owns
+	// the physical Vertex count and causal identity.
+	return c.vertices.Detach(endpoint)
 }

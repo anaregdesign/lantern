@@ -22,6 +22,170 @@ func TestStorageExpirySurvivesClockRollback(t *testing.T) {
 	}
 }
 
+func TestOnlineStorageGCRetiresIsolatedPermanentDescriptors(t *testing.T) {
+	ctx := t.Context()
+	const isolated, shared, neighbor = "isolated", "shared", "neighbor"
+	const structural, warm, finite = "structural", "warm", "finite"
+	start := time.Unix(1000, 0)
+	at := start.Add(time.Minute)
+	node := hlc.NodeID{1}
+	stamp := hlc.Timestamp{WallNs: 13, NodeID: node}
+	seeds := map[string]graphstore.Vertex[string]{
+		isolated:   {Value: "original isolated", HLC: stamp},
+		shared:     {Value: "shared tail", HLC: stamp},
+		neighbor:   {Value: "other incidence", HLC: stamp},
+		structural: {Value: "original structural", HLC: stamp},
+		warm:       {Value: "committed value", HLC: stamp},
+		finite:     {Value: "finite value", HLC: stamp, Expiration: at.Add(time.Hour)},
+	}
+	ttl := graphstore.EdgeKey[string]{Tail: isolated, Head: shared}
+	standby := graphstore.EdgeKey[string]{Tail: shared, Head: neighbor}
+	zero := graphstore.EdgeKey[string]{Tail: structural, Head: warm}
+	secondTTL := graphstore.EdgeKey[string]{Tail: finite, Head: warm}
+	dir := t.TempDir()
+	db, err := graphstore.Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if db != nil {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for key, seed := range seeds {
+			if err := rows.PutVertex(w, gen, key, seed); err != nil {
+				return err
+			}
+		}
+		header := graphstore.Edge{HLC: stamp}
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, ttl, header, graphstore.Source{Weight: 2, HLC: stamp, Expiration: at}),
+			putTestResetEdge(rows, w, gen, standby, header, graphstore.Source{Weight: 3, HLC: stamp}),
+			putTestResetEdge(rows, w, gen, zero, header, graphstore.Source{HLC: stamp}),
+			putTestResetEdge(rows, w, gen, secondTTL, header, graphstore.Source{Weight: 1, HLC: stamp, Expiration: at}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	now := start
+	restore := func() *GraphCache[string, string] {
+		t.Helper()
+		graph := NewGraphCacheWithStaging[string, string](0)
+		graph.applicationClock = func() time.Time { return now }
+		EnableStorageKeyPrefixIndex(graph)
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	graph := restore()
+	if graph.VertexCount() != len(seeds) || graph.vertices.Count() != len(seeds) || graph.EdgeCount() != 4 {
+		t.Fatal("fixture did not start with all six endpoints resident")
+	}
+	stats := graph.CausalMetadataStats()
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if old != nil {
+			if err := old.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	now = at
+	refused := errors.New("storage owner refused expiry")
+	rejectMaintenance := func(func() error) error { return refused }
+	if _, _, _, err := graph.reclaimOnlineStorage(ctx, rejectMaintenance, at); !errors.Is(err, refused) {
+		t.Fatalf("definite pre-commit refusal = %v", err)
+	}
+	if graph.VertexCount() != len(seeds) || graph.vertices.Count() != len(seeds) || graph.EdgeCount() != 4 {
+		t.Fatal("refused expiry mutated resident topology")
+	}
+	// Exercise the residency guard separately from the normal serving gate:
+	// this applied value is not written by the Edge GC cut.
+	if err := graph.PutVertexWithExpiration(warm, "pending value", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	maintenance := func(apply func() error) error { return apply() }
+	if vertices, edges, dangling, err := graph.reclaimOnlineStorage(ctx, maintenance, at); err != nil || vertices != 0 || edges != 3 || dangling != 0 {
+		t.Fatalf("online GC retired %d Vertices, %d Edges, %d dangling: %v", vertices, edges, dangling, err)
+	}
+	for _, key := range []string{isolated, structural} {
+		if _, _, present, _ := graph.vertices.PeekResident(key); present {
+			t.Errorf("permanent endpoint %q still has a resident descriptor after last Edge", key)
+		}
+		if got, found := graph.GetVertex(key); !found || got != seeds[key].Value {
+			t.Errorf("omitted Vertex %q = %q/%t", key, got, found)
+		}
+	}
+	for _, key := range []string{shared, neighbor, finite} {
+		if _, expires, present, cold := graph.vertices.PeekResident(key); !present || !cold || !expires.Equal(seeds[key].Expiration) {
+			t.Errorf("live incident or finite Vertex %q lost its cold descriptor", key)
+		}
+	}
+	if value, _, present, cold := graph.vertices.PeekResident(warm); !present || cold || value != "pending value" {
+		t.Fatalf("GC dropped uncommitted Vertex update: %q/%t/%t", value, present, cold)
+	}
+	if usage := graph.CausalMetadataStats(); graph.VertexCount() != len(seeds) || usage.VertexEntries != stats.VertexEntries ||
+		usage.VertexEstimatedBytes != stats.VertexEstimatedBytes {
+		t.Fatalf("GC changed Vertex count or causal membership: %d/%+v vs %+v", graph.VertexCount(), usage, stats)
+	}
+	for _, key := range []graphstore.EdgeKey[string]{ttl, secondTTL, zero} {
+		if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || !found {
+			t.Fatalf("old pin lost Edge %v: %t/%v", key, found, err)
+		}
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	old = nil
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = nil
+	db, err = graphstore.OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph = restore()
+	if graph.VertexCount() != len(seeds) || graph.vertices.Count() != 3 || graph.EdgeCount() != 1 {
+		t.Fatalf("reopened count drift: Vertices %d/%d Edges %d", graph.VertexCount(), graph.vertices.Count(), graph.EdgeCount())
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for key, seed := range seeds {
+			got, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+			if err != nil || !found || got.Value != seed.Value || got.HLC != seed.HLC || !got.Expiration.Equal(seed.Expiration) {
+				t.Errorf("committed Vertex %q changed: %+v/%t/%v", key, got, found, err)
+			}
+		}
+		for _, key := range []graphstore.EdgeKey[string]{ttl, secondTTL, zero} {
+			if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || found {
+				t.Errorf("reopened Edge %v retained: %t/%v", key, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 	t.Helper()
 	db, err := graphstore.Open(t.Context(), t.TempDir(), hlc.NodeID{1})

@@ -179,7 +179,7 @@ func TestGraphOnlyStorageCandidatePreservesEmptyPhysicalBucket(t *testing.T) {
 			t.Fatal(err)
 		}
 		candidate := live.NewStorageSnapshotCandidate()
-		if searchErr, err := candidate.RestoreStagedGraphOnlyStorage(ctx, rows, target, now); searchErr != nil || err != nil {
+		if searchErr, err := candidate.restoreStagedGraphOnlyStorage(ctx, rows, target, now, restoreStorageGraphOnlySnapshot); searchErr != nil || err != nil {
 			t.Fatalf("empty descriptor staging = %v/%v", searchErr, err)
 		}
 		bucket := candidate.edges.bucket(key.Tail, key.Head)
@@ -330,7 +330,7 @@ func TestGraphOnlyStorageCandidateKeepsGraphAfterSearchLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	var limit *search.AnalysisLimitError
-	searchErr, err := candidate.RestoreStagedGraphOnlyStorage(ctx, rows, target, now)
+	searchErr, err := candidate.restoreStagedGraphOnlyStorage(ctx, rows, target, now, restoreStorageGraphOnlySnapshot)
 	if err != nil || !errors.As(searchErr, &limit) || limit.Kind != search.LimitDocumentBytes {
 		t.Fatalf("graph-only recovery graph=%v Search=%v", err, searchErr)
 	}
@@ -1019,5 +1019,187 @@ func TestRestoreStorageCountsColdVertexIdentityUnion(t *testing.T) {
 	if got := check(restore(reopened), false); got.VertexEntries != before.VertexEntries ||
 		got.VertexEstimatedBytes != before.VertexEstimatedBytes {
 		t.Fatalf("reopen changed selected causal usage: %+v → %+v", before, got)
+	}
+}
+
+func TestRestoreSparseStorageStartup(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	open := func() *graphstore.DB {
+		t.Helper()
+		db, err := graphstore.Open(ctx, dir, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return db
+	}
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Second)
+	prior, stamp := hlc.Timestamp{WallNs: 2, NodeID: node}, hlc.Timestamp{WallNs: 4, NodeID: node}
+	deadline := at.Add(time.Hour)
+	seed := map[string]graphstore.Vertex[string]{
+		"isolated-clock": {Value: "exact", HLC: stamp},
+		"isolated-zero":  {Value: "no clock"},
+		"isolated-floor": {Value: "live over retained D3/D4", HLC: stamp},
+		"finite":         {Value: "scheduled", Expiration: deadline, HLC: stamp},
+		"tail":           {Value: "outgoing", HLC: stamp},
+		"head":           {Value: "incoming"},
+		"self":           {Value: "loop"},
+		"former-tail":    {Value: "no live bucket", HLC: stamp},
+		"former-head":    {Value: "no live bucket"},
+		"elapsed":        {Value: "exactly elapsed", Expiration: at, HLC: stamp},
+	}
+	db := open()
+	live := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	loop := graphstore.EdgeKey[string]{Tail: "self", Head: "self"}
+	former := graphstore.EdgeKey[string]{Tail: "former-tail", Head: "former-head"}
+	d3 := func(key string) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
+	}
+	d4 := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "isolated-floor"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for key, vertex := range seed {
+			if err := rows.PutVertex(w, gen, key, vertex); err != nil {
+				return err
+			}
+		}
+		for _, edge := range []graphstore.EdgeKey[string]{live, loop, former} {
+			source := graphstore.Source{Weight: 7, HLC: stamp}
+			if edge == former {
+				source.Expiration = at
+			}
+			if err := errors.Join(rows.PutEdge(w, gen, edge, graphstore.Edge{HLC: stamp}),
+				rows.ReplaceSource(w, gen, edge, graphstore.SourceID{}, nil, &source)); err != nil {
+				return err
+			}
+		}
+		return errors.Join(rows.PutFloor(w, gen, d3("isolated-floor"), graphstore.Floor{HLC: prior}),
+			rows.PutFloor(w, gen, d4, graphstore.Floor{HLC: prior, Expiration: deadline}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restore := func(db *graphstore.DB, sparse bool) *GraphCache[string, string] {
+		t.Helper()
+		if err := rows.BuildSourceOrder(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		graph := NewGraphCacheWithStaging[string, string](0)
+		graph.applicationClock = func() time.Time { return at }
+		EnableStorageKeyPrefixIndex(graph)
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			if sparse {
+				return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+			}
+			return graph.RestoreStorageForServing(ctx, rows, view)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	check := func(db *graphstore.DB, graph *GraphCache[string, string]) {
+		t.Helper()
+		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != len(seed)-1 || graph.vertices.Count() != 4 ||
+			graph.dict.len() != 3 || graph.EdgeCount() != 2 || graph.VertexHLCCount() != 0 || graph.prefixIndex != nil {
+			t.Fatalf("unexpected restored membership: applied=%d resident=%d dictionary=%d edges=%d clocks=%d",
+				graph.VertexCount(), graph.vertices.Count(), graph.dict.len(), graph.EdgeCount(), graph.VertexHLCCount())
+		}
+		for key, want := range seed {
+			_, expiration, resident, cold := graph.vertices.PeekResident(key)
+			keep := key == "finite" || key == "tail" || key == "head" || key == "self"
+			if resident != keep || keep && (!cold || !expiration.Equal(want.Expiration)) {
+				t.Fatalf("%q has wrong retained descriptor: %t/%t/%v", key, resident, cold, expiration)
+			}
+			value, found, err := graph.ReadVertex(key)
+			if err != nil || found != (key != "elapsed") || found && value != want.Value {
+				t.Fatalf("point read %q = %q/%t/%v", key, value, found, err)
+			}
+		}
+		if got, found := graph.GetWeight(live.Tail, live.Head); !found || got != 7 {
+			t.Fatalf("restored incident Edge = %v/%t", got, found)
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			for key, want := range seed {
+				got, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+				if err != nil || found != (key != "elapsed") || found && got != want {
+					t.Fatalf("physical Vertex %q = %+v/%t/%v, want %+v", key, got, found, err, want)
+				}
+			}
+			for _, floor := range []struct {
+				key  graphstore.FloorKey[string]
+				want graphstore.Floor
+			}{{d3("isolated-floor"), graphstore.Floor{HLC: prior}}, {d3("elapsed"), graphstore.Floor{HLC: stamp}},
+				{d4, graphstore.Floor{HLC: prior, Expiration: deadline}}} {
+				got, found, err := rows.GetFloor(view.Snapshot, view.Generation, floor.key)
+				if err != nil || !found || got != floor.want {
+					t.Fatalf("physical floor %v = %+v/%t/%v, want %+v", floor.key, got, found, err, floor.want)
+				}
+			}
+			return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, former)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sparse := restore(db, true)
+	check(db, sparse)
+	dense := restore(db, false)
+	if dense.OmitsPermanentIsolatedVertices() || dense.vertices.Count() != dense.VertexCount() ||
+		dense.CausalMetadataStats() != sparse.CausalMetadataStats() || dense.VertexCount() != sparse.VertexCount() {
+		t.Fatalf("legacy projectors or causal union changed: dense=%+v sparse=%+v", dense.CausalMetadataStats(), sparse.CausalMetadataStats())
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := open()
+	check(reopened, restore(reopened, true))
+}
+
+func TestRestoreSparseStorageStartupRefusesUnpairedVertex(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.PutVertex(&missingStartupVertexProjection{Writer: w}, gen, "isolated", graphstore.Vertex[string]{Value: "unpaired"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	err = db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+	})
+	if !errors.Is(err, graphstore.ErrInvalidRow) || graph.OmitsPermanentIsolatedVertices() {
+		t.Fatalf("unverified primary was adopted: %v", err)
+	}
+}
+
+type missingStartupVertexProjection struct {
+	graphstore.Writer
+	wrotePrimary bool
+}
+
+func (w *missingStartupVertexProjection) Put(key, value []byte) {
+	if !w.wrotePrimary {
+		w.Writer.Put(key, value)
+		w.wrotePrimary = true
 	}
 }

@@ -75,6 +75,20 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		}
 	}()
 	now := c.applicationTime()
+	var omitted map[S]bool
+	if c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
+		live := make([]EdgeItem[S], 0, len(items))
+		for _, item := range items {
+			if cache.IsLiveAt(item.Expiration, now) {
+				live = append(live, item)
+			}
+		}
+		var err error
+		omitted, err = c.prepareOmittedEdgeEndpointsLocked(live)
+		if err != nil {
+			return nil, err
+		}
+	}
 	result := make([]CreateOutcome, len(items))
 	plans := make([]*stagedEdgeAddPlan[S], 0, len(items))
 	created := make(map[EdgeKey[S]]bool, len(items))
@@ -84,7 +98,8 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 			result[i] = CreateOutcomeExpired
 			continue
 		}
-		if !c.vertices.HasAt(item.Tail, now) || !c.vertices.HasAt(item.Head, now) {
+		if !omitted[item.Tail] && !c.vertices.HasAt(item.Tail, now) ||
+			!omitted[item.Head] && !c.vertices.HasAt(item.Head, now) {
 			result[i] = CreateOutcomeEndpointNotLive
 			continue
 		}
@@ -132,41 +147,12 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 			return nil, err
 		}
 	}
-	candidate := &EdgeCreateTransaction[S, T]{cache: c, stage: &stagedEdgeAdd[S, T]{cache: c, plans: plans, edgeCount: c.edges.edgeCount, applied: true}, result: result,
+	candidate := &EdgeCreateTransaction[S, T]{cache: c, stage: &stagedEdgeAdd[S, T]{cache: c, plans: plans, omittedEndpoints: omitted}, result: result,
 		usageCount: c.edgeCausalIdentityCount, usageBytes: c.edgeCausalUsageBytes, highWater: c.edgeCausalHighWater, bytesHigh: c.edgeCausalBytesHighWater}
-	if c.edges.df != nil {
-		candidate.stage.dfBefore = make(map[vertexID]stagedValue[int])
-	}
 	candidate.dict.capture(c.dict, uniqueVertexKeys(keys), len(keys))
 	tx = candidate
+	tx.stage.applyOnlyEdgesLocked()
 	for _, plan := range plans {
-		if plan.before != nil {
-			c.edges.mu.Lock()
-			c.edges.tf[plan.tailID][plan.headID] = plan.after
-			c.edges.mu.Unlock()
-		} else {
-			plan.tailID, plan.headID = c.dict.intern(plan.key.Tail), c.dict.intern(plan.key.Head)
-			tx.stage.captureIncomingBefore(plan.headID)
-			c.edges.mu.Lock()
-			heads := c.edges.tf[plan.tailID]
-			if heads == nil {
-				heads = make(map[vertexID]*weight)
-				c.edges.tf[plan.tailID] = heads
-			}
-			heads[plan.headID] = plan.after
-			c.edges.noteIncomingEdgeLocked(plan.headID)
-			c.edges.edgeCount++
-			c.edges.mu.Unlock()
-			plan.created = true
-			if c.headByTail != nil {
-				index := c.headByTail[plan.tailID]
-				if index == nil {
-					index = newHeadIndex()
-					c.headByTail[plan.tailID] = index
-				}
-				index.insert(plan.headID, c.prefixKeys.encode(plan.key.Head))
-			}
-		}
 		c.updateEdgeWatermarkUsageLocked(plan.key, plan.before.lastPutTimestamp(), ts)
 	}
 	owned = false

@@ -1260,3 +1260,194 @@ func TestWholeStateInstallPublishesSnapshotEdgeInsertionOnce(t *testing.T) {
 		t.Fatalf("detached restore does not match the installed Edge: %v/%t", weight, visible)
 	}
 }
+
+func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Second)
+	deadline := at.Add(time.Hour)
+	older, newer := hlc.Timestamp{WallNs: at.UnixNano() - 2, NodeID: node}, hlc.Timestamp{WallNs: at.UnixNano() - 1, NodeID: node}
+	tail, head := "old-tail", "old-head"
+	seed := map[string]graphstore.Vertex[string]{
+		tail: {Value: "tail payload", HLC: older}, head: {Value: "head payload", HLC: older},
+		"keep": {Value: "old payload", HLC: older}, "delete": {Value: "old removed payload", HLC: older},
+		"finite": {Value: "finite", Expiration: deadline, HLC: older},
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for key, vertex := range seed {
+			if err := rows.PutVertex(w, gen, key, vertex); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restore := func(db *graphstore.DB) *GraphCache[string, string] {
+		t.Helper()
+		graph := NewGraphCacheWithStaging[string, string](0)
+		graph.applicationClock = func() time.Time { return at }
+		EnableStorageKeyPrefixIndex(graph)
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	live := restore(db)
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	base, err := live.CertifyColdVertexSnapshotBase(ctx, rows, old)
+	if err != nil || !base.CanReuseDescriptors(old) {
+		t.Fatalf("sparse seed could not certify exact prior cut: %v/%v", base, err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: tail, Head: head}
+	prepare := func() (*graphstore.Generation, *GraphCache[string, string]) {
+		t.Helper()
+		target, err := db.BeginGeneration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(target.Abort)
+		replay, eligible, err := BeginVertexGraphSnapshot(ctx, rows, target, at, base)
+		if err != nil || !eligible {
+			t.Fatalf("seeded hidden replay = %t/%v", eligible, err)
+		}
+		defer func() { _ = replay.Close() }()
+		if err := replay.Seed(live); err != nil {
+			t.Fatal(err)
+		}
+		if err := replay.VertexTombstone(SnapshotVertexTombstone[string]{Key: "delete", HLC: newer, Expiration: deadline}); err != nil {
+			t.Fatal(err)
+		}
+		for _, vertex := range []SnapshotVertex[string, string]{{Key: "keep", Value: "new payload", HLC: newer}, {Key: "new", Value: "isolated", HLC: newer}} {
+			if err := replay.Vertex(vertex); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := replay.Edge(key, true, func(yield func(SnapshotContribution) error) error {
+			return yield(SnapshotContribution{Weight: 3, HLC: newer, ContribID: ContribID{1}})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := replay.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		candidate, searchErr, err := live.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, target, at)
+		if err != nil || searchErr != nil {
+			t.Fatalf("prepare detached GraphOnly cut: %v/%v", err, searchErr)
+		}
+		if !candidate.OmitsPermanentIsolatedVertices() || candidate.VertexCount() != 5 || candidate.vertices.Count() != 3 || candidate.prefixIndex != nil {
+			t.Fatalf("staging materialized wrong descriptors: applied=%d resident=%d", candidate.VertexCount(), candidate.vertices.Count())
+		}
+		return target, candidate
+	}
+	first, abandoned := prepare()
+	first.Abort()
+	target, candidate := prepare()
+	dense := live.NewStorageSnapshotCandidate()
+	if searchErr, err := dense.restoreStagedGraphOnlyStorage(ctx, rows, target, at, restoreStorageGraphOnlySnapshot); searchErr != nil || err != nil {
+		t.Fatalf("prepare dense comparison candidate: %v/%v", searchErr, err)
+	}
+	if stage, err := live.BeginGraphOnlyStorageGenerationInstall(dense, target); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		stage.Abort()
+		t.Fatalf("sparse receiver admitted dense replacement: %v", err)
+	}
+	if stage, err := live.BeginGraphOnlyStorageGenerationInstall(abandoned, target); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		stage.Abort()
+		t.Fatalf("abandoned GraphOnly cut met a later selector: %v", err)
+	}
+	if stage, err := live.BeginWholeStateInstall(candidate); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		stage.Abort()
+		t.Fatalf("sparse projection staged without durable selector: %v", err)
+	}
+	begin := func() *WholeStateInstall[string, string] {
+		t.Helper()
+		stage, err := live.BeginGraphOnlyStorageGenerationInstall(candidate, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(stage.Abort)
+		return stage
+	}
+	assertBefore := func() {
+		t.Helper()
+		if value, found, err := live.ReadVertex("keep"); err != nil || !found || value != "old payload" || live.vertices.Count() != 1 {
+			t.Fatalf("rejected Snapshot changed old sparse projection: %q/%t/%v resident=%d", value, found, err, live.vertices.Count())
+		}
+	}
+	begin().Commit() // A memory-only Commit must roll back this stage.
+	assertBefore()
+	denied := errors.New("test: refuse durable selector")
+	stage := begin()
+	if err := target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return denied }); !errors.Is(err, denied) {
+		t.Fatalf("selector refusal = %v", err)
+	}
+	stage.Abort()
+	assertBefore()
+	stage = begin()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	stage.CommitStorageGeneration()
+	checkSelected := func(graph *GraphCache[string, string]) {
+		t.Helper()
+		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != 5 || graph.vertices.Count() != 3 || graph.VertexHLCCount() != 0 {
+			t.Fatalf("selected sparse membership: applied=%d resident=%d clocks=%d", graph.VertexCount(), graph.vertices.Count(), graph.VertexHLCCount())
+		}
+		for key, want := range map[string]string{"keep": "new payload", "new": "isolated", tail: "tail payload", head: "head payload", "finite": "finite"} {
+			if got, found, err := graph.ReadVertex(key); err != nil || !found || got != want {
+				t.Fatalf("rebound point read %q = %q/%t/%v", key, got, found, err)
+			}
+		}
+		if _, found, err := graph.ReadVertex("delete"); err != nil || found {
+			t.Fatalf("selected Delete leaked its old row: %t/%v", found, err)
+		}
+		if weight, found := graph.GetWeight(tail, head); !found || weight != 3 {
+			t.Fatalf("selected protected Edge = %g/%t", weight, found)
+		}
+	}
+	checkSelected(live)
+	if before, found, err := rows.GetVertex(old.Snapshot, old.Generation, "keep"); err != nil || !found || before != seed["keep"] {
+		t.Fatalf("old pin did not retain original payload and HLC: %+v/%t/%v", before, found, err)
+	}
+	if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		meta, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, "keep")
+		if err != nil || !found || meta.HLC != newer || view.Generation != target.ID() {
+			t.Fatalf("selected durable HLC/cut = %+v/%t/%v generation=%d", meta, found, err, view.Generation)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := graphstore.OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	checkSelected(restore(reopened))
+}

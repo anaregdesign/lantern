@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	client "github.com/anaregdesign/lantern/sdks/go"
+	"github.com/anaregdesign/lantern/server/provider"
 	"github.com/anaregdesign/lantern/server/service"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -70,6 +72,137 @@ func TestLantern_PutGetDeleteVertex(t *testing.T) {
 	}
 	if _, err := l.GetVertex(ctx, "k"); err == nil {
 		t.Error("expected error after DeleteVertex, got nil")
+	}
+}
+
+func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
+	t.Setenv("LANTERN_AUTH_MODE", "off")
+	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
+	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
+	cfg, err := provider.NewConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Search.Enabled = false
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	open := func() (graphv1connect.LanternServiceClient, func()) {
+		t.Helper()
+		rt, closeRT, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(closeRT)
+		if !rt.GraphCache().OmitsPermanentIsolatedVertices() {
+			t.Fatal("GraphOnly provider selected the resident Vertex projection")
+		}
+		executor, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+		if _, err := provider.NewRuntimeCertified(rt, executor, replication, cfg.Net); err != nil {
+			t.Fatal(err)
+		}
+		server := newConnectTestServer(t, executor, nil)
+		return graphv1connect.NewLanternServiceClient(h2cClient(), server.url), func() {
+			server.srv.Close()
+			closeRT()
+		}
+	}
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	}
+	checkIsolated := func(rpc graphv1connect.LanternServiceClient) {
+		t.Helper()
+		point, err := rpc.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "sparse:b"}))
+		if err != nil || point.Msg.GetVertex().GetString_() != "original b" || point.Msg.GetVertex().GetExpiration() != nil {
+			t.Fatalf("isolated GetVertex = %v/%v", point, err)
+		}
+		batch, err := rpc.GetVertices(ctx, connect.NewRequest(&pb.GetVerticesRequest{Keys: []string{"sparse:b", "missing", "sparse:a", "sparse:b"}}))
+		if err != nil || !slices.Equal(batch.Msg.GetMissing(), []string{"missing"}) || len(batch.Msg.GetVertices()) != 3 {
+			t.Fatalf("isolated GetVertices = %v/%v", batch, err)
+		}
+		payloads := make(map[string][]string)
+		for _, v := range batch.Msg.GetVertices() {
+			payloads[v.GetKey()] = append(payloads[v.GetKey()], v.GetString_())
+		}
+		if !slices.Equal(payloads["sparse:a"], []string{"original a"}) || !slices.Equal(payloads["sparse:b"], []string{"original b", "original b"}) {
+			t.Fatalf("batch detached payloads = %v", payloads)
+		}
+		scan := &pb.ScanVerticesRequest{Prefix: "sparse:", Limit: 2}
+		page, err := rpc.ScanVertices(ctx, connect.NewRequest(scan))
+		if err != nil || len(page.Msg.GetVertices()) != 2 || page.Msg.GetVertices()[0].GetKey() != "sparse:a" ||
+			page.Msg.GetVertices()[1].GetKey() != "sparse:b" || len(page.Msg.GetNextCursor()) == 0 {
+			t.Fatalf("ascending prefix page = %v/%v", page, err)
+		}
+		scan.Cursor = page.Msg.GetNextCursor()
+		last, err := rpc.ScanVertices(ctx, connect.NewRequest(scan))
+		if err != nil || len(last.Msg.GetVertices()) != 1 || last.Msg.GetVertices()[0].GetKey() != "sparse:c" || len(last.Msg.GetNextCursor()) != 0 {
+			t.Fatalf("ascending prefix continuation = %v/%v", last, err)
+		}
+		desc, err := rpc.ScanVertexKeys(ctx, connect.NewRequest(&pb.ScanVertexKeysRequest{Prefix: "sparse:", Order: pb.ScanOrder_SCAN_ORDER_DESC}))
+		if err != nil || !slices.Equal(desc.Msg.GetKeys(), []string{"sparse:c", "sparse:b", "sparse:a"}) {
+			t.Fatalf("descending isolated keys = %v/%v", desc, err)
+		}
+		count, err := rpc.CountVerticesByPrefix(ctx, connect.NewRequest(&pb.CountVerticesByPrefixRequest{Prefix: "sparse:"}))
+		if err != nil || count.Msg.GetCount() != 3 {
+			t.Fatalf("isolated prefix count = %v/%v", count, err)
+		}
+		walk, err := rpc.Illuminate(ctx, connect.NewRequest(&pb.IlluminateRequest{
+			Seed: "sparse:b", Params: &pb.IlluminateRequest_Bfs{Bfs: &pb.BfsParams{Step: 1, FanOut: 1}},
+		}))
+		if err != nil || len(walk.Msg.GetGraph().GetEdges()) != 0 || len(walk.Msg.GetGraph().GetVertices()) != 1 ||
+			walk.Msg.GetGraph().GetVertices()[0].GetString_() != "original b" {
+			t.Fatalf("Illuminate isolated seed = %v/%v", walk, err)
+		}
+	}
+	first, closeFirst := open()
+	put, err := first.PutVertices(ctx, connect.NewRequest(&pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		vertex("sparse:c", "original c"), vertex("sparse:a", "original a"), vertex("sparse:b", "original b"), vertex("head", "edge endpoint"),
+	}}))
+	live := pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE
+	if err != nil || !slices.Equal(put.Msg.GetOutcomes(), []pb.PutOutcome{live, live, live, live}) {
+		t.Fatalf("seed permanent Vertices = %v/%v", put, err)
+	}
+	checkIsolated(first)
+	closeFirst()
+
+	second, closeSecond := open()
+	checkIsolated(second)
+	conditional, err := second.PutVertices(ctx, connect.NewRequest(&pb.PutVerticesRequest{
+		IfAbsent: true, Vertices: []*pb.Vertex{vertex("sparse:b", "must not overwrite"), vertex("sparse:new", "conditional insert")},
+	}))
+	if err != nil || !slices.Equal(conditional.Msg.GetOutcomes(), []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET, live}) {
+		t.Fatalf("conditional Put on omitted resident slot = %v/%v", conditional, err)
+	}
+	edge := &pb.Edge{Tail: "sparse:b", Head: "head", Weight: 1.25}
+	if _, err := second.AddEdge(ctx, connect.NewRequest(&pb.AddEdgeRequest{Edge: edge})); err != nil {
+		t.Fatal(err)
+	}
+	got, err := second.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: edge.Tail, Head: edge.Head}))
+	if err != nil || got.Msg.GetEdge().GetWeight() != edge.Weight || got.Msg.GetEdge().GetExpiration() != nil {
+		t.Fatalf("first retained Edge on isolated endpoints = %v/%v", got, err)
+	}
+	removed, err := second.DeleteEdge(ctx, connect.NewRequest(&pb.DeleteEdgeRequest{Tail: edge.Tail, Head: edge.Head}))
+	if err != nil || !removed.Msg.GetExisted() {
+		t.Fatalf("last retained Edge removal = %v/%v", removed, err)
+	}
+	victim, err := second.DeleteVertices(ctx, connect.NewRequest(&pb.DeleteVerticesRequest{Keys: []string{"sparse:b", "sparse:b", "missing"}}))
+	if err != nil || victim.Msg.GetDeleted() != 1 || !slices.Equal(victim.Msg.GetExisted(), []bool{true, false, false}) {
+		t.Fatalf("delete formerly incident Vertex = %v/%v", victim, err)
+	}
+	prefix, err := second.DeleteVerticesByPrefix(ctx, connect.NewRequest(&pb.DeleteVerticesByPrefixRequest{Prefix: "sparse:", Limit: 1}))
+	if err != nil || prefix.Msg.GetDeleted() != 1 {
+		t.Fatalf("ordered prefix Delete = %v/%v", prefix, err)
+	}
+	closeSecond()
+
+	third, _ := open()
+	for _, key := range []string{"sparse:a", "sparse:b"} {
+		if _, err := third.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: key})); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("selected removal %q after reopen = %v", key, err)
+		}
+	}
+	keys, err := third.ScanVertexKeys(ctx, connect.NewRequest(&pb.ScanVertexKeysRequest{Prefix: "sparse:"}))
+	if err != nil || !slices.Equal(keys.Msg.GetKeys(), []string{"sparse:c", "sparse:new"}) {
+		t.Fatalf("reopened ordered survivors = %v/%v", keys, err)
 	}
 }
 

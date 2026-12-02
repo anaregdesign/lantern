@@ -15,6 +15,8 @@ type stagedEdgeAdd[S comparable, T any] struct {
 	results             EdgeAddOutcomes
 	edgeCount           int
 	dfBefore            map[vertexID]stagedValue[int]
+	omittedEndpoints    map[S]bool
+	promotedEndpoints   []S
 	applied             bool
 	storedAppend        *storedEdgeAppend[S]
 	storedOwner         *StoredEdgeAddOwner[S, T]
@@ -103,7 +105,7 @@ func (c *GraphCache[S, T]) stagedEdgeAddEndpointItemsLocked(
 	results EdgeAddOutcomes,
 	endpoints []VertexItem[S, T],
 	indexByKey map[S]int,
-	committed map[S]bool,
+	committed, omitted map[S]bool,
 	now time.Time,
 ) []int {
 	live := make(map[S]bool, len(endpoints))
@@ -116,7 +118,7 @@ func (c *GraphCache[S, T]) stagedEdgeAddEndpointItemsLocked(
 		for _, endpoint := range [...]S{item.Tail, item.Head} {
 			if !initialized[endpoint] {
 				if committed == nil {
-					live[endpoint] = c.vertices.HasAt(endpoint, now)
+					live[endpoint] = omitted[endpoint] || c.vertices.HasAt(endpoint, now)
 				} else {
 					live[endpoint] = committed[endpoint]
 				}
@@ -168,6 +170,11 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 	}()
 	c := s.cache
 	s.edgeCount = c.edges.edgeCount
+	if s.storedAppend != nil {
+		for key := range s.storedAppend.endpointPromotions {
+			s.promoteEndpointLocked(key)
+		}
+	}
 	if c.edges.df != nil {
 		s.dfBefore = make(map[vertexID]stagedValue[int])
 	}
@@ -181,6 +188,14 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 
 		plan.tailID = c.dict.intern(plan.key.Tail)
 		plan.headID = c.dict.intern(plan.key.Head)
+		if len(s.omittedEndpoints) != 0 {
+			for _, key := range [...]S{plan.key.Tail, plan.key.Head} {
+				if s.omittedEndpoints[key] {
+					s.promoteEndpointLocked(key)
+					delete(s.omittedEndpoints, key)
+				}
+			}
+		}
 		s.captureIncomingBefore(plan.headID)
 		c.edges.mu.Lock()
 		heads := c.edges.tf[plan.tailID]
@@ -222,6 +237,14 @@ func (s *stagedEdgeAdd[S, T]) applyOnlyEdgesLocked() {
 	s.applyEdgesLocked()
 }
 
+func (s *stagedEdgeAdd[S, T]) promoteEndpointLocked(key S) {
+	if _, _, present, _ := s.cache.vertices.PeekResident(key); present {
+		return // An explicit Vertex in the same stage already installed the slot.
+	}
+	s.promotedEndpoints = append(s.promotedEndpoints, key)
+	s.cache.materializePermanentEndpointLocked(key)
+}
+
 func (s *stagedEdgeAdd[S, T]) rollbackEdgesLocked() {
 	if !s.applied {
 		return
@@ -254,6 +277,10 @@ func (s *stagedEdgeAdd[S, T]) rollbackEdgesLocked() {
 	}
 	c.edges.edgeCount = s.edgeCount
 	c.edges.mu.Unlock()
+	for _, key := range s.promotedEndpoints {
+		c.vertices.Detach(key)
+	}
+	s.promotedEndpoints = nil
 
 	if c.headByTail != nil {
 		for _, plan := range s.plans {

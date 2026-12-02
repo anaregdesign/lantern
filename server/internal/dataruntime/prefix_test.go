@@ -111,12 +111,30 @@ func TestDeleteVerticesByPrefix_StoredCutFiltersAndPublishesExactOrderedVictims(
 func TestDeleteVerticesByPrefix_PreservesAppliedPendingRemoteDelete(t *testing.T) {
 	ctx := t.Context()
 	runtime, svc := openStoredPrefixRuntime(t, t.TempDir())
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := svc.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "p:a"}, {Key: "p:b"}}}); err != nil {
 		t.Fatal(err)
 	}
+	old, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
 	stage := runtime.tarp.stage
-	runtime.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("injected write rejection")}
+	reject := true
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, w, keys, writer); err != nil {
+			return err
+		}
+		if reject {
+			return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("injected write rejection")}
+		}
+		return nil
 	}
 	peer := hlc.NodeID{7}
 	remote := &pb.Mutation{
@@ -126,14 +144,54 @@ func TestDeleteVerticesByPrefix_PreservesAppliedPendingRemoteDelete(t *testing.T
 	if err := svc.ApplyMutation(ctx, remote); connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("rejected peer append = %v", err)
 	}
-	runtime.tarp.stage = stage
 	if pending := svc.pendingMutations[peer][1]; pending == nil || !pending.applied || svc.publicationFaultCount != 1 {
 		t.Fatalf("unexpected pending peer Delete = %+v faults=%d", pending, svc.publicationFaultCount)
 	}
-	reply, err := svc.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "p:", Limit: 1})
-	if err != nil || reply.GetDeleted() != 1 {
-		t.Fatalf("prefix Delete during pending publication = %v, %v", reply, err)
+	if page, err := svc.ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: "p:"}); page != nil ||
+		connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("public read exposed an unpublished graph: %v/%v", page, err)
 	}
+	req := &pb.DeleteVerticesByPrefixRequest{Prefix: "p:", Limit: 1}
+	if reply, err := svc.DeleteVerticesByPrefix(ctx, req); reply != nil || connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("rejected prefix Delete during pending publication = %v/%v", reply, err)
+	}
+	// The generic writer must not publish the second applied absence.
+	if err := runtime.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return runtime.graph.StoreRows(ctx, rows, snap, w, gen, graphcache.StorageKeys[string]{Vertices: []string{"p:b"}})
+	}); !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+		t.Fatalf("generic WAL selected the disjoint pending prefix victim: %v", err)
+	}
+	pending := svc.pendingLocalMutation
+	if pending == nil || !pending.applied || !slices.Equal(pending.mutation.GetOp().GetDeleteVertices().GetKeys(), []string{"p:b"}) {
+		t.Fatalf("dirty prefix changed its exact admitted victims: %+v", pending)
+	}
+	checkSelected := func(view *graphstore.ReadView, first, second bool) {
+		t.Helper()
+		for _, item := range []struct {
+			key   string
+			found bool
+		}{{"p:a", first}, {"p:b", second}} {
+			if _, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, item.key); err != nil || found != item.found {
+				t.Fatalf("physical Vertex %s = %t/%v, want presence %t", item.key, found, err, item.found)
+			}
+		}
+	}
+	checkActive := func(first, second bool) {
+		t.Helper()
+		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			checkSelected(view, first, second)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkActive(true, true)
+	reject = false
+	// The public retry selects its original WAL, then finds no new victim.
+	if reply, err := svc.DeleteVerticesByPrefix(ctx, req); err != nil || reply.GetDeleted() != 0 {
+		t.Fatalf("prefix repair reselected a victim: %v/%v", reply, err)
+	}
+	checkActive(true, false)
 	mutation := latestPrefixMutation(t, runtime.log)
 	if got := mutation.GetOp().GetDeleteVertices().GetKeys(); !slices.Equal(got, []string{"p:b"}) {
 		t.Fatalf("dirty-cut prefix Delete victims = %q, want p:b", got)
@@ -144,6 +202,8 @@ func TestDeleteVerticesByPrefix_PreservesAppliedPendingRemoteDelete(t *testing.T
 	if svc.LocalSeq(peer) != 1 || svc.publicationFaultCount != 0 {
 		t.Fatalf("repair cutoff=%d faults=%d", svc.LocalSeq(peer), svc.publicationFaultCount)
 	}
+	checkActive(false, false)
+	checkSelected(old, true, true)
 	for _, key := range []string{"p:a", "p:b"} {
 		if _, err := svc.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); connect.CodeOf(err) != connect.CodeNotFound {
 			t.Fatalf("removed key %q after repair = %v", key, err)

@@ -239,6 +239,7 @@ class ScopeTest(unittest.TestCase):
             "core/graphcache/storage_compare.go",
             "server/internal/dataruntime/tarp_snapshot.go",
             "server/replication/snapshot_stage.go",
+            "tests/integration/client_test.go",
             "tests/integration/helpers_test.go",
             "tests/integration/peer_pump_test.go",
             "tests/integration/peer_security_gate_test.go",
@@ -248,8 +249,9 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(ci_scope.selected_jobs(changes, impact, pull_request=True)[0], ci_scope.WIRE)
         self.assertEqual(ci_scope.selected_jobs(changes, impact)[0], ci_scope.WIRE)
 
-    def test_modified_benchmark_host_inputs_keep_other_consumers(self):
-        bench = {"testbed/bench/run.sh": "M", "testbed/bench/scenarios_gate_test.go": "M"}
+    def test_modified_go_host_inputs_keep_other_consumers(self):
+        host_tools = dict.fromkeys(("testbed/bench/run.sh", "testbed/bench/scenarios_gate_test.go",
+                                    ".github/scripts/go_modules.py", ".github/scripts/test_go_modules.py"), "M")
         for extra, pr, main in (
             ({}, set(), set()),
             ({"core/graphcache/cache.go": "M"}, {"parent", "offline"}, ci_scope.WIRE),
@@ -260,13 +262,13 @@ class ScopeTest(unittest.TestCase):
             ({"testbed/bench/unmapped.sh": "M"}, ci_scope.JOBS, ci_scope.JOBS),
         ):
             with self.subTest(extra=extra):
-                changes = bench | extra
+                changes = host_tools | extra
                 impact = ci_scope.validation_scope.affected(changes)
                 self.assertEqual(ci_scope.selected_jobs(changes, impact, pull_request=True)[0], pr)
                 self.assertEqual(ci_scope.selected_jobs(changes, impact)[0], main)
 
-    def test_benchmark_host_exclusion_only_accepts_regular_file_modifications(self):
-        for path in ci_scope.BENCHMARK_HOST:
+    def test_go_host_exclusion_only_accepts_regular_file_modifications(self):
+        for path in ci_scope.GO_HOST_TOOLS:
             for status in ("A", "D", "R100"):
                 with self.subTest(path=path, status=status):
                     changes = {path: status}
@@ -309,7 +311,7 @@ class ScopeTest(unittest.TestCase):
             scope = ci_scope.validation_scope
             changes = scope.changed(root, base)
             self.assertTrue(scope.classify_revisions(root, base, "HEAD")["full"])
-            impact = scope.classify_revisions(root, base, "HEAD", ignore_modified=ci_scope.BENCHMARK_HOST)
+            impact = scope.classify_revisions(root, base, "HEAD", ignore_modified=ci_scope.GO_HOST_TOOLS)
             jobs, _ = ci_scope.selected_jobs(changes, impact, pull_request=True)
             self.assertEqual(jobs, ci_scope.MOBILE | {"example_lock", "full", "sqlite"})
 
@@ -318,14 +320,14 @@ class ScopeTest(unittest.TestCase):
                 path.write_text("next update\n")
             git("add", ".")
             git("commit", "-qm", "benchmark and physical release tool")
-            impact = scope.classify_revisions(root, previous, "HEAD", ignore_modified=ci_scope.BENCHMARK_HOST)
+            impact = scope.classify_revisions(root, previous, "HEAD", ignore_modified=ci_scope.GO_HOST_TOOLS)
             jobs, _ = ci_scope.selected_jobs(scope.changed(root, previous), impact, pull_request=True)
             self.assertEqual(jobs, {"release_host"})
 
             runner.chmod(0o644)
             git("add", "testbed/bench/run.sh")
             git("commit", "-qm", "change runner mode")
-            impact = scope.classify_revisions(root, base, "HEAD", ignore_modified=ci_scope.BENCHMARK_HOST)
+            impact = scope.classify_revisions(root, base, "HEAD", ignore_modified=ci_scope.GO_HOST_TOOLS)
             self.assertTrue(impact["reason"].startswith("classification unavailable"))
             self.assertEqual(ci_scope.selected_jobs(changes, impact)[0], ci_scope.JOBS)
 

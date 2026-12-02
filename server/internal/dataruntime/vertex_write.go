@@ -50,7 +50,7 @@ var errPendingVertexPutRepair = errors.New("Vertex Put overlaps an unrepaired Ve
 func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, cut *pendingVertexPutCut) ([]graphcache.PutOutcome, *storedVertexEffects, error) {
 	if cut != nil {
 		graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
-		if graph == nil || graph != s.runtime.graph {
+		if graph == nil || graph != s.runtime.graph || graph.OmitsPermanentIsolatedVertices() {
 			return nil, nil, errPendingVertexPutRepair
 		}
 		outcomes, final, err := graph.ApplyStoredReplicatedVertexPuts(ctx, items, ts, cut.lineage, cut.owners)
@@ -74,24 +74,41 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 	if graph == nil {
 		return s.mutations.PutVerticesWithExpirationHLCOutcomes(items, ts), nil, nil
 	}
-	if len(items) == 1 && items[0].CausalBarrier && !s.runtime.ReceiptsEnabled() &&
-		(!dirty || graph.StorageBoundTo(s.runtime.GraphStore()) && s.canOwnDisjointVertexBarrierLocked(items[0].Key)) {
+	sparse := graph.OmitsPermanentIsolatedVertices()
+	mayWriteTerminal := slices.ContainsFunc(items, func(item graphcache.VertexItem[string, *pb.Vertex]) bool {
+		return item.CausalBarrier || !item.Expiration.IsZero()
+	})
+	if (sparse || mayWriteTerminal) && !s.runtime.ReceiptsEnabled() &&
+		(!dirty || graph.StorageBoundTo(s.runtime.GraphStore()) && s.canOwnDisjointVertexWritesLocked(peerVertexItemKeys(items))) {
 		applyCtx := ctx
 		if !dirty {
 			applyCtx = context.Background()
 		}
-		outcomes, absence, err := graph.TryApplyOwnedPeerD3Put(applyCtx, items[0].Key, ts)
+		outcomes, final, repair, err := graph.TryApplyOwnedPeerVertexPuts(applyCtx, items, ts, graphstorage.EqualVertexBytes)
 		if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
 			return nil, nil, errPendingVertexPutRepair
 		}
 		if err != nil {
 			return nil, nil, err
 		}
-		if absence != nil {
-			return outcomes, &storedVertexEffects{
-				stamp: ts, items: []storedVertexEffect{{key: items[0].Key}}, absence: absence,
-			}, nil
+		if outcomes != nil {
+			if repair == nil {
+				return outcomes, nil, nil
+			}
+			owner := &storedVertexEffects{stamp: ts, lineage: repair.Lineage(), absence: repair.Absence(), putRepair: repair,
+				items: make([]storedVertexEffect, len(final))}
+			for n, i := range final {
+				item := items[i]
+				owner.items[n].key = item.Key
+				if outcomes[i] == graphcache.PutOutcomeAppliedAndLive {
+					owner.items[n].vertex, owner.items[n].expiration = item.Value, item.Expiration
+				}
+			}
+			return outcomes, owner, nil
 		}
+	}
+	if sparse && len(items) != 0 {
+		return nil, nil, errPendingVertexPutRepair
 	}
 	if dirty {
 		outcomes, err := graph.ApplyVertexPutsFromAppliedCut(ctx, items, ts)
@@ -101,15 +118,32 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 	return outcomes, nil, err
 }
 
+func peerVertexItemKeys(items []graphcache.VertexItem[string, *pb.Vertex]) []string {
+	keys := make([]string, len(items))
+	for i, item := range items {
+		keys[i] = item.Key
+	}
+	return keys
+}
+
 // Prove that no earlier faulted writer can publish the proposed key.
-func (s *Executor) canOwnDisjointVertexBarrierLocked(key string) bool {
-	touched := map[string]struct{}{key: {}}
-	return !s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+func (s *Executor) canOwnDisjointVertexWritesLocked(keys []string) bool {
+	touched := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		touched[key] = struct{}{}
+	}
+	covered := 0
+	blocked := s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		covered++
 		if owner := ownedVertexEffect(op); owner != nil {
-			return slices.ContainsFunc(owner.items, func(item storedVertexEffect) bool { return item.key == key })
+			return slices.ContainsFunc(owner.items, func(item storedVertexEffect) bool {
+				_, ok := touched[item.key]
+				return ok
+			})
 		}
 		return unownedGraphWriteTouchesVertices(op, touched)
 	})
+	return !blocked && covered == s.publicationFaultCount
 }
 
 func (s *Executor) deleteVerticesWithoutTombstonesLocked(ctx context.Context, keys []string) (graphcache.DeleteOutcomes, error) {
@@ -137,26 +171,18 @@ func (s *Executor) deleteVertexBatchAtCut(ctx context.Context, keys []string, ts
 }
 
 func (s *Executor) applyOwnedVertexDeletes(ctx context.Context, keys []string, stamp hlc.Timestamp, expiration time.Time, cut *pendingVertexPutCut, local bool) (graphcache.DeleteOutcomes, *storedVertexEffects, error) {
-	if cut == nil {
-		if !local && len(keys) == 1 && !expiration.IsZero() && s.runtime != nil && !s.runtime.ReceiptsEnabled() {
-			if graph := s.cleanStoredGraphLocked(); graph != nil {
-				// Like the ordinary committed-cut path, this admitted peer
-				// effect stays owned through its WAL attempt.
-				outcomes, absence, err := graph.TryApplyOwnedPeerD4Delete(context.Background(), keys[0], stamp, expiration)
-				if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
-					return nil, nil, errPendingVertexPutRepair
-				}
-				if err != nil {
-					return nil, nil, err
-				}
-				if absence != nil {
-					return outcomes, &storedVertexEffects{
-						stamp: stamp, tombstoneExpiration: expiration,
-						items: []storedVertexEffect{{key: keys[0]}}, absence: absence,
-					}, nil
-				}
-			}
+	if !local && !expiration.IsZero() {
+		outcomes, absence, err := s.tryApplyOwnedPeerVertexDeletes(ctx, keys, stamp, expiration, cut)
+		if err != nil || outcomes != nil && absence == nil {
+			return outcomes, nil, err
 		}
+		if absence != nil {
+			accepted := vertexDeleteWALKeys(keys, outcomes)
+			floor := graphstore.Floor{HLC: stamp, Expiration: expiration}
+			return outcomes, storedVertexTombstoneEffects(accepted, floor, absence), nil
+		}
+	}
+	if cut == nil {
 		outcomes, err := s.deleteVertexBatchAtCut(ctx, keys, stamp, expiration, local)
 		return outcomes, nil, err
 	}
@@ -177,16 +203,58 @@ func (s *Executor) applyOwnedVertexDeletes(ctx context.Context, keys []string, s
 	if err != nil {
 		return nil, nil, err
 	}
-	owner := &storedVertexEffects{stamp: stamp, lineage: cut.lineage, tombstoneExpiration: expiration}
+	floor := graphstore.Floor{HLC: stamp, Expiration: expiration}
+	owner := storedVertexTombstoneEffects(vertexDeleteWALKeys(keys, outcomes), floor, nil)
+	owner.lineage = cut.lineage
+	return outcomes, owner, nil
+}
+
+// The pending-writer check protects a cold committed preimage against another
+// origin's repair scope. Keep unproven sparse writes ahead of graph apply.
+func (s *Executor) tryApplyOwnedPeerVertexDeletes(
+	ctx context.Context, keys []string, stamp hlc.Timestamp, expiration time.Time, cut *pendingVertexPutCut,
+) (graphcache.DeleteOutcomes, *graphcache.StoredVertexAbsence[string, *pb.Vertex], error) {
+	if len(keys) == 0 || s.runtime == nil || s.runtime.ReceiptsEnabled() {
+		return nil, nil, nil
+	}
+	graph := s.cleanStoredGraphLocked()
+	dirty := graph == nil
+	if dirty {
+		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	}
+	if graph == nil || !graph.StorageBoundTo(s.runtime.GraphStore()) {
+		return nil, nil, nil
+	}
+	if cut == nil && (!dirty || s.canOwnDisjointVertexWritesLocked(keys)) {
+		applyCtx := ctx
+		if !dirty && !expiration.IsZero() {
+			applyCtx = context.Background()
+		}
+		outcomes, absence, err := graph.TryApplyOwnedPeerVertexDeletes(applyCtx, keys, stamp, expiration)
+		if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+			return nil, nil, errPendingVertexPutRepair
+		}
+		if err != nil || outcomes != nil {
+			return outcomes, absence, err
+		}
+	}
+	if graph.OmitsPermanentIsolatedVertices() {
+		return nil, nil, errPendingVertexPutRepair
+	}
+	return nil, nil, nil
+}
+
+func vertexDeleteWALKeys(keys []string, outcomes graphcache.DeleteOutcomes) []string {
 	seen := make(map[string]struct{}, len(keys))
+	var distinct []string
 	for _, index := range outcomes.AcceptedIndexes() {
 		key := keys[index]
 		if _, found := seen[key]; !found {
 			seen[key] = struct{}{}
-			owner.items = append(owner.items, storedVertexEffect{key: key})
+			distinct = append(distinct, key)
 		}
 	}
-	return outcomes, owner, nil
+	return distinct
 }
 
 // localVertexWALApproval binds Search admission to the exact owned local
@@ -294,6 +362,22 @@ func (s *Executor) stagedLocalVertexGraphLocked() *graphcache.GraphCache[string,
 	return graph
 }
 
+// A sparse local stage can use a committed pin only when its entire requested
+// Vertex scope is independent of earlier applied WAL effects. The serving
+// writer gate keeps this proof stable through application and publication.
+func (s *Executor) localVertexStageUsesAppliedView(graph *graphcache.GraphCache[string, *pb.Vertex], keys []string) (bool, error) {
+	if s.publicationFaultCount == 0 {
+		return false, nil
+	}
+	if !graph.OmitsPermanentIsolatedVertices() {
+		return true, nil
+	}
+	if !s.canOwnDisjointVertexWritesLocked(keys) {
+		return false, errPendingVertexPutRepair
+	}
+	return false, nil
+}
+
 func (s *Executor) putStagedLocalVerticesLocked(
 	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.VertexItem[string, *pb.Vertex], in []*pb.Vertex,
 	ts hlc.Timestamp, ifAbsent bool,
@@ -308,6 +392,12 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	defer release()
 	ctx = context.WithoutCancel(ctx)
 	dirty := s.publicationFaultCount != 0
+	if dirty {
+		dirty, err = s.localVertexStageUsesAppliedView(graph, peerVertexItemKeys(items))
+		if err != nil {
+			return nil, localVertexStageWriteError(err)
+		}
+	}
 	var stage *graphcache.VertexPutTransaction[string, *pb.Vertex]
 	if dirty {
 		stage, err = graph.BeginVertexPutInAppliedViewContext(ctx, items, ts, ifAbsent, admission)
@@ -315,7 +405,7 @@ func (s *Executor) putStagedLocalVerticesLocked(
 		stage, err = graph.BeginVertexPutContext(ctx, items, ts, ifAbsent, admission)
 	}
 	if err != nil {
-		return nil, searchIndexWriteError(err)
+		return nil, localVertexStageWriteError(err)
 	}
 	defer stage.Abort()
 	outcomes := stage.Result().Outcomes
@@ -348,11 +438,13 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 	ctx context.Context, op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time, cut *pendingVertexPutCut,
 ) (*pb.DeleteVerticesResponse, error) {
 	keys := op.GetDeleteVertices().GetKeys()
-	if graph := s.stagedLocalVertexGraphLocked(); cut == nil && graph != nil {
+	if graph := s.stagedLocalVertexGraphLocked(); graph != nil && (cut == nil || graph.OmitsPermanentIsolatedVertices()) {
 		ctx = context.WithoutCancel(ctx)
-		dirty := s.publicationFaultCount != 0
+		dirty, err := s.localVertexStageUsesAppliedView(graph, keys)
+		if err != nil {
+			return nil, localVertexStageWriteError(err)
+		}
 		var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
-		var err error
 		if dirty {
 			stage, err = graph.BeginVertexDeleteInAppliedViewContext(ctx, keys, ts, expiration)
 		} else {
@@ -364,7 +456,7 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 		}
 		var limit *search.AnalysisLimitError
 		if !errors.Is(err, search.ErrIndexIncomplete) && !errors.As(err, &limit) {
-			return nil, writeError(err)
+			return nil, localVertexStageWriteError(err)
 		}
 		// Graph-first Delete can remove a document and recover the RAM index
 		// when the old document cannot be captured for staged Search undo.
@@ -417,7 +509,7 @@ func (s *Executor) deleteLocalVerticesWithoutTombstonesLocked(
 	keys := op.GetDeleteVertices().GetKeys()
 	stage, err := s.beginFloorFreeVertexDeleteLocked(ctx, keys)
 	if err != nil {
-		return nil, writeError(err)
+		return nil, localVertexStageWriteError(err)
 	}
 	if stage != nil {
 		defer stage.Abort()
@@ -440,8 +532,12 @@ func (s *Executor) deleteLocalVerticesWithoutTombstonesLocked(
 
 func (s *Executor) beginFloorFreeVertexDeleteLocked(ctx context.Context, keys []string) (*graphcache.VertexDeleteTransaction[string, *pb.Vertex], error) {
 	graph := s.stagedLocalVertexGraphLocked()
-	if graph == nil || s.publicationFaultCount != 0 || s.runtime.ReceiptsEnabled() {
+	if graph == nil || s.runtime.ReceiptsEnabled() {
 		return nil, nil
+	}
+	dirty, err := s.localVertexStageUsesAppliedView(graph, keys)
+	if err != nil || dirty {
+		return nil, err
 	}
 	stage, err := graph.BeginStoredVertexDeleteWithoutTombstones(ctx, keys)
 	var limit *search.AnalysisLimitError
@@ -452,21 +548,45 @@ func (s *Executor) beginFloorFreeVertexDeleteLocked(ctx context.Context, keys []
 	return stage, err
 }
 
+func localVertexStageWriteError(err error) error {
+	if errors.Is(err, graphcache.ErrStoredVertexPutPreimage) || errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+		return connect.NewError(connect.CodeUnavailable, err)
+	}
+	return writeError(err)
+}
+
 func (s *Executor) applyPeerFloorFreeVertexDelete(ctx context.Context, m *pb.Mutation, keys []string, opName string) (graphApplyResult, error) {
 	effect, err := newOwnedGraphDeleteEffectEnvelope(m, allAcceptedIndexes(len(keys)))
 	if err != nil {
 		return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 	}
-	stage, err := s.beginFloorFreeVertexDeleteLocked(ctx, keys)
+	outcomes, owner, err := s.tryApplyOwnedPeerVertexDeletes(ctx, keys, hlc.Timestamp{}, time.Time{}, nil)
 	if err != nil {
 		return graphApplyResult{}, writeError(err)
 	}
+	var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
+	if outcomes == nil {
+		stage, err = s.beginFloorFreeVertexDeleteLocked(ctx, keys)
+		if err != nil {
+			return graphApplyResult{}, writeError(err)
+		}
+		if stage != nil {
+			defer stage.Abort()
+			outcomes, owner = stage.Result(), stage.StoredAbsence()
+		} else if outcomes, err = s.deleteVerticesWithoutTombstonesLocked(ctx, keys); err != nil {
+			return graphApplyResult{}, writeError(err)
+		}
+	}
+	// The wire validates full acceptance for an unconditional Delete.
+	// Match it to the applied decisions, including duplicates and absent keys.
+	if len(outcomes) != len(effect.AcceptedIndexes) || slices.ContainsFunc(outcomes, func(outcome graphcache.DeleteOutcome) bool {
+		return !outcome.Accepted
+	}) {
+		return graphApplyResult{}, connect.NewError(connect.CodeInternal, errors.New("replication floor-free Delete did not accept every original position"))
+	}
+	effect.vertexAbsence = owner
 	if stage != nil {
-		defer stage.Abort()
-		effect.vertexAbsence = stage.StoredAbsence()
 		stage.Commit()
-	} else if _, err := s.deleteVerticesWithoutTombstonesLocked(ctx, keys); err != nil {
-		return graphApplyResult{}, writeError(err)
 	}
 	return graphApplyResult{opName: opName, walOp: effect}, nil
 }
@@ -500,15 +620,24 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 		// An unknown result is fenced by commitLocalVertexWALLocked.
 		ownsDefiniteRejection := !dirty && abort != nil && !stagedPublicationRequiresRecovery(err) && !s.runtime.ReceiptsEnabled()
 		if ownsDefiniteRejection {
+			retainedExactScope := false
 			switch op := effect.(type) {
 			case *graphPutEffectEnvelope:
 				if tx, ok := stage.(*graphcache.VertexPutTransaction[string, *pb.Vertex]); ok {
 					err = errors.Join(err, bindRejectedLocalVertexPutEffects(context.Background(), tx, op))
 				}
+				retainedExactScope = op.ownedVertices != nil
 			case *graphDeleteEffectEnvelope:
 				if tx, ok := stage.(*graphcache.VertexDeleteTransaction[string, *pb.Vertex]); ok {
 					err = errors.Join(err, bindRejectedLocalVertexTombstone(context.Background(), tx, op))
 				}
+				retainedExactScope = len(op.AcceptedIndexes) == 0 || op.vertexAbsence != nil ||
+					op.ownedVertices != nil && op.ownedVertices.absence != nil
+			}
+			if s.publicationFaultCount != 0 && !retainedExactScope {
+				// The caller rolls back the stage. Only a certified scoped
+				// owner can retain the effect alongside earlier rejected WALs.
+				return connect.NewError(connect.CodeUnavailable, fmt.Errorf("local Vertex publication without retained scope: %w", err))
 			}
 		}
 		commit()
@@ -549,10 +678,6 @@ func bindRejectedLocalVertexPutEffects(ctx context.Context, stage *graphcache.Ve
 	if len(entries) == 0 || len(entries) != len(effect.Accepted) {
 		return nil
 	}
-	if !slices.ContainsFunc(entries, func(entry *pb.ReplicatedPutVertex) bool { return entry.GetCausalBarrier() != nil }) {
-		return nil
-	}
-
 	effects := make([]graphcache.VertexItem[string, *pb.Vertex], 0, len(entries))
 	index := make(map[string]int, len(entries))
 	for i, entry := range entries {
@@ -738,6 +863,9 @@ func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer
 				}
 				olderKeys[key] = struct{}{}
 				continue
+			}
+			if owner.putRepair.HoldsLivePreimage(key) {
+				return true
 			}
 			if !peer || (!vertexPut && !vertexDelete) || !owner.stamp.Less(stamp) || cut != nil && cut.lineage != owner.lineage {
 				return true
@@ -940,7 +1068,7 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 			w.terminal = append(w.terminal, key)
 			continue
 		}
-		if handled, err := owner.putRepair.StoreLiveFloorClear(ctx, view, rows, batch, key); err != nil {
+		if handled, err := owner.putRepair.StoreLiveReplacement(ctx, view, rows, batch, key); err != nil {
 			return err
 		} else if handled {
 			w.wrote = append(w.wrote, i)
