@@ -7531,10 +7531,14 @@ func TestDurableReceiptSnapshotSignedWireInsertsIsolatedVertex(t *testing.T) {
 	})
 }
 
+func TestDurableReceiptSnapshotSignedWireInsertsProtectedEdge(t *testing.T) {
+	testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{addEdge: true})
+}
+
 type receiptSnapshotGraphChange struct {
 	appendSources, finiteSource     bool
 	replaceVertex, changeExpiration bool
-	addVertex                       bool
+	addVertex, addEdge              bool
 }
 
 func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change receiptSnapshotGraphChange) {
@@ -7543,6 +7547,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	defer cancel()
 	const namespace, resident = "namespaced-v1", "equivalent-receipt-resident"
 	const addedKey, addedValue = "isolated-receipt-vertex", "new isolated receipt Vertex"
+	const edgeEndpoint = "new-protected-edge-endpoint"
 	now := time.Now().UTC()
 	observed, clockID := now.Add(2*time.Second), new(byte)
 	var configs [2]service.ReceiptDatabaseConfig
@@ -7608,18 +7613,28 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		})
 	}
 	expiration := timestamppb.New(now.Add(30 * time.Minute))
+	if change.addEdge {
+		expiration = nil
+	}
 	sourceExpiration := timestamppb.New(now.Add(10 * time.Minute))
 	selectedExpiration := expiration
 	if change.changeExpiration {
 		selectedExpiration = timestamppb.New(expiration.AsTime().Add(time.Minute))
 	}
 	const replacedValue = "replaced receipt Vertex"
-	if _, err := source.raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{
-		Vertex: &pb.Vertex{Key: resident, Value: &pb.Vertex_String_{String_: resident}, Expiration: expiration},
+	vertices := []*pb.Vertex{{Key: resident, Value: &pb.Vertex_String_{String_: resident}, Expiration: expiration}}
+	if change.addEdge {
+		vertices = append(vertices, &pb.Vertex{Key: edgeEndpoint, Value: &pb.Vertex_String_{String_: edgeEndpoint}})
+	}
+	if _, err := source.raw.PutVertices(ctx, connect.NewRequest(&pb.PutVerticesRequest{
+		Vertices: vertices,
 	})); err != nil {
 		t.Fatal(err)
 	}
 	edgeKey := graphstore.EdgeKey[string]{Tail: "data:" + resident, Head: "data:" + resident}
+	if change.addEdge {
+		edgeKey.Head = "data:" + edgeEndpoint
+	}
 	edgeOrigin := hlc.NodeID{0x2a}
 	edgeWall := now.Add(-time.Second).UnixNano()
 	add := func(seq uint64, weight float32, expiration *timestamppb.Timestamp) {
@@ -7668,6 +7683,9 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	})
 	defer closeOld()
 
+	if change.addEdge {
+		add(1, 7, nil)
+	}
 	if change.appendSources {
 		var deadline *timestamppb.Timestamp
 		if change.finiteSource {
@@ -7757,7 +7775,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	}
 	if err := source.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		equal, err := old.Rows().EqualGraph(ctx, view.Rows())
-		if err != nil || equal != (!change.appendSources && !change.replaceVertex && !change.addVertex) {
+		if err != nil || equal != (!change.appendSources && !change.replaceVertex && !change.addVertex && !change.addEdge) {
 			t.Fatalf("sender Graph byte equality = %t/%v under %+v", equal, err, change)
 		}
 		if change.appendSources {
@@ -7835,6 +7853,13 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			t.Fatalf("pinned Backup contains a changed Edge: %v", backup)
 		}
 		checkSources(old, true)
+	} else if change.addEdge {
+		if len(backup) != 2 || backup[1].GetVertex().GetKey() != edgeEndpoint {
+			t.Fatalf("pinned Backup changed the old endpoints or contained an Edge: %v", backup)
+		}
+		if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, edgeKey); err != nil {
+			t.Fatal(err)
+		}
 	} else if len(backup) != 1 {
 		t.Fatalf("pinned Backup gained rows: %v", backup)
 	}
@@ -7886,6 +7911,19 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			graph := wire.runtime.GraphCache()
 			if got := graph.CausalMetadataStats().VertexEntries; got != 2 || graph.VertexHLCCount() != 0 {
 				t.Fatalf("isolated receipt Vertex causal count = %d, resident clocks = %d", got, graph.VertexHLCCount())
+			}
+		}
+		if change.addEdge {
+			if got := wire.server.svc.LocalSeq(edgeOrigin); got != 1 {
+				t.Fatalf("inserted Edge origin frontier = %d, want 1", got)
+			}
+			edge, err := wire.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: resident, Head: edgeEndpoint}))
+			if err != nil || edge.Msg.GetEdge().GetWeight() != 7 || edge.Msg.GetEdge().GetExpiration() != nil {
+				t.Fatalf("selected protected Edge = %v/%v", edge, err)
+			}
+			graph := wire.runtime.GraphCache()
+			if graph.EdgeCount() != 1 || graph.VertexCount() != 2 || graph.CausalMetadataStats().EdgeEntries != 0 {
+				t.Fatalf("selected topology or Edge floor count = %d/%d/%+v", graph.EdgeCount(), graph.VertexCount(), graph.CausalMetadataStats())
 			}
 		}
 		if change.appendSources {

@@ -273,7 +273,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 				}
 				replacement, err := initial.rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, initial.at)
 				if err != nil {
-					return nil, s.vertexReplacementProbeError(ctx, err)
+					return nil, s.snapshotShapeProbeError(ctx, err)
 				}
 				return replacement, nil
 			}
@@ -697,6 +697,7 @@ type receiptGraphReuse struct {
 	base              *graphcache.ColdVertexSnapshotBase
 	appends           *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
 	vertexReplacement *graphstore.GraphVertexReplacement[string]
+	edgeInsertion     *graphstore.SnapshotEdgeInsertion[string]
 }
 
 // reusableReceiptGraph compares and certifies the prepared Graph on one
@@ -721,6 +722,7 @@ func (s *Executor) reusableReceiptGraph(
 			return s.snapshotGraphReuseProbeError(ctx, err)
 		}
 		var vertexReplacement *graphstore.GraphVertexReplacement[string]
+		var edgeInsertion *graphstore.SnapshotEdgeInsertion[string]
 		if !matches {
 			if s.namespaceFormat != "" {
 				counts, vertexReplacement, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, at)
@@ -728,9 +730,15 @@ func (s *Executor) reusableReceiptGraph(
 				vertexReplacement, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
 			}
 			if err != nil {
-				return s.vertexReplacementProbeError(ctx, err)
+				return s.snapshotShapeProbeError(ctx, err)
 			}
-			if vertexReplacement == nil {
+			if vertexReplacement == nil && s.namespaceFormat != "" {
+				edgeInsertion, err = rows.CompareSnapshotEdgeInsertion(ctx, active.Rows(), staged, at)
+				if err != nil {
+					return s.snapshotShapeProbeError(ctx, err)
+				}
+			}
+			if vertexReplacement == nil && edgeInsertion == nil {
 				return nil
 			}
 		}
@@ -744,10 +752,10 @@ func (s *Executor) reusableReceiptGraph(
 			return s.snapshotGraphReuseProbeError(ctx, err)
 		}
 		if !certified.CanReuseDescriptors(active) ||
-			vertexReplacement != nil && !certified.CanReuseVertexReplacementDescriptors(active) {
+			(vertexReplacement != nil || edgeInsertion != nil) && !certified.CanReuseVertexReplacementDescriptors(active) {
 			return nil
 		}
-		reuse := &receiptGraphReuse{base: certified, vertexReplacement: vertexReplacement}
+		reuse := &receiptGraphReuse{base: certified, vertexReplacement: vertexReplacement, edgeInsertion: edgeInsertion}
 		if len(counts) != 0 {
 			appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), rows.Recovery(staged), counts, at)
 			if err != nil || appends == nil {
@@ -770,7 +778,7 @@ func (s *Executor) reusableReceiptGraph(
 	return reused, nil
 }
 
-func (s *Executor) vertexReplacementProbeError(ctx context.Context, err error) error {
+func (s *Executor) snapshotShapeProbeError(ctx context.Context, err error) error {
 	if errors.Is(err, graphstore.ErrInvalidRow) && !errors.Is(err, tarp.ErrUnhealthy) &&
 		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		// The optional comparison can encounter malformed active

@@ -1004,3 +1004,155 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 		t.Fatal("exact new selection did not retire the derived floor's mirror")
 	}
 }
+
+func TestWholeStateInstallPublishesSnapshotEdgeInsertionOnce(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	id := graphstore.SourceID{ContribID: [24]byte{1}}
+	source := graphstore.Source{Weight: 7, HLC: hlc.Timestamp{WallNs: 1}}
+	seed := func(gen uint64, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{Value: "tail"}),
+			rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{Value: "head"}),
+			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
+		)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error { return seed(gen, w) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	live := NewGraphCacheWithStaging[string, string](0)
+	if err := live.RestoreStorage(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	descriptors := live.edges
+	stats := live.CausalMetadataStats()
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		return errors.Join(seed(gen, w), rows.PutEdge(w, gen, key, graphstore.Edge{}),
+			rows.ReplaceSource(w, gen, key, id, nil, &source))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var insertion *graphstore.SnapshotEdgeInsertion[string]
+	var base *ColdVertexSnapshotBase
+	if err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
+		var err error
+		insertion, err = rows.CompareSnapshotEdgeInsertion(ctx, active.Rows(), staged, time.Now())
+		if err != nil || insertion == nil {
+			t.Fatalf("sealed Edge insertion = %v/%v", insertion, err)
+		}
+		base, err = live.CertifyColdVertexSnapshotBase(ctx, rows, active)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	config := live.NewStorageSnapshotCandidate()
+	begin := func() *WholeStateInstall[string, string] {
+		t.Helper()
+		stage, err := live.BeginSnapshotEdgeInsertionStorageGenerationInstall(config, base, insertion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stage
+	}
+	unselected := func() {
+		t.Helper()
+		if live.edges.bucket(key.Tail, key.Head) != nil {
+			t.Fatal("unselected Edge owns a bucket")
+		}
+		for _, endpoint := range []string{key.Tail, key.Head} {
+			if _, found := live.dict.lookup(endpoint); found {
+				t.Fatal("unselected Edge owns a dictionary ID")
+			}
+		}
+	}
+	stage := begin()
+	defer stage.Abort()
+	stage.Commit()
+	unselected()
+	stage = begin()
+	defer stage.Abort()
+	denied := errors.New("test: deny Edge insertion selector")
+	err = target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error {
+		unselected()
+		return denied
+	})
+	stage.Abort()
+	if !errors.Is(err, denied) {
+		t.Fatalf("selector refusal = %v", err)
+	}
+	unselected()
+	if err := db.WithReadView(func(active *graphstore.ReadView) error {
+		if active.Generation != old.Generation || active.Revision != old.Revision {
+			t.Fatal("selector refusal advanced the predecessor")
+		}
+		return rows.VerifyNoEdgeRows(ctx, active.Snapshot, active.Generation, key)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stage = begin()
+	defer stage.Abort()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	stage.CommitStorageGeneration()
+	stage.CommitStorageGeneration()
+	if live.edges != descriptors || live.EdgeCount() != 1 || live.CausalMetadataStats() != stats {
+		t.Fatalf("selected Edge counters = %d/%+v; old causal stats %+v", live.EdgeCount(), live.CausalMetadataStats(), stats)
+	}
+	if weight, visible := live.GetWeight(key.Tail, key.Head); !visible || weight != source.Weight {
+		t.Fatalf("selected Edge = %v/%t", weight, visible)
+	}
+	if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, key); err != nil {
+		t.Fatal(err)
+	}
+	oracle := NewGraphCacheWithStaging[string, string](0)
+	if err := db.WithReadView(func(active *graphstore.ReadView) error {
+		tail, err := rows.GetTopologyDegree(active.Snapshot, active.Generation, key.Tail)
+		if err != nil || tail != (graphstore.TopologyDegree{Out: 1}) {
+			t.Fatalf("selected outgoing degree = %+v/%v", tail, err)
+		}
+		head, err := rows.GetTopologyDegree(active.Snapshot, active.Generation, key.Head)
+		if err != nil || head != (graphstore.TopologyDegree{In: 1}) {
+			t.Fatalf("selected incoming degree = %+v/%v", head, err)
+		}
+		return oracle.RestoreStorage(ctx, rows, active)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if weight, visible := oracle.GetWeight(key.Tail, key.Head); !visible || weight != source.Weight || oracle.EdgeCount() != live.EdgeCount() {
+		t.Fatalf("detached restore does not match the installed Edge: %v/%t", weight, visible)
+	}
+}

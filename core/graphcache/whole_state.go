@@ -20,7 +20,7 @@ type WholeStateInstall[S comparable, T any] struct {
 	reuseStorageProjection     bool
 	materializedVertexBarriers bool
 	finishSourceFolds          func(bool)
-	commitVertexDescriptors    func()
+	commitDescriptors          func()
 	closed                     bool
 }
 
@@ -125,7 +125,7 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 		}
 	}
 	if renew != nil || additions != nil {
-		stage.commitVertexDescriptors = func() {
+		stage.commitDescriptors = func() {
 			if renew != nil {
 				renew()
 			}
@@ -138,6 +138,50 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 				}
 			}
 		}
+	}
+	return stage, nil
+}
+
+// BeginSnapshotEdgeInsertionStorageGenerationInstall retains the existing
+// projection through selection. The owner uses insertion and base from
+// the same reserved cut and publishes only that hidden generation.
+func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionStorageGenerationInstall(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, insertion *graphstore.SnapshotEdgeInsertion[S],
+) (*WholeStateInstall[S, T], error) {
+	if insertion == nil || base == nil || !base.reuseVertexReplacementDescriptors {
+		return nil, errors.New("graphcache: missing Snapshot Edge insertion")
+	}
+	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !c.hasReusableVertexStorageLocked() {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	key, id, fold := insertion.Descriptor()
+	contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id.ContribID}
+	_, retained := c.edgeContributionTombstones[contribution]
+	if c.edges.bucket(key.Tail, key.Head) != nil || c.edgeHasFloorsLocked(key) || retained {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	for _, endpoint := range [...]S{key.Tail, key.Head} {
+		_, expiration, present, cold := c.vertices.PeekResident(endpoint)
+		if !present || !cold || !expiration.IsZero() {
+			stage.Abort()
+			return nil, graphstore.ErrGenerationChanged
+		}
+	}
+	bucket := projectStoredBucket(graphstore.Edge{}, fold)
+	if bucket == nil {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	stage.commitDescriptors = func() {
+		c.edges.mu.Lock()
+		defer c.edges.mu.Unlock()
+		c.installRecoveredBucket(key, bucket)
 	}
 	return stage, nil
 }
@@ -327,7 +371,7 @@ func (s *WholeStateInstall[S, T]) Commit() {
 	if s == nil || s.closed {
 		return
 	}
-	if s.finishSourceFolds != nil || s.commitVertexDescriptors != nil {
+	if s.finishSourceFolds != nil || s.commitDescriptors != nil {
 		// Reused descriptors must follow the durable selector.
 		s.Abort()
 		return
@@ -352,9 +396,9 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 		s.finishSourceFolds(true)
 		s.finishSourceFolds = nil
 	}
-	if s.commitVertexDescriptors != nil {
-		s.commitVertexDescriptors()
-		s.commitVertexDescriptors = nil
+	if s.commitDescriptors != nil {
+		s.commitDescriptors()
+		s.commitDescriptors = nil
 	}
 	if s.reuseStorageProjection {
 		s.cache.resetStorageGenerationMaintenanceLocked()
@@ -375,7 +419,7 @@ func (s *WholeStateInstall[S, T]) Abort() {
 		s.finishSourceFolds(false)
 		s.finishSourceFolds = nil
 	}
-	s.commitVertexDescriptors = nil
+	s.commitDescriptors = nil
 	if !s.reuseStorageProjection {
 		s.cache.installWholeStateLocked(s.previous)
 	}
