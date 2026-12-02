@@ -7492,6 +7492,10 @@ func TestDurableReceiptSnapshotSignedWireReusesEquivalentGraph(t *testing.T) {
 	testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{})
 }
 
+func TestDurableReceiptSnapshotSignedWireInheritsVertexExpiryWatermark(t *testing.T) {
+	testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{reclaimVertex: true})
+}
+
 func TestDurableReceiptSnapshotSignedWireAppendedSourceProjection(t *testing.T) {
 	t.Run("permanent", func(t *testing.T) {
 		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{appendSources: true})
@@ -7589,6 +7593,7 @@ type receiptSnapshotGraphChange struct {
 	replaceVertex, changeExpiration bool
 	isolatedReplacement             bool
 	addVertex, deleteVertex         bool
+	reclaimVertex                   bool
 	addEdge                         bool
 	multiEdgeSources, mixedTopology bool
 	resetCount                      int
@@ -7602,6 +7607,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	const namespace, resident = "namespaced-v1", "equivalent-receipt-resident"
 	const addedKey, addedValue = "isolated-receipt-vertex", "new isolated receipt Vertex"
 	const deletedKey = "retired-receipt-vertex"
+	const reclaimedKey = "locally-expired-receipt-vertex"
 	const edgeEndpoint, thirdEndpoint = "new-protected-edge-endpoint", "third-protected-edge-endpoint"
 	now := time.Now().UTC()
 	observed, clockID := now.Add(2*time.Second), new(byte)
@@ -7683,6 +7689,14 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	}
 	const replacedValue = "replaced receipt Vertex"
 	vertices := []*pb.Vertex{{Key: resident, Value: &pb.Vertex_String_{String_: resident}, Expiration: expiration}}
+	var reclaimedDeadline time.Time
+	if change.reclaimVertex {
+		reclaimedDeadline = time.Now().Add(4 * time.Second)
+		vertices = append(vertices, &pb.Vertex{
+			Key: reclaimedKey, Value: &pb.Vertex_String_{String_: reclaimedKey},
+			Expiration: timestamppb.New(reclaimedDeadline),
+		})
+	}
 	if change.deleteVertex {
 		vertices = append(vertices, &pb.Vertex{Key: deletedKey, Value: &pb.Vertex_String_{String_: deletedKey}, Expiration: expiration})
 	}
@@ -7798,7 +7812,13 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			t.Fatalf("initial established Edge = %v", got)
 		}
 	}
+	if change.reclaimVertex && !waitForVertex(t, target.runtime.GraphCache(), "data:"+reclaimedKey, 4*time.Second) {
+		t.Fatal("initial signed Subscribe did not deliver the expiring Vertex")
+	}
 	stopSeed()
+	if change.reclaimVertex {
+		reclaimReceiptSnapshotSeedVertex(t, ctx, reclaimedDeadline, source.runtime, target.runtime)
+	}
 	before, ok := f.lastSeq(1)
 	if !ok || target.server.svc.LocalSeq(configs[0].NodeID) != 1 {
 		t.Fatal("receiver did not commit the initial relay and origin")
@@ -7861,6 +7881,16 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	checkReclaimed := func(view *graphstore.ReadView) {
+		t.Helper()
+		watermark, err := graphstore.VertexExpiryWatermark(ctx, view.Snapshot, view.Generation)
+		if err != nil || !watermark.Equal(reclaimedDeadline) {
+			t.Fatalf("generation %d expiry watermark = %v/%v, want %v", view.Generation, watermark, err, reclaimedDeadline)
+		}
+		if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, "data:"+reclaimedKey); err != nil || found {
+			t.Fatalf("generation %d retained the reclaimed Vertex: %t/%v", view.Generation, found, err)
+		}
 	}
 	checkSources := func(view *graphstore.ReadView, original bool) {
 		t.Helper()
@@ -7958,6 +7988,10 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		return got
 	}
 	if err := source.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		if change.reclaimVertex {
+			checkReclaimed(old)
+			checkReclaimed(view)
+		}
 		equal, err := old.Rows().EqualGraph(ctx, view.Rows())
 		if err != nil || equal != (!change.appendSources && !change.replaceVertex && !change.addVertex && !change.deleteVertex && !change.addEdge && len(resetKeys) == 0) {
 			t.Fatalf("sender Graph byte equality = %t/%v under %+v", equal, err, change)
@@ -8113,6 +8147,9 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	} else if len(backup) != 1 {
 		t.Fatalf("pinned Backup gained rows: %v", backup)
 	}
+	if change.reclaimVertex {
+		checkReclaimed(old)
+	}
 	if newEndpoint := receiptProtocolCapability(t, target).GetEndpoint(); proto.Equal(newEndpoint, oldEndpoint) {
 		t.Fatal("native Graph selector did not rotate the receipt endpoint")
 	}
@@ -8133,6 +8170,14 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		}
 		if got := wire.server.svc.LocalSeq(sourceOrigin); got != cutoff {
 			t.Fatalf("installed source frontier = %d, want %d", got, cutoff)
+		}
+		if change.reclaimVertex {
+			if err := wire.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				checkReclaimed(view)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if change.deleteVertex {
 			if _, err := wire.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: deletedKey})); connect.CodeOf(err) != connect.CodeNotFound {
@@ -8302,4 +8347,41 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		}
 	})
 	check(mountReceiptProtocolWireRuntime(t, reopened, config, provider.NetConfig{}, time.Hour, provider.ReceiptModeRestart))
+}
+
+// Let ordinary online GC reclaim the replicated seed on each peer without
+// letting a GC tick race the later signed Snapshot selection.
+func reclaimReceiptSnapshotSeedVertex(t *testing.T, ctx context.Context, deadline time.Time, runtimes ...*service.ServingRuntime) {
+	t.Helper()
+	gc, cancel := context.WithTimeout(ctx, 8*time.Second)
+	var watchers sync.WaitGroup
+	defer func() {
+		cancel()
+		watchers.Wait()
+	}()
+	for _, runtime := range runtimes {
+		watchers.Go(func() { runtime.GraphCache().Watch(gc, 20*time.Millisecond) })
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for _, runtime := range runtimes {
+		for {
+			var expired bool
+			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				watermark, err := graphstore.VertexExpiryWatermark(gc, view.Snapshot, view.Generation)
+				expired = watermark.Equal(deadline)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if expired {
+				break
+			}
+			select {
+			case <-ticker.C:
+			case <-gc.Done():
+				t.Fatalf("ordinary GC did not reclaim the receipt Snapshot seed: %v", gc.Err())
+			}
+		}
+	}
 }

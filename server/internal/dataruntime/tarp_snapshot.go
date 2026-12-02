@@ -644,6 +644,11 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if graph == nil || at.IsZero() {
 			return nil, errors.New("service: incomplete prepared receipt graph")
 		}
+		// Physical expiry is a receiver-local Search floor outside the wire
+		// Graph. Carry it into the staged cut before comparing raw rows.
+		if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
+			return nil, receiptBaselineGraphStageError(ctx, err)
+		}
 		reusedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at, item.capture.GraphSource != nil)
 		if err != nil {
 			return nil, err
@@ -824,16 +829,20 @@ func (s *Executor) reusableReceiptGraph(
 		reused = reuse
 		return nil
 	})
-	if err == graphstore.ErrGenerationChanged {
-		if canceled := ctx.Err(); canceled != nil {
-			return nil, canceled
-		}
-		return nil, errReceiptBaselineInstallDrift
-	}
 	if err != nil {
-		return nil, err
+		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
 	return reused, nil
+}
+
+func receiptBaselineGraphStageError(ctx context.Context, err error) error {
+	if err != graphstore.ErrGenerationChanged {
+		return err
+	}
+	if canceled := ctx.Err(); canceled != nil {
+		return canceled
+	}
+	return errReceiptBaselineInstallDrift
 }
 
 func (s *Executor) snapshotShapeProbeError(ctx context.Context, err error) error {
