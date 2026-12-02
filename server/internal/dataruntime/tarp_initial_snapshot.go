@@ -150,15 +150,16 @@ func (i *initialTarpGraphSnapshot) replay(
 // canReuseProjection checks the clean projection proof against the reserved
 // base. The digest pass must still compare the Graph and the selector must
 // check the original active revision after preparation.
-func (i *initialTarpGraphSnapshot) canReuseProjection(ctx context.Context) (bool, error) {
+func (i *initialTarpGraphSnapshot) canReuseProjection(ctx context.Context) (bool, *graphcache.CoveredSnapshotAddReuse, error) {
 	if i.graph != nil || !i.allowDescriptorReuse || i.coldBase == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	base, err := i.target.PinBase(ctx)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
-	return i.coldBase.CanReuseDescriptors(base), base.Close()
+	covered := i.coldBase.CoveredAddReuse(base)
+	return covered != nil || i.coldBase.CanReuseDescriptors(base), covered, base.Close()
 }
 
 // InstallInitialGraphSnapshot stages an eligible sealed image directly when

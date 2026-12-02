@@ -2486,3 +2486,247 @@ func TestTarpGraphSnapshotPreservesReclaimedVertexExpiryWatermark(t *testing.T) 
 		})
 	}
 }
+
+func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
+	for _, changedGraph := range []bool{false, true} {
+		t.Run(fmt.Sprintf("changed=%t", changedGraph), func(t *testing.T) {
+			ctx := t.Context()
+			sourceID, targetID, seedID, ownerID := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}, hlc.NodeID{4}
+			open := func(dir string, id hlc.NodeID) *ServingRuntime {
+				t.Helper()
+				g := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+				rt, err := OpenGraphDatabase(ctx, dir, id, g, mutationlog.Options{Capacity: 16}, keyspace.Version)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = rt.Close() })
+				return rt
+			}
+			dir := t.TempDir()
+			target, source := open(dir, targetID), open(t.TempDir(), sourceID)
+			receiver := target.Executor()
+			key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+			now := target.clock.Now().WallNs
+			peer := func(id hlc.NodeID, seq uint64, wall int64, op *pb.MutationOp) *pb.Mutation {
+				return &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: id[:], Seq: seq, Hlc: newHLC(wall, id), Op: op}
+			}
+			put := func(keys ...string) *pb.MutationOp {
+				vertices := make([]*pb.Vertex, 0, len(keys))
+				for _, k := range keys {
+					vertices = append(vertices, &pb.Vertex{Key: k})
+				}
+				return &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}}
+			}
+			const large = 1 << 30
+			baseID, later, earlier := graphcache.ContribID{0xb1}, graphcache.ContribID{0xa2}, graphcache.ContribID{0xa0}
+			edge := func(weight float32) *pb.Edge { return &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: weight} }
+			seed := peer(seedID, 2, now+2, &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{
+				AddEdge: &pb.AddEdgeRequest{Edge: edge(large), ContribId: baseID[:]},
+			}})
+			for _, executor := range []*Executor{receiver, source.Executor()} {
+				if err := executor.ApplyMutation(ctx, peer(seedID, 1, now+1, put(key.Tail, key.Head))); err != nil {
+					t.Fatal(err)
+				}
+				if err := executor.ApplyMutation(ctx, seed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			batch := peer(ownerID, 1, now+3, &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdges{
+				AddEdges: &pb.AddEdgesRequest{Edges: []*pb.Edge{edge(-large + 64), edge(100)}, ContribIds: [][]byte{later[:], earlier[:]}},
+			}})
+			if err := source.Executor().ApplyMutation(ctx, batch); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.tarp.ensureTarpSearchSource(ctx); err != nil {
+				t.Fatal(err)
+			}
+			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("test: Add not durable")}
+			restore := rejectStoredAddStage(t, target, []graphcache.EdgeAddOutcome{
+				{Accepted: true, Effective: 64}, {Accepted: true, Effective: 192},
+			}, rejected)
+			err := receiver.ApplyMutation(ctx, batch)
+			restore()
+			if !errors.Is(err, rejected) || receiver.LocalSeq(ownerID) != 0 || receiver.publicationFaultCount != 1 {
+				t.Fatalf("failed Add = %v, origin=%d faults=%d", err, receiver.LocalSeq(ownerID), receiver.publicationFaultCount)
+			}
+			pending := receiver.pendingMutations[ownerID][1]
+			if pending == nil || !pending.applied || !pending.faulted {
+				t.Fatal("definite rejection lost the applied Add owner")
+			}
+			wantApplied := func(rt *ServingRuntime) {
+				t.Helper()
+				graph := rt.graph.SnapshotReplication().Graph
+				if len(graph.Edges) != 1 || len(graph.Edges[0].Contributions) != 3 || rt.graph.StorageError() != nil {
+					t.Fatalf("live reader could not stream selected Sources: %+v, %v", graph.Edges, rt.graph.StorageError())
+				}
+				if weight, ok := rt.graph.GetWeight(key.Tail, key.Head); !ok || math.Float32bits(weight) != math.Float32bits(192) {
+					t.Fatalf("live fold = %g/%t, want 192", weight, ok)
+				}
+			}
+			wantApplied(target)
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := target.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+			last, _ := target.log.LastSeq()
+			oldSearch, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertNoAdds := func(view *graphstore.ReadView) {
+				t.Helper()
+				for _, id := range [...]graphcache.ContribID{earlier, later} {
+					if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: id}); err != nil || found {
+						t.Fatalf("predecessor contains owner Source %v: %t/%v", id, found, err)
+					}
+				}
+			}
+			assertNoAdds(old)
+			if changedGraph {
+				if err := source.Executor().ApplyMutation(ctx, peer(ownerID, 2, now+4, put("data:changed"))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sink := new(snapshotFrameSink)
+			if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+				RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: keyspace.Version,
+			}, sink); err != nil {
+				t.Fatal(err)
+			}
+
+			if !changedGraph {
+				func() {
+					header := sink.frames[0].GetHeader()
+					initial := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, header: header}
+					owners, covered := receiver.coveredSnapshotAddRepairs(initial.coversPendingAdd)
+					if !covered || len(owners) != 2 {
+						t.Fatalf("complete owner proof = %t/%d", covered, len(owners))
+					}
+					initial.pendingAdds = owners
+					if err := initial.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil {
+						t.Fatal(err)
+					}
+					revoked := errors.New("test: final selector authority revoked")
+					finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error {
+						if receiver.snapshotGenerationAttempted {
+							return revoked
+						}
+						return nil
+					}, initial)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = finish(false) }()
+					defer initial.target.Abort()
+					defer func() {
+						if err := initial.vertexMerge.Close(); err != nil {
+							t.Error(err)
+						}
+					}()
+					if err := initial.vertexMerge.Seed(target.graph); err != nil {
+						t.Fatal(err)
+					}
+					if err := initial.vertexMerge.Finish(); err != nil {
+						t.Fatal(err)
+					}
+					if eligible, begin, err := initial.canReuseProjection(ctx); err != nil || !eligible || begin == nil {
+						t.Fatalf("refusal fixture did not reach covered reuse: %t/%v", eligible, err)
+					}
+					if err := receiver.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), hlcFromProto(header.GetCutoffHlc())); err != nil {
+						t.Fatal(err)
+					}
+					if err := finish(true); !errors.Is(err, revoked) {
+						t.Fatalf("selector refusal = %v", err)
+					}
+				}()
+				if receiver.LocalSeq(ownerID) != 0 || receiver.pendingMutations[ownerID][1] != pending ||
+					receiver.publicationFaultCount != 2 || !receiver.SnapshotRepairRequired() {
+					t.Fatal("selector refusal released the owner or advanced its frontier")
+				}
+				if err := target.GraphStore().WithReadView(func(current *graphstore.ReadView) error {
+					if current.Generation != old.Generation || current.Revision != old.Revision {
+						t.Fatal("selector refusal published the staged graph")
+					}
+					assertNoAdds(current)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wantApplied(target)
+			}
+			scratch, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(scratch, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var events bytes.Buffer
+			receiver.logger = slog.New(slog.NewTextHandler(&events, nil))
+			probe := &initialSnapshotTargetProbe{Executor: receiver}
+			installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe,
+				replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+			if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
+				t.Fatalf("covered wire install = %t/%v; %s", probe.installed, err, &events)
+			}
+			if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", !changedGraph)) {
+				t.Fatalf("wrong descriptor route: %s", &events)
+			}
+			wantSeq := uint64(1)
+			if changedGraph {
+				wantSeq = 2
+			}
+			checkSelected := func(rt *ServingRuntime) {
+				t.Helper()
+				wantApplied(rt)
+				executor := rt.Executor()
+				if executor.LocalSeq(ownerID) != wantSeq || executor.publicationFaultCount != 0 || executor.pendingMutations[ownerID] != nil {
+					t.Fatal("selection did not acknowledge exactly the covered operation")
+				}
+				if tip, _ := rt.log.LastSeq(); tip != last+1 {
+					t.Fatalf("selected relay = %d, want %d", tip, last+1)
+				}
+				if err := rt.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+					if active.Generation == old.Generation {
+						t.Fatal("selector did not advance")
+					}
+					if _, err := readTarpSearchCut(ctx, active.Snapshot, active.Generation); !errors.Is(err, tarp.ErrNotFound) {
+						t.Fatalf("selected generation inherited Search epoch: %v", err)
+					}
+					return source.GraphStore().WithReadView(func(expected *graphstore.ReadView) error {
+						equal, err := active.Rows().EqualGraph(ctx, expected.Rows())
+						if err != nil || !equal {
+							t.Fatalf("selected physical Graph differs from sender: %t/%v", equal, err)
+						}
+						return nil
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkSelected(target)
+			assertNoAdds(old)
+			if got, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation); err != nil || got != oldSearch {
+				t.Fatalf("pinned predecessor Search cut = %+v/%v, want %+v", got, err, oldSearch)
+			}
+			if err := receiver.ApplyMutation(ctx, batch); err != nil {
+				t.Fatal(err)
+			}
+			if tip, _ := target.log.LastSeq(); tip != last+1 {
+				t.Fatal("covered Add retry advanced the relay")
+			}
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.Close(); err != nil {
+				t.Fatal(err)
+			}
+			checkSelected(open(dir, targetID))
+		})
+	}
+}

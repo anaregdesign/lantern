@@ -195,14 +195,21 @@ func (v GenerationRows) domainRecords(ctx context.Context, domain byte) iter.Seq
 // keys and their completion records. Generation IDs and service rows do not
 // contribute to this comparison.
 func (v GenerationRows) EqualGraph(ctx context.Context, other GenerationRows) (bool, error) {
-	return v.compareGraphRecords(ctx, other, nil)
+	return v.compareGraphRecords(ctx, other, nil, nil)
 }
 
 // VisitRecordsComparingGraph visits the same ordered Graph and service rows
 // as Records while comparing Graph rows with another cut. A difference ends
 // the comparison, but the visitor still receives every remaining record.
 func (v GenerationRows) VisitRecordsComparingGraph(ctx context.Context, other GenerationRows, visit func(tarp.Entry)) (bool, error) {
-	equal, err := v.compareGraphRecords(ctx, other, visit)
+	return v.VisitRecordsComparingGraphWithSourceInsertions(ctx, other, nil, visit)
+}
+
+// VisitRecordsComparingGraphWithSourceInsertions compares the staged Graph
+// with the other cut plus the exact supplied Source inserts. Hashing visitors
+// still see every physical record in their original order on a difference.
+func (v GenerationRows) VisitRecordsComparingGraphWithSourceInsertions(ctx context.Context, other GenerationRows, inserts *GraphSourceInsertions, visit func(tarp.Entry)) (bool, error) {
+	equal, err := v.compareGraphRecords(ctx, other, inserts, visit)
 	if err != nil {
 		return false, err
 	}
@@ -215,22 +222,35 @@ func (v GenerationRows) VisitRecordsComparingGraph(ctx context.Context, other Ge
 	return equal, ctx.Err()
 }
 
-func (v GenerationRows) compareGraphRecords(ctx context.Context, other GenerationRows, visit func(tarp.Entry)) (bool, error) {
+func (v GenerationRows) compareGraphRecords(ctx context.Context, other GenerationRows, inserts *GraphSourceInsertions, visit func(tarp.Entry)) (bool, error) {
 	next, stop := iter.Pull2(other.domainRecords(ctx, graphDomain))
 	defer stop()
-	const generationPrefixSize = 1 + 8
+	const prefixSize = 1 + 8
+	var right tarp.Entry
+	var loaded, more bool
+	var inserted int
 	equal := true
 	for left, err := range v.domainRecords(ctx, graphDomain) {
 		if err != nil {
 			return false, err
 		}
 		if equal {
-			right, err, more := next()
-			if err != nil {
-				return false, err
+			if !loaded {
+				right, err, more = next()
+				if err != nil {
+					return false, err
+				}
+				loaded = true
 			}
-			equal = more && bytes.Equal(left.Key[generationPrefixSize:], right.Key[generationPrefixSize:]) &&
-				bytes.Equal(left.Value, right.Value)
+			switch {
+			case more && bytes.Equal(left.Key[prefixSize:], right.Key[prefixSize:]):
+				equal = bytes.Equal(left.Value, right.Value)
+				loaded = false
+			case inserts != nil && inserted < inserts.count && (!more || bytes.Compare(left.Key[prefixSize:], right.Key[prefixSize:]) < 0) && inserts.matches(left):
+				inserted++
+			default:
+				equal = false
+			}
 			if !equal {
 				stop()
 				if visit == nil {
@@ -245,14 +265,18 @@ func (v GenerationRows) compareGraphRecords(ctx context.Context, other Generatio
 	if !equal {
 		return false, ctx.Err()
 	}
-	_, err, more := next()
-	if err != nil {
-		return false, err
+	if !loaded {
+		var err error
+		_, err, more = next()
+		if err != nil {
+			return false, err
+		}
 	}
-	if err := ctx.Err(); err != nil {
-		return false, err
+	want := 0
+	if inserts != nil {
+		want = inserts.count
 	}
-	return !more, nil
+	return !more && inserted == want, ctx.Err()
 }
 
 // VerifyGraphMetadata checks the generation builder's projection completion
