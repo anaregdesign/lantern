@@ -78,7 +78,8 @@ type StoredEdgeAddSnapshotSource[S comparable, T any] struct {
 	bucketIndex, rowIndex int
 }
 
-// WalkSnapshotSources visits exact Source inserts over preexisting buckets.
+// WalkSnapshotSources visits exact Source inserts. A new bucket is
+// eligible only as the owner's single permanent Source with a zero header.
 // The caller discards all witnesses on false, which can follow a visit.
 // It must still prove complete original request coverage and compare the
 // pending overlay with the pinned committed base.
@@ -87,7 +88,11 @@ func (o *StoredEdgeAddOwner[S, T]) WalkSnapshotSources(visit func(StoredEdgeAddS
 		return false
 	}
 	for bucketIndex, bucket := range o.buckets {
-		if bucket.sharedHeader || bucket.pruneDigest != nil || len(bucket.rows) == 0 {
+		if bucket.pruneDigest != nil || len(bucket.rows) == 0 {
+			return false
+		}
+		if bucket.sharedHeader && (len(o.buckets) != 1 || len(bucket.rows) != 1 ||
+			bucket.header != (graphstore.Edge{}) || !bucket.rows[0].Source.Expiration.IsZero()) {
 			return false
 		}
 		for rowIndex, row := range bucket.rows {
@@ -103,6 +108,12 @@ func (o *StoredEdgeAddOwner[S, T]) WalkSnapshotSources(visit func(StoredEdgeAddS
 	return true
 }
 
+// CreatesBucket reports that the Source needs its original zero Edge header.
+// Certifying the active base must separately prove the bucket is absent.
+func (s StoredEdgeAddSnapshotSource[S, T]) CreatesBucket() bool {
+	return s.owner.buckets[s.bucketIndex].sharedHeader
+}
+
 // Source returns the original graph identity, exact row and request position.
 func (s StoredEdgeAddSnapshotSource[S, T]) Source() (graphstore.EdgeKey[S], graphstore.SourceEntry, int) {
 	bucket := s.owner.buckets[s.bucketIndex]
@@ -114,6 +125,14 @@ func (s StoredEdgeAddSnapshotSource[S, T]) Source() (graphstore.EdgeKey[S], grap
 // Source cannot vouch for removing or replacing that header.
 func (s StoredEdgeAddSnapshotSource[S, T]) MatchesHeader(header graphstore.Edge) bool {
 	return s.owner.buckets[s.bucketIndex].header == header
+}
+
+func (s StoredEdgeAddSnapshotSource[S, T]) matchesPendingEdit(bucket *weight, edit storedEdgeAppendSource) bool {
+	_, source, index := s.Source()
+	change, found := bucket.changes[source.ID]
+	return s.owner.matches(edit) && edit.requestIndex == index && edit.ID == source.ID &&
+		edit.Source.Equal(source.Source) && edit.before == nil && found && !change.deleted &&
+		change.source.Equal(source.Source)
 }
 
 func (r *pendingStoredEdgeReader[S, T]) requiresOwnedStorage() bool {

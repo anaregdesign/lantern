@@ -127,6 +127,7 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 	if err != nil || !ordered {
 		return false, err
 	}
+	var matchedAdds, newBuckets int
 	for key, add := range adds {
 		if add.owner == nil || add.owner.cache != c || add.owner.storage != c.storage || view.Lineage() != add.owner.lineage {
 			return false, nil
@@ -135,8 +136,15 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 		if actualKey.Tail != key.Tail || actualKey.Head != key.Head || source.ID.ContribID != key.ContribID {
 			return false, nil
 		}
+		if add.CreatesBucket() {
+			matches, err := c.matchesSnapshotNewAddBucket(ctx, rows, view, actualKey, source, add)
+			if err != nil || !matches {
+				return false, err
+			}
+			newBuckets++
+			matchedAdds++
+		}
 	}
-	matchedAdds := 0
 	var edges int
 	for row, err := range recovery.Edges(ctx, time.Time{}) {
 		if err != nil {
@@ -161,7 +169,52 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 		}
 		edges++
 	}
-	return edges == c.edges.count() && matchedAdds == len(adds), nil
+	return edges+newBuckets == c.edges.count() && matchedAdds == len(adds), nil
+}
+
+// A new bucket accounts for one resident Edge absent from the active cut.
+// Require its sole overlay Source and an empty physical and causal preimage.
+func (c *GraphCache[S, T]) matchesSnapshotNewAddBucket(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
+	key graphstore.EdgeKey[S], source graphstore.SourceEntry, add StoredEdgeAddSnapshotSource[S, T],
+) (bool, error) {
+	bucket := c.edges.bucket(key.Tail, key.Head)
+	if bucket == nil {
+		return false, nil
+	}
+	bucket.mu.Lock()
+	defer bucket.mu.Unlock()
+	pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
+	if !ok || !bucket.cold || pending.base == nil || pending.base.store != c.storage || pending.base.key != key ||
+		pending.generation != view.Generation || pending.lineage != view.Lineage() || pending.revision > view.Revision ||
+		pending.reset != nil || pending.resetPending || pending.pruneExpired || pending.expiryOwner != nil ||
+		!pending.created || !pending.sharedHeader || !add.MatchesHeader(pending.header) ||
+		bucket.lastHLC != pending.header.HLC || bucket.lastOrdinal != pending.header.LastOrdinal ||
+		len(pending.sources) != 1 || len(bucket.changes) != 1 || !add.matchesPendingEdit(bucket, pending.sources[0]) {
+		return false, nil
+	}
+	var expected graph.EdgeSummary
+	expected.AddSource(source.Source.Weight, source.Source.Expiration, true)
+	if bucket.storedSummaryInvalid || bucket.fold.Count != expected.Count || !matchesStoredSummary(bucket.fold, expected) {
+		return false, nil
+	}
+	for _, endpoint := range [...]S{key.Tail, key.Head} {
+		meta, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, endpoint)
+		if err != nil || !found || !meta.Expiration.IsZero() {
+			return false, err
+		}
+	}
+	floor := graphstore.FloorKey[S]{Tail: key.Tail, Head: key.Head}
+	for _, kind := range [...]graphstore.FloorKind{graphstore.EdgeBarrier, graphstore.EdgeTombstone, graphstore.ContributionTombstone} {
+		floor.Kind = kind
+		if kind == graphstore.ContributionTombstone {
+			floor.ContribID = source.ID.ContribID
+		}
+		if _, found, err := rows.GetFloor(view.Snapshot, view.Generation, floor); err != nil || found {
+			return false, err
+		}
+	}
+	err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+	return err == nil, err
 }
 
 // The caller holds the bucket and graph locks. A trailing ordered suffix on
@@ -195,22 +248,13 @@ func (c *GraphCache[S, T]) matchesSnapshotAddBucket(ctx context.Context, rows *g
 			}
 		}
 		add, ok := adds[EdgeContributionKey[S]{Tail: row.Key.Tail, Head: row.Key.Head, ContribID: edit.ID.ContribID}]
-		if !ok || !add.owner.matches(edit) || !add.MatchesHeader(row.Edge) {
+		if !ok || add.CreatesBucket() || !add.MatchesHeader(row.Edge) || !add.matchesPendingEdit(bucket, edit) {
 			return false, nil
 		}
-		_, source, requestIndex := add.Source()
-		if edit.requestIndex != requestIndex {
-			return false, nil
-		}
-		change, found := bucket.changes[source.ID]
-		if edit.ID != source.ID || !edit.Source.Equal(source.Source) || edit.before != nil ||
-			!found || change.deleted || !change.source.Equal(source.Source) {
-			return false, nil
-		}
-		if _, found, err := rows.GetSource(view.Snapshot, view.Generation, row.Key, source.ID); err != nil || found {
+		if _, found, err := rows.GetSource(view.Snapshot, view.Generation, row.Key, edit.ID); err != nil || found {
 			return false, err
 		}
-		expected.AddSource(source.Source.Weight, source.Source.Expiration, true)
+		expected.AddSource(edit.Source.Weight, edit.Source.Expiration, true)
 	}
 	return bucket.fold.Count == expected.Count && (bucket.storedSummaryInvalid || matchesStoredSummary(bucket.fold, expected)), nil
 }

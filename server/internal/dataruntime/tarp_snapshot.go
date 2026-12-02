@@ -387,6 +387,20 @@ func verifySnapshotPendingSource(ctx context.Context, snap *tarp.Snapshot, gener
 	if !found {
 		return publicationGapError()
 	}
+	if owner.CreatesBucket() {
+		if !owner.MatchesHeader(header) {
+			return publicationGapError()
+		}
+		for _, endpoint := range [...]string{key.Tail, key.Head} {
+			meta, found, err := rows.GetVertexMetadata(snap, generation, endpoint)
+			if err != nil {
+				return err
+			}
+			if !found || !meta.Expiration.IsZero() {
+				return publicationGapError()
+			}
+		}
+	}
 	if !cache.IsLiveAt(want.Source.Expiration, at) {
 		if !owner.MatchesHeader(header) {
 			return publicationGapError()
