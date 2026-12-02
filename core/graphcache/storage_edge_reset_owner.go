@@ -176,8 +176,8 @@ func prepareStoredEdgeResetOwner[S comparable, T any](
 	owner.effect = storedEdgeResetEffect{header: owner.after.header, replacement: owner.after.reset,
 		dropThrough: reset.dropThrough, pruneThrough: applicationTime, requiresSurvivingSource: !reset.hasReplacement}
 	if !reset.hasReplacement {
-		// An existing survivor keeps the committed header. A terminal
-		// Delete instead changes its witness to complete bucket absence.
+		// A surviving Source keeps the committed header. A terminal
+		// effect instead needs a distinct floor to certify bucket absence.
 		for source, err := range base.store.rows.Sources(ctx, view.Snapshot, view.Generation, base.key) {
 			if err != nil {
 				return nil, err
@@ -186,14 +186,21 @@ func prepareStoredEdgeResetOwner[S comparable, T any](
 				return owner, nil
 			}
 		}
-		if err := ctx.Err(); err != nil || op != deleteWrite {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// Absence itself cannot identify this Delete. Require its distinct
-		// D4 postimage, even if another expired marker would admit it.
-		if owner.after.tombstone.ts != reset.dropThrough || !owner.after.tombstone.expiration.Equal(deadline) ||
-			before.tombstone.ts == reset.dropThrough && before.tombstone.expiration.Equal(deadline) {
-			return nil, nil
+		// Complete absence alone cannot identify the publication. Require
+		// a distinct D3 or D4 postimage of this original reset.
+		switch op {
+		case barrierWrite:
+			if before.barrier == owner.after.barrier {
+				return nil, nil
+			}
+		case deleteWrite:
+			if owner.after.tombstone.ts != reset.dropThrough || !owner.after.tombstone.expiration.Equal(deadline) ||
+				before.tombstone.ts == reset.dropThrough && before.tombstone.expiration.Equal(deadline) {
+				return nil, nil
+			}
 		}
 		owner.after.present = false
 		owner.after.header = graphstore.Edge{}
@@ -310,6 +317,42 @@ func (owners StoredEdgeResetBatch[S, T]) StoragePublished() {
 	}
 }
 
+// TryApplyStoredTerminalEdgePut owns a clean peer Put whose accepted D3
+// transition leaves no retained bucket. The serving owner holds its mutation
+// cut and must repair this exact owner on definite WAL refusal.
+func (c *GraphCache[S, T]) TryApplyStoredTerminalEdgePut(
+	ctx context.Context, item EdgeItem[S], stamp hlc.Timestamp,
+) (*StoredEdgeResetOwner[S, T], error) {
+	if stamp == (hlc.Timestamp{}) || item.DerivedAggregate || c.publicationGate == nil ||
+		!item.CausalBarrier && item.Expiration.IsZero() {
+		return nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.publicationGate.Lock()
+	defer c.publicationGate.Unlock()
+	now := c.applicationTime()
+	if putWriteAt(item.Expiration, item.CausalBarrier, now) != barrierWrite ||
+		c.storage == nil || c.storage.expectedGeneration != 0 || c.storage.graphSnapshotReplay {
+		return nil, nil
+	}
+	view, err := c.storedEdgeResetView()
+	if err != nil || view == nil {
+		return nil, err
+	}
+	key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
+	reset := storedReset{dropThrough: stamp, watermark: stamp}
+	plan, err := c.planStoredEdgeResetOverPending(ctx, view, key, reset, barrierWrite, now, time.Time{})
+	if err := errors.Join(err, ctx.Err(), view.Close()); err != nil {
+		return nil, err
+	}
+	if plan.reader == nil || !plan.reader.reset.effect.removeHeader || len(plan.reader.sources) != 0 {
+		return nil, nil
+	}
+	c.applyStoredEdgeResetPlan(plan)
+	return plan.reader.reset, nil
+}
+
 // TryApplyStoredEdgePutOverPending applies live and born-expired Puts to
 // distinct existing buckets when at least one has independently owned Adds.
 // All plans use one committed cut. A nil batch declines before application.
@@ -371,7 +414,8 @@ func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
 			reset.replacement = weightValue{value: item.Weight, expiration: item.Expiration, hlc: stamp}
 		}
 		plan, err := c.planStoredEdgeResetOverPending(ctx, view, key, reset, op, now, time.Time{})
-		if err != nil || plan.reader == nil {
+		if err != nil || plan.reader == nil || plan.reader.reset.effect.removeHeader {
+			// Terminal D3 is owned only by the clean singleton lane.
 			return nil, nil, errors.Join(err, view.Close())
 		}
 		hasPendingAdds = hasPendingAdds || len(plan.reader.sources) != 0
@@ -580,12 +624,12 @@ func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[
 	}
 	if plan.op == deleteWrite {
 		c.setEdgeTombstoneLocked(plan.key.Tail, plan.key.Head, plan.stamp, plan.deadline)
-		if next.reset.effect.removeHeader {
-			c.storage.retainDetachedReset(next.base.key, bucket)
-			c.deleteEdgeLocked(plan.key.Tail, plan.key.Head)
-		}
 	} else {
 		c.clearEdgeTombstoneLocked(plan.key.Tail, plan.key.Head)
+	}
+	if next.reset.effect.removeHeader {
+		c.storage.retainDetachedReset(next.base.key, bucket)
+		c.deleteEdgeLocked(plan.key.Tail, plan.key.Head)
 	}
 }
 
