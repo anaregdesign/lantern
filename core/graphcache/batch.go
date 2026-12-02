@@ -503,11 +503,13 @@ func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], 
 			item := items[i]
 			stored := c.putLocalVertexLockedAtMode(item.Key, item.Value, item.Expiration, applicationTime, false)
 			if useHLC {
+				coldClock := takeStoredVertexClock(before, item.Key)
 				if stored {
-					c.recordVertexHLCLocked(item.Key, ts)
+					c.recordVertexHLCWithKnownClockLocked(item.Key, ts, coldClock)
 					c.clearVertexCausalBarrierLocked(item.Key)
 				} else {
-					c.applyVertexCausalBarrierLocked(item.Key, ts)
+					c.recordVertexCausalBarrierWithIdentityLocked(item.Key, ts, coldClock)
+					c.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClock)
 				}
 				c.clearVertexTombstoneLocked(item.Key)
 			}
@@ -954,7 +956,7 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 		}
 		for _, i := range accepted {
 			item := items[i]
-			coldClocked := authorizeFinal != nil && before[item.Key].coldClocked
+			coldClocked := takeStoredVertexClock(before, item.Key)
 			if vertexItemLiveAt(item, applicationTime) {
 				c.upsertVertexStorageLocked(item.Key, item.Value, item.Expiration)
 				c.recordVertexHLCWithKnownClockLocked(item.Key, ts, coldClocked)
@@ -962,7 +964,7 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 			} else {
 				c.deleteVertexStoragePreindexedLocked(item.Key)
 				c.recordVertexCausalBarrierWithIdentityLocked(item.Key, ts, coldClocked)
-				c.clearVertexHLCLocked(item.Key)
+				c.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClocked)
 			}
 			c.clearVertexTombstoneLocked(item.Key)
 		}

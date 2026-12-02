@@ -55,7 +55,17 @@ func (c *GraphCache[S, T]) vertexPreimageReader(ctx context.Context, keys []S) v
 		if c.storage == nil {
 			return nil, errors.New("graphcache: committed Vertex planning requires bound storage")
 		}
-		return c.storedVertexPreimagesLocked(ctx, keys)
+		before, err := c.storedVertexPreimagesLocked(ctx, keys)
+		if err != nil {
+			return nil, err
+		}
+		for key, row := range before {
+			if c.hasStoredVertexClockLocked(key, row) {
+				row.coldClocked = true
+				before[key] = row
+			}
+		}
+		return before, nil
 	}
 }
 
@@ -63,8 +73,8 @@ type storedVertexBefore struct {
 	meta    graphstore.VertexMetadata
 	present bool
 
-	// An exact owned preimage may refer to a counted cold clock without
-	// requiring a resident watermark entry.
+	// A pinned preimage may refer to a counted cold clock without requiring
+	// a resident watermark entry.
 	ownerWritable bool
 	coldClocked   bool
 	barrier       graphstore.Floor
@@ -87,6 +97,24 @@ func (b storedVertexBefore) hasFloors() bool {
 // physical record is reclaimed.
 func (b storedVertexBefore) hasRetainedCausalState() bool {
 	return b.present && b.meta.HLC != (hlc.Timestamp{}) || b.hasFloors()
+}
+
+func (c *GraphCache[S, T]) hasStoredVertexClockLocked(key S, row storedVertexBefore) bool {
+	if !row.present || row.meta.HLC == (hlc.Timestamp{}) {
+		return false
+	}
+	_, expiry, present, cold := c.vertices.PeekResident(key)
+	return present && cold && expiry.Equal(row.meta.Expiration)
+}
+
+// An application can consume the prior clock only once. Later slots for the
+// same key use the preceding applied state.
+func takeStoredVertexClock[S comparable](before map[S]storedVertexBefore, key S) bool {
+	if before != nil && before[key].coldClocked {
+		delete(before, key)
+		return true
+	}
+	return false
 }
 
 // Read only the touched Vertex metadata and floors from one committed cut.

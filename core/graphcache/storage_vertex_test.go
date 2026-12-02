@@ -482,3 +482,112 @@ func TestOwnedPeerVertexPutsPlanAllSlotsFromPinnedPreimages(t *testing.T) {
 		t.Fatalf("barrier incorrectly counted existing cold identity: %+v, was %+v", stats, origStats)
 	}
 }
+
+func TestCommittedVertexMutationsTransferColdClockMembership(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	short, long := now.Add(time.Second), now.Add(time.Hour)
+	old, next, ahead := hlc.Timestamp{WallNs: 10}, hlc.Timestamp{WallNs: 20}, hlc.Timestamp{WallNs: 30}
+	original := map[string]graphstore.Vertex[string]{
+		"replace": {Value: "old", Expiration: long, HLC: old},
+		"renew":   {Value: "elapsed", Expiration: short, HLC: old},
+		"keep":    {Value: "newer", Expiration: long, HLC: ahead},
+		"barrier": {Value: "original", Expiration: long, HLC: old},
+		"delete":  {Value: "original", Expiration: long, HLC: old},
+		"zero":    {Value: "implicit", Expiration: long},
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for k, v := range original {
+			if err := rows.PutVertex(w, gen, k, v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	readGraph := func() *GraphCache[string, string] {
+		t.Helper()
+		c := NewGraphCacheWithStaging[string, string](0)
+		c.applicationClock = func() time.Time { return now }
+		view, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(c.RestoreStorage(ctx, rows, view), view.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := readGraph()
+	for k := range original {
+		delete(c.vertexHLC, k)
+	}
+	now = short
+	publish := func(wantCount int, selected ...string) {
+		t.Helper()
+		if stats := c.CausalMetadataStats(); stats.VertexEntries != wantCount {
+			t.Fatalf("after %q: causal identity count = %d, want %d", selected, stats.VertexEntries, wantCount)
+		}
+		keys := StorageKeys[string]{Vertices: selected}
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return c.StoreRows(ctx, rows, snap, w, gen, keys)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c.StoragePublished(keys)
+	}
+	outcomes, err := c.PutVerticesFromCommittedCut(ctx, []VertexItem[string, string]{
+		{Key: "keep", Value: "superseded", Expiration: long},
+		{Key: "replace", Value: "first", Expiration: long},
+		{Key: "replace", Value: "last", Expiration: long},
+		{Key: "zero", Value: "first clock", Expiration: long},
+	}, next, false, nil)
+	live := PutOutcomeAppliedAndLive
+	if err != nil || !slices.Equal(outcomes, []PutOutcome{PutOutcomeSuperseded, live, live, live}) {
+		t.Fatalf("ordinary outcomes = %v, %v", outcomes, err)
+	}
+	publish(6, "replace", "zero")
+
+	outcomes, err = c.PutVerticesFromCommittedCut(ctx, []VertexItem[string, string]{
+		{Key: "keep", Value: "condition not met", Expiration: long},
+		{Key: "renew", Value: "renewed at expiry", Expiration: long},
+		{Key: "renew", Value: "duplicate", Expiration: long},
+	}, next, true, nil)
+	if err != nil || !slices.Equal(outcomes, []PutOutcome{PutOutcomeConditionNotMet, live, PutOutcomeConditionNotMet}) {
+		t.Fatalf("ifAbsent outcomes = %v, %v", outcomes, err)
+	}
+	publish(6, "renew")
+
+	outcomes, err = c.ApplyVertexPutsFromCommittedCut(ctx, []VertexItem[string, string]{{Key: "barrier", CausalBarrier: true}}, next)
+	if err != nil || !slices.Equal(outcomes, []PutOutcome{PutOutcomeExpired}) {
+		t.Fatalf("replicated barrier outcomes = %v, %v", outcomes, err)
+	}
+	publish(6, "barrier")
+	deleted, err := c.DeleteVerticesFromCommittedCut(ctx, []string{"delete", "keep", "delete"}, next, long, true)
+	if err != nil || !slices.Equal(deleted, DeleteOutcomes{{Accepted: true, Existed: true}, {}, {Accepted: true}}) {
+		t.Fatalf("Delete outcomes = %v, %v", deleted, err)
+	}
+	publish(6, "delete")
+
+	reopened := readGraph()
+	stats, restoredStats := c.CausalMetadataStats(), reopened.CausalMetadataStats()
+	// The live deadline heap can retain a lazy entry for the duplicate
+	// Delete. Reopen reconstructs one entry per retained tombstone.
+	if stats.VertexEntries != restoredStats.VertexEntries || stats.VertexEntriesHighWater != restoredStats.VertexEntriesHighWater ||
+		!stats.OldestVertexRetentionDeadline.Equal(restoredStats.OldestVertexRetentionDeadline) {
+		t.Fatalf("applied causal accounting = %+v, reopened = %+v", stats, restoredStats)
+	}
+	if value, found, err := reopened.ReadVertex("replace"); err != nil || !found || value != "last" || reopened.vertexCausalBarriers["barrier"] != next || reopened.vertexTombstones["delete"].ts != next {
+		t.Fatalf("reopened live=%v/%t/%v barrier=%v D4=%v", value, found, err, reopened.vertexCausalBarriers["barrier"], reopened.vertexTombstones["delete"])
+	}
+}

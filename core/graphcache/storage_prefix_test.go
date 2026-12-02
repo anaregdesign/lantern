@@ -127,8 +127,11 @@ func TestStoredPrefixDeleteCapsLiveCandidatesBeforeCausalFiltering(t *testing.T)
 	if err := errors.Join(c.RestoreStorage(ctx, rows, view), view.Close()); err != nil {
 		t.Fatal(err)
 	}
-	// Leave only the durable causal floor to decide the first row.
+	// Leave only the durable floor to decide the first row and only the
+	// durable clock to account for the accepted second row.
 	delete(c.vertexCausalBarriers, first)
+	delete(c.vertexHLC, second)
+	c.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: 3})
 	preflight := func(keys []string) {
 		t.Helper()
 		if !slices.Equal(keys, []string{second}) {
@@ -154,6 +157,9 @@ func TestStoredPrefixDeleteCapsLiveCandidatesBeforeCausalFiltering(t *testing.T)
 	if err != nil || !slices.Equal(victims, []string{second}) {
 		t.Fatalf("prefix HLC victims = %q, %v", victims, err)
 	}
+	if stats := c.CausalMetadataStats(); stats.VertexEntries != 3 || stats.VertexRejected != 0 {
+		t.Fatalf("prefix tombstone counted the existing key as new: %+v", stats)
+	}
 	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 		return c.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Vertices: victims})
 	}); err != nil {
@@ -172,5 +178,18 @@ func TestStoredPrefixDeleteCapsLiveCandidatesBeforeCausalFiltering(t *testing.T)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	delete(c.vertexHLC, third)
+	victims, err = c.DeleteByPrefixFromCommittedCut(ctx, third, 1, incoming, time.Time{}, func(keys []string) error {
+		if !slices.Equal(keys, []string{third}) {
+			t.Fatalf("uncausal preflight victims = %q, want %q", keys, third)
+		}
+		return nil
+	})
+	if err != nil || !slices.Equal(victims, []string{third}) {
+		t.Fatalf("uncausal victims = %q, %v", victims, err)
+	}
+	if stats := c.CausalMetadataStats(); stats.VertexEntries != 2 || stats.VertexRejected != 0 {
+		t.Fatalf("no-D4 prefix Delete did not remove the cold causal identity: %+v", stats)
 	}
 }

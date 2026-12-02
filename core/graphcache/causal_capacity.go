@@ -458,7 +458,12 @@ func (c *GraphCache[S, T]) checkVertexCausalCapacityLocked(keys []S, before map[
 		}
 		requested++
 	}
-	if requested == 0 {
+	return c.checkVertexCausalIdentityGrowthLocked(requested)
+}
+
+func (c *GraphCache[S, T]) checkVertexCausalIdentityGrowthLocked(requested int) error {
+	limit := c.causalLimits.MaxVertexEntries
+	if requested == 0 || limit <= 0 {
 		return nil
 	}
 	current := c.vertexCausalIdentityCount
