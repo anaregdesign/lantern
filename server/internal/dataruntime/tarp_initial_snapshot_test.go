@@ -2893,12 +2893,13 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 
 func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) {
 	for _, tc := range []struct {
-		name                  string
-		changedVertex, revoke bool
+		name                            string
+		multiple, changedVertex, revoke bool
 	}{
 		{name: "exact Source insertion"},
-		{name: "final selector authority revoked", revoke: true},
-		{name: "mixed Graph change falls back", changedVertex: true},
+		{name: "two Sources in one existing bucket", multiple: true},
+		{name: "final selector authority revoked with two Sources", multiple: true, revoke: true},
+		{name: "mixed Graph change falls back", multiple: true, changedVertex: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -2935,13 +2936,11 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 				}}}
 			}
 			const large = 1 << 30
-			id := graphcache.ContribID{4}
-			winner := peer(winnerID, 1, 3, add(id, 100))
 			seed := []*pb.Mutation{
-				peer(seedID, 1, 1, put(key.Tail, key.Head)),
-				peer(seedID, 2, 2, add(graphcache.ContribID{1}, large)),
-				peer(seedID, 3, 4, add(graphcache.ContribID{2}, -large)),
-				peer(seedID, 4, 5, add(graphcache.ContribID{3}, 3)),
+				peer(seedID, 1, 10, put(key.Tail, key.Head)),
+				peer(seedID, 2, 20, add(graphcache.ContribID{1}, large)),
+				peer(seedID, 3, 40, add(graphcache.ContribID{2}, -large)),
+				peer(seedID, 4, 50, add(graphcache.ContribID{3}, 3)),
 			}
 			for _, executor := range []*Executor{source.Executor(), receiver} {
 				for _, mutation := range seed {
@@ -2950,13 +2949,28 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 					}
 				}
 			}
-			if err := source.Executor().ApplyMutation(ctx, winner); err != nil {
-				t.Fatal(err)
+			// The larger ID has the earlier HLC. Both new Sources belong
+			// between the old cancelling pair in the durable fold.
+			added := []graphcache.SnapshotContribution{
+				{ContribID: graphcache.ContribID{5}, HLC: hlc.Timestamp{WallNs: now + 30, NodeID: winnerID}, Weight: 100},
 			}
-			wantSeq := uint64(1)
+			wantFold := float32(131)
+			if tc.multiple {
+				added = append(added, graphcache.SnapshotContribution{
+					ContribID: graphcache.ContribID{4}, HLC: hlc.Timestamp{WallNs: now + 35, NodeID: winnerID}, Weight: 64,
+				})
+				wantFold = 259
+			}
+			for i, row := range added {
+				mutation := peer(winnerID, uint64(i+1), row.HLC.WallNs-now, add(row.ContribID, row.Weight))
+				if err := source.Executor().ApplyMutation(ctx, mutation); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantSeq := uint64(len(added))
 			if tc.changedVertex {
 				wantSeq++
-				if err := source.Executor().ApplyMutation(ctx, peer(winnerID, wantSeq, 6, put("data:new"))); err != nil {
+				if err := source.Executor().ApplyMutation(ctx, peer(winnerID, wantSeq, 60, put("data:new"))); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -2984,13 +2998,14 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			rawID := graphstore.SourceID{ContribID: [24]byte(id)}
-			stamp := hlcFromProto(winner.GetHlc())
 			assertOld := func() {
 				t.Helper()
-				absent, err := rows.SourceAbsentAtOrder(ctx, old.Snapshot, old.Generation, key, rawID, stamp)
-				if err != nil || !absent {
-					t.Fatalf("pinned predecessor/source = %t/%v", absent, err)
+				for _, row := range added {
+					rawID := graphstore.SourceID{ContribID: [24]byte(row.ContribID)}
+					absent, err := rows.SourceAbsentAtOrder(ctx, old.Snapshot, old.Generation, key, rawID, row.HLC)
+					if err != nil || !absent {
+						t.Fatalf("pinned predecessor Source %v absent = %t/%v", rawID, absent, err)
+					}
 				}
 				recovery := rows.Recovery(old.Rows())
 				header, found, err := recovery.GetEdge(key)
@@ -3013,14 +3028,29 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 			}
 			assertOld()
 			assertFold(target, 3)
-			// HLC order folds 2^30 + 100 - 2^30 + 3. Adding to
-			// the predecessor's cached fold would return 103.
-			assertFold(source, 131)
+			// The 64 rounds up after the earlier 100 rounds to 128.
+			// Reversing those two Sources would leave the fold at 131.
+			assertFold(source, wantFold)
 			sink := new(snapshotFrameSink)
 			if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{
 				RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: keyspace.Version,
 			}, sink); err != nil {
 				t.Fatal(err)
+			}
+			if tc.multiple {
+				var wireOrder []graphcache.ContribID
+				for _, frame := range sink.frames {
+					for _, source := range frame.GetEdge().GetContributions() {
+						for _, row := range added {
+							if bytes.Equal(source.GetContribId(), row.ContribID[:]) {
+								wireOrder = append(wireOrder, row.ContribID)
+							}
+						}
+					}
+				}
+				if !slices.Equal(wireOrder, []graphcache.ContribID{added[1].ContribID, added[0].ContribID}) {
+					t.Fatalf("wire must exercise reverse order of the two added HLCs, got %v", wireOrder)
+				}
 			}
 			if tc.revoke {
 				func() {
@@ -3052,7 +3082,12 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 						t.Fatal(err)
 					}
 					if err := initial.vertexMerge.Edge(key, true, func(yield func(graphcache.SnapshotContribution) error) error {
-						return yield(graphcache.SnapshotContribution{ContribID: id, HLC: stamp, Weight: 100})
+						for _, row := range slices.Backward(added) {
+							if err := yield(row); err != nil {
+								return err
+							}
+						}
+						return nil
 					}); err != nil {
 						t.Fatal(err)
 					}
@@ -3128,15 +3163,17 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 			}
 			checkSelected := func(rt *ServingRuntime) {
 				t.Helper()
-				assertFold(rt, 131)
+				assertFold(rt, wantFold)
 				graph := rt.graph.SnapshotReplication().Graph
-				if len(graph.Edges) != 1 || len(graph.Edges[0].Contributions) != 4 || rt.graph.StorageError() != nil {
+				if len(graph.Edges) != 1 || len(graph.Edges[0].Contributions) != 3+len(added) || rt.graph.StorageError() != nil {
 					t.Fatalf("active cold reader did not see all selected Sources: %+v/%v", graph.Edges, rt.graph.StorageError())
 				}
-				if !slices.ContainsFunc(graph.Edges[0].Contributions, func(c graphcache.SnapshotContribution) bool {
-					return c.ContribID == id && c.HLC == stamp && c.Weight == 100 && c.Expiration.IsZero()
-				}) {
-					t.Fatal("active cold reader lost the exact accepted Source")
+				for _, row := range added {
+					if !slices.ContainsFunc(graph.Edges[0].Contributions, func(c graphcache.SnapshotContribution) bool {
+						return c.ContribID == row.ContribID && c.HLC == row.HLC && c.Weight == row.Weight && c.Expiration.IsZero()
+					}) {
+						t.Fatalf("active cold reader lost exact Source %+v", row)
+					}
 				}
 				if seq := rt.Executor().LocalSeq(winnerID); seq != wantSeq {
 					t.Fatalf("selected origin frontier = %d, want %d", seq, wantSeq)

@@ -12,13 +12,14 @@ import (
 // This limit is only for descriptor reuse. The normal hidden writer and
 // detached projection still handle the complete admitted Snapshot.
 const (
-	maxSnapshotAddedBuckets = 512
+	maxSnapshotAddedSources = 512
 	maxSnapshotAddedBytes   = 4 << 20
 )
 
 type snapshotAddedSources[S comparable] struct {
-	rows  map[graphstore.EdgeKey[S]]graphstore.SourceEntry
-	bytes int
+	sources map[EdgeContributionKey[S]]graphstore.Source
+	counts  map[graphstore.EdgeKey[S]]int
+	bytes   int
 }
 
 func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S], row graphstore.SourceEntry, protectedExisting bool) {
@@ -26,17 +27,22 @@ func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S],
 	if plan == nil {
 		return
 	}
-	_, duplicate := plan.rows[key]
+	identity := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: row.ID.ContribID}
+	_, duplicate := plan.sources[identity]
+	// Charge logical endpoint bytes per Source even when several Sources
+	// share the same frame or Edge key.
 	cost := len(key.Tail) + len(key.Head)
 	if !protectedExisting || row.ID.IsReset() || !row.Source.Expiration.IsZero() || duplicate ||
-		len(plan.rows) == maxSnapshotAddedBuckets || cost > maxSnapshotAddedBytes-plan.bytes {
+		len(plan.sources) == maxSnapshotAddedSources || cost > maxSnapshotAddedBytes-plan.bytes {
 		s.addedSources = nil
 		return
 	}
-	if plan.rows == nil {
-		plan.rows = make(map[graphstore.EdgeKey[S]]graphstore.SourceEntry)
+	if plan.sources == nil {
+		plan.sources = make(map[EdgeContributionKey[S]]graphstore.Source)
+		plan.counts = make(map[graphstore.EdgeKey[S]]int)
 	}
-	plan.rows[key] = row
+	plan.sources[identity] = row.Source
+	plan.counts[key]++
 	plan.bytes += cost
 }
 
@@ -44,17 +50,17 @@ func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S],
 // replay. The complete Graph comparison must succeed before this witness can
 // prepare in-place changes to the serving graph.
 func (s *VertexGraphSnapshot[S, T]) AddedSourceInsertions() (*graphstore.GraphSourceInsertions, error) {
-	if !s.finished || s.failure != nil || s.addedSources == nil || len(s.addedSources.rows) == 0 {
+	plan := s.addedSources
+	if !s.finished || s.failure != nil || plan == nil || len(plan.sources) == 0 {
 		return nil, nil
 	}
-	added := s.addedSources.rows
-	keys := make([]graphstore.EdgeKey[S], 0, len(added))
-	for key := range added {
+	keys := make([]graphstore.EdgeKey[S], 0, len(plan.counts))
+	for key := range plan.counts {
 		keys = append(keys, key)
 	}
-	return s.rows.SourceInsertionsForEdges(s.target.ID(), keys, len(keys), func(key graphstore.EdgeKey[S], id [24]byte) (graphstore.Source, bool) {
-		row, found := added[key]
-		return row.Source, found && row.ID.ContribID == id
+	return s.rows.SourceInsertionsForEdges(s.target.ID(), keys, len(plan.sources), func(key graphstore.EdgeKey[S], id [24]byte) (graphstore.Source, bool) {
+		source, found := plan.sources[EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}]
+		return source, found
 	})
 }
 
@@ -64,6 +70,7 @@ type snapshotAddedSourceFold[S comparable] struct {
 	tailID, headID vertexID
 	header         graphstore.Edge
 	before, after  graph.EdgeSummary
+	insertions     int
 }
 
 // PrepareAddedSourceReuse reads only the affected committed buckets from
@@ -91,7 +98,7 @@ func (s *VertexGraphSnapshot[S, T]) PrepareAddedSourceReuse(c *GraphCache[S, T])
 			if err != nil {
 				return err
 			}
-			if fold.Count != proof.before.Count+1 || fold.Count != fold.Retained.Count || !fold.Earliest.IsZero() {
+			if fold.Count-proof.before.Count != proof.insertions || fold.Count != fold.Retained.Count || !fold.Earliest.IsZero() {
 				matches = false
 				return nil
 			}
@@ -114,10 +121,10 @@ func (s *VertexGraphSnapshot[S, T]) captureAddedSourceFolds(c *GraphCache[S, T])
 	if c.storage == nil || c.storage.db != s.target.Database() || !c.cleanAddedSourceBase(c.storage) {
 		return nil, nil
 	}
-	added := s.addedSources.rows
-	proofs := make([]snapshotAddedSourceFold[S], 0, len(added))
-	seen := make(map[*weight]struct{}, len(added))
-	for key := range added {
+	counts := s.addedSources.counts
+	proofs := make([]snapshotAddedSourceFold[S], 0, len(counts))
+	seen := make(map[*weight]struct{}, len(counts))
+	for key, inserts := range counts {
 		tail, head, resolved := c.edges.lookupIDs(key.Tail, key.Head)
 		w := c.edges.bucket(key.Tail, key.Head)
 		if !resolved || w == nil {
@@ -131,6 +138,7 @@ func (s *VertexGraphSnapshot[S, T]) captureAddedSourceFolds(c *GraphCache[S, T])
 		proof := snapshotAddedSourceFold[S]{
 			key: key, weight: w, tailID: tail, headID: head,
 			header: graphstore.Edge{HLC: w.lastHLC, LastOrdinal: w.lastOrdinal}, before: w.fold,
+			insertions: inserts,
 		}
 		valid := proof.matches()
 		w.mu.Unlock()
