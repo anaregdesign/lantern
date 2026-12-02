@@ -147,6 +147,8 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 		if err != nil {
 			return c.storage.fence(err)
 		}
+		c.releasePublishedVerticesLocked(keys.Vertices)
+		keys.Vertices = nil
 		c.StoragePublished(keys)
 		for _, effect := range expiredFloors {
 			c.installExpiryFloorLocked(effect)

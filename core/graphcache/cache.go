@@ -495,18 +495,7 @@ func (c *GraphCache[S, T]) AddEdgeWithExpirationContrib(tail, head S, w float32,
 
 // DeleteVertex removes the vertex (by key) and returns whether it was present.
 func (c *GraphCache[S, T]) DeleteVertex(key S) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.searchIndex != nil {
-		c.searchCommitMu.Lock()
-		defer c.searchCommitMu.Unlock()
-	}
-
-	deleted := c.deleteVertexLocked(key)
-	c.clearVertexCausalBarrierLocked(key)
-	c.clearVertexHLCLocked(key)
-	c.rebuildIncompleteSearchLocked()
-	return deleted
+	return c.DeleteVertices([]S{key}) != 0
 }
 
 // DeleteEdge removes the (tail, head) edge and returns whether it was present.

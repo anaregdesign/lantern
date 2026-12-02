@@ -1461,7 +1461,11 @@ func (s *Executor) DeleteVertices(ctx context.Context, in *pb.DeleteVerticesRequ
 			// origin — divergence. Local expiration is best-effort wall clock.
 			return s.deleteLocalVerticesHLCLocked(ctx, mutationOp, ts, tombExp, cut)
 		}
-		outcomes = s.mutations.DeleteVerticesOutcomes(in.GetKeys()).Existed()
+		rows, err := s.deleteVerticesWithoutTombstonesLocked(ctx, in.GetKeys())
+		if err != nil {
+			return nil, writeError(err)
+		}
+		outcomes = rows.Existed()
 		deleted, err := checkedDeleteOutcomes(outcomes, len(in.GetKeys()))
 		if err != nil {
 			return nil, err

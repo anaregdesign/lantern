@@ -130,14 +130,17 @@ func (s *storageResidency[S, T]) readColdVertex(snap *tarp.Snapshot, generation 
 	return vertex, nil
 }
 
-// StoragePublished drops the payloads in a freshly committed publication
-// without entering the aggregate graph lock, which a staged writer can own.
+// StoragePublished releases the exact rows committed by an unstaged
+// publisher. Staged writers acknowledge their Vertex slots while already
+// holding the graph lock and pass only the remaining Edge keys here.
 func (c *GraphCache[S, T]) StoragePublished(keys StorageKeys[S]) {
 	if c.storage == nil {
 		return
 	}
-	for _, key := range keys.Vertices {
-		c.vertices.ReleaseValue(key)
+	if len(keys.Vertices) != 0 {
+		c.mu.Lock()
+		c.releasePublishedVerticesLocked(keys.Vertices)
+		c.mu.Unlock()
 	}
 	releaseEdge := func(tail, head S) {
 		if w := c.edges.bucket(tail, head); w != nil {
@@ -153,6 +156,27 @@ func (c *GraphCache[S, T]) StoragePublished(keys StorageKeys[S]) {
 	}
 	for _, e := range keys.Contributions {
 		releaseEdge(e.Tail, e.Head)
+	}
+}
+
+func (c *GraphCache[S, T]) releasePublishedVerticesLocked(keys []S) {
+	before := len(c.vertexHLC)
+	for _, key := range keys {
+		c.releasePublishedVertexLocked(key)
+	}
+	c.compactPublishedVertexClocksLocked(before)
+}
+
+// The exact durable row retains the clock and owns its counted identity.
+func (c *GraphCache[S, T]) releasePublishedVertexLocked(key S) {
+	c.vertices.ReleaseValue(key)
+	delete(c.vertexHLC, key)
+}
+
+func (c *GraphCache[S, T]) compactPublishedVertexClocksLocked(before int) {
+	if len(c.vertexHLC) != before {
+		c.vertexHLCHighWater = max(c.vertexHLCHighWater, before)
+		c.shrinkVertexHLCLocked(before)
 	}
 }
 

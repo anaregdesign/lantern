@@ -114,7 +114,21 @@ func TestStorageVertexAcknowledgementDistinguishesCommitAndWAL(t *testing.T) {
 	}
 	put.StorageVerticesPublished(keys)
 	put.Commit()
-	if _, _, present, cold := c.vertices.PeekResident("new"); !present || !cold || c.vertexHLC["new"] != stamp {
-		t.Fatal("confirmed Put failed to release the exact accepted Vertex payload")
+	if _, _, present, cold := c.vertices.PeekResident("new"); !present || !cold || c.vertexHLC["new"] != (hlc.Timestamp{}) {
+		t.Fatal("confirmed Put failed to release the exact accepted Vertex payload and clock")
+	}
+	if !c.PutVertexWithExpirationHLC("ordinary", "stored directly", time.Time{}, stamp) {
+		t.Fatal("ordinary Put was not applied")
+	}
+	keys = StorageKeys[string]{Vertices: []string{"ordinary"}}
+	if err := publish(c, keys, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.StoragePublished(keys)
+	captured := vertexByKey(c.SnapshotVertices())
+	if captured["new"].HLC != stamp || captured["ordinary"].HLC != stamp ||
+		captured["item"].HLC != stamp || c.VertexHLCCount() != 1 ||
+		c.CausalMetadataStats().VertexEntries != 3 {
+		t.Fatalf("acknowledgements changed exact clocks or accounting: %+v, resident=%d", captured, c.VertexHLCCount())
 	}
 }

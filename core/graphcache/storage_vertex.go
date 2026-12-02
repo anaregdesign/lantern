@@ -488,7 +488,7 @@ func (c *GraphCache[S, T]) StorageLiveVertexPutPublished(key S, stamp hlc.Timest
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.matchesStoredLiveVertexPutLocked(key, stamp, expiration, matches) {
-		c.vertices.ReleaseValue(key)
+		c.releasePublishedVerticesLocked([]S{key})
 	}
 }
 

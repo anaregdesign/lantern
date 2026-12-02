@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"time"
@@ -698,23 +699,33 @@ func (c *GraphCache[S, T]) putEdgesWithExpiration(items []EdgeItem[S], outcomes 
 // search postings) are removed in one pass so a
 // large delete pays one acquisition per index instead of one per key (#738).
 func (c *GraphCache[S, T]) DeleteVertices(keys []S) int {
-	n, _ := c.deleteVertices(keys, false)
+	n, _, _ := c.deleteVertices(context.Background(), keys, false)
 	return n
 }
 
 // DeleteVerticesOutcomes preserves request order and reports the exact
 // per-item observation made under the same batch lock as DeleteVertices.
 func (c *GraphCache[S, T]) DeleteVerticesOutcomes(keys []S) DeleteOutcomes {
-	_, outcomes := c.deleteVertices(keys, true)
+	outcomes, _ := c.DeleteVerticesOutcomesContext(context.Background(), keys)
 	return outcomes
 }
 
-func (c *GraphCache[S, T]) deleteVertices(keys []S, withOutcomes bool) (int, DeleteOutcomes) {
+// DeleteVerticesOutcomesContext propagates a failed durable preimage read
+// before removing any slots.
+func (c *GraphCache[S, T]) DeleteVerticesOutcomesContext(ctx context.Context, keys []S) (DeleteOutcomes, error) {
+	_, outcomes, err := c.deleteVertices(ctx, keys, true)
+	return outcomes, err
+}
+
+func (c *GraphCache[S, T]) deleteVertices(ctx context.Context, keys []S, withOutcomes bool) (int, DeleteOutcomes, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
 	if len(keys) == 0 {
 		if withOutcomes {
-			return 0, DeleteOutcomes{}
+			return 0, DeleteOutcomes{}, nil
 		}
-		return 0, nil
+		return 0, nil, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -722,13 +733,18 @@ func (c *GraphCache[S, T]) deleteVertices(keys []S, withOutcomes bool) (int, Del
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
+	before, err := c.appliedVertexPreimagesLocked(ctx, keys)
+	if err != nil {
+		return 0, nil, err
+	}
 	n, outcomes := c.deleteVerticesLocked(keys, withOutcomes)
 	for _, key := range keys {
+		c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, before[key].coldClocked)
 		c.clearVertexCausalBarrierLocked(key)
-		c.clearVertexHLCLocked(key)
+		delete(before, key)
 	}
 	c.rebuildIncompleteSearchLocked()
-	return n, outcomes
+	return n, outcomes, nil
 }
 
 // DeleteEdges removes every supplied edge under a single write lock and

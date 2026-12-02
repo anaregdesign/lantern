@@ -76,6 +76,17 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 	return s.mutations.PutVerticesWithExpirationHLCOutcomes(items, ts), nil, nil
 }
 
+func (s *Executor) deleteVerticesWithoutTombstonesLocked(ctx context.Context, keys []string) (graphcache.DeleteOutcomes, error) {
+	graph := s.cleanStoredGraphLocked()
+	if graph == nil {
+		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	}
+	if graph != nil {
+		return graph.DeleteVerticesOutcomesContext(ctx, keys)
+	}
+	return s.mutations.DeleteVerticesOutcomes(keys), nil
+}
+
 func (s *Executor) deleteVertexBatchAtCut(ctx context.Context, keys []string, ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, error) {
 	if graph := s.cleanStoredGraphLocked(); graph != nil {
 		return graph.DeleteVerticesFromCommittedCut(context.Background(), keys, ts, expiration, local)
