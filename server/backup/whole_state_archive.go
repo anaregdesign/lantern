@@ -50,11 +50,12 @@ type wholeStateArchive struct {
 	// discards. The codec validates each graph payload but cannot prove that
 	// Graph, Receipts, and Origins came from one atomic publication cut; a
 	// producer and installer must establish that cut before serving.
-	Graph       []*pb.SnapshotResponse
-	graphSource dataruntime.ReceiptBaselineGraphSource
-	Receipts    mutationreceipt.Snapshot
-	Policy      mutationreceipt.Config
-	Origins     []dataruntime.OriginState
+	Graph          []*pb.SnapshotResponse
+	graphSource    dataruntime.ReceiptBaselineGraphSource
+	nativeIdentity bool
+	Receipts       mutationreceipt.Snapshot
+	Policy         mutationreceipt.Config
+	Origins        []dataruntime.OriginState
 }
 
 func wholeStateArchiveError(format string, args ...any) error {
@@ -81,7 +82,11 @@ func encodeWholeStateArchive(w io.Writer, a wholeStateArchive) error {
 
 func writeValidatedWholeStateArchive(ctx context.Context, w io.Writer, a wholeStateArchive) (int, error) {
 	var header bytes.Buffer
-	header.WriteString(wholeStateArchiveMagic)
+	if a.nativeIdentity {
+		header.WriteString("LANTNAT1")
+	} else {
+		header.WriteString(wholeStateArchiveMagic)
+	}
 	writeArchiveU16(&header, wholeStateArchiveVersion)
 	writeArchiveU16(&header, wholeStateArchiveReceipts)
 	writeArchiveU32(&header, 0)
@@ -210,12 +215,16 @@ func visitWholeStateArchiveRecords(ctx context.Context, a wholeStateArchive, vis
 		if err := writeGraphFrame(a.Graph[0]); err != nil {
 			return err
 		}
+		validateWire := validateArchiveGraphFrameWire
+		if a.nativeIdentity {
+			validateWire = validateReceiptSnapshotFrameWire
+		}
 		var count int
 		for raw, err := range a.graphSource.BodyRecords(ctx) {
 			if err != nil {
 				return err
 			}
-			if err := validateArchiveGraphFrameWire(raw); err != nil {
+			if err := validateWire(raw); err != nil {
 				return err
 			}
 			if err := visit(wholeStateGraphRecord, raw); err != nil {

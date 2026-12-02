@@ -167,6 +167,7 @@ type sealedReceiptGraph struct {
 	full            receiptSpoolSection
 	floors          map[graphstore.FloorKind]receiptSpoolSection
 	retainsDangling bool
+	hasSourceParts  bool
 	vertices        *receiptVertexIndex
 }
 

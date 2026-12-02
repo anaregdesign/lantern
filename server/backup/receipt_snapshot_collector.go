@@ -208,7 +208,7 @@ func (c *ReceiptSnapshotCollector) collect(
 
 	received := sha256.New()
 	floorWriters := make(map[graphstore.FloorKind]*receiptSpoolSectionWriter)
-	var retainsDangling bool
+	var retainsDangling, hasSourceParts bool
 	var (
 		frameCount         uint64
 		canonicalSpoolSize uint64
@@ -276,7 +276,8 @@ func (c *ReceiptSnapshotCollector) collect(
 			w.hash.Write(raw)
 		}
 		if edge := frame.GetEdge(); edge != nil {
-			retainsDangling = retainsDangling || frame.GetEdge().GetNoEndpointCreation()
+			retainsDangling = retainsDangling || edge.GetNoEndpointCreation()
+			hasSourceParts = hasSourceParts || edge.GetSourcePart() != 0
 		}
 		if header := frame.GetHeader(); header != nil && header.GetNamespaceFormat() == "" {
 			vertexIndex, err = newReceiptVertexIndex(c.config.TempDir, c.config.Limits)
@@ -315,6 +316,7 @@ func (c *ReceiptSnapshotCollector) collect(
 		full:            receiptSpoolSection{size: canonicalSpoolSize, frames: frameCount, digest: digest},
 		floors:          make(map[graphstore.FloorKind]receiptSpoolSection, len(floorWriters)),
 		retainsDangling: retainsDangling,
+		hasSourceParts:  hasSourceParts,
 		vertices:        vertexIndex,
 	}
 	for kind, writer := range floorWriters {

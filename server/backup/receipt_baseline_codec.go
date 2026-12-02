@@ -80,6 +80,12 @@ func (ReceiptBaselineCodec) DigestCombinedReceiptBaseline(
 	if err != nil {
 		return [32]byte{}, 0, err
 	}
+	// A chunked native cut has its own identity. Bind the verified
+	// parts and both receipt sections without constructing an archive
+	// or reassembling an Edge.
+	if source, ok := archive.graphSource.(*sealedReceiptGraph); ok && source.hasSourceParts {
+		archive.nativeIdentity = true
+	}
 	activeHash := sha256.New()
 	activeSize, err := writeValidatedWholeStateArchive(ctx, activeHash, archive)
 	if err != nil {
