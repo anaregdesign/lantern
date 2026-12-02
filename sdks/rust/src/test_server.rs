@@ -33,8 +33,26 @@ struct NativeFixture {
 // address without opening and releasing a competing reservation socket.
 struct StartupLog(tempfile::NamedTempFile);
 
+#[derive(Clone, Copy)]
+enum StartupListener {
+    Public,
+    Metrics,
+}
+
+impl StartupListener {
+    fn event(self) -> &'static str {
+        match self {
+            Self::Public => "lantern server starting",
+            Self::Metrics => "metrics server starting",
+        }
+    }
+}
+
 impl StartupLog {
-    fn bound_address(&self) -> Result<Option<SocketAddr>, Box<dyn Error>> {
+    fn bound_address(
+        &self,
+        listener: StartupListener,
+    ) -> Result<Option<SocketAddr>, Box<dyn Error>> {
         // Startup metadata is small; never scan an unbounded child log.
         let reader = BufReader::new(self.0.reopen()?.take(64 * 1024));
         for line in reader.lines() {
@@ -42,8 +60,7 @@ impl StartupLog {
             let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
                 continue;
             };
-            if event.get("msg").and_then(|value| value.as_str()) != Some("lantern server starting")
-            {
+            if event.get("msg").and_then(|value| value.as_str()) != Some(listener.event()) {
                 continue;
             }
             let address: SocketAddr = event
@@ -53,6 +70,9 @@ impl StartupLog {
                 .parse()?;
             if address.port() == 0 {
                 return Err("production Lantern listener port is still zero".into());
+            }
+            if matches!(listener, StartupListener::Metrics) && !address.ip().is_loopback() {
+                return Err("production Lantern metrics listener is outside loopback".into());
             }
             return Ok(Some(address));
         }
@@ -354,16 +374,35 @@ fn native_startup_failure(path: &std::path::Path) -> String {
 
 impl GoServer {
     pub(crate) fn start(overrides: &[(&str, &str)]) -> Result<Self, Box<dyn Error>> {
+        Self::start_public(overrides, "")
+    }
+
+    pub(crate) fn start_with_metrics() -> Result<(Self, SocketAddr), Box<dyn Error>> {
+        let mut server = Self::start_public(&[], "127.0.0.1:0")?;
+        let metrics = server.wait_for_bound_address(StartupListener::Metrics)?;
+        Ok((server, metrics))
+    }
+
+    fn start_public(
+        overrides: &[(&str, &str)],
+        metrics_addr: &str,
+    ) -> Result<Self, Box<dyn Error>> {
         let binary = env::var_os("LANTERN_RUST_TEST_SERVER")
             .filter(|value| !value.is_empty())
             .ok_or("set LANTERN_RUST_TEST_SERVER to the built production Go server")?;
         if overrides.iter().any(|(name, _)| {
             matches!(
                 *name,
-                "LANTERN_DATA_DIR" | "LANTERN_PORT" | "LANTERN_LOG_LEVEL" | "LANTERN_LOG_FORMAT"
+                "LANTERN_DATA_DIR"
+                    | "LANTERN_PORT"
+                    | "LANTERN_METRICS_ADDR"
+                    | "LANTERN_LOG_LEVEL"
+                    | "LANTERN_LOG_FORMAT"
             )
         }) {
-            return Err("fixture owns the data directory, port, and startup logging".into());
+            return Err(
+                "fixture owns the data directory, listener addresses, and startup logging".into(),
+            );
         }
         let data_dir = tempfile::tempdir()?;
         let startup_log = StartupLog(tempfile::NamedTempFile::new()?);
@@ -374,7 +413,7 @@ impl GoServer {
             .env("LANTERN_PORT", "0")
             .env("LANTERN_LOG_LEVEL", "info")
             .env("LANTERN_LOG_FORMAT", "json")
-            .env("LANTERN_METRICS_ADDR", "")
+            .env("LANTERN_METRICS_ADDR", metrics_addr)
             .env_remove("LANTERN_AUTH_TOKENS")
             .env("LANTERN_TLS_CERT_FILE", "")
             .env("LANTERN_TLS_KEY_FILE", "")
@@ -395,11 +434,16 @@ impl GoServer {
             _startup_log: Some(startup_log),
             startup_deadline: Some(deadline),
         };
-        result.wait_for_bound_port()?;
+        result.port = result
+            .wait_for_bound_address(StartupListener::Public)?
+            .port();
         Ok(result)
     }
 
-    fn wait_for_bound_port(&mut self) -> Result<(), Box<dyn Error>> {
+    fn wait_for_bound_address(
+        &mut self,
+        listener: StartupListener,
+    ) -> Result<SocketAddr, Box<dyn Error>> {
         let deadline = self.readiness_deadline();
         loop {
             if let Some(status) = self.child.try_wait()? {
@@ -412,13 +456,16 @@ impl GoServer {
                 ._startup_log
                 .as_ref()
                 .ok_or("production Lantern startup log missing")?
-                .bound_address()?
+                .bound_address(listener)?
             {
-                self.port = address.port();
-                return Ok(());
+                return Ok(address);
             }
             if Instant::now() >= deadline {
-                return Err("production Lantern bound address did not arrive in 15 seconds".into());
+                return Err(format!(
+                    "production Lantern bound address event did not arrive in 15 seconds: {}",
+                    listener.event()
+                )
+                .into());
             }
             thread::sleep(Duration::from_millis(25));
         }
@@ -747,31 +794,50 @@ mod diagnostic_tests {
                 "{\"msg\":\"lantern server starting\",\"addr\":\"[::]:45678\"}\n"
             ),
         )?;
-        assert_eq!(log.bound_address()?, Some("[::]:45678".parse()?));
+        assert_eq!(
+            log.bound_address(StartupListener::Public)?,
+            Some("[::]:45678".parse()?)
+        );
+        assert_eq!(
+            log.bound_address(StartupListener::Metrics)?,
+            Some("127.0.0.1:9090".parse()?)
+        );
         for event in [
             r#"{"msg":"lantern server starting"}"#,
             r#"{"msg":"lantern server starting","addr":"[::]:0"}"#,
             r#"{"msg":"lantern server starting","addr":"not a socket"}"#,
         ] {
             fs::write(log.0.path(), event)?;
-            assert!(log.bound_address().is_err());
+            assert!(log.bound_address(StartupListener::Public).is_err());
+        }
+        for event in [
+            r#"{"msg":"metrics server starting","addr":"127.0.0.1:0"}"#,
+            r#"{"msg":"metrics server starting","addr":"0.0.0.0:43210"}"#,
+        ] {
+            fs::write(log.0.path(), event)?;
+            assert!(log.bound_address(StartupListener::Metrics).is_err());
+            assert_eq!(log.bound_address(StartupListener::Public)?, None);
         }
         fs::write(
             log.0.path(),
             r#"{"msg":"lantern server starting","addr":"127.0.0.1:45679"}"#,
         )?;
-        assert_eq!(log.bound_address()?, Some("127.0.0.1:45679".parse()?));
+        assert_eq!(
+            log.bound_address(StartupListener::Public)?,
+            Some("127.0.0.1:45679".parse()?)
+        );
+        assert_eq!(log.bound_address(StartupListener::Metrics)?, None);
         fs::write(
             log.0.path(),
             r#"{"msg":"lantern server starting","addr":"[::]:"#,
         )?;
-        assert_eq!(log.bound_address()?, None);
+        assert_eq!(log.bound_address(StartupListener::Public)?, None);
         let mut oversized = vec![b'x'; 64 * 1024];
         oversized.extend_from_slice(
             b"\n{\"msg\":\"lantern server starting\",\"addr\":\"[::]:45678\"}\n",
         );
         fs::write(log.0.path(), oversized)?;
-        assert_eq!(log.bound_address()?, None);
+        assert_eq!(log.bound_address(StartupListener::Public)?, None);
         // Keep the synthetic diagnostic fixture quiet when its log is replayed.
         fs::write(log.0.path(), "")?;
         Ok(())
@@ -808,14 +874,18 @@ mod diagnostic_tests {
             .await?
         }
 
-        let mut first = GoServer::start(&[])?;
+        let (mut first, metrics) = GoServer::start_with_metrics()?;
         let mut second = GoServer::start(&[])?;
         assert_ne!(first.port(), 0);
         assert_ne!(first.port(), second.port());
+        assert_ne!(metrics.port(), first.port());
+        assert_ne!(metrics.port(), second.port());
         for server in [&mut first, &mut second] {
             assert!(server.try_wait()?.is_none());
             let log = server._startup_log.as_ref().ok_or("startup log missing")?;
-            let address = log.bound_address()?.ok_or("bound address missing")?;
+            let address = log
+                .bound_address(StartupListener::Public)?
+                .ok_or("bound address missing")?;
             assert_eq!(address.port(), server.port());
             let events = BufReader::new(log.0.reopen()?.take(64 * 1024)).lines();
             let mut requested_ephemeral_port = false;

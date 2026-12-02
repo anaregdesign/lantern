@@ -1,14 +1,88 @@
 package provider
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/lantern/server/readiness"
 	"github.com/prometheus/client_golang/prometheus"
 )
+
+func TestMetricsListenerReportsOwnedAddress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	reader, writer := io.Pipe()
+	defer func() { _ = reader.Close() }()
+	server := NewMetricsServer(ObservabilityConfig{MetricsAddr: "127.0.0.1:0"}, prometheus.NewRegistry(), nil,
+		slog.New(slog.NewJSONHandler(writer, nil)), runtimeCertified{})
+	done := make(chan error, 1)
+	go func() {
+		done <- server.Run(ctx)
+		_ = writer.Close()
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("metrics server did not stop after cancellation")
+		}
+	})
+	var event struct {
+		Message string `json:"msg"`
+		Address string `json:"addr"`
+	}
+	if err := json.NewDecoder(reader).Decode(&event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Message != "metrics server starting" || event.Address == "127.0.0.1:0" {
+		t.Fatalf("startup announced an unbound metrics listener: %+v", event)
+	}
+	client := http.Client{Timeout: 2 * time.Second}
+	response, err := client.Get("http://" + event.Address + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("reported listener returned %s", response.Status)
+	}
+}
+
+func TestMetricsListenerDoesNotAnnounceBindFailure(t *testing.T) {
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	var output bytes.Buffer
+	server := NewMetricsServer(ObservabilityConfig{MetricsAddr: listener.Addr().String()}, prometheus.NewRegistry(), nil,
+		slog.New(slog.NewJSONHandler(&output, nil)), runtimeCertified{})
+	if err := server.Run(t.Context()); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("occupied listener returned %v", err)
+	}
+	if output.Len() != 0 {
+		t.Fatalf("bind failure announced readiness: %s", &output)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := server.Run(canceled); err != nil || output.Len() != 0 {
+		t.Fatalf("canceled listener run = %v, log = %s", err, &output)
+	}
+}
 
 func TestPrometheusRegistryHeapMetrics(t *testing.T) {
 	families, err := NewPrometheusRegistry().Gather()

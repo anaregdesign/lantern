@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -216,17 +217,27 @@ func newMetricsMux(reg *prometheus.Registry, gate *readiness.Gate, enablePprof b
 	return mux
 }
 
-// Run blocks until ctx is canceled or ListenAndServe returns an error other
+// Run blocks until ctx is canceled or Serve returns an error other
 // than http.ErrServerClosed.
 func (m *httpMetricsServer) Run(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", m.srv.Addr)
+	if err != nil {
+		if errors.Is(err, ctx.Err()) {
+			return nil
+		}
+		return err
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = m.srv.Shutdown(shutdownCtx)
 	}()
-	m.logger.Info("metrics server starting", slog.String("addr", m.srv.Addr))
-	if err := m.srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	m.logger.Info("metrics server starting", slog.String("addr", listener.Addr().String()))
+	if err := m.srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil

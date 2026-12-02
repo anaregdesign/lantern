@@ -475,10 +475,10 @@ mod tests {
         use crate::test_server::GoServer;
         use std::{
             io::{Read, Write},
-            net::{TcpListener, TcpStream},
+            net::{SocketAddr, TcpStream},
             time::Duration,
         };
-        fn active(addr: &str) -> Result<u64, Box<dyn std::error::Error>> {
+        fn active(addr: SocketAddr) -> Result<u64, Box<dyn std::error::Error>> {
             let mut socket = TcpStream::connect(addr)?;
             socket.set_read_timeout(Some(Duration::from_secs(2)))?;
             socket.write_all(
@@ -496,15 +496,12 @@ mod tests {
                 .ok_or("empty gauge")?
                 .parse()?)
         }
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let metrics = listener.local_addr()?.to_string();
-        drop(listener);
-        let mut server = GoServer::start(&[("LANTERN_METRICS_ADDR", &metrics)])?;
+        let (mut server, metrics) = GoServer::start_with_metrics()?;
         server.wait_for_listener()?;
         let client = LanternClient::builder(format!("http://127.0.0.1:{}", server.port()))
             .connect()
             .await?;
-        assert_eq!(active(&metrics)?, 0);
+        assert_eq!(active(metrics)?, 0);
         let mut stream = client
             .watch_changes(
                 WatchChangesOptions {
@@ -515,11 +512,11 @@ mod tests {
             )
             .await?;
         assert!(stream.next_frame().await?.bootstrap);
-        assert_eq!(active(&metrics)?, 1);
+        assert_eq!(active(metrics)?, 1);
         drop(stream);
         let mut released = false;
         for _ in 0..40 {
-            if active(&metrics)? == 0 {
+            if active(metrics)? == 0 {
                 released = true;
                 break;
             }
