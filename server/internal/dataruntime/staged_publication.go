@@ -333,6 +333,21 @@ type stagedGraph interface {
 	Abort()
 }
 
+// publishGraph commits an already-staged receipt-less effect with its origin
+// and relay. The caller owns the publication cut and staged graph.
+func (p *stagedPublication) publishGraph(ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp) error {
+	m := effect.GraphMutation()
+	origin, ok := p.service.origins.stageNext(hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
+	if !ok {
+		return connect.NewError(connect.CodeInternal, errors.New("staged graph effect has no contiguous origin position"))
+	}
+	defer origin.Abort()
+	if err := ctx.Err(); err != nil {
+		return ctxToConnect(err)
+	}
+	return p.commit(effect, ts, nil, p.graph.Commit, origin, p.graph)
+}
+
 func (p *stagedPublication) mark(ctx context.Context, stage string) {
 	if p.observe != nil {
 		p.observe(ctx, stage)

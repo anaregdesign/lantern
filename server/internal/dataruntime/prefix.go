@@ -240,15 +240,24 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 		}
 		var mutationOp *pb.MutationOp
 		preflight := func(keys []string) error {
-			mutationOp = &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{
-				DeleteVertices: &pb.DeleteVerticesRequest{Keys: keys},
-			}}
+			mutationOp = vertexPrefixDeleteOp(keys)
 			return s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp)
 		}
 		var keys []string
 		var owner *graphcache.StoredVertexAbsence[string, *pb.Vertex]
 		var handled bool
 		graph := s.cleanStoredGraphLocked()
+		if limit != 0 && s.sparseReceiptVertexGraph() != nil {
+			if graph == nil {
+				return nil, publicationGapError()
+			}
+			deleted, err := s.commitStoredVertexPrefixDelete(ctx, graph, in.GetPrefix(), limit, ts, tombExp)
+			if err != nil {
+				return nil, err
+			}
+			s.metrics.OnScan("DeleteVerticesByPrefix", deleted, time.Since(start))
+			return &pb.DeleteVerticesByPrefixResponse{Deleted: uint64(deleted)}, nil
+		}
 		if graph == nil {
 			graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
 		}
@@ -305,6 +314,41 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 	}
 	s.metrics.OnScan("DeleteVerticesByPrefix", deleted, time.Since(start))
 	return &pb.DeleteVerticesByPrefixResponse{Deleted: uint64(deleted)}, nil
+}
+
+func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], prefix string, limit uint32, ts hlc.Timestamp, expiration time.Time) (int, error) {
+	publication := stagedPublication{service: s}
+	defer publication.leave()
+	if err := publication.enterOrigin(ctx); err != nil {
+		return 0, err
+	}
+	var op *pb.MutationOp
+	preflight := func(keys []string) error {
+		op = vertexPrefixDeleteOp(keys)
+		return s.preflightLocalGraphDeleteLocked(op, ts, expiration)
+	}
+	keys, stage, err := graph.BeginStoredVertexPrefixDelete(ctx, prefix, limit, ts, expiration, preflight)
+	if err != nil {
+		return 0, prefixDeleteError(err)
+	}
+	if stage == nil {
+		return 0, nil
+	}
+	publication.graph = stage
+	effect, err := s.newLocalGraphDeleteEffectLocked(op, ts, expiration, stage.Result().AcceptedIndexes())
+	if err != nil {
+		return 0, err
+	}
+	if err := publication.publishGraph(ctx, effect, ts); err != nil {
+		return 0, err
+	}
+	return len(keys), nil
+}
+
+func vertexPrefixDeleteOp(keys []string) *pb.MutationOp {
+	return &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{
+		DeleteVertices: &pb.DeleteVerticesRequest{Keys: keys},
+	}}
 }
 
 // The pinned row walk can mask exact owned absences. A pending positive or

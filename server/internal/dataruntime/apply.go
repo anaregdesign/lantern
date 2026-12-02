@@ -262,113 +262,22 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 	var opName string
 
 	switch op := m.GetOp().GetOp().(type) {
-	case *pb.MutationOp_PutVertex:
-		v := op.PutVertex.GetVertex()
-		if v == nil {
-			return graphApplyResult{}, nil
-		}
-		outcomes, owner, err := s.applyVertexPutsAtCut(ctx, []graphcache.VertexItem[string, *pb.Vertex]{{
-			Key: v.GetKey(), Value: v, Expiration: prototime.Expiration(v.GetExpiration()),
-		}}, ts, vertexCut)
-		if err != nil {
-			return graphApplyResult{}, writeError(err)
-		}
-		if outcomes[0] == graphcache.PutOutcomeSuperseded && useTomb && s.onTombstoneClampReject != nil {
-			s.onTombstoneClampReject()
-		}
-		opName = "PutVertex"
-		effect, err := newOwnedGraphPutEffectEnvelope(m, outcomes)
-		if err != nil {
-			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
-		}
-		effect.ownedVertices = owner
-		return graphApplyResult{opName: opName, walOp: effect}, nil
-
-	case *pb.MutationOp_PutVertices:
-		// Route the whole batch through the single-lock batch method (#840):
-		// one GraphCache.mu cycle instead of N, and search documents are
-		// analyzed OUTSIDE the lock (#739). Born-expired items follow the
-		// batch dead-on-arrival semantics (#698): nothing is stored, but the
-		// HLC watermark is still recorded so a later strictly-older write
-		// cannot resurrect the key — the singular path physically stored such
-		// entries until GC, which only inflated replica high-water.
-		vs := op.PutVertices.GetVertices()
-		items := make([]graphcache.VertexItem[string, *pb.Vertex], 0, len(vs))
-		for _, v := range vs {
-			if v == nil {
-				continue
-			}
-			items = append(items, graphcache.VertexItem[string, *pb.Vertex]{
-				Key:        v.GetKey(),
-				Value:      v,
-				Expiration: prototime.Expiration(v.GetExpiration()),
-			})
+	case *pb.MutationOp_PutVertex, *pb.MutationOp_PutVertices, *pb.MutationOp_ReplicatedPutVertices:
+		name, items, err := replicatedVertexPutItems(m.GetOp())
+		if err != nil || name == "" {
+			return graphApplyResult{}, err
 		}
 		outcomes, owner, err := s.applyVertexPutsAtCut(ctx, items, ts, vertexCut)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
-		if useTomb && s.onTombstoneClampReject != nil {
-			for _, outcome := range outcomes {
-				if outcome == graphcache.PutOutcomeSuperseded {
-					s.onTombstoneClampReject()
-				}
-			}
-		}
-		opName = "PutVertices"
+		s.observeReplicatedVertexPut(outcomes)
 		effect, err := newOwnedGraphPutEffectEnvelope(m, outcomes)
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 		}
 		effect.ownedVertices = owner
-		return graphApplyResult{opName: opName, walOp: effect}, nil
-
-	case *pb.MutationOp_ReplicatedPutVertices:
-		// Each entry is an origin-authoritative outcome. Replay the full
-		// interleaved sequence through one GraphCache lock so duplicate keys
-		// retain request order and a clock-behind receiver cannot turn a causal
-		// barrier back into a live value.
-		entries := op.ReplicatedPutVertices.GetEntries()
-		items := make([]graphcache.VertexItem[string, *pb.Vertex], 0, len(entries))
-		for _, entry := range entries {
-			if entry == nil {
-				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: nil ReplicatedPutVertex entry"))
-			}
-			switch outcome := entry.GetOutcome().(type) {
-			case *pb.ReplicatedPutVertex_Live:
-				v := outcome.Live
-				if v == nil {
-					return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: nil ReplicatedPutVertex live payload"))
-				}
-				items = append(items, graphcache.VertexItem[string, *pb.Vertex]{Key: v.GetKey(), Value: v, Expiration: prototime.Expiration(v.GetExpiration())})
-			case *pb.ReplicatedPutVertex_CausalBarrier:
-				barrier := outcome.CausalBarrier
-				if barrier == nil {
-					return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: nil ReplicatedPutVertex causal barrier"))
-				}
-				items = append(items, graphcache.VertexItem[string, *pb.Vertex]{Key: barrier.GetKey(), CausalBarrier: true})
-			default:
-				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: ReplicatedPutVertex entry has no outcome"))
-			}
-		}
-		outcomes, owner, err := s.applyVertexPutsAtCut(ctx, items, ts, vertexCut)
-		if err != nil {
-			return graphApplyResult{}, writeError(err)
-		}
-		if useTomb && s.onTombstoneClampReject != nil {
-			for _, outcome := range outcomes {
-				if outcome == graphcache.PutOutcomeSuperseded {
-					s.onTombstoneClampReject()
-				}
-			}
-		}
-		opName = "ReplicatedPutVertices"
-		effect, err := newOwnedGraphPutEffectEnvelope(m, outcomes)
-		if err != nil {
-			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
-		}
-		effect.ownedVertices = owner
-		return graphApplyResult{opName: opName, walOp: effect}, nil
+		return graphApplyResult{opName: name, walOp: effect}, nil
 
 	case *pb.MutationOp_DeleteVertex:
 		if useTomb {
@@ -515,6 +424,66 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 	}
 
 	return graphApplyResult{opName: opName}, nil
+}
+
+// Decode original effects in request order. Raw plural Put compacts nil
+// entries, while authoritative replicated slots always have an outcome.
+func replicatedVertexPutItems(op *pb.MutationOp) (string, []graphcache.VertexItem[string, *pb.Vertex], error) {
+	item := func(v *pb.Vertex) graphcache.VertexItem[string, *pb.Vertex] {
+		return graphcache.VertexItem[string, *pb.Vertex]{Key: v.GetKey(), Value: v, Expiration: prototime.Expiration(v.GetExpiration())}
+	}
+	switch put := op.GetOp().(type) {
+	case *pb.MutationOp_PutVertex:
+		if v := put.PutVertex.GetVertex(); v != nil {
+			return "PutVertex", []graphcache.VertexItem[string, *pb.Vertex]{item(v)}, nil
+		}
+		return "", nil, nil
+	case *pb.MutationOp_PutVertices:
+		vertices := put.PutVertices.GetVertices()
+		items := make([]graphcache.VertexItem[string, *pb.Vertex], 0, len(vertices))
+		for _, v := range vertices {
+			if v != nil {
+				items = append(items, item(v))
+			}
+		}
+		return "PutVertices", items, nil
+	case *pb.MutationOp_ReplicatedPutVertices:
+		entries := put.ReplicatedPutVertices.GetEntries()
+		items := make([]graphcache.VertexItem[string, *pb.Vertex], 0, len(entries))
+		for _, entry := range entries {
+			if entry == nil {
+				return "", nil, connect.NewError(connect.CodeInternal, errors.New("replication: nil ReplicatedPutVertex entry"))
+			}
+			switch outcome := entry.GetOutcome().(type) {
+			case *pb.ReplicatedPutVertex_Live:
+				if outcome.Live == nil {
+					return "", nil, connect.NewError(connect.CodeInternal, errors.New("replication: nil ReplicatedPutVertex live payload"))
+				}
+				items = append(items, item(outcome.Live))
+			case *pb.ReplicatedPutVertex_CausalBarrier:
+				if outcome.CausalBarrier == nil {
+					return "", nil, connect.NewError(connect.CodeInternal, errors.New("replication: nil ReplicatedPutVertex causal barrier"))
+				}
+				items = append(items, graphcache.VertexItem[string, *pb.Vertex]{Key: outcome.CausalBarrier.GetKey(), CausalBarrier: true})
+			default:
+				return "", nil, connect.NewError(connect.CodeInternal, errors.New("replication: ReplicatedPutVertex entry has no outcome"))
+			}
+		}
+		return "ReplicatedPutVertices", items, nil
+	default:
+		return "", nil, connect.NewError(connect.CodeInternal, errors.New("replication: unsupported Vertex Put"))
+	}
+}
+
+func (s *Executor) observeReplicatedVertexPut(outcomes []graphcache.PutOutcome) {
+	if s.tombstoneTTL <= 0 || s.onTombstoneClampReject == nil {
+		return
+	}
+	for _, outcome := range outcomes {
+		if outcome == graphcache.PutOutcomeSuperseded {
+			s.onTombstoneClampReject()
+		}
+	}
 }
 
 // validateIncomingTombstoneExpiration bounds a peer's Delete deadline by both

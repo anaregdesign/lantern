@@ -1309,10 +1309,13 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 				}
 			}
 			var err error
-			if isAnyGraphAdd(m) {
-				storedOperation, err = s.commitReplicatedStoredAdd(ctx, pending)
-			} else {
-				storedOperation, err = s.commitReplicatedStoredDelete(ctx, m)
+			storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, m)
+			if storedOperation == "" && err == nil {
+				if isAnyGraphAdd(m) {
+					storedOperation, err = s.commitReplicatedStoredAdd(ctx, pending)
+				} else {
+					storedOperation, err = s.commitReplicatedStoredDelete(ctx, m)
+				}
 			}
 			if err != nil {
 				return err
