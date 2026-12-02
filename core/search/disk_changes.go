@@ -71,11 +71,7 @@ func (q *diskQuery) excludeByKey(key string) error {
 	if !d.success() || id == 0 || id > q.index.footer.Documents {
 		return diskInvalid("invalid reverse document reference")
 	}
-	value, err = q.required(diskKey(q.index.base, diskDocIDRow, id))
-	if err != nil {
-		return err
-	}
-	doc, err := decodeDiskDoc(value)
+	doc, err := q.document(id, "")
 	if err != nil {
 		return err
 	}

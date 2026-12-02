@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -162,6 +163,92 @@ func TestDiskSearchMissingAndMalformedPosting(t *testing.T) {
 			got, _, err := idx.Search(ctx, "plain", 5, nil, MatchOptions{}, false, Budget{})
 			if !errors.Is(err, ErrDiskIndex) || got != nil {
 				t.Fatalf("damaged index returned %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestDiskSearchPrefixPreservesValidationAndWork(t *testing.T) {
+	ctx := t.Context()
+	source := diskTestSource()
+	now := source.Watermark.Add(time.Minute)
+	const prefix = "visible:\x00"
+	docs := []DiskDocument{
+		{Key: "hidden", Document: Text("lantern engine")},
+		{Key: prefix + "/base", Document: Text("lantern engine")},
+		{Key: prefix + "/due", Document: Text("lantern"), Expiration: now},
+		{Key: prefix + "/policy", Document: Text("lantern")},
+		{Key: "visible:\x01", Document: Text("lantern lantern engine")},
+	}
+	changes := []DiskDocument{{Key: prefix + "/overlay", Document: Text("lantern engine")}}
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	analyzer := NewScriptAwareAnalyzer()
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow := func(key string) bool { return key != prefix+"/policy" }
+	legacy := func(key string) bool { return strings.HasPrefix(key, prefix) && allow(key) }
+	base, baseStats, err := index.SearchAtWithChanges(ctx, "lantern", 10, legacy,
+		MatchOptions{}, false, Budget{}, now, diskTestDocuments(changes))
+	if err != nil || len(base) != 2 || base[0].ID != prefix+"/base" || base[1].ID != prefix+"/overlay" {
+		t.Fatalf("baseline scores and ties = %v, %v", base, err)
+	}
+	run := func(budget Budget) ([]Result[string], Stats, error) {
+		return index.SearchPrefixAtWithChanges(ctx, "lantern", prefix, 10, allow,
+			MatchOptions{}, false, budget, now, diskTestDocuments(changes))
+	}
+	got, stats, err := run(Budget{})
+	if err != nil || !slices.Equal(got, base) {
+		t.Fatalf("prefix scores = %v, %v, want %v", got, err, base)
+	}
+	stripTimes := func(s Stats) Stats {
+		s.AnalysisDuration, s.ExpansionDuration, s.SelectionDuration = 0, 0, 0
+		return s
+	}
+	if stripTimes(stats) != stripTimes(baseStats) {
+		t.Fatalf("prefix work = %+v, want %+v", stats, baseStats)
+	}
+	if got, _, err := run(Budget{MaxDiskReadBytes: stats.DiskReadBytes - 1}); got != nil || !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("prefix budget = %v, %v", got, err)
+	}
+	key := diskKey(1, diskDocIDRow, uint64(1))
+	row, err := db.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, err := decodeDiskDocWithinPrefix(row, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired.expiration = now
+	for _, tc := range []struct {
+		name string
+		row  []byte
+	}{
+		{name: "missing"},
+		{name: "malformed", row: []byte{255}},
+		{name: "late expiry", row: encodeDiskDoc(expired)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.row == nil {
+				err = db.Delete(key)
+			} else {
+				err = db.Put(key, tc.row)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _, err := run(Budget{}); got != nil || !errors.Is(err, ErrDiskIndex) {
+				t.Fatalf("invalid excluded document = %v, %v", got, err)
 			}
 		})
 	}

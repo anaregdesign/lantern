@@ -6,7 +6,6 @@ import (
 	"errors"
 	"iter"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -191,12 +190,9 @@ func (reader *tarpDiskSearchReader) captureLocked(ctx context.Context, db *graph
 		return result
 	}
 	scope := graphcache.AdmittedQueryView(ctx)
-	accept := func(key string) bool {
-		return scope.Vertex(key) && strings.HasPrefix(key, spec.Prefix)
-	}
 	budget := spec.Budget
 	budget.MaxQueryBytes = int64(spec.MaxQueryBytes)
-	ranked, stats, err := index.SearchAtWithChanges(ctx, spec.Query, spec.Limit, accept,
+	ranked, stats, err := index.SearchPrefixAtWithChanges(ctx, spec.Query, spec.Prefix, spec.Limit, scope.Vertex,
 		spec.Options, spec.Phrase, budget, now, input.changes(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys))
 	var analysisLimit *search.AnalysisLimitError
 	if reader.noteDerivedFault(index, err) || errors.As(err, &analysisLimit) {

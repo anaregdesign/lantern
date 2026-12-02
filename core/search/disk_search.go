@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
+	"encoding/binary"
 	"errors"
 	"iter"
 	"math"
@@ -38,6 +39,13 @@ func (idx *DiskIndex) SearchAt(ctx context.Context, query string, k int, accept 
 // changed document postimages in strictly ascending Key order. A nil Document
 // removes that Key. Source verification and hydration remain caller-owned.
 func (idx *DiskIndex) SearchAtWithChanges(ctx context.Context, query string, k int, accept func(string) bool, opts MatchOptions, phrase bool, budget Budget, now time.Time, changes iter.Seq2[DiskDocument, error]) ([]Result[string], Stats, error) {
+	return idx.SearchPrefixAtWithChanges(ctx, query, "", k, accept, opts, phrase, budget, now, changes)
+}
+
+// SearchPrefixAtWithChanges restricts candidates to a binary key prefix and
+// the optional accept predicate. It uses the complete live corpus statistics
+// and validates every referenced live document before applying either filter.
+func (idx *DiskIndex) SearchPrefixAtWithChanges(ctx context.Context, query, keyPrefix string, k int, accept func(string) bool, opts MatchOptions, phrase bool, budget Budget, now time.Time, changes iter.Seq2[DiskDocument, error]) ([]Result[string], Stats, error) {
 	if now.Before(idx.footer.Source.Watermark) {
 		return nil, Stats{}, ErrIndexIncomplete
 	}
@@ -87,7 +95,7 @@ func (idx *DiskIndex) SearchAtWithChanges(ctx context.Context, query string, k i
 	defer snap.Close()
 	q := &diskQuery{
 		index: idx, snap: snap, work: work, terms: make(map[Token]*diskQueryTerm),
-		now: now, stats: idx.footer.Stats, capacity: idx.footer.Capacity,
+		now: now, stats: idx.footer.Stats, capacity: idx.footer.Capacity, keyPrefix: keyPrefix,
 	}
 	value, err := q.required(diskKey(idx.base, diskFooterRow))
 	if err != nil {
@@ -168,6 +176,8 @@ type diskQuery struct {
 	capacity     diskCapacity
 	overlay      diskQueryOverlay
 	keepVersions bool
+	keyPrefix    string
+	docLookupKey []byte
 	capacityOnly bool // Admission and inspection charge every posting but need only its document frequencies.
 }
 
@@ -382,12 +392,15 @@ func (q *diskQuery) selectCandidate(plan diskPlan, results *topKHeap[string], k 
 	if _, excluded := q.overlay.excluded[id]; excluded {
 		return q.work.candidateSkip()
 	}
-	doc, err := q.document(id)
+	doc, err := q.document(id, q.keyPrefix)
 	if err != nil {
 		return err
 	}
 	if !expirationLiveAt(doc.expiration, q.now) {
 		return diskInvalid("expired document in live posting")
+	}
+	if doc.key == "" {
+		return q.work.candidateSkip()
 	}
 	contains := candidateFilterFromContext[string](q.work.ctx)
 	if (contains != nil && !contains(doc.key)) || (accept != nil && !accept(doc.key)) {
@@ -410,19 +423,28 @@ func (q *diskQuery) selectCandidate(plan diskPlan, results *topKHeap[string], k 
 	return nil
 }
 
-func (q *diskQuery) document(id uint64) (diskDocValue, error) {
+func (q *diskQuery) document(id uint64, keyPrefix string) (diskDocValue, error) {
 	if id > q.index.footer.Documents {
 		doc, ok := q.overlay.addedDocs[id]
 		if !ok {
 			return diskDocValue{}, diskInvalid("missing changed document")
 		}
+		if !strings.HasPrefix(doc.key, keyPrefix) {
+			doc.key = ""
+		}
 		return doc, nil
 	}
-	value, err := q.required(diskKey(q.index.base, diskDocIDRow, id))
+	if q.docLookupKey == nil {
+		q.docLookupKey = diskKey(q.index.base, diskDocIDRow, id)
+	} else {
+		// Ordered keys end in the fixed-width, big-endian uint64 DocID.
+		binary.BigEndian.PutUint64(q.docLookupKey[len(q.docLookupKey)-8:], id)
+	}
+	value, err := q.required(q.docLookupKey)
 	if err != nil {
 		return diskDocValue{}, err
 	}
-	return decodeDiskDoc(value)
+	return decodeDiskDocWithinPrefix(value, keyPrefix)
 }
 
 func (q *diskQuery) score(plan diskPlan, doc diskDocValue, id uint64) (float64, bool, error) {
