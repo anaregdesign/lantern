@@ -12,16 +12,19 @@ import (
 )
 
 type storageResidency[S comparable, T any] struct {
-	rows                *graphstore.Rows[S, T]
-	db                  *graphstore.DB
-	expectedGeneration  uint64
-	fault               atomic.Pointer[error]
-	recoveryAt          time.Time
-	recoveryExpired     bool
-	sourceOrderVerified atomic.Bool
-	pending             storageSweep[S]
-	structuralCursor    storageStructuralCursor[S]
-	maintenance         func(func() error) error
+	rows               *graphstore.Rows[S, T]
+	db                 *graphstore.DB
+	expectedGeneration uint64
+	fault              atomic.Pointer[error]
+	recoveryAt         time.Time
+	recoveryExpired    bool
+	// Startup has validated elapsed Vertex payloads and will install their D3
+	// transitions from committed chunks after the serving owner's admission.
+	recoveryVertexFloorsPending bool
+	sourceOrderVerified         atomic.Bool
+	pending                     storageSweep[S]
+	structuralCursor            storageStructuralCursor[S]
+	maintenance                 func(func() error) error
 
 	// A terminal scoped Delete removes the applied topology immediately.
 	// Pending WAL owners alone retain its old bucket journal until each

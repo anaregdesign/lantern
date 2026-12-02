@@ -12,8 +12,8 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-// RestoreGraphStorage reconstructs derived graph state and returns the writer
-// used to stage mutations into that same database.
+// RestoreGraphStorage validates startup's private graph and returns its row
+// writer. Runtime certification completes expiry before serving either.
 func RestoreGraphStorage(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB) (TarpGraphStager, error) {
 	rows, err := diskRows()
 	if err != nil {
@@ -26,7 +26,7 @@ func RestoreGraphStorage(ctx context.Context, graph *graphcache.GraphCache[strin
 	if err != nil {
 		return nil, err
 	}
-	err = graph.RestoreStorage(ctx, rows, view)
+	err = graph.RestoreStorageForServing(ctx, rows, view)
 	if err = errors.Join(err, view.Close()); err != nil {
 		return nil, err
 	}

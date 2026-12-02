@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"strconv"
@@ -16,6 +17,112 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wave = 257 // More than two bounded Vertex expiry chunks.
+	at := time.Unix(1000, 0).UTC()
+	stamp, low, high := hlc.Timestamp{WallNs: 2}, hlc.Timestamp{WallNs: 1}, hlc.Timestamp{WallNs: 4}
+	key := func(i int) string { return fmt.Sprintf("elapsed:%03d", i) }
+	barrier := func(k string) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: k}
+	}
+	tombstone := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key(2)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for i := range wave {
+			if err := rows.PutVertex(w, gen, key(i), graphstore.Vertex[string]{Value: "elapsed", Expiration: at, HLC: stamp}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			rows.PutVertex(w, gen, "live", graphstore.Vertex[string]{Value: "kept", HLC: stamp}),
+			rows.PutVertex(w, gen, "clockless", graphstore.Vertex[string]{Expiration: at}),
+			rows.PutFloor(w, gen, barrier(key(0)), graphstore.Floor{HLC: low}),
+			rows.PutFloor(w, gen, barrier(key(1)), graphstore.Floor{HLC: high}),
+			rows.PutFloor(w, gen, tombstone, graphstore.Floor{HLC: stamp, Expiration: at.Add(time.Hour)}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	now := at
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return now }
+	if err := graph.RestoreStorageForServing(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	checkPending := func() {
+		t.Helper()
+		if count, _ := graph.CausalBarrierCounts(); count != 2 || graph.VertexCount() != 1 ||
+			graph.CausalMetadataStats().VertexEntries != 4 || !graph.storage.recoveryVertexFloorsPending {
+			t.Fatalf("validation retained synthetic floors: barriers=%d, stats=%+v", count, graph.CausalMetadataStats())
+		}
+	}
+	checkPending()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := graph.CompleteStorageRecovery(canceled); !errors.Is(err, context.Canceled) || graph.StorageError() != nil {
+		t.Fatalf("canceled completion = %v, fault = %v", err, graph.StorageError())
+	}
+	checkPending()
+	now = at.Add(-time.Second)
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if count, _ := graph.CausalBarrierCounts(); count != wave || graph.storage.recoveryExpired || graph.storage.recoveryVertexFloorsPending ||
+		graph.CausalMetadataStats().VertexEntries != wave+1 || graph.VertexCount() != 1 || graph.VertexHLCCount() != 0 {
+		t.Fatalf("completion installed wrong Vertex state: barriers=%d, stats=%+v", count, graph.CausalMetadataStats())
+	}
+	if graph.vertexCausalBarriers[key(0)] != stamp || graph.vertexCausalBarriers[key(1)] != high {
+		t.Fatal("expiry did not raise an older D3 and preserve a newer D3")
+	}
+	if err := db.WithReadView(func(active *graphstore.ReadView) error {
+		for i := range wave {
+			want := stamp
+			if i == 1 {
+				want = high
+			}
+			floor, found, err := rows.GetFloor(active.Snapshot, active.Generation, barrier(key(i)))
+			if err != nil || !found || floor.HLC != want {
+				t.Fatalf("settled D3 %q = %+v/%t/%v, want %v", key(i), floor, found, err, want)
+			}
+			if _, found, err := rows.GetVertexMetadata(active.Snapshot, active.Generation, key(i)); err != nil || found {
+				t.Fatalf("elapsed Vertex remains %q: %t/%v", key(i), found, err)
+			}
+		}
+		if mark, err := graphstore.VertexExpiryWatermark(ctx, active.Snapshot, active.Generation); err != nil || !mark.Equal(at) {
+			t.Fatalf("expiry watermark = %v/%v", mark, err)
+		}
+		reopened := NewGraphCacheWithStaging[string, string](time.Hour)
+		reopened.applicationClock = func() time.Time { return now }
+		if err := reopened.RestoreStorageForServing(ctx, rows, active); err != nil {
+			return err
+		}
+		if reopened.storage.recoveryVertexFloorsPending || reopened.VertexCount() != 1 || reopened.CausalMetadataStats() != graph.CausalMetadataStats() {
+			t.Fatal("reopen before the original deadline resurrected expired state or changed causal usage")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if v, found, err := rows.GetVertex(old.Snapshot, old.Generation, key(0)); err != nil || !found || v.HLC != stamp {
+		t.Fatalf("pre-recovery pin lost its Vertex: %+v/%t/%v", v, found, err)
+	}
+}
 
 func TestGraphOnlyStorageCandidatePreservesEmptyPhysicalBucket(t *testing.T) {
 	ctx := t.Context()

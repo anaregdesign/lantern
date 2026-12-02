@@ -49,13 +49,18 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 		return err
 	}
 	if c.storage.recoveryExpired {
-		if err := c.storage.rows.ReclaimExpired(ctx, c.storage.db, c.storage.recoveryAt); err != nil {
+		var observe func(graphstore.ExpiryEffects[S])
+		if c.storage.recoveryVertexFloorsPending {
+			observe = c.installStartupVertexExpiryLocked
+		}
+		if err := c.storage.rows.ReclaimExpiredWithEffects(ctx, c.storage.db, c.storage.recoveryAt, observe); err != nil {
 			if err != ctx.Err() {
 				return c.storage.fence(err)
 			}
 			return err
 		}
 		c.storage.recoveryExpired = false
+		c.storage.recoveryVertexFloorsPending = false
 	}
 	if err := c.storage.rows.EnsureIncomingEdgeIndex(ctx, c.storage.db); err != nil {
 		return err
@@ -67,6 +72,16 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 		c.storage.sourceOrderVerified.Store(true)
 	}
 	return c.storage.db.EnsureTopologyStats(ctx)
+}
+
+func (c *GraphCache[S, T]) installStartupVertexExpiryLocked(effects graphstore.ExpiryEffects[S]) {
+	for _, v := range effects.Vertices {
+		// Startup already excluded the elapsed payload and any elapsed D4.
+		// A previously retained D3 or live D4 may already own the identity.
+		if v.BarrierBefore != v.BarrierAfter {
+			c.recordVertexCausalBarrierLocked(c.dict.canonicalKey(v.Key), v.BarrierAfter)
+		}
+	}
 }
 
 // SetStorageMaintenance installs the serving owner's mutation exclusion for
@@ -475,7 +490,7 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 		// A nonzero watermark in the exact reclaimed preimage already
 		// owns a causal identity. Moving it to a permanent floor leaves
 		// the scalar unchanged even without a resident watermark entry.
-		c.recordVertexCausalBarrierWithIdentityLocked(v.Key, v.Metadata.HLC, true)
+		c.recordVertexCausalBarrierWithIdentityLocked(v.Key, v.BarrierAfter, true)
 		delete(c.vertexHLC, v.Key)
 	}
 	for _, s := range effects.Sources {

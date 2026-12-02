@@ -5,16 +5,19 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestRestoreGraphStorageBuildsSourceOrderBeforeRestoringLegacyCut(t *testing.T) {
@@ -71,6 +74,80 @@ func TestRestoreGraphStorageBuildsSourceOrderBeforeRestoringLegacyCut(t *testing
 	if weight, found := graph.GetWeight(key.Tail, key.Head); !found || weight != 7 {
 		t.Fatalf("restored Edge = %v, %v", weight, found)
 	}
+}
+
+func TestRestoreGraphStorageCommitsExpiryAfterRuntimeIdentityCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		const key = "expired"
+		deadline := time.Now().Add(time.Second)
+		rt, executor := newStagedGraphFirstVertexRuntime(t, dir)
+		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key, Expiration: timestamppb.New(deadline)}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.Close(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Until(deadline))
+
+		db, err := graphstore.OpenExisting(ctx, dir, hlc.NodeID{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		rows, err := graphstorage.Rows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		old, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer old.Close()
+		original, found, err := rows.GetVertexMetadata(old.Snapshot, old.Generation, key)
+		if err != nil || !found || original.HLC == (hlc.Timestamp{}) || !original.Expiration.Equal(deadline) {
+			t.Fatalf("expected the elapsed stamped Vertex before certification: %+v/%t/%v", original, found, err)
+		}
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+		stage, err := RestoreGraphStorage(ctx, graph, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count, _ := graph.CausalBarrierCounts(); count != 0 {
+			t.Fatalf("startup validation exposed %d synthetic D3 floors", count)
+		}
+		log := mutationlog.Options{Capacity: 16}
+		if _, err := NewTarpGraphServingRuntime(ctx, graph, db, log, stage, keyspace.Version); err == nil {
+			t.Fatal("startup accepted a mismatched namespace")
+		}
+		if revision := db.CommittedRevision(); revision != old.Revision {
+			t.Fatalf("rejected startup reclaimed the Vertex: revision %d -> %d", old.Revision, revision)
+		}
+		ready, err := NewTarpGraphServingRuntime(ctx, graph, db, log, stage, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ready.Close() })
+		if count, _ := graph.CausalBarrierCounts(); graph.VertexCount() != 0 || count != 1 || graph.CausalMetadataStats().VertexEntries != 1 || ready.Executor().LocalSeq(hlc.NodeID{1}) != 1 {
+			t.Fatal("certified runtime did not restore the causal floor and relay position")
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
+			if err != nil || !found || floor.HLC != original.HLC {
+				t.Fatalf("committed startup D3 = %+v/%t/%v", floor, found, err)
+			}
+			if _, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key); err != nil || found {
+				t.Fatalf("expired Vertex remains after certification: %t/%v", found, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, found, err := rows.GetVertexMetadata(old.Snapshot, old.Generation, key); err != nil || !found {
+			t.Fatalf("startup invalidated the old pin: %t/%v", found, err)
+		}
+	})
 }
 
 func TestOpenReceiptDatabasePreservesNamespacedCutOnRefusal(t *testing.T) {
