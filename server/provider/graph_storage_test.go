@@ -15,8 +15,11 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestGraphStoreRequiredRestoreNeedsInitializedLanternManifest(t *testing.T) {
@@ -88,20 +91,47 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	}
 }
 
-func TestGraphStoreReceiptKeepsDenseVertexProjection(t *testing.T) {
-	cache := CacheConfig{CacheSettings: CacheSettings{DataDir: filepath.Join(t.TempDir(), "receipt"), TTL: time.Hour}}
+func TestGraphStoreReceiptReopensSparseNamespacedVertexProjection(t *testing.T) {
+	cache := CacheConfig{
+		CacheSettings:   CacheSettings{DataDir: filepath.Join(t.TempDir(), "receipt"), TTL: time.Hour},
+		namespaceFormat: keyspace.Version,
+	}
 	replication := ReplicationConfig{NodeID: hlc.NodeID{0x52}, nodeIDExplicit: true}
 	log := MutationLogConfig{Capacity: 8, SubscriberBuffer: 2}
+	vertex := &pb.Vertex{
+		Key: "data:sys:literal", Value: &pb.Vertex_String_{String_: "retained"},
+		Expiration: timestamppb.New(time.Now().UTC().Add(time.Hour)),
+	}
 	for _, mode := range []ReceiptMode{ReceiptModeFresh, ReceiptModeRestart} {
 		receipt := validReceiptProviderConfig(mode)
 		runtime, closeRuntime, err := NewServingRuntime(receipt, cache, SearchConfig{}, log, replication, backup.Config{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if runtime.GraphCache().OmitsPermanentIsolatedVertices() {
-			t.Errorf("Receipt mode %v selected the sparse Vertex projection", mode)
+		t.Cleanup(closeRuntime)
+		public := runtime.Executor().Public()
+		if mode == ReceiptModeFresh {
+			if _, err := public.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if graph := runtime.GraphCache(); !graph.OmitsPermanentIsolatedVertices() ||
+			graph.VertexCount() != 1 || len(graph.SnapshotReplication().Graph.Vertices) != 0 {
+			t.Fatalf("Receipt mode %v did not omit the journaled isolated Vertex descriptor", mode)
+		}
+		got, err := public.GetVertex(t.Context(), &pb.GetVertexRequest{Key: vertex.GetKey()})
+		if err != nil || !proto.Equal(got.GetVertex(), vertex) || runtime.Executor().LocalSeq(replication.NodeID) != 1 {
+			t.Fatalf("Receipt mode %v changed the exact namespaced cut: %v, %v", mode, got, err)
 		}
 		closeRuntime()
+	}
+	cache.namespaceFormat = ""
+	_, closeRuntime, err := NewServingRuntime(validReceiptProviderConfig(ReceiptModeRestart), cache, SearchConfig{}, log, replication, backup.Config{}, nil)
+	if closeRuntime != nil {
+		closeRuntime()
+	}
+	if err == nil || !strings.Contains(err.Error(), "namespace binding") {
+		t.Fatalf("Receipt restart opened the same cut under a different namespace: %v", err)
 	}
 }
 

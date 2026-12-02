@@ -41,7 +41,8 @@ type ReceiptWholeStateSource struct {
 	capture func(context.Context, mutationreceipt.Config) (ReceiptWholeStateCapture, error)
 }
 
-// Capture returns one detached publication cut.
+// Capture returns one detached publication cut for a fully materialized graph.
+// A sparse runtime streams the same state through the native Tarp Snapshot.
 func (c *ReceiptWholeStateSource) Capture(
 	ctx context.Context,
 	policy mutationreceipt.Config,
@@ -133,7 +134,7 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 			return ctxToConnect(err)
 		}
 		if cache.OmitsPermanentIsolatedVertices() {
-			return errors.New("receipt whole-state capture requires the native Tarp Snapshot for a sparse graph")
+			return errors.New("sparse graph requires the native Tarp Snapshot")
 		}
 		var captureErr error
 		receipts, captureErr = c.owner.store.Snapshot()
