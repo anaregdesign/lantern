@@ -7489,6 +7489,20 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 }
 
 func TestDurableReceiptSnapshotSignedWireReusesEquivalentGraph(t *testing.T) {
+	testDurableReceiptSnapshotSignedWireGraphProjection(t, false, false)
+}
+
+func TestDurableReceiptSnapshotSignedWireAppendedSourceProjection(t *testing.T) {
+	t.Run("permanent", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, true, false)
+	})
+	t.Run("finite fallback", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, true, true)
+	})
+}
+
+func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, appendSources, finiteSource bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	const namespace, resident = "namespaced-v1", "equivalent-receipt-resident"
@@ -7562,10 +7576,36 @@ func TestDurableReceiptSnapshotSignedWireReusesEquivalentGraph(t *testing.T) {
 	})); err != nil {
 		t.Fatal(err)
 	}
+	edgeKey := graphstore.EdgeKey[string]{Tail: "data:" + resident, Head: "data:" + resident}
+	edgeOrigin := hlc.NodeID{0x2a}
+	edgeWall := now.Add(-time.Second).UnixNano()
+	add := func(seq uint64, weight float32, expiration *timestamppb.Timestamp) {
+		t.Helper()
+		id := graphcache.ContribID{byte(seq)}
+		if err := f.primary[0].ApplyMutation(ctx, &pb.Mutation{
+			NamespaceFormat: namespace, Seq: seq, Origin: edgeOrigin[:],
+			Hlc: &pb.HLCTimestamp{WallNs: edgeWall + int64(seq), NodeId: edgeOrigin[:]},
+			Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{
+				AddEdge: &pb.AddEdgeRequest{Edge: &pb.Edge{
+					Tail: edgeKey.Tail, Head: edgeKey.Head, Weight: weight, Expiration: expiration,
+				}, ContribId: id[:]},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if appendSources {
+		add(1, 3, nil)
+	}
 	stopSeed := start()
 	defer stopSeed()
 	if !waitForVertex(t, target.runtime.GraphCache(), "data:"+resident, 4*time.Second) {
 		t.Fatal("initial signed Subscribe did not deliver the Graph")
+	}
+	if appendSources {
+		if got, ok := waitForEdge(t, target.runtime.GraphCache(), edgeKey.Tail, edgeKey.Head, 3, 4*time.Second); !ok {
+			t.Fatalf("initial signed Subscribe Edge = %v", got)
+		}
 	}
 	stopSeed()
 	before, ok := f.lastSeq(1)
@@ -7585,6 +7625,39 @@ func TestDurableReceiptSnapshotSignedWireReusesEquivalentGraph(t *testing.T) {
 	})
 	defer closeOld()
 
+	if appendSources {
+		var deadline *timestamppb.Timestamp
+		if finiteSource {
+			deadline = expiration
+		}
+		add(2, 7, deadline)
+		add(3, 11, nil)
+	}
+	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSources := func(view *graphstore.ReadView, original bool) {
+		t.Helper()
+		for seq, weight := range []float32{3, 7, 11} {
+			id := graphstore.SourceID{ContribID: [24]byte{byte(seq + 1)}}
+			got, found, err := rows.GetSource(view.Snapshot, view.Generation, edgeKey, id)
+			if original && seq > 0 {
+				if found || err != nil {
+					t.Fatalf("retained view contains incoming Source %v: %+v/%t/%v", id, got, found, err)
+				}
+				continue
+			}
+			var deadline time.Time
+			if seq == 1 && finiteSource {
+				deadline = expiration.AsTime()
+			}
+			if err != nil || !found || got.Weight != weight || !got.Expiration.Equal(deadline) ||
+				got.HLC != (hlc.Timestamp{WallNs: edgeWall + int64(seq+1), NodeID: edgeOrigin}) {
+				t.Fatalf("Source %v = %+v/%t/%v, want weight %v and deadline %v", id, got, found, err, weight, deadline)
+			}
+		}
+	}
 	status := func(raw graphv1connect.LanternServiceClient, id []byte) *pb.ReceiptStatus {
 		t.Helper()
 		got, err := raw.GetReceiptStatus(ctx, connect.NewRequest(&pb.GetReceiptStatusRequest{OperationId: id}))
@@ -7615,13 +7688,17 @@ func TestDurableReceiptSnapshotSignedWireReusesEquivalentGraph(t *testing.T) {
 	}
 	sourceOrigin := configs[0].NodeID
 	cutoff := source.server.svc.LocalSeq(sourceOrigin)
-	if first, ok := f.firstSeq(0); !ok || first <= 2 || cutoff != 5 {
+	if first, ok := f.firstSeq(0); !ok || first <= before+1 || cutoff != 5 {
 		t.Fatalf("receipt-only commits did not produce a relay gap: %d/%t cutoff=%d", first, ok, cutoff)
 	}
 	if err := source.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		equal, err := old.Rows().EqualGraph(ctx, view.Rows())
-		if err != nil || !equal {
-			t.Fatalf("source receipts changed Graph bytes: %t/%v", equal, err)
+		if err != nil || equal == appendSources {
+			t.Fatalf("sender Graph byte equality = %t/%v, with Source appends %t", equal, err, appendSources)
+		}
+		if appendSources {
+			checkSources(old, true)
+			checkSources(view, false)
 		}
 		return nil
 	}); err != nil {
@@ -7642,25 +7719,46 @@ func TestDurableReceiptSnapshotSignedWireReusesEquivalentGraph(t *testing.T) {
 	}
 	stopInstall()
 	projected := configuredTarget.Load()
-	if projected == nil || projected == target.runtime.GraphCache() || projected.StorageBoundTo(target.runtime.GraphStore()) ||
-		projected.VertexCount() != 0 || projected.EdgeCount() != 0 {
-		t.Fatal("signed equivalent Snapshot constructed detached Graph descriptors")
+	if projected == nil || projected == target.runtime.GraphCache() {
+		t.Fatal("signed Snapshot did not configure a separate candidate")
+	}
+	if finiteSource {
+		if projected.VertexCount() != 1 || projected.EdgeCount() != 1 {
+			t.Fatal("finite Source Snapshot did not use the detached projection")
+		}
+	} else if projected.StorageBoundTo(target.runtime.GraphStore()) || projected.VertexCount() != 0 || projected.EdgeCount() != 0 {
+		t.Fatal("signed Snapshot constructed detached Graph descriptors")
 	}
 	if after, ok := f.lastSeq(1); !ok || after != before+1 {
 		t.Fatalf("receipt baseline advanced relay %d → %d (%t)", before, after, ok)
 	}
 	if err := target.runtime.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
-		equal, err := old.Rows().EqualGraph(ctx, active.Rows())
-		if err != nil || !equal || old.Generation == active.Generation {
-			t.Fatalf("selected active Graph = %t/%v, generations %d → %d", equal, err, old.Generation, active.Generation)
+		if old.Generation == active.Generation {
+			t.Fatal("signed receipt Snapshot did not select a fresh generation")
 		}
-		return nil
+		return source.runtime.GraphStore().WithReadView(func(sourceView *graphstore.ReadView) error {
+			equal, err := active.Rows().EqualGraph(ctx, sourceView.Rows())
+			if err != nil || !equal {
+				t.Fatalf("selected Graph differs from source raw rows: %t/%v", equal, err)
+			}
+			return nil
+		})
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if records := finishBackup(); len(records) != 1 || records[0].GetVertex().GetKey() != resident ||
-		!proto.Equal(records[0].GetVertex().GetExpiration(), expiration) {
-		t.Fatalf("pinned Backup lost original vertex: %v", records)
+	backup := finishBackup()
+	if len(backup) == 0 || backup[0].GetVertex().GetKey() != resident ||
+		!proto.Equal(backup[0].GetVertex().GetExpiration(), expiration) {
+		t.Fatalf("pinned Backup lost original vertex: %v", backup)
+	}
+	if appendSources {
+		if len(backup) != 2 || backup[1].GetEdge().GetWeight() != 3 ||
+			backup[1].GetEdge().GetTail() != resident || backup[1].GetEdge().GetHead() != resident {
+			t.Fatalf("pinned Backup contains a changed Edge: %v", backup)
+		}
+		checkSources(old, true)
+	} else if len(backup) != 1 {
+		t.Fatalf("pinned Backup gained rows: %v", backup)
 	}
 	if newEndpoint := receiptProtocolCapability(t, target).GetEndpoint(); proto.Equal(newEndpoint, oldEndpoint) {
 		t.Fatal("equivalent Graph selector did not rotate the receipt endpoint")
@@ -7674,6 +7772,20 @@ func TestDurableReceiptSnapshotSignedWireReusesEquivalentGraph(t *testing.T) {
 		}
 		if got := wire.server.svc.LocalSeq(sourceOrigin); got != cutoff {
 			t.Fatalf("installed source frontier = %d, want %d", got, cutoff)
+		}
+		if appendSources {
+			if got := wire.server.svc.LocalSeq(edgeOrigin); got != 3 {
+				t.Fatalf("installed edge frontier = %d, want 3", got)
+			}
+			if got, live := wire.runtime.GraphCache().GetWeight(edgeKey.Tail, edgeKey.Head); !live || got != 21 {
+				t.Fatalf("installed Edge fold = %v/%t, want 21/true", got, live)
+			}
+			if err := wire.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				checkSources(view, false)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	check(target)

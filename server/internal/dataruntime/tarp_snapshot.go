@@ -566,7 +566,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	if err != nil {
 		return nil, err
 	}
-	var reusedGraph *graphcache.ColdVertexSnapshotBase
+	var reusedGraph *receiptGraphReuse
 	graph := item.candidate.Graph
 	if item.candidate.PrepareGraph != nil {
 		var at time.Time
@@ -577,7 +577,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if graph == nil || at.IsZero() {
 			return nil, errors.New("service: incomplete prepared receipt graph")
 		}
-		reusedGraph, err = s.reusableReceiptGraph(ctx, rows, target)
+		reusedGraph, err = s.reusableReceiptGraph(ctx, rows, target, at)
 		if err != nil {
 			return nil, err
 		}
@@ -649,18 +649,33 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}, nil
 }
 
+type receiptGraphReuse struct {
+	base    *graphcache.ColdVertexSnapshotBase
+	appends *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
+}
+
 // reusableReceiptGraph compares and certifies the prepared Graph on one
 // reserved cut. Drift retries before allocating a detached projection.
 func (s *Executor) reusableReceiptGraph(
-	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation,
-) (*graphcache.ColdVertexSnapshotBase, error) {
-	var reused *graphcache.ColdVertexSnapshotBase
+	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time,
+) (*receiptGraphReuse, error) {
+	var reused *receiptGraphReuse
 	err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
-		equal, err := staged.EqualGraph(ctx, active.Rows())
+		var counts map[graphstore.EdgeKey[string]]int
+		var matches bool
+		var err error
+		if s.namespaceFormat != "" {
+			// Native namespaced receipt staging accepts only protected
+			// Edge frames. The complete raw proof keeps all other Graph
+			// rows, including the Edge headers and endpoint metadata.
+			counts, matches, err = rows.CompareGraphSourceAppends(ctx, staged, active.Rows())
+		} else {
+			matches, err = staged.EqualGraph(ctx, active.Rows())
+		}
 		if err != nil {
 			return s.receiptGraphReuseProbeError(ctx, err)
 		}
-		if !equal {
+		if !matches {
 			return nil
 		}
 		// Reuse skips detached recovery, so its staged metadata must
@@ -672,8 +687,19 @@ func (s *Executor) reusableReceiptGraph(
 		if err != nil {
 			return s.receiptGraphReuseProbeError(ctx, err)
 		}
-		if certified.CanReuseDescriptors(active) {
-			reused = certified
+		if !certified.CanReuseDescriptors(active) {
+			return nil
+		}
+		if len(counts) == 0 {
+			reused = &receiptGraphReuse{base: certified}
+			return nil
+		}
+		appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), rows.Recovery(staged), counts, at)
+		if err != nil {
+			return err
+		}
+		if appends != nil {
+			reused = &receiptGraphReuse{base: certified, appends: appends}
 		}
 		return nil
 	})
@@ -726,7 +752,7 @@ type tarpReceiptInstall struct {
 	graph       *graphcache.GraphCache[string, *pb.Vertex]
 	ledger      tarpReceiptCut
 	originCount int
-	reusedGraph *graphcache.ColdVertexSnapshotBase
+	reusedGraph *receiptGraphReuse
 }
 
 func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker, release func(mutationlog.Entry)) error {

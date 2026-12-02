@@ -38,8 +38,9 @@ func appendSourceOrderStamp(dst []byte, stamp hlc.Timestamp) []byte {
 // GraphSourceInsertions describes exact explicit Source inserts. The caller
 // must keep their lookup stable until comparison ends.
 type GraphSourceInsertions struct {
-	count   int
-	matches func(tarp.Entry) bool
+	count    int
+	matches  func(tarp.Entry) bool
+	complete func() bool
 }
 
 // SourceInsertions binds the canonical primary and order rows for count
@@ -113,6 +114,82 @@ func (r *Rows[K, V]) SourceInsertionsForEdges(gen uint64, keys []EdgeKey[K], cou
 		var scratch [hlcSize]byte
 		return bytes.Equal(stamp, appendSourceOrderStamp(scratch[:0], want.HLC))
 	}}, nil
+}
+
+// Snapshot Source-append proofs are deliberately small. Exceeding either
+// limit leaves the ordinary detached Snapshot restore available.
+const (
+	MaxSnapshotSourceAppends        = 512
+	MaxSnapshotSourceAppendKeyBytes = 4 << 20
+)
+
+// CompareGraphSourceAppends compares staged with active, allowing only exact
+// canonical primary/order pairs for additional permanent explicit Sources.
+// Counts are per Edge and are populated only on complete equality. The
+// caller must separately certify the active projection and unchanged headers.
+func (r *Rows[K, V]) CompareGraphSourceAppends(
+	ctx context.Context, staged, active GenerationRows,
+) (map[EdgeKey[K]]int, bool, error) {
+	var counts map[EdgeKey[K]]int
+	var pending map[string]struct{}
+	var added, keyBytes int
+	const familyOffset = 1 + 8 // domain + generation prefix
+	insertions := &GraphSourceInsertions{
+		count:    MaxSnapshotSourceAppends * 2,
+		complete: func() bool { return len(pending) == 0 },
+		matches: func(row tarp.Entry) bool {
+			if len(row.Key) <= familyOffset {
+				return false
+			}
+			switch row.Key[familyOffset] {
+			case sourceFamily:
+				cost := 2*len(row.Key) + hlcSize
+				if added == MaxSnapshotSourceAppends || cost > MaxSnapshotSourceAppendKeyBytes-keyBytes {
+					return false
+				}
+				tuple, entry, err := decodeSourceRow(row)
+				if err != nil || entry.ID.ContribID == ([24]byte{}) || !entry.Source.Expiration.IsZero() ||
+					entry.Source.HLC == (hlc.Timestamp{}) || math.IsNaN(float64(entry.Source.Weight)) ||
+					math.IsInf(float64(entry.Source.Weight), 0) || !bytes.Equal(row.Value, encodeSource(entry.Source)) {
+					return false
+				}
+				key, err := r.decodeEdgeKey(tuple.Edge)
+				if err != nil {
+					return false
+				}
+				primary, err := r.sourceKey(staged.ID(), sourceFamily, key, entry.ID)
+				if err != nil || !bytes.Equal(primary, row.Key) {
+					return false
+				}
+				order, err := tuple.orderKey(entry.Source.HLC)
+				if err != nil {
+					return false
+				}
+				if pending == nil {
+					pending = make(map[string]struct{})
+					counts = make(map[EdgeKey[K]]int)
+				}
+				pending[string(order)] = struct{}{}
+				counts[key]++
+				added++
+				keyBytes += cost
+				return true
+			case sourceOrderFamily:
+				if _, expected := pending[string(row.Key)]; !expected || len(row.Value) != 0 {
+					return false
+				}
+				delete(pending, string(row.Key))
+				return true
+			default:
+				return false
+			}
+		},
+	}
+	matches, err := staged.compareGraphRecords(ctx, active, insertions, nil)
+	if err != nil || !matches {
+		return nil, false, err
+	}
+	return counts, true, nil
 }
 
 // ReplaceSource co-stages a canonical Source and its ordering key. Before

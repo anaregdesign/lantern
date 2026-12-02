@@ -394,3 +394,152 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 		t.Fatalf("equivalent generation Source = %+v", row)
 	}
 }
+
+func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "v", Head: "v"}
+	oldID, newID := graphstore.SourceID{ContribID: [24]byte{1}}, graphstore.SourceID{ContribID: [24]byte{2}}
+	oldSource := graphstore.Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 3}
+	newSource := graphstore.Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 7}
+	seed := func(gen uint64, w graphstore.Writer) error {
+		if err := rows.PutVertex(w, gen, "v", graphstore.Vertex[string]{Value: "kept"}); err != nil {
+			return err
+		}
+		if err := rows.PutEdge(w, gen, key, graphstore.Edge{}); err != nil {
+			return err
+		}
+		if err := rows.ReplaceSource(w, gen, key, oldID, nil, &oldSource); err != nil {
+			return err
+		}
+		if err := rows.MarkIncomingEdgeIndex(w, gen); err != nil {
+			return err
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return seed(gen, w)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	live := NewGraphCacheWithStaging[string, string](time.Hour)
+	if err := live.RestoreStorage(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	configured := live.NewStorageSnapshotCandidate()
+	base, err := live.CertifyColdVertexSnapshotBase(ctx, rows, old)
+	if err != nil || !base.CanReuseDescriptors(old) {
+		t.Fatalf("could not certify old Graph: %v/%v", base, err)
+	}
+	bucket := live.edges.bucket("v", "v")
+	id, found := live.dict.lookup("v")
+	if bucket == nil || !found {
+		t.Fatal("old descriptor missing")
+	}
+	live.gcSweepPlan = []vertexID{id}
+
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		if err := seed(gen, w); err != nil {
+			return err
+		}
+		return rows.ReplaceSource(w, gen, key, newID, nil, &newSource)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var appended *SnapshotAddedSourceReuse[string, string]
+	if err := target.InspectBase(ctx, func(base *graphstore.ReadView, staged graphstore.GenerationRows) error {
+		counts, exact, err := rows.CompareGraphSourceAppends(ctx, staged, base.Rows())
+		if err != nil || !exact || counts[key] != 1 {
+			t.Fatalf("raw append proof = %v/%t/%v", counts, exact, err)
+		}
+		appended, err = live.PrepareSnapshotAddedSourceReuse(ctx, db, rows.Recovery(staged), counts, time.Now())
+		return err
+	}); err != nil || appended == nil {
+		t.Fatalf("Source fold proof = %v/%v", appended, err)
+	}
+
+	start := func() *WholeStateInstall[string, string] {
+		t.Helper()
+		stage, err := live.BeginStorageGenerationInstallWithSourceAppends(configured, base, appended)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stage
+	}
+	check := func(want float32, selected bool) {
+		t.Helper()
+		if got, live := live.GetWeight("v", "v"); !live || got != want {
+			t.Fatalf("serving Edge fold = %v/%t, want %v/true", got, live, want)
+		}
+		if live.edges.bucket("v", "v") != bucket || (live.gcSweepPlan == nil) != selected {
+			t.Fatal("Source append replaced the old descriptor or reset GC at the wrong cut")
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, newID)
+			if err != nil || found != selected || (found && got != newSource) {
+				t.Fatalf("selected raw Source = %+v/%t/%v, expected selection %t", got, found, err, selected)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, found, err := rows.GetSource(old.Snapshot, old.Generation, key, newID); found || err != nil {
+			t.Fatalf("old pin observed the new Source: %t/%v", found, err)
+		}
+	}
+
+	stage := start()
+	defer stage.Abort()
+	stage.Commit()
+	check(3, false)
+
+	refused := errors.New("test: reject Source append selector")
+	stage = start()
+	defer stage.Abort()
+	err = target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return refused })
+	stage.Abort()
+	if !errors.Is(err, refused) {
+		t.Fatalf("expected definite selector refusal, got %v", err)
+	}
+	check(3, false)
+
+	stage = start()
+	defer stage.Abort()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	stage.CommitStorageGeneration()
+	check(10, true)
+}

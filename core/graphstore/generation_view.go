@@ -309,11 +309,16 @@ func (v GenerationRows) compareGraphRecords(ctx context.Context, other Generatio
 			return false, err
 		}
 	}
-	want := 0
-	if inserts != nil {
-		want = inserts.count
+	if more {
+		return false, ctx.Err()
 	}
-	return !more && inserted == want, ctx.Err()
+	if inserts == nil {
+		return true, ctx.Err()
+	}
+	if inserts.complete != nil {
+		return inserts.complete(), ctx.Err()
+	}
+	return inserted == inserts.count, ctx.Err()
 }
 
 // VerifyGraphMetadata checks the generation builder's projection completion

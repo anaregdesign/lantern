@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -425,5 +426,150 @@ func TestSourceInsertionsForEdgesBindBothRowsToCompositeIdentity(t *testing.T) {
 	}
 	if _, err := rows.SourceInsertionsForEdges(generation, []EdgeKey[string]{a, a}, 2, lookup); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("duplicate affected bucket = %v", err)
+	}
+}
+
+func TestCompareGraphSourceAppendsRequiresExactBoundedPairs(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := EdgeKey[string]{Tail: "a\x00", Head: "b"}
+	second := EdgeKey[string]{Tail: first.Head, Head: first.Tail}
+	wide := EdgeKey[string]{Tail: strings.Repeat("long", 4096), Head: first.Head}
+	oldID := SourceID{ContribID: [24]byte{1}}
+	newID := SourceID{ContribID: [24]byte{2}}
+	old := Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 3}
+	add := Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 5}
+	seed := func(gen uint64, b Writer) error {
+		for _, key := range []EdgeKey[string]{first, second, wide} {
+			if err := rows.PutEdge(b, gen, key, Edge{}); err != nil {
+				return err
+			}
+			if err := rows.ReplaceSource(b, gen, key, oldID, nil, &old); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
+		return seed(gen, b)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	type writeRows func(uint64, Writer) error
+	for _, tc := range []struct {
+		name  string
+		write writeRows
+		match bool
+		count int
+	}{
+		{name: "equal", match: true},
+		{name: "same explicit ID on different buckets", match: true, count: 1, write: func(gen uint64, b Writer) error {
+			for _, key := range []EdgeKey[string]{first, second} {
+				if err := rows.ReplaceSource(b, gen, key, newID, nil, &add); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{name: "primary without order", write: func(gen uint64, b Writer) error {
+			return rows.PutSource(b, gen, first, newID, add)
+		}},
+		{name: "order without primary", write: func(gen uint64, b Writer) error {
+			tuple, err := rows.sourceTuple(gen, sourceFamily, first, newID)
+			if err != nil {
+				return err
+			}
+			key, err := tuple.orderKey(add.HLC)
+			if err != nil {
+				return err
+			}
+			b.Put(key, nil)
+			return nil
+		}},
+		{name: "wrong order stamp", write: func(gen uint64, b Writer) error {
+			if err := rows.PutSource(b, gen, first, newID, add); err != nil {
+				return err
+			}
+			tuple, err := rows.sourceTuple(gen, sourceFamily, first, newID)
+			if err != nil {
+				return err
+			}
+			key, err := tuple.orderKey(old.HLC)
+			if err != nil {
+				return err
+			}
+			b.Put(key, nil)
+			return nil
+		}},
+		{name: "finite Source", write: func(gen uint64, b Writer) error {
+			finite := add
+			finite.Expiration = time.Unix(3, 0)
+			return rows.ReplaceSource(b, gen, first, newID, nil, &finite)
+		}},
+		{name: "replaced Source", write: func(gen uint64, b Writer) error {
+			return rows.ReplaceSource(b, gen, first, oldID, &old, &add)
+		}},
+		{name: "removed Source", write: func(gen uint64, b Writer) error {
+			return rows.ReplaceSource(b, gen, first, oldID, &old, nil)
+		}},
+		{name: "changed header", write: func(gen uint64, b Writer) error {
+			return rows.PutEdge(b, gen, first, Edge{HLC: old.HLC})
+		}},
+		{name: "more than the key byte budget", write: func(gen uint64, b Writer) error {
+			for i := range 128 {
+				id := SourceID{ContribID: [24]byte{0xfd, byte(i)}}
+				if err := rows.ReplaceSource(b, gen, wide, id, nil, &add); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{name: "more than the maximum number", write: func(gen uint64, b Writer) error {
+			for i := 0; i <= MaxSnapshotSourceAppends; i++ {
+				id := SourceID{ContribID: [24]byte{0xfe, byte(i >> 8), byte(i)}}
+				if err := rows.ReplaceSource(b, gen, first, id, nil, &add); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			if err := target.Apply(seed); err != nil {
+				t.Fatal(err)
+			}
+			if tc.write != nil {
+				if err := target.Apply(tc.write); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := target.Inspect(ctx, func(active, staged GenerationRows) error {
+				counts, matched, err := rows.CompareGraphSourceAppends(ctx, staged, active)
+				if err != nil || matched != tc.match || counts[first] != tc.count || counts[second] != tc.count ||
+					(tc.count == 0 && counts != nil) || (tc.count > 0 && len(counts) != 2) {
+					t.Fatalf("append comparison = %v/%t/%v, want count %d in each Edge, match %t", counts, matched, err, tc.count, tc.match)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
