@@ -28,6 +28,7 @@ type storedEdgeResetEffect struct {
 	dropThrough             hlc.Timestamp
 	pruneThrough            time.Time
 	requiresSurvivingSource bool
+	removeHeader            bool
 }
 
 func (e storedEdgeResetEffect) keeps(id graphstore.SourceID, row graphstore.Source) bool {
@@ -67,6 +68,9 @@ func stageStoredEdgeResetRows[S comparable, T any](
 	if effect.requiresSurvivingSource && !survivor {
 		return fmt.Errorf("%w: scoped Edge reset lost its committed survivor", graphstore.ErrInvalidRow)
 	}
+	if effect.removeHeader && survivor {
+		return fmt.Errorf("%w: scoped Edge Delete has an unexpected committed survivor", graphstore.ErrInvalidRow)
+	}
 	if !before.equal(effect.replacement) {
 		var old, next *graphstore.Source
 		if before.present {
@@ -79,10 +83,14 @@ func stageStoredEdgeResetRows[S comparable, T any](
 			return err
 		}
 	}
+	if effect.removeHeader {
+		return rows.DeleteEdge(batch, view.Generation, key)
+	}
 	return rows.UpdateEdge(batch, view.Generation, key, effect.header)
 }
 
 type ownedEdgeResetCut struct {
+	present   bool
 	header    graphstore.Edge
 	reset     storedResetSource
 	barrier   hlc.Timestamp
@@ -90,7 +98,7 @@ type ownedEdgeResetCut struct {
 }
 
 func (c ownedEdgeResetCut) equal(other ownedEdgeResetCut) bool {
-	return c.header == other.header && c.reset.equal(other.reset) && c.barrier == other.barrier &&
+	return c.present == other.present && c.header == other.header && c.reset.equal(other.reset) && c.barrier == other.barrier &&
 		c.tombstone.ts == other.tombstone.ts && c.tombstone.expiration.Equal(other.tombstone.expiration)
 }
 
@@ -140,8 +148,8 @@ func prepareStoredEdgeResetOwner[S comparable, T any](
 		return nil, graphstore.ErrInvalidRow
 	}
 	owner := &StoredEdgeResetOwner[S, T]{store: base.store, key: base.key, lineage: view.Lineage()}
-	before, present, err := owner.readCut(view)
-	if err != nil || !present {
+	before, err := owner.readCut(view)
+	if err != nil || !before.present {
 		return nil, err
 	}
 	state := causalState{watermark: before.header.HLC, hasWatermark: true, barrier: before.barrier, tombstone: before.tombstone}
@@ -168,8 +176,8 @@ func prepareStoredEdgeResetOwner[S comparable, T any](
 	owner.effect = storedEdgeResetEffect{header: owner.after.header, replacement: owner.after.reset,
 		dropThrough: reset.dropThrough, pruneThrough: applicationTime, requiresSurvivingSource: !reset.hasReplacement}
 	if !reset.hasReplacement {
-		// This lane keeps an existing committed bucket. Creating its next
-		// header would require a different ownership proof.
+		// An existing survivor keeps the committed header. A terminal
+		// Delete instead changes its witness to complete bucket absence.
 		for source, err := range base.store.rows.Sources(ctx, view.Snapshot, view.Generation, base.key) {
 			if err != nil {
 				return nil, err
@@ -178,51 +186,68 @@ func prepareStoredEdgeResetOwner[S comparable, T any](
 				return owner, nil
 			}
 		}
-		return nil, ctx.Err()
+		if err := ctx.Err(); err != nil || op != deleteWrite {
+			return nil, err
+		}
+		// Absence itself cannot identify this Delete. Require its distinct
+		// D4 postimage, even if another expired marker would admit it.
+		if owner.after.tombstone.ts != reset.dropThrough || !owner.after.tombstone.expiration.Equal(deadline) ||
+			before.tombstone.ts == reset.dropThrough && before.tombstone.expiration.Equal(deadline) {
+			return nil, nil
+		}
+		owner.after.present = false
+		owner.after.header = graphstore.Edge{}
+		owner.effect.requiresSurvivingSource = false
+		owner.effect.removeHeader = true
 	}
 	return owner, nil
 }
 
-func (o *StoredEdgeResetOwner[S, T]) readCut(view *graphstore.ReadView) (ownedEdgeResetCut, bool, error) {
+func (o *StoredEdgeResetOwner[S, T]) readCut(view *graphstore.ReadView) (ownedEdgeResetCut, error) {
 	var cut ownedEdgeResetCut
 	if view == nil || view.Database() != o.store.db || view.Lineage() != o.lineage {
-		return cut, false, graphstore.ErrGenerationChanged
+		return cut, graphstore.ErrGenerationChanged
 	}
 	rows := o.store.rows
 	header, found, err := rows.GetEdge(view.Snapshot, view.Generation, o.key)
-	if err != nil || !found {
-		return cut, found, err
-	}
-	cut.header = header
-	cut.reset.row, cut.reset.present, err = rows.GetSource(view.Snapshot, view.Generation, o.key, graphstore.SourceID{})
-	if err != nil {
-		return cut, false, err
-	}
-	state, err := readStoredEdgeCausalState(rows, view, o.key, header)
-	cut.barrier, cut.tombstone = state.barrier, state.tombstone
-	return cut, true, err
-}
-
-func (o *StoredEdgeResetOwner[S, T]) verifiedCut(view *graphstore.ReadView) (ownedEdgeResetCut, error) {
-	cut, found, err := o.readCut(view)
 	if err != nil {
 		return cut, err
 	}
-	if !found || !cut.equal(o.before) && !cut.equal(o.after) {
+	cut.present, cut.header = found, header
+	if found {
+		cut.reset.row, cut.reset.present, err = rows.GetSource(view.Snapshot, view.Generation, o.key, graphstore.SourceID{})
+		if err != nil {
+			return cut, err
+		}
+	}
+	state, err := readStoredEdgeCausalState(rows, view, o.key, header)
+	cut.barrier, cut.tombstone = state.barrier, state.tombstone
+	return cut, err
+}
+
+func (o *StoredEdgeResetOwner[S, T]) verifiedCut(ctx context.Context, view *graphstore.ReadView) (ownedEdgeResetCut, error) {
+	cut, err := o.readCut(view)
+	if err != nil {
+		return cut, err
+	}
+	if !cut.equal(o.before) && !cut.equal(o.after) {
 		return cut, fmt.Errorf("%w: committed Edge reset preimage changed", graphstore.ErrInvalidRow)
 	}
-	return cut, nil
+	if !cut.present {
+		err = o.store.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, o.key)
+	}
+	return cut, err
 }
 
 // verifyAddCut distinguishes the originally accepted Add preimage from
 // this reset's exact committed postimage. Retained D4 bytes remain evidence
 // after their deadline because mutation recovery excludes storage cleanup.
 // The caller proves Add ownership.
-func (o *StoredEdgeResetOwner[S, T]) verifyAddCut(view *graphstore.ReadView, original graphstore.Edge) (bool, error) {
+func (o *StoredEdgeResetOwner[S, T]) verifyAddCut(ctx context.Context, view *graphstore.ReadView, original graphstore.Edge) (bool, error) {
 	if original != o.before.header {
 		return false, fmt.Errorf("%w: Add preimage differs from the owned Edge reset", graphstore.ErrInvalidRow)
 	}
-	cut, err := o.verifiedCut(view)
+	cut, err := o.verifiedCut(ctx, view)
 	return err == nil && cut.equal(o.after), err
 }
 
@@ -239,9 +264,12 @@ func (o *StoredEdgeResetOwner[S, T]) StoreRows(
 		return err
 	}
 	return o.store.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
-		current, err := o.verifiedCut(view)
+		current, err := o.verifiedCut(ctx, view)
 		if err != nil {
 			return err
+		}
+		if !current.present {
+			return nil // Exact terminal postimage already selected.
 		}
 		if err := stageStoredEdgeResetRows(ctx, rows, view, batch, o.key, current.header, current.reset, o.effect); err != nil {
 			return err
@@ -342,8 +370,9 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(
 }
 
 // TryApplyStoredEdgeDeleteOverPending applies delayed Deletes to distinct
-// existing buckets with live D4 and committed surviving Sources. A nonnil
-// batch means every Delete was accepted under the caller's serving cut.
+// existing buckets with live D4. A terminal Delete removes the header only
+// if it masks all of the committed and pending Sources. A nonnil batch
+// means every Delete was accepted under the caller's serving cut.
 func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(
 	ctx context.Context, keys []EdgeKey[S], stamp hlc.Timestamp, expiration time.Time,
 ) (StoredEdgeResetBatch[S, T], error) {
@@ -502,6 +531,10 @@ func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[
 	}
 	if plan.op == deleteWrite {
 		c.setEdgeTombstoneLocked(plan.key.Tail, plan.key.Head, plan.stamp, plan.deadline)
+		if next.reset.effect.removeHeader {
+			c.storage.retainDetachedReset(next.base.key, bucket)
+			c.deleteEdgeLocked(plan.key.Tail, plan.key.Head)
+		}
 	} else {
 		c.clearEdgeTombstoneLocked(plan.key.Tail, plan.key.Head)
 	}
@@ -533,12 +566,18 @@ func (r *pendingStoredEdgeReader[S, T]) planOverlappingReset(
 		}
 	}
 	for _, pending := range r.sources {
+		if owner.effect.removeHeader && owner.effect.keeps(pending.ID, pending.Source) {
+			return nil, summary, nil
+		}
 		if _, found, err := rows.GetSource(view.Snapshot, view.Generation, r.base.key, pending.ID); err != nil || found {
 			return nil, summary, err
 		}
 	}
 	projected := *r
 	projected.reset, projected.resetPending = owner, true
+	if owner.effect.removeHeader {
+		return &projected, summary, ctx.Err() // All committed and pending Sources were proven masked.
+	}
 	err = projected.walkReset(ctx, view, before.header, func(id graphstore.SourceID, source graphstore.Source) error {
 		summary.AddSource(source.Weight, source.Expiration, id.ContribID != (ContribID{}))
 		return nil
@@ -550,7 +589,7 @@ func (r *pendingStoredEdgeReader[S, T]) visitResetPinned(ctx context.Context, vi
 	if !present {
 		return graphstore.ErrInvalidRow
 	}
-	cut, err := r.reset.verifiedCut(view)
+	cut, err := r.reset.verifiedCut(ctx, view)
 	if err != nil {
 		return err
 	}
@@ -589,7 +628,12 @@ func (o *StoredEdgeResetOwner[S, T]) StoragePublished() {
 	if o == nil || o.cache == nil {
 		return
 	}
-	bucket := o.cache.edges.bucket(o.key.Tail, o.key.Head)
+	var bucket *weight
+	if o.effect.removeHeader {
+		bucket = o.store.detachedReset(o.key)
+	} else {
+		bucket = o.cache.edges.bucket(o.key.Tail, o.key.Head)
+	}
 	if bucket == nil {
 		return
 	}
@@ -601,7 +645,11 @@ func (o *StoredEdgeResetOwner[S, T]) StoragePublished() {
 	}
 	delete(bucket.changes, graphstore.SourceID{})
 	if len(pending.sources) == 0 {
-		o.store.releaseWeightLocked(o.key, bucket)
+		if o.effect.removeHeader {
+			o.store.releaseDetachedReset(o.key, bucket)
+		} else {
+			o.store.releaseWeightLocked(o.key, bucket)
+		}
 		return
 	}
 	next := *pending

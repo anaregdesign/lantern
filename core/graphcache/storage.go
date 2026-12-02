@@ -107,6 +107,9 @@ func storeFloor[S comparable, T any](rows *graphstore.Rows[S, T], batch graphsto
 }
 
 func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, key EdgeKey[S]) error {
+	if c.storage != nil && c.storage.detachedReset(graphstore.EdgeKey[S](key)) != nil {
+		return errStoredEdgeAddNeedsOwner
+	}
 	bucket := c.edges.bucket(key.Tail, key.Head)
 	if bucket != nil {
 		bucket.mu.Lock()

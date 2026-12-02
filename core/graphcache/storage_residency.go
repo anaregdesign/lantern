@@ -3,6 +3,7 @@ package graphcache
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +22,44 @@ type storageResidency[S comparable, T any] struct {
 	pending             storageSweep[S]
 	structuralCursor    storageStructuralCursor[S]
 	maintenance         func(func() error) error
+
+	// A terminal scoped Delete removes the applied topology immediately.
+	// Pending WAL owners alone retain its old bucket journal until each
+	// has acknowledged its exact rows or its original masked result.
+	hasDetachedReset atomic.Bool
+	detachedMu       sync.RWMutex
+	detachedResets   map[graphstore.EdgeKey[S]]*weight
+}
+
+func (s *storageResidency[S, T]) detachedReset(key graphstore.EdgeKey[S]) *weight {
+	if !s.hasDetachedReset.Load() {
+		return nil
+	}
+	s.detachedMu.RLock()
+	defer s.detachedMu.RUnlock()
+	return s.detachedResets[key]
+}
+
+func (s *storageResidency[S, T]) retainDetachedReset(key graphstore.EdgeKey[S], bucket *weight) {
+	s.detachedMu.Lock()
+	defer s.detachedMu.Unlock()
+	if s.detachedResets == nil {
+		s.detachedResets = make(map[graphstore.EdgeKey[S]]*weight)
+	}
+	s.detachedResets[key] = bucket
+	s.hasDetachedReset.Store(true)
+}
+
+func (s *storageResidency[S, T]) releaseDetachedReset(key graphstore.EdgeKey[S], bucket *weight) {
+	s.detachedMu.Lock()
+	defer s.detachedMu.Unlock()
+	if s.detachedResets[key] == bucket {
+		delete(s.detachedResets, key)
+		if len(s.detachedResets) == 0 {
+			s.detachedResets = nil
+			s.hasDetachedReset.Store(false)
+		}
+	}
 }
 
 // StorageBoundTo reports whether the cache restored its row access from db.
