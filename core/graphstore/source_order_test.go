@@ -49,6 +49,75 @@ func TestSourceOrderKeyMatchesSemanticTies(t *testing.T) {
 	}
 }
 
+func TestSourceAbsentAtOrderChecksBothPhysicalRows(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "a\x00", Head: "b"}
+	id := SourceID{ContribID: [24]byte{1}}
+	stamp := hlc.Timestamp{WallNs: 7, NodeID: hlc.NodeID{2}}
+	type state struct {
+		primary, order bool
+	}
+	for _, tc := range []struct {
+		name string
+		state
+	}{{"Absent", state{}}, {"PrimaryOnly", state{primary: true}}, {"OrderOnly", state{order: true}}, {"Both", state{true, true}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
+				tuple, err := rows.sourceTuple(gen, sourceFamily, key, id)
+				if err != nil {
+					return err
+				}
+				primary, err := sourceTupleCodec.Encode(tuple)
+				if err != nil {
+					return err
+				}
+				order, err := tuple.orderKey(stamp)
+				if err != nil {
+					return err
+				}
+				b.Delete(primary)
+				b.Delete(order)
+				if tc.primary {
+					if err := rows.ReplaceSource(b, gen, key, id, nil, &Source{HLC: stamp, Weight: 1}); err != nil {
+						return err
+					}
+					if !tc.order {
+						b.Delete(order)
+					}
+				} else if tc.order {
+					b.Put(order, nil)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			cut, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cut.Close()
+			want := !tc.primary && !tc.order
+			if absent, err := rows.SourceAbsentAtOrder(ctx, cut.Snapshot, cut.Generation, key, id, stamp); err != nil || absent != want {
+				t.Fatalf("absent=%t err=%v, want %t", absent, err, want)
+			}
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			if absent, err := rows.SourceAbsentAtOrder(canceled, cut.Snapshot, cut.Generation, key, id, stamp); absent || !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled absence check = %t/%v", absent, err)
+			}
+		})
+	}
+}
+
 func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
