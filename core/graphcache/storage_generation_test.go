@@ -242,6 +242,98 @@ func TestWriteStorageGenerationRejectsUnselectedDetachedSource(t *testing.T) {
 	}
 }
 
+func TestWriteStorageGenerationUsesPinnedColdVertexRows(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(4000, 0)
+	deadline := now.Add(time.Second)
+	oldStamp := hlc.Timestamp{WallNs: 5, NodeID: hlc.NodeID{1}}
+	warmStamp := hlc.Timestamp{WallNs: 6, NodeID: hlc.NodeID{2}}
+	initial := map[string]graphstore.Vertex[string]{
+		"cold":    {Value: "retained cold payload", HLC: oldStamp},
+		"warm":    {Value: "old durable payload", HLC: oldStamp},
+		"expired": {Value: "elapsed cold payload", HLC: oldStamp, Expiration: deadline},
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for key, vertex := range initial {
+			if err := rows.PutVertex(w, gen, key, vertex); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	c.applicationClock = func() time.Time { return now }
+	if err := c.RestoreStorage(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	if !c.PutVertexWithExpirationHLC("warm", "applied pending payload", time.Time{}, warmStamp) {
+		t.Fatal("warm pending replacement was rejected")
+	}
+	// The cold copy must succeed without a second hydration cut or a hot HLC.
+	delete(c.vertexHLC, "cold")
+	loads := 0
+	c.vertices.SetValueLoader(func(key string, exp time.Time) (string, error) {
+		loads++
+		return c.storage.vertex(key, exp)
+	})
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	now = deadline
+	if err := c.WriteStorageGeneration(ctx, rows, target); err != nil {
+		t.Fatal(err)
+	}
+	if loads != 0 {
+		t.Fatalf("generation copy reopened %d per-key Vertex hydration cuts", loads)
+	}
+	// The applied graph keeps its expiry floor even while the target is hidden.
+	if c.vertices.HasAt("expired", deadline.Add(-time.Nanosecond)) || c.vertexCausalBarriers["expired"] != oldStamp {
+		t.Fatal("copy lost the existing source expiry fence across clock rollback")
+	}
+	if err := target.Publish(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
+		for key, want := range map[string]graphstore.Vertex[string]{
+			"cold": initial["cold"],
+			"warm": {Value: "applied pending payload", HLC: warmStamp},
+		} {
+			got, found, err := rows.GetVertex(snap, staged, key)
+			if err != nil || !found || got != want {
+				t.Fatalf("staged %s = %+v/%t/%v, want %+v", key, got, found, err, want)
+			}
+		}
+		if _, found, err := rows.GetVertex(snap, staged, "expired"); err != nil || found {
+			t.Fatalf("staged an elapsed Vertex: %t/%v", found, err)
+		}
+		floor, found, err := rows.GetFloor(snap, staged, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "expired"})
+		if err != nil || !found || floor != (graphstore.Floor{HLC: oldStamp}) {
+			t.Fatalf("staged expiry floor = %+v/%t/%v", floor, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, "warm"); err != nil || !found || got != initial["warm"] {
+		t.Fatalf("old pin lost original committed payload: %+v/%t/%v", got, found, err)
+	}
+}
+
 func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

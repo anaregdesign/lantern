@@ -104,20 +104,25 @@ func (s *storageResidency[S, T]) vertex(key S, expiry time.Time) (T, error) {
 		if s.expectedGeneration != 0 && g != s.expectedGeneration {
 			return graphstore.ErrGenerationChanged
 		}
-		v, found, err := s.rows.GetVertex(snap, g, key)
-		if err != nil {
-			return err
-		}
-		if !found || !v.Expiration.Equal(expiry) {
-			return fmt.Errorf("%w: cold vertex does not match the committed row", graphstore.ErrInvalidRow)
-		}
+		v, err := s.readColdVertex(snap, g, key, expiry)
 		value = v.Value
-		return nil
+		return err
 	})
 	if err != nil {
 		return value, s.fence(err)
 	}
 	return value, nil
+}
+
+func (s *storageResidency[S, T]) readColdVertex(snap *tarp.Snapshot, generation uint64, key S, expiry time.Time) (graphstore.Vertex[T], error) {
+	vertex, found, err := s.rows.GetVertex(snap, generation, key)
+	if err != nil {
+		return graphstore.Vertex[T]{}, err
+	}
+	if !found || !vertex.Expiration.Equal(expiry) {
+		return graphstore.Vertex[T]{}, fmt.Errorf("%w: cold vertex does not match the committed row", graphstore.ErrInvalidRow)
+	}
+	return vertex, nil
 }
 
 // StoragePublished drops the payloads in a freshly committed publication
