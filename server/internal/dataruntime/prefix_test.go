@@ -1901,7 +1901,11 @@ func TestSparseReceiptRuntimePublishesBoundedVertexPrefixDelete(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer old.Close()
+			defer func() {
+				if err := old.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			write := rt.tarp.stage
 			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject exact prefix victims")}
 			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {

@@ -393,7 +393,11 @@ func TestSparseReceiptGraphMutationPreservesMixedOriginAndColdEndpoints(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	reject(receiver, func() error { return sink.ApplyMutation(ctx, wire) })
 	if receiver.log.Len() != 2 || sink.LocalSeq(cfg.NodeID) != 1 || receiver.receipt.store.Stats().Entries != 1 ||
 		receiver.graph.VertexCount() != 2 || len(receiver.graph.SnapshotVertices()) != 0 || receiver.graph.EdgeCount() != 0 {

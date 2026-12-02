@@ -4165,7 +4165,11 @@ func TestSparseReceiptRuntimePublishesReceiptlessPeerVertexEffects(t *testing.T)
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer pinned.Close()
+				defer func() {
+					if err := pinned.Close(); err != nil {
+						t.Error(err)
+					}
+				}()
 				before := rt.log.Len()
 				write := rt.tarp.stage
 				rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject exact peer Vertex effect")}
@@ -4304,7 +4308,11 @@ func TestSparseReceiptRuntimePublishesExactLocalVertexEffects(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer old.Close()
+			defer func() {
+				if err := old.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			origin := cfg.NodeID
 			seq := s.LocalSeq(origin)
 			observed := 0

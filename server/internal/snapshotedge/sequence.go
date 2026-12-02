@@ -41,7 +41,7 @@ func (s *Sequence) Accept(edge *pb.SnapshotEdge) (first bool, err error) {
 	}
 	if part != s.next || edge.GetTail() != s.tail || edge.GetHead() != s.head ||
 		edge.GetNoEndpointCreation() != s.protected || !proto.Equal(edge.GetHlc(), s.floor) {
-		return false, errors.New("Snapshot Edge Source part changed its sequence or header")
+		return false, errors.New("invalid part: Snapshot Edge Source part changed its sequence or header")
 	}
 	if edge.GetDerivedAggregate() != nil {
 		return false, errors.New("derived aggregate after the first Snapshot Edge Source part")
@@ -54,7 +54,7 @@ func (s *Sequence) Accept(edge *pb.SnapshotEdge) (first bool, err error) {
 	if final {
 		*s = Sequence{}
 	} else if part == math.MaxUint32 {
-		return false, errors.New("Snapshot Edge Source sequence exhausted")
+		return false, errors.New("too many Snapshot Edge Source parts")
 	} else {
 		s.next++
 	}

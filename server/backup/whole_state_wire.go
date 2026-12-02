@@ -50,11 +50,6 @@ var archiveGraphSchema = sync.OnceValues(func() (protoreflect.MessageDescriptor,
 	return descriptor, nil
 })
 
-func archiveGraphSchemaError() error {
-	_, err := archiveGraphSchema()
-	return err
-}
-
 // Source part fields belong to the live peer transport. Keep the original
 // archive descriptor and its raw-field validation independent of those fields.
 func archiveV4GraphDescriptor(current protoreflect.MessageDescriptor) (protoreflect.MessageDescriptor, error) {
