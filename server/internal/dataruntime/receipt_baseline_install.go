@@ -333,13 +333,12 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		if err != nil {
 			return fmt.Errorf("service: snapshot final receipt Store: %w", err)
 		}
-		currentRetired, revision, err := s.ledger.retired.snapshot(receiptRuntime.policy, currentHighWater)
+		retiredMatches, revision, err := s.ledger.retired.matchesSnapshot(receiptRuntime.policy, currentHighWater, observed.retired)
 		if err != nil {
 			return fmt.Errorf("service: snapshot final retired receipt catalog: %w", err)
 		}
 		currentOrigins := s.origins.States()
-		if revision != observed.revision || !activeMatches ||
-			!reflect.DeepEqual(currentRetired, observed.retired) ||
+		if revision != observed.revision || !activeMatches || !retiredMatches ||
 			!reflect.DeepEqual(currentOrigins, observed.origins) {
 			return errReceiptBaselineInstallDrift
 		}

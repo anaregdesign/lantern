@@ -2,7 +2,6 @@ package dataruntime
 
 import (
 	"errors"
-	"reflect"
 	"sync"
 	"time"
 
@@ -146,27 +145,64 @@ func (s *retiredReceiptCatalogSlot) snapshot(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.catalog == nil {
-		return mutationreceipt.RetiredCatalogSnapshot{}, 0, errors.New("service: retired receipt catalog slot is uninitialized")
-	}
-	if err := s.validatePolicyLocked(policy); err != nil {
+	if err := s.checkSnapshotClockLocked(policy, activeHighWaterMillis); err != nil {
 		return mutationreceipt.RetiredCatalogSnapshot{}, 0, err
-	}
-	if activeHighWaterMillis < s.highWaterMillis {
-		return mutationreceipt.RetiredCatalogSnapshot{}, 0, mutationreceipt.ErrRetiredCatalogClockRollback
 	}
 	state, err := s.catalog.Snapshot(time.UnixMilli(activeHighWaterMillis))
 	if err != nil {
 		return mutationreceipt.RetiredCatalogSnapshot{}, 0, err
 	}
-	if state.ClockHighWaterMillis != activeHighWaterMillis {
-		return mutationreceipt.RetiredCatalogSnapshot{}, 0, mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+	if err := s.recordSnapshotClockLocked(activeHighWaterMillis, state.ClockHighWaterMillis); err != nil {
+		return mutationreceipt.RetiredCatalogSnapshot{}, 0, err
+	}
+	return state, s.revision, nil
+}
+
+func (s *retiredReceiptCatalogSlot) matchesSnapshot(
+	policy mutationreceipt.Config,
+	activeHighWaterMillis int64,
+	expected mutationreceipt.RetiredCatalogSnapshot,
+) (bool, uint64, error) {
+	if s == nil {
+		return false, 0, errors.New("service: retired receipt catalog slot is nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkSnapshotClockLocked(policy, activeHighWaterMillis); err != nil {
+		return false, 0, err
+	}
+	matches, highWater, err := s.catalog.MatchesSnapshot(time.UnixMilli(activeHighWaterMillis), expected)
+	if err != nil {
+		return false, 0, err
+	}
+	if err := s.recordSnapshotClockLocked(activeHighWaterMillis, highWater); err != nil {
+		return false, 0, err
+	}
+	return matches, s.revision, nil
+}
+
+func (s *retiredReceiptCatalogSlot) checkSnapshotClockLocked(policy mutationreceipt.Config, activeHighWaterMillis int64) error {
+	if s.catalog == nil {
+		return errors.New("service: retired receipt catalog slot is uninitialized")
+	}
+	if err := s.validatePolicyLocked(policy); err != nil {
+		return err
+	}
+	if activeHighWaterMillis < s.highWaterMillis {
+		return mutationreceipt.ErrRetiredCatalogClockRollback
+	}
+	return nil
+}
+
+func (s *retiredReceiptCatalogSlot) recordSnapshotClockLocked(activeHighWaterMillis, catalogHighWaterMillis int64) error {
+	if activeHighWaterMillis != catalogHighWaterMillis {
+		return mutationreceipt.ErrInvalidRetiredCatalogSnapshot
 	}
 	if activeHighWaterMillis != s.highWaterMillis {
 		s.highWaterMillis = activeHighWaterMillis
 		s.revision++
 	}
-	return state, s.revision, nil
+	return nil
 }
 
 func (s *retiredReceiptCatalogSlot) lookupMany(
@@ -220,11 +256,11 @@ func (s *retiredReceiptCatalogSlot) beginReplace(
 	if err != nil {
 		return nil, err
 	}
-	canonical, err := candidate.Snapshot(time.UnixMilli(activeHighWaterMillis))
+	matches, _, err := candidate.MatchesSnapshot(time.UnixMilli(activeHighWaterMillis), state)
 	if err != nil {
 		return nil, err
 	}
-	if !reflect.DeepEqual(canonical, state) {
+	if !matches {
 		return nil, mutationreceipt.ErrInvalidRetiredCatalogSnapshot
 	}
 

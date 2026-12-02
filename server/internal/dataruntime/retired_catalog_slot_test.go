@@ -94,6 +94,80 @@ func TestRetiredReceiptCatalogSlotRejectsPolicyAndClockDrift(t *testing.T) {
 	}
 }
 
+func TestRetiredReceiptCatalogSlotMatchesSnapshotAdvancesOnceOnMismatch(t *testing.T) {
+	highWater := time.Date(2026, 9, 25, 2, 0, 0, 0, time.UTC).UnixMilli()
+	policy := mutationreceipt.Config{
+		Epoch: mutationreceipt.Epoch{0x61}, Retention: time.Hour,
+		MaxEntries: 8, MaxBytes: 1 << 20,
+	}
+	state, _ := mustRetiredCatalogSnapshot(t, policy, highWater, 0x62)
+	slot, err := newRetiredReceiptCatalogSlot(policy, highWater, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, revision, err := slot.snapshot(policy, highWater)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matches, current, err := slot.matchesSnapshot(policy, highWater, full); err != nil || !matches || current != revision {
+		t.Fatalf("same-clock retired comparison = %t/%d/%v", matches, current, err)
+	}
+	deadline := state.Epochs[0].State.Receipts[0].DeadlineMillis
+	for range 2 {
+		if matches, current, err := slot.matchesSnapshot(policy, deadline, full); err != nil || matches || current != revision+1 {
+			t.Fatalf("expired retired observation = %t/%d/%v", matches, current, err)
+		}
+	}
+	empty, newRevision, err := slot.snapshot(policy, deadline)
+	if err != nil || len(empty.Epochs) != 0 || newRevision != revision+1 {
+		t.Fatalf("expired catalog aftermath = %+v/%d/%v", empty, newRevision, err)
+	}
+	if matches, current, err := slot.matchesSnapshot(policy, deadline, empty); err != nil || !matches || current != newRevision {
+		t.Fatalf("exact empty retired catalog = %t/%d/%v", matches, current, err)
+	}
+	if _, _, err := slot.matchesSnapshot(policy, highWater, full); !errors.Is(err, mutationreceipt.ErrRetiredCatalogClockRollback) {
+		t.Fatalf("retired comparison rollback = %v", err)
+	}
+	badPolicy := policy
+	badPolicy.MaxEntries++
+	if _, _, err := slot.matchesSnapshot(badPolicy, highWater, full); !errors.Is(err, mutationreceipt.ErrInvalidRetiredCatalogConfig) {
+		t.Fatalf("retired comparison changed error ordering: %v", err)
+	}
+}
+
+func TestRetiredReceiptCatalogSlotRejectsNoncanonicalReplacement(t *testing.T) {
+	highWater := time.Date(2026, 9, 25, 2, 0, 0, 0, time.UTC).UnixMilli()
+	policy := mutationreceipt.Config{
+		Epoch: mutationreceipt.Epoch{0x61}, Retention: time.Hour,
+		MaxEntries: 8, MaxBytes: 1 << 20,
+	}
+	slot, err := newEmptyRetiredReceiptCatalogSlot(policy, highWater)
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty, revision, err := slot.snapshot(policy, highWater)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incoming, _ := mustRetiredCatalogSnapshot(t, policy, highWater, 0x62)
+	incoming.Epochs[0].State.Receipts[0].Result = []byte{}
+	for _, bad := range []mutationreceipt.RetiredCatalogSnapshot{
+		{Version: empty.Version, ClockHighWaterMillis: empty.ClockHighWaterMillis},
+		incoming,
+	} {
+		stage, err := slot.beginReplace(policy, revision, highWater, bad)
+		if stage != nil {
+			stage.Abort()
+		}
+		if !errors.Is(err, mutationreceipt.ErrInvalidRetiredCatalogSnapshot) {
+			t.Fatalf("noncanonical retired replacement = %v", err)
+		}
+	}
+	if matches, current, err := slot.matchesSnapshot(policy, highWater, empty); err != nil || !matches || current != revision {
+		t.Fatalf("rejected replacement changed slot = %t/%d/%v", matches, current, err)
+	}
+}
+
 func TestRetiredReceiptCatalogSlotLookupManyPreservesIdentityAndClock(t *testing.T) {
 	highWater := time.Date(2026, 9, 25, 2, 0, 0, 0, time.UTC).UnixMilli()
 	policy := mutationreceipt.Config{
