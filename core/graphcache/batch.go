@@ -630,7 +630,7 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContrib(items []EdgeItem[S]) Ed
 func (c *GraphCache[S, T]) addEdges(items []EdgeItem[S], outcomes EdgeAddOutcomes) {
 	for _, item := range items {
 		if item.NoEndpointCreation {
-			_ = c.addEdgesHLC(items, hlc.Timestamp{}, nil, outcomes)
+			_ = c.addEdgesHLC(items, hlc.Timestamp{}, nil, outcomes, nil)
 			return
 		}
 	}
@@ -1077,7 +1077,7 @@ func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentHLC(items []VertexIt
 // rejected item with unchanged meaning. ContribID dedup never contributes
 // here (that is AddEdgesWithExpirationContribHLC's separate count).
 func (c *GraphCache[S, T]) PutEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc.Timestamp) (rejected int) {
-	rejected, _ = c.putEdgesWithExpirationHLC(items, ts, false, nil, nil)
+	rejected, _ = c.putEdgesWithExpirationHLC(items, ts, false, nil, nil, nil)
 	return rejected
 }
 
@@ -1085,7 +1085,7 @@ func (c *GraphCache[S, T]) PutEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc
 // exact result per item. All accepted items share one final-lock liveness sample.
 func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomes(items []EdgeItem[S], ts hlc.Timestamp) []PutOutcome {
 	outcomes := make([]PutOutcome, len(items))
-	_, _ = c.putEdgesWithExpirationHLC(items, ts, false, outcomes, nil)
+	_, _ = c.putEdgesWithExpirationHLC(items, ts, false, outcomes, nil, nil)
 	return outcomes
 }
 
@@ -1094,11 +1094,20 @@ func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomes(items []EdgeItem[S]
 // overflow before changing either graph or retained causal state.
 func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomesChecked(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	_, err := c.putEdgesWithExpirationHLC(items, ts, true, outcomes, admission)
+	_, err := c.putEdgesWithExpirationHLC(items, ts, true, outcomes, admission, nil)
 	return outcomes, err
 }
 
-func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc.Timestamp, strict bool, outcomes []PutOutcome, admission *WriteAdmission) (rejected int, err error) {
+// PutEdgesCapturingEndpointRevivals is the graph-first durable Put path. Its
+// process-local evidence names only expired cold endpoints this Put revives.
+func (c *GraphCache[S, T]) PutEdgesCapturingEndpointRevivals(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgeEndpointRevivals[S], error) {
+	outcomes := make([]PutOutcome, len(items))
+	var revivals EdgeEndpointRevivals[S]
+	_, err := c.putEdgesWithExpirationHLC(items, ts, strict, outcomes, admission, &revivals)
+	return outcomes, revivals, err
+}
+
+func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc.Timestamp, strict bool, outcomes []PutOutcome, admission *WriteAdmission, revivals *EdgeEndpointRevivals[S]) (rejected int, err error) {
 	if len(items) == 0 {
 		return 0, nil
 	}
@@ -1123,7 +1132,7 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc
 		}
 	}
 	for i, it := range items {
-		outcome := c.applyEdgePutLocked(it, ts, now)
+		outcome := c.applyEdgePutLocked(it, ts, now, revivals)
 		if outcome == PutOutcomeSuperseded {
 			rejected++
 		}
@@ -1142,7 +1151,7 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContribHLC(items []EdgeItem[S],
 		return nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	_ = c.addEdgesHLC(items, ts, nil, results)
+	_ = c.addEdgesHLC(items, ts, nil, results, nil)
 	return results
 }
 
@@ -1156,13 +1165,27 @@ func (c *GraphCache[S, T]) AddEdgesWithAdmission(items []EdgeItem[S], ts hlc.Tim
 		return nil, nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	if err := c.addEdgesHLC(items, ts, admission, results); err != nil {
+	if err := c.addEdgesHLC(items, ts, admission, results, nil); err != nil {
 		return nil, err
 	}
 	return results, nil
 }
 
-func (c *GraphCache[S, T]) addEdgesHLC(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, outcomes EdgeAddOutcomes) error {
+// AddEdgesCapturingEndpointRevivals is the graph-first durable Add path. Its
+// process-local evidence names only expired cold endpoints this Add revives.
+func (c *GraphCache[S, T]) AddEdgesCapturingEndpointRevivals(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (EdgeAddOutcomes, EdgeEndpointRevivals[S], error) {
+	if len(items) == 0 {
+		return nil, nil, nil
+	}
+	results := make(EdgeAddOutcomes, len(items))
+	var revivals EdgeEndpointRevivals[S]
+	if err := c.addEdgesHLC(items, ts, admission, results, &revivals); err != nil {
+		return nil, nil, err
+	}
+	return results, revivals, nil
+}
+
+func (c *GraphCache[S, T]) addEdgesHLC(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, outcomes EdgeAddOutcomes, revivals *EdgeEndpointRevivals[S]) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -1182,7 +1205,7 @@ func (c *GraphCache[S, T]) addEdgesHLC(items []EdgeItem[S], ts hlc.Timestamp, ad
 			}
 			continue
 		}
-		applied, eff := c.addEdgeContribHLCModeLocked(it.Tail, it.Head, it.Weight, it.Expiration, it.ContribID, ts, now, it.NoEndpointCreation)
+		applied, eff := c.addEdgeContribHLCModeLocked(it.Tail, it.Head, it.Weight, it.Expiration, it.ContribID, ts, now, it.NoEndpointCreation, revivals)
 		if outcomes != nil {
 			outcomes[i] = EdgeAddOutcome{Effective: eff, Accepted: applied}
 		}

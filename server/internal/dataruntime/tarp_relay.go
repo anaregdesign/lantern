@@ -233,13 +233,16 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 	if err != nil {
 		return nil, abort(err)
 	}
+	var endpointRevivals graphcache.EdgeEndpointRevivals[string]
 	if addOwner.WALOnly() {
 		keys = graphcache.StorageKeys[string]{}
 	} else if r.receiptPolicy == nil && staged == nil {
 		switch effect := entry.Op.(type) {
 		case *graphAddEffectEnvelope:
 			keys = graphOnlyAddStorageKeys(keys, effect)
+			endpointRevivals = effect.endpointRevivals
 		case *graphPutEffectEnvelope:
+			endpointRevivals = effect.endpointRevivals
 			keys, err = graphOnlyPutStorageKeys(keys, effect)
 			if err != nil {
 				return nil, abort(err)
@@ -415,7 +418,11 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 				r.graph.StorageVertexRowsPublished(keys.Vertices)
 				keys.Vertices = nil
 			}
-			r.graph.StoragePublished(keys)
+			if len(endpointRevivals) != 0 {
+				r.graph.StorageEdgeEndpointRevivalsPublished(keys, endpointRevivals)
+			} else {
+				r.graph.StoragePublished(keys)
+			}
 		}
 		return reference, nil
 	}

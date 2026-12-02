@@ -417,7 +417,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 			return graphApplyResult{}, nil
 		}
 		// Put barriers fence older adds even when Delete tombstones are disabled.
-		results, err := s.applyReplicatedEdgeAdd(ctx, items, ts)
+		results, revivals, err := s.applyReplicatedEdgeAdd(ctx, items, ts)
 		if err != nil {
 			return graphApplyResult{}, err
 		}
@@ -430,6 +430,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Add evidence: %w", err))
 		}
+		effect.endpointRevivals = revivals
 		return graphApplyResult{opName: name, walOp: effect}, nil
 
 	case *pb.MutationOp_PutEdge:

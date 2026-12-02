@@ -72,11 +72,16 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
 		return nil, err
 	}
-	results, err = s.mutations.AddEdgesWithAdmission(items, ts, admission)
+	var revivals graphcache.EdgeEndpointRevivals[string]
+	if graph := s.graphFirstEdgeStorage(); graph != nil {
+		results, revivals, err = graph.AddEdgesCapturingEndpointRevivals(items, ts, admission)
+	} else {
+		results, err = s.mutations.AddEdgesWithAdmission(items, ts, admission)
+	}
 	if err != nil {
 		return nil, writeError(err)
 	}
-	return results, s.publishLocalGraphAddLocked(m, results)
+	return results, s.publishLocalGraphAddLocked(m, results, revivals)
 }
 
 // Callers already own the serving cut. A definite WAL rejection leaves the
@@ -177,9 +182,32 @@ func (s *Executor) dirtyGraphOnlyStoredEdgeGraphLocked() *graphcache.GraphCache[
 	return graph
 }
 
+func (s *Executor) graphFirstEdgeStorage() *graphcache.GraphCache[string, *pb.Vertex] {
+	if s.dataAuthorization || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
+		return nil
+	}
+	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
+	if graph != s.runtime.graph {
+		return nil
+	}
+	return graph
+}
+
+func (s *Executor) applyGraphFirstEdgePuts(items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, strict bool) ([]graphcache.PutOutcome, graphcache.EdgeEndpointRevivals[string], error) {
+	if graph := s.graphFirstEdgeStorage(); graph != nil {
+		return graph.PutEdgesCapturingEndpointRevivals(items, ts, admission, strict)
+	}
+	if strict {
+		outcomes, err := s.mutations.PutEdgesWithExpirationHLCOutcomesChecked(items, ts, admission)
+		return outcomes, nil, err
+	}
+	return s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts), nil, nil
+}
+
 func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, name string) (graphApplyResult, error) {
 	var owner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 	var outcomes []graphcache.PutOutcome
+	var revivals graphcache.EdgeEndpointRevivals[string]
 	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
 		var err error
 		owner, outcomes, err = graph.TryApplyStoredEdgePutOverPending(ctx, items, ts)
@@ -191,7 +219,11 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
 			return graphApplyResult{}, err
 		}
-		outcomes = s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts)
+		var err error
+		outcomes, revivals, err = s.applyGraphFirstEdgePuts(items, ts, nil, false)
+		if err != nil {
+			return graphApplyResult{}, writeError(err)
+		}
 		if s.tombstoneTTL > 0 && s.onTombstoneClampReject != nil {
 			for _, outcome := range outcomes {
 				if outcome == graphcache.PutOutcomeSuperseded {
@@ -205,6 +237,7 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 		return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 	}
 	effect.ownedReset = owner
+	effect.endpointRevivals = revivals
 	return graphApplyResult{opName: name, walOp: effect}, nil
 }
 
@@ -242,23 +275,26 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 	return graphApplyResult{opName: name, walOp: effect}, nil
 }
 
-func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, error) {
+func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, graphcache.EdgeEndpointRevivals[string], error) {
 	if len(items) == 1 && s.publicationFaultCount != 0 && s.runtime != nil &&
 		s.runtime.tarp != nil && !s.runtime.ReceiptsEnabled() {
 		if graph, ok := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex]); ok && s.runtime.graph == graph {
 			duplicate, err := graph.TryPendingStoredEdgeAddDuplicate(ctx, items[0], ts)
 			if err != nil {
-				return nil, writeError(err)
+				return nil, nil, writeError(err)
 			}
 			if duplicate != nil {
-				return graphcache.EdgeAddOutcomes{*duplicate}, nil
+				return graphcache.EdgeAddOutcomes{*duplicate}, nil, nil
 			}
 		}
 	}
 	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), nil
+	if graph := s.graphFirstEdgeStorage(); graph != nil {
+		return graph.AddEdgesCapturingEndpointRevivals(items, ts, nil)
+	}
+	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), nil, nil
 }
 
 // The fallback graph-first Add writes a whole touched bucket and can refresh

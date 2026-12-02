@@ -350,9 +350,9 @@ func (c *GraphCache[S, T]) putLocalVertexLockedAtMode(key S, value T, expiration
 
 // ensureVertexLocked auto-creates an endpoint vertex (used by edge writes)
 // without overwriting an existing value.
-func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time, coldClock hlc.Timestamp) {
+func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time, coldClock hlc.Timestamp) bool {
 	if c.vertices.HasAt(key, now) {
-		return
+		return false
 	}
 	// New readers need mu to pin Search. Wait for earlier captures before
 	// publishing the first implicit vertex of this edge mutation.
@@ -367,6 +367,7 @@ func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time, 
 		c.dict.intern(key)
 	}
 	c.onEndpointVertexCreatedLocked(key, expiration, !physicallyExisted)
+	return true
 }
 
 // GetVertex returns the live value stored for key. It is a point read that

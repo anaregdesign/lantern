@@ -221,7 +221,7 @@ func (s *Executor) putLocalVerticesLocked(
 		return nil, err
 	}
 	if op := replicatedPutVerticesMutation(in, outcomes); op != nil {
-		if err := s.publishLocalGraphPutLocked(op, ts, acceptedPutOutcomes(outcomes)); err != nil {
+		if err := s.publishLocalGraphPutLocked(op, ts, acceptedPutOutcomes(outcomes), nil); err != nil {
 			return nil, err
 		}
 	}
