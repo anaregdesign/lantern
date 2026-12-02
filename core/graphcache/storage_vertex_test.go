@@ -275,7 +275,11 @@ func TestOwnedVertexDeleteMovesPinnedColdWatermarkToD4(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -299,7 +303,11 @@ func TestOwnedVertexDeleteMovesPinnedColdWatermarkToD4(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer oldCut.Close()
+	t.Cleanup(func() {
+		if err := oldCut.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	c := NewGraphCacheWithStaging[string, string](0)
 	c.applicationClock = func() time.Time { return now }
 	if err := c.RestoreStorage(ctx, rows, oldCut); err != nil {
@@ -349,7 +357,11 @@ func TestOwnedVertexDeleteMovesPinnedColdWatermarkToD4(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer current.Close()
+	t.Cleanup(func() {
+		if err := current.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	if oldRow, ok, err := rows.GetVertexMetadata(oldCut.Snapshot, oldCut.Generation, "clocked"); err != nil || !ok || oldRow.HLC != old || !oldRow.Expiration.Equal(deadline) {
 		t.Fatalf("old pin = %+v/%t/%v", oldRow, ok, err)
 	}
