@@ -114,7 +114,7 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		if err != nil {
 			return err
 		}
-		plan.after = storage.projectStoredBucket(physical, bucket.header, summary.Retained)
+		plan.after = projectStoredBucket(bucket.header, summary.Retained)
 		s.base.plans = append(s.base.plans, plan)
 	}
 	return ctx.Err()

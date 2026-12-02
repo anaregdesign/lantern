@@ -319,7 +319,7 @@ func (c *GraphCache[S, T]) applyEdgeDeleteLocked(key EdgeKey[S], ts hlc.Timestam
 	c.setEdgeTombstoneLocked(tail, head, ts, expiration)
 	if bucket != nil {
 		before := c.edgeHasCausalStateLocked(key)
-		if !bucket.resetDeleteHLC(ts, now) {
+		if !bucket.resetDeleteHLC(ts, now, c.edges.edgeReader(tail, head).load) {
 			c.removeEdgeBucketLocked(tail, head)
 		}
 		c.updateEdgeCausalIdentityLocked(key, before, c.edgeHasCausalStateLocked(key))

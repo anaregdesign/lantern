@@ -105,7 +105,7 @@ func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[
 		c.edges.mu.Unlock()
 		return false
 	}
-	existed, empty := bucket.removeContributionAt(key.ContribID, now)
+	existed, empty := bucket.removeContributionAt(key.ContribID, now, c.edges.edgeReader(key.Tail, key.Head).load)
 	floor := hlc.Timestamp{}
 	if empty {
 		floor = bucket.lastPutTimestamp()
@@ -377,15 +377,15 @@ func (s *stagedEdgeContributionDelete[S, T]) planCacheLocked(keys []EdgeContribu
 			if err != nil {
 				return err
 			}
-			plan.after = cloneWeightForStaging(plan.before, s.now)
-			if err := c.StorageError(); err != nil {
+			plan.after, err = c.cloneWeightForStaging(plan.before, pair, s.now)
+			if err != nil {
 				return err
 			}
 			plans[pair] = plan
 			s.base.plans = append(s.base.plans, plan)
 		}
 		if plan.after != nil {
-			removed, empty := plan.after.removeContributionAt(key.ContribID, s.now)
+			removed, empty := plan.after.removeContributionAt(key.ContribID, s.now, nil)
 			s.base.outcomes[index].Existed = removed
 			if empty {
 				plan.after = nil

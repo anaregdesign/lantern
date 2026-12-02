@@ -111,7 +111,7 @@ func TestColdDelayedLivePutRetainsNewerSuffixAcrossFailedPublication(t *testing.
 	}
 	checkSum := func(at time.Time) {
 		t.Helper()
-		weight, _, ok := bucket.snapshotAt(at)
+		weight, _, ok := bucket.snapshotAt(at, nil)
 		if !ok || math.Float32bits(weight) != math.Float32bits(wantSum(at)) {
 			t.Fatalf("weight = %g, live %t at %v; want %g", weight, ok, at, wantSum(at))
 		}
@@ -390,7 +390,7 @@ func TestColdDelayedResetWithoutPayloadRetainsNewerSuffix(t *testing.T) {
 				sum += keep(i).Weight
 			}
 			sum += overlapped.Weight
-			if got, _, live := bucket.snapshotAt(now); !live || math.Float32bits(got) != math.Float32bits(sum) {
+			if got, _, live := bucket.snapshotAt(now, c.edges.edgeReader(key.Tail, key.Head).load); !live || math.Float32bits(got) != math.Float32bits(sum) {
 				t.Fatalf("applied weight %g/%t, want %g/true", got, live, sum)
 			}
 			if err := write(nil); err != nil {

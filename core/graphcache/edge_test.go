@@ -42,19 +42,19 @@ func TestWeight_DerivedAggregateExpiresWithoutLosingLaterAdd(t *testing.T) {
 	baseExpiration := time.Now().Add(time.Hour)
 	addExpiration := baseExpiration.Add(time.Hour)
 	weight := newWeight()
-	if !weight.putWithExpirationHLCMode(float32(math.Inf(1)), baseExpiration, hlc.Timestamp{}, true, time.Now()) {
+	if !weight.putWithExpirationHLCMode(float32(math.Inf(1)), baseExpiration, hlc.Timestamp{}, true, time.Now(), nil) {
 		t.Fatal("derived base was rejected")
 	}
 	addHLC := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: hlc.NodeID{0x23}}
 	id := ContribID{0x23}
-	if accepted, _ := weight.addWithExpirationContribHLCAt(4, addExpiration, id, addHLC, time.Now()); !accepted {
+	if accepted, _ := weight.addWithExpirationContribHLCAt(4, addExpiration, id, addHLC, time.Now(), nil); !accepted {
 		t.Fatal("finite Add after derived base was rejected")
 	}
-	live, _, _ := weight.snapshotEntry(baseExpiration.Add(-time.Minute))
+	live, _, _ := weight.snapshotEntry(baseExpiration.Add(-time.Minute), nil)
 	if len(live) != 2 || !live[0].DerivedAggregate || live[1].DerivedAggregate {
 		t.Fatalf("live aggregate/Add provenance = %+v", live)
 	}
-	afterExpiry, _, _ := weight.snapshotEntry(baseExpiration.Add(time.Minute))
+	afterExpiry, _, _ := weight.snapshotEntry(baseExpiration.Add(time.Minute), nil)
 	if len(afterExpiry) != 1 || afterExpiry[0].DerivedAggregate || afterExpiry[0].Weight != 4 {
 		t.Fatalf("expired base left invalid Add-only state: %+v", afterExpiry)
 	}
@@ -454,7 +454,7 @@ func Test_weight_snapshot(t *testing.T) {
 			at   time.Time
 			want float32
 		}{{at, 3}, {exp, 1}} {
-			sum, deadline, found := w.snapshotAt(test.at)
+			sum, deadline, found := w.snapshotAt(test.at, nil)
 			if !found || sum != test.want || !deadline.IsZero() {
 				t.Fatalf("at %v, got weight=%g, deadline=%v, found=%t", test.at, sum, deadline, found)
 			}
@@ -680,15 +680,15 @@ func Test_weight_snapshotAt(t *testing.T) {
 	w.addWithExpiration(2, base.Add(50*time.Millisecond))
 	w.addWithExpiration(3, base.Add(200*time.Millisecond))
 
-	if sum, latest, nonZero := w.snapshotAt(base); !nonZero || sum != 5 || !latest.Equal(base.Add(200*time.Millisecond)) {
+	if sum, latest, nonZero := w.snapshotAt(base, nil); !nonZero || sum != 5 || !latest.Equal(base.Add(200*time.Millisecond)) {
 		t.Fatalf("snapshotAt(base) = (%v, %v, %v), want (5, +200ms, true)", sum, latest, nonZero)
 	}
 	// Between the two expirations only the later contribution survives.
-	if sum, _, nonZero := w.snapshotAt(base.Add(100 * time.Millisecond)); !nonZero || sum != 3 {
+	if sum, _, nonZero := w.snapshotAt(base.Add(100*time.Millisecond), nil); !nonZero || sum != 3 {
 		t.Fatalf("snapshotAt(+100ms) sum = %v, want 3", sum)
 	}
 	// Past both expirations the bucket is fully decayed.
-	if _, _, nonZero := w.snapshotAt(base.Add(300 * time.Millisecond)); nonZero {
+	if _, _, nonZero := w.snapshotAt(base.Add(300*time.Millisecond), nil); nonZero {
 		t.Fatal("snapshotAt(+300ms) still nonZero, want decayed")
 	}
 }
@@ -841,7 +841,7 @@ func Test_weight_effectiveExcludesExpired(t *testing.T) {
 		if effective != 2 {
 			t.Fatalf("effective = %v, want unchanged live sum 2", effective)
 		}
-		sum, _, _ := w.snapshotAt(base)
+		sum, _, _ := w.snapshotAt(base, nil)
 		if sum != effective {
 			t.Fatalf("snapshot sum %v != add-path effective %v", sum, effective)
 		}
@@ -888,8 +888,8 @@ func BenchmarkWeightCausalAddBatch64(b *testing.B) {
 	for b.Loop() {
 		w := newWeight()
 		for i := 0; i < 64; i++ {
-			w.addWithExpirationContribHLCAt(1, expiration, ContribID{byte(i + 1)}, hlc.Timestamp{WallNs: int64(i + 1)}, now)
+			w.addWithExpirationContribHLCAt(1, expiration, ContribID{byte(i + 1)}, hlc.Timestamp{WallNs: int64(i + 1)}, now, nil)
 		}
-		w.snapshotAt(now)
+		w.snapshotAt(now, nil)
 	}
 }

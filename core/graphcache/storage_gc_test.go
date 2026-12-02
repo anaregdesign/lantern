@@ -116,13 +116,13 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 		// The bounded path and clock-rollback reads must not hydrate an
 		// entire cold bucket to prune one row or fold the surviving rows.
 		reader := w.reader
-		w.reader = summaryOnlyReader{reader, t}
+		w.reader = summaryOnlyReader{c.edges.edgeReader(pair.Tail, pair.Head).load(), t}
 		gate := func(commit func() error) error { return commit() }
 		if vertices, edges, dangling, err := c.reclaimOnlineStorage(t.Context(), gate, now); err != nil || vertices != 1 || edges != 1 || dangling != 0 {
 			t.Fatalf("online expired vertices=%d edges=%d dangling=%d err=%v", vertices, edges, dangling, err)
 		}
 		now = start.Add(-time.Hour)
-		if value, _, found := w.snapshotAt(now); !found || value != 5 || w.values != nil {
+		if value, _, found := w.snapshotAt(now, c.edges.edgeReader(pair.Tail, pair.Head).load); !found || value != 5 || w.values != nil {
 			t.Fatalf("cold bucket rollback scan returned %v %v", value, found)
 		}
 		w.reader = reader
@@ -139,7 +139,7 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 	if w == nil || !w.cold || w.values != nil {
 		t.Fatal("swept bucket kept its payload")
 	}
-	if value, _, found := w.snapshotAt(now); !found || value != 5 || w.values != nil {
+	if value, _, found := w.snapshotAt(now, c.edges.edgeReader(pair.Tail, pair.Head).load); !found || value != 5 || w.values != nil {
 		t.Fatalf("cold bucket rollback scan returned %v %v", value, found)
 	}
 	if _, _, found, cold := c.vertices.PeekResident("x"); !found || !cold {
@@ -184,7 +184,7 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if applied, value := w.addWithExpirationContribAt(2, time.Time{}, ContribID{}, now); !applied || value != 7 {
+	if applied, value := w.addWithExpirationContribHLCAt(2, time.Time{}, ContribID{}, hlc.Timestamp{}, now, c.edges.edgeReader(pair.Tail, pair.Head).load); !applied || value != 7 {
 		t.Fatalf("add on reopened bucket = %v, %v", applied, value)
 	}
 	e, sources := storageEdge(w)

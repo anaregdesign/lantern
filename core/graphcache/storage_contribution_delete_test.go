@@ -78,7 +78,7 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	}
 	now = deadline
 	before := c.edges.bucket(pair.Tail, pair.Head)
-	before.reader = summaryOnlyReader{before.reader, t}
+	before.reader = summaryOnlyReader{c.edges.edgeReader(pair.Tail, pair.Head).load(), t}
 	keys := []EdgeContributionKey[string]{requested, missing, requested, last}
 	storageKeys := StorageKeys[string]{Contributions: keys}
 	prepare := func() *EdgeContributionDeleteTransaction[string, string] {

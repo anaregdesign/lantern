@@ -330,4 +330,29 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 	if v, found, err := rows.GetVertex(old.Snapshot, old.Generation, "v"); err != nil || !found || v.Value != "old" {
 		t.Fatalf("pre-install read view = %+v, %t, %v", v, found, err)
 	}
+	if bucket.reader != nil || !live.storage.ownsEdgeReaders(live.edges) {
+		t.Fatal("selected Edge kept a private reader binding")
+	}
+
+	// A subsequent equivalent generation must still allow Source reads.
+	// A retained detached reader would refuse the new generation.
+	next, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Abort()
+	if err := live.WriteStorageGeneration(ctx, rows, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	live.EquivalentStorageGenerationPublished()
+	edges = live.SnapshotReplication().Graph.Edges
+	if len(edges) != 1 || len(edges[0].Contributions) != 1 {
+		t.Fatalf("equivalent generation lost cold Source authority: edges=%+v error=%v", edges, live.StorageError())
+	}
+	if row := edges[0].Contributions[0]; row.Weight != 7 || !row.Expiration.Equal(expiry) || row.HLC != stamp {
+		t.Fatalf("equivalent generation Source = %+v", row)
+	}
 }

@@ -661,7 +661,7 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 	}
 	for _, k := range []graphstore.EdgeKey[string]{zero, nan} {
 		want, got := legacy.edges.bucket(k.Tail, k.Head), ordered.edges.bucket(k.Tail, k.Head)
-		if want == nil || got == nil || !got.cold || got.values != nil || got.reader == nil ||
+		if want == nil || got == nil || !got.cold || got.values != nil || got.reader != nil || want.reader != nil ||
 			got.fold.Count != want.fold.Count || got.fold.Explicit != want.fold.Explicit || got.fold.Permanent != want.fold.Permanent ||
 			got.fold.Earliest != want.fold.Earliest || got.fold.Latest != want.fold.Latest || got.lastOrdinal != want.lastOrdinal ||
 			got.lastHLC != want.lastHLC || math.Float32bits(got.fold.Weight) != math.Float32bits(want.fold.Weight) {
@@ -674,10 +674,9 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 			}
 			tail, _ := cache.dict.resolve(tailID)
 			head, _ := cache.dict.resolve(headID)
-			stored := cache.edges.bucket(k.Tail, k.Head).reader.(*storedEdgeReader[string, string])
-			if unsafe.StringData(stored.key.Tail) != unsafe.StringData(tail) ||
-				unsafe.StringData(stored.key.Head) != unsafe.StringData(head) {
-				t.Fatalf("recovered reader retained a separate endpoint key for %+v", k)
+			stored := cache.edges.edgeReader(tail, head).load().(*storedEdgeReader[string, string])
+			if stored.key != k || stored.store != cache.storage {
+				t.Fatalf("borrowed reader bound key %+v to the wrong storage: %+v", k, stored.key)
 			}
 		}
 	}
@@ -697,8 +696,8 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 	if err := rows.EnsureSourceOrder(ctx, db); err != nil {
 		t.Fatalf("expiry invalidated the Source projection: %v", err)
 	}
-	mixed.reader = summaryOnlyReader{mixed.reader, t}
-	if sum, expiration, found := mixed.snapshotAt(soon); !found || sum != 5 || !expiration.IsZero() {
+	load := ordered.edges.edgeReader(zero.Tail, zero.Head).load
+	if sum, expiration, found := mixed.snapshotAt(soon, func() weightReader { return summaryOnlyReader{load(), t} }); !found || sum != 5 || !expiration.IsZero() {
 		t.Fatalf("cold loader TTL transition = %v, %v", sum, found)
 	}
 }
@@ -767,13 +766,13 @@ func TestRestoreStorageProjectionFromHiddenCut(t *testing.T) {
 		t.Fatal("hidden expiry floor was lost")
 	}
 	bucket := candidate.edges.bucket(edge.Tail, edge.Head)
-	if bucket == nil || !bucket.cold || len(bucket.values) != 0 || bucket.fold.Weight != 7 || bucket.fold.Count != 1 {
+	if bucket == nil || !bucket.cold || bucket.reader != nil || len(bucket.values) != 0 || bucket.fold.Weight != 7 || bucket.fold.Count != 1 {
 		t.Fatalf("hidden Edge descriptor = %+v", bucket)
 	}
 	if value, found, err := candidate.ReadVertex("same"); !errors.Is(err, graphstore.ErrGenerationChanged) || found || value != "" {
 		t.Fatalf("private staged reader used the active generation: %q, %t, %v", value, found, err)
 	}
-	if _, err := bucket.reader.values(); !errors.Is(err, graphstore.ErrGenerationChanged) {
+	if _, err := candidate.edges.edgeReader(edge.Tail, edge.Head).load().values(); !errors.Is(err, graphstore.ErrGenerationChanged) {
 		t.Fatalf("private staged Edge reader used the active generation: %v", err)
 	}
 	view, err := db.Read()

@@ -102,7 +102,7 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 			// dropped from its postimage by the same fold as the live cache.
 			if bucket := c.edges.bucket(key.Tail, key.Head); bucket != nil {
 				bucket.mu.Lock()
-				loaded := bucket.editLocked(now)
+				loaded := bucket.editLocked(now, c.edges.edgeReader(key.Tail, key.Head).load)
 				if loaded {
 					bucket.flushLockedAt(now)
 				}

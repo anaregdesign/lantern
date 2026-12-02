@@ -290,7 +290,7 @@ func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 	if bucket == nil || !bucket.cold {
 		t.Fatal("restored bucket must be cold")
 	}
-	bucket.reader = summaryOnlyReader{bucket.reader, t}
+	bucket.reader = summaryOnlyReader{c.edges.edgeReader(key.Tail, key.Head).load(), t}
 	target, err := db.BeginGeneration()
 	if err != nil {
 		t.Fatal(err)

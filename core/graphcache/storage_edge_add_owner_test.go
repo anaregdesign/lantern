@@ -278,7 +278,7 @@ func TestStoredEdgeAddOwnersPublishOnlyTheirSource(t *testing.T) {
 				}
 				if tc.warm {
 					bucket.mu.Lock()
-					ok := bucket.editLocked(now)
+					ok := bucket.editLocked(now, c.edges.edgeReader(key.Tail, key.Head).load)
 					bucket.mu.Unlock()
 					if !ok {
 						t.Fatal("could not exercise the warm generic writer guard")
@@ -297,7 +297,7 @@ func TestStoredEdgeAddOwnersPublishOnlyTheirSource(t *testing.T) {
 				}
 				first.StoragePublished()
 				checkActive(!tc.peerFirst, tc.peerFirst)
-				if got, _, live := bucket.snapshotAt(now); !live || got != wantFold {
+				if got, _, live := bucket.snapshotAt(now, c.edges.edgeReader(key.Tail, key.Head).load); !live || got != wantFold {
 					t.Fatalf("first repair changed the applied fold: %g/%t", got, live)
 				}
 				var thirdOwner *StoredEdgeAddOwner[string, string]
@@ -355,7 +355,7 @@ func TestStoredEdgeAddOwnersPublishOnlyTheirSource(t *testing.T) {
 			checkActive(true, true)
 			checkRows(old, false, false)
 			bucket := c.edges.bucket(key.Tail, key.Head)
-			if got, _, live := bucket.snapshotAt(now); !live || got != wantFold || !bucket.cold || len(bucket.changes) != 0 {
+			if got, _, live := bucket.snapshotAt(now, c.edges.edgeReader(key.Tail, key.Head).load); !live || got != wantFold || !bucket.cold || len(bucket.changes) != 0 {
 				t.Fatalf("repaired projected bucket = %g/%t, cold=%t, edits=%d", got, live, bucket.cold, len(bucket.changes))
 			}
 		})
@@ -468,7 +468,7 @@ func TestStoredEdgeAddOwnerRepairsMultipleBucketsAtomically(t *testing.T) {
 			if stage, err := c.TryStoredEdgeBatchAppendOverPending(ctx, refused, stamp(3)); err != nil || stage != nil {
 				t.Fatalf("mixed unsupported bucket = %v/%v", stage, err)
 			}
-			if got, _, _ := c.edges.bucket("tail", "a").snapshotAt(now); got != 12 {
+			if got, _, _ := c.edges.bucket("tail", "a").snapshotAt(now, c.edges.edgeReader("tail", "a").load); got != 12 {
 				t.Fatalf("partial application after refusal = %g", got)
 			}
 			bornExpired := item("c", 4, 20)
@@ -552,7 +552,7 @@ func TestStoredEdgeAddOwnerRepairsMultipleBucketsAtomically(t *testing.T) {
 			for i, want := range []float32{24, 23, 50} {
 				key := keys.Edges[i]
 				bucket := c.edges.bucket(key.Tail, key.Head)
-				if got, _, live := bucket.snapshotAt(now); got != want || !live || !bucket.cold || len(bucket.values) != 0 || len(bucket.changes) != 0 {
+				if got, _, live := bucket.snapshotAt(now, c.edges.edgeReader(key.Tail, key.Head).load); got != want || !live || !bucket.cold || len(bucket.values) != 0 || len(bucket.changes) != 0 {
 					t.Fatalf("repaired bucket %s = %g/%t cold=%t, %d resident, %d pending", key.Head, got, live, bucket.cold, len(bucket.values), len(bucket.changes))
 				}
 			}
@@ -668,7 +668,11 @@ func TestStoredEdgeAddOwnerAcknowledgesSharedHeaderOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	xOwner.StoragePublished()
-	if got, _, live := c.edges.bucket(key.Tail, key.Head).snapshotAt(now); !live || got != 5 {
+	bucket := c.edges.bucket(key.Tail, key.Head)
+	if !bucket.cold || bucket.reader != nil || len(bucket.changes) != 0 {
+		t.Fatal("final ACK retained a per-Edge reader")
+	}
+	if got, _, live := bucket.snapshotAt(now, c.edges.edgeReader(key.Tail, key.Head).load); !live || got != 5 {
 		t.Fatalf("final live weight = %g/%t, want 5", got, live)
 	}
 }
@@ -795,7 +799,7 @@ func TestStoredEdgeAddOwnerRepairsExpiredSourcesIndependently(t *testing.T) {
 			checkVisible := func() {
 				t.Helper()
 				bucket := c.edges.bucket(key.Tail, key.Head)
-				if got, _, live := bucket.snapshotAt(now); !live || got != 26 || !bucket.cold || len(bucket.values) != 0 {
+				if got, _, live := bucket.snapshotAt(now, c.edges.edgeReader(key.Tail, key.Head).load); !live || got != 26 || !bucket.cold || len(bucket.values) != 0 {
 					t.Fatalf("post-expiry projection = %g/%t, cold=%t, resident=%d", got, live, bucket.cold, len(bucket.values))
 				}
 			}

@@ -122,6 +122,9 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 }
 
 func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T]) (bool, error) {
+	if !c.storage.ownsEdgeReaders(c.edges) {
+		return false, nil
+	}
 	recovery := rows.Recovery(view.Rows())
 	ordered, err := recovery.HasSourceOrder()
 	if err != nil || !ordered {
@@ -155,8 +158,7 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 			return false, nil
 		}
 		bucket.mu.Lock()
-		reader, cold := bucket.reader.(*storedEdgeReader[S, T])
-		matches := bucket.cold && cold && reader.store == c.storage && reader.key == row.Key && len(bucket.changes) == 0 &&
+		matches := bucket.cold && bucket.reader == nil && len(bucket.changes) == 0 &&
 			bucket.lastHLC == row.Edge.HLC && bucket.lastOrdinal == row.Edge.LastOrdinal && bucket.fold.Count == row.Retained.Count &&
 			(bucket.storedSummaryInvalid || matchesStoredSummary(bucket.fold, row.Retained))
 		if pending, dirty := bucket.reader.(*pendingStoredEdgeReader[S, T]); dirty && len(adds) != 0 {

@@ -234,7 +234,7 @@ func (c *GraphCache[S, T]) scanTailHeadsFastView(
 		if !ok {
 			return true
 		}
-		sum, latest, nonZero := w.snapshotAt(now)
+		sum, latest, nonZero := w.snapshotAt(now, c.edges.edgeReader(tail, head).load)
 		if !nonZero {
 			return true
 		}
@@ -293,7 +293,7 @@ func (c *GraphCache[S, T]) scanTailHeadsFallbackView(
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].proj < entries[j].proj })
 	for _, e := range entries {
-		sum, latest, nonZero := e.w.snapshotAt(now)
+		sum, latest, nonZero := e.w.snapshotAt(now, c.edges.edgeReader(tail, e.head).load)
 		if !nonZero {
 			continue
 		}

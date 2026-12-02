@@ -85,7 +85,7 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 	wantBits := math.Float32bits(ram.stage.plans[0].after.fold.Weight)
 	ram.Abort()
 	before := c.edges.bucket(key.Tail, key.Head)
-	before.reader = summaryOnlyReader{before.reader, t}
+	before.reader = summaryOnlyReader{c.edges.edgeReader(key.Tail, key.Head).load(), t}
 	prepare := func() *EdgeDeleteTransaction[string, string] {
 		t.Helper()
 		tx, err := c.PrepareStoredEdgeDelete(ctx, keys, stamp(2), now.Add(time.Hour), true)

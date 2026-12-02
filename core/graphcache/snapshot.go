@@ -372,7 +372,7 @@ func (c *GraphCache[S, T]) snapshotEdgesRLocked(now time.Time) []SnapshotEdge[S]
 func (c *GraphCache[S, T]) snapshotEdgesModeRLocked(now time.Time, requireLiveEndpoints bool) []SnapshotEdge[S] {
 	out := make([]SnapshotEdge[S], 0, c.edges.count())
 	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
-		contribs, ts, nonEmpty := w.snapshotEntry(now)
+		contribs, ts, nonEmpty := w.snapshotEntry(now, c.edges.edgeReader(tail, head).load)
 		if !nonEmpty {
 			return true
 		}

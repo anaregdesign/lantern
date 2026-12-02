@@ -171,7 +171,7 @@ func (c *GraphCache[S, T]) edgeLifetimeLocked(key EdgeKey[S], now time.Time) lif
 	weight.mu.Lock()
 	defer weight.mu.Unlock()
 	if weight.cold {
-		summary, err := weight.coldSummaryLocked(now)
+		summary, err := weight.coldSummaryLocked(now, c.edges.edgeReader(key.Tail, key.Head).load)
 		if err != nil {
 			return lifetimeBefore{}
 		}

@@ -348,11 +348,12 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 				return nil, graphstore.ErrGenerationChanged
 			}
 		} else {
-			base, ok := before.reader.(*storedEdgeReader[S, T])
-			if !ok || len(changes) != 0 {
+			if before.reader != nil || len(changes) != 0 || !store.ownsEdgeReaders(c.edges) {
 				return nil, nil
 			}
-			pending = &pendingStoredEdgeReader[S, T]{base: base, lineage: view.Lineage(), header: header}
+			pending = &pendingStoredEdgeReader[S, T]{
+				base: &storedEdgeReader[S, T]{store: store, key: key}, lineage: view.Lineage(), header: header,
+			}
 		}
 		tailID, headID, found := c.edges.lookupIDs(key.Tail, key.Head)
 		if !found {
@@ -829,6 +830,6 @@ func (o *StoredEdgeAddOwner[S, T]) releaseBucket(key graphstore.EdgeKey[S]) {
 	}
 	bucket.reader = pending.base
 	if len(bucket.changes) == 0 {
-		o.storage.releaseWeightLocked(key, bucket)
+		bucket.releaseWeightLocked()
 	}
 }

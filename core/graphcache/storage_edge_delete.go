@@ -64,7 +64,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			}
 			if decision.present {
 				s.stored.edits[key] = decision.edit
-				plan.after = c.storage.projectStoredBucket(physical, decision.edit.Header(), decision.edit.Remaining())
+				plan.after = projectStoredBucket(decision.edit.Header(), decision.edit.Remaining())
 			}
 			s.plans = append(s.plans, plan)
 			s.outcomes[i].Existed = decision.present

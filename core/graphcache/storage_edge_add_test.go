@@ -234,14 +234,14 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	earlier.ContribID = ContribID{42}
 	before := c.edges.bucket("a", "b")
 	reader := before.reader
-	before.reader = summaryOnlyReader{reader, t}
+	before.reader = summaryOnlyReader{c.edges.edgeReader("a", "b").load(), t}
 	prepare(earlier, stamp(3), true, 0, true).Abort()
 	// A strictly earlier HLC also sorts before the large negative Source.
 	prepare(item, stamp(2), true, 0, true).Abort()
 	other := EdgeItem[string]{Tail: reverse.Tail, Head: reverse.Head, Weight: 5, ContribID: ContribID{42}}
 	otherBucket := c.edges.bucket(reverse.Tail, reverse.Head)
 	otherReader := otherBucket.reader
-	otherBucket.reader = summaryOnlyReader{otherReader, t}
+	otherBucket.reader = summaryOnlyReader{c.edges.edgeReader(reverse.Tail, reverse.Head).load(), t}
 	distinct := []EdgeItem[string]{other, earlier}
 	tryBatch := func(items []EdgeItem[string]) *EdgeAddTransaction[string, string] {
 		t.Helper()
@@ -391,7 +391,7 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	}
 	checkExpiry := func() {
 		t.Helper()
-		if weight, _, ok := pendingBucket.snapshotAt(short.Expiration); !ok || weight != 8 {
+		if weight, _, ok := pendingBucket.snapshotAt(short.Expiration, c.edges.edgeReader(key.Tail, key.Head).load); !ok || weight != 8 {
 			t.Fatalf("weight at the pending Source deadline = %g, found %t", weight, ok)
 		}
 	}
@@ -486,7 +486,7 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, found := pendingBucket.snapshotAt(now); !found || got != 8 {
+	if got, _, found := pendingBucket.snapshotAt(now, nil); !found || got != 8 {
 		t.Fatalf("repaired replacement weight = %g, found %t", got, found)
 	}
 }
@@ -719,7 +719,7 @@ func TestStoredNewEdgeAddsKeepAbsentHeaderAndPendingSourcesSeparate(t *testing.T
 		pending.generation = view.Generation + 100
 	}
 	now = items[0].Expiration
-	if got, _, live := c.edges.bucket(key.Tail, key.Head).snapshotAt(now); got != 2 || !live {
+	if got, _, live := c.edges.bucket(key.Tail, key.Head).snapshotAt(now, c.edges.edgeReader(key.Tail, key.Head).load); got != 2 || !live {
 		t.Fatalf("pending Edge at first Source deadline = %v, %t", got, live)
 	}
 	func() {
@@ -746,7 +746,7 @@ func TestStoredNewEdgeAddsKeepAbsentHeaderAndPendingSourcesSeparate(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := c.edges.bucket(key.Tail, key.Head).reader.summaryAt(now); err != nil || got.Count != 1 || got.Weight != 2 {
+	if got, err := c.edges.edgeReader(key.Tail, key.Head).load().summaryAt(now); err != nil || got.Count != 1 || got.Weight != 2 {
 		t.Fatalf("committed new Edge still carrying its journal = %+v, %v", got, err)
 	}
 	c.StoragePublished(keys)
