@@ -203,6 +203,7 @@ type preparedTarpGraphSnapshot struct {
 	graph                 *graphcache.GraphCache[string, *pb.Vertex]
 	reuseGraphDescriptors bool
 	coveredAddReuse       *graphcache.CoveredSnapshotAddReuse
+	beginAddedSourceReuse func() (func(bool), error)
 	pendingAdds           snapshotAddOwners
 	pendingAddsAt         time.Time
 }
@@ -246,6 +247,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	compareGraph := false
 	var coveredAddReuse *graphcache.CoveredSnapshotAddReuse
 	var insertions *graphstore.GraphSourceInsertions
+	compareAddedSources := false
 	if initial != nil {
 		var err error
 		compareGraph, coveredAddReuse, err = initial.canReuseProjection(ctx)
@@ -254,9 +256,12 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		}
 		if coveredAddReuse != nil {
 			insertions, err = coveredAddReuse.SourceInsertions(target.ID())
-			if err != nil {
-				return nil, err
-			}
+		} else if compareGraph && initial.vertexMerge != nil {
+			insertions, err = initial.vertexMerge.AddedSourceInsertions()
+			compareAddedSources = insertions != nil
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 	s.replicationCutMu.RLock()
@@ -273,7 +278,15 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err != nil {
 		return nil, err
 	}
-	prepared := &preparedTarpGraphSnapshot{target: target, reuseGraphDescriptors: base.equalGraph}
+	prepared := &preparedTarpGraphSnapshot{target: target}
+	if base.equalGraph && compareAddedSources {
+		prepared.beginAddedSourceReuse, err = initial.vertexMerge.PrepareAddedSourceReuse(s.runtime.graph)
+		if err != nil {
+			return nil, err
+		}
+		base.equalGraph = prepared.beginAddedSourceReuse != nil
+	}
+	prepared.reuseGraphDescriptors = base.equalGraph
 	if base.equalGraph {
 		prepared.coveredAddReuse = coveredAddReuse
 	}
@@ -320,17 +333,21 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 			return err
 		}
 	}
-	var finishCoveredAddReuse func(bool)
+	beginReuse := prepared.beginAddedSourceReuse
 	if prepared.coveredAddReuse != nil {
+		beginReuse = prepared.coveredAddReuse.Begin
+	}
+	var finishReuse func(bool)
+	if beginReuse != nil {
 		var err error
-		finishCoveredAddReuse, err = prepared.coveredAddReuse.Begin()
+		finishReuse, err = beginReuse()
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
 			return publicationGapError()
 		}
 		if err != nil {
 			return err
 		}
-		defer finishCoveredAddReuse(false)
+		defer finishReuse(false)
 	}
 	var graphStage *graphcache.WholeStateInstall[string, *pb.Vertex]
 	if prepared.graph != nil {
@@ -381,8 +398,8 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		if graphStage != nil {
 			graphStage.CommitStorageGeneration()
 		}
-		if finishCoveredAddReuse != nil {
-			finishCoveredAddReuse(true)
+		if finishReuse != nil {
+			finishReuse(true)
 		}
 		s.origins.installSnapshotCut(prepared.origins)
 		if prepared.watermarks != nil {
@@ -396,7 +413,7 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		}
 		clockStage.Commit()
 	})
-	if err == nil && graphStage == nil && finishCoveredAddReuse == nil {
+	if err == nil && graphStage == nil && finishReuse == nil {
 		if prepared.reuseGraphDescriptors {
 			s.runtime.graph.EquivalentStorageGenerationPublished()
 		} else {

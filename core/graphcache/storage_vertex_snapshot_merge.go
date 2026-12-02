@@ -154,6 +154,7 @@ type VertexGraphSnapshot[S ~string, T any] struct {
 	now    time.Time
 
 	coldBase          *ColdVertexSnapshotBase
+	addedSources      *snapshotAddedSources[S]
 	elapsedVertices   bool
 	elapsedVertexD4   bool
 	elapsedEdgeD4     bool
@@ -200,8 +201,12 @@ func BeginVertexGraphSnapshot[S ~string, T any](
 		return nil, false, errors.Join(err, base.Close())
 	}
 	batch := target.NewBatch(ctx, 512, 4<<20)
+	var addedSources *snapshotAddedSources[S]
+	if cold.CanReuseDescriptors(base) {
+		addedSources = &snapshotAddedSources[S]{}
+	}
 	return &VertexGraphSnapshot[S, T]{
-		ctx: ctx, rows: rows, target: target, base: base, batch: batch, now: now, coldBase: cold,
+		ctx: ctx, rows: rows, target: target, base: base, batch: batch, now: now, coldBase: cold, addedSources: addedSources,
 		endpoints: snapshotEndpointWindow[S, T]{rows: rows, batch: batch, now: now},
 	}, true, nil
 }

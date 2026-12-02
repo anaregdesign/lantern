@@ -115,6 +115,12 @@ func (r RecoveryRows[K, V]) GetEdge(edge EdgeKey[K]) (Edge, bool, error) {
 	return r.rows.GetEdge(r.cut.snapshot, r.cut.generation, edge)
 }
 
+// SummarizeEdgeSources obtains the canonical fold from this pinned cut
+// without materializing the Edge's Source set.
+func (r RecoveryRows[K, V]) SummarizeEdgeSources(ctx context.Context, key EdgeKey[K], edge Edge, now time.Time) (EdgeRecoverySummary[K], error) {
+	return r.rows.SummarizeEdgeSources(ctx, r.cut.snapshot, r.cut.generation, key, edge, now, nil)
+}
+
 // GetSource reads one exact Source identity from the bound cut.
 func (r RecoveryRows[K, V]) GetSource(edge EdgeKey[K], id SourceID) (Source, bool, error) {
 	return r.rows.GetSource(r.cut.snapshot, r.cut.generation, edge, id)
