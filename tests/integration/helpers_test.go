@@ -202,6 +202,74 @@ func (c *wireSnapshotWaitContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
+type peerBackupSender func(*pb.BackupSnapshotResponse) error
+
+func (s peerBackupSender) Send(frame *pb.BackupSnapshotResponse) error { return s(frame) }
+
+// snapshotProjectionPause holds only the first projection of its incoming
+// key. The ordinary projection and its caller's authority stay in place.
+type snapshotProjectionPause struct {
+	ctx     context.Context
+	key     string
+	ready   chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *snapshotProjectionPause) project(key string, vertex *pb.Vertex) search.Document {
+	if key == p.key {
+		p.once.Do(func() {
+			close(p.ready)
+			select {
+			case <-p.ctx.Done():
+			case <-p.release:
+			}
+		})
+	}
+	return search.Text(vertex.GetString_())
+}
+
+func pinNativeSnapshotBackup(t *testing.T, ctx context.Context, backup func(context.Context, *pb.BackupSnapshotRequest, service.Sender[pb.BackupSnapshotResponse]) error) func() []*pb.BackupSnapshotResponse {
+	t.Helper()
+	started, release := make(chan struct{}), make(chan struct{})
+	finished := make(chan error, 1)
+	var frames []*pb.BackupSnapshotResponse
+	go func() {
+		finished <- backup(ctx, &pb.BackupSnapshotRequest{}, peerBackupSender(func(frame *pb.BackupSnapshotResponse) error {
+			if len(frames) == 0 {
+				close(started)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-release:
+				}
+			}
+			frames = append(frames, frame)
+			return nil
+		}))
+	}()
+	select {
+	case <-started:
+	case err := <-finished:
+		t.Fatalf("Backup ended before pinning its first frame: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	return func() []*pb.BackupSnapshotResponse {
+		t.Helper()
+		close(release)
+		select {
+		case err := <-finished:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return frames
+	}
+}
+
 type replicationTestPeer struct {
 	url       string
 	ca        []byte

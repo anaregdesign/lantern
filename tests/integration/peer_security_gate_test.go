@@ -973,6 +973,7 @@ type peerSecurityFixture struct {
 	roots    *x509.CertPool
 	certs    [2]tls.Certificate
 	data     [2]*service.ServingRuntime
+	dataDirs [2]string
 }
 
 // All fixture mutations pass through the certified runtime. Its evictions
@@ -997,6 +998,7 @@ type peerSecurityOptions struct {
 	Mount          func(*peerSecurityFixture, int, *service.ServingRuntime, *http.ServeMux)
 	LogOptions     func(int) mutationlog.Options
 	Listener       func(int, net.Listener) net.Listener
+	OpenData       func(int, string, hlc.NodeID, mutationlog.Options) (*service.ServingRuntime, error)
 }
 
 func peerSecurityPEM(t *testing.T, directory, name, kind string, raw []byte) string {
@@ -1127,12 +1129,19 @@ func newPeerSecurityFixture(t *testing.T, options ...peerSecurityOptions) *peerS
 		}
 		f.runtimes[i] = runtime
 		t.Cleanup(cleanup)
-		graph := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{})
 		logOptions := mutationlog.Options{Capacity: 16}
 		if len(options) != 0 && options[0].LogOptions != nil {
 			logOptions = options[0].LogOptions(i)
 		}
-		data, err := service.OpenGraphDatabase(t.Context(), filepath.Join(t.TempDir(), "graph"), hlc.NodeID{byte(i + 3)}, graph, logOptions, "namespaced-v1")
+		f.dataDirs[i] = filepath.Join(t.TempDir(), "graph")
+		nodeID := hlc.NodeID{byte(i + 3)}
+		var data *service.ServingRuntime
+		if len(options) != 0 && options[0].OpenData != nil {
+			data, err = options[0].OpenData(i, f.dataDirs[i], nodeID, logOptions)
+		} else {
+			graph := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{})
+			data, err = service.OpenGraphDatabase(t.Context(), f.dataDirs[i], nodeID, graph, logOptions, "namespaced-v1")
+		}
 		f.data[i] = data
 		if err != nil {
 			t.Fatal(err)

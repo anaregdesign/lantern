@@ -73,20 +73,24 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	return s.runtime.graph.MatchesStorageGeneration(ctx, rows, view)
 }
 
-// coveredWALOnlySnapshotRepairs proves every applied fault has no graph rows,
-// and belongs to an exact peer frontier superseded by the proposed cut.
+type snapshotAddOwners = map[graphstore.EdgeKey[string]]*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
+
+// coveredSnapshotAddRepairs proves every applied fault belongs to an exact
+// peer frontier superseded by the proposed cut. Source-owning Adds in
+// distinct buckets additionally require seed and final row proofs.
 // Future unapplied queue entries keep their existing Snapshot watermark and
 // catch-up semantics. The caller holds the serving publication gate.
-func (s *Executor) coveredWALOnlySnapshotRepairs(covers func(hlc.NodeID, uint64, hlc.Timestamp) bool) bool {
+func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc.Timestamp) bool) (snapshotAddOwners, bool) {
 	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() ||
-		s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.storageFault() != nil {
-		return false
+		s.publicationFaultCount == 0 || s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.storageFault() != nil {
+		return nil, false
 	}
 	owners := 0
+	var sourceOwners snapshotAddOwners
 	for origin, queue := range s.pendingMutations {
 		for seq, pending := range queue {
 			if pending.receipt != nil || pending.localReceipt != nil {
-				return false
+				return nil, false
 			}
 			if !pending.applied && !pending.faulted {
 				continue
@@ -94,19 +98,29 @@ func (s *Executor) coveredWALOnlySnapshotRepairs(covers func(hlc.NodeID, uint64,
 			add, ok := pending.walOp.(*graphAddEffectEnvelope)
 			if !pending.applied || !pending.faulted || seq != s.origins.LocalSeq(origin)+1 ||
 				!ok || add == nil || add.receiptBearing() || add.GraphMutation() != pending.mutation ||
-				!add.ownedRows.WALOnly() || !covers(origin, seq, hlcFromProto(pending.mutation.GetHlc())) {
-				return false
+				!covers(origin, seq, hlcFromProto(pending.mutation.GetHlc())) {
+				return nil, false
+			}
+			if !add.ownedRows.WALOnly() {
+				key, _, ok := add.ownedRows.SnapshotSource()
+				if !ok || sourceOwners[key] != nil || !add.GraphMutation().GetOp().GetNoEndpointCreation() {
+					return nil, false
+				}
+				if sourceOwners == nil {
+					sourceOwners = make(snapshotAddOwners)
+				}
+				sourceOwners[key] = add.ownedRows
 			}
 			owners++
 		}
 	}
 	if owners == 0 {
-		return false
+		return nil, false
 	}
 	if s.snapshotInstallFaulted {
 		owners++ // The detached install owns the other accounted fault.
 	}
-	return s.publicationFaultCount == owners
+	return sourceOwners, s.publicationFaultCount == owners
 }
 
 type preparedTarpGraphSnapshot struct {
@@ -116,6 +130,7 @@ type preparedTarpGraphSnapshot struct {
 	origins        map[hlc.NodeID]originRow
 	watermarks     *graphSnapshotWatermarks
 	graph          *graphcache.GraphCache[string, *pb.Vertex]
+	pendingAdds    snapshotAddOwners
 }
 
 type graphSnapshotWatermarks struct {
@@ -210,6 +225,11 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 			if err := check(); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
+			for _, owner := range prepared.pendingAdds {
+				if err := verifySnapshotPendingSource(snap, staged, owner); err != nil {
+					return &mutationlog.DefiniteWALAbort{Cause: err}
+				}
+			}
 			actual, err := r.readCut(snap, staged)
 			if err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
@@ -243,6 +263,30 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		s.runtime.graph.StorageGenerationPublished()
 	}
 	return err
+}
+
+func verifySnapshotPendingSource(snap *tarp.Snapshot, generation uint64, owner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]) error {
+	key, want, ok := owner.SnapshotSource()
+	if !ok {
+		return publicationGapError()
+	}
+	rows, err := diskRows()
+	if err != nil {
+		return err
+	}
+	if _, found, err := rows.GetEdge(snap, generation, key); err != nil {
+		return err
+	} else if !found {
+		return publicationGapError()
+	}
+	actual, found, err := rows.GetSource(snap, generation, key, want.ID)
+	if err != nil {
+		return err
+	}
+	if !found || !actual.Equal(want.Source) {
+		return publicationGapError()
+	}
+	return nil
 }
 
 type tarpSnapshotBase struct {

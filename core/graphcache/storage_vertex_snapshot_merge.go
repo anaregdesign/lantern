@@ -17,6 +17,7 @@ import (
 type ColdVertexSnapshotBase struct {
 	db                            *graphstore.DB
 	generation, revision, lineage uint64
+	seedAdds                      func(graphstore.Writer, uint64) error
 }
 
 // Matches reports whether view is the exact active cut that was certified.
@@ -29,17 +30,45 @@ func (b *ColdVertexSnapshotBase) Matches(view *graphstore.ReadView) bool {
 // the receiver starts its Snapshot fence. A nil base leaves merge replay
 // available without changing graph or serving state.
 func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBase(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (*ColdVertexSnapshotBase, error) {
+	return c.certifyColdVertexSnapshotBase(ctx, rows, view, nil)
+}
+
+// CertifyColdVertexSnapshotBaseOverAdds preserves the existing cold proof
+// apart from the supplied original Source-only owners in distinct buckets.
+func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBaseOverAdds(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[graphstore.EdgeKey[S]]*StoredEdgeAddOwner[S, T]) (*ColdVertexSnapshotBase, error) {
+	if len(adds) == 0 {
+		return nil, nil
+	}
+	return c.certifyColdVertexSnapshotBase(ctx, rows, view, adds)
+}
+
+func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[graphstore.EdgeKey[S]]*StoredEdgeAddOwner[S, T]) (*ColdVertexSnapshotBase, error) {
 	if rows == nil || view == nil {
 		return nil, fmt.Errorf("%w: missing cold Snapshot base", graphstore.ErrInvalidRow)
 	}
 	if err := view.Rows().VerifyGraphMetadata(ctx); err != nil {
 		return nil, err
 	}
-	matches, err := c.MatchesCleanStorageGeneration(ctx, rows, view)
+	matches, err := c.matchesStorageGeneration(ctx, rows, view, true, adds)
 	if err != nil || !matches {
 		return nil, err
 	}
-	return &ColdVertexSnapshotBase{db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage()}, nil
+	base := &ColdVertexSnapshotBase{db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage()}
+	if len(adds) != 0 {
+		base.seedAdds = func(w graphstore.Writer, gen uint64) error {
+			for key, add := range adds {
+				_, row, ok := add.SnapshotSource()
+				if !ok {
+					return fmt.Errorf("%w: invalid Snapshot Add owner", graphstore.ErrInvalidRow)
+				}
+				if err := rows.ReplaceSource(w, gen, key, row.ID, nil, &row.Source); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	return base, nil
 }
 
 // VertexGraphSnapshot stages ordered Vertex and protected Edge effects
@@ -53,7 +82,7 @@ type VertexGraphSnapshot[S ~string, T any] struct {
 	batch  *graphstore.GenerationBatch
 	now    time.Time
 
-	coldBase          bool
+	coldBase          *ColdVertexSnapshotBase
 	elapsedVertices   bool
 	elapsedVertexD4   bool
 	elapsedEdgeD4     bool
@@ -101,7 +130,7 @@ func BeginVertexGraphSnapshot[S ~string, T any](
 	}
 	batch := target.NewBatch(ctx, 512, 4<<20)
 	return &VertexGraphSnapshot[S, T]{
-		ctx: ctx, rows: rows, target: target, base: base, batch: batch, now: now, coldBase: cold != nil,
+		ctx: ctx, rows: rows, target: target, base: base, batch: batch, now: now, coldBase: cold,
 		endpoints: snapshotEndpointWindow[S, T]{rows: rows, batch: batch, now: now},
 	}, true, nil
 }
@@ -131,7 +160,7 @@ func (s *VertexGraphSnapshot[S, T]) Seed(live *GraphCache[S, T]) (err error) {
 		return s.latch(fmt.Errorf("%w: invalid Vertex Snapshot seed", graphstore.ErrInvalidRow))
 	}
 	defer func() { err = s.latch(errors.Join(err, s.Close())) }()
-	if !s.coldBase {
+	if s.coldBase == nil {
 		matches, err := live.MatchesStorageGeneration(s.ctx, s.rows, s.base)
 		if err != nil {
 			return err
@@ -183,9 +212,12 @@ func (s *VertexGraphSnapshot[S, T]) Seed(live *GraphCache[S, T]) (err error) {
 			return err
 		}
 	}
-	if s.coldBase {
+	if s.coldBase != nil {
 		if err := s.seedEdges(recovery); err != nil {
 			return err
+		}
+		if seed := s.coldBase.seedAdds; seed != nil {
+			s.batch.Check(seed(s.batch, gen))
 		}
 	}
 	if err := s.batch.Flush(); err != nil {

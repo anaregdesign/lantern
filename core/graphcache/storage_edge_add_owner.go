@@ -70,6 +70,26 @@ func (o *StoredEdgeAddOwner[S, T]) WALOnly() bool {
 	return o != nil && len(o.buckets) == 0 && len(o.endpoints) == 0
 }
 
+// SnapshotSource describes the supported Source-only repair shape. The
+// caller still needs a pinned proof that this owner is the only graph delta.
+func (o *StoredEdgeAddOwner[S, T]) SnapshotSource() (graphstore.EdgeKey[S], graphstore.SourceEntry, bool) {
+	var key graphstore.EdgeKey[S]
+	var source graphstore.SourceEntry
+	if o == nil || len(o.buckets) != 1 || len(o.endpoints) != 0 {
+		return key, source, false
+	}
+	bucket := o.buckets[0]
+	if bucket.sharedHeader || bucket.pruneDigest != nil || len(bucket.rows) != 1 {
+		return key, source, false
+	}
+	row := bucket.rows[0]
+	if row.before != nil || row.ID.Ordinal != 0 || row.ID.ContribID == (ContribID{}) ||
+		!row.Source.Expiration.IsZero() || row.Source.DerivedAggregate || !o.matches(row) {
+		return key, source, false
+	}
+	return bucket.key, row.SourceEntry, true
+}
+
 func (r *pendingStoredEdgeReader[S, T]) requiresOwnedStorage() bool {
 	if r.resetPending || r.expiryOwner != nil {
 		return true

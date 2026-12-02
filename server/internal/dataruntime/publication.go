@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync/atomic"
 	"time"
 
@@ -248,10 +249,11 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 	if s.runtime != nil && s.runtime.tarp != nil && (s.snapshotInstallFaulted || s.receiptCommitFaulted || s.publicationFaultCount != 0) {
 		retryable, err := s.canRetryTarpSnapshot(ctx)
 		if !retryable && err == nil && initial != nil &&
-			(!s.snapshotInstallFaulted || s.snapshotDetachedStaging && !s.snapshotGenerationAttempted) &&
-			s.coveredWALOnlySnapshotRepairs(initial.coversPendingAdd) {
-			retryable = true
-			initial.supersedesWALOnly = true
+			(!s.snapshotInstallFaulted || s.snapshotDetachedStaging && !s.snapshotGenerationAttempted) {
+			if owners, covered := s.coveredSnapshotAddRepairs(initial.coversPendingAdd); covered && maps.Equal(owners, initial.pendingAdds) {
+				retryable = true
+				initial.supersedesAdds = true
+			}
 		}
 		if retryable && err == nil {
 			err = validate()
@@ -377,16 +379,17 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 				return err
 			}
 			if prepared != nil {
-				if initial != nil && initial.supersedesWALOnly {
-					covered := prepared.watermarks != nil && s.coveredWALOnlySnapshotRepairs(func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
-						return prepared.origins[origin].seq >= seq && !prepared.watermarks.stamp.Less(stamp)
+				if initial != nil && initial.supersedesAdds {
+					owners, covered := s.coveredSnapshotAddRepairs(func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
+						return prepared.watermarks != nil && prepared.origins[origin].seq >= seq && !prepared.watermarks.stamp.Less(stamp)
 					})
-					if !covered {
+					if !covered || !maps.Equal(owners, initial.pendingAdds) {
 						gate.Unlock()
 						s.snapshotReadCutMu.Unlock()
 						result = "publication_gate_rejected"
 						return publicationGapError()
 					}
+					prepared.pendingAdds = owners
 				}
 				s.snapshotGenerationAttempted = true
 				if err := s.publishTarpGraphSnapshot(ctx, prepared, validate); err != nil {

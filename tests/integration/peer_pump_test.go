@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -5027,16 +5028,13 @@ func (t *observedSeededSnapshotTarget) InstallInitialGraphSnapshot(ctx context.C
 	return installed, searchErr, err
 }
 
-type peerBackupSender func(*pb.BackupSnapshotResponse) error
-
-func (s peerBackupSender) Send(frame *pb.BackupSnapshotResponse) error { return s(frame) }
-
 func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	now := time.Now().UTC()
 	observed := now.Add(2 * time.Second)
 	clockID := new(byte)
+	pause := &snapshotProjectionPause{ctx: ctx, key: "data:source-gap-00", ready: make(chan struct{}), release: make(chan struct{})}
 	f := newPeerSecurityFixture(t, peerSecurityOptions{
 		Now:        func() time.Time { return observed },
 		TimeBounds: func() (time.Time, time.Time, error) { return observed, observed, nil },
@@ -5044,8 +5042,11 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 			return peerWireObservation{clockID, observed, observed, 0}, nil
 		},
 		LogOptions: func(int) mutationlog.Options { return mutationlog.Options{Capacity: 4} },
-		Mount: func(_ *peerSecurityFixture, _ int, runtime *service.ServingRuntime, _ *http.ServeMux) {
+		Mount: func(_ *peerSecurityFixture, index int, runtime *service.ServingRuntime, _ *http.ServeMux) {
 			runtime.GraphCache().RetainDanglingEdgeHistory()
+			if index == 1 {
+				runtime.GraphCache().EnableSearchIndex(pause.project, strings.Compare)
+			}
 			t.Cleanup(runtime.Replication().CloseSnapshotTails)
 		},
 	})
@@ -5112,30 +5113,7 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 		}
 	}()
 
-	backupStarted, releaseBackup := make(chan struct{}), make(chan struct{})
-	backupDone := make(chan error, 1)
-	var oldBackup []*pb.BackupSnapshotResponse
-	go func() {
-		backupDone <- f.primary[1].BackupSnapshot(ctx, &pb.BackupSnapshotRequest{}, peerBackupSender(func(frame *pb.BackupSnapshotResponse) error {
-			if len(oldBackup) == 0 {
-				close(backupStarted)
-				select {
-				case <-releaseBackup:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-			oldBackup = append(oldBackup, frame)
-			return nil
-		}))
-	}()
-	select {
-	case <-backupStarted:
-	case err := <-backupDone:
-		t.Fatalf("receiver Backup ended before its first frame: %v", err)
-	case <-ctx.Done():
-		t.Fatalf("receiver Backup did not pin the old generation: %v", ctx.Err())
-	}
+	finishBackup := pinNativeSnapshotBackup(t, ctx, f.primary[1].BackupSnapshot)
 
 	target := &observedSeededSnapshotTarget{LanternService: f.primary[1], result: make(chan error, 1)}
 	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
@@ -5150,7 +5128,7 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	}, f.primary[1], installer)
 	done := make(chan error, 1)
 	go func() { done <- pump.Run(ctx) }()
-	defer func() {
+	stopPump := sync.OnceFunc(func() {
 		cancel()
 		select {
 		case err := <-done:
@@ -5160,7 +5138,68 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Error("seeded Snapshot Pump did not stop")
 		}
-	}()
+	})
+	defer stopPump()
+	select {
+	case <-pause.ready:
+	case err := <-target.result:
+		t.Fatalf("native GraphOnly stage ended before detached indexing: %v", err)
+	case <-ctx.Done():
+		t.Fatal("native GraphOnly stage never reached detached indexing", ctx.Err())
+	}
+	entered := map[string]chan struct{}{
+		"joint-admitted": make(chan struct{}), "joint-canceled": make(chan struct{}),
+	}
+	observeWait := connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+			put, ok := req.Any().(*pb.PutVertexRequest)
+			if !ok || entered[put.GetVertex().GetKey()] == nil {
+				return next(ctx, req)
+			}
+			return next(&wireSnapshotWaitContext{Context: ctx, entered: entered[put.GetVertex().GetKey()]}, req)
+		}
+	})
+	wire := newConnectTestServer(t, f.primary[1], nil, observeWait)
+	raw := graphv1connect.NewLanternServiceClient(h2cClient(), wire.url)
+	putResult := func(callCtx context.Context, key string, done chan<- error) {
+		result, err := raw.PutVertex(callCtx, connect.NewRequest(&pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}},
+		}))
+		if err == nil && result.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			err = fmt.Errorf("queued PutVertex outcome = %v", result.Msg.GetOutcome())
+		}
+		done <- err
+	}
+	queued, canceled := make(chan error, 1), make(chan error, 1)
+	cancelCtx, cancelPut := context.WithCancel(ctx)
+	defer cancelPut()
+	go putResult(ctx, "joint-admitted", queued)
+	go putResult(cancelCtx, "joint-canceled", canceled)
+	for key, wait := range entered {
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			t.Fatalf("PutVertex %q did not reach active Snapshot wait: %v", key, ctx.Err())
+		}
+	}
+	cancelPut()
+	select {
+	case err := <-canceled:
+		if connect.CodeOf(err) != connect.CodeCanceled {
+			t.Fatalf("canceled queued write = %v, want Canceled", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("canceled queued write did not return", ctx.Err())
+	}
+	select {
+	case err := <-queued:
+		t.Fatalf("queued foreground write returned before selection: %v", err)
+	default:
+	}
+	if got := f.primary[1].LocalSeq(hlc.NodeID{4}); got != receiverLocal {
+		t.Fatalf("queued/canceled writes moved origin before selection: %d, want %d", got, receiverLocal)
+	}
+	close(pause.release)
 	select {
 	case err := <-target.result:
 		if err != nil {
@@ -5168,6 +5207,14 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("native seeded target was not invoked", ctx.Err(), pump.Snapshot())
+	}
+	select {
+	case err := <-queued:
+		if err != nil {
+			t.Fatal("queued foreground write did not commit after selection", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("queued foreground write did not return", ctx.Err())
 	}
 
 	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
@@ -5208,10 +5255,21 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	if weight, ok := f.data[1].GraphCache().GetWeight(tail, head); !ok || weight != 23 {
 		t.Fatalf("live seeded weight = %g/%t, want 23", weight, ok)
 	}
-	close(releaseBackup)
-	if err := <-backupDone; err != nil {
+	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if err := f.data[1].GraphStore().Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.data[1].GraphStore().WithCommittedSnapshot(func(_ uint64, snap *tarp.Snapshot) error {
+		if _, found, err := rows.GetEdge(snap, old.Generation, key); err != nil || !found {
+			return fmt.Errorf("reclaim removed the GraphOnly Backup's pinned old Edge: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldBackup := finishBackup()
 	checkBackup := func(frames []*pb.BackupSnapshotResponse, keys []string, weight float32) {
 		t.Helper()
 		want := make(map[string]bool, len(keys))
@@ -5250,12 +5308,12 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	for i := range 6 {
 		receiverKeys = append(receiverKeys, fmt.Sprintf("data:source-gap-%02d", i))
 	}
-	checkBackup(freshBackup, receiverKeys, 23)
+	checkBackup(freshBackup, append(receiverKeys, "data:joint-admitted"), 23)
 	if got, err := f.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: "data:receiver-only"}); err != nil || got.GetVertex().GetString_() != "retained" {
 		t.Fatalf("receiver-only Vertex = %v/%v", got, err)
 	}
-	if incomingCut, ownCut, senderCut, sharedCut, residentCut := f.primary[1].LocalSeq(origin), f.primary[1].LocalSeq(hlc.NodeID{4}), f.primary[1].LocalSeq(sender), f.primary[1].LocalSeq(shared), f.primary[1].LocalSeq(receiver); incomingCut != sourceCut || ownCut != receiverLocal || senderCut != 2 || sharedCut != 1 || residentCut != 3 {
-		t.Fatalf("seeded origin frontiers = %d/%d/%d/%d/%d, want %d/%d/2/1/3", incomingCut, ownCut, senderCut, sharedCut, residentCut, sourceCut, receiverLocal)
+	if incomingCut, ownCut, senderCut, sharedCut, residentCut := f.primary[1].LocalSeq(origin), f.primary[1].LocalSeq(hlc.NodeID{4}), f.primary[1].LocalSeq(sender), f.primary[1].LocalSeq(shared), f.primary[1].LocalSeq(receiver); incomingCut != sourceCut || ownCut != receiverLocal+1 || senderCut != 2 || sharedCut != 1 || residentCut != 3 {
+		t.Fatalf("seeded origin frontiers = %d/%d/%d/%d/%d, want %d/%d/2/1/3", incomingCut, ownCut, senderCut, sharedCut, residentCut, sourceCut, receiverLocal+1)
 	}
 
 	apply(0, sender, 3, 45, 2, graphcache.ContribID{5})
@@ -5271,5 +5329,38 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("native Subscribe after seeded install: weight=%g/%t origin=%d pump=%v", weight, ok, f.primary[1].LocalSeq(sender), pump.Snapshot())
 		}
+	}
+	stopPump()
+	if err := f.data[1].Close(); err != nil {
+		t.Fatal(err)
+	}
+	graph := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{})
+	graph.RetainDanglingEdgeHistory()
+	reopened, err := service.OpenGraphDatabase(t.Context(), f.dataDirs[1], hlc.NodeID{4}, graph, mutationlog.Options{Capacity: 4}, "namespaced-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	primary := reopened.Executor().WithDataNamespace()
+	if err := reopened.CertifyInstallation(primary, reopened.Replication()); err != nil {
+		t.Fatal(err)
+	}
+	reopenWire := newConnectTestServer(t, primary, nil)
+	reopenRaw := graphv1connect.NewLanternServiceClient(h2cClient(), reopenWire.url)
+	committed, err := reopenRaw.GetVertex(t.Context(), connect.NewRequest(&pb.GetVertexRequest{Key: "joint-admitted"}))
+	if err != nil || committed.Msg.GetVertex().GetString_() != "joint-admitted" {
+		t.Fatalf("reopen lost exact queued Put: %+v, %v", committed, err)
+	}
+	if _, err := reopenRaw.GetVertex(t.Context(), connect.NewRequest(&pb.GetVertexRequest{Key: "joint-canceled"})); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("reopen returned canceled Put: %v", err)
+	}
+	if weight, ok := graph.GetWeight(tail, head); !ok || weight != 25 ||
+		primary.LocalSeq(origin) != sourceCut || primary.LocalSeq(hlc.NodeID{4}) != receiverLocal+1 || primary.LocalSeq(sender) != 3 {
+		t.Fatalf("reopen GraphOnly selection/tail diverged: Edge=%g/%t origins=%d/%d/%d", weight, ok,
+			primary.LocalSeq(origin), primary.LocalSeq(hlc.NodeID{4}), primary.LocalSeq(sender))
 	}
 }
