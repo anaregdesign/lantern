@@ -53,12 +53,16 @@ func TestStagedVertexMutationUsesStoredPreimage(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if got := c.CausalMetadataStats().VertexEntries; got != 4 || c.VertexHLCCount() != 2 || len(c.vertexFloorUsage) != 2 {
+		t.Fatalf("recovered Vertex causal entries = %d, watermark/floor-only=%d/%d", got, c.VertexHLCCount(), len(c.vertexFloorUsage))
+	}
+
 	// Deliberately erase the mirror's admission inputs. The narrow Tarp
 	// projection and floors still decide these operations.
 	c.vertices.Delete(liveKey)
-	delete(c.vertexHLC, liveKey)
-	delete(c.vertexCausalBarriers, barrierKey)
-	delete(c.vertexTombstones, deletedKey)
+	c.clearVertexHLCLocked(liveKey)
+	c.clearVertexCausalBarrierLocked(barrierKey)
+	c.clearVertexTombstoneLocked(deletedKey)
 	tx, err := c.BeginVertexPutContext(ctx, []VertexItem[string, string]{
 		{Key: liveKey, Value: "old"},
 		{Key: barrierKey, Value: "old"},

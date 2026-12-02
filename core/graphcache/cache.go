@@ -164,11 +164,11 @@ type GraphCache[S comparable, T any] struct {
 	// admission but still updates these ledgers so operators can observe an
 	// over-limit converged replica.
 	causalLimits               CausalMetadataLimits
-	vertexCausalUsage          map[S]uint64
+	vertexFloorUsage           map[S]struct{} // Identities with a barrier or tombstone and no vertexHLC entry.
 	edgeCausalUsage            map[EdgeKey[S]]uint64
 	vertexCausalUsageBytes     uint64
 	edgeCausalUsageBytes       uint64
-	vertexCausalUsagePeak      int
+	vertexFloorUsagePeak       int
 	edgeCausalUsagePeak        int
 	vertexCausalHighWater      int
 	edgeCausalHighWater        int

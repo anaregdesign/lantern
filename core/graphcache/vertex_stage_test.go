@@ -21,6 +21,9 @@ func TestVertexPutTransactionAbortRestoresExactState(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
+	if !c.ApplyVertexCausalBarrierHLC("floor", hlc.Timestamp{WallNs: 10}) {
+		t.Fatal("seed floor-only Vertex")
+	}
 	c.AddEdgeWithExpiration("replace", "head", 1, live)
 	before := captureVertexTransactionState(c)
 	beforeVertices, beforeEdges, beforeDict := c.vertices, c.edges, c.dict
@@ -30,6 +33,7 @@ func TestVertexPutTransactionAbortRestoresExactState(t *testing.T) {
 		[]VertexItem[string, string]{
 			{Key: "replace", Value: "after searchable", Expiration: live},
 			{Key: "new", Value: "new searchable", Expiration: live},
+			{Key: "floor", Value: "resurrected", Expiration: live},
 			{Key: "expire", Value: "gone", Expiration: time.Now().Add(-time.Hour)},
 		},
 		hlc.Timestamp{WallNs: 20},
@@ -38,6 +42,12 @@ func TestVertexPutTransactionAbortRestoresExactState(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, ok := c.vertexFloorUsage["expire"]; !ok {
+		t.Error("staged expired Vertex lacks floor-only membership")
+	}
+	if _, ok := c.vertexFloorUsage["floor"]; ok {
+		t.Error("staged live watermark duplicated in the floor-only set")
 	}
 	tx.Abort()
 	tx.Abort()
