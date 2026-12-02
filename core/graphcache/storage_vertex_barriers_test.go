@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -41,7 +42,7 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 	if err := graph.CompleteStorageRecovery(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if graph.vertexBarrierEdits != nil || graph.CausalMetadataStats().VertexEntries != 1 {
+	if graph.vertexCausalBarriers != nil || graph.vertexBarrierEdits != nil || graph.CausalMetadataStats().VertexEntries != 1 {
 		t.Fatal("settled D3+D4 did not share one identity")
 	}
 	if !graph.ApplyVertexCausalBarrierHLC("other", other) {
@@ -71,7 +72,7 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 		t.Fatalf("staged rejection = %v", err)
 	}
 	tx.Abort()
-	if len(graph.vertexBarrierEdits) != 1 || graph.vertexBarrierEdits["other"] != other || graph.vertexCausalBarriers[key] != old {
+	if len(graph.vertexBarrierEdits) != 1 || graph.vertexBarrierEdits["other"] != other || graph.vertexCausalBarriers != nil {
 		t.Fatalf("stage abort changed the dirty overlay: edits=%+v, floors=%+v", graph.vertexBarrierEdits, graph.vertexCausalBarriers)
 	}
 	tx = begin()
@@ -131,10 +132,25 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 	}
 	stage.StorageVerticesPublished(stageKeys)
 	stage.Commit()
-	if graph.vertexBarrierEdits != nil || graph.vertexCausalBarriers["stage-terminal"] != write {
-		t.Fatal("staged success did not acknowledge its own D3")
+	if graph.vertexBarrierEdits != nil || graph.vertexCausalBarriers != nil {
+		t.Fatal("staged success retained a settled D3")
 	}
-	graph.BeginStorageGraphSnapshotReplay()
+	barriers := graph.SnapshotCausalBarriers()
+	if len(barriers.Vertices) != 2 || barriers.Vertices[1] != (SnapshotVertexCausalBarrier[string]{Key: "stage-terminal", HLC: write}) {
+		t.Fatalf("staged D3 unavailable from the selected cut: %+v", barriers.Vertices)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := graph.BeginStorageGraphSnapshotReplay(canceled); !errors.Is(err, context.Canceled) ||
+		graph.storage.graphSnapshotReplay || graph.vertexCausalBarriers != nil {
+		t.Fatal("a canceled whole-generation replay changed serving floor authority")
+	}
+	if err := graph.BeginStorageGraphSnapshotReplay(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if graph.vertexCausalBarriers["stage-terminal"] != write {
+		t.Fatal("materialized replay lost a settled D3")
+	}
 	if !graph.ApplyVertexCausalBarrierHLC("replay", write) || graph.vertexBarrierEdits != nil {
 		t.Fatal("whole-generation replay created ordinary WAL journal entries")
 	}
@@ -150,6 +166,9 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 		t.Fatal(err)
 	}
 	graph.StorageGenerationPublished()
+	if graph.vertexCausalBarriers != nil || graph.ApplyVertexCausalBarrierHLC("replay", old) {
+		t.Fatal("selection did not release the temporary mirror or lost the replayed floor")
+	}
 	if !graph.ApplyVertexCausalBarrierHLC("post-replay", other) || graph.vertexBarrierEdits["post-replay"] != other {
 		t.Fatal("ordinary floor journaling did not resume after durable selection")
 	}
@@ -180,9 +199,9 @@ func TestAppliedVertexBarrierPreimagesUseCommittedFloorsAndExplicitClears(t *tes
 	if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorageForServing(ctx, rows, view) }); err != nil {
 		t.Fatal(err)
 	}
-	// Remove the mirror to make accidental reads from it observable. The
-	// slice under test is the preimage, so no accepted mutation follows.
-	graph.vertexCausalBarriers = nil
+	if graph.vertexCausalBarriers != nil {
+		t.Fatal("serving recovery retained committed D3")
+	}
 	if graph.PutVertexWithExpirationHLC("absent", "stale", time.Time{}, hlc.Timestamp{WallNs: 3}) {
 		t.Fatal("an absent Vertex bypassed its committed D3")
 	}
@@ -197,5 +216,88 @@ func TestAppliedVertexBarrierPreimagesUseCommittedFloorsAndExplicitClears(t *tes
 	}
 	if !takeStoredVertexClock(before, "cold") || takeStoredVertexClock(before, "cold") || before["cold"].barrier.HLC != stamp {
 		t.Fatal("duplicate slot consumption lost the earlier floor witness")
+	}
+}
+
+func TestServingVertexBarrierGenerationWritesExactAppliedOverlay(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := hlc.Timestamp{WallNs: 10}
+	put := hlc.Timestamp{WallNs: 11}
+	floor := func(key string) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
+	}
+	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutFloor(w, g, floor("clear"), graphstore.Floor{HLC: old}),
+			rows.PutFloor(w, g, floor("keep"), graphstore.Floor{HLC: old}),
+			rows.PutFloor(w, g, floor("raise"), graphstore.Floor{HLC: old}),
+			rows.PutVertex(w, g, "clear", graphstore.Vertex[string]{Value: "original", HLC: old}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer before.Close()
+	graph := NewGraphCacheWithStaging[string, string](0)
+	EnableStorageKeyPrefixIndex(graph)
+	if err := graph.RestoreStorageForServing(ctx, rows, before); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if graph.vertexCausalBarriers != nil || graph.CausalMetadataStats().VertexEntries != 3 {
+		t.Fatal("initial full D3 map or duplicate causal membership")
+	}
+	if victims, err := graph.DeleteByPrefixFromCommittedCut(ctx, "clear", 1, hlc.Timestamp{}, time.Time{}, func([]string) error { return nil }); err != nil || len(victims) != 1 {
+		t.Fatalf("prefix Delete victims = %v/%v", victims, err)
+	}
+	if !graph.ApplyVertexCausalBarrierHLC("raise", put) || !graph.ApplyVertexCausalBarrierHLC("new", put) ||
+		graph.CausalMetadataStats().VertexEntries != 3 || graph.vertexBarrierCount != 3 {
+		t.Fatalf("incorrect applied causal union: %+v", graph.CausalMetadataStats())
+	}
+	if eq, err := graph.MatchesStorageGeneration(ctx, rows, before); err != nil || eq {
+		t.Fatalf("unpublished floor edits incorrectly matched the old cut: %t/%v", eq, err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := graph.WriteStorageGeneration(ctx, rows, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	graph.StorageGenerationPublished()
+	if graph.vertexCausalBarriers != nil || graph.vertexBarrierEdits != nil {
+		t.Fatal("new active cut retained settled fields")
+	}
+	if prior, found, err := rows.GetFloor(before.Snapshot, before.Generation, floor("raise")); err != nil || !found || prior.HLC != old {
+		t.Fatalf("pinned older floor changed: %+v/%t/%v", prior, found, err)
+	}
+	if err := db.WithReadView(func(v *graphstore.ReadView) error {
+		for key, want := range map[string]hlc.Timestamp{"clear": {}, "raise": put, "new": put, "keep": old} {
+			f, ok, err := rows.GetFloor(v.Snapshot, v.Generation, floor(key))
+			if err != nil || f.HLC != want || ok != (want != (hlc.Timestamp{})) {
+				t.Fatalf("selected %s = %+v/%t/%v, want %v", key, f, ok, err, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

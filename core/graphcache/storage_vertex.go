@@ -227,7 +227,7 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 		}
 		_, expiration, present, cold := c.vertices.PeekResident(key)
 		_, barrierEdited := c.vertexBarrierEdits[key]
-		if cut == nil && (cold || c.storage.tracksVertexBarrierEdits() && !barrierEdited) {
+		if cut == nil && (cold || c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 && !barrierEdited) {
 			cut, err = c.storage.read()
 			if err != nil {
 				return nil, c.storage.fence(err)

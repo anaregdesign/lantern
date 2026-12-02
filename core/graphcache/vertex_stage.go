@@ -271,7 +271,8 @@ func (s *stagedVertexMutation[S, T]) takeColdClockLocked(key S, before map[S]sto
 	if !slot.cold || !slot.expiration.Equal(row.meta.Expiration) {
 		return false
 	}
-	delete(before, key)
+	row.meta.HLC = hlc.Timestamp{}
+	before[key] = row
 	return true
 }
 
@@ -281,6 +282,7 @@ func (s *stagedVertexMutation[S, T]) applyPutLocked(
 	s.applyLocked(func() {
 		for _, index := range applied {
 			item := items[index]
+			s.cache.applyVertexBarrierPreimageLocked(item.Key, before[item.Key].barrier.HLC)
 			coldClock := s.takeColdClockLocked(item.Key, before)
 			if outcomes[index] == PutOutcomeAppliedAndLive {
 				s.upsertVertexLocked(item.Key, item.Value, item.Expiration)
@@ -292,6 +294,7 @@ func (s *stagedVertexMutation[S, T]) applyPutLocked(
 				s.cache.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClock)
 			}
 			s.clearVertexTombstoneLocked(item.Key)
+			s.cache.releaseVertexBarrierPreimageLocked()
 		}
 	})
 }
@@ -302,6 +305,7 @@ func (s *stagedVertexMutation[S, T]) applyDeleteLocked(
 	s.applyLocked(func() {
 		for _, index := range accepted {
 			key := keys[index]
+			s.cache.applyVertexBarrierPreimageLocked(key, before[key].barrier.HLC)
 			coldClock := s.takeColdClockLocked(key, before)
 			s.deleteVertexLocked(key)
 			s.setVertexTombstoneLocked(key, ts, expiration, coldClock)
@@ -311,9 +315,10 @@ func (s *stagedVertexMutation[S, T]) applyDeleteLocked(
 			} else if live, ok := s.cache.vertexHLC[key]; ok && !ts.Less(live) {
 				s.cache.clearVertexHLCLocked(key)
 			}
-			if barrier, ok := s.cache.vertexCausalBarriers[key]; ok && !ts.Less(barrier) {
+			if barrier := s.cache.vertexBarrierForApplyLocked(key); barrier != (hlc.Timestamp{}) && !ts.Less(barrier) {
 				s.cache.clearVertexCausalBarrierLocked(key)
 			}
+			s.cache.releaseVertexBarrierPreimageLocked()
 		}
 	})
 }
@@ -326,6 +331,7 @@ func (s *stagedVertexMutation[S, T]) applyLocked(apply func()) {
 	complete := false
 	defer func() {
 		if !complete {
+			s.cache.releaseVertexBarrierPreimageLocked()
 			s.rollbackLocked()
 		}
 	}()

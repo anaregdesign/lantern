@@ -99,6 +99,8 @@ func (c *GraphCache[S, T]) putVertexWithExpirationHLC(key S, value T, expiration
 	} else if c.searchIndex != nil {
 		c.searchIndex.IndexManyPreparedValidatedAt([]search.PreparedItem[S]{{ID: key, Prepared: prepared, Expiration: expiration}}, applicationTime)
 	}
+	c.applyVertexBarrierPreimageLocked(key, state.barrier)
+	defer c.releaseVertexBarrierPreimageLocked()
 	stored := c.putLocalVertexLockedAtMode(key, value, expiration, applicationTime, false)
 	if stored {
 		c.recordVertexHLCWithKnownClockLocked(key, ts, coldClock)
@@ -131,6 +133,8 @@ func (c *GraphCache[S, T]) applyVertexCausalBarrierHLC(key S, ts hlc.Timestamp, 
 	if err != nil || state.transition(barrierWrite, ts, c.applicationTime()) != installBarrier {
 		return false, err
 	}
+	c.applyVertexBarrierPreimageLocked(key, state.barrier)
+	defer c.releaseVertexBarrierPreimageLocked()
 	c.deleteVertexLocked(key)
 	c.recordVertexCausalBarrierWithIdentityLocked(key, ts, coldClock)
 	c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, coldClock)
@@ -212,7 +216,7 @@ func (c *GraphCache[S, T]) applyEdgeCausalBarrierLocked(tail, head S, ts hlc.Tim
 }
 
 func (c *GraphCache[S, T]) vertexCausalStateLocked(key S) causalState {
-	return causalState{watermark: c.vertexHLC[key], barrier: c.vertexCausalBarriers[key], tombstone: c.vertexTombstones[key]}
+	return causalState{watermark: c.vertexHLC[key], barrier: c.vertexBarrierForApplyLocked(key), tombstone: c.vertexTombstones[key]}
 }
 
 func (c *GraphCache[S, T]) vertexWriteAllowedLockedAt(key S, ts hlc.Timestamp, now time.Time) bool {
@@ -263,15 +267,22 @@ func (c *GraphCache[S, T]) installVertexCausalBarrierLocked(key S, ts hlc.Timest
 	if ts == (hlc.Timestamp{}) {
 		return false
 	}
-	existing, present := c.vertexCausalBarriers[key]
+	existing := c.vertexBarrierForApplyLocked(key)
+	present := existing != (hlc.Timestamp{})
 	if present && !existing.Less(ts) {
 		return false
 	}
 	before := knownIdentity || present || c.vertexHasCausalStateLocked(key)
-	if c.vertexCausalBarriers == nil {
-		c.vertexCausalBarriers = make(map[S]hlc.Timestamp)
+	if c.storage.readsSettledVertexBarriers() {
+		if c.applyingVertexBarrier.known && c.applyingVertexBarrier.key == key {
+			c.applyingVertexBarrier.stamp = ts
+		}
+	} else {
+		if c.vertexCausalBarriers == nil {
+			c.vertexCausalBarriers = make(map[S]hlc.Timestamp)
+		}
+		c.vertexCausalBarriers[key] = ts
 	}
-	c.vertexCausalBarriers[key] = ts
 	if !present {
 		c.vertexBarrierCount++
 	}
@@ -280,14 +291,20 @@ func (c *GraphCache[S, T]) installVertexCausalBarrierLocked(key S, ts hlc.Timest
 }
 
 func (c *GraphCache[S, T]) clearVertexCausalBarrierLocked(key S) {
-	if _, present := c.vertexCausalBarriers[key]; !present {
+	if c.vertexBarrierForApplyLocked(key) == (hlc.Timestamp{}) {
 		return
 	}
-	delete(c.vertexCausalBarriers, key)
-	c.vertexBarrierCount--
-	if len(c.vertexCausalBarriers) == 0 {
-		c.vertexCausalBarriers = nil
+	if c.storage.readsSettledVertexBarriers() {
+		if c.applyingVertexBarrier.known && c.applyingVertexBarrier.key == key {
+			c.applyingVertexBarrier.stamp = hlc.Timestamp{}
+		}
+	} else {
+		delete(c.vertexCausalBarriers, key)
+		if len(c.vertexCausalBarriers) == 0 {
+			c.vertexCausalBarriers = nil
+		}
 	}
+	c.vertexBarrierCount--
 	c.trackVertexBarrierEditLocked(key, hlc.Timestamp{})
 	c.updateVertexCausalIdentityLocked(key, true, c.vertexHasCausalStateLocked(key))
 }
@@ -298,7 +315,7 @@ func (c *GraphCache[S, T]) clearVertexTombstoneLocked(key S) {
 
 func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedClockLocked(key S, retainedClock bool) {
 	_, clocked := c.vertexHLC[key]
-	_, hasBarrier := c.vertexCausalBarriers[key]
+	hasBarrier := c.vertexBarrierForApplyLocked(key) != (hlc.Timestamp{})
 	c.clearVertexTombstoneWithRetainedIdentityLocked(key, retainedClock || clocked || hasBarrier)
 }
 

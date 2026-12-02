@@ -25,6 +25,8 @@ type StorageRowWriter[S comparable, T any] interface {
 	StoreRows(context.Context, *graphstore.Rows[S, T], *tarp.Snapshot, graphstore.Writer, uint64, StorageKeys[S]) error
 }
 
+// StoreRows stages the touched graph keys on the caller's borrowed committed
+// cut. To encode every row of a different generation use WriteStorageGeneration.
 func (c *GraphCache[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -94,7 +96,7 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 		}
 		fk := graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key}
 		stamp, writeBarrier := c.vertexCausalBarriers[key], true
-		if c.storage.tracksVertexBarrierEdits() && rows == c.storage.rows {
+		if c.storage.tracksVertexBarrierEdits() {
 			stamp, writeBarrier = c.vertexBarrierEdits[key]
 		}
 		if writeBarrier {

@@ -117,11 +117,7 @@ func (c *GraphCache[S, T]) migrateExpiredVertexHLCToBarriersLocked(now time.Time
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
-	for key, ts := range c.vertexHLC {
-		if !c.vertices.HasAt(key, now) {
-			c.applyVertexCausalBarrierLocked(key, ts)
-		}
-	}
+	c.visitExpiredVertexClocksLocked(now, view, c.applyVertexCausalBarrierLocked)
 	if c.storage != nil {
 		c.removeVertexProjectionsLocked(c.detachExpiredStoredVerticesLocked(now, view, true))
 	}
@@ -159,7 +155,14 @@ func (c *GraphCache[S, T]) detachExpiredStoredVerticesLocked(now time.Time, view
 		if metadata.HLC == (hlc.Timestamp{}) {
 			return !clockedColdOnly
 		}
+		barrier, readErr := c.appliedVertexBarrierFromCutLocked(view, key)
+		if readErr != nil {
+			err = readErr
+			return false
+		}
+		c.applyVertexBarrierPreimageLocked(key, barrier.HLC)
 		c.recordVertexCausalBarrierWithIdentityLocked(key, metadata.HLC, true)
+		c.releaseVertexBarrierPreimageLocked()
 		return true
 	})
 	if !borrowed && view != nil {
@@ -169,6 +172,40 @@ func (c *GraphCache[S, T]) detachExpiredStoredVerticesLocked(now time.Time, view
 		_ = c.storage.fence(err)
 	}
 	return removed
+}
+
+func (c *GraphCache[S, T]) visitExpiredVertexClocksLocked(now time.Time, view *graphstore.ReadView, visit func(S, hlc.Timestamp)) {
+	var owned *graphstore.ReadView
+	defer func() {
+		if owned != nil {
+			if err := owned.Close(); err != nil {
+				c.storage.fence(err)
+			}
+		}
+	}()
+	for key, stamp := range c.vertexHLC {
+		if c.vertices.HasAt(key, now) {
+			continue
+		}
+		if view == nil && c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 {
+			if _, edited := c.vertexBarrierEdits[key]; !edited {
+				var err error
+				owned, err = c.storage.read()
+				if err != nil {
+					c.storage.fence(err)
+					return
+				}
+				view = owned
+			}
+		}
+		barrier, err := c.appliedVertexBarrierFromCutLocked(view, key)
+		if err != nil {
+			return
+		}
+		c.applyVertexBarrierPreimageLocked(key, barrier.HLC)
+		visit(key, stamp)
+		c.releaseVertexBarrierPreimageLocked()
+	}
 }
 
 // migrateExpiredEdgeHLCToBarriersLocked is the edge counterpart used by
@@ -292,12 +329,10 @@ func (c *GraphCache[S, T]) sweepStaleVertexHLCLocked(now time.Time) {
 	if before > c.vertexHLCHighWater {
 		c.vertexHLCHighWater = before
 	}
-	for key, ts := range c.vertexHLC {
-		if !c.vertices.HasAt(key, now) {
-			c.recordVertexCausalBarrierLocked(key, ts)
-			c.clearVertexHLCLocked(key)
-		}
-	}
+	c.visitExpiredVertexClocksLocked(now, nil, func(key S, ts hlc.Timestamp) {
+		c.recordVertexCausalBarrierLocked(key, ts)
+		c.clearVertexHLCLocked(key)
+	})
 	c.shrinkVertexHLCLocked(before)
 }
 

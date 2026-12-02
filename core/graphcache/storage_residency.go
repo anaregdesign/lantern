@@ -22,6 +22,7 @@ type storageResidency[S comparable, T any] struct {
 	// transitions from committed chunks after the serving owner's admission.
 	recoveryVertexFloorsPending bool
 	trackVertexBarrierEdits     bool
+	materializedVertexBarriers  bool
 	graphSnapshotReplay         bool
 	sourceOrderVerified         atomic.Bool
 	pending                     storageSweep[S]
@@ -209,7 +210,7 @@ func (c *GraphCache[S, T]) compactPublishedVertexClocksLocked(before int) {
 func (c *GraphCache[S, T]) StorageGenerationPublished() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.storageGenerationPublishedLocked()
+	c.storageGenerationPublishedLocked(false)
 }
 
 // EquivalentStorageGenerationPublished clears maintenance state after selecting
@@ -226,6 +227,9 @@ func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
 	if c.storage.graphSnapshotReplay {
 		c.storage.graphSnapshotReplay = false
 		c.vertexBarrierEdits = nil
+		if c.storage.readsSettledVertexBarriers() {
+			c.vertexCausalBarriers = nil
+		}
 	}
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}
@@ -233,7 +237,7 @@ func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
 	c.gcSweepPos = 0
 }
 
-func (c *GraphCache[S, T]) storageGenerationPublishedLocked() {
+func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materializedVertexBarriers bool) {
 	if c.storage == nil {
 		return
 	}
@@ -243,6 +247,10 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked() {
 	c.vertexHLC = nil
 	c.vertexBarrierEdits = nil
 	c.storage.graphSnapshotReplay = false
+	c.storage.materializedVertexBarriers = materializedVertexBarriers
+	if c.storage.readsSettledVertexBarriers() {
+		c.vertexCausalBarriers = nil
+	}
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}
 	c.bindStorageGCHooks()

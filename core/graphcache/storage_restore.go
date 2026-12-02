@@ -176,7 +176,11 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 				// bounded expiry chunk. No expired key survives validation here.
 				c.storage.recoveryVertexFloorsPending = c.storage.recoveryVertexFloorsPending || v.HLC != (hlc.Timestamp{})
 			} else {
-				c.recordVertexCausalBarrierLocked(c.dict.canonicalKey(entry.Key), v.HLC)
+				key := c.dict.canonicalKey(entry.Key)
+				if c.storage.expectedGeneration != 0 && c.vertexCausalBarriers[key].Less(v.HLC) {
+					c.storage.materializedVertexBarriers = true
+				}
+				c.recordVertexCausalBarrierLocked(key, v.HLC)
 			}
 			return nil
 		}
@@ -197,7 +201,7 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 		}
 		return nil
 	}, func(entry graphstore.FloorEntry[S]) error {
-		c.installVertexCausalBarrierLocked(entry.Key.Key, entry.Floor.HLC, false)
+		c.installSettledVertexBarrierLocked(entry.Key.Key, hlc.Timestamp{}, entry.Floor.HLC, false)
 		return nil
 	})
 }

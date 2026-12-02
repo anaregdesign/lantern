@@ -9,6 +9,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 )
 
 // MatchesStorageGeneration verifies the complete retained graph against a
@@ -104,6 +105,13 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 			return false, err
 		}
 		expected, ok := c.retainedFloor(row.Key)
+		if row.Key.Kind == graphstore.VertexBarrier && c.storage.readsSettledVertexBarriers() {
+			barrier := row.Floor.HLC
+			if stamp, edited := c.vertexBarrierEdits[row.Key.Key]; edited {
+				barrier = stamp
+			}
+			expected, ok = tombstoneEntry{ts: barrier}, barrier != (hlc.Timestamp{})
+		}
 		if !ok || expected.ts != row.Floor.HLC || !expected.expiration.Equal(row.Floor.Expiration) {
 			return false, nil
 		}

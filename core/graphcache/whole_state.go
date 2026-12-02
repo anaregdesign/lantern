@@ -15,12 +15,13 @@ import (
 // pointer stays stable for long-lived readers. The caller must defer Abort
 // immediately and finish the stage exactly once.
 type WholeStateInstall[S comparable, T any] struct {
-	cache                   *GraphCache[S, T]
-	previous                graphCacheWholeState[S, T]
-	reuseStorageProjection  bool
-	finishSourceFolds       func(bool)
-	commitVertexDescriptors func()
-	closed                  bool
+	cache                      *GraphCache[S, T]
+	previous                   graphCacheWholeState[S, T]
+	reuseStorageProjection     bool
+	materializedVertexBarriers bool
+	finishSourceFolds          func(bool)
+	commitVertexDescriptors    func()
+	closed                     bool
 }
 
 type graphCacheWholeState[S comparable, T any] struct {
@@ -184,8 +185,13 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	candidateHasPrefixIndex := candidate.prefixKeys != nil
 	candidateHasSearchIndex := candidate.searchIndex != nil
 	var next graphCacheWholeState[S, T]
+	materializedVertexBarriers := false
 	if equivalent == nil {
 		next = candidate.wholeStateLocked()
+		// Candidates emitted by WriteStorageGeneration encode all applied
+		// floors. Only a detached restore may have derived an additional
+		// floor from an expired but still-physical Vertex.
+		materializedVertexBarriers = candidate.storage != nil && candidate.storage.materializedVertexBarriers
 	}
 	candidate.searchCommitMu.RUnlock()
 	candidate.mu.RUnlock()
@@ -222,7 +228,7 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	next.edgeBytesHighWater = max(next.edgeBytesHighWater, previous.edgeBytesHighWater)
 	next.vertexRejected = previous.vertexRejected
 	next.edgeRejected = previous.edgeRejected
-	stage := &WholeStateInstall[S, T]{cache: c, previous: previous}
+	stage := &WholeStateInstall[S, T]{cache: c, previous: previous, materializedVertexBarriers: materializedVertexBarriers}
 	c.installWholeStateLocked(next)
 	return stage, nil
 }
@@ -354,7 +360,7 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 		s.cache.resetStorageGenerationMaintenanceLocked()
 	} else if s.cache.storage != nil {
 		s.cache.vertexHLCHighWater = max(s.cache.vertexHLCHighWater, len(s.previous.vertexHLC))
-		s.cache.storageGenerationPublishedLocked()
+		s.cache.storageGenerationPublishedLocked(s.materializedVertexBarriers)
 	}
 	s.Commit()
 }

@@ -91,8 +91,8 @@ func TestServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t *testing.T) {
 		graph.CausalMetadataStats().VertexEntries != wave+1 || graph.VertexCount() != 1 || graph.VertexHLCCount() != 0 {
 		t.Fatalf("completion installed wrong Vertex state: barriers=%d, stats=%+v", count, graph.CausalMetadataStats())
 	}
-	if graph.vertexCausalBarriers[key(0)] != stamp || graph.vertexCausalBarriers[key(1)] != high {
-		t.Fatal("expiry did not raise an older D3 and preserve a newer D3")
+	if graph.vertexCausalBarriers != nil || graph.vertexBarrierEdits != nil {
+		t.Fatal("startup retained settled floors in the applied maps")
 	}
 	if err := db.WithReadView(func(active *graphstore.ReadView) error {
 		for i := range wave {
@@ -116,7 +116,7 @@ func TestServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t *testing.T) {
 		if err := reopened.RestoreStorageForServing(ctx, rows, active); err != nil {
 			return err
 		}
-		if reopened.storage.recoveryVertexFloorsPending || reopened.VertexCount() != 1 || reopened.CausalMetadataStats() != graph.CausalMetadataStats() {
+		if reopened.storage.recoveryVertexFloorsPending || reopened.VertexCount() != 1 || reopened.vertexCausalBarriers != nil || reopened.CausalMetadataStats() != graph.CausalMetadataStats() {
 			t.Fatal("reopen before the original deadline resurrected expired state or changed causal usage")
 		}
 		return nil

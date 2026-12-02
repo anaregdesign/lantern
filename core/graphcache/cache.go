@@ -152,10 +152,13 @@ type GraphCache[S comparable, T any] struct {
 	// bootstrap. They are allocated only on the replicated/HLC path, so the
 	// non-replicated hot path still pays a single nil check in its write helper.
 	// Replication snapshots export them separately from the live graph.
-	vertexCausalBarriers map[S]hlc.Timestamp
-	vertexBarrierEdits   map[S]hlc.Timestamp // Missing is settled, zero stages a floor removal.
-	vertexBarrierCount   int
-	edgeCausalBarriers   map[EdgeKey[S]]hlc.Timestamp
+	// Bound serving state reads settled Vertex barriers from its committed
+	// cut. This full map belongs to RAM and materialized replay.
+	vertexCausalBarriers  map[S]hlc.Timestamp
+	vertexBarrierEdits    map[S]hlc.Timestamp // Missing is settled, zero stages a floor removal.
+	vertexBarrierCount    int
+	applyingVertexBarrier appliedVertexBarrier[S]
+	edgeCausalBarriers    map[EdgeKey[S]]hlc.Timestamp
 
 	// causalLimits and the usage counters implement the separate HA metadata
 	// budget (#1204). One slot represents one causal identity regardless

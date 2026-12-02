@@ -79,7 +79,7 @@ func (c *GraphCache[S, T]) installStartupVertexExpiryLocked(effects graphstore.E
 		// Startup already excluded the elapsed payload and any elapsed D4.
 		// A previously retained D3 or live D4 may already own the identity.
 		if v.BarrierBefore != v.BarrierAfter {
-			c.installVertexCausalBarrierLocked(c.dict.canonicalKey(v.Key), v.BarrierAfter, false)
+			c.installSettledVertexBarrierLocked(c.dict.canonicalKey(v.Key), v.BarrierBefore, v.BarrierAfter, false)
 		}
 	}
 }
@@ -491,7 +491,7 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 		// A nonzero watermark in the exact reclaimed preimage already
 		// owns a causal identity. Moving it to a permanent floor leaves
 		// the scalar unchanged even without a resident watermark entry.
-		c.installVertexCausalBarrierLocked(v.Key, v.BarrierAfter, true)
+		c.installSettledVertexBarrierLocked(v.Key, v.BarrierBefore, v.BarrierAfter, true)
 		delete(c.vertexHLC, v.Key)
 	}
 	for _, s := range effects.Sources {
@@ -512,11 +512,16 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 	key := floor.Key
 	switch key.Kind {
 	case graphstore.VertexTombstone:
-		if clean {
-			c.clearVertexTombstoneWithRetainedIdentityLocked(key.Key, floor.RetainedVertexClock || floor.RetainedVertexBarrier)
-		} else {
-			c.clearVertexTombstoneWithRetainedClockLocked(key.Key, floor.RetainedVertexClock)
+		hasBarrier := floor.RetainedVertexBarrier
+		retainedClock := floor.RetainedVertexClock
+		if !clean {
+			if applied, known := c.appliedVertexBarrierOverrideLocked(key.Key); known {
+				hasBarrier = applied.HLC != (hlc.Timestamp{})
+			}
+			_, clocked := c.vertexHLC[key.Key]
+			retainedClock = retainedClock || clocked
 		}
+		c.clearVertexTombstoneWithRetainedIdentityLocked(key.Key, retainedClock || hasBarrier)
 	case graphstore.EdgeTombstone:
 		c.clearEdgeTombstoneLocked(key.Tail, key.Head)
 	case graphstore.ContributionTombstone:

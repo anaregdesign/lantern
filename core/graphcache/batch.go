@@ -533,6 +533,7 @@ func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], 
 			item := items[i]
 			stored := c.putLocalVertexLockedAtMode(item.Key, item.Value, item.Expiration, applicationTime, false)
 			if useHLC {
+				c.applyVertexBarrierPreimageLocked(item.Key, before[item.Key].barrier.HLC)
 				coldClock := takeStoredVertexClock(before, item.Key)
 				if stored {
 					c.recordVertexHLCWithKnownClockLocked(item.Key, ts, coldClock)
@@ -542,6 +543,7 @@ func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], 
 					c.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClock)
 				}
 				c.clearVertexTombstoneLocked(item.Key)
+				c.releaseVertexBarrierPreimageLocked()
 			}
 		}
 		if c.searchIndex != nil && c.searchIndex.Health() != search.IndexHealthy {
@@ -768,9 +770,10 @@ func (c *GraphCache[S, T]) deleteVertices(ctx context.Context, keys []S, withOut
 	}
 	n, outcomes := c.deleteVerticesLocked(keys, withOutcomes)
 	for _, key := range keys {
-		c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, before[key].coldClocked)
+		c.applyVertexBarrierPreimageLocked(key, before[key].barrier.HLC)
+		c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, takeStoredVertexClock(before, key))
 		c.clearVertexCausalBarrierLocked(key)
-		delete(before, key)
+		c.releaseVertexBarrierPreimageLocked()
 	}
 	c.rebuildIncompleteSearchLocked()
 	return n, outcomes, nil
@@ -1005,6 +1008,7 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 		for _, i := range accepted {
 			item := items[i]
 			coldClocked := takeStoredVertexClock(before, item.Key)
+			c.applyVertexBarrierPreimageLocked(item.Key, before[item.Key].barrier.HLC)
 			if vertexItemLiveAt(item, applicationTime) {
 				c.upsertVertexStorageLocked(item.Key, item.Value, item.Expiration)
 				c.recordVertexHLCWithKnownClockLocked(item.Key, ts, coldClocked)
@@ -1015,6 +1019,7 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 				c.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClocked)
 			}
 			c.clearVertexTombstoneLocked(item.Key)
+			c.releaseVertexBarrierPreimageLocked()
 		}
 		if c.searchIndex != nil {
 			c.searchCommitMu.Unlock()

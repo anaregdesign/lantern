@@ -922,3 +922,85 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 		t.Fatalf("old pin contained isolated Vertex = %t/%v", found, err)
 	}
 }
+
+func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := NewGraphCacheWithStaging[string, string](0)
+	if err := db.WithReadView(func(v *graphstore.ReadView) error {
+		return live.RestoreStorageForServing(ctx, rows, v)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	old := hlc.Timestamp{WallNs: 1}
+	newer := hlc.Timestamp{WallNs: 2}
+	expired := time.Unix(1, 0).UTC()
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, "elapsed", graphstore.Vertex[string]{HLC: newer, Expiration: expired}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "elapsed"}, graphstore.Floor{HLC: old}),
+			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	candidate := NewGraphCacheWithStaging[string, string](0)
+	if err := candidate.RestoreStagedStorage(ctx, rows, target, expired.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	selectGeneration := func(g *graphstore.Generation, candidate *GraphCache[string, string]) {
+		t.Helper()
+		tx, err := live.BeginWholeStateInstall(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Abort()
+		if err := g.Publish(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		tx.CommitStorageGeneration()
+	}
+	selectGeneration(target, candidate)
+	if live.storage.readsSettledVertexBarriers() || live.vertexCausalBarriers["elapsed"] != newer ||
+		live.PutVertexWithExpirationHLC("elapsed", "delayed", time.Time{}, old) {
+		t.Fatal("the detached derived barrier was replaced by its weaker raw preimage")
+	}
+
+	normalized, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer normalized.Abort()
+	if err := live.WriteStorageGeneration(ctx, rows, normalized); err != nil {
+		t.Fatal(err)
+	}
+	recovered := NewGraphCacheWithStaging[string, string](0)
+	if err := recovered.RestoreStagedStorage(ctx, rows, normalized, expired.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	selectGeneration(normalized, recovered)
+	if !live.storage.readsSettledVertexBarriers() || live.vertexCausalBarriers != nil || live.vertexBarrierCount != 1 ||
+		live.PutVertexWithExpirationHLC("elapsed", "delayed", time.Time{}, old) {
+		t.Fatal("exact new selection did not retire the derived floor's mirror")
+	}
+}
