@@ -99,19 +99,24 @@ func (s *storageResidency[S, T]) read() (*graphstore.ReadView, error) {
 }
 
 func (s *storageResidency[S, T]) vertex(key S, expiry time.Time) (T, error) {
-	var value T
+	vertex, err := s.currentColdVertex(key, expiry)
+	return vertex.Value, err
+}
+
+func (s *storageResidency[S, T]) currentColdVertex(key S, expiry time.Time) (graphstore.Vertex[T], error) {
+	var vertex graphstore.Vertex[T]
 	err := s.db.WithCommittedSnapshot(func(g uint64, snap *tarp.Snapshot) error {
 		if s.expectedGeneration != 0 && g != s.expectedGeneration {
 			return graphstore.ErrGenerationChanged
 		}
-		v, err := s.readColdVertex(snap, g, key, expiry)
-		value = v.Value
+		var err error
+		vertex, err = s.readColdVertex(snap, g, key, expiry)
 		return err
 	})
 	if err != nil {
-		return value, s.fence(err)
+		return vertex, s.fence(err)
 	}
-	return value, nil
+	return vertex, nil
 }
 
 func (s *storageResidency[S, T]) readColdVertex(snap *tarp.Snapshot, generation uint64, key S, expiry time.Time) (graphstore.Vertex[T], error) {

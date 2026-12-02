@@ -28,3 +28,19 @@ func TestSnapshotGraphContext(t *testing.T) {
 		t.Fatal("public query view changed private snapshot")
 	}
 }
+
+func TestSnapshotGraphContextReadsColdVertexClockWithItsValue(t *testing.T) {
+	graph, cold, warm := newColdSnapshotTestGraph(t)
+	scope, err := NewQueryView([]KeyRange{{"visible:", "visible;"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := graph.SnapshotGraphContext(WithQueryView(t.Context(), scope))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := vertexByKey(snapshot.Vertices)
+	if len(got) != 2 || got[cold.Key] != cold || got[warm.Key] != warm {
+		t.Fatalf("scoped vertices = %+v, want exact cold %+v and warm %+v", got, cold, warm)
+	}
+}

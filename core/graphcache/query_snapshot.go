@@ -28,12 +28,20 @@ func (c *GraphCache[S, T]) SnapshotGraphContext(ctx context.Context) (GraphSnaps
 				return false
 			}
 			key := c.prefixKeys.decode(projected)
-			value, expiration, found := c.vertices.PeekWithExpiration(key)
+			value, expiration, found, cold := c.vertices.PeekResident(key)
 			if !found || !expiration.IsZero() && !now.Before(expiration) {
 				return true
 			}
+			stamp := c.vertexHLC[key]
+			if cold {
+				vertex, err := c.storage.currentColdVertex(key, expiration)
+				if err != nil {
+					return false
+				}
+				value, stamp = vertex.Value, vertex.HLC
+			}
 			visible[key] = true
-			snapshot.Vertices = append(snapshot.Vertices, SnapshotVertex[S, T]{Key: key, Value: value, Expiration: expiration, HLC: c.vertexHLC[key]})
+			snapshot.Vertices = append(snapshot.Vertices, SnapshotVertex[S, T]{Key: key, Value: value, Expiration: expiration, HLC: stamp})
 			return true
 		})
 	}
