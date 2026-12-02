@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -10,6 +11,128 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *testing.T) {
+	const key = "terminal"
+	now := time.Unix(4100, 0).UTC()
+	before := graphstore.Vertex[string]{Value: "exact", HLC: hlc.Timestamp{WallNs: 10}, Expiration: now.Add(time.Hour)}
+	stamp := hlc.Timestamp{WallNs: 20}
+	for _, tc := range []struct {
+		name string
+		kind graphstore.FloorKind
+		old  bool
+	}{
+		{name: "local staged D4", kind: graphstore.VertexTombstone, old: true},
+		{name: "peer D4", kind: graphstore.VertexTombstone, old: true},
+		{name: "peer D3 on cold primary", kind: graphstore.VertexBarrier, old: true},
+		{name: "peer D3 on absent primary", kind: graphstore.VertexBarrier},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.old {
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+					return rows.PutVertex(batch, gen, key, before)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			graph := NewGraphCacheWithStaging[string, string](0)
+			graph.applicationClock = func() time.Time { return now }
+			if err := graph.RestoreStorageForServing(ctx, rows, old); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			post := graphstore.Floor{HLC: stamp}
+			if tc.kind == graphstore.VertexTombstone {
+				post.Expiration = now.Add(2 * time.Hour)
+			}
+			floorKey := graphstore.FloorKey[string]{Kind: tc.kind, Key: key}
+			keys := StorageKeys[string]{Vertices: []string{key}}
+			var owner *StoredVertexAbsence[string, string]
+			switch tc.name {
+			case "local staged D4":
+				tx, err := graph.BeginVertexDeleteContext(ctx, keys.Vertices, stamp, post.Expiration)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Abort()
+				if owner, err := tx.OwnRejectedTombstone(ctx, key, graphstore.Floor{HLC: before.HLC, Expiration: post.Expiration}); owner != nil || err != nil {
+					t.Fatalf("an older D4 acquired ownership: %v/%v", owner, err)
+				}
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				if owner, err := tx.OwnRejectedTombstone(canceled, key, post); owner != nil || !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled handoff = %v/%v", owner, err)
+				}
+				owner, err = tx.OwnRejectedTombstone(ctx, key, post)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tx.Commit()
+			case "peer D4":
+				result, repair, err := graph.TryApplyOwnedPeerD4Delete(ctx, key, stamp, post.Expiration)
+				if err != nil || !slices.Equal(result, DeleteOutcomes{{Accepted: true, Existed: true}}) {
+					t.Fatalf("applied peer D4 = %v/%v", result, err)
+				}
+				owner = repair
+			default:
+				result, repair, err := graph.TryApplyOwnedPeerD3Put(ctx, key, stamp)
+				if err != nil || !slices.Equal(result, []PutOutcome{PutOutcomeExpired}) {
+					t.Fatalf("applied peer D3 = %v/%v", result, err)
+				}
+				owner = repair
+			}
+			if owner == nil || graph.pendingVertexAbsenceLocked() != owner {
+				t.Fatal("accepted terminal effect has no owner")
+			}
+			if _, err := owner.CheckTerminalPreimage(ctx, old, key, graphstore.Floor{HLC: before.HLC, Expiration: post.Expiration}); !errors.Is(err, ErrStoredVertexAbsencePending) {
+				t.Fatalf("wrong deadline or stamp accepted: %v", err)
+			}
+			if present, err := owner.CheckTerminalPreimage(ctx, old, key, post); err != nil || present != tc.old {
+				t.Fatalf("exact terminal preimage = %t/%v, want %t", present, err, tc.old)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+				return graph.StoreRows(ctx, rows, snap, batch, gen, keys)
+			}); !errors.Is(err, ErrStoredVertexAbsencePending) {
+				t.Fatalf("generic writer selected the terminal effect: %v", err)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+				if tc.old {
+					if err := rows.DeleteVertex(batch, gen, key); err != nil {
+						return err
+					}
+				}
+				return rows.PutFloor(batch, gen, floorKey, post)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			owner.StorageVerticesPublished(keys)
+			if graph.pendingVertexAbsenceLocked() != nil || graph.StorageError() != nil || graph.VertexCount() != 0 {
+				t.Fatalf("exact acknowledgement did not settle the terminal effect: %v", graph.StorageError())
+			}
+			oldRow, found, err := rows.GetVertex(old.Snapshot, old.Generation, key)
+			if err != nil || found != tc.old || found && oldRow != before {
+				t.Fatalf("old cut changed: %+v/%t/%v", oldRow, found, err)
+			}
+		})
+	}
+}
 
 func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T) {
 	ctx := t.Context()
