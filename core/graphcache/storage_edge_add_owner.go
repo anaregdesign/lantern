@@ -161,12 +161,29 @@ func (r *pendingStoredEdgeReader[S, T]) requiresOwnedStorage() bool {
 func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 	var endpoints map[S]time.Time
 	if len(s.vertex.keys) != 0 {
+		var view *graphstore.ReadView
+		if s.cache.storage.readsSettledVertexBarriers() && s.cache.vertexBarrierCount != 0 {
+			var err error
+			view, err = s.cache.storage.read()
+			if err != nil {
+				_ = s.cache.storage.fence(err)
+				return
+			}
+			defer func() {
+				if err := view.Close(); err != nil {
+					s.storedOwner = nil
+					_ = s.cache.storage.fence(err)
+				}
+			}()
+		}
 		endpoints = make(map[S]time.Time, len(s.vertex.keys))
 		for _, key := range s.vertex.keys {
 			_, expiry, present, cold := s.cache.vertices.PeekResident(key)
-			if !s.storedAppend.newEndpoints[key] || s.vertex.slots[key].present || !present || cold ||
+			floor, err := s.cache.appliedVertexBarrierFromCutLocked(view, key)
+			before, observed := s.storedAppend.endpointPreimages[key]
+			if !observed || before.present || s.vertex.slots[key].present || !present || cold ||
 				!cache.IsLiveAt(expiry, s.storedAppend.appliedAt) || s.cache.vertexHLC[key] != (hlc.Timestamp{}) ||
-				s.cache.vertexCausalBarriers[key] != (hlc.Timestamp{}) || s.cache.vertexTombstones[key].ts != (hlc.Timestamp{}) {
+				err != nil || floor.HLC != (hlc.Timestamp{}) || s.cache.vertexTombstones[key].ts != (hlc.Timestamp{}) {
 				return
 			}
 			endpoints[key] = expiry
@@ -617,7 +634,14 @@ func (o *StoredEdgeAddOwner[S, T]) storeImplicitEndpoints(
 		}
 		_, expiry, applied, cold := o.cache.vertices.PeekResident(key)
 		if !applied || cold || !expiry.Equal(deadline) || o.cache.vertexHLC[key] != (hlc.Timestamp{}) ||
-			o.cache.vertexCausalBarriers[key] != (hlc.Timestamp{}) || o.cache.vertexTombstones[key].ts != (hlc.Timestamp{}) {
+			o.cache.vertexTombstones[key].ts != (hlc.Timestamp{}) {
+			return errStoredEdgeAddNeedsOwner
+		}
+		floor, err := o.cache.appliedVertexBarrierFromCutLocked(view, key)
+		if err != nil {
+			return err
+		}
+		if floor.HLC != (hlc.Timestamp{}) {
 			return errStoredEdgeAddNeedsOwner
 		}
 		if _, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key); err != nil {

@@ -259,11 +259,15 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 	// are intentionally undiscoverable here and require exact Delete.
 	for i, key := range victims {
 		coldClock := before[key].coldClocked
+		barrier := before[key].barrier.HLC
 		if useStorage {
 			coldClock = storedPlan.coldClocked[i]
+			barrier = storedPlan.barriers[key]
 		}
+		c.applyVertexBarrierPreimageLocked(key, barrier)
 		c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, coldClock)
 		c.clearVertexCausalBarrierLocked(key)
+		c.releaseVertexBarrierPreimageLocked()
 	}
 	c.rebuildIncompleteSearchLocked()
 	return victims, nil

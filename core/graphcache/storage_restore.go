@@ -36,6 +36,25 @@ func (c *GraphCache[S, T]) NewStorageSnapshotCandidate() *GraphCache[S, T] {
 // RestoreStorage rebuilds the derived graph indexes from one pinned generation.
 // The caller owns a fresh, private cache and discards it on any failure.
 func (c *GraphCache[S, T]) RestoreStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
+	return c.restoreActiveStorage(ctx, rows, view, restoreStorageDefault)
+}
+
+// RestoreStorageForServing validates the active cut before startup prepares
+// its receipt and relay state. The caller keeps the graph private and admits
+// no graph writes until CompleteStorageRecovery has succeeded.
+func (c *GraphCache[S, T]) RestoreStorageForServing(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
+	return c.restoreActiveStorage(ctx, rows, view, restoreStorageStartup)
+}
+
+type storageRestoreMode uint8
+
+const (
+	restoreStorageDefault storageRestoreMode = iota
+	restoreStorageStartup
+	restoreStorageGraphOnlySnapshot
+)
+
+func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, mode storageRestoreMode) error {
 	if c.vertices.Count() != 0 || c.edges.count() != 0 {
 		return errors.New("graphcache: recovery requires an empty cache")
 	}
@@ -46,7 +65,10 @@ func (c *GraphCache[S, T]) RestoreStorage(ctx context.Context, rows *graphstore.
 		return err
 	}
 	c.BeginSearchIndexRecovery()
-	return c.restoreStorage(ctx, rows.Recovery(view.Rows()))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.storage.trackVertexBarrierEdits = mode == restoreStorageStartup
+	return c.restoreStorageLocked(ctx, rows.Recovery(view.Rows()), c.applicationTime(), mode)
 }
 
 // RestoreStagedStorage builds a cold candidate using only the unpublished
@@ -55,7 +77,7 @@ func (c *GraphCache[S, T]) RestoreStorage(ctx context.Context, rows *graphstore.
 // Unlike startup recovery, this operation never reclaims the active rows.
 func (c *GraphCache[S, T]) RestoreStagedStorage(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time) error {
 	return c.restoreStagedStorage(ctx, rows, target, func(recovery graphstore.RecoveryRows[S, T]) error {
-		return c.restoreStorageLocked(ctx, recovery, now)
+		return c.restoreStorageLocked(ctx, recovery, now, restoreStorageDefault)
 	})
 }
 
@@ -66,14 +88,14 @@ func (c *GraphCache[S, T]) RestoreStagedStorage(ctx context.Context, rows *graph
 func (c *GraphCache[S, T]) RestoreStagedGraphOnlyStorage(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time) (searchErr, err error) {
 	err = c.restoreStagedStorage(ctx, rows, target, func(recovery graphstore.RecoveryRows[S, T]) error {
 		if c.searchIndex == nil {
-			return c.restoreStorageRows(ctx, recovery, now, true, nil)
+			return c.restoreStorageRows(ctx, recovery, now, restoreStorageGraphOnlySnapshot, nil)
 		}
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 		var graphErr error
 		searchErr = c.searchIndex.RebuildDocuments(func(yield func(S, search.Document, time.Time) error) error {
 			var indexingErr error
-			graphErr = c.restoreStorageRows(ctx, recovery, now, true, func(key S, doc search.Document, expiration time.Time) error {
+			graphErr = c.restoreStorageRows(ctx, recovery, now, restoreStorageGraphOnlySnapshot, func(key S, doc search.Document, expiration time.Time) error {
 				if indexingErr == nil {
 					indexingErr = yield(key, doc, expiration)
 				}
@@ -113,21 +135,14 @@ func (c *GraphCache[S, T]) restoreStagedStorage(ctx context.Context, rows *graph
 }
 
 // The row walk uses only this cut, including the payloads passed to Search.
-// The serving owner separately binds hydration and completes expiry recovery.
-func (c *GraphCache[S, T]) restoreStorage(ctx context.Context, recovery graphstore.RecoveryRows[S, T]) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.restoreStorageLocked(ctx, recovery, c.applicationTime())
-}
-
-func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time) error {
+func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode) error {
 	if c.searchIndex == nil {
-		return c.restoreStorageRows(ctx, recovery, now, false, nil)
+		return c.restoreStorageRows(ctx, recovery, now, mode, nil)
 	}
 	c.searchCommitMu.Lock()
 	defer c.searchCommitMu.Unlock()
 	return c.searchIndex.RebuildDocuments(func(yield func(S, search.Document, time.Time) error) error {
-		return c.restoreStorageRows(ctx, recovery, now, false, yield)
+		return c.restoreStorageRows(ctx, recovery, now, mode, yield)
 	})
 }
 
@@ -135,37 +150,48 @@ func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery gr
 // their key storage. Install retained floors before counting live Vertex
 // clocks from this cut, then build descriptors and Search documents from
 // the same verified Vertex rows.
-func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, keepEmptyEdges bool, indexDocument func(S, search.Document, time.Time) error) error {
+func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode, indexDocument func(S, search.Document, time.Time) error) error {
 	c.storage.recoveryAt = now
-	if err := c.restoreStorageEdges(ctx, recovery, now, keepEmptyEdges); err != nil {
+	if err := c.restoreStorageEdges(ctx, recovery, now, mode == restoreStorageGraphOnlySnapshot); err != nil {
 		return err
 	}
-	for entry, err := range recovery.Floors(ctx) {
-		if err != nil {
-			return err
+	for kind := graphstore.EdgeBarrier; kind <= graphstore.ContributionTombstone; kind++ {
+		for entry, err := range recovery.FloorsOfKind(ctx, kind) {
+			if err != nil {
+				return err
+			}
+			if !cache.IsLiveAt(entry.Floor.Expiration, now) {
+				c.storage.recoveryExpired = true
+				continue
+			}
+			c.restoreStorageFloor(entry.Key, entry.Floor, now)
 		}
-		if !cache.IsLiveAt(entry.Floor.Expiration, now) {
-			c.storage.recoveryExpired = true
-			continue
-		}
-		c.restoreStorageFloor(entry.Key, entry.Floor, now)
 	}
-	for entry, err := range recovery.Vertices(ctx) {
-		if err != nil {
-			return err
-		}
-		key, v := c.dict.canonicalKey(entry.Key), entry.Vertex
+	return recovery.VisitVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], hasBarrier bool) error {
+		v := entry.Vertex
 		if !cache.IsLiveAt(v.Expiration, now) {
 			c.storage.recoveryExpired = true
-			c.recordVertexCausalBarrierLocked(key, v.HLC)
-			continue
+			if mode == restoreStorageStartup {
+				// Complete recovery consumes the exact D3 effects after each
+				// bounded expiry chunk. No expired key survives validation here.
+				c.storage.recoveryVertexFloorsPending = c.storage.recoveryVertexFloorsPending || v.HLC != (hlc.Timestamp{})
+			} else {
+				key := c.dict.canonicalKey(entry.Key)
+				if c.storage.expectedGeneration != 0 && c.vertexCausalBarriers[key].Less(v.HLC) {
+					c.storage.materializedVertexBarriers = true
+				}
+				c.recordVertexCausalBarrierLocked(key, v.HLC)
+			}
+			return nil
 		}
+		key := c.dict.canonicalKey(entry.Key)
 		var zero T
 		c.upsertVertexStorageLocked(key, zero, v.Expiration)
 		c.vertices.ReleaseValue(key)
 		// The committed row already owns this cold clock. Count it once
 		// in the causal union without adding a resident watermark.
-		if v.HLC != (hlc.Timestamp{}) && !c.vertexHasFloorsLocked(key) {
+		_, hasTombstone := c.vertexTombstones[key]
+		if v.HLC != (hlc.Timestamp{}) && !hasBarrier && !hasTombstone {
 			c.updateVertexCausalIdentityLocked(key, false, true)
 		}
 		if indexDocument != nil {
@@ -173,8 +199,11 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 				return err
 			}
 		}
-	}
-	return ctx.Err()
+		return nil
+	}, func(entry graphstore.FloorEntry[S]) error {
+		c.installSettledVertexBarrierLocked(entry.Key.Key, hlc.Timestamp{}, entry.Floor.HLC, false)
+		return nil
+	})
 }
 
 func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, keepEmptyEdges bool) error {
@@ -250,8 +279,6 @@ func (c *GraphCache[S, T]) installRecoveredBucket(key graphstore.EdgeKey[S], buc
 
 func (c *GraphCache[S, T]) restoreStorageFloor(k graphstore.FloorKey[S], f graphstore.Floor, now time.Time) {
 	switch k.Kind {
-	case graphstore.VertexBarrier:
-		c.recordVertexCausalBarrierLocked(k.Key, f.HLC)
 	case graphstore.EdgeBarrier:
 		c.recordEdgeCausalBarrierLocked(k.Tail, k.Head, f.HLC)
 	case graphstore.VertexTombstone:

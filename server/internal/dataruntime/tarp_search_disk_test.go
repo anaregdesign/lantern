@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,9 +78,9 @@ func TestTarpDiskSearchWaitsForRefreshOutsideGraphPublication(t *testing.T) {
 			if _, err := runtime.tarp.openDiskSearch(ctx, derived, config); err != nil {
 				t.Fatal(err)
 			}
-			observer := &publicationReleaseObserver{category: "read_fallback", released: make(chan struct{}, 1)}
+			observer := &publicationReleaseObserver{category: "committed_view", released: make(chan struct{}, 1)}
 			executor.WithHotPathMetrics(observer)
-			waiting := publicationReadWaitBarrier(executor, "read_fallback")
+			waiting := publicationReadWaitBarrier(executor, "committed_view")
 			releaseRefresh := holdTestSearchPublication(t, ctx, runtime.tarp.diskSearch)
 			defer releaseRefresh()
 
@@ -102,7 +104,7 @@ func TestTarpDiskSearchWaitsForRefreshOutsideGraphPublication(t *testing.T) {
 				graphCut.Unlock()
 			case <-ctx.Done():
 				graphCut.Unlock()
-				t.Fatal("Search did not reach Graph read fallback")
+				t.Fatal("Search did not reach Graph pin capture")
 			}
 			select {
 			case <-observer.released:
@@ -404,5 +406,155 @@ func TestTarpDiskSearchFencesClockRollbackAfterPhysicalVertexExpiry(t *testing.T
 	}
 	if err := checkTarpSearchTime(ctx, view.Snapshot, view.Generation, deadline); err != nil {
 		t.Fatalf("equal expiry cutoff is already outside the live corpus: %v", err)
+	}
+}
+
+func TestTarpDiskSearchRanksOnceOnCommittedGraphPin(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code connect.Code
+	}{
+		{name: "writes progress"},
+		{name: "repaired publication fault", code: connect.CodeFailedPrecondition},
+		{name: "storage fault", code: connect.CodeDataLoss},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+			executor.WithSearchLimits(SearchLimits{Enabled: true})
+			vertex := func(key, value string) *pb.Vertex {
+				return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+			}
+			put := func(value string) error {
+				_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex("doc:hit", value)})
+				return err
+			}
+			if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+				vertex("doc:hit", "original"), vertex("edge:tail", "tail"), vertex("edge:head", "head"),
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = derived.Close() }()
+			var pause atomic.Bool
+			ranking := make(chan struct{})
+			resume := make(chan struct{})
+			entered := sync.OnceFunc(func() { close(ranking) })
+			release := sync.OnceFunc(func() { close(resume) })
+			if _, err := runtime.tarp.openDiskSearch(ctx, derived, tarpSearchStartup{
+				corpus: "docs", fingerprint: "pinned/v1",
+				project: func(key string, v *pb.Vertex) search.Document {
+					if pause.Load() && key == "doc:hit" {
+						entered()
+						<-resume
+					}
+					return search.Text(v.GetString_())
+				},
+				analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+				maxChangeBytes: 1 << 20, maxChangeKeys: 32,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := put("needle before"); err != nil {
+				t.Fatal(err)
+			}
+			pause.Store(true)
+			type searchResult struct {
+				response *pb.SearchVerticesResponse
+				err      error
+			}
+			searchDone := make(chan searchResult, 1)
+			searchFinished := make(chan struct{})
+			defer func() {
+				release()
+				<-searchFinished
+			}()
+			go func() {
+				defer close(searchFinished)
+				response, err := executor.SearchVertices(ctx, &pb.SearchVerticesRequest{
+					Query: "needle", Limit: 4, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+				})
+				searchDone <- searchResult{response, err}
+			}()
+			select {
+			case <-ranking:
+			case <-ctx.Done():
+				t.Fatal("Search did not rank the pinned overlay")
+			}
+			if executor.snapshotReadCutMu.TryLock() {
+				executor.snapshotReadCutMu.Unlock()
+				t.Fatal("ranking released the Snapshot read latch")
+			}
+			concurrent := make(chan error, 1)
+			concurrentFinished := make(chan struct{})
+			defer func() {
+				release()
+				<-concurrentFinished
+			}()
+			go func() {
+				defer close(concurrentFinished)
+				switch tc.code {
+				case connect.CodeFailedPrecondition:
+					executor.replicationCutMu.Lock()
+					pending := &pendingMutation{}
+					executor.markPublicationFault(pending)
+					executor.clearPublicationFault(pending)
+					executor.replicationCutMu.Unlock()
+				case connect.CodeDataLoss:
+					fault := tarp.ErrCorrupt
+					runtime.tarp.replayReadFault.Store(&fault)
+				default:
+					add, err := executor.AddEdges(ctx, &pb.AddEdgesRequest{
+						Edges: []*pb.Edge{{Tail: "edge:tail", Head: "edge:head", Weight: 3}},
+					})
+					if err != nil {
+						concurrent <- err
+						return
+					}
+					weights := add.GetEffectiveWeights()
+					if add.GetWritten() != 1 || len(weights) != 1 || weights[0] != 3 {
+						concurrent <- errors.New("unexpected AddEdges postimage")
+						return
+					}
+					concurrent <- put("needle after")
+					return
+				}
+				concurrent <- nil
+			}()
+			select {
+			case err := <-concurrent:
+				if err != nil {
+					t.Fatalf("write while Search was ranking: %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("Search ranking held the Graph publication gate")
+			}
+			release()
+			select {
+			case got := <-searchDone:
+				if tc.code != 0 {
+					if got.response != nil || connect.CodeOf(got.err) != tc.code {
+						t.Fatalf("fault overlapping rank = %v, %v, want %v", got.response, got.err, tc.code)
+					}
+					return
+				}
+				hits := got.response.GetHits()
+				if got.err != nil || len(hits) != 1 || hits[0].GetVertex().GetString_() != "needle before" {
+					t.Fatalf("pinned Search result = %v, %v", got.response, got.err)
+				}
+			case <-ctx.Done():
+				t.Fatal("Search did not finish after releasing ranking")
+			}
+			latest, err := executor.SearchVertices(ctx, &pb.SearchVerticesRequest{
+				Query: "needle", Limit: 4, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+			})
+			if hits := latest.GetHits(); err != nil || len(hits) != 1 || hits[0].GetVertex().GetString_() != "needle after" {
+				t.Fatalf("next Search did not capture the selected postimage: %v, %v", latest, err)
+			}
+		})
 	}
 }

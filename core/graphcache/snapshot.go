@@ -130,11 +130,14 @@ func (c *GraphCache[S, T]) SnapshotCausalBarriers() CausalBarrierSnapshot[S] {
 
 func (c *GraphCache[S, T]) snapshotCausalBarriersRLocked() CausalBarrierSnapshot[S] {
 	out := CausalBarrierSnapshot[S]{
-		Vertices: make([]SnapshotVertexCausalBarrier[S], 0, len(c.vertexCausalBarriers)),
+		Vertices: make([]SnapshotVertexCausalBarrier[S], 0, c.vertexBarrierCount),
 		Edges:    make([]SnapshotEdgeCausalBarrier[S], 0, len(c.edgeCausalBarriers)),
 	}
-	for key, ts := range c.vertexCausalBarriers {
+	if err := c.visitVertexBarriersLocked(context.Background(), nil, func(key S, ts hlc.Timestamp) error {
 		out.Vertices = append(out.Vertices, SnapshotVertexCausalBarrier[S]{Key: key, HLC: ts})
+		return nil
+	}); err != nil {
+		return CausalBarrierSnapshot[S]{}
 	}
 	for key, ts := range c.edgeCausalBarriers {
 		out.Edges = append(out.Edges, SnapshotEdgeCausalBarrier[S]{Tail: key.Tail, Head: key.Head, HLC: ts})
@@ -330,13 +333,14 @@ func (c *GraphCache[S, T]) snapshotVerticesRLocked(now time.Time) []SnapshotVert
 	var err error
 	c.vertices.RangeResidentAt(now, func(key S, value T, expiration time.Time, cold bool) bool {
 		stamp := c.vertexHLC[key]
-		if cold {
-			if cut == nil {
-				cut, err = c.storage.read()
-				if err != nil {
-					return false
-				}
+		needsBarrier := c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0
+		if cut == nil && (cold || needsBarrier) {
+			cut, err = c.storage.read()
+			if err != nil {
+				return false
 			}
+		}
+		if cold {
 			var vertex graphstore.Vertex[T]
 			vertex, err = c.storage.readColdVertex(cut.Snapshot, cut.Generation, key, expiration)
 			if err != nil {
@@ -344,8 +348,15 @@ func (c *GraphCache[S, T]) snapshotVerticesRLocked(now time.Time) []SnapshotVert
 			}
 			value, stamp = vertex.Value, vertex.HLC
 		}
-		if barrier := c.vertexCausalBarriers[key]; stamp.Less(barrier) {
-			stamp = barrier
+		if needsBarrier || !c.storage.readsSettledVertexBarriers() {
+			var barrier graphstore.Floor
+			barrier, err = c.appliedVertexBarrierFromCutLocked(cut, key)
+			if err != nil {
+				return false
+			}
+			if stamp.Less(barrier.HLC) {
+				stamp = barrier.HLC
+			}
 		}
 		out = append(out, SnapshotVertex[S, T]{Key: key, Value: value, Expiration: expiration, HLC: stamp})
 		return true

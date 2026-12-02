@@ -4,12 +4,70 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestRecoveryRowsMergeVertexAndPermanentFloorOrder(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 3}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		for _, key := range []string{"m", "m\x00", "n"} {
+			if err := rows.PutVertex(w, gen, key, Vertex[string]{Value: key, HLC: stamp}); err != nil {
+				return err
+			}
+		}
+		for _, key := range []string{"a", "m\x00", "m\x00\x00", "z"} {
+			if err := rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexBarrier, Key: key}, Floor{HLC: stamp}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		recovery := rows.Recovery(view.Rows())
+		var seen []string
+		vertex := func(entry VertexEntry[string, string], barrier bool) error {
+			if entry.Vertex.HLC != stamp || entry.Vertex.Value != entry.Key || barrier != (entry.Key == "m\x00") {
+				t.Fatalf("merged Vertex = %+v, shared floor = %t", entry, barrier)
+			}
+			seen = append(seen, "v/"+entry.Key)
+			return nil
+		}
+		permanent := func(entry FloorEntry[string]) error {
+			if entry.Floor.HLC != stamp || entry.Key.Kind != VertexBarrier {
+				t.Fatalf("merged floor = %+v", entry)
+			}
+			seen = append(seen, "b/"+entry.Key.Key)
+			return nil
+		}
+		if err := recovery.VisitVerticesWithBarriers(ctx, vertex, permanent); err != nil {
+			return err
+		}
+		want := []string{"b/a", "v/m", "b/m\x00", "v/m\x00", "b/m\x00\x00", "v/n", "b/z"}
+		if !slices.Equal(seen, want) {
+			t.Fatalf("merged order = %q, want %q", seen, want)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestRecoveryRowsSelectHiddenGraph(t *testing.T) {
 	ctx := t.Context()

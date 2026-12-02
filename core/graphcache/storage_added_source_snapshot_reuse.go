@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
 )
@@ -24,6 +25,52 @@ type snapshotAddedSources[S comparable] struct {
 	bytes   int
 }
 
+type snapshotNewProtectedEdge[S comparable] struct {
+	key     graphstore.EdgeKey[S]
+	sources map[[24]byte]graphstore.Source
+}
+
+// Called only after accepting a protected Source on a previously absent
+// bucket. The witness covers a bounded Source set on exactly one new bucket.
+func (s *VertexGraphSnapshot[S, T]) recordNewProtectedEdge(key graphstore.EdgeKey[S], source graphstore.SourceEntry) {
+	if s.coldBase == nil || s.newEdgeIneligible {
+		return
+	}
+	plan := s.newProtectedEdge
+	var outsideBucket bool
+	if plan != nil {
+		_, duplicate := plan.sources[source.ID.ContribID]
+		outsideBucket = plan.key != key || duplicate || len(plan.sources) == maxSnapshotAddedSources
+	}
+	if outsideBucket || key.Tail == key.Head || source.ID.Ordinal != 0 || source.ID.ContribID == ([24]byte{}) ||
+		!source.Source.Expiration.IsZero() || source.Source.Weight == 0 || len(key.Tail)+len(key.Head) > maxSnapshotAddedBytes/8 {
+		s.newProtectedEdge = nil
+		s.newEdgeIneligible = true
+		return
+	}
+	if plan == nil {
+		plan = &snapshotNewProtectedEdge[S]{key: key, sources: make(map[[24]byte]graphstore.Source)}
+		s.newProtectedEdge = plan
+	}
+	plan.sources[source.ID.ContribID] = source.Source
+}
+
+// CompareNewProtectedEdge admits the raw insertion only if it is the exact
+// Source set accepted with NoEndpointCreation by this completed native replay.
+func (s *VertexGraphSnapshot[S, T]) CompareNewProtectedEdge(
+	active, staged graphstore.GenerationRows,
+) (*graphstore.SnapshotEdgeInsertion[S], error) {
+	proof := s.newProtectedEdge
+	if !s.finished || s.failure != nil || proof == nil {
+		return nil, nil
+	}
+	plan, err := s.rows.CompareSnapshotEdgeInsertion(s.ctx, active, staged, s.now)
+	if err != nil || !plan.MatchesSources(proof.key, proof.sources) {
+		return nil, err
+	}
+	return plan, nil
+}
+
 func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S], row graphstore.SourceEntry, protectedExisting bool) {
 	plan := s.addedSources
 	if plan == nil {
@@ -34,7 +81,7 @@ func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S],
 	// Charge logical endpoint bytes per Source even when several Sources
 	// share the same frame or Edge key.
 	cost := len(key.Tail) + len(key.Head)
-	if !protectedExisting || row.ID.IsReset() || !row.Source.Expiration.IsZero() || duplicate ||
+	if !protectedExisting || row.ID.IsReset() || !cache.IsLiveAt(row.Source.Expiration, s.now) || duplicate ||
 		len(plan.sources) == maxSnapshotAddedSources || cost > maxSnapshotAddedBytes-plan.bytes {
 		s.addedSources = nil
 		return
@@ -123,9 +170,11 @@ func (c *GraphCache[S, T]) PrepareSnapshotAddedSourceReuse(
 		if err != nil {
 			return nil, err
 		}
-		if fold.Count-proof.before.Count != proof.insertions || fold.Count != fold.Retained.Count || !fold.Earliest.IsZero() {
+		if fold.Count-proof.before.Count != proof.insertions || fold.Count != fold.Retained.Count {
 			return nil, nil
 		}
+		// Cache the exact first deadline with the fold. On expiry the cold
+		// reader recomputes from the selected ordered Source rows.
 		proof.after = fold.EdgeSummary
 	}
 	return &SnapshotAddedSourceReuse[S, T]{cache: c, store: store, proofs: proofs}, nil

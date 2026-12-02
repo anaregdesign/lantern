@@ -30,6 +30,7 @@ func (c *GraphCache[S, T]) storedPrefixDeleteEnabledLocked(requested bool) bool 
 type storedPrefixDeletePlan[S comparable] struct {
 	keys          []S
 	coldClocked   []bool // Aligned with keys, in the disjoint range scan order.
+	barriers      map[S]hlc.Timestamp
 	newIdentities int
 	hadCandidates bool
 }
@@ -63,17 +64,28 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 						return err
 					}
 					accepted = before.causalState().transition(deleteWrite, *ts, now) == installDelete
+				} else if c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 {
+					before.barrier, err = c.appliedVertexBarrierFromCutLocked(view, row.Key)
+					if err != nil {
+						return err
+					}
 				}
 				if accepted {
 					coldClock := c.hasStoredVertexClockLocked(row.Key, before)
 					plan.keys = append(plan.keys, row.Key)
 					plan.coldClocked = append(plan.coldClocked, coldClock)
+					if before.barrier.HLC != (hlc.Timestamp{}) && c.storage.readsSettledVertexBarriers() {
+						if plan.barriers == nil {
+							plan.barriers = make(map[S]hlc.Timestamp)
+						}
+						plan.barriers[row.Key] = before.barrier.HLC
+					}
 					if ts != nil {
 						hasIdentity := before.hasRetainedCausalState()
 						if c.storage.recoveryExpired {
 							// Physically elapsed D4 may have been normalized out
 							// of the applied count during startup.
-							hasIdentity = coldClock || c.vertexHasCausalStateLocked(row.Key)
+							hasIdentity = coldClock || before.barrier.HLC != (hlc.Timestamp{}) || c.vertexHasCausalStateLocked(row.Key)
 						}
 						if !hasIdentity {
 							plan.newIdentities++

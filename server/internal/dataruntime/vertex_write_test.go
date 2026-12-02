@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -149,8 +150,10 @@ func newStagedGraphFirstVertexRuntime(t testing.TB, dir string) (*ServingRuntime
 }
 
 func TestStagedGraphFirstVertexRepairWithNewerPendingPeer(t *testing.T) {
-	t.Run("LocalRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, false, time.Time{}, false) })
-	t.Run("PeerRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, true, time.Time{}, false) })
+	t.Run("LocalRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, false, time.Time{}, false, false) })
+	t.Run("PeerRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, true, time.Time{}, false, false) })
+	t.Run("BatchLocalRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, false, time.Time{}, false, true) })
+	t.Run("BatchPeerRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, true, time.Time{}, false, true) })
 	for _, peerFirst := range []bool{false, true} {
 		name := "ElapsedLocalRepairsFirst"
 		if peerFirst {
@@ -158,7 +161,7 @@ func TestStagedGraphFirstVertexRepairWithNewerPendingPeer(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				checkExactVertexPutRepair(t, peerFirst, time.Now().Add(time.Second+789*time.Nanosecond), false)
+				checkExactVertexPutRepair(t, peerFirst, time.Now().Add(time.Second+789*time.Nanosecond), false, false)
 			})
 		})
 	}
@@ -169,13 +172,13 @@ func TestStagedGraphFirstVertexRepairWithNewerPendingPeer(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				checkExactVertexPutRepair(t, peerFirst, time.Time{}, true)
+				checkExactVertexPutRepair(t, peerFirst, time.Time{}, true, false)
 			})
 		})
 	}
 }
 
-func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time, finitePeer bool) {
+func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time, finitePeer, batch bool) {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -217,19 +220,40 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time,
 		approved.diskRequired, approved.diskApproved = true, true
 		return fail
 	}
-	const key = "item"
+	const key, otherKey = "item", "independent"
 	local := &pb.PutVertexRequest{IfAbsent: true, Vertex: &pb.Vertex{
 		Key: key, Value: &pb.Vertex_String_{String_: "local"},
 	}}
 	if !deadline.IsZero() {
 		local.Vertex.Expiration = timestamppb.New(deadline)
 	}
-	if _, err := s.PutVertex(ctx, local); connect.CodeOf(err) != connect.CodeUnavailable {
+	var err error
+	if batch {
+		initial := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "earlier duplicate"}}
+		other := &pb.Vertex{Key: otherKey, Value: &pb.Vertex_String_{String_: "independent value"}}
+		_, err = s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{initial, other, local.Vertex}})
+		initial.Value = &pb.Vertex_String_{String_: "caller changed earlier slot"}
+		other.Value = &pb.Vertex_String_{String_: "caller changed independent slot"}
+	} else {
+		_, err = s.PutVertex(ctx, local)
+	}
+	if connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("failed local publication = %v", err)
 	}
 	pending := s.pendingLocalMutation
 	if pending == nil || approved == nil || pending.walOp != approved.effect || pending.vertexApproval != approved {
 		t.Fatal("definite failure did not retain the approved original operation")
+	}
+	if batch {
+		owner := ownedVertexEffect(pending.walOp)
+		if owner == nil || len(owner.items) != 2 || owner.items[0].key != key || owner.items[0].vertex.GetString_() != "local" ||
+			owner.items[1].key != otherKey || owner.items[1].vertex.GetString_() != "independent value" {
+			t.Fatalf("definite failure did not retain the exact batch postimages: %+v", owner)
+		}
+		entries := pending.mutation.GetOp().GetReplicatedPutVertices().GetEntries()
+		if len(entries) != 3 || entries[0].GetLive().GetString_() != "earlier duplicate" {
+			t.Fatal("in-memory WAL lost the original duplicate request slot")
+		}
 	}
 	local.Vertex.Value = &pb.Vertex_String_{String_: "caller changed"}
 	if !deadline.IsZero() {
@@ -305,6 +329,13 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time,
 				}
 				if stored.HLC != wantStamp {
 					t.Fatalf("committed timestamp = %+v, want %+v", stored.HLC, wantStamp)
+				}
+			}
+			if batch {
+				other, present, err := rows.GetVertex(snap, gen, otherKey)
+				if err != nil || present != (wantLocal == 1) || present &&
+					(other.Value.GetString_() != "independent value" || other.HLC != hlcFromProto(pending.mutation.Hlc)) {
+					t.Fatalf("independent Vertex after local seq %d = %+v/%t/%v", wantLocal, other, present, err)
 				}
 			}
 			for _, origin := range []struct {
@@ -394,6 +425,29 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time,
 	rt, reopened := newStagedGraphFirstVertexRuntime(t, dir)
 	if reopened.LocalSeq(origin) != 1 || reopened.LocalSeq(peer) != 1 {
 		t.Fatalf("reopened origins = %d/%d", reopened.LocalSeq(origin), reopened.LocalSeq(peer))
+	}
+	if batch {
+		other, err := reopened.GetVertex(ctx, &pb.GetVertexRequest{Key: otherKey})
+		if err != nil || other.GetVertex().GetString_() != "independent value" {
+			t.Fatalf("reopened independent Vertex = %v/%v", other, err)
+		}
+		raw, err := encodeRelayRecord(pending.walOp, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		matched := false
+		if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+			if m, ok := graphMutationFromLog(entry.Op); ok && hlc.NodeID(m.GetOrigin()) == origin && m.GetSeq() == 1 {
+				storedRaw, err := encodeRelayRecord(entry.Op, 0)
+				if err != nil || !bytes.Equal(storedRaw, raw) {
+					t.Fatalf("reopened batch relay changed the original slots: %v", err)
+				}
+				matched = true
+			}
+			return nil
+		}); err != nil || !matched {
+			t.Fatalf("reopened batch relay = %t/%v", matched, err)
+		}
 	}
 	stored, err := reopened.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
 	if !finitePeer {
@@ -1232,6 +1286,21 @@ func checkOwnedPeerVertexAbsence(t *testing.T, localFirst, tombstone bool) {
 		f.repairLocal()
 	}
 	f.check("", hlc.Timestamp{}, floor, f.localSeq+1, 1)
+	if !tombstone {
+		if err := f.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			var batch tarp.WriteBatch
+			keys := graphcache.StorageKeys[string]{Vertices: []string{ownedBarrierKey}}
+			if err := f.runtime.graph.StoreRows(ctx, f.rows, view.Snapshot, &batch, view.Generation, keys); err != nil {
+				return err
+			}
+			if batch.Len() != 3 { // Primary, projection and absent tombstone only.
+				t.Fatalf("owned D3 WAL did not clear its edit: staged rows=%d", batch.Len())
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f.checkSearchChangeCount(changes)
 	f.checkRows(f.old.Generation, f.old.Snapshot, "jasper", hlc.Timestamp{}, hlc.Timestamp{})
 	if err := f.old.Close(); err != nil {

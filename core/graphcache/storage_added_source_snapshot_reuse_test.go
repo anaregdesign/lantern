@@ -12,23 +12,26 @@ import (
 func TestSnapshotAddedSourceProofIsBoundedAndRejectsUnsupportedChanges(t *testing.T) {
 	good := graphstore.SourceEntry{ID: graphstore.SourceID{ContribID: [24]byte{1}}}
 	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	at := time.Unix(1, 0)
 	for _, tc := range []struct {
 		name              string
 		row               graphstore.SourceEntry
 		originalProtected bool
+		want              bool
 	}{
-		{name: "explicit permanent in existing protected bucket", originalProtected: true, row: good},
+		{name: "explicit permanent in existing protected bucket", originalProtected: true, row: good, want: true},
 		{name: "implicit or new bucket", row: good},
 		{name: "reset Source", originalProtected: true},
-		{name: "finite Source", originalProtected: true,
-			row: graphstore.SourceEntry{ID: good.ID, Source: graphstore.Source{Expiration: time.Unix(1, 0)}}},
+		{name: "live finite Source", originalProtected: true, want: true,
+			row: graphstore.SourceEntry{ID: good.ID, Source: graphstore.Source{Expiration: at.Add(time.Nanosecond)}}},
+		{name: "Source elapsed at equality", originalProtected: true,
+			row: graphstore.SourceEntry{ID: good.ID, Source: graphstore.Source{Expiration: at}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := VertexGraphSnapshot[string, string]{addedSources: &snapshotAddedSources[string]{}}
+			s := VertexGraphSnapshot[string, string]{addedSources: &snapshotAddedSources[string]{}, now: at}
 			s.recordAddedSource(key, tc.row, tc.originalProtected)
-			want := tc.originalProtected && !tc.row.ID.IsReset() && tc.row.Source.Expiration.IsZero()
-			if (s.addedSources != nil) != want {
-				t.Fatalf("eligible = %t, want %t", s.addedSources != nil, want)
+			if (s.addedSources != nil) != tc.want {
+				t.Fatalf("eligible = %t, want %t", s.addedSources != nil, tc.want)
 			}
 		})
 	}

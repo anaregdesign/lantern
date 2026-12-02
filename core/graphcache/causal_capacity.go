@@ -399,7 +399,7 @@ func (c *GraphCache[S, T]) updateEdgeWatermarkUsageLocked(key EdgeKey[S], before
 }
 
 func (c *GraphCache[S, T]) vertexHasFloorsLocked(key S) bool {
-	if _, ok := c.vertexCausalBarriers[key]; ok {
+	if c.vertexBarrierForApplyLocked(key) != (hlc.Timestamp{}) {
 		return true
 	}
 	_, ok := c.vertexTombstones[key]

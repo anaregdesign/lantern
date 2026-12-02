@@ -11,6 +11,76 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestReclaimExpiredWithEffectsObservesOnlyCommittedChunks(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1000, 0).UTC()
+	stamp, high := hlc.Timestamp{WallNs: 1}, hlc.Timestamp{WallNs: 2}
+	key := func(i int) string { return fmt.Sprintf("expired:%03d", i) }
+	barrier := func(k string) FloorKey[string] { return FloorKey[string]{Kind: VertexBarrier, Key: k} }
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		for i := 0; i <= expiryChunkRows; i++ {
+			if err := rows.PutVertex(w, gen, key(i), Vertex[string]{HLC: stamp, Expiration: at}); err != nil {
+				return err
+			}
+		}
+		return rows.PutFloor(w, gen, barrier(key(0)), Floor{HLC: high})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	seen := 0
+	observe := func(effects ExpiryEffects[string]) {
+		t.Helper()
+		if len(effects.Vertices) == 0 || len(effects.Vertices) > expiryChunkRows {
+			t.Fatalf("unbounded or empty callback: %d", len(effects.Vertices))
+		}
+		if err := db.WithReadView(func(view *ReadView) error {
+			for _, v := range effects.Vertices {
+				if v.Key != key(seen) || v.Metadata.HLC != stamp || !v.Metadata.Expiration.Equal(at) {
+					t.Fatalf("unexpected committed expiry %+v at position %d", v, seen)
+				}
+				wantBefore, wantAfter := hlc.Timestamp{}, stamp
+				if seen == 0 {
+					wantBefore, wantAfter = high, high
+				}
+				if v.BarrierBefore != wantBefore || v.BarrierAfter != wantAfter {
+					t.Fatalf("barrier transition = %v→%v, want %v→%v", v.BarrierBefore, v.BarrierAfter, wantBefore, wantAfter)
+				}
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, barrier(v.Key))
+				if err != nil || !found || floor.HLC != wantAfter {
+					t.Fatalf("callback observed the expiry before its floor committed: %+v/%t/%v", floor, found, err)
+				}
+				if _, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, v.Key); err != nil || found {
+					t.Fatalf("callback saw a still-present Vertex: %t/%v", found, err)
+				}
+				seen++
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rows.ReclaimExpiredWithEffects(cancelled, db, at, func(effects ExpiryEffects[string]) {
+		observe(effects)
+		cancel()
+	}); !errors.Is(err, context.Canceled) || seen != expiryChunkRows {
+		t.Fatalf("interrupted reclamation = %v/%d", err, seen)
+	}
+	if err := rows.ReclaimExpiredWithEffects(ctx, db, at, observe); err != nil || seen != expiryChunkRows+1 {
+		t.Fatalf("retry reclamation = %v/%d", err, seen)
+	}
+}
+
 func TestReclaimExpiredResumesWithFreshCut(t *testing.T) {
 	dir := t.TempDir()
 	db, err := Open(t.Context(), dir, hlc.NodeID{})
@@ -510,6 +580,7 @@ func TestReclaimExpiredVertexTombstoneUsesTheWriterClockPreimage(t *testing.T) {
 	clock := hlc.Timestamp{WallNs: 2}
 	retained := FloorKey[string]{Kind: VertexTombstone, Key: "retained"}
 	clockless := FloorKey[string]{Kind: VertexTombstone, Key: "clockless"}
+	barrier := FloorKey[string]{Kind: VertexTombstone, Key: "barrier"}
 	renewed := FloorKey[string]{Kind: VertexTombstone, Key: "renewed"}
 	tombstone := Floor{HLC: old, Expiration: now}
 	err = db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
@@ -518,6 +589,7 @@ func TestReclaimExpiredVertexTombstoneUsesTheWriterClockPreimage(t *testing.T) {
 			rows.PutVertex(b, gen, clockless.Key, Vertex[string]{Value: "clockless", Expiration: deadline}),
 			rows.PutFloor(b, gen, retained, tombstone),
 			rows.PutFloor(b, gen, clockless, tombstone),
+			rows.PutFloor(b, gen, barrier, tombstone),
 			rows.PutFloor(b, gen, renewed, tombstone),
 		)
 	})
@@ -544,6 +616,7 @@ func TestReclaimExpiredVertexTombstoneUsesTheWriterClockPreimage(t *testing.T) {
 	err = db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
 		return errors.Join(
 			rows.PutVertex(b, gen, retained.Key, Vertex[string]{Value: "new", Expiration: deadline, HLC: clock}),
+			rows.PutFloor(b, gen, FloorKey[string]{Kind: VertexBarrier, Key: barrier.Key}, Floor{HLC: clock}),
 			rows.PutFloor(b, gen, renewed, Floor{HLC: clock, Expiration: deadline}),
 		)
 	})
@@ -556,18 +629,18 @@ func TestReclaimExpiredVertexTombstoneUsesTheWriterClockPreimage(t *testing.T) {
 		t.Fatalf("clock rollback changed the floor cut: %+v/%v", effects, err)
 	}
 	_, effects, err := rows.ReclaimExpiredChunk(ctx, db, now, plan)
-	if err != nil || len(effects.Floors) != 2 {
+	if err != nil || len(effects.Floors) != 3 {
 		t.Fatalf("committed Vertex tombstone effects = %+v/%v", effects, err)
 	}
 	for _, effect := range effects.Floors {
 		if effect.Floor != tombstone ||
-			(effect.Key != retained && effect.Key != clockless) ||
-			effect.RetainedVertexClock != (effect.Key == retained) {
+			(effect.Key != retained && effect.Key != clockless && effect.Key != barrier) ||
+			effect.RetainedVertexClock != (effect.Key == retained) || effect.RetainedVertexBarrier != (effect.Key == barrier) {
 			t.Fatalf("expired floor did not use the same writer's Vertex preimage: %+v", effect)
 		}
 	}
 	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
-		for _, key := range []FloorKey[string]{retained, clockless, renewed} {
+		for _, key := range []FloorKey[string]{retained, clockless, barrier, renewed} {
 			got, found, err := rows.GetFloor(snap, gen, key)
 			if err != nil || found != (key == renewed) || found && got != (Floor{HLC: clock, Expiration: deadline}) {
 				t.Fatalf("post-commit floor for %v = %+v/%t/%v", key, got, found, err)

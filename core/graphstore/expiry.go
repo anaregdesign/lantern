@@ -74,7 +74,7 @@ func (p ExpiryPlan) ScannedSources() int {
 // ExpiryEffects describes exact preimages of rows changed by a durable chunk.
 // A deleted Vertex or Edge header retains its nonzero HLC as a causal barrier.
 type ExpiryEffects[K comparable] struct {
-	Vertices []VertexExpiry[K]
+	Vertices []VertexExpiryEffect[K]
 	Sources  []SourceExpiry[K]
 	Edges    []EdgeExpiry[K]
 	Floors   []FloorExpiry[K]
@@ -83,6 +83,14 @@ type ExpiryEffects[K comparable] struct {
 type VertexExpiry[K comparable] struct {
 	Key      K
 	Metadata VertexMetadata
+}
+
+// VertexExpiryEffect is the committed expiry of one Vertex. For a nonzero
+// Vertex HLC, the writer also proves the preceding and resulting D3 stamps.
+// A zero Vertex HLC never changes or reads the D3 row.
+type VertexExpiryEffect[K comparable] struct {
+	VertexExpiry[K]
+	BarrierBefore, BarrierAfter hlc.Timestamp
 }
 
 type SourceExpiry[K comparable] struct {
@@ -95,26 +103,38 @@ type EdgeExpiry[K comparable] struct {
 	Before Edge
 }
 
-// FloorExpiry records the deleted floor and whether its Vertex still
-// owns a retained causal clock on the writer's cut.
+// FloorExpiry records the deleted floor and any Vertex identity that
+// survives it. When there is no retained Vertex clock, check for a D3.
 type FloorExpiry[K comparable] struct {
 	FloorEntry[K]
-	RetainedVertexClock bool
+	RetainedVertexClock   bool
+	RetainedVertexBarrier bool
 }
 
 // ReclaimExpired removes expired payloads and tombstones at a fixed recovery
 // instant. The caller owns startup admission after validating the database.
 // Interruption can restart from the beginning because chunks are idempotent.
 func (r *Rows[K, V]) ReclaimExpired(ctx context.Context, db *DB, now time.Time) error {
+	return r.ReclaimExpiredWithEffects(ctx, db, now, nil)
+}
+
+// ReclaimExpiredWithEffects calls observe with each bounded chunk's effects
+// only after that chunk commits. The caller may apply the effects immediately
+// to an exclusively owned startup projection.
+func (r *Rows[K, V]) ReclaimExpiredWithEffects(ctx context.Context, db *DB, now time.Time, observe func(ExpiryEffects[K])) error {
 	var cursor ExpiryCursor
 	for !cursor.Done() {
 		plan, err := r.DiscoverExpiryChunk(ctx, db, now, cursor)
 		if err != nil {
 			return err
 		}
-		cursor, _, err = r.ReclaimExpiredChunk(ctx, db, now, plan)
+		var effects ExpiryEffects[K]
+		cursor, effects, err = r.ReclaimExpiredChunk(ctx, db, now, plan)
 		if err != nil {
 			return err
+		}
+		if observe != nil && len(effects.Vertices)+len(effects.Sources)+len(effects.Edges)+len(effects.Floors) != 0 {
+			observe(effects)
 		}
 	}
 	return nil
@@ -265,13 +285,17 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		if err := r.preserveExpiryBarrier(snap, b, gen, FloorKey[K]{Kind: VertexBarrier, Key: key}, ts); err != nil {
+		before, after, err := r.preserveExpiryBarrier(snap, b, gen, FloorKey[K]{Kind: VertexBarrier, Key: key}, ts)
+		if err != nil {
 			return err
 		}
 		if expiry.After(*reclaimedDeadline) {
 			*reclaimedDeadline = expiry
 		}
-		effects.Vertices = append(effects.Vertices, VertexExpiry[K]{Key: key, Metadata: VertexMetadata{Expiration: expiry, HLC: ts}})
+		effects.Vertices = append(effects.Vertices, VertexExpiryEffect[K]{
+			VertexExpiry:  VertexExpiry[K]{Key: key, Metadata: VertexMetadata{Expiration: expiry, HLC: ts}},
+			BarrierBefore: before, BarrierAfter: after,
+		})
 		return r.DeleteVertex(b, gen, key)
 	case sourceFamily:
 		tuple, entry, err := decodeSourceRow(row)
@@ -332,6 +356,9 @@ func (r *Rows[K, V]) expiredFloorEffect(snap *tarp.Snapshot, gen uint64, key Flo
 	// pass transfers it to a barrier or physically removes the row.
 	metadata, found, err := r.GetVertexMetadata(snap, gen, key.Key)
 	effect.RetainedVertexClock = found && metadata.HLC != (hlc.Timestamp{})
+	if err == nil && !effect.RetainedVertexClock {
+		_, effect.RetainedVertexBarrier, err = r.GetFloor(snap, gen, FloorKey[K]{Kind: VertexBarrier, Key: key.Key})
+	}
 	return effect, err
 }
 
@@ -351,7 +378,7 @@ func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot
 	if hasSources {
 		return nil
 	}
-	if err := r.preserveExpiryBarrier(snap, b, gen, FloorKey[K]{Kind: EdgeBarrier, Tail: key.Tail, Head: key.Head}, edge.HLC); err != nil {
+	if _, _, err := r.preserveExpiryBarrier(snap, b, gen, FloorKey[K]{Kind: EdgeBarrier, Tail: key.Tail, Head: key.Head}, edge.HLC); err != nil {
 		return err
 	}
 	effects.Edges = append(effects.Edges, EdgeExpiry[K]{Key: key, Before: edge})
@@ -377,15 +404,15 @@ func (r *Rows[K, V]) expiryEdgeHasSources(ctx context.Context, snap *tarp.Snapsh
 	return false, nil
 }
 
-func (r *Rows[K, V]) preserveExpiryBarrier(snap *tarp.Snapshot, b Writer, gen uint64, key FloorKey[K], ts hlc.Timestamp) error {
+func (r *Rows[K, V]) preserveExpiryBarrier(snap *tarp.Snapshot, b Writer, gen uint64, key FloorKey[K], ts hlc.Timestamp) (before, after hlc.Timestamp, err error) {
 	if ts == (hlc.Timestamp{}) {
-		return nil
+		return ts, ts, nil
 	}
 	old, found, err := r.GetFloor(snap, gen, key)
 	if err != nil || found && !old.HLC.Less(ts) {
-		return err
+		return old.HLC, old.HLC, err
 	}
-	return r.PutFloor(b, gen, key, Floor{HLC: ts})
+	return old.HLC, ts, r.PutFloor(b, gen, key, Floor{HLC: ts})
 }
 
 // VertexExpiryWatermark is the latest deadline of a physically reclaimed

@@ -210,7 +210,11 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 	var revivals graphcache.EdgeEndpointRevivals[string]
 	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
 		var err error
-		owner, outcomes, err = graph.TryApplyStoredEdgePutOverPending(ctx, items, ts)
+		if s.pendingEffectsPreserveResetEndpointsLocked() {
+			owner, outcomes, err = graph.TryApplyStoredEdgePutOverPendingFromCommittedEndpoints(ctx, items, ts)
+		} else {
+			owner, outcomes, err = graph.TryApplyStoredEdgePutOverPending(ctx, items, ts)
+		}
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
@@ -239,6 +243,26 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 	effect.ownedReset = owner
 	effect.endpointRevivals = revivals
 	return graphApplyResult{opName: name, walOp: effect}, nil
+}
+
+// The caller holds the graph publication cut. Name every applied fault:
+// a missing owner or an unknown effect leaves the applied Vertex view in
+// charge. A protected scoped Add cannot create, revive or extend a Vertex.
+func (s *Executor) pendingEffectsPreserveResetEndpointsLocked() bool {
+	if s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted {
+		return false
+	}
+	covered := 0
+	unknown := s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		add, ok := op.(*graphAddEffectEnvelope)
+		if !ok || add == nil || add.receiptBearing() || !add.GraphMutation().GetOp().GetNoEndpointCreation() ||
+			!add.ownedRows.PreservesEndpoints() {
+			return true
+		}
+		covered++
+		return false
+	})
+	return !unknown && covered == s.publicationFaultCount
 }
 
 func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutation, keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, name string) (graphApplyResult, error) {
@@ -451,8 +475,8 @@ func (s *Executor) checkUnscopedOwnedEdgeOverlap(m *pb.Mutation) error {
 	return err
 }
 
-// The caller may allow an exact Vertex Delete across protected Add owners
-// when dangling history is retained and the Delete will use its own row plan.
+// The caller may allow exact Vertex writes across protected Add owners
+// when dangling history is retained and the writes use their own row plans.
 func (s *Executor) checkOwnedEdgeOverlap(m *pb.Mutation, allowProtectedAdd bool) (bool, error) {
 	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
 		return false, nil

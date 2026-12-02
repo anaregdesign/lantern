@@ -315,7 +315,7 @@ func TestOnlineStorageExpiryErrorOutcomes(t *testing.T) {
 }
 
 func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
-	for _, mode := range []string{"online", "standalone"} {
+	for _, mode := range []string{"serving-online", "serving-standalone", "standalone"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
 			node := hlc.NodeID{1}
@@ -338,12 +338,15 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 			clock := hlc.Timestamp{WallNs: 2}
 			key := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "clocked"}
 			zero := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "clockless"}
+			barrier := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "barrier"}
 			err = db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 				return errors.Join(
 					rows.PutVertex(w, gen, key.Key, graphstore.Vertex[string]{Value: "kept", Expiration: ttl, HLC: clock}),
 					rows.PutVertex(w, gen, zero.Key, graphstore.Vertex[string]{Value: "unclocked", Expiration: ttl}),
 					rows.PutFloor(w, gen, key, tombstone),
 					rows.PutFloor(w, gen, zero, tombstone),
+					rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: clock}),
+					rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: barrier.Key}, tombstone),
 				)
 			})
 			if err != nil {
@@ -357,11 +360,18 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := errors.Join(c.RestoreStorage(ctx, rows, view), view.Close()); err != nil {
+				restoreRows := c.RestoreStorageForServing
+				if mode == "standalone" {
+					restoreRows = c.RestoreStorage
+				}
+				if err := errors.Join(restoreRows(ctx, rows, view), view.Close()); err != nil {
 					t.Fatal(err)
 				}
 				if err := c.CompleteStorageRecovery(ctx); err != nil {
 					t.Fatal(err)
+				}
+				if mode != "standalone" && c.vertexCausalBarriers != nil {
+					t.Fatal("serving recovery materialized the settled barrier")
 				}
 				return c
 			}
@@ -379,7 +389,7 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				t.Fatal("fixture did not recover the acknowledged Vertex without a resident clock")
 			}
 			before := c.CausalMetadataStats()
-			if before.VertexEntries != 2 || !before.OldestVertexRetentionDeadline.Equal(d4Deadline) {
+			if before.VertexEntries != 3 || !before.OldestVertexRetentionDeadline.Equal(d4Deadline) {
 				t.Fatalf("initial causal stats = %+v", before)
 			}
 			checkBefore := func() {
@@ -399,7 +409,7 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 			}
 			gate := func(commit func() error) error { return commit() }
 			now = d4Deadline.Add(-time.Nanosecond)
-			if mode == "online" {
+			if mode == "serving-online" {
 				if _, _, _, err := c.reclaimOnlineStorage(ctx, gate, now); err != nil {
 					t.Fatal(err)
 				}
@@ -432,7 +442,10 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 
 			now = d4Deadline.Add(-time.Second)
 			after := c.CausalMetadataStats()
-			if after.VertexEntries != 1 || !after.OldestVertexRetentionDeadline.IsZero() ||
+			if mode != "standalone" && c.vertexCausalBarriers != nil {
+				t.Fatal("D4 expiry materialized the surviving settled D3")
+			}
+			if after.VertexEntries != 2 || !after.OldestVertexRetentionDeadline.IsZero() ||
 				after.VertexEntriesHighWater != before.VertexEntriesHighWater || c.VertexHLCCount() != 0 {
 				t.Fatalf("expiry removed the surviving cold causal membership: %+v", after)
 			}

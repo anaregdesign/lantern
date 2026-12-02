@@ -165,30 +165,68 @@ func (reader *tarpDiskSearchReader) waitForPublication(ctx context.Context) erro
 	return ctx.Err()
 }
 
-// tryCapture separates refresh contention from backend failures. Search must
-// leave the Graph read cut before waiting for a refresh to finish publishing.
-func (reader *tarpDiskSearchReader) tryCapture(ctx context.Context, db *graphstore.DB, spec query.Spec) (query.CaptureResult, error) {
-	if !reader.mu.TryRLock() {
-		return query.CaptureResult{}, errDiskSearchPublishing
-	}
-	defer reader.mu.RUnlock()
-	return reader.captureLocked(ctx, db, spec), nil
+// pinnedTarpDiskSearch owns the Graph cut and keeps the selected derived
+// base readable while ranking and projection use it.
+type pinnedTarpDiskSearch struct {
+	reader *tarpDiskSearchReader
+	view   *graphstore.ReadView
+	index  *search.DiskIndex
+	input  tarpDiskSearchInput
 }
 
-func (reader *tarpDiskSearchReader) captureLocked(ctx context.Context, db *graphstore.DB, spec query.Spec) query.CaptureResult {
+func (reader *tarpDiskSearchReader) tryCapture(ctx context.Context, db *graphstore.DB, spec query.Spec) (query.CaptureResult, error) {
+	pinned, err := reader.tryPin(ctx, db)
+	if err == errDiskSearchPublishing {
+		return query.CaptureResult{}, err
+	}
+	if err != nil {
+		return query.CaptureResult{BackendError: err}, nil
+	}
+	return pinned.finish(ctx, spec), nil
+}
+
+// Search leaves the Graph cut before waiting for a derived publisher.
+func (reader *tarpDiskSearchReader) tryPin(ctx context.Context, db *graphstore.DB) (pinned pinnedTarpDiskSearch, err error) {
+	if !reader.mu.TryRLock() {
+		return pinned, errDiskSearchPublishing
+	}
+	var view *graphstore.ReadView
+	defer func() {
+		if pinned.view == nil {
+			defer reader.mu.RUnlock()
+			if view != nil {
+				_ = view.Close()
+			}
+		}
+	}()
+	view, err = db.Read()
+	if err != nil {
+		return pinned, err
+	}
+	index, input, err := reader.readInput(ctx, view, time.Now())
+	if err != nil {
+		return pinned, err
+	}
+	return pinnedTarpDiskSearch{reader: reader, view: view, index: index, input: input}, nil
+}
+
+func (pinned *pinnedTarpDiskSearch) close() {
+	if pinned.view == nil {
+		return
+	}
+	view := pinned.view
+	pinned.view = nil
+	defer pinned.reader.mu.RUnlock()
+	_ = view.Close()
+}
+
+// finish uses the admitted scope and captured time for ranking and detaching
+// full Vertices. It consumes the pin.
+func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec) query.CaptureResult {
+	defer pinned.close()
 	var result query.CaptureResult
-	view, err := db.Read()
-	if err != nil {
-		result.BackendError = err
-		return result
-	}
-	defer func() { _ = view.Close() }()
-	now := time.Now()
-	index, input, err := reader.readInput(ctx, view, now)
-	if err != nil {
-		result.BackendError = err
-		return result
-	}
+	reader, index, input := pinned.reader, pinned.index, pinned.input
+	now := input.source.Watermark
 	scope := graphcache.AdmittedQueryView(ctx)
 	budget := spec.Budget
 	budget.MaxQueryBytes = int64(spec.MaxQueryBytes)
@@ -206,7 +244,7 @@ func (reader *tarpDiskSearchReader) captureLocked(ctx context.Context, db *graph
 	for _, rank := range ranked {
 		hit := &pb.SearchHit{Key: rank.ID, Score: rank.Score, ProjectionStatus: pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_KEY_SCORE}
 		if spec.Projection == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX {
-			vertex, found, err := input.rows.VertexAt(view.Rows(), rank.ID, now)
+			vertex, found, err := input.rows.VertexAt(pinned.view.Rows(), rank.ID, now)
 			if err != nil {
 				result.BackendError = err
 				return result

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"strings"
 	"time"
 )
 
@@ -24,6 +25,67 @@ func (r *Rows[K, V]) Recovery(cut GenerationRows) RecoveryRows[K, V] {
 // Physical rows retain their HLC and expiration, including elapsed deadlines.
 func (r RecoveryRows[K, V]) Vertices(ctx context.Context) iter.Seq2[VertexEntry[K, V], error] {
 	return r.rows.VerifiedVertices(ctx, r.cut.snapshot, r.cut.generation)
+}
+
+// VisitVerticesWithBarriers merges the verified Vertex stream with permanent
+// Vertex floors. Each floor is visited once, before its matching Vertex, and
+// the Vertex visitor learns whether the same key has a floor. The streams
+// share one cut and retain only the current records.
+func (r RecoveryRows[K, V]) VisitVerticesWithBarriers(ctx context.Context, visitVertex func(VertexEntry[K, V], bool) error, visitBarrier func(FloorEntry[K]) error) error {
+	next, stop := iter.Pull2(r.FloorsOfKind(ctx, VertexBarrier))
+	defer stop()
+	var barrier FloorEntry[K]
+	var barrierKey string
+	var more bool
+	advance := func() error {
+		var err error
+		barrier, err, more = next()
+		if err != nil || !more {
+			return err
+		}
+		barrierKey, err = r.rows.encodeKey(barrier.Key.Key)
+		return err
+	}
+	if err := advance(); err != nil {
+		return err
+	}
+	for v, err := range r.Vertices(ctx) {
+		if err != nil {
+			return err
+		}
+		matched := false
+		if more {
+			vertexKey, err := r.rows.encodeKey(v.Key)
+			if err != nil {
+				return err
+			}
+			for more && !matched {
+				cmp := strings.Compare(barrierKey, vertexKey)
+				if cmp > 0 {
+					break
+				}
+				matched = cmp == 0
+				if err := visitBarrier(barrier); err != nil {
+					return err
+				}
+				if err := advance(); err != nil {
+					return err
+				}
+			}
+		}
+		if err := visitVertex(v, matched); err != nil {
+			return err
+		}
+	}
+	for more {
+		if err := visitBarrier(barrier); err != nil {
+			return err
+		}
+		if err := advance(); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 // HasSourceOrder reports whether this cut supports ordered recovery.

@@ -74,6 +74,13 @@ alone. Capture graph/receipt/retired/origin/log/HLC and the WAL witness at one
 committed cut; clone returned values before releasing it. Reserve Snapshot tails
 at that cut and preserve bounded lifetime and failure cleanup.
 
+Fresh GraphOnly disk Search certifies its Graph and derived index pins under
+the shared publication gate, then ranks once and detaches full Vertices while
+holding the Snapshot-read latch. It releases the disk reader before rechecking
+storage and publication faults. A fault that was repaired during ranking still
+refuses the result. A refresh wait releases both Graph latches before selecting
+a new pair.
+
 Publication observers run after gate release and cannot re-enter the owner.
 Scrapes read atomic waiter counters without acquiring the publication gate.
 Capture callbacks cannot re-enter the owner or retain mutable state. Preserve

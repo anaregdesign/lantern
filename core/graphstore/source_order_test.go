@@ -451,6 +451,7 @@ func TestCompareGraphSourceAppendsRequiresExactBoundedPairs(t *testing.T) {
 	newID := SourceID{ContribID: [24]byte{2}}
 	old := Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 3}
 	add := Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 5}
+	at := time.Unix(3, 0)
 	seed := func(gen uint64, b Writer) error {
 		for _, key := range []EdgeKey[string]{first, second, wide} {
 			if err := rows.PutEdge(b, gen, key, Edge{}); err != nil {
@@ -513,9 +514,19 @@ func TestCompareGraphSourceAppendsRequiresExactBoundedPairs(t *testing.T) {
 			b.Put(key, nil)
 			return nil
 		}},
-		{name: "finite Source", write: func(gen uint64, b Writer) error {
+		{name: "live finite Sources", match: true, count: 1, write: func(gen uint64, b Writer) error {
 			finite := add
-			finite.Expiration = time.Unix(3, 0)
+			finite.Expiration = at.Add(time.Nanosecond)
+			for _, key := range []EdgeKey[string]{first, second} {
+				if err := rows.ReplaceSource(b, gen, key, newID, nil, &finite); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{name: "Source at its deadline", write: func(gen uint64, b Writer) error {
+			finite := add
+			finite.Expiration = at
 			return rows.ReplaceSource(b, gen, first, newID, nil, &finite)
 		}},
 		{name: "replaced Source", write: func(gen uint64, b Writer) error {
@@ -561,7 +572,7 @@ func TestCompareGraphSourceAppendsRequiresExactBoundedPairs(t *testing.T) {
 				}
 			}
 			if err := target.Inspect(ctx, func(active, staged GenerationRows) error {
-				counts, matched, err := rows.CompareGraphSourceAppends(ctx, staged, active)
+				counts, matched, err := rows.CompareGraphSourceAppends(ctx, staged, active, at)
 				if err != nil || matched != tc.match || counts[first] != tc.count || counts[second] != tc.count ||
 					(tc.count == 0 && counts != nil) || (tc.count > 0 && len(counts) != 2) {
 					t.Fatalf("append comparison = %v/%t/%v, want count %d in each Edge, match %t", counts, matched, err, tc.count, tc.match)

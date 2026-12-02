@@ -316,6 +316,22 @@ func (owners StoredEdgeResetBatch[S, T]) StoragePublished() {
 func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
 ) (StoredEdgeResetBatch[S, T], []PutOutcome, error) {
+	return c.tryApplyStoredEdgePutOverPending(ctx, items, stamp, false)
+}
+
+// TryApplyStoredEdgePutOverPendingFromCommittedEndpoints uses the same
+// pinned cut for endpoint liveness and reset planning. The serving owner
+// must exclude concurrent graph writes and prove that no applied, unpublished
+// effect changes Vertex rows.
+func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPendingFromCommittedEndpoints(
+	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
+) (StoredEdgeResetBatch[S, T], []PutOutcome, error) {
+	return c.tryApplyStoredEdgePutOverPending(ctx, items, stamp, true)
+}
+
+func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
+	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, committedEndpoints bool,
+) (StoredEdgeResetBatch[S, T], []PutOutcome, error) {
 	if len(items) == 0 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
 		return nil, nil, nil
 	}
@@ -328,6 +344,10 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(
 		return nil, nil, err
 	}
 	now := c.applicationTime()
+	var liveOnCut map[S]bool
+	if committedEndpoints {
+		liveOnCut = make(map[S]bool)
+	}
 	seen := make(map[EdgeKey[S]]struct{}, len(items))
 	plans := make([]plannedStoredEdgeReset[S, T], 0, len(items))
 	hasPendingAdds := false
@@ -343,6 +363,10 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(
 		op := putWriteAt(item.Expiration, item.CausalBarrier, now)
 		reset := storedReset{dropThrough: stamp, watermark: stamp}
 		if op == resetWrite {
+			live, err := c.storedResetEndpointsLive(ctx, view, key, now, liveOnCut)
+			if err != nil || !live {
+				return nil, nil, errors.Join(err, view.Close())
+			}
 			reset.hasReplacement = true
 			reset.replacement = weightValue{value: item.Weight, expiration: item.Expiration, hlc: stamp}
 		}
@@ -367,6 +391,32 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(
 		outcomes[i] = plan.effect.putOutcome()
 	}
 	return owners, outcomes, nil
+}
+
+func (c *GraphCache[S, T]) storedResetEndpointsLive(
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], now time.Time, liveOnCut map[S]bool,
+) (bool, error) {
+	if liveOnCut == nil {
+		return c.vertices.HasAt(key.Tail, now) && c.vertices.HasAt(key.Head, now), nil
+	}
+	for _, endpoint := range [...]S{key.Tail, key.Head} {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		live, known := liveOnCut[endpoint]
+		if !known {
+			var err error
+			live, err = c.storage.rows.HasVertexAt(view.Rows(), endpoint, now)
+			if err != nil {
+				return false, c.storage.fence(err)
+			}
+			liveOnCut[endpoint] = live
+		}
+		if !live {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // TryApplyStoredEdgeDeleteOverPending applies delayed Deletes to distinct
@@ -449,9 +499,6 @@ type plannedStoredEdgeReset[S comparable, T any] struct {
 func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
 	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], reset storedReset, op causalWrite, now, deadline time.Time,
 ) (plan plannedStoredEdgeReset[S, T], err error) {
-	if reset.hasReplacement && (!c.vertices.HasAt(key.Tail, now) || !c.vertices.HasAt(key.Head, now)) {
-		return plan, nil
-	}
 	state := c.edgeCausalStateLocked(key.Tail, key.Head)
 	effect := state.transition(op, reset.dropThrough, now)
 	if effect == supersededWrite || !state.watermark.Less(reset.dropThrough) {

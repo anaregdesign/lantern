@@ -398,10 +398,13 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		case resetOwner != nil:
 			resetOwner.StoragePublished()
 		case vertexWrite != nil:
+			owner := vertexWrite.owner
 			for _, i := range vertexWrite.wrote {
-				owner := vertexWrite.owner
 				item := owner.items[i]
 				r.graph.StorageLiveVertexPutPublished(item.key, owner.stamp, item.expiration, item.matches)
+			}
+			for _, i := range vertexWrite.barrierWrote {
+				r.graph.StorageVertexBarrierPublished(owner.items[i].key, owner.stamp)
 			}
 		case !appliedContributionDelete:
 			acker := staged

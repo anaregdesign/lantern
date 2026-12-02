@@ -15,11 +15,13 @@ import (
 // pointer stays stable for long-lived readers. The caller must defer Abort
 // immediately and finish the stage exactly once.
 type WholeStateInstall[S comparable, T any] struct {
-	cache                  *GraphCache[S, T]
-	previous               graphCacheWholeState[S, T]
-	reuseStorageProjection bool
-	finishSourceFolds      func(bool)
-	closed                 bool
+	cache                      *GraphCache[S, T]
+	previous                   graphCacheWholeState[S, T]
+	reuseStorageProjection     bool
+	materializedVertexBarriers bool
+	finishSourceFolds          func(bool)
+	commitDescriptors          func()
+	closed                     bool
 }
 
 type graphCacheWholeState[S comparable, T any] struct {
@@ -49,8 +51,10 @@ type graphCacheWholeState[S comparable, T any] struct {
 	oldestEdge                     time.Time
 	oldestEdgeContribution         time.Time
 
-	vertexBarriers map[S]hlc.Timestamp
-	edgeBarriers   map[EdgeKey[S]]hlc.Timestamp
+	vertexBarriers     map[S]hlc.Timestamp
+	vertexBarrierEdits map[S]hlc.Timestamp
+	vertexBarrierCount int
+	edgeBarriers       map[EdgeKey[S]]hlc.Timestamp
 
 	vertexIdentities     int
 	edgeIdentities       int
@@ -81,29 +85,15 @@ func (c *GraphCache[S, T]) BeginEquivalentStorageGenerationInstall(candidate *Gr
 	return c.beginReusedStorageGenerationInstall(candidate, base, nil)
 }
 
-// BeginVertexReplacementStorageGenerationInstall keeps the existing cold
-// descriptors through selection. The serving owner must keep the applied
-// graph fenced from certification through selection and prove the staged
-// Vertex replacement shape against the same active revision.
-func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(candidate *GraphCache[S, T], base *ColdVertexSnapshotBase) (*WholeStateInstall[S, T], error) {
-	return c.beginVertexReplacementStorageGenerationInstall(candidate, base, nil)
-}
-
-// BeginVertexReplacementStorageGenerationInstallWithSourceAppends holds the
-// certified Vertex projection and affected Edge folds through one selector.
-func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstallWithSourceAppends(
-	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, appends *SnapshotAddedSourceReuse[S, T],
+// BeginVertexReplacementStorageGenerationInstall holds the certified cold
+// descriptors and optional Edge folds through selection. The serving owner
+// fences the applied graph, uses replacement from the same reserved cut as
+// base, and publishes only that hidden generation.
+func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, replacement *graphstore.GraphVertexReplacement[S],
+	appends *SnapshotAddedSourceReuse[S, T],
 ) (*WholeStateInstall[S, T], error) {
-	if appends == nil {
-		return nil, errors.New("graphcache: missing certified Source appends")
-	}
-	return c.beginVertexReplacementStorageGenerationInstall(candidate, base, appends)
-}
-
-func (c *GraphCache[S, T]) beginVertexReplacementStorageGenerationInstall(
-	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, appends *SnapshotAddedSourceReuse[S, T],
-) (*WholeStateInstall[S, T], error) {
-	if base == nil || !base.reuseVertexReplacementDescriptors {
+	if base == nil || !base.reuseVertexReplacementDescriptors || replacement == nil {
 		return nil, errors.New("graphcache: missing certified cold Vertex replacement base")
 	}
 	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, appends)
@@ -113,6 +103,90 @@ func (c *GraphCache[S, T]) beginVertexReplacementStorageGenerationInstall(
 	if !c.hasReusableVertexStorageLocked() {
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
+	}
+	var renew func()
+	if changes := replacement.ExpirationChanges(); changes != nil {
+		commit, ok := c.vertices.PrepareColdExpirationChanges(changes)
+		if !ok {
+			stage.Abort()
+			return nil, graphstore.ErrGenerationChanged
+		}
+		renew = commit
+	}
+	additions := replacement.VertexInsertions()
+	if additions != nil {
+		for addition := range additions {
+			_, _, present, _ := c.vertices.PeekResident(addition.Key)
+			_, shared := c.dict.lookup(addition.Key)
+			if present || shared || c.vertexHasFloorsLocked(addition.Key) || c.hasVertexDictionaryRefs() {
+				stage.Abort()
+				return nil, graphstore.ErrGenerationChanged
+			}
+		}
+	}
+	if renew != nil || additions != nil {
+		stage.commitDescriptors = func() {
+			if renew != nil {
+				renew()
+			}
+			if additions != nil {
+				for addition := range additions {
+					var zero T
+					c.upsertVertexStorageLocked(addition.Key, zero, addition.Expiration)
+					c.vertices.ReleaseValue(addition.Key)
+					c.updateVertexCausalIdentityLocked(addition.Key, false, addition.Clocked)
+				}
+			}
+		}
+	}
+	return stage, nil
+}
+
+// BeginSnapshotEdgeInsertionStorageGenerationInstall retains the existing
+// projection through selection. The owner uses insertion and base from
+// the same reserved cut and publishes only that hidden generation.
+func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionStorageGenerationInstall(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, insertion *graphstore.SnapshotEdgeInsertion[S],
+) (*WholeStateInstall[S, T], error) {
+	if insertion == nil || base == nil || !base.reuseVertexReplacementDescriptors {
+		return nil, errors.New("graphcache: missing Snapshot Edge insertion")
+	}
+	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !c.hasReusableVertexStorageLocked() {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	key, fold := insertion.Descriptor()
+	if c.edges.bucket(key.Tail, key.Head) != nil || c.edgeHasFloorsLocked(key) {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	for id := range insertion.SourceIDs() {
+		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}
+		if _, retained := c.edgeContributionTombstones[contribution]; retained {
+			stage.Abort()
+			return nil, graphstore.ErrGenerationChanged
+		}
+	}
+	for _, endpoint := range [...]S{key.Tail, key.Head} {
+		_, expiration, present, cold := c.vertices.PeekResident(endpoint)
+		if !present || !cold || !expiration.IsZero() {
+			stage.Abort()
+			return nil, graphstore.ErrGenerationChanged
+		}
+	}
+	bucket := projectStoredBucket(graphstore.Edge{}, fold)
+	if bucket == nil {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	stage.commitDescriptors = func() {
+		c.edges.mu.Lock()
+		defer c.edges.mu.Unlock()
+		c.installRecoveredBucket(key, bucket)
 	}
 	return stage, nil
 }
@@ -160,8 +234,13 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	candidateHasPrefixIndex := candidate.prefixKeys != nil
 	candidateHasSearchIndex := candidate.searchIndex != nil
 	var next graphCacheWholeState[S, T]
+	materializedVertexBarriers := false
 	if equivalent == nil {
 		next = candidate.wholeStateLocked()
+		// Candidates emitted by WriteStorageGeneration encode all applied
+		// floors. Only a detached restore may have derived an additional
+		// floor from an expired but still-physical Vertex.
+		materializedVertexBarriers = candidate.storage != nil && candidate.storage.materializedVertexBarriers
 	}
 	candidate.searchCommitMu.RUnlock()
 	candidate.mu.RUnlock()
@@ -198,7 +277,7 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	next.edgeBytesHighWater = max(next.edgeBytesHighWater, previous.edgeBytesHighWater)
 	next.vertexRejected = previous.vertexRejected
 	next.edgeRejected = previous.edgeRejected
-	stage := &WholeStateInstall[S, T]{cache: c, previous: previous}
+	stage := &WholeStateInstall[S, T]{cache: c, previous: previous, materializedVertexBarriers: materializedVertexBarriers}
 	c.installWholeStateLocked(next)
 	return stage, nil
 }
@@ -230,8 +309,10 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		oldestEdge:                     c.oldestEdgeTombstoneDeadline,
 		oldestEdgeContribution:         c.oldestEdgeContributionDeadline,
 
-		vertexBarriers: c.vertexCausalBarriers,
-		edgeBarriers:   c.edgeCausalBarriers,
+		vertexBarriers:     c.vertexCausalBarriers,
+		vertexBarrierEdits: c.vertexBarrierEdits,
+		vertexBarrierCount: c.vertexBarrierCount,
+		edgeBarriers:       c.edgeCausalBarriers,
 
 		vertexIdentities:     c.vertexCausalIdentityCount,
 		edgeIdentities:       c.edgeCausalIdentityCount,
@@ -274,6 +355,8 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.oldestEdgeContributionDeadline = state.oldestEdgeContribution
 
 	c.vertexCausalBarriers = state.vertexBarriers
+	c.vertexBarrierEdits = state.vertexBarrierEdits
+	c.vertexBarrierCount = state.vertexBarrierCount
 	c.edgeCausalBarriers = state.edgeBarriers
 
 	c.vertexCausalIdentityCount = state.vertexIdentities
@@ -293,8 +376,8 @@ func (s *WholeStateInstall[S, T]) Commit() {
 	if s == nil || s.closed {
 		return
 	}
-	if s.finishSourceFolds != nil {
-		// Source appends can only be released by a durable selector.
+	if s.finishSourceFolds != nil || s.commitDescriptors != nil {
+		// Reused descriptors must follow the durable selector.
 		s.Abort()
 		return
 	}
@@ -318,11 +401,15 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 		s.finishSourceFolds(true)
 		s.finishSourceFolds = nil
 	}
+	if s.commitDescriptors != nil {
+		s.commitDescriptors()
+		s.commitDescriptors = nil
+	}
 	if s.reuseStorageProjection {
 		s.cache.resetStorageGenerationMaintenanceLocked()
 	} else if s.cache.storage != nil {
 		s.cache.vertexHLCHighWater = max(s.cache.vertexHLCHighWater, len(s.previous.vertexHLC))
-		s.cache.storageGenerationPublishedLocked()
+		s.cache.storageGenerationPublishedLocked(s.materializedVertexBarriers)
 	}
 	s.Commit()
 }
@@ -337,6 +424,7 @@ func (s *WholeStateInstall[S, T]) Abort() {
 		s.finishSourceFolds(false)
 		s.finishSourceFolds = nil
 	}
+	s.commitDescriptors = nil
 	if !s.reuseStorageProjection {
 		s.cache.installWholeStateLocked(s.previous)
 	}

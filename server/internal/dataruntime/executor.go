@@ -1332,7 +1332,7 @@ func (s *Executor) preflightLocalDeleteLocked(op *pb.MutationOp, ts hlc.Timestam
 	var cut *pendingVertexPutCut
 	var err error
 	if exactVertex {
-		cut, err = s.exactVertexDeleteCut(mutation, nil)
+		cut, err = s.exactVertexMutationCut(mutation, nil, s.tombstoneTTL > 0)
 	} else {
 		err = s.checkUnscopedOwnedEdgeOverlap(mutation)
 	}

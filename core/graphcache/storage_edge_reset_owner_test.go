@@ -667,3 +667,146 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 		})
 	}
 }
+
+func TestStoredEdgeResetUsesCommittedEndpointCut(t *testing.T) {
+	for _, mode := range []string{"elided-slot", "expiry-equal", "malformed-metadata"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(100, 0).UTC()
+			deadline := now.Add(time.Second)
+			stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			endpoint := graphstore.Vertex[string]{Value: "unchanged", Expiration: deadline, HLC: stamp(1)}
+			header := graphstore.Edge{HLC: stamp(1)}
+			base := graphstore.Source{HLC: stamp(1), Weight: 1}
+			survivor := graphstore.Source{HLC: stamp(4), Weight: 4}
+			survivorID := graphstore.SourceID{ContribID: ContribID{1}}
+			if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(
+					rows.PutVertex(w, g, key.Tail, endpoint),
+					rows.PutVertex(w, g, key.Head, graphstore.Vertex[string]{}),
+					putTestResetEdge(rows, w, g, key, header, base),
+					rows.ReplaceSource(w, g, key, survivorID, nil, &survivor),
+					rows.MarkSourceOrder(w, g),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			pin, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := pin.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			c := NewGraphCacheWithStaging[string, string](0)
+			c.applicationClock = func() time.Time { return now }
+			if err := c.RestoreStorageForServing(ctx, rows, pin); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			id := ContribID{2}
+			add, err := c.TryStoredEdgeAppend(ctx, []EdgeItem[string]{
+				{Tail: key.Tail, Head: key.Head, Weight: 5, ContribID: id, NoEndpointCreation: true},
+			}, stamp(5), nil)
+			if err != nil || add == nil {
+				t.Fatalf("protected Add stage = %v/%v", add, err)
+			}
+			defer add.Abort()
+			if err := add.RetainStoredEdgeAppend(true); err != nil {
+				t.Fatal(err)
+			}
+			owner := add.StoredEdgeAddOwner()
+			if !owner.PreservesEndpoints() {
+				t.Fatal("test requires a pending Add that owns no Vertex rows")
+			}
+			add.Commit()
+			put := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 7, NoEndpointCreation: true}}
+			switch mode {
+			case "elided-slot":
+				// Simulate having omitted this settled descriptor at recovery.
+				// Both the owner and the durable endpoint still exist.
+				if !c.vertices.Detach(key.Tail) {
+					t.Fatal("missing test descriptor")
+				}
+				if reset, outcomes, err := c.TryApplyStoredEdgePutOverPending(ctx, put, stamp(3)); err != nil || reset != nil || outcomes != nil {
+					t.Fatalf("ordinary applied path ignored absence: %v/%v/%v", reset, outcomes, err)
+				}
+			case "expiry-equal":
+				now = deadline
+			case "malformed-metadata":
+				if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					return rows.PutVertex(&corruptResetVertexMetadataWriter{Writer: w}, g, key.Tail, endpoint)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reset, outcomes, err := c.TryApplyStoredEdgePutOverPendingFromCommittedEndpoints(ctx, put, stamp(3))
+			if mode != "elided-slot" {
+				var wantErr error
+				if mode == "malformed-metadata" {
+					wantErr = graphstore.ErrInvalidRow
+				}
+				if !errors.Is(err, wantErr) || !errors.Is(c.StorageError(), wantErr) || reset != nil || outcomes != nil || owner.RequiresIsolatedStorage() {
+					t.Fatalf("endpoint refusal changed ownership: %v/%v/%v, fence %v", reset, outcomes, err, c.StorageError())
+				}
+				return
+			}
+			if err != nil || len(reset) != 1 || len(outcomes) != 1 || outcomes[0] != PutOutcomeAppliedAndLive {
+				t.Fatalf("committed reset ignored selected liveness: %v/%v/%v", reset, outcomes, err)
+			}
+			keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true}
+			if err := db.UpdateRows(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return reset.StoreRows(ctx, rows, snap, w, g, keys)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			reset.StoragePublished()
+			if err := db.WithReadView(func(v *graphstore.ReadView) error {
+				got, found, err := rows.GetVertex(v.Snapshot, v.Generation, key.Tail)
+				if err != nil || !found || got != endpoint {
+					t.Fatalf("selected reset touched Vertex: %+v/%t/%v", got, found, err)
+				}
+				if _, found, err := rows.GetSource(v.Snapshot, v.Generation, key, graphstore.SourceID{ContribID: id}); err != nil || found {
+					t.Fatalf("selected reset flushed another origin's Add: %t/%v", found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got, found, err := rows.GetSource(pin.Snapshot, pin.Generation, key, graphstore.SourceID{}); err != nil || !found || !got.Equal(base) {
+				t.Fatalf("pinned reset postimage changed: %+v/%t/%v", got, found, err)
+			}
+		})
+	}
+}
+
+type corruptResetVertexMetadataWriter struct {
+	graphstore.Writer
+	puts int
+}
+
+func (w *corruptResetVertexMetadataWriter) Put(key, value []byte) {
+	w.puts++
+	if w.puts == 2 { // PutVertex writes primary bytes followed by metadata.
+		value = nil
+	}
+	w.Writer.Put(key, value)
+}

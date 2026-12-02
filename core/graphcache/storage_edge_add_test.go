@@ -864,3 +864,172 @@ func BenchmarkStoredSingleAdd(b *testing.B) {
 		})
 	}
 }
+
+func TestStoredEdgeAppendUsesSelectedImplicitEndpointPreimages(t *testing.T) {
+	for _, mode := range []string{"revival", "no-create", "dirty", "changed-before-WAL"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Unix(100, 0).UTC()
+			deadline := now.Add(time.Second)
+			stamp := hlc.Timestamp{WallNs: 3}
+			original := graphstore.Vertex[string]{Value: "before", HLC: stamp, Expiration: deadline}
+			originalZero := graphstore.Vertex[string]{Value: "clockless", Expiration: deadline}
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(rows.PutVertex(w, g, "a", original), rows.PutVertex(w, g, "b", originalZero), rows.MarkSourceOrder(w, g))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			graph := NewGraphCacheWithStaging[string, string](0)
+			graph.applicationClock = func() time.Time { return now }
+			originalCut, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := originalCut.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			if err := graph.RestoreStorageForServing(ctx, rows, originalCut); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			now = deadline
+			firstTTL, secondTTL := now.Add(time.Minute), now.Add(2*time.Minute)
+			add := EdgeItem[string]{Tail: "a", Head: "b", ContribID: ContribID{1}, Weight: 2, Expiration: firstTTL}
+			second := EdgeItem[string]{Tail: "a", Head: "c", ContribID: ContribID{2}, Weight: 3, Expiration: secondTTL}
+			loop := EdgeItem[string]{Tail: "c", Head: "c", ContribID: ContribID{3}, Weight: 5}
+			items := []EdgeItem[string]{add, second, loop}
+			keys := StorageKeys[string]{Edges: []EdgeKey[string]{{Tail: "a", Head: "b"}, {Tail: "a", Head: "c"}, {Tail: "c", Head: "c"}}}
+			if tx, err := graph.TryStoredEdgeAppend(ctx, items, hlc.Timestamp{WallNs: 5}, &WriteAdmission{RequireLiveEndpoints: true}); !errors.Is(err, ErrEdgeEndpointNotLive) || tx != nil || graph.StorageError() != nil {
+				t.Fatalf("protected liveness at the same expiry sample = %v/%v, storage %v", tx, err, graph.StorageError())
+			}
+			if mode == "dirty" {
+				pendingStamp := hlc.Timestamp{WallNs: 4}
+				if !graph.PutVertexWithExpirationHLC("a", "pending", secondTTL, pendingStamp) {
+					t.Fatal("could not prepare an applied warm owner")
+				}
+				if got, err := graph.TryStoredEdgeAppend(ctx, items, hlc.Timestamp{WallNs: 5}, nil); err != nil || got != nil {
+					t.Fatalf("clean planner crossed a warm owner: %v/%v", got, err)
+				}
+				if got, err := graph.BeginStoredEdgeAdd(ctx, items, hlc.Timestamp{WallNs: 5}, nil); !errors.Is(err, graphstore.ErrGenerationChanged) || got != nil {
+					t.Fatalf("committed planner crossed a warm owner: %v/%v", got, err)
+				}
+				value, expiration, present, cold := graph.vertices.PeekResident("a")
+				if !present || cold || value != "pending" || !expiration.Equal(secondTTL) ||
+					graph.vertexHLC["a"] != pendingStamp || graph.EdgeCount() != 0 || graph.StorageError() != nil {
+					t.Fatal("declining the clean attempt modified the warm owner or graph")
+				}
+				return
+			}
+			if mode == "no-create" {
+				items = items[:1]
+				items[0].NoEndpointCreation = true
+				keys.Edges = keys.Edges[:1]
+				keys.SkipImplicitVertices = true
+			}
+			tx, err := graph.TryStoredEdgeAppend(ctx, items, hlc.Timestamp{WallNs: 5}, nil)
+			if err != nil || tx == nil {
+				t.Fatalf("stage = %v/%v", tx, err)
+			}
+			defer tx.Abort()
+			if got := tx.StorageApplicationTime(); !got.Equal(deadline) {
+				t.Fatalf("application sample = %v, want %v", got, deadline)
+			}
+			if mode == "no-create" {
+				if len(tx.stage.vertex.keys) != 0 {
+					t.Fatalf("protected replication planned endpoint changes: %v", tx.stage.vertex.keys)
+				}
+			} else {
+				if got := tx.stage.storedAppend.endpointPreimages["a"]; !got.present || got.meta.HLC != stamp || !got.meta.Expiration.Equal(deadline) {
+					t.Fatalf("wrong selected endpoint preimage: %+v", got)
+				}
+				if graph.vertexHLC["a"] != stamp || len(graph.vertexHLC) != 1 || len(tx.stage.vertex.keys) != 3 {
+					t.Fatalf("stage used wrong endpoint clocks or slots: %+v/%v", graph.vertexHLC, tx.stage.vertex.keys)
+				}
+			}
+			changed := original
+			if mode == "revival" {
+				// An unrelated service commit can advance the revision
+				// between planning and the ordinary graph WAL writer.
+				if err := db.Update(func(g uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+					w.Put(append(graphstore.ServicePrefix(g), 'R'), []byte("unrelated"))
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "changed-before-WAL" {
+				changed.HLC = hlc.Timestamp{WallNs: 4} // Same deadline, a different committed watermark.
+				if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					return rows.PutVertex(w, g, "a", changed)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = db.UpdateRows(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return tx.StoreRows(ctx, rows, snap, w, g, keys)
+			})
+			if mode == "changed-before-WAL" {
+				if !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) {
+					t.Fatalf("stale endpoint preimage was not fenced: %v/%v", err, graph.StorageError())
+				}
+				tx.Abort()
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				tx.StorageVerticesPublished(keys)
+				tx.Commit()
+				if graph.VertexHLCCount() != 0 {
+					t.Fatal("an exact Vertex commit did not release the restored watermark")
+				}
+			}
+			checkVertex := func(view *graphstore.ReadView, key string, want graphstore.Vertex[string], exists bool) {
+				t.Helper()
+				got, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+				if err != nil || found != exists || got.Value != want.Value || got.HLC != want.HLC || !got.Expiration.Equal(want.Expiration) {
+					t.Fatalf("%q = %+v/%t/%v, want %+v/%t", key, got, found, err, want, exists)
+				}
+			}
+			checkVertex(originalCut, "a", original, true)
+			checkVertex(originalCut, "b", originalZero, true)
+			checkVertex(originalCut, "c", graphstore.Vertex[string]{}, false)
+			if err := db.WithReadView(func(active *graphstore.ReadView) error {
+				key := graphstore.EdgeKey[string](keys.Edges[0])
+				_, edgeFound, err := rows.GetEdge(active.Snapshot, active.Generation, key)
+				if err != nil || edgeFound != (mode != "changed-before-WAL") {
+					t.Fatalf("Edge published on wrong cut: %t/%v", edgeFound, err)
+				}
+				source, sourceFound, err := rows.GetSource(active.Snapshot, active.Generation, key, graphstore.SourceID{ContribID: add.ContribID})
+				wantSource := graphstore.Source{HLC: hlc.Timestamp{WallNs: 5}, Weight: add.Weight, Expiration: firstTTL}
+				if err != nil || sourceFound != edgeFound || sourceFound && !source.Equal(wantSource) {
+					t.Fatalf("Source published on wrong cut: %+v/%t/%v", source, sourceFound, err)
+				}
+				if mode == "revival" {
+					checkVertex(active, "a", graphstore.Vertex[string]{HLC: stamp, Expiration: firstTTL}, true)
+					checkVertex(active, "b", graphstore.Vertex[string]{Expiration: firstTTL}, true)
+					checkVertex(active, "c", graphstore.Vertex[string]{Expiration: secondTTL}, true)
+				} else {
+					checkVertex(active, "a", changed, true)
+					checkVertex(active, "b", originalZero, true)
+					checkVertex(active, "c", graphstore.Vertex[string]{}, false)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

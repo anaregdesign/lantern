@@ -413,40 +413,46 @@ func (o storedVertexEffect) matches(value *pb.Vertex) bool {
 	return graphstorage.EqualVertexBytes(o.vertex, value)
 }
 
-func singletonVertexPutPayload(m *pb.Mutation) *pb.Vertex {
-	var vertex *pb.Vertex
-	switch op := m.GetOp().GetOp().(type) {
-	case *pb.MutationOp_PutVertex:
-		vertex = op.PutVertex.GetVertex()
-	case *pb.MutationOp_PutVertices:
-		if vertices := op.PutVertices.GetVertices(); len(vertices) == 1 {
-			vertex = vertices[0]
-		}
-	case *pb.MutationOp_ReplicatedPutVertices:
-		if entries := op.ReplicatedPutVertices.GetEntries(); len(entries) == 1 {
-			vertex = entries[0].GetLive()
-		}
-	}
-	return vertex
-}
-
 func (s *Executor) bindRejectedLocalVertexPut(ctx context.Context, effect *graphPutEffectEnvelope) error {
-	vertex := singletonVertexPutPayload(effect.Mutation)
-	if vertex == nil {
+	entries := effect.Mutation.GetOp().GetReplicatedPutVertices().GetEntries()
+	if len(entries) == 0 {
 		return nil
 	}
-	stamp := hlcFromProto(effect.Mutation.GetHlc())
-	expiration := prototime.Expiration(vertex.GetExpiration())
-	lineage, eligible, err := s.runtime.graph.OwnStoredLiveVertexPut(ctx, vertex.GetKey(), stamp, expiration, vertex, func(value *pb.Vertex) bool {
-		return graphstorage.EqualVertexBytes(vertex, value)
-	})
-	if eligible {
-		if len(effect.Accepted) != 1 || effect.Accepted[0] != (graphPutAcceptedEffect{Kind: graphPutEffectLive}) {
-			panic("dataruntime: invalid accepted live Vertex Put")
-		}
-		effect.ownedVertices = &storedVertexEffects{stamp: stamp, lineage: lineage, items: []storedVertexEffect{{key: vertex.GetKey(), vertex: vertex, expiration: expiration}}}
+	if len(entries) != len(effect.Accepted) {
+		return errors.New("local Vertex WAL has misaligned accepted effects")
 	}
-	return err
+	items := make([]graphcache.VertexItem[string, *pb.Vertex], 0, len(entries))
+	index := make(map[string]int, len(entries))
+	for i, entry := range entries {
+		vertex := entry.GetLive()
+		if vertex == nil {
+			// The scoped live writer leaves mixed or terminal effects to the
+			// original staged repair path.
+			return nil
+		}
+		if effect.Accepted[i] != (graphPutAcceptedEffect{Index: uint32(i), Kind: graphPutEffectLive}) {
+			return errors.New("invalid accepted local live Vertex Put effect")
+		}
+		key := vertex.GetKey()
+		item := graphcache.VertexItem[string, *pb.Vertex]{Key: key, Value: vertex, Expiration: prototime.Expiration(vertex.GetExpiration())}
+		if slot, exists := index[key]; exists {
+			items[slot] = item
+		} else {
+			index[key] = len(items)
+			items = append(items, item)
+		}
+	}
+	stamp := hlcFromProto(effect.Mutation.GetHlc())
+	lineage, eligible, err := s.runtime.graph.OwnStoredLiveVertexPuts(ctx, items, stamp, graphstorage.EqualVertexBytes)
+	if err != nil || !eligible {
+		return err
+	}
+	owner := &storedVertexEffects{stamp: stamp, lineage: lineage, items: make([]storedVertexEffect, len(items))}
+	for i, item := range items {
+		owner.items[i] = storedVertexEffect{key: item.Key, vertex: item.Value, expiration: item.Expiration}
+	}
+	effect.ownedVertices = owner
+	return nil
 }
 
 func ownedVertexEffect(op mutationlog.MutationOp) *storedVertexEffects {
@@ -553,12 +559,12 @@ func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer
 	return cut, nil
 }
 
-// An exact Delete can cross only independently owned Edge-only Adds in a
-// graph that keeps dangling history. Its own row plan remains independent
-// if either WAL fails or other Vertex mutations arrive before repair.
-func (s *Executor) exactVertexDeleteCut(m *pb.Mutation, cut *pendingVertexPutCut) (*pendingVertexPutCut, error) {
+// Exact Vertex mutations can cross independently owned Edge-only Adds in a
+// graph that keeps dangling history. A separate row plan protects both
+// owners when either WAL fails or other Vertex mutations arrive.
+func (s *Executor) exactVertexMutationCut(m *pb.Mutation, cut *pendingVertexPutCut, allowProtected bool) (*pendingVertexPutCut, error) {
 	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
-	allowProtected := s.tombstoneTTL > 0 && graph != nil && graph.RetainsDanglingEdgeHistory() &&
+	allowProtected = allowProtected && graph != nil && graph.RetainsDanglingEdgeHistory() &&
 		graph.StorageBoundTo(s.runtime.GraphStore())
 	overlaps, err := s.checkOwnedEdgeOverlap(m, allowProtected)
 	if err != nil || !overlaps || cut != nil {
@@ -619,14 +625,16 @@ func unownedGraphWriteTouchesVertices(op mutationlog.MutationOp, touched map[str
 // GraphStore may stage it twice on that cut. Keep acknowledgements local to
 // this attempt and leave the retained owner immutable.
 type storedVertexWALWrite struct {
-	owner *storedVertexEffects
-	db    *graphstore.DB
-	wrote []int
+	owner        *storedVertexEffects
+	db           *graphstore.DB
+	wrote        []int
+	barrierWrote []int
 }
 
 func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys graphcache.StorageKeys[string]) (err error) {
 	owner := w.owner
 	w.wrote = w.wrote[:0]
+	w.barrierWrote = w.barrierWrote[:0]
 	if len(keys.Edges) != 0 || len(keys.Contributions) != 0 || len(keys.Vertices) < len(owner.items) {
 		return graphstore.ErrInvalidRow
 	}
@@ -703,6 +711,9 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 			}
 			if err := rows.PutFloor(batch, generation, floorKey, graphstore.Floor{HLC: owner.stamp, Expiration: owner.tombstoneExpiration}); err != nil {
 				return err
+			}
+			if floorKey.Kind == graphstore.VertexBarrier {
+				w.barrierWrote = append(w.barrierWrote, i)
 			}
 			continue
 		}

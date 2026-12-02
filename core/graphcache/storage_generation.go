@@ -6,6 +6,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 )
 
 // WriteStorageGeneration writes a complete graph to an unpublished generation.
@@ -90,11 +91,13 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 		chunk.Check(rows.PutEdge(chunk, g, key, edge))
 		return chunk.Err() == nil
 	})
-	for k, ts := range c.vertexCausalBarriers {
-		if chunk.Err() != nil {
-			return chunk.Err()
+	if err := c.visitVertexBarriersLocked(ctx, source, func(k S, ts hlc.Timestamp) error {
+		if err := chunk.Err(); err != nil {
+			return err
 		}
-		chunk.Check(rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: k}, graphstore.Floor{HLC: ts}))
+		return rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: k}, graphstore.Floor{HLC: ts})
+	}); err != nil {
+		return err
 	}
 	for k, ts := range c.edgeCausalBarriers {
 		if chunk.Err() != nil {

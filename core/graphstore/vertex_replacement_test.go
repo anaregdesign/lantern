@@ -3,6 +3,8 @@ package graphstore
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -34,6 +36,7 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 	newClock := hlc.Timestamp{WallNs: 3}
 	deadline := at.Add(time.Minute)
 	edge := EdgeKey[string]{Tail: "a\x00", Head: "b"}
+	dangling := EdgeKey[string]{Tail: "dangling\x00tail", Head: "dangling-head"}
 	id := SourceID{ContribID: [24]byte{1}}
 	cut := FloorKey[string]{Kind: VertexBarrier, Key: edge.Tail}
 	seed := func(gen uint64, w Writer, v Vertex[string], permanent string, weight float32) error {
@@ -43,7 +46,11 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 			rows.PutVertex(w, gen, edge.Head, Vertex[string]{Value: permanent}),
 			rows.PutEdge(w, gen, edge, Edge{}),
 			rows.ReplaceSource(w, gen, edge, id, nil, &source),
+			rows.PutEdge(w, gen, dangling, Edge{}),
+			rows.ReplaceSource(w, gen, dangling, id, nil, &source),
 			rows.PutFloor(w, gen, cut, Floor{HLC: hlc.Timestamp{WallNs: 1}}),
+			rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexBarrier, Key: "with-d3"}, Floor{HLC: newClock}),
+			rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexTombstone, Key: "with-d4"}, Floor{HLC: newClock, Expiration: deadline}),
 			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
 		)
 	}
@@ -56,23 +63,53 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name   string
-		change func(uint64, Writer) error
-		at     time.Time
-		match  bool
-		added  int
-		want   error
+		name            string
+		change          func(uint64, Writer) error
+		at              time.Time
+		match           bool
+		added           int
+		deadlineAfter   time.Time
+		changesDeadline bool
+		insertKey       string
+		want            error
 	}{
 		{name: "payload and clock changes", match: true},
 		{name: "expiration elapsed at application", at: deadline},
-		{name: "changed deadline", change: func(gen uint64, w Writer) error {
+		{name: "renewed deadline", match: true, changesDeadline: true, deadlineAfter: deadline.Add(time.Nanosecond), change: func(gen uint64, w Writer) error {
 			return rows.PutVertex(w, gen, edge.Tail, Vertex[string]{Value: "new", Expiration: deadline.Add(time.Nanosecond), HLC: newClock})
+		}},
+		{name: "previous deadline elapsed at sample", at: deadline, change: func(gen uint64, w Writer) error {
+			return rows.PutVertex(w, gen, edge.Tail, Vertex[string]{Value: "new", Expiration: deadline.Add(time.Minute), HLC: newClock})
+		}},
+		{name: "replacement deadline elapsed at sample", change: func(gen uint64, w Writer) error {
+			return rows.PutVertex(w, gen, edge.Tail, Vertex[string]{Value: "new", Expiration: at, HLC: newClock})
+		}},
+		{name: "permanent replacement deadline", match: true, changesDeadline: true, change: func(gen uint64, w Writer) error {
+			return rows.PutVertex(w, gen, edge.Tail, Vertex[string]{Value: "new", HLC: newClock})
 		}},
 		{name: "clock membership changed", change: func(gen uint64, w Writer) error {
 			return rows.PutVertex(w, gen, edge.Tail, Vertex[string]{Value: "new", Expiration: deadline})
 		}},
-		{name: "extra vertex", change: func(gen uint64, w Writer) error {
-			return rows.PutVertex(w, gen, "c", Vertex[string]{Value: "extra"})
+		{name: "isolated extra Vertex before active keys", match: true, insertKey: "a", change: func(gen uint64, w Writer) error {
+			return rows.PutVertex(w, gen, "a", Vertex[string]{Value: "extra", Expiration: deadline, HLC: newClock})
+		}},
+		{name: "isolated extra Vertex after active keys", match: true, insertKey: "c", change: func(gen uint64, w Writer) error {
+			return rows.PutVertex(w, gen, "c", Vertex[string]{Value: "extra", Expiration: deadline, HLC: newClock})
+		}},
+		{name: "elapsed inserted Vertex", change: func(gen uint64, w Writer) error {
+			return rows.PutVertex(w, gen, "c", Vertex[string]{Value: "extra", Expiration: at, HLC: newClock})
+		}},
+		{name: "new live tail of dangling retained Source", change: func(gen uint64, w Writer) error {
+			return rows.PutVertex(w, gen, dangling.Tail, Vertex[string]{Value: "tail", HLC: newClock})
+		}},
+		{name: "new live head of dangling retained Source", change: func(gen uint64, w Writer) error {
+			return rows.PutVertex(w, gen, dangling.Head, Vertex[string]{Value: "head", HLC: newClock})
+		}},
+		{name: "new Vertex with retained D3", change: func(gen uint64, w Writer) error {
+			return rows.PutVertex(w, gen, "with-d3", Vertex[string]{Value: "extra"})
+		}},
+		{name: "new Vertex with retained D4", change: func(gen uint64, w Writer) error {
+			return rows.PutVertex(w, gen, "with-d4", Vertex[string]{Value: "extra"})
 		}},
 		{name: "missing vertex", change: func(gen uint64, w Writer) error {
 			return rows.DeleteVertex(w, gen, edge.Head)
@@ -143,14 +180,36 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 				if !tc.at.IsZero() {
 					sample = tc.at
 				}
-				match, err := rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, sample)
-				if match != tc.match || !errors.Is(err, tc.want) {
-					t.Fatalf("replacement shape = %t/%v, want %t/%v", match, err, tc.match, tc.want)
+				replacement, err := rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, sample)
+				if (replacement != nil) != tc.match || !errors.Is(err, tc.want) {
+					t.Fatalf("replacement shape = %v/%v, want match %t/%v", replacement, err, tc.match, tc.want)
 				}
-				counts, match, err := rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, sample)
-				if want := tc.match || tc.added > 0; match != want || !errors.Is(err, tc.want) || counts[edge] != tc.added ||
+				if replacement != nil {
+					additions := replacement.VertexInsertions()
+					if (additions != nil) != (tc.insertKey != "") {
+						t.Fatalf("unexpected insertion plan: %t", additions != nil)
+					}
+					if additions != nil {
+						got := slices.Collect(additions)
+						if len(got) != 1 || got[0].Key != tc.insertKey || !got[0].Expiration.Equal(deadline) || !got[0].Clocked {
+							t.Fatalf("isolated Vertex insertions = %+v", got)
+						}
+					}
+					changes := replacement.ExpirationChanges()
+					if (changes != nil) != tc.changesDeadline {
+						t.Fatalf("unexpected expiration change plan: %t", changes != nil)
+					}
+					if changes != nil {
+						got := slices.Collect(changes)
+						if len(got) != 1 || got[0].Key != edge.Tail || !got[0].Before.Equal(deadline) || !got[0].After.Equal(tc.deadlineAfter) {
+							t.Fatalf("expiration changes = %+v", got)
+						}
+					}
+				}
+				counts, combined, err := rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, sample)
+				if want := tc.match || tc.added > 0; (combined != nil) != want || !errors.Is(err, tc.want) || counts[edge] != tc.added ||
 					(tc.added == 0 && counts != nil) || (tc.added > 0 && len(counts) != 1) {
-					t.Fatalf("replacement and append shape = %v/%t/%v, want added %d, match %t, error %v", counts, match, err, tc.added, want, tc.want)
+					t.Fatalf("replacement and append shape = %v/%v/%v, want added %d, match %t, error %v", counts, combined, err, tc.added, want, tc.want)
 				}
 				if tc.match {
 					canceled, cancel := context.WithCancel(ctx)
@@ -160,8 +219,8 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 						cancel()
 						return nil
 					}
-					if match, err := cancellableRows.CompareGraphVertexReplacementShape(canceled, active.Rows(), staged, at); match || !errors.Is(err, context.Canceled) {
-						t.Fatalf("canceled while comparing Vertex rows = %t/%v", match, err)
+					if plan, err := cancellableRows.CompareGraphVertexReplacementShape(canceled, active.Rows(), staged, at); plan != nil || !errors.Is(err, context.Canceled) {
+						t.Fatalf("canceled while comparing Vertex rows = %v/%v", plan, err)
 					}
 				}
 				return nil
@@ -172,10 +231,72 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if match, err := rows.CompareGraphVertexReplacementShape(canceled, GenerationRows{}, GenerationRows{}, at); match || !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled probe = %t/%v", match, err)
+	if plan, err := rows.CompareGraphVertexReplacementShape(canceled, GenerationRows{}, GenerationRows{}, at); plan != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled probe = %v/%v", plan, err)
 	}
-	if counts, match, err := rows.CompareGraphVertexReplacementWithSourceAppends(ctx, GenerationRows{}, GenerationRows{}, at); counts != nil || match || err != nil {
-		t.Fatalf("missing combined cut = %v/%t/%v", counts, match, err)
+	if counts, plan, err := rows.CompareGraphVertexReplacementWithSourceAppends(ctx, GenerationRows{}, GenerationRows{}, at); counts != nil || plan != nil || err != nil {
+		t.Fatalf("missing combined cut = %v/%v/%v", counts, plan, err)
+	}
+}
+
+func TestCompareGraphVertexReplacementDescriptorLimit(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(10, 0).UTC()
+	seed := func(gen uint64, w Writer, changed int) error {
+		for i := range maxSnapshotVertexDescriptorChanges {
+			deadline := at.Add(time.Minute)
+			if i < changed {
+				deadline = deadline.Add(time.Hour)
+			}
+			if err := rows.PutVertex(w, gen, fmt.Sprintf("v%04d", i), Vertex[string]{Expiration: deadline}); err != nil {
+				return err
+			}
+		}
+		if changed == maxSnapshotVertexDescriptorChanges+1 {
+			return rows.PutVertex(w, gen, "extra", Vertex[string]{Expiration: at.Add(time.Hour)})
+		}
+		return nil
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return seed(gen, w, 0)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range []int{maxSnapshotVertexDescriptorChanges, maxSnapshotVertexDescriptorChanges + 1} {
+		t.Run(fmt.Sprint(changed), func(t *testing.T) {
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			if err := target.Apply(func(gen uint64, w Writer) error { return seed(gen, w, changed) }); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
+				plan, err := rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
+				if (plan != nil) != (changed == maxSnapshotVertexDescriptorChanges) || err != nil {
+					t.Fatalf("expiration limit at %d changes = %t/%v", changed, plan != nil, err)
+				}
+				if plan != nil && len(slices.Collect(plan.ExpirationChanges())) != changed {
+					t.Fatal("bounded plan omitted an admitted expiration change")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

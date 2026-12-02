@@ -32,12 +32,15 @@ type stagedVertexDictionaryUndo[S comparable] struct {
 }
 
 type stagedVertexCausalUndo[S comparable] struct {
-	hlcMap       map[S]hlc.Timestamp
-	hlcs         map[S]stagedValue[hlc.Timestamp]
-	tombstoneMap map[S]tombstoneEntry
-	tombstones   map[S]stagedValue[tombstoneEntry]
-	barrierMap   map[S]hlc.Timestamp
-	barriers     map[S]stagedValue[hlc.Timestamp]
+	hlcMap         map[S]hlc.Timestamp
+	hlcs           map[S]stagedValue[hlc.Timestamp]
+	tombstoneMap   map[S]tombstoneEntry
+	tombstones     map[S]stagedValue[tombstoneEntry]
+	barrierMap     map[S]hlc.Timestamp
+	barriers       map[S]stagedValue[hlc.Timestamp]
+	barrierEditMap map[S]hlc.Timestamp
+	barrierEdits   map[S]stagedValue[hlc.Timestamp]
+	barrierCount   int
 
 	hlcHighWater   int
 	identities     int
@@ -190,7 +193,12 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 	u.tombstoneMap = c.vertexTombstones
 	u.tombstones = make(map[S]stagedValue[tombstoneEntry], len(keys))
 	u.barrierMap = c.vertexCausalBarriers
+	u.barrierCount = c.vertexBarrierCount
 	u.barriers = make(map[S]stagedValue[hlc.Timestamp], len(keys))
+	u.barrierEditMap = c.vertexBarrierEdits
+	if u.barrierEditMap != nil {
+		u.barrierEdits = make(map[S]stagedValue[hlc.Timestamp], len(keys))
+	}
 	for _, key := range keys {
 		value, ok := c.vertexHLC[key]
 		u.hlcs[key] = stagedValue[hlc.Timestamp]{value: value, set: ok}
@@ -198,6 +206,10 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 		u.tombstones[key] = stagedValue[tombstoneEntry]{value: tombstone, set: ok}
 		barrier, ok := c.vertexCausalBarriers[key]
 		u.barriers[key] = stagedValue[hlc.Timestamp]{value: barrier, set: ok}
+		if u.barrierEdits != nil {
+			stamp, changed := c.vertexBarrierEdits[key]
+			u.barrierEdits[key] = stagedValue[hlc.Timestamp]{value: stamp, set: changed}
+		}
 	}
 	u.hlcHighWater = c.vertexHLCHighWater
 	u.identities = c.vertexCausalIdentityCount
@@ -234,6 +246,8 @@ func restoreStagedVertexCausalUndo[S comparable, T any](
 	restoreStagedValues(&c.vertexHLC, u.hlcMap, u.hlcs)
 	restoreStagedValues(&c.vertexTombstones, u.tombstoneMap, u.tombstones)
 	restoreStagedValues(&c.vertexCausalBarriers, u.barrierMap, u.barriers)
+	c.vertexBarrierCount = u.barrierCount
+	restoreStagedValues(&c.vertexBarrierEdits, u.barrierEditMap, u.barrierEdits)
 	c.vertexHLCHighWater = u.hlcHighWater
 	c.vertexCausalIdentityCount = u.identities
 	c.vertexCausalUsageBytes = u.usageBytes
@@ -257,7 +271,8 @@ func (s *stagedVertexMutation[S, T]) takeColdClockLocked(key S, before map[S]sto
 	if !slot.cold || !slot.expiration.Equal(row.meta.Expiration) {
 		return false
 	}
-	delete(before, key)
+	row.meta.HLC = hlc.Timestamp{}
+	before[key] = row
 	return true
 }
 
@@ -267,6 +282,7 @@ func (s *stagedVertexMutation[S, T]) applyPutLocked(
 	s.applyLocked(func() {
 		for _, index := range applied {
 			item := items[index]
+			s.cache.applyVertexBarrierPreimageLocked(item.Key, before[item.Key].barrier.HLC)
 			coldClock := s.takeColdClockLocked(item.Key, before)
 			if outcomes[index] == PutOutcomeAppliedAndLive {
 				s.upsertVertexLocked(item.Key, item.Value, item.Expiration)
@@ -278,6 +294,7 @@ func (s *stagedVertexMutation[S, T]) applyPutLocked(
 				s.cache.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClock)
 			}
 			s.clearVertexTombstoneLocked(item.Key)
+			s.cache.releaseVertexBarrierPreimageLocked()
 		}
 	})
 }
@@ -288,6 +305,7 @@ func (s *stagedVertexMutation[S, T]) applyDeleteLocked(
 	s.applyLocked(func() {
 		for _, index := range accepted {
 			key := keys[index]
+			s.cache.applyVertexBarrierPreimageLocked(key, before[key].barrier.HLC)
 			coldClock := s.takeColdClockLocked(key, before)
 			s.deleteVertexLocked(key)
 			s.setVertexTombstoneLocked(key, ts, expiration, coldClock)
@@ -297,9 +315,10 @@ func (s *stagedVertexMutation[S, T]) applyDeleteLocked(
 			} else if live, ok := s.cache.vertexHLC[key]; ok && !ts.Less(live) {
 				s.cache.clearVertexHLCLocked(key)
 			}
-			if barrier, ok := s.cache.vertexCausalBarriers[key]; ok && !ts.Less(barrier) {
+			if barrier := s.cache.vertexBarrierForApplyLocked(key); barrier != (hlc.Timestamp{}) && !ts.Less(barrier) {
 				s.cache.clearVertexCausalBarrierLocked(key)
 			}
+			s.cache.releaseVertexBarrierPreimageLocked()
 		}
 	})
 }
@@ -312,6 +331,7 @@ func (s *stagedVertexMutation[S, T]) applyLocked(apply func()) {
 	complete := false
 	defer func() {
 		if !complete {
+			s.cache.releaseVertexBarrierPreimageLocked()
 			s.rollbackLocked()
 		}
 	}()

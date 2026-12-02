@@ -1,6 +1,39 @@
 package cache
 
-import "time"
+import (
+	"iter"
+	"time"
+)
+
+// ColdExpirationChange replaces the deadline of an existing cold slot.
+type ColdExpirationChange[S comparable] struct {
+	Key           S
+	Before, After time.Time
+}
+
+// PrepareColdExpirationChanges verifies the exact resident preimages and
+// returns a commit which changes only their deadlines. The owner must exclude
+// cache mutations from preparation through commit and supply stable, unique
+// changes. Discard the commit to abort.
+func (c *Cache[S, T]) PrepareColdExpirationChanges(changes iter.Seq[ColdExpirationChange[S]]) (func(), bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for change := range changes {
+		entry, found := c.cache[change.Key]
+		if !found || !entry.cold || !entry.expiration.Equal(change.Before) {
+			return nil, false
+		}
+	}
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for change := range changes {
+			entry := c.cache[change.Key]
+			entry.expiration = change.After
+			c.cache[change.Key] = entry
+		}
+	}, true
+}
 
 // SetValueLoader installs the store owner for nonresident payloads. Before
 // returning an error the loader must fence its owning runtime. Use

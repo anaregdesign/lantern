@@ -12,16 +12,22 @@ import (
 )
 
 type storageResidency[S comparable, T any] struct {
-	rows                *graphstore.Rows[S, T]
-	db                  *graphstore.DB
-	expectedGeneration  uint64
-	fault               atomic.Pointer[error]
-	recoveryAt          time.Time
-	recoveryExpired     bool
-	sourceOrderVerified atomic.Bool
-	pending             storageSweep[S]
-	structuralCursor    storageStructuralCursor[S]
-	maintenance         func(func() error) error
+	rows               *graphstore.Rows[S, T]
+	db                 *graphstore.DB
+	expectedGeneration uint64
+	fault              atomic.Pointer[error]
+	recoveryAt         time.Time
+	recoveryExpired    bool
+	// Startup has validated elapsed Vertex payloads and will install their D3
+	// transitions from committed chunks after the serving owner's admission.
+	recoveryVertexFloorsPending bool
+	trackVertexBarrierEdits     bool
+	materializedVertexBarriers  bool
+	graphSnapshotReplay         bool
+	sourceOrderVerified         atomic.Bool
+	pending                     storageSweep[S]
+	structuralCursor            storageStructuralCursor[S]
+	maintenance                 func(func() error) error
 
 	// A terminal scoped Delete removes the applied topology immediately.
 	// Pending WAL owners alone retain its old bucket journal until each
@@ -173,6 +179,7 @@ func (c *GraphCache[S, T]) StorageVertexRowsPublished(keys []S) {
 	defer c.mu.Unlock()
 	if c.storage != nil {
 		c.releasePublishedVerticesLocked(keys)
+		c.acknowledgeVertexBarrierEditsLocked(keys, nil)
 	}
 }
 
@@ -203,7 +210,7 @@ func (c *GraphCache[S, T]) compactPublishedVertexClocksLocked(before int) {
 func (c *GraphCache[S, T]) StorageGenerationPublished() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.storageGenerationPublishedLocked()
+	c.storageGenerationPublishedLocked(false)
 }
 
 // EquivalentStorageGenerationPublished clears maintenance state after selecting
@@ -217,13 +224,20 @@ func (c *GraphCache[S, T]) EquivalentStorageGenerationPublished() {
 }
 
 func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
+	if c.storage.graphSnapshotReplay {
+		c.storage.graphSnapshotReplay = false
+		c.vertexBarrierEdits = nil
+		if c.storage.readsSettledVertexBarriers() {
+			c.vertexCausalBarriers = nil
+		}
+	}
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}
 	c.gcSweepPlan = nil
 	c.gcSweepPos = 0
 }
 
-func (c *GraphCache[S, T]) storageGenerationPublishedLocked() {
+func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materializedVertexBarriers bool) {
 	if c.storage == nil {
 		return
 	}
@@ -231,6 +245,12 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked() {
 	c.vertices.ReleaseValues()
 	c.vertexHLCHighWater = max(c.vertexHLCHighWater, len(c.vertexHLC))
 	c.vertexHLC = nil
+	c.vertexBarrierEdits = nil
+	c.storage.graphSnapshotReplay = false
+	c.storage.materializedVertexBarriers = materializedVertexBarriers
+	if c.storage.readsSettledVertexBarriers() {
+		c.vertexCausalBarriers = nil
+	}
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}
 	c.bindStorageGCHooks()
