@@ -15,7 +15,10 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
-var errPendingEdgeAddRepair = errors.New("mutation overlaps an unrepaired Edge Add")
+var (
+	errPendingEdgeAddRepair        = errors.New("mutation overlaps an unrepaired Edge Add")
+	errPendingVertexEndpointRepair = errors.New("Edge endpoint overlaps an unrepaired Vertex write")
+)
 
 // No endpoint capacity is consumed by an immutable Edge-only effect.
 func (s *Executor) checkEdgeEndpointCapacity(count int, noEndpointCreation bool) error {
@@ -66,8 +69,8 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 		}
 		return results, nil
 	}
-	if s.overlapsPendingGraphAdd(items) {
-		return nil, connect.NewError(connect.CodeUnavailable, errPendingEdgeAddRepair)
+	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
+		return nil, err
 	}
 	results, err = s.mutations.AddEdgesWithAdmission(items, ts, admission)
 	if err != nil {
@@ -249,34 +252,41 @@ func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcach
 			}
 		}
 	}
-	if s.overlapsPendingGraphAdd(items) {
-		return nil, connect.NewError(connect.CodeUnavailable, errPendingEdgeAddRepair)
+	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
+		return nil, err
 	}
 	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), nil
 }
 
 // The fallback graph-first Add writes a whole touched bucket and can refresh
-// both endpoint rows. Leave an intersecting request queued if scoped staging
-// could not prove independent row ownership. Only a pending owner's accepted
-// Edge slots can have graph effects.
-func (s *Executor) overlapsPendingGraphAdd(items []graphcache.EdgeItem[string]) bool {
+// both endpoint rows. Leave an intersecting request queued when scoped staging
+// cannot prove independent ownership.
+func (s *Executor) checkFallbackGraphAddOverlap(items []graphcache.EdgeItem[string]) error {
 	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
-		return false
+		return nil
 	}
 	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(items))
 	endpoints := make(map[string]struct{}, len(items))
+	var implicitEndpoints map[string]struct{}
 	for _, item := range items {
 		edges[graphcache.EdgeKey[string]{Tail: item.Tail, Head: item.Head}] = struct{}{}
 		endpoints[item.Tail] = struct{}{}
 		endpoints[item.Head] = struct{}{}
+		if !item.NoEndpointCreation {
+			if implicitEndpoints == nil {
+				implicitEndpoints = make(map[string]struct{})
+			}
+			implicitEndpoints[item.Tail] = struct{}{}
+			implicitEndpoints[item.Head] = struct{}{}
+		}
+	}
+	if s.overlapsPendingVertexEndpoints(implicitEndpoints) {
+		return connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
 	}
 	if s.anyPendingOwnedEdgeReset(func(key graphcache.EdgeKey[string]) bool {
 		_, found := edges[key]
 		return found
-	}) {
-		return true
-	}
-	return s.anyPendingGraphAdd(func(effect *graphAddEffectEnvelope) bool {
+	}) || s.anyPendingGraphAdd(func(effect *graphAddEffectEnvelope) bool {
 		return acceptedAddEdgeMatches(effect, func(key graphcache.EdgeKey[string]) bool {
 			if _, found := edges[key]; found {
 				return true
@@ -288,7 +298,10 @@ func (s *Executor) overlapsPendingGraphAdd(items []graphcache.EdgeItem[string]) 
 			}
 			return false
 		})
-	})
+	}) {
+		return connect.NewError(connect.CodeUnavailable, errPendingEdgeAddRepair)
+	}
+	return nil
 }
 
 func acceptedAddEdgeMatches(effect *graphAddEffectEnvelope, match func(graphcache.EdgeKey[string]) bool) bool {
@@ -353,6 +366,44 @@ func (s *Executor) anyPendingGraphEffect(match func(mutationlog.MutationOp) bool
 	return false
 }
 
+// Only accepted Vertex slots can own applied endpoint state. A generic Edge
+// writer would copy that state into its own WAL commit and release the foreign
+// payload. Reuse the same accepted-key projection as graph-first WAL staging.
+func (s *Executor) overlapsPendingVertexEndpoints(endpoints map[string]struct{}) bool {
+	if len(endpoints) == 0 {
+		return false
+	}
+	return s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		m, ok := graphMutationFromLog(op)
+		if !ok {
+			return false
+		}
+		switch m.GetOp().GetOp().(type) {
+		case *pb.MutationOp_PutVertex, *pb.MutationOp_PutVertices, *pb.MutationOp_ReplicatedPutVertices,
+			*pb.MutationOp_DeleteVertex, *pb.MutationOp_DeleteVertices:
+		default:
+			return false
+		}
+		keys, err := tarpMutationKeys(m)
+		if err != nil {
+			return true
+		}
+		switch effect := op.(type) {
+		case *graphPutEffectEnvelope:
+			keys, err = graphOnlyPutStorageKeys(keys, effect)
+			if err != nil {
+				return true
+			}
+		case *graphDeleteEffectEnvelope:
+			keys = graphOnlyDeleteStorageKeys(keys, effect)
+		}
+		return slices.ContainsFunc(keys.Vertices, func(key string) bool {
+			_, found := endpoints[key]
+			return found
+		})
+	})
+}
+
 // Whole-bucket and endpoint edits can write applied state from another
 // operation. Protected contribution Deletes keep their existing point writer.
 // Prefix callers supply the exact preflight victims.
@@ -371,6 +422,16 @@ func (s *Executor) checkUnscopedOwnedEdgeOverlap(m *pb.Mutation) error {
 	vertices := make(map[string]struct{}, len(keys.Vertices))
 	for _, key := range keys.Vertices {
 		vertices[key] = struct{}{}
+	}
+	if !keys.SkipImplicitVertices && len(edges) != 0 {
+		endpoints := make(map[string]struct{}, 2*len(edges))
+		for key := range edges {
+			endpoints[key.Tail] = struct{}{}
+			endpoints[key.Head] = struct{}{}
+		}
+		if s.overlapsPendingVertexEndpoints(endpoints) {
+			return connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
+		}
 	}
 	match := func(key graphcache.EdgeKey[string]) bool {
 		_, edge := edges[key]
