@@ -160,12 +160,12 @@ func (c *GraphCache[S, T]) trackVertexTombstoneEditLocked(key S, entry tombstone
 	c.vertexTombstoneEdits[key] = entry
 }
 
-func (t tombstoneEntry) floor() graphstore.Floor {
-	return graphstore.Floor{HLC: t.ts, Expiration: t.expiration}
+func (old tombstoneEntry) floor() graphstore.Floor {
+	return graphstore.Floor{HLC: old.ts, Expiration: old.expiration}
 }
 
-func (t tombstoneEntry) matchesFloor(floor graphstore.Floor) bool {
-	return t.ts == floor.HLC && t.expiration.Equal(floor.Expiration)
+func (old tombstoneEntry) matchesFloor(floor graphstore.Floor) bool {
+	return old.ts == floor.HLC && old.expiration.Equal(floor.Expiration)
 }
 
 // BeginStorageGraphSnapshotReplay reconstructs the mutable floor state needed
