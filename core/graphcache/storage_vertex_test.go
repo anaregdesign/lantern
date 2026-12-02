@@ -268,3 +268,113 @@ func TestStagedVertexCausalUsageAfterStorageAbortAndRecovery(t *testing.T) {
 		t.Fatalf("causal usage after retry = %+v, recovered = %+v", got, want)
 	}
 }
+
+func TestOwnedVertexDeleteMovesPinnedColdWatermarkToD4(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	deadline := now.Add(time.Minute)
+	old, deletion := hlc.Timestamp{WallNs: 10}, hlc.Timestamp{WallNs: 20}
+	keys := []string{"clocked", "clocked", "implicit", "absent"}
+	storageKeys := StorageKeys[string]{Vertices: keys}
+	barrier := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "barrier"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, "clocked", graphstore.Vertex[string]{Value: "original", HLC: old, Expiration: deadline}),
+			rows.PutVertex(w, gen, "implicit", graphstore.Vertex[string]{Value: "zero"}),
+			rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: old}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldCut, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := oldCut.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	c := NewGraphCacheWithStaging[string, string](0)
+	c.applicationClock = func() time.Time { return now }
+	if err := c.RestoreStorage(ctx, rows, oldCut); err != nil {
+		t.Fatal(err)
+	}
+	if !c.PutVertexWithExpirationHLC("warm", "unpublished", time.Time{}, old) {
+		t.Fatal("failed to apply warm postimage")
+	}
+	delete(c.vertexHLC, "clocked")
+	now = deadline // Still physically retained, but no longer visible.
+	d4 := now.Add(time.Hour)
+	for _, tc := range []struct {
+		keys    []string
+		stamp   hlc.Timestamp
+		lineage uint64
+	}{
+		{keys, deletion, oldCut.Lineage() + 1},
+		{keys, old, oldCut.Lineage()},
+		{[]string{"clocked", "barrier"}, deletion, oldCut.Lineage()},
+		{[]string{"clocked", "warm"}, deletion, oldCut.Lineage()},
+	} {
+		if got, err := c.ApplyStoredLocalVertexDeletes(ctx, tc.keys, tc.stamp, d4, tc.lineage); got != nil || !errors.Is(err, ErrStoredVertexPutPreimage) {
+			t.Fatalf("unproved Delete %v = %v/%v", tc, got, err)
+		}
+		if _, _, present, cold := c.vertices.PeekResident("clocked"); !present || !cold {
+			t.Fatal("preimage refusal applied an earlier slot")
+		}
+	}
+	if c.StorageError() != nil || c.CausalMetadataStats().VertexEntries != 3 {
+		t.Fatalf("preimage refusal changed the graph: storage=%v stats=%+v", c.StorageError(), c.CausalMetadataStats())
+	}
+
+	outcomes, err := c.ApplyStoredLocalVertexDeletes(ctx, keys, deletion, d4, oldCut.Lineage())
+	want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true}, {Accepted: true, Existed: true}, {Accepted: true}}
+	if err != nil || !slices.Equal(outcomes, want) {
+		t.Fatalf("Delete outcomes = %v/%v, want %v", outcomes, err, want)
+	}
+	if stats := c.CausalMetadataStats(); stats.VertexEntries != 5 || !stats.OldestVertexRetentionDeadline.Equal(d4) {
+		t.Fatalf("clock transfer counted the old identity twice: %+v", stats)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return c.StoreRows(ctx, rows, snap, w, gen, storageKeys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := current.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if oldRow, ok, err := rows.GetVertexMetadata(oldCut.Snapshot, oldCut.Generation, "clocked"); err != nil || !ok || oldRow.HLC != old || !oldRow.Expiration.Equal(deadline) {
+		t.Fatalf("old pin = %+v/%t/%v", oldRow, ok, err)
+	}
+	for _, key := range []string{"clocked", "implicit", "absent"} {
+		if _, ok, err := rows.GetVertexMetadata(current.Snapshot, current.Generation, key); err != nil || ok {
+			t.Fatalf("committed Vertex %q present=%t err=%v", key, ok, err)
+		}
+		floorKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
+		if floor, ok, err := rows.GetFloor(current.Snapshot, current.Generation, floorKey); err != nil || !ok || floor.HLC != deletion || !floor.Expiration.Equal(d4) {
+			t.Fatalf("committed D4 %q = %+v/%t/%v", key, floor, ok, err)
+		}
+	}
+	if _, ok, err := rows.GetVertexMetadata(current.Snapshot, current.Generation, "warm"); err != nil || ok {
+		t.Fatalf("unrelated warm effect reached disk: present=%t err=%v", ok, err)
+	}
+}

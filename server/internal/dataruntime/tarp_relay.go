@@ -401,6 +401,17 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 				r.graph.StorageLiveVertexPutPublished(item.key, owner.stamp, item.expiration, item.matches)
 			}
 		case !appliedContributionDelete:
+			acker := staged
+			if localVertex != nil && !localVertex.repairing {
+				acker = localVertex.StorageRowWriter
+			}
+			if vertexStage, ok := acker.(interface {
+				StorageVerticesPublished(graphcache.StorageKeys[string])
+			}); ok {
+				vertexStage.StorageVerticesPublished(keys)
+				keys.Vertices = nil
+				keys.SkipImplicitVertices = true
+			}
 			r.graph.StoragePublished(keys)
 		}
 		return reference, nil

@@ -2,7 +2,9 @@ package dataruntime
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -178,5 +180,78 @@ func TestTarpReceiptRestartPreservesAcceptedRemoteClockFloor(t *testing.T) {
 	rt, _ = openTarpReceiptTestRuntime(t, dir, config, false)
 	if now := rt.clock.Now(); now.WallNs < future || (now.WallNs == future && now.Logical == 0) {
 		t.Fatalf("reopened clock %v below accepted remote floor", now)
+	}
+}
+
+func TestTarpReceiptVertexAcknowledgesOnlyAppliedGraphSlots(t *testing.T) {
+	ctx := t.Context()
+	cfg := durableRuntimeTestConfig("")
+	cfg.BaselineCodec = &receiptBaselineTestCodec{}
+	rt, executor := openTarpReceiptTestRuntime(t, filepath.Join(t.TempDir(), "store"), cfg, true)
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const retained, fresh = "retained", "fresh"
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	}
+
+	// Install a committed, still-resident graph value. The receipt can
+	// certify that it skipped this key without owning the earlier effect.
+	seed, err := rt.graph.BeginVertexPut([]graphcache.VertexItem[string, *pb.Vertex]{
+		{Key: retained, Value: vertex(retained, "prior")},
+	}, rt.clock.Now(), false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seed.Abort()
+	if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return seed.StoreRows(ctx, rows, snap, w, gen, graphcache.StorageKeys[string]{Vertices: []string{retained}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seed.Commit()
+
+	req := &pb.PutVerticesRequest{
+		IfAbsent: true, ReceiptContext: publicReceiptContext(t, rt, 0x72, 3),
+		Vertices: []*pb.Vertex{vertex(retained, "skip"), vertex(fresh, "accepted"), vertex(fresh, "skip duplicate")},
+	}
+	first, err := executor.PutVertices(ctx, req)
+	outcomes := []pb.PutOutcome{
+		pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET,
+		pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE,
+		pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET,
+	}
+	if err != nil || !slices.Equal(first.GetOutcomes(), outcomes) {
+		t.Fatalf("receipt outcomes = %v/%v, want %v", first, err, outcomes)
+	}
+	if replay, err := executor.PutVertices(ctx, req); err != nil || !proto.Equal(replay, first) {
+		t.Fatalf("receipt replay = %v/%v, want %v", replay, err, first)
+	}
+	if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		for key, want := range map[string]string{retained: "prior", fresh: "accepted"} {
+			v, found, err := rows.GetVertex(snap, gen, key)
+			if err != nil || !found || v.Value.GetString_() != want {
+				t.Fatalf("committed %q = %+v/%t/%v, want %q", key, v, found, err, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Break row hydration after publication to distinguish the untouched warm
+	// payload from the accepted cold payload without inspecting private slots.
+	if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(rows.DeleteVertex(w, gen, retained), rows.DeleteVertex(w, gen, fresh))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if v, found, err := rt.graph.ReadVertex(retained); err != nil || !found || v.GetString_() != "prior" {
+		t.Fatalf("no-effect receipt acknowledged another Vertex: %v/%t/%v", v, found, err)
+	}
+	if _, found, err := rt.graph.ReadVertex(fresh); found || !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("accepted payload failed to enter cold residency: %t/%v", found, err)
 	}
 }

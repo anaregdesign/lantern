@@ -64,6 +64,10 @@ type storedVertexBefore struct {
 	present   bool
 	barrier   graphstore.Floor
 	tombstone graphstore.Floor
+
+	// A clock on a cold Vertex certified by the owned Delete planner is
+	// already counted, even when it has no resident watermark entry.
+	coldDeleteClock bool
 }
 
 func (b storedVertexBefore) causalState() causalState {
@@ -196,7 +200,7 @@ func (c *GraphCache[S, T]) certifyStoredVertexPutPreimagesLocked(ctx context.Con
 	return c.withStoredVertexPreimageCut(ctx, lineage, func(view *graphstore.ReadView) error {
 		for _, i := range final {
 			key := items[i].Key
-			if _, err := c.appliedStoredVertexBeforeLocked(ctx, view, key, stamp, owners[key]); err != nil {
+			if _, err := c.appliedStoredVertexBeforeLocked(ctx, view, key, stamp, owners[key], false); err != nil {
 				return err
 			}
 		}
@@ -236,7 +240,7 @@ func (c *GraphCache[S, T]) applyStoredVertexDeletes(ctx context.Context, keys []
 				if _, seen := preimages[key]; seen {
 					continue
 				}
-				before, err := c.appliedStoredVertexBeforeLocked(ctx, view, key, stamp, owners[key])
+				before, err := c.appliedStoredVertexBeforeLocked(ctx, view, key, stamp, owners[key], true)
 				if err != nil {
 					return err
 				}
@@ -275,7 +279,7 @@ func (c *GraphCache[S, T]) withStoredVertexPreimageCut(ctx context.Context, line
 	return read(view)
 }
 
-func (c *GraphCache[S, T]) appliedStoredVertexBeforeLocked(ctx context.Context, view *graphstore.ReadView, key S, stamp hlc.Timestamp, owner StoredVertexPutWitness[T]) (storedVertexBefore, error) {
+func (c *GraphCache[S, T]) appliedStoredVertexBeforeLocked(ctx context.Context, view *graphstore.ReadView, key S, stamp hlc.Timestamp, owner StoredVertexPutWitness[T], forDelete bool) (storedVertexBefore, error) {
 	if err := ctx.Err(); err != nil {
 		return storedVertexBefore{}, err
 	}
@@ -287,8 +291,16 @@ func (c *GraphCache[S, T]) appliedStoredVertexBeforeLocked(ctx context.Context, 
 		return storedVertexBefore{}, ErrStoredVertexPutPreimage
 	}
 	_, expiry, resident, cold := c.vertices.PeekResident(key)
-	if resident == before.present && (!resident || cold) && c.vertexHLC[key] == before.meta.HLC && expiry.Equal(before.meta.Expiration) {
-		return before, nil
+	if resident == before.present && (!resident || cold) && expiry.Equal(before.meta.Expiration) {
+		if forDelete && cold {
+			// Acknowledged payloads belong to this committed lineage. The
+			// Delete planner consumes this exact preimage before application.
+			before.coldDeleteClock = before.meta.HLC != (hlc.Timestamp{})
+			return before, nil
+		}
+		if c.vertexHLC[key] == before.meta.HLC {
+			return before, nil
+		}
 	}
 	if owner.Matches == nil || !owner.Stamp.Less(stamp) || owner.Stamp.Less(before.meta.HLC) ||
 		!c.matchesStoredLiveVertexPutLocked(key, owner.Stamp, owner.Expiration, owner.Matches) {

@@ -78,6 +78,58 @@ func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *g
 	return tx.vertex.stage.cache.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
 }
 
+// StorageVerticesPublished acknowledges only Vertex writes owned by this
+// open stage and included in the durable commit. The WAL owner calls it
+// after the rows commit and before Commit releases the stage locks.
+func (tx *VertexPutTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[S]) {
+	if tx != nil && !tx.closed {
+		tx.stage.storageVerticesPublished(keys)
+	}
+}
+
+func (tx *VertexDeleteTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[S]) {
+	if tx != nil && !tx.closed {
+		tx.stage.storageVerticesPublished(keys)
+	}
+}
+
+func (tx *EdgeAddTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[S]) {
+	if tx != nil && !tx.closed {
+		tx.stage.vertex.storageVerticesPublished(keys)
+	}
+}
+
+func (tx *GraphMutationTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[S]) {
+	if tx != nil && !tx.closed {
+		tx.vertex.stage.storageVerticesPublished(keys)
+	}
+}
+
+func (s *stagedVertexMutation[S, T]) storageVerticesPublished(keys StorageKeys[S]) {
+	if s.cache.storage == nil || len(s.slots) == 0 {
+		return
+	}
+	release := func(key S) {
+		if _, touched := s.slots[key]; touched {
+			s.cache.vertices.ReleaseValue(key)
+		}
+	}
+	for _, key := range keys.Vertices {
+		release(key)
+	}
+	if keys.SkipImplicitVertices {
+		return
+	}
+	for _, key := range keys.Edges {
+		release(key.Tail)
+		release(key.Head)
+	}
+	for _, key := range keys.Contributions {
+		release(key.Tail)
+		release(key.Head)
+	}
+}
+
 // StorageApplicationTime returns the sample used to materialize this staged
 // publication's accepted Vertex effects.
 func (tx *VertexPutTransaction[S, T]) StorageApplicationTime() time.Time {

@@ -33,12 +33,16 @@ type tombstoneEntry struct {
 // incoming HLC supersedes any older tombstone. Equal-HLC replay keeps the
 // earlier absolute expiration so repeated Snapshot cannot renew D4.
 func (c *GraphCache[S, T]) setVertexTombstoneLocked(key S, ts hlc.Timestamp, expiration time.Time) {
+	c.setVertexTombstoneWithIdentityLocked(key, ts, expiration, false)
+}
+
+func (c *GraphCache[S, T]) setVertexTombstoneWithIdentityLocked(key S, ts hlc.Timestamp, expiration time.Time, knownIdentity bool) {
 	previous, present := c.vertexTombstones[key]
 	retained, ok := previous.replace(ts, expiration)
 	if !ok {
 		return
 	}
-	before := present || c.vertexHasCausalStateLocked(key)
+	before := knownIdentity || present || c.vertexHasCausalStateLocked(key)
 	if c.vertexTombstones == nil {
 		c.vertexTombstones = make(map[S]tombstoneEntry)
 	}
@@ -215,6 +219,14 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 		n, _ = c.deleteVerticesLocked(accepted, false)
 	}
 	for _, k := range accepted {
+		if before != nil && before[k].coldDeleteClock {
+			// The exact owned preimage is floor-free and its HLC is
+			// strictly older than this nonzero Delete. Transfer the counted
+			// identity to D4, including on repeated request positions.
+			c.setVertexTombstoneWithIdentityLocked(k, ts, expiration, true)
+			delete(c.vertexHLC, k)
+			continue
+		}
 		c.setVertexTombstoneLocked(k, ts, expiration)
 		if barrier, ok := c.vertexCausalBarriers[k]; ok && !ts.Less(barrier) {
 			c.clearVertexCausalBarrierLocked(k)

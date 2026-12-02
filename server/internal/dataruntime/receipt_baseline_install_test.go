@@ -323,6 +323,32 @@ func TestInstallReceiptBaselineRebindsManagedGraphPolicyAtFinalCut(t *testing.T)
 	}
 }
 
+func TestPrepareReceiptBaselineReusesDetachedActiveSnapshotAtSameClock(t *testing.T) {
+	config := baselineRuntimeTestConfig("")
+	image := newReceiptBaselineTestImage(t, config)
+	config.BaselineCodec = image.codec
+	runtime, executor := openTarpReceiptTestRuntime(t, t.TempDir(), config, true)
+	incoming, err := image.codec.build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	detached, err := incoming.Receipts.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed, prepared, err := executor.prepareReceiptBaselineAttempt(
+		t.Context(), runtime.receipt, incoming, detached, image.capture.Graph, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := prepared.capture.Receipts
+	if observed.pristineClockRebase || len(got.Receipts) != 1 || len(detached.Receipts) != 1 ||
+		&got.Receipts[0] != &detached.Receipts[0] || !reflect.DeepEqual(got, detached) {
+		t.Fatalf("prepare replaced the canonical active receipt snapshot: %+v", got)
+	}
+}
+
 func TestInstallReceiptBaselinePristineReceiverClockRebase(t *testing.T) {
 	t.Run("prunes expired active and retired evidence at receiver clock", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "graph.db")
