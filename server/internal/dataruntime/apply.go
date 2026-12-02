@@ -228,7 +228,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 	if err != nil {
 		return graphApplyResult{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
 	}
-	vertexCut, err := s.pendingVertexPutCut(m, true)
+	vertexCut, err := s.pendingVertexPutCut(ctx, m, true)
 	if err != nil {
 		return graphApplyResult{}, err
 	}

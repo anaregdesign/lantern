@@ -591,3 +591,33 @@ func TestCommittedVertexMutationsTransferColdClockMembership(t *testing.T) {
 		t.Fatalf("reopened live=%v/%t/%v barrier=%v D4=%v", value, found, err, reopened.vertexCausalBarriers["barrier"], reopened.vertexTombstones["delete"])
 	}
 }
+
+func TestAppliedVertexCutUsesDurableColdAndPendingWarmClocks(t *testing.T) {
+	c, cold, warm := newColdSnapshotTestGraph(t)
+	ctx := t.Context()
+	keys := []string{cold.Key, warm.Key}
+	old := hlc.Timestamp{WallNs: cold.HLC.WallNs - 1}
+	if skip, err := c.VertexPutsSupersededByAppliedFloors(ctx, keys, old); err != nil || !skip {
+		t.Fatalf("older Put preflight = %t/%v", skip, err)
+	}
+	if skip, err := c.VertexPutsSupersededByAppliedFloors(ctx, keys, cold.HLC); err != nil || skip {
+		t.Fatalf("equal Put preflight = %t/%v", skip, err)
+	}
+	items := []VertexItem[string, string]{{Key: cold.Key, Value: "stale"}, {Key: warm.Key, Value: "stale"}}
+	if outcomes, err := c.ApplyVertexPutsFromAppliedCut(ctx, items, old); err != nil ||
+		!slices.Equal(outcomes, []PutOutcome{PutOutcomeSuperseded, PutOutcomeSuperseded}) {
+		t.Fatalf("older Put outcomes = %v/%v", outcomes, err)
+	}
+	if got := vertexByKey(c.SnapshotVertices()); got[cold.Key] != cold || got[warm.Key] != warm {
+		t.Fatalf("older effects changed the Graph: %+v", got)
+	}
+	initial := c.CausalMetadataStats().VertexEntries
+	next := hlc.Timestamp{WallNs: warm.HLC.WallNs + 1}
+	want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true, Existed: true}}
+	if outcomes, err := c.DeleteVerticesFromAppliedCut(ctx, keys, next, time.Now().Add(time.Hour), false); err != nil || !slices.Equal(outcomes, want) {
+		t.Fatalf("newer Delete outcomes = %v/%v, want %v", outcomes, err, want)
+	}
+	if got := c.CausalMetadataStats().VertexEntries; got != initial {
+		t.Fatalf("newer Delete counted a cold identity twice: %d, want %d", got, initial)
+	}
+}

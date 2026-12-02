@@ -192,6 +192,68 @@ func (c *GraphCache[S, T]) vertexStateAtCut(key S, before map[S]storedVertexBefo
 	return c.vertexCausalStateLocked(key)
 }
 
+// vertexStagePreimagesLocked reads either the clean committed view or the
+// graph-applied view used while unrelated WAL owners remain pending.
+func (c *GraphCache[S, T]) vertexStagePreimagesLocked(ctx context.Context, keys []S, appliedView bool) (map[S]storedVertexBefore, error) {
+	if appliedView {
+		return c.appliedVertexPreimagesLocked(ctx, keys)
+	}
+	return c.storedVertexPreimagesLocked(ctx, keys)
+}
+
+func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, keys []S) (_ map[S]storedVertexBefore, err error) {
+	if c.storage == nil || len(keys) == 0 {
+		return nil, ctx.Err()
+	}
+	if err := c.StorageError(); err != nil {
+		return nil, err
+	}
+	before := make(map[S]storedVertexBefore, len(keys))
+	var cut *graphstore.ReadView
+	defer func() {
+		if cut != nil {
+			if closeErr := cut.Close(); closeErr != nil {
+				err = errors.Join(err, c.storage.fence(closeErr))
+			}
+		}
+	}()
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, exists := before[key]; exists {
+			continue
+		}
+		_, expiration, present, cold := c.vertices.PeekResident(key)
+		state := c.vertexCausalStateLocked(key)
+		item := storedVertexBefore{
+			present:   present,
+			meta:      graphstore.VertexMetadata{HLC: state.watermark, Expiration: expiration},
+			barrier:   graphstore.Floor{HLC: state.barrier},
+			tombstone: graphstore.Floor{HLC: state.tombstone.ts, Expiration: state.tombstone.expiration},
+		}
+		if cold {
+			if cut == nil {
+				cut, err = c.storage.read()
+				if err != nil {
+					return nil, c.storage.fence(err)
+				}
+			}
+			meta, exists, err := c.storage.rows.GetVertexMetadata(cut.Snapshot, cut.Generation, key)
+			if err != nil {
+				return nil, c.storage.fence(err)
+			}
+			if !exists || !meta.Expiration.Equal(expiration) {
+				return nil, c.storage.fence(graphstore.ErrInvalidRow)
+			}
+			item.meta = meta
+			item.coldClocked = meta.HLC != (hlc.Timestamp{})
+		}
+		before[key] = item
+	}
+	return before, ctx.Err()
+}
+
 // StoredVertexPutWitness identifies the exact applied payload of a pending
 // WAL owner. A missing witness permits only a clean durable preimage.
 type StoredVertexPutWitness[T any] struct {
@@ -231,13 +293,44 @@ func (c *GraphCache[S, T]) ApplyStoredReplicatedVertexPuts(ctx context.Context, 
 	return outcomes, final, err
 }
 
-// VertexPutSupersededByAppliedFloor reports a stable no-op while the
-// serving publisher excludes competing graph writes. A tombstone is not a
-// stable floor because its deadline may pass before the application sample.
-func (c *GraphCache[S, T]) VertexPutSupersededByAppliedFloor(key S, stamp hlc.Timestamp) bool {
+// VertexPutsSupersededByAppliedFloors checks stable no-ops on one applied cut.
+// A tombstone's deadline may pass before application, so only the applied
+// Vertex watermark or the permanent barrier can prove this classification.
+func (c *GraphCache[S, T]) VertexPutsSupersededByAppliedFloors(ctx context.Context, keys []S, stamp hlc.Timestamp) (bool, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return stamp.Less(c.vertexHLC[key]) || stamp.Less(c.vertexCausalBarriers[key])
+	before, err := c.appliedVertexPreimagesLocked(ctx, keys)
+	if err != nil {
+		return false, err
+	}
+	for _, key := range keys {
+		state := c.vertexStateAtCut(key, before)
+		if !stamp.Less(state.watermark) && !stamp.Less(state.barrier) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// ApplyVertexPutsFromAppliedCut uses the exact currently applied Vertex
+// effects while an unrelated WAL owner remains pending.
+func (c *GraphCache[S, T]) ApplyVertexPutsFromAppliedCut(ctx context.Context, items []VertexItem[S, T], stamp hlc.Timestamp) ([]PutOutcome, error) {
+	keys := vertexItemKeys(items)
+	outcomes := make([]PutOutcome, len(items))
+	read := func() (map[S]storedVertexBefore, error) {
+		return c.appliedVertexPreimagesLocked(ctx, keys)
+	}
+	_, err := c.putVerticesWithExpirationHLC(items, stamp, replicatedVertexPutHLC, outcomes, read, nil, nil)
+	return outcomes, err
+}
+
+// DeleteVerticesFromAppliedCut is the corresponding exact Delete path.
+func (c *GraphCache[S, T]) DeleteVerticesFromAppliedCut(ctx context.Context, keys []S, stamp hlc.Timestamp, expiration time.Time, local bool) (DeleteOutcomes, error) {
+	read := func() (map[S]storedVertexBefore, error) {
+		return c.appliedVertexPreimagesLocked(ctx, keys)
+	}
+	_, outcomes, err := c.deleteVerticesHLC(keys, stamp, expiration, local, false, true, read)
+	return outcomes, err
 }
 
 // ApplyStoredReplicatedVertexDeletes plans an exact peer Delete on a durable

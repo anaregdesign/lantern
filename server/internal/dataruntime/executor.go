@@ -1339,7 +1339,7 @@ func (s *Executor) preflightLocalDeleteLocked(op *pb.MutationOp, ts hlc.Timestam
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.pendingVertexPutCut(mutation, false); err != nil {
+	if _, err := s.pendingVertexPutCut(context.Background(), mutation, false); err != nil {
 		return nil, err
 	}
 	if err := s.validateGraphPublicationShape(mutation); err != nil {

@@ -364,3 +364,37 @@ func TestStagedVertexPutPreservesColdClockMembershipAcrossAbort(t *testing.T) {
 		t.Fatalf("published accounting = %+v, reopened = %+v", stats, reopened.CausalMetadataStats())
 	}
 }
+
+func TestStagesUseColdAndWarmAuthorityInAppliedView(t *testing.T) {
+	c, cold, warm := newColdSnapshotTestGraph(t)
+	now := time.Now().UTC()
+	original := c.CausalMetadataStats()
+	keys := []string{cold.Key, warm.Key, cold.Key}
+	items := []VertexItem[string, string]{
+		{Key: cold.Key, Value: "too old"},
+		{Key: warm.Key, Value: "too old"},
+	}
+	put, err := c.BeginVertexPutInAppliedViewContext(t.Context(), items, hlc.Timestamp{WallNs: cold.HLC.WallNs - 1}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcomes := put.Result().Outcomes
+	put.Abort()
+	if !slices.Equal(outcomes, []PutOutcome{PutOutcomeSuperseded, PutOutcomeSuperseded}) {
+		t.Fatalf("stale applied Put outcomes = %v", outcomes)
+	}
+	remove, err := c.BeginVertexDeleteInAppliedViewContext(t.Context(), keys, hlc.Timestamp{WallNs: warm.HLC.WallNs + 1}, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted, entries := remove.Result(), c.vertexCausalIdentityCount
+	remove.Abort()
+	want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true, Existed: true}, {Accepted: true}}
+	if !slices.Equal(deleted, want) || entries != original.VertexEntries {
+		t.Fatalf("applied Delete = %v, entries = %d, want %v and %d", deleted, entries, want, original.VertexEntries)
+	}
+	restored := vertexByKey(c.SnapshotVertices())
+	if c.CausalMetadataStats() != original || restored[cold.Key] != cold || restored[warm.Key] != warm {
+		t.Fatalf("aborted applied stages changed state: %+v", restored)
+	}
+}

@@ -69,12 +69,19 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 		outcomes, err := graph.ApplyVertexPutsFromCommittedCut(context.Background(), items, ts)
 		return outcomes, nil, err
 	}
+	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
+		outcomes, err := graph.ApplyVertexPutsFromAppliedCut(ctx, items, ts)
+		return outcomes, nil, err
+	}
 	return s.mutations.PutVerticesWithExpirationHLCOutcomes(items, ts), nil, nil
 }
 
-func (s *Executor) deleteVertexBatchAtCut(keys []string, ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, error) {
+func (s *Executor) deleteVertexBatchAtCut(ctx context.Context, keys []string, ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, error) {
 	if graph := s.cleanStoredGraphLocked(); graph != nil {
 		return graph.DeleteVerticesFromCommittedCut(context.Background(), keys, ts, expiration, local)
+	}
+	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
+		return graph.DeleteVerticesFromAppliedCut(ctx, keys, ts, expiration, local)
 	}
 	if local {
 		return s.mutations.DeleteVerticesHLCDecisionsChecked(keys, ts, expiration)
@@ -84,7 +91,7 @@ func (s *Executor) deleteVertexBatchAtCut(keys []string, ts hlc.Timestamp, expir
 
 func (s *Executor) applyOwnedVertexDeletes(ctx context.Context, keys []string, stamp hlc.Timestamp, expiration time.Time, cut *pendingVertexPutCut, local bool) (graphcache.DeleteOutcomes, *storedVertexEffects, error) {
 	if cut == nil {
-		outcomes, err := s.deleteVertexBatchAtCut(keys, stamp, expiration, local)
+		outcomes, err := s.deleteVertexBatchAtCut(ctx, keys, stamp, expiration, local)
 		return outcomes, nil, err
 	}
 	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
@@ -258,7 +265,7 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	if err := s.checkUnscopedOwnedEdgeOverlap(mutation); err != nil {
 		return nil, err
 	}
-	if _, err := s.pendingVertexPutCut(mutation, false); err != nil {
+	if _, err := s.pendingVertexPutCut(ctx, mutation, false); err != nil {
 		return nil, err
 	}
 	effect, err := newGraphPutEffectEnvelope(mutation, acceptedPutOutcomes(outcomes))
@@ -456,7 +463,7 @@ type pendingVertexPutCut struct {
 // Older Put slots bypass repair only while the applied state still fences them.
 // Local callers use accepted positions after staging, so conditional no-ops
 // leave the owner untouched.
-func (s *Executor) pendingVertexPutCut(m *pb.Mutation, peer bool) (*pendingVertexPutCut, error) {
+func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer bool) (*pendingVertexPutCut, error) {
 	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
 		return nil, nil
 	}
@@ -474,6 +481,7 @@ func (s *Executor) pendingVertexPutCut(m *pb.Mutation, peer bool) (*pendingVerte
 	vertexDelete := (op.GetDeleteVertex() != nil || op.GetDeleteVertices() != nil) && s.tombstoneTTL > 0
 	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
 	var cut *pendingVertexPutCut
+	var olderKeys map[string]struct{}
 	blocked := s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
 		owner := ownedVertexEffect(op)
 		if owner == nil {
@@ -489,7 +497,11 @@ func (s *Executor) pendingVertexPutCut(m *pb.Mutation, peer bool) (*pendingVerte
 				// Earlier owners can still repair their WAL.
 				return true
 			}
-			if peer && vertexPut && stamp.Less(owner.stamp) && graph != nil && graph == s.runtime.graph && graph.VertexPutSupersededByAppliedFloor(key, stamp) {
+			if peer && vertexPut && stamp.Less(owner.stamp) && graph != nil && graph == s.runtime.graph {
+				if olderKeys == nil {
+					olderKeys = make(map[string]struct{})
+				}
+				olderKeys[key] = struct{}{}
 				continue
 			}
 			if !peer || (!vertexPut && !vertexDelete) || !owner.stamp.Less(stamp) || cut != nil && cut.lineage != owner.lineage {
@@ -508,6 +520,19 @@ func (s *Executor) pendingVertexPutCut(m *pb.Mutation, peer bool) (*pendingVerte
 	})
 	if blocked {
 		return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
+	}
+	if len(olderKeys) != 0 {
+		keys := make([]string, 0, len(olderKeys))
+		for key := range olderKeys {
+			keys = append(keys, key)
+		}
+		superseded, err := graph.VertexPutsSupersededByAppliedFloors(ctx, keys, stamp)
+		if err != nil {
+			return nil, writeError(err)
+		}
+		if !superseded {
+			return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
+		}
 	}
 	if cut != nil && s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
 		return unownedGraphWriteTouchesVertices(op, touched)
