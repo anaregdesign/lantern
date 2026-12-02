@@ -537,6 +537,9 @@ func (s *Executor) prepareLocalMutationLocked() error {
 				approval:         pending.vertexApproval,
 				repairing:        true,
 			}
+			if effect, ok := pending.walOp.(*graphDeleteEffectEnvelope); ok && effect.vertexAbsence != nil {
+				writer.StorageRowWriter = effect.vertexAbsence
+			}
 		}
 		if err := s.appendLocalGraphWALLocked(pending.walOp, writer, nil); err != nil {
 			return connect.NewError(connect.CodeUnavailable,
@@ -1237,6 +1240,9 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 		}
 		storedOperation := ""
 		if !pending.applied {
+			if err := s.checkOwnedVertexAbsenceEdgeEndpoints(m); err != nil {
+				return err
+			}
 			if s.ledger != nil {
 				ts := hlcFromProto(m.GetHlc())
 				if err := s.validateDurableGraphMutationPreflight(m); err != nil {

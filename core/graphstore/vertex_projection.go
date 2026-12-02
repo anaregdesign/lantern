@@ -71,8 +71,16 @@ func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBound
 // Vertex records, yielding the original application bytes without decoding
 // the payload. Expired records are included.
 func (r *Rows[K, V]) VerifiedVertexBytes(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[VertexEntry[K, []byte], error] {
+	return r.VerifiedVertexBytesMatching(ctx, snap, gen, nil)
+}
+
+// VerifiedVertexBytesMatching verifies selected Vertex primary and projection
+// rows in physical key order. A caller supplying includes owns the applied
+// key set and must keep it stable across both scans. Unselected rows contribute
+// no values or proof of presence to the result.
+func (r *Rows[K, V]) VerifiedVertexBytesMatching(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool) iter.Seq2[VertexEntry[K, []byte], error] {
 	return func(yield func(VertexEntry[K, []byte], error) bool) {
-		for row, err := range r.verifiedVertexRecords(ctx, snap, gen) {
+		for row, err := range r.verifiedVertexRecordsMatching(ctx, snap, gen, includes) {
 			if !yield(row.entry, err) || err != nil {
 				return
 			}
@@ -86,6 +94,10 @@ type verifiedVertexRecord[K comparable] struct {
 }
 
 func (r *Rows[K, V]) verifiedVertexRecords(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[verifiedVertexRecord[K], error] {
+	return r.verifiedVertexRecordsMatching(ctx, snap, gen, nil)
+}
+
+func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool) iter.Seq2[verifiedVertexRecord[K], error] {
 	return func(yield func(verifiedVertexRecord[K], error) bool) {
 		var zero verifiedVertexRecord[K]
 		first, err := familyPrefix(gen, vertexFamily)
@@ -103,12 +115,21 @@ func (r *Rows[K, V]) verifiedVertexRecords(ctx context.Context, snap *tarp.Snaps
 			return
 		}
 		vertices, metadata := prefixBounds(first), prefixBounds(projection)
-		next, stop := iter.Pull2(snap.ScanRange(ctx, metadata.lower, metadata.upper))
+		metadataRows := r.filterVertexRecords(snap.ScanRange(ctx, metadata.lower, metadata.upper), includes)
+		next, stop := iter.Pull2(metadataRows)
 		defer stop()
 		for row, err := range snap.ScanRange(ctx, vertices.lower, vertices.upper) {
 			if err != nil {
 				yield(zero, err)
 				return
+			}
+			k, err := r.decodeVertexKey(row.Key)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if includes != nil && !includes(k) {
+				continue
 			}
 			meta, err, ok := next()
 			if err != nil {
@@ -129,11 +150,6 @@ func (r *Rows[K, V]) verifiedVertexRecords(ctx context.Context, snap *tarp.Snaps
 				yield(zero, fmt.Errorf("%w: mismatched vertex projection", ErrInvalidRow))
 				return
 			}
-			k, err := r.decodeVertexKey(row.Key)
-			if err != nil {
-				yield(zero, err)
-				return
-			}
 			if !yield(verifiedVertexRecord[K]{encodedKey, VertexEntry[K, []byte]{
 				Key: k, Vertex: Vertex[[]byte]{Value: row.Value[metadataSize:], Expiration: expiry, HLC: ts},
 			}}, nil) {
@@ -144,6 +160,28 @@ func (r *Rows[K, V]) verifiedVertexRecords(ctx context.Context, snap *tarp.Snaps
 			yield(zero, err)
 		} else if ok {
 			yield(zero, fmt.Errorf("%w: unowned vertex projection", ErrInvalidRow))
+		}
+	}
+}
+
+func (r *Rows[K, V]) filterVertexRecords(entries iter.Seq2[tarp.Entry, error], includes func(K) bool) iter.Seq2[tarp.Entry, error] {
+	if includes == nil {
+		return entries
+	}
+	return func(yield func(tarp.Entry, error) bool) {
+		for row, err := range entries {
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			key, err := r.decodeVertexKey(row.Key)
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			if includes(key) && !yield(row, nil) {
+				return
+			}
 		}
 	}
 }
@@ -176,12 +214,12 @@ func (r *Rows[K, V]) VerifiedVertices(ctx context.Context, snap *tarp.Snapshot, 
 				yield(VertexEntry[K, V]{}, err)
 				return
 			}
-			v, err := r.decodeVertexValue(row.Key, row.Vertex.Expiration, row.Vertex.Value)
+			v, err := r.DecodeVertexBytes(row.Key, row.Vertex)
 			if err != nil {
 				yield(VertexEntry[K, V]{}, err)
 				return
 			}
-			if !yield(VertexEntry[K, V]{row.Key, Vertex[V]{v, row.Vertex.Expiration, row.Vertex.HLC}}, nil) {
+			if !yield(VertexEntry[K, V]{row.Key, v}, nil) {
 				return
 			}
 		}

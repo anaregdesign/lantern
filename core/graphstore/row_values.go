@@ -91,11 +91,16 @@ func (r *Rows[K, V]) decodeVertex(key K, data []byte) (Vertex[V], error) {
 	if err != nil {
 		return Vertex[V]{}, err
 	}
-	value, err := r.decodeVertexValue(key, expiry, data[metadataSize:])
+	return r.DecodeVertexBytes(key, Vertex[[]byte]{Value: data[metadataSize:], Expiration: expiry, HLC: ts})
+}
+
+// DecodeVertexBytes decodes and validates the payload of a parsed Vertex row.
+func (r *Rows[K, V]) DecodeVertexBytes(key K, row Vertex[[]byte]) (Vertex[V], error) {
+	value, err := r.decodeVertexValue(key, row.Expiration, row.Value)
 	if err != nil {
 		return Vertex[V]{}, err
 	}
-	return Vertex[V]{value, expiry, ts}, nil
+	return Vertex[V]{Value: value, Expiration: row.Expiration, HLC: row.HLC}, nil
 }
 
 func (r *Rows[K, V]) decodeVertexValue(key K, expiry time.Time, data []byte) (V, error) {

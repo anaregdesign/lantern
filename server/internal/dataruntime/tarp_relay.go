@@ -408,7 +408,7 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 			}
 		case !appliedContributionDelete:
 			acker := staged
-			if localVertex != nil && !localVertex.repairing {
+			if localVertex != nil {
 				acker = localVertex.StorageRowWriter
 			}
 			if vertexStage, ok := acker.(interface {

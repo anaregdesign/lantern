@@ -80,6 +80,9 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if c.pendingVertexAbsenceLocked().owns(key) {
+			return ErrStoredVertexAbsencePending
+		}
 		value, expires, present, cold := c.vertices.PeekResident(key)
 		var err error
 		if present && !cold {

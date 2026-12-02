@@ -21,6 +21,9 @@ func (tx *VertexDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *gr
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
+	if tx.stage.absence != nil {
+		return tx.stage.absence.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
+	}
 	return tx.stage.cache.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
 }
 
@@ -94,6 +97,10 @@ func (tx *VertexPutTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[
 
 func (tx *VertexDeleteTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[S]) {
 	if tx != nil && !tx.closed {
+		if tx.stage.absence != nil {
+			tx.stage.absence.acknowledgeLocked(keys)
+			return
+		}
 		tx.stage.storageVerticesPublished(keys)
 	}
 }

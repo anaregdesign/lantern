@@ -33,6 +33,19 @@ func newVertexTransactionTestCache() *GraphCache[string, string] {
 	return c
 }
 
+type corruptVertexRowWriter struct {
+	graphstore.Writer
+	corruptAt, puts int
+}
+
+func (w *corruptVertexRowWriter) Put(key, value []byte) {
+	w.puts++
+	if w.puts == w.corruptAt { // PutVertex writes primary bytes followed by metadata.
+		value = nil
+	}
+	w.Writer.Put(key, value)
+}
+
 type vertexTransactionState struct {
 	base               stagedDeleteState
 	physical           map[string]stagedVertexSlot[string]

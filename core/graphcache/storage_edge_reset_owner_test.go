@@ -753,7 +753,7 @@ func TestStoredEdgeResetUsesCommittedEndpointCut(t *testing.T) {
 				now = deadline
 			case "malformed-metadata":
 				if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-					return rows.PutVertex(&corruptResetVertexMetadataWriter{Writer: w}, g, key.Tail, endpoint)
+					return rows.PutVertex(&corruptVertexRowWriter{Writer: w, corruptAt: 2}, g, key.Tail, endpoint)
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -796,17 +796,4 @@ func TestStoredEdgeResetUsesCommittedEndpointCut(t *testing.T) {
 			}
 		})
 	}
-}
-
-type corruptResetVertexMetadataWriter struct {
-	graphstore.Writer
-	puts int
-}
-
-func (w *corruptResetVertexMetadataWriter) Put(key, value []byte) {
-	w.puts++
-	if w.puts == 2 { // PutVertex writes primary bytes followed by metadata.
-		value = nil
-	}
-	w.Writer.Put(key, value)
 }

@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -10,7 +11,8 @@ import (
 )
 
 // WriteStorageGeneration writes a complete graph to an unpublished generation.
-// The caller also stages its service records and decides when to publish.
+// The caller excludes concurrent publication, stages its service records and
+// decides when to publish.
 // Space used for encoding is bounded by a chunk plus the current row.
 func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation) error {
 	c.mu.Lock()
@@ -34,33 +36,19 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 	chunk := target.NewBatch(ctx, 512, 4<<20)
 	g := target.ID()
 	now := c.applicationTime()
+	absence := c.pendingVertexAbsenceLocked()
+	if absence != nil {
+		if err := absence.checkPinned(ctx, source); err != nil {
+			return err
+		}
+	}
 	c.migrateExpiredVertexHLCToBarriersLocked(now, source)
 	if err := c.StorageError(); err != nil {
 		return err
 	}
-	c.vertices.RangeResidentAt(now, func(key S, value T, expiry time.Time, cold bool) bool {
-		if err := ctx.Err(); err != nil {
-			chunk.Check(err)
-			return false
-		}
-		var vertex graphstore.Vertex[T]
-		if cold {
-			if source == nil {
-				chunk.Check(graphstore.ErrInvalidRow)
-				return false
-			}
-			var err error
-			vertex, err = c.storage.readColdVertex(source.Snapshot, source.Generation, key, expiry)
-			if err != nil {
-				chunk.Check(c.storage.fence(err))
-				return false
-			}
-		} else {
-			vertex = graphstore.Vertex[T]{Value: value, Expiration: expiry, HLC: c.vertexHLC[key]}
-		}
-		chunk.Check(rows.PutVertex(chunk, g, key, vertex))
-		return chunk.Err() == nil
-	})
+	if err := c.writeStorageGenerationVertices(ctx, rows, chunk, source, now); err != nil {
+		return err
+	}
 	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
 		if chunk.Err() != nil {
 			return false
@@ -141,6 +129,61 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 		return err
 	}
 	return target.BuildTopologyStats(ctx)
+}
+
+func (c *GraphCache[S, T]) writeStorageGenerationVertices(ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView, now time.Time) error {
+	liveCold := 0
+	c.vertices.RangeResidentAt(now, func(key S, value T, expiry time.Time, cold bool) bool {
+		if err := ctx.Err(); err != nil {
+			chunk.Check(err)
+			return false
+		}
+		if cold {
+			liveCold++
+		} else {
+			vertex := graphstore.Vertex[T]{Value: value, Expiration: expiry, HLC: c.vertexHLC[key]}
+			chunk.Check(rows.PutVertex(chunk, chunk.ID(), key, vertex))
+		}
+		return chunk.Err() == nil
+	})
+	if err := chunk.Err(); err != nil || liveCold == 0 {
+		return err
+	}
+	if source == nil {
+		return graphstore.ErrInvalidRow
+	}
+
+	// A missing slot can be an applied Delete, even without a floor.
+	// Warm replacements and new Vertices were written above.
+	selectCold := func(key S) bool {
+		_, expiry, present, cold := c.vertices.PeekResident(key)
+		return present && cold && !c.pendingVertexAbsenceLocked().owns(key) && cache.IsLiveAt(expiry, now)
+	}
+	copiedCold := 0
+	for raw, err := range c.storage.rows.VerifiedVertexBytesMatching(ctx, source.Snapshot, source.Generation, selectCold) {
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		_, expiry, _, _ := c.vertices.PeekResident(raw.Key)
+		if !raw.Vertex.Expiration.Equal(expiry) {
+			return c.storage.fence(fmt.Errorf("%w: cold Vertex deadline changed", graphstore.ErrInvalidRow))
+		}
+		vertex, err := c.storage.rows.DecodeVertexBytes(raw.Key, raw.Vertex)
+		if err != nil {
+			return c.storage.fence(err)
+		}
+		chunk.Check(rows.PutVertex(chunk, chunk.ID(), raw.Key, vertex))
+		if err := chunk.Err(); err != nil {
+			return err
+		}
+		copiedCold++
+	}
+	// The verified scan emits each physical key once, and the key codec is
+	// reversible. Counting the matched cold slots also catches missing rows.
+	if copiedCold != liveCold {
+		return c.storage.fence(fmt.Errorf("%w: missing committed row for a live cold Vertex", graphstore.ErrInvalidRow))
+	}
+	return ctx.Err()
 }
 
 // streamColdEdge copies a pinned bucket one Source at a time. The destination

@@ -234,7 +234,8 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 		_, tombstoneEdited := c.vertexTombstoneEdits[key]
 		_, tombstoneRetained := c.vertexTombstoneRetention[key]
 		tombstoneNeedsCut := c.readsSettledVertexTombstones() && tombstoneRetained && !tombstoneEdited
-		if cut == nil && (cold || tombstoneNeedsCut || c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 && !barrierEdited) {
+		ownedAbsence := !present && c.pendingVertexAbsenceLocked().owns(key)
+		if cut == nil && (cold || ownedAbsence || tombstoneNeedsCut || c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 && !barrierEdited) {
 			cut, err = c.storage.read()
 			if err != nil {
 				return nil, c.storage.fence(err)
@@ -252,6 +253,12 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 // appliedVertexPreimageLocked resolves the graph under the mutation lock. A
 // cold payload stamp and an untouched D3 both come from the borrowed cut.
 func (c *GraphCache[S, T]) appliedVertexPreimageLocked(cut *graphstore.ReadView, key S, expiration time.Time, present, cold bool) (storedVertexBefore, error) {
+	if owner := c.pendingVertexAbsenceLocked(); !present && owner.owns(key) {
+		if cut == nil || cut.Database() != owner.storage.db || cut.Lineage() != owner.lineage {
+			return storedVertexBefore{}, graphstore.ErrGenerationChanged
+		}
+		return storedVertexBefore{tombstone: owner.before[key].preimage.tombstone}, nil
+	}
 	barrier, err := c.appliedVertexBarrierFromCutLocked(cut, key)
 	if err != nil {
 		return storedVertexBefore{}, err

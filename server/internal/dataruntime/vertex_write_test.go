@@ -149,6 +149,227 @@ func newStagedGraphFirstVertexRuntime(t testing.TB, dir string) (*ServingRuntime
 	return rt, rt.Executor()
 }
 
+type queuedFloorFreeDeleteMetrics struct {
+	noopHotPathMetrics
+	started chan struct{}
+}
+
+func (m queuedFloorFreeDeleteMetrics) OnBatch(op string, _ int) {
+	if op == "DeleteVertices" {
+		close(m.started)
+	}
+}
+
+func TestFloorFreeVertexDeleteCanceledBeforePublicationAdmission(t *testing.T) {
+	runtime, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	ctx := t.Context()
+	const key = "seed"
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+		t.Fatal(err)
+	}
+	seq := executor.LocalSeq(runtime.clock.NodeID())
+	before := executor.log.Len()
+	started := make(chan struct{})
+	executor.WithHotPathMetrics(queuedFloorFreeDeleteMetrics{started: started})
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	result := make(chan error, 1)
+	executor.replicationCutMu.Lock()
+	go func() {
+		_, err := executor.DeleteVertex(request, &pb.DeleteVertexRequest{Key: key})
+		result <- err
+	}()
+	// The operation has passed its initial context check, but cannot claim
+	// the publication cut until we release it.
+	<-started
+	cancel()
+	executor.replicationCutMu.Unlock()
+	if err := <-result; connect.CodeOf(err) != connect.CodeCanceled {
+		t.Errorf("queued Delete = %v, want Canceled", err)
+	}
+	if after := executor.LocalSeq(runtime.clock.NodeID()); after != seq || executor.log.Len() != before {
+		t.Errorf("canceled Delete advanced origin or relay: origin %d -> %d, relay %d -> %d", seq, after, before, executor.log.Len())
+	}
+	if got, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil || got.GetVertex().GetKey() != key {
+		t.Errorf("Vertex after canceled Delete = %v/%v", got, err)
+	}
+}
+
+func TestPendingLocalNoD4VertexDeleteKeepsPeerPutInRelayOrder(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	open := func() (*ServingRuntime, *Executor) {
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+		graph.RetainDanglingEdgeHistory()
+		return openTarpTestGraph(t, dir, 16, hlc.NodeID{1}, graph)
+	}
+	rt, initial := open()
+	const key = "same-key"
+	put := func(value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	}
+	if _, err := initial.PutVertex(ctx, &pb.PutVertexRequest{Vertex: put("seed")}); err != nil {
+		t.Fatal(err)
+	}
+	stage := rt.tarp.stage
+	rejected := errors.New("definite pre-publication Delete rejection")
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: rejected}
+	}
+	if _, err := initial.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: key}); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("injected Delete = %v", err)
+	}
+	pending := initial.pendingLocalMutation
+	if pending == nil || pending.mutation.GetTombstoneExpiration() != nil {
+		t.Fatalf("no-D4 Delete was not retained: %+v", pending)
+	}
+	effect := pending.walOp.(*graphDeleteEffectEnvelope)
+	if effect.vertexAbsence == nil {
+		t.Fatal("staged Delete did not retain its scoped absence")
+	}
+	if _, err := initial.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "blocked-retry"}}); connect.CodeOf(err) != connect.CodeUnavailable ||
+		initial.pendingLocalMutation != pending || initial.LocalSeq(rt.clock.NodeID()) != 1 {
+		t.Fatalf("repeated original WAL rejection changed pending ownership: %v", err)
+	}
+	rt.tarp.stage = stage
+	peer := hlc.NodeID{3}
+	remotePut := &pb.Mutation{
+		Origin: peer[:], Seq: 1, Hlc: newHLC(pending.mutation.GetHlc().GetWallNs()+1, peer),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: put("peer")}}},
+	}
+	if err := initial.ApplyMutation(ctx, remotePut); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("overlapping peer Put = %v, want Unavailable before application", err)
+	}
+	if queued := initial.pendingMutations[peer][1]; queued == nil || queued.applied || initial.LocalSeq(peer) != 0 {
+		t.Fatalf("overlapping peer Put changed its applied/durable state: %+v", queued)
+	}
+	if _, found := rt.graph.GetVertex(key); found {
+		t.Fatal("overlapping peer Put changed the applied Delete")
+	}
+	deletingPeer := hlc.NodeID{5}
+	remoteDelete := &pb.Mutation{
+		Origin: deletingPeer[:], Seq: 1, Hlc: newHLC(remotePut.GetHlc().GetWallNs(), deletingPeer),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertex{DeleteVertex: &pb.DeleteVertexRequest{Key: key}}},
+	}
+	if err := initial.ApplyMutation(ctx, remoteDelete); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("overlapping peer Delete = %v, want Unavailable until the owned preimage selects", err)
+	}
+	if queued := initial.pendingMutations[deletingPeer][1]; queued == nil || queued.applied || initial.LocalSeq(deletingPeer) != 0 {
+		t.Fatalf("overlapping peer Delete advanced its applied/durable state: %+v", queued)
+	}
+	edgeAddPeer, edgePutPeer, protectedPeer := hlc.NodeID{6}, hlc.NodeID{7}, hlc.NodeID{8}
+	add := func(origin hlc.NodeID, head string, protected bool) *pb.Mutation {
+		id := graphcache.ContribID{origin[0]}
+		return &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(remotePut.GetHlc().GetWallNs(), origin),
+			Op: &pb.MutationOp{NoEndpointCreation: protected, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+				Edge: &pb.Edge{Tail: key, Head: head, Weight: 2}, ContribId: id[:],
+			}}}}
+	}
+	implicitAdd := add(edgeAddPeer, "implicit-add", false)
+	implicitPut := &pb.Mutation{Origin: edgePutPeer[:], Seq: 1, Hlc: newHLC(remotePut.GetHlc().GetWallNs(), edgePutPeer),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{
+			Edge: &pb.Edge{Tail: "implicit-put", Head: key, Weight: 3},
+		}}}}
+	for _, mutation := range []*pb.Mutation{implicitAdd, implicitPut} {
+		origin := hlc.NodeID(mutation.GetOrigin())
+		if err := initial.ApplyMutation(ctx, mutation); connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("implicit mutation from %x = %v, want Unavailable", origin, err)
+		}
+		if queued := initial.pendingMutations[origin][1]; queued == nil || queued.applied || initial.LocalSeq(origin) != 0 {
+			t.Fatalf("implicit mutation changed the owned absence: %+v", queued)
+		}
+	}
+	if err := initial.ApplyMutation(ctx, add(protectedPeer, "protected", true)); err != nil || initial.LocalSeq(protectedPeer) != 1 {
+		t.Fatalf("endpoint-preserving Add could not publish: %v", err)
+	}
+	if _, found := rt.graph.GetVertex(key); found {
+		t.Fatal("Edge publication revived the applied absence")
+	}
+	other := hlc.NodeID{4}
+	disjoint := &pb.Mutation{
+		Origin: other[:], Seq: 1, Hlc: newHLC(remotePut.GetHlc().GetWallNs(), other),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "disjoint"}}}},
+	}
+	if err := initial.ApplyMutation(ctx, disjoint); err != nil || initial.LocalSeq(other) != 1 || initial.pendingLocalMutation != pending {
+		t.Fatalf("disjoint peer Put interrupted the original owner: %v", err)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		stored, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+		if err != nil || !found || stored.Value.GetString_() != "seed" {
+			t.Fatalf("unrelated append advanced the pending physical Delete: %+v/%t/%v", stored, found, err)
+		}
+		protected := graphstore.EdgeKey[string]{Tail: key, Head: "protected"}
+		if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, protected); err != nil || !found {
+			t.Fatalf("protected Add did not select its own Edge: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := initial.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "independent"}}); err != nil {
+		t.Fatalf("local exact repair: %v", err)
+	}
+	if pending := initial.pendingLocalMutation; pending != nil || initial.LocalSeq(peer) != 0 {
+		t.Fatalf("original Delete repair did not clear its own pending state: %+v", pending)
+	}
+	if _, err := initial.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("original Delete did not select physical absence: %v", err)
+	}
+	if err := initial.ApplyMutation(ctx, remoteDelete); err != nil || initial.LocalSeq(deletingPeer) != 1 {
+		t.Fatalf("peer Delete after original Delete selected = %v", err)
+	}
+	if err := initial.ApplyMutation(ctx, remotePut); err != nil || initial.LocalSeq(peer) != 1 {
+		t.Fatalf("peer Put after original Delete selected = %v", err)
+	}
+	for _, mutation := range []*pb.Mutation{implicitAdd, implicitPut} {
+		if err := initial.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatalf("implicit Edge retry after original Delete selected = %v", err)
+		}
+	}
+	followerGraph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+	followerGraph.RetainDanglingEdgeHistory()
+	_, follower := openTarpTestGraph(t, t.TempDir(), 16, hlc.NodeID{9}, followerGraph)
+	var relayOrder []string
+	if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+		mutation, ok := graphMutationFromLog(entry.Op)
+		if !ok {
+			t.Fatalf("missing relay mutation at position %d", entry.Seq)
+		}
+		if mutation.GetOp().GetDeleteVertices() != nil {
+			relayOrder = append(relayOrder, "delete")
+		} else if mutation.GetOrigin()[0] == deletingPeer[0] {
+			relayOrder = append(relayOrder, "peer delete")
+		} else if mutation.GetOrigin()[0] == peer[0] {
+			relayOrder = append(relayOrder, "peer")
+		}
+		return follower.ApplyMutation(ctx, mutation)
+	}); err != nil {
+		t.Fatalf("ordered follower replay: %v", err)
+	}
+	if !slices.Equal(relayOrder, []string{"delete", "peer delete", "peer"}) {
+		t.Fatalf("relay overlap order = %v", relayOrder)
+	}
+	if found, err := follower.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil || found.GetVertex().GetString_() != "peer" {
+		t.Fatalf("follower's relayed result = %v/%v", found, err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, reopened := open()
+	if found, err := reopened.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil || found.GetVertex().GetString_() != "peer" || reopened.LocalSeq(peer) != 1 {
+		t.Fatalf("reopened graph did not match the relayed result: %v/%v", found, err)
+	}
+}
+
 func TestStagedGraphFirstVertexRepairWithNewerPendingPeer(t *testing.T) {
 	t.Run("LocalRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, false, time.Time{}, false, false) })
 	t.Run("PeerRepairsFirst", func(t *testing.T) { checkExactVertexPutRepair(t, true, time.Time{}, false, false) })

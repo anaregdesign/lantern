@@ -195,29 +195,48 @@ func TestCurrentRegistrationConcurrentSameIdentity(t *testing.T) {
 		}
 	}
 	type completed struct {
+		origin int
 		result CurrentChangeResult
 		err    error
 	}
-	done := make(chan completed, 2)
+	done := make(chan completed, len(authorities))
 	ctx := s3aTestContext(t)
 	for i := range authorities {
 		go func() {
 			r, err := authorities[i].ApplyRegistration(ctx, proofs[i], producers[i])
-			done <- completed{r, err}
+			done <- completed{origin: i, result: r, err: err}
 		}()
 	}
-	applied := 0
+	var returned [2]completed
 	for range authorities {
 		got := <-done
-		if got.result.Original != nil && got.result.Original.Disposition() == S1Applied {
-			applied++
-		} else if got.err == nil && got.result.Original == nil {
-			t.Fatal("concurrent registration reported an empty success")
+		returned[got.origin] = got
+		if got.err == nil && got.result.Original == nil {
+			t.Fatalf("origin %d reported an empty registration success at %s", got.origin+1, got.result.Progress)
 		}
 	}
 	registrationTestRenew(t, owners)
+	// A caller can finish waiting before its local view catches up. Read
+	// the two exact reviewed originals once the fixture has converged.
+	var observed [2]CurrentChangeResult
+	applied := 0
+	for i, authority := range authorities {
+		review := proofs[i].Review()
+		status, err := authority.Inspect(t.Context(), review.Profile, review.ID, review.Operation.Digest())
+		if err != nil {
+			t.Fatalf("origin %d inspect after convergence: %v (apply progress %s, error %v)", i+1, err, returned[i].result.Progress, returned[i].err)
+		}
+		observed[i] = status
+		if status.Original != nil && status.Original.Disposition() == S1Applied {
+			applied++
+		}
+	}
 	if applied != 1 {
-		t.Fatal("same reviewed cut must install exactly one registration", applied)
+		for i, got := range returned {
+			t.Logf("origin %d apply progress=%s returned-original=%t err=%v, converged progress=%s durable-original=%t",
+				i+1, got.result.Progress, got.result.Original != nil, got.err, observed[i].Progress, observed[i].Original != nil)
+		}
+		t.Fatalf("same reviewed cut installed %d successful registration originals, want one", applied)
 	}
 	for _, owner := range owners {
 		image := owner.network.kernel.replayState.projection.Image()
