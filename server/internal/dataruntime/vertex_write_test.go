@@ -234,6 +234,9 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time,
 	if !deadline.IsZero() {
 		local.Vertex.Expiration = timestamppb.New(deadline.Add(time.Hour))
 	}
+	if got, found := rt.graph.GetVertex(key); !found || got.GetString_() != "local" {
+		t.Fatalf("caller changed the pending Vertex: %v/%t", got, found)
+	}
 	origin := rt.clock.NodeID()
 	peer := hlc.NodeID{7}
 	remote := &pb.Mutation{
@@ -257,8 +260,8 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time,
 	if peerPending == nil {
 		t.Fatal("the peer Put was not queued")
 	}
-	if peerPut, ok := peerPending.walOp.(*graphPutEffectEnvelope); !ok || peerPut.ownedVertex == nil ||
-		!peerPut.ownedVertex.expiration.Equal(peerDeadline) {
+	if peerPut, ok := peerPending.walOp.(*graphPutEffectEnvelope); !ok || peerPut.ownedVertices == nil || len(peerPut.ownedVertices.items) != 1 ||
+		!peerPut.ownedVertices.items[0].expiration.Equal(peerDeadline) {
 		t.Fatal("the newer pending peer Put did not keep its own accepted postimage")
 	}
 	deleter := hlc.NodeID{8}
@@ -448,7 +451,7 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 			t.Fatal("the original accepted Put was not retained")
 		}
 		effect, ok := pending.walOp.(*graphPutEffectEnvelope)
-		if !ok || effect.ownedVertex == nil || !effect.ownedVertex.expiration.Equal(deadline) {
+		if !ok || effect.ownedVertices == nil || !effect.ownedVertices.items[0].expiration.Equal(deadline) {
 			t.Fatalf("the pending Put lost its absolute deadline: %+v", pending.walOp)
 		}
 		stamp := hlcFromProto(effect.Mutation.GetHlc())
@@ -691,6 +694,502 @@ func TestEqualHLCPeerVertexPutDefersBeforeApply(t *testing.T) {
 		reopened.LocalSeq(origin) != 1 || reopened.LocalSeq(peer) != 2 {
 		t.Fatalf("reopened equal-HLC Vertex = %v/%v, origins %d/%d", got, err, reopened.LocalSeq(origin), reopened.LocalSeq(peer))
 	}
+}
+
+func TestDirtyPeerVertexBatchRepairsIndividualPostimages(t *testing.T) {
+	for _, localFirst := range []bool{true, false} {
+		name := "PeerFirstWithNewerCommittedIndependentSlot"
+		if localFirst {
+			name = "LocalFirst"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			rt, executor := newStagedGraphFirstVertexRuntime(t, dir)
+			rt.graph.EnableSearchIndex(func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) }, strings.Compare)
+			rt.tarp.trackSearch = true
+			vertex := func(key, value string) *pb.Vertex {
+				return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+			}
+			if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex("independent", "seed")}); err != nil {
+				t.Fatal(err)
+			}
+			origin, peer, later := rt.clock.NodeID(), hlc.NodeID{7}, hlc.NodeID{8}
+			stage := rt.tarp.stage
+			reject := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject WAL after staging")}
+			rejectLocal, rejectPeer := true, true
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				if owned, ok := writer.(*storedVertexWALWrite); rejectLocal || rejectPeer && ok && owned.owner.stamp.NodeID == peer {
+					return reject
+				}
+				return nil
+			}
+			_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{IfAbsent: true, Vertex: vertex("shared", "localowner")})
+			rejectLocal = false
+			if !errors.Is(err, reject) || executor.pendingLocalMutation == nil {
+				t.Fatalf("initial local Put did not retain its owner: %v", err)
+			}
+			localStamp := hlcFromProto(executor.pendingLocalMutation.mutation.GetHlc())
+			peerStamp := newHLC(localStamp.WallNs, peer)
+			peerStamp.Logical = localStamp.Logical
+			batch := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: peerStamp, Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{
+				PutVertices: &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+					vertex("shared", "cobalt"), nil, vertex("independent", "vermilion"),
+					vertex("shared", "quartz"), vertex("new", "jade"),
+				}},
+			}}}
+			if err := executor.ApplyMutation(ctx, batch); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, reject) {
+				t.Fatalf("peer batch did not reach its own WAL: %v", err)
+			}
+			pending := executor.pendingMutations[peer][1]
+			if pending == nil || !pending.applied || !pending.faulted {
+				t.Fatalf("peer batch was not retained after application: %+v", pending)
+			}
+			effect, ok := pending.walOp.(*graphPutEffectEnvelope)
+			if !ok || effect.ownedVertices == nil || len(effect.ownedVertices.items) != 3 || !slices.Equal(effect.Accepted, []graphPutAcceptedEffect{
+				{Index: 0, Kind: graphPutEffectLive}, {Index: 2, Kind: graphPutEffectLive},
+				{Index: 3, Kind: graphPutEffectLive}, {Index: 4, Kind: graphPutEffectLive},
+			}) {
+				t.Fatalf("peer WAL evidence = %+v", pending.walOp)
+			}
+			if hits := rt.graph.SearchVertices("quartz", 10, ""); len(hits) != 1 || hits[0].ID != "shared" {
+				t.Fatalf("final duplicate missing from applied Search: %+v", hits)
+			}
+			if hits := rt.graph.SearchVertices("cobalt", 10, ""); len(hits) != 0 {
+				t.Fatalf("overwritten duplicate leaked into applied Search: %+v", hits)
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			laterStamp := newHLC(localStamp.WallNs, later)
+			laterStamp.Logical = localStamp.Logical
+			check := func(shared string, sharedStamp hlc.Timestamp, independent string, independentStamp hlc.Timestamp, newKey bool, localSeq, peerSeq, laterSeq uint64) {
+				t.Helper()
+				if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+					for _, want := range []struct {
+						key, value string
+						stamp      hlc.Timestamp
+					}{{"shared", shared, sharedStamp}, {"independent", independent, independentStamp}, {"new", "jade", hlcFromProto(peerStamp)}} {
+						if want.key == "new" && !newKey {
+							want.value = ""
+						}
+						row, found, err := rows.GetVertex(snap, gen, want.key)
+						if err != nil || found != (want.value != "") || found && (row.Value.GetString_() != want.value || (want.stamp != (hlc.Timestamp{}) && row.HLC != want.stamp)) {
+							t.Fatalf("selected Vertex %q = %+v/%t/%v, want %q at %+v", want.key, row, found, err, want.value, want.stamp)
+						}
+					}
+					for _, want := range []struct {
+						origin hlc.NodeID
+						seq    uint64
+					}{{origin, localSeq}, {peer, peerSeq}, {later, laterSeq}} {
+						raw, err := snap.Get(tarpOriginKey(gen, want.origin))
+						if want.seq == 0 && errors.Is(err, tarp.ErrNotFound) {
+							continue
+						}
+						if err != nil {
+							return err
+						}
+						progress, err := readTarpOrigin(raw, want.origin)
+						if err != nil || progress.LastSeq != want.seq {
+							t.Fatalf("durable origin %x = %d/%v, want %d", want.origin, progress.LastSeq, err, want.seq)
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check("", hlc.Timestamp{}, "seed", hlc.Timestamp{}, false, 1, 0, 0)
+			repairLocal := func() {
+				t.Helper()
+				gate := executor.lockPublicationGate("test_vertex_repair", false)
+				defer gate.Unlock()
+				if err := executor.prepareLocalMutationLocked(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantIndependent, wantIndependentStamp, localSeq, laterSeq := "vermilion", hlcFromProto(peerStamp), uint64(1), uint64(0)
+			if localFirst {
+				repairLocal()
+				localSeq = 2
+				check("localowner", localStamp, "seed", hlc.Timestamp{}, false, localSeq, 0, 0)
+			} else {
+				newer := &pb.Mutation{Origin: later[:], Seq: 1, Hlc: laterStamp, Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{
+					PutVertex: &pb.PutVertexRequest{Vertex: vertex("independent", "laterpeer")},
+				}}}
+				if err := executor.ApplyMutation(ctx, newer); err != nil {
+					t.Fatalf("newer peer Put on one pending batch key: %v", err)
+				}
+				wantIndependent, wantIndependentStamp, laterSeq = "laterpeer", hlcFromProto(laterStamp), 1
+				check("", hlc.Timestamp{}, wantIndependent, wantIndependentStamp, false, 1, 0, laterSeq)
+			}
+			var searchBefore tarpSearchCut
+			if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				var err error
+				searchBefore, err = readTarpSearchCut(ctx, snap, gen)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			rejectPeer = false
+			if err := executor.ApplyMutation(ctx, batch); err != nil {
+				t.Fatalf("peer batch repair: %v", err)
+			}
+			check("quartz", hlcFromProto(peerStamp), wantIndependent, wantIndependentStamp, true, localSeq, 1, laterSeq)
+			if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				after, err := readTarpSearchCut(ctx, snap, gen)
+				if err != nil {
+					return err
+				}
+				var changed []string
+				if err := visitTarpSearchChanges(ctx, snap, gen, after, searchBefore.last, searchBefore.digest, 1024, 3, func(_ uint64, key string) error {
+					changed = append(changed, key)
+					return nil
+				}); err != nil {
+					return err
+				}
+				want := []string{"new", "shared"}
+				if localFirst {
+					want = []string{"independent", "new", "shared"}
+				}
+				if after.last != searchBefore.last+1 || !slices.Equal(changed, want) {
+					t.Fatalf("Search journal changed %v, want %v in one transaction", changed, want)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !localFirst {
+				repairLocal()
+			}
+			if executor.publicationFaultCount != 0 {
+				t.Fatalf("finished repairs left %d faults", executor.publicationFaultCount)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt, executor = newStagedGraphFirstVertexRuntime(t, dir)
+			check("quartz", hlcFromProto(peerStamp), wantIndependent, wantIndependentStamp, true, 2, 1, laterSeq)
+			got, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "shared"})
+			if err != nil || got.GetVertex().GetString_() != "quartz" || executor.LocalSeq(origin) != 2 ||
+				executor.LocalSeq(peer) != 1 || executor.LocalSeq(later) != laterSeq {
+				t.Fatalf("reopened Vertex and origins: %v/%v, %d/%d/%d", got, err, executor.LocalSeq(origin), executor.LocalSeq(peer), executor.LocalSeq(later))
+			}
+		})
+	}
+}
+
+func TestDirtyPeerVertexBatchDefersUnsupportedPreimages(t *testing.T) {
+	for _, barrier := range []bool{false, true} {
+		name := "GenericPendingEdgeEndpoint"
+		if barrier {
+			name = "AcceptedBarrier"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			rt, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+			const shared, disjoint = "shared", "disjoint"
+			vertex := func(key, value string) *pb.Vertex {
+				return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+			}
+			if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(disjoint, "original")}); err != nil {
+				t.Fatal(err)
+			}
+			stage := rt.tarp.stage
+			reject := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject original WAL")}
+			rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				return reject
+			}
+			_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{IfAbsent: true, Vertex: vertex(shared, "localowner")})
+			if !errors.Is(err, reject) || executor.pendingLocalMutation == nil {
+				t.Fatalf("original local Put = %v", err)
+			}
+			localStamp := hlcFromProto(executor.pendingLocalMutation.mutation.GetHlc())
+			peer, edgeOrigin := hlc.NodeID{7}, hlc.NodeID{8}
+			stamp := newHLC(localStamp.WallNs, peer)
+			stamp.Logical = localStamp.Logical
+			var edge *pb.Mutation
+			if !barrier {
+				edge = &pb.Mutation{Origin: edgeOrigin[:], Seq: 1, Hlc: newHLC(stamp.WallNs, edgeOrigin), Op: &pb.MutationOp{Op: &pb.MutationOp_PutEdge{
+					PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: disjoint, Head: "endpoint", Weight: 2}},
+				}}}
+				if err := executor.ApplyMutation(ctx, edge); !errors.Is(err, reject) {
+					t.Fatalf("generic endpoint writer did not reach WAL: %v", err)
+				}
+				pending := executor.pendingMutations[edgeOrigin][1]
+				if pending == nil || !pending.applied || !pending.faulted {
+					t.Fatalf("generic endpoint writer did not remain applied: %+v", pending)
+				}
+			}
+			rt.tarp.stage = stage
+			batch := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: stamp, Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{
+				PutVertices: &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex(shared, "peer"), vertex(disjoint, "replacement")}},
+			}}}
+			if barrier {
+				batch.Op.Op = &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: []*pb.ReplicatedPutVertex{
+					{Outcome: &pb.ReplicatedPutVertex_Live{Live: vertex(shared, "peer")}},
+					{Outcome: &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: disjoint}}},
+				}}}
+			}
+			faults := executor.publicationFaultCount
+			err = executor.ApplyMutation(ctx, batch)
+			pending := executor.pendingMutations[peer][1]
+			if connect.CodeOf(err) != connect.CodeUnavailable || pending == nil || pending.applied || pending.walOp != nil || pending.faulted ||
+				executor.LocalSeq(peer) != 0 || executor.publicationFaultCount != faults {
+				t.Fatalf("ineligible batch changed publication: %v, %+v", err, pending)
+			}
+			for key, want := range map[string]string{shared: "localowner", disjoint: "original"} {
+				if got, found := rt.graph.GetVertex(key); !found || got.GetString_() != want {
+					t.Fatalf("ineligible batch changed %q: %v/%t", key, got, found)
+				}
+			}
+			if barrier {
+				gate := executor.lockPublicationGate("test_vertex_repair", false)
+				err := executor.prepareLocalMutationLocked()
+				gate.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err := executor.ApplyMutation(ctx, edge); err != nil {
+				t.Fatal(err)
+			}
+			if err := executor.ApplyMutation(ctx, batch); err != nil || executor.LocalSeq(peer) != 1 {
+				t.Fatalf("retry after blocking owner repaired = %v, progress %d", err, executor.LocalSeq(peer))
+			}
+			if barrier {
+				if got, found := rt.graph.GetVertex(disjoint); found {
+					t.Fatalf("ordinary retry did not apply barrier: %v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestOwnedPeerVertexBarrierRepairsEitherOrder(t *testing.T) {
+	t.Run("EarlierPutRepairsFirst", func(t *testing.T) { checkOwnedPeerVertexBarrier(t, true) })
+	t.Run("BarrierRepairsFirst", func(t *testing.T) { checkOwnedPeerVertexBarrier(t, false) })
+}
+
+type ownedPeerVertexBarrierTest struct {
+	t           *testing.T
+	runtime     *ServingRuntime
+	executor    *Executor
+	rows        *graphstore.Rows[string, *pb.Vertex]
+	old         *graphstore.ReadView
+	before      tarpSearchCut
+	local, peer hlc.NodeID
+	localSeq    uint64
+	localStamp  hlc.Timestamp
+	barrier     *pb.Mutation
+}
+
+const ownedBarrierKey = "barrier-witness"
+
+func ownedBarrierTestVertex(key, value string) *pb.Vertex {
+	return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+}
+
+func newOwnedPeerVertexBarrierTest(t *testing.T, dir string) *ownedPeerVertexBarrierTest {
+	t.Helper()
+	ctx := t.Context()
+	rt, executor := newStagedGraphFirstVertexRuntime(t, dir)
+	rt.graph.EnableSearchIndex(func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) }, strings.Compare)
+	rt.tarp.trackSearch = true
+	seed := []*pb.Vertex{ownedBarrierTestVertex(ownedBarrierKey, "jasper"), ownedBarrierTestVertex("anchor", "granite")}
+	if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: seed}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: ownedBarrierKey, Head: "anchor", Weight: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	f := &ownedPeerVertexBarrierTest{t: t, runtime: rt, executor: executor, local: rt.clock.NodeID(), peer: hlc.NodeID{7}}
+	f.localSeq = executor.LocalSeq(f.local)
+	var err error
+	f.rows, err = diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.old, err = rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.old.Close() })
+	f.before, err = readTarpSearchCut(ctx, f.old.Snapshot, f.old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := rt.tarp.stage
+	defer func() { rt.tarp.stage = stage }()
+	reject := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject exact Vertex WAL")}
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		return reject
+	}
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: ownedBarrierTestVertex(ownedBarrierKey, "cobalt")}); !errors.Is(err, reject) || executor.pendingLocalMutation == nil {
+		t.Fatalf("original Put did not retain its owner: %v", err)
+	}
+	f.localStamp = hlcFromProto(executor.pendingLocalMutation.mutation.GetHlc())
+	stamp := newHLC(f.localStamp.WallNs, f.peer)
+	stamp.Logical = f.localStamp.Logical
+	f.barrier = &pb.Mutation{Origin: f.peer[:], Seq: 1, Hlc: stamp, Op: &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{
+		ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: []*pb.ReplicatedPutVertex{
+			{Outcome: &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: ownedBarrierKey}}},
+		}},
+	}}}
+	if err := executor.ApplyMutation(ctx, f.barrier); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, reject) {
+		t.Fatalf("barrier did not reach its own WAL: %v", err)
+	}
+	if pending := executor.pendingMutations[f.peer][1]; pending == nil || !pending.applied || !pending.faulted {
+		t.Fatalf("barrier did not retain its owned applied effect: %+v", pending)
+	}
+	return f
+}
+
+func (f *ownedPeerVertexBarrierTest) checkRows(gen uint64, snap *tarp.Snapshot, value string, stamp, floorStamp hlc.Timestamp) {
+	f.t.Helper()
+	stored, found, err := f.rows.GetVertex(snap, gen, ownedBarrierKey)
+	if err != nil || found != (value != "") || found && (stored.Value.GetString_() != value || stamp != (hlc.Timestamp{}) && stored.HLC != stamp) {
+		f.t.Fatalf("selected Vertex = %+v/%t/%v, want %q at %+v", stored, found, err, value, stamp)
+	}
+	floor, found, err := f.rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: ownedBarrierKey})
+	if err != nil || found != (floorStamp != (hlc.Timestamp{})) || found && (floor.HLC != floorStamp || !floor.Expiration.IsZero()) {
+		f.t.Fatalf("selected barrier = %+v/%t/%v, want %+v", floor, found, err, floorStamp)
+	}
+	if _, found, err := f.rows.GetEdge(snap, gen, graphstore.EdgeKey[string]{Tail: ownedBarrierKey, Head: "anchor"}); err != nil || !found {
+		f.t.Fatalf("barrier changed incident Edge row: %v/%v", found, err)
+	}
+}
+
+func (f *ownedPeerVertexBarrierTest) check(value string, stamp, floor hlc.Timestamp, localSeq, peerSeq uint64) {
+	f.t.Helper()
+	if err := f.runtime.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		f.checkRows(gen, snap, value, stamp, floor)
+		for _, want := range []struct {
+			id  hlc.NodeID
+			seq uint64
+		}{{f.local, localSeq}, {f.peer, peerSeq}} {
+			raw, err := snap.Get(tarpOriginKey(gen, want.id))
+			if want.seq == 0 && errors.Is(err, tarp.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			cursor, err := readTarpOrigin(raw, want.id)
+			if err != nil || cursor.LastSeq != want.seq {
+				f.t.Fatalf("durable origin %x = %d/%v, want %d", want.id, cursor.LastSeq, err, want.seq)
+			}
+		}
+		return nil
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *ownedPeerVertexBarrierTest) repairLocal() {
+	f.t.Helper()
+	gate := f.executor.lockPublicationGate("test_vertex_repair", false)
+	defer gate.Unlock()
+	if err := f.executor.prepareLocalMutationLocked(); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *ownedPeerVertexBarrierTest) checkSearchChangeCount(changes uint64) {
+	f.t.Helper()
+	if err := f.runtime.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		after, err := readTarpSearchCut(f.t.Context(), snap, gen)
+		if err == nil && after.last != f.before.last+changes {
+			f.t.Fatalf("Search source sequence = %d, want %d", after.last, f.before.last+changes)
+		}
+		return err
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func checkOwnedPeerVertexBarrier(t *testing.T, localFirst bool) {
+	t.Helper()
+	ctx := t.Context()
+	dir := t.TempDir()
+	f := newOwnedPeerVertexBarrierTest(t, dir)
+	if v, found := f.runtime.graph.GetVertex(ownedBarrierKey); found || len(f.runtime.graph.SearchVertices("cobalt", 10, ownedBarrierKey)) != 0 {
+		t.Fatalf("applied barrier left Vertex or Search membership: %v/%t", v, found)
+	}
+	f.check("jasper", hlc.Timestamp{}, hlc.Timestamp{}, f.localSeq, 0)
+	changes := uint64(1)
+	if localFirst {
+		f.repairLocal()
+		f.check("cobalt", f.localStamp, hlc.Timestamp{}, f.localSeq+1, 0)
+		changes++
+	}
+	later := hlc.NodeID{8}
+	stamp := f.barrier.GetHlc()
+	laterStamp := newHLC(stamp.GetWallNs(), later)
+	laterStamp.Logical = stamp.GetLogical()
+	next := ownedBarrierTestPeerPut(later, 1, laterStamp, "quartz")
+	if err := f.executor.ApplyMutation(ctx, next); connect.CodeOf(err) != connect.CodeUnavailable || f.executor.LocalSeq(later) != 0 {
+		t.Fatalf("write crossed unresolved barrier ownership: %v", err)
+	}
+	if err := f.executor.ApplyMutation(ctx, f.barrier); err != nil {
+		t.Fatalf("barrier repair: %v", err)
+	}
+	floor := hlcFromProto(stamp)
+	if !localFirst {
+		f.check("", hlc.Timestamp{}, floor, f.localSeq, 1)
+		if err := f.executor.ApplyMutation(ctx, next); connect.CodeOf(err) != connect.CodeUnavailable || f.executor.LocalSeq(later) != 0 {
+			t.Fatalf("write crossed selected barrier with older owner still pending: %v", err)
+		}
+		f.repairLocal()
+	}
+	f.check("", hlc.Timestamp{}, floor, f.localSeq+1, 1)
+	f.checkSearchChangeCount(changes)
+	f.checkRows(f.old.Generation, f.old.Snapshot, "jasper", hlc.Timestamp{}, hlc.Timestamp{})
+	if err := f.old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.runtime, f.executor = newStagedGraphFirstVertexRuntime(t, dir)
+	f.check("", hlc.Timestamp{}, floor, f.localSeq+1, 1)
+	f.checkOrdinaryWrites(next)
+}
+
+func ownedBarrierTestPeerPut(actor hlc.NodeID, seq uint64, stamp *pb.HLCTimestamp, value string) *pb.Mutation {
+	return &pb.Mutation{Origin: actor[:], Seq: seq, Hlc: stamp, Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{
+		PutVertex: &pb.PutVertexRequest{Vertex: ownedBarrierTestVertex(ownedBarrierKey, value)},
+	}}}
+}
+
+func (f *ownedPeerVertexBarrierTest) checkOrdinaryWrites(next *pb.Mutation) {
+	f.t.Helper()
+	ctx := f.t.Context()
+	stamp := f.barrier.GetHlc()
+	if _, err := f.executor.GetVertex(ctx, &pb.GetVertexRequest{Key: ownedBarrierKey}); connect.CodeOf(err) != connect.CodeNotFound {
+		f.t.Fatalf("reopened selected barrier did not hide payload: %v", err)
+	}
+	older := hlc.NodeID{6}
+	olderStamp := newHLC(stamp.GetWallNs(), older)
+	olderStamp.Logical = stamp.GetLogical()
+	if err := f.executor.ApplyMutation(ctx, ownedBarrierTestPeerPut(older, 1, olderStamp, "obsolete")); err != nil || f.executor.LocalSeq(older) != 1 {
+		f.t.Fatalf("ordinary older Put did not publish its no-op: %v", err)
+	}
+	f.check("", hlc.Timestamp{}, hlcFromProto(stamp), f.localSeq+1, 1)
+	if err := f.executor.ApplyMutation(ctx, ownedBarrierTestPeerPut(f.peer, 2, stamp, "equal")); err != nil {
+		f.t.Fatalf("ordinary equal reset after both owners repaired: %v", err)
+	}
+	f.check("equal", hlcFromProto(stamp), hlc.Timestamp{}, f.localSeq+1, 2)
+	if err := f.executor.ApplyMutation(ctx, next); err != nil || f.executor.LocalSeq(hlc.NodeID(next.GetOrigin())) != 1 {
+		f.t.Fatalf("ordinary newer reset: %v", err)
+	}
+	f.check("quartz", hlcFromProto(next.GetHlc()), hlc.Timestamp{}, f.localSeq+1, 2)
 }
 
 type rejectedLocalGraphWrite struct{}

@@ -30,7 +30,7 @@ func (c *GraphCache[S, T]) PutVerticesFromCommittedCut(ctx context.Context, item
 		_, _, err := c.putVerticesIfAbsentChecked(items, ts, true, nil, outcomes, readBefore, admission)
 		return outcomes, err
 	}
-	_, err := c.putVerticesWithExpirationHLC(items, ts, checkedVertexPutHLC, outcomes, readBefore, admission)
+	_, err := c.putVerticesWithExpirationHLC(items, ts, checkedVertexPutHLC, outcomes, readBefore, admission, nil)
 	return outcomes, err
 }
 
@@ -39,7 +39,7 @@ func (c *GraphCache[S, T]) PutVerticesFromCommittedCut(ctx context.Context, item
 // search behavior. It requires the same clean write cut as a local Put.
 func (c *GraphCache[S, T]) ApplyVertexPutsFromCommittedCut(ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	_, err := c.putVerticesWithExpirationHLC(items, ts, replicatedVertexPutHLC, outcomes, c.vertexPreimageReader(ctx, vertexItemKeys(items)), nil)
+	_, err := c.putVerticesWithExpirationHLC(items, ts, replicatedVertexPutHLC, outcomes, c.vertexPreimageReader(ctx, vertexItemKeys(items)), nil, nil)
 	return outcomes, err
 }
 
@@ -146,14 +146,100 @@ func (c *GraphCache[S, T]) vertexStateAtCut(key S, before map[S]storedVertexBefo
 	return c.vertexCausalStateLocked(key)
 }
 
-// CertifyStoredLiveVertexPut binds a graph-applied singleton Put to a
-// committed floor-free lineage after a definite rejection. The expiration
-// is the exact accepted deadline, which may already have elapsed. The serving
-// owner excludes other graph publications across the check. False leaves the
-// caller on its existing repair path.
-func (c *GraphCache[S, T]) CertifyStoredLiveVertexPut(ctx context.Context, key S, stamp hlc.Timestamp, expiration time.Time, matches func(T) bool) (uint64, bool, error) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+// StoredVertexPutWitness identifies the exact applied payload of a pending
+// WAL owner. A missing witness permits only a clean durable preimage.
+type StoredVertexPutWitness[T any] struct {
+	Stamp      hlc.Timestamp
+	Expiration time.Time
+	Matches    func(T) bool
+}
+
+// ErrStoredVertexPutPreimage reports that a live peer batch needs WAL owner
+// repair before its applied preimages can be proved. No item was applied.
+var ErrStoredVertexPutPreimage = errors.New("graphcache: unproved stored Vertex Put preimage")
+
+// ApplyStoredReplicatedVertexPuts certifies a live peer batch or an explicit
+// singleton permanent barrier against one committed lineage and its applied
+// WAL owners. The serving publisher serializes graph writes while the effects
+// await WAL append. The final indexes contain one accepted effect per key.
+func (c *GraphCache[S, T]) ApplyStoredReplicatedVertexPuts(ctx context.Context, items []VertexItem[S, T], stamp hlc.Timestamp, lineage uint64, owners map[S]StoredVertexPutWitness[T]) ([]PutOutcome, []int, error) {
+	outcomes := make([]PutOutcome, len(items))
+	mode := replicatedLiveVertexPutHLC
+	if len(items) == 1 && items[0].CausalBarrier {
+		mode = replicatedVertexPutHLC
+	}
+	var final []int
+	_, err := c.putVerticesWithExpirationHLC(items, stamp, mode, outcomes, nil, nil, func(indexes []int) error {
+		if err := c.certifyStoredVertexPutPreimagesLocked(ctx, items, indexes, stamp, lineage, owners); err != nil {
+			return err
+		}
+		final = indexes
+		return nil
+	})
+	return outcomes, final, err
+}
+
+func (c *GraphCache[S, T]) certifyStoredVertexPutPreimagesLocked(ctx context.Context, items []VertexItem[S, T], final []int, stamp hlc.Timestamp, lineage uint64, owners map[S]StoredVertexPutWitness[T]) (err error) {
+	if c.storage == nil || lineage == 0 {
+		return ErrStoredVertexPutPreimage
+	}
+	if err := c.StorageError(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	view, err := c.storage.read()
+	if err != nil {
+		return c.storage.fence(err)
+	}
+	defer func() {
+		if closeErr := view.Close(); closeErr != nil {
+			err = errors.Join(err, c.storage.fence(closeErr))
+		}
+	}()
+	if view.Lineage() != lineage {
+		return ErrStoredVertexPutPreimage
+	}
+	for _, i := range final {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key := items[i].Key
+		meta, present, err := c.storage.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+		if err != nil {
+			return c.storage.fence(err)
+		}
+		before, err := c.storage.readVertexFloors(view.Snapshot, view.Generation, key, storedVertexBefore{meta: meta, present: present})
+		if err != nil {
+			return c.storage.fence(err)
+		}
+		if before.barrier.HLC != (hlc.Timestamp{}) || before.tombstone.HLC != (hlc.Timestamp{}) ||
+			before.present && !before.meta.HLC.Less(stamp) || c.vertexHasFloorsLocked(key) {
+			return ErrStoredVertexPutPreimage
+		}
+		_, expiry, resident, cold := c.vertices.PeekResident(key)
+		watermark := c.vertexHLC[key]
+		if resident == before.present && (!resident || cold) && watermark == before.meta.HLC && expiry.Equal(before.meta.Expiration) {
+			continue
+		}
+		owner := owners[key]
+		if owner.Matches == nil || !owner.Stamp.Less(stamp) || owner.Stamp.Less(before.meta.HLC) ||
+			!c.matchesStoredLiveVertexPutLocked(key, owner.Stamp, owner.Expiration, owner.Matches) {
+			return ErrStoredVertexPutPreimage
+		}
+	}
+	return ctx.Err()
+}
+
+// OwnStoredLiveVertexPut binds a graph-applied singleton Put to a
+// committed floor-free lineage after a definite rejection. It replaces the
+// caller's applied value with its byte-identical immutable WAL value. The
+// exact accepted deadline may already have elapsed. The serving publisher
+// excludes other graph writes across this check.
+func (c *GraphCache[S, T]) OwnStoredLiveVertexPut(ctx context.Context, key S, stamp hlc.Timestamp, expiration time.Time, owned T, matches func(T) bool) (uint64, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if !c.matchesStoredLiveVertexPutLocked(key, stamp, expiration, matches) {
 		return 0, false, nil
 	}
@@ -179,6 +265,7 @@ func (c *GraphCache[S, T]) CertifyStoredLiveVertexPut(ctx context.Context, key S
 		before.present && !before.meta.HLC.Less(stamp) {
 		return 0, false, nil
 	}
+	c.vertices.PutWithExpiration(key, owned, expiration)
 	return view.Lineage(), true, nil
 }
 

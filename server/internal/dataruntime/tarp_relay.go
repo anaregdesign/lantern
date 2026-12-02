@@ -245,8 +245,8 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		}
 	}
 	var vertexWrite *storedVertexWALWrite
-	if effect, ok := entry.Op.(*graphPutEffectEnvelope); ok && effect != nil && effect.ownedVertex != nil {
-		vertexWrite = &storedVertexWALWrite{owner: effect.ownedVertex, db: r.db}
+	if effect, ok := entry.Op.(*graphPutEffectEnvelope); ok && effect != nil && effect.ownedVertices != nil {
+		vertexWrite = &storedVertexWALWrite{owner: effect.ownedVertices, db: r.db}
 		switch {
 		case staged == nil:
 			staged = vertexWrite
@@ -391,9 +391,10 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		case resetOwner != nil:
 			resetOwner.StoragePublished()
 		case vertexWrite != nil:
-			if vertexWrite.wrote {
+			for _, i := range vertexWrite.wrote {
 				owner := vertexWrite.owner
-				r.graph.StorageLiveVertexPutPublished(owner.vertex.GetKey(), owner.stamp, owner.expiration, owner.matches)
+				item := owner.items[i]
+				r.graph.StorageLiveVertexPutPublished(item.key, owner.stamp, item.expiration, item.matches)
 			}
 		case !appliedContributionDelete:
 			r.graph.StoragePublished(keys)

@@ -133,7 +133,7 @@ func (c *GraphCache[S, T]) migrateExpiredEdgeHLCToBarriersLocked(now time.Time) 
 	}
 	var hiddenBuckets []hidden
 	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
-		ts, reclaimable, err := w.reclamationStateAt(now)
+		ts, reclaimable, err := w.reclamationStateAt(now, c.edges.edgeReader(tail, head).load)
 		if err != nil {
 			// The reader fenced storage. Preserve this bucket for recovery.
 			return false

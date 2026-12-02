@@ -90,7 +90,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		}
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
 		before := c.edges.bucket(item.Tail, item.Head)
-		if created[key] || before != nil && before.hasLiveContributionAt(now) {
+		if created[key] || before != nil && before.hasLiveContributionAt(now, c.edges.edgeReader(key.Tail, key.Head).load) {
 			if replay {
 				return nil, errors.New("graphcache: accepted Create replay collided with a live Edge")
 			}
@@ -173,11 +173,11 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 	return tx, nil
 }
 
-func (w *weight) hasLiveContributionAt(now time.Time) bool {
+func (w *weight) hasLiveContributionAt(now time.Time, load weightReaderLoader) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.cold {
-		summary, err := w.coldSummaryLocked(now)
+		summary, err := w.coldSummaryLocked(now, load)
 		return err == nil && summary.Count > 0
 	}
 	for _, value := range w.values {

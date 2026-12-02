@@ -42,7 +42,7 @@ func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBase(ctx context.Context, ro
 }
 
 // CertifyColdVertexSnapshotBaseOverAdds preserves the cold proof apart from
-// supplied original Source-only owners in unchanged buckets.
+// supplied original Source owners and their certified bucket preimages.
 func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBaseOverAdds(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T]) (*ColdVertexSnapshotBase, error) {
 	if len(adds) == 0 {
 		return nil, nil
@@ -72,6 +72,11 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 		base.seedAdds = func(w graphstore.Writer, gen uint64, now time.Time) error {
 			for _, add := range adds {
 				key, row, _ := add.Source()
+				if add.CreatesBucket() {
+					if err := rows.PutEdge(w, gen, key, graphstore.Edge{}); err != nil {
+						return err
+					}
+				}
 				// An explicit Add has no causal floor of its own. Normalize
 				// its Source at the same cut as the committed rows and replay.
 				if cache.IsLiveAt(row.Source.Expiration, now) {

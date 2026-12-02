@@ -121,7 +121,7 @@ func (c *GraphCache[S, T]) GetEdgeDetails(keys []EdgeKey[S]) []EdgeDetail {
 		if !c.vertices.HasAt(entry.key.Tail, now) || !c.vertices.HasAt(entry.key.Head, now) {
 			continue
 		}
-		w, exp, ok := entry.weight.snapshotLockedAt(now)
+		w, exp, ok := entry.weight.snapshotLockedAt(now, c.edges.edgeReader(entry.key.Tail, entry.key.Head).load)
 		if ok {
 			entry.detail = EdgeDetail{Weight: w, Expiration: exp, Found: true}
 		}

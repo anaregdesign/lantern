@@ -232,7 +232,7 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 			if !c.queryEdgeVisible(view, t, head) || keep != nil && !keep(head) {
 				continue
 			}
-			sum, latest, nonZero := w.snapshotAt(now)
+			sum, latest, nonZero := w.snapshotAt(now, c.edges.edgeReader(t, head).load)
 			if !nonZero {
 				continue
 			}
@@ -565,7 +565,7 @@ func (c *GraphCache[S, T]) pprPushLocked(ctx context.Context, seed S, alpha, eps
 			if !ok || !c.vertices.HasAt(head, now) || !c.queryEdgeVisible(view, tail, head) || keep != nil && !keep(head) {
 				continue
 			}
-			sum, _, nonZero := w.snapshotAt(now)
+			sum, _, nonZero := w.snapshotAt(now, c.edges.edgeReader(tail, head).load)
 			if !nonZero {
 				continue
 			}
@@ -818,7 +818,7 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 				if !c.queryEdgeVisible(view, u, head) || keep != nil && !keep(head) && head != seed {
 					continue
 				}
-				sum, _, nonZero := w.snapshotAt(now)
+				sum, _, nonZero := w.snapshotAt(now, c.edges.edgeReader(u, head).load)
 				if !nonZero {
 					continue
 				}
@@ -884,7 +884,7 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 			if !c.vertices.HasAt(head, now) {
 				continue
 			}
-			sum, latest, nonZero := w.snapshotAt(now)
+			sum, latest, nonZero := w.snapshotAt(now, c.edges.edgeReader(v, head).load)
 			if !nonZero {
 				continue
 			}

@@ -1254,6 +1254,205 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	}
 }
 
+func TestTarpNativeSnapshotReconcilesCoveredNewProtectedEdge(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		finiteEndpoint bool
+		finiteSource   bool
+		sharedPending  bool
+	}{
+		{name: "Permanent"},
+		{name: "FiniteEndpoint", finiteEndpoint: true},
+		{name: "FiniteSource", finiteSource: true},
+		{name: "SharedPendingBucket", sharedPending: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			targetID, senderID, oracleID := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
+			seedID, ownerID, otherID := hlc.NodeID{4}, hlc.NodeID{5}, hlc.NodeID{6}
+			targetDir := t.TempDir()
+			open := func(dir string, id hlc.NodeID) (*ServingRuntime, *Executor) {
+				t.Helper()
+				graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+				runtime, err := OpenGraphDatabase(ctx, dir, id, graph, mutationlog.Options{Capacity: 8}, keyspace.Version)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = runtime.Close() })
+				return runtime, runtime.Executor()
+			}
+			target, receiver := open(targetDir, targetID)
+			sender, producer := open(t.TempDir(), senderID)
+			oracle, ordinaryReceiver := open(t.TempDir(), oracleID)
+			key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+			deadline := timestamppb.New(time.Now().Add(time.Hour))
+			tail := &pb.Vertex{Key: key.Tail}
+			if tc.finiteEndpoint {
+				tail.Expiration = deadline
+			}
+			stamp := target.clock.Now().WallNs
+			seed := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: seedID[:], Seq: 1, Hlc: newHLC(stamp, seedID),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{
+					Vertices: []*pb.Vertex{tail, {Key: key.Head}},
+				}}}}
+			add := func(origin hlc.NodeID, seqStamp int64, id graphcache.ContribID, weight float32) *pb.Mutation {
+				edge := &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: weight}
+				if tc.finiteSource {
+					edge.Expiration = deadline
+				}
+				return &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1, Hlc: newHLC(seqStamp, origin),
+					Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: edge, ContribId: id[:]}}}}
+			}
+			for _, e := range []*Executor{receiver, producer, ordinaryReceiver} {
+				if err := e.ApplyMutation(ctx, seed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old, err := target.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer old.Close()
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, _ := target.log.LastSeq()
+			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("test: rejected protected Add")}
+			pending := make(map[hlc.NodeID]*pendingMutation)
+			failAdd := func(m *pb.Mutation, weight float32) {
+				t.Helper()
+				restore := rejectStoredAddStage(t, target, graphcache.EdgeAddOutcomes{{Accepted: true, Effective: weight}}, rejected)
+				err := receiver.ApplyMutation(ctx, m)
+				restore()
+				if !errors.Is(err, rejected) {
+					t.Fatalf("protected Add = %v", err)
+				}
+				origin := hlc.NodeID(m.GetOrigin())
+				owner := receiver.pendingMutations[origin][1]
+				if owner == nil || !owner.applied || !owner.faulted {
+					t.Fatal("rejected Add lost its applied owner")
+				}
+				effect, ok := owner.walOp.(*graphAddEffectEnvelope)
+				if !ok || effect.ownedRows == nil || !proto.Equal(effect.GraphMutation(), m) ||
+					!slices.Equal(effect.AcceptedIndexes, []uint32{0}) {
+					t.Fatal("retained Add changed the original wire effect")
+				}
+				pending[origin] = owner
+				for _, e := range []*Executor{producer, ordinaryReceiver} {
+					if err := e.ApplyMutation(ctx, m); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			const wantWeight = 7
+			id := graphcache.ContribID{0xa1}
+			failAdd(add(ownerID, stamp+1, id, wantWeight), wantWeight)
+			if tc.sharedPending {
+				failAdd(add(otherID, stamp+2, graphcache.ContribID{0xb1}, 2), wantWeight+2)
+			}
+			checkUnselected := func() {
+				t.Helper()
+				if tip, _ := target.log.LastSeq(); tip != before || receiver.publicationFaultCount != len(pending) {
+					t.Fatalf("rejected Snapshot changed relay or faults: tip=%d, faults=%d", tip, receiver.publicationFaultCount)
+				}
+				for origin, owner := range pending {
+					if receiver.LocalSeq(origin) != 0 || receiver.pendingMutations[origin][1] != owner {
+						t.Fatal("rejected Snapshot released an original Add")
+					}
+				}
+				if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					if view.Generation != old.Generation || view.Revision != old.Revision {
+						t.Fatal("rejected Snapshot selected a generation")
+					}
+					return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sink := new(snapshotFrameSink)
+			if err := sender.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+				RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: keyspace.Version,
+			}, sink); err != nil {
+				t.Fatal(err)
+			}
+			scratch, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(scratch, 0700); err != nil {
+				t.Fatal(err)
+			}
+			probe := &initialSnapshotTargetProbe{Executor: receiver}
+			spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
+			native := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+			refuses := func(frames []*pb.SnapshotResponse) {
+				t.Helper()
+				_, err := native.Install(ctx, &initialSnapshotTestStream{frames: frames})
+				if connect.CodeOf(err) != connect.CodeFailedPrecondition || probe.installed ||
+					!strings.Contains(err.Error(), "mutation publication or Snapshot install requires repair") {
+					t.Fatalf("unproven new Edge Snapshot = %t/%v", probe.installed, err)
+				}
+				checkUnselected()
+			}
+			if tc.finiteEndpoint || tc.finiteSource || tc.sharedPending {
+				refuses(sink.frames)
+				return
+			}
+			wrong := make([]*pb.SnapshotResponse, 0, len(sink.frames))
+			for _, frame := range sink.frames {
+				copy := proto.CloneOf(frame)
+				for _, row := range copy.GetEdge().GetContributions() {
+					if bytes.Equal(row.GetContribId(), id[:]) {
+						row.Weight++
+					}
+				}
+				wrong = append(wrong, copy)
+			}
+			refuses(wrong)
+			if _, err := native.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
+				t.Fatalf("exact new Edge Snapshot = %t/%v", probe.installed, err)
+			}
+			if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, key); err != nil {
+				t.Fatalf("old pin changed during selection: %v", err)
+			}
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			ordinary := replication.NewGraphOnlySnapshotInstaller(ordinaryReceiver, oracle.graph, spool)
+			if _, err := ordinary.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil {
+				t.Fatal(err)
+			}
+			checkSelected := func(rt *ServingRuntime, e *Executor) {
+				t.Helper()
+				if e.LocalSeq(ownerID) != 1 || e.publicationFaultCount != 0 || e.pendingCount != 0 {
+					t.Fatal("selection did not acknowledge exactly the covered Add")
+				}
+				if weight, found := rt.graph.GetWeight(key.Tail, key.Head); !found || weight != wantWeight {
+					t.Fatalf("selected Edge weight = %g/%t", weight, found)
+				}
+				if err := rt.GraphStore().WithReadView(func(actual *graphstore.ReadView) error {
+					return oracle.GraphStore().WithReadView(func(expected *graphstore.ReadView) error {
+						equal, err := actual.Rows().EqualGraph(ctx, expected.Rows())
+						if err == nil && !equal {
+							t.Fatal("native Graph and topology differ from ordinary protected Add replay")
+						}
+						return err
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkSelected(target, receiver)
+			if err := target.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, reopenedExecutor := open(targetDir, targetID)
+			checkSelected(reopened, reopenedExecutor)
+		})
+	}
+}
+
 func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	t.Run("DistinctBuckets", func(t *testing.T) {
 		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "")

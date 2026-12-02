@@ -20,39 +20,71 @@ type weightReader interface {
 	values() ([]weightValue, error)
 }
 
+// weightReaderLoader binds an ordinary cold read to the exact typed keys
+// captured with the bucket. Only an edit journal retains a reader.
+type weightReaderLoader func() weightReader
+
+func (w *weight) sourceReader(load weightReaderLoader) weightReader {
+	if w.reader != nil {
+		return w.reader
+	}
+	if load == nil {
+		return nil
+	}
+	return load()
+}
+
 type storedEdgeReader[S comparable, T any] struct {
 	store *storageResidency[S, T]
 	key   graphstore.EdgeKey[S]
 }
 
+type edgeReaderBinding[S comparable] struct {
+	store any
+	load  func(EdgeKey[S]) weightReader
+}
+
+func (s *storageResidency[S, T]) bindEdgeReaders(edges *edgeCache[S]) {
+	edges.readerBinding.Store(&edgeReaderBinding[S]{
+		store: s,
+		load:  func(key EdgeKey[S]) weightReader { return &storedEdgeReader[S, T]{store: s, key: key} },
+	})
+}
+
+// edgeSourceLookup carries the typed lookup by value. Its load method can be
+// borrowed by a weight operation without allocating a closure per cached read.
+type edgeSourceLookup[S comparable] struct {
+	binding *edgeReaderBinding[S]
+	key     EdgeKey[S]
+}
+
+func (c *edgeCache[S]) edgeReader(tail, head S) edgeSourceLookup[S] {
+	return edgeSourceLookup[S]{binding: c.readerBinding.Load(), key: EdgeKey[S]{Tail: tail, Head: head}}
+}
+
+func (r edgeSourceLookup[S]) load() weightReader {
+	if r.binding == nil {
+		return nil
+	}
+	return r.binding.load(r.key)
+}
+
+func (s *storageResidency[S, T]) ownsEdgeReaders(edges *edgeCache[S]) bool {
+	binding := edges.readerBinding.Load()
+	return binding != nil && binding.store == s
+}
+
 // bindWeight installs a cold bucket descriptor after its exact contents have
 // been committed. Keep its Put floor, count and aggregate metadata, which
 // support causal checks and preflight budgets without loading a source.
-func (s *storageResidency[S, T]) bindWeight(key graphstore.EdgeKey[S], w *weight) {
+func bindWeight(w *weight) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	s.releaseWeightLocked(key, w)
+	w.releaseWeightLocked()
 }
 
-// A whole-state install can transfer a cold descriptor from a detached
-// projection. Its summary still describes the selected rows, but future
-// source reads and faults now belong to the serving store.
-func (s *storageResidency[S, T]) bindGenerationWeight(key graphstore.EdgeKey[S], w *weight) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if r, ok := w.reader.(*storedEdgeReader[S, T]); !ok || r.store != s || r.key != key {
-		w.reader = &storedEdgeReader[S, T]{store: s, key: key}
-	}
-	s.releaseWeightLocked(key, w)
-}
-
-func (s *storageResidency[S, T]) releaseWeightLocked(key graphstore.EdgeKey[S], w *weight) {
-	switch pending := w.reader.(type) {
-	case *pendingStoredEdgeReader[S, T]:
-		w.reader = pending.base
-	case *pendingStoredResetReader[S, T]:
-		w.reader = pending.base
-	}
+func (w *weight) releaseWeightLocked() {
+	w.reader = nil
 	w.changes = nil
 	if w.cold {
 		return
@@ -65,17 +97,17 @@ func (s *storageResidency[S, T]) releaseWeightLocked(key graphstore.EdgeKey[S], 
 	// The resident aggregate is authoritative until publication, including its exact float32 bits.
 	retained.Weight = w.fold.Weight
 	w.fold = retained
-	s.bindWeightLoader(key, w)
+	w.makeCold()
 }
 
 // projectStoredBucket installs the retained summary only. The durable planner
 // already computed the result on its pinned cut, independently of residency.
-func (s *storageResidency[S, T]) projectStoredBucket(key graphstore.EdgeKey[S], header graphstore.Edge, summary graph.EdgeSummary) *weight {
+func projectStoredBucket(header graphstore.Edge, summary graph.EdgeSummary) *weight {
 	if summary.Count == 0 {
 		return nil
 	}
 	bucket := newStoredWeight(header, summary)
-	s.bindWeightLoader(key, bucket)
+	bucket.makeCold()
 	return bucket
 }
 
@@ -84,12 +116,9 @@ func newStoredWeight(header graphstore.Edge, summary graph.EdgeSummary) *weight 
 }
 
 // Caller owns the bucket lock or a newly allocated, unpublished bucket.
-func (s *storageResidency[S, T]) bindWeightLoader(key graphstore.EdgeKey[S], w *weight) {
+func (w *weight) makeCold() {
 	w.cold = true
 	w.values = nil
-	if w.reader == nil {
-		w.reader = &storedEdgeReader[S, T]{store: s, key: key}
-	}
 }
 
 func (r *storedEdgeReader[S, T]) read(visit func(*graphstore.ReadView, graphstore.Edge) error) error {
@@ -293,11 +322,15 @@ func (r *pendingStoredEdgeReader[S, T]) resetFollowsSources(graphstore.Edge, hlc
 	return false, nil
 }
 
-func (w *weight) coldSummaryLocked(now time.Time) (graph.EdgeSummary, error) {
+func (w *weight) coldSummaryLocked(now time.Time, load weightReaderLoader) (graph.EdgeSummary, error) {
 	if !w.storedSummaryInvalid && (w.fold.Earliest.IsZero() || now.Before(w.fold.Earliest)) {
 		return w.fold, nil
 	}
-	return w.reader.summaryAt(now)
+	reader := w.sourceReader(load)
+	if reader == nil {
+		return graph.EdgeSummary{}, graphstore.ErrInvalidRow
+	}
+	return reader.summaryAt(now)
 }
 
 // beginEdit owns the retained rows and carries any already applied changes
@@ -312,30 +345,34 @@ func (w *weight) beginEdit(values []weightValue, now time.Time) {
 	w.flushLockedAt(now)
 }
 
-func (w *weight) editForResetLocked(ts hlc.Timestamp, now time.Time) bool {
+func (w *weight) editForResetLocked(ts hlc.Timestamp, now time.Time, load weightReaderLoader) bool {
 	// Small buckets are cheap to own. Keep their point-write journal and
 	// avoid paying for an additional order-index probe.
 	if !w.cold || w.fold.Count <= weightCompactMin {
-		return w.editLocked(now)
+		return w.editLocked(now, load)
 	}
 	header := graphstore.Edge{HLC: w.lastHLC, LastOrdinal: w.lastOrdinal}
-	follows, err := w.reader.resetFollowsSources(header, ts)
+	reader := w.sourceReader(load)
+	if reader == nil {
+		return false
+	}
+	follows, err := reader.resetFollowsSources(header, ts)
 	if err != nil {
 		return false
 	}
 	if !follows {
-		reader, ordered := w.reader.(interface {
+		reader, ordered := reader.(interface {
 			liveAddsAfterReset(graphstore.Edge, hlc.Timestamp, time.Time) ([]weightValue, bool, error)
 		})
 		if !ordered {
-			return w.editLocked(now)
+			return w.editLocked(now, load)
 		}
 		kept, verified, err := reader.liveAddsAfterReset(header, ts, now)
 		if err != nil {
 			return false
 		}
 		if !verified {
-			return w.editLocked(now)
+			return w.editLocked(now, load)
 		}
 		w.values = kept
 	}
@@ -345,11 +382,15 @@ func (w *weight) editForResetLocked(ts hlc.Timestamp, now time.Time) bool {
 	return true
 }
 
-func (w *weight) editLocked(now time.Time) bool {
+func (w *weight) editLocked(now time.Time, load weightReaderLoader) bool {
 	if !w.cold {
 		return true
 	}
-	values, err := w.reader.values()
+	reader := w.sourceReader(load)
+	if reader == nil {
+		return false
+	}
+	values, err := reader.values()
 	if err != nil {
 		return false
 	}

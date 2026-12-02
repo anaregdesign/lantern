@@ -43,14 +43,14 @@ type storedResetPlanner interface {
 
 // Caller owns w.mu. Small buckets and other journal types continue through
 // the existing resident path.
-func (w *weight) applyStoredResetLocked(reset storedReset, now time.Time) (handled, retained bool) {
+func (w *weight) applyStoredResetLocked(reset storedReset, now time.Time, load weightReaderLoader) (handled, retained bool) {
 	if !w.cold || reset.dropThrough == (hlc.Timestamp{}) || w.fold.Count <= weightCompactMin {
 		return false, false
 	}
 	if reset.hasReplacement && !cache.IsLiveAt(reset.replacement.expiration, now) {
 		return false, false
 	}
-	planner, ok := w.reader.(storedResetPlanner)
+	planner, ok := w.sourceReader(load).(storedResetPlanner)
 	if !ok {
 		return false, false
 	}

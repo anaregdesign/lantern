@@ -497,7 +497,7 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 						}
 					}
 					bucket := c.edges.bucket(key.Tail, key.Head)
-					if got, _, _ := bucket.snapshotAt(now); got != 25 {
+					if got, _, _ := bucket.snapshotAt(now, c.edges.edgeReader(key.Tail, key.Head).load); got != 25 {
 						t.Fatalf("declined Put changed the applied fold to %g", got)
 					}
 					resetOwner, err := apply(replacement.HLC)
@@ -516,7 +516,7 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 						if mode.op == resetWrite {
 							want += replacement.Weight
 						}
-						if got, _, live := bucket.snapshotAt(now); !live || got != want {
+						if got, _, live := bucket.snapshotAt(now, c.edges.edgeReader(key.Tail, key.Head).load); !live || got != want {
 							t.Fatalf("applied weight = %g/%t, want %g", got, live, want)
 						}
 						// Force a new cold fold after the committed survivor expires.
@@ -524,7 +524,7 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 						if mode.masksAdd {
 							wantAfterExpiry = 0
 						}
-						if got, _, live := bucket.snapshotAt(now.Add(6 * time.Second)); live == mode.masksAdd || got != wantAfterExpiry {
+						if got, _, live := bucket.snapshotAt(now.Add(6*time.Second), c.edges.edgeReader(key.Tail, key.Head).load); live == mode.masksAdd || got != wantAfterExpiry {
 							t.Fatalf("streaming applied weight after expiry = %g/%t", got, live)
 						}
 						if !bucket.cold || cap(bucket.values) != 0 {
@@ -581,7 +581,7 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 					}
 					if mode.op == deleteWrite && mode.masksAdd {
 						applicationTime = resetDeadline.Add(time.Nanosecond)
-						if got, _, live := bucket.snapshotAt(applicationTime); !live || got != keep.Weight {
+						if got, _, live := bucket.snapshotAt(applicationTime, c.edges.edgeReader(key.Tail, key.Head).load); !live || got != keep.Weight {
 							t.Fatalf("applied Delete after its D4 deadline = %g/%t, want survivor %g", got, live, keep.Weight)
 						}
 					}

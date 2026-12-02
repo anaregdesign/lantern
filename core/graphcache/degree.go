@@ -212,7 +212,7 @@ func (c *GraphCache[S, T]) foldDegreeOut(ctx context.Context, scope *QueryView, 
 			}
 			_, candidate := accum[head.id]
 			if (candidate || c.vertices.HasAt(head.key, now)) && c.queryEdgeVisible(scope, tail, head.key) {
-				a = a.add(head.bucket.degreeWeightAt(now))
+				a = a.add(head.bucket.degreeWeightAt(now, c.edges.edgeReader(tail, head.key).load))
 			}
 		}
 		accum[tailID] = a
@@ -241,6 +241,7 @@ func (c *GraphCache[S, T]) foldDegreeIn(ctx context.Context, scope *QueryView, n
 		})
 		c.dict.mu.RUnlock()
 	}
+	needsHeadKeys := scope != nil || c.edges.readerBinding.Load() != nil
 	for _, tailID := range tails {
 		if ctx.Err() != nil {
 			return
@@ -257,13 +258,15 @@ func (c *GraphCache[S, T]) foldDegreeIn(ctx context.Context, scope *QueryView, n
 				return
 			}
 			if a, candidate := accum[headID]; candidate {
-				if scope != nil {
+				var load weightReaderLoader
+				if needsHeadKeys {
 					head, resolved := c.edges.resolveID(headID)
-					if !resolved || !c.queryEdgeVisible(scope, tail, head) {
+					if !resolved || (scope != nil && !c.queryEdgeVisible(scope, tail, head)) {
 						continue
 					}
+					load = c.edges.edgeReader(tail, head).load
 				}
-				accum[headID] = a.add(bucket.degreeWeightAt(now))
+				accum[headID] = a.add(bucket.degreeWeightAt(now, load))
 			}
 		}
 	}
@@ -271,7 +274,7 @@ func (c *GraphCache[S, T]) foldDegreeIn(ctx context.Context, scope *QueryView, n
 
 // degreeWeightAt needs only the effective weight. A single resident source
 // has no causal summation order or latest expiry to compute.
-func (w *weight) degreeWeightAt(now time.Time) float32 {
+func (w *weight) degreeWeightAt(now time.Time, load weightReaderLoader) float32 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.cold && len(w.values) == 1 {
@@ -281,7 +284,7 @@ func (w *weight) degreeWeightAt(now time.Time) float32 {
 		}
 		return 0
 	}
-	sum, _, _ := w.snapshotLockedAt(now)
+	sum, _, _ := w.snapshotLockedAt(now, load)
 	return sum
 }
 

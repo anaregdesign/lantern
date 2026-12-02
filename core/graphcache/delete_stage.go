@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
@@ -292,8 +293,8 @@ func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], now tim
 			if err != nil {
 				return err
 			}
-			plan.after = cloneWeightForStaging(plan.before, now)
-			if err := c.StorageError(); err != nil {
+			plan.after, err = c.cloneWeightForStaging(plan.before, key, now)
+			if err != nil {
 				return err
 			}
 			byKey[key] = plan
@@ -313,22 +314,32 @@ func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], now tim
 	return nil
 }
 
-func cloneWeightForStaging(before *weight, now time.Time) *weight {
+func (c *GraphCache[S, T]) cloneWeightForStaging(before *weight, key EdgeKey[S], now time.Time) (*weight, error) {
+	if err := c.StorageError(); err != nil {
+		return nil, err
+	}
 	if before == nil {
-		return nil
+		return nil, nil
 	}
 	before.mu.Lock()
 	defer before.mu.Unlock()
 	if before.cold {
-		values, err := before.reader.values()
+		reader := before.sourceReader(c.edges.edgeReader(key.Tail, key.Head).load)
+		if reader == nil {
+			return nil, graphstore.ErrInvalidRow
+		}
+		values, err := reader.values()
+		if fault := c.StorageError(); fault != nil {
+			return nil, fault
+		}
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		// The detached candidate owns the decoded buffer. Its first fold
 		// also journals any expired sources to remove if this stage commits.
 		after := &weight{lastHLC: before.lastHLC, lastOrdinal: before.lastOrdinal, reader: before.reader, changes: maps.Clone(before.changes)}
 		after.beginEdit(values, now)
-		return after
+		return after, nil
 	}
 	return &weight{
 		reader:      before.reader,
@@ -338,7 +349,7 @@ func cloneWeightForStaging(before *weight, now time.Time) *weight {
 		needsSort:   before.needsSort,
 		lastHLC:     before.lastHLC,
 		lastOrdinal: before.lastOrdinal,
-	}
+	}, nil
 }
 
 func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {

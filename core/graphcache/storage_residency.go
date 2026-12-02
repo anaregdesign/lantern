@@ -131,7 +131,7 @@ func (c *GraphCache[S, T]) StoragePublished(keys StorageKeys[S]) {
 	}
 	releaseEdge := func(tail, head S) {
 		if w := c.edges.bucket(tail, head); w != nil {
-			c.storage.bindWeight(graphstore.EdgeKey[S]{Tail: tail, Head: head}, w)
+			bindWeight(w)
 		}
 		if !keys.SkipImplicitVertices {
 			c.vertices.ReleaseValue(tail)
@@ -177,8 +177,11 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked() {
 	c.storage.structuralCursor = storageStructuralCursor[S]{}
 	c.bindStorageGCHooks()
 	c.releaseStorageIndexes()
-	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
-		c.storage.bindGenerationWeight(graphstore.EdgeKey[S]{Tail: tail, Head: head}, w)
+	// The detached candidate's captured generation is no longer the serving
+	// reader authority. Rebind the Edge cache once, before releasing the cut.
+	c.storage.bindEdgeReaders(c.edges)
+	c.edges.rangeBuckets(func(_, _ S, w *weight) bool {
+		bindWeight(w)
 		return true
 	})
 }
@@ -201,6 +204,7 @@ func (c *GraphCache[S, T]) bindStorage(rows *graphstore.Rows[S, T], db *graphsto
 	c.dict.edgeOnly = true
 	c.edges.df = nil
 	c.vertices.SetValueLoader(c.storage.vertex)
+	c.storage.bindEdgeReaders(c.edges)
 	c.bindStorageGCHooks()
 	c.releaseStorageIndexes()
 	return nil

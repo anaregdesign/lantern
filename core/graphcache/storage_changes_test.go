@@ -47,16 +47,19 @@ func TestStoredSourceChangesCanBePreparedTwice(t *testing.T) {
 	if w == nil || !w.cold {
 		t.Fatal("expected disk bucket")
 	}
-	if v, _, _ := w.snapshotAt(now); v != 9 {
+	if v, _, _ := w.snapshotAt(now, c.edges.edgeReader(k.Tail, k.Head).load); v != 9 {
 		t.Fatalf("cached aggregate = %v", v)
 	}
-	if v, _, _ := w.snapshotAt(exp); v != 5 {
+	if v, _, _ := w.snapshotAt(exp, c.edges.edgeReader(k.Tail, k.Head).load); v != 5 {
 		t.Fatalf("aggregate at boundary = %v", v)
 	}
-	if v, _, _ := w.snapshotAt(now); v != 9 {
+	if v, _, _ := w.snapshotAt(now, c.edges.edgeReader(k.Tail, k.Head).load); v != 9 {
 		t.Fatalf("aggregate before boundary = %v", v)
 	}
-	after := cloneWeightForStaging(w, exp)
+	after, err := c.cloneWeightForStaging(w, k, exp)
+	if err != nil {
+		t.Fatal(err)
+	}
 	applied, total := after.addWithExpirationContribAt(6, time.Time{}, ContribID{2}, exp)
 	if !applied || total != 11 {
 		t.Fatalf("candidate add = %v, %v", applied, total)
@@ -82,7 +85,7 @@ func TestStoredSourceChangesCanBePreparedTwice(t *testing.T) {
 			t.Fatalf("prepare len=%d, err=%v", b.Len(), err)
 		}
 	}
-	c.storage.bindWeight(k, after)
+	bindWeight(after)
 	if after.changes != nil {
 		t.Fatal("published source changes stayed resident")
 	}

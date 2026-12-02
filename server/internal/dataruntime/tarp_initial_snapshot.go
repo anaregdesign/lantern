@@ -55,15 +55,15 @@ func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *grap
 	if err != nil || empty {
 		return err
 	}
+	if len(i.pendingAdds) != 0 {
+		i.coldBase, err = live.CertifyColdVertexSnapshotBaseOverAdds(ctx, i.rows, view, i.pendingAdds)
+		return err
+	}
 	vertexOnly, err := view.Rows().VertexOnlyGraph(ctx)
 	if err != nil || vertexOnly {
 		return err
 	}
-	if len(i.pendingAdds) != 0 {
-		i.coldBase, err = live.CertifyColdVertexSnapshotBaseOverAdds(ctx, i.rows, view, i.pendingAdds)
-	} else {
-		i.coldBase, err = live.CertifyColdVertexSnapshotBase(ctx, i.rows, view)
-	}
+	i.coldBase, err = live.CertifyColdVertexSnapshotBase(ctx, i.rows, view)
 	return err
 }
 

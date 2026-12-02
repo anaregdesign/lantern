@@ -52,7 +52,7 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 				continue
 			}
 			if before := c.edges.bucket(item.Tail, item.Head); before != nil {
-				results[i].Effective, _, _ = before.snapshotAt(now)
+				results[i].Effective, _, _ = before.snapshotAt(now, c.edges.edgeReader(key.Tail, key.Head).load)
 				if err := c.StorageError(); err != nil {
 					return nil, nil, err
 				}
@@ -66,8 +66,8 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 		plan := byKey[key]
 		if plan == nil {
 			before := c.edges.bucket(item.Tail, item.Head)
-			after := cloneWeightForStaging(before, now)
-			if err := c.StorageError(); err != nil {
+			after, err := c.cloneWeightForStaging(before, key, now)
+			if err != nil {
 				return nil, nil, err
 			}
 			if after == nil {
@@ -92,6 +92,7 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 			item.ContribID,
 			ts,
 			now,
+			nil,
 		)
 	}
 	return plans, results, nil

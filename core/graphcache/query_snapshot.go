@@ -44,7 +44,7 @@ func (c *GraphCache[S, T]) SnapshotGraphContext(ctx context.Context) (GraphSnaps
 		if !visible[tail] || !visible[head] || !c.queryEdgeVisible(view, tail, head) {
 			return true
 		}
-		contributions, ts, live := w.snapshotEntry(now)
+		contributions, ts, live := w.snapshotEntry(now, c.edges.edgeReader(tail, head).load)
 		if live {
 			snapshot.Edges = append(snapshot.Edges, SnapshotEdge[S]{Tail: tail, Head: head, HLC: ts, Contributions: contributions})
 		}

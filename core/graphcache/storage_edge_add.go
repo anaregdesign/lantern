@@ -250,7 +250,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 		}
 		plan := bucket.plan
 		plan.after = newStoredWeight(bucket.header, bucket.summary)
-		c.storage.bindWeightLoader(graphstore.EdgeKey[S](plan.key), plan.after)
+		plan.after.makeCold()
 		s.plans = append(s.plans, plan)
 		writeBuckets = append(writeBuckets, bucket)
 	}

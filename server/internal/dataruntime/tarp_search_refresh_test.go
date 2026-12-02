@@ -1,8 +1,11 @@
 package dataruntime
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +16,171 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestTarpSearchGracefulCloseFinishesOnlyCommittedAdvance(t *testing.T) {
+	t.Run("before derived commit", func(t *testing.T) {
+		checkTarpSearchGracefulClose(t, false)
+	})
+	t.Run("after derived commit", func(t *testing.T) {
+		checkTarpSearchGracefulClose(t, true)
+	})
+}
+
+func checkTarpSearchGracefulClose(t *testing.T, committed bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	graphDir, indexDir := filepath.Join(dir, "graph"), filepath.Join(dir, "search")
+	runtime, executor := openTarpTestRuntime(t, graphDir, 16)
+	defer runtime.Close()
+	put := func(key, value string) {
+		t.Helper()
+		_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: key, Value: &pb.Vertex_String_{String_: value},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	gate := func() (chan struct{}, func()) {
+		done := make(chan struct{})
+		return done, sync.OnceFunc(func() { close(done) })
+	}
+	wait := func(done <-chan struct{}, step string) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatalf("%s: %v", step, ctx.Err())
+		}
+	}
+	const key = "docs:omega"
+	enteredProjection, signalProjection := gate()
+	projectionGate, releaseProjection := gate()
+	defer releaseProjection()
+	project := func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) }
+	blockingProject := func(keyName string, v *pb.Vertex) search.Document {
+		if keyName == key {
+			signalProjection()
+			<-projectionGate
+		}
+		return project(keyName, v)
+	}
+	put("docs:alpha", "original")
+	derived, err := openTarpSearchStore(ctx, indexDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = derived.Close() })
+	limits := search.SearchAnalysisLimits{}
+	config := tarpSearchStartup{
+		corpus: "vertices", fingerprint: query.IndexFormatFingerprint(runtime.tarp.namespace, false, limits),
+		project: blockingProject, analyzer: search.NewScriptAwareAnalyzer(), scorer: search.DefaultLexicalScorer(),
+		options: []search.IndexOption{search.WithAnalysisLimits(limits)}, maxChangeBytes: 8 << 20, maxChangeKeys: 4096,
+	}
+	id, err := runtime.tarp.openDiskSearch(ctx, derived, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := runtime.tarp.diskSearch.base.Load()
+	put(key, "addedword")
+	runtime.startSearchWorker(derived, config, id, indexDir, time.Millisecond, 12*time.Second)
+	canceled, signalCanceled := gate()
+	oldCancel := runtime.tarp.searchRefresh.cancel
+	runtime.tarp.searchRefresh.cancel = func() {
+		oldCancel()
+		signalCanceled()
+	}
+	wait(enteredProjection, "worker captured Graph source")
+
+	// Hold Graph's writer only after the worker pinned the source. In the
+	// committed case the old footer becomes incompatible while this writer
+	// still prevents selection. In the other case cancellation reaches the
+	// worker before it can apply any derived rows.
+	writerEntered, signalWriter := gate()
+	writerGate, releaseWriter := gate()
+	defer releaseWriter()
+	writerDone := make(chan error, 1)
+	if committed {
+		go func() {
+			writerDone <- runtime.GraphStore().Update(func(uint64, *tarp.Snapshot, *tarp.WriteBatch) error {
+				signalWriter()
+				<-writerGate
+				return nil
+			})
+		}()
+		wait(writerEntered, "Graph selector blocked")
+		releaseProjection()
+		awaitSearchRefresh(t, func() bool {
+			_, err := search.OpenDiskIndex(ctx, derived, id, old.Source(), config.analyzer, config.scorer, config.options...)
+			if err == nil {
+				return false
+			}
+			if !errors.Is(err, search.ErrDiskIndex) || !strings.Contains(err.Error(), "incompatible commit footer") {
+				t.Fatalf("check same-ID advance: %v", err)
+			}
+			return true
+		})
+	}
+	closeResult := make(chan error, 1)
+	go func() { closeResult <- runtime.Close() }()
+	wait(canceled, "runtime canceled its Search worker")
+	releaseProjection()
+	releaseWriter()
+	if committed {
+		if err := <-writerDone; err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case err := <-closeResult:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	reopened, public := openTarpTestRuntime(t, graphDir, 16)
+	public.WithSearchLimits(SearchLimits{Enabled: true})
+	after, err := openTarpSearchStore(ctx, indexDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut, err := reopened.GraphStore().Read()
+	if err != nil {
+		_ = after.Close()
+		t.Fatal(err)
+	}
+	ref, refErr := readTarpSearchBaseRef(ctx, cut)
+	_, derivedErr := openSelectedTarpSearchBase(ctx, cut, after, config.analyzer, config.scorer, config.options...)
+	_ = cut.Close()
+	if err := after.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wantSeq := old.Source().Sequence
+	if committed {
+		wantSeq++
+	}
+	if refErr != nil || ref.ID != id || ref.Source.Sequence != wantSeq || derivedErr != nil {
+		t.Fatalf("reopened selector %v (%v) with derived error %v, expected base %d source sequence %d", ref, refErr, derivedErr, id, wantSeq)
+	}
+	if err := reopened.StartDiskSearch(ctx, indexDir, false, limits, project); err != nil {
+		t.Fatal(err)
+	}
+	if base := reopened.tarp.diskSearch.base.Load(); base == nil || base.BaseID() != id {
+		t.Fatal("lazy startup did not reopen the original same-ID base")
+	}
+	request := &pb.SearchVerticesRequest{
+		Query: "addedword", Limit: 1, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+	}
+	result, err := public.SearchVertices(ctx, request)
+	if err != nil || len(result.GetHits()) != 1 ||
+		result.GetHits()[0].GetKey() != key || result.GetHits()[0].GetVertex().GetString_() != "addedword" {
+		t.Fatalf("Search did not recover the acknowledged Vertex immediately: %v/%v", result, err)
+	}
+}
 
 func TestOwnedTarpSearchRefreshRebuildsAfterNativeGeneration(t *testing.T) {
 	ctx := t.Context()

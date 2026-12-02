@@ -90,11 +90,11 @@ func TestColdEdgePutMatchesResidentReset(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			resident, stored := restore(t), restore(t)
 			ordinary, cold := resident.edges.bucket(key.Tail, key.Head), stored.edges.bucket(key.Tail, key.Head)
-			if !ordinary.editLocked(now) {
+			if !ordinary.editLocked(now, resident.edges.edgeReader(key.Tail, key.Head).load) {
 				t.Fatal("resident oracle failed to load")
 			}
 			if tc.complete {
-				cold.reader = summaryOnlyReader{cold.reader, t}
+				cold.reader = summaryOnlyReader{stored.edges.edgeReader(key.Tail, key.Head).load(), t}
 			}
 			item := EdgeItem[string]{Tail: key.Tail, Head: key.Head, Weight: -2, Expiration: deadline,
 				NoEndpointCreation: tc.protected, DerivedAggregate: true}
@@ -147,10 +147,10 @@ func TestStoredWeightFoldAcrossEditAndPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	bucket := c.edges.bucket(key.Tail, key.Head)
-	if !bucket.cold || bucket.fold.Count != 4 || bucket.fold.Weight != 22 {
+	if !bucket.cold || bucket.reader != nil || bucket.fold.Count != 4 || bucket.fold.Weight != 22 {
 		t.Fatalf("initial retained fold = %+v", bucket.fold)
 	}
-	applied, value := bucket.addWithExpirationContribHLCAt(5, deadline.Add(time.Hour), ContribID{0x42}, hlc.Timestamp{WallNs: 4}, at)
+	applied, value := bucket.addWithExpirationContribHLCAt(5, deadline.Add(time.Hour), ContribID{0x42}, hlc.Timestamp{WallNs: 4}, at, c.edges.edgeReader(key.Tail, key.Head).load)
 	if !applied || value != 27 || bucket.cold || len(bucket.values) != 5 || bucket.fold.Count != 4 {
 		t.Fatalf("resident Add = %v/%t, cold=%t values=%d fold=%+v", value, applied, bucket.cold, len(bucket.values), bucket.fold)
 	}
@@ -161,27 +161,34 @@ func TestStoredWeightFoldAcrossEditAndPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.StoragePublished(keys)
-	if !bucket.cold || bucket.values != nil || bucket.changes != nil || bucket.fold.Count != 5 ||
+	if !bucket.cold || bucket.reader != nil || bucket.values != nil || bucket.changes != nil || bucket.fold.Count != 5 ||
 		!bucket.fold.Earliest.Equal(deadline) || !bucket.fold.Latest.Equal(deadline.Add(time.Hour)) ||
 		!bucket.fold.Explicit || !bucket.fold.Permanent || bucket.fold.Weight != 27 {
 		t.Fatalf("published retained fold = %+v", bucket.fold)
 	}
-	summary, err := bucket.coldSummaryLocked(deadline)
+	// The ordinary point-read path already has the cached fold before the
+	// first deadline. Borrowing the typed key must allocate nothing there.
+	if allocs := testing.AllocsPerRun(100, func() {
+		if weight, _, live := c.edges.getDetailAt(key.Tail, key.Head, at); !live || weight != 27 {
+			t.Fatalf("cached point read = %v/%t", weight, live)
+		}
+	}); allocs != 0 {
+		t.Fatalf("cached cold point read allocates %g objects", allocs)
+	}
+	summary, err := bucket.coldSummaryLocked(deadline, c.edges.edgeReader(key.Tail, key.Head).load)
 	if err != nil || summary.Count != 4 || summary.Weight != 24 || bucket.fold.Count != 5 || bucket.fold.Weight != 27 {
 		t.Fatalf("cold expiry observation = %+v/%v, retained fold = %+v", summary, err, bucket.fold)
 	}
 }
 
 func TestStoredWeightFoldPreservesAcceptedFloatBits(t *testing.T) {
-	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
 	at := time.Now().UTC()
 	deadline := at.Add(time.Hour)
-	storage := &storageResidency[string, string]{}
 	for _, bits := range []uint32{0x80000000, 0x7fc12345, 0x7f800000} {
 		w := newWeight()
 		w.replace(math.Float32frombits(bits), deadline)
-		storage.bindWeight(key, w)
-		cold, err := w.coldSummaryLocked(at)
+		bindWeight(w)
+		cold, err := w.coldSummaryLocked(at, nil)
 		if err != nil || math.Float32bits(cold.Weight) != bits || cold.Count != 1 ||
 			!cold.Earliest.Equal(deadline) || !cold.Latest.Equal(deadline) {
 			t.Fatalf("publish weight %08x as %08x with fold %+v: %v", bits, math.Float32bits(cold.Weight), cold, err)
@@ -211,7 +218,7 @@ func BenchmarkColdEdgePut(b *testing.B) {
 			stamp := hlc.Timestamp{WallNs: 4}
 			b.ReportAllocs()
 			for b.Loop() {
-				c.edges.tf[tail][head] = c.storage.projectStoredBucket(key, header, before.fold)
+				c.edges.tf[tail][head] = projectStoredBucket(header, before.fold)
 				outcomes := c.PutEdgesWithExpirationHLCOutcomes(item, stamp)
 				if outcomes[0] != PutOutcomeAppliedAndLive {
 					b.Fatal(outcomes)

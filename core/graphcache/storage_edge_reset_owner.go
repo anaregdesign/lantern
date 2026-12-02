@@ -477,12 +477,13 @@ func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
 			return plan, nil
 		}
 		pending = reader
-	case *storedEdgeReader[S, T]:
-		if len(bucket.changes) != 0 {
+	case nil:
+		if len(bucket.changes) != 0 || !c.storage.ownsEdgeReaders(c.edges) {
 			return plan, nil
 		}
 		pending = &pendingStoredEdgeReader[S, T]{
-			base: reader, generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
+			base:       &storedEdgeReader[S, T]{store: c.storage, key: physicalKey},
+			generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
 			header: header, appliedAt: now,
 		}
 	default:
@@ -649,7 +650,7 @@ func (o *StoredEdgeResetOwner[S, T]) StoragePublished() {
 		if o.effect.removeHeader {
 			o.store.releaseDetachedReset(o.key, bucket)
 		} else {
-			o.store.releaseWeightLocked(o.key, bucket)
+			bucket.releaseWeightLocked()
 		}
 		return
 	}
