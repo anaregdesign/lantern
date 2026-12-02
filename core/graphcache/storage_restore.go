@@ -132,12 +132,23 @@ func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery gr
 }
 
 // Recover Edge endpoints first so connected Vertex descriptors can share
-// their key storage. Build Vertex descriptors and search documents from the
-// same decoded rows and verify floors before publishing the search index.
+// their key storage. Install retained floors before counting live Vertex
+// clocks from this cut, then build descriptors and Search documents from
+// the same verified Vertex rows.
 func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, keepEmptyEdges bool, indexDocument func(S, search.Document, time.Time) error) error {
 	c.storage.recoveryAt = now
 	if err := c.restoreStorageEdges(ctx, recovery, now, keepEmptyEdges); err != nil {
 		return err
+	}
+	for entry, err := range recovery.Floors(ctx) {
+		if err != nil {
+			return err
+		}
+		if !cache.IsLiveAt(entry.Floor.Expiration, now) {
+			c.storage.recoveryExpired = true
+			continue
+		}
+		c.restoreStorageFloor(entry.Key, entry.Floor, now)
 	}
 	for entry, err := range recovery.Vertices(ctx) {
 		if err != nil {
@@ -152,22 +163,16 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 		var zero T
 		c.upsertVertexStorageLocked(key, zero, v.Expiration)
 		c.vertices.ReleaseValue(key)
-		c.recordVertexHLCLocked(key, v.HLC)
+		// The committed row already owns this cold clock. Count it once
+		// in the causal union without adding a resident watermark.
+		if v.HLC != (hlc.Timestamp{}) && !c.vertexHasFloorsLocked(key) {
+			c.updateVertexCausalIdentityLocked(key, false, true)
+		}
 		if indexDocument != nil {
 			if err := indexDocument(key, c.searchExtract(key, v.Value), v.Expiration); err != nil {
 				return err
 			}
 		}
-	}
-	for entry, err := range recovery.Floors(ctx) {
-		if err != nil {
-			return err
-		}
-		if !cache.IsLiveAt(entry.Floor.Expiration, now) {
-			c.storage.recoveryExpired = true
-			continue
-		}
-		c.restoreStorageFloor(entry.Key, entry.Floor, now)
 	}
 	return ctx.Err()
 }

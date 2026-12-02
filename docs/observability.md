@@ -437,10 +437,11 @@ being suppressed (not double-counting weight, #588).
 
 *Persona P5 · role: RCA + regression watch.* The per-structure cardinality
 gauges `lantern_vertex_hlc_entries` and `lantern_vertex_hlc_entries_high_water`
-(the LWW watermark map — monotonic growth across GC ticks was the #700 leak
-fingerprint), alongside the standard `go_*` (goroutines, heap, GC) and
-`process_*` (RSS, CPU, FDs) collectors. These rarely page, but they are the
-first place a maintainer looks when "it gets slower / fatter over days".
+track resident LWW watermarks. The high-water gauge samples the map before
+GC sweeps and committed complete-generation drains. Cold Vertex clocks remain
+in durable metadata and contribute to causal identity usage. The standard
+`go_*` (goroutines, heap, GC) and `process_*` (RSS, CPU, FDs) collectors track
+runtime and process resources.
 The causal-barrier gauges separately expose the Put-floor representation,
 including metadata migrated when its payload becomes expired, zero-weight, or
 dangling. They are not expected to fall merely because a GC tick ran. Use the

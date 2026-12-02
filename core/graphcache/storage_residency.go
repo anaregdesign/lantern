@@ -180,8 +180,9 @@ func (c *GraphCache[S, T]) compactPublishedVertexClocksLocked(before int) {
 	}
 }
 
-// StorageGenerationPublished releases the payloads of a newly installed
-// complete image. The publisher owns the exclusive serving publication cut.
+// StorageGenerationPublished releases the payloads and watermarks of a
+// newly installed complete image. The publisher owns the exclusive serving
+// publication cut.
 func (c *GraphCache[S, T]) StorageGenerationPublished() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -211,6 +212,8 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked() {
 	}
 	c.vertices.SetValueLoader(c.storage.vertex)
 	c.vertices.ReleaseValues()
+	c.vertexHLCHighWater = max(c.vertexHLCHighWater, len(c.vertexHLC))
+	c.vertexHLC = nil
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}
 	c.bindStorageGCHooks()

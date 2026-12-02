@@ -60,7 +60,7 @@ func TestMatchesStorageGenerationDoesNotCollectExpiredState(t *testing.T) {
 		t.Fatalf("canceled proof = %t, %v", ok, err)
 	}
 	equal(true)
-	c.vertexHLC["x"] = hlc.Timestamp{WallNs: ts.WallNs + 1}
+	c.vertexHLC = map[string]hlc.Timestamp{"x": {WallNs: ts.WallNs + 1}}
 	equal(false)
 	delete(c.vertexHLC, "x")
 	equal(true)

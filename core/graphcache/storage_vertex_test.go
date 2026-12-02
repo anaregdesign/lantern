@@ -53,7 +53,7 @@ func TestStagedVertexMutationUsesStoredPreimage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := c.CausalMetadataStats().VertexEntries; got != 4 || c.VertexHLCCount() != 2 ||
+	if got := c.CausalMetadataStats().VertexEntries; got != 4 || c.VertexHLCCount() != 0 ||
 		!c.vertexHasFloorsLocked(barrierKey) || !c.vertexHasFloorsLocked(deletedKey) {
 		t.Fatalf("recovered Vertex causal entries = %d, watermarks=%d, barrier=%v, D4=%v",
 			got, c.VertexHLCCount(), c.vertexCausalBarriers[barrierKey], c.vertexTombstones[deletedKey])
@@ -62,7 +62,6 @@ func TestStagedVertexMutationUsesStoredPreimage(t *testing.T) {
 	// Deliberately erase the mirror's admission inputs. The narrow Tarp
 	// projection and floors still decide these operations.
 	c.vertices.Delete(liveKey)
-	c.clearVertexHLCLocked(liveKey)
 	c.clearVertexCausalBarrierLocked(barrierKey)
 	c.clearVertexTombstoneLocked(deletedKey)
 	tx, err := c.BeginVertexPutContext(ctx, []VertexItem[string, string]{
@@ -193,9 +192,10 @@ func TestStagedVertexCausalUsageAfterStorageAbortAndRecovery(t *testing.T) {
 	keys := []string{renewed, barrier, elapsed, added}
 	newStamp := hlc.Timestamp{WallNs: 20}
 	newDeadline := now.Add(time.Hour)
-	// Keep the scalar count but withhold the elapsed Vertex's mirrored HLC
-	// during both rejection and publication. The exact cut owns its slot.
-	delete(c.vertexHLC, elapsed)
+	// The retained elapsed Vertex's durable HLC still owns its slot.
+	if c.VertexHLCCount() != 0 {
+		t.Fatal("recovery left a resident mirror of the committed HLC")
+	}
 	tx, err := c.BeginVertexDeleteContext(ctx, []string{renewed, barrier, elapsed, added, added, "rejected"}, newStamp, newDeadline)
 	if tx != nil {
 		tx.Abort()

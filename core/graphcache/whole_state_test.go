@@ -58,6 +58,9 @@ func TestWholeStateInstallCommitAbortAndSearchRebuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	stage.Commit()
+	if live.VertexHLCCount() != 1 {
+		t.Fatal("in-memory replacement lost its resident Vertex clock")
+	}
 	if _, ok := live.GetVertex("old"); ok {
 		t.Fatal("commit retained replaced vertex")
 	}
@@ -542,4 +545,123 @@ func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
 	}
 	stage.CommitStorageGeneration()
 	check(10, true)
+}
+
+func TestWholeStateInstallElidesWarmClocksOnlyAfterDurableSelection(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	deadline := now.Add(time.Hour)
+	oldStamp, newStamp := hlc.Timestamp{WallNs: 10}, hlc.Timestamp{WallNs: 20}
+	newCache := func() *GraphCache[string, string] {
+		c := NewGraphCacheWithStaging[string, string](0)
+		c.applicationClock = func() time.Time { return now }
+		return c
+	}
+	live := newCache()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return live.RestoreStorage(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldKeys := StorageKeys[string]{Vertices: []string{"old-1", "old-2", "old-3"}}
+	for _, key := range oldKeys.Vertices {
+		if !live.PutVertexWithExpirationHLC(key, key, deadline, oldStamp) {
+			t.Fatalf("failed to prepare old Vertex %q", key)
+		}
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return live.StoreRows(ctx, rows, snap, w, gen, oldKeys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := pin.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	oldStats := live.CausalMetadataStats()
+	candidate := newCache()
+	for _, key := range []string{"incoming", "control"} {
+		if !candidate.PutVertexWithExpirationHLC(key, key, deadline, newStamp) {
+			t.Fatalf("failed to prepare incoming Vertex %q", key)
+		}
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := candidate.WriteStorageGeneration(ctx, rows, target); err != nil {
+		t.Fatal(err)
+	}
+
+	begin := func() *WholeStateInstall[string, string] {
+		t.Helper()
+		stage, err := live.BeginWholeStateInstall(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(stage.Abort)
+		if value, expires, found, cold := live.vertices.PeekResident("incoming"); !found || cold ||
+			value != "incoming" || !expires.Equal(deadline) || live.vertexHLC["incoming"] != newStamp {
+			t.Fatal("prepared selection changed the warm candidate before durability")
+		}
+		return stage
+	}
+	stage := begin()
+	refused := errors.New("test: refuse Vertex selection")
+	err = target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return refused })
+	stage.Abort()
+	if !errors.Is(err, refused) || live.VertexHLCCount() != 3 || live.VertexHLCHighWater() != 0 ||
+		live.CausalMetadataStats() != oldStats || candidate.VertexHLCCount() != 2 {
+		t.Fatalf("refused generation changed clocks, high-water, or causal usage: %v", err)
+	}
+	if value, _, found, cold := live.vertices.PeekResident("old-1"); !found || cold || value != "old-1" {
+		t.Fatal("refused generation changed the previous warm authority")
+	}
+	stage = begin()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	stage.CommitStorageGeneration()
+
+	if _, expires, found, cold := live.vertices.PeekResident("incoming"); !found || !cold || !expires.Equal(deadline) {
+		t.Fatal("selected Vertex did not become cold with its original TTL")
+	}
+	if live.vertexHLC != nil || live.VertexHLCHighWater() != 3 || live.CausalMetadataStats().VertexEntries != 2 {
+		t.Fatalf("selected map/high-water/usage = %v/%d/%+v", live.vertexHLC, live.VertexHLCHighWater(), live.CausalMetadataStats())
+	}
+	if value, found, err := live.ReadVertex("incoming"); err != nil || !found || value != "incoming" {
+		t.Fatalf("selected cold payload = %q/%t/%v", value, found, err)
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		v, found, err := rows.GetVertexMetadata(snap, gen, "incoming")
+		if err != nil || !found || v.HLC != newStamp || !v.Expiration.Equal(deadline) {
+			t.Fatalf("selected cold Vertex metadata = %+v/%t/%v", v, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if v, found, err := rows.GetVertex(pin.Snapshot, pin.Generation, "old-1"); err != nil || !found ||
+		v.Value != "old-1" || v.HLC != oldStamp {
+		t.Fatalf("old pin moved with Vertex elision: %+v/%t/%v", v, found, err)
+	}
 }

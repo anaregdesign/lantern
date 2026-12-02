@@ -283,7 +283,8 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 	}
 	if s.reuseStorageProjection {
 		s.cache.resetStorageGenerationMaintenanceLocked()
-	} else {
+	} else if s.cache.storage != nil {
+		s.cache.vertexHLCHighWater = max(s.cache.vertexHLCHighWater, len(s.previous.vertexHLC))
 		s.cache.storageGenerationPublishedLocked()
 	}
 	s.Commit()

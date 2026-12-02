@@ -647,11 +647,11 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		}, []string{"state"}),
 		vertexHLCEntries: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_vertex_hlc_entries",
-			Help: "Current number of entries in the per-key LWW watermark map used by the replication apply path (#705). Tracks the live replicated-key set; a value growing monotonically across GC ticks signals the vertexHLC leak (issue #700). Always 0 on a single-node deployment.",
+			Help: "Current number of resident per-key LWW watermarks. Acknowledged cold Vertex clocks are read from durable metadata.",
 		}),
 		vertexHLCHighWater: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_vertex_hlc_entries_high_water",
-			Help: "Per-GC-cycle peak number of entries in the per-key LWW watermark map (vertexHLC), recorded at the start of each sweep before stale entries are drained (#727). Unlike lantern_vertex_hlc_entries (the post-sweep len, which reads low right after a drain), this is monotonic non-decreasing and records the all-time churn peak. Born-expired LWW churn (#700/#719) used to retain the map's bucket array at this size (Go never shrinks a map after delete); the sweep now reallocates the map after a large drain, so a high value here is a historical churn signal, not pinned heap. Always 0 on a single-node deployment.",
+			Help: "Largest resident per-key LWW watermark count observed before a GC sweep or a committed complete-generation drain (#727). Monotonic over the graph lifetime.",
 		}),
 		vertexCausalBarriers: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_vertex_causal_barrier_entries",
@@ -1407,11 +1407,9 @@ func (m *DomainMetrics) BindVertexHLCSampler(s VertexHLCSampler) {
 	m.vertexHLCSample = s
 }
 
-// BindVertexHLCHighWaterSampler installs the per-cycle peak LWW watermark
-// count callback (#727). Must be called before Run; safe to call exactly once
-// during wiring. A nil sampler leaves lantern_vertex_hlc_entries_high_water
-// unsampled (always 0 on a single-node deployment where no replicated writes
-// arrive).
+// BindVertexHLCHighWaterSampler installs the peak resident LWW watermark
+// count callback (#727). Must be called before Run. A nil sampler leaves
+// lantern_vertex_hlc_entries_high_water unsampled.
 func (m *DomainMetrics) BindVertexHLCHighWaterSampler(s VertexHLCSampler) {
 	m.vertexHLCHighWaterSample = s
 }

@@ -119,7 +119,9 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 	defer pinned.Close()
 	w := c.edges.bucket(pair.Tail, pair.Head)
 	// Only the stored preimage retains the cold Vertex's exact clock.
-	delete(c.vertexHLC, "tick")
+	if c.VertexHLCCount() != 0 {
+		t.Fatal("restore left a resident mirror of the cold clock")
+	}
 	if online {
 		// The bounded path and clock-rollback reads must not hydrate an
 		// entire cold bucket to prune one row or fold the surviving rows.
@@ -373,11 +375,9 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			if _, _, present, cold := c.vertices.PeekResident(key.Key); !present || !cold || c.vertexHLC[key.Key] != clock {
-				t.Fatal("fixture did not recover the cold acknowledged Vertex")
+			if _, _, present, cold := c.vertices.PeekResident(key.Key); !present || !cold || c.VertexHLCCount() != 0 {
+				t.Fatal("fixture did not recover the acknowledged Vertex without a resident clock")
 			}
-			// Model an acknowledged cold clock with no resident mirror.
-			delete(c.vertexHLC, key.Key)
 			before := c.CausalMetadataStats()
 			if before.VertexEntries != 2 || !before.OldestVertexRetentionDeadline.Equal(d4Deadline) {
 				t.Fatalf("initial causal stats = %+v", before)
@@ -458,8 +458,17 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 			got := reopened.CausalMetadataStats()
 			if got.VertexEntries != after.VertexEntries || got.VertexEstimatedBytes != after.VertexEstimatedBytes ||
 				!got.OldestVertexRetentionDeadline.IsZero() || len(reopened.vertexTombstones) != 0 ||
-				reopened.vertexHLC[key.Key] != clock {
+				reopened.VertexHLCCount() != 0 {
 				t.Fatalf("clock rollback and reopen changed membership: serving %+v, reopened %+v", after, got)
+			}
+			if err := reopenedDB.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				meta, found, err := rows.GetVertexMetadata(snap, gen, key.Key)
+				if err != nil || !found || meta.HLC != clock || !meta.Expiration.Equal(ttl) {
+					t.Fatalf("reopened cold clock = %+v/%t/%v", meta, found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 			if value, found, err := reopened.vertices.GetAtChecked(key.Key, now); err != nil || !found || value != "kept" {
 				t.Fatalf("surviving Vertex after restart = %q/%t/%v", value, found, err)
