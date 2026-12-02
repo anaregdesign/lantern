@@ -48,6 +48,8 @@ const (
 // depend on backup.
 // It is an internal composition seam, not a transport or user-facing API.
 type ReceiptBaselineArchiveCodec interface {
+	// DigestCombinedReceiptBaseline reads the detached capture without
+	// mutating its frames, receipt rows, or origin state.
 	DigestCombinedReceiptBaseline(context.Context, ReceiptWholeStateCapture) ([32]byte, uint64, error)
 	// StageReceiptBaselineCapture returns a detached candidate and canonical
 	// graph frames for publication digest calculation and retry.
