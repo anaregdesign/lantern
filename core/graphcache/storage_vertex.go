@@ -145,6 +145,11 @@ func (c *GraphCache[S, T]) storedVertexPreimagesLocked(ctx context.Context, keys
 			if err != nil {
 				return err
 			}
+			if _, overridden := c.appliedVertexTombstoneOverrideLocked(key); !overridden {
+				if _, err := c.checkedSettledVertexTombstoneLocked(key, entry.tombstone); err != nil {
+					return err
+				}
+			}
 			before[key] = entry
 		}
 		return nil
@@ -227,7 +232,8 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 		}
 		_, expiration, present, cold := c.vertices.PeekResident(key)
 		_, barrierEdited := c.vertexBarrierEdits[key]
-		if cut == nil && (cold || c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 && !barrierEdited) {
+		_, tombstoneKnown := c.appliedVertexTombstoneOverrideLocked(key)
+		if cut == nil && (cold || !tombstoneKnown || c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 && !barrierEdited) {
 			cut, err = c.storage.read()
 			if err != nil {
 				return nil, c.storage.fence(err)
@@ -245,16 +251,15 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 // appliedVertexPreimageLocked resolves the graph under the mutation lock. A
 // cold payload stamp and an untouched D3 both come from the borrowed cut.
 func (c *GraphCache[S, T]) appliedVertexPreimageLocked(cut *graphstore.ReadView, key S, expiration time.Time, present, cold bool) (storedVertexBefore, error) {
-	tombstone := c.vertexTombstones[key]
-	item := storedVertexBefore{
-		present:   present,
-		tombstone: graphstore.Floor{HLC: tombstone.ts, Expiration: tombstone.expiration},
-	}
 	barrier, err := c.appliedVertexBarrierFromCutLocked(cut, key)
 	if err != nil {
 		return storedVertexBefore{}, err
 	}
-	item.barrier = barrier
+	tombstone, err := c.appliedVertexTombstoneFromCutLocked(cut, key)
+	if err != nil {
+		return storedVertexBefore{}, err
+	}
+	item := storedVertexBefore{present: present, barrier: barrier, tombstone: tombstone}
 	if !cold {
 		item.meta = graphstore.VertexMetadata{HLC: c.vertexHLC[key], Expiration: expiration}
 		return item, nil
@@ -515,8 +520,11 @@ func (c *GraphCache[S, T]) appliedStoredVertexBeforeLocked(view *graphstore.Read
 	if barrier, overridden := c.appliedVertexBarrierOverrideLocked(key); overridden {
 		before.barrier = barrier
 	}
-	tombstone := c.vertexTombstones[key]
-	before.tombstone = graphstore.Floor{HLC: tombstone.ts, Expiration: tombstone.expiration}
+	if tombstone, overridden := c.appliedVertexTombstoneOverrideLocked(key); overridden {
+		before.tombstone = tombstone
+	} else if _, err := c.checkedSettledVertexTombstoneLocked(key, committed.tombstone); err != nil {
+		return storedVertexBefore{}, err
+	}
 	if committed.hasFloors() || (committed.present && !committed.meta.HLC.Less(stamp)) || before.hasFloors() {
 		return before, nil
 	}

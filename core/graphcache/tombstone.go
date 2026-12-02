@@ -29,18 +29,19 @@ type tombstoneEntry struct {
 	expiration time.Time
 }
 
-// setVertexTombstoneLocked stamps a tombstone keyed on key. A newer
-// incoming HLC supersedes any older tombstone. Equal-HLC replay keeps the
-// earlier absolute expiration so repeated Snapshot cannot renew D4.
-func (c *GraphCache[S, T]) setVertexTombstoneLocked(key S, ts hlc.Timestamp, expiration time.Time) {
-	c.setVertexTombstoneWithIdentityLocked(key, ts, expiration, false)
+// Keep the earlier absolute expiration on equal-HLC replay.
+func (c *GraphCache[S, T]) setVertexTombstoneWithIdentityLocked(key S, ts hlc.Timestamp, expiration time.Time, knownIdentity bool) {
+	previous := c.vertexTombstones[key]
+	if retained, installed := c.installVertexTombstoneLocked(key, ts, expiration, knownIdentity); installed && !previous.matchesFloor(retained.floor()) {
+		c.trackVertexTombstoneEditLocked(key, retained)
+	}
 }
 
-func (c *GraphCache[S, T]) setVertexTombstoneWithIdentityLocked(key S, ts hlc.Timestamp, expiration time.Time, knownIdentity bool) {
+func (c *GraphCache[S, T]) installVertexTombstoneLocked(key S, ts hlc.Timestamp, expiration time.Time, knownIdentity bool) (tombstoneEntry, bool) {
 	previous, present := c.vertexTombstones[key]
 	retained, ok := previous.replace(ts, expiration)
 	if !ok {
-		return
+		return tombstoneEntry{}, false
 	}
 	before := knownIdentity || present || c.vertexHasCausalStateLocked(key)
 	if c.vertexTombstones == nil {
@@ -49,9 +50,10 @@ func (c *GraphCache[S, T]) setVertexTombstoneWithIdentityLocked(key S, ts hlc.Ti
 	c.vertexTombstones[key] = retained
 	c.trackVertexTombstoneDeadlineLocked(key, retained.expiration)
 	c.updateVertexCausalIdentityLocked(key, before, true)
+	return retained, true
 }
 
-// setEdgeTombstoneLocked is the edge sibling of setVertexTombstoneLocked.
+// setEdgeTombstoneLocked records the latest retained Delete for an Edge.
 func (c *GraphCache[S, T]) setEdgeTombstoneLocked(tail, head S, ts hlc.Timestamp, expiration time.Time) {
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	previous, found := c.edgeTombstones[key]

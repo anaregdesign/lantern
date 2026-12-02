@@ -162,6 +162,9 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			}
 			if !cache.IsLiveAt(entry.Floor.Expiration, now) {
 				c.storage.recoveryExpired = true
+				if kind == graphstore.VertexTombstone && c.storage.expectedGeneration != 0 {
+					c.storage.materializedVertexFloors.tombstones = true
+				}
 				continue
 			}
 			c.restoreStorageFloor(entry.Key, entry.Floor, now)
@@ -178,7 +181,7 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			} else {
 				key := c.dict.canonicalKey(entry.Key)
 				if c.storage.expectedGeneration != 0 && c.vertexCausalBarriers[key].Less(v.HLC) {
-					c.storage.materializedVertexBarriers = true
+					c.storage.materializedVertexFloors.barriers = true
 				}
 				c.recordVertexCausalBarrierLocked(key, v.HLC)
 			}
@@ -282,7 +285,7 @@ func (c *GraphCache[S, T]) restoreStorageFloor(k graphstore.FloorKey[S], f graph
 	case graphstore.EdgeBarrier:
 		c.recordEdgeCausalBarrierLocked(k.Tail, k.Head, f.HLC)
 	case graphstore.VertexTombstone:
-		c.setVertexTombstoneLocked(k.Key, f.HLC, f.Expiration)
+		c.installVertexTombstoneLocked(k.Key, f.HLC, f.Expiration, false)
 	case graphstore.EdgeTombstone:
 		c.setEdgeTombstoneLocked(k.Tail, k.Head, f.HLC, f.Expiration)
 	case graphstore.ContributionTombstone:

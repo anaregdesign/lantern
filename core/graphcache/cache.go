@@ -124,6 +124,7 @@ type GraphCache[S comparable, T any] struct {
 	// regular GC tick (sweepExpiredTombstonesLocked); steady-state cost
 	// for non-replicated workloads is one nil check per write.
 	vertexTombstones           map[S]tombstoneEntry
+	vertexTombstoneEdits       map[S]tombstoneEntry // Missing is settled; the zero entry clears D4.
 	edgeTombstones             map[EdgeKey[S]]tombstoneEntry
 	edgeContributionTombstones map[EdgeContributionKey[S]]tombstoneEntry
 	// Once a contribution floor exists, the non-HLC Add fast path must use

@@ -163,7 +163,7 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 			return c.storage.fence(err)
 		}
 		c.releasePublishedVerticesLocked(keys.Vertices)
-		c.acknowledgeVertexBarrierEditsLocked(keys.Vertices, nil)
+		c.acknowledgeVertexFloorEditsLocked(keys.Vertices, nil)
 		keys.Vertices = nil
 		c.StoragePublished(keys)
 		for _, effect := range expiredFloors {
@@ -512,6 +512,9 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 	key := floor.Key
 	switch key.Kind {
 	case graphstore.VertexTombstone:
+		if current, present := c.vertexTombstones[key.Key]; !present || !current.matchesFloor(floor.Floor) {
+			return
+		}
 		hasBarrier := floor.RetainedVertexBarrier
 		retainedClock := floor.RetainedVertexClock
 		if !clean {
@@ -522,6 +525,7 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 			retainedClock = retainedClock || clocked
 		}
 		c.clearVertexTombstoneWithRetainedIdentityLocked(key.Key, retainedClock || hasBarrier)
+		c.releaseVertexTombstoneEditLocked(key.Key, floor.Floor)
 	case graphstore.EdgeTombstone:
 		c.clearEdgeTombstoneLocked(key.Tail, key.Head)
 	case graphstore.ContributionTombstone:

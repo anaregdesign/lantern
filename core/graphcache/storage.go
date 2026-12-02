@@ -105,8 +105,14 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 			}
 		}
 		fk.Kind = graphstore.VertexTombstone
-		if err := storeFloor(rows, batch, generation, fk, c.vertexTombstones[key]); err != nil {
-			return err
+		tombstone, writeTombstone := c.vertexTombstones[key], true
+		if c.storage.tracksVertexTombstoneEdits() {
+			tombstone, writeTombstone = c.vertexTombstoneEdits[key]
+		}
+		if writeTombstone {
+			if err := storeFloor(rows, batch, generation, fk, tombstone); err != nil {
+				return err
+			}
 		}
 	}
 	if err := c.StorageError(); err != nil {

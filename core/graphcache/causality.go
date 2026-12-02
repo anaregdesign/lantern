@@ -316,10 +316,12 @@ func (c *GraphCache[S, T]) clearVertexTombstoneLocked(key S) {
 func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedClockLocked(key S, retainedClock bool) {
 	_, clocked := c.vertexHLC[key]
 	hasBarrier := c.vertexBarrierForApplyLocked(key) != (hlc.Timestamp{})
-	c.clearVertexTombstoneWithRetainedIdentityLocked(key, retainedClock || clocked || hasBarrier)
+	if c.clearVertexTombstoneWithRetainedIdentityLocked(key, retainedClock || clocked || hasBarrier) {
+		c.trackVertexTombstoneEditLocked(key, tombstoneEntry{})
+	}
 }
 
-func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedIdentityLocked(key S, retainsIdentity bool) {
+func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedIdentityLocked(key S, retainsIdentity bool) bool {
 	_, present := c.vertexTombstones[key]
 	delete(c.vertexTombstones, key)
 	c.compactVertexTombstoneDeadlinesLocked()
@@ -327,6 +329,7 @@ func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedIdentityLocked(key S,
 	if present {
 		c.updateVertexCausalIdentityLocked(key, true, retainsIdentity)
 	}
+	return present
 }
 
 func (c *GraphCache[S, T]) edgeCausalStateLocked(tail, head S) causalState {

@@ -16,13 +16,13 @@ import (
 // pointer stays stable for long-lived readers. The caller must defer Abort
 // immediately and finish the stage exactly once.
 type WholeStateInstall[S comparable, T any] struct {
-	cache                      *GraphCache[S, T]
-	previous                   graphCacheWholeState[S, T]
-	reuseStorageProjection     bool
-	materializedVertexBarriers bool
-	finishSourceFolds          func(bool)
-	commitDescriptors          func()
-	closed                     bool
+	cache                    *GraphCache[S, T]
+	previous                 graphCacheWholeState[S, T]
+	reuseStorageProjection   bool
+	materializedVertexFloors materializedVertexFloors
+	finishSourceFolds        func(bool)
+	commitDescriptors        func()
+	closed                   bool
 }
 
 type graphCacheWholeState[S comparable, T any] struct {
@@ -39,6 +39,7 @@ type graphCacheWholeState[S comparable, T any] struct {
 	vertexHLC                      map[S]hlc.Timestamp
 	vertexHLCHighWater             int
 	vertexTombstones               map[S]tombstoneEntry
+	vertexTombstoneEdits           map[S]tombstoneEntry
 	edgeTombstones                 map[EdgeKey[S]]tombstoneEntry
 	edgeContributionTombstones     map[EdgeContributionKey[S]]tombstoneEntry
 	vertexDeadlines                causalDeadlineHeap[S]
@@ -276,13 +277,14 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	candidateHasPrefixIndex := candidate.prefixKeys != nil
 	candidateHasSearchIndex := candidate.searchIndex != nil
 	var next graphCacheWholeState[S, T]
-	materializedVertexBarriers := false
+	var materialized materializedVertexFloors
 	if equivalent == nil {
 		next = candidate.wholeStateLocked()
-		// Candidates emitted by WriteStorageGeneration encode all applied
-		// floors. Only a detached restore may have derived an additional
-		// floor from an expired but still-physical Vertex.
-		materializedVertexBarriers = candidate.storage != nil && candidate.storage.materializedVertexBarriers
+		// Only a detached restore can normalize floors that are still
+		// represented differently in its physical rows.
+		if candidate.storage != nil {
+			materialized = candidate.storage.materializedVertexFloors
+		}
 	}
 	candidate.searchCommitMu.RUnlock()
 	candidate.mu.RUnlock()
@@ -319,7 +321,7 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	next.edgeBytesHighWater = max(next.edgeBytesHighWater, previous.edgeBytesHighWater)
 	next.vertexRejected = previous.vertexRejected
 	next.edgeRejected = previous.edgeRejected
-	stage := &WholeStateInstall[S, T]{cache: c, previous: previous, materializedVertexBarriers: materializedVertexBarriers}
+	stage := &WholeStateInstall[S, T]{cache: c, previous: previous, materializedVertexFloors: materialized}
 	c.installWholeStateLocked(next)
 	return stage, nil
 }
@@ -338,6 +340,7 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		vertexHLC:                      c.vertexHLC,
 		vertexHLCHighWater:             c.vertexHLCHighWater,
 		vertexTombstones:               c.vertexTombstones,
+		vertexTombstoneEdits:           c.vertexTombstoneEdits,
 		edgeTombstones:                 c.edgeTombstones,
 		edgeContributionTombstones:     c.edgeContributionTombstones,
 		vertexDeadlines:                c.vertexTombstoneDeadlines,
@@ -382,6 +385,7 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.vertexHLC = state.vertexHLC
 	c.vertexHLCHighWater = state.vertexHLCHighWater
 	c.vertexTombstones = state.vertexTombstones
+	c.vertexTombstoneEdits = state.vertexTombstoneEdits
 	c.edgeTombstones = state.edgeTombstones
 	c.edgeContributionTombstones = state.edgeContributionTombstones
 	c.contributionTombstonesPresent.Store(len(state.edgeContributionTombstones) > 0)
@@ -451,7 +455,7 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 		s.cache.resetStorageGenerationMaintenanceLocked()
 	} else if s.cache.storage != nil {
 		s.cache.vertexHLCHighWater = max(s.cache.vertexHLCHighWater, len(s.previous.vertexHLC))
-		s.cache.storageGenerationPublishedLocked(s.materializedVertexBarriers)
+		s.cache.storageGenerationPublishedLocked(s.materializedVertexFloors)
 	}
 	s.Commit()
 }

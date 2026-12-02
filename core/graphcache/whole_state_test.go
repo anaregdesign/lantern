@@ -962,6 +962,7 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 	old := hlc.Timestamp{WallNs: 1}
 	newer := hlc.Timestamp{WallNs: 2}
 	expired := time.Unix(1, 0).UTC()
+	elapsedD4 := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "elapsed-delete"}
 	target, err := db.BeginGeneration()
 	if err != nil {
 		t.Fatal(err)
@@ -971,6 +972,7 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 		return errors.Join(
 			rows.PutVertex(w, gen, "elapsed", graphstore.Vertex[string]{HLC: newer, Expiration: expired}),
 			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "elapsed"}, graphstore.Floor{HLC: old}),
+			rows.PutFloor(w, gen, elapsedD4, graphstore.Floor{HLC: old, Expiration: expired}),
 			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
 		)
 	}); err != nil {
@@ -996,9 +998,30 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 		tx.CommitStorageGeneration()
 	}
 	selectGeneration(target, candidate)
-	if live.storage.readsSettledVertexBarriers() || live.vertexCausalBarriers["elapsed"] != newer ||
+	if live.storage.readsSettledVertexBarriers() || live.storage.tracksVertexTombstoneEdits() ||
+		live.vertexCausalBarriers["elapsed"] != newer ||
 		live.PutVertexWithExpirationHLC("elapsed", "delayed", time.Time{}, old) {
 		t.Fatal("the detached derived barrier was replaced by its weaker raw preimage")
+	}
+
+	if !live.PutVertexWithExpirationHLC(elapsedD4.Key, "revived", time.Time{}, newer) {
+		t.Fatal("the materialized view resurrected an elapsed D4")
+	}
+	keys := StorageKeys[string]{Vertices: []string{elapsedD4.Key}}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return live.StoreRows(ctx, rows, snap, w, gen, keys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	live.StorageVertexRowsPublished(keys.Vertices)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		_, found, err := rows.GetFloor(view.Snapshot, view.Generation, elapsedD4)
+		if err == nil && found {
+			t.Fatal("the materialized write left an obsolete physical D4")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	normalized, err := db.BeginGeneration()
@@ -1014,7 +1037,8 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 		t.Fatal(err)
 	}
 	selectGeneration(normalized, recovered)
-	if !live.storage.readsSettledVertexBarriers() || live.vertexCausalBarriers != nil || live.vertexBarrierCount != 1 ||
+	if !live.storage.readsSettledVertexBarriers() || !live.storage.tracksVertexTombstoneEdits() ||
+		live.vertexCausalBarriers != nil || live.vertexBarrierCount != 1 ||
 		live.PutVertexWithExpirationHLC("elapsed", "delayed", time.Time{}, old) {
 		t.Fatal("exact new selection did not retire the derived floor's mirror")
 	}

@@ -32,15 +32,17 @@ type stagedVertexDictionaryUndo[S comparable] struct {
 }
 
 type stagedVertexCausalUndo[S comparable] struct {
-	hlcMap         map[S]hlc.Timestamp
-	hlcs           map[S]stagedValue[hlc.Timestamp]
-	tombstoneMap   map[S]tombstoneEntry
-	tombstones     map[S]stagedValue[tombstoneEntry]
-	barrierMap     map[S]hlc.Timestamp
-	barriers       map[S]stagedValue[hlc.Timestamp]
-	barrierEditMap map[S]hlc.Timestamp
-	barrierEdits   map[S]stagedValue[hlc.Timestamp]
-	barrierCount   int
+	hlcMap           map[S]hlc.Timestamp
+	hlcs             map[S]stagedValue[hlc.Timestamp]
+	tombstoneMap     map[S]tombstoneEntry
+	tombstones       map[S]stagedValue[tombstoneEntry]
+	tombstoneEditMap map[S]tombstoneEntry
+	tombstoneEdits   map[S]stagedValue[tombstoneEntry]
+	barrierMap       map[S]hlc.Timestamp
+	barriers         map[S]stagedValue[hlc.Timestamp]
+	barrierEditMap   map[S]hlc.Timestamp
+	barrierEdits     map[S]stagedValue[hlc.Timestamp]
+	barrierCount     int
 
 	hlcHighWater   int
 	identities     int
@@ -192,6 +194,10 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 	u.hlcs = make(map[S]stagedValue[hlc.Timestamp], len(keys))
 	u.tombstoneMap = c.vertexTombstones
 	u.tombstones = make(map[S]stagedValue[tombstoneEntry], len(keys))
+	u.tombstoneEditMap = c.vertexTombstoneEdits
+	if u.tombstoneEditMap != nil {
+		u.tombstoneEdits = make(map[S]stagedValue[tombstoneEntry], len(keys))
+	}
 	u.barrierMap = c.vertexCausalBarriers
 	u.barrierCount = c.vertexBarrierCount
 	u.barriers = make(map[S]stagedValue[hlc.Timestamp], len(keys))
@@ -204,6 +210,10 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 		u.hlcs[key] = stagedValue[hlc.Timestamp]{value: value, set: ok}
 		tombstone, ok := c.vertexTombstones[key]
 		u.tombstones[key] = stagedValue[tombstoneEntry]{value: tombstone, set: ok}
+		if u.tombstoneEdits != nil {
+			floor, changed := c.vertexTombstoneEdits[key]
+			u.tombstoneEdits[key] = stagedValue[tombstoneEntry]{value: floor, set: changed}
+		}
 		barrier, ok := c.vertexCausalBarriers[key]
 		u.barriers[key] = stagedValue[hlc.Timestamp]{value: barrier, set: ok}
 		if u.barrierEdits != nil {
@@ -245,6 +255,7 @@ func restoreStagedVertexCausalUndo[S comparable, T any](
 ) {
 	restoreStagedValues(&c.vertexHLC, u.hlcMap, u.hlcs)
 	restoreStagedValues(&c.vertexTombstones, u.tombstoneMap, u.tombstones)
+	restoreStagedValues(&c.vertexTombstoneEdits, u.tombstoneEditMap, u.tombstoneEdits)
 	restoreStagedValues(&c.vertexCausalBarriers, u.barrierMap, u.barriers)
 	c.vertexBarrierCount = u.barrierCount
 	restoreStagedValues(&c.vertexBarrierEdits, u.barrierEditMap, u.barrierEdits)
@@ -387,6 +398,9 @@ func (s *stagedVertexMutation[S, T]) setVertexTombstoneLocked(
 		c.vertexTombstones = make(map[S]tombstoneEntry)
 	}
 	c.vertexTombstones[key] = retained
+	if !previous.matchesFloor(retained.floor()) {
+		c.trackVertexTombstoneEditLocked(key, retained)
+	}
 	expiration = retained.expiration
 	if !expiration.IsZero() {
 		s.causal.deadlines.push(
@@ -406,6 +420,7 @@ func (s *stagedVertexMutation[S, T]) clearVertexTombstoneLocked(key S) {
 	delete(c.vertexTombstones, key)
 	s.refreshOldestVertexTombstoneDeadlineLocked()
 	if present {
+		c.trackVertexTombstoneEditLocked(key, tombstoneEntry{})
 		c.updateVertexCausalIdentityLocked(key, true, c.vertexHasCausalStateLocked(key))
 	}
 }

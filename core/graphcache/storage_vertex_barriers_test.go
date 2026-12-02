@@ -35,6 +35,7 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 	}); err != nil {
 		t.Fatal(err)
 	}
+	oldD4 := graphstore.Floor{HLC: old, Expiration: at.Add(time.Hour)}
 	graph := NewGraphCacheWithStaging[string, string](0)
 	if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorageForServing(ctx, rows, view) }); err != nil {
 		t.Fatal(err)
@@ -42,8 +43,14 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 	if err := graph.CompleteStorageRecovery(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if graph.vertexCausalBarriers != nil || graph.vertexBarrierEdits != nil || graph.CausalMetadataStats().VertexEntries != 1 {
+	if graph.vertexCausalBarriers != nil || graph.vertexBarrierEdits != nil || graph.vertexTombstoneEdits != nil ||
+		graph.CausalMetadataStats().VertexEntries != 1 {
 		t.Fatal("settled D3+D4 did not share one identity")
+	}
+	before, err := graph.appliedVertexPreimagesLocked(ctx, []string{key})
+	if err != nil || before[key].barrier.HLC != old || !before[key].tombstone.Expiration.Equal(oldD4.Expiration) ||
+		before[key].tombstone.HLC != oldD4.HLC {
+		t.Fatalf("settled floors did not resolve from the same cut: %+v/%v", before[key], err)
 	}
 	if !graph.ApplyVertexCausalBarrierHLC("other", other) {
 		t.Fatal("could not retain the independent Vertex floor")
@@ -59,6 +66,9 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 		if stamp, changed := graph.vertexBarrierEdits[key]; !changed || stamp != (hlc.Timestamp{}) {
 			t.Fatalf("applied stage did not explicitly clear D3: %+v", graph.vertexBarrierEdits)
 		}
+		if d4, changed := graph.vertexTombstoneEdits[key]; !changed || d4 != (tombstoneEntry{}) {
+			t.Fatalf("applied stage did not explicitly clear D4: %+v", graph.vertexTombstoneEdits)
+		}
 		return tx
 	}
 	publish := func(w StorageRowWriter[string, string], keys StorageKeys[string], reject error) error {
@@ -66,14 +76,15 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 			return errors.Join(w.StoreRows(ctx, rows, snap, batch, g, keys), reject)
 		})
 	}
-	reject := errors.New("reject D3 WAL")
+	reject := errors.New("reject Vertex floor WAL")
 	tx := begin()
 	if err := publish(tx, keys, reject); !errors.Is(err, reject) {
 		t.Fatalf("staged rejection = %v", err)
 	}
 	tx.Abort()
-	if len(graph.vertexBarrierEdits) != 1 || graph.vertexBarrierEdits["other"] != other || graph.vertexCausalBarriers != nil {
-		t.Fatalf("stage abort changed the dirty overlay: edits=%+v, floors=%+v", graph.vertexBarrierEdits, graph.vertexCausalBarriers)
+	if len(graph.vertexBarrierEdits) != 1 || graph.vertexBarrierEdits["other"] != other || graph.vertexCausalBarriers != nil ||
+		graph.vertexTombstoneEdits != nil || !graph.vertexTombstones[key].matchesFloor(oldD4) {
+		t.Fatal("staged abort changed the settled D4 or the unrelated D3")
 	}
 	tx = begin()
 	if err := publish(tx, keys, reject); !errors.Is(err, reject) {
@@ -81,26 +92,33 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 	}
 	tx.Commit()
 	graph.mu.Lock()
-	graph.acknowledgeVertexBarrierEditsLocked(keys.Vertices, nil) // The old D3 rejects a premature floor ACK.
+	graph.acknowledgeVertexFloorEditsLocked(keys.Vertices, nil) // The old cut rejects a premature floor ACK.
 	graph.mu.Unlock()
-	if _, changed := graph.vertexBarrierEdits[key]; !changed {
+	_, d3Changed := graph.vertexBarrierEdits[key]
+	_, d4Changed := graph.vertexTombstoneEdits[key]
+	if !d3Changed || !d4Changed {
 		t.Fatal("uncommitted floor clear was acknowledged")
+	}
+	before, err = graph.appliedVertexPreimagesLocked(ctx, []string{key})
+	if err != nil || before[key].hasFloors() {
+		t.Fatalf("the old selected floors masked the pending clears: %+v/%v", before[key], err)
 	}
 	if err := publish(graph, keys, nil); err != nil {
 		t.Fatal(err)
 	}
 	graph.StorageVertexRowsPublished(keys.Vertices)
-	if len(graph.vertexBarrierEdits) != 1 || graph.vertexBarrierEdits["other"] != other || graph.CausalMetadataStats().VertexEntries != 2 {
+	if len(graph.vertexBarrierEdits) != 1 || graph.vertexBarrierEdits["other"] != other || graph.vertexTombstoneEdits != nil ||
+		graph.CausalMetadataStats().VertexEntries != 2 {
 		t.Fatalf("repair did not acknowledge only its selected floor edit: %+v", graph.vertexBarrierEdits)
 	}
-	graph.StorageVertexBarrierPublished("other", old)
+	graph.StorageVertexFloorPublished("other", graphstore.Floor{HLC: old})
 	if graph.vertexBarrierEdits["other"] != other {
 		t.Fatal("an obsolete owned ACK released the later floor")
 	}
 	if err := publish(graph, StorageKeys[string]{Vertices: []string{"other"}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	graph.StorageVertexBarrierPublished("other", other)
+	graph.StorageVertexFloorPublished("other", graphstore.Floor{HLC: other})
 	if graph.vertexBarrierEdits != nil {
 		t.Fatalf("exact terminal floor ACK retained edits: %+v", graph.vertexBarrierEdits)
 	}
@@ -114,8 +132,8 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 		if err := graph.StoreRows(ctx, rows, v.Snapshot, &b, v.Generation, StorageKeys[string]{Vertices: []string{"other"}}); err != nil {
 			return err
 		}
-		if b.Len() != 3 { // Vertex primary and projection deletion, plus absent D4.
-			t.Fatalf("ordinary work rewrote a settled D3: %d row edits", b.Len())
+		if b.Len() != 2 { // Vertex primary and projection deletion.
+			t.Fatalf("ordinary work rewrote a settled floor: %d row edits", b.Len())
 		}
 		return nil
 	}); err != nil {
@@ -343,7 +361,7 @@ func TestServingVertexBarrierReplayRefusesBrokenStorage(t *testing.T) {
 			}
 
 			graph.mu.Lock()
-			graph.acknowledgeVertexBarrierEditsLocked([]string{"pending", "settled"}, func(key string) bool {
+			graph.acknowledgeVertexFloorEditsLocked([]string{"pending", "settled"}, func(key string) bool {
 				return key == "pending"
 			})
 			graph.mu.Unlock()
@@ -440,4 +458,54 @@ func newServingVertexBarrierTest(t *testing.T, key graphstore.FloorKey[string], 
 		t.Fatal(err)
 	}
 	return graph, db, rows
+}
+
+func TestServingVertexTombstoneAcknowledgesOnlyExactDeadline(t *testing.T) {
+	ctx := t.Context()
+	stamp := hlc.Timestamp{WallNs: 24}
+	graph, db, rows := newServingVertexBarrierTest(t, testVertexBarrierKey("independent"), stamp)
+	const key = "deleted"
+	deadline := time.Now().Add(time.Hour)
+	shorter := deadline.Add(-time.Minute)
+	graph.ApplySnapshotVertexTombstoneHLC(key, stamp, deadline)
+	graph.ApplySnapshotVertexTombstoneHLC(key, stamp, shorter)
+	graph.ApplySnapshotVertexTombstoneHLC(key, stamp, deadline)
+	want := graphstore.Floor{HLC: stamp, Expiration: shorter}
+	floor := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
+	before, err := graph.appliedVertexPreimagesLocked(ctx, []string{key})
+	if err != nil || !graph.vertexTombstoneEdits[key].matchesFloor(want) ||
+		before[key].tombstone.HLC != stamp || !before[key].tombstone.Expiration.Equal(shorter) {
+		t.Fatalf("equal-HLC replay did not preserve the earliest pending deadline: %+v/%v", before[key], err)
+	}
+	// A later application superseded the deadline owned by the earlier WAL
+	// attempt. Its selected expiry may never clear the newer applied edit.
+	obsolete := graphstore.Floor{HLC: stamp, Expiration: deadline}
+	graph.StorageVertexFloorPublished(key, obsolete)
+	graph.mu.Lock()
+	graph.installExpiryFloorLocked(graphstore.FloorExpiry[string]{
+		FloorEntry: graphstore.FloorEntry[string]{Key: floor, Floor: obsolete},
+	}, false)
+	graph.mu.Unlock()
+	if !graph.vertexTombstones[key].matchesFloor(want) || !graph.vertexTombstoneEdits[key].matchesFloor(want) {
+		t.Fatal("a stale publication or expiry retired an independent D4 deadline")
+	}
+	keys := StorageKeys[string]{Vertices: []string{key}}
+	if err := db.UpdateRows(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return graph.StoreRows(ctx, rows, snap, w, g, keys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph.StorageVertexFloorPublished(key, want)
+	if graph.vertexTombstoneEdits != nil || graph.CausalMetadataStats().VertexEntries != 2 {
+		t.Fatal("exact selected ACK lost the retained D4 identity")
+	}
+	if err := db.WithReadView(func(v *graphstore.ReadView) error {
+		got, found, err := rows.GetFloor(v.Snapshot, v.Generation, floor)
+		if err != nil || !found || got.HLC != stamp || !got.Expiration.Equal(shorter) {
+			t.Fatalf("selected D4 = %+v/%t/%v", got, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
