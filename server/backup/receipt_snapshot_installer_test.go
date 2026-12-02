@@ -191,7 +191,7 @@ func (f receiptInstallTargetFunc) InstallOwnedReceiptBaseline(ctx context.Contex
 
 type receiptSnapshotSelectionCodec struct {
 	ReceiptBaselineCodec
-	afterGraph func(context.Context, *graphstore.Generation) error
+	afterGraph func(context.Context, *graphstore.Generation, *graphcache.GraphCache[string, *pb.Vertex]) error
 }
 
 func (c receiptSnapshotSelectionCodec) StageReceiptBaselineCapture(
@@ -210,15 +210,15 @@ func (c receiptSnapshotSelectionCodec) StageReceiptBaselineCapture(
 	if capture.GraphSource == nil || prepare == nil || candidate.Graph != nil {
 		return nil, nil, errors.New("test expected sealed direct native graph staging")
 	}
-	candidate.PrepareGraph = func(ctx context.Context, target *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], error) {
-		graph, err := prepare(ctx, target)
+	candidate.PrepareGraph = func(ctx context.Context, target *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], time.Time, error) {
+		graph, at, err := prepare(ctx, target)
 		if err != nil {
-			return nil, err
+			return nil, time.Time{}, err
 		}
-		if err := c.afterGraph(ctx, target); err != nil {
-			return nil, err
+		if err := c.afterGraph(ctx, target, graph); err != nil {
+			return nil, time.Time{}, err
 		}
-		return graph, nil
+		return graph, at, nil
 	}
 	return candidate, frames, nil
 }
@@ -237,8 +237,10 @@ func TestReceiptSnapshotStreamedRowsRejectSelectionDriftAndReopen(t *testing.T) 
 	}
 	drift := true
 	var stages int
-	codec := receiptSnapshotSelectionCodec{afterGraph: func(ctx context.Context, target *graphstore.Generation) error {
+	var candidateProjection *graphcache.GraphCache[string, *pb.Vertex]
+	codec := receiptSnapshotSelectionCodec{afterGraph: func(ctx context.Context, target *graphstore.Generation, graph *graphcache.GraphCache[string, *pb.Vertex]) error {
 		stages++
+		candidateProjection = graph
 		if !drift {
 			return nil
 		}
@@ -315,16 +317,81 @@ func TestReceiptSnapshotStreamedRowsRejectSelectionDriftAndReopen(t *testing.T) 
 	if result, err := install(runtime); err != nil || result.Header == nil || stages != 4 {
 		t.Fatalf("native selection retry = %+v/%v, stages=%d", result, err, stages)
 	}
+	if candidateProjection == nil || !candidateProjection.StorageBoundTo(runtime.GraphStore()) || candidateProjection.VertexCount() != 2 {
+		t.Fatal("changed Graph did not build a detached cold projection")
+	}
 	check(runtime, true)
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
 	}
 	runtime = reopen()
 	check(runtime, true)
+	old, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOpen := true
+	defer func() {
+		if oldOpen {
+			if err := old.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+
+	next := expected
+	next.Graph = cloneReceiptSnapshotCollectorFrames(expected.Graph)
+	header := next.Graph[0].GetHeader()
+	header.CutoffLocalSeq++
+	header.GetCutoffHlc().Logical++
+	for key := range header.GetCutoffSeqPerOrigin() {
+		header.CutoffSeqPerOrigin[key]++
+	}
+	next.Origins = slices.Clone(expected.Origins)
+	next.Origins[0].LastSeq++
+	next.Origins[0].LastHLC.Logical++
+	nextStore, err := mutationreceipt.NewFromSnapshot(next.Policy, next.Receipts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendReceiptSnapshotTestRow(t, nextStore, policy.Epoch, next.Receipts.ClockHighWater(), 0x36)
+	next.Receipts, err = nextStore.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames, err = dataruntime.PrepareReceiptSnapshotFrames(next, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if result, err := install(runtime); err != nil || result.Header == nil || stages != 5 {
 		t.Fatalf("native replacement over exact existing receipt cut = %+v/%v, stages=%d", result, err, stages)
 	}
+	if candidateProjection == nil || candidateProjection.StorageBoundTo(runtime.GraphStore()) ||
+		candidateProjection.VertexCount() != 0 || candidateProjection.EdgeCount() != 0 {
+		t.Fatal("equal native receipt Graph allocated detached serving descriptors")
+	}
+	if err := runtime.GraphStore().WithReadView(func(selected *graphstore.ReadView) error {
+		equal, err := old.Rows().EqualGraph(ctx, selected.Rows())
+		if err != nil || !equal || selected.Generation == old.Generation {
+			t.Fatalf("selected physical Graph = %t/%v, old=%d new=%d", equal, err, old.Generation, selected.Generation)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expected = next
 	check(runtime, true)
+	if length, _, evicted := runtime.MutationLogStats(); length != 0 || evicted != 2 {
+		t.Fatalf("receipt relay did not select exactly one new boundary: %d/%d", length, evicted)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	oldOpen = false
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(reopen(), true)
 }
 
 func TestReceiptSnapshotStreamedRowsVerifySealAfterLastReceipt(t *testing.T) {
@@ -767,8 +834,11 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 		t.Fatal("sealed namespaced receipt baselines must prepare their Graph directly")
 	}
 	_, direct := newReceiptSnapshotTestGeneration(t)
-	projection, err := streamed.PrepareGraph(ctx, direct)
+	projection, at, err := streamed.PrepareGraph(ctx, direct)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := projection.RestoreStagedStorage(ctx, rows, direct, at); err != nil {
 		t.Fatal(err)
 	}
 	if !projection.StorageBoundTo(direct.Database()) || projection.VertexCount() != 552 || projection.EdgeCount() != 1 {
@@ -1032,7 +1102,7 @@ func TestSealedLogicalReceiptGraphStagesImplicitEndpoints(t *testing.T) {
 		t.Fatal("logical native install retained a materialized intermediate")
 	}
 	_, staged := newReceiptSnapshotTestGeneration(t)
-	if _, err := candidate.PrepareGraph(ctx, staged); err != nil {
+	if _, _, err := candidate.PrepareGraph(ctx, staged); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := graphstorage.Rows()

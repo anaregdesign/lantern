@@ -218,6 +218,17 @@ func (c *GraphCache[S, T]) VertexPutSupersededByAppliedFloor(key S, stamp hlc.Ti
 // The serving publisher serializes this call with owner repair and excludes
 // other graph-changing effects on the request keys.
 func (c *GraphCache[S, T]) ApplyStoredReplicatedVertexDeletes(ctx context.Context, keys []S, stamp hlc.Timestamp, expiration time.Time, lineage uint64, owners map[S]StoredVertexPutWitness[T]) (DeleteOutcomes, error) {
+	return c.applyStoredVertexDeletes(ctx, keys, stamp, expiration, lineage, owners, false)
+}
+
+// ApplyStoredLocalVertexDeletes admits exact local Delete effects when the
+// serving owner has proved that other pending effects cannot edit their
+// Vertex rows. Local causal capacity limits still apply.
+func (c *GraphCache[S, T]) ApplyStoredLocalVertexDeletes(ctx context.Context, keys []S, stamp hlc.Timestamp, expiration time.Time, lineage uint64) (DeleteOutcomes, error) {
+	return c.applyStoredVertexDeletes(ctx, keys, stamp, expiration, lineage, nil, true)
+}
+
+func (c *GraphCache[S, T]) applyStoredVertexDeletes(ctx context.Context, keys []S, stamp hlc.Timestamp, expiration time.Time, lineage uint64, owners map[S]StoredVertexPutWitness[T], strict bool) (DeleteOutcomes, error) {
 	readBefore := func() (map[S]storedVertexBefore, error) {
 		preimages := make(map[S]storedVertexBefore, len(keys))
 		err := c.withStoredVertexPreimageCut(ctx, lineage, func(view *graphstore.ReadView) error {
@@ -235,7 +246,7 @@ func (c *GraphCache[S, T]) ApplyStoredReplicatedVertexDeletes(ctx context.Contex
 		})
 		return preimages, err
 	}
-	_, outcomes, err := c.deleteVerticesHLC(keys, stamp, expiration, false, false, true, readBefore)
+	_, outcomes, err := c.deleteVerticesHLC(keys, stamp, expiration, strict, false, true, readBefore)
 	return outcomes, err
 }
 

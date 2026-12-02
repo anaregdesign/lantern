@@ -237,6 +237,11 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		*pb.MutationOp_PutEdge, *pb.MutationOp_PutEdges, *pb.MutationOp_ReplicatedPutEdges,
 		*pb.MutationOp_DeleteEdge, *pb.MutationOp_DeleteEdges:
 		// The Edge apply route first tries to acquire independent row ownership.
+	case *pb.MutationOp_DeleteVertex, *pb.MutationOp_DeleteVertices:
+		vertexCut, err = s.exactVertexDeleteCut(m, vertexCut)
+		if err != nil {
+			return graphApplyResult{}, err
+		}
 	default:
 		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
 			return graphApplyResult{}, err
@@ -362,7 +367,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 
 	case *pb.MutationOp_DeleteVertex:
 		if useTomb {
-			rows, owner, err := s.applyOwnedVertexDeletes(ctx, []string{op.DeleteVertex.GetKey()}, ts, tombExp, vertexCut)
+			rows, owner, err := s.applyOwnedVertexDeletes(ctx, []string{op.DeleteVertex.GetKey()}, ts, tombExp, vertexCut, false)
 			if err != nil {
 				return graphApplyResult{}, writeError(err)
 			}
@@ -383,7 +388,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 
 	case *pb.MutationOp_DeleteVertices:
 		if useTomb {
-			rows, owner, err := s.applyOwnedVertexDeletes(ctx, op.DeleteVertices.GetKeys(), ts, tombExp, vertexCut)
+			rows, owner, err := s.applyOwnedVertexDeletes(ctx, op.DeleteVertices.GetKeys(), ts, tombExp, vertexCut, false)
 			if err != nil {
 				return graphApplyResult{}, writeError(err)
 			}

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -126,16 +127,15 @@ func (s *Executor) installReceiptBaseline(
 		if err != nil {
 			return fmt.Errorf("service: identify combined receipt baseline: %w", err)
 		}
-		target, ledger, err := s.stageTarpReceiptBaseline(ctx, prepared)
+		stage, err := s.stageTarpReceiptBaseline(ctx, prepared)
 		if err != nil {
 			return err
 		}
 		err = func() error {
-			defer target.Abort()
+			defer stage.target.Abort()
 			if err := receiptRuntime.injectInstallFault(receiptBaselineAfterStageBeforeFinalCut); err != nil {
 				return err
 			}
-			stage := &tarpReceiptInstall{target: target, ledger: ledger, originCount: len(prepared.candidate.Origins)}
 			return s.commitReceiptBaselineAttempt(ctx, receiptRuntime, policyStore.PolicyFingerprint(), observed, prepared.candidate, size, digest, stage)
 		}()
 		if err == nil {
@@ -374,7 +374,12 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		// detached candidate was decoded. Rebind only local admission/GC
 		// policy under the final cut; graph, receipts and indexes stay intact.
 		s.runtime.configureCandidateOperationalPolicy(candidate.Graph)
-		graphStage, err := s.runtime.graph.BeginWholeStateInstall(candidate.Graph)
+		var graphStage *graphcache.WholeStateInstall[string, *pb.Vertex]
+		if tarpInstall.reusedGraph != nil {
+			graphStage, err = s.runtime.graph.BeginEquivalentStorageGenerationInstall(candidate.Graph, tarpInstall.reusedGraph)
+		} else {
+			graphStage, err = s.runtime.graph.BeginWholeStateInstall(candidate.Graph)
+		}
 		if err != nil {
 			return fmt.Errorf("service: stage graph baseline: %w", err)
 		}

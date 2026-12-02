@@ -411,12 +411,19 @@ func (s *Executor) overlapsPendingVertexEndpoints(endpoints map[string]struct{})
 // operation. Protected contribution Deletes keep their existing point writer.
 // Prefix callers supply the exact preflight victims.
 func (s *Executor) checkUnscopedOwnedEdgeOverlap(m *pb.Mutation) error {
+	_, err := s.checkOwnedEdgeOverlap(m, false)
+	return err
+}
+
+// The caller may allow an exact Vertex Delete across protected Add owners
+// when dangling history is retained and the Delete will use its own row plan.
+func (s *Executor) checkOwnedEdgeOverlap(m *pb.Mutation, allowProtectedAdd bool) (bool, error) {
 	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
-		return nil
+		return false, nil
 	}
 	keys, err := tarpMutationKeys(m)
 	if err != nil {
-		return nil // The caller validates the operation shape.
+		return false, nil // The caller validates the operation shape.
 	}
 	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(keys.Edges))
 	for _, key := range keys.Edges {
@@ -433,7 +440,7 @@ func (s *Executor) checkUnscopedOwnedEdgeOverlap(m *pb.Mutation) error {
 			endpoints[key.Head] = struct{}{}
 		}
 		if s.overlapsPendingVertexEndpoints(endpoints) {
-			return connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
+			return false, connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
 		}
 	}
 	match := func(key graphcache.EdgeKey[string]) bool {
@@ -442,15 +449,24 @@ func (s *Executor) checkUnscopedOwnedEdgeOverlap(m *pb.Mutation) error {
 		_, head := vertices[key.Head]
 		return edge || tail || head
 	}
+	var overlapsProtectedAdd bool
 	if s.anyPendingOwnedEdgeReset(match) || s.anyPendingGraphAdd(func(effect *graphAddEffectEnvelope) bool {
 		if len(keys.Contributions) != 0 && !effect.ownedRows.RequiresIsolatedStorage() {
 			return false
 		}
-		return acceptedAddEdgeMatches(effect, match)
+		if !acceptedAddEdgeMatches(effect, match) {
+			return false
+		}
+		if allowProtectedAdd && effect.GraphMutation().GetOp().GetNoEndpointCreation() &&
+			effect.ownedRows.RequiresIsolatedStorage() && effect.ownedRows.PreservesEndpoints() {
+			overlapsProtectedAdd = true
+			return false
+		}
+		return true
 	}) {
-		return connect.NewError(connect.CodeUnavailable, errPendingEdgeAddRepair)
+		return false, connect.NewError(connect.CodeUnavailable, errPendingEdgeAddRepair)
 	}
-	return nil
+	return overlapsProtectedAdd, nil
 }
 
 func replicatedEdgeAddItems(m *pb.Mutation) (string, []graphcache.EdgeItem[string]) {

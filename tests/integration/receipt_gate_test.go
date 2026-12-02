@@ -7487,3 +7487,211 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 		t.Fatalf("restart origin frontier = source %d, local %d", incoming, local)
 	}
 }
+
+func TestDurableReceiptSnapshotSignedWireReusesEquivalentGraph(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	const namespace, resident = "namespaced-v1", "equivalent-receipt-resident"
+	now := time.Now().UTC()
+	observed, clockID := now.Add(2*time.Second), new(byte)
+	var configs [2]service.ReceiptDatabaseConfig
+	var configuredTarget atomic.Pointer[graphcache.GraphCache[string, *pb.Vertex]]
+	f := newPeerSecurityFixture(t, peerSecurityOptions{
+		Now:        func() time.Time { return observed },
+		TimeBounds: func() (time.Time, time.Time, error) { return observed, observed, nil },
+		Time: func() (provider.PeerTimeObservation, error) {
+			return peerWireObservation{clockID, observed, observed, 0}, nil
+		},
+		LogOptions: func(int) mutationlog.Options { return mutationlog.Options{Capacity: 2, SubscriberBuffer: 4} },
+		OpenData: func(index int, path string, id hlc.NodeID, log mutationlog.Options) (*service.ServingRuntime, error) {
+			config := durableReceiptWireConfig(path, id)
+			config.NamespaceFormat, config.Log = namespace, log
+			config.Now, config.Receipt.ClockHighWater = now, now
+			configure := config.ConfigureGraph
+			config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+				if err := configure(graph); err != nil {
+					return err
+				}
+				graph.RetainDanglingEdgeHistory()
+				if index == 1 {
+					configuredTarget.Store(graph)
+				}
+				return nil
+			}
+			configs[index] = config
+			runtime, err := service.OpenReceiptDatabase(ctx, config, true)
+			if err != nil {
+				return nil, err
+			}
+			runtime.Executor().WithTombstoneTTL(time.Hour)
+			return runtime, nil
+		},
+	})
+	source := mountReceiptProtocolWireRuntime(t, f.data[0], configs[0], provider.NetConfig{}, time.Hour, provider.ReceiptModeFresh)
+	target := mountReceiptProtocolWireRuntime(t, f.data[1], configs[1], provider.NetConfig{}, time.Hour, provider.ReceiptModeFresh)
+	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	installer := newDurableReceiptSnapshotInstaller(t, configs[1], target.server)
+	start := func() func() {
+		t.Helper()
+		runCtx, stop := context.WithCancel(ctx)
+		pump := replication.NewPump(replication.Config{
+			NodeID: configs[1].NodeID, NamespaceFormat: namespace, Peers: []string{f.servers[0].URL},
+			PeerTransport: transport, BackoffMin: 5 * time.Millisecond, BackoffMax: 20 * time.Millisecond,
+			SearchConfigFingerprint: target.server.svc.SearchConfigFingerprint(),
+		}, target.server.svc, installer)
+		done := make(chan error, 1)
+		go func() { done <- pump.Run(runCtx) }()
+		return sync.OnceFunc(func() {
+			stop()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(time.Second):
+				t.Errorf("signed receipt Pump did not stop: %+v", pump.Snapshot())
+			}
+		})
+	}
+	expiration := timestamppb.New(now.Add(time.Hour))
+	if _, err := source.raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{
+		Vertex: &pb.Vertex{Key: resident, Value: &pb.Vertex_String_{String_: resident}, Expiration: expiration},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	stopSeed := start()
+	defer stopSeed()
+	if !waitForVertex(t, target.runtime.GraphCache(), "data:"+resident, 4*time.Second) {
+		t.Fatal("initial signed Subscribe did not deliver the Graph")
+	}
+	stopSeed()
+	before, ok := f.lastSeq(1)
+	if !ok || target.server.svc.LocalSeq(configs[0].NodeID) != 1 {
+		t.Fatal("receiver did not commit the initial relay and origin")
+	}
+	oldEndpoint := receiptProtocolCapability(t, target).GetEndpoint()
+	finishBackup := pinNativeSnapshotBackup(t, ctx, target.server.svc.Public().BackupSnapshot)
+	old, err := target.runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeOld := sync.OnceFunc(func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	defer closeOld()
+
+	status := func(raw graphv1connect.LanternServiceClient, id []byte) *pb.ReceiptStatus {
+		t.Helper()
+		got, err := raw.GetReceiptStatus(ctx, connect.NewRequest(&pb.GetReceiptStatusRequest{OperationId: id}))
+		if err != nil || got.Msg.GetStatus() == nil {
+			t.Fatalf("receipt status = %v/%v", got, err)
+		}
+		return got.Msg.GetStatus()
+	}
+	sourceCapability := receiptProtocolCapability(t, source)
+	var original []*pb.ReceiptStatus
+	var ids [][]byte
+	for nonce := byte(0x61); nonce <= 0x64; nonce++ {
+		receipt := receiptProtocolContext(t, sourceCapability, nonce, 1, now)
+		response, err := source.raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{
+			Vertex:         &pb.Vertex{Key: resident, Value: &pb.Vertex_String_{String_: "condition did not apply"}},
+			IfAbsent:       true,
+			ReceiptContext: receipt,
+		}))
+		if err != nil || response.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET {
+			t.Fatalf("receipt-only Put = %v/%v", response, err)
+		}
+		id := receipt.GetOperationIds()[0]
+		got := status(source.raw, id)
+		if got.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED {
+			t.Fatalf("source receipt-only decision not confirmed: %v", got)
+		}
+		original, ids = append(original, got), append(ids, id)
+	}
+	sourceOrigin := configs[0].NodeID
+	cutoff := source.server.svc.LocalSeq(sourceOrigin)
+	if first, ok := f.firstSeq(0); !ok || first <= 2 || cutoff != 5 {
+		t.Fatalf("receipt-only commits did not produce a relay gap: %d/%t cutoff=%d", first, ok, cutoff)
+	}
+	if err := source.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		equal, err := old.Rows().EqualGraph(ctx, view.Rows())
+		if err != nil || !equal {
+			t.Fatalf("source receipts changed Graph bytes: %t/%v", equal, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stopInstall := start()
+	defer stopInstall()
+	wait, doneWaiting := context.WithTimeout(ctx, 5*time.Second)
+	defer doneWaiting()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for target.server.svc.LocalSeq(sourceOrigin) != cutoff {
+		select {
+		case <-ticker.C:
+		case <-wait.Done():
+			t.Fatalf("signed receipt receiver frontier = %d, want %d: %v", target.server.svc.LocalSeq(sourceOrigin), cutoff, wait.Err())
+		}
+	}
+	stopInstall()
+	projected := configuredTarget.Load()
+	if projected == nil || projected == target.runtime.GraphCache() || projected.StorageBoundTo(target.runtime.GraphStore()) ||
+		projected.VertexCount() != 0 || projected.EdgeCount() != 0 {
+		t.Fatal("signed equivalent Snapshot constructed detached Graph descriptors")
+	}
+	if after, ok := f.lastSeq(1); !ok || after != before+1 {
+		t.Fatalf("receipt baseline advanced relay %d → %d (%t)", before, after, ok)
+	}
+	if err := target.runtime.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+		equal, err := old.Rows().EqualGraph(ctx, active.Rows())
+		if err != nil || !equal || old.Generation == active.Generation {
+			t.Fatalf("selected active Graph = %t/%v, generations %d → %d", equal, err, old.Generation, active.Generation)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if records := finishBackup(); len(records) != 1 || records[0].GetVertex().GetKey() != resident ||
+		!proto.Equal(records[0].GetVertex().GetExpiration(), expiration) {
+		t.Fatalf("pinned Backup lost original vertex: %v", records)
+	}
+	if newEndpoint := receiptProtocolCapability(t, target).GetEndpoint(); proto.Equal(newEndpoint, oldEndpoint) {
+		t.Fatal("equivalent Graph selector did not rotate the receipt endpoint")
+	}
+	check := func(wire receiptProtocolWireServer) {
+		t.Helper()
+		for i, id := range ids {
+			if got := status(wire.raw, id); !proto.Equal(got, original[i]) {
+				t.Fatalf("selected receipt %d = %v, want %v", i, got, original[i])
+			}
+		}
+		if got := wire.server.svc.LocalSeq(sourceOrigin); got != cutoff {
+			t.Fatalf("installed source frontier = %d, want %d", got, cutoff)
+		}
+	}
+	check(target)
+	closeOld()
+	if err := target.runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	config := configs[1]
+	config.Now = time.Now()
+	config.Receipt.ClockHighWater = config.Now
+	reopened, err := service.OpenReceiptDatabase(ctx, config, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	check(mountReceiptProtocolWireRuntime(t, reopened, config, provider.NetConfig{}, time.Hour, provider.ReceiptModeRestart))
+}

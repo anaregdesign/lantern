@@ -66,9 +66,10 @@ type ReceiptBaselineArchiveCodec interface {
 type ReceiptBaselineCandidate struct {
 	NamespaceFormat string
 	Graph           *graphcache.GraphCache[string, *pb.Vertex]
-	// PrepareGraph stages a native cut directly and returns only its cold
-	// projection. It is called per attempt with a new unpublished generation.
-	PrepareGraph   func(context.Context, *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], error)
+	// PrepareGraph stages a verified native cut directly. It returns the
+	// empty configured candidate and the same time sample for cold restore
+	// if the runtime needs a new projection. Each attempt owns a new target.
+	PrepareGraph   func(context.Context, *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], time.Time, error)
 	Receipts       *mutationreceipt.Store
 	Retired        mutationreceipt.RetiredCatalogSnapshot
 	Policy         mutationreceipt.Config

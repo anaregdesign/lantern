@@ -550,11 +550,11 @@ func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, p
 
 // stageTarpReceiptBaseline stores only the detached, verified candidate.
 // The final cut rechecks receipt dominance, graph policy and origin continuity.
-func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedReceiptBaselineAttempt) (*graphstore.Generation, tarpReceiptCut, error) {
+func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedReceiptBaselineAttempt) (*tarpReceiptInstall, error) {
 	var cut tarpReceiptCut
 	target, err := s.runtime.tarp.db.BeginGeneration()
 	if err != nil {
-		return nil, cut, err
+		return nil, err
 	}
 	ok := false
 	defer func() {
@@ -562,22 +562,34 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 			target.Abort()
 		}
 	}()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		return nil, err
+	}
+	var reusedGraph *graphcache.ColdVertexSnapshotBase
 	if item.candidate.PrepareGraph != nil {
-		item.candidate.Graph, err = item.candidate.PrepareGraph(ctx, target)
+		var at time.Time
+		item.candidate.Graph, at, err = item.candidate.PrepareGraph(ctx, target)
 		if err != nil {
-			return nil, cut, err
+			return nil, err
 		}
-		if item.candidate.Graph == nil || !item.candidate.Graph.StorageBoundTo(target.Database()) {
-			return nil, cut, errors.New("service: prepared receipt graph lacks its target storage binding")
+		if item.candidate.Graph == nil || at.IsZero() {
+			return nil, errors.New("service: incomplete prepared receipt graph")
 		}
-	} else {
-		rows, err := graphstorage.Rows()
+		reusedGraph, err = s.reusableReceiptGraph(ctx, rows, target)
 		if err != nil {
-			return nil, cut, err
+			return nil, err
 		}
-		if err = item.candidate.Graph.WriteStorageGeneration(ctx, rows, target); err != nil {
-			return nil, cut, err
+		if reusedGraph == nil {
+			if err := item.candidate.Graph.RestoreStagedStorage(ctx, rows, target, at); err != nil {
+				return nil, err
+			}
+			if !item.candidate.Graph.StorageBoundTo(target.Database()) {
+				return nil, errors.New("service: prepared receipt graph lacks its target storage binding")
+			}
 		}
+	} else if err := item.candidate.Graph.WriteStorageGeneration(ctx, rows, target); err != nil {
+		return nil, err
 	}
 	active := item.capture.Receipts
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}
@@ -606,7 +618,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		return batch.Flush()
 	}
 	if err = writeReceipts(active.Receipts, nil); err != nil {
-		return nil, cut, err
+		return nil, err
 	}
 	for _, member := range item.capture.Retired.Epochs {
 		p := member.Policy
@@ -614,24 +626,82 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		wire := receiptSnapshotPolicy(cfg, member.State.PolicyFingerprint)
 		raw, e := proto.MarshalOptions{Deterministic: true}.Marshal(wire)
 		if e != nil {
-			return nil, cut, e
+			return nil, e
 		}
 		if e = target.Apply(func(gen uint64, w graphstore.Writer) error {
 			cut.addRetired(tarpRetiredPolicy, p.Epoch[:], raw)
 			w.Put(append(tarpServiceKey(gen, tarpRetiredPolicy), p.Epoch[:]...), raw)
 			return nil
 		}); e != nil {
-			return nil, cut, e
+			return nil, e
 		}
 		if e = writeReceipts(member.State.Receipts, &p.Epoch); e != nil {
-			return nil, cut, e
+			return nil, e
 		}
 	}
 	if err = stageTarpOrigins(ctx, target, item.candidate.Origins); err != nil {
-		return nil, cut, err
+		return nil, err
 	}
 	ok = true
-	return target, cut, nil
+	return &tarpReceiptInstall{
+		target: target, ledger: cut, originCount: len(item.candidate.Origins), reusedGraph: reusedGraph,
+	}, nil
+}
+
+// reusableReceiptGraph binds exact physical equality to the same reserved
+// revision as the serving descriptor proof. Any subsequent active revision
+// change makes Generation.Publish refuse that attempt.
+func (s *Executor) reusableReceiptGraph(
+	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation,
+) (_ *graphcache.ColdVertexSnapshotBase, err error) {
+	var equal bool
+	err = target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
+		var compareErr error
+		equal, compareErr = staged.EqualGraph(ctx, active)
+		if compareErr != nil {
+			return s.receiptGraphReuseProbeError(ctx, compareErr)
+		}
+		if equal {
+			// Reuse skips detached recovery. Check its mandatory staged
+			// projection metadata on the very cut used for equality.
+			return staged.VerifyGraphMetadata(ctx)
+		}
+		return nil
+	})
+	if err != nil || !equal {
+		return nil, err
+	}
+	base, err := target.PinBase(ctx)
+	if errors.Is(err, graphstore.ErrGenerationChanged) {
+		// The existing selector retries against a fresh base after drift.
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, s.receiptGraphReuseProbeError(ctx, err)
+	}
+	defer func() { err = errors.Join(err, base.Close()) }()
+	certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, base)
+	if err != nil {
+		return nil, s.receiptGraphReuseProbeError(ctx, err)
+	}
+	if !certified.CanReuseDescriptors(base) {
+		return nil, nil
+	}
+	return certified, nil
+}
+
+// A localized sealed DATA read failure can disqualify the optional reuse
+// proof without fencing the database. The caller still has to complete
+// normal detached recovery of every required staged row before selection.
+func (s *Executor) receiptGraphReuseProbeError(ctx context.Context, err error) error {
+	if !errors.Is(err, tarp.ErrDataUnavailable) || errors.Is(err, tarp.ErrUnhealthy) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if canceled := ctx.Err(); canceled != nil {
+		return canceled
+	}
+	return s.storageFault()
 }
 
 func stageTarpOrigins(ctx context.Context, target *graphstore.Generation, origins []OriginState) error {
@@ -656,6 +726,7 @@ type tarpReceiptInstall struct {
 	target      *graphstore.Generation
 	ledger      tarpReceiptCut
 	originCount int
+	reusedGraph *graphcache.ColdVertexSnapshotBase
 }
 
 func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker, release func(mutationlog.Entry)) error {
