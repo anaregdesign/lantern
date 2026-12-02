@@ -156,7 +156,7 @@ type GraphCache[S comparable, T any] struct {
 	edgeCausalBarriers   map[EdgeKey[S]]hlc.Timestamp
 
 	// causalLimits and the usage counters implement the separate HA metadata
-	// budget (#1204). A ledger entry represents one causal identity regardless
+	// budget (#1204). One slot represents one causal identity regardless
 	// of whether its current floor is carried by a live HLC watermark, an
 	// accepted-expired Put barrier, or a Delete tombstone. Keeping transitions
 	// in one slot prevents TTL GC and barrier→tombstone replacement from
@@ -164,11 +164,10 @@ type GraphCache[S comparable, T any] struct {
 	// admission but still updates these counters so operators can observe an
 	// over-limit converged replica.
 	causalLimits               CausalMetadataLimits
-	vertexFloorUsage           map[S]struct{} // Identities with a barrier or tombstone and no vertexHLC entry.
+	vertexCausalIdentityCount  int
 	edgeCausalIdentityCount    int
 	vertexCausalUsageBytes     uint64
 	edgeCausalUsageBytes       uint64
-	vertexFloorUsagePeak       int
 	vertexCausalHighWater      int
 	edgeCausalHighWater        int
 	vertexCausalBytesHighWater uint64

@@ -213,7 +213,7 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 	stats := CausalMetadataStats{
 		MaxVertexEntries:              c.causalLimits.MaxVertexEntries,
 		MaxEdgeEntries:                c.causalLimits.MaxEdgeEntries,
-		VertexEntries:                 c.vertexCausalEntriesLocked(),
+		VertexEntries:                 c.vertexCausalIdentityCount,
 		EdgeEntries:                   c.edgeCausalEntriesLocked(),
 		VertexEstimatedBytes:          c.vertexCausalEstimatedBytesLocked(),
 		EdgeEstimatedBytes:            c.edgeCausalEstimatedBytesLocked(),
@@ -354,57 +354,21 @@ func causalEdgeEstimatedBytes[S comparable](key EdgeKey[S]) uint64 {
 	return causalEdgeIdentityBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
 }
 
-func (c *GraphCache[S, T]) vertexCausalEntriesLocked() int {
-	return len(c.vertexHLC) + len(c.vertexFloorUsage)
-}
-
-// updateVertexCausalUsageLocked maintains the identity union after the
-// watermark, barrier or tombstone has changed. A watermark already owns
-// membership, so only floor-only identities need a companion set.
-func (c *GraphCache[S, T]) updateVertexCausalUsageLocked(key S, wasClocked, clocked bool) (removedFloorOnly bool) {
-	_, wasFloorOnly := c.vertexFloorUsage[key]
-	floorOnly := !clocked && c.vertexHasFloorsLocked(key)
-	if floorOnly && !wasFloorOnly {
-		if c.vertexFloorUsage == nil {
-			c.vertexFloorUsage = make(map[S]struct{})
-		}
-		c.vertexFloorUsage[key] = struct{}{}
-		c.vertexFloorUsagePeak = max(c.vertexFloorUsagePeak, len(c.vertexFloorUsage))
+// updateVertexCausalIdentityLocked counts the union of a watermark, barrier,
+// and retained D4. The caller supplies membership on both sides of a change.
+func (c *GraphCache[S, T]) updateVertexCausalIdentityLocked(key S, before, after bool) {
+	if before == after {
+		return
 	}
-	if wasFloorOnly && !floorOnly {
-		delete(c.vertexFloorUsage, key)
-		removedFloorOnly = true
-		if len(c.vertexFloorUsage) == 0 {
-			c.vertexFloorUsage = nil
-			c.vertexFloorUsagePeak = 0
-		}
-	}
-	wasRetained := wasClocked || wasFloorOnly
-	retained := clocked || floorOnly
-	if retained != wasRetained {
-		bytes := causalVertexIdentityBaseBytes + causalKeyPayloadBytes(key)
-		if retained {
-			c.vertexCausalUsageBytes += bytes
-			c.vertexCausalHighWater = max(c.vertexCausalHighWater, c.vertexCausalEntriesLocked())
-			c.updateVertexCausalBytesHighWaterLocked()
-		} else {
-			c.vertexCausalUsageBytes -= bytes
-		}
-	}
-	return removedFloorOnly
-}
-
-// Floor-only changes cannot change membership while a live watermark owns it.
-func (c *GraphCache[S, T]) updateVertexFloorUsageLocked(key S) bool {
-	if _, clocked := c.vertexHLC[key]; clocked {
-		return false
-	}
-	return c.updateVertexCausalUsageLocked(key, false, false)
-}
-
-func (c *GraphCache[S, T]) reconcileVertexFloorUsageLocked(key S) {
-	if c.updateVertexFloorUsageLocked(key) {
-		c.shrinkVertexFloorUsageLocked()
+	bytes := causalVertexIdentityBaseBytes + causalKeyPayloadBytes(key)
+	if after {
+		c.vertexCausalIdentityCount++
+		c.vertexCausalUsageBytes += bytes
+		c.vertexCausalHighWater = max(c.vertexCausalHighWater, c.vertexCausalIdentityCount)
+		c.updateVertexCausalBytesHighWaterLocked()
+	} else {
+		c.vertexCausalIdentityCount--
+		c.vertexCausalUsageBytes -= bytes
 	}
 }
 
@@ -442,6 +406,12 @@ func (c *GraphCache[S, T]) vertexHasFloorsLocked(key S) bool {
 	return ok
 }
 
+func (c *GraphCache[S, T]) vertexHasCausalStateLocked(key S) bool {
+	// An elapsed D4 still owns a slot until reclamation removes the record.
+	_, clocked := c.vertexHLC[key]
+	return clocked || c.vertexHasFloorsLocked(key)
+}
+
 func (c *GraphCache[S, T]) edgeHasFloorsLocked(key EdgeKey[S]) bool {
 	if _, ok := c.edgeCausalBarriers[key]; ok {
 		return true
@@ -458,19 +428,6 @@ func (c *GraphCache[S, T]) edgeHasCausalStateLocked(key EdgeKey[S]) bool {
 	return stamp != (hlc.Timestamp{})
 }
 
-func (c *GraphCache[S, T]) shrinkVertexFloorUsageLocked() {
-	after := len(c.vertexFloorUsage)
-	if c.vertexFloorUsagePeak < causalUsageShrinkFloor || after > c.vertexFloorUsagePeak/causalUsageShrinkDivisor {
-		return
-	}
-	rebuilt := make(map[S]struct{}, after)
-	for key := range c.vertexFloorUsage {
-		rebuilt[key] = struct{}{}
-	}
-	c.vertexFloorUsage = rebuilt
-	c.vertexFloorUsagePeak = after
-}
-
 func (c *GraphCache[S, T]) checkVertexCausalCapacityLocked(keys []S) error {
 	limit := c.causalLimits.MaxVertexEntries
 	if limit <= 0 {
@@ -483,16 +440,14 @@ func (c *GraphCache[S, T]) checkVertexCausalCapacityLocked(keys []S) error {
 			continue
 		}
 		seen[key] = struct{}{}
-		if _, clocked := c.vertexHLC[key]; !clocked {
-			if _, floorOnly := c.vertexFloorUsage[key]; !floorOnly {
-				requested++
-			}
+		if !c.vertexHasCausalStateLocked(key) {
+			requested++
 		}
 	}
 	if requested == 0 {
 		return nil
 	}
-	current := c.vertexCausalEntriesLocked()
+	current := c.vertexCausalIdentityCount
 	if current+requested <= limit {
 		return nil
 	}

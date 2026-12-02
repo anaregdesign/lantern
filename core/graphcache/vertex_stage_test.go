@@ -43,11 +43,14 @@ func TestVertexPutTransactionAbortRestoresExactState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := c.vertexFloorUsage["expire"]; !ok {
-		t.Error("staged expired Vertex lacks floor-only membership")
+	if _, clocked := c.vertexHLC["expire"]; clocked || !c.vertexHasFloorsLocked("expire") {
+		t.Error("staged expired Vertex must retain only its floor")
 	}
-	if _, ok := c.vertexFloorUsage["floor"]; ok {
-		t.Error("staged live watermark duplicated in the floor-only set")
+	if _, clocked := c.vertexHLC["floor"]; !clocked || c.vertexHasFloorsLocked("floor") {
+		t.Error("staged resurrected Vertex must retain only its watermark")
+	}
+	if got := c.vertexCausalIdentityCount; got != 4 {
+		t.Errorf("staged Vertex causal identities = %d, want 4", got)
 	}
 	tx.Abort()
 	tx.Abort()

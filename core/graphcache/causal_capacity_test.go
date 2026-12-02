@@ -70,7 +70,7 @@ func TestCausalMetadataCapacityVertex(t *testing.T) {
 		}
 	})
 
-	t.Run("live watermarks and floor-only keys are disjoint", func(t *testing.T) {
+	t.Run("one identity moves between a watermark and floors", func(t *testing.T) {
 		c := NewGraphCache[string, string](time.Hour)
 		c.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: 1})
 		now := time.Unix(100, 0)
@@ -89,13 +89,13 @@ func TestCausalMetadataCapacityVertex(t *testing.T) {
 		}
 		check := func(floorOnly bool) {
 			t.Helper()
-			_, hasFloorEntry := c.vertexFloorUsage[key]
+			hasFloor := c.vertexHasFloorsLocked(key)
 			_, hasClock := c.vertexHLC[key]
 			stats := c.CausalMetadataStats()
-			if hasFloorEntry != floorOnly || hasClock == floorOnly ||
+			if hasFloor != floorOnly || hasClock == floorOnly ||
 				stats.VertexEntries != 1 || stats.VertexEstimatedBytes != logicalBytes ||
 				stats.VertexEntriesHighWater != 1 || stats.VertexEstimatedBytesHighWater != logicalBytes {
-				t.Fatalf("floor-only=%t, watermark=%t, stats=%+v", hasFloorEntry, hasClock, stats)
+				t.Fatalf("floor=%t, watermark=%t, stats=%+v", hasFloor, hasClock, stats)
 			}
 		}
 		write(10, now.Add(time.Hour), PutOutcomeAppliedAndLive)

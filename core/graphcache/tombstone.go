@@ -33,16 +33,18 @@ type tombstoneEntry struct {
 // incoming HLC supersedes any older tombstone. Equal-HLC replay keeps the
 // earlier absolute expiration so repeated Snapshot cannot renew D4.
 func (c *GraphCache[S, T]) setVertexTombstoneLocked(key S, ts hlc.Timestamp, expiration time.Time) {
-	retained, ok := c.vertexTombstones[key].replace(ts, expiration)
+	previous, present := c.vertexTombstones[key]
+	retained, ok := previous.replace(ts, expiration)
 	if !ok {
 		return
 	}
+	before := present || c.vertexHasCausalStateLocked(key)
 	if c.vertexTombstones == nil {
 		c.vertexTombstones = make(map[S]tombstoneEntry)
 	}
 	c.vertexTombstones[key] = retained
 	c.trackVertexTombstoneDeadlineLocked(key, retained.expiration)
-	c.reconcileVertexFloorUsageLocked(key)
+	c.updateVertexCausalIdentityLocked(key, before, true)
 }
 
 // setEdgeTombstoneLocked is the edge sibling of setVertexTombstoneLocked.
