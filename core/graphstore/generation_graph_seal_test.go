@@ -22,7 +22,11 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer previous.Close()
+	defer func() {
+		if err := previous.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	target, err := db.BeginGeneration()
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +63,11 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 	if err != nil || !selected || view == nil {
 		t.Fatalf("publish and pin = %v/%t/%v", view, selected, err)
 	}
-	defer view.Close()
+	defer func() {
+		if err := view.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if view.Generation != target.ID() || view.Lineage() != target.ID() || view.Revision != target.baseRevision+1 {
 		t.Fatalf("selected cut = %d/%d/%d", view.Generation, view.Lineage(), view.Revision)
 	}
