@@ -11,6 +11,58 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestStoredEdgeAddOwnerWalkSnapshotSources(t *testing.T) {
+	token := new(storedEdgeAddOwnership)
+	owner := &StoredEdgeAddOwner[string, string]{token: token}
+	for i, tail := range []string{"first", "second"} {
+		owner.buckets = append(owner.buckets, ownedStoredEdgeAppend[string]{
+			key:    graphstore.EdgeKey[string]{Tail: tail, Head: "head"},
+			header: graphstore.Edge{LastOrdinal: uint64(i + 1)},
+			rows: []storedEdgeAppendSource{{
+				SourceEntry:  graphstore.SourceEntry{ID: graphstore.SourceID{ContribID: ContribID{byte(i + 1)}}},
+				owner:        token,
+				requestIndex: i,
+			}},
+		})
+	}
+	var visited []int
+	if !owner.WalkSnapshotSources(func(proof StoredEdgeAddSnapshotSource[string, string]) bool {
+		key, row, index := proof.Source()
+		bucket := owner.buckets[index]
+		if key != bucket.key || row.ID != bucket.rows[0].ID || !proof.MatchesHeader(bucket.header) ||
+			proof.MatchesHeader(owner.buckets[1-index].header) {
+			t.Fatalf("Source proof refers to the wrong bucket at %d", index)
+		}
+		visited = append(visited, index)
+		return true
+	}) || !slices.Equal(visited, []int{0, 1}) {
+		t.Fatalf("walked Source slots %v", visited)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*ownedStoredEdgeAppend[string])
+	}{
+		{"creates header", func(bucket *ownedStoredEdgeAppend[string]) { bucket.sharedHeader = true }},
+		{"prunes expiry", func(bucket *ownedStoredEdgeAppend[string]) { bucket.pruneDigest = new(graphstore.ExpiredSourceDigest) }},
+		{"replaces Source", func(bucket *ownedStoredEdgeAppend[string]) { bucket.rows[0].before = new(graphstore.Source) }},
+		{"foreign Source", func(bucket *ownedStoredEdgeAppend[string]) { bucket.rows[0].owner = new(storedEdgeAddOwnership) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := *owner
+			changed.buckets = slices.Clone(owner.buckets)
+			changed.buckets[1].rows = slices.Clone(owner.buckets[1].rows)
+			tc.edit(&changed.buckets[1])
+			visits := 0
+			if changed.WalkSnapshotSources(func(StoredEdgeAddSnapshotSource[string, string]) bool {
+				visits++
+				return true
+			}) || visits != 1 {
+				t.Fatalf("walk accepted unsupported second bucket, visited %d Source rows", visits)
+			}
+		})
+	}
+}
+
 func TestStoredEdgeAddOwnersPublishOnlyTheirSource(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

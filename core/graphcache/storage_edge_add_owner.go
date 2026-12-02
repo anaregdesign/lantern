@@ -74,48 +74,46 @@ func (o *StoredEdgeAddOwner[S, T]) WALOnly() bool {
 // bucket header of a covered peer Add. Its owner and row position are part of
 // the identity rechecked under the Snapshot publication cut.
 type StoredEdgeAddSnapshotSource[S comparable, T any] struct {
-	owner *StoredEdgeAddOwner[S, T]
-	index int
+	owner                 *StoredEdgeAddOwner[S, T]
+	bucketIndex, rowIndex int
 }
 
-// SnapshotSourceCount admits only Source inserts over one preexisting bucket.
-// Callers must still prove complete original request coverage and compare the
+// WalkSnapshotSources visits exact Source inserts over preexisting buckets.
+// The caller discards all witnesses on false, which can follow a visit.
+// It must still prove complete original request coverage and compare the
 // pending overlay with the pinned committed base.
-func (o *StoredEdgeAddOwner[S, T]) SnapshotSourceCount() int {
-	if o == nil || o.token == nil || len(o.buckets) != 1 || len(o.endpoints) != 0 {
-		return 0
+func (o *StoredEdgeAddOwner[S, T]) WalkSnapshotSources(visit func(StoredEdgeAddSnapshotSource[S, T]) bool) bool {
+	if o == nil || o.token == nil || len(o.buckets) == 0 || len(o.endpoints) != 0 {
+		return false
 	}
-	bucket := o.buckets[0]
-	if bucket.sharedHeader || bucket.pruneDigest != nil {
-		return 0
+	for bucketIndex, bucket := range o.buckets {
+		if bucket.sharedHeader || bucket.pruneDigest != nil || len(bucket.rows) == 0 {
+			return false
+		}
+		for rowIndex, row := range bucket.rows {
+			if row.before != nil || row.ID.Ordinal != 0 || row.ID.ContribID == (ContribID{}) ||
+				row.Source.DerivedAggregate || !o.matches(row) {
+				return false
+			}
+			if !visit(StoredEdgeAddSnapshotSource[S, T]{owner: o, bucketIndex: bucketIndex, rowIndex: rowIndex}) {
+				return false
+			}
+		}
 	}
-	return len(bucket.rows)
-}
-
-// SnapshotSource returns an exact original row witness in constant time.
-func (o *StoredEdgeAddOwner[S, T]) SnapshotSource(index int) (StoredEdgeAddSnapshotSource[S, T], bool) {
-	if uint(index) >= uint(o.SnapshotSourceCount()) {
-		return StoredEdgeAddSnapshotSource[S, T]{}, false
-	}
-	row := o.buckets[0].rows[index]
-	if row.before != nil || row.ID.Ordinal != 0 || row.ID.ContribID == (ContribID{}) ||
-		row.Source.DerivedAggregate || !o.matches(row) {
-		return StoredEdgeAddSnapshotSource[S, T]{}, false
-	}
-	return StoredEdgeAddSnapshotSource[S, T]{owner: o, index: index}, true
+	return true
 }
 
 // Source returns the original graph identity, exact row and request position.
 func (s StoredEdgeAddSnapshotSource[S, T]) Source() (graphstore.EdgeKey[S], graphstore.SourceEntry, int) {
-	bucket := s.owner.buckets[0]
-	row := bucket.rows[s.index]
+	bucket := s.owner.buckets[s.bucketIndex]
+	row := bucket.rows[s.rowIndex]
 	return bucket.key, row.SourceEntry, row.requestIndex
 }
 
 // MatchesHeader checks the original committed Edge header. A covered elapsed
 // Source cannot vouch for removing or replacing that header.
 func (s StoredEdgeAddSnapshotSource[S, T]) MatchesHeader(header graphstore.Edge) bool {
-	return s.owner.buckets[0].header == header
+	return s.owner.buckets[s.bucketIndex].header == header
 }
 
 func (r *pendingStoredEdgeReader[S, T]) requiresOwnedStorage() bool {

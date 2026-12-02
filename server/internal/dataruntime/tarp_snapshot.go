@@ -128,14 +128,13 @@ func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc
 // collectSnapshotSources accounts for every original wire slot of a graph
 // effect. An accepted born-expired Add or a rejected/omitted slot can lack
 // physical rows, so the whole operation is ineligible even if other rows
-// have exact Source proofs.
+// have exact Source proofs. The caller discards dst on false.
 func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) bool {
 	m := e.GraphMutation()
 	op := m.GetOp()
 	if !op.GetNoEndpointCreation() {
 		return false
 	}
-	count := e.ownedRows.SnapshotSourceCount()
 	var edges []*pb.Edge
 	var ids [][]byte
 	switch arm := op.GetOp().(type) {
@@ -144,8 +143,8 @@ func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) b
 	case *pb.MutationOp_AddEdges:
 		edges, ids = arm.AddEdges.GetEdges(), arm.AddEdges.GetContribIds()
 	}
-	if count == 0 || len(edges) != count || len(e.AcceptedIndexes) != count ||
-		len(ids) > count || count > 1 && len(ids) != count {
+	count := len(edges)
+	if count == 0 || len(e.AcceptedIndexes) != count || len(ids) > count || count > 1 && len(ids) != count {
 		return false
 	}
 	for i, index := range e.AcceptedIndexes {
@@ -154,9 +153,9 @@ func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) b
 		}
 	}
 	stamp := hlcFromProto(m.GetHlc())
-	for i := range count {
-		proof, ok := e.ownedRows.SnapshotSource(i)
-		if !ok {
+	matched := 0
+	complete := e.ownedRows.WalkSnapshotSources(func(proof snapshotAddSource) bool {
+		if matched == count {
 			return false
 		}
 		key, row, index := proof.Source()
@@ -184,12 +183,15 @@ func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) b
 			return false
 		}
 		identity := graphcache.EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: id}
+		// A repeated wire slot also repeats this exact physical identity.
 		if _, duplicate := dst[identity]; duplicate {
 			return false
 		}
 		dst[identity] = proof
-	}
-	return true
+		matched++
+		return true
+	})
+	return complete && matched == count
 }
 
 type preparedTarpGraphSnapshot struct {
