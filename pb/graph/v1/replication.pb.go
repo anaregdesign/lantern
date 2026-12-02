@@ -2672,8 +2672,11 @@ type SnapshotRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	RequiredFormat  SnapshotFormat         `protobuf:"varint,1,opt,name=required_format,json=requiredFormat,proto3,enum=graph.v1.SnapshotFormat" json:"required_format,omitempty"`
 	NamespaceFormat string                 `protobuf:"bytes,2,opt,name=namespace_format,json=namespaceFormat,proto3" json:"namespace_format,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Optional receiving limit for the encoded bytes of a SnapshotResponse.
+	// The donor uses the smaller of this limit and its serving limit.
+	MaxFrameBytes uint32 `protobuf:"varint,3,opt,name=max_frame_bytes,json=maxFrameBytes,proto3" json:"max_frame_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SnapshotRequest) Reset() {
@@ -2718,6 +2721,13 @@ func (x *SnapshotRequest) GetNamespaceFormat() string {
 		return x.NamespaceFormat
 	}
 	return ""
+}
+
+func (x *SnapshotRequest) GetMaxFrameBytes() uint32 {
+	if x != nil {
+		return x.MaxFrameBytes
+	}
+	return 0
 }
 
 // Receipt metadata for one RECEIPT publication cut. This message is
@@ -2920,14 +2930,15 @@ func (x *SnapshotHeader) GetReceiptMetadata() *SnapshotReceiptMetadata {
 // truncation (channel-close, send-error mid-stream) without re-walking
 // their freshly-imported state.
 type SnapshotFooter struct {
-	state                    protoimpl.MessageState `protogen:"open.v1"`
-	VertexCount              uint64                 `protobuf:"varint,1,opt,name=vertex_count,json=vertexCount,proto3" json:"vertex_count,omitempty"`
-	EdgeCount                uint64                 `protobuf:"varint,2,opt,name=edge_count,json=edgeCount,proto3" json:"edge_count,omitempty"`
-	VertexCausalBarrierCount uint64                 `protobuf:"varint,3,opt,name=vertex_causal_barrier_count,json=vertexCausalBarrierCount,proto3" json:"vertex_causal_barrier_count,omitempty"`
-	EdgeCausalBarrierCount   uint64                 `protobuf:"varint,4,opt,name=edge_causal_barrier_count,json=edgeCausalBarrierCount,proto3" json:"edge_causal_barrier_count,omitempty"`
-	VertexTombstoneCount     uint64                 `protobuf:"varint,5,opt,name=vertex_tombstone_count,json=vertexTombstoneCount,proto3" json:"vertex_tombstone_count,omitempty"`
-	EdgeTombstoneCount       uint64                 `protobuf:"varint,6,opt,name=edge_tombstone_count,json=edgeTombstoneCount,proto3" json:"edge_tombstone_count,omitempty"`
-	ActiveReceiptCount       uint64                 `protobuf:"varint,7,opt,name=active_receipt_count,json=activeReceiptCount,proto3" json:"active_receipt_count,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	VertexCount uint64                 `protobuf:"varint,1,opt,name=vertex_count,json=vertexCount,proto3" json:"vertex_count,omitempty"`
+	// Count logical Edges. Each consecutive Source sequence contributes one.
+	EdgeCount                uint64 `protobuf:"varint,2,opt,name=edge_count,json=edgeCount,proto3" json:"edge_count,omitempty"`
+	VertexCausalBarrierCount uint64 `protobuf:"varint,3,opt,name=vertex_causal_barrier_count,json=vertexCausalBarrierCount,proto3" json:"vertex_causal_barrier_count,omitempty"`
+	EdgeCausalBarrierCount   uint64 `protobuf:"varint,4,opt,name=edge_causal_barrier_count,json=edgeCausalBarrierCount,proto3" json:"edge_causal_barrier_count,omitempty"`
+	VertexTombstoneCount     uint64 `protobuf:"varint,5,opt,name=vertex_tombstone_count,json=vertexTombstoneCount,proto3" json:"vertex_tombstone_count,omitempty"`
+	EdgeTombstoneCount       uint64 `protobuf:"varint,6,opt,name=edge_tombstone_count,json=edgeTombstoneCount,proto3" json:"edge_tombstone_count,omitempty"`
+	ActiveReceiptCount       uint64 `protobuf:"varint,7,opt,name=active_receipt_count,json=activeReceiptCount,proto3" json:"active_receipt_count,omitempty"`
 	// Cross-checks receipt_metadata.origin_cutoffs and the graph cutoff map.
 	OriginCount uint64 `protobuf:"varint,8,opt,name=origin_count,json=originCount,proto3" json:"origin_count,omitempty"`
 	// Independently cross-check the represented retired policy set and rows.
@@ -3555,8 +3566,15 @@ type SnapshotEdge struct {
 	// these sources must never create or extend a Vertex. Public graph exports
 	// remain referentially closed.
 	NoEndpointCreation bool `protobuf:"varint,6,opt,name=no_endpoint_creation,json=noEndpointCreation,proto3" json:"no_endpoint_creation,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Zero represents a complete Edge. A split Edge starts at one, and
+	// subsequent frames increment this number and repeat the same Edge
+	// identity, Put floor and endpoint mode. No other frame may intervene.
+	SourcePart uint32 `protobuf:"varint,7,opt,name=source_part,json=sourcePart,proto3" json:"source_part,omitempty"`
+	// Set only on the final part of a split Edge. The initial part may carry
+	// the reset or derived aggregate. All later parts carry identified Adds.
+	LastSourcePart bool `protobuf:"varint,8,opt,name=last_source_part,json=lastSourcePart,proto3" json:"last_source_part,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SnapshotEdge) Reset() {
@@ -3627,6 +3645,20 @@ func (x *SnapshotEdge) GetDerivedAggregate() *SnapshotEdgeDerivedAggregate {
 func (x *SnapshotEdge) GetNoEndpointCreation() bool {
 	if x != nil {
 		return x.NoEndpointCreation
+	}
+	return false
+}
+
+func (x *SnapshotEdge) GetSourcePart() uint32 {
+	if x != nil {
+		return x.SourcePart
+	}
+	return 0
+}
+
+func (x *SnapshotEdge) GetLastSourcePart() bool {
+	if x != nil {
+		return x.LastSourcePart
 	}
 	return false
 }
@@ -4496,10 +4528,11 @@ const file_graph_v1_replication_proto_rawDesc = "" +
 	"checkpoint\x18\x02 \x01(\v2\x1c.graph.v1.IdentityCheckpointH\x00R\n" +
 	"checkpoint\x12@\n" +
 	"\x0eidentity_chunk\x18\x03 \x01(\v2\x17.graph.v1.IdentityChunkH\x00R\ridentityChunkB\a\n" +
-	"\x05event\"\x7f\n" +
+	"\x05event\"\xa7\x01\n" +
 	"\x0fSnapshotRequest\x12A\n" +
 	"\x0frequired_format\x18\x01 \x01(\x0e2\x18.graph.v1.SnapshotFormatR\x0erequiredFormat\x12)\n" +
-	"\x10namespace_format\x18\x02 \x01(\tR\x0fnamespaceFormat\"\x91\x02\n" +
+	"\x10namespace_format\x18\x02 \x01(\tR\x0fnamespaceFormat\x12&\n" +
+	"\x0fmax_frame_bytes\x18\x03 \x01(\rR\rmaxFrameBytes\"\x91\x02\n" +
 	"\x17SnapshotReceiptMetadata\x12<\n" +
 	"\ractive_policy\x18\x01 \x01(\v2\x17.graph.v1.ReceiptPolicyR\factivePolicy\x126\n" +
 	"\x18clock_high_water_unix_ms\x18\x02 \x01(\x04R\x14clockHighWaterUnixMs\x12<\n" +
@@ -4570,14 +4603,17 @@ const file_graph_v1_replication_proto_rawDesc = "" +
 	"\n" +
 	"expiration\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"expiration\x126\n" +
-	"\x04adds\x18\x03 \x03(\v2\".graph.v1.SnapshotEdgeContributionR\x04adds\"\xb1\x02\n" +
+	"\x04adds\x18\x03 \x03(\v2\".graph.v1.SnapshotEdgeContributionR\x04adds\"\xfc\x02\n" +
 	"\fSnapshotEdge\x12\x12\n" +
 	"\x04tail\x18\x01 \x01(\tR\x04tail\x12\x12\n" +
 	"\x04head\x18\x02 \x01(\tR\x04head\x12(\n" +
 	"\x03hlc\x18\x03 \x01(\v2\x16.graph.v1.HLCTimestampR\x03hlc\x12H\n" +
 	"\rcontributions\x18\x04 \x03(\v2\".graph.v1.SnapshotEdgeContributionR\rcontributions\x12S\n" +
 	"\x11derived_aggregate\x18\x05 \x01(\v2&.graph.v1.SnapshotEdgeDerivedAggregateR\x10derivedAggregate\x120\n" +
-	"\x14no_endpoint_creation\x18\x06 \x01(\bR\x12noEndpointCreation\"m\n" +
+	"\x14no_endpoint_creation\x18\x06 \x01(\bR\x12noEndpointCreation\x12\x1f\n" +
+	"\vsource_part\x18\a \x01(\rR\n" +
+	"sourcePart\x12(\n" +
+	"\x10last_source_part\x18\b \x01(\bR\x0elastSourcePart\"m\n" +
 	"\x19SnapshotEdgeCausalBarrier\x12\x12\n" +
 	"\x04tail\x18\x01 \x01(\tR\x04tail\x12\x12\n" +
 	"\x04head\x18\x02 \x01(\tR\x04head\x12(\n" +

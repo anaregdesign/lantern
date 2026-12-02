@@ -51,6 +51,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/edgeweight"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/snapshotedge"
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/proto"
@@ -219,10 +220,10 @@ func newSnapshotClient(
 	httpClient connect.HTTPClient,
 	baseURL string,
 	installer SnapshotInstaller,
-) (graphv1connect.LanternReplicationServiceClient, error) {
+) (graphv1connect.LanternReplicationServiceClient, uint32, error) {
 	limits, bounded, err := snapshotTransportLimitsFor(installer)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	options := make([]connect.ClientOption, 0, 2)
 	if bounded {
@@ -236,7 +237,7 @@ func newSnapshotClient(
 		httpClient,
 		baseURL,
 		options...,
-	), nil
+	), uint32(min(uint64(limits.MaxFrameBytes), uint64(math.MaxUint32))), nil
 }
 
 type searchIndexRecovery interface {
@@ -747,6 +748,8 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 	var recovery searchIndexRecovery
 	var searchIndexErr error
 	var replay snapshotReplayState
+	var edgeSequence snapshotedge.Sequence
+	var edgeIdentity snapshotIdentityEdgeFrame
 	for stream.Receive() {
 		if diagnostic != nil {
 			diagnostic.liveFramesRead++
@@ -958,6 +961,10 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 				return SnapshotInstallResult{}, err
 			}
 			se := e.Edge
+			first, err := edgeSequence.Accept(se)
+			if err != nil {
+				return SnapshotInstallResult{}, snapshotProtocolError("%v", err)
+			}
 			if replay.header.GetNamespaceFormat() != "" && !se.GetNoEndpointCreation() {
 				return SnapshotInstallResult{}, snapshotProtocolError("namespaced Snapshot requires an Edge-only effect")
 			}
@@ -971,9 +978,11 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 				return SnapshotInstallResult{}, err
 			}
 			if identities != nil {
-				frame, err := identities.addEdgeFrame(se.GetTail(), se.GetHead())
-				if err != nil {
-					return SnapshotInstallResult{}, err
+				if first {
+					edgeIdentity, err = identities.addEdgeFrame(se.GetTail(), se.GetHead())
+					if err != nil {
+						return SnapshotInstallResult{}, err
+					}
 				}
 				if err := walkSnapshotEdgeRows(se, func(row snapshotEdgeRow) error {
 					if initial != nil && !initial.ineligible {
@@ -982,7 +991,7 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 					if row.contribID.IsZero() {
 						return nil
 					}
-					return frame.addContribution(row.contribID)
+					return edgeIdentity.addContribution(row.contribID)
 				}); err != nil {
 					return SnapshotInstallResult{}, err
 				}
@@ -999,8 +1008,13 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 					return SnapshotInstallResult{}, err
 				}
 			}
-			replay.counts.edges++
+			if first {
+				replay.counts.edges++
+			}
 		case *pb.SnapshotResponse_Footer:
+			if err := edgeSequence.Finish(); err != nil {
+				return SnapshotInstallResult{}, snapshotProtocolError("%v", err)
+			}
 			if err := replay.acceptFooter(e.Footer); err != nil {
 				return SnapshotInstallResult{}, err
 			}

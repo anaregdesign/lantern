@@ -397,6 +397,9 @@ enum SnapshotFormat {
 message SnapshotRequest {
   SnapshotFormat required_format = 1;
   string namespace_format = 2;
+  // Optional receiving limit for the encoded bytes of a SnapshotResponse.
+  // The donor uses the smaller of this limit and its serving limit.
+  uint32 max_frame_bytes = 3;
 }
 
 // Receipt metadata for one RECEIPT publication cut. This message is
@@ -464,6 +467,7 @@ message SnapshotHeader {
 // their freshly-imported state.
 message SnapshotFooter {
   uint64 vertex_count = 1;
+  // Count logical Edges. Each consecutive Source sequence contributes one.
   uint64 edge_count = 2;
   uint64 vertex_causal_barrier_count = 3;
   uint64 edge_causal_barrier_count = 4;
@@ -593,6 +597,13 @@ message SnapshotEdge {
   // these sources must never create or extend a Vertex. Public graph exports
   // remain referentially closed.
   bool no_endpoint_creation = 6;
+  // Zero represents a complete Edge. A split Edge starts at one, and
+  // subsequent frames increment this number and repeat the same Edge
+  // identity, Put floor and endpoint mode. No other frame may intervene.
+  uint32 source_part = 7;
+  // Set only on the final part of a split Edge. The initial part may carry
+  // the reset or derived aggregate. All later parts carry identified Adds.
+  bool last_source_part = 8;
 }
 
 // SnapshotEdgeCausalBarrier is the edge sibling of

@@ -1,7 +1,6 @@
 package dataruntime
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/hex"
@@ -9,15 +8,15 @@ import (
 	"fmt"
 	"iter"
 	"maps"
-	"slices"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/cache"
-	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -28,11 +27,12 @@ type tarpSnapshotReader struct {
 	rows      *graphstore.Rows[string, *pb.Vertex]
 	now       time.Time
 	format    pb.SnapshotFormat
+	maxFrame  int
 	namespace string
 	bounds    receiptSnapshotCausalBounds
 }
 
-func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, reserve func(uint64, map[string]uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse]) error {
+func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, requestedFrameBytes uint32, reserve func(uint64, map[string]uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse]) error {
 	owner, ok := s.origins.(*Executor)
 	if !ok || owner.runtime != s.runtime {
 		return errors.New("Tarp Snapshot requires its serving publication owner")
@@ -41,7 +41,17 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	if err != nil {
 		return err
 	}
-	reader := tarpSnapshotReader{rows: rows, format: format, namespace: s.namespaceFormat}
+	maxFrame := 16 << 20
+	if s.frames != nil && s.frames.maxBytes > 0 {
+		maxFrame = s.frames.maxBytes
+	}
+	if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
+		maxFrame = min(maxFrame, receiptSnapshotMaxFrameBytes)
+	}
+	if requestedFrameBytes > 0 {
+		maxFrame = int(min(uint64(maxFrame), uint64(requestedFrameBytes)))
+	}
+	reader := tarpSnapshotReader{rows: rows, format: format, namespace: s.namespaceFormat, maxFrame: maxFrame}
 	defer func() {
 		if reader.view != nil {
 			_ = reader.view.Close()
@@ -120,7 +130,13 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := stream.Send(hdr); err != nil {
+	send := func(frame *pb.SnapshotResponse) error {
+		if err := reader.checkFrameSize(frame); err != nil {
+			return err
+		}
+		return stream.Send(frame)
+	}
+	if err := send(hdr); err != nil {
 		return err
 	}
 	if ledger != nil {
@@ -129,7 +145,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			if err != nil {
 				return err
 			}
-			return stream.Send(f)
+			return send(f)
 		})
 		if err != nil {
 			return err
@@ -150,14 +166,16 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		case *pb.SnapshotResponse_Vertex:
 			footer.VertexCount++
 		case *pb.SnapshotResponse_Edge:
-			footer.EdgeCount++
+			if frame.GetEdge().GetSourcePart() <= 1 {
+				footer.EdgeCount++
+			}
 		}
 		return stream.Send(frame)
 	})
 	if err != nil {
 		return err
 	}
-	return stream.Send(end)
+	return send(end)
 }
 
 func (r *tarpSnapshotReader) body(ctx context.Context, send func(*pb.SnapshotResponse) error) error {
@@ -169,6 +187,9 @@ func (r *tarpSnapshotReader) body(ctx context.Context, send func(*pb.SnapshotRes
 			if err := validatePhysicalDataIdentities(f.ProtoReflect()); err != nil {
 				return err
 			}
+		}
+		if err := r.checkFrameSize(f); err != nil {
+			return err
 		}
 		if r.format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
 			if err := ValidateReceiptSnapshotFrame(f); err != nil {
@@ -221,14 +242,8 @@ func (r *tarpSnapshotReader) body(ctx context.Context, send func(*pb.SnapshotRes
 		if err != nil {
 			return err
 		}
-		f, err := r.edge(ctx, row)
-		if err != nil {
+		if err := r.emitEdge(ctx, row, emit); err != nil {
 			return err
-		}
-		if f != nil {
-			if err = emit(f); err != nil {
-				return err
-			}
 		}
 	}
 	return ctx.Err()
@@ -365,70 +380,9 @@ func mergeSnapshotFloors(stored, derived iter.Seq2[graphstore.FloorEntry[string]
 	}
 }
 
-func (r *tarpSnapshotReader) edge(ctx context.Context, row graphstore.EdgeEntry[string]) (*pb.SnapshotResponse, error) {
-	gen, snap := r.view.Generation, r.view.Snapshot
-	k := row.Key
-	if r.namespace == "" {
-		for _, endpoint := range []string{k.Tail, k.Head} {
-			_, live, err := r.rows.VertexAt(r.view.Rows(), endpoint, r.now)
-			if err != nil || !live {
-				return nil, err
-			}
-		}
+func (r *tarpSnapshotReader) checkFrameSize(frame *pb.SnapshotResponse) error {
+	if proto.Size(frame) > r.maxFrame {
+		return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("Snapshot frame exceeds %d bytes", r.maxFrame))
 	}
-	e := graphcache.SnapshotEdge[string]{Tail: k.Tail, Head: k.Head, HLC: row.Edge.HLC}
-	floor, ok, err := r.rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: k.Tail, Head: k.Head})
-	if err != nil {
-		return nil, err
-	}
-	if ok && e.HLC.Less(floor.HLC) {
-		e.HLC = floor.HLC
-	}
-	for source, err := range r.rows.Sources(ctx, snap, gen, k) {
-		if err != nil {
-			return nil, err
-		}
-		if source.ID.Ordinal > row.Edge.LastOrdinal {
-			return nil, graphstore.ErrInvalidRow
-		}
-		s := source.Source
-		if cache.IsLiveAt(s.Expiration, r.now) {
-			e.Contributions = append(e.Contributions, graphcache.SnapshotContribution{ContribID: source.ID.ContribID, HLC: s.HLC, Weight: s.Weight, Expiration: s.Expiration, DerivedAggregate: s.DerivedAggregate})
-		}
-	}
-	if len(e.Contributions) == 0 {
-		return nil, nil
-	}
-	f, err := snapshotEdgeFrame(e, r.format, r.namespace)
-	if err != nil {
-		return nil, err
-	}
-	if r.format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-		edge := f.GetEdge()
-		slices.SortFunc(edge.Contributions, func(a, b *pb.SnapshotEdgeContribution) int { return bytes.Compare(a.GetContribId(), b.GetContribId()) })
-		floor, found, err := r.rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: k.Tail, Head: k.Head})
-		if err != nil {
-			return nil, err
-		}
-		var tomb hlc.Timestamp
-		if found && cache.IsLiveAt(floor.Expiration, r.now) {
-			tomb = floor.HLC
-		}
-		for _, v := range edge.Contributions {
-			if len(v.ContribId) == 0 {
-				continue
-			}
-			floor, found, err := r.rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.ContributionTombstone, Tail: k.Tail, Head: k.Head, ContribID: contribIDFromBytes(v.ContribId)})
-			if err != nil {
-				return nil, err
-			}
-			if found && cache.IsLiveAt(floor.Expiration, r.now) {
-				return nil, fmt.Errorf("Snapshot contains a deleted contribution on %q -> %q", k.Tail, k.Head)
-			}
-		}
-		if _, err := validateReceiptSnapshotEdge(edge, tomb, nil, r.bounds, true); err != nil {
-			return nil, err
-		}
-	}
-	return f, nil
+	return nil
 }

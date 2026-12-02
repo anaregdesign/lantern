@@ -108,7 +108,7 @@ frames:
 				}
 				break frames
 			}
-			err = stageNativeReceiptEdge(rows, batch, x.Edge, now, nil)
+			err = stageNativeReceiptEdge(rows, batch, x.Edge, nextBody, now, nil)
 		default:
 			return wholeStateArchiveError("unexpected staged graph frame")
 		}
@@ -166,7 +166,7 @@ func stageNativeReceiptEdgeSection(
 				if frames > 0 && (frames == maxFrames || cost > maxEndpointBytes-endpointBytes) {
 					break
 				}
-				if err := stageNativeReceiptEdge(rows, batch, edge, now, ensure); err != nil {
+				if err := stageNativeReceiptEdge(rows, batch, edge, next, now, ensure); err != nil {
 					return err
 				}
 				frames++
@@ -192,68 +192,84 @@ func stageNativeReceiptEdgeSection(
 	return nil
 }
 
-func stageNativeReceiptEdge(rows *graphstore.Rows[string, *pb.Vertex], batch *graphstore.GenerationBatch, edge *pb.SnapshotEdge, now time.Time, ensure func(string, string, time.Time) error) error {
-	if !edge.GetNoEndpointCreation() && ensure == nil {
+// Stage one logical Edge with a single header across all validated Source parts.
+func stageNativeReceiptEdge(
+	rows *graphstore.Rows[string, *pb.Vertex], batch *graphstore.GenerationBatch,
+	edge *pb.SnapshotEdge, next func() (*pb.SnapshotResponse, error, bool),
+	now time.Time, ensure func(string, string, time.Time) error,
+) error {
+	protected := edge.GetNoEndpointCreation()
+	if !protected && ensure == nil {
 		return wholeStateArchiveError("native direct graph requires protected Edges")
 	}
 	gen := batch.ID()
 	key := graphstore.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()}
+	floor := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
 	var header graphstore.Edge
-	contributions := edge.GetContributions()
-	liveSource := false
-	for i, contribution := range contributions {
-		expiration := prototime.Expiration(contribution.GetExpiration())
-		ts, _ := archiveHLC(contribution.GetHlc())
-		var id graphstore.SourceID
-		switch len(contribution.GetContribId()) {
-		case 0:
-			if !cache.IsLiveAt(expiration, now) {
-				return wholeStateArchiveError("staged edge Put was causally rejected")
+	var zeroReset graphstore.Source
+	deferReset, liveSource := false, false
+
+	for {
+		for _, contribution := range edge.GetContributions() {
+			expiration := prototime.Expiration(contribution.GetExpiration())
+			ts, _ := archiveHLC(contribution.GetHlc())
+			var id graphstore.SourceID
+			switch len(contribution.GetContribId()) {
+			case 0:
+				if !cache.IsLiveAt(expiration, now) {
+					return wholeStateArchiveError("staged edge Put was causally rejected")
+				}
+				header.HLC, _ = archiveHLC(edge.GetHlc())
+			case len(id.ContribID):
+				copy(id.ContribID[:], contribution.GetContribId())
+				if !cache.IsLiveAt(expiration, now) {
+					continue
+				}
+			default:
+				return wholeStateArchiveError("invalid staged contribution identity")
 			}
-			header.HLC, _ = archiveHLC(edge.GetHlc())
-		case len(id.ContribID):
-			copy(id.ContribID[:], contribution.GetContribId())
-			if !cache.IsLiveAt(expiration, now) {
+			if !protected && ensure != nil {
+				// The first live Source alone may create implicit endpoints.
+				if err := ensure(key.Tail, key.Head, expiration); err != nil {
+					return err
+				}
+				ensure = nil
+			}
+			source := graphstore.Source{HLC: ts, Weight: contribution.GetWeight(), Expiration: expiration}
+			if id.IsReset() && source.Weight == 0 {
+				// Keep an isolated zero reset as a floor only. A later live
+				// Add can make its physical reset Source necessary.
+				zeroReset, deferReset = source, true
 				continue
 			}
-		default:
-			return wholeStateArchiveError("invalid staged contribution identity")
-		}
-		if !edge.GetNoEndpointCreation() && ensure != nil {
-			if err := ensure(key.Tail, key.Head, expiration); err != nil {
+			if deferReset {
+				batch.Check(rows.ReplaceSource(batch, gen, key, graphstore.SourceID{}, nil, &zeroReset))
+				deferReset = false
+				batch.Check(rows.DeleteFloor(batch, gen, floor))
+			}
+			if id.IsReset() {
+				batch.Check(rows.DeleteFloor(batch, gen, floor))
+			}
+			liveSource = true
+			batch.Check(rows.ReplaceSource(batch, gen, key, id, nil, &source))
+			if err := batch.Err(); err != nil {
 				return err
 			}
-			// Later Sources on this Edge cannot renew an already-live endpoint.
-			ensure = nil
 		}
-		if id.IsReset() {
-			// Archive replay reclaims a lone live zero reset but still
-			// creates its implicit endpoints and keeps the input Put floor.
-			if contribution.GetWeight() == 0 && !hasLiveReceiptAdds(contributions[i+1:], now) {
-				return nil
-			}
-			batch.Check(rows.DeleteFloor(batch, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}))
+		if edge.GetSourcePart() == 0 || edge.GetLastSourcePart() {
+			break
 		}
-		liveSource = true
-		source := graphstore.Source{HLC: ts, Weight: contribution.GetWeight(), Expiration: expiration}
-		batch.Check(rows.ReplaceSource(batch, gen, key, id, nil, &source))
-		if err := batch.Err(); err != nil {
+		frame, err, ok := next()
+		if err != nil {
 			return err
 		}
+		if !ok || frame.GetEdge() == nil {
+			return wholeStateArchiveError("incomplete staged Edge Source sequence")
+		}
+		edge = frame.GetEdge()
 	}
 	if !liveSource {
-		// Preserve independent causal floors for buckets with no live
-		// Sources. Replay does not publish their empty Edge header.
 		return nil
 	}
 	return rows.PutEdge(batch, gen, key, header)
-}
-
-func hasLiveReceiptAdds(contributions []*pb.SnapshotEdgeContribution, now time.Time) bool {
-	for _, contribution := range contributions {
-		if cache.IsLiveAt(prototime.Expiration(contribution.GetExpiration()), now) {
-			return true
-		}
-	}
-	return false
 }

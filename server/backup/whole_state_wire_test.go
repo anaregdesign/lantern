@@ -26,7 +26,11 @@ func archiveWireHeaderFrame(header []byte) []byte {
 
 func TestArchiveGraphWireSchemaPinRejectsFutureField(t *testing.T) {
 	current := (&pb.SnapshotResponse{}).ProtoReflect().Descriptor()
-	if got := protoschema.Fingerprint(current); got != archiveGraphSchemaFingerprintV4 {
+	archive, err := archiveV4GraphDescriptor(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := protoschema.Fingerprint(archive); got != archiveGraphSchemaFingerprintV4 {
 		t.Fatalf("archive v4 graph schema changed to %s; review the archive contract", got)
 	}
 	for _, tc := range []struct {
@@ -57,10 +61,27 @@ func TestArchiveGraphWireSchemaPinRejectsFutureField(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := protoschema.Fingerprint(changed.Messages().ByName("SnapshotResponse")); got == archiveGraphSchemaFingerprintV4 {
-				t.Fatal("new nested graph field did not invalidate archive v2 schema")
+			archive, err := archiveV4GraphDescriptor(changed.Messages().ByName("SnapshotResponse"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := protoschema.Fingerprint(archive); got == archiveGraphSchemaFingerprintV4 {
+				t.Fatal("new nested graph field did not invalidate archive v4 schema")
 			}
 		})
+	}
+}
+
+func TestArchiveGraphWireRejectsNativeSourcePartFields(t *testing.T) {
+	for _, field := range []protowire.Number{7, 8} {
+		edge := protowire.AppendVarint(protowire.AppendTag(nil, field, protowire.VarintType), 0)
+		frame := protowire.AppendBytes(protowire.AppendTag(nil, 3, protowire.BytesType), edge)
+		if err := validateArchiveGraphFrameWire(frame); err == nil {
+			t.Fatalf("archive admitted native edge field %d", field)
+		}
+		if err := validateReceiptSnapshotFrameWire(frame); err != nil {
+			t.Fatalf("native wire rejected edge field %d: %v", field, err)
+		}
 	}
 }
 

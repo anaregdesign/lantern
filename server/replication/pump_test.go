@@ -1033,7 +1033,7 @@ func TestSnapshotTransportLimitsFollowExplicitSpoolQuota(t *testing.T) {
 			}
 			// Constructing the Connect client must accept the same explicit
 			// limits. It neither sends a request nor allocates a quota-sized body.
-			if _, err := newSnapshotClient(defaultH2CClient(), "http://snapshot.invalid", installer); err != nil {
+			if _, _, err := newSnapshotClient(defaultH2CClient(), "http://snapshot.invalid", installer); err != nil {
 				t.Fatalf("Snapshot client retained an obsolete hard ceiling: %v", err)
 			}
 		})
