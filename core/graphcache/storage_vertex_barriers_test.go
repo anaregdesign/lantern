@@ -309,3 +309,135 @@ func TestServingVertexBarrierGenerationWritesExactAppliedOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// corruptVertexBarrierWriter preserves the exact floor key while replacing
+// its bytes, simulating independently damaged durable state.
+type corruptVertexBarrierWriter struct{ graphstore.Writer }
+
+func (w corruptVertexBarrierWriter) Put(key, _ []byte) { w.Writer.Put(key, []byte{0}) }
+
+func TestServingVertexBarrierReplayRefusesBrokenStorage(t *testing.T) {
+	old := hlc.Timestamp{WallNs: 1}
+	newer := hlc.Timestamp{WallNs: 2}
+	settled := testVertexBarrierKey("settled")
+	for _, fault := range []string{"malformed", "missing", "closed"} {
+		t.Run(fault, func(t *testing.T) {
+			graph, db, rows := newServingVertexBarrierTest(t, settled, old)
+			if !graph.ApplyVertexCausalBarrierHLC("pending", newer) {
+				t.Fatal("could not retain the unrelated pending floor")
+			}
+			if fault == "closed" {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := db.UpdateRows(t.Context(), func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				if fault == "missing" {
+					return rows.DeleteFloor(w, gen, settled)
+				}
+				return errors.Join(
+					rows.PutFloor(corruptVertexBarrierWriter{w}, gen, settled, graphstore.Floor{HLC: old}),
+					rows.PutFloor(corruptVertexBarrierWriter{w}, gen, testVertexBarrierKey("pending"), graphstore.Floor{HLC: newer}),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			graph.mu.Lock()
+			graph.acknowledgeVertexBarrierEditsLocked([]string{"pending", "settled"}, func(key string) bool {
+				return key == "pending"
+			})
+			graph.mu.Unlock()
+			if got := graph.vertexBarrierEdits["pending"]; got != newer {
+				t.Fatalf("an unreadable or absent exact postimage released the WAL owner: %v", got)
+			}
+			if fault == "malformed" {
+				if graph.PutVertexWithExpirationHLC(settled.Key, "newer", time.Time{}, newer) ||
+					!errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) {
+					t.Fatal("the ordinary Put did not reject an unreadable D3 preimage")
+				}
+			}
+			err := graph.BeginStorageGraphSnapshotReplay(t.Context())
+			want := graphstore.ErrInvalidRow
+			if fault == "closed" {
+				want = tarp.ErrClosed
+			}
+			if !errors.Is(err, want) || !errors.Is(graph.StorageError(), want) {
+				t.Fatalf("broken read cut entered replay: err=%v, fault=%v, want=%v", err, graph.StorageError(), want)
+			}
+			if graph.storage.graphSnapshotReplay || graph.vertexCausalBarriers != nil ||
+				graph.vertexBarrierEdits["pending"] != newer || graph.vertexBarrierCount != 2 {
+				t.Fatal("failed replay installed partial floor state")
+			}
+			if graph.PutVertexWithExpirationHLC(settled.Key, "stale", time.Time{}, old) {
+				t.Fatal("a fenced floor read admitted a subsequent Put")
+			}
+		})
+	}
+}
+
+func TestServingVertexBarrierTraversalCancellationPreservesOverlay(t *testing.T) {
+	old, newer := hlc.Timestamp{WallNs: 1}, hlc.Timestamp{WallNs: 2}
+	graph, _, _ := newServingVertexBarrierTest(t, testVertexBarrierKey("settled"), old)
+	if !graph.ApplyVertexCausalBarrierHLC("pending", newer) {
+		t.Fatal("could not retain the pending floor")
+	}
+	for _, stopAt := range []string{"settled", "pending"} {
+		t.Run(stopAt, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			graph.mu.RLock()
+			err := graph.visitVertexBarriersLocked(ctx, nil, func(key string, _ hlc.Timestamp) error {
+				if key == stopAt {
+					cancel()
+				}
+				return ctx.Err()
+			})
+			graph.mu.RUnlock()
+			if !errors.Is(err, context.Canceled) || graph.StorageError() != nil ||
+				graph.vertexBarrierEdits["pending"] != newer {
+				t.Fatalf("visitor cancellation changed authority: err=%v, fence=%v, edits=%+v", err, graph.StorageError(), graph.vertexBarrierEdits)
+			}
+		})
+	}
+	if err := graph.BeginStorageGraphSnapshotReplay(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := graph.vertexCausalBarriers; len(got) != 2 || got["settled"] != old || got["pending"] != newer {
+		t.Fatalf("retry lost an applied floor: %+v", got)
+	}
+}
+
+func testVertexBarrierKey(key string) graphstore.FloorKey[string] {
+	return graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
+}
+
+func newServingVertexBarrierTest(t *testing.T, key graphstore.FloorKey[string], stamp hlc.Timestamp) (
+	*GraphCache[string, string], *graphstore.DB, *graphstore.Rows[string, string],
+) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.PutFloor(w, gen, key, graphstore.Floor{HLC: stamp})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return graph, db, rows
+}
