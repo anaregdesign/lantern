@@ -18,12 +18,19 @@ type ColdVertexSnapshotBase struct {
 	db                            *graphstore.DB
 	generation, revision, lineage uint64
 	seedAdds                      func(graphstore.Writer, uint64) error
+	pendingSourceDeadline         time.Time
 }
 
 // Matches reports whether view is the exact active cut that was certified.
 func (b *ColdVertexSnapshotBase) Matches(view *graphstore.ReadView) bool {
 	return b != nil && view != nil && b.db == view.Database() &&
 		b.generation == view.Generation && b.revision == view.Revision && b.lineage == view.Lineage()
+}
+
+// PendingSourcesLiveAt reports whether every pending Source certified by
+// this proof is live at the single application-time sample for staging.
+func (b *ColdVertexSnapshotBase) PendingSourcesLiveAt(now time.Time) bool {
+	return b != nil && cache.IsLiveAt(b.pendingSourceDeadline, now)
 }
 
 // CertifyColdVertexSnapshotBase verifies a general untouched Edge seed before
@@ -55,6 +62,13 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 	}
 	base := &ColdVertexSnapshotBase{db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage()}
 	if len(adds) != 0 {
+		for _, add := range adds {
+			_, row, _ := add.SnapshotSource() // The pinned comparison verified every owner.
+			if deadline := row.Source.Expiration; !deadline.IsZero() &&
+				(base.pendingSourceDeadline.IsZero() || deadline.Before(base.pendingSourceDeadline)) {
+				base.pendingSourceDeadline = deadline
+			}
+		}
 		base.seedAdds = func(w graphstore.Writer, gen uint64) error {
 			for key, add := range adds {
 				_, row, ok := add.SnapshotSource()
@@ -113,7 +127,7 @@ func BeginVertexGraphSnapshot[S ~string, T any](
 	if err != nil {
 		return nil, false, err
 	}
-	eligible := cold.Matches(base)
+	eligible := cold.Matches(base) && cold.PendingSourcesLiveAt(now)
 	if cold == nil {
 		eligible, err = base.Rows().VertexOnlyGraph(ctx)
 	}

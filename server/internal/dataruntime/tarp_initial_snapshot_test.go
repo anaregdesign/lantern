@@ -1139,6 +1139,8 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	id, otherID := graphcache.ContribID{0xa2}, graphcache.ContribID{0xb2}
 	original := add(key, ownerOrigin, 1, stamp+3, id, 7)
 	other := add(otherKey, otherOrigin, 1, stamp+4, otherID, 2)
+	finiteDeadline := time.Now().UTC().Add(time.Hour)
+	other.GetOp().GetAddEdge().GetEdge().Expiration = timestamppb.New(finiteDeadline)
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("test: original Add rejected")}
 	owners := make(snapshotAddOwners)
 	pending := make(map[hlc.NodeID]*pendingMutation)
@@ -1243,6 +1245,10 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	if err := initial.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil {
 		t.Fatal(err)
 	}
+	if err := initial.begin(ctx, target.GraphStore(), finiteDeadline); connect.CodeOf(err) != connect.CodeFailedPrecondition || initial.target != nil {
+		t.Fatalf("Snapshot starting exactly at its pending Source deadline = %v, target %v", err, initial.target)
+	}
+	checkOld(false)
 	finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error { return nil }, initial)
 	if err != nil {
 		t.Fatal(err)
@@ -1311,6 +1317,13 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	}
 	if _, found := target.graph.GetVertex(deferredKey); !found {
 		t.Fatal("reopen lost the original queued tail")
+	}
+	entries := mustRetainedPayloads(t, target.log)
+	if len(entries) != 1 || entries[0].Seq != tip {
+		t.Fatalf("reopened relay after Snapshot and catch-up = %+v", entries)
+	}
+	if mutation, ok := graphMutationFromLog(entries[0].Op); !ok || !proto.Equal(mutation, tail) {
+		t.Fatalf("reopened relay changed original queued tail: %v", mutation)
 	}
 	if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		for _, owner := range owners {
