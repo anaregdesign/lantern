@@ -34,8 +34,9 @@ func (s *Executor) InstallReceiptBaseline(ctx context.Context, capture ReceiptWh
 	return s.installReceiptBaseline(ctx, capture, BorrowedGraphFrames)
 }
 
-// InstallOwnedReceiptBaseline consumes the private graph frames decoded from a
-// sealed native Snapshot. The sender relinquishes all access to those frames.
+// InstallOwnedReceiptBaseline consumes the private graph frames and active
+// receipt rows decoded from a sealed native Snapshot. The caller relinquishes
+// access to that input for the lifetime of the install.
 func (s *Executor) InstallOwnedReceiptBaseline(ctx context.Context, capture ReceiptWholeStateCapture) error {
 	return s.installReceiptBaseline(ctx, capture, OwnedGraphFrames)
 }
@@ -88,22 +89,31 @@ func (s *Executor) installReceiptBaseline(
 	if err != nil {
 		return fmt.Errorf("service: validate receipt baseline: %w", err)
 	}
-	if incoming == nil || (incoming.Graph == nil) == (incoming.PrepareGraph == nil) || incoming.Receipts == nil ||
-		incoming.Policy.Epoch != receiptRuntime.epoch ||
-		incoming.Receipts.PolicyFingerprint() != policyStore.PolicyFingerprint() {
+	if incoming == nil || (incoming.Graph == nil) == (incoming.PrepareGraph == nil) || incoming.Policy.Epoch != receiptRuntime.epoch {
 		return fmt.Errorf("%w: incomplete or mismatched baseline candidate", errReceiptBaselineMarker)
 	}
+	incomingReceipts := capture.Receipts
 	if incoming.PrepareGraph != nil {
-		if capture.GraphSource == nil {
+		if capture.GraphSource == nil || ownership != OwnedGraphFrames {
 			return fmt.Errorf("%w: prepared graph requires a verified native source", errReceiptBaselineMarker)
 		}
 		if incoming.NamespaceFormat != s.runtime.DataNamespaceFormat() {
 			return fmt.Errorf("%w: prepared graph namespace mismatch", errReceiptBaselineMarker)
 		}
-	}
-	incomingReceipts, err := incoming.Receipts.Snapshot()
-	if err != nil {
-		return fmt.Errorf("service: snapshot baseline receipt candidate: %w", err)
+		if incoming.Receipts != nil {
+			return fmt.Errorf("%w: prepared graph requires owned active receipt rows", errReceiptBaselineMarker)
+		}
+		if incomingReceipts.Receipts == nil {
+			incomingReceipts.Receipts = []mutationreceipt.Receipt{}
+		}
+	} else {
+		if incoming.Receipts == nil || incoming.Receipts.PolicyFingerprint() != policyStore.PolicyFingerprint() {
+			return fmt.Errorf("%w: incomplete or mismatched baseline candidate", errReceiptBaselineMarker)
+		}
+		incomingReceipts, err = incoming.Receipts.Snapshot()
+		if err != nil {
+			return fmt.Errorf("service: snapshot baseline receipt candidate: %w", err)
+		}
 	}
 	if incoming.Retired.ClockHighWaterMillis != incomingReceipts.ClockHighWaterMillis {
 		return fmt.Errorf("%w: active and retired baseline high-water differs", errReceiptBaselineMarker)

@@ -180,7 +180,7 @@ func TestSealedReceiptBaselineSourcePreservesCanonicalDigestAndRetryInput(t *tes
 	frames, policy := receiptSnapshotCollectorFixtureWithContributionRemoval(t)
 	config := receiptSnapshotRetiredConfig(policy)
 	candidate, err := newReceiptSnapshotTestCollector(t, t.TempDir(), policy, receiptSnapshotCollectorLimits()).
-		Collect(ctx, &receiptSnapshotTestStream{frames: frames, current: -1})
+		collect(ctx, &receiptSnapshotTestStream{frames: frames, current: -1}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +198,25 @@ func TestSealedReceiptBaselineSourcePreservesCanonicalDigestAndRetryInput(t *tes
 		t.Fatal(err)
 	}
 	codec := ReceiptBaselineCodec{}
+	if !equalReceiptSnapshotState(streamed.Receipts, detached.Receipts) || len(streamed.Receipts.Receipts) == 0 {
+		t.Fatal("sealed capture changed the canonical receipt rows")
+	}
+	staged, graphFrames, err := codec.StageReceiptBaselineCapture(ctx, streamed, dataruntime.OwnedGraphFrames, policy, time.Hour, nil)
+	if err != nil || staged == nil || staged.PrepareGraph == nil || staged.Graph != nil || staged.Receipts != nil || len(graphFrames) != 2 {
+		t.Fatalf("owned sealed candidate allocated a materialized Store or Graph: %+v/%d/%v", staged, len(graphFrames), err)
+	}
+	if _, _, err := codec.StageReceiptBaselineCapture(ctx, streamed, dataruntime.BorrowedGraphFrames, policy, time.Hour, nil); !errors.Is(err, errWholeStateArchive) {
+		t.Fatalf("borrowed input took sealed fast path: %v", err)
+	}
+	invalid := streamed
+	invalid.Receipts.Receipts = append([]mutationreceipt.Receipt(nil), streamed.Receipts.Receipts...)
+	invalid.Receipts.Receipts[0].Result = []byte{}
+	if err := mutationreceipt.ValidateSnapshot(invalid.Policy, invalid.Receipts); err != nil {
+		t.Fatalf("test result should be structurally valid before canonical validation: %v", err)
+	}
+	if _, _, err := codec.StageReceiptBaselineCapture(ctx, invalid, dataruntime.OwnedGraphFrames, policy, time.Hour, nil); !errors.Is(err, errWholeStateArchive) {
+		t.Fatalf("sealed staging accepted noncanonical active receipt bytes: %v", err)
+	}
 	for _, epoch := range []byte{0x71, 0x72} {
 		// A retry may use a different observed retired union. The Graph
 		// stays byte-identical and its replay input must remain readable.

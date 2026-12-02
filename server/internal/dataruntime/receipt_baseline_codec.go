@@ -35,7 +35,8 @@ const (
 	ReceiptBaselineFormatCombined ReceiptBaselineFormat = 1
 )
 
-// ReceiptBaselineGraphOwnership is the graph-frame ownership contract for staging.
+// ReceiptBaselineGraphOwnership determines whether staging may consume graph
+// frames. An owned sealed capture also transfers its canonical active rows.
 type ReceiptBaselineGraphOwnership bool
 
 const (
@@ -52,7 +53,9 @@ type ReceiptBaselineArchiveCodec interface {
 	// mutating its frames, receipt rows, or origin state.
 	DigestCombinedReceiptBaseline(context.Context, ReceiptWholeStateCapture) ([32]byte, uint64, error)
 	// StageReceiptBaselineCapture returns a detached candidate and canonical
-	// graph frames for publication digest calculation and retry.
+	// graph frames for publication digest calculation and retry. A candidate
+	// with PrepareGraph uses the validated canonical active receipts from the
+	// owned, sealed capture. A materialized candidate owns an independent Store.
 	StageReceiptBaselineCapture(
 		context.Context,
 		ReceiptWholeStateCapture,
@@ -71,7 +74,8 @@ type ReceiptBaselineCandidate struct {
 	// PrepareGraph stages a verified native cut directly. It returns the
 	// empty configured candidate and the same time sample for cold restore
 	// if the runtime needs a new projection. Each attempt owns a new target.
-	PrepareGraph   func(context.Context, *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], time.Time, error)
+	PrepareGraph func(context.Context, *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], time.Time, error)
+	// Receipts is set for a materialized Graph candidate.
 	Receipts       *mutationreceipt.Store
 	Retired        mutationreceipt.RetiredCatalogSnapshot
 	Policy         mutationreceipt.Config

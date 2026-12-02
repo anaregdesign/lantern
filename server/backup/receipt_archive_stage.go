@@ -91,9 +91,14 @@ func stageDecodedReceiptWholeStateArchive(
 		(!expected.ClockHighWater.IsZero() && expected.ClockHighWater.UnixMilli() > archive.Receipts.ClockHighWaterMillis) {
 		return nil, wholeStateArchiveError("archive policy differs from expected policy")
 	}
-	store, err := mutationreceipt.NewFromSnapshot(archive.Policy, archive.Receipts)
-	if err != nil {
-		return nil, fmt.Errorf("backup: stage receipt Store: %w", err)
+	source, sealed := archive.graphSource.(*sealedReceiptGraph)
+	var store *mutationreceipt.Store
+	if !sealed {
+		var err error
+		store, err = mutationreceipt.NewFromSnapshot(archive.Policy, archive.Receipts)
+		if err != nil {
+			return nil, fmt.Errorf("backup: stage receipt Store: %w", err)
+		}
 	}
 	cutoff, ok := archiveHLC(archive.Graph[0].GetHeader().GetCutoffHlc())
 	if !ok {
@@ -103,7 +108,9 @@ func stageDecodedReceiptWholeStateArchive(
 		receipts: store, policy: archive.Policy, origins: append([]dataruntime.OriginState(nil), archive.Origins...),
 		cutoffLocalSeq: archive.Graph[0].GetHeader().GetCutoffLocalSeq(), cutoffHLC: cutoff,
 	}
-	if source, ok := archive.graphSource.(*sealedReceiptGraph); ok {
+	if sealed {
+		// The sealed capture has already validated the canonical receipt
+		// rows at this clock. Its installer owns those rows directly.
 		allowImplicitEndpoints := archive.Graph[0].GetHeader().GetNamespaceFormat() == ""
 		stage.prepareGraph = func(ctx context.Context, target *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], time.Time, error) {
 			graph, err := newReceiptArchiveGraph(archive, defaultTTL, configureGraph)
