@@ -266,6 +266,13 @@ func (v GenerationRows) compareGraphRecords(ctx context.Context, other Generatio
 func compareGraphRecords(
 	ctx context.Context, staged, active iter.Seq2[tarp.Entry, error], inserts *GraphSourceInsertions, visit func(tarp.Entry),
 ) (bool, error) {
+	return compareGraphRecordsWithChange(ctx, staged, active, inserts, visit, nil)
+}
+
+func compareGraphRecordsWithChange(
+	ctx context.Context, staged, active iter.Seq2[tarp.Entry, error], inserts *GraphSourceInsertions, visit func(tarp.Entry),
+	changed func(staged, active tarp.Entry),
+) (bool, error) {
 	next, stop := iter.Pull2(active)
 	defer stop()
 	const prefixSize = 1 + 8
@@ -288,6 +295,9 @@ func compareGraphRecords(
 			switch {
 			case more && bytes.Equal(left.Key[prefixSize:], right.Key[prefixSize:]):
 				equal = bytes.Equal(left.Value, right.Value)
+				if !equal && changed != nil {
+					changed(left, right)
+				}
 				loaded = false
 			case inserts != nil && inserted < inserts.count && (!more || bytes.Compare(left.Key[prefixSize:], right.Key[prefixSize:]) < 0) && inserts.matches(left):
 				inserted++

@@ -40,19 +40,50 @@ func (s *VertexGraphSnapshot[S, T]) PrepareProtectedResetReuse(
 	if err != nil || !matched {
 		return nil, err
 	}
-	proofs, store := c.captureAddedSourceFolds(active.Database(), map[graphstore.EdgeKey[S]]int{reset.key: 1})
-	if len(proofs) != 1 {
+	reuse := c.prepareSnapshotEdgeResetReuse(active.Database(), reset.key, before, reset.source)
+	if reuse == nil {
 		return nil, nil
+	}
+	return reuse.begin, nil
+}
+
+// SnapshotEdgeResetReuse holds the serving preimage and certified replacement
+// of one cold bucket through the durable selector.
+type SnapshotEdgeResetReuse[S comparable, T any] struct {
+	*snapshotSourceFoldReuse[S, T]
+}
+
+// PrepareSnapshotEdgeResetReuse captures the serving bucket matching the
+// verified Graph comparison on the caller's reserved active cut.
+func (c *GraphCache[S, T]) PrepareSnapshotEdgeResetReuse(
+	db *graphstore.DB, reset *graphstore.SnapshotEdgeReset[S],
+) *SnapshotEdgeResetReuse[S, T] {
+	if reset == nil {
+		return nil
+	}
+	key, before, after := reset.Sources()
+	reuse := c.prepareSnapshotEdgeResetReuse(db, key, before, after)
+	if reuse == nil {
+		return nil
+	}
+	return &SnapshotEdgeResetReuse[S, T]{snapshotSourceFoldReuse: reuse}
+}
+
+func (c *GraphCache[S, T]) prepareSnapshotEdgeResetReuse(
+	db *graphstore.DB, key graphstore.EdgeKey[S], before, after graphstore.Source,
+) *snapshotSourceFoldReuse[S, T] {
+	proofs, store := c.captureAddedSourceFolds(db, map[graphstore.EdgeKey[S]]int{key: 1})
+	if len(proofs) != 1 {
+		return nil
 	}
 	proof := &proofs[0]
 	var previous graph.EdgeSummary
 	previous.AddSource(before.Weight, before.Expiration, false)
 	if proof.header != (graphstore.Edge{HLC: before.HLC}) || proof.before.Count != 1 ||
 		math.Float32bits(proof.before.Weight) != math.Float32bits(previous.Weight) || !matchesStoredSummary(proof.before, previous) {
-		return nil, nil
+		return nil
 	}
-	proof.after.AddSource(reset.source.Weight, reset.source.Expiration, false)
-	proof.nextHeader.HLC = reset.source.HLC
-	reuse := &snapshotSourceFoldReuse[S, T]{cache: c, store: store, proofs: proofs}
-	return reuse.begin, nil
+	proof.after.AddSource(after.Weight, after.Expiration, false)
+	proof.nextHeader.HLC = after.HLC
+	return &snapshotSourceFoldReuse[S, T]{cache: c, store: store, proofs: proofs}
 }

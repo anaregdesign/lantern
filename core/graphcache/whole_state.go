@@ -100,7 +100,11 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 	if base == nil || !base.reuseVertexReplacementDescriptors || replacement == nil {
 		return nil, errors.New("graphcache: missing certified cold Vertex replacement base")
 	}
-	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, appends)
+	var folds *snapshotSourceFoldReuse[S, T]
+	if appends != nil {
+		folds = &appends.snapshotSourceFoldReuse
+	}
+	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, folds)
 	if err != nil {
 		return nil, err
 	}
@@ -244,20 +248,31 @@ func (c *GraphCache[S, T]) BeginStorageGenerationInstallWithSourceAppends(
 	if appends == nil {
 		return nil, errors.New("graphcache: missing certified Source appends")
 	}
-	return c.beginReusedStorageGenerationInstall(candidate, base, appends)
+	return c.beginReusedStorageGenerationInstall(candidate, base, &appends.snapshotSourceFoldReuse)
+}
+
+// BeginStorageGenerationInstallWithEdgeReset keeps the verified Reset
+// replacement private until the same selector that publishes the baseline.
+func (c *GraphCache[S, T]) BeginStorageGenerationInstallWithEdgeReset(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, reset *SnapshotEdgeResetReuse[S, T],
+) (*WholeStateInstall[S, T], error) {
+	if reset == nil || reset.snapshotSourceFoldReuse == nil {
+		return nil, errors.New("graphcache: missing certified Edge Reset")
+	}
+	return c.beginReusedStorageGenerationInstall(candidate, base, reset.snapshotSourceFoldReuse)
 }
 
 func (c *GraphCache[S, T]) beginReusedStorageGenerationInstall(
-	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, appends *SnapshotAddedSourceReuse[S, T],
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, folds *snapshotSourceFoldReuse[S, T],
 ) (*WholeStateInstall[S, T], error) {
 	if base == nil || !base.reuseDescriptors {
 		return nil, errors.New("graphcache: missing certified storage projection base")
 	}
 	stage, err := c.beginWholeStateInstall(candidate, base)
-	if err != nil || appends == nil {
+	if err != nil || folds == nil {
 		return stage, err
 	}
-	stage.finishSourceFolds, err = appends.beginLocked(c)
+	stage.finishSourceFolds, err = folds.beginLocked(c)
 	if err != nil {
 		stage.Abort()
 		return nil, err
