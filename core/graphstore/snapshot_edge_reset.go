@@ -8,12 +8,13 @@ import (
 	"math"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
-// SnapshotEdgeResets binds exact permanent Reset replacements on one pair
-// of Graph cuts. The serving projection needs independent certification.
+// SnapshotEdgeResets binds exact replacements of permanent Reset Sources on
+// one pair of Graph cuts. The serving projection needs independent certification.
 type SnapshotEdgeResets[K comparable] struct {
 	changes map[EdgeKey[K]]snapshotResetSources
 }
@@ -35,9 +36,10 @@ func (p *SnapshotEdgeResets[K]) Sources(key EdgeKey[K]) (Source, Source, bool) {
 }
 
 // CompareGraphSourceAppendsAndResets accepts protected appends and exact
-// permanent Reset replacements in disjoint buckets under one budget. The
-// caller certifies protected native input. Only a first changed Edge header
-// opens the Reset comparison, so equal and append-only cuts do no second scan.
+// replacements of permanent Reset Sources in disjoint buckets under one budget.
+// Each replacement must be live at the frozen Snapshot application instant.
+// The caller certifies protected native input. Only a first changed Edge
+// header opens the Reset comparison, so equal and append-only cuts do no second scan.
 func (r *Rows[K, V]) CompareGraphSourceAppendsAndResets(
 	ctx context.Context, staged, active GenerationRows, at time.Time,
 ) (map[EdgeKey[K]]int, *SnapshotEdgeResets[K], bool, error) {
@@ -76,7 +78,7 @@ func (r *Rows[K, V]) compareSnapshotEdgeResets(
 		if _, duplicate := proof.changes[key]; duplicate {
 			return false, nil
 		}
-		before, after, found, err := r.snapshotResetPreimages(ctx, active, staged, key)
+		before, after, found, err := r.snapshotResetPreimages(ctx, active, staged, key, at)
 		if err != nil || !found {
 			return false, err
 		}
@@ -153,14 +155,14 @@ func (r *Rows[K, V]) CompareSnapshotEdgeReset(
 	if err := ctx.Err(); err != nil {
 		return Source{}, false, err
 	}
-	if !snapshotResetCutsMatch(active, staged) || key.Tail == key.Head || !isPermanentSnapshotReset(next) {
+	if !snapshotResetCutsMatch(active, staged) || key.Tail == key.Head || !next.Expiration.IsZero() || !isSnapshotResetSource(next) {
 		return Source{}, false, nil
 	}
-	previous, found, err := r.singleSnapshotReset(ctx, active, key)
+	previous, found, err := r.singleSnapshotReset(ctx, active, key, time.Time.IsZero)
 	if err != nil || !found || !previous.HLC.Less(next.HLC) {
 		return Source{}, false, err
 	}
-	selected, found, err := r.singleSnapshotReset(ctx, staged, key)
+	selected, found, err := r.singleSnapshotReset(ctx, staged, key, time.Time.IsZero)
 	if err != nil || !found || !selected.Equal(next) {
 		return Source{}, false, err
 	}
@@ -186,16 +188,20 @@ func (r *Rows[K, V]) CompareSnapshotEdgeReset(
 	return previous, equal && len(oldExpected) == 0 && len(newExpected) == 0, err
 }
 
-func (r *Rows[K, V]) snapshotResetPreimages(ctx context.Context, active, staged GenerationRows, key EdgeKey[K]) (Source, Source, bool, error) {
-	before, found, err := r.singleSnapshotReset(ctx, active, key)
+func (r *Rows[K, V]) snapshotResetPreimages(ctx context.Context, active, staged GenerationRows, key EdgeKey[K], at time.Time) (Source, Source, bool, error) {
+	before, found, err := r.singleSnapshotReset(ctx, active, key, time.Time.IsZero)
 	if err != nil || !found {
 		return Source{}, Source{}, false, err
 	}
-	after, found, err := r.singleSnapshotReset(ctx, staged, key)
+	after, found, err := r.singleSnapshotReset(ctx, staged, key, func(deadline time.Time) bool {
+		return cache.IsLiveAt(deadline, at)
+	})
 	return before, after, found && before.HLC.Less(after.HLC), err
 }
 
-func (r *Rows[K, V]) singleSnapshotReset(ctx context.Context, cut GenerationRows, key EdgeKey[K]) (Source, bool, error) {
+func (r *Rows[K, V]) singleSnapshotReset(
+	ctx context.Context, cut GenerationRows, key EdgeKey[K], acceptDeadline func(time.Time) bool,
+) (Source, bool, error) {
 	header, present, err := r.GetEdge(cut.snapshot, cut.generation, key)
 	if err != nil || !present || header.LastOrdinal != 0 || header.HLC == (hlc.Timestamp{}) {
 		return Source{}, false, err
@@ -211,7 +217,8 @@ func (r *Rows[K, V]) singleSnapshotReset(ctx context.Context, cut GenerationRows
 		if err != nil {
 			return Source{}, false, err
 		}
-		if reset.HLC != (hlc.Timestamp{}) || !row.ID.IsReset() || row.Source.HLC != header.HLC || !isPermanentSnapshotReset(row.Source) {
+		if reset.HLC != (hlc.Timestamp{}) || !row.ID.IsReset() || row.Source.HLC != header.HLC ||
+			!acceptDeadline(row.Source.Expiration) || !isSnapshotResetSource(row.Source) {
 			return Source{}, false, nil
 		}
 		reset = row.Source
@@ -219,9 +226,9 @@ func (r *Rows[K, V]) singleSnapshotReset(ctx context.Context, cut GenerationRows
 	return reset, reset.HLC != (hlc.Timestamp{}), ctx.Err()
 }
 
-func isPermanentSnapshotReset(source Source) bool {
+func isSnapshotResetSource(source Source) bool {
 	weight := float64(source.Weight)
-	return source.HLC != (hlc.Timestamp{}) && source.Expiration.IsZero() && !source.DerivedAggregate &&
+	return source.HLC != (hlc.Timestamp{}) && !source.DerivedAggregate &&
 		weight != 0 && !math.IsNaN(weight) && !math.IsInf(weight, 0)
 }
 

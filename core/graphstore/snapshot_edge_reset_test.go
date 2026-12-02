@@ -43,19 +43,24 @@ func TestCompareSnapshotEdgeReset(t *testing.T) {
 	if err := db.EnsureTopologyStats(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"exact", "wrong source", "finite", "unrelated Vertex", "second Source", "missing order", "obsolete order"} {
+	for _, mode := range []string{"exact", "wrong source", "live finite", "deadline equality", "elapsed deadline", "unrelated Vertex", "second Source", "missing order", "obsolete order"} {
 		t.Run(mode, func(t *testing.T) {
 			target, err := db.BeginGeneration()
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer target.Abort()
+			at := time.Unix(100, 0).UTC()
 			selected := next
 			switch mode {
 			case "wrong source":
 				selected.Weight++
-			case "finite":
-				selected.Expiration = time.Unix(10_000, 0).UTC()
+			case "live finite":
+				selected.Expiration = at.Add(time.Nanosecond)
+			case "deadline equality":
+				selected.Expiration = at
+			case "elapsed deadline":
+				selected.Expiration = at.Add(-time.Nanosecond)
 			}
 			if err := target.Apply(func(gen uint64, w Writer) error {
 				return write(gen, w, selected)
@@ -95,19 +100,23 @@ func TestCompareSnapshotEdgeReset(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
-				got, matched, err := rows.CompareSnapshotEdgeReset(ctx, active.Rows(), staged, key, next)
+				wire := selected
+				if mode == "wrong source" {
+					wire = next
+				}
+				got, matched, err := rows.CompareSnapshotEdgeReset(ctx, active.Rows(), staged, key, wire)
 				if err != nil || matched != (mode == "exact") || matched && !got.Equal(previous) {
 					t.Fatalf("certified previous Reset = %+v/%t/%v", got, matched, err)
 				}
 				if mode != "wrong source" {
-					counts, reset, matched, err := rows.CompareGraphSourceAppendsAndResets(ctx, staged, active.Rows(), time.Unix(100, 0))
-					if err != nil || matched != (mode == "exact") || (reset != nil) != matched || len(counts) != 0 {
+					counts, reset, matched, err := rows.CompareGraphSourceAppendsAndResets(ctx, staged, active.Rows(), at)
+					if err != nil || matched != (mode == "exact" || mode == "live finite") || (reset != nil) != matched || len(counts) != 0 {
 						t.Fatalf("discovered Reset = %v/%t/%v (Source counts %v)", reset, matched, err, counts)
 					}
 					if reset != nil {
-						old, selected, found := reset.Sources(key)
-						if reset.Count() != 1 || !found || !old.Equal(previous) || !selected.Equal(next) {
-							t.Fatalf("discovered different Reset: %v %+v → %+v", key, old, selected)
+						old, after, found := reset.Sources(key)
+						if reset.Count() != 1 || !found || !old.Equal(previous) || !after.Equal(selected) {
+							t.Fatalf("discovered different Reset: %v %+v → %+v", key, old, after)
 						}
 					}
 				}
@@ -159,7 +168,7 @@ func TestCompareGraphSourceAppendsAndResets(t *testing.T) {
 		{name: "two exact Resets", shape: "reset"},
 		{name: "Reset and finite append on another bucket", shape: "mixed", append: true, unchanged: true, appendDeadline: at.Add(time.Minute)},
 		{name: "Reset and another append elapsed at equality", append: true, unchanged: true, appendDeadline: at},
-		{name: "finite second Reset"},
+		{name: "finite second Reset", shape: "reset"},
 		{name: "second Reset with extra Source", append: true},
 		{name: "missing second order"},
 		{name: "noncanonical second order"},
@@ -242,7 +251,11 @@ func TestCompareGraphSourceAppendsAndResets(t *testing.T) {
 					}
 					for _, key := range keys {
 						before, after, found := resets.Sources(key)
-						if !found || !before.Equal(prior) || !after.Equal(selected) {
+						want := a
+						if key == second {
+							want = b
+						}
+						if !found || !before.Equal(prior) || !after.Equal(want) {
 							t.Fatalf("Reset for %+v = %+v → %+v/%t", key, before, after, found)
 						}
 					}
