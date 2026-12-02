@@ -228,7 +228,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 	if err != nil {
 		return graphApplyResult{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
 	}
-	vertexLineage, err := s.pendingVertexPutLineage(m, true)
+	vertexCut, err := s.pendingVertexPutCut(m, true)
 	if err != nil {
 		return graphApplyResult{}, err
 	}
@@ -257,9 +257,9 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		if v == nil {
 			return graphApplyResult{}, nil
 		}
-		outcomes, err := s.applyVertexPutsAtCut([]graphcache.VertexItem[string, *pb.Vertex]{{
+		outcomes, owner, err := s.applyVertexPutsAtCut(ctx, []graphcache.VertexItem[string, *pb.Vertex]{{
 			Key: v.GetKey(), Value: v, Expiration: prototime.Expiration(v.GetExpiration()),
-		}}, ts, vertexLineage)
+		}}, ts, vertexCut)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
@@ -271,7 +271,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 		}
-		effect.bindStoredLiveVertexPut(vertexLineage)
+		effect.ownedVertices = owner
 		return graphApplyResult{opName: opName, walOp: effect}, nil
 
 	case *pb.MutationOp_PutVertices:
@@ -294,7 +294,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 				Expiration: prototime.Expiration(v.GetExpiration()),
 			})
 		}
-		outcomes, err := s.applyVertexPutsAtCut(items, ts, vertexLineage)
+		outcomes, owner, err := s.applyVertexPutsAtCut(ctx, items, ts, vertexCut)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
@@ -310,7 +310,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 		}
-		effect.bindStoredLiveVertexPut(vertexLineage)
+		effect.ownedVertices = owner
 		return graphApplyResult{opName: opName, walOp: effect}, nil
 
 	case *pb.MutationOp_ReplicatedPutVertices:
@@ -341,7 +341,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: ReplicatedPutVertex entry has no outcome"))
 			}
 		}
-		outcomes, err := s.applyVertexPutsAtCut(items, ts, vertexLineage)
+		outcomes, owner, err := s.applyVertexPutsAtCut(ctx, items, ts, vertexCut)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
@@ -357,7 +357,7 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		if err != nil {
 			return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 		}
-		effect.bindStoredLiveVertexPut(vertexLineage)
+		effect.ownedVertices = owner
 		return graphApplyResult{opName: opName, walOp: effect}, nil
 
 	case *pb.MutationOp_DeleteVertex:

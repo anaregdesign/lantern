@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"connectrpc.com/connect"
@@ -47,50 +46,30 @@ func (s *Executor) putVertexBatchAtCut(items []graphcache.VertexItem[string, *pb
 
 var errPendingVertexPutRepair = errors.New("Vertex Put overlaps an unrepaired Vertex write")
 
-func (s *Executor) applyVertexPutsAtCut(items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, vertexLineage uint64) ([]graphcache.PutOutcome, error) {
-	if vertexLineage != 0 {
-		if len(items) != 1 {
-			return nil, errPendingVertexPutRepair
+func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, cut *pendingVertexPutCut) ([]graphcache.PutOutcome, *storedLiveVertexPuts, error) {
+	if cut != nil {
+		graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
+		if graph == nil || graph != s.runtime.graph {
+			return nil, nil, errPendingVertexPutRepair
 		}
-		if err := s.checkStoredVertexPutPreimage(items[0].Key, ts, vertexLineage); err != nil {
-			return nil, err
+		outcomes, final, err := graph.ApplyStoredReplicatedVertexPuts(ctx, items, ts, cut.lineage, cut.owners)
+		if errors.Is(err, graphcache.ErrStoredVertexPutPreimage) {
+			return nil, nil, errPendingVertexPutRepair
 		}
-		if !items[0].Expiration.IsZero() {
-			graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
-			if graph == nil || graph != s.runtime.graph {
-				return nil, errPendingVertexPutRepair
-			}
-			outcome, err := graph.ApplyReplicatedLiveVertexPut(items[0], ts)
-			return []graphcache.PutOutcome{outcome}, err
+		if err != nil || len(final) == 0 {
+			return outcomes, nil, err
 		}
+		owner := &storedLiveVertexPuts{stamp: ts, lineage: cut.lineage, items: make([]storedLiveVertexPut, len(final))}
+		for n, i := range final {
+			owner.items[n] = storedLiveVertexPut{vertex: items[i].Value, expiration: items[i].Expiration}
+		}
+		return outcomes, owner, nil
 	}
 	if graph := s.cleanStoredGraphLocked(); graph != nil {
-		return graph.ApplyVertexPutsFromCommittedCut(context.Background(), items, ts)
+		outcomes, err := graph.ApplyVertexPutsFromCommittedCut(context.Background(), items, ts)
+		return outcomes, nil, err
 	}
-	return s.mutations.PutVerticesWithExpirationHLCOutcomes(items, ts), nil
-}
-
-// The publication gate keeps this cut stable through application. Distinct
-// operations from one origin can share a full HLC. The owned writer cannot
-// order those postimages, so wait for ordinary reset semantics to resume.
-func (s *Executor) checkStoredVertexPutPreimage(key string, stamp hlc.Timestamp, lineage uint64) error {
-	rows, err := diskRows()
-	if err != nil {
-		return err
-	}
-	return s.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
-		if view.Lineage() != lineage {
-			return errPendingVertexPutRepair
-		}
-		meta, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
-		if err != nil {
-			return err
-		}
-		if found && meta.HLC == stamp {
-			return errPendingVertexPutRepair
-		}
-		return nil
-	})
+	return s.mutations.PutVerticesWithExpirationHLCOutcomes(items, ts), nil, nil
 }
 
 func (s *Executor) deleteVertexBatchAtCut(keys []string, ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, error) {
@@ -241,7 +220,7 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	if err := s.checkUnscopedOwnedEdgeOverlap(mutation); err != nil {
 		return nil, err
 	}
-	if _, err := s.pendingVertexPutLineage(mutation, false); err != nil {
+	if _, err := s.pendingVertexPutCut(mutation, false); err != nil {
 		return nil, err
 	}
 	effect, err := newGraphPutEffectEnvelope(mutation, acceptedPutOutcomes(outcomes))
@@ -353,16 +332,20 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 	return nil
 }
 
-// storedLiveVertexPut owns immutable application bytes and a certified
-// floor-free lineage. The envelope owns the Vertex payload across a retry.
-type storedLiveVertexPut struct {
-	vertex     *pb.Vertex
-	stamp      hlc.Timestamp
-	expiration time.Time
-	lineage    uint64
+// storedLiveVertexPuts owns the final immutable payload for each accepted key.
+// The queue or local envelope retains the original wire slots separately.
+type storedLiveVertexPuts struct {
+	stamp   hlc.Timestamp
+	lineage uint64
+	items   []storedLiveVertexPut
 }
 
-func (o *storedLiveVertexPut) matches(value *pb.Vertex) bool {
+type storedLiveVertexPut struct {
+	vertex     *pb.Vertex
+	expiration time.Time
+}
+
+func (o storedLiveVertexPut) matches(value *pb.Vertex) bool {
 	return graphstorage.EqualVertexBytes(o.vertex, value)
 }
 
@@ -383,20 +366,6 @@ func singletonVertexPutPayload(m *pb.Mutation) *pb.Vertex {
 	return vertex
 }
 
-func (e *graphPutEffectEnvelope) bindStoredLiveVertexPut(lineage uint64) {
-	if lineage == 0 || len(e.Accepted) == 0 {
-		return
-	}
-	vertex := singletonVertexPutPayload(e.Mutation)
-	if vertex == nil || len(e.Accepted) != 1 || e.Accepted[0] != (graphPutAcceptedEffect{Kind: graphPutEffectLive}) {
-		panic("dataruntime: invalid accepted live Vertex Put")
-	}
-	e.ownedVertex = &storedLiveVertexPut{
-		vertex: vertex, stamp: hlcFromProto(e.Mutation.GetHlc()),
-		expiration: prototime.Expiration(vertex.GetExpiration()), lineage: lineage,
-	}
-}
-
 func (s *Executor) bindRejectedLocalVertexPut(ctx context.Context, effect *graphPutEffectEnvelope) error {
 	vertex := singletonVertexPutPayload(effect.Mutation)
 	if vertex == nil {
@@ -404,67 +373,131 @@ func (s *Executor) bindRejectedLocalVertexPut(ctx context.Context, effect *graph
 	}
 	stamp := hlcFromProto(effect.Mutation.GetHlc())
 	expiration := prototime.Expiration(vertex.GetExpiration())
-	lineage, eligible, err := s.runtime.graph.CertifyStoredLiveVertexPut(ctx, vertex.GetKey(), stamp, expiration, func(value *pb.Vertex) bool {
+	lineage, eligible, err := s.runtime.graph.OwnStoredLiveVertexPut(ctx, vertex.GetKey(), stamp, expiration, vertex, func(value *pb.Vertex) bool {
 		return graphstorage.EqualVertexBytes(vertex, value)
 	})
 	if eligible {
-		effect.bindStoredLiveVertexPut(lineage)
+		if len(effect.Accepted) != 1 || effect.Accepted[0] != (graphPutAcceptedEffect{Kind: graphPutEffectLive}) {
+			panic("dataruntime: invalid accepted live Vertex Put")
+		}
+		effect.ownedVertices = &storedLiveVertexPuts{stamp: stamp, lineage: lineage, items: []storedLiveVertexPut{{vertex: vertex, expiration: expiration}}}
 	}
 	return err
 }
 
-// pendingVertexPutLineage admits a strictly newer singleton peer Put over
-// the applied owner. The live-only lane decides finite expiry at application.
-// The applied watermark rejects older Put slots. Local callers use accepted
-// positions after staging, so conditional no-ops leave the owner untouched.
-func (s *Executor) pendingVertexPutLineage(m *pb.Mutation, peer bool) (uint64, error) {
+type pendingVertexPutCut struct {
+	lineage uint64
+	owners  map[string]graphcache.StoredVertexPutWitness[*pb.Vertex]
+}
+
+// pendingVertexPutCut selects the latest pending postimage for each intersecting
+// key. The Core live-only lane verifies the final accepted keys at application.
+// Put slots strictly older than an applied owner remain normal causal no-ops.
+// Local callers use accepted positions after staging, so conditional no-ops
+// leave the owner untouched.
+func (s *Executor) pendingVertexPutCut(m *pb.Mutation, peer bool) (*pendingVertexPutCut, error) {
 	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
-		return 0, nil
+		return nil, nil
 	}
 	keys, err := tarpMutationKeys(m)
 	if err != nil || len(keys.Vertices) == 0 {
-		return 0, nil // The operation validator owns malformed requests.
+		return nil, nil // The operation validator owns malformed requests.
+	}
+	touched := make(map[string]struct{}, len(keys.Vertices))
+	for _, key := range keys.Vertices {
+		touched[key] = struct{}{}
 	}
 	stamp := hlcFromProto(m.GetHlc())
-	intent := singletonVertexPutPayload(m)
 	op := m.GetOp()
 	vertexPut := op.GetPutVertex() != nil || op.GetPutVertices() != nil || op.GetReplicatedPutVertices() != nil
-	var lineage uint64
+	var cut *pendingVertexPutCut
 	blocked := s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
 		current, ok := op.(*graphPutEffectEnvelope)
-		if !ok || current == nil || current.ownedVertex == nil {
+		if !ok || current == nil || current.ownedVertices == nil {
 			return false
 		}
-		owner := current.ownedVertex
-		if !slices.Contains(keys.Vertices, owner.vertex.GetKey()) || vertexPut && stamp.Less(owner.stamp) {
-			return false
+		owner := current.ownedVertices
+		for _, item := range owner.items {
+			key := item.vertex.GetKey()
+			if _, overlaps := touched[key]; !overlaps || vertexPut && stamp.Less(owner.stamp) {
+				continue
+			}
+			if !peer || !vertexPut || !owner.stamp.Less(stamp) || cut != nil && cut.lineage != owner.lineage {
+				return true
+			}
+			if cut == nil {
+				cut = &pendingVertexPutCut{lineage: owner.lineage, owners: make(map[string]graphcache.StoredVertexPutWitness[*pb.Vertex])}
+			}
+			if previous, found := cut.owners[key]; !found || previous.Stamp.Less(owner.stamp) {
+				cut.owners[key] = graphcache.StoredVertexPutWitness[*pb.Vertex]{
+					Stamp: owner.stamp, Expiration: item.expiration, Matches: item.matches,
+				}
+			}
 		}
-		if !peer || intent == nil || intent.GetKey() != owner.vertex.GetKey() || !owner.stamp.Less(stamp) ||
-			lineage != 0 && lineage != owner.lineage {
-			return true
-		}
-		lineage = owner.lineage
 		return false
 	})
 	if blocked {
-		return 0, connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
+		return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
 	}
-	return lineage, nil
+	if cut != nil && s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		return unownedGraphWriteTouchesVertices(op, touched)
+	}) {
+		return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexPutRepair)
+	}
+	return cut, nil
 }
 
-// A publication attempt computes one postimage on the borrowed WAL cut. The
-// GraphStore may stage it twice on that same cut. Keep acknowledgement local
-// to this attempt and do not mutate the retained owner inside the callback.
+// Even an unchanged cold preimage could be in a generic pending writer's
+// scope. Once this batch warms it, that repair could copy the batch payload.
+func unownedGraphWriteTouchesVertices(op mutationlog.MutationOp, touched map[string]struct{}) bool {
+	if effect, ok := op.(*graphPutEffectEnvelope); ok && effect != nil && effect.ownedVertices != nil {
+		return false
+	}
+	m, ok := graphMutationFromLog(op)
+	if !ok {
+		return true
+	}
+	keys, err := tarpMutationKeys(m)
+	if err != nil {
+		return true
+	}
+	for _, key := range keys.Vertices {
+		if _, overlaps := touched[key]; overlaps {
+			return true
+		}
+	}
+	if !keys.SkipImplicitVertices {
+		for _, edge := range keys.Edges {
+			_, tail := touched[edge.Tail]
+			_, head := touched[edge.Head]
+			if tail || head {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// A publication attempt computes exact postimages on the borrowed WAL cut.
+// GraphStore may stage it twice on that cut. Keep acknowledgements local to
+// this attempt and leave the retained owner immutable.
 type storedVertexWALWrite struct {
-	owner *storedLiveVertexPut
+	owner *storedLiveVertexPuts
 	db    *graphstore.DB
-	wrote bool
+	wrote []int
 }
 
 func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys graphcache.StorageKeys[string]) (err error) {
 	owner := w.owner
-	key := owner.vertex.GetKey()
-	if len(keys.Vertices) != 1 || keys.Vertices[0] != key || len(keys.Edges) != 0 || len(keys.Contributions) != 0 {
+	w.wrote = w.wrote[:0]
+	if len(keys.Edges) != 0 || len(keys.Contributions) != 0 || len(keys.Vertices) < len(owner.items) {
+		return graphstore.ErrInvalidRow
+	}
+	touched := make(map[string]struct{}, len(owner.items))
+	for _, key := range keys.Vertices {
+		touched[key] = struct{}{}
+	}
+	if len(touched) != len(owner.items) {
 		return graphstore.ErrInvalidRow
 	}
 	view, err := w.db.Read()
@@ -475,36 +508,42 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 	if view.Generation != generation || view.Snapshot.Sequence() != snap.Sequence() || view.Lineage() != owner.lineage {
 		return graphstore.ErrGenerationChanged
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	for _, kind := range [...]graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
-		if _, found, err := rows.GetFloor(snap, generation, graphstore.FloorKey[string]{Kind: kind, Key: key}); err != nil {
+	for i, item := range owner.items {
+		if err := ctx.Err(); err != nil {
 			return err
-		} else if found {
+		}
+		key := item.vertex.GetKey()
+		if _, found := touched[key]; !found {
 			return graphstore.ErrInvalidRow
 		}
-	}
-	meta, found, err := rows.GetVertexMetadata(snap, generation, key)
-	if err != nil {
-		return err
-	}
-	if found {
-		if meta.HLC == owner.stamp {
-			return graphstore.ErrInvalidRow
+		delete(touched, key)
+		for _, kind := range [...]graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+			if _, found, err := rows.GetFloor(snap, generation, graphstore.FloorKey[string]{Kind: kind, Key: key}); err != nil {
+				return err
+			} else if found {
+				return graphstore.ErrInvalidRow
+			}
 		}
-		if owner.stamp.Less(meta.HLC) {
-			// A strictly newer owner already committed this key.
-			return nil
+		meta, found, err := rows.GetVertexMetadata(snap, generation, key)
+		if err != nil {
+			return err
 		}
+		if found {
+			if meta.HLC == owner.stamp {
+				return graphstore.ErrInvalidRow
+			}
+			if owner.stamp.Less(meta.HLC) {
+				continue // A strictly newer owner already committed this key.
+			}
+		}
+		// Keep the application-time payload even after its exact deadline.
+		// The normal expiry transaction owns reclamation.
+		if err := rows.PutVertex(batch, generation, key, graphstore.Vertex[*pb.Vertex]{
+			Value: item.vertex, Expiration: item.expiration, HLC: owner.stamp,
+		}); err != nil {
+			return err
+		}
+		w.wrote = append(w.wrote, i)
 	}
-	// This was a live Put at application. Keep its exact postimage even when
-	// the deadline has passed. The regular expiry transaction owns reclamation.
-	if err := rows.PutVertex(batch, generation, key, graphstore.Vertex[*pb.Vertex]{
-		Value: owner.vertex, Expiration: owner.expiration, HLC: owner.stamp,
-	}); err != nil {
-		return err
-	}
-	w.wrote = true
 	return nil
 }
