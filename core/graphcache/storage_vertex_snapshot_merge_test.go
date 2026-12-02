@@ -259,7 +259,11 @@ func TestVertexGraphSnapshotNormalizesMixedColdBase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer view.Close()
+	defer func() {
+		if err := view.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	c := NewGraphCacheWithStaging[string, string](0)
 	c.applicationClock = func() time.Time { return now.Add(-time.Second) }
 	if err := c.RestoreStorage(ctx, rows, view); err != nil {
@@ -281,7 +285,11 @@ func TestVertexGraphSnapshotNormalizesMixedColdBase(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("mixed cut with proof = %t/%v", ok, err)
 	}
-	defer stage.Close()
+	defer func() {
+		if err := stage.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err := stage.Seed(c); err != nil {
 		t.Fatal(err)
 	}
