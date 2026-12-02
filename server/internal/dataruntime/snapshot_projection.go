@@ -112,7 +112,7 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 	case snapshotProjectionVertexReplacement:
 		stage, err = runtime.graph.BeginVertexReplacementStorageGenerationInstall(p.candidate, p.coldBase, p.vertexReplacement, p.appends)
 	case snapshotProjectionEdgeInsertion:
-		stage, err = runtime.graph.BeginSnapshotEdgeInsertionsStorageGenerationInstall(p.candidate, p.coldBase, p.edgeInsertion, p.appends)
+		stage, err = runtime.graph.BeginSnapshotGraphEditsStorageGenerationInstall(p.candidate, p.coldBase, p.vertexReplacement, p.edgeInsertion, p.appends)
 	case snapshotProjectionSourceAppends:
 		stage, err = runtime.graph.BeginStorageGenerationInstallWithSourceAppends(p.candidate, p.coldBase, p.appends)
 	case snapshotProjectionReceiptReset:

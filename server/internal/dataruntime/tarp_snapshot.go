@@ -759,22 +759,24 @@ func (s *Executor) reusableReceiptGraph(
 		var vertexReplacement *graphstore.GraphVertexReplacement[string]
 		var edgeInsertion *graphstore.SnapshotEdgeInsertions[string]
 		if !matches {
-			if s.namespaceFormat != "" {
-				// The topology count declines other shapes by point read.
-				// Plan new buckets before scanning for Vertex changes.
+			switch {
+			case s.namespaceFormat != "" && verifiedNative:
+				var edits *graphstore.SnapshotGraphEdits[string]
+				edits, err = rows.CompareSnapshotGraphEdits(ctx, active.Rows(), staged, at)
+				if edits != nil {
+					counts, vertexReplacement, resets, edgeInsertion = edits.Appends, edits.Vertices, edits.Resets, edits.Insertions
+				}
+			case s.namespaceFormat != "":
 				edgeInsertion, err = rows.CompareSnapshotEdgeInsertions(ctx, active.Rows(), staged, at)
 				if err != nil {
 					return s.snapshotShapeProbeError(ctx, err)
 				}
-				switch {
-				case edgeInsertion != nil:
+				if edgeInsertion != nil {
 					counts = edgeInsertion.ExistingSourceAppends()
-				case verifiedNative:
-					counts, vertexReplacement, resets, err = rows.CompareGraphVertexReplacementWithSourceAppendsAndResets(ctx, active.Rows(), staged, at)
-				default:
+				} else {
 					counts, vertexReplacement, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, at)
 				}
-			} else {
+			default:
 				vertexReplacement, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
 			}
 			if err != nil {

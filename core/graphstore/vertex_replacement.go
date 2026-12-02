@@ -118,6 +118,66 @@ func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 	return &comparison.plan, nil
 }
 
+// SnapshotGraphEdits holds the complete descriptor changes proved from one
+// paired active and hidden Snapshot. The serving owner must keep the same
+// reservation and independently certify its applied Graph projection.
+type SnapshotGraphEdits[K comparable] struct {
+	Vertices   *GraphVertexReplacement[K]
+	Insertions *SnapshotEdgeInsertions[K]
+	Resets     *SnapshotEdgeResets[K]
+	Appends    map[EdgeKey[K]]int
+}
+
+// CompareSnapshotGraphEdits admits bounded existing Source edits and isolated
+// Vertex descriptor edits. New protected Add-only buckets may coexist with
+// isolated live Vertex insertions or replacements that leave their endpoints
+// unchanged. The caller verifies sealed native Edge provenance.
+func (r *Rows[K, V]) CompareSnapshotGraphEdits(
+	ctx context.Context, active, staged GenerationRows, at time.Time,
+) (*SnapshotGraphEdits[K], error) {
+	if at.IsZero() || !snapshotResetCutsMatch(active, staged) {
+		return nil, ctx.Err()
+	}
+	oldStats, found, err := readTopologyStats(active.snapshot, active.generation)
+	if err != nil || !found {
+		return nil, err
+	}
+	newStats, found, err := readTopologyStats(staged.snapshot, staged.generation)
+	if err != nil || !found {
+		return nil, err
+	}
+	if oldStats == newStats {
+		counts, vertices, resets, err := r.CompareGraphVertexReplacementWithSourceAppendsAndResets(ctx, active, staged, at)
+		if err != nil || vertices == nil {
+			return nil, err
+		}
+		return &SnapshotGraphEdits[K]{Vertices: vertices, Resets: resets, Appends: counts}, nil
+	}
+	if newStats.Edges <= oldStats.Edges || newStats.Edges-oldStats.Edges > MaxSnapshotSourceAppends {
+		return nil, ctx.Err()
+	}
+	var edits snapshotVertexEdits
+	vertices, err := r.planGraphVertexReplacement(ctx, active, staged, at, &edits)
+	if err != nil || vertices == nil || len(vertices.plan.removals) != 0 || edits.exceeded {
+		return nil, err
+	}
+	isolated, err := edits.isolated(ctx, active, staged)
+	if err != nil || !isolated {
+		return nil, err
+	}
+	budget := snapshotSourceProofBudget{count: len(edits.keys), keyBytes: edits.bytes}
+	insertions, err := r.compareSnapshotEdgeInsertionRecords(ctx, active, staged, at, oldStats, newStats,
+		active.nonVertexGraphRecords(ctx, nil), staged.nonVertexGraphRecords(ctx, nil), &budget)
+	if err != nil || insertions == nil {
+		return nil, err
+	}
+	result := &SnapshotGraphEdits[K]{Insertions: insertions, Appends: insertions.ExistingSourceAppends()}
+	if len(edits.keys) != 0 {
+		result.Vertices = &vertices.plan
+	}
+	return result, nil
+}
+
 // CompareGraphVertexReplacementWithSourceAppendsAndResets admits the same
 // Vertex and Source append shapes, plus bounded isolated live Vertex
 // replacements or insertions together with protected existing Edge Resets.
@@ -125,7 +185,7 @@ func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 func (r *Rows[K, V]) CompareGraphVertexReplacementWithSourceAppendsAndResets(
 	ctx context.Context, active, staged GenerationRows, at time.Time,
 ) (map[EdgeKey[K]]int, *GraphVertexReplacement[K], *SnapshotEdgeResets[K], error) {
-	var mixed snapshotVertexResetDelta
+	var mixed snapshotVertexEdits
 	comparison, err := r.planGraphVertexReplacement(ctx, active, staged, at, &mixed)
 	if err != nil || comparison == nil {
 		return nil, nil, nil, err
@@ -138,15 +198,9 @@ func (r *Rows[K, V]) CompareGraphVertexReplacementWithSourceAppendsAndResets(
 	if err != nil || !candidate || len(comparison.plan.removals) != 0 || len(mixed.keys) == 0 {
 		return nil, nil, nil, err
 	}
-	for _, key := range mixed.keys {
-		isolated, err := active.isolatedVertex(ctx, key)
-		if err != nil || !isolated {
-			return nil, nil, nil, err
-		}
-		isolated, err = staged.isolatedVertex(ctx, key)
-		if err != nil || !isolated {
-			return nil, nil, nil, err
-		}
+	isolated, err := mixed.isolated(ctx, active, staged)
+	if err != nil || !isolated {
+		return nil, nil, nil, err
 	}
 	counts, resets, err := r.compareSnapshotEdgeResetRecords(ctx, active, staged, activeRecords, stagedRecords, at)
 	if err != nil || resets == nil {
@@ -155,13 +209,13 @@ func (r *Rows[K, V]) CompareGraphVertexReplacementWithSourceAppendsAndResets(
 	return counts, &comparison.plan, resets, nil
 }
 
-type snapshotVertexResetDelta struct {
+type snapshotVertexEdits struct {
 	keys     [][]byte
 	bytes    int
 	exceeded bool
 }
 
-func (d *snapshotVertexResetDelta) add(key []byte) {
+func (d *snapshotVertexEdits) add(key []byte) {
 	if d == nil || d.exceeded {
 		return
 	}
@@ -174,13 +228,27 @@ func (d *snapshotVertexResetDelta) add(key []byte) {
 	d.bytes += len(key)
 }
 
+func (d *snapshotVertexEdits) isolated(ctx context.Context, active, staged GenerationRows) (bool, error) {
+	for _, key := range d.keys {
+		isolated, err := active.isolatedVertex(ctx, key)
+		if err != nil || !isolated {
+			return false, err
+		}
+		isolated, err = staged.isolatedVertex(ctx, key)
+		if err != nil || !isolated {
+			return false, err
+		}
+	}
+	return true, ctx.Err()
+}
+
 type graphVertexReplacementComparison[K comparable] struct {
 	plan          GraphVertexReplacement[K]
 	removalFloors map[string]struct{}
 }
 
 func (r *Rows[K, V]) planGraphVertexReplacement(
-	ctx context.Context, active, staged GenerationRows, at time.Time, mixed *snapshotVertexResetDelta,
+	ctx context.Context, active, staged GenerationRows, at time.Time, mixed *snapshotVertexEdits,
 ) (*graphVertexReplacementComparison[K], error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

@@ -7588,6 +7588,19 @@ func TestDurableReceiptSnapshotSignedWireInsertsProtectedEdge(t *testing.T) {
 	})
 }
 
+func TestDurableReceiptSnapshotSignedWireReusesIsolatedVertexAndProtectedEdgeEdits(t *testing.T) {
+	t.Run("disjoint insertion", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{
+			addEdge: true, addVertex: true, multiEdgeSources: true,
+		})
+	})
+	t.Run("incident replacement detaches", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{
+			addEdge: true, replaceVertex: true,
+		})
+	})
+}
+
 type receiptSnapshotGraphChange struct {
 	appendSources, finiteSource     bool
 	replaceVertex, changeExpiration bool
@@ -8036,7 +8049,8 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		t.Fatal("signed Snapshot did not configure a separate candidate")
 	}
 	detached := projected.StorageBoundTo(target.runtime.GraphStore()) || projected.VertexCount() != 0 || projected.EdgeCount() != 0
-	if detached != (change.finitePriorReset || len(resetKeys) != 0 && change.replaceVertex && !change.isolatedReplacement) {
+	if detached != (change.finitePriorReset || (change.addEdge || len(resetKeys) != 0) &&
+		change.replaceVertex && !change.isolatedReplacement) {
 		t.Fatalf("signed Snapshot detached Graph projection = %t under %+v", detached, change)
 	}
 	if after, ok := f.lastSeq(1); !ok || after != before+1 {
@@ -8207,7 +8221,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 				t.Fatalf("selected Vertex replacement = %v/%v", value, err)
 			}
 			wantCausal := 1
-			if len(resetKeys) != 0 {
+			if change.addEdge || len(resetKeys) != 0 {
 				wantCausal++
 			}
 			if change.deleteVertex || change.isolatedReplacement {
@@ -8233,7 +8247,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			}
 			graph := wire.runtime.GraphCache()
 			wantCausal := 2
-			if len(resetKeys) != 0 {
+			if change.addEdge || len(resetKeys) != 0 {
 				wantCausal++
 			}
 			if got := graph.CausalMetadataStats().VertexEntries; got != wantCausal || graph.VertexCount() != wantCausal || graph.VertexHLCCount() != 0 {
@@ -8257,6 +8271,9 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 						t.Fatalf("selected mixed Edge %+v = %v/%t", key, weight, found)
 					}
 				}
+			}
+			if change.addVertex {
+				wantVertices++
 			}
 			if graph.EdgeCount() != wantEdges || graph.VertexCount() != wantVertices || graph.CausalMetadataStats().EdgeEntries != 0 {
 				t.Fatalf("selected topology or Edge floor count = %d/%d/%+v", graph.EdgeCount(), graph.VertexCount(), graph.CausalMetadataStats())

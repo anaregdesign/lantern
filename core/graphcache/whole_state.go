@@ -128,19 +128,27 @@ func (c *GraphCache[S, T]) beginVertexReplacementStorageGenerationInstall(
 	if err != nil {
 		return nil, err
 	}
-	if !c.hasReusableVertexStorageLocked() {
+	stage.commitDescriptors, err = c.prepareSnapshotVertexDescriptorsLocked(base, replacement)
+	if err != nil {
 		stage.Abort()
+		return nil, err
+	}
+	return stage, nil
+}
+
+func (c *GraphCache[S, T]) prepareSnapshotVertexDescriptorsLocked(
+	base *ColdVertexSnapshotBase, replacement *graphstore.GraphVertexReplacement[S],
+) (func(), error) {
+	if !c.hasReusableVertexStorageLocked() {
 		return nil, graphstore.ErrGenerationChanged
 	}
 	if replacement.ChangesVertexMembership() && (!base.reuseVertexMembershipDescriptors || c.hasVertexDictionaryRefs()) {
-		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}
 	var renew func()
 	if changes := replacement.ExpirationChanges(); changes != nil {
 		commit, ok := c.vertices.PrepareColdExpirationChanges(changes)
 		if !ok {
-			stage.Abort()
 			return nil, graphstore.ErrGenerationChanged
 		}
 		renew = commit
@@ -151,7 +159,6 @@ func (c *GraphCache[S, T]) beginVertexReplacementStorageGenerationInstall(
 			_, _, present, _ := c.vertices.PeekResident(addition.Key)
 			_, shared := c.dict.lookup(addition.Key)
 			if present || shared || c.vertexHasFloorsLocked(addition.Key) {
-				stage.Abort()
 				return nil, graphstore.ErrGenerationChanged
 			}
 		}
@@ -162,13 +169,12 @@ func (c *GraphCache[S, T]) beginVertexReplacementStorageGenerationInstall(
 			_, expiration, present, cold := c.vertices.PeekResident(removal.Key)
 			_, shared := c.dict.lookup(removal.Key)
 			if !present || !cold || !expiration.Equal(removal.Expiration) || shared || c.vertexHasFloorsLocked(removal.Key) {
-				stage.Abort()
 				return nil, graphstore.ErrGenerationChanged
 			}
 		}
 	}
 	if renew != nil || additions != nil || removals != nil {
-		stage.commitDescriptors = func() {
+		return func() {
 			if renew != nil {
 				renew()
 			}
@@ -199,9 +205,9 @@ func (c *GraphCache[S, T]) beginVertexReplacementStorageGenerationInstall(
 					c.updateVertexCausalIdentityLocked(addition.Key, false, addition.Clocked)
 				}
 			}
-		}
+		}, nil
 	}
-	return stage, nil
+	return nil, nil
 }
 
 // BeginSnapshotEdgeInsertionsStorageGenerationInstall retains the existing
@@ -210,6 +216,16 @@ func (c *GraphCache[S, T]) beginVertexReplacementStorageGenerationInstall(
 func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionsStorageGenerationInstall(
 	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, insertions *graphstore.SnapshotEdgeInsertions[S],
 	appends *SnapshotAddedSourceReuse[S, T],
+) (*WholeStateInstall[S, T], error) {
+	return c.BeginSnapshotGraphEditsStorageGenerationInstall(candidate, base, nil, insertions, appends)
+}
+
+// BeginSnapshotGraphEditsStorageGenerationInstall holds one private stage
+// for the proved new Edge buckets and optional disjoint Vertex descriptors.
+// All edits must come from the same reserved cut as base.
+func (c *GraphCache[S, T]) BeginSnapshotGraphEditsStorageGenerationInstall(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, replacement *graphstore.GraphVertexReplacement[S],
+	insertions *graphstore.SnapshotEdgeInsertions[S], appends *SnapshotAddedSourceReuse[S, T],
 ) (*WholeStateInstall[S, T], error) {
 	if insertions == nil || base == nil || !base.reuseVertexReplacementDescriptors {
 		return nil, errors.New("graphcache: missing Snapshot Edge insertions")
@@ -221,6 +237,14 @@ func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionsStorageGenerationInstall(
 	if !c.hasReusableVertexStorageLocked() {
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
+	}
+	var commitVertices func()
+	if replacement != nil {
+		commitVertices, err = c.prepareSnapshotVertexDescriptorsLocked(base, replacement)
+		if err != nil {
+			stage.Abort()
+			return nil, err
+		}
 	}
 	type coldBucket struct {
 		key    graphstore.EdgeKey[S]
@@ -266,6 +290,9 @@ func (c *GraphCache[S, T]) BeginSnapshotEdgeInsertionsStorageGenerationInstall(
 		}
 	}
 	stage.commitDescriptors = func() {
+		if commitVertices != nil {
+			commitVertices()
+		}
 		c.edges.mu.Lock()
 		defer c.edges.mu.Unlock()
 		for _, bucket := range buckets {

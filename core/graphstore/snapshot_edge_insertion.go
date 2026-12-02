@@ -88,8 +88,22 @@ func (r *Rows[K, V]) CompareSnapshotEdgeInsertions(
 		return nil, err
 	}
 	newStats, found, err := readTopologyStats(staged.snapshot, staged.generation)
-	if err != nil || !found || newStats.Edges <= oldStats.Edges || newStats.Edges-oldStats.Edges > MaxSnapshotSourceAppends {
+	if err != nil || !found {
 		return nil, err
+	}
+	return r.compareSnapshotEdgeInsertionRecords(ctx, active, staged, at, oldStats, newStats,
+		active.domainRecords(ctx, graphDomain), staged.domainRecords(ctx, graphDomain), nil)
+}
+
+func (r *Rows[K, V]) compareSnapshotEdgeInsertionRecords(
+	ctx context.Context, active, staged GenerationRows, at time.Time, oldStats, newStats TopologyStats,
+	activeRecords, stagedRecords iter.Seq2[tarp.Entry, error], budget *snapshotSourceProofBudget,
+) (*SnapshotEdgeInsertions[K], error) {
+	if budget == nil {
+		budget = new(snapshotSourceProofBudget)
+	}
+	if newStats.Edges <= oldStats.Edges || newStats.Edges-oldStats.Edges > uint64(MaxSnapshotSourceAppends-budget.count) {
+		return nil, ctx.Err()
 	}
 	keys, err := r.viewInsertedEdges(ctx, active, staged, int(newStats.Edges-oldStats.Edges))
 	if err != nil || len(keys) == 0 {
@@ -107,8 +121,21 @@ func (r *Rows[K, V]) CompareSnapshotEdgeInsertions(
 		}
 		newKeys[key] = struct{}{}
 	}
+	// A mixed plan also charges the exact primary/incoming/topology rows
+	// held while the common Source and order checks run.
+	if budget.count != 0 {
+		for _, proof := range []map[string][]byte{before, after} {
+			for key, value := range proof {
+				size := len(key) + len(value)
+				if size > MaxSnapshotSourceAppendKeyBytes-budget.keyBytes {
+					return nil, ctx.Err()
+				}
+				budget.keyBytes += size
+			}
+		}
+	}
 	sources := make(map[EdgeKey[K]]map[[24]byte]Source)
-	counts, matched, err := r.compareWithGraphSourceAppends(staged.generation, at, func(key EdgeKey[K], row SourceEntry) bool {
+	counts, matched, err := r.compareWithGraphSourceAppendBudget(staged.generation, at, budget, func(key EdgeKey[K], row SourceEntry) bool {
 		if _, inserted := newKeys[key]; inserted && (!row.Source.Expiration.IsZero() || row.Source.Weight == 0 || row.Source.DerivedAggregate) {
 			return false
 		}
@@ -121,8 +148,8 @@ func (r *Rows[K, V]) CompareSnapshotEdgeInsertions(
 		return true
 	}, func(insertions *GraphSourceInsertions) (bool, error) {
 		return compareGraphRecords(ctx,
-			withoutSnapshotEdgeRecords(staged.domainRecords(ctx, graphDomain), after),
-			withoutSnapshotEdgeRecords(active.domainRecords(ctx, graphDomain), before), insertions, nil)
+			withoutSnapshotEdgeRecords(stagedRecords, after),
+			withoutSnapshotEdgeRecords(activeRecords, before), insertions, nil)
 	})
 	if err != nil || !matched || len(before) != 0 || len(after) != 0 {
 		return nil, err
