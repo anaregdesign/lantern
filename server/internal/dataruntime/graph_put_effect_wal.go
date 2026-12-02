@@ -19,10 +19,10 @@ type graphPutEffectEnvelope struct {
 	Mutation *pb.Mutation
 	Accepted []graphPutAcceptedEffect
 
-	// A graph-first delayed reset owns only its committed physical effects.
-	// The owner remains process-local and does not affect relay encoding.
+	// Graph-first owners write only their exact physical effects and remain
+	// process-local. The original wire mutation and accepted slots encode the WAL.
 	ownedReset    graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
-	ownedVertices *storedLiveVertexPuts
+	ownedVertices *storedVertexPuts
 }
 
 type graphPutEffectKind uint8

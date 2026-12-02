@@ -158,14 +158,18 @@ type StoredVertexPutWitness[T any] struct {
 // repair before its applied preimages can be proved. No item was applied.
 var ErrStoredVertexPutPreimage = errors.New("graphcache: unproved stored Vertex Put preimage")
 
-// ApplyStoredReplicatedVertexPuts certifies a live peer batch against one
-// committed lineage and the known applied WAL owners. The serving publisher
-// must serialize graph writes while the effects await their own WAL append.
-// The final indexes contain one accepted payload per key in request order.
+// ApplyStoredReplicatedVertexPuts certifies a live peer batch or an explicit
+// singleton permanent barrier against one committed lineage and its applied
+// WAL owners. The serving publisher serializes graph writes while the effects
+// await WAL append. The final indexes contain one accepted effect per key.
 func (c *GraphCache[S, T]) ApplyStoredReplicatedVertexPuts(ctx context.Context, items []VertexItem[S, T], stamp hlc.Timestamp, lineage uint64, owners map[S]StoredVertexPutWitness[T]) ([]PutOutcome, []int, error) {
 	outcomes := make([]PutOutcome, len(items))
+	mode := replicatedLiveVertexPutHLC
+	if len(items) == 1 && items[0].CausalBarrier {
+		mode = replicatedVertexPutHLC
+	}
 	var final []int
-	_, err := c.putVerticesWithExpirationHLC(items, stamp, replicatedLiveVertexPutHLC, outcomes, nil, nil, func(indexes []int) error {
+	_, err := c.putVerticesWithExpirationHLC(items, stamp, mode, outcomes, nil, nil, func(indexes []int) error {
 		if err := c.certifyStoredVertexPutPreimagesLocked(ctx, items, indexes, stamp, lineage, owners); err != nil {
 			return err
 		}

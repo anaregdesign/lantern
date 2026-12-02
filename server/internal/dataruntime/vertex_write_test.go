@@ -969,6 +969,229 @@ func TestDirtyPeerVertexBatchDefersUnsupportedPreimages(t *testing.T) {
 	}
 }
 
+func TestOwnedPeerVertexBarrierRepairsEitherOrder(t *testing.T) {
+	t.Run("EarlierPutRepairsFirst", func(t *testing.T) { checkOwnedPeerVertexBarrier(t, true) })
+	t.Run("BarrierRepairsFirst", func(t *testing.T) { checkOwnedPeerVertexBarrier(t, false) })
+}
+
+type ownedPeerVertexBarrierTest struct {
+	t           *testing.T
+	runtime     *ServingRuntime
+	executor    *Executor
+	rows        *graphstore.Rows[string, *pb.Vertex]
+	old         *graphstore.ReadView
+	before      tarpSearchCut
+	local, peer hlc.NodeID
+	localSeq    uint64
+	localStamp  hlc.Timestamp
+	barrier     *pb.Mutation
+}
+
+const ownedBarrierKey = "barrier-witness"
+
+func ownedBarrierTestVertex(key, value string) *pb.Vertex {
+	return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+}
+
+func newOwnedPeerVertexBarrierTest(t *testing.T, dir string) *ownedPeerVertexBarrierTest {
+	t.Helper()
+	ctx := t.Context()
+	rt, executor := newStagedGraphFirstVertexRuntime(t, dir)
+	rt.graph.EnableSearchIndex(func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) }, strings.Compare)
+	rt.tarp.trackSearch = true
+	seed := []*pb.Vertex{ownedBarrierTestVertex(ownedBarrierKey, "jasper"), ownedBarrierTestVertex("anchor", "granite")}
+	if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: seed}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: ownedBarrierKey, Head: "anchor", Weight: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	f := &ownedPeerVertexBarrierTest{t: t, runtime: rt, executor: executor, local: rt.clock.NodeID(), peer: hlc.NodeID{7}}
+	f.localSeq = executor.LocalSeq(f.local)
+	var err error
+	f.rows, err = diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.old, err = rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.old.Close() })
+	f.before, err = readTarpSearchCut(ctx, f.old.Snapshot, f.old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := rt.tarp.stage
+	defer func() { rt.tarp.stage = stage }()
+	reject := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject exact Vertex WAL")}
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		return reject
+	}
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: ownedBarrierTestVertex(ownedBarrierKey, "cobalt")}); !errors.Is(err, reject) || executor.pendingLocalMutation == nil {
+		t.Fatalf("original Put did not retain its owner: %v", err)
+	}
+	f.localStamp = hlcFromProto(executor.pendingLocalMutation.mutation.GetHlc())
+	stamp := newHLC(f.localStamp.WallNs, f.peer)
+	stamp.Logical = f.localStamp.Logical
+	f.barrier = &pb.Mutation{Origin: f.peer[:], Seq: 1, Hlc: stamp, Op: &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{
+		ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: []*pb.ReplicatedPutVertex{
+			{Outcome: &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: ownedBarrierKey}}},
+		}},
+	}}}
+	if err := executor.ApplyMutation(ctx, f.barrier); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, reject) {
+		t.Fatalf("barrier did not reach its own WAL: %v", err)
+	}
+	if pending := executor.pendingMutations[f.peer][1]; pending == nil || !pending.applied || !pending.faulted {
+		t.Fatalf("barrier did not retain its owned applied effect: %+v", pending)
+	}
+	return f
+}
+
+func (f *ownedPeerVertexBarrierTest) checkRows(gen uint64, snap *tarp.Snapshot, value string, stamp, floorStamp hlc.Timestamp) {
+	f.t.Helper()
+	stored, found, err := f.rows.GetVertex(snap, gen, ownedBarrierKey)
+	if err != nil || found != (value != "") || found && (stored.Value.GetString_() != value || stamp != (hlc.Timestamp{}) && stored.HLC != stamp) {
+		f.t.Fatalf("selected Vertex = %+v/%t/%v, want %q at %+v", stored, found, err, value, stamp)
+	}
+	floor, found, err := f.rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: ownedBarrierKey})
+	if err != nil || found != (floorStamp != (hlc.Timestamp{})) || found && (floor.HLC != floorStamp || !floor.Expiration.IsZero()) {
+		f.t.Fatalf("selected barrier = %+v/%t/%v, want %+v", floor, found, err, floorStamp)
+	}
+	if _, found, err := f.rows.GetEdge(snap, gen, graphstore.EdgeKey[string]{Tail: ownedBarrierKey, Head: "anchor"}); err != nil || !found {
+		f.t.Fatalf("barrier changed incident Edge row: %v/%v", found, err)
+	}
+}
+
+func (f *ownedPeerVertexBarrierTest) check(value string, stamp, floor hlc.Timestamp, localSeq, peerSeq uint64) {
+	f.t.Helper()
+	if err := f.runtime.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		f.checkRows(gen, snap, value, stamp, floor)
+		for _, want := range []struct {
+			id  hlc.NodeID
+			seq uint64
+		}{{f.local, localSeq}, {f.peer, peerSeq}} {
+			raw, err := snap.Get(tarpOriginKey(gen, want.id))
+			if want.seq == 0 && errors.Is(err, tarp.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			cursor, err := readTarpOrigin(raw, want.id)
+			if err != nil || cursor.LastSeq != want.seq {
+				f.t.Fatalf("durable origin %x = %d/%v, want %d", want.id, cursor.LastSeq, err, want.seq)
+			}
+		}
+		return nil
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *ownedPeerVertexBarrierTest) repairLocal() {
+	f.t.Helper()
+	gate := f.executor.lockPublicationGate("test_vertex_repair", false)
+	defer gate.Unlock()
+	if err := f.executor.prepareLocalMutationLocked(); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *ownedPeerVertexBarrierTest) checkSearchChangeCount(changes uint64) {
+	f.t.Helper()
+	if err := f.runtime.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		after, err := readTarpSearchCut(f.t.Context(), snap, gen)
+		if err == nil && after.last != f.before.last+changes {
+			f.t.Fatalf("Search source sequence = %d, want %d", after.last, f.before.last+changes)
+		}
+		return err
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func checkOwnedPeerVertexBarrier(t *testing.T, localFirst bool) {
+	t.Helper()
+	ctx := t.Context()
+	dir := t.TempDir()
+	f := newOwnedPeerVertexBarrierTest(t, dir)
+	if v, found := f.runtime.graph.GetVertex(ownedBarrierKey); found || len(f.runtime.graph.SearchVertices("cobalt", 10, ownedBarrierKey)) != 0 {
+		t.Fatalf("applied barrier left Vertex or Search membership: %v/%t", v, found)
+	}
+	f.check("jasper", hlc.Timestamp{}, hlc.Timestamp{}, f.localSeq, 0)
+	changes := uint64(1)
+	if localFirst {
+		f.repairLocal()
+		f.check("cobalt", f.localStamp, hlc.Timestamp{}, f.localSeq+1, 0)
+		changes++
+	}
+	later := hlc.NodeID{8}
+	stamp := f.barrier.GetHlc()
+	laterStamp := newHLC(stamp.GetWallNs(), later)
+	laterStamp.Logical = stamp.GetLogical()
+	next := ownedBarrierTestPeerPut(later, 1, laterStamp, "quartz")
+	if err := f.executor.ApplyMutation(ctx, next); connect.CodeOf(err) != connect.CodeUnavailable || f.executor.LocalSeq(later) != 0 {
+		t.Fatalf("write crossed unresolved barrier ownership: %v", err)
+	}
+	if err := f.executor.ApplyMutation(ctx, f.barrier); err != nil {
+		t.Fatalf("barrier repair: %v", err)
+	}
+	floor := hlcFromProto(stamp)
+	if !localFirst {
+		f.check("", hlc.Timestamp{}, floor, f.localSeq, 1)
+		if err := f.executor.ApplyMutation(ctx, next); connect.CodeOf(err) != connect.CodeUnavailable || f.executor.LocalSeq(later) != 0 {
+			t.Fatalf("write crossed selected barrier with older owner still pending: %v", err)
+		}
+		f.repairLocal()
+	}
+	f.check("", hlc.Timestamp{}, floor, f.localSeq+1, 1)
+	f.checkSearchChangeCount(changes)
+	f.checkRows(f.old.Generation, f.old.Snapshot, "jasper", hlc.Timestamp{}, hlc.Timestamp{})
+	if err := f.old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.runtime, f.executor = newStagedGraphFirstVertexRuntime(t, dir)
+	f.check("", hlc.Timestamp{}, floor, f.localSeq+1, 1)
+	f.checkOrdinaryWrites(next)
+}
+
+func ownedBarrierTestPeerPut(actor hlc.NodeID, seq uint64, stamp *pb.HLCTimestamp, value string) *pb.Mutation {
+	return &pb.Mutation{Origin: actor[:], Seq: seq, Hlc: stamp, Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{
+		PutVertex: &pb.PutVertexRequest{Vertex: ownedBarrierTestVertex(ownedBarrierKey, value)},
+	}}}
+}
+
+func (f *ownedPeerVertexBarrierTest) checkOrdinaryWrites(next *pb.Mutation) {
+	f.t.Helper()
+	ctx := f.t.Context()
+	stamp := f.barrier.GetHlc()
+	if _, err := f.executor.GetVertex(ctx, &pb.GetVertexRequest{Key: ownedBarrierKey}); connect.CodeOf(err) != connect.CodeNotFound {
+		f.t.Fatalf("reopened selected barrier did not hide payload: %v", err)
+	}
+	older := hlc.NodeID{6}
+	olderStamp := newHLC(stamp.GetWallNs(), older)
+	olderStamp.Logical = stamp.GetLogical()
+	if err := f.executor.ApplyMutation(ctx, ownedBarrierTestPeerPut(older, 1, olderStamp, "obsolete")); err != nil || f.executor.LocalSeq(older) != 1 {
+		f.t.Fatalf("ordinary older Put did not publish its no-op: %v", err)
+	}
+	f.check("", hlc.Timestamp{}, hlcFromProto(stamp), f.localSeq+1, 1)
+	if err := f.executor.ApplyMutation(ctx, ownedBarrierTestPeerPut(f.peer, 2, stamp, "equal")); err != nil {
+		f.t.Fatalf("ordinary equal reset after both owners repaired: %v", err)
+	}
+	f.check("equal", hlcFromProto(stamp), hlc.Timestamp{}, f.localSeq+1, 2)
+	if err := f.executor.ApplyMutation(ctx, next); err != nil || f.executor.LocalSeq(hlc.NodeID(next.GetOrigin())) != 1 {
+		f.t.Fatalf("ordinary newer reset: %v", err)
+	}
+	f.check("quartz", hlcFromProto(next.GetHlc()), hlc.Timestamp{}, f.localSeq+1, 2)
+}
+
 type rejectedLocalGraphWrite struct{}
 
 func (rejectedLocalGraphWrite) Error() string { return "injected admission rejection" }
