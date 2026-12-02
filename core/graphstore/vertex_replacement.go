@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 // CompareGraphVertexReplacementShape compares cuts borrowed from InspectBase.
@@ -15,6 +16,27 @@ import (
 // time. Vertex payloads and nonzero HLCs may change. Vertex identities, deadlines,
 // clock membership, and all other Graph record keys and values must stay exact.
 func (r *Rows[K, V]) CompareGraphVertexReplacementShape(ctx context.Context, active, staged GenerationRows, at time.Time) (bool, error) {
+	return r.compareGraphVertexReplacementShape(ctx, active, staged, at, nil)
+}
+
+// CompareGraphVertexReplacementWithSourceAppends also admits the same bounded
+// permanent Source pairs as CompareGraphSourceAppends. The caller must own
+// protected Edge provenance and certify the active projection independently.
+func (r *Rows[K, V]) CompareGraphVertexReplacementWithSourceAppends(
+	ctx context.Context, active, staged GenerationRows, at time.Time,
+) (map[EdgeKey[K]]int, bool, error) {
+	// The comparison checks cut validity before the insertion proof uses ID.
+	if staged.generationCut == nil {
+		return nil, false, ctx.Err()
+	}
+	return r.compareWithGraphSourceAppends(staged.ID(), func(inserts *GraphSourceInsertions) (bool, error) {
+		return r.compareGraphVertexReplacementShape(ctx, active, staged, at, inserts)
+	})
+}
+
+func (r *Rows[K, V]) compareGraphVertexReplacementShape(
+	ctx context.Context, active, staged GenerationRows, at time.Time, inserts *GraphSourceInsertions,
+) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -53,40 +75,22 @@ func (r *Rows[K, V]) CompareGraphVertexReplacementShape(ctx context.Context, act
 	} else if more {
 		return false, ctx.Err()
 	}
-	return active.equalNonVertexGraphRecords(ctx, staged)
+	return compareGraphRecords(ctx, staged.nonVertexGraphRecords(ctx), active.nonVertexGraphRecords(ctx), inserts, nil)
 }
 
-// The Vertex and metadata ranges were verified together above. Comparing the
-// other ranges preserves the exact Edges, Sources, floors and projections
-// from the normalized staged cut without rereading Vertex payloads.
-func (v GenerationRows) equalNonVertexGraphRecords(ctx context.Context, other GenerationRows) (bool, error) {
-	leftBounds, rightBounds := v.nonVertexGraphBounds(), other.nonVertexGraphBounds()
-	const prefixSize = 1 + 8
-	for i, left := range leftBounds {
-		right := rightBounds[i]
-		match, err := func() (bool, error) {
-			next, stop := iter.Pull2(other.snapshot.ScanRange(ctx, right.lower, right.upper))
-			defer stop()
-			for row, err := range v.snapshot.ScanRange(ctx, left.lower, left.upper) {
-				if err != nil {
-					return false, err
-				}
-				peer, err, more := next()
-				if err != nil {
-					return false, err
-				}
-				if !more || !bytes.Equal(row.Key[prefixSize:], peer.Key[prefixSize:]) || !bytes.Equal(row.Value, peer.Value) {
-					return false, ctx.Err()
+// The Vertex and metadata ranges were already verified as pairs. Visit the
+// remaining ranges in one key order, including Source primary and order
+// families on opposite sides of the Vertex metadata.
+func (v GenerationRows) nonVertexGraphRecords(ctx context.Context) iter.Seq2[tarp.Entry, error] {
+	return func(yield func(tarp.Entry, error) bool) {
+		for _, bounds := range v.nonVertexGraphBounds() {
+			for row, err := range v.snapshot.ScanRange(ctx, bounds.lower, bounds.upper) {
+				if !yield(row, err) || err != nil {
+					return
 				}
 			}
-			_, err, more := next()
-			return !more, err
-		}()
-		if !match || err != nil {
-			return false, err
 		}
 	}
-	return true, ctx.Err()
 }
 
 func (v GenerationRows) nonVertexGraphBounds() [2]scanBounds {

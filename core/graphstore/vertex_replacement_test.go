@@ -60,6 +60,7 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 		change func(uint64, Writer) error
 		at     time.Time
 		match  bool
+		added  int
 		want   error
 	}{
 		{name: "payload and clock changes", match: true},
@@ -84,6 +85,14 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 			before := Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 5}
 			after := Source{HLC: before.HLC, Weight: 6}
 			return rows.ReplaceSource(w, gen, edge, id, &before, &after)
+		}},
+		{name: "canonical Source pair accompanies Vertex replacements", added: 1, change: func(gen uint64, w Writer) error {
+			added := Source{HLC: hlc.Timestamp{WallNs: 4}, Weight: 7}
+			return rows.ReplaceSource(w, gen, edge, SourceID{ContribID: [24]byte{2}}, nil, &added)
+		}},
+		{name: "appended Source primary with no ordered pair", change: func(gen uint64, w Writer) error {
+			added := Source{HLC: hlc.Timestamp{WallNs: 4}, Weight: 7}
+			return rows.PutSource(w, gen, edge, SourceID{ContribID: [24]byte{2}}, added)
 		}},
 		{name: "changed causal floor", change: func(gen uint64, w Writer) error {
 			return rows.PutFloor(w, gen, cut, Floor{HLC: hlc.Timestamp{WallNs: 2}})
@@ -138,6 +147,11 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 				if match != tc.match || !errors.Is(err, tc.want) {
 					t.Fatalf("replacement shape = %t/%v, want %t/%v", match, err, tc.match, tc.want)
 				}
+				counts, match, err := rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, sample)
+				if want := tc.match || tc.added > 0; match != want || !errors.Is(err, tc.want) || counts[edge] != tc.added ||
+					(tc.added == 0 && counts != nil) || (tc.added > 0 && len(counts) != 1) {
+					t.Fatalf("replacement and append shape = %v/%t/%v, want added %d, match %t, error %v", counts, match, err, tc.added, want, tc.want)
+				}
 				if tc.match {
 					canceled, cancel := context.WithCancel(ctx)
 					defer cancel()
@@ -160,5 +174,8 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 	cancel()
 	if match, err := rows.CompareGraphVertexReplacementShape(canceled, GenerationRows{}, GenerationRows{}, at); match || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled probe = %t/%v", match, err)
+	}
+	if counts, match, err := rows.CompareGraphVertexReplacementWithSourceAppends(ctx, GenerationRows{}, GenerationRows{}, at); counts != nil || match || err != nil {
+		t.Fatalf("missing combined cut = %v/%t/%v", counts, match, err)
 	}
 }

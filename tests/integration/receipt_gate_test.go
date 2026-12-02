@@ -7510,6 +7510,10 @@ func TestDurableReceiptSnapshotSignedWireReplacedVertexProjection(t *testing.T) 
 	})
 }
 
+func TestDurableReceiptSnapshotSignedWireReusesMixedVertexAndSourceProjection(t *testing.T) {
+	testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true, appendSources: true})
+}
+
 type receiptSnapshotGraphChange struct {
 	appendSources, finiteSource     bool
 	replaceVertex, changeExpiration bool

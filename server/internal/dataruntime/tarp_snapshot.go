@@ -678,7 +678,11 @@ func (s *Executor) reusableReceiptGraph(
 		}
 		var replacesVertices bool
 		if !matches {
-			replacesVertices, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
+			if s.namespaceFormat != "" {
+				counts, replacesVertices, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, at)
+			} else {
+				replacesVertices, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
+			}
 			if errors.Is(err, graphstore.ErrInvalidRow) && !errors.Is(err, tarp.ErrUnhealthy) &&
 				!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				// The optional comparison can encounter malformed active
@@ -701,26 +705,19 @@ func (s *Executor) reusableReceiptGraph(
 		if err != nil {
 			return s.receiptGraphReuseProbeError(ctx, err)
 		}
-		if replacesVertices {
-			if certified.CanReuseVertexReplacementDescriptors(active) {
-				reused = &receiptGraphReuse{base: certified, replacesVertices: true}
+		if !certified.CanReuseDescriptors(active) ||
+			replacesVertices && !certified.CanReuseVertexReplacementDescriptors(active) {
+			return nil
+		}
+		reuse := &receiptGraphReuse{base: certified, replacesVertices: replacesVertices}
+		if len(counts) != 0 {
+			appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), rows.Recovery(staged), counts, at)
+			if err != nil || appends == nil {
+				return err
 			}
-			return nil
+			reuse.appends = appends
 		}
-		if !certified.CanReuseDescriptors(active) {
-			return nil
-		}
-		if len(counts) == 0 {
-			reused = &receiptGraphReuse{base: certified}
-			return nil
-		}
-		appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), rows.Recovery(staged), counts, at)
-		if err != nil {
-			return err
-		}
-		if appends != nil {
-			reused = &receiptGraphReuse{base: certified, appends: appends}
-		}
+		reused = reuse
 		return nil
 	})
 	if err == graphstore.ErrGenerationChanged {

@@ -86,10 +86,27 @@ func (c *GraphCache[S, T]) BeginEquivalentStorageGenerationInstall(candidate *Gr
 // graph fenced from certification through selection and prove the staged
 // Vertex replacement shape against the same active revision.
 func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(candidate *GraphCache[S, T], base *ColdVertexSnapshotBase) (*WholeStateInstall[S, T], error) {
+	return c.beginVertexReplacementStorageGenerationInstall(candidate, base, nil)
+}
+
+// BeginVertexReplacementStorageGenerationInstallWithSourceAppends holds the
+// certified Vertex projection and affected Edge folds through one selector.
+func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstallWithSourceAppends(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, appends *SnapshotAddedSourceReuse[S, T],
+) (*WholeStateInstall[S, T], error) {
+	if appends == nil {
+		return nil, errors.New("graphcache: missing certified Source appends")
+	}
+	return c.beginVertexReplacementStorageGenerationInstall(candidate, base, appends)
+}
+
+func (c *GraphCache[S, T]) beginVertexReplacementStorageGenerationInstall(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, appends *SnapshotAddedSourceReuse[S, T],
+) (*WholeStateInstall[S, T], error) {
 	if base == nil || !base.reuseVertexReplacementDescriptors {
 		return nil, errors.New("graphcache: missing certified cold Vertex replacement base")
 	}
-	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, nil)
+	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, appends)
 	if err != nil {
 		return nil, err
 	}

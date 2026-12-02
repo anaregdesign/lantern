@@ -260,14 +260,20 @@ func (v GenerationRows) VisitRecordsComparingGraphWithSourceInsertions(ctx conte
 }
 
 func (v GenerationRows) compareGraphRecords(ctx context.Context, other GenerationRows, inserts *GraphSourceInsertions, visit func(tarp.Entry)) (bool, error) {
-	next, stop := iter.Pull2(other.domainRecords(ctx, graphDomain))
+	return compareGraphRecords(ctx, v.domainRecords(ctx, graphDomain), other.domainRecords(ctx, graphDomain), inserts, visit)
+}
+
+func compareGraphRecords(
+	ctx context.Context, staged, active iter.Seq2[tarp.Entry, error], inserts *GraphSourceInsertions, visit func(tarp.Entry),
+) (bool, error) {
+	next, stop := iter.Pull2(active)
 	defer stop()
 	const prefixSize = 1 + 8
 	var right tarp.Entry
 	var loaded, more bool
 	var inserted int
 	equal := true
-	for left, err := range v.domainRecords(ctx, graphDomain) {
+	for left, err := range staged {
 		if err != nil {
 			return false, err
 		}
