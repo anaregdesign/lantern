@@ -25,6 +25,42 @@ type snapshotAddedSources[S comparable] struct {
 	bytes   int
 }
 
+type snapshotNewProtectedEdge[S comparable] struct {
+	key    graphstore.EdgeKey[S]
+	source graphstore.SourceEntry
+}
+
+// Called only after accepting a protected Source on a previously absent
+// bucket. This witness is deliberately singular across the entire replay.
+func (s *VertexGraphSnapshot[S, T]) recordNewProtectedEdge(key graphstore.EdgeKey[S], source graphstore.SourceEntry) {
+	if s.coldBase == nil || s.newEdgeIneligible {
+		return
+	}
+	if s.newProtectedEdge != nil || key.Tail == key.Head || source.ID.IsReset() || !source.Source.Expiration.IsZero() ||
+		source.Source.Weight == 0 || len(key.Tail)+len(key.Head) > maxSnapshotAddedBytes/8 {
+		s.newProtectedEdge = nil
+		s.newEdgeIneligible = true
+		return
+	}
+	s.newProtectedEdge = &snapshotNewProtectedEdge[S]{key: key, source: source}
+}
+
+// CompareNewProtectedEdge admits the raw insertion only if it is the exact
+// Source accepted with NoEndpointCreation by this completed native replay.
+func (s *VertexGraphSnapshot[S, T]) CompareNewProtectedEdge(
+	active, staged graphstore.GenerationRows,
+) (*graphstore.SnapshotEdgeInsertion[S], error) {
+	proof := s.newProtectedEdge
+	if !s.finished || s.failure != nil || proof == nil {
+		return nil, nil
+	}
+	plan, err := s.rows.CompareSnapshotEdgeInsertion(s.ctx, active, staged, s.now)
+	if err != nil || !plan.MatchesSource(proof.key, proof.source) {
+		return nil, err
+	}
+	return plan, nil
+}
+
 func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S], row graphstore.SourceEntry, protectedExisting bool) {
 	plan := s.addedSources
 	if plan == nil {

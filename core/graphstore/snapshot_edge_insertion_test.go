@@ -134,6 +134,20 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 						!fold.Earliest.IsZero() {
 						t.Fatalf("insertion descriptor = %+v/%+v/%+v", key, gotID, fold)
 					}
+					exact := SourceEntry{ID: id, Source: source}
+					if !plan.MatchesSource(tc.key, exact) {
+						t.Fatal("canonical Source did not match its provenance")
+					}
+					other := exact
+					other.Source.HLC.Logical++
+					if plan.MatchesSource(tc.key, other) {
+						t.Fatal("different Source HLC matched protected provenance")
+					}
+					other = exact
+					other.ID.ContribID[0]++
+					if plan.MatchesSource(tc.key, other) {
+						t.Fatal("different Source ID matched protected provenance")
+					}
 				}
 				return nil
 			}); err != nil {

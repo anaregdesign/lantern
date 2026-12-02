@@ -15,14 +15,20 @@ import (
 // SnapshotEdgeInsertion is the single cold bucket certified by a complete
 // comparison on one reserved generation cut.
 type SnapshotEdgeInsertion[K comparable] struct {
-	key  EdgeKey[K]
-	id   SourceID
-	fold graph.EdgeSummary
+	key    EdgeKey[K]
+	source SourceEntry
+	fold   graph.EdgeSummary
 }
 
 // Descriptor exposes only the cold bucket state needed during activation.
 func (p *SnapshotEdgeInsertion[K]) Descriptor() (EdgeKey[K], SourceID, graph.EdgeSummary) {
-	return p.key, p.id, p.fold
+	return p.key, p.source.ID, p.fold
+}
+
+// MatchesSource binds the canonical disk proof to the caller's protected
+// Source witness, including its full HLC, deadline and weight bits.
+func (p *SnapshotEdgeInsertion[K]) MatchesSource(key EdgeKey[K], source SourceEntry) bool {
+	return p != nil && p.key == key && p.source.ID == source.ID && p.source.Source.Equal(source.Source)
 }
 
 // CompareSnapshotEdgeInsertion allows one new non-self protected Add-only
@@ -109,7 +115,7 @@ func (r *Rows[K, V]) CompareSnapshotEdgeInsertion(
 		math.Float32bits(fold.Weight) != math.Float32bits(source.Source.Weight) {
 		return nil, err
 	}
-	return &SnapshotEdgeInsertion[K]{key: key, id: source.ID, fold: fold.EdgeSummary}, nil
+	return &SnapshotEdgeInsertion[K]{key: key, source: source, fold: fold.EdgeSummary}, nil
 }
 
 func (r *Rows[K, V]) firstInsertedEdge(ctx context.Context, active, staged GenerationRows) (EdgeKey[K], bool, error) {
