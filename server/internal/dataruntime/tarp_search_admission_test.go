@@ -346,7 +346,7 @@ func TestTarpSearchAdmissionWaitsForTheSelectedRefreshBeforeStaging(t *testing.T
 	}
 	refreshDone := make(chan error, 1)
 	go func() {
-		_, err := reader.advance(ctx, relay.db, derived, base.BaseID(), config.analyzer, nil, search.Budget{})
+		_, _, err := reader.advance(ctx, relay.db, derived, base.BaseID(), config.analyzer, nil, search.Budget{})
 		refreshDone <- err
 	}()
 	awaitSearchRefresh(t, func() bool {

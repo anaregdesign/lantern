@@ -118,11 +118,25 @@ func takeStoredVertexClock[S comparable](before map[S]storedVertexBefore, key S)
 	return false
 }
 
+type storedVertexCut struct {
+	generation uint64
+	revision   uint64
+	lineage    uint64
+}
+
+func vertexCutOf(view *graphstore.ReadView) storedVertexCut {
+	return storedVertexCut{generation: view.Generation, revision: view.Revision, lineage: view.Lineage()}
+}
+
 // Read only the touched Vertex metadata and floors from one committed cut.
 // The caller holds the graph lock and the serving publisher serializes
 // durable graph changes. Search preparation may release the graph lock and
 // then retry against a new cut.
 func (c *GraphCache[S, T]) storedVertexPreimagesLocked(ctx context.Context, keys []S) (map[S]storedVertexBefore, error) {
+	return c.storedVertexPreimagesWithCutLocked(ctx, keys, nil)
+}
+
+func (c *GraphCache[S, T]) storedVertexPreimagesWithCutLocked(ctx context.Context, keys []S, cut *storedVertexCut) (map[S]storedVertexBefore, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -133,7 +147,10 @@ func (c *GraphCache[S, T]) storedVertexPreimagesLocked(ctx context.Context, keys
 		return nil, err
 	}
 	before := make(map[S]storedVertexBefore, len(keys))
-	err := c.storage.db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+		if cut != nil {
+			*cut = vertexCutOf(view)
+		}
 		for _, key := range keys {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -141,7 +158,7 @@ func (c *GraphCache[S, T]) storedVertexPreimagesLocked(ctx context.Context, keys
 			if _, ok := before[key]; ok {
 				continue
 			}
-			entry, err := c.storage.readStoredVertexBefore(snap, gen, key)
+			entry, err := c.storage.readStoredVertexBefore(view.Snapshot, view.Generation, key)
 			if err != nil {
 				return err
 			}
@@ -199,11 +216,11 @@ func (c *GraphCache[S, T]) vertexStateAtCut(key S, before map[S]storedVertexBefo
 
 // vertexStagePreimagesLocked reads either the clean committed view or the
 // graph-applied view used while unrelated WAL owners remain pending.
-func (c *GraphCache[S, T]) vertexStagePreimagesLocked(ctx context.Context, keys []S, appliedView bool) (map[S]storedVertexBefore, error) {
+func (c *GraphCache[S, T]) vertexStagePreimagesLocked(ctx context.Context, keys []S, appliedView bool, cut *storedVertexCut) (map[S]storedVertexBefore, error) {
 	if appliedView {
 		return c.appliedVertexPreimagesLocked(ctx, keys)
 	}
-	return c.storedVertexPreimagesLocked(ctx, keys)
+	return c.storedVertexPreimagesWithCutLocked(ctx, keys, cut)
 }
 
 func (s *storageResidency[S, T]) readColdVertexMetadata(cut *graphstore.ReadView, key S, expiration time.Time) (graphstore.VertexMetadata, error) {
@@ -350,6 +367,117 @@ func (c *GraphCache[S, T]) DeleteVerticesFromAppliedCut(ctx context.Context, key
 	}
 	_, outcomes, err := c.deleteVerticesHLC(keys, stamp, expiration, local, false, true, read)
 	return outcomes, err
+}
+
+// TryApplyOwnedPeerD3Put applies an explicit singleton causal barrier on a
+// clean serving cut. Only its accepted final slot can arm WAL ownership.
+func (c *GraphCache[S, T]) TryApplyOwnedPeerD3Put(ctx context.Context, key S, stamp hlc.Timestamp) ([]PutOutcome, *StoredVertexAbsence[S, T], error) {
+	var candidate, owner *StoredVertexAbsence[S, T]
+	readBefore := func() (map[S]storedVertexBefore, error) {
+		var before storedVertexBefore
+		var err error
+		candidate, before, err = c.prepareOwnedPeerTerminalLocked(ctx, key, stamp, time.Time{})
+		if err != nil {
+			return nil, err
+		}
+		if candidate == nil {
+			return nil, ErrStoredVertexPutPreimage
+		}
+		return map[S]storedVertexBefore{key: before}, nil
+	}
+	outcomes := make([]PutOutcome, 1)
+	_, err := c.putVerticesWithExpirationHLC([]VertexItem[S, T]{{Key: key, CausalBarrier: true}}, stamp, replicatedVertexPutHLC, outcomes, readBefore, nil, func(_ []int, _ map[S]storedVertexBefore) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.storage.vertexAbsence = candidate
+		owner = candidate
+		return nil
+	})
+	if errors.Is(err, ErrStoredVertexPutPreimage) {
+		return nil, nil, nil
+	}
+	return outcomes, owner, err
+}
+
+// TryApplyOwnedPeerD4Delete applies a singleton Delete of a verified cold
+// Vertex on a clean serving cut. The serving caller retains the owner until
+// the exact WAL selects. A nil owner leaves the ordinary path available.
+func (c *GraphCache[S, T]) TryApplyOwnedPeerD4Delete(ctx context.Context, key S, stamp hlc.Timestamp, expiration time.Time) (DeleteOutcomes, *StoredVertexAbsence[S, T], error) {
+	if expiration.IsZero() {
+		return nil, nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	owner, before, err := c.prepareOwnedPeerTerminalLocked(ctx, key, stamp, expiration)
+	if err != nil || owner == nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	keys := []S{key}
+	outcomes, accepted := c.planExactVertexDeleteLocked(keys, stamp, map[S]storedVertexBefore{key: before}, false)
+	if len(accepted) == 0 {
+		return nil, nil, nil
+	}
+	c.storage.vertexAbsence = owner
+	c.deleteVerticesLocked(keys, false)
+	c.applyVertexBarrierPreimageLocked(key, before.barrier.HLC)
+	c.recordVertexDeleteFloorsLocked(key, stamp, expiration, before.tombstone, before.coldClocked)
+	c.releaseVertexBarrierPreimageLocked()
+	return outcomes, owner, nil
+}
+
+func (c *GraphCache[S, T]) prepareOwnedPeerTerminalLocked(ctx context.Context, key S, stamp hlc.Timestamp, expiration time.Time) (_ *StoredVertexAbsence[S, T], _ storedVertexBefore, err error) {
+	if c.storage == nil || c.storage.expectedGeneration != 0 || c.storage.recoveryExpired ||
+		c.searchIndex != nil || !c.storage.readsSettledVertexBarriers() || !c.readsSettledVertexTombstones() || stamp == (hlc.Timestamp{}) {
+		return nil, storedVertexBefore{}, nil
+	}
+	if err := c.StorageError(); err != nil {
+		return nil, storedVertexBefore{}, err
+	}
+	if c.pendingVertexAbsenceLocked() != nil {
+		return nil, storedVertexBefore{}, ErrStoredVertexAbsencePending
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, storedVertexBefore{}, err
+	}
+	slot := c.appliedVertexSlotLocked(key)
+	cold := slot.kind == appliedVertexCold
+	if !cold && (!expiration.IsZero() || slot.kind != appliedVertexMissing) {
+		return nil, storedVertexBefore{}, nil
+	}
+	view, err := c.storage.read()
+	if err != nil {
+		return nil, storedVertexBefore{}, c.storage.fence(err)
+	}
+	defer func() {
+		if closeErr := view.Close(); closeErr != nil {
+			err = errors.Join(err, c.storage.fence(closeErr))
+		}
+	}()
+	committed, err := c.storage.readStoredVertexBefore(view.Snapshot, view.Generation, key)
+	if err != nil {
+		return nil, storedVertexBefore{}, c.onlineStorageError(ctx, err)
+	}
+	if committed.present != cold || committed.hasFloors() || !committed.meta.HLC.Less(stamp) || !committed.meta.Expiration.Equal(slot.expiration) {
+		return nil, storedVertexBefore{}, nil
+	}
+	before, err := c.appliedVertexBeforeLocked(view, key, slot, &committed)
+	if err != nil || before.hasFloors() || before.meta.HLC != committed.meta.HLC {
+		return nil, storedVertexBefore{}, err
+	}
+	owner := &StoredVertexAbsence[S, T]{
+		cache: c, storage: c.storage, lineage: view.Lineage(),
+		terminal: tombstoneEntry{ts: stamp, expiration: expiration},
+	}
+	row, err := owner.physicalRowFromMetadata(view, key, committed)
+	if err != nil {
+		return nil, storedVertexBefore{}, c.onlineStorageError(ctx, err)
+	}
+	owner.before = map[S]storedVertexAbsenceRow{key: row}
+	return owner, before, nil
 }
 
 // ApplyStoredReplicatedVertexDeletes plans an exact peer Delete on a durable

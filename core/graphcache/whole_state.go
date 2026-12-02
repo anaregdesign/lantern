@@ -286,7 +286,7 @@ func (c *GraphCache[S, T]) BeginStorageGenerationInstallWithSourceAppends(
 }
 
 // BeginStorageGenerationInstallWithEdgeReset keeps the verified Reset
-// replacement private until the same selector that publishes the baseline.
+// replacements private until the selector that publishes the baseline.
 func (c *GraphCache[S, T]) BeginStorageGenerationInstallWithEdgeReset(
 	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, reset *SnapshotEdgeResetReuse[S, T],
 ) (*WholeStateInstall[S, T], error) {

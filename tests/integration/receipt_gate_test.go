@@ -7503,10 +7503,22 @@ func TestDurableReceiptSnapshotSignedWireAppendedSourceProjection(t *testing.T) 
 
 func TestDurableReceiptSnapshotSignedWireProtectedResetProjection(t *testing.T) {
 	t.Run("permanent", func(t *testing.T) {
-		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{resetEdge: true})
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{resetCount: 1})
 	})
-	t.Run("finite fallback", func(t *testing.T) {
-		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{resetEdge: true, finiteSource: true})
+	t.Run("permanent to live finite", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{resetCount: 1, finiteSource: true})
+	})
+	t.Run("prior finite falls back", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{resetCount: 1, finitePriorReset: true})
+	})
+	t.Run("two permanent Resets", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{resetCount: 2})
+	})
+	t.Run("finite second Reset", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{resetCount: 2, finiteSource: true})
+	})
+	t.Run("permanent Reset and finite append in distinct buckets", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{resetCount: 1, appendSources: true, finiteSource: true})
 	})
 }
 
@@ -7564,7 +7576,8 @@ type receiptSnapshotGraphChange struct {
 	addVertex, deleteVertex         bool
 	addEdge                         bool
 	multiEdgeSources, mixedTopology bool
-	resetEdge                       bool
+	resetCount                      int
+	finitePriorReset                bool
 }
 
 func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change receiptSnapshotGraphChange) {
@@ -7640,7 +7653,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		})
 	}
 	expiration := timestamppb.New(now.Add(30 * time.Minute))
-	if change.addEdge || change.resetEdge {
+	if change.addEdge || change.resetCount != 0 {
 		expiration = nil
 	}
 	sourceExpiration := timestamppb.New(now.Add(10 * time.Minute))
@@ -7653,7 +7666,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if change.deleteVertex {
 		vertices = append(vertices, &pb.Vertex{Key: deletedKey, Value: &pb.Vertex_String_{String_: deletedKey}, Expiration: expiration})
 	}
-	if change.addEdge || change.resetEdge {
+	if change.addEdge || change.resetCount != 0 {
 		vertices = append(vertices, &pb.Vertex{Key: edgeEndpoint, Value: &pb.Vertex_String_{String_: edgeEndpoint}})
 	}
 	if change.mixedTopology {
@@ -7665,12 +7678,27 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		t.Fatal(err)
 	}
 	edgeKey := graphstore.EdgeKey[string]{Tail: "data:" + resident, Head: "data:" + resident}
-	if change.addEdge || change.resetEdge {
+	if change.addEdge || change.resetCount != 0 {
 		edgeKey.Head = "data:" + edgeEndpoint
 	}
+	resetKeys := []graphstore.EdgeKey[string]{edgeKey, {Tail: edgeKey.Head, Head: edgeKey.Tail}}[:change.resetCount]
+	mixedResetAppend := len(resetKeys) != 0 && change.appendSources
+	finiteReset := change.finiteSource && !mixedResetAppend
+	var priorResetExpiration *timestamppb.Timestamp
+	var priorResetDeadline time.Time
+	if change.finitePriorReset {
+		priorResetDeadline = now.Add(5 * time.Minute)
+		priorResetExpiration = timestamppb.New(priorResetDeadline)
+	}
+	appendKey := edgeKey
 	existingEdge := graphstore.EdgeKey[string]{Tail: edgeKey.Head, Head: "data:" + thirdEndpoint}
 	secondEdge := graphstore.EdgeKey[string]{Tail: edgeKey.Tail, Head: existingEdge.Head}
 	edgeOrigin := hlc.NodeID{0x2a}
+	resetOrigin := edgeOrigin
+	if mixedResetAppend {
+		appendKey = graphstore.EdgeKey[string]{Tail: edgeKey.Head, Head: edgeKey.Tail}
+		resetOrigin = hlc.NodeID{0x2b}
+	}
 	edgeWall := now.Add(-time.Second).UnixNano()
 	addAt := func(key graphstore.EdgeKey[string], seq uint64, weight float32, expiration *timestamppb.Timestamp) {
 		t.Helper()
@@ -7694,16 +7722,16 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	}
 	add := func(seq uint64, weight float32, expiration *timestamppb.Timestamp) {
 		t.Helper()
-		addAt(edgeKey, seq, weight, expiration)
+		addAt(appendKey, seq, weight, expiration)
 	}
-	reset := func(seq uint64, weight float32, expiration *timestamppb.Timestamp) {
+	reset := func(key graphstore.EdgeKey[string], seq uint64, weight float32, expiration *timestamppb.Timestamp) {
 		t.Helper()
 		if err := f.primary[0].ApplyMutation(ctx, &pb.Mutation{
-			NamespaceFormat: namespace, Seq: seq, Origin: edgeOrigin[:],
-			Hlc: &pb.HLCTimestamp{WallNs: edgeWall + int64(seq), NodeId: edgeOrigin[:]},
+			NamespaceFormat: namespace, Seq: seq, Origin: resetOrigin[:],
+			Hlc: &pb.HLCTimestamp{WallNs: edgeWall + int64(seq), NodeId: resetOrigin[:]},
 			Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_PutEdge{
 				PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{
-					Tail: edgeKey.Tail, Head: edgeKey.Head, Weight: weight, Expiration: expiration,
+					Tail: key.Tail, Head: key.Head, Weight: weight, Expiration: expiration,
 				}},
 			}},
 		}); err != nil {
@@ -7716,8 +7744,8 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if change.appendSources {
 		add(1, 3, nil)
 	}
-	if change.resetEdge {
-		reset(1, 3, nil)
+	if len(resetKeys) != 0 && !mixedResetAppend {
+		reset(resetKeys[0], 1, 3, priorResetExpiration)
 	}
 	stopSeed := start()
 	defer stopSeed()
@@ -7727,9 +7755,19 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if change.deleteVertex && !waitForVertex(t, target.runtime.GraphCache(), "data:"+deletedKey, 4*time.Second) {
 		t.Fatal("initial signed Subscribe did not deliver the isolated Vertex")
 	}
-	if change.appendSources || change.resetEdge {
-		if got, ok := waitForEdge(t, target.runtime.GraphCache(), edgeKey.Tail, edgeKey.Head, 3, 4*time.Second); !ok {
+	if change.appendSources {
+		if got, ok := waitForEdge(t, target.runtime.GraphCache(), appendKey.Tail, appendKey.Head, 3, 4*time.Second); !ok {
 			t.Fatalf("initial signed Subscribe Edge = %v", got)
+		}
+	}
+	for i, key := range resetKeys {
+		// Feed the next seed after the previous one was received so the
+		// tiny relay still delivers the initial baseline by Subscribe.
+		if i > 0 || mixedResetAppend {
+			reset(key, uint64(i+1), float32(3+i), priorResetExpiration)
+		}
+		if got, ok := waitForEdge(t, target.runtime.GraphCache(), key.Tail, key.Head, float32(3+i), 4*time.Second); !ok {
+			t.Fatalf("initial signed Subscribe Reset %+v = %v", key, got)
 		}
 	}
 	if change.mixedTopology {
@@ -7790,12 +7828,12 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		add(2, 7, deadline)
 		add(3, 11, nil)
 	}
-	if change.resetEdge {
+	for i, key := range resetKeys {
 		var expiration *timestamppb.Timestamp
-		if change.finiteSource {
+		if finiteReset && i == len(resetKeys)-1 {
 			expiration = sourceExpiration
 		}
-		reset(2, -13, expiration)
+		reset(key, uint64(len(resetKeys)+i+1), float32(-13-i), expiration)
 	}
 	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
 	if err != nil {
@@ -7805,7 +7843,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		t.Helper()
 		for seq, weight := range []float32{3, 7, 11} {
 			id := graphstore.SourceID{ContribID: [24]byte{byte(seq + 1)}}
-			got, found, err := rows.GetSource(view.Snapshot, view.Generation, edgeKey, id)
+			got, found, err := rows.GetSource(view.Snapshot, view.Generation, appendKey, id)
 			if original && seq > 0 {
 				if found || err != nil {
 					t.Fatalf("retained view contains incoming Source %v: %+v/%t/%v", id, got, found, err)
@@ -7822,15 +7860,15 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			}
 		}
 	}
-	checkReset := func(view *graphstore.ReadView, seq uint64, weight float32, expiration time.Time) {
+	checkReset := func(view *graphstore.ReadView, key graphstore.EdgeKey[string], seq uint64, weight float32, expiration time.Time) {
 		t.Helper()
-		stamp := hlc.Timestamp{WallNs: edgeWall + int64(seq), NodeID: edgeOrigin}
-		header, found, err := rows.GetEdge(view.Snapshot, view.Generation, edgeKey)
+		stamp := hlc.Timestamp{WallNs: edgeWall + int64(seq), NodeID: resetOrigin}
+		header, found, err := rows.GetEdge(view.Snapshot, view.Generation, key)
 		if err != nil || !found || header != (graphstore.Edge{HLC: stamp}) {
 			t.Fatalf("Reset header = %+v/%t/%v", header, found, err)
 		}
 		want := graphstore.Source{HLC: stamp, Weight: weight, Expiration: expiration}
-		got, found, err := rows.GetSource(view.Snapshot, view.Generation, edgeKey, graphstore.SourceID{})
+		got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{})
 		if err != nil || !found || !got.Equal(want) {
 			t.Fatalf("Reset Source = %+v/%t/%v, want %+v", got, found, err, want)
 		}
@@ -7893,7 +7931,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	}
 	if err := source.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		equal, err := old.Rows().EqualGraph(ctx, view.Rows())
-		if err != nil || equal != (!change.appendSources && !change.replaceVertex && !change.addVertex && !change.deleteVertex && !change.addEdge && !change.resetEdge) {
+		if err != nil || equal != (!change.appendSources && !change.replaceVertex && !change.addVertex && !change.deleteVertex && !change.addEdge && len(resetKeys) == 0) {
 			t.Fatalf("sender Graph byte equality = %t/%v under %+v", equal, err, change)
 		}
 		if change.appendSources {
@@ -7936,7 +7974,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		t.Fatal("signed Snapshot did not configure a separate candidate")
 	}
 	detached := projected.StorageBoundTo(target.runtime.GraphStore()) || projected.VertexCount() != 0 || projected.EdgeCount() != 0
-	if detached != (change.resetEdge && change.finiteSource) {
+	if detached != change.finitePriorReset {
 		t.Fatalf("signed Snapshot detached Graph projection = %t under %+v", detached, change)
 	}
 	if after, ok := f.lastSeq(1); !ok || after != before+1 {
@@ -7948,11 +7986,11 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		}
 		if change.appendSources && change.finiteSource {
 			at := sourceExpiration.AsTime()
-			before, err := rows.EdgeAt(ctx, active.Rows(), edgeKey, at.Add(-time.Nanosecond))
+			before, err := rows.EdgeAt(ctx, active.Rows(), appendKey, at.Add(-time.Nanosecond))
 			if err != nil || !before.Found || before.Weight != 21 {
 				t.Fatalf("fold before Source expiry = %+v/%v", before, err)
 			}
-			after, err := rows.EdgeAt(ctx, active.Rows(), edgeKey, at)
+			after, err := rows.EdgeAt(ctx, active.Rows(), appendKey, at)
 			if err != nil || !after.Found || after.Weight != 14 {
 				t.Fatalf("fold at Source expiry = %+v/%v", after, err)
 			}
@@ -7973,17 +8011,35 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		!proto.Equal(backup[0].GetVertex().GetExpiration(), expiration) {
 		t.Fatalf("pinned Backup lost original vertex: %v", backup)
 	}
-	if change.appendSources {
+	if change.appendSources && !mixedResetAppend {
 		if len(backup) != 2 || backup[1].GetEdge().GetWeight() != 3 ||
 			backup[1].GetEdge().GetTail() != resident || backup[1].GetEdge().GetHead() != resident {
 			t.Fatalf("pinned Backup contains a changed Edge: %v", backup)
 		}
 		checkSources(old, true)
-	} else if change.resetEdge {
-		if len(backup) != 3 || backup[1].GetVertex().GetKey() != edgeEndpoint || backup[2].GetEdge().GetWeight() != 3 {
+	} else if len(resetKeys) != 0 {
+		wantBackup := 2 + len(resetKeys)
+		if mixedResetAppend {
+			wantBackup++
+		}
+		if len(backup) != wantBackup || backup[1].GetVertex().GetKey() != edgeEndpoint {
 			t.Fatalf("pinned Backup changed the prior Reset: %v", backup)
 		}
-		checkReset(old, 1, 3, time.Time{})
+		for i, key := range resetKeys {
+			edge := backup[2+i].GetEdge()
+			if edge.GetTail() != strings.TrimPrefix(key.Tail, "data:") || edge.GetHead() != strings.TrimPrefix(key.Head, "data:") ||
+				edge.GetWeight() != float32(3+i) || !proto.Equal(edge.GetExpiration(), priorResetExpiration) {
+				t.Fatalf("pinned Backup changed prior Reset %+v: %v", key, edge)
+			}
+			checkReset(old, key, uint64(i+1), float32(3+i), priorResetDeadline)
+		}
+		if mixedResetAppend {
+			edge := backup[wantBackup-1].GetEdge()
+			if edge.GetTail() != edgeEndpoint || edge.GetHead() != resident || edge.GetWeight() != 3 {
+				t.Fatalf("pinned Backup changed the second bucket: %v", edge)
+			}
+			checkSources(old, true)
+		}
 	} else if change.addEdge {
 		if change.mixedTopology {
 			if len(backup) != 4 || backup[1].GetVertex().GetKey() != edgeEndpoint || backup[2].GetVertex().GetKey() != thirdEndpoint ||
@@ -8120,17 +8176,20 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			if got := wire.server.svc.LocalSeq(edgeOrigin); got != 3 {
 				t.Fatalf("installed edge frontier = %d, want 3", got)
 			}
-			if got, live := wire.runtime.GraphCache().GetWeight(edgeKey.Tail, edgeKey.Head); !live || got != 21 {
+			if got, live := wire.runtime.GraphCache().GetWeight(appendKey.Tail, appendKey.Head); !live || got != 21 {
 				t.Fatalf("installed Edge fold = %v/%t, want 21/true", got, live)
 			}
 			if err := wire.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 				checkSources(view, false)
-				if change.addVertex && change.finiteSource {
+				if change.finiteSource && (change.addVertex || mixedResetAppend) {
 					at := sourceExpiration.AsTime()
-					fold, err := rows.EdgeAt(ctx, view.Rows(), edgeKey, at)
+					fold, err := rows.EdgeAt(ctx, view.Rows(), appendKey, at)
 					if err != nil || !fold.Found || fold.Weight != 14 {
 						t.Fatalf("retained Edge at Source deadline = %+v/%v", fold, err)
 					}
+				}
+				if change.addVertex && change.finiteSource {
+					at := sourceExpiration.AsTime()
 					if _, found, err := rows.VertexAt(view.Rows(), "data:"+addedKey, at); err != nil || !found {
 						t.Fatalf("isolated Vertex at Source deadline = %t/%v", found, err)
 					}
@@ -8143,20 +8202,37 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 				t.Fatal(err)
 			}
 		}
-		if change.resetEdge {
+		if len(resetKeys) != 0 {
 			graph := wire.runtime.GraphCache()
-			if got, live := graph.GetWeight(edgeKey.Tail, edgeKey.Head); !live || got != -13 {
-				t.Fatalf("installed Reset fold = %g/%t", got, live)
+			wantEdges := len(resetKeys)
+			if mixedResetAppend {
+				wantEdges++
 			}
-			if graph.EdgeCount() != 1 || graph.CausalMetadataStats().EdgeEntries != 1 || wire.server.svc.LocalSeq(edgeOrigin) != 2 {
+			if graph.EdgeCount() != wantEdges || graph.CausalMetadataStats().EdgeEntries != len(resetKeys) || wire.server.svc.LocalSeq(resetOrigin) != uint64(2*len(resetKeys)) {
 				t.Fatal("installed Reset changed topology or causal membership, or lost its origin")
 			}
-			var deadline time.Time
-			if change.finiteSource {
-				deadline = sourceExpiration.AsTime()
-			}
 			if err := wire.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
-				checkReset(view, 2, -13, deadline)
+				for i, key := range resetKeys {
+					wantWeight := float32(-13 - i)
+					var deadline time.Time
+					if finiteReset && i == len(resetKeys)-1 {
+						deadline = sourceExpiration.AsTime()
+					}
+					if got, expiration, live := graph.GetEdgeDetail(key.Tail, key.Head); !live || got != wantWeight || !expiration.Equal(deadline) {
+						t.Fatalf("installed Reset fold for %+v = %g/%v/%t, want %g/%v", key, got, expiration, live, wantWeight, deadline)
+					}
+					checkReset(view, key, uint64(len(resetKeys)+i+1), wantWeight, deadline)
+					if !deadline.IsZero() {
+						before, err := rows.EdgeAt(ctx, view.Rows(), key, deadline.Add(-time.Nanosecond))
+						if err != nil || !before.Found || before.Weight != wantWeight || !before.Expiration.Equal(deadline) {
+							t.Fatalf("selected Reset immediately before deadline = %+v/%v", before, err)
+						}
+						at, err := rows.EdgeAt(ctx, view.Rows(), key, deadline)
+						if err != nil || at.Found {
+							t.Fatalf("selected Reset at deadline = %+v/%v", at, err)
+						}
+					}
+				}
 				return nil
 			}); err != nil {
 				t.Fatal(err)

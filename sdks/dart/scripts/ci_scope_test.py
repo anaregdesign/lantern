@@ -4,7 +4,9 @@ import ast
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -326,6 +328,108 @@ class ScopeTest(unittest.TestCase):
             impact = scope.classify_revisions(root, base, "HEAD", ignore_modified=ci_scope.BENCHMARK_HOST)
             self.assertTrue(impact["reason"].startswith("classification unavailable"))
             self.assertEqual(ci_scope.selected_jobs(changes, impact)[0], ci_scope.JOBS)
+
+    @unittest.skipUnless(shutil.which("yq"), "workflow structure requires yq")
+    def test_verified_rust_routing_excludes_only_its_own_changes_on_pr_and_main(self):
+        rust = ".github/workflows/rust-sdk.yml"
+        shared = ".github/workflows/validation-scope.yml"
+        contract = ".github/scripts/test_ci_efficiency.py"
+        server = "server/internal/dataruntime/tarp_snapshot.go"
+        ios = "sdks/dart/example/ios/Runner/Info.plist"
+        source = Path(__file__).resolve().parents[3]
+        before = {path: (source / path).read_text() for path in (rust, shared, contract)}
+        before |= {server: "package dataruntime\n", ios: "base\n"}
+        verified = {
+            rust: before[rust].replace('        rust: [stable]', '        rust: [stable, nightly]'),
+            shared: before[shared],
+            contract: before[contract].replace('        manifest = tomllib.loads((ROOT / "sdks/rust/Cargo.toml").read_text())',
+                                               '        manifest = tomllib.loads((ROOT / "sdks/rust/Cargo.toml").read_text())\n'
+                                               '        assert manifest["package"]'),
+        }
+        before[shared] = "\n".join(line for line in before[shared].splitlines()
+                                   if "rust_macos_required" not in line) + "\n"
+        for path, text in verified.items():
+            self.assertNotEqual(text, before[path], path)
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            root = scratch / "repo"
+            root.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                                                "-c", "commit.gpgsign=false", *args], cwd=root, text=True).strip()
+
+            def commit(content, message):
+                for path, text in content.items():
+                    file = root / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text(text)
+                git("add", ".")
+                git("commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            def scope_jobs(event, base, head, ref="refs/heads/main"):
+                output = scratch / "outputs"
+                output.unlink(missing_ok=True)
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_SHA=head,
+                           PR_BASE_SHA=base, PR_HEAD_SHA=head, PUSH_BEFORE_SHA=base,
+                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(scratch / "summary"))
+                subprocess.run([sys.executable, "-B", str(Path(ci_scope.__file__).resolve())], cwd=root, env=env,
+                               check=True, capture_output=True)
+                return {key for key, value in (line.split("=", 1) for line in output.read_text().splitlines())
+                        if key in ci_scope.JOBS and value == "true"}
+
+            git("init", "-q")
+            for key in ("maintenance.autoDetach", "gc.autoDetach"):
+                git("config", key, "false")
+            base = commit(before, "base")
+            rust_only = commit(verified, "Rust matrix and its scope contract")
+            backend = commit({server: before[server] + "// storage changed\n"}, "Backend change")
+            native = commit({ios: "changed Apple bundle settings\n"}, "An actual iOS input")
+            self.assertTrue(ci_scope.validation_scope.classify_revisions(root, base, rust_only)["rust_macos_required"])
+            for event in ("pull_request", "push"):
+                with self.subTest(event=event):
+                    self.assertEqual(scope_jobs(event, base, rust_only), set())
+                    self.assertEqual(scope_jobs(event, base, backend), ci_scope.WIRE)
+                    self.assertEqual(scope_jobs(event, base, native), ci_scope.WIRE | {"ios"})
+            self.assertEqual(scope_jobs("workflow_dispatch", base, backend), ci_scope.JOBS)
+            self.assertEqual(scope_jobs("push", base, backend, "refs/tags/sdks/dart/v0.5.0"), ci_scope.JOBS)
+
+            for path, changed in (
+                (rust, verified[rust].replace('actions/setup-go@v7', 'actions/setup-go@different')),
+                (shared, verified[shared].replace('runs-on: ubuntu-latest', 'runs-on: windows-latest')),
+                (shared, verified[shared].replace('steps.scope.outputs.rust_macos_required', 'steps.scope.outputs.rust_required')),
+                (contract, verified[contract].replace('    def test_cancellation_is_limited_to_superseded_prs(self):',
+                                                      '    def test_cancellation_is_limited_to_superseded_prs(self):\n'
+                                                      '        assert False')),
+            ):
+                with self.subTest(unrelated=path):
+                    git("reset", "--hard", native)
+                    mixed = commit({path: changed}, "Another input changed in the same file")
+                    self.assertEqual(scope_jobs("pull_request", base, mixed), ci_scope.JOBS)
+
+            git("reset", "--hard", backend)
+            git("mv", rust, ".github/workflows/unmapped.yml")
+            git("commit", "-qm", "Rename a scoped workflow")
+            self.assertEqual(scope_jobs("push", backend, git("rev-parse", "HEAD")), ci_scope.JOBS)
+
+    def test_rust_scope_parser_failure_and_unrecognized_diff_status_stay_broad(self):
+        workflow = ".github/workflows/validation-scope.yml"
+        changes = {workflow: "M"}
+
+        def no_parser(command, **kwargs):
+            if command[0] == "yq":
+                raise FileNotFoundError("missing yq")
+            return b"name: Scope\n"
+
+        with patch.object(ci_scope.subprocess, "check_output", side_effect=no_parser):
+            ignored = ci_scope.verified_rust_routing(("before", "after"), changes)
+        self.assertEqual(ignored, set())
+        self.assertEqual(ci_scope.selected_jobs(changes, ci_scope.validation_scope.affected(changes), rust_routing=ignored)[0], ci_scope.JOBS)
+        for status in ("A", "D", "R100"):
+            with self.subTest(status=status), patch.object(ci_scope.subprocess, "check_output") as command:
+                self.assertEqual(ci_scope.verified_rust_routing(("before", "after"), {workflow: status}), set())
+                command.assert_not_called()
 
     def test_modified_host_reader_does_not_hide_deleted_or_renamed_release_tool(self):
         reader = "sdks/dart/offline/tool/physical_release_source.py"

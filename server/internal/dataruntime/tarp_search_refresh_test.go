@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -24,6 +26,221 @@ func TestTarpSearchGracefulCloseFinishesOnlyCommittedAdvance(t *testing.T) {
 	t.Run("after derived commit", func(t *testing.T) {
 		checkTarpSearchGracefulClose(t, true)
 	})
+}
+
+// The selector's timer may still be waiting to deliver its deadline even
+// though the originating refresh timer has already notified its caller.
+type tarpSearchLateDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c tarpSearchLateDeadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func TestTarpSearchAdvanceDeadlineAfterDerivedCommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	cfg := durableRuntimeTestConfig("")
+	runtime, executor := openTarpReceiptTestRuntime(t, filepath.Join(dir, "graph"), cfg, true)
+	derived, err := openTarpSearchStore(ctx, filepath.Join(dir, "search"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := derived.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	request := func(seed byte, key, word string) *pb.PutVerticesRequest {
+		return &pb.PutVerticesRequest{
+			Vertices:       []*pb.Vertex{{Key: key, Value: &pb.Vertex_String_{String_: word}}},
+			ReceiptContext: publicReceiptContext(t, runtime, seed, 1),
+		}
+	}
+	put := func(req *pb.PutVerticesRequest) {
+		t.Helper()
+		if _, err := executor.PutVertices(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wait := func(done <-chan struct{}, step string) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatalf("%s: %v", step, ctx.Err())
+		}
+	}
+	const existing, changed = "docs:alpha", "docs:omega"
+	projecting, projectionGate := make(chan struct{}), make(chan struct{})
+	signalProjection := sync.OnceFunc(func() { close(projecting) })
+	releaseProjection := sync.OnceFunc(func() { close(projectionGate) })
+	defer releaseProjection()
+	var existingProjections atomic.Int64
+	config := tarpSearchStartup{
+		corpus: "vertices", fingerprint: "deadline/v1", analyzer: search.NewScriptAwareAnalyzer(),
+		scorer: search.DefaultLexicalScorer(), maxChangeBytes: 8 << 20, maxChangeKeys: 4096,
+		project: func(key string, v *pb.Vertex) search.Document {
+			if key == existing {
+				existingProjections.Add(1)
+			}
+			if key == changed {
+				signalProjection()
+				<-projectionGate
+			}
+			return search.Text(v.GetString_())
+		},
+	}
+	put(request(0x21, existing, "original"))
+	id, err := runtime.tarp.openDiskSearch(ctx, derived, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := runtime.tarp.diskSearch
+	oldIndex := reader.base.Load()
+	old := tarpSearchBaseRef{ID: id, Source: oldIndex.Source()}
+	oldDerived, err := oldIndex.PinAdmission(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := oldDerived.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	put(request(0x31, changed, "addedword"))
+	oldGraph, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := oldGraph.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	runtime.tarp.diskAdmission = true
+	existingProjections.Store(0)
+	worker := tarpSearchRefresh{relay: runtime.tarp, derived: derived, config: config, active: id}
+	sample := func() tarpSearchBaseRef {
+		t.Helper()
+		view, err := runtime.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := view.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		ref, err := readTarpSearchBaseRef(ctx, view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	attempt, cancelAttempt := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelAttempt()
+	refreshDone := make(chan error, 1)
+	go func() { refreshDone <- worker.refreshWithin(attempt, ctx) }()
+	wait(projecting, "incremental refresh pinned its Graph cut")
+	writerEntered, writerGate := make(chan struct{}), make(chan struct{})
+	releaseWriter := sync.OnceFunc(func() { close(writerGate) })
+	defer releaseWriter()
+	writerDone := make(chan error, 1)
+	go func() {
+		writerDone <- runtime.GraphStore().Update(func(uint64, *tarp.Snapshot, *tarp.WriteBatch) error {
+			close(writerEntered)
+			<-writerGate
+			return nil
+		})
+	}()
+	wait(writerEntered, "Graph selector writer blocked")
+	releaseProjection()
+	awaitSearchRefresh(t, func() bool {
+		_, err := search.OpenDiskIndex(ctx, derived, id, old.Source, config.analyzer, config.scorer)
+		if err == nil {
+			return false
+		}
+		if !errors.Is(err, search.ErrDiskIndex) || !strings.Contains(err.Error(), "incompatible commit footer") {
+			t.Fatalf("checking committed same-ID footer: %v", err)
+		}
+		return true
+	})
+	if got := sample(); got != old || attempt.Err() != nil {
+		t.Fatalf("wanted old Graph selector and committed newer footer before deadline: selector=%+v, deadline=%v", got, attempt.Err())
+	}
+	wait(attempt.Done(), "real refresh deadline")
+	releaseWriter()
+	if err := <-writerDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-refreshDone; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("refresh after committed footer = %v, expected deadline", err)
+	}
+	if got := sample(); got != old || existingProjections.Load() != 0 {
+		t.Fatalf("first refresh unexpectedly changed selector or rebuilt the corpus: %+v, existing=%d", got, existingProjections.Load())
+	}
+	retry := worker.advanceRetry
+	if retry == nil || retry.before != old || retry.lineage != oldGraph.Lineage() ||
+		retry.after.ID != old.ID || retry.after.Source.Sequence != old.Source.Sequence+1 {
+		t.Fatalf("lost the exact committed advance: %+v", retry)
+	}
+
+	proposed := request(0x41, "docs:rejected", "retryword")
+	resp, err := executor.PutVertices(ctx, proposed)
+	if resp != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition ||
+		searchErrorDetail(t, err).GetReason() != pb.SearchErrorReason_SEARCH_INDEX_INCOMPLETE {
+		t.Fatalf("receipt admission with superseded selected footer = %v, %v", resp, err)
+	}
+	status, err := executor.GetReceiptStatuses(ctx, &pb.GetReceiptStatusesRequest{OperationIds: proposed.ReceiptContext.OperationIds})
+	if err != nil || len(status.GetStatuses()) != 1 || status.GetStatuses()[0].GetReceipt() != nil ||
+		executor.LocalSeq(cfg.NodeID) != 2 || executor.receiptCommitFaulted || sample() != old {
+		t.Fatalf("refused receipt escaped rollback: %v, %v", status, err)
+	}
+	if reader.badBase.Load() != nil || existingProjections.Load() != 0 {
+		t.Fatal("admission, rather than the next refresh, changed rebuild state")
+	}
+
+	deadline, _ := attempt.Deadline()
+	late := tarpSearchLateDeadlineContext{Context: ctx, deadline: deadline}
+	if late.Err() != nil {
+		t.Fatal("fixture must keep deadline notification pending")
+	}
+	if err := worker.refreshWithin(late, ctx); !errors.Is(err, context.DeadlineExceeded) ||
+		sample() != old || worker.advanceRetry != retry || reader.base.Load() != oldIndex {
+		t.Fatalf("elapsed but unnotified deadline changed the pending selector: %v", err)
+	}
+
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := sample()
+	if got.ID != retry.after.ID || !sameTarpDiskSource(got.Source, retry.after.Source) ||
+		worker.advanceRetry != nil || reader.base.Load() != retry.index || existingProjections.Load() != 0 {
+		t.Fatalf("retry did not reuse the exact committed footer: selector=%+v, existing=%d", got, existingProjections.Load())
+	}
+	oldRef, err := readTarpSearchBaseRef(ctx, oldGraph)
+	if err != nil || oldRef != old {
+		t.Fatalf("pinned Graph selector changed after retry: %+v, %v", oldRef, err)
+	}
+	if _, err := oldGraph.Snapshot.GetContext(ctx, tarpSearchChangeKey(oldGraph.Generation, retry.after.Source.Sequence, 0)); err != nil {
+		t.Fatalf("pinned Graph lost reclaimed journal: %v", err)
+	}
+	if err := oldDerived.Validate(ctx, old.Source.Watermark, nil, nil, search.Budget{}); err != nil {
+		t.Fatalf("old derived pin was invalidated: %v", err)
+	}
+	if _, err := search.OpenDiskIndex(ctx, derived, got.ID, got.Source, config.analyzer, config.scorer); err != nil {
+		t.Fatalf("selected footer did not reopen: %v", err)
+	}
+	put(proposed)
+	status, err = executor.GetReceiptStatuses(ctx, &pb.GetReceiptStatusesRequest{OperationIds: proposed.ReceiptContext.OperationIds})
+	if err != nil || len(status.GetStatuses()) != 1 || status.GetStatuses()[0].GetReceipt() == nil ||
+		executor.LocalSeq(cfg.NodeID) != 3 {
+		t.Fatalf("original receipt retry did not commit once: %v, %v", status, err)
+	}
 }
 
 func checkTarpSearchGracefulClose(t *testing.T, committed bool) {

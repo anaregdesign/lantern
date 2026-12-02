@@ -727,7 +727,7 @@ func (s *Executor) reusableReceiptGraph(
 	var reused *snapshotProjectionSelection
 	err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		var counts map[graphstore.EdgeKey[string]]int
-		var reset *graphstore.SnapshotEdgeReset[string]
+		var resets *graphstore.SnapshotEdgeResets[string]
 		var matches bool
 		var err error
 		if s.namespaceFormat != "" {
@@ -736,9 +736,9 @@ func (s *Executor) reusableReceiptGraph(
 			// rows, including the Edge headers and endpoint metadata.
 			if verifiedNative {
 				// The sealed native stage rejects unprotected frames in this
-				// namespace. Its retained Reset row comes from those same
+				// namespace. Its retained Reset rows come from those same
 				// validated bytes, without a merge or endpoint synthesis.
-				counts, reset, matches, err = rows.CompareGraphSourceAppendsOrReset(ctx, staged, active.Rows(), at)
+				counts, resets, matches, err = rows.CompareGraphSourceAppendsAndResets(ctx, staged, active.Rows(), at)
 				if err != nil {
 					return s.snapshotShapeProbeError(ctx, err)
 				}
@@ -794,10 +794,10 @@ func (s *Executor) reusableReceiptGraph(
 			method: snapshotProjectionEquivalent, coldBase: certified, vertexReplacement: vertexReplacement, edgeInsertion: edgeInsertion,
 		}
 		switch {
-		case reset != nil:
-			reuse.edgeReset = s.runtime.graph.PrepareSnapshotEdgeResetReuse(active.Database(), reset)
-			if reuse.edgeReset == nil {
-				return nil
+		case resets != nil:
+			reuse.edgeReset, err = s.runtime.graph.PrepareSnapshotEdgeResetReuse(ctx, active.Database(), rows.Recovery(staged), resets, counts, at)
+			if err != nil || reuse.edgeReset == nil {
+				return err
 			}
 			reuse.method = snapshotProjectionReceiptReset
 		case edgeInsertion != nil:
@@ -807,7 +807,7 @@ func (s *Executor) reusableReceiptGraph(
 		case len(counts) != 0:
 			reuse.method = snapshotProjectionSourceAppends
 		}
-		if len(counts) != 0 {
+		if resets == nil && len(counts) != 0 {
 			appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), rows.Recovery(staged), counts, at)
 			if err != nil || appends == nil {
 				return err

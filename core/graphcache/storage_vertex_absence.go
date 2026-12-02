@@ -4,24 +4,178 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
-// StoredVertexAbsence owns one local floor-free Delete until its WAL selects.
-// Only that Delete can write its physical removal and clear its applied absence.
+// StoredVertexAbsence owns an applied terminal Vertex effect until its WAL
+// selects. Only that effect can write the removal and clear the absence.
 type StoredVertexAbsence[S comparable, T any] struct {
-	cache   *GraphCache[S, T]
-	storage *storageResidency[S, T]
-	lineage uint64
-	before  map[S]storedVertexAbsenceRow
+	cache    *GraphCache[S, T]
+	storage  *storageResidency[S, T]
+	lineage  uint64
+	before   map[S]storedVertexAbsenceRow
+	terminal tombstoneEntry // A zero deadline denotes a permanent D3 barrier.
 }
 
 type storedVertexAbsenceRow struct {
 	preimage storedVertexBefore
 	payload  [sha256.Size]byte
+}
+
+type storedVertexTerminalPreimage struct {
+	cut    storedVertexCut
+	before []storedVertexBefore // Aligned to the stage's unique accepted keys.
+	floor  graphstore.Floor
+}
+
+func (c *GraphCache[S, T]) supportsStagedVertexTerminalLocked() bool {
+	return c.storage != nil && c.storage.expectedGeneration == 0 && !c.storage.recoveryExpired &&
+		c.searchIndex == nil && c.storage.readsSettledVertexBarriers() && c.readsSettledVertexTombstones()
+}
+
+func (s *stagedVertexMutation[S, T]) storedTerminalPreimage(cut storedVertexCut, before map[S]storedVertexBefore, floor graphstore.Floor) *storedVertexTerminalPreimage {
+	if len(s.keys) == 0 || floor.HLC == (hlc.Timestamp{}) {
+		return nil
+	}
+	candidate := &storedVertexTerminalPreimage{cut: cut, floor: floor, before: make([]storedVertexBefore, len(s.keys))}
+	for i, key := range s.keys {
+		prior, slot := before[key], s.slots[key]
+		if prior.hasFloors() || prior.present != slot.present ||
+			prior.present && (!slot.cold || !slot.expiration.Equal(prior.meta.Expiration) || !prior.meta.HLC.Less(floor.HLC)) {
+			return nil
+		}
+		candidate.before[i] = prior
+	}
+	return candidate
+}
+
+// OwnRejectedPutEffects transfers the final applied effects of an accepted
+// Put with D3 effects to the original WAL after a definite rejection. Effects
+// are the final accepted postimages in first-key order. A nonzero lineage
+// certifies the scope. An absence owner is returned only for final D3 keys.
+// The caller owns the serving publication gate and stage locks until Commit.
+func (tx *VertexPutTransaction[S, T]) OwnRejectedPutEffects(ctx context.Context, effects []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool) (uint64, *StoredVertexAbsence[S, T], error) {
+	if tx == nil || tx.closed || tx.terminal == nil || len(tx.stage.keys) != len(effects) ||
+		tx.terminal.floor.HLC != stamp || !tx.terminal.floor.Expiration.IsZero() {
+		return 0, nil, nil
+	}
+	stage := tx.stage
+	var terminal []int
+	for i, effect := range effects {
+		if stage.keys[i] != effect.Key || stage.ownsVertexRemoval(effect.Key) != effect.CausalBarrier {
+			return 0, nil, nil
+		}
+		if effect.CausalBarrier {
+			if stage.cache.vertexBarrierEdits[effect.Key] != stamp {
+				return 0, nil, nil
+			}
+			terminal = append(terminal, i)
+			continue
+		}
+		if equal == nil || !stage.cache.matchesStoredLiveVertexPutLocked(effect.Key, stamp, effect.Expiration, func(value T) bool {
+			return equal(effect.Value, value)
+		}) {
+			return 0, nil, nil
+		}
+	}
+	lineage, owner, err := stage.ownRejectedVertexEffects(ctx, tx.terminal, terminal)
+	if err != nil || lineage == 0 {
+		return 0, nil, err
+	}
+	for _, effect := range effects {
+		if !effect.CausalBarrier {
+			// A final live slot may have canceled an earlier slot's D3.
+			// The certified committed preimage was floor-free, so there
+			// is no durable barrier to mask or remove.
+			stage.cache.releaseVertexBarrierEditLocked(effect.Key, hlc.Timestamp{})
+			// The original WAL holds the detached value used by repair.
+			stage.cache.vertices.PutWithExpiration(effect.Key, effect.Value, effect.Expiration)
+		}
+	}
+	return lineage, owner, nil
+}
+
+// OwnRejectedTombstones transfers the accepted applied D4 postimages of
+// an admitted, definitely rejected Delete to its original WAL. Keys are the
+// unique accepted wire keys, in first-appearance order. The caller owns the
+// serving publication gate and this stage's locks until it commits.
+func (tx *VertexDeleteTransaction[S, T]) OwnRejectedTombstones(ctx context.Context, keys []S, floor graphstore.Floor) (*StoredVertexAbsence[S, T], error) {
+	if tx == nil || tx.closed || tx.terminal == nil || !slices.Equal(tx.stage.keys, keys) ||
+		floor.Expiration.IsZero() || tx.terminal.floor.HLC != floor.HLC || !tx.terminal.floor.Expiration.Equal(floor.Expiration) {
+		return nil, nil
+	}
+	terminal := make([]int, len(keys))
+	for i, key := range keys {
+		if !tx.stage.cache.vertexTombstoneEdits[key].matchesFloor(floor) {
+			return nil, nil
+		}
+		terminal[i] = i
+	}
+	_, owner, err := tx.stage.ownRejectedVertexEffects(ctx, tx.terminal, terminal)
+	return owner, err
+}
+
+func (s *stagedVertexMutation[S, T]) ownRejectedVertexEffects(ctx context.Context, candidate *storedVertexTerminalPreimage, terminal []int) (uint64, *StoredVertexAbsence[S, T], error) {
+	c := s.cache
+	if !s.applied || c.pendingVertexAbsenceLocked() != nil {
+		return 0, nil, nil
+	}
+	for _, i := range terminal {
+		key := s.keys[i]
+		if _, _, present, _ := c.vertices.PeekResident(key); present || !s.ownsVertexRemoval(key) ||
+			candidate.floor.Expiration.IsZero() && !candidate.before[i].present {
+			return 0, nil, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	view, err := c.storage.read()
+	if err != nil {
+		return 0, nil, c.onlineStorageError(ctx, err)
+	}
+	if vertexCutOf(view) != candidate.cut {
+		if err := view.Close(); err != nil {
+			return 0, nil, c.onlineStorageError(ctx, err)
+		}
+		return 0, nil, nil
+	}
+	lineage := view.Lineage()
+	var owner *StoredVertexAbsence[S, T]
+	if len(terminal) != 0 {
+		owner = &StoredVertexAbsence[S, T]{
+			cache: c, storage: c.storage, lineage: lineage,
+			terminal: tombstoneEntry{ts: candidate.floor.HLC, expiration: candidate.floor.Expiration},
+			before:   make(map[S]storedVertexAbsenceRow, len(terminal)),
+		}
+		for _, i := range terminal {
+			key := s.keys[i]
+			if err = ctx.Err(); err != nil {
+				break
+			}
+			var row storedVertexAbsenceRow
+			row, err = owner.physicalRowFromMetadata(view, key, candidate.before[i])
+			if err != nil {
+				break
+			}
+			owner.before[key] = row
+		}
+	}
+	if err = errors.Join(err, view.Close()); err != nil {
+		return 0, nil, c.onlineStorageError(ctx, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	if owner != nil {
+		c.storage.vertexAbsence = owner
+		s.absence = owner
+	}
+	return lineage, owner, nil
 }
 
 var ErrStoredVertexAbsencePending = errors.New("graphcache: Vertex absence awaits its original WAL owner")
@@ -39,6 +193,61 @@ func (o *StoredVertexAbsence[S, T]) owns(key S) bool {
 	}
 	_, found := o.before[key]
 	return found
+}
+
+func (o *StoredVertexAbsence[S, T]) afterBarrier() graphstore.Floor {
+	if o.terminal.expiration.IsZero() {
+		return o.terminal.floor()
+	}
+	return graphstore.Floor{}
+}
+
+func (o *StoredVertexAbsence[S, T]) afterTombstone(key S) graphstore.Floor {
+	if !o.terminal.expiration.IsZero() {
+		return o.terminal.floor()
+	}
+	return o.before[key].preimage.tombstone
+}
+
+// StoreTerminalRows stages the exact D3 or D4 effect after verifying the
+// entire owned scope against the borrowed WAL view.
+func (o *StoredVertexAbsence[S, T]) StoreTerminalRows(ctx context.Context, view *graphstore.ReadView, rows *graphstore.Rows[S, T], batch graphstore.Writer, keys StorageKeys[S], floor graphstore.Floor) error {
+	o.cache.mu.RLock()
+	defer o.cache.mu.RUnlock()
+	if o.cache.pendingVertexAbsenceLocked() != o || !o.matchesScope(keys) ||
+		o.terminal.ts == (hlc.Timestamp{}) || !o.terminal.matchesFloor(floor) {
+		return ErrStoredVertexAbsencePending
+	}
+	kind := graphstore.VertexTombstone
+	if floor.Expiration.IsZero() {
+		kind = graphstore.VertexBarrier
+	}
+	for key := range o.before {
+		if _, _, present, _ := o.cache.vertices.PeekResident(key); present {
+			return ErrStoredVertexAbsencePending
+		}
+		if kind == graphstore.VertexBarrier && o.cache.vertexBarrierEdits[key] != floor.HLC ||
+			kind == graphstore.VertexTombstone && !o.cache.vertexTombstoneEdits[key].matchesFloor(floor) {
+			return ErrStoredVertexAbsencePending
+		}
+	}
+	if err := o.checkPinned(ctx, view); err != nil {
+		return err
+	}
+	for key, before := range o.before {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if before.preimage.present {
+			if err := rows.DeleteVertex(batch, view.Generation, key); err != nil {
+				return err
+			}
+		}
+		if err := rows.PutFloor(batch, view.Generation, graphstore.FloorKey[S]{Kind: kind, Key: key}, floor); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context, keys []S, before map[S]storedVertexBefore) (_ *StoredVertexAbsence[S, T], err error) {
@@ -92,6 +301,10 @@ func (o *StoredVertexAbsence[S, T]) physicalRow(view *graphstore.ReadView, key S
 	if err != nil {
 		return storedVertexAbsenceRow{}, err
 	}
+	return o.physicalRowFromMetadata(view, key, before)
+}
+
+func (o *StoredVertexAbsence[S, T]) physicalRowFromMetadata(view *graphstore.ReadView, key S, before storedVertexBefore) (storedVertexAbsenceRow, error) {
 	vertex, found, err := o.storage.rows.GetVertexBytes(view.Snapshot, view.Generation, key)
 	if err != nil {
 		return storedVertexAbsenceRow{}, err
@@ -143,7 +356,7 @@ func (o *StoredVertexAbsence[S, T]) StoreRows(ctx context.Context, rows *graphst
 }
 
 func (o *StoredVertexAbsence[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
-	if o.cache.pendingVertexAbsenceLocked() != o || !o.matchesScope(keys) {
+	if o.cache.pendingVertexAbsenceLocked() != o || !o.matchesScope(keys) || o.terminal.ts != (hlc.Timestamp{}) {
 		return ErrStoredVertexAbsencePending
 	}
 	return o.storage.withBorrowedRows(snap, generation, func(view *graphstore.ReadView) error {
@@ -189,10 +402,11 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 		_ = o.storage.fence(errors.Join(graphstore.ErrGenerationChanged, view.Close()))
 		return
 	}
-	for key, before := range o.before {
+	for key := range o.before {
 		after, err := o.physicalRow(view, key)
-		if err == nil && (after.preimage.present || after.preimage.barrier.HLC != (hlc.Timestamp{}) ||
-			after.preimage.tombstone != before.preimage.tombstone) {
+		barrier, tombstone := o.afterBarrier(), o.afterTombstone(key)
+		if err == nil && (after.preimage.present || after.preimage.barrier != barrier ||
+			after.preimage.tombstone.HLC != tombstone.HLC || !after.preimage.tombstone.Expiration.Equal(tombstone.Expiration)) {
 			err = graphstore.ErrInvalidRow
 		}
 		if err != nil {
@@ -205,7 +419,10 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 		return
 	}
 	for key := range o.before {
-		o.cache.releaseVertexBarrierEditLocked(key, hlc.Timestamp{})
+		o.cache.releaseVertexBarrierEditLocked(key, o.afterBarrier().HLC)
+		if !o.terminal.expiration.IsZero() {
+			o.cache.releaseVertexTombstoneEditLocked(key, o.terminal.floor())
+		}
 	}
 	o.storage.vertexAbsence = nil
 }

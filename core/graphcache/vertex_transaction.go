@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 )
@@ -21,8 +22,9 @@ type VertexPutStageResult struct {
 // must not invoke another GraphCache method on the same cache. Callers should
 // defer Abort immediately after Begin succeeds; Abort is safe after Commit.
 type VertexPutTransaction[S comparable, T any] struct {
-	stage  *stagedVertexMutation[S, T]
-	result VertexPutStageResult
+	stage    *stagedVertexMutation[S, T]
+	result   VertexPutStageResult
+	terminal *storedVertexTerminalPreimage
 	stagedMutationLifecycle
 }
 
@@ -166,7 +168,12 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			return nil, search.ErrIndexIncomplete
 		}
 
-		before, err := c.vertexStagePreimagesLocked(ctx, vertexKeys, appliedView)
+		var cut storedVertexCut
+		var capture *storedVertexCut
+		if local && !appliedView && mixed == nil && c.supportsStagedVertexTerminalLocked() {
+			capture = &cut
+		}
+		before, err := c.vertexStagePreimagesLocked(ctx, vertexKeys, appliedView, capture)
 		if err != nil {
 			unlockMu()
 			return nil, err
@@ -277,6 +284,10 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			}
 		}
 		pendingStage = stage
+		var terminal *storedVertexTerminalPreimage
+		if capture != nil && hasTerminalVertexPut(applied, outcomes) {
+			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts})
+		}
 		stage.applyPutLocked(items, applied, outcomes, ts, before)
 		if mixed != nil {
 			mixed.edgeStage.applyOnlyEdgesLocked()
@@ -286,13 +297,23 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		}
 		lockState = 0
 		return &VertexPutTransaction[S, T]{
-			stage: stage,
+			stage:    stage,
+			terminal: terminal,
 			result: VertexPutStageResult{
 				Outcomes:            outcomes,
 				LifecycleReductions: reductions,
 			},
 		}, nil
 	}
+}
+
+func hasTerminalVertexPut(applied []int, outcomes []PutOutcome) bool {
+	for _, index := range applied {
+		if outcomes[index] == PutOutcomeExpired {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *GraphCache[S, T]) planStagedVertexPutLocked(
@@ -338,8 +359,9 @@ type IndexedVertexDelete[S comparable] = IndexedDelete[S]
 // VertexDeleteTransaction owns GraphCache visibility locks until Commit or
 // Abort. Its ownership and close behavior match EdgeDeleteTransaction.
 type VertexDeleteTransaction[S comparable, T any] struct {
-	stage  *stagedVertexMutation[S, T]
-	result DeleteOutcomes
+	stage    *stagedVertexMutation[S, T]
+	result   DeleteOutcomes
+	terminal *storedVertexTerminalPreimage
 	stagedMutationLifecycle
 }
 
@@ -460,7 +482,12 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, search.ErrIndexIncomplete
 		}
 
-		before, err := c.vertexStagePreimagesLocked(ctx, keys, appliedView)
+		var cut storedVertexCut
+		var capture *storedVertexCut
+		if strict && !appliedView && !expiration.IsZero() && c.supportsStagedVertexTerminalLocked() {
+			capture = &cut
+		}
+		before, err := c.vertexStagePreimagesLocked(ctx, keys, appliedView, capture)
 		if err != nil {
 			unlockMu()
 			return nil, err
@@ -528,6 +555,10 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, err
 		}
 		pendingStage = stage
+		var terminal *storedVertexTerminalPreimage
+		if capture != nil {
+			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts, Expiration: expiration})
+		}
 		if withoutTombstones {
 			owner, err := c.prepareStoredVertexAbsenceLocked(ctx, acceptedKeys, before)
 			if err != nil {
@@ -540,8 +571,9 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		}
 		lockState = 0
 		return &VertexDeleteTransaction[S, T]{
-			stage:  stage,
-			result: outcomes,
+			stage:    stage,
+			result:   outcomes,
+			terminal: terminal,
 		}, nil
 	}
 }

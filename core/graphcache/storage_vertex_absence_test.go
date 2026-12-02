@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -10,6 +11,211 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *testing.T) {
+	const key = "terminal"
+	now := time.Unix(4100, 0).UTC()
+	before := graphstore.Vertex[string]{Value: "exact", HLC: hlc.Timestamp{WallNs: 10}, Expiration: now.Add(time.Hour)}
+	stamp := hlc.Timestamp{WallNs: 20}
+	for _, tc := range []struct {
+		name string
+		kind graphstore.FloorKind
+		old  bool
+	}{
+		{name: "local staged D4", kind: graphstore.VertexTombstone, old: true},
+		{name: "local staged D3", kind: graphstore.VertexBarrier, old: true},
+		{name: "peer D4", kind: graphstore.VertexTombstone, old: true},
+		{name: "peer D3 on cold primary", kind: graphstore.VertexBarrier, old: true},
+		{name: "peer D3 on absent primary", kind: graphstore.VertexBarrier},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.old {
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+					return rows.PutVertex(batch, gen, key, before)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			graph := NewGraphCacheWithStaging[string, string](0)
+			graph.applicationClock = func() time.Time { return now }
+			if err := graph.RestoreStorageForServing(ctx, rows, old); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			post := graphstore.Floor{HLC: stamp}
+			if tc.kind == graphstore.VertexTombstone {
+				post.Expiration = now.Add(2 * time.Hour)
+			}
+			keys := StorageKeys[string]{Vertices: []string{key}}
+			var owner *StoredVertexAbsence[string, string]
+			switch tc.name {
+			case "local staged D4":
+				tx, err := graph.BeginVertexDeleteContext(ctx, keys.Vertices, stamp, post.Expiration)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Abort()
+				if owner, err := tx.OwnRejectedTombstones(ctx, keys.Vertices, graphstore.Floor{HLC: before.HLC, Expiration: post.Expiration}); owner != nil || err != nil {
+					t.Fatalf("an older D4 acquired ownership: %v/%v", owner, err)
+				}
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				if owner, err := tx.OwnRejectedTombstones(canceled, keys.Vertices, post); owner != nil || !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled handoff = %v/%v", owner, err)
+				}
+				owner, err = tx.OwnRejectedTombstones(ctx, keys.Vertices, post)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tx.Commit()
+			case "local staged D3":
+				items := []VertexItem[string, string]{{Key: key, Expiration: now.Add(-time.Second)}}
+				tx, err := graph.BeginVertexPutContext(ctx, items, stamp, false, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Abort()
+				effects := []VertexItem[string, string]{{Key: key, CausalBarrier: true}}
+				if _, owner, err := tx.OwnRejectedPutEffects(ctx, effects, before.HLC, nil); owner != nil || err != nil {
+					t.Fatalf("an older D3 acquired ownership: %v/%v", owner, err)
+				}
+				_, owner, err = tx.OwnRejectedPutEffects(ctx, effects, stamp, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tx.Commit()
+			case "peer D4":
+				result, repair, err := graph.TryApplyOwnedPeerD4Delete(ctx, key, stamp, post.Expiration)
+				if err != nil || !slices.Equal(result, DeleteOutcomes{{Accepted: true, Existed: true}}) {
+					t.Fatalf("applied peer D4 = %v/%v", result, err)
+				}
+				owner = repair
+			default:
+				result, repair, err := graph.TryApplyOwnedPeerD3Put(ctx, key, stamp)
+				if err != nil || !slices.Equal(result, []PutOutcome{PutOutcomeExpired}) {
+					t.Fatalf("applied peer D3 = %v/%v", result, err)
+				}
+				owner = repair
+			}
+			if owner == nil || graph.pendingVertexAbsenceLocked() != owner {
+				t.Fatal("accepted terminal effect has no owner")
+			}
+			publish := func(scope StorageKeys[string], floor graphstore.Floor) error {
+				return db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+					return owner.StoreTerminalRows(ctx, old, rows, batch, scope, floor)
+				})
+			}
+			if err := publish(keys, graphstore.Floor{HLC: before.HLC, Expiration: post.Expiration}); !errors.Is(err, ErrStoredVertexAbsencePending) {
+				t.Fatalf("wrong deadline or stamp accepted: %v", err)
+			}
+			if err := publish(StorageKeys[string]{Vertices: []string{key, "foreign"}}, post); !errors.Is(err, ErrStoredVertexAbsencePending) {
+				t.Fatalf("wrong terminal scope accepted: %v", err)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+				return graph.StoreRows(ctx, rows, snap, batch, gen, keys)
+			}); !errors.Is(err, ErrStoredVertexAbsencePending) {
+				t.Fatalf("generic writer selected the terminal effect: %v", err)
+			}
+			if err := publish(keys, post); err != nil {
+				t.Fatal(err)
+			}
+			owner.StorageVerticesPublished(keys)
+			if graph.pendingVertexAbsenceLocked() != nil || graph.StorageError() != nil || graph.VertexCount() != 0 {
+				t.Fatalf("exact acknowledgement did not settle the terminal effect: %v", graph.StorageError())
+			}
+			oldRow, found, err := rows.GetVertex(old.Snapshot, old.Generation, key)
+			if err != nil || found != tc.old || found && oldRow != before {
+				t.Fatalf("old cut changed: %+v/%t/%v", oldRow, found, err)
+			}
+		})
+	}
+}
+
+func TestStoredVertexRejectedPutClearsItsCanceledBarrier(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "overlap"
+	prior := graphstore.Vertex[string]{Value: "before", HLC: hlc.Timestamp{WallNs: 10}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+		return rows.PutVertex(batch, gen, key, prior)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	graph := NewGraphCacheWithStaging[string, string](0)
+	now := time.Unix(4110, 0).UTC()
+	graph.applicationClock = func() time.Time { return now }
+	if err := graph.RestoreStorageForServing(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 20}
+	live := VertexItem[string, string]{Key: key, Value: "after"}
+	stage, err := graph.BeginVertexPutContext(ctx, []VertexItem[string, string]{
+		{Key: key, Expiration: now.Add(-time.Second)}, live,
+	}, stamp, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	if !slices.Equal(stage.Result().Outcomes, []PutOutcome{PutOutcomeExpired, PutOutcomeAppliedAndLive}) {
+		t.Fatalf("reversed slot outcomes: %v", stage.Result())
+	}
+	if edit, found := graph.vertexBarrierEdits[key]; !found || edit != (hlc.Timestamp{}) || graph.vertexBarrierCount != 0 {
+		t.Fatalf("stage did not cancel its intermediate D3: %v, %t", edit, found)
+	}
+	equal := func(a, b string) bool { return a == b }
+	wrong := []VertexItem[string, string]{{Key: key, Value: "foreign"}}
+	if lineage, owner, err := stage.OwnRejectedPutEffects(ctx, wrong, stamp, equal); lineage != 0 || owner != nil || err != nil {
+		t.Fatalf("foreign live postimage acquired ownership: %d, %v, %v", lineage, owner, err)
+	}
+	if _, found := graph.vertexBarrierEdits[key]; !found {
+		t.Fatal("unproved ownership discarded the staged cancellation")
+	}
+	effects := []VertexItem[string, string]{live}
+	lineage, owner, err := stage.OwnRejectedPutEffects(ctx, effects, stamp, equal)
+	if lineage == 0 || owner != nil || err != nil || graph.pendingVertexAbsenceLocked() != nil {
+		t.Fatalf("could not certify live-only final scope: %d, %v, %v", lineage, owner, err)
+	}
+	if _, found := graph.vertexBarrierEdits[key]; found || graph.vertexBarrierCount != 0 {
+		t.Fatal("ownership handoff retained an intra-request D3 cancellation")
+	}
+	stage.Abort()
+	if got, found := graph.GetVertex(key); !found || got != prior.Value || graph.VertexCount() != 1 {
+		t.Fatalf("rollback changed the original cold row: %q, %t", got, found)
+	}
+}
 
 func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T) {
 	ctx := t.Context()

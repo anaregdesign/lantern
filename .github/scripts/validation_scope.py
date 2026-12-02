@@ -45,6 +45,16 @@ SDK4_APP_INPUTS = {
 }
 NATIVE_RUST = ("sdks/rust/src/transport", "sdks/rust/src/test_server.rs",
                "sdks/rust/src/value", "sdks/rust/src/smoke.rs")
+RUST_MACOS_WORKFLOWS = {
+    ".github/workflows/rust-sdk.yml", ".github/workflows/rust-release.yml",
+    ".github/workflows/validation-scope.yml",
+}
+# These existing Go test and host benchmark inputs have no macOS Cargo,
+# codegen, or Rust test consumer. Other validation keeps its normal scope.
+RUST_MACOS_NONCONSUMERS = {
+    "tests/integration/receipt_gate_test.go",
+    "testbed/bench/run.sh", "testbed/bench/scenarios_gate_test.go",
+}
 
 # Modified host routing inputs are exercised by the Linux classifier contracts.
 CI_ROUTING = {
@@ -265,16 +275,32 @@ def classify_revisions(root, base, head, *, ignore_modified=()):
                   if status != "M" or path not in ignore_modified}
         semantic, owners = dependency_scope.classify(root, base, head, scoped, GO_CONSUMERS)
         result = affected(scoped, semantic, owners)
+        selected = hosted(result | {"semantic": semantic}, scoped)
         # Dart knows the consumers of some shared integration fixtures. Keep
         # verified host workflow edits independent of those fixtures. Dependency
         # narrowing still needs the complete module decision from affected().
         if result["full"]:
             result["semantic"] = {p: kind for p, kind in semantic.items()
                                   if kind in {"ci-routing", "workflow-steps"}}
-        return result | hosted(result, scoped) | {"evidence_candidate": evidence_only_pr.is_candidate(changes)}
+        return result | selected | {"evidence_candidate": evidence_only_pr.is_candidate(changes)}
     except (ValueError, OSError, AttributeError, IndexError, TypeError, subprocess.CalledProcessError) as error:
         result = full(f"classification unavailable: {type(error).__name__}")
         return result | hosted(result, {})
+
+
+def rust_macos_required(result, changes):
+    if any(path in RUST_MACOS_WORKFLOWS or
+           (path.startswith(("sdks/rust/", "proto/")) and not ci_docs.is_document(path))
+           for path in changes):
+        return True
+    if not result["full"]:
+        return False
+    # A different unknown in the same change still requires the native lane.
+    remaining = {path: status for path, status in changes.items()
+                 if status != "M" or path not in RUST_MACOS_NONCONSUMERS}
+    if len(remaining) == len(changes):
+        return True
+    return bool(remaining) and affected(remaining, result["semantic"])["full"]
 
 
 def hosted(result, changes):
@@ -296,6 +322,7 @@ def hosted(result, changes):
         languages.append({"language": "go", "build-mode": "autobuild"})
     if broad or any(p.startswith((".github/workflows/", ".github/actions/")) for p in changes):
         languages.append({"language": "actions", "build-mode": "none"})
+    rust_macos = rust_macos_required(result, changes)
     return dict(
         go_required=go, functional_required=authority,
         verify_dependencies=broad or bool(result.get("dependency_owners")),
@@ -309,7 +336,8 @@ def hosted(result, changes):
             p.startswith(("proto/", "server/provider/", "server/internal/config/")) for p in production),
         node_required=broad or result.get("backend_dependencies", False) or "node" in result["families"] or any(
             p.startswith(("server/", "proto/", "core/search/", "core/graphcache/", "sdks/go/")) for p in production),
-        rust_required=broad or "rust" in result["families"] or backend,
+        rust_required=broad or "rust" in result["families"] or backend or rust_macos,
+        rust_macos_required=rust_macos,
         codeql_languages=languages,
     )
 
@@ -336,7 +364,7 @@ def main():
     except Exception as error:
         result = full("classification unavailable: " + type(error).__name__)
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and result.get("evidence_candidate"):
-        for key in ("node_required", "rust_required", "admin_required"):
+        for key in ("node_required", "rust_required", "rust_macos_required", "admin_required"):
             result[key] = False
         result["codeql_languages"] = []
     if "go_required" not in result:

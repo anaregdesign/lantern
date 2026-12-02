@@ -258,24 +258,37 @@ exit 1
                 body = job(workflow(name), key)
                 matrix = body.split("      matrix:\n", 1)[1].split("    steps:\n", 1)[0]
                 if name == "rust-sdk":
-                    full, routine = [json.loads(value) for value in re.findall(r"'(\[.*?\])'", matrix)]
-                    lanes = [(item["os"], item["rust"]) for item in routine]
-                    self.assertEqual({(item["os"], item["rust"]) for item in full}, expected)
-                    selected = expected - {("windows-latest", "stable")}
-                    self.assertIn("github.event_name == 'workflow_dispatch'", matrix)
+                    full, native, linux = [json.loads(value) for value in re.findall(r"'(\[.*?\])'", matrix)]
+                    default_rust = re.search(r"(?m)^        rust: \[(\w+)\]$", matrix)[1]
+                    include = re.findall(r"- \{os: ([\w-]+), rust: '?([\w.]+)'?\}", matrix)
+                    self.assertEqual(include, [("ubuntu-latest", floor)])
+                    self.assertEqual(default_rust, "stable")
+                    for group, selected in (
+                        (full, expected),
+                        (native, expected - {("windows-latest", "stable")}),
+                        (linux, {("ubuntu-latest", "stable"), ("ubuntu-latest", floor)}),
+                    ):
+                        lanes = [(os_name, default_rust) for os_name in group] + include
+                        self.assertEqual(set(lanes), selected)
+                        self.assertEqual(len(lanes), len(selected))
+                    expression = " ".join(matrix.split("${{", 1)[1].split("}}", 1)[0].split())
+                    self.assertRegex(expression, r"^fromJSON\(github\.event_name == 'workflow_dispatch' && '\[.*?\]' \|\| "
+                                     r"needs\.scope\.outputs\.rust_macos_required != 'false' && '\[.*?\]' \|\| '\[.*?\]'\)$")
                     self.assertIn("  workflow_dispatch:", workflow(name))
                     import validation_scope
                     paths = {"tests/integration/auth_test.go": "M"}
                     impact = validation_scope.hosted(validation_scope.affected(paths), paths)
                     self.assertTrue(impact["rust_required"])
-                    self.assertIn("needs.scope.outputs.rust_required == 'true'", body)
+                    self.assertTrue(impact["rust_macos_required"])
+                    self.assertIn("if: ${{ !inputs.native_time_diagnostic && needs.scope.outputs.rust_required == 'true' }}", body)
+                    self.assertNotRegex(matrix, r"(?m)^        exclude:")
                 else:
                     lanes = re.findall(r"- \{os: ([\w-]+), rust: '?([\w.]+)'?\}", matrix)
-                    selected = expected
-                self.assertEqual(set(lanes), selected)
-                self.assertEqual(len(lanes), len(selected))
-                self.assertNotRegex(matrix, r"(?m)^        (os|rust|exclude):")
+                    self.assertEqual(set(lanes), expected)
+                    self.assertEqual(len(lanes), len(expected))
+                    self.assertNotRegex(matrix, r"(?m)^        (os|rust|exclude):")
                 self.assertIn("fail-fast: false", body)
+                self.assertNotIn("continue-on-error", body)
                 for command in ("cargo xtask codegen", "cargo fmt --all -- --check",
                                 "cargo clippy --workspace --locked --all-targets --all-features -- -D warnings",
                                 "cargo test --locked --no-default-features smoke::native_tls_roots_are_available_by_default",
@@ -287,6 +300,23 @@ exit 1
                             if "../../.github/scripts/rust_wire.py" in step)
                 self.assertIn("if: matrix.rust == 'stable'", wire)
                 self.assertIn("matrix.os == 'ubuntu-latest'", wire)
+                for step in body.split("      - "):
+                    if re.search(r"actions/setup-go|\bgo (test|build)\b|configured_time_input\.py", step):
+                        self.assertIn("if: matrix.rust == 'stable' && matrix.os == 'ubuntu-latest'", step)
+        sdk = workflow("rust-sdk")
+        selector = job(workflow("validation-scope"), "select")
+        self.assertIn("rust_macos_required: ${{ steps.scope.outputs.rust_macos_required }}", selector)
+        self.assertIn("value: ${{ jobs.select.outputs.rust_macos_required }}", workflow("validation-scope"))
+        diagnostic = job(sdk, "native-time-diagnostic")
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.native_time_diagnostic", diagnostic)
+        self.assertIn("runs-on: macos-latest", diagnostic)
+        aggregate = job(sdk, "selection-failure")
+        self.assertIn("needs: [scope, test]", aggregate)
+        self.assertIn("always() && (needs.scope.result != 'success'", aggregate)
+        self.assertIn("((needs.scope.outputs.rust_required == 'true' && !inputs.native_time_diagnostic) && needs.test.result != 'success')", aggregate)
+        self.assertIn("(!(needs.scope.outputs.rust_required == 'true' && !inputs.native_time_diagnostic) && needs.test.result != 'skipped')", aggregate)
+        self.assertIn("exit 1", aggregate)
+        self.assertNotIn("continue-on-error", aggregate)
         release = workflow("rust-release")
         self.assertIn("needs: [tag, conformance, configured-source-integration]", job(release, "preflight"))
         self.assertIn("--proof-kind configured-source-integration", job(release, "preflight"))

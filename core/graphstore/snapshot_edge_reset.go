@@ -1,56 +1,121 @@
 package graphstore
 
 import (
+	"bytes"
 	"context"
+	"iter"
+	"maps"
 	"math"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
-// SnapshotEdgeReset is the exact Source replacement proved on one pair of
-// Graph cuts. It does not grant permission to reuse a serving projection.
-type SnapshotEdgeReset[K comparable] struct {
-	key           EdgeKey[K]
+// SnapshotEdgeResets binds exact replacements of permanent Reset Sources on
+// one pair of Graph cuts. The serving projection needs independent certification.
+type SnapshotEdgeResets[K comparable] struct {
+	changes map[EdgeKey[K]]snapshotResetSources
+}
+
+type snapshotResetSources struct {
 	before, after Source
 }
 
-// Sources returns the Edge key and its exact prior and selected Reset rows.
-func (p *SnapshotEdgeReset[K]) Sources() (EdgeKey[K], Source, Source) {
-	return p.key, p.before, p.after
+// Count returns the number of replaced Edge buckets.
+func (p *SnapshotEdgeResets[K]) Count() int { return len(p.changes) }
+
+// Keys visits the distinct affected Edge buckets.
+func (p *SnapshotEdgeResets[K]) Keys() iter.Seq[EdgeKey[K]] { return maps.Keys(p.changes) }
+
+// Sources returns the exact prior and selected Reset rows of one bucket.
+func (p *SnapshotEdgeResets[K]) Sources(key EdgeKey[K]) (Source, Source, bool) {
+	change, found := p.changes[key]
+	return change.before, change.after, found
 }
 
-// CompareGraphSourceAppendsOrReset accepts the existing protected append
-// shapes or one exact permanent Reset replacement. The caller certifies
-// protected native input. Candidate discovery uses only the append probe's
-// first changed row, so equal and append-only cuts do no second scan.
-func (r *Rows[K, V]) CompareGraphSourceAppendsOrReset(
+// CompareGraphSourceAppendsAndResets accepts protected appends and exact
+// replacements of permanent Reset Sources in disjoint buckets under one budget.
+// Each replacement must be live at the frozen Snapshot application instant.
+// The caller certifies protected native input. Only a first changed Edge
+// header opens the Reset comparison, so equal and append-only cuts do no second scan.
+func (r *Rows[K, V]) CompareGraphSourceAppendsAndResets(
 	ctx context.Context, staged, active GenerationRows, at time.Time,
-) (map[EdgeKey[K]]int, *SnapshotEdgeReset[K], bool, error) {
+) (map[EdgeKey[K]]int, *SnapshotEdgeResets[K], bool, error) {
 	if !snapshotResetCutsMatch(active, staged) {
 		return nil, nil, false, ctx.Err()
 	}
-	var key EdgeKey[K]
 	var candidate bool
 	counts, matched, err := r.compareWithGraphSourceAppends(staged.generation, at, nil, func(inserts *GraphSourceInsertions) (bool, error) {
 		return compareGraphRecordsWithChange(ctx, staged.domainRecords(ctx, graphDomain), active.domainRecords(ctx, graphDomain), inserts, nil,
-			func(next, previous tarp.Entry) {
-				key, candidate = r.changedSnapshotResetKey(next, previous)
+			func(next, previous tarp.Entry) (bool, error) {
+				_, candidate = r.changedSnapshotResetKey(next, previous)
+				return false, nil
 			})
 	})
 	if err != nil || matched || !candidate {
 		return counts, nil, matched, err
 	}
-	next, found, err := r.GetSource(staged.snapshot, staged.generation, key, SourceID{})
-	if err != nil || !found {
-		return nil, nil, false, err
+	counts, resets, err := r.compareSnapshotEdgeResets(ctx, active, staged, at)
+	return counts, resets, resets != nil, err
+}
+
+func (r *Rows[K, V]) compareSnapshotEdgeResets(
+	ctx context.Context, active, staged GenerationRows, at time.Time,
+) (map[EdgeKey[K]]int, *SnapshotEdgeResets[K], error) {
+	activeRows, stagedRows := make(map[string][]byte), make(map[string][]byte)
+	proof := &SnapshotEdgeResets[K]{changes: make(map[EdgeKey[K]]snapshotResetSources)}
+	var budget snapshotSourceProofBudget
+	addReset := func(next, previous tarp.Entry) (bool, error) {
+		if budget.count == MaxSnapshotSourceAppends {
+			return false, nil
+		}
+		key, candidate := r.changedSnapshotResetKey(next, previous)
+		if !candidate || key.Tail == key.Head {
+			return false, nil
+		}
+		if _, duplicate := proof.changes[key]; duplicate {
+			return false, nil
+		}
+		before, after, found, err := r.snapshotResetPreimages(ctx, active, staged, key, at)
+		if err != nil || !found {
+			return false, err
+		}
+		oldRows, err := r.snapshotResetRecords(active.generation, key, before)
+		if err != nil {
+			return false, err
+		}
+		newRows, err := r.snapshotResetRecords(staged.generation, key, after)
+		if err != nil {
+			return false, err
+		}
+		// Both Edge headers arrive before either Source family. Require
+		// their exact bytes now and consume the primary/order witnesses
+		// as the same raw comparison reaches them on each cut.
+		if !oldRows.matchesHeader(previous) || !newRows.matchesHeader(next) {
+			return false, nil
+		}
+		if !budget.reserve(oldRows.keyBytes() + newRows.keyBytes()) {
+			return false, nil
+		}
+		oldRows.expectSources(activeRows)
+		newRows.expectSources(stagedRows)
+		proof.changes[key] = snapshotResetSources{before, after}
+		return true, nil
 	}
-	before, matched, err := r.CompareSnapshotEdgeReset(ctx, active, staged, key, next)
-	if err != nil || !matched {
-		return nil, nil, false, err
+	counts, matched, err := r.compareWithGraphSourceAppendBudget(staged.generation, at, &budget, func(key EdgeKey[K], _ SourceEntry) bool {
+		_, reset := proof.changes[key]
+		return !reset
+	}, func(insertions *GraphSourceInsertions) (bool, error) {
+		return compareGraphRecordsWithChange(ctx,
+			withoutSnapshotEdgeRecords(staged.domainRecords(ctx, graphDomain), stagedRows),
+			withoutSnapshotEdgeRecords(active.domainRecords(ctx, graphDomain), activeRows), insertions, nil, addReset)
+	})
+	if err != nil || !matched || proof.Count() == 0 || len(activeRows)+len(stagedRows) != 0 {
+		return nil, nil, err
 	}
-	return nil, &SnapshotEdgeReset[K]{key: key, before: before, after: next}, true, nil
+	return counts, proof, nil
 }
 
 func (r *Rows[K, V]) changedSnapshotResetKey(next, previous tarp.Entry) (EdgeKey[K], bool) {
@@ -90,14 +155,14 @@ func (r *Rows[K, V]) CompareSnapshotEdgeReset(
 	if err := ctx.Err(); err != nil {
 		return Source{}, false, err
 	}
-	if !snapshotResetCutsMatch(active, staged) || key.Tail == key.Head || !isPermanentSnapshotReset(next) {
+	if !snapshotResetCutsMatch(active, staged) || key.Tail == key.Head || !next.Expiration.IsZero() || !isSnapshotResetSource(next) {
 		return Source{}, false, nil
 	}
-	previous, found, err := r.singleSnapshotReset(ctx, active, key)
+	previous, found, err := r.singleSnapshotReset(ctx, active, key, time.Time.IsZero)
 	if err != nil || !found || !previous.HLC.Less(next.HLC) {
 		return Source{}, false, err
 	}
-	selected, found, err := r.singleSnapshotReset(ctx, staged, key)
+	selected, found, err := r.singleSnapshotReset(ctx, staged, key, time.Time.IsZero)
 	if err != nil || !found || !selected.Equal(next) {
 		return Source{}, false, err
 	}
@@ -109,22 +174,34 @@ func (r *Rows[K, V]) CompareSnapshotEdgeReset(
 	if err != nil {
 		return Source{}, false, err
 	}
-	var keyBytes int
-	for _, records := range [...]map[string][]byte{oldRows, newRows} {
-		for raw := range records {
-			if len(raw) > MaxSnapshotSourceAppendKeyBytes-keyBytes {
-				return Source{}, false, nil
-			}
-			keyBytes += len(raw)
-		}
+	if oldRows.keyBytes()+newRows.keyBytes() > MaxSnapshotSourceAppendKeyBytes {
+		return Source{}, false, nil
 	}
+	oldExpected, newExpected := make(map[string][]byte, 3), make(map[string][]byte, 3)
+	oldExpected[string(oldRows.header.Key)] = oldRows.header.Value
+	newExpected[string(newRows.header.Key)] = newRows.header.Value
+	oldRows.expectSources(oldExpected)
+	newRows.expectSources(newExpected)
 	equal, err := compareGraphRecords(ctx,
-		withoutSnapshotEdgeRecords(staged.domainRecords(ctx, graphDomain), newRows),
-		withoutSnapshotEdgeRecords(active.domainRecords(ctx, graphDomain), oldRows), nil, nil)
-	return previous, equal && len(oldRows) == 0 && len(newRows) == 0, err
+		withoutSnapshotEdgeRecords(staged.domainRecords(ctx, graphDomain), newExpected),
+		withoutSnapshotEdgeRecords(active.domainRecords(ctx, graphDomain), oldExpected), nil, nil)
+	return previous, equal && len(oldExpected) == 0 && len(newExpected) == 0, err
 }
 
-func (r *Rows[K, V]) singleSnapshotReset(ctx context.Context, cut GenerationRows, key EdgeKey[K]) (Source, bool, error) {
+func (r *Rows[K, V]) snapshotResetPreimages(ctx context.Context, active, staged GenerationRows, key EdgeKey[K], at time.Time) (Source, Source, bool, error) {
+	before, found, err := r.singleSnapshotReset(ctx, active, key, time.Time.IsZero)
+	if err != nil || !found {
+		return Source{}, Source{}, false, err
+	}
+	after, found, err := r.singleSnapshotReset(ctx, staged, key, func(deadline time.Time) bool {
+		return cache.IsLiveAt(deadline, at)
+	})
+	return before, after, found && before.HLC.Less(after.HLC), err
+}
+
+func (r *Rows[K, V]) singleSnapshotReset(
+	ctx context.Context, cut GenerationRows, key EdgeKey[K], acceptDeadline func(time.Time) bool,
+) (Source, bool, error) {
 	header, present, err := r.GetEdge(cut.snapshot, cut.generation, key)
 	if err != nil || !present || header.LastOrdinal != 0 || header.HLC == (hlc.Timestamp{}) {
 		return Source{}, false, err
@@ -140,7 +217,8 @@ func (r *Rows[K, V]) singleSnapshotReset(ctx context.Context, cut GenerationRows
 		if err != nil {
 			return Source{}, false, err
 		}
-		if reset.HLC != (hlc.Timestamp{}) || !row.ID.IsReset() || row.Source.HLC != header.HLC || !isPermanentSnapshotReset(row.Source) {
+		if reset.HLC != (hlc.Timestamp{}) || !row.ID.IsReset() || row.Source.HLC != header.HLC ||
+			!acceptDeadline(row.Source.Expiration) || !isSnapshotResetSource(row.Source) {
 			return Source{}, false, nil
 		}
 		reset = row.Source
@@ -148,32 +226,49 @@ func (r *Rows[K, V]) singleSnapshotReset(ctx context.Context, cut GenerationRows
 	return reset, reset.HLC != (hlc.Timestamp{}), ctx.Err()
 }
 
-func isPermanentSnapshotReset(source Source) bool {
+func isSnapshotResetSource(source Source) bool {
 	weight := float64(source.Weight)
-	return source.HLC != (hlc.Timestamp{}) && source.Expiration.IsZero() && !source.DerivedAggregate &&
+	return source.HLC != (hlc.Timestamp{}) && !source.DerivedAggregate &&
 		weight != 0 && !math.IsNaN(weight) && !math.IsInf(weight, 0)
 }
 
-func (r *Rows[K, V]) snapshotResetRecords(generation uint64, key EdgeKey[K], source Source) (map[string][]byte, error) {
+type snapshotResetRecords struct {
+	header, primary, order tarp.Entry
+}
+
+func (r snapshotResetRecords) matchesHeader(header tarp.Entry) bool {
+	return bytes.Equal(r.header.Key, header.Key) && bytes.Equal(r.header.Value, header.Value)
+}
+
+func (r snapshotResetRecords) keyBytes() int {
+	return len(r.header.Key) + len(r.primary.Key) + len(r.order.Key)
+}
+
+func (r snapshotResetRecords) expectSources(expected map[string][]byte) {
+	expected[string(r.primary.Key)] = r.primary.Value
+	expected[string(r.order.Key)] = r.order.Value
+}
+
+func (r *Rows[K, V]) snapshotResetRecords(generation uint64, key EdgeKey[K], source Source) (snapshotResetRecords, error) {
 	header, err := r.edgeKey(generation, edgeFamily, key)
 	if err != nil {
-		return nil, err
+		return snapshotResetRecords{}, err
 	}
 	tuple, err := r.sourceTuple(generation, sourceFamily, key, SourceID{})
 	if err != nil {
-		return nil, err
+		return snapshotResetRecords{}, err
 	}
 	primary, err := sourceTupleCodec.Encode(tuple)
 	if err != nil {
-		return nil, err
+		return snapshotResetRecords{}, err
 	}
 	order, err := tuple.orderKey(source.HLC)
 	if err != nil {
-		return nil, err
+		return snapshotResetRecords{}, err
 	}
-	return map[string][]byte{
-		string(header):  encodeEdge(Edge{HLC: source.HLC}),
-		string(primary): encodeSource(source),
-		string(order):   nil,
+	return snapshotResetRecords{
+		header:  tarp.Entry{Key: header, Value: encodeEdge(Edge{HLC: source.HLC})},
+		primary: tarp.Entry{Key: primary, Value: encodeSource(source)},
+		order:   tarp.Entry{Key: order},
 	}, nil
 }

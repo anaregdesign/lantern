@@ -1,10 +1,14 @@
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from git_test_fixture import synchronous_git_maintenance
 from local_gate_plan import steps, affected_steps
 import local_gate_preflight as preflight
 import validation_scope as scope
@@ -107,6 +111,89 @@ class ValidationScopeTest(unittest.TestCase):
                 self.assertIn("go-test-cli", self.names(path))
         self.assertTrue(scope.affected({"server/internal/dataruntime/runtime.go": "M",
                                        ".github/scripts/windows_native.py": "M"})["full"])
+
+    def test_rust_macos_selection_uses_the_known_consumer_scope(self):
+        backend = {"server/internal/dataruntime/tarp_snapshot.go": "M", "core/graphstore/generation.go": "M"}
+        fixtures = dict.fromkeys(scope.RUST_MACOS_NONCONSUMERS, "M")
+        rust_docs = {"sdks/rust/RELEASING.md": "M"}
+        docs_only = scope.hosted(scope.affected(rust_docs), rust_docs)
+        self.assertFalse(docs_only["rust_required"])
+        self.assertFalse(docs_only["rust_macos_required"])
+        for paths in (backend, fixtures, backend | fixtures, backend | rust_docs,
+                      {"pb/graph/v1/graph.pb.go": "M"}, {"server/cmd/authfixture/main.go": "M"}):
+            with self.subTest(paths=paths):
+                impact = scope.affected(paths)
+                selected = scope.hosted(impact, paths)
+                self.assertTrue(selected["rust_required"])
+                self.assertFalse(selected["rust_macos_required"])
+                self.assertTrue(selected["go_required"])
+        # Known additions/deletions in the Rust inputs still need native
+        # coverage. An unreviewed shared fixture or workflow stays broad.
+        for path in (*scope.RUST_MACOS_WORKFLOWS, "sdks/rust/src/transport.rs", "sdks/rust/Cargo.lock",
+                     "sdks/rust/.cargo/config.toml", "sdks/rust/xtask/src/main.rs", "proto/graph/v1/graph.proto",
+                     "tests/integration/unmapped_test.go", "testbed/bench/unknown.sh", "unknown.file"):
+            for status in ("M", "A", "D"):
+                paths = fixtures | {path: status}
+                with self.subTest(path=path, status=status):
+                    selected = scope.hosted(scope.affected(paths), paths)
+                    self.assertTrue(selected["rust_macos_required"])
+                    self.assertTrue(selected["rust_required"])
+        for path in fixtures:
+            for status in ("A", "D", "R100"):
+                paths = backend | {path: status}
+                with self.subTest(path=path, status=status):
+                    self.assertTrue(scope.hosted(scope.affected(paths), paths)["rust_macos_required"])
+        self.assertTrue(scope.hosted(scope.full("unavailable range"), {})["rust_macos_required"])
+
+    def test_rust_macos_outputs_use_actual_pr_and_main_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            git("init", "-q")
+            synchronous_git_maintenance(root)
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.test")
+            for filename in ("core/graphstore/example.go", "tests/integration/receipt_gate_test.go"):
+                path = root / filename
+                path.parent.mkdir(parents=True)
+                path.write_text("package fixture\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            for path in root.glob("*/*/*.go"):
+                path.write_text("package fixture\n// backend changed\n")
+            git("commit", "-qam", "backend and exact fixture")
+            backend = git("rev-parse", "HEAD")
+            git("mv", "tests/integration/receipt_gate_test.go", "tests/integration/unknown_test.go")
+            git("commit", "-qm", "unknown fixture rename")
+            rename = git("rev-parse", "HEAD")
+            output, script = root / "outputs", Path(scope.__file__).resolve()
+
+            def classify(event, before, after, ref="refs/heads/main"):
+                output.unlink(missing_ok=True)
+                process = subprocess.run([sys.executable, "-B", str(script)], cwd=root, check=True,
+                                         capture_output=True, text=True, env={**os.environ,
+                                             "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref, "GITHUB_SHA": after,
+                                             "PR_BASE_SHA": before, "PR_HEAD_SHA": after, "PUSH_BEFORE_SHA": before,
+                                             "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": ""})
+                values = json.loads(process.stdout)
+                self.assertIn(f"rust_macos_required={str(values['rust_macos_required']).lower()}\n", output.read_text())
+                return values
+
+            for event in ("pull_request", "push"):
+                with self.subTest(event=event):
+                    selected = classify(event, base, backend)
+                    self.assertTrue(selected["full"])  # Existing Go/wire fallback still applies.
+                    self.assertTrue(selected["rust_required"])
+                    self.assertTrue(selected["windows_required"])
+                    self.assertFalse(selected["rust_macos_required"])
+                    self.assertTrue(classify(event, backend, rename)["rust_macos_required"])
+            self.assertTrue(classify("workflow_dispatch", base, backend)["rust_macos_required"])
+            self.assertTrue(classify("push", base, backend, "refs/tags/sdks/rust/v0.5.0")["rust_macos_required"])
+            self.assertTrue(classify("push", "0" * 40, backend)["rust_macos_required"])
 
     def test_unknown_policy_fixtures_and_bad_diffs_keep_full(self):
         self.assertEqual(scope.affected({"docs/oidc-operations.md": "M"})["families"], ["docs"])
