@@ -528,16 +528,22 @@ func (c *GraphCache[S, T]) appliedStoredVertexBeforeLocked(view *graphstore.Read
 	return before, nil
 }
 
-// OwnStoredLiveVertexPut binds a graph-applied singleton Put to a
-// committed floor-free lineage after a definite rejection. It replaces the
-// caller's applied value with its byte-identical immutable WAL value. The
-// exact accepted deadline may already have elapsed. The serving publisher
-// excludes other graph writes across this check.
-func (c *GraphCache[S, T]) OwnStoredLiveVertexPut(ctx context.Context, key S, stamp hlc.Timestamp, expiration time.Time, owned T, matches func(T) bool) (uint64, bool, error) {
+// OwnStoredLiveVertexPuts binds the final Graph-applied value for each key
+// to one committed floor-free lineage after a definite rejection. Exact
+// accepted deadlines may already have elapsed. The publisher serializes
+// Graph writes while the batch takes ownership of its immutable WAL values.
+func (c *GraphCache[S, T]) OwnStoredLiveVertexPuts(ctx context.Context, items []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool) (uint64, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.matchesStoredLiveVertexPutLocked(key, stamp, expiration, matches) {
+	if len(items) == 0 {
 		return 0, false, nil
+	}
+	for _, item := range items {
+		if !c.matchesStoredLiveVertexPutLocked(item.Key, stamp, item.Expiration, func(value T) bool {
+			return equal(item.Value, value)
+		}) {
+			return 0, false, nil
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
@@ -546,17 +552,31 @@ func (c *GraphCache[S, T]) OwnStoredLiveVertexPut(ctx context.Context, key S, st
 	if err != nil {
 		return 0, false, c.storage.fence(err)
 	}
-	before, readErr := c.storage.readStoredVertexBefore(view.Snapshot, view.Generation, key)
+	eligible := true
+	var readErr error
+	for _, item := range items {
+		var before storedVertexBefore
+		before, readErr = c.storage.readStoredVertexBefore(view.Snapshot, view.Generation, item.Key)
+		if readErr != nil || ctx.Err() != nil {
+			break
+		}
+		if before.hasFloors() || before.present && !before.meta.HLC.Less(stamp) {
+			eligible = false
+			break
+		}
+	}
 	if err := errors.Join(readErr, view.Close()); err != nil {
 		return 0, false, c.storage.fence(err)
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
 	}
-	if before.hasFloors() || before.present && !before.meta.HLC.Less(stamp) {
+	if !eligible {
 		return 0, false, nil
 	}
-	c.vertices.PutWithExpiration(key, owned, expiration)
+	for _, item := range items {
+		c.vertices.PutWithExpiration(item.Key, item.Value, item.Expiration)
+	}
 	return view.Lineage(), true, nil
 }
 

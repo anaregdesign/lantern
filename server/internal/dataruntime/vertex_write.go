@@ -413,40 +413,46 @@ func (o storedVertexEffect) matches(value *pb.Vertex) bool {
 	return graphstorage.EqualVertexBytes(o.vertex, value)
 }
 
-func singletonVertexPutPayload(m *pb.Mutation) *pb.Vertex {
-	var vertex *pb.Vertex
-	switch op := m.GetOp().GetOp().(type) {
-	case *pb.MutationOp_PutVertex:
-		vertex = op.PutVertex.GetVertex()
-	case *pb.MutationOp_PutVertices:
-		if vertices := op.PutVertices.GetVertices(); len(vertices) == 1 {
-			vertex = vertices[0]
-		}
-	case *pb.MutationOp_ReplicatedPutVertices:
-		if entries := op.ReplicatedPutVertices.GetEntries(); len(entries) == 1 {
-			vertex = entries[0].GetLive()
-		}
-	}
-	return vertex
-}
-
 func (s *Executor) bindRejectedLocalVertexPut(ctx context.Context, effect *graphPutEffectEnvelope) error {
-	vertex := singletonVertexPutPayload(effect.Mutation)
-	if vertex == nil {
+	entries := effect.Mutation.GetOp().GetReplicatedPutVertices().GetEntries()
+	if len(entries) == 0 {
 		return nil
 	}
-	stamp := hlcFromProto(effect.Mutation.GetHlc())
-	expiration := prototime.Expiration(vertex.GetExpiration())
-	lineage, eligible, err := s.runtime.graph.OwnStoredLiveVertexPut(ctx, vertex.GetKey(), stamp, expiration, vertex, func(value *pb.Vertex) bool {
-		return graphstorage.EqualVertexBytes(vertex, value)
-	})
-	if eligible {
-		if len(effect.Accepted) != 1 || effect.Accepted[0] != (graphPutAcceptedEffect{Kind: graphPutEffectLive}) {
-			panic("dataruntime: invalid accepted live Vertex Put")
-		}
-		effect.ownedVertices = &storedVertexEffects{stamp: stamp, lineage: lineage, items: []storedVertexEffect{{key: vertex.GetKey(), vertex: vertex, expiration: expiration}}}
+	if len(entries) != len(effect.Accepted) {
+		return errors.New("local Vertex WAL has misaligned accepted effects")
 	}
-	return err
+	items := make([]graphcache.VertexItem[string, *pb.Vertex], 0, len(entries))
+	index := make(map[string]int, len(entries))
+	for i, entry := range entries {
+		vertex := entry.GetLive()
+		if vertex == nil {
+			// The scoped live writer leaves mixed or terminal effects to the
+			// original staged repair path.
+			return nil
+		}
+		if effect.Accepted[i] != (graphPutAcceptedEffect{Index: uint32(i), Kind: graphPutEffectLive}) {
+			return errors.New("invalid accepted local live Vertex Put effect")
+		}
+		key := vertex.GetKey()
+		item := graphcache.VertexItem[string, *pb.Vertex]{Key: key, Value: vertex, Expiration: prototime.Expiration(vertex.GetExpiration())}
+		if slot, exists := index[key]; exists {
+			items[slot] = item
+		} else {
+			index[key] = len(items)
+			items = append(items, item)
+		}
+	}
+	stamp := hlcFromProto(effect.Mutation.GetHlc())
+	lineage, eligible, err := s.runtime.graph.OwnStoredLiveVertexPuts(ctx, items, stamp, graphstorage.EqualVertexBytes)
+	if err != nil || !eligible {
+		return err
+	}
+	owner := &storedVertexEffects{stamp: stamp, lineage: lineage, items: make([]storedVertexEffect, len(items))}
+	for i, item := range items {
+		owner.items[i] = storedVertexEffect{key: item.Key, vertex: item.Value, expiration: item.Expiration}
+	}
+	effect.ownedVertices = owner
+	return nil
 }
 
 func ownedVertexEffect(op mutationlog.MutationOp) *storedVertexEffects {
