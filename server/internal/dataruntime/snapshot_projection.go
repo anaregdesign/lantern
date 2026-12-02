@@ -133,10 +133,10 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 	var err error
 	switch p.method {
 	case snapshotProjectionDetached:
-		if runtime.ReceiptsEnabled() {
-			stage, err = runtime.graph.BeginWholeStateInstall(p.candidate)
+		if !runtime.ReceiptsEnabled() || p.candidate.StorageBoundTo(p.target.Database()) {
+			stage, err = runtime.graph.BeginRestoredStorageGenerationInstall(p.candidate, p.target)
 		} else {
-			stage, err = runtime.graph.BeginGraphOnlyStorageGenerationInstall(p.candidate, p.target)
+			stage, err = runtime.graph.BeginWholeStateInstall(p.candidate)
 		}
 	case snapshotProjectionEquivalent:
 		stage, err = runtime.graph.BeginEquivalentStorageGenerationInstall(p.candidate, p.coldBase)

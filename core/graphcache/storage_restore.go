@@ -147,6 +147,31 @@ func (c *GraphCache[S, T]) RestoreStagedStorage(ctx context.Context, rows *graph
 	})
 }
 
+// RestoreReceiptStorageSnapshotCandidate builds the private Receipt projection
+// from its staged rows at the application sample used by the native decoder.
+// Receipt recovery normalizes expired storage and does not retain empty Edges.
+func (c *GraphCache[S, T]) RestoreReceiptStorageSnapshotCandidate(
+	ctx context.Context, candidate *GraphCache[S, T], rows *graphstore.Rows[S, T], target *graphstore.Generation, at time.Time,
+) error {
+	if candidate == nil || candidate == c || at.IsZero() {
+		return graphstore.ErrGenerationChanged
+	}
+	c.mu.RLock()
+	mode := c.storage.vertexOmissionPolicy()
+	c.mu.RUnlock()
+	if mode.sparse() && !candidate.supportsSparseStorageRestore() {
+		return errors.New("graphcache: sparse recovery requires storage-backed query projections")
+	}
+	return candidate.restoreStagedStorage(ctx, rows, target, func(recovery graphstore.RecoveryRows[S, T]) error {
+		if err := candidate.restoreStorageLocked(ctx, recovery, at, mode); err != nil {
+			return err
+		}
+		candidate.storage.omitsPermanentIsolatedVertices = mode.sparse()
+		candidate.storage.omitsFiniteIsolatedVertices = mode.finite()
+		return nil
+	})
+}
+
 // PrepareGraphOnlyStorageSnapshotCandidate restores the exact hidden cut with
 // the receiver's projection policy. A local Search limit can leave the detached
 // index incomplete; a graph or storage error rejects the whole candidate.

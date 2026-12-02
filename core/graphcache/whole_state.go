@@ -27,10 +27,11 @@ type WholeStateInstall[S comparable, T any] struct {
 }
 
 type graphCacheWholeState[S comparable, T any] struct {
-	vertices    *cache.Cache[S, T]
-	vertexCount int
-	edges       *edgeCache[S]
-	dict        *dictionary[S]
+	vertices               *cache.Cache[S, T]
+	vertexCount            int
+	largeVertexDescriptors map[S]struct{}
+	edges                  *edgeCache[S]
+	dict                   *dictionary[S]
 
 	prefixIndex *radix
 	headByTail  map[vertexID]*headIndex
@@ -81,10 +82,10 @@ func (c *GraphCache[S, T]) BeginWholeStateInstall(candidate *GraphCache[S, T]) (
 	return c.beginWholeStateInstall(candidate, nil, nil)
 }
 
-// BeginGraphOnlyStorageGenerationInstall stages a detached projection built
+// BeginRestoredStorageGenerationInstall stages a detached projection built
 // from the same hidden generation the caller is about to select. Omitted
 // descriptors require the agreed storage policy and the durable selector.
-func (c *GraphCache[S, T]) BeginGraphOnlyStorageGenerationInstall(candidate *GraphCache[S, T], target *graphstore.Generation) (*WholeStateInstall[S, T], error) {
+func (c *GraphCache[S, T]) BeginRestoredStorageGenerationInstall(candidate *GraphCache[S, T], target *graphstore.Generation) (*WholeStateInstall[S, T], error) {
 	if target == nil {
 		return nil, graphstore.ErrGenerationChanged
 	}
@@ -458,11 +459,16 @@ func (state *graphCacheWholeState[S, T]) preserveLifetimeLocked(c *GraphCache[S,
 }
 
 func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
+	var largeVertices map[S]struct{}
+	if c.storage != nil {
+		largeVertices = c.storage.largeVertexDescriptors
+	}
 	return graphCacheWholeState[S, T]{
-		vertices:    c.vertices,
-		vertexCount: c.vertexCountLocked(),
-		edges:       c.edges,
-		dict:        c.dict,
+		vertices:               c.vertices,
+		vertexCount:            c.vertexCountLocked(),
+		largeVertexDescriptors: largeVertices,
+		edges:                  c.edges,
+		dict:                   c.dict,
 
 		prefixIndex:   c.prefixIndex,
 		headByTail:    c.headByTail,
@@ -508,6 +514,7 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.vertices = state.vertices
 	if c.storage != nil {
 		c.storage.vertexCount = state.vertexCount
+		c.storage.largeVertexDescriptors = state.largeVertexDescriptors
 	}
 	c.edges = state.edges
 	c.dict = state.dict

@@ -806,7 +806,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 			}
 		}
 		if plannedGraph == nil {
-			if err := graph.RestoreStagedStorage(ctx, rows, target, at); err != nil {
+			if err := s.runtime.graph.RestoreReceiptStorageSnapshotCandidate(ctx, graph, rows, target, at); err != nil {
 				return nil, err
 			}
 			if !graph.StorageBoundTo(target.Database()) {

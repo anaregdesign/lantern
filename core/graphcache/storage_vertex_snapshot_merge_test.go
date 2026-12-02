@@ -409,7 +409,7 @@ func TestVertexGraphSnapshotExpiryWatermarkCountsOnlyReclaimedRows(t *testing.T)
 			if err != nil || searchErr != nil {
 				t.Fatalf("detached candidate = %v/%v", searchErr, err)
 			}
-			stage, err := live.BeginGraphOnlyStorageGenerationInstall(candidate, target)
+			stage, err := live.BeginRestoredStorageGenerationInstall(candidate, target)
 			if err != nil {
 				t.Fatal(err)
 			}
