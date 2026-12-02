@@ -97,12 +97,32 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, replacement *graphstore.GraphVertexReplacement[S],
 	appends *SnapshotAddedSourceReuse[S, T],
 ) (*WholeStateInstall[S, T], error) {
-	if base == nil || !base.reuseVertexReplacementDescriptors || replacement == nil {
-		return nil, errors.New("graphcache: missing certified cold Vertex replacement base")
-	}
 	var folds *snapshotSourceFoldReuse[S, T]
 	if appends != nil {
 		folds = &appends.snapshotSourceFoldReuse
+	}
+	return c.beginVertexReplacementStorageGenerationInstall(candidate, base, replacement, folds)
+}
+
+// BeginVertexReplacementStorageGenerationInstallWithEdgeReset stages one
+// certified set of isolated Vertex edits and optional disjoint Source folds
+// along with existing Edge Reset replacements under the same selector.
+func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstallWithEdgeReset(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, replacement *graphstore.GraphVertexReplacement[S],
+	reset *SnapshotEdgeResetReuse[S, T],
+) (*WholeStateInstall[S, T], error) {
+	if reset == nil || reset.snapshotSourceFoldReuse == nil {
+		return nil, errors.New("graphcache: missing certified Edge Reset")
+	}
+	return c.beginVertexReplacementStorageGenerationInstall(candidate, base, replacement, reset.snapshotSourceFoldReuse)
+}
+
+func (c *GraphCache[S, T]) beginVertexReplacementStorageGenerationInstall(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, replacement *graphstore.GraphVertexReplacement[S],
+	folds *snapshotSourceFoldReuse[S, T],
+) (*WholeStateInstall[S, T], error) {
+	if base == nil || !base.reuseVertexReplacementDescriptors || replacement == nil {
+		return nil, errors.New("graphcache: missing certified cold Vertex replacement base")
 	}
 	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, folds)
 	if err != nil {

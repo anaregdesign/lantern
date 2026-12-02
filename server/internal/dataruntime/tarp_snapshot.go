@@ -761,9 +761,12 @@ func (s *Executor) reusableReceiptGraph(
 				if err != nil {
 					return s.snapshotShapeProbeError(ctx, err)
 				}
-				if edgeInsertion != nil {
+				switch {
+				case edgeInsertion != nil:
 					counts = edgeInsertion.ExistingSourceAppends()
-				} else {
+				case verifiedNative:
+					counts, vertexReplacement, resets, err = rows.CompareGraphVertexReplacementWithSourceAppendsAndResets(ctx, active.Rows(), staged, at)
+				default:
 					counts, vertexReplacement, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, at)
 				}
 			} else {
@@ -800,6 +803,9 @@ func (s *Executor) reusableReceiptGraph(
 				return err
 			}
 			reuse.method = snapshotProjectionReceiptReset
+			if vertexReplacement != nil {
+				reuse.method = snapshotProjectionReceiptVertexReset
+			}
 		case edgeInsertion != nil:
 			reuse.method = snapshotProjectionEdgeInsertion
 		case vertexReplacement != nil:

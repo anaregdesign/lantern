@@ -335,3 +335,105 @@ func TestCompareGraphVertexReplacementDescriptorLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestCompareGraphVertexReplacementWithSourceAppendsAndResets(t *testing.T) {
+	ctx := t.Context()
+	at := time.Unix(100, 0).UTC()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	before := Source{HLC: hlc.Timestamp{WallNs: 4}, Weight: 3}
+	after := Source{HLC: hlc.Timestamp{WallNs: 5}, Weight: -7, Expiration: at.Add(time.Nanosecond)}
+	for _, test := range []struct {
+		name                           string
+		incident, overflow, staleOrder bool
+	}{
+		{name: "disjoint renewal and insertion"},
+		{name: "incident clock-only replacement", incident: true},
+		{name: "clock-only changes exceed budget", overflow: true},
+		{name: "unproved obsolete source order", staleOrder: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			write := func(gen uint64, w Writer, selected bool) error {
+				reset, head, isolated := before, before.HLC, Vertex[string]{Value: "previous", HLC: before.HLC}
+				if selected {
+					reset, isolated = after, Vertex[string]{Value: "selected", HLC: after.HLC, Expiration: at.Add(time.Minute)}
+					if test.incident {
+						head = after.HLC
+					}
+					if err := rows.PutVertex(w, gen, "added", Vertex[string]{Value: "new", HLC: after.HLC}); err != nil {
+						return err
+					}
+				}
+				if test.overflow {
+					clock := before.HLC
+					if selected {
+						clock = after.HLC
+					}
+					for i := 0; i <= maxSnapshotVertexDescriptorChanges; i++ {
+						if err := rows.PutVertex(w, gen, fmt.Sprintf("cold/%04d", i), Vertex[string]{Value: "same", HLC: clock}); err != nil {
+							return err
+						}
+					}
+				}
+				return errors.Join(
+					rows.PutVertex(w, gen, "tail", Vertex[string]{Value: "tail", HLC: before.HLC}),
+					rows.PutVertex(w, gen, "head", Vertex[string]{Value: "head", HLC: head}),
+					rows.PutVertex(w, gen, "isolated", isolated),
+					rows.PutEdge(w, gen, key, Edge{HLC: reset.HLC}),
+					rows.ReplaceSource(w, gen, key, SourceID{}, nil, &reset),
+					rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
+				)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error { return write(gen, w, false) }); err != nil {
+				t.Fatal(err)
+			}
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				if err := write(gen, w, true); err != nil || !test.staleOrder {
+					return err
+				}
+				src, err := rows.sourceTuple(gen, sourceFamily, key, SourceID{})
+				if err != nil {
+					return err
+				}
+				stale, err := src.orderKey(before.HLC)
+				if err != nil {
+					return err
+				}
+				w.Put(stale, nil)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
+				counts, vertices, resets, err := rows.CompareGraphVertexReplacementWithSourceAppendsAndResets(ctx, active.Rows(), staged, at)
+				want := !test.incident && !test.overflow && !test.staleOrder
+				if (vertices != nil) != want || (resets != nil) != want || len(counts) != 0 || err != nil {
+					t.Fatalf("mixed proof = %+v / %+v / %v / %v, want reuse=%v", vertices, resets, counts, err, want)
+				}
+				if want {
+					oldReset, newReset, found := resets.Sources(key)
+					if !found || !oldReset.Equal(before) || !newReset.Equal(after) || len(vertices.expirations) != 1 ||
+						vertices.expirations[0].Key != "isolated" || len(vertices.insertions) != 1 || vertices.insertions[0].Key != "added" {
+						t.Fatalf("mixed proof changed a raw Reset or Vertex witness: %+v / %+v", vertices, resets)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
