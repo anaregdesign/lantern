@@ -14,7 +14,6 @@ import (
 func TestOperationalPolicyNativeMixedLogHistoryUpdatesAndRestart(t *testing.T) {
 	n, owners, _ := authorityTestCompositeMembers(t, 1, 1, nil)
 	public := &CurrentAuthority{origin: owners[1]}
-	ctx := s3aTestContext(t)
 	if err := public.BindLogPolicyRuntime(newLogPolicyRuntimeTestOwner()); err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +34,7 @@ func TestOperationalPolicyNativeMixedLogHistoryUpdatesAndRestart(t *testing.T) {
 			t.Fatal("adoption lost original or support proof")
 		}
 		serial, count := k.originSerial, k.p.count
-		found, err := public.Lookup(ctx, public.Profile(), original.handoff.id, original.handoff.operation.digest)
+		found, err := public.Lookup(s3aTestContext(t), public.Profile(), original.handoff.id, original.handoff.operation.digest)
 		if err != nil || found.Progress != CurrentApplied || found.Original != first.Original || k.originSerial != serial || k.p.count != count {
 			t.Fatal("lookup reminted original or changed history", err)
 		}
@@ -130,7 +129,9 @@ func TestOperationalPolicyNativePartialPreparationCannotUseReserveOrBlockRevocat
 		t.Fatal("operational original blocked revocation")
 	}
 	serial := n.nodes[1].kernel.originSerial
-	rejected, err := public.Lookup(ctx, review.Profile, review.ID, review.Operation.Digest())
+	// Revocation uses its own admission and operation budget. The following
+	// lookup is an independent request and gets its own bounded context too.
+	rejected, err := public.Lookup(s3aTestContext(t), review.Profile, review.ID, review.Operation.Digest())
 	if err != nil || rejected.Progress != CurrentApplied || rejected.Original == nil || rejected.Original.Disposition() != S1RejectedCAS || n.nodes[1].kernel.originSerial != serial {
 		t.Fatal("stale intent did not settle without remint", err)
 	}
