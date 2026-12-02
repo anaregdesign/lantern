@@ -289,7 +289,9 @@ def classify_revisions(root, base, head, *, ignore_modified=()):
 
 
 def rust_macos_required(result, changes):
-    if any(path.startswith(("sdks/rust/", "proto/")) or path in RUST_MACOS_WORKFLOWS for path in changes):
+    if any(path in RUST_MACOS_WORKFLOWS or
+           (path.startswith(("sdks/rust/", "proto/")) and not ci_docs.is_document(path))
+           for path in changes):
         return True
     if not result["full"]:
         return False

@@ -115,7 +115,11 @@ class ValidationScopeTest(unittest.TestCase):
     def test_rust_macos_selection_uses_the_known_consumer_scope(self):
         backend = {"server/internal/dataruntime/tarp_snapshot.go": "M", "core/graphstore/generation.go": "M"}
         fixtures = dict.fromkeys(scope.RUST_MACOS_NONCONSUMERS, "M")
-        for paths in (backend, fixtures, backend | fixtures,
+        rust_docs = {"sdks/rust/RELEASING.md": "M"}
+        docs_only = scope.hosted(scope.affected(rust_docs), rust_docs)
+        self.assertFalse(docs_only["rust_required"])
+        self.assertFalse(docs_only["rust_macos_required"])
+        for paths in (backend, fixtures, backend | fixtures, backend | rust_docs,
                       {"pb/graph/v1/graph.pb.go": "M"}, {"server/cmd/authfixture/main.go": "M"}):
             with self.subTest(paths=paths):
                 impact = scope.affected(paths)
