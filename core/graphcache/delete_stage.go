@@ -348,7 +348,9 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	u := &s.undo
 	u.oldEdgeCount = c.edges.edgeCount
 	u.tailMaps = make(map[vertexID]map[vertexID]*weight)
-	u.df = make(map[vertexID]stagedValue[int])
+	if c.edges.df != nil {
+		u.df = make(map[vertexID]stagedValue[int])
+	}
 	u.headIndexes = make(map[vertexID]*headIndex)
 	u.dictRefs = make(map[vertexID]stagedDictRef[S])
 	u.tombstoneMap = c.edgeTombstones
@@ -378,9 +380,11 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 			continue
 		}
 		u.tailMaps[plan.tailID] = c.edges.tf[plan.tailID]
-		if _, seen := u.df[plan.headID]; !seen {
-			count, present := c.edges.df[plan.headID]
-			u.df[plan.headID] = stagedValue[int]{count, present}
+		if u.df != nil {
+			if _, seen := u.df[plan.headID]; !seen {
+				count, present := c.edges.df[plan.headID]
+				u.df[plan.headID] = stagedValue[int]{count, present}
+			}
 		}
 		if c.headByTail != nil {
 			u.headIndexes[plan.tailID] = c.headByTail[plan.tailID]

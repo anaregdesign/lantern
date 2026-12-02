@@ -165,7 +165,9 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 	}()
 	c := s.cache
 	s.edgeCount = c.edges.edgeCount
-	s.dfBefore = make(map[vertexID]stagedValue[int])
+	if c.edges.df != nil {
+		s.dfBefore = make(map[vertexID]stagedValue[int])
+	}
 	for _, plan := range s.plans {
 		if plan.before != nil {
 			c.edges.mu.Lock()
@@ -176,10 +178,7 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 
 		plan.tailID = c.dict.intern(plan.key.Tail)
 		plan.headID = c.dict.intern(plan.key.Head)
-		if _, ok := s.dfBefore[plan.headID]; !ok {
-			count, present := c.edges.df[plan.headID]
-			s.dfBefore[plan.headID] = stagedValue[int]{value: count, set: present}
-		}
+		s.captureIncomingBefore(plan.headID)
 		c.edges.mu.Lock()
 		heads := c.edges.tf[plan.tailID]
 		if heads == nil {
@@ -191,13 +190,23 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 			panic("graphcache: staged Add edge bucket drift")
 		}
 		heads[plan.headID] = plan.after
-		c.edges.df[plan.headID]++
+		c.edges.noteIncomingEdgeLocked(plan.headID)
 		c.edges.edgeCount++
 		c.edges.mu.Unlock()
 		plan.created = true
 		c.onEdgeAddedLocked(true, plan.tailID, plan.headID, plan.key.Head)
 	}
 	complete = true
+}
+
+func (s *stagedEdgeAdd[S, T]) captureIncomingBefore(head vertexID) {
+	if s.dfBefore == nil {
+		return
+	}
+	if _, captured := s.dfBefore[head]; !captured {
+		count, present := s.cache.edges.df[head]
+		s.dfBefore[head] = stagedValue[int]{value: count, set: present}
+	}
 }
 
 // applyOnlyEdgesLocked is used after the composite has applied its one union

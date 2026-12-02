@@ -30,10 +30,9 @@ const freedRefcount = ^uint32(0)
 //
 // Concurrency (#837): the RWMutex protects the STRUCTURE — the forward map,
 // the reverse/refcount slice headers, and the freelist. Refcounts themselves
-// are mutated with atomics, so the hot pin/release cycle used by every
-// lock-free point read (GetWeight / GetEdgeDetail) and every hot-edge
-// additive write runs under the READ lock and no longer serializes the
-// whole process on a single exclusive mutex:
+// are mutated with atomics. Standalone point reads and hot Edge Adds pin
+// their endpoints under the READ lock. Durable lookups use the Edge map
+// lock so the dictionary counts only retained endpoints:
 //
 //   - pinBoth / acquire: RLock + CAS-increment-from-nonzero. Observing 0 or
 //     freedRefcount means a concurrent release is freeing the id — the pin
@@ -62,7 +61,7 @@ type dictionary[S comparable] struct {
 	reverse  []S
 	refcount []uint32
 	free     []vertexID
-	edgeOnly bool // Set before restoring storage into a fresh graph.
+	edgeOnly bool // Durable dictionaries own only retained Edge endpoints.
 }
 
 // newDictionary returns an empty dictionary. Capacity hints can be added
@@ -113,6 +112,9 @@ func (d *dictionary[S]) internLocked(key S) vertexID {
 // caller the first reference), and the only legitimate use for acquire is
 // to add a second reference to an id the caller already holds.
 func (d *dictionary[S]) acquire(id vertexID) {
+	if d.edgeOnly {
+		panic("dictionary: cannot acquire a transient Edge reference")
+	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
@@ -199,6 +201,9 @@ func (d *dictionary[S]) lookupBoth(a, b S) (idA, idB vertexID, okA, okB bool) {
 // A self-pin (a == b) bumps the single shared id twice and the release
 // drops it twice, preserving the refcount invariant.
 func (d *dictionary[S]) pinBoth(a, b S) (idA, idB vertexID, release func(), ok bool) {
+	if d.edgeOnly {
+		panic("dictionary: cannot pin a durable Edge endpoint")
+	}
 	d.mu.RLock()
 	idA, okA := d.forward[a]
 	idB, okB := d.forward[b]
@@ -222,6 +227,18 @@ func (d *dictionary[S]) pinBoth(a, b S) (idA, idB vertexID, release func(), ok b
 		d.release(idA)
 		d.release(idB)
 	}, true
+}
+
+// endpointReferences counts retained Edge incidences, including two for a
+// self-loop. The graph read lock excludes pending topology edits.
+func (d *dictionary[S]) endpointReferences(id vertexID) uint32 {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	refs := atomic.LoadUint32(&d.refcount[id])
+	if !d.edgeOnly || refs == 0 || refs == freedRefcount {
+		panic("dictionary: invalid durable Edge endpoint references")
+	}
+	return refs
 }
 
 // resolve returns the key for id. It returns the zero value of S and

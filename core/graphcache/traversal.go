@@ -154,7 +154,7 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 	// We deliberately do NOT clone the entire edge table here: with c.mu
 	// held read-locked, no writer can mutate c.edges.tf, so the per-tail
 	// edgeCache.headsOf / docFreq accessors are safe to call directly.
-	// This turns the per-call cost from O(V+E) (snapshotTF + snapshotDF)
+	// This turns the per-call cost from O(V+E) (materializing graph snapshots)
 	// into O(sum of degrees of visited tails).
 
 	// BM25 corpus statistics are read once here (O(1), and only for the

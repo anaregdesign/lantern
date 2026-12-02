@@ -240,7 +240,7 @@ func (c *GraphCache[S, T]) installRecoveredBucket(key graphstore.EdgeKey[S], buc
 	}
 	heads[head] = bucket
 	c.edges.edgeCount++
-	c.edges.df[head]++
+	c.edges.noteIncomingEdgeLocked(head)
 	c.onEdgeAddedLocked(true, tail, head, canonical.Head)
 	c.updateEdgeWatermarkUsageLocked(canonical, hlc.Timestamp{}, bucket.lastPutTimestamp())
 	return graphstore.EdgeKey[S](canonical)

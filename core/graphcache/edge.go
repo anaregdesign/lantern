@@ -536,7 +536,7 @@ type edgeCache[S comparable] struct {
 	defaultTTL time.Duration
 	dict       *dictionary[S]
 	tf         map[vertexID]map[vertexID]*weight
-	df         map[vertexID]int
+	df         map[vertexID]int // RAM only. Durable DF uses endpoint references.
 	// edgeCount tracks the number of (tail, head) buckets held in tf,
 	// incremented at every bucket creation and decremented in deleteLocked
 	// (#838). It makes count() and corpusStats O(1) instead of an O(#tails)
@@ -614,44 +614,45 @@ func (c *edgeCache[S]) liveSumAt(tail, head S, now time.Time) float32 {
 	return sum
 }
 
-// getDetailAt returns the current weight and the latest contribution
-// expiration, so callers can surface the edge's effective deadline.
-//
-// getDetailAt is a point read that does NOT require the caller to hold
-// GraphCache.mu: it pins both endpoint ids (pinBoth) so a concurrent
-// delete/recreate cannot recycle an endpoint id to a different key between
-// resolution and the bucket lookup (the ABA hazard), and it reads the edge
-// map under the edgeCache's own RLock. The returned *weight pointer stays
-// valid even if a concurrent delete detaches it from c.tf — snapshot() takes
-// the weight's own mutex — so the read observes a consistent pre- or
-// post-delete value, matching the existing racy point-read contract.
+// bucketByKeysLocked resolves the requested keys before reading tf. Holding
+// the Edge map lock excludes removal of the references owned by its buckets.
+// The returned weight pointer remains valid after the caller unlocks.
+func (c *edgeCache[S]) bucketByKeysLocked(tail, head S) *weight {
+	tailID, headID, tailFound, headFound := c.dict.lookupBoth(tail, head)
+	if !tailFound || !headFound {
+		return nil
+	}
+	return c.tf[tailID][headID]
+}
+
+// getDetailAt returns a consistent pre- or post-delete weight. RAM point
+// reads pin IDs across lookup; durable point reads resolve both keys under
+// the Edge map lock so dictionary references remain structural counts.
 func (c *edgeCache[S]) getDetailAt(tail, head S, now time.Time) (float32, time.Time, bool) {
 	if c.dict == nil {
 		return 0, time.Time{}, false
 	}
-	tailID, headID, release, ok := c.dict.pinBoth(tail, head)
-	if !ok {
-		return 0, time.Time{}, false
-	}
-	defer release()
-
-	c.mu.RLock()
-	heads, ok := c.tf[tailID]
-	if !ok {
+	var bucket *weight
+	if c.dict.edgeOnly {
+		c.mu.RLock()
+		bucket = c.bucketByKeysLocked(tail, head)
 		c.mu.RUnlock()
+	} else {
+		tailID, headID, release, ok := c.dict.pinBoth(tail, head)
+		if !ok {
+			return 0, time.Time{}, false
+		}
+		defer release()
+		c.mu.RLock()
+		bucket = c.tf[tailID][headID]
+		c.mu.RUnlock()
+	}
+	if bucket == nil {
 		return 0, time.Time{}, false
 	}
-	w, ok := heads[headID]
-	c.mu.RUnlock()
-	if !ok {
-		return 0, time.Time{}, false
-	}
-
-	sum, latest, nonZero := w.snapshotAt(now)
+	sum, latest, nonZero := bucket.snapshotAt(now)
 	if !nonZero {
-		// The edge has fully decayed. Leave physical reclamation to the
-		// next GC tick (edges.flush) so the read path stays allocation
-		// free and avoids spawning a goroutine per hot-path read.
+		// Physical reclamation belongs to the next GC tick.
 		return 0, time.Time{}, false
 	}
 	return sum, latest, true
@@ -675,10 +676,24 @@ func (c *edgeCache[S]) headsOf(tail S) (map[vertexID]*weight, bool) {
 	return heads, ok
 }
 
-// docFreq returns df[head] without locking the edgeCache. Same lock
-// contract as headsOf: caller must hold the surrounding GraphCache.mu.
+// docFreq returns the number of structurally retained incoming Edges. The
+// graph read lock stabilizes both outgoing adjacency and endpoint ownership.
 func (c *edgeCache[S]) docFreq(head vertexID) int {
-	return c.df[head]
+	if c.df != nil {
+		return c.df[head]
+	}
+	refs := uint64(c.dict.endpointReferences(head))
+	outgoing := uint64(len(c.tf[head]))
+	if refs < outgoing {
+		panic("graphcache: Edge endpoint references below outgoing degree")
+	}
+	return int(refs - outgoing)
+}
+
+func (c *edgeCache[S]) noteIncomingEdgeLocked(head vertexID) {
+	if c.df != nil {
+		c.df[head]++
+	}
 }
 
 // corpusStats returns the number of tails (documents) and the total number
@@ -757,21 +772,6 @@ func (c *edgeCache[S]) rangeBuckets(fn func(tail, head S, w *weight) bool) {
 			}
 		}
 	}
-}
-
-func (c *edgeCache[S]) snapshotDF() map[S]int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	out := make(map[S]int, len(c.df))
-	for id, n := range c.df {
-		key, ok := c.resolve(id)
-		if !ok {
-			continue
-		}
-		out[key] = n
-	}
-	return out
 }
 
 // resolve is a tiny wrapper so the lookupless tests (no dict) degrade
@@ -867,7 +867,7 @@ func (c *edgeCache[S]) addWithExpirationContribHLCAt(tail, head S, w float32, ex
 	if !existed {
 		edge = newWeight()
 		heads[headID] = edge
-		c.df[headID]++
+		c.noteIncomingEdgeLocked(headID)
 		c.edgeCount++
 		created = true
 	} else if c.dict != nil {
@@ -942,7 +942,7 @@ func (c *edgeCache[S]) putWithExpiration(tail, head S, w float32, expiration tim
 	if !existed {
 		edge = newWeight()
 		heads[headID] = edge
-		c.df[headID]++
+		c.noteIncomingEdgeLocked(headID)
 		c.edgeCount++
 		created = true
 	} else if c.dict != nil {
@@ -978,6 +978,22 @@ func (c *edgeCache[S]) addExistingContribByIDAt(tailID, headID vertexID, w float
 	}
 	edge, eok := heads[headID]
 	if !eok {
+		return false, 0, false
+	}
+	applied, effective = edge.addWithExpirationContribAt(w, expiration, contribID, now)
+	return applied, effective, true
+}
+
+// addExistingContribByKeysAt keeps durable dictionary references structural
+// while excluding concurrent bucket removal and respecting weight readers.
+func (c *edgeCache[S]) addExistingContribByKeysAt(tail, head S, w float32, expiration time.Time, contribID ContribID, now time.Time) (applied bool, effective float32, ok bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.weightReaders.Load() != 0 {
+		return false, 0, false
+	}
+	edge := c.bucketByKeysLocked(tail, head)
+	if edge == nil {
 		return false, 0, false
 	}
 	applied, effective = edge.addWithExpirationContribAt(w, expiration, contribID, now)
@@ -1033,7 +1049,7 @@ func (c *edgeCache[S]) putWithExpirationHLCMode(tail, head S, w float32, expirat
 		c.tf[tailID] = heads
 	}
 	heads[headID] = edge
-	c.df[headID]++
+	c.noteIncomingEdgeLocked(headID)
 	c.edgeCount++
 	return true, tailID, headID, true
 }
@@ -1091,9 +1107,11 @@ func (c *edgeCache[S]) deleteLocked(tailID, headID vertexID) *weight {
 	}
 
 	delete(heads, headID)
-	c.df[headID]--
-	if c.df[headID] <= 0 {
-		delete(c.df, headID)
+	if c.df != nil {
+		c.df[headID]--
+		if c.df[headID] <= 0 {
+			delete(c.df, headID)
+		}
 	}
 	c.edgeCount--
 	if len(heads) == 0 {

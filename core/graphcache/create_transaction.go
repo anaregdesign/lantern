@@ -132,8 +132,11 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 			return nil, err
 		}
 	}
-	candidate := &EdgeCreateTransaction[S, T]{cache: c, stage: &stagedEdgeAdd[S, T]{cache: c, plans: plans, edgeCount: c.edges.edgeCount, dfBefore: make(map[vertexID]stagedValue[int]), applied: true}, result: result,
+	candidate := &EdgeCreateTransaction[S, T]{cache: c, stage: &stagedEdgeAdd[S, T]{cache: c, plans: plans, edgeCount: c.edges.edgeCount, applied: true}, result: result,
 		usageCount: c.edgeCausalIdentityCount, usageBytes: c.edgeCausalUsageBytes, highWater: c.edgeCausalHighWater, bytesHigh: c.edgeCausalBytesHighWater}
+	if c.edges.df != nil {
+		candidate.stage.dfBefore = make(map[vertexID]stagedValue[int])
+	}
 	candidate.dict.capture(c.dict, uniqueVertexKeys(keys), len(keys))
 	tx = candidate
 	for _, plan := range plans {
@@ -143,10 +146,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 			c.edges.mu.Unlock()
 		} else {
 			plan.tailID, plan.headID = c.dict.intern(plan.key.Tail), c.dict.intern(plan.key.Head)
-			if _, seen := tx.stage.dfBefore[plan.headID]; !seen {
-				count, present := c.edges.df[plan.headID]
-				tx.stage.dfBefore[plan.headID] = stagedValue[int]{count, present}
-			}
+			tx.stage.captureIncomingBefore(plan.headID)
 			c.edges.mu.Lock()
 			heads := c.edges.tf[plan.tailID]
 			if heads == nil {
@@ -154,7 +154,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 				c.edges.tf[plan.tailID] = heads
 			}
 			heads[plan.headID] = plan.after
-			c.edges.df[plan.headID]++
+			c.edges.noteIncomingEdgeLocked(plan.headID)
 			c.edges.edgeCount++
 			c.edges.mu.Unlock()
 			plan.created = true

@@ -401,7 +401,7 @@ func (c *GraphCache[S, T]) GetWeight(tail, head S) (float32, bool) {
 //
 // The endpoint membership and the contribution fold use one TTL instant.
 // A concurrent write may be observed before or after application. The point
-// read pins both dictionary IDs without acquiring GraphCache.mu.
+// read resolves the bucket without acquiring GraphCache.mu.
 func (c *GraphCache[S, T]) GetEdgeDetail(tail, head S) (float32, time.Time, bool) {
 	if c.publicationGate != nil {
 		c.publicationGate.RLock()
