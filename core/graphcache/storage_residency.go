@@ -94,16 +94,16 @@ func (c *GraphCache[S, T]) StoragePublished(keys StorageKeys[S]) {
 		if w := c.edges.bucket(tail, head); w != nil {
 			c.storage.bindWeight(graphstore.EdgeKey[S]{Tail: tail, Head: head}, w)
 		}
+		if !keys.SkipImplicitVertices {
+			c.vertices.ReleaseValue(tail)
+			c.vertices.ReleaseValue(head)
+		}
 	}
 	for _, e := range keys.Edges {
 		releaseEdge(e.Tail, e.Head)
-		c.vertices.ReleaseValue(e.Tail)
-		c.vertices.ReleaseValue(e.Head)
 	}
 	for _, e := range keys.Contributions {
 		releaseEdge(e.Tail, e.Head)
-		c.vertices.ReleaseValue(e.Tail)
-		c.vertices.ReleaseValue(e.Head)
 	}
 }
 
