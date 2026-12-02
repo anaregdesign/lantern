@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 )
@@ -338,8 +339,9 @@ type IndexedVertexDelete[S comparable] = IndexedDelete[S]
 // VertexDeleteTransaction owns GraphCache visibility locks until Commit or
 // Abort. Its ownership and close behavior match EdgeDeleteTransaction.
 type VertexDeleteTransaction[S comparable, T any] struct {
-	stage  *stagedVertexMutation[S, T]
-	result DeleteOutcomes
+	stage    *stagedVertexMutation[S, T]
+	result   DeleteOutcomes
+	terminal *storedVertexDeletePreimage[S]
 	stagedMutationLifecycle
 }
 
@@ -460,7 +462,17 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, search.ErrIndexIncomplete
 		}
 
-		before, err := c.vertexStagePreimagesLocked(ctx, keys, appliedView)
+		var cut storedVertexCut
+		var before map[S]storedVertexBefore
+		var err error
+		mayOwnTerminal := strict && !appliedView && !expiration.IsZero() && len(keys) == 1 &&
+			c.storage != nil && c.storage.expectedGeneration == 0 && !c.storage.recoveryExpired &&
+			c.searchIndex == nil && c.storage.readsSettledVertexBarriers() && c.readsSettledVertexTombstones()
+		if mayOwnTerminal {
+			before, err = c.storedVertexPreimagesWithCutLocked(ctx, keys, &cut)
+		} else {
+			before, err = c.vertexStagePreimagesLocked(ctx, keys, appliedView)
+		}
 		if err != nil {
 			unlockMu()
 			return nil, err
@@ -528,6 +540,16 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, err
 		}
 		pendingStage = stage
+		var terminal *storedVertexDeletePreimage[S]
+		if mayOwnTerminal {
+			key := keys[0]
+			prior, slot := before[key], stage.slots[key]
+			if prior.present && slot.present && slot.cold && slot.expiration.Equal(prior.meta.Expiration) &&
+				!prior.hasFloors() && prior.meta.HLC.Less(ts) && ts != (hlc.Timestamp{}) {
+				terminal = &storedVertexDeletePreimage[S]{key: key, cut: cut, before: prior,
+					floor: graphstore.Floor{HLC: ts, Expiration: expiration}}
+			}
+		}
 		if withoutTombstones {
 			owner, err := c.prepareStoredVertexAbsenceLocked(ctx, acceptedKeys, before)
 			if err != nil {
@@ -540,8 +562,9 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		}
 		lockState = 0
 		return &VertexDeleteTransaction[S, T]{
-			stage:  stage,
-			result: outcomes,
+			stage:    stage,
+			result:   outcomes,
+			terminal: terminal,
 		}, nil
 	}
 }

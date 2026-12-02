@@ -118,11 +118,25 @@ func takeStoredVertexClock[S comparable](before map[S]storedVertexBefore, key S)
 	return false
 }
 
+type storedVertexCut struct {
+	generation uint64
+	revision   uint64
+	lineage    uint64
+}
+
+func vertexCutOf(view *graphstore.ReadView) storedVertexCut {
+	return storedVertexCut{generation: view.Generation, revision: view.Revision, lineage: view.Lineage()}
+}
+
 // Read only the touched Vertex metadata and floors from one committed cut.
 // The caller holds the graph lock and the serving publisher serializes
 // durable graph changes. Search preparation may release the graph lock and
 // then retry against a new cut.
 func (c *GraphCache[S, T]) storedVertexPreimagesLocked(ctx context.Context, keys []S) (map[S]storedVertexBefore, error) {
+	return c.storedVertexPreimagesWithCutLocked(ctx, keys, nil)
+}
+
+func (c *GraphCache[S, T]) storedVertexPreimagesWithCutLocked(ctx context.Context, keys []S, cut *storedVertexCut) (map[S]storedVertexBefore, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -133,7 +147,10 @@ func (c *GraphCache[S, T]) storedVertexPreimagesLocked(ctx context.Context, keys
 		return nil, err
 	}
 	before := make(map[S]storedVertexBefore, len(keys))
-	err := c.storage.db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+		if cut != nil {
+			*cut = vertexCutOf(view)
+		}
 		for _, key := range keys {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -141,7 +158,7 @@ func (c *GraphCache[S, T]) storedVertexPreimagesLocked(ctx context.Context, keys
 			if _, ok := before[key]; ok {
 				continue
 			}
-			entry, err := c.storage.readStoredVertexBefore(snap, gen, key)
+			entry, err := c.storage.readStoredVertexBefore(view.Snapshot, view.Generation, key)
 			if err != nil {
 				return err
 			}

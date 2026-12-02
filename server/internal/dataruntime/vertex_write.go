@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"connectrpc.com/connect"
@@ -476,8 +477,16 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 		// Match graph-first semantics after admission. A definite write
 		// failure leaves the graph-applied candidate for append-only repair.
 		// An unknown result is fenced by commitLocalVertexWALLocked.
+		ownsDefiniteRejection := !dirty && abort != nil && !stagedPublicationRequiresRecovery(err) && !s.runtime.ReceiptsEnabled()
+		if ownsDefiniteRejection {
+			if del, ok := effect.(*graphDeleteEffectEnvelope); ok {
+				if tx, ok := stage.(*graphcache.VertexDeleteTransaction[string, *pb.Vertex]); ok {
+					err = errors.Join(err, bindRejectedLocalVertexTombstone(context.Background(), tx, del))
+				}
+			}
+		}
 		commit()
-		if !dirty && abort != nil && !stagedPublicationRequiresRecovery(err) && !s.runtime.ReceiptsEnabled() {
+		if ownsDefiniteRejection {
 			if put, ok := effect.(*graphPutEffectEnvelope); ok {
 				err = errors.Join(err, s.bindRejectedLocalVertexPut(context.Background(), put))
 			}
@@ -506,6 +515,27 @@ type storedVertexEffect struct {
 
 func (o storedVertexEffect) matches(value *pb.Vertex) bool {
 	return graphstorage.EqualVertexBytes(o.vertex, value)
+}
+
+func bindRejectedLocalVertexTombstone(ctx context.Context, stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex], effect *graphDeleteEffectEnvelope) error {
+	keys := effect.Mutation.GetOp().GetDeleteVertices().GetKeys()
+	if len(keys) != 1 || len(effect.AcceptedIndexes) != 1 || effect.AcceptedIndexes[0] != 0 ||
+		effect.Mutation.GetTombstoneExpiration() == nil {
+		return nil
+	}
+	floor := graphstore.Floor{
+		HLC:        hlcFromProto(effect.Mutation.GetHlc()),
+		Expiration: effect.Mutation.GetTombstoneExpiration().AsTime(),
+	}
+	absence, err := stage.OwnRejectedTombstone(ctx, keys[0], floor)
+	if err != nil || absence == nil {
+		return err
+	}
+	effect.ownedVertices = &storedVertexEffects{
+		stamp: floor.HLC, tombstoneExpiration: floor.Expiration,
+		items: []storedVertexEffect{{key: keys[0]}}, absence: absence,
+	}
+	return nil
 }
 
 func (s *Executor) bindRejectedLocalVertexPut(ctx context.Context, effect *graphPutEffectEnvelope) error {
@@ -695,7 +725,16 @@ func (s *Executor) checkOwnedVertexAbsenceEdgeEndpoints(m *pb.Mutation) error {
 	for _, key := range keys.Edges {
 		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
 	}
-	if s.pendingNoD4VertexDeleteOverlaps(endpoints, true) {
+	if s.pendingNoD4VertexDeleteOverlaps(endpoints, true) || s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		owner := ownedVertexEffect(op)
+		if owner == nil || owner.absence == nil {
+			return false
+		}
+		return slices.ContainsFunc(owner.items, func(item storedVertexEffect) bool {
+			_, touches := endpoints[item.key]
+			return touches
+		})
+	}) {
 		return connect.NewError(connect.CodeUnavailable, errPendingVertexEndpointRepair)
 	}
 	return nil

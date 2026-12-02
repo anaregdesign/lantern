@@ -25,6 +25,60 @@ type storedVertexAbsenceRow struct {
 	payload  [sha256.Size]byte
 }
 
+type storedVertexDeletePreimage[S comparable] struct {
+	key    S
+	cut    storedVertexCut
+	before storedVertexBefore
+	floor  graphstore.Floor
+}
+
+// OwnRejectedTombstone transfers an already-applied singleton Delete to its
+// WAL owner after an admitted, definitely rejected append. The caller owns
+// the serving publication gate and this stage's locks until it commits.
+func (tx *VertexDeleteTransaction[S, T]) OwnRejectedTombstone(ctx context.Context, key S, floor graphstore.Floor) (*StoredVertexAbsence[S, T], error) {
+	if tx == nil || tx.closed || tx.terminal == nil || tx.terminal.key != key {
+		return nil, nil
+	}
+	stage, candidate := tx.stage, tx.terminal
+	c := stage.cache
+	if !stage.applied || !stage.ownsVertexRemoval(key) || candidate.floor.HLC != floor.HLC ||
+		!candidate.floor.Expiration.Equal(floor.Expiration) || c.pendingVertexAbsenceLocked() != nil ||
+		!c.vertexTombstoneEdits[key].matchesFloor(floor) {
+		return nil, nil
+	}
+	if _, _, present, _ := c.vertices.PeekResident(key); present {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	view, err := c.storage.read()
+	if err != nil {
+		return nil, c.onlineStorageError(ctx, err)
+	}
+	if vertexCutOf(view) != candidate.cut {
+		if err := view.Close(); err != nil {
+			return nil, c.onlineStorageError(ctx, err)
+		}
+		return nil, nil
+	}
+	owner := &StoredVertexAbsence[S, T]{
+		cache: c, storage: c.storage, lineage: view.Lineage(),
+		terminal: tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration},
+	}
+	row, err := owner.physicalRowFromMetadata(view, key, candidate.before)
+	if err = errors.Join(err, view.Close()); err != nil {
+		return nil, c.onlineStorageError(ctx, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	owner.before = map[S]storedVertexAbsenceRow{key: row}
+	c.storage.vertexAbsence = owner
+	stage.absence = owner
+	return owner, nil
+}
+
 var ErrStoredVertexAbsencePending = errors.New("graphcache: Vertex absence awaits its original WAL owner")
 
 func (c *GraphCache[S, T]) pendingVertexAbsenceLocked() *StoredVertexAbsence[S, T] {
