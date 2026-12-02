@@ -171,11 +171,10 @@ func (e *CausalMetadataCapacityError) Error() string {
 	return fmt.Sprintf("%s causal metadata capacity: %d retained + %d new would exceed %s=%d", e.Kind, e.Current, e.Requested, knob, e.Limit)
 }
 
-// The estimates deliberately include the authoritative causal record, budget
-// ledger entry, and deadline-index entries. String payload bytes are
-// added separately. These constants are versioned observability units rather
-// than allocator-specific claims, so dashboards remain comparable across Go
-// releases.
+// These stable weights cover retained causal identities and deadline-index
+// entries. String payload bytes are added separately. The weights stay
+// independent of their in-memory representation so dashboard trends stay
+// comparable across implementation changes and Go releases.
 const (
 	causalVertexIdentityBaseBytes           uint64 = 96
 	causalEdgeIdentityBaseBytes             uint64 = 160

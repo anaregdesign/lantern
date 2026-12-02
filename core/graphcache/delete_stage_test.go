@@ -138,7 +138,7 @@ func TestStagedEdgeDeleteSparseRollback(t *testing.T) {
 		t.Fatal("self-loop lost its endpoint ID before staging")
 	}
 	// A born-expired Put retains a barrier without a bucket. Staged Delete
-	// must replace it with a tombstone and rollback its usage ledger exactly.
+	// must replace it with a tombstone and restore its usage counters on abort.
 	if !c.PutEdgeWithExpirationHLC("barrier", "head-3", 1, time.Now().Add(-time.Hour), old) {
 		t.Fatal("barrier seed rejected")
 	}

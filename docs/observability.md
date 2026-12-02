@@ -353,10 +353,12 @@ double-count; the slot is freed only after no causal floor remains. Non-zero-
 HLC replication bypasses local admission to preserve convergence and
 can set `over_limit=1`; zero-HLC backup restore also bypasses admission but
 does not create causal entries. Stop local writes, raise the homogeneous budget
-or wait for bounded tombstones to expire before resuming growth.
-Estimated-byte gauges include causal records, the budget ledger, and the
-retained deadline index as stable logical units for trend comparisons, not
-process-heap measurements.
+or wait for GC to reclaim expired tombstones before resuming growth.
+Estimated-byte gauges use stable weights for causal identities and retained
+deadline-index entries. Vertex deadline entries can include duplicates or
+superseded deadlines until reclaimed. Reopening can rebuild a smaller index
+while preserving the same causal identities. Use process-heap metrics to measure
+allocator usage.
 
 ### 5.7 Query subsystems — illuminate / scan / search
 
