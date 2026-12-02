@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -311,19 +312,20 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 	return nil
 }
 
-// storedPermanentVertexPut owns immutable application bytes and a certified
+// storedLiveVertexPut owns immutable application bytes and a certified
 // floor-free lineage. The envelope owns the Vertex payload across a retry.
-type storedPermanentVertexPut struct {
-	vertex  *pb.Vertex
-	stamp   hlc.Timestamp
-	lineage uint64
+type storedLiveVertexPut struct {
+	vertex     *pb.Vertex
+	stamp      hlc.Timestamp
+	expiration time.Time
+	lineage    uint64
 }
 
-func (o *storedPermanentVertexPut) matches(value *pb.Vertex) bool {
+func (o *storedLiveVertexPut) matches(value *pb.Vertex) bool {
 	return graphstorage.EqualVertexBytes(o.vertex, value)
 }
 
-func permanentVertexPut(m *pb.Mutation) *pb.Vertex {
+func singletonVertexPutPayload(m *pb.Mutation) *pb.Vertex {
 	var vertex *pb.Vertex
 	switch op := m.GetOp().GetOp().(type) {
 	case *pb.MutationOp_PutVertex:
@@ -337,40 +339,42 @@ func permanentVertexPut(m *pb.Mutation) *pb.Vertex {
 			vertex = entries[0].GetLive()
 		}
 	}
-	if vertex == nil || vertex.GetExpiration() != nil {
-		return nil
-	}
 	return vertex
 }
 
-func (e *graphPutEffectEnvelope) bindPermanentVertexPut(lineage uint64) {
+func (e *graphPutEffectEnvelope) bindStoredLiveVertexPut(lineage uint64) {
 	if lineage == 0 || len(e.Accepted) == 0 {
 		return
 	}
-	vertex := permanentVertexPut(e.Mutation)
+	vertex := singletonVertexPutPayload(e.Mutation)
 	if vertex == nil || len(e.Accepted) != 1 || e.Accepted[0] != (graphPutAcceptedEffect{Kind: graphPutEffectLive}) {
-		panic("dataruntime: invalid accepted permanent Vertex Put")
+		panic("dataruntime: invalid accepted live Vertex Put")
 	}
-	e.ownedVertex = &storedPermanentVertexPut{vertex: vertex, stamp: hlcFromProto(e.Mutation.GetHlc()), lineage: lineage}
+	e.ownedVertex = &storedLiveVertexPut{
+		vertex: vertex, stamp: hlcFromProto(e.Mutation.GetHlc()),
+		expiration: prototime.Expiration(vertex.GetExpiration()), lineage: lineage,
+	}
 }
 
 func (s *Executor) bindRejectedLocalVertexPut(ctx context.Context, effect *graphPutEffectEnvelope) error {
-	vertex := permanentVertexPut(effect.Mutation)
+	vertex := singletonVertexPutPayload(effect.Mutation)
 	if vertex == nil {
 		return nil
 	}
 	stamp := hlcFromProto(effect.Mutation.GetHlc())
-	lineage, eligible, err := s.runtime.graph.CertifyStoredPermanentVertexPut(ctx, vertex.GetKey(), stamp, func(value *pb.Vertex) bool {
+	expiration := prototime.Expiration(vertex.GetExpiration())
+	lineage, eligible, err := s.runtime.graph.CertifyStoredLiveVertexPut(ctx, vertex.GetKey(), stamp, expiration, func(value *pb.Vertex) bool {
 		return graphstorage.EqualVertexBytes(vertex, value)
 	})
 	if eligible {
-		effect.bindPermanentVertexPut(lineage)
+		effect.bindStoredLiveVertexPut(lineage)
 	}
 	return err
 }
 
-// pendingVertexPutLineage admits a strict singleton peer overwrite of the
-// same applied owner. Older Put slots are already rejected by the stable
+// pendingVertexPutLineage admits a strictly newer, permanent singleton peer
+// Put over the applied owner. Finite peer intents can become barriers at
+// application time. Older Put slots are already rejected by the stable
 // applied watermark. Local callers use accepted positions after staging, so
 // conditional no-ops leave the owner untouched.
 func (s *Executor) pendingVertexPutLineage(m *pb.Mutation, peer bool) (uint64, error) {
@@ -382,7 +386,7 @@ func (s *Executor) pendingVertexPutLineage(m *pb.Mutation, peer bool) (uint64, e
 		return 0, nil // The operation validator owns malformed requests.
 	}
 	stamp := hlcFromProto(m.GetHlc())
-	intent := permanentVertexPut(m)
+	intent := singletonVertexPutPayload(m)
 	op := m.GetOp()
 	vertexPut := op.GetPutVertex() != nil || op.GetPutVertices() != nil || op.GetReplicatedPutVertices() != nil
 	var lineage uint64
@@ -395,7 +399,7 @@ func (s *Executor) pendingVertexPutLineage(m *pb.Mutation, peer bool) (uint64, e
 		if !slices.Contains(keys.Vertices, owner.vertex.GetKey()) || vertexPut && stamp.Less(owner.stamp) {
 			return false
 		}
-		if !peer || intent == nil || intent.GetKey() != owner.vertex.GetKey() || !owner.stamp.Less(stamp) ||
+		if !peer || intent == nil || intent.GetExpiration() != nil || intent.GetKey() != owner.vertex.GetKey() || !owner.stamp.Less(stamp) ||
 			lineage != 0 && lineage != owner.lineage {
 			return true
 		}
@@ -412,7 +416,7 @@ func (s *Executor) pendingVertexPutLineage(m *pb.Mutation, peer bool) (uint64, e
 // GraphStore may stage it twice on that same cut. Keep acknowledgement local
 // to this attempt and do not mutate the retained owner inside the callback.
 type storedVertexWALWrite struct {
-	owner *storedPermanentVertexPut
+	owner *storedLiveVertexPut
 	db    *graphstore.DB
 	wrote bool
 }
@@ -446,7 +450,7 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 		return err
 	}
 	if found {
-		if !meta.Expiration.IsZero() || meta.HLC == owner.stamp {
+		if meta.HLC == owner.stamp {
 			return graphstore.ErrInvalidRow
 		}
 		if owner.stamp.Less(meta.HLC) {
@@ -454,7 +458,11 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 			return nil
 		}
 	}
-	if err := rows.PutVertex(batch, generation, key, graphstore.Vertex[*pb.Vertex]{Value: owner.vertex, HLC: owner.stamp}); err != nil {
+	// This was a live Put at application. Keep its exact postimage even when
+	// the deadline has passed. The regular expiry transaction owns reclamation.
+	if err := rows.PutVertex(batch, generation, key, graphstore.Vertex[*pb.Vertex]{
+		Value: owner.vertex, Expiration: owner.expiration, HLC: owner.stamp,
+	}); err != nil {
 		return err
 	}
 	w.wrote = true

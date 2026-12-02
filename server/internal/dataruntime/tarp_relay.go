@@ -393,7 +393,7 @@ func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowW
 		case vertexWrite != nil:
 			if vertexWrite.wrote {
 				owner := vertexWrite.owner
-				r.graph.StoragePermanentVertexPutPublished(owner.vertex.GetKey(), owner.stamp, owner.matches)
+				r.graph.StorageLiveVertexPutPublished(owner.vertex.GetKey(), owner.stamp, owner.expiration, owner.matches)
 			}
 		case !appliedContributionDelete:
 			r.graph.StoragePublished(keys)
