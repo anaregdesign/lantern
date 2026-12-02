@@ -210,7 +210,8 @@ func TestLogPolicyNativePartialPreparationCannotBlockRevocation(t *testing.T) {
 		t.Fatal("revocation did not advance lineage")
 	}
 	serial := network.nodes[1].kernel.originSerial
-	rejected, err := public.Lookup(ctx, review.Profile, review.ID, review.Operation.Digest())
+	// Resolve the original with the status request's own bounded budget.
+	rejected, err := public.Lookup(s3aTestContext(t), review.Profile, review.ID, review.Operation.Digest())
 	if err != nil || rejected.Progress != CurrentApplied || rejected.Original == nil || rejected.Original.Disposition() != S1RejectedCAS {
 		t.Fatal("stale original did not settle without all support", rejected.Progress, err)
 	}
