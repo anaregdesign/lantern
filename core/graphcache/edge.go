@@ -38,9 +38,7 @@ type weightValue struct {
 // re-scanning the slice on every call.
 type weight struct {
 	// A pending Source journal keeps its own read and repair provenance.
-	reader               weightReader
-	storedSummaryInvalid bool
-	cold                 bool
+	reader weightReader
 	// A cold fold describes retained Sources. Count remains exact even
 	// when reclamation invalidates the rest of the summary.
 	//
@@ -53,6 +51,9 @@ type weight struct {
 	lastOrdinal uint64
 	mu          sync.Mutex
 	values      []weightValue
+	// Keep the byte-sized tags together in the per-Edge descriptor.
+	storedSummaryInvalid bool
+	cold                 bool
 	// A read/compaction sums replicated rows in canonical causal order so
 	// every replica rounds a float32 sum in the same order. Local rows carry
 	// zero HLC and retain insertion order.
