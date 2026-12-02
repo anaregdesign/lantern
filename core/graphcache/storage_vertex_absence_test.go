@@ -580,3 +580,96 @@ func assertStoredVertexAbsence(t *testing.T, rows *graphstore.Rows[string, strin
 		t.Fatalf("disjoint cold row changed: %+v/%t/%v", got, found, err)
 	}
 }
+
+func TestOverlappingVertexBarrierRequiresExactEarlierPutBytes(t *testing.T) {
+	ctx := t.Context()
+	node := hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, t.TempDir(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "finite"
+	at := time.Now().UTC()
+	original := graphstore.Vertex[string]{Value: "committed", HLC: hlc.Timestamp{WallNs: 1, NodeID: node}, Expiration: at.Add(time.Hour)}
+	earlier := graphstore.Vertex[string]{Value: "accepted", HLC: hlc.Timestamp{WallNs: 2, NodeID: node}, Expiration: at.Add(2 * time.Hour)}
+	barrier := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 3, NodeID: node}}
+	writePrimary := func(vertex graphstore.Vertex[string]) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.PutVertex(w, gen, key, vertex)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePrimary(original)
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return at }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	items := []VertexItem[string, string]{{Key: key, Value: earlier.Value, Expiration: earlier.Expiration}}
+	outcomes, _, earlierOwner, err := graph.TryApplyOwnedPeerVertexPuts(ctx, items, earlier.HLC, func(a, b string) bool { return a == b })
+	if err != nil || len(outcomes) != 1 || outcomes[0] != PutOutcomeAppliedAndLive || earlierOwner == nil {
+		t.Fatalf("earlier owned Put = %v/%v", outcomes, err)
+	}
+	witness := StoredVertexPutWitness[string]{Stamp: earlier.HLC, Expiration: earlier.Expiration, Matches: func(value string) bool {
+		return value == earlier.Value
+	}}
+	lineage := earlierOwner.Lineage()
+	for _, invalid := range []struct {
+		stamp   hlc.Timestamp
+		lineage uint64
+		witness StoredVertexPutWitness[string]
+	}{
+		{earlier.HLC, lineage, witness},
+		{barrier.HLC, lineage + 1, witness},
+		{barrier.HLC, lineage, StoredVertexPutWitness[string]{}},
+	} {
+		owner, err := graph.ApplyOwnedPeerVertexBarrierOverLivePut(ctx, key, invalid.stamp, invalid.lineage, invalid.witness)
+		if owner != nil || !errors.Is(err, ErrStoredVertexPutPreimage) {
+			t.Fatalf("unproved overlap acquired ownership: %v/%v", owner, err)
+		}
+		if got, found, err := graph.ReadVertex(key); err != nil || !found || got != earlier.Value || graph.VertexCount() != 1 {
+			t.Fatalf("preapply refusal changed the earlier Put: %q/%t/%v", got, found, err)
+		}
+	}
+	owner, err := graph.ApplyOwnedPeerVertexBarrierOverLivePut(ctx, key, barrier.HLC, lineage, witness)
+	if err != nil || owner == nil {
+		t.Fatalf("overlapping barrier owner = %v/%v", owner, err)
+	}
+	scope := StorageKeys[string]{Vertices: []string{key}}
+	try := func(want error) {
+		t.Helper()
+		var batch tarp.WriteBatch
+		err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return owner.StoreTerminalRows(ctx, view, rows, &batch, scope, barrier)
+		})
+		if !errors.Is(err, want) || want != nil && batch.Len() != 0 {
+			t.Fatalf("owned selection with expected error %v = %v, staged rows=%d", want, err, batch.Len())
+		}
+	}
+	try(nil) // The earlier owner is still pending.
+	forged := earlier
+	forged.Value = "different bytes with the same stamp and deadline"
+	writePrimary(forged)
+	try(graphstore.ErrInvalidRow)
+	shifted := earlier
+	shifted.Expiration = shifted.Expiration.Add(time.Nanosecond)
+	writePrimary(shifted)
+	try(graphstore.ErrInvalidRow)
+	writePrimary(earlier)
+	try(nil) // The earlier owner's exact row is now selected.
+	if _, found, err := graph.ReadVertex(key); err != nil || found || graph.VertexCount() != 0 {
+		t.Fatalf("stage probes changed the applied absence: %t/%v count=%d", found, err, graph.VertexCount())
+	}
+}

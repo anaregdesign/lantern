@@ -3908,3 +3908,208 @@ func checkPendingPeerTerminalVertexOwnership(t *testing.T, kind graphstore.Floor
 		t.Fatalf("newer peer could not write after the terminal effect selected: %v", err)
 	}
 }
+
+func TestSparseOwnedPeerBarrierRepairsAcrossEarlierFinitePut(t *testing.T) {
+	for _, earlierFirst := range []bool{true, false} {
+		name := "barrier first"
+		if earlierFirst {
+			name = "earlier Put first"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			open := func() (*ServingRuntime, *Executor) {
+				t.Helper()
+				db, err := graphstore.Open(ctx, dir, hlc.NodeID{1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+				graphcache.EnableStorageKeyPrefixIndex(graph)
+				stage, err := RestoreGraphOnlyStorage(ctx, graph, db)
+				if err != nil {
+					t.Fatal(errors.Join(err, db.Close()))
+				}
+				rt, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, "")
+				if err != nil {
+					t.Fatal(errors.Join(err, db.Close()))
+				}
+				t.Cleanup(func() { _ = rt.Close() })
+				return rt, rt.Executor()
+			}
+			rt, s := open()
+			s.WithTombstoneTTL(time.Hour)
+			const key = "overlapping-finite"
+			at := time.Now().UTC()
+			vertex := func(value string, expiration time.Time) *pb.Vertex {
+				return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}, Expiration: timestamppb.New(expiration)}
+			}
+			seed := vertex("committed", at.Add(time.Hour))
+			if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: seed}); err != nil {
+				t.Fatal(err)
+			}
+			if !rt.graph.OmitsPermanentIsolatedVertices() || rt.graph.VertexCount() != 1 || len(rt.graph.SnapshotVertices()) != 0 {
+				t.Fatal("fixture did not start with a selected sparse finite Vertex")
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			earlier, terminal, blocked, blockedDelete := hlc.NodeID{7}, hlc.NodeID{8}, hlc.NodeID{9}, hlc.NodeID{10}
+			seen := rt.clock.Now()
+			stamp := func(id hlc.NodeID) *pb.HLCTimestamp {
+				return hlcToProto(hlc.Timestamp{WallNs: seen.WallNs, Logical: seen.Logical + 1, NodeID: id})
+			}
+			pendingValue := vertex("accepted earlier Put", at.Add(2*time.Hour))
+			put := &pb.Mutation{Origin: earlier[:], Seq: 1, Hlc: stamp(earlier), Op: &pb.MutationOp{
+				Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: pendingValue}},
+			}}
+			barrier := func(id hlc.NodeID, extra ...*pb.ReplicatedPutVertex) *pb.Mutation {
+				entries := append([]*pb.ReplicatedPutVertex{
+					{Outcome: &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: key}}},
+				}, extra...)
+				return &pb.Mutation{Origin: id[:], Seq: 1, Hlc: stamp(id), Op: &pb.MutationOp{
+					Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: entries}},
+				}}
+			}
+			expiry := barrier(terminal)
+			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject exact overlapping WAL")}
+			originalStage := rt.tarp.stage
+			reject := map[hlc.NodeID]bool{earlier: true, terminal: true}
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if err := originalStage(ctx, gen, snap, w, keys, writer); err != nil {
+					return err
+				}
+				if owner, ok := writer.(*storedVertexWALWrite); ok && reject[owner.owner.stamp.NodeID] {
+					return rejected
+				}
+				return nil
+			}
+			if err := s.ApplyMutation(ctx, put); !errors.Is(err, rejected) {
+				t.Fatalf("earlier Put was not accepted before WAL refusal: %v", err)
+			}
+			mixed := barrier(blocked, &pb.ReplicatedPutVertex{
+				Outcome: &pb.ReplicatedPutVertex_Live{Live: &pb.Vertex{Key: "mixed-live"}},
+			})
+			if err := s.ApplyMutation(ctx, mixed); connect.CodeOf(err) != connect.CodeUnavailable {
+				t.Fatalf("mixed overlap should wait for the earlier Put: %v", err)
+			}
+			if queued := s.pendingMutations[blocked][1]; queued == nil || queued.applied || queued.walOp != nil || s.publicationFaultCount != 1 {
+				t.Fatalf("mixed overlap changed applied or WAL ownership: %+v", queued)
+			}
+			deleteStamp := stamp(blockedDelete)
+			tombstone := &pb.Mutation{Origin: blockedDelete[:], Seq: 1, Hlc: deleteStamp,
+				TombstoneExpiration: timestamppb.New(time.Unix(0, deleteStamp.GetWallNs()).Add(time.Hour)),
+				Op:                  &pb.MutationOp{Op: &pb.MutationOp_DeleteVertex{DeleteVertex: &pb.DeleteVertexRequest{Key: key}}},
+			}
+			if err := s.ApplyMutation(ctx, tombstone); connect.CodeOf(err) != connect.CodeUnavailable {
+				t.Fatalf("D4 overlap should wait for the earlier Put: %v", err)
+			}
+			if queued := s.pendingMutations[blockedDelete][1]; queued == nil || queued.applied || queued.walOp != nil || s.publicationFaultCount != 1 {
+				t.Fatalf("D4 overlap changed applied or WAL ownership: %+v", queued)
+			}
+			if value, found := rt.graph.GetVertex(key); !found || !proto.Equal(value, pendingValue) {
+				t.Fatalf("mixed refusal changed the earlier postimage: %v/%t", value, found)
+			}
+			if err := s.ApplyMutation(ctx, expiry); !errors.Is(err, rejected) {
+				t.Fatalf("singleton D3 did not reach its own WAL: %v", err)
+			}
+			owner := ownedVertexEffect(s.pendingMutations[terminal][1].walOp)
+			if owner == nil || owner.absence == nil || s.publicationFaultCount != 2 {
+				t.Fatal("pending sparse expiration did not retain an exact absence")
+			}
+			originalFrames := make(map[hlc.NodeID][]byte)
+			for _, id := range []hlc.NodeID{earlier, terminal} {
+				frame, err := encodeRelayRecord(s.pendingMutations[id][1].walOp, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				originalFrames[id] = frame
+			}
+			check := func(view *graphstore.ReadView, value *pb.Vertex, floorStamp hlc.Timestamp) {
+				t.Helper()
+				row, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+				if err != nil || found != (value != nil) || found && !proto.Equal(row.Value, value) {
+					t.Fatalf("physical Vertex = %+v/%t/%v, want %v", row, found, err, value)
+				}
+				if value == pendingValue && row.HLC != hlcFromProto(put.GetHlc()) {
+					t.Fatalf("earlier durable HLC = %v, want %v", row.HLC, put.GetHlc())
+				}
+				meta, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+				if err != nil || found != (value != nil) || found && (meta.HLC != row.HLC || !meta.Expiration.Equal(row.Expiration)) {
+					t.Fatalf("Vertex metadata = %+v/%t/%v, primary %+v", meta, found, err, row)
+				}
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
+				if err != nil || found != (floorStamp != (hlc.Timestamp{})) || floor.HLC != floorStamp || !floor.Expiration.IsZero() {
+					t.Fatalf("D3 = %+v/%t/%v, want %v", floor, found, err, floorStamp)
+				}
+				if _, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}); err != nil || found {
+					t.Fatalf("overlap exposed D4: %t/%v", found, err)
+				}
+			}
+			checkSelected := func(runtime *ServingRuntime, value *pb.Vertex, floor hlc.Timestamp) {
+				t.Helper()
+				if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					check(view, value, floor)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if v, found, err := runtime.graph.ReadVertex(key); err != nil || found || runtime.graph.VertexCount() != 0 ||
+					runtime.graph.CausalMetadataStats().VertexEntries != 1 {
+					t.Fatalf("applied mask lost the exact absence: %v/%t/%v count=%d", v, found, err, runtime.graph.VertexCount())
+				}
+			}
+			checkSelected(rt, seed, hlc.Timestamp{})
+			repair := func(id hlc.NodeID, m *pb.Mutation) {
+				t.Helper()
+				reject[id] = false
+				if err := s.ApplyMutation(ctx, m); err != nil || s.LocalSeq(id) != 1 {
+					t.Fatalf("owner %x repair = %v, origin %d", id, err, s.LocalSeq(id))
+				}
+			}
+			floor := hlcFromProto(expiry.GetHlc())
+			if earlierFirst {
+				repair(earlier, put)
+				checkSelected(rt, pendingValue, hlc.Timestamp{})
+				repair(terminal, expiry)
+			} else {
+				repair(terminal, expiry)
+				checkSelected(rt, nil, floor)
+				repair(earlier, put)
+			}
+			checkSelected(rt, nil, floor)
+			check(old, seed, hlc.Timestamp{})
+			if err := errors.Join(old.Close(), rt.Close()); err != nil {
+				t.Fatal(err)
+			}
+			reopened, receiver := open()
+			checkSelected(reopened, nil, floor)
+			if receiver.LocalSeq(earlier) != 1 || receiver.LocalSeq(terminal) != 1 || receiver.LocalSeq(blocked) != 0 || receiver.LocalSeq(blockedDelete) != 0 {
+				t.Fatal("reopen changed the original origin frontiers")
+			}
+			seenWire := make(map[hlc.NodeID]bool)
+			if err := reopened.log.VisitRetained(func(entry mutationlog.Entry) error {
+				if got, ok := graphMutationFromLog(entry.Op); ok {
+					id := hlc.NodeID(got.GetOrigin())
+					want := map[hlc.NodeID]*pb.Mutation{earlier: put, terminal: expiry}[id]
+					if want != nil {
+						frame, err := encodeRelayRecord(entry.Op, 0)
+						if err != nil || !bytes.Equal(frame, originalFrames[id]) || !proto.Equal(got, want) {
+							t.Fatalf("selected original relay for %x = %v, want %v: %v", id, got, want, err)
+						}
+						seenWire[id] = true
+					}
+				}
+				return nil
+			}); err != nil || len(seenWire) != 2 {
+				t.Fatalf("reopened relay did not contain both original mutations: %v/%v", seenWire, err)
+			}
+		})
+	}
+}
