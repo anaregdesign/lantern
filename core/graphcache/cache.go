@@ -153,6 +153,7 @@ type GraphCache[S comparable, T any] struct {
 	// non-replicated hot path still pays a single nil check in its write helper.
 	// Replication snapshots export them separately from the live graph.
 	vertexCausalBarriers map[S]hlc.Timestamp
+	vertexBarrierEdits   map[S]hlc.Timestamp // Missing is settled, zero stages a floor removal.
 	edgeCausalBarriers   map[EdgeKey[S]]hlc.Timestamp
 
 	// causalLimits and the usage counters implement the separate HA metadata

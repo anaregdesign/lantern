@@ -79,7 +79,7 @@ func (c *GraphCache[S, T]) installStartupVertexExpiryLocked(effects graphstore.E
 		// Startup already excluded the elapsed payload and any elapsed D4.
 		// A previously retained D3 or live D4 may already own the identity.
 		if v.BarrierBefore != v.BarrierAfter {
-			c.recordVertexCausalBarrierLocked(c.dict.canonicalKey(v.Key), v.BarrierAfter)
+			c.installVertexCausalBarrierLocked(c.dict.canonicalKey(v.Key), v.BarrierAfter, false)
 		}
 	}
 }
@@ -163,6 +163,7 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 			return c.storage.fence(err)
 		}
 		c.releasePublishedVerticesLocked(keys.Vertices)
+		c.acknowledgeVertexBarrierEditsLocked(keys.Vertices, nil)
 		keys.Vertices = nil
 		c.StoragePublished(keys)
 		for _, effect := range expiredFloors {
@@ -490,7 +491,7 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 		// A nonzero watermark in the exact reclaimed preimage already
 		// owns a causal identity. Moving it to a permanent floor leaves
 		// the scalar unchanged even without a resident watermark entry.
-		c.recordVertexCausalBarrierWithIdentityLocked(v.Key, v.BarrierAfter, true)
+		c.installVertexCausalBarrierLocked(v.Key, v.BarrierAfter, true)
 		delete(c.vertexHLC, v.Key)
 	}
 	for _, s := range effects.Sources {

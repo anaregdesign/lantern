@@ -1232,6 +1232,21 @@ func checkOwnedPeerVertexAbsence(t *testing.T, localFirst, tombstone bool) {
 		f.repairLocal()
 	}
 	f.check("", hlc.Timestamp{}, floor, f.localSeq+1, 1)
+	if !tombstone {
+		if err := f.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			var batch tarp.WriteBatch
+			keys := graphcache.StorageKeys[string]{Vertices: []string{ownedBarrierKey}}
+			if err := f.runtime.graph.StoreRows(ctx, f.rows, view.Snapshot, &batch, view.Generation, keys); err != nil {
+				return err
+			}
+			if batch.Len() != 3 { // Primary, projection and absent tombstone only.
+				t.Fatalf("owned D3 WAL did not clear its edit: staged rows=%d", batch.Len())
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f.checkSearchChangeCount(changes)
 	f.checkRows(f.old.Generation, f.old.Snapshot, "jasper", hlc.Timestamp{}, hlc.Timestamp{})
 	if err := f.old.Close(); err != nil {

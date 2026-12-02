@@ -254,12 +254,18 @@ func (c *GraphCache[S, T]) recordVertexCausalBarrierLocked(key S, ts hlc.Timesta
 }
 
 func (c *GraphCache[S, T]) recordVertexCausalBarrierWithIdentityLocked(key S, ts hlc.Timestamp, knownIdentity bool) {
+	if c.installVertexCausalBarrierLocked(key, ts, knownIdentity) {
+		c.trackVertexBarrierEditLocked(key, ts)
+	}
+}
+
+func (c *GraphCache[S, T]) installVertexCausalBarrierLocked(key S, ts hlc.Timestamp, knownIdentity bool) bool {
 	if ts == (hlc.Timestamp{}) {
-		return
+		return false
 	}
 	existing, present := c.vertexCausalBarriers[key]
-	if present && ts.Less(existing) {
-		return
+	if present && !existing.Less(ts) {
+		return false
 	}
 	before := knownIdentity || present || c.vertexHasCausalStateLocked(key)
 	if c.vertexCausalBarriers == nil {
@@ -267,6 +273,7 @@ func (c *GraphCache[S, T]) recordVertexCausalBarrierWithIdentityLocked(key S, ts
 	}
 	c.vertexCausalBarriers[key] = ts
 	c.updateVertexCausalIdentityLocked(key, before, true)
+	return true
 }
 
 func (c *GraphCache[S, T]) clearVertexCausalBarrierLocked(key S) {
@@ -277,6 +284,7 @@ func (c *GraphCache[S, T]) clearVertexCausalBarrierLocked(key S) {
 	if len(c.vertexCausalBarriers) == 0 {
 		c.vertexCausalBarriers = nil
 	}
+	c.trackVertexBarrierEditLocked(key, hlc.Timestamp{})
 	c.updateVertexCausalIdentityLocked(key, true, c.vertexHasCausalStateLocked(key))
 }
 

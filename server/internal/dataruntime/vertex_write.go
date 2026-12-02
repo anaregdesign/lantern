@@ -619,14 +619,16 @@ func unownedGraphWriteTouchesVertices(op mutationlog.MutationOp, touched map[str
 // GraphStore may stage it twice on that cut. Keep acknowledgements local to
 // this attempt and leave the retained owner immutable.
 type storedVertexWALWrite struct {
-	owner *storedVertexEffects
-	db    *graphstore.DB
-	wrote []int
+	owner        *storedVertexEffects
+	db           *graphstore.DB
+	wrote        []int
+	barrierWrote []int
 }
 
 func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys graphcache.StorageKeys[string]) (err error) {
 	owner := w.owner
 	w.wrote = w.wrote[:0]
+	w.barrierWrote = w.barrierWrote[:0]
 	if len(keys.Edges) != 0 || len(keys.Contributions) != 0 || len(keys.Vertices) < len(owner.items) {
 		return graphstore.ErrInvalidRow
 	}
@@ -703,6 +705,9 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 			}
 			if err := rows.PutFloor(batch, generation, floorKey, graphstore.Floor{HLC: owner.stamp, Expiration: owner.tombstoneExpiration}); err != nil {
 				return err
+			}
+			if floorKey.Kind == graphstore.VertexBarrier {
+				w.barrierWrote = append(w.barrierWrote, i)
 			}
 			continue
 		}

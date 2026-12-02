@@ -21,6 +21,8 @@ type storageResidency[S comparable, T any] struct {
 	// Startup has validated elapsed Vertex payloads and will install their D3
 	// transitions from committed chunks after the serving owner's admission.
 	recoveryVertexFloorsPending bool
+	trackVertexBarrierEdits     bool
+	graphSnapshotReplay         bool
 	sourceOrderVerified         atomic.Bool
 	pending                     storageSweep[S]
 	structuralCursor            storageStructuralCursor[S]
@@ -176,6 +178,7 @@ func (c *GraphCache[S, T]) StorageVertexRowsPublished(keys []S) {
 	defer c.mu.Unlock()
 	if c.storage != nil {
 		c.releasePublishedVerticesLocked(keys)
+		c.acknowledgeVertexBarrierEditsLocked(keys, nil)
 	}
 }
 
@@ -220,6 +223,10 @@ func (c *GraphCache[S, T]) EquivalentStorageGenerationPublished() {
 }
 
 func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
+	if c.storage.graphSnapshotReplay {
+		c.storage.graphSnapshotReplay = false
+		c.vertexBarrierEdits = nil
+	}
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}
 	c.gcSweepPlan = nil
@@ -234,6 +241,8 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked() {
 	c.vertices.ReleaseValues()
 	c.vertexHLCHighWater = max(c.vertexHLCHighWater, len(c.vertexHLC))
 	c.vertexHLC = nil
+	c.vertexBarrierEdits = nil
+	c.storage.graphSnapshotReplay = false
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}
 	c.bindStorageGCHooks()

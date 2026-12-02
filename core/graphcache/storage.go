@@ -93,8 +93,14 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 			continue
 		}
 		fk := graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key}
-		if err := storeFloor(rows, batch, generation, fk, tombstoneEntry{ts: c.vertexCausalBarriers[key]}); err != nil {
-			return err
+		stamp, writeBarrier := c.vertexCausalBarriers[key], true
+		if c.storage.tracksVertexBarrierEdits() && rows == c.storage.rows {
+			stamp, writeBarrier = c.vertexBarrierEdits[key]
+		}
+		if writeBarrier {
+			if err := storeFloor(rows, batch, generation, fk, tombstoneEntry{ts: stamp}); err != nil {
+				return err
+			}
 		}
 		fk.Kind = graphstore.VertexTombstone
 		if err := storeFloor(rows, batch, generation, fk, c.vertexTombstones[key]); err != nil {

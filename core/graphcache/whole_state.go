@@ -50,8 +50,9 @@ type graphCacheWholeState[S comparable, T any] struct {
 	oldestEdge                     time.Time
 	oldestEdgeContribution         time.Time
 
-	vertexBarriers map[S]hlc.Timestamp
-	edgeBarriers   map[EdgeKey[S]]hlc.Timestamp
+	vertexBarriers     map[S]hlc.Timestamp
+	vertexBarrierEdits map[S]hlc.Timestamp
+	edgeBarriers       map[EdgeKey[S]]hlc.Timestamp
 
 	vertexIdentities     int
 	edgeIdentities       int
@@ -252,8 +253,9 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		oldestEdge:                     c.oldestEdgeTombstoneDeadline,
 		oldestEdgeContribution:         c.oldestEdgeContributionDeadline,
 
-		vertexBarriers: c.vertexCausalBarriers,
-		edgeBarriers:   c.edgeCausalBarriers,
+		vertexBarriers:     c.vertexCausalBarriers,
+		vertexBarrierEdits: c.vertexBarrierEdits,
+		edgeBarriers:       c.edgeCausalBarriers,
 
 		vertexIdentities:     c.vertexCausalIdentityCount,
 		edgeIdentities:       c.edgeCausalIdentityCount,
@@ -296,6 +298,7 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.oldestEdgeContributionDeadline = state.oldestEdgeContribution
 
 	c.vertexCausalBarriers = state.vertexBarriers
+	c.vertexBarrierEdits = state.vertexBarrierEdits
 	c.edgeCausalBarriers = state.edgeBarriers
 
 	c.vertexCausalIdentityCount = state.vertexIdentities

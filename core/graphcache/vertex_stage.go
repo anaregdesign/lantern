@@ -32,12 +32,14 @@ type stagedVertexDictionaryUndo[S comparable] struct {
 }
 
 type stagedVertexCausalUndo[S comparable] struct {
-	hlcMap       map[S]hlc.Timestamp
-	hlcs         map[S]stagedValue[hlc.Timestamp]
-	tombstoneMap map[S]tombstoneEntry
-	tombstones   map[S]stagedValue[tombstoneEntry]
-	barrierMap   map[S]hlc.Timestamp
-	barriers     map[S]stagedValue[hlc.Timestamp]
+	hlcMap         map[S]hlc.Timestamp
+	hlcs           map[S]stagedValue[hlc.Timestamp]
+	tombstoneMap   map[S]tombstoneEntry
+	tombstones     map[S]stagedValue[tombstoneEntry]
+	barrierMap     map[S]hlc.Timestamp
+	barriers       map[S]stagedValue[hlc.Timestamp]
+	barrierEditMap map[S]hlc.Timestamp
+	barrierEdits   map[S]stagedValue[hlc.Timestamp]
 
 	hlcHighWater   int
 	identities     int
@@ -191,6 +193,10 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 	u.tombstones = make(map[S]stagedValue[tombstoneEntry], len(keys))
 	u.barrierMap = c.vertexCausalBarriers
 	u.barriers = make(map[S]stagedValue[hlc.Timestamp], len(keys))
+	u.barrierEditMap = c.vertexBarrierEdits
+	if u.barrierEditMap != nil {
+		u.barrierEdits = make(map[S]stagedValue[hlc.Timestamp], len(keys))
+	}
 	for _, key := range keys {
 		value, ok := c.vertexHLC[key]
 		u.hlcs[key] = stagedValue[hlc.Timestamp]{value: value, set: ok}
@@ -198,6 +204,10 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 		u.tombstones[key] = stagedValue[tombstoneEntry]{value: tombstone, set: ok}
 		barrier, ok := c.vertexCausalBarriers[key]
 		u.barriers[key] = stagedValue[hlc.Timestamp]{value: barrier, set: ok}
+		if u.barrierEdits != nil {
+			stamp, changed := c.vertexBarrierEdits[key]
+			u.barrierEdits[key] = stagedValue[hlc.Timestamp]{value: stamp, set: changed}
+		}
 	}
 	u.hlcHighWater = c.vertexHLCHighWater
 	u.identities = c.vertexCausalIdentityCount
@@ -234,6 +244,7 @@ func restoreStagedVertexCausalUndo[S comparable, T any](
 	restoreStagedValues(&c.vertexHLC, u.hlcMap, u.hlcs)
 	restoreStagedValues(&c.vertexTombstones, u.tombstoneMap, u.tombstones)
 	restoreStagedValues(&c.vertexCausalBarriers, u.barrierMap, u.barriers)
+	restoreStagedValues(&c.vertexBarrierEdits, u.barrierEditMap, u.barrierEdits)
 	c.vertexHLCHighWater = u.hlcHighWater
 	c.vertexCausalIdentityCount = u.identities
 	c.vertexCausalUsageBytes = u.usageBytes

@@ -67,6 +67,7 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	c.BeginSearchIndexRecovery()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.storage.trackVertexBarrierEdits = mode == restoreStorageStartup
 	return c.restoreStorageLocked(ctx, rows.Recovery(view.Rows()), c.applicationTime(), mode)
 }
 
@@ -272,7 +273,7 @@ func (c *GraphCache[S, T]) installRecoveredBucket(key graphstore.EdgeKey[S], buc
 func (c *GraphCache[S, T]) restoreStorageFloor(k graphstore.FloorKey[S], f graphstore.Floor, now time.Time) {
 	switch k.Kind {
 	case graphstore.VertexBarrier:
-		c.recordVertexCausalBarrierLocked(k.Key, f.HLC)
+		c.installVertexCausalBarrierLocked(k.Key, f.HLC, false)
 	case graphstore.EdgeBarrier:
 		c.recordEdgeCausalBarrierLocked(k.Tail, k.Head, f.HLC)
 	case graphstore.VertexTombstone:

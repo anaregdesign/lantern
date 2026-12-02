@@ -282,6 +282,9 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			return nil, err
 		}
 	}
+	if initial == nil && s.runtime != nil && s.runtime.tarp != nil {
+		s.runtime.graph.BeginStorageGraphSnapshotReplay()
+	}
 	s.snapshotReplayStarted = replication.SnapshotReplayStarted(ctx)
 	s.snapshotGenerationAttempted = false
 	s.snapshotDetachedStaging = initial != nil
