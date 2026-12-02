@@ -102,6 +102,17 @@ func (c *Cache[S, T]) PeekResident(key S) (value T, expiry time.Time, present, c
 	return e.value, e.expiration, ok, e.cold
 }
 
+// WithResidentRead lends one stable residency cut without calling the value
+// loader. The callback must not reenter the Cache or retain the lookup.
+func (c *Cache[S, T]) WithResidentRead(read func(lookup func(key S) (value T, expiration time.Time, present, cold bool)) error) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return read(func(key S) (T, time.Time, bool, bool) {
+		e, present := c.cache[key]
+		return e.value, e.expiration, present, e.cold
+	})
+}
+
 // PeekWithExpirationChecked returns storage errors independently of absence.
 func (c *Cache[S, T]) PeekWithExpirationChecked(key S) (value T, expiry time.Time, present bool, err error) {
 	c.mu.RLock()
