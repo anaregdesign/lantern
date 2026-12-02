@@ -340,7 +340,9 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 				slog.String("result", result),
 				slog.Bool("snapshot_fault_remaining_known", true),
 				slog.Bool("snapshot_fault_remaining", snapshotFaultRemaining),
-				slog.Bool("graph_descriptors_reused", reusedGraphDescriptors),
+			}
+			if initial != nil && finishStateKnown {
+				attrs = append(attrs, slog.Bool("graph_descriptors_reused", reusedGraphDescriptors))
 			}
 			// Rejected finishes do not sample current shared state. Sole
 			// installer custody proves only that this latch was not cleared.
