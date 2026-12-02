@@ -75,7 +75,7 @@ func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context,
 		}
 		owner.before[key] = physical
 	}
-	return owner, nil
+	return owner, ctx.Err()
 }
 
 func (o *StoredVertexAbsence[S, T]) physicalRow(view *graphstore.ReadView, key S) (storedVertexAbsenceRow, error) {

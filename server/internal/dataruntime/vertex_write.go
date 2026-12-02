@@ -361,7 +361,7 @@ func (s *Executor) deleteLocalVerticesWithoutTombstonesLocked(
 ) (*pb.DeleteVerticesResponse, error) {
 	keys := op.GetDeleteVertices().GetKeys()
 	if graph := s.stagedLocalVertexGraphLocked(); graph != nil && s.publicationFaultCount == 0 && !s.runtime.ReceiptsEnabled() {
-		stage, err := graph.BeginStoredVertexDeleteWithoutTombstones(context.WithoutCancel(ctx), keys)
+		stage, err := graph.BeginStoredVertexDeleteWithoutTombstones(ctx, keys)
 		if err == nil {
 			defer stage.Abort()
 			return s.deleteStagedLocalVerticesLocked(stage, op, stamp, time.Time{}, false)

@@ -149,6 +149,52 @@ func newStagedGraphFirstVertexRuntime(t testing.TB, dir string) (*ServingRuntime
 	return rt, rt.Executor()
 }
 
+type queuedFloorFreeDeleteMetrics struct {
+	noopHotPathMetrics
+	started chan struct{}
+}
+
+func (m queuedFloorFreeDeleteMetrics) OnBatch(op string, _ int) {
+	if op == "DeleteVertices" {
+		close(m.started)
+	}
+}
+
+func TestFloorFreeVertexDeleteCanceledBeforePublicationAdmission(t *testing.T) {
+	runtime, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	ctx := t.Context()
+	const key = "seed"
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+		t.Fatal(err)
+	}
+	seq := executor.LocalSeq(runtime.clock.NodeID())
+	before := executor.log.Len()
+	started := make(chan struct{})
+	executor.WithHotPathMetrics(queuedFloorFreeDeleteMetrics{started: started})
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	result := make(chan error, 1)
+	executor.replicationCutMu.Lock()
+	go func() {
+		_, err := executor.DeleteVertex(request, &pb.DeleteVertexRequest{Key: key})
+		result <- err
+	}()
+	// The operation has passed its initial context check, but cannot claim
+	// the publication cut until we release it.
+	<-started
+	cancel()
+	executor.replicationCutMu.Unlock()
+	if err := <-result; connect.CodeOf(err) != connect.CodeCanceled {
+		t.Errorf("queued Delete = %v, want Canceled", err)
+	}
+	if after := executor.LocalSeq(runtime.clock.NodeID()); after != seq || executor.log.Len() != before {
+		t.Errorf("canceled Delete advanced origin or relay: origin %d -> %d, relay %d -> %d", seq, after, before, executor.log.Len())
+	}
+	if got, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil || got.GetVertex().GetKey() != key {
+		t.Errorf("Vertex after canceled Delete = %v/%v", got, err)
+	}
+}
+
 func TestPendingLocalNoD4VertexDeleteKeepsPeerPutInRelayOrder(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
