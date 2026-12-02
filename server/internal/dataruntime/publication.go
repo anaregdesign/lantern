@@ -435,6 +435,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					return err
 				}
 				if rebuild != nil {
+					defer rebuild.abort()
 					// The durable selector succeeded and the install still
 					// owns the fault. Committed-view callers can observe it
 					// while recovery builds the projection under the Core cut.
@@ -444,7 +445,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 						slog.String("event", "snapshot_selected_projection_rebuild_start"),
 						slog.String("fault_source", "snapshot_install"),
 						slog.Uint64("attempt_id", attemptID))
-					if err := completeSelectedGraphRebuild(rebuild); err != nil {
+					if err := completeSelectedGraphRebuild(rebuild.complete); err != nil {
 						result = "selected_projection_rebuild_failed"
 						return err
 					}

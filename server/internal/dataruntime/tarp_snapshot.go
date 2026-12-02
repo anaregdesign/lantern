@@ -402,8 +402,7 @@ func (s *Executor) prepareInitialSnapshotProjection(
 		projection.candidate = s.runtime.graph.NewStorageSnapshotCandidate()
 		return projection, nil
 	}
-	if initial.graph == nil && compareGraph && !initial.supersedesAdds && len(initial.pendingAdds) == 0 &&
-		s.runtime.tarp.diskSearch == nil {
+	if initial.graph == nil && compareGraph && !initial.supersedesAdds && len(initial.pendingAdds) == 0 {
 		if err := initial.rows.SealStagedGraph(ctx, projection.target, initial.at); err != nil {
 			return snapshotProjectionSelection{}, err
 		}
@@ -423,11 +422,37 @@ func (s *Executor) prepareInitialSnapshotProjection(
 	return projection, nil
 }
 
+// selectedGraphSnapshotRebuild owns both the Graph stage and the pin, if
+// the selector took one before Search could advance its Service revision.
+type selectedGraphSnapshotRebuild struct {
+	stage   *graphcache.SelectedStorageRebuild[string, *pb.Vertex]
+	withPin bool
+	view    *graphstore.ReadView
+	pinErr  error
+}
+
+func (r *selectedGraphSnapshotRebuild) abort() {
+	r.stage.Abort()
+	if r.view != nil {
+		_ = r.view.Close()
+		r.view = nil
+	}
+}
+
+func (r *selectedGraphSnapshotRebuild) complete(ctx context.Context) error {
+	if !r.withPin {
+		return r.stage.Complete(ctx)
+	}
+	view := r.view
+	r.view = nil
+	return r.stage.CompletePinned(ctx, view, r.pinErr)
+}
+
 // publishTarpGraphSnapshot runs under the final publication latch. The
 // generation checks its original active revision before selecting the target.
 func (s *Executor) publishTarpGraphSnapshot(
 	ctx context.Context, prepared *preparedTarpGraphSnapshot, check func() error,
-) (rebuild func(context.Context) error, _ error) {
+) (rebuild *selectedGraphSnapshotRebuild, _ error) {
 	r := s.runtime.tarp
 	next := prepared.relay
 	var remote hlc.Timestamp
@@ -460,8 +485,17 @@ func (s *Executor) publishTarpGraphSnapshot(
 	if err != nil {
 		return nil, err
 	}
+	var selectedRebuild *selectedGraphSnapshotRebuild
+	if graphStage != nil && graphStage.rebuild != nil {
+		selectedRebuild = &selectedGraphSnapshotRebuild{stage: graphStage.rebuild, withPin: r.diskSearch != nil}
+	}
 	defer func() {
-		if rebuild == nil {
+		if rebuild != nil {
+			return
+		}
+		if selectedRebuild != nil {
+			selectedRebuild.abort()
+		} else {
 			graphStage.abort()
 		}
 	}()
@@ -478,7 +512,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
-		err := projection.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
+		validate := func(active, staged uint64, snap *tarp.Snapshot) error {
 			if err := check(); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
@@ -504,8 +538,21 @@ func (s *Executor) publishTarpGraphSnapshot(
 				}
 			}
 			return nil
-		})
-		if errors.Is(err, graphstore.ErrGenerationChanged) {
+		}
+		var err error
+		if selectedRebuild != nil && selectedRebuild.withPin {
+			var selected bool
+			selectedRebuild.view, selected, err = projection.target.PublishAndPinSealedGraph(ctx, validate)
+			if selected {
+				// Even a failed pin follows a confirmed marker. Publish the
+				// ring, clock and origins once, then report local failure.
+				selectedRebuild.pinErr = err
+				return nil
+			}
+		} else {
+			err = projection.target.Publish(ctx, validate)
+		}
+		if errors.Is(err, graphstore.ErrGenerationChanged) || errors.Is(err, graphstore.ErrGenerationGraphUnverified) {
 			return &mutationlog.DefiniteWALAbort{Cause: err}
 		}
 		return err
@@ -523,10 +570,10 @@ func (s *Executor) publishTarpGraphSnapshot(
 		}
 		clockStage.Commit()
 	})
-	if err == nil && graphStage != nil && graphStage.rebuild != nil {
+	if err == nil && selectedRebuild != nil {
 		// Keep the Core publication locks until the caller completes local
 		// recovery. The Log lock has already been released.
-		return graphStage.rebuild, nil
+		return selectedRebuild, nil
 	}
 	if err == nil && graphStage == nil {
 		if projection.reusesDescriptors() {

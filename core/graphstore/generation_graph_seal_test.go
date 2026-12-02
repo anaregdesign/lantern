@@ -72,6 +72,9 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if !target.MatchesSelectedRead(view) || target.MatchesSelectedRead(previous) {
+		t.Fatal("selected read check accepted the predecessor or rejected the immutable marker pin")
+	}
 	if late, err := target.PinSelectedSealedGraph(ctx); late != nil || !errors.Is(err, ErrGenerationChanged) {
 		t.Fatalf("late pin = %v/%v", late, err)
 	}
@@ -88,6 +91,9 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 		t.Fatalf("pinned Service row = %q/%v", got, err)
 	}
 	if err := db.WithReadView(func(current *ReadView) error {
+		if target.MatchesSelectedRead(current) {
+			t.Fatal("selected read check accepted a later Service revision")
+		}
 		got, err := current.Snapshot.Get(service)
 		if err != nil || string(got) != "advanced" || current.Revision != view.Revision+1 {
 			t.Fatalf("active Service row = %q/%v at revision %d", got, err, current.Revision)

@@ -27,6 +27,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -3708,7 +3709,7 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 	for _, mode := range []string{
 		"permanent", "finite selected rebuild", "selector refusal", "finite selector refusal",
-		"postselector peer cancellation", "postselector selected read failure",
+		"postselector peer cancellation", "postselector selected read failure", "finite selected rebuild with disk Search",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
@@ -3760,12 +3761,43 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				}
 				put(executor, seedID, 2, before)
 			}
+			withDiskSearch := mode == "finite selected rebuild with disk Search"
+			searchConfig := tarpSearchStartup{
+				corpus: "test", fingerprint: "search/v1", maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+				project:  func(_ string, value *pb.Vertex) search.Document { return search.Text(value.GetString_()) },
+				analyzer: search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+			}
+			var indexDirectory string
+			if withDiskSearch {
+				indexDirectory = filepath.Join(t.TempDir(), "search")
+			}
+			startSearch := func(runtime *ServingRuntime) {
+				t.Helper()
+				derived, err := tarp.Open(indexDirectory, tarp.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := runtime.startOwnedDiskSearch(ctx, derived, searchConfig, 10*time.Millisecond, 4*time.Second); err != nil {
+					t.Fatal(errors.Join(err, derived.Close()))
+				}
+			}
 			refused := strings.HasSuffix(mode, "selector refusal")
 			rebuildFailed := mode == "postselector selected read failure"
 			if strings.HasPrefix(mode, "finite ") || strings.HasPrefix(mode, "postselector ") {
 				after.Expiration = now.Add(time.Hour)
 			}
 			put(sender.Executor(), sourceID, 1, after)
+			if withDiskSearch {
+				startSearch(target)
+				if err := sender.Executor().ApplyMutation(ctx, &pb.Mutation{
+					NamespaceFormat: namespace, Origin: sourceID[:], Seq: 2, Hlc: newHLC(now.UnixNano()+3, sourceID),
+					Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+						Vertex: &pb.Vertex{Key: key.Head, Value: &pb.Vertex_String_{String_: "selected"}},
+					}}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			baseCausal := target.graph.CausalMetadataStats()
 			old, err := target.GraphStore().Read()
 			if err != nil {
@@ -3903,6 +3935,16 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 			checkSelected := func(runtime *ServingRuntime) {
 				t.Helper()
 				want, seq := after, uint64(1)
+				if withDiskSearch {
+					seq = 2
+					hits, err := (searchReader{service: runtime.Executor()}).Capture(ctx, query.Spec{
+						Query: "selected", Limit: 5, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+					})
+					if err != nil || hits.BackendError != nil || len(hits.Hits) != 1 || hits.Hits[0].GetKey() != key.Head ||
+						hits.Hits[0].GetVertex().GetString_() != "selected" {
+						t.Fatalf("Search did not select the rebuilt Graph: %+v/%v", hits, err)
+					}
+				}
 				if refused {
 					want, seq = before, 0
 				}
@@ -3941,7 +3983,11 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 			if err := errors.Join(old.Close(), target.Close()); err != nil {
 				t.Fatal(err)
 			}
-			checkSelected(open(dir, targetID))
+			reopened := open(dir, targetID)
+			if withDiskSearch {
+				startSearch(reopened)
+			}
+			checkSelected(reopened)
 		})
 	}
 }
@@ -3969,6 +4015,14 @@ func testSelectedGraphOnlyProjectionWindow(
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	disk := receiver.runtime.tarp.diskSearch
+	var oldSearch *search.DiskIndex
+	if disk != nil {
+		oldSearch = disk.base.Load()
+		if oldSearch == nil || oldSearch.Source().Epoch != old.Generation {
+			t.Fatal("initial disk Search generation is unverified")
+		}
+	}
 	selected, releaseRebuild := make(chan struct{}), make(chan struct{})
 	resumeRebuild := sync.OnceFunc(func() { close(releaseRebuild) })
 	defer resumeRebuild()
@@ -4016,7 +4070,34 @@ func testSelectedGraphOnlyProjectionWindow(
 	}
 	db := receiver.runtime.GraphStore()
 	wantRevision := old.Revision + 1
-	if revision := db.CommittedRevision(); revision != wantRevision {
+	if disk != nil {
+		awaitSearchRefresh(t, func() bool {
+			active := disk.base.Load()
+			return active != nil && active.BaseID() != oldSearch.BaseID() && active.Source().Epoch != oldSearch.Source().Epoch
+		})
+		if err := db.WithReadView(func(active *graphstore.ReadView) error {
+			if active.Generation == old.Generation || active.Revision <= old.Revision+1 {
+				return fmt.Errorf("Search did not advance the active revision during rebuild: %d/%d → %d/%d",
+					old.Generation, old.Revision, active.Generation, active.Revision)
+			}
+			ref, err := readTarpSearchBaseRef(ctx, active)
+			if selected := disk.base.Load(); err != nil || selected == nil || ref.ID != selected.BaseID() || ref.Source.Epoch != active.Generation {
+				return fmt.Errorf("worker selected wrong Search authority during rebuild: %+v/%v", ref, err)
+			}
+			wantRevision = active.Revision
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		oldRef, err := readTarpSearchBaseRef(ctx, old)
+		if err != nil || oldRef.ID != oldSearch.BaseID() || oldRef.Source.Epoch != old.Generation {
+			t.Fatalf("new Search selection crossed old pinned Graph: %+v/%v", oldRef, err)
+		}
+		_, err = (searchReader{service: receiver}).Capture(ctx, query.Spec{Query: "selected", Limit: 2})
+		if connect.CodeOf(err) != connect.CodeOf(publicationGapError()) {
+			t.Fatalf("Search served during selected Graph rebuild: %v", err)
+		}
+	} else if revision := db.CommittedRevision(); revision != wantRevision {
 		t.Fatalf("rebuild started at revision %d, want %d", revision, wantRevision)
 	}
 

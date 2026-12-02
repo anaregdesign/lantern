@@ -462,7 +462,7 @@ func (s *Executor) commitReceiptBaselineAttempt(
 				slog.Uint64("generation", tarpInstall.projection.stagedGeneration))
 			// The mutation Log has released its lock. Keep the exclusive
 			// committed view and the receipt admission through local restore.
-			if err := completeSelectedGraphRebuild(graphStage.rebuild); err != nil {
+			if err := completeSelectedGraphRebuild(graphStage.rebuild.Complete); err != nil {
 				s.markReceiptCommitFaultLocked()
 				selectedRebuildErr = fmt.Errorf("%w: %w", errReceiptBaselineSelectedRebuild, err)
 				return selectedRebuildErr

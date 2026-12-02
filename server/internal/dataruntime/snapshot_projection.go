@@ -1,7 +1,6 @@
 package dataruntime
 
 import (
-	"context"
 	"errors"
 	"time"
 
@@ -70,7 +69,7 @@ func (p snapshotProjectionSelection) matchesCuts(active, staged uint64) bool {
 // fold owners. Both keep the selected change private until commit.
 type snapshotProjectionStage struct {
 	finish  func(bool)
-	rebuild func(context.Context) error
+	rebuild *graphcache.SelectedStorageRebuild[string, *pb.Vertex]
 }
 
 func (s *snapshotProjectionStage) commit() {
@@ -99,7 +98,7 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 	}
 	switch p.method {
 	case snapshotProjectionSelectedRebuild:
-		if runtime.ReceiptsEnabled() || runtime.tarp.diskSearch != nil {
+		if runtime.ReceiptsEnabled() {
 			return nil, graphstore.ErrGenerationChanged
 		}
 		stage, err := runtime.graph.BeginSelectedGraphOnlyStorageRebuild(p.coldBase, p.target, p.rebuildAt)
@@ -173,7 +172,7 @@ func prepareSnapshotSelectedRebuild(stage *graphcache.SelectedStorageRebuild[str
 				stage.Abort()
 			}
 		},
-		rebuild: stage.Complete,
+		rebuild: stage,
 	}, nil
 }
 

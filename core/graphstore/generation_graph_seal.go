@@ -74,6 +74,13 @@ func (g *Generation) pinSelectedSealedGraphLocked() (*ReadView, error) {
 	return db.Read()
 }
 
+// MatchesSelectedRead verifies the immutable cut bound by this selector.
+// The active revision may already have moved after this view was pinned.
+func (g *Generation) MatchesSelectedRead(view *ReadView) bool {
+	return view != nil && view.db == g.db && view.Snapshot == view.rows.snapshot &&
+		view.Generation == g.id && view.rows.generation == g.id && view.Revision == g.baseRevision+1
+}
+
 func (g *Generation) sealGraph(ctx context.Context, verify func(GenerationRows) error) error {
 	db := g.db
 	db.mu.Lock()
