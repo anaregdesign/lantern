@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -1191,7 +1192,7 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 			var published [2]bool
 			check(published, -1)
 			if !tc.survivor {
-				checkDetachedEdgeThirdWrites(t, rt, s, key, original, kept, false)
+				checkDetachedEdgeThirdWrites(t, rt, s, key, original, deletion, kept, false)
 				check(published, -1)
 			}
 			for _, i := range order {
@@ -1201,7 +1202,7 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 				published[i] = true
 				check(published, i)
 				if !tc.survivor && (!published[0] || !published[1]) {
-					checkDetachedEdgeThirdWrites(t, rt, s, key, original, kept, published[1])
+					checkDetachedEdgeThirdWrites(t, rt, s, key, original, deletion, kept, published[1])
 					check(published, -1)
 				}
 			}
@@ -1245,7 +1246,7 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 	}
 }
 
-func checkDetachedEdgeThirdWrites(t *testing.T, rt *ServingRuntime, s *Executor, key graphstore.EdgeKey[string], original, peerAdd *pb.Mutation, deleteCommitted bool) {
+func checkDetachedEdgeThirdWrites(t *testing.T, rt *ServingRuntime, s *Executor, key graphstore.EdgeKey[string], original, deletion, peerAdd *pb.Mutation, deleteCommitted bool) {
 	t.Helper()
 	ctx := t.Context()
 	edge := &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 5}
@@ -1290,8 +1291,19 @@ func checkDetachedEdgeThirdWrites(t *testing.T, rt *ServingRuntime, s *Executor,
 			t.Fatalf("third peer origin advanced to %d", seq)
 		}
 	}
-	if s.coveredWALOnlySnapshotRepairs(func(hlc.NodeID, uint64, hlc.Timestamp) bool { return true }) {
-		t.Fatal("covering GraphOnly Snapshot classified detached graph owners as WAL-only")
+	initial := &initialTarpGraphSnapshot{header: &pb.SnapshotHeader{
+		CutoffHlc: peerAdd.GetHlc(),
+		CutoffSeqPerOrigin: map[string]uint64{
+			hex.EncodeToString(original.GetOrigin()): original.GetSeq(),
+			hex.EncodeToString(deletion.GetOrigin()): deletion.GetSeq(),
+		},
+	}}
+	finish, err := s.beginSnapshotInstallChecked(ctx, func() error { return nil }, initial)
+	if finish != nil {
+		_ = finish(false)
+	}
+	if finish != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("covering GraphOnly Snapshot on detached Edge = %v, want FailedPrecondition", err)
 	}
 	rows, err := graphstorage.Rows()
 	if err != nil {
