@@ -111,12 +111,21 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 		t.Fatal(err)
 	}
 	now = deadline.Add(time.Second)
+	vertexUsage := c.CausalMetadataStats()
+	pinned, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
 	w := c.edges.bucket(pair.Tail, pair.Head)
 	if online {
 		// The bounded path and clock-rollback reads must not hydrate an
 		// entire cold bucket to prune one row or fold the surviving rows.
 		reader := w.reader
 		w.reader = summaryOnlyReader{c.edges.edgeReader(pair.Tail, pair.Head).load(), t}
+		// Model a cold Vertex with correct aggregate accounting whose
+		// exact watermark lives only in the stored metadata preimage.
+		delete(c.vertexHLC, "tick")
 		gate := func(commit func() error) error { return commit() }
 		if vertices, edges, dangling, err := c.reclaimOnlineStorage(t.Context(), gate, now); err != nil || vertices != 1 || edges != 1 || dangling != 0 {
 			t.Fatalf("online expired vertices=%d edges=%d dangling=%d err=%v", vertices, edges, dangling, err)
@@ -136,6 +145,19 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 		}
 	}
 	now = start.Add(-time.Hour)
+	usage := c.CausalMetadataStats()
+	if usage.VertexEntries != vertexUsage.VertexEntries || usage.VertexEstimatedBytes != vertexUsage.VertexEstimatedBytes ||
+		usage.VertexEntriesHighWater != vertexUsage.VertexEntriesHighWater || usage.VertexEstimatedBytesHighWater != vertexUsage.VertexEstimatedBytesHighWater {
+		t.Fatalf("expiry changed Vertex causal accounting: before %+v, after %+v", vertexUsage, usage)
+	}
+	if vertex, found, err := rows.GetVertex(pinned.Snapshot, pinned.Generation, "tick"); err != nil || !found || vertex.HLC != old || !vertex.Expiration.Equal(deadline) {
+		t.Fatalf("expiry changed old pinned Vertex: %+v/%t/%v", vertex, found, err)
+	}
+	older := old
+	older.WallNs--
+	if c.PutVertexWithExpirationHLC("tick", "resurrected", time.Time{}, older) {
+		t.Fatal("wall-clock rollback allowed an older Put across the expiry floor")
+	}
 	if w == nil || !w.cold || w.values != nil {
 		t.Fatal("swept bucket kept its payload")
 	}
