@@ -369,8 +369,9 @@ func (c *GraphCache[S, T]) DeleteVerticesFromAppliedCut(ctx context.Context, key
 	return outcomes, err
 }
 
-// TryApplyOwnedPeerD3Put applies an explicit singleton causal barrier on a
-// clean serving cut. Only its accepted final slot can arm WAL ownership.
+// TryApplyOwnedPeerD3Put applies an explicit singleton causal barrier. The
+// serving publisher excludes pending effects touching this key. Only an
+// accepted final slot can register WAL ownership.
 func (c *GraphCache[S, T]) TryApplyOwnedPeerD3Put(ctx context.Context, key S, stamp hlc.Timestamp) ([]PutOutcome, *StoredVertexAbsence[S, T], error) {
 	var candidate, owner *StoredVertexAbsence[S, T]
 	readBefore := func() (map[S]storedVertexBefore, error) {
@@ -390,7 +391,9 @@ func (c *GraphCache[S, T]) TryApplyOwnedPeerD3Put(ctx context.Context, key S, st
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		c.storage.vertexAbsence = candidate
+		if err := candidate.registerLocked(); err != nil {
+			return err
+		}
 		owner = candidate
 		return nil
 	})
@@ -421,7 +424,9 @@ func (c *GraphCache[S, T]) TryApplyOwnedPeerD4Delete(ctx context.Context, key S,
 	if len(accepted) == 0 {
 		return nil, nil, nil
 	}
-	c.storage.vertexAbsence = owner
+	if err := owner.registerLocked(); err != nil {
+		return nil, nil, err
+	}
 	c.deleteVerticesLocked(keys, false)
 	c.applyVertexBarrierPreimageLocked(key, before.barrier.HLC)
 	c.recordVertexDeleteFloorsLocked(key, stamp, expiration, before.tombstone, before.coldClocked)
@@ -437,7 +442,7 @@ func (c *GraphCache[S, T]) prepareOwnedPeerTerminalLocked(ctx context.Context, k
 	if err := c.StorageError(); err != nil {
 		return nil, storedVertexBefore{}, err
 	}
-	if c.pendingVertexAbsenceLocked() != nil {
+	if c.pendingVertexAbsenceLocked(key) != nil || !expiration.IsZero() && c.hasPendingVertexAbsencesLocked() {
 		return nil, storedVertexBefore{}, ErrStoredVertexAbsencePending
 	}
 	if err := ctx.Err(); err != nil {

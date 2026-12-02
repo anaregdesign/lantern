@@ -42,7 +42,7 @@ func (c *GraphCache[S, T]) TryOwnedFloorFreePrefixDelete(ctx context.Context, pr
 	if err := c.StorageError(); err != nil {
 		return nil, nil, true, err
 	}
-	if c.pendingVertexAbsenceLocked() != nil {
+	if c.hasPendingVertexAbsencesLocked() {
 		return nil, nil, true, ErrStoredVertexAbsencePending
 	}
 	if err := ctx.Err(); err != nil {
@@ -59,7 +59,9 @@ func (c *GraphCache[S, T]) TryOwnedFloorFreePrefixDelete(ctx context.Context, pr
 	if err := ctx.Err(); err != nil {
 		return nil, nil, true, err
 	}
-	c.storage.vertexAbsence = owner
+	if err := owner.registerLocked(); err != nil {
+		return nil, nil, true, err
+	}
 	c.applyFloorFreePrefixDeleteLocked(plan.keys, nil, &plan)
 	return plan.keys, owner, true, nil
 }

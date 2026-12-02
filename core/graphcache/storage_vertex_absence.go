@@ -121,7 +121,7 @@ func (tx *VertexDeleteTransaction[S, T]) OwnRejectedTombstones(ctx context.Conte
 
 func (s *stagedVertexMutation[S, T]) ownRejectedVertexEffects(ctx context.Context, candidate *storedVertexTerminalPreimage, terminal []int) (uint64, *StoredVertexAbsence[S, T], error) {
 	c := s.cache
-	if !s.applied || c.pendingVertexAbsenceLocked() != nil {
+	if !s.applied || c.hasPendingVertexAbsencesLocked() {
 		return 0, nil, nil
 	}
 	for _, i := range terminal {
@@ -172,7 +172,9 @@ func (s *stagedVertexMutation[S, T]) ownRejectedVertexEffects(ctx context.Contex
 		return 0, nil, err
 	}
 	if owner != nil {
-		c.storage.vertexAbsence = owner
+		if err := owner.registerLocked(); err != nil {
+			return 0, nil, err
+		}
 		s.absence = owner
 	}
 	return lineage, owner, nil
@@ -180,11 +182,59 @@ func (s *stagedVertexMutation[S, T]) ownRejectedVertexEffects(ctx context.Contex
 
 var ErrStoredVertexAbsencePending = errors.New("graphcache: Vertex absence awaits its original WAL owner")
 
-func (c *GraphCache[S, T]) pendingVertexAbsenceLocked() *StoredVertexAbsence[S, T] {
+func (c *GraphCache[S, T]) pendingVertexAbsenceLocked(key S) *StoredVertexAbsence[S, T] {
 	if c.storage == nil {
 		return nil
 	}
-	return c.storage.vertexAbsence
+	return c.storage.vertexAbsences[key]
+}
+
+func (c *GraphCache[S, T]) hasPendingVertexAbsencesLocked() bool {
+	return c.storage != nil && len(c.storage.vertexAbsences) != 0
+}
+
+// Register a request's entire footprint before making any absence visible.
+// The serving queue bounds the pending operations. The index stores only
+// their owned keys and is empty when all original WALs have selected.
+func (o *StoredVertexAbsence[S, T]) registerLocked() error {
+	if o.storage == nil || o.cache.storage != o.storage || len(o.before) == 0 {
+		return ErrStoredVertexAbsencePending
+	}
+	for key := range o.before {
+		if o.storage.vertexAbsences[key] != nil {
+			return ErrStoredVertexAbsencePending
+		}
+	}
+	if o.storage.vertexAbsences == nil {
+		o.storage.vertexAbsences = make(map[S]*StoredVertexAbsence[S, T], len(o.before))
+	}
+	for key := range o.before {
+		o.storage.vertexAbsences[key] = o
+	}
+	return nil
+}
+
+func (o *StoredVertexAbsence[S, T]) registeredLocked() bool {
+	if o.storage == nil || o.cache.storage != o.storage || len(o.before) == 0 {
+		return false
+	}
+	for key := range o.before {
+		if o.storage.vertexAbsences[key] != o {
+			return false
+		}
+	}
+	return true
+}
+
+func (o *StoredVertexAbsence[S, T]) releaseLocked() {
+	for key := range o.before {
+		if o.storage.vertexAbsences[key] == o {
+			delete(o.storage.vertexAbsences, key)
+		}
+	}
+	if len(o.storage.vertexAbsences) == 0 {
+		o.storage.vertexAbsences = nil
+	}
 }
 
 func (o *StoredVertexAbsence[S, T]) owns(key S) bool {
@@ -214,7 +264,7 @@ func (o *StoredVertexAbsence[S, T]) afterTombstone(key S) graphstore.Floor {
 func (o *StoredVertexAbsence[S, T]) StoreTerminalRows(ctx context.Context, view *graphstore.ReadView, rows *graphstore.Rows[S, T], batch graphstore.Writer, keys StorageKeys[S], floor graphstore.Floor) error {
 	o.cache.mu.RLock()
 	defer o.cache.mu.RUnlock()
-	if o.cache.pendingVertexAbsenceLocked() != o || !o.matchesScope(keys) ||
+	if !o.registeredLocked() || !o.matchesScope(keys) ||
 		o.terminal.ts == (hlc.Timestamp{}) || !o.terminal.matchesFloor(floor) {
 		return ErrStoredVertexAbsencePending
 	}
@@ -254,7 +304,7 @@ func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context,
 	if c.storage == nil {
 		return nil, errors.New("graphcache: floor-free staging requires bound storage")
 	}
-	if c.storage.vertexAbsence != nil {
+	if c.hasPendingVertexAbsencesLocked() {
 		return nil, ErrStoredVertexAbsencePending
 	}
 	view, err := c.storage.read()
@@ -268,7 +318,7 @@ func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context,
 }
 
 func (c *GraphCache[S, T]) prepareStoredVertexAbsenceOnCutLocked(ctx context.Context, view *graphstore.ReadView, keys []S, matches func(S, storedVertexBefore) bool) (*StoredVertexAbsence[S, T], error) {
-	if c.storage.vertexAbsence != nil {
+	if c.hasPendingVertexAbsencesLocked() {
 		return nil, ErrStoredVertexAbsencePending
 	}
 	owner := &StoredVertexAbsence[S, T]{
@@ -315,20 +365,47 @@ func (o *StoredVertexAbsence[S, T]) physicalRowFromMetadata(view *graphstore.Rea
 	return storedVertexAbsenceRow{preimage: before, payload: sha256.Sum256(vertex.Value)}, nil
 }
 
+func (o *StoredVertexAbsence[S, T]) matchesCut(view *graphstore.ReadView) bool {
+	return view != nil && view.Database() == o.storage.db && view.Lineage() == o.lineage
+}
+
 func (o *StoredVertexAbsence[S, T]) checkPinned(ctx context.Context, view *graphstore.ReadView) error {
-	if view == nil || view.Database() != o.storage.db || view.Lineage() != o.lineage {
+	if !o.matchesCut(view) {
 		return graphstore.ErrGenerationChanged
 	}
 	for key, expected := range o.before {
-		if err := ctx.Err(); err != nil {
+		if err := o.checkPinnedRow(ctx, view, key, expected); err != nil {
 			return err
 		}
-		physical, err := o.physicalRow(view, key)
-		if err != nil {
-			return err
+	}
+	return nil
+}
+
+func (o *StoredVertexAbsence[S, T]) checkPinnedRow(ctx context.Context, view *graphstore.ReadView, key S, expected storedVertexAbsenceRow) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	physical, err := o.physicalRow(view, key)
+	if err != nil {
+		return err
+	}
+	if physical != expected {
+		return graphstore.ErrInvalidRow
+	}
+	return nil
+}
+
+func (c *GraphCache[S, T]) checkPendingVertexAbsencesLocked(ctx context.Context, view *graphstore.ReadView) error {
+	if c.storage == nil {
+		return nil
+	}
+	for key, owner := range c.storage.vertexAbsences {
+		before, found := owner.before[key]
+		if !found || !owner.matchesCut(view) {
+			return graphstore.ErrGenerationChanged
 		}
-		if physical != expected {
-			return graphstore.ErrInvalidRow
+		if err := owner.checkPinnedRow(ctx, view, key, before); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -356,7 +433,7 @@ func (o *StoredVertexAbsence[S, T]) StoreRows(ctx context.Context, rows *graphst
 }
 
 func (o *StoredVertexAbsence[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
-	if o.cache.pendingVertexAbsenceLocked() != o || !o.matchesScope(keys) || o.terminal.ts != (hlc.Timestamp{}) {
+	if !o.registeredLocked() || !o.matchesScope(keys) || o.terminal.ts != (hlc.Timestamp{}) {
 		return ErrStoredVertexAbsencePending
 	}
 	return o.storage.withBorrowedRows(snap, generation, func(view *graphstore.ReadView) error {
@@ -390,7 +467,7 @@ func (o *StoredVertexAbsence[S, T]) StorageVerticesPublished(keys StorageKeys[S]
 }
 
 func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
-	if o.cache.pendingVertexAbsenceLocked() != o || !o.matchesScope(keys) {
+	if !o.registeredLocked() || !o.matchesScope(keys) {
 		return
 	}
 	view, err := o.storage.read()
@@ -424,5 +501,5 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 			o.cache.releaseVertexTombstoneEditLocked(key, o.terminal.floor())
 		}
 	}
-	o.storage.vertexAbsence = nil
+	o.releaseLocked()
 }

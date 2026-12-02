@@ -66,29 +66,46 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 		}
 		return outcomes, owner, nil
 	}
-	if graph := s.cleanStoredGraphLocked(); graph != nil {
-		if len(items) == 1 && items[0].CausalBarrier && !s.runtime.ReceiptsEnabled() {
-			outcomes, absence, err := graph.TryApplyOwnedPeerD3Put(context.Background(), items[0].Key, ts)
-			if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
-				return nil, nil, errPendingVertexPutRepair
-			}
-			if err != nil {
-				return nil, nil, err
-			}
-			if absence != nil {
-				return outcomes, &storedVertexEffects{
-					stamp: ts, items: []storedVertexEffect{{key: items[0].Key}}, absence: absence,
-				}, nil
-			}
-		}
-		outcomes, err := graph.ApplyVertexPutsFromCommittedCut(context.Background(), items, ts)
-		return outcomes, nil, err
+	graph := s.cleanStoredGraphLocked()
+	dirty := graph == nil
+	if dirty {
+		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
 	}
-	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
+	if graph == nil {
+		return s.mutations.PutVerticesWithExpirationHLCOutcomes(items, ts), nil, nil
+	}
+	if len(items) == 1 && items[0].CausalBarrier && !s.runtime.ReceiptsEnabled() &&
+		(!dirty || graph.StorageBoundTo(s.runtime.GraphStore()) && s.canOwnDisjointVertexBarrierLocked(items[0].Key)) {
+		outcomes, absence, err := graph.TryApplyOwnedPeerD3Put(context.Background(), items[0].Key, ts)
+		if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+			return nil, nil, errPendingVertexPutRepair
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if absence != nil {
+			return outcomes, &storedVertexEffects{
+				stamp: ts, items: []storedVertexEffect{{key: items[0].Key}}, absence: absence,
+			}, nil
+		}
+	}
+	if dirty {
 		outcomes, err := graph.ApplyVertexPutsFromAppliedCut(ctx, items, ts)
 		return outcomes, nil, err
 	}
-	return s.mutations.PutVerticesWithExpirationHLCOutcomes(items, ts), nil, nil
+	outcomes, err := graph.ApplyVertexPutsFromCommittedCut(context.Background(), items, ts)
+	return outcomes, nil, err
+}
+
+// Prove that no earlier faulted writer can publish the proposed key.
+func (s *Executor) canOwnDisjointVertexBarrierLocked(key string) bool {
+	touched := map[string]struct{}{key: {}}
+	return !s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		if owner := ownedVertexEffect(op); owner != nil {
+			return slices.ContainsFunc(owner.items, func(item storedVertexEffect) bool { return item.key == key })
+		}
+		return unownedGraphWriteTouchesVertices(op, touched)
+	})
 }
 
 func (s *Executor) deleteVerticesWithoutTombstonesLocked(ctx context.Context, keys []string) (graphcache.DeleteOutcomes, error) {

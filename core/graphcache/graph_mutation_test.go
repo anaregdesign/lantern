@@ -169,7 +169,7 @@ func TestStoredGraphMutationUntouchedEndpointUsesAppliedCut(t *testing.T) {
 					t.Fatal(err)
 				}
 				deletion.Commit()
-				if c.pendingVertexAbsenceLocked() != deletion.StoredAbsence() {
+				if c.pendingVertexAbsenceLocked("tail") != deletion.StoredAbsence() {
 					t.Fatal("staged Delete did not retain its unacknowledged owner")
 				}
 			case "missing committed metadata", "changed committed deadline":

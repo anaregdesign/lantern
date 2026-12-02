@@ -55,6 +55,9 @@ const (
 )
 
 func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, mode storageRestoreMode) error {
+	if c.hasPendingVertexAbsencesLocked() {
+		return ErrStoredVertexAbsencePending
+	}
 	if c.vertices.Count() != 0 || c.edges.count() != 0 {
 		return errors.New("graphcache: recovery requires an empty cache")
 	}

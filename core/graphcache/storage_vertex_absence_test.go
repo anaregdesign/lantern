@@ -12,6 +12,42 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestStoredVertexAbsenceRegistrationRejectsOverlapAtomically(t *testing.T) {
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.storage = &storageResidency[string, string]{}
+	makeOwner := func(keys ...string) *StoredVertexAbsence[string, string] {
+		owner := &StoredVertexAbsence[string, string]{cache: graph, storage: graph.storage, before: make(map[string]storedVertexAbsenceRow)}
+		for _, key := range keys {
+			owner.before[key] = storedVertexAbsenceRow{}
+		}
+		return owner
+	}
+	first := makeOwner("first", "shared")
+	second := makeOwner("second")
+	overlap := makeOwner("shared", "unclaimed")
+	for _, owner := range []*StoredVertexAbsence[string, string]{first, second} {
+		if err := owner.registerLocked(); err != nil || !owner.registeredLocked() {
+			t.Fatalf("register disjoint owner: %v", err)
+		}
+	}
+	if err := overlap.registerLocked(); !errors.Is(err, ErrStoredVertexAbsencePending) || overlap.registeredLocked() ||
+		graph.pendingVertexAbsenceLocked("unclaimed") != nil {
+		t.Fatalf("overlap registration changed any key: %v", err)
+	}
+	overlap.releaseLocked()
+	if !first.registeredLocked() || !second.registeredLocked() {
+		t.Fatal("aborting an unregistered owner released an original mask")
+	}
+	first.releaseLocked()
+	if first.registeredLocked() || !second.registeredLocked() || graph.pendingVertexAbsenceLocked("shared") != nil {
+		t.Fatal("first release removed a wrong mask")
+	}
+	second.releaseLocked()
+	if graph.hasPendingVertexAbsencesLocked() || graph.storage.vertexAbsences != nil {
+		t.Fatal("last release retained the pending-key map")
+	}
+}
+
 func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *testing.T) {
 	const key = "terminal"
 	now := time.Unix(4100, 0).UTC()
@@ -114,7 +150,7 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 				}
 				owner = repair
 			}
-			if owner == nil || graph.pendingVertexAbsenceLocked() != owner {
+			if owner == nil || graph.pendingVertexAbsenceLocked(key) != owner {
 				t.Fatal("accepted terminal effect has no owner")
 			}
 			publish := func(scope StorageKeys[string], floor graphstore.Floor) error {
@@ -137,7 +173,7 @@ func TestStoredVertexTerminalAbsenceChecksExactPreimageAndAcknowledgement(t *tes
 				t.Fatal(err)
 			}
 			owner.StorageVerticesPublished(keys)
-			if graph.pendingVertexAbsenceLocked() != nil || graph.StorageError() != nil || graph.VertexCount() != 0 {
+			if graph.hasPendingVertexAbsencesLocked() || graph.StorageError() != nil || graph.VertexCount() != 0 {
 				t.Fatalf("exact acknowledgement did not settle the terminal effect: %v", graph.StorageError())
 			}
 			oldRow, found, err := rows.GetVertex(old.Snapshot, old.Generation, key)
@@ -205,7 +241,7 @@ func TestStoredVertexRejectedPutClearsItsCanceledBarrier(t *testing.T) {
 	}
 	effects := []VertexItem[string, string]{live}
 	lineage, owner, err := stage.OwnRejectedPutEffects(ctx, effects, stamp, equal)
-	if lineage == 0 || owner != nil || err != nil || graph.pendingVertexAbsenceLocked() != nil {
+	if lineage == 0 || owner != nil || err != nil || graph.hasPendingVertexAbsencesLocked() {
 		t.Fatalf("could not certify live-only final scope: %d, %v, %v", lineage, owner, err)
 	}
 	if _, found := graph.vertexBarrierEdits[key]; found || graph.vertexBarrierCount != 0 {
@@ -295,7 +331,7 @@ func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T
 	oldOwner := aborted.StoredAbsence()
 	aborted.Abort()
 	checkCount(2, 3)
-	if c.pendingVertexAbsenceLocked() != nil {
+	if c.hasPendingVertexAbsencesLocked() {
 		t.Fatal("abort retained an unselected absence")
 	}
 	if value, found := c.GetVertex("zero"); !found || value != "seed" {
@@ -320,7 +356,7 @@ func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T
 	checkCount(1, 1)
 
 	oldOwner.StorageVerticesPublished(keys)
-	if c.pendingVertexAbsenceLocked() != owner {
+	if !owner.registeredLocked() {
 		t.Fatal("stale acknowledgement cleared the original pending owner")
 	}
 	for _, writer := range []StorageRowWriter[string, string]{c, oldOwner} {
@@ -378,7 +414,7 @@ func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T
 		}
 	}
 	replacePrimary("different bytes with the same metadata")
-	if err := publish(owner, nil); !errors.Is(err, graphstore.ErrInvalidRow) || c.pendingVertexAbsenceLocked() != owner {
+	if err := publish(owner, nil); !errors.Is(err, graphstore.ErrInvalidRow) || !owner.registeredLocked() {
 		t.Fatalf("owner accepted an unrelated physical preimage: %v", err)
 	}
 	replacePrimary("seed")
@@ -388,7 +424,7 @@ func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T
 	owner.StorageVerticesPublished(keys)
 	owner.StorageVerticesPublished(keys)
 	checkCount(1, 1)
-	if c.pendingVertexAbsenceLocked() != nil || c.StorageError() != nil {
+	if c.hasPendingVertexAbsencesLocked() || c.StorageError() != nil {
 		t.Fatalf("successful scoped selection did not release its owner: %v", c.StorageError())
 	}
 	if err := publish(owner, nil); !errors.Is(err, ErrStoredVertexAbsencePending) {

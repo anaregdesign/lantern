@@ -43,7 +43,7 @@ func (c *GraphCache[S, T]) appliedVertexSlotFromResidentLocked(key S, value T, e
 		return appliedVertexSlot[T]{kind: appliedVertexCold, expiration: expiration}
 	case present:
 		return appliedVertexSlot[T]{kind: appliedVertexWarm, value: value, expiration: expiration}
-	case c.pendingVertexAbsenceLocked().owns(key):
+	case c.pendingVertexAbsenceLocked(key) != nil:
 		return appliedVertexSlot[T]{kind: appliedVertexOwnedAbsence}
 	default:
 		return appliedVertexSlot[T]{}
@@ -97,8 +97,8 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 // writer already carries the committed preimage from this borrowed cut.
 func (c *GraphCache[S, T]) appliedVertexBeforeLocked(cut *graphstore.ReadView, key S, slot appliedVertexSlot[T], committed *storedVertexBefore) (storedVertexBefore, error) {
 	if slot.kind == appliedVertexOwnedAbsence {
-		owner := c.pendingVertexAbsenceLocked()
-		if cut == nil || cut.Database() != owner.storage.db || cut.Lineage() != owner.lineage {
+		owner := c.pendingVertexAbsenceLocked(key)
+		if owner == nil || !owner.matchesCut(cut) {
 			return storedVertexBefore{}, graphstore.ErrGenerationChanged
 		}
 		return storedVertexBefore{barrier: owner.afterBarrier(), tombstone: owner.afterTombstone(key)}, nil

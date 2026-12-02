@@ -38,7 +38,7 @@ type storageResidency[S comparable, T any] struct {
 	pending                     storageSweep[S]
 	structuralCursor            storageStructuralCursor[S]
 	maintenance                 func(func() error) error
-	vertexAbsence               *StoredVertexAbsence[S, T]
+	vertexAbsences              map[S]*StoredVertexAbsence[S, T]
 
 	// A terminal scoped Delete removes the applied topology immediately.
 	// Pending WAL owners alone retain its old bucket journal until each
@@ -235,6 +235,10 @@ func (c *GraphCache[S, T]) EquivalentStorageGenerationPublished() {
 }
 
 func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
+	if c.hasPendingVertexAbsencesLocked() {
+		_ = c.storage.fence(ErrStoredVertexAbsencePending)
+		return
+	}
 	if c.storage.graphSnapshotReplay {
 		c.storage.graphSnapshotReplay = false
 		c.vertexBarrierEdits = nil
@@ -254,6 +258,10 @@ func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
 
 func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materializedVertexFloors) {
 	if c.storage == nil {
+		return
+	}
+	if c.hasPendingVertexAbsencesLocked() {
+		_ = c.storage.fence(ErrStoredVertexAbsencePending)
 		return
 	}
 	c.vertices.SetValueLoader(c.storage.vertex)

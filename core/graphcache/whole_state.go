@@ -327,6 +327,7 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	candidateCausalLimits := candidate.causalLimits
 	candidateHasPrefixIndex := candidate.prefixKeys != nil
 	candidateHasSearchIndex := candidate.searchIndex != nil
+	candidateHasAbsences := candidate.hasPendingVertexAbsencesLocked()
 	var next graphCacheWholeState[S, T]
 	var materialized materializedVertexFloors
 	if equivalent == nil {
@@ -345,6 +346,8 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	c.searchCommitMu.Lock()
 	var err error
 	switch {
+	case c.hasPendingVertexAbsencesLocked() || candidateHasAbsences:
+		err = ErrStoredVertexAbsencePending
 	case c.retainDanglingEdgeHistory != candidateRetainsEdgeHistory ||
 		c.defaultTTL != candidateDefaultTTL ||
 		c.causalLimits != candidateCausalLimits ||

@@ -52,6 +52,9 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 	if clean && (c.storage == nil || view.Database() != c.storage.db) {
 		return false, nil
 	}
+	if c.hasPendingVertexAbsencesLocked() {
+		return false, nil
+	}
 	if c.storage != nil && c.storage.hasDetachedReset.Load() {
 		// An absent Edge after its Delete commits still has an applied
 		// original owner to repair, even when its visible graph matches.
