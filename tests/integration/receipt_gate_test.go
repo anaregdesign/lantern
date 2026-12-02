@@ -7523,7 +7523,12 @@ func TestDurableReceiptSnapshotSignedWireReusesMixedVertexAndSourceProjection(t 
 }
 
 func TestDurableReceiptSnapshotSignedWireInsertsIsolatedVertex(t *testing.T) {
-	testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{addVertex: true})
+	t.Run("isolated Vertex", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{addVertex: true})
+	})
+	t.Run("isolated Vertex and finite Source", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{addVertex: true, appendSources: true, finiteSource: true})
+	})
 }
 
 type receiptSnapshotGraphChange struct {
@@ -7892,6 +7897,19 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			}
 			if err := wire.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 				checkSources(view, false)
+				if change.addVertex && change.finiteSource {
+					at := sourceExpiration.AsTime()
+					fold, err := rows.EdgeAt(ctx, view.Rows(), edgeKey, at)
+					if err != nil || !fold.Found || fold.Weight != 14 {
+						t.Fatalf("retained Edge at Source deadline = %+v/%v", fold, err)
+					}
+					if _, found, err := rows.VertexAt(view.Rows(), "data:"+addedKey, at); err != nil || !found {
+						t.Fatalf("isolated Vertex at Source deadline = %t/%v", found, err)
+					}
+					if _, found, err := rows.VertexAt(view.Rows(), "data:"+addedKey, expiration.AsTime()); err != nil || found {
+						t.Fatalf("isolated Vertex at its own deadline = %t/%v", found, err)
+					}
+				}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
