@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
@@ -21,6 +22,80 @@ func (c *GraphCache[S, T]) DeleteByPrefixFromCommittedCut(ctx context.Context, p
 		return c.deleteByPrefixKeys(ctx, prefix, uint64(limit), preflight, true)
 	}
 	return c.deleteByPrefixHLC(ctx, prefix, limit, ts, expiration, true, preflight, true)
+}
+
+// TryOwnedFloorFreePrefixDelete applies the selected prefix victims and
+// transfers their exact row removals to one WAL owner. The serving caller
+// holds a clean GraphOnly publication cut and retains the owner on rejection.
+// A declined call has no effects and can use the ordinary prefix route.
+func (c *GraphCache[S, T]) TryOwnedFloorFreePrefixDelete(ctx context.Context, prefix string, limit uint32, preflight func([]S) error) ([]S, *StoredVertexAbsence[S, T], bool, error) {
+	if preflight == nil || limit == 0 {
+		return nil, nil, false, errors.New("graphcache: stored prefix delete requires preflight and a positive limit")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.storedPrefixDeleteEnabledLocked(true) || c.prefixKeys == nil || c.searchIndex != nil ||
+		c.storage.expectedGeneration != 0 || c.storage.recoveryExpired || !c.storage.readsSettledVertexBarriers() ||
+		len(c.vertexBarrierEdits) != 0 || len(c.vertexTombstoneEdits) != 0 {
+		return nil, nil, false, nil
+	}
+	if err := c.StorageError(); err != nil {
+		return nil, nil, true, err
+	}
+	if c.pendingVertexAbsenceLocked() != nil {
+		return nil, nil, true, ErrStoredVertexAbsencePending
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, true, err
+	}
+	plan, owner, err := c.prepareOwnedFloorFreePrefixDeleteLocked(ctx, prefix, limit, time.Now(), preflight)
+	if err != nil {
+		return nil, nil, true, err
+	}
+	if owner == nil {
+		// An empty selection succeeds without opening a WAL owner.
+		return nil, nil, len(plan.keys) == 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, true, err
+	}
+	c.storage.vertexAbsence = owner
+	c.applyFloorFreePrefixDeleteLocked(plan.keys, nil, &plan)
+	return plan.keys, owner, true, nil
+}
+
+func (c *GraphCache[S, T]) prepareOwnedFloorFreePrefixDeleteLocked(ctx context.Context, prefix string, limit uint32, now time.Time, preflight func([]S) error) (_ storedPrefixDeletePlan[S], _ *StoredVertexAbsence[S, T], err error) {
+	view, err := c.storage.read()
+	if err != nil {
+		return storedPrefixDeletePlan[S]{}, nil, c.storage.fence(err)
+	}
+	defer func() {
+		if closeErr := view.Close(); closeErr != nil {
+			err = errors.Join(err, c.storage.fence(closeErr))
+		}
+	}()
+	plan, err := c.storedPrefixDeleteVictimsOnCutLocked(ctx, view, prefix, uint64(limit), nil, now)
+	if err != nil {
+		return plan, nil, c.onlineStorageError(ctx, err)
+	}
+	for _, key := range plan.keys {
+		if _, _, _, cold := c.vertices.PeekResident(key); !cold {
+			// A legacy or independently changed projection cannot transfer
+			// custody through this checked owner.
+			return plan, nil, nil
+		}
+	}
+	if err := checkVertexPrefixDelete(ctx, plan.keys, preflight); err != nil || len(plan.keys) == 0 {
+		return plan, nil, err
+	}
+	owner, err := c.prepareStoredVertexAbsenceOnCutLocked(ctx, view, plan.keys, func(key S, before storedVertexBefore) bool {
+		return before.present && cache.IsLiveAt(before.meta.Expiration, now) && before.barrier.HLC == plan.barriers[key] &&
+			(!c.readsSettledVertexTombstones() || c.matchesSettledVertexTombstoneLocked(key, before.tombstone))
+	})
+	if err != nil {
+		return plan, nil, c.onlineStorageError(ctx, err)
+	}
+	return plan, owner, nil
 }
 
 func (c *GraphCache[S, T]) storedPrefixDeleteEnabledLocked(requested bool) bool {
@@ -43,74 +118,81 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 	if err := c.StorageError(); err != nil {
 		return storedPrefixDeletePlan[S]{}, err
 	}
-	scope := queryViewFromContext(ctx)
 	now := time.Now()
 	var plan storedPrefixDeletePlan[S]
-	var candidates uint64
-	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
-		for interval := range scope.Ranges(prefix, false, false) {
-			for row, err := range c.storage.rows.LiveVertexRange(ctx, view.Rows(), interval.Lower, interval.Upper, nil, false, true, now) {
-				if err != nil {
-					return err
-				}
-				candidates++
-				before := storedVertexBefore{
-					meta:    graphstore.VertexMetadata{Expiration: row.Vertex.Expiration, HLC: row.Vertex.HLC},
-					present: true,
-				}
-				accepted := true
-				if ts != nil {
-					before, err = c.storage.readVertexFloors(view.Snapshot, view.Generation, row.Key, before)
-					if err != nil {
-						return err
-					}
-					if c.readsSettledVertexTombstones() && !c.matchesSettledVertexTombstoneLocked(row.Key, before.tombstone) {
-						return graphstore.ErrInvalidRow
-					}
-					accepted = before.causalState().transition(deleteWrite, *ts, now) == installDelete
-				} else if c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 {
-					before.barrier, err = c.appliedVertexBarrierFromCutLocked(view, row.Key)
-					if err != nil {
-						return err
-					}
-				}
-				if accepted {
-					coldClock := c.hasStoredVertexClockLocked(row.Key, before)
-					plan.keys = append(plan.keys, row.Key)
-					plan.coldClocked = append(plan.coldClocked, coldClock)
-					if before.barrier.HLC != (hlc.Timestamp{}) && c.storage.readsSettledVertexBarriers() {
-						if plan.barriers == nil {
-							plan.barriers = make(map[S]hlc.Timestamp)
-						}
-						plan.barriers[row.Key] = before.barrier.HLC
-					}
-					if ts != nil {
-						if c.readsSettledVertexTombstones() && before.tombstone.HLC != (hlc.Timestamp{}) {
-							if plan.tombstones == nil {
-								plan.tombstones = make(map[S]graphstore.Floor)
-							}
-							plan.tombstones[row.Key] = before.tombstone
-						}
-						hasIdentity := before.hasRetainedCausalState()
-						if c.storage.recoveryExpired {
-							// Physically elapsed D4 may have been normalized out
-							// of the applied count during startup.
-							hasIdentity = coldClock || before.barrier.HLC != (hlc.Timestamp{}) || c.vertexHasCausalStateLocked(row.Key)
-						}
-						if !hasIdentity {
-							plan.newIdentities++
-						}
-					}
-				}
-				if candidates == limit {
-					return nil
-				}
-			}
-		}
-		return nil
+	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) (err error) {
+		plan, err = c.storedPrefixDeleteVictimsOnCutLocked(ctx, view, prefix, limit, ts, now)
+		return err
 	})
 	if err != nil && err != ctx.Err() {
 		return storedPrefixDeletePlan[S]{}, c.storage.fence(err)
+	}
+	return plan, ctx.Err()
+}
+
+func (c *GraphCache[S, T]) storedPrefixDeleteVictimsOnCutLocked(ctx context.Context, view *graphstore.ReadView, prefix string, limit uint64, ts *hlc.Timestamp, now time.Time) (storedPrefixDeletePlan[S], error) {
+	scope := queryViewFromContext(ctx)
+	var plan storedPrefixDeletePlan[S]
+	var candidates uint64
+	for interval := range scope.Ranges(prefix, false, false) {
+		for row, err := range c.storage.rows.LiveVertexRange(ctx, view.Rows(), interval.Lower, interval.Upper, nil, false, true, now) {
+			if err != nil {
+				return storedPrefixDeletePlan[S]{}, err
+			}
+			candidates++
+			before := storedVertexBefore{
+				meta:    graphstore.VertexMetadata{Expiration: row.Vertex.Expiration, HLC: row.Vertex.HLC},
+				present: true,
+			}
+			accepted := true
+			if ts != nil {
+				before, err = c.storage.readVertexFloors(view.Snapshot, view.Generation, row.Key, before)
+				if err != nil {
+					return storedPrefixDeletePlan[S]{}, err
+				}
+				if c.readsSettledVertexTombstones() && !c.matchesSettledVertexTombstoneLocked(row.Key, before.tombstone) {
+					return storedPrefixDeletePlan[S]{}, graphstore.ErrInvalidRow
+				}
+				accepted = before.causalState().transition(deleteWrite, *ts, now) == installDelete
+			} else if c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 {
+				before.barrier, err = c.appliedVertexBarrierFromCutLocked(view, row.Key)
+				if err != nil {
+					return storedPrefixDeletePlan[S]{}, err
+				}
+			}
+			if accepted {
+				coldClock := c.hasStoredVertexClockLocked(row.Key, before)
+				plan.keys = append(plan.keys, row.Key)
+				plan.coldClocked = append(plan.coldClocked, coldClock)
+				if before.barrier.HLC != (hlc.Timestamp{}) && c.storage.readsSettledVertexBarriers() {
+					if plan.barriers == nil {
+						plan.barriers = make(map[S]hlc.Timestamp)
+					}
+					plan.barriers[row.Key] = before.barrier.HLC
+				}
+				if ts != nil {
+					if c.readsSettledVertexTombstones() && before.tombstone.HLC != (hlc.Timestamp{}) {
+						if plan.tombstones == nil {
+							plan.tombstones = make(map[S]graphstore.Floor)
+						}
+						plan.tombstones[row.Key] = before.tombstone
+					}
+					hasIdentity := before.hasRetainedCausalState()
+					if c.storage.recoveryExpired {
+						// Physically elapsed D4 may have been normalized out
+						// of the applied count during startup.
+						hasIdentity = coldClock || before.barrier.HLC != (hlc.Timestamp{}) || c.vertexHasCausalStateLocked(row.Key)
+					}
+					if !hasIdentity {
+						plan.newIdentities++
+					}
+				}
+			}
+			if candidates == limit {
+				plan.hadCandidates = true
+				return plan, nil
+			}
+		}
 	}
 	plan.hadCandidates = candidates != 0
 	return plan, ctx.Err()

@@ -244,8 +244,15 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 			return s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp)
 		}
 		var keys []string
+		var owner *graphcache.StoredVertexAbsence[string, *pb.Vertex]
 		if graph := s.cleanStoredGraphLocked(); graph != nil && limit != 0 {
-			keys, err = graph.DeleteByPrefixFromCommittedCut(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
+			var handled bool
+			if tombExp.IsZero() && !s.runtime.ReceiptsEnabled() {
+				keys, owner, handled, err = graph.TryOwnedFloorFreePrefixDelete(ctx, in.GetPrefix(), limit, preflight)
+			}
+			if !handled && err == nil {
+				keys, err = graph.DeleteByPrefixFromCommittedCut(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
+			}
 		} else if s.tombstoneTTL > 0 {
 			keys, err = s.mutations.DeleteByPrefixHLCCheckedKeysWithPreflight(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
 		} else {
@@ -256,7 +263,12 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 		}
 		deleted = len(keys)
 		if deleted > 0 {
-			if err := s.publishLocalGraphDeleteLocked(mutationOp, ts, tombExp, allAcceptedIndexes(deleted)); err != nil {
+			effect, err := s.newLocalGraphDeleteEffectLocked(mutationOp, ts, tombExp, allAcceptedIndexes(deleted))
+			if err != nil {
+				return nil, err
+			}
+			effect.vertexAbsence = owner
+			if err := s.publishLocalGraphEffectLocked(effect); err != nil {
 				return nil, err
 			}
 		}

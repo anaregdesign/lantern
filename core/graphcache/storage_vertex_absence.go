@@ -53,9 +53,18 @@ func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context,
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, view.Close()) }()
+	return c.prepareStoredVertexAbsenceOnCutLocked(ctx, view, keys, func(key S, physical storedVertexBefore) bool {
+		return physical == before[key]
+	})
+}
+
+func (c *GraphCache[S, T]) prepareStoredVertexAbsenceOnCutLocked(ctx context.Context, view *graphstore.ReadView, keys []S, matches func(S, storedVertexBefore) bool) (*StoredVertexAbsence[S, T], error) {
+	if c.storage.vertexAbsence != nil {
+		return nil, ErrStoredVertexAbsencePending
+	}
 	owner := &StoredVertexAbsence[S, T]{
 		cache: c, storage: c.storage, lineage: view.Lineage(),
-		before: make(map[S]storedVertexAbsenceRow, len(before)),
+		before: make(map[S]storedVertexAbsenceRow, len(keys)),
 	}
 	for _, key := range keys {
 		if ctx.Err() != nil {
@@ -69,7 +78,7 @@ func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context,
 			return nil, err
 		}
 		_, expiry, present, cold := c.vertices.PeekResident(key)
-		if physical.preimage != before[key] ||
+		if !matches(key, physical.preimage) ||
 			present != physical.preimage.present || present && (!cold || !expiry.Equal(physical.preimage.meta.Expiration)) {
 			return nil, graphstore.ErrInvalidRow
 		}

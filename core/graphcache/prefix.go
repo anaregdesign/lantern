@@ -236,23 +236,37 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 			return nil, err
 		}
 	}
-	if preflight != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if len(victims) > 0 {
-			if err := preflight(victims); err != nil {
-				return nil, err
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if err := checkVertexPrefixDelete(ctx, victims, preflight); err != nil {
+		return nil, err
 	}
 	if c.searchIndex != nil && len(victims) > 0 {
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
+	var plan *storedPrefixDeletePlan[S]
+	if useStorage {
+		plan = &storedPlan
+	}
+	c.applyFloorFreePrefixDeleteLocked(victims, before, plan)
+	return victims, nil
+}
+
+func checkVertexPrefixDelete[S comparable](ctx context.Context, victims []S, preflight func([]S) error) error {
+	if preflight == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(victims) != 0 {
+		if err := preflight(victims); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (c *GraphCache[S, T]) applyFloorFreePrefixDeleteLocked(victims []S, before map[S]storedVertexBefore, storedPlan *storedPrefixDeletePlan[S]) {
 	c.deleteVerticesLocked(victims, false)
 	// Prefix enumeration only discovers live identities; clear causal state
 	// for those exact victims in no-tombstone mode. Barrier-only identities
@@ -260,7 +274,7 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 	for i, key := range victims {
 		coldClock := before[key].coldClocked
 		barrier := before[key].barrier.HLC
-		if useStorage {
+		if storedPlan != nil {
 			coldClock = storedPlan.coldClocked[i]
 			barrier = storedPlan.barriers[key]
 		}
@@ -270,7 +284,6 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 		c.releaseVertexBarrierPreimageLocked()
 	}
 	c.rebuildIncompleteSearchLocked()
-	return victims, nil
 }
 
 // Collect first because deleting the selected vertices takes the radix write lock.
