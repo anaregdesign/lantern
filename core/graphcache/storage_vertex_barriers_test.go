@@ -521,8 +521,8 @@ func TestServingVertexTombstoneAcknowledgesOnlyExactDeadline(t *testing.T) {
 func TestServingSettledVertexPreimageRejectsUnexpectedDurableD4(t *testing.T) {
 	ctx := t.Context()
 	stamp := hlc.Timestamp{WallNs: 1}
-	// Existing D3 requires a cut for the applied read even though no D4
-	// belongs to the acknowledged projection.
+	// The committed planner already reads both floor families on its cut.
+	// A raw D4 cannot stand in for missing acknowledged membership.
 	graph, db, rows := newServingVertexBarrierTest(t, testVertexBarrierKey("affected"), stamp)
 	floor := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "affected"}
 	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
@@ -530,8 +530,11 @@ func TestServingSettledVertexPreimageRejectsUnexpectedDurableD4(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if put := graph.PutVertexWithExpirationHLC(floor.Key, "unowned", time.Time{}, hlc.Timestamp{WallNs: 2}); put ||
-		!errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) || graph.vertexTombstoneEdits != nil {
-		t.Fatalf("unexpected durable D4 was treated as applied absence: put=%t, fault=%v", put, graph.StorageError())
+	outcomes, err := graph.PutVerticesFromCommittedCut(ctx, []VertexItem[string, string]{
+		{Key: floor.Key, Value: "unowned"},
+	}, hlc.Timestamp{WallNs: 2}, false, nil)
+	if !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) ||
+		graph.vertexTombstoneEdits != nil || len(outcomes) != 1 || outcomes[0] != 0 {
+		t.Fatalf("unexpected durable D4 was treated as applied absence: outcomes=%v, err=%v, fault=%v", outcomes, err, graph.StorageError())
 	}
 }

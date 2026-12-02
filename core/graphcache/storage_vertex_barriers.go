@@ -180,6 +180,9 @@ func (c *GraphCache[S, T]) appliedVertexTombstoneFromCutLocked(view *graphstore.
 	if edit, changed := c.vertexTombstoneEdits[key]; changed {
 		return edit.floor(), nil
 	}
+	if len(c.vertexTombstoneRetention) == 0 {
+		return graphstore.Floor{}, nil
+	}
 	if view == nil {
 		if _, retained := c.vertexTombstoneRetention[key]; !retained {
 			return graphstore.Floor{}, nil
