@@ -818,6 +818,197 @@ func TestDurableReceiptBackupSchedule_RealConnectWire(t *testing.T) {
 	}
 }
 
+func TestReceiptProviderGraphMutationPreservesSearchRollbackAndRestart_RealConnectWire(t *testing.T) {
+	t.Setenv("LANTERN_STRICT_CONFIG", "false")
+	t.Setenv("LANTERN_RECEIPT_MODE", "fresh")
+	t.Setenv("LANTERN_DATA_DIR", t.TempDir())
+	t.Setenv("LANTERN_RECEIPT_EPOCH", strings.Repeat("52", 16))
+	t.Setenv("LANTERN_RECEIPT_RETENTION", "1h")
+	t.Setenv("LANTERN_RECEIPT_MAX_ENTRIES", "32")
+	t.Setenv("LANTERN_RECEIPT_MAX_BYTES", "1048576")
+	t.Setenv("LANTERN_NODE_ID", strings.Repeat("51", 16))
+	cfg, err := provider.NewConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Search.Enabled = true
+	// Single-character fields produce no bigrams. The namespaced projection
+	// indexes two terms per document and deletion frees exactly two terms.
+	cfg.Search.AnalysisLimits.MaxLiveTerms = 4
+	open := func() (*service.ServingRuntime, *connectTestServer, graphv1connect.LanternServiceClient, func()) {
+		t.Helper()
+		runtime, cleanup, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cleanup)
+		primary := runtime.Executor().WithTombstoneTTL(2 * time.Hour).
+			WithSearchLimits(productionSearchLimits(cfg.Search.Enabled, cfg.Search.Positions))
+		peer := runtime.Replication()
+		peer.WithSearchConfig(primary)
+		certified, err := provider.NewRuntimeCertified(runtime, primary, peer, cfg.Net)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := provider.NewBackupper(cfg.Backup, cfg.Receipts, runtime, primary, certified, prometheus.NewRegistry(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := runtime.ActivatePublicReceipts(primary, peer); err != nil {
+			t.Fatal(err)
+		}
+		server := newConnectTestServer(t, primary, peer)
+		return runtime, server, graphv1connect.NewLanternServiceClient(h2cClient(), server.url), cleanup
+	}
+	ctx := t.Context()
+	runtime, server, raw, cleanup := open()
+	const tail, head, ballast = "a", "b", "c"
+	expiry := timestamppb.New(time.Now().UTC().Add(time.Hour))
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}, Expiration: expiry}
+	}
+	tailVertex, headVertex := vertex(tail, "x"), vertex(head, "y")
+	if _, err := raw.PutVertices(ctx, connect.NewRequest(&pb.PutVerticesRequest{Vertices: []*pb.Vertex{tailVertex, vertex(ballast, "z")}})); err != nil {
+		t.Fatal(err)
+	}
+	checkSearch := func(query string, want *pb.Vertex) {
+		t.Helper()
+		response, err := raw.SearchVertices(ctx, connect.NewRequest(&pb.SearchVerticesRequest{
+			Query: query, Limit: 4, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hits := response.Msg.GetHits()
+		if want == nil && len(hits) == 0 {
+			return
+		}
+		if want == nil || len(hits) != 1 || !proto.Equal(hits[0].GetVertex(), want) {
+			t.Fatalf("Search %q = %v, want %v", query, hits, want)
+		}
+	}
+	checkSearch("x", tailVertex)
+	capability := receiptProtocolCapability(t, receiptProtocolWireServer{raw: raw})
+	identity := receiptProtocolContext(t, capability, 0x53, 2, time.UnixMilli(int64(capability.GetServerNowUnixMs())))
+	id := graphcache.ContribID{0x54}
+	edge := &pb.Edge{Tail: tail, Head: head, Weight: 2, Expiration: expiry}
+	request := &pb.MutateGraphRequest{
+		ReceiptContext: identity,
+		Items: []*pb.GraphMutationItem{
+			{Operation: &pb.GraphMutationItem_PutVertex{PutVertex: headVertex}},
+			{Operation: &pb.GraphMutationItem_AddEdge{AddEdge: &pb.GraphMutationEdgeAdd{Edge: edge, ContribId: id[:]}}},
+		},
+	}
+	witness := func() service.TarpBackupWitness {
+		t.Helper()
+		var result service.TarpBackupWitness
+		if err := runtime.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			var err error
+			result, err = runtime.TarpBackupWitness(snap, gen)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	status := func(confirmed bool) []*pb.MutationReceipt {
+		t.Helper()
+		response, err := raw.GetReceiptStatuses(ctx, connect.NewRequest(&pb.GetReceiptStatusesRequest{OperationIds: identity.GetOperationIds()}))
+		if err != nil || len(response.Msg.GetStatuses()) != 2 {
+			t.Fatalf("status = %v, %v", response, err)
+		}
+		var out []*pb.MutationReceipt
+		for _, item := range response.Msg.GetStatuses() {
+			if (item.GetReceipt() != nil) != confirmed {
+				t.Fatalf("status after publication = %v, confirmed=%t", item, confirmed)
+			}
+			out = append(out, item.GetReceipt())
+		}
+		return out
+	}
+	before := witness()
+	rejected, err := raw.MutateGraph(ctx, connect.NewRequest(request))
+	if rejected != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("mixed Search admission = %v, %v", rejected, err)
+	}
+	var wireErr *connect.Error
+	var limited bool
+	if errors.As(err, &wireErr) {
+		for _, detail := range wireErr.Details() {
+			msg, _ := detail.Value()
+			searchDetail, _ := msg.(*pb.SearchErrorDetail)
+			limited = limited || searchDetail.GetReason() == pb.SearchErrorReason_SEARCH_INDEX_BUDGET_EXHAUSTED &&
+				searchDetail.GetWorkKind() == "live_terms"
+		}
+	}
+	if !limited {
+		t.Fatalf("mixed failure lost its definite Search cause: %v", err)
+	}
+	after := witness()
+	if after.ReceiptHighWaterMillis < before.ReceiptHighWaterMillis {
+		t.Fatal("receipt time regressed on rollback")
+	}
+	after.ReceiptHighWaterMillis = before.ReceiptHighWaterMillis
+	if after != before || before.LocalSeq != 1 || runtime.Executor().LocalSeq(runtime.NodeID()) != 1 {
+		t.Fatal("rejected mixed mutation changed the durable origin, relay or receipt cut")
+	}
+	status(false)
+	if _, err := raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: head})); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("rejected mixed mutation left a Vertex: %v", err)
+	}
+	getEdge := func() (*connect.Response[pb.GetEdgeResponse], error) {
+		return raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: tail, Head: head}))
+	}
+	if _, err := getEdge(); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("rejected mixed mutation left an Edge: %v", err)
+	}
+	checkSearch("y", nil)
+	checkSearch("x", tailVertex)
+
+	if _, err := raw.DeleteVertex(ctx, connect.NewRequest(&pb.DeleteVertexRequest{Key: ballast})); err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := raw.MutateGraph(ctx, connect.NewRequest(request))
+	if err != nil || len(accepted.Msg.GetResults()) != 2 ||
+		accepted.Msg.GetResults()[0].GetPutVertex() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE ||
+		accepted.Msg.GetResults()[1].GetAddEdgeEffectiveWeight() != edge.GetWeight() {
+		t.Fatalf("exact retry = %v, %v", accepted, err)
+	}
+	acceptedStatuses := status(true)
+	committed := witness()
+	if committed.LocalSeq != 3 || committed.ReceiptCount != 2 {
+		t.Fatalf("accepted cut = %+v", committed)
+	}
+	checkSearch("y", headVertex)
+	server.srv.Close()
+	cleanup()
+
+	cfg.Receipts.Mode = provider.ReceiptModeRestart
+	runtime, _, raw, _ = open()
+	replayed, err := raw.MutateGraph(ctx, connect.NewRequest(request))
+	if err != nil || !proto.Equal(replayed.Msg, accepted.Msg) {
+		t.Fatalf("reopened receipt replay = %v, %v", replayed, err)
+	}
+	for i, reopened := range status(true) {
+		if !proto.Equal(reopened, acceptedStatuses[i]) {
+			t.Fatalf("receipt %d changed on Full reopen: %v, want %v", i, reopened, acceptedStatuses[i])
+		}
+	}
+	reopened := witness()
+	if reopened.ReceiptHighWaterMillis < committed.ReceiptHighWaterMillis {
+		t.Fatal("receipt time regressed on Full reopen")
+	}
+	reopened.ReceiptHighWaterMillis = committed.ReceiptHighWaterMillis
+	if reopened != committed || runtime.Executor().LocalSeq(runtime.NodeID()) != 3 {
+		t.Fatal("reopened original receipt replay changed the accepted cut")
+	}
+	gotEdge, err := getEdge()
+	if err != nil || !proto.Equal(gotEdge.Msg.GetEdge(), edge) {
+		t.Fatalf("reopened first Edge = %v, %v", gotEdge, err)
+	}
+	checkSearch("x", tailVertex)
+	checkSearch("y", headVertex)
+}
+
 func newDurableReceiptSnapshotInstaller(
 	t *testing.T,
 	config service.ReceiptDatabaseConfig,

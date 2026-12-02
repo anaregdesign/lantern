@@ -13,6 +13,7 @@ import (
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -547,6 +548,46 @@ func TestReceiptWholeStateCaptureFailsClosed(t *testing.T) {
 				t.Fatalf("poisoned capture = %v, want FailedPrecondition", err)
 			}
 		})
+	}
+}
+
+func TestReceiptWholeStateCaptureRequiresNativeTarpForSparseGraph(t *testing.T) {
+	ctx := t.Context()
+	cfg := durableRuntimeTestConfig("")
+	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		return nil
+	}
+	runtime, executor := openTarpReceiptTestRuntimeWithStoragePolicy(t, filepath.Join(t.TempDir(), "store"), cfg, true, true)
+	vertex := &pb.Vertex{Key: "isolated", Value: &pb.Vertex_String_{String_: "kept"}, Expiration: timestamppb.New(time.Now().UTC().Add(time.Hour))}
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+		t.Fatal(err)
+	}
+	if graph := runtime.graph.SnapshotReplication().Graph; len(graph.Vertices) != 0 || runtime.graph.VertexCount() != 1 {
+		t.Fatalf("fixture did not omit the finite isolated Vertex: %+v", graph.Vertices)
+	}
+	source, err := executor.ReceiptWholeStateSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture, err := source.Capture(ctx, runtime.receipt.policy)
+	if err == nil || !reflect.DeepEqual(capture, ReceiptWholeStateCapture{}) {
+		t.Fatalf("materialized capture returned a partial graph: %+v, %v", capture, err)
+	}
+
+	stream := &receiptSnapshotFrameCollector{}
+	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
+	if err := runtime.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: format}, stream); err != nil {
+		t.Fatal(err)
+	}
+	var got *pb.Vertex
+	for _, frame := range stream.frames {
+		if frame.GetVertex() != nil {
+			got = frame.GetVertex().GetVertex()
+		}
+	}
+	if !proto.Equal(got, vertex) || stream.frames[len(stream.frames)-1].GetFooter().GetVertexCount() != 1 {
+		t.Fatalf("native Tarp Snapshot lost the isolated Vertex: %v", got)
 	}
 }
 

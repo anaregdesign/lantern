@@ -132,6 +132,9 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 		if err := ctx.Err(); err != nil {
 			return ctxToConnect(err)
 		}
+		if cache.OmitsPermanentIsolatedVertices() {
+			return errors.New("receipt whole-state capture requires the native Tarp Snapshot for a sparse graph")
+		}
 		var captureErr error
 		receipts, captureErr = c.owner.store.Snapshot()
 		if captureErr != nil {
