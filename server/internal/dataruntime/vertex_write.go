@@ -66,6 +66,20 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 		return outcomes, owner, nil
 	}
 	if graph := s.cleanStoredGraphLocked(); graph != nil {
+		if len(items) == 1 && items[0].CausalBarrier && !s.runtime.ReceiptsEnabled() {
+			outcomes, absence, err := graph.TryApplyOwnedPeerD3Put(context.Background(), items[0].Key, ts)
+			if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+				return nil, nil, errPendingVertexPutRepair
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			if absence != nil {
+				return outcomes, &storedVertexEffects{
+					stamp: ts, items: []storedVertexEffect{{key: items[0].Key}}, absence: absence,
+				}, nil
+			}
+		}
 		outcomes, err := graph.ApplyVertexPutsFromCommittedCut(context.Background(), items, ts)
 		return outcomes, nil, err
 	}
@@ -792,24 +806,31 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 		}
 		delete(touched, key)
 		tombstoneKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
+		barrierKey := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
 		if owner.absence != nil {
 			floor := graphstore.Floor{HLC: owner.stamp, Expiration: owner.tombstoneExpiration}
-			if item.vertex != nil || len(owner.items) != 1 || floor.Expiration.IsZero() {
+			if item.vertex != nil || len(owner.items) != 1 {
 				return graphstore.ErrInvalidRow
 			}
-			if err := owner.absence.CheckD4Preimage(ctx, view, key, floor); err != nil {
+			present, err := owner.absence.CheckTerminalPreimage(ctx, view, key, floor)
+			if err != nil {
 				return err
 			}
-			if err := rows.DeleteVertex(batch, generation, key); err != nil {
-				return err
+			if present {
+				if err := rows.DeleteVertex(batch, generation, key); err != nil {
+					return err
+				}
 			}
-			return rows.PutFloor(batch, generation, tombstoneKey, floor)
+			floorKey := barrierKey
+			if !floor.Expiration.IsZero() {
+				floorKey = tombstoneKey
+			}
+			return rows.PutFloor(batch, generation, floorKey, floor)
 		}
 		tombstone, tombstoneFound, err := rows.GetFloor(snap, generation, tombstoneKey)
 		if err != nil {
 			return err
 		}
-		barrierKey := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
 		barrier, barrierFound, err := rows.GetFloor(snap, generation, barrierKey)
 		if err != nil {
 			return err

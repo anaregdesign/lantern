@@ -1924,6 +1924,87 @@ func TestPendingPeerFloorFreeVertexDeleteSelectsBeforeOverlappingWrites(t *testi
 }
 
 func TestPendingPeerD4DeleteOwnsExactCommittedAbsence(t *testing.T) {
+	checkPendingPeerTerminalVertexOwnership(t, graphstore.VertexTombstone, true)
+}
+
+func TestPendingPeerD3PutOwnsExactCommittedAbsence(t *testing.T) {
+	t.Run("cold primary", func(t *testing.T) { checkPendingPeerTerminalVertexOwnership(t, graphstore.VertexBarrier, true) })
+	t.Run("no committed primary", func(t *testing.T) { checkPendingPeerTerminalVertexOwnership(t, graphstore.VertexBarrier, false) })
+}
+
+func TestPeerD3PutPreservesActiveFloorFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind graphstore.FloorKind
+	}{
+		{name: "newer D3 replaces existing D3", kind: graphstore.VertexBarrier},
+		{name: "older D3 leaves active D4", kind: graphstore.VertexTombstone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			runtime, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+			executor.WithTombstoneTTL(time.Hour)
+			const key = "shared"
+			at := runtime.clock.Now().WallNs
+			previous, deadline := peerTerminalVertexMutation(hlc.NodeID{2}, at, key, tc.kind)
+			if err := executor.ApplyMutation(ctx, previous); err != nil {
+				t.Fatal(err)
+			}
+			peer, stamp, want := hlc.NodeID{3}, at+1, previous.GetHlc()
+			if tc.kind == graphstore.VertexTombstone {
+				stamp = at - 1
+			}
+			incoming, _ := peerTerminalVertexMutation(peer, stamp, key, graphstore.VertexBarrier)
+			if tc.kind == graphstore.VertexBarrier {
+				want = incoming.GetHlc()
+			}
+			stage := runtime.tarp.stage
+			runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+			) error {
+				if writer != nil {
+					t.Fatalf("active floor used a scoped terminal writer: %T", writer)
+				}
+				return stage(ctx, gen, snap, batch, keys, writer)
+			}
+			if err := executor.ApplyMutation(ctx, incoming); err != nil || executor.LocalSeq(peer) != 1 {
+				t.Fatalf("fallback peer D3 did not publish its original sequence: %v", err)
+			}
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				for _, kind := range []graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+					floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: kind, Key: key})
+					if err != nil || found != (kind == tc.kind) || found && (floor.HLC != hlcFromProto(want) || !floor.Expiration.Equal(deadline)) {
+						t.Fatalf("kind %d after fallback: %+v/%t/%v", kind, floor, found, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func peerTerminalVertexMutation(origin hlc.NodeID, at int64, key string, kind graphstore.FloorKind) (*pb.Mutation, time.Time) {
+	request := &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(at, origin)}
+	if kind == graphstore.VertexTombstone {
+		deadline := time.Unix(0, at).Add(time.Minute)
+		request.TombstoneExpiration = timestamppb.New(deadline)
+		request.Op = &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{key}}}}
+		return request, deadline
+	}
+	request.Op = &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{
+		Entries: []*pb.ReplicatedPutVertex{{Outcome: &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: key}}}},
+	}}}
+	return request, time.Time{}
+}
+
+func checkPendingPeerTerminalVertexOwnership(t *testing.T, kind graphstore.FloorKind, seed bool) {
+	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	runtime, executor := newStagedGraphFirstVertexRuntime(t, dir)
 	executor.WithTombstoneTTL(time.Hour)
@@ -1935,8 +2016,10 @@ func TestPendingPeerD4DeleteOwnsExactCommittedAbsence(t *testing.T) {
 	vertex := func(key, value string) *pb.Vertex {
 		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
 	}
-	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(key, "seed")}); err != nil {
-		t.Fatal(err)
+	if seed {
+		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(key, "seed")}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	old, err := runtime.GraphStore().Read()
 	if err != nil {
@@ -1945,15 +2028,13 @@ func TestPendingPeerD4DeleteOwnsExactCommittedAbsence(t *testing.T) {
 	defer func() { _ = old.Close() }()
 	deleteOrigin, putOrigin, otherOrigin := hlc.NodeID{2}, hlc.NodeID{3}, hlc.NodeID{4}
 	at := runtime.clock.Now().WallNs
-	deadline := time.Unix(0, at).Add(time.Minute)
-	remove := &pb.Mutation{Origin: deleteOrigin[:], Seq: 1, Hlc: newHLC(at, deleteOrigin), TombstoneExpiration: timestamppb.New(deadline),
-		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{key}}}}}
+	remove, deadline := peerTerminalVertexMutation(deleteOrigin, at, key, kind)
 	put := func(origin hlc.NodeID, key, value string) *pb.Mutation {
 		return &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(at+1, origin),
 			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: vertex(key, value)}}}}
 	}
 	stage := runtime.tarp.stage
-	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject scoped peer D4 Delete")}
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject scoped terminal Vertex effect")}
 	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
 		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 	) error {
@@ -1964,7 +2045,7 @@ func TestPendingPeerD4DeleteOwnsExactCommittedAbsence(t *testing.T) {
 	}
 	for range 2 {
 		if err := executor.ApplyMutation(ctx, remove); connect.CodeOf(err) != connect.CodeUnavailable || executor.LocalSeq(deleteOrigin) != 0 {
-			t.Fatalf("rejected D4 Delete = %v, origin=%d", err, executor.LocalSeq(deleteOrigin))
+			t.Fatalf("rejected terminal effect = %v, origin=%d", err, executor.LocalSeq(deleteOrigin))
 		}
 	}
 	runtime.tarp.stage = stage
@@ -1976,14 +2057,20 @@ func TestPendingPeerD4DeleteOwnsExactCommittedAbsence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if kind == graphstore.VertexBarrier {
+		effect, ok := pending.walOp.(*graphPutEffectEnvelope)
+		if !ok || !proto.Equal(effect.GraphMutation(), remove) || !slices.Equal(effect.Accepted, []graphPutAcceptedEffect{{Index: 0, Kind: graphPutEffectBarrier}}) {
+			t.Fatalf("explicit D3 did not retain its original accepted wire slot: %+v", pending.walOp)
+		}
+	}
 	if err := runtime.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
 		return runtime.graph.StoreRows(ctx, rows, snap, b, gen, graphcache.StorageKeys[string]{Vertices: []string{key}})
 	}); !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
-		t.Fatalf("generic writer could select the pending peer D4: %v", err)
+		t.Fatalf("generic writer could select the pending terminal effect: %v", err)
 	}
 	replacement := put(putOrigin, key, "replacement")
 	if err := executor.ApplyMutation(ctx, replacement); connect.CodeOf(err) != connect.CodeUnavailable || executor.LocalSeq(putOrigin) != 0 {
-		t.Fatalf("overlapping peer Put escaped the pending D4: %v", err)
+		t.Fatalf("overlapping peer Put escaped the pending absence: %v", err)
 	}
 	if queued := executor.pendingMutations[putOrigin][1]; queued == nil || queued.applied {
 		t.Fatalf("intersecting peer changed applied state: %+v", queued)
@@ -1991,16 +2078,27 @@ func TestPendingPeerD4DeleteOwnsExactCommittedAbsence(t *testing.T) {
 	if err := executor.ApplyMutation(ctx, put(otherOrigin, "other", "disjoint")); err != nil || executor.LocalSeq(otherOrigin) != 1 {
 		t.Fatalf("disjoint peer could not publish independently: %v", err)
 	}
-	floorKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
+	floorKey := graphstore.FloorKey[string]{Kind: kind, Key: key}
+	otherFloor := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
+	if kind == graphstore.VertexBarrier {
+		otherFloor.Kind = graphstore.VertexTombstone
+	}
 	check := func(view *graphstore.ReadView, selected bool) {
 		t.Helper()
 		v, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
-		if err != nil || found == selected || found && v.Value.GetString_() != "seed" {
+		if err != nil || found != (seed && !selected) || found && v.Value.GetString_() != "seed" {
 			t.Fatalf("Vertex at selection %t = %+v/%t/%v", selected, v, found, err)
+		}
+		if meta, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key); err != nil || present != found ||
+			present && (meta.HLC != v.HLC || !meta.Expiration.Equal(v.Expiration)) {
+			t.Fatalf("Vertex metadata at selection %t = %+v/%t/%v", selected, meta, present, err)
 		}
 		f, found, err := rows.GetFloor(view.Snapshot, view.Generation, floorKey)
 		if err != nil || found != selected || found && (f.HLC != hlcFromProto(remove.GetHlc()) || !f.Expiration.Equal(deadline)) {
-			t.Fatalf("D4 at selection %t = %+v/%t/%v", selected, f, found, err)
+			t.Fatalf("terminal floor at selection %t = %+v/%t/%v", selected, f, found, err)
+		}
+		if _, found, err := rows.GetFloor(view.Snapshot, view.Generation, otherFloor); err != nil || found {
+			t.Fatalf("unrelated floor at selection %t = %t/%v", selected, found, err)
 		}
 	}
 	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
@@ -2010,7 +2108,7 @@ func TestPendingPeerD4DeleteOwnsExactCommittedAbsence(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := executor.ApplyMutation(ctx, remove); err != nil || executor.LocalSeq(deleteOrigin) != 1 {
-		t.Fatalf("exact D4 repair = %v", err)
+		t.Fatalf("exact terminal repair = %v", err)
 	}
 	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		check(view, true)
@@ -2041,15 +2139,15 @@ func TestPendingPeerD4DeleteOwnsExactCommittedAbsence(t *testing.T) {
 		if m, ok := graphMutationFromLog(entry.Op); ok && hlc.NodeID(m.GetOrigin()) == deleteOrigin {
 			stored, err := encodeRelayRecord(entry.Op, 0)
 			if err != nil || !bytes.Equal(stored, original) {
-				t.Fatalf("reopened relay changed the original D4 frame: %v", err)
+				t.Fatalf("reopened relay changed the original terminal frame: %v", err)
 			}
 			matched = true
 		}
 		return nil
 	}); err != nil || !matched {
-		t.Fatalf("reopened D4 frame = %t/%v", matched, err)
+		t.Fatalf("reopened terminal frame = %t/%v", matched, err)
 	}
 	if err := receiver.ApplyMutation(ctx, replacement); err != nil || receiver.LocalSeq(putOrigin) != 1 {
-		t.Fatalf("newer peer could not write after D4 selected: %v", err)
+		t.Fatalf("newer peer could not write after the terminal effect selected: %v", err)
 	}
 }

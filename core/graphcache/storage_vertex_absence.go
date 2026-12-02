@@ -10,14 +10,14 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-// StoredVertexAbsence owns an applied Delete until its WAL selects. Only
-// that Delete can write its physical removal and clear the applied absence.
+// StoredVertexAbsence owns an applied terminal Vertex effect until its WAL
+// selects. Only that effect can write the removal and clear the absence.
 type StoredVertexAbsence[S comparable, T any] struct {
-	cache   *GraphCache[S, T]
-	storage *storageResidency[S, T]
-	lineage uint64
-	before  map[S]storedVertexAbsenceRow
-	d4      tombstoneEntry // Set by the scoped singleton D4 writer.
+	cache    *GraphCache[S, T]
+	storage  *storageResidency[S, T]
+	lineage  uint64
+	before   map[S]storedVertexAbsenceRow
+	terminal tombstoneEntry // A zero deadline denotes a permanent D3 barrier.
 }
 
 type storedVertexAbsenceRow struct {
@@ -42,26 +42,41 @@ func (o *StoredVertexAbsence[S, T]) owns(key S) bool {
 	return found
 }
 
+func (o *StoredVertexAbsence[S, T]) afterBarrier() graphstore.Floor {
+	if o.terminal.expiration.IsZero() {
+		return o.terminal.floor()
+	}
+	return graphstore.Floor{}
+}
+
 func (o *StoredVertexAbsence[S, T]) afterTombstone(key S) graphstore.Floor {
-	if o.d4.ts != (hlc.Timestamp{}) {
-		return o.d4.floor()
+	if !o.terminal.expiration.IsZero() {
+		return o.terminal.floor()
 	}
 	return o.before[key].preimage.tombstone
 }
 
-// CheckD4Preimage verifies the original singleton owner on the caller's
-// borrowed WAL cut. It does not select rows or release the applied absence.
-func (o *StoredVertexAbsence[S, T]) CheckD4Preimage(ctx context.Context, view *graphstore.ReadView, key S, floor graphstore.Floor) error {
+// CheckTerminalPreimage proves the singleton owner and its primary presence
+// on the borrowed WAL cut before the caller writes its D3 or D4 postimage.
+func (o *StoredVertexAbsence[S, T]) CheckTerminalPreimage(ctx context.Context, view *graphstore.ReadView, key S, floor graphstore.Floor) (bool, error) {
 	o.cache.mu.RLock()
 	defer o.cache.mu.RUnlock()
-	if o.cache.pendingVertexAbsenceLocked() != o || len(o.before) != 1 || !o.owns(key) ||
-		o.d4.ts == (hlc.Timestamp{}) || !o.d4.matchesFloor(floor) || !o.cache.vertexTombstoneEdits[key].matchesFloor(floor) {
-		return ErrStoredVertexAbsencePending
+	before, owned := o.before[key]
+	if o.cache.pendingVertexAbsenceLocked() != o || len(o.before) != 1 || !owned ||
+		o.terminal.ts == (hlc.Timestamp{}) || !o.terminal.matchesFloor(floor) {
+		return false, ErrStoredVertexAbsencePending
+	}
+	if floor.Expiration.IsZero() {
+		if o.cache.vertexBarrierEdits[key] != floor.HLC {
+			return false, ErrStoredVertexAbsencePending
+		}
+	} else if !o.cache.vertexTombstoneEdits[key].matchesFloor(floor) {
+		return false, ErrStoredVertexAbsencePending
 	}
 	if _, _, present, _ := o.cache.vertices.PeekResident(key); present {
-		return ErrStoredVertexAbsencePending
+		return false, ErrStoredVertexAbsencePending
 	}
-	return o.checkPinned(ctx, view)
+	return before.preimage.present, o.checkPinned(ctx, view)
 }
 
 func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context, keys []S, before map[S]storedVertexBefore) (_ *StoredVertexAbsence[S, T], err error) {
@@ -170,7 +185,7 @@ func (o *StoredVertexAbsence[S, T]) StoreRows(ctx context.Context, rows *graphst
 }
 
 func (o *StoredVertexAbsence[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
-	if o.cache.pendingVertexAbsenceLocked() != o || !o.matchesScope(keys) || o.d4.ts != (hlc.Timestamp{}) {
+	if o.cache.pendingVertexAbsenceLocked() != o || !o.matchesScope(keys) || o.terminal.ts != (hlc.Timestamp{}) {
 		return ErrStoredVertexAbsencePending
 	}
 	return o.storage.withBorrowedRows(snap, generation, func(view *graphstore.ReadView) error {
@@ -218,9 +233,9 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 	}
 	for key := range o.before {
 		after, err := o.physicalRow(view, key)
-		want := o.afterTombstone(key)
-		if err == nil && (after.preimage.present || after.preimage.barrier.HLC != (hlc.Timestamp{}) ||
-			after.preimage.tombstone.HLC != want.HLC || !after.preimage.tombstone.Expiration.Equal(want.Expiration)) {
+		barrier, tombstone := o.afterBarrier(), o.afterTombstone(key)
+		if err == nil && (after.preimage.present || after.preimage.barrier != barrier ||
+			after.preimage.tombstone.HLC != tombstone.HLC || !after.preimage.tombstone.Expiration.Equal(tombstone.Expiration)) {
 			err = graphstore.ErrInvalidRow
 		}
 		if err != nil {
@@ -233,9 +248,9 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 		return
 	}
 	for key := range o.before {
-		o.cache.releaseVertexBarrierEditLocked(key, hlc.Timestamp{})
-		if o.d4.ts != (hlc.Timestamp{}) {
-			o.cache.releaseVertexTombstoneEditLocked(key, o.d4.floor())
+		o.cache.releaseVertexBarrierEditLocked(key, o.afterBarrier().HLC)
+		if !o.terminal.expiration.IsZero() {
+			o.cache.releaseVertexTombstoneEditLocked(key, o.terminal.floor())
 		}
 	}
 	o.storage.vertexAbsence = nil
