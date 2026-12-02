@@ -23,7 +23,8 @@ type tarpSearchRefresh struct {
 	directory string
 
 	active       uint64
-	pending      uint64 // one unconfirmed build or obsolete base awaiting proof
+	pending      uint64                      // one unconfirmed build or obsolete base awaiting proof
+	advanceRetry *tarpSearchAdvanceSelection // one confirmed same-ID footer waiting for Graph
 	cleanupAfter uint64
 	cleanupDone  bool
 
@@ -199,6 +200,20 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 			return err
 		}
 	}
+	if retry := w.advanceRetry; retry != nil {
+		err := w.resumeAdvance(ctx, retry)
+		if err == nil {
+			w.advanceRetry = nil
+			return reclaimTarpSearchChanges(ctx, w.relay.db, retry.after)
+		}
+		if ctx.Err() != nil || errors.Is(err, tarp.ErrUnhealthy) ||
+			(!errors.Is(err, errTarpSearchCut) && !errors.Is(err, search.ErrBudgetExceeded)) {
+			return err
+		}
+		// The cut or derived proof no longer permits this same-ID footer.
+		// Continue through ordinary certification and replacement.
+		w.advanceRetry = nil
+	}
 	view, err := w.readGraph(ctx)
 	if err != nil {
 		return err
@@ -246,7 +261,11 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 			return err
 		}
 	}
-	published, err := reader.advance(ctx, w.relay.db, w.derived, selected.BaseID(), w.config.analyzer, w.config.scorer, search.Budget{}, w.config.options...)
+	published, retry, err := reader.advance(ctx, w.relay.db, w.derived, selected.BaseID(), w.config.analyzer, w.config.scorer, search.Budget{}, w.config.options...)
+	if retry != nil {
+		w.advanceRetry = retry
+		return err
+	}
 	if err == nil {
 		if published.ID != 0 {
 			if err := reclaimTarpSearchChanges(ctx, w.relay.db, published); err != nil {
@@ -268,6 +287,32 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 		return w.rebuild(rebuildCtx, input, ref.ID)
 	}
 	return err
+}
+
+func (w *tarpSearchRefresh) resumeAdvance(ctx context.Context, retry *tarpSearchAdvanceSelection) error {
+	reader := w.relay.diskSearch
+	return reader.publishBase(ctx, func() error {
+		// Verify the exact footer seal, then use the ordinary selector proof
+		// against the retained Graph journal. The original index handle
+		// shares the reader limit with already pinned views of this base.
+		pin, err := retry.index.PinAdmission(ctx)
+		if err != nil {
+			if errors.Is(err, search.ErrIndexIncomplete) && !errors.Is(err, tarp.ErrUnhealthy) {
+				return errors.Join(errTarpSearchCut, err)
+			}
+			return err
+		}
+		defer func() { _ = pin.Close() }()
+		if err := selectTarpSearchBaseWithRetry(ctx, w.relay.db, w.derived, retry.after, retry,
+			w.config.analyzer, w.config.scorer, w.config.maxChangeBytes, w.config.maxChangeKeys, w.config.options...); err != nil {
+			return err
+		}
+		previous := reader.base.Swap(retry.index)
+		if previous != nil {
+			reader.badBase.CompareAndSwap(previous, nil)
+		}
+		return nil
+	})
 }
 
 // Sweep abandoned startup/refresh generations one base at a time. In-process

@@ -20,6 +20,12 @@ type tarpSearchBaseRef struct {
 	Source search.DiskSource
 }
 
+type tarpSearchAdvanceSelection struct {
+	before, after tarpSearchBaseRef
+	lineage       uint64
+	index         *search.DiskIndex
+}
+
 func readTarpSearchBaseRef(ctx context.Context, view *graphstore.ReadView) (tarpSearchBaseRef, error) {
 	return readTarpSearchBaseRefAt(ctx, view.Snapshot, view.Generation)
 }
@@ -41,6 +47,10 @@ func readTarpSearchBaseRefAt(ctx context.Context, snap *tarp.Snapshot, generatio
 // after verifying its identity and all intervening Graph changes. The graph
 // head remains authoritative even if the detached index cannot reopen.
 func selectTarpSearchBase(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, ref tarpSearchBaseRef, analyzer search.Analyzer, scorer search.Scorer, maxBytes, maxKeys int, options ...search.IndexOption) error {
+	return selectTarpSearchBaseWithRetry(ctx, graph, derived, ref, nil, analyzer, scorer, maxBytes, maxKeys, options...)
+}
+
+func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, ref tarpSearchBaseRef, retry *tarpSearchAdvanceSelection, analyzer search.Analyzer, scorer search.Scorer, maxBytes, maxKeys int, options ...search.IndexOption) error {
 	if ref.ID == 0 || ref.Source.Watermark.IsZero() || ref.Source.Digest == ([32]byte{}) {
 		return errTarpSearchCut
 	}
@@ -49,6 +59,9 @@ func selectTarpSearchBase(ctx context.Context, graph *graphstore.DB, derived *ta
 		return errTarpSearchCut
 	}
 	if _, err := search.OpenDiskIndex(ctx, derived, ref.ID, ref.Source, analyzer, scorer, options...); err != nil {
+		if retry != nil && !errors.Is(err, tarp.ErrUnhealthy) && isDerivedSearchFault(err) {
+			return errors.Join(errTarpSearchCut, err)
+		}
 		return err
 	}
 	encoded, err := json.Marshal(ref)
@@ -59,6 +72,14 @@ func selectTarpSearchBase(ctx context.Context, graph *graphstore.DB, derived *ta
 		return errTarpSearchCut
 	}
 	return graph.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		var alreadySelected bool
+		if retry != nil {
+			var err error
+			alreadySelected, err = retry.checkGraph(ctx, graph, gen, snapshot)
+			if err != nil {
+				return err
+			}
+		}
 		cut, err := readTarpSearchCut(ctx, snapshot, gen)
 		if err != nil {
 			return err
@@ -74,9 +95,47 @@ func selectTarpSearchBase(ctx context.Context, graph *graphstore.DB, derived *ta
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		batch.Put(tarpServiceKey(gen, tarpSearchBase), encoded)
+		if !alreadySelected {
+			batch.Put(tarpServiceKey(gen, tarpSearchBase), encoded)
+		}
 		return nil
 	})
+}
+
+// checkGraph runs under the Graph writer. ReadView supplies the lineage while
+// the borrowed writer snapshot supplies the durable selection to compare.
+func (pending *tarpSearchAdvanceSelection) checkGraph(ctx context.Context, graph *graphstore.DB, gen uint64, snapshot *tarp.Snapshot) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	active, err := graph.Read()
+	if err != nil {
+		return false, err
+	}
+	sameLineage := active.Generation == gen && active.Lineage() == pending.lineage
+	if err := active.Close(); err != nil {
+		return false, err
+	}
+	if !sameLineage {
+		return false, errTarpSearchCut
+	}
+	selected, err := readTarpSearchBaseRefAt(ctx, snapshot, gen)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return false, errTarpSearchCut
+	}
+	if err != nil {
+		return false, err
+	}
+	if selected.ID != pending.before.ID {
+		return false, errTarpSearchCut
+	}
+	if sameTarpDiskSource(selected.Source, pending.after.Source) {
+		return true, nil
+	}
+	if !sameTarpDiskSource(selected.Source, pending.before.Source) {
+		return false, errTarpSearchCut
+	}
+	return false, nil
 }
 
 func openSelectedTarpSearchBase(ctx context.Context, graph *graphstore.ReadView, derived *tarp.DB, analyzer search.Analyzer, scorer search.Scorer, options ...search.IndexOption) (*search.DiskIndex, error) {

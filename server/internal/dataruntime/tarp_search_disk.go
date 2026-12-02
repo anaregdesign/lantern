@@ -366,9 +366,11 @@ func (reader *tarpDiskSearchReader) publishBase(ctx context.Context, publish fun
 }
 
 // advance returns the published reference, or a zero reference if the base
-// is already current. The worker reclaims the journal after publication.
-func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, id uint64, analyzer search.Analyzer, scorer search.Scorer, budget search.Budget, opts ...search.IndexOption) (tarpSearchBaseRef, error) {
+// is already current. If only the derived commit succeeds, the worker keeps
+// the exact retry selection. It reclaims the journal after Graph publication.
+func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, id uint64, analyzer search.Analyzer, scorer search.Scorer, budget search.Budget, opts ...search.IndexOption) (tarpSearchBaseRef, *tarpSearchAdvanceSelection, error) {
 	var published tarpSearchBaseRef
+	var retry *tarpSearchAdvanceSelection
 	err := reader.publishBase(ctx, func() error {
 		view, err := graph.Read()
 		if err != nil {
@@ -389,28 +391,39 @@ func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphsto
 		if input.source.Sequence == previous.Sequence && input.source.Digest == previous.Digest && (deadline.IsZero() || now.Before(deadline)) {
 			return nil
 		}
+		before, err := readTarpSearchBaseRef(ctx, view)
+		if err != nil {
+			return err
+		}
+		if before.ID != id || index.BaseID() != before.ID || !sameTarpDiskSource(before.Source, previous) {
+			return errTarpSearchCut
+		}
 		ref := tarpSearchBaseRef{ID: id, Source: input.source}
 		current, err := index.AdvanceDiskBase(ctx, input.source, input.changes(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys), budget)
 		if err != nil {
 			return err
 		}
 		selectionCtx := ctx
-		if deadline, ok := ctx.Deadline(); current != index && ok {
-			// The committed footer has superseded the selected one. The
-			// owned refresh can finish the selector during shutdown within
-			// its original deadline. Close joins it before closing either DB.
-			var cancel context.CancelFunc
-			selectionCtx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline)
-			defer cancel()
+		if current != index {
+			retry = &tarpSearchAdvanceSelection{before: before, after: ref, lineage: view.Lineage(), index: current}
+			if deadline, ok := ctx.Deadline(); ok {
+				// The committed footer has superseded the selected one. The
+				// owned refresh can finish within its original deadline
+				// during shutdown. Close joins it before closing either DB.
+				var cancel context.CancelFunc
+				selectionCtx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline)
+				defer cancel()
+			}
 		}
 		if err := selectTarpSearchBase(selectionCtx, graph, derived, ref, analyzer, scorer, reader.maxChangeBytes, reader.maxChangeKeys, opts...); err != nil {
 			return err
 		}
 		reader.base.Store(current)
 		published = ref
+		retry = nil
 		return nil
 	})
-	return published, err
+	return published, retry, err
 }
 
 func checkTarpSearchTime(ctx context.Context, snapshot *tarp.Snapshot, generation uint64, at time.Time) error {

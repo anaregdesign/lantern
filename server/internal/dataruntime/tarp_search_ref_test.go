@@ -11,6 +11,87 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestTarpSearchAdvanceRetryRequiresExactSelectorAndLineage(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var pending tarpSearchAdvanceSelection
+	pending.before.ID = 1
+	pending.before.Source.Epoch = 1
+	pending.before.Source.Watermark = time.Unix(1, 0)
+	pending.before.Source.Digest = [32]byte{1}
+	pending.after = pending.before
+	pending.after.Source.Sequence++
+	pending.after.Source.Digest = [32]byte{2}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		pending.lineage = view.Lineage()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeRef := func(ref tarpSearchBaseRef) []byte {
+		t.Helper()
+		value, err := json.Marshal(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			batch.Put(tarpServiceKey(gen, tarpSearchBase), value)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	check := func(wantSelected bool, wantErr error) {
+		t.Helper()
+		err := db.Update(func(gen uint64, snap *tarp.Snapshot, _ *tarp.WriteBatch) error {
+			selected, err := pending.checkGraph(ctx, db, gen, snap)
+			if selected != wantSelected {
+				t.Errorf("already selected = %v, want %v", selected, wantSelected)
+			}
+			return err
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("retry Graph proof error = %v, want %v", err, wantErr)
+		}
+	}
+	exactBefore := writeRef(pending.before)
+	check(false, nil)
+	writeRef(pending.after)
+	check(true, nil)
+	newer := pending.after
+	newer.Source.Sequence++
+	newer.Source.Digest = [32]byte{3}
+	writeRef(newer)
+	check(false, errTarpSearchCut)
+
+	// Publishing a replacement image invalidates the certificate even if
+	// its current selector bytes are an exact copy of the former before cut.
+	stage, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	if err := stage.Apply(func(gen uint64, writer graphstore.Writer) error {
+		writer.Put(tarpServiceKey(gen, tarpSearchBase), exactBefore)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	check(false, errTarpSearchCut)
+}
+
 func TestTarpSearchReclaimBatchesWholeCoveredSequences(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
