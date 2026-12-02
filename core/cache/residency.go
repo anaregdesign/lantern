@@ -47,6 +47,19 @@ func (c *Cache[S, T]) ReleaseValues() {
 	}
 }
 
+// RangeResidentAt visits live slots at now without calling the value loader.
+// A cold slot supplies the zero value. Like RangeAt, the visitor owns a
+// borrowed read lock and must not reenter the cache.
+func (c *Cache[S, T]) RangeResidentAt(now time.Time, visit func(key S, value T, expiration time.Time, cold bool) bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for key, entry := range c.cache {
+		if IsLiveAt(entry.expiration, now) && !visit(key, entry.value, entry.expiration, entry.cold) {
+			return
+		}
+	}
+}
+
 // PeekResident reports physical presence and payload residency separately.
 // A present cold row can be omitted from a batch that didn't change it.
 func (c *Cache[S, T]) PeekResident(key S) (value T, expiry time.Time, present, cold bool) {

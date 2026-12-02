@@ -226,6 +226,10 @@ func (c *GraphCache[S, T]) clearVertexHLCLocked(key S) {
 // latter tracks live replicated values and is swept with the live set, while a
 // delete-like overwrite must remain authoritative after GC.
 func (c *GraphCache[S, T]) recordVertexCausalBarrierLocked(key S, ts hlc.Timestamp) {
+	c.recordVertexCausalBarrierWithIdentityLocked(key, ts, false)
+}
+
+func (c *GraphCache[S, T]) recordVertexCausalBarrierWithIdentityLocked(key S, ts hlc.Timestamp, knownIdentity bool) {
 	if ts == (hlc.Timestamp{}) {
 		return
 	}
@@ -233,7 +237,7 @@ func (c *GraphCache[S, T]) recordVertexCausalBarrierLocked(key S, ts hlc.Timesta
 	if present && ts.Less(existing) {
 		return
 	}
-	before := present || c.vertexHasCausalStateLocked(key)
+	before := knownIdentity || present || c.vertexHasCausalStateLocked(key)
 	if c.vertexCausalBarriers == nil {
 		c.vertexCausalBarriers = make(map[S]hlc.Timestamp)
 	}

@@ -444,9 +444,16 @@ func (c *GraphCache[S, T]) onlineStorageError(ctx context.Context, err error) er
 	return c.storage.fence(err)
 }
 
+// installExpiryEffectsLocked is called only after a durable chunk commits
+// under the serving maintenance gate, which excludes unpublished effects.
 func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryEffects[S]) (int, error) {
 	for _, v := range effects.Vertices {
-		c.applyVertexCausalBarrierLocked(v.Key, v.Metadata.HLC)
+		c.deleteVertexLocked(v.Key)
+		// A nonzero watermark in the exact reclaimed preimage already
+		// owns a causal identity. Moving it to a permanent floor leaves
+		// the scalar unchanged even without a resident watermark entry.
+		c.recordVertexCausalBarrierWithIdentityLocked(v.Key, v.Metadata.HLC, true)
+		delete(c.vertexHLC, v.Key)
 	}
 	for _, s := range effects.Sources {
 		if err := c.invalidateStoredExpirySource(s.Key); err != nil {

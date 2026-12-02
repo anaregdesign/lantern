@@ -158,7 +158,7 @@ func (i *initialTarpGraphSnapshot) canReuseProjection(ctx context.Context) (bool
 	if err != nil {
 		return false, nil, err
 	}
-	covered := i.coldBase.CoveredAddReuse(base)
+	covered := i.coldBase.CoveredAddReuse(base, i.at)
 	return covered != nil || i.coldBase.CanReuseDescriptors(base), covered, base.Close()
 }
 

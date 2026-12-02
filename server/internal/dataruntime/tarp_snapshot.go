@@ -307,10 +307,11 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 	if prepared.reuseGraphDescriptors {
 		wantFaults := 1
 		if prepared.coveredAddReuse != nil {
-			if len(prepared.pendingAdds) == 0 {
+			owners := prepared.coveredAddReuse.OwnerCount()
+			if owners == 0 || len(prepared.pendingAdds) < owners {
 				return publicationGapError()
 			}
-			wantFaults++
+			wantFaults += owners
 		}
 		if s.publicationFaultCount != wantFaults || !s.snapshotInstallFaulted || s.receiptCommitFaulted {
 			return publicationGapError()

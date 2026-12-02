@@ -36,13 +36,23 @@ func (b *ColdVertexSnapshotBase) CanReuseDescriptors(view *graphstore.ReadView) 
 }
 
 // CoveredAddReuse returns a checked publication stage for the certified
-// pending Source owner. The caller must prove the exact staged Graph delta
-// and recheck the owning WAL envelope before beginning this stage.
-func (b *ColdVertexSnapshotBase) CoveredAddReuse(view *graphstore.ReadView) *CoveredSnapshotAddReuse {
-	if !b.Matches(view) {
+// pending Source owners. The caller must prove the exact staged Graph delta
+// and recheck the owning WAL envelopes before beginning this stage. The
+// application sample is shared with staging and final Source verification.
+func (b *ColdVertexSnapshotBase) CoveredAddReuse(view *graphstore.ReadView, at time.Time) *CoveredSnapshotAddReuse {
+	if !b.Matches(view) || !b.coveredAddReuse.liveAt(at) {
 		return nil
 	}
 	return b.coveredAddReuse
+}
+
+// CoveredAddOwnerCount reports the number of fully proved pending Graph
+// owners. A zero count does not authorize descriptor reuse across a fault.
+func (b *ColdVertexSnapshotBase) CoveredAddOwnerCount() int {
+	if b == nil {
+		return 0
+	}
+	return b.coveredAddReuse.OwnerCount()
 }
 
 // CertifyColdVertexSnapshotBase verifies a general untouched Edge seed before
@@ -73,6 +83,15 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 	if err != nil || !matches {
 		return nil, err
 	}
+	if reuse != nil && !reuse.earliest.IsZero() {
+		permanent, err := reuse.permanentEndpoints(ctx, rows, view)
+		if err != nil {
+			return nil, err
+		}
+		if !permanent {
+			reuse = nil
+		}
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	reusable := c.searchIndex == nil && c.storage.expectedGeneration == 0
@@ -80,12 +99,16 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 		db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage(),
 		reuseDescriptors: reusable && len(adds) == 0,
 	}
-	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.bucket != nil {
+	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
 		base.coveredAddReuse = &CoveredSnapshotAddReuse{
-			begin: reuse.begin,
+			begin: reuse.begin, owners: reuse.ownerCount, earliest: reuse.earliest,
 			insertions: func(gen uint64) (*graphstore.GraphSourceInsertions, error) {
-				return rows.SourceInsertions(gen, reuse.key, len(adds), func(id [24]byte) (graphstore.Source, bool) {
-					identity := EdgeContributionKey[S]{Tail: reuse.key.Tail, Head: reuse.key.Head, ContribID: id}
+				keys := make([]graphstore.EdgeKey[S], 0, len(reuse.buckets))
+				for _, proof := range reuse.buckets {
+					keys = append(keys, proof.owner.buckets[proof.ownerIndex].key)
+				}
+				return rows.SourceInsertionsForEdges(gen, keys, len(adds), func(key graphstore.EdgeKey[S], id [24]byte) (graphstore.Source, bool) {
+					identity := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}
 					add, found := adds[identity]
 					if !found {
 						return graphstore.Source{}, false

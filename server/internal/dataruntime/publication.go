@@ -274,7 +274,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			ownerFaults--
 		}
 		initial.allowDescriptorReuse = s.publicationFaultCount == 0 ||
-			initial.supersedesAdds && len(initial.pendingAdds) != 0 && ownerFaults == 1
+			initial.supersedesAdds && ownerFaults > 0 && ownerFaults == initial.coldBase.CoveredAddOwnerCount()
 		if err := initial.begin(ctx, s.runtime.tarp.db, time.Now()); err != nil {
 			gate.Unlock()
 			s.snapshotReadCutMu.Unlock()

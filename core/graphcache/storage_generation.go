@@ -34,8 +34,27 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 	g := target.ID()
 	now := c.applicationTime()
 	c.migrateExpiredVertexHLCToBarriersLocked(now)
-	c.vertices.RangeAt(now, func(k S, v T, expiry time.Time) bool {
-		chunk.Check(rows.PutVertex(chunk, g, k, graphstore.Vertex[T]{Value: v, Expiration: expiry, HLC: c.vertexHLC[k]}))
+	c.vertices.RangeResidentAt(now, func(key S, value T, expiry time.Time, cold bool) bool {
+		if err := ctx.Err(); err != nil {
+			chunk.Check(err)
+			return false
+		}
+		var vertex graphstore.Vertex[T]
+		if cold {
+			if source == nil {
+				chunk.Check(graphstore.ErrInvalidRow)
+				return false
+			}
+			var err error
+			vertex, err = c.storage.readColdVertex(source.Snapshot, source.Generation, key, expiry)
+			if err != nil {
+				chunk.Check(c.storage.fence(err))
+				return false
+			}
+		} else {
+			vertex = graphstore.Vertex[T]{Value: value, Expiration: expiry, HLC: c.vertexHLC[key]}
+		}
+		chunk.Check(rows.PutVertex(chunk, g, key, vertex))
 		return chunk.Err() == nil
 	})
 	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
