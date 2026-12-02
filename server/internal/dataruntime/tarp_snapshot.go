@@ -650,8 +650,9 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 }
 
 type receiptGraphReuse struct {
-	base    *graphcache.ColdVertexSnapshotBase
-	appends *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
+	base             *graphcache.ColdVertexSnapshotBase
+	appends          *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
+	replacesVertices bool
 }
 
 // reusableReceiptGraph compares and certifies the prepared Graph on one
@@ -675,8 +676,21 @@ func (s *Executor) reusableReceiptGraph(
 		if err != nil {
 			return s.receiptGraphReuseProbeError(ctx, err)
 		}
+		var replacesVertices bool
 		if !matches {
-			return nil
+			replacesVertices, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
+			if errors.Is(err, graphstore.ErrInvalidRow) && !errors.Is(err, tarp.ErrUnhealthy) &&
+				!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				// The optional comparison can encounter malformed active
+				// rows which a valid detached replacement can repair.
+				return ctx.Err()
+			}
+			if err != nil {
+				return s.receiptGraphReuseProbeError(ctx, err)
+			}
+			if !replacesVertices {
+				return nil
+			}
 		}
 		// Reuse skips detached recovery, so its staged metadata must
 		// pass on the same pinned cut.
@@ -686,6 +700,12 @@ func (s *Executor) reusableReceiptGraph(
 		certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, active)
 		if err != nil {
 			return s.receiptGraphReuseProbeError(ctx, err)
+		}
+		if replacesVertices {
+			if certified.CanReuseVertexReplacementDescriptors(active) {
+				reused = &receiptGraphReuse{base: certified, replacesVertices: true}
+			}
+			return nil
 		}
 		if !certified.CanReuseDescriptors(active) {
 			return nil

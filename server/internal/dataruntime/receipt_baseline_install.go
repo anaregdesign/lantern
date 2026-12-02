@@ -381,6 +381,8 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			graphStage, err = s.runtime.graph.BeginWholeStateInstall(tarpInstall.graph)
 		case reuse.appends != nil:
 			graphStage, err = s.runtime.graph.BeginStorageGenerationInstallWithSourceAppends(tarpInstall.graph, reuse.base, reuse.appends)
+		case reuse.replacesVertices:
+			graphStage, err = s.runtime.graph.BeginVertexReplacementStorageGenerationInstall(tarpInstall.graph, reuse.base)
 		default:
 			graphStage, err = s.runtime.graph.BeginEquivalentStorageGenerationInstall(tarpInstall.graph, reuse.base)
 		}
