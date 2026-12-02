@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -132,6 +134,7 @@ type preparedTarpGraphSnapshot struct {
 	watermarks     *graphSnapshotWatermarks
 	graph          *graphcache.GraphCache[string, *pb.Vertex]
 	pendingAdds    snapshotAddOwners
+	pendingAddsAt  time.Time
 }
 
 type graphSnapshotWatermarks struct {
@@ -227,7 +230,7 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
 			for _, owner := range prepared.pendingAdds {
-				if err := verifySnapshotPendingSource(snap, staged, owner); err != nil {
+				if err := verifySnapshotPendingSource(ctx, snap, staged, owner, prepared.pendingAddsAt); err != nil {
 					return &mutationlog.DefiniteWALAbort{Cause: err}
 				}
 			}
@@ -266,19 +269,34 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 	return err
 }
 
-func verifySnapshotPendingSource(snap *tarp.Snapshot, generation uint64, owner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]) error {
+func verifySnapshotPendingSource(ctx context.Context, snap *tarp.Snapshot, generation uint64, owner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex], at time.Time) error {
 	key, want, ok := owner.SnapshotSource()
-	if !ok {
+	if !ok || at.IsZero() {
 		return publicationGapError()
 	}
 	rows, err := diskRows()
 	if err != nil {
 		return err
 	}
-	if _, found, err := rows.GetEdge(snap, generation, key); err != nil {
+	header, found, err := rows.GetEdge(snap, generation, key)
+	if err != nil {
 		return err
-	} else if !found {
+	}
+	if !found {
 		return publicationGapError()
+	}
+	if !cache.IsLiveAt(want.Source.Expiration, at) {
+		if !owner.MatchesSnapshotSourceHeader(header) {
+			return publicationGapError()
+		}
+		absent, err := rows.SourceAbsentAtOrder(ctx, snap, generation, key, want.ID, want.Source.HLC)
+		if err != nil {
+			return err
+		}
+		if !absent {
+			return publicationGapError()
+		}
+		return nil
 	}
 	actual, found, err := rows.GetSource(snap, generation, key, want.ID)
 	if err != nil {

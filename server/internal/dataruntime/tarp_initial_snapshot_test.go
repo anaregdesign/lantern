@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -1080,14 +1082,19 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 
 func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	t.Run("DistinctBuckets", func(t *testing.T) {
-		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false)
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false)
 	})
 	t.Run("SameBucket", func(t *testing.T) {
-		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true)
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true, false)
+	})
+	t.Run("ElapsedSameBucket", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true, true)
+		})
 	})
 }
 
-func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBucket bool) {
+func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBucket, elapsed bool) {
 	t.Helper()
 	ctx := t.Context()
 	receiverNode, sourceNode, seedOrigin := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
@@ -1109,6 +1116,12 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	dir := t.TempDir()
 	target, source := open(dir, receiverNode), open(t.TempDir(), sourceNode)
 	receiver := target.Executor()
+	targets := []*Executor{receiver, source.Executor()}
+	var replay *ServingRuntime
+	if elapsed {
+		replay = open(t.TempDir(), hlc.NodeID{6})
+		targets = append(targets, replay.Executor())
+	}
 	key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
 	otherKey := graphstore.EdgeKey[string]{Tail: "data:other-tail", Head: "data:other-head"}
 	stamp := target.clock.Now().WallNs
@@ -1147,7 +1160,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	if !sameBucket {
 		seeds = append(seeds, add(otherKey, seedOrigin, 3, stamp+3, graphcache.ContribID{0xb1}, 5))
 	}
-	for _, s := range []*Executor{receiver, source.Executor()} {
+	for _, s := range targets {
 		for _, m := range seeds {
 			if err := s.ApplyMutation(ctx, m); err != nil {
 				t.Fatal(err)
@@ -1194,6 +1207,11 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		owners[identity], pending[origin] = owner, owned
 		if err := source.Executor().ApplyMutation(ctx, fixture.mutation); err != nil {
 			t.Fatal(err)
+		}
+		if replay != nil {
+			if err := replay.Executor().ApplyMutation(ctx, fixture.mutation); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	sink := new(snapshotFrameSink)
@@ -1273,51 +1291,102 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		t.Fatalf("partial pending owner set = %v/%v", incomplete.coldBase, err)
 	}
 
-	// A valid detached base and relay cut alone cannot replace the owner:
-	// the exact row must also survive in the generation selected by the WAL.
-	initial := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, header: sink.frames[0].GetHeader(), pendingAdds: owners}
-	if err := initial.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil {
-		t.Fatal(err)
-	}
-	if err := initial.begin(ctx, target.GraphStore(), finiteDeadline); connect.CodeOf(err) != connect.CodeFailedPrecondition || initial.target != nil {
-		t.Fatalf("Snapshot starting exactly at its pending Source deadline = %v, target %v", err, initial.target)
-	}
-	checkOld(false)
-	finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error { return nil }, initial)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = finish(false) }()
-	defer initial.target.Abort()
-	defer func() {
-		if err := initial.vertexMerge.Close(); err != nil {
-			t.Error(err)
+	if elapsed {
+		time.Sleep(time.Until(finiteDeadline))
+		if !time.Now().Equal(finiteDeadline) {
+			t.Fatal("test did not reach the exact receiver expiry boundary")
 		}
-	}()
-	if err := initial.vertexMerge.Seed(target.graph); err != nil {
-		t.Fatal(err)
+		omitted := new(snapshotFrameSink)
+		if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+			RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: keyspace.Version,
+		}, omitted); err != nil {
+			t.Fatal(err)
+		}
+		for _, frame := range omitted.frames {
+			for _, row := range frame.GetEdge().GetContributions() {
+				if bytes.Equal(row.GetContribId(), otherID[:]) {
+					t.Fatal("sender retained an elapsed Source in its new Snapshot")
+				}
+			}
+		}
+		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: omitted.frames}); connect.CodeOf(err) != connect.CodeFailedPrecondition || probe.installed {
+			t.Fatalf("covering Snapshot after the sender omitted the original Source = %t/%v", probe.installed, err)
+		}
+		checkOld(false)
+		ordinary := replication.NewGraphOnlySnapshotInstaller(replay.Executor(), replay.graph, spool)
+		if _, err := ordinary.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil {
+			t.Fatal(err)
+		}
+		if err := replay.Executor().ApplyMutation(ctx, tail); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := initial.vertexMerge.Finish(); err != nil {
-		t.Fatal(err)
-	}
+	stageAt := time.Now()
+
+	// Alter a successfully restored hidden candidate before selection. The
+	// exact Source postimage and its Edge witness are independently checked.
 	otherIdentity := graphcache.EdgeContributionKey[string]{Tail: otherKey.Tail, Head: otherKey.Head, ContribID: otherID}
 	_, exact, _ := owners[otherIdentity].SnapshotSource()
-	if err := initial.target.Apply(func(gen uint64, w graphstore.Writer) error {
-		return rows.ReplaceSource(w, gen, otherKey, exact.ID, &exact.Source, nil)
-	}); err != nil {
-		t.Fatal(err)
+	rejectStaged := func(edit func(uint64, graphstore.Writer) error) {
+		t.Helper()
+		initial := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, header: sink.frames[0].GetHeader(), pendingAdds: owners}
+		if err := initial.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil {
+			t.Fatal(err)
+		}
+		finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error { return nil }, initial)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = finish(false) }()
+		defer initial.target.Abort()
+		defer func() {
+			if err := initial.vertexMerge.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		if err := initial.vertexMerge.Seed(target.graph); err != nil {
+			t.Fatal(err)
+		}
+		if err := initial.vertexMerge.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		initial.graph = target.graph.NewStorageSnapshotCandidate()
+		if indexErr, err := initial.graph.RestoreStagedGraphOnlyStorage(ctx, rows, initial.target, initial.at); indexErr != nil || err != nil {
+			t.Fatalf("restore detached test image: %v/%v", indexErr, err)
+		}
+		if err := initial.target.Apply(edit); err != nil {
+			t.Fatal(err)
+		}
+		if err := receiver.ApplySnapshotWatermarks(initial.header.GetCutoffSeqPerOrigin(), hlcFromProto(initial.header.GetCutoffHlc())); err != nil {
+			t.Fatal(err)
+		}
+		if err := finish(true); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("changed staged Source proof selected = %v", err)
+		}
+		checkOld(true)
 	}
-	initial.graph = target.graph.NewStorageSnapshotCandidate()
-	if indexErr, err := initial.graph.RestoreStagedGraphOnlyStorage(ctx, rows, initial.target, initial.at); indexErr != nil || err != nil {
-		t.Fatalf("restore detached test image: %v/%v", indexErr, err)
+	if elapsed {
+		rejectStaged(func(gen uint64, w graphstore.Writer) error {
+			return rows.PutSource(w, gen, otherKey, exact.ID, exact.Source)
+		})
+		rejectStaged(func(gen uint64, w graphstore.Writer) error {
+			if err := rows.ReplaceSource(w, gen, otherKey, exact.ID, nil, &exact.Source); err != nil {
+				return err
+			}
+			// Delete only the primary and an unrelated order key. The known
+			// original order key must independently prevent selection.
+			different := exact.Source
+			different.HLC.Logical++
+			return rows.ReplaceSource(w, gen, otherKey, exact.ID, &different, nil)
+		})
+		rejectStaged(func(gen uint64, w graphstore.Writer) error {
+			return rows.UpdateEdge(w, gen, otherKey, graphstore.Edge{LastOrdinal: 1})
+		})
+	} else {
+		rejectStaged(func(gen uint64, w graphstore.Writer) error {
+			return rows.ReplaceSource(w, gen, otherKey, exact.ID, &exact.Source, nil)
+		})
 	}
-	if err := receiver.ApplySnapshotWatermarks(initial.header.GetCutoffSeqPerOrigin(), hlcFromProto(initial.header.GetCutoffHlc())); err != nil {
-		t.Fatal(err)
-	}
-	if err := finish(true); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("selection without exact retained Source = %v", err)
-	}
-	checkOld(true)
 
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
 		t.Fatalf("exact same-runtime Snapshot retry = %t/%v", probe.installed, err)
@@ -1336,6 +1405,29 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	// after selecting the covering Snapshot boundary.
 	if tip != before+2 || receiver.LocalSeq(ownerOrigin) != 2 || receiver.LocalSeq(otherOrigin) != 1 || receiver.pendingCount != 0 || receiver.publicationFaultCount != 0 {
 		t.Fatalf("selected cut has tip=%d origin=%d pending=%d faults=%d", tip, receiver.LocalSeq(ownerOrigin), receiver.pendingCount, receiver.publicationFaultCount)
+	}
+	if elapsed {
+		graphRows := func(runtime *ServingRuntime) map[string][]byte {
+			t.Helper()
+			result := make(map[string][]byte)
+			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				for row, err := range view.Rows().Records(ctx) {
+					if err != nil {
+						return err
+					}
+					if row.Key[0] == 'G' {
+						result[string(row.Key[9:])] = bytes.Clone(row.Value)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return result
+		}
+		if got, want := graphRows(target), graphRows(replay); !maps.EqualFunc(got, want, bytes.Equal) {
+			t.Fatalf("elapsed covered Source changed ordinary GraphOnly durable replay: got %x, want %x", got, want)
+		}
 	}
 	if err := target.Close(); err != nil {
 		t.Fatal(err)
@@ -1362,7 +1454,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	}
 	if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		for _, owner := range owners {
-			if err := verifySnapshotPendingSource(view.Snapshot, view.Generation, owner); err != nil {
+			if err := verifySnapshotPendingSource(ctx, view.Snapshot, view.Generation, owner, stageAt); err != nil {
 				return err
 			}
 		}

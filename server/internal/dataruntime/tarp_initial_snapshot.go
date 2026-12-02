@@ -88,7 +88,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	if err = errors.Join(err, view.Close()); err != nil {
 		return err
 	}
-	if len(i.pendingAdds) != 0 && !cold.PendingSourcesLiveAt(i.at) {
+	if len(i.pendingAdds) != 0 && cold == nil {
 		return publicationGapError()
 	}
 	if !eligible {

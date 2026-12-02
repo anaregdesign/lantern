@@ -3,6 +3,7 @@ package graphstore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -100,6 +101,31 @@ func hasSourceOrder(snap *tarp.Snapshot, gen uint64) (bool, error) {
 // Source projection. Recovery verifies its contents on that same cut.
 func (r *Rows[K, V]) HasSourceOrder(snap *tarp.Snapshot, gen uint64) (bool, error) {
 	return hasSourceOrder(snap, gen)
+}
+
+// SourceAbsentAtOrder checks absence of the canonical Source and its exact
+// known HLC's projection key. The caller has certified the order projection.
+func (r *Rows[K, V]) SourceAbsentAtOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], id SourceID, stamp hlc.Timestamp) (bool, error) {
+	tuple, err := r.sourceTuple(gen, sourceFamily, key, id)
+	if err != nil {
+		return false, err
+	}
+	primary, err := sourceTupleCodec.Encode(tuple)
+	if err != nil {
+		return false, err
+	}
+	order, err := tuple.orderKey(stamp)
+	if err != nil {
+		return false, err
+	}
+	for _, physical := range [][]byte{primary, order} {
+		if _, err := snap.GetContext(ctx, physical); err == nil {
+			return false, nil
+		} else if !errors.Is(err, tarp.ErrNotFound) {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // SourceFollowsBucket checks whether a proposed Source sorts after every row

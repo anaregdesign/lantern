@@ -71,8 +71,8 @@ func (o *StoredEdgeAddOwner[S, T]) WALOnly() bool {
 }
 
 // SnapshotSource describes the supported Source-only repair shape. The
-// caller still needs a pinned proof that this owner is the only graph delta
-// and that this Source is live at the Snapshot application time.
+// caller still needs a pinned proof of the original graph delta and the
+// Source's staged postimage at the Snapshot application time.
 func (o *StoredEdgeAddOwner[S, T]) SnapshotSource() (graphstore.EdgeKey[S], graphstore.SourceEntry, bool) {
 	var key graphstore.EdgeKey[S]
 	var source graphstore.SourceEntry
@@ -89,6 +89,13 @@ func (o *StoredEdgeAddOwner[S, T]) SnapshotSource() (graphstore.EdgeKey[S], grap
 		return key, source, false
 	}
 	return bucket.key, row.SourceEntry, true
+}
+
+// MatchesSnapshotSourceHeader checks the original committed Edge header.
+// A covered elapsed Source cannot vouch for removing or replacing it.
+func (o *StoredEdgeAddOwner[S, T]) MatchesSnapshotSourceHeader(header graphstore.Edge) bool {
+	_, _, ok := o.SnapshotSource()
+	return ok && o.buckets[0].header == header
 }
 
 func (r *pendingStoredEdgeReader[S, T]) requiresOwnedStorage() bool {

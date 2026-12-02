@@ -390,6 +390,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 						return publicationGapError()
 					}
 					prepared.pendingAdds = owners
+					prepared.pendingAddsAt = initial.at
 				}
 				s.snapshotGenerationAttempted = true
 				if err := s.publishTarpGraphSnapshot(ctx, prepared, validate); err != nil {

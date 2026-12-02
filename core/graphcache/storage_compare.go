@@ -164,7 +164,7 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 
 // The caller holds the bucket and graph locks. A trailing ordered suffix on
 // a permanent bucket lets the retained fold reuse the verified summary.
-// Snapshot admission separately checks the Sources at its application time.
+// Snapshot staging evaluates Source liveness separately at its frozen time.
 func (c *GraphCache[S, T]) matchesSnapshotAddBucket(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
 	row graphstore.EdgeRecoverySummary[S], bucket *weight, pending *pendingStoredEdgeReader[S, T],
 	adds map[EdgeContributionKey[S]]*StoredEdgeAddOwner[S, T],
