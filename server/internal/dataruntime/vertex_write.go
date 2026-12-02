@@ -82,16 +82,22 @@ func (s *Executor) deleteVertexBatchAtCut(keys []string, ts hlc.Timestamp, expir
 	return s.mutations.DeleteVerticesHLCDecisions(keys, ts, expiration), nil
 }
 
-func (s *Executor) applyOwnedVertexDeletes(ctx context.Context, keys []string, stamp hlc.Timestamp, expiration time.Time, cut *pendingVertexPutCut) (graphcache.DeleteOutcomes, *storedVertexEffects, error) {
+func (s *Executor) applyOwnedVertexDeletes(ctx context.Context, keys []string, stamp hlc.Timestamp, expiration time.Time, cut *pendingVertexPutCut, local bool) (graphcache.DeleteOutcomes, *storedVertexEffects, error) {
 	if cut == nil {
-		outcomes, err := s.deleteVertexBatchAtCut(keys, stamp, expiration, false)
+		outcomes, err := s.deleteVertexBatchAtCut(keys, stamp, expiration, local)
 		return outcomes, nil, err
 	}
 	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
 	if graph == nil || graph != s.runtime.graph {
 		return nil, nil, errPendingVertexPutRepair
 	}
-	outcomes, err := graph.ApplyStoredReplicatedVertexDeletes(ctx, keys, stamp, expiration, cut.lineage, cut.owners)
+	var outcomes graphcache.DeleteOutcomes
+	var err error
+	if local {
+		outcomes, err = graph.ApplyStoredLocalVertexDeletes(ctx, keys, stamp, expiration, cut.lineage)
+	} else {
+		outcomes, err = graph.ApplyStoredReplicatedVertexDeletes(ctx, keys, stamp, expiration, cut.lineage, cut.owners)
+	}
 	if errors.Is(err, graphcache.ErrStoredVertexPutPreimage) {
 		return nil, nil, errPendingVertexPutRepair
 	}
@@ -266,10 +272,10 @@ func (s *Executor) putStagedLocalVerticesLocked(
 }
 
 func (s *Executor) deleteLocalVerticesHLCLocked(
-	ctx context.Context, op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time,
+	ctx context.Context, op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time, cut *pendingVertexPutCut,
 ) (*pb.DeleteVerticesResponse, error) {
 	keys := op.GetDeleteVertices().GetKeys()
-	if graph := s.stagedLocalVertexGraphLocked(); graph != nil {
+	if graph := s.stagedLocalVertexGraphLocked(); cut == nil && graph != nil {
 		ctx = context.WithoutCancel(ctx)
 		dirty := s.publicationFaultCount != 0
 		var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
@@ -290,16 +296,21 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 		// Graph-first Delete can remove a document and recover the RAM index
 		// when the old document cannot be captured for staged Search undo.
 	}
-	rows, err := s.deleteVertexBatchAtCut(keys, ts, expiration, true)
+	rows, owner, err := s.applyOwnedVertexDeletes(ctx, keys, ts, expiration, cut, true)
 	if err != nil {
 		return nil, writeError(err)
 	}
-	outcomes, accepted := rows.Existed(), rows.AcceptedIndexes()
+	outcomes := rows.Existed()
 	deleted, err := checkedDeleteOutcomes(outcomes, len(keys))
 	if err != nil {
 		return nil, err
 	}
-	if err := s.publishLocalGraphDeleteLocked(op, ts, expiration, accepted); err != nil {
+	effect, err := s.newLocalGraphDeleteEffectLocked(op, ts, expiration, rows.AcceptedIndexes())
+	if err != nil {
+		return nil, err
+	}
+	effect.ownedVertices = owner
+	if err := s.publishLocalGraphEffectLocked(effect); err != nil {
 		return nil, err
 	}
 	return &pb.DeleteVerticesResponse{Deleted: deleted, Existed: outcomes}, nil
@@ -504,6 +515,37 @@ func (s *Executor) pendingVertexPutCut(m *pb.Mutation, peer bool) (*pendingVerte
 		return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexPutRepair)
 	}
 	return cut, nil
+}
+
+// An exact Delete can cross only independently owned Edge-only Adds in a
+// graph that keeps dangling history. Its own row plan remains independent
+// if either WAL fails or other Vertex mutations arrive before repair.
+func (s *Executor) exactVertexDeleteCut(m *pb.Mutation, cut *pendingVertexPutCut) (*pendingVertexPutCut, error) {
+	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	allowProtected := s.tombstoneTTL > 0 && graph != nil && graph.RetainsDanglingEdgeHistory() &&
+		graph.StorageBoundTo(s.runtime.GraphStore())
+	overlaps, err := s.checkOwnedEdgeOverlap(m, allowProtected)
+	if err != nil || !overlaps || cut != nil {
+		return cut, err
+	}
+	keys, err := tarpMutationKeys(m)
+	if err != nil {
+		return nil, err
+	}
+	touched := make(map[string]struct{}, len(keys.Vertices))
+	for _, key := range keys.Vertices {
+		touched[key] = struct{}{}
+	}
+	if s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		return unownedGraphWriteTouchesVertices(op, touched)
+	}) {
+		return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexPutRepair)
+	}
+	view, err := s.runtime.GraphStore().Read()
+	if err != nil {
+		return nil, err
+	}
+	return &pendingVertexPutCut{lineage: view.Lineage()}, view.Close()
 }
 
 // Even an unchanged cold preimage could be in a generic pending writer's

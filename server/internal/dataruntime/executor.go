@@ -1320,20 +1320,32 @@ func (s *Executor) preflightLocalGraphPutEdgesLocked(in []*pb.Edge, ts hlc.Times
 }
 
 func (s *Executor) preflightLocalGraphDeleteLocked(op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time) error {
+	_, err := s.preflightLocalDeleteLocked(op, ts, expiration, false)
+	return err
+}
+
+func (s *Executor) preflightLocalDeleteLocked(op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time, exactVertex bool) (*pendingVertexPutCut, error) {
 	mutation := s.newLocalMutationLocked(op, ts)
 	if !expiration.IsZero() {
 		mutation.TombstoneExpiration = timestamppb.New(expiration)
 	}
-	if err := s.checkUnscopedOwnedEdgeOverlap(mutation); err != nil {
-		return err
+	var cut *pendingVertexPutCut
+	var err error
+	if exactVertex {
+		cut, err = s.exactVertexDeleteCut(mutation, nil)
+	} else {
+		err = s.checkUnscopedOwnedEdgeOverlap(mutation)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if _, err := s.pendingVertexPutCut(mutation, false); err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.validateGraphPublicationShape(mutation); err != nil {
-		return publicationShapeError("Delete", err)
+		return nil, publicationShapeError("Delete", err)
 	}
-	return nil
+	return cut, nil
 }
 
 func writeError(err error) error {
@@ -1436,7 +1448,8 @@ func (s *Executor) DeleteVertices(ctx context.Context, in *pb.DeleteVerticesRequ
 			return nil, err
 		}
 		mutationOp := &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: in}}
-		if err := s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp); err != nil {
+		cut, err := s.preflightLocalDeleteLocked(mutationOp, ts, tombExp, true)
+		if err != nil {
 			return nil, err
 		}
 		if s.tombstoneTTL > 0 {
@@ -1446,7 +1459,7 @@ func (s *Executor) DeleteVertices(ctx context.Context, in *pb.DeleteVerticesRequ
 			// left a window where a concurrent Put with an HLC between the two
 			// would lose to the delete on peers but beat the tombstone on the
 			// origin — divergence. Local expiration is best-effort wall clock.
-			return s.deleteLocalVerticesHLCLocked(ctx, mutationOp, ts, tombExp)
+			return s.deleteLocalVerticesHLCLocked(ctx, mutationOp, ts, tombExp, cut)
 		}
 		outcomes = s.mutations.DeleteVerticesOutcomes(in.GetKeys()).Existed()
 		deleted, err := checkedDeleteOutcomes(outcomes, len(in.GetKeys()))

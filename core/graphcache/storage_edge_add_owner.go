@@ -65,6 +65,14 @@ func (o *StoredEdgeAddOwner[S, T]) RequiresIsolatedStorage() bool {
 	return o != nil && o.token.isolated.Load()
 }
 
+// PreservesEndpoints reports whether this owner can publish without changing
+// or rechecking Vertex rows. Its accepted Sources may remain dangling.
+func (o *StoredEdgeAddOwner[S, T]) PreservesEndpoints() bool {
+	return o != nil && len(o.endpoints) == 0 && !slices.ContainsFunc(o.buckets, func(bucket ownedStoredEdgeAppend[S]) bool {
+		return !bucket.edgeOnly
+	})
+}
+
 // WALOnly reports whether the original accepted outcomes need no graph rows.
 func (o *StoredEdgeAddOwner[S, T]) WALOnly() bool {
 	return o != nil && len(o.buckets) == 0 && len(o.endpoints) == 0

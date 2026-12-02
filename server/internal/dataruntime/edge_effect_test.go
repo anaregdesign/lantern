@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -16,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
@@ -2683,5 +2685,237 @@ func TestProtectedPeerRejectsLegacyEndpointEffectsBeforeProgress(t *testing.T) {
 	}
 	if len(cache.SnapshotVertices()) != 0 || len(cache.SnapshotEdges()) != 0 {
 		t.Fatal("rejected legacy peer changed graph")
+	}
+}
+
+func TestExactVertexDeleteRepairsAcrossProtectedAdd(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		local, deleteFirst bool
+		protected, retain  bool
+		implicit           bool
+	}{
+		{name: "peer Delete first", deleteFirst: true, protected: true, retain: true},
+		{name: "protected Add first before peer Delete", protected: true, retain: true},
+		{name: "local Delete first", local: true, deleteFirst: true, protected: true, retain: true},
+		{name: "protected Add first before local Delete", local: true, protected: true, retain: true},
+		{name: "ordinary Add remains fenced", retain: true},
+		{name: "local Delete over ordinary Add remains fenced", local: true, retain: true},
+		{name: "implicit endpoint owner remains fenced", retain: true, implicit: true},
+		{name: "without dangling history remains fenced", protected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			open := func() (*ServingRuntime, *Executor) {
+				graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+				if tc.retain {
+					graph.RetainDanglingEdgeHistory()
+				}
+				rt, err := OpenGraphDatabase(ctx, dir, hlc.NodeID{1}, graph, mutationlog.Options{Capacity: 16}, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = rt.Close() })
+				return rt, rt.Executor().WithTombstoneTTL(time.Hour)
+			}
+			rt, executor := open()
+			rt.tarp.trackSearch = true
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			vertices := []*pb.Vertex{ownedBarrierTestVertex(key.Tail, "tail payload")}
+			if !tc.implicit {
+				vertices = append(vertices, ownedBarrierTestVertex(key.Head, "head payload"))
+			}
+			if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: vertices}); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer old.Close()
+			oldSearch, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			addID, deleteID := hlc.NodeID{0xa1}, hlc.NodeID{0xa2}
+			deleteSeq := uint64(1)
+			if tc.local {
+				deleteID = rt.clock.NodeID()
+				deleteSeq = executor.LocalSeq(deleteID) + 1
+			}
+			id := graphcache.ContribID{0xb1}
+			at := rt.clock.Now().WallNs
+			add := &pb.Mutation{
+				Origin: addID[:], Seq: 1, Hlc: newHLC(at, addID),
+				Op: &pb.MutationOp{NoEndpointCreation: tc.protected, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+					Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 3}, ContribId: id[:],
+				}}},
+			}
+			del := &pb.Mutation{
+				Origin: deleteID[:], Seq: deleteSeq, Hlc: newHLC(at+1, deleteID),
+				TombstoneExpiration: timestamppb.New(time.Unix(0, at+1).Add(time.Hour)),
+				Op:                  &pb.MutationOp{Op: &pb.MutationOp_DeleteVertex{DeleteVertex: &pb.DeleteVertexRequest{Key: key.Head}}},
+			}
+			reject := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject independent WAL")}
+			restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, reject)
+			err = executor.ApplyMutation(ctx, add)
+			restore()
+			if !errors.Is(err, reject) || executor.LocalSeq(addID) != 0 {
+				t.Fatalf("Add did not retain a pending owner: %v", err)
+			}
+			initialAdd := executor.pendingMutations[addID][1]
+			if initialAdd == nil || !initialAdd.applied || !initialAdd.walOp.(*graphAddEffectEnvelope).ownedRows.RequiresIsolatedStorage() {
+				t.Fatalf("Add failed to establish independent ownership: %+v", initialAdd)
+			}
+			stage := rt.tarp.stage
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				return reject
+			}
+			if tc.local {
+				_, err = executor.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: key.Head})
+			} else {
+				err = executor.ApplyMutation(ctx, del)
+			}
+			rt.tarp.stage = stage
+			pendingDelete := executor.pendingMutations[deleteID][deleteSeq]
+			if tc.local {
+				pendingDelete = executor.pendingLocalMutation
+			}
+			if !tc.protected || !tc.retain {
+				if connect.CodeOf(err) != connect.CodeUnavailable || errors.Is(err, reject) || pendingDelete != nil && pendingDelete.applied ||
+					executor.LocalSeq(deleteID) != deleteSeq-1 {
+					t.Fatalf("unproved overlap reached Vertex Delete application: %v, pending=%+v", err, pendingDelete)
+				}
+				if _, found := rt.graph.GetVertex(key.Head); !found {
+					t.Fatal("refused Delete removed the applied endpoint")
+				}
+				return
+			}
+			if !errors.Is(err, reject) || pendingDelete == nil || !pendingDelete.applied ||
+				ownedVertexEffect(pendingDelete.walOp) == nil || executor.LocalSeq(deleteID) != deleteSeq-1 {
+				t.Fatalf("Delete did not retain its independent exact effect: %v, %+v", err, pendingDelete)
+			}
+			del = pendingDelete.mutation
+			assertRows := func(gen uint64, snap *tarp.Snapshot, added, deleted bool) {
+				t.Helper()
+				v, found, err := rows.GetVertex(snap, gen, key.Head)
+				if err != nil || found == deleted || found && v.Value.GetString_() != "head payload" {
+					t.Fatalf("endpoint = %+v/%t/%v, delete durable=%t", v, found, err, deleted)
+				}
+				floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key.Head})
+				if err != nil || found != deleted || found && (floor.HLC != hlcFromProto(del.GetHlc()) || !floor.Expiration.Equal(del.GetTombstoneExpiration().AsTime())) {
+					t.Fatalf("Delete floor = %+v/%t/%v, durable=%t", floor, found, err, deleted)
+				}
+				_, found, err = rows.GetEdge(snap, gen, key)
+				if err != nil || found != added {
+					t.Fatalf("Edge header=%t/%v, Add durable=%t", found, err, added)
+				}
+				source, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{ContribID: id})
+				if err != nil || found != added || found && !source.Equal(graphstore.Source{Weight: 3, HLC: hlcFromProto(add.GetHlc())}) {
+					t.Fatalf("protected Source = %+v/%t/%v, durable=%t", source, found, err, added)
+				}
+			}
+			assertActive := func(added, deleted bool) {
+				t.Helper()
+				if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+					assertRows(gen, snap, added, deleted)
+					current, err := readTarpSearchCut(ctx, snap, gen)
+					wantSearchSeq := oldSearch.last
+					if deleted {
+						wantSearchSeq++
+					}
+					if err != nil || current.last != wantSearchSeq || current.epoch != oldSearch.epoch {
+						t.Fatalf("Search journal = %+v/%v, want sequence %d", current, err, wantSearchSeq)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wantAddSeq, wantDeleteSeq := uint64(0), deleteSeq-1
+				if added {
+					wantAddSeq = 1
+				}
+				if deleted {
+					wantDeleteSeq = deleteSeq
+				}
+				if executor.LocalSeq(addID) != wantAddSeq || executor.LocalSeq(deleteID) != wantDeleteSeq {
+					t.Fatalf("origin frontiers Add=%d, Delete=%d; want %d and %d", executor.LocalSeq(addID), executor.LocalSeq(deleteID), wantAddSeq, wantDeleteSeq)
+				}
+			}
+			repairDelete := func() error {
+				if !tc.local {
+					return executor.ApplyMutation(ctx, del)
+				}
+				gate := executor.lockPublicationGate("test_repair", false)
+				defer gate.Unlock()
+				return executor.prepareLocalMutationLocked()
+			}
+			assertActive(false, false)
+			thirdID := hlc.NodeID{0xa3}
+			third := &pb.Mutation{
+				Origin: thirdID[:], Seq: 1, Hlc: newHLC(del.GetHlc().GetWallNs()+int64(time.Millisecond), thirdID),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+					Vertex: ownedBarrierTestVertex(key.Head, "unrelated later payload"),
+				}}},
+			}
+			if err := executor.ApplyMutation(ctx, third); connect.CodeOf(err) != connect.CodeUnavailable {
+				t.Fatalf("a third write reached an unresolved Delete postimage: %v", err)
+			}
+			if blocked := executor.pendingMutations[thirdID][1]; blocked == nil || blocked.applied || executor.LocalSeq(thirdID) != 0 {
+				t.Fatalf("third write did not remain unapplied: %+v", blocked)
+			}
+
+			repairs := []func() error{func() error { return executor.ApplyMutation(ctx, add) }, repairDelete}
+			if tc.deleteFirst {
+				repairs[0], repairs[1] = repairs[1], repairs[0]
+			}
+			for i, repair := range repairs {
+				if err := repair(); err != nil {
+					t.Fatalf("repair %d: %v", i, err)
+				}
+				assertActive(i == 1 || !tc.deleteFirst, i == 1 || tc.deleteFirst)
+			}
+			assertRows(old.Generation, old.Snapshot, false, false)
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt, executor = open()
+			assertActive(true, true)
+			if response, err := executor.GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head}); connect.CodeOf(err) != connect.CodeNotFound {
+				t.Fatalf("reopen exposed a dangling Edge: %v/%v", response, err)
+			}
+			remaining := map[hlc.NodeID]mutationlog.MutationOp{addID: initialAdd.walOp, deleteID: pendingDelete.walOp}
+			if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+				m, ok := graphMutationFromLog(entry.Op)
+				if !ok {
+					return nil
+				}
+				origin := hlc.NodeID(m.GetOrigin())
+				want, ok := graphMutationFromLog(remaining[origin])
+				if !ok || want.GetSeq() != m.GetSeq() {
+					return nil
+				}
+				original, originalErr := encodeRelayRecord(remaining[origin], 0)
+				reopened, reopenedErr := encodeRelayRecord(entry.Op, 0)
+				if originalErr != nil || reopenedErr != nil || !bytes.Equal(original, reopened) {
+					t.Fatalf("reopen changed relay bytes for origin %x: %v/%v", origin, originalErr, reopenedErr)
+				}
+				delete(remaining, origin)
+				return nil
+			}); err != nil || len(remaining) != 0 {
+				t.Fatalf("reopen retained WAL entries missing=%v err=%v", remaining, err)
+			}
+		})
 	}
 }

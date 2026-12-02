@@ -150,6 +150,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			if err != nil || bucket == nil {
 				return err
 			}
+			bucket.edgeOnly = true
 			bucket.state, err = readStoredEdgeCausalState(rows, view, physical, actual)
 			if err != nil {
 				return err
@@ -203,6 +204,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 		}
 		results[index].Accepted = effect == appendSource
 		if results[index].Accepted && !item.NoEndpointCreation {
+			bucket.edgeOnly = false
 			if err := readEndpoints(item, false); err != nil {
 				return err
 			}
