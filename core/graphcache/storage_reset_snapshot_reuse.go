@@ -47,43 +47,56 @@ func (s *VertexGraphSnapshot[S, T]) PrepareProtectedResetReuse(
 	return reuse.begin, nil
 }
 
-// SnapshotEdgeResetReuse holds the serving preimage and certified replacement
-// of one cold bucket through the durable selector.
+// SnapshotEdgeResetReuse holds the serving preimages and certified
+// replacements of cold buckets through one durable selector.
 type SnapshotEdgeResetReuse[S comparable, T any] struct {
 	*snapshotSourceFoldReuse[S, T]
 }
 
-// PrepareSnapshotEdgeResetReuse captures the serving bucket matching the
+// PrepareSnapshotEdgeResetReuse captures the serving buckets matching the
 // verified Graph comparison on the caller's reserved active cut.
 func (c *GraphCache[S, T]) PrepareSnapshotEdgeResetReuse(
-	db *graphstore.DB, reset *graphstore.SnapshotEdgeReset[S],
+	db *graphstore.DB, resets *graphstore.SnapshotEdgeResets[S],
 ) *SnapshotEdgeResetReuse[S, T] {
-	if reset == nil {
+	if resets == nil || resets.Count() == 0 {
 		return nil
 	}
-	key, before, after := reset.Sources()
-	reuse := c.prepareSnapshotEdgeResetReuse(db, key, before, after)
-	if reuse == nil {
+	counts := make(map[graphstore.EdgeKey[S]]int, resets.Count())
+	for key := range resets.Keys() {
+		counts[key] = 1
+	}
+	proofs, store := c.captureAddedSourceFolds(db, counts)
+	if len(proofs) != resets.Count() {
 		return nil
 	}
-	return &SnapshotEdgeResetReuse[S, T]{snapshotSourceFoldReuse: reuse}
+	for i := range proofs {
+		proof := &proofs[i]
+		before, after, found := resets.Sources(proof.key)
+		if !found || !proof.prepareReset(before, after) {
+			return nil
+		}
+	}
+	return &SnapshotEdgeResetReuse[S, T]{snapshotSourceFoldReuse: &snapshotSourceFoldReuse[S, T]{cache: c, store: store, proofs: proofs}}
 }
 
 func (c *GraphCache[S, T]) prepareSnapshotEdgeResetReuse(
 	db *graphstore.DB, key graphstore.EdgeKey[S], before, after graphstore.Source,
 ) *snapshotSourceFoldReuse[S, T] {
 	proofs, store := c.captureAddedSourceFolds(db, map[graphstore.EdgeKey[S]]int{key: 1})
-	if len(proofs) != 1 {
+	if len(proofs) != 1 || !proofs[0].prepareReset(before, after) {
 		return nil
 	}
-	proof := &proofs[0]
+	return &snapshotSourceFoldReuse[S, T]{cache: c, store: store, proofs: proofs}
+}
+
+func (p *snapshotAddedSourceFold[S]) prepareReset(before, after graphstore.Source) bool {
 	var previous graph.EdgeSummary
 	previous.AddSource(before.Weight, before.Expiration, false)
-	if proof.header != (graphstore.Edge{HLC: before.HLC}) || proof.before.Count != 1 ||
-		math.Float32bits(proof.before.Weight) != math.Float32bits(previous.Weight) || !matchesStoredSummary(proof.before, previous) {
-		return nil
+	if p.header != (graphstore.Edge{HLC: before.HLC}) || p.before.Count != 1 ||
+		math.Float32bits(p.before.Weight) != math.Float32bits(previous.Weight) || !matchesStoredSummary(p.before, previous) {
+		return false
 	}
-	proof.after.AddSource(after.Weight, after.Expiration, false)
-	proof.nextHeader.HLC = after.HLC
-	return &snapshotSourceFoldReuse[S, T]{cache: c, store: store, proofs: proofs}
+	p.after.AddSource(after.Weight, after.Expiration, false)
+	p.nextHeader.HLC = after.HLC
+	return true
 }

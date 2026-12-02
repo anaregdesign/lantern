@@ -2,6 +2,8 @@ package graphstore
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,20 +99,213 @@ func TestCompareSnapshotEdgeReset(t *testing.T) {
 					t.Fatalf("certified previous Reset = %+v/%t/%v", got, matched, err)
 				}
 				if mode != "wrong source" {
-					counts, reset, matched, err := rows.CompareGraphSourceAppendsOrReset(ctx, staged, active.Rows(), time.Unix(100, 0))
+					counts, reset, matched, err := rows.CompareGraphSourceAppendsOrResets(ctx, staged, active.Rows(), time.Unix(100, 0))
 					if err != nil || matched != (mode == "exact") || (reset != nil) != matched || len(counts) != 0 {
 						t.Fatalf("discovered Reset = %v/%t/%v (Source counts %v)", reset, matched, err, counts)
 					}
 					if reset != nil {
-						edge, old, selected := reset.Sources()
-						if edge != key || !old.Equal(previous) || !selected.Equal(next) {
-							t.Fatalf("discovered different Reset: %v %+v → %+v", edge, old, selected)
+						old, selected, found := reset.Sources(key)
+						if reset.Count() != 1 || !found || !old.Equal(previous) || !selected.Equal(next) {
+							t.Fatalf("discovered different Reset: %v %+v → %+v", key, old, selected)
 						}
 					}
 				}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCompareGraphSourceAppendsOrResets(t *testing.T) {
+	ctx := t.Context()
+	at := time.Unix(100, 0).UTC()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := EdgeKey[string]{Tail: "a", Head: "b"}, EdgeKey[string]{Tail: "b", Head: "a"}
+	prior := Source{HLC: hlc.Timestamp{WallNs: 4}, Weight: 7}
+	selected := Source{HLC: hlc.Timestamp{WallNs: 5}, Weight: -13}
+	writeEdge := func(gen uint64, w Writer, key EdgeKey[string], source Source) error {
+		return errors.Join(rows.PutEdge(w, gen, key, Edge{HLC: source.HLC}), rows.ReplaceSource(w, gen, key, SourceID{}, nil, &source))
+	}
+	writeGraph := func(gen uint64, w Writer, a, b Source) error {
+		return errors.Join(rows.PutVertex(w, gen, "a", Vertex[string]{Value: "a"}), rows.PutVertex(w, gen, "b", Vertex[string]{Value: "b"}),
+			writeEdge(gen, w, first, a), writeEdge(gen, w, second, b), rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen))
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error { return writeGraph(gen, w, prior, prior) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, shape string
+		prior       bool
+		append      bool
+	}{
+		{name: "equal", shape: "equal", prior: true},
+		{name: "append only", shape: "append", prior: true, append: true},
+		{name: "two exact Resets", shape: "reset"},
+		{name: "finite second Reset"},
+		{name: "second Reset with extra Source", append: true},
+		{name: "missing second order"},
+		{name: "noncanonical second order"},
+		{name: "obsolete second order"},
+		{name: "unrelated retained Vertex D4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			a, b := selected, selected
+			if tc.prior {
+				a, b = prior, prior
+			}
+			if tc.name == "finite second Reset" {
+				b.Expiration = at.Add(time.Minute)
+			}
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				if err := writeGraph(gen, w, a, b); err != nil {
+					return err
+				}
+				if tc.append {
+					extra := Source{HLC: hlc.Timestamp{WallNs: 6}, Weight: 1}
+					return rows.ReplaceSource(w, gen, second, SourceID{ContribID: [24]byte{1}}, nil, &extra)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.BuildTopologyStats(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				switch tc.name {
+				case "missing second order", "noncanonical second order", "obsolete second order":
+					want := selected
+					if tc.name == "obsolete second order" {
+						want = prior
+					}
+					raw, err := rows.snapshotResetRecords(gen, second, want)
+					if err != nil {
+						return err
+					}
+					switch tc.name {
+					case "missing second order":
+						w.Delete(raw.order.Key)
+					case "noncanonical second order":
+						w.Put(raw.order.Key, []byte{1})
+					case "obsolete second order":
+						w.Put(raw.order.Key, nil)
+					}
+				case "unrelated retained Vertex D4":
+					return rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexTombstone, Key: "other"}, Floor{HLC: selected.HLC, Expiration: at.Add(time.Minute)})
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
+				counts, resets, matched, err := rows.CompareGraphSourceAppendsOrResets(ctx, staged, active.Rows(), at)
+				if err != nil || matched != (tc.shape != "") || (resets != nil) != (tc.shape == "reset") ||
+					(len(counts) != 0) != (tc.shape == "append") {
+					t.Fatalf("Graph comparison = %v/%v/%t/%v, want %q", counts, resets, matched, err, tc.shape)
+				}
+				if tc.shape == "append" && counts[second] != 1 {
+					t.Fatalf("append counts = %v", counts)
+				}
+				if resets != nil {
+					if resets.Count() != 2 {
+						t.Fatalf("Reset count = %d", resets.Count())
+					}
+					for _, key := range []EdgeKey[string]{first, second} {
+						before, after, found := resets.Sources(key)
+						if !found || !before.Equal(prior) || !after.Equal(selected) {
+							t.Fatalf("Reset for %+v = %+v → %+v/%t", key, before, after, found)
+						}
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCompareGraphResetSetLimits(t *testing.T) {
+	for _, mode := range []string{"count", "encoded bytes"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			at := time.Unix(100, 0).UTC()
+			db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior := Source{HLC: hlc.Timestamp{WallNs: 4}, Weight: 7}
+			selected := Source{HLC: hlc.Timestamp{WallNs: 5}, Weight: -13}
+			tail, limit := "a", MaxSnapshotSourceAppends
+			if mode == "encoded bytes" {
+				tail = strings.Repeat("a", 64<<10)
+				raw, err := rows.snapshotResetRecords(1, EdgeKey[string]{Tail: tail, Head: "b-0000"}, prior)
+				if err != nil {
+					t.Fatal(err)
+				}
+				limit = MaxSnapshotSourceAppendKeyBytes / (2 * raw.keyBytes())
+			}
+			write := func(gen uint64, w Writer, replacements int) error {
+				for i := range limit + 1 {
+					key := EdgeKey[string]{Tail: tail, Head: fmt.Sprintf("b-%04d", i)}
+					source := prior
+					if i < replacements {
+						source = selected
+					}
+					if err := errors.Join(rows.PutEdge(w, gen, key, Edge{HLC: source.HLC}),
+						rows.ReplaceSource(w, gen, key, SourceID{}, nil, &source)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error { return write(gen, w, 0) }); err != nil {
+				t.Fatal(err)
+			}
+			for _, count := range []int{limit, limit + 1} {
+				func() {
+					target, err := db.BeginGeneration()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer target.Abort()
+					if err := target.Apply(func(gen uint64, w Writer) error { return write(gen, w, count) }); err != nil {
+						t.Fatal(err)
+					}
+					if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
+						counts, resets, matched, err := rows.CompareGraphSourceAppendsOrResets(ctx, staged, active.Rows(), at)
+						if err != nil || len(counts) != 0 || matched != (count == limit) ||
+							(matched && (resets == nil || resets.Count() != limit)) || (!matched && resets != nil) {
+							t.Fatalf("Reset limit %d, %d replacements: match=%t proof=%v err=%v", limit, count, matched, resets != nil, err)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}()
 			}
 		})
 	}
