@@ -173,6 +173,7 @@ type VertexGraphSnapshot[S ~string, T any] struct {
 
 	coldBase          *ColdVertexSnapshotBase
 	addedSources      *snapshotAddedSources[S]
+	protectedReset    snapshotProtectedReset[S]
 	elapsedVertices   bool
 	elapsedVertexD4   bool
 	elapsedEdgeD4     bool

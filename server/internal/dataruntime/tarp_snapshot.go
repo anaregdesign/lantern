@@ -207,7 +207,7 @@ type preparedTarpGraphSnapshot struct {
 	edgeInsertion         *graphstore.SnapshotEdgeInsertions[string]
 	topologyAppends       *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
 	coveredAddReuse       *graphcache.CoveredSnapshotAddReuse
-	beginAddedSourceReuse func() (func(bool), error)
+	beginEdgeReuse        func() (func(bool), error)
 	pendingAdds           snapshotAddOwners
 	pendingAddsAt         time.Time
 }
@@ -273,6 +273,14 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 				if !initial.coldBase.CanReuseVertexReplacementDescriptors(active) {
 					return nil
 				}
+				reset, err := initial.vertexMerge.PrepareProtectedResetReuse(s.runtime.graph, active, staged)
+				if err != nil {
+					return s.snapshotShapeProbeError(ctx, err)
+				}
+				if reset != nil {
+					base.beginResetReuse = reset
+					return nil
+				}
 				insertion, err := initial.vertexMerge.CompareProtectedEdgeInsertions(active.Rows(), staged)
 				if err != nil {
 					return s.snapshotShapeProbeError(ctx, err)
@@ -315,15 +323,15 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err != nil {
 		return nil, err
 	}
-	prepared := &preparedTarpGraphSnapshot{target: target}
+	prepared := &preparedTarpGraphSnapshot{target: target, beginEdgeReuse: base.beginResetReuse}
 	if base.equalGraph && compareAddedSources {
-		prepared.beginAddedSourceReuse, err = initial.vertexMerge.PrepareAddedSourceReuse(s.runtime.graph)
+		prepared.beginEdgeReuse, err = initial.vertexMerge.PrepareAddedSourceReuse(s.runtime.graph)
 		if err != nil {
 			return nil, err
 		}
-		base.equalGraph = prepared.beginAddedSourceReuse != nil
+		base.equalGraph = prepared.beginEdgeReuse != nil
 	}
-	prepared.reuseGraphDescriptors = base.equalGraph || base.vertexReplacement != nil || base.edgeInsertion != nil
+	prepared.reuseGraphDescriptors = base.equalGraph || base.beginResetReuse != nil || base.vertexReplacement != nil || base.edgeInsertion != nil
 	if base.equalGraph {
 		prepared.coveredAddReuse = coveredAddReuse
 	}
@@ -334,7 +342,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 			prepared.edgeInsertion = base.edgeInsertion
 			prepared.topologyAppends = base.topologyAppends
 		}
-		if initial.graph == nil && !base.equalGraph {
+		if initial.graph == nil && !base.equalGraph && base.beginResetReuse == nil {
 			initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()
 			if !prepared.reuseGraphDescriptors {
 				initial.searchIndexErr, err = initial.graph.RestoreStagedGraphOnlyStorage(ctx, initial.rows, target, initial.at)
@@ -378,7 +386,7 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 			return err
 		}
 	}
-	beginReuse := prepared.beginAddedSourceReuse
+	beginReuse := prepared.beginEdgeReuse
 	if prepared.coveredAddReuse != nil {
 		beginReuse = prepared.coveredAddReuse.Begin
 	}
@@ -539,6 +547,7 @@ type tarpSnapshotBase struct {
 	vertexReplacement *graphstore.GraphVertexReplacement[string]
 	edgeInsertion     *graphstore.SnapshotEdgeInsertions[string]
 	topologyAppends   *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
+	beginResetReuse   func() (func(bool), error)
 }
 
 // Both native installers validate the staged graph and its active relay base

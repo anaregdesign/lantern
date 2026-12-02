@@ -102,6 +102,7 @@ type snapshotAddedSourceFold[S comparable] struct {
 	weight         *weight
 	tailID, headID vertexID
 	header         graphstore.Edge
+	nextHeader     graphstore.Edge
 	before, after  graph.EdgeSummary
 	insertions     int
 }
@@ -128,6 +129,10 @@ func (s *VertexGraphSnapshot[S, T]) PrepareAddedSourceReuse(c *GraphCache[S, T])
 // SnapshotAddedSourceReuse holds canonical folds for the affected existing
 // buckets. It contains no new topology, endpoint, or Search descriptors.
 type SnapshotAddedSourceReuse[S comparable, T any] struct {
+	snapshotSourceFoldReuse[S, T]
+}
+
+type snapshotSourceFoldReuse[S comparable, T any] struct {
 	cache  *GraphCache[S, T]
 	store  *storageResidency[S, T]
 	proofs []snapshotAddedSourceFold[S]
@@ -161,7 +166,9 @@ func (c *GraphCache[S, T]) PrepareSnapshotAddedSourceReuse(
 		// reader recomputes from the selected ordered Source rows.
 		proof.after = fold.EdgeSummary
 	}
-	return &SnapshotAddedSourceReuse[S, T]{cache: c, store: store, proofs: proofs}, nil
+	return &SnapshotAddedSourceReuse[S, T]{
+		snapshotSourceFoldReuse: snapshotSourceFoldReuse[S, T]{cache: c, store: store, proofs: proofs},
+	}, nil
 }
 
 func (c *GraphCache[S, T]) captureAddedSourceFolds(
@@ -193,9 +200,10 @@ func (c *GraphCache[S, T]) captureAddedSourceFolds(
 		}
 		seen[w] = struct{}{}
 		w.mu.Lock()
+		header := graphstore.Edge{HLC: w.lastHLC, LastOrdinal: w.lastOrdinal}
 		proof := snapshotAddedSourceFold[S]{
 			key: key, weight: w, tailID: tail, headID: head,
-			header: graphstore.Edge{HLC: w.lastHLC, LastOrdinal: w.lastOrdinal}, before: w.fold,
+			header: header, nextHeader: header, before: w.fold,
 			insertions: inserts,
 		}
 		valid := proof.matches()
@@ -228,7 +236,7 @@ func (c *GraphCache[S, T]) cleanAddedSourceBase(store *storageResidency[S, T]) b
 		store.sourceOrderVerified.Load() && store.ownsEdgeReaders(c.edges) && !store.hasDetachedReset.Load()
 }
 
-func (r *SnapshotAddedSourceReuse[S, T]) begin() (func(bool), error) {
+func (r *snapshotSourceFoldReuse[S, T]) begin() (func(bool), error) {
 	c := r.cache
 	c.mu.Lock()
 	c.publicationGate.Lock()
@@ -255,7 +263,7 @@ func (r *SnapshotAddedSourceReuse[S, T]) begin() (func(bool), error) {
 
 // beginLocked checks the same exact bucket preimage for both Snapshot
 // publishers. The caller already holds the Graph and publication locks.
-func (r *SnapshotAddedSourceReuse[S, T]) beginLocked(c *GraphCache[S, T]) (func(bool), error) {
+func (r *snapshotSourceFoldReuse[S, T]) beginLocked(c *GraphCache[S, T]) (func(bool), error) {
 	if err := c.StorageError(); err != nil {
 		return nil, err
 	}
@@ -284,6 +292,7 @@ func (r *SnapshotAddedSourceReuse[S, T]) beginLocked(c *GraphCache[S, T]) (func(
 		if selected {
 			for _, proof := range r.proofs {
 				proof.weight.fold = proof.after
+				proof.weight.lastHLC = proof.nextHeader.HLC
 			}
 		}
 		release(len(r.proofs))

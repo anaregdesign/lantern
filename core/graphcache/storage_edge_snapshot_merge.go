@@ -389,6 +389,9 @@ func (s *VertexGraphSnapshot[S, T]) Edge(
 			acceptedLive = true
 			s.batch.Check(s.rows.ReplaceSource(s.batch, gen, edge, id, nil, &row))
 			if s.batch.Err() == nil {
+				if id.IsReset() {
+					s.recordProtectedReset(edge, row, noEndpointCreation && original.present)
+				}
 				s.recordAddedSource(edge, graphstore.SourceEntry{ID: id, Source: row}, noEndpointCreation, original.present)
 			}
 			return s.batch.Err()
