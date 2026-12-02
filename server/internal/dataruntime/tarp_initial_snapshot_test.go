@@ -3210,7 +3210,7 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 					if err != nil {
 						t.Fatal(err)
 					}
-					if prepared.beginEdgeReuse == nil || !prepared.reuseGraphDescriptors || prepared.graph != nil {
+					if prepared.projection.method != snapshotProjectionEdgeFold || prepared.projection.candidate != nil {
 						t.Fatal("refusal fixture is not a changed-Graph reuse cut")
 					}
 					if err := finish(true); !reachedSelector || !errors.Is(err, revoked) {
@@ -3546,8 +3546,9 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 						t.Fatal(err)
 					}
 					prepared, err := receiver.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial)
-					if err != nil || prepared.edgeInsertion == nil || !prepared.reuseGraphDescriptors || prepared.graph.EdgeCount() != 0 ||
-						(prepared.topologyAppends != nil) != tc.mixed {
+					if err != nil || prepared.projection.method != snapshotProjectionEdgeInsertion || prepared.projection.candidate == nil ||
+						prepared.projection.candidate.EdgeCount() != 0 ||
+						(prepared.projection.appends != nil) != tc.mixed {
 						t.Fatalf("selector refusal fixture did not prepare the bounded topology lane: %v", err)
 					}
 					if err := finish(true); !selector || !errors.Is(err, denied) {
@@ -3782,7 +3783,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 					t.Fatal(err)
 				}
 				prepared, err := receiver.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial)
-				if err != nil || prepared.beginEdgeReuse == nil || !prepared.reuseGraphDescriptors || prepared.graph != nil {
+				if err != nil || prepared.projection.method != snapshotProjectionEdgeFold || prepared.projection.candidate != nil {
 					t.Fatalf("refusal fixture did not prepare reset reuse: %v", err)
 				}
 				if err := finish(true); !selector || !errors.Is(err, denied) || !receiver.SnapshotRepairRequired() {

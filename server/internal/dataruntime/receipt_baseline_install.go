@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -136,7 +135,7 @@ func (s *Executor) installReceiptBaseline(
 			return err
 		}
 		err = func() error {
-			defer stage.target.Abort()
+			defer stage.projection.target.Abort()
 			if err := receiptRuntime.injectInstallFault(receiptBaselineAfterStageBeforeFinalCut); err != nil {
 				return err
 			}
@@ -370,31 +369,17 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			return fmt.Errorf("service: stage retired receipt catalog baseline: %w", err)
 		}
 		defer retiredStage.Abort()
-		// A managed operational generation may have changed while this
-		// detached candidate was decoded. Rebind only local admission/GC
-		// policy under the final cut; graph, receipts and indexes stay intact.
-		s.runtime.configureCandidateOperationalPolicy(tarpInstall.graph)
-		var graphStage *graphcache.WholeStateInstall[string, *pb.Vertex]
-		reuse := tarpInstall.reusedGraph
-		switch {
-		case reuse == nil:
-			graphStage, err = s.runtime.graph.BeginWholeStateInstall(tarpInstall.graph)
-		case reuse.edgeInsertion != nil:
-			graphStage, err = s.runtime.graph.BeginSnapshotEdgeInsertionsStorageGenerationInstall(tarpInstall.graph, reuse.base, reuse.edgeInsertion, reuse.appends)
-		case reuse.vertexReplacement != nil:
-			graphStage, err = s.runtime.graph.BeginVertexReplacementStorageGenerationInstall(tarpInstall.graph, reuse.base, reuse.vertexReplacement, reuse.appends)
-		case reuse.appends != nil:
-			graphStage, err = s.runtime.graph.BeginStorageGenerationInstallWithSourceAppends(tarpInstall.graph, reuse.base, reuse.appends)
-		default:
-			graphStage, err = s.runtime.graph.BeginEquivalentStorageGenerationInstall(tarpInstall.graph, reuse.base)
-		}
+		graphStage, err := tarpInstall.projection.begin(s.runtime)
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
 			return errReceiptBaselineInstallDrift
 		}
 		if err != nil {
 			return fmt.Errorf("service: stage graph baseline: %w", err)
 		}
-		defer graphStage.Abort()
+		if graphStage == nil {
+			return errors.New("service: receipt Snapshot requires a staged graph")
+		}
+		defer graphStage.abort()
 		originStage, err := s.origins.stageWholeState(prepared.capture.Origins)
 		if err != nil {
 			return fmt.Errorf("service: stage origin baseline: %w", err)
@@ -445,7 +430,7 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			receiptRuntime.generation = rotatedGeneration
 			clockStage.Commit()
 			originStage.Commit()
-			graphStage.CommitStorageGeneration()
+			graphStage.commit()
 			retiredStage.Commit()
 			storeStage.Commit()
 		}

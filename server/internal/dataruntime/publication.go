@@ -387,7 +387,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					result = "storage_install_failed"
 					return err
 				}
-				defer prepared.target.Abort()
+				defer prepared.projection.target.Abort()
 			}
 			s.snapshotReadCutMu.Lock()
 			gate, err := s.lockPublicationGateChecked("snapshot", false, validate)
@@ -420,7 +420,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					result = "storage_install_failed"
 					return err
 				}
-				reusedGraphDescriptors = prepared.reuseGraphDescriptors
+				reusedGraphDescriptors = prepared.projection.reusesDescriptors()
 			}
 			s.snapshotInstallFaulted = false
 			s.publicationFaultCount--
