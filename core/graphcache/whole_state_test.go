@@ -929,7 +929,11 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)

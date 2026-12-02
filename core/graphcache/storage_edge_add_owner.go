@@ -166,13 +166,13 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 			var err error
 			view, err = s.cache.storage.read()
 			if err != nil {
-				s.cache.storage.fence(err)
+				_ = s.cache.storage.fence(err)
 				return
 			}
 			defer func() {
 				if err := view.Close(); err != nil {
 					s.storedOwner = nil
-					s.cache.storage.fence(err)
+					_ = s.cache.storage.fence(err)
 				}
 			}()
 		}

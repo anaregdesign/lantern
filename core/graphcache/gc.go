@@ -179,7 +179,7 @@ func (c *GraphCache[S, T]) visitExpiredVertexClocksLocked(now time.Time, view *g
 	defer func() {
 		if owned != nil {
 			if err := owned.Close(); err != nil {
-				c.storage.fence(err)
+				_ = c.storage.fence(err)
 			}
 		}
 	}()
@@ -192,7 +192,7 @@ func (c *GraphCache[S, T]) visitExpiredVertexClocksLocked(now time.Time, view *g
 				var err error
 				owned, err = c.storage.read()
 				if err != nil {
-					c.storage.fence(err)
+					_ = c.storage.fence(err)
 					return
 				}
 				view = owned
