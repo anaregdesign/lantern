@@ -143,12 +143,14 @@ func (c *GraphCache[S, T]) stagedEdgeAddEndpointItemsLocked(
 func (s *stagedEdgeAdd[S, T]) applyLocked(
 	endpoints []VertexItem[S, T],
 	endpointIndexes []int,
+	clocks map[S]hlc.Timestamp,
 ) {
 	if s.applied {
 		panic("graphcache: staged Add applied twice")
 	}
 	s.applied = true
 	s.vertex.applyLocked(func() {
+		s.cache.retainColdVertexClocksLocked(clocks)
 		for _, index := range endpointIndexes {
 			item := endpoints[index]
 			s.vertex.upsertVertexLocked(item.Key, item.Value, item.Expiration)

@@ -37,6 +37,11 @@ func (c *GraphCache[S, T]) AddEdgeWithExpirationContribHLC(tail, head S, w float
 // PutVertexWithExpiration; this helper is intentionally narrow to the
 // replicated path so non-replicated workloads pay nothing.
 func (c *GraphCache[S, T]) PutVertexWithExpirationHLC(key S, value T, expiration time.Time, ts hlc.Timestamp) bool {
+	applied, _ := c.putVertexWithExpirationHLC(key, value, expiration, ts, nil)
+	return applied
+}
+
+func (c *GraphCache[S, T]) putVertexWithExpirationHLC(key S, value T, expiration time.Time, ts hlc.Timestamp, readBefore func() (storedVertexBefore, error)) (bool, error) {
 	var prepared search.PreparedDocument
 	var prepErr error
 	for {
@@ -61,10 +66,14 @@ func (c *GraphCache[S, T]) PutVertexWithExpirationHLC(key S, value T, expiration
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
+	state, coldClock, err := c.vertexReplayStateLocked(key, readBefore)
+	if err != nil {
+		return false, err
+	}
 	applicationTime := c.applicationTime()
-	effect := c.vertexCausalStateLocked(key).transition(putWriteAt(expiration, false, applicationTime), ts, applicationTime)
+	effect := state.transition(putWriteAt(expiration, false, applicationTime), ts, applicationTime)
 	if effect == supersededWrite {
-		return false
+		return false, nil
 	}
 	live := effect == installPayload
 	if c.searchIndex != nil && c.searchIndex.Health() != search.IndexHealthy {
@@ -92,13 +101,14 @@ func (c *GraphCache[S, T]) PutVertexWithExpirationHLC(key S, value T, expiration
 	}
 	stored := c.putLocalVertexLockedAtMode(key, value, expiration, applicationTime, false)
 	if stored {
-		c.recordVertexHLCLocked(key, ts)
+		c.recordVertexHLCWithKnownClockLocked(key, ts, coldClock)
 		c.clearVertexCausalBarrierLocked(key)
 	} else {
-		c.applyVertexCausalBarrierLocked(key, ts)
+		c.recordVertexCausalBarrierWithIdentityLocked(key, ts, coldClock)
+		c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, coldClock)
 	}
 	c.clearVertexTombstoneLocked(key)
-	return true
+	return true, nil
 }
 
 // ApplyVertexCausalBarrierHLC replays an explicit replication Snapshot causal
@@ -106,18 +116,26 @@ func (c *GraphCache[S, T]) PutVertexWithExpirationHLC(key S, value T, expiration
 // a Put; a strictly-newer local value remains untouched. A successful apply
 // never creates a vertex and retains the floor independently of TTL GC.
 func (c *GraphCache[S, T]) ApplyVertexCausalBarrierHLC(key S, ts hlc.Timestamp) bool {
+	applied, _ := c.applyVertexCausalBarrierHLC(key, ts, nil)
+	return applied
+}
+
+func (c *GraphCache[S, T]) applyVertexCausalBarrierHLC(key S, ts hlc.Timestamp, readBefore func() (storedVertexBefore, error)) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.searchIndex != nil {
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
-	if c.vertexCausalStateLocked(key).transition(barrierWrite, ts, c.applicationTime()) != installBarrier {
-		return false
+	state, coldClock, err := c.vertexReplayStateLocked(key, readBefore)
+	if err != nil || state.transition(barrierWrite, ts, c.applicationTime()) != installBarrier {
+		return false, err
 	}
-	c.applyVertexCausalBarrierLocked(key, ts)
+	c.deleteVertexLocked(key)
+	c.recordVertexCausalBarrierWithIdentityLocked(key, ts, coldClock)
+	c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, coldClock)
 	c.clearVertexTombstoneLocked(key)
-	return true
+	return true, nil
 }
 
 func (c *GraphCache[S, T]) applyVertexCausalBarrierLocked(key S, ts hlc.Timestamp) {
@@ -202,7 +220,13 @@ func (c *GraphCache[S, T]) vertexWriteAllowedLockedAt(key S, ts hlc.Timestamp, n
 }
 
 func (c *GraphCache[S, T]) recordVertexHLCLocked(key S, ts hlc.Timestamp) {
-	_, wasClocked := c.vertexHLC[key]
+	c.recordVertexHLCWithKnownClockLocked(key, ts, false)
+}
+
+func (c *GraphCache[S, T]) recordVertexHLCWithKnownClockLocked(key S, ts hlc.Timestamp, wasClocked bool) {
+	if !wasClocked {
+		_, wasClocked = c.vertexHLC[key]
+	}
 	clocked := ts != (hlc.Timestamp{})
 	if clocked {
 		if c.vertexHLC == nil {
@@ -257,12 +281,16 @@ func (c *GraphCache[S, T]) clearVertexCausalBarrierLocked(key S) {
 }
 
 func (c *GraphCache[S, T]) clearVertexTombstoneLocked(key S) {
+	c.clearVertexTombstoneWithRetainedClockLocked(key, false)
+}
+
+func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedClockLocked(key S, retainedClock bool) {
 	_, present := c.vertexTombstones[key]
 	delete(c.vertexTombstones, key)
 	c.compactVertexTombstoneDeadlinesLocked()
 	c.refreshOldestVertexTombstoneDeadlineLocked()
 	if present {
-		c.updateVertexCausalIdentityLocked(key, true, c.vertexHasCausalStateLocked(key))
+		c.updateVertexCausalIdentityLocked(key, true, retainedClock || c.vertexHasCausalStateLocked(key))
 	}
 }
 

@@ -99,19 +99,24 @@ func (s *storageResidency[S, T]) read() (*graphstore.ReadView, error) {
 }
 
 func (s *storageResidency[S, T]) vertex(key S, expiry time.Time) (T, error) {
-	var value T
+	vertex, err := s.currentColdVertex(key, expiry)
+	return vertex.Value, err
+}
+
+func (s *storageResidency[S, T]) currentColdVertex(key S, expiry time.Time) (graphstore.Vertex[T], error) {
+	var vertex graphstore.Vertex[T]
 	err := s.db.WithCommittedSnapshot(func(g uint64, snap *tarp.Snapshot) error {
 		if s.expectedGeneration != 0 && g != s.expectedGeneration {
 			return graphstore.ErrGenerationChanged
 		}
-		v, err := s.readColdVertex(snap, g, key, expiry)
-		value = v.Value
+		var err error
+		vertex, err = s.readColdVertex(snap, g, key, expiry)
 		return err
 	})
 	if err != nil {
-		return value, s.fence(err)
+		return vertex, s.fence(err)
 	}
-	return value, nil
+	return vertex, nil
 }
 
 func (s *storageResidency[S, T]) readColdVertex(snap *tarp.Snapshot, generation uint64, key S, expiry time.Time) (graphstore.Vertex[T], error) {
@@ -151,8 +156,43 @@ func (c *GraphCache[S, T]) StoragePublished(keys StorageKeys[S]) {
 	}
 }
 
-// StorageGenerationPublished releases the payloads of a newly installed
-// complete image. The publisher owns the exclusive serving publication cut.
+// StorageVertexRowsPublished releases payloads and clocks for the exact
+// Vertex rows committed by a writer that does not hold the graph lock.
+func (c *GraphCache[S, T]) StorageVertexRowsPublished(keys []S) {
+	if len(keys) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.storage != nil {
+		c.releasePublishedVerticesLocked(keys)
+	}
+}
+
+func (c *GraphCache[S, T]) releasePublishedVerticesLocked(keys []S) {
+	before := len(c.vertexHLC)
+	for _, key := range keys {
+		c.releasePublishedVertexLocked(key)
+	}
+	c.compactPublishedVertexClocksLocked(before)
+}
+
+// The exact durable row retains the clock and owns its counted identity.
+func (c *GraphCache[S, T]) releasePublishedVertexLocked(key S) {
+	c.vertices.ReleaseValue(key)
+	delete(c.vertexHLC, key)
+}
+
+func (c *GraphCache[S, T]) compactPublishedVertexClocksLocked(before int) {
+	if len(c.vertexHLC) != before {
+		c.vertexHLCHighWater = max(c.vertexHLCHighWater, before)
+		c.shrinkVertexHLCLocked(before)
+	}
+}
+
+// StorageGenerationPublished releases the payloads and watermarks of a
+// newly installed complete image. The publisher owns the exclusive serving
+// publication cut.
 func (c *GraphCache[S, T]) StorageGenerationPublished() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -182,6 +222,8 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked() {
 	}
 	c.vertices.SetValueLoader(c.storage.vertex)
 	c.vertices.ReleaseValues()
+	c.vertexHLCHighWater = max(c.vertexHLCHighWater, len(c.vertexHLC))
+	c.vertexHLC = nil
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}
 	c.bindStorageGCHooks()

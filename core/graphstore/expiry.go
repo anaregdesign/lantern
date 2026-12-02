@@ -77,7 +77,7 @@ type ExpiryEffects[K comparable] struct {
 	Vertices []VertexExpiry[K]
 	Sources  []SourceExpiry[K]
 	Edges    []EdgeExpiry[K]
-	Floors   []FloorEntry[K]
+	Floors   []FloorExpiry[K]
 }
 
 type VertexExpiry[K comparable] struct {
@@ -93,6 +93,13 @@ type SourceExpiry[K comparable] struct {
 type EdgeExpiry[K comparable] struct {
 	Key    EdgeKey[K]
 	Before Edge
+}
+
+// FloorExpiry records the deleted floor and whether its Vertex still
+// owns a retained causal clock on the writer's cut.
+type FloorExpiry[K comparable] struct {
+	FloorEntry[K]
+	RetainedVertexClock bool
 }
 
 // ReclaimExpired removes expired payloads and tombstones at a fixed recovery
@@ -289,10 +296,43 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		effects.Floors = append(effects.Floors, FloorEntry[K]{Key: key, Floor: floor})
+		effect, err := r.expiredFloorEffect(snap, gen, key, floor)
+		if err != nil {
+			return err
+		}
+		effects.Floors = append(effects.Floors, effect)
 		b.Delete(row.Key)
 		return nil
 	}
+}
+
+// StageExpiredFloor removes a still-expired floor on the writer's cut. The
+// returned effect is valid for the serving projection only after commit.
+func (r *Rows[K, V]) StageExpiredFloor(snap *tarp.Snapshot, b Writer, gen uint64, key FloorKey[K], now time.Time) (FloorExpiry[K], bool, error) {
+	floor, found, err := r.GetFloor(snap, gen, key)
+	if err != nil || !found || cache.IsLiveAt(floor.Expiration, now) {
+		return FloorExpiry[K]{}, false, err
+	}
+	effect, err := r.expiredFloorEffect(snap, gen, key, floor)
+	if err != nil {
+		return FloorExpiry[K]{}, false, err
+	}
+	if err := r.DeleteFloor(b, gen, key); err != nil {
+		return FloorExpiry[K]{}, false, err
+	}
+	return effect, true, nil
+}
+
+func (r *Rows[K, V]) expiredFloorEffect(snap *tarp.Snapshot, gen uint64, key FloorKey[K], floor Floor) (FloorExpiry[K], error) {
+	effect := FloorExpiry[K]{FloorEntry: FloorEntry[K]{Key: key, Floor: floor}}
+	if key.Kind != VertexTombstone {
+		return effect, nil
+	}
+	// Even an elapsed payload still owns a clock until the Vertex expiry
+	// pass transfers it to a barrier or physically removes the row.
+	metadata, found, err := r.GetVertexMetadata(snap, gen, key.Key)
+	effect.RetainedVertexClock = found && metadata.HLC != (hlc.Timestamp{})
+	return effect, err
 }
 
 func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot, b Writer, gen uint64, row tarp.Entry, effects *ExpiryEffects[K]) error {

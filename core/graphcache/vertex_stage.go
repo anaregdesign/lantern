@@ -245,20 +245,37 @@ func restoreStagedVertexCausalUndo[S comparable, T any](
 	c.oldestVertexTombstoneDeadline = u.oldestDeadline
 }
 
+// takeColdClockLocked consumes the committed watermark as prior membership
+// for one applied slot. A duplicate uses the earlier slot's applied state.
+// The undo journal still holds the original resident slot and HLC map entry.
+func (s *stagedVertexMutation[S, T]) takeColdClockLocked(key S, before map[S]storedVertexBefore) bool {
+	row, ok := before[key]
+	if !ok || !row.present || row.meta.HLC == (hlc.Timestamp{}) {
+		return false
+	}
+	slot := s.slots[key]
+	if !slot.cold || !slot.expiration.Equal(row.meta.Expiration) {
+		return false
+	}
+	delete(before, key)
+	return true
+}
+
 func (s *stagedVertexMutation[S, T]) applyPutLocked(
-	items []VertexItem[S, T], applied []int, outcomes []PutOutcome, ts hlc.Timestamp,
+	items []VertexItem[S, T], applied []int, outcomes []PutOutcome, ts hlc.Timestamp, before map[S]storedVertexBefore,
 ) {
 	s.applyLocked(func() {
 		for _, index := range applied {
 			item := items[index]
+			coldClock := s.takeColdClockLocked(item.Key, before)
 			if outcomes[index] == PutOutcomeAppliedAndLive {
 				s.upsertVertexLocked(item.Key, item.Value, item.Expiration)
-				s.cache.recordVertexHLCLocked(item.Key, ts)
+				s.cache.recordVertexHLCWithKnownClockLocked(item.Key, ts, coldClock)
 				s.cache.clearVertexCausalBarrierLocked(item.Key)
 			} else {
 				s.deleteVertexLocked(item.Key)
-				s.cache.recordVertexCausalBarrierLocked(item.Key, ts)
-				s.cache.clearVertexHLCLocked(item.Key)
+				s.cache.recordVertexCausalBarrierWithIdentityLocked(item.Key, ts, coldClock)
+				s.cache.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClock)
 			}
 			s.clearVertexTombstoneLocked(item.Key)
 		}
@@ -266,18 +283,22 @@ func (s *stagedVertexMutation[S, T]) applyPutLocked(
 }
 
 func (s *stagedVertexMutation[S, T]) applyDeleteLocked(
-	keys []S, accepted []int, ts hlc.Timestamp, expiration time.Time,
+	keys []S, accepted []int, ts hlc.Timestamp, expiration time.Time, before map[S]storedVertexBefore,
 ) {
 	s.applyLocked(func() {
 		for _, index := range accepted {
 			key := keys[index]
+			coldClock := s.takeColdClockLocked(key, before)
 			s.deleteVertexLocked(key)
-			s.setVertexTombstoneLocked(key, ts, expiration)
+			s.setVertexTombstoneLocked(key, ts, expiration, coldClock)
+			if coldClock {
+				// Planning already checked this exact committed HLC.
+				s.cache.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, true)
+			} else if live, ok := s.cache.vertexHLC[key]; ok && !ts.Less(live) {
+				s.cache.clearVertexHLCLocked(key)
+			}
 			if barrier, ok := s.cache.vertexCausalBarriers[key]; ok && !ts.Less(barrier) {
 				s.cache.clearVertexCausalBarrierLocked(key)
-			}
-			if live, ok := s.cache.vertexHLC[key]; ok && !ts.Less(live) {
-				s.cache.clearVertexHLCLocked(key)
 			}
 		}
 	})
@@ -333,7 +354,7 @@ func (s *stagedVertexMutation[S, T]) deleteVertexLocked(key S) bool {
 }
 
 func (s *stagedVertexMutation[S, T]) setVertexTombstoneLocked(
-	key S, ts hlc.Timestamp, expiration time.Time,
+	key S, ts hlc.Timestamp, expiration time.Time, knownIdentity bool,
 ) {
 	c := s.cache
 	previous, present := c.vertexTombstones[key]
@@ -341,7 +362,7 @@ func (s *stagedVertexMutation[S, T]) setVertexTombstoneLocked(
 	if !ok {
 		return
 	}
-	before := present || c.vertexHasCausalStateLocked(key)
+	before := knownIdentity || present || c.vertexHasCausalStateLocked(key)
 	if c.vertexTombstones == nil {
 		c.vertexTombstones = make(map[S]tombstoneEntry)
 	}

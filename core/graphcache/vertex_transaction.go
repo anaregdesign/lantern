@@ -166,14 +166,10 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			return nil, search.ErrIndexIncomplete
 		}
 
-		var before map[S]storedVertexBefore
-		if !appliedView {
-			var err error
-			before, err = c.storedVertexPreimagesLocked(ctx, vertexKeys)
-			if err != nil {
-				unlockMu()
-				return nil, err
-			}
+		before, err := c.vertexStagePreimagesLocked(ctx, vertexKeys, appliedView)
+		if err != nil {
+			unlockMu()
+			return nil, err
 		}
 		applied := c.planStagedVertexPutLocked(items, ts, ifAbsent, time.Now(), nil, before)
 		final := finalVertexIndexes(items, applied)
@@ -281,7 +277,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			}
 		}
 		pendingStage = stage
-		stage.applyPutLocked(items, applied, outcomes, ts)
+		stage.applyPutLocked(items, applied, outcomes, ts, before)
 		if mixed != nil {
 			mixed.edgeStage.applyOnlyEdgesLocked()
 			if err := mixed.checkBudget(); err != nil {
@@ -455,14 +451,10 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, search.ErrIndexIncomplete
 		}
 
-		var before map[S]storedVertexBefore
-		if !appliedView {
-			var err error
-			before, err = c.storedVertexPreimagesLocked(ctx, keys)
-			if err != nil {
-				unlockMu()
-				return nil, err
-			}
+		before, err := c.vertexStagePreimagesLocked(ctx, keys, appliedView)
+		if err != nil {
+			unlockMu()
+			return nil, err
 		}
 		_, acceptedIndexes := c.planExactVertexDeleteLocked(keys, ts, before)
 		acceptedKeys := vertexKeysAtIndexes(keys, acceptedIndexes)
@@ -527,7 +519,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 			return nil, err
 		}
 		pendingStage = stage
-		stage.applyDeleteLocked(keys, acceptedIndexes, ts, expiration)
+		stage.applyDeleteLocked(keys, acceptedIndexes, ts, expiration, before)
 		lockState = 0
 		return &VertexDeleteTransaction[S, T]{
 			stage:  stage,

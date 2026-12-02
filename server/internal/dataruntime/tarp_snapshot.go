@@ -566,7 +566,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	if err != nil {
 		return nil, err
 	}
-	var reusedGraph *graphcache.ColdVertexSnapshotBase
+	var reusedGraph *receiptGraphReuse
 	graph := item.candidate.Graph
 	if item.candidate.PrepareGraph != nil {
 		var at time.Time
@@ -577,7 +577,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if graph == nil || at.IsZero() {
 			return nil, errors.New("service: incomplete prepared receipt graph")
 		}
-		reusedGraph, err = s.reusableReceiptGraph(ctx, rows, target)
+		reusedGraph, err = s.reusableReceiptGraph(ctx, rows, target, at)
 		if err != nil {
 			return nil, err
 		}
@@ -649,46 +649,70 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}, nil
 }
 
-// reusableReceiptGraph binds exact physical equality to the same reserved
-// revision as the serving descriptor proof. Any subsequent active revision
-// change makes Generation.Publish refuse that attempt.
+type receiptGraphReuse struct {
+	base    *graphcache.ColdVertexSnapshotBase
+	appends *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
+}
+
+// reusableReceiptGraph compares and certifies the prepared Graph on one
+// reserved cut. Drift retries before allocating a detached projection.
 func (s *Executor) reusableReceiptGraph(
-	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation,
-) (_ *graphcache.ColdVertexSnapshotBase, err error) {
-	var equal bool
-	err = target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
-		var compareErr error
-		equal, compareErr = staged.EqualGraph(ctx, active)
-		if compareErr != nil {
-			return s.receiptGraphReuseProbeError(ctx, compareErr)
+	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time,
+) (*receiptGraphReuse, error) {
+	var reused *receiptGraphReuse
+	err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
+		var counts map[graphstore.EdgeKey[string]]int
+		var matches bool
+		var err error
+		if s.namespaceFormat != "" {
+			// Native namespaced receipt staging accepts only protected
+			// Edge frames. The complete raw proof keeps all other Graph
+			// rows, including the Edge headers and endpoint metadata.
+			counts, matches, err = rows.CompareGraphSourceAppends(ctx, staged, active.Rows())
+		} else {
+			matches, err = staged.EqualGraph(ctx, active.Rows())
 		}
-		if equal {
-			// Reuse skips detached recovery. Check its mandatory staged
-			// projection metadata on the very cut used for equality.
-			return staged.VerifyGraphMetadata(ctx)
+		if err != nil {
+			return s.receiptGraphReuseProbeError(ctx, err)
+		}
+		if !matches {
+			return nil
+		}
+		// Reuse skips detached recovery, so its staged metadata must
+		// pass on the same pinned cut.
+		if err := staged.VerifyGraphMetadata(ctx); err != nil {
+			return err
+		}
+		certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, active)
+		if err != nil {
+			return s.receiptGraphReuseProbeError(ctx, err)
+		}
+		if !certified.CanReuseDescriptors(active) {
+			return nil
+		}
+		if len(counts) == 0 {
+			reused = &receiptGraphReuse{base: certified}
+			return nil
+		}
+		appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), rows.Recovery(staged), counts, at)
+		if err != nil {
+			return err
+		}
+		if appends != nil {
+			reused = &receiptGraphReuse{base: certified, appends: appends}
 		}
 		return nil
 	})
-	if err != nil || !equal {
+	if err == graphstore.ErrGenerationChanged {
+		if canceled := ctx.Err(); canceled != nil {
+			return nil, canceled
+		}
+		return nil, errReceiptBaselineInstallDrift
+	}
+	if err != nil {
 		return nil, err
 	}
-	base, err := target.PinBase(ctx)
-	if errors.Is(err, graphstore.ErrGenerationChanged) {
-		// The existing selector retries against a fresh base after drift.
-		return nil, ctx.Err()
-	}
-	if err != nil {
-		return nil, s.receiptGraphReuseProbeError(ctx, err)
-	}
-	defer func() { err = errors.Join(err, base.Close()) }()
-	certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, base)
-	if err != nil {
-		return nil, s.receiptGraphReuseProbeError(ctx, err)
-	}
-	if !certified.CanReuseDescriptors(base) {
-		return nil, nil
-	}
-	return certified, nil
+	return reused, nil
 }
 
 // A localized sealed DATA read failure can disqualify the optional reuse
@@ -728,7 +752,7 @@ type tarpReceiptInstall struct {
 	graph       *graphcache.GraphCache[string, *pb.Vertex]
 	ledger      tarpReceiptCut
 	originCount int
-	reusedGraph *graphcache.ColdVertexSnapshotBase
+	reusedGraph *receiptGraphReuse
 }
 
 func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker, release func(mutationlog.Entry)) error {

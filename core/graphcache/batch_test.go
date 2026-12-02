@@ -797,3 +797,30 @@ func BenchmarkEdgeEndpointConstraints(b *testing.B) {
 		}
 	}
 }
+
+func TestDeleteVerticesWithoutD4ConsumesCommittedColdMembershipOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		barrier bool
+	}{{"cold clock only", false}, {"cold clock and barrier", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, cold, warm := newColdSnapshotTestGraph(t)
+			if tc.barrier {
+				c.recordVertexCausalBarrierWithIdentityLocked(cold.Key, cold.HLC, true)
+			}
+			initial := c.CausalMetadataStats().VertexEntries
+			keys := []string{cold.Key, cold.Key, warm.Key, "missing"}
+			got, err := c.DeleteVerticesOutcomesContext(t.Context(), keys)
+			want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true}, {Accepted: true, Existed: true}, {Accepted: true}}
+			if err != nil || !slices.Equal(got, want) {
+				t.Fatalf("plain Delete outcomes = %v/%v, want %v", got, err, want)
+			}
+			if count := c.CausalMetadataStats().VertexEntries; count != initial-2 {
+				t.Fatalf("causal identities after Delete = %d, want %d", count, initial-2)
+			}
+			if vertices := c.SnapshotVertices(); len(vertices) != 1 || vertices[0].Key != "hidden:cold" {
+				t.Fatalf("plain Delete changed unexpected slots: %+v", vertices)
+			}
+		})
+	}
+}

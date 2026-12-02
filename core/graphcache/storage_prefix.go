@@ -27,16 +27,23 @@ func (c *GraphCache[S, T]) storedPrefixDeleteEnabledLocked(requested bool) bool 
 	return requested && c.storage != nil && c.storagePrefixOrder
 }
 
+type storedPrefixDeletePlan[S comparable] struct {
+	keys          []S
+	coldClocked   []bool // Aligned with keys, in the disjoint range scan order.
+	newIdentities int
+	hadCandidates bool
+}
+
 // Scan only admitted metadata ranges, with one wall sample for TTL and
 // tombstones. Count live candidates before HLC filtering, preserving the
 // original prefix victim cap even when some are causally superseded.
-func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, prefix string, limit uint64, ts *hlc.Timestamp) ([]S, bool, error) {
+func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, prefix string, limit uint64, ts *hlc.Timestamp) (storedPrefixDeletePlan[S], error) {
 	if err := c.StorageError(); err != nil {
-		return nil, false, err
+		return storedPrefixDeletePlan[S]{}, err
 	}
 	scope := queryViewFromContext(ctx)
 	now := time.Now()
-	var keys []S
+	var plan storedPrefixDeletePlan[S]
 	var candidates uint64
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		for interval := range scope.Ranges(prefix, false, false) {
@@ -45,19 +52,32 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 					return err
 				}
 				candidates++
-				if ts == nil {
-					keys = append(keys, row.Key)
-				} else {
-					withoutFloors := storedVertexBefore{
-						meta:    graphstore.VertexMetadata{Expiration: row.Vertex.Expiration, HLC: row.Vertex.HLC},
-						present: true,
-					}
-					before, err := c.storage.readVertexFloors(view.Snapshot, view.Generation, row.Key, withoutFloors)
+				before := storedVertexBefore{
+					meta:    graphstore.VertexMetadata{Expiration: row.Vertex.Expiration, HLC: row.Vertex.HLC},
+					present: true,
+				}
+				accepted := true
+				if ts != nil {
+					before, err = c.storage.readVertexFloors(view.Snapshot, view.Generation, row.Key, before)
 					if err != nil {
 						return err
 					}
-					if before.causalState().transition(deleteWrite, *ts, now) == installDelete {
-						keys = append(keys, row.Key)
+					accepted = before.causalState().transition(deleteWrite, *ts, now) == installDelete
+				}
+				if accepted {
+					coldClock := c.hasStoredVertexClockLocked(row.Key, before)
+					plan.keys = append(plan.keys, row.Key)
+					plan.coldClocked = append(plan.coldClocked, coldClock)
+					if ts != nil {
+						hasIdentity := before.hasRetainedCausalState()
+						if c.storage.recoveryExpired {
+							// Physically elapsed D4 may have been normalized out
+							// of the applied count during startup.
+							hasIdentity = coldClock || c.vertexHasCausalStateLocked(row.Key)
+						}
+						if !hasIdentity {
+							plan.newIdentities++
+						}
 					}
 				}
 				if candidates == limit {
@@ -68,9 +88,10 @@ func (c *GraphCache[S, T]) storedPrefixDeleteVictimsLocked(ctx context.Context, 
 		return nil
 	})
 	if err != nil && err != ctx.Err() {
-		return nil, false, c.storage.fence(err)
+		return storedPrefixDeletePlan[S]{}, c.storage.fence(err)
 	}
-	return keys, candidates != 0, ctx.Err()
+	plan.hadCandidates = candidates != 0
+	return plan, ctx.Err()
 }
 
 // EnableStorageKeyPrefixIndex enables prefix operations when the graphstore

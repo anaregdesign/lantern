@@ -109,9 +109,11 @@ func (s *stagedVertexMutation[S, T]) storageVerticesPublished(keys StorageKeys[S
 	if s.cache.storage == nil || len(s.slots) == 0 {
 		return
 	}
+	before := len(s.cache.vertexHLC)
+	defer s.cache.compactPublishedVertexClocksLocked(before)
 	release := func(key S) {
 		if _, touched := s.slots[key]; touched {
-			s.cache.vertices.ReleaseValue(key)
+			s.cache.releasePublishedVertexLocked(key)
 		}
 	}
 	for _, key := range keys.Vertices {

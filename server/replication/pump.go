@@ -92,6 +92,10 @@ type SnapshotApplier interface {
 	ApplySnapshotEdgeContributionTombstoneHLC(key graphcache.EdgeContributionKey[string], ts hlc.Timestamp, expiration time.Time) error
 }
 
+type storedSnapshotVertexReplayOpener interface {
+	BeginStoredSnapshotVertexReplay(context.Context) (*graphcache.StoredSnapshotVertexReplay[string, *pb.Vertex], error)
+}
+
 // SnapshotStream is the transport-neutral receive side consumed by a
 // SnapshotInstaller. Connect's client stream satisfies it directly; adapters
 // in other server packages can implement the same narrow surface without
@@ -723,13 +727,19 @@ func walkSnapshotEdgeRows(edge *pb.SnapshotEdge, visit func(snapshotEdgeRow) err
 	return nil
 }
 
-func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream SnapshotStream, publish bool, identities *snapshotIdentityIndex, initial *initialGraphSnapshotEligibility, diagnostic *snapshotInstallDiagnostic) (SnapshotInstallResult, error) {
+func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream SnapshotStream, publish bool, identities *snapshotIdentityIndex, initial *initialGraphSnapshotEligibility, diagnostic *snapshotInstallDiagnostic) (_ SnapshotInstallResult, resultErr error) {
 	var started atomic.Bool
 	if publish {
 		ctx = context.WithValue(ctx, snapshotReplayKey{}, &started)
 	}
 	var finishInstall func(bool) error
+	var vertexReplay *graphcache.StoredSnapshotVertexReplay[string, *pb.Vertex]
 	defer func() {
+		if vertexReplay != nil {
+			if err := vertexReplay.Close(); err != nil {
+				resultErr = errors.Join(resultErr, err)
+			}
+		}
 		if finishInstall != nil {
 			_ = finishInstall(false)
 		}
@@ -771,6 +781,12 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if err != nil {
 				return SnapshotInstallResult{}, err
 			}
+			if opener, ok := i.snap.(storedSnapshotVertexReplayOpener); ok && finishInstall != nil {
+				vertexReplay, err = opener.BeginStoredSnapshotVertexReplay(ctx)
+				if err != nil {
+					return SnapshotInstallResult{}, err
+				}
+			}
 			if diagnostic != nil {
 				diagnostic.liveStarted = true
 				diagnostic.enter("live_replay")
@@ -797,7 +813,11 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if initial != nil {
 				initial.vertexBarrier(barrier.GetKey())
 			}
-			if publish {
+			if vertexReplay != nil {
+				if err := vertexReplay.ApplyBarrier(barrier.GetKey(), ts); err != nil {
+					return SnapshotInstallResult{}, err
+				}
+			} else if publish {
 				i.snap.ApplyVertexCausalBarrierHLC(barrier.GetKey(), ts)
 			}
 			replay.counts.vertexBarrier++
@@ -835,7 +855,11 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if initial != nil {
 				initial.vertexTombstone(marker.GetKey())
 			}
-			if publish {
+			if vertexReplay != nil {
+				if err := vertexReplay.ApplyTombstone(marker.GetKey(), ts, exp); err != nil {
+					return SnapshotInstallResult{}, err
+				}
+			} else if publish {
 				i.snap.ApplySnapshotVertexTombstoneHLC(marker.GetKey(), ts, exp)
 			}
 			replay.counts.vertexTombstone++
@@ -921,11 +945,12 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if initial != nil {
 				initial.vertex(v.GetKey(), sv.GetHlc(), expiration)
 			}
-			if publish {
-				i.snap.PutVertexWithExpirationHLC(
-					v.GetKey(), v, expiration,
-					snapshotHLC(sv.GetHlc()),
-				)
+			if vertexReplay != nil {
+				if err := vertexReplay.Put(v.GetKey(), v, expiration, snapshotHLC(sv.GetHlc())); err != nil {
+					return SnapshotInstallResult{}, err
+				}
+			} else if publish {
+				i.snap.PutVertexWithExpirationHLC(v.GetKey(), v, expiration, snapshotHLC(sv.GetHlc()))
 			}
 			replay.counts.vertices++
 		case *pb.SnapshotResponse_Edge:
@@ -994,6 +1019,12 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 	}
 	if !publish {
 		return SnapshotInstallResult{Header: replay.header, Graph: replay.counts.graphCounts()}, nil
+	}
+	if vertexReplay != nil {
+		if err := vertexReplay.Close(); err != nil {
+			return SnapshotInstallResult{}, err
+		}
+		vertexReplay = nil
 	}
 	diagnostic.enter("index_rebuild")
 	if recovery != nil {

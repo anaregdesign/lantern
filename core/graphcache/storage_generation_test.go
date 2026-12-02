@@ -288,6 +288,7 @@ func TestWriteStorageGenerationUsesPinnedColdVertexRows(t *testing.T) {
 	}
 	// The cold copy must succeed without a second hydration cut or a hot HLC.
 	delete(c.vertexHLC, "cold")
+	delete(c.vertexHLC, "expired")
 	loads := 0
 	c.vertices.SetValueLoader(func(key string, exp time.Time) (string, error) {
 		loads++

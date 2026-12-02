@@ -2,8 +2,10 @@ package graphcache
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -12,8 +14,8 @@ import (
 // This limit is only for descriptor reuse. The normal hidden writer and
 // detached projection still handle the complete admitted Snapshot.
 const (
-	maxSnapshotAddedSources = 512
-	maxSnapshotAddedBytes   = 4 << 20
+	maxSnapshotAddedSources = graphstore.MaxSnapshotSourceAppends
+	maxSnapshotAddedBytes   = graphstore.MaxSnapshotSourceAppendKeyBytes
 )
 
 type snapshotAddedSources[S comparable] struct {
@@ -77,54 +79,77 @@ type snapshotAddedSourceFold[S comparable] struct {
 // the finished staged cut. Callers must already have proved the complete
 // raw Graph difference contains only AddedSourceInsertions.
 func (s *VertexGraphSnapshot[S, T]) PrepareAddedSourceReuse(c *GraphCache[S, T]) (func() (func(bool), error), error) {
-	proofs, store := s.captureAddedSourceFolds(c)
+	if !s.finished || s.failure != nil || s.addedSources == nil {
+		return nil, nil
+	}
+	var reuse *SnapshotAddedSourceReuse[S, T]
+	err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
+		var err error
+		reuse, err = c.PrepareSnapshotAddedSourceReuse(s.ctx, s.target.Database(), s.rows.Recovery(staged), s.addedSources.counts, s.now)
+		return err
+	})
+	if err != nil || reuse == nil {
+		return nil, err
+	}
+	return reuse.begin, nil
+}
+
+// SnapshotAddedSourceReuse holds canonical folds for the affected existing
+// buckets. It contains no new topology, endpoint, or Search descriptors.
+type SnapshotAddedSourceReuse[S comparable, T any] struct {
+	cache  *GraphCache[S, T]
+	store  *storageResidency[S, T]
+	proofs []snapshotAddedSourceFold[S]
+}
+
+// PrepareSnapshotAddedSourceReuse requires a proved exact, bounded append-only
+// raw Graph diff against the certified active cut. It checks every affected
+// cold bucket and reads the canonical fold from that same staged cut.
+func (c *GraphCache[S, T]) PrepareSnapshotAddedSourceReuse(
+	ctx context.Context, db *graphstore.DB, staged graphstore.RecoveryRows[S, T],
+	counts map[graphstore.EdgeKey[S]]int, at time.Time,
+) (*SnapshotAddedSourceReuse[S, T], error) {
+	proofs, store := c.captureAddedSourceFolds(db, counts)
 	if len(proofs) == 0 {
 		return nil, nil
 	}
-	matches := true
-	err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
-		recovery := s.rows.Recovery(staged)
-		for i := range proofs {
-			proof := &proofs[i]
-			header, found, err := recovery.GetEdge(proof.key)
-			if err != nil {
-				return err
-			}
-			if !found || header != proof.header {
-				matches = false
-				return nil
-			}
-			fold, err := recovery.SummarizeEdgeSources(s.ctx, proof.key, header, s.now)
-			if err != nil {
-				return err
-			}
-			if fold.Count-proof.before.Count != proof.insertions || fold.Count != fold.Retained.Count || !fold.Earliest.IsZero() {
-				matches = false
-				return nil
-			}
-			proof.after = fold.EdgeSummary
+	for i := range proofs {
+		proof := &proofs[i]
+		header, found, err := staged.GetEdge(proof.key)
+		if err != nil || !found || header != proof.header {
+			return nil, err
 		}
-		return nil
-	})
-	if err != nil || !matches {
-		return nil, err
+		fold, err := staged.SummarizeEdgeSources(ctx, proof.key, header, at)
+		if err != nil {
+			return nil, err
+		}
+		if fold.Count-proof.before.Count != proof.insertions || fold.Count != fold.Retained.Count || !fold.Earliest.IsZero() {
+			return nil, nil
+		}
+		proof.after = fold.EdgeSummary
 	}
-	return func() (func(bool), error) { return beginAddedSourceReuse(c, store, proofs) }, nil
+	return &SnapshotAddedSourceReuse[S, T]{cache: c, store: store, proofs: proofs}, nil
 }
 
-func (s *VertexGraphSnapshot[S, T]) captureAddedSourceFolds(c *GraphCache[S, T]) ([]snapshotAddedSourceFold[S], *storageResidency[S, T]) {
-	if !s.finished || s.failure != nil || s.addedSources == nil || c == nil || c.publicationGate == nil {
+func (c *GraphCache[S, T]) captureAddedSourceFolds(
+	db *graphstore.DB, counts map[graphstore.EdgeKey[S]]int,
+) ([]snapshotAddedSourceFold[S], *storageResidency[S, T]) {
+	if c == nil || c.publicationGate == nil || len(counts) == 0 || len(counts) > maxSnapshotAddedSources {
 		return nil, nil
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.storage == nil || c.storage.db != s.target.Database() || !c.cleanAddedSourceBase(c.storage) {
+	if c.storage == nil || c.storage.db != db || !c.cleanAddedSourceBase(c.storage) {
 		return nil, nil
 	}
-	counts := s.addedSources.counts
 	proofs := make([]snapshotAddedSourceFold[S], 0, len(counts))
 	seen := make(map[*weight]struct{}, len(counts))
+	total := 0
 	for key, inserts := range counts {
+		if inserts <= 0 || inserts > maxSnapshotAddedSources-total {
+			return nil, nil
+		}
+		total += inserts
 		tail, head, resolved := c.edges.lookupIDs(key.Tail, key.Head)
 		w := c.edges.bucket(key.Tail, key.Head)
 		if !resolved || w == nil {
@@ -170,41 +195,15 @@ func (c *GraphCache[S, T]) cleanAddedSourceBase(store *storageResidency[S, T]) b
 		store.sourceOrderVerified.Load() && store.ownsEdgeReaders(c.edges) && !store.hasDetachedReset.Load()
 }
 
-func beginAddedSourceReuse[S comparable, T any](
-	c *GraphCache[S, T], store *storageResidency[S, T], proofs []snapshotAddedSourceFold[S],
-) (func(bool), error) {
+func (r *SnapshotAddedSourceReuse[S, T]) begin() (func(bool), error) {
+	c := r.cache
 	c.mu.Lock()
 	c.publicationGate.Lock()
-	locked := 0
-	release := func() {
-		for i := locked - 1; i >= 0; i-- {
-			proofs[i].weight.mu.Unlock()
-		}
+	finish, err := r.beginLocked(c)
+	if err != nil {
 		c.publicationGate.Unlock()
 		c.mu.Unlock()
-	}
-	if err := c.StorageError(); err != nil {
-		release()
 		return nil, err
-	}
-	if !c.cleanAddedSourceBase(store) {
-		release()
-		return nil, graphstore.ErrGenerationChanged
-	}
-	for _, proof := range proofs {
-		tail, head, found := c.edges.lookupIDs(proof.key.Tail, proof.key.Head)
-		if !found || tail != proof.tailID || head != proof.headID || c.edges.bucket(proof.key.Tail, proof.key.Head) != proof.weight {
-			release()
-			return nil, graphstore.ErrGenerationChanged
-		}
-	}
-	for _, proof := range proofs {
-		proof.weight.mu.Lock()
-		locked++
-		if !proof.matches() {
-			release()
-			return nil, graphstore.ErrGenerationChanged
-		}
 	}
 	closed := false
 	return func(selected bool) {
@@ -212,12 +211,48 @@ func beginAddedSourceReuse[S comparable, T any](
 			return
 		}
 		closed = true
+		finish(selected)
 		if selected {
-			for _, proof := range proofs {
-				proof.weight.fold = proof.after
-			}
 			c.resetStorageGenerationMaintenanceLocked()
 		}
-		release()
+		c.publicationGate.Unlock()
+		c.mu.Unlock()
+	}, nil
+}
+
+// beginLocked checks the same exact bucket preimage for both Snapshot
+// publishers. The caller already holds the Graph and publication locks.
+func (r *SnapshotAddedSourceReuse[S, T]) beginLocked(c *GraphCache[S, T]) (func(bool), error) {
+	if err := c.StorageError(); err != nil {
+		return nil, err
+	}
+	if r.cache != c || !c.cleanAddedSourceBase(r.store) {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	for _, proof := range r.proofs {
+		tail, head, found := c.edges.lookupIDs(proof.key.Tail, proof.key.Head)
+		if !found || tail != proof.tailID || head != proof.headID || c.edges.bucket(proof.key.Tail, proof.key.Head) != proof.weight {
+			return nil, graphstore.ErrGenerationChanged
+		}
+	}
+	release := func(locked int) {
+		for i := locked - 1; i >= 0; i-- {
+			r.proofs[i].weight.mu.Unlock()
+		}
+	}
+	for i, proof := range r.proofs {
+		proof.weight.mu.Lock()
+		if !proof.matches() {
+			release(i + 1)
+			return nil, graphstore.ErrGenerationChanged
+		}
+	}
+	return func(selected bool) {
+		if selected {
+			for _, proof := range r.proofs {
+				proof.weight.fold = proof.after
+			}
+		}
+		release(len(r.proofs))
 	}, nil
 }

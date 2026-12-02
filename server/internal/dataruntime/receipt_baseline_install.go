@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -128,6 +129,9 @@ func (s *Executor) installReceiptBaseline(
 			return fmt.Errorf("service: identify combined receipt baseline: %w", err)
 		}
 		stage, err := s.stageTarpReceiptBaseline(ctx, prepared)
+		if errors.Is(err, errReceiptBaselineInstallDrift) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -371,10 +375,17 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		// policy under the final cut; graph, receipts and indexes stay intact.
 		s.runtime.configureCandidateOperationalPolicy(tarpInstall.graph)
 		var graphStage *graphcache.WholeStateInstall[string, *pb.Vertex]
-		if tarpInstall.reusedGraph != nil {
-			graphStage, err = s.runtime.graph.BeginEquivalentStorageGenerationInstall(tarpInstall.graph, tarpInstall.reusedGraph)
-		} else {
+		reuse := tarpInstall.reusedGraph
+		switch {
+		case reuse == nil:
 			graphStage, err = s.runtime.graph.BeginWholeStateInstall(tarpInstall.graph)
+		case reuse.appends != nil:
+			graphStage, err = s.runtime.graph.BeginStorageGenerationInstallWithSourceAppends(tarpInstall.graph, reuse.base, reuse.appends)
+		default:
+			graphStage, err = s.runtime.graph.BeginEquivalentStorageGenerationInstall(tarpInstall.graph, reuse.base)
+		}
+		if errors.Is(err, graphstore.ErrGenerationChanged) {
+			return errReceiptBaselineInstallDrift
 		}
 		if err != nil {
 			return fmt.Errorf("service: stage graph baseline: %w", err)

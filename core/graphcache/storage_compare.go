@@ -9,7 +9,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
-	"github.com/anaregdesign/lantern/core/hlc"
 )
 
 // MatchesStorageGeneration verifies the complete retained graph against a
@@ -57,7 +56,13 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 			return false, err
 		}
 		value, expiry, present, cold := c.vertices.PeekResident(row.Key)
-		if !present || !expiry.Equal(row.Vertex.Expiration) || c.vertexHLC[row.Key] != row.Vertex.HLC {
+		if !present || !expiry.Equal(row.Vertex.Expiration) {
+			return false, nil
+		}
+		// The exact active cut certifies an acknowledged cold watermark.
+		// An applied warm slot must prove its own stamp and payload.
+		stamp, residentClock := c.vertexHLC[row.Key]
+		if (residentClock || !cold) && stamp != row.Vertex.HLC {
 			return false, nil
 		}
 		if !cold {
@@ -66,7 +71,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 			}
 		}
 		vertices++
-		if row.Vertex.HLC != (hlc.Timestamp{}) {
+		if residentClock {
 			clocks++
 		}
 	}

@@ -769,3 +769,25 @@ func BenchmarkSnapshotReplicationMixedEdge(b *testing.B) {
 		_ = c.SnapshotReplication()
 	}
 }
+
+func TestGraphCache_MaterializedSnapshotsUseCommittedColdVertexClock(t *testing.T) {
+	graph, cold, warm := newColdSnapshotTestGraph(t)
+	for _, tc := range []struct {
+		name    string
+		capture func() []SnapshotVertex[string, string]
+	}{
+		{"vertices", graph.SnapshotVertices},
+		{"graph", func() []SnapshotVertex[string, string] { return graph.SnapshotGraph().Vertices }},
+		{"replication", func() []SnapshotVertex[string, string] { return graph.SnapshotReplication().Graph.Vertices }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := vertexByKey(tc.capture())
+			if len(got) != 3 || got[cold.Key] != cold || got[warm.Key] != warm {
+				t.Fatalf("snapshot vertices = %+v, want exact cold %+v and warm %+v", got, cold, warm)
+			}
+			if err := graph.StorageError(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

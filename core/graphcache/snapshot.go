@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"time"
 
@@ -154,7 +155,7 @@ func (c *GraphCache[S, T]) SnapshotReplication() ReplicationSnapshot[S, T] {
 	c.edges.pinWeights()
 	defer c.edges.unpinWeights()
 	now := time.Now()
-	c.migrateExpiredVertexHLCToBarriersLocked(now)
+	c.migrateExpiredVertexHLCToBarriersLocked(now, nil)
 	c.migrateExpiredEdgeHLCToBarriersLocked(now)
 	edges := c.snapshotEdgesModeRLocked(now, !c.retainDanglingEdgeHistory)
 	return ReplicationSnapshot[S, T]{
@@ -183,7 +184,7 @@ func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
-	c.migrateExpiredVertexHLCToBarriersLocked(now)
+	c.migrateExpiredVertexHLCToBarriersLocked(now, nil)
 	c.migrateExpiredEdgeHLCToBarriersLocked(now)
 	wantCount := 0
 	for want, err := range expected {
@@ -320,29 +321,42 @@ func (c *GraphCache[S, T]) SnapshotVertices() []SnapshotVertex[S, T] {
 	return c.snapshotVerticesRLocked(time.Now())
 }
 
-// snapshotVerticesRLocked materialises every live vertex. The caller must
-// hold c.mu (read lock suffices since #843 — the pass only filters expired
-// entries, never mutates). vertexHLC is safe to read here because every
-// writer of that map holds c.mu.Lock. Factored out so SnapshotGraph can
-// reuse it under a single lock acquisition.
+// snapshotVerticesRLocked captures live Vertex descriptors under the graph
+// lock. Cold payloads and clocks come from the same durable rows. The resident
+// walk prevents a warm unpublished slot from becoming cold after the pin opens.
 func (c *GraphCache[S, T]) snapshotVerticesRLocked(now time.Time) []SnapshotVertex[S, T] {
 	out := make([]SnapshotVertex[S, T], 0, c.vertices.Count())
-	c.vertices.RangeAt(now, func(key S, value T, expiration time.Time) bool {
-		var ts hlc.Timestamp
-		if c.vertexHLC != nil {
-			ts = c.vertexHLC[key]
+	var cut *graphstore.ReadView
+	var err error
+	c.vertices.RangeResidentAt(now, func(key S, value T, expiration time.Time, cold bool) bool {
+		stamp := c.vertexHLC[key]
+		if cold {
+			if cut == nil {
+				cut, err = c.storage.read()
+				if err != nil {
+					return false
+				}
+			}
+			var vertex graphstore.Vertex[T]
+			vertex, err = c.storage.readColdVertex(cut.Snapshot, cut.Generation, key, expiration)
+			if err != nil {
+				return false
+			}
+			value, stamp = vertex.Value, vertex.HLC
 		}
-		if barrier, ok := c.vertexCausalBarriers[key]; ok && ts.Less(barrier) {
-			ts = barrier
+		if barrier := c.vertexCausalBarriers[key]; stamp.Less(barrier) {
+			stamp = barrier
 		}
-		out = append(out, SnapshotVertex[S, T]{
-			Key:        key,
-			Value:      value,
-			Expiration: expiration,
-			HLC:        ts,
-		})
+		out = append(out, SnapshotVertex[S, T]{Key: key, Value: value, Expiration: expiration, HLC: stamp})
 		return true
 	})
+	if cut != nil {
+		err = errors.Join(err, cut.Close())
+	}
+	if err != nil {
+		_ = c.storage.fence(err)
+		return nil
+	}
 	return out
 }
 

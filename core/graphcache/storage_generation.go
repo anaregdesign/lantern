@@ -33,7 +33,10 @@ func (c *GraphCache[S, T]) WriteStorageGeneration(ctx context.Context, rows *gra
 	chunk := target.NewBatch(ctx, 512, 4<<20)
 	g := target.ID()
 	now := c.applicationTime()
-	c.migrateExpiredVertexHLCToBarriersLocked(now)
+	c.migrateExpiredVertexHLCToBarriersLocked(now, source)
+	if err := c.StorageError(); err != nil {
+		return err
+	}
 	c.vertices.RangeResidentAt(now, func(key S, value T, expiry time.Time, cold bool) bool {
 		if err := ctx.Err(); err != nil {
 			chunk.Check(err)

@@ -60,8 +60,12 @@ func TestMatchesStorageGenerationDoesNotCollectExpiredState(t *testing.T) {
 		t.Fatalf("canceled proof = %t, %v", ok, err)
 	}
 	equal(true)
-	if _, _, found, cold := c.vertices.PeekResident("x"); !found || !cold || c.vertexHLC["x"] != ts || len(c.vertexCausalBarriers) != 0 {
-		t.Fatal("comparison mutated the expired Vertex")
+	c.vertexHLC = map[string]hlc.Timestamp{"x": {WallNs: ts.WallNs + 1}}
+	equal(false)
+	delete(c.vertexHLC, "x")
+	equal(true)
+	if _, _, found, cold := c.vertices.PeekResident("x"); !found || !cold || len(c.vertexHLC) != 0 || len(c.vertexCausalBarriers) != 0 {
+		t.Fatal("comparison hydrated or collected the expired Vertex")
 	}
 	w := c.edges.bucket("x", "y")
 	if !w.cold || w.values != nil || w.fold.Count != 1 || c.edgeTombstones[EdgeKey[string]{Tail: "dead", Head: "edge"}].ts != ts {
@@ -75,6 +79,8 @@ func TestMatchesStorageGenerationDoesNotCollectExpiredState(t *testing.T) {
 	c.vertices.UpsertWithExpiration("x", "partial", expiry)
 	equal(false)
 	c.vertices.UpsertWithExpiration("x", "old", expiry)
+	equal(false)
+	c.vertexHLC["x"] = ts
 	equal(true)
 	w.cold = false
 	w.values = []weightValue{{ordinal: 1, value: -3, expiration: expiry}}

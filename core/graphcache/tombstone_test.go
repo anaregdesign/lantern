@@ -605,3 +605,22 @@ func TestDeleteVerticesHLC_BatchTombstonesAllDeletesPresent(t *testing.T) {
 		t.Fatalf("newer put after tombstone: want applied=true")
 	}
 }
+
+func TestCachedPrefixAndExactDeletesPreserveNewerColdClock(t *testing.T) {
+	c, cold, warm := newColdSnapshotTestGraph(t)
+	old := hlc.Timestamp{WallNs: cold.HLC.WallNs - 1}
+	deadline := time.Now().Add(time.Hour)
+	if c.DeleteVertexHLC(cold.Key, old, deadline) {
+		t.Fatal("older exact Delete removed a cold Vertex")
+	}
+	checked := func(keys []string) error {
+		t.Fatalf("older cached-prefix Delete selected %v", keys)
+		return nil
+	}
+	if got, err := c.DeleteByPrefixHLCCheckedKeysWithPreflight(t.Context(), "visible:", 3, old, deadline, checked); err != nil || len(got) != 0 {
+		t.Fatalf("older prefix outcomes = %v/%v", got, err)
+	}
+	if got := vertexByKey(c.SnapshotVertices()); got[cold.Key] != cold || got[warm.Key] != warm {
+		t.Fatalf("older Deletes changed the applied Graph: %+v", got)
+	}
+}

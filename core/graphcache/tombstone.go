@@ -73,10 +73,26 @@ func (c *GraphCache[S, T]) setEdgeTombstoneLocked(tail, head S, ts hlc.Timestamp
 // not recreate a floor or extend its retention on the receiver. Like
 // Subscribe-applied Deletes, it is exempt from local causal admission limits.
 func (c *GraphCache[S, T]) ApplySnapshotVertexTombstoneHLC(key S, ts hlc.Timestamp, expiration time.Time) {
+	_ = c.applySnapshotVertexTombstoneHLC(key, ts, expiration, nil)
+}
+
+func (c *GraphCache[S, T]) applySnapshotVertexTombstoneHLC(key S, ts hlc.Timestamp, expiration time.Time, readBefore func() (storedVertexBefore, error)) error {
 	if !time.Now().Before(expiration) {
-		return
+		return nil
 	}
-	_, _, _ = c.deleteVerticesHLC([]S{key}, ts, expiration, false, true, false, nil)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.searchIndex != nil {
+		c.searchCommitMu.Lock()
+		defer c.searchCommitMu.Unlock()
+	}
+	state, coldClock, err := c.vertexReplayStateLocked(key, readBefore)
+	if err != nil || state.transition(deleteWrite, ts, c.applicationTime()) != installDelete {
+		return err
+	}
+	c.deleteVertexLocked(key)
+	c.recordVertexDeleteFloorsLocked(key, ts, expiration, coldClock)
+	return nil
 }
 
 // ApplySnapshotEdgeTombstoneHLC is the edge counterpart. Like other remote
@@ -98,25 +114,7 @@ func (c *GraphCache[S, T]) ApplySnapshotEdgeTombstoneHLC(tail, head S, ts hlc.Ti
 // Callers that need full subgraph fencing should pair this with
 // DeleteEdgesHLC for the relevant (tail, head) pairs.
 func (c *GraphCache[S, T]) DeleteVertexHLC(key S, ts hlc.Timestamp, expiration time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.searchIndex != nil {
-		c.searchCommitMu.Lock()
-		defer c.searchCommitMu.Unlock()
-	}
-	if !c.vertexWriteAllowedLockedAt(key, ts, c.applicationTime()) {
-		return false
-	}
-	existed := c.deleteVertexLocked(key)
-	c.setVertexTombstoneLocked(key, ts, expiration)
-	if barrier, ok := c.vertexCausalBarriers[key]; ok && !ts.Less(barrier) {
-		c.clearVertexCausalBarrierLocked(key)
-	}
-	if live, ok := c.vertexHLC[key]; ok && !ts.Less(live) {
-		c.clearVertexHLCLocked(key)
-	}
-	c.rebuildIncompleteSearchLocked()
-	return existed
+	return c.DeleteVerticesHLC([]S{key}, ts, expiration) != 0
 }
 
 // DeleteVerticesHLC is the batch sibling of DeleteVertexHLC. Every key
@@ -168,6 +166,9 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 		defer c.searchCommitMu.Unlock()
 	}
 	before, err := readBefore.read()
+	if readBefore == nil && c.storage != nil {
+		before, err = c.appliedVertexPreimagesLocked(context.Background(), keys)
+	}
 	if err != nil {
 		return 0, nil, err
 	}
@@ -218,27 +219,26 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 	} else {
 		n, _ = c.deleteVerticesLocked(accepted, false)
 	}
-	for _, k := range accepted {
-		if before != nil && before[k].coldDeleteClock {
-			// The exact owned preimage is floor-free and its HLC is
-			// strictly older than this nonzero Delete. Transfer the counted
-			// identity to D4, including on repeated request positions.
-			c.setVertexTombstoneWithIdentityLocked(k, ts, expiration, true)
-			delete(c.vertexHLC, k)
-			continue
-		}
-		c.setVertexTombstoneLocked(k, ts, expiration)
-		if barrier, ok := c.vertexCausalBarriers[k]; ok && !ts.Less(barrier) {
-			c.clearVertexCausalBarrierLocked(k)
-		}
-		if live, ok := c.vertexHLC[k]; ok && !ts.Less(live) {
-			c.clearVertexHLCLocked(k)
-		}
+	for _, key := range accepted {
+		c.recordVertexDeleteFloorsLocked(key, ts, expiration, takeStoredVertexClock(before, key))
 	}
 	if !deferSearchRecovery {
 		c.rebuildIncompleteSearchLocked()
 	}
 	return n, outcomes, nil
+}
+
+func (c *GraphCache[S, T]) recordVertexDeleteFloorsLocked(key S, ts hlc.Timestamp, expiration time.Time, coldClock bool) {
+	c.setVertexTombstoneWithIdentityLocked(key, ts, expiration, coldClock)
+	if coldClock {
+		// Admission already compared this exact old clock to ts.
+		c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, true)
+	} else if live, ok := c.vertexHLC[key]; ok && !ts.Less(live) {
+		c.clearVertexHLCLocked(key)
+	}
+	if barrier, ok := c.vertexCausalBarriers[key]; ok && !ts.Less(barrier) {
+		c.clearVertexCausalBarrierLocked(key)
+	}
 }
 
 // DeleteEdgeHLC removes the (tail, head) edge and stamps a tombstone.
@@ -388,17 +388,25 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 	}
 	useStorage := c.storedPrefixDeleteEnabledLocked(stored)
 	var victims, accepted []S
+	var before map[S]storedVertexBefore
+	var storedPlan storedPrefixDeletePlan[S]
 	var hadVictims bool
 	if useStorage {
 		var err error
-		accepted, hadVictims, err = c.storedPrefixDeleteVictimsLocked(ctx, prefix, uint64(limit), &ts)
+		storedPlan, err = c.storedPrefixDeleteVictimsLocked(ctx, prefix, uint64(limit), &ts)
 		if err != nil {
 			return nil, err
 		}
+		accepted, hadVictims = storedPlan.keys, storedPlan.hadCandidates
 	} else {
 		victims = c.cachedPrefixDeleteVictimsLocked(ctx, prefix, uint64(limit))
 		hadVictims = len(victims) != 0
 		if err := c.StorageError(); err != nil {
+			return nil, err
+		}
+		var err error
+		before, err = c.appliedVertexPreimagesLocked(ctx, victims)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -413,13 +421,19 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 		accepted = victims[:0]
 		now := c.applicationTime()
 		for _, k := range victims {
-			if c.vertexWriteAllowedLockedAt(k, ts, now) {
+			if c.vertexStateAtCut(k, before).transition(deleteWrite, ts, now) == installDelete {
 				accepted = append(accepted, k)
 			}
 		}
 	}
 	if strict && ts != (hlc.Timestamp{}) {
-		if err := c.checkVertexCausalCapacityLocked(accepted, nil); err != nil {
+		var err error
+		if useStorage {
+			err = c.checkVertexCausalIdentityGrowthLocked(storedPlan.newIdentities)
+		} else {
+			err = c.checkVertexCausalCapacityLocked(accepted, before)
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -437,14 +451,12 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 		}
 	}
 	c.deleteVerticesLocked(accepted, false)
-	for _, k := range accepted {
-		c.setVertexTombstoneLocked(k, ts, expiration)
-		if barrier, ok := c.vertexCausalBarriers[k]; ok && !ts.Less(barrier) {
-			c.clearVertexCausalBarrierLocked(k)
+	for i, key := range accepted {
+		coldClock := before[key].coldClocked
+		if useStorage {
+			coldClock = storedPlan.coldClocked[i]
 		}
-		if live, ok := c.vertexHLC[k]; ok && !ts.Less(live) {
-			c.clearVertexHLCLocked(k)
-		}
+		c.recordVertexDeleteFloorsLocked(key, ts, expiration, coldClock)
 	}
 	c.rebuildIncompleteSearchLocked()
 	return accepted, nil
@@ -454,12 +466,13 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 // passed. Invoked from flush() so reaping rides on the existing GC tick
 // rather than introducing a separate timer. Caller must hold c.mu.Lock.
 func (c *GraphCache[S, T]) sweepExpiredTombstonesLocked(now time.Time) {
-	for k, t := range c.vertexTombstones {
-		if !t.expiration.IsZero() && !now.Before(t.expiration) {
-			if c.storage != nil {
-				c.storage.pending.floors = append(c.storage.pending.floors, graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: k})
+	// Storage GC clears a Vertex tombstone only after the durable writer
+	// checks whether the same identity still has an acknowledged clock.
+	if c.storage == nil {
+		for k, t := range c.vertexTombstones {
+			if !t.expiration.IsZero() && !now.Before(t.expiration) {
+				c.clearVertexTombstoneLocked(k)
 			}
-			c.clearVertexTombstoneLocked(k)
 		}
 	}
 	for k, t := range c.edgeTombstones {

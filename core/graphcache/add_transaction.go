@@ -219,10 +219,8 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			unlockAll()
 			return nil, nil
 		}
-		oldMissing := c.missingStagedVertexSearchBeforeLocked(
-			vertexKeysAt(finalEndpoints, endpointIndexes),
-			oldSearch,
-		)
+		touchedVertices := vertexKeysAt(finalEndpoints, endpointIndexes)
+		oldMissing := c.missingStagedVertexSearchBeforeLocked(touchedVertices, oldSearch)
 		if len(oldMissing) > 0 {
 			unlockAll()
 			prepareStagedVertexSearchBefore(preparation, oldMissing, oldSearch)
@@ -236,7 +234,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			return nil, err
 		}
 		searchBefore, err := stagedVertexSearchBeforeItems(
-			vertexKeysAt(finalEndpoints, endpointIndexes),
+			touchedVertices,
 			oldSearch,
 			applicationTime,
 		)
@@ -252,7 +250,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		}
 
 		vertexStage, err := c.prepareStagedVertexMutationLocked(
-			vertexKeysAt(finalEndpoints, endpointIndexes),
+			touchedVertices,
 			searchBefore,
 			searchAfter,
 			applicationTime,
@@ -265,9 +263,14 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		// vertices were already live, so the rollback journal covers every
 		// endpoint rather than only vertices that need revival.
 		vertexStage.dict.capture(c.dict, endpointKeys, len(endpointKeys))
+		clocks, err := c.coldVertexClocksLocked(touchedVertices, nil)
+		if err != nil {
+			unlockAll()
+			return nil, err
+		}
 		stage.vertex = vertexStage
 		pending = stage
-		stage.applyLocked(finalEndpoints, endpointIndexes)
+		stage.applyLocked(finalEndpoints, endpointIndexes, clocks)
 		lockState = 0
 		return &EdgeAddTransaction[S, T]{stage: stage, graphFirst: graphFirst}, nil
 	}

@@ -1,11 +1,15 @@
 package graphcache
 
 import (
+	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 func TestVertexPutTransactionAbortRestoresExactState(t *testing.T) {
@@ -261,4 +265,136 @@ func TestVertexTransactionPanicRestoresStateAndLocks(t *testing.T) {
 		t.Fatal("panic left search commit lock held")
 	}
 	c.searchCommitMu.Unlock()
+}
+
+func TestStagedVertexPutPreservesColdClockMembershipAcrossAbort(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	deadline := now.Add(time.Hour)
+	old, next := hlc.Timestamp{WallNs: 10}, hlc.Timestamp{WallNs: 20}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, "live", graphstore.Vertex[string]{Value: "original live", HLC: old, Expiration: deadline}),
+			rows.PutVertex(w, gen, "born", graphstore.Vertex[string]{Value: "original born", HLC: old, Expiration: deadline}),
+			rows.PutVertex(w, gen, "implicit", graphstore.Vertex[string]{Value: "original implicit", Expiration: deadline}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	readGraph := func() *GraphCache[string, string] {
+		t.Helper()
+		c := NewGraphCacheWithStaging[string, string](0)
+		c.applicationClock = func() time.Time { return now }
+		cut, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(c.RestoreStorage(ctx, rows, cut), cut.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := readGraph()
+	delete(c.vertexHLC, "live")
+	delete(c.vertexHLC, "born")
+	initial := c.CausalMetadataStats()
+	items := []VertexItem[string, string]{
+		{Key: "live", Value: "first", Expiration: deadline},
+		{Key: "born", Value: "masked", Expiration: now},
+		{Key: "live", Value: "last", Expiration: deadline},
+		{Key: "implicit", Value: "first clock", Expiration: deadline},
+	}
+	keys := StorageKeys[string]{Vertices: []string{"live", "born", "implicit"}}
+	change := func(reject error) {
+		t.Helper()
+		tx, err := c.BeginVertexPutContext(ctx, items, next, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Abort()
+		live := PutOutcomeAppliedAndLive
+		if outcomes := tx.Result().Outcomes; !slices.Equal(outcomes, []PutOutcome{live, PutOutcomeExpired, live, live}) {
+			t.Fatalf("outcomes = %v", outcomes)
+		}
+		if c.vertexCausalIdentityCount != initial.VertexEntries+1 || c.vertexCausalHighWater != initial.VertexEntries+1 || c.vertexCausalBarriers["born"] != next {
+			t.Fatalf("staged count/high-water/barrier = %d/%d/%v", c.vertexCausalIdentityCount, c.vertexCausalHighWater, c.vertexCausalBarriers["born"])
+		}
+		err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := tx.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+				return err
+			}
+			return reject
+		})
+		if !errors.Is(err, reject) {
+			t.Fatalf("WAL = %v, want %v", err, reject)
+		}
+		if err == nil {
+			tx.StorageVerticesPublished(keys)
+			tx.Commit()
+		}
+	}
+	change(errors.New("definite publication rejection"))
+	if stats := c.CausalMetadataStats(); stats != initial || len(c.vertexHLC) != 0 {
+		t.Fatalf("rollback changed sparse state or accounting: %+v clocks=%v", stats, c.vertexHLC)
+	}
+	for _, key := range []string{"live", "born", "implicit"} {
+		if got, _, present, cold := c.vertices.PeekResident(key); !present || !cold || got != "" {
+			t.Fatalf("rolled back %q = %q/%t/%t", key, got, present, cold)
+		}
+	}
+	change(nil)
+	reopened := readGraph()
+	if got, found, err := reopened.ReadVertex("live"); err != nil || !found || got != "last" || reopened.vertexCausalBarriers["born"] != next {
+		t.Fatalf("published graph %q/%t/%v barrier=%v", got, found, err, reopened.vertexCausalBarriers["born"])
+	}
+	if stats := c.CausalMetadataStats(); stats != reopened.CausalMetadataStats() {
+		t.Fatalf("published accounting = %+v, reopened = %+v", stats, reopened.CausalMetadataStats())
+	}
+}
+
+func TestStagesUseColdAndWarmAuthorityInAppliedView(t *testing.T) {
+	c, cold, warm := newColdSnapshotTestGraph(t)
+	now := time.Now().UTC()
+	original := c.CausalMetadataStats()
+	keys := []string{cold.Key, warm.Key, cold.Key}
+	items := []VertexItem[string, string]{
+		{Key: cold.Key, Value: "too old"},
+		{Key: warm.Key, Value: "too old"},
+	}
+	put, err := c.BeginVertexPutInAppliedViewContext(t.Context(), items, hlc.Timestamp{WallNs: cold.HLC.WallNs - 1}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcomes := put.Result().Outcomes
+	put.Abort()
+	if !slices.Equal(outcomes, []PutOutcome{PutOutcomeSuperseded, PutOutcomeSuperseded}) {
+		t.Fatalf("stale applied Put outcomes = %v", outcomes)
+	}
+	remove, err := c.BeginVertexDeleteInAppliedViewContext(t.Context(), keys, hlc.Timestamp{WallNs: warm.HLC.WallNs + 1}, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted, entries := remove.Result(), c.vertexCausalIdentityCount
+	remove.Abort()
+	want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true, Existed: true}, {Accepted: true}}
+	if !slices.Equal(deleted, want) || entries != original.VertexEntries {
+		t.Fatalf("applied Delete = %v, entries = %d, want %v and %d", deleted, entries, want, original.VertexEntries)
+	}
+	restored := vertexByKey(c.SnapshotVertices())
+	if c.CausalMetadataStats() != original || restored[cold.Key] != cold || restored[warm.Key] != warm {
+		t.Fatalf("aborted applied stages changed state: %+v", restored)
+	}
 }

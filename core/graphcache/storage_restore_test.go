@@ -717,7 +717,7 @@ func TestRestoreStorageProjectionFromHiddenCut(t *testing.T) {
 	expired := time.Unix(1, 0).UTC()
 	floor := hlc.Timestamp{WallNs: 1, NodeID: hlc.NodeID{1}}
 	write := func(gen uint64, w graphstore.Writer, text string, weight float32) error {
-		if err := rows.PutVertex(w, gen, "same", graphstore.Vertex[string]{Value: text}); err != nil {
+		if err := rows.PutVertex(w, gen, "same", graphstore.Vertex[string]{Value: text, HLC: floor}); err != nil {
 			return err
 		}
 		if err := rows.PutVertex(w, gen, "expired", graphstore.Vertex[string]{Value: "elapsed", Expiration: expired, HLC: floor}); err != nil {
@@ -762,6 +762,9 @@ func TestRestoreStorageProjectionFromHiddenCut(t *testing.T) {
 	if _, _, present, cold := candidate.vertices.PeekResident("same"); !present || !cold {
 		t.Fatalf("hidden Vertex descriptor present=%t cold=%t", present, cold)
 	}
+	if candidate.VertexHLCCount() != 0 || candidate.CausalMetadataStats().VertexEntries != 2 {
+		t.Fatal("hidden recovery retained a cold clock or missed its causal identity")
+	}
 	if _, _, present, _ := candidate.vertices.PeekResident("expired"); present || candidate.vertexCausalBarriers["expired"] != floor || !candidate.storage.recoveryExpired {
 		t.Fatal("hidden expiry floor was lost")
 	}
@@ -784,5 +787,126 @@ func TestRestoreStorageProjectionFromHiddenCut(t *testing.T) {
 	v, found, err := rows.GetVertex(view.Snapshot, view.Generation, "expired")
 	if err != nil || !found || v.HLC != floor {
 		t.Fatalf("active expired row changed: %+v, %t, %v", v, found, err)
+	}
+}
+
+func TestRestoreStorageCountsColdVertexIdentityUnion(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	node := hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample := time.Unix(1000, 0).UTC()
+	future := sample.Add(time.Hour)
+	old, newer := hlc.Timestamp{WallNs: 10, NodeID: node}, hlc.Timestamp{WallNs: 20, NodeID: node}
+	barrier := func(key string) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
+	}
+	d4 := func(key string) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, "both", graphstore.Vertex[string]{Value: "stored", HLC: newer}),
+			rows.PutVertex(w, gen, "clock-only", graphstore.Vertex[string]{HLC: newer}),
+			rows.PutVertex(w, gen, "elapsed-d4", graphstore.Vertex[string]{HLC: newer}),
+			rows.PutVertex(w, gen, "clockless", graphstore.Vertex[string]{}),
+			rows.PutVertex(w, gen, "raise", graphstore.Vertex[string]{HLC: newer, Expiration: sample}),
+			rows.PutVertex(w, gen, "keep", graphstore.Vertex[string]{HLC: old, Expiration: sample}),
+			rows.PutFloor(w, gen, barrier("both"), graphstore.Floor{HLC: old}),
+			rows.PutFloor(w, gen, d4("both"), graphstore.Floor{HLC: old, Expiration: future}),
+			rows.PutFloor(w, gen, d4("floor-only"), graphstore.Floor{HLC: old, Expiration: future}),
+			rows.PutFloor(w, gen, d4("elapsed-d4"), graphstore.Floor{HLC: old, Expiration: sample}),
+			rows.PutFloor(w, gen, d4("forgotten"), graphstore.Floor{HLC: old, Expiration: sample}),
+			rows.PutFloor(w, gen, barrier("raise"), graphstore.Floor{HLC: old}),
+			rows.PutFloor(w, gen, barrier("keep"), graphstore.Floor{HLC: newer}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := sample
+	restore := func(db *graphstore.DB) *GraphCache[string, string] {
+		t.Helper()
+		c := NewGraphCacheWithStaging[string, string](time.Hour)
+		c.applicationClock = func() time.Time { return now }
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return c.RestoreStorage(ctx, rows, view)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	check := func(c *GraphCache[string, string], pendingExpiry bool) CausalMetadataStats {
+		t.Helper()
+		stats := c.CausalMetadataStats()
+		if c.vertexHLC != nil || c.VertexHLCHighWater() != 0 || c.VertexCount() != 4 || stats.VertexEntries != 6 ||
+			c.storage.recoveryExpired != pendingExpiry || !stats.OldestVertexRetentionDeadline.Equal(future) {
+			t.Fatalf("restored counts/scalars: HLC map %v, high-water %d, Vertex count %d, stats %+v, pending expiry %t",
+				c.vertexHLC, c.VertexHLCHighWater(), c.VertexCount(), stats, c.storage.recoveryExpired)
+		}
+		if c.vertexCausalBarriers["both"] != old || c.vertexCausalBarriers["raise"] != newer || c.vertexCausalBarriers["keep"] != newer {
+			t.Fatalf("barrier order changed: %+v", c.vertexCausalBarriers)
+		}
+		if c.vertexTombstones["both"].ts != old || c.vertexTombstones["floor-only"].ts != old || len(c.vertexTombstones) != 2 {
+			t.Fatalf("retained D4 changed: %+v", c.vertexTombstones)
+		}
+		if _, _, present, cold := c.vertices.PeekResident("both"); !present || !cold {
+			t.Fatal("retained Vertex was not cold")
+		}
+		return stats
+	}
+	c := restore(db)
+	before := check(c, true)
+	now = sample.Add(-time.Second)
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := check(c, false); got != before {
+		t.Fatalf("physical recovery changed causal stats: %+v → %+v", before, got)
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		if meta, found, err := rows.GetVertexMetadata(snap, gen, "both"); err != nil || !found || meta.HLC != newer {
+			t.Fatalf("cold retained clock = %+v/%t/%v", meta, found, err)
+		}
+		if _, found, err := rows.GetFloor(snap, gen, d4("elapsed-d4")); err != nil || found {
+			t.Fatalf("elapsed D4 survived clock rollback: %t/%v", found, err)
+		}
+		for _, key := range []string{"raise", "keep"} {
+			if _, found, err := rows.GetVertexMetadata(snap, gen, key); err != nil || found {
+				t.Fatalf("elapsed Vertex %q survived clock rollback: %t/%v", key, found, err)
+			}
+			if floor, found, err := rows.GetFloor(snap, gen, barrier(key)); err != nil || !found || floor.HLC != newer {
+				t.Fatalf("reclaimed floor for %q = %+v/%t/%v", key, floor, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := graphstore.OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if got := check(restore(reopened), false); got.VertexEntries != before.VertexEntries ||
+		got.VertexEstimatedBytes != before.VertexEstimatedBytes {
+		t.Fatalf("reopen changed selected causal usage: %+v → %+v", before, got)
 	}
 }

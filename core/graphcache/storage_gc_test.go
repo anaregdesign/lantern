@@ -118,14 +118,15 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 	}
 	defer pinned.Close()
 	w := c.edges.bucket(pair.Tail, pair.Head)
+	// Only the stored preimage retains the cold Vertex's exact clock.
+	if c.VertexHLCCount() != 0 {
+		t.Fatal("restore left a resident mirror of the cold clock")
+	}
 	if online {
 		// The bounded path and clock-rollback reads must not hydrate an
 		// entire cold bucket to prune one row or fold the surviving rows.
 		reader := w.reader
 		w.reader = summaryOnlyReader{c.edges.edgeReader(pair.Tail, pair.Head).load(), t}
-		// Model a cold Vertex with correct aggregate accounting whose
-		// exact watermark lives only in the stored metadata preimage.
-		delete(c.vertexHLC, "tick")
 		gate := func(commit func() error) error { return commit() }
 		if vertices, edges, dangling, err := c.reclaimOnlineStorage(t.Context(), gate, now); err != nil || vertices != 1 || edges != 1 || dangling != 0 {
 			t.Fatalf("online expired vertices=%d edges=%d dangling=%d err=%v", vertices, edges, dangling, err)
@@ -308,6 +309,169 @@ func TestOnlineStorageExpiryErrorOutcomes(t *testing.T) {
 			}
 			if err := c.StorageError(); (err != nil) != test.fence {
 				t.Fatalf("fenced = %v, want %t", err, test.fence)
+			}
+		})
+	}
+}
+
+func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
+	for _, mode := range []string{"online", "standalone"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			node := hlc.NodeID{1}
+			db, err := graphstore.Open(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(5000, 0).UTC()
+			d4Deadline, ttl := now.Add(time.Minute), now.Add(time.Hour)
+			tombstone := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: d4Deadline}
+			clock := hlc.Timestamp{WallNs: 2}
+			key := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "clocked"}
+			zero := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "clockless"}
+			err = db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(
+					rows.PutVertex(w, gen, key.Key, graphstore.Vertex[string]{Value: "kept", Expiration: ttl, HLC: clock}),
+					rows.PutVertex(w, gen, zero.Key, graphstore.Vertex[string]{Value: "unclocked", Expiration: ttl}),
+					rows.PutFloor(w, gen, key, tombstone),
+					rows.PutFloor(w, gen, zero, tombstone),
+				)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			restore := func(db *graphstore.DB) *GraphCache[string, string] {
+				t.Helper()
+				c := NewGraphCacheWithStaging[string, string](0)
+				c.applicationClock = func() time.Time { return now }
+				view, err := db.Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(c.RestoreStorage(ctx, rows, view), view.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return c
+			}
+			c := restore(db)
+			pin, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := pin.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if _, _, present, cold := c.vertices.PeekResident(key.Key); !present || !cold || c.VertexHLCCount() != 0 {
+				t.Fatal("fixture did not recover the acknowledged Vertex without a resident clock")
+			}
+			before := c.CausalMetadataStats()
+			if before.VertexEntries != 2 || !before.OldestVertexRetentionDeadline.Equal(d4Deadline) {
+				t.Fatalf("initial causal stats = %+v", before)
+			}
+			checkBefore := func() {
+				t.Helper()
+				if got := c.CausalMetadataStats(); got != before {
+					t.Fatalf("rejected expiry changed causal stats: %+v → %+v", before, got)
+				}
+				if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+					got, found, err := rows.GetFloor(snap, gen, key)
+					if err != nil || !found || got != tombstone {
+						t.Fatalf("rejected expiry changed the same durable D4: %+v/%t/%v", got, found, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gate := func(commit func() error) error { return commit() }
+			now = d4Deadline.Add(-time.Nanosecond)
+			if mode == "online" {
+				if _, _, _, err := c.reclaimOnlineStorage(ctx, gate, now); err != nil {
+					t.Fatal(err)
+				}
+				checkBefore()
+				now = d4Deadline
+				cancelled, cancel := context.WithCancel(ctx)
+				abort := func(commit func() error) error {
+					cancel()
+					return commit()
+				}
+				if _, _, _, err := c.reclaimOnlineStorage(cancelled, abort, now); !errors.Is(err, context.Canceled) {
+					t.Fatalf("expiry writer cancellation = %v", err)
+				}
+				checkBefore()
+				if _, _, _, err := c.reclaimOnlineStorage(ctx, gate, now); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, _, _, err := c.flushWatchTick(ctx, now); err != nil {
+					t.Fatal(err)
+				}
+				checkBefore()
+				now = d4Deadline
+				c.flushAt(now)
+				checkBefore()
+				if err := c.flushStorage(ctx, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			now = d4Deadline.Add(-time.Second)
+			after := c.CausalMetadataStats()
+			if after.VertexEntries != 1 || !after.OldestVertexRetentionDeadline.IsZero() ||
+				after.VertexEntriesHighWater != before.VertexEntriesHighWater || c.VertexHLCCount() != 0 {
+				t.Fatalf("expiry removed the surviving cold causal membership: %+v", after)
+			}
+			if old, found, err := rows.GetFloor(pin.Snapshot, pin.Generation, key); err != nil || !found || old != tombstone {
+				t.Fatalf("prior pin lost original D4: %+v/%t/%v", old, found, err)
+			}
+			if err := pin.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopenedDB, err := graphstore.OpenExisting(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := reopenedDB.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			reopened := restore(reopenedDB)
+			got := reopened.CausalMetadataStats()
+			if got.VertexEntries != after.VertexEntries || got.VertexEstimatedBytes != after.VertexEstimatedBytes ||
+				!got.OldestVertexRetentionDeadline.IsZero() || len(reopened.vertexTombstones) != 0 ||
+				reopened.VertexHLCCount() != 0 {
+				t.Fatalf("clock rollback and reopen changed membership: serving %+v, reopened %+v", after, got)
+			}
+			if err := reopenedDB.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				meta, found, err := rows.GetVertexMetadata(snap, gen, key.Key)
+				if err != nil || !found || meta.HLC != clock || !meta.Expiration.Equal(ttl) {
+					t.Fatalf("reopened cold clock = %+v/%t/%v", meta, found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if value, found, err := reopened.vertices.GetAtChecked(key.Key, now); err != nil || !found || value != "kept" {
+				t.Fatalf("surviving Vertex after restart = %q/%t/%v", value, found, err)
 			}
 		})
 	}

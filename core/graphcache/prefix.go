@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/anaregdesign/lantern/core/hlc"
 )
 
 // PrefixScanResult describes a successful prefix scan.
@@ -213,15 +215,24 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 		return nil, nil
 	}
 	var victims []S
-	if c.storedPrefixDeleteEnabledLocked(stored) {
+	var before map[S]storedVertexBefore
+	var storedPlan storedPrefixDeletePlan[S]
+	useStorage := c.storedPrefixDeleteEnabledLocked(stored)
+	if useStorage {
 		var err error
-		victims, _, err = c.storedPrefixDeleteVictimsLocked(ctx, prefix, limit, nil)
+		storedPlan, err = c.storedPrefixDeleteVictimsLocked(ctx, prefix, limit, nil)
 		if err != nil {
 			return nil, err
 		}
+		victims = storedPlan.keys
 	} else {
 		victims = c.cachedPrefixDeleteVictimsLocked(ctx, prefix, limit)
 		if err := c.StorageError(); err != nil {
+			return nil, err
+		}
+		var err error
+		before, err = c.appliedVertexPreimagesLocked(ctx, victims)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -246,9 +257,13 @@ func (c *GraphCache[S, T]) deleteByPrefixKeys(ctx context.Context, prefix string
 	// Prefix enumeration only discovers live identities; clear causal state
 	// for those exact victims in no-tombstone mode. Barrier-only identities
 	// are intentionally undiscoverable here and require exact Delete.
-	for _, key := range victims {
+	for i, key := range victims {
+		coldClock := before[key].coldClocked
+		if useStorage {
+			coldClock = storedPlan.coldClocked[i]
+		}
+		c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, coldClock)
 		c.clearVertexCausalBarrierLocked(key)
-		c.clearVertexHLCLocked(key)
 	}
 	c.rebuildIncompleteSearchLocked()
 	return victims, nil

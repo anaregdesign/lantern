@@ -10,6 +10,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
+	"github.com/anaregdesign/tarp"
 )
 
 func assertTransactionPanics(t *testing.T, operation func()) {
@@ -129,4 +130,52 @@ func putTestResetEdge[K comparable, V any](rows *graphstore.Rows[K, V], batch gr
 		return err
 	}
 	return rows.ReplaceSource(batch, gen, key, graphstore.SourceID{}, nil, &reset)
+}
+
+func newColdSnapshotTestGraph(t *testing.T) (*GraphCache[string, string], SnapshotVertex[string, string], SnapshotVertex[string, string]) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiration := time.Now().UTC().Truncate(time.Millisecond).Add(time.Hour)
+	cold := SnapshotVertex[string, string]{Key: "visible:cold", Value: "durable", Expiration: expiration, HLC: hlc.Timestamp{WallNs: 10}}
+	warm := SnapshotVertex[string, string]{Key: "visible:warm", Value: "pending", HLC: hlc.Timestamp{WallNs: 20}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+		if err := rows.PutVertex(batch, gen, cold.Key, graphstore.Vertex[string]{Value: cold.Value, Expiration: cold.Expiration, HLC: cold.HLC}); err != nil {
+			return err
+		}
+		return rows.PutVertex(batch, gen, "hidden:cold", graphstore.Vertex[string]{Value: "hidden", HLC: cold.HLC})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := view.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	graph := NewGraphCacheWithStaging[string, string](0)
+	EnablePrefixIndex(graph)
+	if err := graph.RestoreStorage(ctx, rows, view); err != nil {
+		t.Fatal(err)
+	}
+	delete(graph.vertexHLC, cold.Key)
+	if !graph.PutVertexWithExpirationHLC(warm.Key, warm.Value, warm.Expiration, warm.HLC) {
+		t.Fatal("failed to install applied warm Vertex")
+	}
+	return graph, cold, warm
 }

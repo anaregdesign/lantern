@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"iter"
 	"sync"
@@ -39,16 +40,53 @@ func (g *Generation) PinBase(ctx context.Context) (*ReadView, error) {
 	db := g.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if db.staging != g {
-		return nil, ErrGenerationClosed
-	}
-	if db.head.revision != g.baseRevision {
-		return nil, ErrGenerationChanged
+	if err := g.checkBaseLocked(); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return db.Read()
+}
+
+func (g *Generation) checkBaseLocked() error {
+	if g.db.staging != g {
+		return ErrGenerationClosed
+	}
+	if g.db.head.revision != g.baseRevision {
+		return ErrGenerationChanged
+	}
+	return nil
+}
+
+// InspectBase lends the reserved active revision and staged rows from one
+// physical Snapshot. Both are valid only during inspect. The owner finishes
+// staging before inspection. No writer gate is held during the callback, and
+// a successful callback still fails if the reserved revision has drifted.
+// Publish independently rechecks the revision at cutover.
+func (g *Generation) InspectBase(ctx context.Context, inspect func(active *ReadView, staged GenerationRows) error) (err error) {
+	active, err := g.PinBase(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := active.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	if err := inspect(active, g.stagedRows(active)); err != nil {
+		return err
+	}
+	g.db.mu.Lock()
+	defer g.db.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return g.checkBaseLocked()
+}
+
+func (g *Generation) stagedRows(active *ReadView) GenerationRows {
+	return GenerationRows{&generationCut{snapshot: active.rows.snapshot, generation: g.id, hidden: true}}
 }
 
 // Inspect pins active and hidden rows at the same physical cut. It releases the
@@ -71,8 +109,7 @@ func (g *Generation) Inspect(ctx context.Context, inspect func(active, staged Ge
 		return err
 	}
 	defer func() { _ = active.Close() }()
-	staged := GenerationRows{&generationCut{snapshot: active.rows.snapshot, generation: g.id, hidden: true}}
-	if err := inspect(active.Rows(), staged); err != nil {
+	if err := inspect(active.Rows(), g.stagedRows(active)); err != nil {
 		return err
 	}
 	return ctx.Err()
@@ -272,11 +309,16 @@ func (v GenerationRows) compareGraphRecords(ctx context.Context, other Generatio
 			return false, err
 		}
 	}
-	want := 0
-	if inserts != nil {
-		want = inserts.count
+	if more {
+		return false, ctx.Err()
 	}
-	return !more && inserted == want, ctx.Err()
+	if inserts == nil {
+		return true, ctx.Err()
+	}
+	if inserts.complete != nil {
+		return inserts.complete(), ctx.Err()
+	}
+	return inserted == inserts.count, ctx.Err()
 }
 
 // VerifyGraphMetadata checks the generation builder's projection completion

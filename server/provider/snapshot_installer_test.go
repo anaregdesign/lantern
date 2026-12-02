@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"os"
@@ -8,10 +9,17 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/query"
+	"google.golang.org/protobuf/proto"
 )
 
 func certifiedSnapshotInstallerRuntime(
@@ -200,5 +208,212 @@ func TestSnapshotInstallerSelectionRequiresConfiguredGraphHASpool(t *testing.T) 
 		CacheConfig{CacheSettings: CacheSettings{DataDir: t.TempDir(), TTL: time.Hour}}, SearchConfig{}, runtime, primary, nil, certified)
 	if err != nil || selected == nil || selected.selected() == nil {
 		t.Fatalf("explicit private graph Snapshot spool was not admitted: %v", err)
+	}
+}
+
+type providerReceiptSnapshotStream struct {
+	frames []*pb.SnapshotResponse
+	index  int
+}
+
+func (s *providerReceiptSnapshotStream) Send(frame *pb.SnapshotResponse) error {
+	s.frames = append(s.frames, proto.CloneOf(frame))
+	return nil
+}
+
+func (s *providerReceiptSnapshotStream) Receive() bool {
+	s.index++
+	return s.index <= len(s.frames)
+}
+
+func (s *providerReceiptSnapshotStream) Msg() *pb.SnapshotResponse { return s.frames[s.index-1] }
+
+func (*providerReceiptSnapshotStream) Err() error { return nil }
+
+func TestSnapshotInstallerSelectionReceiptWithProductionDiskSearch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	const namespace, key = "namespaced-v1", "data:key"
+	const prior, updated = "amaranth", "bulb"
+	settings, err := NewConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	searchConfig := settings.Search
+	searchConfig.Enabled = true
+	receipts := validReceiptProviderConfig(ReceiptModeFresh)
+	open := func(node hlc.NodeID) (*dataruntime.ServingRuntime, *dataruntime.Executor, CacheConfig, runtimeCertified) {
+		t.Helper()
+		cache := CacheConfig{
+			CacheSettings:   CacheSettings{DataDir: t.TempDir(), TTL: time.Hour},
+			namespaceFormat: namespace,
+		}
+		rt, cleanup, err := NewServingRuntime(receipts, cache, searchConfig, MutationLogConfig{Capacity: 8, SubscriberBuffer: 2},
+			ReplicationConfig{NodeID: node, nodeIDExplicit: true}, backup.Config{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cleanup)
+		limits := query.DefaultLimits()
+		limits.Enabled = true
+		primary := rt.Executor().WithTombstoneTTL(time.Hour).WithSearchLimits(limits)
+		replication := rt.Replication()
+		certified, err := NewRuntimeCertified(rt, primary, replication, NetConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.CertifyReceiptBackup(primary, replication); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.ActivatePublicReceipts(primary, replication); err != nil {
+			t.Fatal(err)
+		}
+		return rt, primary, cache, certified
+	}
+	sourceID, targetID := hlc.NodeID{0x61}, hlc.NodeID{0x62}
+	source, sender, _, _ := open(sourceID)
+	target, receiver, cache, certified := open(targetID)
+	selection, err := NewSnapshotInstallerSelection(receipts, GraphSnapshotSpoolConfig{}, PeerPlaneConfig{}, cache,
+		searchConfig, target, receiver, slog.New(slog.NewTextHandler(io.Discard, nil)), certified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability := func(primary *dataruntime.Executor) *pb.GetReceiptCapabilityResponse {
+		t.Helper()
+		result, err := primary.GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
+		if err != nil || !result.GetEnabled() {
+			t.Fatalf("durable receipt capability = %v/%v", result, err)
+		}
+		return result
+	}
+	search := func(primary *dataruntime.Executor, term string, found bool) {
+		t.Helper()
+		probe, stop := context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			result, err := primary.SearchVertices(probe, &pb.SearchVerticesRequest{
+				Query: term, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+				Options: &pb.SearchOptions{MatchMode: pb.MatchMode_MATCH_MODE_ALL},
+			})
+			if err == nil {
+				hits := result.GetHits()
+				if len(hits) == 0 && !found {
+					return
+				}
+				if len(hits) != 1 || !found || hits[0].GetKey() != key || hits[0].GetVertex().GetString_() != term {
+					t.Fatalf("selected Search cut for %q = %v, expected found %t", term, hits, found)
+				}
+				return
+			}
+			if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("search %q: %v", term, err)
+			}
+			select {
+			case <-probe.Done():
+				t.Fatalf("disk Search did not bind the selected generation for %q: %v", term, err)
+			case <-tick.C:
+			}
+		}
+	}
+	put := func(text string, receipt *pb.MutationReceiptContext) {
+		t.Helper()
+		result, err := sender.PutVertex(ctx, &pb.PutVertexRequest{
+			Vertex:         &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: text}},
+			ReceiptContext: receipt,
+		})
+		if err != nil || result.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("Put %q = %v/%v", text, result, err)
+		}
+	}
+	install := func(seq uint64) {
+		t.Helper()
+		stream := new(providerReceiptSnapshotStream)
+		if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+			NamespaceFormat: namespace, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+		}, stream); err != nil {
+			t.Fatal(err)
+		}
+		result, err := selection.selected().Install(ctx, stream)
+		if err != nil || result.Graph.Vertices != 1 || result.Header.GetCutoffLocalSeq() != seq ||
+			receiver.LocalSeq(sourceID) != seq {
+			t.Fatalf("native provider receipt selection = %+v/%v, receiver seq %d", result, err, receiver.LocalSeq(sourceID))
+		}
+	}
+	search(sender, prior, false)
+	put(prior, nil)
+	install(1)
+	search(receiver, prior, true)
+	searchGeneration := func() uint64 {
+		t.Helper()
+		status, err := receiver.GetServerStatus(ctx, &pb.GetServerStatusRequest{})
+		index := status.GetSearch().GetIndexStats()
+		if err != nil || index.GetHealth() != pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_HEALTHY ||
+			index.GetGeneration() == 0 || index.GetDocuments() != 1 {
+			t.Fatalf("selected disk Search status = %v/%v", index, err)
+		}
+		return index.GetGeneration()
+	}
+	oldSearchGeneration := searchGeneration()
+	oldEndpoint := capability(receiver).GetEndpoint()
+	pinned, err := target.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := pinned.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	updating := capability(sender)
+	id, err := mutationreceipt.NewID(receipts.Epoch, time.UnixMilli(int64(updating.GetServerNowUnixMs())), [24]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := [16]byte{1}
+	put(updated, &pb.MutationReceiptContext{
+		Endpoint: updating.GetEndpoint(), OperationIds: [][]byte{id.Bytes()}, LogicalCallId: group[:],
+	})
+	status := func(primary *dataruntime.Executor) *pb.ReceiptStatus {
+		t.Helper()
+		result, err := primary.GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{OperationId: id.Bytes()})
+		if err != nil || result.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED {
+			t.Fatalf("receipt after durable put = %v/%v", result, err)
+		}
+		return result.GetStatus()
+	}
+	want := status(sender)
+	search(sender, updated, true)
+	search(sender, prior, false)
+	install(2)
+	if got := status(receiver); !proto.Equal(want, got) {
+		t.Fatalf("selected receipt = %v, want %v", got, want)
+	}
+	if endpoint := capability(receiver).GetEndpoint(); proto.Equal(endpoint, oldEndpoint) {
+		t.Fatal("native receipt selection did not rotate the endpoint")
+	}
+	if err := target.GraphStore().WithReadView(func(current *graphstore.ReadView) error {
+		if current.Generation == pinned.Generation {
+			t.Fatal("native receipt selection did not advance the graph generation")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	search(receiver, updated, true)
+	search(receiver, prior, false)
+	if got := searchGeneration(); got <= oldSearchGeneration {
+		t.Fatalf("disk Search did not select a new base: %d → %d", oldSearchGeneration, got)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old, found, err := rows.GetVertex(pinned.Snapshot, pinned.Generation, key); err != nil || !found || old.Value.GetString_() != prior {
+		t.Fatalf("old graph pin changed after selection: %+v/%t/%v", old, found, err)
+	}
+	if got := target.GraphCache().SearchIndexMemoryStats(); got.Documents != 0 || got.Postings != 0 {
+		t.Fatalf("native receipt selection allocated RAM Search postings: %+v", got)
 	}
 }

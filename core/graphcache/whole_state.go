@@ -14,10 +14,11 @@ import (
 // pointer stays stable for long-lived readers. The caller must defer Abort
 // immediately and finish the stage exactly once.
 type WholeStateInstall[S comparable, T any] struct {
-	cache             *GraphCache[S, T]
-	previous          graphCacheWholeState[S, T]
-	equivalentStorage bool
-	closed            bool
+	cache                  *GraphCache[S, T]
+	previous               graphCacheWholeState[S, T]
+	reuseStorageProjection bool
+	finishSourceFolds      func(bool)
+	closed                 bool
 }
 
 type graphCacheWholeState[S comparable, T any] struct {
@@ -76,10 +77,36 @@ func (c *GraphCache[S, T]) BeginWholeStateInstall(candidate *GraphCache[S, T]) (
 // the reserved active cut and proved the hidden Graph rows exactly equal.
 // The candidate supplies the same policy check as a normal replacement.
 func (c *GraphCache[S, T]) BeginEquivalentStorageGenerationInstall(candidate *GraphCache[S, T], base *ColdVertexSnapshotBase) (*WholeStateInstall[S, T], error) {
-	if base == nil || !base.reuseDescriptors {
-		return nil, errors.New("graphcache: missing certified equivalent storage base")
+	return c.beginReusedStorageGenerationInstall(candidate, base, nil)
+}
+
+// BeginStorageGenerationInstallWithSourceAppends holds the certified cold
+// projection and the affected folds until the durable selector succeeds.
+func (c *GraphCache[S, T]) BeginStorageGenerationInstallWithSourceAppends(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, appends *SnapshotAddedSourceReuse[S, T],
+) (*WholeStateInstall[S, T], error) {
+	if appends == nil {
+		return nil, errors.New("graphcache: missing certified Source appends")
 	}
-	return c.beginWholeStateInstall(candidate, base)
+	return c.beginReusedStorageGenerationInstall(candidate, base, appends)
+}
+
+func (c *GraphCache[S, T]) beginReusedStorageGenerationInstall(
+	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, appends *SnapshotAddedSourceReuse[S, T],
+) (*WholeStateInstall[S, T], error) {
+	if base == nil || !base.reuseDescriptors {
+		return nil, errors.New("graphcache: missing certified storage projection base")
+	}
+	stage, err := c.beginWholeStateInstall(candidate, base)
+	if err != nil || appends == nil {
+		return stage, err
+	}
+	stage.finishSourceFolds, err = appends.beginLocked(c)
+	if err != nil {
+		stage.Abort()
+		return nil, err
+	}
+	return stage, nil
 }
 
 func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], equivalent *ColdVertexSnapshotBase) (*WholeStateInstall[S, T], error) {
@@ -124,7 +151,7 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 		return nil, err
 	}
 	if equivalent != nil {
-		return &WholeStateInstall[S, T]{cache: c, equivalentStorage: true}, nil
+		return &WholeStateInstall[S, T]{cache: c, reuseStorageProjection: true}, nil
 	}
 	previous := c.wholeStateLocked()
 	next.vertexHLCHighWater = max(next.vertexHLCHighWater, previous.vertexHLCHighWater)
@@ -229,6 +256,11 @@ func (s *WholeStateInstall[S, T]) Commit() {
 	if s == nil || s.closed {
 		return
 	}
+	if s.finishSourceFolds != nil {
+		// Source appends can only be released by a durable selector.
+		s.Abort()
+		return
+	}
 	// The incremental sweep names dictionary IDs from the previous graph.
 	s.cache.gcSweepPlan = nil
 	s.cache.gcSweepPos = 0
@@ -245,9 +277,14 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 	if s == nil || s.closed {
 		return
 	}
-	if s.equivalentStorage {
+	if s.finishSourceFolds != nil {
+		s.finishSourceFolds(true)
+		s.finishSourceFolds = nil
+	}
+	if s.reuseStorageProjection {
 		s.cache.resetStorageGenerationMaintenanceLocked()
-	} else {
+	} else if s.cache.storage != nil {
+		s.cache.vertexHLCHighWater = max(s.cache.vertexHLCHighWater, len(s.previous.vertexHLC))
 		s.cache.storageGenerationPublishedLocked()
 	}
 	s.Commit()
@@ -259,7 +296,11 @@ func (s *WholeStateInstall[S, T]) Abort() {
 	if s == nil || s.closed {
 		return
 	}
-	if !s.equivalentStorage {
+	if s.finishSourceFolds != nil {
+		s.finishSourceFolds(false)
+		s.finishSourceFolds = nil
+	}
+	if !s.reuseStorageProjection {
 		s.cache.installWholeStateLocked(s.previous)
 	}
 	s.closed = true

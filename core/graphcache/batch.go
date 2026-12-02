@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"time"
@@ -342,6 +343,19 @@ func (c *GraphCache[S, T]) putVerticesWithExpiration(items []VertexItem[S, T], o
 				unlock()
 				return err
 			}
+		}
+		if c.storage != nil {
+			clocks, err := c.coldVertexClocksLocked(vertexItemKeys(items), nil)
+			if err != nil {
+				if c.searchIndex != nil {
+					c.searchCommitMu.Unlock()
+				}
+				unlock()
+				return err
+			}
+			c.retainColdVertexClocksLocked(clocks)
+		}
+		if c.searchIndex != nil {
 			c.searchIndex.IndexManyPreparedValidatedAt(indexItems, applicationTime)
 		}
 		for i := range items {
@@ -427,6 +441,9 @@ func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], 
 			return nil, nil, search.ErrIndexIncomplete
 		}
 		before, err := readBefore.read()
+		if readBefore == nil && c.storage != nil {
+			before, err = c.appliedVertexPreimagesLocked(context.Background(), vertexItemKeys(items))
+		}
 		if err != nil {
 			unlock()
 			return nil, nil, err
@@ -497,17 +514,32 @@ func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], 
 				unlock()
 				return nil, nil, err
 			}
+		}
+		if !useHLC && c.storage != nil {
+			clocks, err := c.coldVertexClocksLocked(vertexKeysAt(items, finalApplied), nil)
+			if err != nil {
+				if c.searchIndex != nil {
+					c.searchCommitMu.Unlock()
+				}
+				unlock()
+				return nil, nil, err
+			}
+			c.retainColdVertexClocksLocked(clocks)
+		}
+		if c.searchIndex != nil {
 			c.searchIndex.IndexManyPreparedValidatedAt(indexItems, applicationTime)
 		}
 		for _, i := range finalApplied {
 			item := items[i]
 			stored := c.putLocalVertexLockedAtMode(item.Key, item.Value, item.Expiration, applicationTime, false)
 			if useHLC {
+				coldClock := takeStoredVertexClock(before, item.Key)
 				if stored {
-					c.recordVertexHLCLocked(item.Key, ts)
+					c.recordVertexHLCWithKnownClockLocked(item.Key, ts, coldClock)
 					c.clearVertexCausalBarrierLocked(item.Key)
 				} else {
-					c.applyVertexCausalBarrierLocked(item.Key, ts)
+					c.recordVertexCausalBarrierWithIdentityLocked(item.Key, ts, coldClock)
+					c.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClock)
 				}
 				c.clearVertexTombstoneLocked(item.Key)
 			}
@@ -696,23 +728,33 @@ func (c *GraphCache[S, T]) putEdgesWithExpiration(items []EdgeItem[S], outcomes 
 // search postings) are removed in one pass so a
 // large delete pays one acquisition per index instead of one per key (#738).
 func (c *GraphCache[S, T]) DeleteVertices(keys []S) int {
-	n, _ := c.deleteVertices(keys, false)
+	n, _, _ := c.deleteVertices(context.Background(), keys, false)
 	return n
 }
 
 // DeleteVerticesOutcomes preserves request order and reports the exact
 // per-item observation made under the same batch lock as DeleteVertices.
 func (c *GraphCache[S, T]) DeleteVerticesOutcomes(keys []S) DeleteOutcomes {
-	_, outcomes := c.deleteVertices(keys, true)
+	outcomes, _ := c.DeleteVerticesOutcomesContext(context.Background(), keys)
 	return outcomes
 }
 
-func (c *GraphCache[S, T]) deleteVertices(keys []S, withOutcomes bool) (int, DeleteOutcomes) {
+// DeleteVerticesOutcomesContext propagates a failed durable preimage read
+// before removing any slots.
+func (c *GraphCache[S, T]) DeleteVerticesOutcomesContext(ctx context.Context, keys []S) (DeleteOutcomes, error) {
+	_, outcomes, err := c.deleteVertices(ctx, keys, true)
+	return outcomes, err
+}
+
+func (c *GraphCache[S, T]) deleteVertices(ctx context.Context, keys []S, withOutcomes bool) (int, DeleteOutcomes, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
 	if len(keys) == 0 {
 		if withOutcomes {
-			return 0, DeleteOutcomes{}
+			return 0, DeleteOutcomes{}, nil
 		}
-		return 0, nil
+		return 0, nil, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -720,13 +762,18 @@ func (c *GraphCache[S, T]) deleteVertices(keys []S, withOutcomes bool) (int, Del
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
+	before, err := c.appliedVertexPreimagesLocked(ctx, keys)
+	if err != nil {
+		return 0, nil, err
+	}
 	n, outcomes := c.deleteVerticesLocked(keys, withOutcomes)
 	for _, key := range keys {
+		c.recordVertexHLCWithKnownClockLocked(key, hlc.Timestamp{}, before[key].coldClocked)
 		c.clearVertexCausalBarrierLocked(key)
-		c.clearVertexHLCLocked(key)
+		delete(before, key)
 	}
 	c.rebuildIncompleteSearchLocked()
-	return n, outcomes
+	return n, outcomes, nil
 }
 
 // DeleteEdges removes every supplied edge under a single write lock and
@@ -849,7 +896,7 @@ func (c *GraphCache[S, T]) ApplyReplicatedLiveVertexPut(item VertexItem[S, T], t
 	return outcomes[0], err
 }
 
-func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T], ts hlc.Timestamp, mode vertexPutHLCMode, outcomes []PutOutcome, readBefore vertexPreimageReader[S], admission *WriteAdmission, authorizeFinal func([]int) error) (rejected int, err error) {
+func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T], ts hlc.Timestamp, mode vertexPutHLCMode, outcomes []PutOutcome, readBefore vertexPreimageReader[S], admission *WriteAdmission, authorizeFinal func([]int, map[S]storedVertexBefore) error) (rejected int, err error) {
 	if len(items) == 0 {
 		return 0, nil
 	}
@@ -863,6 +910,9 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 			continue
 		}
 		before, err := readBefore.read()
+		if readBefore == nil && c.storage != nil {
+			before, err = c.appliedVertexPreimagesLocked(context.Background(), vertexItemKeys(items))
+		}
 		if err != nil {
 			c.mu.Unlock()
 			return 0, err
@@ -924,7 +974,7 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 			}
 		}
 		if authorizeFinal != nil && len(final) != 0 {
-			if err := authorizeFinal(final); err != nil {
+			if err := authorizeFinal(final, before); err != nil {
 				if c.searchIndex != nil {
 					c.searchCommitMu.Unlock()
 				}
@@ -954,14 +1004,15 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 		}
 		for _, i := range accepted {
 			item := items[i]
+			coldClocked := takeStoredVertexClock(before, item.Key)
 			if vertexItemLiveAt(item, applicationTime) {
 				c.upsertVertexStorageLocked(item.Key, item.Value, item.Expiration)
-				c.recordVertexHLCLocked(item.Key, ts)
+				c.recordVertexHLCWithKnownClockLocked(item.Key, ts, coldClocked)
 				c.clearVertexCausalBarrierLocked(item.Key)
 			} else {
 				c.deleteVertexStoragePreindexedLocked(item.Key)
-				c.recordVertexCausalBarrierLocked(item.Key, ts)
-				c.clearVertexHLCLocked(item.Key)
+				c.recordVertexCausalBarrierWithIdentityLocked(item.Key, ts, coldClocked)
+				c.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClocked)
 			}
 			c.clearVertexTombstoneLocked(item.Key)
 		}

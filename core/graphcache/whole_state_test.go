@@ -58,6 +58,9 @@ func TestWholeStateInstallCommitAbortAndSearchRebuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	stage.Commit()
+	if live.VertexHLCCount() != 1 {
+		t.Fatal("in-memory replacement lost its resident Vertex clock")
+	}
 	if _, ok := live.GetVertex("old"); ok {
 		t.Fatal("commit retained replaced vertex")
 	}
@@ -392,5 +395,273 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 	}
 	if row := edges[0].Contributions[0]; row.Weight != 7 || !row.Expiration.Equal(expiry) || row.HLC != stamp {
 		t.Fatalf("equivalent generation Source = %+v", row)
+	}
+}
+
+func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "v", Head: "v"}
+	oldID, newID := graphstore.SourceID{ContribID: [24]byte{1}}, graphstore.SourceID{ContribID: [24]byte{2}}
+	oldSource := graphstore.Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 3}
+	newSource := graphstore.Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 7}
+	seed := func(gen uint64, w graphstore.Writer) error {
+		if err := rows.PutVertex(w, gen, "v", graphstore.Vertex[string]{Value: "kept"}); err != nil {
+			return err
+		}
+		if err := rows.PutEdge(w, gen, key, graphstore.Edge{}); err != nil {
+			return err
+		}
+		if err := rows.ReplaceSource(w, gen, key, oldID, nil, &oldSource); err != nil {
+			return err
+		}
+		if err := rows.MarkIncomingEdgeIndex(w, gen); err != nil {
+			return err
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return seed(gen, w)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	live := NewGraphCacheWithStaging[string, string](time.Hour)
+	if err := live.RestoreStorage(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	configured := live.NewStorageSnapshotCandidate()
+	base, err := live.CertifyColdVertexSnapshotBase(ctx, rows, old)
+	if err != nil || !base.CanReuseDescriptors(old) {
+		t.Fatalf("could not certify old Graph: %v/%v", base, err)
+	}
+	bucket := live.edges.bucket("v", "v")
+	id, found := live.dict.lookup("v")
+	if bucket == nil || !found {
+		t.Fatal("old descriptor missing")
+	}
+	live.gcSweepPlan = []vertexID{id}
+
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		if err := seed(gen, w); err != nil {
+			return err
+		}
+		return rows.ReplaceSource(w, gen, key, newID, nil, &newSource)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var appended *SnapshotAddedSourceReuse[string, string]
+	if err := target.InspectBase(ctx, func(base *graphstore.ReadView, staged graphstore.GenerationRows) error {
+		counts, exact, err := rows.CompareGraphSourceAppends(ctx, staged, base.Rows())
+		if err != nil || !exact || counts[key] != 1 {
+			t.Fatalf("raw append proof = %v/%t/%v", counts, exact, err)
+		}
+		appended, err = live.PrepareSnapshotAddedSourceReuse(ctx, db, rows.Recovery(staged), counts, time.Now())
+		return err
+	}); err != nil || appended == nil {
+		t.Fatalf("Source fold proof = %v/%v", appended, err)
+	}
+
+	start := func() *WholeStateInstall[string, string] {
+		t.Helper()
+		stage, err := live.BeginStorageGenerationInstallWithSourceAppends(configured, base, appended)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stage
+	}
+	check := func(want float32, selected bool) {
+		t.Helper()
+		if got, live := live.GetWeight("v", "v"); !live || got != want {
+			t.Fatalf("serving Edge fold = %v/%t, want %v/true", got, live, want)
+		}
+		if live.edges.bucket("v", "v") != bucket || (live.gcSweepPlan == nil) != selected {
+			t.Fatal("Source append replaced the old descriptor or reset GC at the wrong cut")
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, newID)
+			if err != nil || found != selected || (found && got != newSource) {
+				t.Fatalf("selected raw Source = %+v/%t/%v, expected selection %t", got, found, err, selected)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, found, err := rows.GetSource(old.Snapshot, old.Generation, key, newID); found || err != nil {
+			t.Fatalf("old pin observed the new Source: %t/%v", found, err)
+		}
+	}
+
+	stage := start()
+	defer stage.Abort()
+	stage.Commit()
+	check(3, false)
+
+	refused := errors.New("test: reject Source append selector")
+	stage = start()
+	defer stage.Abort()
+	err = target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return refused })
+	stage.Abort()
+	if !errors.Is(err, refused) {
+		t.Fatalf("expected definite selector refusal, got %v", err)
+	}
+	check(3, false)
+
+	stage = start()
+	defer stage.Abort()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	stage.CommitStorageGeneration()
+	check(10, true)
+}
+
+func TestWholeStateInstallElidesWarmClocksOnlyAfterDurableSelection(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	deadline := now.Add(time.Hour)
+	oldStamp, newStamp := hlc.Timestamp{WallNs: 10}, hlc.Timestamp{WallNs: 20}
+	newCache := func() *GraphCache[string, string] {
+		c := NewGraphCacheWithStaging[string, string](0)
+		c.applicationClock = func() time.Time { return now }
+		return c
+	}
+	live := newCache()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return live.RestoreStorage(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldKeys := StorageKeys[string]{Vertices: []string{"old-1", "old-2", "old-3"}}
+	for _, key := range oldKeys.Vertices {
+		if !live.PutVertexWithExpirationHLC(key, key, deadline, oldStamp) {
+			t.Fatalf("failed to prepare old Vertex %q", key)
+		}
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return live.StoreRows(ctx, rows, snap, w, gen, oldKeys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := pin.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	oldStats := live.CausalMetadataStats()
+	candidate := newCache()
+	for _, key := range []string{"incoming", "control"} {
+		if !candidate.PutVertexWithExpirationHLC(key, key, deadline, newStamp) {
+			t.Fatalf("failed to prepare incoming Vertex %q", key)
+		}
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := candidate.WriteStorageGeneration(ctx, rows, target); err != nil {
+		t.Fatal(err)
+	}
+
+	begin := func() *WholeStateInstall[string, string] {
+		t.Helper()
+		stage, err := live.BeginWholeStateInstall(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(stage.Abort)
+		if value, expires, found, cold := live.vertices.PeekResident("incoming"); !found || cold ||
+			value != "incoming" || !expires.Equal(deadline) || live.vertexHLC["incoming"] != newStamp {
+			t.Fatal("prepared selection changed the warm candidate before durability")
+		}
+		return stage
+	}
+	stage := begin()
+	refused := errors.New("test: refuse Vertex selection")
+	err = target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return refused })
+	stage.Abort()
+	if !errors.Is(err, refused) || live.VertexHLCCount() != 3 || live.VertexHLCHighWater() != 0 ||
+		live.CausalMetadataStats() != oldStats || candidate.VertexHLCCount() != 2 {
+		t.Fatalf("refused generation changed clocks, high-water, or causal usage: %v", err)
+	}
+	if value, _, found, cold := live.vertices.PeekResident("old-1"); !found || cold || value != "old-1" {
+		t.Fatal("refused generation changed the previous warm authority")
+	}
+	stage = begin()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	stage.CommitStorageGeneration()
+
+	if _, expires, found, cold := live.vertices.PeekResident("incoming"); !found || !cold || !expires.Equal(deadline) {
+		t.Fatal("selected Vertex did not become cold with its original TTL")
+	}
+	if live.vertexHLC != nil || live.VertexHLCHighWater() != 3 || live.CausalMetadataStats().VertexEntries != 2 {
+		t.Fatalf("selected map/high-water/usage = %v/%d/%+v", live.vertexHLC, live.VertexHLCHighWater(), live.CausalMetadataStats())
+	}
+	if value, found, err := live.ReadVertex("incoming"); err != nil || !found || value != "incoming" {
+		t.Fatalf("selected cold payload = %q/%t/%v", value, found, err)
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		v, found, err := rows.GetVertexMetadata(snap, gen, "incoming")
+		if err != nil || !found || v.HLC != newStamp || !v.Expiration.Equal(deadline) {
+			t.Fatalf("selected cold Vertex metadata = %+v/%t/%v", v, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if v, found, err := rows.GetVertex(pin.Snapshot, pin.Generation, "old-1"); err != nil || !found ||
+		v.Value != "old-1" || v.HLC != oldStamp {
+		t.Fatalf("old pin moved with Vertex elision: %+v/%t/%v", v, found, err)
 	}
 }

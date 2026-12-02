@@ -350,7 +350,7 @@ func (c *GraphCache[S, T]) putLocalVertexLockedAtMode(key S, value T, expiration
 
 // ensureVertexLocked auto-creates an endpoint vertex (used by edge writes)
 // without overwriting an existing value.
-func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time) {
+func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time, coldClock hlc.Timestamp) {
 	if c.vertices.HasAt(key, now) {
 		return
 	}
@@ -360,6 +360,7 @@ func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time) 
 		c.searchCommitMu.Lock()
 		defer c.searchCommitMu.Unlock()
 	}
+	c.retainColdVertexClockLocked(key, coldClock)
 	var value T
 	physicallyExisted := c.vertices.UpsertWithExpiration(key, value, expiration)
 	if !physicallyExisted && c.hasVertexDictionaryRefs() {
@@ -438,6 +439,11 @@ func (c *GraphCache[S, T]) PutVertexWithExpirationIfAbsent(key S, value T, expir
 	if c.vertices.Has(key) {
 		return false
 	}
+	clocks, err := c.coldVertexClocksLocked([]S{key}, nil)
+	if err != nil {
+		return false
+	}
+	c.retainColdVertexClocksLocked(clocks)
 	return c.putLocalVertexLocked(key, value, expiration)
 }
 
@@ -495,18 +501,7 @@ func (c *GraphCache[S, T]) AddEdgeWithExpirationContrib(tail, head S, w float32,
 
 // DeleteVertex removes the vertex (by key) and returns whether it was present.
 func (c *GraphCache[S, T]) DeleteVertex(key S) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.searchIndex != nil {
-		c.searchCommitMu.Lock()
-		defer c.searchCommitMu.Unlock()
-	}
-
-	deleted := c.deleteVertexLocked(key)
-	c.clearVertexCausalBarrierLocked(key)
-	c.clearVertexHLCLocked(key)
-	c.rebuildIncompleteSearchLocked()
-	return deleted
+	return c.DeleteVertices([]S{key}) != 0
 }
 
 // DeleteEdge removes the (tail, head) edge and returns whether it was present.
