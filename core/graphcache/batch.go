@@ -466,7 +466,7 @@ func (c *GraphCache[S, T]) putVerticesIfAbsentChecked(items []VertexItem[S, T], 
 			for _, index := range finalApplied {
 				keys = append(keys, items[index].Key)
 			}
-			if err := c.checkVertexCausalCapacityLocked(keys); err != nil {
+			if err := c.checkVertexCausalCapacityLocked(keys, before); err != nil {
 				if c.searchIndex != nil {
 					c.searchCommitMu.Unlock()
 				}
@@ -893,7 +893,7 @@ func (c *GraphCache[S, T]) putVerticesWithExpirationHLC(items []VertexItem[S, T]
 			return rejected, ErrReplicatedVertexPutExpired
 		}
 		if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxVertexEntries > 0 {
-			if err := c.checkVertexCausalCapacityLocked(vertexKeysAt(items, accepted)); err != nil {
+			if err := c.checkVertexCausalCapacityLocked(vertexKeysAt(items, accepted), before); err != nil {
 				if c.searchIndex != nil {
 					c.searchCommitMu.Unlock()
 				}

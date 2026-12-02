@@ -16,7 +16,18 @@ import (
 // postimage across segments. prepare may be called again on the same snapshot
 // if its writes exceed a single batch.
 // It must only stage rows and return the same postimage on each invocation.
-func (db *DB) UpdateRows(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error) (result error) {
+func (db *DB) UpdateRows(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error) error {
+	return db.UpdateRowsWithApplyWindow(ctx, prepare, nil)
+}
+
+// RowApplyWindow names the unchanged active preimage just before and after an
+// ordinary Tarp Apply attempt. The callback runs under the GraphStore writer
+// lock and must not acquire that lock. An oversized fallback has no window.
+type RowApplyWindow func(generation, revision uint64, active bool)
+
+// UpdateRowsWithApplyWindow has UpdateRows' publication semantics and exposes
+// its ordinary synchronous Apply window without acquiring another read pin.
+func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow) (result error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if err := db.available(); err != nil {
@@ -54,7 +65,7 @@ func (db *DB) UpdateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		return err
 	}
 	if !batch.oversized {
-		if err := db.commitRows(next, &batch.batch, batch.graphBytes); !exceedsBatchCapacity(err) {
+		if err := db.commitRowsWithApplyWindow(next, &batch.batch, batch.graphBytes, window); !exceedsBatchCapacity(err) {
 			return err
 		}
 	}
@@ -158,6 +169,15 @@ func exceedsBatchCapacity(err error) bool {
 	return ok && limit.Kind == tarp.BatchRecordBytesLimit
 }
 
+func (db *DB) commitRowsWithApplyWindow(next manifest, batch *tarp.WriteBatch, graphBytes uint64, window RowApplyWindow) error {
+	if window != nil {
+		generation, revision := db.head.active, db.head.revision
+		defer window(generation, revision, false)
+		window(generation, revision, true)
+	}
+	return db.commitRows(next, batch, graphBytes)
+}
+
 func (db *DB) commitRows(next manifest, batch *tarp.WriteBatch, graphBytes uint64) error {
 	if err := db.commit(next, batch); err != nil {
 		return err
@@ -199,7 +219,7 @@ func (db *DB) commitStagedRows(ctx context.Context, snap *tarp.Snapshot, next ma
 	if err != nil {
 		return err
 	}
-	db.head = next
+	db.setCommittedHead(next)
 	db.graphInput += graphBytes
 	return nil
 }

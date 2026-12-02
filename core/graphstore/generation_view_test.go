@@ -364,3 +364,128 @@ func TestGenerationRowsVerifyStagedGraphMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerationComparisonRequiresBothExactSourceInsertionRows(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	baseID := SourceID{ContribID: [24]byte{0x80}}
+	first, last := SourceID{ContribID: [24]byte{0x25}}, SourceID{ContribID: [24]byte{0x90}}
+	base := Source{HLC: hlc.Timestamp{WallNs: 30}, Weight: 8}
+	a, b := Source{HLC: hlc.Timestamp{WallNs: 10}, Weight: -8}, Source{HLC: hlc.Timestamp{WallNs: 40}, Weight: 3}
+	lookup := func(id [24]byte) (Source, bool) {
+		switch id {
+		case first.ContribID:
+			return a, true
+		case last.ContribID:
+			return b, true
+		default:
+			return Source{}, false
+		}
+	}
+	writeBase := func(gen uint64, w Writer) error {
+		return errors.Join(rows.PutEdge(w, gen, key, Edge{}), rows.MarkSourceOrder(w, gen),
+			rows.ReplaceSource(w, gen, key, baseID, nil, &base))
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error { return writeBase(gen, w) }); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"exact", "missing-primary", "missing-order", "wrong-value", "wrong-order", "wrong-edge", "header-change", "missing-base"} {
+		t.Run(name, func(t *testing.T) {
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				w.Put(append(ServicePrefix(gen), 1), []byte("still visited after mismatch"))
+				if err := writeBase(gen, w); err != nil {
+					return err
+				}
+				if err := rows.ReplaceSource(w, gen, key, first, nil, &a); err != nil {
+					return err
+				}
+				if err := rows.ReplaceSource(w, gen, key, last, nil, &b); err != nil {
+					return err
+				}
+				tuple, err := rows.sourceTuple(gen, sourceFamily, key, first)
+				if err != nil {
+					return err
+				}
+				primary, err := sourceTupleCodec.Encode(tuple)
+				if err != nil {
+					return err
+				}
+				order, err := tuple.orderKey(a.HLC)
+				if err != nil {
+					return err
+				}
+				switch name {
+				case "missing-primary":
+					w.Delete(primary)
+				case "missing-order":
+					w.Delete(order)
+				case "wrong-value":
+					value := a
+					value.Weight++
+					return rows.PutSource(w, gen, key, first, value)
+				case "wrong-order":
+					w.Delete(order)
+					wrong := a.HLC
+					wrong.Logical++
+					order, err = tuple.orderKey(wrong)
+					if err != nil {
+						return err
+					}
+					w.Put(order, nil)
+				case "wrong-edge":
+					other := EdgeKey[string]{Tail: key.Head, Head: key.Tail}
+					return rows.ReplaceSource(w, gen, other, first, nil, &a)
+				case "header-change":
+					return rows.UpdateEdge(w, gen, key, Edge{LastOrdinal: 1})
+				case "missing-base":
+					return rows.ReplaceSource(w, gen, key, baseID, &base, nil)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			inserts, err := rows.SourceInsertions(target.ID(), key, 2, lookup)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := target.Inspect(ctx, func(active, staged GenerationRows) error {
+				var direct, compared bytes.Buffer
+				write := func(to *bytes.Buffer, row tarp.Entry) {
+					to.Write(row.Key)
+					to.WriteByte(0)
+					to.Write(row.Value)
+				}
+				for row, err := range staged.Records(ctx) {
+					if err != nil {
+						return err
+					}
+					write(&direct, row)
+				}
+				equal, err := staged.VisitRecordsComparingGraphWithSourceInsertions(ctx, active, inserts, func(row tarp.Entry) {
+					write(&compared, row)
+				})
+				if err != nil || equal != (name == "exact") || !bytes.Equal(compared.Bytes(), direct.Bytes()) {
+					t.Fatalf("comparison = %t/%v, exact visitor = %t", equal, err, bytes.Equal(compared.Bytes(), direct.Bytes()))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -21,6 +22,7 @@ import (
 // Graph-first writes and SystemMetadata use their own publication ordering.
 type stagedPublication struct {
 	service       *Executor
+	applyWindow   graphstore.RowApplyWindow
 	attempted     bool
 	observe       func(context.Context, string)
 	local         bool
@@ -256,7 +258,7 @@ func (p *stagedPublication) commit(
 			if w != p.service.runtime.tarp || len(staged) != 1 || staged[0] == nil {
 				return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("staged graph publication requires the exact Tarp owner and rows")}
 			}
-			return p.service.runtime.tarp.write(entry, staged[0])
+			return p.service.runtime.tarp.writeWithApplyWindow(entry, staged[0], p.applyWindow)
 		}
 		_, err = p.service.log.CommitPrepared(op, ts, write, release)
 	} else {

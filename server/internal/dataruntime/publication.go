@@ -269,7 +269,12 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 	}
 	if initial != nil {
-		initial.allowDescriptorReuse = s.publicationFaultCount == 0
+		ownerFaults := s.publicationFaultCount
+		if s.snapshotInstallFaulted {
+			ownerFaults--
+		}
+		initial.allowDescriptorReuse = s.publicationFaultCount == 0 ||
+			initial.supersedesAdds && len(initial.pendingAdds) != 0 && ownerFaults == 1
 		if err := initial.begin(ctx, s.runtime.tarp.db, time.Now()); err != nil {
 			gate.Unlock()
 			s.snapshotReadCutMu.Unlock()

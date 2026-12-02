@@ -50,11 +50,11 @@ func TestTarpGenerationDigestWithGraphComparison(t *testing.T) {
 		}
 		var result [32]byte
 		if err := target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
-			want, plainEqual, err := tarpGenerationDigest(ctx, staged, previous, nil)
+			want, plainEqual, err := tarpGenerationDigest(ctx, staged, previous, nil, nil)
 			if err != nil || plainEqual {
 				t.Fatalf("plain digest = %x/%t/%v", want, plainEqual, err)
 			}
-			got, equal, err := tarpGenerationDigest(ctx, staged, previous, &active)
+			got, equal, err := tarpGenerationDigest(ctx, staged, previous, &active, nil)
 			if err != nil || equal != expectEqual || got != want {
 				t.Fatalf("digest with Graph comparison = %x/%t/%v, want %x/%t", got, equal, err, want, expectEqual)
 			}

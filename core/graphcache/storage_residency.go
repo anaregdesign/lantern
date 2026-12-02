@@ -161,6 +161,10 @@ func (c *GraphCache[S, T]) StorageGenerationPublished() {
 func (c *GraphCache[S, T]) EquivalentStorageGenerationPublished() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.resetStorageGenerationMaintenanceLocked()
+}
+
+func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
 	c.storage.pending = storageSweep[S]{}
 	c.storage.structuralCursor = storageStructuralCursor[S]{}
 	c.gcSweepPlan = nil

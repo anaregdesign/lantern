@@ -62,7 +62,7 @@ func (r graphRead) traversal(budget graphcache.PPRWorkBudget) *graphcache.Stored
 }
 
 func (s *Executor) withTraversal(ctx context.Context, weighting graphcache.EdgeWeighting, budget graphcache.PPRWorkBudget, cached func() error, stored func(*graphcache.StoredTraversal[*pb.Vertex]) error) error {
-	return s.withGraphRows(ctx, func(read graphRead) error {
+	return s.withPriorGraphRows(ctx, func(read graphRead) error {
 		if read.cut == nil {
 			return cached()
 		}
@@ -78,6 +78,54 @@ func (s *Executor) withTraversal(ctx context.Context, weighting graphcache.EdgeW
 // Snapshot-install checks. All liveness decisions share its operation time.
 func (s *Executor) withGraphRows(ctx context.Context, capture func(graphRead) error) error {
 	return s.withPublicGraphReadRetry(ctx, func() error { return s.captureGraphRows(ctx, capture) })
+}
+
+// Point reads and durable Illuminate can use a previously certified Tarp cut
+// during a fresh local Apply. Their RAM fallback and the other graph readers
+// keep the ordinary publication boundary.
+func (s *Executor) withPriorGraphRows(ctx context.Context, capture func(graphRead) error) error {
+	return s.withGraphReadRetry(ctx, func() error { return s.captureGraphRows(ctx, capture) }, capture)
+}
+
+// The caller holds the Snapshot read latch across this capture.
+func (s *Executor) capturePriorGraphRowsLocked(ctx context.Context, window *priorGraphReadWindow, attempt int, capture func(graphRead) error) (bool, error) {
+	if s.replicationCutMu.priorGraphRead.Load() != window {
+		return false, nil
+	}
+	rows, err := diskRows()
+	if err != nil {
+		return false, nil
+	}
+	cut, err := window.db.Read()
+	if err != nil {
+		return false, nil
+	}
+	defer cut.Close()
+	if cut.Generation != window.generation || cut.Revision != window.revision || s.replicationCutMu.priorGraphRead.Load() != window {
+		return false, nil
+	}
+	started := s.publicationCaptureStart()
+	err = s.captureGraphStorage(func() error {
+		if err := ctx.Err(); err != nil {
+			return ctxToConnect(err)
+		}
+		return capture(graphRead{cut: cut, rows: rows, now: time.Now(), scope: graphcache.AdmittedQueryView(ctx)})
+	})
+	_ = cut.Close()
+	finished := s.publicationCaptureStart()
+	if s.replicationCutMu.priorGraphRead.Load() == window && window.db.CommittedRevision() == window.revision && s.storageFault() == nil {
+		outcome := "prior_cut"
+		if err != nil {
+			outcome = "capture_error"
+		}
+		s.observePublicationRead(attempt, outcome, started, finished)
+		return true, err
+	}
+	if err != nil {
+		// Preserve fault priority without replaying a failed capture.
+		return true, s.withCommittedView(func() error { return err })
+	}
+	return false, nil
 }
 
 // The caller owns either a certified public read attempt or the publication

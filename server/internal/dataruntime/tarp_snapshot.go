@@ -202,6 +202,7 @@ type preparedTarpGraphSnapshot struct {
 	watermarks            *graphSnapshotWatermarks
 	graph                 *graphcache.GraphCache[string, *pb.Vertex]
 	reuseGraphDescriptors bool
+	coveredAddReuse       *graphcache.CoveredSnapshotAddReuse
 	pendingAdds           snapshotAddOwners
 	pendingAddsAt         time.Time
 }
@@ -243,11 +244,19 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		return nil, err
 	}
 	compareGraph := false
+	var coveredAddReuse *graphcache.CoveredSnapshotAddReuse
+	var insertions *graphstore.GraphSourceInsertions
 	if initial != nil {
 		var err error
-		compareGraph, err = initial.canReuseProjection(ctx)
+		compareGraph, coveredAddReuse, err = initial.canReuseProjection(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if coveredAddReuse != nil {
+			insertions, err = coveredAddReuse.SourceInsertions(target.ID())
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	s.replicationCutMu.RLock()
@@ -260,11 +269,14 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err := stageTarpOrigins(ctx, target, sortedOriginStates(origins)); err != nil {
 		return nil, err
 	}
-	base, err := s.runtime.tarp.inspectSnapshotGraph(ctx, target, compareGraph)
+	base, err := s.runtime.tarp.inspectSnapshotGraph(ctx, target, compareGraph, insertions)
 	if err != nil {
 		return nil, err
 	}
 	prepared := &preparedTarpGraphSnapshot{target: target, reuseGraphDescriptors: base.equalGraph}
+	if base.equalGraph {
+		prepared.coveredAddReuse = coveredAddReuse
+	}
 	if initial != nil {
 		if initial.graph == nil && !base.equalGraph {
 			initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()
@@ -293,12 +305,31 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
 	if prepared.reuseGraphDescriptors {
-		if s.publicationFaultCount != 1 || !s.snapshotInstallFaulted || s.receiptCommitFaulted {
+		wantFaults := 1
+		if prepared.coveredAddReuse != nil {
+			if len(prepared.pendingAdds) == 0 {
+				return publicationGapError()
+			}
+			wantFaults++
+		}
+		if s.publicationFaultCount != wantFaults || !s.snapshotInstallFaulted || s.receiptCommitFaulted {
 			return publicationGapError()
 		}
 		if err := s.storageFault(); err != nil {
 			return err
 		}
+	}
+	var finishCoveredAddReuse func(bool)
+	if prepared.coveredAddReuse != nil {
+		var err error
+		finishCoveredAddReuse, err = prepared.coveredAddReuse.Begin()
+		if errors.Is(err, graphstore.ErrGenerationChanged) {
+			return publicationGapError()
+		}
+		if err != nil {
+			return err
+		}
+		defer finishCoveredAddReuse(false)
 	}
 	var graphStage *graphcache.WholeStateInstall[string, *pb.Vertex]
 	if prepared.graph != nil {
@@ -349,6 +380,9 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		if graphStage != nil {
 			graphStage.CommitStorageGeneration()
 		}
+		if finishCoveredAddReuse != nil {
+			finishCoveredAddReuse(true)
+		}
 		s.origins.installSnapshotCut(prepared.origins)
 		if prepared.watermarks != nil {
 			for _, cutoff := range prepared.watermarks.cutoffs {
@@ -361,7 +395,7 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		}
 		clockStage.Commit()
 	})
-	if err == nil && graphStage == nil {
+	if err == nil && graphStage == nil && finishCoveredAddReuse == nil {
 		if prepared.reuseGraphDescriptors {
 			s.runtime.graph.EquivalentStorageGenerationPublished()
 		} else {
@@ -434,7 +468,7 @@ type tarpSnapshotBase struct {
 // Both native installers validate the staged graph and its active relay base
 // on one physical Snapshot. Graph-only installs also hash the staged rows.
 // Receipt installs bind their independently verified combined baseline digest.
-func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore.Generation, compareGraph bool) (tarpSnapshotBase, error) {
+func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore.Generation, compareGraph bool, inserts *graphstore.GraphSourceInsertions) (tarpSnapshotBase, error) {
 	var base tarpSnapshotBase
 	err := target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
 		base.generation = active.ID()
@@ -457,14 +491,14 @@ func (r *tarpRelay) inspectSnapshotGraph(ctx context.Context, target *graphstore
 			if compareGraph {
 				compare = &active
 			}
-			base.graphDigest, base.equalGraph, err = tarpGenerationDigest(ctx, staged, base.relay.digest, compare)
+			base.graphDigest, base.equalGraph, err = tarpGenerationDigest(ctx, staged, base.relay.digest, compare, inserts)
 		}
 		return err
 	})
 	return base, err
 }
 
-func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, previous [32]byte, compare *graphstore.GenerationRows) ([32]byte, bool, error) {
+func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, previous [32]byte, compare *graphstore.GenerationRows, inserts *graphstore.GraphSourceInsertions) ([32]byte, bool, error) {
 	h := sha256.New()
 	h.Write([]byte("Lantern Tarp Snapshot 1"))
 	h.Write(previous[:])
@@ -479,7 +513,7 @@ func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, p
 	var equal bool
 	if compare != nil {
 		var err error
-		equal, err = rows.VisitRecordsComparingGraph(ctx, *compare, write)
+		equal, err = rows.VisitRecordsComparingGraphWithSourceInsertions(ctx, *compare, inserts, write)
 		if err != nil {
 			return [32]byte{}, false, fmt.Errorf("hash Tarp snapshot: %w", err)
 		}
@@ -608,7 +642,7 @@ type tarpReceiptInstall struct {
 
 func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker, release func(mutationlog.Entry)) error {
 	r := s.runtime.tarp
-	base, err := r.inspectSnapshotGraph(ctx, stage.target, false)
+	base, err := r.inspectSnapshotGraph(ctx, stage.target, false, nil)
 	if err != nil {
 		if errors.Is(err, graphstore.ErrInvalidRow) || ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			// The hidden image was rejected before attempting the marker.

@@ -192,7 +192,7 @@ func (c *GraphCache[S, T]) deleteVerticesHLC(keys []S, ts hlc.Timestamp, expirat
 		}
 	}
 	if strict && ts != (hlc.Timestamp{}) {
-		if err := c.checkVertexCausalCapacityLocked(accepted); err != nil {
+		if err := c.checkVertexCausalCapacityLocked(accepted, before); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -407,7 +407,7 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 		}
 	}
 	if strict && ts != (hlc.Timestamp{}) {
-		if err := c.checkVertexCausalCapacityLocked(accepted); err != nil {
+		if err := c.checkVertexCausalCapacityLocked(accepted, nil); err != nil {
 			return nil, err
 		}
 	}

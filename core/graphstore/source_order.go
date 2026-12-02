@@ -25,10 +25,58 @@ func (tuple sourceTuple) orderKey(stamp hlc.Timestamp) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	stamp.WallNs ^= math.MinInt64 // signed wall time in lexicographic order
-	key := appendHLC(slices.Grow(prefix, hlcSize+sourceIdentitySize), stamp)
+	key := appendSourceOrderStamp(slices.Grow(prefix, hlcSize+sourceIdentitySize), stamp)
 	key = append(key, tuple.Kind)
 	return append(key, tuple.Identity[:]...), nil
+}
+
+func appendSourceOrderStamp(dst []byte, stamp hlc.Timestamp) []byte {
+	stamp.WallNs ^= math.MinInt64 // signed wall time in lexicographic order
+	return appendHLC(dst, stamp)
+}
+
+// GraphSourceInsertions describes exact explicit Source inserts on one
+// existing Edge. The caller must keep lookup stable until comparison ends.
+type GraphSourceInsertions struct {
+	count   int
+	matches func(tarp.Entry) bool
+}
+
+// SourceInsertions binds the canonical primary and order rows for count
+// distinct Contribution identities. Any additional Graph row is a difference.
+func (r *Rows[K, V]) SourceInsertions(gen uint64, key EdgeKey[K], count int, lookup func([24]byte) (Source, bool)) (*GraphSourceInsertions, error) {
+	if count <= 0 || count > math.MaxInt/2 || lookup == nil {
+		return nil, ErrInvalidRow
+	}
+	primary, err := r.edgeKey(gen, sourceFamily, key)
+	if err != nil {
+		return nil, err
+	}
+	order, err := r.edgeKey(gen, sourceOrderFamily, key)
+	if err != nil {
+		return nil, err
+	}
+	return &GraphSourceInsertions{count: 2 * count, matches: func(row tarp.Entry) bool {
+		switch {
+		case len(row.Key) == len(primary)+sourceIdentitySize && bytes.HasPrefix(row.Key, primary):
+			id := row.Key[len(primary):]
+			if id[0] != explicitSource {
+				return false
+			}
+			want, ok := lookup([24]byte(id[1:]))
+			return ok && bytes.Equal(row.Value, encodeSource(want))
+		case len(row.Key) == len(order)+hlcSize+sourceIdentitySize && bytes.HasPrefix(row.Key, order):
+			stamp, id := row.Key[len(order):len(order)+hlcSize], row.Key[len(order)+hlcSize:]
+			if id[0] != explicitSource || len(row.Value) != 0 {
+				return false
+			}
+			want, ok := lookup([24]byte(id[1:]))
+			var scratch [hlcSize]byte
+			return ok && bytes.Equal(stamp, appendSourceOrderStamp(scratch[:0], want.HLC))
+		default:
+			return false
+		}
+	}}, nil
 }
 
 // ReplaceSource co-stages a canonical Source and its ordering key. Before

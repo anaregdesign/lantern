@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"container/heap"
+	"errors"
 	"fmt"
 	"time"
 
@@ -427,10 +428,15 @@ func (c *GraphCache[S, T]) edgeHasCausalStateLocked(key EdgeKey[S]) bool {
 	return stamp != (hlc.Timestamp{})
 }
 
-func (c *GraphCache[S, T]) checkVertexCausalCapacityLocked(keys []S) error {
+func (c *GraphCache[S, T]) checkVertexCausalCapacityLocked(keys []S, before map[S]storedVertexBefore) error {
 	limit := c.causalLimits.MaxVertexEntries
 	if limit <= 0 {
 		return nil
+	}
+	// Restore may already have dropped elapsed tombstones from the applied
+	// count while the physical rows await startup reclamation.
+	if c.storage != nil && c.storage.recoveryExpired {
+		before = nil
 	}
 	seen := make(map[S]struct{}, len(keys))
 	requested := 0
@@ -439,9 +445,18 @@ func (c *GraphCache[S, T]) checkVertexCausalCapacityLocked(keys []S) error {
 			continue
 		}
 		seen[key] = struct{}{}
-		if !c.vertexHasCausalStateLocked(key) {
-			requested++
+		if before != nil {
+			row, present := before[key]
+			if !present {
+				return errors.New("graphcache: missing committed Vertex preimage for causal admission")
+			}
+			if row.hasRetainedCausalState() {
+				continue
+			}
+		} else if c.vertexHasCausalStateLocked(key) {
+			continue
 		}
+		requested++
 	}
 	if requested == 0 {
 		return nil

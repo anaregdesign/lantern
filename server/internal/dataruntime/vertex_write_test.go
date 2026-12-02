@@ -532,6 +532,28 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+
+		// The recovered expiry barrier still owns one causal slot. A local
+		// batch cannot add a second identity or partially update the first.
+		rt.graph.SetCausalMetadataLimits(graphcache.CausalMetadataLimits{MaxVertexEntries: 1})
+		const extra = "additional"
+		replacement := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "after expiry"}}
+		_, err = executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{replacement, {Key: extra}}})
+		var capacity *graphcache.CausalMetadataCapacityError
+		if connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.As(err, &capacity) ||
+			capacity.Current != 1 || capacity.Requested != 1 || executor.LocalSeq(origin) != 2 {
+			t.Fatalf("admission over the recovered barrier = %v, seq=%d", err, executor.LocalSeq(origin))
+		}
+		if _, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("rejected batch changed the expired Vertex: %v", err)
+		}
+		out, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: replacement})
+		if err != nil || out.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE || executor.LocalSeq(origin) != 3 {
+			t.Fatalf("reuse of the recovered causal slot = %v/%v, seq=%d", out, err, executor.LocalSeq(origin))
+		}
+		if got := rt.graph.CausalMetadataStats(); got.VertexEntries != 1 || got.VertexRejected != 1 {
+			t.Fatalf("usage after reusing the recovered causal slot = %+v", got)
+		}
 	})
 }
 

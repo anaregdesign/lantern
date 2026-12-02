@@ -137,11 +137,15 @@ func (s *Executor) commitLocalVertexWALLocked(
 		}
 	}()
 	relay := s.runtime.tarp
+	var window graphstore.RowApplyWindow
+	if !writer.repairing && writer.requiresSearchAdmission() {
+		window = s.replicationCutMu.priorGraphApplyWindow(relay.db)
+	}
 	_, err := s.log.CommitPrepared(effect, ts, func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
 		if wal != relay || !writer.matches(entry.Op) {
 			return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("staged Vertex publication requires the original Tarp owner and operation")}
 		}
-		return relay.write(entry, writer)
+		return relay.writeWithApplyWindow(entry, writer, window)
 	}, release)
 	if stagedPublicationRequiresRecovery(err) {
 		s.markReceiptCommitFaultLocked()

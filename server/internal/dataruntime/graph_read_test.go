@@ -2,8 +2,11 @@ package dataruntime
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"math"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,6 +65,362 @@ func TestVertexReadsTransferIndependentBytes(t *testing.T) {
 				t.Fatalf("changing a scan response changed the committed Vertex: %v, %v", followUp, err)
 			}
 		})
+	}
+}
+
+func TestGraphOnlyPointReadUsesInheritedApplyCut(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	rt, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	vertex := func(value string) *pb.Vertex {
+		return &pb.Vertex{Key: "key", Value: &pb.Vertex_String_{String_: value}}
+	}
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex("before")}); err != nil {
+		t.Fatal(err)
+	}
+	db := rt.GraphStore()
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherited := db.CommittedRevision()
+	entered := make(chan *priorGraphReadWindow, 1)
+	selected := make(chan struct{})
+	allowApply, allowRelease := make(chan struct{}), make(chan struct{})
+	var applyOnce, releaseOnce sync.Once
+	resumeApply := func() { applyOnce.Do(func() { close(allowApply) }) }
+	resumeRelease := func() { releaseOnce.Do(func() { close(allowRelease) }) }
+	done := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		defer close(done)
+		gate := executor.lockPublicationGate("local_put", false)
+		defer gate.Unlock()
+		executor.inheritGraphReadCutLocked()
+		result <- db.UpdateRowsWithApplyWindow(ctx, func(g uint64, _ *tarp.Snapshot, out graphstore.Writer) error {
+			return rows.PutVertex(out, g, "key", graphstore.Vertex[*pb.Vertex]{Value: vertex("after")})
+		}, func(g, rev uint64, active bool) {
+			if active {
+				executor.replicationCutMu.observePriorGraphApply(g, rev, true)
+				entered <- executor.replicationCutMu.priorGraphRead.Load()
+				<-allowApply
+				return
+			}
+			// Hold the old window past storage selection deliberately. The
+			// reader must still refuse a newly selected revision.
+			close(selected)
+			<-allowRelease
+			executor.replicationCutMu.observePriorGraphApply(g, rev, false)
+		})
+	}()
+	defer func() { resumeApply(); resumeRelease(); <-done }()
+	var window *priorGraphReadWindow
+	select {
+	case window = <-entered:
+	case <-ctx.Done():
+		t.Fatal("writer did not reach ordinary Apply", ctx.Err())
+	}
+	if window == nil || window.db != db || window.revision != inherited {
+		t.Fatalf("writer exposed the wrong inherited cut: %+v", window)
+	}
+	type readResult struct {
+		value *pb.GetVertexResponse
+		err   error
+	}
+	read := make(chan readResult, 1)
+	go func() {
+		v, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "key"})
+		read <- readResult{v, err}
+	}()
+	select {
+	case got := <-read:
+		if got.err != nil || got.value.GetVertex().GetString_() != "before" {
+			t.Fatalf("stopped writer read = %v/%v", got.value, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("exact stopped writer point read waited for the publication gate", ctx.Err())
+	}
+	resumeApply()
+	select {
+	case <-selected:
+	case <-ctx.Done():
+		t.Fatal("writer did not select the new storage revision", ctx.Err())
+	}
+	if db.CommittedRevision() != inherited+1 {
+		t.Fatalf("GraphStore revision = %d, prior %d", db.CommittedRevision(), inherited)
+	}
+	executor.snapshotReadCutMu.RLock()
+	used, err := executor.capturePriorGraphRowsLocked(ctx, window, 1, func(graphRead) error {
+		t.Fatal("reader captured an unacknowledged new revision using the old window")
+		return nil
+	})
+	executor.snapshotReadCutMu.RUnlock()
+	if used || err != nil {
+		t.Fatalf("new storage revision used old authorization: %v/%v", used, err)
+	}
+	resumeRelease()
+	<-done
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if executor.replicationCutMu.priorGraphRead.Load() != nil {
+		t.Fatal("Apply window outlived its publication owner")
+	}
+	got, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "key"})
+	if err != nil || got.GetVertex().GetString_() != "after" {
+		t.Fatalf("committed new revision = %v/%v", got, err)
+	}
+}
+
+func TestGraphOnlyPointReadFencesRejectedApply(t *testing.T) {
+	ctx := t.Context()
+	rt, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	put := func(value string) error {
+		_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: "key", Value: &pb.Vertex_String_{String_: value},
+		}})
+		return err
+	}
+	if err := put("before"); err != nil {
+		t.Fatal(err)
+	}
+	db := rt.GraphStore()
+	inherited := db.CommittedRevision()
+	stage := rt.tarp.stage
+	reject := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("inject rejected Vertex publication")}
+	rt.tarp.stage = func(ctx context.Context, g uint64, snap *tarp.Snapshot, out graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		if executor.replicationCutMu.priorGraphRead.Load() != nil {
+			t.Fatal("preparation published an Apply window")
+		}
+		if err := stage(ctx, g, snap, out, keys, writer); err != nil {
+			return err
+		}
+		return reject
+	}
+	if err := put("rejected"); !errors.Is(err, reject) || connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("rejected Put = %v", err)
+	}
+	rt.tarp.stage = stage
+	if db.CommittedRevision() != inherited || executor.replicationCutMu.priorGraphRead.Load() != nil {
+		t.Fatal("rejected Set changed the selected revision or left a read window")
+	}
+	if got, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "key"}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("point reader bypassed established publication fault: %v/%v", got, err)
+	}
+	func() {
+		gate := executor.lockPublicationGate("local_put", false)
+		defer gate.Unlock()
+		executor.inheritGraphReadCutLocked()
+		executor.replicationCutMu.observePriorGraphApply(1, inherited, true)
+		if executor.replicationCutMu.priorGraphRead.Load() != nil {
+			t.Fatal("a later owner borrowed the already-faulted cut")
+		}
+	}()
+	if err := put("repaired"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "key"}); err != nil || got.GetVertex().GetString_() != "repaired" {
+		t.Fatalf("ordinary repair did not reopen point read: %v/%v", got, err)
+	}
+}
+
+func TestStoredIlluminateUsesPriorCutDuringLocalEdgeAdd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	rt, s := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	const seed, first, second, forbidden = "seed", "route:a", "route:b", "route:denied"
+	keys := []string{seed, first, second, forbidden}
+	var vertices []*pb.Vertex
+	for _, key := range keys {
+		vertices = append(vertices, &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}})
+	}
+	if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: vertices}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().UTC().Add(time.Hour)
+	seedEdges := &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: seed, Head: first, Weight: 2, Expiration: timestamppb.New(deadline)},
+		{Tail: seed, Head: second, Weight: 4, Expiration: timestamppb.New(deadline)},
+		{Tail: seed, Head: forbidden, Weight: 64, Expiration: timestamppb.New(deadline)},
+	}}
+	if _, err := s.PutEdges(ctx, seedEdges); err != nil {
+		t.Fatal(err)
+	}
+	ranges := []graphcache.KeyRange{{Lower: "route:a", Upper: "route:c"}, {Lower: "seed", Upper: "seed\x00"}}
+	view, err := graphcache.NewQueryView(ranges, ranges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped := graphcache.WithQueryView(ctx, view)
+	request := &pb.IlluminateRequest{
+		Seed: seed, VertexPrefix: "route:", Weighting: pb.Weighting_WEIGHTING_BM25,
+		Params: &pb.IlluminateRequest_Bfs{Bfs: &pb.BfsParams{Step: 1, FanOut: 1}},
+	}
+	check := func(resp *pb.IlluminateResponse, err error, head string, weight float64) {
+		t.Helper()
+		graph := resp.GetGraph()
+		edges := graph.GetEdges()
+		if err != nil || len(edges) != 1 || edges[0].GetTail() != seed || edges[0].GetHead() != head ||
+			!edges[0].GetExpiration().AsTime().Equal(deadline) ||
+			edges[0].GetWeight() != float32(search.BM25Score(weight, 3, 1, 1, 3, search.DefaultBM25K1, search.DefaultBM25B)) ||
+			len(graph.GetVertices()) != 2 {
+			t.Fatalf("stored scoped Illuminate = %v/%v, want %s with weight %g and expiry %v", resp, err, head, weight, deadline)
+		}
+		for _, vertex := range graph.GetVertices() {
+			if vertex.GetKey() != seed && vertex.GetKey() != head || vertex.GetString_() != vertex.GetKey() {
+				t.Fatalf("unexpected scoped Vertex: %v", vertex)
+			}
+		}
+	}
+	origin := rt.clock.NodeID()
+	beforeSeq := s.LocalSeq(origin)
+	entered, resume, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	writerResult := make(chan error, 1)
+	go func() {
+		defer close(finished)
+		writerResult <- publishStoppedIlluminateEdgeAdd(ctx, s, &pb.Edge{
+			Tail: seed, Head: first, Weight: 4, Expiration: timestamppb.New(deadline),
+		}, entered, resume)
+	}()
+	var resumeOnce sync.Once
+	release := func() { resumeOnce.Do(func() { close(resume) }) }
+	defer func() { release(); <-finished }()
+	select {
+	case <-entered:
+	case err := <-writerResult:
+		t.Fatalf("the exact Edge Add did not reach ordinary Apply: %v", err)
+	case <-ctx.Done():
+		t.Fatal("the exact Edge Add did not reach ordinary Apply", ctx.Err())
+	}
+	if window := s.replicationCutMu.priorGraphRead.Load(); window == nil || window.revision != rt.GraphStore().CommittedRevision() {
+		t.Fatalf("ordinary Edge Apply did not expose the current inherited cut: %+v", window)
+	}
+	type walkResult struct {
+		response *pb.IlluminateResponse
+		err      error
+	}
+	walked := make(chan walkResult, 1)
+	go func() {
+		resp, err := s.Illuminate(scoped, request)
+		walked <- walkResult{resp, err}
+	}()
+	select {
+	case got := <-walked:
+		check(got.response, got.err, second, 4)
+	case <-ctx.Done():
+		t.Fatal("stored Illuminate waited for the stopped Edge writer", ctx.Err())
+	}
+	release()
+	if err := <-writerResult; err != nil {
+		t.Fatal(err)
+	}
+	if s.LocalSeq(origin) != beforeSeq+1 || s.replicationCutMu.priorGraphRead.Load() != nil {
+		t.Fatal("committed Edge Add did not finish its origin or revoke its read window")
+	}
+	got, err := s.Illuminate(scoped, request)
+	check(got, err, first, 6)
+}
+
+// Only the Apply observer is different from an ordinary staged Edge append.
+// The test keeps the actual Tarp transaction and release ordering intact.
+func publishStoppedIlluminateEdgeAdd(ctx context.Context, s *Executor, edge *pb.Edge, entered chan<- struct{}, resume <-chan struct{}) error {
+	gate := s.lockPublicationGate("local_add", false)
+	defer gate.Unlock()
+	s.inheritGraphReadCutLocked()
+	if err := s.prepareLocalMutationLocked(); err != nil {
+		return err
+	}
+	graph := s.storedEdgeGraphLocked()
+	if graph == nil {
+		return errors.New("missing clean stored graph")
+	}
+	s.receiptOriginCutMu.Lock()
+	defer s.receiptOriginCutMu.Unlock()
+	ts := s.clock.Now()
+	request := &pb.AddEdgesRequest{Edges: []*pb.Edge{edge}}
+	mutation := s.newLocalMutationLocked(&pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: request}}, ts)
+	stage, err := graph.TryStoredEdgeAppend(ctx, []graphcache.EdgeItem[string]{
+		{Tail: edge.GetTail(), Head: edge.GetHead(), Weight: edge.GetWeight(), Expiration: edge.GetExpiration().AsTime(), ContribID: contribIDFor(mutation.GetOrigin(), mutation.GetSeq(), 0)},
+	}, ts, nil)
+	if err != nil || stage == nil {
+		return errors.Join(errors.New("missing exact stored Edge Add stage"), err)
+	}
+	defer stage.Abort()
+	effect, err := newGraphAddEffectEnvelope(mutation, stage.Result())
+	if err != nil {
+		return err
+	}
+	origin, ok := s.origins.stageNext(s.clock.NodeID(), mutation.GetSeq(), ts)
+	if !ok {
+		return errors.New("could not stage test Edge origin")
+	}
+	defer origin.Abort()
+	window := s.replicationCutMu.priorGraphApplyWindow(s.runtime.GraphStore())
+	if window == nil {
+		return errors.New("clean Edge Add lacked an inherited cut")
+	}
+	publication := stagedPublication{service: s, applyWindow: func(gen, rev uint64, active bool) {
+		window(gen, rev, active)
+		if active {
+			close(entered)
+			<-resume
+		}
+	}}
+	return publication.commit(effect, ts, nil, stage.Commit, origin, stage)
+}
+
+func TestStoredIlluminateKeepsRejectedEdgeAndSnapshotFences(t *testing.T) {
+	ctx := t.Context()
+	rt, s := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	if _, err := s.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "seed", Head: "head", Weight: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	previous := rt.GraphStore().CommittedRevision()
+	origin := rt.clock.NodeID()
+	beforeSeq := s.LocalSeq(origin)
+	request := &pb.IlluminateRequest{Seed: "seed", Params: &pb.IlluminateRequest_Bfs{Bfs: &pb.BfsParams{Step: 1, FanOut: 1}}}
+	originalStage := rt.tarp.stage
+	reject := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("inject rejected Edge Add publication")}
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		if s.replicationCutMu.priorGraphRead.Load() != nil {
+			t.Fatal("Edge preparation exposed a read window")
+		}
+		if _, ok := writer.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); !ok {
+			t.Fatalf("fixture missed the staged Edge Add lane: %T", writer)
+		}
+		if err := originalStage(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		return reject
+	}
+	_, err := s.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "seed", Head: "head", Weight: 1}})
+	rt.tarp.stage = originalStage
+	if !errors.Is(err, reject) || connect.CodeOf(err) != connect.CodeUnavailable || s.pendingLocalMutation == nil ||
+		s.LocalSeq(origin) != beforeSeq || rt.GraphStore().CommittedRevision() != previous || s.replicationCutMu.priorGraphRead.Load() != nil {
+		t.Fatalf("rejected Edge Add changed its committed cut: %v", err)
+	}
+	if got, err := s.Illuminate(ctx, request); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("stored Illuminate bypassed the publication fault: %v/%v", got, err)
+	}
+	func() {
+		gate := s.lockPublicationGate("test_edge_repair", false)
+		defer gate.Unlock()
+		if err := s.prepareLocalMutationLocked(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	got, err := s.Illuminate(ctx, request)
+	edges := got.GetGraph().GetEdges()
+	if err != nil || len(edges) != 1 || edges[0].GetWeight() != 3 || s.LocalSeq(origin) != beforeSeq+1 {
+		t.Fatalf("repaired Edge Add = %v/%v", got, err)
+	}
+	finish, err := s.BeginSnapshotInstallChecked(ctx, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish(false)
+	if got, err := s.Illuminate(ctx, request); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("stored Illuminate bypassed Snapshot install: %v/%v", got, err)
 	}
 }
 
