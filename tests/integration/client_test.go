@@ -106,13 +106,18 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 			closeRT()
 		}
 	}
+	deadline := timestamppb.New(time.Now().UTC().Add(time.Hour))
 	vertex := func(key, value string) *pb.Vertex {
-		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+		v := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+		if key == "sparse:b" {
+			v.Expiration = deadline
+		}
+		return v
 	}
 	checkIsolated := func(rpc graphv1connect.LanternServiceClient) {
 		t.Helper()
 		point, err := rpc.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "sparse:b"}))
-		if err != nil || point.Msg.GetVertex().GetString_() != "original b" || point.Msg.GetVertex().GetExpiration() != nil {
+		if err != nil || point.Msg.GetVertex().GetString_() != "original b" || !point.Msg.GetVertex().GetExpiration().AsTime().Equal(deadline.AsTime()) {
 			t.Fatalf("isolated GetVertex = %v/%v", point, err)
 		}
 		batch, err := rpc.GetVertices(ctx, connect.NewRequest(&pb.GetVerticesRequest{Keys: []string{"sparse:b", "missing", "sparse:a", "sparse:b"}}))
@@ -159,7 +164,7 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 	}}))
 	live := pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE
 	if err != nil || !slices.Equal(put.Msg.GetOutcomes(), []pb.PutOutcome{live, live, live, live}) {
-		t.Fatalf("seed permanent Vertices = %v/%v", put, err)
+		t.Fatalf("seed live Vertices = %v/%v", put, err)
 	}
 	checkIsolated(first)
 	closeFirst()

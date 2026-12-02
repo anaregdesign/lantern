@@ -191,7 +191,7 @@ func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Cont
 			return nil, err
 		}
 		if checkOmitted && c.appliedVertexSlotLocked(key).kind == appliedVertexMissing {
-			_, entry.omitted, err = c.readOmittedVertexLocked(view, key, &entry)
+			_, entry.omitted, err = c.readOmittedVertexLocked(view, key, &entry, c.storage.omitsFiniteIsolatedVertices)
 			if err != nil {
 				return nil, err
 			}
@@ -228,7 +228,8 @@ func (c *GraphCache[S, T]) exactPeerVertexPreimagesLocked(ctx context.Context, v
 		}
 		if _, tombstoneEdited := c.vertexTombstoneEdits[key]; tombstoneEdited ||
 			slot.kind == appliedVertexWarm ||
-			row.present != (slot.kind == appliedVertexCold || row.omitted) || !row.meta.Expiration.Equal(slot.expiration) {
+			row.present != (slot.kind == appliedVertexCold || row.omitted) ||
+			slot.kind == appliedVertexCold && !row.meta.Expiration.Equal(slot.expiration) {
 			return nil, nil
 		}
 	}

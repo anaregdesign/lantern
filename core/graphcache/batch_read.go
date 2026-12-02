@@ -113,11 +113,11 @@ func (c *GraphCache[S, T]) visitStoredVerticesLocked(ctx context.Context, keys [
 				if pinErr != nil {
 					return c.storage.fence(pinErr)
 				}
-				raw, found, err := c.readOmittedVertexLocked(cut, key, nil)
+				raw, found, err := c.readOmittedVertexLocked(cut, key, nil, c.storage.omitsFiniteIsolatedVertices)
 				if err != nil {
 					return c.storage.fence(err)
 				}
-				if !found {
+				if !found || !cache.IsLiveAt(raw.Expiration, now) {
 					visit(key, zero, false)
 					continue
 				}

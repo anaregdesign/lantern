@@ -599,6 +599,7 @@ func TestVertexGraphSnapshotMergesOrdinaryEdgeEndpoints(t *testing.T) {
 	if err := replay.WriteStorageGeneration(ctx, rows, want); err != nil {
 		t.Fatal(err)
 	}
+	stageExpectedSnapshotExpiryWatermark(t, want, now)
 	assertVertexSnapshotRowsMatch(t, target, want)
 	if err := target.Publish(ctx, nil); err != nil {
 		t.Fatal(err)

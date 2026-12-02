@@ -119,7 +119,7 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 		}
 		omitted[key] = i
 	}
-	if len(omitted) != 0 && len(plan.keys) > c.storage.vertexCount {
+	if len(omitted) != 0 && (len(plan.keys) > c.storage.vertexCount || len(omitted) > c.storage.vertexCount-c.vertices.Count()) {
 		return plan, nil, c.storage.fence(graphstore.ErrInvalidRow)
 	}
 	if causal != nil {
@@ -137,7 +137,7 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 			return false
 		}
 		if i, absent := omitted[key]; absent {
-			if !c.permanentIsolatedVertexLocked(key, before.meta.Expiration) {
+			if !c.canOmitVertexDescriptorLocked(key, before.meta.Expiration, c.storage.omitsFiniteIsolatedVertices) {
 				return false
 			}
 			plan.coldClocked[i] = before.meta.HLC != (hlc.Timestamp{})

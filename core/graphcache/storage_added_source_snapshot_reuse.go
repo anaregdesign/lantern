@@ -100,6 +100,123 @@ func (s *VertexGraphSnapshot[S, T]) AddedSourceInsertions() (*graphstore.GraphSo
 	})
 }
 
+// SparseSnapshotEdgeInsertion holds one proved first incident bucket and
+// the omitted endpoints that need cold slots only after durable selection.
+type SparseSnapshotEdgeInsertion[S comparable, T any] struct {
+	graph      *GraphCache[S, T]
+	base       *ColdVertexSnapshotBase
+	target     *graphstore.Generation
+	insertions *graphstore.SnapshotEdgeInsertions[S]
+	key        graphstore.EdgeKey[S]
+	bucket     *weight
+	promote    [2]bool
+}
+
+// PrepareSparseSnapshotEdgeInsertion verifies omitted endpoints on the same
+// active cut as the sealed GraphOnly new-bucket proof. Mixed Vertex changes,
+// existing Source appends and multiple new buckets remain outside this path.
+func (c *GraphCache[S, T]) PrepareSparseSnapshotEdgeInsertion(
+	active *graphstore.ReadView, base *ColdVertexSnapshotBase, target *graphstore.Generation, edits *graphstore.SnapshotGraphEdits[S],
+) (*SparseSnapshotEdgeInsertion[S, T], error) {
+	if !base.CanReuseSparseColdProjection(active) || target == nil || target.Database() != active.Database() ||
+		edits == nil || edits.Insertions == nil || edits.Vertices != nil || edits.Resets != nil || len(edits.Insertions.ExistingSourceAppends()) != 0 {
+		return nil, nil
+	}
+	var key graphstore.EdgeKey[S]
+	var fold graph.EdgeSummary
+	count := 0
+	for candidate, summary := range edits.Insertions.Buckets() {
+		if count != 0 {
+			return nil, nil
+		}
+		key, fold = candidate, summary
+		count++
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.storage == nil || c.storage.db != active.Database() || !c.storage.readsOmittedVertexSlots() || c.hasPendingVertexAbsencesLocked() {
+		return nil, nil
+	}
+	var promote [2]bool
+	for i, endpoint := range [...]S{key.Tail, key.Head} {
+		slot := c.appliedVertexSlotLocked(endpoint)
+		if slot.kind == appliedVertexCold && slot.expiration.IsZero() {
+			continue
+		}
+		if slot.kind != appliedVertexMissing {
+			return nil, nil
+		}
+		meta, found, err := c.storage.rows.GetVertexMetadata(active.Snapshot, active.Generation, endpoint)
+		if err != nil || !found {
+			return nil, err
+		}
+		if err := c.checkStoredFirstBucketEndpointLocked(active, endpoint, slot.kind, storedEdgeEndpointBefore{meta: meta, present: found}, c.storage.omitsFiniteIsolatedVertices); err != nil {
+			return nil, err
+		}
+		if !meta.Expiration.IsZero() {
+			// The narrow stage only promotes permanent endpoints. A detached
+			// candidate restores the finite deadline with its new dictionary ID.
+			return nil, nil
+		}
+		promote[i] = true
+	}
+	if !promote[0] && !promote[1] {
+		return nil, nil
+	}
+	bucket := projectStoredBucket(graphstore.Edge{}, fold)
+	if bucket == nil {
+		return nil, nil
+	}
+	return &SparseSnapshotEdgeInsertion[S, T]{graph: c, base: base, target: target, insertions: edits.Insertions, key: key, bucket: bucket, promote: promote}, nil
+}
+
+// Begin rechecks the serving slots behind the common publication owner. The
+// reserved revision and the Source rows are checked by the durable selector.
+func (p *SparseSnapshotEdgeInsertion[S, T]) Begin(
+	graph *GraphCache[S, T], candidate *GraphCache[S, T], target *graphstore.Generation, insertions *graphstore.SnapshotEdgeInsertions[S],
+) (*WholeStateInstall[S, T], error) {
+	if p == nil || p.graph != graph || p.target != target || p.insertions != insertions {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	stage, err := graph.beginReusedStorageGenerationInstall(candidate, p.base, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !graph.hasReusableVertexStorageLocked() || !graph.storage.readsOmittedVertexSlots() ||
+		!graph.canInstallSnapshotEdgeBucketLocked(p.key, insertions.SourceIDs(p.key)) {
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	for i, key := range [...]S{p.key.Tail, p.key.Head} {
+		slot := graph.appliedVertexSlotLocked(key)
+		if p.promote[i] {
+			if slot.kind == appliedVertexMissing && graph.permanentIsolatedVertexLocked(key, time.Time{}) {
+				continue
+			}
+		} else if slot.kind == appliedVertexCold && slot.expiration.IsZero() {
+			continue
+		}
+		stage.Abort()
+		return nil, graphstore.ErrGenerationChanged
+	}
+	stage.commitDescriptors = func() {
+		graph.edges.mu.Lock()
+		defer graph.edges.mu.Unlock()
+		graph.installRecoveredBucket(p.key, p.bucket)
+		for i, key := range [...]S{p.key.Tail, p.key.Head} {
+			if p.promote[i] {
+				// Reuse the new dictionary key. The permanent primary already
+				// owns its physical census and original HLC in both cuts.
+				graph.materializeOmittedEndpointLocked(key, time.Time{})
+			}
+		}
+	}
+	return stage, nil
+}
+
 type snapshotAddedSourceFold[S comparable] struct {
 	key            graphstore.EdgeKey[S]
 	weight         *weight

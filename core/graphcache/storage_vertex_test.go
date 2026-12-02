@@ -271,6 +271,141 @@ func TestStagedVertexCausalUsageAfterStorageAbortAndRecovery(t *testing.T) {
 	}
 }
 
+func TestStagedVertexD4DeadlineRenewalsStayBoundedAcrossReopen(t *testing.T) {
+	ctx := t.Context()
+	dir, node := t.TempDir(), hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(4120, 0).UTC()
+	early, later := now.Add(time.Hour), now.Add(2*time.Hour)
+	first := hlc.Timestamp{WallNs: 1}
+	assertFloor := func(view *graphstore.ReadView, key string, stamp hlc.Timestamp, deadline time.Time) {
+		t.Helper()
+		floor, found, err := rows.GetFloor(view.Snapshot, view.Generation,
+			graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key})
+		if err != nil || !found || floor.HLC != stamp || !floor.Expiration.Equal(deadline) {
+			t.Fatalf("D4 for %q = %+v/%t/%v, want %v until %v", key, floor, found, err, stamp, deadline)
+		}
+	}
+	recoverGraph := func(db *graphstore.DB) *GraphCache[string, string] {
+		t.Helper()
+		graph := NewGraphCacheWithStaging[string, string](time.Hour)
+		graph.applicationClock = func() time.Time { return now }
+		graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: 2})
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	graph := recoverGraph(db)
+	selectDelete := func(keys []string, stamp hlc.Timestamp, deadline time.Time, reject error) {
+		t.Helper()
+		stage, err := graph.BeginVertexDeleteContext(ctx, keys, stamp, deadline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stage.Abort()
+		if got := len(stage.Result().AcceptedIndexes()); got != len(keys) {
+			t.Fatalf("accepted Delete slots = %d, want %d", got, len(keys))
+		}
+		scope := StorageKeys[string]{Vertices: keys}
+		err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := stage.StoreRows(ctx, rows, snap, w, gen, scope); err != nil {
+				return err
+			}
+			return reject
+		})
+		if !errors.Is(err, reject) {
+			t.Fatalf("D4 selection = %v, want %v", err, reject)
+		}
+		if reject == nil {
+			stage.StorageVerticesPublished(scope)
+			stage.Commit()
+		}
+	}
+	selectDelete([]string{"early"}, first, early, nil)
+	selectDelete([]string{"later"}, first, later, nil)
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	initial := graph.CausalMetadataStats()
+	selectDelete([]string{"early"}, hlc.Timestamp{WallNs: 2}, later.Add(time.Hour), errors.New("reject D4 selection"))
+	if got := graph.CausalMetadataStats(); got != initial {
+		t.Fatalf("aborted earliest renewal changed stats to %+v, want %+v", got, initial)
+	}
+	stamp, deadline := first, later
+	for range 9 {
+		stamp.WallNs++
+		deadline = deadline.Add(time.Hour)
+		selectDelete(slices.Repeat([]string{"later"}, 128), stamp, deadline, nil)
+	}
+	if got := graph.vertexTombstoneDeadlines.Len(); got != 2 {
+		t.Fatalf("D4 deadline entries = %d for two retained identities, want 2", got)
+	}
+	// Direct Core stages may briefly carry a D4 with no deadline. Keep its
+	// applied identity, but reject the durable encoding and restore the
+	// replaced finite deadline on Abort.
+	untimed, err := graph.BeginVertexDeleteContext(ctx, []string{"later"}, hlc.Timestamp{WallNs: stamp.WallNs + 1}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer untimed.Abort()
+		if expiration, retained := graph.vertexTombstoneDeadlineLocked("later"); !retained || !expiration.IsZero() {
+			t.Fatalf("untimed applied D4 = %v/%t", expiration, retained)
+		}
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return untimed.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Vertices: []string{"later"}})
+		}); !errors.Is(err, graphstore.ErrInvalidRow) {
+			t.Fatalf("untimed D4 durable encoding = %v, want invalid row", err)
+		}
+	}()
+	if expiration, retained := graph.vertexTombstoneDeadlineLocked("later"); !retained || !expiration.Equal(deadline) {
+		t.Fatalf("D4 after untimed Abort = %v/%t, want %v", expiration, retained, deadline)
+	}
+	shorter := deadline.Add(-time.Minute)
+	selectDelete([]string{"later"}, stamp, shorter, nil)
+	selectDelete([]string{"later"}, stamp, deadline, nil) // An equal HLC cannot extend retention.
+	if got := graph.CausalMetadataStats(); got != initial || got.VertexEntries != 2 ||
+		!got.OldestVertexRetentionDeadline.Equal(early) {
+		t.Fatalf("renewals changed fixed-size causal usage or oldest deadline: %+v, initial %+v", got, initial)
+	}
+	assertFloor(old, "later", first, later)
+	if err := errors.Join(old.Close(), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := graphstore.OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.WithReadView(func(view *graphstore.ReadView) error {
+		assertFloor(view, "early", first, early)
+		assertFloor(view, "later", stamp, shorter)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recovered := recoverGraph(reopened)
+	if got := recovered.CausalMetadataStats(); got != initial || recovered.vertexTombstoneDeadlines.Len() != 2 {
+		t.Fatalf("reopened causal usage = %+v, want %+v", got, initial)
+	}
+}
+
 func TestOwnedVertexDeleteMovesPinnedColdWatermarkToD4(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

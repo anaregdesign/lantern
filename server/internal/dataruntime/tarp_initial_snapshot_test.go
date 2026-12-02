@@ -3335,14 +3335,18 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 
 func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 	for _, tc := range []struct {
-		name                     string
-		protected, mixed, revoke bool
+		name                                     string
+		protected, mixed, revoke, sparse, finite bool
 	}{
 		{name: "protected", protected: true},
 		{name: "new buckets and existing Source append", protected: true, mixed: true},
 		{name: "mixed selector refusal", protected: true, mixed: true, revoke: true},
 		{name: "ordinary Edge falls back"},
 		{name: "selector refusal", protected: true, revoke: true},
+		{name: "sparse first protected bucket", protected: true, sparse: true},
+		{name: "sparse first protected bucket with finite endpoint detaches", protected: true, sparse: true, finite: true},
+		{name: "sparse first protected bucket selector refusal", protected: true, sparse: true, revoke: true},
+		{name: "sparse mixed edge fallback", protected: true, sparse: true, mixed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -3353,6 +3357,9 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 			}
 			open := func(dir string, id hlc.NodeID) *ServingRuntime {
 				t.Helper()
+				if tc.sparse {
+					return openSparseTarpGraphOnlyTestRuntime(t, dir, id[0], namespace)
+				}
 				graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
 				rt, err := OpenGraphDatabase(ctx, dir, id, graph, mutationlog.Options{Capacity: 16}, namespace)
 				if err != nil {
@@ -3361,10 +3368,12 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 				t.Cleanup(func() { _ = rt.Close() })
 				return rt
 			}
-			dir := t.TempDir()
-			sender, target := open(t.TempDir(), sourceID), open(dir, targetID)
+			sourceDir, dir := t.TempDir(), t.TempDir()
+			sender, target := open(sourceDir, sourceID), open(dir, targetID)
 			receiver := target.Executor()
 			key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+			const isolated = "data:isolated"
+			deadline := timestamppb.New(time.Now().UTC().Add(time.Hour))
 			existing := graphstore.EdgeKey[string]{Tail: key.Head, Head: "data:other"}
 			second := graphstore.EdgeKey[string]{Tail: key.Tail, Head: existing.Head}
 			seed := &pb.Mutation{
@@ -3379,6 +3388,11 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 			if tc.mixed {
 				put := seed.GetOp().GetPutVertices()
 				put.Vertices = append(put.Vertices, &pb.Vertex{Key: existing.Head, Value: &pb.Vertex_String_{String_: "other"}})
+			}
+			if tc.finite {
+				put := seed.GetOp().GetPutVertices()
+				put.Vertices[0].Expiration = deadline
+				put.Vertices = append(put.Vertices, &pb.Vertex{Key: isolated, Value: &pb.Vertex_String_{String_: "isolated"}, Expiration: deadline})
 			}
 			add := func(executor *Executor, edge graphstore.EdgeKey[string], seq uint64, source graphcache.SnapshotContribution) {
 				t.Helper()
@@ -3404,6 +3418,15 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 				if tc.mixed {
 					add(executor, existing, 2, previous)
 				}
+			}
+			if tc.finite {
+				// Restore both graphs through GraphOnly startup so the native cut
+				// must resolve the isolated finite rows without cache descriptors.
+				if err := errors.Join(sender.Close(), target.Close()); err != nil {
+					t.Fatal(err)
+				}
+				sender, target = open(sourceDir, sourceID), open(dir, targetID)
+				receiver = target.Executor()
 			}
 			sources := []graphcache.SnapshotContribution{
 				{ContribID: graphcache.ContribID{2}, HLC: hlc.Timestamp{WallNs: wall + 1, NodeID: winnerID}, Weight: 1 << 30},
@@ -3483,6 +3506,25 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 					edge = candidate
 				}
 			}
+			if tc.finite {
+				finiteFrames := make(map[string]*pb.SnapshotVertex)
+				for _, frame := range sink.frames {
+					if v := frame.GetVertex(); v.GetVertex().GetExpiration() != nil {
+						finiteFrames[v.GetVertex().GetKey()] = v
+					}
+				}
+				if len(finiteFrames) != 2 {
+					t.Fatalf("native stream emitted %d finite Vertices, want 2", len(finiteFrames))
+				}
+				for _, name := range []string{key.Tail, isolated} {
+					row := finiteFrames[name]
+					if got := row.GetVertex(); got.GetString_() != strings.TrimPrefix(name, "data:") ||
+						!got.GetExpiration().AsTime().Equal(deadline.AsTime()) ||
+						hlcFromProto(row.GetHlc()) != hlcFromProto(seed.GetHlc()) {
+						t.Fatalf("native finite Vertex %q = %v", name, row)
+					}
+				}
+			}
 			wireSources := []graphcache.SnapshotContribution{sources[2], sources[0], sources[1]}
 			if edge == nil || edge.GetNoEndpointCreation() != tc.protected || len(edge.GetContributions()) != len(wireSources) {
 				t.Fatalf("unexpected native Source provenance: %+v", edge)
@@ -3550,7 +3592,7 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 					prepared, err := receiver.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial)
 					if err != nil || prepared.projection.method != snapshotProjectionEdgeInsertion || prepared.projection.candidate == nil ||
 						prepared.projection.candidate.EdgeCount() != 0 ||
-						(prepared.projection.appends != nil) != tc.mixed {
+						(prepared.projection.appends != nil) != tc.mixed || (prepared.projection.sparseEdgeInsertion != nil) != tc.sparse {
 						t.Fatalf("selector refusal fixture did not prepare the bounded topology lane: %v", err)
 					}
 					if err := finish(true); !selector || !errors.Is(err, denied) {
@@ -3576,15 +3618,27 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 				if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
 					t.Fatalf("native insertion = %t/%v; %s", probe.installed, err, &events)
 				}
-				if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", tc.protected)) {
+				wantReuse := tc.protected && (!tc.sparse || !tc.mixed && !tc.finite)
+				if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", wantReuse)) {
 					t.Fatalf("unexpected native topology route: %s", &events)
 				}
 			}
 			check := func(rt *ServingRuntime) {
 				t.Helper()
 				wantSeq := uint64(len(sources))
+				wantVertices := 2
 				if tc.mixed {
 					wantSeq += 2
+					wantVertices++
+				}
+				if tc.finite {
+					wantVertices++
+					if value, found, err := rt.graph.ReadVertex(isolated); err != nil || !found || value.GetString_() != "isolated" {
+						t.Fatalf("selected isolated finite Vertex = %v/%t/%v", value, found, err)
+					}
+				}
+				if got := rt.graph.VertexCount(); got != wantVertices {
+					t.Fatalf("selected Vertex census = %d, want %d", got, wantVertices)
 				}
 				if tc.revoke {
 					wantSeq = 0
@@ -3942,7 +3996,7 @@ func (r *sparseLegacySnapshotReceiver) BeginSnapshotInstallChecked(ctx context.C
 	return finish, err
 }
 
-func openSparseTarpGraphOnlyTestRuntime(t *testing.T, path string, node byte) *ServingRuntime {
+func openSparseTarpGraphOnlyTestRuntime(t *testing.T, path string, node byte, namespace string) *ServingRuntime {
 	ctx := t.Context()
 	t.Helper()
 	db, err := graphstore.Open(ctx, path, hlc.NodeID{node})
@@ -3951,11 +4005,14 @@ func openSparseTarpGraphOnlyTestRuntime(t *testing.T, path string, node byte) *S
 	}
 	g := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
 	graphcache.EnableStorageKeyPrefixIndex(g)
+	if namespace != "" {
+		g.RetainDanglingEdgeHistory()
+	}
 	stage, err := RestoreGraphOnlyStorage(ctx, g, db)
 	if err != nil {
 		t.Fatal(errors.Join(err, db.Close()))
 	}
-	rt, err := NewTarpGraphServingRuntime(ctx, g, db, mutationlog.Options{Capacity: 16}, stage, "")
+	rt, err := NewTarpGraphServingRuntime(ctx, g, db, mutationlog.Options{Capacity: 16}, stage, namespace)
 	if err != nil {
 		t.Fatal(errors.Join(err, db.Close()))
 	}
@@ -3968,7 +4025,9 @@ func openSparseTarpGraphOnlyTestRuntime(t *testing.T, path string, node byte) *S
 
 func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 	ctx := t.Context()
-	open := func(path string, node byte) *ServingRuntime { return openSparseTarpGraphOnlyTestRuntime(t, path, node) }
+	open := func(path string, node byte) *ServingRuntime {
+		return openSparseTarpGraphOnlyTestRuntime(t, path, node, "")
+	}
 	source := open(t.TempDir(), 1)
 	targetPath := t.TempDir()
 	target := open(targetPath, 2)
@@ -4093,8 +4152,8 @@ func TestTarpSparseGraphOnlySnapshotReusesPermanentPayloads(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()
-			donor := openSparseTarpGraphOnlyTestRuntime(t, t.TempDir(), 1)
-			target := openSparseTarpGraphOnlyTestRuntime(t, dir, 2)
+			donor := openSparseTarpGraphOnlyTestRuntime(t, t.TempDir(), 1, "")
+			target := openSparseTarpGraphOnlyTestRuntime(t, dir, 2, "")
 			receiver := target.Executor()
 			origin := hlc.NodeID{3}
 			at := time.Now().Add(-time.Minute)
@@ -4237,7 +4296,7 @@ func TestTarpSparseGraphOnlySnapshotReusesPermanentPayloads(t *testing.T) {
 			if err := target.Close(); err != nil {
 				t.Fatal(err)
 			}
-			checkSelected(openSparseTarpGraphOnlyTestRuntime(t, dir, 2))
+			checkSelected(openSparseTarpGraphOnlyTestRuntime(t, dir, 2, ""))
 		})
 	}
 }

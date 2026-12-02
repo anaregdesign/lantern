@@ -75,7 +75,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		}
 	}()
 	now := c.applicationTime()
-	var omitted map[S]bool
+	var omitted omittedEdgeEndpoints[S]
 	if c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
 		live := make([]EdgeItem[S], 0, len(items))
 		for _, item := range items {
@@ -98,8 +98,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 			result[i] = CreateOutcomeExpired
 			continue
 		}
-		if !omitted[item.Tail] && !c.vertices.HasAt(item.Tail, now) ||
-			!omitted[item.Head] && !c.vertices.HasAt(item.Head, now) {
+		if !c.edgeEndpointLiveLocked(item.Tail, omitted, now) || !c.edgeEndpointLiveLocked(item.Head, omitted, now) {
 			result[i] = CreateOutcomeEndpointNotLive
 			continue
 		}

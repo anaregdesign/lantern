@@ -44,8 +44,11 @@ func (s *stagedVertexMutation[S, T]) storedTerminalPreimage(cut storedVertexCut,
 	candidate := &storedVertexTerminalPreimage{cut: cut, floor: floor, before: make([]storedVertexBefore, len(s.keys))}
 	for i, key := range s.keys {
 		prior, slot := before[key], s.slots[key]
+		// The checked committed preimage carries the deadline when no slot
+		// exists. Only a resident cold descriptor can witness it separately.
 		if prior.present != (slot.present || slot.omitted) || prior.omitted != slot.omitted ||
-			prior.present && (!slot.cold && !slot.omitted || !slot.expiration.Equal(prior.meta.Expiration) || !prior.meta.HLC.Less(floor.HLC)) {
+			prior.present && (!prior.meta.HLC.Less(floor.HLC) ||
+				!slot.omitted && (!slot.cold || !slot.expiration.Equal(prior.meta.Expiration))) {
 			return nil
 		}
 		candidate.before[i] = prior

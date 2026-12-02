@@ -1290,3 +1290,232 @@ func TestStoredFirstEdgeCertifiesMissingEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestFirstEdgeResolvesOmittedFiniteEndpoint(t *testing.T) {
+	for _, lane := range []string{"stored", "staged", "create", "direct-add", "direct-put"} {
+		t.Run(lane, func(t *testing.T) {
+			for _, scenario := range []string{"protected-live", "protected-elapsed", "implicit-live", "implicit-elapsed"} {
+				implicit := scenario == "implicit-live" || scenario == "implicit-elapsed"
+				elapsed := scenario == "protected-elapsed" || scenario == "implicit-elapsed"
+				if lane == "create" && implicit {
+					continue
+				}
+				t.Run(scenario, func(t *testing.T) {
+					testFirstEdgeResolvesOmittedFiniteEndpoint(t, lane, implicit, elapsed)
+				})
+			}
+		})
+	}
+}
+
+func testFirstEdgeResolvesOmittedFiniteEndpoint(t *testing.T, lane string, implicit, elapsed bool) {
+	t.Helper()
+	ctx := t.Context()
+	path := t.TempDir()
+	db, err := graphstore.Open(ctx, path, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0).UTC()
+	key := EdgeKey[string]{Tail: "finite", Head: "permanent"}
+	original := graphstore.Vertex[string]{
+		Value: "durable payload", HLC: hlc.Timestamp{WallNs: 8}, Expiration: now.Add(time.Minute),
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return errors.Join(rows.PutVertex(writer, gen, key.Tail, original),
+			rows.PutVertex(writer, gen, key.Head, graphstore.Vertex[string]{Value: "other"}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.RetainDanglingEdgeHistory()
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorageForServing(ctx, rows, view) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph.storage.omitsPermanentIsolatedVertices = true
+	graph.storage.omitsFiniteIsolatedVertices = true
+	if !graph.vertices.Detach(key.Tail) {
+		t.Fatal("finite descriptor was not resident during startup")
+	}
+	if elapsed {
+		now = original.Expiration // Test the exact deadline.
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	item := EdgeItem[string]{
+		Tail: key.Tail, Head: key.Head, Weight: 3, ContribID: ContribID{1},
+		Expiration: now.Add(10 * time.Minute), NoEndpointCreation: !implicit,
+	}
+	stamp := hlc.Timestamp{WallNs: 20}
+	requireLive := &WriteAdmission{RequireLiveEndpoints: true}
+	var admission *WriteAdmission
+	if !implicit && !elapsed {
+		admission = requireLive
+	}
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: !implicit}
+	want := original
+	if implicit && elapsed {
+		want.Value = ""
+		want.Expiration = item.Expiration
+	}
+	readVertex := func(view *graphstore.ReadView, expected graphstore.Vertex[string], wantEdge bool) {
+		t.Helper()
+		got, found, err := rows.GetVertex(view.Snapshot, view.Generation, key.Tail)
+		if err != nil || !found || got != expected {
+			t.Fatalf("persisted endpoint = %+v/%t/%v, want %+v", got, found, err, expected)
+		}
+		_, found, err = rows.GetEdge(view.Snapshot, view.Generation, graphstore.EdgeKey[string](key))
+		if err != nil || found != wantEdge {
+			t.Fatalf("persisted edge present = %t/%v, want %t", found, err, wantEdge)
+		}
+	}
+	checkSlot := func() {
+		t.Helper()
+		value, ttl, present, cold := graph.vertices.PeekResident(key.Tail)
+		wantCold := want == original
+		if !present || cold != wantCold || !ttl.Equal(want.Expiration) || !wantCold && value != want.Value {
+			t.Fatalf("endpoint descriptor = %q/%v/%t/%t, want TTL=%v/cold=%t", value, ttl, present, cold, want.Expiration, wantCold)
+		}
+		if graph.vertexCountLocked() != 2 || graph.vertexCausalIdentityCount != 1 {
+			t.Fatal("first Edge changed existing Vertex count or causal identity")
+		}
+		if !wantCold && graph.vertexHLC[key.Tail] != original.HLC {
+			t.Fatal("implicit revival lost the acknowledged HLC")
+		}
+	}
+	switch lane {
+	case "create":
+		item.ContribID = ContribID{}
+		stage, err := graph.BeginEdgeCreate([]EdgeItem[string]{item}, stamp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stage.Abort()
+		if elapsed {
+			if got := stage.Result(); !slices.Equal(got, []CreateOutcome{CreateOutcomeEndpointNotLive}) {
+				t.Fatalf("Create at deadline = %v", got)
+			}
+			if _, _, present, _ := graph.vertices.PeekResident(key.Tail); present || graph.edges.bucket(key.Tail, key.Head) != nil {
+				t.Fatal("expired Create promoted an endpoint or installed an Edge")
+			}
+			stage.Abort()
+			readVertex(old, original, false)
+			return
+		}
+		if got := stage.Result(); !slices.Equal(got, []CreateOutcome{CreateOutcomeCreatedAndLive}) {
+			t.Fatalf("first Create = %v", got)
+		}
+		checkSlot()
+		stage.Abort()
+	case "stored", "staged":
+		begin := func(admission *WriteAdmission) (*EdgeAddTransaction[string, string], error) {
+			if lane == "stored" {
+				return graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{item}, stamp, admission)
+			}
+			return graph.BeginEdgeAdd([]EdgeItem[string]{item}, stamp, admission)
+		}
+		if !implicit && elapsed {
+			stage, err := begin(requireLive)
+			if stage != nil {
+				stage.Abort()
+			}
+			if stage != nil || !errors.Is(err, ErrEdgeEndpointNotLive) || graph.StorageError() != nil {
+				t.Fatalf("expected live endpoint refusal at equality, got %v/%v", stage, err)
+			}
+		}
+		stage, err := begin(admission)
+		if err != nil || stage == nil {
+			t.Fatalf("first Add: %v/%v", stage, err)
+		}
+		defer stage.Abort()
+		if got := stage.Result(); !slices.Equal(got, EdgeAddOutcomes{{Accepted: true, Effective: 3}}) {
+			t.Fatalf("first Add = %v", got)
+		}
+		checkSlot()
+		refused := errors.New("abort selection")
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+			if err := stage.StoreRows(ctx, rows, snap, writer, gen, keys); err != nil {
+				return err
+			}
+			return refused
+		}); !errors.Is(err, refused) {
+			t.Fatalf("selection did not reach injected refusal: %v", err)
+		}
+		stage.Abort()
+		if _, _, present, _ := graph.vertices.PeekResident(key.Tail); present || graph.VertexCount() != 2 || graph.EdgeCount() != 0 || len(graph.vertexHLC) != 0 {
+			t.Fatal("aborting the first Edge did not restore the finite omission")
+		}
+		stage, err = begin(admission)
+		if err != nil || stage == nil {
+			t.Fatalf("retry first Add: %v/%v", stage, err)
+		}
+		defer stage.Abort()
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+			return stage.StoreRows(ctx, rows, snap, writer, gen, keys)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		stage.StorageVerticesPublished(keys)
+		stage.Commit()
+	default:
+		var revivals EdgeEndpointRevivals[string]
+		if lane == "direct-put" {
+			result, observed, err := graph.PutEdgesCapturingEndpointRevivals([]EdgeItem[string]{item}, stamp, admission, false)
+			if err != nil || !slices.Equal(result, []PutOutcome{PutOutcomeAppliedAndLive}) {
+				t.Fatalf("direct Put = %v/%v", result, err)
+			}
+			revivals = observed
+		} else {
+			result, observed, err := graph.AddEdgesCapturingEndpointRevivals([]EdgeItem[string]{item}, stamp, admission)
+			if err != nil || !slices.Equal(result, EdgeAddOutcomes{{Accepted: true, Effective: 3}}) {
+				t.Fatalf("direct Add = %v/%v", result, err)
+			}
+			revivals = observed
+		}
+		if want != original && len(revivals) != 1 {
+			t.Fatalf("implicit revival proof = %v", revivals)
+		}
+		checkSlot()
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+			return graph.StoreRows(ctx, rows, snap, writer, gen, keys)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readVertex(old, original, false)
+	if lane == "create" {
+		if _, _, present, _ := graph.vertices.PeekResident(key.Tail); present || graph.VertexCount() != 2 || graph.EdgeCount() != 0 {
+			t.Fatal("aborting Create left an extra descriptor or changed counts")
+		}
+		return
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := graphstore.OpenExisting(ctx, path, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.WithReadView(func(view *graphstore.ReadView) error {
+		readVertex(view, want, true)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

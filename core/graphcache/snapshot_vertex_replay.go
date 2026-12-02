@@ -59,7 +59,7 @@ func (c *GraphCache[S, T]) prepareDenseVertexReplayProjectionLocked(ctx context.
 			}
 			key = c.dict.canonicalKey(key)
 		} else {
-			if clocked || !c.permanentIsolatedVertexLocked(key, row.Vertex.Expiration) {
+			if clocked || !c.isolatedVertexLocked(key) || !c.storage.omitsFiniteIsolatedVertices && !row.Vertex.Expiration.IsZero() {
 				return nil, c.storage.fence(fmt.Errorf("%w: ineligible omitted Vertex before GraphOnly replay", graphstore.ErrInvalidRow))
 			}
 			if _, err := c.storage.rows.DecodeVertexBytes(key, row.Vertex); err != nil {
@@ -79,8 +79,9 @@ func (c *GraphCache[S, T]) prepareDenseVertexReplayProjectionLocked(ctx context.
 	return dense, ctx.Err()
 }
 
-// GraphOnlyReplayVertexProjection owns only the compact Vertex slots of a
-// materialized replay. Its Edge and floor state stays with the replay owner.
+// GraphOnlyReplayVertexProjection owns the compact Vertex slots of a
+// materialized replay and any selected Vertex causal accounting. The replay
+// keeps ownership of its Edge projection and history.
 // The caller excludes all other publication from export through selection.
 type GraphOnlyReplayVertexProjection[S comparable, T any] struct {
 	graph       *GraphCache[S, T]
@@ -89,11 +90,19 @@ type GraphOnlyReplayVertexProjection[S comparable, T any] struct {
 	before      *cache.Cache[S, T]
 	vertices    *cache.Cache[S, T]
 	vertexCount int
+	causal      *replayVertexCausalAccounting
+}
+
+type replayVertexCausalAccounting struct {
+	at            time.Time
+	barriers      int
+	identities    int
+	identityBytes uint64
 }
 
 // PrepareGraphOnlyReplayVertexProjection verifies the normalized hidden cut at
-// the export sample. Keep finite slots and the exact live replay's retained
-// endpoints. Each other permanent Vertex needs only its committed row.
+// the export sample. Keep the replay's retained endpoints and the slots
+// required by its Vertex residency policy.
 func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Context, target *graphstore.Generation, at time.Time) (*GraphOnlyReplayVertexProjection[S, T], error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -105,31 +114,124 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 	if err := c.StorageError(); err != nil {
 		return nil, err
 	}
+	finite := store.omitsFiniteIsolatedVertices
+	if finite && (!store.trackVertexBarrierEdits || !c.vertexDeadlinesOwnMembership) {
+		return nil, graphstore.ErrGenerationChanged
+	}
 	projection := &GraphOnlyReplayVertexProjection[S, T]{
 		graph: c, store: store, target: target, before: c.vertices, vertices: cache.NewCache[S, T](c.defaultTTL),
 	}
 	projection.vertices.SetValueLoader(store.vertex)
+	restoreVertex := func(row graphstore.VertexEntry[S, T]) error {
+		if !cache.IsLiveAt(row.Vertex.Expiration, at) {
+			return fmt.Errorf("%w: elapsed Vertex after GraphOnly replay export", graphstore.ErrInvalidRow)
+		}
+		if !c.isolatedVertexLocked(row.Key) || !finite && !row.Vertex.Expiration.IsZero() {
+			key := c.dict.canonicalKey(row.Key)
+			var zero T
+			projection.vertices.UpsertWithExpiration(key, zero, row.Vertex.Expiration)
+			projection.vertices.ReleaseValue(key)
+		}
+		projection.vertexCount++
+		return nil
+	}
 	if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
-		for row, err := range store.rows.Recovery(staged).Vertices(ctx) {
+		recovery := store.rows.Recovery(staged)
+		if finite {
+			accounting, err := c.prepareReplayVertexCausalAccounting(ctx, recovery, at, restoreVertex)
+			projection.causal = accounting
+			return err
+		}
+		for row, err := range recovery.Vertices(ctx) {
 			if err != nil {
 				return err
 			}
-			if !cache.IsLiveAt(row.Vertex.Expiration, at) {
-				return fmt.Errorf("%w: elapsed Vertex after GraphOnly replay export", graphstore.ErrInvalidRow)
+			if err := restoreVertex(row); err != nil {
+				return err
 			}
-			if !c.permanentIsolatedVertexLocked(row.Key, row.Vertex.Expiration) {
-				key := c.dict.canonicalKey(row.Key)
-				var zero T
-				projection.vertices.UpsertWithExpiration(key, zero, row.Vertex.Expiration)
-				projection.vertices.ReleaseValue(key)
-			}
-			projection.vertexCount++
 		}
 		return ctx.Err()
 	}); err != nil {
 		return nil, err
 	}
 	return projection, nil
+}
+
+// The deadline index and materialized stamps already belong to the replay.
+// Prove that their live subset matches selected D4, then use that membership
+// to count the Vertex/HLC/D3/D4 union in one ordered Vertex and D3 walk.
+func (c *GraphCache[S, T]) prepareReplayVertexCausalAccounting(
+	ctx context.Context, recovery graphstore.RecoveryRows[S, T], at time.Time, restoreVertex func(graphstore.VertexEntry[S, T]) error,
+) (*replayVertexCausalAccounting, error) {
+	accounting := &replayVertexCausalAccounting{at: at}
+	countIdentity := func(key S) {
+		accounting.identities++
+		accounting.identityBytes += causalVertexIdentityBaseBytes + causalKeyPayloadBytes(key)
+	}
+	liveD4 := func(key S) bool {
+		deadline, found := c.vertexTombstoneDeadlines.deadline(key)
+		return found && deadline.After(at)
+	}
+	expectedD4 := 0
+	for _, entry := range c.vertexTombstoneDeadlines.entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if entry.deadline.IsZero() {
+			return nil, fmt.Errorf("%w: GraphOnly replay has an untimed Vertex D4", graphstore.ErrInvalidRow)
+		}
+		if entry.deadline.After(at) {
+			expectedD4++
+		}
+	}
+	for row, err := range recovery.FloorsOfKind(ctx, graphstore.VertexTombstone) {
+		if err != nil {
+			return nil, err
+		}
+		key := row.Key.Key
+		deadline, found := c.vertexTombstoneDeadlines.deadline(key)
+		if !found || !deadline.After(at) || !deadline.Equal(row.Floor.Expiration) || !c.vertexTombstones[key].matchesFloor(row.Floor) {
+			return nil, fmt.Errorf("%w: selected Vertex D4 differs from GraphOnly replay", graphstore.ErrInvalidRow)
+		}
+		expectedD4--
+		countIdentity(key)
+	}
+	if expectedD4 != 0 {
+		return nil, fmt.Errorf("%w: missing selected Vertex D4 from GraphOnly replay", graphstore.ErrInvalidRow)
+	}
+	err := recovery.VisitVerticesWithBarriers(ctx, func(row graphstore.VertexEntry[S, T], hasD3 bool) error {
+		if row.Vertex.HLC != (hlc.Timestamp{}) && !hasD3 && !liveD4(row.Key) {
+			countIdentity(row.Key)
+		}
+		return restoreVertex(row)
+	}, func(row graphstore.FloorEntry[S]) error {
+		accounting.barriers++
+		if !liveD4(row.Key.Key) {
+			countIdentity(row.Key.Key)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return accounting, nil
+}
+
+// The marker now owns the selected D4 subset. The older heap is untouched
+// before selection and can be pruned in place with no extra membership map.
+func (c *GraphCache[S, T]) installReplayVertexCausalAccountingLocked(p *replayVertexCausalAccounting) {
+	for c.vertexTombstoneDeadlines.Len() != 0 {
+		oldest := c.vertexTombstoneDeadlines.entries[0]
+		if oldest.deadline.After(p.at) {
+			break
+		}
+		c.updateVertexTombstoneDeadlineLocked(oldest.key, time.Time{}, false)
+	}
+	c.vertexBarrierCount = p.barriers
+	c.vertexCausalIdentityCount = p.identities
+	c.vertexCausalUsageBytes = p.identityBytes
+	c.vertexCausalHighWater = max(c.vertexCausalHighWater, p.identities)
+	c.updateVertexCausalBytesHighWaterLocked()
 }
 
 // Begin binds the prepared Vertex projection to the original Graph and
@@ -142,7 +244,7 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], t
 	graph.publicationGate.Lock()
 	graph.searchCommitMu.Lock()
 	if graph.storage != p.store || graph.vertices != p.before || !p.store.graphSnapshotReplay || graph.hasPendingVertexAbsencesLocked() ||
-		graph.StorageError() != nil {
+		p.store.omitsFiniteIsolatedVertices != (p.causal != nil) || graph.StorageError() != nil {
 		graph.searchCommitMu.Unlock()
 		graph.publicationGate.Unlock()
 		graph.mu.Unlock()
@@ -151,6 +253,9 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], t
 	stage := &WholeStateInstall[S, T]{cache: graph, previous: graph.wholeStateLocked(), requiresStorageSelector: true}
 	graph.vertices = p.vertices
 	graph.storage.vertexCount = p.vertexCount
+	if p.causal != nil {
+		stage.commitDescriptors = func() { graph.installReplayVertexCausalAccountingLocked(p.causal) }
+	}
 	return stage, nil
 }
 

@@ -1049,7 +1049,7 @@ func TestRestoreSparseStorageStartup(t *testing.T) {
 		"isolated-zero":  {Value: "no clock"},
 		"isolated-floor": {Value: "live over retained D3/D4", HLC: stamp},
 		"finite":         {Value: "scheduled", Expiration: deadline, HLC: stamp},
-		"tail":           {Value: "outgoing", HLC: stamp},
+		"tail":           {Value: "outgoing", Expiration: deadline, HLC: stamp},
 		"head":           {Value: "incoming"},
 		"self":           {Value: "loop"},
 		"former-tail":    {Value: "no live bucket", HLC: stamp},
@@ -1095,7 +1095,7 @@ func TestRestoreSparseStorageStartup(t *testing.T) {
 		EnableStorageKeyPrefixIndex(graph)
 		if err := db.WithReadView(func(view *graphstore.ReadView) error {
 			if sparse {
-				return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+				return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
 			}
 			return graph.RestoreStorageForServing(ctx, rows, view)
 		}); err != nil {
@@ -1108,14 +1108,14 @@ func TestRestoreSparseStorageStartup(t *testing.T) {
 	}
 	check := func(db *graphstore.DB, graph *GraphCache[string, string]) {
 		t.Helper()
-		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != len(seed)-1 || graph.vertices.Count() != 4 ||
+		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != len(seed)-1 || graph.vertices.Count() != 3 ||
 			graph.dict.len() != 3 || graph.EdgeCount() != 2 || graph.VertexHLCCount() != 0 || graph.prefixIndex != nil {
 			t.Fatalf("unexpected restored membership: applied=%d resident=%d dictionary=%d edges=%d clocks=%d",
 				graph.VertexCount(), graph.vertices.Count(), graph.dict.len(), graph.EdgeCount(), graph.VertexHLCCount())
 		}
 		for key, want := range seed {
 			_, expiration, resident, cold := graph.vertices.PeekResident(key)
-			keep := key == "finite" || key == "tail" || key == "head" || key == "self"
+			keep := key == "tail" || key == "head" || key == "self"
 			if resident != keep || keep && (!cold || !expiration.Equal(want.Expiration)) {
 				t.Fatalf("%q has wrong retained descriptor: %t/%t/%v", key, resident, cold, expiration)
 			}

@@ -1065,7 +1065,8 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 	if err := recovered.RestoreStagedStorage(ctx, rows, normalized, expired.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if recovered.vertexTombstones != nil || !recovered.vertexTombstoneRetention[liveD4.Key].Equal(retention) {
+	deadline, _ := recovered.vertexTombstoneDeadlineLocked(liveD4.Key)
+	if recovered.vertexTombstones != nil || !deadline.Equal(retention) {
 		t.Fatal("normal hidden recovery retained a committed D4 stamp before publication")
 	}
 	selectGeneration(normalized, recovered)
@@ -1277,7 +1278,7 @@ func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) 
 	older, newer := hlc.Timestamp{WallNs: at.UnixNano() - 2, NodeID: node}, hlc.Timestamp{WallNs: at.UnixNano() - 1, NodeID: node}
 	tail, head := "old-tail", "old-head"
 	seed := map[string]graphstore.Vertex[string]{
-		tail: {Value: "tail payload", HLC: older}, head: {Value: "head payload", HLC: older},
+		tail: {Value: "tail payload", Expiration: deadline, HLC: older}, head: {Value: "head payload", HLC: older},
 		"keep": {Value: "old payload", HLC: older}, "delete": {Value: "old removed payload", HLC: older},
 		"finite": {Value: "finite", Expiration: deadline, HLC: older},
 	}
@@ -1297,7 +1298,7 @@ func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) 
 		graph.applicationClock = func() time.Time { return at }
 		EnableStorageKeyPrefixIndex(graph)
 		if err := db.WithReadView(func(view *graphstore.ReadView) error {
-			return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+			return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1352,7 +1353,7 @@ func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) 
 		if err != nil || searchErr != nil {
 			t.Fatalf("prepare detached GraphOnly cut: %v/%v", err, searchErr)
 		}
-		if !candidate.OmitsPermanentIsolatedVertices() || candidate.VertexCount() != 5 || candidate.vertices.Count() != 3 || candidate.prefixIndex != nil {
+		if !candidate.OmitsPermanentIsolatedVertices() || candidate.VertexCount() != 5 || candidate.vertices.Count() != 2 || candidate.prefixIndex != nil {
 			t.Fatalf("staging materialized wrong descriptors: applied=%d resident=%d", candidate.VertexCount(), candidate.vertices.Count())
 		}
 		return target, candidate
@@ -1367,6 +1368,14 @@ func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) 
 	if stage, err := live.BeginGraphOnlyStorageGenerationInstall(dense, target); !errors.Is(err, graphstore.ErrGenerationChanged) {
 		stage.Abort()
 		t.Fatalf("sparse receiver admitted dense replacement: %v", err)
+	}
+	permanentOnly := live.NewStorageSnapshotCandidate()
+	if searchErr, err := permanentOnly.restoreStagedGraphOnlyStorage(ctx, rows, target, at, restoreStorageSparseGraphOnlySnapshot); searchErr != nil || err != nil {
+		t.Fatalf("prepare permanent-only comparison candidate: %v/%v", searchErr, err)
+	}
+	if stage, err := live.BeginGraphOnlyStorageGenerationInstall(permanentOnly, target); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		stage.Abort()
+		t.Fatalf("finite sparse receiver admitted mismatched omission policy: %v", err)
 	}
 	if stage, err := live.BeginGraphOnlyStorageGenerationInstall(abandoned, target); !errors.Is(err, graphstore.ErrGenerationChanged) {
 		stage.Abort()
@@ -1387,7 +1396,7 @@ func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) 
 	}
 	assertBefore := func() {
 		t.Helper()
-		if value, found, err := live.ReadVertex("keep"); err != nil || !found || value != "old payload" || live.vertices.Count() != 1 {
+		if value, found, err := live.ReadVertex("keep"); err != nil || !found || value != "old payload" || live.vertices.Count() != 0 {
 			t.Fatalf("rejected Snapshot changed old sparse projection: %q/%t/%v resident=%d", value, found, err, live.vertices.Count())
 		}
 	}
@@ -1407,7 +1416,7 @@ func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) 
 	stage.CommitStorageGeneration()
 	checkSelected := func(graph *GraphCache[string, string]) {
 		t.Helper()
-		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != 5 || graph.vertices.Count() != 3 || graph.VertexHLCCount() != 0 {
+		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != 5 || graph.vertices.Count() != 2 || graph.VertexHLCCount() != 0 {
 			t.Fatalf("selected sparse membership: applied=%d resident=%d clocks=%d", graph.VertexCount(), graph.vertices.Count(), graph.VertexHLCCount())
 		}
 		for key, want := range map[string]string{"keep": "new payload", "new": "isolated", tail: "tail payload", head: "head payload", "finite": "finite"} {

@@ -43,8 +43,9 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 	if err := graph.CompleteStorageRecovery(ctx); err != nil {
 		t.Fatal(err)
 	}
+	deadline, _ := graph.vertexTombstoneDeadlineLocked(key)
 	if graph.vertexCausalBarriers != nil || graph.vertexBarrierEdits != nil || graph.vertexTombstones != nil ||
-		graph.vertexTombstoneEdits != nil || !graph.vertexTombstoneRetention[key].Equal(oldD4.Expiration) ||
+		graph.vertexTombstoneEdits != nil || !deadline.Equal(oldD4.Expiration) ||
 		graph.CausalMetadataStats().VertexEntries != 1 {
 		t.Fatal("settled D3+D4 did not share one identity")
 	}
@@ -83,9 +84,10 @@ func TestStorageVertexBarrierEditsKeepStageAbortAndWALRepairDistinct(t *testing.
 		t.Fatalf("staged rejection = %v", err)
 	}
 	tx.Abort()
+	deadline, _ = graph.vertexTombstoneDeadlineLocked(key)
 	if len(graph.vertexBarrierEdits) != 1 || graph.vertexBarrierEdits["other"] != other || graph.vertexCausalBarriers != nil ||
 		graph.vertexTombstoneEdits != nil || graph.vertexTombstones != nil ||
-		!graph.vertexTombstoneRetention[key].Equal(oldD4.Expiration) {
+		!deadline.Equal(oldD4.Expiration) {
 		t.Fatal("staged abort changed the settled D4 or the unrelated D3")
 	}
 	tx = begin()
@@ -488,7 +490,8 @@ func TestServingVertexTombstoneAcknowledgesOnlyExactDeadline(t *testing.T) {
 		FloorEntry: graphstore.FloorEntry[string]{Key: floor, Floor: obsolete},
 	}, false)
 	graph.mu.Unlock()
-	if graph.vertexTombstones != nil || !graph.vertexTombstoneRetention[key].Equal(shorter) ||
+	retainedDeadline, _ := graph.vertexTombstoneDeadlineLocked(key)
+	if graph.vertexTombstones != nil || !retainedDeadline.Equal(shorter) ||
 		!graph.vertexTombstoneEdits[key].matchesFloor(want) {
 		t.Fatal("a stale publication or expiry retired an independent D4 deadline")
 	}

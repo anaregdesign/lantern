@@ -12,6 +12,11 @@ import (
 )
 
 func TestOmittedVertexReadsAndExactLocalStages(t *testing.T) {
+	t.Run("permanent", func(t *testing.T) { testOmittedVertexReadsAndExactLocalStages(t, false) })
+	t.Run("finite", func(t *testing.T) { testOmittedVertexReadsAndExactLocalStages(t, true) })
+}
+
+func testOmittedVertexReadsAndExactLocalStages(t *testing.T, finite bool) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -28,6 +33,14 @@ func TestOmittedVertexReadsAndExactLocalStages(t *testing.T) {
 		"d4":   {Value: "old D4", HLC: clock(2)},
 		"zero": {Value: "old zero"},
 	}
+	now := time.Now()
+	deadline := now.Add(time.Hour)
+	if finite {
+		for key, row := range original {
+			row.Expiration = deadline
+			original[key] = row
+		}
+	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		for key, row := range original {
 			if err := rows.PutVertex(w, gen, key, row); err != nil {
@@ -38,7 +51,6 @@ func TestOmittedVertexReadsAndExactLocalStages(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
 	graph := NewGraphCacheWithStaging[string, string](0)
 	graph.applicationClock = func() time.Time { return now }
 	if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorageForServing(ctx, rows, view) }); err != nil {
@@ -48,6 +60,7 @@ func TestOmittedVertexReadsAndExactLocalStages(t *testing.T) {
 		t.Fatal(err)
 	}
 	graph.storage.omitsPermanentIsolatedVertices = true
+	graph.storage.omitsFiniteIsolatedVertices = finite
 	for key := range original {
 		if !graph.vertices.Detach(key) {
 			t.Fatalf("expected cold slot for %q", key)
@@ -79,15 +92,47 @@ func TestOmittedVertexReadsAndExactLocalStages(t *testing.T) {
 	}
 	checkPoint("live", "old live", true)
 	checkBatch([]string{"zero", "missing", "live", "zero"}, []string{"old zero", "<absent>", "old live", "old zero"})
+	if finite {
+		for _, sample := range []struct {
+			at   time.Time
+			live bool
+		}{{deadline.Add(-time.Nanosecond), true}, {deadline, false}} {
+			graph.mu.RLock()
+			err := graph.visitStoredVerticesLocked(ctx, []string{"live", "zero"}, sample.at, func(key, value string, found bool) {
+				if found != sample.live || found && value != original[key].Value {
+					t.Errorf("omitted Vertex %q at %v = %q/%t, expected live=%t", key, sample.at, value, found, sample.live)
+				}
+			})
+			graph.mu.RUnlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	item := VertexItem[string, string]{Key: "live", Value: "new live"}
 	skip, err := graph.BeginVertexPutContext(ctx, []VertexItem[string, string]{item}, clock(3), true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if out := skip.Result().Outcomes; !slices.Equal(out, []PutOutcome{PutOutcomeConditionNotMet}) {
-		t.Fatalf("ifAbsent did not see checked permanent primary: %v", out)
+		t.Fatalf("ifAbsent did not see checked live primary: %v", out)
 	}
 	skip.Abort()
+	if finite {
+		started := now
+		now = deadline
+		resurrect, err := graph.BeginVertexPutContext(ctx, []VertexItem[string, string]{item}, clock(3), true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(resurrect.Abort)
+		if out := resurrect.Result().Outcomes; !slices.Equal(out, []PutOutcome{PutOutcomeAppliedAndLive}) || graph.vertexCountLocked() != 3 {
+			t.Fatalf("ifAbsent at deadline = %v/%d, want replacement of existing physical row", out, graph.vertexCountLocked())
+		}
+		resurrect.Abort()
+		now = started
+		checkPoint("live", "old live", true)
+	}
 	applyPut := func() *VertexPutTransaction[string, string] {
 		t.Helper()
 		tx, err := graph.BeginVertexPutContext(ctx, []VertexItem[string, string]{{Key: "live", Expiration: now.Add(-time.Second)}, item}, clock(3), false, nil)
@@ -180,12 +225,14 @@ func TestOmittedVertexReadsAndExactLocalStages(t *testing.T) {
 		t.Fatalf("selected sparse census or causal accounting is inconsistent: %+v/%v", stats, graph.StorageError())
 	}
 	for key, want := range original {
-		if got, present, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !present || got != want {
+		if got, present, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !present ||
+			got.Value != want.Value || got.HLC != want.HLC || !got.Expiration.Equal(want.Expiration) {
 			t.Fatalf("old pin changed for %q: %+v/%t/%v", key, got, present, err)
 		}
 	}
 	// The omission policy cannot treat an unrepresented finite Vertex as
 	// a valid sparse positive or silently hide the inconsistent projection.
+	graph.storage.omitsFiniteIsolatedVertices = false
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		return rows.PutVertex(w, gen, "finite without slot", graphstore.Vertex[string]{Value: "finite", Expiration: now.Add(time.Hour)})
 	}); err != nil {

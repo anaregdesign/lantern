@@ -273,3 +273,202 @@ func TestSparseGraphOnlyLegacyReplaySelectsCompactProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFiniteGraphOnlyReplaySelectsExactVertexAccounting(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	open := func() *graphstore.DB {
+		t.Helper()
+		db, err := graphstore.Open(ctx, dir, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+	db := open()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Second)
+	now := at.Add(-time.Minute)
+	future := at.Add(time.Hour)
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall, NodeID: node} }
+	d3 := func(key string) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
+	}
+	d4 := func(key string) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
+	}
+	edge := graphstore.EdgeKey[string]{Tail: "endpoint", Head: "head"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for key, row := range map[string]graphstore.Vertex[string]{
+			"elapsed":  {Value: "old with D4", HLC: stamp(2), Expiration: at},
+			"clocked":  {Value: "old with clock", HLC: stamp(3), Expiration: at},
+			"live":     {Value: "kept", HLC: stamp(4), Expiration: future},
+			"remove":   {Value: "stale during replay", HLC: stamp(5), Expiration: future},
+			"endpoint": {Value: "retained Edge endpoint", HLC: stamp(6), Expiration: future},
+			"head":     {Value: "head"},
+		} {
+			if err := rows.PutVertex(w, gen, key, row); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			rows.PutFloor(w, gen, d4("elapsed"), graphstore.Floor{HLC: stamp(1), Expiration: future}),
+			rows.PutFloor(w, gen, d4("live"), graphstore.Floor{HLC: stamp(1), Expiration: future}),
+			rows.PutFloor(w, gen, d4("elapsed-d4-only"), graphstore.Floor{HLC: stamp(1), Expiration: at}),
+			rows.PutEdge(w, gen, edge, graphstore.Edge{}),
+			rows.ReplaceSource(w, gen, edge, graphstore.SourceID{ContribID: [24]byte{1}}, nil, &graphstore.Source{Weight: 2, HLC: stamp(8)}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restore := func(db *graphstore.DB) *GraphCache[string, string] {
+		t.Helper()
+		if err := rows.BuildSourceOrder(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		graph := NewGraphCacheWithStaging[string, string](0)
+		graph.applicationClock = func() time.Time { return now }
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	graph := restore(db)
+	graph.storage.omitsFiniteIsolatedVertices = true
+	for _, key := range []string{"elapsed", "clocked", "live", "remove"} {
+		if !graph.vertices.Detach(key) {
+			t.Fatalf("test could not omit finite descriptor %q", key)
+		}
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	bucket := graph.edges.bucket(edge.Tail, edge.Head)
+	now = at
+	if err := graph.BeginStorageGraphSnapshotReplay(ctx); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := graph.BeginStoredSnapshotVertexReplay(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(replay.ApplyBarrier("remove", stamp(10)), replay.Close()); err != nil {
+		t.Fatal(err)
+	}
+	legacyVertices := graph.vertices
+	beforeStats, beforeCount := graph.CausalMetadataStats(), graph.VertexCount()
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	cutoff, err := graph.WriteGraphOnlyReplayStorageGeneration(ctx, rows, target)
+	if err != nil || !cutoff.Equal(at) {
+		t.Fatalf("flagged replay export sample = %v/%v", cutoff, err)
+	}
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		return rows.DeleteFloor(w, gen, d4("live"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if projection, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, cutoff); projection != nil || !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("missing selected D4 accepted: %v/%v", projection, err)
+	}
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		return rows.PutFloor(w, gen, d4("live"), graphstore.Floor{HLC: stamp(1), Expiration: future})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	projection, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, cutoff)
+	if err != nil || projection.vertexCount != 3 || projection.vertices.Count() != 2 || projection.causal.barriers != 3 || projection.causal.identities != 5 {
+		t.Fatalf("selected preparation did not prove exact censuses: %v/%v", projection, err)
+	}
+	begin := func() *WholeStateInstall[string, string] {
+		t.Helper()
+		stage, err := projection.Begin(graph, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(stage.Abort)
+		return stage
+	}
+	refused := errors.New("test: refuse finite replay selection")
+	stage := begin()
+	if err := target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return refused }); !errors.Is(err, refused) {
+		t.Fatalf("selector refusal = %v", err)
+	}
+	stage.Abort()
+	if graph.vertices != legacyVertices || graph.VertexCount() != beforeCount || graph.vertexBarrierCount != 1 ||
+		graph.CausalMetadataStats() != beforeStats || graph.vertexTombstoneDeadlines.Len() != 3 {
+		t.Fatal("refused selector changed the legacy Vertex or D4 preimage")
+	}
+	stage = begin()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	stage.CommitStorageGeneration()
+	stats := graph.CausalMetadataStats()
+	if graph.VertexCount() != 3 || graph.vertices.Count() != 2 || graph.vertexBarrierCount != 3 || stats.VertexEntries != 5 ||
+		graph.vertexTombstoneDeadlines.Len() != 2 || !stats.OldestVertexRetentionDeadline.Equal(future) ||
+		stats.VertexEntriesHighWater < beforeStats.VertexEntriesHighWater || stats.VertexEstimatedBytesHighWater < beforeStats.VertexEstimatedBytesHighWater {
+		t.Fatalf("selected finite replay state: count=%d resident=%d D3=%d stats=%+v", graph.VertexCount(), graph.vertices.Count(), graph.vertexBarrierCount, stats)
+	}
+	if graph.edges.bucket(edge.Tail, edge.Head) != bucket || graph.storage.graphSnapshotReplay || graph.vertexCausalBarriers != nil || graph.vertexTombstones != nil {
+		t.Fatal("selection replaced the Edge graph or retained materialized Vertex history")
+	}
+	if value, found, err := graph.ReadVertex("live"); err != nil || !found || value != "kept" {
+		t.Fatalf("selected finite Vertex = %q/%t/%v", value, found, err)
+	}
+	if err := db.WithReadView(func(active *graphstore.ReadView) error {
+		for _, key := range []string{"clocked", "elapsed", "remove"} {
+			if _, found, err := rows.GetVertex(active.Snapshot, active.Generation, key); err != nil || found {
+				t.Fatalf("selected retired Vertex %q remains: %t/%v", key, found, err)
+			}
+		}
+		floor, found, err := rows.GetFloor(active.Snapshot, active.Generation, d3("clocked"))
+		if err != nil || !found || floor.HLC != stamp(3) {
+			t.Fatalf("selected physical expiry D3 = %+v/%t/%v", floor, found, err)
+		}
+		graph.mu.RLock()
+		applied, err := graph.appliedVertexBarrierFromCutLocked(active, "clocked")
+		graph.mu.RUnlock()
+		if err != nil || applied != floor {
+			t.Fatalf("live applied D3 unavailable after selection: %+v/%v", applied, err)
+		}
+		if mark, err := graphstore.VertexExpiryWatermark(ctx, active.Snapshot, active.Generation); err != nil || !mark.Equal(at) {
+			t.Fatalf("selected expiry watermark = %v/%v", mark, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if oldV, found, err := rows.GetVertex(old.Snapshot, old.Generation, "elapsed"); err != nil || !found || oldV.HLC != stamp(2) {
+		t.Fatalf("old Backup pin lost its finite row: %+v/%t/%v", oldV, found, err)
+	}
+	if oldD4, found, err := rows.GetFloor(old.Snapshot, old.Generation, d4("elapsed-d4-only")); err != nil || !found || !oldD4.Expiration.Equal(at) {
+		t.Fatalf("old Backup pin lost its D4: %+v/%t/%v", oldD4, found, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := restore(open())
+	current := reopened.CausalMetadataStats()
+	if reopened.VertexCount() != graph.VertexCount() || reopened.vertexBarrierCount != graph.vertexBarrierCount || current.VertexEntries != stats.VertexEntries ||
+		current.VertexEstimatedBytes != stats.VertexEstimatedBytes || !current.OldestVertexRetentionDeadline.Equal(stats.OldestVertexRetentionDeadline) ||
+		reopened.storage.omitsFiniteIsolatedVertices {
+		t.Fatalf("reopen accounting differs: selected=%+v reopened=%+v", stats, current)
+	}
+}

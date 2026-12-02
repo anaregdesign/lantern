@@ -53,7 +53,7 @@ type vertexTransactionState struct {
 	vertexPrefix       []string
 	dictReverse        []string
 	dictRefcounts      []uint32
-	vertexDeadlines    []causalDeadlineEntry[string]
+	vertexDeadlines    map[string]time.Time
 	vertexHLCHighWater int
 	vertexHLC          map[string]hlc.Timestamp
 	vertexTombstones   map[string]tombstoneEntry
@@ -73,7 +73,12 @@ func captureVertexTransactionState(c *GraphCache[string, string]) vertexTransact
 		}
 		return true
 	})
-	state.vertexDeadlines = append([]causalDeadlineEntry[string](nil), c.vertexTombstoneDeadlines...)
+	if c.vertexTombstoneDeadlines.Len() > 0 {
+		state.vertexDeadlines = make(map[string]time.Time, c.vertexTombstoneDeadlines.Len())
+		for key, position := range c.vertexTombstoneDeadlines.positions {
+			state.vertexDeadlines[key] = c.vertexTombstoneDeadlines.entries[position].deadline
+		}
+	}
 	state.vertexHLCHighWater = c.vertexHLCHighWater
 	state.vertexHLC = mapsClone(c.vertexHLC)
 	state.vertexTombstones = mapsClone(c.vertexTombstones)
@@ -191,4 +196,16 @@ func newColdSnapshotTestGraph(t *testing.T) (*GraphCache[string, string], Snapsh
 		t.Fatal("failed to install applied warm Vertex")
 	}
 	return graph, cold, warm
+}
+
+func stageExpectedSnapshotExpiryWatermark(t *testing.T, target *graphstore.Generation, deadline time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	if err := target.InspectBase(ctx, func(base *graphstore.ReadView, _ graphstore.GenerationRows) error {
+		return target.Apply(func(gen uint64, w graphstore.Writer) error {
+			return graphstore.StageVertexExpiryWatermark(ctx, base.Snapshot, w, gen, deadline)
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

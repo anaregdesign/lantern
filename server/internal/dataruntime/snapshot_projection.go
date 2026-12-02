@@ -21,6 +21,7 @@ const (
 	snapshotProjectionCoveredAdds
 	snapshotProjectionReceiptReset
 	snapshotProjectionReceiptVertexReset
+	snapshotProjectionReceiptEdgeRemoval
 )
 
 // snapshotProjectionSelection carries one prepared projection and the exact
@@ -36,7 +37,9 @@ type snapshotProjectionSelection struct {
 	coldBase                           *graphcache.ColdVertexSnapshotBase
 	vertexReplacement                  *graphstore.GraphVertexReplacement[string]
 	edgeInsertion                      *graphstore.SnapshotEdgeInsertions[string]
+	sparseEdgeInsertion                *graphcache.SparseSnapshotEdgeInsertion[string, *pb.Vertex]
 	edgeReset                          *graphcache.SnapshotEdgeResetReuse[string, *pb.Vertex]
+	edgeRemoval                        *graphstore.SnapshotEdgeRemoval[string]
 	appends                            *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
 	beginEdgeFold                      func() (func(bool), error)
 	coveredAdds                        *graphcache.CoveredSnapshotAddReuse
@@ -122,13 +125,19 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 	case snapshotProjectionVertexReplacement:
 		stage, err = runtime.graph.BeginVertexReplacementStorageGenerationInstall(p.candidate, p.coldBase, p.vertexReplacement, p.appends)
 	case snapshotProjectionEdgeInsertion:
-		stage, err = runtime.graph.BeginSnapshotGraphEditsStorageGenerationInstall(p.candidate, p.coldBase, p.vertexReplacement, p.edgeInsertion, p.appends)
+		if p.sparseEdgeInsertion != nil {
+			stage, err = p.sparseEdgeInsertion.Begin(runtime.graph, p.candidate, p.target, p.edgeInsertion)
+		} else {
+			stage, err = runtime.graph.BeginSnapshotGraphEditsStorageGenerationInstall(p.candidate, p.coldBase, p.vertexReplacement, p.edgeInsertion, p.appends)
+		}
 	case snapshotProjectionSourceAppends:
 		stage, err = runtime.graph.BeginStorageGenerationInstallWithSourceAppends(p.candidate, p.coldBase, p.appends)
 	case snapshotProjectionReceiptReset:
 		stage, err = runtime.graph.BeginStorageGenerationInstallWithEdgeReset(p.candidate, p.coldBase, p.edgeReset)
 	case snapshotProjectionReceiptVertexReset:
 		stage, err = runtime.graph.BeginVertexReplacementStorageGenerationInstallWithEdgeReset(p.candidate, p.coldBase, p.vertexReplacement, p.edgeReset)
+	case snapshotProjectionReceiptEdgeRemoval:
+		stage, err = runtime.graph.BeginSnapshotEdgeRemovalStorageGenerationInstall(p.candidate, p.coldBase, p.edgeRemoval)
 	default:
 		return nil, errors.New("service: unknown Snapshot projection method")
 	}

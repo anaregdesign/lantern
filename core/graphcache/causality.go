@@ -180,7 +180,7 @@ func (c *GraphCache[S, T]) putEdgeWithExpirationHLC(tail, head S, w float32, exp
 	return c.applyEdgePutLocked(item, ts, now, nil, omitted) != PutOutcomeSuperseded
 }
 
-func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp, now time.Time, revivals *EdgeEndpointRevivals[S], omitted map[S]bool) PutOutcome {
+func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp, now time.Time, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S]) PutOutcome {
 	tail, head := item.Tail, item.Head
 	state := c.edgeCausalStateLocked(tail, head)
 	effect := state.transition(putWriteAt(item.Expiration, item.CausalBarrier, now), ts, now)
@@ -331,8 +331,6 @@ func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedClockLocked(key S, re
 
 func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedIdentityLocked(key S, retainsIdentity bool) bool {
 	present := c.dropVertexTombstoneProjectionLocked(key)
-	c.compactVertexTombstoneDeadlinesLocked()
-	c.refreshOldestVertexTombstoneDeadlineLocked()
 	if present {
 		c.updateVertexCausalIdentityLocked(key, true, retainsIdentity)
 	}

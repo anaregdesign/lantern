@@ -30,8 +30,8 @@ func (tx *EdgeDeleteTransaction[S, T]) StorageEdgesPublished() {
 			continue
 		}
 		for _, endpoint := range [...]S{plan.key.Tail, plan.key.Head} {
-			if s.cache.retireIsolatedStoredEndpointLocked(endpoint) {
-				s.undo.retiredEndpoints = append(s.undo.retiredEndpoints, endpoint)
+			if expiry, retired := s.cache.retireIsolatedStoredEndpointLocked(endpoint); retired {
+				s.undo.retiredEndpoints = append(s.undo.retiredEndpoints, retiredEdgeEndpoint[S]{key: endpoint, expiration: expiry})
 			}
 		}
 	}

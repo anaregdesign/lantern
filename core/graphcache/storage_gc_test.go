@@ -22,11 +22,168 @@ func TestStorageExpirySurvivesClockRollback(t *testing.T) {
 	}
 }
 
-func TestOnlineStorageGCRetiresIsolatedPermanentDescriptors(t *testing.T) {
+func TestOnlineStorageExpiryCountsOmittedFiniteVertices(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Unix(8420, 0).UTC()
+	deadline, staleDeadline := start.Add(time.Minute), start.Add(2*time.Minute)
+	old, newer := hlc.Timestamp{WallNs: 10}, hlc.Timestamp{WallNs: 20}
+	barrier := func(key string) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
+	}
+	seeds := map[string]graphstore.Vertex[string]{
+		"startup":    {Value: "expired at recovery", Expiration: start, HLC: old},
+		"clocked":    {Value: "keep newer existing floor", Expiration: deadline, HLC: old},
+		"translated": {Value: "preserve this clock as a new floor", Expiration: deadline, HLC: old},
+		"zero":       {Value: "no causal floor", Expiration: deadline},
+		"renewed":    {Value: "original", Expiration: staleDeadline, HLC: old},
+		"kept":       {Value: "untouched permanent"},
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for key, row := range seeds {
+			if err := rows.PutVertex(w, gen, key, row); err != nil {
+				return err
+			}
+		}
+		return rows.PutFloor(w, gen, barrier("clocked"), graphstore.Floor{HLC: newer})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := start
+	restore := func(db *graphstore.DB) *GraphCache[string, string] {
+		t.Helper()
+		graph := NewGraphCacheWithStaging[string, string](0)
+		graph.applicationClock = func() time.Time { return now }
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	graph := restore(db)
+	if graph.VertexCount() != 5 || graph.vertices.Count() != 0 {
+		t.Fatalf("startup expiry and finite omission: applied=%d resident=%d", graph.VertexCount(), graph.vertices.Count())
+	}
+	initial := graph.CausalMetadataStats()
+	oldView, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = oldView.Close() })
+	now = staleDeadline
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	apply := func(commit func() error) error { return commit() }
+	if _, _, _, err := graph.reclaimOnlineStorage(canceled, apply, now); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled expiry = %v", err)
+	}
+	refused := errors.New("refuse before expiry selection")
+	if _, _, _, err := graph.reclaimOnlineStorage(ctx, func(func() error) error { return refused }, now); !errors.Is(err, refused) {
+		t.Fatalf("refused expiry = %v", err)
+	}
+	if graph.VertexCount() != 5 || graph.CausalMetadataStats() != initial || graph.StorageError() != nil {
+		t.Fatal("expiry refusal changed the applied graph")
+	}
+	var renewed bool
+	newDeadline := now.Add(time.Hour)
+	renewOnce := func(commit func() error) error {
+		if !renewed {
+			renewed = true
+			stage, err := graph.BeginVertexPutContext(ctx, []VertexItem[string, string]{
+				{Key: "renewed", Value: "new payload", Expiration: newDeadline},
+			}, newer, false, nil)
+			if err != nil {
+				return err
+			}
+			defer stage.Abort()
+			scope := StorageKeys[string]{Vertices: []string{"renewed"}}
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return stage.StoreRows(ctx, rows, snap, w, gen, scope)
+			}); err != nil {
+				return err
+			}
+			stage.StorageVerticesPublished(scope)
+			stage.Commit()
+		}
+		return commit()
+	}
+	if vertices, edges, dangling, err := graph.reclaimOnlineStorage(ctx, renewOnce, now); err != nil || vertices != 3 || edges != 0 || dangling != 0 {
+		t.Fatalf("expiry after renewal = %d/%d/%d/%v", vertices, edges, dangling, err)
+	}
+	if graph.VertexCount() != 2 || graph.vertices.Count() != 0 || graph.CausalMetadataStats() != initial {
+		t.Fatalf("expiry count/physical slots/causal usage = %d/%d/%+v", graph.VertexCount(), graph.vertices.Count(), graph.CausalMetadataStats())
+	}
+	if vertices, _, _, err := graph.reclaimOnlineStorage(ctx, apply, now); err != nil || vertices != 0 || graph.VertexCount() != 2 {
+		t.Fatalf("repeat expiry = %d/%v, physical count %d", vertices, err, graph.VertexCount())
+	}
+	for _, key := range []string{"clocked", "translated", "zero", "renewed"} {
+		if row, present, err := rows.GetVertex(oldView.Snapshot, oldView.Generation, key); err != nil || !present || row != seeds[key] {
+			t.Fatalf("old pinned row %q = %+v/%t/%v", key, row, present, err)
+		}
+	}
+	if err := errors.Join(oldView.Close(), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := graphstore.OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	now = start.Add(-time.Nanosecond)
+	if graph := restore(reopened); graph.VertexCount() != 2 || graph.vertices.Count() != 0 || graph.CausalMetadataStats() != initial {
+		t.Fatalf("reopened count/causal usage = %d/%+v", graph.VertexCount(), graph.CausalMetadataStats())
+	}
+	if err := reopened.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		watermark, err := graphstore.VertexExpiryWatermark(ctx, snap, gen)
+		if err != nil || !watermark.Equal(deadline) {
+			t.Fatalf("watermark = %v/%v, want last actually reclaimed deadline %v", watermark, err, deadline)
+		}
+		for key, want := range map[string]hlc.Timestamp{"startup": old, "clocked": newer, "translated": old, "zero": {}} {
+			if _, present, err := rows.GetVertexMetadata(snap, gen, key); err != nil || present {
+				t.Fatalf("reclaimed metadata %q = %t/%v", key, present, err)
+			}
+			if _, present, err := rows.GetVertex(snap, gen, key); err != nil || present {
+				t.Fatalf("reclaimed primary %q = %t/%v", key, present, err)
+			}
+			floor, present, err := rows.GetFloor(snap, gen, barrier(key))
+			if err != nil || present != (want != (hlc.Timestamp{})) || floor.HLC != want {
+				t.Fatalf("D3 for %q = %+v/%t/%v", key, floor, present, err)
+			}
+		}
+		row, present, err := rows.GetVertex(snap, gen, "renewed")
+		if err != nil || !present || row.HLC != newer || row.Value != "new payload" || !row.Expiration.Equal(newDeadline) {
+			t.Fatalf("renewed row = %+v/%t/%v", row, present, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOnlineStorageGCRetiresIsolatedDescriptors(t *testing.T) {
+	for _, name := range []string{"permanent only", "including finite"} {
+		t.Run(name, func(t *testing.T) { testOnlineStorageGCIsolatedDescriptors(t, name == "including finite") })
+	}
+}
+
+func testOnlineStorageGCIsolatedDescriptors(t *testing.T, omitFinite bool) {
+	t.Helper()
 	ctx := t.Context()
 	const isolated, shared, neighbor = "isolated", "shared", "neighbor"
 	const structural, warm, finite = "structural", "warm", "finite"
-	start := time.Unix(1000, 0)
+	start := time.Now().UTC()
 	at := start.Add(time.Minute)
 	node := hlc.NodeID{1}
 	stamp := hlc.Timestamp{WallNs: 13, NodeID: node}
@@ -37,6 +194,13 @@ func TestOnlineStorageGCRetiresIsolatedPermanentDescriptors(t *testing.T) {
 		structural: {Value: "original structural", HLC: stamp},
 		warm:       {Value: "committed value", HLC: stamp},
 		finite:     {Value: "finite value", HLC: stamp, Expiration: at.Add(time.Hour)},
+	}
+	mode := restoreStorageSparseStartup
+	if omitFinite {
+		mode |= restoreStorageOmitFinite
+		structuralVertex := seeds[structural]
+		structuralVertex.Expiration = at.Add(2 * time.Hour)
+		seeds[structural] = structuralVertex
 	}
 	ttl := graphstore.EdgeKey[string]{Tail: isolated, Head: shared}
 	standby := graphstore.EdgeKey[string]{Tail: shared, Head: neighbor}
@@ -84,7 +248,7 @@ func TestOnlineStorageGCRetiresIsolatedPermanentDescriptors(t *testing.T) {
 		graph.applicationClock = func() time.Time { return now }
 		EnableStorageKeyPrefixIndex(graph)
 		if err := db.WithReadView(func(view *graphstore.ReadView) error {
-			return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup)
+			return graph.restoreActiveStorage(ctx, rows, view, mode)
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -127,15 +291,22 @@ func TestOnlineStorageGCRetiresIsolatedPermanentDescriptors(t *testing.T) {
 	if vertices, edges, dangling, err := graph.reclaimOnlineStorage(ctx, maintenance, at); err != nil || vertices != 0 || edges != 3 || dangling != 0 {
 		t.Fatalf("online GC retired %d Vertices, %d Edges, %d dangling: %v", vertices, edges, dangling, err)
 	}
-	for _, key := range []string{isolated, structural} {
+	retired := []string{isolated, structural}
+	retained := []string{shared, neighbor}
+	if omitFinite {
+		retired = append(retired, finite)
+	} else {
+		retained = append(retained, finite)
+	}
+	for _, key := range retired {
 		if _, _, present, _ := graph.vertices.PeekResident(key); present {
-			t.Errorf("permanent endpoint %q still has a resident descriptor after last Edge", key)
+			t.Errorf("endpoint %q still has a resident descriptor after last Edge", key)
 		}
 		if got, found := graph.GetVertex(key); !found || got != seeds[key].Value {
 			t.Errorf("omitted Vertex %q = %q/%t", key, got, found)
 		}
 	}
-	for _, key := range []string{shared, neighbor, finite} {
+	for _, key := range retained {
 		if _, expires, present, cold := graph.vertices.PeekResident(key); !present || !cold || !expires.Equal(seeds[key].Expiration) {
 			t.Errorf("live incident or finite Vertex %q lost its cold descriptor", key)
 		}
@@ -165,10 +336,13 @@ func TestOnlineStorageGCRetiresIsolatedPermanentDescriptors(t *testing.T) {
 		t.Fatal(err)
 	}
 	graph = restore()
-	if graph.VertexCount() != len(seeds) || graph.vertices.Count() != 3 || graph.EdgeCount() != 1 {
+	if graph.VertexCount() != len(seeds) || graph.vertices.Count() != len(retained) || graph.EdgeCount() != 1 {
 		t.Fatalf("reopened count drift: Vertices %d/%d Edges %d", graph.VertexCount(), graph.vertices.Count(), graph.EdgeCount())
 	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if watermark, err := graphstore.VertexExpiryWatermark(ctx, view.Snapshot, view.Generation); err != nil || !watermark.IsZero() {
+			t.Fatalf("last Edge removal advanced Vertex expiry watermark: %v/%v", watermark, err)
+		}
 		for key, seed := range seeds {
 			got, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
 			if err != nil || !found || got.Value != seed.Value || got.HLC != seed.HLC || !got.Expiration.Equal(seed.Expiration) {
@@ -183,6 +357,28 @@ func TestOnlineStorageGCRetiresIsolatedPermanentDescriptors(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if omitFinite {
+		now = seeds[finite].Expiration
+		if vertices, edges, dangling, err := graph.reclaimOnlineStorage(ctx, maintenance, now); err != nil || vertices != 1 || edges != 0 || dangling != 0 {
+			t.Fatalf("reclaim of the retired finite endpoint = %d/%d/%d/%v", vertices, edges, dangling, err)
+		}
+		if graph.VertexCount() != len(seeds)-1 || graph.CausalMetadataStats().VertexEntries != stats.VertexEntries {
+			t.Fatal("expiry of the retired descriptor did not remove exactly one physical Vertex and retain its causal floor")
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			watermark, err := graphstore.VertexExpiryWatermark(ctx, view.Snapshot, view.Generation)
+			if err != nil || !watermark.Equal(now) {
+				t.Fatalf("retired endpoint expiry watermark = %v/%v; want %v", watermark, err, now)
+			}
+			floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: finite})
+			if err != nil || !found || floor.HLC != stamp {
+				t.Fatalf("retired endpoint expiry floor = %+v/%t/%v", floor, found, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

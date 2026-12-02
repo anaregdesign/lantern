@@ -31,6 +31,9 @@ type storageResidency[S comparable, T any] struct {
 	// Omission is allowed only with a serving projection that owns every
 	// applied Vertex absence and resolves a missing isolated slot on disk.
 	omitsPermanentIsolatedVertices bool
+	// Finite isolated Vertices use the same checked disk lookup. Their expiry
+	// and causal clocks remain owned by the durable row until reclamation.
+	omitsFiniteIsolatedVertices bool
 	// Startup has validated elapsed Vertex payloads and will install their D3
 	// transitions from committed chunks after the serving owner's admission.
 	recoveryVertexFloorsPending bool
@@ -216,7 +219,12 @@ func (c *GraphCache[S, T]) releasePublishedVertexLocked(key S) {
 	delete(c.vertexHLC, key)
 	if c.storage.omitsPermanentIsolatedVertices {
 		_, expiration, present, _ := c.vertices.PeekResident(key)
-		if present && c.permanentIsolatedVertexLocked(key, expiration) {
+		// A detached Reset can retain committed incidence outside the
+		// applied dictionary until its original WAL settles.
+		allowFinite := c.storage.omitsFiniteIsolatedVertices && c.storage.readsOmittedVertexSlots() &&
+			c.storage.expectedGeneration == 0 && !c.storage.recoveryExpired && !c.storage.hasDetachedReset.Load() &&
+			c.pendingVertexAbsenceLocked(key) == nil
+		if present && c.canOmitVertexDescriptorLocked(key, expiration, allowFinite) {
 			c.vertices.Detach(key)
 			return
 		}

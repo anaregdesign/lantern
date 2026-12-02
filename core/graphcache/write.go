@@ -24,11 +24,11 @@ func (c *GraphCache[S, T]) addEdgeContribHLCLocked(tail, head S, w float32, expi
 	return c.addEdgeContribHLCModeLocked(tail, head, w, expiration, contribID, ts, now, false, nil, nil)
 }
 
-func (c *GraphCache[S, T]) addEdgeContribHLCModeLocked(tail, head S, w float32, expiration time.Time, contribID ContribID, ts hlc.Timestamp, now time.Time, noEndpointCreation bool, revivals *EdgeEndpointRevivals[S], omitted map[S]bool) (applied bool, effective float32) {
+func (c *GraphCache[S, T]) addEdgeContribHLCModeLocked(tail, head S, w float32, expiration time.Time, contribID ContribID, ts hlc.Timestamp, now time.Time, noEndpointCreation bool, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S]) (applied bool, effective float32) {
 	if !contribID.IsZero() && c.edgeContributionTombstoneLockedAt(EdgeContributionKey[S]{Tail: tail, Head: head, ContribID: contribID}, now) {
 		return false, c.edges.liveSumAt(tail, head, now)
 	}
-	clocks, err := c.implicitEdgeVertexClocksLocked(tail, head, now, noEndpointCreation)
+	clocks, err := c.implicitEdgeVertexClocksLocked(tail, head, now, noEndpointCreation, omitted)
 	if err != nil {
 		return false, 0
 	}
@@ -132,7 +132,7 @@ func (c *GraphCache[S, T]) putEdgeModeLockedAt(tail, head S, w float32, expirati
 		c.deleteEdgeLocked(tail, head)
 		return false
 	}
-	clocks, err := c.implicitEdgeVertexClocksLocked(tail, head, now, noEndpointCreation)
+	clocks, err := c.implicitEdgeVertexClocksLocked(tail, head, now, noEndpointCreation, nil)
 	if err != nil {
 		return false
 	}
@@ -146,8 +146,8 @@ func (c *GraphCache[S, T]) putEdgeModeLockedAt(tail, head S, w float32, expirati
 	return true
 }
 
-func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expiration time.Time, before, ts hlc.Timestamp, derivedAggregate, noEndpointCreation bool, now time.Time, revivals *EdgeEndpointRevivals[S], omitted map[S]bool) bool {
-	clocks, err := c.implicitEdgeVertexClocksLocked(tail, head, now, noEndpointCreation)
+func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expiration time.Time, before, ts hlc.Timestamp, derivedAggregate, noEndpointCreation bool, now time.Time, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S]) bool {
+	clocks, err := c.implicitEdgeVertexClocksLocked(tail, head, now, noEndpointCreation, omitted)
 	if err != nil {
 		return false
 	}
@@ -177,11 +177,32 @@ func (c *GraphCache[S, T]) ensureEdgeVerticesLocked(tail, head S, expiration, no
 	}
 }
 
-func (c *GraphCache[S, T]) implicitEdgeVertexClocksLocked(tail, head S, now time.Time, noEndpointCreation bool) (map[S]hlc.Timestamp, error) {
+func (c *GraphCache[S, T]) implicitEdgeVertexClocksLocked(tail, head S, now time.Time, noEndpointCreation bool, omitted omittedEdgeEndpoints[S]) (map[S]hlc.Timestamp, error) {
 	if noEndpointCreation {
 		return nil, nil
 	}
-	return c.coldVertexClocksLocked([]S{tail, head}, &now)
+	keys := []S{tail, head}
+	clocks, err := c.coldVertexClocksLocked(keys, &now)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range keys {
+		if row := omitted[key]; row.present && !cache.IsLiveAt(row.meta.Expiration, now) {
+			clocks = retainOmittedEndpointClock(clocks, key, row.meta.HLC)
+		}
+	}
+	return clocks, nil
+}
+
+func retainOmittedEndpointClock[S comparable](clocks map[S]hlc.Timestamp, key S, stamp hlc.Timestamp) map[S]hlc.Timestamp {
+	if stamp == (hlc.Timestamp{}) {
+		return clocks
+	}
+	if clocks == nil {
+		clocks = make(map[S]hlc.Timestamp)
+	}
+	clocks[key] = stamp
+	return clocks
 }
 
 // deleteEdgeLocked removes one edge and updates all edge-owned secondary
