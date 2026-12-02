@@ -35,47 +35,83 @@ func appendSourceOrderStamp(dst []byte, stamp hlc.Timestamp) []byte {
 	return appendHLC(dst, stamp)
 }
 
-// GraphSourceInsertions describes exact explicit Source inserts on one
-// existing Edge. The caller must keep lookup stable until comparison ends.
+// GraphSourceInsertions describes exact explicit Source inserts. The caller
+// must keep their lookup stable until comparison ends.
 type GraphSourceInsertions struct {
 	count   int
 	matches func(tarp.Entry) bool
 }
 
 // SourceInsertions binds the canonical primary and order rows for count
-// distinct Contribution identities. Any additional Graph row is a difference.
+// distinct Contribution identities on one existing Edge.
 func (r *Rows[K, V]) SourceInsertions(gen uint64, key EdgeKey[K], count int, lookup func([24]byte) (Source, bool)) (*GraphSourceInsertions, error) {
-	if count <= 0 || count > math.MaxInt/2 || lookup == nil {
+	if lookup == nil {
 		return nil, ErrInvalidRow
 	}
-	primary, err := r.edgeKey(gen, sourceFamily, key)
-	if err != nil {
-		return nil, err
+	return r.SourceInsertionsForEdges(gen, []EdgeKey[K]{key}, count, func(_ EdgeKey[K], id [24]byte) (Source, bool) {
+		return lookup(id)
+	})
+}
+
+// SourceInsertionsForEdges binds only the affected Edge prefixes. Count is
+// the number of distinct (Edge, Contribution) identities across those keys.
+func (r *Rows[K, V]) SourceInsertionsForEdges(gen uint64, keys []EdgeKey[K], count int, lookup func(EdgeKey[K], [24]byte) (Source, bool)) (*GraphSourceInsertions, error) {
+	if len(keys) == 0 || count < len(keys) || count > math.MaxInt/2 || lookup == nil {
+		return nil, ErrInvalidRow
 	}
-	order, err := r.edgeKey(gen, sourceOrderFamily, key)
-	if err != nil {
-		return nil, err
+	prefixes := make(map[string]EdgeKey[K], len(keys)*2)
+	for _, key := range keys {
+		for _, family := range [...]byte{sourceFamily, sourceOrderFamily} {
+			raw, err := r.edgeKey(gen, family, key)
+			if err != nil {
+				return nil, err
+			}
+			prefix := string(raw)
+			if _, duplicate := prefixes[prefix]; duplicate {
+				return nil, ErrInvalidRow
+			}
+			prefixes[prefix] = key
+		}
 	}
 	return &GraphSourceInsertions{count: 2 * count, matches: func(row tarp.Entry) bool {
-		switch {
-		case len(row.Key) == len(primary)+sourceIdentitySize && bytes.HasPrefix(row.Key, primary):
-			id := row.Key[len(primary):]
-			if id[0] != explicitSource {
+		const familyOffset = 1 + 8 // graph domain followed by the generation ID
+		if len(row.Key) <= familyOffset {
+			return false
+		}
+		family := row.Key[familyOffset]
+		suffix := sourceIdentitySize
+		switch family {
+		case sourceFamily:
+		case sourceOrderFamily:
+			suffix += hlcSize
+			if len(row.Value) != 0 {
 				return false
 			}
-			want, ok := lookup([24]byte(id[1:]))
-			return ok && bytes.Equal(row.Value, encodeSource(want))
-		case len(row.Key) == len(order)+hlcSize+sourceIdentitySize && bytes.HasPrefix(row.Key, order):
-			stamp, id := row.Key[len(order):len(order)+hlcSize], row.Key[len(order)+hlcSize:]
-			if id[0] != explicitSource || len(row.Value) != 0 {
-				return false
-			}
-			want, ok := lookup([24]byte(id[1:]))
-			var scratch [hlcSize]byte
-			return ok && bytes.Equal(stamp, appendSourceOrderStamp(scratch[:0], want.HLC))
 		default:
 			return false
 		}
+		if len(row.Key) <= familyOffset+suffix {
+			return false
+		}
+		prefix, id := row.Key[:len(row.Key)-suffix], row.Key[len(row.Key)-sourceIdentitySize:]
+		key, bound := prefixes[string(prefix)]
+		if !bound || id[0] != explicitSource {
+			return false
+		}
+		contribution := [24]byte(id[1:])
+		if contribution == ([24]byte{}) {
+			return false
+		}
+		want, ok := lookup(key, contribution)
+		if !ok || want.DerivedAggregate {
+			return false
+		}
+		if family == sourceFamily {
+			return bytes.Equal(row.Value, encodeSource(want))
+		}
+		stamp := row.Key[len(prefix) : len(prefix)+hlcSize]
+		var scratch [hlcSize]byte
+		return bytes.Equal(stamp, appendSourceOrderStamp(scratch[:0], want.HLC))
 	}}, nil
 }
 

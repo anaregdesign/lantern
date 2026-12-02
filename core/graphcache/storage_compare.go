@@ -259,9 +259,12 @@ func (c *GraphCache[S, T]) matchesSnapshotAddBucket(ctx context.Context, rows *g
 		expected.AddSource(edit.Source.Weight, edit.Source.Expiration, true)
 	}
 	matches := bucket.fold.Count == expected.Count && (bucket.storedSummaryInvalid || matchesStoredSummary(bucket.fold, expected))
-	if matches && reuse != nil && reuse.key == row.Key && !bucket.storedSummaryInvalid &&
+	if matches && reuse != nil && !bucket.storedSummaryInvalid &&
 		math.Float32bits(bucket.fold.Weight) == math.Float32bits(expected.Weight) {
-		reuse.bucket, reuse.pending, reuse.fold = bucket, pending, expected
+		if index, covered := reuse.byKey[row.Key]; covered {
+			proof := &reuse.buckets[index]
+			proof.bucket, proof.pending, proof.fold = bucket, pending, expected
+		}
 	}
 	return matches, nil
 }

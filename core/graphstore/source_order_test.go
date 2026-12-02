@@ -296,3 +296,65 @@ func TestSourceOrderFoldMatchesCanonicalFloat32AndReadBudget(t *testing.T) {
 		t.Fatalf("pinned order changed = %+v", got)
 	}
 }
+
+func TestSourceInsertionsForEdgesBindBothRowsToCompositeIdentity(t *testing.T) {
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const generation = 7
+	a, b := EdgeKey[string]{Tail: "tail", Head: "head"}, EdgeKey[string]{Tail: "head", Head: "tail"}
+	id := SourceID{ContribID: [24]byte{1}}
+	values := map[EdgeKey[string]]Source{
+		a: {HLC: hlc.Timestamp{WallNs: 11}, Weight: 1},
+		b: {HLC: hlc.Timestamp{WallNs: 22}, Weight: 2},
+	}
+	lookup := func(key EdgeKey[string], contribution [24]byte) (Source, bool) {
+		value, found := values[key]
+		return value, found && contribution == id.ContribID
+	}
+	inserts, err := rows.SourceInsertionsForEdges(generation, []EdgeKey[string]{a, b}, 2, lookup)
+	if err != nil || inserts.count != 4 {
+		t.Fatalf("two-bucket Source proof = %+v/%v", inserts, err)
+	}
+	bucketRows := func(gen uint64, key EdgeKey[string], source Source) (primary, order tarp.Entry) {
+		t.Helper()
+		tuple, err := rows.sourceTuple(gen, sourceFamily, key, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		primary.Key, err = sourceTupleCodec.Encode(tuple)
+		if err != nil {
+			t.Fatal(err)
+		}
+		primary.Value = encodeSource(source)
+		order.Key, err = tuple.orderKey(source.HLC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return primary, order
+	}
+	for _, tc := range []struct {
+		name string
+		gen  uint64
+		key  EdgeKey[string]
+		row  Source
+		want bool
+	}{
+		{"first bucket", generation, a, values[a], true},
+		{"second bucket with same ID", generation, b, values[b], true},
+		{"source moved to another bucket", generation, b, values[a], false},
+		{"unknown bucket", generation, EdgeKey[string]{Tail: a.Tail, Head: "other"}, values[a], false},
+		{"different generation", generation + 1, a, values[a], false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary, order := bucketRows(tc.gen, tc.key, tc.row)
+			if got, gotOrder := inserts.matches(primary), inserts.matches(order); got != tc.want || gotOrder != tc.want {
+				t.Fatalf("matched primary=%t order=%t, want %t", got, gotOrder, tc.want)
+			}
+		})
+	}
+	if _, err := rows.SourceInsertionsForEdges(generation, []EdgeKey[string]{a, a}, 2, lookup); !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("duplicate affected bucket = %v", err)
+	}
+}

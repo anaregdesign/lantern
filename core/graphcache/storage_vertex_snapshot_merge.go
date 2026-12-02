@@ -80,12 +80,16 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 		db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage(),
 		reuseDescriptors: reusable && len(adds) == 0,
 	}
-	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.bucket != nil {
+	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
 		base.coveredAddReuse = &CoveredSnapshotAddReuse{
 			begin: reuse.begin,
 			insertions: func(gen uint64) (*graphstore.GraphSourceInsertions, error) {
-				return rows.SourceInsertions(gen, reuse.key, len(adds), func(id [24]byte) (graphstore.Source, bool) {
-					identity := EdgeContributionKey[S]{Tail: reuse.key.Tail, Head: reuse.key.Head, ContribID: id}
+				keys := make([]graphstore.EdgeKey[S], 0, len(reuse.owner.buckets))
+				for _, bucket := range reuse.owner.buckets {
+					keys = append(keys, bucket.key)
+				}
+				return rows.SourceInsertionsForEdges(gen, keys, len(adds), func(key graphstore.EdgeKey[S], id [24]byte) (graphstore.Source, bool) {
+					identity := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}
 					add, found := adds[identity]
 					if !found {
 						return graphstore.Source{}, false

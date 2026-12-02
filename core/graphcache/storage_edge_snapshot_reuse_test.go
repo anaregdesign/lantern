@@ -28,9 +28,24 @@ func TestSnapshotAddReuseCandidateRequiresCompletePermanentExistingOwner(t *test
 		}
 	}
 	o := makeOwner()
-	if candidate := snapshotAddReuseCandidate(addsFor(o)); candidate == nil || candidate.owner != o || candidate.key != key {
+	if candidate := snapshotAddReuseCandidate(addsFor(o)); candidate == nil || candidate.owner != o || len(candidate.buckets) != 1 {
 		t.Fatal("complete owner failed eligibility")
 	}
+
+	second := graphstore.EdgeKey[string]{Tail: "another", Head: "edge"}
+	multi := makeOwner()
+	multi.buckets = append(multi.buckets, ownedStoredEdgeAppend[string]{key: second, rows: []storedEdgeAppendSource{
+		{SourceEntry: graphstore.SourceEntry{ID: graphstore.SourceID{ContribID: [24]byte{1}}}},
+	}})
+	complete := addsFor(multi)
+	secondIdentity := EdgeContributionKey[string]{Tail: second.Tail, Head: second.Head, ContribID: ContribID{1}}
+	complete[secondIdentity] = witness{owner: multi, bucketIndex: 1}
+	if candidate := snapshotAddReuseCandidate(complete); candidate == nil || candidate.owner != multi || len(candidate.buckets) != 2 {
+		t.Fatal("complete multi-bucket owner failed eligibility")
+	}
+	omitted := addsFor(multi)
+	swapped := addsFor(multi)
+	swapped[secondIdentity] = witness{owner: multi, bucketIndex: 0}
 	finite := makeOwner()
 	finite.buckets[0].rows[1].Source.Expiration = time.Unix(100, 0)
 	newBucket := makeOwner()
@@ -44,6 +59,8 @@ func TestSnapshotAddReuseCandidateRequiresCompletePermanentExistingOwner(t *test
 		adds owners
 	}{
 		{"incomplete", partial},
+		{"missing later bucket", omitted},
+		{"wrong bucket witness", swapped},
 		{"finite source", addsFor(finite)},
 		{"new bucket", addsFor(newBucket)},
 		{"different owners", multiple},
