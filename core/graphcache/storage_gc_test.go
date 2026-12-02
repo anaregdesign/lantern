@@ -315,7 +315,7 @@ func TestOnlineStorageExpiryErrorOutcomes(t *testing.T) {
 }
 
 func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
-	for _, mode := range []string{"online", "standalone"} {
+	for _, mode := range []string{"serving-online", "serving-standalone", "standalone"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
 			node := hlc.NodeID{1}
@@ -360,11 +360,18 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := errors.Join(c.RestoreStorage(ctx, rows, view), view.Close()); err != nil {
+				restoreRows := c.RestoreStorageForServing
+				if mode == "standalone" {
+					restoreRows = c.RestoreStorage
+				}
+				if err := errors.Join(restoreRows(ctx, rows, view), view.Close()); err != nil {
 					t.Fatal(err)
 				}
 				if err := c.CompleteStorageRecovery(ctx); err != nil {
 					t.Fatal(err)
+				}
+				if mode != "standalone" && c.vertexCausalBarriers != nil {
+					t.Fatal("serving recovery materialized the settled barrier")
 				}
 				return c
 			}
@@ -402,10 +409,7 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 			}
 			gate := func(commit func() error) error { return commit() }
 			now = d4Deadline.Add(-time.Nanosecond)
-			if mode == "online" {
-				// Online maintenance already has the exact writer's D3 witness.
-				// Force it to prove survival without consulting the mirror.
-				delete(c.vertexCausalBarriers, barrier.Key)
+			if mode == "serving-online" {
 				if _, _, _, err := c.reclaimOnlineStorage(ctx, gate, now); err != nil {
 					t.Fatal(err)
 				}
@@ -438,6 +442,9 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 
 			now = d4Deadline.Add(-time.Second)
 			after := c.CausalMetadataStats()
+			if mode != "standalone" && c.vertexCausalBarriers != nil {
+				t.Fatal("D4 expiry materialized the surviving settled D3")
+			}
 			if after.VertexEntries != 2 || !after.OldestVertexRetentionDeadline.IsZero() ||
 				after.VertexEntriesHighWater != before.VertexEntriesHighWater || c.VertexHLCCount() != 0 {
 				t.Fatalf("expiry removed the surviving cold causal membership: %+v", after)
