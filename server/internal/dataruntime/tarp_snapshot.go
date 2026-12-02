@@ -195,21 +195,12 @@ func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) b
 }
 
 type preparedTarpGraphSnapshot struct {
-	target                *graphstore.Generation
-	baseGeneration        uint64
-	relay                 tarpRelayCut
-	origins               map[hlc.NodeID]originRow
-	watermarks            *graphSnapshotWatermarks
-	graph                 *graphcache.GraphCache[string, *pb.Vertex]
-	reuseGraphDescriptors bool
-	coldBase              *graphcache.ColdVertexSnapshotBase
-	vertexReplacement     *graphstore.GraphVertexReplacement[string]
-	edgeInsertion         *graphstore.SnapshotEdgeInsertions[string]
-	topologyAppends       *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
-	coveredAddReuse       *graphcache.CoveredSnapshotAddReuse
-	beginEdgeReuse        func() (func(bool), error)
-	pendingAdds           snapshotAddOwners
-	pendingAddsAt         time.Time
+	projection    snapshotProjectionSelection
+	relay         tarpRelayCut
+	origins       map[hlc.NodeID]originRow
+	watermarks    *graphSnapshotWatermarks
+	pendingAdds   snapshotAddOwners
+	pendingAddsAt time.Time
 }
 
 type graphSnapshotWatermarks struct {
@@ -278,7 +269,9 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 					return s.snapshotShapeProbeError(ctx, err)
 				}
 				if reset != nil {
-					base.beginResetReuse = reset
+					base.projection.method = snapshotProjectionEdgeFold
+					base.projection.coldBase = initial.coldBase
+					base.projection.beginEdgeFold = reset
 					return nil
 				}
 				insertion, err := initial.vertexMerge.CompareProtectedEdgeInsertions(active.Rows(), staged)
@@ -286,15 +279,17 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 					return s.snapshotShapeProbeError(ctx, err)
 				}
 				if insertion != nil {
+					var appends *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
 					counts := insertion.ExistingSourceAppends()
 					if len(counts) != 0 {
-						appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), initial.rows.Recovery(staged), counts, initial.at)
+						appends, err = s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), initial.rows.Recovery(staged), counts, initial.at)
 						if err != nil || appends == nil {
 							return s.snapshotShapeProbeError(ctx, err)
 						}
-						base.topologyAppends = appends
 					}
-					base.edgeInsertion = insertion
+					base.projection.method = snapshotProjectionEdgeInsertion
+					base.projection.coldBase = initial.coldBase
+					base.projection.edgeInsertion, base.projection.appends = insertion, appends
 					return nil
 				}
 				replacement, err := initial.rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, initial.at)
@@ -304,7 +299,11 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 				if replacement != nil && replacement.VertexInsertions() != nil && !initial.coldBase.CanReuseVertexInsertionDescriptors(active) {
 					return nil
 				}
-				base.vertexReplacement = replacement
+				if replacement != nil {
+					base.projection.method = snapshotProjectionVertexReplacement
+					base.projection.coldBase = initial.coldBase
+					base.projection.vertexReplacement = replacement
+				}
 				return nil
 			}
 		}
@@ -323,40 +322,61 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err != nil {
 		return nil, err
 	}
-	prepared := &preparedTarpGraphSnapshot{target: target, beginEdgeReuse: base.beginResetReuse}
-	if base.equalGraph && compareAddedSources {
-		prepared.beginEdgeReuse, err = initial.vertexMerge.PrepareAddedSourceReuse(s.runtime.graph)
+	projection := base.projection
+	if initial != nil {
+		projection, err = s.prepareInitialSnapshotProjection(ctx, initial, base, coveredAddReuse, compareAddedSources)
 		if err != nil {
 			return nil, err
 		}
-		base.equalGraph = prepared.beginEdgeReuse != nil
-	}
-	prepared.reuseGraphDescriptors = base.equalGraph || base.beginResetReuse != nil || base.vertexReplacement != nil || base.edgeInsertion != nil
-	if base.equalGraph {
-		prepared.coveredAddReuse = coveredAddReuse
-	}
-	if initial != nil {
-		if base.vertexReplacement != nil || base.edgeInsertion != nil {
-			prepared.coldBase = initial.coldBase
-			prepared.vertexReplacement = base.vertexReplacement
-			prepared.edgeInsertion = base.edgeInsertion
-			prepared.topologyAppends = base.topologyAppends
-		}
-		if initial.graph == nil && !base.equalGraph && base.beginResetReuse == nil {
-			initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()
-			if !prepared.reuseGraphDescriptors {
-				initial.searchIndexErr, err = initial.graph.RestoreStagedGraphOnlyStorage(ctx, initial.rows, target, initial.at)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		prepared.graph = initial.graph
 	}
 	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(len(origins)), digest: base.graphDigest}
-	prepared.baseGeneration, prepared.relay = base.generation, next
-	prepared.origins, prepared.watermarks = origins, watermarks
-	return prepared, nil
+	return &preparedTarpGraphSnapshot{projection: projection, relay: next, origins: origins, watermarks: watermarks}, nil
+}
+
+func (s *Executor) prepareInitialSnapshotProjection(
+	ctx context.Context, initial *initialTarpGraphSnapshot, base tarpSnapshotBase,
+	covered *graphcache.CoveredSnapshotAddReuse, compareAddedSources bool,
+) (snapshotProjectionSelection, error) {
+	projection := base.projection
+	if base.equalGraph {
+		switch {
+		case covered != nil:
+			projection.method = snapshotProjectionCoveredAdds
+			projection.coldBase, projection.coveredAdds = initial.coldBase, covered
+			return projection, nil
+		case compareAddedSources:
+			begin, err := initial.vertexMerge.PrepareAddedSourceReuse(s.runtime.graph)
+			if err != nil {
+				return snapshotProjectionSelection{}, err
+			}
+			if begin != nil {
+				projection.method = snapshotProjectionEdgeFold
+				projection.coldBase, projection.beginEdgeFold = initial.coldBase, begin
+				return projection, nil
+			}
+		default:
+			projection.method, projection.coldBase = snapshotProjectionEquivalent, initial.coldBase
+			return projection, nil
+		}
+	}
+	if projection.method == snapshotProjectionEdgeFold {
+		return projection, nil
+	}
+	if initial.graph == nil {
+		initial.graph = s.runtime.graph.NewStorageSnapshotCandidate()
+		if !projection.reusesDescriptors() {
+			var err error
+			initial.searchIndexErr, err = initial.graph.RestoreStagedGraphOnlyStorage(ctx, initial.rows, projection.target, initial.at)
+			if err != nil {
+				return snapshotProjectionSelection{}, err
+			}
+		}
+	}
+	if !projection.reusesDescriptors() {
+		projection.method = snapshotProjectionDetached
+	}
+	projection.candidate = initial.graph
+	return projection, nil
 }
 
 // publishTarpGraphSnapshot runs under the final publication latch. The
@@ -370,10 +390,11 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 	}
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
-	if prepared.reuseGraphDescriptors {
+	projection := prepared.projection
+	if projection.reusesDescriptors() {
 		wantFaults := 1
-		if prepared.coveredAddReuse != nil {
-			owners := prepared.coveredAddReuse.OwnerCount()
+		if projection.method == snapshotProjectionCoveredAdds {
+			owners := projection.coveredAdds.OwnerCount()
 			if owners == 0 || len(prepared.pendingAdds) < owners {
 				return publicationGapError()
 			}
@@ -386,56 +407,28 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 			return err
 		}
 	}
-	beginReuse := prepared.beginEdgeReuse
-	if prepared.coveredAddReuse != nil {
-		beginReuse = prepared.coveredAddReuse.Begin
+	graphStage, err := projection.begin(s.runtime)
+	if errors.Is(err, graphstore.ErrGenerationChanged) {
+		return publicationGapError()
 	}
-	var finishReuse func(bool)
-	if beginReuse != nil {
-		var err error
-		finishReuse, err = beginReuse()
-		if errors.Is(err, graphstore.ErrGenerationChanged) {
-			return publicationGapError()
-		}
-		if err != nil {
-			return err
-		}
-		defer finishReuse(false)
+	if err != nil {
+		return err
 	}
-	var graphStage *graphcache.WholeStateInstall[string, *pb.Vertex]
-	if prepared.graph != nil {
-		s.runtime.configureCandidateOperationalPolicy(prepared.graph)
-		var err error
-		switch {
-		case prepared.vertexReplacement != nil:
-			graphStage, err = s.runtime.graph.BeginVertexReplacementStorageGenerationInstall(prepared.graph, prepared.coldBase, prepared.vertexReplacement, nil)
-		case prepared.edgeInsertion != nil:
-			graphStage, err = s.runtime.graph.BeginSnapshotEdgeInsertionsStorageGenerationInstall(prepared.graph, prepared.coldBase, prepared.edgeInsertion, prepared.topologyAppends)
-		default:
-			graphStage, err = s.runtime.graph.BeginWholeStateInstall(prepared.graph)
-		}
-		if errors.Is(err, graphstore.ErrGenerationChanged) {
-			return publicationGapError()
-		}
-		if err != nil {
-			return err
-		}
-		defer graphStage.Abort()
-	}
+	defer graphStage.abort()
 	clockStage := s.clock.BeginSnapshotCut(remote)
 	defer clockStage.Abort()
 	next.floor = clockStage.Floor()
-	if err := prepared.target.Apply(func(gen uint64, b graphstore.Writer) error {
+	if err := projection.target.Apply(func(gen uint64, b graphstore.Writer) error {
 		b.Put(tarpServiceKey(gen, tarpRelayManifest), next.encode(r.namespace))
 		return nil
 	}); err != nil {
 		return err
 	}
-	_, err := s.log.CommitPreparedBoundary(next.digest, next.floor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
+	_, err = s.log.CommitPreparedBoundary(next.digest, next.floor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
-		err := prepared.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
+		err := projection.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if err := check(); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
@@ -448,7 +441,7 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 			if err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
-			if active != prepared.baseGeneration || actual != next {
+			if !projection.matchesCuts(active, staged) || actual != next {
 				return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot publication cut changed")}
 			}
 			return nil
@@ -458,12 +451,7 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		}
 		return err
 	}, func(mutationlog.Entry) {
-		if graphStage != nil {
-			graphStage.CommitStorageGeneration()
-		}
-		if finishReuse != nil {
-			finishReuse(true)
-		}
+		graphStage.commit()
 		s.origins.installSnapshotCut(prepared.origins)
 		if prepared.watermarks != nil {
 			for _, cutoff := range prepared.watermarks.cutoffs {
@@ -476,8 +464,8 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 		}
 		clockStage.Commit()
 	})
-	if err == nil && graphStage == nil && finishReuse == nil {
-		if prepared.reuseGraphDescriptors {
+	if err == nil && graphStage == nil {
+		if projection.reusesDescriptors() {
 			s.runtime.graph.EquivalentStorageGenerationPublished()
 		} else {
 			s.runtime.graph.StorageGenerationPublished()
@@ -540,14 +528,11 @@ func verifySnapshotPendingSource(ctx context.Context, snap *tarp.Snapshot, gener
 }
 
 type tarpSnapshotBase struct {
-	generation        uint64
-	relay             tarpRelayCut
-	graphDigest       [32]byte
-	equalGraph        bool
-	vertexReplacement *graphstore.GraphVertexReplacement[string]
-	edgeInsertion     *graphstore.SnapshotEdgeInsertions[string]
-	topologyAppends   *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
-	beginResetReuse   func() (func(bool), error)
+	generation  uint64
+	relay       tarpRelayCut
+	graphDigest [32]byte
+	equalGraph  bool
+	projection  snapshotProjectionSelection
 }
 
 // Both native installers validate the staged graph and its active relay base
@@ -560,6 +545,7 @@ func (r *tarpRelay) inspectSnapshotGraph(
 	var base tarpSnapshotBase
 	inspect := func(active, staged graphstore.GenerationRows) error {
 		base.generation = active.ID()
+		base.projection.bind(target, active.ID())
 		raw, err := active.ServiceRecord(tarpRelayManifest)
 		if err != nil {
 			return err
@@ -646,7 +632,8 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	if err != nil {
 		return nil, err
 	}
-	var reusedGraph *receiptGraphReuse
+	projection := snapshotProjectionSelection{method: snapshotProjectionDetached}
+	projection.bind(target, 0)
 	graph := item.candidate.Graph
 	if item.candidate.PrepareGraph != nil {
 		var at time.Time
@@ -657,7 +644,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if graph == nil || at.IsZero() {
 			return nil, errors.New("service: incomplete prepared receipt graph")
 		}
-		reusedGraph, err = s.reusableReceiptGraph(ctx, rows, target, at)
+		reusedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at)
 		if err != nil {
 			return nil, err
 		}
@@ -668,10 +655,13 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 			if !graph.StorageBoundTo(target.Database()) {
 				return nil, errors.New("service: prepared receipt graph lacks its target storage binding")
 			}
+		} else {
+			projection = *reusedGraph
 		}
 	} else if err := graph.WriteStorageGeneration(ctx, rows, target); err != nil {
 		return nil, err
 	}
+	projection.candidate = graph
 	active := item.capture.Receipts
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}
 	writeReceipts := func(list []mutationreceipt.Receipt, retired *mutationreceipt.Epoch) error {
@@ -725,23 +715,16 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}
 	ok = true
 	return &tarpReceiptInstall{
-		target: target, graph: graph, ledger: cut, originCount: len(item.capture.Origins), reusedGraph: reusedGraph,
+		projection: projection, ledger: cut, originCount: len(item.capture.Origins),
 	}, nil
-}
-
-type receiptGraphReuse struct {
-	base              *graphcache.ColdVertexSnapshotBase
-	appends           *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
-	vertexReplacement *graphstore.GraphVertexReplacement[string]
-	edgeInsertion     *graphstore.SnapshotEdgeInsertions[string]
 }
 
 // reusableReceiptGraph compares and certifies the prepared Graph on one
 // reserved cut. Drift retries before allocating a detached projection.
 func (s *Executor) reusableReceiptGraph(
 	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time,
-) (*receiptGraphReuse, error) {
-	var reused *receiptGraphReuse
+) (*snapshotProjectionSelection, error) {
+	var reused *snapshotProjectionSelection
 	err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		var counts map[graphstore.EdgeKey[string]]int
 		var matches bool
@@ -796,7 +779,17 @@ func (s *Executor) reusableReceiptGraph(
 			vertexReplacement != nil && vertexReplacement.VertexInsertions() != nil && !certified.CanReuseVertexInsertionDescriptors(active) {
 			return nil
 		}
-		reuse := &receiptGraphReuse{base: certified, vertexReplacement: vertexReplacement, edgeInsertion: edgeInsertion}
+		reuse := &snapshotProjectionSelection{
+			method: snapshotProjectionEquivalent, coldBase: certified, vertexReplacement: vertexReplacement, edgeInsertion: edgeInsertion,
+		}
+		switch {
+		case edgeInsertion != nil:
+			reuse.method = snapshotProjectionEdgeInsertion
+		case vertexReplacement != nil:
+			reuse.method = snapshotProjectionVertexReplacement
+		case len(counts) != 0:
+			reuse.method = snapshotProjectionSourceAppends
+		}
 		if len(counts) != 0 {
 			appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), rows.Recovery(staged), counts, at)
 			if err != nil || appends == nil {
@@ -804,6 +797,7 @@ func (s *Executor) reusableReceiptGraph(
 			}
 			reuse.appends = appends
 		}
+		reuse.bind(target, active.Generation)
 		reused = reuse
 		return nil
 	})
@@ -862,16 +856,15 @@ func stageTarpOrigins(ctx context.Context, target *graphstore.Generation, origin
 }
 
 type tarpReceiptInstall struct {
-	target      *graphstore.Generation
-	graph       *graphcache.GraphCache[string, *pb.Vertex]
+	projection  snapshotProjectionSelection
 	ledger      tarpReceiptCut
 	originCount int
-	reusedGraph *receiptGraphReuse
 }
 
 func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpReceiptInstall, marker receiptBaselineMarker, release func(mutationlog.Entry)) error {
 	r := s.runtime.tarp
-	base, err := r.inspectSnapshotGraph(ctx, stage.target, false, nil, nil)
+	projection := stage.projection
+	base, err := r.inspectSnapshotGraph(ctx, projection.target, false, nil, nil)
 	if err != nil {
 		if errors.Is(err, graphstore.ErrInvalidRow) || ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			// The hidden image was rejected before attempting the marker.
@@ -886,7 +879,7 @@ func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpRe
 	cut := tarpRelayCut{receipts: true, first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(stage.originCount), floor: marker.RestoreFloor, digest: tarpEntryDigest(base.relay.digest, base.relay.last+1, raw)}
 	stage.ledger.endpoint = marker.RotatedGeneration
 	stage.ledger.baselineDigest = marker.Digest
-	err = stage.target.Apply(func(gen uint64, b graphstore.Writer) error {
+	err = projection.target.Apply(func(gen uint64, b graphstore.Writer) error {
 		b.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
 		b.Put(tarpServiceKey(gen, tarpReceiptManifest), stage.ledger.encode())
 		b.Put(tarpServiceKey(gen, tarpReceiptBaseline), raw)
@@ -899,8 +892,8 @@ func (s *Executor) publishTarpReceiptBaseline(ctx context.Context, stage *tarpRe
 		if w != r || entry.Seq != cut.last {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}
 		}
-		err := stage.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
-			if active != base.generation {
+		err := projection.target.Publish(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
+			if active != base.generation || !projection.matchesCuts(active, staged) {
 				return graphstore.ErrGenerationChanged
 			}
 			got, err := r.readCut(snap, staged)

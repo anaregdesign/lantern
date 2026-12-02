@@ -90,7 +90,9 @@ func TestTarpReceiptBaselineRejectsIncompleteHiddenGraphBeforeMarker(t *testing.
 	defer target.Abort()
 	before, hadEntries := runtime.log.LastSeq()
 	generation := runtime.receipt.generation
-	err = executor.publishTarpReceiptBaseline(ctx, &tarpReceiptInstall{target: target}, receiptBaselineMarker{}, nil)
+	projection := snapshotProjectionSelection{method: snapshotProjectionDetached}
+	projection.bind(target, 0)
+	err = executor.publishTarpReceiptBaseline(ctx, &tarpReceiptInstall{projection: projection}, receiptBaselineMarker{}, nil)
 	var rejected *mutationlog.DefiniteWALAbort
 	if !errors.As(err, &rejected) || !errors.Is(err, graphstore.ErrInvalidRow) || receiptBaselineCommitRequiresReopen(err) {
 		t.Fatalf("incomplete hidden graph = %v", err)

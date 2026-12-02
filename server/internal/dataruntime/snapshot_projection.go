@@ -1,0 +1,142 @@
+package dataruntime
+
+import (
+	"errors"
+
+	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+)
+
+type snapshotProjectionMethod uint8
+
+const (
+	snapshotProjectionLiveReplay snapshotProjectionMethod = iota
+	snapshotProjectionDetached
+	snapshotProjectionEquivalent
+	snapshotProjectionVertexReplacement
+	snapshotProjectionEdgeInsertion
+	snapshotProjectionSourceAppends
+	snapshotProjectionEdgeFold
+	snapshotProjectionCoveredAdds
+)
+
+// snapshotProjectionSelection carries one prepared projection and the exact
+// hidden generation it was chosen for. A cold certificate was checked at
+// that generation's reserved active cut. Publish rechecks the reserved
+// revision under the Tarp writer gate before the selector callback.
+type snapshotProjectionSelection struct {
+	target                             *graphstore.Generation
+	activeGeneration, stagedGeneration uint64
+	method                             snapshotProjectionMethod
+	candidate                          *graphcache.GraphCache[string, *pb.Vertex]
+	coldBase                           *graphcache.ColdVertexSnapshotBase
+	vertexReplacement                  *graphstore.GraphVertexReplacement[string]
+	edgeInsertion                      *graphstore.SnapshotEdgeInsertions[string]
+	appends                            *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
+	beginEdgeFold                      func() (func(bool), error)
+	coveredAdds                        *graphcache.CoveredSnapshotAddReuse
+}
+
+func (p *snapshotProjectionSelection) bind(target *graphstore.Generation, active uint64) {
+	p.target = target
+	p.activeGeneration, p.stagedGeneration = active, target.ID()
+}
+
+func (p snapshotProjectionSelection) reusesDescriptors() bool {
+	return p.method >= snapshotProjectionEquivalent
+}
+
+func (p snapshotProjectionSelection) matchesCuts(active, staged uint64) bool {
+	// Detached Receipt staging has no cold preimage. Its relay inspection
+	// still checks the active generation independently at publication.
+	return staged == p.stagedGeneration && (active == p.activeGeneration ||
+		p.method == snapshotProjectionDetached && p.activeGeneration == 0)
+}
+
+// snapshotProjectionStage adapts the existing WholeState and standalone
+// fold owners. Both keep the selected change private until commit.
+type snapshotProjectionStage struct {
+	finish func(bool)
+}
+
+func (s *snapshotProjectionStage) commit() {
+	if s != nil {
+		s.finish(true)
+	}
+}
+
+func (s *snapshotProjectionStage) abort() {
+	if s != nil {
+		s.finish(false)
+	}
+}
+
+func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotProjectionStage, error) {
+	if p.target == nil || p.target.Database() != runtime.GraphStore() || p.target.ID() != p.stagedGeneration ||
+		p.reusesDescriptors() && (p.coldBase == nil || p.activeGeneration == 0) {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	switch p.method {
+	case snapshotProjectionLiveReplay:
+		return nil, nil
+	case snapshotProjectionEquivalent:
+		if p.candidate == nil {
+			return nil, nil
+		}
+	case snapshotProjectionEdgeFold:
+		return beginSnapshotEdgeFold(p.beginEdgeFold)
+	case snapshotProjectionCoveredAdds:
+		if p.coveredAdds == nil {
+			return nil, graphstore.ErrGenerationChanged
+		}
+		return beginSnapshotEdgeFold(p.coveredAdds.Begin)
+	}
+	if p.candidate == nil {
+		return nil, graphstore.ErrGenerationChanged
+	}
+
+	// A managed operational generation can change while staging the
+	// detached image. Rebind local policy under the final serving cut.
+	runtime.configureCandidateOperationalPolicy(p.candidate)
+	var stage *graphcache.WholeStateInstall[string, *pb.Vertex]
+	var err error
+	switch p.method {
+	case snapshotProjectionDetached:
+		stage, err = runtime.graph.BeginWholeStateInstall(p.candidate)
+	case snapshotProjectionEquivalent:
+		stage, err = runtime.graph.BeginEquivalentStorageGenerationInstall(p.candidate, p.coldBase)
+	case snapshotProjectionVertexReplacement:
+		stage, err = runtime.graph.BeginVertexReplacementStorageGenerationInstall(p.candidate, p.coldBase, p.vertexReplacement, p.appends)
+	case snapshotProjectionEdgeInsertion:
+		stage, err = runtime.graph.BeginSnapshotEdgeInsertionsStorageGenerationInstall(p.candidate, p.coldBase, p.edgeInsertion, p.appends)
+	case snapshotProjectionSourceAppends:
+		stage, err = runtime.graph.BeginStorageGenerationInstallWithSourceAppends(p.candidate, p.coldBase, p.appends)
+	default:
+		return nil, errors.New("service: unknown Snapshot projection method")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &snapshotProjectionStage{finish: func(selected bool) {
+		if selected {
+			stage.CommitStorageGeneration()
+		} else {
+			stage.Abort()
+		}
+	}}, nil
+}
+
+func beginSnapshotEdgeFold(begin func() (func(bool), error)) (*snapshotProjectionStage, error) {
+	if begin == nil {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	finish, err := begin()
+	if err != nil {
+		return nil, err
+	}
+	if finish == nil {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	return &snapshotProjectionStage{finish: finish}, nil
+}
