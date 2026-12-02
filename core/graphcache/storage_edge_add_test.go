@@ -1048,7 +1048,11 @@ func TestStoredFirstEdgeCertifiesMissingEndpoint(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer db.Close()
+				t.Cleanup(func() {
+					if err := db.Close(); err != nil {
+						t.Error(err)
+					}
+				})
 				rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 				if err != nil {
 					t.Fatal(err)
@@ -1062,7 +1066,11 @@ func TestStoredFirstEdgeCertifiesMissingEndpoint(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer old.Close()
+				t.Cleanup(func() {
+					if err := old.Close(); err != nil {
+						t.Error(err)
+					}
+				})
 				c := NewGraphCacheWithStaging[string, string](time.Hour)
 				c.RetainDanglingEdgeHistory()
 				c.applicationClock = func() time.Time { return now }
