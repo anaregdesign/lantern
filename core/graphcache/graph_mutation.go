@@ -101,7 +101,7 @@ func (c *GraphCache[S, T]) beginGraphMutation(ctx context.Context, vertices []Ve
 	for i := range mixed.edges {
 		mixed.edges[i].NoEndpointCreation = true
 	}
-	vertex, err := c.beginVertexPut(ctx, vertices, ts, false, local, false, mixed, admission)
+	vertex, err := c.beginVertexPut(ctx, vertices, ts, false, local, vertexPreimageCommitted, mixed, admission)
 	if err != nil {
 		return nil, err
 	}

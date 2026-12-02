@@ -255,3 +255,224 @@ func TestTarpReceiptVertexAcknowledgesOnlyAppliedGraphSlots(t *testing.T) {
 		t.Fatalf("accepted payload failed to enter cold residency: %t/%v", found, err)
 	}
 }
+
+func TestTarpReceiptPeerExactVertexPublication(t *testing.T) {
+	for _, receiver := range []struct {
+		name   string
+		sparse bool
+	}{{"dense", false}, {"sparse", true}} {
+		t.Run(receiver.name, func(t *testing.T) {
+			ctx := t.Context()
+			cfg := durableRuntimeTestConfig("")
+			cfg.ConfigureGraph = func(g *graphcache.GraphCache[string, *pb.Vertex]) error {
+				graphcache.EnableStorageKeyPrefixIndex(g)
+				return nil
+			}
+			originCfg := cfg
+			originCfg.NodeID = hlc.NodeID{0x32}
+			origin, source := openTarpReceiptTestRuntimeWithStoragePolicy(t, filepath.Join(t.TempDir(), "origin"), originCfg, true, true)
+			dir := filepath.Join(t.TempDir(), "receiver")
+			rt, target := openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, true, receiver.sparse)
+
+			const finite, permanent, terminal, receiverOnly, fresh = "finite", "permanent", "terminal", "receiver-only", "fresh"
+			expiry := time.Now().Add(time.Hour)
+			vertex := func(key, value string, expiry *timestamppb.Timestamp) *pb.Vertex {
+				return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}, Expiration: expiry}
+			}
+			put := func(rt *ServingRuntime, exec *Executor, id byte, ifAbsent bool, items ...*pb.Vertex) {
+				t.Helper()
+				req := &pb.PutVerticesRequest{Vertices: items, IfAbsent: ifAbsent, ReceiptContext: publicReceiptContext(t, rt, id, len(items))}
+				if _, err := exec.PutVertices(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			readRelay := func(runtime *ServingRuntime, index int, want []byte) any {
+				t.Helper()
+				ref := runtime.log.RetainedEntries()[index]
+				view, err := runtime.tarp.Pin()
+				if err != nil {
+					t.Fatal(err)
+				}
+				entry, err := view.Read(ref)
+				if err := errors.Join(err, view.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if want != nil {
+					got, err := encodeRelayRecord(entry.Op, 0)
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("relay %d changed after retry or reopen: %v", index, err)
+					}
+				}
+				return entry.Op
+			}
+			read := func(expected map[string]string) {
+				t.Helper()
+				for _, key := range []string{finite, permanent, terminal, receiverOnly, fresh} {
+					got, err := target.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+					want, live := expected[key]
+					if live {
+						if err != nil || got.GetVertex().GetString_() != want {
+							t.Fatalf("Vertex %q = %v/%v, want %q", key, got, err, want)
+						}
+						deadline := got.GetVertex().GetExpiration()
+						if key == finite || key == terminal {
+							if deadline == nil || !deadline.AsTime().Equal(expiry) {
+								t.Fatalf("Vertex %q expiration = %v, want %v", key, deadline, expiry)
+							}
+						} else if deadline != nil {
+							t.Fatalf("permanent Vertex %q has expiration %v", key, deadline)
+						}
+						continue
+					}
+					if connect.CodeOf(err) != connect.CodeNotFound {
+						t.Fatalf("Vertex %q = %v/%v, want absent", key, got, err)
+					}
+				}
+				if got := rt.graph.VertexCount(); got != len(expected) {
+					t.Fatalf("physical Vertex count = %d, want %d", got, len(expected))
+				}
+				if receiver.sparse && (!rt.graph.OmitsPermanentIsolatedVertices() || len(rt.graph.SnapshotVertices()) != 0) {
+					t.Fatal("sparse receiver retained an isolated descriptor")
+				}
+			}
+
+			put(rt, target, 0x61, false, vertex(finite, "before", timestamppb.New(expiry)),
+				vertex(terminal, "before", timestamppb.New(expiry)), vertex(receiverOnly, "before", nil))
+			if err := origin.clock.RestoreFloor(rt.log.RetainedEntries()[0].HLC); err != nil {
+				t.Fatal(err)
+			}
+			put(origin, source, 0x71, true, vertex(finite, "from origin", timestamppb.New(expiry)),
+				vertex(permanent, "superseded", nil), vertex(terminal, "born expired", timestamppb.New(time.Now().Add(-time.Minute))),
+				vertex(fresh, "new identity", nil))
+			originPut := readRelay(origin, 0, nil).(*vertexPutReceiptEnvelope)
+			if err := rt.clock.RestoreFloor(originPut.HLC); err != nil {
+				t.Fatal(err)
+			}
+			put(rt, target, 0x65, false, vertex(permanent, "newer", nil))
+			beforePut := map[string]string{finite: "before", permanent: "newer", terminal: "before", receiverOnly: "before"}
+			read(beforePut)
+			// A certified peer decision can add a new causal identity even
+			// when the receiver's local-origin capacity is exhausted.
+			rt.graph.SetCausalMetadataLimits(graphcache.CausalMetadataLimits{MaxVertexEntries: 1})
+
+			checkReceipts := func(original, relayed []mutationreceipt.Receipt) {
+				t.Helper()
+				if len(original) != len(relayed) {
+					t.Fatalf("receipt count = %d, want %d", len(relayed), len(original))
+				}
+				for i, want := range original {
+					status, got, err := rt.receipt.store.Lookup(want.ID, time.Now())
+					if err != nil || status != mutationreceipt.Confirmed || got.Intent != want.Intent ||
+						!sameReceiptWALDecision(got, want) || relayed[i].Intent != want.Intent || !sameReceiptWALDecision(relayed[i], want) {
+						t.Fatalf("receipt %d changed: stored=%+v status=%v relayed=%+v original=%+v err=%v", i, got, status, relayed[i], want, err)
+					}
+				}
+			}
+			retry := func(wire *pb.Mutation, unchanged map[string]string) []byte {
+				t.Helper()
+				previousEntries := rt.receipt.store.Stats().Entries
+				previousLog := rt.log.Len()
+				previousCausal := rt.graph.CausalMetadataStats()
+				originID, seq := originCfg.NodeID, wire.GetSeq()
+				stage := rt.tarp.stage
+				rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject staged Receipt Vertex WAL")}
+				rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, out graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+					if err := stage(ctx, gen, snap, out, keys, writer); err != nil {
+						return err
+					}
+					return rejected
+				}
+				err := target.ApplyMutation(ctx, wire)
+				rt.tarp.stage = stage
+				if !errors.Is(err, rejected) || connect.CodeOf(err) != connect.CodeUnavailable {
+					t.Fatalf("definite Vertex receipt rejection = %v", err)
+				}
+				if rt.receipt.store.Stats().Entries != previousEntries || rt.log.Len() != previousLog || rt.graph.CausalMetadataStats() != previousCausal ||
+					target.LocalSeq(originID) != seq-1 || target.receiptCommitFaulted {
+					t.Fatal("definite rejection changed receipt entries, relay, origin, or fault state")
+				}
+				read(unchanged)
+				pending := target.pendingMutations[originID][seq]
+				if pending == nil || pending.localReceipt == nil || pending.applied {
+					t.Fatalf("missing unpublished receipt decision after rejection: %+v", pending)
+				}
+				want, err := encodeRelayRecord(pending.localReceipt, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := target.ApplyMutation(ctx, wire); err != nil {
+					t.Fatalf("retry peer receipt %d: %v", seq, err)
+				}
+				if target.LocalSeq(originID) != seq || rt.log.Len() != previousLog+1 {
+					t.Fatal("retry did not publish exactly one origin decision")
+				}
+				return want
+			}
+			putWire, err := originPut.ReplicationMutation()
+			if err != nil {
+				t.Fatal(err)
+			}
+			putRelay := retry(putWire, beforePut)
+			peerPut := readRelay(rt, 2, putRelay).(*vertexPutReceiptEnvelope)
+			if len(peerPut.Accepted) != 3 || peerPut.Accepted[0].Index != 0 || peerPut.Accepted[1].Index != 2 ||
+				peerPut.Accepted[1].Outcome != graphcache.PutOutcomeExpired || peerPut.Accepted[2].Index != 3 {
+				t.Fatalf("receiver Put decisions = %+v", peerPut.Accepted)
+			}
+			checkReceipts(originPut.Receipts, peerPut.Receipts)
+			afterPut := map[string]string{finite: "from origin", permanent: "newer", receiverOnly: "before", fresh: "new identity"}
+			read(afterPut)
+
+			if err := origin.clock.RestoreFloor(rt.log.RetainedEntries()[1].HLC); err != nil {
+				t.Fatal(err)
+			}
+			deleteResponse, err := source.DeleteVertices(ctx, &pb.DeleteVerticesRequest{
+				Keys: []string{finite, finite, receiverOnly}, ReceiptContext: publicReceiptContext(t, origin, 0x76, 3),
+			})
+			if err != nil || !slices.Equal(deleteResponse.GetExisted(), []bool{true, false, false}) {
+				t.Fatalf("origin Delete result = %v/%v", deleteResponse, err)
+			}
+			originDelete := readRelay(origin, 1, nil).(*vertexDeleteReceiptEnvelope)
+			deleteWire, err := originDelete.ReplicationMutation()
+			if err != nil {
+				t.Fatal(err)
+			}
+			deleteRelay := retry(deleteWire, afterPut)
+			peerDelete := readRelay(rt, 3, deleteRelay).(*vertexDeleteReceiptEnvelope)
+			checkReceipts(originDelete.Receipts, peerDelete.Receipts)
+			afterDelete := map[string]string{permanent: "newer", fresh: "new identity"}
+			read(afterDelete)
+
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt, target = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, false, receiver.sparse)
+			if target.LocalSeq(originCfg.NodeID) != 2 {
+				t.Fatal("reopened receiver lost the origin frontier")
+			}
+			checkReceipts(originPut.Receipts, readRelay(rt, 2, putRelay).(*vertexPutReceiptEnvelope).Receipts)
+			checkReceipts(originDelete.Receipts, readRelay(rt, 3, deleteRelay).(*vertexDeleteReceiptEnvelope).Receipts)
+			read(afterDelete)
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				for key, kind := range map[string]graphstore.FloorKind{
+					terminal: graphstore.VertexBarrier, finite: graphstore.VertexTombstone, receiverOnly: graphstore.VertexTombstone,
+				} {
+					floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: kind, Key: key})
+					want := originDelete.HLC
+					if kind == graphstore.VertexBarrier {
+						want = originPut.HLC
+					}
+					if err != nil || !found || floor.HLC != want {
+						t.Fatalf("reopened Vertex floor %q = %v/%t/%v, want %v", key, floor, found, err, want)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

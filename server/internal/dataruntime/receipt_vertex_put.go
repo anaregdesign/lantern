@@ -459,7 +459,11 @@ func (c *receiptCoordinator) commitReplicatedVertexPut(
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, err)
 	}
-	graphTx, err := c.cache.BeginReplicatedVertexPutContext(ctx, items, ts)
+	begin := c.cache.BeginReplicatedVertexPutContext
+	if c.cache.OmitsPermanentIsolatedVertices() && s.cleanStoredGraphLocked() == c.cache {
+		begin = c.cache.BeginStoredReplicatedVertexPutContext
+	}
+	graphTx, err := begin(ctx, items, ts)
 	if err != nil {
 		return searchIndexWriteError(err)
 	}
