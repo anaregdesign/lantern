@@ -204,6 +204,8 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 		err := w.resumeAdvance(ctx, retry)
 		if err == nil {
 			w.advanceRetry = nil
+			slog.Info("Tarp Search resumed committed advance", "base_id", retry.after.ID,
+				"previous_sequence", retry.before.Source.Sequence, "selected_sequence", retry.after.Source.Sequence)
 			return reclaimTarpSearchChanges(ctx, w.relay.db, retry.after)
 		}
 		if ctx.Err() != nil || errors.Is(err, tarp.ErrUnhealthy) ||
