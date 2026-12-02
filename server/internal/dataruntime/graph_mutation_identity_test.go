@@ -42,8 +42,11 @@ func TestGraphMutationScopedChangesCurrentImageAndHiddenProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := mustRetainedPayloads(t, runtime.log)[0].Op.(*graphMutationEnvelope).GraphMutation()
-	if err := runtime.graph.PutVertex("data:orders:a", &pb.Vertex{Key: "data:orders:a", Value: &pb.Vertex_String_{String_: "current"}}); err != nil {
-		t.Fatal(err)
+	current, err := svc.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "data:orders:a", Value: &pb.Vertex_String_{String_: "current"},
+	}})
+	if err != nil || current.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatalf("commit current logical image: %v, %v", current, err)
 	}
 	for _, prefix := range []string{"orders:", "invisible:"} {
 		p := newChangeProjection(svc, &pb.WatchChangesRequest{Prefix: prefix, Projection: pb.ChangeProjection_CHANGE_PROJECTION_VALUE}, nil)
