@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -262,6 +263,7 @@ func TestWriteStorageGenerationUsesPinnedColdVertexRows(t *testing.T) {
 		"cold":    {Value: "retained cold payload", HLC: oldStamp},
 		"warm":    {Value: "old durable payload", HLC: oldStamp},
 		"expired": {Value: "elapsed cold payload", HLC: oldStamp, Expiration: deadline},
+		"deleted": {Value: "committed nil-clock payload"},
 	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		for key, vertex := range initial {
@@ -283,8 +285,21 @@ func TestWriteStorageGenerationUsesPinnedColdVertexRows(t *testing.T) {
 	if err := c.RestoreStorage(ctx, rows, old); err != nil {
 		t.Fatal(err)
 	}
+	// A verified overwrite accepts from readable cold metadata. Its warm
+	// postimage must not require the superseded primary envelope to decode.
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.PutVertex(&corruptVertexRowWriter{Writer: w, corruptAt: 1}, gen, "warm", initial["warm"])
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if !c.PutVertexWithExpirationHLC("warm", "applied pending payload", time.Time{}, warmStamp) {
 		t.Fatal("warm pending replacement was rejected")
+	}
+	if !c.PutVertexWithExpirationHLC("new", "applied fresh payload", deadline.Add(time.Hour), warmStamp) {
+		t.Fatal("warm pending insertion was rejected")
+	}
+	if !c.DeleteVertex("deleted") {
+		t.Fatal("applied zero-clock Delete did not remove its slot")
 	}
 	// The cold copy must succeed without a second hydration cut or a hot HLC.
 	delete(c.vertexHLC, "cold")
@@ -310,34 +325,70 @@ func TestWriteStorageGenerationUsesPinnedColdVertexRows(t *testing.T) {
 	if c.vertices.HasAt("expired", deadline.Add(-time.Nanosecond)) || c.vertexCausalBarriers["expired"] != oldStamp {
 		t.Fatal("copy lost the existing source expiry fence across clock rollback")
 	}
-	if err := target.Publish(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
+	assertStaged := func(staged uint64, snap *tarp.Snapshot) {
+		t.Helper()
 		for key, want := range map[string]graphstore.Vertex[string]{
 			"cold": initial["cold"],
 			"warm": {Value: "applied pending payload", HLC: warmStamp},
+			"new":  {Value: "applied fresh payload", HLC: warmStamp, Expiration: deadline.Add(time.Hour).UTC()},
 		} {
 			got, found, err := rows.GetVertex(snap, staged, key)
 			if err != nil || !found || got != want {
 				t.Fatalf("staged %s = %+v/%t/%v, want %+v", key, got, found, err, want)
 			}
+			raw, found, err := rows.GetVertexBytes(snap, staged, key)
+			if err != nil || !found || string(raw.Value) != want.Value || raw.HLC != want.HLC || !raw.Expiration.Equal(want.Expiration) {
+				t.Fatalf("staged raw %s = %+v/%t/%v, want %+v", key, raw, found, err, want)
+			}
 		}
-		if _, found, err := rows.GetVertex(snap, staged, "expired"); err != nil || found {
-			t.Fatalf("staged an elapsed Vertex: %t/%v", found, err)
+		for _, key := range []string{"expired", "deleted"} {
+			if _, found, err := rows.GetVertex(snap, staged, key); err != nil || found {
+				t.Fatalf("staged invisible Vertex %s: %t/%v", key, found, err)
+			}
+		}
+		for _, kind := range []graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+			if _, found, err := rows.GetFloor(snap, staged, graphstore.FloorKey[string]{Kind: kind, Key: "deleted"}); err != nil || found {
+				t.Fatalf("applied zero-clock Delete gained floor %d: %t/%v", kind, found, err)
+			}
 		}
 		floor, found, err := rows.GetFloor(snap, staged, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "expired"})
 		if err != nil || !found || floor != (graphstore.Floor{HLC: oldStamp}) {
 			t.Fatalf("staged expiry floor = %+v/%t/%v", floor, found, err)
 		}
+	}
+	refused := errors.New("selector refused the staged graph")
+	if err := target.Publish(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
+		assertStaged(staged, snap)
+		return refused
+	}); !errors.Is(err, refused) {
+		t.Fatalf("unexpected selector result: %v", err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if view.Generation != old.Generation || view.Revision != old.Revision+1 {
+			t.Fatalf("refused selection switched the cut: got %d/%d want %d/%d", view.Generation, view.Revision, old.Generation, old.Revision+1)
+		}
+		if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, "warm"); found || !errors.Is(err, graphstore.ErrInvalidRow) {
+			t.Fatalf("refused selection altered the superseded primary row: %t/%v", found, err)
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, "warm"); err != nil || !found || got != initial["warm"] {
-		t.Fatalf("old pin lost original committed payload: %+v/%t/%v", got, found, err)
+	if err := target.Publish(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
+		assertStaged(staged, snap)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"warm", "deleted"} {
+		if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !found || got != initial[key] {
+			t.Fatalf("old pin lost original committed %s payload: %+v/%t/%v", key, got, found, err)
+		}
 	}
 }
 
 func TestWriteStorageGenerationRejectsLostColdVertexPreimage(t *testing.T) {
-	for _, tc := range []string{"Missing", "ChangedDeadline", "Canceled"} {
+	for _, tc := range []string{"Missing", "ChangedDeadline", "MalformedProjection", "Canceled"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -349,7 +400,7 @@ func TestWriteStorageGenerationRejectsLostColdVertexPreimage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			const key = "cold"
+			const key = "z-cold"
 			now := time.Unix(4000, 0).UTC()
 			original := graphstore.Vertex[string]{Value: "committed", Expiration: now.Add(time.Hour)}
 			write := func(value graphstore.Vertex[string]) error {
@@ -359,6 +410,20 @@ func TestWriteStorageGenerationRejectsLostColdVertexPreimage(t *testing.T) {
 			}
 			if err := write(original); err != nil {
 				t.Fatal(err)
+			}
+			if tc == "MalformedProjection" {
+				// Valid ordered predecessors force a hidden chunk to flush
+				// before the corrupt tail is encountered.
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					for i := range 257 {
+						if err := rows.PutVertex(w, gen, fmt.Sprintf("a/%03d", i), original); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			old, err := db.Read()
 			if err != nil {
@@ -383,6 +448,12 @@ func TestWriteStorageGenerationRejectsLostColdVertexPreimage(t *testing.T) {
 				if err := write(edited); err != nil {
 					t.Fatal(err)
 				}
+			case "MalformedProjection":
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					return rows.PutVertex(&corruptVertexRowWriter{Writer: w, corruptAt: 2}, gen, key, original)
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			target, err := db.BeginGeneration()
 			if err != nil {
@@ -399,16 +470,33 @@ func TestWriteStorageGenerationRejectsLostColdVertexPreimage(t *testing.T) {
 			if err := c.WriteStorageGeneration(copyContext, rows, target); !errors.Is(err, expected) {
 				t.Fatalf("generation copy error = %v, want %v", err, expected)
 			}
-			if tc != "Canceled" && !errors.Is(c.StorageError(), graphstore.ErrInvalidRow) {
+			if tc == "Canceled" {
+				if err := c.StorageError(); err != nil {
+					t.Fatalf("cancellation fenced the active graph: %v", err)
+				}
+			} else if !errors.Is(c.StorageError(), graphstore.ErrInvalidRow) {
 				t.Fatalf("inconsistent cold descriptor did not fence storage: %v", c.StorageError())
 			}
 			if err := target.Inspect(ctx, func(_ graphstore.GenerationRows, hidden graphstore.GenerationRows) error {
 				if _, found, err := rows.VertexAt(hidden, key, now); found || err != nil {
 					t.Fatalf("failed copy changed hidden Vertex: %t/%v", found, err)
 				}
+				if tc == "MalformedProjection" {
+					if _, found, err := rows.VertexAt(hidden, "a/000", now); !found || err != nil {
+						t.Fatalf("corrupt tail did not follow a durable hidden chunk: %t/%v", found, err)
+					}
+				}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
+			}
+			if tc == "MalformedProjection" {
+				// The installation owner discards the hidden generation on
+				// write failure just as prepareTarpGraphSnapshot does.
+				target.Abort()
+				if err := target.Publish(ctx, nil); !errors.Is(err, graphstore.ErrGenerationClosed) {
+					t.Fatalf("aborted partial generation could reach the selector: %v", err)
+				}
 			}
 			if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !found || got != original {
 				t.Fatalf("old pinned Vertex = %+v/%t/%v, want %+v", got, found, err, original)
