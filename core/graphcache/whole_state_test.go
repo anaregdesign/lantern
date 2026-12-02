@@ -735,7 +735,11 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer view.Close()
+	defer func() {
+		if err := view.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	graph := NewGraphCacheWithStaging[string, string](0)
 	if err := graph.RestoreStorage(ctx, rows, view); err != nil {
 		t.Fatal(err)

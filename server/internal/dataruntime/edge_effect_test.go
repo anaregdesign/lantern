@@ -240,7 +240,11 @@ func TestGraphFirstPeerEdgeRevivalAcknowledgesOnlyItsEndpointClock(t *testing.T)
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer old.Close()
+				defer func() {
+					if err := old.Close(); err != nil {
+						t.Error(err)
+					}
+				}()
 				before, found, err := rows.GetVertex(old.Snapshot, old.Generation, revived)
 				if err != nil || !found || before.HLC == (hlc.Timestamp{}) || rt.graph.VertexHLCCount() != 0 {
 					t.Fatalf("expected an acknowledged cold Vertex, got %+v/%t/%v", before, found, err)
