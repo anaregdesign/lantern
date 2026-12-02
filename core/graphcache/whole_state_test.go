@@ -755,7 +755,9 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		return errors.Join(write(gen, w, old),
-			rows.PutVertex(w, gen, "removed", graphstore.Vertex[string]{Value: "old isolated", Expiration: deadline}))
+			rows.PutVertex(w, gen, "removed", graphstore.Vertex[string]{
+				Value: "old isolated", Expiration: deadline, HLC: hlc.Timestamp{WallNs: 1},
+			}))
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -932,8 +934,8 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	if graph.VertexHLCCount() != 0 || graph.VertexCount() != 4 {
 		t.Fatalf("selected Vertex descriptor count = %d; resident clocks = %d", graph.VertexCount(), graph.VertexHLCCount())
 	}
-	if got := graph.CausalMetadataStats(); got.VertexEntries != oldCausalUsage.VertexEntries+1 || !got.VertexOverLimit ||
-		got.VertexEstimatedBytes != oldCausalUsage.VertexEstimatedBytes+causalVertexIdentityBaseBytes+causalKeyPayloadBytes("inserted") {
+	if got := graph.CausalMetadataStats(); got.VertexEntries != oldCausalUsage.VertexEntries || !got.VertexOverLimit ||
+		got.VertexEstimatedBytes != oldCausalUsage.VertexEstimatedBytes+causalKeyPayloadBytes("inserted")-causalKeyPayloadBytes("removed") {
 		t.Fatalf("isolated Vertex causal usage = %+v, previous %+v", got, oldCausalUsage)
 	}
 	oracle := NewGraphCacheWithStaging[string, string](0)

@@ -155,13 +155,20 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 			if removals != nil {
 				for removal := range removals {
 					c.deleteVertexStoragePreindexedLocked(removal.Key)
-					if removal.Tombstone == (graphstore.Floor{}) {
-						c.updateVertexCausalIdentityLocked(removal.Key, removal.Clocked, false)
-					} else {
-						c.installVertexTombstoneLocked(removal.Key, tombstoneEntry{
-							ts: removal.Tombstone.HLC, expiration: removal.Tombstone.Expiration,
-						}, removal.Clocked)
+					hasFloor := removal.Tombstone != (graphstore.Floor{})
+					if hasFloor {
+						deadline := removal.Tombstone.Expiration
+						c.setVertexTombstoneProjectionLocked(removal.Key, tombstoneEntry{
+							ts: removal.Tombstone.HLC, expiration: deadline,
+						})
+						// Only the changed deadlines belong to the selector.
+						// Normal maintenance can compact stale entries.
+						c.pushVertexTombstoneDeadlineLocked(removal.Key, deadline)
+						if c.oldestVertexTombstoneDeadline.IsZero() || deadline.Before(c.oldestVertexTombstoneDeadline) {
+							c.oldestVertexTombstoneDeadline = deadline
+						}
 					}
+					c.updateVertexCausalIdentityLocked(removal.Key, removal.Clocked, hasFloor)
 				}
 			}
 			if additions != nil {

@@ -238,13 +238,17 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 const causalDeadlineCompactSlack = 1024
 
 func (c *GraphCache[S, T]) trackVertexTombstoneDeadlineLocked(key S, deadline time.Time) {
+	c.pushVertexTombstoneDeadlineLocked(key, deadline)
+	c.compactVertexTombstoneDeadlinesLocked()
+	c.refreshOldestVertexTombstoneDeadlineLocked()
+}
+
+func (c *GraphCache[S, T]) pushVertexTombstoneDeadlineLocked(key S, deadline time.Time) {
 	if !deadline.IsZero() {
 		heap.Push(&c.vertexTombstoneDeadlines, causalDeadlineEntry[S]{key: key, deadline: deadline})
 		c.vertexTombstoneDeadlineBytes += causalVertexDeadlineEntryBaseBytes + causalKeyPayloadBytes(key)
 		c.updateVertexCausalBytesHighWaterLocked()
 	}
-	c.compactVertexTombstoneDeadlinesLocked()
-	c.refreshOldestVertexTombstoneDeadlineLocked()
 }
 
 func (c *GraphCache[S, T]) trackEdgeTombstoneDeadlineLocked(key EdgeKey[S], deadline time.Time) {
