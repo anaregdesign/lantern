@@ -5162,6 +5162,18 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 			}
 		}
 	}
+	checkCount := func(callCtx context.Context, client graphv1connect.LanternServiceClient, vertices uint64) {
+		t.Helper()
+		got, err := client.GetServerStatus(callCtx, connect.NewRequest(&pb.GetServerStatusRequest{}))
+		if err != nil {
+			t.Fatal("read applied graph count", err)
+		}
+		if got.Msg.GetVertexCount() != vertices || got.Msg.GetEdgeCount() != 2 {
+			t.Fatalf("applied graph count = %d Vertices and %d Edges, want %d Vertices and 2 Edges",
+				got.Msg.GetVertexCount(), got.Msg.GetEdgeCount(), vertices)
+		}
+	}
+	checkCount(ctx, raw, 3)
 	checkDegree(ctx, raw, 19)
 
 	target := &observedSeededSnapshotTarget{LanternService: f.primary[1], result: make(chan error, 1)}
@@ -5252,6 +5264,7 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 		t.Fatal("queued foreground write did not return", ctx.Err())
 	}
 
+	checkCount(ctx, raw, 10)
 	checkDegree(ctx, raw, 23)
 
 	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
@@ -5392,6 +5405,7 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	}
 	reopenWire := newConnectTestServer(t, primary, nil)
 	reopenRaw := graphv1connect.NewLanternServiceClient(h2cClient(), reopenWire.url)
+	checkCount(t.Context(), reopenRaw, 10)
 	checkDegree(t.Context(), reopenRaw, 25)
 	committed, err := reopenRaw.GetVertex(t.Context(), connect.NewRequest(&pb.GetVertexRequest{Key: "joint-admitted"}))
 	if err != nil || committed.Msg.GetVertex().GetString_() != "joint-admitted" {
