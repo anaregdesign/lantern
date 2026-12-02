@@ -854,6 +854,24 @@ func TestDecodeReceiptSnapshotFramesReturnsDetachedArchiveCapture(t *testing.T) 
 	}
 }
 
+func TestReceiptSnapshotPreservesUnsetVertexValue(t *testing.T) {
+	capture, policy := receiptSnapshotTestCapture(t, true, true)
+	vertex := capture.Graph[1].GetVertex().GetVertex()
+	vertex.Value = nil
+	frames, err := PrepareReceiptSnapshotFrames(capture, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeReceiptSnapshotFrames(frames, policy, receiptSnapshotTestCatalogConfig(capture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decoded.Graph[1].GetVertex().GetVertex()
+	if got == nil || got.GetValue() != nil || !proto.Equal(got, vertex) {
+		t.Fatalf("receipt Snapshot changed the unset Vertex value: %v, want %v", got, vertex)
+	}
+}
+
 func TestDecodeOwnedReceiptSnapshotFramesReusesGraphBodies(t *testing.T) {
 	want, policy := receiptSnapshotTestCapture(t, true, true)
 	frames, err := PrepareReceiptSnapshotFrames(want, policy)
@@ -1059,10 +1077,6 @@ func TestValidateReceiptSnapshotFramesRejectsMalformedStream(t *testing.T) {
 		}},
 		{"live vertex HLC beyond origin frontier", func(frames []*pb.SnapshotResponse) []*pb.SnapshotResponse {
 			frames[0].GetHeader().GetReceiptMetadata().GetOriginCutoffs()[0].GetLastHlc().WallNs--
-			return frames
-		}},
-		{"unset live vertex value", func(frames []*pb.SnapshotResponse) []*pb.SnapshotResponse {
-			frames[2].GetVertex().GetVertex().Value = nil
 			return frames
 		}},
 		{"false nil live vertex value", func(frames []*pb.SnapshotResponse) []*pb.SnapshotResponse {
@@ -1375,9 +1389,6 @@ func TestPrepareReceiptSnapshotFramesRejectsMalformedCapture(t *testing.T) {
 		}},
 		{"live vertex HLC beyond origin frontier", func(c *ReceiptWholeStateCapture) {
 			c.Origins[0].LastHLC.WallNs--
-		}},
-		{"unset live vertex value", func(c *ReceiptWholeStateCapture) {
-			c.Graph[1].GetVertex().GetVertex().Value = nil
 		}},
 		{"false nil live vertex value", func(c *ReceiptWholeStateCapture) {
 			c.Graph[1].GetVertex().GetVertex().Value = &pb.Vertex_Nil{Nil: false}

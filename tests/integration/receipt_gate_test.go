@@ -7558,6 +7558,11 @@ func TestDurableReceiptSnapshotSignedWireReplacedVertexProjection(t *testing.T) 
 	t.Run("renewed expiration", func(t *testing.T) {
 		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true, changeExpiration: true})
 	})
+	t.Run("unset value preserved across signed recovery", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{
+			replaceVertex: true, unsetReplacementValue: true,
+		})
+	})
 }
 
 func TestDurableReceiptSnapshotSignedWireReusesMixedVertexAndSourceProjection(t *testing.T) {
@@ -7624,6 +7629,7 @@ func TestDurableReceiptSnapshotSignedWireReusesIsolatedVertexAndProtectedEdgeEdi
 type receiptSnapshotGraphChange struct {
 	appendSources, finiteSource     bool
 	replaceVertex, changeExpiration bool
+	unsetReplacementValue           bool
 	isolatedReplacement             bool
 	addVertex, deleteVertex         bool
 	reclaimVertex                   bool
@@ -8060,6 +8066,9 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		if change.replaceVertex && nonce == 0x61 {
 			put.Vertex.Key = replacementKey
 			put.Vertex.Value = &pb.Vertex_String_{String_: replacedValue}
+			if change.unsetReplacementValue {
+				put.Vertex.Value = nil
+			}
 			put.Vertex.Expiration = selectedExpiration
 			put.IfAbsent = false
 			want = pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE
@@ -8444,8 +8453,11 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		}
 		if change.replaceVertex {
 			value, err := wire.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: replacementKey}))
-			if err != nil || value.Msg.GetVertex().GetString_() != replacedValue ||
-				!proto.Equal(value.Msg.GetVertex().GetExpiration(), selectedExpiration) {
+			expected := &pb.Vertex{Key: replacementKey, Expiration: selectedExpiration}
+			if !change.unsetReplacementValue {
+				expected.Value = &pb.Vertex_String_{String_: replacedValue}
+			}
+			if err != nil || !proto.Equal(value.Msg.GetVertex(), expected) {
 				t.Fatalf("selected Vertex replacement = %v/%v", value, err)
 			}
 			wantCausal := 1

@@ -875,11 +875,11 @@ func validOptionalReceiptSnapshotTimestamp(stamp *timestamppb.Timestamp) bool {
 }
 
 func validReceiptSnapshotVertexValue(vertex *pb.Vertex) bool {
-	value := vertex.GetValue()
-	if value == nil || nilOneofWrapper(value) {
+	if vertex == nil || nilOneofWrapper(vertex.GetValue()) {
 		return false
 	}
-	switch value := value.(type) {
+	// An admitted unset oneof remains distinct from the explicit nil marker.
+	switch value := vertex.GetValue().(type) {
 	case *pb.Vertex_Timestamp:
 		return validReceiptSnapshotTimestamp(value.Timestamp)
 	case *pb.Vertex_Duration:
