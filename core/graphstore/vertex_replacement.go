@@ -41,7 +41,7 @@ func (r *Rows[K, V]) CompareGraphVertexReplacementShape(ctx context.Context, act
 }
 
 // CompareGraphVertexReplacementWithSourceAppends also admits the same bounded
-// permanent Source pairs as CompareGraphSourceAppends. The caller must own
+// live Source pairs as CompareGraphSourceAppends. The caller must own
 // protected Edge provenance and certify the active projection independently.
 func (r *Rows[K, V]) CompareGraphVertexReplacementWithSourceAppends(
 	ctx context.Context, active, staged GenerationRows, at time.Time,
@@ -51,7 +51,7 @@ func (r *Rows[K, V]) CompareGraphVertexReplacementWithSourceAppends(
 		return nil, nil, ctx.Err()
 	}
 	var plan *GraphVertexReplacement[K]
-	counts, matched, err := r.compareWithGraphSourceAppends(staged.ID(), func(inserts *GraphSourceInsertions) (bool, error) {
+	counts, matched, err := r.compareWithGraphSourceAppends(staged.ID(), at, func(inserts *GraphSourceInsertions) (bool, error) {
 		var err error
 		plan, err = r.compareGraphVertexReplacementShape(ctx, active, staged, at, inserts)
 		return plan != nil, err

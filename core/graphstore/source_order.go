@@ -124,19 +124,20 @@ const (
 )
 
 // CompareGraphSourceAppends compares staged with active, allowing only exact
-// canonical primary/order pairs for additional permanent explicit Sources.
+// canonical primary/order pairs for additional explicit Sources that are
+// still live at the Snapshot application time.
 // Counts are per Edge and are populated only on complete equality. The
 // caller must separately certify the active projection and unchanged headers.
 func (r *Rows[K, V]) CompareGraphSourceAppends(
-	ctx context.Context, staged, active GenerationRows,
+	ctx context.Context, staged, active GenerationRows, at time.Time,
 ) (map[EdgeKey[K]]int, bool, error) {
-	return r.compareWithGraphSourceAppends(staged.ID(), func(inserts *GraphSourceInsertions) (bool, error) {
+	return r.compareWithGraphSourceAppends(staged.ID(), at, func(inserts *GraphSourceInsertions) (bool, error) {
 		return staged.compareGraphRecords(ctx, active, inserts, nil)
 	})
 }
 
 func (r *Rows[K, V]) compareWithGraphSourceAppends(
-	generation uint64, compare func(*GraphSourceInsertions) (bool, error),
+	generation uint64, at time.Time, compare func(*GraphSourceInsertions) (bool, error),
 ) (map[EdgeKey[K]]int, bool, error) {
 	var counts map[EdgeKey[K]]int
 	var pending map[string]struct{}
@@ -156,7 +157,7 @@ func (r *Rows[K, V]) compareWithGraphSourceAppends(
 					return false
 				}
 				tuple, entry, err := decodeSourceRow(row)
-				if err != nil || entry.ID.ContribID == ([24]byte{}) || !entry.Source.Expiration.IsZero() ||
+				if err != nil || entry.ID.ContribID == ([24]byte{}) || !cache.IsLiveAt(entry.Source.Expiration, at) ||
 					entry.Source.HLC == (hlc.Timestamp{}) || math.IsNaN(float64(entry.Source.Weight)) ||
 					math.IsInf(float64(entry.Source.Weight), 0) || !bytes.Equal(row.Value, encodeSource(entry.Source)) {
 					return false

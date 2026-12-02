@@ -2976,10 +2976,11 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 
 func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) {
 	for _, tc := range []struct {
-		name                            string
-		multiple, changedVertex, revoke bool
+		name                                    string
+		multiple, changedVertex, revoke, finite bool
 	}{
 		{name: "exact Source insertion"},
+		{name: "finite Source goes cold with its exact deadline", finite: true},
 		{name: "two Sources in one existing bucket", multiple: true},
 		{name: "final selector authority revoked with two Sources", multiple: true, revoke: true},
 		{name: "mixed Graph change falls back", multiple: true, changedVertex: true},
@@ -3037,6 +3038,9 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 			added := []graphcache.SnapshotContribution{
 				{ContribID: graphcache.ContribID{5}, HLC: hlc.Timestamp{WallNs: now + 30, NodeID: winnerID}, Weight: 100},
 			}
+			if tc.finite {
+				added[0].Expiration = time.Unix(0, now).Add(time.Hour)
+			}
 			wantFold := float32(131)
 			if tc.multiple {
 				added = append(added, graphcache.SnapshotContribution{
@@ -3045,7 +3049,11 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 				wantFold = 259
 			}
 			for i, row := range added {
-				mutation := peer(winnerID, uint64(i+1), row.HLC.WallNs-now, add(row.ContribID, row.Weight))
+				op := add(row.ContribID, row.Weight)
+				if !row.Expiration.IsZero() {
+					op.GetAddEdges().GetEdges()[0].Expiration = timestamppb.New(row.Expiration)
+				}
+				mutation := peer(winnerID, uint64(i+1), row.HLC.WallNs-now, op)
 				if err := source.Executor().ApplyMutation(ctx, mutation); err != nil {
 					t.Fatal(err)
 				}
@@ -3253,7 +3261,7 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 				}
 				for _, row := range added {
 					if !slices.ContainsFunc(graph.Edges[0].Contributions, func(c graphcache.SnapshotContribution) bool {
-						return c.ContribID == row.ContribID && c.HLC == row.HLC && c.Weight == row.Weight && c.Expiration.IsZero()
+						return c.ContribID == row.ContribID && c.HLC == row.HLC && c.Weight == row.Weight && c.Expiration.Equal(row.Expiration)
 					}) {
 						t.Fatalf("active cold reader lost exact Source %+v", row)
 					}
@@ -3270,6 +3278,17 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 					}
 					if _, err := readTarpSearchCut(ctx, active.Snapshot, active.Generation); !errors.Is(err, tarp.ErrNotFound) {
 						t.Fatalf("selected generation inherited Search epoch: %v", err)
+					}
+					if tc.finite {
+						at := added[0].Expiration
+						before, err := rows.EdgeAt(ctx, active.Rows(), key, at.Add(-time.Nanosecond))
+						if err != nil || !before.Found || before.Weight != wantFold {
+							t.Fatalf("fold before Source expiry = %+v/%v", before, err)
+						}
+						after, err := rows.EdgeAt(ctx, active.Rows(), key, at)
+						if err != nil || !after.Found || after.Weight != 3 {
+							t.Fatalf("fold at Source expiry = %+v/%v", after, err)
+						}
 					}
 					return source.GraphStore().WithReadView(func(expected *graphstore.ReadView) error {
 						equal, err := active.Rows().EqualGraph(ctx, expected.Rows())

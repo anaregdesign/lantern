@@ -713,7 +713,7 @@ func (s *Executor) reusableReceiptGraph(
 			// Native namespaced receipt staging accepts only protected
 			// Edge frames. The complete raw proof keeps all other Graph
 			// rows, including the Edge headers and endpoint metadata.
-			counts, matches, err = rows.CompareGraphSourceAppends(ctx, staged, active.Rows())
+			counts, matches, err = rows.CompareGraphSourceAppends(ctx, staged, active.Rows(), at)
 		} else {
 			matches, err = staged.EqualGraph(ctx, active.Rows())
 		}

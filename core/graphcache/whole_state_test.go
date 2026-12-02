@@ -399,11 +399,12 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 }
 
 func TestWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T) {
-	t.Run("Source append", func(t *testing.T) { testWholeStateInstallSourceAppendsFollowDurableSelection(t, false) })
-	t.Run("Source append and Vertex replacement", func(t *testing.T) { testWholeStateInstallSourceAppendsFollowDurableSelection(t, true) })
+	t.Run("Source append", func(t *testing.T) { testWholeStateInstallSourceAppendsFollowDurableSelection(t, false, false) })
+	t.Run("Source append and Vertex replacement", func(t *testing.T) { testWholeStateInstallSourceAppendsFollowDurableSelection(t, true, false) })
+	t.Run("finite Source append", func(t *testing.T) { testWholeStateInstallSourceAppendsFollowDurableSelection(t, false, true) })
 }
 
-func testWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T, replaceVertex bool) {
+func testWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T, replaceVertex, finite bool) {
 	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -423,6 +424,10 @@ func testWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T, repl
 	oldID, newID := graphstore.SourceID{ContribID: [24]byte{1}}, graphstore.SourceID{ContribID: [24]byte{2}}
 	oldSource := graphstore.Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 3}
 	newSource := graphstore.Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 7}
+	at := time.Now()
+	if finite {
+		newSource.Expiration = at.Add(time.Hour)
+	}
 	oldVertex := graphstore.Vertex[string]{Value: "kept", HLC: hlc.Timestamp{WallNs: 3}}
 	newVertex := oldVertex
 	if replaceVertex {
@@ -500,15 +505,15 @@ func testWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T, repl
 		var exact bool
 		var err error
 		if replaceVertex {
-			counts, replacement, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, base.Rows(), staged, time.Now())
+			counts, replacement, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, base.Rows(), staged, at)
 			exact = replacement != nil
 		} else {
-			counts, exact, err = rows.CompareGraphSourceAppends(ctx, staged, base.Rows())
+			counts, exact, err = rows.CompareGraphSourceAppends(ctx, staged, base.Rows(), at)
 		}
 		if err != nil || !exact || counts[key] != 1 {
 			t.Fatalf("raw append proof = %v/%t/%v", counts, exact, err)
 		}
-		appended, err = live.PrepareSnapshotAddedSourceReuse(ctx, db, rows.Recovery(staged), counts, time.Now())
+		appended, err = live.PrepareSnapshotAddedSourceReuse(ctx, db, rows.Recovery(staged), counts, at)
 		return err
 	}); err != nil || appended == nil {
 		t.Fatalf("Source fold proof = %v/%v", appended, err)
@@ -548,7 +553,7 @@ func testWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T, repl
 		}
 		if err := db.WithReadView(func(view *graphstore.ReadView) error {
 			got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, newID)
-			if err != nil || found != selected || (found && got != newSource) {
+			if err != nil || found != selected || found && !got.Equal(newSource) {
 				t.Fatalf("selected raw Source = %+v/%t/%v, expected selection %t", got, found, err, selected)
 			}
 			return nil
@@ -582,6 +587,15 @@ func testWholeStateInstallSourceAppendsFollowDurableSelection(t *testing.T, repl
 	}
 	stage.CommitStorageGeneration()
 	check(10, true)
+	if finite {
+		deadline := newSource.Expiration
+		if got, _, found := live.edges.getDetailAt(key.Tail, key.Head, deadline.Add(-time.Nanosecond)); !found || got != 10 {
+			t.Fatalf("cold fold before deadline = %v/%t, want 10", got, found)
+		}
+		if got, _, found := live.edges.getDetailAt(key.Tail, key.Head, deadline); !found || got != 3 {
+			t.Fatalf("cold fold at deadline = %v/%t, want 3", got, found)
+		}
+	}
 }
 
 func TestWholeStateInstallElidesWarmClocksOnlyAfterDurableSelection(t *testing.T) {

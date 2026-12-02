@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
 )
@@ -34,7 +35,7 @@ func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S],
 	// Charge logical endpoint bytes per Source even when several Sources
 	// share the same frame or Edge key.
 	cost := len(key.Tail) + len(key.Head)
-	if !protectedExisting || row.ID.IsReset() || !row.Source.Expiration.IsZero() || duplicate ||
+	if !protectedExisting || row.ID.IsReset() || !cache.IsLiveAt(row.Source.Expiration, s.now) || duplicate ||
 		len(plan.sources) == maxSnapshotAddedSources || cost > maxSnapshotAddedBytes-plan.bytes {
 		s.addedSources = nil
 		return
@@ -123,9 +124,11 @@ func (c *GraphCache[S, T]) PrepareSnapshotAddedSourceReuse(
 		if err != nil {
 			return nil, err
 		}
-		if fold.Count-proof.before.Count != proof.insertions || fold.Count != fold.Retained.Count || !fold.Earliest.IsZero() {
+		if fold.Count-proof.before.Count != proof.insertions || fold.Count != fold.Retained.Count {
 			return nil, nil
 		}
+		// Cache the exact first deadline with the fold. On expiry the cold
+		// reader recomputes from the selected ordered Source rows.
 		proof.after = fold.EdgeSummary
 	}
 	return &SnapshotAddedSourceReuse[S, T]{cache: c, store: store, proofs: proofs}, nil

@@ -7496,7 +7496,7 @@ func TestDurableReceiptSnapshotSignedWireAppendedSourceProjection(t *testing.T) 
 	t.Run("permanent", func(t *testing.T) {
 		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{appendSources: true})
 	})
-	t.Run("finite fallback", func(t *testing.T) {
+	t.Run("finite", func(t *testing.T) {
 		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{appendSources: true, finiteSource: true})
 	})
 }
@@ -7516,6 +7516,9 @@ func TestDurableReceiptSnapshotSignedWireReusesMixedVertexAndSourceProjection(t 
 	})
 	t.Run("renewed expiration", func(t *testing.T) {
 		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true, changeExpiration: true, appendSources: true})
+	})
+	t.Run("renewed Vertex and finite Source", func(t *testing.T) {
+		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{replaceVertex: true, changeExpiration: true, appendSources: true, finiteSource: true})
 	})
 }
 
@@ -7594,6 +7597,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		})
 	}
 	expiration := timestamppb.New(now.Add(30 * time.Minute))
+	sourceExpiration := timestamppb.New(now.Add(10 * time.Minute))
 	selectedExpiration := expiration
 	if change.changeExpiration {
 		selectedExpiration = timestamppb.New(expiration.AsTime().Add(time.Minute))
@@ -7656,7 +7660,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if change.appendSources {
 		var deadline *timestamppb.Timestamp
 		if change.finiteSource {
-			deadline = expiration
+			deadline = sourceExpiration
 		}
 		add(2, 7, deadline)
 		add(3, 11, nil)
@@ -7678,7 +7682,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			}
 			var deadline time.Time
 			if seq == 1 && change.finiteSource {
-				deadline = expiration.AsTime()
+				deadline = sourceExpiration.AsTime()
 			}
 			if err != nil || !found || got.Weight != weight || !got.Expiration.Equal(deadline) ||
 				got.HLC != (hlc.Timestamp{WallNs: edgeWall + int64(seq+1), NodeID: edgeOrigin}) {
@@ -7773,15 +7777,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if projected == nil || projected == target.runtime.GraphCache() {
 		t.Fatal("signed Snapshot did not configure a separate candidate")
 	}
-	if change.finiteSource {
-		wantEdges := 0
-		if change.appendSources {
-			wantEdges = 1
-		}
-		if projected.VertexCount() != 1 || projected.EdgeCount() != wantEdges {
-			t.Fatalf("Snapshot with %+v did not use the detached projection", change)
-		}
-	} else if projected.StorageBoundTo(target.runtime.GraphStore()) || projected.VertexCount() != 0 || projected.EdgeCount() != 0 {
+	if projected.StorageBoundTo(target.runtime.GraphStore()) || projected.VertexCount() != 0 || projected.EdgeCount() != 0 {
 		t.Fatal("signed Snapshot constructed detached Graph descriptors")
 	}
 	if after, ok := f.lastSeq(1); !ok || after != before+1 {
@@ -7790,6 +7786,17 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if err := target.runtime.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
 		if old.Generation == active.Generation {
 			t.Fatal("signed receipt Snapshot did not select a fresh generation")
+		}
+		if change.finiteSource {
+			at := sourceExpiration.AsTime()
+			before, err := rows.EdgeAt(ctx, active.Rows(), edgeKey, at.Add(-time.Nanosecond))
+			if err != nil || !before.Found || before.Weight != 21 {
+				t.Fatalf("fold before Source expiry = %+v/%v", before, err)
+			}
+			after, err := rows.EdgeAt(ctx, active.Rows(), edgeKey, at)
+			if err != nil || !after.Found || after.Weight != 14 {
+				t.Fatalf("fold at Source expiry = %+v/%v", after, err)
+			}
 		}
 		return source.runtime.GraphStore().WithReadView(func(sourceView *graphstore.ReadView) error {
 			equal, err := active.Rows().EqualGraph(ctx, sourceView.Rows())
