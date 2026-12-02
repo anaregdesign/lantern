@@ -120,6 +120,119 @@ func TestSnapshotRoundTripPreservesResultsIndexesAndClock(t *testing.T) {
 	}
 }
 
+func TestMatchesSnapshotMatchesExactExportWithoutAllocating(t *testing.T) {
+	config, state, _, _ := snapshotFixture(t)
+	store, err := NewFromSnapshot(config, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Snapshot)
+	}{
+		{name: "exact", change: func(*Snapshot) {}},
+		{name: "version", change: func(s *Snapshot) { s.Version++ }},
+		{name: "epoch", change: func(s *Snapshot) { s.Epoch[0] ^= 1 }},
+		{name: "policy", change: func(s *Snapshot) { s.PolicyFingerprint[0] ^= 1 }},
+		{name: "clock", change: func(s *Snapshot) { s.ClockHighWaterMillis++ }},
+		{name: "missing receipt", change: func(s *Snapshot) { s.Receipts = s.Receipts[:1] }},
+		{name: "duplicate receipt", change: func(s *Snapshot) { s.Receipts[1] = s.Receipts[0] }},
+		{name: "receipt order", change: func(s *Snapshot) { s.Receipts[0], s.Receipts[1] = s.Receipts[1], s.Receipts[0] }},
+		{name: "group binding", change: func(s *Snapshot) { s.Receipts[0].Group[0] ^= 1 }},
+		{name: "resource", change: func(s *Snapshot) { s.Receipts[0].Resource.Key += "-changed" }},
+		{name: "result bytes", change: func(s *Snapshot) { s.Receipts[0].Result[0] ^= 1 }},
+		{name: "deadline", change: func(s *Snapshot) { s.Receipts[0].DeadlineMillis++ }},
+		{name: "lifecycle", change: func(s *Snapshot) { s.Receipts[0].LifecycleReduction = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := cloneSnapshot(state)
+			tc.change(&candidate)
+			match, highWater, err := store.MatchesSnapshot(candidate)
+			if err != nil || highWater != state.ClockHighWaterMillis || match != reflect.DeepEqual(state, candidate) {
+				t.Fatalf("receipt comparison = %t/%d/%v", match, highWater, err)
+			}
+		})
+	}
+	if allocs := testing.AllocsPerRun(10, func() {
+		if match, _, err := store.MatchesSnapshot(state); err != nil || !match {
+			t.Fatal("exact observed snapshot did not match")
+		}
+	}); allocs != 0 {
+		t.Fatalf("exact receipt comparison allocated %.0f objects", allocs)
+	}
+}
+
+func TestMatchesSnapshotDoesNotAdvanceClockOrExpireRows(t *testing.T) {
+	config, observed, first, _ := snapshotFixture(t)
+	writeFault := errors.New("metadata sync failed")
+	var persisted []int64
+	faulted := false
+	store, err := NewFromSnapshotWithClockHighWaterSink(config, observed, func(ms int64) error {
+		if faulted {
+			return writeFault
+		}
+		persisted = append(persisted, ms)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := observed.Receipts[0].DeadlineMillis
+	future := observed
+	future.ClockHighWaterMillis = deadline
+	if match, highWater, err := store.MatchesSnapshot(future); err != nil || match || highWater != observed.ClockHighWaterMillis {
+		t.Fatalf("future reference matched or advanced Store: %t/%d/%v", match, highWater, err)
+	}
+	if match, _, err := store.MatchesSnapshot(observed); err != nil || !match || len(persisted) != 1 {
+		t.Fatalf("observed reference did not retain unexpired cut: %t/%v, persisted %v", match, err, persisted)
+	}
+	if status, _, err := store.Lookup(first.ID, time.UnixMilli(deadline)); err != nil || status != NoLongerProvable {
+		t.Fatalf("receipt at deadline = %v/%v", status, err)
+	}
+	if match, highWater, err := store.MatchesSnapshot(observed); err != nil || match || highWater != deadline ||
+		len(persisted) != 2 || persisted[1] != deadline {
+		t.Fatalf("changed observation = %t/%d/%v, persisted %v", match, highWater, err, persisted)
+	}
+	current, err := store.Snapshot()
+	if err != nil || len(current.Receipts) != 1 {
+		t.Fatalf("Store after receipt expiry = %+v/%v", current, err)
+	}
+	if match, highWater, err := store.MatchesSnapshot(current); err != nil || !match || highWater != deadline {
+		t.Fatalf("new observation did not match = %t/%d/%v", match, highWater, err)
+	}
+	faulted = true
+	if _, _, err := store.ObserveMany(nil, time.UnixMilli(deadline+1)); !errors.Is(err, writeFault) {
+		t.Fatalf("failed to fault high-water sink: %v", err)
+	}
+	_, snapshotErr := store.Snapshot()
+	if match, _, err := store.MatchesSnapshot(observed); match || err != snapshotErr ||
+		!errors.Is(err, ErrHighWaterPersistence) || !errors.Is(err, writeFault) {
+		t.Fatalf("faulted Store comparison = %t/%v, export error %v", match, err, snapshotErr)
+	}
+}
+
+func TestMatchesSnapshotPreservesCanonicalEmptySlices(t *testing.T) {
+	store := testStore(t, 2, 1000)
+	check := func(mutate func(*Snapshot)) {
+		t.Helper()
+		state, err := store.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if match, _, err := store.MatchesSnapshot(state); err != nil || !match {
+			t.Fatalf("canonical Store state = %t/%v", match, err)
+		}
+		mutate(&state)
+		if match, _, err := store.MatchesSnapshot(state); err != nil || match {
+			t.Fatalf("noncanonical Store state = %t/%v", match, err)
+		}
+	}
+	check(func(s *Snapshot) { s.Receipts = nil })
+	item := testIntent(t, 1, testStart, GroupID{1}, 0, 1)
+	commitTestBatch(t, store, testStart, []Intent{item}, [][]byte{nil})
+	check(func(s *Snapshot) { s.Receipts[0].Result = []byte{} })
+}
+
 func TestSnapshotRestoreHigherClockEvictsExpiredButNeverReopensID(t *testing.T) {
 	config, state, first, second := snapshotFixture(t)
 	config.ClockHighWater = testStart.Add(time.Hour + 30*time.Second)
@@ -350,6 +463,19 @@ func TestSnapshotRefusesRetiredEpochRowsWithoutPartialExport(t *testing.T) {
 	state, err := s.Snapshot()
 	if !errors.Is(err, ErrRetiredEpochSnapshot) || len(state.Receipts) != 0 {
 		t.Fatalf("retired-epoch export = %+v, %v", state, err)
+	}
+	if match, _, err := s.MatchesSnapshot(Snapshot{}); match || !errors.Is(err, ErrRetiredEpochSnapshot) {
+		t.Fatalf("retired-epoch comparison = %t/%v", match, err)
+	}
+	s.mu.Lock()
+	delete(s.receipts, oldID)
+	s.receipts[ID{}] = Receipt{}
+	s.mu.Unlock()
+	if _, err := s.Snapshot(); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("invalid ID export = %v", err)
+	}
+	if match, _, err := s.MatchesSnapshot(Snapshot{}); match || !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("invalid ID comparison = %t/%v", match, err)
 	}
 }
 

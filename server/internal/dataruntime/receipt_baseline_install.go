@@ -319,20 +319,16 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		}
 		s.receiptOriginCutMu.Lock()
 		defer s.receiptOriginCutMu.Unlock()
-		currentActive, err := s.ledger.store.Snapshot()
+		activeMatches, currentHighWater, err := s.ledger.store.MatchesSnapshot(observed.active)
 		if err != nil {
 			return fmt.Errorf("service: snapshot final receipt Store: %w", err)
 		}
-		currentRetired, revision, err := s.ledger.retired.snapshot(
-			receiptRuntime.policy,
-			currentActive.ClockHighWaterMillis,
-		)
+		currentRetired, revision, err := s.ledger.retired.snapshot(receiptRuntime.policy, currentHighWater)
 		if err != nil {
 			return fmt.Errorf("service: snapshot final retired receipt catalog: %w", err)
 		}
 		currentOrigins := s.origins.States()
-		if revision != observed.revision ||
-			!reflect.DeepEqual(currentActive, observed.active) ||
+		if revision != observed.revision || !activeMatches ||
 			!reflect.DeepEqual(currentRetired, observed.retired) ||
 			!reflect.DeepEqual(currentOrigins, observed.origins) {
 			return errReceiptBaselineInstallDrift

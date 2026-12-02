@@ -68,12 +68,8 @@ func (s *Store) Snapshot() (Snapshot, error) {
 		Receipts:             make([]Receipt, 0, len(s.receipts)),
 	}
 	for _, receipt := range s.receipts {
-		epoch, _, err := receipt.ID.parts()
-		if err != nil {
-			return Snapshot{}, ErrInvalidSnapshot
-		}
-		if epoch != s.epoch {
-			return Snapshot{}, ErrRetiredEpochSnapshot
+		if err := s.validateSnapshotEpoch(receipt.ID); err != nil {
+			return Snapshot{}, err
 		}
 		state.Receipts = append(state.Receipts, cloneReceipt(receipt))
 	}
@@ -81,6 +77,52 @@ func (s *Store) Snapshot() (Snapshot, error) {
 		return bytes.Compare(state.Receipts[i].ID[:], state.Receipts[j].ID[:]) < 0
 	})
 	return state, nil
+}
+
+// MatchesSnapshot reports whether Snapshot would return exactly state and
+// returns the current clock high-water from that same Store cut, including
+// on a mismatch. Like Snapshot, it waits for staged changes and checks for
+// persisted clock faults and unsupported epochs. It neither advances the
+// clock nor copies the Store or the caller's snapshot.
+func (s *Store) MatchesSnapshot(state Snapshot) (matches bool, highWaterMillis int64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.highWaterFault != nil {
+		return false, 0, s.highWaterFault
+	}
+	for _, receipt := range s.receipts {
+		if err := s.validateSnapshotEpoch(receipt.ID); err != nil {
+			return false, 0, err
+		}
+	}
+	highWaterMillis = s.highWaterMS
+	if state.Version != snapshotVersion || state.Epoch != s.epoch || state.PolicyFingerprint != s.fingerprint ||
+		state.ClockHighWaterMillis != highWaterMillis || state.Receipts == nil || len(state.Receipts) != len(s.receipts) {
+		return false, highWaterMillis, nil
+	}
+	for i, expected := range state.Receipts {
+		if i != 0 && bytes.Compare(state.Receipts[i-1].ID[:], expected.ID[:]) >= 0 {
+			return false, highWaterMillis, nil
+		}
+		actual, found := s.receipts[expected.ID]
+		if !found || actual.Intent != expected.Intent || actual.DeadlineMillis != expected.DeadlineMillis ||
+			actual.LifecycleReduction != expected.LifecycleReduction || !bytes.Equal(actual.Result, expected.Result) ||
+			len(expected.Result) == 0 && expected.Result != nil {
+			return false, highWaterMillis, nil
+		}
+	}
+	return true, highWaterMillis, nil
+}
+
+func (s *Store) validateSnapshotEpoch(id ID) error {
+	epoch, _, err := id.parts()
+	if err != nil {
+		return ErrInvalidSnapshot
+	}
+	if epoch != s.epoch {
+		return ErrRetiredEpochSnapshot
+	}
+	return nil
 }
 
 // NewFromSnapshotWithClockHighWaterSink validates the complete detached
