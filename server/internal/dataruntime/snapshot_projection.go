@@ -16,6 +16,7 @@ const (
 	snapshotProjectionLiveReplay snapshotProjectionMethod = iota
 	snapshotProjectionDetached
 	snapshotProjectionSelectedRebuild
+	snapshotProjectionReceiptSelectedRebuild
 	snapshotProjectionEquivalent
 	snapshotProjectionVertexReplacement
 	snapshotProjectionEdgeInsertion
@@ -102,17 +103,14 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 			return nil, graphstore.ErrGenerationChanged
 		}
 		stage, err := runtime.graph.BeginSelectedGraphOnlyStorageRebuild(p.coldBase, p.target, p.rebuildAt)
-		if err != nil {
-			return nil, err
+		return prepareSnapshotSelectedRebuild(stage, err)
+	case snapshotProjectionReceiptSelectedRebuild:
+		if !runtime.ReceiptsEnabled() || runtime.tarp.diskSearch != nil || p.candidate == nil {
+			return nil, graphstore.ErrGenerationChanged
 		}
-		return &snapshotProjectionStage{
-			finish: func(selected bool) {
-				if !selected {
-					stage.Abort()
-				}
-			},
-			rebuild: stage.Complete,
-		}, nil
+		runtime.configureCandidateOperationalPolicy(p.candidate)
+		stage, err := runtime.graph.BeginSelectedReceiptStorageRebuild(p.candidate, p.coldBase, p.target, p.rebuildAt)
+		return prepareSnapshotSelectedRebuild(stage, err)
 	case snapshotProjectionEquivalent:
 		if p.candidate == nil {
 			return nil, nil
@@ -163,6 +161,20 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 		return nil, errors.New("service: unknown Snapshot projection method")
 	}
 	return prepareSnapshotWholeState(stage, err)
+}
+
+func prepareSnapshotSelectedRebuild(stage *graphcache.SelectedStorageRebuild[string, *pb.Vertex], err error) (*snapshotProjectionStage, error) {
+	if err != nil {
+		return nil, err
+	}
+	return &snapshotProjectionStage{
+		finish: func(selected bool) {
+			if !selected {
+				stage.Abort()
+			}
+		},
+		rebuild: stage.Complete,
+	}, nil
 }
 
 func prepareSnapshotWholeState(stage *graphcache.WholeStateInstall[string, *pb.Vertex], err error) (*snapshotProjectionStage, error) {

@@ -713,11 +713,18 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 			return nil, receiptBaselineGraphStageError(ctx, err)
 		}
-		reusedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at, item.capture.GraphSource != nil)
+		verifiedNative := item.capture.GraphSource != nil
+		plannedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at, verifiedNative)
 		if err != nil {
 			return nil, err
 		}
-		if reusedGraph == nil {
+		if plannedGraph == nil && verifiedNative && s.runtime.tarp.diskSearch == nil {
+			plannedGraph, err = s.prepareSelectedReceiptGraph(ctx, rows, target, at)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if plannedGraph == nil {
 			if err := graph.RestoreStagedStorage(ctx, rows, target, at); err != nil {
 				return nil, err
 			}
@@ -725,7 +732,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 				return nil, errors.New("service: prepared receipt graph lacks its target storage binding")
 			}
 		} else {
-			projection = *reusedGraph
+			projection = *plannedGraph
 		}
 	} else if err := graph.WriteStorageGeneration(ctx, rows, target); err != nil {
 		return nil, err
@@ -786,6 +793,38 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	return &tarpReceiptInstall{
 		projection: projection, ledger: cut, originCount: len(item.capture.Origins),
 	}, nil
+}
+
+// A nonempty clean base can release its descriptors after a verified native
+// selector. Initial and unsupported receivers still use detached recovery.
+func (s *Executor) prepareSelectedReceiptGraph(
+	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time,
+) (*snapshotProjectionSelection, error) {
+	var planned *snapshotProjectionSelection
+	err := target.InspectBase(ctx, func(active *graphstore.ReadView, _ graphstore.GenerationRows) error {
+		empty, err := active.Rows().EmptyGraph(ctx)
+		if err != nil || empty {
+			return err
+		}
+		certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, active)
+		if err != nil {
+			return s.snapshotShapeProbeError(ctx, err)
+		}
+		if certified.CanReuseDescriptors(active) {
+			planned = &snapshotProjectionSelection{
+				method: snapshotProjectionReceiptSelectedRebuild, coldBase: certified, rebuildAt: at,
+			}
+			planned.bind(target, active.Generation)
+		}
+		return nil
+	})
+	if err != nil || planned == nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
+	}
+	if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
+	}
+	return planned, nil
 }
 
 // reusableReceiptGraph compares and certifies the prepared Graph on one
