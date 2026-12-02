@@ -55,8 +55,9 @@ func (s *stagedVertexMutation[S, T]) storedTerminalPreimage(cut storedVertexCut,
 
 // OwnRejectedPutEffects transfers the final applied effects of an accepted
 // Put with D3 effects to the original WAL after a definite rejection. Effects
-// are the unique accepted keys in first-appearance order. The caller owns
-// the serving publication gate and this stage's locks until it commits.
+// are the final accepted postimages in first-key order. A nonzero lineage
+// certifies the scope. An absence owner is returned only for final D3 keys.
+// The caller owns the serving publication gate and stage locks until Commit.
 func (tx *VertexPutTransaction[S, T]) OwnRejectedPutEffects(ctx context.Context, effects []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool) (uint64, *StoredVertexAbsence[S, T], error) {
 	if tx == nil || tx.closed || tx.terminal == nil || len(tx.stage.keys) != len(effects) ||
 		tx.terminal.floor.HLC != stamp || !tx.terminal.floor.Expiration.IsZero() {
@@ -81,17 +82,21 @@ func (tx *VertexPutTransaction[S, T]) OwnRejectedPutEffects(ctx context.Context,
 			return 0, nil, nil
 		}
 	}
-	owner, err := stage.ownRejectedVertexTerminal(ctx, tx.terminal, terminal)
-	if err != nil || owner == nil {
+	lineage, owner, err := stage.ownRejectedVertexEffects(ctx, tx.terminal, terminal)
+	if err != nil || lineage == 0 {
 		return 0, nil, err
 	}
 	for _, effect := range effects {
 		if !effect.CausalBarrier {
+			// A final live slot may have canceled an earlier slot's D3.
+			// The certified committed preimage was floor-free, so there
+			// is no durable barrier to mask or remove.
+			stage.cache.releaseVertexBarrierEditLocked(effect.Key, hlc.Timestamp{})
 			// The original WAL holds the detached value used by repair.
 			stage.cache.vertices.PutWithExpiration(effect.Key, effect.Value, effect.Expiration)
 		}
 	}
-	return owner.lineage, owner, nil
+	return lineage, owner, nil
 }
 
 // OwnRejectedTombstones transfers the accepted applied D4 postimages of
@@ -110,60 +115,67 @@ func (tx *VertexDeleteTransaction[S, T]) OwnRejectedTombstones(ctx context.Conte
 		}
 		terminal[i] = i
 	}
-	return tx.stage.ownRejectedVertexTerminal(ctx, tx.terminal, terminal)
+	_, owner, err := tx.stage.ownRejectedVertexEffects(ctx, tx.terminal, terminal)
+	return owner, err
 }
 
-func (s *stagedVertexMutation[S, T]) ownRejectedVertexTerminal(ctx context.Context, candidate *storedVertexTerminalPreimage, terminal []int) (*StoredVertexAbsence[S, T], error) {
+func (s *stagedVertexMutation[S, T]) ownRejectedVertexEffects(ctx context.Context, candidate *storedVertexTerminalPreimage, terminal []int) (uint64, *StoredVertexAbsence[S, T], error) {
 	c := s.cache
-	if !s.applied || len(terminal) == 0 || c.pendingVertexAbsenceLocked() != nil {
-		return nil, nil
+	if !s.applied || c.pendingVertexAbsenceLocked() != nil {
+		return 0, nil, nil
 	}
 	for _, i := range terminal {
 		key := s.keys[i]
 		if _, _, present, _ := c.vertices.PeekResident(key); present || !s.ownsVertexRemoval(key) ||
 			candidate.floor.Expiration.IsZero() && !candidate.before[i].present {
-			return nil, nil
+			return 0, nil, nil
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	view, err := c.storage.read()
 	if err != nil {
-		return nil, c.onlineStorageError(ctx, err)
+		return 0, nil, c.onlineStorageError(ctx, err)
 	}
 	if vertexCutOf(view) != candidate.cut {
 		if err := view.Close(); err != nil {
-			return nil, c.onlineStorageError(ctx, err)
+			return 0, nil, c.onlineStorageError(ctx, err)
 		}
-		return nil, nil
+		return 0, nil, nil
 	}
-	owner := &StoredVertexAbsence[S, T]{
-		cache: c, storage: c.storage, lineage: view.Lineage(),
-		terminal: tombstoneEntry{ts: candidate.floor.HLC, expiration: candidate.floor.Expiration},
-		before:   make(map[S]storedVertexAbsenceRow, len(terminal)),
-	}
-	for _, i := range terminal {
-		key := s.keys[i]
-		if err = ctx.Err(); err != nil {
-			break
+	lineage := view.Lineage()
+	var owner *StoredVertexAbsence[S, T]
+	if len(terminal) != 0 {
+		owner = &StoredVertexAbsence[S, T]{
+			cache: c, storage: c.storage, lineage: lineage,
+			terminal: tombstoneEntry{ts: candidate.floor.HLC, expiration: candidate.floor.Expiration},
+			before:   make(map[S]storedVertexAbsenceRow, len(terminal)),
 		}
-		var row storedVertexAbsenceRow
-		row, err = owner.physicalRowFromMetadata(view, key, candidate.before[i])
-		if err != nil {
-			break
+		for _, i := range terminal {
+			key := s.keys[i]
+			if err = ctx.Err(); err != nil {
+				break
+			}
+			var row storedVertexAbsenceRow
+			row, err = owner.physicalRowFromMetadata(view, key, candidate.before[i])
+			if err != nil {
+				break
+			}
+			owner.before[key] = row
 		}
-		owner.before[key] = row
 	}
 	if err = errors.Join(err, view.Close()); err != nil {
-		return nil, c.onlineStorageError(ctx, err)
+		return 0, nil, c.onlineStorageError(ctx, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return 0, nil, err
 	}
-	c.storage.vertexAbsence = owner
-	s.absence = owner
-	return owner, nil
+	if owner != nil {
+		c.storage.vertexAbsence = owner
+		s.absence = owner
+	}
+	return lineage, owner, nil
 }
 
 var ErrStoredVertexAbsencePending = errors.New("graphcache: Vertex absence awaits its original WAL owner")

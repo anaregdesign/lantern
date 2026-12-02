@@ -19,6 +19,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -1941,9 +1942,15 @@ func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
 	t.Run("mixed with newer live owner", func(t *testing.T) {
 		checkRejectedLocalD3Put(t, []string{"terminal", "live"}, []string{"live", "terminal"}, "live", true)
 	})
+	t.Run("same key live then D3", func(t *testing.T) {
+		checkRejectedLocalD3Put(t, []string{"terminal"}, []string{"terminal", "terminal"}, "", false, 0)
+	})
+	t.Run("same key D3 then live", func(t *testing.T) {
+		checkRejectedLocalD3Put(t, []string{"terminal"}, []string{"terminal", "terminal"}, "terminal", false, 1)
+	})
 }
 
-func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey string, supersedeLive bool) {
+func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey string, supersedeLive bool, liveSlots ...int) {
 	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
@@ -2039,13 +2046,25 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 	expiration := timestamppb.New(time.Now().Add(-time.Minute))
 	request := &pb.PutVerticesRequest{}
 	var live *pb.Vertex
-	for _, key := range wireKeys {
-		item := vertex(key, "never live")
+	isLive := func(i int) bool {
+		if len(liveSlots) != 0 {
+			return slices.Contains(liveSlots, i)
+		}
+		return wireKeys[i] == liveKey
+	}
+	for i, key := range wireKeys {
+		item := vertex(key, "never stored")
 		item.Expiration = expiration
-		if key == liveKey {
-			live = vertex(key, "accepted live")
-			live.Expiration = timestamppb.New(time.Now().Add(time.Hour))
-			item = live
+		if isLive(i) {
+			text := "accepted live"
+			if key != liveKey {
+				text = "intermediate live"
+			}
+			item = vertex(key, text)
+			item.Expiration = timestamppb.New(time.Now().Add(time.Hour))
+			if key == liveKey {
+				live = item
+			}
 		}
 		request.Vertices = append(request.Vertices, item)
 	}
@@ -2090,8 +2109,8 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 	}
 	for i, key := range wireKeys {
 		kind, matches := graphPutEffectBarrier, entries[i].GetCausalBarrier().GetKey() == key
-		if key == liveKey {
-			kind, matches = graphPutEffectLive, graphstorage.EqualVertexBytes(entries[i].GetLive(), live)
+		if isLive(i) {
+			kind, matches = graphPutEffectLive, graphstorage.EqualVertexBytes(entries[i].GetLive(), request.Vertices[i])
 		}
 		if !matches || envelope.Accepted[i] != (graphPutAcceptedEffect{Index: uint32(i), Kind: kind}) {
 			t.Fatalf("Put changed accepted slot %d for %q", i, key)
@@ -2110,6 +2129,10 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 		}); !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
 			t.Fatalf("generic writer could select pending local D3 for %q: %v", key, err)
 		}
+	}
+	owner := envelope.ownedVertices
+	if owner == nil || len(owner.items) != len(keys) || (owner.absence == nil) != (wantLive == len(keys)) {
+		t.Fatalf("original WAL lacks the final per-key scope: %+v", owner)
 	}
 	if err := attempt(); connect.CodeOf(err) != connect.CodeUnavailable ||
 		s.pendingLocalMutation != pending || s.LocalSeq(local) != 1 {
@@ -2213,6 +2236,24 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 	}); err != nil {
 		t.Fatal(err)
 	}
+	checkSearch := func(executor *Executor) {
+		t.Helper()
+		if len(liveSlots) == 0 {
+			return
+		}
+		for _, term := range []string{"selected", "intermediate", "accepted"} {
+			capture, err := (searchReader{service: executor}).Capture(ctx, query.Spec{Query: term, Limit: 5})
+			want := 0
+			if term == "accepted" && liveKey != "" {
+				want = 1
+			}
+			if err != nil || capture.BackendError != nil || len(capture.Hits) != want ||
+				want != 0 && capture.Hits[0].GetKey() != liveKey {
+				t.Fatalf("Search %q selected the wrong final postimage: %+v, %v", term, capture, err)
+			}
+		}
+	}
+	checkSearch(s)
 	if err := rt.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -2221,6 +2262,7 @@ func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey stri
 		t.Fatal(err)
 	}
 	checkCommitted(reopened, true)
+	checkSearch(receiver)
 	if receiver.LocalSeq(local) != 3 || reopened.graph.VertexCount() != wantLive+1 ||
 		supersedeLive && receiver.LocalSeq(hlc.NodeID{3}) != 1 {
 		t.Fatal("reopen changed the local or superseding origin, or graph count")

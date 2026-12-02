@@ -549,9 +549,7 @@ func bindRejectedLocalVertexPutEffects(ctx context.Context, stage *graphcache.Ve
 			return nil
 		}
 		if previous, seen := index[item.Key]; seen {
-			if effects[previous].CausalBarrier != item.CausalBarrier {
-				return nil
-			}
+			// Only the row owner folds duplicates. The WAL keeps each slot.
 			effects[previous] = item
 		} else {
 			index[item.Key] = len(effects)
@@ -560,7 +558,7 @@ func bindRejectedLocalVertexPutEffects(ctx context.Context, stage *graphcache.Ve
 	}
 	stamp := hlcFromProto(effect.Mutation.GetHlc())
 	lineage, absence, err := stage.OwnRejectedPutEffects(ctx, effects, stamp, graphstorage.EqualVertexBytes)
-	if err != nil || absence == nil {
+	if err != nil || lineage == 0 {
 		return err
 	}
 	items := make([]storedVertexEffect, 0, len(effects))
