@@ -1079,6 +1079,16 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 }
 
 func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
+	t.Run("DistinctBuckets", func(t *testing.T) {
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false)
+	})
+	t.Run("SameBucket", func(t *testing.T) {
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, true)
+	})
+}
+
+func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBucket bool) {
+	t.Helper()
 	ctx := t.Context()
 	receiverNode, sourceNode, seedOrigin := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
 	ownerOrigin, otherOrigin := hlc.NodeID{4}, hlc.NodeID{5}
@@ -1102,6 +1112,18 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
 	otherKey := graphstore.EdgeKey[string]{Tail: "data:other-tail", Head: "data:other-head"}
 	stamp := target.clock.Now().WallNs
+	baseWeight, addWeight, otherWeight := float32(3), float32(7), float32(2)
+	addStamp, otherStamp := stamp+3, stamp+4
+	wantKeyWeight, wantOtherWeight := float32(10), float32(7)
+	if sameBucket {
+		otherKey = key
+		// The second arrival sorts before the first. Folding in arrival
+		// order would return 71, instead of the canonical retained 64.
+		const large = 1 << 30
+		baseWeight, addWeight, otherWeight = large, -large+64, 7
+		addStamp, otherStamp = stamp+4, stamp+3
+		wantKeyWeight, wantOtherWeight = 64, 64
+	}
 	put := func(origin hlc.NodeID, seq uint64, keys ...string) *pb.Mutation {
 		vertices := make([]*pb.Vertex, 0, len(keys))
 		for _, key := range keys {
@@ -1118,12 +1140,15 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 			}}},
 		}
 	}
+	seeds := []*pb.Mutation{
+		put(seedOrigin, 1, key.Tail, key.Head, otherKey.Tail, otherKey.Head),
+		add(key, seedOrigin, 2, stamp+2, graphcache.ContribID{0xa1}, baseWeight),
+	}
+	if !sameBucket {
+		seeds = append(seeds, add(otherKey, seedOrigin, 3, stamp+3, graphcache.ContribID{0xb1}, 5))
+	}
 	for _, s := range []*Executor{receiver, source.Executor()} {
-		for _, m := range []*pb.Mutation{
-			put(seedOrigin, 1, key.Tail, key.Head, otherKey.Tail, otherKey.Head),
-			add(key, seedOrigin, 2, stamp+2, graphcache.ContribID{0xa1}, 3),
-			add(otherKey, seedOrigin, 3, stamp+3, graphcache.ContribID{0xb1}, 5),
-		} {
+		for _, m := range seeds {
 			if err := s.ApplyMutation(ctx, m); err != nil {
 				t.Fatal(err)
 			}
@@ -1137,8 +1162,8 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	}
 	pendingTail := receiver.pendingMutations[ownerOrigin][2]
 	id, otherID := graphcache.ContribID{0xa2}, graphcache.ContribID{0xb2}
-	original := add(key, ownerOrigin, 1, stamp+3, id, 7)
-	other := add(otherKey, otherOrigin, 1, stamp+4, otherID, 2)
+	original := add(key, ownerOrigin, 1, addStamp, id, addWeight)
+	other := add(otherKey, otherOrigin, 1, otherStamp, otherID, otherWeight)
 	finiteDeadline := time.Now().UTC().Add(time.Hour)
 	other.GetOp().GetAddEdge().GetEdge().Expiration = timestamppb.New(finiteDeadline)
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("test: original Add rejected")}
@@ -1148,7 +1173,7 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 		key       graphstore.EdgeKey[string]
 		mutation  *pb.Mutation
 		effective float32
-	}{{key, original, 10}, {otherKey, other, 7}} {
+	}{{key, original, wantKeyWeight}, {otherKey, other, wantOtherWeight}} {
 		restore := rejectStoredAddStage(t, target, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: fixture.effective}}, rejected)
 		err := receiver.ApplyMutation(ctx, fixture.mutation)
 		restore()
@@ -1165,7 +1190,8 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 		if !ok || actualKey != fixture.key || !bytes.Equal(exact.ID.ContribID[:], fixture.mutation.GetOp().GetAddEdge().GetContribId()) {
 			t.Fatalf("Source owner = %+v/%t", exact, ok)
 		}
-		owners[fixture.key], pending[origin] = owner, owned
+		identity := graphcache.EdgeContributionKey[string]{Tail: fixture.key.Tail, Head: fixture.key.Head, ContribID: exact.ID.ContribID}
+		owners[identity], pending[origin] = owner, owned
 		if err := source.Executor().ApplyMutation(ctx, fixture.mutation); err != nil {
 			t.Fatal(err)
 		}
@@ -1203,8 +1229,8 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 			if view.Generation != old.Generation || view.Revision != old.Revision {
 				t.Fatal("rejected Snapshot selected another cut")
 			}
-			for key, owner := range owners {
-				_, exact, _ := owner.SnapshotSource()
+			for _, owner := range owners {
+				key, exact, _ := owner.SnapshotSource()
 				if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, exact.ID); err != nil || found {
 					t.Fatalf("rejected Snapshot published pending Source: %t/%v", found, err)
 				}
@@ -1239,6 +1265,14 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	}
 	checkOld(false)
 
+	onlyOne := make(snapshotAddOwners, 1)
+	identity := graphcache.EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: id}
+	onlyOne[identity] = owners[identity]
+	incomplete := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, header: sink.frames[0].GetHeader(), pendingAdds: onlyOne}
+	if err := incomplete.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil || incomplete.coldBase != nil {
+		t.Fatalf("partial pending owner set = %v/%v", incomplete.coldBase, err)
+	}
+
 	// A valid detached base and relay cut alone cannot replace the owner:
 	// the exact row must also survive in the generation selected by the WAL.
 	initial := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, header: sink.frames[0].GetHeader(), pendingAdds: owners}
@@ -1266,7 +1300,8 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	if err := initial.vertexMerge.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	_, exact, _ := owners[otherKey].SnapshotSource()
+	otherIdentity := graphcache.EdgeContributionKey[string]{Tail: otherKey.Tail, Head: otherKey.Head, ContribID: otherID}
+	_, exact, _ := owners[otherIdentity].SnapshotSource()
 	if err := initial.target.Apply(func(gen uint64, w graphstore.Writer) error {
 		return rows.ReplaceSource(w, gen, otherKey, exact.ID, &exact.Source, nil)
 	}); err != nil {
@@ -1287,8 +1322,8 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
 		t.Fatalf("exact same-runtime Snapshot retry = %t/%v", probe.installed, err)
 	}
-	for key, owner := range owners {
-		_, exact, _ := owner.SnapshotSource()
+	for _, owner := range owners {
+		key, exact, _ := owner.SnapshotSource()
 		if _, found, err := rows.GetSource(old.Snapshot, old.Generation, key, exact.ID); err != nil || found {
 			t.Fatalf("old pin saw the new Source = %t/%v", found, err)
 		}
@@ -1309,11 +1344,11 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 	if target.Executor().LocalSeq(ownerOrigin) != 2 || target.Executor().LocalSeq(otherOrigin) != 1 {
 		t.Fatal("reopen lost covered owner or tail cutoff")
 	}
-	if weight, found := target.graph.GetWeight(key.Tail, key.Head); !found || weight != 10 {
-		t.Fatalf("reopened Edge = %g/%t", weight, found)
+	if weight, found := target.graph.GetWeight(key.Tail, key.Head); !found || weight != wantKeyWeight {
+		t.Fatalf("reopened Edge = %g/%t, want weight %g", weight, found, wantKeyWeight)
 	}
-	if weight, found := target.graph.GetWeight(otherKey.Tail, otherKey.Head); !found || weight != 7 {
-		t.Fatalf("reopened other Edge = %g/%t", weight, found)
+	if weight, found := target.graph.GetWeight(otherKey.Tail, otherKey.Head); !found || weight != wantOtherWeight {
+		t.Fatalf("reopened other Edge = %g/%t, want weight %g", weight, found, wantOtherWeight)
 	}
 	if _, found := target.graph.GetVertex(deferredKey); !found {
 		t.Fatal("reopen lost the original queued tail")

@@ -40,16 +40,16 @@ func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBase(ctx context.Context, ro
 	return c.certifyColdVertexSnapshotBase(ctx, rows, view, nil)
 }
 
-// CertifyColdVertexSnapshotBaseOverAdds preserves the existing cold proof
-// apart from the supplied original Source-only owners in distinct buckets.
-func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBaseOverAdds(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[graphstore.EdgeKey[S]]*StoredEdgeAddOwner[S, T]) (*ColdVertexSnapshotBase, error) {
+// CertifyColdVertexSnapshotBaseOverAdds preserves the cold proof apart from
+// supplied original Source-only owners in unchanged buckets.
+func (c *GraphCache[S, T]) CertifyColdVertexSnapshotBaseOverAdds(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[EdgeContributionKey[S]]*StoredEdgeAddOwner[S, T]) (*ColdVertexSnapshotBase, error) {
 	if len(adds) == 0 {
 		return nil, nil
 	}
 	return c.certifyColdVertexSnapshotBase(ctx, rows, view, adds)
 }
 
-func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[graphstore.EdgeKey[S]]*StoredEdgeAddOwner[S, T]) (*ColdVertexSnapshotBase, error) {
+func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[EdgeContributionKey[S]]*StoredEdgeAddOwner[S, T]) (*ColdVertexSnapshotBase, error) {
 	if rows == nil || view == nil {
 		return nil, fmt.Errorf("%w: missing cold Snapshot base", graphstore.ErrInvalidRow)
 	}
@@ -70,8 +70,8 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 			}
 		}
 		base.seedAdds = func(w graphstore.Writer, gen uint64) error {
-			for key, add := range adds {
-				_, row, ok := add.SnapshotSource()
+			for _, add := range adds {
+				key, row, ok := add.SnapshotSource()
 				if !ok {
 					return fmt.Errorf("%w: invalid Snapshot Add owner", graphstore.ErrInvalidRow)
 				}

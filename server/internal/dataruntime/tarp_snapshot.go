@@ -73,11 +73,11 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	return s.runtime.graph.MatchesStorageGeneration(ctx, rows, view)
 }
 
-type snapshotAddOwners = map[graphstore.EdgeKey[string]]*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
+type snapshotAddOwners = map[graphcache.EdgeContributionKey[string]]*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
 
 // coveredSnapshotAddRepairs proves every applied fault belongs to an exact
-// peer frontier superseded by the proposed cut. Source-owning Adds in
-// distinct buckets additionally require seed and final row proofs.
+// peer frontier superseded by the proposed cut. Source-owning Adds
+// additionally require seed and final row proofs.
 // Future unapplied queue entries keep their existing Snapshot watermark and
 // catch-up semantics. The caller holds the serving publication gate.
 func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc.Timestamp) bool) (snapshotAddOwners, bool) {
@@ -102,14 +102,15 @@ func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc
 				return nil, false
 			}
 			if !add.ownedRows.WALOnly() {
-				key, _, ok := add.ownedRows.SnapshotSource()
-				if !ok || sourceOwners[key] != nil || !add.GraphMutation().GetOp().GetNoEndpointCreation() {
+				key, row, ok := add.ownedRows.SnapshotSource()
+				identity := graphcache.EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: row.ID.ContribID}
+				if !ok || sourceOwners[identity] != nil || !add.GraphMutation().GetOp().GetNoEndpointCreation() {
 					return nil, false
 				}
 				if sourceOwners == nil {
 					sourceOwners = make(snapshotAddOwners)
 				}
-				sourceOwners[key] = add.ownedRows
+				sourceOwners[identity] = add.ownedRows
 			}
 			owners++
 		}
