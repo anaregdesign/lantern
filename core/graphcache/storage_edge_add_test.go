@@ -486,7 +486,7 @@ func TestStoredEdgeAddPreservesFoldAndPublication(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, found := pendingBucket.snapshotAt(now, nil); !found || got != 8 {
+	if got, _, found := c.edges.getDetailAt(key.Tail, key.Head, now); !found || got != 8 {
 		t.Fatalf("repaired replacement weight = %g, found %t", got, found)
 	}
 }

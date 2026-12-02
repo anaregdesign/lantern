@@ -111,7 +111,7 @@ func TestColdDelayedLivePutRetainsNewerSuffixAcrossFailedPublication(t *testing.
 	}
 	checkSum := func(at time.Time) {
 		t.Helper()
-		weight, _, ok := bucket.snapshotAt(at, nil)
+		weight, _, ok := c.edges.getDetailAt(key.Tail, key.Head, at)
 		if !ok || math.Float32bits(weight) != math.Float32bits(wantSum(at)) {
 			t.Fatalf("weight = %g, live %t at %v; want %g", weight, ok, at, wantSum(at))
 		}
@@ -202,7 +202,7 @@ func TestColdDelayedLivePutRetainsNewerSuffixAcrossFailedPublication(t *testing.
 		t.Fatal(err)
 	}
 	c.StoragePublished(keys)
-	if _, dirty := bucket.reader.(*pendingStoredResetReader[string, string]); dirty || len(bucket.changes) != 0 || !bucket.cold {
+	if bucket.reader != nil || len(bucket.changes) != 0 || !bucket.cold {
 		t.Fatal("committed Put retained its journal")
 	}
 	checkSum(now)
