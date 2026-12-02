@@ -163,6 +163,11 @@ func (g *Generation) Publish(ctx context.Context, validate func(active, staged u
 	db := g.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	return g.publishLocked(ctx, validate)
+}
+
+func (g *Generation) publishLocked(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error) error {
+	db := g.db
 	if err := db.available(); err != nil {
 		return err
 	}
