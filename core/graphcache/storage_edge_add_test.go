@@ -894,7 +894,11 @@ func TestStoredEdgeAppendUsesSelectedImplicitEndpointPreimages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer originalCut.Close()
+			defer func() {
+				if err := originalCut.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			if err := graph.RestoreStorageForServing(ctx, rows, originalCut); err != nil {
 				t.Fatal(err)
 			}
