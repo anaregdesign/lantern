@@ -50,6 +50,26 @@ func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T
 	if err := c.CompleteStorageRecovery(ctx); err != nil {
 		t.Fatal(err)
 	}
+	checkCount := func(vertices, footprint int) {
+		t.Helper()
+		if got := c.VertexCount(); got != vertices {
+			t.Fatalf("applied physical Vertex count = %d, want %d", got, vertices)
+		}
+		if got, _ := c.CapacityFootprint(); got != footprint {
+			t.Fatalf("Vertex capacity footprint = %d, want %d", got, footprint)
+		}
+	}
+	checkCount(2, 3)
+	edge, err := c.BeginEdgeAdd([]EdgeItem[string]{{Tail: "keep", Head: "new-endpoint", Weight: 1}}, stamp, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer edge.Abort()
+	if got := c.vertexCountLocked(); got != 3 {
+		t.Fatalf("staged implicit endpoint count = %d, want 3", got)
+	}
+	edge.Abort()
+	checkCount(2, 3)
 	keys := StorageKeys[string]{Vertices: []string{"zero", "missing", "zero", "barrier", "tombstone"}}
 	begin := func() *VertexDeleteTransaction[string, string] {
 		t.Helper()
@@ -60,11 +80,15 @@ func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T
 		if got := tx.Result().Existed(); !slices.Equal(got, []bool{true, false, false, false, false}) {
 			t.Fatalf("floor-free Delete slots = %v", got)
 		}
+		if got := c.vertexCountLocked(); got != 1 {
+			t.Fatalf("applied Delete count = %d, want 1", got)
+		}
 		return tx
 	}
 	aborted := begin()
 	oldOwner := aborted.StoredAbsence()
 	aborted.Abort()
+	checkCount(2, 3)
 	if c.pendingVertexAbsenceLocked() != nil {
 		t.Fatal("abort retained an unselected absence")
 	}
@@ -87,6 +111,7 @@ func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T
 		t.Fatalf("scoped staged rejection = %v", err)
 	}
 	tx.Commit()
+	checkCount(1, 1)
 
 	oldOwner.StorageVerticesPublished(keys)
 	if c.pendingVertexAbsenceLocked() != owner {
@@ -144,6 +169,7 @@ func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T
 	}
 	owner.StorageVerticesPublished(keys)
 	owner.StorageVerticesPublished(keys)
+	checkCount(1, 1)
 	if c.pendingVertexAbsenceLocked() != nil || c.StorageError() != nil {
 		t.Fatalf("successful scoped selection did not release its owner: %v", c.StorageError())
 	}
@@ -159,6 +185,18 @@ func TestStoredVertexAbsenceOwnsFloorFreeDeleteAcrossAbortAndRepair(t *testing.T
 	if old, found, err := rows.GetVertex(initial.Snapshot, initial.Generation, "zero"); err != nil || !found || old.Value != "seed" {
 		t.Fatalf("original pin = %+v/%t/%v", old, found, err)
 	}
+	if !c.PutEdgeWithExpirationHLC("keep", "created", 1, time.Time{}, stamp) {
+		t.Fatal("ordinary Edge Put did not create its endpoint")
+	}
+	checkCount(2, 2)
+	if !c.DeleteEdge("keep", "created") {
+		t.Fatal("expected the last Edge to be removed")
+	}
+	checkCount(2, 2)
+	if removed := c.DeleteVertices([]string{"created", "created", "missing"}); removed != 1 {
+		t.Fatalf("ordinary duplicate Delete removed %d Vertices, want 1", removed)
+	}
+	checkCount(1, 1)
 }
 
 func assertStoredVertexAbsence(t *testing.T, rows *graphstore.Rows[string, string], gen uint64, snap *tarp.Snapshot,

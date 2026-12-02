@@ -2,11 +2,18 @@ package graphcache
 
 import "github.com/anaregdesign/lantern/core/search"
 
-// VertexCount returns the live vertex count under an RLock. Intended for
-// Prometheus gauges that sample the cache periodically.
+// VertexCount returns the applied physical Vertex count under an RLock.
+// Elapsed entries remain counted until reclamation.
 func (c *GraphCache[S, T]) VertexCount() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.vertexCountLocked()
+}
+
+func (c *GraphCache[S, T]) vertexCountLocked() int {
+	if c.storage != nil {
+		return c.storage.vertexCount
+	}
 	return c.vertices.Count()
 }
 
@@ -55,7 +62,7 @@ func (c *GraphCache[S, T]) CausalBarrierCounts() (vertices, edges int) {
 func (c *GraphCache[S, T]) CapacityFootprint() (vertices, edges int) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.vertices.Count() + c.vertexBarrierCount, c.edges.count() + len(c.edgeCausalBarriers)
+	return c.vertexCountLocked() + c.vertexBarrierCount, c.edges.count() + len(c.edgeCausalBarriers)
 }
 
 // SearchIndexStats returns the current number of distinct terms and indexed

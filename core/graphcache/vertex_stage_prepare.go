@@ -167,6 +167,9 @@ func (c *GraphCache[S, T]) prepareStagedVertexMutationLocked(
 		searchAfter:     searchAfter,
 		applicationTime: applicationTime,
 	}
+	if c.storage != nil {
+		stage.vertexCount = c.storage.vertexCount
+	}
 	for _, key := range unique {
 		value, expiration, present, cold := c.vertices.PeekResident(key)
 		stage.slots[key] = stagedVertexSlot[T]{

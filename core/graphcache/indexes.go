@@ -1,7 +1,5 @@
 package graphcache
 
-import "time"
-
 // Ordinary writes and GC publish physical membership and Search removals
 // together under mu and searchCommitMu. Prepared mutations publish Search
 // from their final postimages and manage membership in their own undo journal.
@@ -42,22 +40,6 @@ func (c *GraphCache[S, T]) deleteVerticesLocked(keys []S, withOutcomes bool) (in
 	return len(removed), outcomes
 }
 
-// onEndpointVertexCreatedLocked updates the vertex-side indexes for an
-// auto-created edge endpoint. Prefix membership is inserted once per physical
-// slot; search projection runs on every creation/revival so an extractor can
-// emit a key-only document from (key, zero T). Caller must hold c.mu.
-func (c *GraphCache[S, T]) onEndpointVertexCreatedLocked(key S, expiration time.Time, firstInsert bool) {
-	if firstInsert {
-		c.insertVertexPrefixLocked(key)
-	}
-	if c.searchIndex != nil {
-		var value T
-		if err := c.searchIndex.IndexWithExpiration(key, c.searchExtract(key, value), expiration); err != nil {
-			c.searchIndex.MarkIncomplete()
-		}
-	}
-}
-
 func (c *GraphCache[S, T]) insertVertexPrefixLocked(key S) {
 	if c.prefixIndex != nil {
 		c.prefixIndex.insert(c.prefixKeys.encode(key))
@@ -67,6 +49,9 @@ func (c *GraphCache[S, T]) insertVertexPrefixLocked(key S) {
 // removeVertexMembershipLocked releases any standalone dictionary references
 // and prefix entries per physical slot. The caller owns the Search projection.
 func (c *GraphCache[S, T]) removeVertexMembershipLocked(keys []S) {
+	if c.storage != nil {
+		c.storage.vertexCount -= len(keys)
+	}
 	if c.hasVertexDictionaryRefs() {
 		c.dict.releaseKeys(keys)
 	}

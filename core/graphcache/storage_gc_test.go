@@ -71,6 +71,9 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 	if err := c.CompleteStorageRecovery(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	if got := c.VertexCount(); got != 3 {
+		t.Fatalf("physical Vertex count after startup = %d, want 3", got)
+	}
 	checkIncoming := func(gen uint64, s *tarp.Snapshot, want ...graphstore.EdgeKey[string]) {
 		t.Helper()
 		if ready, err := rows.HasIncomingEdgeIndex(s, gen); !ready || err != nil {
@@ -111,6 +114,9 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 		t.Fatal(err)
 	}
 	now = deadline.Add(time.Second)
+	if got := c.VertexCount(); got != 3 {
+		t.Fatalf("physical Vertex count after elapsed deadline = %d, want 3 before reclaim", got)
+	}
 	vertexUsage := c.CausalMetadataStats()
 	pinned, err := db.Read()
 	if err != nil {
@@ -146,6 +152,9 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 		}
 	}
 	now = start.Add(-time.Hour)
+	if got := c.VertexCount(); got != 2 {
+		t.Fatalf("physical Vertex count after storage reclaim = %d, want 2", got)
+	}
 	usage := c.CausalMetadataStats()
 	if usage.VertexEntries != vertexUsage.VertexEntries || usage.VertexEstimatedBytes != vertexUsage.VertexEstimatedBytes ||
 		usage.VertexEntriesHighWater != vertexUsage.VertexEntriesHighWater || usage.VertexEstimatedBytesHighWater != vertexUsage.VertexEstimatedBytesHighWater {

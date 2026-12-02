@@ -20,6 +20,7 @@ type stagedVertexMutation[S comparable, T any] struct {
 	searchBefore    []search.PreparedItem[S]
 	searchAfter     []search.PreparedItem[S]
 	applicationTime time.Time
+	vertexCount     int
 	applied         bool
 	absence         *StoredVertexAbsence[S, T]
 }
@@ -389,20 +390,15 @@ func (s *stagedVertexMutation[S, T]) applyStoredAbsenceLocked(owner *StoredVerte
 func (s *stagedVertexMutation[S, T]) upsertVertexLocked(
 	key S, value T, expiration time.Time,
 ) {
-	if s.cache.vertices.UpsertWithExpiration(key, value, expiration) {
-		return
-	}
-	if s.cache.hasVertexDictionaryRefs() {
-		s.cache.dict.intern(key)
-	}
-	if s.cache.prefixIndex != nil {
-		s.cache.prefixIndex.insert(s.cache.prefixKeys.encode(key))
-	}
+	s.cache.upsertVertexStorageLocked(key, value, expiration)
 }
 
 func (s *stagedVertexMutation[S, T]) deleteVertexLocked(key S) bool {
 	if !s.cache.vertices.Detach(key) {
 		return false
+	}
+	if s.cache.storage != nil {
+		s.cache.storage.vertexCount--
 	}
 	if s.cache.hasVertexDictionaryRefs() {
 		id, ok := s.cache.dict.lookup(key)
@@ -474,6 +470,9 @@ func (s *stagedVertexMutation[S, T]) rollbackLocked() {
 		return
 	}
 	c := s.cache
+	if c.storage != nil {
+		c.storage.vertexCount = s.vertexCount
+	}
 	if s.absence != nil && c.pendingVertexAbsenceLocked() == s.absence {
 		c.storage.vertexAbsence = nil
 	}

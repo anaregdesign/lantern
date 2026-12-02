@@ -296,6 +296,9 @@ func (c *GraphCache[S, T]) upsertVertexLocked(key S, value T, expiration time.Ti
 func (c *GraphCache[S, T]) upsertVertexStorageLocked(key S, value T, expiration time.Time) {
 	physicallyExisted := c.vertices.UpsertWithExpiration(key, value, expiration)
 	if !physicallyExisted {
+		if c.storage != nil {
+			c.storage.vertexCount++
+		}
 		if c.hasVertexDictionaryRefs() {
 			c.dict.intern(key)
 		}
@@ -369,11 +372,7 @@ func (c *GraphCache[S, T]) ensureVertexLocked(key S, expiration, now time.Time, 
 	}
 	c.retainColdVertexClockLocked(key, coldClock)
 	var value T
-	physicallyExisted := c.vertices.UpsertWithExpiration(key, value, expiration)
-	if !physicallyExisted && c.hasVertexDictionaryRefs() {
-		c.dict.intern(key)
-	}
-	c.onEndpointVertexCreatedLocked(key, expiration, !physicallyExisted)
+	c.upsertVertexLocked(key, value, expiration)
 	return true
 }
 

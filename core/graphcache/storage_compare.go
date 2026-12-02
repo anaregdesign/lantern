@@ -84,7 +84,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 			clocks++
 		}
 	}
-	if vertices != c.vertices.Count() || clocks != len(c.vertexHLC) {
+	if vertices != c.vertexCountLocked() || clocks != len(c.vertexHLC) {
 		return false, nil
 	}
 
