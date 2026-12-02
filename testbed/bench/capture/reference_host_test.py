@@ -1,5 +1,8 @@
+import io
+import json
 import os
 import tempfile
+from contextlib import redirect_stdout
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -128,6 +131,60 @@ class ReferenceHostTest(unittest.TestCase):
         })
         stats.f_bfree, stats.f_bavail = 20, 10
         self.assertEqual(reference_host.storage_capacity(stats)["additional_bytes_at_80_percent"], 0)
+
+    def test_peak_storage_combines_named_mounts_on_one_filesystem(self):
+        samples = [
+            {"path": "/serving", "major_minor": "254:1", "filesystem": "ext4", "used_bytes": 600, "usable_bytes": 1000},
+            {"path": "/staging", "major_minor": "254:1", "filesystem": "ext4", "used_bytes": 610, "usable_bytes": 1000},
+            {"path": "/backup", "major_minor": "254:2", "filesystem": "ext4", "used_bytes": 500, "usable_bytes": 1000},
+        ]
+        increments = [
+            ("serving writes", "/serving", 70),
+            ("restore", "/staging", 90),
+            ("compaction scratch", "/staging", 31),
+            ("backup", "/backup", 250),
+        ]
+        report = reference_host.peak_storage_plan(samples, increments)
+        self.assertFalse(report["fits"])
+        self.assertEqual(
+            report["problems"],
+            ["filesystem 254:1 would exceed 80% usable capacity by 1 B"],
+        )
+        shared, separate = report["filesystems"]
+        self.assertEqual(shared["paths"], ["/serving", "/staging"])
+        self.assertEqual(shared["headroom_bytes"], 190)
+        self.assertEqual(shared["planned_growth_bytes"], 191)
+        self.assertEqual(shared["headroom_after_peak_bytes"], -1)
+        self.assertEqual(separate["headroom_after_peak_bytes"], 50)
+        increments[2] = ("compaction scratch", "/staging", 30)
+        at_limit = reference_host.peak_storage_plan(samples, increments)
+        self.assertTrue(at_limit["fits"])
+        self.assertEqual(at_limit["filesystems"][0]["headroom_after_peak_bytes"], 0)
+
+    def test_peak_storage_refuses_unsampled_paths_and_existing_overage(self):
+        samples = [
+            {"path": "/graph", "major_minor": "254:1", "filesystem": "ext4", "used_bytes": 801, "usable_bytes": 1000},
+        ]
+        result = reference_host.peak_storage_plan(samples, [("backup", "/typo", 0)])
+        self.assertFalse(result["fits"])
+        self.assertEqual(result["problems"], [
+            "peak growth for backup has no storage sample for /typo",
+            "filesystem 254:1 would exceed 80% usable capacity by 1 B",
+        ])
+
+    def test_peak_storage_cli_returns_refusal_with_the_plan(self):
+        path = str(Path("/graph").resolve())
+        report = {
+            "storage": [{"path": path, "major_minor": "254:1", "filesystem": "ext4",
+                         "used_bytes": 799, "usable_bytes": 1000}],
+            "matches_visible_profile": True,
+        }
+        args = ["reference_host.py", "--storage", path, "--peak-growth", "backup", path, "2"]
+        with patch.object(reference_host, "preflight", return_value=report), \
+                patch.object(reference_host.sys, "argv", args), redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(reference_host.main(), 1)
+        self.assertTrue(json.loads(stdout.getvalue())["matches_visible_profile"])
+        self.assertFalse(json.loads(stdout.getvalue())["peak_storage_plan"]["fits"])
 
     def test_non_linux_probe_returns_failure_evidence(self):
         with patch.object(reference_host.platform, "system", return_value="Darwin"):

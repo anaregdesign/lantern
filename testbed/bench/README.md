@@ -1209,6 +1209,18 @@ The report records the mount, filesystem, current space and how many additional
 bytes fit below 80% usable-volume utilization. Combine the expected peak growth
 from serving, staging, compaction and backup paths on the same volume before
 comparing against that headroom. Paths on the same volume share its capacity.
+Add `--peak-growth COMPONENT PATH BYTES` once per additional coexisting
+allocation in the frozen plan, using the same paths as `--storage`. Bytes
+already visible to the probe count against the available headroom, so include
+only growth above that sample. Multiple components can use the same path.
+For example, add `--peak-growth serving "$GRAPH_DATA" "$SERVING_GROWTH_BYTES"`,
+`--peak-growth restore "$GRAPH_DATA" "$RESTORE_GROWTH_BYTES"`, and
+`--peak-growth backup "$BACKUP_DATA" "$BACKUP_GROWTH_BYTES"`. The probe
+sums them by filesystem device even when different Docker volume names share
+the same filesystem and uses the lowest sampled headroom for that device.
+Keep its `peak_storage_plan` with the run input. The probe returns a nonzero
+status if the plan exceeds 80% usable occupancy or names an unsampled path.
+
 Confirm host-local storage and contention independently, and record actual peak
 space and cgroup I/O during the campaign. The JSON `matches_visible_profile`
 field and exit status report the visible profile verdict. For a separate
