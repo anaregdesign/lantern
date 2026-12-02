@@ -71,7 +71,8 @@ func (o *StoredEdgeAddOwner[S, T]) WALOnly() bool {
 }
 
 // SnapshotSource describes the supported Source-only repair shape. The
-// caller still needs a pinned proof that this owner is the only graph delta.
+// caller still needs a pinned proof that this owner is the only graph delta
+// and that this Source is live at the Snapshot application time.
 func (o *StoredEdgeAddOwner[S, T]) SnapshotSource() (graphstore.EdgeKey[S], graphstore.SourceEntry, bool) {
 	var key graphstore.EdgeKey[S]
 	var source graphstore.SourceEntry
@@ -84,7 +85,7 @@ func (o *StoredEdgeAddOwner[S, T]) SnapshotSource() (graphstore.EdgeKey[S], grap
 	}
 	row := bucket.rows[0]
 	if row.before != nil || row.ID.Ordinal != 0 || row.ID.ContribID == (ContribID{}) ||
-		!row.Source.Expiration.IsZero() || row.Source.DerivedAggregate || !o.matches(row) {
+		row.Source.DerivedAggregate || !o.matches(row) {
 		return key, source, false
 	}
 	return bucket.key, row.SourceEntry, true

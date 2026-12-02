@@ -161,8 +161,9 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 	return edges == c.edges.count() && matchedAdds == len(adds), nil
 }
 
-// The caller holds the bucket and graph locks. A trailing, permanent Source
-// on a permanent bucket lets the exact pending fold use the verified summary.
+// The caller holds the bucket and graph locks. A trailing Source on a
+// permanent bucket lets the exact retained fold use the verified summary.
+// Snapshot admission separately checks the Source at its application time.
 func (c *GraphCache[S, T]) matchesSnapshotAddBucket(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
 	add *StoredEdgeAddOwner[S, T], row graphstore.EdgeRecoverySummary[S], bucket *weight, source graphstore.SourceEntry,
 ) (bool, error) {

@@ -67,8 +67,8 @@ func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *grap
 
 // begin runs under the application publication gate, so an active write
 // cannot race the emptiness proof and the reservation of a hidden generation.
-func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB) error {
-	i.at = time.Now()
+func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB, at time.Time) error {
+	i.at = at
 	elapsedVertex := !i.vertexDeadline.IsZero() && !i.at.Before(i.vertexDeadline)
 	elapsedEdge := !i.edgeSourceDeadline.IsZero() && !i.at.Before(i.edgeSourceDeadline)
 	view, err := db.Read()
@@ -88,7 +88,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB)
 	if err = errors.Join(err, view.Close()); err != nil {
 		return err
 	}
-	if len(i.pendingAdds) != 0 && cold == nil {
+	if len(i.pendingAdds) != 0 && !cold.PendingSourcesLiveAt(i.at) {
 		return publicationGapError()
 	}
 	if !eligible {

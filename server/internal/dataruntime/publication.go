@@ -269,7 +269,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 	}
 	if initial != nil {
-		if err := initial.begin(ctx, s.runtime.tarp.db); err != nil {
+		if err := initial.begin(ctx, s.runtime.tarp.db, time.Now()); err != nil {
 			gate.Unlock()
 			s.snapshotReadCutMu.Unlock()
 			s.snapshotInstallMu.Unlock()
