@@ -451,8 +451,8 @@ func (s *Executor) checkUnscopedOwnedEdgeOverlap(m *pb.Mutation) error {
 	return err
 }
 
-// The caller may allow an exact Vertex Delete across protected Add owners
-// when dangling history is retained and the Delete will use its own row plan.
+// The caller may allow exact Vertex writes across protected Add owners
+// when dangling history is retained and the writes use their own row plans.
 func (s *Executor) checkOwnedEdgeOverlap(m *pb.Mutation, allowProtectedAdd bool) (bool, error) {
 	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
 		return false, nil

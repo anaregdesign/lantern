@@ -553,12 +553,12 @@ func (s *Executor) pendingVertexPutCut(ctx context.Context, m *pb.Mutation, peer
 	return cut, nil
 }
 
-// An exact Delete can cross only independently owned Edge-only Adds in a
-// graph that keeps dangling history. Its own row plan remains independent
-// if either WAL fails or other Vertex mutations arrive before repair.
-func (s *Executor) exactVertexDeleteCut(m *pb.Mutation, cut *pendingVertexPutCut) (*pendingVertexPutCut, error) {
+// Exact Vertex mutations can cross independently owned Edge-only Adds in a
+// graph that keeps dangling history. A separate row plan protects both
+// owners when either WAL fails or other Vertex mutations arrive.
+func (s *Executor) exactVertexMutationCut(m *pb.Mutation, cut *pendingVertexPutCut, allowProtected bool) (*pendingVertexPutCut, error) {
 	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
-	allowProtected := s.tombstoneTTL > 0 && graph != nil && graph.RetainsDanglingEdgeHistory() &&
+	allowProtected = allowProtected && graph != nil && graph.RetainsDanglingEdgeHistory() &&
 		graph.StorageBoundTo(s.runtime.GraphStore())
 	overlaps, err := s.checkOwnedEdgeOverlap(m, allowProtected)
 	if err != nil || !overlaps || cut != nil {

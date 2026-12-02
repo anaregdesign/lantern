@@ -238,7 +238,12 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		*pb.MutationOp_DeleteEdge, *pb.MutationOp_DeleteEdges:
 		// The Edge apply route first tries to acquire independent row ownership.
 	case *pb.MutationOp_DeleteVertex, *pb.MutationOp_DeleteVertices:
-		vertexCut, err = s.exactVertexDeleteCut(m, vertexCut)
+		vertexCut, err = s.exactVertexMutationCut(m, vertexCut, s.tombstoneTTL > 0)
+		if err != nil {
+			return graphApplyResult{}, err
+		}
+	case *pb.MutationOp_PutVertex, *pb.MutationOp_PutVertices, *pb.MutationOp_ReplicatedPutVertices:
+		vertexCut, err = s.exactVertexMutationCut(m, vertexCut, true)
 		if err != nil {
 			return graphApplyResult{}, err
 		}
