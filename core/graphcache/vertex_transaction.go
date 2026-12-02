@@ -565,7 +565,10 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 				unlockAll()
 				return nil, err
 			}
-			stage.applyStoredAbsenceLocked(owner)
+			if err := stage.applyStoredAbsenceLocked(owner); err != nil {
+				unlockAll()
+				return nil, err
+			}
 		} else {
 			stage.applyDeleteLocked(keys, acceptedIndexes, ts, expiration, before)
 		}

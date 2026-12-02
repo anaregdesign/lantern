@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -151,6 +152,15 @@ func TestDeleteVerticesByPrefix_PreservesAppliedPendingRemoteDelete(t *testing.T
 }
 
 func TestFloorFreePrefixDeleteOwnsExactVictimsUntilWALRepair(t *testing.T) {
+	checkPrefixDeleteOwnsExactVictimsUntilWALRepair(t, false)
+}
+
+func TestD4PrefixDeleteOwnsExactVictimsUntilWALRepair(t *testing.T) {
+	checkPrefixDeleteOwnsExactVictimsUntilWALRepair(t, true)
+}
+
+func checkPrefixDeleteOwnsExactVictimsUntilWALRepair(t *testing.T, causal bool) {
+	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	runtime, svc := openStoredPrefixRuntime(t, dir)
 	rows, err := graphstorage.Rows()
@@ -164,11 +174,48 @@ func TestFloorFreePrefixDeleteOwnsExactVictimsUntilWALRepair(t *testing.T) {
 	if _, err := svc.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{seed(victims[0]), seed(victims[1]), seed("p:keep")}}); err != nil {
 		t.Fatal(err)
 	}
+	if causal {
+		svc.WithTombstoneTTL(time.Hour)
+		for i, kind := range []graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+			mutation, _ := peerTerminalVertexMutation(hlc.NodeID{byte(5 + i)}, runtime.clock.Now().WallNs, victims[i], kind)
+			if err := svc.ApplyMutation(ctx, mutation); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Implicit Edge endpoint creation restores the physical Vertex
+		// slots while preserving their independently retained D3 and D4.
+		if _, err := svc.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: victims[0], Head: victims[1], Weight: 1}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	originalSeq := svc.LocalSeq(runtime.clock.NodeID())
 	old, err := runtime.GraphStore().Read()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = old.Close() }()
+	preimages := make(map[string]graphstore.Vertex[[]byte], len(victims))
+	oldBarriers := make(map[string]graphstore.Floor, len(victims))
+	oldTombstones := make(map[string]graphstore.Floor, len(victims))
+	for _, key := range victims {
+		row, present, err := rows.GetVertexBytes(old.Snapshot, old.Generation, key)
+		if err != nil || !present {
+			t.Fatalf("original victim %q: %t/%v", key, present, err)
+		}
+		preimages[key] = row
+		barrier, _, err := rows.GetFloor(old.Snapshot, old.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tombstone, _, err := rows.GetFloor(old.Snapshot, old.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldBarriers[key], oldTombstones[key] = barrier, tombstone
+	}
+	if causal && (oldBarriers[victims[0]].HLC == (hlc.Timestamp{}) || oldTombstones[victims[1]].HLC == (hlc.Timestamp{})) {
+		t.Fatal("implicit endpoints did not retain the original crossed floors")
+	}
 	stage := runtime.tarp.stage
 	var rejectedCalls int
 	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, b graphstore.Writer,
@@ -196,10 +243,15 @@ func TestFloorFreePrefixDeleteOwnsExactVictimsUntilWALRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := svc.PutVertex(ctx, &pb.PutVertexRequest{Vertex: seed("blocked-retry")}); connect.CodeOf(err) != connect.CodeUnavailable ||
-		svc.pendingLocalMutation != pending || svc.LocalSeq(runtime.clock.NodeID()) != 1 || rejectedCalls != 2 {
+		svc.pendingLocalMutation != pending || svc.LocalSeq(runtime.clock.NodeID()) != originalSeq || rejectedCalls != 2 {
 		t.Fatalf("second WAL refusal changed its owner: %v, calls %d", err, rejectedCalls)
 	}
 	runtime.tarp.stage = stage
+	if err := runtime.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
+		return runtime.graph.StoreRows(ctx, rows, snap, b, gen, graphcache.StorageKeys[string]{Vertices: victims})
+	}); !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+		t.Fatalf("a generic writer could publish pending prefix victims: %v", err)
+	}
 	stamp := pending.mutation.GetHlc().GetWallNs() + 1
 	edgePeer := hlc.NodeID{2}
 	contribution := graphcache.ContribID{1}
@@ -229,9 +281,27 @@ func TestFloorFreePrefixDeleteOwnsExactVictimsUntilWALRepair(t *testing.T) {
 	checkRows := func(view *graphstore.ReadView, present bool) {
 		t.Helper()
 		for _, key := range victims {
-			vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
-			if err != nil || found != present || found && vertex.Value.GetString_() != key {
+			vertex, found, err := rows.GetVertexBytes(view.Snapshot, view.Generation, key)
+			before := preimages[key]
+			if err != nil || found != present || found && (vertex.HLC != before.HLC ||
+				!vertex.Expiration.Equal(before.Expiration) || !bytes.Equal(vertex.Value, before.Value)) {
 				t.Fatalf("victim %q row: %v/%t/%v, want presence %t", key, vertex, found, err, present)
+			}
+			for _, kind := range []graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+				want := graphstore.Floor{}
+				switch {
+				case kind == graphstore.VertexBarrier && present:
+					want = oldBarriers[key]
+				case kind == graphstore.VertexTombstone && present:
+					want = oldTombstones[key]
+				case kind == graphstore.VertexTombstone && causal:
+					want = graphstore.Floor{HLC: hlcFromProto(pending.mutation.GetHlc()),
+						Expiration: prototime.Expiration(pending.mutation.GetTombstoneExpiration())}
+				}
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: kind, Key: key})
+				if err != nil || found != (want.HLC != (hlc.Timestamp{})) || floor.HLC != want.HLC || !floor.Expiration.Equal(want.Expiration) {
+					t.Fatalf("victim %q floor %d: %+v/%t/%v, want %+v", key, kind, floor, found, err, want)
+				}
 			}
 		}
 	}
@@ -240,11 +310,6 @@ func TestFloorFreePrefixDeleteOwnsExactVictimsUntilWALRepair(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
-	}
-	if err := runtime.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
-		return runtime.graph.StoreRows(ctx, rows, snap, b, gen, graphcache.StorageKeys[string]{Vertices: victims})
-	}); !errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
-		t.Fatalf("a generic writer could publish pending prefix victims: %v", err)
 	}
 	if _, err := svc.PutVertex(ctx, &pb.PutVertexRequest{Vertex: seed("repair-trigger")}); err != nil || svc.pendingLocalMutation != nil {
 		t.Fatalf("original Delete did not repair: %v", err)
@@ -282,9 +347,25 @@ func TestFloorFreePrefixDeleteOwnsExactVictimsUntilWALRepair(t *testing.T) {
 	}); err != nil || !matched {
 		t.Fatalf("exact repaired prefix frame missing after reopen: %t/%v", matched, err)
 	}
+	if causal {
+		serving.WithTombstoneTTL(time.Hour)
+		peer := hlc.NodeID{3}
+		if err := serving.ApplyMutation(ctx, put(peer, victims[1])); err != nil || serving.LocalSeq(peer) != 1 {
+			t.Fatalf("overlapping peer could not publish after original prefix repair: %v", err)
+		}
+	}
 }
 
 func TestOwnedFloorFreePrefixDeletePublishesDiskSearchRemoval(t *testing.T) {
+	checkOwnedPrefixDeletePublishesDiskSearchRemoval(t, false)
+}
+
+func TestOwnedD4PrefixDeletePublishesDiskSearchRemoval(t *testing.T) {
+	checkOwnedPrefixDeletePublishesDiskSearchRemoval(t, true)
+}
+
+func checkOwnedPrefixDeletePublishesDiskSearchRemoval(t *testing.T, causal bool) {
+	t.Helper()
 	ctx := t.Context()
 	runtime, svc := openStoredPrefixRuntime(t, t.TempDir())
 	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
@@ -303,6 +384,9 @@ func TestOwnedFloorFreePrefixDeletePublishesDiskSearchRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime.tarp.diskAdmission = true
+	if causal {
+		svc.WithTombstoneTTL(time.Hour)
+	}
 	const key = "p:a"
 	if _, err := svc.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "alpha"}}}); err != nil {
 		t.Fatal(err)
@@ -318,8 +402,13 @@ func TestOwnedFloorFreePrefixDeletePublishesDiskSearchRemoval(t *testing.T) {
 	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, b graphstore.Writer,
 		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 	) error {
-		if _, owned := writer.(*graphcache.StoredVertexAbsence[string, *pb.Vertex]); !owned {
-			t.Fatalf("prefix Delete used %T, want an exact absence writer", writer)
+		if causal {
+			w, owned := writer.(*storedVertexWALWrite)
+			if !owned || w.owner.absence == nil {
+				t.Fatalf("causal prefix Delete used %T, want an exact terminal writer", writer)
+			}
+		} else if _, owned := writer.(*graphcache.StoredVertexAbsence[string, *pb.Vertex]); !owned {
+			t.Fatalf("floor-free prefix Delete used %T, want an exact absence writer", writer)
 		}
 		return stage(ctx, gen, snap, b, keys, writer)
 	}

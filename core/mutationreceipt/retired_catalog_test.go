@@ -641,6 +641,122 @@ func TestRetiredCatalogMultiEpochRoundTripAndCopySafety(t *testing.T) {
 	}
 }
 
+func TestRetiredCatalogMatchesSnapshotExactlyWithoutAllocating(t *testing.T) {
+	config, state, _ := retiredCatalogFixture(t)
+	state.Epochs[0].State.Receipts[0].Result = nil
+	catalog, err := NewRetiredCatalogFromSnapshot(config, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := catalog.Snapshot(config.ClockHighWater)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*RetiredCatalogSnapshot)
+	}{
+		{name: "exact", change: func(*RetiredCatalogSnapshot) {}},
+		{name: "version", change: func(s *RetiredCatalogSnapshot) { s.Version++ }},
+		{name: "clock", change: func(s *RetiredCatalogSnapshot) { s.ClockHighWaterMillis++ }},
+		{name: "epoch order", change: func(s *RetiredCatalogSnapshot) { s.Epochs[0], s.Epochs[1] = s.Epochs[1], s.Epochs[0] }},
+		{name: "duplicate epoch", change: func(s *RetiredCatalogSnapshot) { s.Epochs[1] = s.Epochs[0] }},
+		{name: "missing epoch", change: func(s *RetiredCatalogSnapshot) { s.Epochs = s.Epochs[:1] }},
+		{name: "epoch policy", change: func(s *RetiredCatalogSnapshot) { s.Epochs[0].Policy.Retention++ }},
+		{name: "epoch fingerprint", change: func(s *RetiredCatalogSnapshot) { s.Epochs[0].State.PolicyFingerprint[0] ^= 1 }},
+		{name: "epoch clock", change: func(s *RetiredCatalogSnapshot) { s.Epochs[0].State.ClockHighWaterMillis++ }},
+		{name: "missing receipt", change: func(s *RetiredCatalogSnapshot) { s.Epochs[0].State.Receipts = s.Epochs[0].State.Receipts[:1] }},
+		{name: "receipt order", change: func(s *RetiredCatalogSnapshot) {
+			rows := s.Epochs[0].State.Receipts
+			rows[0], rows[1] = rows[1], rows[0]
+		}},
+		{name: "duplicate receipt", change: func(s *RetiredCatalogSnapshot) {
+			rows := s.Epochs[0].State.Receipts
+			rows[1] = rows[0]
+		}},
+		{name: "result", change: func(s *RetiredCatalogSnapshot) { s.Epochs[0].State.Receipts[1].Result[0] ^= 1 }},
+		{name: "empty result", change: func(s *RetiredCatalogSnapshot) { s.Epochs[0].State.Receipts[0].Result = []byte{} }},
+		{name: "deadline", change: func(s *RetiredCatalogSnapshot) { s.Epochs[0].State.Receipts[1].DeadlineMillis++ }},
+		{name: "lifecycle", change: func(s *RetiredCatalogSnapshot) { s.Epochs[0].State.Receipts[1].LifecycleReduction = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expected := cloneRetiredCatalogSnapshot(canonical)
+			tc.change(&expected)
+			matches, highWater, err := catalog.MatchesSnapshot(config.ClockHighWater, expected)
+			if err != nil || matches != reflect.DeepEqual(canonical, expected) || highWater != canonical.ClockHighWaterMillis {
+				t.Fatalf("catalog comparison = %t/%d/%v", matches, highWater, err)
+			}
+		})
+	}
+	if allocs := testing.AllocsPerRun(10, func() {
+		if matches, _, err := catalog.MatchesSnapshot(config.ClockHighWater, canonical); err != nil || !matches {
+			t.Fatal("exact observed catalog did not match")
+		}
+	}); allocs != 0 {
+		t.Fatalf("exact retired receipt comparison allocated %.0f objects", allocs)
+	}
+}
+
+func TestRetiredCatalogMatchesSnapshotAdvanceAndExpiry(t *testing.T) {
+	config, state, _ := retiredCatalogFixture(t)
+	catalog, err := NewRetiredCatalogFromSnapshot(config, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondDeadline := state.Epochs[0].State.Receipts[1].DeadlineMillis
+	thirdDeadline := state.Epochs[1].State.Receipts[0].DeadlineMillis
+	for _, at := range []int64{secondDeadline, thirdDeadline} {
+		if matches, highWater, err := catalog.MatchesSnapshot(time.UnixMilli(at), state); err != nil || matches || highWater != at {
+			t.Fatalf("advanced catalog matched old observation: %t/%d/%v", matches, highWater, err)
+		}
+		if _, _, err := catalog.MatchesSnapshot(time.UnixMilli(at-1), state); !errors.Is(err, ErrRetiredCatalogClockRollback) {
+			t.Fatalf("mismatched observation did not advance clock: %v", err)
+		}
+		exact, err := catalog.Snapshot(time.UnixMilli(at))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if matches, highWater, err := catalog.MatchesSnapshot(time.UnixMilli(at), exact); err != nil || !matches || highWater != at {
+			t.Fatalf("exact advanced catalog: %t/%d/%v", matches, highWater, err)
+		}
+	}
+	if len(catalog.epochs) != 2 {
+		t.Fatal("clock comparison removed immutable epoch evidence")
+	}
+	empty := retiredTestCatalogSnapshot(time.UnixMilli(thirdDeadline))
+	if matches, _, err := catalog.MatchesSnapshot(time.UnixMilli(thirdDeadline), empty); err != nil || matches {
+		t.Fatalf("nil empty catalog matched Snapshot: %t/%v", matches, err)
+	}
+	if _, _, err := catalog.MatchesSnapshot(time.UnixMilli(-1), empty); !errors.Is(err, ErrInvalidClock) {
+		t.Fatalf("negative catalog clock: %v", err)
+	}
+}
+
+func TestRetiredCatalogMatchesSnapshotChecksCapsBeforeMismatch(t *testing.T) {
+	config, state, _ := retiredCatalogFixture(t)
+	for _, change := range []func(*RetiredCatalog){
+		func(c *RetiredCatalog) { c.maxEntries = 2 },
+		func(c *RetiredCatalog) { c.maxBytes = 1 },
+	} {
+		catalog, err := NewRetiredCatalogFromSnapshot(config, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Invalid internal caps exercise the same defensive export checks.
+		change(catalog)
+		later := config.ClockHighWater.Add(time.Millisecond)
+		if matches, _, err := catalog.MatchesSnapshot(later, RetiredCatalogSnapshot{}); matches || !errors.Is(err, ErrRetiredCatalogCapacity) {
+			t.Fatalf("capacity fault was treated as mismatch: %t/%v", matches, err)
+		}
+		if _, err := catalog.Snapshot(config.ClockHighWater); !errors.Is(err, ErrRetiredCatalogClockRollback) {
+			t.Fatalf("capacity fault changed clock ordering: %v", err)
+		}
+		if _, err := catalog.Snapshot(later); !errors.Is(err, ErrRetiredCatalogCapacity) {
+			t.Fatalf("former Snapshot capacity result: %v", err)
+		}
+	}
+}
+
 func TestRetiredCatalogLookupSemanticsAndExpiry(t *testing.T) {
 	config, state, intents := retiredCatalogFixture(t)
 	catalog, err := NewRetiredCatalogFromSnapshot(config, state)

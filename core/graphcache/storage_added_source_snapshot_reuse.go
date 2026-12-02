@@ -60,23 +60,26 @@ func (s *VertexGraphSnapshot[S, T]) recordAddedSource(key graphstore.EdgeKey[S],
 	plan.bytes += cost
 }
 
-// CompareProtectedEdgeInsertions requires the exact protected Source effects
+// CompareProtectedGraphInsertions requires the exact protected Source effects
 // and newly created buckets from the completed native replay.
-func (s *VertexGraphSnapshot[S, T]) CompareProtectedEdgeInsertions(
+func (s *VertexGraphSnapshot[S, T]) CompareProtectedGraphInsertions(
 	active, staged graphstore.GenerationRows,
-) (*graphstore.SnapshotEdgeInsertions[S], error) {
+) (plan *graphstore.SnapshotGraphEdits[S], edgeCountChanged bool, err error) {
 	proof := s.addedSources
 	if !s.finished || s.failure != nil || proof == nil || len(proof.newKeys) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
-	plan, err := s.rows.CompareSnapshotEdgeInsertions(s.ctx, active, staged, s.now)
-	if err != nil || !plan.MatchesSources(proof.newKeys, len(proof.sources), func(key graphstore.EdgeKey[S], id [24]byte) (graphstore.Source, bool) {
+	plan, edgeCountChanged, err = s.rows.CompareSnapshotGraphInsertions(s.ctx, active, staged, s.now)
+	if err != nil || plan == nil {
+		return nil, edgeCountChanged, err
+	}
+	if !plan.Insertions.MatchesSources(proof.newKeys, len(proof.sources), func(key graphstore.EdgeKey[S], id [24]byte) (graphstore.Source, bool) {
 		row, found := proof.sources[EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}]
 		return row, found
 	}) {
-		return nil, err
+		return nil, edgeCountChanged, nil
 	}
-	return plan, nil
+	return plan, edgeCountChanged, nil
 }
 
 // AddedSourceInsertions describes the exact additional rows observed during

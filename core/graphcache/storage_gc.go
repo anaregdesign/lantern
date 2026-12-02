@@ -48,6 +48,9 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 	if err := c.StorageError(); err != nil {
 		return err
 	}
+	if c.hasPendingVertexAbsencesLocked() {
+		return ErrStoredVertexAbsencePending
+	}
 	if c.storage.recoveryExpired {
 		var observe func(graphstore.ExpiryEffects[S])
 		if c.storage.recoveryVertexFloorsPending {

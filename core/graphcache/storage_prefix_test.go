@@ -94,6 +94,12 @@ func TestStoredPrefixesReplaceBothRadixIndexes(t *testing.T) {
 }
 
 func TestStoredPrefixDeleteCapsLiveCandidatesBeforeCausalFiltering(t *testing.T) {
+	t.Run("generic writer", func(t *testing.T) { checkStoredPrefixDeleteCandidateCap(t, false) })
+	t.Run("exact WAL owner", func(t *testing.T) { checkStoredPrefixDeleteCandidateCap(t, true) })
+}
+
+func checkStoredPrefixDeleteCandidateCap(t *testing.T, owned bool) {
+	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -124,8 +130,17 @@ func TestStoredPrefixDeleteCapsLiveCandidatesBeforeCausalFiltering(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(c.RestoreStorage(ctx, rows, view), view.Close()); err != nil {
+	restore := c.RestoreStorage
+	if owned {
+		restore = c.RestoreStorageForServing
+	}
+	if err := errors.Join(restore(ctx, rows, view), view.Close()); err != nil {
 		t.Fatal(err)
+	}
+	if owned {
+		if err := c.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Leave only the durable floor to decide the first row and only the
 	// durable clock to account for the accepted second row.
@@ -140,30 +155,53 @@ func TestStoredPrefixDeleteCapsLiveCandidatesBeforeCausalFiltering(t *testing.T)
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if victims, err := c.DeleteByPrefixFromCommittedCut(cancelled, "p:", 2, incoming, expiration, func(keys []string) error {
+	apply := func(ctx context.Context, before func([]string) error) ([]string, *StoredVertexAbsence[string, string], error) {
+		if !owned {
+			keys, err := c.DeleteByPrefixFromCommittedCut(ctx, "p:", 2, incoming, expiration, before)
+			return keys, nil, err
+		}
+		keys, owner, handled, err := c.TryOwnedPrefixDelete(ctx, "p:", 2, incoming, expiration, before)
+		if !handled {
+			t.Fatal("clean causal prefix Delete declined exact ownership")
+		}
+		return keys, owner, err
+	}
+	if victims, owner, err := apply(cancelled, func(keys []string) error {
 		preflight(keys)
 		cancel()
 		return nil
-	}); victims != nil || !errors.Is(err, context.Canceled) {
+	}); victims != nil || owner != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled prefix apply = %q, %v", victims, err)
 	}
 	if _, ok := c.GetVertex(second); !ok {
 		t.Fatal("preflight cancellation deleted a Vertex")
 	}
-	victims, err := c.DeleteByPrefixFromCommittedCut(ctx, "p:", 2, incoming, expiration, func(keys []string) error {
+	victims, owner, err := apply(ctx, func(keys []string) error {
 		preflight(keys)
 		return nil
 	})
-	if err != nil || !slices.Equal(victims, []string{second}) {
+	if err != nil || !slices.Equal(victims, []string{second}) || (owner != nil) != owned {
 		t.Fatalf("prefix HLC victims = %q, %v", victims, err)
 	}
 	if stats := c.CausalMetadataStats(); stats.VertexEntries != 3 || stats.VertexRejected != 0 {
 		t.Fatalf("prefix tombstone counted the existing key as new: %+v", stats)
 	}
-	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
-		return c.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Vertices: victims})
+	keys := StorageKeys[string]{Vertices: victims}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if !owned {
+				return c.StoreRows(ctx, rows, snap, w, gen, keys)
+			}
+			return owner.StoreTerminalRows(ctx, view, rows, w, keys, graphstore.Floor{HLC: incoming, Expiration: expiration})
+		})
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if owned {
+		owner.StorageVerticesPublished(keys)
+		if c.hasPendingVertexAbsencesLocked() || c.StorageError() != nil {
+			t.Fatalf("exact acknowledgement did not release prefix victims: %v", c.StorageError())
+		}
 	}
 	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
 		for _, key := range []string{first, third} {

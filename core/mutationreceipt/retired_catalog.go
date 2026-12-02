@@ -474,6 +474,78 @@ func (c *RetiredCatalog) Snapshot(highWater time.Time) (RetiredCatalogSnapshot, 
 	return state, nil
 }
 
+// MatchesSnapshot advances the same clock as Snapshot and compares its exact
+// canonical result with state without materializing or sorting receipt rows.
+// A mismatch still advances the clock. Expired rows remain in the catalog.
+func (c *RetiredCatalog) MatchesSnapshot(highWater time.Time, state RetiredCatalogSnapshot) (matches bool, highWaterMillis int64, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.advanceLocked(highWater); err != nil {
+		return false, 0, err
+	}
+	epochCount, receiptCount, err := c.liveSnapshotCountsLocked()
+	if err != nil {
+		return false, 0, err
+	}
+	highWaterMillis = c.highWaterMS
+	if state.Version != retiredCatalogSnapshotVersion || state.ClockHighWaterMillis != highWaterMillis ||
+		state.Epochs == nil || len(state.Epochs) != epochCount {
+		return false, highWaterMillis, nil
+	}
+	matchedReceipts := 0
+	for i, expected := range state.Epochs {
+		epoch := expected.Policy.Epoch
+		if i != 0 && bytes.Compare(state.Epochs[i-1].Policy.Epoch[:], epoch[:]) >= 0 {
+			return false, highWaterMillis, nil
+		}
+		member, found := c.epochs[epoch]
+		rows := expected.State
+		if !found || expected.Policy != member.policy || rows.Version != snapshotVersion || rows.Epoch != epoch ||
+			rows.PolicyFingerprint != member.fingerprint || rows.ClockHighWaterMillis != highWaterMillis || len(rows.Receipts) == 0 ||
+			len(rows.Receipts) > receiptCount-matchedReceipts {
+			return false, highWaterMillis, nil
+		}
+		for j, want := range rows.Receipts {
+			if j != 0 && bytes.Compare(rows.Receipts[j-1].ID[:], want.ID[:]) >= 0 {
+				return false, highWaterMillis, nil
+			}
+			actual, found := member.receipts[want.ID]
+			if !found || actual.DeadlineMillis <= highWaterMillis || !sameRetiredReceipt(actual, want) ||
+				len(want.Result) == 0 && want.Result != nil {
+				return false, highWaterMillis, nil
+			}
+		}
+		matchedReceipts += len(rows.Receipts)
+	}
+	// The supplied epochs and IDs were unique and matched only live rows.
+	// The equal totals therefore also prove no retained row was omitted.
+	return matchedReceipts == receiptCount, highWaterMillis, nil
+}
+
+// liveSnapshotCountsLocked preserves Snapshot's aggregate cap checks even
+// when the caller's expected state is already known to differ.
+func (c *RetiredCatalog) liveSnapshotCountsLocked() (epochs, entries int, err error) {
+	var byteCount uint64
+	for _, member := range c.epochs {
+		before := entries
+		for _, receipt := range member.receipts {
+			if receipt.DeadlineMillis <= c.highWaterMS {
+				continue
+			}
+			cost := receipt.cost()
+			if entries >= c.maxEntries || cost > c.maxBytes-byteCount {
+				return 0, 0, ErrRetiredCatalogCapacity
+			}
+			entries++
+			byteCount += cost
+		}
+		if entries != before {
+			epochs++
+		}
+	}
+	return epochs, entries, nil
+}
+
 func (c *RetiredCatalog) advanceLocked(highWater time.Time) error {
 	millis, err := retiredCatalogClockMillis(highWater)
 	if err != nil {

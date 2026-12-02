@@ -24,11 +24,13 @@ func (c *GraphCache[S, T]) DeleteByPrefixFromCommittedCut(ctx context.Context, p
 	return c.deleteByPrefixHLC(ctx, prefix, limit, ts, expiration, true, preflight, true)
 }
 
-// TryOwnedFloorFreePrefixDelete applies the selected prefix victims and
+// TryOwnedPrefixDelete applies the selected prefix victims and
 // transfers their exact row removals to one WAL owner. The serving caller
 // holds a clean GraphOnly publication cut and retains the owner on rejection.
 // A declined call has no effects and can use the ordinary prefix route.
-func (c *GraphCache[S, T]) TryOwnedFloorFreePrefixDelete(ctx context.Context, prefix string, limit uint32, preflight func([]S) error) ([]S, *StoredVertexAbsence[S, T], bool, error) {
+func (c *GraphCache[S, T]) TryOwnedPrefixDelete(
+	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error,
+) ([]S, *StoredVertexAbsence[S, T], bool, error) {
 	if preflight == nil || limit == 0 {
 		return nil, nil, false, errors.New("graphcache: stored prefix delete requires preflight and a positive limit")
 	}
@@ -39,16 +41,23 @@ func (c *GraphCache[S, T]) TryOwnedFloorFreePrefixDelete(ctx context.Context, pr
 		len(c.vertexBarrierEdits) != 0 || len(c.vertexTombstoneEdits) != 0 {
 		return nil, nil, false, nil
 	}
+	var causal *hlc.Timestamp
+	if !expiration.IsZero() {
+		if stamp == (hlc.Timestamp{}) || !c.readsSettledVertexTombstones() {
+			return nil, nil, false, nil
+		}
+		causal = &stamp
+	}
 	if err := c.StorageError(); err != nil {
 		return nil, nil, true, err
 	}
-	if c.pendingVertexAbsenceLocked() != nil {
+	if c.hasPendingVertexAbsencesLocked() {
 		return nil, nil, true, ErrStoredVertexAbsencePending
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, true, err
 	}
-	plan, owner, err := c.prepareOwnedFloorFreePrefixDeleteLocked(ctx, prefix, limit, time.Now(), preflight)
+	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, time.Now(), causal, preflight)
 	if err != nil {
 		return nil, nil, true, err
 	}
@@ -59,12 +68,21 @@ func (c *GraphCache[S, T]) TryOwnedFloorFreePrefixDelete(ctx context.Context, pr
 	if err := ctx.Err(); err != nil {
 		return nil, nil, true, err
 	}
-	c.storage.vertexAbsence = owner
-	c.applyFloorFreePrefixDeleteLocked(plan.keys, nil, &plan)
+	if causal != nil {
+		owner.terminal = tombstoneEntry{ts: stamp, expiration: expiration}
+	}
+	if err := owner.registerLocked(); err != nil {
+		return nil, nil, true, err
+	}
+	if causal != nil {
+		c.applyCausalPrefixDeleteLocked(plan.keys, stamp, expiration, nil, &plan)
+	} else {
+		c.applyFloorFreePrefixDeleteLocked(plan.keys, nil, &plan)
+	}
 	return plan.keys, owner, true, nil
 }
 
-func (c *GraphCache[S, T]) prepareOwnedFloorFreePrefixDeleteLocked(ctx context.Context, prefix string, limit uint32, now time.Time, preflight func([]S) error) (_ storedPrefixDeletePlan[S], _ *StoredVertexAbsence[S, T], err error) {
+func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, prefix string, limit uint32, now time.Time, causal *hlc.Timestamp, preflight func([]S) error) (_ storedPrefixDeletePlan[S], _ *StoredVertexAbsence[S, T], err error) {
 	view, err := c.storage.read()
 	if err != nil {
 		return storedPrefixDeletePlan[S]{}, nil, c.storage.fence(err)
@@ -74,7 +92,7 @@ func (c *GraphCache[S, T]) prepareOwnedFloorFreePrefixDeleteLocked(ctx context.C
 			err = errors.Join(err, c.storage.fence(closeErr))
 		}
 	}()
-	plan, err := c.storedPrefixDeleteVictimsOnCutLocked(ctx, view, prefix, uint64(limit), nil, now)
+	plan, err := c.storedPrefixDeleteVictimsOnCutLocked(ctx, view, prefix, uint64(limit), causal, now)
 	if err != nil {
 		return plan, nil, c.onlineStorageError(ctx, err)
 	}
@@ -85,11 +103,17 @@ func (c *GraphCache[S, T]) prepareOwnedFloorFreePrefixDeleteLocked(ctx context.C
 			return plan, nil, nil
 		}
 	}
+	if causal != nil {
+		if err := c.checkVertexCausalIdentityGrowthLocked(plan.newIdentities); err != nil {
+			return plan, nil, err
+		}
+	}
 	if err := checkVertexPrefixDelete(ctx, plan.keys, preflight); err != nil || len(plan.keys) == 0 {
 		return plan, nil, err
 	}
 	owner, err := c.prepareStoredVertexAbsenceOnCutLocked(ctx, view, plan.keys, func(key S, before storedVertexBefore) bool {
 		return before.present && cache.IsLiveAt(before.meta.Expiration, now) && before.barrier.HLC == plan.barriers[key] &&
+			(causal == nil || equalStoredVertexFloor(before.tombstone, plan.tombstones[key])) &&
 			(!c.readsSettledVertexTombstones() || c.matchesSettledVertexTombstoneLocked(key, before.tombstone))
 	})
 	if err != nil {

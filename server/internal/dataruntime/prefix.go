@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -247,8 +248,8 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 		var owner *graphcache.StoredVertexAbsence[string, *pb.Vertex]
 		if graph := s.cleanStoredGraphLocked(); graph != nil && limit != 0 {
 			var handled bool
-			if tombExp.IsZero() && !s.runtime.ReceiptsEnabled() {
-				keys, owner, handled, err = graph.TryOwnedFloorFreePrefixDelete(ctx, in.GetPrefix(), limit, preflight)
+			if !s.runtime.ReceiptsEnabled() {
+				keys, owner, handled, err = graph.TryOwnedPrefixDelete(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
 			}
 			if !handled && err == nil {
 				keys, err = graph.DeleteByPrefixFromCommittedCut(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
@@ -267,7 +268,13 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 			if err != nil {
 				return nil, err
 			}
-			effect.vertexAbsence = owner
+			if owner != nil {
+				if tombExp.IsZero() {
+					effect.vertexAbsence = owner
+				} else {
+					effect.ownedVertices = storedVertexTombstoneEffects(keys, graphstore.Floor{HLC: ts, Expiration: tombExp}, owner)
+				}
+			}
 			if err := s.publishLocalGraphEffectLocked(effect); err != nil {
 				return nil, err
 			}

@@ -86,7 +86,7 @@ func (c *GraphCache[S, T]) storeRowsWithVertexRemovalsLocked(ctx context.Context
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if c.pendingVertexAbsenceLocked().owns(key) {
+		if c.pendingVertexAbsenceLocked(key) != nil {
 			return ErrStoredVertexAbsencePending
 		}
 		slot := c.appliedVertexSlotLocked(key)

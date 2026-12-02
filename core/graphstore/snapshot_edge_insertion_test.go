@@ -67,6 +67,8 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 		source       *Source
 		cancellation bool
 		mixed        bool
+		vertexEdit   bool
+		mixedEdits   bool
 		sourceCount  int
 		change       func(uint64, Writer) error
 		match        bool
@@ -77,6 +79,9 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 		{name: "canonical float32 fold", key: added, cancellation: true, match: true},
 		{name: "bounded Sources", key: added, sourceCount: MaxSnapshotSourceAppends, match: true},
 		{name: "Source count exceeded", key: added, sourceCount: MaxSnapshotSourceAppends + 1},
+		{name: "isolated Vertex and existing Source append", key: mixedA, mixed: true, vertexEdit: true, mixedEdits: true},
+		{name: "shared count bound", key: added, vertexEdit: true, mixedEdits: true, sourceCount: MaxSnapshotSourceAppends - 1},
+		{name: "shared count exceeded", key: added, vertexEdit: true, sourceCount: MaxSnapshotSourceAppends},
 		{name: "bounded encoded Source keys", key: longKey, sourceCount: byteBoundCount, match: true},
 		{name: "encoded Source keys exceeded", key: longKey, sourceCount: byteBoundCount + 1},
 		{name: "finite endpoint", key: EdgeKey[string]{Tail: "a", Head: "finite"}},
@@ -113,6 +118,13 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 			key, err := familyPrefix(gen, topologyFamily)
 			if err == nil {
 				w.Put(key, encodeTopologyCounts(2, 2))
+			}
+			return err
+		}},
+		{name: "mixed edits missing incoming key", key: added, vertexEdit: true, change: func(gen uint64, w Writer) error {
+			_, key, err := rows.edgeKeys(gen, added)
+			if err == nil {
+				w.Delete(key)
 			}
 			return err
 		}},
@@ -155,6 +167,11 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 				if err := errors.Join(seed(gen, w), rows.PutEdge(w, gen, tc.key, Edge{})); err != nil {
 					return err
 				}
+				if tc.vertexEdit {
+					if err := rows.PutVertex(w, gen, "isolated", Vertex[string]{Value: "inserted", Expiration: at.Add(time.Hour)}); err != nil {
+						return err
+					}
+				}
 				for id, row := range exact {
 					if err := rows.ReplaceSource(w, gen, tc.key, SourceID{ContribID: id}, nil, &row); err != nil {
 						return err
@@ -179,10 +196,25 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			var selectorPlan *SnapshotEdgeInsertions[string]
 			if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
 				plan, err := rows.CompareSnapshotEdgeInsertions(ctx, active.Rows(), staged, at)
 				if err != nil || (plan != nil) != tc.match {
 					t.Fatalf("insertion proof = %v/%v, want admitted %t", plan, err, tc.match)
+				}
+				edits, err := rows.CompareSnapshotGraphEdits(ctx, active.Rows(), staged, at)
+				if want := tc.match || tc.mixedEdits; err != nil || (edits != nil) != want {
+					t.Fatalf("combined Graph proof = %v/%v, want admitted %t", edits, err, want)
+				}
+				if tc.mixedEdits && (edits.Insertions == nil || edits.Vertices == nil || edits.Resets != nil ||
+					len(edits.Vertices.insertions) != 1 || edits.Vertices.insertions[0].Key != "isolated") {
+					t.Fatalf("combined Graph proof lost its isolated Vertex or Edge preimage: %+v", edits)
+				}
+				if tc.mixedEdits && tc.mixed {
+					selectorPlan = edits.Insertions
+					if err := rows.VerifySnapshotInsertedSources(ctx, staged.snapshot, staged.ID(), selectorPlan); err != nil {
+						t.Fatalf("exact staged additions failed recheck: %v", err)
+					}
 				}
 				if plan != nil {
 					want := map[EdgeKey[string]]bool{tc.key: true}
@@ -241,6 +273,41 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			if selectorPlan == nil {
+				return
+			}
+			appendID := SourceID{ContribID: [24]byte{9}}
+			verifyRefusal := func() {
+				t.Helper()
+				if err := target.Publish(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
+					return rows.VerifySnapshotInsertedSources(ctx, snap, staged, selectorPlan)
+				}); !errors.Is(err, ErrGenerationChanged) {
+					t.Fatalf("selector admitted a changed Source: %v", err)
+				}
+			}
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				changed := source
+				changed.Weight++
+				return rows.PutSource(w, gen, existing, appendID, changed)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			verifyRefusal()
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				tuple, err := rows.sourceTuple(gen, sourceFamily, existing, appendID)
+				if err != nil {
+					return err
+				}
+				order, err := tuple.orderKey(source.HLC)
+				if err != nil {
+					return err
+				}
+				w.Delete(order)
+				return rows.PutSource(w, gen, existing, appendID, source)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			verifyRefusal()
 		})
 	}
 }

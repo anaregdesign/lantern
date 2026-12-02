@@ -274,22 +274,26 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 					base.projection.beginEdgeFold = reset
 					return nil
 				}
-				insertion, err := initial.vertexMerge.CompareProtectedEdgeInsertions(active.Rows(), staged)
+				edits, edgeCountChanged, err := initial.vertexMerge.CompareProtectedGraphInsertions(active.Rows(), staged)
 				if err != nil {
 					return s.snapshotShapeProbeError(ctx, err)
 				}
-				if insertion != nil {
+				if edgeCountChanged {
+					if edits == nil || edits.Vertices != nil && edits.Vertices.ChangesVertexMembership() &&
+						!initial.coldBase.CanReuseVertexMembershipDescriptors(active) {
+						return nil
+					}
 					var appends *graphcache.SnapshotAddedSourceReuse[string, *pb.Vertex]
-					counts := insertion.ExistingSourceAppends()
-					if len(counts) != 0 {
-						appends, err = s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), initial.rows.Recovery(staged), counts, initial.at)
+					if len(edits.Appends) != 0 {
+						appends, err = s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), initial.rows.Recovery(staged), edits.Appends, initial.at)
 						if err != nil || appends == nil {
 							return s.snapshotShapeProbeError(ctx, err)
 						}
 					}
 					base.projection.method = snapshotProjectionEdgeInsertion
 					base.projection.coldBase = initial.coldBase
-					base.projection.edgeInsertion, base.projection.appends = insertion, appends
+					base.projection.vertexReplacement = edits.Vertices
+					base.projection.edgeInsertion, base.projection.appends = edits.Insertions, appends
 					return nil
 				}
 				replacement, err := initial.rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, initial.at)
@@ -443,6 +447,15 @@ func (s *Executor) publishTarpGraphSnapshot(ctx context.Context, prepared *prepa
 			}
 			if !projection.matchesCuts(active, staged) || actual != next {
 				return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot publication cut changed")}
+			}
+			if projection.method == snapshotProjectionEdgeInsertion {
+				rows, err := diskRows()
+				if err == nil {
+					err = rows.VerifySnapshotInsertedSources(ctx, snap, staged, projection.edgeInsertion)
+				}
+				if err != nil {
+					return &mutationlog.DefiniteWALAbort{Cause: err}
+				}
 			}
 			return nil
 		})
@@ -644,6 +657,11 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if graph == nil || at.IsZero() {
 			return nil, errors.New("service: incomplete prepared receipt graph")
 		}
+		// Physical expiry is a receiver-local Search floor outside the wire
+		// Graph. Carry it into the staged cut before comparing raw rows.
+		if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
+			return nil, receiptBaselineGraphStageError(ctx, err)
+		}
 		reusedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at, item.capture.GraphSource != nil)
 		if err != nil {
 			return nil, err
@@ -754,9 +772,14 @@ func (s *Executor) reusableReceiptGraph(
 		var vertexReplacement *graphstore.GraphVertexReplacement[string]
 		var edgeInsertion *graphstore.SnapshotEdgeInsertions[string]
 		if !matches {
-			if s.namespaceFormat != "" {
-				// The topology count declines other shapes by point read.
-				// Plan new buckets before scanning for Vertex changes.
+			switch {
+			case s.namespaceFormat != "" && verifiedNative:
+				var edits *graphstore.SnapshotGraphEdits[string]
+				edits, err = rows.CompareSnapshotGraphEdits(ctx, active.Rows(), staged, at)
+				if edits != nil {
+					counts, vertexReplacement, resets, edgeInsertion = edits.Appends, edits.Vertices, edits.Resets, edits.Insertions
+				}
+			case s.namespaceFormat != "":
 				edgeInsertion, err = rows.CompareSnapshotEdgeInsertions(ctx, active.Rows(), staged, at)
 				if err != nil {
 					return s.snapshotShapeProbeError(ctx, err)
@@ -766,7 +789,7 @@ func (s *Executor) reusableReceiptGraph(
 				} else {
 					counts, vertexReplacement, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, at)
 				}
-			} else {
+			default:
 				vertexReplacement, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
 			}
 			if err != nil {
@@ -800,6 +823,9 @@ func (s *Executor) reusableReceiptGraph(
 				return err
 			}
 			reuse.method = snapshotProjectionReceiptReset
+			if vertexReplacement != nil {
+				reuse.method = snapshotProjectionReceiptVertexReset
+			}
 		case edgeInsertion != nil:
 			reuse.method = snapshotProjectionEdgeInsertion
 		case vertexReplacement != nil:
@@ -818,16 +844,20 @@ func (s *Executor) reusableReceiptGraph(
 		reused = reuse
 		return nil
 	})
-	if err == graphstore.ErrGenerationChanged {
-		if canceled := ctx.Err(); canceled != nil {
-			return nil, canceled
-		}
-		return nil, errReceiptBaselineInstallDrift
-	}
 	if err != nil {
-		return nil, err
+		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
 	return reused, nil
+}
+
+func receiptBaselineGraphStageError(ctx context.Context, err error) error {
+	if err != graphstore.ErrGenerationChanged {
+		return err
+	}
+	if canceled := ctx.Err(); canceled != nil {
+		return canceled
+	}
+	return errReceiptBaselineInstallDrift
 }
 
 func (s *Executor) snapshotShapeProbeError(ctx context.Context, err error) error {

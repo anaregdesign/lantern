@@ -20,6 +20,7 @@ const (
 	snapshotProjectionEdgeFold
 	snapshotProjectionCoveredAdds
 	snapshotProjectionReceiptReset
+	snapshotProjectionReceiptVertexReset
 )
 
 // snapshotProjectionSelection carries one prepared projection and the exact
@@ -111,11 +112,13 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 	case snapshotProjectionVertexReplacement:
 		stage, err = runtime.graph.BeginVertexReplacementStorageGenerationInstall(p.candidate, p.coldBase, p.vertexReplacement, p.appends)
 	case snapshotProjectionEdgeInsertion:
-		stage, err = runtime.graph.BeginSnapshotEdgeInsertionsStorageGenerationInstall(p.candidate, p.coldBase, p.edgeInsertion, p.appends)
+		stage, err = runtime.graph.BeginSnapshotGraphEditsStorageGenerationInstall(p.candidate, p.coldBase, p.vertexReplacement, p.edgeInsertion, p.appends)
 	case snapshotProjectionSourceAppends:
 		stage, err = runtime.graph.BeginStorageGenerationInstallWithSourceAppends(p.candidate, p.coldBase, p.appends)
 	case snapshotProjectionReceiptReset:
 		stage, err = runtime.graph.BeginStorageGenerationInstallWithEdgeReset(p.candidate, p.coldBase, p.edgeReset)
+	case snapshotProjectionReceiptVertexReset:
+		stage, err = runtime.graph.BeginVertexReplacementStorageGenerationInstallWithEdgeReset(p.candidate, p.coldBase, p.vertexReplacement, p.edgeReset)
 	default:
 		return nil, errors.New("service: unknown Snapshot projection method")
 	}

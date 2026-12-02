@@ -118,8 +118,8 @@ func (i *ReceiptSnapshotInstaller) Install(
 		return result, fmt.Errorf("backup: take validated RECEIPT candidate: %w", err)
 	}
 	header := candidate.Metadata().Header
-	// The target owns the capture from handoff. Keep only the verified counts
-	// while its detached graph is staged and published.
+	// The target owns the capture, including the canonical active receipt rows,
+	// from handoff. Keep only the verified counts during staging and publication.
 	footer := capture.Graph[len(capture.Graph)-1].GetFooter()
 	counts := replication.SnapshotGraphCounts{
 		Vertices:                   footer.GetVertexCount(),

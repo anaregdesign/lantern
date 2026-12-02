@@ -46,23 +46,30 @@ func (r *Rows[K, V]) CompareGraphSourceAppendsAndResets(
 	if !snapshotResetCutsMatch(active, staged) {
 		return nil, nil, false, ctx.Err()
 	}
-	var candidate bool
-	counts, matched, err := r.compareWithGraphSourceAppends(staged.generation, at, nil, func(inserts *GraphSourceInsertions) (bool, error) {
-		return compareGraphRecordsWithChange(ctx, staged.domainRecords(ctx, graphDomain), active.domainRecords(ctx, graphDomain), inserts, nil,
-			func(next, previous tarp.Entry) (bool, error) {
-				_, candidate = r.changedSnapshotResetKey(next, previous)
-				return false, nil
-			})
-	})
+	stagedRecords, activeRecords := staged.domainRecords(ctx, graphDomain), active.domainRecords(ctx, graphDomain)
+	counts, matched, candidate, err := r.compareSnapshotResetCandidate(ctx, stagedRecords, activeRecords, staged.generation, at)
 	if err != nil || matched || !candidate {
 		return counts, nil, matched, err
 	}
-	counts, resets, err := r.compareSnapshotEdgeResets(ctx, active, staged, at)
+	counts, resets, err := r.compareSnapshotEdgeResetRecords(ctx, active, staged, activeRecords, stagedRecords, at)
 	return counts, resets, resets != nil, err
 }
 
-func (r *Rows[K, V]) compareSnapshotEdgeResets(
-	ctx context.Context, active, staged GenerationRows, at time.Time,
+func (r *Rows[K, V]) compareSnapshotResetCandidate(
+	ctx context.Context, staged, active iter.Seq2[tarp.Entry, error], generation uint64, at time.Time,
+) (map[EdgeKey[K]]int, bool, bool, error) {
+	var candidate bool
+	counts, matched, err := r.compareWithGraphSourceAppends(generation, at, nil, func(inserts *GraphSourceInsertions) (bool, error) {
+		return compareGraphRecordsWithChange(ctx, staged, active, inserts, nil, func(next, previous tarp.Entry) (bool, error) {
+			_, candidate = r.changedSnapshotResetKey(next, previous)
+			return false, nil
+		})
+	})
+	return counts, matched, candidate, err
+}
+
+func (r *Rows[K, V]) compareSnapshotEdgeResetRecords(
+	ctx context.Context, active, staged GenerationRows, activeRecords, stagedRecords iter.Seq2[tarp.Entry, error], at time.Time,
 ) (map[EdgeKey[K]]int, *SnapshotEdgeResets[K], error) {
 	activeRows, stagedRows := make(map[string][]byte), make(map[string][]byte)
 	proof := &SnapshotEdgeResets[K]{changes: make(map[EdgeKey[K]]snapshotResetSources)}
@@ -109,8 +116,8 @@ func (r *Rows[K, V]) compareSnapshotEdgeResets(
 		return !reset
 	}, func(insertions *GraphSourceInsertions) (bool, error) {
 		return compareGraphRecordsWithChange(ctx,
-			withoutSnapshotEdgeRecords(staged.domainRecords(ctx, graphDomain), stagedRows),
-			withoutSnapshotEdgeRecords(active.domainRecords(ctx, graphDomain), activeRows), insertions, nil, addReset)
+			withoutSnapshotEdgeRecords(stagedRecords, stagedRows),
+			withoutSnapshotEdgeRecords(activeRecords, activeRows), insertions, nil, addReset)
 	})
 	if err != nil || !matched || proof.Count() == 0 || len(activeRows)+len(stagedRows) != 0 {
 		return nil, nil, err

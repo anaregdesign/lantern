@@ -453,22 +453,30 @@ func (c *GraphCache[S, T]) deleteByPrefixHLC(ctx context.Context, prefix string,
 			return nil, err
 		}
 	}
+	var plan *storedPrefixDeletePlan[S]
+	if useStorage {
+		plan = &storedPlan
+	}
+	c.applyCausalPrefixDeleteLocked(accepted, ts, expiration, before, plan)
+	return accepted, nil
+}
+
+func (c *GraphCache[S, T]) applyCausalPrefixDeleteLocked(accepted []S, ts hlc.Timestamp, expiration time.Time, before map[S]storedVertexBefore, plan *storedPrefixDeletePlan[S]) {
 	c.deleteVerticesLocked(accepted, false)
 	for i, key := range accepted {
 		coldClock := before[key].coldClocked
 		barrier := before[key].barrier.HLC
 		tombstone := before[key].tombstone
-		if useStorage {
-			coldClock = storedPlan.coldClocked[i]
-			barrier = storedPlan.barriers[key]
-			tombstone = storedPlan.tombstones[key]
+		if plan != nil {
+			coldClock = plan.coldClocked[i]
+			barrier = plan.barriers[key]
+			tombstone = plan.tombstones[key]
 		}
 		c.applyVertexBarrierPreimageLocked(key, barrier)
 		c.recordVertexDeleteFloorsLocked(key, ts, expiration, tombstone, coldClock)
 		c.releaseVertexBarrierPreimageLocked()
 	}
 	c.rebuildIncompleteSearchLocked()
-	return accepted, nil
 }
 
 // sweepExpiredTombstonesLocked drops tombstones whose expiration has

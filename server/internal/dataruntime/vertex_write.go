@@ -66,29 +66,50 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 		}
 		return outcomes, owner, nil
 	}
-	if graph := s.cleanStoredGraphLocked(); graph != nil {
-		if len(items) == 1 && items[0].CausalBarrier && !s.runtime.ReceiptsEnabled() {
-			outcomes, absence, err := graph.TryApplyOwnedPeerD3Put(context.Background(), items[0].Key, ts)
-			if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
-				return nil, nil, errPendingVertexPutRepair
-			}
-			if err != nil {
-				return nil, nil, err
-			}
-			if absence != nil {
-				return outcomes, &storedVertexEffects{
-					stamp: ts, items: []storedVertexEffect{{key: items[0].Key}}, absence: absence,
-				}, nil
-			}
-		}
-		outcomes, err := graph.ApplyVertexPutsFromCommittedCut(context.Background(), items, ts)
-		return outcomes, nil, err
+	graph := s.cleanStoredGraphLocked()
+	dirty := graph == nil
+	if dirty {
+		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
 	}
-	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
+	if graph == nil {
+		return s.mutations.PutVerticesWithExpirationHLCOutcomes(items, ts), nil, nil
+	}
+	if len(items) == 1 && items[0].CausalBarrier && !s.runtime.ReceiptsEnabled() &&
+		(!dirty || graph.StorageBoundTo(s.runtime.GraphStore()) && s.canOwnDisjointVertexBarrierLocked(items[0].Key)) {
+		applyCtx := ctx
+		if !dirty {
+			applyCtx = context.Background()
+		}
+		outcomes, absence, err := graph.TryApplyOwnedPeerD3Put(applyCtx, items[0].Key, ts)
+		if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+			return nil, nil, errPendingVertexPutRepair
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if absence != nil {
+			return outcomes, &storedVertexEffects{
+				stamp: ts, items: []storedVertexEffect{{key: items[0].Key}}, absence: absence,
+			}, nil
+		}
+	}
+	if dirty {
 		outcomes, err := graph.ApplyVertexPutsFromAppliedCut(ctx, items, ts)
 		return outcomes, nil, err
 	}
-	return s.mutations.PutVerticesWithExpirationHLCOutcomes(items, ts), nil, nil
+	outcomes, err := graph.ApplyVertexPutsFromCommittedCut(context.Background(), items, ts)
+	return outcomes, nil, err
+}
+
+// Prove that no earlier faulted writer can publish the proposed key.
+func (s *Executor) canOwnDisjointVertexBarrierLocked(key string) bool {
+	touched := map[string]struct{}{key: {}}
+	return !s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		if owner := ownedVertexEffect(op); owner != nil {
+			return slices.ContainsFunc(owner.items, func(item storedVertexEffect) bool { return item.key == key })
+		}
+		return unownedGraphWriteTouchesVertices(op, touched)
+	})
 }
 
 func (s *Executor) deleteVerticesWithoutTombstonesLocked(ctx context.Context, keys []string) (graphcache.DeleteOutcomes, error) {
@@ -510,6 +531,7 @@ type storedVertexEffects struct {
 	tombstoneExpiration time.Time
 	items               []storedVertexEffect
 	absence             *graphcache.StoredVertexAbsence[string, *pb.Vertex]
+	putRepair           *graphcache.StoredVertexPutRepair[string, *pb.Vertex]
 }
 
 type storedVertexEffect struct {
@@ -557,15 +579,15 @@ func bindRejectedLocalVertexPutEffects(ctx context.Context, stage *graphcache.Ve
 		}
 	}
 	stamp := hlcFromProto(effect.Mutation.GetHlc())
-	lineage, absence, err := stage.OwnRejectedPutEffects(ctx, effects, stamp, graphstorage.EqualVertexBytes)
-	if err != nil || lineage == 0 {
+	repair, err := stage.OwnRejectedPutEffects(ctx, effects, stamp, graphstorage.EqualVertexBytes)
+	if err != nil || repair == nil {
 		return err
 	}
 	items := make([]storedVertexEffect, 0, len(effects))
 	for _, item := range effects {
 		items = append(items, storedVertexEffect{key: item.Key, vertex: item.Value, expiration: item.Expiration})
 	}
-	effect.ownedVertices = &storedVertexEffects{stamp: stamp, lineage: lineage, items: items, absence: absence}
+	effect.ownedVertices = &storedVertexEffects{stamp: stamp, lineage: repair.Lineage(), items: items, absence: repair.Absence(), putRepair: repair}
 	return nil
 }
 
@@ -594,12 +616,16 @@ func bindRejectedLocalVertexTombstone(ctx context.Context, stage *graphcache.Ver
 	if err != nil || absence == nil {
 		return err
 	}
+	effect.ownedVertices = storedVertexTombstoneEffects(keys, floor, absence)
+	return nil
+}
+
+func storedVertexTombstoneEffects(keys []string, floor graphstore.Floor, absence *graphcache.StoredVertexAbsence[string, *pb.Vertex]) *storedVertexEffects {
 	items := make([]storedVertexEffect, 0, len(keys))
 	for _, key := range keys {
 		items = append(items, storedVertexEffect{key: key})
 	}
-	effect.ownedVertices = &storedVertexEffects{stamp: floor.HLC, tombstoneExpiration: floor.Expiration, items: items, absence: absence}
-	return nil
+	return &storedVertexEffects{stamp: floor.HLC, tombstoneExpiration: floor.Expiration, items: items, absence: absence}
 }
 
 func (s *Executor) bindRejectedLocalVertexPut(ctx context.Context, effect *graphPutEffectEnvelope) error {
@@ -912,6 +938,12 @@ func (w *storedVertexWALWrite) StoreRows(ctx context.Context, rows *graphstore.R
 		delete(touched, key)
 		if owner.absence != nil && item.vertex == nil {
 			w.terminal = append(w.terminal, key)
+			continue
+		}
+		if handled, err := owner.putRepair.StoreLiveFloorClear(ctx, view, rows, batch, key); err != nil {
+			return err
+		} else if handled {
+			w.wrote = append(w.wrote, i)
 			continue
 		}
 		tombstoneKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key}
