@@ -155,20 +155,19 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 	if err := c.restoreStorageEdges(ctx, recovery, now, mode == restoreStorageGraphOnlySnapshot); err != nil {
 		return err
 	}
-	for entry, err := range recovery.Floors(ctx) {
-		if err != nil {
-			return err
+	for kind := graphstore.EdgeBarrier; kind <= graphstore.ContributionTombstone; kind++ {
+		for entry, err := range recovery.FloorsOfKind(ctx, kind) {
+			if err != nil {
+				return err
+			}
+			if !cache.IsLiveAt(entry.Floor.Expiration, now) {
+				c.storage.recoveryExpired = true
+				continue
+			}
+			c.restoreStorageFloor(entry.Key, entry.Floor, now)
 		}
-		if !cache.IsLiveAt(entry.Floor.Expiration, now) {
-			c.storage.recoveryExpired = true
-			continue
-		}
-		c.restoreStorageFloor(entry.Key, entry.Floor, now)
 	}
-	for entry, err := range recovery.Vertices(ctx) {
-		if err != nil {
-			return err
-		}
+	return recovery.VisitVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], hasBarrier bool) error {
 		v := entry.Vertex
 		if !cache.IsLiveAt(v.Expiration, now) {
 			c.storage.recoveryExpired = true
@@ -179,7 +178,7 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			} else {
 				c.recordVertexCausalBarrierLocked(c.dict.canonicalKey(entry.Key), v.HLC)
 			}
-			continue
+			return nil
 		}
 		key := c.dict.canonicalKey(entry.Key)
 		var zero T
@@ -187,7 +186,8 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 		c.vertices.ReleaseValue(key)
 		// The committed row already owns this cold clock. Count it once
 		// in the causal union without adding a resident watermark.
-		if v.HLC != (hlc.Timestamp{}) && !c.vertexHasFloorsLocked(key) {
+		_, hasTombstone := c.vertexTombstones[key]
+		if v.HLC != (hlc.Timestamp{}) && !hasBarrier && !hasTombstone {
 			c.updateVertexCausalIdentityLocked(key, false, true)
 		}
 		if indexDocument != nil {
@@ -195,8 +195,11 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 				return err
 			}
 		}
-	}
-	return ctx.Err()
+		return nil
+	}, func(entry graphstore.FloorEntry[S]) error {
+		c.installVertexCausalBarrierLocked(entry.Key.Key, entry.Floor.HLC, false)
+		return nil
+	})
 }
 
 func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, keepEmptyEdges bool) error {
@@ -272,8 +275,6 @@ func (c *GraphCache[S, T]) installRecoveredBucket(key graphstore.EdgeKey[S], buc
 
 func (c *GraphCache[S, T]) restoreStorageFloor(k graphstore.FloorKey[S], f graphstore.Floor, now time.Time) {
 	switch k.Kind {
-	case graphstore.VertexBarrier:
-		c.installVertexCausalBarrierLocked(k.Key, f.HLC, false)
 	case graphstore.EdgeBarrier:
 		c.recordEdgeCausalBarrierLocked(k.Tail, k.Head, f.HLC)
 	case graphstore.VertexTombstone:
