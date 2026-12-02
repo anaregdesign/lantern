@@ -738,7 +738,7 @@ func (s *Executor) reusableReceiptGraph(
 				// The sealed native stage rejects unprotected frames in this
 				// namespace. Its retained Reset rows come from those same
 				// validated bytes, without a merge or endpoint synthesis.
-				counts, resets, matches, err = rows.CompareGraphSourceAppendsOrResets(ctx, staged, active.Rows(), at)
+				counts, resets, matches, err = rows.CompareGraphSourceAppendsAndResets(ctx, staged, active.Rows(), at)
 				if err != nil {
 					return s.snapshotShapeProbeError(ctx, err)
 				}
@@ -795,9 +795,9 @@ func (s *Executor) reusableReceiptGraph(
 		}
 		switch {
 		case resets != nil:
-			reuse.edgeReset = s.runtime.graph.PrepareSnapshotEdgeResetReuse(active.Database(), resets)
-			if reuse.edgeReset == nil {
-				return nil
+			reuse.edgeReset, err = s.runtime.graph.PrepareSnapshotEdgeResetReuse(ctx, active.Database(), rows.Recovery(staged), resets, counts, at)
+			if err != nil || reuse.edgeReset == nil {
+				return err
 			}
 			reuse.method = snapshotProjectionReceiptReset
 		case edgeInsertion != nil:
@@ -807,7 +807,7 @@ func (s *Executor) reusableReceiptGraph(
 		case len(counts) != 0:
 			reuse.method = snapshotProjectionSourceAppends
 		}
-		if len(counts) != 0 {
+		if resets == nil && len(counts) != 0 {
 			appends, err := s.runtime.graph.PrepareSnapshotAddedSourceReuse(ctx, active.Database(), rows.Recovery(staged), counts, at)
 			if err != nil || appends == nil {
 				return err

@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -99,7 +100,7 @@ func TestCompareSnapshotEdgeReset(t *testing.T) {
 					t.Fatalf("certified previous Reset = %+v/%t/%v", got, matched, err)
 				}
 				if mode != "wrong source" {
-					counts, reset, matched, err := rows.CompareGraphSourceAppendsOrResets(ctx, staged, active.Rows(), time.Unix(100, 0))
+					counts, reset, matched, err := rows.CompareGraphSourceAppendsAndResets(ctx, staged, active.Rows(), time.Unix(100, 0))
 					if err != nil || matched != (mode == "exact") || (reset != nil) != matched || len(counts) != 0 {
 						t.Fatalf("discovered Reset = %v/%t/%v (Source counts %v)", reset, matched, err, counts)
 					}
@@ -118,7 +119,7 @@ func TestCompareSnapshotEdgeReset(t *testing.T) {
 	}
 }
 
-func TestCompareGraphSourceAppendsOrResets(t *testing.T) {
+func TestCompareGraphSourceAppendsAndResets(t *testing.T) {
 	ctx := t.Context()
 	at := time.Unix(100, 0).UTC()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -147,13 +148,17 @@ func TestCompareGraphSourceAppendsOrResets(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name, shape string
-		prior       bool
-		append      bool
+		name, shape    string
+		prior          bool
+		append         bool
+		unchanged      bool
+		appendDeadline time.Time
 	}{
 		{name: "equal", shape: "equal", prior: true},
 		{name: "append only", shape: "append", prior: true, append: true},
 		{name: "two exact Resets", shape: "reset"},
+		{name: "Reset and finite append on another bucket", shape: "mixed", append: true, unchanged: true, appendDeadline: at.Add(time.Minute)},
+		{name: "Reset and another append elapsed at equality", append: true, unchanged: true, appendDeadline: at},
 		{name: "finite second Reset"},
 		{name: "second Reset with extra Source", append: true},
 		{name: "missing second order"},
@@ -171,6 +176,9 @@ func TestCompareGraphSourceAppendsOrResets(t *testing.T) {
 			if tc.prior {
 				a, b = prior, prior
 			}
+			if tc.unchanged {
+				b = prior
+			}
 			if tc.name == "finite second Reset" {
 				b.Expiration = at.Add(time.Minute)
 			}
@@ -179,7 +187,7 @@ func TestCompareGraphSourceAppendsOrResets(t *testing.T) {
 					return err
 				}
 				if tc.append {
-					extra := Source{HLC: hlc.Timestamp{WallNs: 6}, Weight: 1}
+					extra := Source{HLC: hlc.Timestamp{WallNs: 6}, Weight: 1, Expiration: tc.appendDeadline}
 					return rows.ReplaceSource(w, gen, second, SourceID{ContribID: [24]byte{1}}, nil, &extra)
 				}
 				return nil
@@ -216,19 +224,23 @@ func TestCompareGraphSourceAppendsOrResets(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
-				counts, resets, matched, err := rows.CompareGraphSourceAppendsOrResets(ctx, staged, active.Rows(), at)
-				if err != nil || matched != (tc.shape != "") || (resets != nil) != (tc.shape == "reset") ||
-					(len(counts) != 0) != (tc.shape == "append") {
+				counts, resets, matched, err := rows.CompareGraphSourceAppendsAndResets(ctx, staged, active.Rows(), at)
+				wantResets, wantAppends := tc.shape == "reset" || tc.shape == "mixed", tc.shape == "append" || tc.shape == "mixed"
+				if err != nil || matched != (tc.shape != "") || (resets != nil) != wantResets || (len(counts) != 0) != wantAppends {
 					t.Fatalf("Graph comparison = %v/%v/%t/%v, want %q", counts, resets, matched, err, tc.shape)
 				}
-				if tc.shape == "append" && counts[second] != 1 {
+				if wantAppends && (len(counts) != 1 || counts[second] != 1) {
 					t.Fatalf("append counts = %v", counts)
 				}
 				if resets != nil {
-					if resets.Count() != 2 {
+					keys := []EdgeKey[string]{first}
+					if tc.shape == "reset" {
+						keys = append(keys, second)
+					}
+					if resets.Count() != len(keys) {
 						t.Fatalf("Reset count = %d", resets.Count())
 					}
-					for _, key := range []EdgeKey[string]{first, second} {
+					for _, key := range keys {
 						before, after, found := resets.Sources(key)
 						if !found || !before.Equal(prior) || !after.Equal(selected) {
 							t.Fatalf("Reset for %+v = %+v → %+v/%t", key, before, after, found)
@@ -244,7 +256,7 @@ func TestCompareGraphSourceAppendsOrResets(t *testing.T) {
 }
 
 func TestCompareGraphResetSetLimits(t *testing.T) {
-	for _, mode := range []string{"count", "encoded bytes"} {
+	for _, mode := range []string{"count", "encoded bytes", "mixed count", "mixed encoded bytes"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			at := time.Unix(100, 0).UTC()
@@ -259,25 +271,47 @@ func TestCompareGraphResetSetLimits(t *testing.T) {
 			}
 			prior := Source{HLC: hlc.Timestamp{WallNs: 4}, Weight: 7}
 			selected := Source{HLC: hlc.Timestamp{WallNs: 5}, Weight: -13}
+			mixed := strings.HasPrefix(mode, "mixed")
 			tail, limit := "a", MaxSnapshotSourceAppends
-			if mode == "encoded bytes" {
+			if strings.HasSuffix(mode, "encoded bytes") {
 				tail = strings.Repeat("a", 64<<10)
 				raw, err := rows.snapshotResetRecords(1, EdgeKey[string]{Tail: tail, Head: "b-0000"}, prior)
 				if err != nil {
 					t.Fatal(err)
 				}
 				limit = MaxSnapshotSourceAppendKeyBytes / (2 * raw.keyBytes())
+				if mixed {
+					primary, err := rows.sourceKey(1, sourceFamily, EdgeKey[string]{Tail: tail, Head: "b-0001"}, SourceID{ContribID: [24]byte{1}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					limit = 1 + (MaxSnapshotSourceAppendKeyBytes-2*raw.keyBytes())/snapshotSourceAppendPairBytes(len(primary))
+				}
 			}
 			write := func(gen uint64, w Writer, replacements int) error {
-				for i := range limit + 1 {
+				buckets := limit + 1
+				if mixed {
+					buckets = 2
+				}
+				for i := range buckets {
 					key := EdgeKey[string]{Tail: tail, Head: fmt.Sprintf("b-%04d", i)}
 					source := prior
-					if i < replacements {
+					if i < replacements && (!mixed || i == 0) {
 						source = selected
 					}
 					if err := errors.Join(rows.PutEdge(w, gen, key, Edge{HLC: source.HLC}),
 						rows.ReplaceSource(w, gen, key, SourceID{}, nil, &source)); err != nil {
 						return err
+					}
+				}
+				if mixed {
+					key := EdgeKey[string]{Tail: tail, Head: "b-0001"}
+					for i := range replacements - 1 {
+						var id SourceID
+						binary.BigEndian.PutUint64(id.ContribID[:8], uint64(i+1))
+						if err := rows.ReplaceSource(w, gen, key, id, nil, &selected); err != nil {
+							return err
+						}
 					}
 				}
 				return nil
@@ -296,9 +330,13 @@ func TestCompareGraphResetSetLimits(t *testing.T) {
 						t.Fatal(err)
 					}
 					if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
-						counts, resets, matched, err := rows.CompareGraphSourceAppendsOrResets(ctx, staged, active.Rows(), at)
-						if err != nil || len(counts) != 0 || matched != (count == limit) ||
-							(matched && (resets == nil || resets.Count() != limit)) || (!matched && resets != nil) {
+						counts, resets, matched, err := rows.CompareGraphSourceAppendsAndResets(ctx, staged, active.Rows(), at)
+						wantResets, wantAppends := count, 0
+						if mixed {
+							wantResets, wantAppends = 1, count-1
+						}
+						if err != nil || matched != (count == limit) || (!matched && (resets != nil || len(counts) != 0)) ||
+							(matched && (resets == nil || resets.Count() != wantResets || counts[EdgeKey[string]{Tail: tail, Head: "b-0001"}] != wantAppends)) {
 							t.Fatalf("Reset limit %d, %d replacements: match=%t proof=%v err=%v", limit, count, matched, resets != nil, err)
 						}
 						return nil

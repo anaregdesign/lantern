@@ -127,6 +127,19 @@ func snapshotSourceAppendPairBytes(primaryKeyBytes int) int {
 	return primaryKeyBytes*2 + hlcSize
 }
 
+type snapshotSourceProofBudget struct {
+	count, keyBytes int
+}
+
+func (b *snapshotSourceProofBudget) reserve(keyBytes int) bool {
+	if b.count == MaxSnapshotSourceAppends || keyBytes > MaxSnapshotSourceAppendKeyBytes-b.keyBytes {
+		return false
+	}
+	b.count++
+	b.keyBytes += keyBytes
+	return true
+}
+
 // CompareGraphSourceAppends compares staged with active, allowing only exact
 // canonical primary/order pairs for additional explicit Sources that are
 // still live at the Snapshot application time.
@@ -143,9 +156,15 @@ func (r *Rows[K, V]) CompareGraphSourceAppends(
 func (r *Rows[K, V]) compareWithGraphSourceAppends(
 	generation uint64, at time.Time, accept func(EdgeKey[K], SourceEntry) bool, compare func(*GraphSourceInsertions) (bool, error),
 ) (map[EdgeKey[K]]int, bool, error) {
+	return r.compareWithGraphSourceAppendBudget(generation, at, &snapshotSourceProofBudget{}, accept, compare)
+}
+
+func (r *Rows[K, V]) compareWithGraphSourceAppendBudget(
+	generation uint64, at time.Time, budget *snapshotSourceProofBudget,
+	accept func(EdgeKey[K], SourceEntry) bool, compare func(*GraphSourceInsertions) (bool, error),
+) (map[EdgeKey[K]]int, bool, error) {
 	var counts map[EdgeKey[K]]int
 	var pending map[string]struct{}
-	var added, keyBytes int
 	const familyOffset = 1 + 8 // domain + generation prefix
 	insertions := &GraphSourceInsertions{
 		count:    MaxSnapshotSourceAppends * 2,
@@ -156,8 +175,7 @@ func (r *Rows[K, V]) compareWithGraphSourceAppends(
 			}
 			switch row.Key[familyOffset] {
 			case sourceFamily:
-				cost := snapshotSourceAppendPairBytes(len(row.Key))
-				if added == MaxSnapshotSourceAppends || cost > MaxSnapshotSourceAppendKeyBytes-keyBytes {
+				if !budget.reserve(snapshotSourceAppendPairBytes(len(row.Key))) {
 					return false
 				}
 				tuple, entry, err := decodeSourceRow(row)
@@ -187,8 +205,6 @@ func (r *Rows[K, V]) compareWithGraphSourceAppends(
 				}
 				pending[string(order)] = struct{}{}
 				counts[key]++
-				added++
-				keyBytes += cost
 				return true
 			case sourceOrderFamily:
 				if _, expected := pending[string(row.Key)]; !expected || len(row.Value) != 0 {

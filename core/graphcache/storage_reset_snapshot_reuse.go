@@ -1,7 +1,10 @@
 package graphcache
 
 import (
+	"context"
+	"maps"
 	"math"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -47,36 +50,45 @@ func (s *VertexGraphSnapshot[S, T]) PrepareProtectedResetReuse(
 	return reuse.begin, nil
 }
 
-// SnapshotEdgeResetReuse holds the serving preimages and certified
-// replacements of cold buckets through one durable selector.
+// SnapshotEdgeResetReuse holds the serving preimages and certified resets
+// and optional disjoint appends through one durable selector.
 type SnapshotEdgeResetReuse[S comparable, T any] struct {
 	*snapshotSourceFoldReuse[S, T]
 }
 
 // PrepareSnapshotEdgeResetReuse captures the serving buckets matching the
-// verified Graph comparison on the caller's reserved active cut.
+// verified Graph comparison on the caller's reserved cut. Reset replacements
+// and append folds share the same sorted publication owner.
 func (c *GraphCache[S, T]) PrepareSnapshotEdgeResetReuse(
-	db *graphstore.DB, resets *graphstore.SnapshotEdgeResets[S],
-) *SnapshotEdgeResetReuse[S, T] {
+	ctx context.Context, db *graphstore.DB, staged graphstore.RecoveryRows[S, T],
+	resets *graphstore.SnapshotEdgeResets[S], appends map[graphstore.EdgeKey[S]]int, at time.Time,
+) (*SnapshotEdgeResetReuse[S, T], error) {
 	if resets == nil || resets.Count() == 0 {
-		return nil
+		return nil, nil
 	}
-	counts := make(map[graphstore.EdgeKey[S]]int, resets.Count())
+	counts := make(map[graphstore.EdgeKey[S]]int, resets.Count()+len(appends))
+	maps.Copy(counts, appends)
 	for key := range resets.Keys() {
+		if _, overlap := counts[key]; overlap {
+			return nil, nil
+		}
 		counts[key] = 1
 	}
 	proofs, store := c.captureAddedSourceFolds(db, counts)
-	if len(proofs) != resets.Count() {
-		return nil
+	if len(proofs) != len(counts) {
+		return nil, nil
 	}
 	for i := range proofs {
 		proof := &proofs[i]
-		before, after, found := resets.Sources(proof.key)
-		if !found || !proof.prepareReset(before, after) {
-			return nil
+		if before, after, found := resets.Sources(proof.key); found {
+			if !proof.prepareReset(before, after) {
+				return nil, nil
+			}
+		} else if matched, err := prepareSnapshotSourceAppend(ctx, staged, proof, at); err != nil || !matched {
+			return nil, err
 		}
 	}
-	return &SnapshotEdgeResetReuse[S, T]{snapshotSourceFoldReuse: &snapshotSourceFoldReuse[S, T]{cache: c, store: store, proofs: proofs}}
+	return &SnapshotEdgeResetReuse[S, T]{snapshotSourceFoldReuse: &snapshotSourceFoldReuse[S, T]{cache: c, store: store, proofs: proofs}}, nil
 }
 
 func (c *GraphCache[S, T]) prepareSnapshotEdgeResetReuse(

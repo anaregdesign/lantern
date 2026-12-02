@@ -150,25 +150,30 @@ func (c *GraphCache[S, T]) PrepareSnapshotAddedSourceReuse(
 		return nil, nil
 	}
 	for i := range proofs {
-		proof := &proofs[i]
-		header, found, err := staged.GetEdge(proof.key)
-		if err != nil || !found || header != proof.header {
+		if matched, err := prepareSnapshotSourceAppend(ctx, staged, &proofs[i], at); err != nil || !matched {
 			return nil, err
 		}
-		fold, err := staged.SummarizeEdgeSources(ctx, proof.key, header, at)
-		if err != nil {
-			return nil, err
-		}
-		if fold.Count-proof.before.Count != proof.insertions || fold.Count != fold.Retained.Count {
-			return nil, nil
-		}
-		// Cache the exact first deadline with the fold. On expiry the cold
-		// reader recomputes from the selected ordered Source rows.
-		proof.after = fold.EdgeSummary
 	}
 	return &SnapshotAddedSourceReuse[S, T]{
 		snapshotSourceFoldReuse: snapshotSourceFoldReuse[S, T]{cache: c, store: store, proofs: proofs},
 	}, nil
+}
+
+func prepareSnapshotSourceAppend[S comparable, T any](
+	ctx context.Context, staged graphstore.RecoveryRows[S, T], proof *snapshotAddedSourceFold[S], at time.Time,
+) (bool, error) {
+	header, found, err := staged.GetEdge(proof.key)
+	if err != nil || !found || header != proof.header {
+		return false, err
+	}
+	fold, err := staged.SummarizeEdgeSources(ctx, proof.key, header, at)
+	if err != nil || fold.Count-proof.before.Count != proof.insertions || fold.Count != fold.Retained.Count {
+		return false, err
+	}
+	// Cache the exact first deadline with the fold. On expiry the cold
+	// reader recomputes from the selected ordered Source rows.
+	proof.after = fold.EdgeSummary
+	return true, nil
 }
 
 func (c *GraphCache[S, T]) captureAddedSourceFolds(
