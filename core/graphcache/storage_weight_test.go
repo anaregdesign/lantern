@@ -3,6 +3,7 @@ package graphcache
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"testing"
@@ -115,8 +116,8 @@ func TestColdEdgePutMatchesResidentReset(t *testing.T) {
 					got[row.ID] = row.Source
 				}
 			}
-			if header != wantHeader || header.LastOrdinal != 5 || len(got) != tc.wantSources || !reflect.DeepEqual(got, want) || cold.sum != ordinary.sum {
-				t.Fatalf("stored postimage = %+v %v, sum %v; resident = %+v %v, sum %v", header, got, cold.sum, wantHeader, want, ordinary.sum)
+			if header != wantHeader || header.LastOrdinal != 5 || len(got) != tc.wantSources || !reflect.DeepEqual(got, want) || cold.fold.Weight != ordinary.fold.Weight {
+				t.Fatalf("stored postimage = %+v %v, sum %v; resident = %+v %v, sum %v", header, got, cold.fold.Weight, wantHeader, want, ordinary.fold.Weight)
 			}
 			if tc.wantSources == 1 {
 				if cold.cold || cold.changes != nil || cap(cold.values) > tc.wantSources {
@@ -131,6 +132,60 @@ func TestColdEdgePutMatchesResidentReset(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStoredWeightFoldAcrossEditAndPublication(t *testing.T) {
+	ctx := t.Context()
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	at := time.Now().UTC()
+	deadline := at.Add(time.Hour)
+	rows, cut := coldEdgePutRows(t, key, 2, deadline)
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	c.applicationClock = func() time.Time { return at }
+	if err := c.RestoreStorage(ctx, rows, cut); err != nil {
+		t.Fatal(err)
+	}
+	bucket := c.edges.bucket(key.Tail, key.Head)
+	if !bucket.cold || bucket.fold.Count != 4 || bucket.fold.Weight != 22 {
+		t.Fatalf("initial retained fold = %+v", bucket.fold)
+	}
+	applied, value := bucket.addWithExpirationContribHLCAt(5, deadline.Add(time.Hour), ContribID{0x42}, hlc.Timestamp{WallNs: 4}, at)
+	if !applied || value != 27 || bucket.cold || len(bucket.values) != 5 || bucket.fold.Count != 4 {
+		t.Fatalf("resident Add = %v/%t, cold=%t values=%d fold=%+v", value, applied, bucket.cold, len(bucket.values), bucket.fold)
+	}
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}}
+	if err := cut.Database().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+		return c.StoreRows(ctx, rows, snap, batch, gen, keys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.StoragePublished(keys)
+	if !bucket.cold || bucket.values != nil || bucket.changes != nil || bucket.fold.Count != 5 ||
+		!bucket.fold.Earliest.Equal(deadline) || !bucket.fold.Latest.Equal(deadline.Add(time.Hour)) ||
+		!bucket.fold.Explicit || !bucket.fold.Permanent || bucket.fold.Weight != 27 {
+		t.Fatalf("published retained fold = %+v", bucket.fold)
+	}
+	summary, err := bucket.coldSummaryLocked(deadline)
+	if err != nil || summary.Count != 4 || summary.Weight != 24 || bucket.fold.Count != 5 || bucket.fold.Weight != 27 {
+		t.Fatalf("cold expiry observation = %+v/%v, retained fold = %+v", summary, err, bucket.fold)
+	}
+}
+
+func TestStoredWeightFoldPreservesAcceptedFloatBits(t *testing.T) {
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	at := time.Now().UTC()
+	deadline := at.Add(time.Hour)
+	storage := &storageResidency[string, string]{}
+	for _, bits := range []uint32{0x80000000, 0x7fc12345, 0x7f800000} {
+		w := newWeight()
+		w.replace(math.Float32frombits(bits), deadline)
+		storage.bindWeight(key, w)
+		cold, err := w.coldSummaryLocked(at)
+		if err != nil || math.Float32bits(cold.Weight) != bits || cold.Count != 1 ||
+			!cold.Earliest.Equal(deadline) || !cold.Latest.Equal(deadline) {
+			t.Fatalf("publish weight %08x as %08x with fold %+v: %v", bits, math.Float32bits(cold.Weight), cold, err)
+		}
 	}
 }
 
@@ -156,7 +211,7 @@ func BenchmarkColdEdgePut(b *testing.B) {
 			stamp := hlc.Timestamp{WallNs: 4}
 			b.ReportAllocs()
 			for b.Loop() {
-				c.edges.tf[tail][head] = c.storage.projectStoredBucket(key, header, before.stored)
+				c.edges.tf[tail][head] = c.storage.projectStoredBucket(key, header, before.fold)
 				outcomes := c.PutEdgesWithExpirationHLCOutcomes(item, stamp)
 				if outcomes[0] != PutOutcomeAppliedAndLive {
 					b.Fatal(outcomes)

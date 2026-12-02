@@ -108,7 +108,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		}
 		after := newWeight()
 		after.values = []weightValue{{value: item.Weight, expiration: item.Expiration, hlc: ts}}
-		after.sum, after.lastFlushLen, after.lastHLC = item.Weight, 1, ts
+		after.fold.Weight, after.fold.Count, after.lastHLC = item.Weight, 1, ts
 		after.noteExpirationLocked(item.Expiration)
 		plan := &stagedEdgeAddPlan[S]{key: key, before: before, after: after}
 		if before != nil {

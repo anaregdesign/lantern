@@ -317,7 +317,7 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 		if !before.cold || before.storedSummaryInvalid {
 			return nil, nil
 		}
-		storedSummary, changes = before.stored, before.changes
+		storedSummary, changes = before.fold, before.changes
 		header = graphstore.Edge{HLC: before.lastHLC, LastOrdinal: before.lastOrdinal}
 		pending, dirty = before.reader.(*pendingStoredEdgeReader[S, T])
 		if dirty {

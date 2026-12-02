@@ -149,8 +149,8 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 		bucket.mu.Lock()
 		reader, cold := bucket.reader.(*storedEdgeReader[S, T])
 		matches := bucket.cold && cold && reader.store == c.storage && reader.key == row.Key && len(bucket.changes) == 0 &&
-			bucket.lastHLC == row.Edge.HLC && bucket.lastOrdinal == row.Edge.LastOrdinal && bucket.stored.Count == row.Retained.Count &&
-			(bucket.storedSummaryInvalid || matchesStoredSummary(bucket.stored, row.Retained))
+			bucket.lastHLC == row.Edge.HLC && bucket.lastOrdinal == row.Edge.LastOrdinal && bucket.fold.Count == row.Retained.Count &&
+			(bucket.storedSummaryInvalid || matchesStoredSummary(bucket.fold, row.Retained))
 		if pending, dirty := bucket.reader.(*pendingStoredEdgeReader[S, T]); dirty && len(adds) != 0 {
 			matches, err = c.matchesSnapshotAddBucket(ctx, rows, view, row, bucket, pending, adds)
 			matchedAdds += len(pending.sources)
@@ -212,7 +212,7 @@ func (c *GraphCache[S, T]) matchesSnapshotAddBucket(ctx context.Context, rows *g
 		}
 		expected.AddSource(source.Source.Weight, source.Source.Expiration, true)
 	}
-	return bucket.stored.Count == expected.Count && (bucket.storedSummaryInvalid || matchesStoredSummary(bucket.stored, expected)), nil
+	return bucket.fold.Count == expected.Count && (bucket.storedSummaryInvalid || matchesStoredSummary(bucket.fold, expected)), nil
 }
 
 func (c *GraphCache[S, T]) matchesStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
@@ -240,7 +240,7 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 	}
 	want := len(sources)
 	if w.cold {
-		if w.stored.Count != want {
+		if w.fold.Count != want {
 			return false
 		}
 		if len(w.changes) > 0 {
@@ -265,7 +265,7 @@ func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K],
 		}
 		summary, folded := row.RetainedSummary(*scratch)
 		*scratch = folded
-		return matchesStoredSummary(w.stored, summary)
+		return matchesStoredSummary(w.fold, summary)
 	}
 	if len(w.values) != want {
 		return false

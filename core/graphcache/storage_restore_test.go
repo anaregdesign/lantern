@@ -72,7 +72,7 @@ func TestGraphOnlyStorageCandidatePreservesEmptyPhysicalBucket(t *testing.T) {
 			t.Fatalf("empty descriptor staging = %v/%v", searchErr, err)
 		}
 		bucket := candidate.edges.bucket(key.Tail, key.Head)
-		if bucket == nil || !bucket.cold || bucket.lastHLC != header.HLC || bucket.lastOrdinal != header.LastOrdinal || bucket.stored.Count != 0 ||
+		if bucket == nil || !bucket.cold || bucket.lastHLC != header.HLC || bucket.lastOrdinal != header.LastOrdinal || bucket.fold.Count != 0 ||
 			len(candidate.edgeCausalBarriers) != 0 {
 			t.Fatalf("candidate changed empty physical bucket: %+v", bucket)
 		}
@@ -662,9 +662,9 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 	for _, k := range []graphstore.EdgeKey[string]{zero, nan} {
 		want, got := legacy.edges.bucket(k.Tail, k.Head), ordered.edges.bucket(k.Tail, k.Head)
 		if want == nil || got == nil || !got.cold || got.values != nil || got.reader == nil ||
-			got.stored.Count != want.stored.Count || got.stored.Explicit != want.stored.Explicit || got.stored.Permanent != want.stored.Permanent ||
-			got.stored.Earliest != want.stored.Earliest || got.stored.Latest != want.stored.Latest || got.lastOrdinal != want.lastOrdinal ||
-			got.lastHLC != want.lastHLC || math.Float32bits(got.stored.Weight) != math.Float32bits(want.stored.Weight) {
+			got.fold.Count != want.fold.Count || got.fold.Explicit != want.fold.Explicit || got.fold.Permanent != want.fold.Permanent ||
+			got.fold.Earliest != want.fold.Earliest || got.fold.Latest != want.fold.Latest || got.lastOrdinal != want.lastOrdinal ||
+			got.lastHLC != want.lastHLC || math.Float32bits(got.fold.Weight) != math.Float32bits(want.fold.Weight) {
 			t.Fatalf("%+v: streaming summary %+v, legacy %+v", k, got, want)
 		}
 		for _, cache := range []*GraphCache[string, string]{legacy, ordered} {
@@ -682,11 +682,11 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 		}
 	}
 	mixed := ordered.edges.bucket(zero.Tail, zero.Head)
-	if !mixed.stored.Permanent || mixed.stored.Weight != 0 || !mixed.stored.Explicit || mixed.stored.Count != largeOrdinal+1 || mixed.stored.Earliest != soon || mixed.stored.Latest != later {
+	if !mixed.fold.Permanent || mixed.fold.Weight != 0 || !mixed.fold.Explicit || mixed.fold.Count != largeOrdinal+1 || mixed.fold.Earliest != soon || mixed.fold.Latest != later {
 		t.Fatalf("mixed summary %+v", mixed)
 	}
-	if got := ordered.edges.bucket(nan.Tail, nan.Head); math.Float32bits(got.stored.Weight) != 0x7fc12345 {
-		t.Fatalf("NaN payload changed: %08x", math.Float32bits(got.stored.Weight))
+	if got := ordered.edges.bucket(nan.Tail, nan.Head); math.Float32bits(got.fold.Weight) != 0x7fc12345 {
+		t.Fatalf("NaN payload changed: %08x", math.Float32bits(got.fold.Weight))
 	}
 	if ordered.edges.bucket(dead.Tail, dead.Head) != nil || ordered.edgeCausalBarriers[dead] != floor {
 		t.Fatal("expired bucket did not become a causal barrier")
@@ -767,7 +767,7 @@ func TestRestoreStorageProjectionFromHiddenCut(t *testing.T) {
 		t.Fatal("hidden expiry floor was lost")
 	}
 	bucket := candidate.edges.bucket(edge.Tail, edge.Head)
-	if bucket == nil || !bucket.cold || len(bucket.values) != 0 || bucket.stored.Weight != 7 || bucket.stored.Count != 1 {
+	if bucket == nil || !bucket.cold || len(bucket.values) != 0 || bucket.fold.Weight != 7 || bucket.fold.Count != 1 {
 		t.Fatalf("hidden Edge descriptor = %+v", bucket)
 	}
 	if value, found, err := candidate.ReadVertex("same"); !errors.Is(err, graphstore.ErrGenerationChanged) || found || value != "" {

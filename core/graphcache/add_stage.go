@@ -44,7 +44,7 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
 		if c.edgeAddEffectLocked(item.Tail, item.Head, item.ContribID, ts, now) != appendSource {
 			if plan := byKey[key]; plan != nil {
-				results[i].Effective = plan.after.sum
+				results[i].Effective = plan.after.fold.Weight
 				continue
 			}
 			if cached, ok := rejectedEffective[key]; ok {

@@ -58,12 +58,13 @@ func (s *storageResidency[S, T]) releaseWeightLocked(key graphstore.EdgeKey[S], 
 		return
 	}
 	w.storedSummaryInvalid = false
-	w.stored = graph.EdgeSummary{}
+	var retained graph.EdgeSummary
 	for _, v := range w.values {
-		w.stored.AddSource(v.value, v.expiration, !v.contribID.IsZero())
+		retained.AddSource(v.value, v.expiration, !v.contribID.IsZero())
 	}
 	// The resident aggregate is authoritative until publication, including its exact float32 bits.
-	w.stored.Weight = w.sum
+	retained.Weight = w.fold.Weight
+	w.fold = retained
 	s.bindWeightLoader(key, w)
 }
 
@@ -79,7 +80,7 @@ func (s *storageResidency[S, T]) projectStoredBucket(key graphstore.EdgeKey[S], 
 }
 
 func newStoredWeight(header graphstore.Edge, summary graph.EdgeSummary) *weight {
-	return &weight{lastHLC: header.HLC, lastOrdinal: header.LastOrdinal, sum: summary.Weight, minExp: summary.Earliest, lastFlushLen: summary.Count, stored: summary}
+	return &weight{lastHLC: header.HLC, lastOrdinal: header.LastOrdinal, fold: summary}
 }
 
 // Caller owns the bucket lock or a newly allocated, unpublished bucket.
@@ -293,8 +294,8 @@ func (r *pendingStoredEdgeReader[S, T]) resetFollowsSources(graphstore.Edge, hlc
 }
 
 func (w *weight) coldSummaryLocked(now time.Time) (graph.EdgeSummary, error) {
-	if !w.storedSummaryInvalid && (w.stored.Earliest.IsZero() || now.Before(w.stored.Earliest)) {
-		return w.stored, nil
+	if !w.storedSummaryInvalid && (w.fold.Earliest.IsZero() || now.Before(w.fold.Earliest)) {
+		return w.fold, nil
 	}
 	return w.reader.summaryAt(now)
 }
@@ -314,7 +315,7 @@ func (w *weight) beginEdit(values []weightValue, now time.Time) {
 func (w *weight) editForResetLocked(ts hlc.Timestamp, now time.Time) bool {
 	// Small buckets are cheap to own. Keep their point-write journal and
 	// avoid paying for an additional order-index probe.
-	if !w.cold || w.stored.Count <= weightCompactMin {
+	if !w.cold || w.fold.Count <= weightCompactMin {
 		return w.editLocked(now)
 	}
 	header := graphstore.Edge{HLC: w.lastHLC, LastOrdinal: w.lastOrdinal}

@@ -454,7 +454,7 @@ func (s *stagedEdgeAdd[S, T]) prepareStoredAppendBucket(key EdgeKey[S], committe
 		return &storedEdgeAppendBucket[S]{plan: &stagedEdgeAddPlan[S]{key: key}}, nil
 	}
 	before.mu.Lock()
-	summary := before.stored
+	summary := before.fold
 	ready := before.cold && before.changes == nil
 	mayExpire := before.storedSummaryInvalid || !cache.IsLiveAt(summary.Earliest, now)
 	header := graphstore.Edge{HLC: before.lastHLC, LastOrdinal: before.lastOrdinal}
@@ -613,7 +613,7 @@ func (c *GraphCache[S, T]) TryPendingStoredEdgeAddDuplicate(ctx context.Context,
 	now := c.applicationTime()
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
-	if !bucket.cold || bucket.storedSummaryInvalid || !cache.IsLiveAt(bucket.stored.Earliest, now) {
+	if !bucket.cold || bucket.storedSummaryInvalid || !cache.IsLiveAt(bucket.fold.Earliest, now) {
 		return nil, nil
 	}
 	pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
@@ -661,5 +661,5 @@ func (c *GraphCache[S, T]) TryPendingStoredEdgeAddDuplicate(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &EdgeAddOutcome{Effective: bucket.stored.Weight}, nil
+	return &EdgeAddOutcome{Effective: bucket.fold.Weight}, nil
 }

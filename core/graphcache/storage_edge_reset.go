@@ -44,7 +44,7 @@ type storedResetPlanner interface {
 // Caller owns w.mu. Small buckets and other journal types continue through
 // the existing resident path.
 func (w *weight) applyStoredResetLocked(reset storedReset, now time.Time) (handled, retained bool) {
-	if !w.cold || reset.dropThrough == (hlc.Timestamp{}) || w.stored.Count <= weightCompactMin {
+	if !w.cold || reset.dropThrough == (hlc.Timestamp{}) || w.fold.Count <= weightCompactMin {
 		return false, false
 	}
 	if reset.hasReplacement && !cache.IsLiveAt(reset.replacement.expiration, now) {
@@ -77,9 +77,9 @@ func (w *weight) applyStoredResetLocked(reset storedReset, now time.Time) (handl
 			change = sourceChange{source: reset.replacement.sourceEntry().Source}
 		}
 		w.changes = sourceChanges{graphstore.SourceID{}: change}
-		w.stored, w.storedSummaryInvalid = summary, false
+		w.storedSummaryInvalid = false
 	}
-	w.sum, w.minExp, w.lastFlushLen = summary.Weight, summary.Earliest, summary.Count
+	w.fold = summary
 	w.lastHLC = reset.watermark
 	return true, true
 }

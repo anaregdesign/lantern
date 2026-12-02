@@ -64,12 +64,12 @@ func TestMatchesStorageGenerationDoesNotCollectExpiredState(t *testing.T) {
 		t.Fatal("comparison mutated the expired Vertex")
 	}
 	w := c.edges.bucket("x", "y")
-	if !w.cold || w.values != nil || w.stored.Count != 1 || c.edgeTombstones[EdgeKey[string]{Tail: "dead", Head: "edge"}].ts != ts {
+	if !w.cold || w.values != nil || w.fold.Count != 1 || c.edgeTombstones[EdgeKey[string]{Tail: "dead", Head: "edge"}].ts != ts {
 		t.Fatal("comparison mutated the expired Source or tombstone")
 	}
-	w.stored.Weight++
+	w.fold.Weight++
 	equal(false)
-	w.stored.Weight--
+	w.fold.Weight--
 	// A partial Snapshot can change a value without changing the row count,
 	// physical key, timestamp or deadline.
 	c.vertices.UpsertWithExpiration("x", "partial", expiry)
@@ -153,15 +153,15 @@ func TestMatchesCleanStorageGenerationUsesOrderedColdSources(t *testing.T) {
 	}
 	check(true)
 	bucket := graph.edges.bucket(edge.Tail, edge.Head)
-	if !bucket.cold || bucket.values != nil || bucket.stored.Count != count {
+	if !bucket.cold || bucket.values != nil || bucket.fold.Count != count {
 		t.Fatal("comparison changed the retained bucket")
 	}
 	bucket.changes = sourceChanges{graphstore.SourceID{Ordinal: 1}: {deleted: true}}
 	check(false)
 	bucket.changes = nil
-	bucket.stored.Weight--
+	bucket.fold.Weight--
 	check(false)
-	bucket.stored.Weight++
+	bucket.fold.Weight++
 	check(true)
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		w.Put(append(graphstore.ServicePrefix(gen), 42), []byte("new revision"))
