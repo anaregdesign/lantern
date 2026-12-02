@@ -19,7 +19,7 @@ type WholeStateInstall[S comparable, T any] struct {
 	previous                graphCacheWholeState[S, T]
 	reuseStorageProjection  bool
 	finishSourceFolds       func(bool)
-	commitVertexExpirations func()
+	commitVertexDescriptors func()
 	closed                  bool
 }
 
@@ -101,13 +101,40 @@ func (c *GraphCache[S, T]) BeginVertexReplacementStorageGenerationInstall(
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}
+	var renew func()
 	if changes := replacement.ExpirationChanges(); changes != nil {
 		commit, ok := c.vertices.PrepareColdExpirationChanges(changes)
 		if !ok {
 			stage.Abort()
 			return nil, graphstore.ErrGenerationChanged
 		}
-		stage.commitVertexExpirations = commit
+		renew = commit
+	}
+	additions := replacement.VertexInsertions()
+	if additions != nil {
+		for addition := range additions {
+			_, _, present, _ := c.vertices.PeekResident(addition.Key)
+			_, shared := c.dict.lookup(addition.Key)
+			if present || shared || c.vertexHasFloorsLocked(addition.Key) || c.hasVertexDictionaryRefs() {
+				stage.Abort()
+				return nil, graphstore.ErrGenerationChanged
+			}
+		}
+	}
+	if renew != nil || additions != nil {
+		stage.commitVertexDescriptors = func() {
+			if renew != nil {
+				renew()
+			}
+			if additions != nil {
+				for addition := range additions {
+					var zero T
+					c.upsertVertexStorageLocked(addition.Key, zero, addition.Expiration)
+					c.vertices.ReleaseValue(addition.Key)
+					c.updateVertexCausalIdentityLocked(addition.Key, false, addition.Clocked)
+				}
+			}
+		}
 	}
 	return stage, nil
 }
@@ -288,7 +315,7 @@ func (s *WholeStateInstall[S, T]) Commit() {
 	if s == nil || s.closed {
 		return
 	}
-	if s.finishSourceFolds != nil || s.commitVertexExpirations != nil {
+	if s.finishSourceFolds != nil || s.commitVertexDescriptors != nil {
 		// Reused descriptors must follow the durable selector.
 		s.Abort()
 		return
@@ -313,9 +340,9 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 		s.finishSourceFolds(true)
 		s.finishSourceFolds = nil
 	}
-	if s.commitVertexExpirations != nil {
-		s.commitVertexExpirations()
-		s.commitVertexExpirations = nil
+	if s.commitVertexDescriptors != nil {
+		s.commitVertexDescriptors()
+		s.commitVertexDescriptors = nil
 	}
 	if s.reuseStorageProjection {
 		s.cache.resetStorageGenerationMaintenanceLocked()
@@ -336,7 +363,7 @@ func (s *WholeStateInstall[S, T]) Abort() {
 		s.finishSourceFolds(false)
 		s.finishSourceFolds = nil
 	}
-	s.commitVertexExpirations = nil
+	s.commitVertexDescriptors = nil
 	if !s.reuseStorageProjection {
 		s.cache.installWholeStateLocked(s.previous)
 	}

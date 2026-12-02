@@ -14,14 +14,23 @@ import (
 )
 
 const (
-	maxSnapshotVertexExpirationChanges  = 512
-	maxSnapshotVertexExpirationKeyBytes = 4 << 20
+	maxSnapshotVertexDescriptorChanges  = 512
+	maxSnapshotVertexDescriptorKeyBytes = 4 << 20
 )
 
-// GraphVertexReplacement proves unchanged descriptor membership, with a
-// bounded plan for live expiration changes on existing keys.
+// GraphVertexReplacement proves the existing live Vertex descriptors can be
+// kept, with bounded deadline updates and isolated live insertions.
 type GraphVertexReplacement[K comparable] struct {
 	expirations []cache.ColdExpirationChange[K]
+	insertions  []SnapshotVertexInsertion[K]
+}
+
+// SnapshotVertexInsertion carries the cold membership needed after selection.
+// The payload and HLC stay owned by the selected generation.
+type SnapshotVertexInsertion[K comparable] struct {
+	Key        K
+	Expiration time.Time
+	Clocked    bool
 }
 
 // ExpirationChanges returns nil when the current deadlines can be kept.
@@ -32,10 +41,19 @@ func (r *GraphVertexReplacement[K]) ExpirationChanges() iter.Seq[cache.ColdExpir
 	return slices.Values(r.expirations)
 }
 
+// VertexInsertions returns nil when no new descriptor is needed.
+func (r *GraphVertexReplacement[K]) VertexInsertions() iter.Seq[SnapshotVertexInsertion[K]] {
+	if len(r.insertions) == 0 {
+		return nil
+	}
+	return slices.Values(r.insertions)
+}
+
 // CompareGraphVertexReplacementShape compares cuts borrowed from InspectBase.
 // The caller must supply a verified hidden graph normalized at the application
-// time. Vertex identities, liveness, clock membership and all other Graph
-// records must stay exact. A nil plan leaves ordinary recovery available.
+// time. Existing Vertex identities, liveness and clock membership must remain
+// intact. A new identity must be live, isolated and free of Vertex floors.
+// All non-Vertex records must stay exact. A nil plan leaves ordinary recovery available.
 func (r *Rows[K, V]) CompareGraphVertexReplacementShape(ctx context.Context, active, staged GenerationRows, at time.Time) (*GraphVertexReplacement[K], error) {
 	return r.compareGraphVertexReplacementShape(ctx, active, staged, at, nil)
 }
@@ -74,32 +92,68 @@ func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 		return nil, nil
 	}
 	var plan GraphVertexReplacement[K]
-	var expirationKeyBytes int
-	next, stop := iter.Pull2(r.verifiedVertexRecords(ctx, staged.snapshot, staged.generation))
+	var keyBytes int
+	reserve := func(encodedKey []byte) bool {
+		if len(plan.expirations)+len(plan.insertions) == maxSnapshotVertexDescriptorChanges ||
+			len(encodedKey) > maxSnapshotVertexDescriptorKeyBytes-keyBytes {
+			return false
+		}
+		keyBytes += len(encodedKey)
+		return true
+	}
+	next, stop := iter.Pull2(r.verifiedVertexRecords(ctx, active.snapshot, active.generation))
 	defer stop()
-	for old, err := range r.verifiedVertexRecords(ctx, active.snapshot, active.generation) {
+	old, err, more := next()
+	if err != nil {
+		return nil, err
+	}
+	for replacement, err := range r.verifiedVertexRecords(ctx, staged.snapshot, staged.generation) {
 		if err != nil {
 			return nil, err
 		}
-		replacement, err, more := next()
-		if err != nil {
-			return nil, err
-		}
-		if !more || !bytes.Equal(old.encodedKey, replacement.encodedKey) {
+		after := replacement.entry.Vertex
+		if !cache.IsLiveAt(after.Expiration, at) {
 			return nil, ctx.Err()
 		}
-		before, after := old.entry.Vertex, replacement.entry.Vertex
-		if !cache.IsLiveAt(before.Expiration, at) || !cache.IsLiveAt(after.Expiration, at) ||
-			(before.HLC == (hlc.Timestamp{})) != (after.HLC == (hlc.Timestamp{})) {
+		order := -1
+		if more {
+			order = bytes.Compare(replacement.encodedKey, old.encodedKey)
+		}
+		if order > 0 {
+			return nil, ctx.Err()
+		}
+		if order < 0 {
+			if !reserve(replacement.encodedKey) {
+				return nil, ctx.Err()
+			}
+			key, err := r.encodeKey(replacement.entry.Key)
+			if err != nil {
+				return nil, err
+			}
+			if !bytes.Equal(appendRowKeyString(nil, key), replacement.encodedKey) {
+				return nil, ErrInvalidRow
+			}
+			isolated, err := staged.isolatedVertex(ctx, replacement.encodedKey)
+			if err != nil || !isolated {
+				return nil, err
+			}
+			if _, err := r.decodeVertexValue(replacement.entry.Key, after.Expiration, after.Value); err != nil {
+				return nil, err
+			}
+			plan.insertions = append(plan.insertions, SnapshotVertexInsertion[K]{
+				Key: replacement.entry.Key, Expiration: after.Expiration, Clocked: after.HLC != (hlc.Timestamp{}),
+			})
+			continue
+		}
+		before := old.entry.Vertex
+		if !cache.IsLiveAt(before.Expiration, at) || (before.HLC == (hlc.Timestamp{})) != (after.HLC == (hlc.Timestamp{})) {
 			return nil, ctx.Err()
 		}
 		expirationChanged := !before.Expiration.Equal(after.Expiration)
 		if expirationChanged {
-			keyBytes := len(replacement.encodedKey)
-			if len(plan.expirations) == maxSnapshotVertexExpirationChanges || keyBytes > maxSnapshotVertexExpirationKeyBytes-expirationKeyBytes {
+			if !reserve(replacement.encodedKey) {
 				return nil, ctx.Err()
 			}
-			expirationKeyBytes += keyBytes
 			plan.expirations = append(plan.expirations, cache.ColdExpirationChange[K]{
 				Key: replacement.entry.Key, Before: before.Expiration, After: after.Expiration,
 			})
@@ -109,10 +163,12 @@ func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 				return nil, err
 			}
 		}
+		old, err, more = next()
+		if err != nil {
+			return nil, err
+		}
 	}
-	if _, err, more := next(); err != nil {
-		return nil, err
-	} else if more {
+	if more {
 		return nil, ctx.Err()
 	}
 	matched, err := compareGraphRecords(ctx, staged.nonVertexGraphRecords(ctx), active.nonVertexGraphRecords(ctx), inserts, nil)
@@ -120,6 +176,22 @@ func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 		return nil, err
 	}
 	return &plan, nil
+}
+
+// Check physical adjacency in both directions, including dangling and empty
+// Edges. The complete non-Vertex comparison extends the staged absence proof
+// to the predecessor. A topology row or a retained Vertex floor also owns
+// state that this insertion plan cannot change.
+func (v GenerationRows) isolatedVertex(ctx context.Context, encodedKey []byte) (bool, error) {
+	for _, family := range [...]byte{edgeFamily, incomingEdgeFamily, topologyFamily, byte(VertexBarrier), byte(VertexTombstone)} {
+		prefix := binary.BigEndian.AppendUint64([]byte{graphDomain}, v.generation)
+		prefix = append(append(prefix, family), encodedKey...)
+		lower, upper := tarp.PrefixRange(prefix)
+		for _, err := range v.snapshot.KeysRange(ctx, lower, upper) {
+			return false, err
+		}
+	}
+	return true, ctx.Err()
 }
 
 // The Vertex and metadata ranges were already verified as pairs. Visit the

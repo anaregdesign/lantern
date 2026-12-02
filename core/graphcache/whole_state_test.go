@@ -762,6 +762,8 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	if err := graph.RestoreStorage(ctx, rows, view); err != nil {
 		t.Fatal(err)
 	}
+	limits := CausalMetadataLimits{MaxVertexEntries: 1}
+	graph.SetCausalMetadataLimits(limits)
 	certify := func(replacement bool) *ColdVertexSnapshotBase {
 		t.Helper()
 		base, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, view)
@@ -795,8 +797,11 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 		t.Fatal(err)
 	}
 	defer target.Abort()
+	inserted := graphstore.Vertex[string]{Value: "inserted", Expiration: deadline, HLC: hlc.Timestamp{WallNs: 3}}
 	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
-		return write(gen, w, replacement)
+		return errors.Join(write(gen, w, replacement),
+			rows.PutVertex(w, gen, "inserted", inserted),
+			rows.PutVertex(w, gen, "unclocked", graphstore.Vertex[string]{Value: "inserted no clock"}))
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -806,7 +811,7 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	if err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		var err error
 		shape, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
-		if shape == nil || shape.ExpirationChanges() == nil || !base.CanReuseVertexReplacementDescriptors(active) {
+		if shape == nil || shape.ExpirationChanges() == nil || shape.VertexInsertions() == nil || !base.CanReuseVertexReplacementDescriptors(active) {
 			t.Fatalf("staged replacement proof = %v/%v", shape, err)
 		}
 		return err
@@ -821,6 +826,11 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	}
 	descriptors.UpsertWithExpiration("stamped", old.Value, deadline)
 	descriptors.ReleaseValue("stamped")
+	graph.dict.intern("inserted")
+	if stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, base, shape, nil); stage != nil || !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("referenced insertion descriptor stage = %v/%v", stage, err)
+	}
+	graph.dict.releaseKeys([]string{"inserted"})
 	begin := func() *WholeStateInstall[string, string] {
 		t.Helper()
 		stage, err := graph.BeginVertexReplacementStorageGenerationInstall(config, base, shape, nil)
@@ -829,29 +839,35 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 		}
 		return stage
 	}
-	checkOldExpiry := func() {
+	checkUnselected := func() {
 		t.Helper()
 		if _, expiry, found, cold := descriptors.PeekResident("stamped"); !found || !cold || !expiry.Equal(deadline) {
 			t.Fatalf("unselected resident deadline = %v/%t/%t", expiry, found, cold)
+		}
+		if _, _, present, _ := descriptors.PeekResident("inserted"); present {
+			t.Fatal("unselected Vertex had a resident descriptor")
 		}
 	}
 	stage := begin()
 	defer stage.Abort()
 	stage.Commit()
-	checkOldExpiry()
+	checkUnselected()
 
 	stage = begin()
 	defer stage.Abort()
 	refused := errors.New("test: reject Vertex deadline selector")
 	err = target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error {
-		checkOldExpiry()
+		checkUnselected()
 		return refused
 	})
 	stage.Abort()
 	if !errors.Is(err, refused) {
 		t.Fatalf("selector refusal = %v", err)
 	}
-	checkOldExpiry()
+	checkUnselected()
+	if graph.CausalMetadataStats() != oldCausalUsage {
+		t.Fatal("selector refusal changed causal usage")
+	}
 	if err := db.WithReadView(func(current *graphstore.ReadView) error {
 		if current.Generation != view.Generation || current.Revision != view.Revision {
 			t.Fatal("selector refusal advanced the active cut")
@@ -875,13 +891,34 @@ func TestWholeStateInstallReusesOnlyColdVertexReplacementDescriptors(t *testing.
 	if descriptors.HasAt("stamped", replacement.Expiration) {
 		t.Fatal("renewed Vertex survived its replacement deadline")
 	}
-	if graph.CausalMetadataStats() != oldCausalUsage {
-		t.Fatal("a same-shape replacement changed causal usage")
+	if value, live, err := descriptors.GetAtChecked("inserted", deadline.Add(-time.Nanosecond)); err != nil || !live || value != inserted.Value ||
+		descriptors.HasAt("inserted", deadline) {
+		t.Fatalf("isolated Vertex value/deadline = %q/%t/%v", value, live, err)
+	}
+	if graph.VertexHLCCount() != 0 || graph.VertexCount() != 4 {
+		t.Fatalf("selected Vertex descriptor count = %d; resident clocks = %d", graph.VertexCount(), graph.VertexHLCCount())
+	}
+	if got := graph.CausalMetadataStats(); got.VertexEntries != oldCausalUsage.VertexEntries+1 || !got.VertexOverLimit ||
+		got.VertexEstimatedBytes != oldCausalUsage.VertexEstimatedBytes+causalVertexIdentityBaseBytes+causalKeyPayloadBytes("inserted") {
+		t.Fatalf("isolated Vertex causal usage = %+v, previous %+v", got, oldCausalUsage)
+	}
+	oracle := NewGraphCacheWithStaging[string, string](0)
+	oracle.SetCausalMetadataLimits(limits)
+	if err := db.WithReadView(func(active *graphstore.ReadView) error {
+		return oracle.RestoreStorage(ctx, rows, active)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if oracle.CausalMetadataStats() != graph.CausalMetadataStats() || oracle.VertexCount() != graph.VertexCount() {
+		t.Fatalf("incremental units differ from fresh restore: %+v/%+v", graph.CausalMetadataStats(), oracle.CausalMetadataStats())
 	}
 	if graph.PutVertexWithExpirationHLC("stamped", "stale", deadline, old.HLC) {
 		t.Fatal("a following write compared against the old cold watermark")
 	}
 	if got, found, err := rows.GetVertex(view.Snapshot, view.Generation, "stamped"); got != old || !found || err != nil {
 		t.Fatalf("old pinned value = %+v/%t/%v", got, found, err)
+	}
+	if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, "inserted"); err != nil || found {
+		t.Fatalf("old pin contained isolated Vertex = %t/%v", found, err)
 	}
 }

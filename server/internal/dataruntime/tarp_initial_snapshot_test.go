@@ -277,11 +277,16 @@ func testTarpGraphSnapshotReusesVertexDescriptors(t *testing.T, withEdge bool) {
 		t.Fatalf("selected TTL renewal = %v/%v, want %v", got, err, update.Vertex)
 	}
 	compareOracle()
-	if _, err := producer.PutVertex(ctx, put("new", "new graph content")); err != nil {
+	addition := put("new", "new graph content")
+	addition.Vertex.Expiration = expiration
+	if _, err := producer.PutVertex(ctx, addition); err != nil {
 		t.Fatal(err)
 	}
 	if err := target.GraphStore().WithReadView(func(old *graphstore.ReadView) error {
-		install(capture(), false)
+		install(capture(), true)
+		if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, "new"); err != nil || found {
+			t.Fatalf("old pinned generation contained the isolated addition = %t/%v", found, err)
+		}
 		return target.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
 			compare(old.Rows(), active.Rows(), false)
 			return nil
@@ -290,6 +295,16 @@ func testTarpGraphSnapshotReusesVertexDescriptors(t *testing.T, withEdge bool) {
 		t.Fatal(err)
 	}
 	compareOracle()
+	verifyAddition := func() {
+		t.Helper()
+		if value, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: "new"}); err != nil || !proto.Equal(value.GetVertex(), addition.Vertex) {
+			t.Fatalf("isolated GraphOnly Vertex = %v/%v", value, err)
+		}
+		if got := target.graph.CausalMetadataStats().VertexEntries; got != 3 || target.graph.VertexHLCCount() != 0 {
+			t.Fatalf("isolated GraphOnly Vertex left causal count = %d, resident clocks = %d", got, target.graph.VertexHLCCount())
+		}
+	}
+	verifyAddition()
 	if err := target.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -310,6 +325,7 @@ func testTarpGraphSnapshotReusesVertexDescriptors(t *testing.T, withEdge bool) {
 			t.Fatalf("reopened Edge = %v/%v", edge, err)
 		}
 	}
+	verifyAddition()
 	compareOracle()
 }
 
