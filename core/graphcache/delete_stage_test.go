@@ -167,7 +167,7 @@ func TestStagedEdgeDeleteSparseRollback(t *testing.T) {
 		if c.edges.edgeCount != before.count-3 {
 			t.Fatalf("staged edge count = %d, want %d", c.edges.edgeCount, before.count-3)
 		}
-		if c.edges.tf[stage.plans[0].tailID][stage.plans[0].headID] != nil {
+		if c.edges.tf[stage.plans[0].tailID].get(stage.plans[0].headID) != nil {
 			t.Fatal("deleted edge bucket remained in stage")
 		}
 		if index := c.headByTail[stage.plans[0].tailID]; index == nil || index.radix.contains("head-1") || index.radix.contains("head-2") {
@@ -526,7 +526,7 @@ func TestStagedEdgeDeletePartialApplyPanicRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := stage.plans[1]
-	delete(c.edges.tf[second.tailID], second.headID) // test-only drift after preparation
+	c.edges.removeBucketLocked(second.tailID, second.headID) // test-only drift after preparation
 	func() {
 		defer func() {
 			if recovered := recover(); recovered == nil {

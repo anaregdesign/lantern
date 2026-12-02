@@ -215,7 +215,7 @@ func Test_edgeCache_delete(t *testing.T) {
 		{
 			name: "edgeCache_delete",
 			c: edgeCache[string]{
-				tf: make(map[vertexID]map[vertexID]*weight),
+				tf: make(map[vertexID]edgeHeadSet),
 			},
 			args: args[string]{
 				tail: "a",
@@ -247,7 +247,7 @@ func Test_edgeCache_get(t *testing.T) {
 		{
 			name: "edgeCache_get",
 			c: edgeCache[string]{
-				tf: make(map[vertexID]map[vertexID]*weight),
+				tf: make(map[vertexID]edgeHeadSet),
 			},
 			args: args[string]{
 				tail: "a",
@@ -285,7 +285,7 @@ func Test_edgeCache_set(t *testing.T) {
 		{
 			name: "edgeCache_set",
 			c: edgeCache[string]{
-				tf: make(map[vertexID]map[vertexID]*weight),
+				tf: make(map[vertexID]edgeHeadSet),
 				df: make(map[vertexID]int),
 			},
 			args: args[string]{
@@ -319,7 +319,7 @@ func Test_edgeCache_setWithExpiration(t *testing.T) {
 		{
 			name: "edgeCache_setWithExpiration",
 			c: edgeCache[string]{
-				tf: make(map[vertexID]map[vertexID]*weight),
+				tf: make(map[vertexID]edgeHeadSet),
 				df: make(map[vertexID]int),
 			},
 			args: args[string]{
@@ -353,7 +353,7 @@ func Test_edgeCache_setWithTTL(t *testing.T) {
 		{
 			name: "edgeCache_setWithTTL",
 			c: edgeCache[string]{
-				tf: make(map[vertexID]map[vertexID]*weight),
+				tf: make(map[vertexID]edgeHeadSet),
 				df: make(map[vertexID]int),
 			},
 			args: args[string]{
@@ -704,7 +704,7 @@ func Test_edgeCache_edgeCount(t *testing.T) {
 		defer c.mu.RUnlock()
 		n := 0
 		for _, heads := range c.tf {
-			n += len(heads)
+			n += heads.count()
 		}
 		return n
 	}

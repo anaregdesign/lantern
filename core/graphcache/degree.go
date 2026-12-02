@@ -192,13 +192,13 @@ func (c *GraphCache[S, T]) foldDegreeOut(ctx context.Context, scope *QueryView, 
 			return
 		}
 		adjacent := c.edges.tf[tailID]
-		if len(adjacent) == 0 {
+		if adjacent.count() == 0 {
 			continue
 		}
 		heads = heads[:0]
 		c.dict.mu.RLock()
 		tail := c.dict.reverse[tailID]
-		for id, bucket := range adjacent {
+		for id, bucket := range adjacent.all {
 			key := c.dict.reverse[id]
 			heads = append(heads, degreeHead[S]{key: key, projected: encode(key), id: id, bucket: bucket})
 		}
@@ -226,7 +226,7 @@ func (c *GraphCache[S, T]) foldDegreeIn(ctx context.Context, scope *QueryView, n
 		if ctx.Err() != nil {
 			return
 		}
-		for headID := range heads {
+		for headID := range heads.all {
 			if _, candidate := accum[headID]; candidate {
 				tails = append(tails, tailID)
 				break
@@ -253,7 +253,7 @@ func (c *GraphCache[S, T]) foldDegreeIn(ctx context.Context, scope *QueryView, n
 		}
 		// Each head receives at most one contribution from this tail,
 		// so the per-tail map's order cannot change any accumulator.
-		for headID, bucket := range c.edges.tf[tailID] {
+		for headID, bucket := range c.edges.tf[tailID].all {
 			if ctx.Err() != nil {
 				return
 			}

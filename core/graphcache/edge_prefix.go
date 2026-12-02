@@ -181,7 +181,7 @@ func (c *GraphCache[S, T]) collectEdgeScanRowsLocked(
 			return c.walkStoredTailHeads(ctx, tail, tailProj, headPrefix, headAfter, now, collect)
 		}
 		heads, ok := c.edges.headsOf(tail)
-		if !ok || len(heads) == 0 {
+		if !ok || heads.count() == 0 {
 			return true
 		}
 		if c.headByTail != nil {
@@ -204,7 +204,7 @@ func (c *GraphCache[S, T]) scanTailHeadsFastView(
 	tail S,
 	tailProj string,
 	headPrefix, headAfter string,
-	heads map[vertexID]*weight,
+	heads edgeHeadSet,
 	now time.Time,
 	fn func(tailProjected string, tail S, headProjected string, head S, weight float32, expiration time.Time) bool,
 ) bool {
@@ -223,8 +223,8 @@ func (c *GraphCache[S, T]) scanTailHeadsFastView(
 		if view := queryViewFromContext(ctx); view != nil && !view.Edge(tailProj, headProj) {
 			return true
 		}
-		w, ok := heads[headID]
-		if !ok {
+		w := heads.get(headID)
+		if w == nil {
 			// Index/edge drift: skip rather than crash. This window is
 			// bounded by c.mu (we hold RLock) so in practice it should
 			// not happen, but defensive coding is cheap here.
@@ -259,7 +259,7 @@ func (c *GraphCache[S, T]) scanTailHeadsFallbackView(
 	tail S,
 	tailProj string,
 	headPrefix, headAfter string,
-	heads map[vertexID]*weight,
+	heads edgeHeadSet,
 	now time.Time,
 	fn func(tailProjected string, tail S, headProjected string, head S, weight float32, expiration time.Time) bool,
 ) bool {
@@ -268,8 +268,8 @@ func (c *GraphCache[S, T]) scanTailHeadsFallbackView(
 		head S
 		w    *weight
 	}
-	entries := make([]headEntry, 0, len(heads))
-	for headID, w := range heads {
+	entries := make([]headEntry, 0, heads.count())
+	for headID, w := range heads.all {
 		head, ok := c.edges.resolveID(headID)
 		if !ok {
 			continue

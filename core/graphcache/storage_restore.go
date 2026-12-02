@@ -371,12 +371,7 @@ func (c *GraphCache[S, T]) restoreLegacyStorageEdges(ctx context.Context, recove
 
 func (c *GraphCache[S, T]) installRecoveredBucket(key graphstore.EdgeKey[S], bucket *weight) {
 	tail, head, canonical := c.dict.internPair(key.Tail, key.Head)
-	heads := c.edges.tf[tail]
-	if heads == nil {
-		heads = make(map[vertexID]*weight)
-		c.edges.tf[tail] = heads
-	}
-	heads[head] = bucket
+	c.edges.insertBucketLocked(tail, head, bucket)
 	c.edges.edgeCount++
 	c.edges.noteIncomingEdgeLocked(head)
 	c.onEdgeAddedLocked(true, tail, head, canonical.Head)

@@ -176,9 +176,7 @@ func (c *GraphCache[S, T]) GetEdgeDetails(keys []EdgeKey[S]) []EdgeDetail {
 		entry := edgeReadBucket[S]{key: key}
 		if tailID, headID, ok := c.edges.lookupIDs(key.Tail, key.Head); ok {
 			c.edges.mu.RLock()
-			if heads := c.edges.tf[tailID]; heads != nil {
-				entry.weight = heads[headID]
-			}
+			entry.weight = c.edges.tf[tailID].get(headID)
 			c.edges.mu.RUnlock()
 			if entry.weight != nil {
 				entry.tailID, entry.headID = tailID, headID

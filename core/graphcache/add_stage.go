@@ -201,7 +201,7 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 	for _, plan := range s.plans {
 		if plan.before != nil {
 			c.edges.mu.Lock()
-			c.edges.tf[plan.tailID][plan.headID] = plan.after
+			c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.after)
 			c.edges.mu.Unlock()
 			continue
 		}
@@ -218,16 +218,11 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 		}
 		s.captureIncomingBefore(plan.headID)
 		c.edges.mu.Lock()
-		heads := c.edges.tf[plan.tailID]
-		if heads == nil {
-			heads = make(map[vertexID]*weight)
-			c.edges.tf[plan.tailID] = heads
-		}
-		if heads[plan.headID] != nil {
+		if c.edges.tf[plan.tailID].get(plan.headID) != nil {
 			c.edges.mu.Unlock()
 			panic("graphcache: staged Add edge bucket drift")
 		}
-		heads[plan.headID] = plan.after
+		c.edges.insertBucketLocked(plan.tailID, plan.headID, plan.after)
 		c.edges.noteIncomingEdgeLocked(plan.headID)
 		c.edges.edgeCount++
 		c.edges.mu.Unlock()
@@ -273,20 +268,15 @@ func (s *stagedEdgeAdd[S, T]) rollbackEdgesLocked() {
 	c.edges.mu.Lock()
 	for _, plan := range s.plans {
 		if plan.before != nil {
-			if heads := c.edges.tf[plan.tailID]; heads != nil {
-				heads[plan.headID] = plan.before
+			if c.edges.tf[plan.tailID].count() != 0 {
+				c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.before)
 			}
 			continue
 		}
 		if !plan.created {
 			continue
 		}
-		if heads := c.edges.tf[plan.tailID]; heads != nil {
-			delete(heads, plan.headID)
-			if len(heads) == 0 {
-				delete(c.edges.tf, plan.tailID)
-			}
-		}
+		c.edges.removeBucketLocked(plan.tailID, plan.headID)
 	}
 	for headID, before := range s.dfBefore {
 		if before.set {

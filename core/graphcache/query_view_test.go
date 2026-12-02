@@ -220,7 +220,7 @@ func TestQueryViewSharedStatisticsAfterMaintenanceAndRestore(t *testing.T) {
 		df := make(map[vertexID]int)
 		edges := 0
 		for _, heads := range c.edges.tf {
-			for head := range heads {
+			for head := range heads.all {
 				edges++
 				df[head]++
 			}
