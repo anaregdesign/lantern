@@ -131,7 +131,7 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 		}
 		return rows.HasVertexAt(cut.Rows(), key, now)
 	}
-	edges := rows.FoldedEdges(ctx, cut.Rows(), prefix, now)
+	edges := rows.OrderedFoldedEdges(ctx, cut.Rows(), prefix, now)
 	if scope != nil {
 		reader := graphRead{cut: cut, rows: rows, now: now, scope: scope}
 		edges = reader.scopedEdges(ctx, prefix, prefix, "", "")

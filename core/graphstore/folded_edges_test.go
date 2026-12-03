@@ -91,3 +91,61 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 		t.Fatalf("unowned source error = %v", scanErr)
 	}
 }
+
+func TestOrderedFoldedEdgesRequiresSourceOrderOnlyForMatchingSources(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "matching", Head: "endpoint"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		return putResetForTest(rows, writer, gen, key, Edge{}, Source{Weight: 1})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	read := func() GenerationRows {
+		t.Helper()
+		cut, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cut.Close() })
+		return cut.Rows()
+	}
+	before := read()
+	for row, err := range rows.OrderedFoldedEdges(ctx, before, "none", time.Time{}) {
+		t.Fatalf("empty prefix returned %+v, %v", row, err)
+	}
+	checkUnmarked := func() {
+		t.Helper()
+		var got error
+		for _, err := range rows.OrderedFoldedEdges(ctx, before, "match", time.Time{}) {
+			got = err
+			break
+		}
+		if !errors.Is(got, ErrInvalidRow) {
+			t.Fatalf("unmarked Fold error = %v", got)
+		}
+	}
+	checkUnmarked()
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	var found int
+	for row, err := range rows.OrderedFoldedEdges(ctx, read(), "match", time.Time{}) {
+		if err != nil || row.Key != key || row.Detail.Weight != 1 {
+			t.Fatalf("certified edge = %+v, %v", row, err)
+		}
+		found++
+	}
+	if found != 1 {
+		t.Fatalf("certified fold returned %d edges", found)
+	}
+	checkUnmarked()
+}
