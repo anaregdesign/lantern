@@ -392,8 +392,8 @@ func TestTarpGraphSnapshotDiscardsPreparedGenerationOnAuthorityLoss(t *testing.T
 		t.Fatal(err)
 	}
 	defer next.Abort()
-	if next.ID() != before.Generation+2 {
-		t.Fatalf("next generation = %d, want durable reservation then abort of the earlier stage", next.ID())
+	if next.ID() != before.Generation+3 {
+		t.Fatalf("next generation = %d, want an Edge replay scratch and aborted staged generation", next.ID())
 	}
 }
 

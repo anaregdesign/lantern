@@ -720,29 +720,55 @@ func TestStoredEdgePrefixDeleteCapsCandidatesBeforeCausalFiltering(t *testing.T)
 		t.Fatal(err)
 	}
 	cut := rt.clock.Now()
-	if _, err := svc.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{{Tail: "tail", Head: "a", Weight: 1}}}); err != nil {
-		t.Fatal(err)
+	// The newer writes come from a peer so the reserved Delete stamp stays
+	// above the acknowledged local origin frontier.
+	peer := hlc.NodeID{7}
+	put := &pb.Mutation{
+		Origin: peer[:], Seq: 1, Hlc: newHLC(cut.WallNs+1, peer),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{
+			Edge: &pb.Edge{Tail: "tail", Head: "a", Weight: 1},
+		}}},
+	}
+	if err := svc.ApplyMutation(ctx, put); err != nil {
+		t.Fatalf("newer peer Put = %v", err)
 	}
 	id := graphcache.ContribID{1}
-	if _, err := svc.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{{Tail: "tail", Head: "head", Weight: 3}}, ContribIds: [][]byte{id[:]}}); err != nil {
-		t.Fatal(err)
+	add := &pb.Mutation{
+		Origin: peer[:], Seq: 2, Hlc: newHLC(cut.WallNs+2, peer),
+		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 3}, ContribId: id[:],
+		}}},
+	}
+	if err := svc.ApplyMutation(ctx, add); err != nil || svc.LocalSeq(peer) != add.Seq {
+		t.Fatalf("newer peer Add = %v, seq %d", err, svc.LocalSeq(peer))
 	}
 	apply := func(limit uint32) (int, error) {
 		svc.replicationCutMu.Lock()
 		defer svc.replicationCutMu.Unlock()
+		if err := svc.prepareLocalMutationLocked(); err != nil {
+			return 0, err
+		}
 		return svc.commitStoredEdgePrefixDelete(ctx, rt.graph, &pb.DeleteEdgesByPrefixRequest{TailPrefix: "tail"}, limit, cut, time.Now().Add(time.Hour))
 	}
 	origin := rt.clock.NodeID()
 	seq := svc.LocalSeq(origin)
+	walSeq, _ := rt.log.LastSeq()
 	// The first live key was put after the delete stamp. Do not skip it to
 	// fill the limit, allocate an origin sequence or publish an empty WAL.
 	if deleted, err := apply(1); err != nil || deleted != 0 || svc.LocalSeq(origin) != seq {
 		t.Fatalf("superseded candidate: deleted=%d seq=%d err=%v", deleted, svc.LocalSeq(origin), err)
 	}
+	if got, _ := rt.log.LastSeq(); got != walSeq {
+		t.Fatalf("WAL advanced after superseded candidate: seq=%d, want %d", got, walSeq)
+	}
 	if deleted, err := apply(2); err != nil || deleted != 1 {
 		t.Fatalf("staged prefix Delete = %d, %v", deleted, err)
 	}
-	victims := latestPrefixMutation(t, rt.log).GetOp().GetDeleteEdges().GetEdges()
+	mutation := latestPrefixMutation(t, rt.log)
+	if got := hlcFromProto(mutation.GetHlc()); !got.Equal(cut) || mutation.GetSeq() != seq+1 {
+		t.Fatalf("prefix Delete WAL stamp=%v seq=%d, want %v and %d", got, mutation.GetSeq(), cut, seq+1)
+	}
+	victims := mutation.GetOp().GetDeleteEdges().GetEdges()
 	if len(victims) != 1 || victims[0].Tail != "tail" || victims[0].Head != "head" {
 		t.Fatalf("accepted WAL victims = %v", victims)
 	}

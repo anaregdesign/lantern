@@ -3231,17 +3231,11 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 					if err := receiver.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), hlcFromProto(header.GetCutoffHlc())); err != nil {
 						t.Fatal(err)
 					}
-					// This also proves the staged cut can take the changed-Graph
-					// reuse route immediately before asking it to select.
-					prepared, err := receiver.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if prepared.projection.method != snapshotProjectionEdgeFold || prepared.projection.candidate != nil {
-						t.Fatal("refusal fixture is not a changed-Graph reuse cut")
-					}
 					if err := finish(true); !reachedSelector || !errors.Is(err, revoked) {
 						t.Fatalf("final selector refusal = %t/%v", reachedSelector, err)
+					}
+					if initial.graph != nil {
+						t.Fatal("selector refusal allocated a detached Graph")
 					}
 				}()
 				if receiver.LocalSeq(winnerID) != 0 || receiver.publicationFaultCount != 1 {
@@ -3614,14 +3608,11 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 					if err := receiver.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), hlcFromProto(header.GetCutoffHlc())); err != nil {
 						t.Fatal(err)
 					}
-					prepared, err := receiver.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial)
-					if err != nil || prepared.projection.method != snapshotProjectionEdgeInsertion || prepared.projection.candidate == nil ||
-						prepared.projection.candidate.EdgeCount() != 0 ||
-						(prepared.projection.appends != nil) != tc.mixed || (prepared.projection.sparseEdgeInsertion != nil) != tc.sparse {
-						t.Fatalf("selector refusal fixture did not prepare the bounded topology lane: %v", err)
-					}
 					if err := finish(true); !selector || !errors.Is(err, denied) {
 						t.Fatalf("final selector refusal = %t/%v", selector, err)
+					}
+					if initial.graph != nil {
+						t.Fatal("selector refusal allocated a detached Graph")
 					}
 				}()
 				if receiver.publicationFaultCount != 1 || !receiver.SnapshotRepairRequired() {
@@ -3913,12 +3904,6 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				}
 				if err := receiver.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), hlcFromProto(header.GetCutoffHlc())); err != nil {
 					t.Fatal(err)
-				}
-				if mode == "selector refusal" {
-					prepared, err := receiver.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial)
-					if err != nil || prepared.projection.method != snapshotProjectionEdgeFold || prepared.projection.candidate != nil {
-						t.Fatalf("refusal fixture did not prepare reset reuse: %v", err)
-					}
 				}
 				if err := finish(true); !selector || !errors.Is(err, denied) || !receiver.SnapshotRepairRequired() {
 					t.Fatalf("Reset selector = %t/%v", selector, err)
@@ -4630,12 +4615,11 @@ func TestTarpSparseGraphOnlySnapshotReusesPermanentPayloads(t *testing.T) {
 					if err := receiver.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), hlcFromProto(header.GetCutoffHlc())); err != nil {
 						t.Fatal(err)
 					}
-					prepared, err := receiver.prepareStagedTarpGraphSnapshot(ctx, initial.target, initial)
-					if err != nil || prepared.projection.method != snapshotProjectionVertexReplacement {
-						t.Fatalf("selector case did not prepare permanent replacement: %v", err)
-					}
 					if err := finish(true); !errors.Is(err, denied) {
 						t.Fatalf("selector refusal = %v", err)
+					}
+					if initial.graph != nil {
+						t.Fatal("selector refusal allocated a detached Graph")
 					}
 				}()
 				if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
