@@ -90,16 +90,12 @@ func stageStoredEdgeResetRows[S comparable, T any](
 }
 
 type ownedEdgeResetCut struct {
-	present   bool
-	header    graphstore.Edge
-	reset     storedResetSource
-	barrier   hlc.Timestamp
-	tombstone tombstoneEntry
+	edgeCausalPreimage
+	reset storedResetSource
 }
 
 func (c ownedEdgeResetCut) equal(other ownedEdgeResetCut) bool {
-	return c.present == other.present && c.header == other.header && c.reset.equal(other.reset) && c.barrier == other.barrier &&
-		c.tombstone.ts == other.tombstone.ts && c.tombstone.expiration.Equal(other.tombstone.expiration)
+	return c.edgeCausalPreimage.equal(other.edgeCausalPreimage) && c.reset.equal(other.reset)
 }
 
 // StoredEdgeResetOwner records the committed preimage of one accepted reset.
@@ -155,8 +151,7 @@ func prepareStoredEdgeResetOwner[S comparable, T any](
 	if err != nil || !before.present {
 		return nil, err
 	}
-	state := causalState{watermark: before.header.HLC, hasWatermark: true, barrier: before.barrier, tombstone: before.tombstone}
-	if state.transition(op, reset.dropThrough, applicationTime) == supersededWrite {
+	if before.state().transition(op, reset.dropThrough, applicationTime) == supersededWrite {
 		return nil, nil
 	}
 	owner.before, owner.after = before, before
@@ -219,20 +214,18 @@ func (o *StoredEdgeResetOwner[S, T]) readCut(ctx context.Context, view *graphsto
 		return cut, graphstore.ErrGenerationChanged
 	}
 	rows := o.store.rows
-	header, found, err := rows.GetEdge(view.Snapshot, view.Generation, o.key)
+	before, err := readStoredEdgeCausalPreimage(ctx, rows, view, o.key)
 	if err != nil {
 		return cut, err
 	}
-	cut.present, cut.header = found, header
-	if found {
+	cut.edgeCausalPreimage = before
+	if cut.present {
 		cut.reset.row, cut.reset.present, err = rows.GetSource(view.Snapshot, view.Generation, o.key, graphstore.SourceID{})
 		if err != nil {
 			return cut, err
 		}
 	}
-	state, err := readStoredEdgeCausalState(ctx, rows, view, o.key, header)
-	cut.barrier, cut.tombstone = state.barrier, state.tombstone
-	return cut, err
+	return cut, nil
 }
 
 func (o *StoredEdgeResetOwner[S, T]) verifiedCut(ctx context.Context, view *graphstore.ReadView) (ownedEdgeResetCut, error) {
@@ -284,17 +277,8 @@ func (o *StoredEdgeResetOwner[S, T]) StoreRows(
 		if err := stageStoredEdgeResetRows(ctx, rows, view, batch, o.key, current.header, current.reset, o.effect); err != nil {
 			return err
 		}
-		key := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: o.key.Tail, Head: o.key.Head}
-		if current.barrier != o.after.barrier {
-			if err := storeFloor(rows, batch, generation, key, tombstoneEntry{ts: o.after.barrier}); err != nil {
-				return err
-			}
-		}
-		key.Kind = graphstore.EdgeTombstone
-		if current.tombstone.ts != o.after.tombstone.ts || !current.tombstone.expiration.Equal(o.after.tombstone.expiration) {
-			return storeFloor(rows, batch, generation, key, o.after.tombstone)
-		}
-		return nil
+		overlay := edgeCausalOverlay{before: current.edgeCausalPreimage, after: o.after.edgeCausalPreimage}
+		return stageEdgeCausalFloors(rows, batch, generation, o.key, overlay)
 	})
 }
 
@@ -533,24 +517,16 @@ func (c *GraphCache[S, T]) storedEdgeResetView() (*graphstore.ReadView, error) {
 }
 
 type plannedStoredEdgeReset[S comparable, T any] struct {
-	key      EdgeKey[S]
-	bucket   *weight
-	reader   *pendingStoredEdgeReader[S, T]
-	summary  graph.EdgeSummary
-	op       causalWrite
-	effect   causalEffect
-	stamp    hlc.Timestamp
-	deadline time.Time
+	key     EdgeKey[S]
+	bucket  *weight
+	reader  *pendingStoredEdgeReader[S, T]
+	summary graph.EdgeSummary
+	effect  causalEffect
 }
 
 func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
 	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], reset storedReset, op causalWrite, now, deadline time.Time,
 ) (plan plannedStoredEdgeReset[S, T], err error) {
-	state := c.edgeCausalStateLocked(key.Tail, key.Head)
-	effect := state.transition(op, reset.dropThrough, now)
-	if effect == supersededWrite || !state.watermark.Less(reset.dropThrough) {
-		return plan, nil
-	}
 	bucket := c.edges.bucket(key.Tail, key.Head)
 	if bucket == nil {
 		return plan, nil
@@ -562,6 +538,11 @@ func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
 	}
 	physicalKey := graphstore.EdgeKey[S](key)
 	header := graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}
+	before := c.appliedEdgeCausalPreimageLocked(key, header, true)
+	effect := before.state().transition(op, reset.dropThrough, now)
+	if effect == supersededWrite || !header.HLC.Less(reset.dropThrough) {
+		return plan, nil
+	}
 	var pending *pendingStoredEdgeReader[S, T]
 	switch reader := bucket.reader.(type) {
 	case *pendingStoredEdgeReader[S, T]:
@@ -593,13 +574,12 @@ func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
 			return plan, nil
 		}
 	}
-	reader, summary, err := pending.planOverlappingReset(ctx, view, reset, state, op, now, deadline)
+	reader, summary, err := pending.planOverlappingReset(ctx, view, reset, before, op, now, deadline)
 	if err != nil && !errors.Is(err, ctx.Err()) {
 		err = c.storage.fence(err)
 	}
 	return plannedStoredEdgeReset[S, T]{
-		key: key, bucket: bucket, reader: reader, summary: summary,
-		op: op, effect: effect, stamp: reset.dropThrough, deadline: deadline,
+		key: key, bucket: bucket, reader: reader, summary: summary, effect: effect,
 	}, err
 }
 
@@ -613,31 +593,21 @@ func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[
 	}
 	bucket.changes[graphstore.SourceID{}] = sourceChange{source: next.reset.after.reset.row, deleted: !next.reset.effect.replacement.present}
 	bucket.fold, bucket.storedSummaryInvalid = plan.summary, false
-	before, after := bucket.lastHLC, next.reset.after.header.HLC
-	bucket.lastHLC = after
+	bucket.lastHLC = next.reset.after.header.HLC
 	for _, row := range next.sources {
 		row.owner.isolated.Store(true)
 	}
 	bucket.mu.Unlock()
-	c.updateEdgeWatermarkUsageLocked(plan.key, before, after)
-	if plan.op == barrierWrite {
-		c.recordEdgeCausalBarrierLocked(plan.key.Tail, plan.key.Head, plan.stamp)
-	} else {
-		c.clearEdgeCausalBarrierLocked(plan.key.Tail, plan.key.Head)
-	}
-	if plan.op == deleteWrite {
-		c.setEdgeTombstoneLocked(plan.key.Tail, plan.key.Head, plan.stamp, plan.deadline)
-	} else {
-		c.clearEdgeTombstoneLocked(plan.key.Tail, plan.key.Head)
-	}
 	if next.reset.effect.removeHeader {
 		c.storage.retainDetachedReset(next.base.key, bucket)
-		c.deleteEdgeLocked(plan.key.Tail, plan.key.Head)
+		c.removeEdgeBucketLocked(plan.key.Tail, plan.key.Head)
 	}
+	overlay := edgeCausalOverlay{before: next.reset.before.edgeCausalPreimage, after: next.reset.after.edgeCausalPreimage}
+	c.applyEdgeCausalOverlayLocked(plan.key, overlay)
 }
 
 func (r *pendingStoredEdgeReader[S, T]) planOverlappingReset(
-	ctx context.Context, view *graphstore.ReadView, reset storedReset, state causalState, op causalWrite, now, deadline time.Time,
+	ctx context.Context, view *graphstore.ReadView, reset storedReset, applied edgeCausalPreimage, op causalWrite, now, deadline time.Time,
 ) (*pendingStoredEdgeReader[S, T], graph.EdgeSummary, error) {
 	var summary graph.EdgeSummary
 	if view.Lineage() != r.lineage {
@@ -648,8 +618,7 @@ func (r *pendingStoredEdgeReader[S, T]) planOverlappingReset(
 		return nil, summary, err
 	}
 	before := owner.before
-	if before.equal(owner.after) || before.header != r.header || before.barrier != state.barrier || before.tombstone.ts != state.tombstone.ts ||
-		!before.tombstone.expiration.Equal(state.tombstone.expiration) {
+	if before.equal(owner.after) || !before.edgeCausalPreimage.equal(applied) {
 		return nil, summary, nil
 	}
 	rows := r.base.store.rows
