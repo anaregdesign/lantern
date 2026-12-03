@@ -128,6 +128,27 @@ func (c *GraphCache[S, T]) vertexTombstoneDeadlineLocked(key S) (time.Time, bool
 	return marker.expiration, present
 }
 
+// An already admitted implicit endpoint owner needs absence on its borrowed
+// writer cut. The applied edit takes precedence; settled D4 membership on a
+// certified cut comes from the durable row. The legacy and normalization
+// paths still have a separate applied membership projection.
+func (c *GraphCache[S, T]) hasAppliedVertexTombstoneOnCutLocked(ctx context.Context, view *graphstore.ReadView, key S) (bool, error) {
+	if c.readsSettledVertexTombstones() && !c.storage.recoveryExpired {
+		if edit, changed := c.vertexTombstoneEdits[key]; changed {
+			return edit.ts != (hlc.Timestamp{}), nil
+		}
+		floor, certified, err := c.storage.rows.CertifiedVertexTombstone(ctx, view.Rows(), key)
+		if err != nil {
+			return false, c.onlineStorageError(ctx, err)
+		}
+		if certified {
+			return floor.HLC != (hlc.Timestamp{}), nil
+		}
+	}
+	_, present := c.vertexTombstoneDeadlineLocked(key)
+	return present, nil
+}
+
 func (c *GraphCache[S, T]) vertexTombstoneCountLocked() int {
 	if c.vertexDeadlinesOwnMembership {
 		return c.vertexTombstoneDeadlines.Len()

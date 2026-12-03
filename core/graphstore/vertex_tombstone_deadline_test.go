@@ -64,6 +64,9 @@ func TestVertexTombstoneDeadlinesBuildPublishAndReclaim(t *testing.T) {
 		}
 	}
 	assertOldest(legacy, time.Time{}, false)
+	if floor, certified, err := rows.CertifiedVertexTombstone(ctx, legacy.Rows(), a.Key); err != nil || certified || floor != (Floor{}) {
+		t.Fatalf("unmarked cut certified a physical floor: %+v/%t/%v", floor, certified, err)
+	}
 	pinned, err := db.Read()
 	if err != nil {
 		t.Fatal(err)
@@ -89,6 +92,9 @@ func TestVertexTombstoneDeadlinesBuildPublishAndReclaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertOldest(pinned, first, true)
+	if floor, certified, err := rows.CertifiedVertexTombstone(ctx, pinned.Rows(), a.Key); err != nil || !certified || floor.HLC != stamp || !floor.Expiration.Equal(first) {
+		t.Fatalf("old active cut changed its exact floor after renewal: %+v/%t/%v", floor, certified, err)
+	}
 	assertCurrent(second)
 	if _, effects, err := rows.ReclaimExpiredChunk(ctx, db, second, plan); err != nil || len(effects.Floors) != 0 {
 		t.Fatalf("stale candidate reclaimed a renewed row: %v/%v", effects.Floors, err)
@@ -180,8 +186,30 @@ func TestVertexTombstoneDeadlinesRejectCorruptGenerationOrReopen(t *testing.T) {
 			if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
 				t.Fatal(err)
 			}
+			if err := target.InspectBase(ctx, func(active *ReadView, hidden GenerationRows) error {
+				if _, certified, err := rows.CertifiedVertexTombstone(ctx, active.Rows(), key.Key); err != nil || certified {
+					t.Fatalf("hidden build certified the unmarked active cut: %t/%v", certified, err)
+				}
+				got, certified, err := rows.CertifiedVertexTombstone(ctx, hidden, key.Key)
+				if err != nil || !certified || got.HLC != floor.HLC || !got.Expiration.Equal(floor.Expiration) {
+					t.Fatalf("hidden exact floor = %+v/%t/%v", got, certified, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			if err := target.Apply(corrupt); err != nil {
 				t.Fatal(err)
+			}
+			if mode == "missing" {
+				if err := target.InspectBase(ctx, func(_ *ReadView, hidden GenerationRows) error {
+					if _, certified, err := rows.CertifiedVertexTombstone(ctx, hidden, key.Key); !errors.Is(err, ErrInvalidRow) || !certified {
+						t.Fatalf("point lookup accepted a missing companion: %t/%v", certified, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := target.Publish(ctx, nil); !errors.Is(err, ErrInvalidRow) || db.CommittedRevision() != 0 {
 				t.Fatalf("corrupt selector = %v at revision %d", err, db.CommittedRevision())

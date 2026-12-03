@@ -634,9 +634,14 @@ func (o *StoredEdgeAddOwner[S, T]) storeImplicitEndpoints(
 			return err
 		}
 		_, expiry, applied, cold := o.cache.vertices.PeekResident(key)
-		_, tombstone := o.cache.vertexTombstoneDeadlineLocked(key)
-		if !applied || cold || !expiry.Equal(deadline) || o.cache.vertexHLC[key] != (hlc.Timestamp{}) ||
-			tombstone {
+		if !applied || cold || !expiry.Equal(deadline) || o.cache.vertexHLC[key] != (hlc.Timestamp{}) {
+			return errStoredEdgeAddNeedsOwner
+		}
+		tombstone, err := o.cache.hasAppliedVertexTombstoneOnCutLocked(ctx, view, key)
+		if err != nil {
+			return err
+		}
+		if tombstone {
 			return errStoredEdgeAddNeedsOwner
 		}
 		floor, err := o.cache.appliedVertexBarrierFromCutLocked(view, key)

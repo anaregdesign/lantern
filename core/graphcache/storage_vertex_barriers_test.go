@@ -522,22 +522,34 @@ func TestServingVertexTombstoneAcknowledgesOnlyExactDeadline(t *testing.T) {
 }
 
 func TestServingSettledVertexPreimageRejectsUnexpectedDurableD4(t *testing.T) {
-	ctx := t.Context()
-	stamp := hlc.Timestamp{WallNs: 1}
-	// The committed planner already reads both floor families on its cut.
-	// A raw D4 cannot stand in for missing acknowledged membership.
-	graph, db, rows := newServingVertexBarrierTest(t, testVertexBarrierKey("affected"), stamp)
-	floor := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "affected"}
-	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-		return rows.PutFloor(w, g, floor, graphstore.Floor{HLC: stamp, Expiration: time.Now().Add(time.Hour)})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	outcomes, err := graph.PutVerticesFromCommittedCut(ctx, []VertexItem[string, string]{
-		{Key: floor.Key, Value: "unowned"},
-	}, hlc.Timestamp{WallNs: 2}, false, nil)
-	if !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) ||
-		graph.vertexTombstoneEdits != nil || len(outcomes) != 1 || outcomes[0] != 0 {
-		t.Fatalf("unexpected durable D4 was treated as applied absence: outcomes=%v, err=%v, fault=%v", outcomes, err, graph.StorageError())
+	for _, profile := range []struct {
+		name      string
+		certified bool
+	}{{name: "primary scan"}, {name: "certified deadline", certified: true}} {
+		t.Run(profile.name, func(t *testing.T) {
+			ctx := t.Context()
+			stamp := hlc.Timestamp{WallNs: 1}
+			// A physical D4 cannot stand in for missing applied ownership, even
+			// when the primary and deadline index agree on the committed cut.
+			graph, db, rows := newServingVertexBarrierTest(t, testVertexBarrierKey("affected"), stamp)
+			if profile.certified {
+				if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			floor := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "affected"}
+			if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return rows.PutFloor(w, g, floor, graphstore.Floor{HLC: stamp, Expiration: time.Now().Add(time.Hour)})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			outcomes, err := graph.PutVerticesFromCommittedCut(ctx, []VertexItem[string, string]{
+				{Key: floor.Key, Value: "unowned"},
+			}, hlc.Timestamp{WallNs: 2}, false, nil)
+			if !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) ||
+				graph.vertexTombstoneEdits != nil || len(outcomes) != 1 || outcomes[0] != 0 {
+				t.Fatalf("unexpected durable D4 was treated as applied absence: outcomes=%v, err=%v, fault=%v", outcomes, err, graph.StorageError())
+			}
+		})
 	}
 }

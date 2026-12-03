@@ -877,3 +877,125 @@ func TestStoredEdgeAddOwnerRepairsExpiredSourcesIndependently(t *testing.T) {
 		})
 	}
 }
+
+func TestStoredEdgeAddOwnerChecksCertifiedImplicitEndpointD4(t *testing.T) {
+	ctx := t.Context()
+	node := hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, t.TempDir(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "implicit", Head: "existing"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}), rows.MarkSourceOrder(w, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0).UTC()
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	c.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error { return c.RestoreStorageForServing(ctx, rows, view) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
+	item := EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{1}, Weight: 2, Expiration: now.Add(time.Hour)}
+	stage, err := c.TryStoredEdgeAppend(ctx, []EdgeItem[string]{item}, stamp, nil)
+	if err != nil || stage == nil {
+		t.Fatalf("Add stage = %v/%v", stage, err)
+	}
+	defer stage.Abort()
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}}
+	rejected := errors.New("definite first WAL rejection")
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		if err := stage.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+			return err
+		}
+		return rejected
+	}); !errors.Is(err, rejected) {
+		t.Fatal(err)
+	}
+	if err := stage.RetainStoredEdgeAppend(true); err != nil {
+		t.Fatal(err)
+	}
+	owner := stage.StoredEdgeAddOwner()
+	if owner == nil || len(owner.endpoints) != 1 || owner.endpoints[key.Tail].IsZero() {
+		t.Fatalf("rejected Add did not retain original implicit endpoint: %+v", owner)
+	}
+	stage.Commit()
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	publish := func() error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return owner.StoreRows(ctx, rows, snap, w, gen, keys)
+		})
+	}
+	// Applied-owned pending effects still override the settled physical cut.
+	c.vertexTombstoneEdits = map[string]tombstoneEntry{key.Tail: {ts: stamp, expiration: now.Add(time.Hour)}}
+	if err := publish(); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		t.Fatalf("pending D4 publication = %v", err)
+	}
+	c.vertexTombstoneEdits = nil
+	floorKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key.Tail}
+	floor := graphstore.Floor{HLC: stamp, Expiration: now.Add(-time.Second)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.PutFloor(w, gen, floorKey, floor)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if c.vertexTombstoneDeadlines.Len() != 0 {
+		t.Fatal("fixture unexpectedly populated the applied mirror")
+	}
+	if err := publish(); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		t.Fatalf("publication with elapsed but physically retained D4 = %v", err)
+	}
+	checkAbsent := func(view *graphstore.ReadView) error {
+		if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, key.Tail); err != nil || found {
+			t.Fatalf("unpublished implicit endpoint = %t/%v", found, err)
+		}
+		if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || found {
+			t.Fatalf("unpublished Edge = %t/%v", found, err)
+		}
+		return nil
+	}
+	if err := db.WithReadView(checkAbsent); err != nil {
+		t.Fatal(err)
+	}
+	if present, err := c.hasAppliedVertexTombstoneOnCutLocked(ctx, old, key.Tail); err != nil || present {
+		t.Fatalf("old cut acquired the new D4: %t/%v", present, err)
+	}
+	if err := rows.ReclaimExpired(ctx, db, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(); err != nil {
+		t.Fatalf("original Add could not repair after D4 reclamation: %v", err)
+	}
+	owner.StoragePublished()
+	if err := checkAbsent(old); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if got, found, err := rows.GetVertex(view.Snapshot, view.Generation, key.Tail); err != nil || !found || !got.Expiration.Equal(owner.endpoints[key.Tail]) {
+			t.Fatalf("published implicit endpoint = %+v/%t/%v", got, found, err)
+		}
+		if source, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: item.ContribID}); err != nil || !found || source.Weight != item.Weight || source.HLC != stamp {
+			t.Fatalf("published Source = %+v/%t/%v", source, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

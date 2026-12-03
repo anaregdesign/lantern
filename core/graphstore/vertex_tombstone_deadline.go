@@ -47,6 +47,47 @@ func vertexDeadlineReady(ctx context.Context, snap *tarp.Snapshot, gen uint64) (
 	}
 }
 
+// CertifiedVertexTombstone reads a physical D4 and verifies its companion on
+// the same borrowed cut. On an unmarked cut it reports certified=false and
+// leaves legacy membership to the caller. A zero Floor on a certified cut
+// means no physical tombstone. An elapsed row remains present until reclaimed.
+func (r *Rows[K, V]) CertifiedVertexTombstone(ctx context.Context, cut GenerationRows, key K) (Floor, bool, error) {
+	if cut.generationCut == nil || cut.snapshot == nil {
+		return Floor{}, false, ErrGenerationChanged
+	}
+	ready, err := vertexDeadlineReady(ctx, cut.snapshot, cut.generation)
+	if err != nil || !ready {
+		return Floor{}, false, err
+	}
+	primary, err := r.floorKey(cut.generation, FloorKey[K]{Kind: VertexTombstone, Key: key})
+	if err != nil {
+		return Floor{}, true, err
+	}
+	value, err := cut.snapshot.GetContext(ctx, primary)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return Floor{}, true, nil
+	}
+	if err != nil {
+		return Floor{}, true, err
+	}
+	floor, err := decodeFloor(VertexTombstone, value)
+	if err != nil {
+		return Floor{}, true, err
+	}
+	if err := checkVertexDeadlineCompanion(ctx, cut.snapshot, cut.generation, primary, floor.Expiration); err != nil {
+		return Floor{}, true, err
+	}
+	return floor, true, nil
+}
+
+func checkVertexDeadlineCompanion(ctx context.Context, snap *tarp.Snapshot, gen uint64, primary []byte, deadline time.Time) error {
+	value, err := snap.GetContext(ctx, vertexDeadlineKey(gen, primary, deadline))
+	if errors.Is(err, tarp.ErrNotFound) || err == nil && len(value) != 0 {
+		return fmt.Errorf("%w: Vertex tombstone has no exact deadline row", ErrInvalidRow)
+	}
+	return err
+}
+
 // readVertexDeadline returns the exact primary row for a projected deadline.
 // The primary still owns the HLC and all causality and retention semantics.
 func readVertexDeadline(ctx context.Context, snap *tarp.Snapshot, gen uint64, projected tarp.Entry) (tarp.Entry, time.Time, error) {
@@ -172,11 +213,7 @@ func verifyVertexDeadlines(ctx context.Context, snap *tarp.Snapshot, gen uint64,
 		if err != nil {
 			return err
 		}
-		value, err := snap.GetContext(ctx, vertexDeadlineKey(gen, row.Key, floor.Expiration))
-		if errors.Is(err, tarp.ErrNotFound) || err == nil && len(value) != 0 {
-			return fmt.Errorf("%w: Vertex tombstone has no exact deadline row", ErrInvalidRow)
-		}
-		if err != nil {
+		if err := checkVertexDeadlineCompanion(ctx, snap, gen, row.Key, floor.Expiration); err != nil {
 			return err
 		}
 	}
