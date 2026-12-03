@@ -120,7 +120,7 @@ func TestSubscribeResumeCursorCancellationReleasesBorrowedOriginCut(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer old.Close()
+		defer func() { _ = old.Close() }()
 		check(t)
 		if got := runtime.GraphStore().StorageObservation().GraphReadViews; got != 1 {
 			t.Fatalf("only the independent read view should remain pinned, got %d", got)
