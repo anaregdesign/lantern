@@ -726,13 +726,14 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 // rows. Startup excludes elapsed rows before counting them and uses its own
 // expiry installer.
 func (c *GraphCache[S, T]) countOmittedVertexExpiryLocked(
-	ctx context.Context, effects []graphstore.VertexExpiryEffect[S],
+	ctx context.Context, snap *tarp.Snapshot, gen uint64, effects []graphstore.VertexExpiryEffect[S],
 ) (int, error) {
 	if !c.storage.readsOmittedVertexSlots() || c.storage.expectedGeneration != 0 ||
 		c.storage.recoveryExpired || c.storage.hasDetachedReset.Load() || c.hasPendingVertexAbsencesLocked() {
 		return 0, graphstore.ErrGenerationChanged
 	}
 	omitted := 0
+	var connected []graphstore.VertexExpiryEffect[S]
 	for _, effect := range effects {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -750,6 +751,9 @@ func (c *GraphCache[S, T]) countOmittedVertexExpiryLocked(
 			// The resident deletion accounts for this row.
 		case slot.kind == appliedVertexMissing && c.canOmitVertexDescriptorLocked(key, effect.Metadata.Expiration, c.storage.omitsFiniteIsolatedVertices):
 			omitted++
+		case slot.kind == appliedVertexMissing && !c.isolatedVertexLocked(key):
+			connected = append(connected, effect)
+			omitted++
 		default:
 			return 0, fmt.Errorf("%w: expired Vertex disagrees with applied membership", graphstore.ErrInvalidRow)
 		}
@@ -757,7 +761,34 @@ func (c *GraphCache[S, T]) countOmittedVertexExpiryLocked(
 	if omitted > c.storage.vertexCount-c.vertices.Count() {
 		return 0, fmt.Errorf("%w: expired omitted Vertices exceed the applied census", graphstore.ErrInvalidRow)
 	}
+	if len(connected) != 0 {
+		if err := c.checkConnectedVertexExpiryPreimagesLocked(ctx, snap, gen, connected); err != nil {
+			return 0, err
+		}
+	}
 	return omitted, nil
+}
+
+// An accepted protected peer Add can connect an omitted finite Vertex without
+// changing its rows. Before retiring that identity, verify the exact pair and
+// incidence on the writer cut that already proved the deadline is due.
+func (c *GraphCache[S, T]) checkConnectedVertexExpiryPreimagesLocked(ctx context.Context, snap *tarp.Snapshot, gen uint64, effects []graphstore.VertexExpiryEffect[S]) error {
+	return c.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+		for _, effect := range effects {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			before := storedVertexBefore{meta: effect.Metadata, present: true}
+			_, found, err := c.readOmittedVertexLocked(ctx, view, effect.Key, &before, true)
+			if errors.Is(err, ErrStoredVertexPutPreimage) || err == nil && !found {
+				return fmt.Errorf("%w: expired connected Vertex has no certified applied preimage", graphstore.ErrInvalidRow)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry[S], clean bool) {
@@ -861,7 +892,7 @@ func (c *GraphCache[S, T]) checkOnlineExpiryEffectsLocked(
 		return projection, err
 	}
 	if len(effects.Vertices) != 0 && c.storage.omitsFiniteIsolatedVertices {
-		omitted, err := c.countOmittedVertexExpiryLocked(ctx, effects.Vertices)
+		omitted, err := c.countOmittedVertexExpiryLocked(ctx, snap, gen, effects.Vertices)
 		if err != nil {
 			return projection, err
 		}

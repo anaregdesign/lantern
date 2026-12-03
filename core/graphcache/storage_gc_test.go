@@ -319,6 +319,155 @@ func TestOnlineStorageExpiryCountsOmittedFiniteVertices(t *testing.T) {
 	}
 }
 
+func TestOnlineStorageExpiryReclaimsFiniteVertexConnectedByPendingAdd(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	deadline := now.Add(time.Hour)
+	vertex := graphstore.Vertex[string]{Value: "finite endpoint", HLC: hlc.Timestamp{WallNs: 10}, Expiration: deadline}
+	anchor := EdgeKey[string]{Tail: "head", Head: "head"}
+	newEdge := EdgeKey[string]{Tail: "finite", Head: "head"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, "finite", vertex),
+			rows.PutVertex(w, gen, "head", graphstore.Vertex[string]{}),
+			putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string](anchor), graphstore.Edge{}, graphstore.Source{Weight: 1}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	restore := func(db *graphstore.DB) *GraphCache[string, string] {
+		t.Helper()
+		graph := NewGraphCacheWithStaging[string, string](0)
+		graph.RetainDanglingEdgeHistory()
+		graph.applicationClock = func() time.Time { return now }
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	graph := restore(db)
+	write := func(writer StorageRowWriter[string, string], key EdgeKey[string], injected error) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := writer.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true}); err != nil {
+				return err
+			}
+			return injected
+		})
+	}
+	retain := func(key EdgeKey[string], id byte, overPending bool) *StoredEdgeAddOwner[string, string] {
+		t.Helper()
+		items := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, ContribID: ContribID{id}, Weight: 3, NoEndpointCreation: true}}
+		stamp := hlc.Timestamp{WallNs: 20 + int64(id)}
+		var stage *EdgeAddTransaction[string, string]
+		var err error
+		if overPending {
+			stage, err = graph.TryStoredEdgeBatchAppendOverPending(ctx, items, stamp)
+		} else {
+			stage, err = graph.TryStoredEdgeAppend(ctx, items, stamp, nil)
+		}
+		if err != nil || stage == nil {
+			t.Fatalf("stage %v = %v/%v", key, stage, err)
+		}
+		defer stage.Abort()
+		refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject protected Add")}
+		if err := write(stage, key, refused); !errors.Is(err, refused) {
+			t.Fatalf("write %v = %v", key, err)
+		}
+		if err := stage.RetainStoredEdgeAppend(true); err != nil {
+			t.Fatal(err)
+		}
+		owner := stage.StoredEdgeAddOwner()
+		if owner == nil || !owner.PreservesEndpoints() || !owner.RequiresIsolatedStorage() {
+			t.Fatalf("stage %v has no protected Add owner", key)
+		}
+		stage.Commit()
+		return owner
+	}
+	first := retain(anchor, 1, false)
+	second := retain(newEdge, 2, true)
+	for _, repair := range []struct {
+		owner *StoredEdgeAddOwner[string, string]
+		key   EdgeKey[string]
+	}{{first, anchor}, {second, newEdge}} {
+		if err := write(repair.owner, repair.key, nil); err != nil {
+			t.Fatal(err)
+		}
+		repair.owner.StoragePublished()
+	}
+	if _, _, resident, _ := graph.vertices.PeekResident("finite"); resident || graph.VertexCount() != 2 {
+		t.Fatal("repaired protected Add did not leave the exact finite omission")
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	beforeCausal := graph.CausalMetadataStats()
+	maintenance := func(commit func() error) error { return commit() }
+	if vertices, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, deadline.Add(-time.Nanosecond)); err != nil || vertices != 0 {
+		t.Fatalf("early expiry = %d/%v", vertices, err)
+	}
+	if vertices, edges, dangling, err := graph.reclaimOnlineStorage(ctx, maintenance, deadline); err != nil || vertices != 1 || edges != 0 || dangling != 0 {
+		t.Fatalf("due connected expiry = %d/%d/%d/%v", vertices, edges, dangling, err)
+	}
+	if graph.VertexCount() != 1 || graph.EdgeCount() != 2 || graph.CausalMetadataStats() != beforeCausal || graph.StorageError() != nil {
+		t.Fatalf("applied expiry census = %d/%d/%+v/%v", graph.VertexCount(), graph.EdgeCount(), graph.CausalMetadataStats(), graph.StorageError())
+	}
+	if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, "finite"); err != nil || !found || !got.Expiration.Equal(deadline) || got.HLC != vertex.HLC || got.Value != vertex.Value {
+		t.Fatalf("old pinned Vertex = %+v/%t/%v", got, found, err)
+	}
+	if err := errors.Join(old.Close(), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := graphstore.OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.WithCommittedSnapshot(func(gen uint64, s *tarp.Snapshot) error {
+		if _, found, err := rows.GetVertex(s, gen, "finite"); found || err != nil {
+			t.Fatalf("reopened expired Vertex = %t/%v", found, err)
+		}
+		floor, found, err := rows.GetFloor(s, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "finite"})
+		if err != nil || !found || floor.HLC != vertex.HLC {
+			t.Fatalf("reopened D3 = %+v/%t/%v", floor, found, err)
+		}
+		mark, err := graphstore.VertexExpiryWatermark(ctx, s, gen)
+		if err != nil || !mark.Equal(deadline) {
+			t.Fatalf("reopened expiry watermark = %v/%v", mark, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if restarted := restore(reopened); restarted.VertexCount() != 1 || restarted.EdgeCount() != 2 || restarted.CausalMetadataStats() != beforeCausal {
+		t.Fatalf("restarted expiry census = %d/%d/%+v", restarted.VertexCount(), restarted.EdgeCount(), restarted.CausalMetadataStats())
+	}
+}
+
 func TestOnlineStorageGCRetiresIsolatedDescriptors(t *testing.T) {
 	for _, name := range []string{"permanent only", "including finite"} {
 		t.Run(name, func(t *testing.T) { testOnlineStorageGCIsolatedDescriptors(t, name == "including finite") })
