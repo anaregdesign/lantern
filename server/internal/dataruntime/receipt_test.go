@@ -29,6 +29,11 @@ func newActivatedReceiptServiceWithLimits(
 	config := durableRuntimeTestConfig(t.TempDir() + "/graph.db")
 	config.Receipt.MaxEntries = maxEntries
 	config.Receipt.MaxBytes = maxBytes
+	return newActivatedReceiptServiceWithConfig(t, config)
+}
+
+func newActivatedReceiptServiceWithConfig(t testing.TB, config ReceiptDatabaseConfig) (*ServingRuntime, *Executor, *Replication) {
+	t.Helper()
 	runtime, err := OpenReceiptDatabase(t.Context(), config, true)
 	if err != nil {
 		t.Fatal(err)
@@ -117,65 +122,67 @@ func TestReceiptReadSurfaceDisabled(t *testing.T) {
 	}
 }
 
-func TestReceiptReadSurfaceTriStateAndAlignment(t *testing.T) {
-	runtime, svc, _ := newActivatedReceiptService(t, 8)
-	now := time.Now().Add(-time.Second)
-	epoch := runtime.receipt.epoch
-	group := mutationreceipt.GroupID{0x31}
-	confirmedID := receiptOperationID(t, epoch, now, 0x41)
-	unobservedID := receiptOperationID(t, epoch, now, 0x42)
-	expiredID := receiptOperationID(t, epoch, now.Add(-2*time.Hour), 0x43)
-	confirmedIntent := mutationreceipt.Intent{
-		ID: confirmedID, Group: group, Count: 1, Kind: mutationreceipt.DeleteEdge,
-		Digest: mutationreceipt.IntentDigest([]byte("confirmed")),
-	}
-	commitReceiptForStatus(t, runtime.receipt.store, now, confirmedIntent, 0)
-	activeHighWater := runtime.receipt.store.Stats().HighWaterMillis
-
-	oldEpoch := mutationreceipt.Epoch{0x55}
+// newDurableReceiptStatusFixture installs retired evidence before committing a
+// new active receipt through the public mutation path.
+func newDurableReceiptStatusFixture(t *testing.T) (*ServingRuntime, *Executor, mutationreceipt.ID, mutationreceipt.ID) {
+	t.Helper()
+	config := durableRuntimeTestConfig(t.TempDir() + "/graph.db")
+	config.Receipt.MaxEntries = 8
+	config.Now = time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+	config.Receipt.ClockHighWater = config.Now
+	image := newReceiptBaselineTestImage(t, config)
+	highWater := image.capture.Receipts.ClockHighWaterMillis
 	oldConfig := mutationreceipt.Config{
-		Epoch: oldEpoch, Retention: time.Hour, MaxEntries: 8, MaxBytes: 1 << 20,
-		ClockHighWater: time.UnixMilli(activeHighWater),
+		Epoch: mutationreceipt.Epoch{0x55}, Retention: 2 * time.Hour,
+		MaxEntries: 8, MaxBytes: 1 << 20, ClockHighWater: time.UnixMilli(highWater),
 	}
 	oldStore, err := mutationreceipt.New(oldConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	retiredID := receiptOperationID(t, oldEpoch, now, 0x44)
-	retiredIntent := mutationreceipt.Intent{
+	retiredID := receiptOperationID(t, oldConfig.Epoch, config.Now, 0x44)
+	commitReceiptForStatus(t, oldStore, config.Now, mutationreceipt.Intent{
 		ID: retiredID, Group: mutationreceipt.GroupID{0x32}, Count: 1,
 		Kind: mutationreceipt.DeleteEdge, Digest: mutationreceipt.IntentDigest([]byte("retired")),
-	}
-	commitReceiptForStatus(t, oldStore, now, retiredIntent, 1)
+	}, 1)
 	oldState, err := oldStore.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	emptyCatalog, err := mutationreceipt.NewRetiredCatalog(mutationreceipt.RetiredCatalogConfig{
-		ActiveEpoch: epoch, MaxEntries: 8, MaxBytes: 1 << 20,
-		ClockHighWater: time.UnixMilli(activeHighWater),
+	setReceiptBaselineTestRetired(&image, mutationreceipt.RetiredCatalogSnapshot{
+		Version: 1, ClockHighWaterMillis: highWater,
+		Epochs: []mutationreceipt.RetiredEpochSnapshot{{
+			Policy: mutationreceipt.RetiredEpochPolicy{
+				Epoch: oldConfig.Epoch, Retention: oldConfig.Retention,
+				MaxEntries: oldConfig.MaxEntries, MaxBytes: oldConfig.MaxBytes,
+			},
+			State: oldState,
+		}},
 	})
+	config.BaselineCodec = image.codec
+	runtime, svc, _ := newActivatedReceiptServiceWithConfig(t, config)
+	if err := svc.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+		t.Fatal(err)
+	}
+	ctx := publicReceiptContext(t, runtime, 0x41, 1)
+	if _, err := svc.DeleteEdges(t.Context(), &pb.DeleteEdgesRequest{
+		Edges: []*pb.EdgeKey{{Tail: "never-existed", Head: "edge"}}, ReceiptContext: ctx,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	confirmedID, err := mutationreceipt.DecodeID(ctx.GetOperationIds()[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	retiredState, err := emptyCatalog.Snapshot(time.UnixMilli(activeHighWater))
-	if err != nil {
-		t.Fatal(err)
-	}
-	retiredState.Epochs = []mutationreceipt.RetiredEpochSnapshot{{
-		Policy: mutationreceipt.RetiredEpochPolicy{
-			Epoch: oldEpoch, Retention: oldConfig.Retention,
-			MaxEntries: oldConfig.MaxEntries, MaxBytes: oldConfig.MaxBytes,
-		},
-		State: oldState,
-	}}
-	mustReplaceRetiredCatalog(
-		t,
-		runtime.receipt.retired,
-		runtime.receipt.policy,
-		activeHighWater,
-		retiredState,
-	)
+	return runtime, svc, confirmedID, retiredID
+}
+
+func TestReceiptReadSurfaceTriStateAndAlignment(t *testing.T) {
+	runtime, svc, confirmedID, retiredID := newDurableReceiptStatusFixture(t)
+	now := time.Now().Add(-time.Second)
+	epoch := runtime.receipt.epoch
+	unobservedID := receiptOperationID(t, epoch, now, 0x42)
+	expiredID := receiptOperationID(t, epoch, now.Add(-2*time.Hour), 0x43)
 
 	capability, err := svc.GetReceiptCapability(context.Background(), &pb.GetReceiptCapabilityRequest{})
 	nodeID := runtime.clock.NodeID()
@@ -222,6 +229,28 @@ func TestReceiptReadSurfaceTriStateAndAlignment(t *testing.T) {
 	}
 	if got := runtime.ReceiptStats().NoLongerProvableLookups; got != 1 {
 		t.Fatalf("no-longer-provable status count = %d, want 1", got)
+	}
+
+	// The retired epoch's longer retention survives the active epoch's
+	// cutoff, then expires at the original durable deadline.
+	deadline := time.UnixMilli(int64(statuses[3].GetReceipt().GetDeadlineUnixMs()))
+	for _, sample := range []struct {
+		clock time.Time
+		state pb.MutationReceiptState
+	}{
+		{clock: deadline.Add(-time.Second), state: pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED},
+		{clock: deadline, state: pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NO_LONGER_PROVABLE},
+	} {
+		if err := svc.withCommittedView(func() error {
+			_, _, err := runtime.receipt.store.ObserveMany(nil, sample.clock)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		response, err := svc.GetReceiptStatus(t.Context(), &pb.GetReceiptStatusRequest{OperationId: retiredID.Bytes()})
+		if err != nil || response.GetStatus().GetState() != sample.state {
+			t.Fatalf("retired status at %v = %v, %v, want %v", sample.clock, response, err, sample.state)
+		}
 	}
 }
 
@@ -320,62 +349,17 @@ func TestReceiptReadSurfaceMalformedAndFaulted(t *testing.T) {
 }
 
 func TestReceiptReadSurfaceRejectsFutureIDsBeforeAnyEpochLookup(t *testing.T) {
-	runtime, svc, _ := newActivatedReceiptService(t, 8)
-	now := time.Now()
-	activeID := receiptOperationID(t, runtime.receipt.epoch, now.Add(-time.Second), 0x61)
-	commitReceiptForStatus(t, runtime.receipt.store, now, mutationreceipt.Intent{
-		ID: activeID, Group: mutationreceipt.GroupID{0x62}, Count: 1,
-		Kind: mutationreceipt.DeleteEdge, Digest: mutationreceipt.IntentDigest([]byte("active")),
-	}, 1)
-	activeHighWater := runtime.receipt.store.Stats().HighWaterMillis
-
-	retiredEpoch := mutationreceipt.Epoch{0x71}
-	retiredStore, err := mutationreceipt.New(mutationreceipt.Config{
-		Epoch: retiredEpoch, Retention: time.Hour, MaxEntries: 8, MaxBytes: 1 << 20,
-		ClockHighWater: time.UnixMilli(activeHighWater),
-	})
+	runtime, svc, activeID, retiredID := newDurableReceiptStatusFixture(t)
+	retiredEpoch, err := retiredID.Epoch()
 	if err != nil {
 		t.Fatal(err)
 	}
-	retiredID := receiptOperationID(t, retiredEpoch, now.Add(-time.Second), 0x72)
-	commitReceiptForStatus(t, retiredStore, now, mutationreceipt.Intent{
-		ID: retiredID, Group: mutationreceipt.GroupID{0x73}, Count: 1,
-		Kind: mutationreceipt.DeleteEdge, Digest: mutationreceipt.IntentDigest([]byte("retired")),
-	}, 0)
-	retiredSnapshot, err := retiredStore.Snapshot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	emptyCatalog, err := mutationreceipt.NewRetiredCatalog(mutationreceipt.RetiredCatalogConfig{
-		ActiveEpoch: runtime.receipt.epoch, MaxEntries: 8, MaxBytes: 1 << 20,
-		ClockHighWater: time.UnixMilli(activeHighWater),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	catalogSnapshot, err := emptyCatalog.Snapshot(time.UnixMilli(activeHighWater))
-	if err != nil {
-		t.Fatal(err)
-	}
-	catalogSnapshot.Epochs = []mutationreceipt.RetiredEpochSnapshot{{
-		Policy: mutationreceipt.RetiredEpochPolicy{
-			Epoch: retiredEpoch, Retention: time.Hour, MaxEntries: 8, MaxBytes: 1 << 20,
-		},
-		State: retiredSnapshot,
-	}}
-	mustReplaceRetiredCatalog(
-		t,
-		runtime.receipt.retired,
-		runtime.receipt.policy,
-		activeHighWater,
-		catalogSnapshot,
-	)
 
 	before, err := runtime.receipt.store.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	future := time.Now().Add(10 * time.Minute)
+	future := time.UnixMilli(before.ClockHighWaterMillis).Add(10 * time.Minute)
 	tests := []struct {
 		name  string
 		epoch mutationreceipt.Epoch
@@ -402,7 +386,7 @@ func TestReceiptReadSurfaceRejectsFutureIDsBeforeAnyEpochLookup(t *testing.T) {
 		})
 	}
 
-	unobservedID := receiptOperationID(t, runtime.receipt.epoch, now, 0x91)
+	unobservedID := receiptOperationID(t, runtime.receipt.epoch, time.Now(), 0x91)
 	response, err := svc.GetReceiptStatuses(context.Background(), &pb.GetReceiptStatusesRequest{
 		OperationIds: [][]byte{activeID.Bytes(), unobservedID.Bytes()},
 	})

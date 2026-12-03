@@ -111,6 +111,89 @@ func TestTarpReceiptsSurviveRelayEvictionAndRestart(t *testing.T) {
 	}
 }
 
+func TestTarpReceiptStatusDoesNotUseInMemoryEvidence(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*testing.T, *tarp.WriteBatch, []byte, []byte) []byte
+		code   connect.Code
+		state  pb.MutationReceiptState
+	}{
+		{
+			name: "durable absence",
+			mutate: func(_ *testing.T, batch *tarp.WriteBatch, key, _ []byte) []byte {
+				batch.Delete(key)
+				return nil
+			},
+			state: pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NOT_YET_OBSERVED,
+		},
+		{
+			name: "invalid durable deadline",
+			mutate: func(t *testing.T, batch *tarp.WriteBatch, key, raw []byte) []byte {
+				row := new(pb.SnapshotReceipt)
+				if err := proto.Unmarshal(raw, row); err != nil {
+					t.Fatal(err)
+				}
+				row.DeadlineUnixMs++
+				replacement, err := proto.MarshalOptions{Deterministic: true}.Marshal(row)
+				if err != nil {
+					t.Fatal(err)
+				}
+				batch.Put(key, replacement)
+				return replacement
+			},
+			code: connect.CodeInternal,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime, svc, _ := newActivatedReceiptService(t, 8)
+			receiptContext := publicReceiptContext(t, runtime, 0x73, 1)
+			if _, err := svc.PutVertices(t.Context(), &pb.PutVerticesRequest{
+				Vertices: []*pb.Vertex{{Key: "durable", Value: &pb.Vertex_Nil{Nil: true}}},
+				IfAbsent: true, ReceiptContext: receiptContext,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			id := receiptContext.GetOperationIds()[0]
+			err := runtime.GraphStore().Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+				cut, err := readTarpReceiptCut(snap, gen)
+				if err != nil {
+					return err
+				}
+				key := append(tarpServiceKey(gen, tarpReceiptRow), id...)
+				raw, err := snap.Get(key)
+				if err != nil {
+					return err
+				}
+				cut.toggleRow(raw)
+				if replacement := tc.mutate(t, batch, key, raw); replacement != nil {
+					cut.toggleRow(replacement)
+				} else {
+					cut.count--
+				}
+				batch.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if runtime.receipt.store.Stats().Entries != 1 {
+				t.Fatal("test requires evidence still present in the in-memory Store")
+			}
+			response, err := svc.GetReceiptStatus(t.Context(), &pb.GetReceiptStatusRequest{OperationId: id})
+			if tc.code != 0 {
+				if connect.CodeOf(err) != tc.code || response != nil {
+					t.Fatalf("status = %v, %v, want %v", response, err, tc.code)
+				}
+				return
+			}
+			if err != nil || response.GetStatus().GetState() != tc.state || response.GetStatus().GetReceipt() != nil {
+				t.Fatalf("status = %v, %v, want %v without receipt", response, err, tc.state)
+			}
+		})
+	}
+}
+
 func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "store")
 	config := baselineRuntimeTestConfig("")

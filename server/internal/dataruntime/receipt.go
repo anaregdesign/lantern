@@ -198,34 +198,14 @@ func (s *Executor) GetReceiptStatuses(ctx context.Context, req *pb.GetReceiptSta
 
 	var observations []mutationreceipt.Observation
 	err = s.withCommittedView(func() error {
-		effective, storeObservations, err := runtime.store.ObserveMany(ids, time.Now())
-		if err != nil {
-			return err
+		now := time.Now()
+		var err error
+		if s.runtime.tarp != nil {
+			observations, err = s.runtime.tarp.observeReceiptStatuses(ctx, runtime, ids, now)
+		} else {
+			observations, err = runtime.observeInMemoryReceiptStatuses(ids, now)
 		}
-		observations = storeObservations
-		retiredIDs := make([]mutationreceipt.ID, 0, len(ids))
-		retiredIndexes := make([]int, 0, len(ids))
-		for i, id := range ids {
-			epoch, err := id.Epoch()
-			if err != nil {
-				return err
-			}
-			if epoch != runtime.epoch {
-				retiredIDs = append(retiredIDs, id)
-				retiredIndexes = append(retiredIndexes, i)
-			}
-		}
-		if len(retiredIDs) == 0 {
-			return nil
-		}
-		retired, err := runtime.retired.lookupMany(runtime.policy, retiredIDs, effective)
-		if err != nil {
-			return err
-		}
-		for i, observation := range retired {
-			observations[retiredIndexes[i]] = observation
-		}
-		return nil
+		return err
 	})
 	if err != nil {
 		return nil, receiptLookupError(err)
@@ -268,8 +248,39 @@ func (s *Executor) GetReceiptStatuses(ctx context.Context, req *pb.GetReceiptSta
 	return &pb.GetReceiptStatusesResponse{Statuses: statuses}, nil
 }
 
+// Non-Tarp runtimes keep the active and retired in-memory ledgers as their
+// observation authority.
+func (runtime *receiptServingRuntime) observeInMemoryReceiptStatuses(ids []mutationreceipt.ID, now time.Time) ([]mutationreceipt.Observation, error) {
+	effective, observations, err := runtime.store.ObserveMany(ids, now)
+	if err != nil {
+		return nil, err
+	}
+	var retiredIDs []mutationreceipt.ID
+	var retiredIndexes []int
+	for i, id := range ids {
+		epoch := receiptSnapshotReceiptEpoch(id)
+		if epoch != runtime.epoch {
+			retiredIDs = append(retiredIDs, id)
+			retiredIndexes = append(retiredIndexes, i)
+		}
+	}
+	if len(retiredIDs) == 0 {
+		return observations, nil
+	}
+	retired, err := runtime.retired.lookupMany(runtime.policy, retiredIDs, effective)
+	if err != nil {
+		return nil, err
+	}
+	for i, observation := range retired {
+		observations[retiredIndexes[i]] = observation
+	}
+	return observations, nil
+}
+
 func receiptLookupError(err error) error {
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return rpcwire.ContextError(err)
 	case errors.Is(err, mutationreceipt.ErrInvalidID),
 		errors.Is(err, mutationreceipt.ErrActiveEpochReceipt):
 		return connect.NewError(connect.CodeInvalidArgument, err)

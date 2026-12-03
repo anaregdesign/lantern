@@ -978,12 +978,11 @@ func TestReceiptEdgeAddRetiredEpochStatusContinuity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	activeRuntime, active, _ := newActivatedReceiptService(t, 32)
-	highWater := max(
-		old.coordinator.store.Stats().HighWaterMillis,
-		activeRuntime.receipt.store.Stats().HighWaterMillis,
-	)
+	config := durableRuntimeTestConfig(t.TempDir() + "/graph.db")
+	highWater := max(old.coordinator.store.Stats().HighWaterMillis, config.Now.UnixMilli())
 	effective := time.UnixMilli(highWater)
+	config.Now, config.Receipt.ClockHighWater = effective, effective
+	image := newReceiptBaselineTestImage(t, config)
 	if _, _, err := old.coordinator.store.ObserveMany(nil, effective); err != nil {
 		t.Fatal(err)
 	}
@@ -1002,13 +1001,12 @@ func TestReceiptEdgeAddRetiredEpochStatusContinuity(t *testing.T) {
 			State: oldState,
 		}},
 	}
-	mustReplaceRetiredCatalog(
-		t,
-		activeRuntime.receipt.retired,
-		activeRuntime.receipt.policy,
-		highWater,
-		retired,
-	)
+	setReceiptBaselineTestRetired(&image, retired)
+	config.BaselineCodec = image.codec
+	_, active, _ := newActivatedReceiptServiceWithConfig(t, config)
+	if err := active.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+		t.Fatal(err)
+	}
 	status, err := active.GetReceiptStatus(t.Context(), &pb.GetReceiptStatusRequest{
 		OperationId: call.Items[0].ID.Bytes(),
 	})

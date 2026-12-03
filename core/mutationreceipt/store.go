@@ -324,6 +324,26 @@ func (s *Store) Lookup(id ID, now time.Time) (Status, Receipt, error) {
 // request-index-aligned observations. An empty ID list is valid and is used by
 // capability preflight to sample the authoritative clock.
 func (s *Store) ObserveMany(ids []ID, now time.Time) (time.Time, []Observation, error) {
+	return s.ObserveManyFrom(ids, now, func(id ID, _ Epoch, _ int64, _ time.Time) (Receipt, bool, error) {
+		receipt, found := s.receipts[id]
+		if found {
+			receipt = cloneReceipt(receipt)
+		}
+		return receipt, found, nil
+	})
+}
+
+// ObserveManyFrom applies the Store's observation rules to receipts from a
+// caller-owned committed cut. The first lookup runs only after validating the
+// whole request and persisting its effective clock. All lookups run while the
+// Store lock is held, so the caller can pin one cut at that clock and read from
+// it without another Store clock advance. The callback must return owned
+// evidence and must not reenter the Store. The caller owns the pin's lifetime.
+func (s *Store) ObserveManyFrom(
+	ids []ID,
+	now time.Time,
+	lookup func(id ID, epoch Epoch, issuedMillis int64, effective time.Time) (Receipt, bool, error),
+) (time.Time, []Observation, error) {
 	type identity struct {
 		epoch  Epoch
 		issued int64
@@ -354,32 +374,30 @@ func (s *Store) ObserveMany(ids []ID, now time.Time) (time.Time, []Observation, 
 	}
 	s.expireLocked(effective)
 
+	clock := time.UnixMilli(effective)
 	observations := make([]Observation, len(ids))
+	var unknown uint64
 	for i, id := range ids {
-		// An exact retained receipt remains authoritative even after an epoch
-		// rollover. It carries its own original deadline; the new active epoch
-		// may have a different retention policy. Absence in a retired epoch
-		// must still never authorize execution of that ID.
-		if receipt, ok := s.receipts[id]; ok {
-			if receipt.DeadlineMillis > effective {
-				observations[i] = Observation{
-					Status: Confirmed, Receipt: cloneReceipt(receipt),
-				}
-				continue
-			}
-			s.unknownLookups++
-			observations[i].Status = NoLongerProvable
+		identity := identities[i]
+		receipt, found, err := lookup(id, identity.epoch, identity.issued, clock)
+		if err != nil {
+			return time.Time{}, nil, err
+		}
+		// Retained old-epoch evidence is authoritative through its own
+		// original deadline. Absence in an old epoch never permits execution.
+		if found && receipt.DeadlineMillis > effective {
+			observations[i] = Observation{Status: Confirmed, Receipt: receipt}
 			continue
 		}
-		identity := identities[i]
-		if identity.issued+s.retentionMS <= effective || identity.epoch != s.epoch {
-			s.unknownLookups++
+		if found || identity.issued+s.retentionMS <= effective || identity.epoch != s.epoch {
+			unknown++
 			observations[i].Status = NoLongerProvable
 			continue
 		}
 		observations[i].Status = NotYetObserved
 	}
-	return time.UnixMilli(effective), observations, nil
+	s.unknownLookups += unknown
+	return clock, observations, nil
 }
 
 func (s *Store) Stats() Stats {
