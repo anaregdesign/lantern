@@ -12,7 +12,8 @@ first page still returns with the existing limited-continuation result.
 The implementation uses Core search and generated `pb` query types, Server
 configuration and the shared RPC wire helpers. The data runtime supplies a
 publication-aware reader and owns authorization and namespace admission.
-Provider composition supplies the operational controls and metrics observes
-terminal outcomes. [Core search](../../../core/search/README.md)
+Provider composition supplies the operational controls. The engine emits
+terminal outcomes through its observation callback. The data runtime binds
+metrics and tracing to the same event. [Core search](../../../core/search/README.md)
 [Configuration](../config/README.md) [RPC wire](../rpcwire/README.md)
 [Data runtime](../dataruntime/README.md) [Metrics](../../metrics/README.md)

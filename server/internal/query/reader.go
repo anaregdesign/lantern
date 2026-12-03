@@ -33,7 +33,7 @@ type Spec struct {
 	Options               search.MatchOptions
 	Phrase                bool
 	Budget                search.Budget
-	Projection            pb.SearchProjection
+	FullVertex            bool
 }
 
 // CaptureResult owns the final attempt's hits, work record and backend error.

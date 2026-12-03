@@ -243,7 +243,7 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 	projection := newSearchProjectionCapture(spec, len(ranked), &result)
 	for _, rank := range ranked[:projection.limit] {
 		hit := &pb.SearchHit{Key: rank.ID, Score: rank.Score, ProjectionStatus: pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_KEY_SCORE}
-		if spec.Projection == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX {
+		if spec.FullVertex {
 			vertex, found, err := input.rows.VertexAt(pinned.view.Rows(), rank.ID, now)
 			if err != nil {
 				result.BackendError = err

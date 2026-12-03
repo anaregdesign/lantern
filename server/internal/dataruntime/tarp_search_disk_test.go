@@ -299,7 +299,7 @@ func TestTarpDiskSearchCaptureUsesCommittedChangesAndAdmittedKeys(t *testing.T) 
 	}
 	ctx = graphcache.WithQueryView(ctx, admitted)
 	reader := searchReader{service: executor}
-	spec := query.Spec{Limit: 4, Prefix: "docs:", Query: "replacement", Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX}
+	spec := query.Spec{Limit: 4, Prefix: "docs:", Query: "replacement", FullVertex: true}
 	got, err := reader.Capture(ctx, spec)
 	if err != nil || got.BackendError != nil || len(got.Hits) != 1 ||
 		got.Hits[0].GetKey() != "docs:allowed" || string(got.Hits[0].GetVertex().GetBytes()) != "replacement" {

@@ -457,7 +457,7 @@ func TestOwnedTarpSearchRefreshRebuildsAfterNativeGeneration(t *testing.T) {
 		_, err := search.OpenDiskIndex(ctx, derived, beforeSnapshot.BaseID(), beforeSnapshot.Source(), config.analyzer, nil)
 		return errors.Is(err, search.ErrDiskIndex)
 	})
-	spec := query.Spec{Query: "native", Limit: 5, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX}
+	spec := query.Spec{Query: "native", Limit: 5, FullVertex: true}
 	got, err := (searchReader{service: executor}).Capture(ctx, spec)
 	if err != nil || got.BackendError != nil || len(got.Hits) != 1 || got.Hits[0].GetKey() != "docs:peer" ||
 		got.Hits[0].GetVertex().GetString_() != "native" {
@@ -761,7 +761,7 @@ func TestTarpSearchRefreshRetriesInterruptedReplacementAfterSidecarLoss(t *testi
 		t.Fatalf("replacement sidecar reused the lost base ID %d", id)
 	}
 	result, err := (searchReader{service: executor}).Capture(ctx, query.Spec{
-		Query: "retained", Limit: 5, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+		Query: "retained", Limit: 5, FullVertex: true,
 	})
 	if err != nil || result.BackendError != nil || len(result.Hits) != 1 ||
 		result.Hits[0].GetKey() != "docs:kept" || result.Hits[0].GetVertex().GetString_() != "retained" {

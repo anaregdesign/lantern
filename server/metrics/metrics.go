@@ -1308,7 +1308,7 @@ func (m *DomainMetrics) OnSearchExecution(observation query.Observation) {
 	phrase := boolLabel(observation.Phrase)
 	prefixTerms := boolLabel(observation.PrefixTerms)
 	prefixPresent := boolLabel(observation.PrefixPresent)
-	fuzziness := fuzzinessLabel(observation.Fuzziness)
+	fuzziness := observation.FuzzinessLabel()
 	m.searchCalls.WithLabelValues(mode, phrase, fuzziness, prefixTerms, prefixPresent, outcome, reason).Inc()
 	m.searchResults.WithLabelValues(mode, outcome).Observe(float64(max(0, observation.Results)))
 	m.searchDuration.WithLabelValues(mode, outcome).Observe(observation.TotalDuration.Seconds())
@@ -1352,19 +1352,6 @@ func boolLabel(value bool) string {
 		return "yes"
 	}
 	return "no"
-}
-
-func fuzzinessLabel(value uint32) string {
-	switch value {
-	case 0:
-		return "0"
-	case 1:
-		return "1"
-	case 2:
-		return "2"
-	default:
-		return "other"
-	}
 }
 
 // BindSampler stores the gauge-population callback. Must be called before
