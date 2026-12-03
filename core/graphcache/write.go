@@ -38,7 +38,7 @@ func (c *GraphCache[S, T]) addEdgeContribHLCModeLocked(tail, head S, w float32, 
 	}
 	if applied || created {
 		if !noEndpointCreation {
-			c.ensureEdgeVerticesLocked(tail, head, expiration, now, clocks, revivals)
+			c.ensureEdgeVerticesLocked(tail, head, expiration, now, clocks, revivals, omitted)
 		}
 		c.onEdgeAddedLocked(created, tailID, headID, head)
 	}
@@ -159,7 +159,7 @@ func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expirat
 		c.promoteOmittedEdgeEndpointsLocked(tail, head, omitted)
 	}
 	if !noEndpointCreation {
-		c.ensureEdgeVerticesLocked(tail, head, expiration, now, clocks, revivals)
+		c.ensureEdgeVerticesLocked(tail, head, expiration, now, clocks, revivals, omitted)
 	}
 	if created {
 		c.onEdgeAddedLocked(true, tailID, headID, head)
@@ -167,8 +167,11 @@ func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expirat
 	return true
 }
 
-func (c *GraphCache[S, T]) ensureEdgeVerticesLocked(tail, head S, expiration, now time.Time, clocks map[S]hlc.Timestamp, revivals *EdgeEndpointRevivals[S]) {
+func (c *GraphCache[S, T]) ensureEdgeVerticesLocked(tail, head S, expiration, now time.Time, clocks map[S]hlc.Timestamp, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S]) {
 	for _, key := range [...]S{tail, head} {
+		if row := omitted[key]; row.present && cache.IsLiveAt(row.meta.Expiration, now) {
+			continue
+		}
 		clock := clocks[key]
 		if c.ensureVertexLocked(key, expiration, now, clock) && revivals != nil {
 			revivals.record(key, clock, expiration)

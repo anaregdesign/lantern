@@ -35,8 +35,10 @@ type storedEdgeAppend[S comparable] struct {
 }
 
 type storedEdgeEndpointBefore struct {
-	meta    graphstore.VertexMetadata
-	present bool
+	meta            graphstore.VertexMetadata
+	present         bool
+	retainOmission  bool // The permanent connected endpoint needs no promotion.
+	promotionDegree *graphstore.TopologyDegree
 }
 
 func (b storedEdgeEndpointBefore) matches(meta graphstore.VertexMetadata, found bool) bool {
@@ -336,7 +338,21 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				if !live && !before.present {
 					continue
 				}
-				if err := c.checkStoredFirstBucketEndpointLocked(view, endpoint, kind, before, vertexPreimages[endpoint]); err != nil {
+				// The implicit Add owner still captures a cold endpoint for
+				// its original WAL. Qualify an existing connected omission
+				// before letting this compatibility stage promote it.
+				if c.storage.topologyRequired && c.retainDanglingEdgeHistory && kind == appliedVertexMissing &&
+					before.present && before.meta.Expiration.IsZero() && !c.isolatedVertexLocked(endpoint) {
+					prior := storedVertexBefore{meta: before.meta, present: true}
+					if _, _, err := c.readOmittedVertexLocked(ctx, view, endpoint, &prior, true); err != nil {
+						return err
+					}
+					degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, endpoint)
+					if err != nil {
+						return err
+					}
+					before.promotionDegree = &degree
+				} else if err := c.checkStoredFirstBucketEndpointLocked(view, endpoint, kind, before, vertexPreimages[endpoint]); err != nil {
 					return err
 				}
 				if endpointPromotions == nil {
@@ -706,7 +722,7 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context,
 		if !before.matches(meta, found) {
 			return store.fence(fmt.Errorf("%w: promoted Edge endpoint changed before publication", graphstore.ErrInvalidRow))
 		}
-		if err := checkStoredIsolatedEndpoint(rows, snap, gen, key, before, store.limitOmittedVertexPayload); err != nil {
+		if err := checkStoredPromotedEndpoint(rows, snap, gen, key, before, store.limitOmittedVertexPayload); err != nil {
 			return store.fence(err)
 		}
 	}
