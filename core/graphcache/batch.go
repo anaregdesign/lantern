@@ -632,7 +632,7 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContrib(items []EdgeItem[S]) Ed
 func (c *GraphCache[S, T]) addEdges(items []EdgeItem[S], outcomes EdgeAddOutcomes) {
 	for _, item := range items {
 		if item.NoEndpointCreation {
-			_ = c.addEdgesHLC(items, hlc.Timestamp{}, nil, outcomes, nil)
+			_ = c.addEdgesHLC(context.Background(), items, hlc.Timestamp{}, nil, outcomes, nil)
 			return
 		}
 	}
@@ -804,7 +804,7 @@ func (c *GraphCache[S, T]) deleteEdges(ctx context.Context, keys []EdgeKey[S], w
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if removals != nil && c.storage != nil {
-		if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals, c.applicationTime()); err != nil {
+		if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -814,7 +814,18 @@ func (c *GraphCache[S, T]) deleteEdges(ctx context.Context, keys []EdgeKey[S], w
 		outcomes = make(DeleteOutcomes, len(keys))
 	}
 	for i, k := range keys {
-		deleted := c.deleteEdgeLocked(k.Tail, k.Head)
+		before, ownsFloors := c.edgeWritePreimageLocked(k, removals)
+		var deleted bool
+		if ownsFloors {
+			deleted = c.removeEdgeBucketLocked(k.Tail, k.Head) != nil
+			after := before.withBucket(nil)
+			after.barrier = hlc.Timestamp{}
+			c.applyEdgeCausalOverlayLocked(k, edgeCausalOverlay{before: before, after: after})
+			c.recordAppliedEdgeCausalEditLocked(k, removals, after)
+		} else {
+			deleted = c.deleteEdgeLocked(k.Tail, k.Head)
+			c.clearEdgeCausalBarrierLocked(k.Tail, k.Head)
+		}
 		if deleted {
 			n++
 			if removals != nil {
@@ -824,8 +835,6 @@ func (c *GraphCache[S, T]) deleteEdges(ctx context.Context, keys []EdgeKey[S], w
 		if withOutcomes {
 			outcomes[i] = DeleteOutcome{Accepted: true, Existed: deleted}
 		}
-		c.clearEdgeCausalBarrierLocked(k.Tail, k.Head)
-		c.recordAppliedEdgeCausalEditLocked(k, removals)
 	}
 	return n, outcomes, nil
 }
@@ -1124,6 +1133,7 @@ type EdgePutStorageEffects[S comparable] struct {
 func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
 	outcomes := make([]PutOutcome, len(items))
 	effects := EdgePutStorageEffects[S]{Removals: EdgeWritesWithoutRemovals[S]()}
+	effects.Removals.floorOwner = &edgeFloorPublication{}
 	_, err := c.putEdgesWithExpirationHLC(ctx, items, ts, strict, outcomes, admission, &effects.EndpointRevivals, &effects.Removals)
 	return outcomes, effects, err
 }
@@ -1151,7 +1161,7 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 		for _, item := range items {
 			keys = append(keys, EdgeKey[S]{Tail: item.Tail, Head: item.Head})
 		}
-		if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals, now); err != nil {
+		if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals); err != nil {
 			return 0, err
 		}
 	}
@@ -1174,8 +1184,6 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 		outcome := c.applyEdgePutLocked(it, ts, now, revivals, omitted, removals)
 		if outcome == PutOutcomeSuperseded {
 			rejected++
-		} else {
-			c.recordAppliedEdgeCausalEditLocked(EdgeKey[S]{Tail: it.Tail, Head: it.Head}, removals)
 		}
 		if outcomes != nil {
 			outcomes[i] = outcome
@@ -1192,7 +1200,7 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContribHLC(items []EdgeItem[S],
 		return nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	_ = c.addEdgesHLC(items, ts, nil, results, nil)
+	_ = c.addEdgesHLC(context.Background(), items, ts, nil, results, nil)
 	return results
 }
 
@@ -1206,27 +1214,45 @@ func (c *GraphCache[S, T]) AddEdgesWithAdmission(items []EdgeItem[S], ts hlc.Tim
 		return nil, nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	if err := c.addEdgesHLC(items, ts, admission, results, nil); err != nil {
+	if err := c.addEdgesHLC(context.Background(), items, ts, admission, results, nil); err != nil {
 		return nil, err
 	}
 	return results, nil
 }
 
-// AddEdgesCapturingEndpointRevivals is the graph-first durable Add path. Its
-// process-local evidence names only expired cold endpoints this Add revives.
-func (c *GraphCache[S, T]) AddEdgesCapturingEndpointRevivals(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (EdgeAddOutcomes, EdgeEndpointRevivals[S], error) {
-	if len(items) == 0 {
-		return nil, nil, nil
-	}
-	results := make(EdgeAddOutcomes, len(items))
-	var revivals EdgeEndpointRevivals[S]
-	if err := c.addEdgesHLC(items, ts, admission, results, &revivals); err != nil {
-		return nil, nil, err
-	}
-	return results, revivals, nil
+// EdgeAddStorageEffects is the process-local proof used by an ordinary Add's
+// writer. The selected floors are read-only and endpoint revivals are owned.
+type EdgeAddStorageEffects[S comparable] struct {
+	EndpointRevivals EdgeEndpointRevivals[S]
+	Floors           AppliedEdgeRemovals[S]
 }
 
-func (c *GraphCache[S, T]) addEdgesHLC(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, outcomes EdgeAddOutcomes, revivals *EdgeEndpointRevivals[S]) error {
+// AddEdgesCapturingStorageEffects applies an ordinary graph-first Add and
+// gives its WAL writer the original Edge floor and endpoint evidence.
+func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (EdgeAddOutcomes, EdgeAddStorageEffects[S], error) {
+	effects := EdgeAddStorageEffects[S]{Floors: EdgeAppendsPreservingCausalFloors[S]()}
+	if len(items) == 0 {
+		return nil, effects, nil
+	}
+	results := make(EdgeAddOutcomes, len(items))
+	if err := c.addEdgesHLC(ctx, items, ts, admission, results, &effects); err != nil {
+		return nil, EdgeAddStorageEffects[S]{}, err
+	}
+	return results, effects, nil
+}
+
+func (c *GraphCache[S, T]) prepareAddCausalReadsLocked(ctx context.Context, items []EdgeItem[S], owner *AppliedEdgeRemovals[S]) error {
+	if c.storage == nil {
+		return nil
+	}
+	keys := make([]EdgeKey[S], 0, len(items))
+	for _, item := range items {
+		keys = append(keys, EdgeKey[S]{Tail: item.Tail, Head: item.Head})
+	}
+	return c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, owner)
+}
+
+func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, outcomes EdgeAddOutcomes, effects *EdgeAddStorageEffects[S]) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -1244,8 +1270,24 @@ func (c *GraphCache[S, T]) addEdgesHLC(items []EdgeItem[S], ts hlc.Timestamp, ad
 	if err := c.validateEdgeEndpointsFromPlanLocked(items, now, admission, omitted); err != nil {
 		return err
 	}
+	var owner *AppliedEdgeRemovals[S]
+	var revivals *EdgeEndpointRevivals[S]
+	if effects != nil {
+		owner, revivals = &effects.Floors, &effects.EndpointRevivals
+		if err := c.prepareAddCausalReadsLocked(ctx, items, owner); err != nil {
+			return err
+		}
+	}
 	for i, it := range items {
-		if c.edgeAddEffectLocked(it.Tail, it.Head, it.ContribID, ts, now) != appendSource {
+		key := EdgeKey[S]{Tail: it.Tail, Head: it.Head}
+		before, ownsFloors := c.edgeWritePreimageLocked(key, owner)
+		var state causalState
+		if ownsFloors {
+			state = before.state()
+		} else {
+			state = c.edgeCausalStateLocked(key.Tail, key.Head)
+		}
+		if c.edgeAddEffectFromStateLocked(key, it.ContribID, ts, now, state) != appendSource {
 			// Fenced by a newer tombstone: this item applies nothing, but the
 			// edge may still hold live weight from another contribution. Report
 			// that real live sum, the same value the dedup no-op path returns.
@@ -1255,6 +1297,10 @@ func (c *GraphCache[S, T]) addEdgesHLC(items []EdgeItem[S], ts hlc.Timestamp, ad
 			continue
 		}
 		applied, eff := c.addEdgeContribHLCModeLocked(it.Tail, it.Head, it.Weight, it.Expiration, it.ContribID, ts, now, it.NoEndpointCreation, revivals, omitted)
+		if applied && ownsFloors {
+			after := before.withBucket(c.edges.bucket(key.Tail, key.Head))
+			c.recordAppliedEdgeCausalEditLocked(key, owner, after)
+		}
 		if outcomes != nil {
 			outcomes[i] = EdgeAddOutcome{Effective: eff, Accepted: applied}
 		}

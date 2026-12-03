@@ -91,6 +91,7 @@ type GraphOnlyReplayVertexProjection[S comparable, T any] struct {
 	at          time.Time
 	vertexCount int
 	causal      *replayVertexCausalAccounting
+	edgeFloors  *graphstore.EdgeFloorReplayOverlay[S, T]
 }
 
 type replayVertexCausalAccounting struct {
@@ -120,7 +121,7 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 		return nil, graphstore.ErrGenerationChanged
 	}
 	projection := &GraphOnlyReplayVertexProjection[S, T]{
-		graph: c, store: store, target: target, before: c.vertices, at: at,
+		graph: c, store: store, target: target, before: c.vertices, at: at, edgeFloors: store.edgeFloorReplay,
 	}
 	if dense {
 		projection.vertexCount = c.vertexCountLocked()
@@ -292,7 +293,7 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], t
 	graph.searchCommitMu.Lock()
 	ownsCausalAccounting := !p.store.omitsPermanentIsolatedVertices || p.store.omitsFiniteIsolatedVertices || p.store.vertexFloorReplay != nil
 	if graph.storage != p.store || graph.vertices != p.before || !p.store.graphSnapshotReplay || graph.hasPendingVertexAbsencesLocked() ||
-		ownsCausalAccounting != (p.causal != nil) || graph.StorageError() != nil {
+		ownsCausalAccounting != (p.causal != nil) || p.store.edgeFloorReplay != p.edgeFloors || graph.StorageError() != nil {
 		graph.searchCommitMu.Unlock()
 		graph.publicationGate.Unlock()
 		graph.mu.Unlock()
@@ -333,6 +334,9 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) complete(ctx context.Context, vi
 	c.storage.vertexCount = p.vertexCount
 	if p.causal != nil {
 		c.installReplayVertexCausalAccountingLocked(p.causal)
+	}
+	if p.edgeFloors != nil {
+		c.finishReplayEdgeFloorProjectionLocked(p.at)
 	}
 	c.storageGenerationPublishedLocked(materializedVertexFloors{})
 	c.gcSweepPlan = nil

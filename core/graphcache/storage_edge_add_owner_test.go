@@ -11,6 +11,77 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestScopedStoredEdgeAddUsesCertifiedFloorsAndPendingContribution(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	now := time.Unix(100, 0)
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall} }
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		barrier := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
+		return errors.Join(
+			rows.PutEdge(w, gen, key, graphstore.Edge{}),
+			rows.ReplaceSource(w, gen, key, graphstore.SourceID{ContribID: ContribID{1}}, nil,
+				&graphstore.Source{HLC: stamp(5), Weight: 3}),
+			rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: stamp(4)}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreStorage(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	id := ContribID{2}
+	items := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, ContribID: id, Weight: 2, NoEndpointCreation: true}}
+	plan := func(at int64) *EdgeAddTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.TryStoredEdgeBatchAppendOverPending(ctx, items, stamp(at))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	delete(graph.edgeCausalBarriers, key)
+	if tx := plan(3); tx != nil {
+		tx.Abort()
+		t.Fatal("scoped Add ignored the retained durable barrier")
+	}
+	graph.edgeCausalBarriers[key] = stamp(20)
+	tx := plan(8)
+	if tx == nil {
+		t.Fatal("scoped Add took its barrier from the settled mirror")
+	}
+	if got := tx.Result()[0]; got != (EdgeAddOutcome{Accepted: true, Effective: 5}) {
+		t.Errorf("scoped Add = %+v, want accepted weight 5", got)
+	}
+	tx.Abort()
+	contribution := EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: id}
+	graph.edgeContributionTombstones.upsert(contribution, now.Add(time.Hour), stamp(6))
+	if tx := plan(8); tx != nil {
+		tx.Abort()
+		t.Fatal("scoped Add bypassed a retained pending Contribution deletion")
+	}
+}
+
 func TestStoredEdgeAddOwnerWalkSnapshotSources(t *testing.T) {
 	token := new(storedEdgeAddOwnership)
 	owner := &StoredEdgeAddOwner[string, string]{token: token}

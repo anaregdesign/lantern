@@ -45,7 +45,7 @@ type storedEdgeAppendBucket[S comparable] struct {
 	create        bool
 	sharedHeader  bool
 	edgeOnly      bool
-	state         causalState
+	floorCut      edgeCausalPreimage
 	summary       graph.EdgeSummary
 	initialWeight float32
 	sources       []storedEdgeAppendSource
@@ -172,6 +172,9 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			return nil
 		}
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
+		if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+			return nil
+		}
 		physical := graphstore.EdgeKey[S](key)
 		bucket := byKey[key]
 		if bucket == nil {
@@ -188,9 +191,9 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			if err != nil {
 				return err
 			}
-			bucket.state = preimage.state()
-			bucket.sharedHeader = !found && actual == (graphstore.Edge{}) && edgeAddFloorFree(bucket.state) &&
-				!c.edgeHasFloorsLocked(key)
+			bucket.floorCut = preimage
+			bucket.sharedHeader = !found && actual == (graphstore.Edge{}) && edgeAddFloorFree(preimage.state()) &&
+				(c.appliedEdgeTombstoneWitness().Certified() || !c.edgeHasFloorsLocked(key))
 			if bucket.mayExpire {
 				observed, err := rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, actual, now, nil)
 				if err != nil {
@@ -212,7 +215,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
 		})
 		bucket.sharedHeader = bucket.sharedHeader && !floorFound && !retainedContribution
-		state := bucket.state
+		state := bucket.floorCut.state()
 		state.contribution = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
 		id := graphstore.SourceID{ContribID: item.ContribID}
 		effect := state.transition(addWrite, ts, now)
@@ -503,7 +506,7 @@ func mergeStoredEdgeSources(ctx context.Context, sources []storedEdgeAppendSourc
 func (s *stagedEdgeAdd[S, T]) prepareStoredAppendBucket(key EdgeKey[S], committed graphstore.Edge, present bool, now time.Time) (*storedEdgeAppendBucket[S], error) {
 	c := s.cache
 	before := c.edges.bucket(key.Tail, key.Head)
-	preimage := c.appliedEdgePreimageLocked(key, before)
+	preimage := c.appliedEdgeHeaderLocked(key, before)
 	if preimage.kind == appliedEdgeDirty || preimage.kind == appliedEdgeOwnedAbsence {
 		return nil, nil
 	}
@@ -572,8 +575,15 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointPreimages(
 // The service publication gate keeps graph rows stable while Search may
 // advance a service-only revision. Recheck the affected header and identities.
 func (s *stagedEdgeAdd[S, T]) stageSourceAppend(ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64) error {
+	return s.cache.storage.withBorrowedEdgeFloorCut(ctx, snap, gen, func(view *graphstore.ReadView) error {
+		return s.stageSourceAppendOnCut(ctx, rows, view, b)
+	})
+}
+
+func (s *stagedEdgeAdd[S, T]) stageSourceAppendOnCut(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, b graphstore.Writer) error {
+	snap, gen := view.Snapshot, view.Generation
 	e := s.storedAppend
-	if gen != e.generation {
+	if gen != e.generation || view.Lineage() != e.lineage {
 		return fmt.Errorf("%w: Edge Add crossed a graph generation", graphstore.ErrInvalidRow)
 	}
 	for key, before := range e.endpointPromotions {
@@ -593,12 +603,12 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppend(ctx context.Context, rows *graph
 	}
 	for _, bucket := range e.buckets {
 		key := graphstore.EdgeKey[S](bucket.plan.key)
-		current, found, err := rows.GetEdge(snap, gen, key)
+		current, err := readStoredEdgeCausalPreimage(ctx, rows, view, key)
 		if err != nil {
 			return err
 		}
-		if found != bucket.present || found && current != bucket.header {
-			return fmt.Errorf("%w: Edge Add header changed before publication", graphstore.ErrInvalidRow)
+		if !current.equal(bucket.floorCut) {
+			return fmt.Errorf("%w: Edge Add predecessor changed before publication", graphstore.ErrInvalidRow)
 		}
 		if bucket.create && bucket.sharedHeader {
 			if err := rows.VerifyNoEdgeRows(ctx, snap, gen, key); err != nil {

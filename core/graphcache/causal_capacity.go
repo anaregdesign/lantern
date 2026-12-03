@@ -227,7 +227,7 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 	} else if c.vertexTombstoneDeadlines.Len() > 0 {
 		stats.OldestVertexRetentionDeadline = c.vertexTombstoneDeadlines.entries[0].deadline
 	}
-	stats.OldestEdgeRetentionDeadline = c.edgeTombstoneMinimumLocked()
+	stats.OldestEdgeRetentionDeadline = c.appliedEdgeTombstoneMinimumLocked()
 	stats.OldestEdgeRetentionDeadline = earlierContributionDeadline(stats.OldestEdgeRetentionDeadline, c.contributionTombstoneMinimumLocked())
 	return stats
 }

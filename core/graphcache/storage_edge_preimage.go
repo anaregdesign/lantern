@@ -44,8 +44,11 @@ func (p edgeCausalPreimage) state() causalState {
 }
 
 func (p edgeCausalPreimage) equal(other edgeCausalPreimage) bool {
-	return p.present == other.present && p.header == other.header && p.barrier == other.barrier &&
-		p.tombstone.matchesFloor(other.tombstone.floor())
+	return p.present == other.present && p.header == other.header && p.sameFloors(other)
+}
+
+func (p edgeCausalPreimage) sameFloors(other edgeCausalPreimage) bool {
+	return p.barrier == other.barrier && p.tombstone.matchesFloor(other.tombstone.floor())
 }
 
 func (p edgeCausalPreimage) matchesNormalized(committed edgeCausalPreimage, now time.Time) bool {
@@ -62,9 +65,8 @@ type edgeCausalOverlay struct {
 
 type appliedEdgeCausalEdit struct {
 	edgeCausalOverlay
-	settled   bool
-	elapsedD4 bool
-	applied   bool
+	settled bool
+	applied bool
 }
 
 func (r AppliedEdgeRemovals[S]) settledPreimage(key EdgeKey[S]) (edgeCausalPreimage, bool) {
@@ -72,11 +74,25 @@ func (r AppliedEdgeRemovals[S]) settledPreimage(key EdgeKey[S]) (edgeCausalPreim
 	if !found || !edit.settled {
 		return edgeCausalPreimage{}, false
 	}
-	before := edit.before
-	if edit.elapsedD4 {
-		before.tombstone = tombstoneEntry{}
+	return edit.before, true
+}
+
+// The admitted postimage of a prior slot is the next slot's predecessor.
+// An uncertified standalone storage binding still takes its applied before
+// image from the current projection, before the write changes the bucket.
+func (c *GraphCache[S, T]) edgeWritePreimageLocked(key EdgeKey[S], owner *AppliedEdgeRemovals[S]) (edgeCausalPreimage, bool) {
+	if owner == nil || owner.causal == nil {
+		return edgeCausalPreimage{}, false
 	}
-	return before, true
+	edit := owner.causal[key]
+	if edit.applied {
+		return edit.after, true
+	}
+	if edit.settled {
+		return edit.before, true
+	}
+	header, present := c.appliedEdgeBucketHeaderLocked(key)
+	return c.appliedEdgeCausalPreimageLocked(key, header, present), true
 }
 
 // Admission uses the committed per-key cut plus the preceding accepted
@@ -97,7 +113,7 @@ func (c *GraphCache[S, T]) edgeAdmissionStateLocked(key EdgeKey[S], owner *Appli
 // prepareAppliedEdgeCausalEditsLocked captures the exact storage predecessor
 // before a graph-first operation can mutate the resident bucket and floors.
 func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
-	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S], now time.Time,
+	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S],
 ) (err error) {
 	if owner == nil || c.storage == nil || len(keys) == 0 {
 		return nil
@@ -129,6 +145,9 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
 		if _, captured := owner.causal[key]; captured {
 			continue
 		}
+		if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+			return errStoredEdgeAddNeedsOwner
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -138,14 +157,13 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
 		}
 		edit := appliedEdgeCausalEdit{edgeCausalOverlay: edgeCausalOverlay{before: before}, settled: certified}
 		if certified {
-			applied := c.appliedEdgePreimageLocked(key, c.edges.bucket(key.Tail, key.Head))
+			applied := c.appliedEdgeHeaderLocked(key, c.edges.bucket(key.Tail, key.Head))
 			if applied.kind == appliedEdgeOwnedAbsence || applied.kind == appliedEdgeDirty {
 				return errStoredEdgeAddNeedsOwner
 			}
-			if !applied.agreesWithCommitted(before.header, before.present) || !applied.matchesNormalized(before, now) {
+			if !applied.agreesWithCommitted(before.header, before.present) {
 				return fmt.Errorf("%w: graph-first Edge differs from its applied causal preimage", graphstore.ErrInvalidRow)
 			}
-			edit.elapsedD4 = applied.tombstone.ts == (hlc.Timestamp{}) && before.tombstone.ts != (hlc.Timestamp{})
 		}
 		owner.causal[key] = edit
 	}
@@ -154,15 +172,17 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
 
 // Record the final accepted image of this key. Repeated slots share the
 // original predecessor and replace the postimage in request order.
-func (c *GraphCache[S, T]) recordAppliedEdgeCausalEditLocked(key EdgeKey[S], owner *AppliedEdgeRemovals[S]) {
+func (c *GraphCache[S, T]) recordAppliedEdgeCausalEditLocked(key EdgeKey[S], owner *AppliedEdgeRemovals[S], after edgeCausalPreimage) {
 	if owner == nil || owner.causal == nil {
 		return
 	}
 	edit := owner.causal[key]
-	header, present := c.appliedEdgeBucketHeaderLocked(key)
-	edit.after = c.appliedEdgeCausalPreimageLocked(key, header, present)
+	edit.after = after
 	edit.applied = true
 	owner.causal[key] = edit
+	if edit.settled && owner.floorOwner != nil {
+		c.storage.retainEdgeFloorEditLocked(key, owner.floorOwner, edit.edgeCausalOverlay)
+	}
 }
 
 func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
@@ -172,7 +192,7 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 	if c.storage == nil {
 		return graphstore.ErrGenerationChanged
 	}
-	return c.storage.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+	return c.storage.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
 		if view.Lineage() != owner.lineage {
 			return graphstore.ErrGenerationChanged
 		}
@@ -180,6 +200,12 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 			edit, found := owner.causal[key]
 			if !found || !edit.applied {
 				return fmt.Errorf("%w: graph-first Edge has no accepted causal effect", graphstore.ErrInvalidRow)
+			}
+			if owner.floorOwner != nil && edit.settled && !edit.before.sameFloors(edit.after) {
+				pending := c.storage.pendingEdgeFloors[key]
+				if !pending.matches(owner.floorOwner, edit.edgeCausalOverlay) {
+					return fmt.Errorf("%w: graph-first Edge differs from its pending floor owner", graphstore.ErrInvalidRow)
+				}
 			}
 			header, present := c.appliedEdgeBucketHeaderLocked(key)
 			if header != edit.after.header || present != edit.after.present {
@@ -192,6 +218,9 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 			}
 			if !before.equal(edit.before) {
 				return fmt.Errorf("%w: graph-first Edge causal preimage changed before publication", graphstore.ErrInvalidRow)
+			}
+			if owner.preservesFloors {
+				continue
 			}
 			if err := stageEdgeCausalFloors(rows, batch, generation, physical, edit.edgeCausalOverlay); err != nil {
 				return err
@@ -217,15 +246,20 @@ func (p edgeCausalPreimage) retireBucket() edgeCausalOverlay {
 }
 
 func (p edgeCausalPreimage) afterDelete(bucket *weight, stamp hlc.Timestamp, deadline time.Time) edgeCausalPreimage {
-	p.present, p.header = bucket != nil, graphstore.Edge{}
-	if bucket != nil {
-		p.header = edgeBucketHeader(bucket)
-	}
+	p = p.withBucket(bucket)
 	if !stamp.Less(p.barrier) {
 		p.barrier = hlc.Timestamp{}
 	}
 	if retained, accepted := p.tombstone.replace(stamp, deadline); accepted {
 		p.tombstone = retained
+	}
+	return p
+}
+
+func (p edgeCausalPreimage) withBucket(bucket *weight) edgeCausalPreimage {
+	p.present, p.header = bucket != nil, graphstore.Edge{}
+	if bucket != nil {
+		p.header = edgeBucketHeader(bucket)
 	}
 	return p
 }
@@ -240,6 +274,13 @@ func (c *GraphCache[S, T]) applyEdgeCausalOverlayWithUndoLocked(
 	key EdgeKey[S], overlay edgeCausalOverlay, undo *stagedIndexedDeadlineUndo[EdgeKey[S], hlc.Timestamp],
 ) {
 	before, after := overlay.before, overlay.after
+	if !before.sameFloors(after) && c.storage != nil && c.storage.edgeFloorReplay != nil {
+		if !c.storeReplayedEdgeFloorsLocked(key,
+			graphstore.EdgeCausalFloors{Barrier: before.barrier, Tombstone: before.tombstone.floor()},
+			graphstore.EdgeCausalFloors{Barrier: after.barrier, Tombstone: after.tombstone.floor()}) {
+			return
+		}
+	}
 	if before.barrier != after.barrier {
 		if after.barrier == (hlc.Timestamp{}) {
 			delete(c.edgeCausalBarriers, key)
@@ -305,11 +346,19 @@ func edgeBucketHeader(bucket *weight) graphstore.Edge {
 // cache lock keeps the adjacency and owner fixed. The bucket lock stabilizes
 // its fold and journal, which ordinary readers can also access.
 func (c *GraphCache[S, T]) appliedEdgePreimageLocked(key EdgeKey[S], bucket *weight) appliedEdgePreimage {
+	applied := c.appliedEdgeHeaderLocked(key, bucket)
+	if applied.kind == appliedEdgeCold || applied.kind == appliedEdgeMissing {
+		applied.edgeCausalPreimage = c.appliedEdgeCausalPreimageLocked(key, applied.header, applied.present)
+	}
+	return applied
+}
+
+func (c *GraphCache[S, T]) appliedEdgeHeaderLocked(key EdgeKey[S], bucket *weight) appliedEdgePreimage {
 	if c.storage != nil && c.storage.detachedReset(graphstore.EdgeKey[S](key)) != nil {
 		return appliedEdgePreimage{kind: appliedEdgeOwnedAbsence}
 	}
 	if bucket == nil {
-		return appliedEdgePreimage{kind: appliedEdgeMissing, edgeCausalPreimage: c.appliedEdgeCausalPreimageLocked(key, graphstore.Edge{}, false)}
+		return appliedEdgePreimage{kind: appliedEdgeMissing}
 	}
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
@@ -318,7 +367,7 @@ func (c *GraphCache[S, T]) appliedEdgePreimageLocked(key EdgeKey[S], bucket *wei
 	}
 	return appliedEdgePreimage{
 		kind:               appliedEdgeCold,
-		edgeCausalPreimage: c.appliedEdgeCausalPreimageLocked(key, graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}, true),
+		edgeCausalPreimage: edgeCausalPreimage{header: graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}, present: true},
 		summary:            bucket.fold,
 		summaryInvalid:     bucket.storedSummaryInvalid,
 	}

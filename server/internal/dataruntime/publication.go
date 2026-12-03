@@ -729,12 +729,12 @@ func (s *Executor) newLocalGraphDeleteEffectLocked(op *pb.MutationOp, ts hlc.Tim
 	return effect, nil
 }
 
-func (s *Executor) publishLocalGraphAddLocked(mutation *pb.Mutation, accepted graphcache.EdgeAddOutcomes, revivals graphcache.EdgeEndpointRevivals[string]) error {
+func (s *Executor) publishLocalGraphAddLocked(mutation *pb.Mutation, accepted graphcache.EdgeAddOutcomes, effects graphcache.EdgeAddStorageEffects[string]) error {
 	effect, err := newGraphAddEffectEnvelope(mutation, accepted)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("local Add publication evidence: %w", err))
 	}
-	effect.endpointRevivals = revivals
+	effect.addStorage = effects
 	return s.publishLocalGraphEffectLocked(effect)
 }
 

@@ -400,7 +400,8 @@ func (db *DB) reclaimChunk(ctx context.Context, id uint64) (bool, error) {
 	if id == 0 || id > db.head.allocated {
 		return false, ErrInvalidManifest
 	}
-	if id == db.head.active || id == db.vertexFloorReplay || (db.staging != nil && db.staging.id == id) {
+	if id == db.head.active || id == db.vertexFloorReplay || id == db.edgeFloorReplay ||
+		(db.staging != nil && db.staging.id == id) {
 		return true, nil
 	}
 	db.pinMu.Lock()

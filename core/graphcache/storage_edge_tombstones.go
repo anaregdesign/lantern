@@ -7,11 +7,13 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 type appliedEdgeFloorCut struct {
 	witness graphstore.EdgeTombstoneWitness
 	census  graphstore.EdgeFloorCensus
+	oldest  time.Time // Applied deadline after pending D4 edits.
 }
 
 // CertifyStorageEdgeTombstones records the exact private startup cut after
@@ -40,7 +42,7 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 		if err := c.verifyEdgeCausalCensusLocked(ctx, view, census); err != nil {
 			return err
 		}
-		c.storage.edgeFloors.Store(&appliedEdgeFloorCut{witness: witness, census: census})
+		c.storage.edgeFloors.Store(&appliedEdgeFloorCut{witness: witness, census: census, oldest: census.OldestDeadline})
 		return nil
 	})
 }
@@ -132,20 +134,42 @@ func (s *storageResidency[S, T]) checkAppliedEdgeTombstoneCut(ctx context.Contex
 	return nil
 }
 
+func (s *storageResidency[S, T]) withBorrowedEdgeFloorCut(ctx context.Context, snapshot *tarp.Snapshot, generation uint64,
+	write func(*graphstore.ReadView) error,
+) error {
+	if fault := s.fault.Load(); fault != nil {
+		return *fault
+	}
+	return s.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+		if err := s.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+			return err
+		}
+		return write(view)
+	})
+}
+
 // StorageEdgeTombstonesPublished acknowledges a durable Edge writer or
 // generation selection while the serving owner excludes other publications.
 func (c *GraphCache[S, T]) StorageEdgeTombstonesPublished(previous, published graphstore.EdgeTombstoneWitness) error {
+	return c.acknowledgeEdgeFloorCut(previous, published, nil)
+}
+
+func (c *GraphCache[S, T]) acknowledgeEdgeFloorCut(previous, published graphstore.EdgeTombstoneWitness,
+	verify func(*graphstore.ReadView, graphstore.EdgeFloorCensus, graphstore.EdgeFloorCensus) error,
+) error {
 	if !previous.Certified() {
 		return nil
 	}
 	if c.storage == nil {
 		return graphstore.ErrGenerationChanged
 	}
+	c.storage.edgeDeadlineMu.Lock()
+	defer c.storage.edgeDeadlineMu.Unlock()
 	current := c.storage.edgeFloors.Load()
 	if current == nil || current.witness != previous || !published.Certified() {
 		return c.storage.fence(fmt.Errorf("%w: Edge floor publication does not acknowledge the applied cut", graphstore.ErrInvalidRow))
 	}
-	if published == previous {
+	if published == previous && verify == nil {
 		return nil
 	}
 	ctx := context.Background()
@@ -161,7 +185,16 @@ func (c *GraphCache[S, T]) StorageEdgeTombstonesPublished(previous, published gr
 		if err != nil {
 			return err
 		}
-		if !c.storage.edgeFloors.CompareAndSwap(current, &appliedEdgeFloorCut{witness: witness, census: census}) {
+		if verify != nil {
+			if err := verify(view, current.census, census); err != nil {
+				return err
+			}
+		}
+		oldest, err := c.storage.edgeMinimumOnCutLocked(ctx, view, census)
+		if err != nil {
+			return err
+		}
+		if witness != previous && !c.storage.edgeFloors.CompareAndSwap(current, &appliedEdgeFloorCut{witness: witness, census: census, oldest: oldest}) {
 			return fmt.Errorf("%w: Edge floor publication does not acknowledge the applied cut", graphstore.ErrInvalidRow)
 		}
 		return nil

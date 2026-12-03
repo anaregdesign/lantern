@@ -242,7 +242,7 @@ func (*pendingStoredResetReader[S, T]) resetFollowsSources(graphstore.Edge, hlc.
 // already belong to the active cut and survive both batch and spooled writes.
 func (r *pendingStoredResetReader[S, T]) storeRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64) error {
 	key := r.base.key
-	return r.base.store.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+	return r.base.store.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
 		header, found, err := rows.GetEdge(snapshot, generation, key)
 		if err != nil {
 			return err

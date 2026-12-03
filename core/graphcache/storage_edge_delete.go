@@ -168,7 +168,7 @@ func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *grap
 	if err := s.cache.StorageError(); err != nil {
 		return err
 	}
-	return s.cache.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+	return s.cache.storage.withBorrowedEdgeFloorCut(ctx, snap, gen, func(view *graphstore.ReadView) error {
 		for _, plan := range s.plans {
 			if err := ctx.Err(); err != nil {
 				return err

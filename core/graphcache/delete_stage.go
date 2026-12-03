@@ -256,7 +256,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	if stored {
 		err = stage.planStoredDeletes(ctx, keys, now)
 	} else {
-		err = stage.prepareFallbackCausalEditsLocked(ctx, keys, now)
+		err = stage.prepareFallbackCausalEditsLocked(ctx, keys)
 		if err == nil {
 			err = stage.planCacheDeletes(keys, now)
 		}
@@ -312,9 +312,9 @@ func (stage *stagedEdgeDelete[S, T]) plannedKeys() []EdgeKey[S] {
 	return keys
 }
 
-func (stage *stagedEdgeDelete[S, T]) prepareFallbackCausalEditsLocked(ctx context.Context, keys []EdgeKey[S], now time.Time) error {
+func (stage *stagedEdgeDelete[S, T]) prepareFallbackCausalEditsLocked(ctx context.Context, keys []EdgeKey[S]) error {
 	stage.fallback = EdgeWritesWithoutRemovals[S]()
-	return stage.cache.prepareAppliedEdgeCausalEditsLocked(ctx, keys, &stage.fallback, now)
+	return stage.cache.prepareAppliedEdgeCausalEditsLocked(ctx, keys, &stage.fallback)
 }
 
 func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], now time.Time) error {
@@ -503,7 +503,7 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 			}
 		}
 		c.applyEdgeCausalOverlayWithUndoLocked(plan.key, edgeCausalOverlay{before: before, after: after}, &s.undo.deadlines)
-		c.recordAppliedEdgeCausalEditLocked(plan.key, &s.fallback)
+		c.recordAppliedEdgeCausalEditLocked(plan.key, &s.fallback, after)
 	}
 	complete = true
 }

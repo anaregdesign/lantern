@@ -24,19 +24,26 @@ type materializedVertexFloors struct {
 const maxOmittedReceiptVertexPayload = 8 << 10
 
 type storageResidency[S comparable, T any] struct {
-	rows               *graphstore.Rows[S, T]
-	db                 *graphstore.DB
-	expectedGeneration uint64
-	fault              atomic.Pointer[error]
-	vertexD4           atomic.Pointer[graphstore.VertexTombstoneWitness]
-	contributionD4     atomic.Pointer[graphstore.ContributionTombstoneWitness]
-	edgeFloors         atomic.Pointer[appliedEdgeFloorCut]
-	recoveryAt         time.Time
-	recoveryExpired    bool
+	rows                        *graphstore.Rows[S, T]
+	db                          *graphstore.DB
+	expectedGeneration          uint64
+	fault                       atomic.Pointer[error]
+	vertexD4                    atomic.Pointer[graphstore.VertexTombstoneWitness]
+	contributionD4              atomic.Pointer[graphstore.ContributionTombstoneWitness]
+	edgeFloors                  atomic.Pointer[appliedEdgeFloorCut]
+	edgeDeadlineMu              sync.Mutex
+	pendingEdgeDeadlines        map[EdgeKey[S]]edgeCausalOverlay    // edgeDeadlineMu
+	pendingEdgeFloors           map[EdgeKey[S]]pendingEdgeFloorEdit // graph mu
+	pendingContributionDeletes  map[EdgeKey[S]]int                  // graph mu
+	pendingContributionWriters  map[*AppliedContributionDeletes[S, T]]struct{}
+	contributionEdgeRetirements map[EdgeKey[S]]contributionEdgeRetirement // graph mu
+	recoveryAt                  time.Time
+	recoveryExpired             bool
 
 	// Borrows the exact private restoration cut until the row walk returns.
 	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]
 	vertexFloorReplay        *graphstore.VertexFloorReplayOverlay[S, T] // Retained across rejected Snapshot selectors.
+	edgeFloorReplay          *graphstore.EdgeFloorReplayOverlay[S, T]
 	// Count the applied physical Vertex set independently of payload residency.
 	// The graph lock covers its mutation, rollback and whole-state replacement.
 	vertexCount int
@@ -304,13 +311,19 @@ func (c *GraphCache[S, T]) EquivalentStorageGenerationPublished() {
 }
 
 func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
+	if len(c.storage.pendingEdgeFloors) != 0 || len(c.storage.pendingContributionDeletes) != 0 {
+		_ = c.storage.fence(fmt.Errorf("%w: graph selection left a pending Edge floor owner", graphstore.ErrGenerationChanged))
+		return
+	}
 	if c.hasPendingVertexAbsencesLocked() {
 		_ = c.storage.fence(ErrStoredVertexAbsencePending)
 		return
 	}
 	if c.storage.graphSnapshotReplay {
 		c.releaseVertexFloorReplayLocked()
+		c.releaseEdgeFloorReplayLocked()
 		c.storage.graphSnapshotReplay = false
+		c.storage.contributionEdgeRetirements = nil
 		c.vertexBarrierEdits = nil
 		c.vertexTombstoneEdits = nil
 		if c.storage.readsSettledVertexBarriers() {
@@ -330,6 +343,10 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 	if c.storage == nil {
 		return
 	}
+	if len(c.storage.pendingContributionDeletes) != 0 {
+		_ = c.storage.fence(fmt.Errorf("%w: graph selection left a pending contribution writer", graphstore.ErrGenerationChanged))
+		return
+	}
 	if c.hasPendingVertexAbsencesLocked() {
 		_ = c.storage.fence(ErrStoredVertexAbsencePending)
 		return
@@ -341,7 +358,9 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 	c.vertexBarrierEdits = nil
 	c.vertexTombstoneEdits = nil
 	c.releaseVertexFloorReplayLocked()
+	c.releaseEdgeFloorReplayLocked()
 	c.storage.graphSnapshotReplay = false
+	c.storage.contributionEdgeRetirements = nil
 	c.storage.materializedVertexFloors = materialized
 	if c.storage.readsSettledVertexBarriers() {
 		c.vertexCausalBarriers = nil
@@ -366,6 +385,13 @@ func (c *GraphCache[S, T]) releaseVertexFloorReplayLocked() {
 	if c.storage.vertexFloorReplay != nil {
 		c.storage.vertexFloorReplay.Close()
 		c.storage.vertexFloorReplay = nil
+	}
+}
+
+func (c *GraphCache[S, T]) releaseEdgeFloorReplayLocked() {
+	if c.storage.edgeFloorReplay != nil {
+		c.storage.edgeFloorReplay.Close()
+		c.storage.edgeFloorReplay = nil
 	}
 }
 

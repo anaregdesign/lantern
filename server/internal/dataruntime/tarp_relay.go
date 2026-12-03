@@ -204,14 +204,14 @@ func (r *tarpRelay) writeWithApplyWindow(
 	entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, prepared *tarpAcknowledgedOrigins,
 ) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
-	var appliedContributionDelete bool
+	var contributionDelete *graphcache.AppliedContributionDeletes[string, *pb.Vertex]
 	var addOwner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
 	var resetOwner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 	if effect, ok := entry.Op.(*graphDeleteEffectEnvelope); staged == nil && ok && effect != nil {
 		switch {
 		case effect.contributionRows != nil:
-			staged = effect.contributionRows
-			appliedContributionDelete = true
+			contributionDelete = effect.contributionRows
+			staged = contributionDelete
 		case effect.ownedReset != nil:
 			resetOwner = effect.ownedReset
 			staged = resetOwner
@@ -231,7 +231,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 	// A selected absence can remove Search documents and still contributes to
 	// the journal. It cannot introduce a document that requires admission.
 	_, appliedVertexAbsence := staged.(*graphcache.StoredVertexAbsence[string, *pb.Vertex])
-	stagedSearchAdmission := staged != nil && !appliedContributionDelete && !appliedVertexAbsence && addOwner == nil && resetOwner == nil
+	stagedSearchAdmission := staged != nil && contributionDelete == nil && !appliedVertexAbsence && addOwner == nil && resetOwner == nil
 	if edgeAdd, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
 		stagedSearchAdmission = edgeAdd.RequiresSearchAdmission()
 		if edgeAdd.OverlapsStoredEdgeAddOwner() {
@@ -280,8 +280,11 @@ func (r *tarpRelay) writeWithApplyWindow(
 		switch effect := entry.Op.(type) {
 		case *graphAddEffectEnvelope:
 			keys = graphOnlyAddStorageKeys(keys, effect)
-			keys.EdgeRemovals = graphcache.EdgeAppendsPreservingCausalFloors[string]()
-			endpointRevivals = effect.endpointRevivals
+			keys.EdgeRemovals = effect.addStorage.Floors
+			if !keys.EdgeRemovals.HasWriteScope() {
+				keys.EdgeRemovals = graphcache.EdgeAppendsPreservingCausalFloors[string]()
+			}
+			endpointRevivals = effect.addStorage.EndpointRevivals
 		case *graphPutEffectEnvelope:
 			keys.EdgeRemovals = effect.edgeRemovals
 			endpointRevivals = effect.endpointRevivals
@@ -457,7 +460,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 		case addOwner != nil:
 			addOwner.StoragePublished()
 		case resetOwner != nil:
-			resetOwner.StoragePublished()
+			// The Edge floor acknowledgement below still needs this owner.
 		case vertexWrite != nil:
 			owner := vertexWrite.owner
 			if owner.absence != nil {
@@ -472,7 +475,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 			for _, i := range vertexWrite.floorWrote {
 				r.graph.StorageVertexFloorPublished(owner.items[i].key, graphstore.Floor{HLC: owner.stamp, Expiration: owner.tombstoneExpiration})
 			}
-		case !appliedContributionDelete:
+		case contributionDelete == nil:
 			if edgeDelete, ok := staged.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); ok {
 				edgeDelete.StorageEdgesPublished()
 			}
@@ -499,8 +502,19 @@ func (r *tarpRelay) writeWithApplyWindow(
 		if err := r.graph.StorageVertexTombstonesPublished(expectedD4.Vertex, publishedD4.Vertex); err != nil {
 			return nil, &tarp.OpError{Operation: "acknowledge Vertex tombstone publication", Outcome: tarp.Committed, Err: err}
 		}
-		if err := r.graph.StorageEdgeTombstonesPublished(expectedD4.Edge, publishedD4.Edge); err != nil {
+		switch {
+		case resetOwner != nil:
+			err = r.graph.StorageEdgeResetsPublished(expectedD4.Edge, publishedD4.Edge, resetOwner)
+		case contributionDelete != nil:
+			err = r.graph.StorageContributionEdgeFloorsPublished(expectedD4.Edge, publishedD4.Edge, contributionDelete)
+		default:
+			err = r.graph.StorageEdgeWritePublished(expectedD4.Edge, publishedD4.Edge, keys)
+		}
+		if err != nil {
 			return nil, &tarp.OpError{Operation: "acknowledge Edge tombstone publication", Outcome: tarp.Committed, Err: err}
+		}
+		if resetOwner != nil {
+			resetOwner.StoragePublished()
 		}
 		contributionKeys := keys.Contributions
 		if tx, ok := staged.(*graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex]); ok {

@@ -15,6 +15,96 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestStagedEdgeAddRejectsFloorCutDriftBeforeSourceWrite(t *testing.T) {
+	for _, mode := range []string{"stored", "fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := graphstore.EdgeKey[string]{Tail: "t", Head: "h"}
+			d3 := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
+			stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+			if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(
+					rows.PutVertex(w, g, key.Tail, graphstore.Vertex[string]{Value: "tail", HLC: stamp(1)}),
+					rows.PutVertex(w, g, key.Head, graphstore.Vertex[string]{Value: "head", HLC: stamp(1)}),
+					putTestResetEdge(rows, w, g, key, graphstore.Edge{HLC: stamp(2)}, graphstore.Source{HLC: stamp(2), Weight: 3}),
+					rows.PutFloor(w, g, d3, graphstore.Floor{HLC: stamp(1)}),
+					rows.MarkSourceOrder(w, g),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
+			graph := NewGraphCacheWithStaging[string, string](time.Hour)
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				return graph.RestoreStorage(ctx, rows, view)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+				t.Fatal(err)
+			}
+			id := ContribID{3}
+			items := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, ContribID: id, Weight: 2, NoEndpointCreation: true}}
+			var tx *EdgeAddTransaction[string, string]
+			if mode == "stored" {
+				tx, err = graph.TryStoredEdgeAppend(ctx, items, stamp(5), nil)
+			} else {
+				// The fallback uses the same selected predecessor when it
+				// records the accepted image after applying the Source.
+				graph.edgeCausalBarriers[key] = stamp(9)
+				tx, err = graph.BeginReplicatedEdgeAdd(items, stamp(5))
+			}
+			if err != nil || tx == nil || len(tx.Result()) != 1 || !tx.Result()[0].Accepted {
+				t.Fatalf("initial Add = %v/%v", tx, err)
+			}
+			defer tx.Abort()
+			if mode == "fallback" {
+				edit := tx.stage.floorReads.causal[key]
+				if !edit.applied || edit.after.barrier != stamp(1) {
+					t.Fatalf("staged Add recorded the resident barrier: %+v", edit)
+				}
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				unrelated := d3
+				unrelated.Head = "unrelated"
+				return rows.PutFloor(w, gen, unrelated, graphstore.Floor{HLC: stamp(4)})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{
+					Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true,
+				})
+			}); !errors.Is(err, graphstore.ErrInvalidRow) {
+				t.Fatalf("staged Add accepted an unacknowledged Edge cut: %v", err)
+			}
+			tx.Abort()
+			if got, found := graph.GetWeight(key.Tail, key.Head); !found || got != 3 {
+				t.Fatalf("staged Add leaked into applied state after Abort: %v/%t", got, found)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: id}); err != nil || found {
+					t.Fatalf("refused Add published its Source: %t/%v", found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestStoredFirstEdgePromotesOmittedPermanentEndpoints(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -1478,11 +1568,12 @@ func testFirstEdgeResolvesOmittedFiniteEndpoint(t *testing.T, lane string, impli
 			}
 			revivals = effects.EndpointRevivals
 		} else {
-			result, observed, err := graph.AddEdgesCapturingEndpointRevivals([]EdgeItem[string]{item}, stamp, admission)
+			result, effects, err := graph.AddEdgesCapturingStorageEffects(ctx, []EdgeItem[string]{item}, stamp, admission)
 			if err != nil || !slices.Equal(result, EdgeAddOutcomes{{Accepted: true, Effective: 3}}) {
 				t.Fatalf("direct Add = %v/%v", result, err)
 			}
-			revivals = observed
+			revivals = effects.EndpointRevivals
+			keys.EdgeRemovals = effects.Floors
 		}
 		if want != original && len(revivals) != 1 {
 			t.Fatalf("implicit revival proof = %v", revivals)

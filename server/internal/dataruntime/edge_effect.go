@@ -73,16 +73,16 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
 		return nil, err
 	}
-	var revivals graphcache.EdgeEndpointRevivals[string]
+	var effects graphcache.EdgeAddStorageEffects[string]
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
-		results, revivals, err = graph.AddEdgesCapturingEndpointRevivals(items, ts, admission)
+		results, effects, err = graph.AddEdgesCapturingStorageEffects(ctx, items, ts, admission)
 	} else {
 		results, err = s.mutations.AddEdgesWithAdmission(items, ts, admission)
 	}
 	if err != nil {
 		return nil, writeError(err)
 	}
-	return results, s.publishLocalGraphAddLocked(m, results, revivals)
+	return results, s.publishLocalGraphAddLocked(m, results, effects)
 }
 
 // Callers already own the serving cut. A definite WAL rejection leaves the
@@ -352,26 +352,26 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 	return graphApplyResult{opName: name, walOp: effect}, nil
 }
 
-func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, graphcache.EdgeEndpointRevivals[string], error) {
+func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, graphcache.EdgeAddStorageEffects[string], error) {
 	if len(items) == 1 && s.publicationFaultCount != 0 && s.runtime != nil &&
 		s.runtime.tarp != nil && !s.runtime.ReceiptsEnabled() {
 		if graph, ok := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex]); ok && s.runtime.graph == graph {
 			duplicate, err := graph.TryPendingStoredEdgeAddDuplicate(ctx, items[0], ts)
 			if err != nil {
-				return nil, nil, writeError(err)
+				return nil, graphcache.EdgeAddStorageEffects[string]{}, writeError(err)
 			}
 			if duplicate != nil {
-				return graphcache.EdgeAddOutcomes{*duplicate}, nil, nil
+				return graphcache.EdgeAddOutcomes{*duplicate}, graphcache.EdgeAddStorageEffects[string]{}, nil
 			}
 		}
 	}
 	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
-		return nil, nil, err
+		return nil, graphcache.EdgeAddStorageEffects[string]{}, err
 	}
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
-		return graph.AddEdgesCapturingEndpointRevivals(items, ts, nil)
+		return graph.AddEdgesCapturingStorageEffects(ctx, items, ts, nil)
 	}
-	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), nil, nil
+	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), graphcache.EdgeAddStorageEffects[string]{}, nil
 }
 
 // The fallback graph-first Add writes a whole touched bucket and can refresh

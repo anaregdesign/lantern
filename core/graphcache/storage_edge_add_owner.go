@@ -37,6 +37,7 @@ type StoredEdgeAddOwner[S comparable, T any] struct {
 type ownedStoredEdgeAppend[S comparable] struct {
 	key          graphstore.EdgeKey[S]
 	header       graphstore.Edge
+	floorCut     edgeCausalPreimage
 	rows         []storedEdgeAppendSource
 	pruneDigest  *graphstore.ExpiredSourceDigest
 	sharedHeader bool
@@ -234,7 +235,7 @@ func (s *stagedEdgeAdd[S, T]) newStoredEdgeAddOwner(token *storedEdgeAddOwnershi
 		}
 		owner.buckets = append(owner.buckets, ownedStoredEdgeAppend[S]{
 			key: graphstore.EdgeKey[S](bucket.plan.key), header: bucket.header, rows: bucket.sources,
-			pruneDigest: bucket.pruneDigest, sharedHeader: bucket.sharedHeader, edgeOnly: bucket.edgeOnly,
+			floorCut: bucket.floorCut, pruneDigest: bucket.pruneDigest, sharedHeader: bucket.sharedHeader, edgeOnly: bucket.edgeOnly,
 		})
 	}
 	return owner
@@ -272,11 +273,13 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppendOverPending(ctx context.Contex
 
 	grouped := make(map[graphstore.EdgeKey[S]][]int)
 	var order []graphstore.EdgeKey[S]
+	certified := c.appliedEdgeTombstoneWitness().Certified()
 	for i, item := range items {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if item.ContribID.IsZero() || c.edgeAddEffectLocked(item.Tail, item.Head, item.ContribID, stamp, now) != appendSource {
+		if item.ContribID.IsZero() || !certified &&
+			c.edgeAddEffectLocked(item.Tail, item.Head, item.ContribID, stamp, now) != appendSource {
 			return nil
 		}
 		key := graphstore.EdgeKey[S]{Tail: item.Tail, Head: item.Head}
@@ -343,7 +346,7 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 	var pending *pendingStoredEdgeReader[S, T]
 	var dirty bool
 	plan := &stagedEdgeAddPlan[S]{key: EdgeKey[S](key), before: before}
-	if store.detachedReset(key) != nil {
+	if store.detachedReset(key) != nil || store.hasPendingEdgeFloor(EdgeKey[S](key)) || store.hasContributionEdgeDependencyLocked(EdgeKey[S](key)) {
 		return nil, nil // The original Add/terminal Delete still owns this key.
 	}
 	if before == nil {
@@ -419,7 +422,8 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 		return nil, err
 	}
 	state := preimage.state()
-	if pending.created && (!edgeAddFloorFree(state) || c.edgeHasFloorsLocked(EdgeKey[S](key))) {
+	if pending.created && (!edgeAddFloorFree(state) ||
+		!c.appliedEdgeTombstoneWitness().Certified() && c.edgeHasFloorsLocked(EdgeKey[S](key))) {
 		return nil, nil
 	}
 	for _, row := range pending.sources {
@@ -440,16 +444,20 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			return nil, err
 		}
 		id := graphstore.SourceID{ContribID: item.ContribID}
-		floor, floorFound, err := c.readCommittedContributionFloorOnCut(ctx, view, EdgeContributionKey[S]{
+		contribution := EdgeContributionKey[S]{
 			Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
-		})
+		}
+		floor, floorFound, err := c.readCommittedContributionFloorOnCut(ctx, view, contribution)
 		if err != nil {
 			return nil, err
 		}
-		_, retainedContribution := c.edgeContributionTombstones.lookup(EdgeContributionKey[S]{
-			Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
-		})
+		retained, retainedContribution := c.residentContributionFloorLocked(contribution)
 		if pending.created && (floorFound || retainedContribution) {
+			return nil, nil
+		}
+		// A pending exact Source retirement remains part of admission until
+		// its own writer publishes it alongside the committed Edge cut.
+		if retainedContribution && !retained.expiration.IsZero() && now.Before(retained.expiration) {
 			return nil, nil
 		}
 		state.contribution = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
@@ -547,7 +555,7 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 	plan.after = after
 	return &storedEdgeAppendBucket[S]{
 		plan: plan, header: header, present: present, create: !present, sharedHeader: !present,
-		edgeOnly: edgeOnly, sources: added, pruneDigest: prune,
+		edgeOnly: edgeOnly, sources: added, pruneDigest: prune, floorCut: preimage,
 	}, nil
 }
 
@@ -619,7 +627,7 @@ func (o *StoredEdgeAddOwner[S, T]) StoreRows(ctx context.Context, rows *graphsto
 	if err := c.StorageError(); err != nil {
 		return err
 	}
-	return o.storage.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+	return o.storage.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
 		if view.Lineage() != o.lineage {
 			return graphstore.ErrGenerationChanged
 		}
@@ -703,6 +711,7 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 		return errStoredEdgeAddNeedsOwner
 	}
 	resetCommitted, createHeader := false, false
+	var floorCut edgeCausalPreimage
 	if pending.reset == nil {
 		header, found, err := rows.GetEdge(snapshot, generation, ownedBucket.key)
 		if err != nil {
@@ -722,6 +731,13 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 
 			createHeader = true
 		}
+		floorCut, err = readStoredEdgeCausalFloors(ctx, rows, view, ownedBucket.key, ownedBucket.header, found)
+		if err != nil {
+			return err
+		}
+		if !floorCut.sameFloors(ownedBucket.floorCut) {
+			return errStoredEdgeAddNeedsOwner
+		}
 	} else {
 		var err error
 		resetCommitted, err = pending.reset.verifyAddCut(ctx, view, ownedBucket.header)
@@ -734,11 +750,7 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 	}
 	checkSharedHeader := ownedBucket.sharedHeader && pending.reset == nil
 	if checkSharedHeader {
-		preimage, err := readStoredEdgeCausalFloors(ctx, rows, view, ownedBucket.key, ownedBucket.header, !createHeader)
-		if err != nil {
-			return err
-		}
-		if !edgeAddFloorFree(preimage.state()) {
+		if !edgeAddFloorFree(floorCut.state()) {
 			return errStoredEdgeAddNeedsOwner
 		}
 		if !ownedBucket.edgeOnly {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -59,6 +60,26 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		// An absent Edge after its Delete commits still has an applied
 		// original owner to repair, even when its visible graph matches.
 		return false, nil
+	}
+	var settledEdge *appliedEdgeFloorCut
+	if c.storage != nil && !c.storage.graphSnapshotReplay {
+		if len(c.storage.pendingEdgeFloors) != 0 || len(c.storage.pendingContributionDeletes) != 0 || len(c.storage.contributionEdgeRetirements) != 0 {
+			return false, nil
+		}
+		settledEdge = c.storage.edgeFloors.Load()
+	}
+	if settledEdge != nil {
+		witness, err := view.EdgeTombstoneWitness(ctx)
+		if err != nil || witness != settledEdge.witness {
+			return false, err
+		}
+		census, err := view.EdgeFloorCensus(ctx)
+		if err != nil {
+			return false, err
+		}
+		if census != settledEdge.census {
+			return false, fmt.Errorf("%w: compared Edge census differs from the applied cut", graphstore.ErrInvalidRow)
+		}
 	}
 	var vertices, clocks int
 	allCold := coldVertices != nil && c.hasReusableVertexStorageLocked()
@@ -116,9 +137,22 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		}
 	}
 	var floors int
+	var edgeBarriers, edgeTombstones uint64
 	for row, err := range rows.Floors(ctx, view.Snapshot, view.Generation) {
 		if err != nil {
 			return false, err
+		}
+		if settledEdge != nil && row.Key.Kind == graphstore.EdgeBarrier {
+			edgeBarriers++
+			continue
+		}
+		if settledEdge != nil && row.Key.Kind == graphstore.EdgeTombstone {
+			edge := graphstore.EdgeKey[S]{Tail: row.Key.Tail, Head: row.Key.Head}
+			if _, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), edge); err != nil {
+				return false, err
+			}
+			edgeTombstones++
+			continue
 		}
 		var expected tombstoneEntry
 		var ok bool
@@ -151,7 +185,13 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		}
 		floors++
 	}
-	if floors != c.vertexBarrierCount+len(c.edgeCausalBarriers)+c.vertexTombstoneCountLocked()+c.edgeTombstoneDeadlines.Len()+c.contributionTombstoneCountLocked() {
+	wantFloors := c.vertexBarrierCount + c.vertexTombstoneCountLocked() + c.contributionTombstoneCountLocked()
+	if settledEdge == nil {
+		wantFloors += len(c.edgeCausalBarriers) + c.edgeTombstoneDeadlines.Len()
+	} else if edgeBarriers != settledEdge.census.Barriers || edgeTombstones != settledEdge.census.Tombstones {
+		return false, fmt.Errorf("%w: compared Edge floors differ from their confirmed census", graphstore.ErrInvalidRow)
+	}
+	if floors != wantFloors {
 		return false, nil
 	}
 	// Nonresident payloads belong to the active durable revision. A retired

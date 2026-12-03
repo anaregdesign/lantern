@@ -1,6 +1,10 @@
 package graphcache
 
-import "github.com/anaregdesign/lantern/core/search"
+import (
+	"time"
+
+	"github.com/anaregdesign/lantern/core/search"
+)
 
 // VertexCount returns the applied physical Vertex count under an RLock.
 // Elapsed entries remain counted until reclamation.
@@ -50,7 +54,7 @@ func (c *GraphCache[S, T]) VertexHLCHighWater() int {
 func (c *GraphCache[S, T]) CausalBarrierCounts() (vertices, edges int) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.vertexBarrierCount, len(c.edgeCausalBarriers)
+	return c.vertexBarrierCount, c.appliedEdgeBarrierCountLocked()
 }
 
 // CapacityFootprint returns the identities retained by the live graph or by
@@ -62,7 +66,39 @@ func (c *GraphCache[S, T]) CausalBarrierCounts() (vertices, edges int) {
 func (c *GraphCache[S, T]) CapacityFootprint() (vertices, edges int) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.vertexCountLocked() + c.vertexBarrierCount, c.edges.count() + len(c.edgeCausalBarriers)
+	return c.vertexCountLocked() + c.vertexBarrierCount, c.edges.count() + c.appliedEdgeBarrierCountLocked()
+}
+
+func (c *GraphCache[S, T]) appliedEdgeBarrierCountLocked() int {
+	if cut := c.appliedEdgeCensusForStatsLocked(); cut != nil {
+		count := int(cut.census.Barriers)
+		for _, edit := range c.storage.pendingEdgeFloors {
+			count += floorCountChange(edit.before.barrier, edit.after.barrier)
+		}
+		for _, retirement := range c.storage.contributionEdgeRetirements {
+			count += floorCountChange(retirement.before.barrier, retirement.after.barrier)
+		}
+		return count
+	}
+	return len(c.edgeCausalBarriers)
+}
+
+func (c *GraphCache[S, T]) appliedEdgeCensusForStatsLocked() *appliedEdgeFloorCut {
+	store := c.storage
+	if store == nil || store.recoveryExpired || store.graphSnapshotReplay {
+		return nil
+	}
+	return store.edgeFloors.Load()
+}
+
+func (c *GraphCache[S, T]) appliedEdgeTombstoneMinimumLocked() time.Time {
+	store := c.storage
+	if store != nil && !store.recoveryExpired && !store.graphSnapshotReplay {
+		if cut := store.edgeFloors.Load(); cut != nil {
+			return cut.oldest
+		}
+	}
+	return c.edgeTombstoneMinimumLocked()
 }
 
 // SearchIndexStats returns the current number of distinct terms and indexed

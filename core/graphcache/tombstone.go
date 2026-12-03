@@ -70,6 +70,14 @@ func (c *GraphCache[S, T]) setEdgeTombstoneLocked(tail, head S, ts hlc.Timestamp
 	if !ok {
 		return
 	}
+	if !previous.matchesFloor(retained.floor()) && c.storage != nil && c.storage.edgeFloorReplay != nil {
+		before := c.residentEdgeFloorsLocked(key)
+		after := before
+		after.Tombstone = retained.floor()
+		if !c.storeReplayedEdgeFloorsLocked(key, before, after) {
+			return
+		}
+	}
 	before := found || c.edgeHasCausalStateLocked(key)
 	c.edgeTombstoneDeadlines.upsert(key, retained.expiration, retained.ts)
 	c.accountEdgeTombstoneDeadlineLocked(key, previous.expiration, retained.expiration)
@@ -262,7 +270,7 @@ func (c *GraphCache[S, T]) DeleteEdgeHLC(tail, head S, ts hlc.Timestamp, expirat
 	if !c.edgeWriteAllowedLockedAt(deleteWrite, tail, head, ts, now) {
 		return false
 	}
-	existed, _ := c.applyEdgeDeleteLocked(EdgeKey[S]{Tail: tail, Head: head}, ts, expiration, now)
+	existed, _ := c.applyEdgeDeleteLocked(EdgeKey[S]{Tail: tail, Head: head}, ts, expiration, now, nil)
 	return existed
 }
 
@@ -298,6 +306,7 @@ func (c *GraphCache[S, T]) DeleteEdgesHLCDecisionsChecked(keys []EdgeKey[S], ts 
 // Delete semantics, which do not compare HLC or install a D4 floor.
 func (c *GraphCache[S, T]) DeleteEdgesCapturingRemovals(ctx context.Context, keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict bool) (DeleteOutcomes, AppliedEdgeRemovals[S], error) {
 	removals := EdgeWritesWithoutRemovals[S]()
+	removals.floorOwner = &edgeFloorPublication{}
 	if expiration.IsZero() {
 		_, outcomes, err := c.deleteEdges(ctx, keys, true, &removals)
 		return outcomes, removals, err
@@ -316,7 +325,7 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(ctx context.Context, keys []EdgeKey[S]
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.applicationTime()
-	if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals, now); err != nil {
+	if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals); err != nil {
 		return 0, nil, err
 	}
 	accepted := make([]EdgeKey[S], 0, len(keys))
@@ -343,11 +352,10 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(ctx context.Context, keys []EdgeKey[S]
 		outcomes = make(DeleteOutcomes, len(keys))
 	}
 	for i, k := range accepted {
-		existed, removed := c.applyEdgeDeleteLocked(k, ts, expiration, now)
+		existed, removed := c.applyEdgeDeleteLocked(k, ts, expiration, now, removals)
 		if removed && removals != nil {
 			removals.record(k)
 		}
-		c.recordAppliedEdgeCausalEditLocked(k, removals)
 		if existed {
 			n++
 		}
@@ -358,21 +366,34 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(ctx context.Context, keys []EdgeKey[S]
 	return n, outcomes, nil
 }
 
-func (c *GraphCache[S, T]) applyEdgeDeleteLocked(key EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time) (existed, removed bool) {
+func (c *GraphCache[S, T]) applyEdgeDeleteLocked(key EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time, owner *AppliedEdgeRemovals[S]) (existed, removed bool) {
 	tail, head := key.Tail, key.Head
 	bucket := c.edges.bucket(tail, head)
+	if before, owned := c.edgeWritePreimageLocked(key, owner); owned {
+		removed = c.resetEdgeDeleteBucketLocked(key, bucket, ts, now)
+		if removed {
+			bucket = nil
+		}
+		after := before.afterDelete(bucket, ts, expiration)
+		c.applyEdgeCausalOverlayLocked(key, edgeCausalOverlay{before: before, after: after})
+		c.recordAppliedEdgeCausalEditLocked(key, owner, after)
+		return before.present, removed
+	}
 	c.setEdgeTombstoneLocked(tail, head, ts, expiration)
 	if bucket != nil {
 		before := c.edgeHasCausalStateLocked(key)
-		if !bucket.resetDeleteHLC(ts, now, c.edges.edgeReader(tail, head).load) {
-			removed = c.removeEdgeBucketLocked(tail, head) != nil
-		}
+		removed = c.resetEdgeDeleteBucketLocked(key, bucket, ts, now)
 		c.updateEdgeCausalIdentityLocked(key, before, c.edgeHasCausalStateLocked(key))
 	}
 	if barrier, ok := c.edgeCausalBarriers[key]; ok && !ts.Less(barrier) {
 		c.clearEdgeCausalBarrierLocked(tail, head)
 	}
 	return bucket != nil, removed
+}
+
+func (c *GraphCache[S, T]) resetEdgeDeleteBucketLocked(key EdgeKey[S], bucket *weight, ts hlc.Timestamp, now time.Time) bool {
+	return bucket != nil && !bucket.resetDeleteHLC(ts, now, c.edges.edgeReader(key.Tail, key.Head).load) &&
+		c.removeEdgeBucketLocked(key.Tail, key.Head) != nil
 }
 
 // DeleteByPrefixHLC is the tombstone-aware sibling of DeleteByPrefix:
@@ -533,6 +554,9 @@ func (c *GraphCache[S, T]) sweepExpiredTombstonesLocked(now time.Time) {
 			})
 		}
 		c.clearEdgeTombstoneLocked(first.key.Tail, first.key.Head)
+		if c.StorageError() != nil {
+			return
+		}
 	}
 	// A serving Contribution floor belongs to the checked physical expiry
 	// writer. The heap contains only unpublished overlays in that mode.

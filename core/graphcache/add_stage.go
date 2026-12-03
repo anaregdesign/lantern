@@ -21,21 +21,25 @@ type stagedEdgeAdd[S comparable, T any] struct {
 	storedAppend        *storedEdgeAppend[S]
 	storedOwner         *StoredEdgeAddOwner[S, T]
 	overlapsStoredOwner bool
+	floorReads          AppliedEdgeRemovals[S]
 }
 
 type stagedEdgeAddPlan[S comparable] struct {
-	key     EdgeKey[S]
-	before  *weight
-	after   *weight
-	tailID  vertexID
-	headID  vertexID
-	created bool
+	key          EdgeKey[S]
+	before       *weight
+	after        *weight
+	causalBefore edgeCausalPreimage
+	tailID       vertexID
+	headID       vertexID
+	created      bool
+	accepted     bool
 }
 
 func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 	items []EdgeItem[S],
 	ts hlc.Timestamp,
 	now time.Time,
+	owner *AppliedEdgeRemovals[S],
 ) ([]*stagedEdgeAddPlan[S], EdgeAddOutcomes, error) {
 	plans := make([]*stagedEdgeAddPlan[S], 0, len(items))
 	byKey := make(map[EdgeKey[S]]*stagedEdgeAddPlan[S], len(items))
@@ -44,7 +48,14 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 
 	for i, item := range items {
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
-		if c.edgeAddEffectLocked(item.Tail, item.Head, item.ContribID, ts, now) != appendSource {
+		floors, ownsFloors := c.edgeWritePreimageLocked(key, owner)
+		var state causalState
+		if ownsFloors {
+			state = floors.state()
+		} else {
+			state = c.edgeCausalStateLocked(key.Tail, key.Head)
+		}
+		if c.edgeAddEffectFromStateLocked(key, item.ContribID, ts, now, state) != appendSource {
 			if plan := byKey[key]; plan != nil {
 				results[i].Effective = plan.after.fold.Weight
 				continue
@@ -76,7 +87,7 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 				after = newWeight()
 			}
 			plan = &stagedEdgeAddPlan[S]{
-				key: key, before: before, after: after,
+				key: key, before: before, after: after, causalBefore: floors,
 			}
 			if before != nil {
 				var ok bool
@@ -96,6 +107,7 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 			now,
 			nil,
 		)
+		plan.accepted = plan.accepted || results[i].Accepted
 	}
 	return plans, results, nil
 }
@@ -228,6 +240,13 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 		c.edges.mu.Unlock()
 		plan.created = true
 		c.onEdgeAddedLocked(true, plan.tailID, plan.headID, plan.key.Head)
+	}
+	if s.floorReads.causal != nil {
+		for _, plan := range s.plans {
+			if plan.accepted {
+				c.recordAppliedEdgeCausalEditLocked(plan.key, &s.floorReads, plan.causalBefore.withBucket(plan.after))
+			}
+		}
 	}
 	complete = true
 }

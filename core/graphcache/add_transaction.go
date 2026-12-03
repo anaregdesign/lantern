@@ -211,8 +211,11 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			}
 		}
 		if stage.results == nil {
-			var err error
-			stage.plans, stage.results, err = c.planStagedEdgeAddLocked(items, ts, applicationTime)
+			stage.floorReads = EdgeAppendsPreservingCausalFloors[S]()
+			err := c.prepareAddCausalReadsLocked(ctx, items, &stage.floorReads)
+			if err == nil {
+				stage.plans, stage.results, err = c.planStagedEdgeAddLocked(items, ts, applicationTime, &stage.floorReads)
+			}
 			if err != nil {
 				unlockAll()
 				return nil, err
@@ -316,6 +319,7 @@ func (tx *EdgeAddTransaction[S, T]) Commit() {
 	if tx == nil || tx.closed || !tx.stage.applied {
 		panic("graphcache: staged Add committed in invalid state")
 	}
+	tx.stage.floorReads = AppliedEdgeRemovals[S]{}
 	tx.stagedMutationLifecycle.commit(tx.stage.vertex.release)
 }
 
@@ -326,6 +330,7 @@ func (tx *EdgeAddTransaction[S, T]) Abort() {
 	}
 	// Preserve Edge rollback before entering the Vertex cleanup boundary.
 	tx.closed = true
+	tx.stage.floorReads = AppliedEdgeRemovals[S]{}
 	tx.stage.rollbackEdgesLocked()
 	tx.abort(tx.stage.vertex.rollbackLocked, tx.stage.vertex.release)
 }

@@ -55,6 +55,7 @@ type AppliedEdgeRemovals[S comparable] struct {
 	lineage         uint64
 	causal          map[EdgeKey[S]]appliedEdgeCausalEdit
 	preservesFloors bool
+	floorOwner      *edgeFloorPublication
 }
 
 // EdgeWritesWithoutRemovals proves a write leaves Edge removals to other
@@ -67,6 +68,11 @@ func EdgeWritesWithoutRemovals[S comparable]() AppliedEdgeRemovals[S] {
 // removal nor a change to the Edge D3/D4 floors on the selected cut.
 func EdgeAppendsPreservingCausalFloors[S comparable]() AppliedEdgeRemovals[S] {
 	return AppliedEdgeRemovals[S]{exact: true, preservesFloors: true}
+}
+
+// HasWriteScope reports whether this operation declared exact Edge custody.
+func (r AppliedEdgeRemovals[S]) HasWriteScope() bool {
+	return r.exact
 }
 
 func (r *AppliedEdgeRemovals[S]) record(key EdgeKey[S]) {
