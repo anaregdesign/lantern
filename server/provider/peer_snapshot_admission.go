@@ -18,7 +18,8 @@ type peerSnapshotRequestKey struct{}
 
 type peerSnapshotRequest struct {
 	transport   *http.ResponseController
-	release     func()
+	authority   context.Context
+	finish      func()
 	boundedRead bool
 	closeHTTP1  func()
 }
@@ -38,7 +39,7 @@ func peerReplicationHandler(replication *dataruntime.Replication, options ...con
 			handler.ServeHTTP(w, request)
 			return
 		}
-		owner := &peerSnapshotRequest{transport: http.NewResponseController(w)}
+		owner := &peerSnapshotRequest{transport: http.NewResponseController(w), authority: request.Context()}
 		if request.ProtoMajor == 1 {
 			owner.closeHTTP1 = func() {
 				w.Header().Set("Connection", "close")
@@ -46,13 +47,8 @@ func peerReplicationHandler(replication *dataruntime.Replication, options ...con
 			}
 		}
 		defer func() {
-			// Connect can close or drain the request body after its
-			// interceptor returns. Keep the deadline through that step.
-			if owner.boundedRead {
-				_ = owner.transport.SetReadDeadline(time.Time{})
-			}
-			if owner.release != nil {
-				owner.release()
+			if owner.finish != nil {
+				owner.finish()
 			}
 		}()
 		ctx := context.WithValue(request.Context(), peerSnapshotRequestKey{}, owner)
@@ -94,24 +90,27 @@ func (a peerSnapshotAdmission) WrapStreamingHandler(next connect.StreamingHandle
 			owner.refuseBody()
 			return connect.NewError(connect.CodeUnavailable, errors.New("private Snapshot read deadline is unavailable"))
 		}
-		owner.release = release
 		owner.boundedRead = true
 
-		// Connect invokes the streaming interceptor before receiving the
-		// unary request. Its context includes the original peer authority
-		// and any earlier client deadline.
+		// The Connect context supplies the earlier wire deadline. The
+		// original peer authority can end early during terminal body
+		// cleanup, which outlives the interceptor and its context.
 		interrupted := make(chan struct{})
-		stop := context.AfterFunc(ctx, func() {
+		stop := context.AfterFunc(owner.authority, func() {
 			defer close(interrupted)
-			if ctx.Err() != context.DeadlineExceeded {
+			if owner.authority.Err() != context.DeadlineExceeded {
 				_ = owner.transport.SetReadDeadline(time.Now())
 			}
 		})
-		defer func() {
+		owner.finish = func() {
 			if !stop() {
 				<-interrupted
 			}
-		}()
+			if owner.boundedRead {
+				_ = owner.transport.SetReadDeadline(time.Time{})
+			}
+			release()
+		}
 		err = next(ctx, conn)
 		if err != nil && owner.closeHTTP1 != nil && (ctx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded)) {
 			owner.closeHTTP1()
