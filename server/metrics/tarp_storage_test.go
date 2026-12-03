@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
@@ -19,11 +20,12 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 		count++
 		return tarpstorage.Observation{
 			Open: true, BTreeMemoryBudgetBytes: 123, PinnedRetiredDataBytes: 456, GraphReadViews: 3, GraphPinnedGenerations: 2,
-			Engine: tarp.Stats{ValueCache: tarp.ValueCacheStats{UsedBytes: 789, Hits: 5}},
+			Engine:                         tarp.Stats{ValueCache: tarp.ValueCacheStats{UsedBytes: 789, Hits: 5}},
+			GraphOldestPinnedGenerationAge: 1500 * time.Millisecond,
 		}, tarpstorage.Observation{}
 	})
 	families, err := reg.Gather()
-	if err != nil || count != 1 || len(families) != len(collector.stats)+len(collector.graphPins)+1 {
+	if err != nil || count != 1 || len(families) != len(collector.stats)+len(collector.graphPins)+2 {
 		t.Fatalf("families=%d, samples=%d, err=%v", len(families), count, err)
 	}
 	seen := make(map[string]float64)
@@ -48,12 +50,13 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 	}
 	for key, want := range map[string]float64{
 		"lantern_tarp_store_open/graph": 1, "lantern_tarp_store_open/search": 0,
-		"lantern_tarp_btree_memory_budget_bytes/graph": 123,
-		"lantern_tarp_pinned_retired_data_bytes/graph": 456,
-		"lantern_tarp_value_cache_used_bytes/graph":    789,
-		"lantern_tarp_value_cache_hits_total/graph":    5,
-		"lantern_tarp_graph_read_views/graph":          3,
-		"lantern_tarp_graph_pinned_generations/graph":  2,
+		"lantern_tarp_btree_memory_budget_bytes/graph":                  123,
+		"lantern_tarp_pinned_retired_data_bytes/graph":                  456,
+		"lantern_tarp_value_cache_used_bytes/graph":                     789,
+		"lantern_tarp_value_cache_hits_total/graph":                     5,
+		"lantern_tarp_graph_read_views/graph":                           3,
+		"lantern_tarp_graph_pinned_generations/graph":                   2,
+		"lantern_tarp_graph_oldest_pinned_generation_age_seconds/graph": 1.5,
 	} {
 		if got, ok := seen[key]; !ok || got != want {
 			t.Errorf("%s = %g (present=%t), want %g", key, got, ok, want)

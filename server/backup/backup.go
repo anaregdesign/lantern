@@ -4,6 +4,7 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -52,6 +53,10 @@ type Stats struct {
 	RetentionError error
 }
 
+// ErrProductionBusy means the active physical attempt already has a waiting
+// caller. Callers may retry after either one finishes or is canceled.
+var ErrProductionBusy = errors.New("backup: physical recovery point attempt queue is full")
+
 // Backupper owns periodic/manual/final production.
 type Backupper struct {
 	svc        *dataruntime.Executor
@@ -61,7 +66,8 @@ type Backupper struct {
 	logger  *slog.Logger
 	metrics *metrics
 	now     func() time.Time
-	attempt chan struct{}
+	attempt chan struct{} // protects the recovery point catalog and native copy
+	waiter  chan struct{} // bounds waiting callers independently of Run
 	fs      receiptBackupFS
 
 	productionMu      sync.Mutex
@@ -114,28 +120,71 @@ func (b *Backupper) Run(ctx context.Context) error {
 	}
 }
 
-// BackupNow writes a physical recovery point immediately and returns its
-// stats. A published point may also report a RetentionError. Use
-// RetryRetention to retry that cleanup without creating another point.
+// BackupNow writes a physical recovery point and returns its stats. It may
+// wait for the active attempt or return ErrProductionBusy. Use RetryRetention
+// to retry a published point's RetentionError without creating another point.
 func (b *Backupper) BackupNow(ctx context.Context) (Stats, error) {
 	return b.backupOnceWithSource(ctx, "manual")
 }
 
 func (b *Backupper) backupOnceWithSource(ctx context.Context, source string) (Stats, error) {
-	select {
-	case <-ctx.Done():
-		return Stats{}, ctx.Err()
-	case b.attempt <- struct{}{}:
+	scheduled := source != "manual"
+	if err := b.acquireAttempt(ctx, scheduled); err != nil {
+		return Stats{}, err
 	}
-	defer func() { <-b.attempt }()
+	defer b.releaseAttempt()
 	policy := b.Production()
-	if source != "manual" && (!policy.Config.Enabled || policy.Config.Interval <= 0) {
+	if scheduled && (!policy.Config.Enabled || policy.Config.Interval <= 0) {
 		return Stats{}, nil
 	}
 	if b.svc == nil || b.graphStore == nil {
 		return Stats{}, ErrProductionUnavailable
 	}
 	return b.backupGraphStore(ctx, source, policy)
+}
+
+func (b *Backupper) acquireAttempt(ctx context.Context, scheduled bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if b == nil || b.attempt == nil {
+		return ErrProductionUnavailable
+	}
+	acquired := false
+	// Run is the sole scheduled caller. Its periodic or final attempt
+	// keeps its own context-bound wait even when the caller queue is full.
+	if !scheduled {
+		select {
+		case b.attempt <- struct{}{}:
+			acquired = true
+		default:
+			select {
+			case b.waiter <- struct{}{}:
+				defer func() { <-b.waiter }()
+			default:
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return ErrProductionBusy
+			}
+		}
+	}
+	if !acquired {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case b.attempt <- struct{}{}:
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		b.releaseAttempt()
+		return err
+	}
+	return nil
+}
+
+func (b *Backupper) releaseAttempt() {
+	<-b.attempt
 }
 
 func (b *Backupper) failed() {

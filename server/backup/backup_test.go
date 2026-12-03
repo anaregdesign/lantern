@@ -1,7 +1,10 @@
 package backup
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -22,4 +25,79 @@ func TestBackupperUsesExactExecutorIdentity(t *testing.T) {
 	if owner.UsesExecutor(foreign) || NewGraphStore(nil, nil, Config{}, nil, nil).UsesExecutor(primary) {
 		t.Fatal("foreign backup service certified as the mounted executor")
 	}
+}
+
+func TestPhysicalBackupAttemptQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := testBackupper(t, testConfig(t.TempDir()))
+		if err := b.acquireAttempt(t.Context(), false); err != nil {
+			t.Fatal(err)
+		}
+		active := true
+		defer func() {
+			if active {
+				b.releaseAttempt()
+			}
+		}()
+		waitCtx, cancelWait := context.WithCancel(t.Context())
+		defer cancelWait()
+		canceled := make(chan error, 1)
+		go func() { canceled <- b.RetryRetention(waitCtx) }()
+		synctest.Wait()
+		if len(b.waiter) != 1 || len(b.attempt) != 1 {
+			t.Fatal("retention retry did not wait for the active attempt")
+		}
+		if stats, err := b.BackupNow(t.Context()); stats != (Stats{}) || !errors.Is(err, ErrProductionBusy) {
+			t.Fatalf("overflow BackupNow = %+v, %v", stats, err)
+		}
+		if preview, err := b.PreviewRetention(t.Context(), 1); preview.Complete || !errors.Is(err, ErrProductionBusy) {
+			t.Fatalf("overflow retention preview = %+v, %v", preview, err)
+		}
+		cancelWait()
+		if err := <-canceled; !errors.Is(err, context.Canceled) || len(b.waiter) != 0 || len(b.attempt) != 1 {
+			t.Fatalf("canceled retention waiter = %v", err)
+		}
+		if err := b.RetryRetention(waitCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("previously canceled request = %v", err)
+		}
+
+		type backupResult struct {
+			stats Stats
+			err   error
+		}
+		manualCtx, cancelManual := context.WithCancel(t.Context())
+		defer cancelManual()
+		manual := make(chan backupResult, 1)
+		go func() {
+			stats, err := b.BackupNow(manualCtx)
+			manual <- backupResult{stats, err}
+		}()
+		synctest.Wait()
+		shutdownCtx, cancelShutdown := context.WithCancel(t.Context())
+		defer cancelShutdown()
+		shutdown := make(chan backupResult, 1)
+		go func() {
+			stats, err := b.backupOnceWithSource(shutdownCtx, "shutdown")
+			shutdown <- backupResult{stats, err}
+		}()
+		synctest.Wait()
+		select {
+		case got := <-shutdown:
+			t.Fatalf("scheduled attempt left the caller queue early: %+v", got)
+		default:
+		}
+		if err := b.RetryRetention(t.Context()); !errors.Is(err, ErrProductionBusy) {
+			t.Fatalf("overflow retention retry = %v", err)
+		}
+		b.releaseAttempt()
+		active = false
+		manualResult, shutdownResult := <-manual, <-shutdown
+		if manualResult.err != nil || shutdownResult.err != nil || manualResult.stats.PointID == 0 ||
+			shutdownResult.stats.PointID == 0 || shutdownResult.stats.PointID == manualResult.stats.PointID {
+			t.Fatalf("admitted manual and shutdown attempts = %+v, %+v", manualResult, shutdownResult)
+		}
+		if preview, err := b.PreviewRetention(t.Context(), 1); err != nil || !preview.Complete || preview.ValidBackups != 2 {
+			t.Fatalf("retention preview after both releases = %+v, %v", preview, err)
+		}
+	})
 }

@@ -9,18 +9,23 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"time"
 
+	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
 type observedSnapshotResponse struct {
 	io.Reader
 	io.Closer
-	closed *atomic.Bool
+	closed  *atomic.Bool
+	onClose func()
 }
 
 func (b observedSnapshotResponse) Close() error {
-	b.closed.Store(true)
+	if !b.closed.Swap(true) {
+		b.onClose()
+	}
 	return b.Closer.Close()
 }
 
@@ -40,6 +45,7 @@ func TestReceivePeerSnapshotResponseLifetime(t *testing.T) {
 			peer := &installerTestPeer{header: &pb.SnapshotHeader{Format: tc.headerFormat, CutoffLocalSeq: 41}, snapshotTailValues: []string{token}}
 			server := startInstallerTestPeer(t, peer)
 			installer := &scriptedSnapshotInstaller{required: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}
+			receiver := NewPeerSnapshotReceiver(installer)
 			client := defaultH2CClient()
 			next := client.Transport
 			var closed atomic.Bool
@@ -50,7 +56,11 @@ func TestReceivePeerSnapshotResponseLifetime(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				body := observedSnapshotResponse{Reader: resp.Body, Closer: resp.Body, closed: &closed}
+				body := observedSnapshotResponse{Reader: resp.Body, Closer: resp.Body, closed: &closed, onClose: func() {
+					if !receiver.active.Load() {
+						t.Error("receive slot released before its response closed")
+					}
+				}}
 				if tc.interrupt {
 					body.Reader = iotest.ErrReader(io.ErrUnexpectedEOF)
 				}
@@ -59,13 +69,16 @@ func TestReceivePeerSnapshotResponseLifetime(t *testing.T) {
 			})
 			var completed bool
 			afterErr := errors.New("tail refused")
-			err := receivePeerSnapshot(t.Context(), server.URL, client, nil, "", installer, true, func(ctx context.Context, snapshot installedPeerSnapshot) error {
+			err := receivePeerSnapshot(t.Context(), server.URL, client, nil, "", receiver, true, func(ctx context.Context, snapshot installedPeerSnapshot) error {
 				completed = true
 				if admission == nil || ctx.Value(snapshotAdmissionContextKey{}) != admission || closed.Load() {
 					t.Fatal("completion lost the original open response or its admission")
 				}
 				if snapshot.baseURL != server.URL || snapshot.tail != token || snapshot.Header.GetCutoffLocalSeq() != 41 || snapshot.started.IsZero() {
 					t.Fatalf("installed Snapshot = %+v", snapshot)
+				}
+				if err := receivePeerSnapshot(ctx, server.URL, client, nil, "", receiver, true, nil); connect.CodeOf(err) != connect.CodeResourceExhausted {
+					t.Fatalf("receive slot released while completing native tail: %v", err)
 				}
 				return afterErr
 			})
@@ -78,6 +91,55 @@ func TestReceivePeerSnapshotResponseLifetime(t *testing.T) {
 				}
 			} else if completed || err == nil || installer.installCount() != 0 {
 				t.Fatalf("failed Snapshot reached completion: %t, %v, installs %d", completed, err, installer.installCount())
+			}
+			if receiver.active.Load() {
+				t.Fatal("closed Snapshot response still owns its receive slot")
+			}
+		})
+	}
+}
+
+func TestPeerSnapshotReceiverRejectsCompetingWorkerBeforeDispatch(t *testing.T) {
+	for _, format := range []pb.SnapshotFormat{pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT} {
+		t.Run(format.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			owner := NewPeerSnapshotReceiver(&scriptedSnapshotInstaller{required: format})
+			var calls atomic.Int32
+			entered := make(chan struct{})
+			secondErr := errors.New("second admitted dispatch")
+			client := &http.Client{Transport: snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				return nil, secondErr
+			})}
+			pump := NewPump(Config{HTTPClient: client}, nil, owner)
+			anti := NewAntiEntropy(AntiEntropyConfig{HTTPClient: client}, nil, nil, owner)
+			pull, stopPull := context.WithCancel(ctx)
+			defer stopPull()
+			const addr = "http://snapshot.invalid"
+			pumpDone := make(chan error, 1)
+			go func() {
+				_, err := pump.snapshot(pull, addr)
+				pumpDone <- err
+			}()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("first Snapshot never reached its transport")
+			}
+			if err := anti.snapshotFrom(ctx, addr); connect.CodeOf(err) != connect.CodeResourceExhausted || calls.Load() != 1 {
+				t.Fatalf("competing anti-entropy pull = %v, dispatches = %d", err, calls.Load())
+			}
+			stopPull()
+			if err := <-pumpDone; connect.CodeOf(err) != connect.CodeCanceled {
+				t.Fatalf("canceled Pump Snapshot = %v", err)
+			}
+			if err := anti.snapshotFrom(ctx, addr); !errors.Is(err, secondErr) || calls.Load() != 2 {
+				t.Fatalf("next anti-entropy pull = %v, dispatches = %d", err, calls.Load())
 			}
 		})
 	}

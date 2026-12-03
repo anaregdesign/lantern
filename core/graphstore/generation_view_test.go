@@ -238,7 +238,7 @@ func TestGenerationInspectBindsBothImagesToOneSnapshot(t *testing.T) {
 	var borrowed GenerationRows
 	err = g.Inspect(ctx, func(active, staged GenerationRows) error {
 		borrowed = staged
-		if active.snapshot != staged.snapshot || active.ID() == staged.ID() || len(db.pins) != 1 || db.pins[active.ID()] != 1 {
+		if active.snapshot != staged.snapshot || active.ID() == staged.ID() || len(db.pins) != 1 || db.pins[active.ID()].count != 1 {
 			t.Fatalf("inspection did not share a single Snapshot: active=%d staged=%d pins=%v", active.ID(), staged.ID(), db.pins)
 		}
 		// The inspector does not own the writer gate. Both the active update
@@ -532,7 +532,7 @@ func TestGenerationInspectBaseRejectsDriftAndSharesTheReservedSnapshot(t *testin
 	}
 	if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
 		if active.Revision != target.baseRevision || active.Snapshot != staged.snapshot ||
-			active.Generation == staged.ID() || len(db.pins) != 1 || db.pins[active.Generation] != 1 {
+			active.Generation == staged.ID() || len(db.pins) != 1 || db.pins[active.Generation].count != 1 {
 			t.Fatal("inspection did not borrow the exact reserved cut and staged rows from one pin")
 		}
 		check(active.Rows(), "before")

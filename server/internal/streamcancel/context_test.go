@@ -28,3 +28,45 @@ func TestInterruptWithdrawsOnlyOwnedRequest(t *testing.T) {
 		t.Fatal("unowned context acquired an interruption capability")
 	}
 }
+
+func TestBoundReadAndWriteHonorsEarlierProtocolDeadline(t *testing.T) {
+	wall := time.Now().Add(time.Minute)
+	read := wall.Add(-100 * time.Millisecond)
+	parent, releaseParent := context.WithDeadline(t.Context(), wall)
+	defer releaseParent()
+	for _, tc := range []struct {
+		name     string
+		protocol time.Time
+		write    time.Time
+	}{
+		{name: "owner", protocol: wall},
+		{name: "protocol", protocol: read.Add(-time.Second), write: read.Add(-time.Second)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, releaseRequest := context.WithDeadline(parent, tc.protocol)
+			defer releaseRequest()
+			var write time.Time
+			request = WithWriteDeadline(request, read, wall, func(next time.Time) error {
+				write = next
+				return nil
+			})
+			bounded, cancel, err := BoundReadAndWrite(request)
+			if err != nil || cancel == nil {
+				t.Fatalf("bind transport read/write = %v", err)
+			}
+			defer cancel()
+			got, _ := bounded.Deadline()
+			want := read
+			if tc.protocol.Before(read) {
+				want = tc.protocol
+			}
+			if !got.Equal(want) || !write.Equal(tc.write) {
+				t.Fatalf("read and write deadlines = %v, %v, want %v, %v", got, write, want, tc.write)
+			}
+			cancel()
+			if request.Err() != nil || parent.Err() != nil {
+				t.Fatal("closing processing canceled the output owner")
+			}
+		})
+	}
+}
