@@ -307,8 +307,14 @@ func (s *initialGraphSnapshotEligibility) orderedV1(capture SnapshotInstallResul
 }
 
 func (s *initialGraphSnapshotEligibility) wireOrderMerge(capture SnapshotInstallResult) bool {
-	return !s.orderedV1(capture) && graphOnlySnapshotFormat(capture.Header.GetFormat()) &&
-		!s.ordinaryEdge && capture.Header.GetNamespaceFormat() != "" && capture.Graph.Edges != 0
+	format := capture.Header.GetFormat()
+	if s.orderedV1(capture) || !graphOnlySnapshotFormat(format) || s.ordinaryEdge || capture.Header.GetNamespaceFormat() == "" {
+		return false
+	}
+	// Wire-order replay accepts the full validated V1 body on a certified
+	// receiver seed, including Vertex-only and floor-only effects.
+	return capture.Graph.Edges != 0 || format == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
+		capture.Graph != (SnapshotGraphCounts{})
 }
 
 func (c SnapshotGraphCounts) hasEdgeEffects() bool {

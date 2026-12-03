@@ -1171,13 +1171,13 @@ func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
 	if len(vertices) != 2 {
 		t.Fatalf("Snapshot should have two Vertex frames, found %d", len(vertices))
 	}
-	// The legacy receiver accepts an unordered Vertex body via live replay.
+	// The original wire order is replayed against the certified hidden cut.
 	i, j := vertices[0], vertices[1]
 	frames.frames[i], frames.frames[j] = frames.frames[j], frames.frames[i]
 	probe.installed = false
 	result, err = installer.Install(ctx, &initialSnapshotTestStream{frames: frames.frames})
-	if err != nil || probe.installed || result.Graph.EdgeCausalBarriers != 2 {
-		t.Fatalf("unordered Snapshot = %+v/%v direct=%t", result, err, probe.installed)
+	if err != nil || !probe.installed || result.Graph.EdgeCausalBarriers != 2 {
+		t.Fatalf("unordered Snapshot = %+v/%v installed=%t", result, err, probe.installed)
 	}
 	if _, err := receiver.graph.SnapshotCausalBarriersContext(ctx); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
 		t.Fatalf("replayed Edge D3 lost durable ownership: %v", err)
@@ -1195,6 +1195,115 @@ func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestTarpNamespacedGraphOnlyReplaysUnorderedVerticesOverDurableEdges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		receiver := openDurableD3SnapshotTestRuntime(t, dir, 2)
+		putVertices := func(rt *ServingRuntime, value string) {
+			t.Helper()
+			if _, err := rt.Executor().Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+				{Key: "head", Value: &pb.Vertex_String_{String_: value}},
+				{Key: "tail", Value: &pb.Vertex_String_{String_: value}},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		putVertices(receiver, "original")
+		if _, err := receiver.Executor().Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{
+			Tail: "tail", Head: "head", Weight: 3,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := receiver.Close(); err != nil {
+			t.Fatal(err)
+		}
+		receiver = openDurableD3SnapshotTestRuntime(t, dir, 2)
+		if !receiver.graph.UsesSettledUnprojectedEdgeHeaders() || receiver.graph.EdgeCount() != 1 {
+			t.Fatal("receiver lacks a certified live durable Edge seed")
+		}
+		old, err := receiver.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = old.Close() }()
+
+		time.Sleep(time.Second)
+		donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+		putVertices(donor, "incoming")
+		sink := new(snapshotFrameSink)
+		if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+			NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		}, sink); err != nil {
+			t.Fatal(err)
+		}
+		frames := slices.Clone(sink.frames)
+		if len(frames) != 4 || frames[1].GetVertex().GetVertex().GetKey() != "data:head" ||
+			frames[2].GetVertex().GetVertex().GetKey() != "data:tail" || frames[3].GetFooter().GetEdgeCount() != 0 {
+			t.Fatalf("expected a Vertex-only body, got %v", frames)
+		}
+		frames[1], frames[2] = frames[2], frames[1]
+		last := proto.CloneOf(frames[1])
+		last.GetVertex().GetVertex().Value = &pb.Vertex_String_{String_: "last at same HLC"}
+		frames[3] = proto.CloneOf(frames[3])
+		frames[3].GetFooter().VertexCount++
+		frames = slices.Insert(frames, 3, last)
+
+		scratch, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(scratch, 0700); err != nil {
+			t.Fatal(err)
+		}
+		executor := receiver.Executor()
+		raw := &sparseLegacySnapshotReceiver{Executor: executor, onBegin: func() {
+			t.Fatal("certified Vertex-only image entered live replay")
+		}}
+		probe := &initialSnapshotTargetProbe{Executor: executor}
+		installer := replication.NewStoredGraphOnlySnapshotInstaller(raw, receiver.graph, probe,
+			replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+		result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: frames})
+		if err != nil || !probe.installed || result.Graph != (replication.SnapshotGraphCounts{Vertices: 3}) {
+			t.Fatalf("Vertex-only Snapshot = %+v/%v installed=%t", result, err, probe.installed)
+		}
+		rows, err := diskRows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pair := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+		check := func(view *graphstore.ReadView, tail, head string) error {
+			t.Helper()
+			for _, want := range []struct{ key, value string }{{pair.Tail, tail}, {pair.Head, head}} {
+				vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, want.key)
+				if err != nil || !found || vertex.Value.GetString_() != want.value {
+					t.Fatalf("Vertex %q = %+v/%t/%v, want %q", want.key, vertex, found, err, want.value)
+				}
+			}
+			edge, found, err := rows.GetEdge(view.Snapshot, view.Generation, pair)
+			if err != nil || !found {
+				t.Fatalf("receiver Edge = %+v/%t/%v", edge, found, err)
+			}
+			reset, found, err := rows.GetSource(view.Snapshot, view.Generation, pair, graphstore.SourceID{})
+			if err != nil || !found || reset.Weight != 3 || reset.HLC != edge.HLC || edge.HLC.NodeID != receiver.NodeID() {
+				t.Fatalf("receiver Edge reset = %+v/%t/%v, want unchanged weight and HLC", reset, found, err)
+			}
+			return rows.CheckIncomingEdge(view.Snapshot, view.Generation, pair)
+		}
+		if err := check(old, "original", "original"); err != nil {
+			t.Fatal(err)
+		}
+		if err := receiver.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			if view.Generation == old.Generation || !receiver.graph.UsesSettledUnprojectedEdgeHeaders() || receiver.graph.EdgeCount() != 1 {
+				t.Fatal("hidden replay did not select the certified replacement topology")
+			}
+			return check(view, "last at same HLC", "incoming")
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestTarpNamespacedGraphOnlyReplaysUnorderedPayloadInHiddenGeneration(t *testing.T) {
