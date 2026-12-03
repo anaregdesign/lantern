@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -304,6 +305,35 @@ func TestLanternListenerEnforcesConnectMessageLimits(t *testing.T) {
 			t.Fatalf("oversized replication response = %v, want ResourceExhausted", err)
 		}
 	})
+}
+
+func TestLanternListenerCompressedGetVerticesRepresentsRepeatedLargeValues(t *testing.T) {
+	const sendCap = 4 << 10
+	cache, primary, replication := newMessageLimitServices(t)
+	primary.WithDataNamespace()
+	value := bytes.Repeat([]byte{'a'}, 64<<10)
+	if err := cache.PutVertex("data:hot", &pb.Vertex{Key: "data:hot", Value: &pb.Vertex_Bytes{Bytes: value}}); err != nil {
+		t.Fatal(err)
+	}
+	baseURL, httpClient := newMessageLimitedListener(t, NetConfig{
+		MaxRecvMsgBytes: sendCap,
+		MaxSendMsgBytes: sendCap,
+	}, primary, replication)
+	query := &pb.GetVerticesRequest{Keys: []string{"hot", "missing", "hot", "hot", "missing"}}
+	client := graphv1connect.NewLanternServiceClient(httpClient, baseURL)
+	got, err := client.GetVertices(t.Context(), connect.NewRequest(query))
+	if err != nil || len(got.Msg.GetVertices()) != 3 || !slices.Equal(got.Msg.GetMissing(), []string{"missing", "missing"}) || proto.Size(got.Msg) <= sendCap {
+		t.Fatalf("compressed read did not preserve above-cap repeated values and misses: %v", err)
+	}
+	for _, vertex := range got.Msg.GetVertices() {
+		if vertex.GetKey() != "hot" || !bytes.Equal(vertex.GetBytes(), value) {
+			t.Fatal("compressed read changed a repeated logical Vertex")
+		}
+	}
+	identity := graphv1connect.NewLanternServiceClient(httpClient, baseURL, connect.WithAcceptCompression("gzip", nil, nil))
+	if _, err := identity.GetVertices(t.Context(), connect.NewRequest(query)); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("identity response above send cap returned %v", err)
+	}
 }
 
 func sizedGetVertex(t *testing.T, key string, size int, random bool) *pb.Vertex {
