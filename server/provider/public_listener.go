@@ -1,18 +1,22 @@
 package provider
 
 import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"time"
+
 	"connectrpc.com/connect"
 	"connectrpc.com/grpchealth"
 	"connectrpc.com/grpcreflect"
-	"errors"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/operationalpolicy"
 	"github.com/anaregdesign/lantern/server/internal/security"
+	"github.com/anaregdesign/lantern/server/internal/streamcancel"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
-	"log/slog"
-	"net"
-	"net/http"
 )
 
 // NewPublicLanternListener is the production public composition. Complete peer
@@ -101,5 +105,41 @@ func NewPublicLanternListener(lis net.Listener, netCfg NetConfig, tlsCfg TLSConf
 	if runtime.output != nil {
 		listener.server.Handler = runtime.output.Wrap(listener.server.Handler)
 	}
+	if netCfg.BackupSnapshotMaxLifetime > 0 && runtime.data.GraphStore() != nil {
+		// Keep the deadline installed through the current-output owner's
+		// final write, which can happen after the RPC handler returns.
+		listener.server.Handler = boundPublicBackupWrites(listener.server.Handler, netCfg.BackupSnapshotMaxLifetime)
+	}
 	return listener, nil
+}
+
+func boundPublicBackupWrites(next http.Handler, lifetime time.Duration) http.Handler {
+	const procedure = graphv1connect.LanternServiceBackupSnapshotProcedure
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		path := req.URL.Path
+		if req.Method != http.MethodPost || (path != procedure && path != "/browser"+procedure) {
+			next.ServeHTTP(w, req)
+			return
+		}
+		wallDeadline := time.Now().Add(lifetime)
+		// Stop the read cut early enough for terminal output to use the
+		// remaining transport time. An earlier request deadline still wins.
+		readDeadline := wallDeadline.Add(-min(100*time.Millisecond, lifetime/4))
+		if earlier, ok := req.Context().Deadline(); ok && earlier.Before(wallDeadline) {
+			wallDeadline = earlier
+		}
+		controller := http.NewResponseController(w)
+		if err := controller.SetWriteDeadline(wallDeadline); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		// net/http still flushes terminal trailers after ServeHTTP returns.
+		// It clears the HTTP/1 connection deadline after completing the
+		// response and stops the HTTP/2 timer when this stream closes.
+		ctx, cancel := context.WithDeadline(req.Context(), wallDeadline)
+		defer cancel()
+		// Connect and gRPC parse their request deadlines inside the handler.
+		// Pass the real writer capability down without parsing their headers here.
+		ctx = streamcancel.WithWriteDeadline(ctx, readDeadline, wallDeadline, controller.SetWriteDeadline)
+		next.ServeHTTP(w, req.WithContext(ctx))
+	})
 }

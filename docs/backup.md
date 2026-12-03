@@ -113,6 +113,17 @@ Tarp graph. Each export keeps its slot until it closes its read cut, including
 on cancellation or a send error. When both slots are occupied, the Server
 immediately returns `ResourceExhausted` before sending any records. Retry the
 entire export after a slot is available.
+
+Set `LANTERN_BACKUP_SNAPSHOT_MAX_LIFETIME` to a positive duration such as
+`2h` to cap a stored public logical export, including a client that stops
+reading its HTTP response. Choose a duration that includes the expected
+transfer time of the largest legitimate export. The default `0s` leaves
+this Server lifetime unset. A stalled write can then keep its read cut and
+slot until the stream or connection ends. The limit applies to public OFF,
+Bearer, and browser requests. An earlier client deadline still wins, and
+OIDC authorization continues to govern every output unit. A timed-out
+export is incomplete and must be started again.
+
 Keep private graph storage recovery points accessible only to operators.
 
 ## Configuration
@@ -120,6 +131,7 @@ Keep private graph storage recovery points accessible only to operators.
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `LANTERN_DATA_DIR` | `tarp.db` in the Server binary | Node-owned Tarp database. Give every replica a separate persistent volume. |
+| `LANTERN_BACKUP_SNAPSHOT_MAX_LIFETIME` | `0s` | Optional maximum duration for the stored public logical export and its HTTP writes. |
 | `LANTERN_BACKUP_DIR` | empty | Directory for recovery points. Leave empty to disable discovery and production. |
 | `LANTERN_BACKUP_ENABLED` | `false` | Enable periodic production when the destination is configured. |
 | `LANTERN_BACKUP_INTERVAL` | `5m` | Interval between scheduled backups. |

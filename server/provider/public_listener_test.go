@@ -31,7 +31,8 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 	defer cleanup()
 	primary := data.Executor()
 	rep := data.Replication()
-	limits := NetConfig{MaxRecvMsgBytes: 4 << 20, MaxSendMsgBytes: 4 << 20}
+	const backupLifetime = 2 * time.Second
+	limits := NetConfig{MaxRecvMsgBytes: 4 << 20, MaxSendMsgBytes: 4 << 20, BackupSnapshotMaxLifetime: backupLifetime}
 	cert, err := NewRuntimeCertified(data, primary, rep, limits)
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +118,10 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 	reflectionClient := &http.Client{Transport: &http.Transport{Protocols: protocols}}
 	defer reflectionClient.CloseIdleConnections()
 	t.Run("FlowControlledBackup", func(t *testing.T) {
-		checkFlowControlledBackupRelease(t, server, reflectionClient, data)
+		checkFlowControlledBackupRelease(t, server, reflectionClient, data, true)
+	})
+	t.Run("FlowControlledBackupDeadline", func(t *testing.T) {
+		checkFlowControlledBackupRelease(t, server, reflectionClient, data, false)
 	})
 	for _, serviceName := range []string{grpcreflect.ReflectV1ServiceName, grpcreflect.ReflectV1AlphaServiceName} {
 		t.Run(serviceName, func(t *testing.T) {
@@ -160,7 +164,7 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 	}
 }
 
-func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, client *http.Client, data *dataruntime.ServingRuntime) {
+func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, client *http.Client, data *dataruntime.ServingRuntime, clientCancels bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -192,7 +196,7 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 	}
 	var header bytes.Buffer
 	encoder := hpack.NewEncoder(&header)
-	pause := func(stream uint32, path string) {
+	pause := func(stream uint32, path, timeout string) {
 		t.Helper()
 		header.Reset()
 		for _, field := range []hpack.HeaderField{
@@ -202,6 +206,11 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 			{Name: "connect-protocol-version", Value: "1"},
 		} {
 			if err := encoder.WriteField(field); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if timeout != "" {
+			if err := encoder.WriteField(hpack.HeaderField{Name: "connect-timeout-ms", Value: timeout}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -224,7 +233,7 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 					}
 				}
 			case *http2.RSTStreamFrame:
-				t.Fatalf("backup stream reset before its client canceled: %v", f.ErrCode)
+				t.Fatalf("backup stream reset before flow control blocked its write: %v", f.ErrCode)
 			case *http2.DataFrame:
 				if f.StreamID != stream || len(f.Data()) != 1 || f.StreamEnded() {
 					t.Fatalf("backup did not stop at the flow-control limit on stream %d: %v", stream, f)
@@ -252,8 +261,42 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 			}
 		}
 	}
-	pause(1, graphv1connect.LanternServiceBackupSnapshotProcedure)
-	pause(3, "/browser"+graphv1connect.LanternServiceBackupSnapshotProcedure)
+	waitForResets := func(streams ...uint32) {
+		t.Helper()
+		pending := make(map[uint32]bool, len(streams))
+		for _, id := range streams {
+			pending[id] = true
+		}
+		for len(pending) != 0 {
+			frame, err := framer.ReadFrame()
+			if err != nil {
+				t.Fatalf("waiting for server resets for %v: %v", pending, err)
+			}
+			switch f := frame.(type) {
+			case *http2.RSTStreamFrame:
+				if !pending[f.StreamID] {
+					t.Fatalf("unexpected stream reset: %v", f)
+				}
+				delete(pending, f.StreamID)
+			case *http2.DataFrame:
+				t.Fatalf("server advanced a stalled stream without flow credit: %v", f)
+			}
+		}
+	}
+	checkBackupCredit := func() {
+		t.Helper()
+		resumed, err := raw.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resumed.Close() }()
+		if !resumed.Receive() || resumed.Msg().GetVertex().GetKey() != "held-by-wire-backup" || resumed.Receive() || resumed.Err() != nil {
+			t.Fatal("next backup did not reuse the released stream's credit", resumed.Err())
+		}
+	}
+	const procedure = graphv1connect.LanternServiceBackupSnapshotProcedure
+	pause(1, procedure, "")
+	pause(3, "/browser"+procedure, "")
 	oldest := waitForPins(2)
 	stream, err := raw.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{}))
 	if err == nil {
@@ -266,20 +309,31 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 	if connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("saturated backup returned %v", err)
 	}
+	if !clientCancels {
+		// Keep the TCP connection and both client streams open. Only the
+		// server's deadlines can release these cuts and their two credits.
+		waitForResets(1, 3)
+		waitForPins(0)
+		checkBackupCredit()
+		// The earlier negotiated deadline must also interrupt the same writer.
+		// Observe it before the configured two-second limit could fire.
+		pause(5, procedure, "350")
+		waitForPins(1)
+		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		waitForResets(5)
+		waitForPins(0)
+		checkBackupCredit()
+		return
+	}
 	if err := framer.WriteRSTStream(1, http2.ErrCodeCancel); err != nil {
 		t.Fatal(err)
 	}
 	if age := waitForPins(1); age < oldest {
 		t.Fatalf("closing one backup reset the shared generation's age: %v, previously %v", age, oldest)
 	}
-	resumed, err := raw.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = resumed.Close() }()
-	if !resumed.Receive() || resumed.Msg().GetVertex().GetKey() != "held-by-wire-backup" || resumed.Receive() || resumed.Err() != nil {
-		t.Fatal("next backup did not reuse the canceled stream's credit", resumed.Err())
-	}
+	checkBackupCredit()
 	if err := framer.WriteRSTStream(3, http2.ErrCodeCancel); err != nil {
 		t.Fatal(err)
 	}
