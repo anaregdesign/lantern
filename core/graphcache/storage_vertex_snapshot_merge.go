@@ -51,6 +51,33 @@ func (b *ColdVertexSnapshotBase) CanReuseSparseColdProjection(view *graphstore.R
 	return b.Matches(view) && b.reuseSparseColdProjection
 }
 
+// The caller has already verified the committed primary/projection pair on
+// this cut. A permanent incident Vertex can borrow the same settled proof as
+// a point read. An unsupported or pending projection cannot certify reuse.
+func (c *GraphCache[S, T]) checkOmittedConnectedSnapshotVertexLocked(
+	ctx context.Context, view *graphstore.ReadView, key S, vertex graphstore.Vertex[[]byte],
+) error {
+	s := c.storage
+	if !s.readsOmittedVertexSlots() || s.expectedGeneration != 0 || s.recoveryExpired || !s.topologyRequired ||
+		view == nil || view.Database() != s.db || view.Revision != s.db.CommittedRevision() ||
+		!vertex.Expiration.IsZero() || c.isolatedVertexLocked(key) ||
+		!c.appliedEdgeTombstoneWitness().Certified() || c.hasPendingVertexAbsencesLocked() ||
+		len(s.pendingEdgeFloors) != 0 || len(s.pendingContributionDeletes) != 0 || len(s.contributionEdgeRetirements) != 0 {
+		return graphstore.ErrGenerationChanged
+	}
+	if s.limitOmittedVertexPayload {
+		if _, retained := s.largeVertexDescriptors[key]; retained || len(vertex.Value) > maxOmittedReceiptVertexPayload {
+			return graphstore.ErrGenerationChanged
+		}
+	}
+	if err := c.checkConnectedVertexCutLocked(ctx, view, key); errors.Is(err, ErrStoredVertexPutPreimage) {
+		return graphstore.ErrGenerationChanged
+	} else if err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
 // CanReuseVertexMembershipDescriptors reports whether the cold projection can
 // change isolated Vertex slots without standalone dictionary ownership.
 func (b *ColdVertexSnapshotBase) CanReuseVertexMembershipDescriptors(view *graphstore.ReadView) bool {

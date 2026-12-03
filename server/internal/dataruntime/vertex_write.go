@@ -183,8 +183,12 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 		if !dirty {
 			applyCtx = context.Background()
 		}
-		outcomes, final, repair, err := graph.TryApplyOwnedPeerVertexPuts(applyCtx, items, ts, graphstorage.EqualVertexBytes)
-		if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+		apply := graph.TryApplyOwnedPeerVertexPuts
+		if !dirty {
+			apply = graph.TryApplyGraphOnlyPeerVertexPuts
+		}
+		outcomes, final, repair, err := apply(applyCtx, items, ts, graphstorage.EqualVertexBytes)
+		if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) || errors.Is(err, graphcache.ErrStoredVertexPutPreimage) {
 			return nil, nil, errPendingVertexPutRepair
 		}
 		if err != nil {
@@ -329,8 +333,12 @@ func (s *Executor) tryApplyOwnedPeerVertexDeletes(
 		if !dirty && !expiration.IsZero() {
 			applyCtx = context.Background()
 		}
-		outcomes, absence, err := graph.TryApplyOwnedPeerVertexDeletes(applyCtx, keys, stamp, expiration)
-		if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+		apply := graph.TryApplyOwnedPeerVertexDeletes
+		if !dirty {
+			apply = graph.TryApplyGraphOnlyPeerVertexDeletes
+		}
+		outcomes, absence, err := apply(applyCtx, keys, stamp, expiration)
+		if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) || errors.Is(err, graphcache.ErrStoredVertexPutPreimage) {
 			return nil, nil, errPendingVertexPutRepair
 		}
 		if err != nil || outcomes != nil {
@@ -509,6 +517,8 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	var stage *graphcache.VertexPutTransaction[string, *pb.Vertex]
 	if dirty {
 		stage, err = graph.BeginVertexPutInAppliedViewContext(ctx, items, ts, ifAbsent, admission)
+	} else if s.publicationFaultCount == 0 && !s.runtime.ReceiptsEnabled() {
+		stage, err = graph.BeginGraphOnlyVertexPut(ctx, items, ts, ifAbsent, admission)
 	} else {
 		stage, err = graph.BeginVertexPutContext(ctx, items, ts, ifAbsent, admission)
 	}
@@ -563,6 +573,8 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 		var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
 		if dirty {
 			stage, err = graph.BeginVertexDeleteInAppliedViewContext(ctx, keys, ts, expiration)
+		} else if s.publicationFaultCount == 0 && !s.runtime.ReceiptsEnabled() {
+			stage, err = graph.BeginGraphOnlyVertexDelete(ctx, keys, ts, expiration)
 		} else {
 			stage, err = graph.BeginVertexDeleteContext(ctx, keys, ts, expiration)
 		}
@@ -671,7 +683,12 @@ func (s *Executor) beginFloorFreeVertexDeleteLocked(ctx context.Context, keys []
 	if err != nil || dirty {
 		return nil, err
 	}
-	stage, err := graph.BeginStoredVertexDeleteWithoutTombstones(ctx, keys)
+	var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
+	if s.publicationFaultCount == 0 {
+		stage, err = graph.BeginGraphOnlyVertexDelete(ctx, keys, hlc.Timestamp{}, time.Time{})
+	} else {
+		stage, err = graph.BeginStoredVertexDeleteWithoutTombstones(ctx, keys)
+	}
 	var limit *search.AnalysisLimitError
 	if errors.Is(err, search.ErrIndexIncomplete) || errors.As(err, &limit) {
 		// Graph-first Delete can recover an incomplete RAM Search projection.
@@ -749,8 +766,13 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 		}
 		var abort *mutationlog.DefiniteWALAbort
 		var rejection interface{ graphWriteRejection() error }
-		if !stagedPublicationRequiresRecovery(err) && errors.As(err, &abort) && errors.As(err, &rejection) {
-			return rejection.graphWriteRejection()
+		if !stagedPublicationRequiresRecovery(err) && errors.As(err, &abort) {
+			if errors.As(err, &rejection) {
+				return rejection.graphWriteRejection()
+			}
+			if errors.Is(err, graphcache.ErrStoredVertexWriterPreimage) {
+				return connect.NewError(connect.CodeUnavailable, err)
+			}
 		}
 		if approval.diskRequired && !approval.diskApproved {
 			return connect.NewError(connect.CodeUnavailable, fmt.Errorf("local Vertex publication before Search admission: %w", err))

@@ -25,6 +25,20 @@ type peerVertexDeletePlan[S comparable, T any] struct {
 func (c *GraphCache[S, T]) TryApplyOwnedPeerVertexDeletes(
 	ctx context.Context, keys []S, stamp hlc.Timestamp, expiration time.Time,
 ) (DeleteOutcomes, *StoredVertexAbsence[S, T], error) {
+	return c.tryApplyOwnedPeerVertexDeletes(ctx, keys, stamp, expiration, vertexOmissionIsolated)
+}
+
+// TryApplyGraphOnlyPeerVertexDeletes can acquire a permanent connected
+// preimage. The caller excludes all pending graph WALs on the initial cut.
+func (c *GraphCache[S, T]) TryApplyGraphOnlyPeerVertexDeletes(
+	ctx context.Context, keys []S, stamp hlc.Timestamp, expiration time.Time,
+) (DeleteOutcomes, *StoredVertexAbsence[S, T], error) {
+	return c.tryApplyOwnedPeerVertexDeletes(ctx, keys, stamp, expiration, vertexOmissionPermanentConnected)
+}
+
+func (c *GraphCache[S, T]) tryApplyOwnedPeerVertexDeletes(
+	ctx context.Context, keys []S, stamp hlc.Timestamp, expiration time.Time, scope vertexOmissionScope,
+) (DeleteOutcomes, *StoredVertexAbsence[S, T], error) {
 	withoutTombstones := expiration.IsZero()
 	if len(keys) == 0 || !withoutTombstones && stamp == (hlc.Timestamp{}) {
 		return nil, nil, nil
@@ -48,12 +62,12 @@ func (c *GraphCache[S, T]) TryApplyOwnedPeerVertexDeletes(
 	if err != nil {
 		return nil, nil, c.onlineStorageError(ctx, err)
 	}
-	plan, err := c.planOwnedPeerVertexDeletesLocked(ctx, view, keys, stamp, withoutTombstones)
+	plan, err := c.planOwnedPeerVertexDeletesLocked(ctx, view, keys, stamp, withoutTombstones, scope)
 	if closeErr := view.Close(); closeErr != nil {
 		return nil, nil, c.storage.fence(errors.Join(err, closeErr))
 	}
 	if err != nil {
-		if errors.Is(err, ErrStoredVertexAbsencePending) {
+		if errors.Is(err, ErrStoredVertexAbsencePending) || errors.Is(err, ErrStoredVertexPutPreimage) {
 			return nil, nil, err
 		}
 		return nil, nil, c.onlineStorageError(ctx, err)
@@ -84,9 +98,9 @@ func (c *GraphCache[S, T]) TryApplyOwnedPeerVertexDeletes(
 }
 
 func (c *GraphCache[S, T]) planOwnedPeerVertexDeletesLocked(
-	ctx context.Context, view *graphstore.ReadView, keys []S, stamp hlc.Timestamp, withoutTombstones bool,
+	ctx context.Context, view *graphstore.ReadView, keys []S, stamp hlc.Timestamp, withoutTombstones bool, scope vertexOmissionScope,
 ) (plan peerVertexDeletePlan[S, T], err error) {
-	before, err := c.exactPeerVertexPreimagesLocked(ctx, view, keys)
+	before, err := c.exactVertexPreimagesWithOmissionLocked(ctx, view, keys, scope, nil)
 	if err != nil || before == nil {
 		return plan, err
 	}
@@ -97,7 +111,12 @@ func (c *GraphCache[S, T]) planOwnedPeerVertexDeletesLocked(
 		return plan, ctx.Err()
 	}
 	plan.owner, err = c.prepareStoredVertexAbsenceOnCutLocked(ctx, view, vertexKeysAtIndexes(keys, plan.indexes),
-		func(key S, row storedVertexBefore) bool { return row == before[key].physicalOnly() },
+		func(key S, row storedVertexBefore) error {
+			if row != before[key].physicalOnly() {
+				return graphstore.ErrInvalidRow
+			}
+			return nil
+		},
 		func(key S) bool { return before[key].omitted },
 	)
 	return plan, err

@@ -577,3 +577,35 @@ func TestStagedContributionFallbackOwnsLastBucketFloors(t *testing.T) {
 		t.Fatalf("old Source pin = %+v/%t/%v", got, found, err)
 	}
 }
+
+func TestStagedConnectedVertexWriterRejectsChangedPrimary(t *testing.T) {
+	f := newGraphOnlyVertexFixture(t)
+	ctx := t.Context()
+	item := VertexItem[string, string]{Key: f.key, Value: "staged"}
+	tx, err := f.graph.BeginGraphOnlyVertexPut(ctx, []VertexItem[string, string]{item}, hlc.Timestamp{WallNs: 2}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Abort()
+	// Write directly to the test database to contradict the stage's accepted
+	// predecessor. Keep both HLC and TTL identical so metadata agrees.
+	intervening := f.before
+	intervening.Value = "unexpected predecessor"
+	if err := f.db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return f.rows.PutVertex(w, gen, f.key, intervening)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keys := StorageKeys[string]{Vertices: []string{f.key}}
+	if err := f.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, f.rows, snap, w, gen, keys)
+	}); !errors.Is(err, ErrStoredVertexWriterPreimage) {
+		t.Fatalf("contradictory predecessor was accepted: %v", err)
+	}
+	tx.Abort()
+	_, _, resident, _ := f.graph.vertices.PeekResident(f.key)
+	if resident {
+		t.Fatal("refusing the stage retained a new descriptor")
+	}
+	f.checkSelected(t, intervening.Value, true, graphstore.Floor{})
+}

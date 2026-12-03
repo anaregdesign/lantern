@@ -64,7 +64,7 @@ func (tx *VertexPutTransaction[S, T]) OwnRejectedPutEffects(ctx context.Context,
 		}) {
 			return nil, nil
 		}
-		if before := tx.terminal.before[i]; before.hasFloors() {
+		if before := tx.terminal.before[i]; before.hasFloors() || before.connected != nil {
 			if !stage.cache.matchesAppliedVertexFloorsLocked(effect.Key, before, storedVertexFloors{}) {
 				return nil, nil
 			}

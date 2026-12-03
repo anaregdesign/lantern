@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -14,6 +15,9 @@ func (tx *VertexPutTransaction[S, T]) StoreRows(ctx context.Context, rows *graph
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
+	if err := tx.stage.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+		return err
+	}
 	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{ownsVertexRemoval: tx.stage.ownsVertexRemoval})
 }
 
@@ -21,10 +25,75 @@ func (tx *VertexDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *gr
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
+	if err := tx.stage.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+		return err
+	}
 	if tx.stage.absence != nil {
 		return tx.stage.absence.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
 	}
 	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{ownsVertexRemoval: tx.stage.ownsVertexRemoval})
+}
+
+// ErrStoredVertexWriterPreimage means the fresh stage has not written
+// anything because its connected predecessor could not be verified.
+var ErrStoredVertexWriterPreimage = errors.New("graphcache: connected Vertex writer preimage refused")
+
+type storedConnectedVertexRow struct {
+	row    storedVertexPhysicalRow
+	degree graphstore.TopologyDegree
+}
+
+// Fresh stages check the same physical predecessor before writing rows.
+// An original GraphOnly WAL repair uses its own scoped owner.
+func (s *stagedVertexMutation[S, T]) bindConnectedStoragePreimages(keys []S, before map[S]storedVertexBefore, lineage uint64) {
+	for _, key := range keys {
+		row := before[key]
+		if row.connected == nil {
+			continue
+		}
+		if s.connectedBefore == nil {
+			s.connectedBefore = make(map[S]storedConnectedVertexRow)
+			s.connectedLineage = lineage
+		}
+		s.connectedBefore[key] = storedConnectedVertexRow{
+			row:    storedVertexPhysicalRow{preimage: row.physicalOnly(), payload: row.connected.payload},
+			degree: row.connected.degree,
+		}
+	}
+}
+
+func (s *stagedVertexMutation[S, T]) checkConnectedStoragePreimages(ctx context.Context, snapshot *tarp.Snapshot, generation uint64) error {
+	if len(s.connectedBefore) == 0 {
+		return nil
+	}
+	store := s.cache.storage
+	err := store.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+		if view.Lineage() != s.connectedLineage {
+			return graphstore.ErrGenerationChanged
+		}
+		for key, expected := range s.connectedBefore {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			physical, err := store.physicalVertexRow(view, key)
+			if err != nil {
+				return err
+			}
+			if physical != expected.row {
+				return graphstore.ErrInvalidRow
+			}
+			if expected.degree != (graphstore.TopologyDegree{}) {
+				if err := checkStoredEndpointDegree(store.rows, view.Snapshot, view.Generation, key, expected.degree); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return errors.Join(ErrStoredVertexWriterPreimage, err)
+	}
+	return nil
 }
 
 func (tx *EdgeAddTransaction[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
@@ -82,12 +151,15 @@ func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *g
 	if tx == nil || tx.closed || tx.vertex.closed {
 		return errStorageStageClosed
 	}
+	vertex := tx.vertex.stage
+	if err := vertex.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+		return err
+	}
 	if tx.edge.storedAppend != nil {
 		if err := tx.edge.stageSourceAppend(ctx, rows, snapshot, batch, generation); err != nil {
 			return err
 		}
 	}
-	vertex := tx.vertex.stage
 	keys, floorReads := tx.edge.storageFloorReads(keys)
 	return vertex.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{
 		ownsVertexRemoval: vertex.ownsVertexRemoval, edge: floorReads,

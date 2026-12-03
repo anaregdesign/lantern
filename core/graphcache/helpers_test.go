@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -208,4 +209,125 @@ func stageExpectedSnapshotExpiryWatermark(t *testing.T, target *graphstore.Gener
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type graphOnlyVertexFixture struct {
+	graph  *GraphCache[string, string]
+	db     *graphstore.DB
+	rows   *graphstore.Rows[string, string]
+	old    *graphstore.ReadView
+	before graphstore.Vertex[string]
+	key    string
+	other  string
+}
+
+func newGraphOnlyVertexFixture(t *testing.T) graphOnlyVertexFixture {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := graphstore.Vertex[string]{Value: "predecessor", HLC: hlc.Timestamp{WallNs: 1}}
+	key, other := "target:connected", "untouched"
+	edge := graphstore.EdgeKey[string]{Tail: key, Head: other}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(rows.PutVertex(w, gen, key, before), rows.PutVertex(w, gen, other, before),
+			putTestResetEdge(rows, w, gen, edge, graphstore.Edge{HLC: before.HLC}, graphstore.Source{Weight: 1, HLC: before.HLC}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	EnableStorageKeyPrefixIndex(graph)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.vertices.Detach(key) {
+		t.Fatal("production startup must still retain a connected descriptor")
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	return graphOnlyVertexFixture{graph: graph, db: db, rows: rows, old: old, before: before, key: key, other: other}
+}
+
+func (f graphOnlyVertexFixture) checkSelected(t *testing.T, expected string, present bool, floor graphstore.Floor) {
+	t.Helper()
+	old, found, err := f.rows.GetVertex(f.old.Snapshot, f.old.Generation, f.key)
+	if err != nil || !found || old != f.before {
+		t.Fatalf("old pinned Vertex = %+v/%t/%v", old, found, err)
+	}
+	err = f.db.WithReadView(func(view *graphstore.ReadView) error {
+		row, found, err := f.rows.GetVertex(view.Snapshot, view.Generation, f.key)
+		if err != nil || found != present || found && row.Value != expected {
+			t.Fatalf("selected Vertex = %+v/%t/%v, expected %q/%t", row, found, err, expected, present)
+		}
+		floorKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: f.key}
+		selectedFloor, found, err := f.rows.GetFloor(view.Snapshot, view.Generation, floorKey)
+		if err != nil || found != (floor.HLC != (hlc.Timestamp{})) || !equalStoredVertexFloor(selectedFloor, floor) {
+			t.Fatalf("selected D4 = %+v/%t/%v, expected %+v", selectedFloor, found, err, floor)
+		}
+		degree, err := f.rows.GetTopologyDegree(view.Snapshot, view.Generation, f.key)
+		if err != nil || degree != (graphstore.TopologyDegree{Out: 1}) {
+			t.Fatalf("settled incidence = %+v/%v", degree, err)
+		}
+		row, found, err = f.rows.GetVertex(view.Snapshot, view.Generation, f.other)
+		if err != nil || !found || row != f.before {
+			t.Fatalf("other endpoint = %+v/%t/%v", row, found, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCount := 1
+	if present {
+		wantCount++
+	}
+	wantCausal := wantCount
+	if floor.HLC != (hlc.Timestamp{}) {
+		wantCausal++
+	}
+	gotCausal := f.graph.CausalMetadataStats().VertexEntries
+	if f.graph.VertexCount() != wantCount || gotCausal != wantCausal || f.graph.StorageError() != nil || f.graph.hasPendingVertexAbsencesLocked() {
+		t.Fatalf("settled graph: count=%d, causal=%d, fault=%v, pending=%t", f.graph.VertexCount(), gotCausal, f.graph.StorageError(), f.graph.hasPendingVertexAbsencesLocked())
+	}
+}
+
+func (f graphOnlyVertexFixture) writeAbsence(t *testing.T, owner *StoredVertexAbsence[string, string], floor graphstore.Floor, refused error) error {
+	t.Helper()
+	ctx := t.Context()
+	keys := StorageKeys[string]{Vertices: []string{f.key}}
+	return f.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		var err error
+		if floor.Expiration.IsZero() {
+			err = owner.StoreRows(ctx, f.rows, snap, w, gen, keys)
+		} else {
+			err = f.graph.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+				return owner.StoreTerminalRows(ctx, view, f.rows, w, keys, floor)
+			})
+		}
+		if err != nil {
+			return err
+		}
+		return refused
+	})
 }

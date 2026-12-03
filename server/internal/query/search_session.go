@@ -29,12 +29,12 @@ var (
 	errSearchCursorStale   = errors.New("search cursor stale")
 )
 
-// Policy generations share one creation budget and page clone slot. The
-// same lock protects retained sessions, retirement, and outstanding copies.
+// Policy generations share one publication budget and page clone slot. The
+// same lock protects retained sessions, retirement, and pending insertions.
 type searchSessionWorkspace struct {
-	mu            sync.Mutex
-	pageCloneMu   sync.Mutex
-	creatingBytes int64
+	mu              sync.Mutex
+	pageCloneMu     sync.Mutex
+	publishingBytes int64
 }
 
 // searchSessionStore owns endpoint-sticky, bounded result snapshots. A global
@@ -101,9 +101,8 @@ func (s *searchSessionStore) maxRetainedHits() int {
 	return s.maxHits
 }
 
-// create snapshots only the hits a continuation can reach. Admission still
-// charges the complete ranked window so the continuation limits do not depend
-// on how much of the result was sent with the initial response.
+// create takes ownership of the hits after the first page on success.
+// Admission charges the complete ranked window, including the first page.
 func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint string, hits []*pb.SearchHit, limited bool, firstOffset int) (cursor []byte, admitted bool, err error) {
 	if s == nil || firstOffset <= 0 || firstOffset >= len(hits) {
 		return nil, false, nil
@@ -124,10 +123,10 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 		}
 		size += hitBytes
 	}
-	if count <= firstOffset || !s.reserveSessionCopy(size) {
+	if count <= firstOffset || !s.reserveSessionPublication(size) {
 		return nil, false, nil
 	}
-	defer s.releaseSessionCopy(size)
+	defer s.releaseSessionPublication(size)
 	owned := make([]*pb.SearchHit, 0, count-firstOffset)
 	skipped := 0
 	for _, hit := range hits {
@@ -138,7 +137,7 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 			skipped++
 			continue
 		}
-		owned = append(owned, proto.Clone(hit).(*pb.SearchHit))
+		owned = append(owned, hit)
 	}
 	idBytes := make([]byte, 18)
 	if _, err := rand.Read(idBytes); err != nil {
@@ -322,18 +321,18 @@ func (s *searchSessionStore) remove(id string) {
 	s.workspace.mu.Unlock()
 }
 
-func (s *searchSessionStore) reserveSessionCopy(size int64) bool {
+func (s *searchSessionStore) reserveSessionPublication(size int64) bool {
 	s.workspace.mu.Lock()
 	defer s.workspace.mu.Unlock()
-	if s.sessions == nil || size > s.maxBytes-s.workspace.creatingBytes {
+	if s.sessions == nil || size > s.maxBytes-s.workspace.publishingBytes {
 		return false
 	}
-	s.workspace.creatingBytes += size
+	s.workspace.publishingBytes += size
 	return true
 }
 
-func (s *searchSessionStore) releaseSessionCopy(size int64) {
+func (s *searchSessionStore) releaseSessionPublication(size int64) {
 	s.workspace.mu.Lock()
-	s.workspace.creatingBytes -= size
+	s.workspace.publishingBytes -= size
 	s.workspace.mu.Unlock()
 }

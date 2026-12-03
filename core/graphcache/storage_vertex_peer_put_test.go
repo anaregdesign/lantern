@@ -100,3 +100,42 @@ func TestOwnedPeerVertexPutUpdatesOmittedAndEqualHLCPrimaries(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGraphOnlyPeerPutChecksPermanentConnectedReplacement(t *testing.T) {
+	f := newGraphOnlyVertexFixture(t)
+	ctx := t.Context()
+	stamp := hlc.Timestamp{WallNs: 2}
+	item := VertexItem[string, string]{Key: f.key, Value: "peer replacement"}
+	equal := func(a, b string) bool { return a == b }
+	outcomes, final, owner, err := f.graph.TryApplyGraphOnlyPeerVertexPuts(ctx, []VertexItem[string, string]{item}, stamp, equal)
+	if err != nil || owner == nil || !owner.HoldsLivePreimage(f.key) ||
+		!slices.Equal(outcomes, []PutOutcome{PutOutcomeAppliedAndLive}) || !slices.Equal(final, []int{0}) ||
+		f.graph.VertexCount() != 2 {
+		t.Fatalf("peer Put = %v/%v/%v/%v, count=%d", outcomes, final, owner, err, f.graph.VertexCount())
+	}
+	write := func(refused error) error {
+		return f.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return f.graph.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+				handled, err := owner.StoreLiveReplacement(ctx, view, f.rows, w, f.key)
+				if !handled {
+					t.Fatal("peer retry did not own the exact writer row")
+				}
+				if err != nil {
+					return err
+				}
+				return refused
+			})
+		})
+	}
+	refused := errors.New("definite peer WAL refusal")
+	if err := write(refused); !errors.Is(err, refused) {
+		t.Fatalf("initial peer WAL = %v", err)
+	}
+	if err := write(nil); err != nil {
+		t.Fatal(err)
+	}
+	if !owner.StorageLiveReplacementPublished(f.key) {
+		t.Fatal("peer Put did not acknowledge selection")
+	}
+	f.checkSelected(t, item.Value, true, graphstore.Floor{})
+}

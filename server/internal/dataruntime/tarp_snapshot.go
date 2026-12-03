@@ -327,7 +327,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 						return nil
 					}
 					if !broad {
-						promotion, err := s.runtime.graph.PrepareSparseSnapshotEdgeInsertion(active, initial.coldBase, target, edits)
+						promotion, err := s.runtime.graph.PrepareSparseSnapshotEdgeInsertion(ctx, active, initial.coldBase, target, edits)
 						if err != nil || promotion == nil {
 							return s.snapshotShapeProbeError(ctx, err)
 						}
@@ -568,7 +568,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			return nil, err
 		}
 	}
-	graphStage, err := projection.begin(s.runtime)
+	graphStage, err := projection.begin(ctx, s.runtime)
 	if errors.Is(err, graphstore.ErrGenerationChanged) {
 		return nil, publicationGapError()
 	}

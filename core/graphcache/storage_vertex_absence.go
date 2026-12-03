@@ -168,7 +168,12 @@ func (s *stagedVertexMutation[S, T]) captureOwnedVertexRow(ctx context.Context, 
 	if err := ctx.Err(); err != nil {
 		return storedVertexPhysicalRow{}, err
 	}
-	return s.cache.storage.physicalVertexRowFromMetadata(view, s.keys[index], candidate.before[index])
+	key, before := s.keys[index], candidate.before[index]
+	physical, err := s.cache.storage.physicalVertexRowFromMetadata(view, key, before)
+	if err == nil && before.connected != nil && physical.payload != before.connected.payload {
+		return storedVertexPhysicalRow{}, graphstore.ErrInvalidRow
+	}
+	return physical, err
 }
 
 var ErrStoredVertexAbsencePending = errors.New("graphcache: Vertex absence awaits its original WAL owner")
@@ -341,15 +346,18 @@ func (c *GraphCache[S, T]) prepareStoredVertexAbsenceLocked(ctx context.Context,
 	if cut != nil && *cut != vertexCutOf(view) {
 		return nil, graphstore.ErrGenerationChanged
 	}
-	return c.prepareStoredVertexAbsenceOnCutLocked(ctx, view, keys, func(key S, physical storedVertexBefore) bool {
-		return physical == before[key].physicalOnly()
+	return c.prepareStoredVertexAbsenceOnCutLocked(ctx, view, keys, func(key S, physical storedVertexBefore) error {
+		if physical != before[key].physicalOnly() {
+			return graphstore.ErrInvalidRow
+		}
+		return nil
 	}, func(key S) bool {
 		return before[key].omitted
 	})
 }
 
 func (c *GraphCache[S, T]) prepareStoredVertexAbsenceOnCutLocked(
-	ctx context.Context, view *graphstore.ReadView, keys []S, matches func(S, storedVertexBefore) bool, omitted func(S) bool,
+	ctx context.Context, view *graphstore.ReadView, keys []S, matches func(S, storedVertexBefore) error, omitted func(S) bool,
 ) (*StoredVertexAbsence[S, T], error) {
 	owner := &StoredVertexAbsence[S, T]{
 		cache: c, storage: c.storage, lineage: view.Lineage(),
@@ -371,8 +379,10 @@ func (c *GraphCache[S, T]) prepareStoredVertexAbsenceOnCutLocked(
 		}
 		_, expiry, present, cold := c.vertices.PeekResident(key)
 		physicallyOmitted := omitted != nil && omitted(key)
-		if !matches(key, physical.preimage) ||
-			(present || physicallyOmitted) != physical.preimage.present ||
+		if err := matches(key, physical.preimage); err != nil {
+			return nil, err
+		}
+		if (present || physicallyOmitted) != physical.preimage.present ||
 			present && (physicallyOmitted || !cold || !expiry.Equal(physical.preimage.meta.Expiration)) {
 			return nil, graphstore.ErrInvalidRow
 		}

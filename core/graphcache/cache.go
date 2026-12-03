@@ -423,11 +423,21 @@ func (c *GraphCache[S, T]) GetWeight(tail, head S) (float32, bool) {
 // contributions can expire and change the weight before the reported deadline.
 //
 // The endpoint membership and the contribution fold use one TTL instant.
-// A concurrent write may be observed before or after application. The point
-// read resolves the bucket without acquiring GraphCache.mu.
+// The resident point path does not take GraphCache.mu. An omitted endpoint
+// uses the same checked cut as GetEdgeDetails.
 func (c *GraphCache[S, T]) GetEdgeDetail(tail, head S) (float32, time.Time, bool) {
 	if c.publicationGate != nil {
 		c.publicationGate.RLock()
+	}
+	if c.edges.readerBinding.Load() != nil && c.hasMissingEdgeEndpoint(tail, head) {
+		if c.publicationGate != nil {
+			// A staged writer may already hold mu while waiting for the gate.
+			c.publicationGate.RUnlock()
+		}
+		detail := c.GetEdgeDetails([]EdgeKey[S]{{Tail: tail, Head: head}})[0]
+		return detail.Weight, detail.Expiration, detail.Found
+	}
+	if c.publicationGate != nil {
 		defer c.publicationGate.RUnlock()
 	}
 	now := time.Now()
@@ -436,6 +446,12 @@ func (c *GraphCache[S, T]) GetEdgeDetail(tail, head S) (float32, time.Time, bool
 		return 0, time.Time{}, false
 	}
 	return w, exp, true
+}
+
+func (c *GraphCache[S, T]) hasMissingEdgeEndpoint(tail, head S) bool {
+	_, _, tailPresent, _ := c.vertices.PeekResident(tail)
+	_, _, headPresent, _ := c.vertices.PeekResident(head)
+	return !tailPresent || !headPresent
 }
 
 func (c *GraphCache[S, T]) PutVertexWithExpiration(key S, value T, expiration time.Time) error {

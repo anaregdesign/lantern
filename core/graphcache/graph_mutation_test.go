@@ -624,3 +624,211 @@ func TestSparseStoredGraphMutationKeepsTerminalEndpointAbsent(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
+	for _, replicated := range []bool{false, true} {
+		name := "local"
+		if replicated {
+			name = "peer"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			node, dir := hlc.NodeID{1}, t.TempDir()
+			db, err := graphstore.Open(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const putKey, endpoint, large, finite = "replace", "untouched", "large", "finite"
+			now := time.Now()
+			prior := graphstore.Vertex[string]{Value: "original", HLC: hlc.Timestamp{WallNs: 1, NodeID: node}}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				for _, key := range []string{putKey, endpoint, large, finite} {
+					row := prior
+					switch key {
+					case large:
+						row.Value = strings.Repeat("x", 1<<20)
+					case finite:
+						row.Expiration = now.Add(time.Hour)
+					}
+					if err := rows.PutVertex(w, gen, key, row); err != nil {
+						return err
+					}
+					if key != finite {
+						pair := graphstore.EdgeKey[string]{Tail: key, Head: finite}
+						if err := putTestResetEdge(rows, w, gen, pair, graphstore.Edge{HLC: prior.HLC},
+							graphstore.Source{Weight: 1, HLC: prior.HLC}); err != nil {
+							return err
+						}
+					}
+				}
+				return rows.MarkSourceOrder(w, gen)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
+			restore := func() *GraphCache[string, string] {
+				t.Helper()
+				graph := NewGraphCacheWithStaging[string, string](0)
+				graph.RetainDanglingEdgeHistory()
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					return graph.RestoreReceiptStorageForServing(ctx, rows, view)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := graph.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return graph
+			}
+			graph := restore()
+			for _, key := range []string{putKey, endpoint} {
+				if !graph.vertices.Detach(key) {
+					t.Fatalf("startup must still retain connected descriptor %q", key)
+				}
+			}
+			if _, _, _, cold := graph.vertices.PeekResident(large); !cold {
+				t.Fatal("oversized predecessor must retain its cold descriptor")
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			stamp := hlc.Timestamp{WallNs: 2, NodeID: node}
+			vertices := []VertexItem[string, string]{{Key: putKey, Value: "replacement"}}
+			edges := []EdgeItem[string]{
+				{Tail: putKey, Head: endpoint, Weight: 2, ContribID: ContribID{2}},
+				{Tail: putKey, Head: endpoint, Weight: 3, ContribID: ContribID{1}},
+				{Tail: large, Head: finite, Weight: 4, ContribID: ContribID{3}},
+			}
+			begin := func() *GraphMutationTransaction[string, string] {
+				t.Helper()
+				// Exercise the existing scratch owner near its budget. Charging
+				// the retained large payload would make this stage fail.
+				const owned = GraphMutationMaxScratchBytes - 64<<10
+				var tx *GraphMutationTransaction[string, string]
+				var err error
+				if replicated {
+					tx, err = graph.BeginStoredReplicatedGraphMutation(ctx, vertices, edges, stamp, owned)
+				} else {
+					tx, err = graph.BeginStoredGraphMutation(ctx, vertices, edges, stamp, owned, nil)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(tx.Abort)
+				got := tx.Result()
+				if !slices.Equal(got.Vertices.Outcomes, []PutOutcome{PutOutcomeAppliedAndLive}) ||
+					!slices.Equal(got.Edges, []EdgeAddOutcome{{Effective: 2, Accepted: true}, {Effective: 5, Accepted: true}, {Effective: 5, Accepted: true}}) {
+					t.Fatalf("mixed result = %+v", got)
+				}
+				proof := tx.vertex.stage.connectedBefore
+				if len(proof) != 2 || proof[putKey].degree.Out != 1 || proof[endpoint].degree.Out != 1 ||
+					len(tx.edge.promotedEndpoints) != 0 || graph.vertexCountLocked() != 4 {
+					t.Fatalf("mixed custody: proofs=%v, promotions=%v, count=%d", proof, tx.edge.promotedEndpoints, graph.vertexCountLocked())
+				}
+				return tx
+			}
+			pair := EdgeKey[string]{Tail: putKey, Head: endpoint}
+			keys := StorageKeys[string]{Vertices: []string{putKey}, Edges: []EdgeKey[string]{pair, {Tail: large, Head: finite}}, SkipImplicitVertices: true}
+			publish := func(tx *GraphMutationTransaction[string, string], refusal error) error {
+				return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					if err := tx.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+						return err
+					}
+					return refusal
+				})
+			}
+			checkHiddenRollback := func() {
+				t.Helper()
+				if graph.VertexCount() != 4 || graph.EdgeCount() != 3 || graph.StorageError() != nil {
+					t.Fatalf("mixed rollback left state: V=%d E=%d err=%v", graph.VertexCount(), graph.EdgeCount(), graph.StorageError())
+				}
+				for _, key := range []string{putKey, endpoint} {
+					if _, _, found, _ := graph.vertices.PeekResident(key); found {
+						t.Fatalf("rolled-back descriptor %q remained resident", key)
+					}
+				}
+			}
+			tx := begin()
+			refusal := errors.New("definite mixed WAL rejection")
+			if err := publish(tx, refusal); !errors.Is(err, refusal) {
+				t.Fatalf("definite WAL rejection = %v", err)
+			}
+			tx.Abort()
+			checkHiddenRollback()
+
+			tx = begin()
+			writeEndpoint := func(value string) {
+				t.Helper()
+				row := prior
+				row.Value = value
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					return rows.PutVertex(w, gen, endpoint, row)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeEndpoint("new bytes, same metadata")
+			if err := publish(tx, nil); !errors.Is(err, ErrStoredVertexWriterPreimage) {
+				t.Fatalf("changed untouched endpoint admitted by mixed writer: %v", err)
+			}
+			tx.Abort()
+			checkHiddenRollback()
+			writeEndpoint(prior.Value)
+
+			tx = begin()
+			if err := publish(tx, nil); err != nil {
+				t.Fatal(err)
+			}
+			tx.StorageVerticesPublished(keys)
+			tx.Commit()
+			if _, _, present, _ := graph.vertices.PeekResident(endpoint); present {
+				t.Fatal("untouched connected endpoint acquired a descriptor")
+			}
+			original, found, err := rows.GetVertex(old.Snapshot, old.Generation, putKey)
+			if err != nil || !found || original != prior {
+				t.Fatalf("old pin Vertex = %+v/%t/%v", original, found, err)
+			}
+			if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, graphstore.EdgeKey[string](pair)); err != nil || found {
+				t.Fatalf("old pin contains mixed Edge: %t/%v", found, err)
+			}
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = graphstore.Open(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			graph = restore()
+			if value, found, err := graph.ReadVertex(putKey); err != nil || !found || value != "replacement" {
+				t.Fatalf("reopened Vertex = %q/%t/%v", value, found, err)
+			}
+			if weight, found := graph.GetWeight(pair.Tail, pair.Head); !found || weight != 5 || graph.EdgeCount() != 4 {
+				t.Fatalf("reopened mixed Edge = %v/%t, count=%d", weight, found, graph.EdgeCount())
+			}
+			if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				meta, found, err := rows.GetVertexMetadata(snap, gen, finite)
+				if err != nil || !found || !meta.Expiration.Equal(now.Add(time.Hour)) {
+					t.Fatalf("untouched finite endpoint TTL = %+v/%t/%v", meta, found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

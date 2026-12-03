@@ -51,10 +51,10 @@ func TestSnapshotProjectionSelectionBindsReservedGeneration(t *testing.T) {
 	}
 	selection := snapshotProjectionSelection{method: snapshotProjectionLiveReplay}
 	selection.bind(target, active)
-	if stage, err := selection.begin(owner); stage != nil || err != nil || !selection.matchesCuts(active, target.ID()) {
+	if stage, err := selection.begin(t.Context(), owner); stage != nil || err != nil || !selection.matchesCuts(active, target.ID()) {
 		t.Fatalf("matching reservation: stage=%v error=%v", stage, err)
 	}
-	if stage, err := selection.begin(foreign); stage != nil || !errors.Is(err, graphstore.ErrGenerationChanged) {
+	if stage, err := selection.begin(t.Context(), foreign); stage != nil || !errors.Is(err, graphstore.ErrGenerationChanged) {
 		t.Fatalf("foreign database with the same generation ID: stage=%v error=%v", stage, err)
 	}
 

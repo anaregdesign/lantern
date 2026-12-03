@@ -225,7 +225,7 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 		plan.headID = c.dict.intern(plan.key.Head)
 		if len(s.omittedEndpoints) != 0 {
 			for _, key := range [...]S{plan.key.Tail, plan.key.Head} {
-				if before := s.omittedEndpoints[key]; before.present {
+				if before := s.omittedEndpoints[key]; before.present && !before.retainOmission {
 					s.promoteEndpointLocked(key, before.meta.Expiration)
 					delete(s.omittedEndpoints, key)
 				}

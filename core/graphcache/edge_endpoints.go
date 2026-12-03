@@ -85,7 +85,11 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 				}
 				omitted = make(omittedEdgeEndpoints[S])
 			}
-			row, present, err := c.readOmittedVertexLocked(context.Background(), view, key, nil, false)
+			allowConnected := c.storage.topologyRequired && c.retainDanglingEdgeHistory
+			row, present, err := c.readOmittedVertexLocked(context.Background(), view, key, nil, allowConnected)
+			if errors.Is(err, ErrStoredVertexPutPreimage) {
+				return nil, err
+			}
 			if err != nil {
 				return nil, c.storage.fence(err)
 			}
@@ -95,18 +99,20 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 				}
 			}
 			omitted[key] = storedEdgeEndpointBefore{
-				meta: graphstore.VertexMetadata{HLC: row.HLC, Expiration: row.Expiration}, present: present,
+				meta:           graphstore.VertexMetadata{HLC: row.HLC, Expiration: row.Expiration},
+				present:        present,
+				retainOmission: allowConnected && present && row.Expiration.IsZero() && !c.isolatedVertexLocked(key),
 			}
 		}
 	}
 	return omitted, nil
 }
 
-// Once an Edge is retained, its endpoints need resident liveness descriptors.
-// The primary rows already belong to the applied count and keep their payloads.
+// Attaching an isolated endpoint installs its existing compatibility slot.
+// A qualified connected endpoint leaves its primary and omission intact.
 func (c *GraphCache[S, T]) promoteOmittedEdgeEndpointsLocked(tail, head S, omitted omittedEdgeEndpoints[S]) {
 	for _, key := range [...]S{tail, head} {
-		if row := omitted[key]; row.present {
+		if row := omitted[key]; row.present && !row.retainOmission {
 			c.materializeOmittedEndpointLocked(key, row.meta.Expiration)
 			delete(omitted, key)
 		}
@@ -139,10 +145,10 @@ func (c *GraphCache[S, T]) checkStoredFirstBucketEndpointLocked(
 	if checkedVertex.omitted && before.matches(checkedVertex.meta, checkedVertex.present) {
 		return checkStoredEndpointIsolation(c.storage.rows, view.Snapshot, view.Generation, key)
 	}
-	return checkStoredIsolatedEndpoint(c.storage.rows, view.Snapshot, view.Generation, key, before, c.storage.limitOmittedVertexPayload)
+	return checkStoredPromotedEndpoint(c.storage.rows, view.Snapshot, view.Generation, key, before, c.storage.limitOmittedVertexPayload)
 }
 
-func checkStoredIsolatedEndpoint[S comparable, T any](
+func checkStoredPromotedEndpoint[S comparable, T any](
 	rows *graphstore.Rows[S, T], snap *tarp.Snapshot, gen uint64, key S, before storedEdgeEndpointBefore, limitPayload bool,
 ) error {
 	vertex, err := readVertexPrimaryMatching(rows, snap, gen, key, before.meta, before.present)
@@ -152,23 +158,30 @@ func checkStoredIsolatedEndpoint[S comparable, T any](
 	if limitPayload && len(vertex.Value) > maxOmittedReceiptVertexPayload {
 		return fmt.Errorf("%w: promoted Edge endpoint exceeds the omitted Vertex payload limit", graphstore.ErrInvalidRow)
 	}
+	if degree := before.promotionDegree; degree != nil {
+		return checkStoredEndpointDegree(rows, snap, gen, key, *degree)
+	}
 	return checkStoredEndpointIsolation(rows, snap, gen, key)
 }
 
 func checkStoredEndpointIsolation[S comparable, T any](rows *graphstore.Rows[S, T], snap *tarp.Snapshot, gen uint64, key S) error {
+	return checkStoredEndpointDegree(rows, snap, gen, key, graphstore.TopologyDegree{})
+}
+
+func checkStoredEndpointDegree[S comparable, T any](rows *graphstore.Rows[S, T], snap *tarp.Snapshot, gen uint64, key S, want graphstore.TopologyDegree) error {
 	ready, err := rows.HasTopologyStats(snap, gen)
 	if err != nil {
 		return err
 	}
 	if !ready {
-		return fmt.Errorf("%w: topology is uncertified for an isolated Vertex", graphstore.ErrInvalidRow)
+		return fmt.Errorf("%w: topology is uncertified for the omitted Vertex", graphstore.ErrInvalidRow)
 	}
 	degree, err := rows.GetTopologyDegree(snap, gen, key)
 	if err != nil {
 		return err
 	}
-	if degree != (graphstore.TopologyDegree{}) {
-		return fmt.Errorf("%w: stored Edge endpoint has no applied Vertex slot", graphstore.ErrInvalidRow)
+	if degree != want {
+		return fmt.Errorf("%w: stored Edge endpoint incidence changed", graphstore.ErrInvalidRow)
 	}
 	return nil
 }

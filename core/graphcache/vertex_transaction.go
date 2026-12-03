@@ -47,13 +47,21 @@ func (c *GraphCache[S, T]) BeginVertexPutContext(
 	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, vertexPreimageExactCommitted, nil, admission)
 }
 
-// BeginStoredVertexPutContext stages a local Put whose clean storage cut
-// may contain connected Vertex rows without resident descriptors. The
-// serving publisher excludes unapplied WALs through staging and publication.
+// BeginStoredVertexPutContext stages a local Receipt-profile Put whose
+// clean storage cut may have connected Vertex rows without descriptors.
+// The publisher excludes unapplied WALs through staging and publication.
 func (c *GraphCache[S, T]) BeginStoredVertexPutContext(
 	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool, admission *WriteAdmission,
 ) (*VertexPutTransaction[S, T], error) {
 	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, vertexPreimageExactConnected, nil, admission)
+}
+
+// BeginGraphOnlyVertexPut stages a local Put with checked permanent connected
+// preimages. The publisher holds a clean GraphOnly cut through the WAL attempt.
+func (c *GraphCache[S, T]) BeginGraphOnlyVertexPut(
+	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool, admission *WriteAdmission,
+) (*VertexPutTransaction[S, T], error) {
+	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, vertexPreimageExactPermanentConnected, nil, admission)
 }
 
 // BeginVertexPutInAppliedViewContext stages a local Put against the applied
@@ -339,6 +347,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		pendingStage = stage
 		var terminal *storedVertexTerminalPreimage
 		if capture != nil && (c.storage.omitsPermanentIsolatedVertices || hasTerminalVertexPut(applied, outcomes)) {
+			stage.bindConnectedStoragePreimages(stage.keys, before, cut.lineage)
 			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts})
 		}
 		stage.applyPutLocked(items, applied, outcomes, ts, before)
@@ -440,6 +449,19 @@ func (c *GraphCache[S, T]) BeginStoredVertexDeleteWithoutTombstones(
 	ctx context.Context, keys []S,
 ) (*VertexDeleteTransaction[S, T], error) {
 	return c.beginVertexDelete(ctx, keys, hlc.Timestamp{}, time.Time{}, false, true, vertexPreimageExactCommitted)
+}
+
+// BeginGraphOnlyVertexDelete stages an exact local Delete with checked
+// permanent connected preimages under a clean GraphOnly publication gate.
+// With zero expiration it stages the ordinary floor-free Delete.
+func (c *GraphCache[S, T]) BeginGraphOnlyVertexDelete(
+	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time,
+) (*VertexDeleteTransaction[S, T], error) {
+	withoutTombstones := expiration.IsZero()
+	if withoutTombstones {
+		ts = hlc.Timestamp{}
+	}
+	return c.beginVertexDelete(ctx, keys, ts, expiration, !withoutTombstones, withoutTombstones, vertexPreimageExactPermanentConnected)
 }
 
 // BeginVertexDeleteInAppliedViewContext stages an exact local Delete against
@@ -546,7 +568,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 
 		var cut storedVertexCut
 		var capture *storedVertexCut
-		if strict && view == vertexPreimageExactCommitted && !expiration.IsZero() && c.supportsStagedVertexTerminalLocked() ||
+		if strict && view.exactCommitted() && !expiration.IsZero() && c.supportsStagedVertexTerminalLocked() ||
 			withoutTombstones && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
 			capture = &cut
 		}
@@ -620,6 +642,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		pendingStage = stage
 		var terminal *storedVertexTerminalPreimage
 		if capture != nil {
+			stage.bindConnectedStoragePreimages(stage.keys, before, cut.lineage)
 			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts, Expiration: expiration})
 		}
 		if withoutTombstones {

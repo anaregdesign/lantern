@@ -445,3 +445,40 @@ func testOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T, finite bool
 		})
 	}
 }
+
+func TestGraphOnlyPrefixDeleteOwnsPermanentConnectedPreimage(t *testing.T) {
+	for _, name := range []string{"floor_free", "causal"} {
+		t.Run(name, func(t *testing.T) {
+			f := newGraphOnlyVertexFixture(t)
+			ctx := t.Context()
+			floor := graphstore.Floor{}
+			if name == "causal" {
+				floor = graphstore.Floor{HLC: hlc.Timestamp{WallNs: 2}, Expiration: time.Now().Add(time.Hour)}
+			}
+			scope := StorageKeys[string]{Vertices: []string{f.key}}
+			preflight := func(keys []string) error {
+				if !slices.Equal(keys, scope.Vertices) {
+					t.Fatalf("bounded preflight keys = %q", keys)
+				}
+				return nil
+			}
+			if _, extra, _, err := f.graph.TryOwnedPrefixDelete(ctx, "target:", 1, floor.HLC, floor.Expiration, preflight); extra != nil ||
+				!errors.Is(err, ErrStoredVertexPutPreimage) || f.graph.StorageError() != nil {
+				t.Fatalf("unqualified Prefix Delete = %v/%v", extra, err)
+			}
+			keys, owner, handled, err := f.graph.TryGraphOnlyPrefixDelete(ctx, "target:", 1, floor.HLC, floor.Expiration, preflight)
+			if err != nil || owner == nil || !handled || !slices.Equal(keys, scope.Vertices) || f.graph.VertexCount() != 1 {
+				t.Fatalf("owned prefix = %q/%v/%t/%v, count=%d", keys, owner, handled, err, f.graph.VertexCount())
+			}
+			refused := errors.New("definite prefix WAL refusal")
+			if err := f.writeAbsence(t, owner, floor, refused); !errors.Is(err, refused) {
+				t.Fatalf("initial prefix WAL = %v", err)
+			}
+			if err := f.writeAbsence(t, owner, floor, nil); err != nil {
+				t.Fatal(err)
+			}
+			owner.StorageVerticesPublished(scope)
+			f.checkSelected(t, "", false, floor)
+		})
+	}
+}

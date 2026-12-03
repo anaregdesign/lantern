@@ -152,7 +152,7 @@ func (m *stagedGraphMutation[S, T]) readStoredPreimagesLocked(c *GraphCache[S, T
 	if err != nil {
 		return nil, nil, c.storage.fence(err)
 	}
-	before, err := c.exactVertexPreimagesOnCutLocked(m.ctx, cut, keys, m.reserveScratch)
+	before, err := c.exactVertexPreimagesWithOmissionLocked(m.ctx, cut, keys, vertexOmissionReceiptMixed, m.reserveScratch)
 	if err == nil && before == nil {
 		err = ErrStoredVertexPutPreimage
 	}
@@ -265,6 +265,11 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 	// Edge buckets can allocate dictionary references for untouched endpoints.
 	// Capture the full union before either family mutates that shared storage.
 	keys := m.unionKeys(vertices)
+	if m.stored {
+		// Slot membership and incidence belonged to the same pin before
+		// either family applied. Hold its bounded proof until the writer.
+		vertex.bindConnectedStoragePreimages(keys, before, cut.Lineage())
+	}
 	vertex.dict.capture(c.dict, keys, len(keys))
 	m.edgeStage = edges
 	return m.checkBudget()

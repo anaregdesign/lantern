@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -84,7 +85,7 @@ func (s *snapshotProjectionStage) abort() {
 	}
 }
 
-func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotProjectionStage, error) {
+func (p snapshotProjectionSelection) begin(ctx context.Context, runtime *ServingRuntime) (*snapshotProjectionStage, error) {
 	if p.target == nil || p.target.Database() != runtime.GraphStore() || p.target.ID() != p.stagedGeneration ||
 		p.reusesDescriptors() && (p.coldBase == nil || p.activeGeneration == 0) {
 		return nil, graphstore.ErrGenerationChanged
@@ -144,7 +145,7 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 		stage, err = runtime.graph.BeginVertexReplacementStorageGenerationInstall(p.candidate, p.coldBase, p.vertexReplacement, p.appends)
 	case snapshotProjectionEdgeInsertion:
 		if p.sparseEdgeInsertion != nil {
-			stage, err = p.sparseEdgeInsertion.Begin(runtime.graph, p.candidate, p.target, p.edgeInsertion)
+			stage, err = p.sparseEdgeInsertion.Begin(ctx, runtime.graph, p.candidate, p.target, p.edgeInsertion)
 		} else {
 			stage, err = runtime.graph.BeginSnapshotGraphEditsStorageGenerationInstall(p.candidate, p.coldBase, p.vertexReplacement, p.edgeInsertion, p.appends)
 		}

@@ -426,6 +426,19 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	case equivalent != nil && (c.storage == nil || c.storage.db != equivalent.db || c.storage.expectedGeneration != 0 ||
 		c.searchIndex != nil || !c.storage.ownsEdgeReaders(c.edges) || c.storage.hasDetachedReset.Load()):
 		err = errors.New("graphcache: equivalent whole-state install requires the bound storage projection")
+	case equivalent != nil:
+		// A retained older pin can still be read, but only the active
+		// revision may authorize reuse of the current descriptors.
+		var active *graphstore.ReadView
+		active, err = c.storage.read()
+		if err == nil {
+			if !equivalent.Matches(active) {
+				err = graphstore.ErrGenerationChanged
+			}
+			if closeErr := active.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}
 	}
 	if err != nil {
 		c.searchCommitMu.Unlock()

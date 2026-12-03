@@ -96,3 +96,27 @@ func TestOwnedPeerVertexDeletesMaskOmittedPhysicalRows(t *testing.T) {
 		t.Fatal("settled sparse Deletes left pending ownership or incorrect causal accounting")
 	}
 }
+
+func TestGraphOnlyPeerDeleteOwnsPermanentConnectedPreimage(t *testing.T) {
+	f := newGraphOnlyVertexFixture(t)
+	ctx := t.Context()
+	floor := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 2}, Expiration: time.Now().Add(time.Hour)}
+	keys := StorageKeys[string]{Vertices: []string{f.key, f.key}}
+	outcomes, owner, err := f.graph.TryApplyGraphOnlyPeerVertexDeletes(ctx, keys.Vertices, floor.HLC, floor.Expiration)
+	if err != nil || owner == nil || !slices.Equal(outcomes.Existed(), []bool{true, false}) || f.graph.VertexCount() != 1 {
+		t.Fatalf("peer Delete = %v/%v/%v, count=%d", outcomes, owner, err, f.graph.VertexCount())
+	}
+	refused := errors.New("definite peer WAL refusal")
+	if err := f.writeAbsence(t, owner, floor, refused); !errors.Is(err, refused) {
+		t.Fatalf("initial peer WAL = %v", err)
+	}
+	if _, extra, err := f.graph.TryApplyOwnedPeerVertexDeletes(ctx, []string{f.key}, floor.HLC, floor.Expiration); extra != nil ||
+		!errors.Is(err, ErrStoredVertexAbsencePending) {
+		t.Fatalf("pending owner overlap = %v/%v", extra, err)
+	}
+	if err := f.writeAbsence(t, owner, floor, nil); err != nil {
+		t.Fatal(err)
+	}
+	owner.StorageVerticesPublished(keys)
+	f.checkSelected(t, "", false, floor)
+}
