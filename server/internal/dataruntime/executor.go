@@ -22,7 +22,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/application/vertexread"
+	"github.com/anaregdesign/lantern/server/internal/application/graphread"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
@@ -1043,7 +1043,7 @@ func (s *Executor) GetVertices(ctx context.Context, request *pb.GetVerticesReque
 	}
 	keys := request.GetKeys()
 	s.metrics.OnBatch("GetVertices", len(keys))
-	vertices, missing, err := vertexread.Get(ctx, borrowVertexRead(s.withPriorGraphRows), keys, vertexReadResult)
+	vertices, missing, err := graphread.GetVertices(ctx, borrowVertexRead(s.withPriorGraphRows), keys, vertexReadResult)
 	if err != nil {
 		return nil, err
 	}
@@ -1501,41 +1501,26 @@ func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (*
 	}
 	in := request.GetEdges()
 	s.metrics.OnBatch("GetEdges", len(in))
-	resp := &pb.GetEdgesResponse{
-		Edges: make([]*pb.Edge, 0, len(in)),
+	keys := make([]coregraph.EdgeKey[string], len(in))
+	for i, key := range in {
+		keys[i] = coregraph.EdgeKey[string]{Tail: key.GetTail(), Head: key.GetHead()}
 	}
-	keys := make([]graphcache.EdgeKey[string], len(in))
-	for i, k := range in {
-		keys[i] = graphcache.EdgeKey[string]{Tail: k.GetTail(), Head: k.GetHead()}
-	}
-	if err := s.withPriorGraphRows(ctx, func(read graphRead) error {
-		resp.Edges = resp.Edges[:0]
-		resp.Missing = resp.Missing[:0]
-		details, err := read.edges(ctx, keys)
-		if err != nil {
-			return err
-		}
-		if len(details) != len(keys) {
-			return connect.NewError(connect.CodeInternal, fmt.Errorf("edge batch read returned %d results for %d keys", len(details), len(keys)))
-		}
-		for i, detail := range details {
-			k := keys[i]
-			if !detail.Found {
-				resp.Missing = append(resp.Missing, &pb.EdgeKey{Tail: k.Tail, Head: k.Head})
-				continue
-			}
-			edge := &pb.Edge{Tail: k.Tail, Head: k.Head, Weight: detail.Weight}
-			if !detail.Expiration.IsZero() {
-				edge.Expiration = timestamppb.New(detail.Expiration)
-			}
-			resp.Edges = append(resp.Edges, edge)
-		}
-		return nil
-	}); err != nil {
+	edges, missing, err := graphread.GetEdges(ctx, borrowEdgeRead(s.withPriorGraphRows), keys, edgeReadResult, func(key coregraph.EdgeKey[string]) *pb.EdgeKey {
+		return &pb.EdgeKey{Tail: key.Tail, Head: key.Head}
+	})
+	if err != nil {
 		return nil, err
 	}
-	s.metrics.OnGetEdges(len(resp.Edges), len(resp.Missing))
-	return resp, nil
+	s.metrics.OnGetEdges(len(edges), len(missing))
+	return &pb.GetEdgesResponse{Edges: edges, Missing: missing}, nil
+}
+
+func edgeReadResult(key coregraph.EdgeKey[string], detail coregraph.EdgeDetail) *pb.Edge {
+	edge := &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: detail.Weight}
+	if !detail.Expiration.IsZero() {
+		edge.Expiration = timestamppb.New(detail.Expiration)
+	}
+	return edge
 }
 
 func validatePublicEdgeSourceWeight(edge *pb.Edge, index int) error {

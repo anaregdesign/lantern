@@ -12,9 +12,12 @@ import (
 )
 
 func TestModuleBoundaryGate(t *testing.T) {
-	const modulePrefix = "github.com/anaregdesign/lantern/"
-	const sdkPath = modulePrefix + "sdks/go"
-	forbidden := []string{modulePrefix + "core", modulePrefix + "server"}
+	const lanternPath = "github.com/anaregdesign/lantern"
+	const sdkPath = lanternPath + "/sdks/go"
+	const pbPath = lanternPath + "/pb"
+	inModule := func(path, module string) bool {
+		return path == module || strings.HasPrefix(path, module+"/")
+	}
 
 	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -39,13 +42,11 @@ func TestModuleBoundaryGate(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unquote import in %s: %v", path, err)
 			}
-			for _, prefix := range forbidden {
-				if importPath == prefix || strings.HasPrefix(importPath, prefix+"/") {
-					t.Errorf("%s imports forbidden Lantern module %q", path, importPath)
-				}
-			}
 			source := filepath.ToSlash(path)
-			isSDKImport := importPath == sdkPath || strings.HasPrefix(importPath, sdkPath+"/")
+			isSDKImport := inModule(importPath, sdkPath)
+			if inModule(importPath, lanternPath) && !isSDKImport && !inModule(importPath, pbPath) {
+				t.Errorf("%s imports forbidden Lantern package %q", path, importPath)
+			}
 			if strings.HasPrefix(source, "internal/transport/") && isSDKImport {
 				t.Errorf("%s imports SDK dispatch or feature code %q", path, importPath)
 			}
@@ -63,9 +64,13 @@ func TestModuleBoundaryGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
-	for _, module := range forbidden {
-		if strings.Contains(string(goMod), module) {
-			t.Errorf("go.mod references forbidden Lantern module %q", module)
+	for line := range strings.SplitSeq(string(goMod), "\n") {
+		statement, _, _ := strings.Cut(line, "//")
+		for _, field := range strings.Fields(statement) {
+			module := strings.Trim(field, `"`)
+			if inModule(module, lanternPath) && module != sdkPath && module != pbPath {
+				t.Errorf("go.mod references forbidden Lantern module %q", module)
+			}
 		}
 	}
 }

@@ -8,14 +8,13 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/application/vertexread"
+	"github.com/anaregdesign/lantern/server/internal/application/graphread"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -133,7 +132,7 @@ func (s *Executor) ScanVertexKeys(ctx context.Context, in *pb.ScanVertexKeysRequ
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("scan vertex keys: cursor order does not match request order"))
 	}
-	keys, after, err := vertexread.ScanKeys(ctx, borrowVertexRead(s.withGraphRows), vertexread.KeyPage{
+	keys, after, err := graphread.ScanVertexKeys(ctx, borrowVertexRead(s.withGraphRows), graphread.KeyPage{
 		Prefix: in.GetPrefix(), After: cursor.LastKey, Limit: int(limit), Reverse: order == scanOrderDesc,
 	})
 	if err != nil {
@@ -665,33 +664,18 @@ func (s *Executor) ScanEdges(ctx context.Context, in *pb.ScanEdgesRequest) (*pb.
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	// Cursor resume and page limit are pushed into the index walk (#836):
-	// the backend seeks the tail radix to the cursor tail and, within it,
-	// past the cursor head, buffering at most one page.
-	edges := make([]*pb.Edge, 0, limit)
-	var lastTail, lastHead string
-	var more bool
-	if err := s.withGraphRows(ctx, func(read graphRead) error {
-		edges = edges[:0]
-		lastTail, lastHead = "", ""
-		var readErr error
-		more, readErr = read.edgePage(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), cursor.LastTail, cursor.LastHead, int(limit),
-			func(tail, head string, weight float32, exp time.Time) {
-				edge := &pb.Edge{Tail: tail, Head: head, Weight: weight}
-				if !exp.IsZero() {
-					edge.Expiration = timestamppb.New(exp)
-				}
-				edges = append(edges, edge)
-				lastTail, lastHead = tail, head
-			})
-		return readErr
-	}); err != nil {
+	edges, after, err := graphread.ScanEdges(ctx, borrowEdgeRead(s.withGraphRows), graphread.EdgePage{
+		TailPrefix: in.GetTailPrefix(),
+		HeadPrefix: in.GetHeadPrefix(),
+		After:      graphcache.EdgeKey[string]{Tail: cursor.LastTail, Head: cursor.LastHead},
+		Limit:      int(limit),
+	}, edgeReadResult)
+	if err != nil {
 		return nil, err
 	}
-
 	resp := &pb.ScanEdgesResponse{Edges: edges}
-	if more && (lastTail != "" || lastHead != "") {
-		resp.NextCursor = encodeEdgesCursor(scanEdgesCursor{LastTail: lastTail, LastHead: lastHead})
+	if after.Tail != "" || after.Head != "" {
+		resp.NextCursor = encodeEdgesCursor(scanEdgesCursor{LastTail: after.Tail, LastHead: after.Head})
 	}
 	s.metrics.OnScan("ScanEdges", len(edges), time.Since(start))
 	return resp, nil
