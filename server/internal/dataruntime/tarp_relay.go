@@ -460,7 +460,15 @@ func (r *tarpRelay) writeWithApplyWindow(
 		// effects in the affected Edge journals intact.
 		switch {
 		case addOwner != nil:
-			addOwner.StoragePublished()
+			var ackErr error
+			if stage, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
+				ackErr = stage.StorageScopedAppendPublished()
+			} else {
+				ackErr = addOwner.StorageRepairPublished()
+			}
+			if ackErr != nil {
+				return nil, &tarp.OpError{Operation: "acknowledge Edge Add publication", Outcome: tarp.Committed, Err: ackErr}
+			}
 		case resetOwner != nil:
 			// The Edge floor acknowledgement below still needs this owner.
 		case vertexWrite != nil:

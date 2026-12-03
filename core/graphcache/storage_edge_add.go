@@ -910,6 +910,7 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 	}
 	for _, retained := range stage.storedAppend.buckets {
 		plan := retained.plan
+		_, unprojected := stage.storedAppend.unprojected[plan.key]
 		bucket := plan.after
 		bucket.mu.Lock()
 		bucket.changes = make(sourceChanges, len(retained.sources))
@@ -917,19 +918,20 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 			bucket.changes[row.ID] = sourceChange{source: row.Source}
 		}
 		bucket.reader = &pendingStoredEdgeReader[S, T]{
-			base:         &storedEdgeReader[S, T]{store: stage.cache.storage, key: graphstore.EdgeKey[S](plan.key)},
-			generation:   stage.storedAppend.generation,
-			lineage:      stage.storedAppend.lineage,
-			revision:     stage.storedAppend.revision,
-			header:       retained.header,
-			appliedAt:    stage.storedAppend.appliedAt,
-			sources:      retained.sources,
-			pruneExpired: retained.pruneExpired,
-			created:      retained.create,
-			sharedHeader: retained.sharedHeader && stage.storedOwner != nil,
+			base:            &storedEdgeReader[S, T]{store: stage.cache.storage, key: graphstore.EdgeKey[S](plan.key)},
+			generation:      stage.storedAppend.generation,
+			lineage:         stage.storedAppend.lineage,
+			revision:        stage.storedAppend.revision,
+			header:          retained.header,
+			appliedAt:       stage.storedAppend.appliedAt,
+			sources:         retained.sources,
+			pruneExpired:    retained.pruneExpired,
+			created:         retained.create,
+			sharedHeader:    retained.sharedHeader && stage.storedOwner != nil,
+			reelideAfterAck: unprojected,
 		}
 		bucket.mu.Unlock()
-		if _, unprojected := stage.storedAppend.unprojected[plan.key]; unprojected {
+		if unprojected {
 			stage.installNewEdgePlanLocked(plan)
 			stage.cache.storage.unprojectedEdgeCount--
 			stage.promotedUnprojected++

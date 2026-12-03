@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"fmt"
+	"math"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/tarp"
@@ -17,12 +18,26 @@ func (c *GraphCache[S, T]) usesSettledUnprojectedEdgeHeadersLocked() bool {
 		store.sourceOrderVerified.Load() && c.readsCertifiedServingEdgeFloorsLocked()
 }
 
-// Unprojected occupancy changes only when exact terminal edits remove
-// admitted headers. A projected Add or Delete changes its own bucket count.
+// Check the durable-only occupancy before an accepted writer consumes it.
 func (c *GraphCache[S, T]) checkUnprojectedEdgeRetirementsLocked(count int) error {
 	if count != 0 && (!c.usesSettledUnprojectedEdgeHeadersLocked() || count > c.storage.unprojectedEdgeCount) {
 		return fmt.Errorf("%w: terminal Edges exceed unprojected occupancy", graphstore.ErrInvalidRow)
 	}
+	return nil
+}
+
+// The acknowledged writer proved that this exact temporary bucket still
+// has a retained durable header and that no pending effect needs its slot.
+func (c *GraphCache[S, T]) reelideSettledEdgeLocked(key EdgeKey[S], bucket *weight, lineage uint64) error {
+	store := c.storage
+	if !c.usesSettledUnprojectedEdgeHeadersLocked() || store.settledEdgeHeaderLineage != lineage {
+		return graphstore.ErrGenerationChanged
+	}
+	if store.unprojectedEdgeCount == math.MaxInt || c.edges.bucket(key.Tail, key.Head) != bucket {
+		return fmt.Errorf("%w: acknowledged Edge does not own its temporary projection", graphstore.ErrInvalidRow)
+	}
+	c.removeEdgeBucketLocked(key.Tail, key.Head)
+	store.unprojectedEdgeCount++
 	return nil
 }
 

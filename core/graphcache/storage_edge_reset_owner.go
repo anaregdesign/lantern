@@ -103,14 +103,15 @@ func (c ownedEdgeResetCut) equal(other ownedEdgeResetCut) bool {
 // Its row writer is independent of other pending Sources in the applied graph.
 // It owns no endpoint rows. The serving caller controls publication.
 type StoredEdgeResetOwner[S comparable, T any] struct {
-	cache         *GraphCache[S, T]
-	store         *storageResidency[S, T]
-	key           graphstore.EdgeKey[S]
-	lineage       uint64
-	before, after ownedEdgeResetCut
-	effect        storedEdgeResetEffect
-	floorOwner    *edgeFloorPublication
-	unprojected   bool
+	cache           *GraphCache[S, T]
+	store           *storageResidency[S, T]
+	key             graphstore.EdgeKey[S]
+	lineage         uint64
+	before, after   ownedEdgeResetCut
+	effect          storedEdgeResetEffect
+	floorOwner      *edgeFloorPublication
+	unprojected     bool
+	reelideAfterAck bool
 	// Live protected resets over a proved committed Vertex scope own their
 	// original endpoint preimages through the WAL selection.
 	protectedEndpoints *[2]storedEdgeEndpointBefore
@@ -425,6 +426,9 @@ func (c *GraphCache[S, T]) tryApplyStoredPeerEdgePut(
 		if plan.reader == nil {
 			return nil, outcome, nil
 		}
+		if err := c.checkUnprojectedEdgeRetirementsLocked(1); err != nil {
+			return nil, 0, c.storage.fence(err)
+		}
 		c.applyStoredEdgeResetPlan(plan)
 		return plan.reader.reset, outcome, nil
 	}
@@ -726,6 +730,8 @@ func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
 func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[S, T]) {
 	bucket, next := plan.bucket, plan.reader
 	if bucket == nil {
+		c.storage.unprojectedEdgeCount--
+		next.reelideAfterAck = true
 		bucket = newStoredWeight(next.reset.before.header, plan.summary)
 		bucket.makeCold()
 		if !next.reset.effect.removeHeader {
@@ -786,6 +792,7 @@ func (r *pendingStoredEdgeReader[S, T]) planOverlappingReset(
 	if err != nil || owner == nil {
 		return nil, summary, err
 	}
+	owner.reelideAfterAck = r.reelideAfterAck
 	before := owner.before
 	if before.equal(owner.after) || !before.edgeCausalPreimage.equal(applied) {
 		return nil, summary, nil
@@ -862,7 +869,7 @@ func (o *StoredEdgeResetOwner[S, T]) StoragePublished() {
 	if o == nil || o.cache == nil {
 		return
 	}
-	if o.unprojected && !o.effect.removeHeader {
+	if (o.unprojected || o.reelideAfterAck) && !o.effect.removeHeader {
 		o.cache.mu.Lock()
 		defer o.cache.mu.Unlock()
 		o.cache.publicationGate.Lock()
@@ -882,7 +889,9 @@ func (o *StoredEdgeResetOwner[S, T]) StoragePublished() {
 	defer func() {
 		bucket.mu.Unlock()
 		if settleUnprojected {
-			o.cache.removeEdgeBucketLocked(o.key.Tail, o.key.Head)
+			if err := o.cache.reelideSettledEdgeLocked(EdgeKey[S](o.key), bucket, o.lineage); err != nil {
+				_ = o.store.fence(err)
+			}
 		}
 	}()
 	pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
@@ -893,7 +902,7 @@ func (o *StoredEdgeResetOwner[S, T]) StoragePublished() {
 	if len(pending.sources) == 0 {
 		if o.effect.removeHeader {
 			o.store.releaseDetachedReset(o.key, bucket)
-		} else if o.unprojected {
+		} else if pending.reelideAfterAck {
 			settleUnprojected = true
 		} else {
 			bucket.releaseWeightLocked()

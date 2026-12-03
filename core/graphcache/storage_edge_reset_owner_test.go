@@ -80,10 +80,12 @@ func TestStoredPeerPutRepairsAnUnprojectedEdge(t *testing.T) {
 			if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if graph.removeEdgeBucketLocked(key.Tail, key.Head) == nil {
-				t.Fatal("fixture did not restore the existing Edge")
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				prepareTestUnprojectedEdges(t, graph, view, EdgeKey[string](key))
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
-			graph.storage.settledEdgeHeaderLineage = pinned.Lineage()
 			if tc.dangling {
 				now = vertex.Expiration
 			}
@@ -102,6 +104,13 @@ func TestStoredPeerPutRepairsAnUnprojectedEdge(t *testing.T) {
 			}
 			if (graph.edges.bucket(key.Tail, key.Head) == nil) != tc.terminal {
 				t.Fatal("the pending reset did not have the expected applied bucket custody")
+			}
+			wantCount := 1
+			if tc.terminal {
+				wantCount = 0
+			}
+			if graph.EdgeCount() != wantCount || graph.storage.unprojectedEdgeCount != 0 {
+				t.Fatal("the pending reset did not transfer or retire its original occupancy")
 			}
 			batch := StoredEdgeResetBatch[string, string]{owner}
 			write := func(refuse error) error {
@@ -197,7 +206,7 @@ func TestStoredPeerPutRepairsAnUnprojectedEdge(t *testing.T) {
 			}
 			batch.StoragePublished()
 			if graph.edges.bucket(key.Tail, key.Head) != nil || graph.storage.detachedReset(key) != nil ||
-				graph.storage.hasPendingEdgeFloor(key) {
+				graph.storage.hasPendingEdgeFloor(key) || graph.EdgeCount() != wantCount || graph.storage.unprojectedEdgeCount != wantCount {
 				t.Fatal("exact acknowledgment retained the settled reset")
 			}
 			checkCurrent(true)

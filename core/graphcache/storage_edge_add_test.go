@@ -172,14 +172,32 @@ func TestStoredAddUsesCertifiedUnprojectedExistingEdge(t *testing.T) {
 	}
 	tx.Commit()
 	verifyCurrent(0, 3)
+	peer, err := graph.TryStoredEdgeBatchAppendOverPendingFromCommittedEndpoints(ctx, []EdgeItem[string]{item(5, 4)}, stamp(4))
+	if err != nil || peer == nil || !peer.OverlapsStoredEdgeAddOwner() {
+		t.Fatalf("overlapping append = %v/%v", peer, err)
+	}
+	defer peer.Abort()
+	if err := write(peer, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.StorageScopedAppendPublished(); err != nil {
+		t.Fatal(err)
+	}
+	peer.Commit()
+	if graph.EdgeCount() != 1 || graph.storage.unprojectedEdgeCount != 0 || graph.edges.bucket(key.Tail, key.Head) == nil {
+		t.Fatal("overlapping publication dropped the original pending bucket")
+	}
+	verifyCurrent(4, 4)
 	if err := write(owner, nil); err != nil {
 		t.Fatal(err)
 	}
-	owner.StoragePublished()
-	if graph.EdgeCount() != 1 {
-		t.Fatal("repaired Add changed total occupancy")
+	if err := owner.StorageRepairPublished(); err != nil {
+		t.Fatal(err)
 	}
-	verifyCurrent(3, 4)
+	if graph.EdgeCount() != 1 || graph.storage.unprojectedEdgeCount != 1 || graph.edges.bucket(key.Tail, key.Head) != nil {
+		t.Fatal("repaired Add did not restore the settled header's omitted occupancy")
+	}
+	verifyCurrent(7, 5)
 	verify(old, large, 1)
 }
 
