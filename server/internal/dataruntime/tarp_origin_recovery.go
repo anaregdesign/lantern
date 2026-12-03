@@ -1,0 +1,388 @@
+package dataruntime
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"math"
+	"os"
+	"slices"
+	"sort"
+	"sync"
+
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/hlc"
+)
+
+// An Origin recovery image is scratch derived from an already certified
+// frontier. Its local MACs bind each record to a verified image and ordinal.
+// Only the GraphStore witness can authorize a new independently read image.
+const originRecoveryBodyBytes = len(hlc.NodeID{}) + 36
+const originRecoveryRecordBytes = originRecoveryBodyBytes + sha256.Size
+
+type originRecoveryImage struct {
+	file    *os.File
+	path    string
+	witness tarpOriginWitness
+	key     [32]byte
+}
+
+type originRecoveryImageBuilder struct {
+	image *originRecoveryImage
+	proof tarpOriginProofBuilder
+	count uint64
+	out   *bufio.Writer
+}
+
+func newOriginRecoveryImageBuilder(dir string, witness tarpOriginWitness) (*originRecoveryImageBuilder, error) {
+	if witness.count > uint64(math.MaxInt64/int64(originRecoveryRecordBytes)) {
+		return nil, errInvalidTarpOriginProof
+	}
+	file, err := os.CreateTemp(dir, ".lantern-origin-recovery-*")
+	if err != nil {
+		return nil, err
+	}
+	image := &originRecoveryImage{file: file, witness: witness}
+	// The file has no durable authority. Unlink where supported so a crash
+	// cannot leave scratch for later Opens to discover or reuse.
+	if err := os.Remove(file.Name()); err != nil {
+		image.path = file.Name()
+	}
+	if _, err := rand.Read(image.key[:]); err != nil {
+		_ = image.close()
+		return nil, err
+	}
+	return &originRecoveryImageBuilder{image: image, out: bufio.NewWriter(file)}, nil
+}
+
+func (builder *originRecoveryImageBuilder) add(ctx context.Context, row OriginState) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	image := builder.image
+	if builder.count == image.witness.count {
+		return errInvalidTarpOriginProof
+	}
+	raw := encodeTarpOrigin(row.LastSeq, row.LastHLC)
+	if _, err := readTarpOrigin(raw, row.Origin); err != nil {
+		return err
+	}
+	if err := builder.proof.add(row.Origin, raw); err != nil {
+		return err
+	}
+	var record [originRecoveryRecordBytes]byte
+	copy(record[:], row.Origin[:])
+	copy(record[len(row.Origin):], raw)
+	mac := image.tag(builder.count, record[:originRecoveryBodyBytes])
+	copy(record[originRecoveryBodyBytes:], mac[:])
+	if _, err := builder.out.Write(record[:]); err != nil {
+		return err
+	}
+	builder.count++
+	return nil
+}
+
+func (builder *originRecoveryImageBuilder) finish(ctx context.Context) (*originRecoveryImage, error) {
+	root, err := builder.proof.finish()
+	if err != nil || builder.count != builder.image.witness.count || root != builder.image.witness.root {
+		return nil, errInvalidTarpOriginProof
+	}
+	if err := builder.out.Flush(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	image := builder.image
+	builder.image = nil
+	return image, nil
+}
+
+func (builder *originRecoveryImageBuilder) close() {
+	if builder.image != nil {
+		_ = builder.image.close()
+		builder.image = nil
+	}
+}
+
+func buildOriginRecoveryImage(ctx context.Context, dir string, witness tarpOriginWitness, source func(func(OriginState) error) error) (*originRecoveryImage, error) {
+	builder, err := newOriginRecoveryImageBuilder(dir, witness)
+	if err != nil {
+		return nil, err
+	}
+	defer builder.close()
+	if err := source(func(row OriginState) error { return builder.add(ctx, row) }); err != nil {
+		return nil, err
+	}
+	return builder.finish(ctx)
+}
+
+func (image *originRecoveryImage) close() error {
+	err := image.file.Close()
+	if image.path != "" {
+		err = errors.Join(err, os.Remove(image.path))
+	}
+	return err
+}
+
+// The image key is scoped to one verified immutable file. Binding the MAC
+// to the ordinal prevents replacing a row with another valid row from that
+// file. An authenticated binary search can therefore prove absence too.
+func (image *originRecoveryImage) tag(index uint64, body []byte) [32]byte {
+	mac := hmac.New(sha256.New, image.key[:])
+	var ordinal [8]byte
+	binary.BigEndian.PutUint64(ordinal[:], index)
+	_, _ = mac.Write(ordinal[:])
+	_, _ = mac.Write(body)
+	var result [32]byte
+	mac.Sum(result[:0])
+	return result
+}
+
+func (image *originRecoveryImage) check(witness tarpOriginWitness) error {
+	if image.witness != witness {
+		return errInvalidTarpOriginProof
+	}
+	info, err := image.file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() != int64(witness.count)*int64(originRecoveryRecordBytes) {
+		return errInvalidTarpOriginProof
+	}
+	return nil
+}
+
+func (image *originRecoveryImage) read(ctx context.Context, index uint64) (OriginState, error) {
+	if err := ctx.Err(); err != nil {
+		return OriginState{}, err
+	}
+	var record [originRecoveryRecordBytes]byte
+	if _, err := image.file.ReadAt(record[:], int64(index)*int64(originRecoveryRecordBytes)); err != nil {
+		return OriginState{}, err
+	}
+	mac := image.tag(index, record[:originRecoveryBodyBytes])
+	if !hmac.Equal(mac[:], record[originRecoveryBodyBytes:]) {
+		return OriginState{}, errInvalidTarpOriginProof
+	}
+	var id hlc.NodeID
+	copy(id[:], record[:len(id)])
+	return readTarpOrigin(record[len(id):originRecoveryBodyBytes], id)
+}
+
+func (image *originRecoveryImage) visit(ctx context.Context, witness tarpOriginWitness, accept func(OriginState) error) error {
+	if err := image.check(witness); err != nil {
+		return err
+	}
+	for index := range witness.count {
+		row, err := image.read(ctx, index)
+		if err != nil {
+			return err
+		}
+		if err := accept(row); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (image *originRecoveryImage) point(ctx context.Context, witness tarpOriginWitness, id hlc.NodeID) (OriginState, error) {
+	if err := image.check(witness); err != nil {
+		return OriginState{}, err
+	}
+	low, high := uint64(0), witness.count
+	for low < high {
+		mid := low + (high-low)/2
+		row, err := image.read(ctx, mid)
+		if err != nil {
+			return OriginState{}, err
+		}
+		order := bytes.Compare(row.Origin[:], id[:])
+		switch {
+		case order < 0:
+			low = mid + 1
+		case order > 0:
+			high = mid
+		default:
+			return row, nil
+		}
+	}
+	return OriginState{}, ctx.Err()
+}
+
+func (image *originRecoveryImage) visitMerged(ctx context.Context, ordered []OriginState, emit func(OriginState) error) error {
+	if err := image.visit(ctx, image.witness, func(base OriginState) error {
+		for len(ordered) != 0 && bytes.Compare(ordered[0].Origin[:], base.Origin[:]) <= 0 {
+			next := ordered[0]
+			ordered = ordered[1:]
+			if err := emit(next); err != nil {
+				return err
+			}
+			if next.Origin == base.Origin {
+				return nil
+			}
+		}
+		return emit(base)
+	}); err != nil {
+		return err
+	}
+	for _, row := range ordered {
+		if err := emit(row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (image *originRecoveryImage) rotate(ctx context.Context, dir string, before, after tarpOriginWitness, ordered []OriginState) (*originRecoveryImage, error) {
+	if image.witness != before {
+		return nil, errInvalidTarpOriginProof
+	}
+	return buildOriginRecoveryImage(ctx, dir, after, func(emit func(OriginState) error) error {
+		return image.visitMerged(ctx, ordered, emit)
+	})
+}
+
+// tarpOriginRecovery holds the latest independently readable base and a
+// bounded sorted union of acknowledged point changes. Until every selector
+// adopts a replacement, a witness mismatch delegates to the incumbent
+// recovery projection. A matched image reports its own proof and I/O errors.
+// Callers serialize publication on the GraphStore publication cut. The lock
+// also keeps file access and the shutdown lifetime independent of that cut.
+type tarpOriginRecovery struct {
+	mu           sync.RWMutex
+	base         *originRecoveryImage
+	delta        []OriginState
+	acknowledged tarpOriginWitness
+	closed       bool
+}
+
+func (state *tarpOriginRecovery) adoptInitial(base *originRecoveryImage) {
+	state.delta = make([]OriginState, 0, tarpOriginChunkRows)
+	if base != nil {
+		state.base = base
+		state.acknowledged = base.witness
+	}
+}
+
+// Replace a fully prepared image only after the selected marker and its
+// owners release. Bind its already proved count and root to that relay tip.
+// The caller closes the replaced file after leaving the publication callback.
+func (state *tarpOriginRecovery) replace(base *originRecoveryImage, next tarpAcknowledgedOrigins) (*originRecoveryImage, bool) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if base == nil || state.closed || base.witness.count != next.count || base.witness.root != next.root {
+		return nil, false
+	}
+	old := state.base
+	base.witness = next.tarpOriginWitness
+	state.base = base
+	state.acknowledged = next.tarpOriginWitness
+	state.delta = state.delta[:0]
+	return old, true
+}
+
+func (state *tarpOriginRecovery) deltaIndex(id hlc.NodeID) int {
+	return sort.Search(len(state.delta), func(i int) bool { return bytes.Compare(state.delta[i].Origin[:], id[:]) >= 0 })
+}
+
+func (state *tarpOriginRecovery) matches(witness *tarpAcknowledgedOrigins) bool {
+	return witness != nil && state.base != nil && !state.closed && witness.tarpOriginWitness == state.acknowledged
+}
+
+// Reserve room before the GraphStore WAL runs. Rotation rewrites an already
+// acknowledged image and may fail without making the subsequent write
+// indeterminate. While the incumbent fallback still exists, that write can
+// proceed without an independent proof for its successor.
+func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior *tarpAcknowledgedOrigins, id hlc.NodeID) bool {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.matches(prior) {
+		return false
+	}
+	index := state.deltaIndex(id)
+	if len(state.delta) < cap(state.delta) || index < len(state.delta) && state.delta[index].Origin == id {
+		return true
+	}
+	next, err := state.base.rotate(ctx, dir, state.base.witness, state.acknowledged, state.delta)
+	if err != nil {
+		return false
+	}
+	_ = state.base.close()
+	state.base = next
+	state.delta = state.delta[:0]
+	return true
+}
+
+// Advance only in the existing post-ring release. The accepted point and
+// successor witness come from the same proven GraphStore WAL attempt.
+func (state *tarpOriginRecovery) publish(prior, next *tarpAcknowledgedOrigins, row OriginState) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.matches(prior) || row.LastSeq == 0 || next.tip != prior.tip+1 {
+		return
+	}
+	index := state.deltaIndex(row.Origin)
+	if index < len(state.delta) && state.delta[index].Origin == row.Origin {
+		state.delta[index] = row
+	} else if len(state.delta) < cap(state.delta) {
+		state.delta = slices.Insert(state.delta, index, row)
+	} else {
+		return
+	}
+	state.acknowledged = next.tarpOriginWitness
+}
+
+func (state *tarpOriginRecovery) visit(ctx context.Context, witness *tarpAcknowledgedOrigins, accept func(OriginState) error) (bool, error) {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if !state.matches(witness) {
+		return false, nil
+	}
+	return true, state.base.visitMerged(ctx, state.delta, accept)
+}
+
+func (state *tarpOriginRecovery) point(ctx context.Context, witness *tarpAcknowledgedOrigins, id hlc.NodeID) (bool, uint64, error) {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if !state.matches(witness) {
+		return false, 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return true, 0, err
+	}
+	if index := state.deltaIndex(id); index < len(state.delta) && state.delta[index].Origin == id {
+		return true, state.delta[index].LastSeq, nil
+	}
+	row, err := state.base.point(ctx, state.base.witness, id)
+	return true, row.LastSeq, err
+}
+
+func (state *tarpOriginRecovery) close() error {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.closed = true
+	state.delta = nil
+	if state.base == nil {
+		return nil
+	}
+	err := state.base.close()
+	state.base = nil
+	return err
+}
+
+func originRecoveryReadError(err error) error {
+	if errors.Is(err, errInvalidTarpOriginProof) {
+		return connect.NewError(connect.CodeDataLoss, err)
+	}
+	var rpcErr *connect.Error
+	if errors.As(err, &rpcErr) {
+		return err
+	}
+	return graphReadError(err)
+}

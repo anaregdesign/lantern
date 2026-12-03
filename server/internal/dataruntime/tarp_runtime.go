@@ -26,6 +26,12 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 	if err != nil {
 		return nil, err
 	}
+	ready := false
+	defer func() {
+		if !ready {
+			_ = r.tarp.recoveryOrigins.close()
+		}
+	}()
 	if err = graph.CompleteStorageRecovery(ctx); err != nil {
 		return nil, errors.Join(err, r.log.Close())
 	}
@@ -46,6 +52,7 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 	if err = r.tarp.trimRelay(ctx); err != nil {
 		return nil, errors.Join(err, r.log.Close())
 	}
+	ready = true
 	return r, nil
 }
 
@@ -62,6 +69,11 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if resumed.recovery != nil {
+			_ = resumed.recovery.close()
+		}
+	}()
 	if err := clock.RestoreFloor(resumed.cut.floor); err != nil {
 		return nil, err
 	}
@@ -78,6 +90,8 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 		return nil, errors.Join(err, log.Close())
 	}
 	rt.origins = resumed.origins
+	relay.recoveryOrigins.adoptInitial(resumed.recovery)
+	resumed.recovery = nil
 	rt.tarp = relay
 	rt.owner = &tarpGraphOwner{log, db}
 	return rt, nil
@@ -170,6 +184,7 @@ type tarpRelayStartup struct {
 	cut      tarpRelayCut
 	entries  []mutationlog.Entry
 	origins  *originStateTracker
+	recovery *originRecoveryImage
 	localSeq uint64
 }
 
@@ -297,6 +312,10 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
 	// add Origins from trimmed relay history or a Snapshot. The remaining
 	// count detects a missing terminal even when the primary's census is valid.
 	local := r.db.NodeID()
+	builder, scratchErr := newOriginRecoveryImageBuilder(r.db.Directory(), cut.originWitness())
+	if builder != nil {
+		defer builder.close()
+	}
 	var frontierErr error
 	if err := verifyTarpOriginCut(ctx, view.Snapshot, view.Generation, cut, func(row OriginState) {
 		if frontierErr != nil {
@@ -316,6 +335,9 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
 		if row.Origin == local {
 			restored.localSeq = row.LastSeq
 		}
+		if scratchErr == nil {
+			scratchErr = builder.add(ctx, row)
+		}
 	}); err != nil {
 		return tarpRelayStartup{}, err
 	}
@@ -324,6 +346,11 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
 	}
 	if unmatchedRelayOrigins != 0 {
 		return tarpRelayStartup{}, errors.New("relay terminal origin is missing from frontier")
+	}
+	if scratchErr == nil {
+		// Until all recovery consumers migrate, the incumbent projection
+		// preserves startup availability on a scratch failure.
+		restored.recovery, _ = builder.finish(ctx)
 	}
 	return restored, nil
 }

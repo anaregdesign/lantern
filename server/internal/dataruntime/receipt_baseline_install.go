@@ -161,6 +161,7 @@ func (s *Executor) installReceiptBaseline(
 				return err
 			}
 			defer stage.projection.target.Abort()
+			defer stage.origins.closeRecovery()
 			if err := receiptRuntime.injectInstallFault(receiptBaselineAfterStageBeforeFinalCut); err != nil {
 				return err
 			}

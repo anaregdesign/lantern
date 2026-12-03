@@ -805,6 +805,8 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 			}
 			primary := runtime.Executor()
 			oldEndpoint := runtime.receipt.generation
+			priorWitness := runtime.tarp.acknowledgedOrigins.Load()
+			recovery := &runtime.tarp.recoveryOrigins
 			runtime.receipt.installFault = func(got receiptBaselineInstallFaultPoint) error {
 				if got == point {
 					return fmt.Errorf("injected %s crash", point)
@@ -820,6 +822,9 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 				_ = primary.InstallReceiptBaseline(context.Background(), image.capture)
 			}()
 			if point == receiptBaselineAfterMarkerBeforePublish {
+				if owned, seq, err := recovery.point(t.Context(), priorWitness, image.origin); !owned || seq != 0 || err != nil {
+					t.Fatalf("interrupted marker changed the prior recovery image: %t/%d/%v", owned, seq, err)
+				}
 				if !primary.receiptCommitFaulted {
 					t.Fatal("interrupted marker publication did not fail-stop service")
 				}
@@ -839,6 +844,13 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 					t.Fatalf("interrupted Receipt baseline Origin sequence = %d, %v", seq, err)
 				}
 			} else {
+				selected := runtime.tarp.acknowledgedOrigins.Load()
+				if owned, seq, err := recovery.point(t.Context(), selected, image.origin); !owned || seq != 1 || err != nil {
+					t.Fatalf("published marker recovery image = %t/%d/%v", owned, seq, err)
+				}
+				if owned, _, _ := recovery.point(t.Context(), priorWitness, image.origin); owned {
+					t.Fatal("selected Receipt recovery owner still advertises the prior witness")
+				}
 				if _, ok := runtime.graph.GetVertex("baseline-searchable"); !ok {
 					t.Fatal("post-publication crash lost installed graph")
 				}

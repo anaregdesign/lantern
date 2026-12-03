@@ -423,6 +423,9 @@ func (r *ServingRuntime) Close() error {
 		if r.owner != nil {
 			r.closeErr = r.owner.Close()
 		}
+		if r.tarp != nil {
+			r.closeErr = errors.Join(r.closeErr, r.tarp.recoveryOrigins.close())
+		}
 		if r.tarp != nil && r.tarp.searchRefresh != nil {
 			r.closeErr = errors.Join(r.closeErr, r.tarp.searchRefresh.closeDerived())
 		}

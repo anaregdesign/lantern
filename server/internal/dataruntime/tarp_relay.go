@@ -35,6 +35,7 @@ const (
 type tarpRelay struct {
 	replayReadFault     atomic.Pointer[error]
 	acknowledgedOrigins atomic.Pointer[tarpAcknowledgedOrigins]
+	recoveryOrigins     tarpOriginRecovery
 	snapshotOrigins     tarpSnapshotOriginCut
 	uncertainOrigins    tarpUncertainOriginCut
 	graph               *graphcache.GraphCache[string, *pb.Vertex]

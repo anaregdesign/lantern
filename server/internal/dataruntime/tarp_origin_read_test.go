@@ -1,18 +1,10 @@
 package dataruntime
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"maps"
-	"math"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -622,6 +614,15 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 	ctx := t.Context()
 	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph"))
 	runtime, replica, _ := newActivatedReceiptServiceWithConfig(t, config)
+	image := &runtime.tarp.recoveryOrigins
+	image.mu.Lock()
+	if image.base == nil || len(image.delta) != 0 {
+		image.mu.Unlock()
+		t.Fatal("startup did not bind an independently readable Origin base")
+	}
+	initialBase := image.base
+	image.delta = make([]OriginState, 0, 1)
+	image.mu.Unlock()
 	owner, disjoint := hlc.NodeID{0xc1}, hlc.NodeID{0xc2}
 	wall := runtime.clock.Now().WallNs
 	put := func(origin hlc.NodeID, seq uint64, tail, head string) *pb.Mutation {
@@ -667,6 +668,12 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 	if err := replica.ApplyMutation(ctx, put(disjoint, 1, "other-tail", "other-head")); err != nil {
 		t.Fatalf("disjoint peer advance: %v", err)
 	}
+	image.mu.RLock()
+	rotated := image.base != initialBase && len(image.delta) == 1 && image.delta[0].Origin == disjoint
+	image.mu.RUnlock()
+	if !rotated {
+		t.Fatal("the bounded delta did not rotate before the disjoint publication")
+	}
 	want := map[string]uint64{
 		hex.EncodeToString(owner[:]):    2,
 		hex.EncodeToString(disjoint[:]): 2,
@@ -707,6 +714,12 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 	if err := runtime.GraphStore().Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Both the Resume stream and disjoint point must now use the independently
+	// acknowledged cut. The incumbent map still exists for other cases.
+	replica.origins.mu.Lock()
+	delete(replica.origins.m, owner)
+	delete(replica.origins.m, disjoint)
+	replica.origins.mu.Unlock()
 	check()
 }
 
@@ -779,196 +792,6 @@ func TestReceiptBaselineOriginCutSeparatesDriftFromCorruption(t *testing.T) {
 	}
 }
 
-// The independent recovery image is a prototype for a steady acknowledged
-// base. Its producer must finish verifying the same immutable primary cut.
-// A bounded pending delta can rotate that base by merging in NodeID order and
-// checking the already acknowledged successor witness before any handoff.
-const originImageBodyBytes = len(hlc.NodeID{}) + 36
-const originImageRecordBytes = originImageBodyBytes + sha256.Size
-
-type originImageProof struct {
-	file    *os.File
-	witness tarpOriginWitness
-	key     [32]byte
-}
-
-func buildOriginImageProof(ctx context.Context, dir string, witness tarpOriginWitness, source func(func(OriginState) error) error) (*originImageProof, error) {
-	if witness.count > uint64(math.MaxInt64/int64(originImageRecordBytes)) {
-		return nil, errInvalidTarpOriginProof
-	}
-	file, err := os.CreateTemp(dir, "origin-recovery-image-*")
-	if err != nil {
-		return nil, err
-	}
-	image := &originImageProof{file: file, witness: witness}
-	valid := false
-	defer func() {
-		if !valid {
-			_ = image.close()
-		}
-	}()
-	if _, err := rand.Read(image.key[:]); err != nil {
-		return nil, err
-	}
-	var proof tarpOriginProofBuilder
-	var count uint64
-	out := bufio.NewWriter(file)
-	if err := source(func(row OriginState) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if count == witness.count {
-			return errInvalidTarpOriginProof
-		}
-		raw := encodeTarpOrigin(row.LastSeq, row.LastHLC)
-		if _, err := readTarpOrigin(raw, row.Origin); err != nil {
-			return err
-		}
-		if err := proof.add(row.Origin, raw); err != nil {
-			return err
-		}
-		var record [originImageRecordBytes]byte
-		copy(record[:], row.Origin[:])
-		copy(record[len(row.Origin):], raw)
-		mac := image.tag(count, record[:originImageBodyBytes])
-		copy(record[originImageBodyBytes:], mac[:])
-		if _, err := out.Write(record[:]); err != nil {
-			return err
-		}
-		count++
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	root, err := proof.finish()
-	if err != nil || count != witness.count || root != witness.root {
-		return nil, errInvalidTarpOriginProof
-	}
-	if err := out.Flush(); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	valid = true
-	return image, nil
-}
-
-func (image *originImageProof) close() error {
-	return errors.Join(image.file.Close(), os.Remove(image.file.Name()))
-}
-
-// The image key is scoped to one verified immutable file. Binding the MAC
-// to the ordinal prevents replacing a row with another valid row from that
-// file. An authenticated binary search can therefore prove absence too.
-func (image *originImageProof) tag(index uint64, body []byte) [32]byte {
-	mac := hmac.New(sha256.New, image.key[:])
-	var ordinal [8]byte
-	binary.BigEndian.PutUint64(ordinal[:], index)
-	_, _ = mac.Write(ordinal[:])
-	_, _ = mac.Write(body)
-	var result [32]byte
-	mac.Sum(result[:0])
-	return result
-}
-
-func (image *originImageProof) check(witness tarpOriginWitness) error {
-	if image.witness != witness {
-		return errInvalidTarpOriginProof
-	}
-	info, err := image.file.Stat()
-	if err != nil {
-		return err
-	}
-	if info.Size() != int64(witness.count)*int64(originImageRecordBytes) {
-		return errInvalidTarpOriginProof
-	}
-	return nil
-}
-
-func (image *originImageProof) read(ctx context.Context, index uint64) (OriginState, error) {
-	if err := ctx.Err(); err != nil {
-		return OriginState{}, err
-	}
-	var record [originImageRecordBytes]byte
-	if _, err := image.file.ReadAt(record[:], int64(index)*int64(originImageRecordBytes)); err != nil {
-		return OriginState{}, err
-	}
-	mac := image.tag(index, record[:originImageBodyBytes])
-	if !hmac.Equal(mac[:], record[originImageBodyBytes:]) {
-		return OriginState{}, errInvalidTarpOriginProof
-	}
-	var id hlc.NodeID
-	copy(id[:], record[:len(id)])
-	return readTarpOrigin(record[len(id):originImageBodyBytes], id)
-}
-
-func (image *originImageProof) visit(ctx context.Context, witness tarpOriginWitness, accept func(OriginState) error) error {
-	if err := image.check(witness); err != nil {
-		return err
-	}
-	for index := range witness.count {
-		row, err := image.read(ctx, index)
-		if err != nil {
-			return err
-		}
-		if err := accept(row); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
-func (image *originImageProof) point(ctx context.Context, witness tarpOriginWitness, id hlc.NodeID) (OriginState, error) {
-	if err := image.check(witness); err != nil {
-		return OriginState{}, err
-	}
-	low, high := uint64(0), witness.count
-	for low < high {
-		mid := low + (high-low)/2
-		row, err := image.read(ctx, mid)
-		if err != nil {
-			return OriginState{}, err
-		}
-		order := bytes.Compare(row.Origin[:], id[:])
-		switch {
-		case order < 0:
-			low = mid + 1
-		case order > 0:
-			high = mid
-		default:
-			return row, nil
-		}
-	}
-	return OriginState{}, ctx.Err()
-}
-
-func (image *originImageProof) rotate(ctx context.Context, dir string, before, after tarpOriginWitness, ordered []OriginState) (*originImageProof, error) {
-	return buildOriginImageProof(ctx, dir, after, func(emit func(OriginState) error) error {
-		if err := image.visit(ctx, before, func(base OriginState) error {
-			for len(ordered) != 0 && bytes.Compare(ordered[0].Origin[:], base.Origin[:]) <= 0 {
-				next := ordered[0]
-				ordered = ordered[1:]
-				if err := emit(next); err != nil {
-					return err
-				}
-				if next.Origin == base.Origin {
-					return nil
-				}
-			}
-			return emit(base)
-		}); err != nil {
-			return err
-		}
-		for _, row := range ordered {
-			if err := emit(row); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
 func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) {
 	ctx := t.Context()
 	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
@@ -994,7 +817,7 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 	defer cut.close()
 	before := cut.acknowledged.tarpOriginWitness
 	imageDir := t.TempDir()
-	base, err := buildOriginImageProof(ctx, imageDir, before, func(accept func(OriginState) error) error { return cut.visit(ctx, accept) })
+	base, err := buildOriginRecoveryImage(ctx, imageDir, before, func(accept func(OriginState) error) error { return cut.visit(ctx, accept) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1042,11 +865,11 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 	if got, err := base.point(ctx, before, low); err != nil || got != oldLow {
 		t.Fatalf("rotation changed the old image: %+v, %v", got, err)
 	}
-	var first [originImageRecordBytes]byte
+	var first [originRecoveryRecordBytes]byte
 	if _, err := next.file.ReadAt(first[:], 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := next.file.WriteAt(first[:], int64(originImageRecordBytes)); err != nil {
+	if _, err := next.file.WriteAt(first[:], int64(originRecoveryRecordBytes)); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := next.point(ctx, after, mid); got != (OriginState{}) || !errors.Is(err, errInvalidTarpOriginProof) {

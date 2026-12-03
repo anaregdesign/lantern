@@ -642,6 +642,14 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 				return nil, err
 			}
 		}
+		relay := s.runtime.tarp
+		if owned, err := relay.recoveryOrigins.visit(ctx, relay.acknowledgedOrigins.Load(), add); owned {
+			s.replicationCutMu.RUnlock()
+			if err != nil {
+				return nil, originRecoveryReadError(err)
+			}
+			return cursor, nil
+		}
 	}
 	err := s.origins.appendResumeCursor(cursor)
 	s.replicationCutMu.RUnlock()

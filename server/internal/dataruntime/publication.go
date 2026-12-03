@@ -455,6 +455,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					return err
 				}
 				defer prepared.projection.target.Abort()
+				defer prepared.origins.seal.closeRecovery()
 			}
 			s.snapshotReadCutMu.Lock()
 			gate, err := s.lockPublicationGateChecked("snapshot", false, validate)

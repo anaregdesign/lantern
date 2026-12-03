@@ -57,13 +57,17 @@ func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 	}
 	target := prepared.projection.target
 	defer target.Abort()
+	defer prepared.origins.seal.closeRecovery()
+	owner := &rt.tarp.recoveryOrigins
+	priorWitness := rt.tarp.acknowledgedOrigins.Load()
 	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
 		w.Put(tarpOriginKey(gen, peer), encodeTarpOrigin(4, stamp))
 		return nil
 	}); !errors.Is(err, graphstore.ErrGenerationServiceSealed) {
 		t.Fatalf("changed the prepared Snapshot's Origin row: %v", err)
 	}
-	prepared.origins.seal = tarpSealedOrigins{}
+	originalSeal := prepared.origins.seal.rows
+	prepared.origins.seal.rows = graphstore.GenerationServiceSeal{}
 	var denied *mutationlog.DefiniteWALAbort
 	s.replicationCutMu.Lock()
 	_, err = s.publishTarpGraphSnapshot(ctx, prepared, func() error { return nil })
@@ -92,6 +96,26 @@ func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if owned, seq, err := owner.point(ctx, priorWitness, peer); !owned || seq != 1 || err != nil {
+		t.Fatalf("refused selector changed its acknowledged recovery image: %t/%d/%v", owned, seq, err)
+	}
+	prepared.origins.seal.rows = originalSeal
+	s.replicationCutMu.Lock()
+	_, err = s.publishTarpGraphSnapshot(ctx, prepared, func() error { return nil })
+	s.replicationCutMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := rt.tarp.acknowledgedOrigins.Load()
+	if owned, seq, err := owner.point(ctx, selected, peer); !owned || seq != 3 || err != nil {
+		t.Fatalf("selected GraphOnly recovery image = %t/%d/%v", owned, seq, err)
+	}
+	if owned, _, _ := owner.point(ctx, priorWitness, peer); owned {
+		t.Fatal("selected GraphOnly recovery owner can still advertise the old relay witness")
+	}
+	if row, err := pinned.origin(ctx, peer); err != nil || row != (originRow{seq: 1, hlc: priorStamp}) {
+		t.Fatalf("selected recovery image changed the retained old pin: %+v/%v", row, err)
 	}
 }
 

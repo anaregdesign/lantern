@@ -349,6 +349,12 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err != nil {
 		return nil, err
 	}
+	ready := false
+	defer func() {
+		if !ready {
+			_ = rt.tarp.recoveryOrigins.close()
+		}
+	}()
 	view, err = db.Read()
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
@@ -399,6 +405,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err = graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
+	ready = true
 	return rt, nil
 }
 

@@ -252,7 +252,7 @@ func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.
 			return proof.previous.seq, proof.err
 		}
 		if _, covered := s.graphFirstResumeProofs(); !covered {
-			return s.origins.LocalSeq(origin), nil
+			return s.recoveryOriginSequence(ctx, origin)
 		}
 		// Preserve the receipt profile's recovery projection when the
 		// newly qualified durable cut cannot be read.
@@ -279,7 +279,7 @@ func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.
 		}
 	}
 	if fallbackOnUnavailable && connect.CodeOf(err) == connect.CodeUnavailable {
-		return s.origins.LocalSeq(origin), nil
+		return s.recoveryOriginSequence(ctx, origin)
 	}
 	return 0, err
 }
