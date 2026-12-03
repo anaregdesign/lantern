@@ -75,7 +75,7 @@ func (s *stagedVertexMutation[S, T]) checkConnectedStoragePreimages(ctx context.
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			physical, err := store.physicalVertexRow(view, key)
+			physical, _, err := store.physicalVertexRow(view, key)
 			if err != nil {
 				return err
 			}

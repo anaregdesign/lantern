@@ -131,7 +131,7 @@ func (o *StoredVertexPutRepair[S, T]) StoreLiveReplacement(
 	if !o.matchesLiveReplacementLocked(key, post) {
 		return true, ErrStoredVertexPutPreimage
 	}
-	physical, err := o.storage.physicalVertexRow(view, key)
+	physical, _, err := o.storage.physicalVertexRow(view, key)
 	if err != nil {
 		return true, err
 	}
