@@ -31,18 +31,28 @@ type storageStructuralCursor[S comparable] struct {
 }
 
 const (
-	onlineExpiryTurnPages = 4
-	onlineExpiryTurnTime  = 5 * time.Millisecond
-	onlineExpiryYield     = time.Millisecond
+	onlineExpiryTurnPages     = 4
+	onlineExpiryTurnTime      = 5 * time.Millisecond
+	onlineExpiryYield         = time.Millisecond
+	structuralExpiryTurnEdges = 128
 )
 
 type onlineStorageExpiry struct {
-	at              time.Time
-	cursor          graphstore.ExpiryCursor
-	duration        time.Duration
-	vertices, edges int
-	vertexHLCBefore int
-	stats           GCSweepStats
+	at                time.Time
+	cursor            graphstore.ExpiryCursor
+	duration          time.Duration
+	vertices, edges   int
+	vertexHLCBefore   int
+	structuralStarted bool
+	stats             GCSweepStats
+}
+
+func (s *onlineStorageExpiry) advance(next graphstore.ExpiryCursor) {
+	if s.cursor.Generation() != next.Generation() {
+		s.structuralStarted = false
+		s.stats.ScannedTails = 0
+	}
+	s.cursor = next
 }
 
 type onlineStorageGCResult struct {
@@ -289,7 +299,10 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 		storage.onlineExpiry = sweep
 	} else if now.Before(sweep.at) {
 		sweep.at = now
-		sweep.cursor = graphstore.ExpiryCursor{}
+		sweep.advance(graphstore.ExpiryCursor{})
+		c.mu.Lock()
+		storage.structuralCursor = storageStructuralCursor[S]{}
+		c.mu.Unlock()
 	}
 	start := time.Now()
 	defer func() {
@@ -304,13 +317,15 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 		if !plan.Pending() {
 			next := plan.Next()
 			if sweep.cursor.Done() && next.Done() {
-				// The separate structural phase keeps its existing tail
-				// budget. Discovery checked that the active generation
-				// still matches the completed primary cursor.
-				storage.onlineExpiry = nil
-				return c.finishOnlineStorageSweep(ctx, maintenance, sweep)
+				// Discovery checked the primary completion against the
+				// active generation. Continue structural work at this cut.
+				result, err := c.finishOnlineStorageSweep(ctx, maintenance, sweep)
+				if !result.more {
+					storage.onlineExpiry = nil
+				}
+				return result, err
 			}
-			sweep.cursor = next
+			sweep.advance(next)
 			if next.Done() {
 				break
 			}
@@ -365,7 +380,7 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 			sweep.vertices += len(effects.Vertices)
 			sweep.edges += removedEdges
 			sweep.stats.ExpiredContributions += len(effects.Sources)
-			sweep.cursor = next
+			sweep.advance(next)
 			return nil
 		})
 		if err != nil {
@@ -380,7 +395,7 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 }
 
 func (c *GraphCache[S, T]) finishOnlineStorageSweep(ctx context.Context, maintenance func(func() error) error, sweep *onlineStorageExpiry) (onlineStorageGCResult, error) {
-	if sweep.vertices > 0 {
+	if !sweep.structuralStarted && sweep.vertices > 0 {
 		c.mu.RLock()
 		index := c.searchIndex
 		c.mu.RUnlock()
@@ -388,16 +403,22 @@ func (c *GraphCache[S, T]) finishOnlineStorageSweep(ctx context.Context, mainten
 			_ = c.RebuildSearchIndex()
 		}
 	}
-	zero, dangling, err := c.reclaimStoredStructuralEdges(ctx, maintenance, sweep.at, &sweep.stats)
+	sweep.structuralStarted = true
+	zero, dangling, more, err := c.reclaimStoredStructuralEdges(ctx, maintenance, sweep.at, &sweep.stats)
+	sweep.stats.ZeroRemoved += zero
+	sweep.stats.DanglingRemoved += dangling
+	if more {
+		return onlineStorageGCResult{more: true}, err
+	}
 	c.mu.Lock()
 	c.shrinkVertexHLCLocked(sweep.vertexHLCBefore)
 	c.vertexTombstoneDeadlines.shrink()
 	c.edgeTombstoneDeadlines.shrink()
 	c.edgeContributionTombstones.shrink()
-	sweep.stats.ZeroRemoved, sweep.stats.DanglingRemoved = sweep.edges+zero, dangling
+	sweep.stats.ZeroRemoved += sweep.edges
 	c.gcLastSweep = sweep.stats
 	c.mu.Unlock()
-	return onlineStorageGCResult{vertices: sweep.vertices, edges: sweep.edges + zero, dangling: dangling}, err
+	return onlineStorageGCResult{vertices: sweep.vertices, edges: sweep.stats.ZeroRemoved, dangling: sweep.stats.DanglingRemoved}, err
 }
 
 func (c *GraphCache[S, T]) refreshDurableVertexTombstoneAfterExpiryLocked(expired []graphstore.FloorExpiry[S]) error {
@@ -418,19 +439,18 @@ func (c *GraphCache[S, T]) refreshDurableVertexTombstoneAfterExpiryLocked(expire
 // The ordinary TTL pass above can remove an individual Source. Structural
 // deletion removes the header and every surviving Source of one Edge together.
 // Discover that work on a read cut and repeat the exact predicate on the writer
-// cut so a resurrected endpoint saves the whole bucket.
-func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, maintenance func(func() error) error, now time.Time, stats *GCSweepStats) (zero, dangling int, err error) {
+// cut so a resurrected endpoint saves the whole bucket. A cooperative turn
+// keeps only the last processed Edge between bounded groups of candidates.
+func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, maintenance func(func() error) error, now time.Time, stats *GCSweepStats) (zero, dangling int, more bool, err error) {
 	c.mu.RLock()
 	cursor := c.storage.structuralCursor
 	budget, retainDangling := c.gcEdgeBudget, c.retainDanglingEdgeHistory
 	c.mu.RUnlock()
-	if budget == 0 {
-		cursor = storageStructuralCursor[S]{}
-	}
-	var tail S
-	var haveTail bool
+	tail, haveTail := cursor.after.Tail, cursor.hasAfter && stats.ScannedTails > 0
+	started := time.Now()
+	visited := 0
 	for {
-		var pending, moreRows, budgetReached bool
+		var pending, paused, budgetReached bool
 		var candidate graphstore.EdgeKey[S]
 		err := c.storage.db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
 			if gen != cursor.generation {
@@ -449,13 +469,16 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 			if cursor.hasAfter {
 				after = &cursor.after
 			}
-			pageSize := 0
 			for entry, err := range c.storage.rows.Edges(ctx, snap, gen, "", "", after, false) {
 				if err != nil {
 					return err
 				}
+				if visited > 0 && (visited == structuralExpiryTurnEdges || time.Since(started) >= onlineExpiryTurnTime) {
+					paused = true
+					return nil
+				}
 				if !haveTail || entry.Key.Tail != tail {
-					if budget > 0 && stats.ScannedTails == budget {
+					if budget > 0 && stats.ScannedTails >= budget {
 						budgetReached = true
 						return nil
 					}
@@ -463,6 +486,7 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 					stats.ScannedTails++
 					cursor.remaining = max(0, cursor.remaining-1)
 				}
+				visited++
 				stats.ScannedEdges++
 				cursor.after, cursor.hasAfter = entry.Key, true
 				reason, err := c.storedStructuralReason(ctx, snap, gen, entry, now, retainDangling, true)
@@ -473,31 +497,23 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 					candidate, pending = entry.Key, true
 					break
 				}
-				pageSize++
-				if pageSize == 128 {
-					moreRows = true
-					break
-				}
 			}
 			return nil
 		})
 		if err != nil {
-			return zero, dangling, c.onlineStorageError(ctx, err)
-		}
-		if moreRows {
-			continue
+			return zero, dangling, false, c.onlineStorageError(ctx, err)
 		}
 		if !pending {
-			if !budgetReached {
+			if !paused && !budgetReached {
 				cursor = storageStructuralCursor[S]{}
 			}
 			c.mu.Lock()
-			if c.gcEdgeBudget > 0 {
+			if c.gcEdgeBudget == budget {
 				c.storage.structuralCursor = cursor
 				stats.BacklogTails = cursor.remaining
 			}
 			c.mu.Unlock()
-			return zero, dangling, nil
+			return zero, dangling, paused, nil
 		}
 		err = maintenance(func() error {
 			c.mu.Lock()
@@ -519,7 +535,7 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 			return err
 		})
 		if err != nil {
-			return zero, dangling, err
+			return zero, dangling, false, err
 		}
 	}
 }

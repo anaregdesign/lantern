@@ -1080,9 +1080,17 @@ func TestOnlineStorageStructuralExpiryUsesPinnedTailCensus(t *testing.T) {
 		}
 		for i, want := range []struct{ backlog, edges int }{{2, 2}, {1, 1}, {0, 1}} {
 			var stats GCSweepStats
-			zero, dangling, err := graph.reclaimStoredStructuralEdges(ctx, unexpectedWrite, time.Unix(100, 0), &stats)
-			if err != nil || zero != 0 || dangling != 0 || stats.BacklogTails != want.backlog || stats.ScannedTails != 1 || stats.ScannedEdges != want.edges {
-				t.Fatalf("step %d: stats %+v, pruned %d/%d, err %v", i, stats, zero, dangling, err)
+			for {
+				zero, dangling, more, err := graph.reclaimStoredStructuralEdges(ctx, unexpectedWrite, time.Unix(100, 0), &stats)
+				if err != nil || zero != 0 || dangling != 0 {
+					t.Fatalf("step %d: pruned %d/%d, err %v", i, zero, dangling, err)
+				}
+				if !more {
+					break
+				}
+			}
+			if stats.BacklogTails != want.backlog || stats.ScannedTails != 1 || stats.ScannedEdges != want.edges {
+				t.Fatalf("step %d: stats %+v", i, stats)
 			}
 		}
 	}
@@ -1096,4 +1104,93 @@ func TestOnlineStorageStructuralExpiryUsesPinnedTailCensus(t *testing.T) {
 		}
 	}
 	t.Run("CertifiedWithoutDescriptors", check)
+}
+
+func TestOnlineStorageStructuralExpiryYieldsWithinOneTail(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const largeTail = structuralExpiryTurnEdges + 7
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for i := range largeTail {
+			key := graphstore.EdgeKey[string]{Tail: "a", Head: fmt.Sprintf("%04d", i)}
+			if err := putTestResetEdge(rows, w, gen, key, graphstore.Edge{}, graphstore.Source{Weight: 1}); err != nil {
+				return err
+			}
+		}
+		last := graphstore.EdgeKey[string]{Tail: "z", Head: "last"}
+		return putTestResetEdge(rows, w, gen, last, graphstore.Edge{}, graphstore.Source{Weight: 1})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.RetainDanglingEdgeHistory()
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.RestoreStorage(ctx, rows, view), view.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	maintenance := func(apply func() error) error { return apply() }
+	now := time.Unix(100, 0)
+	for _, budget := range []int{0, 1} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			graph.SetGCEdgeBudget(budget)
+			wantEdges := largeTail + 1
+			if budget > 0 {
+				wantEdges = largeTail
+			}
+			var scanned int
+			var yielded bool
+			for turns := 0; ; turns++ {
+				if turns > largeTail+20 {
+					t.Fatal("structural sweep did not finish")
+				}
+				result, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, now, onlineExpiryTurnPages)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var stats GCSweepStats
+				if result.more {
+					stats = graph.storage.onlineExpiry.stats
+					yielded = yielded || stats.ScannedEdges > 0
+				} else {
+					stats = graph.gcLastSweep
+				}
+				if step := stats.ScannedEdges - scanned; step < 0 || step > structuralExpiryTurnEdges {
+					t.Fatalf("turn %d scanned %d Edge rows", turns, step)
+				}
+				scanned = stats.ScannedEdges
+				if !result.more {
+					if !yielded || scanned != wantEdges || stats.ZeroRemoved != 0 || stats.DanglingRemoved != 0 {
+						t.Fatalf("completed structural sweep = %+v, yielded=%v", stats, yielded)
+					}
+					if budget > 0 && (stats.ScannedTails != 1 || stats.BacklogTails != 1) {
+						t.Fatalf("continuation counted the same tail twice: %+v", stats)
+					}
+					break
+				}
+			}
+			if budget > 0 {
+				if _, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, now); err != nil {
+					t.Fatal(err)
+				}
+				stats := graph.gcLastSweep
+				if stats.ScannedTails != 1 || stats.ScannedEdges != 1 || stats.BacklogTails != 0 {
+					t.Fatalf("next tail = %+v", stats)
+				}
+			}
+		})
+	}
 }

@@ -369,8 +369,8 @@ func (c *GraphCache[S, T]) SetGCHooks(onExpire func(kind string, n int), onGCDur
 // carries a cursor across ticks so every tail is still reclaimed within bounded
 // time. n <= 0 (the default) restores the full single-tick sweep and clears any
 // in-flight cursor. Safe for concurrent use; takes effect on the next tick.
-// Managed storage applies the tail budget to structural Edge removal. It
-// discovers individual durable TTL expirations separately in bounded chunks.
+// Managed storage applies the tail budget across cooperative structural
+// turns. Individual durable TTL expirations use their own bounded chunks.
 func (c *GraphCache[S, T]) SetGCEdgeBudget(n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
