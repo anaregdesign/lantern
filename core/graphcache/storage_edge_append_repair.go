@@ -64,6 +64,14 @@ func (c *GraphCache[S, T]) installPendingEdgeAppendRetirementsLocked(rebases map
 	for key, pending := range rebases {
 		c.storage.pendingExistingEdgeAppends[key] = pending
 		c.storage.pendingEdgeTopology.retain(key, pending.rebasedTopology())
+		bucket := c.edges.bucket(key.Tail, key.Head)
+		if bucket != nil {
+			bucket.mu.Lock()
+			if reader, ok := bucket.reader.(*pendingStoredEdgeReader[S, T]); ok && reader.ordinaryEdit != nil {
+				reader.ordinaryEdit.retiredBase = pending.retired
+			}
+			bucket.mu.Unlock()
+		}
 		// The applied header still owns the same LWW watermark and causal
 		// identity. C2's selected barrier must survive the Add publication.
 		if pending.original.before.barrier != pending.retired.barrier {

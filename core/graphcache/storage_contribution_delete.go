@@ -295,6 +295,7 @@ type AppliedContributionDeletes[S comparable, T any] struct {
 	buckets                     map[graphstore.EdgeKey[S]]map[graphstore.SourceID]appliedContributionSource
 	edgeBefore                  map[EdgeKey[S]]edgeCausalPreimage
 	edgeFloorsPending           bool
+	ordinaryFolds               bool
 	retirements                 map[EdgeKey[S]]edgeCausalOverlay // last complete writer attempt
 }
 
@@ -316,28 +317,30 @@ type appliedContributionSource struct {
 
 func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 	keys []EdgeContributionKey[S], stamp hlc.Timestamp, expiration, applicationTime time.Time,
-) (*AppliedContributionDeletes[S, T], error) {
+) (*AppliedContributionDeletes[S, T], map[EdgeKey[S]]ordinaryContributionFold, error) {
 	if c.storage == nil {
-		return nil, errors.New("graphcache: applied contribution Delete requires bound storage")
+		return nil, nil, errors.New("graphcache: applied contribution Delete requires bound storage")
 	}
 	if err := c.StorageError(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	plan := &AppliedContributionDeletes[S, T]{
 		storage: c.storage, stamp: stamp, expiration: expiration, applicationTime: applicationTime,
 		buckets: make(map[graphstore.EdgeKey[S]]map[graphstore.SourceID]appliedContributionSource),
 	}
 	if len(keys) == 0 {
-		return plan, nil
+		return plan, nil, nil
 	}
 	for _, key := range keys {
 		edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
 		if c.storage.pendingEdgeTopology.edits[edge].owner != nil {
-			return nil, errStoredEdgeAddNeedsOwner
+			return nil, nil, errStoredEdgeAddNeedsOwner
 		}
 	}
+	var folds map[EdgeKey[S]]ordinaryContributionFold
+	ctx := context.Background()
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
-		if err := c.storage.checkAppliedEdgeTombstoneCut(context.Background(), view); err != nil {
+		if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
 			return err
 		}
 		plan.lineage = view.Lineage()
@@ -353,7 +356,7 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 				ids = make(map[graphstore.SourceID]appliedContributionSource)
 				plan.buckets[edge] = ids
 				if plan.edgeBefore != nil {
-					before, err := readStoredEdgeCausalPreimage(context.Background(), c.storage.rows, view, edge)
+					before, err := readStoredEdgeCausalPreimage(ctx, c.storage.rows, view, edge)
 					if err != nil {
 						return err
 					}
@@ -373,15 +376,21 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 			}
 			ids[id] = appliedContributionSource{source: before, found: found}
 		}
+		if plan.edgeBefore != nil {
+			var err error
+			folds, err = c.planOrdinaryContributionFoldsLocked(ctx, view, plan, applicationTime)
+			plan.ordinaryFolds = len(folds) != 0
+			return err
+		}
 		return nil
 	})
 	if errors.Is(err, ErrStoredContributionDeletePreimage) {
-		return nil, err
+		return nil, nil, err
 	}
 	if err != nil {
-		return nil, c.storage.fence(err)
+		return nil, nil, c.storage.fence(err)
 	}
-	return plan, nil
+	return plan, folds, nil
 }
 
 // The ordinary applied path edits a resident bucket. A selected header
@@ -533,18 +542,31 @@ func (c *GraphCache[S, T]) StorageContributionEdgeFloorsPublished(previous, publ
 	if !previous.Certified() || !published.Certified() || floorsChanged != (previous != published) {
 		return c.storage.fence(fmt.Errorf("%w: contribution retirement disagrees with the published Edge witness", graphstore.ErrInvalidRow))
 	}
-	if len(owner.retirements) != 0 {
+	if len(owner.retirements) != 0 || owner.ordinaryFolds {
 		rebases := make(map[EdgeKey[S]]pendingExistingEdgeAppend)
-		err := c.acknowledgeEdgeFloorCut(previous, published, func(view *graphstore.ReadView, before, after graphstore.EdgeFloorCensus) error {
-			if err := c.verifyPublishedEdgeFloorEdits(view, owner.retirements, before, after); err != nil {
+		var cleanup []func()
+		if err := c.acknowledgeEdgeFloorCut(previous, published, func(view *graphstore.ReadView, before, after graphstore.EdgeFloorCensus) error {
+			if len(owner.retirements) != 0 {
+				if err := c.verifyPublishedEdgeFloorEdits(view, owner.retirements, before, after); err != nil {
+					return err
+				}
+				if err := c.preparePendingEdgeAppendRetirementsLocked(view, owner.retirements, rebases); err != nil {
+					return err
+				}
+			}
+			if owner.ordinaryFolds {
+				var err error
+				cleanup, err = c.ordinaryContributionCleanupLocked(context.Background(), view, owner)
 				return err
 			}
-			return c.preparePendingEdgeAppendRetirementsLocked(view, owner.retirements, rebases)
-		})
-		if err != nil {
+			return nil
+		}); err != nil {
 			return err
 		}
 		c.installPendingEdgeAppendRetirementsLocked(rebases)
+		for _, release := range cleanup {
+			release()
+		}
 	} else if err := c.StorageEdgeTombstonesPublished(previous, published); err != nil {
 		return err
 	}

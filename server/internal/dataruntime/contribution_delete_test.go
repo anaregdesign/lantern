@@ -604,7 +604,7 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
 			executor.WithTombstoneTTL(time.Hour)
 			peer, otherPeer := hlc.NodeID{14}, hlc.NodeID{15}
-			added := graphcache.ContribID{3}
+			added, masked := graphcache.ContribID{3}, graphcache.ContribID{4}
 			stamp := runtime.clock.Now()
 			// An unrelated ordinary pending write makes implicit endpoint
 			// custody use the ordinary Add planner on this reopened graph.
@@ -616,8 +616,12 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			}
 			add := &pb.Mutation{
 				Origin: peer[:], Seq: 1, Hlc: newHLC(stamp.WallNs+2, peer), NamespaceFormat: keyspace.Version,
-				Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
-					Edge: &pb.Edge{Tail: "data:tail", Head: "data:head", Weight: 7}, ContribId: added[:],
+				Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+					Edges: []*pb.Edge{
+						{Tail: "data:tail", Head: "data:head", Weight: 7},
+						{Tail: "data:tail", Head: "data:head", Weight: 11},
+					},
+					ContribIds: [][]byte{added[:], masked[:]},
 				}}},
 			}
 			old, err := runtime.GraphStore().Read()
@@ -653,8 +657,13 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			if err := executor.ApplyMutation(ctx, otherMutation); err != nil || executor.LocalSeq(otherPeer) != 1 {
 				t.Fatalf("unrelated original WAL repair: %v", err)
 			}
-			resp, err := executor.Public().DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{Tail: tail, Head: head, ContribId: target[:]})
-			if err != nil || !resp.GetExisted() || executor.LocalSeq(peer) != 0 {
+			resp, err := executor.Public().DeleteEdgeContributions(ctx, &pb.DeleteEdgeContributionsRequest{
+				Contributions: []*pb.EdgeContributionKey{
+					{Tail: tail, Head: head, ContribId: target[:]},
+					{Tail: tail, Head: head, ContribId: masked[:]},
+				},
+			})
+			if err != nil || resp.GetDeleted() != 2 || executor.LocalSeq(peer) != 0 {
 				t.Fatalf("independently selected contribution Delete = %v/%v", resp, err)
 			}
 			rows, err := diskRows()
@@ -682,6 +691,15 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			}
 			if err != nil || got.GetEdge().GetWeight() != want {
 				t.Fatalf("repaired Edge = %v/%v, want weight %g", got, err, want)
+			}
+			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				_, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: masked})
+				if err != nil || found {
+					t.Fatalf("original WAL resurrected the masked pending Source: %t/%v", found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 			if row, exists, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{ContribID: target}); err != nil || !exists || row.Weight != 2 {
 				t.Fatalf("old pin lost original contribution: %+v/%t/%v", row, exists, err)

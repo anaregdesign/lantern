@@ -196,9 +196,10 @@ func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 		}
 	}
 	var storage *AppliedContributionDeletes[S, T]
+	var folds map[EdgeKey[S]]ordinaryContributionFold
 	if capture {
 		var err error
-		storage, err = c.captureAppliedContributionDeletes(accepted, ts, expiration, now)
+		storage, folds, err = c.captureAppliedContributionDeletes(accepted, ts, expiration, now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -209,9 +210,20 @@ func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 	}
 	outcomes := make(DeleteOutcomes, len(keys))
 	storage.retainEdgeFloorDependenciesLocked()
+	for _, fold := range folds {
+		fold.apply()
+	}
 	for i, key := range accepted {
 		index := acceptedIndexes[i]
-		outcomes[index] = DeleteOutcome{Accepted: true, Existed: c.removeEdgeContributionLocked(key, now, storage)}
+		var existed bool
+		if fold, streamed := folds[EdgeKey[S]{Tail: key.Tail, Head: key.Head}]; streamed {
+			id := graphstore.SourceID{ContribID: key.ContribID}
+			_, existed = fold.removed[id]
+			delete(fold.removed, id)
+		} else {
+			existed = c.removeEdgeContributionLocked(key, now, storage)
+		}
+		outcomes[index] = DeleteOutcome{Accepted: true, Existed: existed}
 		if c.storage != nil && c.storage.edgeFloorReplay != nil {
 			if err := c.StorageError(); err != nil {
 				return nil, nil, err
