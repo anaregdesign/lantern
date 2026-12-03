@@ -171,7 +171,7 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 			continue
 		}
 		if c.storage.hasPendingEdgeFloor(key) || c.storage.pendingEdgeTopology.edits[key].owner != nil ||
-			c.storage.hasContributionEdgeDependencyLocked(key) {
+			c.storage.pendingExistingEdgeAppends[key].original.owner != nil || c.storage.hasContributionEdgeDependencyLocked(key) {
 			return errStoredEdgeAddNeedsOwner
 		}
 		if err := ctx.Err(); err != nil {
@@ -214,10 +214,14 @@ func (c *GraphCache[S, T]) recordAppliedEdgeCausalEditLocked(key EdgeKey[S], own
 	if edit.settled && owner.floorOwner != nil {
 		c.storage.retainEdgeFloorEditLocked(key, owner.floorOwner, edit.edgeCausalOverlay)
 		if c.recordsPendingEdgeTopologyLocked() {
-			c.storage.pendingEdgeTopology.retain(key, pendingEdgeTopologyEdit{
-				pendingEdgeFloorEdit: pendingEdgeFloorEdit{owner: owner.floorOwner, edgeCausalOverlay: edit.edgeCausalOverlay},
-				lineage:              owner.lineage,
-			})
+			pending := owner.pendingTopologyEdit(edit)
+			c.storage.pendingEdgeTopology.retain(key, pending)
+			if owner.tracksExistingAppend(edit) {
+				if c.storage.pendingExistingEdgeAppends == nil {
+					c.storage.pendingExistingEdgeAppends = make(map[EdgeKey[S]]pendingExistingEdgeAppend)
+				}
+				c.storage.pendingExistingEdgeAppends[key] = pendingExistingEdgeAppend{original: pending}
+			}
 		}
 	}
 }
@@ -268,7 +272,14 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 				return err
 			}
 			if !before.equal(edit.before) {
-				return fmt.Errorf("%w: graph-first Edge causal preimage changed before publication", graphstore.ErrInvalidRow)
+				append := c.storage.pendingExistingEdgeAppends[key]
+				if !owner.tracksExistingAppend(edit) || append.retired == nil ||
+					!append.original.matchesTopology(owner.pendingTopologyEdit(edit)) || !before.equal(*append.retired) {
+					return fmt.Errorf("%w: graph-first Edge causal preimage changed before publication", graphstore.ErrInvalidRow)
+				}
+				if err := rows.VerifyNoEdgeRows(ctx, snapshot, generation, physical); err != nil {
+					return err
+				}
 			}
 			if owner.protectedEndpoints != nil && !before.present {
 				if err := rows.VerifyNoEdgeRows(ctx, snapshot, generation, physical); err != nil {

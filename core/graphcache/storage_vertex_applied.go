@@ -441,6 +441,11 @@ func (c *GraphCache[S, T]) storedEndpointIncidenceWithPendingLocked(ctx context.
 				return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
 			}
 		}
+		if waiting, err := c.hasUnacknowledgedAppendRetirementLocked(ctx, view, key); err != nil {
+			return graphstore.TopologyDegree{}, err
+		} else if waiting {
+			return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
+		}
 		return graphstore.TopologyDegree{}, errStoredEndpointIncidenceMismatch
 	}
 	return degree, nil

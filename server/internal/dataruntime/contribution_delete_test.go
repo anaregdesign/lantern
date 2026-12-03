@@ -12,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -319,5 +320,120 @@ func TestDirtyLocalContributionDeleteDoesNotPublishPendingPeerSource(t *testing.
 	assertStoredContributionWeight(t, runtime, 7)
 	if executor.LocalSeq(peer) != 1 || executor.LocalSeq(local) != before+1 {
 		t.Fatalf("reopened frontiers %d/%d", executor.LocalSeq(peer), executor.LocalSeq(local))
+	}
+}
+
+func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
+	for _, kept := range []bool{false, true} {
+		name := "physical header retired"
+		if kept {
+			name = "physical header kept"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
+			const tail, head = "tail", "head"
+			target, other := graphcache.ContribID{1}, graphcache.ContribID{2}
+			initial := func(id graphcache.ContribID, weight float32) {
+				t.Helper()
+				if _, err := executor.Public().AddEdge(ctx, &pb.AddEdgeRequest{
+					Edge: &pb.Edge{Tail: tail, Head: head, Weight: weight}, ContribId: id[:],
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			initial(target, 2)
+			if kept {
+				initial(other, 5)
+			}
+			if err := runtime.Close(); err != nil {
+				t.Fatal(err)
+			}
+			runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
+			executor.WithTombstoneTTL(time.Hour)
+			peer, otherPeer := hlc.NodeID{14}, hlc.NodeID{15}
+			added := graphcache.ContribID{3}
+			stamp := runtime.clock.Now()
+			// An unrelated ordinary pending write makes implicit endpoint
+			// custody use the ordinary Add planner on this reopened graph.
+			otherMutation := &pb.Mutation{
+				Origin: otherPeer[:], Seq: 1, Hlc: newHLC(stamp.WallNs+1, otherPeer), NamespaceFormat: keyspace.Version,
+				Op: &pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{
+					Edge: &pb.Edge{Tail: "data:unrelated", Head: "data:unrelated", Weight: 9},
+				}}},
+			}
+			add := &pb.Mutation{
+				Origin: peer[:], Seq: 1, Hlc: newHLC(stamp.WallNs+2, peer), NamespaceFormat: keyspace.Version,
+				Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+					Edge: &pb.Edge{Tail: "data:tail", Head: "data:head", Weight: 7}, ContribId: added[:],
+				}}},
+			}
+			old, err := runtime.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject ordinary peer Add")}
+			original := runtime.tarp.stage
+			runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if err := original(ctx, gen, snap, w, keys, writer); err != nil {
+					return err
+				}
+				return refused
+			}
+			if err := executor.ApplyMutation(ctx, otherMutation); !errors.Is(err, refused) || executor.LocalSeq(otherPeer) != 0 {
+				t.Fatalf("unrelated write did not retain a pending WAL: %v", err)
+			}
+			err = executor.ApplyMutation(ctx, add)
+			runtime.tarp.stage = original
+			if !errors.Is(err, refused) || executor.LocalSeq(peer) != 0 {
+				t.Fatalf("ordinary peer Add was not retained after WAL rejection: %v", err)
+			}
+			pending := executor.pendingMutations[peer][1]
+			if pending == nil || !pending.applied {
+				t.Fatal("ordinary Add has no accepted WAL owner")
+			}
+			owner, ok := pending.walOp.(*graphAddEffectEnvelope)
+			key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+			if !ok || owner.ownedRows != nil || !owner.addStorage.Floors.HasWriteScope() || owner.addStorage.Floors.ChangesEdgeMembership(graphcache.EdgeKey[string](key)) {
+				t.Fatal("test requires the ordinary Add owner of an existing Edge")
+			}
+			if err := executor.ApplyMutation(ctx, otherMutation); err != nil || executor.LocalSeq(otherPeer) != 1 {
+				t.Fatalf("unrelated original WAL repair: %v", err)
+			}
+			resp, err := executor.Public().DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{Tail: tail, Head: head, ContribId: target[:]})
+			if err != nil || !resp.GetExisted() || executor.LocalSeq(peer) != 0 {
+				t.Fatalf("independently selected contribution Delete = %v/%v", resp, err)
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				if _, exists, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || exists != kept {
+					t.Fatalf("selected header after C2 = %t/%v, want %t", exists, err, kept)
+				}
+				if _, exists, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: added}); err != nil || exists {
+					t.Fatalf("C2 published the pending Source: %t/%v", exists, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := executor.ApplyMutation(ctx, add); err != nil || executor.LocalSeq(peer) != 1 {
+				t.Fatalf("original ordinary Add repair = %v, frontier %d", err, executor.LocalSeq(peer))
+			}
+			got, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head})
+			var want float32 = 7
+			if kept {
+				want += 5
+			}
+			if err != nil || got.GetEdge().GetWeight() != want {
+				t.Fatalf("repaired Edge = %v/%v, want weight %g", got, err, want)
+			}
+			if row, exists, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{ContribID: target}); err != nil || !exists || row.Weight != 2 {
+				t.Fatalf("old pin lost original contribution: %+v/%t/%v", row, exists, err)
+			}
+		})
 	}
 }

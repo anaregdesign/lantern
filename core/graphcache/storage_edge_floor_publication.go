@@ -142,6 +142,7 @@ func (c *GraphCache[S, T]) StorageEdgeWritePublished(previous, published graphst
 	}
 	changed := make(map[EdgeKey[S]]pendingEdgeFloorEdit)
 	topology := make(map[EdgeKey[S]]pendingEdgeTopologyEdit)
+	var existingAppends []EdgeKey[S]
 	accepted := make(map[EdgeKey[S]]struct{}, len(keys.Edges))
 	for _, key := range keys.Edges {
 		accepted[key] = struct{}{}
@@ -152,7 +153,8 @@ func (c *GraphCache[S, T]) StorageEdgeWritePublished(previous, published graphst
 		}
 		floorChanged := !edit.before.sameFloors(edit.after)
 		topologyChanged := c.recordsPendingEdgeTopologyLocked() && edit.changesTopology()
-		if !floorChanged && !topologyChanged {
+		trackedAppend := c.recordsPendingEdgeTopologyLocked() && owner.tracksExistingAppend(edit)
+		if !floorChanged && !topologyChanged && !trackedAppend {
 			continue
 		}
 		if _, selected := accepted[key]; !selected {
@@ -163,10 +165,29 @@ func (c *GraphCache[S, T]) StorageEdgeWritePublished(previous, published graphst
 			changed[key] = pending
 		}
 		if topologyChanged {
-			topology[key] = pendingEdgeTopologyEdit{pendingEdgeFloorEdit: pending, lineage: owner.lineage}
+			topology[key] = owner.pendingTopologyEdit(edit)
+		}
+		if trackedAppend {
+			existing := c.storage.pendingExistingEdgeAppends[key]
+			if !existing.original.matchesTopology(owner.pendingTopologyEdit(edit)) {
+				return c.storage.fence(fmt.Errorf("%w: published Add differs from the pending Edge append owner", graphstore.ErrInvalidRow))
+			}
+			if existing.retired != nil {
+				topology[key] = existing.rebasedTopology()
+			}
+			existingAppends = append(existingAppends, key)
 		}
 	}
-	return c.acknowledgePendingEdgeEditsLocked(previous, published, changed, topology)
+	if err := c.acknowledgePendingEdgeEditsLocked(previous, published, changed, topology); err != nil {
+		return err
+	}
+	for _, key := range existingAppends {
+		delete(c.storage.pendingExistingEdgeAppends, key)
+	}
+	if len(c.storage.pendingExistingEdgeAppends) == 0 {
+		c.storage.pendingExistingEdgeAppends = nil
+	}
+	return nil
 }
 
 func (c *GraphCache[S, T]) acknowledgePendingEdgeEditsLocked(previous, published graphstore.EdgeTombstoneWitness,
