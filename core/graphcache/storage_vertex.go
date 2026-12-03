@@ -330,11 +330,11 @@ func (c *GraphCache[S, T]) isGraphOnlyPermanentConnectedVertexLocked(key S, expi
 		expiration.IsZero() && !c.isolatedVertexLocked(key)
 }
 
-// Deferred C2 retirement can still hold durable incidence after its graph
-// effect is applied. Detached Reset likewise cannot witness settled degree.
+// Detached Reset can leave an applied incidence change outside the active
+// projection. GraphOnly checks settled Contribution retirements per endpoint.
 func (c *GraphCache[S, T]) canProveCleanConnectedVertexLocked() bool {
 	return c.storage.topologyRequired && !c.storage.hasDetachedReset.Load() &&
-		len(c.storage.contributionEdgeRetirements) == 0
+		(c.storage.omitsFiniteIsolatedVertices || len(c.storage.contributionEdgeRetirements) == 0)
 }
 
 type stagedVertexPreimageView uint8

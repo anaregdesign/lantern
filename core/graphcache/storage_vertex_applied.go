@@ -289,6 +289,15 @@ func (c *GraphCache[S, T]) storedEndpointIncidenceWithPendingLocked(ctx context.
 		applied.In = refs - applied.Out
 	}
 	if applied != degree {
+		if c.storage.omitsFiniteIsolatedVertices {
+			settledRetirements, err := c.matchesSettledContributionRetirementIncidenceLocked(view, key, degree, applied)
+			if err != nil {
+				return graphstore.TopologyDegree{}, err
+			}
+			if settledRetirements {
+				return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
+			}
+		}
 		return graphstore.TopologyDegree{}, errStoredEndpointIncidenceMismatch
 	}
 	return degree, nil
