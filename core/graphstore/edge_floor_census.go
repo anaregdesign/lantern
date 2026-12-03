@@ -97,12 +97,27 @@ func countEdgeBarriers(ctx context.Context, snap *tarp.Snapshot, gen uint64) (ui
 // EdgeFloorCensus returns counts and the checked minimum on this view's
 // exact Edge revision. A certified marker is insufficient without its census.
 func (v *ReadView) EdgeFloorCensus(ctx context.Context) (EdgeFloorCensus, error) {
-	witness, err := v.EdgeTombstoneWitness(ctx)
+	if v == nil || v.Snapshot == nil {
+		return EdgeFloorCensus{}, ErrGenerationChanged
+	}
+	return v.Rows().EdgeFloorCensus(ctx)
+}
+
+// EdgeFloorCensus reads the same scalar evidence on a pinned staged or active cut.
+func (v GenerationRows) EdgeFloorCensus(ctx context.Context) (EdgeFloorCensus, error) {
+	if v.generationCut == nil || v.snapshot == nil {
+		return EdgeFloorCensus{}, ErrGenerationChanged
+	}
+	index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
+	revision, err := index.revision(ctx, v.snapshot, v.generation)
 	if err != nil {
 		return EdgeFloorCensus{}, err
 	}
-	census := EdgeFloorCensus{Barriers: witness.barriers, Tombstones: witness.tombstones}
-	minimum, certified, err := tombstoneDeadlineIndexes[edgeDeadlineIndex].oldest(ctx, v.Rows(), nil)
+	census, err := readEdgeFloorCensus(ctx, v.snapshot, v.generation, revision)
+	if err != nil {
+		return EdgeFloorCensus{}, err
+	}
+	minimum, certified, err := index.oldest(ctx, v, nil)
 	if err != nil {
 		return EdgeFloorCensus{}, err
 	}
