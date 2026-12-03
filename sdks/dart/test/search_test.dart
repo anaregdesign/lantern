@@ -211,6 +211,49 @@ void main() {
     ]);
   });
 
+  test('pausing a hit defers the next Search page until resume', () async {
+    final cursors = <List<int>>[];
+    final transport = FakeTransportBuilder()
+        .unary<graph.SearchVerticesRequest, graph.SearchVerticesResponse>(
+          LanternService.searchVertices,
+          (request, context) {
+            cursors.add(List<int>.of(request.cursor));
+            return request.cursor.isEmpty
+                ? graph.SearchVerticesResponse(
+                    hits: [
+                      graph.SearchHit(key: 'doc/1', score: 3),
+                      graph.SearchHit(key: 'doc/2', score: 2),
+                    ],
+                    nextCursor: [9],
+                  )
+                : graph.SearchVerticesResponse(
+                    hits: [graph.SearchHit(key: 'doc/3', score: 1)],
+                  );
+          },
+        )
+        .build();
+    final hits = StreamIterator(
+      _client(transport).searchVerticesStream('alpha'),
+    );
+    addTearDown(hits.cancel);
+
+    expect(await hits.moveNext(), isTrue);
+    expect(hits.current.key, 'doc/1');
+    // The iterator pauses the subscription between moveNext calls.
+    await Future<void>.delayed(Duration.zero);
+    expect(cursors, [<int>[]]);
+
+    expect(await hits.moveNext(), isTrue);
+    expect(hits.current.key, 'doc/2');
+    expect(await hits.moveNext(), isTrue);
+    expect(hits.current.key, 'doc/3');
+    expect(await hits.moveNext(), isFalse);
+    expect(cursors, [
+      <int>[],
+      [9],
+    ]);
+  });
+
   test(
     'stream surfaces a typed bounded-tail error after retained hits',
     () async {

@@ -444,9 +444,11 @@ extension LanternSearch on LanternClient {
       nextCursor: (page) => page.nextCursor.isEmpty ? null : page.nextCursor,
       sameCursor: _sameCursorBytes,
     );
-    return pages.asyncExpand((page) async* {
+    // Expand the decoded hits on the page subscription, so pausing a hit
+    // also pauses the source before it can dispatch the next page.
+    return pages.expand((page) sync* {
       continuationLimited = continuationLimited || page.continuationLimited;
-      yield* Stream<SearchHit>.fromIterable(page.hits);
+      yield* page.hits;
       if (page.nextCursor.isEmpty && continuationLimited) {
         throw LanternSearchContinuationLimitedException._();
       }
