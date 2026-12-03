@@ -24,6 +24,9 @@ const (
 	// LanternReplicationServiceName is the fully-qualified name of the LanternReplicationService
 	// service.
 	LanternReplicationServiceName = "graph.v1.LanternReplicationService"
+	// LanternNativeResumeServiceName is the fully-qualified name of the LanternNativeResumeService
+	// service.
+	LanternNativeResumeServiceName = "graph.v1.LanternNativeResumeService"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -43,6 +46,9 @@ const (
 	// LanternReplicationServicePeerStatusProcedure is the fully-qualified name of the
 	// LanternReplicationService's PeerStatus RPC.
 	LanternReplicationServicePeerStatusProcedure = "/graph.v1.LanternReplicationService/PeerStatus"
+	// LanternNativeResumeServiceSubscribeWithResumeProcedure is the fully-qualified name of the
+	// LanternNativeResumeService's SubscribeWithResume RPC.
+	LanternNativeResumeServiceSubscribeWithResumeProcedure = "/graph.v1.LanternNativeResumeService/SubscribeWithResume"
 )
 
 // LanternReplicationServiceClient is a client for the graph.v1.LanternReplicationService service.
@@ -260,4 +266,75 @@ func (UnimplementedLanternReplicationServiceHandler) Snapshot(context.Context, *
 
 func (UnimplementedLanternReplicationServiceHandler) PeerStatus(context.Context, *connect.Request[v1.PeerStatusRequest]) (*connect.Response[v1.PeerStatusResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("graph.v1.LanternReplicationService.PeerStatus is not implemented"))
+}
+
+// LanternNativeResumeServiceClient is a client for the graph.v1.LanternNativeResumeService service.
+type LanternNativeResumeServiceClient interface {
+	SubscribeWithResume(context.Context) *connect.BidiStreamForClient[v1.SubscribeWithResumeRequest, v1.SubscribeWithResumeResponse]
+}
+
+// NewLanternNativeResumeServiceClient constructs a client for the
+// graph.v1.LanternNativeResumeService service. By default, it uses the Connect protocol with the
+// binary Protobuf Codec, asks for gzipped responses, and sends uncompressed requests. To use the
+// gRPC or gRPC-Web protocols, supply the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewLanternNativeResumeServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) LanternNativeResumeServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	lanternNativeResumeServiceMethods := v1.File_graph_v1_replication_proto.Services().ByName("LanternNativeResumeService").Methods()
+	return &lanternNativeResumeServiceClient{
+		subscribeWithResume: connect.NewClient[v1.SubscribeWithResumeRequest, v1.SubscribeWithResumeResponse](
+			httpClient,
+			baseURL+LanternNativeResumeServiceSubscribeWithResumeProcedure,
+			connect.WithSchema(lanternNativeResumeServiceMethods.ByName("SubscribeWithResume")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// lanternNativeResumeServiceClient implements LanternNativeResumeServiceClient.
+type lanternNativeResumeServiceClient struct {
+	subscribeWithResume *connect.Client[v1.SubscribeWithResumeRequest, v1.SubscribeWithResumeResponse]
+}
+
+// SubscribeWithResume calls graph.v1.LanternNativeResumeService.SubscribeWithResume.
+func (c *lanternNativeResumeServiceClient) SubscribeWithResume(ctx context.Context) *connect.BidiStreamForClient[v1.SubscribeWithResumeRequest, v1.SubscribeWithResumeResponse] {
+	return c.subscribeWithResume.CallBidiStream(ctx)
+}
+
+// LanternNativeResumeServiceHandler is an implementation of the graph.v1.LanternNativeResumeService
+// service.
+type LanternNativeResumeServiceHandler interface {
+	SubscribeWithResume(context.Context, *connect.BidiStream[v1.SubscribeWithResumeRequest, v1.SubscribeWithResumeResponse]) error
+}
+
+// NewLanternNativeResumeServiceHandler builds an HTTP handler from the service implementation. It
+// returns the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewLanternNativeResumeServiceHandler(svc LanternNativeResumeServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	lanternNativeResumeServiceMethods := v1.File_graph_v1_replication_proto.Services().ByName("LanternNativeResumeService").Methods()
+	lanternNativeResumeServiceSubscribeWithResumeHandler := connect.NewBidiStreamHandler(
+		LanternNativeResumeServiceSubscribeWithResumeProcedure,
+		svc.SubscribeWithResume,
+		connect.WithSchema(lanternNativeResumeServiceMethods.ByName("SubscribeWithResume")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/graph.v1.LanternNativeResumeService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case LanternNativeResumeServiceSubscribeWithResumeProcedure:
+			lanternNativeResumeServiceSubscribeWithResumeHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedLanternNativeResumeServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedLanternNativeResumeServiceHandler struct{}
+
+func (UnimplementedLanternNativeResumeServiceHandler) SubscribeWithResume(context.Context, *connect.BidiStream[v1.SubscribeWithResumeRequest, v1.SubscribeWithResumeResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("graph.v1.LanternNativeResumeService.SubscribeWithResume is not implemented"))
 }

@@ -755,6 +755,11 @@ service LanternReplicationService {
   rpc PeerStatus(PeerStatusRequest) returns (PeerStatusResponse);
 }
 
+// Native-only portable replication over the signed private HTTP/2 listener.
+service LanternNativeResumeService {
+  rpc SubscribeWithResume(stream SubscribeWithResumeRequest) returns (stream SubscribeWithResumeResponse);
+}
+
 // PeerStatusRequest selects the full committed vector when origin_scope is
 // absent. An explicit point selection returns at most one OriginState.
 message PeerStatusRequest {
@@ -797,4 +802,43 @@ message PeerStatusResponse {
   // state. Snapshot rejects an unspecified or graph-only request when
   // RECEIPT is required.
   SnapshotFormat required_snapshot_format = 4;
+}
+
+// Private binary native Subscribe requests send exactly one header, contiguous
+// Origin chunks, one seal, then close the request side. The responder checks
+// the complete upload before certifying retained history and registering live
+// delivery. This request carries neither a replica-local position nor a
+// Snapshot tail reservation.
+message SubscribeWithResumeRequest {
+  oneof frame {
+    ResumeUploadHeader header = 1;
+    ResumeUploadChunk chunk = 2;
+    ResumeUploadSeal seal = 3;
+  }
+}
+
+message ResumeUploadHeader {
+  string namespace_format = 1;
+  bool accept_graph_mutations = 2;
+  bool accept_receipt_envelopes = 3;
+  // Optional GraphOnly self exclusion. When present, this is a nonzero
+  // 16-byte Origin that also appears in the counted section.
+  bytes excluded_graph_origin = 4;
+  uint64 origin_count = 5;
+  // SHA-256 over the complete ordered raw row section, including the empty
+  // section's digest when origin_count is zero.
+  bytes origin_sha256 = 6;
+}
+
+message ResumeUploadChunk {
+  // Zero-based row offset. Rows are 24 bytes each: 16-byte Origin followed
+  // by the last committed uint64 sequence in big-endian order.
+  uint64 start = 1;
+  bytes rows = 2;
+}
+
+message ResumeUploadSeal {}
+
+message SubscribeWithResumeResponse {
+  Mutation mutation = 1;
 }
