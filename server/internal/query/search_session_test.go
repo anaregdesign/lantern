@@ -36,7 +36,8 @@ func TestSearchSessionStore(t *testing.T) {
 	t.Run("PagesOwnedSnapshotAndKeepsTailReplayable", func(t *testing.T) {
 		store, _ := newStore(4, 10, 1<<20)
 		hash := sha256.Sum256([]byte("request"))
-		cursor, admitted, err := store.create(hash, "config", hits(5), false, 2)
+		captured := hits(5)
+		cursor, admitted, err := store.create(hash, "config", captured, false, 2)
 		if err != nil || !admitted || len(cursor) == 0 {
 			t.Fatalf("create = cursor:%d admitted:%t err:%v", len(cursor), admitted, err)
 		}
@@ -45,8 +46,11 @@ func TestSearchSessionStore(t *testing.T) {
 			t.Fatal(err)
 		}
 		session, found := store.sessions.Peek(payload.SessionID)
-		if !found || session.firstOffset != 2 || len(session.hits) != 3 || session.hits[0].Key != "c" {
-			t.Fatalf("session retained hits outside the continuation: %+v", session)
+		if !found || session.firstOffset != 2 || len(session.hits) != 3 || session.hits[0] != captured[2] {
+			t.Fatalf("session did not take ownership of the continuation: %+v", session)
+		}
+		if &session.hits[0] == &captured[2] {
+			t.Fatal("session retained the complete capture backing slice")
 		}
 		payload.Offset = 1
 		beforeFirstPage, err := store.encode(payload)
@@ -201,28 +205,28 @@ func TestSearchSessionStore(t *testing.T) {
 		}
 	})
 
-	t.Run("ReservesAggregateCopyBytesBeforeCloning", func(t *testing.T) {
+	t.Run("ReservesAggregateBytesBeforeSessionPublication", func(t *testing.T) {
 		input := hits(3)
 		var size int64
 		for _, hit := range input {
 			size += int64(proto.Size(hit)) + 24
 		}
 		store, _ := newStore(4, 10, size)
-		if !store.reserveSessionCopy(size) {
-			t.Fatal("could not reserve one exact-size session copy")
+		if !store.reserveSessionPublication(size) {
+			t.Fatal("could not reserve one exact-size session publication")
 		}
 		allocations := testing.AllocsPerRun(10, func() {
 			cursor, admitted, err := store.create([32]byte{}, "config", input, false, 1)
 			if err != nil || admitted || len(cursor) != 0 {
-				t.Fatalf("create while copy bytes occupied: admitted=%t, err=%v", admitted, err)
+				t.Fatalf("create while publication bytes occupied: admitted=%t, err=%v", admitted, err)
 			}
 		})
 		if allocations != 0 || store.sessions.Stats().Entries != 0 {
 			t.Fatalf("rejected create retained work or allocated: %.0f", allocations)
 		}
-		store.releaseSessionCopy(size)
-		if _, admitted, err := store.create([32]byte{}, "config", input, false, 1); err != nil || !admitted || store.workspace.creatingBytes != 0 {
-			t.Fatalf("create after release: admitted=%t, reserved=%d, err=%v", admitted, store.workspace.creatingBytes, err)
+		store.releaseSessionPublication(size)
+		if _, admitted, err := store.create([32]byte{}, "config", input, false, 1); err != nil || !admitted || store.workspace.publishingBytes != 0 {
+			t.Fatalf("create after release: admitted=%t, reserved=%d, err=%v", admitted, store.workspace.publishingBytes, err)
 		}
 	})
 
@@ -374,7 +378,7 @@ func FuzzSearchCursorDecode(f *testing.F) {
 	})
 }
 
-func TestSearchSessionPolicyRetirementSharesOutstandingCopyBudget(t *testing.T) {
+func TestSearchSessionPolicyRetirementSharesPublicationBudget(t *testing.T) {
 	hits := []*pb.SearchHit{{Key: "first"}, {Key: "second"}}
 	sessionBytes := int64(proto.Size(hits[0])+proto.Size(hits[1])) + 48
 	limits := Limits{MaxSessions: 2, MaxSessionHits: 2, MaxSessionBytes: sessionBytes, CursorTTL: time.Minute}
@@ -387,12 +391,12 @@ func TestSearchSessionPolicyRetirementSharesOutstandingCopyBudget(t *testing.T) 
 		t.Fatalf("create old session: admitted=%t, err=%v", admitted, err)
 	}
 
-	t.Run("in-flight copy", func(t *testing.T) {
-		copyReserved, releaseCopy := make(chan struct{}), make(chan struct{})
+	t.Run("in-flight publication", func(t *testing.T) {
+		publicationReserved, releasePublication := make(chan struct{}), make(chan struct{})
 		now := time.Now()
 		old.now = func() time.Time {
-			close(copyReserved)
-			<-releaseCopy
+			close(publicationReserved)
+			<-releasePublication
 			return now
 		}
 		type outcome struct {
@@ -404,24 +408,24 @@ func TestSearchSessionPolicyRetirementSharesOutstandingCopyBudget(t *testing.T) 
 			_, admitted, err := old.create(hash, "old", hits, false, 1)
 			oldFinished <- outcome{admitted, err}
 		}()
-		<-copyReserved
+		<-publicationReserved
 		old.retire()
 		if old.sessions != nil {
 			t.Error("retired engine still owns its sessions")
 		}
 		if _, admitted, err := next.create(hash, "next", hits, false, 1); err != nil || admitted {
-			t.Errorf("old copy was excluded from the new engine budget: admitted=%t, err=%v", admitted, err)
+			t.Errorf("old publication was excluded from the new engine budget: admitted=%t, err=%v", admitted, err)
 		}
-		close(releaseCopy)
+		close(releasePublication)
 		if result := <-oldFinished; result.err != nil || result.admitted {
-			t.Fatalf("retired in-flight copy published: %+v", result)
+			t.Fatalf("retired in-flight publication published: %+v", result)
 		}
 		old.now = time.Now
 		if _, _, _, _, err := old.page(oldCursor, hash, "old", 1); !errors.Is(err, errSearchCursorStale) {
 			t.Fatalf("retired cursor = %v", err)
 		}
 		if _, admitted, err := next.create(hash, "next", hits, false, 1); err != nil || !admitted {
-			t.Fatalf("create after old copy completed: admitted=%t, err=%v", admitted, err)
+			t.Fatalf("create after old publication completed: admitted=%t, err=%v", admitted, err)
 		}
 	})
 }

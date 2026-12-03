@@ -205,8 +205,7 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 		hits = hits[:retainedLimit]
 	}
 	pageEnd := min(int(limit), len(hits))
-	// The first page already owns its payloads. The session snapshots the
-	// remaining hits separately.
+	// Give the response and the session separate parts of the owned capture.
 	pageHits := hits[:pageEnd]
 	if pageEnd != 0 && pageEnd < cap(hits) {
 		// Keep only the returned page alive through transport delivery.

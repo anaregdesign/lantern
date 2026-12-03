@@ -13,9 +13,9 @@ import (
 type Reader interface {
 	// Capture applies the caller's read consistency checks and may repeat the
 	// search after a publication conflict. It must preserve ctx's authorization
-	// view and detach all hits before releasing its read cut. A cut failure is
-	// returned as error; a completed backend failure belongs in CaptureResult so
-	// publication faults retain priority over backend errors.
+	// view and transfer ownership of each hit and payload before releasing the
+	// read cut. Return cut failures as errors and backend failures in
+	// CaptureResult so publication faults retain priority.
 	Capture(ctx context.Context, spec Spec) (CaptureResult, error)
 	// ReadPage checks the same public-read availability around a retained page.
 	// It must call capture at most once: session paging also updates its LRU.
@@ -45,8 +45,8 @@ type CaptureResult struct {
 	More         bool // ranked hits were omitted from the owned projection
 }
 
-// SearchSessionHitBytes charges a projected hit consistently before detaching
-// it and when reserving its owned session copy.
+// SearchSessionHitBytes charges a projected hit before detaching it and
+// during session admission.
 func SearchSessionHitBytes(hit *pb.SearchHit) int64 {
 	return int64(proto.Size(hit)) + 24
 }
