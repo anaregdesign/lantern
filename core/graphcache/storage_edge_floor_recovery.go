@@ -6,6 +6,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 // Startup keeps only the normalized inventory and the writer cut through
@@ -114,7 +115,9 @@ func (c *GraphCache[S, T]) reclaimStartupExpiryLocked(ctx context.Context) error
 			return err
 		}
 		next, effects, selected, err := store.rows.ReclaimExpiredChunkChecked(ctx, store.db, store.recoveryAt, plan,
-			graphstore.TombstoneWitnesses{Edge: startup.witness}, c.checkExpiryEffectsLocked)
+			graphstore.TombstoneWitnesses{Edge: startup.witness}, func(_ uint64, _ *tarp.Snapshot, effects graphstore.ExpiryEffects[S]) error {
+				return c.checkExpiryEffectsLocked(effects)
+			})
 		if err != nil {
 			return err
 		}
