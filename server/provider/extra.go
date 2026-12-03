@@ -16,6 +16,7 @@ import (
 	"golang.org/x/time/rate"
 
 	coregraph "github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/graphcache"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/config"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -118,6 +119,34 @@ func (v *ValidationInterceptor) validate(req any) error {
 			}
 			if err := v.checkKey(fmt.Sprintf("vertices[%d].key", i), vx.GetKey()); err != nil {
 				return err
+			}
+		}
+	case *pb.MutateGraphRequest:
+		items := r.GetItems()
+		if len(items) > graphcache.GraphMutationMaxItems {
+			// The mixed handler rejects this shape. Skip scanning its keys.
+			return nil
+		}
+		for i, item := range items {
+			switch operation := item.GetOperation().(type) {
+			case *pb.GraphMutationItem_PutVertex:
+				if operation == nil || operation.PutVertex == nil {
+					continue
+				}
+				if err := v.checkKey(fmt.Sprintf("items[%d].put_vertex.key", i), operation.PutVertex.GetKey()); err != nil {
+					return err
+				}
+			case *pb.GraphMutationItem_AddEdge:
+				if operation == nil || operation.AddEdge.GetEdge() == nil {
+					continue
+				}
+				edge := operation.AddEdge.GetEdge()
+				if err := v.checkKey(fmt.Sprintf("items[%d].add_edge.edge.tail", i), edge.GetTail()); err != nil {
+					return err
+				}
+				if err := v.checkKey(fmt.Sprintf("items[%d].add_edge.edge.head", i), edge.GetHead()); err != nil {
+					return err
+				}
 			}
 		}
 	case *pb.GetEdgeRequest:

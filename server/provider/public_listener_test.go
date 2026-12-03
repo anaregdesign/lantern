@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -192,6 +193,113 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 					t.Fatalf("private or duplicate service advertised by public reflection: %q", service.GetName())
 				}
 				delete(want, service.GetName())
+			}
+		})
+	}
+}
+
+func TestPublicListenerMutateGraphUsesConfiguredKeyLimit(t *testing.T) {
+	const receiptsDisabled = "mutation receipts are not enabled on this server"
+	longKey := strings.Repeat("x", 2048)
+	for _, cfg := range []struct {
+		name  string
+		limit int
+		key   string
+	}{
+		{name: "small", limit: 4, key: "éé"},
+		{name: "larger than default", limit: len(longKey), key: longKey},
+		{name: "zero", key: longKey},
+	} {
+		t.Run(cfg.name, func(t *testing.T) {
+			data := securityDataFixture(t)
+			runtime, cleanup, err := NewSecurityRuntime(t.Context(), SecurityConfig{Mode: "off"}, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(cleanup)
+			config, err := NewConfig([]string{
+				"LANTERN_MAX_KEY_LEN=" + strconv.Itoa(cfg.limit),
+				"LANTERN_MAX_BATCH_SIZE=1",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			primary := data.Executor()
+			cert, err := NewRuntimeCertified(data, primary, data.Replication(), config.Net)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logOwner := newServingLogger(ObservabilityConfig{}, io.Discard)
+			logging, err := NewManagedLogRuntime(t.Context(), runtime, logOwner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger := logOwner.logger
+			slow := NewSlowRPCInterceptor(0, logger)
+			operational := operationalPublicTestCertificationWithConfig(t, runtime, primary, slow, cert, config)
+			public, err := NewPublicSecurityCertified(runtime, TLSConfig{}, nil, data, primary, cert, logging, operational)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewUnstartedServer(nil)
+			t.Cleanup(server.Close)
+			listener, err := NewPublicLanternListener(server.Listener, config.Net, TLSConfig{}, ObservabilityConfig{}, CORSConfig{},
+				primary, runtime, ChangeConfig{}, operational.validator, operational.rate, nil, nil, slow, NewHealthChecker(), logger, public, operational.recovery)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.Config = listener.Server()
+			server.Start()
+			client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL)
+
+			if reply, err := client.PutVertices(t.Context(), connect.NewRequest(&pb.PutVerticesRequest{
+				Vertices: []*pb.Vertex{{Key: cfg.key}},
+			})); err != nil || len(reply.Msg.GetOutcomes()) != 1 || reply.Msg.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("ordinary Vertex Put with %d-byte key = %v, %v", len(cfg.key), reply, err)
+			}
+
+			mutate := func(vertex, tail, head string) error {
+				id := [24]byte{1}
+				request := &pb.MutateGraphRequest{
+					ReceiptContext: &pb.MutationReceiptContext{},
+					Items: []*pb.GraphMutationItem{
+						{Operation: &pb.GraphMutationItem_PutVertex{PutVertex: &pb.Vertex{Key: vertex}}},
+						{Operation: &pb.GraphMutationItem_AddEdge{AddEdge: &pb.GraphMutationEdgeAdd{
+							Edge: &pb.Edge{Tail: tail, Head: head, Weight: 1}, ContribId: id[:],
+						}}},
+					},
+				}
+				_, err := client.MutateGraph(t.Context(), connect.NewRequest(request))
+				return err
+			}
+			// The real GraphOnly backend reaches the receipt capability gate
+			// after both items pass the mixed RPC's own shape and key checks.
+			for _, keys := range [][3]string{{cfg.key, "tail", "head"}, {"good", cfg.key, "head"}, {"good", "tail", cfg.key}} {
+				if err := mutate(keys[0], keys[1], keys[2]); connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), receiptsDisabled) {
+					t.Fatalf("valid mixed keys did not reach the receipt capability gate: %v", err)
+				}
+			}
+			if cfg.limit != 4 {
+				return
+			}
+			const fiveBytes = "ééx"
+			if _, err := client.PutVertices(t.Context(), connect.NewRequest(&pb.PutVerticesRequest{
+				Vertices: []*pb.Vertex{{Key: fiveBytes}},
+			})); connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), "vertices[0].key length 5 exceeds max 4") {
+				t.Fatalf("ordinary Vertex Put exceeded its configured limit: %v", err)
+			}
+			for _, tc := range []struct {
+				field, vertex, tail, head string
+			}{
+				{field: "items[0].put_vertex.key", vertex: fiveBytes, tail: "tail", head: "head"},
+				{field: "items[1].add_edge.edge.tail", vertex: "good", tail: fiveBytes, head: "head"},
+				{field: "items[1].add_edge.edge.head", vertex: "good", tail: "tail", head: fiveBytes},
+			} {
+				t.Run(tc.field, func(t *testing.T) {
+					if err := mutate(tc.vertex, tc.tail, tc.head); connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), tc.field+" length 5 exceeds max 4") {
+						t.Fatalf("wrong result for a mixed key exceeding its configured limit: %v", err)
+					}
+				})
 			}
 		})
 	}
