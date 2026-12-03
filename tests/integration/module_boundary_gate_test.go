@@ -14,6 +14,7 @@ import (
 func TestLanternModuleBoundaries(t *testing.T) {
 	const lantern = "github.com/anaregdesign/lantern"
 	const tarp = "github.com/anaregdesign/tarp"
+	const protoSchemaPackage = lantern + "/server/internal/protoschema"
 	inPath := func(path, owner string) bool {
 		return path == owner || strings.HasPrefix(path, owner+"/")
 	}
@@ -76,8 +77,12 @@ func TestLanternModuleBoundaries(t *testing.T) {
 						t.Errorf("%s imports %q from the mutation stream package", source, imported)
 					}
 					if module.path == "server" && inPath(source, "internal/rpcwire") && !strings.HasSuffix(source, "_test.go") &&
-						(inPath(imported, tarp) || inPath(imported, lantern) && !inPath(imported, lantern+"/pb")) {
+						(inPath(imported, tarp) || inPath(imported, lantern) && !inPath(imported, lantern+"/pb") && imported != protoSchemaPackage) {
 						t.Errorf("%s imports %q from the wire codec package", source, imported)
+					}
+					if module.path == "server" && inPath(source, "internal/protoschema") && !strings.HasSuffix(source, "_test.go") &&
+						(inPath(imported, tarp) || inPath(imported, lantern)) {
+						t.Errorf("%s imports %q from the transport-independent protobuf schema package", source, imported)
 					}
 				}
 				return nil
