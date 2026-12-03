@@ -2371,10 +2371,10 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	if replay != nil {
 		ordinary := replication.NewGraphOnlySnapshotInstaller(replay.Executor(), replay.graph, spool)
 		if _, err := ordinary.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil {
-			t.Fatal(err)
+			t.Fatalf("materialized reference Snapshot: %v", err)
 		}
 		if err := replay.Executor().ApplyMutation(ctx, tail); err != nil {
-			t.Fatal(err)
+			t.Fatalf("materialized reference tail: %v", err)
 		}
 	}
 	stageAt := time.Now()
@@ -2387,7 +2387,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		t.Helper()
 		initial := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, header: sink.frames[0].GetHeader(), pendingAdds: owners}
 		if err := initial.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil {
-			t.Fatal(err)
+			t.Fatalf("certify Snapshot predecessor: %v", err)
 		}
 		revoked := errors.New("test: final authority withdrawn with multiple pending owners")
 		finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error {
@@ -2397,7 +2397,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			return nil
 		}, initial)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("reserve Snapshot predecessor (certified=%t): %v", initial.coldBase != nil, err)
 		}
 		defer func() { _ = finish(false) }()
 		defer initial.target.Abort()
@@ -2407,10 +2407,10 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			}
 		}()
 		if err := initial.vertexMerge.Seed(target.graph); err != nil {
-			t.Fatal(err)
+			t.Fatalf("seed Snapshot predecessor: %v", err)
 		}
 		if err := initial.vertexMerge.Finish(); err != nil {
-			t.Fatal(err)
+			t.Fatalf("seal Snapshot predecessor: %v", err)
 		}
 		if edit == nil {
 			eligible, reuse, rebuild, err := initial.projectionEvidence(ctx)
@@ -2432,7 +2432,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			}
 		}
 		if err := receiver.ApplySnapshotWatermarks(initial.header.GetCutoffSeqPerOrigin(), hlcFromProto(initial.header.GetCutoffHlc())); err != nil {
-			t.Fatal(err)
+			t.Fatalf("stage Snapshot watermarks: %v", err)
 		}
 		err = finish(true)
 		if edit == nil {
