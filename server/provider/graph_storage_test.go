@@ -10,11 +10,13 @@ import (
 
 	"connectrpc.com/connect"
 
+	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
@@ -47,6 +49,7 @@ func TestGraphStoreRequiredRestoreNeedsInitializedLanternManifest(t *testing.T) 
 }
 
 func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
+	ctx := t.Context()
 	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
 	t.Setenv("LANTERN_NODE_ID", "")
 	config, err := NewConfig(os.Environ())
@@ -63,6 +66,9 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeRT()
+	if _, err := rt.GraphCache().SnapshotCausalBarriersContext(t.Context()); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
+		t.Fatalf("fresh Edge D3 cut must borrow certified rows: %v", err)
+	}
 	id := rt.NodeID()
 	if id == (hlc.NodeID{}) {
 		t.Fatal("missing persisted origin")
@@ -73,6 +79,14 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	}
 	if _, err := primary.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "data:second", Value: &pb.Vertex_String_{String_: "second"}}}); err != nil {
 		t.Fatal(err)
+	}
+	pair := graphstore.EdgeKey[string]{Tail: "data:sys:literal", Head: "data:second"}
+	expired := &pb.Edge{Tail: pair.Tail, Head: pair.Head, Weight: 1, Expiration: timestamppb.New(time.Now().Add(-time.Minute))}
+	if got, err := primary.PutEdge(ctx, &pb.PutEdgeRequest{Edge: expired}); err != nil || got.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
+		t.Fatalf("born-expired Edge Put = %v/%v", got, err)
+	}
+	if _, barriers := rt.GraphCache().CausalBarrierCounts(); barriers != 1 {
+		t.Fatalf("fresh graph retained %d Edge barriers, want 1", barriers)
 	}
 	closeRT()
 	if _, cleanup, err := open(ReplicationConfig{NodeID: hlc.NodeID{9}, nodeIDExplicit: true}); !errors.Is(err, graphstore.ErrNodeMismatch) {
@@ -90,11 +104,38 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	if reopened.NodeID() != id {
 		t.Fatal("restart changed node identity")
 	}
+	if _, err := reopened.GraphCache().SnapshotCausalBarriersContext(t.Context()); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
+		t.Fatalf("reopened Edge D3 cut must borrow certified rows: %v", err)
+	}
 	primary = reopened.Executor()
 	got, err := primary.GetVertex(t.Context(), &pb.GetVertexRequest{Key: "data:sys:literal"})
-	if err != nil || got.GetVertex().GetString_() != "retained" || primary.LocalSeq(id) != 2 ||
+	if err != nil || got.GetVertex().GetString_() != "retained" || primary.LocalSeq(id) != 3 ||
 		!reopened.GraphCache().AppliedTombstoneWitnesses().Edge.Certified() {
 		t.Fatalf("reopen got %v, seq %d, err %v", got, primary.LocalSeq(id), err)
+	}
+
+	old, err := reopened.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair)
+	if err != nil || before.Barrier.NodeID != id {
+		t.Fatalf("reopened Edge D3 = %+v/%v", before, err)
+	}
+	live := &pb.Edge{Tail: pair.Tail, Head: pair.Head, Weight: 3}
+	if got, err := primary.PutEdge(ctx, &pb.PutEdgeRequest{Edge: live}); err != nil || got.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatalf("Edge Put over reopened D3 = %v/%v", got, err)
+	}
+	if _, barriers := reopened.GraphCache().CausalBarrierCounts(); barriers != 0 {
+		t.Fatalf("cleared Edge D3 still occupies %d live barriers", barriers)
+	}
+	if pinned, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || pinned != before {
+		t.Fatalf("later Edge Put changed the old pinned D3 = %+v/%v", pinned, err)
 	}
 }
 

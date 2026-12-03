@@ -47,11 +47,10 @@ type storageResidency[S comparable, T any] struct {
 	requestsSettledEdgeTombstoneDeadlineOmission bool
 	omitsSettledEdgeTombstoneDeadlines           bool
 
-	// Graph lock. Private election for D3 point reads; the compatibility
-	// projection still owns replay and whole-graph consumers.
-	readsSettledEdgeBarrierPoints bool
-	// A private startup has certified D3 without its compatibility map.
-	omitsSettledEdgeBarriers bool
+	// Graph lock. Only a qualifying cut owns settled D3 without a map.
+	requestsSettledEdgeBarrierOmission bool
+	readsSettledEdgeBarrierPoints      bool
+	omitsSettledEdgeBarriers           bool
 
 	// Borrows the exact private restoration cut until the row walk returns.
 	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]

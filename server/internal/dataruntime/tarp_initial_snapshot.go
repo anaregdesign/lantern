@@ -45,7 +45,8 @@ func (i *initialTarpGraphSnapshot) coversPendingAdd(origin hlc.NodeID, seq uint6
 // certifyColdBase runs without the serving Snapshot fence. The final
 // reservation must still match the verified active revision.
 func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *graphstore.DB, live *graphcache.GraphCache[string, *pb.Vertex]) (err error) {
-	if !i.seededMerge {
+	sparseNamespace := i.header.GetNamespaceFormat() != "" && live.OmitsPermanentIsolatedVertices()
+	if !i.seededMerge && !sparseNamespace {
 		return nil
 	}
 	view, err := db.Read()
@@ -54,8 +55,13 @@ func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *grap
 	}
 	defer func() { err = errors.Join(err, view.Close()) }()
 	empty, err := view.Rows().EmptyGraph(ctx)
-	if err != nil || empty {
+	if err != nil {
 		return err
+	}
+	// The empty namespaced receiver can rebuild its selected generation
+	// from the same positive cut proof used by a seeded merge.
+	if empty && !sparseNamespace || !empty && !i.seededMerge {
+		return nil
 	}
 	if len(i.pendingAdds) != 0 {
 		i.coldBase, err = live.CertifyColdVertexSnapshotBaseOverAdds(ctx, i.rows, view, i.pendingAdds)

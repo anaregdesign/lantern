@@ -26,9 +26,6 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 	if err != nil {
 		return nil, err
 	}
-	if err = r.tarp.trimRelay(ctx); err != nil {
-		return nil, errors.Join(err, r.log.Close())
-	}
 	if err = graph.CompleteStorageRecovery(ctx); err != nil {
 		return nil, errors.Join(err, r.log.Close())
 	}
@@ -42,6 +39,11 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 		return nil, errors.Join(err, r.log.Close())
 	}
 	if err = graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		return nil, errors.Join(err, r.log.Close())
+	}
+	// Trimming application records advances the selected revision without
+	// changing the certified Graph. Finish the private Graph handoff first.
+	if err = r.tarp.trimRelay(ctx); err != nil {
 		return nil, errors.Join(err, r.log.Close())
 	}
 	return r, nil

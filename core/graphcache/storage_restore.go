@@ -58,9 +58,10 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 }
 
 // RestoreGraphOnlyStorageWithConnectedOmission serves certified permanent
-// connected Vertex primaries and settled Edge deadlines from durable rows.
+// connected Vertex primaries and settled Edge floors from durable rows.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	mode := restoreStorageSparseStartup | restoreStorageOmitFinite | restoreStorageOmitConnectedStartup
+	mode := restoreStorageSparseStartup | restoreStorageOmitFinite |
+		restoreStorageOmitConnectedStartup | restoreStorageOmitEdgeBarriersStartup
 	if view != nil && view.Revision != 0 {
 		ordered, err := rows.Recovery(view.Rows()).HasSourceOrder()
 		if err != nil {
@@ -103,7 +104,7 @@ const (
 	// Private startup certification. Serving readers still require migration.
 	restoreStorageOmitEdgeDeadlinesStartup
 	restoreStorageOmitConnectedStartup
-	// Private proof only until every serving D3 producer owns its preimage.
+	// Serving GraphOnly uses certified durable Edge barriers.
 	restoreStorageOmitEdgeBarriersStartup
 
 	restoreStorageDefault                 storageRestoreMode = 0
@@ -202,7 +203,8 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	c.storage.omitsFiniteIsolatedVertices = mode.finite()
 	c.storage.omitsPermanentConnectedVertices = connectedStartup
 	// Native initialization must first prove that the revision-zero database
-	// contains no application rows. Elect deadline omission at certification.
+	// contains no application rows. Elect omission at certification.
+	c.storage.requestsSettledEdgeBarrierOmission = omitEdgeBarriers && (view.Revision == 0 || c.storage.startupEdgeFloors != nil)
 	c.storage.requestsSettledEdgeTombstoneDeadlineOmission = connectedStartup && view.Revision == 0
 	return nil
 }

@@ -18,7 +18,7 @@ type startupEdgeFloorRecovery struct {
 	omittedHeaders int
 	omitDeadlines  bool
 	omitBarriers   bool
-	restoreCut     startupEdgeFloorHandoff
+	writerCut      startupEdgeFloorHandoff
 	handoff        *startupEdgeFloorHandoff
 }
 
@@ -43,7 +43,7 @@ func (c *GraphCache[S, T]) beginStartupEdgeFloorRecovery(ctx context.Context, vi
 		if ordered {
 			c.storage.startupEdgeFloors = &startupEdgeFloorRecovery{
 				witness: witness, omitDeadlines: omitDeadlines, omitBarriers: omitBarriers,
-				restoreCut: startupEdgeFloorHandoff{generation: view.Generation, revision: view.Revision},
+				writerCut: startupEdgeFloorHandoff{generation: view.Generation, revision: view.Revision},
 			}
 			return nil
 		}
@@ -103,9 +103,6 @@ func (c *GraphCache[S, T]) prepareStartupEdgeFloorCensusLocked(ctx context.Conte
 	}
 	startup := c.storage.startupEdgeFloors
 	startup.normalized = normalized
-	// A recovery writer may synthesize D3 from an elapsed Edge header. Until
-	// that producer can hand off a map-free proof, retain the normalized map.
-	startup.omitBarriers = startup.omitBarriers && !c.storage.recoveryExpired
 	c.edgeCausalIdentityCount = identities
 	c.edgeCausalUsageBytes = identityBytes
 	c.edgeTombstoneDeadlineBytes = deadlineBytes
@@ -144,11 +141,30 @@ func (c *GraphCache[S, T]) reclaimStartupExpiryLocked(ctx context.Context) error
 			return err
 		}
 		next, effects, selected, err := store.rows.ReclaimExpiredChunkChecked(ctx, store.db, store.recoveryAt, plan,
-			graphstore.TombstoneWitnesses{Edge: startup.witness}, func(_ uint64, _ *tarp.Snapshot, effects graphstore.ExpiryEffects[S]) error {
+			graphstore.TombstoneWitnesses{Edge: startup.witness}, func(gen uint64, _ *tarp.Snapshot, effects graphstore.ExpiryEffects[S]) error {
+				if startup.omitBarriers && (gen != startup.writerCut.generation || store.db.CommittedRevision() != startup.writerCut.revision) {
+					return fmt.Errorf("%w: private Edge barrier recovery cut drifted before expiry", graphstore.ErrInvalidRow)
+				}
 				return c.checkExpiryEffectsLocked(effects)
 			})
 		if err != nil {
 			return err
+		}
+		if startup.omitBarriers && len(effects.Vertices)+len(effects.Sources)+len(effects.Edges)+len(effects.Floors) != 0 {
+			// A nonempty expiry chunk advances the application revision
+			// once, even if the writer replaces the physical generation.
+			// The writer above checked its predecessor under the DB lock.
+			// Only that commit can own the immediate next revision.
+			err = store.db.WithReadView(func(view *graphstore.ReadView) error {
+				if view.Revision != startup.writerCut.revision+1 {
+					return fmt.Errorf("%w: private Edge barrier recovery cut drifted after expiry", graphstore.ErrInvalidRow)
+				}
+				startup.writerCut = startupEdgeFloorHandoff{generation: view.Generation, revision: view.Revision}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
 		}
 		startup.witness = selected.Edge
 		c.installStartupExpiryLocked(effects)
@@ -172,7 +188,7 @@ func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Cont
 	var deadlines indexedCausalDeadlineHeap[EdgeKey[S], hlc.Timestamp]
 	var handoff *startupEdgeFloorHandoff
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
-		if startup.omitBarriers && (view.Generation != startup.restoreCut.generation || view.Revision != startup.restoreCut.revision) {
+		if startup.omitBarriers && (view.Generation != startup.writerCut.generation || view.Revision != startup.writerCut.revision) {
 			return fmt.Errorf("%w: private Edge barrier recovery cut drifted", graphstore.ErrInvalidRow)
 		}
 		witness, err := view.EdgeTombstoneWitness(ctx)
@@ -264,6 +280,7 @@ func (c *GraphCache[S, T]) materializeStartupEdgeBarriers(ctx context.Context) e
 		return err
 	}
 	c.edgeCausalBarriers = barriers
+	store.requestsSettledEdgeBarrierOmission = false
 	store.omitsSettledEdgeBarriers = false
 	store.readsSettledEdgeBarrierPoints = false
 	return nil

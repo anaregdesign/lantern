@@ -235,7 +235,8 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 	c := s.stage.cache
 	var census *graphstore.EdgeFloorCensus
 	var deferFloors restoreEdgeFloorDeferral
-	if c.storage.omitsSettledEdgeBarriers || c.storage.requestsSettledEdgeTombstoneDeadlineOmission {
+	omitCertifiedBarriers := c.storage.requestsSettledEdgeBarrierOmission || c.storage.omitsSettledEdgeBarriers
+	if omitCertifiedBarriers || c.storage.requestsSettledEdgeTombstoneDeadlineOmission {
 		census, err = selectedEdgeFloorCensus(ctx, view, previous, published)
 		if err != nil {
 			return false, false, err
@@ -244,7 +245,7 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 			return false, false, fmt.Errorf("%w: selected Graph does not acknowledge Edge deadline ownership", graphstore.ErrInvalidRow)
 		}
 		if census != nil && (census.OldestDeadline.IsZero() || s.at.Before(census.OldestDeadline)) {
-			deferFloors.barriers = c.storage.omitsSettledEdgeBarriers
+			deferFloors.barriers = omitCertifiedBarriers
 			deferFloors.deadlines = c.storage.requestsSettledEdgeTombstoneDeadlineOmission
 		}
 	}
