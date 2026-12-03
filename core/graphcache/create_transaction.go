@@ -99,6 +99,9 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 			if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
 				return c.storage.fence(err)
 			}
+			if err := c.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
+				return err
+			}
 			candidate.cut = &storedEdgeCreateCut{generation: view.Generation, revision: view.Revision}
 			return candidate.planLocked(ctx, view, items, ts, now, replay)
 		})
@@ -129,7 +132,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 
 func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], ts hlc.Timestamp, now time.Time, replay bool) error {
 	c := tx.cache
-	if c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
+	if view == nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
 		live := make([]EdgeItem[S], 0, len(items))
 		for _, item := range items {
 			if cache.IsLiveAt(item.Expiration, now) {
@@ -142,7 +145,29 @@ func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *gra
 			return err
 		}
 	}
-	omitted := tx.stage.omittedEndpoints
+	endpointLive := func(key S) (bool, error) {
+		return c.edgeEndpointLiveLocked(key, tx.stage.omittedEndpoints, now), nil
+	}
+	if view != nil {
+		checked := make(map[S]bool)
+		endpointLive = func(key S) (bool, error) {
+			if live, known := checked[key]; known {
+				return live, nil
+			}
+			live, promote, err := c.readStoredCreateEndpointLocked(view, key, now)
+			if err != nil {
+				return false, err
+			}
+			checked[key] = live
+			if promote.present {
+				if tx.stage.omittedEndpoints == nil {
+					tx.stage.omittedEndpoints = make(omittedEdgeEndpoints[S])
+				}
+				tx.stage.omittedEndpoints[key] = promote
+			}
+			return live, nil
+		}
+	}
 	plans := make([]*stagedEdgeAddPlan[S], 0, len(items))
 	created := make(map[EdgeKey[S]]bool, len(items))
 	var growth int
@@ -151,7 +176,11 @@ func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *gra
 			tx.result[i] = CreateOutcomeExpired
 			continue
 		}
-		if !c.edgeEndpointLiveLocked(item.Tail, omitted, now) || !c.edgeEndpointLiveLocked(item.Head, omitted, now) {
+		live, err := createEndpointsLive(item, endpointLive)
+		if err != nil {
+			return err
+		}
+		if !live {
 			tx.result[i] = CreateOutcomeEndpointNotLive
 			continue
 		}
@@ -229,6 +258,14 @@ func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *gra
 	return nil
 }
 
+func createEndpointsLive[S comparable](item EdgeItem[S], check func(S) (bool, error)) (bool, error) {
+	live, err := check(item.Tail)
+	if err != nil || !live || item.Tail == item.Head {
+		return live, err
+	}
+	return check(item.Head)
+}
+
 func (c *GraphCache[S, T]) readStoredEdgeCreate(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], before *weight, now time.Time) (edgeCausalPreimage, bool, error) {
 	if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
 		return edgeCausalPreimage{}, false, errStoredEdgeAddNeedsOwner
@@ -244,15 +281,6 @@ func (c *GraphCache[S, T]) readStoredEdgeCreate(ctx context.Context, view *graph
 	}
 	if !applied.agreesWithCommitted(cut.header, cut.present) {
 		return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create Edge header differs from the applied topology", graphstore.ErrInvalidRow))
-	}
-	for _, endpoint := range [...]S{key.Tail, key.Head} {
-		live, err := rows.HasVertexAt(view.Rows(), endpoint, now)
-		if err != nil {
-			return edgeCausalPreimage{}, false, c.storage.fence(err)
-		}
-		if !live {
-			return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create endpoint differs from the applied liveness", graphstore.ErrInvalidRow))
-		}
 	}
 	for source, err := range rows.Sources(ctx, view.Snapshot, view.Generation, physical) {
 		if err != nil {
@@ -299,6 +327,9 @@ func (tx *EdgeCreateTransaction[S, T]) StoreRows(ctx context.Context, rows *grap
 	return tx.cache.storage.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
 		if view.Generation != tx.cut.generation || view.Revision != tx.cut.revision {
 			return &tarp.OpError{Operation: "stage Edge Create", Phase: "prepare", Outcome: tarp.NotApplied, Err: graphstore.ErrGenerationChanged}
+		}
+		if err := tx.cache.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
+			return err
 		}
 		return tx.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, accepted, removals)
 	})

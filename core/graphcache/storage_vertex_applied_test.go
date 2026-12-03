@@ -11,6 +11,188 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestCertifiedCreateOwnsLogicalConnectedEndpointsWithoutColdSlots(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 1}
+	start := time.Unix(100, 0).UTC()
+	now, deadline := start, start.Add(time.Hour)
+	tail := graphstore.Vertex[string]{Value: "original tail", Expiration: deadline, HLC: stamp}
+	head := graphstore.Vertex[string]{Value: "original head", Expiration: deadline, HLC: stamp}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, key.Tail, tail),
+			rows.PutVertex(w, gen, key.Head, head),
+			rows.PutVertex(w, gen, "anchor", graphstore.Vertex[string]{Value: "anchor"}),
+			putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string]{Tail: "tail", Head: "anchor"}, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 1, HLC: stamp}),
+			putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string]{Tail: "head", Head: "head"}, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 1, HLC: stamp}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	if !graph.vertices.Detach(key.Tail) || !graph.vertices.Detach(key.Head) {
+		t.Fatal("expected both connected cold slots before exercising logical endpoint ownership")
+	}
+	if tx, err := graph.BeginEdgeCreate([]EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 1}}, hlc.Timestamp{WallNs: 2}); !errors.Is(err, ErrStoredVertexPutPreimage) || tx != nil {
+		tx.Abort()
+		t.Fatalf("Create accepted omitted endpoints before Vertex certification: %v/%v", tx, err)
+	}
+	if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkApplied := func(wantCreated bool) {
+		t.Helper()
+		tailID, headID, ok := graph.edges.lookupIDs(key.Tail, key.Head)
+		if !ok {
+			t.Fatal("Create lost an existing dictionary reference")
+		}
+		wantTail, wantHead := uint32(1), uint32(2)
+		if wantCreated {
+			wantTail++
+			wantHead++
+		}
+		if graph.dict.endpointReferences(tailID) != wantTail || graph.dict.endpointReferences(headID) != wantHead ||
+			graph.edges.docFreq(headID) != int(wantHead-1) || graph.vertexCountLocked() != 3 {
+			t.Fatal("Create reference counts, incoming degree or physical Vertex count drifted")
+		}
+		for _, endpoint := range []string{key.Tail, key.Head} {
+			if _, _, present, _ := graph.vertices.PeekResident(endpoint); present {
+				t.Fatalf("Create promoted connected endpoint %q", endpoint)
+			}
+		}
+		if exists := graph.edges.bucket(key.Tail, key.Head) != nil; exists != wantCreated {
+			t.Fatalf("applied Edge exists=%t, want %t", exists, wantCreated)
+		}
+	}
+	begin := func(want CreateOutcome) *EdgeCreateTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.BeginEdgeCreate([]EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 3}}, hlc.Timestamp{WallNs: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		if got := tx.Result(); !slices.Equal(got, []CreateOutcome{want}) {
+			t.Fatalf("logical Create result = %v, want %v", got, want)
+		}
+		return tx
+	}
+	now = deadline
+	begin(CreateOutcomeEndpointNotLive).Abort()
+	checkApplied(false)
+	now = start
+	stage := begin(CreateOutcomeCreatedAndLive)
+	checkApplied(true)
+	updateHead := func(vertex graphstore.Vertex[string]) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+			return rows.PutVertex(writer, gen, key.Head, vertex)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish := func(tx *EdgeCreateTransaction[string, string]) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+			return tx.StoreRows(ctx, rows, snap, writer, gen, StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true})
+		})
+	}
+	changed := head
+	changed.Expiration = start
+	updateHead(changed)
+	var refusal *tarp.OpError
+	if err := publish(stage); !errors.Is(err, graphstore.ErrGenerationChanged) || !errors.As(err, &refusal) || refusal.Outcome != tarp.NotApplied {
+		t.Fatalf("Create published from obsolete endpoint lifetime: %v", err)
+	}
+	stage.Abort()
+	checkApplied(false)
+	updateHead(head)
+	stage = begin(CreateOutcomeCreatedAndLive)
+	if err := publish(stage); err != nil {
+		t.Fatal(err)
+	}
+	graph.StoragePublished(StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true})
+	stage.Commit()
+	checkApplied(true)
+	checkRows := func(view *graphstore.ReadView, wantEdge bool, wantTail, wantHead graphstore.TopologyDegree) {
+		t.Helper()
+		for _, want := range []struct {
+			key    string
+			vertex graphstore.Vertex[string]
+			degree graphstore.TopologyDegree
+		}{{key.Tail, tail, wantTail}, {key.Head, head, wantHead}} {
+			got, found, err := rows.GetVertex(view.Snapshot, view.Generation, want.key)
+			if err != nil || !found || got != want.vertex {
+				t.Fatalf("Create changed Vertex %q: %+v/%t/%v", want.key, got, found, err)
+			}
+			degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, want.key)
+			if err != nil || degree != want.degree {
+				t.Fatalf("Vertex %q degree=%+v/%v, want %+v", want.key, degree, err, want.degree)
+			}
+		}
+		got, err := rows.OrderedEdgeAt(ctx, view.Rows(), key, now)
+		if err != nil || got.Found != wantEdge || wantEdge && got.Weight != 3 {
+			t.Fatalf("durable Create read=%+v/%v, want present=%t", got, err, wantEdge)
+		}
+	}
+	checkRows(old, false, graphstore.TopologyDegree{Out: 1}, graphstore.TopologyDegree{In: 1, Out: 1})
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		checkRows(view, true, graphstore.TopologyDegree{Out: 2}, graphstore.TopologyDegree{In: 2, Out: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A hidden resident write or unapplied physical topology is not the
+	// certified logical endpoint even if its persisted Vertex is still live.
+	graph.vertices.UpsertWithExpiration(key.Head, "pending", head.Expiration)
+	items := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 4}}
+	if tx, err := graph.BeginEdgeCreate(items, hlc.Timestamp{WallNs: 3}); !errors.Is(err, ErrStoredVertexPutPreimage) || tx != nil {
+		tx.Abort()
+		t.Fatalf("Create crossed a warm endpoint: %v/%v", tx, err)
+	}
+	graph.vertices.Detach(key.Head)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		unapplied := graphstore.EdgeKey[string]{Tail: "anchor", Head: key.Tail}
+		return putTestResetEdge(rows, writer, gen, unapplied, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 1, HLC: stamp})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if tx, err := graph.BeginEdgeCreate(items, hlc.Timestamp{WallNs: 3}); !errors.Is(err, graphstore.ErrInvalidRow) || tx != nil {
+		tx.Abort()
+		t.Fatalf("Create admitted inconsistent endpoint incidence: %v/%v", tx, err)
+	}
+	checkApplied(true)
+}
+
 func TestOmittedVertexReadsAndExactLocalStages(t *testing.T) {
 	t.Run("permanent", func(t *testing.T) { testOmittedVertexReadsAndExactLocalStages(t, false) })
 	t.Run("finite", func(t *testing.T) { testOmittedVertexReadsAndExactLocalStages(t, true) })
