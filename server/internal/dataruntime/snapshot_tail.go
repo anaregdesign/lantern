@@ -15,18 +15,20 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
 // SnapshotTailHeader is a private native-peer continuity contract. A Snapshot
-// requests "reserve" and returns a single-use token for the next full Subscribe.
+// requests a live or finite tail and returns a one-use token for Subscribe.
 // The token identifies storage, never authority: both RPC admissions are checked.
 const SnapshotTailHeader = "Lantern-Snapshot-Tail"
 
 type replicationTailMetadata struct {
 	values []string
 	header http.Header
+	finite bool
 }
 
 type replicationTailMetadataKey struct{}
@@ -74,6 +76,7 @@ type snapshotTail struct {
 	deadline     time.Time
 	requestDone  <-chan struct{}
 	local        uint64
+	finite       bool
 	origins      map[string]uint64
 	fault        <-chan struct{}
 	subscription *mutationlog.Subscription
@@ -191,7 +194,8 @@ func (s *Replication) snapshotTailRequest(ctx context.Context) (bool, replicatio
 	if err != nil || len(metadata.values) == 0 {
 		return false, metadata, err
 	}
-	if metadata.values[0] != "reserve" || metadata.header == nil {
+	metadata.finite = metadata.values[0] == rpcwire.SnapshotTailReserveFinite
+	if (!metadata.finite && metadata.values[0] != rpcwire.SnapshotTailReserveLive) || metadata.header == nil {
 		return false, metadata, connect.NewError(connect.CodeInvalidArgument, errors.New("Snapshot requires tail reservation metadata"))
 	}
 	admission, ok := peerauth.AdmissionFromContext(ctx)
@@ -216,16 +220,19 @@ func (s *Replication) snapshotTailRequest(ctx context.Context) (bool, replicatio
 }
 
 // Called inside the same graph/receipt publication cut that captures Snapshot.
-func (s *Replication) openSnapshotTail(ctx context.Context, local uint64, origins map[string]uint64, fault <-chan struct{}) (*snapshotTail, error) {
+func (s *Replication) openSnapshotTail(ctx context.Context, local uint64, origins map[string]uint64, fault <-chan struct{}, finite bool) (*snapshotTail, error) {
+	if finite {
+		origins = nil
+	}
 	if len(origins) > maxSnapshotTailOrigins {
 		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("Snapshot tail origin limit"))
 	}
 	admission, ok := peerauth.AdmissionFromContext(ctx)
-	deadline, finite := ctx.Deadline()
+	deadline, hasDeadline := ctx.Deadline()
 	if !ok {
 		return nil, snapshotTailError("open", "admission_missing", "")
 	}
-	if !finite {
+	if !hasDeadline {
 		return nil, snapshotTailError("open", "deadline_missing", "")
 	}
 	if !time.Now().Before(deadline) {
@@ -252,7 +259,7 @@ func (s *Replication) openSnapshotTail(ctx context.Context, local uint64, origin
 	m := s.snapshotTails
 	tail := &snapshotTail{manager: m, token: hex.EncodeToString(random[:]), admission: admission,
 		deadline: deadline, requestDone: ctx.Done(), local: local, origins: maps.Clone(origins), fault: fault,
-		opened: make(chan struct{}), stop: make(chan struct{}), stopped: make(chan struct{}), released: make(chan struct{})}
+		finite: finite, opened: make(chan struct{}), stop: make(chan struct{}), stopped: make(chan struct{}), released: make(chan struct{})}
 	tail.updated = make(chan struct{}, 1)
 	m.mu.Lock()
 	if m.closed || len(m.active) >= maxSnapshotTails {

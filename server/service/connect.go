@@ -184,7 +184,7 @@ func (h *lanternReplicationServiceConnect) Subscribe(ctx context.Context, req *c
 		return connect.NewError(connect.CodeInvalidArgument,
 			errors.New("full-mutation Subscribe requires binary protobuf encoding; JSON and unknown codecs are unsupported"))
 	}
-	ctx = WithReplicationTailMetadata(ctx, req.Header().Values(SnapshotTailHeader), nil)
+	ctx = WithReplicationTailMetadata(ctx, req.Header().Values(SnapshotTailHeader), stream.ResponseHeader())
 	return h.svc.Subscribe(ctx, req.Msg, replicationHeaderSender{ServerStream: stream, ctx: ctx})
 }
 

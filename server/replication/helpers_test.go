@@ -17,6 +17,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,6 +32,7 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 func snapshotScratchTestConfig(t *testing.T, maxBytes uint64) GraphSnapshotSpoolConfig {
@@ -192,6 +195,8 @@ type installerTestPeer struct {
 	snapshotTailValues    []string
 	subscribeTailMetadata [][]string
 	snapshotTailMetadata  [][]string
+	finiteTailThrough     []string
+	finiteTailCompletion  []string
 }
 
 func (p *installerTestPeer) PeerStatus(
@@ -242,7 +247,24 @@ func (p *installerTestPeer) Subscribe(
 	if gap {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped"))
 	}
-	if call > 1 {
+	finite := strings.HasPrefix(req.Header().Get(snapshotTailHeader), rpcwire.SnapshotTailFinitePrefix)
+	if finite {
+		count := len(p.subscribeMutations)
+		if p.subscribeMutation != nil {
+			count++
+		}
+		sequence := strconv.FormatUint(req.Msg.GetFromLocalSeq()-1+uint64(count), 10)
+		through, completion := p.finiteTailThrough, p.finiteTailCompletion
+		if through == nil {
+			through = []string{sequence}
+		}
+		if completion == nil {
+			completion = []string{sequence}
+		}
+		stream.ResponseHeader()[rpcwire.SnapshotTailThroughHeader] = through
+		defer func() { stream.ResponseTrailer()[rpcwire.SnapshotTailCompleteTrailer] = completion }()
+	}
+	if call > 1 && !finite {
 		for origin, next := range p.resumeFloor {
 			if req.Msg.GetFromSeqPerOrigin()[origin] < next {
 				return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: committed origin cursor was not used after Snapshot"))

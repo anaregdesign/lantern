@@ -454,7 +454,7 @@ func TestSnapshotTailClaimRejectsTerminalSubscriptionBeforeWatcherCleanup(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	claimed, err := f.replica.claimSnapshotTail(current, token, req, cursor, tail.fault)
+	claimed, err := f.replica.claimSnapshotTail(current, token, req, cursor, tail.fault, nil)
 	if err == nil || claimed != nil {
 		if claimed != nil {
 			claimed.Close()
@@ -670,7 +670,7 @@ func TestSnapshotTailOriginMetadataBoundRejectsBeforeReservation(t *testing.T) {
 	var tail *snapshotTail
 	var openErr error
 	if err := f.primary.withReplicationSnapshotCut(func() {
-		tail, openErr = f.replica.openSnapshotTail(ctx, 8, origins, f.primary.publicationFaultCh)
+		tail, openErr = f.replica.openSnapshotTail(ctx, 8, origins, f.primary.publicationFaultCh, false)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -800,7 +800,7 @@ func TestSnapshotTailDiagnosticClaimGuardsRemainFailClosed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			claimed, err := f.replica.claimSnapshotTail(current, token, req, cursor, fault)
+			claimed, err := f.replica.claimSnapshotTail(current, token, req, cursor, fault, nil)
 			if claimed != nil {
 				claimed.Close()
 				t.Fatal("invalid claim took ownership")

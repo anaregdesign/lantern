@@ -51,6 +51,7 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/snapshotedge"
 
 	"connectrpc.com/connect"
@@ -1712,8 +1713,11 @@ func (p *Pump) snapshotWithTail(ctx context.Context, addr string) (*pb.SnapshotH
 
 func (p *Pump) snapshotCapture(ctx context.Context, addr string, reserveTail bool) (*pb.SnapshotHeader, string, error) {
 	var header *pb.SnapshotHeader
-	var token string
-	err := receivePeerSnapshot(ctx, addr, p.cfg.HTTPClient, p.cfg.PeerTransport, p.cfg.NamespaceFormat, p.installer, reserveTail,
+	var token, reservation string
+	if reserveTail {
+		reservation = rpcwire.SnapshotTailReserveLive
+	}
+	err := receivePeerSnapshot(ctx, addr, p.cfg.HTTPClient, p.cfg.PeerTransport, p.cfg.NamespaceFormat, p.installer, reservation,
 		func(_ context.Context, snapshot installedPeerSnapshot) error {
 			if snapshot.searchIndexErr != nil {
 				p.cfg.Logger.Warn("replication pump: snapshot rebuilt graph but search index remains incomplete",

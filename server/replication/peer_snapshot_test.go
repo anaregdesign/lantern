@@ -69,7 +69,7 @@ func TestReceivePeerSnapshotResponseLifetime(t *testing.T) {
 			})
 			var completed bool
 			afterErr := errors.New("tail refused")
-			err := receivePeerSnapshot(t.Context(), server.URL, client, nil, "", receiver, true, func(ctx context.Context, snapshot installedPeerSnapshot) error {
+			err := receivePeerSnapshot(t.Context(), server.URL, client, nil, "", receiver, "reserve", func(ctx context.Context, snapshot installedPeerSnapshot) error {
 				completed = true
 				if admission == nil || ctx.Value(snapshotAdmissionContextKey{}) != admission || closed.Load() {
 					t.Fatal("completion lost the original open response or its admission")
@@ -77,7 +77,7 @@ func TestReceivePeerSnapshotResponseLifetime(t *testing.T) {
 				if snapshot.baseURL != server.URL || snapshot.tail != token || snapshot.Header.GetCutoffLocalSeq() != 41 || snapshot.started.IsZero() {
 					t.Fatalf("installed Snapshot = %+v", snapshot)
 				}
-				if err := receivePeerSnapshot(ctx, server.URL, client, nil, "", receiver, true, nil); connect.CodeOf(err) != connect.CodeResourceExhausted {
+				if err := receivePeerSnapshot(ctx, server.URL, client, nil, "", receiver, "reserve", nil); connect.CodeOf(err) != connect.CodeResourceExhausted {
 					t.Fatalf("receive slot released while completing native tail: %v", err)
 				}
 				return afterErr

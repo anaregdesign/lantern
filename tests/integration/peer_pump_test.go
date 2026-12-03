@@ -2957,12 +2957,18 @@ func TestPeerPump_SnapshotRetentionDuringInstall(t *testing.T) {
 // a reservation. Complete counted Snapshot framing is checked before either
 // Subscribe; the Pump test below additionally proves verified installation.
 func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
-	for _, reserve := range []bool{false, true} {
-		name := "unreserved gap"
-		if reserve {
-			name = "reserved continuity"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		reserve bool
+		finite  bool
+		empty   bool
+	}{
+		{name: "unreserved gap"},
+		{name: "reserved continuity", reserve: true},
+		{name: "finite continuity", reserve: true, finite: true},
+		{name: "finite empty", reserve: true, finite: true, empty: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			var peer *observedSnapshotPeer
@@ -2996,7 +3002,9 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 			put("seed")
 			client := graphv1connect.NewLanternReplicationServiceClient(fixture.runtimes[1].HTTPClient(), fixture.servers[0].URL)
 			request := connect.NewRequest(&pb.SnapshotRequest{NamespaceFormat: "namespaced-v1", RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1})
-			if reserve {
+			if test.finite {
+				request.Header().Set(service.SnapshotTailHeader, "reserve-finite")
+			} else if test.reserve {
 				request.Header().Set(service.SnapshotTailHeader, "reserve")
 			}
 			stream, err := client.Snapshot(ctx, request)
@@ -3014,8 +3022,8 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 				t.Fatalf("unexpected native Snapshot cut: %+v", header)
 			}
 			token := stream.ResponseHeader().Get(service.SnapshotTailHeader)
-			if (token != "") != reserve {
-				t.Fatalf("reservation metadata present=%t, requested=%t", token != "", reserve)
+			if (token != "") != test.reserve {
+				t.Fatalf("reservation metadata present=%t, requested=%t", token != "", test.reserve)
 			}
 			var hold observedSnapshotHeader
 			select {
@@ -3023,10 +3031,14 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("native source header barrier not reached", ctx.Err())
 			}
-			put("tail")
+			last := uint64(8)
+			if !test.empty {
+				put("tail")
+				last += 8
+			}
 			first, _ := fixture.firstSeq(0)
-			if first != 13 {
-				t.Fatalf("native retained first=%d, want 13", first)
+			if first != last-3 {
+				t.Fatalf("native retained first=%d, want %d", first, last-3)
 			}
 			hold.release <- nil
 			counts := &pb.SnapshotFooter{}
@@ -3060,7 +3072,10 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 			}
 			_ = stream.Close()
 			subscribe := connect.NewRequest(&pb.SubscribeRequest{NamespaceFormat: "namespaced-v1", FromLocalSeq: 9, FromSeqPerOrigin: map[string]uint64{origin: 9}, AcceptGraphMutations: true})
-			if reserve {
+			if test.finite {
+				subscribe.Msg.FromSeqPerOrigin = nil
+				subscribe.Header().Set(service.SnapshotTailHeader, "finite."+token)
+			} else if test.reserve {
 				subscribe.Header().Set(service.SnapshotTailHeader, token)
 			}
 			feed, err := client.Subscribe(ctx, subscribe)
@@ -3068,14 +3083,14 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = feed.Close() }()
-			if !reserve {
+			if !test.reserve {
 				if feed.Receive() || connect.CodeOf(feed.Err()) != connect.CodeFailedPrecondition || !strings.Contains(feed.Err().Error(), "gapped:") {
 					t.Fatalf("unreserved native Subscribe=(%v,%v), want retained gap", feed.Msg(), feed.Err())
 				}
 				t.Logf("complete Snapshot cut=8 source=16 retained_first=%d; unreserved Subscribe9 rejected", first)
 				return
 			}
-			for want := uint64(9); want <= 16; want++ {
+			for want := uint64(9); want <= last; want++ {
 				if !feed.Receive() {
 					t.Fatalf("reserved native Subscribe missing seq%d: %v", want, feed.Err())
 				}
@@ -3084,7 +3099,17 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 					t.Fatalf("reserved native mutation=%+v, want origin3 seq%d", mutation, want)
 				}
 			}
-			t.Logf("complete Snapshot cut=8 source=16 retained_first=%d; reserved Subscribe delivered9..16", first)
+			if test.finite {
+				if feed.Receive() || feed.Err() != nil {
+					t.Fatalf("finite tail after %d = %v, %v", last, feed.Msg(), feed.Err())
+				}
+				wantLast := fmt.Sprint(last)
+				if feed.ResponseHeader().Get("Lantern-Snapshot-Tail-Through") != wantLast ||
+					feed.ResponseTrailer().Get("Lantern-Snapshot-Tail-Complete") != wantLast {
+					t.Fatalf("finite range lacks exact completion at %d", last)
+				}
+			}
+			t.Logf("complete Snapshot cut=8 source=%d retained_first=%d; reserved Subscribe completed requested range", last, first)
 		})
 	}
 }

@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
+	"strconv"
+	"strings"
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/proto"
@@ -330,8 +333,17 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 		return metadataErr
 	}
 	token := ""
+	var finite *finiteSnapshotTail
 	if len(metadata.values) == 1 {
 		token = metadata.values[0]
+		if value, requested := strings.CutPrefix(token, rpcwire.SnapshotTailFinitePrefix); requested {
+			trailers, ok := stream.(interface{ ResponseTrailer() http.Header })
+			if !ok || metadata.header == nil || len(req.GetFromSeqPerOrigin()) != 0 || req.GetFromLocalSeq() == 0 {
+				return connect.NewError(connect.CodeInvalidArgument, errors.New("invalid finite Snapshot tail claim"))
+			}
+			token = value
+			finite = &finiteSnapshotTail{next: req.GetFromLocalSeq(), trailer: trailers.ResponseTrailer()}
+		}
 		decoded, err := hex.DecodeString(token)
 		if err != nil || len(decoded) != 32 || req.GetProjection() == pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY || req.GetBootstrap() {
 			return connect.NewError(connect.CodeInvalidArgument, errors.New("invalid Snapshot tail claim"))
@@ -382,7 +394,7 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 	register := func(generation <-chan struct{}) {
 		faultCh = generation
 		if token != "" {
-			tail, openErr = s.claimSnapshotTail(ctx, token, req, cursor, generation)
+			tail, openErr = s.claimSnapshotTail(ctx, token, req, cursor, generation, finite)
 			if openErr == nil {
 				subscription = tail.currentSubscription()
 				ch, cancel = subscription.Entries(), subscription.Close
@@ -445,6 +457,9 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 
 	s.metrics.OnSubscribeStarted()
 	defer s.metrics.OnSubscribeEnded()
+	if finite != nil {
+		metadata.header.Set(rpcwire.SnapshotTailThroughHeader, strconv.FormatUint(finite.through, 10))
+	}
 	// Complete an accepted idle stream's transport handshake without an event,
 	// sequence advance or synthetic checkpoint. Keep all validation above it.
 	if err := delivery.FlushHeaders(); err != nil {
@@ -456,6 +471,9 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 		if heldTailBytes != 0 {
 			tail.release(heldTailBytes)
 			heldTailBytes = 0
+		}
+		if finite != nil && finite.next > finite.through {
+			return finite.complete(ctx, tail, delivery)
 		}
 		select {
 		case <-ctx.Done():
@@ -491,6 +509,9 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 				// determines whether Snapshot is actually required.
 				s.metrics.OnSubscribeDropped("gapped")
 				return replicationStreamClosedError()
+			}
+			if finite != nil && entry.Seq != finite.next {
+				return snapshotTailError("send", "noncontiguous_local_range", "")
 			}
 			frame, err := subscribeMutationFrame(entry.Op)
 			if err != nil {
@@ -557,6 +578,9 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 				s.metrics.OnSubscribeDropped("send_failed")
 				return err
 			}
+			if finite != nil {
+				finite.next++
+			}
 		}
 	}
 }
@@ -586,7 +610,7 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 	}()
 	openTail := func(local uint64, origins map[string]uint64, fault <-chan struct{}) error {
 		var openErr error
-		tail, openErr = s.openSnapshotTail(ctx, local, origins, fault)
+		tail, openErr = s.openSnapshotTail(ctx, local, origins, fault, metadata.finite)
 		if openErr == nil {
 			metadata.header.Set(SnapshotTailHeader, tail.token)
 		}

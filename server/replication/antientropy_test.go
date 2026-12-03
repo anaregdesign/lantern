@@ -22,6 +22,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 func TestAntiEntropyUsesInjectedSnapshotInstallerAndResumes(t *testing.T) {
@@ -443,7 +444,7 @@ func TestAntiEntropySnapshotTailClaimedInSameTick(t *testing.T) {
 				case graphv1connect.LanternReplicationServiceSnapshotProcedure:
 					original.Store(owner)
 				case graphv1connect.LanternReplicationServiceSubscribeProcedure:
-					if req.Header.Get(snapshotTailHeader) == token {
+					if req.Header.Get(snapshotTailHeader) == rpcwire.SnapshotTailFinitePrefix+token {
 						claimUsedOriginal.Store(owner != nil && owner == original.Load() && CheckSnapshotAdmission(req.Context()) == nil)
 					}
 				}
@@ -460,14 +461,14 @@ func TestAntiEntropySnapshotTailClaimedInSameTick(t *testing.T) {
 			}
 			peer.mu.Lock()
 			defer peer.mu.Unlock()
-			if len(peer.snapshotTailMetadata) != 1 || len(peer.snapshotTailMetadata[0]) != 1 || peer.snapshotTailMetadata[0][0] != "reserve" {
+			if len(peer.snapshotTailMetadata) != 1 || len(peer.snapshotTailMetadata[0]) != 1 || peer.snapshotTailMetadata[0][0] != rpcwire.SnapshotTailReserveFinite {
 				t.Fatalf("Snapshot tail request = %v", peer.snapshotTailMetadata)
 			}
-			if len(peer.subscribeTailMetadata) != 2 || len(peer.subscribeTailMetadata[1]) != 1 || peer.subscribeTailMetadata[1][0] != token {
+			if len(peer.subscribeTailMetadata) != 2 || len(peer.subscribeTailMetadata[1]) != 1 || peer.subscribeTailMetadata[1][0] != rpcwire.SnapshotTailFinitePrefix+token {
 				t.Fatalf("same-tick Subscribe metadata = %v", peer.subscribeTailMetadata)
 			}
 			resume := peer.subscribeRequests[1]
-			if resume.GetFromLocalSeq() != 21 || resume.GetFromSeqPerOrigin()[key] != 8 || state.seq.Load() != 8 || installer.installCount() != 1 {
+			if resume.GetFromLocalSeq() != 21 || len(resume.GetFromSeqPerOrigin()) != 0 || state.seq.Load() != 8 || installer.installCount() != 1 {
 				t.Fatalf("tail resume=%v seq=%d installs=%d", resume, state.seq.Load(), installer.installCount())
 			}
 		})
@@ -509,7 +510,7 @@ func (s *tailVectorState) ApplyMutation(_ context.Context, mutation *pb.Mutation
 	return nil
 }
 
-func TestAntiEntropySnapshotTailDrainsForeignOriginVector(t *testing.T) {
+func TestAntiEntropySnapshotTailDrainsForeignOriginRange(t *testing.T) {
 	peerOrigin := hlc.NodeID{0x67}
 	first := hlc.NodeID{0x68}
 	second := hlc.NodeID{0x69}
@@ -556,8 +557,8 @@ func TestAntiEntropySnapshotTailDrainsForeignOriginVector(t *testing.T) {
 				if err := driver.snapshotFrom(ctx, server.URL); err != nil {
 					t.Fatalf("foreign tail catch-up: %v", err)
 				}
-				if status := peer.statusRequests(); len(status) != 1 || status[0].GetOriginScope() != nil {
-					t.Fatalf("reserved-tail catch-up requires the complete targets: %v", status)
+				if status := peer.statusRequests(); len(status) != 0 {
+					t.Fatalf("finite Snapshot tail requested an Origin vector: %v", status)
 				}
 				state.mu.Lock()
 				defer state.mu.Unlock()
@@ -571,11 +572,11 @@ func TestAntiEntropySnapshotTailDrainsForeignOriginVector(t *testing.T) {
 				}
 				peer.mu.Lock()
 				defer peer.mu.Unlock()
-				if len(peer.subscribeRequests) != 1 || len(peer.subscribeTailMetadata[0]) != 1 || peer.subscribeTailMetadata[0][0] != strings.Repeat("ef", 32) {
+				if len(peer.subscribeRequests) != 1 || len(peer.subscribeTailMetadata[0]) != 1 || peer.subscribeTailMetadata[0][0] != rpcwire.SnapshotTailFinitePrefix+strings.Repeat("ef", 32) {
 					t.Fatalf("foreign tail claim metadata = %v", peer.subscribeTailMetadata)
 				}
 				request := peer.subscribeRequests[0]
-				if request.GetFromLocalSeq() != 21 || request.GetFromSeqPerOrigin()[firstKey] != 8 || request.GetFromSeqPerOrigin()[secondKey] != 5 {
+				if request.GetFromLocalSeq() != 21 || len(request.GetFromSeqPerOrigin()) != 0 {
 					t.Fatalf("foreign tail claim cursor = %v", request)
 				}
 			})
@@ -583,52 +584,36 @@ func TestAntiEntropySnapshotTailDrainsForeignOriginVector(t *testing.T) {
 	}
 }
 
-func TestAntiEntropySnapshotTailRejectsMalformedTargetVector(t *testing.T) {
-	origin := hlc.NodeID{0x6a}
-	foreign := hlc.NodeID{0x6b}
-	for _, tc := range []struct {
-		name string
-		rows []*pb.OriginState
+func TestAntiEntropySnapshotTailRequiresExplicitExactCompletion(t *testing.T) {
+	foreign := hlc.NodeID{0x6d}
+	for _, test := range []struct {
+		name       string
+		through    []string
+		completion []string
+		wantSeq    uint64
 	}{
-		{"short", []*pb.OriginState{{Origin: []byte{1}, LastSeq: 1}}},
-		{"zero_origin", []*pb.OriginState{{Origin: make([]byte, 16), LastSeq: 1}}},
-		{"zero_seq", []*pb.OriginState{{Origin: foreign[:], LastSeq: 0}}},
-		{"duplicate", []*pb.OriginState{{Origin: foreign[:], LastSeq: 1}, {Origin: origin[:], LastSeq: 4}, {Origin: foreign[:], LastSeq: 2}}},
+		{name: "missing range", through: []string{}, wantSeq: 7},
+		{name: "ambiguous range", through: []string{"21", "21"}, wantSeq: 7},
+		{name: "invalid range", through: []string{"4999"}, wantSeq: 7},
+		{name: "extra frame", through: []string{"20"}, wantSeq: 7},
+		{name: "short range", through: []string{"22"}, completion: []string{"22"}, wantSeq: 8},
+		{name: "missing completion", completion: []string{}, wantSeq: 8},
+		{name: "wrong completion", completion: []string{"20"}, wantSeq: 8},
+		{name: "duplicate completion", completion: []string{"21", "21"}, wantSeq: 8},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			peer := &installerTestPeer{selfOrigin: origin, extraOrigins: tc.rows, requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
-			server := startInstallerTestPeer(t, peer)
-			state := &tailVectorState{seqs: make(map[hlc.NodeID]uint64)}
-			driver := NewAntiEntropy(AntiEntropyConfig{HTTPClient: defaultH2CClient()}, state, state, NewGraphOnlySnapshotInstaller(state, nil))
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			if err := driver.catchUpSnapshotTail(ctx, server.URL, server.URL, snapshotResumeCursor{}, strings.Repeat("ab", 32)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-				t.Fatalf("malformed vector = %v", err)
+		t.Run(test.name, func(t *testing.T) {
+			peer := &installerTestPeer{
+				finiteTailThrough: test.through, finiteTailCompletion: test.completion,
+				subscribeMutation: &pb.Mutation{Origin: foreign[:], Seq: 8},
 			}
-			subscribes, _ := peer.requests()
-			if len(subscribes) != 0 || len(state.applied) != 0 {
-				t.Fatal("malformed target vector opened or applied a tail")
+			server := startInstallerTestPeer(t, peer)
+			state := &tailVectorState{seqs: map[hlc.NodeID]uint64{foreign: 7}}
+			driver := NewAntiEntropy(AntiEntropyConfig{HTTPClient: defaultH2CClient()}, state, state, NewGraphOnlySnapshotInstaller(state, nil))
+			err := driver.catchUpSnapshotTail(t.Context(), server.URL, 21, strings.Repeat("ab", 32))
+			if connect.CodeOf(err) != connect.CodeFailedPrecondition || state.LocalSeq(foreign) != test.wantSeq {
+				t.Fatalf("tail = %v, frontier = %d, want %d", err, state.LocalSeq(foreign), test.wantSeq)
 			}
 		})
-	}
-}
-
-func TestAntiEntropySnapshotTailRequiresCompleteTargetVector(t *testing.T) {
-	peerOrigin := hlc.NodeID{0x6c}
-	foreign := hlc.NodeID{0x6d}
-	peer := &installerTestPeer{
-		selfOrigin: peerOrigin, requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
-		extraOrigins:      []*pb.OriginState{{Origin: foreign[:], LastSeq: 9}},
-		subscribeMutation: &pb.Mutation{Origin: foreign[:], Seq: 8},
-	}
-	server := startInstallerTestPeer(t, peer)
-	state := &tailVectorState{seqs: map[hlc.NodeID]uint64{foreign: 7}}
-	driver := NewAntiEntropy(AntiEntropyConfig{HTTPClient: defaultH2CClient()}, state, state, NewGraphOnlySnapshotInstaller(state, nil))
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	err := driver.catchUpSnapshotTail(ctx, server.URL, server.URL, snapshotResumeCursor{origins: map[string]uint64{hex.EncodeToString(foreign[:]): 8}}, strings.Repeat("ab", 32))
-	if connect.CodeOf(err) != connect.CodeFailedPrecondition || state.LocalSeq(foreign) != 8 {
-		t.Fatalf("partial tail = %v frontier=%d", err, state.LocalSeq(foreign))
 	}
 }
 
