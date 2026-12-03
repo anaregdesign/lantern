@@ -13,6 +13,28 @@ func (c *GraphCache[S, T]) residentEdgeFloorsLocked(key EdgeKey[S]) graphstore.E
 	return graphstore.EdgeCausalFloors{Barrier: c.edgeCausalBarriers[key], Tombstone: tombstone.floor()}
 }
 
+func (c *GraphCache[S, T]) hasEdgeFloorReplayLocked() bool {
+	return c.storage != nil && c.storage.edgeFloorReplay != nil
+}
+
+// The replay owns the current bucket and the scratch owns its D3/D4.
+// Keep this preimage local to the affected key and use it for both the
+// causal decision and the corresponding scratch replacement.
+func (c *GraphCache[S, T]) replayedEdgePreimageLocked(key EdgeKey[S]) (edgeCausalPreimage, error) {
+	if err := c.StorageError(); err != nil {
+		return edgeCausalPreimage{}, err
+	}
+	floors, err := c.storage.edgeFloorReplay.Floors(context.Background(), graphstore.EdgeKey[S](key))
+	if err != nil {
+		return edgeCausalPreimage{}, c.storage.fence(err)
+	}
+	header, present := c.appliedEdgeBucketHeaderLocked(key)
+	return edgeCausalPreimage{
+		header: header, present: present, barrier: floors.Barrier,
+		tombstone: tombstoneEntry{ts: floors.Tombstone.HLC, expiration: floors.Tombstone.Expiration},
+	}, nil
+}
+
 func (c *GraphCache[S, T]) storeReplayedEdgeFloorsLocked(key EdgeKey[S], before, after graphstore.EdgeCausalFloors) bool {
 	if c.storage == nil || c.storage.edgeFloorReplay == nil {
 		return true

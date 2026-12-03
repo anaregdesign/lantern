@@ -84,6 +84,9 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	if replay == nil {
 		t.Fatal("dense replay did not acquire a certified Edge scratch")
 	}
+	delete(graph.edgeCausalBarriers, key("delete"))
+	delete(graph.edgeCausalBarriers, key("unrelated"))
+	graph.edgeTombstoneDeadlines.remove(key("barrier"))
 	graph.ApplySnapshotEdgeTombstoneHLC(key("delete").Tail, "delete", stamp(4), later)
 	if !graph.ApplyEdgeCausalBarrierHLC(key("barrier").Tail, "barrier", stamp(3)) || graph.StorageError() != nil {
 		t.Fatalf("could not replay Edge barrier: %v", graph.StorageError())
@@ -159,5 +162,139 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	if got, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), key("barrier")); got.Barrier != (hlc.Timestamp{}) ||
 		!got.Tombstone.Expiration.Equal(later) || got.Tombstone.HLC != oldD4.HLC || err != nil {
 		t.Fatalf("retry changed the old selected pin: %+v/%v", got, err)
+	}
+}
+
+func TestDenseGraphOnlyReplaySingleEdgeEffectsUseScratch(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall} }
+	now := time.Now().UTC()
+	elapsed := graphstore.Floor{HLC: stamp(9), Expiration: now.Add(time.Minute)}
+	retained := graphstore.Floor{HLC: stamp(3), Expiration: now.Add(time.Hour)}
+	source := ContribID{1}
+	cases := []struct {
+		head      string
+		watermark hlc.Timestamp
+		tombstone graphstore.Floor
+	}{
+		{"put", stamp(1), retained},
+		{"born expired", stamp(1), retained},
+		{"equal delete", stamp(1), retained},
+		{"elapsed higher delete", stamp(1), elapsed},
+		{"last source", stamp(6), retained},
+	}
+	key := func(head string) graphstore.EdgeKey[string] {
+		return graphstore.EdgeKey[string]{Tail: "tail", Head: head}
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if err := rows.PutVertex(w, gen, "tail", graphstore.Vertex[string]{}); err != nil {
+			return err
+		}
+		for _, tc := range cases {
+			edge := key(tc.head)
+			if err := errors.Join(
+				rows.PutVertex(w, gen, edge.Head, graphstore.Vertex[string]{}),
+				rows.PutEdge(w, gen, edge, graphstore.Edge{HLC: tc.watermark}),
+				rows.ReplaceSource(w, gen, edge, graphstore.SourceID{ContribID: source}, nil, &graphstore.Source{HLC: stamp(7), Weight: 3}),
+				rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: edge.Tail, Head: edge.Head},
+					graphstore.Floor{HLC: stamp(2)}),
+				rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: edge.Tail, Head: edge.Head}, tc.tombstone),
+			); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorage(ctx, rows, view) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.BeginStorageGraphSnapshotReplay(ctx); err != nil {
+		t.Fatal(err)
+	}
+	replay := graph.storage.edgeFloorReplay
+	graph.edgeCausalBarriers = nil
+	graph.edgeTombstoneDeadlines = indexedCausalDeadlineHeap[EdgeKey[string], hlc.Timestamp]{}
+	now = elapsed.Expiration.Add(time.Second)
+	if !graph.PutEdgeWithExpirationHLC("tail", "put", 5, time.Time{}, stamp(5)) {
+		t.Fatalf("live replay Put = %v", graph.StorageError())
+	}
+	outcomes := graph.PutEdgesWithExpirationHLCOutcomes([]EdgeItem[string]{
+		{Tail: "tail", Head: "born expired", Expiration: now, NoEndpointCreation: true},
+	}, stamp(5))
+	if len(outcomes) != 1 || outcomes[0] != PutOutcomeExpired {
+		t.Fatalf("protected replay Put = %v", outcomes)
+	}
+	shorter := retained
+	shorter.Expiration = now.Add(10 * time.Minute)
+	graph.ApplySnapshotEdgeTombstoneHLC("tail", "equal delete", retained.HLC, shorter.Expiration)
+	graph.ApplySnapshotEdgeTombstoneHLC("tail", "equal delete", retained.HLC, retained.Expiration)
+	graph.ApplySnapshotEdgeTombstoneHLC("tail", "elapsed higher delete", stamp(5), retained.Expiration)
+	if err := graph.ApplySnapshotEdgeContributionTombstoneHLC(EdgeContributionKey[string]{
+		Tail: "tail", Head: "last source", ContribID: source,
+	}, stamp(8), retained.Expiration); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.StorageError(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		head string
+		want graphstore.EdgeCausalFloors
+	}{
+		{"put", graphstore.EdgeCausalFloors{}},
+		{"born expired", graphstore.EdgeCausalFloors{Barrier: stamp(5)}},
+		{"equal delete", graphstore.EdgeCausalFloors{Tombstone: shorter}},
+		{"elapsed higher delete", graphstore.EdgeCausalFloors{Tombstone: elapsed}},
+		{"last source", graphstore.EdgeCausalFloors{Barrier: stamp(6), Tombstone: retained}},
+	} {
+		if got, err := replay.Floors(ctx, key(tc.head)); err != nil || got != tc.want {
+			t.Fatalf("%s scratch floor = %+v/%v, want %+v", tc.head, got, err, tc.want)
+		}
+	}
+	if graph.edges.bucket("tail", "last source") != nil {
+		t.Fatal("the exact C2 did not retire the last Source")
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if _, err := graph.WriteGraphOnlyReplayStorageGeneration(ctx, rows, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+		floors, err := rows.Recovery(staged).EdgeCausalFloors(ctx, key("elapsed higher delete"))
+		if err != nil || floors != (graphstore.EdgeCausalFloors{}) {
+			t.Fatalf("normalized hidden image kept the elapsed D4: %+v/%v", floors, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := edgeBucketHeader(graph.edges.bucket("tail", "put"))
+	replay.Close()
+	if graph.PutEdgeWithExpirationHLC("tail", "put", 13, time.Time{}, stamp(10)) ||
+		!errors.Is(graph.StorageError(), graphstore.ErrGenerationClosed) ||
+		edgeBucketHeader(graph.edges.bucket("tail", "put")) != before {
+		t.Fatal("replay continued through the resident projection after losing its scratch")
 	}
 }

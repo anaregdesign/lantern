@@ -48,7 +48,10 @@ func (c *GraphCache[S, T]) planStagedEdgeAddLocked(
 
 	for i, item := range items {
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
-		floors, ownsFloors := c.edgeWritePreimageLocked(key, owner)
+		floors, ownsFloors, err := c.edgeWritePreimageLocked(key, owner)
+		if err != nil {
+			return nil, nil, err
+		}
 		var state causalState
 		if ownsFloors {
 			state = floors.state()

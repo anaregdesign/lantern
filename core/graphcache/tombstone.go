@@ -120,7 +120,7 @@ func (c *GraphCache[S, T]) ApplySnapshotEdgeTombstoneHLC(tail, head S, ts hlc.Ti
 	if !time.Now().Before(expiration) {
 		return
 	}
-	c.DeleteEdgesHLC([]EdgeKey[S]{{Tail: tail, Head: head}}, ts, expiration)
+	c.DeleteEdgeHLC(tail, head, ts, expiration)
 }
 
 // DeleteVertexHLC removes the vertex and stamps a tombstone so a late
@@ -267,10 +267,19 @@ func (c *GraphCache[S, T]) DeleteEdgeHLC(tail, head S, ts hlc.Timestamp, expirat
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.applicationTime()
+	key := EdgeKey[S]{Tail: tail, Head: head}
+	if c.hasEdgeFloorReplayLocked() {
+		before, err := c.replayedEdgePreimageLocked(key)
+		if err != nil || before.state().transition(deleteWrite, ts, now) != installDelete {
+			return false
+		}
+		existed, _ := c.applyOwnedEdgeDeleteLocked(key, before, ts, expiration, now, nil)
+		return existed
+	}
 	if !c.edgeWriteAllowedLockedAt(deleteWrite, tail, head, ts, now) {
 		return false
 	}
-	existed, _ := c.applyEdgeDeleteLocked(EdgeKey[S]{Tail: tail, Head: head}, ts, expiration, now, nil)
+	existed, _, _ := c.applyEdgeDeleteLocked(key, ts, expiration, now, nil)
 	return existed
 }
 
@@ -352,7 +361,10 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(ctx context.Context, keys []EdgeKey[S]
 		outcomes = make(DeleteOutcomes, len(keys))
 	}
 	for i, k := range accepted {
-		existed, removed := c.applyEdgeDeleteLocked(k, ts, expiration, now, removals)
+		existed, removed, err := c.applyEdgeDeleteLocked(k, ts, expiration, now, removals)
+		if err != nil {
+			return n, outcomes, err
+		}
 		if removed && removals != nil {
 			removals.record(k)
 		}
@@ -366,19 +378,15 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(ctx context.Context, keys []EdgeKey[S]
 	return n, outcomes, nil
 }
 
-func (c *GraphCache[S, T]) applyEdgeDeleteLocked(key EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time, owner *AppliedEdgeRemovals[S]) (existed, removed bool) {
+func (c *GraphCache[S, T]) applyEdgeDeleteLocked(key EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time, owner *AppliedEdgeRemovals[S]) (existed, removed bool, err error) {
+	if before, owned, err := c.edgeWritePreimageLocked(key, owner); err != nil {
+		return false, false, err
+	} else if owned {
+		existed, removed = c.applyOwnedEdgeDeleteLocked(key, before, ts, expiration, now, owner)
+		return existed, removed, c.StorageError()
+	}
 	tail, head := key.Tail, key.Head
 	bucket := c.edges.bucket(tail, head)
-	if before, owned := c.edgeWritePreimageLocked(key, owner); owned {
-		removed = c.resetEdgeDeleteBucketLocked(key, bucket, ts, now)
-		if removed {
-			bucket = nil
-		}
-		after := before.afterDelete(bucket, ts, expiration)
-		c.applyEdgeCausalOverlayLocked(key, edgeCausalOverlay{before: before, after: after})
-		c.recordAppliedEdgeCausalEditLocked(key, owner, after)
-		return before.present, removed
-	}
 	c.setEdgeTombstoneLocked(tail, head, ts, expiration)
 	if bucket != nil {
 		before := c.edgeHasCausalStateLocked(key)
@@ -388,7 +396,21 @@ func (c *GraphCache[S, T]) applyEdgeDeleteLocked(key EdgeKey[S], ts hlc.Timestam
 	if barrier, ok := c.edgeCausalBarriers[key]; ok && !ts.Less(barrier) {
 		c.clearEdgeCausalBarrierLocked(tail, head)
 	}
-	return bucket != nil, removed
+	return bucket != nil, removed, nil
+}
+
+func (c *GraphCache[S, T]) applyOwnedEdgeDeleteLocked(key EdgeKey[S], before edgeCausalPreimage, ts hlc.Timestamp,
+	expiration, now time.Time, owner *AppliedEdgeRemovals[S],
+) (existed, removed bool) {
+	bucket := c.edges.bucket(key.Tail, key.Head)
+	removed = c.resetEdgeDeleteBucketLocked(key, bucket, ts, now)
+	if removed {
+		bucket = nil
+	}
+	after := before.afterDelete(bucket, ts, expiration)
+	c.applyEdgeCausalOverlayLocked(key, edgeCausalOverlay{before: before, after: after})
+	c.recordAppliedEdgeCausalEditLocked(key, owner, after)
+	return before.present, removed
 }
 
 func (c *GraphCache[S, T]) resetEdgeDeleteBucketLocked(key EdgeKey[S], bucket *weight, ts hlc.Timestamp, now time.Time) bool {

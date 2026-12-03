@@ -814,7 +814,10 @@ func (c *GraphCache[S, T]) deleteEdges(ctx context.Context, keys []EdgeKey[S], w
 		outcomes = make(DeleteOutcomes, len(keys))
 	}
 	for i, k := range keys {
-		before, ownsFloors := c.edgeWritePreimageLocked(k, removals)
+		before, ownsFloors, err := c.edgeWritePreimageLocked(k, removals)
+		if err != nil {
+			return n, outcomes, err
+		}
 		var deleted bool
 		if ownsFloors {
 			deleted = c.removeEdgeBucketLocked(k.Tail, k.Head) != nil
@@ -1280,7 +1283,10 @@ func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S],
 	}
 	for i, it := range items {
 		key := EdgeKey[S]{Tail: it.Tail, Head: it.Head}
-		before, ownsFloors := c.edgeWritePreimageLocked(key, owner)
+		before, ownsFloors, err := c.edgeWritePreimageLocked(key, owner)
+		if err != nil {
+			return err
+		}
 		var state causalState
 		if ownsFloors {
 			state = before.state()

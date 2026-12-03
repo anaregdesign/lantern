@@ -80,19 +80,23 @@ func (r AppliedEdgeRemovals[S]) settledPreimage(key EdgeKey[S]) (edgeCausalPreim
 // The admitted postimage of a prior slot is the next slot's predecessor.
 // An uncertified standalone storage binding still takes its applied before
 // image from the current projection, before the write changes the bucket.
-func (c *GraphCache[S, T]) edgeWritePreimageLocked(key EdgeKey[S], owner *AppliedEdgeRemovals[S]) (edgeCausalPreimage, bool) {
+func (c *GraphCache[S, T]) edgeWritePreimageLocked(key EdgeKey[S], owner *AppliedEdgeRemovals[S]) (edgeCausalPreimage, bool, error) {
+	if c.hasEdgeFloorReplayLocked() {
+		before, err := c.replayedEdgePreimageLocked(key)
+		return before, true, err
+	}
 	if owner == nil || owner.causal == nil {
-		return edgeCausalPreimage{}, false
+		return edgeCausalPreimage{}, false, nil
 	}
 	edit := owner.causal[key]
 	if edit.applied {
-		return edit.after, true
+		return edit.after, true, nil
 	}
 	if edit.settled {
-		return edit.before, true
+		return edit.before, true, nil
 	}
 	header, present := c.appliedEdgeBucketHeaderLocked(key)
-	return c.appliedEdgeCausalPreimageLocked(key, header, present), true
+	return c.appliedEdgeCausalPreimageLocked(key, header, present), true, nil
 }
 
 // Admission uses the committed per-key cut plus the preceding accepted

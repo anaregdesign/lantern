@@ -88,6 +88,16 @@ func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[
 	if !found {
 		return false
 	}
+	edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
+	replaying := c.hasEdgeFloorReplayLocked()
+	var replayBefore edgeCausalPreimage
+	if replaying {
+		var err error
+		replayBefore, err = c.replayedEdgePreimageLocked(edge)
+		if err != nil || !replayBefore.present {
+			return false
+		}
+	}
 	c.edges.mu.Lock()
 	bucket := c.edges.tf[tailID].get(headID)
 	if bucket == nil {
@@ -96,17 +106,18 @@ func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[
 	}
 	existed, empty := bucket.removeContributionAt(key.ContribID, now, c.edges.edgeReader(key.Tail, key.Head).load)
 	var retirement edgeCausalOverlay
-	edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
 	if empty {
-		header := edgeBucketHeader(bucket)
-		if owner != nil && owner.edgeFloorsPending {
+		switch {
+		case replaying:
+			retirement = replayBefore.retireBucket()
+		case owner != nil && owner.edgeFloorsPending:
 			physical := owner.edgeBefore[edge]
 			before := physical
-			before.present, before.header = true, header
+			before.present, before.header = true, edgeBucketHeader(bucket)
 			retirement = before.retireBucket()
 			c.storage.installContributionEdgeRetirementLocked(edge, physical, retirement.after, now)
-		} else {
-			retirement = c.appliedEdgeCausalPreimageLocked(edge, header, true).retireBucket()
+		default:
+			retirement = c.appliedEdgeCausalPreimageLocked(edge, edgeBucketHeader(bucket), true).retireBucket()
 		}
 		c.edges.deleteLocked(tailID, headID)
 	}

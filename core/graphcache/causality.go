@@ -1,7 +1,6 @@
 package graphcache
 
 import (
-	"context"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -185,7 +184,10 @@ func (c *GraphCache[S, T]) putEdgeWithExpirationHLC(tail, head S, w float32, exp
 func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp, now time.Time, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S], removals *AppliedEdgeRemovals[S]) PutOutcome {
 	tail, head := item.Tail, item.Head
 	key := EdgeKey[S]{Tail: tail, Head: head}
-	before, ownsFloors := c.edgeWritePreimageLocked(key, removals)
+	before, ownsFloors, err := c.edgeWritePreimageLocked(key, removals)
+	if err != nil {
+		return PutOutcomeSuperseded
+	}
 	var state causalState
 	if ownsFloors {
 		state = before.state()
@@ -212,7 +214,7 @@ func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp
 			if ts != (hlc.Timestamp{}) && !ts.Less(after.barrier) {
 				after.barrier = ts
 			}
-			if c.resetEdgeBarrierBucketLocked(tail, head, ts, now) {
+			if c.resetEdgeBarrierBucketLocked(tail, head, ts, now) && removals != nil {
 				removals.record(key)
 			}
 		} else if c.applyEdgeCausalBarrierLocked(tail, head, ts, now) && removals != nil {
@@ -238,13 +240,8 @@ func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp
 func (c *GraphCache[S, T]) ApplyEdgeCausalBarrierHLC(tail, head S, ts hlc.Timestamp) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.applicationTime()
-	if c.edgeCausalStateLocked(tail, head).transition(barrierWrite, ts, now) != installBarrier {
-		return false
-	}
-	c.applyEdgeCausalBarrierLocked(tail, head, ts, now)
-	c.clearEdgeTombstoneLocked(tail, head)
-	return true
+	item := EdgeItem[S]{Tail: tail, Head: head, CausalBarrier: true}
+	return c.applyEdgePutLocked(item, ts, c.applicationTime(), nil, nil, nil) == PutOutcomeExpired
 }
 
 func (c *GraphCache[S, T]) applyEdgeCausalBarrierLocked(tail, head S, ts hlc.Timestamp, now time.Time) (removed bool) {
@@ -384,19 +381,15 @@ func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedClockLocked(key S, re
 
 func (c *GraphCache[S, T]) edgeCausalStateLocked(tail, head S) causalState {
 	key := EdgeKey[S]{Tail: tail, Head: head}
+	if c.hasEdgeFloorReplayLocked() {
+		before, err := c.replayedEdgePreimageLocked(key)
+		if err != nil {
+			return causalState{unavailable: true}
+		}
+		return before.state()
+	}
 	stamp, present := c.edges.lastPutHLC(tail, head)
 	floors := c.residentEdgeFloorsLocked(key)
-	if c.storage != nil && c.storage.edgeFloorReplay != nil {
-		if c.StorageError() != nil {
-			return causalState{unavailable: true}
-		}
-		var err error
-		floors, err = c.storage.edgeFloorReplay.Floors(context.Background(), graphstore.EdgeKey[S](key))
-		if err != nil {
-			_ = c.storage.fence(err)
-			return causalState{unavailable: true}
-		}
-	}
 	return causalState{watermark: stamp, hasWatermark: present, barrier: floors.Barrier,
 		tombstone: tombstoneEntry{ts: floors.Tombstone.HLC, expiration: floors.Tombstone.Expiration}}
 }
