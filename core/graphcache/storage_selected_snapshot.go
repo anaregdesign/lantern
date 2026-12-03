@@ -320,6 +320,9 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 		c.storage.settledEdgeHeaderLineage = s.candidate.storage.settledEdgeHeaderLineage
 		c.storage.unprojectedEdgeCount = s.candidate.storage.unprojectedEdgeCount
 	}
+	if s.replayVertices != nil && s.replayVertices.durableEdgeBase {
+		c.storage.settledEdgeHeaderLineage = view.Lineage()
+	}
 	completed = true
 	return nil
 }

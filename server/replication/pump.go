@@ -120,6 +120,12 @@ type SnapshotGraphCounts struct {
 	EdgeContributionTombstones uint64
 }
 
+func (c SnapshotGraphCounts) edgesOnlyFloors() bool {
+	return (c.EdgeCausalBarriers != 0 || c.EdgeTombstones != 0) &&
+		c.Vertices == 0 && c.Edges == 0 && c.VertexCausalBarriers == 0 &&
+		c.VertexTombstones == 0 && c.EdgeContributionTombstones == 0
+}
+
 // SnapshotInstallResult is returned only after a complete verified install.
 // Header is an owned clone, safe to retain for same-responder resume after the
 // transport advances or closes.
@@ -257,6 +263,15 @@ type snapshotInstallGuard interface {
 }
 
 type snapshotReplayKey struct{}
+
+type snapshotEdgeFloorsOnlyKey struct{}
+
+// SnapshotReplayEdgeFloorsOnly reports the scope verified while capturing a
+// sealed GraphOnly replay spool. The marker is private to the installer.
+func SnapshotReplayEdgeFloorsOnly(ctx context.Context) bool {
+	only, _ := ctx.Value(snapshotEdgeFloorsOnlyKey{}).(bool)
+	return only
+}
 
 // SnapshotReplayStarted reports whether this installer has attempted any live
 // graph or origin change. Only the native graph installer creates the marker.

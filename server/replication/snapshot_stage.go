@@ -116,6 +116,9 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 		}
 	}
 	diagnostic.enter("live_begin")
+	if capture.Graph.edgesOnlyFloors() {
+		ctx = context.WithValue(ctx, snapshotEdgeFloorsOnlyKey{}, true)
+	}
 	return i.replaySnapshot(ctx, stage, true, nil, nil, diagnostic)
 }
 

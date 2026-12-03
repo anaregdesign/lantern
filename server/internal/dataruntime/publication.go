@@ -324,7 +324,11 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 	}
 	if initial == nil && s.runtime != nil && s.runtime.tarp != nil {
-		if err := s.runtime.graph.BeginStorageGraphSnapshotReplay(ctx); err != nil {
+		beginReplay := s.runtime.graph.BeginStorageGraphSnapshotReplay
+		if replication.SnapshotReplayEdgeFloorsOnly(ctx) {
+			beginReplay = s.runtime.graph.BeginStorageGraphSnapshotFloorReplay
+		}
+		if err := beginReplay(ctx); err != nil {
 			gate.Unlock()
 			s.snapshotReadCutMu.Unlock()
 			s.snapshotInstallMu.Unlock()

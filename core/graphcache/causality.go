@@ -243,6 +243,10 @@ func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp
 func (c *GraphCache[S, T]) ApplyEdgeCausalBarrierHLC(tail, head S, ts hlc.Timestamp) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.hasEdgeFloorReplayLocked() && c.storage.edgeFloorReplayStats.durableBase {
+		accepted, _ := c.editDurableReplayEdgeFloorLocked(EdgeKey[S]{Tail: tail, Head: head}, ts, time.Time{}, c.applicationTime(), barrierWrite)
+		return accepted
+	}
 	item := EdgeItem[S]{Tail: tail, Head: head, CausalBarrier: true}
 	return c.applyEdgePutLocked(item, ts, c.applicationTime(), nil, nil, nil) == PutOutcomeExpired
 }

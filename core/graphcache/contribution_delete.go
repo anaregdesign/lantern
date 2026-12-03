@@ -171,6 +171,9 @@ func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(keys) != 0 {
+		if c.hasEdgeFloorReplayLocked() && c.storage.edgeFloorReplayStats.durableBase {
+			return nil, nil, graphstore.ErrGenerationChanged
+		}
 		if err := c.checkEdgeFloorProducerLocked(capture); err != nil {
 			return nil, nil, err
 		}

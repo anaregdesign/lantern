@@ -522,3 +522,184 @@ func TestGraphOnlyReplayExportRefusesMissingEdgeWithoutRetirement(t *testing.T) 
 		t.Fatal(err)
 	}
 }
+
+func TestGraphOnlyDurableEdgeFloorReplayOwnsExactSourceSuffix(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	now := at
+	expiry, deadline := at.Add(time.Minute), at.Add(time.Hour)
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	key := func(head string) EdgeKey[string] { return EdgeKey[string]{Tail: "tail", Head: head} }
+	edited, removed, untouched, aging := key("edited"), key("removed"), key("untouched"), key("aging")
+	keepID, elapsedID := graphstore.SourceID{ContribID: ContribID{1}}, graphstore.SourceID{ContribID: ContribID{2}}
+	initial := graphstore.Edge{HLC: stamp(1), LastOrdinal: 17}
+	kept := graphstore.Source{HLC: stamp(8), Weight: 11}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, vertex := range []string{edited.Tail, edited.Head, removed.Head, untouched.Head, aging.Head} {
+			if err := rows.PutVertex(w, gen, vertex, graphstore.Vertex[string]{Value: vertex}); err != nil {
+				return err
+			}
+		}
+		for _, edge := range []EdgeKey[string]{edited, removed, untouched, aging} {
+			if err := rows.PutEdge(w, gen, edge, initial); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			rows.ReplaceSource(w, gen, edited, graphstore.SourceID{ContribID: ContribID{3}}, nil, &graphstore.Source{HLC: stamp(5), Weight: 7}),
+			rows.ReplaceSource(w, gen, edited, elapsedID, nil, &graphstore.Source{HLC: stamp(9), Weight: 9, Expiration: expiry}),
+			rows.ReplaceSource(w, gen, edited, graphstore.SourceID{Ordinal: 12}, nil, &graphstore.Source{HLC: stamp(10), Weight: 19}),
+			rows.ReplaceSource(w, gen, edited, keepID, nil, &kept),
+			rows.ReplaceSource(w, gen, removed, keepID, nil, &graphstore.Source{HLC: stamp(4), Weight: 4}),
+			rows.ReplaceSource(w, gen, untouched, keepID, nil, &graphstore.Source{HLC: stamp(6), Weight: 13}),
+			rows.ReplaceSource(w, gen, aging, elapsedID, nil, &graphstore.Source{HLC: stamp(6), Weight: 15, Expiration: expiry}),
+			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return now }
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	if err := graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	prepareTestUnprojectedEdges(t, graph, old, edited, removed, untouched, aging)
+	if err := graph.BeginStorageGraphSnapshotReplay(ctx); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("unqualified mutable replay = %v", err)
+	}
+	if err := graph.BeginStorageGraphSnapshotFloorReplay(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if graph.AddEdgeWithExpirationContribHLC(untouched.Tail, untouched.Head, 99, time.Time{}, ContribID{4}, stamp(11)) {
+		t.Fatal("floor-only replay accepted an Add")
+	}
+	c2 := EdgeContributionKey[string]{Tail: untouched.Tail, Head: untouched.Head, ContribID: keepID.ContribID}
+	if err := graph.ApplySnapshotEdgeContributionTombstoneHLC(c2, stamp(11), deadline); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("floor-only replay accepted a Contribution D4: %v", err)
+	}
+	if !graph.ApplyEdgeCausalBarrierHLC(edited.Tail, edited.Head, stamp(5)) ||
+		!graph.ApplyEdgeCausalBarrierHLC(removed.Tail, removed.Head, stamp(5)) {
+		t.Fatalf("could not apply the Edge barriers: %v", graph.StorageError())
+	}
+	now = expiry
+	graph.ApplySnapshotEdgeTombstoneHLC(edited.Tail, edited.Head, stamp(6), deadline)
+	if err := graph.StorageError(); err != nil {
+		t.Fatal(err)
+	}
+	if graph.edges.count() != 1 || graph.storage.unprojectedEdgeCount != 2 {
+		t.Fatalf("edited Edge partition = %d projected, %d durable", graph.edges.count(), graph.storage.unprojectedEdgeCount)
+	}
+	bucket := graph.edges.bucket(edited.Tail, edited.Head)
+	if !bucket.cold || bucket.values != nil || bucket.fold.Count != 1 {
+		t.Fatal("repeated floor hydrated the retained Source suffix")
+	}
+	export := func() *graphstore.Generation {
+		t.Helper()
+		target, err := db.BeginGeneration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(target.Abort)
+		if sampled, err := graph.WriteGraphOnlyReplayStorageGeneration(ctx, rows, target); err != nil || !sampled.Equal(now) {
+			t.Fatalf("floor-only export = %v/%v", sampled, err)
+		}
+		if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return target
+	}
+	tampered := export()
+	if err := tampered.Apply(func(gen uint64, w graphstore.Writer) error {
+		wrong := kept
+		wrong.Weight++
+		return rows.ReplaceSource(w, gen, edited, keepID, &kept, &wrong)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, tampered, now); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("same-count Source substitution = %v", err)
+	}
+	tampered.Abort()
+	target := export()
+	projection, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := graph.AppliedTombstoneWitnesses()
+	begin := func() *SelectedStorageRebuild[string, string] {
+		t.Helper()
+		stage, err := projection.Begin(graph, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(stage.Abort)
+		return stage
+	}
+	stage := begin()
+	refused := errors.New("test: refuse scoped replay")
+	view, _, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx,
+		func(_, _ uint64, _ *tarp.Snapshot) error { return refused }, previous)
+	stage.Abort()
+	if view != nil || selected || !errors.Is(err, refused) || graph.storage.unprojectedEdgeCount != 2 {
+		t.Fatalf("refused scoped replay changed ownership: %v/%t/%v", view, selected, err)
+	}
+	stage = begin()
+	view, published, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, nil, previous)
+	if err != nil || !selected {
+		t.Fatalf("scoped selection = %t/%v", selected, err)
+	}
+	lineage := view.Lineage()
+	if err := stage.CompletePinnedWithTombstoneWitnesses(ctx, view, nil, previous, published); err != nil {
+		t.Fatal(err)
+	}
+	if graph.storage.settledEdgeHeaderLineage != lineage || graph.EdgeCount() != 3 || graph.edges.count() != 1 {
+		t.Fatal("selected scope did not rebind the checked partition")
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		tail := rows.Recovery(view.Rows())
+		if header, found, err := tail.GetEdge(edited); err != nil || !found || header != (graphstore.Edge{LastOrdinal: 17}) {
+			t.Fatalf("selected suffix header = %+v/%t/%v", header, found, err)
+		}
+		if value, found, err := tail.GetSource(untouched, keepID); err != nil || !found || value.Weight != 13 {
+			t.Fatalf("untouched durable Source = %+v/%t/%v", value, found, err)
+		}
+		if header, found, err := tail.GetEdge(aging); err != nil || !found || header != initial {
+			t.Fatalf("aging header = %+v/%t/%v", header, found, err)
+		}
+		if _, found, err := tail.GetSource(aging, elapsedID); err != nil || found {
+			t.Fatalf("elapsed Source survived its exact export deadline = %t/%v", found, err)
+		}
+		if _, found, err := tail.GetEdge(removed); err != nil || found {
+			t.Fatalf("selected retirement retained an Edge = %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := rows.Recovery(old.Rows()).GetSource(edited, elapsedID); err != nil || !found {
+		t.Fatalf("old pin lost an original Source = %t/%v", found, err)
+	}
+}

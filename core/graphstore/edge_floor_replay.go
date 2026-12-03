@@ -148,6 +148,64 @@ func (o *EdgeFloorReplayOverlay[K, V]) RemovedHeader(view *ReadView, key EdgeKey
 	return o.rows.GetEdge(view.Snapshot, o.id, key)
 }
 
+// VerifyBaseTopology certifies the original pin that supplies replay
+// preimages for a durable-only Edge projection.
+func (o *EdgeFloorReplayOverlay[K, V]) VerifyBaseTopology(ctx context.Context, lineage uint64) (TopologyStats, error) {
+	o.db.mu.Lock()
+	defer o.db.mu.Unlock()
+	base := o.db.edgeFloorReplayPin
+	if o.db.edgeFloorReplay != o.id || base == nil {
+		return TopologyStats{}, ErrGenerationClosed
+	}
+	if base.Lineage() != lineage {
+		return TopologyStats{}, ErrGenerationChanged
+	}
+	return base.Rows().VerifyTopology(ctx)
+}
+
+// ReadEdgeBase borrows the original replay pin and the effective scratch
+// floors for one key. An exact retirement masks its original header. The
+// visitor must not retain the view or write to this store.
+func (o *EdgeFloorReplayOverlay[K, V]) ReadEdgeBase(ctx context.Context, key EdgeKey[K],
+	visit func(*ReadView, Edge, bool, EdgeCausalFloors) error,
+) error {
+	o.db.mu.Lock()
+	defer o.db.mu.Unlock()
+	base := o.db.edgeFloorReplayPin
+	if o.db.edgeFloorReplay != o.id || base == nil {
+		return ErrGenerationClosed
+	}
+	return o.read(ctx, func(current *ReadView) error {
+		header, found, err := o.rows.GetEdge(base.Snapshot, base.Generation, key)
+		if err != nil {
+			return err
+		}
+		removed, retired, err := o.RemovedHeader(current, key)
+		if err != nil {
+			return err
+		}
+		if retired && (!found || removed != header) {
+			return fmt.Errorf("%w: replay retirement differs from the original header", ErrInvalidRow)
+		}
+		if found {
+			err = o.rows.CheckIncomingEdge(base.Snapshot, base.Generation, key)
+		} else {
+			err = o.rows.VerifyNoEdgeRows(ctx, base.Snapshot, base.Generation, key)
+		}
+		if err != nil {
+			return err
+		}
+		floors, err := o.floorsOnCut(ctx, current, key)
+		if err != nil {
+			return err
+		}
+		if retired {
+			header, found = Edge{}, false
+		}
+		return visit(base, header, found, floors)
+	})
+}
+
 // Floors resolves the effective D3 and D4 under the original Edge witness.
 func (o *EdgeFloorReplayOverlay[K, V]) Floors(ctx context.Context, edge EdgeKey[K]) (floors EdgeCausalFloors, err error) {
 	o.db.mu.Lock()

@@ -2,6 +2,7 @@ package graphstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"strings"
@@ -217,4 +218,30 @@ func (r RecoveryRows[K, V]) GetSource(edge EdgeKey[K], id SourceID) (Source, boo
 // Sources reads the physical identities of an Edge one Source at a time.
 func (r RecoveryRows[K, V]) Sources(ctx context.Context, edge EdgeKey[K]) iter.Seq2[SourceEntry, error] {
 	return r.rows.Sources(ctx, r.cut.snapshot, r.cut.generation, edge)
+}
+
+// OrderedSources reads a retained bucket in its certified fold order.
+func (r RecoveryRows[K, V]) OrderedSources(ctx context.Context, key EdgeKey[K], edge Edge) iter.Seq2[SourceEntry, error] {
+	return func(yield func(SourceEntry, error) bool) {
+		ready, err := r.HasSourceOrder()
+		if err == nil && !ready {
+			err = ErrInvalidRow
+		}
+		if err != nil {
+			yield(SourceEntry{}, err)
+			return
+		}
+		stopped := errors.New("stop ordered recovery Source scan")
+		err = r.rows.scanOrderedEdgeSources(ctx, r.cut.snapshot, r.cut.generation, key, edge.LastOrdinal, nil, &edgeSourceFold{
+			visit: func(id SourceID, source Source) error {
+				if !yield(SourceEntry{ID: id, Source: source}, nil) {
+					return stopped
+				}
+				return nil
+			},
+		})
+		if err != nil && err != stopped {
+			yield(SourceEntry{}, err)
+		}
+	}
 }

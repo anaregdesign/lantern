@@ -675,12 +675,17 @@ func (c *GraphCache[S, T]) restoreLegacyStorageEdges(ctx context.Context, recove
 }
 
 func (c *GraphCache[S, T]) installRecoveredBucket(key graphstore.EdgeKey[S], bucket *weight) {
+	canonical := c.installEdgeBucketProjection(key, bucket)
+	c.updateEdgeWatermarkUsageLocked(canonical, hlc.Timestamp{}, bucket.lastPutTimestamp())
+}
+
+func (c *GraphCache[S, T]) installEdgeBucketProjection(key graphstore.EdgeKey[S], bucket *weight) EdgeKey[S] {
 	tail, head, canonical := c.dict.internPair(key.Tail, key.Head)
 	c.edges.insertBucketLocked(tail, head, bucket)
 	c.edges.edgeCount++
 	c.edges.noteIncomingEdgeLocked(head)
 	c.onEdgeAddedLocked(true, tail, head, canonical.Head)
-	c.updateEdgeWatermarkUsageLocked(canonical, hlc.Timestamp{}, bucket.lastPutTimestamp())
+	return canonical
 }
 
 func (c *GraphCache[S, T]) restoreStorageFloor(k graphstore.FloorKey[S], f graphstore.Floor, now time.Time) {

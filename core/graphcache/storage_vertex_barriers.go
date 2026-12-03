@@ -390,6 +390,17 @@ func (old tombstoneEntry) matchesFloor(floor graphstore.Floor) bool {
 // by legacy materialized replay, then suspends the ordinary WAL journal. The
 // serving owner excludes graph traffic until a full generation is selected.
 func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) error {
+	return c.beginStorageGraphSnapshotReplay(ctx, false)
+}
+
+// BeginStorageGraphSnapshotFloorReplay admits a sealed GraphOnly stream
+// containing only Edge D3 and D4. The caller verifies that scope before
+// starting replay. Other body effects require the ordinary admission path.
+func (c *GraphCache[S, T]) BeginStorageGraphSnapshotFloorReplay(ctx context.Context) error {
+	return c.beginStorageGraphSnapshotReplay(ctx, true)
+}
+
+func (c *GraphCache[S, T]) beginStorageGraphSnapshotReplay(ctx context.Context, floorsOnly bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if ctx.Err() != nil || c.storage == nil {
@@ -398,7 +409,8 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 	if err := c.StorageError(); err != nil {
 		return err
 	}
-	if c.storage.settledEdgeHeaderLineage != 0 {
+	durableBase := c.storage.settledEdgeHeaderLineage != 0
+	if durableBase && !floorsOnly {
 		return graphstore.ErrGenerationChanged
 	}
 	if c.storage.graphSnapshotReplay {
@@ -408,6 +420,12 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 			}
 		}
 		return nil
+	}
+	if durableBase {
+		if !c.cleanUnprojectedEdgeSnapshotLocked() || c.edges.count() != 0 || c.storage.unprojectedEdgeCount < 0 ||
+			!c.storage.omitsPermanentConnectedVertices || !c.storage.omitsSettledEdgeBarriers {
+			return graphstore.ErrGenerationChanged
+		}
 	}
 	if len(c.storage.pendingEdgeFloors) != 0 || len(c.storage.pendingContributionDeletes) != 0 {
 		return graphstore.ErrGenerationChanged
@@ -430,7 +448,7 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 	}
 	var overlay *graphstore.VertexFloorReplayOverlay[S, T]
 	var edgeReplay *graphstore.EdgeFloorReplayOverlay[S, T]
-	var edgeReplayStats replayEdgeFloorStats
+	edgeReplayStats := replayEdgeFloorStats{durableBase: durableBase}
 	defer func() {
 		if overlay != nil && c.storage.vertexFloorReplay != overlay {
 			overlay.Close()
@@ -444,6 +462,15 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 		edgeReplay, err = c.storage.rows.BeginEdgeFloorReplay(ctx, c.storage.db, witness)
 		if err != nil {
 			return c.onlineStorageError(ctx, err)
+		}
+		if durableBase {
+			topology, err := edgeReplay.VerifyBaseTopology(ctx, c.storage.settledEdgeHeaderLineage)
+			if err != nil {
+				return err
+			}
+			if topology.Edges != uint64(c.storage.unprojectedEdgeCount) {
+				return graphstore.ErrGenerationChanged
+			}
 		}
 		for key, retirement := range c.storage.contributionEdgeRetirements {
 			before, after := retirement.before, retirement.after
