@@ -659,7 +659,7 @@ func TestStagedPublicationUncertaintyThenPanicFaultsOnce(t *testing.T) {
 		defer publication.failClosedOnPanic()
 		if err := publication.commit("fault proof", f.service.clock.Now(), nil, func() {
 			t.Error("uncertain WAL reached graph release")
-		}, nil); !errors.Is(err, mutationlog.ErrWALIndeterminate) || !errors.Is(err, walFailure) {
+		}, nil, nil); !errors.Is(err, mutationlog.ErrWALIndeterminate) || !errors.Is(err, walFailure) {
 			t.Fatalf("WAL outcome = %v", err)
 		}
 		panic(interruption)
@@ -793,7 +793,7 @@ func TestStagedPublicationReleaseAndPanicBoundaries(t *testing.T) {
 						panic(panicValue)
 					}
 					graph.Commit()
-				}, origin)
+				}, origin, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
