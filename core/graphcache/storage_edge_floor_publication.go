@@ -141,26 +141,38 @@ func (c *GraphCache[S, T]) StorageEdgeWritePublished(previous, published graphst
 		return graphstore.ErrGenerationChanged
 	}
 	changed := make(map[EdgeKey[S]]pendingEdgeFloorEdit)
+	topology := make(map[EdgeKey[S]]pendingEdgeTopologyEdit)
 	accepted := make(map[EdgeKey[S]]struct{}, len(keys.Edges))
 	for _, key := range keys.Edges {
 		accepted[key] = struct{}{}
 	}
 	for key, edit := range owner.causal {
-		if !edit.settled || !edit.applied || edit.before.sameFloors(edit.after) {
+		if !edit.settled || !edit.applied {
+			continue
+		}
+		floorChanged := !edit.before.sameFloors(edit.after)
+		topologyChanged := c.recordsPendingEdgeTopologyLocked() && edit.changesTopology()
+		if !floorChanged && !topologyChanged {
 			continue
 		}
 		if _, selected := accepted[key]; !selected {
-			return c.storage.fence(fmt.Errorf("%w: pending Edge floor is absent from its writer scope", graphstore.ErrInvalidRow))
+			return c.storage.fence(fmt.Errorf("%w: pending Edge edit is absent from its writer scope", graphstore.ErrInvalidRow))
 		}
-		changed[key] = pendingEdgeFloorEdit{owner: owner.floorOwner, edgeCausalOverlay: edit.edgeCausalOverlay}
+		pending := pendingEdgeFloorEdit{owner: owner.floorOwner, edgeCausalOverlay: edit.edgeCausalOverlay}
+		if floorChanged {
+			changed[key] = pending
+		}
+		if topologyChanged {
+			topology[key] = pendingEdgeTopologyEdit{pendingEdgeFloorEdit: pending, lineage: owner.lineage}
+		}
 	}
-	return c.acknowledgePendingEdgeFloorCutLocked(previous, published, changed)
+	return c.acknowledgePendingEdgeEditsLocked(previous, published, changed, topology)
 }
 
-func (c *GraphCache[S, T]) acknowledgePendingEdgeFloorCutLocked(previous, published graphstore.EdgeTombstoneWitness,
-	changed map[EdgeKey[S]]pendingEdgeFloorEdit,
+func (c *GraphCache[S, T]) acknowledgePendingEdgeEditsLocked(previous, published graphstore.EdgeTombstoneWitness,
+	changed map[EdgeKey[S]]pendingEdgeFloorEdit, topology map[EdgeKey[S]]pendingEdgeTopologyEdit,
 ) error {
-	if len(changed) == 0 {
+	if len(changed) == 0 && len(topology) == 0 {
 		return c.StorageEdgeTombstonesPublished(previous, published)
 	}
 	edits := make(map[EdgeKey[S]]edgeCausalOverlay, len(changed))
@@ -170,17 +182,30 @@ func (c *GraphCache[S, T]) acknowledgePendingEdgeFloorCutLocked(previous, publis
 		}
 		edits[key] = edit.edgeCausalOverlay
 	}
-	if !previous.Certified() || !published.Certified() || previous == published {
-		return c.storage.fence(fmt.Errorf("%w: Edge floor edits did not advance their writer witness", graphstore.ErrInvalidRow))
+	for key, edit := range topology {
+		if !c.storage.pendingEdgeTopology.edits[key].matchesTopology(edit) {
+			return c.storage.fence(fmt.Errorf("%w: published Edge effect differs from the pending topology owner", graphstore.ErrInvalidRow))
+		}
+	}
+	if !previous.Certified() || !published.Certified() || len(edits) != 0 && previous == published {
+		return c.storage.fence(fmt.Errorf("%w: Edge edits disagree with their writer witness", graphstore.ErrInvalidRow))
 	}
 	err := c.acknowledgeEdgeFloorCut(previous, published, func(view *graphstore.ReadView, before, after graphstore.EdgeFloorCensus) error {
-		return c.verifyPublishedEdgeFloorEdits(view, edits, before, after)
+		if len(edits) != 0 {
+			if err := c.verifyPublishedEdgeFloorEdits(view, edits, before, after); err != nil {
+				return err
+			}
+		}
+		return c.verifyPublishedEdgeTopologyLocked(view, topology)
 	})
 	if err != nil {
 		return err
 	}
 	for key := range changed {
 		c.storage.releaseEdgeFloorEditLocked(key, true)
+	}
+	for key := range topology {
+		c.storage.pendingEdgeTopology.release(key)
 	}
 	return nil
 }

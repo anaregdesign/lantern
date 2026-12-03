@@ -1,0 +1,108 @@
+package graphcache
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+)
+
+func TestFloorFreeEdgeTopologyFollowsOriginalWALOwner(t *testing.T) {
+	ctx := t.Context()
+	removed := EdgeKey[string]{Tail: "a", Head: "c"}
+	inserted := EdgeKey[string]{Tail: "a", Head: "a"}
+	stamp := hlc.Timestamp{WallNs: 1}
+	graph, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, _ graphstore.EdgeKey[string]) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, removed.Head, graphstore.Vertex[string]{Value: removed.Head}),
+			putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string](removed), graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 1}),
+		)
+	})
+	if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	// Accept the independent insertion first. Both owners share a tail and
+	// leave D3/D4 unchanged. Duplicate Deletes still retire one membership.
+	outcomes, add, err := graph.AddEdgesCapturingStorageEffects(ctx, []EdgeItem[string]{
+		{Tail: inserted.Tail, Head: inserted.Head, NoEndpointCreation: true, ContribID: ContribID{1}, Weight: 2},
+	}, hlc.Timestamp{WallNs: 2}, &WriteAdmission{RequireLiveEndpoints: true})
+	if err != nil || len(outcomes) != 1 || !outcomes[0].Accepted {
+		t.Fatalf("accept floor-free Add: %v/%v", outcomes, err)
+	}
+	deleted, remove, err := graph.DeleteEdgesCapturingRemovals(ctx, []EdgeKey[string]{removed, removed}, hlc.Timestamp{WallNs: 3}, time.Time{}, true)
+	if err != nil || len(deleted) != 2 || !deleted[0].Existed || deleted[1].Existed {
+		t.Fatalf("accept repeated floor-free Delete: %v/%v", deleted, err)
+	}
+	journal := &graph.storage.pendingEdgeTopology
+	if len(graph.storage.pendingEdgeFloors) != 0 || len(journal.edits) != 2 || len(journal.byEndpoint["a"]) != 2 || len(journal.byEndpoint["c"]) != 1 {
+		t.Fatalf("expected two structural owners and no floor edits: %+v", journal)
+	}
+	insertKeys := StorageKeys[string]{Edges: []EdgeKey[string]{inserted}, EdgeRemovals: add.Floors, SkipImplicitVertices: true}
+	removeKeys := StorageKeys[string]{Edges: []EdgeKey[string]{removed, removed}, EdgeRemovals: remove, SkipImplicitVertices: true}
+	write := func(keys StorageKeys[string], reject error) error {
+		t.Helper()
+		expected := graph.AppliedTombstoneWitnesses()
+		published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := graph.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+				return err
+			}
+			return reject
+		}, nil, expected)
+		if err != nil {
+			return err
+		}
+		if published.Edge != expected.Edge {
+			t.Fatal("a floor-free operation advanced the Edge floor witness")
+		}
+		return graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys)
+	}
+	wrong := removeKeys
+	wrong.EdgeRemovals.floorOwner = add.Floors.floorOwner
+	if err := write(wrong, nil); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("wrong owner could stage topology repair: %v", err)
+	}
+	refused := errors.New("definite WAL refusal")
+	if err := write(removeKeys, refused); !errors.Is(err, refused) || len(journal.edits) != 2 {
+		t.Fatalf("refusal changed topology ownership: %v, %+v", err, journal)
+	}
+	if err := write(removeKeys, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(journal.edits) != 1 || journal.edits[inserted].owner != add.Floors.floorOwner || len(journal.byEndpoint["c"]) != 0 {
+		t.Fatalf("the Delete released a different owner: %+v", journal)
+	}
+	if err := write(insertKeys, nil); err != nil {
+		t.Fatal(err)
+	}
+	if journal.edits != nil || journal.byEndpoint != nil {
+		t.Fatalf("repaired topology did not release its journal: %+v", journal)
+	}
+	if oldDegree, err := rows.GetTopologyDegree(old.Snapshot, old.Generation, "a"); err != nil || oldDegree != (graphstore.TopologyDegree{Out: 2}) {
+		t.Fatalf("older pin degree = %+v/%v", oldDegree, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, "a")
+		if err != nil || degree != (graphstore.TopologyDegree{Out: 2, In: 1}) {
+			t.Fatalf("selected degree = %+v/%v", degree, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

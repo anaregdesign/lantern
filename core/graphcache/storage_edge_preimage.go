@@ -170,7 +170,8 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 		if _, captured := owner.causal[key]; captured {
 			continue
 		}
-		if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+		if c.storage.hasPendingEdgeFloor(key) || c.storage.pendingEdgeTopology.edits[key].owner != nil ||
+			c.storage.hasContributionEdgeDependencyLocked(key) {
 			return errStoredEdgeAddNeedsOwner
 		}
 		if err := ctx.Err(); err != nil {
@@ -212,6 +213,12 @@ func (c *GraphCache[S, T]) recordAppliedEdgeCausalEditLocked(key EdgeKey[S], own
 	owner.causal[key] = edit
 	if edit.settled && owner.floorOwner != nil {
 		c.storage.retainEdgeFloorEditLocked(key, owner.floorOwner, edit.edgeCausalOverlay)
+		if c.recordsPendingEdgeTopologyLocked() {
+			c.storage.pendingEdgeTopology.retain(key, pendingEdgeTopologyEdit{
+				pendingEdgeFloorEdit: pendingEdgeFloorEdit{owner: owner.floorOwner, edgeCausalOverlay: edit.edgeCausalOverlay},
+				lineage:              owner.lineage,
+			})
+		}
 	}
 }
 
@@ -240,6 +247,15 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 				pending := c.storage.pendingEdgeFloors[key]
 				if !pending.matches(owner.floorOwner, edit.edgeCausalOverlay) {
 					return fmt.Errorf("%w: graph-first Edge differs from its pending floor owner", graphstore.ErrInvalidRow)
+				}
+			}
+			if owner.floorOwner != nil && edit.settled && edit.changesTopology() && c.recordsPendingEdgeTopologyLocked() {
+				want := pendingEdgeTopologyEdit{
+					pendingEdgeFloorEdit: pendingEdgeFloorEdit{owner: owner.floorOwner, edgeCausalOverlay: edit.edgeCausalOverlay},
+					lineage:              owner.lineage,
+				}
+				if !c.storage.pendingEdgeTopology.edits[key].matchesTopology(want) {
+					return fmt.Errorf("%w: graph-first Edge differs from its pending topology owner", graphstore.ErrInvalidRow)
 				}
 			}
 			header, present := c.appliedEdgeBucketHeaderLocked(key)
@@ -460,7 +476,8 @@ func (p appliedEdgePreimage) agreesWithCommitted(header graphstore.Edge, present
 // readSettledEdgeWritePreimageLocked borrows the attempt's selected cut.
 // A pending edit has its own predecessor and cannot use this reader.
 func (c *GraphCache[S, T]) readSettledEdgeWritePreimageLocked(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S]) (edgeCausalPreimage, error) {
-	if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+	if c.storage.hasPendingEdgeFloor(key) || c.storage.pendingEdgeTopology.edits[key].owner != nil ||
+		c.storage.hasContributionEdgeDependencyLocked(key) {
 		return edgeCausalPreimage{}, errStoredEdgeAddNeedsOwner
 	}
 	return readStoredEdgeCausalPreimage(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key))

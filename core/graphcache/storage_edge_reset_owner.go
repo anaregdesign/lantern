@@ -343,15 +343,24 @@ func (c *GraphCache[S, T]) StorageEdgeResetsPublished(previous, published graphs
 		return graphstore.ErrGenerationChanged
 	}
 	changed := make(map[EdgeKey[S]]pendingEdgeFloorEdit)
+	topology := make(map[EdgeKey[S]]pendingEdgeTopologyEdit)
 	for _, owner := range owners {
 		if owner == nil || owner.cache != c {
 			return c.storage.fence(fmt.Errorf("%w: published reset has no applied Edge owner", graphstore.ErrInvalidRow))
 		}
-		if owner.floorOwner != nil {
-			changed[EdgeKey[S](owner.key)] = pendingEdgeFloorEdit{owner: owner.floorOwner, edgeCausalOverlay: owner.floorEdit()}
+		if owner.floorOwner == nil {
+			continue
+		}
+		key := EdgeKey[S](owner.key)
+		pending := pendingEdgeFloorEdit{owner: owner.floorOwner, edgeCausalOverlay: owner.floorEdit()}
+		if !pending.before.sameFloors(pending.after) {
+			changed[key] = pending
+		}
+		if c.recordsPendingEdgeTopologyLocked() && pending.changesTopology() {
+			topology[key] = pendingEdgeTopologyEdit{pendingEdgeFloorEdit: pending, lineage: owner.lineage}
 		}
 	}
-	return c.acknowledgePendingEdgeFloorCutLocked(previous, published, changed)
+	return c.acknowledgePendingEdgeEditsLocked(previous, published, changed, topology)
 }
 
 func (o *StoredEdgeResetOwner[S, T]) floorEdit() edgeCausalOverlay {
@@ -609,7 +618,8 @@ type plannedStoredEdgeReset[S comparable, T any] struct {
 func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
 	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], reset storedReset, op causalWrite, now, deadline time.Time,
 ) (plan plannedStoredEdgeReset[S, T], err error) {
-	if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+	if c.storage.hasPendingEdgeFloor(key) || c.storage.pendingEdgeTopology.edits[key].owner != nil ||
+		c.storage.hasContributionEdgeDependencyLocked(key) {
 		return plan, nil
 	}
 	bucket := c.edges.bucket(key.Tail, key.Head)
@@ -697,9 +707,21 @@ func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[
 	}
 	overlay := next.reset.floorEdit()
 	c.applyEdgeCausalOverlayLocked(plan.key, overlay)
-	if c.appliedEdgeTombstoneWitness().Certified() && !overlay.before.sameFloors(overlay.after) {
-		next.reset.floorOwner = &edgeFloorPublication{}
-		c.storage.retainEdgeFloorEditLocked(plan.key, next.reset.floorOwner, overlay)
+	if c.appliedEdgeTombstoneWitness().Certified() {
+		floorChanged := !overlay.before.sameFloors(overlay.after)
+		topologyChanged := overlay.changesTopology() && c.recordsPendingEdgeTopologyLocked()
+		if floorChanged || topologyChanged {
+			next.reset.floorOwner = &edgeFloorPublication{}
+		}
+		if floorChanged {
+			c.storage.retainEdgeFloorEditLocked(plan.key, next.reset.floorOwner, overlay)
+		}
+		if topologyChanged {
+			c.storage.pendingEdgeTopology.retain(plan.key, pendingEdgeTopologyEdit{
+				pendingEdgeFloorEdit: pendingEdgeFloorEdit{owner: next.reset.floorOwner, edgeCausalOverlay: overlay},
+				lineage:              next.reset.lineage,
+			})
+		}
 	}
 }
 

@@ -34,6 +34,7 @@ type storageResidency[S comparable, T any] struct {
 	edgeDeadlineMu              sync.Mutex
 	pendingEdgeDeadlines        map[EdgeKey[S]]edgeCausalOverlay    // edgeDeadlineMu
 	pendingEdgeFloors           map[EdgeKey[S]]pendingEdgeFloorEdit // graph mu
+	pendingEdgeTopology         pendingEdgeTopology[S]              // graph mu
 	pendingContributionDeletes  map[EdgeKey[S]]int                  // graph mu
 	pendingContributionWriters  map[*AppliedContributionDeletes[S, T]]struct{}
 	contributionEdgeRetirements map[EdgeKey[S]]contributionEdgeRetirement // graph mu
@@ -332,6 +333,10 @@ func (c *GraphCache[S, T]) EquivalentStorageGenerationPublished() {
 }
 
 func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
+	if len(c.storage.pendingEdgeTopology.edits) != 0 {
+		_ = c.storage.fence(fmt.Errorf("%w: graph selection left a pending Edge topology owner", graphstore.ErrGenerationChanged))
+		return
+	}
 	if len(c.storage.pendingEdgeFloors) != 0 || len(c.storage.pendingContributionDeletes) != 0 {
 		_ = c.storage.fence(fmt.Errorf("%w: graph selection left a pending Edge floor owner", graphstore.ErrGenerationChanged))
 		return
@@ -374,6 +379,10 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 	}
 	if c.hasPendingVertexAbsencesLocked() {
 		_ = c.storage.fence(ErrStoredVertexAbsencePending)
+		return
+	}
+	if len(c.storage.pendingEdgeTopology.edits) != 0 {
+		_ = c.storage.fence(fmt.Errorf("%w: graph selection left a pending Edge topology owner", graphstore.ErrGenerationChanged))
 		return
 	}
 	// This selected image replaces all previous pending Edge journals.

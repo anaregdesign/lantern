@@ -427,7 +427,8 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 	var pending *pendingStoredEdgeReader[S, T]
 	var dirty bool
 	plan := &stagedEdgeAddPlan[S]{key: EdgeKey[S](key), before: before}
-	if store.detachedReset(key) != nil || store.hasPendingEdgeFloor(EdgeKey[S](key)) || store.hasContributionEdgeDependencyLocked(EdgeKey[S](key)) {
+	if store.detachedReset(key) != nil || store.hasPendingEdgeFloor(key) || store.pendingEdgeTopology.edits[key].owner != nil ||
+		store.hasContributionEdgeDependencyLocked(key) {
 		return nil, nil // The original Add/terminal Delete still owns this key.
 	}
 	if before == nil {
