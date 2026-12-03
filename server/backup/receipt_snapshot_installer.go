@@ -118,8 +118,8 @@ func (i *ReceiptSnapshotInstaller) Install(
 		return result, fmt.Errorf("backup: take validated RECEIPT candidate: %w", err)
 	}
 	header := candidate.Metadata().Header
-	// The target owns the capture and borrows the verified retired section
-	// until the install returns. The candidate keeps the spool open.
+	// The target borrows the verified receipt sections until the install
+	// returns. The candidate keeps the spool open.
 	footer := capture.Graph[len(capture.Graph)-1].GetFooter()
 	counts := replication.SnapshotGraphCounts{
 		Vertices:                   footer.GetVertexCount(),

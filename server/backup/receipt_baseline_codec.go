@@ -71,7 +71,7 @@ func (ReceiptBaselineCodec) EncodeCombinedReceiptBaseline(
 	ctx context.Context,
 	capture dataruntime.ReceiptWholeStateCapture,
 ) ([]byte, error) {
-	if capture.RetiredSource != nil {
+	if capture.ActiveSource != nil || capture.RetiredSource != nil {
 		return nil, errReceiptCombinedBaseline
 	}
 	active, retired, err := encodeReceiptBaselineSections(ctx, capture)
@@ -152,11 +152,12 @@ func validateReceiptBaselineCapture(ctx context.Context, capture dataruntime.Rec
 		return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, wholeStateArchiveError("graph source is not owned by the native collector")
 	}
 	archive := wholeStateArchive{
-		Graph:       capture.Graph,
-		graphSource: capture.GraphSource,
-		Receipts:    capture.Receipts,
-		Policy:      capture.Policy,
-		Origins:     capture.Origins,
+		Graph:        capture.Graph,
+		graphSource:  capture.GraphSource,
+		activeSource: capture.ActiveSource,
+		Receipts:     capture.Receipts,
+		Policy:       capture.Policy,
+		Origins:      capture.Origins,
 	}
 	if err := validateWholeStateArchive(archive); err != nil {
 		return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, err

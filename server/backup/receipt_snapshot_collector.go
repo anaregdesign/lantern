@@ -382,7 +382,11 @@ func (c *ReceiptSnapshotCollector) collect(
 			retiredReceipts += count
 		}
 	}
-	if uint64(len(capture.Receipts.Receipts)) > c.config.Limits.MaxActiveReceipts ||
+	activeReceipts := uint64(len(capture.Receipts.Receipts))
+	if capture.ActiveSource != nil {
+		activeReceipts = capture.ActiveSource.Count()
+	}
+	if activeReceipts > c.config.Limits.MaxActiveReceipts ||
 		retiredEpochs > c.config.Limits.MaxRetiredEpochs ||
 		retiredReceipts > c.config.Limits.MaxRetiredReceipts ||
 		uint64(len(capture.Origins)) > c.config.Limits.MaxOrigins ||

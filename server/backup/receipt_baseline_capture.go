@@ -36,9 +36,8 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	if _, err := writeRetiredCatalogArchiveSource(ctx, io.Discard, capture.Policy, retired, retiredArchiveRows(capture)); err != nil {
 		return nil, nil, err
 	}
-	// The native collector already transferred its private rows along with
-	// the sealed graph. A borrowed or detached Graph keeps independent
-	// evidence for the candidate.
+	// A native candidate borrows the collector's sealed receipt sections.
+	// A detached Graph keeps independent evidence for the candidate.
 	if archive.graphSource == nil {
 		retired = retired.Clone()
 	}
@@ -59,6 +58,7 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 		return nil, nil, err
 	}
 	candidate := receiptBaselineCandidate(archive, stage, retired)
+	candidate.ActiveSource = capture.ActiveSource
 	candidate.RetiredSource = capture.RetiredSource
 	return candidate, frames, nil
 }

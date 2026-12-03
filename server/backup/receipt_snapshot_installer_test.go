@@ -486,6 +486,9 @@ func TestReceiptSnapshotInstallerKeepsOneRewindableSpoolThroughTargetStaging(t *
 		if capture.RetiredSource == nil || len(capture.Retired.Epochs) != 0 {
 			t.Fatal("native handoff detached retired evidence instead of borrowing the spool")
 		}
+		if capture.ActiveSource == nil || capture.ActiveSource.Count() != 1 || len(capture.Receipts.Receipts) != 0 {
+			t.Fatal("native handoff did not borrow the active original from the spool")
+		}
 		if _, epochs, receipts := capture.RetiredSource.Metadata(); epochs != 2 || receipts != 2 {
 			t.Fatalf("borrowed retired evidence = %d epochs, %d rows", epochs, receipts)
 		}
@@ -599,6 +602,47 @@ func TestReceiptSnapshotInstallerRetiredCursorChecksCatalogBudget(t *testing.T) 
 	result, err := installer.Install(t.Context(), &receiptSnapshotTestStream{frames: frames, current: -1})
 	if result.Header != nil || !errors.Is(err, mutationreceipt.ErrRetiredCatalogCapacity) {
 		t.Fatalf("over-capacity retired catalog = %+v/%v", result, err)
+	}
+}
+
+func TestReceiptSnapshotInstallerActiveCursorRebasesPristineClock(t *testing.T) {
+	frames, _ := receiptSnapshotCollectorFixtureWithRetired(t)
+	policy := receiptSnapshotPolicyFromHeader(t, frames[0].GetHeader())
+	installer, _ := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
+	now := policy.ClockHighWater.Add(90 * time.Minute)
+	config := dataruntime.ReceiptDatabaseConfig{
+		Path: filepath.Join(t.TempDir(), "rebased"), Receipt: policy, Now: now,
+		NamespaceFormat: frames[0].GetHeader().GetNamespaceFormat(), NodeID: hlc.NodeID{0x72},
+		Log: mutationlog.Options{Capacity: 8}, DefaultTTL: time.Hour,
+		ConfigureGraph: installer.collector.config.ConfigureGraph, BaselineCodec: ReceiptBaselineCodec{},
+	}
+	runtime, err := dataruntime.OpenReceiptDatabase(t.Context(), config, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	if stats := runtime.ReceiptStats(); stats.HighWaterMillis != now.UnixMilli() || stats.Entries != 0 {
+		t.Fatalf("pristine receiver clock or retained evidence = %+v", stats)
+	}
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	if err := runtime.CertifyInstallation(primary, runtime.Replication()); err != nil {
+		t.Fatal(err)
+	}
+	installer.target = primary
+	result, err := installer.Install(t.Context(), &receiptSnapshotTestStream{frames: frames, current: -1})
+	if err != nil || result.Header == nil {
+		t.Fatalf("rebased native installation = %+v/%v", result, err)
+	}
+	if stats := runtime.ReceiptStats(); stats.Entries != 0 || stats.HighWaterMillis != now.UnixMilli() {
+		t.Fatalf("rebased native receipt clock or retained active evidence = %+v", stats)
+	}
+	source, err := primary.ReceiptWholeStateSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture, err := source.Capture(t.Context(), policy)
+	if err != nil || len(capture.Retired.Epochs) != 2 {
+		t.Fatalf("rebased native state lost live retired evidence: %+v/%v", capture, err)
 	}
 }
 

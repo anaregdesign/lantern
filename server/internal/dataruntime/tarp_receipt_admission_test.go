@@ -13,6 +13,62 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestStageTarpReceiptGroupsFoldsAcrossBatches(t *testing.T) {
+	db, err := graphstore.Open(t.Context(), t.TempDir(), hlc.NodeID{0x41})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	batch := target.NewBatch(t.Context(), 128, 1<<20)
+	const groups = 131
+	issued := time.UnixMilli(1_800_000_000_000)
+	epoch := mutationreceipt.Epoch{0x31}
+	for _, index := range []uint32{1, 3} {
+		for i := 1; i <= groups; i++ {
+			id, err := mutationreceipt.NewID(epoch, issued, [24]byte{byte(i), byte(index)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := mutationreceipt.Receipt{
+				Intent:         mutationreceipt.Intent{ID: id, Group: mutationreceipt.GroupID{byte(i)}, Count: 4, Index: index, Kind: mutationreceipt.PutVertex},
+				DeadlineMillis: issued.Add(time.Hour).UnixMilli(),
+			}
+			raw, err := encodeTarpReceipt(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch.Put(append(tarpServiceKey(batch.ID(), tarpReceiptRow), row.ID[:]...), raw)
+			putTarpReceiptBindings(batch, batch.ID(), row)
+		}
+	}
+	if err := batch.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageTarpReceiptGroups(t.Context(), target, 2*groups); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		admission := tarpReceiptAdmission{gen: batch.ID(), snap: view.Snapshot}
+		for i := 1; i <= groups; i++ {
+			group, found, err := admission.readGroup(mutationreceipt.GroupID{byte(i)})
+			if err != nil || !found || group != (tarpReceiptGroupState{count: 4, live: 2}) {
+				t.Fatalf("staged group %d = %+v/%t/%v", i, group, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageTarpReceiptGroups(t.Context(), target, 2*groups+1); !errors.Is(err, errTarpReceiptIndex) {
+		t.Fatalf("staged fewer group positions than original receipts: %v", err)
+	}
+}
+
 func TestTarpLocalReceiptAdmissionUsesDurableDecisionAndCapacity(t *testing.T) {
 	runtime, svc, _ := newActivatedReceiptService(t, 8)
 	input := &pb.PutVerticesRequest{

@@ -34,6 +34,61 @@ func receiptContributionKey(gen uint64, contrib mutationreceipt.ContribID) []byt
 	return append(tarpServiceKey(gen, tarpReceiptContribution), contrib[:]...)
 }
 
+// stageTarpReceiptGroups folds the hidden generation's certified position
+// postings in key order. The active receipt witness charges each original;
+// the posting count must agree before these summaries are eligible to publish.
+func stageTarpReceiptGroups(ctx context.Context, target *graphstore.Generation, count uint64) error {
+	if count == 0 {
+		return ctx.Err()
+	}
+	batch := target.NewBatch(ctx, 128, 1<<20)
+	gen := batch.ID()
+	lower, upper := tarp.PrefixRange(tarpServiceKey(gen, tarpReceiptGroupPosition))
+	return target.Database().WithReadView(func(view *graphstore.ReadView) error {
+		var last mutationreceipt.GroupID
+		var group tarpReceiptGroupState
+		for entry, err := range view.Snapshot.ScanRange(ctx, lower, upper) {
+			if err != nil {
+				return err
+			}
+			key := entry.Key[len(lower):]
+			if len(key) != len(last)+4 || len(entry.Value) != len(mutationreceipt.ID{}) || count == 0 {
+				return errTarpReceiptIndex
+			}
+			var id mutationreceipt.GroupID
+			copy(id[:], key)
+			position := binary.BigEndian.Uint32(key[len(id):])
+			if group.live == 0 || id != last {
+				if group.live != 0 {
+					batch.Put(receiptGroupKey(gen, last), group.encode())
+					if err := batch.Err(); err != nil {
+						return err
+					}
+				}
+				raw, err := view.Snapshot.Get(append(tarpServiceKey(gen, tarpReceiptRow), entry.Value...))
+				if err != nil {
+					return err
+				}
+				row, err := decodeTarpReceipt(raw, entry.Value)
+				if err != nil || row.Group != id || row.Index != position {
+					return errors.Join(errTarpReceiptIndex, err)
+				}
+				last, group = id, tarpReceiptGroupState{count: row.Count}
+			}
+			if position >= group.count || group.live >= group.count {
+				return errTarpReceiptIndex
+			}
+			group.live++
+			count--
+		}
+		if count != 0 {
+			return errTarpReceiptIndex
+		}
+		batch.Put(receiptGroupKey(gen, last), group.encode())
+		return batch.Flush()
+	})
+}
+
 type tarpReceiptAdmission struct {
 	gen  uint64
 	snap *tarp.Snapshot

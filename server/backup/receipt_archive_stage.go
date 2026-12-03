@@ -109,8 +109,8 @@ func stageDecodedReceiptWholeStateArchive(
 		cutoffLocalSeq: archive.Graph[0].GetHeader().GetCutoffLocalSeq(), cutoffHLC: cutoff,
 	}
 	if sealed {
-		// The sealed capture has already validated the canonical receipt
-		// rows at this clock. Its installer owns those rows directly.
+		// The sealed capture has already certified the canonical
+		// receipt rows for this clock in its replay source.
 		allowImplicitEndpoints := archive.Graph[0].GetHeader().GetNamespaceFormat() == ""
 		stage.prepareGraph = func(ctx context.Context, target *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], time.Time, error) {
 			graph, err := newReceiptArchiveGraph(archive, defaultTTL, configureGraph)

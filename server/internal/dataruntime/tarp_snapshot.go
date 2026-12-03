@@ -839,9 +839,11 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}
 	projection.candidate = graph
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}
-	activeGroups := make(map[mutationreceipt.GroupID]tarpReceiptGroupState)
 	activeRows := target.NewBatch(ctx, 128, 1<<20)
-	for _, row := range active.Receipts {
+	for row, err := range receiptBaselineActiveRows(ctx, active, item.capture.ActiveSource) {
+		if err != nil {
+			return nil, err
+		}
 		if err := activeRows.Err(); err != nil {
 			return nil, err
 		}
@@ -852,29 +854,13 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if err := cut.addActiveReceipt(s.runtime.receipt.policy, row, raw); err != nil {
 			return nil, err
 		}
-		group := activeGroups[row.Group]
-		if group.live == 0 {
-			group.count = row.Count
-		}
-		if group.count != row.Count || group.live >= group.count || row.Index >= group.count {
-			return nil, errTarpReceiptIndex
-		}
-		group.live++
-		activeGroups[row.Group] = group
 		putTarpReceiptBindings(activeRows, activeRows.ID(), row)
 		activeRows.Put(append(tarpServiceKey(activeRows.ID(), tarpReceiptRow), row.ID[:]...), raw)
 	}
 	if err = activeRows.Flush(); err != nil {
 		return nil, err
 	}
-	groups := target.NewBatch(ctx, 128, 1<<20)
-	for id, group := range activeGroups {
-		groups.Put(receiptGroupKey(groups.ID(), id), group.encode())
-		if err = groups.Err(); err != nil {
-			return nil, err
-		}
-	}
-	if err = groups.Flush(); err != nil {
+	if err = stageTarpReceiptGroups(ctx, target, cut.count); err != nil {
 		return nil, err
 	}
 	if spool := item.capture.RetiredSpool; spool != nil {

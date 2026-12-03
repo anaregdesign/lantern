@@ -31,7 +31,9 @@ type ReceiptWholeStateCapture struct {
 	// footer in Graph and keeps the verified body in GraphSource.
 	GraphSource ReceiptBaselineGraphSource
 	Receipts    mutationreceipt.Snapshot
-	Retired     mutationreceipt.RetiredCatalogSnapshot
+	// ActiveSource borrows the verified active rows for native installation.
+	ActiveSource *SealedActiveReceiptSource
+	Retired      mutationreceipt.RetiredCatalogSnapshot
 	// RetiredSource borrows the verified retired rows for native installation.
 	RetiredSource *SealedRetiredReceiptSource
 	// RetiredSpool replaces the detached retired section for an install

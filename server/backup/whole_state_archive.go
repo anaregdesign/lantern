@@ -52,6 +52,7 @@ type wholeStateArchive struct {
 	// producer and installer must establish that cut before serving.
 	Graph          []*pb.SnapshotResponse
 	graphSource    dataruntime.ReceiptBaselineGraphSource
+	activeSource   *dataruntime.SealedActiveReceiptSource
 	nativeIdentity bool
 	Receipts       mutationreceipt.Snapshot
 	Policy         mutationreceipt.Config
@@ -100,7 +101,11 @@ func writeValidatedWholeStateArchive(ctx context.Context, w io.Writer, a wholeSt
 	if a.graphSource != nil {
 		graphCount += a.graphSource.BodyCount()
 	}
-	counts := []uint64{uint64(graphCount), uint64(len(a.Receipts.Receipts)), uint64(len(a.Origins))}
+	activeCount := uint64(len(a.Receipts.Receipts))
+	if a.activeSource != nil {
+		activeCount = a.activeSource.Count()
+	}
+	counts := []uint64{uint64(graphCount), activeCount, uint64(len(a.Origins))}
 	return writeArchiveSection(ctx, w, header.Bytes(), counts, func(visit func(byte, []byte) error) error {
 		return visitWholeStateArchiveRecords(ctx, a, visit)
 	})
@@ -245,10 +250,20 @@ func visitWholeStateArchiveRecords(ctx context.Context, a wholeStateArchive, vis
 			}
 		}
 	}
-	for _, receipt := range a.Receipts.Receipts {
-		payload := encodeArchiveReceipt(receipt)
-		if err := visit(wholeStateReceiptRecord, payload); err != nil {
-			return err
+	if a.activeSource != nil {
+		for receipt, err := range a.activeSource.Rows(ctx) {
+			if err != nil {
+				return err
+			}
+			if err := visit(wholeStateReceiptRecord, encodeArchiveReceipt(receipt)); err != nil {
+				return err
+			}
+		}
+	} else {
+		for _, receipt := range a.Receipts.Receipts {
+			if err := visit(wholeStateReceiptRecord, encodeArchiveReceipt(receipt)); err != nil {
+				return err
+			}
 		}
 	}
 	for _, origin := range a.Origins {
@@ -377,6 +392,10 @@ func validateWholeStateArchive(a wholeStateArchive) error {
 	}
 	if _, err := archiveMaxEntries(a.Policy.MaxEntries); err != nil {
 		return err
+	}
+	if a.activeSource != nil && (a.graphSource == nil || !a.activeSource.Matches(a.graphSource, a.Receipts) ||
+		a.activeSource.Count() > uint64(a.Policy.MaxEntries)) {
+		return wholeStateArchiveError("active receipt source differs from its sealed cut")
 	}
 	validateReceipts := mutationreceipt.ValidateSnapshot
 	if a.graphSource != nil {

@@ -24,8 +24,8 @@ import (
 // before the caller sends the header, so malformed source data cannot expose a
 // success-shaped partial image.
 func PrepareReceiptSnapshotFrames(capture ReceiptWholeStateCapture, requested mutationreceipt.Config) ([]*pb.SnapshotResponse, error) {
-	if capture.RetiredSource != nil || capture.RetiredSpool != nil {
-		return nil, fmt.Errorf("receipt Snapshot frames require detached retired evidence")
+	if capture.ActiveSource != nil || capture.RetiredSource != nil || capture.RetiredSpool != nil {
+		return nil, fmt.Errorf("receipt Snapshot frames require detached receipt evidence")
 	}
 	if err := validateReceiptSnapshotCapture(capture, requested); err != nil {
 		return nil, err
@@ -121,11 +121,16 @@ func orderedReceiptSnapshotRows(capture ReceiptWholeStateCapture) []mutationrece
 }
 
 func receiptSnapshotFooterFrame(capture ReceiptWholeStateCapture, totalReceipts int) *pb.SnapshotResponse {
+	active := len(capture.Receipts.Receipts)
+	return receiptSnapshotFooterWithCounts(capture, uint64(active), uint64(totalReceipts-active))
+}
+
+func receiptSnapshotFooterWithCounts(capture ReceiptWholeStateCapture, active, retired uint64) *pb.SnapshotResponse {
 	frame := proto.Clone(capture.Graph[len(capture.Graph)-1]).(*pb.SnapshotResponse)
 	footer := frame.GetFooter()
-	footer.ActiveReceiptCount = uint64(len(capture.Receipts.Receipts))
+	footer.ActiveReceiptCount = active
 	footer.RetiredEpochCount = uint64(len(capture.Retired.Epochs))
-	footer.RetiredReceiptCount = uint64(totalReceipts - len(capture.Receipts.Receipts))
+	footer.RetiredReceiptCount = retired
 	footer.OriginCount = uint64(len(capture.Origins))
 	return frame
 }
@@ -491,8 +496,13 @@ func decodeReceiptSnapshotFrames(
 		return ReceiptWholeStateCapture{}, err
 	}
 	var retiredCounts []uint64
+	var activeValidator *mutationreceipt.ActiveSnapshotValidator
 	var retiredValidator *mutationreceipt.RetiredSnapshotValidator
 	if sealed != nil {
+		activeValidator, err = mutationreceipt.NewActiveSnapshotValidator(config, state)
+		if err != nil {
+			return ReceiptWholeStateCapture{}, err
+		}
 		retiredCounts = make([]uint64, len(retiredState.Epochs))
 		// The wire collector and the active service policy independently
 		// limit retired evidence. The tighter aggregate limits apply.
@@ -533,7 +543,13 @@ func decodeReceiptSnapshotFrames(
 		}
 		epoch := receiptSnapshotReceiptEpoch(receipt.ID)
 		if epoch == state.Epoch {
-			state.Receipts = append(state.Receipts, receipt)
+			if activeValidator != nil {
+				if err := activeValidator.Add(receipt); err != nil {
+					return fmt.Errorf("receipt Snapshot active rows are invalid: %w", err)
+				}
+			} else {
+				state.Receipts = append(state.Receipts, receipt)
+			}
 			activeReceiptCount++
 		} else if index, exists := retiredEpochs[epoch]; exists {
 			member := &retiredState.Epochs[index]
@@ -643,14 +659,17 @@ func decodeReceiptSnapshotFrames(
 		capture.Graph = []*pb.SnapshotResponse{headerFrame, footerFrame}
 		envelope := capture
 		envelope.Retired = retiredState
-		total := activeReceiptCount + retiredReceiptCount
-		if total > uint64(math.MaxInt) ||
-			!proto.Equal(receiptSnapshotHeaderFrame(envelope), frames[0]) ||
-			!proto.Equal(receiptSnapshotFooterFrame(envelope, int(total)), frames[len(frames)-1]) {
+		if !proto.Equal(receiptSnapshotHeaderFrame(envelope), frames[0]) ||
+			!proto.Equal(receiptSnapshotFooterWithCounts(envelope, activeReceiptCount, retiredReceiptCount), frames[len(frames)-1]) {
 			return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot envelope is not canonical")
 		}
 		if err := ctx.Err(); err != nil {
 			return ReceiptWholeStateCapture{}, err
+		}
+		if activeReceiptCount != 0 {
+			capture.ActiveSource = &SealedActiveReceiptSource{
+				graph: source, state: state, rawCount: activeReceiptCount, count: activeReceiptCount, rows: sealed.rows,
+			}
 		}
 		if retiredReceiptCount != 0 {
 			capture.RetiredSource = &SealedRetiredReceiptSource{

@@ -34,8 +34,8 @@ const (
 )
 
 // ReceiptBaselineGraphOwnership determines whether staging may consume graph
-// frames. An owned sealed capture also transfers its active receipt rows and
-// lends its retired source for the lifetime of the install.
+// frames. An owned sealed capture lends its receipt sources for the lifetime
+// of the install.
 type ReceiptBaselineGraphOwnership bool
 
 const (
@@ -48,13 +48,13 @@ const (
 // depend on backup.
 // It is an internal composition seam, not a transport or user-facing API.
 type ReceiptBaselineArchiveCodec interface {
-	// DigestCombinedReceiptBaseline reads the detached capture without
+	// DigestCombinedReceiptBaseline reads the capture without
 	// mutating its frames, receipt rows, or origin state.
 	DigestCombinedReceiptBaseline(context.Context, ReceiptWholeStateCapture) ([32]byte, uint64, error)
-	// StageReceiptBaselineCapture returns a detached candidate and canonical
+	// StageReceiptBaselineCapture returns an install candidate and canonical
 	// graph frames for publication digest calculation and retry. A candidate
-	// with PrepareGraph uses the validated canonical active receipts from the
-	// owned, sealed capture. A materialized candidate owns an independent Store.
+	// with PrepareGraph borrows the verified native receipt sections. A
+	// materialized candidate owns an independent Store.
 	StageReceiptBaselineCapture(
 		context.Context,
 		ReceiptWholeStateCapture,
@@ -77,6 +77,7 @@ type ReceiptBaselineCandidate struct {
 	PrepareGraph func(context.Context, *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], time.Time, error)
 	// Receipts is set for a materialized Graph candidate.
 	Receipts       *mutationreceipt.Store
+	ActiveSource   *SealedActiveReceiptSource
 	Retired        mutationreceipt.RetiredCatalogSnapshot
 	RetiredSource  *SealedRetiredReceiptSource
 	Policy         mutationreceipt.Config
