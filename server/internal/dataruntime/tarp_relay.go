@@ -547,6 +547,11 @@ func (r *tarpRelay) writeWithApplyWindow(
 				return nil, &tarp.OpError{Operation: "settle Edge descriptors", Outcome: tarp.Committed, Err: err}
 			}
 		}
+		if create, ok := staged.(*graphcache.EdgeCreateTransaction[string, *pb.Vertex]); ok {
+			if err := create.StorageCreateEdgesSettled(context.Background()); err != nil {
+				return nil, &tarp.OpError{Operation: "settle Create Edge descriptors", Outcome: tarp.Committed, Err: err}
+			}
+		}
 		if prepared != nil {
 			*prepared = nextOrigins
 		}

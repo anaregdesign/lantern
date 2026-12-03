@@ -602,3 +602,163 @@ func TestEdgeCreateUsesCertifiedAbsenceAndCausalFloors(t *testing.T) {
 		t.Fatalf("Create changed the original pinned Source: %+v/%t/%v", got, found, err)
 	}
 }
+
+func TestEdgeCreateOnCertifiedDurableOnlyHeaders(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(100, 0)
+	deadline := at.Add(time.Hour)
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall, NodeID: db.NodeID()} }
+	occupied := EdgeKey[string]{Tail: "tail", Head: "occupied"}
+	elapsed := EdgeKey[string]{Tail: "tail", Head: "elapsed"}
+	empty := EdgeKey[string]{Tail: "tail", Head: "empty"}
+	absent := EdgeKey[string]{Tail: "tail", Head: "new"}
+	original := graphstore.Source{Weight: 5, HLC: stamp(2), Expiration: deadline}
+	resetID := graphstore.SourceID{}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range []string{occupied.Tail, occupied.Head, elapsed.Head, empty.Head, absent.Head} {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key, HLC: stamp(1)}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, occupied, graphstore.Edge{HLC: stamp(2)}, graphstore.Source{HLC: stamp(2), Weight: 1}),
+			rows.ReplaceSource(w, gen, occupied, graphstore.SourceID{ContribID: ContribID{1}}, nil, &graphstore.Source{HLC: stamp(3), Weight: -1}),
+			putTestResetEdge(rows, w, gen, elapsed, graphstore.Edge{HLC: stamp(2), LastOrdinal: 9}, original),
+			putTestResetEdge(rows, w, gen, empty, graphstore.Edge{HLC: stamp(2)}, original),
+			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return at }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		prepareTestUnprojectedEdges(t, graph, view, occupied, elapsed, empty)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A selected header can remain after its last Source is removed, or
+	// while its elapsed physical Source waits for reclamation.
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.ReplaceSource(w, gen, empty, resetID, &original, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	at = deadline
+	durableBefore := graph.storage.unprojectedEdgeCount
+	items := []EdgeItem[string]{
+		{Tail: occupied.Tail, Head: occupied.Head, Weight: 9},
+		{Tail: elapsed.Tail, Head: elapsed.Head, Weight: 6, Expiration: at.Add(time.Minute)},
+		{Tail: empty.Tail, Head: empty.Head, Weight: 7},
+		{Tail: absent.Tail, Head: absent.Head, Weight: 8},
+		{Tail: empty.Tail, Head: empty.Head, Weight: 10},
+		{Tail: occupied.Tail, Head: "missing", Weight: 1},
+		{Tail: elapsed.Tail, Head: elapsed.Head, Weight: 2, Expiration: at},
+	}
+	want := []CreateOutcome{
+		CreateOutcomeEdgeExists, CreateOutcomeCreatedAndLive, CreateOutcomeCreatedAndLive, CreateOutcomeCreatedAndLive,
+		CreateOutcomeEdgeExists, CreateOutcomeEndpointNotLive, CreateOutcomeExpired,
+	}
+	if replay, err := graph.BeginEdgeCreateReplay(items[:1], stamp(9)); err == nil || replay != nil || graph.StorageError() != nil {
+		t.Fatalf("accepted-effect replay failed to reject a live durable collision: %v/%v/%v", replay, err, graph.StorageError())
+	}
+	begin := func() *EdgeCreateTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.BeginEdgeCreate(items, stamp(9))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		if !slices.Equal(tx.Result(), want) {
+			t.Fatalf("durable Create outcomes = %v, want %v", tx.Result(), want)
+		}
+		if graph.edges.count() != 3 || graph.storage.unprojectedEdgeCount != durableBefore-2 || graph.edgeCountLocked() != durableBefore+1 {
+			t.Fatal("Create did not transfer exactly the two replaced header credits")
+		}
+		return tx
+	}
+	accepted := StorageKeys[string]{Edges: []EdgeKey[string]{elapsed, empty, absent}, SkipImplicitVertices: true}
+	refused := errors.New("refuse Create writer")
+	tx := begin()
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		if err := tx.StoreRows(ctx, rows, snap, w, gen, accepted); err != nil {
+			return err
+		}
+		return refused
+	}); !errors.Is(err, refused) {
+		t.Fatalf("Create writer refusal = %v", err)
+	}
+	tx.Abort()
+	if graph.edges.count() != 0 || graph.storage.unprojectedEdgeCount != durableBefore || graph.dict.len() != 0 {
+		t.Fatal("refused Create changed original occupancy or dictionary")
+	}
+
+	tx = begin()
+	expected := graph.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, accepted)
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph.StoragePublished(accepted)
+	if err := graph.StorageEdgeWritePublished(expected.Edge, published.Edge, accepted); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.StorageCreateEdgesSettled(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	if graph.edges.count() != 0 || graph.storage.unprojectedEdgeCount != durableBefore+1 ||
+		graph.EdgeCount() != durableBefore+1 || graph.dict.len() != 0 {
+		t.Fatal("selected Create rehydrated the durable topology")
+	}
+	if got, found, err := rows.GetSource(old.Snapshot, old.Generation, elapsed, resetID); err != nil || !found || !got.Equal(original) {
+		t.Fatalf("Create changed the old pinned Source = %+v/%t/%v", got, found, err)
+	}
+	if got, found, err := rows.GetSource(old.Snapshot, old.Generation, empty, resetID); err != nil || found {
+		t.Fatalf("Create changed the old pinned empty header = %+v/%t/%v", got, found, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for i, key := range accepted.Edges {
+			item := items[i+1]
+			source, present, err := rows.GetSource(view.Snapshot, view.Generation, key, resetID)
+			want := graphstore.Source{Weight: item.Weight, HLC: stamp(9), Expiration: item.Expiration}
+			if err != nil || !present || !source.Equal(want) {
+				t.Fatalf("selected Create Source %v = %+v/%t/%v", key, source, present, err)
+			}
+		}
+		return view.Rows().VerifyGraphMetadata(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
