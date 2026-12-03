@@ -412,6 +412,99 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 	checkRetired(0, 0)
 }
 
+func TestRowCopyPreservesLargestLegalRowAndSmallTail(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	db, err := Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	key := func(gen uint64, index uint32) []byte {
+		return binary.BigEndian.AppendUint32(append(ServicePrefix(gen), 1), index)
+	}
+	const tail = 513
+	large := bytes.Repeat([]byte{0xa5}, maxRecordBytes-len(key(1, 0))-48)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		writer.Put(key(gen, 0), large)
+		for i := uint32(1); i <= tail; i++ {
+			writer.Put(key(gen, i), []byte("small"))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+
+	if err := ReplaceRowsForOwnerTest(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	assertRows := func(view *ReadView) {
+		t.Helper()
+		got, err := view.Snapshot.Get(key(view.Generation, 0))
+		if err != nil || !bytes.Equal(got, large) {
+			t.Fatalf("largest row in generation %d: %d bytes, %v", view.Generation, len(got), err)
+		}
+		for i := uint32(1); i <= tail; i++ {
+			got, err := view.Snapshot.Get(key(view.Generation, i))
+			if err != nil || string(got) != "small" {
+				t.Fatalf("small row %d in generation %d: %q, %v", i, view.Generation, got, err)
+			}
+		}
+	}
+	var selected uint64
+	if err := db.WithReadView(func(view *ReadView) error {
+		selected = view.Generation
+		if selected == old.Generation || view.Revision != old.Revision+1 || view.Lineage() != old.Lineage() {
+			t.Fatal("replacement changed logical lineage or selected the wrong cut")
+		}
+		assertRows(view)
+		got, err := view.Rows().ServiceRecord(0x6f)
+		if err != nil || string(got) != "copy witness" {
+			t.Fatalf("copied mutation row = %q, %v", got, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.raw.Get(generationMarker(old.Generation)); err != nil {
+		t.Fatal("old pin lost its physical generation", err)
+	}
+	assertRows(old)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.raw.Get(generationMarker(old.Generation)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatal("old generation marker survived release and reclaim", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db = reopened
+	if err := db.WithReadView(func(view *ReadView) error {
+		if view.Generation != selected || view.Revision != old.Revision+1 {
+			t.Fatal("Full reopen moved the selected cut")
+		}
+		assertRows(view)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // ReplaceRowsForOwnerTest exercises the production generation copy without
 // manufacturing the engine's segment-count limit in a cross-package test.
 func ReplaceRowsForOwnerTest(ctx context.Context, db *DB) error {

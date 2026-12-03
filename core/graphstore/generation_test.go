@@ -2,6 +2,7 @@ package graphstore
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
@@ -215,6 +216,64 @@ func TestGenerationReclaimPagesKeepSelectedAndPinnedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRow(old.Generation, "")
+}
+
+func TestGenerationReclaimKeepsMarkerAtChunkBoundary(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	db, err := Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tail = 257
+	key := func(gen uint64, index uint32) []byte {
+		return binary.BigEndian.AppendUint32(append(ServicePrefix(gen), 1), index)
+	}
+	if err := target.Apply(func(gen uint64, writer Writer) error {
+		for i := uint32(1); i <= tail; i++ {
+			writer.Put(key(gen, i), []byte("hidden"))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	target.Abort()
+	db.mu.Lock()
+	done, err := db.reclaimChunk(ctx, target.ID())
+	db.mu.Unlock()
+	if err != nil || done {
+		t.Fatalf("first reclaim chunk = %t, %v", done, err)
+	}
+	if _, err := db.raw.Get(key(target.ID(), tail-1)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatal("first chunk left its last row", err)
+	}
+	if value, err := db.raw.Get(key(target.ID(), tail)); err != nil || string(value) != "hidden" {
+		t.Fatalf("look-ahead row was deleted: %q, %v", value, err)
+	}
+	if _, err := db.raw.Get(generationMarker(target.ID())); err != nil {
+		t.Fatal("partial cleanup lost its marker", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db = reopened
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.raw.Get(key(target.ID(), tail)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatal("reopened cleanup did not delete the look-ahead row", err)
+	}
+	if _, err := db.raw.Get(generationMarker(target.ID())); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatal("reopened cleanup left the completed marker", err)
+	}
 }
 
 func TestGenerationReclaimRejectsInvalidMarkers(t *testing.T) {

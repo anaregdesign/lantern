@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
 	"syscall"
 	"testing"
 
@@ -140,5 +141,29 @@ func TestGenerationBatchStopsAfterWriteFailure(t *testing.T) {
 	}
 	if err := writer.Flush(); !errors.Is(err, syscall.ENOSPC) || commits != 2 {
 		t.Fatalf("failed stream attempted %d commits, err=%v", commits, err)
+	}
+}
+
+func TestGenerationBatchReleasesOversizeRowArena(t *testing.T) {
+	var committed []uint64
+	batch := newGenerationBatch(t.Context(), 1, 512, 512, func(writer *generationWriter) error {
+		committed = append(committed, writer.bytes)
+		return nil
+	})
+	key := append(ServicePrefix(1), 1)
+	const large = 1024
+	batch.Put(key, make([]byte, large))
+	if err := batch.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.ValueOf(batch.rows.batch).IsZero() {
+		t.Fatal("oversize row retained a backing arena after the chunk was written")
+	}
+	batch.Put(key, []byte{1})
+	if err := batch.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(committed) != 2 || committed[0] != uint64(large+len(key)+48) || committed[1] != uint64(1+len(key)+48) {
+		t.Fatalf("wrong physical chunk sizes: %v", committed)
 	}
 }
