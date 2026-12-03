@@ -172,30 +172,20 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			return nil
 		}
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
-		if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
-			return nil
-		}
 		physical := graphstore.EdgeKey[S](key)
 		bucket := byKey[key]
 		if bucket == nil {
-			actual, found, err := rows.GetEdge(view.Snapshot, view.Generation, physical)
-			if err != nil {
-				return err
-			}
-			bucket, err = s.prepareStoredAppendBucket(key, actual, found, now)
+			var err error
+			bucket, err = s.prepareStoredAppendBucket(ctx, view, key, now)
 			if err != nil || bucket == nil {
 				return err
 			}
+			preimage := bucket.floorCut
 			bucket.edgeOnly = true
-			preimage, err := readStoredEdgeCausalFloors(ctx, rows, view, physical, actual, found)
-			if err != nil {
-				return err
-			}
-			bucket.floorCut = preimage
-			bucket.sharedHeader = !found && actual == (graphstore.Edge{}) && edgeAddFloorFree(preimage.state()) &&
+			bucket.sharedHeader = !preimage.present && preimage.header == (graphstore.Edge{}) && edgeAddFloorFree(preimage.state()) &&
 				(c.appliedEdgeTombstoneWitness().Certified() || !c.edgeHasFloorsLocked(key))
 			if bucket.mayExpire {
-				observed, err := rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, actual, now, nil)
+				observed, err := rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, preimage.header, now, nil)
 				if err != nil {
 					return err
 				}
@@ -277,6 +267,9 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			continue
 		}
 		if bucket.create {
+			if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[S](bucket.plan.key)); err != nil {
+				return err
+			}
 			// Protected replay may retain a Source with a truly absent
 			// endpoint. A committed omitted endpoint needs its descriptor
 			// before the first retained bucket becomes visible.
@@ -307,12 +300,9 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				endpointPromotions[endpoint] = before
 			}
 		}
-		if bucket.sharedHeader && bucket.create && len(bucket.sources) != 0 {
+		if bucket.create && bucket.sharedHeader && len(bucket.sources) != 0 {
 			key := bucket.plan.key
 			if err := readEndpoints(EdgeItem[S]{Tail: key.Tail, Head: key.Head}, false); err != nil {
-				return err
-			}
-			if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[S](key)); err != nil {
 				return err
 			}
 		}
@@ -503,26 +493,36 @@ func mergeStoredEdgeSources(ctx context.Context, sources []storedEdgeAppendSourc
 	return ctx.Err()
 }
 
-func (s *stagedEdgeAdd[S, T]) prepareStoredAppendBucket(key EdgeKey[S], committed graphstore.Edge, present bool, now time.Time) (*storedEdgeAppendBucket[S], error) {
+func (s *stagedEdgeAdd[S, T]) prepareStoredAppendBucket(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], now time.Time) (*storedEdgeAppendBucket[S], error) {
 	c := s.cache
 	before := c.edges.bucket(key.Tail, key.Head)
-	preimage := c.appliedEdgeHeaderLocked(key, before)
-	if preimage.kind == appliedEdgeDirty || preimage.kind == appliedEdgeOwnedAbsence {
+	projection := c.appliedEdgeHeaderLocked(key, before)
+	if projection.kind == appliedEdgeDirty || projection.kind == appliedEdgeOwnedAbsence {
 		return nil, nil
 	}
-	if !preimage.agreesWithCommitted(committed, present) {
-		return nil, fmt.Errorf("%w: committed Edge Add differs from its projection", graphstore.ErrInvalidRow)
+	committed, err := c.readSettledEdgeWritePreimageLocked(ctx, view, key)
+	if errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		return nil, nil
 	}
-	if preimage.kind == appliedEdgeMissing {
-		return &storedEdgeAppendBucket[S]{plan: &stagedEdgeAddPlan[S]{key: key}}, nil
+	if err != nil {
+		return nil, err
+	}
+	if err := committed.requireCompleteProjection(projection); err != nil {
+		return nil, err
+	}
+	if !committed.present {
+		return &storedEdgeAppendBucket[S]{plan: &stagedEdgeAddPlan[S]{key: key}, floorCut: committed}, nil
 	}
 	tailID, headID, found := c.edges.lookupIDs(key.Tail, key.Head)
 	if !found {
 		return nil, fmt.Errorf("%w: committed Edge Add dictionary drift", graphstore.ErrInvalidRow)
 	}
 	plan := &stagedEdgeAddPlan[S]{key: key, tailID: tailID, headID: headID, before: before}
-	mayExpire := preimage.summaryInvalid || !cache.IsLiveAt(preimage.summary.Earliest, now)
-	return &storedEdgeAppendBucket[S]{plan: plan, header: committed, present: true, summary: preimage.summary, mayExpire: mayExpire}, nil
+	mayExpire := projection.summaryInvalid || !cache.IsLiveAt(projection.summary.Earliest, now)
+	return &storedEdgeAppendBucket[S]{
+		plan: plan, header: committed.header, present: true, floorCut: committed,
+		summary: projection.summary, mayExpire: mayExpire,
+	}, nil
 }
 
 // storedAppendEndpointClocks takes revival stamps from the same committed
@@ -610,7 +610,7 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppendOnCut(ctx context.Context, rows *
 		if !current.equal(bucket.floorCut) {
 			return fmt.Errorf("%w: Edge Add predecessor changed before publication", graphstore.ErrInvalidRow)
 		}
-		if bucket.create && bucket.sharedHeader {
+		if bucket.create {
 			if err := rows.VerifyNoEdgeRows(ctx, snap, gen, key); err != nil {
 				return err
 			}

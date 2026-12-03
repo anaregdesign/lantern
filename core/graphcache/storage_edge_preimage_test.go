@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,6 +137,8 @@ func TestStoredEdgeMutationsRequireMatchingSelectedProjection(t *testing.T) {
 			}
 			if err := test.plan(serving); !errors.Is(err, graphstore.ErrInvalidRow) {
 				t.Fatalf("missing descriptor in a complete projection matched a committed Edge: %v", err)
+			} else if test.name != "ContributionDelete" && !strings.Contains(err.Error(), "committed Edge has no applied topology descriptor") {
+				t.Fatalf("checked primary with no descriptor was not distinguished: %v", err)
 			}
 			if _, present, err := rows.GetEdge(active.Snapshot, active.Generation, physical); err != nil || !present {
 				t.Fatalf("retained zero-sum Edge missing from old pin: %t/%v", present, err)
@@ -332,5 +335,132 @@ func TestGraphFirstEdgeWriterPublishesOriginalCausalEffect(t *testing.T) {
 				t.Fatalf("old pin lost the original causal rows: %+v/%v", pinned, err)
 			}
 		})
+	}
+}
+
+func TestSettledEdgeWritesCheckAbsentBucketOnBothCuts(t *testing.T) {
+	type stagedWrite interface {
+		Abort()
+		StoreRows(context.Context, *graphstore.Rows[string, string], *tarp.Snapshot, graphstore.Writer, uint64, StorageKeys[string]) error
+	}
+	for _, kind := range []string{"Add", "Delete"} {
+		for _, phase := range []string{"admission", "publication"} {
+			t.Run(kind+"/"+phase, func(t *testing.T) {
+				ctx := t.Context()
+				db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = db.Close() })
+				rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Unix(100, 0)
+				key := EdgeKey[string]{Tail: "tail", Head: "head"}
+				stamp := hlc.Timestamp{WallNs: 3}
+				physical := graphstore.EdgeKey[string](key)
+				d3 := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
+				d4 := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}
+				oldFloor := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: now.Add(time.Hour)}
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					return errors.Join(
+						rows.PutFloor(w, gen, d3, graphstore.Floor{HLC: oldFloor.HLC}),
+						rows.PutFloor(w, gen, d4, oldFloor),
+						rows.MarkSourceOrder(w, gen),
+					)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+					t.Fatal(err)
+				}
+				oldCut, err := db.Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = oldCut.Close() })
+				graph := NewGraphCacheWithStaging[string, string](time.Hour)
+				graph.applicationClock = func() time.Time { return now }
+				if err := graph.RestoreStorage(ctx, rows, oldCut); err != nil {
+					t.Fatal(err)
+				}
+				if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+					t.Fatal(err)
+				}
+				orphan := graphstore.SourceID{ContribID: ContribID{1}}
+				writeOrphan := func() {
+					t.Helper()
+					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+						return rows.ReplaceSource(w, gen, physical, orphan, nil, &graphstore.Source{HLC: stamp, Weight: 7})
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if phase == "admission" {
+					writeOrphan()
+				}
+				begin := func() (stagedWrite, error) {
+					if kind == "Add" {
+						tx, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{{
+							Tail: key.Tail, Head: key.Head, ContribID: ContribID{2}, Weight: 2, NoEndpointCreation: true,
+						}}, stamp, nil)
+						if tx == nil {
+							return nil, err
+						}
+						if outcome := tx.Result()[0]; !outcome.Accepted || outcome.Effective != 2 {
+							t.Errorf("Add result = %+v", outcome)
+						}
+						return tx, err
+					}
+					tx, err := graph.PrepareStoredEdgeDelete(ctx, []EdgeKey[string]{key}, stamp, now.Add(2*time.Hour), true)
+					if tx == nil {
+						return nil, err
+					}
+					if outcome := tx.Result()[0]; !outcome.Accepted || outcome.Existed {
+						t.Errorf("Delete result = %+v", outcome)
+					}
+					tx.Apply()
+					return tx, err
+				}
+				tx, err := begin()
+				if tx != nil {
+					t.Cleanup(tx.Abort)
+				}
+				if phase == "admission" {
+					if tx != nil || !errors.Is(err, graphstore.ErrInvalidRow) ||
+						!strings.Contains(err.Error(), "orphan Source rows without an Edge") ||
+						!errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) {
+						t.Fatalf("orphan Source passed admission: transaction=%t, error=%v, storage=%v", tx != nil, err, graph.StorageError())
+					}
+				} else {
+					if tx == nil || err != nil {
+						t.Fatalf("clean absent bucket failed admission: transaction=%t, error=%v", tx != nil, err)
+					}
+					writeOrphan()
+					if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+						return tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true})
+					}); !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "orphan Source rows without an Edge") {
+						t.Fatalf("publication did not reject the orphan Source: %v", err)
+					}
+					tx.Abort()
+				}
+				if graph.edges.bucket(key.Tail, key.Head) != nil {
+					t.Fatal("rejected operation left a bucket in the applied topology")
+				}
+				if err := rows.VerifyNoEdgeRows(ctx, oldCut.Snapshot, oldCut.Generation, physical); err != nil {
+					t.Fatalf("old pin changed: %v", err)
+				}
+				if err := db.WithReadView(func(current *graphstore.ReadView) error {
+					before, err := readStoredEdgeCausalPreimage(ctx, rows, current, physical)
+					if err == nil && (before.present || before.barrier != oldFloor.HLC || !before.tombstone.matchesFloor(oldFloor)) {
+						t.Fatalf("failed edit published a primary or floor: %+v", before)
+					}
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }

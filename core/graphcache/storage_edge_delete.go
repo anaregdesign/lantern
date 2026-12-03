@@ -8,7 +8,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore"
-	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -80,20 +79,17 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		if seen {
 			s.outcomes[i].Existed = remains
 		} else {
-			if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
-				return errStoredEdgeAddNeedsOwner
-			}
 			physical := graphstore.EdgeKey[S](key)
-			decision, err := readCommittedEdgeDelete(ctx, c.storage.rows, view, physical, s.ts, now)
+			before, err := c.readSettledEdgeWritePreimageLocked(ctx, view, key)
 			if err != nil {
 				return err
 			}
-			if !decision.accepted {
+			if before.state().transition(deleteWrite, s.ts, now) != installDelete {
 				continue
 			}
 			var committed *edgeCausalPreimage
 			if c.readsCertifiedServingEdgeFloorsLocked() {
-				committed = &decision.edgeCausalPreimage
+				committed = &before
 			}
 			plan, err := s.planBucketLocked(key, committed)
 			if err != nil {
@@ -103,47 +99,34 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			if preimage.kind == appliedEdgeOwnedAbsence {
 				return errStoredEdgeAddNeedsOwner
 			}
-			if !preimage.agreesWithCommitted(decision.header, decision.present) {
-				return fmt.Errorf("%w: committed Edge differs from its projection", graphstore.ErrInvalidRow)
+			if err := before.requireCompleteProjection(preimage); err != nil {
+				return err
 			}
 			var edit storedEdgeDeleteEdit[S]
-			if decision.present {
+			if before.present {
 				keep := func(id graphstore.SourceID, source graphstore.Source) bool {
 					return id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, s.ts) && cache.IsLiveAt(source.Expiration, now)
 				}
-				after := graphstore.Edge{LastOrdinal: decision.header.LastOrdinal}
-				removal, err := c.storage.rows.PlanSourceRemoval(ctx, view, physical, decision.header, after, now, keep)
+				after := graphstore.Edge{LastOrdinal: before.header.LastOrdinal}
+				removal, err := c.storage.rows.PlanSourceRemoval(ctx, view, physical, before.header, after, now, keep)
 				if err != nil {
 					return err
 				}
 				edit.removal = removal
 				plan.after = projectStoredBucket(removal.Header(), removal.Remaining())
+			} else if err := c.storage.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical); err != nil {
+				return err
 			}
-			edit.causal = edgeCausalOverlay{before: decision.edgeCausalPreimage, after: plan.causalBefore.afterDelete(plan.after, s.ts, s.expireAt)}
+			edit.causal = edgeCausalOverlay{before: before, after: plan.causalBefore.afterDelete(plan.after, s.ts, s.expireAt)}
 			s.stored.edits[key] = edit
 			s.plans = append(s.plans, plan)
-			s.outcomes[i].Existed = decision.present
+			s.outcomes[i].Existed = before.present
 			accepted[key] = plan.after != nil
 		}
 		s.outcomes[i].Accepted = true
 		s.accepted = append(s.accepted, IndexedEdgeDelete[S]{Index: i, Key: key})
 	}
 	return ctx.Err()
-}
-
-type committedEdgeDelete struct {
-	edgeCausalPreimage
-	accepted bool
-}
-
-// Prove the header and causal decision before scanning any retained Sources.
-// The caller must also match the applied topology on this view.
-func readCommittedEdgeDelete[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], ts hlc.Timestamp, now time.Time) (committedEdgeDelete, error) {
-	before, err := readStoredEdgeCausalPreimage(ctx, rows, view, key)
-	if err != nil {
-		return committedEdgeDelete{}, err
-	}
-	return committedEdgeDelete{edgeCausalPreimage: before, accepted: before.state().transition(deleteWrite, ts, now) == installDelete}, nil
 }
 
 func (s *stagedEdgeDelete[S, T]) checkCausalCapacityLocked() error {
@@ -188,6 +171,8 @@ func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *grap
 				if err := rows.StageSourceRemoval(ctx, snap, b, gen, edit.removal); err != nil {
 					return err
 				}
+			} else if err := rows.VerifyNoEdgeRows(ctx, snap, gen, key); err != nil {
+				return err
 			}
 			if err := stageEdgeCausalFloors(rows, b, gen, key, edit.causal); err != nil {
 				return err

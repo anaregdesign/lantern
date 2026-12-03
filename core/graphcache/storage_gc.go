@@ -868,7 +868,7 @@ func (c *GraphCache[S, T]) edgeDeadlineExpiryOverlayLocked(effect graphstore.Flo
 		tombstone: tombstoneEntry{ts: effect.Floor.HLC, expiration: effect.Floor.Expiration},
 	}
 	if retirement, pending := c.storage.contributionEdgeRetirements[key]; pending {
-		if applied.kind != appliedEdgeMissing || !retirement.before.equal(before) ||
+		if applied.kind != appliedEdgeUnprojected || !retirement.before.equal(before) ||
 			!retirement.after.tombstone.matchesFloor(effect.Floor) {
 			return edgeCausalOverlay{}, fmt.Errorf("%w: reclaimed Edge deadline differs from its pending contribution retirement", graphstore.ErrInvalidRow)
 		}
@@ -914,7 +914,7 @@ func (c *GraphCache[S, T]) edgeExpiryOverlayLocked(effect graphstore.EdgeExpiry[
 	}
 	if retained, ok := c.storage.contributionEdgeRetirements[key]; ok {
 		applied := c.appliedEdgeHeaderLocked(key, bucket)
-		if c.storage.pendingContributionDeletes[key] != 0 || applied.kind != appliedEdgeMissing ||
+		if c.storage.pendingContributionDeletes[key] != 0 || applied.kind != appliedEdgeUnprojected ||
 			!retained.before.equal(before) || !retained.after.equal(after) {
 			return edgeCausalOverlay{}, fmt.Errorf("%w: reclaimed Edge differs from its pending contribution retirement", graphstore.ErrInvalidRow)
 		}
@@ -933,7 +933,7 @@ func (c *GraphCache[S, T]) edgeExpiryOverlayLocked(effect graphstore.EdgeExpiry[
 	applied := c.appliedEdgePreimageLocked(key, bucket)
 	// Private recovery has already skipped expired buckets and transferred
 	// their clocks to D3 at its original application sample.
-	if allowNormalized && applied.kind == appliedEdgeMissing && applied.matchesNormalized(after, c.storage.recoveryAt) {
+	if allowNormalized && applied.kind == appliedEdgeUnprojected && applied.matchesNormalized(after, c.storage.recoveryAt) {
 		return edgeCausalOverlay{before: applied.edgeCausalPreimage, after: applied.edgeCausalPreimage}, nil
 	}
 	if applied.kind != appliedEdgeCold || !applied.matchesNormalized(before, c.storage.recoveryAt) {
