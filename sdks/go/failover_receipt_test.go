@@ -1,12 +1,15 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestFailoverContributionDeleteReceiptPinsMatchingEndpoint(t *testing.T) {
@@ -17,24 +20,25 @@ func TestFailoverContributionDeleteReceiptPinsMatchingEndpoint(t *testing.T) {
 	firstCalls, secondCalls := 0, 0
 	first := &fakeNode{
 		getReceiptCapabilityFn: func(context.Context) (ReceiptCapability, error) { return other, nil },
-		deleteEdgeContributionsWithReceiptFn: func(context.Context, []EdgeContributionRef, ReceiptContext) ([]EdgeContributionDeleteReceiptResult, error) {
+		deleteEdgeContributionsFn: func(context.Context, *pb.DeleteEdgeContributionsRequest) (*pb.DeleteEdgeContributionsResponse, error) {
 			firstCalls++
 			return nil, errors.New("wrong endpoint received mutation")
 		},
 	}
 	second := &fakeNode{
 		getReceiptCapabilityFn: func(context.Context) (ReceiptCapability, error) { return capability, nil },
-		deleteEdgeContributionsWithReceiptFn: func(_ context.Context, refs []EdgeContributionRef, got ReceiptContext) ([]EdgeContributionDeleteReceiptResult, error) {
+		deleteEdgeContributionsFn: func(_ context.Context, req *pb.DeleteEdgeContributionsRequest) (*pb.DeleteEdgeContributionsResponse, error) {
 			secondCalls++
+			if !proto.Equal(req.GetReceiptContext(), receiptContextToProto(contextValue)) {
+				t.Fatalf("wire receipt context = %v", req.GetReceiptContext())
+			}
 			if secondCalls == 1 {
 				return nil, wrapConnectErr(connect.NewError(connect.CodeUnavailable, errors.New("response lost")))
 			}
-			return []EdgeContributionDeleteReceiptResult{{
-				Contribution: refs[0], OperationID: got.OperationIDs[0], Existed: true,
-			}}, nil
+			return &pb.DeleteEdgeContributionsResponse{Deleted: 1, Existed: []bool{true}}, nil
 		},
 	}
-	f := &Failover{nodes: []failoverNode{first, second}, retry: testRetryPolicy(2)}
+	f := &Failover{nodes: fakeLanterns(t, first, second), retry: testRetryPolicy(2)}
 	result, err := f.DeleteEdgeContributionWithReceipt(context.Background(), "tail", "head", id, contextValue)
 	if err != nil || !result.Existed || result.OperationID != contextValue.OperationIDs[0] ||
 		firstCalls != 0 || secondCalls != 2 {
@@ -50,25 +54,17 @@ func TestFailoverReceiptDeleteNeverRotates(t *testing.T) {
 		getReceiptCapabilityFn: func(context.Context) (ReceiptCapability, error) {
 			return capability, nil
 		},
-		deleteEdgesWithReceiptFn: func(
-			context.Context,
-			[]EdgeRef,
-			ReceiptContext,
-		) ([]EdgeDeleteReceiptResult, error) {
+		deleteEdgesFn: func(context.Context, *pb.DeleteEdgesRequest) (*pb.DeleteEdgesResponse, error) {
 			firstCalls++
 			return nil, wrapConnectErr(connect.NewError(connect.CodeUnavailable, errors.New("response lost")))
 		},
 	}
-	second := &fakeNode{deleteEdgesWithReceiptFn: func(
-		context.Context,
-		[]EdgeRef,
-		ReceiptContext,
-	) ([]EdgeDeleteReceiptResult, error) {
+	second := &fakeNode{deleteEdgesFn: func(context.Context, *pb.DeleteEdgesRequest) (*pb.DeleteEdgesResponse, error) {
 		secondCalls++
-		return []EdgeDeleteReceiptResult{{Existed: true}}, nil
+		return &pb.DeleteEdgesResponse{Deleted: 1, Existed: []bool{true}}, nil
 	}}
 	f := &Failover{
-		nodes: []failoverNode{first, second},
+		nodes: fakeLanterns(t, first, second),
 		retry: testRetryPolicy(3),
 	}
 	if _, err := f.DeleteEdgeWithReceipt(context.Background(), "tail", "head", receiptContext); !errors.Is(err, ErrUnavailable) {
@@ -90,11 +86,7 @@ func TestFailoverReceiptDeleteFindsAndPinsPersistedEndpoint(t *testing.T) {
 			firstCapabilityCalls++
 			return other, nil
 		},
-		deleteEdgesWithReceiptFn: func(
-			context.Context,
-			[]EdgeRef,
-			ReceiptContext,
-		) ([]EdgeDeleteReceiptResult, error) {
+		deleteEdgesFn: func(context.Context, *pb.DeleteEdgesRequest) (*pb.DeleteEdgesResponse, error) {
 			firstDeleteCalls++
 			return nil, errors.New("wrong endpoint received mutation")
 		},
@@ -104,27 +96,19 @@ func TestFailoverReceiptDeleteFindsAndPinsPersistedEndpoint(t *testing.T) {
 			secondCapabilityCalls++
 			return capability, nil
 		},
-		deleteEdgesWithReceiptFn: func(
-			_ context.Context,
-			refs []EdgeRef,
-			got ReceiptContext,
-		) ([]EdgeDeleteReceiptResult, error) {
+		deleteEdgesFn: func(_ context.Context, req *pb.DeleteEdgesRequest) (*pb.DeleteEdgesResponse, error) {
 			secondDeleteCalls++
-			if got.Continuity != receiptContext.Continuity {
-				t.Fatalf("continuity = %+v, want %+v", got.Continuity, receiptContext.Continuity)
+			if !proto.Equal(req.GetReceiptContext(), receiptContextToProto(receiptContext)) {
+				t.Fatalf("wire receipt context = %v", req.GetReceiptContext())
 			}
 			if secondDeleteCalls == 1 {
 				return nil, wrapConnectErr(connect.NewError(connect.CodeUnavailable, errors.New("response lost")))
 			}
-			return []EdgeDeleteReceiptResult{{
-				Edge:        refs[0],
-				OperationID: got.OperationIDs[0],
-				Existed:     true,
-			}}, nil
+			return &pb.DeleteEdgesResponse{Deleted: 1, Existed: []bool{true}}, nil
 		},
 	}
 	f := &Failover{
-		nodes: []failoverNode{first, second},
+		nodes: fakeLanterns(t, first, second),
 		retry: testRetryPolicy(2),
 	}
 
@@ -132,8 +116,8 @@ func TestFailoverReceiptDeleteFindsAndPinsPersistedEndpoint(t *testing.T) {
 	if err != nil || !result.Existed {
 		t.Fatalf("result = (%+v, %v)", result, err)
 	}
-	if firstCapabilityCalls != 1 || secondCapabilityCalls != 1 {
-		t.Fatalf("capability calls first=%d second=%d, want 1/1", firstCapabilityCalls, secondCapabilityCalls)
+	if firstCapabilityCalls != 1 || secondCapabilityCalls != 3 {
+		t.Fatalf("capability calls first=%d second=%d, want discovery and selected attempt proofs (1/3)", firstCapabilityCalls, secondCapabilityCalls)
 	}
 	if firstDeleteCalls != 0 || secondDeleteCalls != 2 {
 		t.Fatalf("delete calls first=%d second=%d, want 0/2", firstDeleteCalls, secondDeleteCalls)
@@ -146,7 +130,7 @@ func TestFailoverReceiptDeleteRejectsMalformedContextBeforeDiscovery(t *testing.
 		capabilityCalls++
 		return ReceiptCapability{}, nil
 	}}
-	f := &Failover{nodes: []failoverNode{node}}
+	f := &Failover{nodes: fakeLanterns(t, node)}
 
 	if _, err := f.DeleteEdgeWithReceipt(
 		context.Background(),
@@ -159,8 +143,8 @@ func TestFailoverReceiptDeleteRejectsMalformedContextBeforeDiscovery(t *testing.
 	if capabilityCalls != 0 {
 		t.Fatalf("capability calls = %d, want 0", capabilityCalls)
 	}
-	if f.cur.Load() != 0 {
-		t.Fatalf("cursor moved to %d", f.cur.Load())
+	if f.cur.Current(len(f.nodes)) != 0 {
+		t.Fatalf("cursor moved to %d", f.cur.Current(len(f.nodes)))
 	}
 }
 
@@ -175,15 +159,16 @@ func TestFailoverReceiptVertexPutFindsAndPinsPersistedEndpoint(t *testing.T) {
 		0x77,
 	)
 	firstCalls, secondCalls := 0, 0
+	expiration, err := receiptContext.expirationFromTTL(ReceiptMutationPutVertex, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var firstAttempt *pb.PutVerticesRequest
 	first := &fakeNode{
 		getReceiptCapabilityFn: func(context.Context) (ReceiptCapability, error) {
 			return other, nil
 		},
-		putVerticesWithReceiptFn: func(
-			context.Context,
-			[]VertexInput,
-			ReceiptContext,
-		) ([]VertexPutReceiptResult, error) {
+		putVerticesFn: func(context.Context, *pb.PutVerticesRequest) (*pb.PutVerticesResponse, error) {
 			firstCalls++
 			return nil, errors.New("wrong endpoint received mutation")
 		},
@@ -192,27 +177,27 @@ func TestFailoverReceiptVertexPutFindsAndPinsPersistedEndpoint(t *testing.T) {
 		getReceiptCapabilityFn: func(context.Context) (ReceiptCapability, error) {
 			return capability, nil
 		},
-		putVerticesWithReceiptFn: func(
-			_ context.Context,
-			inputs []VertexInput,
-			got ReceiptContext,
-		) ([]VertexPutReceiptResult, error) {
+		putVerticesFn: func(_ context.Context, req *pb.PutVerticesRequest) (*pb.PutVerticesResponse, error) {
 			secondCalls++
+			if !proto.Equal(req.GetReceiptContext(), receiptContextToProto(receiptContext)) ||
+				len(req.GetVertices()) != 1 || !VertexExpiration(req.GetVertices()[0]).Equal(expiration) {
+				t.Fatalf("unexpected receipt Put request: %v", req)
+			}
 			if secondCalls == 1 {
+				firstAttempt = proto.Clone(req).(*pb.PutVerticesRequest)
 				return nil, wrapConnectErr(connect.NewError(
 					connect.CodeUnavailable,
 					errors.New("response lost"),
 				))
 			}
-			return []VertexPutReceiptResult{{
-				Key:         inputs[0].Key,
-				OperationID: got.OperationIDs[0],
-				Outcome:     PutOutcomeAppliedAndLive,
-			}}, nil
+			if !proto.Equal(firstAttempt, req) {
+				t.Fatal("receipt Put retry changed the original request")
+			}
+			return &pb.PutVerticesResponse{Outcomes: []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}}, nil
 		},
 	}
 	f := &Failover{
-		nodes: []failoverNode{first, second},
+		nodes: fakeLanterns(t, first, second),
 		retry: testRetryPolicy(2),
 	}
 
@@ -249,16 +234,12 @@ func TestFailoverReceiptVertexDeleteRejectsUnsupportedEndpoint(t *testing.T) {
 		getReceiptCapabilityFn: func(context.Context) (ReceiptCapability, error) {
 			return capability, nil
 		},
-		deleteVerticesWithReceiptFn: func(
-			context.Context,
-			[]string,
-			ReceiptContext,
-		) ([]VertexDeleteReceiptResult, error) {
+		deleteVerticesFn: func(context.Context, *pb.DeleteVerticesRequest) (*pb.DeleteVerticesResponse, error) {
 			mutationCalls++
 			return nil, nil
 		},
 	}
-	f := &Failover{nodes: []failoverNode{node}}
+	f := &Failover{nodes: fakeLanterns(t, node)}
 
 	_, err := f.DeleteVertexWithReceipt(
 		context.Background(),
@@ -292,15 +273,12 @@ func TestFailoverReceiptAddFindsAndPinsPersistedEndpoint(t *testing.T) {
 		ContribID: testContribID(0x81),
 	}
 	firstCalls, secondCalls := 0, 0
+	var firstAttempt *pb.AddEdgesRequest
 	first := &fakeNode{
 		getReceiptCapabilityFn: func(context.Context) (ReceiptCapability, error) {
 			return other, nil
 		},
-		addEdgesWithReceiptFn: func(
-			context.Context,
-			[]EdgeAddReceiptInput,
-			ReceiptContext,
-		) ([]EdgeAddReceiptResult, error) {
+		addEdgesFn: func(context.Context, *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 			firstCalls++
 			return nil, errors.New("wrong endpoint received mutation")
 		},
@@ -309,31 +287,28 @@ func TestFailoverReceiptAddFindsAndPinsPersistedEndpoint(t *testing.T) {
 		getReceiptCapabilityFn: func(context.Context) (ReceiptCapability, error) {
 			return capability, nil
 		},
-		addEdgesWithReceiptFn: func(
-			_ context.Context,
-			inputs []EdgeAddReceiptInput,
-			got ReceiptContext,
-		) ([]EdgeAddReceiptResult, error) {
+		addEdgesFn: func(_ context.Context, req *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 			secondCalls++
+			if !proto.Equal(req.GetReceiptContext(), receiptContextToProto(receiptContext)) ||
+				len(req.GetEdges()) != 1 || !EdgeExpiration(req.GetEdges()[0]).Equal(input.Edge.Expiration) ||
+				len(req.GetContribIds()) != 1 || !bytes.Equal(req.GetContribIds()[0], input.ContribID.Bytes()) {
+				t.Fatalf("unexpected receipt Add request: %v", req)
+			}
 			if secondCalls == 1 {
+				firstAttempt = proto.Clone(req).(*pb.AddEdgesRequest)
 				return nil, wrapConnectErr(connect.NewError(
 					connect.CodeUnavailable,
 					errors.New("committed response lost"),
 				))
 			}
-			return []EdgeAddReceiptResult{{
-				Edge: EdgeRef{
-					Tail: inputs[0].Edge.Tail,
-					Head: inputs[0].Edge.Head,
-				},
-				ContribID:       inputs[0].ContribID,
-				OperationID:     got.OperationIDs[0],
-				EffectiveWeight: 2,
-			}}, nil
+			if !proto.Equal(firstAttempt, req) {
+				t.Fatal("receipt Add retry changed the original request")
+			}
+			return &pb.AddEdgesResponse{Written: 1, EffectiveWeights: []float32{2}}, nil
 		},
 	}
 	f := &Failover{
-		nodes: []failoverNode{first, second},
+		nodes: fakeLanterns(t, first, second),
 		retry: testRetryPolicy(2),
 	}
 
@@ -368,11 +343,7 @@ func TestFailoverReceiptAddNeverRotatesAfterAmbiguousResponse(t *testing.T) {
 		getReceiptCapabilityFn: func(context.Context) (ReceiptCapability, error) {
 			return capability, nil
 		},
-		addEdgesWithReceiptFn: func(
-			context.Context,
-			[]EdgeAddReceiptInput,
-			ReceiptContext,
-		) ([]EdgeAddReceiptResult, error) {
+		addEdgesFn: func(context.Context, *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 			firstCalls++
 			return nil, wrapConnectErr(connect.NewError(
 				connect.CodeUnavailable,
@@ -381,17 +352,13 @@ func TestFailoverReceiptAddNeverRotatesAfterAmbiguousResponse(t *testing.T) {
 		},
 	}
 	second := &fakeNode{
-		addEdgesWithReceiptFn: func(
-			context.Context,
-			[]EdgeAddReceiptInput,
-			ReceiptContext,
-		) ([]EdgeAddReceiptResult, error) {
+		addEdgesFn: func(context.Context, *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 			secondCalls++
-			return []EdgeAddReceiptResult{{EffectiveWeight: 2}}, nil
+			return &pb.AddEdgesResponse{Written: 1, EffectiveWeights: []float32{2}}, nil
 		},
 	}
 	f := &Failover{
-		nodes: []failoverNode{first, second},
+		nodes: fakeLanterns(t, first, second),
 		retry: testRetryPolicy(3),
 	}
 

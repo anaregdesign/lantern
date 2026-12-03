@@ -84,7 +84,7 @@ func (l *Lantern) GetCurrentUserID(ctx context.Context) (*string, error) {
 // GetCurrentUserID reads the current endpoint once, without retries or rotation.
 // Presence and authentication failures follow Lantern.GetCurrentUserID.
 func (f *Failover) GetCurrentUserID(ctx context.Context) (id *string, err error) {
-	err = f.callCurrent(ctx, "GetCurrentUserID", func(node failoverNode) error {
+	err = f.callCurrent(ctx, "GetCurrentUserID", func(node *Lantern) error {
 		var callErr error
 		id, callErr = node.GetCurrentUserID(ctx)
 		return callErr

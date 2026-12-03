@@ -7,7 +7,8 @@ requests according to their protobuf type and, where applicable, their
 mutation options.
 
 The [client package](../../) translates its public RetryPolicy options into
-a replay Policy. It also owns SDK method classification, endpoint rotation,
-and receipt continuity. Its unary, failover, and receipt paths use the same
-retry loop. The replay package imports the Go standard library, Connect, and
-the generated Lantern protobuf messages.
+a replay Policy and owns SDK method classification and receipt continuity.
+[Dispatch](../dispatch/) uses the request classification and retry loop
+for ordinary unary calls and owns sticky endpoint selection. The failover and
+receipt paths use the same retry loop. The replay package imports the Go
+standard library, Connect, and the generated Lantern protobuf messages.
