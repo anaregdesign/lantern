@@ -9,7 +9,36 @@ import subprocess
 import time
 
 
+LANTERN_MODULE = "github.com/anaregdesign/lantern"
 MODULES = (".", "core", "mcp", "pb", "sdks/go", "server")
+PHASES = ("list", "vet", "build", "test")
+# Include transitive local dependencies so an external or internal package
+# cannot introduce a forbidden dependency indirectly.
+MODULE_DEPENDENCIES = {
+    ".": set(MODULES),
+    "core": {"core"},
+    "mcp": {"mcp", "pb", "sdks/go"},
+    "pb": {"pb"},
+    "sdks/go": {"sdks/go", "pb"},
+    "server": {"server", "core", "pb"},
+}
+
+
+def module_path(module: str) -> str:
+    return LANTERN_MODULE if module == "." else f"{LANTERN_MODULE}/{module}"
+
+
+def check_imports(module: str, log: Path) -> int:
+    recorded = set(log.read_text().splitlines())
+    uses = {path for path in recorded if path == LANTERN_MODULE or path.startswith(f"{LANTERN_MODULE}/")}
+    allowed = {module_path(dependency) for dependency in MODULE_DEPENDENCIES[module]}
+    summary = [f"Lantern modules in the package and test dependency graph for {module}:"]
+    summary.extend(f"  {path}" for path in sorted(uses))
+    errors = [f"forbidden dependency in {module}: {path}" for path in sorted(uses - allowed)]
+    if module_path(module) not in uses:
+        errors.append(f"module {module} missing from its own package dependency graph")
+    log.write_text("\n".join(summary + errors) + "\n")
+    return int(bool(errors))
 
 
 def collect(root: Path, modules=MODULES) -> list[dict]:
@@ -22,8 +51,10 @@ def collect(root: Path, modules=MODULES) -> list[dict]:
     def module_phases(module):
         slug = "root" if module == "." else module.replace("/", "-")
         outcomes = []
-        for phase in ("vet", "build", "test"):
+        for phase in PHASES:
             command = ["go", phase]
+            if phase == "list":
+                command += ["-mod=readonly", "-deps", "-test", "-f", "{{with .Module}}{{.Path}}{{end}}"]
             if phase == "build":
                 command += ["-v"]
             if phase == "test":
@@ -43,6 +74,8 @@ def collect(root: Path, modules=MODULES) -> list[dict]:
                 except OSError as error:
                     output.write(f"could not start: {error}\n".encode())
                     code = 127
+            if phase == "list" and code == 0:
+                code = check_imports(module, log)
             outcomes.append({"module": module, "phase": phase, "exit": code,
                              "seconds": round(time.monotonic() - started, 3), "log": str(log)})
         return outcomes
@@ -52,7 +85,7 @@ def collect(root: Path, modules=MODULES) -> list[dict]:
     with ThreadPoolExecutor(max_workers=2) as workers:
         collected = list(workers.map(module_phases, modules))
     by_key = {(item["phase"], item["module"]): item for group in collected for item in group}
-    results = [by_key[phase, module] for phase in ("vet", "build", "test") for module in modules]
+    results = [by_key[phase, module] for phase in PHASES for module in modules]
     for item in results:
         print(f"::group::go {item['phase']} ({item['module']})", flush=True)
         print(Path(item["log"]).read_text(errors="replace"), end="", flush=True)

@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"sync"
 	"time"
@@ -11,7 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/application/vertexread"
+	"github.com/anaregdesign/lantern/server/internal/application/graphread"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
@@ -151,8 +152,14 @@ func (s *Executor) captureGraphRows(ctx context.Context, capture func(graphRead)
 
 // borrowVertexRead narrows an executor-owned cut to the Vertex read contract.
 // Each caller selects its current or certified-prior publication policy.
-func borrowVertexRead(capture func(context.Context, func(graphRead) error) error) vertexread.Borrow[*pb.Vertex] {
-	return func(ctx context.Context, visit func(vertexread.View[*pb.Vertex]) error) error {
+func borrowVertexRead(capture func(context.Context, func(graphRead) error) error) graphread.BorrowVertices[*pb.Vertex] {
+	return func(ctx context.Context, visit func(graphread.VertexView[*pb.Vertex]) error) error {
+		return capture(ctx, func(read graphRead) error { return visit(read) })
+	}
+}
+
+func borrowEdgeRead(capture func(context.Context, func(graphRead) error) error) graphread.BorrowEdges {
+	return func(ctx context.Context, visit func(graphread.EdgeView) error) error {
 		return capture(ctx, func(read graphRead) error { return visit(read) })
 	}
 }
@@ -187,34 +194,53 @@ func (r graphRead) VisitVertices(ctx context.Context, keys []string, visit func(
 	return nil
 }
 
-func (r graphRead) VisitVertexKeys(ctx context.Context, page vertexread.KeyPage, visit func(string)) (bool, error) {
+func (r graphRead) VisitVertexKeys(ctx context.Context, page graphread.KeyPage, visit func(string)) (bool, error) {
 	return r.vertexPage(ctx, page.Prefix, page.After, page.Limit, page.Reverse, true, func(key string, _ *pb.Vertex) {
 		visit(key)
 	})
 }
 
-func (r graphRead) edges(ctx context.Context, keys []graphcache.EdgeKey[string]) ([]graphcache.EdgeDetail, error) {
+func (r graphRead) VisitEdges(ctx context.Context, keys []graphcache.EdgeKey[string], visit func(graphcache.EdgeKey[string], graphcache.EdgeDetail)) error {
+	count, err := r.visitEdgePositions(ctx, keys, visit)
+	if err != nil {
+		return err
+	}
+	if count != len(keys) {
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("edge batch read returned %d results for %d keys", count, len(keys)))
+	}
+	return nil
+}
+
+// visitEdgePositions sends each successful result in request order. The
+// returned count lets callers handle an incomplete cache-backed batch.
+func (r graphRead) visitEdgePositions(ctx context.Context, keys []graphcache.EdgeKey[string], visit func(graphcache.EdgeKey[string], graphcache.EdgeDetail)) (int, error) {
 	if r.cut == nil {
-		return r.backend.GetEdgeDetails(keys), nil
+		details := r.backend.GetEdgeDetails(keys)
+		if len(details) != len(keys) {
+			return len(details), nil
+		}
+		for i, detail := range details {
+			visit(keys[i], detail)
+		}
+		return len(details), nil
 	}
-	result := make([]graphcache.EdgeDetail, len(keys))
 	seen := make(map[graphcache.EdgeKey[string]]graphcache.EdgeDetail, len(keys))
-	for i, k := range keys {
+	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
-			return nil, rpcwire.ContextError(err)
+			return 0, rpcwire.ContextError(err)
 		}
-		d, exists := seen[k]
+		detail, exists := seen[key]
 		if !exists {
-			v, err := r.rows.OrderedEdgeAt(ctx, r.cut.Rows(), k, r.now)
+			value, err := r.rows.OrderedEdgeAt(ctx, r.cut.Rows(), key, r.now)
 			if err != nil {
-				return nil, graphReadError(err)
+				return 0, graphReadError(err)
 			}
-			d = v
-			seen[k] = d
+			detail = value
+			seen[key] = detail
 		}
-		result[i] = d
+		visit(key, detail)
 	}
-	return result, nil
+	return len(keys), nil
 }
 
 // vertexPage gives emit ownership of each decoded or copied Vertex.
@@ -256,23 +282,24 @@ func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit i
 	return false, rpcwire.ContextError(ctx.Err())
 }
 
-func (r graphRead) edgePage(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string, limit int, emit func(string, string, float32, time.Time)) (bool, error) {
+func (r graphRead) VisitEdgePage(ctx context.Context, page graphread.EdgePage, visit func(graphcache.EdgeKey[string], graphcache.EdgeDetail)) (bool, error) {
 	if r.cut == nil {
-		more, _ := r.backend.ScanEdgesByPrefixPage(ctx, tailPrefix, headPrefix, afterTail, afterHead, limit, func(_ string, tail string, _ string, head string, w float32, exp time.Time) bool {
-			emit(tail, head, w, exp)
-			return true
-		})
+		more, _ := r.backend.ScanEdgesByPrefixPage(ctx, page.TailPrefix, page.HeadPrefix, page.After.Tail, page.After.Head, page.Limit,
+			func(_ string, tail string, _ string, head string, weight float32, expiration time.Time) bool {
+				visit(graphcache.EdgeKey[string]{Tail: tail, Head: head}, graphcache.EdgeDetail{Found: true, Weight: weight, Expiration: expiration})
+				return true
+			})
 		return more, rpcwire.ContextError(ctx.Err())
 	}
 	n := 0
-	for e, err := range r.scopedEdges(ctx, tailPrefix, headPrefix, afterTail, afterHead) {
+	for e, err := range r.scopedEdges(ctx, page.TailPrefix, page.HeadPrefix, page.After.Tail, page.After.Head) {
 		if err != nil {
 			return false, graphReadError(err)
 		}
-		if n == limit {
+		if n == page.Limit {
 			return true, nil
 		}
-		emit(e.Key.Tail, e.Key.Head, e.Detail.Weight, e.Detail.Expiration)
+		visit(e.Key, e.Detail)
 		n++
 	}
 	return false, rpcwire.ContextError(ctx.Err())

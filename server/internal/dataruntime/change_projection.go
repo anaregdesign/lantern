@@ -10,7 +10,6 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const maxChangeFrameBytes = 1 << 20
@@ -92,19 +91,19 @@ func (p *changeProjection) edge(ctx context.Context, physical *pb.EdgeKey) (*pb.
 	item := &pb.ChangeInvalidation{Identity: &pb.ChangeInvalidation_EdgeKey{EdgeKey: &pb.EdgeKey{Tail: tail, Head: head}}}
 	if p.value {
 		if err := p.withCommittedRows(ctx, func(read graphRead) error {
-			details, err := read.edges(ctx, []graphcache.EdgeKey[string]{{Tail: physical.GetTail(), Head: physical.GetHead()}})
+			physicalKey := graphcache.EdgeKey[string]{Tail: physical.GetTail(), Head: physical.GetHead()}
+			count, err := read.visitEdgePositions(ctx, []graphcache.EdgeKey[string]{physicalKey},
+				func(_ graphcache.EdgeKey[string], detail graphcache.EdgeDetail) {
+					if detail.Found {
+						logicalKey := graphcache.EdgeKey[string]{Tail: tail, Head: head}
+						item.CurrentImage = &pb.ChangeInvalidation_Edge{Edge: edgeReadResult(logicalKey, detail)}
+					}
+				})
 			if err != nil {
 				return err
 			}
-			if len(details) != 1 {
+			if count != 1 {
 				return changeGapError()
-			}
-			if details[0].Found {
-				edge := &pb.Edge{Tail: tail, Head: head, Weight: details[0].Weight}
-				if !details[0].Expiration.IsZero() {
-					edge.Expiration = timestamppb.New(details[0].Expiration)
-				}
-				item.CurrentImage = &pb.ChangeInvalidation_Edge{Edge: edge}
 			}
 			return nil
 		}); err != nil {
