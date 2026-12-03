@@ -98,6 +98,9 @@ type Options struct {
 	// replay, new entries remain in the retained ring instead. 512 gives
 	// ~256 ms of live headroom at 2k writes/s.
 	SubscriberBuffer int
+	// DispatcherBuffer limits full entries waiting for fan-out. A zero
+	// value uses SubscriberBuffer.
+	DispatcherBuffer int
 	// WAL receives every appended entry before it fans out to subscribers.
 	// Nil defaults to [NopWAL].
 	WAL WAL
@@ -157,12 +160,13 @@ const (
 // subsMu, and Append only takes mu (the channel send happens under mu to
 // preserve global Seq ordering), so the two paths cannot deadlock.
 type Log struct {
-	mu         sync.RWMutex
-	capacity   int
-	subBuf     int
-	retained   RetainedStore
-	replayPins sync.WaitGroup
-	wal        WAL
+	mu          sync.RWMutex
+	capacity    int
+	subBuf      int
+	dispatchBuf int
+	retained    RetainedStore
+	replayPins  sync.WaitGroup
+	wal         WAL
 	// ring is a fixed-size circular buffer allocated once at construction.
 	// Valid entries occupy positions [head, head+size) modulo capacity.
 	// Append is O(1) at all fill levels; eviction is a single head bump.
@@ -228,6 +232,10 @@ func newLog(opts Options) *Log {
 	if subBuf <= 0 {
 		subBuf = defaultSubscriberBuffer
 	}
+	dispatchBuf := opts.DispatcherBuffer
+	if dispatchBuf <= 0 {
+		dispatchBuf = subBuf
+	}
 	wal := opts.WAL
 	if wal == nil {
 		wal = NopWAL{}
@@ -235,6 +243,7 @@ func newLog(opts Options) *Log {
 	return &Log{
 		capacity:       capacity,
 		subBuf:         subBuf,
+		dispatchBuf:    dispatchBuf,
 		wal:            wal,
 		retained:       opts.Retained,
 		tailGeneration: new(byte),
@@ -246,11 +255,7 @@ func newLog(opts Options) *Log {
 // startDispatcher is called only once, while the Log is still private.
 func (l *Log) startDispatcher() {
 	l.subscribers = make(map[*subscription]struct{})
-	// Inbox sized to SubscriberBuffer mirrors the headroom budget
-	// documented on Options.SubscriberBuffer: a dispatcher stall of
-	// that many entries is tolerated before Append blocks waiting
-	// for the dispatcher to drain.
-	l.dispatch = make(chan Entry, l.subBuf)
+	l.dispatch = make(chan Entry, l.dispatchBuf)
 	l.dispatcherDone = make(chan struct{})
 	go l.dispatcher()
 }
@@ -491,6 +496,9 @@ func (l *Log) fanout(entry Entry) {
 				delete(l.subscribers, sub)
 				continue
 			}
+		}
+		if sub.stream.live != nil {
+			projected.Op = liveTicket{owner: sub.stream}
 		}
 		select {
 		case sub.ch <- projected:

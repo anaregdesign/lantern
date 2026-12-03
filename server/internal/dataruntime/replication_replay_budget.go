@@ -23,23 +23,41 @@ func newNativeReplayBudget(capacity int) (*mutationlog.ReplayBudget, error) {
 }
 
 func (s *Replication) subscribeOrdinary(ctx context.Context, fromLocalSeq uint64, cursor map[string]uint64) (*mutationlog.Subscription, error) {
-	var budget *mutationlog.ReplayBudget
 	// The private peer HTTP handler already owns the signed request lifetime.
 	// Only a native request carrying that admission uses the shared pool.
-	if _, authenticated := peerauth.AdmissionFromContext(ctx); authenticated && s.runtime != nil && s.runtime.tarp != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, rpcwire.ContextError(err)
-		}
-		budget = s.runtime.tarp.ordinaryReplay
-		if budget == nil {
-			return nil, connect.NewError(connect.CodeUnavailable, errors.New("native replay budget unavailable"))
-		}
+	filter := s.cursorEntryFilter(cursor)
+	if _, authenticated := peerauth.AdmissionFromContext(ctx); !authenticated || s.runtime == nil || s.runtime.tarp == nil {
+		return s.log.SubscribeStream(fromLocalSeq, filter)
 	}
-	subscription, err := s.log.SubscribeStreamWithReplayBudget(fromLocalSeq, s.cursorEntryFilter(cursor), budget)
+	if err := ctx.Err(); err != nil {
+		return nil, rpcwire.ContextError(err)
+	}
+	budget := s.runtime.tarp.ordinaryReplay
+	if budget == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("native replay budget unavailable"))
+	}
+	subscription, err := s.log.SubscribeStreamWithLiveTickets(fromLocalSeq, filter, budget)
 	if pressure := replayBudgetRPCError(err); pressure != nil {
 		return nil, pressure
 	}
 	return subscription, err
+}
+
+func replicationLiveReadError(err error) error {
+	switch {
+	case errors.Is(err, mutationlog.ErrSubscriptionLost), errors.Is(err, mutationlog.ErrGapped), errors.Is(err, mutationlog.ErrClosed):
+		// The next committed cursor check alone can prove missing history.
+		return replicationStreamClosedError()
+	case errors.Is(err, mutationlog.ErrWALIndeterminate), errors.Is(err, mutationlog.ErrPublicationInterrupted):
+		return publicationGapError()
+	case errors.Is(err, mutationlog.ErrInvalidLiveTicket):
+		return connect.NewError(connect.CodeDataLoss, err)
+	default:
+		if pressure := replayBudgetRPCError(err); pressure != nil {
+			return pressure
+		}
+		return graphReadError(err)
+	}
 }
 
 func replayBudgetRPCError(err error) error {

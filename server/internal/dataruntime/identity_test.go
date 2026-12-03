@@ -16,12 +16,67 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/tarp"
 )
 
 func testIdentityMutation(seq uint64, op *pb.MutationOp) *pb.Mutation {
 	return &pb.Mutation{Seq: seq, Origin: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, Hlc: &pb.HLCTimestamp{NodeId: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}, Op: op}
+}
+
+func TestNativeIdentitySubscribeProjectsCommittedLiveTicket(t *testing.T) {
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	ctx, cancel := newSnapshotTailAdmissionFixture(t, 1).context(t, 0, 5*time.Second)
+	defer cancel()
+	frames := make(chan *pb.SubscribeResponse)
+	done := make(chan error, 1)
+	sender := subscribeTestSender(func(frame *pb.SubscribeResponse) error {
+		select {
+		case frames <- frame:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	go func() {
+		done <- runtime.Replication().Subscribe(ctx, &pb.SubscribeRequest{
+			NamespaceFormat: keyspace.Version, Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true,
+		}, sender)
+	}()
+	next := func() *pb.SubscribeResponse {
+		t.Helper()
+		select {
+		case frame := <-frames:
+			return frame
+		case err := <-done:
+			t.Fatalf("identity stream ended: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return nil
+	}
+	if frame := next(); frame.GetCheckpoint() == nil {
+		t.Fatalf("identity stream did not publish its initial checkpoint: %v", frame)
+	}
+	if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{
+		Vertex: &pb.Vertex{Key: "identity", Value: &pb.Vertex_String_{String_: "private payload"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	frame := next()
+	chunk := frame.GetIdentityChunk()
+	if chunk == nil || chunk.GetSeq() != 1 || !chunk.GetIsLast() ||
+		!slices.Equal(chunk.GetVertexKeys(), []string{keyspace.DataPrefix + "identity"}) || frame.GetMutation() != nil {
+		t.Fatalf("identity projection changed at the live ticket: %v", frame)
+	}
+	if views := runtime.GraphStore().StorageObservation().GraphReadViews; views != 0 {
+		t.Fatalf("identity delivery retained %d storage pins", views)
+	}
+	cancel()
+	if err := <-done; connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatalf("canceled identity stream = %v", err)
+	}
 }
 
 func TestProjectMutationIdentities(t *testing.T) {

@@ -76,6 +76,9 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 		capacity: uint64(capacity), receiptPolicy: policy, fingerprint: fingerprint, ordinaryReplay: replay}
 	opts.WAL = relay
 	opts.Retained = relay
+	// Only the next full original waits for fan-out. The dispatcher still
+	// owns the current original for filtering and signed tail projection.
+	opts.DispatcherBuffer = 1
 	var resumed tarpRelayStartup
 	defer func() {
 		if resumed.recovery != nil {

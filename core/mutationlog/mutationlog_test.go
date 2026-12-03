@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -49,6 +50,62 @@ func TestAppendAssignsMonotonicSeq(t *testing.T) {
 	if fresh := l.RetainedEntries()[0]; fresh.Seq != 2 {
 		t.Fatalf("mutating retained copy changed log entry: %+v", fresh)
 	}
+}
+
+func TestDispatcherBufferBackpressuresWithoutLosingOwnedTailOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := New(Options{Capacity: 4, SubscriberBuffer: 8, DispatcherBuffer: 1})
+		entered, proceed := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(proceed) })
+		tail, err := log.SubscribeTail(1, 8, func(entry Entry) (Entry, error) {
+			if entry.Seq == 1 {
+				close(entered)
+				<-proceed
+			}
+			entry.Op = []byte{byte(entry.Seq)}
+			return entry, nil
+		})
+		if err != nil {
+			_ = log.Close()
+			t.Fatal(err)
+		}
+		defer func() {
+			release()
+			_ = tail.Close()
+			_ = log.Close()
+		}()
+		if cap(log.dispatch) != 1 || cap(tail.entries) != 8 {
+			t.Fatal("dispatcher and subscriber capacities were not independent")
+		}
+		if _, err := log.Append("original 1", ts(1)); err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		if _, err := log.Append("original 2", ts(2)); err != nil {
+			t.Fatal(err)
+		}
+		third := make(chan error, 1)
+		go func() {
+			_, err := log.Append("original 3", ts(3))
+			third <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-third:
+			t.Fatalf("third append escaped the full dispatcher: %v", err)
+		default:
+		}
+		release()
+		if err := <-third; err != nil {
+			t.Fatal(err)
+		}
+		for seq := uint64(1); seq <= 3; seq++ {
+			entry := <-tail.Entries()
+			if entry.Seq != seq || !slices.Equal(entry.Op.([]byte), []byte{byte(seq)}) {
+				t.Fatalf("owned tail at position %d = %+v", seq, entry)
+			}
+		}
+	})
 }
 
 type testRingReferenceStore struct{ RetainedStore }

@@ -520,6 +520,13 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 			if finite != nil && entry.Seq != finite.next {
 				return snapshotTailError("send", "noncontiguous_local_range", "")
 			}
+			if tail == nil {
+				resolved, err := subscription.ResolveLive(ctx, entry)
+				if err != nil {
+					return replicationLiveReadError(err)
+				}
+				entry = resolved
+			}
 			frame, err := subscribeMutationFrame(entry.Op)
 			if err != nil {
 				l := s.loggerOrDefault()

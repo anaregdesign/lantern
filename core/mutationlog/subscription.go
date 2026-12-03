@@ -21,6 +21,7 @@ type Subscription struct {
 	finishOnce sync.Once
 	// Immutable owned-tail cut, used only by bounded replay after queue loss.
 	replay *tailReplayBinding
+	live   *liveTicketBinding
 }
 
 func newSubscription() *Subscription {
@@ -72,6 +73,17 @@ func (l *Log) SubscribeStream(fromSeq uint64, filter func(Entry) bool) (*Subscri
 // A later replay window refused by the budget reports ErrReplayBudgetExceeded
 // through Subscription.Err.
 func (l *Log) SubscribeStreamWithReplayBudget(fromSeq uint64, filter func(Entry) bool, budget *ReplayBudget) (*Subscription, error) {
+	return l.subscribeStream(fromSeq, filter, budget, false)
+}
+
+// SubscribeStreamWithLiveTickets preserves the ordinary historical replay.
+// The live queue holds positions in the retained Log instead of decoded
+// operations. Resolve each entry just before delivery with ResolveLive.
+func (l *Log) SubscribeStreamWithLiveTickets(fromSeq uint64, filter func(Entry) bool, budget *ReplayBudget) (*Subscription, error) {
+	return l.subscribeStream(fromSeq, filter, budget, true)
+}
+
+func (l *Log) subscribeStream(fromSeq uint64, filter func(Entry) bool, budget *ReplayBudget, ticketed bool) (*Subscription, error) {
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -80,6 +92,10 @@ func (l *Log) SubscribeStreamWithReplayBudget(fromSeq uint64, filter func(Entry)
 	if l.unusableErr != nil {
 		l.mu.Unlock()
 		return nil, l.unusableErr
+	}
+	if ticketed && l.retained == nil {
+		l.mu.Unlock()
+		return nil, ErrInvalidLiveTicket
 	}
 	if l.hasEntries && fromSeq < l.firstSeq {
 		l.mu.Unlock()
@@ -103,6 +119,9 @@ func (l *Log) SubscribeStreamWithReplayBudget(fromSeq uint64, filter func(Entry)
 		}
 	}
 	state := newSubscription()
+	if ticketed {
+		state.live = &liveTicketBinding{log: l, generation: l.tailGeneration}
+	}
 	live := &subscription{
 		stream:   state,
 		ch:       make(chan Entry, l.subBuf),
