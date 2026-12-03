@@ -472,7 +472,7 @@ func TestFiniteGraphOnlyReplaySelectsExactVertexAccounting(t *testing.T) {
 		t.Fatalf("reopen accounting differs: selected=%+v reopened=%+v", stats, current)
 	}
 }
-func TestDenseGraphOnlyReplayNormalizesD4OnlyAfterSelection(t *testing.T) {
+func TestDenseGraphOnlyReplayKeepsDurableFloorsThroughSelection(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -487,11 +487,16 @@ func TestDenseGraphOnlyReplayNormalizesD4OnlyAfterSelection(t *testing.T) {
 	first, second, third := now.Add(time.Minute), now.Add(2*time.Minute), now.Add(3*time.Minute)
 	expiredKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "elapsed"}
 	keptKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "kept"}
+	pendingBarrier := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: keptKey.Key}
+	settledBarrier := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "blocked"}
 	stamp := hlc.Timestamp{WallNs: 1}
+	blockingStamp := hlc.Timestamp{WallNs: 3}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		return errors.Join(
 			rows.PutFloor(w, gen, expiredKey, graphstore.Floor{HLC: stamp, Expiration: first}),
 			rows.PutFloor(w, gen, keptKey, graphstore.Floor{HLC: stamp, Expiration: second}),
+			rows.PutFloor(w, gen, pendingBarrier, graphstore.Floor{HLC: stamp}),
+			rows.PutFloor(w, gen, settledBarrier, graphstore.Floor{HLC: blockingStamp}),
 			rows.PutVertex(w, gen, keptKey.Key, graphstore.Vertex[string]{Value: "live", HLC: stamp}),
 		)
 	}); err != nil {
@@ -517,8 +522,8 @@ func TestDenseGraphOnlyReplayNormalizesD4OnlyAfterSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	initial := graph.CausalMetadataStats()
-	if initial.VertexEntries != 2 || !initial.OldestVertexRetentionDeadline.Equal(first) {
-		t.Fatalf("initial D4 stats = %+v", initial)
+	if initial.VertexEntries != 3 || !initial.OldestVertexRetentionDeadline.Equal(first) {
+		t.Fatalf("initial floor stats = %+v", initial)
 	}
 	changedStamp := hlc.Timestamp{WallNs: 2}
 	if !graph.PutVertexWithExpirationHLC(keptKey.Key, "changed", time.Time{}, changedStamp) {
@@ -527,31 +532,47 @@ func TestDenseGraphOnlyReplayNormalizesD4OnlyAfterSelection(t *testing.T) {
 	if edit, found := graph.vertexTombstoneEdits[keptKey.Key]; !found || edit != (tombstoneEntry{}) {
 		t.Fatalf("unpublished D4 clear = %+v/%t", edit, found)
 	}
+	if edit, found := graph.vertexBarrierEdits[keptKey.Key]; !found || edit != (hlc.Timestamp{}) {
+		t.Fatalf("unpublished D3 clear = %+v/%t", edit, found)
+	}
 	if err := graph.BeginStorageGraphSnapshotReplay(ctx); err != nil {
 		t.Fatal(err)
 	}
-	overlay := graph.storage.vertexTombstoneReplay
+	overlay := graph.storage.vertexFloorReplay
 	if overlay == nil || graph.vertexTombstones != nil || graph.vertexTombstoneDeadlines.Len() != 0 ||
 		len(graph.vertexTombstoneEdits) != 0 {
 		t.Fatal("a certified fallback allocated per-row D4 membership")
 	}
-	if floor, err := overlay.Get(ctx, keptKey.Key); err != nil || floor != (graphstore.Floor{}) {
+	if floor, err := overlay.GetTombstone(ctx, keptKey.Key); err != nil || floor != (graphstore.Floor{}) {
 		t.Fatalf("scratch lost the original unpublished clear: %+v/%v", floor, err)
+	}
+	if !overlay.TracksBarriers() || graph.vertexCausalBarriers != nil || graph.vertexBarrierEdits != nil {
+		t.Fatal("a certified fallback allocated per-row D3 state")
+	}
+	if floor, err := overlay.GetBarrier(ctx, keptKey.Key); err != nil || floor != (hlc.Timestamp{}) {
+		t.Fatalf("scratch lost the original unpublished D3 clear: %+v/%v", floor, err)
 	}
 	replay, err := graph.BeginStoredSnapshotVertexReplay(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer replay.Close()
-	if err := replay.ApplyTombstone("added", changedStamp, third); err != nil {
+	if err := errors.Join(
+		replay.ApplyTombstone("added", changedStamp, third),
+		replay.ApplyBarrier("added-barrier", changedStamp),
+		replay.Put(settledBarrier.Key, "blocked by applied D3", time.Time{}, changedStamp),
+	); err != nil {
 		t.Fatal(err)
+	}
+	if _, _, found, _ := graph.vertices.PeekResident(settledBarrier.Key); found {
+		t.Fatal("a lower Snapshot Put bypassed the settled D3")
 	}
 	if err := replay.Close(); err != nil {
 		t.Fatal(err)
 	}
 	applied := graph.CausalMetadataStats()
-	if applied.VertexEntries != 3 || !applied.OldestVertexRetentionDeadline.Equal(first) {
-		t.Fatalf("replayed D4 stats = %+v", applied)
+	if applied.VertexEntries != 5 || !applied.OldestVertexRetentionDeadline.Equal(first) {
+		t.Fatalf("replayed floor stats = %+v", applied)
 	}
 	now = first
 	prepare := func() (*graphstore.Generation, *GraphOnlyReplayVertexProjection[string, string]) {
@@ -589,9 +610,12 @@ func TestDenseGraphOnlyReplayNormalizesD4OnlyAfterSelection(t *testing.T) {
 	if err := db.Reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := graph.CausalMetadataStats(); got != applied || graph.storage.vertexTombstoneReplay != overlay ||
-		graph.vertexTombstones != nil || graph.vertexTombstoneDeadlines.Len() != 0 {
-		t.Fatalf("selector refusal changed applied D4 = %+v, want %+v", got, applied)
+	if got := graph.CausalMetadataStats(); got != applied || graph.storage.vertexFloorReplay != overlay ||
+		graph.vertexTombstones != nil || graph.vertexTombstoneDeadlines.Len() != 0 || graph.vertexCausalBarriers != nil {
+		t.Fatalf("selector refusal changed applied floors = %+v, want %+v", got, applied)
+	}
+	if floor, err := overlay.GetBarrier(ctx, "added-barrier"); err != nil || floor != changedStamp {
+		t.Fatalf("selector refusal lost the applied D3: %+v/%v", floor, err)
 	}
 	target, projection = prepare()
 	stage, err = projection.Begin(graph, target)
@@ -611,11 +635,15 @@ func TestDenseGraphOnlyReplayNormalizesD4OnlyAfterSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := graph.CausalMetadataStats()
-	if after.VertexEntries != 2 || !after.OldestVertexRetentionDeadline.Equal(third) ||
-		graph.vertexTombstoneDeadlines.Len() != 0 || graph.vertexTombstones != nil || graph.storage.vertexTombstoneReplay != nil {
-		t.Fatalf("selected dense replay D4 = %+v", after)
+	if after.VertexEntries != 4 || !after.OldestVertexRetentionDeadline.Equal(third) ||
+		graph.vertexTombstoneDeadlines.Len() != 0 || graph.vertexTombstones != nil || graph.storage.vertexFloorReplay != nil ||
+		graph.vertexCausalBarriers != nil || graph.vertexBarrierCount != 2 {
+		t.Fatalf("selected dense replay floors = %+v", after)
 	}
 	if floor, found, err := rows.GetFloor(original.Snapshot, original.Generation, expiredKey); err != nil || !found || !floor.Expiration.Equal(first) {
 		t.Fatalf("prior selected D4 changed: %+v/%t/%v", floor, found, err)
+	}
+	if floor, found, err := rows.GetFloor(original.Snapshot, original.Generation, pendingBarrier); err != nil || !found || floor.HLC != stamp {
+		t.Fatalf("prior selected D3 changed: %+v/%t/%v", floor, found, err)
 	}
 }

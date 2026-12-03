@@ -103,7 +103,7 @@ func (c *GraphCache[S, T]) refreshDurableVertexTombstoneOldestLocked() error {
 }
 
 func (c *GraphCache[S, T]) vertexTombstoneFromReplayLocked(key S) (graphstore.Floor, error) {
-	floor, err := c.storage.vertexTombstoneReplay.Get(context.Background(), key)
+	floor, err := c.storage.vertexFloorReplay.GetTombstone(context.Background(), key)
 	if err != nil {
 		return graphstore.Floor{}, c.storage.fence(err)
 	}
@@ -111,16 +111,16 @@ func (c *GraphCache[S, T]) vertexTombstoneFromReplayLocked(key S) (graphstore.Fl
 }
 
 func (c *GraphCache[S, T]) storeReplayedVertexTombstoneLocked(key S, previous time.Time, entry tombstoneEntry) {
-	overlay := c.storage.vertexTombstoneReplay
+	overlay := c.storage.vertexFloorReplay
 	ctx := context.Background()
-	if err := overlay.Put(ctx, key, entry.floor()); err != nil {
+	if err := overlay.PutTombstone(ctx, key, entry.floor()); err != nil {
 		_ = c.storage.fence(err)
 		return
 	}
 	c.setVertexTombstoneDeadlineLocked(key, previous, entry.expiration, !entry.expiration.IsZero())
 	oldest := c.durableVertexTombstones.oldest
 	if !previous.IsZero() && oldest.Equal(previous) && !oldest.Equal(entry.expiration) {
-		replacement, err := overlay.Oldest(ctx)
+		replacement, err := overlay.OldestTombstone(ctx)
 		if err != nil {
 			_ = c.storage.fence(err)
 			return

@@ -91,7 +91,8 @@ type DB struct {
 	closeErr      error
 
 	// The private replay range owns no selector slot and never becomes active.
-	vertexTombstoneReplay uint64
+	vertexFloorReplay    uint64
+	vertexFloorReplayPin *ReadView
 }
 
 // Open creates or reopens a node database. An explicit expected node ID is
@@ -378,7 +379,12 @@ func (db *DB) Close() error {
 		}
 		task := db.ordering
 		db.interruptKeyOrder()
+		replayPin := db.vertexFloorReplayPin
+		db.vertexFloorReplayPin = nil
 		db.mu.Unlock()
+		if replayPin != nil {
+			_ = replayPin.Close()
+		}
 		if done != nil {
 			<-done
 		}

@@ -34,7 +34,7 @@ type storageResidency[S comparable, T any] struct {
 
 	// Borrows the exact private restoration cut until the row walk returns.
 	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]
-	vertexTombstoneReplay    *graphstore.VertexTombstoneReplayOverlay[S, T] // Retained across rejected Snapshot selectors.
+	vertexFloorReplay        *graphstore.VertexFloorReplayOverlay[S, T] // Retained across rejected Snapshot selectors.
 	// Count the applied physical Vertex set independently of payload residency.
 	// The graph lock covers its mutation, rollback and whole-state replacement.
 	vertexCount int
@@ -307,7 +307,7 @@ func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
 		return
 	}
 	if c.storage.graphSnapshotReplay {
-		c.releaseVertexTombstoneReplayLocked()
+		c.releaseVertexFloorReplayLocked()
 		c.storage.graphSnapshotReplay = false
 		c.vertexBarrierEdits = nil
 		c.vertexTombstoneEdits = nil
@@ -338,7 +338,7 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 	c.vertexHLC = nil
 	c.vertexBarrierEdits = nil
 	c.vertexTombstoneEdits = nil
-	c.releaseVertexTombstoneReplayLocked()
+	c.releaseVertexFloorReplayLocked()
 	c.storage.graphSnapshotReplay = false
 	c.storage.materializedVertexFloors = materialized
 	if c.storage.readsSettledVertexBarriers() {
@@ -360,10 +360,10 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 	})
 }
 
-func (c *GraphCache[S, T]) releaseVertexTombstoneReplayLocked() {
-	if c.storage.vertexTombstoneReplay != nil {
-		c.storage.vertexTombstoneReplay.Close()
-		c.storage.vertexTombstoneReplay = nil
+func (c *GraphCache[S, T]) releaseVertexFloorReplayLocked() {
+	if c.storage.vertexFloorReplay != nil {
+		c.storage.vertexFloorReplay.Close()
+		c.storage.vertexFloorReplay = nil
 	}
 }
 

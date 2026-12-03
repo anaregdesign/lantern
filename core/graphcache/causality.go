@@ -231,7 +231,7 @@ func (c *GraphCache[S, T]) applyEdgeCausalBarrierLocked(tail, head S, ts hlc.Tim
 
 func (c *GraphCache[S, T]) vertexCausalStateLocked(key S) causalState {
 	state := causalState{watermark: c.vertexHLC[key], barrier: c.vertexBarrierForApplyLocked(key), tombstone: c.vertexTombstones[key]}
-	if c.storage != nil && c.storage.vertexTombstoneReplay != nil {
+	if c.storage != nil && c.storage.vertexFloorReplay != nil {
 		floor, _ := c.vertexTombstoneFromReplayLocked(key)
 		state.tombstone = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
 	}
@@ -292,7 +292,11 @@ func (c *GraphCache[S, T]) installVertexCausalBarrierLocked(key S, ts hlc.Timest
 		return false
 	}
 	before := knownIdentity || present || c.vertexHasCausalStateLocked(key)
-	if c.storage.readsSettledVertexBarriers() {
+	if c.storage.tracksReplayVertexBarriers() {
+		if !c.storeReplayedVertexBarrierLocked(key, ts) {
+			return false
+		}
+	} else if c.storage.readsSettledVertexBarriers() {
 		if c.applyingVertexBarrier.known && c.applyingVertexBarrier.key == key {
 			c.applyingVertexBarrier.stamp = ts
 		}
@@ -313,7 +317,11 @@ func (c *GraphCache[S, T]) clearVertexCausalBarrierLocked(key S) {
 	if c.vertexBarrierForApplyLocked(key) == (hlc.Timestamp{}) {
 		return
 	}
-	if c.storage.readsSettledVertexBarriers() {
+	if c.storage.tracksReplayVertexBarriers() {
+		if !c.storeReplayedVertexBarrierLocked(key, hlc.Timestamp{}) {
+			return
+		}
+	} else if c.storage.readsSettledVertexBarriers() {
 		if c.applyingVertexBarrier.known && c.applyingVertexBarrier.key == key {
 			c.applyingVertexBarrier.stamp = hlc.Timestamp{}
 		}

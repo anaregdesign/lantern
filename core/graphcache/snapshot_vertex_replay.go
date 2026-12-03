@@ -147,7 +147,7 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 	}
 	if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
 		recovery := store.rows.Recovery(staged)
-		if dense || finite || store.vertexTombstoneReplay != nil {
+		if dense || finite || store.vertexFloorReplay != nil {
 			accounting, err := c.prepareReplayVertexCausalAccounting(ctx, recovery, at, restoreVertex)
 			projection.causal = accounting
 			return err
@@ -179,7 +179,7 @@ func (c *GraphCache[S, T]) prepareReplayVertexCausalAccounting(
 		accounting.identityBytes += causalVertexIdentityBaseBytes + causalKeyPayloadBytes(key)
 	}
 	expectedD4 := 0
-	overlay := c.storage.vertexTombstoneReplay
+	overlay := c.storage.vertexFloorReplay
 	if overlay != nil {
 		if err := c.visitVertexTombstonesLocked(ctx, nil, func(_ S, entry tombstoneEntry) error {
 			if entry.expiration.After(at) {
@@ -210,7 +210,7 @@ func (c *GraphCache[S, T]) prepareReplayVertexCausalAccounting(
 		key := row.Key.Key
 		want := c.vertexTombstones[key].floor()
 		if overlay != nil {
-			want, err = overlay.Get(ctx, key)
+			want, err = overlay.GetTombstone(ctx, key)
 			if err != nil {
 				return nil, err
 			}
@@ -298,7 +298,7 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], t
 	graph.mu.Lock()
 	graph.publicationGate.Lock()
 	graph.searchCommitMu.Lock()
-	ownsCausalAccounting := !p.store.omitsPermanentIsolatedVertices || p.store.omitsFiniteIsolatedVertices || p.store.vertexTombstoneReplay != nil
+	ownsCausalAccounting := !p.store.omitsPermanentIsolatedVertices || p.store.omitsFiniteIsolatedVertices || p.store.vertexFloorReplay != nil
 	if graph.storage != p.store || graph.vertices != p.before || !p.store.graphSnapshotReplay || graph.hasPendingVertexAbsencesLocked() ||
 		ownsCausalAccounting != (p.causal != nil) || graph.StorageError() != nil {
 		graph.searchCommitMu.Unlock()
@@ -358,7 +358,7 @@ func (r *StoredSnapshotVertexReplay[S, T]) Close() error {
 	return nil
 }
 
-// Put applies the Snapshot Vertex using the same HLC and Search rules as RAM.
+// PutTombstone applies the Snapshot Vertex using the same HLC and Search rules as RAM.
 func (r *StoredSnapshotVertexReplay[S, T]) Put(key S, value T, expiration time.Time, stamp hlc.Timestamp) error {
 	_, err := r.cache.putVertexWithExpirationHLC(key, value, expiration, stamp, func() (storedVertexBefore, error) { return r.beforeLocked(key) })
 	return errors.Join(err, r.cache.StorageError())
