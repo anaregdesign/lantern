@@ -103,16 +103,17 @@ func (c ownedEdgeResetCut) equal(other ownedEdgeResetCut) bool {
 // Its row writer is independent of other pending Sources in the applied graph.
 // It owns no endpoint rows. The serving caller controls publication.
 type StoredEdgeResetOwner[S comparable, T any] struct {
-	cache           *GraphCache[S, T]
-	store           *storageResidency[S, T]
-	key             graphstore.EdgeKey[S]
-	lineage         uint64
-	before, after   ownedEdgeResetCut
-	effect          storedEdgeResetEffect
-	floorOwner      *edgeFloorPublication
-	unprojected     bool
-	reelideAfterAck bool
-	// Live protected resets over a proved committed Vertex scope own their
+	cache             *GraphCache[S, T]
+	store             *storageResidency[S, T]
+	key               graphstore.EdgeKey[S]
+	lineage           uint64
+	before, after     ownedEdgeResetCut
+	effect            storedEdgeResetEffect
+	floorOwner        *edgeFloorPublication
+	unprojected       bool
+	reelideAfterAck   bool
+	certifiedTopology bool
+	// Protected resets over a proved committed Vertex scope own their
 	// original endpoint preimages through the WAL selection.
 	protectedEndpoints *[2]storedEdgeEndpointBefore
 }
@@ -243,7 +244,7 @@ func (o *StoredEdgeResetOwner[S, T]) verifiedCut(ctx context.Context, view *grap
 	if !cut.equal(o.before) && !cut.equal(o.after) {
 		return cut, fmt.Errorf("%w: committed Edge reset preimage changed", graphstore.ErrInvalidRow)
 	}
-	if o.unprojected {
+	if o.certifiedTopology {
 		if _, err := checkSettledEdgeHeaderIndexes(ctx, o.store.rows, view); err != nil {
 			return cut, err
 		}
@@ -374,21 +375,13 @@ func (o *StoredEdgeResetOwner[S, T]) floorEdit() edgeCausalOverlay {
 	return edgeCausalOverlay{before: o.before.edgeCausalPreimage, after: o.after.edgeCausalPreimage}
 }
 
-type storedSingletonPutMode uint8
-
-const (
-	storedTerminalPeerPut storedSingletonPutMode = iota
-	storedPeerPut
-	storedLocalPut
-)
-
 // TryApplyStoredTerminalEdgePut owns a clean peer Put whose accepted D3
 // transition leaves no retained bucket. The serving owner holds its mutation
 // cut and must repair this exact owner on definite WAL refusal.
 func (c *GraphCache[S, T]) TryApplyStoredTerminalEdgePut(
 	ctx context.Context, item EdgeItem[S], stamp hlc.Timestamp,
 ) (*StoredEdgeResetOwner[S, T], error) {
-	owner, _, err := c.tryApplyStoredSingletonEdgePut(ctx, item, stamp, storedTerminalPeerPut, nil)
+	owner, _, err := c.tryApplyStoredPeerEdgePut(ctx, item, stamp, false)
 	return owner, err
 }
 
@@ -398,20 +391,11 @@ func (c *GraphCache[S, T]) TryApplyStoredTerminalEdgePut(
 func (c *GraphCache[S, T]) TryApplyStoredPeerEdgePut(
 	ctx context.Context, item EdgeItem[S], stamp hlc.Timestamp,
 ) (*StoredEdgeResetOwner[S, T], PutOutcome, error) {
-	return c.tryApplyStoredSingletonEdgePut(ctx, item, stamp, storedPeerPut, nil)
+	return c.tryApplyStoredPeerEdgePut(ctx, item, stamp, true)
 }
 
-// TryApplyStoredLocalEdgePut applies a singleton Put to a certified existing
-// unprojected Edge. The serving caller owns a clean publication cut and the
-// original WAL. A zero outcome leaves the caller on its ordinary Put path.
-func (c *GraphCache[S, T]) TryApplyStoredLocalEdgePut(
-	ctx context.Context, item EdgeItem[S], stamp hlc.Timestamp, admission *WriteAdmission,
-) (*StoredEdgeResetOwner[S, T], PutOutcome, error) {
-	return c.tryApplyStoredSingletonEdgePut(ctx, item, stamp, storedLocalPut, admission)
-}
-
-func (c *GraphCache[S, T]) tryApplyStoredSingletonEdgePut(
-	ctx context.Context, item EdgeItem[S], stamp hlc.Timestamp, mode storedSingletonPutMode, admission *WriteAdmission,
+func (c *GraphCache[S, T]) tryApplyStoredPeerEdgePut(
+	ctx context.Context, item EdgeItem[S], stamp hlc.Timestamp, allowUnprojected bool,
 ) (*StoredEdgeResetOwner[S, T], PutOutcome, error) {
 	if stamp == (hlc.Timestamp{}) || item.DerivedAggregate || c.publicationGate == nil {
 		return nil, 0, nil
@@ -425,10 +409,10 @@ func (c *GraphCache[S, T]) tryApplyStoredSingletonEdgePut(
 		return nil, 0, nil
 	}
 	key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
-	unprojected := mode != storedTerminalPeerPut && c.usesSettledUnprojectedEdgeHeadersLocked() &&
+	unprojected := allowUnprojected && c.usesSettledUnprojectedEdgeHeadersLocked() &&
 		c.edges.bucket(key.Tail, key.Head) == nil
 	op := putWriteAt(item.Expiration, item.CausalBarrier, now)
-	if !unprojected && (mode == storedLocalPut || op != barrierWrite) {
+	if !unprojected && op != barrierWrite {
 		return nil, 0, nil
 	}
 	view, err := c.storedEdgeResetView(ctx)
@@ -436,7 +420,7 @@ func (c *GraphCache[S, T]) tryApplyStoredSingletonEdgePut(
 		return nil, 0, err
 	}
 	if unprojected {
-		plan, outcome, err := c.planUnprojectedEdgePutLocked(ctx, view, key, item, stamp, op, now, mode == storedLocalPut, admission)
+		plan, outcome, err := c.planSettledEdgePutLocked(ctx, view, key, nil, item, stamp, op, now, nil)
 		if err := errors.Join(err, ctx.Err(), view.Close()); err != nil {
 			return nil, 0, err
 		}

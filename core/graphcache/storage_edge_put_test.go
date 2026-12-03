@@ -207,3 +207,249 @@ func TestCertifiedProtectedEdgePutUsesLogicalEndpoints(t *testing.T) {
 		t.Fatalf("protected Put applied without a certified Vertex cut: %v", err)
 	}
 }
+
+func TestStoredEdgePutsOwnMixedDistinctBatch(t *testing.T) {
+	t.Run("local", func(t *testing.T) { testStoredMixedEdgePuts(t, true) })
+	t.Run("peer", func(t *testing.T) { testStoredMixedEdgePuts(t, false) })
+}
+
+func testStoredMixedEdgePuts(t *testing.T, local bool) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	now := time.Unix(300, 0).UTC()
+	vertex := graphstore.Vertex[string]{Value: "endpoint", HLC: stamp(11), Expiration: now.Add(time.Hour)}
+	keys := []graphstore.EdgeKey[string]{
+		{Tail: "tail", Head: "unprojected"},
+		{Tail: "tail", Head: "superseded"},
+		{Tail: "tail", Head: "projected"},
+		{Tail: "tail", Head: "expired"},
+	}
+	headers := []graphstore.Edge{{LastOrdinal: 17}, {HLC: stamp(8), LastOrdinal: 21}, {LastOrdinal: 25}, {HLC: stamp(2), LastOrdinal: 31}}
+	pending := []EdgeItem[string]{
+		{Tail: keys[0].Tail, Head: keys[0].Head, Weight: 10, NoEndpointCreation: true},
+		{Tail: keys[1].Tail, Head: keys[1].Head, Weight: 20, NoEndpointCreation: true},
+		{Tail: keys[2].Tail, Head: keys[2].Head, Weight: 30, NoEndpointCreation: true},
+		{Tail: keys[3].Tail, Head: keys[3].Head, Weight: 40, NoEndpointCreation: true, Expiration: now},
+	}
+	projectedHead := vertex
+	if !local {
+		// The peer gets the accepted barrier and retains a separate live
+		// Source without reviving its expired protected endpoint.
+		pending[3].CausalBarrier, pending[3].Expiration = true, time.Time{}
+		projectedHead.Expiration = now.Add(time.Minute)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if err := rows.PutVertex(w, gen, "tail", vertex); err != nil {
+			return err
+		}
+		for i, key := range keys {
+			head := vertex
+			if i == 2 {
+				head = projectedHead
+			}
+			if err := errors.Join(
+				rows.PutVertex(w, gen, key.Head, head),
+				putTestResetEdge(rows, w, gen, key, headers[i], graphstore.Source{HLC: headers[i].HLC, Weight: float32(i + 1)}),
+			); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.RetainDanglingEdgeHistory()
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	prepareTestUnprojectedEdges(t, graph, old, EdgeKey[string](keys[0]), EdgeKey[string](keys[1]))
+	if !local {
+		now = projectedHead.Expiration
+	}
+
+	admit := func(items []EdgeItem[string], admission *WriteAdmission) (StoredEdgeResetBatch[string, string], []PutOutcome, error) {
+		if local {
+			return graph.TryApplyStoredLocalEdgePuts(ctx, items, stamp(5), admission)
+		}
+		return graph.TryApplyStoredPeerEdgePuts(ctx, items, stamp(5))
+	}
+	allowed := &WriteAdmission{RequireLiveEndpoints: true}
+	checkUnchanged := func() {
+		t.Helper()
+		if graph.edges.bucket(keys[0].Tail, keys[0].Head) != nil || graph.edges.bucket(keys[1].Tail, keys[1].Head) != nil ||
+			graph.edges.bucket(keys[2].Tail, keys[2].Head) == nil || graph.edges.bucket(keys[3].Tail, keys[3].Head) == nil {
+			t.Fatal("refused batch changed the settled Edge custody")
+		}
+		if got := graph.CausalMetadataStats().EdgeEntries; got != 2 {
+			t.Fatalf("refused batch changed causal usage to %d", got)
+		}
+	}
+	if owners, outcomes, err := admit([]EdgeItem[string]{pending[0], pending[0]}, allowed); err != nil || owners != nil || outcomes != nil {
+		t.Fatalf("repeated Edge acquired typed owner = %v/%v/%v", owners, outcomes, err)
+	}
+	var capErr *CausalMetadataCapacityError
+	if local {
+		denied := &WriteAdmission{RequireLiveEndpoints: true}
+		denied.DenyReduction(3, len(pending))
+		if owners, outcomes, err := admit(pending, denied); !errors.Is(err, ErrLifecycleEffectDenied) || owners != nil || outcomes != nil {
+			t.Fatalf("denied final lifecycle effect = %v/%v/%v", owners, outcomes, err)
+		}
+		graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: 3})
+		owners, outcomes, err := admit(pending, allowed)
+		if !errors.As(err, &capErr) || capErr.Current != 2 || capErr.Requested != 2 || owners != nil || outcomes != nil {
+			t.Fatalf("aggregate causal admission = %v/%v/%v", owners, outcomes, err)
+		}
+		graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: 4})
+	} else {
+		// A local budget must not change the outcome of an accepted peer WAL.
+		graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: 1})
+		owners, outcomes, err := graph.TryApplyStoredPeerEdgePuts(ctx, pending, headers[1].HLC)
+		if err != nil || owners != nil || outcomes != nil {
+			t.Fatalf("equal-HLC peer Put bypassed existing replay rules: %v/%v/%v", owners, outcomes, err)
+		}
+	}
+	checkUnchanged()
+
+	owners, outcomes, err := admit(pending, allowed)
+	want := []PutOutcome{PutOutcomeAppliedAndLive, PutOutcomeSuperseded, PutOutcomeAppliedAndLive, PutOutcomeExpired}
+	if err != nil || !slices.Equal(outcomes, want) || len(owners) != 3 ||
+		owners[0].key != keys[0] || !owners[0].unprojected ||
+		owners[1].key != keys[2] || owners[1].unprojected ||
+		owners[2].key != keys[3] || !owners[2].effect.removeHeader {
+		t.Fatalf("mixed Put = %v/%v/%v", owners, outcomes, err)
+	}
+
+	write := func(refuse error) error {
+		expected := graph.AppliedTombstoneWitnesses()
+		published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := owners.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{}); err != nil {
+				return err
+			}
+			return refuse
+		}, nil, expected)
+		if err != nil {
+			return err
+		}
+		return graph.StorageEdgeResetsPublished(expected.Edge, published.Edge, owners)
+	}
+	check := func(view *graphstore.ReadView, selected bool) error {
+		t.Helper()
+		for i, key := range keys {
+			wantHeader, wantWeight, present := headers[i], float32(i+1), true
+			if selected {
+				switch i {
+				case 0, 2:
+					wantHeader.HLC, wantWeight = stamp(5), pending[i].Weight
+				case 3:
+					present = false
+				}
+			}
+			header, exists, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+			if err != nil || exists != present || exists && header != wantHeader {
+				t.Fatalf("Edge %v = %+v/%t/%v, want %+v/%t", key, header, exists, err, wantHeader, present)
+			}
+			source, exists, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{})
+			if err != nil || exists != present || exists && (source.HLC != wantHeader.HLC || source.Weight != wantWeight) {
+				t.Fatalf("Reset Source %v = %+v/%t/%v", key, source, exists, err)
+			}
+			if err := checkStoredEdgeTopology(ctx, rows, view, key, present); err != nil {
+				return err
+			}
+		}
+		degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, "tail")
+		wantOut := uint64(len(keys))
+		if selected {
+			wantOut--
+		}
+		if err != nil || degree.Out != wantOut || degree.In != 0 {
+			t.Fatalf("tail degree = %+v/%v, want %d outgoing Edges", degree, err, wantOut)
+		}
+		floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), keys[3])
+		if err != nil || (floors.Barrier == stamp(5)) != selected {
+			t.Fatalf("terminal floor = %+v/%v, selected=%t", floors, err, selected)
+		}
+		return nil
+	}
+	checkCurrent := func(selected bool) {
+		t.Helper()
+		if err := db.WithReadView(func(view *graphstore.ReadView) error { return check(view, selected) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := errors.New("definite mixed reset WAL refusal")
+	if err := write(refused); !errors.Is(err, refused) {
+		t.Fatalf("original mixed Put = %v", err)
+	}
+	checkCurrent(false)
+
+	setEndpoint := func(v graphstore.Vertex[string]) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.PutVertex(w, gen, keys[2].Head, v)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := projectedHead
+	changed.HLC = stamp(12)
+	setEndpoint(changed)
+	beforeRetry := db.CommittedRevision()
+	if err := write(nil); !errors.Is(err, graphstore.ErrGenerationChanged) || db.CommittedRevision() != beforeRetry {
+		t.Fatalf("later endpoint drift partially selected mixed Put: %v", err)
+	}
+	checkCurrent(false)
+	setEndpoint(projectedHead)
+	if err := write(nil); err != nil {
+		t.Fatalf("original mixed Put repair: %v", err)
+	}
+	owners.StoragePublished()
+	if graph.edges.bucket(keys[0].Tail, keys[0].Head) != nil || graph.edges.bucket(keys[1].Tail, keys[1].Head) != nil ||
+		graph.edges.bucket(keys[2].Tail, keys[2].Head) == nil || graph.edges.bucket(keys[3].Tail, keys[3].Head) != nil {
+		t.Fatal("exact ack did not retire only the intended Edge projections")
+	}
+	checkCurrent(true)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		got, present, err := rows.GetVertex(view.Snapshot, view.Generation, keys[2].Head)
+		if err != nil || !present || got.Value != projectedHead.Value || got.HLC != projectedHead.HLC ||
+			!got.Expiration.Equal(projectedHead.Expiration) {
+			t.Fatalf("Put changed the projected Edge's endpoint: %+v/%t/%v", got, present, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(old, false); err != nil {
+		t.Fatal(err)
+	}
+}

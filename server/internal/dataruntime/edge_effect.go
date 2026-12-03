@@ -224,19 +224,11 @@ func (s *Executor) graphFirstEdgeStorage() *graphcache.GraphCache[string, *pb.Ve
 func (s *Executor) applyLocalGraphEdgePutsLocked(
 	ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission,
 ) ([]graphcache.PutOutcome, graphcache.EdgePutStorageEffects[string], graphcache.StoredEdgeResetBatch[string, *pb.Vertex], error) {
-	var effects graphcache.EdgePutStorageEffects[string]
-	if len(items) == 1 && s.runtime != nil && !s.runtime.ReceiptsEnabled() {
+	if s.runtime != nil && !s.runtime.ReceiptsEnabled() {
 		if graph := s.storedEdgeGraphLocked(); graph != nil {
-			reset, outcome, err := graph.TryApplyStoredLocalEdgePut(ctx, items[0], ts, admission)
-			if err != nil {
-				return nil, effects, nil, err
-			}
-			if outcome != 0 {
-				var resets graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
-				if reset != nil {
-					resets = graphcache.StoredEdgeResetBatch[string, *pb.Vertex]{reset}
-				}
-				return []graphcache.PutOutcome{outcome}, effects, resets, nil
+			resets, outcomes, err := graph.TryApplyStoredLocalEdgePuts(ctx, items, ts, admission)
+			if err != nil || outcomes != nil {
+				return outcomes, graphcache.EdgePutStorageEffects[string]{}, resets, err
 			}
 		}
 	}
@@ -293,18 +285,24 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
-	} else if len(items) == 1 &&
-		s.runtime != nil && !s.runtime.ReceiptsEnabled() {
+	} else if s.runtime != nil && !s.runtime.ReceiptsEnabled() {
 		if graph := s.storedEdgeGraphLocked(); graph != nil {
-			reset, outcome, err := graph.TryApplyStoredPeerEdgePut(ctx, items[0], ts)
+			var err error
+			if len(items) == 1 {
+				var reset *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
+				var outcome graphcache.PutOutcome
+				reset, outcome, err = graph.TryApplyStoredPeerEdgePut(ctx, items[0], ts)
+				if reset != nil {
+					owner = graphcache.StoredEdgeResetBatch[string, *pb.Vertex]{reset}
+				}
+				if outcome != 0 {
+					outcomes = []graphcache.PutOutcome{outcome}
+				}
+			} else {
+				owner, outcomes, err = graph.TryApplyStoredPeerEdgePuts(ctx, items, ts)
+			}
 			if err != nil {
 				return graphApplyResult{}, writeError(err)
-			}
-			if reset != nil {
-				owner = graphcache.StoredEdgeResetBatch[string, *pb.Vertex]{reset}
-			}
-			if outcome != 0 {
-				outcomes = []graphcache.PutOutcome{outcome}
 			}
 		}
 	}
