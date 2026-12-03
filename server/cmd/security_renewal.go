@@ -8,6 +8,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/provider"
 )
 
@@ -59,7 +60,7 @@ func renewSecurity(ctx context.Context, args []string, out io.Writer) error {
 		_, err = io.WriteString(out, securityRenewalHelp)
 		return err
 	}
-	if err := provider.RenewSecurity(ctx, options); err != nil {
+	if err := provider.RenewSecurity(ctx, options, commandenv.Capture()); err != nil {
 		return fmt.Errorf("renew security: %w", err)
 	}
 	return nil

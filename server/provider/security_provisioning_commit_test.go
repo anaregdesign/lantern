@@ -10,7 +10,7 @@ import (
 
 func TestSecurityCompletionCannotBeForgedForDifferentNodeOrOperator(t *testing.T) {
 	options := provisioningTestOptions(t)
-	if err := ProvisionSecurity(t.Context(), options); err != nil {
+	if err := ProvisionSecurity(t.Context(), options, os.Environ()); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(provisioningTestMaterialRoot(t), "nodes", "node-1")

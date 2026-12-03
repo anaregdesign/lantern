@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/server/internal/security/internal/nativetime"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -143,7 +145,7 @@ func TestAuthorityTimeNativePauseChild(t *testing.T) {
 	if stage == "" {
 		t.Skip("owned child only")
 	}
-	sample, err := newDarwinAuthorityTimeSampler()
+	sample, err := adaptNativeAuthorityTimeSampler(nativetime.NewSampler())
 	if err != nil {
 		t.Fatal(err)
 	}

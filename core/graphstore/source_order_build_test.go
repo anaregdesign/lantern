@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -26,11 +27,11 @@ func TestEnsureSourceOrderRetriesAndRejectsDivergence(t *testing.T) {
 	id := SourceID{ContribID: [24]byte{3}}
 	var order []byte
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
-		pair, err := rows.sourceTuple(gen, sourceFamily, key, id)
+		pair, err := rows.sourceTuple(gen, rowcodec.SourceFamily, key, id)
 		if err != nil {
 			return err
 		}
-		order, err = pair.orderKey(source.HLC)
+		order, err = pair.OrderKey(source.HLC)
 		if err != nil {
 			return err
 		}

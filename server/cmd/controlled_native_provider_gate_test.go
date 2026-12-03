@@ -2,8 +2,6 @@
 
 package main
 
-// This sibling composes the ordinary App with real Google/Apple profiles. It
-// never enables registration, inserts a user, or substitutes a provider Fetcher.
 import (
 	"bytes"
 	"context"
@@ -12,11 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/anaregdesign/lantern/server/decisiontrace"
-	"github.com/anaregdesign/lantern/server/internal/oidc"
-	"github.com/anaregdesign/lantern/server/internal/peerauth"
-	"github.com/anaregdesign/lantern/server/internal/security"
-	"github.com/anaregdesign/lantern/server/provider"
 	"io"
 	"net/netip"
 	"net/url"
@@ -29,7 +22,17 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
+	"github.com/anaregdesign/lantern/server/decisiontrace"
+	"github.com/anaregdesign/lantern/server/internal/oidc"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/security"
+	"github.com/anaregdesign/lantern/server/provider"
 )
+
+// This sibling composes the ordinary App with real Google/Apple profiles. It
+// never enables registration, inserts a user, or substitutes a provider Fetcher.
 
 const controlledNativeProviderProfile = "controlled-real-native-providers"
 
@@ -394,7 +397,7 @@ func TestControlledNativeProviderChild(t *testing.T) {
 	if err != nil || input.Revision != controlledNativeProviderRevision || controlledGoogleDigest([]byte(os.Getenv("LANTERN_SECURITY_CONFIG_JSON"))) != input.ConfigSHA256 {
 		t.Fatal("controlled native provider exact input/config binding refused")
 	}
-	config, err := provider.LoadSecurityConfig()
+	config, err := provider.LoadSecurityConfig(commandenv.Capture())
 	if err != nil || validateControlledNativeProviderConfig(input, config) != nil {
 		t.Fatal("controlled native provider production configuration admission refused")
 	}

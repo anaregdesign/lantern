@@ -11,7 +11,7 @@ import (
 func TestGraphLoading(t *testing.T) {
 	cleanEnvironment(t)
 	reader := envconfig.NewReader(os.Environ())
-	cfg := Load(reader, ":9090")
+	cfg := Load(reader, false)
 	if cfg.Cache != (CacheConfig{DataDir: "tarp.db", TTL: time.Minute, GCInterval: time.Minute}) {
 		t.Fatalf("cache defaults = %+v", cfg.Cache)
 	}
@@ -34,7 +34,7 @@ func TestGraphLoading(t *testing.T) {
 		t.Setenv(key, value)
 	}
 	reader = envconfig.NewReader(os.Environ())
-	cfg = Load(reader, ":9090")
+	cfg = Load(reader, false)
 	if cfg.Cache != (CacheConfig{DataDir: "/data/node", TTL: 4 * time.Second, GCInterval: 5 * time.Second, GCEdgeBudget: 6, MaxVertices: 7, MaxEdges: 8, MaxVertexCausalEntries: 9, MaxEdgeCausalEntries: 10}) {
 		t.Fatalf("cache overrides = %+v", cfg.Cache)
 	}
@@ -54,7 +54,7 @@ func TestTraversalInvalidValuesKeepExistingFallback(t *testing.T) {
 		t.Setenv(key, value)
 	}
 	reader := envconfig.NewReader(os.Environ())
-	cfg := Load(reader, ":9090")
+	cfg := Load(reader, false)
 	if cfg.Traversal.Timeout != 5*time.Second || cfg.Traversal.MaxPushes != 1_000_000 || cfg.Traversal.MaxTouchedEdges != 10_000_000 || cfg.Traversal.MaxResults != 1024 {
 		t.Fatalf("invalid traversal fallback = %+v", cfg.Traversal)
 	}

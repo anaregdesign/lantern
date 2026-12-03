@@ -8,6 +8,7 @@ import (
 	"iter"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -26,21 +27,21 @@ func (r *Rows[K, V]) GetVertexMetadata(snap *tarp.Snapshot, gen uint64, key K) (
 }
 
 func (r *Rows[K, V]) readVertexMetadata(snap *tarp.Snapshot, gen uint64, key K, charge func(int) error) (VertexMetadata, bool, error) {
-	physical, err := r.vertexKey(gen, vertexMetadataFamily, key)
+	physical, err := r.vertexKey(gen, rowcodec.VertexMetadataFamily, key)
 	if err != nil {
 		return VertexMetadata{}, false, err
 	}
-	return readChargedRow(snap, physical, func(data []byte) (VertexMetadata, error) {
+	return rowcodec.ReadCharged(snap, physical, func(data []byte) (VertexMetadata, error) {
 		expiration, ts, err := parseVertexProjection(data)
 		return VertexMetadata{Expiration: expiration, HLC: ts}, err
 	}, charge)
 }
 
 func parseVertexProjection(data []byte) (time.Time, hlc.Timestamp, error) {
-	if len(data) != metadataSize {
+	if len(data) != rowcodec.MetadataSize {
 		return time.Time{}, hlc.Timestamp{}, fmt.Errorf("%w: invalid vertex projection size", ErrInvalidRow)
 	}
-	return parseMetadata(data)
+	return rowcodec.ParseMetadata(data)
 }
 
 // ScanRange reads DATA directly. Use the ordered key iterator and the same
@@ -100,12 +101,12 @@ func (r *Rows[K, V]) verifiedVertexRecords(ctx context.Context, snap *tarp.Snaps
 func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool) iter.Seq2[verifiedVertexRecord[K], error] {
 	return func(yield func(verifiedVertexRecord[K], error) bool) {
 		var zero verifiedVertexRecord[K]
-		first, err := familyPrefix(gen, vertexFamily)
+		first, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexFamily)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
-		projection, err := familyPrefix(gen, vertexMetadataFamily)
+		projection, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexMetadataFamily)
 		if err != nil {
 			yield(zero, err)
 			return
@@ -140,18 +141,18 @@ func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *ta
 				yield(zero, fmt.Errorf("%w: missing vertex projection", ErrInvalidRow))
 				return
 			}
-			expiry, ts, err := parseMetadata(row.Value)
+			expiry, ts, err := rowcodec.ParseMetadata(row.Value)
 			if err != nil {
 				yield(zero, err)
 				return
 			}
 			encodedKey := row.Key[len(first):]
-			if !bytes.Equal(encodedKey, meta.Key[len(projection):]) || !bytes.Equal(row.Value[:metadataSize], meta.Value) {
+			if !bytes.Equal(encodedKey, meta.Key[len(projection):]) || !bytes.Equal(row.Value[:rowcodec.MetadataSize], meta.Value) {
 				yield(zero, fmt.Errorf("%w: mismatched vertex projection", ErrInvalidRow))
 				return
 			}
 			if !yield(verifiedVertexRecord[K]{encodedKey, VertexEntry[K, []byte]{
-				Key: k, Vertex: Vertex[[]byte]{Value: row.Value[metadataSize:], Expiration: expiry, HLC: ts},
+				Key: k, Vertex: Vertex[[]byte]{Value: row.Value[rowcodec.MetadataSize:], Expiration: expiry, HLC: ts},
 			}}, nil) {
 				return
 			}
@@ -188,7 +189,7 @@ func (r *Rows[K, V]) filterVertexRecords(entries iter.Seq2[tarp.Entry, error], i
 
 // The expiry watermark owns the final exact key in the graph row range.
 func verifyGraphFamilyBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64, first []byte) error {
-	watermark, err := familyPrefix(gen, vertexExpiryFamily)
+	watermark, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexExpiryFamily)
 	if err != nil {
 		return err
 	}

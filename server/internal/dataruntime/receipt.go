@@ -13,6 +13,8 @@ import (
 
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
 )
 
@@ -111,12 +113,12 @@ func (s *Executor) validatePublicReceiptContext(
 // uncertified runtime returns enabled=false without identity-bearing fields.
 func (s *Executor) GetReceiptCapability(ctx context.Context, req *pb.GetReceiptCapabilityRequest) (*pb.GetReceiptCapabilityResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	if req == nil {
 		req = &pb.GetReceiptCapabilityRequest{}
 	}
-	if err := rejectProtoUnknownFields(req.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(req.ProtoReflect()); err != nil {
 		return nil, invalidReceiptRequest(err)
 	}
 	runtime, release, err := s.acquirePublicReceiptRuntime()
@@ -167,12 +169,12 @@ func (s *Executor) GetReceiptCapability(ctx context.Context, req *pb.GetReceiptC
 // graph mutation.
 func (s *Executor) GetReceiptStatuses(ctx context.Context, req *pb.GetReceiptStatusesRequest) (*pb.GetReceiptStatusesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	if req == nil {
 		req = &pb.GetReceiptStatusesRequest{}
 	}
-	if err := rejectProtoUnknownFields(req.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(req.ProtoReflect()); err != nil {
 		return nil, invalidReceiptRequest(err)
 	}
 	rawIDs := req.GetOperationIds()
@@ -369,7 +371,7 @@ func (s *Executor) GetReceiptStatus(ctx context.Context, req *pb.GetReceiptStatu
 	if req == nil {
 		req = &pb.GetReceiptStatusRequest{}
 	}
-	if err := rejectProtoUnknownFields(req.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(req.ProtoReflect()); err != nil {
 		return nil, invalidReceiptRequest(err)
 	}
 	resp, err := s.GetReceiptStatuses(ctx, &pb.GetReceiptStatusesRequest{

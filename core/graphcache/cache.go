@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphcache/internal/radix"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 )
@@ -59,7 +60,7 @@ type GraphCache[S comparable, T any] struct {
 	// sync with the vertex cache under c.mu so prefix scans return a
 	// view consistent with point reads. When nil the put / evict paths
 	// pay no extra cost beyond a single nil check.
-	prefixIndex        *radix
+	prefixIndex        *radix.Tree
 	storagePrefixOrder bool
 	prefixKeys         *stringKeys[S]
 
@@ -264,7 +265,7 @@ func EnablePrefixIndex[S ~string, T any](c *GraphCache[S, T]) {
 		encode: func(key S) string { return string(key) },
 		decode: func(key string) S { return S(key) },
 	}
-	c.prefixIndex = newRadix()
+	c.prefixIndex = radix.New()
 	c.headByTail = make(map[vertexID]*headIndex)
 }
 

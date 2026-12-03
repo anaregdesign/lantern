@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/RoaringBitmap/roaring/v2"
+	"github.com/anaregdesign/lantern/core/search/internal/analysis"
 )
 
 // MaxTermExpansions caps how many dictionary terms a single word-channel query
@@ -153,7 +154,7 @@ func isExpandable(term string) bool {
 		return false
 	}
 	for _, r := range term {
-		if !isUnboundedScript(r) {
+		if !analysis.IsUnboundedScript(r) {
 			return true
 		}
 	}

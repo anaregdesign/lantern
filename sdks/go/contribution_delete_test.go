@@ -104,7 +104,7 @@ func TestDeleteEdgeContributionsPartialResponseAndNoRetry(t *testing.T) {
 		{Tail: "e", Head: "f", ContribID: testContribID(3)},
 	}
 	capture := &contributionDeleteClient{seen: map[EdgeContributionRef]bool{refs[0]: true}, failAt: 2}
-	policy := RetryPolicy{MaxAttempts: 3, sleepFn: noSleep, randFn: fixedRand(0)}.normalized()
+	policy := RetryPolicy{MaxAttempts: 3, sleepFn: noSleep, randFn: fixedRand(0)}.runtimePolicy()
 	l := &Lantern{client: capture, opts: options{batchChunkSize: 2, retry: &policy}}
 	existed, deleted, err := l.DeleteEdgeContributions(context.Background(), refs)
 	var batch *BatchError

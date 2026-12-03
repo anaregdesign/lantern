@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -2276,44 +2278,6 @@ func TestApplyMutation_TombstoneClampRejectHook(t *testing.T) {
 	})
 }
 
-// FuzzContribIDFromBytes fuzzes the wire→ContribID decode. Only the canonical
-// 24-byte length may yield a non-zero id; every other length must collapse to
-// the zero sentinel (the "no identity" marker that makes receivers skip
-// dedup). A non-zero decode must round-trip back through contribIDBytes
-// unchanged, and the decode must never panic. Guards the dedup-id boundary the
-// broad_rw bench comment flags as a silent zero-decode hazard.
-func FuzzContribIDFromBytes(f *testing.F) {
-	var full graphcache.ContribID
-	for i := range full {
-		full[i] = byte(i + 1)
-	}
-	f.Add([]byte(nil))
-	f.Add(make([]byte, 24)) // canonical length, all-zero -> zero sentinel
-	f.Add(full[:])          // canonical length, non-zero
-	f.Add([]byte{1, 2, 3})  // too short
-	f.Add(make([]byte, 25)) // too long
-	f.Fuzz(func(t *testing.T, b []byte) {
-		var zero graphcache.ContribID
-		got := contribIDFromBytes(b)
-		if len(b) != len(zero) {
-			if got != zero {
-				t.Fatalf("non-canonical %d-byte input decoded to a non-zero ContribID", len(b))
-			}
-			return
-		}
-		// Canonical length: the bytes must be copied verbatim.
-		if got != graphcache.ContribID(b) {
-			t.Fatalf("24-byte decode altered bytes: got %x, want %x", got, b)
-		}
-		// Non-zero ids must survive the encode→decode round-trip.
-		if got != zero {
-			if rt := contribIDFromBytes(contribIDBytes(got)); rt != got {
-				t.Fatalf("round-trip mismatch: %x -> %x", got, rt)
-			}
-		}
-	})
-}
-
 // TestContribIDForGoldenVectors pins the 24-byte wire layout byte-for-byte:
 // [0:16] origin nonce ‖ [16:24] big-endian uint64 (seq<<16)|idx. The SAME
 // literals live in sdks/go/client_test.go TestContribIDGoldenVectors and
@@ -2339,6 +2303,9 @@ func TestContribIDForGoldenVectors(t *testing.T) {
 		copy(wantID[16:], tc.low8[:])
 		if got != wantID {
 			t.Fatalf("contribIDFor(origin, %#x, %#x):\n  got  %x\n  want %x", tc.seq, tc.idx, got[:], wantID[:])
+		}
+		if wire := got.Bytes(); !bytes.Equal(wire, wantID[:]) {
+			t.Fatalf("ContribID.Bytes(%x): got %x, want %x", got[:], wire, wantID[:])
 		}
 	}
 }
@@ -2434,7 +2401,7 @@ func TestApplyMutationEdgeOnlyHistoryBeforeEndpoints(t *testing.T) {
 	ts := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: origin}
 	send := func(seq uint64, op *pb.MutationOp) {
 		t.Helper()
-		m := &pb.Mutation{Seq: seq, Origin: origin[:], Hlc: hlcToProto(ts), Op: op}
+		m := &pb.Mutation{Seq: seq, Origin: origin[:], Hlc: prototime.EncodeHLC(ts), Op: op}
 		if err := svc.ApplyMutation(t.Context(), m); err != nil {
 			t.Fatal(err)
 		}

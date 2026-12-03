@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -187,11 +189,11 @@ func snapshotGraphEditTopology(ctx context.Context, active, staged GenerationRow
 	if at.IsZero() || !snapshotResetCutsMatch(active, staged) {
 		return oldStats, newStats, false, ctx.Err()
 	}
-	oldStats, found, err = readTopologyStats(active.snapshot, active.generation)
+	oldStats, found, err = topology.ReadStats(active.snapshot, active.generation)
 	if err != nil || !found {
 		return oldStats, newStats, found, err
 	}
-	newStats, found, err = readTopologyStats(staged.snapshot, staged.generation)
+	newStats, found, err = topology.ReadStats(staged.snapshot, staged.generation)
 	return oldStats, newStats, found, err
 }
 
@@ -379,7 +381,7 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 			if err != nil {
 				return nil, err
 			}
-			if !bytes.Equal(appendRowKeyString(nil, key), replacement.encodedKey) {
+			if !bytes.Equal(rowcodec.AppendKeyString(nil, key), replacement.encodedKey) {
 				return nil, ErrInvalidRow
 			}
 			isolated, err := staged.isolatedVertex(ctx, replacement.encodedKey)
@@ -441,8 +443,8 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 // to the predecessor. A topology row or a retained Vertex floor also owns
 // state that this insertion plan cannot change.
 func (v GenerationRows) isolatedVertex(ctx context.Context, encodedKey []byte) (bool, error) {
-	for _, family := range [...]byte{edgeFamily, incomingEdgeFamily, topologyFamily, byte(VertexBarrier), byte(VertexTombstone)} {
-		prefix := binary.BigEndian.AppendUint64([]byte{graphDomain}, v.generation)
+	for _, family := range [...]byte{rowcodec.EdgeFamily, rowcodec.IncomingEdgeFamily, rowcodec.TopologyFamily, byte(VertexBarrier), byte(VertexTombstone)} {
+		prefix := binary.BigEndian.AppendUint64([]byte{rowcodec.GraphDomain}, v.generation)
 		prefix = append(append(prefix, family), encodedKey...)
 		lower, upper := tarp.PrefixRange(prefix)
 		for _, err := range v.snapshot.KeysRange(ctx, lower, upper) {
@@ -473,10 +475,10 @@ func (v GenerationRows) nonVertexGraphRecords(ctx context.Context, removalFloors
 }
 
 func (v GenerationRows) nonVertexGraphBounds() [2]scanBounds {
-	prefix := binary.BigEndian.AppendUint64([]byte{graphDomain}, v.generation)
+	prefix := binary.BigEndian.AppendUint64([]byte{rowcodec.GraphDomain}, v.generation)
 	family := func(id byte) []byte { return append(append([]byte(nil), prefix...), id) }
 	return [2]scanBounds{
-		{family(edgeFamily), family(vertexMetadataFamily)},
-		{family(incomingEdgeFamily), prefixBounds(prefix).upper},
+		{family(rowcodec.EdgeFamily), family(rowcodec.VertexMetadataFamily)},
+		{family(rowcodec.IncomingEdgeFamily), prefixBounds(prefix).upper},
 	}
 }

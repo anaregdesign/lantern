@@ -22,6 +22,7 @@
 package envconfig
 
 import (
+	"iter"
 	"log/slog"
 	"runtime"
 	"sort"
@@ -74,7 +75,7 @@ type Reader struct {
 }
 
 // NewReader captures environ in os.Environ's KEY=value format. Invalid entries
-// are retained by Environ but are not values. The first occurrence of a key wins,
+// retain their names for policy checks but are not values. The first occurrence of a key wins,
 // matching process-environment lookup when duplicate entries are supplied.
 func NewReader(environ []string) *Reader {
 	r := &Reader{
@@ -112,8 +113,17 @@ func environmentKey(key string) string {
 	return key
 }
 
-// Environ returns a detached copy of the captured input.
-func (r *Reader) Environ() []string { return append([]string(nil), r.environ...) }
+// Names visits the original spelling of each captured input name in order.
+func (r *Reader) Names() iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for _, entry := range r.environ {
+			name, _, _ := strings.Cut(entry, "=")
+			if !yield(name) {
+				return
+			}
+		}
+	}
+}
 
 // Diagnostics is a detached snapshot of one load's registered contract, parser
 // findings and explicitly configured keys. Slices may be changed by the caller.
@@ -420,7 +430,7 @@ func (r *Reader) Bool(key string, def bool) bool {
 
 // Level returns the slog level of the named env var ("debug"/"info"/
 // "warn"|"warning"/"error", case- and whitespace-insensitive), or def when
-// unset or unrecognised. It is the registry-aware sibling of LogLevel.
+// unset or unrecognised. It records the setting and any malformed input.
 func (r *Reader) Level(key string, def slog.Level) slog.Level {
 	level, _ := r.LevelWithSource(key, def)
 	return level
@@ -447,23 +457,5 @@ func (r *Reader) LevelWithSource(key string, def slog.Level) (slog.Level, bool) 
 	default:
 		r.Malformed(key, raw, `not a log level ("debug"/"info"/"warn"/"error")`)
 		return def, false
-	}
-}
-
-// LogLevel parses a slog level from a free-form string ("debug"/"info"/
-// "warn"|"warning"/"error", case- and whitespace-insensitive). Anything
-// unrecognised falls back to slog.LevelInfo. Prefer Level for env-var reads —
-// it registers the key and reports malformed values; LogLevel remains for
-// callers that already hold the raw string.
-func LogLevel(s string) slog.Level {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "debug":
-		return slog.LevelDebug
-	case "warn", "warning":
-		return slog.LevelWarn
-	case "error":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
 	}
 }

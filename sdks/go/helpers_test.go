@@ -2,10 +2,15 @@ package client
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 )
 
 func testReceiptCapability(seed byte) ReceiptCapability {
@@ -153,3 +158,100 @@ func testConfirmedEdgeDeleteStatus(
 		},
 	}
 }
+
+// mustLantern builds a *Lantern against a never-dialed local URL. The
+// constructor performs no I/O, so this is safe for white-box tests that only
+// exercise request-construction logic.
+func mustLantern(t *testing.T, opts ...Option) *Lantern {
+	t.Helper()
+	l, err := NewLantern("http://localhost:6380", opts...)
+	if err != nil {
+		t.Fatalf("NewLantern: %v", err)
+	}
+	return l
+}
+
+type blindMutationClient struct {
+	graphv1connect.LanternServiceClient
+	calls       int
+	failLast    bool
+	addRequests []*pb.AddEdgesRequest
+}
+
+func (c *blindMutationClient) AddEdges(_ context.Context, req *connect.Request[pb.AddEdgesRequest]) (*connect.Response[pb.AddEdgesResponse], error) {
+	c.calls++
+	c.addRequests = append(c.addRequests, req.Msg)
+	if c.calls == 3 && c.failLast {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("response lost"))
+	}
+	if c.calls == 2 {
+		return connect.NewResponse(&pb.AddEdgesResponse{Acceptance: &pb.MutationAcceptance{Kind: pb.MutationAcceptanceKind_MUTATION_ACCEPTANCE_KIND_HANDLED_EFFECT_UNDISCLOSED}}), nil
+	}
+	return connect.NewResponse(&pb.AddEdgesResponse{Written: int32(len(req.Msg.Edges)), EffectiveWeights: []float32{7}}), nil
+}
+
+func (c *blindMutationClient) PutEdges(_ context.Context, req *connect.Request[pb.PutEdgesRequest]) (*connect.Response[pb.PutEdgesResponse], error) {
+	c.calls++
+	if c.calls == 3 && c.failLast {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("response lost"))
+	}
+	if c.calls == 2 {
+		return connect.NewResponse(&pb.PutEdgesResponse{Acceptance: &pb.MutationAcceptance{Kind: pb.MutationAcceptanceKind_MUTATION_ACCEPTANCE_KIND_HANDLED_EFFECT_UNDISCLOSED}}), nil
+	}
+	return connect.NewResponse(&pb.PutEdgesResponse{Outcomes: []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}}), nil
+}
+
+func (c *blindMutationClient) DeleteEdge(context.Context, *connect.Request[pb.DeleteEdgeRequest]) (*connect.Response[pb.DeleteEdgeResponse], error) {
+	c.calls++
+	return connect.NewResponse(&pb.DeleteEdgeResponse{Acceptance: &pb.MutationAcceptance{Kind: pb.MutationAcceptanceKind_MUTATION_ACCEPTANCE_KIND_HANDLED_EFFECT_UNDISCLOSED}}), nil
+}
+
+func (c *blindMutationClient) DeleteEdges(_ context.Context, req *connect.Request[pb.DeleteEdgesRequest]) (*connect.Response[pb.DeleteEdgesResponse], error) {
+	c.calls++
+	if c.calls == 3 && c.failLast {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("response lost"))
+	}
+	if c.calls == 2 {
+		return connect.NewResponse(&pb.DeleteEdgesResponse{Acceptance: &pb.MutationAcceptance{Kind: pb.MutationAcceptanceKind_MUTATION_ACCEPTANCE_KIND_HANDLED_EFFECT_UNDISCLOSED}}), nil
+	}
+	return connect.NewResponse(&pb.DeleteEdgesResponse{Deleted: 1, Existed: []bool{true}}), nil
+}
+
+func (c *blindMutationClient) PutVertices(_ context.Context, req *connect.Request[pb.PutVerticesRequest]) (*connect.Response[pb.PutVerticesResponse], error) {
+	c.calls++
+	if c.calls == 3 && c.failLast {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("response lost"))
+	}
+	if c.calls == 2 {
+		return connect.NewResponse(&pb.PutVerticesResponse{Acceptance: &pb.MutationAcceptance{Kind: pb.MutationAcceptanceKind_MUTATION_ACCEPTANCE_KIND_HANDLED_EFFECT_UNDISCLOSED}}), nil
+	}
+	return connect.NewResponse(&pb.PutVerticesResponse{Outcomes: []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}}), nil
+}
+
+func (c *blindMutationClient) DeleteVertices(_ context.Context, req *connect.Request[pb.DeleteVerticesRequest]) (*connect.Response[pb.DeleteVerticesResponse], error) {
+	c.calls++
+	if c.calls == 3 && c.failLast {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("response lost"))
+	}
+	if c.calls == 2 {
+		return connect.NewResponse(&pb.DeleteVerticesResponse{Acceptance: &pb.MutationAcceptance{Kind: pb.MutationAcceptanceKind_MUTATION_ACCEPTANCE_KIND_HANDLED_EFFECT_UNDISCLOSED}}), nil
+	}
+	return connect.NewResponse(&pb.DeleteVerticesResponse{Deleted: 1, Existed: []bool{true}}), nil
+}
+
+func (c *blindMutationClient) DeleteVertex(context.Context, *connect.Request[pb.DeleteVertexRequest]) (*connect.Response[pb.DeleteVertexResponse], error) {
+	return connect.NewResponse(&pb.DeleteVertexResponse{Acceptance: &pb.MutationAcceptance{Kind: pb.MutationAcceptanceKind_MUTATION_ACCEPTANCE_KIND_HANDLED_EFFECT_UNDISCLOSED}}), nil
+}
+
+func (c *blindMutationClient) DeleteVerticesByPrefix(context.Context, *connect.Request[pb.DeleteVerticesByPrefixRequest]) (*connect.Response[pb.DeleteVerticesByPrefixResponse], error) {
+	return connect.NewResponse(&pb.DeleteVerticesByPrefixResponse{Acceptance: &pb.MutationAcceptance{Kind: pb.MutationAcceptanceKind_MUTATION_ACCEPTANCE_KIND_HANDLED_EFFECT_UNDISCLOSED}}), nil
+}
+
+// noSleep is a RetryPolicy.sleepFn seam that returns instantly so tests never
+// wait real backoff. It still honours a cancelled ctx so ctx-abort tests stay
+// meaningful.
+func noSleep(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+
+// fixedRand returns a RetryPolicy.randFn seam that always yields v — used to
+// pin the full-jitter draw to a known point in [0,1).
+func fixedRand(v float64) func() float64 { return func() float64 { return v } }

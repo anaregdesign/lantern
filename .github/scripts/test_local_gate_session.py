@@ -131,7 +131,7 @@ class SessionTest(unittest.TestCase):
             "server/internal/security/control_genuine_producer_gate_test.go",
             "server/internal/security/control_output_pause_gate_test.go",
             "server/internal/security/control_time_native_gate_test.go",
-            "server/internal/security/control_time_native_linux_test.go",
+            "server/internal/security/control_time_native_linux_gate_test.go",
             "server/internal/security/control_time_source_darwin_gate_test.go",
             "server/internal/security/control_time_source_linux_gate_test.go",
             "server/internal/security/control_current_owner_test.go",
@@ -160,6 +160,7 @@ class SessionTest(unittest.TestCase):
             names.update(re.findall(r'\b(?:Getenv|getenv|var_os)\("((?:LANTERN_|OFF_SOURCE_|CONTROLLED_GOOGLE_|CONTROLLED_NATIVE_PROVIDER_)[A-Z0-9_]+)"',
                                     (root / path).read_text()))
         self.assertTrue({"LANTERN_TEST_CURRENT_NATIVE", "LANTERN_CURRENT_PUBLIC_GATE",
+                         "LANTERN_TEST_NATIVE_IDENTITY_UNAVAILABLE",
                          "LANTERN_CURRENT_MEMBERSHIP_GATE", "LANTERN_NATIVE_FIXTURE_SERVE",
                          "OFF_SOURCE_CHILD_NONCE", "LANTERN_TEST_LAUNCH_SERVER",
                          "LANTERN_RUST_TEST_SERVER", "LANTERN_RUST_TEST_AUTH_FIXTURE",

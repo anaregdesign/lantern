@@ -50,7 +50,7 @@ func renewalFixture(t *testing.T, count int) (SecurityRenewOptions, membershippu
 	}
 	t.Setenv("LANTERN_AUTH_MODE", "oidc")
 	t.Setenv("LANTERN_SECURITY_CONFIG_JSON", string(raw))
-	if err := ProvisionSecurity(t.Context(), SecurityProvisionOptions{OperatorDirectory: operator, ValidFor: time.Hour}); err != nil {
+	if err := ProvisionSecurity(t.Context(), SecurityProvisionOptions{OperatorDirectory: operator, ValidFor: time.Hour}, os.Environ()); err != nil {
 		t.Fatal("provision synthetic fixture", err)
 	}
 	var config membershippublisher.Config
@@ -115,7 +115,7 @@ func TestRenewSecurityPreparesSameIdentityAfterOldLeafExpiry(t *testing.T) {
 			oldProvisioned, oldOperator := renewalSnapshot(t, provisioned), renewalSnapshot(t, options.OperatorDirectory)
 			oldState := renewalSnapshot(t, state)
 			now := previous.CleanupBy.Add(48 * time.Hour)
-			if err := renewSecurityAt(t.Context(), options, now); err != nil {
+			if err := renewSecurityAt(t.Context(), options, now, os.Environ()); err != nil {
 				t.Fatal("prepare later same-trust period", err)
 			}
 			if !reflect.DeepEqual(oldProvisioned, renewalSnapshot(t, provisioned)) || !reflect.DeepEqual(oldOperator, renewalSnapshot(t, options.OperatorDirectory)) || !reflect.DeepEqual(oldState, renewalSnapshot(t, state)) {
@@ -201,7 +201,7 @@ func TestRenewSecurityPreparesSameIdentityAfterOldLeafExpiry(t *testing.T) {
 				}
 			}
 			retained := renewalSnapshot(t, options.OutputDirectory)
-			if err := renewSecurityAt(t.Context(), options, now); err == nil {
+			if err := renewSecurityAt(t.Context(), options, now, os.Environ()); err == nil {
 				t.Fatal("existing candidate was overwritten")
 			}
 			if !reflect.DeepEqual(retained, renewalSnapshot(t, options.OutputDirectory)) {
@@ -217,7 +217,7 @@ func TestRenewSecurityUsesOnlyImmutableMaterialAndOperatorCustody(t *testing.T) 
 		t.Fatal(err)
 	}
 	beforeMaterial, beforeOperator := renewalSnapshot(t, material), renewalSnapshot(t, options.OperatorDirectory)
-	if err := renewSecurityAt(t.Context(), options, previous.CleanupBy.Add(48*time.Hour)); err != nil {
+	if err := renewSecurityAt(t.Context(), options, previous.CleanupBy.Add(48*time.Hour), os.Environ()); err != nil {
 		t.Fatal("offline renewal depended on current provider configuration", err)
 	}
 	if !reflect.DeepEqual(beforeMaterial, renewalSnapshot(t, material)) || !reflect.DeepEqual(beforeOperator, renewalSnapshot(t, options.OperatorDirectory)) {
@@ -277,7 +277,7 @@ func TestRenewSecurityPreservesSeparateStateCustodyAndRejectsOverlap(t *testing.
 			}
 			beforeMaterial, beforeOperator := renewalSnapshot(t, material), renewalSnapshot(t, options.OperatorDirectory)
 			beforeState, beforeCustody := renewalSnapshot(t, stateRoot), renewalSnapshot(t, custody)
-			err = renewSecurityAt(t.Context(), options, previous.CleanupBy.Add(48*time.Hour))
+			err = renewSecurityAt(t.Context(), options, previous.CleanupBy.Add(48*time.Hour), os.Environ())
 			if name == "separate custody" {
 				if err != nil {
 					t.Fatal("renewal rejected separate immutable custody", err)
@@ -401,7 +401,7 @@ func TestRenewSecurityRejectsInvalidRetainedInputsBeforeOutput(t *testing.T) {
 				cancel()
 				ctx = cancelled
 			}
-			err := renewSecurityAt(ctx, options, now)
+			err := renewSecurityAt(ctx, options, now, os.Environ())
 			if err == nil || bytes.Contains([]byte(err.Error()), []byte("private-sentinel")) {
 				t.Fatal("invalid input accepted or disclosed", err)
 			}
@@ -432,7 +432,7 @@ func TestRenewSecurityRetainsInterruptedCandidateWithoutCommit(t *testing.T) {
 	options, previous, provisioned, _ := renewalFixture(t, 3)
 	oldProvisioned, oldOperator := renewalSnapshot(t, provisioned), renewalSnapshot(t, options.OperatorDirectory)
 	ctx := &renewalCancelledAfter{Context: t.Context(), allowed: 6}
-	if err := renewSecurityAt(ctx, options, previous.CleanupBy.Add(48*time.Hour)); !errors.Is(err, context.Canceled) {
+	if err := renewSecurityAt(ctx, options, previous.CleanupBy.Add(48*time.Hour), os.Environ()); !errors.Is(err, context.Canceled) {
 		t.Fatal("expected interruption", err)
 	}
 	if _, err := os.Lstat(filepath.Join(options.OutputDirectory, "COMPLETE")); !errors.Is(err, os.ErrNotExist) {
@@ -448,7 +448,7 @@ func TestRenewSecurityRetainsInterruptedCandidateWithoutCommit(t *testing.T) {
 		t.Fatal("interruption changed existing trust or operator state")
 	}
 	before := renewalSnapshot(t, options.OutputDirectory)
-	if err := renewSecurityAt(t.Context(), options, previous.CleanupBy.Add(48*time.Hour)); err == nil {
+	if err := renewSecurityAt(t.Context(), options, previous.CleanupBy.Add(48*time.Hour), os.Environ()); err == nil {
 		t.Fatal("partial candidate implicitly repaired")
 	}
 	if !reflect.DeepEqual(before, renewalSnapshot(t, options.OutputDirectory)) {
@@ -467,7 +467,7 @@ func TestRenewSecurityUsesExplicitCurrentPublisherConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	options.PublisherConfig = selected
-	if err := renewSecurityAt(t.Context(), options, current.CleanupBy.Add(48*time.Hour)); err != nil {
+	if err := renewSecurityAt(t.Context(), options, current.CleanupBy.Add(48*time.Hour), os.Environ()); err != nil {
 		t.Fatal(err)
 	}
 	var plan securityRenewalPublication
@@ -521,7 +521,7 @@ func TestRenewSecurityGeneratedPublisherMaintenanceLifecycle(t *testing.T) {
 				t.Fatal("initial publication did not advance both streams")
 			}
 			nativeBefore, journalBefore := renewalSnapshot(t, state), renewalRead(t, publisherState)
-			if err := RenewSecurity(t.Context(), options); err != nil {
+			if err := RenewSecurity(t.Context(), options, os.Environ()); err != nil {
 				t.Fatal("prepare current-time later window", err)
 			}
 			if !bytes.Equal(journalBefore, renewalRead(t, publisherState)) || !reflect.DeepEqual(nativeBefore, renewalSnapshot(t, state)) {

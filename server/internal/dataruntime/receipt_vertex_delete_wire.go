@@ -18,6 +18,8 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
 var (
@@ -102,7 +104,7 @@ func receiptVertexDeleteReplicationMutation(e *vertexDeleteReceiptEnvelope) *pb.
 	}
 	return &pb.Mutation{
 		NamespaceFormat: e.NamespaceFormat,
-		Seq:             e.OriginSeq, Origin: append([]byte(nil), e.Origin[:]...), Hlc: hlcToProto(e.HLC),
+		Seq:             e.OriginSeq, Origin: append([]byte(nil), e.Origin[:]...), Hlc: prototime.EncodeHLC(e.HLC),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_ReplicatedReceiptVertexDelete{
 			ReplicatedReceiptVertexDelete: &pb.ReplicatedReceiptVertexDelete{
 				DeploymentEpoch:     append([]byte(nil), e.Epoch[:]...),
@@ -130,7 +132,7 @@ func decodeReceiptVertexDeleteMutation(m *pb.Mutation) (*vertexDeleteReceiptEnve
 	if m == nil || m.GetOp() == nil {
 		return nil, receiptVertexDeleteWALError("invalid wire envelope header")
 	}
-	if err := rejectReceiptWALUnknownFields(m.ProtoReflect()); err != nil {
+	if err := walwire.RejectUnknownFields(m.ProtoReflect()); err != nil {
 		return nil, err
 	}
 	call := m.GetOp().GetReplicatedReceiptVertexDelete()

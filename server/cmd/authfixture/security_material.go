@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"github.com/anaregdesign/lantern/server/provider"
@@ -336,7 +337,7 @@ func fixturePeerMaterial(node fixtureNode) (provider.PeerIdentityConfig, error) 
 	if err != nil {
 		return provider.PeerIdentityConfig{}, err
 	}
-	config, err := provider.LoadSecurityConfigJSON(string(raw))
+	config, err := provider.LoadSecurityConfigJSON(string(raw), commandenv.Capture())
 	if err != nil {
 		return provider.PeerIdentityConfig{}, err
 	}

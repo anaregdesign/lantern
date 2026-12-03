@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -5072,7 +5073,7 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 					return service.OpenGraphDatabase(t.Context(), path, id, newGraph(), log, namespace)
 				}
 				t.Setenv("LANTERN_NODE_ID", hex.EncodeToString(id[:]))
-				cfg, err := provider.NewConfig()
+				cfg, err := provider.NewConfig(os.Environ())
 				if err != nil {
 					return nil, err
 				}

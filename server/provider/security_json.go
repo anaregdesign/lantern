@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -88,9 +87,9 @@ func loadSecurityConfigJSON(reader *envconfig.Reader, raw string) (SecurityConfi
 }
 
 // LoadSecurityConfigJSON applies the same required configuration and material
-// validation as the environment loader, without changing process environment.
-func LoadSecurityConfigJSON(raw string) (SecurityConfig, error) {
-	return loadSecurityConfigJSON(envconfig.NewReader(os.Environ()), raw)
+// validation as the environment loader using explicit JSON and captured input.
+func LoadSecurityConfigJSON(raw string, environment []string) (SecurityConfig, error) {
+	return loadSecurityConfigJSON(envconfig.NewReader(environment), raw)
 }
 
 func selectedSecurityNode(config SecurityConfig) (securityNodeJSON, bool) {

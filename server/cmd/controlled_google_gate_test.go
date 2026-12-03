@@ -2,8 +2,6 @@
 
 package main
 
-// The real-provider component has its own explicit child. It reuses the real
-// App and the compile-time local time factory; it never links a fake provider.
 import (
 	"bytes"
 	"context"
@@ -32,13 +30,16 @@ import (
 	"time"
 
 	"connectrpc.com/grpchealth"
-
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
 	"github.com/anaregdesign/lantern/server/internal/oidc"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"github.com/anaregdesign/lantern/server/provider"
 )
+
+// The real-provider component has its own explicit child. It reuses the real
+// App and the compile-time local time factory; it never links a fake provider.
 
 const controlledGoogleProfile = "controlled-real-google-component"
 
@@ -420,7 +421,7 @@ func TestControlledGoogleNativeChild(t *testing.T) {
 	if err != nil || controlledGoogleDigest([]byte(os.Getenv("LANTERN_SECURITY_CONFIG_JSON"))) != input.ConfigSHA256 {
 		t.Fatal("controlled Google exact input/config binding refused")
 	}
-	config, err := provider.LoadSecurityConfig()
+	config, err := provider.LoadSecurityConfig(commandenv.Capture())
 	if err != nil || validateControlledGoogleConfig(input, config) != nil {
 		t.Fatal("controlled Google production configuration admission refused")
 	}

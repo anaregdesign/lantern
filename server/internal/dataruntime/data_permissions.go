@@ -5,6 +5,7 @@ import (
 
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"google.golang.org/protobuf/proto"
 )
@@ -18,7 +19,7 @@ func planDataPermissions(access *security.Access, message proto.Message) (dataPe
 	if access == nil {
 		return dataPermissionPlan{}, dataPermissionError()
 	}
-	if message == nil || rejectProtoUnknownFields(message.ProtoReflect()) != nil {
+	if message == nil || protoschema.RejectUnknownFields(message.ProtoReflect()) != nil {
 		return dataPermissionPlan{}, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid data request"))
 	}
 	var err error

@@ -9,13 +9,16 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"google.golang.org/protobuf/proto"
+
+	coregraph "github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/edgeweight"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
-	"google.golang.org/protobuf/proto"
 )
 
 // This envelope is local accepted-effect evidence. Its typed wire arm supports
@@ -37,12 +40,12 @@ func (e *edgeCreateEnvelope) outcome(i int) pb.CreateEdgeOutcome {
 
 func (e *edgeCreateEnvelope) wire() (*pb.Mutation, error) {
 	if e == nil || len(e.Original) == 0 || len(e.Original) != len(e.Receipts)+len(e.receiptFreeOutcomes) {
-		return nil, receiptWALUnionError("Create alignment drift")
+		return nil, walwire.Invalidf("Create alignment drift")
 	}
 	call := &pb.EdgeCreateEffect{Items: make([]*pb.EdgeCreateEffectItem, len(e.Original))}
 	if len(e.Receipts) != 0 {
 		if len(e.Receipts) != len(e.Original) {
-			return nil, receiptWALUnionError("Create receipt alignment drift")
+			return nil, walwire.Invalidf("Create receipt alignment drift")
 		}
 		call.DeploymentEpoch = e.Epoch[:]
 		call.PolicyFingerprint = e.PolicyFingerprint[:]
@@ -80,10 +83,10 @@ func validCreateEdgeOutcome(outcome pb.CreateEdgeOutcome) bool {
 	return outcome >= pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE && outcome <= pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_EXPIRED
 }
 func edgeCreateDigest(edge *pb.Edge, namespace string) ([32]byte, error) {
-	if edge == nil || edge.GetTail() == "" || edge.GetHead() == "" || !utf8.ValidString(edge.GetTail()) || !utf8.ValidString(edge.GetHead()) || len(edge.GetTail())+len(edge.GetHead()) > mutationreceipt.MaxResourceIdentityBytes || !edgeweight.IsFiniteSource(edge.GetWeight()) || edge.GetWeight() == 0 {
+	if edge == nil || edge.GetTail() == "" || edge.GetHead() == "" || !utf8.ValidString(edge.GetTail()) || !utf8.ValidString(edge.GetHead()) || len(edge.GetTail())+len(edge.GetHead()) > mutationreceipt.MaxResourceIdentityBytes || !coregraph.IsFiniteEdgeSourceWeight(edge.GetWeight()) || edge.GetWeight() == 0 {
 		return [32]byte{}, errors.New("create requires bounded nonempty UTF-8 endpoints and a finite nonzero weight")
 	}
-	if err := rejectProtoUnknownFields(edge.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(edge.ProtoReflect()); err != nil {
 		return [32]byte{}, err
 	}
 	if err := validateDurableGraphExpiration("Edge Create", edge.GetExpiration()); err != nil {
@@ -111,7 +114,7 @@ func edgeCreateDigest(edge *pb.Edge, namespace string) ([32]byte, error) {
 }
 func newEdgeCreateEnvelope(format string, origin hlc.NodeID, seq uint64, ts hlc.Timestamp, original []*pb.Edge, outcomes []pb.CreateEdgeOutcome, receipts []mutationreceipt.Receipt, runtime *receiptServingRuntime) (*edgeCreateEnvelope, error) {
 	if len(original) != len(outcomes) || len(receipts) != 0 && len(receipts) != len(original) {
-		return nil, receiptWALUnionError("Create result alignment drift")
+		return nil, walwire.Invalidf("Create result alignment drift")
 	}
 	call := &pb.EdgeCreateEffect{Items: make([]*pb.EdgeCreateEffectItem, len(original))}
 	if runtime != nil {
@@ -130,7 +133,7 @@ func newEdgeCreateEnvelope(format string, origin hlc.NodeID, seq uint64, ts hlc.
 		}
 	}
 	m := &pb.Mutation{
-		NamespaceFormat: format, Origin: append([]byte(nil), origin[:]...), Seq: seq, Hlc: hlcToProto(ts),
+		NamespaceFormat: format, Origin: append([]byte(nil), origin[:]...), Seq: seq, Hlc: prototime.EncodeHLC(ts),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_EdgeCreateEffect{EdgeCreateEffect: call}},
 	}
 	return decodeEdgeCreateMutation(m)
@@ -144,13 +147,13 @@ func decodeEdgeCreateMutation(m *pb.Mutation) (*edgeCreateEnvelope, error) {
 	}
 	call := m.GetOp().GetEdgeCreateEffect()
 	if call == nil || len(call.GetItems()) == 0 || len(call.GetItems()) > receiptVertexWALMaxItems || proto.Size(m) > receiptVertexWALMaxBytes || m.GetTombstoneExpiration() != nil {
-		return nil, receiptWALUnionError("invalid Create accepted-effect header")
+		return nil, walwire.Invalidf("invalid Create accepted-effect header")
 	}
 	bearing := len(call.GetDeploymentEpoch()) != 0 || len(call.GetPolicyFingerprint()) != 0
 	var epoch mutationreceipt.Epoch
 	if bearing {
 		if len(call.GetDeploymentEpoch()) != len(epoch) || len(call.GetPolicyFingerprint()) != 32 || bytes.Equal(call.GetDeploymentEpoch(), make([]byte, 16)) || bytes.Equal(call.GetPolicyFingerprint(), make([]byte, 32)) {
-			return nil, receiptWALUnionError("invalid Create receipt epoch or policy")
+			return nil, walwire.Invalidf("invalid Create receipt epoch or policy")
 		}
 		copy(epoch[:], call.GetDeploymentEpoch())
 	}
@@ -174,18 +177,18 @@ func decodeEdgeCreateMutation(m *pb.Mutation) (*edgeCreateEnvelope, error) {
 	var retention int64
 	for i, item := range call.GetItems() {
 		if item == nil || !validCreateEdgeOutcome(item.GetOutcome()) {
-			return nil, receiptWALUnionError("invalid Create outcome at %d", i)
+			return nil, walwire.Invalidf("invalid Create outcome at %d", i)
 		}
 		digest, err := edgeCreateDigest(item.GetOriginal(), m.GetNamespaceFormat())
 		if err != nil {
-			return nil, receiptWALUnionError("invalid Create item %d: %v", i, err)
+			return nil, walwire.Invalidf("invalid Create item %d: %v", i, err)
 		}
 		edge := item.GetOriginal()
 		e.Original[i] = proto.Clone(edge).(*pb.Edge)
 		if item.GetOutcome() == pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE {
 			key := graphcache.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()}
 			if seenEdges[key] {
-				return nil, receiptWALUnionError("duplicate accepted Create identity")
+				return nil, walwire.Invalidf("duplicate accepted Create identity")
 			}
 			seenEdges[key] = true
 		}
@@ -193,36 +196,36 @@ func decodeEdgeCreateMutation(m *pb.Mutation) (*edgeCreateEnvelope, error) {
 		if !bearing {
 			e.receiptFreeOutcomes[i] = item.GetOutcome()
 			if wire != nil {
-				return nil, receiptWALUnionError("graph Create carries partial receipt evidence")
+				return nil, walwire.Invalidf("graph Create carries partial receipt evidence")
 			}
 			continue
 		}
 		if wire == nil || len(wire.GetIntentSha256()) != 32 || wire.GetDeadlineUnixMs() > math.MaxInt64 {
-			return nil, receiptWALUnionError("missing Create receipt evidence")
+			return nil, walwire.Invalidf("missing Create receipt evidence")
 		}
 		id, err := mutationreceipt.DecodeID(wire.GetOperationId())
 		if err != nil || !bytes.Equal(id[1:17], epoch[:]) || seenIDs[id] {
-			return nil, receiptWALUnionError("invalid or duplicate Create operation ID")
+			return nil, walwire.Invalidf("invalid or duplicate Create operation ID")
 		}
 		seenIDs[id] = true
 		currentGroup, err := mutationreceipt.DecodeGroupID(wire.GetLogicalCallId())
 		if err != nil || i != 0 && group != currentGroup {
-			return nil, receiptWALUnionError("invalid Create logical call ID")
+			return nil, walwire.Invalidf("invalid Create logical call ID")
 		}
 		group = currentGroup
 		issued := binary.BigEndian.Uint64(id[17:25])
 		deadline := int64(wire.GetDeadlineUnixMs())
 		if issued > math.MaxInt64 || deadline <= int64(issued) {
-			return nil, receiptWALUnionError("invalid Create receipt deadline")
+			return nil, walwire.Invalidf("invalid Create receipt deadline")
 		}
 		horizon := deadline - int64(issued)
 		if horizon < int64(time.Hour/time.Millisecond) || horizon > int64(30*24*time.Hour/time.Millisecond) || i != 0 && retention != horizon {
-			return nil, receiptWALUnionError("invalid Create receipt retention")
+			return nil, walwire.Invalidf("invalid Create receipt retention")
 		}
 		retention = horizon
 		originalResult, ok := wire.GetOriginalResult().GetResult().(*pb.ReceiptResult_CreateEdgeOutcome)
 		if !ok || originalResult.CreateEdgeOutcome != item.GetOutcome() || wire.GetItemIndex() != uint32(i) || wire.GetItemCount() != uint32(len(call.GetItems())) || !bytes.Equal(wire.GetIntentSha256(), digest[:]) {
-			return nil, receiptWALUnionError("Create original result or intent drift")
+			return nil, walwire.Invalidf("Create original result or intent drift")
 		}
 		resource, err := receiptResourceIdentity(m.GetNamespaceFormat(), edge.GetTail(), edge.GetHead())
 		if err != nil {
@@ -246,7 +249,7 @@ func encodeEdgeCreateWAL(e *edgeCreateEnvelope) ([]byte, error) {
 	return encodeReceiptWALGraph(m)
 }
 func decodeEdgeCreateWAL(body []byte) (*edgeCreateEnvelope, error) {
-	m, err := decodeReceiptWALGraphWithReceiptAdd(body, true)
+	m, err := decodeEffectWALGraph(body)
 	if err != nil {
 		return nil, err
 	}

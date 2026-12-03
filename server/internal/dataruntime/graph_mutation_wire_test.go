@@ -9,6 +9,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -73,9 +74,9 @@ func TestGraphMutationWireRoundTrip(t *testing.T) {
 		}
 	}
 	// A new arm disguised as the frozen legacy graph kind must also fail.
-	graphBody := make([]byte, receiptWALGraphHeaderSize+len(body))
+	graphBody := make([]byte, walwire.GraphHeaderSize+len(body))
 	binary.BigEndian.PutUint32(graphBody, uint32(len(body)))
-	copy(graphBody[receiptWALGraphHeaderSize:], body)
+	copy(graphBody[walwire.GraphHeaderSize:], body)
 	if _, err := decodeReceiptWALGraph(graphBody); err == nil {
 		t.Fatal("legacy graph tag accepted mixed arm")
 	}

@@ -11,6 +11,9 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -26,7 +29,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	observation.mark(ctx, "operation_budget")
-	if request == nil || request.GetReceiptContext() == nil || proto.Size(request) > graphMutationMaxBytes || rejectProtoUnknownFields(request.ProtoReflect()) != nil {
+	if request == nil || request.GetReceiptContext() == nil || proto.Size(request) > graphMutationMaxBytes || protoschema.RejectUnknownFields(request.ProtoReflect()) != nil {
 		return nil, invalidReceiptRequest(errGraphMutation)
 	}
 	vertexCount, err := validateGraphMutationItems(request.GetItems(), s.namespaceFormat, nil)
@@ -102,7 +105,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 	observation.mark(ctx, "graph_begin")
 	releaseSearch, err := s.holdDiskSearchAdmission(ctx)
 	if err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	pub.releaseSearch = releaseSearch
 	begin := s.receipts.cache.BeginGraphMutation
@@ -157,7 +160,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 	if err != nil {
 		return nil, err
 	}
-	mutation := &pb.Mutation{NamespaceFormat: s.namespaceFormat, Origin: append([]byte(nil), origin[:]...), Seq: seq, Hlc: hlcToProto(ts), Op: &pb.MutationOp{Op: &pb.MutationOp_GraphMutation{GraphMutation: call}}}
+	mutation := &pb.Mutation{NamespaceFormat: s.namespaceFormat, Origin: append([]byte(nil), origin[:]...), Seq: seq, Hlc: prototime.EncodeHLC(ts), Op: &pb.MutationOp{Op: &pb.MutationOp_GraphMutation{GraphMutation: call}}}
 	envelope, err := decodeGraphMutation(mutation)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
@@ -243,7 +246,7 @@ func graphMutationError(err error) error {
 		return connect.NewError(connect.CodeResourceExhausted, err)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	return localVertexStageWriteError(err)
 }

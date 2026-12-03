@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"io"
 	"log/slog"
 	"os"
@@ -13,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -519,7 +520,7 @@ func productionOFFBackupConfig(t *testing.T, dir string) *provider.Config {
 	t.Setenv("LANTERN_BACKUP_RESTORE_ON_START", "true")
 	t.Setenv("LANTERN_BACKUP_RESTORE_REQUIRED", "false")
 	t.Setenv("LANTERN_SEARCH_ENABLED", "true")
-	cfg, err := provider.NewConfig()
+	cfg, err := provider.NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}

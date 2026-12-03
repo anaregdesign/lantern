@@ -16,7 +16,7 @@ func TestSecurityMaterialBindsSeparateJournalAndCustodyLocations(t *testing.T) {
 	for _, directRoot := range []bool{false, true} {
 		t.Run(map[bool]string{false: "node directory", true: "persistence root"}[directRoot], func(t *testing.T) {
 			options := provisioningTestOptions(t)
-			if err := ProvisionSecurity(t.Context(), options); err != nil {
+			if err := ProvisionSecurity(t.Context(), options, os.Environ()); err != nil {
 				t.Fatal(err)
 			}
 			currentJSON := os.Getenv("LANTERN_SECURITY_CONFIG_JSON")
@@ -122,7 +122,7 @@ func writeSecurityMaterialTestDocument(t *testing.T, path string, document secur
 
 func TestSecurityMaterialRejectsNativePeerAndSpoolFamilyAliases(t *testing.T) {
 	options := provisioningTestOptions(t)
-	if err := ProvisionSecurity(t.Context(), options); err != nil {
+	if err := ProvisionSecurity(t.Context(), options, os.Environ()); err != nil {
 		t.Fatal(err)
 	}
 	currentJSON := os.Getenv("LANTERN_SECURITY_CONFIG_JSON")
@@ -190,7 +190,7 @@ func TestHistoricalSeedIdentityPreservesManagedPolicy(t *testing.T) {
 
 func TestSecurityConfigurationEveryLoadConsumesSuppliedIssuersAndSecrets(t *testing.T) {
 	options := provisioningTestOptions(t)
-	if err := ProvisionSecurity(t.Context(), options); err != nil {
+	if err := ProvisionSecurity(t.Context(), options, os.Environ()); err != nil {
 		t.Fatal(err)
 	}
 	original, err := loadSecurityConfigJSON(testEnvironmentReader(), os.Getenv("LANTERN_SECURITY_CONFIG_JSON"))

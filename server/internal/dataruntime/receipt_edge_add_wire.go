@@ -10,14 +10,18 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+
+	coregraph "github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/edgeweight"
-	"google.golang.org/protobuf/encoding/protowire"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
 const (
@@ -32,7 +36,7 @@ var errReceiptEdgeAddWireCapacity = errors.New("receipt Edge Add exceeds the dur
 // ceiling before any caller-owned edge payload is cloned or staged.
 func validateReceiptEdgeAddWALRequestCapacity(edges []*pb.Edge) error {
 	if len(edges) == 0 || len(edges) > receiptVertexWALMaxItems {
-		return receiptWALUnionError("receipt Edge Add item count is out of bounds")
+		return walwire.Invalidf("receipt Edge Add item count is out of bounds")
 	}
 	callSize := proto.Size(&pb.ReplicatedReceiptEdgeAdd{
 		DeploymentEpoch:   make([]byte, len(mutationreceipt.Epoch{})),
@@ -69,7 +73,7 @@ func validateReceiptEdgeAddWALRequestCapacity(edges []*pb.Edge) error {
 
 func receiptEdgeAddWireCapacityError(size int) error {
 	return fmt.Errorf("%w: %w: %d > %d bytes",
-		errReceiptWALUnion,
+		walwire.ErrInvalidRecord,
 		errReceiptEdgeAddWireCapacity,
 		size,
 		receiptVertexWALMaxBytes,
@@ -86,16 +90,16 @@ func receiptEdgeAddDigest(edge *pb.Edge, contribID graphcache.ContribID, namespa
 		len(edge.GetHead()) > receiptVertexWALMaxBytes {
 		return [32]byte{}, fmt.Errorf("edge Add identity must be nonempty bounded UTF-8")
 	}
-	if !edgeweight.IsFiniteSource(edge.GetWeight()) {
+	if !coregraph.IsFiniteEdgeSourceWeight(edge.GetWeight()) {
 		return [32]byte{}, fmt.Errorf("edge Add weight must be finite")
 	}
 	if err := validateDurableGraphExpiration("Edge Add", edge.GetExpiration()); err != nil {
 		return [32]byte{}, err
 	}
-	if err := rejectProtoUnknownFields(edge.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(edge.ProtoReflect()); err != nil {
 		return [32]byte{}, fmt.Errorf("edge Add %w", err)
 	}
-	canonical := make([]byte, 0, 66+len(edge.GetTail())+len(edge.GetHead()))
+	canonical := make([]byte, 0, receiptCanonicalScratchBytes)
 	canonical = append(canonical, byte(mutationreceipt.AddEdge))
 	tail, err := receiptLogicalKey(edge.GetTail(), namespace)
 	if err != nil {
@@ -171,7 +175,7 @@ func receiptEdgeAddProjection(e *graphAddEffectEnvelope) *pb.Mutation {
 		NamespaceFormat: e.NamespaceFormat,
 		Origin:          e.Origin[:],
 		Seq:             e.OriginSeq,
-		Hlc:             hlcToProto(e.HLC),
+		Hlc:             prototime.EncodeHLC(e.HLC),
 		Op: &pb.MutationOp{NoEndpointCreation: e.NoEndpointCreation, Op: &pb.MutationOp_ReplicatedReceiptEdgeAdd{
 			ReplicatedReceiptEdgeAdd: &pb.ReplicatedReceiptEdgeAdd{
 				DeploymentEpoch:   e.Epoch[:],
@@ -183,13 +187,13 @@ func receiptEdgeAddProjection(e *graphAddEffectEnvelope) *pb.Mutation {
 }
 
 func decodeReceiptEdgeAddMutation(m *pb.Mutation) (*graphAddEffectEnvelope, error) {
-	if err := receiptWALGraphSchemaError(); err != nil {
+	if err := walwire.CheckGraphSchema(); err != nil {
 		return nil, err
 	}
 	if m == nil || m.GetOp() == nil {
-		return nil, receiptWALUnionError("invalid receipt Add wire envelope header")
+		return nil, walwire.Invalidf("invalid receipt Add wire envelope header")
 	}
-	if err := rejectReceiptWALUnknownFields(m.ProtoReflect()); err != nil {
+	if err := walwire.RejectUnknownFields(m.ProtoReflect()); err != nil {
 		return nil, err
 	}
 	call := m.GetOp().GetReplicatedReceiptEdgeAdd()
@@ -202,7 +206,7 @@ func decodeReceiptEdgeAddMutation(m *pb.Mutation) (*graphAddEffectEnvelope, erro
 		proto.Size(m) > receiptVertexWALMaxBytes ||
 		len(call.GetDeploymentEpoch()) != len(mutationreceipt.Epoch{}) ||
 		len(call.GetPolicyFingerprint()) != 32 {
-		return nil, receiptWALUnionError("invalid receipt Add wire envelope header")
+		return nil, walwire.Invalidf("invalid receipt Add wire envelope header")
 	}
 	e := &graphAddEffectEnvelope{
 		NamespaceFormat:    m.GetNamespaceFormat(),
@@ -219,23 +223,23 @@ func decodeReceiptEdgeAddMutation(m *pb.Mutation) (*graphAddEffectEnvelope, erro
 	for i, item := range call.GetItems() {
 		if item == nil || item.GetOriginal() == nil || item.GetReceipt() == nil ||
 			len(item.GetContribId()) != len(graphcache.ContribID{}) {
-			return nil, receiptWALUnionError("invalid receipt Add wire item %d", i)
+			return nil, walwire.Invalidf("invalid receipt Add wire item %d", i)
 		}
 		e.Original[i] = proto.Clone(item.GetOriginal()).(*pb.Edge)
 		copy(e.ContribIDs[i][:], item.GetContribId())
 		if e.ContribIDs[i].IsZero() {
-			return nil, receiptWALUnionError("zero receipt Add ContribID at item %d", i)
+			return nil, walwire.Invalidf("zero receipt Add ContribID at item %d", i)
 		}
 		wireReceipt := item.GetReceipt()
 		if len(wireReceipt.GetOperationId()) != len(mutationreceipt.ID{}) ||
 			len(wireReceipt.GetLogicalCallId()) != len(mutationreceipt.GroupID{}) ||
 			len(wireReceipt.GetIntentSha256()) != 32 ||
 			wireReceipt.GetDeadlineUnixMs() > math.MaxInt64 {
-			return nil, receiptWALUnionError("invalid receipt Add wire item %d metadata", i)
+			return nil, walwire.Invalidf("invalid receipt Add wire item %d metadata", i)
 		}
 		result, ok := wireReceipt.GetOriginalResult().GetResult().(*pb.ReceiptResult_AddEdgeEffectiveWeight)
 		if !ok || result == nil {
-			return nil, receiptWALUnionError("invalid receipt Add wire item %d result", i)
+			return nil, walwire.Invalidf("invalid receipt Add wire item %d result", i)
 		}
 		receipt := &e.Receipts[i]
 		resource, resourceErr := receiptResourceIdentity(e.NamespaceFormat, e.Original[i].GetTail(), e.Original[i].GetHead())
@@ -282,70 +286,70 @@ func validateReceiptEdgeAddEnvelope(e *graphAddEffectEnvelope) (int64, error) {
 	if e == nil || validateDataFormat(e.NamespaceFormat) != nil || e.Origin == (hlc.NodeID{}) || e.OriginSeq == 0 ||
 		e.HLC.WallNs <= 0 || e.HLC.NodeID != e.Origin ||
 		e.Epoch == (mutationreceipt.Epoch{}) || e.PolicyFingerprint == ([32]byte{}) {
-		return 0, receiptWALUnionError("invalid receipt Add origin, HLC, epoch, or policy metadata")
+		return 0, walwire.Invalidf("invalid receipt Add origin, HLC, epoch, or policy metadata")
 	}
 	count := len(e.Receipts)
 	if count == 0 || count > receiptVertexWALMaxItems ||
 		len(e.Original) != count || len(e.ContribIDs) != count ||
 		len(e.AcceptedIndexes) > count {
-		return 0, receiptWALUnionError("invalid receipt Add request alignment or item count")
+		return 0, walwire.Invalidf("invalid receipt Add request alignment or item count")
 	}
 	group := e.Receipts[0].Group
 	if group == (mutationreceipt.GroupID{}) {
-		return 0, receiptWALUnionError("zero receipt Add logical-call ID")
+		return 0, walwire.Invalidf("zero receipt Add logical-call ID")
 	}
 	seenIDs := make(map[mutationreceipt.ID]struct{}, count)
 	seenContribs := make(map[graphcache.ContribID]struct{}, count)
 	var retentionMS int64
 	for i, receipt := range e.Receipts {
 		if e.Original[i] == nil {
-			return 0, receiptWALUnionError("nil receipt Add original item %d", i)
+			return 0, walwire.Invalidf("nil receipt Add original item %d", i)
 		}
 		if err := validateDurableGraphExpiration(
 			fmt.Sprintf("receipt Add edge %d", i),
 			e.Original[i].GetExpiration(),
 		); err != nil {
-			return 0, receiptWALUnionError("%v", err)
+			return 0, walwire.Invalidf("%v", err)
 		}
 		digest, err := receiptEdgeAddEffectDigest(e.Original[i], e.ContribIDs[i], e.NoEndpointCreation, e.NamespaceFormat)
 		if err != nil {
-			return 0, receiptWALUnionError("invalid receipt Add item %d: %v", i, err)
+			return 0, walwire.Invalidf("invalid receipt Add item %d: %v", i, err)
 		}
 		if !receiptResourceMatches(receipt, e.NamespaceFormat, e.Original[i].GetTail(), e.Original[i].GetHead()) {
-			return 0, receiptWALUnionError("original resource provenance drift")
+			return 0, walwire.Invalidf("original resource provenance drift")
 		}
 		if receipt.Group != group {
-			return 0, receiptWALUnionError("receipt Add logical-call ID drift at item %d", i)
+			return 0, walwire.Invalidf("receipt Add logical-call ID drift at item %d", i)
 		}
 		if _, duplicate := seenIDs[receipt.ID]; duplicate {
-			return 0, receiptWALUnionError("duplicate receipt Add operation ID at item %d", i)
+			return 0, walwire.Invalidf("duplicate receipt Add operation ID at item %d", i)
 		}
 		seenIDs[receipt.ID] = struct{}{}
 		if e.ContribIDs[i].IsZero() {
-			return 0, receiptWALUnionError("zero receipt Add ContribID at item %d", i)
+			return 0, walwire.Invalidf("zero receipt Add ContribID at item %d", i)
 		}
 		if _, duplicate := seenContribs[e.ContribIDs[i]]; duplicate {
-			return 0, receiptWALUnionError("duplicate receipt Add ContribID at item %d", i)
+			return 0, walwire.Invalidf("duplicate receipt Add ContribID at item %d", i)
 		}
 		seenContribs[e.ContribIDs[i]] = struct{}{}
 		horizon, err := validateReceiptEdgeAddRow(
 			receipt, i, count, e.Epoch, digest, e.ContribIDs[i],
 		)
 		if err != nil {
-			return 0, receiptWALUnionError("%v", err)
+			return 0, walwire.Invalidf("%v", err)
 		}
 		if i != 0 && horizon != retentionMS {
-			return 0, receiptWALUnionError("inconsistent receipt Add retention at item %d", i)
+			return 0, walwire.Invalidf("inconsistent receipt Add retention at item %d", i)
 		}
 		retentionMS = horizon
 		if len(receipt.Result) != 4 {
-			return 0, receiptWALUnionError("invalid receipt Add result at item %d", i)
+			return 0, walwire.Invalidf("invalid receipt Add result at item %d", i)
 		}
 	}
 	previous := -1
 	for i, index := range e.AcceptedIndexes {
 		if int(index) <= previous || int(index) >= count {
-			return 0, receiptWALUnionError("invalid receipt Add accepted index at item %d", i)
+			return 0, walwire.Invalidf("invalid receipt Add accepted index at item %d", i)
 		}
 		previous = int(index)
 	}
@@ -357,7 +361,7 @@ func validateReceiptEdgeAddEnvelope(e *graphAddEffectEnvelope) (int64, error) {
 
 func maximalReceiptEdgeAddEnvelope(e *graphAddEffectEnvelope) (*graphAddEffectEnvelope, error) {
 	if e == nil || !e.receiptBearing() {
-		return nil, receiptWALUnionError("maximal receipt Edge Add envelope is not receipt-bearing")
+		return nil, walwire.Invalidf("maximal receipt Edge Add envelope is not receipt-bearing")
 	}
 	maximal := *e
 	maximal.AcceptedIndexes = make([]uint32, len(e.Original))

@@ -4,9 +4,9 @@ import (
 	"bufio"
 	"context"
 	"os"
-	"strings"
 	"time"
 
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/internal/listenerlaunch"
 )
 
@@ -57,18 +57,9 @@ func prepareListenerLaunch(ctx context.Context, cancel context.CancelFunc) (*lis
 	}
 	// The complete launch environment replaces inherited Lantern settings;
 	// application env validation and every existing certification still run.
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		if strings.HasPrefix(strings.ToUpper(key), "LANTERN_") {
-			_ = os.Unsetenv(key)
-		}
-	}
-	for _, entry := range configuration.Environment {
-		key, value, _ := strings.Cut(entry, "=")
-		if err := os.Setenv(key, value); err != nil {
-			launch.Close()
-			return nil, listenerlaunch.ErrLaunch
-		}
+	if err := commandenv.ReplaceLantern(configuration.Environment); err != nil {
+		launch.Close()
+		return nil, listenerlaunch.ErrLaunch
 	}
 	go func() {
 		// There are no further commands. EOF, excess input or a broken pipe

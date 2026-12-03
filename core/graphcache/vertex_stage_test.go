@@ -120,7 +120,7 @@ func TestVertexPutTransactionAbortRestoresExpiredPhysicalSlot(t *testing.T) {
 	c.mu.Lock()
 	c.vertices.PutWithExpiration(key, "old", expired)
 	c.dict.intern(key)
-	c.prefixIndex.insert(key)
+	c.prefixIndex.Insert(key)
 	c.mu.Unlock()
 	before := captureVertexTransactionState(c)
 

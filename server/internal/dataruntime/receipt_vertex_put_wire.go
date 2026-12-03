@@ -18,7 +18,9 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
@@ -182,7 +184,7 @@ func receiptVertexPutReplicationMutation(e *vertexPutReceiptEnvelope) *pb.Mutati
 	}
 	return &pb.Mutation{
 		NamespaceFormat: e.NamespaceFormat,
-		Seq:             e.OriginSeq, Origin: append([]byte(nil), e.Origin[:]...), Hlc: hlcToProto(e.HLC),
+		Seq:             e.OriginSeq, Origin: append([]byte(nil), e.Origin[:]...), Hlc: prototime.EncodeHLC(e.HLC),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_ReplicatedReceiptVertexPut{
 			ReplicatedReceiptVertexPut: &pb.ReplicatedReceiptVertexPut{
 				DeploymentEpoch:   append([]byte(nil), e.Epoch[:]...),
@@ -243,7 +245,7 @@ func receiptVertexPutReplicationMutationSize(e *vertexPutReceiptEnvelope) (int, 
 		protowire.SizeBytes(callSize)
 	headerSize := proto.Size(&pb.Mutation{
 		NamespaceFormat: e.NamespaceFormat,
-		Seq:             e.OriginSeq, Origin: e.Origin[:], Hlc: hlcToProto(e.HLC),
+		Seq:             e.OriginSeq, Origin: e.Origin[:], Hlc: prototime.EncodeHLC(e.HLC),
 	})
 	return headerSize + protowire.SizeTag(4) + protowire.SizeBytes(opSize), nil
 }
@@ -266,7 +268,7 @@ func (e *vertexPutReceiptEnvelope) GraphMutation() *pb.Mutation {
 	}
 	return &pb.Mutation{
 		NamespaceFormat: e.NamespaceFormat,
-		Origin:          append([]byte(nil), e.Origin[:]...), Seq: e.OriginSeq, Hlc: hlcToProto(e.HLC),
+		Origin:          append([]byte(nil), e.Origin[:]...), Seq: e.OriginSeq, Hlc: prototime.EncodeHLC(e.HLC),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{
 			ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: entries},
 		}},
@@ -289,7 +291,7 @@ func decodeReceiptVertexPutMutation(m *pb.Mutation) (*vertexPutReceiptEnvelope, 
 	if m == nil || m.GetOp() == nil {
 		return nil, receiptVertexPutWALError("invalid wire envelope header")
 	}
-	if err := rejectReceiptWALUnknownFields(m.ProtoReflect()); err != nil {
+	if err := walwire.RejectUnknownFields(m.ProtoReflect()); err != nil {
 		return nil, err
 	}
 	call := m.GetOp().GetReplicatedReceiptVertexPut()
@@ -348,7 +350,7 @@ func decodeReceiptVertexPutMutation(m *pb.Mutation) (*vertexPutReceiptEnvelope, 
 		if item.GetAccepted() == nil {
 			continue
 		}
-		if nilOneofWrapper(item.GetAccepted().GetOutcome()) {
+		if protoschema.IsNilPointer(item.GetAccepted().GetOutcome()) {
 			return nil, receiptVertexPutWALError("wire item %d has typed-nil accepted effect", i)
 		}
 		var accepted admittedVertexPut

@@ -12,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -39,7 +40,7 @@ func graphReadError(err error) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	case errors.Is(err, graphstore.ErrInvalidRow), errors.Is(err, graphstore.ErrInvalidManifest), errors.Is(err, tarp.ErrCorrupt):
 		return connect.NewError(connect.CodeDataLoss, errors.New("invalid stored graph"))
 	default:
@@ -107,7 +108,7 @@ func (s *Executor) capturePriorGraphRowsLocked(ctx context.Context, window *prio
 	started := s.publicationCaptureStart()
 	err = s.captureGraphStorage(func() error {
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		return capture(graphRead{cut: cut, rows: rows, now: time.Now(), scope: graphcache.AdmittedQueryView(ctx)})
 	})
@@ -159,7 +160,7 @@ func (r graphRead) visitOwnedVertices(ctx context.Context, keys []string, visit 
 	}
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		v, found, err := r.rows.VertexAt(r.cut.Rows(), key, r.now)
 		if err != nil {
@@ -178,7 +179,7 @@ func (r graphRead) edges(ctx context.Context, keys []graphcache.EdgeKey[string])
 	seen := make(map[graphcache.EdgeKey[string]]graphcache.EdgeDetail, len(keys))
 	for i, k := range keys {
 		if err := ctx.Err(); err != nil {
-			return nil, ctxToConnect(err)
+			return nil, rpcwire.ContextError(err)
 		}
 		d, exists := seen[k]
 		if !exists {
@@ -215,7 +216,7 @@ func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit i
 			// This visitor always requests the full page.
 			return false, connect.NewError(connect.CodeInternal, errors.New("incomplete vertex scan"))
 		}
-		return result == graphcache.PrefixScanMore, ctxToConnect(ctx.Err())
+		return result == graphcache.PrefixScanMore, rpcwire.ContextError(ctx.Err())
 	}
 	n := 0
 	for interval := range r.scope.RangesFrom(prefix, graphcache.RangeCursor{Key: after}, false, reverse) {
@@ -230,7 +231,7 @@ func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit i
 			n++
 		}
 	}
-	return false, ctxToConnect(ctx.Err())
+	return false, rpcwire.ContextError(ctx.Err())
 }
 
 func (r graphRead) edgePage(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string, limit int, emit func(string, string, float32, time.Time)) (bool, error) {
@@ -239,7 +240,7 @@ func (r graphRead) edgePage(ctx context.Context, tailPrefix, headPrefix, afterTa
 			emit(tail, head, w, exp)
 			return true
 		})
-		return more, ctxToConnect(ctx.Err())
+		return more, rpcwire.ContextError(ctx.Err())
 	}
 	n := 0
 	for e, err := range r.scopedEdges(ctx, tailPrefix, headPrefix, afterTail, afterHead) {
@@ -252,7 +253,7 @@ func (r graphRead) edgePage(ctx context.Context, tailPrefix, headPrefix, afterTa
 		emit(e.Key.Tail, e.Key.Head, e.Detail.Weight, e.Detail.Expiration)
 		n++
 	}
-	return false, ctxToConnect(ctx.Err())
+	return false, rpcwire.ContextError(ctx.Err())
 }
 
 func (r graphRead) scopedEdges(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string) iter.Seq2[graphstore.FoldedEdge[string], error] {

@@ -40,7 +40,7 @@ func NewPeerConfig(c *Config) PeerConfig { return c.Peer }
 // loadPeerConfig reads PeerConfig from the environment. Called from
 // NewConfig so all env reads remain colocated.
 func loadPeerConfig(reader *envconfig.Reader) PeerConfig {
-	raw := strings.TrimSpace(reader.String("LANTERN_PEERS", ""))
+	raw := strings.TrimSpace(envconfig.Peers.Read(reader))
 	var peers []string
 	if raw != "" {
 		for _, s := range strings.Split(raw, ",") {
@@ -52,15 +52,15 @@ func loadPeerConfig(reader *envconfig.Reader) PeerConfig {
 	}
 	return PeerConfig{
 		Peers:             peers,
-		CAFile:            reader.String("LANTERN_PEER_CA_FILE", ""),
-		ClientCertFile:    reader.String("LANTERN_PEER_CLIENT_CERT_FILE", ""),
-		ClientKeyFile:     reader.String("LANTERN_PEER_CLIENT_KEY_FILE", ""),
-		BackoffMin:        time.Duration(reader.Int("LANTERN_PUMP_BACKOFF_MIN_MS", 250)) * time.Millisecond,
-		BackoffMax:        time.Duration(reader.Int("LANTERN_PUMP_BACKOFF_MAX_MS", 30_000)) * time.Millisecond,
-		Discovery:         strings.ToLower(strings.TrimSpace(reader.String("LANTERN_PEER_DISCOVERY", "static"))),
-		DNSName:           strings.TrimSpace(reader.String("LANTERN_PEER_DNS_NAME", "")),
-		DefaultPort:       strings.TrimSpace(reader.String("LANTERN_PEER_DEFAULT_PORT", "50051")),
-		DiscoveryInterval: time.Duration(reader.Int("LANTERN_PEER_DISCOVERY_INTERVAL_MS", 10_000)) * time.Millisecond,
+		CAFile:            envconfig.PeerCAFile.Read(reader),
+		ClientCertFile:    envconfig.PeerClientCertFile.Read(reader),
+		ClientKeyFile:     envconfig.PeerClientKeyFile.Read(reader),
+		BackoffMin:        time.Duration(envconfig.PumpBackoffMinMS.Read(reader)) * time.Millisecond,
+		BackoffMax:        time.Duration(envconfig.PumpBackoffMaxMS.Read(reader)) * time.Millisecond,
+		Discovery:         strings.ToLower(strings.TrimSpace(envconfig.PeerDiscovery.Read(reader))),
+		DNSName:           strings.TrimSpace(envconfig.PeerDNSName.Read(reader)),
+		DefaultPort:       strings.TrimSpace(envconfig.PeerDefaultPort.Read(reader)),
+		DiscoveryInterval: time.Duration(envconfig.PeerDiscoveryIntervalMS.Read(reader)) * time.Millisecond,
 	}
 }
 

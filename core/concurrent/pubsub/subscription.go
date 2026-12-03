@@ -7,8 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/anaregdesign/lantern/core/model/function"
 )
 
 type Subscription[T any] struct {
@@ -54,7 +52,7 @@ func (s *Subscription[T]) Topic() *Topic[T] {
 // drains s.ch directly (#231). The prior model of one goroutine per message,
 // gated by a sync semaphore, allocated a goroutine and paid a sync.Cond
 // wake-up on every Publish; the worker pool amortises both costs to zero.
-func (s *Subscription[T]) Subscribe(ctx context.Context, consumer function.Consumer[*Message[T]]) {
+func (s *Subscription[T]) Subscribe(ctx context.Context, consumer func(*Message[T])) {
 	if !s.started.CompareAndSwap(false, true) {
 		// Another goroutine already owns the dispatcher for this
 		// subscription; the second caller's ch reads would steal messages

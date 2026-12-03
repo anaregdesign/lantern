@@ -42,7 +42,7 @@
 //
 // # Illuminate family selection
 //
-// Illuminate accepts zero or one traversal family option: WithBFS, WithPPR,
+// Illuminate requires exactly one traversal family option: WithBFS, WithPPR,
 // or WithLocalCommunity. Passing more than one returns a local error matching
 // both ErrInvalidArgument and ErrConflictingIlluminateFamilies before any
 // endpoint is contacted. The same rule applies through NewLanternFailover.
@@ -81,7 +81,7 @@
 // exactly as before. WithRetry(RetryPolicy{...}) arms a bounded,
 // context-aware backoff loop with full-jitter exponential delays, applied
 // ONLY to replay-eligible RPCs. The eligibility matrix is enforced in code
-// (see retry.go), not documentation:
+// (see retry.go and internal/replay/request.go):
 //
 //	RPC family                                   Retried?
 //	-------------------------------------------  ------------------------------
@@ -121,10 +121,10 @@
 // introducing a parallel struct:
 //
 //   - Vertex       = pb.Vertex       (see value.go)
-//   - Edge         = pb.Edge         (see client.go)
-//   - Reduction    = pb.Reduction    (see client.go)
-//   - Objective    = pb.Objective    (see client.go)
-//   - Weighting    = pb.Weighting    (see client.go)
+//   - Edge         = pb.Edge         (see edge.go)
+//   - Reduction    = pb.Reduction    (see illuminate.go)
+//   - Objective    = pb.Objective    (see illuminate.go)
+//   - Weighting    = pb.Weighting    (see illuminate.go)
 //   - ChangeEvent  = pb.Mutation     (see subscribe.go)
 //
 // Because these are true aliases (declared with `type X = pb.X`, not

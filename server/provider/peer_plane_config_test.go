@@ -81,7 +81,7 @@ func TestProvisionedPeerBindsJSONAuthorityAndAlwaysResumes(t *testing.T) {
 	input.TargetPlatform = runtime.GOOS
 	raw, _ := json.Marshal(input)
 	t.Setenv("LANTERN_SECURITY_CONFIG_JSON", string(raw))
-	if err := ProvisionSecurity(t.Context(), options); err != nil {
+	if err := ProvisionSecurity(t.Context(), options, os.Environ()); err != nil {
 		t.Fatal(err)
 	}
 	config, err := loadSecurityConfigJSON(testEnvironmentReader(), string(raw))

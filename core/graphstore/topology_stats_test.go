@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -117,11 +119,11 @@ func TestTopologyStatsRejectsCounterUnderflow(t *testing.T) {
 		if err := rows.PutEdge(w, gen, key, Edge{}); err != nil {
 			return err
 		}
-		totals, err := familyPrefix(gen, topologyFamily)
+		totals, err := rowcodec.FamilyPrefix(gen, rowcodec.TopologyFamily)
 		if err != nil {
 			return err
 		}
-		w.Put(totals, encodeTopologyCounts(1, 1))
+		w.Put(totals, topology.EncodeCounts(1, 1))
 		return nil
 	}); err != nil {
 		t.Fatal(err)

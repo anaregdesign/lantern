@@ -1,0 +1,138 @@
+package traversal
+
+import (
+	"fmt"
+	"iter"
+	"math"
+	"sort"
+)
+
+// SweepCommunity shares the conductance selection across RAM and stored
+// graph views. Only heads that can join this sweep need a retained boundary
+// weight; all other edges still contribute to the cut.
+func SweepCommunity[S comparable](seed S, maxSize int, touched []S, p, dw map[S]float64, volTouched float64, outgoing func(S) iter.Seq2[Edge[S], error]) ([]S, error) {
+	// Sweep order: p(v)/max(d_w(v),1) descending, ties by ascending key; the
+	// seed is forced to position 0 so it is a member of every prefix.
+	order := make([]S, 0, len(touched))
+	for _, v := range touched {
+		if v != seed {
+			order = append(order, v)
+		}
+	}
+	rate := func(v S) float64 { return p[v] / math.Max(dw[v], 1) }
+	sort.Slice(order, func(i, j int) bool {
+		ri, rj := rate(order[i]), rate(order[j])
+		if ri != rj {
+			return ri > rj
+		}
+		return LessKey(order[i], order[j])
+	})
+	order = append([]S{seed}, order...)
+
+	// Incremental sweep. members is the growing prefix S; frontierWeight[x]
+	// aggregates Σ_{u∈S} w(u→x) for x∉S so admitting x later removes its
+	// incoming boundary weight from cut in O(1).
+	limit := len(order)
+	if maxSize > 0 && maxSize < limit {
+		limit = maxSize
+	}
+	prefixCandidates := make(map[S]bool, limit)
+	for _, key := range order[:limit] {
+		prefixCandidates[key] = true
+	}
+	members := make(map[S]bool, limit)
+	frontierWeight := make(map[S]float64, limit)
+	var cut, vol float64
+	bestPhi := math.Inf(1)
+	bestLen := 0
+	var previousPhi float64
+	nonIncreasing, nonDecreasing := true, true
+	for i := 0; i < limit; i++ {
+		v := order[i]
+		members[v] = true
+		cut -= frontierWeight[v]
+		delete(frontierWeight, v)
+		for edge, err := range outgoing(v) {
+			if err != nil {
+				return nil, err
+			}
+			if members[edge.Head] {
+				continue
+			}
+			cut += edge.Weight
+			if prefixCandidates[edge.Head] {
+				frontierWeight[edge.Head] += edge.Weight
+			}
+		}
+		vol += dw[v]
+
+		denom := math.Min(vol, volTouched-vol)
+		var phi float64
+		switch {
+		case denom <= 0:
+			// The prefix swallowed (at least) the whole touched volume — the
+			// trivial "everything" cut. Score it +Inf so the sweep can never
+			// select the full universe just because its boundary vanished.
+			phi = math.Inf(1)
+		case cut == 0:
+			// A closed prefix (no boundary at all) is a perfect community.
+			phi = 0
+		default:
+			phi = cut / denom
+		}
+		if i > 0 {
+			if phi > previousPhi {
+				nonIncreasing = false
+			}
+			if phi < previousPhi {
+				nonDecreasing = false
+			}
+		}
+		previousPhi = phi
+		if phi < bestPhi {
+			bestPhi = phi
+			bestLen = i + 1
+		}
+	}
+
+	// Degenerate sweep → fall back to top-maxSize by mass so behaviour
+	// degrades to the PPR arm's selection. Degenerate means: too few touched
+	// vertices to define a boundary, or a monotone conductance profile (no
+	// interior minimum to call the community edge).
+	selected := order[:max(bestLen, 1)]
+	if len(touched) < 3 || limit < 3 || nonIncreasing || nonDecreasing {
+		// Deterministic mass ranking: (p desc, key asc). The pq.Top helper
+		// breaks score ties arbitrarily, which would make tied memberships
+		// flap across runs — the sweep's determinism contract covers the
+		// fallback too.
+		byMass := make([]S, 0, len(touched))
+		for _, v := range touched {
+			if v != seed {
+				byMass = append(byMass, v)
+			}
+		}
+		sort.Slice(byMass, func(i, j int) bool {
+			if p[byMass[i]] != p[byMass[j]] {
+				return p[byMass[i]] > p[byMass[j]]
+			}
+			return LessKey(byMass[i], byMass[j])
+		})
+		if maxSize > 0 && maxSize-1 < len(byMass) {
+			byMass = byMass[:maxSize-1] // -1: the seed occupies one slot
+		}
+		selected = append([]S{seed}, byMass...)
+	}
+
+	return selected, nil
+}
+
+// LessKey orders string keys lexicographically. Other comparable keys use
+// the same ordering over their formatted representation.
+func LessKey[S comparable](a, b S) bool {
+	if aString, ok := any(a).(string); ok {
+		if bString, ok := any(b).(string); ok {
+			return aString < bString
+		}
+	}
+	return fmt.Sprint(a) < fmt.Sprint(b)
+}

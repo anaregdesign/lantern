@@ -54,7 +54,8 @@ cohort do not qualify as a singleton.
 
 | Path | Description |
 | --- | --- |
-| `cmd/` | `main`, `App`, and the explicit constructor calls in [`composition.go`](cmd/composition.go). |
+| [`cmd/`](cmd) | `main`, `App`, and the explicit constructor calls in [`composition.go`](cmd/composition.go). |
+| [`cmd/commandenv/`](cmd/commandenv) | Process environment capture for Server commands and fixtures. |
 | `service/` | Connect adapters and `LanternServer` HTTP lifecycle, GC and graceful shutdown; construction aliases for callers outside the internal-package boundary. |
 | `internal/dataruntime/` | `Executor`, replication producer, private publication/receipt state, committed reads, Snapshot capture/install, Tarp recovery and runtime certification. |
 | `provider/` | Constructors and configuration — `Config` aggregation, `LanternListener` (the h2c http.Server wired with the Connect mux + grpchealth + grpcreflect + CORS + otelhttp), Connect interceptors (logging, metrics, slow-rpc, validation, rate-limit), TLS loader, Prometheus registry, metrics HTTP server, OTel tracing, readiness gate, replication pump, anti-entropy driver. |
@@ -62,8 +63,8 @@ cohort do not qualify as a singleton.
 | `readiness/` | The `Gate` that publishes the overall (`""`) `grpc.health.v1` status and gates HTTP `/readyz` on replication lag bounds. |
 | `replication/` | Peer discovery, pump (Subscribe consumer), anti-entropy driver. |
 | `internal/query/` | Bounded search execution, validation/settings, terminal observations and signed cursor sessions. `internal/dataruntime/` supplies publication-aware reads and keeps authorization/namespace boundaries. |
-| `internal/config/` | Ordinary operational values, defaults, environment loading and semantic validation; no runtime construction or trust certification. |
-| `internal/envconfig/` | Primitive env-var parsing and the process-wide registration/diagnostic records used by config and provider loaders. |
+| [`internal/config/`](internal/config) | Typed operational settings and semantic validation. |
+| [`internal/envconfig/`](internal/envconfig) | Server setting schema, primitive parsing, and load-local registration and diagnostics. |
 | `internal/authn/` | Login/session and purpose-callback workflows; genuine Code/Bearer producers. Borrows existing OIDC and security owners without opening state or owning transport. |
 | `internal/securitytransport/` | Security management Connect RPCs, Bearer admission interceptor, browser and native authentication adapters. Borrows certified workflow/authority owners; does not import `service`. |
 | `internal/rpcwire/` | Shared strict protobuf JSON codec and bounded error detail encoding for control and data transports. |
@@ -156,16 +157,14 @@ sub-configs are: `NetConfig`, `TLSConfig`, `RateLimitConfig`,
 `AntiEntropyConfig`, `ReadinessConfig`. `App` / `main` may still observe the
 aggregate `*Config` because they need multiple slices at once.
 
-`provider.NewConfig` remains the composition entry point. It delegates ordinary
-operational settings to `internal/config`, then checks the complete environment
-registry after all loaders have registered their keys. Loading still uses
-`envconfig`'s process-wide records; separate loads are not isolated concurrent
-configuration sessions. The value-only `Config.Validate` method has no runtime
-side effects. Provider retains TLS/key resolution, security material and private
-ownership certification, durable restore, and listener construction. The private
-cache namespace selection also remains provider-owned; `CacheSettings` contains
-only ordinary cache values. Graph, listener and observability constructors live
-in coherent files in the same provider package.
+The command captures the process environment in
+[`cmd/commandenv/environment.go`](cmd/commandenv/environment.go) and supplies it
+to `provider.NewConfig`. Each load has its own input, registry, and diagnostics.
+The provider assembles focused settings, checks the complete registry after all
+loaders have registered their keys, and delegates operational validation to
+`internal/config`. It owns TLS/key resolution, security and private runtime
+certification, durable restore, listener construction, and private cache
+namespace selection.
 Tracing injects activation and protocol values; exporter destinations, TLS,
 headers and other standard options remain owned by the OpenTelemetry SDK.
 
@@ -188,8 +187,8 @@ retains its own bounded staging chunks.
 ## Environment variables
 
 The exhaustive, generated reference is [`docs/env.md`](../docs/env.md)
-(regenerate with `make envdoc`; the parsing helpers live in
-[`internal/envconfig`](internal/envconfig)). A set-but-malformed value warns
+(regenerate with `make envdoc` from the declarations in
+[`internal/envconfig/schema.go`](internal/envconfig/schema.go)). A set-but-malformed value warns
 and falls back to its default, an unknown `LANTERN_*` name warns as a
 probable typo, and `LANTERN_STRICT_CONFIG=true` turns either into a boot
 failure (#847). The most common knobs:

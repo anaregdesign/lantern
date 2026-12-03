@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // ScanVertices walks the vertex keyspace in the requested key order (ascending
@@ -35,7 +36,7 @@ func (s *Executor) ScanVertices(ctx context.Context, in *pb.ScanVerticesRequest)
 	ctx = s.captureRequestPolicy(ctx)
 	scan := s.requestPolicy(ctx).Scan
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	start := time.Now()
 	limit := clampLimit(in.GetLimit(), scan.ScanDefaultLimit, scan.ScanMaxLimit)
@@ -111,7 +112,7 @@ func (s *Executor) ScanVertexKeys(ctx context.Context, in *pb.ScanVertexKeysRequ
 	ctx = s.captureRequestPolicy(ctx)
 	scan := s.requestPolicy(ctx).Scan
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	if in.GetPrefix() == "" {
 		if s.onValidationReject != nil {
@@ -166,7 +167,7 @@ func (s *Executor) ScanVertexKeys(ctx context.Context, in *pb.ScanVertexKeysRequ
 // CountVerticesByPrefix counts admitted keys live at the read's time sample.
 func (s *Executor) CountVerticesByPrefix(ctx context.Context, in *pb.CountVerticesByPrefixRequest) (*pb.CountVerticesByPrefixResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	start := time.Now()
 	n, err := s.countAdmittedVertices(ctx, in.GetPrefix(), 0)
@@ -184,7 +185,7 @@ func (s *Executor) countAdmittedVertices(ctx context.Context, prefix string, lim
 	err := s.withGraphRows(ctx, func(read graphRead) error {
 		if read.cut == nil {
 			count = uint64(s.cache.CountByPrefixContext(ctx, prefix))
-			return ctxToConnect(ctx.Err())
+			return rpcwire.ContextError(ctx.Err())
 		}
 		count = 0
 		for bounds := range read.scope.Ranges(prefix, false, false) {
@@ -194,11 +195,11 @@ func (s *Executor) countAdmittedVertices(ctx context.Context, prefix string, lim
 				}
 				count++
 				if count == limit {
-					return ctxToConnect(ctx.Err())
+					return rpcwire.ContextError(ctx.Err())
 				}
 			}
 		}
-		return ctxToConnect(ctx.Err())
+		return rpcwire.ContextError(ctx.Err())
 	})
 	return count, err
 }
@@ -213,7 +214,7 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 	ctx = s.captureRequestPolicy(ctx)
 	scan := s.requestPolicy(ctx).Scan
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	start := time.Now()
 	limit := clampLimit(in.GetLimit(), scan.DeleteByPrefixDefaultLimit, scan.DeleteByPrefixMaxLimit)
@@ -409,7 +410,7 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 	ctx = s.captureRequestPolicy(ctx)
 	scan := s.requestPolicy(ctx).Scan
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	start := time.Now()
 	if in.GetTailPrefix() == "" && in.GetHeadPrefix() == "" {
@@ -550,7 +551,7 @@ func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *grap
 				break
 			}
 		}
-		return ctxToConnect(ctx.Err())
+		return rpcwire.ContextError(ctx.Err())
 	})
 	if err != nil || len(candidates) == 0 {
 		return 0, err
@@ -575,7 +576,7 @@ func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *grap
 		}
 	}
 	if len(accepted) == 0 {
-		return 0, ctxToConnect(ctx.Err())
+		return 0, rpcwire.ContextError(ctx.Err())
 	}
 	op := edgePrefixDeleteOp(accepted)
 	if err := s.preflightLocalGraphDeleteLocked(op, ts, expiration); err != nil {
@@ -600,7 +601,7 @@ func prefixDeleteError(err error) error {
 		return connect.NewError(connect.CodeUnavailable, err)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	var connectErr *connect.Error
 	if errors.As(err, &connectErr) {
@@ -667,7 +668,7 @@ func (s *Executor) ScanEdges(ctx context.Context, in *pb.ScanEdgesRequest) (*pb.
 	ctx = s.captureRequestPolicy(ctx)
 	scan := s.requestPolicy(ctx).Scan
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	start := time.Now()
 	limit := clampLimit(in.GetLimit(), scan.ScanDefaultLimit, scan.ScanMaxLimit)

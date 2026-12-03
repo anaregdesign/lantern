@@ -29,16 +29,16 @@ type RateLimitConfig struct {
 
 func loadNetwork(reader *envconfig.Reader) NetConfig {
 	return NetConfig{
-		Port:                 reader.Int("LANTERN_PORT", 6380),
-		MaxRecvMsgBytes:      reader.Int("LANTERN_MAX_RECV_MSG_BYTES", 16*1024*1024),
-		MaxSendMsgBytes:      reader.Int("LANTERN_MAX_SEND_MSG_BYTES", 16*1024*1024),
-		MaxConcurrentStreams: reader.Uint32("LANTERN_MAX_CONCURRENT_STREAMS", 1024),
+		Port:                 envconfig.Port.Read(reader),
+		MaxRecvMsgBytes:      envconfig.MaxRecvMsgBytes.Read(reader),
+		MaxSendMsgBytes:      envconfig.MaxSendMsgBytes.Read(reader),
+		MaxConcurrentStreams: envconfig.MaxConcurrentStreams.Read(reader),
 	}
 }
 
 func loadRateLimit(reader *envconfig.Reader) RateLimitConfig {
-	rps := reader.Float("LANTERN_RATE_LIMIT_RPS", 0)
-	burst := reader.Int("LANTERN_RATE_LIMIT_BURST", int(2*rps))
+	rps := envconfig.RateLimitRPS.Read(reader)
+	burst := envconfig.ReadRateLimitBurst(reader, rps)
 	if burst <= 0 && rps > 0 {
 		burst = int(2 * rps)
 	}

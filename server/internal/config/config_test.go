@@ -15,7 +15,7 @@ func TestLoadLeavesEnvironmentFinalizationToComposition(t *testing.T) {
 	t.Setenv("LANTERN_STRICT_CONFIG", "true")
 	t.Setenv("LANTERN_LATER_COMPONENT", "configured")
 	reader := envconfig.NewReader(os.Environ())
-	cfg := Load(reader, ":9090")
+	cfg := Load(reader, false)
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("ordinary value validation: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestConcurrentLoadsAreIndependent(t *testing.T) {
 			}
 			reader := envconfig.NewReader(environ)
 			environ[1] = "LANTERN_PORT=changed-after-capture"
-			cfg := Load(reader, "127.0.0.1:9090")
+			cfg := Load(reader, true)
 			if cfg.Net.Port != wantPort || cfg.Observability.LogLevel != slog.LevelDebug || cfg.Tracing != (TracingConfig{Enabled: true, Protocol: "http/protobuf"}) {
 				t.Fatalf("independent settings = %+v, %+v, %+v", cfg.Net, cfg.Observability, cfg.Tracing)
 			}

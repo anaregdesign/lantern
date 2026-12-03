@@ -1,14 +1,15 @@
 package security
 
 import (
-	"errors"
 	"math"
 	"math/bits"
 
 	"github.com/anaregdesign/lantern/server/decisiontrace"
+	"github.com/anaregdesign/lantern/server/internal/security/internal/nativetime"
 )
 
-var errAuthorityTime = errors.New("unusable current-authority time measurement")
+// Use one refusal sentinel across the OS adapter and authority checks.
+var errAuthorityTime = nativetime.ErrUnusable
 
 // These private values are measurement facts, not current-authority permits.
 // No production admission path consumes them until the native/source profile

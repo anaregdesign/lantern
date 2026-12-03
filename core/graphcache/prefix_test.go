@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -71,7 +72,7 @@ func TestGraphCache_ScanByPrefix_Basic(t *testing.T) {
 	}
 	want := []string{"user:1", "user:2", "user:3"}
 	sort.Strings(got)
-	if !equalSlices(got, want) {
+	if !slices.Equal(got, want) {
 		t.Fatalf("ScanByPrefix: got %v want %v", got, want)
 	}
 }

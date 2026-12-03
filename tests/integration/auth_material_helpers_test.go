@@ -456,7 +456,7 @@ func loadAuthorityWireSecurityConfig(t *testing.T, dir string, node int, provide
 	if err != nil {
 		t.Fatal(err)
 	}
-	config, err := provider.LoadSecurityConfigJSON(string(current))
+	config, err := provider.LoadSecurityConfigJSON(string(current), os.Environ())
 	if err != nil {
 		t.Log(authorityWireMaterialDiagnostic(node, document.Nodes))
 		t.Fatal("same-input independent material validation", err)

@@ -92,7 +92,7 @@ func captureVertexTransactionState(c *GraphCache[string, string]) vertexTransact
 	}
 	c.dict.mu.RUnlock()
 	if c.prefixIndex != nil {
-		c.prefixIndex.walkPrefix("", func(key string) bool {
+		c.prefixIndex.WalkPrefix("", func(key string) bool {
 			state.vertexPrefix = append(state.vertexPrefix, key)
 			return true
 		})

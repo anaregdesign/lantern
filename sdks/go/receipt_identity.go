@@ -128,38 +128,6 @@ func (k ReceiptMutationKind) Validate() error {
 	}
 }
 
-// ReceiptContinuity is the complete marker that authorizes a same-endpoint
-// retry: deployment epoch, node identity, and certified generation.
-type ReceiptContinuity struct {
-	Epoch      ReceiptEpoch
-	NodeID     ReceiptNodeID
-	Generation ReceiptGeneration
-}
-
-// ReceiptCapability is an authenticated endpoint's receipt preflight result.
-// Disabled capabilities intentionally carry only Enabled=false.
-type ReceiptCapability struct {
-	GraphMutation      *GraphMutationCapability
-	Enabled            bool
-	Continuity         ReceiptContinuity
-	PolicyFingerprint  ReceiptPolicyFingerprint
-	Retention          time.Duration
-	MaxEntries         uint64
-	MaxBytes           uint64
-	ServerTime         time.Time
-	SupportedMutations []ReceiptMutationKind
-}
-
-// ReceiptContext is the exact caller-owned identity needed to send or replay
-// one logical receipt-bearing mutation. Persist it before the first send and
-// reuse it byte-for-byte after an ambiguous response.
-type ReceiptContext struct {
-	Mutation     ReceiptMutationKind
-	Continuity   ReceiptContinuity
-	GroupID      ReceiptGroupID
-	OperationIDs []ReceiptOperationID
-}
-
 // ReceiptReconciliationError reports that the endpoint which would receive an
 // uncertain mutation is disabled, no longer has the expected continuity, or
 // no longer advertises that mutation family. Call
@@ -456,6 +424,14 @@ func (id ReceiptIntentSHA256) MarshalText() ([]byte, error) {
 	return []byte(id.String()), nil
 }
 
+// ReceiptContinuity is the complete marker that authorizes a same-endpoint
+// retry: deployment epoch, node identity, and certified generation.
+type ReceiptContinuity struct {
+	Epoch      ReceiptEpoch
+	NodeID     ReceiptNodeID
+	Generation ReceiptGeneration
+}
+
 func (c ReceiptContinuity) String() string {
 	return fmt.Sprintf("epoch=%s node=%s generation=%s", c.Epoch, c.NodeID, c.Generation)
 }
@@ -472,6 +448,20 @@ func (c ReceiptContinuity) Validate() error {
 		return invalidReceiptError("receipt generation must be nonzero")
 	}
 	return nil
+}
+
+// ReceiptCapability is an authenticated endpoint's receipt preflight result.
+// Disabled capabilities intentionally carry only Enabled=false.
+type ReceiptCapability struct {
+	GraphMutation      *GraphMutationCapability
+	Enabled            bool
+	Continuity         ReceiptContinuity
+	PolicyFingerprint  ReceiptPolicyFingerprint
+	Retention          time.Duration
+	MaxEntries         uint64
+	MaxBytes           uint64
+	ServerTime         time.Time
+	SupportedMutations []ReceiptMutationKind
 }
 
 // Validate checks the complete capability shape, including the rule that a
@@ -525,6 +515,16 @@ func (c ReceiptCapability) Supports(kind ReceiptMutationKind) bool {
 	return false
 }
 
+// ReceiptContext is the exact caller-owned identity needed to send or replay
+// one logical receipt-bearing mutation. Persist it before the first send and
+// reuse it byte-for-byte after an ambiguous response.
+type ReceiptContext struct {
+	Mutation     ReceiptMutationKind
+	Continuity   ReceiptContinuity
+	GroupID      ReceiptGroupID
+	OperationIDs []ReceiptOperationID
+}
+
 // Validate checks a persisted context against the intended item count.
 func (c ReceiptContext) Validate(itemCount int) error {
 	if itemCount <= 0 || uint64(itemCount) > math.MaxUint32 {
@@ -557,6 +557,32 @@ func (c ReceiptContext) Validate(itemCount int) error {
 		seen[id] = struct{}{}
 	}
 	return nil
+}
+
+func (c ReceiptContext) validateMutation(itemCount int, mutation ReceiptMutationKind) error {
+	if err := c.Validate(itemCount); err != nil {
+		return err
+	}
+	if c.Mutation != mutation {
+		return invalidReceiptError("receipt context mutation is %s, want %s", c.Mutation, mutation)
+	}
+	return nil
+}
+
+// expirationFromTTL anchors a relative TTL to the persisted operation ID.
+// Each subsequent delivery uses the same absolute expiration.
+func (c ReceiptContext) expirationFromTTL(mutation ReceiptMutationKind, ttl time.Duration) (time.Time, error) {
+	if err := c.validateMutation(1, mutation); err != nil {
+		return time.Time{}, err
+	}
+	if ttl <= 0 {
+		return time.Time{}, nil
+	}
+	issuedAt, err := c.OperationIDs[0].IssuedAt()
+	if err != nil {
+		return time.Time{}, err
+	}
+	return issuedAt.Add(ttl), nil
 }
 
 // Clone returns a detached copy suitable for retaining across request

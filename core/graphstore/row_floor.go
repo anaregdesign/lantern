@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"iter"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -40,10 +41,10 @@ func validateFloor(kind FloorKind, f Floor) error {
 }
 
 func decodeFloor(kind FloorKind, data []byte) (Floor, error) {
-	if len(data) != metadataSize {
+	if len(data) != rowcodec.MetadataSize {
 		return Floor{}, fmt.Errorf("%w: invalid causal row size", ErrInvalidRow)
 	}
-	expiry, ts, err := parseMetadata(data)
+	expiry, ts, err := rowcodec.ParseMetadata(data)
 	if err != nil {
 		return Floor{}, err
 	}
@@ -56,7 +57,7 @@ func (r *Rows[K, V]) GetFloor(snap *tarp.Snapshot, gen uint64, k FloorKey[K]) (F
 	if err != nil {
 		return Floor{}, false, err
 	}
-	return readRow(snap, key, func(data []byte) (Floor, error) { return decodeFloor(k.Kind, data) })
+	return rowcodec.Read(snap, key, func(data []byte) (Floor, error) { return decodeFloor(k.Kind, data) })
 }
 
 func (r *Rows[K, V]) PutFloor(b Writer, gen uint64, k FloorKey[K], f Floor) error {
@@ -67,7 +68,7 @@ func (r *Rows[K, V]) PutFloor(b Writer, gen uint64, k FloorKey[K], f Floor) erro
 	if err := validateFloor(k.Kind, f); err != nil {
 		return err
 	}
-	b.Put(key, appendMetadata(nil, f.Expiration, f.HLC))
+	b.Put(key, rowcodec.AppendMetadata(nil, f.Expiration, f.HLC))
 	return nil
 }
 
@@ -82,23 +83,23 @@ func (r *Rows[K, V]) DeleteFloor(b Writer, gen uint64, k FloorKey[K]) error {
 
 func (r *Rows[K, V]) decodeFloorKey(kind FloorKind, key []byte) (FloorKey[K], error) {
 	out := FloorKey[K]{Kind: kind}
-	var edge edgeTuple
+	var edge rowcodec.EdgeTuple
 	switch kind {
 	case VertexBarrier, VertexTombstone:
-		tuple, err := vertexTupleCodec.Decode(key)
+		tuple, err := rowcodec.VertexTupleCodec.Decode(key)
 		if err != nil {
 			return out, err
 		}
 		out.Key, err = r.decodeKey(tuple.Key)
 		return out, err
 	case EdgeBarrier, EdgeTombstone:
-		tuple, err := edgeTupleCodec.Decode(key)
+		tuple, err := rowcodec.EdgeTupleCodec.Decode(key)
 		if err != nil {
 			return out, err
 		}
 		edge = tuple
 	case ContributionTombstone:
-		tuple, err := sourceTupleCodec.Decode(key)
+		tuple, err := rowcodec.SourceTupleCodec.Decode(key)
 		if err != nil {
 			return out, err
 		}
@@ -135,7 +136,7 @@ func (r *Rows[K, V]) FloorsOfKind(ctx context.Context, snap *tarp.Snapshot, gen 
 			yield(FloorEntry[K]{}, ErrInvalidRow)
 			return
 		}
-		p, err := familyPrefix(gen, byte(kind))
+		p, err := rowcodec.FamilyPrefix(gen, byte(kind))
 		if err != nil {
 			yield(FloorEntry[K]{}, err)
 			return

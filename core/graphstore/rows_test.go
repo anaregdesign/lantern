@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -97,7 +98,7 @@ func TestRowsPersistExactGraphAndDifferentiateFailures(t *testing.T) {
 	if err := rows.DeleteSources(t.Context(), snap, &b, 1, key); err != nil {
 		t.Fatal(err)
 	}
-	physical, err := rows.vertexKey(1, vertexFamily, key.Tail)
+	physical, err := rows.vertexKey(1, rowcodec.VertexFamily, key.Tail)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,33 +145,33 @@ func TestVerifyNoEdgeRowsChecksPrimaryAndProjections(t *testing.T) {
 	defer old.Close()
 	var batch tarp.WriteBatch
 	keys := make([]EdgeKey[string], 0, 4)
-	for _, family := range [...]byte{edgeFamily, incomingEdgeFamily, sourceFamily, sourceOrderFamily} {
+	for _, family := range [...]byte{rowcodec.EdgeFamily, rowcodec.IncomingEdgeFamily, rowcodec.SourceFamily, rowcodec.SourceOrderFamily} {
 		key := EdgeKey[string]{Tail: string(rune('a' + family)), Head: "shared head"}
 		keys = append(keys, key)
 		switch family {
-		case edgeFamily, incomingEdgeFamily:
+		case rowcodec.EdgeFamily, rowcodec.IncomingEdgeFamily:
 			header, incoming, err := rows.edgeKeys(1, key)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if family == edgeFamily {
+			if family == rowcodec.EdgeFamily {
 				batch.Put(header, encodeEdge(Edge{}))
 			} else {
 				batch.Put(incoming, nil)
 			}
-		case sourceFamily, sourceOrderFamily:
-			tuple, err := rows.sourceTuple(1, sourceFamily, key, SourceID{ContribID: [24]byte{1}})
+		case rowcodec.SourceFamily, rowcodec.SourceOrderFamily:
+			tuple, err := rows.sourceTuple(1, rowcodec.SourceFamily, key, SourceID{ContribID: [24]byte{1}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if family == sourceFamily {
-				physical, err := sourceTupleCodec.Encode(tuple)
+			if family == rowcodec.SourceFamily {
+				physical, err := rowcodec.SourceTupleCodec.Encode(tuple)
 				if err != nil {
 					t.Fatal(err)
 				}
 				batch.Put(physical, encodeSource(Source{Weight: 1}))
 			} else {
-				order, err := tuple.orderKey(hlc.Timestamp{WallNs: 10})
+				order, err := tuple.OrderKey(hlc.Timestamp{WallNs: 10})
 				if err != nil {
 					t.Fatal(err)
 				}

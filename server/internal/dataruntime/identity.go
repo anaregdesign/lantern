@@ -14,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 const (
@@ -163,7 +164,7 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 	for {
 		select {
 		case <-ctx.Done():
-			return ctxToConnect(ctx.Err())
+			return rpcwire.ContextError(ctx.Err())
 		case <-faultCh:
 			s.metrics.OnSubscribeDropped("gapped")
 			return publicationGapError()

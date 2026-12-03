@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -115,14 +116,14 @@ func TestEnsureIncomingEdgeIndexRetriesInterruptedBackfill(t *testing.T) {
 	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
 		for i := range edgeCount {
 			k := EdgeKey[string]{Tail: fmt.Sprintf("tail-%04d\x00", i), Head: "東"}
-			key, err := rows.edgeKey(gen, edgeFamily, k)
+			key, err := rows.edgeKey(gen, rowcodec.EdgeFamily, k)
 			if err != nil {
 				return err
 			}
 			b.Put(key, encodeEdge(Edge{}))
 			want = append(want, k)
 		}
-		prefix, err := familyPrefix(gen, edgeFamily)
+		prefix, err := rowcodec.FamilyPrefix(gen, rowcodec.EdgeFamily)
 		if err != nil {
 			return err
 		}
@@ -215,7 +216,7 @@ func TestIncomingEdgeIndexRejectsNonemptyMarker(t *testing.T) {
 	}
 	defer db.Close()
 	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
-		key, err := familyPrefix(gen, incomingEdgeFamily)
+		key, err := rowcodec.FamilyPrefix(gen, rowcodec.IncomingEdgeFamily)
 		if err == nil {
 			b.Put(key, []byte{1})
 		}

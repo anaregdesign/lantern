@@ -85,7 +85,7 @@ func TestSecurityProvisioningCLI(t *testing.T) {
 					t.Fatal(err)
 				}
 				selectedRaw, _ := json.Marshal(securityProvisioningNodeInput(input, fmt.Sprintf("node-%d", i)))
-				if _, err := provider.LoadSecurityConfigJSON(string(selectedRaw)); err == nil {
+				if _, err := provider.LoadSecurityConfigJSON(string(selectedRaw), os.Environ()); err == nil {
 					t.Fatal("tampered immutable material accepted")
 				}
 				unchanged, err := os.ReadFile(file)
@@ -109,7 +109,7 @@ func TestSecurityProvisioningCLI(t *testing.T) {
 			for _, raw := range []string{`{"provisioned_file":"missing"}`, `{"provisioned_file":"missing","authority":{}}`, `{"authority":{},"issuers":[]}`} {
 				t.Setenv("LANTERN_AUTH_MODE", "oidc")
 				t.Setenv("LANTERN_SECURITY_CONFIG_JSON", raw)
-				if _, err := provider.LoadSecurityConfig(); err == nil {
+				if _, err := provider.LoadSecurityConfig(os.Environ()); err == nil {
 					t.Fatal("missing or retired runtime input accepted")
 				}
 			}
@@ -1177,7 +1177,7 @@ func securityProvisioningLoad(t *testing.T, input map[string]any, node string) p
 	if err != nil {
 		t.Fatal(err)
 	}
-	config, err := provider.LoadSecurityConfigJSON(string(raw))
+	config, err := provider.LoadSecurityConfigJSON(string(raw), os.Environ())
 	if err != nil {
 		t.Fatal("current supplied configuration or immutable material rejected", err)
 	}

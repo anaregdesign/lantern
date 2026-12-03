@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
 )
@@ -744,7 +745,7 @@ func TestTarpSearchRefreshRetriesInterruptedReplacementAfterSidecarLoss(t *testi
 	peer := hlc.NodeID{2}
 	stamp := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: peer}
 	if err := executor.ApplyMutation(ctx, &pb.Mutation{
-		Origin: peer[:], Seq: 1, Hlc: hlcToProto(stamp),
+		Origin: peer[:], Seq: 1, Hlc: prototime.EncodeHLC(stamp),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
 			Vertex: &pb.Vertex{Key: "docs:kept", Value: &pb.Vertex_String_{String_: "retained"}},
 		}}},

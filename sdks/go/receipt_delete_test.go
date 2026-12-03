@@ -113,17 +113,11 @@ func TestDeleteEdgesWithReceiptResponseLossReusesExactContext(t *testing.T) {
 		}
 		return &pb.DeleteEdgesResponse{Deleted: 1, Existed: []bool{true, false}}, nil
 	}
-	l := &Lantern{
-		client: fake,
-		opts: options{retry: &RetryPolicy{
-			MaxAttempts: 2, BaseDelay: 1, MaxDelay: 1,
-			sleepFn: noSleep, randFn: fixedRand(0),
-		}},
-	}
-	l.opts.retry = func() *RetryPolicy {
-		p := l.opts.retry.normalized()
-		return &p
-	}()
+	policy := RetryPolicy{
+		MaxAttempts: 2, BaseDelay: 1, MaxDelay: 1,
+		sleepFn: noSleep, randFn: fixedRand(0),
+	}.runtimePolicy()
+	l := &Lantern{client: fake, opts: options{retry: &policy}}
 	refs := []EdgeRef{{Tail: "present", Head: "edge"}, {Tail: "absent", Head: "edge"}}
 	results, err := l.DeleteEdgesWithReceipt(context.Background(), refs, receiptContext)
 	if err != nil {
@@ -162,7 +156,7 @@ func TestDeleteEdgesWithReceiptStopsWhenGenerationChangesAfterResponseLoss(t *te
 	policy := RetryPolicy{
 		MaxAttempts: 3, BaseDelay: 1, MaxDelay: 1,
 		sleepFn: noSleep, randFn: fixedRand(0),
-	}.normalized()
+	}.runtimePolicy()
 	l := &Lantern{client: fake, opts: options{retry: &policy}}
 	_, err := l.DeleteEdgeWithReceipt(context.Background(), "tail", "head", receiptContext)
 	var reconciliation *ReceiptReconciliationError

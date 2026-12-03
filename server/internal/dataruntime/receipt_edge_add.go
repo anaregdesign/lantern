@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 type receiptEdgeAddItem struct {
@@ -186,7 +187,7 @@ func (c *receiptCoordinator) commitEdgeAdd(
 	call receiptEdgeAddCall,
 ) (*pb.AddEdgesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	original, items, intents, err := prepareEdgeAddReceiptCall(c.service, call)
 	if err != nil {
@@ -210,7 +211,7 @@ func (c *receiptCoordinator) commitEdgeAdd(
 	ts := s.clock.Now()
 	releaseSearch, err := s.holdDiskSearchAdmission(ctx)
 	if err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	pub.releaseSearch = releaseSearch
 	graphTx, err := c.beginReceiptEdgeAdd(ctx, items, ts, &graphcache.WriteAdmission{RequireLiveEndpoints: call.NoEndpointCreation})
@@ -295,7 +296,7 @@ func (c *receiptCoordinator) commitReplicatedEdgeAdd(
 	pending *pendingMutation,
 ) error {
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	e, ok := pending.receipt.(*graphAddEffectEnvelope)
 	if !ok || e == nil || !e.receiptBearing() ||

@@ -36,8 +36,7 @@ func loadGraphSnapshotSpoolForSecurity(reader *envconfig.Reader, securityConfig 
 	if securityConfig.Mode != "oidc" {
 		return loadGraphSnapshotSpoolConfig(reader)
 	}
-	for _, setting := range reader.Environ() {
-		name, _, _ := strings.Cut(setting, "=")
+	for name := range reader.Names() {
 		if strings.HasPrefix(strings.ToUpper(name), "LANTERN_GRAPH_SNAPSHOT_SPOOL_") {
 			return GraphSnapshotSpoolConfig{}, errors.New("provisioned security cannot be combined with separate Snapshot spool settings")
 		}
@@ -66,18 +65,15 @@ func selectGraphSnapshotSpoolForSecurity(reader *envconfig.Reader, securityConfi
 }
 
 func loadGraphSnapshotSpoolConfig(reader *envconfig.Reader) (GraphSnapshotSpoolConfig, error) {
-	const (
-		directoryKey = "LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR"
-		diskKey      = "LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_DISK_BYTES"
-		frameKey     = "LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES"
-	)
-	directory := strings.TrimSpace(reader.String(directoryKey, ""))
-	diskText := strings.TrimSpace(reader.String(diskKey, "0"))
-	frameText := strings.TrimSpace(reader.String(frameKey, "0"))
-	for _, setting := range reader.Environ() {
-		name, _, _ := strings.Cut(setting, "=")
+	directorySetting := envconfig.GraphSnapshotSpoolDir
+	diskSetting := envconfig.GraphSnapshotSpoolMaxDiskBytes
+	frameSetting := envconfig.GraphSnapshotSpoolMaxFrameBytes
+	directory := strings.TrimSpace(directorySetting.Read(reader))
+	diskText := strings.TrimSpace(diskSetting.Read(reader))
+	frameText := strings.TrimSpace(frameSetting.Read(reader))
+	for name := range reader.Names() {
 		if strings.HasPrefix(strings.ToUpper(name), "LANTERN_GRAPH_SNAPSHOT_SPOOL_") &&
-			name != directoryKey && name != diskKey && name != frameKey {
+			name != directorySetting.Key() && name != diskSetting.Key() && name != frameSetting.Key() {
 			return GraphSnapshotSpoolConfig{}, errors.New("unknown graph Snapshot spool setting")
 		}
 	}
@@ -91,11 +87,11 @@ func loadGraphSnapshotSpoolConfig(reader *envconfig.Reader) (GraphSnapshotSpoolC
 		}
 		return value, nil
 	}
-	disk, err := parse(diskKey, diskText, 64)
+	disk, err := parse(diskSetting.Key(), diskText, 64)
 	if err != nil {
 		return GraphSnapshotSpoolConfig{}, err
 	}
-	frame, err := parse(frameKey, frameText, strconv.IntSize-1)
+	frame, err := parse(frameSetting.Key(), frameText, strconv.IntSize-1)
 	if err != nil {
 		return GraphSnapshotSpoolConfig{}, err
 	}

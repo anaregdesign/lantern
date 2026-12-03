@@ -13,16 +13,12 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protodesc"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
-	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 )
 
 func receiptWALUnionGraphFixture(op *pb.MutationOp) *pb.Mutation {
@@ -48,15 +44,15 @@ func receiptWALUnionGraphHLC(m *pb.Mutation) hlc.Timestamp {
 }
 
 func receiptWALUnionRawGraphProto(protobuf []byte, repeatedCount uint32) []byte {
-	body := make([]byte, receiptWALGraphHeaderSize+len(protobuf))
+	body := make([]byte, walwire.GraphHeaderSize+len(protobuf))
 	binary.BigEndian.PutUint32(body[:4], uint32(len(protobuf)))
 	binary.BigEndian.PutUint32(body[4:8], repeatedCount)
-	copy(body[receiptWALGraphHeaderSize:], protobuf)
-	raw := make([]byte, receiptWALUnionHeaderSize+len(body))
-	copy(raw[:8], receiptWALUnionMagic)
-	raw[8] = receiptWALUnionGraph
+	copy(body[walwire.GraphHeaderSize:], protobuf)
+	raw := make([]byte, walwire.RecordHeaderSize+len(body))
+	copy(raw[:8], walwire.RecordMagic)
+	raw[8] = walwire.KindGraph
 	binary.BigEndian.PutUint32(raw[12:16], uint32(len(body)))
-	copy(raw[receiptWALUnionHeaderSize:], body)
+	copy(raw[walwire.RecordHeaderSize:], body)
 	return raw
 }
 
@@ -72,7 +68,7 @@ func TestReceiptWALUnionCodecRejectsSupersededVersions(t *testing.T) {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 			old := append([]byte(nil), current...)
 			old[4] = version
-			if _, err := decodeReceiptWALUnion(old); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := decodeReceiptWALUnion(old); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("superseded WAL union v%d decoded: %v", version, err)
 			}
 		})
@@ -89,7 +85,7 @@ func TestReceiptWALUnionV7RefusesUnclassifiedGraphAndReceipts(t *testing.T) {
 		}
 		for _, version := range []byte{4, 5, 6} {
 			raw[4] = version
-			if _, err := decodeReceiptWALUnion(raw); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := decodeReceiptWALUnion(raw); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("unclassified v%d history accepted: %v", version, err)
 			}
 		}
@@ -99,8 +95,8 @@ func TestReceiptWALUnionV7RefusesUnclassifiedGraphAndReceipts(t *testing.T) {
 func TestReceiptWALUnionContributionDeleteNeedsV5Envelope(t *testing.T) {
 	entry, envelope := receiptEdgeContributionDeleteCodecFixture(t)
 	raw, err := encodeReceiptWALUnion(entry.Op)
-	if err != nil || raw[8] != receiptWALUnionEdgeContributionDelete ||
-		string(raw[:8]) != receiptWALUnionMagic {
+	if err != nil || raw[8] != walwire.KindEdgeContributionDelete ||
+		string(raw[:8]) != walwire.RecordMagic {
 		t.Fatalf("distinct WAL kind/version = %x, %v", raw[:min(len(raw), 16)], err)
 	}
 	decoded, err := decodeReceiptWALUnion(raw)
@@ -120,17 +116,17 @@ func TestReceiptWALUnionContributionDeleteNeedsV5Envelope(t *testing.T) {
 	}
 	legacy := append([]byte(nil), raw...)
 	legacy[4] = 4
-	if _, err := decodeReceiptWALUnion(legacy); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := decodeReceiptWALUnion(legacy); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("contribution receipt smuggled into v4: %v", err)
 	}
-	if _, err := encodeReceiptWALUnion(envelope.GraphMutation()); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(envelope.GraphMutation()); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("graph-only contribution Delete lost receipt evidence: %v", err)
 	}
 	wired, err := envelope.ReplicationMutation()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := encodeReceiptWALUnion(wired); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(wired); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("raw receipt-bearing protobuf bypassed WAL evidence: %v", err)
 	}
 }
@@ -158,7 +154,7 @@ func TestReceiptWALUnionGraphOnlyContributionDeleteEffect(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := encodeReceiptWALUnion(mutation); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := encodeReceiptWALUnion(mutation); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("plain contribution Delete bypassed accepted-effect sidecar: %v", err)
 			}
 			raw, err := encodeReceiptWALUnion(effect)
@@ -176,7 +172,7 @@ func TestReceiptWALUnionGraphOnlyContributionDeleteEffect(t *testing.T) {
 			}
 			legacy := append([]byte(nil), raw...)
 			legacy[4] = 4
-			if _, err := decodeReceiptWALUnion(legacy); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := decodeReceiptWALUnion(legacy); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("v5 graph-only contribution Delete smuggled into v4: %v", err)
 			}
 			withContext := proto.Clone(mutation).(*pb.Mutation)
@@ -186,74 +182,31 @@ func TestReceiptWALUnionGraphOnlyContributionDeleteEffect(t *testing.T) {
 			case *pb.MutationOp_DeleteEdgeContributions:
 				op.DeleteEdgeContributions.ReceiptContext = &pb.MutationReceiptContext{}
 			}
-			if _, err := newGraphDeleteEffectEnvelope(withContext, []int{0}); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := newGraphDeleteEffectEnvelope(withContext, []int{0}); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("receipt context entered graph-only contribution Delete: %v", err)
 			}
 			if _, err := encodeReceiptWALUnion(&graphDeleteEffectEnvelope{
 				Mutation: withContext, AcceptedIndexes: []uint32{0},
-			}); !errors.Is(err, errReceiptWALUnion) {
+			}); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("receipt context entered graph-only WAL: %v", err)
 			}
 			protobuf, err := proto.Marshal(withContext)
 			if err != nil {
 				t.Fatal(err)
 			}
-			arm, err := receiptWALGraphArm(withContext)
-			if err != nil {
-				t.Fatal(err)
-			}
-			graphBody := receiptWALUnionRawGraphProto(protobuf, uint32(arm.count))[receiptWALUnionHeaderSize:]
+			count := uint32(len(withContext.GetOp().GetDeleteEdgeContributions().GetContributions()))
+			graphBody := receiptWALUnionRawGraphProto(protobuf, count)[walwire.RecordHeaderSize:]
 			body := make([]byte, 8+len(graphBody)+4)
 			binary.BigEndian.PutUint32(body[:4], uint32(len(graphBody)))
 			copy(body[4:], graphBody)
 			binary.BigEndian.PutUint32(body[4+len(graphBody):], 1)
-			malformed := make([]byte, receiptWALUnionHeaderSize+len(body))
-			copy(malformed[:8], receiptWALUnionMagic)
-			malformed[8] = receiptWALUnionGraphDeleteEffect
+			malformed := make([]byte, walwire.RecordHeaderSize+len(body))
+			copy(malformed[:8], walwire.RecordMagic)
+			malformed[8] = walwire.KindGraphDeleteEffect
 			binary.BigEndian.PutUint32(malformed[12:16], uint32(len(body)))
-			copy(malformed[receiptWALUnionHeaderSize:], body)
-			if _, err := decodeReceiptWALUnion(malformed); !errors.Is(err, errReceiptWALUnion) {
+			copy(malformed[walwire.RecordHeaderSize:], body)
+			if _, err := decodeReceiptWALUnion(malformed); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("receipt context decoded from graph-only Delete sidecar: %v", err)
-			}
-		})
-	}
-}
-
-func TestReceiptWALUnionGraphSchemaPinRejectsFutureField(t *testing.T) {
-	current := (&pb.Mutation{}).ProtoReflect().Descriptor()
-	if got := protoschema.Fingerprint(current); got != receiptWALGraphSchemaFingerprintV10 {
-		t.Fatalf("WAL union v10 graph schema changed to %s; review replay and migration", got)
-	}
-	for _, tc := range []struct {
-		name  string
-		field *descriptorpb.FieldDescriptorProto
-	}{
-		{"scalar", &descriptorpb.FieldDescriptorProto{
-			Name: proto.String("future_field"), Number: proto.Int32(99),
-			Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-			Type:  descriptorpb.FieldDescriptorProto_TYPE_UINT64.Enum(),
-		}},
-		{"recursive", &descriptorpb.FieldDescriptorProto{
-			Name: proto.String("future_cycle"), Number: proto.Int32(99),
-			Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-			Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
-			TypeName: proto.String(".graph.v1.MutationOp"),
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			file := protodesc.ToFileDescriptorProto(current.ParentFile())
-			for _, message := range file.MessageType {
-				if message.GetName() == "MutationOp" {
-					message.Field = append(message.Field, tc.field)
-					break
-				}
-			}
-			changed, err := protodesc.NewFile(file, protoregistry.GlobalFiles)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := protoschema.Fingerprint(changed.Messages().ByName("Mutation")); got == receiptWALGraphSchemaFingerprintV10 {
-				t.Fatal("new graph mutation field did not invalidate WAL union v10 schema")
 			}
 		})
 	}
@@ -321,7 +274,7 @@ func TestReceiptWALUnionCodecRejectsNonFiniteSourceEdgeWeights(t *testing.T) {
 			}}},
 		} {
 			t.Run(fmt.Sprintf("%s/%08x", tc.name, math.Float32bits(weight)), func(t *testing.T) {
-				if _, err := encodeReceiptWALUnion(receiptWALUnionGraphFixture(tc.op)); !errors.Is(err, errReceiptWALUnion) {
+				if _, err := encodeReceiptWALUnion(receiptWALUnionGraphFixture(tc.op)); !errors.Is(err, walwire.ErrInvalidRecord) {
 					t.Fatalf("non-finite WAL source encoded: %v", err)
 				}
 			})
@@ -395,7 +348,7 @@ func TestReceiptWALUnionCodecRejectsReceiptContextInGraphArm(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mutation := receiptWALUnionGraphFixture(tc.op)
-			if _, err := encodeReceiptWALUnion(mutation); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := encodeReceiptWALUnion(mutation); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("receipt context encoded as a graph mutation: %v", err)
 			}
 			protobuf, err := proto.Marshal(mutation)
@@ -404,7 +357,7 @@ func TestReceiptWALUnionCodecRejectsReceiptContextInGraphArm(t *testing.T) {
 			}
 			if _, err := decodeReceiptWALUnion(
 				receiptWALUnionRawGraphProto(protobuf, 0),
-			); !errors.Is(err, errReceiptWALUnion) {
+			); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("receipt context decoded as a graph mutation: %v", err)
 			}
 		})
@@ -434,14 +387,6 @@ func TestReceiptWALUnionCodecPreservesGraphNilSlots(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := gotOp.(*pb.Mutation)
-			gotArm, err := receiptWALGraphArm(got)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if gotArm.count != 4 || !nilProtoMessage(gotArm.at(0)) || nilProtoMessage(gotArm.at(1)) ||
-				proto.Size(gotArm.at(1)) != 0 || nilProtoMessage(gotArm.at(2)) || !nilProtoMessage(gotArm.at(3)) {
-				t.Fatalf("nil slots were lost: %+v", got.Op)
-			}
 			if !proto.Equal(got, want) {
 				t.Fatalf("graph with nil slots changed: got %+v, want %+v", got, want)
 			}
@@ -465,14 +410,14 @@ func TestReceiptWALUnionCodecRejectsUnservableReplicatedPutSlots(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mutation := receiptWALUnionGraphFixture(tc.op)
-			if _, err := encodeReceiptWALUnion(mutation); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := encodeReceiptWALUnion(mutation); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("unservable replicated Put encoded: %v", err)
 			}
 			protobuf, err := proto.Marshal(mutation)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := decodeReceiptWALUnion(receiptWALUnionRawGraphProto(protobuf, 1)); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := decodeReceiptWALUnion(receiptWALUnionRawGraphProto(protobuf, 1)); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("unservable replicated Put decoded: %v", err)
 			}
 			path := filepath.Join(t.TempDir(), "replicated-put.wal")
@@ -480,7 +425,7 @@ func TestReceiptWALUnionCodecRejectsUnservableReplicatedPutSlots(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := wal.Write(mutationlog.Entry{Seq: 1, HLC: receiptWALUnionGraphHLC(mutation), Op: mutation}); !errors.Is(err, errReceiptWALUnion) {
+			if err := wal.Write(mutationlog.Entry{Seq: 1, HLC: receiptWALUnionGraphHLC(mutation), Op: mutation}); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("unservable replicated Put appended: %v", err)
 			}
 			if err := wal.Close(); err != nil {
@@ -513,14 +458,14 @@ func TestReceiptWALUnionCodecRejectsAliasedSyntheticAddIDs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mutation := receiptWALUnionGraphFixture(tc.op)
 			mutation.Seq = tc.seq
-			if _, err := encodeReceiptWALUnion(mutation); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := encodeReceiptWALUnion(mutation); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("aliased Add encoded: %v", err)
 			}
 			protobuf, err := proto.Marshal(mutation)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := decodeReceiptWALUnion(receiptWALUnionRawGraphProto(protobuf, tc.count)); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := decodeReceiptWALUnion(receiptWALUnionRawGraphProto(protobuf, tc.count)); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("aliased Add decoded: %v", err)
 			}
 		})
@@ -602,12 +547,12 @@ func TestReceiptWALUnionCodecDeleteDeadlineAndPhysicalDecisionFailClosed(t *test
 		t.Fatalf("exact graph-only Delete encoded: %v", err)
 	}
 	envelope.AcceptedIndexes = nil
-	if _, err := encodeReceiptWALUnion(envelope); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(envelope); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("incomplete graph-only Delete decision encoded: %v", err)
 	}
 	envelope.AcceptedIndexes = []uint32{0}
 	envelope.Mutation.TombstoneExpiration = &timestamppb.Timestamp{Seconds: 253402300800}
-	if _, err := encodeReceiptWALUnion(envelope); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(envelope); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("invalid Delete deadline encoded: %v", err)
 	}
 }
@@ -618,12 +563,12 @@ func TestReceiptWALUnionCodecRejectsMalformedHeaderAndGraphBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const base = receiptWALUnionHeaderSize
+	const base = walwire.RecordHeaderSize
 	for _, tc := range []struct {
 		name string
 		bad  func([]byte) []byte
 	}{
-		{"short header", func(b []byte) []byte { return b[:receiptWALUnionHeaderSize-1] }},
+		{"short header", func(b []byte) []byte { return b[:walwire.RecordHeaderSize-1] }},
 		{"unknown version", func(b []byte) []byte { b[4]++; return b }},
 		{"reserved", func(b []byte) []byte { b[9] = 1; return b }},
 		{"unknown kind", func(b []byte) []byte { b[8] = 255; return b }},
@@ -643,7 +588,7 @@ func TestReceiptWALUnionCodecRejectsMalformedHeaderAndGraphBody(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := tc.bad(append([]byte(nil), valid...))
-			if _, err := decodeReceiptWALUnion(bad); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := decodeReceiptWALUnion(bad); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("decode malformed payload = %v", err)
 			}
 		})
@@ -654,25 +599,25 @@ func TestReceiptWALUnionCodecRejectsMalformedHeaderAndGraphBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	receiptRaw[8] = receiptWALUnionGraph
-	if _, err := decodeReceiptWALUnion(receiptRaw); !errors.Is(err, errReceiptWALUnion) {
+	receiptRaw[8] = walwire.KindGraph
+	if _, err := decodeReceiptWALUnion(receiptRaw); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("receipt body as graph = %v", err)
 	}
-	valid[8] = receiptWALUnionEdgeDelete
-	if _, err := decodeReceiptWALUnion(valid); !errors.Is(err, errReceiptWALUnion) {
+	valid[8] = walwire.KindEdgeDelete
+	if _, err := decodeReceiptWALUnion(valid); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("graph body as receipt = %v", err)
 	}
 }
 
 func TestReceiptWALUnionCodecRejectsUnknownAndAcceptsAlternativeGraphWire(t *testing.T) {
 	for _, op := range []mutationlog.MutationOp{nil, 42, (*pb.Mutation)(nil), (*edgeDeleteReceiptEnvelope)(nil)} {
-		if _, err := encodeReceiptWALUnion(op); !errors.Is(err, errReceiptWALUnion) {
+		if _, err := encodeReceiptWALUnion(op); !errors.Is(err, walwire.ErrInvalidRecord) {
 			t.Fatalf("unsupported operation %T encoded: %v", op, err)
 		}
 	}
 	graph := receiptWALUnionGraphFixture(&pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "v"}}}}})
 	graph.Op.GetPutVertices().Vertices[0].ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
-	if _, err := encodeReceiptWALUnion(graph); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(graph); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("nested unknown field encoded: %v", err)
 	}
 	graph.Op.GetPutVertices().Vertices[0].ProtoReflect().SetUnknown(nil)
@@ -682,18 +627,18 @@ func TestReceiptWALUnionCodecRejectsUnknownAndAcceptsAlternativeGraphWire(t *tes
 	}
 	// Append a valid unknown field to the protobuf, then adjust both lengths.
 	withUnknown := append(append([]byte(nil), raw...), 0xa0, 0x06, 0x01)
-	binary.BigEndian.PutUint32(withUnknown[12:16], uint32(len(withUnknown)-receiptWALUnionHeaderSize))
-	binary.BigEndian.PutUint32(withUnknown[receiptWALUnionHeaderSize:receiptWALUnionHeaderSize+4],
-		binary.BigEndian.Uint32(raw[receiptWALUnionHeaderSize:receiptWALUnionHeaderSize+4])+3)
-	if _, err := decodeReceiptWALUnion(withUnknown); !errors.Is(err, errReceiptWALUnion) {
+	binary.BigEndian.PutUint32(withUnknown[12:16], uint32(len(withUnknown)-walwire.RecordHeaderSize))
+	binary.BigEndian.PutUint32(withUnknown[walwire.RecordHeaderSize:walwire.RecordHeaderSize+4],
+		binary.BigEndian.Uint32(raw[walwire.RecordHeaderSize:walwire.RecordHeaderSize+4])+3)
+	if _, err := decodeReceiptWALUnion(withUnknown); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("unknown field decoded: %v", err)
 	}
 	// A duplicate scalar field is valid protobuf. Replay follows protobuf's
 	// last-value-wins semantics rather than pinning one library's marshaling.
 	duplicate := append(append([]byte(nil), raw...), 0x08, 0x08)
-	binary.BigEndian.PutUint32(duplicate[12:16], uint32(len(duplicate)-receiptWALUnionHeaderSize))
-	binary.BigEndian.PutUint32(duplicate[receiptWALUnionHeaderSize:receiptWALUnionHeaderSize+4],
-		binary.BigEndian.Uint32(raw[receiptWALUnionHeaderSize:receiptWALUnionHeaderSize+4])+2)
+	binary.BigEndian.PutUint32(duplicate[12:16], uint32(len(duplicate)-walwire.RecordHeaderSize))
+	binary.BigEndian.PutUint32(duplicate[walwire.RecordHeaderSize:walwire.RecordHeaderSize+4],
+		binary.BigEndian.Uint32(raw[walwire.RecordHeaderSize:walwire.RecordHeaderSize+4])+2)
 	decoded, err := decodeReceiptWALUnion(duplicate)
 	if err != nil || decoded.(*pb.Mutation).GetSeq() != 8 {
 		t.Fatalf("duplicate scalar replay = %v, %v", decoded, err)
@@ -704,18 +649,18 @@ func TestReceiptWALUnionCodecRejectsHiddenReceiptArmAndDuplicateOneofs(t *testin
 	receiptWire := receiptWALUnionGraphFixture(&pb.MutationOp{Op: &pb.MutationOp_ReplicatedReceiptEdgeDelete{
 		ReplicatedReceiptEdgeDelete: &pb.ReplicatedReceiptEdgeDelete{},
 	}})
-	if _, err := encodeReceiptWALUnion(receiptWire); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(receiptWire); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("receipt wire arm encoded as graph-only kind: %v", err)
 	}
 	receiptProto, err := proto.Marshal(receiptWire)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := decodeReceiptWALUnion(receiptWALUnionRawGraphProto(receiptProto, 0)); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := decodeReceiptWALUnion(receiptWALUnionRawGraphProto(receiptProto, 0)); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("receipt wire arm decoded as graph-only kind: %v", err)
 	}
 	addEnvelope := committedReceiptEdgeAddEnvelope(t, 1)
-	if _, err := encodeReceiptWALUnion(addEnvelope.GraphMutation()); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(addEnvelope.GraphMutation()); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("receipt Add wire arm encoded as graph-only kind: %v", err)
 	}
 	addProto, err := proto.Marshal(addEnvelope.GraphMutation())
@@ -724,14 +669,14 @@ func TestReceiptWALUnionCodecRejectsHiddenReceiptArmAndDuplicateOneofs(t *testin
 	}
 	if _, err := decodeReceiptWALUnion(
 		receiptWALUnionRawGraphProto(addProto, 1),
-	); !errors.Is(err, errReceiptWALUnion) {
+	); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("receipt Add wire arm decoded as graph-only kind: %v", err)
 	}
 	addRaw, err := encodeReceiptWALUnion(addEnvelope)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if addRaw[8] != receiptWALUnionGraphAddEffect {
+	if addRaw[8] != walwire.KindGraphAddEffect {
 		t.Fatalf("receipt Add envelope kind = %d", addRaw[8])
 	}
 	if decoded, err := decodeReceiptWALUnion(addRaw); err != nil {
@@ -760,39 +705,19 @@ func TestReceiptWALUnionCodecRejectsHiddenReceiptArmAndDuplicateOneofs(t *testin
 	// reject this regardless of the decoded last-wins value.
 	inner := append(append([]byte(nil), receiptArm...), graphArm...)
 	unsafe := receiptWALUnionRawGraphProto(appendOuterOp(append([]byte(nil), prefix...), inner), 0)
-	if _, err := decodeReceiptWALUnion(unsafe); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := decodeReceiptWALUnion(unsafe); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("receipt-then-graph oneof downgrade = %v", err)
 	}
 	// The guard also rejects two otherwise supported graph arms.
 	otherGraphArm := protowire.AppendBytes(protowire.AppendTag(nil, 13, protowire.BytesType), nil)
 	inner = append(append([]byte(nil), otherGraphArm...), graphArm...)
-	if _, err := decodeReceiptWALUnion(receiptWALUnionRawGraphProto(appendOuterOp(append([]byte(nil), prefix...), inner), 0)); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := decodeReceiptWALUnion(receiptWALUnionRawGraphProto(appendOuterOp(append([]byte(nil), prefix...), inner), 0)); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("two graph oneof arms = %v", err)
 	}
 	// Two outer Mutation.op fields can similarly hide an earlier arm.
 	duplicateOuter := appendOuterOp(appendOuterOp(append([]byte(nil), prefix...), graphArm), graphArm)
-	if _, err := decodeReceiptWALUnion(receiptWALUnionRawGraphProto(duplicateOuter, 0)); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := decodeReceiptWALUnion(receiptWALUnionRawGraphProto(duplicateOuter, 0)); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("duplicate outer Mutation.op = %v", err)
-	}
-	// The same oneof rule applies to nested replay outcomes and Vertex values.
-	for _, tc := range []struct {
-		name       string
-		descriptor protoreflect.MessageDescriptor
-		raw        []byte
-	}{
-		{"vertex value", (&pb.Vertex{}).ProtoReflect().Descriptor(), protowire.AppendBytes(protowire.AppendTag(
-			protowire.AppendBytes(protowire.AppendTag(nil, 19, protowire.BytesType), nil), 20, protowire.BytesType), nil)},
-		{"replicated outcome", (&pb.ReplicatedPutVertex{}).ProtoReflect().Descriptor(), protowire.AppendBytes(protowire.AppendTag(
-			protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), nil), 2, protowire.BytesType), nil)},
-		{"replicated outcome reverse", (&pb.ReplicatedPutVertex{}).ProtoReflect().Descriptor(), protowire.AppendBytes(protowire.AppendTag(
-			protowire.AppendBytes(protowire.AppendTag(nil, 2, protowire.BytesType), nil), 1, protowire.BytesType), nil)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := scanReceiptWALGraphWire(tc.raw, tc.descriptor, 0)
-			if !errors.Is(err, errReceiptWALUnion) {
-				t.Fatalf("duplicate nested oneof = %v", err)
-			}
-		})
 	}
 	// Field order is not a security boundary. The decoder accepts an
 	// alternate valid protobuf ordering with identical graph semantics.
@@ -831,7 +756,7 @@ func TestReceiptWALUnionCodecRejectsNestedTypedNilOneofPayloads(t *testing.T) {
 		{"replicated edge barrier", &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutEdges{ReplicatedPutEdges: &pb.ReplicatedPutEdges{Entries: []*pb.ReplicatedPutEdge{{Outcome: &pb.ReplicatedPutEdge_CausalBarrier{CausalBarrier: nil}}}}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := encodeReceiptWALUnion(receiptWALUnionGraphFixture(tc.op)); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := encodeReceiptWALUnion(receiptWALUnionGraphFixture(tc.op)); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("typed-nil oneof payload encoded: %v", err)
 			}
 		})
@@ -858,7 +783,7 @@ func TestReceiptWALUnionCodecFrameHLCMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	graphEntry.HLC.Logical++
-	if err := validateReceiptWALUnionEntry(graphEntry); !errors.Is(err, errReceiptWALUnion) {
+	if err := validateReceiptWALUnionEntry(graphEntry); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("graph frame HLC mismatch = %v", err)
 	}
 	_, envelope := receiptEdgeDeleteCodecFixture(t, nil)
@@ -867,7 +792,7 @@ func TestReceiptWALUnionCodecFrameHLCMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	receiptEntry.HLC.Logical++
-	if err := validateReceiptWALUnionEntry(receiptEntry); !errors.Is(err, errReceiptWALUnion) {
+	if err := validateReceiptWALUnionEntry(receiptEntry); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("receipt frame HLC mismatch = %v", err)
 	}
 	// FileWAL itself accepts the frame bytes; the replay visitor must fail
@@ -888,7 +813,7 @@ func TestReceiptWALUnionCodecFrameHLCMismatch(t *testing.T) {
 		visits++
 		return validateReceiptWALUnionEntry(entry)
 	})
-	if !errors.Is(err, errReceiptWALUnion) || visits != 1 {
+	if !errors.Is(err, walwire.ErrInvalidRecord) || visits != 1 {
 		t.Fatalf("mismatched frame replay = %v, visits=%d", err, visits)
 	}
 }
@@ -900,7 +825,7 @@ func TestReceiptWALUnionRejectsObsoleteVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw[4] = 9
-	if _, err := decodeReceiptWALUnion(raw); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := decodeReceiptWALUnion(raw); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("obsolete relay version: %v", err)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -122,7 +123,7 @@ func decodeTarpReceipt(raw, keyID []byte) (mutationreceipt.Receipt, error) {
 	if err := proto.Unmarshal(raw, row); err != nil {
 		return mutationreceipt.Receipt{}, err
 	}
-	if !bytes.Equal(row.GetOperationId(), keyID) || rejectProtoUnknownFields(row.ProtoReflect()) != nil {
+	if !bytes.Equal(row.GetOperationId(), keyID) || protoschema.RejectUnknownFields(row.ProtoReflect()) != nil {
 		return mutationreceipt.Receipt{}, errors.New("invalid stored receipt identity")
 	}
 	return receiptFromSnapshotRow(row)

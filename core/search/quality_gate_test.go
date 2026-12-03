@@ -1,6 +1,7 @@
 package search
 
 import (
+	"slices"
 	"sort"
 	"testing"
 )
@@ -273,10 +274,10 @@ func TestSearchQualityGateCornerCases(t *testing.T) {
 // grams ("b ", " c", "京 ", " タ") never reach the index.
 func TestSearchQualityGateIntraWordGrams(t *testing.T) {
 	a := gateAnalyzer()
-	if got := termsOf(a.Analyze("ab cd")); !equalStrings(got, []string{"ab", "cd"}) {
+	if got := a.Analyze("ab cd"); !slices.Equal(got, []Token{{Term: "ab"}, {Term: "cd"}}) {
 		t.Fatalf("Analyze(%q) = %v, want [ab cd]", "ab cd", got)
 	}
-	if got := termsOf(a.Analyze("東京 タワー")); !equalStrings(got, []string{"東京", "タワ", "ワー"}) {
+	if got := a.Analyze("東京 タワー"); !slices.Equal(got, []Token{{Term: "東京"}, {Term: "タワ"}, {Term: "ワー"}}) {
 		t.Fatalf("Analyze(%q) = %v, want [東京 タワ ワー]", "東京 タワー", got)
 	}
 }

@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -79,7 +80,7 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 	t.Setenv("LANTERN_AUTH_MODE", "off")
 	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
 	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
-	cfg, err := provider.NewConfig()
+	cfg, err := provider.NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}

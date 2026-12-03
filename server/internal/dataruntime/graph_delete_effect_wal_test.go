@@ -17,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 )
 
 func TestGraphDeleteEffectWALRoundTripKeepsOriginalMutationAndDecision(t *testing.T) {
@@ -76,7 +77,7 @@ func TestGraphDeleteEffectWALRoundTripKeepsOriginalMutationAndDecision(t *testin
 				t.Fatalf("valid Delete effect frame: %v", err)
 			}
 			frame.HLC.Logical++
-			if err := validateReceiptWALUnionEntry(frame); !errors.Is(err, errReceiptWALUnion) {
+			if err := validateReceiptWALUnionEntry(frame); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("mismatched frame HLC = %v", err)
 			}
 		})
@@ -107,14 +108,14 @@ func TestGraphDeleteEffectWALRejectsReceiptContextOnGenericEdgeDelete(t *testing
 			if _, err := newGraphDeleteEffectEnvelope(
 				mutation,
 				allAcceptedIndexes(1),
-			); !errors.Is(err, errReceiptWALUnion) {
+			); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("generic receipt-bearing Delete effect = %v, want WAL rejection", err)
 			}
 			envelope := &graphDeleteEffectEnvelope{
 				Mutation:        mutation,
 				AcceptedIndexes: []uint32{0},
 			}
-			if _, err := encodeReceiptWALUnion(envelope); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := encodeReceiptWALUnion(envelope); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("encoded generic receipt-bearing Delete effect = %v, want WAL rejection", err)
 			}
 		})
@@ -236,7 +237,7 @@ func TestGraphDeleteEffectWALRejectsMalformedDecisionAndOldKind(t *testing.T) {
 		{"negative", []int{-1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := newGraphDeleteEffectEnvelope(base, tc.indexes); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := newGraphDeleteEffectEnvelope(base, tc.indexes); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("accepted indexes %v = %v", tc.indexes, err)
 			}
 		})
@@ -262,7 +263,7 @@ func TestGraphDeleteEffectWALRejectsMalformedDecisionAndOldKind(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := cloneQueuedMutation(base)
 			tc.mutate(m)
-			if _, err := newGraphDeleteEffectEnvelope(m, nil); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := newGraphDeleteEffectEnvelope(m, nil); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("invalid Mutation created envelope: %v", err)
 			}
 		})
@@ -295,12 +296,12 @@ func TestGraphDeleteEffectWALRejectsMalformedDecisionAndOldKind(t *testing.T) {
 			graphSize := int(binary.BigEndian.Uint32(b[16:20]))
 			binary.BigEndian.PutUint32(b[24+graphSize:], 3)
 		}},
-		{"sidecar-less graph kind", func(b []byte) { b[8] = receiptWALUnionGraph }},
+		{"sidecar-less graph kind", func(b []byte) { b[8] = walwire.KindGraph }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := bytes.Clone(raw)
 			tc.mutate(bad)
-			if _, err := decodeReceiptWALUnion(bad); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := decodeReceiptWALUnion(bad); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("malformed Delete effect decoded: %v", err)
 			}
 		})
@@ -311,15 +312,15 @@ func TestGraphDeleteEffectWALRejectsMalformedDecisionAndOldKind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldKind := make([]byte, receiptWALUnionHeaderSize+len(graphBody))
-	copy(oldKind[:8], receiptWALUnionMagic)
-	oldKind[8] = receiptWALUnionGraph
+	oldKind := make([]byte, walwire.RecordHeaderSize+len(graphBody))
+	copy(oldKind[:8], walwire.RecordMagic)
+	oldKind[8] = walwire.KindGraph
 	binary.BigEndian.PutUint32(oldKind[12:16], uint32(len(graphBody)))
 	copy(oldKind[16:], graphBody)
-	if _, err := decodeReceiptWALUnion(oldKind); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := decodeReceiptWALUnion(oldKind); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("sidecar-less graph Delete decoded: %v", err)
 	}
-	if _, err := encodeReceiptWALUnion(base); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(base); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("sidecar-less graph Delete encoded: %v", err)
 	}
 }

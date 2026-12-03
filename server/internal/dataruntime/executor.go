@@ -22,9 +22,10 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/edgeweight"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
 )
 
@@ -776,7 +777,7 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 	}()
 
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	// Server-side traversal budget (#842). Applied to BOTH arms (BFS and
 	// PPR) at the top so the whole handler — walk plus any post-traversal
@@ -941,7 +942,7 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 			if err == nil {
 				detachTraversalVertices(g)
 			}
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		viewErr := s.withTraversal(ctx, coreWeighting, policy.Traversal.WorkBudget, cached, func(read *graphcache.StoredTraversal[*pb.Vertex]) error {
 			g, expirations, err = read.Neighbor(ctx, request.GetSeed(), request.GetVertexPrefix(), int(bfs.GetStep()), int(bfs.GetFanOut()), selectSmallest)
@@ -968,7 +969,7 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 	}
 
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 
 	vertices := make([]*pb.Vertex, 0, len(g.Vertices))
@@ -1023,7 +1024,7 @@ func (s *Executor) GetVertex(ctx context.Context, request *pb.GetVertexRequest) 
 // order — clients should match by Vertex.key.
 func (s *Executor) GetVertices(ctx context.Context, request *pb.GetVerticesRequest) (*pb.GetVerticesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	keys := request.GetKeys()
 	s.metrics.OnBatch("GetVertices", len(keys))
@@ -1055,7 +1056,7 @@ func (s *Executor) PutVertex(ctx context.Context, request *pb.PutVertexRequest) 
 		request = &pb.PutVertexRequest{}
 	}
 	if request.GetReceiptContext() != nil {
-		if err := rejectProtoUnknownFields(request.ProtoReflect()); err != nil {
+		if err := protoschema.RejectUnknownFields(request.ProtoReflect()); err != nil {
 			return nil, invalidReceiptRequest(err)
 		}
 	}
@@ -1084,7 +1085,7 @@ func (s *Executor) RestoreVertices(ctx context.Context, request *pb.PutVerticesR
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	items := make([]graphcache.VertexItem[string, *pb.Vertex], 0, len(request.GetVertices()))
 	for i, vertex := range request.GetVertices() {
@@ -1116,7 +1117,7 @@ func (s *Executor) RestoreEdges(ctx context.Context, request *pb.PutEdgesRequest
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	items := make([]graphcache.EdgeItem[string], 0, len(request.GetEdges()))
 	for i, edge := range request.GetEdges() {
@@ -1132,7 +1133,7 @@ func (s *Executor) RestoreEdges(ctx context.Context, request *pb.PutEdgesRequest
 			Head:               edge.GetHead(),
 			Weight:             edge.GetWeight(),
 			Expiration:         expiration,
-			DerivedAggregate:   !edgeweight.IsFiniteSource(edge.GetWeight()),
+			DerivedAggregate:   !coregraph.IsFiniteEdgeSourceWeight(edge.GetWeight()),
 			NoEndpointCreation: s.namespaceFormat != "",
 		})
 	}
@@ -1146,13 +1147,13 @@ func (s *Executor) RestoreEdges(ctx context.Context, request *pb.PutEdgesRequest
 
 func (s *Executor) PutVertices(ctx context.Context, request *pb.PutVerticesRequest) (*pb.PutVerticesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	if request == nil {
 		request = &pb.PutVerticesRequest{}
 	}
 	if request.GetReceiptContext() != nil {
-		if err := rejectProtoUnknownFields(request.ProtoReflect()); err != nil {
+		if err := protoschema.RejectUnknownFields(request.ProtoReflect()); err != nil {
 			return nil, invalidReceiptRequest(err)
 		}
 	}
@@ -1351,7 +1352,7 @@ func (s *Executor) preflightLocalDeleteLocked(op *pb.MutationOp, ts hlc.Timestam
 
 func writeError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	if errors.Is(err, graphcache.ErrReplicatedVertexPutExpired) ||
 		errors.Is(err, errPendingVertexEndpointRepair) || errors.Is(err, errPendingVertexPutRepair) {
@@ -1402,7 +1403,7 @@ func (s *Executor) DeleteVertex(ctx context.Context, in *pb.DeleteVertexRequest)
 		in = &pb.DeleteVertexRequest{}
 	}
 	if in.GetReceiptContext() != nil {
-		if err := rejectProtoUnknownFields(in.ProtoReflect()); err != nil {
+		if err := protoschema.RejectUnknownFields(in.ProtoReflect()); err != nil {
 			return nil, invalidReceiptRequest(err)
 		}
 	}
@@ -1423,13 +1424,13 @@ func (s *Executor) DeleteVertex(ctx context.Context, in *pb.DeleteVertexRequest)
 
 func (s *Executor) DeleteVertices(ctx context.Context, in *pb.DeleteVerticesRequest) (*pb.DeleteVerticesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	if in == nil {
 		in = &pb.DeleteVerticesRequest{}
 	}
 	if in.GetReceiptContext() != nil {
-		if err := rejectProtoUnknownFields(in.ProtoReflect()); err != nil {
+		if err := protoschema.RejectUnknownFields(in.ProtoReflect()); err != nil {
 			return nil, invalidReceiptRequest(err)
 		}
 	}
@@ -1496,7 +1497,7 @@ func (s *Executor) GetEdge(ctx context.Context, request *pb.GetEdgeRequest) (*pb
 // Order within either slice is not guaranteed to follow request order.
 func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (*pb.GetEdgesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	in := request.GetEdges()
 	s.metrics.OnBatch("GetEdges", len(in))
@@ -1538,7 +1539,7 @@ func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (*
 }
 
 func validatePublicEdgeSourceWeight(edge *pb.Edge, index int) error {
-	if edge != nil && !edgeweight.IsFiniteSource(edge.GetWeight()) {
+	if edge != nil && !coregraph.IsFiniteEdgeSourceWeight(edge.GetWeight()) {
 		return connect.NewError(connect.CodeInvalidArgument,
 			fmt.Errorf("edges[%d].weight must be finite", index))
 	}
@@ -1550,7 +1551,7 @@ func (s *Executor) AddEdge(ctx context.Context, request *pb.AddEdgeRequest) (*pb
 		request = &pb.AddEdgeRequest{}
 	}
 	if request.GetReceiptContext() != nil {
-		if err := rejectProtoUnknownFields(request.ProtoReflect()); err != nil {
+		if err := protoschema.RejectUnknownFields(request.ProtoReflect()); err != nil {
 			return nil, invalidReceiptRequest(err)
 		}
 	}
@@ -1579,13 +1580,13 @@ func (s *Executor) AddEdge(ctx context.Context, request *pb.AddEdgeRequest) (*pb
 
 func (s *Executor) AddEdges(ctx context.Context, request *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	if request == nil {
 		request = &pb.AddEdgesRequest{}
 	}
 	if request.GetReceiptContext() != nil {
-		if err := rejectProtoUnknownFields(request.ProtoReflect()); err != nil {
+		if err := protoschema.RejectUnknownFields(request.ProtoReflect()); err != nil {
 			return nil, invalidReceiptRequest(err)
 		}
 	}
@@ -1631,7 +1632,7 @@ func (s *Executor) AddEdges(ctx context.Context, request *pb.AddEdgesRequest) (*
 		// drops the key, so a receipt-less Add must not automatically retry
 		// after an uncertain response.
 		if i < len(contribIDs) {
-			item.ContribID = contribIDFromBytes(contribIDs[i])
+			item.ContribID = graphcache.ContribIDFromBytes(contribIDs[i])
 		}
 		items = append(items, item)
 		wireIndexes = append(wireIndexes, i)
@@ -1733,7 +1734,7 @@ func (s *Executor) PutEdge(ctx context.Context, request *pb.PutEdgeRequest) (*pb
 
 func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*pb.PutEdgesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	in := request.GetEdges()
 	s.metrics.OnBatch("PutEdges", len(in))
@@ -1819,7 +1820,7 @@ func (s *Executor) DeleteEdge(ctx context.Context, in *pb.DeleteEdgeRequest) (*p
 		in = &pb.DeleteEdgeRequest{}
 	}
 	if in.GetReceiptContext() != nil {
-		if err := rejectProtoUnknownFields(in.ProtoReflect()); err != nil {
+		if err := protoschema.RejectUnknownFields(in.ProtoReflect()); err != nil {
 			return nil, invalidReceiptRequest(err)
 		}
 	}
@@ -1838,13 +1839,13 @@ func (s *Executor) DeleteEdge(ctx context.Context, in *pb.DeleteEdgeRequest) (*p
 
 func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (*pb.DeleteEdgesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	if in == nil {
 		in = &pb.DeleteEdgesRequest{}
 	}
 	if in.GetReceiptContext() != nil {
-		if err := rejectProtoUnknownFields(in.ProtoReflect()); err != nil {
+		if err := protoschema.RejectUnknownFields(in.ProtoReflect()); err != nil {
 			return nil, invalidReceiptRequest(err)
 		}
 	}
@@ -1934,7 +1935,7 @@ func edgeContributionKeysFromWire(in []*pb.EdgeContributionKey) ([]graphcache.Ed
 		if len(item.GetContribId()) != len(graphcache.ContribID{}) {
 			return nil, fmt.Errorf("contributions[%d].contrib_id must be 24 bytes", i)
 		}
-		id := contribIDFromBytes(item.GetContribId())
+		id := graphcache.ContribIDFromBytes(item.GetContribId())
 		if id.IsZero() {
 			return nil, fmt.Errorf("contributions[%d].contrib_id must be nonzero", i)
 		}
@@ -1950,7 +1951,7 @@ func (s *Executor) DeleteEdgeContribution(ctx context.Context, in *pb.DeleteEdge
 		in = &pb.DeleteEdgeContributionRequest{}
 	}
 	if in.GetReceiptContext() != nil {
-		if err := rejectProtoUnknownFields(in.ProtoReflect()); err != nil {
+		if err := protoschema.RejectUnknownFields(in.ProtoReflect()); err != nil {
 			return nil, invalidReceiptRequest(err)
 		}
 	}
@@ -1972,13 +1973,13 @@ func (s *Executor) DeleteEdgeContribution(ctx context.Context, in *pb.DeleteEdge
 
 func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdgeContributionsRequest) (*pb.DeleteEdgeContributionsResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	if in == nil {
 		in = &pb.DeleteEdgeContributionsRequest{}
 	}
 	if in.GetReceiptContext() != nil {
-		if err := rejectProtoUnknownFields(in.ProtoReflect()); err != nil {
+		if err := protoschema.RejectUnknownFields(in.ProtoReflect()); err != nil {
 			return nil, invalidReceiptRequest(err)
 		}
 	}

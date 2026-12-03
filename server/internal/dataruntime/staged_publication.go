@@ -14,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // stagedPublication holds the service's publication gates from origin
@@ -343,7 +344,7 @@ func (p *stagedPublication) publishGraph(ctx context.Context, effect interface{ 
 	}
 	defer origin.Abort()
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	return p.commit(effect, ts, nil, p.graph.Commit, origin, writer)
 }
@@ -387,7 +388,7 @@ func (p *stagedPublication) publishReceipt(
 	}
 	defer origin.Abort()
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	p.mark(ctx, "stage_receipt")
 	if p.store != nil {
@@ -402,7 +403,7 @@ func (p *stagedPublication) publishReceipt(
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	if pending != nil {
 		pending.localReceipt = op

@@ -133,7 +133,7 @@ func TestOversizedUpdateSurvivesReopenAsOneRevision(t *testing.T) {
 	if !slices.Equal(incoming, []EdgeKey[string]{added, kept}) {
 		t.Fatalf("incoming edges = %v", incoming)
 	}
-	if stats, ready, err := rows.GetTopologyStats(view.Snapshot, view.Generation); err != nil || !ready || stats != (TopologyStats{2, 2}) {
+	if stats, ready, err := rows.GetTopologyStats(view.Snapshot, view.Generation); err != nil || !ready || stats != (TopologyStats{NonemptyTails: 2, Edges: 2}) {
 		t.Fatalf("topology totals = %+v, ready=%t, err=%v", stats, ready, err)
 	}
 	for key, want := range map[string]TopologyDegree{"東": {In: 2}, "kept": {Out: 1}, "added\x00": {Out: 1}, "removed": {}} {
@@ -306,9 +306,9 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer old.Close()
-	plan := rowUpdate{generation: old.Generation, rowSort: rowSort{ctx: ctx, dir: db.planDir}}
-	defer plan.close()
-	for i := uint32(4); i <= rowSortEntries+4; i++ {
+	plan := newRowUpdate(ctx, old.Generation, db.planDir)
+	defer plan.sorter.Close()
+	for i := uint32(4); i <= 4096+4; i++ {
 		plan.Put(key(old.Generation, i), []byte("added"))
 	}
 	plan.Put(key(old.Generation, 1), []byte("new"))
@@ -316,7 +316,7 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 	if plan.err != nil {
 		t.Fatal(plan.err)
 	}
-	if err := plan.seal(); err != nil {
+	if err := plan.sorter.Seal(); err != nil {
 		t.Fatal(err)
 	}
 	// Test the same copy path used after a definite ApplyStaged limit,
@@ -340,7 +340,7 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 	if copied.Generation == old.Generation || copied.Lineage() == 0 || copied.Lineage() != old.Lineage() || copied.Revision != old.Revision+1 {
 		t.Fatalf("copy lost lineage: old (%d,%d,%d) new (%d,%d,%d)", old.Generation, old.Revision, old.Lineage(), copied.Generation, copied.Revision, copied.Lineage())
 	}
-	for i, want := range map[uint32]string{1: "new", 2: "carry", rowSortEntries + 4: "added"} {
+	for i, want := range map[uint32]string{1: "new", 2: "carry", 4096 + 4: "added"} {
 		got, err := copied.Snapshot.Get(key(copied.Generation, i))
 		if err != nil || string(got) != want {
 			t.Fatalf("copy row %d = %q %v, want %q", i, got, err, want)
@@ -392,16 +392,16 @@ func ReplaceRowsForOwnerTest(ctx context.Context, db *DB) error {
 		return err
 	}
 	next := db.head
-	plan := rowUpdate{generation: next.active, rowSort: rowSort{ctx: ctx, dir: db.planDir}}
+	plan := newRowUpdate(ctx, next.active, db.planDir)
 	plan.Put(append(ServicePrefix(next.active), 0x6f), []byte("copy witness"))
 	err = errors.Join(plan.err, next.advance())
 	if err == nil {
-		err = plan.seal()
+		err = plan.sorter.Seal()
 	}
 	if err == nil {
 		err = db.replaceRows(ctx, base, &plan, next)
 	}
-	return errors.Join(err, plan.close(), base.Close())
+	return errors.Join(err, plan.sorter.Close(), base.Close())
 }
 
 func TestCanceledSpillLeavesCommittedRowsUnchanged(t *testing.T) {
@@ -434,11 +434,11 @@ func TestCanceledSpillLeavesCommittedRowsUnchanged(t *testing.T) {
 			w.Delete(absent)
 		}
 		w.Put(baselineKey(gen), []byte("unpublished"))
-		for i := range uint32(rowSortEntries + 1) {
+		for i := range uint32(4096 + 1) {
 			w.Put(binary.BigEndian.AppendUint32(append(ServicePrefix(gen), 3), i), nil)
 		}
 		if plan, ok := w.(*rowUpdate); ok {
-			if plan.err != nil || len(plan.levels) == 0 {
+			if plan.err != nil || !plan.sorter.Spilled() {
 				t.Fatalf("expected scratch before cancellation: %v", plan.err)
 			}
 			cancel()

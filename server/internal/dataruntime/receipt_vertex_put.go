@@ -17,7 +17,9 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 type receiptVertexPutItem struct {
@@ -73,6 +75,9 @@ func (s *Executor) commitPublicReceiptVertexPut(
 	})
 }
 
+// Canonical receipt encoders grow this scratch buffer as fields are appended.
+const receiptCanonicalScratchBytes = 128
+
 func appendReceiptCanonicalU64(dst []byte, value uint64) []byte {
 	return binary.BigEndian.AppendUint64(dst, value)
 }
@@ -99,7 +104,7 @@ func vertexPutDigest(vertex *pb.Vertex, ifAbsent bool, namespace ...string) ([32
 	if err != nil {
 		return [32]byte{}, err
 	}
-	canonical := make([]byte, 0, 64+len(logicalKey))
+	canonical := make([]byte, 0, receiptCanonicalScratchBytes)
 	canonical = append(canonical, byte(mutationreceipt.PutVertex))
 	canonical = appendReceiptCanonicalString(canonical, logicalKey)
 	switch value := vertex.GetValue().(type) {
@@ -170,10 +175,10 @@ func validateReceiptVertex(vertex *pb.Vertex) error {
 		len(vertex.GetKey()) > receiptVertexWALMaxBytes {
 		return errors.New("vertex Put identity must be nonempty UTF-8")
 	}
-	if err := rejectProtoUnknownFields(vertex.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(vertex.ProtoReflect()); err != nil {
 		return fmt.Errorf("vertex Put %w", err)
 	}
-	if nilOneofWrapper(vertex.GetValue()) {
+	if protoschema.IsNilPointer(vertex.GetValue()) {
 		return errors.New("vertex Put value has a typed-nil oneof")
 	}
 	switch value := vertex.GetValue().(type) {
@@ -352,7 +357,7 @@ func (c *receiptCoordinator) commitVertexPut(
 	call receiptVertexPutCall,
 ) (*pb.PutVerticesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	original, items, intents, err := prepareVertexPutReceiptCall(c.service, call)
 	if err != nil {
@@ -373,7 +378,7 @@ func (c *receiptCoordinator) commitVertexPut(
 	ts := s.clock.Now()
 	releaseSearch, err := s.holdDiskSearchAdmission(ctx)
 	if err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	pub.releaseSearch = releaseSearch
 	graphTx, err := c.cache.BeginVertexPutContext(ctx, items, ts, call.IfAbsent, s.vertexWriteAdmission(ctx, items, s.namespaceFormat != ""))
@@ -433,7 +438,7 @@ func (c *receiptCoordinator) commitReplicatedVertexPut(
 	pending *pendingMutation,
 ) error {
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	e, ok := pending.receipt.(*vertexPutReceiptEnvelope)
 	if !ok || e == nil || e.Origin != origin || e.OriginSeq != seq || e.HLC != ts {

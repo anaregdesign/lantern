@@ -18,7 +18,7 @@ import (
 
 func TestProvisionSecurityCreateOnlyCompleteRenewableBundle(t *testing.T) {
 	options := provisioningTestOptions(t)
-	if err := ProvisionSecurity(t.Context(), options); err != nil {
+	if err := ProvisionSecurity(t.Context(), options, os.Environ()); err != nil {
 		t.Fatal("provision", err)
 	}
 	node := filepath.Join(provisioningTestMaterialRoot(t), "nodes", "node-1")
@@ -76,7 +76,7 @@ func TestProvisionSecurityCreateOnlyCompleteRenewableBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := sha256.Sum256(original)
-	if err := ProvisionSecurity(t.Context(), options); err == nil {
+	if err := ProvisionSecurity(t.Context(), options, os.Environ()); err == nil {
 		t.Fatal("existing output overwritten")
 	}
 	after, _ := os.ReadFile(path)
@@ -140,14 +140,14 @@ func TestProvisionSecurityInterruptedCreationCannotLoadOrInitialize(t *testing.T
 					return injected
 				}
 				return writePrivateNewFile(path, raw)
-			})
+			}, os.Environ())
 			if err == nil {
 				t.Fatal("interruption not surfaced")
 			}
 			if _, err := loadSecurityConfigJSON(testEnvironmentReader(), os.Getenv("LANTERN_SECURITY_CONFIG_JSON")); err == nil {
 				t.Fatal("partial output accepted before completion")
 			}
-			if err := ProvisionSecurity(t.Context(), options); err == nil {
+			if err := ProvisionSecurity(t.Context(), options, os.Environ()); err == nil {
 				t.Fatal("partial output silently regenerated")
 			}
 			if _, err := os.Stat(filepath.Join(filepath.Dir(provisioningTestMaterialRoot(t)), "state", "node-1")); !errors.Is(err, os.ErrNotExist) {
@@ -201,7 +201,7 @@ func TestProvisionSecurityInputBoundaries(t *testing.T) {
 				t.Fatal("encode invalid provisioning intent", err)
 			}
 			t.Setenv("LANTERN_SECURITY_CONFIG_JSON", string(raw))
-			err = ProvisionSecurity(t.Context(), options)
+			err = ProvisionSecurity(t.Context(), options, os.Environ())
 			if err == nil {
 				t.Fatal("invalid intent provisioned")
 			}
@@ -216,7 +216,7 @@ func TestProvisionSecurityInputBoundaries(t *testing.T) {
 	options := provisioningTestOptions(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if !errors.Is(ProvisionSecurity(ctx, options), context.Canceled) {
+	if !errors.Is(ProvisionSecurity(ctx, options, os.Environ()), context.Canceled) {
 		t.Fatal("cancellation ignored")
 	}
 }
@@ -225,7 +225,7 @@ func TestProvisionSecurityTamperingAndMissingInputsFailClosed(t *testing.T) {
 	for _, name := range []string{"completion", "seed", "authority", "path", "snapshot path", "snapshot quota", "missing manifest"} {
 		t.Run(name, func(t *testing.T) {
 			options := provisioningTestOptions(t)
-			if err := ProvisionSecurity(t.Context(), options); err != nil {
+			if err := ProvisionSecurity(t.Context(), options, os.Environ()); err != nil {
 				t.Fatal(err)
 			}
 			node := filepath.Join(provisioningTestMaterialRoot(t), "nodes", "node-1")
@@ -285,7 +285,7 @@ func TestProvisionSecurityRejectsCompetingAndUnknownInputs(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			options := provisioningTestOptions(t)
 			t.Setenv(name, "")
-			if err := ProvisionSecurity(t.Context(), options); err == nil {
+			if err := ProvisionSecurity(t.Context(), options, os.Environ()); err == nil {
 				t.Fatal("competing/unknown setting ignored")
 			}
 			if _, err := os.Stat(provisioningTestMaterialRoot(t)); !errors.Is(err, os.ErrNotExist) {

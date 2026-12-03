@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"math"
 	"reflect"
 	"strings"
@@ -19,202 +18,10 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptsnapshot"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
-
-type snapshotFrameSink struct{ frames []*pb.SnapshotResponse }
-
-func (s *snapshotFrameSink) Send(frame *pb.SnapshotResponse) error {
-	s.frames = append(s.frames, frame)
-	return nil
-}
-
-func TestSendSnapshotFramesPreservesGraphOnlyProjection(t *testing.T) {
-	origin := hlc.NodeID{0x51}
-	stamp := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: origin}
-	expiration := time.Now().Add(time.Hour)
-	dataExpiration := expiration.Add(-time.Minute)
-	deletedID := graphcache.ContribID{3}
-	cut := replicationSnapshotCut{
-		cutoffPerOrigin: map[string]uint64{hex.EncodeToString(origin[:]): 4},
-		cutoffHLC:       stamp,
-		cutoffLocalSeq:  9,
-		barriers: graphcache.CausalBarrierSnapshot[string]{
-			Vertices: []graphcache.SnapshotVertexCausalBarrier[string]{{Key: "past", HLC: stamp}},
-			Edges:    []graphcache.SnapshotEdgeCausalBarrier[string]{{Tail: "old-tail", Head: "old-head", HLC: stamp}},
-		},
-		tombstones: graphcache.TombstoneSnapshot[string]{
-			Vertices: []graphcache.SnapshotVertexTombstone[string]{{Key: "gone", HLC: stamp, Expiration: expiration}},
-			Edges:    []graphcache.SnapshotEdgeTombstone[string]{{Tail: "gone-tail", Head: "gone-head", HLC: stamp, Expiration: expiration}},
-			EdgeContributions: []graphcache.SnapshotEdgeContributionTombstone[string]{{
-				EdgeContributionKey: graphcache.EdgeContributionKey[string]{
-					Tail: "tail", Head: "head", ContribID: deletedID,
-				},
-				HLC: stamp, Expiration: expiration,
-			}},
-		},
-		graph: graphcache.GraphSnapshot[string, *pb.Vertex]{
-			Vertices: []graphcache.SnapshotVertex[string, *pb.Vertex]{
-				{Key: "tail", Value: &pb.Vertex{Key: "tail"}, HLC: stamp},
-				{Key: "head"},
-			},
-			Edges: []graphcache.SnapshotEdge[string]{{Tail: "tail", Head: "head", Contributions: []graphcache.SnapshotContribution{
-				{Weight: 2, Expiration: dataExpiration, ContribID: graphcache.ContribID{1}, HLC: stamp},
-				{Weight: 3, ContribID: graphcache.ContribID{2}, HLC: stamp},
-			}}},
-		},
-	}
-	graphOnly := &snapshotFrameSink{}
-	if err := sendSnapshotFrames(context.Background(), cut, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, graphOnly); err != nil {
-		t.Fatal(err)
-	}
-	if len(graphOnly.frames) != 10 {
-		t.Fatalf("graph-only frame count = %d, want 10", len(graphOnly.frames))
-	}
-	header := graphOnly.frames[0].GetHeader()
-	footer := graphOnly.frames[len(graphOnly.frames)-1].GetFooter()
-	if header.GetFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 || header.GetCutoffLocalSeq() != 9 ||
-		header.GetCutoffSeqPerOrigin()[hex.EncodeToString(origin[:])] != 4 || footer.GetVertexCount() != 2 ||
-		footer.GetEdgeCount() != 1 || footer.GetVertexCausalBarrierCount() != 1 || footer.GetEdgeCausalBarrierCount() != 1 ||
-		footer.GetVertexTombstoneCount() != 1 || footer.GetEdgeTombstoneCount() != 1 ||
-		footer.GetEdgeContributionTombstoneCount() != 1 ||
-		header.GetReceiptMetadata() != nil || footer.GetActiveReceiptCount() != 0 ||
-		footer.GetRetiredEpochCount() != 0 || footer.GetRetiredReceiptCount() != 0 ||
-		footer.GetOriginCount() != 0 {
-		t.Fatalf("graph-only header/footer drift: %+v, %+v", header, footer)
-	}
-	if graphOnly.frames[1].GetVertexCausalBarrier() == nil || graphOnly.frames[2].GetEdgeCausalBarrier() == nil ||
-		graphOnly.frames[3].GetVertexTombstone() == nil || graphOnly.frames[4].GetEdgeTombstone() == nil ||
-		graphOnly.frames[5].GetEdgeContributionTombstone() == nil ||
-		graphOnly.frames[6].GetVertex() == nil || graphOnly.frames[7].GetVertex().GetVertex().GetNil() != true ||
-		graphOnly.frames[8].GetEdge() == nil || graphOnly.frames[9].GetFooter() == nil {
-		t.Fatalf("graph-only frame order or nil endpoint changed: %+v", graphOnly.frames)
-	}
-	marker := graphOnly.frames[5].GetEdgeContributionTombstone()
-	if !bytes.Equal(marker.GetContribId(), deletedID[:]) ||
-		!marker.GetExpiration().AsTime().Equal(expiration) {
-		t.Fatalf("tombstone lost full identity or absolute D4 deadline: %+v", marker)
-	}
-	contributions := graphOnly.frames[8].GetEdge().GetContributions()
-	if len(contributions) != 2 || !contributions[0].GetExpiration().AsTime().Equal(dataExpiration) ||
-		contributions[0].GetExpiration().AsTime().Equal(marker.GetExpiration().AsTime()) ||
-		contributions[1].GetExpiration() != nil {
-		t.Fatalf("graph-only contribution expirations = %+v", contributions)
-	}
-
-	privateReceipt := &snapshotFrameSink{}
-	if err := sendSnapshotFrames(context.Background(), cut, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, privateReceipt); err != nil {
-		t.Fatal(err)
-	}
-	if len(privateReceipt.frames) != len(graphOnly.frames) || privateReceipt.frames[0].GetHeader().GetFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-		t.Fatalf("private format changed graph frame shape: %+v", privateReceipt.frames)
-	}
-	for i := 1; i < len(graphOnly.frames); i++ {
-		if !proto.Equal(graphOnly.frames[i], privateReceipt.frames[i]) {
-			t.Fatalf("private format changed graph frame %d", i)
-		}
-	}
-}
-
-func TestSendSnapshotFramesDerivedAggregate(t *testing.T) {
-	baseExpiration := time.Now().Add(time.Hour)
-	addExpiration := baseExpiration.Add(-time.Minute)
-	addHLC := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: hlc.NodeID{0x52}}
-	addID := graphcache.ContribID{0x52}
-	cut := func(weight float32) replicationSnapshotCut {
-		return replicationSnapshotCut{graph: graphcache.GraphSnapshot[string, *pb.Vertex]{
-			Edges: []graphcache.SnapshotEdge[string]{{
-				Tail: "tail", Head: "head",
-				Contributions: []graphcache.SnapshotContribution{
-					{Weight: weight, Expiration: baseExpiration, DerivedAggregate: true},
-					{Weight: 7, Expiration: addExpiration, ContribID: addID, HLC: addHLC},
-				},
-			}},
-		}}
-	}
-	for _, tc := range []struct {
-		name   string
-		weight float32
-	}{
-		{"positive infinity", float32(math.Inf(1))},
-		{"negative infinity", float32(math.Inf(-1))},
-		{"historical NaN", float32(math.NaN())},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sink := &snapshotFrameSink{}
-			if err := sendSnapshotFrames(context.Background(), cut(tc.weight), pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, sink); err != nil {
-				t.Fatal(err)
-			}
-			if len(sink.frames) != 3 || sink.frames[2].GetFooter().GetEdgeCount() != 1 {
-				t.Fatalf("derived edge frames = %+v", sink.frames)
-			}
-			edge := sink.frames[1].GetEdge()
-			aggregate := edge.GetDerivedAggregate()
-			if aggregate == nil || len(edge.GetContributions()) != 0 ||
-				math.Float32bits(aggregate.GetWeight()) != math.Float32bits(tc.weight) ||
-				!aggregate.GetExpiration().AsTime().Equal(baseExpiration) ||
-				len(aggregate.GetAdds()) != 1 {
-				t.Fatalf("derived aggregate encoding = %+v", edge)
-			}
-			add := aggregate.GetAdds()[0]
-			if add.GetWeight() != 7 || !add.GetExpiration().AsTime().Equal(addExpiration) ||
-				!bytes.Equal(add.GetContribId(), addID[:]) ||
-				add.GetHlc().GetWallNs() != addHLC.WallNs {
-				t.Fatalf("independent finite Add lost identity, HLC, or TTL: %+v", add)
-			}
-
-			receipt := &snapshotFrameSink{}
-			err := sendSnapshotFrames(context.Background(), cut(tc.weight), pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, receipt)
-			if err == nil || !strings.Contains(err.Error(), "invalid derived aggregate") || len(receipt.frames) != 1 {
-				t.Fatalf("receipt Snapshot of derived aggregate = (%v, %d frames)", err, len(receipt.frames))
-			}
-		})
-	}
-
-	for _, tc := range []struct {
-		name   string
-		change func(*replicationSnapshotCut)
-	}{
-		{"empty live edge", func(c *replicationSnapshotCut) { c.graph.Edges[0].Contributions = nil }},
-		{"finite forged marker", func(c *replicationSnapshotCut) { c.graph.Edges[0].Contributions[0].Weight = 7 }},
-		{"marked Add identity", func(c *replicationSnapshotCut) { c.graph.Edges[0].Contributions[0].ContribID = graphcache.ContribID{1} }},
-		{"marked Add HLC", func(c *replicationSnapshotCut) { c.graph.Edges[0].Contributions[0].HLC = addHLC }},
-		{"marked edge Put floor", func(c *replicationSnapshotCut) { c.graph.Edges[0].HLC = addHLC }},
-		{"duplicate marker", func(c *replicationSnapshotCut) {
-			c.graph.Edges[0].Contributions = append(c.graph.Edges[0].Contributions, c.graph.Edges[0].Contributions[0])
-		}},
-		{"unidentified later Add", func(c *replicationSnapshotCut) { c.graph.Edges[0].Contributions[1].ContribID = graphcache.ContribID{} }},
-		{"later Add without HLC", func(c *replicationSnapshotCut) { c.graph.Edges[0].Contributions[1].HLC = hlc.Timestamp{} }},
-		{"nonfinite later source", func(c *replicationSnapshotCut) { c.graph.Edges[0].Contributions[1].Weight = float32(math.Inf(1)) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			bad := cut(float32(math.Inf(1)))
-			tc.change(&bad)
-			sink := &snapshotFrameSink{}
-			if err := sendSnapshotFrames(context.Background(), bad, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, sink); err == nil || len(sink.frames) != 1 {
-				t.Fatalf("malformed captured aggregate emitted %d frames, err=%v", len(sink.frames), err)
-			}
-		})
-	}
-}
-
-func TestSendSnapshotFramesRejectsZeroContributionTombstoneID(t *testing.T) {
-	sink := &snapshotFrameSink{}
-	err := sendSnapshotFrames(context.Background(), replicationSnapshotCut{
-		tombstones: graphcache.TombstoneSnapshot[string]{
-			EdgeContributions: []graphcache.SnapshotEdgeContributionTombstone[string]{{
-				EdgeContributionKey: graphcache.EdgeContributionKey[string]{
-					Tail: "tail", Head: "head",
-				},
-				Expiration: time.Now().Add(time.Hour),
-			}},
-		},
-	}, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, sink)
-	if err == nil || !strings.Contains(err.Error(), "zero ContribID") ||
-		len(sink.frames) != 1 || sink.frames[0].GetHeader() == nil {
-		t.Fatalf("zero tombstone ID streamed as a complete Snapshot: frames=%v, err=%v", sink.frames, err)
-	}
-}
 
 func receiptSnapshotTestCapture(t *testing.T, withReceipt, withGraph bool) (ReceiptWholeStateCapture, mutationreceipt.Config) {
 	t.Helper()
@@ -265,13 +72,13 @@ func receiptSnapshotTestCapture(t *testing.T, withReceipt, withGraph bool) (Rece
 
 	origin := hlc.NodeID{0x65}
 	stamp := hlc.Timestamp{WallNs: issued.Add(time.Minute).UnixNano(), Logical: 2, NodeID: origin}
-	cut := replicationSnapshotCut{
-		cutoffPerOrigin: map[string]uint64{hex.EncodeToString(origin[:]): 7},
-		cutoffHLC:       stamp,
-		cutoffLocalSeq:  11,
+	cut := snapshotgraph.DetachedCut{
+		CutoffPerOrigin: map[string]uint64{hex.EncodeToString(origin[:]): 7},
+		CutoffHLC:       stamp,
+		CutoffLocalSeq:  11,
 	}
 	if withGraph {
-		cut.graph.Vertices = []graphcache.SnapshotVertex[string, *pb.Vertex]{{
+		cut.Graph.Vertices = []graphcache.SnapshotVertex[string, *pb.Vertex]{{
 			Key: "live", Value: &pb.Vertex{
 				Key:   "live",
 				Value: &pb.Vertex_Nil{Nil: true},
@@ -279,7 +86,7 @@ func receiptSnapshotTestCapture(t *testing.T, withReceipt, withGraph bool) (Rece
 		}}
 	}
 	graph := &snapshotFrameSink{}
-	if err := sendSnapshotFrames(context.Background(), cut, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, graph); err != nil {
+	if err := snapshotgraph.SendDetached(context.Background(), cut, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, graph.Send); err != nil {
 		t.Fatal(err)
 	}
 	return ReceiptWholeStateCapture{
@@ -1233,7 +1040,7 @@ func TestValidateReceiptSnapshotFramesRejectsMalformedStream(t *testing.T) {
 			return frames
 		}},
 		{"oversized receipt", func(frames []*pb.SnapshotResponse) []*pb.SnapshotResponse {
-			frames[1].GetReceipt().OriginalResult = make([]byte, receiptSnapshotMaxFrameBytes)
+			frames[1].GetReceipt().OriginalResult = make([]byte, receiptsnapshot.MaxFrameBytes)
 			return frames
 		}},
 	} {
@@ -1550,28 +1357,6 @@ func TestReceiptSnapshotBodyUsesHeaderEndpointMode(t *testing.T) {
 	}
 }
 
-func BenchmarkReceiptSnapshotCanonicalGraphBody(b *testing.B) {
-	const n = 4096
-	frames := make([]*pb.SnapshotResponse, 0, n*2)
-	for i := range n {
-		key := fmt.Sprintf("data:%05d", i)
-		frames = append(frames, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{Vertex: &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_Nil{Nil: true}}}}})
-	}
-	for i := range n {
-		key := frames[i].GetVertex().GetVertex().GetKey()
-		frame := receiptSnapshotPutEdgeFrame(key, key)
-		frame.GetEdge().NoEndpointCreation = true
-		frames = append(frames, frame)
-	}
-	footer := &pb.SnapshotFooter{VertexCount: n, EdgeCount: n}
-	b.ReportAllocs()
-	for b.Loop() {
-		if err := validateReceiptSnapshotGraphBody(b.Context(), frames, footer, receiptSnapshotCausalBounds{}, keyspace.Version, true); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 func receiptSnapshotD4Frame(tail, head string, id byte, stamp *pb.HLCTimestamp) *pb.SnapshotResponse {
 	contrib := graphcache.ContribID{len(graphcache.ContribID{}) - 1: id}
 	return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_EdgeContributionTombstone{
@@ -1664,136 +1449,4 @@ func TestReceiptSnapshotOrderedContributionOverlap(t *testing.T) {
 			t.Fatalf("got %v, want %q", err, overlap)
 		}
 	})
-}
-
-func TestReceiptSnapshotOrderedVertexAndEdgeFloorOverlap(t *testing.T) {
-	node := hlc.NodeID{1}
-	older := &pb.HLCTimestamp{WallNs: 1, NodeId: node[:]}
-	newer := &pb.HLCTimestamp{WallNs: 2, NodeId: node[:]}
-	cutoff := hlc.Timestamp{WallNs: 2, NodeID: node}
-	bounds := receiptSnapshotCausalBounds{cutoff: cutoff, originLast: map[hlc.NodeID]hlc.Timestamp{node: cutoff}}
-	expired := timestamppb.New(time.Unix(1, 0))
-	vertex := &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: "data:a", Value: &pb.Vertex_Nil{Nil: true}}, Hlc: older}
-	implicit := &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: "data:b", Value: &pb.Vertex_Nil{Nil: true}}}
-	vertexTombstone := &pb.SnapshotVertexTombstone{Key: "data:b", Hlc: older, Expiration: expired}
-	edgeTombstone := &pb.SnapshotEdgeTombstone{Tail: "data:b", Head: "data:a", Hlc: older, Expiration: expired}
-	put := receiptSnapshotPutEdgeFrame("data:a", "data:z")
-	put.GetEdge().NoEndpointCreation = true
-	put.GetEdge().Hlc = older
-	put.GetEdge().Contributions[0].Hlc = older
-	add := receiptSnapshotAddFrame("data:b", "data:a", newer, 1)
-	frames := []*pb.SnapshotResponse{
-		{Entry: &pb.SnapshotResponse_VertexCausalBarrier{VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: "data:a", Hlc: older}}},
-		{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{EdgeCausalBarrier: &pb.SnapshotEdgeCausalBarrier{Tail: "data:a", Head: "data:z", Hlc: older}}},
-		{Entry: &pb.SnapshotResponse_VertexTombstone{VertexTombstone: vertexTombstone}},
-		{Entry: &pb.SnapshotResponse_EdgeTombstone{EdgeTombstone: edgeTombstone}},
-		{Entry: &pb.SnapshotResponse_Vertex{Vertex: vertex}},
-		{Entry: &pb.SnapshotResponse_Vertex{Vertex: implicit}},
-		put,
-		add,
-	}
-	footer := &pb.SnapshotFooter{
-		VertexCausalBarrierCount: 1, EdgeCausalBarrierCount: 1, VertexTombstoneCount: 1, EdgeTombstoneCount: 1,
-		VertexCount: 2, EdgeCount: 2,
-	}
-	for _, tc := range []struct {
-		name string
-		edit func([]*pb.SnapshotResponse)
-		want string
-	}{
-		{"independent tombstone and live readers", nil, ""},
-		{"vertex barrier and tombstone", func(f []*pb.SnapshotResponse) { f[2].GetVertexTombstone().Key = "data:a" }, "vertex causal barrier and tombstone overlap"},
-		{"edge barrier and tombstone", func(f []*pb.SnapshotResponse) {
-			f[3].GetEdgeTombstone().Tail, f[3].GetEdgeTombstone().Head = "data:a", "data:z"
-		}, "edge causal barrier and tombstone overlap"},
-		{"implicit vertex and its barrier", func(f []*pb.SnapshotResponse) { f[4].GetVertex().Hlc = newer }, "implicit vertex HLC differs from its barrier"},
-		{"explicit vertex and elapsed tombstone", func(f []*pb.SnapshotResponse) { f[5].GetVertex().Hlc = newer }, "live vertex and tombstone overlap"},
-		{"put and its edge barrier", func(f []*pb.SnapshotResponse) {
-			f[6].GetEdge().Hlc, f[6].GetEdge().Contributions[0].Hlc = newer, newer
-		}, "live edge Put floor differs from its causal barrier"},
-		{"add and elapsed edge tombstone", func(f []*pb.SnapshotResponse) { f[7].GetEdge().Contributions[0].Hlc = older }, "live edge Add does not follow tombstone"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			body := cloneReceiptSnapshotFrames(frames)
-			if tc.edit != nil {
-				tc.edit(body)
-			}
-			for _, canonical := range []bool{false, true} {
-				err := validateReceiptSnapshotGraphBody(t.Context(), body, footer, bounds, keyspace.Version, canonical)
-				if tc.want == "" && err != nil || tc.want != "" && (err == nil || err.Error() != tc.want) {
-					t.Fatalf("canonical=%t: got %v, want %q", canonical, err, tc.want)
-				}
-			}
-		})
-	}
-}
-
-func BenchmarkReceiptSnapshotD4Overlap(b *testing.B) {
-	for _, n := range []int{0, 32, 4096, 32768} {
-		b.Run(fmt.Sprintf("tombstones-%d", n), func(b *testing.B) {
-			node := hlc.NodeID{1}
-			stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
-			bounds := receiptSnapshotCausalBounds{cutoff: stamp, originLast: map[hlc.NodeID]hlc.Timestamp{node: stamp}}
-			wire := &pb.HLCTimestamp{WallNs: 1, NodeId: node[:]}
-			body := make([]*pb.SnapshotResponse, 0, n+max(1, n))
-			for i := range n {
-				key := fmt.Sprintf("data:%06d", i)
-				body = append(body, receiptSnapshotD4Frame(key, key, 1, wire))
-			}
-			for i := range max(1, n) {
-				key := fmt.Sprintf("data:%06d", i)
-				body = append(body, receiptSnapshotAddFrame(key, key, wire, 2))
-			}
-			footer := &pb.SnapshotFooter{EdgeContributionTombstoneCount: uint64(n), EdgeCount: uint64(max(1, n))}
-			b.ReportAllocs()
-			for b.Loop() {
-				if err := validateReceiptSnapshotGraphBody(b.Context(), body, footer, bounds, keyspace.Version, true); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-func BenchmarkReceiptSnapshotOrderedVertexEdgeFloors(b *testing.B) {
-	const n = 32768
-	node := hlc.NodeID{1}
-	stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
-	wire := &pb.HLCTimestamp{WallNs: stamp.WallNs, NodeId: node[:]}
-	bounds := receiptSnapshotCausalBounds{cutoff: stamp, originLast: map[hlc.NodeID]hlc.Timestamp{node: stamp}}
-	until := timestamppb.New(time.Unix(2, 0))
-	body := make([]*pb.SnapshotResponse, 0, 4*n)
-	for i := range n {
-		key := fmt.Sprintf("data:a%05d", i)
-		body = append(body, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexCausalBarrier{
-			VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: key, Hlc: wire},
-		}})
-	}
-	for i := range n {
-		key := fmt.Sprintf("data:a%05d", i)
-		body = append(body, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{
-			EdgeCausalBarrier: &pb.SnapshotEdgeCausalBarrier{Tail: key, Head: key, Hlc: wire},
-		}})
-	}
-	for i := range n {
-		key := fmt.Sprintf("data:b%05d", i)
-		body = append(body, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexTombstone{
-			VertexTombstone: &pb.SnapshotVertexTombstone{Key: key, Hlc: wire, Expiration: until},
-		}})
-	}
-	for i := range n {
-		key := fmt.Sprintf("data:b%05d", i)
-		body = append(body, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_EdgeTombstone{
-			EdgeTombstone: &pb.SnapshotEdgeTombstone{Tail: key, Head: key, Hlc: wire, Expiration: until},
-		}})
-	}
-	footer := &pb.SnapshotFooter{
-		VertexCausalBarrierCount: n, EdgeCausalBarrierCount: n, VertexTombstoneCount: n, EdgeTombstoneCount: n,
-	}
-	b.ReportAllocs()
-	for b.Loop() {
-		if err := validateReceiptSnapshotGraphBody(b.Context(), body, footer, bounds, keyspace.Version, true); err != nil {
-			b.Fatal(err)
-		}
-	}
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -34,15 +35,15 @@ func TestSourceOrderKeyMatchesSemanticTies(t *testing.T) {
 		{hlc.Timestamp{NodeID: hlc.NodeID{1}}, SourceID{ContribID: [24]byte{3}}},
 		{hlc.Timestamp{Logical: 1}, SourceID{ContribID: [24]byte{4}}},
 	} {
-		pair, err := rows.sourceTuple(1, sourceFamily, key, row.id)
+		pair, err := rows.sourceTuple(1, rowcodec.SourceFamily, key, row.id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		order, err := pair.orderKey(row.stamp)
+		order, err := pair.OrderKey(row.stamp)
 		if err != nil || bytes.Compare(previous, order) >= 0 {
 			t.Fatalf("ordered key = %x, %v, previous %x", order, err, previous)
 		}
-		canonical, err := rows.sourceKey(1, sourceFamily, key, row.id)
+		canonical, err := rows.sourceKey(1, rowcodec.SourceFamily, key, row.id)
 		if err != nil || len(order) > len(canonical)+sourceSize {
 			t.Fatalf("derived key %d bytes exceeds charged canonical row %d bytes: %v", len(order), len(canonical)+sourceSize, err)
 		}
@@ -73,15 +74,15 @@ func TestSourceAbsentAtOrderChecksBothPhysicalRows(t *testing.T) {
 	}{{"Absent", state{}}, {"PrimaryOnly", state{primary: true}}, {"OrderOnly", state{order: true}}, {"Both", state{true, true}}} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
-				tuple, err := rows.sourceTuple(gen, sourceFamily, key, id)
+				tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, key, id)
 				if err != nil {
 					return err
 				}
-				primary, err := sourceTupleCodec.Encode(tuple)
+				primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
 				if err != nil {
 					return err
 				}
-				order, err := tuple.orderKey(stamp)
+				order, err := tuple.OrderKey(stamp)
 				if err != nil {
 					return err
 				}
@@ -389,16 +390,16 @@ func TestSourceInsertionsForEdgesBindBothRowsToCompositeIdentity(t *testing.T) {
 	}
 	bucketRows := func(gen uint64, key EdgeKey[string], source Source) (primary, order tarp.Entry) {
 		t.Helper()
-		tuple, err := rows.sourceTuple(gen, sourceFamily, key, id)
+		tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, key, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		primary.Key, err = sourceTupleCodec.Encode(tuple)
+		primary.Key, err = rowcodec.SourceTupleCodec.Encode(tuple)
 		if err != nil {
 			t.Fatal(err)
 		}
 		primary.Value = encodeSource(source)
-		order.Key, err = tuple.orderKey(source.HLC)
+		order.Key, err = tuple.OrderKey(source.HLC)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -488,11 +489,11 @@ func TestCompareGraphSourceAppendsRequiresExactBoundedPairs(t *testing.T) {
 			return rows.PutSource(b, gen, first, newID, add)
 		}},
 		{name: "order without primary", write: func(gen uint64, b Writer) error {
-			tuple, err := rows.sourceTuple(gen, sourceFamily, first, newID)
+			tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, first, newID)
 			if err != nil {
 				return err
 			}
-			key, err := tuple.orderKey(add.HLC)
+			key, err := tuple.OrderKey(add.HLC)
 			if err != nil {
 				return err
 			}
@@ -503,11 +504,11 @@ func TestCompareGraphSourceAppendsRequiresExactBoundedPairs(t *testing.T) {
 			if err := rows.PutSource(b, gen, first, newID, add); err != nil {
 				return err
 			}
-			tuple, err := rows.sourceTuple(gen, sourceFamily, first, newID)
+			tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, first, newID)
 			if err != nil {
 				return err
 			}
-			key, err := tuple.orderKey(old.HLC)
+			key, err := tuple.OrderKey(old.HLC)
 			if err != nil {
 				return err
 			}

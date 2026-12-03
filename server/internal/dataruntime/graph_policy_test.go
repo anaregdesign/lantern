@@ -14,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
 func newGraphPolicyTestRuntime(t *testing.T) (*ServingRuntime, *Executor) {
@@ -150,7 +151,7 @@ func TestGraphPolicyShrinkRetainsDataAndReplicationRestoreBypass(t *testing.T) {
 	origin := hlc.NodeID{0x62}
 	ts := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: origin}
 	if err := primary.ApplyMutation(t.Context(), &pb.Mutation{
-		Seq: 1, Origin: origin[:], Hlc: hlcToProto(ts),
+		Seq: 1, Origin: origin[:], Hlc: prototime.EncodeHLC(ts),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "replicated"}}}},
 	}); err != nil {
 		t.Fatalf("replicated union rejected: %v", err)

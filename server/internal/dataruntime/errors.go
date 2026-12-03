@@ -8,34 +8,12 @@
 package dataruntime
 
 import (
-	"context"
 	"errors"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
-
-// ctxToConnect translates ctx.Err() (or any wrapped form thereof) into
-// the Connect code the protocol assigns to it. Non-context errors fall
-// through unchanged.
-//
-//   - context.Canceled        → connect.CodeCanceled
-//   - context.DeadlineExceeded → connect.CodeDeadlineExceeded
-//
-// Returning the original err as the underlying error preserves
-// errors.Is(err, context.Canceled) for callers that need it.
-func ctxToConnect(err error) error {
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, context.Canceled):
-		return connect.NewError(connect.CodeCanceled, err)
-	case errors.Is(err, context.DeadlineExceeded):
-		return connect.NewError(connect.CodeDeadlineExceeded, err)
-	default:
-		return err
-	}
-}
 
 // traversalToConnect adds stable resource-safety errors on top of the shared
 // context mapping. A PPR/community work budget exhaustion is deliberately a
@@ -49,5 +27,5 @@ func traversalToConnect(err error, redactWork bool) error {
 		}
 		return connect.NewError(connect.CodeResourceExhausted, err)
 	}
-	return ctxToConnect(err)
+	return rpcwire.ContextError(err)
 }

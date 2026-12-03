@@ -37,49 +37,49 @@ var operationalBootstrapFields = [43]struct {
 	key   string
 	group operationalpolicy.Group
 }{
-	{"LANTERN_SLOW_RPC_THRESHOLD_MS", operationalpolicy.GroupSlowRPC},
-	{"LANTERN_RATE_LIMIT_RPS", operationalpolicy.GroupRate},
-	{"LANTERN_RATE_LIMIT_BURST", operationalpolicy.GroupRate},
-	{"LANTERN_DELETE_BY_PREFIX_DEFAULT_LIMIT", operationalpolicy.GroupRequest},
-	{"LANTERN_DELETE_BY_PREFIX_MAX_LIMIT", operationalpolicy.GroupRequest},
-	{"LANTERN_ILLUMINATE_MAX_K", operationalpolicy.GroupRequest},
-	{"LANTERN_ILLUMINATE_MAX_STEP", operationalpolicy.GroupRequest},
-	{"LANTERN_MAX_BATCH_SIZE", operationalpolicy.GroupRequest},
-	{"LANTERN_MAX_KEY_LEN", operationalpolicy.GroupRequest},
-	{"LANTERN_SCAN_DEFAULT_LIMIT", operationalpolicy.GroupRequest},
-	{"LANTERN_SCAN_MAX_LIMIT", operationalpolicy.GroupRequest},
-	{"LANTERN_TRAVERSAL_MAX_PUSHES", operationalpolicy.GroupRequest},
-	{"LANTERN_TRAVERSAL_MAX_RESULTS", operationalpolicy.GroupRequest},
-	{"LANTERN_TRAVERSAL_MAX_TOUCHED_EDGES", operationalpolicy.GroupRequest},
-	{"LANTERN_TRAVERSAL_TIMEOUT_MS", operationalpolicy.GroupRequest},
-	{"LANTERN_BACKUP_ENABLED", operationalpolicy.GroupBackup},
-	{"LANTERN_BACKUP_INTERVAL", operationalpolicy.GroupBackup},
-	{"LANTERN_BACKUP_RETAIN", operationalpolicy.GroupBackup},
-	{"LANTERN_GC_EDGE_BUDGET", operationalpolicy.GroupCapacity},
-	{"LANTERN_GC_INTERVAL_SECONDS", operationalpolicy.GroupCapacity},
-	{"LANTERN_MAX_EDGES", operationalpolicy.GroupCapacity},
-	{"LANTERN_MAX_EDGE_CAUSAL_ENTRIES", operationalpolicy.GroupCapacity},
-	{"LANTERN_MAX_VERTEX_CAUSAL_ENTRIES", operationalpolicy.GroupCapacity},
-	{"LANTERN_MAX_VERTICES", operationalpolicy.GroupCapacity},
-	{"LANTERN_DRAIN_DELAY_SECONDS", operationalpolicy.GroupLifecycle},
-	{"LANTERN_MAX_REPLICATION_LAG", operationalpolicy.GroupLifecycle},
-	{"LANTERN_SHUTDOWN_TIMEOUT_SECONDS", operationalpolicy.GroupLifecycle},
-	{"LANTERN_SEARCH_DEFAULT_LIMIT", operationalpolicy.GroupSearch},
-	{"LANTERN_SEARCH_MAX_LIMIT", operationalpolicy.GroupSearch},
-	{"LANTERN_SEARCH_DEFAULT_MODE", operationalpolicy.GroupSearch},
-	{"LANTERN_SEARCH_DEFAULT_MIN_SHOULD", operationalpolicy.GroupSearch},
-	{"LANTERN_SEARCH_TIMEOUT_MS", operationalpolicy.GroupSearch},
-	{"LANTERN_SEARCH_MAX_QUERY_BYTES", operationalpolicy.GroupSearch},
-	{"LANTERN_SEARCH_MAX_QUERY_TERMS", operationalpolicy.GroupSearch},
-	{"LANTERN_SEARCH_MAX_DICTIONARY_VISITS", operationalpolicy.GroupSearch},
-	{"LANTERN_SEARCH_MAX_POSTING_VISITS", operationalpolicy.GroupSearch},
-	{"LANTERN_SEARCH_MAX_POSITION_VISITS", operationalpolicy.GroupSearch},
-	{"LANTERN_SEARCH_MAX_EXPIRATION_VISITS", operationalpolicy.GroupSearch},
-	{"LANTERN_ANTI_ENTROPY_GAP_WARN_THRESHOLD", operationalpolicy.GroupReplication},
-	{"LANTERN_ANTI_ENTROPY_INTERVAL_MS", operationalpolicy.GroupReplication},
-	{"LANTERN_ANTI_ENTROPY_SUBSCRIBE_TIMEOUT_MS", operationalpolicy.GroupReplication},
-	{"LANTERN_PUMP_BACKOFF_MAX_MS", operationalpolicy.GroupReplication},
-	{"LANTERN_PUMP_BACKOFF_MIN_MS", operationalpolicy.GroupReplication},
+	{envconfig.SlowRPCThresholdMS.Key(), operationalpolicy.GroupSlowRPC},
+	{envconfig.RateLimitRPS.Key(), operationalpolicy.GroupRate},
+	{envconfig.RateLimitBurstKey, operationalpolicy.GroupRate},
+	{envconfig.DeleteByPrefixDefaultLimit.Key(), operationalpolicy.GroupRequest},
+	{envconfig.DeleteByPrefixMaxLimit.Key(), operationalpolicy.GroupRequest},
+	{envconfig.IlluminateMaxK.Key(), operationalpolicy.GroupRequest},
+	{envconfig.IlluminateMaxStep.Key(), operationalpolicy.GroupRequest},
+	{envconfig.MaxBatchSize.Key(), operationalpolicy.GroupRequest},
+	{envconfig.MaxKeyLen.Key(), operationalpolicy.GroupRequest},
+	{envconfig.ScanDefaultLimit.Key(), operationalpolicy.GroupRequest},
+	{envconfig.ScanMaxLimit.Key(), operationalpolicy.GroupRequest},
+	{envconfig.TraversalMaxPushes.Key(), operationalpolicy.GroupRequest},
+	{envconfig.TraversalMaxResults.Key(), operationalpolicy.GroupRequest},
+	{envconfig.TraversalMaxTouchedEdges.Key(), operationalpolicy.GroupRequest},
+	{envconfig.TraversalTimeoutMS.Key(), operationalpolicy.GroupRequest},
+	{envconfig.BackupEnabled.Key(), operationalpolicy.GroupBackup},
+	{envconfig.BackupInterval.Key(), operationalpolicy.GroupBackup},
+	{envconfig.BackupRetain.Key(), operationalpolicy.GroupBackup},
+	{envconfig.GCEdgeBudget.Key(), operationalpolicy.GroupCapacity},
+	{envconfig.GCIntervalSeconds.Key(), operationalpolicy.GroupCapacity},
+	{envconfig.MaxEdges.Key(), operationalpolicy.GroupCapacity},
+	{envconfig.MaxEdgeCausalEntries.Key(), operationalpolicy.GroupCapacity},
+	{envconfig.MaxVertexCausalEntries.Key(), operationalpolicy.GroupCapacity},
+	{envconfig.MaxVertices.Key(), operationalpolicy.GroupCapacity},
+	{envconfig.DrainDelaySeconds.Key(), operationalpolicy.GroupLifecycle},
+	{envconfig.MaxReplicationLag.Key(), operationalpolicy.GroupLifecycle},
+	{envconfig.ShutdownTimeoutSeconds.Key(), operationalpolicy.GroupLifecycle},
+	{envconfig.SearchDefaultLimit.Key(), operationalpolicy.GroupSearch},
+	{envconfig.SearchMaxLimit.Key(), operationalpolicy.GroupSearch},
+	{envconfig.SearchDefaultMode.Key(), operationalpolicy.GroupSearch},
+	{envconfig.SearchDefaultMinShould.Key(), operationalpolicy.GroupSearch},
+	{envconfig.SearchTimeoutMS.Key(), operationalpolicy.GroupSearch},
+	{envconfig.SearchMaxQueryBytes.Key(), operationalpolicy.GroupSearch},
+	{envconfig.SearchMaxQueryTerms.Key(), operationalpolicy.GroupSearch},
+	{envconfig.SearchMaxDictionaryVisits.Key(), operationalpolicy.GroupSearch},
+	{envconfig.SearchMaxPostingVisits.Key(), operationalpolicy.GroupSearch},
+	{envconfig.SearchMaxPositionVisits.Key(), operationalpolicy.GroupSearch},
+	{envconfig.SearchMaxExpirationVisits.Key(), operationalpolicy.GroupSearch},
+	{envconfig.AntiEntropyGapWarnThreshold.Key(), operationalpolicy.GroupReplication},
+	{envconfig.AntiEntropyIntervalMS.Key(), operationalpolicy.GroupReplication},
+	{envconfig.AntiEntropySubscribeTimeoutMS.Key(), operationalpolicy.GroupReplication},
+	{envconfig.PumpBackoffMaxMS.Key(), operationalpolicy.GroupReplication},
+	{envconfig.PumpBackoffMinMS.Key(), operationalpolicy.GroupReplication},
 }
 
 // NewOperationalBootstrapConfig projects the captured provenance. Runtime
@@ -144,7 +144,7 @@ func captureOperationalBootstrap(reader *envconfig.Reader, rate RateLimitConfig,
 			source = OperationalBootstrapEnvironment
 		}
 		switch field.key {
-		case "LANTERN_RATE_LIMIT_BURST":
+		case envconfig.RateLimitBurstKey:
 			// The primitive default is computed from RPS. Preserve the
 			// dependency even for an invalid NaN/Inf input; the actual owner
 			// reports that error instead of fabricating default values.
@@ -156,14 +156,14 @@ func captureOperationalBootstrap(reader *envconfig.Reader, rate RateLimitConfig,
 					source = OperationalBootstrapDerived
 				}
 			}
-		case "LANTERN_BACKUP_ENABLED":
+		case envconfig.BackupEnabled.Key():
 			if source == OperationalBootstrapEnvironment && !production.Enabled {
 				switch strings.ToLower(strings.TrimSpace(raw)) {
 				case "1", "true", "yes", "on":
 					source = OperationalBootstrapDerived
 				}
 			}
-		case "LANTERN_MAX_VERTICES", "LANTERN_MAX_EDGES":
+		case envconfig.MaxVertices.Key(), envconfig.MaxEdges.Key():
 			// The owner preserves legacy nonpositive aggregate admission as
 			// unlimited, represented by canonical zero. Keep the original load
 			// untouched and expose that constructor normalization as derived.

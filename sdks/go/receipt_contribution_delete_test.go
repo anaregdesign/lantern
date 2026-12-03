@@ -65,7 +65,7 @@ func TestContributionDeleteReceiptPreservesOriginalResultsAcrossResponseLoss(t *
 		}
 		return &pb.DeleteEdgeContributionsResponse{Deleted: 1, Existed: []bool{true, false}}, nil
 	}
-	policy := RetryPolicy{MaxAttempts: 2, sleepFn: noSleep, randFn: fixedRand(0)}.normalized()
+	policy := RetryPolicy{MaxAttempts: 2, sleepFn: noSleep, randFn: fixedRand(0)}.runtimePolicy()
 	l := &Lantern{client: fake, opts: options{retry: &policy, batchChunkSize: 1}}
 	results, err := l.DeleteEdgeContributionsWithReceipt(context.Background(), refs, contextValue)
 	want := []EdgeContributionDeleteReceiptResult{

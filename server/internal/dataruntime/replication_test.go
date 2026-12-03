@@ -19,6 +19,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 )
 
@@ -233,7 +234,7 @@ func TestLanternReplicationService_SubscribeWaitsForDispatchedEntryCutWithoutHol
 	}
 
 	ts := clock.Now()
-	mutation := &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: hlcToProto(ts), Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertex{DeleteVertex: &pb.DeleteVertexRequest{Key: "staged"}}}}
+	mutation := &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: prototime.EncodeHLC(ts), Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertex{DeleteVertex: &pb.DeleteVertexRequest{Key: "staged"}}}}
 	svc.replicationCutMu.Lock()
 	locked := true
 	defer func() {
@@ -543,7 +544,7 @@ func TestLanternReplicationService_CursorCoveredEntriesDoNotOverflowLiveSubscrib
 				t.Helper()
 				stamp := remoteClock.Now()
 				if err := primary.ApplyMutation(ctx, &pb.Mutation{
-					Origin: remoteID[:], Seq: seq, Hlc: hlcToProto(stamp),
+					Origin: remoteID[:], Seq: seq, Hlc: prototime.EncodeHLC(stamp),
 					Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
 						Vertex: &pb.Vertex{Key: fmt.Sprintf("remote-%d", seq)},
 					}}},

@@ -1,5 +1,5 @@
-// Package prototime converts Protobuf Well-Known time values without
-// collapsing an absent message into the Unix epoch.
+// Package prototime converts Protobuf expiration and hybrid clock timestamps.
+// Absent values retain their domain sentinels.
 package prototime
 
 import (

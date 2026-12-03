@@ -10,6 +10,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // A graph-first mutation can still own an applied postimage missing from the
@@ -202,7 +203,7 @@ func (p *stagedPublication) commitStoredDelete(
 	}
 	defer originTx.Abort()
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	stage.Apply()
 	if err := p.commit(effect, ts, nil, stage.Commit, originTx, stage); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/internal/listenerlaunch"
 	"github.com/anaregdesign/lantern/server/provider"
 	"github.com/anaregdesign/lantern/server/service"
@@ -11,7 +12,7 @@ import (
 
 // initializeAppWithListeners assembles the owned runtime before wiring its network consumers.
 func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owner) (*App, func(), error) {
-	config, err := provider.NewConfig()
+	config, err := provider.NewConfig(commandenv.Capture())
 	if err != nil {
 		return nil, nil, err
 	}

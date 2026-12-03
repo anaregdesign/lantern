@@ -4,25 +4,47 @@ Core implements Lantern's graph storage, TTL handling, queries, and reusable
 Go data structures. Each server node persists its graph and replication state
 in a local database backed by [Tarp](https://github.com/anaregdesign/tarp).
 
+## Graph package boundaries
+
+| Package | Responsibility | Typical change |
+| --- | --- | --- |
+| [`graph`](graph/) | Logical Edge identity and values, contribution folding, detached Graph results, and reusable algorithms. | Edge arithmetic or traversal over supplied adjacency. |
+| [`graphcache`](graphcache/) | Live Graph consistency, mutation admission, index and residency updates, and the read cut admitted to a query. | A mutation or query that must observe one consistent live Graph. |
+| [`graphstore`](graphstore/) | Durable row representation, pinned views, and atomic updates and generation publication over Tarp. | Physical encoding, durable reads, or committing a graph generation. |
+
+```mermaid
+graph TD
+    C[graphcache] --> G[graph]
+    C --> S[graphstore]
+    S --> G
+    S --> T[Tarp]
+```
+
+A durable mutation stages its row changes through GraphStore and coordinates
+their publication with the live GraphCache views. A read uses the admitted
+GraphCache cut or a pinned GraphStore view. The traversal calculation receives
+the selected adjacency and produces a detached Graph result.
+
 ## Subpackages
 
 | Path | Description |
 | --- | --- |
-| `cache/` | Generic in-memory cache with TTL. |
-| `collection/` | Generic collections: priority queue (`pq`), set, slice helpers. |
-| `concurrent/` | Concurrency primitives, including a typed pub/sub (`concurrent/pubsub`). |
-| `graph/` | In-memory graph model and traversal/scoring helpers. |
-| `graphcache/` | Applies Vertex and Edge TTLs, additive Edge contributions and causal ordering. Maintains derived indexes for queries. |
-| [`graphstore/`](graphstore/) | Stores ordered Vertex, Edge, contribution and service records in Tarp. Provides atomic updates, snapshots and recovery. |
-| `llm/` | Backend-agnostic abstractions for single-shot, structured-output language models. |
-| `model/function/` | Functional-style type aliases used across the other packages. |
-| `mutationlog/` | Ordered retained mutation history, bounded live subscriptions and WAL publication boundaries. |
-| `nlp/` | Lightweight NLP helpers. |
+| [Cache](cache/) | Generic in-memory cache with TTL. |
+| [Priority queues](collection/pq/), [sets](collection/set/), [slice operations](collection/slice/) | Generic data structures and collection operations. |
+| [Pub/sub](concurrent/pubsub/) | Typed topics and subscriptions. |
+| [Graph](graph/) | In-memory graph model and traversal/scoring helpers. |
+| [GraphCache](graphcache/) | TTL and causal ordering for Vertices and Edges, with synchronous query indexes. |
+| [GraphStore](graphstore/) | Ordered graph and service records, atomic updates, Snapshot, and recovery. |
+| [HLC](hlc/) | Hybrid logical timestamps and restore floors. |
+| [LLM](llm/) | Model interface and structured-output adapters. |
+| [MutationLog](mutationlog/) | Committed mutation history, bounded subscriptions, and WAL publication. |
+| [MutationReceipt](mutationreceipt/) | Bounded receipt and epoch tracking. |
+| [NLP](nlp/) | Term dictionary and bag-of-words collections. |
+| [PrivateFile](privatefile/) | Platform-specific private file handling. |
+| [Search](search/) | Text analysis, indexing, and ranking. |
 
-These packages originated in a standalone toolkit repository and were folded
-into this monorepo when the projects were consolidated. They have no
-dependencies on the rest of Lantern and are safe to import from anywhere in
-this module.
+Core packages have no dependencies on other Lantern modules. Each package
+README lists its main dependencies and consumers.
 
 For network delivery, `mutationlog.Log.SubscribeStream` returns a subscription
 with separate `Entries`, `Done`, `Err` and `Close` methods. Watch `Done` while

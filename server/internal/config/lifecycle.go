@@ -26,7 +26,7 @@ type ShutdownConfig struct {
 
 func loadShutdown(reader *envconfig.Reader) ShutdownConfig {
 	return ShutdownConfig{
-		Timeout:    time.Duration(reader.Int("LANTERN_SHUTDOWN_TIMEOUT_SECONDS", 30)) * time.Second,
-		DrainDelay: time.Duration(reader.Int("LANTERN_DRAIN_DELAY_SECONDS", 0)) * time.Second,
+		Timeout:    time.Duration(envconfig.ShutdownTimeoutSeconds.Read(reader)) * time.Second,
+		DrainDelay: time.Duration(envconfig.DrainDelaySeconds.Read(reader)) * time.Second,
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -90,7 +91,7 @@ func verifySourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64) err
 	if err != nil {
 		return err
 	}
-	marker, err := familyPrefix(gen, sourceOrderFamily)
+	marker, err := rowcodec.FamilyPrefix(gen, rowcodec.SourceOrderFamily)
 	if err != nil {
 		return err
 	}
@@ -111,7 +112,7 @@ func verifySourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64) err
 }
 
 func walkExpectedSourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64, visit func([]byte) error) (uint64, error) {
-	prefix, err := familyPrefix(gen, sourceFamily)
+	prefix, err := rowcodec.FamilyPrefix(gen, rowcodec.SourceFamily)
 	if err != nil {
 		return 0, err
 	}
@@ -125,7 +126,7 @@ func walkExpectedSourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint6
 		if err != nil {
 			return 0, err
 		}
-		key, err := tuple.orderKey(entry.Source.HLC)
+		key, err := tuple.OrderKey(entry.Source.HLC)
 		if err != nil {
 			return 0, err
 		}

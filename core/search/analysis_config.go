@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/anaregdesign/lantern/core/search/internal/analysis"
 )
 
 // IndexOption configures a Search index at construction time.
@@ -120,7 +122,7 @@ func prepareDocument[D Document](config *analysisConfig, doc D) (PreparedDocumen
 			}
 		}
 		var tokens []Token
-		if analyzer, ok := config.analyzer.(boundedAnalyzer); ok {
+		if analyzer, ok := config.analyzer.(analysis.BoundedAnalyzer); ok {
 			var exceeded bool
 			tokens, exceeded = analyzer.AnalyzeBounded(field.Text, remaining)
 			if exceeded {

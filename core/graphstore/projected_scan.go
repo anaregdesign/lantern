@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -29,11 +30,11 @@ func projectedBounds(prefix []byte, lower, upper string) scanBounds {
 func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse, keysOnly bool, now time.Time) iter.Seq2[VertexEntry[K, V], error] {
 	return func(yield func(VertexEntry[K, V], error) bool) {
 		var zero VertexEntry[K, V]
-		family := vertexFamily
+		family := rowcodec.VertexFamily
 		if keysOnly {
-			family = vertexMetadataFamily
+			family = rowcodec.VertexMetadataFamily
 		}
-		p, err := familyPrefix(cut.generation, family)
+		p, err := rowcodec.FamilyPrefix(cut.generation, family)
 		if err != nil {
 			yield(zero, err)
 			return
@@ -60,7 +61,7 @@ func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, cut GenerationRows, lo
 			if keysOnly {
 				v.Expiration, v.HLC, err = parseVertexProjection(row.Value)
 			} else {
-				v.Expiration, v.HLC, err = parseMetadata(row.Value)
+				v.Expiration, v.HLC, err = rowcodec.ParseMetadata(row.Value)
 			}
 			if err != nil {
 				yield(zero, err)
@@ -75,7 +76,7 @@ func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, cut GenerationRows, lo
 				return
 			}
 			if !keysOnly {
-				v.Value, err = r.decodeVertexValue(k, v.Expiration, row.Value[metadataSize:])
+				v.Value, err = r.decodeVertexValue(k, v.Expiration, row.Value[rowcodec.MetadataSize:])
 				if err != nil {
 					yield(zero, err)
 					return
@@ -90,7 +91,7 @@ func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, cut GenerationRows, lo
 
 func (r *Rows[K, V]) decodeVertexKey(raw []byte) (K, error) {
 	var zero K
-	tuple, err := vertexTupleCodec.Decode(raw)
+	tuple, err := rowcodec.VertexTupleCodec.Decode(raw)
 	if err != nil {
 		return zero, fmt.Errorf("%w: decode vertex key: %w", ErrInvalidRow, err)
 	}
@@ -106,14 +107,14 @@ func (r *Rows[K, V]) decodeVertexKey(raw []byte) (K, error) {
 func (r *Rows[K, V]) VertexKeysRange(ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse bool) iter.Seq2[K, error] {
 	return func(yield func(K, error) bool) {
 		var zero K
-		p, err := familyPrefix(cut.generation, vertexFamily)
+		p, err := rowcodec.FamilyPrefix(cut.generation, rowcodec.VertexFamily)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
 		bounds := projectedBounds(p, lower, upper)
 		if after != nil {
-			k, err := r.vertexKey(cut.generation, vertexFamily, *after)
+			k, err := r.vertexKey(cut.generation, rowcodec.VertexFamily, *after)
 			if err != nil {
 				yield(zero, err)
 				return
@@ -142,7 +143,7 @@ func (r *Rows[K, V]) VertexKeysRange(ctx context.Context, cut GenerationRows, lo
 func (r *Rows[K, V]) EdgeTailsRange(ctx context.Context, cut GenerationRows, lower, upper string) iter.Seq2[K, error] {
 	return func(yield func(K, error) bool) {
 		var zero K
-		p, err := familyPrefix(cut.generation, edgeFamily)
+		p, err := rowcodec.FamilyPrefix(cut.generation, rowcodec.EdgeFamily)
 		if err != nil {
 			yield(zero, err)
 			return
@@ -161,7 +162,7 @@ func (r *Rows[K, V]) EdgeTailsRange(ctx context.Context, cut GenerationRows, low
 			if first == nil {
 				return
 			}
-			tuple, err := edgeTupleCodec.Decode(first)
+			tuple, err := rowcodec.EdgeTupleCodec.Decode(first)
 			if err != nil {
 				yield(zero, fmt.Errorf("%w: decode edge tuple: %w", ErrInvalidRow, err))
 				return
@@ -174,7 +175,7 @@ func (r *Rows[K, V]) EdgeTailsRange(ctx context.Context, cut GenerationRows, low
 			if !yield(tail, nil) {
 				return
 			}
-			tailPrefix, err := vertexTupleCodec.Encode(vertexTuple{tuple.Header, tuple.Tail})
+			tailPrefix, err := rowcodec.VertexTupleCodec.Encode(rowcodec.VertexTuple{Header: tuple.Header, Key: tuple.Tail})
 			if err != nil {
 				yield(zero, err)
 				return
@@ -189,14 +190,14 @@ func (r *Rows[K, V]) EdgeTailsRange(ctx context.Context, cut GenerationRows, low
 func (r *Rows[K, V]) EdgeHeadsRange(ctx context.Context, cut GenerationRows, tail K, lower, upper string, after *K) iter.Seq2[K, error] {
 	return func(yield func(K, error) bool) {
 		var zero K
-		p, err := r.vertexKey(cut.generation, edgeFamily, tail)
+		p, err := r.vertexKey(cut.generation, rowcodec.EdgeFamily, tail)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
 		bounds := projectedBounds(p, lower, upper)
 		if after != nil {
-			k, err := r.edgeKey(cut.generation, edgeFamily, EdgeKey[K]{Tail: tail, Head: *after})
+			k, err := r.edgeKey(cut.generation, rowcodec.EdgeFamily, EdgeKey[K]{Tail: tail, Head: *after})
 			if err != nil {
 				yield(zero, err)
 				return
@@ -208,7 +209,7 @@ func (r *Rows[K, V]) EdgeHeadsRange(ctx context.Context, cut GenerationRows, tai
 				yield(zero, err)
 				return
 			}
-			tuple, err := edgeTupleCodec.Decode(key)
+			tuple, err := rowcodec.EdgeTupleCodec.Decode(key)
 			if err != nil {
 				yield(zero, fmt.Errorf("%w: decode edge tuple: %w", ErrInvalidRow, err))
 				return

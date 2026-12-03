@@ -9,6 +9,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -95,12 +96,12 @@ func TestEdgeCreateWALRejectsMalformedOrDowngradedEvidence(t *testing.T) {
 	if !proto.Equal(e.GraphMutation(), copy.GraphMutation()) || !reflect.DeepEqual(e.Receipts, copy.Receipts) {
 		t.Fatal("Create evidence roundtrip drift")
 	}
-	if _, err := encodeReceiptWALUnion(e.GraphMutation()); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := encodeReceiptWALUnion(e.GraphMutation()); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatal("raw graph downgraded Create", err)
 	}
 	bad := append([]byte(nil), raw...)
-	bad[8] = receiptWALUnionGraph
-	if _, err := decodeReceiptWALUnion(bad); !errors.Is(err, errReceiptWALUnion) {
+	bad[8] = walwire.KindGraph
+	if _, err := decodeReceiptWALUnion(bad); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatal("graph decoder accepted Create arm", err)
 	}
 	for name, mutate := range map[string]func(*pb.Mutation){

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -167,23 +168,23 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 			return rows.PutFloor(w, gen, cut, Floor{HLC: hlc.Timestamp{WallNs: 2}})
 		}},
 		{name: "changed projection marker", change: func(gen uint64, w Writer) error {
-			key, err := familyPrefix(gen, topologyFamily)
+			key, err := rowcodec.FamilyPrefix(gen, rowcodec.TopologyFamily)
 			if err == nil {
 				w.Delete(key)
 			}
 			return err
 		}},
 		{name: "malformed projection", want: ErrInvalidRow, change: func(gen uint64, w Writer) error {
-			key, err := rows.vertexKey(gen, vertexMetadataFamily, edge.Tail)
+			key, err := rows.vertexKey(gen, rowcodec.VertexMetadataFamily, edge.Tail)
 			if err == nil {
-				w.Put(key, appendMetadata(nil, deadline, hlc.Timestamp{WallNs: 2}))
+				w.Put(key, rowcodec.AppendMetadata(nil, deadline, hlc.Timestamp{WallNs: 2}))
 			}
 			return err
 		}},
 		{name: "malformed changed payload", want: ErrInvalidRow, change: func(gen uint64, w Writer) error {
-			key, err := rows.vertexKey(gen, vertexFamily, edge.Tail)
+			key, err := rows.vertexKey(gen, rowcodec.VertexFamily, edge.Tail)
 			if err == nil {
-				w.Put(key, append(appendMetadata(nil, deadline, newClock), "malformed"...))
+				w.Put(key, append(rowcodec.AppendMetadata(nil, deadline, newClock), "malformed"...))
 			}
 			return err
 		}},
@@ -414,11 +415,11 @@ func TestCompareGraphVertexReplacementWithSourceAppendsAndResets(t *testing.T) {
 				if err := write(gen, w, true); err != nil || !test.staleOrder {
 					return err
 				}
-				src, err := rows.sourceTuple(gen, sourceFamily, key, SourceID{})
+				src, err := rows.sourceTuple(gen, rowcodec.SourceFamily, key, SourceID{})
 				if err != nil {
 					return err
 				}
-				stale, err := src.orderKey(before.HLC)
+				stale, err := src.OrderKey(before.HLC)
 				if err != nil {
 					return err
 				}

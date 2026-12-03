@@ -9,6 +9,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 )
 
 // VertexAt reads through one pinned cut, keeping a live nil value distinct
@@ -21,11 +22,11 @@ func (r *Rows[K, V]) VertexAt(view GenerationRows, key K, now time.Time) (V, boo
 // decoding each stored row. A missing key charges its probe.
 func (r *Rows[K, V]) VertexAtWithReadCharge(view GenerationRows, key K, now time.Time, charge func(int) error) (V, bool, error) {
 	var zero V
-	physical, err := r.vertexKey(view.generation, vertexFamily, key)
+	physical, err := r.vertexKey(view.generation, rowcodec.VertexFamily, key)
 	if err != nil {
 		return zero, false, err
 	}
-	v, found, err := readChargedRow(view.snapshot, physical, func(data []byte) (Vertex[V], error) { return r.decodeVertex(key, data) }, charge)
+	v, found, err := rowcodec.ReadCharged(view.snapshot, physical, func(data []byte) (Vertex[V], error) { return r.decodeVertex(key, data) }, charge)
 	if err != nil || !found || !cache.IsLiveAt(v.Expiration, now) {
 		return zero, false, err
 	}
@@ -88,11 +89,11 @@ func (r *Rows[K, V]) EdgeAtFromLiveEndpoint(ctx context.Context, view Generation
 			return result, err
 		}
 	}
-	physical, err := r.edgeKey(view.generation, edgeFamily, key)
+	physical, err := r.edgeKey(view.generation, rowcodec.EdgeFamily, key)
 	if err != nil {
 		return result, err
 	}
-	edge, found, err := readChargedRow(view.snapshot, physical, decodeEdge, charge)
+	edge, found, err := rowcodec.ReadCharged(view.snapshot, physical, decodeEdge, charge)
 	if err != nil || !found {
 		return result, err
 	}

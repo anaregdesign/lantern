@@ -7,6 +7,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 type SearchRequestPolicy = query.RequestPolicy
@@ -185,7 +186,7 @@ func (o *SearchPolicyOwner) Restart(expected SearchPolicySnapshot) error {
 
 func (o *SearchPolicyOwner) check(ctx context.Context, effective *searchPolicyEngine) error {
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	state := o.state.Load()
 	if state.effective != effective || state.desired != effective.snapshot {

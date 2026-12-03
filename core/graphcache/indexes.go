@@ -42,7 +42,7 @@ func (c *GraphCache[S, T]) deleteVerticesLocked(keys []S, withOutcomes bool) (in
 
 func (c *GraphCache[S, T]) insertVertexPrefixLocked(key S) {
 	if c.prefixIndex != nil {
-		c.prefixIndex.insert(c.prefixKeys.encode(key))
+		c.prefixIndex.Insert(c.prefixKeys.encode(key))
 	}
 }
 
@@ -60,7 +60,7 @@ func (c *GraphCache[S, T]) removeVertexMembershipLocked(keys []S) {
 		for i, key := range keys {
 			prefixes[i] = c.prefixKeys.encode(key)
 		}
-		c.prefixIndex.deleteMany(prefixes)
+		c.prefixIndex.DeleteMany(prefixes)
 	}
 }
 

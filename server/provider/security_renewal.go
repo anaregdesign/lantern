@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
-	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -53,12 +52,12 @@ type securityRenewalNode struct {
 // RenewSecurity prepares same-identity certificates and a later finite operator
 // window. It never overwrites existing files, publishes memberships, advances a
 // journal, opens native state, or supplies runtime trusted time.
-func RenewSecurity(ctx context.Context, options SecurityRenewOptions) error {
-	return renewSecurityAt(ctx, options, time.Now().UTC().Truncate(time.Second))
+func RenewSecurity(ctx context.Context, options SecurityRenewOptions, environment []string) error {
+	return renewSecurityAt(ctx, options, time.Now().UTC().Truncate(time.Second), environment)
 }
 
-func renewSecurityAt(ctx context.Context, options SecurityRenewOptions, now time.Time) error {
-	reader := envconfig.NewReader(os.Environ())
+func renewSecurityAt(ctx context.Context, options SecurityRenewOptions, now time.Time, environment []string) error {
+	reader := envconfig.NewReader(environment)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

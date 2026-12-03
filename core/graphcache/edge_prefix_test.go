@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -80,7 +81,7 @@ func TestGraphCache_ScanEdgesByPrefix_TailHeadIntersection(t *testing.T) {
 	}
 	sort.Strings(got)
 	sort.Strings(want)
-	if !equalSlices(got, want) {
+	if !slices.Equal(got, want) {
 		t.Fatalf("tail-only: got %v want %v", got, want)
 	}
 
@@ -93,7 +94,7 @@ func TestGraphCache_ScanEdgesByPrefix_TailHeadIntersection(t *testing.T) {
 	}
 	sort.Strings(got)
 	sort.Strings(want)
-	if !equalSlices(got, want) {
+	if !slices.Equal(got, want) {
 		t.Fatalf("head-only: got %v want %v", got, want)
 	}
 
@@ -105,7 +106,7 @@ func TestGraphCache_ScanEdgesByPrefix_TailHeadIntersection(t *testing.T) {
 	}
 	sort.Strings(got)
 	sort.Strings(want)
-	if !equalSlices(got, want) {
+	if !slices.Equal(got, want) {
 		t.Fatalf("intersection: got %v want %v", got, want)
 	}
 
@@ -135,7 +136,7 @@ func TestGraphCache_ScanEdgesByPrefix_TailOrdering(t *testing.T) {
 		t.Fatal("did not complete")
 	}
 	want := []string{"a", "b", "c", "d"}
-	if !equalSlices(heads, want) {
+	if !slices.Equal(heads, want) {
 		t.Fatalf("head order: got %v want %v", heads, want)
 	}
 }
@@ -603,7 +604,7 @@ func TestGraphCache_DeleteEdgesByPrefix(t *testing.T) {
 		}
 		got := scanEdgesCollect(t, c, "", "")
 		want := []string{"admin:1->post:99=1"}
-		if !equalSlices(got, want) {
+		if !slices.Equal(got, want) {
 			t.Fatalf("remaining after tail-only: got %v want %v", got, want)
 		}
 	})
@@ -617,7 +618,7 @@ func TestGraphCache_DeleteEdgesByPrefix(t *testing.T) {
 		sort.Strings(got)
 		want := []string{"user:1->session:a=1", "user:2->session:b=1"}
 		sort.Strings(want)
-		if !equalSlices(got, want) {
+		if !slices.Equal(got, want) {
 			t.Fatalf("remaining after head-only: got %v want %v", got, want)
 		}
 	})
@@ -632,7 +633,7 @@ func TestGraphCache_DeleteEdgesByPrefix(t *testing.T) {
 		sort.Strings(got)
 		want := []string{"admin:1->post:99=1", "user:1->session:a=1", "user:2->session:b=1"}
 		sort.Strings(want)
-		if !equalSlices(got, want) {
+		if !slices.Equal(got, want) {
 			t.Fatalf("remaining after intersection: got %v want %v", got, want)
 		}
 	})

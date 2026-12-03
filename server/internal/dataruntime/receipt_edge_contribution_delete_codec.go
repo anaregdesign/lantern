@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
 const (
@@ -308,7 +309,7 @@ func (e *edgeContributionDeleteReceiptEnvelope) GraphMutation() *pb.Mutation {
 	}
 	return &pb.Mutation{
 		NamespaceFormat: e.NamespaceFormat,
-		Origin:          append([]byte(nil), e.Origin[:]...), Seq: e.OriginSeq, Hlc: hlcToProto(e.HLC),
+		Origin:          append([]byte(nil), e.Origin[:]...), Seq: e.OriginSeq, Hlc: prototime.EncodeHLC(e.HLC),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContributions{
 			DeleteEdgeContributions: &pb.DeleteEdgeContributionsRequest{Contributions: accepted},
 		}},

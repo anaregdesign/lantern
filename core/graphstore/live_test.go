@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -193,7 +194,7 @@ func TestEdgeSourceOrderCutTransitions(t *testing.T) {
 	}
 	defer target.Abort()
 	if err := target.Apply(func(id uint64, w Writer) error {
-		key, err := familyPrefix(id, sourceOrderFamily)
+		key, err := rowcodec.FamilyPrefix(id, rowcodec.SourceOrderFamily)
 		if err == nil {
 			w.Put(key, []byte("invalid"))
 		}
@@ -212,7 +213,7 @@ func TestEdgeSourceOrderCutTransitions(t *testing.T) {
 	// A generation may deliberately have no projection. Publishing it must
 	// not carry positive evidence from the previous active generation.
 	if err := target.Apply(func(id uint64, w Writer) error {
-		key, err := familyPrefix(id, sourceOrderFamily)
+		key, err := rowcodec.FamilyPrefix(id, rowcodec.SourceOrderFamily)
 		if err == nil {
 			w.Delete(key)
 		}
@@ -266,11 +267,11 @@ func TestVertexLivenessChargesPinnedMetadata(t *testing.T) {
 			size int
 			live bool
 		}{
-			{active, key, metadataSize, true},
-			{staged, key, metadataSize, false},
+			{active, key, rowcodec.MetadataSize, true},
+			{staged, key, rowcodec.MetadataSize, false},
 			{active, "missing", 0, false},
 		} {
-			physical, err := rows.vertexKey(tc.cut.ID(), vertexMetadataFamily, tc.key)
+			physical, err := rows.vertexKey(tc.cut.ID(), rowcodec.VertexMetadataFamily, tc.key)
 			if err != nil {
 				return err
 			}

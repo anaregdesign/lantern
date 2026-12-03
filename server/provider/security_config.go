@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/netip"
 	"net/url"
-	"os"
 	"reflect"
 	"strings"
 
@@ -45,22 +44,21 @@ type SecurityConfig struct {
 	authorityManifest []byte
 }
 
-func LoadSecurityConfig() (SecurityConfig, error) {
-	return loadSecurityConfig(envconfig.NewReader(os.Environ()))
+// LoadSecurityConfig validates the selected security settings from a captured input.
+func LoadSecurityConfig(environment []string) (SecurityConfig, error) {
+	return loadSecurityConfig(envconfig.NewReader(environment))
 }
 func NewSecurityConfig(cfg *Config) SecurityConfig { return cfg.Security }
 
 func securityConfigurationEnvironment(reader *envconfig.Reader) (string, string, error) {
-	if err := validateAuthMode(reader); err != nil {
+	mode, err := readAuthMode(reader)
+	if err != nil {
 		return "", "", err
 	}
-	reader.RegisterString("LANTERN_SECURITY_CONFIG_JSON", "")
-	mode := reader.String("LANTERN_AUTH_MODE", "off")
-	raw, present := reader.LookupEnv("LANTERN_SECURITY_CONFIG_JSON")
-	for _, setting := range reader.Environ() {
-		name, _, _ := strings.Cut(setting, "=")
+	raw, present := envconfig.LookupSecurityConfigJSON(reader)
+	for name := range reader.Names() {
 		upper := strings.ToUpper(name)
-		if (strings.HasPrefix(upper, "LANTERN_OIDC_") || strings.HasPrefix(upper, "LANTERN_SECURITY_")) && name != "LANTERN_SECURITY_CONFIG_JSON" {
+		if (strings.HasPrefix(upper, "LANTERN_OIDC_") || strings.HasPrefix(upper, "LANTERN_SECURITY_")) && name != envconfig.SecurityConfigJSONKey {
 			return "", "", errors.New("unknown or retired OIDC/security environment setting")
 		}
 	}
@@ -123,7 +121,7 @@ func validateSecurityConfig(config SecurityConfig) error {
 	if err := validateSecurityInput(config); err != nil {
 		return err
 	}
-	for _, name := range []string{"LANTERN_TLS_CERT_FILE", "LANTERN_TLS_KEY_FILE", "LANTERN_TLS_CLIENT_CA_FILE"} {
+	for _, name := range []string{envconfig.TLSCertFile.Key(), envconfig.TLSKeyFile.Key(), envconfig.TLSClientCAFile.Key()} {
 		if _, present := config.environment.LookupEnv(name); present {
 			return errors.New("security JSON cannot be combined with TLS file settings")
 		}

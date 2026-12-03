@@ -2,14 +2,16 @@ package client
 
 import (
 	"bytes"
-	"connectrpc.com/connect"
 	"context"
 	"errors"
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
-	"google.golang.org/protobuf/proto"
 	"net/http/httptest"
 	"testing"
+
+	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 )
 
 func currentVersionFixture() *pb.SecurityVersion {
@@ -146,7 +148,7 @@ func TestGetCurrentUserIDFailoverDoesNotRotateOrRetry(t *testing.T) {
 	}}, &fakeNode{getCurrentUserIDFn: func(context.Context) (*string, error) {
 		t.Fatal("identity inspection rotated")
 		return nil, nil
-	}}}, retry: &RetryPolicy{MaxAttempts: 3}}
+	}}}, retry: testRetryPolicy(3)}
 	if id, err := f.GetCurrentUserID(t.Context()); id != nil || !errors.Is(err, ErrUnavailable) || calls != 1 {
 		t.Fatal("identity inspection retried or retained an ID", id, err, calls)
 	}

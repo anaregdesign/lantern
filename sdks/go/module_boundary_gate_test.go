@@ -3,6 +3,7 @@ package client
 import (
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,29 +15,39 @@ func TestModuleBoundaryGate(t *testing.T) {
 	const modulePrefix = "github.com/anaregdesign/lantern/"
 	forbidden := []string{modulePrefix + "core", modulePrefix + "server"}
 
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatalf("ReadDir: %v", err)
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".go" {
-			continue
-		}
-		file, err := parser.ParseFile(token.NewFileSet(), entry.Name(), nil, parser.ImportsOnly)
+	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			t.Fatalf("parse %s: %v", entry.Name(), err)
+			return err
+		}
+		name := entry.Name()
+		if entry.IsDir() {
+			if path != "." && (name == "vendor" || name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(name) != ".go" {
+			return nil
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
 		}
 		for _, spec := range file.Imports {
-			path, err := strconv.Unquote(spec.Path.Value)
+			importPath, err := strconv.Unquote(spec.Path.Value)
 			if err != nil {
-				t.Fatalf("unquote import in %s: %v", entry.Name(), err)
+				t.Fatalf("unquote import in %s: %v", path, err)
 			}
 			for _, prefix := range forbidden {
-				if path == prefix || strings.HasPrefix(path, prefix+"/") {
-					t.Errorf("%s imports forbidden Lantern module %q", entry.Name(), path)
+				if importPath == prefix || strings.HasPrefix(importPath, prefix+"/") {
+					t.Errorf("%s imports forbidden Lantern module %q", path, importPath)
 				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk Go SDK packages: %v", err)
 	}
 
 	goMod, err := os.ReadFile("go.mod")

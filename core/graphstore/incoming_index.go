@@ -5,15 +5,16 @@ import (
 	"fmt"
 	"iter"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
 func (r *Rows[K, V]) edgeKeys(gen uint64, k EdgeKey[K]) (primary, incoming []byte, err error) {
-	tuple, err := r.edgeTuple(gen, edgeFamily, k)
+	tuple, err := r.edgeTuple(gen, rowcodec.EdgeFamily, k)
 	if err != nil {
 		return nil, nil, err
 	}
-	primary, err = edgeTupleCodec.Encode(tuple)
+	primary, err = rowcodec.EdgeTupleCodec.Encode(tuple)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -21,16 +22,16 @@ func (r *Rows[K, V]) edgeKeys(gen uint64, k EdgeKey[K]) (primary, incoming []byt
 	return primary, incoming, err
 }
 
-func encodeIncomingEdgeKey(tuple edgeTuple) ([]byte, error) {
-	tuple.Header.Family = incomingEdgeFamily
+func encodeIncomingEdgeKey(tuple rowcodec.EdgeTuple) ([]byte, error) {
+	tuple.Header.Family = rowcodec.IncomingEdgeFamily
 	tuple.Tail, tuple.Head = tuple.Head, tuple.Tail
-	return edgeTupleCodec.Encode(tuple)
+	return rowcodec.EdgeTupleCodec.Encode(tuple)
 }
 
 // MarkIncomingEdgeIndex records that a generation has a complete incoming
 // projection. A generation builder must stage all its Edge headers first.
 func (r *Rows[K, V]) MarkIncomingEdgeIndex(b Writer, gen uint64) error {
-	marker, err := familyPrefix(gen, incomingEdgeFamily)
+	marker, err := rowcodec.FamilyPrefix(gen, rowcodec.IncomingEdgeFamily)
 	if err != nil {
 		return err
 	}
@@ -45,11 +46,11 @@ func (r *Rows[K, V]) HasIncomingEdgeIndex(snap *tarp.Snapshot, gen uint64) (bool
 }
 
 func hasIncomingEdgeIndex(snap *tarp.Snapshot, gen uint64) (bool, error) {
-	marker, err := familyPrefix(gen, incomingEdgeFamily)
+	marker, err := rowcodec.FamilyPrefix(gen, rowcodec.IncomingEdgeFamily)
 	if err != nil {
 		return false, err
 	}
-	_, found, err := readRow(snap, marker, func(value []byte) (struct{}, error) {
+	_, found, err := rowcodec.Read(snap, marker, func(value []byte) (struct{}, error) {
 		if len(value) != 0 {
 			return struct{}{}, fmt.Errorf("%w: nonempty incoming index marker", ErrInvalidRow)
 		}
@@ -63,7 +64,7 @@ func hasIncomingEdgeIndex(snap *tarp.Snapshot, gen uint64) (bool, error) {
 // and use the primary rows to evaluate Edge liveness.
 func (r *Rows[K, V]) IncomingEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, head K) iter.Seq2[EdgeKey[K], error] {
 	return func(yield func(EdgeKey[K], error) bool) {
-		prefix, err := r.vertexKey(gen, incomingEdgeFamily, head)
+		prefix, err := r.vertexKey(gen, rowcodec.IncomingEdgeFamily, head)
 		if err != nil {
 			yield(EdgeKey[K]{}, err)
 			return
@@ -74,7 +75,7 @@ func (r *Rows[K, V]) IncomingEdges(ctx context.Context, snap *tarp.Snapshot, gen
 				yield(EdgeKey[K]{}, err)
 				return
 			}
-			tuple, err := edgeTupleCodec.Decode(key)
+			tuple, err := rowcodec.EdgeTupleCodec.Decode(key)
 			if err != nil {
 				yield(EdgeKey[K]{}, fmt.Errorf("%w: decode incoming edge key: %w", ErrInvalidRow, err))
 				return
@@ -116,7 +117,7 @@ func (r *Rows[K, V]) EnsureIncomingEdgeIndex(ctx context.Context, db *DB) error 
 		return err
 	}
 	db.interruptKeyOrder()
-	primary, err := familyPrefix(gen, edgeFamily)
+	primary, err := rowcodec.FamilyPrefix(gen, rowcodec.EdgeFamily)
 	if err != nil {
 		return err
 	}
@@ -127,7 +128,7 @@ func (r *Rows[K, V]) EnsureIncomingEdgeIndex(ctx context.Context, db *DB) error 
 		if err != nil {
 			return err
 		}
-		tuple, err := edgeTupleCodec.Decode(key)
+		tuple, err := rowcodec.EdgeTupleCodec.Decode(key)
 		if err != nil {
 			return fmt.Errorf("%w: decode primary edge key: %w", ErrInvalidRow, err)
 		}

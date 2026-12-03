@@ -796,7 +796,7 @@ func TestSearchVertices_ProductionStructuredFieldsOverRealH2C(t *testing.T) {
 
 func TestSearchVertices_TarpStructuredFieldsOverRealH2C(t *testing.T) {
 	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
-	cfg, err := provider.NewConfig()
+	cfg, err := provider.NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}

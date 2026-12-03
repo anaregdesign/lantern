@@ -281,7 +281,7 @@ func newAuthorityWireFixtureSeeded(t *testing.T, configure func(*oidcFixtureBoot
 				prior = append(prior, priorValue{override.key, value, present})
 			}
 		}
-		return provider.NewConfig()
+		return provider.NewConfig(os.Environ())
 	}()
 	if err != nil {
 		t.Fatal("captured operational startup values", err)

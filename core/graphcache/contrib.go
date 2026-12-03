@@ -20,3 +20,25 @@ type ContribID [24]byte
 func (c ContribID) IsZero() bool {
 	return c == ContribID{}
 }
+
+// ContribIDFromBytes copies one encoded contribution ID. Lengths other than
+// the canonical width decode to the zero identity sentinel.
+func ContribIDFromBytes(b []byte) ContribID {
+	var c ContribID
+	if len(b) != len(c) {
+		return c
+	}
+	copy(c[:], b)
+	return c
+}
+
+// Bytes returns the wire encoding of a ContribID. A zero ContribID
+// (the local-only / non-replicated sentinel) is encoded as a nil slice so
+// receivers can recognise it explicitly and skip dedup.
+func (c ContribID) Bytes() []byte {
+	var zero ContribID
+	if c == zero {
+		return nil
+	}
+	return append([]byte(nil), c[:]...)
+}

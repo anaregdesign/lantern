@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -78,7 +79,7 @@ func scanSourceOrder(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds
 }
 
 func verifyRecoverySourceCount(ctx context.Context, snap *tarp.Snapshot, gen, count uint64) error {
-	prefix, err := familyPrefix(gen, sourceFamily)
+	prefix, err := rowcodec.FamilyPrefix(gen, rowcodec.SourceFamily)
 	if err != nil {
 		return err
 	}

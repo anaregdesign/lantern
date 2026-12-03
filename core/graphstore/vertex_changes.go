@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -44,7 +45,7 @@ func (w *VertexWriteTracker[K, V]) Delete(key []byte) {
 }
 
 func (w *VertexWriteTracker[K, V]) observe(key, value []byte) {
-	if w.err != nil || len(key) < 10 || key[0] != graphDomain || key[9] != vertexFamily {
+	if w.err != nil || len(key) < 10 || key[0] != rowcodec.GraphDomain || key[9] != rowcodec.VertexFamily {
 		return
 	}
 	k, err := w.rows.decodeVertexKey(key)

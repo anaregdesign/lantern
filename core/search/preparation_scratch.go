@@ -1,6 +1,10 @@
 package search
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/anaregdesign/lantern/core/search/internal/analysis"
+)
 
 // PreparationBoundedDocument supplies allocation-free bounds before a lazy
 // projection runs. Bytes bounds its source and projected UTF-8; fields bounds
@@ -20,7 +24,7 @@ var ErrPreparationScratch = errors.New("search: preparation scratch budget exhau
 // retained preparation storage; it is an accounting bound, not a Go RSS limit.
 // Only the built-in production analyzer has a certified amplification bound.
 func (idx *InvertedIndex[S, D]) PrepareWithScratchLimit(doc D, remaining uint64) (PreparedDocument, uint64, error) {
-	if _, ok := idx.analyzer.(*scriptAwareAnalyzer); !ok {
+	if !analysis.IsProductionAnalyzer(idx.analyzer) {
 		return PreparedDocument{}, 0, ErrPreparationScratch
 	}
 	bytes, fields, ok := preparationSizeHint(doc)

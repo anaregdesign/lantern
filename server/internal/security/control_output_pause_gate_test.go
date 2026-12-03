@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/server/internal/security/internal/nativetime"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -80,7 +82,7 @@ func TestAuthorityOutputNativePauseGate(t *testing.T) {
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
-			sampler, err := newDarwinAuthorityTimeSampler()
+			sampler, err := adaptNativeAuthorityTimeSampler(nativetime.NewSampler())
 			if err != nil {
 				t.Fatal(err)
 			}

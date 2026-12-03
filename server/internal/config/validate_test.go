@@ -13,7 +13,7 @@ import (
 func TestValidateOperationalValues(t *testing.T) {
 	cleanEnvironment(t)
 	reader := envconfig.NewReader(os.Environ())
-	base := Load(reader, ":9090")
+	base := Load(reader, false)
 	if err := base.Validate(); err != nil {
 		t.Fatalf("defaults: %v", err)
 	}

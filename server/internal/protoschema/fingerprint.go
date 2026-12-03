@@ -1,5 +1,5 @@
-// Package protoschema fingerprints the wire-relevant shape of a protobuf
-// message and every message reachable from its fields. Versioned private
+// Package protoschema checks protobuf message shape and fingerprints the
+// wire-relevant descriptors reachable from a message. Versioned private
 // persistent formats pin this value so a newly generated field cannot enter
 // an old format without an explicit review and migration decision.
 package protoschema

@@ -2,37 +2,28 @@ package graphcache
 
 import (
 	"cmp"
-	"container/heap"
 	"context"
 	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphcache/internal/ranking"
 )
 
-// DegreeDirection selects which incident edges count toward a vertex's degree
-// in TopVerticesByDegree.
-type DegreeDirection uint8
+// DegreeDirection selects which incident edges count toward a vertex's degree.
+type DegreeDirection = ranking.DegreeDirection
 
 const (
-	// DegreeOut counts edges leaving the vertex (the vertex as tail).
-	DegreeOut DegreeDirection = iota
-	// DegreeIn counts edges entering the vertex (the vertex as head).
-	DegreeIn
-	// DegreeBoth counts edges in either direction. A reciprocal pair
-	// contributes to both endpoints independently, and a self-loop counts
-	// twice for its vertex (once as out, once as in).
-	DegreeBoth
+	// DegreeOut counts edges leaving the vertex.
+	DegreeOut = ranking.DegreeOut
+	// DegreeIn counts edges entering the vertex.
+	DegreeIn = ranking.DegreeIn
+	// DegreeBoth counts incoming and outgoing edges, including a self-loop twice.
+	DegreeBoth = ranking.DegreeBoth
 )
 
-// DegreeEntry is one ranked vertex in a TopVerticesByDegree result: the vertex
-// key, its live edge count in the chosen direction (Degree), and the summed
-// live edge weight in that direction (WeightedDegree).
-type DegreeEntry[S comparable] struct {
-	Key            S
-	Degree         uint64
-	WeightedDegree float64
-}
+// DegreeEntry describes one ranked vertex and the sum of its live edge weights.
+type DegreeEntry[S comparable] = ranking.DegreeEntry[S]
 
 // TopVerticesByDegree ranks the live vertices whose projected key starts with
 // prefix by their degree in the requested direction and returns the top k in
@@ -70,17 +61,17 @@ func (c *GraphCache[S, T]) TopVerticesByDegreeContext(ctx context.Context, prefi
 		c.unlockGraphRead()
 		return nil
 	}
-	ranking := degreeRanking[S]{limit: k, weighted: weighted, keyBytes: keys.encode}
+	ranker := ranking.NewDegreeRanker(k, weighted, keys.encode)
 	if c.storage == nil {
-		c.rankDegreeLocked(ctx, prefix, dir, &ranking)
+		c.rankDegreeLocked(ctx, prefix, dir, &ranker)
 	} else {
-		c.rankStoredDegreeFallbackLocked(ctx, prefix, dir, &ranking)
+		c.rankStoredDegreeFallbackLocked(ctx, prefix, dir, &ranker)
 	}
 	c.unlockGraphRead()
 	if ctx.Err() != nil {
 		return nil
 	}
-	ranked := ranking.sorted()
+	ranked := ranker.Sorted()
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -110,7 +101,7 @@ type degreeHead[S comparable] struct {
 // rankDegreeLocked uses the RAM topology and one application time. Each
 // candidate sees its outgoing heads in original key order followed by its
 // incoming tails in original key order, matching the stored traversal.
-func (c *GraphCache[S, T]) rankDegreeLocked(ctx context.Context, prefix string, dir DegreeDirection, ranking *degreeRanking[S]) {
+func (c *GraphCache[S, T]) rankDegreeLocked(ctx context.Context, prefix string, dir DegreeDirection, ranker *ranking.DegreeRanker[S]) {
 	scope := queryViewFromContext(ctx)
 	now := c.applicationTime()
 	accum := make(map[vertexID]degreeAccum)
@@ -140,13 +131,13 @@ func (c *GraphCache[S, T]) rankDegreeLocked(ctx context.Context, prefix string, 
 	c.dict.mu.RLock()
 	defer c.dict.mu.RUnlock()
 	for id, a := range accum {
-		ranking.add(DegreeEntry[S]{Key: c.dict.reverse[id], Degree: a.count, WeightedDegree: a.weight})
+		ranker.Add(DegreeEntry[S]{Key: c.dict.reverse[id], Degree: a.count, WeightedDegree: a.weight})
 	}
 }
 
 // Storage-bound fallback views use the same folds, but isolated Vertices
 // can lack a dictionary ID because the durable dictionary owns only Edges.
-func (c *GraphCache[S, T]) rankStoredDegreeFallbackLocked(ctx context.Context, prefix string, dir DegreeDirection, ranking *degreeRanking[S]) {
+func (c *GraphCache[S, T]) rankStoredDegreeFallbackLocked(ctx context.Context, prefix string, dir DegreeDirection, ranker *ranking.DegreeRanker[S]) {
 	scope := queryViewFromContext(ctx)
 	now := c.applicationTime()
 	accum := make(map[vertexID]degreeAccum)
@@ -159,7 +150,7 @@ func (c *GraphCache[S, T]) rankStoredDegreeFallbackLocked(ctx context.Context, p
 			if id, ok := c.dict.lookup(key); ok {
 				accum[id] = degreeAccum{}
 			} else {
-				ranking.add(DegreeEntry[S]{Key: key})
+				ranker.Add(DegreeEntry[S]{Key: key})
 			}
 		}
 		return true
@@ -179,7 +170,7 @@ func (c *GraphCache[S, T]) rankStoredDegreeFallbackLocked(ctx context.Context, p
 	c.dict.mu.RLock()
 	defer c.dict.mu.RUnlock()
 	for id, a := range accum {
-		ranking.add(DegreeEntry[S]{Key: c.dict.reverse[id], Degree: a.count, WeightedDegree: a.weight})
+		ranker.Add(DegreeEntry[S]{Key: c.dict.reverse[id], Degree: a.count, WeightedDegree: a.weight})
 	}
 }
 
@@ -286,53 +277,4 @@ func (w *weight) degreeWeightAt(now time.Time, load weightReaderLoader) float32 
 	}
 	sum, _, _ := w.snapshotLockedAt(now, load)
 	return sum
-}
-
-// degreeRanking keeps the weakest retained entry at the heap root. The same
-// total order decides both membership at the limit and final result order.
-type degreeRanking[S comparable] struct {
-	entries  []DegreeEntry[S]
-	limit    int
-	weighted bool
-	keyBytes func(S) string
-}
-
-func (r *degreeRanking[S]) compare(a, b DegreeEntry[S]) int {
-	var metric int
-	if r.weighted {
-		metric = cmp.Compare(b.WeightedDegree, a.WeightedDegree)
-	} else {
-		metric = cmp.Compare(b.Degree, a.Degree)
-	}
-	if metric != 0 {
-		return metric
-	}
-	return cmp.Compare(r.keyBytes(a.Key), r.keyBytes(b.Key))
-}
-
-func (r *degreeRanking[S]) add(entry DegreeEntry[S]) {
-	if len(r.entries) < r.limit {
-		r.entries = append(r.entries, entry)
-		if len(r.entries) == r.limit {
-			heap.Init(r)
-		}
-	} else if len(r.entries) != 0 && r.compare(entry, r.entries[0]) < 0 {
-		r.entries[0] = entry
-		heap.Fix(r, 0)
-	}
-}
-
-func (r *degreeRanking[S]) sorted() []DegreeEntry[S] {
-	slices.SortFunc(r.entries, r.compare)
-	return r.entries
-}
-
-func (r *degreeRanking[S]) Len() int           { return len(r.entries) }
-func (r *degreeRanking[S]) Less(i, j int) bool { return r.compare(r.entries[i], r.entries[j]) > 0 }
-func (r *degreeRanking[S]) Swap(i, j int)      { r.entries[i], r.entries[j] = r.entries[j], r.entries[i] }
-func (r *degreeRanking[S]) Push(x any)         { r.entries = append(r.entries, x.(DegreeEntry[S])) }
-func (r *degreeRanking[S]) Pop() any {
-	last := r.entries[len(r.entries)-1]
-	r.entries = r.entries[:len(r.entries)-1]
-	return last
 }

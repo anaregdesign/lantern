@@ -236,7 +236,7 @@ func TestSnapshotInstallerSelectionReceiptWithProductionDiskSearch(t *testing.T)
 	defer cancel()
 	const namespace, key = "namespaced-v1", "data:key"
 	const prior, updated = "amaranth", "bulb"
-	settings, err := NewConfig()
+	settings, err := NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}

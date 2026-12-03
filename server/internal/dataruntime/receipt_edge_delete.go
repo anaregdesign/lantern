@@ -2,7 +2,6 @@ package dataruntime
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -16,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // receiptCoordinator is the receipt commit infrastructure. The
@@ -106,15 +106,10 @@ func edgeDeleteDigest(tail, head string, namespace ...string) [32]byte {
 	}
 	head = logical
 
-	canonical := make([]byte, 0, 1+8+len(tail)+8+len(head))
+	canonical := make([]byte, 0, receiptCanonicalScratchBytes)
 	canonical = append(canonical, byte(mutationreceipt.DeleteEdge))
-	var length [8]byte
-	binary.BigEndian.PutUint64(length[:], uint64(len(tail)))
-	canonical = append(canonical, length[:]...)
-	canonical = append(canonical, tail...)
-	binary.BigEndian.PutUint64(length[:], uint64(len(head)))
-	canonical = append(canonical, length[:]...)
-	canonical = append(canonical, head...)
+	canonical = appendReceiptCanonicalString(canonical, tail)
+	canonical = appendReceiptCanonicalString(canonical, head)
 	return mutationreceipt.IntentDigest(canonical)
 }
 
@@ -196,7 +191,7 @@ func receiptClockFloor(tx *mutationreceipt.Tx) (hlc.Timestamp, error) {
 // indeterminate WAL outcome because most return no error.
 func (c *receiptCoordinator) commitEdgeDelete(ctx context.Context, call receiptEdgeDeleteCall) (*pb.DeleteEdgesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	keys, intents, err := prepareEdgeDeleteReceiptCall(call, c.service.namespaceFormat)
 	if err != nil {
@@ -297,7 +292,7 @@ func (c *receiptCoordinator) commitReplicatedEdgeDelete(
 	pending *pendingMutation,
 ) error {
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	e, ok := pending.receipt.(*edgeDeleteReceiptEnvelope)
 	if !ok || e == nil || e.Origin != origin || e.OriginSeq != seq || e.HLC != ts {

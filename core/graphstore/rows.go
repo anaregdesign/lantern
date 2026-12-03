@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -133,57 +134,31 @@ type FloorEntry[K comparable] struct {
 	Floor Floor
 }
 
-func readRow[T any](snap *tarp.Snapshot, key []byte, decode func([]byte) (T, error)) (T, bool, error) {
-	return readChargedRow(snap, key, decode, nil)
-}
-
-func readChargedRow[T any](snap *tarp.Snapshot, key []byte, decode func([]byte) (T, error), charge func(int) error) (T, bool, error) {
-	var zero T
-	value, err := snap.Get(key)
-	absent := errors.Is(err, tarp.ErrNotFound)
-	if err != nil && !absent {
-		return zero, false, err
-	}
-	if charge != nil {
-		if chargeErr := charge(len(key) + len(value)); chargeErr != nil {
-			return zero, false, chargeErr
-		}
-	}
-	if absent {
-		return zero, false, nil
-	}
-	result, err := decode(value)
-	if err != nil {
-		return zero, false, err
-	}
-	return result, true, nil
-}
-
 func (r *Rows[K, V]) GetVertex(snap *tarp.Snapshot, gen uint64, k K) (Vertex[V], bool, error) {
-	key, err := r.vertexKey(gen, vertexFamily, k)
+	key, err := r.vertexKey(gen, rowcodec.VertexFamily, k)
 	if err != nil {
 		return Vertex[V]{}, false, err
 	}
-	return readRow(snap, key, func(data []byte) (Vertex[V], error) { return r.decodeVertex(k, data) })
+	return rowcodec.Read(snap, key, func(data []byte) (Vertex[V], error) { return r.decodeVertex(k, data) })
 }
 
 // GetVertexBytes reads a physical Vertex and its original application bytes.
 func (r *Rows[K, V]) GetVertexBytes(snap *tarp.Snapshot, gen uint64, k K) (Vertex[[]byte], bool, error) {
-	key, err := r.vertexKey(gen, vertexFamily, k)
+	key, err := r.vertexKey(gen, rowcodec.VertexFamily, k)
 	if err != nil {
 		return Vertex[[]byte]{}, false, err
 	}
-	return readRow(snap, key, func(data []byte) (Vertex[[]byte], error) {
-		expiration, stamp, err := parseMetadata(data)
+	return rowcodec.Read(snap, key, func(data []byte) (Vertex[[]byte], error) {
+		expiration, stamp, err := rowcodec.ParseMetadata(data)
 		if err != nil {
 			return Vertex[[]byte]{}, err
 		}
-		return Vertex[[]byte]{Value: data[metadataSize:], Expiration: expiration, HLC: stamp}, nil
+		return Vertex[[]byte]{Value: data[rowcodec.MetadataSize:], Expiration: expiration, HLC: stamp}, nil
 	})
 }
 
 func (r *Rows[K, V]) PutVertex(b Writer, gen uint64, k K, v Vertex[V]) error {
-	key, err := r.vertexKey(gen, vertexFamily, k)
+	key, err := r.vertexKey(gen, rowcodec.VertexFamily, k)
 	if err != nil {
 		return err
 	}
@@ -193,7 +168,7 @@ func (r *Rows[K, V]) PutVertex(b Writer, gen uint64, k K, v Vertex[V]) error {
 	}
 	// The small projection shares the entire commit (including generation
 	// switches), and can answer TTL without ever loading a Vertex payload.
-	projection, err := r.vertexKey(gen, vertexMetadataFamily, k)
+	projection, err := r.vertexKey(gen, rowcodec.VertexMetadataFamily, k)
 	if err != nil {
 		return err
 	}
@@ -202,16 +177,16 @@ func (r *Rows[K, V]) PutVertex(b Writer, gen uint64, k K, v Vertex[V]) error {
 		return err
 	}
 	b.Put(key, data)
-	b.Put(projection, data[:metadataSize])
+	b.Put(projection, data[:rowcodec.MetadataSize])
 	return nil
 }
 
 func (r *Rows[K, V]) DeleteVertex(b Writer, gen uint64, k K) error {
-	key, err := r.vertexKey(gen, vertexFamily, k)
+	key, err := r.vertexKey(gen, rowcodec.VertexFamily, k)
 	if err != nil {
 		return err
 	}
-	projection, err := r.vertexKey(gen, vertexMetadataFamily, k)
+	projection, err := r.vertexKey(gen, rowcodec.VertexMetadataFamily, k)
 	if err != nil {
 		return err
 	}
@@ -225,11 +200,11 @@ func (r *Rows[K, V]) DeleteVertex(b Writer, gen uint64, k K) error {
 }
 
 func (r *Rows[K, V]) GetEdge(snap *tarp.Snapshot, gen uint64, k EdgeKey[K]) (Edge, bool, error) {
-	key, err := r.edgeKey(gen, edgeFamily, k)
+	key, err := r.edgeKey(gen, rowcodec.EdgeFamily, k)
 	if err != nil {
 		return Edge{}, false, err
 	}
-	return readRow(snap, key, decodeEdge)
+	return rowcodec.Read(snap, key, decodeEdge)
 }
 
 // VerifyNoEdgeRows proves complete absence of the bucket, including the
@@ -246,7 +221,7 @@ func (r *Rows[K, V]) VerifyNoEdgeRows(ctx context.Context, snap *tarp.Snapshot, 
 			return err
 		}
 	}
-	for _, family := range [...]byte{sourceFamily, sourceOrderFamily} {
+	for _, family := range [...]byte{rowcodec.SourceFamily, rowcodec.SourceOrderFamily} {
 		prefix, err := r.edgeKey(gen, family, key)
 		if err != nil {
 			return err
@@ -275,7 +250,7 @@ func (r *Rows[K, V]) PutEdge(b Writer, gen uint64, k EdgeKey[K], e Edge) error {
 // UpdateEdge replaces an existing Edge header without changing its incoming
 // key. Use PutEdge when there may be no previously committed header.
 func (r *Rows[K, V]) UpdateEdge(b Writer, gen uint64, k EdgeKey[K], e Edge) error {
-	key, err := r.edgeKey(gen, edgeFamily, k)
+	key, err := r.edgeKey(gen, rowcodec.EdgeFamily, k)
 	if err != nil {
 		return err
 	}
@@ -304,8 +279,8 @@ func (id SourceID) decode(data []byte) (Source, error) {
 	return s, err
 }
 
-func decodeSourceRow(row tarp.Entry) (sourceTuple, SourceEntry, error) {
-	tuple, err := sourceTupleCodec.Decode(row.Key)
+func decodeSourceRow(row tarp.Entry) (rowcodec.SourceTuple, SourceEntry, error) {
+	tuple, err := rowcodec.SourceTupleCodec.Decode(row.Key)
 	if err != nil {
 		return tuple, SourceEntry{}, fmt.Errorf("%w: decode source key: %w", ErrInvalidRow, err)
 	}
@@ -319,11 +294,11 @@ func decodeSourceRow(row tarp.Entry) (sourceTuple, SourceEntry, error) {
 
 // GetSource reads one reset, local or replicated source by its exact identity.
 func (r *Rows[K, V]) GetSource(snap *tarp.Snapshot, gen uint64, k EdgeKey[K], id SourceID) (Source, bool, error) {
-	key, err := r.sourceKey(gen, sourceFamily, k, id)
+	key, err := r.sourceKey(gen, rowcodec.SourceFamily, k, id)
 	if err != nil {
 		return Source{}, false, err
 	}
-	return readRow(snap, key, id.decode)
+	return rowcodec.Read(snap, key, id.decode)
 }
 
 // PutSource writes a canonical row without a derived
@@ -332,7 +307,7 @@ func (r *Rows[K, V]) PutSource(b Writer, gen uint64, k EdgeKey[K], id SourceID, 
 	if s.DerivedAggregate && !id.IsReset() {
 		return fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
 	}
-	key, err := r.sourceKey(gen, sourceFamily, k, id)
+	key, err := r.sourceKey(gen, rowcodec.SourceFamily, k, id)
 	if err != nil {
 		return err
 	}
@@ -343,7 +318,7 @@ func (r *Rows[K, V]) PutSource(b Writer, gen uint64, k EdgeKey[K], id SourceID, 
 // DeleteSource removes an identity from an uncertified generation. Use
 // ReplaceSource with the previous value when the order projection exists.
 func (r *Rows[K, V]) DeleteSource(b Writer, gen uint64, k EdgeKey[K], id SourceID) error {
-	key, err := r.sourceKey(gen, sourceFamily, k, id)
+	key, err := r.sourceKey(gen, rowcodec.SourceFamily, k, id)
 	if err != nil {
 		return err
 	}

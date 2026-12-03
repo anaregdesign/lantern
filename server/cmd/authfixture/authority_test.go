@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"github.com/anaregdesign/lantern/server/provider"
@@ -85,7 +86,7 @@ func TestLocalFixtureCreatesOwnedHomogeneousWorkloadConfig(t *testing.T) {
 						}
 					}
 					if mode == "oidc" {
-						current, err := provider.LoadSecurityConfig()
+						current, err := provider.LoadSecurityConfig(commandenv.Capture())
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -93,7 +94,7 @@ func TestLocalFixtureCreatesOwnedHomogeneousWorkloadConfig(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					config, err := provider.NewConfig()
+					config, err := provider.NewConfig(commandenv.Capture())
 					if err != nil {
 						t.Fatal(err)
 					}

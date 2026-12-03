@@ -3,9 +3,9 @@
 package security
 
 import (
-	"errors"
-	"io"
-	"os"
+	"runtime"
+
+	"github.com/anaregdesign/lantern/server/internal/security/internal/nativetime"
 )
 
 // Only the private production composition calls this factory. The configured
@@ -30,7 +30,7 @@ func newNativeAuthorityTimeOwnerFrom(factory func() (*authorityTimeProducer, err
 }
 
 func newNativeAuthorityTimeProducer() (*authorityTimeProducer, error) {
-	return newNativeAuthorityTimeProducerFrom(readAuthorityTimeFile, newNativeAuthorityTimeSampler)
+	return newNativeAuthorityTimeProducerFrom(nativetime.ReadFile, newNativeAuthorityTimeSampler)
 }
 
 func newNativeAuthorityTimeProducerFrom(read func(string, int64) ([]byte, error), sampler func() (func() (authorityTimeStamp, error), error)) (*authorityTimeProducer, error) {
@@ -49,20 +49,19 @@ func newNativeAuthorityTimeProducerFrom(read func(string, int64) ([]byte, error)
 	return &authorityTimeProducer{source: source, sample: sample}, nil
 }
 
-func readAuthorityTimeFile(path string, limit int64) (raw []byte, err error) {
-	f, err := os.Open(path)
+func newNativeAuthorityTimeSampler() (func() (authorityTimeStamp, error), error) {
+	if runtime.GOOS == "darwin" && runtime.GOARCH != "arm64" {
+		return nil, errAuthorityTime
+	}
+	return adaptNativeAuthorityTimeSampler(nativetime.NewSampler())
+}
+
+func adaptNativeAuthorityTimeSampler(sample func() (nativetime.Sample, error), err error) (func() (authorityTimeStamp, error), error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
-			raw = nil
-			err = errors.Join(err, errAuthorityTime)
-		}
-	}()
-	raw, err = io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || len(raw) == 0 || int64(len(raw)) > limit {
-		return nil, errAuthorityTime
-	}
-	return raw, nil
+	return func() (authorityTimeStamp, error) {
+		stamp, err := sample()
+		return authorityTimeStamp{boot: stamp.Boot, process: stamp.Process, nanos: stamp.Nanos}, err
+	}, nil
 }

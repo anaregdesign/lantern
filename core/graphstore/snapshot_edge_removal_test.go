@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -80,9 +82,9 @@ func TestCompareSnapshotEdgeRemoval(t *testing.T) {
 			return rows.PutVertex(w, gen, untouched.Tail, Vertex[string]{Value: "changed"})
 		}},
 		{name: "wrong degree", floor: tombstone, change: func(gen uint64, w Writer) error {
-			key, err := rows.vertexKey(gen, topologyFamily, removed.Head)
+			key, err := rows.vertexKey(gen, rowcodec.TopologyFamily, removed.Head)
 			if err == nil {
-				w.Put(key, encodeTopologyCounts(2, 0))
+				w.Put(key, topology.EncodeCounts(2, 0))
 			}
 			return err
 		}},

@@ -67,16 +67,16 @@ type LLMConfig struct {
 
 func loadLLMConfig(reader *envconfig.Reader) LLMConfig {
 	return LLMConfig{
-		Provider:              reader.String("LANTERN_LLM_PROVIDER", LLMDisabled),
-		Model:                 reader.String("LANTERN_LLM_MODEL", ""),
-		APIKey:                reader.String("LANTERN_LLM_API_KEY", ""),
-		BaseURL:               reader.String("LANTERN_LLM_BASE_URL", ""),
-		MaxTokens:             reader.Int("LANTERN_LLM_MAX_TOKENS", 0),
-		Auth:                  reader.String("LANTERN_LLM_AUTH", LLMAuthAPIKey),
-		AzureTenantID:         reader.String("LANTERN_LLM_AZURE_TENANT_ID", ""),
-		AzureClientID:         reader.String("LANTERN_LLM_AZURE_CLIENT_ID", ""),
-		AzureClientSecret:     reader.String("LANTERN_LLM_AZURE_CLIENT_SECRET", ""),
-		GoogleCredentialsFile: reader.String("LANTERN_LLM_GOOGLE_CREDENTIALS_FILE", ""),
+		Provider:              envconfig.LLMProvider.Read(reader),
+		Model:                 envconfig.LLMModel.Read(reader),
+		APIKey:                envconfig.LLMAPIKey.Read(reader),
+		BaseURL:               envconfig.LLMBaseURL.Read(reader),
+		MaxTokens:             envconfig.LLMMaxTokens.Read(reader),
+		Auth:                  envconfig.LLMAuth.Read(reader),
+		AzureTenantID:         envconfig.LLMAzureTenantID.Read(reader),
+		AzureClientID:         envconfig.LLMAzureClientID.Read(reader),
+		AzureClientSecret:     envconfig.LLMAzureClientSecret.Read(reader),
+		GoogleCredentialsFile: envconfig.LLMGoogleCredentialsFile.Read(reader),
 	}
 }
 

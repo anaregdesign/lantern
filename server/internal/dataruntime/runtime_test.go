@@ -20,6 +20,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -200,7 +201,7 @@ func TestServingRuntimeCertificationRejectsRetainedOversizedFrame(t *testing.T) 
 
 	ts := clock.Now()
 	mutation := &pb.Mutation{
-		Seq: 1, Origin: ts.NodeID[:], Hlc: hlcToProto(ts),
+		Seq: 1, Origin: ts.NodeID[:], Hlc: prototime.EncodeHLC(ts),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{
 			PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
 				Key:   "retained",
@@ -799,7 +800,7 @@ func TestServingRuntimeDurablePersistsGenericRemoteClockFloor(t *testing.T) {
 	}
 	mutation := func(seq uint64, stamp hlc.Timestamp, op *pb.MutationOp) *pb.Mutation {
 		return &pb.Mutation{
-			Seq: seq, Origin: origin[:], Hlc: hlcToProto(stamp), Op: op,
+			Seq: seq, Origin: origin[:], Hlc: prototime.EncodeHLC(stamp), Op: op,
 		}
 	}
 

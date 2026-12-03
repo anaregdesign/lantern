@@ -66,7 +66,7 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 	t.Run("OutByCount", func(t *testing.T) {
 		c := newDegreeGraph(t)
 		got := c.TopVerticesByDegree("n:", 2, DegreeOut, false)
-		if want := []string{"n:a", "n:b"}; !equalSlices(degreeKeys(got), want) {
+		if want := []string{"n:a", "n:b"}; !slices.Equal(degreeKeys(got), want) {
 			t.Fatalf("keys = %v, want %v", degreeKeys(got), want)
 		}
 		if got[0].Degree != 3 || got[0].WeightedDegree != 7 {
@@ -80,7 +80,7 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 	t.Run("OutByWeight", func(t *testing.T) {
 		c := newDegreeGraph(t)
 		got := c.TopVerticesByDegree("n:", 2, DegreeOut, true)
-		if want := []string{"n:a", "n:b"}; !equalSlices(degreeKeys(got), want) {
+		if want := []string{"n:a", "n:b"}; !slices.Equal(degreeKeys(got), want) {
 			t.Fatalf("keys = %v, want %v", degreeKeys(got), want)
 		}
 		if got[0].WeightedDegree != 7 {
@@ -110,7 +110,7 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 	t.Run("BothByCount", func(t *testing.T) {
 		c := newDegreeGraph(t)
 		got := c.TopVerticesByDegree("n:", 3, DegreeBoth, false)
-		if want := []string{"n:a", "n:c", "n:b"}; !equalSlices(degreeKeys(got), want) {
+		if want := []string{"n:a", "n:c", "n:b"}; !slices.Equal(degreeKeys(got), want) {
 			t.Fatalf("keys = %v, want %v", degreeKeys(got), want)
 		}
 		if got[0].Degree != 4 || got[1].Degree != 3 || got[2].Degree != 2 {
@@ -121,7 +121,7 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 	t.Run("BothByWeight", func(t *testing.T) {
 		c := newDegreeGraph(t)
 		got := c.TopVerticesByDegree("n:", 2, DegreeBoth, true)
-		if want := []string{"n:c", "n:a"}; !equalSlices(degreeKeys(got), want) {
+		if want := []string{"n:c", "n:a"}; !slices.Equal(degreeKeys(got), want) {
 			t.Fatalf("keys = %v, want %v", degreeKeys(got), want)
 		}
 		if got[0].WeightedDegree != 11 || got[1].WeightedDegree != 8 {
@@ -142,7 +142,7 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 		if len(got) != 4 {
 			t.Fatalf("k=4 returned %d entries, want 4", len(got))
 		}
-		if want := []string{"n:a", "n:b", "n:c", "n:d"}; !equalSlices(degreeKeys(got), want) {
+		if want := []string{"n:a", "n:b", "n:c", "n:d"}; !slices.Equal(degreeKeys(got), want) {
 			t.Errorf("keys = %v, want %v", degreeKeys(got), want)
 		}
 		if got[2].Degree != 0 || got[3].Degree != 0 {
@@ -192,29 +192,6 @@ func TestGraphCache_DegreeTieUsesOriginalKeyBytes(t *testing.T) {
 	got := c.TopVerticesByDegree("v:", 2, DegreeOut, true)
 	if len(got) != 2 || got[0].Key != "v:a" || got[1].Key != "v:a\x00" {
 		t.Fatalf("tied keys = %#v", got)
-	}
-}
-
-func TestDegreeRankingNumericBoundaries(t *testing.T) {
-	// Counts above 2^53 have distinct integer ranks even when they round to
-	// the same float64. Recovered non-finite weights also have a stable order.
-	candidates := []DegreeEntry[string]{
-		{Key: "b", Degree: 1<<53 + 1, WeightedDegree: math.NaN()},
-		{Key: "c", Degree: 1 << 53, WeightedDegree: math.Inf(-1)},
-		{Key: "a", Degree: 1 << 53, WeightedDegree: math.NaN()},
-		{Key: "d", Degree: 0, WeightedDegree: math.Inf(1)},
-	}
-	for _, tc := range []struct {
-		weighted bool
-		want     []string
-	}{{false, []string{"b", "a", "c"}}, {true, []string{"d", "c", "a"}}} {
-		ranking := degreeRanking[string]{limit: 3, weighted: tc.weighted, keyBytes: func(key string) string { return key }}
-		for _, entry := range candidates {
-			ranking.add(entry)
-		}
-		if got := degreeKeys(ranking.sorted()); !slices.Equal(got, tc.want) {
-			t.Errorf("weighted=%t: keys = %v, want %v", tc.weighted, got, tc.want)
-		}
 	}
 }
 
@@ -513,14 +490,14 @@ func TestDegreeCanonicalFoldMatchesStored(t *testing.T) {
 		if dir == DegreeBoth {
 			count = 6
 		}
-		return []DegreeEntry[string]{{"rank:finite1:a", count, 1}, {"rank:finite1:b", count, 1}}
+		return []DegreeEntry[string]{{Key: "rank:finite1:a", Degree: count, WeightedDegree: 1}, {Key: "rank:finite1:b", Degree: count, WeightedDegree: 1}}
 	})
 	check("stored rounding and expiry", "rank:finite2:", 1, scope, func(dir DegreeDirection, _ bool) []DegreeEntry[string] {
 		count := uint64(4)
 		if dir == DegreeBoth {
 			count = 8
 		}
-		return []DegreeEntry[string]{{four, count, 10}}
+		return []DegreeEntry[string]{{Key: four, Degree: count, WeightedDegree: 10}}
 	})
 	check("out before in", "rank:both:", 1, nil, func(dir DegreeDirection, _ bool) []DegreeEntry[string] {
 		entry := DegreeEntry[string]{Key: "rank:both:a", Degree: 3, WeightedDegree: 1}
@@ -534,9 +511,9 @@ func TestDegreeCanonicalFoldMatchesStored(t *testing.T) {
 	})
 	check("self-loop", "rank:self:", 1, nil, func(dir DegreeDirection, _ bool) []DegreeEntry[string] {
 		if dir == DegreeBoth {
-			return []DegreeEntry[string]{{"rank:self:a", 2, 12}}
+			return []DegreeEntry[string]{{Key: "rank:self:a", Degree: 2, WeightedDegree: 12}}
 		}
-		return []DegreeEntry[string]{{"rank:self:a", 1, 6}}
+		return []DegreeEntry[string]{{Key: "rank:self:a", Degree: 1, WeightedDegree: 6}}
 	})
 	check("scope filters both endpoints", "rank:private:", 1, scope, func(DegreeDirection, bool) []DegreeEntry[string] {
 		return []DegreeEntry[string]{{Key: "rank:private:a"}}
@@ -566,9 +543,9 @@ func TestDegreeCanonicalFoldMatchesStored(t *testing.T) {
 		if dir == DegreeBoth {
 			count = 2
 		}
-		positive := DegreeEntry[string]{"rank:nonfinite:positive", count, math.Inf(1)}
-		negative := DegreeEntry[string]{"rank:nonfinite:negative", count, math.Inf(-1)}
-		nan := DegreeEntry[string]{"rank:nonfinite:nan", 2 * count, math.NaN()}
+		positive := DegreeEntry[string]{Key: "rank:nonfinite:positive", Degree: count, WeightedDegree: math.Inf(1)}
+		negative := DegreeEntry[string]{Key: "rank:nonfinite:negative", Degree: count, WeightedDegree: math.Inf(-1)}
+		nan := DegreeEntry[string]{Key: "rank:nonfinite:nan", Degree: 2 * count, WeightedDegree: math.NaN()}
 		zero := DegreeEntry[string]{Key: "rank:nonfinite:zero"}
 		if weighted {
 			return []DegreeEntry[string]{positive, zero, negative, nan}

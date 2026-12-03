@@ -977,7 +977,7 @@ func BenchmarkAuthorizationSearchCosts(b *testing.B) {
 				c.PutVertex(fmt.Sprintf("visible:%06d", i), text)
 				c.PutVertex(fmt.Sprintf("hidden:%06d", i), text)
 			}
-			ranges := []KeyRange{{"visible:", "visible;"}}
+			ranges := []KeyRange{{Lower: "visible:", Upper: "visible;"}}
 			view, _ := NewQueryView(ranges, ranges)
 			for _, query := range []string{"needle", "background"} {
 				for _, restricted := range []bool{false, true} {
@@ -1035,7 +1035,7 @@ func BenchmarkAuthorizationSearchWorkloads(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
-				ranges := []KeyRange{{"visible:", "visible;"}}
+				ranges := []KeyRange{{Lower: "visible:", Upper: "visible;"}}
 				view, _ := NewQueryView(ranges, ranges)
 				ctx := context.Background()
 				if constrained {

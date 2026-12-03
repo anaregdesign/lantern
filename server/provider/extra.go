@@ -15,10 +15,10 @@ import (
 	"connectrpc.com/connect"
 	"golang.org/x/time/rate"
 
+	coregraph "github.com/anaregdesign/lantern/core/graph"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/config"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
-	"github.com/anaregdesign/lantern/server/internal/edgeweight"
 )
 
 // ---------------------------------------------------------------------------
@@ -231,7 +231,7 @@ func (v *ValidationInterceptor) validateEdges(edges []*pb.Edge) error {
 		if err := v.checkKey(fmt.Sprintf("edges[%d].head", i), e.GetHead()); err != nil {
 			return err
 		}
-		if !edgeweight.IsFiniteSource(e.GetWeight()) {
+		if !coregraph.IsFiniteEdgeSourceWeight(e.GetWeight()) {
 			return v.reject("bad_weight", "edges[%d].weight must be finite, got %v", i, e.GetWeight())
 		}
 	}

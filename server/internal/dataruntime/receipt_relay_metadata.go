@@ -8,6 +8,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
 type receiptWALEnvelopeMetadata struct {
@@ -31,7 +32,7 @@ type admittedGraphHeader struct {
 }
 
 func (h admittedGraphHeader) mutation(op *pb.MutationOp) *pb.Mutation {
-	return &pb.Mutation{NamespaceFormat: h.NamespaceFormat, Origin: h.Origin[:], Seq: h.OriginSeq, Hlc: hlcToProto(h.HLC), Op: op}
+	return &pb.Mutation{NamespaceFormat: h.NamespaceFormat, Origin: h.Origin[:], Seq: h.OriginSeq, Hlc: prototime.EncodeHLC(h.HLC), Op: op}
 }
 
 func receiptWALEnvelopeInfo(op mutationlog.MutationOp) (receiptWALEnvelopeMetadata, bool) {

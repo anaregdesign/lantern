@@ -25,8 +25,10 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
@@ -160,7 +162,7 @@ func testTarpGraphSnapshotReusesVertexDescriptors(t *testing.T, withEdge bool) {
 	newer := hlcFromProto(frames[0].GetHeader().GetCutoffHlc())
 	newer.NodeID = thirdID
 	newer.Logical++
-	mutation := &pb.Mutation{Origin: thirdID[:], Seq: 1, Hlc: hlcToProto(newer), Op: &pb.MutationOp{
+	mutation := &pb.Mutation{Origin: thirdID[:], Seq: 1, Hlc: prototime.EncodeHLC(newer), Op: &pb.MutationOp{
 		Op: &pb.MutationOp_PutVertex{PutVertex: put("tail", "later receiver value")},
 	}}
 	for _, executor := range []*Executor{receiver, oracleReceiver} {
@@ -568,14 +570,14 @@ func TestTarpDerivedAggregateSnapshotRetainsExactWireAndRows(t *testing.T) {
 	}
 	deadline := time.Now().Add(time.Hour)
 	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
-	cut := replicationSnapshotCut{
-		cutoffPerOrigin: map[string]uint64{hex.EncodeToString(upstream[:]): 1},
-		cutoffHLC:       hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: upstream},
-		cutoffLocalSeq:  1,
+	cut := snapshotgraph.DetachedCut{
+		CutoffPerOrigin: map[string]uint64{hex.EncodeToString(upstream[:]): 1},
+		CutoffHLC:       hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: upstream},
+		CutoffLocalSeq:  1,
 	}
 	weights := map[string]uint32{"plus": 0x7f800000, "minus": 0xff800000, "nan": 0x7fc12345}
 	for _, tail := range []string{"minus", "nan", "plus"} {
-		cut.graph.Edges = append(cut.graph.Edges, graphcache.SnapshotEdge[string]{Tail: tail, Head: "head",
+		cut.Graph.Edges = append(cut.Graph.Edges, graphcache.SnapshotEdge[string]{Tail: tail, Head: "head",
 			Contributions: []graphcache.SnapshotContribution{{
 				Weight: math.Float32frombits(weights[tail]), Expiration: deadline, DerivedAggregate: true,
 			}},
@@ -590,7 +592,7 @@ func TestTarpDerivedAggregateSnapshotRetainsExactWireAndRows(t *testing.T) {
 	}
 	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
 	seed := new(snapshotFrameSink)
-	if err := sendSnapshotFrames(ctx, cut, format, seed); err != nil {
+	if err := snapshotgraph.SendDetached(ctx, cut, format, seed.Send); err != nil {
 		t.Fatal(err)
 	}
 	legacy := replication.NewGraphOnlySnapshotInstaller(producer, source.graph, spool)
@@ -1205,11 +1207,11 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	rawSnapshot := func(origin hlc.NodeID, seq uint64, cutoff hlc.Timestamp) *snapshotFrameSink {
 		t.Helper()
 		sink := new(snapshotFrameSink)
-		cut := replicationSnapshotCut{
-			cutoffPerOrigin: map[string]uint64{hex.EncodeToString(origin[:]): seq}, cutoffHLC: cutoff, cutoffLocalSeq: 1,
-			graph: graphcache.GraphSnapshot[string, *pb.Vertex]{Vertices: []graphcache.SnapshotVertex[string, *pb.Vertex]{vertex}},
+		cut := snapshotgraph.DetachedCut{
+			CutoffPerOrigin: map[string]uint64{hex.EncodeToString(origin[:]): seq}, CutoffHLC: cutoff, CutoffLocalSeq: 1,
+			Graph: graphcache.GraphSnapshot[string, *pb.Vertex]{Vertices: []graphcache.SnapshotVertex[string, *pb.Vertex]{vertex}},
 		}
-		if err := sendSnapshotFrames(ctx, cut, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, sink); err != nil {
+		if err := snapshotgraph.SendDetached(ctx, cut, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, sink.Send); err != nil {
 			t.Fatal(err)
 		}
 		return sink
@@ -3403,7 +3405,7 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 				t.Helper()
 				node := source.HLC.NodeID
 				mutation := &pb.Mutation{
-					NamespaceFormat: namespace, Origin: node[:], Seq: seq, Hlc: hlcToProto(source.HLC),
+					NamespaceFormat: namespace, Origin: node[:], Seq: seq, Hlc: prototime.EncodeHLC(source.HLC),
 					Op: &pb.MutationOp{NoEndpointCreation: tc.protected, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
 						Edge: &pb.Edge{Tail: edge.Tail, Head: edge.Head, Weight: source.Weight}, ContribId: source.ContribID[:],
 					}}},
@@ -3750,7 +3752,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 					edge.Expiration = timestamppb.New(source.Expiration)
 				}
 				mutation := &pb.Mutation{
-					NamespaceFormat: namespace, Origin: origin[:], Seq: seq, Hlc: hlcToProto(source.HLC),
+					NamespaceFormat: namespace, Origin: origin[:], Seq: seq, Hlc: prototime.EncodeHLC(source.HLC),
 					Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: edge}}},
 				}
 				if err := executor.ApplyMutation(ctx, mutation); err != nil {
@@ -3837,7 +3839,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				t.Fatalf("sender did not seal the Reset's implicit causal barrier: %v", barrier)
 			}
 			wire := edge.GetContributions()[0]
-			if !contribIDFromBytes(wire.GetContribId()).IsZero() || hlcFromProto(wire.GetHlc()) != after.HLC ||
+			if !graphcache.ContribIDFromBytes(wire.GetContribId()).IsZero() || hlcFromProto(wire.GetHlc()) != after.HLC ||
 				math.Float32bits(wire.GetWeight()) != math.Float32bits(after.Weight) {
 				t.Fatalf("wrong protected Reset wire identity: %v", wire)
 			}
@@ -4475,7 +4477,7 @@ func TestTarpSparseGraphOnlySnapshotReusesPermanentPayloads(t *testing.T) {
 			apply := func(runtime *ServingRuntime, seq uint64, vertices ...*pb.Vertex) {
 				t.Helper()
 				stamp := hlc.Timestamp{WallNs: at.UnixNano() + int64(seq), NodeID: origin}
-				mutation := &pb.Mutation{Origin: origin[:], Seq: seq, Hlc: hlcToProto(stamp),
+				mutation := &pb.Mutation{Origin: origin[:], Seq: seq, Hlc: prototime.EncodeHLC(stamp),
 					Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}}}
 				if err := runtime.Executor().ApplyMutation(ctx, mutation); err != nil {
 					t.Fatal(err)
