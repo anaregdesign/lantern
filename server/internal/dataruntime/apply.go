@@ -114,26 +114,10 @@ func (s *Executor) ApplyMutation(ctx context.Context, m *pb.Mutation) (applyErr 
 	if err := s.validateReplicationFrame(frameOp); err != nil {
 		return err
 	}
-	if receiptEnvelope == nil && s.ledger != nil {
-		if err := s.validateDurableGraphMutationPreflight(m); err != nil {
-			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication durable preflight: %w", err))
-		}
-	} else if receiptEnvelope == nil {
-		if err := validateSyntheticAddMutationBounds(m); err != nil {
-			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
-		}
-		if _, err := s.validateIncomingTombstoneExpiration(m); err != nil {
-			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
-		}
-		if err := validateGraphEffectPublicationShape(m); err != nil {
-			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication publication shape: %w", err))
-		}
-	}
 	if receiptEnvelope == nil {
-		effect, err := maximalGraphEffectPublication(m)
+		effect, err := s.checkIncomingGraphPublicationShape(m)
 		if err != nil {
-			return connect.NewError(connect.CodeInvalidArgument,
-				fmt.Errorf("replication publication shape: %w", err))
+			return connect.NewError(connect.CodeInvalidArgument, err)
 		}
 		if err := s.validateReplicationFrame(effect); err != nil {
 			return err
@@ -155,6 +139,27 @@ func (s *Executor) ApplyMutation(ctx context.Context, m *pb.Mutation) (applyErr 
 	result, err := s.publishRemoteMutation(ctx, m, receiptEnvelope)
 	observation.afterPublish(result, s.pendingCount, err)
 	return err
+}
+
+func (s *Executor) checkIncomingGraphPublicationShape(m *pb.Mutation) (mutationlog.MutationOp, error) {
+	if s.ledger != nil {
+		effect, err := s.checkDurableGraphMutationPreflight(m)
+		if err != nil {
+			return nil, fmt.Errorf("replication durable preflight: %w", err)
+		}
+		return effect, nil
+	}
+	if err := validateSyntheticAddMutationBounds(m); err != nil {
+		return nil, fmt.Errorf("replication: %w", err)
+	}
+	if _, err := s.validateIncomingTombstoneExpiration(m); err != nil {
+		return nil, fmt.Errorf("replication: %w", err)
+	}
+	effect, err := checkGraphEffectPublicationShape(m)
+	if err != nil {
+		return nil, fmt.Errorf("replication publication shape: %w", err)
+	}
+	return effect, nil
 }
 
 func validateMutationEdgeSourceWeights(op *pb.MutationOp) error {

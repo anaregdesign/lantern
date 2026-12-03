@@ -135,6 +135,12 @@ Dense durable Receipt archive capture borrows one certified pin for Graph,
 Receipt and Origin rows. Its Graph frames include retained Edge floors and
 the barriers derived from expired Put rows.
 
+For queued peer Receipt delivery, the typed envelope owns the original intent
+and the queue keeps its admitted HLC. A definite WAL rejection can retain the
+receiver's original publication evidence through retry. Ordinary Graph
+publication preflight borrows one candidate for both the WAL and peer frame
+checks. The actual accepted effects come from the Graph application.
+
 Fresh disk Search certifies its Graph and derived index pins under
 the shared publication gate, then ranks once and detaches full Vertices while
 holding the Snapshot-read latch. It releases the disk reader before rechecking
