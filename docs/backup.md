@@ -40,8 +40,10 @@ require a private recovery point and a compatible binary.
 
 Receipt-enabled Tarp directories use the `LNRC3` ledger manifest. It binds the
 active Receipt deadline index alongside group and contribution bindings and
-the original logical byte count. Restart verifies the primary rows and indexes
-before serving. The current binary rejects older Receipt manifests. Keep a
+the original logical byte count. Reverse postings retain the original Receipt
+ID so expiry and later reuse of a binding can be verified independently.
+Restart verifies the primary rows and indexes before serving. The current
+binary rejects older Receipt manifests. Keep a
 verified physical recovery point and its matching binary for rollback. To
 move state between compatible graph versions, serve the old directory with
 its original binary and transfer a complete private Receipt Snapshot through

@@ -215,7 +215,7 @@ func (t *tarpReceiptTable) scanCertified(ctx context.Context, visit func(mutatio
 		return mutationreceipt.ErrCapacity
 	}
 	indexes := tarpReceiptIndexVerifier{
-		tarpReceiptAdmission: tarpReceiptAdmission{t.gen, t.snap},
+		tarpReceiptAdmission: tarpReceiptAdmission{gen: t.gen, snap: t.snap, policy: policy, highWater: t.cut.highWater},
 		positionLimit:        t.cut.count,
 	}
 	if _, err := t.scanAt(ctx, t.cut.highWater, indexes.check, visit); err != nil {

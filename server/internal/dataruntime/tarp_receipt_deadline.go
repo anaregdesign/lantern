@@ -222,12 +222,12 @@ func stageTarpActiveReceipts(ctx context.Context, target *graphstore.Generation,
 	if err := projection.Flush(); err != nil {
 		return empty, err
 	}
-	if err := stageTarpReceiptGroups(ctx, target, cut.count); err != nil {
+	if err := stageTarpReceiptGroups(ctx, target, cut.highWater, cut.count); err != nil {
 		return empty, err
 	}
 	return target.SealServiceRows(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		indexes := tarpReceiptIndexVerifier{
-			tarpReceiptAdmission: tarpReceiptAdmission{gen: staged.ID(), snap: active.Snapshot},
+			tarpReceiptAdmission: tarpReceiptAdmission{gen: staged.ID(), snap: active.Snapshot, policy: policy, highWater: cut.highWater},
 			positionLimit:        cut.count,
 		}
 		if err := verifyTarpReceiptDeadlines(ctx, staged.ID(), active.Snapshot, policy, *cut, indexes.check); err != nil {

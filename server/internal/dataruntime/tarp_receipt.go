@@ -276,7 +276,10 @@ func (r *tarpRelay) stageReceipts(gen uint64, snap *tarp.Snapshot, b graphstore.
 	if cut.epoch != meta.epoch || cut.policy != meta.policy {
 		return errors.New("Tarp receipt epoch or policy mismatch")
 	}
-	indexes := tarpReceiptIndexChanges{tarpReceiptAdmission: tarpReceiptAdmission{gen, snap}, writer: b}
+	indexes := tarpReceiptIndexChanges{
+		tarpReceiptAdmission: tarpReceiptAdmission{gen: gen, snap: snap, policy: *r.receiptPolicy, highWater: cut.highWater},
+		writer:               b,
+	}
 	prior := cut.deadlineWitness()
 	var effects []receiptdeadline.Effect
 	for _, receipt := range meta.receipts {
@@ -342,7 +345,10 @@ func (r *tarpRelay) advanceReceiptClock(ms int64) error {
 			prior := cut.deadlineWitness()
 			lo, hi := tarp.PrefixRange(tarpServiceKey(gen, tarpReceiptRow))
 			var effects []receiptdeadline.Effect
-			indexes := tarpReceiptIndexChanges{tarpReceiptAdmission: tarpReceiptAdmission{gen, snap}, writer: b}
+			indexes := tarpReceiptIndexChanges{
+				tarpReceiptAdmission: tarpReceiptAdmission{gen: gen, snap: snap, policy: *r.receiptPolicy, highWater: cut.highWater},
+				writer:               b,
+			}
 			for row, e := range snap.ScanRange(context.Background(), lo, hi) {
 				if e != nil {
 					return e
@@ -357,9 +363,6 @@ func (r *tarpRelay) advanceReceiptClock(ms int64) error {
 				if len(effects) == 256 {
 					more = true
 					break
-				}
-				if err := mutationreceipt.ValidateStoredActiveReceiptRow(*r.receiptPolicy, cut.highWater, rec); err != nil {
-					return err
 				}
 				cost := rec.LogicalBytes()
 				if cut.count == 0 || cut.bytes < cost {
