@@ -92,7 +92,7 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 		t.Fatal("a lower Add bypassed the unrelated retained barrier")
 	}
 	now = first
-	prepare := func() (*graphstore.Generation, *WholeStateInstall[string, string]) {
+	prepare := func() (*graphstore.Generation, *SelectedStorageRebuild[string, string]) {
 		t.Helper()
 		target, err := db.BeginGeneration()
 		if err != nil {
@@ -119,8 +119,8 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	}
 	target, stage := prepare()
 	refused := errors.New("definite selector refusal")
-	if err := target.Publish(ctx, func(uint64, uint64, *tarp.Snapshot) error { return refused }); !errors.Is(err, refused) {
-		t.Fatalf("first selection = %v", err)
+	if view, selected, err := target.PublishAndPinSealedGraph(ctx, func(uint64, uint64, *tarp.Snapshot) error { return refused }); view != nil || selected || !errors.Is(err, refused) {
+		t.Fatalf("first selection = %v/%t/%v", view, selected, err)
 	}
 	stage.Abort()
 	target.Abort()
@@ -139,11 +139,13 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	}
 	target, stage = prepare()
 	expected = graph.AppliedTombstoneWitnesses()
-	published, err = target.PublishWithTombstoneWitnesses(ctx, nil, expected)
-	if err != nil {
+	view, published, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, nil, expected)
+	if err != nil || !selected {
+		t.Fatalf("dense replay selector = %t/%v", selected, err)
+	}
+	if err := stage.CompletePinned(ctx, view, nil); err != nil {
 		t.Fatal(err)
 	}
-	stage.CommitStorageGeneration()
 	if err := graph.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
 		t.Fatal(err)
 	}

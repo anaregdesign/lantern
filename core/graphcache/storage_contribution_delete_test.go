@@ -222,11 +222,13 @@ func TestContributionRetirementOutlivesPointWALUntilSelectionOrExpiry(t *testing
 				}
 				defer stage.Abort()
 				expected = graph.AppliedTombstoneWitnesses()
-				published, err = target.PublishWithTombstoneWitnesses(ctx, nil, expected)
-				if err != nil {
+				view, published, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, nil, expected)
+				if err != nil || !selected {
+					t.Fatalf("dense replay selector = %t/%v", selected, err)
+				}
+				if err := stage.CompletePinned(ctx, view, nil); err != nil {
 					t.Fatal(err)
 				}
-				stage.CommitStorageGeneration()
 				if err := graph.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
 					t.Fatal(err)
 				}
