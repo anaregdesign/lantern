@@ -73,6 +73,17 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		}
 		settledEdge = c.storage.edgeFloors.Load()
 	}
+	replayFloors := c.hasEdgeFloorReplayLocked()
+	if replayFloors {
+		census, err := view.EdgeFloorCensus(ctx)
+		if err != nil {
+			return false, err
+		}
+		matched, err := matchReplayEdgeFloors(ctx, rows.Recovery(view.Rows()), c.storage.edgeFloorReplay, census, time.Time{})
+		if err != nil || !matched {
+			return false, err
+		}
+	}
 	if settledEdge != nil {
 		witness, err := view.EdgeTombstoneWitness(ctx)
 		if err != nil || witness != settledEdge.witness {
@@ -159,6 +170,9 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		if err != nil {
 			return false, err
 		}
+		if replayFloors && (row.Key.Kind == graphstore.EdgeBarrier || row.Key.Kind == graphstore.EdgeTombstone) {
+			continue
+		}
 		if settledEdge != nil && row.Key.Kind == graphstore.EdgeBarrier {
 			edgeBarriers++
 			continue
@@ -203,10 +217,12 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		floors++
 	}
 	wantFloors := c.vertexBarrierCount + c.vertexTombstoneCountLocked() + c.contributionTombstoneCountLocked()
-	if settledEdge == nil {
-		wantFloors += len(c.edgeCausalBarriers) + c.edgeTombstoneDeadlines.Len()
-	} else if edgeBarriers != settledEdge.census.Barriers || edgeTombstones != settledEdge.census.Tombstones {
-		return false, fmt.Errorf("%w: compared Edge floors differ from their confirmed census", graphstore.ErrInvalidRow)
+	if !replayFloors {
+		if settledEdge == nil {
+			wantFloors += len(c.edgeCausalBarriers) + c.edgeTombstoneDeadlines.Len()
+		} else if edgeBarriers != settledEdge.census.Barriers || edgeTombstones != settledEdge.census.Tombstones {
+			return false, fmt.Errorf("%w: compared Edge floors differ from their confirmed census", graphstore.ErrInvalidRow)
+		}
 	}
 	if floors != wantFloors {
 		return false, nil

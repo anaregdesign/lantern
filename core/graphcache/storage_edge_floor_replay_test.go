@@ -105,12 +105,18 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	delete(graph.edgeCausalBarriers, key("delete"))
 	delete(graph.edgeCausalBarriers, key("unrelated"))
 	graph.edgeTombstoneDeadlines.remove(key("barrier"))
+	if matched, err := graph.MatchesStorageGeneration(ctx, rows, old); err != nil || !matched {
+		t.Fatalf("an exact replay cut requires the resident Edge maps: %t/%v", matched, err)
+	}
 	graph.ApplySnapshotEdgeTombstoneHLC(key("delete").Tail, "delete", stamp(4), later)
 	if !graph.ApplyEdgeCausalBarrierHLC(key("barrier").Tail, "barrier", stamp(3)) || graph.StorageError() != nil {
 		t.Fatalf("could not replay Edge barrier: %v", graph.StorageError())
 	}
 	if graph.AddEdgeWithExpirationContribHLC(key("unrelated").Tail, "unrelated", 2, time.Time{}, ContribID{1}, stamp(4)) {
 		t.Fatal("a lower Add bypassed the unrelated retained barrier")
+	}
+	if matched, err := graph.MatchesStorageGeneration(ctx, rows, old); err != nil || matched {
+		t.Fatalf("the old cut matched newer replay floors: %t/%v", matched, err)
 	}
 	now = first
 	writeImage := func() (*graphstore.Generation, time.Time) {
