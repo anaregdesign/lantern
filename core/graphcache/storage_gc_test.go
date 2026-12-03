@@ -1782,3 +1782,110 @@ func TestOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOnlineVertexExpiryRefusesUnprovedOmissionBeforeCommit(t *testing.T) {
+	for _, mode := range []string{"missing connected descriptor", "missing oversized Receipt descriptor", "detached owner"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1200, 0)
+			at := now.Add(time.Minute)
+			stamp := hlc.Timestamp{WallNs: 2}
+			seeds := map[string]graphstore.Vertex[string]{
+				"due":       {Value: "original", HLC: stamp, Expiration: at},
+				"companion": {Value: "also due", HLC: stamp, Expiration: at},
+				"head":      {Value: "head"},
+				"other":     {Value: "other"},
+			}
+			if mode == "missing oversized Receipt descriptor" {
+				seeds["due"] = graphstore.Vertex[string]{
+					Value: strings.Repeat("x", maxOmittedReceiptVertexPayload+1), HLC: stamp, Expiration: at,
+				}
+			}
+			incident := graphstore.EdgeKey[string]{Tail: "due", Head: "head"}
+			owned := graphstore.EdgeKey[string]{Tail: "other", Head: "head"}
+			writeEdge := func(gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string]) error {
+				return putTestResetEdge(rows, w, gen, key, graphstore.Edge{}, graphstore.Source{Weight: 1})
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				for key, seed := range seeds {
+					if err := rows.PutVertex(w, gen, key, seed); err != nil {
+						return err
+					}
+				}
+				switch mode {
+				case "missing connected descriptor":
+					return writeEdge(gen, w, incident)
+				case "detached owner":
+					return writeEdge(gen, w, owned)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			graph := NewGraphCacheWithStaging[string, string](0)
+			graph.applicationClock = func() time.Time { return now }
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if mode == "missing oversized Receipt descriptor" {
+					return graph.RestoreReceiptStorageForServing(ctx, rows, view)
+				}
+				return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			expected := graphstore.ErrInvalidRow
+			switch mode {
+			case "missing connected descriptor", "missing oversized Receipt descriptor":
+				if !graph.vertices.Detach("due") {
+					t.Fatal("fixture did not start with its required descriptor")
+				}
+			case "detached owner":
+				bucket, _, _ := graph.edges.delete(owned.Tail, owned.Head)
+				if bucket == nil {
+					t.Fatal("fixture missing the detached owner's retained bucket")
+				}
+				graph.storage.retainDetachedReset(owned, bucket)
+				expected = graphstore.ErrGenerationChanged
+			}
+			beforeCount, beforeCausal := graph.VertexCount(), graph.CausalMetadataStats()
+			gates := 0
+			maintenance := func(commit func() error) error {
+				gates++
+				return commit()
+			}
+			now = at
+			if count, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, now); !errors.Is(err, expected) ||
+				count != 0 || !errors.Is(graph.StorageError(), expected) || gates != 1 {
+				t.Fatalf("unproved expiry = %d/%v, fault=%v, gates=%d", count, err, graph.StorageError(), gates)
+			}
+			if graph.VertexCount() != beforeCount || graph.CausalMetadataStats() != beforeCausal {
+				t.Fatal("refused expiry changed the applied Vertex census or causal state")
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				for key, want := range seeds {
+					if got, found, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil || !found ||
+						got.Value != want.Value || got.HLC != want.HLC || !got.Expiration.Equal(want.Expiration) {
+						t.Fatalf("refused expiry changed selected Vertex %q: present=%t, error=%v", key, found, err)
+					}
+				}
+				if mark, err := graphstore.VertexExpiryWatermark(ctx, view.Snapshot, view.Generation); err != nil || !mark.IsZero() {
+					t.Fatalf("refused expiry published its watermark: %v/%v", mark, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

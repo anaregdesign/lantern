@@ -61,6 +61,11 @@ type onlineStorageGCResult struct {
 	more                      bool
 }
 
+type onlineExpiryProjection[S comparable] struct {
+	omittedVertices int
+	topology        terminalEdgeTopology[S]
+}
+
 func (c *GraphCache[S, T]) hasPendingOnlineExpiry() bool {
 	if c.storage == nil {
 		return false
@@ -356,16 +361,16 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 				return fault
 			}
 			expected := c.AppliedTombstoneWitnesses()
-			var topology terminalEdgeTopology[S]
+			var projection onlineExpiryProjection[S]
 			check := func(gen uint64, snap *tarp.Snapshot, effects graphstore.ExpiryEffects[S]) (err error) {
-				topology, err = c.checkOnlineExpiryEffectsLocked(ctx, snap, gen, effects)
+				projection, err = c.checkOnlineExpiryEffectsLocked(ctx, snap, gen, effects)
 				return err
 			}
 			next, effects, published, err := storage.rows.ReclaimExpiredChunkChecked(ctx, storage.db, sweep.at, plan, expected, check)
 			if err != nil {
 				return c.onlineStorageError(ctx, err)
 			}
-			removedEdges, err := c.installExpiryEffectsLocked(effects, topology)
+			removedEdges, err := c.installExpiryEffectsLocked(effects, projection)
 			if err != nil {
 				return c.storage.fence(err)
 			}
@@ -685,13 +690,9 @@ func (c *GraphCache[S, T]) onlineStorageError(ctx context.Context, err error) er
 
 // installExpiryEffectsLocked is called only after a durable chunk commits
 // under the serving maintenance gate, which excludes unpublished effects.
-func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryEffects[S], topology terminalEdgeTopology[S]) (int, error) {
-	if len(effects.Vertices) != 0 && c.storage.omitsFiniteIsolatedVertices {
-		omitted, err := c.countOmittedVertexExpiryLocked(effects.Vertices)
-		if err != nil {
-			return 0, err
-		}
-		c.storage.vertexCount -= omitted
+func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryEffects[S], projection onlineExpiryProjection[S]) (int, error) {
+	if len(effects.Vertices) != 0 {
+		c.storage.vertexCount -= projection.omittedVertices
 	}
 	for _, v := range effects.Vertices {
 		c.deleteVertexLocked(v.Key)
@@ -709,7 +710,7 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 			return 0, err
 		}
 	}
-	if err := c.installEdgeExpiryEffectsLocked(effects.Edges, topology); err != nil {
+	if err := c.installEdgeExpiryEffectsLocked(effects.Edges, projection.topology); err != nil {
 		return 0, err
 	}
 	for _, floor := range effects.Floors {
@@ -721,17 +722,21 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 	return len(effects.Edges), nil
 }
 
-// The selected writer cut proved each expired physical row is removed.
-// Verify that it belonged to the applied census even when there is no
-// descriptor to detach. Startup excludes elapsed rows before counting them
-// and deliberately installs its expiry effects through a separate path.
-func (c *GraphCache[S, T]) countOmittedVertexExpiryLocked(effects []graphstore.VertexExpiryEffect[S]) (int, error) {
+// Verify the applied census before the selected writer removes the expired
+// rows. Startup excludes elapsed rows before counting them and uses its own
+// expiry installer.
+func (c *GraphCache[S, T]) countOmittedVertexExpiryLocked(
+	ctx context.Context, effects []graphstore.VertexExpiryEffect[S],
+) (int, error) {
 	if !c.storage.readsOmittedVertexSlots() || c.storage.expectedGeneration != 0 ||
 		c.storage.recoveryExpired || c.storage.hasDetachedReset.Load() || c.hasPendingVertexAbsencesLocked() {
 		return 0, graphstore.ErrGenerationChanged
 	}
 	omitted := 0
 	for _, effect := range effects {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		key := effect.Key
 		_, clockEdited := c.vertexHLC[key]
 		_, barrierEdited := c.vertexBarrierEdits[key]
@@ -743,7 +748,7 @@ func (c *GraphCache[S, T]) countOmittedVertexExpiryLocked(effects []graphstore.V
 		switch {
 		case slot.kind == appliedVertexCold && slot.expiration.Equal(effect.Metadata.Expiration):
 			// The resident deletion accounts for this row.
-		case slot.kind == appliedVertexMissing && c.isolatedVertexLocked(key):
+		case slot.kind == appliedVertexMissing && c.canOmitVertexDescriptorLocked(key, effect.Metadata.Expiration, c.storage.omitsFiniteIsolatedVertices):
 			omitted++
 		default:
 			return 0, fmt.Errorf("%w: expired Vertex disagrees with applied membership", graphstore.ErrInvalidRow)
@@ -846,25 +851,34 @@ func (c *GraphCache[S, T]) invalidateStoredExpirySource(effect graphstore.Source
 	return nil
 }
 
-// Use only the actual terminal effects left after revalidation. The input
-// is one GraphStore expiry chunk, so the proof holds at most two endpoint
-// keys per retired Edge regardless of the size of the selected graph.
+// Use only the effects that survived revalidation on this writer cut. The
+// result belongs to this expiry chunk, including its bounded terminal edges.
 func (c *GraphCache[S, T]) checkOnlineExpiryEffectsLocked(
 	ctx context.Context, snap *tarp.Snapshot, gen uint64, effects graphstore.ExpiryEffects[S],
-) (terminalEdgeTopology[S], error) {
+) (onlineExpiryProjection[S], error) {
+	var projection onlineExpiryProjection[S]
 	if err := c.checkExpiryEffectsLocked(effects); err != nil {
-		return nil, err
+		return projection, err
+	}
+	if len(effects.Vertices) != 0 && c.storage.omitsFiniteIsolatedVertices {
+		omitted, err := c.countOmittedVertexExpiryLocked(ctx, effects.Vertices)
+		if err != nil {
+			return projection, err
+		}
+		projection.omittedVertices = omitted
 	}
 	if len(effects.Edges) == 0 || !c.storage.topologyRequired || !c.readsCertifiedServingEdgeFloorsLocked() {
-		return nil, nil
+		return projection, nil
 	}
-	return c.readTerminalEdgeTopology(ctx, snap, gen, func(yield func(graphstore.EdgeKey[S]) bool) {
+	topology, err := c.readTerminalEdgeTopology(ctx, snap, gen, func(yield func(graphstore.EdgeKey[S]) bool) {
 		for _, effect := range effects.Edges {
 			if !yield(effect.Key) {
 				return
 			}
 		}
 	})
+	projection.topology = topology
+	return projection, err
 }
 
 func (c *GraphCache[S, T]) checkExpiryEffectsLocked(effects graphstore.ExpiryEffects[S]) error {
