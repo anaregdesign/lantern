@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/tarp"
 )
@@ -90,6 +91,20 @@ func (r *ServingRuntime) GraphStore() *graphstore.DB {
 		return nil
 	}
 	return r.tarp.db
+}
+
+// TarpStorageObservations reads the handles owned by the composed runtime.
+// Bind the sampler after startup has installed the Search worker. An open
+// Search handle can be observed while its derived index is still warming.
+func (r *ServingRuntime) TarpStorageObservations() (graph, search tarpstorage.Observation) {
+	if r == nil || r.tarp == nil || r.closed.Load() {
+		return graph, search
+	}
+	graph = r.tarp.db.StorageObservation()
+	if worker := r.tarp.searchRefresh; worker != nil {
+		search = tarpstorage.Observe(worker.derived.Load(), worker.storageOptions.BTreeMemoryBudgetBytes)
+	}
+	return graph, search
 }
 
 // TarpBackupWitness binds an independently captured application history to a

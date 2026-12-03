@@ -142,13 +142,13 @@ func TestGetCurrentUserIDWire(t *testing.T) {
 
 func TestGetCurrentUserIDFailoverDoesNotRotateOrRetry(t *testing.T) {
 	calls := 0
-	f := &Failover{nodes: []failoverNode{&fakeNode{getCurrentUserIDFn: func(context.Context) (*string, error) {
+	f := &Failover{nodes: fakeLanterns(t, &fakeNode{getCurrentUserIDFn: func(context.Context) (*string, error) {
 		calls++
 		return nil, ErrUnavailable
 	}}, &fakeNode{getCurrentUserIDFn: func(context.Context) (*string, error) {
 		t.Fatal("identity inspection rotated")
 		return nil, nil
-	}}}, retry: testRetryPolicy(3)}
+	}}), retry: testRetryPolicy(3)}
 	if id, err := f.GetCurrentUserID(t.Context()); id != nil || !errors.Is(err, ErrUnavailable) || calls != 1 {
 		t.Fatal("identity inspection retried or retained an ID", id, err, calls)
 	}

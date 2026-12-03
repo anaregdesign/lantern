@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"context"
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -348,4 +349,113 @@ func TestStoredBackupPinsReadCutAcrossConcurrentWrite(t *testing.T) {
 	if _, err := s.GetVertex(ctx, &pb.GetVertexRequest{Key: "app/b"}); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Fatalf("new cut still contains deleted vertex: %v", err)
 	}
+}
+
+func TestStoredBackupAdmissionReleasesCredits(t *testing.T) {
+	runtime, s := openTarpTestRuntime(t, t.TempDir(), 16)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "kept"}}); err != nil {
+		t.Fatal(err)
+	}
+	request := &pb.BackupSnapshotRequest{}
+	backup := s.Public().BackupSnapshot
+	start := func(callCtx context.Context) <-chan error {
+		t.Helper()
+		entered, finished := make(chan struct{}), make(chan error, 1)
+		go func() {
+			finished <- backup(callCtx, request, &recordingSender{onSend: func(*pb.BackupSnapshotResponse) error {
+				close(entered)
+				<-callCtx.Done()
+				return callCtx.Err()
+			}})
+		}()
+		select {
+		case <-entered:
+		case err := <-finished:
+			t.Fatalf("backup ended before taking a cut: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return finished
+	}
+	stop := func(cancel context.CancelFunc, finished <-chan error) {
+		t.Helper()
+		cancel()
+		select {
+		case err := <-finished:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled backup = %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	firstCtx, stopFirst := context.WithCancel(ctx)
+	defer stopFirst()
+	first := start(firstCtx)
+	secondCtx, stopSecond := context.WithCancel(ctx)
+	defer stopSecond()
+	second := start(secondCtx)
+	func() {
+		// A saturated backup returns before even waiting for publication.
+		s.replicationCutMu.Lock()
+		defer s.replicationCutMu.Unlock()
+		rejected := make(chan error, 1)
+		sender := &recordingSender{}
+		go func() { rejected <- backup(ctx, request, sender) }()
+		select {
+		case err := <-rejected:
+			if connect.CodeOf(err) != connect.CodeResourceExhausted || len(sender.records) != 0 {
+				t.Fatalf("saturated backup = %v, frames=%d", err, len(sender.records))
+			}
+		case <-ctx.Done():
+			t.Fatal("saturated backup waited for the publication cut")
+		}
+	}()
+	if got := runtime.activeBackups.Load(); got != 2 {
+		t.Fatalf("active backups after rejection = %d, want 2", got)
+	}
+	stop(stopSecond, second)
+	sendErr := errors.New("test send failed")
+	failed := &recordingSender{onSend: func(*pb.BackupSnapshotResponse) error { return sendErr }}
+	if err := backup(ctx, request, failed); !errors.Is(err, sendErr) {
+		t.Fatalf("backup after cancel = %v, want send error", err)
+	}
+	success := &recordingSender{}
+	if err := backup(ctx, request, success); err != nil || len(success.records) != 1 {
+		t.Fatalf("backup after send error = %v, frames=%d", err, len(success.records))
+	}
+	stop(stopFirst, first)
+	if got := runtime.activeBackups.Load(); got != 0 {
+		t.Fatalf("active backups after all callers returned = %d", got)
+	}
+	if err := backup(firstCtx, request, &recordingSender{}); connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatalf("pre-canceled backup = %v", err)
+	}
+	if got := runtime.activeBackups.Load(); got != 0 {
+		t.Fatalf("pre-canceled backup retained %d credits", got)
+	}
+}
+
+func TestStoredBackupAdmissionPreservesSnapshotStandby(t *testing.T) {
+	runtime, s := openTarpTestRuntime(t, t.TempDir(), 16)
+	ctx := t.Context()
+	finish, err := s.BeginSnapshotInstall()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(stage string) {
+		t.Helper()
+		sender := &recordingSender{}
+		if err := s.Public().BackupSnapshot(ctx, &pb.BackupSnapshotRequest{}, sender); connect.CodeOf(err) != connect.CodeFailedPrecondition || len(sender.records) != 0 {
+			t.Errorf("%s backup = %v, frames=%d", stage, err, len(sender.records))
+		}
+		if got := runtime.activeBackups.Load(); got != 0 {
+			t.Errorf("%s backup retained %d credits", stage, got)
+		}
+	}
+	check("install active")
+	finish(false)
+	check("install unverified")
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"connectrpc.com/connect"
@@ -190,6 +191,7 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 	captured, viewErr := reader.Capture(ctx, Spec{
 		Query: in.GetQuery(), Limit: queryLimit, Prefix: in.GetPrefix(),
 		Options: opts, Phrase: phrase, Budget: s.limits.WorkBudget, MaxQueryBytes: s.limits.MaxQueryBytes, Projection: projection,
+		FirstPageLimit: int(limit), ContinuationByteLimit: s.limits.MaxSessionBytes,
 	})
 	if viewErr != nil {
 		observation.Outcome, observation.Reason = "failed_precondition", "publication_gap"
@@ -219,14 +221,18 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 		observation.Outcome, observation.Reason = "internal", "internal"
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	limited := len(hits) > retainedLimit
-	if limited {
+	limited := captured.More || len(hits) > retainedLimit
+	if len(hits) > retainedLimit {
 		hits = hits[:retainedLimit]
 	}
 	pageEnd := min(int(limit), len(hits))
 	// hits already own their vertex payloads; cursor sessions clone their
 	// retained copy separately.
 	pageHits := hits[:pageEnd]
+	if pageEnd != 0 && pageEnd < cap(hits) {
+		// Keep only the returned page alive through transport delivery.
+		pageHits = slices.Clone(pageHits)
+	}
 	truncated := pageEnd < len(hits) || limited
 	var next []byte
 	continuationLimited := limited

@@ -2,9 +2,11 @@ package dataruntime
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -13,6 +15,10 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// Allow two overlapping exports while bounding the number of long-lived
+// read cuts and their per-stream endpoint workspaces on each serving node.
+const maxActiveLogicalBackups = 2
 
 // BackupSnapshot streams the live subgraph induced by the requested prefix.
 // The database generation and expiration time are pinned before sending.
@@ -78,6 +84,11 @@ func (s *Executor) BackupSnapshot(ctx context.Context, request *pb.BackupSnapsho
 }
 
 func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, prefix string, stream Sender[pb.BackupSnapshotResponse]) error {
+	if !tryAcquireExport(&s.runtime.activeBackups, maxActiveLogicalBackups) {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("too many active logical backups"))
+	}
+	// Register this before cut.Close so every exit releases the cut first.
+	defer s.runtime.activeBackups.Add(-1)
 	rows, err := diskRows()
 	if err != nil {
 		return graphReadError(err)
@@ -90,6 +101,9 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 		}
 	}()
 	if err := s.withCommittedViewNamed("backup", func() error {
+		if err := ctx.Err(); err != nil {
+			return rpcwire.ContextError(err)
+		}
 		var err error
 		cut, err = db.Read()
 		now = time.Now()

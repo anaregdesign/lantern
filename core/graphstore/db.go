@@ -70,6 +70,7 @@ func (m *manifest) advance() error {
 type DB struct {
 	mu            sync.Mutex
 	raw           *tarp.DB
+	btreeBudget   int64
 	planDir       string // absolute, resolved database directory
 	node          hlc.NodeID
 	head          manifest
@@ -112,7 +113,7 @@ func OpenWithBudgets(ctx context.Context, dir string, expected hlc.NodeID, budge
 	if err != nil {
 		return nil, err
 	}
-	db, err := openDB(ctx, raw, dir, expected, true)
+	db, err := openDB(ctx, raw, dir, expected, options.BTreeMemoryBudgetBytes, true)
 	if err != nil {
 		return nil, errors.Join(err, raw.Close())
 	}
@@ -135,14 +136,14 @@ func OpenExistingWithBudgets(ctx context.Context, dir string, expected hlc.NodeI
 	if err != nil {
 		return nil, err
 	}
-	db, err := openDB(ctx, raw, dir, expected, false)
+	db, err := openDB(ctx, raw, dir, expected, options.BTreeMemoryBudgetBytes, false)
 	if err != nil {
 		return nil, errors.Join(err, raw.Close())
 	}
 	return db, nil
 }
 
-func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.NodeID, initialize bool) (*DB, error) {
+func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.NodeID, btreeBudget int64, initialize bool) (*DB, error) {
 	path, err := filepath.Abs(directory)
 	if err != nil {
 		return nil, err
@@ -193,13 +194,25 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	if err := verifyTombstoneDeadlines(ctx, snap, head.active, false); err != nil {
 		return nil, err
 	}
-	db := &DB{raw: raw, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}
+	db := &DB{raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}
 	db.revision.Store(head.revision)
 	return db, nil
 }
 
 // NodeID returns the persistent identity bound to this directory.
 func (db *DB) NodeID() hlc.NodeID { return db.node }
+
+// StorageObservation returns the Tarp accounting for this Graph handle.
+func (db *DB) StorageObservation() tarpstorage.Observation {
+	observation := tarpstorage.Observe(db.raw, db.btreeBudget)
+	db.pinMu.Lock()
+	observation.GraphPinnedGenerations = uint64(len(db.pins))
+	for _, count := range db.pins {
+		observation.GraphReadViews += uint64(count)
+	}
+	db.pinMu.Unlock()
+	return observation
+}
 
 // CommittedRevision returns the last successful active application revision.
 // An immutable reader must still read and compare a pinned manifest. This

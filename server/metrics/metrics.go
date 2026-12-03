@@ -92,6 +92,7 @@ type ReceiptSampler func() ReceiptSample
 // gauge sampling.
 type DomainMetrics struct {
 	publication         *publicationMeasurements
+	tarpStorage         *tarpStorageCollector
 	vertices            prometheus.Gauge
 	edges               prometheus.Gauge
 	expirations         *prometheus.CounterVec
@@ -447,6 +448,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 	}
 
 	m := &DomainMetrics{
+		tarpStorage: newTarpStorageCollector(),
 		vertices: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_vertices",
 			Help: "Number of vertices tracked by the node graph.",
@@ -791,7 +793,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		sampleInterval: opts.SampleInterval,
 	}
 
-	reg.MustRegister(m.vertices, m.edges, m.expirations, m.gcDuration, m.gcEdgeBacklog, m.buildInfo,
+	reg.MustRegister(m.tarpStorage, m.vertices, m.edges, m.expirations, m.gcDuration, m.gcEdgeBacklog, m.buildInfo,
 		m.mutationLogEntries, m.mutationLogCapacity, m.subscribeActive, m.subscribeDropped, m.changesActive, m.changesDropped,
 		m.pubsubQueueDepth, m.pubsubDropped, m.pubsubDispatchDuration,
 		m.replicationApplied, m.replicationDropped, m.replicationLag,

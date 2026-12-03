@@ -7,6 +7,8 @@ import (
 	"maps"
 	"time"
 
+	"connectrpc.com/connect"
+
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -14,13 +16,26 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptsnapshot"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
+
+// Native Snapshot and public Backup have independent export credits. A
+// reserved Snapshot tail keeps its existing, separate admission lifetime.
+const maxActiveNativeSnapshots = 2
 
 func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, requestedFrameBytes uint32, reserve func(uint64, map[string]uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse]) error {
 	owner, ok := s.origins.(*Executor)
 	if !ok || owner.runtime != s.runtime {
 		return errors.New("Tarp Snapshot requires its serving publication owner")
 	}
+	if err := ctx.Err(); err != nil {
+		return rpcwire.ContextError(err)
+	}
+	if !tryAcquireExport(&s.runtime.activeSnapshots, maxActiveNativeSnapshots) {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("too many active private Snapshots"))
+	}
+	// Release the read pin first, including on validation or delivery failure.
+	defer s.runtime.activeSnapshots.Add(-1)
 	rows, err := diskRows()
 	if err != nil {
 		return err

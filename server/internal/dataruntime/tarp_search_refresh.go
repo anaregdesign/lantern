@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -19,7 +20,7 @@ import (
 // runtime. Only this worker advances, builds, or retires bases.
 type tarpSearchRefresh struct {
 	relay          *tarpRelay
-	derived        *tarp.DB
+	derived        atomic.Pointer[tarp.DB] // worker-owned, shared with storage observations
 	config         tarpSearchStartup
 	directory      string
 	storageOptions tarp.Options
@@ -113,9 +114,10 @@ func (r *ServingRuntime) startOwnedDiskSearch(ctx context.Context, derived *tarp
 func (r *ServingRuntime) startSearchWorker(derived *tarp.DB, config tarpSearchStartup, id uint64, directory string, storageOptions tarp.Options, interval, attempt time.Duration) {
 	workerCtx, cancel := context.WithCancel(context.Background())
 	worker := &tarpSearchRefresh{
-		relay: r.tarp, derived: derived, config: config, active: id,
+		relay: r.tarp, config: config, active: id,
 		directory: directory, storageOptions: storageOptions, cancel: cancel, done: make(chan struct{}),
 	}
+	worker.derived.Store(derived)
 	r.tarp.searchRefresh = worker
 	go worker.run(workerCtx, interval, attempt)
 }
@@ -166,10 +168,10 @@ func (w *tarpSearchRefresh) closeDerived() error {
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
 	reader.base.Store(nil)
-	if w.derived == nil {
-		return nil
+	if db := w.derived.Swap(nil); db != nil {
+		return db.Close()
 	}
-	return w.derived.Close()
+	return nil
 }
 
 func (w *tarpSearchRefresh) readGraph(ctx context.Context) (*graphstore.ReadView, error) {
@@ -197,12 +199,14 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if w.derived == nil {
+	derived := w.derived.Load()
+	if derived == nil {
 		var err error
-		w.derived, err = tarp.OpenContext(rebuildCtx, w.directory, w.storageOptions)
+		derived, err = tarp.OpenContext(rebuildCtx, w.directory, w.storageOptions)
 		if err != nil {
 			return err
 		}
+		w.derived.Store(derived)
 	}
 	if retry := w.advanceRetry; retry != nil {
 		err := w.resumeAdvance(ctx, retry)
@@ -239,7 +243,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	reader := w.relay.diskSearch
 	selected := reader.base.Load()
 	if selected == nil && w.active == 0 && ref.ID != 0 {
-		id, index, err := reusableTarpSearchBase(ctx, view, input, w.derived, w.config)
+		id, index, err := reusableTarpSearchBase(ctx, view, input, derived, w.config)
 		if err != nil && !errors.Is(err, search.ErrIndexIncomplete) {
 			return err
 		}
@@ -267,7 +271,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 			return err
 		}
 	}
-	published, retry, err := reader.advance(ctx, w.relay.db, w.derived, selected.BaseID(), w.config.analyzer, w.config.scorer, search.Budget{}, w.config.options...)
+	published, retry, err := reader.advance(ctx, w.relay.db, derived, selected.BaseID(), w.config.analyzer, w.config.scorer, search.Budget{}, w.config.options...)
 	if retry != nil {
 		w.advanceRetry = retry
 		return err
@@ -288,7 +292,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	if errors.Is(err, search.ErrBudgetExceeded) || errors.Is(err, errTarpSearchCut) {
 		return w.rebuild(rebuildCtx, input, ref.ID)
 	}
-	if _, openErr := search.OpenDiskIndex(ctx, w.derived, ref.ID, ref.Source, w.config.analyzer, w.config.scorer, w.config.options...); isDerivedSearchFault(openErr) {
+	if _, openErr := search.OpenDiskIndex(ctx, derived, ref.ID, ref.Source, w.config.analyzer, w.config.scorer, w.config.options...); isDerivedSearchFault(openErr) {
 		reader.base.Store(nil)
 		return w.rebuild(rebuildCtx, input, ref.ID)
 	}
@@ -309,7 +313,7 @@ func (w *tarpSearchRefresh) resumeAdvance(ctx context.Context, retry *tarpSearch
 			return err
 		}
 		defer func() { _ = pin.Close() }()
-		if err := selectTarpSearchBaseWithRetry(ctx, w.relay.db, w.derived, retry.after, retry,
+		if err := selectTarpSearchBaseWithRetry(ctx, w.relay.db, w.derived.Load(), retry.after, retry,
 			w.config.analyzer, w.config.scorer, w.config.maxChangeBytes, w.config.maxChangeKeys, w.config.options...); err != nil {
 			return err
 		}
@@ -328,7 +332,8 @@ func (w *tarpSearchRefresh) reclaimAbandonedBase(ctx context.Context) error {
 	if w.cleanupDone {
 		return nil
 	}
-	id, err := search.NextDiskBase(ctx, w.derived, w.cleanupAfter)
+	derived := w.derived.Load()
+	id, err := search.NextDiskBase(ctx, derived, w.cleanupAfter)
 	if err != nil {
 		return err
 	}
@@ -337,7 +342,7 @@ func (w *tarpSearchRefresh) reclaimAbandonedBase(ctx context.Context) error {
 		return nil
 	}
 	if id != w.active && id != w.pending {
-		if err := search.RetireDiskBase(ctx, w.derived, id); err != nil {
+		if err := search.RetireDiskBase(ctx, derived, id); err != nil {
 			return err
 		}
 	}
@@ -349,6 +354,7 @@ func (w *tarpSearchRefresh) resolvePending(ctx context.Context, graph *graphstor
 	if w.pending == 0 {
 		return nil
 	}
+	derived := w.derived.Load()
 	ref, err := readTarpSearchBaseRef(ctx, graph)
 	if err != nil && !errors.Is(err, tarp.ErrNotFound) {
 		return err
@@ -356,7 +362,7 @@ func (w *tarpSearchRefresh) resolvePending(ctx context.Context, graph *graphstor
 	if err == nil && ref.ID == w.pending {
 		// An earlier Graph selector commit may have returned an uncertain
 		// outcome. Reopen exactly what Graph names before any retirement.
-		selected, err := openSelectedTarpSearchBase(ctx, graph, w.derived, w.config.analyzer, w.config.scorer, w.config.options...)
+		selected, err := openSelectedTarpSearchBase(ctx, graph, derived, w.config.analyzer, w.config.scorer, w.config.options...)
 		if err != nil {
 			return err
 		}
@@ -368,7 +374,7 @@ func (w *tarpSearchRefresh) resolvePending(ctx context.Context, graph *graphstor
 		w.relay.diskSearch.base.Store(selected)
 		return nil
 	}
-	if err := search.RetireDiskBase(ctx, w.derived, w.pending); err != nil {
+	if err := search.RetireDiskBase(ctx, derived, w.pending); err != nil {
 		return err
 	}
 	w.pending = 0
@@ -381,22 +387,23 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInp
 		// retirement. Do not allocate another generation until it is resolved.
 		return search.ErrIndexIncomplete
 	}
-	id, err := reserveTarpSearchBase(ctx, w.derived, selectedID)
+	derived := w.derived.Load()
+	id, err := reserveTarpSearchBase(ctx, derived, selectedID)
 	if err != nil {
 		return err
 	}
 	w.pending = id
-	if err := input.build(ctx, w.derived, id, w.config.analyzer, w.config.options...); err != nil {
+	if err := input.build(ctx, derived, id, w.config.analyzer, w.config.options...); err != nil {
 		return err
 	}
 	reader := w.relay.diskSearch
 	ref := tarpSearchBaseRef{ID: id, Source: input.source}
 	if err := reader.publishBase(ctx, func() error {
-		if err := selectTarpSearchBase(ctx, w.relay.db, w.derived, ref, w.config.analyzer, w.config.scorer,
+		if err := selectTarpSearchBase(ctx, w.relay.db, derived, ref, w.config.analyzer, w.config.scorer,
 			w.config.maxChangeBytes, w.config.maxChangeKeys, w.config.options...); err != nil {
 			return err
 		}
-		selected, err := search.OpenDiskIndex(ctx, w.derived, id, ref.Source, w.config.analyzer, w.config.scorer, w.config.options...)
+		selected, err := search.OpenDiskIndex(ctx, derived, id, ref.Source, w.config.analyzer, w.config.scorer, w.config.options...)
 		if err != nil {
 			return err
 		}

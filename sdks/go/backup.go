@@ -14,10 +14,9 @@ import (
 	"fmt"
 	"io"
 
-	"connectrpc.com/connect"
-
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/sdks/go/internal/graphcodec"
+	"github.com/anaregdesign/lantern/sdks/go/internal/transport"
 )
 
 // Format selects the on-disk encoding of a backup stream.
@@ -98,18 +97,14 @@ func (l *Lantern) Backup(ctx context.Context, w io.Writer, opts ...BackupOption)
 		o(&cfg)
 	}
 
-	stream, err := l.client.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{VertexPrefix: cfg.prefix}))
-	if err != nil {
-		return BackupStats{}, wrapConnectErr(err)
-	}
-	defer func() { _ = stream.Close() }()
-
 	bw := bufio.NewWriter(w)
 	var stats BackupStats
-	for stream.Receive() {
-		rec := stream.Msg()
-		if err := graphcodec.WriteSnapshotRecord(bw, graphcodec.Format(cfg.format), rec); err != nil {
-			return stats, err
+	var writeErr error
+	request := &pb.BackupSnapshotRequest{VertexPrefix: cfg.prefix}
+	ended, err := transport.Stream(ctx, request, l.client.BackupSnapshot, func(rec *pb.BackupSnapshotResponse) bool {
+		writeErr = graphcodec.WriteSnapshotRecord(bw, graphcodec.Format(cfg.format), rec)
+		if writeErr != nil {
+			return false
 		}
 		switch rec.GetRecord().(type) {
 		case *pb.BackupSnapshotResponse_Vertex:
@@ -117,8 +112,12 @@ func (l *Lantern) Backup(ctx context.Context, w io.Writer, opts ...BackupOption)
 		case *pb.BackupSnapshotResponse_Edge:
 			stats.Edges++
 		}
+		return true
+	})
+	if writeErr != nil {
+		return stats, writeErr
 	}
-	if err := stream.Err(); err != nil && !errors.Is(err, io.EOF) {
+	if err != nil && (!ended || !errors.Is(err, io.EOF)) {
 		return stats, wrapConnectErr(err)
 	}
 	if err := bw.Flush(); err != nil {
@@ -154,11 +153,11 @@ func (l *Lantern) Restore(ctx context.Context, r io.Reader, opts ...RestoreOptio
 		if len(vbatch) == 0 {
 			return nil
 		}
-		resp, err := l.client.PutVertices(ctx, connect.NewRequest(&pb.PutVerticesRequest{Vertices: vbatch}))
+		resp, err := unaryOnce(ctx, &pb.PutVerticesRequest{Vertices: vbatch}, l.client.PutVertices)
 		if err != nil {
-			return wrapConnectErr(err)
+			return err
 		}
-		if err := mutationAcceptanceFromProto(resp.Msg); err != nil {
+		if err := mutationAcceptanceFromProto(resp); err != nil {
 			if _, accepted := err.(*MutationAcceptance); !accepted {
 				return err
 			}
@@ -166,7 +165,7 @@ func (l *Lantern) Restore(ctx context.Context, r io.Reader, opts ...RestoreOptio
 			vbatch = vbatch[:0]
 			return nil
 		}
-		applied, err := appliedPutOutcomeCount(resp.Msg.GetOutcomes(), len(vbatch))
+		applied, err := appliedPutOutcomeCount(resp.GetOutcomes(), len(vbatch))
 		if err != nil {
 			return err
 		}
@@ -178,11 +177,11 @@ func (l *Lantern) Restore(ctx context.Context, r io.Reader, opts ...RestoreOptio
 		if len(ebatch) == 0 {
 			return nil
 		}
-		resp, err := l.client.PutEdges(ctx, connect.NewRequest(&pb.PutEdgesRequest{Edges: ebatch}))
+		resp, err := unaryOnce(ctx, &pb.PutEdgesRequest{Edges: ebatch}, l.client.PutEdges)
 		if err != nil {
-			return wrapConnectErr(err)
+			return err
 		}
-		if err := mutationAcceptanceFromProto(resp.Msg); err != nil {
+		if err := mutationAcceptanceFromProto(resp); err != nil {
 			if _, accepted := err.(*MutationAcceptance); !accepted {
 				return err
 			}
@@ -190,7 +189,7 @@ func (l *Lantern) Restore(ctx context.Context, r io.Reader, opts ...RestoreOptio
 			ebatch = ebatch[:0]
 			return nil
 		}
-		applied, err := appliedPutOutcomeCount(resp.Msg.GetOutcomes(), len(ebatch))
+		applied, err := appliedPutOutcomeCount(resp.GetOutcomes(), len(ebatch))
 		if err != nil {
 			return err
 		}

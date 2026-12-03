@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -172,15 +173,27 @@ func TestSearchPolicyFreshAuthorityClosesCallbackGapAndFailsClosed(t *testing.T)
 }
 
 func TestSearchPolicyInFlightPinsEngineAndRefusesTransitionOutput(t *testing.T) {
-	owner, initial := newSearchPolicyFixture(t, nil)
+	baseline := query.DefaultLimits()
+	baseline.Enabled, baseline.DefaultMinShould, baseline.MaxInFlight = true, 1, 1
+	initial, err := ResolveSearchPolicy(baseline, 5, query.RequestPolicyFromLimits(baseline))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := NewSearchPolicyOwner(baseline, initial, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	backend := newFakeBackend()
 	entered, release := make(chan struct{}), make(chan struct{})
+	var captures atomic.Uint32
 	backend.searchContextFn = func(ctx context.Context) ([]search.Result[string], search.Stats, error) {
-		close(entered)
-		select {
-		case <-release:
-		case <-ctx.Done():
-			return nil, search.Stats{}, ctx.Err()
+		if captures.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, search.Stats{}, ctx.Err()
+			}
 		}
 		return []search.Result[string]{{ID: "a", Score: 1}}, search.Stats{}, nil
 	}
@@ -207,7 +220,11 @@ func TestSearchPolicyInFlightPinsEngineAndRefusesTransitionOutput(t *testing.T) 
 	if err := owner.Restart(next); err != nil {
 		t.Fatal(err)
 	}
+	_, overlapErr := svc.Public().SearchVertices(ctx, &pb.SearchVerticesRequest{Query: "needle"})
 	close(release)
+	if connect.CodeOf(overlapErr) != connect.CodeResourceExhausted || captures.Load() != 1 {
+		t.Errorf("new policy admitted overlapping work at the endpoint limit: %v", overlapErr)
+	}
 	if err := <-result; connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("old generation output accepted: %v", err)
 	}
@@ -216,6 +233,9 @@ func TestSearchPolicyInFlightPinsEngineAndRefusesTransitionOutput(t *testing.T) 
 	}
 	if svc.SearchConfigFingerprint() != next.Version.Fingerprint || svc.SearchPolicyBaseline().WorkBudget != next.Policy.WorkBudget {
 		t.Fatal("effective status/fingerprint is stale")
+	}
+	if _, err := svc.Public().SearchVertices(ctx, &pb.SearchVerticesRequest{Query: "needle"}); err != nil || captures.Load() != 2 {
+		t.Fatalf("new policy failed to reuse released admission: %v", err)
 	}
 	if _, err := svc.GetServerStatus(ctx, &pb.GetServerStatusRequest{}); err != nil {
 		t.Fatalf("status unavailable during transition: %v", err)

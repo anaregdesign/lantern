@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/sdks/go/internal/transport"
 )
 
 // ErrInvalidIdentityCursor means a requested next-sequence cursor or a
@@ -310,20 +311,14 @@ func (l *Lantern) streamIdentity(ctx context.Context, cursor ChangeCursor, boots
 		for origin, seq := range checked {
 			wire[origin.String()] = seq
 		}
-		stream, err := l.replicationClient.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
+		request := &pb.SubscribeRequest{
 			FromSeqPerOrigin: wire,
 			Projection:       pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
 			Bootstrap:        bootstrap,
-		}))
-		if err != nil {
-			yield(nil, identityStreamError(ctx, err))
-			return
 		}
-		defer func() { _ = stream.Close() }()
 		tracker := identityStreamTracker{expected: checked}
 		checkpointSeen := false
-		for stream.Receive() {
-			frame := stream.Msg()
+		ended, err := transport.Stream(ctx, request, l.replicationClient.Subscribe, func(frame *pb.SubscribeResponse) bool {
 			if bootstrap && !checkpointSeen {
 				checkpoint, parseErr := parseIdentityCheckpoint(frame.GetCheckpoint())
 				if parseErr == nil {
@@ -331,17 +326,14 @@ func (l *Lantern) streamIdentity(ctx context.Context, cursor ChangeCursor, boots
 				}
 				if parseErr != nil {
 					yield(nil, errors.Join(ErrIdentityGap, parseErr))
-					return
+					return false
 				}
 				checkpointSeen = true
-				if !yield(checkpoint, nil) {
-					return
-				}
-				continue
+				return yield(checkpoint, nil)
 			}
 			if frame.GetCheckpoint() != nil || frame.GetMutation() != nil {
 				yield(nil, errors.Join(ErrIdentityGap, ErrInvalidIdentityEvent))
-				return
+				return false
 			}
 			chunk, parseErr := parseIdentityChunk(frame.GetIdentityChunk())
 			if parseErr == nil {
@@ -349,16 +341,20 @@ func (l *Lantern) streamIdentity(ctx context.Context, cursor ChangeCursor, boots
 			}
 			if parseErr != nil {
 				yield(nil, errors.Join(ErrIdentityGap, parseErr))
-				return
+				return false
 			}
-			if !yield(chunk, nil) {
-				return
+			return yield(chunk, nil)
+		})
+		if !ended {
+			if err != nil {
+				yield(nil, identityStreamError(ctx, err))
 			}
+			return
 		}
-		if bootstrap && !checkpointSeen && stream.Err() == nil {
+		if bootstrap && !checkpointSeen && err == nil {
 			yield(nil, errors.Join(ErrIdentityGap, ErrInvalidIdentityEvent))
 			return
 		}
-		yield(nil, identityStreamError(ctx, stream.Err()))
+		yield(nil, identityStreamError(ctx, err))
 	}
 }

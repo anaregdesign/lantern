@@ -125,7 +125,8 @@ func TestTarpSearchAdvanceDeadlineAfterDerivedCommit(t *testing.T) {
 	}()
 	runtime.tarp.diskAdmission = true
 	existingProjections.Store(0)
-	worker := tarpSearchRefresh{relay: runtime.tarp, derived: derived, config: config, active: id}
+	worker := tarpSearchRefresh{relay: runtime.tarp, config: config, active: id}
+	worker.derived.Store(derived)
 	sample := func() tarpSearchBaseRef {
 		t.Helper()
 		view, err := runtime.GraphStore().Read()
@@ -550,7 +551,8 @@ func TestTarpSearchRefreshResolvesPendingSelectorBeforeRetirement(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	worker := tarpSearchRefresh{relay: runtime.tarp, derived: derived, config: config, active: id, pending: newID}
+	worker := tarpSearchRefresh{relay: runtime.tarp, config: config, active: id, pending: newID}
+	worker.derived.Store(derived)
 	// This is the durable state after a selector commit whose outcome was
 	// not delivered to the worker. Resolve from Graph before deleting rows.
 	if err := worker.refreshWithin(ctx, ctx); err != nil {
@@ -676,7 +678,8 @@ func TestTarpSearchDerivedReadFaultRebuildsOnlyTheSelectedBase(t *testing.T) {
 	}
 	reader := runtime.tarp.diskSearch
 	base := reader.base.Load()
-	worker := tarpSearchRefresh{relay: runtime.tarp, derived: derived, config: config, active: id}
+	worker := tarpSearchRefresh{relay: runtime.tarp, config: config, active: id}
+	worker.derived.Store(derived)
 	if reader.noteDerivedFault(base, errors.Join(search.ErrIndexIncomplete, tarp.ErrDataUnavailable)) {
 		t.Fatal("Graph-stream read failure scheduled a derived rebuild")
 	}
@@ -802,8 +805,9 @@ func TestSearchTarpBudgetAppliesToInitialAndDeferredOpen(t *testing.T) {
 			worker := runtime.tarp.searchRefresh
 			worker.stop()
 			if blocker != nil {
-				if worker.derived != nil {
-					t.Fatal("startup opened the locked Search store")
+				graph, search := runtime.TarpStorageObservations()
+				if !graph.Open || search.Open {
+					t.Fatalf("deferred observations: Graph=%+v, Search=%+v", graph, search)
 				}
 				if err := blocker.Close(); err != nil {
 					t.Fatal(err)
@@ -812,11 +816,10 @@ func TestSearchTarpBudgetAppliesToInitialAndDeferredOpen(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if worker.derived == nil {
-				t.Fatal("Search store was not opened")
-			}
-			if got := worker.derived.Stats().ValueCache.LimitBytes; got != uint64(budgets.ValueCacheBytes) {
-				t.Fatalf("effective Search cache budget = %d, want %d", got, budgets.ValueCacheBytes)
+			graph, search := runtime.TarpStorageObservations()
+			if !graph.Open || !search.Open || search.BTreeMemoryBudgetBytes != uint64(budgets.BTreeMemoryBytes) ||
+				search.Engine.ValueCache.LimitBytes != uint64(budgets.ValueCacheBytes) {
+				t.Fatalf("open observations: Graph=%+v, Search=%+v", graph, search)
 			}
 		})
 	}
