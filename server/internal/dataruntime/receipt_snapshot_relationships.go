@@ -19,19 +19,19 @@ const (
 	receiptPostingWidth             = receiptPostingIndexEnd + 4
 )
 
-// verifyReceiptSnapshotRelationships verifies the entire signed receipt
-// section before handing anything to installation. Position postings sort by
-// epoch, group and index, and contribution postings by epoch and ID. The
-// sorter keeps duplicates so the scan can reject conflicts over run boundaries.
+// verifyReceiptSnapshotRelationships proves uniqueness in a receipt row
+// stream, including a signed Snapshot or the retired rows on Full reopen.
+// Position postings sort by epoch, group and index. Contribution postings sort
+// by epoch and ID. The sorter preserves duplicates across run boundaries.
 func verifyReceiptSnapshotRelationships(
-	ctx context.Context, dir string, receiptFrames uint64, active mutationreceipt.Epoch,
+	ctx context.Context, dir string, maxReceipts uint64, active mutationreceipt.Epoch,
 	read func(record func(mutationreceipt.SnapshotRelationship) error) error,
 ) error {
-	if receiptFrames > math.MaxUint64/2 {
+	if maxReceipts > math.MaxUint64/2 {
 		return mutationreceipt.ErrInvalidSnapshot
 	}
 	var previous string
-	return graphstore.VerifyOrderedScratchKeys(ctx, dir, receiptPostingWidth, 2*receiptFrames,
+	return graphstore.VerifyOrderedScratchKeys(ctx, dir, receiptPostingWidth, 2*maxReceipts,
 		func(add func([]byte) error) error {
 			return read(func(row mutationreceipt.SnapshotRelationship) error {
 				var posting [receiptPostingWidth]byte

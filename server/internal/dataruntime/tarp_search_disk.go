@@ -174,17 +174,6 @@ type pinnedTarpDiskSearch struct {
 	input  tarpDiskSearchInput
 }
 
-func (reader *tarpDiskSearchReader) tryCapture(ctx context.Context, db *graphstore.DB, spec query.Spec) (query.CaptureResult, error) {
-	pinned, err := reader.tryPin(ctx, db)
-	if err == errDiskSearchPublishing {
-		return query.CaptureResult{}, err
-	}
-	if err != nil {
-		return query.CaptureResult{BackendError: err}, nil
-	}
-	return pinned.finish(ctx, spec), nil
-}
-
 // Search leaves the Graph cut before waiting for a derived publisher.
 func (reader *tarpDiskSearchReader) tryPin(ctx context.Context, db *graphstore.DB) (pinned pinnedTarpDiskSearch, err error) {
 	if !reader.mu.TryRLock() {
@@ -243,7 +232,7 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 	projection := newSearchProjectionCapture(spec, len(ranked), &result)
 	for _, rank := range ranked[:projection.limit] {
 		hit := &pb.SearchHit{Key: rank.ID, Score: rank.Score, ProjectionStatus: pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_KEY_SCORE}
-		if spec.Projection == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX {
+		if spec.FullVertex {
 			vertex, found, err := input.rows.VertexAt(pinned.view.Rows(), rank.ID, now)
 			if err != nil {
 				result.BackendError = err

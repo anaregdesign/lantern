@@ -30,7 +30,7 @@ func (o *s3aOwner) CatchUp(ctx context.Context, peer uint32) (uint64, error) {
 	defer cancel()
 	stop := context.AfterFunc(o.ctx, cancel)
 	defer stop()
-	_, receipt, err := o.kernel.ReadLocalCut()
+	receipt, err := o.kernel.readCommittedReceipt()
 	if err != nil {
 		if errors.Is(err, errS2CUnknown) || errors.Is(err, errS2CClosed) {
 			o.fail()
@@ -137,7 +137,7 @@ func (o *s3aOwner) driveAt(ctx context.Context, candidate [32]byte, expected *s2
 	defer cancel()
 	stop := context.AfterFunc(o.ctx, cancel)
 	defer stop()
-	_, initial, err := o.kernel.ReadLocalCut()
+	initial, err := o.kernel.readCommittedReceipt()
 	if err != nil {
 		return s2LocalReceipt{}, err
 	}
@@ -168,7 +168,7 @@ func (o *s3aOwner) driveAt(ctx context.Context, candidate [32]byte, expected *s2
 		for offset := range ids {
 			_, _ = o.CatchUp(ctx, ids[(round+offset)%len(ids)])
 		}
-		_, receipt, err := o.kernel.ReadLocalCut()
+		receipt, err := o.kernel.readCommittedReceipt()
 		if err != nil {
 			if errors.Is(err, errS2CUnknown) || errors.Is(err, errS2CClosed) {
 				o.fail()

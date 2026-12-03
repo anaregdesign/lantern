@@ -150,7 +150,7 @@ func TestSearchVerticesOptionsAndLimits(t *testing.T) {
 				t.Fatal(err)
 			}
 			spec := reader.lastSpec
-			if spec.Query != "alpha" || spec.Prefix != "visible:" || spec.Options != tc.want || spec.Phrase != tc.phrase || spec.Budget != budget || spec.Projection != pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX {
+			if spec.Query != "alpha" || spec.Prefix != "visible:" || spec.Options != tc.want || spec.Phrase != tc.phrase || spec.Budget != budget || !spec.FullVertex {
 				t.Fatalf("spec = %+v, want options %+v phrase %t", spec, tc.want, tc.phrase)
 			}
 		})

@@ -330,24 +330,31 @@ func reclaimRetiredBaselineSpool(dir string) error {
 	return os.RemoveAll(dir)
 }
 
-func newRetiredBaselineSpool(ctx context.Context, dir string, highWater int64) (*RetiredBaselineSpool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func prepareRetiredBaselineSpoolDirectory(dir string) error {
 	if err := reclaimRetiredBaselineSpool(dir); err != nil {
-		return nil, err
+		return err
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil {
-		return nil, err
+		return err
 	}
 	// Persist the marker before creating spool data so a reboot can safely
 	// distinguish this workspace from an unrelated sibling.
 	owner, err := os.OpenFile(filepath.Join(dir, retiredBaselineSpoolOwner), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return nil, errors.Join(err, os.Remove(dir))
+		return errors.Join(err, os.Remove(dir))
 	}
 	if err := errors.Join(owner.Sync(), owner.Close(), privatefile.SyncDirectory(dir)); err != nil {
-		return nil, errors.Join(err, os.RemoveAll(dir))
+		return errors.Join(err, os.RemoveAll(dir))
+	}
+	return nil
+}
+
+func newRetiredBaselineSpool(ctx context.Context, dir string, highWater int64) (*RetiredBaselineSpool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := prepareRetiredBaselineSpoolDirectory(dir); err != nil {
+		return nil, err
 	}
 	db, err := tarp.OpenContext(ctx, filepath.Join(dir, "rows"), tarp.Options{
 		BTreeMemoryBudgetBytes: 4 << 20, ValueCacheBudgetBytes: 64 << 20,

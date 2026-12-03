@@ -13,8 +13,6 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -64,37 +62,11 @@ type Observation struct {
 func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesRequest, reader Reader, observe func(Observation)) (*pb.SearchVerticesResponse, error) {
 	start := time.Now()
 	observation := searchObservationForRequest(in)
-	span := trace.SpanFromContext(ctx)
 	defer func() {
 		observation.TotalDuration = time.Since(start)
 		if observe != nil {
 			observe(observation)
 		}
-		span.SetAttributes(
-			attribute.String("lantern.search.mode", observation.Mode),
-			attribute.Bool("lantern.search.phrase", observation.Phrase),
-			attribute.String("lantern.search.fuzziness", searchFuzzinessLabel(observation.Fuzziness)),
-			attribute.Bool("lantern.search.prefix_terms", observation.PrefixTerms),
-			attribute.Bool("lantern.search.prefix_present", observation.PrefixPresent),
-			attribute.String("lantern.search.outcome", observation.Outcome),
-			attribute.String("lantern.search.reason", observation.Reason),
-			attribute.Int("lantern.search.results", observation.Results),
-			attribute.Int64("lantern.search.query_bytes", observation.Stats.QueryBytes),
-			attribute.Int64("lantern.search.query_tokens", observation.Stats.QueryTokens),
-			attribute.Int64("lantern.search.query_clauses", observation.Stats.QueryClauses),
-			attribute.Int64("lantern.search.query_terms", observation.Stats.QueryTerms),
-			attribute.Int64("lantern.search.dictionary_visits", observation.Stats.DictionaryVisits),
-			attribute.Int64("lantern.search.expansions_retained", observation.Stats.ExpansionRetained),
-			attribute.Int64("lantern.search.posting_visits", observation.Stats.PostingVisits),
-			attribute.Int64("lantern.search.position_visits", observation.Stats.PositionVisits),
-			attribute.Int64("lantern.search.expiration_visits", observation.Stats.ExpirationVisits),
-			attribute.Int64("lantern.search.candidate_visits", observation.Stats.CandidateVisits),
-			attribute.Int64("lantern.search.candidate_skips", observation.Stats.CandidateSkips),
-			attribute.Float64("lantern.search.analysis_duration_seconds", observation.Stats.AnalysisDuration.Seconds()),
-			attribute.Float64("lantern.search.expansion_duration_seconds", observation.Stats.ExpansionDuration.Seconds()),
-			attribute.Float64("lantern.search.selection_duration_seconds", observation.Stats.SelectionDuration.Seconds()),
-			attribute.Float64("lantern.search.total_duration_seconds", observation.TotalDuration.Seconds()),
-		)
 	}()
 	if err := ctx.Err(); err != nil {
 		observation.Outcome, observation.Reason = searchContextOutcome(err)
@@ -189,9 +161,16 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 	}
 	queryLimit := retainedLimit + 1
 	captured, viewErr := reader.Capture(ctx, Spec{
-		Query: in.GetQuery(), Limit: queryLimit, Prefix: in.GetPrefix(),
-		Options: opts, Phrase: phrase, Budget: s.limits.WorkBudget, MaxQueryBytes: s.limits.MaxQueryBytes, Projection: projection,
-		FirstPageLimit: int(limit), ContinuationByteLimit: s.limits.MaxSessionBytes,
+		Query:                 in.GetQuery(),
+		Prefix:                in.GetPrefix(),
+		Limit:                 queryLimit,
+		FirstPageLimit:        int(limit),
+		ContinuationByteLimit: s.limits.MaxSessionBytes,
+		Options:               opts,
+		Phrase:                phrase,
+		Budget:                s.limits.WorkBudget,
+		MaxQueryBytes:         s.limits.MaxQueryBytes,
+		FullVertex:            projection == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
 	})
 	if viewErr != nil {
 		observation.Outcome, observation.Reason = "failed_precondition", "publication_gap"
@@ -321,9 +300,10 @@ func searchModeLabel(o *pb.SearchOptions) string {
 	}
 }
 
-func searchFuzzinessLabel(value uint32) string {
-	if value <= searchMaxFuzziness {
-		return fmt.Sprintf("%d", value)
+// FuzzinessLabel bounds telemetry even when a request is rejected.
+func (o Observation) FuzzinessLabel() string {
+	if o.Fuzziness <= searchMaxFuzziness {
+		return fmt.Sprintf("%d", o.Fuzziness)
 	}
 	return "other"
 }

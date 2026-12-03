@@ -346,24 +346,31 @@ func (o *s2cParticipant) Floors() (s2cJournalFloor, s2LocalReceipt, error) {
 	}
 	return o.p.floor, o.b.receipt, nil
 }
-func (o *s2cParticipant) ReadLocalCut() (*S1ApplyState, s2LocalReceipt, error) {
+func (o *s2cParticipant) readCommittedReceipt() (s2LocalReceipt, error) {
 	if o == nil {
-		return nil, s2LocalReceipt{}, errS2CClosed
+		return s2LocalReceipt{}, errS2CClosed
 	}
 	o.gate.Lock()
 	defer o.gate.Unlock()
 	defer o.poisonPanic()
-	if e := o.readyLocked(); e != nil {
-		return nil, s2LocalReceipt{}, e
+	if err := o.committedReadReadyLocked(); err != nil {
+		return s2LocalReceipt{}, err
+	}
+	cut, err := o.b.readCommittedCut()
+	if err != nil {
+		o.unknown = err
+	}
+	return cut.receipt, err
+}
+
+func (o *s2cParticipant) committedReadReadyLocked() error {
+	if err := o.readyLocked(); err != nil {
+		return err
 	}
 	if o.chosen != nil {
-		return nil, s2LocalReceipt{}, errS2CPending
+		return errS2CPending
 	}
-	s, r, e := o.b.ReadLocalCut()
-	if e != nil {
-		o.unknown = e
-	}
-	return s, r, e
+	return nil
 }
 func (o *s2cParticipant) LookupOriginal(id FullChangeID) (S1LookupState, *OriginalOutcome, s2LocalReceipt, error) {
 	if o == nil {
@@ -372,11 +379,8 @@ func (o *s2cParticipant) LookupOriginal(id FullChangeID) (S1LookupState, *Origin
 	o.gate.Lock()
 	defer o.gate.Unlock()
 	defer o.poisonPanic()
-	if e := o.readyLocked(); e != nil {
+	if e := o.committedReadReadyLocked(); e != nil {
 		return S1Unresolved, nil, s2LocalReceipt{}, e
-	}
-	if o.chosen != nil {
-		return S1Unresolved, nil, s2LocalReceipt{}, errS2CPending
 	}
 	s, v, r, e := o.b.LookupOriginal(id)
 	if e != nil {

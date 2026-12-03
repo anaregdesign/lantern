@@ -181,13 +181,21 @@ func (t *tarpReceiptTable) scanCertified(ctx context.Context, visit func(mutatio
 	}
 	indexes := tarpReceiptIndexVerifier{
 		tarpReceiptAdmission: tarpReceiptAdmission{t.gen, t.snap},
-		groups:               make(map[mutationreceipt.GroupID]uint32),
 		positionLimit:        t.cut.count,
 	}
 	if _, err := t.scanChecked(ctx, indexes.check, visit); err != nil {
 		return err
 	}
 	return indexes.finish(ctx, t.cut)
+}
+
+func (t *tarpReceiptTable) validateStartupRows(ctx context.Context, policy mutationreceipt.Config, retired *mutationreceipt.RetiredSnapshotValidator) error {
+	return t.scanCertified(ctx, func(epoch mutationreceipt.Epoch, receipt mutationreceipt.Receipt) error {
+		if epoch != t.cut.epoch {
+			return retired.Add(tarpRetiredEpochPolicy(t.policies[epoch]), receipt)
+		}
+		return mutationreceipt.ValidateActiveSnapshotRow(policy, t.cut.highWater, receipt)
+	})
 }
 
 func (t *tarpReceiptTable) capture(ctx context.Context) (mutationreceipt.Snapshot, mutationreceipt.RetiredCatalogSnapshot, error) {

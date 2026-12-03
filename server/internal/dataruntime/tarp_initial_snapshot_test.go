@@ -4008,7 +4008,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				if withDiskSearch {
 					seq = 2
 					hits, err := (searchReader{service: runtime.Executor()}).Capture(ctx, query.Spec{
-						Query: "selected", Limit: 5, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+						Query: "selected", Limit: 5, FullVertex: true,
 					})
 					if err != nil || hits.BackendError != nil || len(hits.Hits) != 1 || hits.Hits[0].GetKey() != key.Head ||
 						hits.Hits[0].GetVertex().GetString_() != "selected" {

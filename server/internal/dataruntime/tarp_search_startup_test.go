@@ -55,8 +55,7 @@ func TestTarpSearchStartupReopensSelectedBaseAndReplaysAcceptedSuffix(t *testing
 		t.Fatalf("did not reuse the authoritative base: %d, %v", reused, err)
 	}
 	got, err := (searchReader{service: executor}).Capture(ctx, query.Spec{
-		Query: "retained", Limit: 5,
-		Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+		Query: "retained", Limit: 5, FullVertex: true,
 	})
 	if err != nil || got.BackendError != nil || len(got.Hits) != 1 ||
 		got.Hits[0].GetKey() != "after-base" || got.Hits[0].GetVertex().GetString_() != "retained" {

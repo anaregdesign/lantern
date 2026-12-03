@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"os"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -408,7 +409,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	cut, err := readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, policy)
+	cut, err := readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, policy, retiredSpoolPath)
 	_ = view.Close()
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
@@ -458,8 +459,9 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 }
 
 // readTarpReceiptStartupState certifies both ledger families before attaching
-// the Store's clock sink. Decoded result bytes stay local to the scan.
-func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config) (tarpReceiptCut, error) {
+// the Store's clock sink. Active groups are joined in index order; retired
+// relationships use fixed-width scratch runs. Result bytes stay in the scan.
+func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config, scratchDir string) (_ tarpReceiptCut, err error) {
 	t, err := openTarpReceiptTable(ctx, gen, snap, policy)
 	if err != nil {
 		return tarpReceiptCut{}, err
@@ -468,15 +470,33 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 	if err != nil {
 		return tarpReceiptCut{}, err
 	}
-	retired, err := mutationreceipt.NewRetiredSnapshotValidator(retiredConfig)
-	if err != nil {
+	policies := uint64(len(t.retired))
+	if t.cut.retiredCount < policies {
+		return tarpReceiptCut{}, errors.New("receipt ledger differs from committed witness")
+	}
+	maxRetiredRows := min(uint64(retiredConfig.MaxEntries), t.cut.retiredCount-policies)
+	// Small histories use an explicit, fixed bound without requiring scratch
+	// beside the database. Larger histories use the same owner as native install.
+	const maxInMemoryRetiredRelationships = 256
+	if maxRetiredRows <= maxInMemoryRetiredRelationships {
+		retiredConfig.MaxEntries = int(max(1, maxRetiredRows))
+		retired, err := mutationreceipt.NewRetiredSnapshotValidator(retiredConfig)
+		if err != nil {
+			return tarpReceiptCut{}, err
+		}
+		return t.cut, t.validateStartupRows(ctx, policy, retired)
+	}
+	if err := prepareRetiredBaselineSpoolDirectory(scratchDir); err != nil {
 		return tarpReceiptCut{}, err
 	}
-	err = t.scanCertified(ctx, func(epoch mutationreceipt.Epoch, receipt mutationreceipt.Receipt) error {
-		if epoch != t.cut.epoch {
-			return retired.Add(tarpRetiredEpochPolicy(t.policies[epoch]), receipt)
-		}
-		return mutationreceipt.ValidateActiveSnapshotRow(policy, t.cut.highWater, receipt)
-	})
+	defer func() { err = errors.Join(err, os.RemoveAll(scratchDir)) }()
+	err = verifyReceiptSnapshotRelationships(ctx, scratchDir, maxRetiredRows, policy.Epoch,
+		func(record func(mutationreceipt.SnapshotRelationship) error) error {
+			retired, err := mutationreceipt.NewRetiredSnapshotValidatorRecordingRelationships(retiredConfig, record)
+			if err != nil {
+				return err
+			}
+			return t.validateStartupRows(ctx, policy, retired)
+		})
 	return t.cut, err
 }

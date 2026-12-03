@@ -1,9 +1,11 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"iter"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -102,14 +104,19 @@ func (r tarpReceiptAdmission) readGroup(group mutationreceipt.GroupID) (tarpRece
 	if err != nil {
 		return tarpReceiptGroupState{}, false, err
 	}
+	state, err := decodeTarpReceiptGroup(raw)
+	return state, err == nil, err
+}
+
+func decodeTarpReceiptGroup(raw []byte) (tarpReceiptGroupState, error) {
 	if len(raw) != 8 {
-		return tarpReceiptGroupState{}, false, errTarpReceiptIndex
+		return tarpReceiptGroupState{}, errTarpReceiptIndex
 	}
 	state := tarpReceiptGroupState{count: binary.BigEndian.Uint32(raw), live: binary.BigEndian.Uint32(raw[4:])}
 	if state.live == 0 || state.live > state.count {
-		return tarpReceiptGroupState{}, false, errTarpReceiptIndex
+		return tarpReceiptGroupState{}, errTarpReceiptIndex
 	}
-	return state, true, nil
+	return state, nil
 }
 
 func (r tarpReceiptAdmission) Group(group mutationreceipt.GroupID) (uint32, bool, error) {
@@ -358,7 +365,6 @@ func (c *tarpReceiptIndexChanges) remove(row mutationreceipt.Receipt) error {
 // expired suffix left by an abrupt stop between bounded expiry batches.
 type tarpReceiptIndexVerifier struct {
 	tarpReceiptAdmission
-	groups                    map[mutationreceipt.GroupID]uint32
 	positionLimit             uint64
 	positions, contrib, bytes uint64
 }
@@ -370,7 +376,6 @@ func (v *tarpReceiptIndexVerifier) check(row mutationreceipt.Receipt) error {
 	if err := v.checkRowBindings(row); err != nil {
 		return err
 	}
-	v.groups[row.Group]++
 	v.positions++
 	if row.HasContrib {
 		v.contrib++
@@ -387,36 +392,76 @@ func (v *tarpReceiptIndexVerifier) finish(ctx context.Context, cut tarpReceiptCu
 	if v.positions != cut.count || v.bytes != cut.bytes {
 		return errTarpReceiptIndex
 	}
-	for id, live := range v.groups {
-		group, found, err := v.readGroup(id)
+	if err := v.verifyGroupPositions(ctx); err != nil {
+		return err
+	}
+	contributions := v.contrib
+	for _, err := range v.snap.KeysPrefix(ctx, tarpServiceKey(v.gen, tarpReceiptContribution)) {
 		if err != nil {
 			return err
 		}
-		if !found || group.live != live {
+		if contributions == 0 {
 			return errTarpReceiptIndex
 		}
+		contributions--
 	}
-	for _, family := range []struct {
-		key   byte
-		count uint64
-	}{
-		{tarpReceiptGroup, uint64(len(v.groups))},
-		{tarpReceiptGroupPosition, v.positions},
-		{tarpReceiptContribution, v.contrib},
-	} {
-		count := family.count
-		for _, err := range v.snap.KeysPrefix(ctx, tarpServiceKey(v.gen, family.key)) {
+	if contributions != 0 {
+		return errTarpReceiptIndex
+	}
+	return ctx.Err()
+}
+
+// Each physical receipt already proved its unique position and group shape.
+// Join the ordered index families to count positions with one group in memory.
+// The exact total additionally rules out postings without an original receipt.
+func (v *tarpReceiptIndexVerifier) verifyGroupPositions(ctx context.Context) error {
+	groupPrefix, groupEnd := tarp.PrefixRange(tarpServiceKey(v.gen, tarpReceiptGroup))
+	nextGroup, stopGroups := iter.Pull2(v.snap.ScanRange(ctx, groupPrefix, groupEnd))
+	defer stopGroups()
+	positionPrefix := tarpServiceKey(v.gen, tarpReceiptGroupPosition)
+	var last mutationreceipt.GroupID
+	var state tarpReceiptGroupState
+	var started bool
+	remaining := v.positions
+	for key, err := range v.snap.KeysPrefix(ctx, positionPrefix) {
+		if err != nil {
+			return err
+		}
+		posting := key[len(positionPrefix):]
+		if len(posting) != len(last)+4 || remaining == 0 {
+			return errTarpReceiptIndex
+		}
+		if !started || !bytes.Equal(posting[:len(last)], last[:]) {
+			if state.live != 0 {
+				return errTarpReceiptIndex
+			}
+			head, err, ok := nextGroup()
 			if err != nil {
 				return err
 			}
-			if count == 0 {
+			copy(last[:], posting)
+			if !ok || !bytes.Equal(head.Key[len(groupPrefix):], last[:]) {
 				return errTarpReceiptIndex
 			}
-			count--
+			state, err = decodeTarpReceiptGroup(head.Value)
+			if err != nil {
+				return err
+			}
+			started = true
 		}
-		if count != 0 {
+		if state.live == 0 || binary.BigEndian.Uint32(posting[len(last):]) >= state.count {
 			return errTarpReceiptIndex
 		}
+		state.live--
+		remaining--
+	}
+	if state.live != 0 || remaining != 0 {
+		return errTarpReceiptIndex
+	}
+	if _, err, ok := nextGroup(); err != nil {
+		return err
+	} else if ok {
+		return errTarpReceiptIndex
 	}
 	return ctx.Err()
 }

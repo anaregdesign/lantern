@@ -13,6 +13,23 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
+func (o *s2cParticipant) ReadLocalCut() (*S1ApplyState, s2LocalReceipt, error) {
+	if o == nil {
+		return nil, s2LocalReceipt{}, errS2CClosed
+	}
+	o.gate.Lock()
+	defer o.gate.Unlock()
+	defer o.poisonPanic()
+	if err := o.committedReadReadyLocked(); err != nil {
+		return nil, s2LocalReceipt{}, err
+	}
+	state, receipt, err := o.b.ReadLocalCut()
+	if err != nil {
+		o.unknown = err
+	}
+	return state, receipt, err
+}
+
 func TestS2CParticipantIndependentConfiguration(t *testing.T) {
 	f := s2cTestCluster(t, 3)
 	cases := map[string]func(*s2cParticipantConfig){
@@ -232,6 +249,9 @@ func TestS2CParticipantPendingChoiceRefusesOriginPersistence(t *testing.T) {
 		t.Fatal("expected definite pending materialization", e)
 	}
 	before := o.p.floor
+	if receipt, e := o.readCommittedReceipt(); !errors.Is(e, errS2CPending) || receipt != (s2LocalReceipt{}) {
+		t.Fatal("committed read passed a pending choice", receipt, e)
+	}
 	op := s1Operation(t, n.fixture.genesis.state.projection, testIdentity(), s1Changes(s1ReaderRole()))
 	id := FullChangeID{S1Version, op.reviewed.Domain, op.reviewed.Cohort, 1, [16]byte{19}}
 	raw := s2cTestSeal(t, n.fixture.trust, 3, n.fixture.keys[3], id, op, 19, false)
