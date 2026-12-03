@@ -28,6 +28,7 @@ type storageResidency[S comparable, T any] struct {
 	db                 *graphstore.DB
 	expectedGeneration uint64
 	fault              atomic.Pointer[error]
+	vertexD4           atomic.Pointer[graphstore.VertexTombstoneWitness]
 	recoveryAt         time.Time
 	recoveryExpired    bool
 	// Count the applied physical Vertex set independently of payload residency.

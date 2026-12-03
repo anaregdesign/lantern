@@ -725,6 +725,11 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				t.Helper()
 				c := NewGraphCacheWithStaging[string, string](0)
 				c.applicationClock = func() time.Time { return now }
+				if mode != "standalone" {
+					if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
 				view, err := db.Read()
 				if err != nil {
 					t.Fatal(err)
@@ -742,6 +747,11 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				if mode != "standalone" && c.vertexCausalBarriers != nil {
 					t.Fatal("serving recovery materialized the settled barrier")
 				}
+				if mode != "standalone" {
+					if err := c.CertifyStorageVertexTombstones(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
 				return c
 			}
 			c := restore(db)
@@ -758,6 +768,10 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				t.Fatal("fixture did not recover the acknowledged Vertex without a resident clock")
 			}
 			before := c.CausalMetadataStats()
+			applied := c.AppliedVertexTombstoneWitness()
+			if applied.Certified() != (mode != "standalone") {
+				t.Fatalf("unexpected D4 ownership for %s", mode)
+			}
 			if before.VertexEntries != 3 || !before.OldestVertexRetentionDeadline.Equal(d4Deadline) {
 				t.Fatalf("initial causal stats = %+v", before)
 			}
@@ -765,6 +779,9 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				t.Helper()
 				if got := c.CausalMetadataStats(); got != before {
 					t.Fatalf("rejected expiry changed causal stats: %+v → %+v", before, got)
+				}
+				if got := c.AppliedVertexTombstoneWitness(); got != applied {
+					t.Fatal("uncommitted expiry changed the applied D4 witness")
 				}
 				if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
 					got, found, err := rows.GetFloor(snap, gen, key)
@@ -811,6 +828,17 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 
 			now = d4Deadline.Add(-time.Second)
 			after := c.CausalMetadataStats()
+			if applied.Certified() {
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					want, err := view.VertexTombstoneWitness(ctx)
+					if err != nil || want == applied || c.AppliedVertexTombstoneWitness() != want {
+						t.Fatalf("committed expiry D4 publication = %+v, want %+v/%v", c.AppliedVertexTombstoneWitness(), want, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if mode != "standalone" && c.vertexCausalBarriers != nil {
 				t.Fatal("D4 expiry materialized the surviving settled D3")
 			}

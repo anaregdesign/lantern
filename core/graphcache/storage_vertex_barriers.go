@@ -137,6 +137,9 @@ func (c *GraphCache[S, T]) hasAppliedVertexTombstoneOnCutLocked(ctx context.Cont
 		if edit, changed := c.vertexTombstoneEdits[key]; changed {
 			return edit.ts != (hlc.Timestamp{}), nil
 		}
+		if err := c.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
+			return false, err
+		}
 		floor, certified, err := c.storage.rows.CertifiedVertexTombstone(ctx, view.Rows(), key)
 		if err != nil {
 			return false, c.onlineStorageError(ctx, err)
@@ -176,6 +179,11 @@ func (c *GraphCache[S, T]) rangeVertexTombstoneDeadlinesLocked(visit func(S, tim
 }
 
 func (c *GraphCache[S, T]) setVertexTombstoneProjectionLocked(key S, entry tombstoneEntry) {
+	previous, _ := c.vertexTombstoneDeadlines.deadline(key)
+	c.setVertexTombstoneProjectionFromPreimageLocked(key, previous, entry)
+}
+
+func (c *GraphCache[S, T]) setVertexTombstoneProjectionFromPreimageLocked(key S, previous time.Time, entry tombstoneEntry) {
 	if !c.readsSettledVertexTombstones() {
 		if c.vertexTombstones == nil {
 			c.vertexTombstones = make(map[S]tombstoneEntry)
@@ -184,14 +192,18 @@ func (c *GraphCache[S, T]) setVertexTombstoneProjectionLocked(key S, entry tombs
 	}
 	// The durable codec requires a finite D4 deadline. Direct Core writes
 	// can still carry an untimed applied floor before storage admission.
-	c.updateVertexTombstoneDeadlineLocked(key, entry.expiration, c.vertexDeadlinesOwnMembership || !entry.expiration.IsZero())
+	c.setVertexTombstoneDeadlineLocked(key, previous, entry.expiration, c.vertexDeadlinesOwnMembership || !entry.expiration.IsZero())
 }
 
 func (c *GraphCache[S, T]) dropVertexTombstoneProjectionLocked(key S) bool {
-	_, present := c.vertexTombstoneDeadlineLocked(key)
-	delete(c.vertexTombstones, key)
-	c.updateVertexTombstoneDeadlineLocked(key, time.Time{}, false)
+	deadline, present := c.vertexTombstoneDeadlineLocked(key)
+	c.clearVertexTombstoneProjectionFromPreimageLocked(key, deadline)
 	return present
+}
+
+func (c *GraphCache[S, T]) clearVertexTombstoneProjectionFromPreimageLocked(key S, deadline time.Time) {
+	delete(c.vertexTombstones, key)
+	c.setVertexTombstoneDeadlineLocked(key, deadline, time.Time{}, false)
 }
 
 func (c *GraphCache[S, T]) appliedVertexTombstoneFromCutLocked(view *graphstore.ReadView, key S) (graphstore.Floor, error) {

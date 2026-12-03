@@ -248,7 +248,7 @@ func (s *stagedVertexMutation[S, T]) applyPutLocked(
 				s.cache.recordVertexCausalBarrierWithIdentityLocked(item.Key, ts, coldClock)
 				s.cache.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClock)
 			}
-			s.clearVertexTombstoneLocked(item.Key)
+			s.clearVertexTombstoneLocked(item.Key, before[item.Key].tombstone)
 			s.cache.releaseVertexBarrierPreimageLocked()
 		}
 	})
@@ -379,21 +379,22 @@ func (s *stagedVertexMutation[S, T]) setVertexTombstoneLocked(
 	if !ok {
 		return
 	}
-	before := knownIdentity || c.vertexHasCausalStateLocked(key)
-	c.setVertexTombstoneProjectionLocked(key, retained)
+	c.applyVertexTombstoneWithPreimageLocked(key, previous, retained, knownIdentity)
 	if !previous.matchesFloor(retained.floor()) {
 		c.trackVertexTombstoneEditLocked(key, retained)
 	}
-	c.updateVertexCausalIdentityLocked(key, before, true)
 }
 
-func (s *stagedVertexMutation[S, T]) clearVertexTombstoneLocked(key S) {
+func (s *stagedVertexMutation[S, T]) clearVertexTombstoneLocked(key S, preimage graphstore.Floor) {
 	c := s.cache
-	present := c.dropVertexTombstoneProjectionLocked(key)
-	if present {
-		c.trackVertexTombstoneEditLocked(key, tombstoneEntry{})
-		c.updateVertexCausalIdentityLocked(key, true, c.vertexHasCausalStateLocked(key))
+	previous := c.vertexTombstoneBeforeApplyLocked(key, preimage)
+	if previous.ts == (hlc.Timestamp{}) {
+		return
 	}
+	c.clearVertexTombstoneProjectionFromPreimageLocked(key, previous.expiration)
+	c.trackVertexTombstoneEditLocked(key, tombstoneEntry{})
+	_, clocked := c.vertexHLC[key]
+	c.updateVertexCausalIdentityLocked(key, true, clocked || c.vertexBarrierForApplyLocked(key) != (hlc.Timestamp{}))
 }
 
 func (s *stagedVertexMutation[S, T]) rollbackLocked() {

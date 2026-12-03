@@ -36,10 +36,17 @@ func (c *GraphCache[S, T]) setVertexTombstoneWithIdentityLocked(key S, ts hlc.Ti
 	if !accepted {
 		return
 	}
-	c.installVertexTombstoneLocked(key, retained, knownIdentity)
+	c.applyVertexTombstoneWithPreimageLocked(key, previous, retained, knownIdentity)
 	if !previous.matchesFloor(retained.floor()) {
 		c.trackVertexTombstoneEditLocked(key, retained)
 	}
+}
+
+func (c *GraphCache[S, T]) applyVertexTombstoneWithPreimageLocked(key S, previous, retained tombstoneEntry, knownIdentity bool) {
+	_, clocked := c.vertexHLC[key]
+	before := knownIdentity || previous.ts != (hlc.Timestamp{}) || clocked || c.vertexBarrierForApplyLocked(key) != (hlc.Timestamp{})
+	c.setVertexTombstoneProjectionFromPreimageLocked(key, previous.expiration, retained)
+	c.updateVertexCausalIdentityLocked(key, before, true)
 }
 
 // Recovery uses this projection path for already committed tombstone rows.

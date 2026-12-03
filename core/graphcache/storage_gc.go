@@ -132,7 +132,7 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 			}
 		}
 		var expiredFloors []graphstore.FloorExpiry[S]
-		err := c.storage.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
+		prepare := func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
 			expiredFloors = expiredFloors[:0]
 			if err := c.storeRowsLocked(ctx, c.storage.rows, snap, b, gen, keys); err != nil {
 				return err
@@ -162,7 +162,15 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 				}
 			}
 			return nil
-		})
+		}
+		expected := c.AppliedVertexTombstoneWitness()
+		var published graphstore.VertexTombstoneWitness
+		var err error
+		if expected.Certified() {
+			published, err = c.storage.db.UpdateRowsWithVertexTombstoneWitness(ctx, prepare, nil, expected)
+		} else {
+			err = c.storage.db.UpdateRows(ctx, prepare)
+		}
 		if err != nil {
 			return c.storage.fence(err)
 		}
@@ -173,7 +181,7 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 		for _, effect := range expiredFloors {
 			c.installExpiryFloorLocked(effect, false)
 		}
-		return nil
+		return c.StorageVertexTombstonesPublished(expected, published)
 	}
 	for group := range slices.Chunk(work.vertices, 128) {
 		if err := apply(StorageKeys[S]{Vertices: group}, nil); err != nil {
@@ -250,13 +258,25 @@ func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance
 			if fault := c.StorageError(); fault != nil {
 				return fault
 			}
-			next, effects, err := c.storage.rows.ReclaimExpiredChunk(ctx, c.storage.db, now, plan)
+			expected := c.AppliedVertexTombstoneWitness()
+			var next graphstore.ExpiryCursor
+			var effects graphstore.ExpiryEffects[S]
+			var published graphstore.VertexTombstoneWitness
+			var err error
+			if expected.Certified() {
+				next, effects, published, err = c.storage.rows.ReclaimExpiredChunkWithVertexTombstoneWitness(ctx, c.storage.db, now, plan, expected)
+			} else {
+				next, effects, err = c.storage.rows.ReclaimExpiredChunk(ctx, c.storage.db, now, plan)
+			}
 			if err != nil {
 				return c.onlineStorageError(ctx, err)
 			}
 			removedEdges, err := c.installExpiryEffectsLocked(effects)
 			if err != nil {
 				return c.storage.fence(err)
+			}
+			if err := c.StorageVertexTombstonesPublished(expected, published); err != nil {
+				return err
 			}
 			vertices += len(effects.Vertices)
 			edges += removedEdges
@@ -587,15 +607,18 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 	key := floor.Key
 	switch key.Kind {
 	case graphstore.VertexTombstone:
-		deadline, present := c.vertexTombstoneDeadlineLocked(key.Key)
-		if !present || !deadline.Equal(floor.Floor.Expiration) {
-			return
+		settled := c.readsSettledVertexTombstones()
+		if !settled || !c.AppliedVertexTombstoneWitness().Certified() {
+			deadline, present := c.vertexTombstoneDeadlineLocked(key.Key)
+			if !present || !deadline.Equal(floor.Floor.Expiration) {
+				return
+			}
 		}
 		if pending, changed := c.vertexTombstoneEdits[key.Key]; changed {
 			if !pending.matchesFloor(floor.Floor) {
 				return
 			}
-		} else if !c.readsSettledVertexTombstones() && !c.vertexTombstones[key.Key].matchesFloor(floor.Floor) {
+		} else if !settled && !c.vertexTombstones[key.Key].matchesFloor(floor.Floor) {
 			return
 		}
 		hasBarrier := floor.RetainedVertexBarrier
@@ -607,7 +630,8 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 			_, clocked := c.vertexHLC[key.Key]
 			retainedClock = retainedClock || clocked
 		}
-		c.clearVertexTombstoneWithRetainedIdentityLocked(key.Key, retainedClock || hasBarrier)
+		c.clearVertexTombstoneProjectionFromPreimageLocked(key.Key, floor.Floor.Expiration)
+		c.updateVertexCausalIdentityLocked(key.Key, true, retainedClock || hasBarrier)
 		c.releaseVertexTombstoneEditLocked(key.Key, floor.Floor)
 	case graphstore.EdgeTombstone:
 		c.clearEdgeTombstoneLocked(key.Tail, key.Head)

@@ -168,6 +168,51 @@ func (g *Generation) Publish(ctx context.Context, validate func(active, staged u
 	return g.publishLocked(ctx, validate)
 }
 
+// PublishWithVertexTombstoneWitness verifies the applied D4 witness against
+// the active cut and returns the selected image's witness on success. It is
+// read before the marker changes on the same exact cut as validate.
+func (g *Generation) PublishWithVertexTombstoneWitness(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected VertexTombstoneWitness,
+) (VertexTombstoneWitness, error) {
+	db := g.db
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	var selected VertexTombstoneWitness
+	if err := g.publishLocked(ctx, g.vertexTombstoneSelection(ctx, validate, expected, &selected)); err != nil {
+		return VertexTombstoneWitness{}, err
+	}
+	return selected, nil
+}
+
+func (g *Generation) vertexTombstoneSelection(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected VertexTombstoneWitness, selected *VertexTombstoneWitness,
+) func(active, staged uint64, snap *tarp.Snapshot) error {
+	db := g.db
+	return func(active, staged uint64, snap *tarp.Snapshot) error {
+		if expected.Certified() {
+			revision, err := readVertexTombstoneRevision(ctx, snap, active)
+			if err != nil {
+				return err
+			}
+			if found := db.vertexTombstoneWitness(db.lineage, revision); expected != found {
+				return fmt.Errorf("%w: Vertex tombstone selector cut differs from applied witness", ErrInvalidRow)
+			}
+		}
+		revision, err := readVertexTombstoneRevision(ctx, snap, staged)
+		if err != nil {
+			return err
+		}
+		*selected = db.vertexTombstoneWitness(staged, revision)
+		if expected.Certified() && !selected.Certified() {
+			return fmt.Errorf("%w: selected Graph has no Vertex tombstone revision", ErrInvalidRow)
+		}
+		if validate != nil {
+			return validate(active, staged, snap)
+		}
+		return nil
+	}
+}
+
 func (g *Generation) publishLocked(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error) error {
 	db := g.db
 	if err := db.available(); err != nil {

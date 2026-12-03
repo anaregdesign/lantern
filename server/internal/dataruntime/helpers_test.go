@@ -522,14 +522,21 @@ func (s *snapshotFrameSink) Send(frame *pb.SnapshotResponse) error {
 	return nil
 }
 
-func requireCertifiedVertexDeadlines(t *testing.T, db *graphstore.DB) {
+func requireCertifiedVertexDeadlines(t *testing.T, runtime *ServingRuntime) graphstore.VertexTombstoneWitness {
 	t.Helper()
-	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+	var witness graphstore.VertexTombstoneWitness
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		if _, certified, err := view.Rows().OldestVertexTombstoneDeadline(t.Context()); err != nil || !certified {
 			t.Fatalf("generation %d deadline certification = %t/%v", view.Generation, certified, err)
 		}
-		return nil
+		var err error
+		witness, err = view.VertexTombstoneWitness(t.Context())
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if got := runtime.graph.AppliedVertexTombstoneWitness(); got != witness || !got.Certified() {
+		t.Fatalf("applied D4 witness disagrees with active generation: %+v, want %+v", got, witness)
+	}
+	return witness
 }

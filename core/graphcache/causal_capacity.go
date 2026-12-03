@@ -229,6 +229,10 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 
 func (c *GraphCache[S, T]) updateVertexTombstoneDeadlineLocked(key S, deadline time.Time, retained bool) {
 	previous, _ := c.vertexTombstoneDeadlines.deadline(key)
+	c.setVertexTombstoneDeadlineLocked(key, previous, deadline, retained)
+}
+
+func (c *GraphCache[S, T]) setVertexTombstoneDeadlineLocked(key S, previous, deadline time.Time, retained bool) {
 	if retained {
 		c.vertexTombstoneDeadlines.upsert(key, deadline)
 	} else {

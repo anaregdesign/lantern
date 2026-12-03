@@ -296,6 +296,9 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err = db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
+	if err = graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		return nil, errors.Join(err, rt.log.Close())
+	}
 	return rt, nil
 }
 

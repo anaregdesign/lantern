@@ -20,6 +20,9 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
 	previous, err := db.Read()
 	if err != nil {
 		t.Fatal(err)
@@ -29,6 +32,10 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 			t.Error(err)
 		}
 	}()
+	priorWitness, err := previous.VertexTombstoneWitness(ctx)
+	if err != nil || !priorWitness.Certified() {
+		t.Fatalf("previous cut witness = %+v/%v", priorWitness, err)
+	}
 	target, err := db.BeginGeneration()
 	if err != nil {
 		t.Fatal(err)
@@ -43,6 +50,9 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 		t.Fatal(err)
 	}
 	if err := target.BuildTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if view, selected, err := target.PublishAndPinSealedGraph(ctx, nil); view != nil || selected || !errors.Is(err, ErrGenerationGraphUnverified) {
@@ -61,9 +71,15 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 	if view, selected, err := target.PublishAndPinSealedGraph(ctx, validate); view != nil || selected || !errors.Is(err, denied) {
 		t.Fatalf("refused publish = %v/%t/%v", view, selected, err)
 	}
-	view, selected, err := target.PublishAndPinSealedGraph(ctx, nil)
-	if err != nil || !selected || view == nil {
-		t.Fatalf("publish and pin = %v/%t/%v", view, selected, err)
+	if err := target.Apply(func(gen uint64, writer Writer) error {
+		writer.Delete(vertexTombstoneRevisionKey(gen))
+		return nil
+	}); !errors.Is(err, ErrGenerationGraphSealed) {
+		t.Fatalf("modified D4 revision after seal: %v", err)
+	}
+	view, selectedWitness, selected, err := target.PublishAndPinSealedGraphWithVertexTombstoneWitness(ctx, nil, priorWitness)
+	if err != nil || !selected || view == nil || !selectedWitness.Certified() || selectedWitness == priorWitness {
+		t.Fatalf("guarded publish and pin = %v/%+v/%t/%v", view, selectedWitness, selected, err)
 	}
 	defer func() {
 		if err := view.Close(); err != nil {
@@ -85,6 +101,9 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 	if !target.MatchesSelectedRead(view) || target.MatchesSelectedRead(previous) {
 		t.Fatal("selected read check accepted the predecessor or rejected the immutable marker pin")
 	}
+	if found, err := view.VertexTombstoneWitness(ctx); err != nil || found != selectedWitness {
+		t.Fatalf("exact pin witness = %+v/%v, want %+v", found, err, selectedWitness)
+	}
 	if late, err := target.PinSelectedSealedGraph(ctx); late != nil || !errors.Is(err, ErrGenerationChanged) {
 		t.Fatalf("late pin = %v/%v", late, err)
 	}
@@ -103,6 +122,9 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 	if err := db.WithReadView(func(current *ReadView) error {
 		if target.MatchesSelectedRead(current) {
 			t.Fatal("selected read check accepted a later Service revision")
+		}
+		if found, err := current.VertexTombstoneWitness(ctx); err != nil || found != selectedWitness {
+			t.Fatalf("service write changed D4 witness: %+v/%v", found, err)
 		}
 		got, err := current.Snapshot.Get(service)
 		if err != nil || string(got) != "advanced" || current.Revision != view.Revision+1 {

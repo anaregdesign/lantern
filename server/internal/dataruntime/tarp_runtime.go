@@ -34,11 +34,14 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 	if err = db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
 		return nil, errors.Join(err, r.log.Close())
 	}
+	if err = graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		return nil, errors.Join(err, r.log.Close())
+	}
 	return r, nil
 }
 
 func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB, opts mutationlog.Options, stage TarpGraphStager, namespace string, policy *mutationreceipt.Config, fingerprint [32]byte) (*ServingRuntime, error) {
-	if db == nil || graph == nil || stage == nil || opts.WAL != nil || opts.Retained != nil {
+	if db == nil || graph == nil || !graph.StorageBoundTo(db) || stage == nil || opts.WAL != nil || opts.Retained != nil {
 		return nil, errors.New("Tarp graph runtime requires an owned graph, database and graph stager")
 	}
 	if err := validateDataFormat(namespace); err != nil {

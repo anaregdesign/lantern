@@ -296,7 +296,7 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 			_ = admissionView.Close()
 		}
 	}()
-	err = r.db.UpdateRowsWithApplyWindow(context.Background(), func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+	prepare := func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 		cut, err := r.readCut(snap, gen)
 		if err != nil {
 			return err
@@ -399,7 +399,14 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		}
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
 		return nil
-	}, window)
+	}
+	expectedD4 := r.graph.AppliedVertexTombstoneWitness()
+	var publishedD4 graphstore.VertexTombstoneWitness
+	if expectedD4.Certified() {
+		publishedD4, err = r.db.UpdateRowsWithVertexTombstoneWitness(context.Background(), prepare, window, expectedD4)
+	} else {
+		err = r.db.UpdateRowsWithApplyWindow(context.Background(), prepare, window)
+	}
 	if err == nil {
 		// A scoped writer publishes only its own rows. Leave other pending
 		// effects in the affected Edge journals intact.
@@ -445,6 +452,9 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 			} else {
 				r.graph.StoragePublished(keys)
 			}
+		}
+		if err := r.graph.StorageVertexTombstonesPublished(expectedD4, publishedD4); err != nil {
+			return nil, &tarp.OpError{Operation: "acknowledge Vertex tombstone publication", Outcome: tarp.Committed, Err: err}
 		}
 		return reference, nil
 	}

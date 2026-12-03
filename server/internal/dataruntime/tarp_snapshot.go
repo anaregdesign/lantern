@@ -455,6 +455,16 @@ type selectedGraphSnapshotRebuild struct {
 	withPin bool
 	view    *graphstore.ReadView
 	pinErr  error
+	d4      *snapshotVertexTombstonePublication
+}
+
+type snapshotVertexTombstonePublication struct {
+	graph               *graphcache.GraphCache[string, *pb.Vertex]
+	expected, published graphstore.VertexTombstoneWitness
+}
+
+func (p *snapshotVertexTombstonePublication) acknowledge() error {
+	return p.graph.StorageVertexTombstonesPublished(p.expected, p.published)
 }
 
 func (s *snapshotProjectionStage) selectedRebuild(withPin bool) *selectedGraphSnapshotRebuild {
@@ -465,12 +475,28 @@ func (s *snapshotProjectionStage) selectedRebuild(withPin bool) *selectedGraphSn
 }
 
 func (r *selectedGraphSnapshotRebuild) publish(
-	ctx context.Context, target *graphstore.Generation, validate func(active, staged uint64, snap *tarp.Snapshot) error,
+	ctx context.Context, target *graphstore.Generation, d4 *snapshotVertexTombstonePublication,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error,
 ) error {
-	if r == nil || !r.withPin {
-		return target.Publish(ctx, validate)
+	if r != nil {
+		r.d4 = d4
 	}
-	view, selected, err := target.PublishAndPinSealedGraph(ctx, validate)
+	if r == nil || !r.withPin {
+		if !d4.expected.Certified() {
+			return target.Publish(ctx, validate)
+		}
+		var err error
+		d4.published, err = target.PublishWithVertexTombstoneWitness(ctx, validate, d4.expected)
+		return err
+	}
+	var view *graphstore.ReadView
+	var selected bool
+	var err error
+	if d4.expected.Certified() {
+		view, d4.published, selected, err = target.PublishAndPinSealedGraphWithVertexTombstoneWitness(ctx, validate, d4.expected)
+	} else {
+		view, selected, err = target.PublishAndPinSealedGraph(ctx, validate)
+	}
 	r.view = view
 	if selected {
 		// Even a failed pin follows a confirmed marker. Publish the
@@ -490,12 +516,18 @@ func (r *selectedGraphSnapshotRebuild) abort() {
 }
 
 func (r *selectedGraphSnapshotRebuild) complete(ctx context.Context) error {
+	var err error
 	if !r.withPin {
-		return r.stage.Complete(ctx)
+		err = r.stage.Complete(ctx)
+	} else {
+		view := r.view
+		r.view = nil
+		err = r.stage.CompletePinned(ctx, view, r.pinErr)
 	}
-	view := r.view
-	r.view = nil
-	return r.stage.CompletePinned(ctx, view, r.pinErr)
+	if err != nil {
+		return err
+	}
+	return r.d4.acknowledge()
 }
 
 // publishTarpGraphSnapshot runs under the final publication latch. The
@@ -539,6 +571,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 		return nil, err
 	}
 	selectedRebuild := graphStage.selectedRebuild(r.diskSearch != nil)
+	d4 := &snapshotVertexTombstonePublication{graph: r.graph, expected: r.graph.AppliedVertexTombstoneWitness()}
 	defer func() {
 		if rebuild != nil {
 			return
@@ -562,7 +595,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
-		err := selectedRebuild.publish(ctx, projection.target, func(active, staged uint64, snap *tarp.Snapshot) error {
+		err := selectedRebuild.publish(ctx, projection.target, d4, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if err := check(); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
@@ -618,6 +651,9 @@ func (s *Executor) publishTarpGraphSnapshot(
 		} else {
 			s.runtime.graph.StorageGenerationPublished()
 		}
+	}
+	if err == nil {
+		err = d4.acknowledge()
 	}
 	return nil, err
 }
@@ -1127,11 +1163,12 @@ func (s *Executor) publishTarpReceiptBaseline(
 	if err != nil {
 		return &mutationlog.DefiniteWALAbort{Cause: err}
 	} // no active head changed
+	d4 := &snapshotVertexTombstonePublication{graph: r.graph, expected: r.graph.AppliedVertexTombstoneWitness()}
 	_, err = s.log.CommitPreparedBoundary(marker, marker.RestoreFloor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || entry.Seq != cut.last {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}
 		}
-		err := rebuild.publish(ctx, projection.target, func(active, staged uint64, snap *tarp.Snapshot) error {
+		err := rebuild.publish(ctx, projection.target, d4, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if active != base.generation || !projection.matchesCuts(active, staged) {
 				return graphstore.ErrGenerationChanged
 			}
@@ -1168,5 +1205,8 @@ func (s *Executor) publishTarpReceiptBaseline(
 		}
 		return err
 	}, release)
+	if err == nil && rebuild == nil {
+		err = d4.acknowledge()
+	}
 	return err
 }
