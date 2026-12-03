@@ -73,7 +73,7 @@ func (p *changeProjection) vertex(ctx context.Context, physical string, charge f
 				vertex = &pb.Vertex{Key: physical, Value: &pb.Vertex_Nil{Nil: true}}
 			}
 			if proto.Size(vertex) > maxChangeFrameBytes-changeCursorWireReserve {
-				return changeFrameError()
+				return changeGapError() // The requested VALUE projection cannot represent this image.
 			}
 			if read.cut == nil {
 				vertex = detachedGraphVertex(vertex)
@@ -113,7 +113,7 @@ func (p *changeProjection) edge(ctx context.Context, physical *pb.EdgeKey) (*pb.
 				return err
 			}
 			if count != 1 {
-				return changeGapError()
+				return changeInvalidSource()
 			}
 			return nil
 		}); err != nil {
@@ -126,9 +126,13 @@ func (p *changeProjection) edge(ctx context.Context, physical *pb.EdgeKey) (*pb.
 // Keep each current image within its existing one-shot publication check.
 // A durable runtime resolves it from the selected storage rows in that cut.
 func (p *changeProjection) withCommittedRows(ctx context.Context, capture func(graphRead) error) error {
-	return p.svc.withCommittedView(func() error {
+	err := p.svc.withCommittedView(func() error {
 		return p.svc.captureGraphRows(ctx, capture)
 	})
+	if connect.CodeOf(err) == connect.CodeFailedPrecondition {
+		return changeSourceError(err)
+	}
+	return rpcwire.ContextError(err)
 }
 
 func changeFrameError() error {
@@ -140,7 +144,6 @@ func changeFrameError() error {
 // error after earlier frames has no cursor: replay may duplicate invalidations.
 func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, advance func(bool) ([]byte, error), send func(*pb.WatchChangesResponse) error) error {
 	var pending *pb.WatchChangesResponse
-	var sendErr, materializationErr error
 	frameSize := 0
 	var charge func(int) error
 	if reserve := rpcwire.ResponseMaterializationFrom(ctx); p.value && reserve != nil {
@@ -149,8 +152,7 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 			// renderer drops that frame after sending, so each lookup only
 			// borrows space for the frame it can still retain.
 			retained := vertexRetainedFactor*uint64(frameSize) + vertexPositionBytes*uint64(len(pending.GetInvalidations()))
-			materializationErr = reserve(retained + vertexPositionBytes + vertexFetchFactor*uint64(n))
-			return materializationErr
+			return reserve(retained + vertexPositionBytes + vertexFetchFactor*uint64(n))
 		}
 	}
 	add := func(item *pb.ChangeInvalidation) error {
@@ -159,12 +161,11 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 		}
 		itemSize := proto.Size(&pb.WatchChangesResponse{Invalidations: []*pb.ChangeInvalidation{item}})
 		if itemSize+changeCursorWireReserve > maxChangeFrameBytes {
-			return changeFrameError()
+			return changeGapError()
 		}
 		if pending != nil && (len(pending.Invalidations) == maxIdentityChunkItems || frameSize+itemSize+changeCursorWireReserve > maxChangeFrameBytes) {
-			sendErr = send(pending)
-			if sendErr != nil {
-				return sendErr
+			if err := send(pending); err != nil {
+				return err
 			}
 			pending, frameSize = nil, 0
 		}
@@ -175,7 +176,7 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 		frameSize += itemSize
 		return nil
 	}
-	err := projectMutationIdentities(mutation, func(frame *pb.SubscribeResponse) error {
+	emit := func(frame *pb.SubscribeResponse) error {
 		if err := ctx.Err(); err != nil {
 			return rpcwire.ContextError(err)
 		}
@@ -199,20 +200,20 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 			}
 		}
 		return nil
-	})
-	if err != nil {
-		// The identity projector also returns callback failures. Preserve
-		// transport status while keeping unproven progress a redacted gap.
-		if sendErr != nil {
-			return sendErr
+	}
+	var outputErr error
+	if err := projectMutationIdentities(mutation, func(frame *pb.SubscribeResponse) error {
+		outputErr = emit(frame)
+		return outputErr
+	}); err != nil {
+		if outputErr != nil {
+			return outputErr
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return rpcwire.ContextError(ctxErr)
+		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
+			// A predicate-shaped legacy mutation cannot prove its victims.
+			return changeGapError()
 		}
-		if materializationErr != nil && errors.Is(err, materializationErr) {
-			return materializationErr
-		}
-		return changeGapError()
+		return changeInvalidSource()
 	}
 	cursor, err := advance(pending != nil)
 	if err != nil {

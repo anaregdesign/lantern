@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -264,5 +265,148 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 	defer admission.mu.Unlock()
 	if admission.active != 0 || admission.bytes != 0 {
 		t.Fatalf("Watch left %d bytes and %d requests", admission.bytes, admission.active)
+	}
+}
+
+type holdChangeBootstrap struct{ release <-chan struct{} }
+
+func (holdChangeBootstrap) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc { return next }
+func (holdChangeBootstrap) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+	return next
+}
+func (h holdChangeBootstrap) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		return next(ctx, heldChangeBootstrapConn{StreamingHandlerConn: conn, ctx: ctx, release: h.release})
+	}
+}
+
+type heldChangeBootstrapConn struct {
+	connect.StreamingHandlerConn
+	ctx     context.Context
+	release <-chan struct{}
+}
+
+func (c heldChangeBootstrapConn) Send(message any) error {
+	if err := c.StreamingHandlerConn.Send(message); err != nil {
+		return err
+	}
+	if frame, ok := message.(*pb.WatchChangesResponse); ok && frame.GetBootstrap() {
+		select {
+		case <-c.ctx.Done():
+			return c.ctx.Err()
+		case <-c.release:
+		}
+	}
+	return nil
+}
+
+func TestSecurityChangesNativeLiveLossPreservesOpaqueResumeOverHTTP2(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		capacity, buffer int
+		wantGap          bool
+	}{
+		{name: "queue full while history is retained", capacity: 16, buffer: 1},
+		{name: "oldest ticket evicted with queue space", capacity: 2, buffer: 16, wantGap: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cache := NewGraphCache(CacheConfig{CacheSettings: CacheSettings{TTL: time.Hour}}, SearchConfig{})
+			data, err := service.OpenGraphDatabase(ctx, filepath.Join(t.TempDir(), "data"), hlc.NodeID{9}, cache, mutationlog.Options{
+				Capacity: tc.capacity, SubscriberBuffer: tc.buffer,
+			}, "namespaced-v1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = data.Close() })
+			runtime, closeRuntime, err := NewSecurityRuntime(ctx, SecurityConfig{Mode: "off"}, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(closeRuntime)
+			release := make(chan struct{})
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			_, handler, err := runtime.PublicChangeHTTPHandler(data.Executor(), service.ChangeServiceOptions{
+				CursorKeys: []service.ChangeCursorKey{{Version: 1, Key: [32]byte{7}}}, CurrentKeyVersion: 1,
+			}, connect.WithInterceptors(holdChangeBootstrap{release: release}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewUnstartedServer(handler)
+			server.EnableHTTP2 = true
+			server.StartTLS()
+			t.Cleanup(server.Close)
+			client := graphv1connect.NewLanternChangeServiceClient(server.Client(), server.URL)
+			watch := func(prefix string, cursor []byte) *connect.ServerStreamForClient[pb.WatchChangesResponse] {
+				t.Helper()
+				stream, err := client.WatchChanges(ctx, connect.NewRequest(&pb.WatchChangesRequest{
+					Prefix: prefix, Bootstrap: cursor == nil, Cursor: cursor, Projection: pb.ChangeProjection_CHANGE_PROJECTION_VALUE,
+				}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = stream.Close() })
+				return stream
+			}
+			active := watch("watched:", nil)
+			if !active.Receive() || !active.Msg().GetBootstrap() || len(active.Msg().GetCursor()) == 0 {
+				t.Fatal("bootstrap never sent its opaque cursor", active.Err())
+			}
+			cursor := bytes.Clone(active.Msg().GetCursor())
+			// The server has sent its checkpoint but cannot take another frame.
+			// The relay dispatch's one-slot handoff makes overflow deterministic
+			// before these commits finish even with the forwarder's extra slot.
+			for i := range 8 {
+				key := fmt.Sprintf("watched:%d", i)
+				if i == 1 {
+					key = "watched:0" // replay's first invalidation samples the newer current image
+				}
+				if i == 2 {
+					key = "hidden:2"
+				}
+				if _, err := data.Executor().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+					Key: "data:" + key, Value: &pb.Vertex_Int64{Int64: int64(i)},
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(release)
+			if active.Receive() || connect.CodeOf(active.Err()) != connect.CodeUnavailable {
+				t.Fatalf("live loss should close with an explicit retryable status without advancing the cursor: %v", active.Err())
+			}
+			wrongScope := watch("wrong:", cursor)
+			if wrongScope.Receive() || connect.CodeOf(wrongScope.Err()) != connect.CodeFailedPrecondition {
+				t.Fatalf("changed request scope accepted this cursor: %v", wrongScope.Err())
+			}
+			resumed := watch("watched:", cursor)
+			if tc.wantGap {
+				if resumed.Receive() || connect.CodeOf(resumed.Err()) != connect.CodeFailedPrecondition {
+					t.Fatalf("authenticated resume did not prove the missing retained history: %v", resumed.Err())
+				}
+				return
+			}
+			for _, want := range []int{0, 0, 3, 4, 5, 6, 7} {
+				if !resumed.Receive() {
+					t.Fatalf("opaque resume lost a retained invalidation: %v", resumed.Err())
+				}
+				frame := resumed.Msg()
+				items := frame.GetInvalidations()
+				value := int64(want)
+				if want == 0 {
+					value = 1
+				}
+				if frame.GetBootstrap() || len(frame.GetCursor()) == 0 || len(items) != 1 || items[0].GetVertexKey() != fmt.Sprintf("watched:%d", want) ||
+					items[0].GetVertex() == nil || items[0].GetVertex().GetInt64() != value {
+					t.Fatalf("resumed wrong identity/current-image pair for %d: %v", want, frame)
+				}
+			}
+		})
 	}
 }

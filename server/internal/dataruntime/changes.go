@@ -63,6 +63,28 @@ func changeGapError() error {
 	return connect.NewError(connect.CodeFailedPrecondition, errors.New("authorized cache rebootstrap required"))
 }
 
+func changeSourceError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return rpcwire.ContextError(context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return rpcwire.ContextError(context.DeadlineExceeded)
+	case errors.Is(err, mutationlog.ErrReplayBudgetExceeded), connect.CodeOf(err) == connect.CodeResourceExhausted:
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("change stream capacity exhausted"))
+	case errors.Is(err, mutationlog.ErrInvalidLiveTicket), connect.CodeOf(err) == connect.CodeDataLoss, connect.CodeOf(graphReadError(err)) == connect.CodeDataLoss:
+		return changeInvalidSource()
+	default:
+		// Subscription loss, a changed publication cut and raw storage errors
+		// leave the client's last delivered cursor authoritative. A new
+		// authenticated start can decide whether its history is still retained.
+		return connect.NewError(connect.CodeUnavailable, errors.New("change stream unavailable, reconnect from the last applied cursor"))
+	}
+}
+
+func changeInvalidSource() error {
+	return connect.NewError(connect.CodeDataLoss, errors.New("invalid committed change data"))
+}
+
 // readChangeStartAtCut borrows the same publication cut that will register
 // the subscription. Bootstrap owns its cursor positions directly. Resume
 // checks only retained prefixes while the certified Origin rows pass by.
@@ -95,7 +117,10 @@ func (h *ChangeService) readChangeStartAtCut(ctx context.Context, bootstrap bool
 	count := 0
 	if err := visitOriginsAtCut(ctx, h.svc, func(state OriginState) error {
 		if count == maxChangeOrigins {
-			return changeGapError()
+			if admissionErr == nil {
+				admissionErr = changeGapError()
+			}
+			return nil
 		}
 		count++
 		if admissionErr == nil {
@@ -157,24 +182,43 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 			return err
 		}
 	}
-	var entries <-chan mutationlog.Entry
-	var cancel func() error
+	var subscription *mutationlog.Subscription
 	var fault <-chan struct{}
-	var openErr error
+	var startErr, openErr error
 	err = h.svc.withReplicationSubscribeCut(func(generation <-chan struct{}) {
 		fault = generation
 		var fromLocal uint64
-		fromLocal, next, openErr = h.readChangeStartAtCut(ctx, req.GetBootstrap(), next)
-		if openErr != nil {
+		fromLocal, next, startErr = h.readChangeStartAtCut(ctx, req.GetBootstrap(), next)
+		if startErr != nil {
 			return
 		}
 		// No policy, projection or value lookup inside dispatcher's subsMu.
-		entries, cancel, openErr = h.svc.log.Subscribe(fromLocal)
+		if runtime := h.svc.runtime; runtime != nil && runtime.tarp != nil {
+			budget := runtime.tarp.ordinaryReplay
+			if budget == nil {
+				openErr = errors.New("native replay budget unavailable")
+				return
+			}
+			subscription, openErr = h.svc.log.SubscribeStreamWithLiveTickets(fromLocal, nil, budget)
+			return
+		}
+		subscription, openErr = h.svc.log.SubscribeStream(fromLocal, nil)
 	})
-	if err != nil || openErr != nil {
-		return changeGapError()
+	if subscription != nil {
+		defer func() { _ = subscription.Close() }()
 	}
-	defer func() { _ = cancel() }()
+	if err != nil {
+		return changeSourceError(err)
+	}
+	if startErr != nil {
+		if connect.CodeOf(startErr) == connect.CodeFailedPrecondition {
+			return changeGapError()
+		}
+		return changeSourceError(startErr)
+	}
+	if openErr != nil {
+		return changeSourceError(openErr)
+	}
 	h.metrics.OnSubscribeStarted()
 	defer func() {
 		h.metrics.OnSubscribeEnded()
@@ -186,17 +230,28 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 			h.metrics.OnSubscribeDropped(reason)
 		}
 	}()
-	send := func(frame *pb.WatchChangesResponse) error {
+	ready := func() error {
+		if err := ctx.Err(); err != nil {
+			return rpcwire.ContextError(err)
+		}
 		select {
 		case <-fault:
-			return changeGapError()
+			return changeSourceError(nil)
+		case <-subscription.Done():
+			return changeSourceError(subscription.Err())
 		default:
+			return nil
+		}
+	}
+	send := func(frame *pb.WatchChangesResponse) error {
+		if err := ready(); err != nil {
+			return err
 		}
 		if _, err := h.svc.dataAdmission(ctx); err != nil {
 			return err
 		}
-		if err := ctx.Err(); err != nil {
-			return rpcwire.ContextError(err)
+		if err := ready(); err != nil {
+			return err
 		}
 		return stream.Send(frame)
 	}
@@ -219,24 +274,44 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 		case <-ctx.Done():
 			return rpcwire.ContextError(ctx.Err())
 		case <-fault:
-			return changeGapError()
+			return changeSourceError(nil)
+		case <-subscription.Done():
+			return changeSourceError(subscription.Err())
 		case <-ticker.C:
 			if err := progress(false); err != nil {
 				return err
 			}
-		case entry, ok := <-entries:
+		case entry, ok := <-subscription.Entries():
 			if !ok {
-				return changeGapError()
+				return changeSourceError(subscription.Err())
+			}
+			if err := ready(); err != nil {
+				return err
+			}
+			// A committed append dispatches before releasing its enclosing graph
+			// cut. Wait for certification before resolving or projecting it.
+			if err := h.svc.withReplicationSubscribeCut(func(<-chan struct{}) {}); err != nil {
+				return changeSourceError(err)
+			}
+			if err := ready(); err != nil {
+				return err
+			}
+			entry, err := subscription.ResolveLive(ctx, entry)
+			if err != nil {
+				return changeSourceError(err)
 			}
 			mutation, valid := graphMutationFromLog(entry.Op)
 			if !valid || len(mutation.GetOrigin()) != 16 || zeroNodeID(mutation.GetOrigin()) || mutation.GetSeq() == 0 || mutation.GetSeq() == math.MaxUint64 {
-				return changeGapError()
+				return changeInvalidSource()
 			}
 			origin := hex.EncodeToString(mutation.GetOrigin())
 			if mutation.GetSeq() < cursorNext(next, origin) {
 				continue
 			}
-			if mutation.GetSeq() != cursorNext(next, origin) || len(next) == maxChangeOrigins && next[origin] == 0 {
+			if mutation.GetSeq() != cursorNext(next, origin) {
+				return changeSourceError(nil)
+			}
+			if len(next) == maxChangeOrigins && next[origin] == 0 {
 				return changeGapError()
 			}
 			// Advance only after the complete exact projection is validated. It

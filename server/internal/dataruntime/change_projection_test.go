@@ -169,8 +169,8 @@ func TestChangeProjectionUsesCommittedTarpRows(t *testing.T) {
 	}, func(*pb.WatchChangesResponse) error {
 		t.Fatal("a faulted publication sent an image")
 		return nil
-	}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("faulted current image = %v, want a redacted CDC gap", err)
+	}); connect.CodeOf(err) != connect.CodeUnavailable || err.Error() != changeSourceError(nil).Error() {
+		t.Fatalf("faulted current image = %v, want a redacted retryable status", err)
 	}
 	if item, err := p.vertex(ctx, "data:private:other", nil); err != nil || item != nil {
 		t.Fatalf("hidden identity reached the publication cut: %v/%v", item, err)

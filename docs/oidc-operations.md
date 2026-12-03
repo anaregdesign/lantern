@@ -400,11 +400,13 @@ passes through hidden nodes/edges. Exact counts, aggregates, paging and CDC
 remain authorized. No per-Role ranking-statistics cache is required.
 
 Public CDC is `WatchChanges` with an opaque scope/policy/request/corpus-bound
-cursor. Save it only after applying every invalidation in the frame. A gap,
-policy change or unsafe resume requires rebootstrap/revalidation. No client
-manufactures per-origin offsets from an opaque cursor. Private Subscribe and
-Snapshot retain internal mutation/receipt/system synchronization and are not
-public CDC endpoints. Policy/session changes partition client cache state.
+cursor. Save it only after applying every invalidation in the frame. Retry from
+the last saved cursor after `Unavailable` or transient `ResourceExhausted`.
+An authenticated resume that proves missing history, or rejects an incompatible
+cursor, returns `FailedPrecondition` and requires scoped rebootstrap and
+revalidation. Keep the cursor opaque when storing and replaying it.
+Private Subscribe and Snapshot retain internal mutation/receipt/system
+synchronization. Policy/session changes partition client cache state.
 
 The new existing-endpoint-only Edge Create family (#1626) must preserve local
 atomic liveness/absence and original receipts. It stays disabled in HA until
