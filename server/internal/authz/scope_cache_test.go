@@ -2,6 +2,7 @@ package authz
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/cache/lru"
@@ -29,6 +30,41 @@ func TestScopeCacheBounds(t *testing.T) {
 	two := cache.get(scopeCacheKey{setKey: "warm"}, func() *Scope { builds++; return &Scope{} })
 	if one != two || builds != 1 {
 		t.Fatal("warm scope was recompiled")
+	}
+}
+
+func TestEdgeCandidateScopeChargesRetainedBacking(t *testing.T) {
+	policy, err := CompileRolesWithEdgeMode([]Role{{ID: "writer", Rules: []PermissionRule{
+		dataRule(Read, "source-a:"), dataRule(Read, "source-b:"), dataRule(Write, "target:"),
+	}}}, DefaultPolicyLimits(), EdgeReadWrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, err := policy.ForRoles([]string{"writer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := access.EdgeCandidateScope(EdgeDelete)
+	if len(candidate.ranges) != 3 {
+		t.Fatalf("expected three disjoint candidate ranges, got %v", candidate.ranges)
+	}
+	want := uint64(160 + len(access.setKey) + len(EdgeWrite) + 32*cap(candidate.ranges))
+	for _, r := range candidate.ranges {
+		want += uint64(len(r.Lower) + len(r.Upper))
+	}
+	if stats := policy.scopeCache.values.Stats(); stats.Entries != 1 || stats.Bytes != want {
+		t.Fatalf("Edge candidate owned its full backing, but charged %d bytes, want %d", stats.Bytes, want)
+	}
+
+	policy.scopeCache.values = lru.New[scopeCacheKey, *Scope](1, want-1)
+	uncached := access.EdgeCandidateScope(EdgeDelete)
+	if stats := policy.scopeCache.values.Stats(); stats.Entries != 0 || stats.Bytes != 0 || stats.Rejected != 1 {
+		t.Fatalf("over-budget Edge candidate retained: %+v", stats)
+	}
+	if !slices.Equal(candidate.ranges, uncached.ranges) ||
+		!access.AllowsEdge(EdgeDelete, "source-a:item", "target:item") ||
+		access.AllowsEdge(EdgeDelete, "target:item", "source-a:item") {
+		t.Fatal("cache bypass changed candidate ranges or oriented Edge access")
 	}
 }
 
