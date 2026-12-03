@@ -185,6 +185,31 @@ func TestSearchSessionStore(t *testing.T) {
 		}
 	})
 
+	t.Run("ReservesAggregateCopyBytesBeforeCloning", func(t *testing.T) {
+		input := hits(3)
+		var size int64
+		for _, hit := range input {
+			size += int64(proto.Size(hit)) + 24
+		}
+		store, _ := newStore(4, 10, size)
+		if !store.reserveSessionCopy(size) {
+			t.Fatal("could not reserve one exact-size session copy")
+		}
+		allocations := testing.AllocsPerRun(10, func() {
+			cursor, admitted, err := store.create([32]byte{}, "config", input, false, 1)
+			if err != nil || admitted || len(cursor) != 0 {
+				t.Fatalf("create while copy bytes occupied: admitted=%t, err=%v", admitted, err)
+			}
+		})
+		if allocations != 0 || store.sessions.Stats().Entries != 0 {
+			t.Fatalf("rejected create retained work or allocated: %.0f", allocations)
+		}
+		store.releaseSessionCopy(size)
+		if _, admitted, err := store.create([32]byte{}, "config", input, false, 1); err != nil || !admitted || store.creatingBytes != 0 {
+			t.Fatalf("create after release: admitted=%t, reserved=%d, err=%v", admitted, store.creatingBytes, err)
+		}
+	})
+
 	t.Run("CountsOnlyRetainedHitsAndBytes", func(t *testing.T) {
 		input := hits(2)
 		input = []*pb.SearchHit{input[0], nil, input[1]}
