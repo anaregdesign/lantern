@@ -10,12 +10,14 @@ import (
 // Engine and cleaner values are sampled independently. A zero Observation
 // represents an unavailable handle.
 type Observation struct {
-	Open                   bool
-	BTreeMemoryBudgetBytes uint64
-	Engine                 tarp.Stats
-	PinnedRetiredDataBytes uint64
-	GraphReadViews         uint64 // GraphStore-owned views, including old generations
-	GraphPinnedGenerations uint64
+	Open                    bool
+	BTreeMemoryBudgetBytes  uint64
+	Engine                  tarp.Stats
+	PinnedRetiredDataBytes  uint64
+	PendingReclaimDataBytes uint64 // Estimated DATA savings from the cleaner's obsolete-heavy candidates.
+	PinnedReclaimDataBytes  uint64 // Estimated savings deferred by retention pins under pressure.
+	GraphReadViews          uint64 // GraphStore-owned views, including old generations
+	GraphPinnedGenerations  uint64
 	// GraphOldestPinnedGenerationAge ages a physical generation from its
 	// first uninterrupted pin until the last view closes. It is zero with no pins.
 	GraphOldestPinnedGenerationAge time.Duration
@@ -47,10 +49,14 @@ func Observe(db *tarp.DB, btreeBudgetBytes int64) Observation {
 	if btreeBudgetBytes == 0 {
 		btreeBudgetBytes = 128 << 20 // Tarp v0.17.0 B+tree default, absent from Stats.
 	}
+	stats := db.Stats()
+	cleaner := db.AutoCompactionStatus()
 	return Observation{
-		Open:                   true,
-		BTreeMemoryBudgetBytes: uint64(btreeBudgetBytes),
-		Engine:                 db.Stats(),
-		PinnedRetiredDataBytes: uint64(max(0, db.AutoCompactionStatus().PinnedRetiredDataBytes)),
+		Open:                    true,
+		BTreeMemoryBudgetBytes:  uint64(btreeBudgetBytes),
+		Engine:                  stats,
+		PinnedRetiredDataBytes:  uint64(max(0, cleaner.PinnedRetiredDataBytes)),
+		PendingReclaimDataBytes: cleaner.PendingReclaimDataBytes,
+		PinnedReclaimDataBytes:  cleaner.PinnedReclaimDataBytes,
 	}
 }

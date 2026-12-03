@@ -40,4 +40,19 @@ func TestObserveTarpHandleAccounting(t *testing.T) {
 		s.LiveKeys != 1 || s.LiveRecordBytes != 50 || s.SelectedSegments != 1 || s.SelectedDataBytes != 114 {
 		t.Fatalf("unexpected Tarp accounting: %+v", s)
 	}
+	if err := db.Put([]byte("a"), []byte("cc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Delete([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	got = Observe(db, options.BTreeMemoryBudgetBytes)
+	s = got.Engine
+	// This small active log retains two obsolete Puts and one physical
+	// Delete. The cleaner has no obsolete-heavy sealed segment to consider.
+	if s.ObsoletePutBytes != 101 || s.TombstoneBytes != 49 || s.LiveKeys != 0 ||
+		s.LiveRecordBytes != 0 || s.SelectedDataBytes != 214 ||
+		got.PendingReclaimDataBytes != 0 || got.PinnedReclaimDataBytes != 0 {
+		t.Fatalf("unexpected DATA retirement accounting: %+v", got)
+	}
 }
