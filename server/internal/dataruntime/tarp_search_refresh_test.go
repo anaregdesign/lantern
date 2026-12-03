@@ -523,7 +523,7 @@ func TestTarpSearchRebuildReleasesGraphPinBeforeSelectorAdmission(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer derived.Close()
+	defer func() { _ = derived.Close() }()
 	const key = "docs:prior"
 	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
 		Key: key, Value: &pb.Vertex_String_{String_: "prior"},
@@ -555,7 +555,7 @@ func TestTarpSearchRebuildReleasesGraphPinBeforeSelectorAdmission(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
+	defer func() { _ = old.Close() }()
 	admission, err := reader.holdAdmission(ctx)
 	if err != nil {
 		t.Fatal(err)
