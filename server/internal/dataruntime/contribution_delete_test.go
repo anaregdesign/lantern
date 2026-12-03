@@ -18,6 +18,80 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestReceiptStoredDeletesKeepPendingOrderedEdgePut(t *testing.T) {
+	ctx := t.Context()
+	cfg := durableRuntimeTestConfig(t.TempDir())
+	cfg.NamespaceFormat, cfg.DefaultTTL = keyspace.Version, 0
+	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		return nil
+	}
+	seed, setup := openTarpReceiptTestRuntime(t, cfg.Path, cfg, true)
+	firstID, secondID := graphcache.ContribID{0x41}, graphcache.ContribID{0x42}
+	for _, req := range []*pb.AddEdgeRequest{
+		{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 2}, ContribId: firstID[:]},
+		{Edge: &pb.Edge{Tail: "other-tail", Head: "other-head", Weight: 3}, ContribId: secondID[:]},
+	} {
+		if _, err := setup.Public().AddEdge(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, service := openCertifiedReceiptGraph(t, cfg)
+	tail, head := keyspace.DataPrefix+"tail", keyspace.DataPrefix+"head"
+	putPeer, deletePeer := hlc.NodeID{0x43}, hlc.NodeID{0x44}
+	stamp := time.Now()
+	put := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: putPeer[:], Seq: 1, Hlc: newHLC(stamp.UnixNano(), putPeer),
+		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_PutEdges{PutEdges: &pb.PutEdgesRequest{Edges: []*pb.Edge{
+			{Tail: tail, Head: head, Weight: 5}, {Tail: tail, Head: head, Weight: 7},
+		}}}}}
+	stage := rt.tarp.stage
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse peer Edge Put")}
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, writer graphstore.Writer,
+		keys graphcache.StorageKeys[string], scope graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, writer, keys, scope); err != nil {
+			return err
+		}
+		return refusal
+	}
+	err := service.ApplyMutation(ctx, put)
+	rt.tarp.stage = stage
+	if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, putPeer) != 0 || service.publicationFaultCount != 1 {
+		t.Fatalf("pending ordered Put = %v, faults %d", err, service.publicationFaultCount)
+	}
+	remoteDelete := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: deletePeer[:], Seq: 1,
+		Hlc: newHLC(stamp.UnixNano()+1, deletePeer), TombstoneExpiration: timestamppb.New(stamp.Add(time.Hour).Add(time.Nanosecond)),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{DeleteEdges: &pb.DeleteEdgesRequest{Edges: []*pb.EdgeKey{{Tail: tail, Head: head}}}}}}
+	if err := service.ApplyMutation(ctx, remoteDelete); connect.CodeOf(err) != connect.CodeUnavailable || requireCommittedOriginSequence(t, service, deletePeer) != 0 {
+		t.Fatalf("overlapping peer Delete = %v", err)
+	}
+	if _, err := service.Public().DeleteEdge(ctx, &pb.DeleteEdgeRequest{Tail: "tail", Head: "head"}); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("overlapping local Delete = %v", err)
+	}
+	before := service.LocalSeq(cfg.NodeID)
+	out, err := service.Public().DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{
+		Tail: "other-tail", Head: "other-head", ContribId: secondID[:],
+	})
+	if err != nil || !out.GetExisted() || service.LocalSeq(cfg.NodeID) != before+1 || service.publicationFaultCount != 1 || service.receiptCommitFaulted {
+		t.Fatalf("disjoint Contribution Delete = %v, %v, faults %d", out, err, service.publicationFaultCount)
+	}
+	if err := service.ApplyMutation(ctx, put); err != nil || requireCommittedOriginSequence(t, service, putPeer) != 1 {
+		t.Fatalf("original peer Put repair = %v", err)
+	}
+	if err := service.ApplyMutation(ctx, remoteDelete); err != nil || requireCommittedOriginSequence(t, service, deletePeer) != 1 {
+		t.Fatalf("original overlapping peer Delete retry = %v", err)
+	}
+	for _, key := range []*pb.GetEdgeRequest{{Tail: "tail", Head: "head"}, {Tail: "other-tail", Head: "other-head"}} {
+		if _, err := service.Public().GetEdge(ctx, key); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("accepted Delete did not retire Edge %v: %v", key, err)
+		}
+	}
+}
+
 func TestStoredContributionDeleteWALFailureAndRetry(t *testing.T) {
 	for _, test := range []struct {
 		name    string

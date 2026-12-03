@@ -23,6 +23,40 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
+func openCertifiedReceiptGraph(t *testing.T, cfg ReceiptDatabaseConfig) (*ServingRuntime, *Executor) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.OpenExisting(ctx, cfg.Path, cfg.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+	if err := cfg.ConfigureGraph(graph); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := restoreGraphStorage(ctx, graph, db, graph.RestoreReceiptStorageWithConnectedOmission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	svc, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+	if err := rt.CertifyInstallation(svc, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.CertifyReceiptBackup(svc, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.ActivatePublicReceipts(svc, replication); err != nil {
+		t.Fatal(err)
+	}
+	return rt, svc
+}
+
 type publicationReleaseObserver struct {
 	testPublicationObserver
 	category string

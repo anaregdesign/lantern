@@ -1894,6 +1894,9 @@ func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdg
 		}
 		return &pb.DeleteEdgeContributionsResponse{Deleted: deleted, Existed: existed}, nil
 	}
+	if s.receiptUsesDurableEdgeTopology() {
+		return nil, connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
+	}
 	rows, storage, err := s.applyGraphFirstContributionDelete(keys, ts, tombExp, true)
 	if err != nil {
 		return nil, writeError(err)

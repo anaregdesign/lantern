@@ -211,8 +211,15 @@ func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendi
 }
 
 func (s *Executor) dirtyGraphOnlyStoredEdgeGraphLocked() *graphcache.GraphCache[string, *pb.Vertex] {
+	if s.runtime != nil && s.runtime.ReceiptsEnabled() {
+		return nil
+	}
+	return s.dirtyStoredEdgeGraphLocked()
+}
+
+func (s *Executor) dirtyStoredEdgeGraphLocked() *graphcache.GraphCache[string, *pb.Vertex] {
 	if s.publicationFaultCount == 0 || s.receiptCommitFaulted || s.snapshotInstallFaulted || s.log == nil ||
-		s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
+		s.runtime == nil || s.runtime.tarp == nil {
 		return nil
 	}
 	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])

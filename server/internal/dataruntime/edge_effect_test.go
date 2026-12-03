@@ -55,39 +55,7 @@ func TestReceiptStoredEdgePutOwnsOrderedFallback(t *testing.T) {
 	if err := seed.Close(); err != nil {
 		t.Fatal(err)
 	}
-	open := func() (*ServingRuntime, *Executor) {
-		t.Helper()
-		db, err := graphstore.OpenExisting(ctx, cfg.Path, cfg.NodeID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = db.Close() })
-		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
-		if err := cfg.ConfigureGraph(graph); err != nil {
-			t.Fatal(err)
-		}
-		stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rt, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = rt.Close() })
-		svc, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
-		if err := rt.CertifyInstallation(svc, replication); err != nil {
-			t.Fatal(err)
-		}
-		if err := rt.CertifyReceiptBackup(svc, replication); err != nil {
-			t.Fatal(err)
-		}
-		if err := rt.ActivatePublicReceipts(svc, replication); err != nil {
-			t.Fatal(err)
-		}
-		return rt, svc
-	}
-	runtime, svc := open()
+	runtime, svc := openCertifiedReceiptGraph(t, cfg)
 	old, err := runtime.GraphStore().Read()
 	if err != nil {
 		t.Fatal(err)
@@ -184,7 +152,7 @@ func TestReceiptStoredEdgePutOwnsOrderedFallback(t *testing.T) {
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_, restarted := open()
+	_, restarted := openCertifiedReceiptGraph(t, cfg)
 	checkEdge(restarted, "tail", "head", 14)
 	if result, err := restarted.Public().PutVertices(ctx, put); err != nil || !proto.Equal(result, original) {
 		t.Fatalf("original Receipt changed across ordered Edge Puts: %v, %v", result, err)
