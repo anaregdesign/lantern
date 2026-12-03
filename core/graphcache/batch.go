@@ -1209,11 +1209,11 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 			removals.protectedEndpoints, omitted, err = c.prepareStoredProtectedEdgePutEndpointsLocked(ctx, view, items, now, admission)
 			return err
 		}
-	} else if checkedPending || promotesStoredEdges && !c.storage.receiptVertexHeaders {
+	} else if checkedPending || promotesStoredEdges {
 		prepare = func(view *graphstore.ReadView) error {
 			var err error
 			var endpointPreimages *map[S]storedVertexPhysicalRow
-			if checkedPending {
+			if checkedPending || c.storage.receiptVertexHeaders {
 				endpointPreimages = &removals.disjointEndpointPreimages
 			}
 			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, endpointPreimages, owners)

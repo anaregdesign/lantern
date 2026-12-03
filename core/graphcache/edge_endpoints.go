@@ -134,8 +134,7 @@ func (c *GraphCache[S, T]) readOmittedEdgeEndpointForWriteLocked(
 ) (storedEdgeEndpointBefore, bool, error) {
 	store := c.storage
 	var prior *storedVertexBefore
-	if settledEndpoints && allowConnected && store.omitsFiniteIsolatedVertices &&
-		c.usesSettledUnprojectedEdgeHeadersLocked() && !store.receiptVertexHeaders {
+	if settledEndpoints && allowConnected && store.omitsFiniteIsolatedVertices && c.usesSettledUnprojectedEdgeHeadersLocked() {
 		meta, present, err := store.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
 		if err != nil {
 			return storedEdgeEndpointBefore{}, false, err
