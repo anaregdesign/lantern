@@ -157,6 +157,9 @@ func TestMatchesCleanStorageGenerationUsesOrderedColdSources(t *testing.T) {
 		if equal, err := graph.MatchesCleanStorageGeneration(ctx, rows, view); err != nil || equal != want {
 			t.Fatalf("clean ordered proof = %t, %v, want %t", equal, err, want)
 		}
+		if equal, err := graph.MatchesStorageGeneration(ctx, rows, view); err != nil || equal != want {
+			t.Fatalf("repair ordered proof = %t, %v, want %t", equal, err, want)
+		}
 	}
 	check(true)
 	bucket := graph.edges.bucket(edge.Tail, edge.Head)
@@ -170,6 +173,15 @@ func TestMatchesCleanStorageGenerationUsesOrderedColdSources(t *testing.T) {
 	check(false)
 	bucket.fold.Weight++
 	check(true)
+	id := graphstore.SourceID{Ordinal: 1}
+	source := graphstore.Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 1, Expiration: expiration}
+	bucket.changes = sourceChanges{id: {source: source}}
+	if equal, err := graph.MatchesStorageGeneration(ctx, rows, view); err != nil || !equal {
+		t.Fatalf("published edit repair proof = %t, %v", equal, err)
+	}
+	bucket.changes[id] = sourceChange{source: graphstore.Source{HLC: source.HLC, Weight: 2, Expiration: expiration}}
+	check(false)
+	bucket.changes = nil
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		w.Put(append(graphstore.ServicePrefix(gen), 42), []byte("new revision"))
 		return nil
