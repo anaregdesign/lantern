@@ -2321,6 +2321,13 @@ func checkGraphOnlyPeerResetBatch(t *testing.T, deleting bool, pendingBuckets in
 		if got, want := committedEndpoints(protected), pendingVertexKey != "a"; got != want {
 			t.Fatalf("committed Vertex proof over pending %q Delete = %t, want %t", pendingVertexKey, got, want)
 		}
+		gate := service.lockPublicationGate("test_append_endpoints", false)
+		implicit := []graphcache.EdgeItem[string]{{Tail: "a", Head: "b"}}
+		preservesImplicit := service.pendingEffectsPreserveAppendEndpointsLocked(implicit)
+		gate.Unlock()
+		if want := pendingVertexKey != "a"; preservesImplicit != want {
+			t.Fatalf("committed implicit Add proof over pending %q Delete = %t, want %t", pendingVertexKey, preservesImplicit, want)
+		}
 		pendingVertexDelete = del
 	}
 	if pendingVertexKey == "a" {

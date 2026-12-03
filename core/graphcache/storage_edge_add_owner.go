@@ -266,7 +266,7 @@ func newNoRowStoredEdgeAddOwner[S comparable, T any]() *StoredEdgeAddOwner[S, T]
 	return &StoredEdgeAddOwner[S, T]{token: token}
 }
 
-func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppendOverPending(ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, now time.Time) (err error) {
+func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppendOverPending(ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, now time.Time, committedEndpoints bool) (err error) {
 	c := s.cache
 	store := c.storage
 	if store == nil || store.recoveryExpired || !store.sourceOrderVerified.Load() || stamp == (hlc.Timestamp{}) {
@@ -308,6 +308,9 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppendOverPending(ctx context.Contex
 	appendPlan := &storedEdgeAppend[S]{
 		generation: view.Generation, lineage: view.Lineage(), revision: view.Revision, appliedAt: now, endpoints: make(map[S]bool),
 	}
+	qualifyOmitted := committedEndpoints && c.readsCertifiedServingEdgeFloorsLocked() && store.readsOmittedVertexSlots() &&
+		store.topologyRequired && c.retainDanglingEdgeHistory &&
+		store.readsSettledVertexBarriers() && c.readsSettledVertexTombstones() && c.AppliedVertexTombstoneWitness().Certified()
 	var plans []*stagedEdgeAddPlan[S]
 	token := &storedEdgeAddOwnership{}
 	results := make(EdgeAddOutcomes, len(items))
@@ -320,11 +323,22 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppendOverPending(ctx context.Contex
 					continue
 				}
 				if !c.vertices.HasAt(endpoint, now) {
-					return nil
-				}
-				live, err := store.rows.HasVertexAt(view.Rows(), endpoint, now)
-				if err != nil || !live {
-					return err
+					if !qualifyOmitted {
+						return nil
+					}
+					proof, admitted, err := c.readOmittedPendingAppendEndpoint(ctx, view, endpoint)
+					if err != nil || !admitted {
+						return err
+					}
+					if appendPlan.pendingEndpointPreimages == nil {
+						appendPlan.pendingEndpointPreimages = make(map[S]storedLogicalEndpoint)
+					}
+					appendPlan.pendingEndpointPreimages[endpoint] = proof
+				} else {
+					live, err := store.rows.HasVertexAt(view.Rows(), endpoint, now)
+					if err != nil || !live {
+						return err
+					}
 				}
 				appendPlan.endpoints[endpoint] = true
 			}
@@ -333,6 +347,19 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppendOverPending(ctx context.Contex
 		bucket, err := c.planScopedEdgeAppendBucket(ctx, view, key, items, slots, bucketResults, token, stamp, now, edgeOnly)
 		if err != nil || bucket == nil {
 			return err
+		}
+		tail, tailOmitted := appendPlan.pendingEndpointPreimages[key.Tail]
+		head, headOmitted := appendPlan.pendingEndpointPreimages[key.Head]
+		if !edgeOnly && (tailOmitted || headOmitted) {
+			if !bucket.present {
+				return nil // A shared unpublished header needs its original owner.
+			}
+			if tailOmitted && tail.degree.Out == 0 || headOmitted && head.degree.In == 0 {
+				return fmt.Errorf("%w: selected Edge is missing endpoint incidence", graphstore.ErrInvalidRow)
+			}
+			if err := store.rows.CheckIncomingEdge(view.Snapshot, view.Generation, key); err != nil {
+				return err
+			}
 		}
 		for i, index := range slots {
 			results[index] = bucketResults[i]
@@ -350,6 +377,43 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppendOverPending(ctx context.Contex
 		s.storedOwner = s.newStoredEdgeAddOwner(token)
 	}
 	return nil
+}
+
+func (c *GraphCache[S, T]) readOmittedPendingAppendEndpoint(ctx context.Context, view *graphstore.ReadView, key S) (storedLogicalEndpoint, bool, error) {
+	var empty storedLogicalEndpoint
+	_, barrierPending := c.vertexBarrierEdits[key]
+	_, tombstonePending := c.vertexTombstoneEdits[key]
+	if c.appliedVertexSlotLocked(key).kind != appliedVertexMissing || c.isolatedVertexLocked(key) ||
+		barrierPending || tombstonePending || c.vertexHLC[key] != (hlc.Timestamp{}) {
+		return empty, false, nil
+	}
+	if err := c.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
+		return empty, false, err
+	}
+	rows := c.storage.rows
+	meta, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+	if err != nil {
+		return empty, false, err
+	}
+	vertex, err := readVertexPrimaryMatching(rows, view.Snapshot, view.Generation, key, meta, present)
+	if err != nil || !present || !meta.Expiration.IsZero() {
+		return empty, false, err
+	}
+	if c.storage.limitOmittedVertexPayload && len(vertex.Value) > maxOmittedReceiptVertexPayload {
+		return empty, false, fmt.Errorf("%w: large stored Edge endpoint has no cold slot", graphstore.ErrInvalidRow)
+	}
+	ready, err := rows.HasTopologyStats(view.Snapshot, view.Generation)
+	if err != nil {
+		return empty, false, err
+	}
+	if !ready {
+		return empty, false, fmt.Errorf("%w: pending Edge Add lost its certified incidence", graphstore.ErrInvalidRow)
+	}
+	degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
+	if err != nil || degree == (graphstore.TopologyDegree{}) {
+		return empty, false, err
+	}
+	return storedLogicalEndpoint{before: storedEdgeEndpointBefore{meta: meta, present: true}, degree: &degree}, true, nil
 }
 
 // A nonnil bucket with no Sources conveys a proven result without any graph
@@ -546,7 +610,7 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			// An empty header or an independent prune needs its own owner.
 			return nil, nil
 		}
-		return &storedEdgeAppendBucket[S]{}, nil
+		return &storedEdgeAppendBucket[S]{present: present}, nil
 	}
 	var prune *graphstore.ExpiredSourceDigest
 	if expired {

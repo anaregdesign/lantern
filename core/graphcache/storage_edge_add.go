@@ -16,8 +16,8 @@ import (
 )
 
 // ErrProtectedEdgeAddEndpointChanged identifies a definite first-write
-// refusal of an endpoint preimage. There is no accepted Add to repair.
-var ErrProtectedEdgeAddEndpointChanged = errors.New("graphcache: protected Edge Add endpoint preimage changed")
+// refusal of a checked endpoint preimage. There is no accepted Add to repair.
+var ErrProtectedEdgeAddEndpointChanged = errors.New("graphcache: stored Edge Add endpoint preimage changed")
 
 type storedEdgeAppend[S comparable] struct {
 	generation uint64
@@ -32,6 +32,9 @@ type storedEdgeAppend[S comparable] struct {
 	// retained bucket. The Vertex stage owns any implicit revival.
 	endpointPromotions map[S]storedEdgeEndpointBefore
 	protectedEndpoints map[S]storedLogicalEndpoint
+	// Only the first scoped implicit write checks the omitted endpoints.
+	// After acceptance its original Source-only owner needs no Vertex edit.
+	pendingEndpointPreimages map[S]storedLogicalEndpoint
 }
 
 type storedEdgeEndpointBefore struct {
@@ -671,6 +674,13 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppendOnCut(ctx context.Context, rows *
 		if !current.equal(bucket.floorCut) {
 			return fmt.Errorf("%w: Edge Add predecessor changed before publication", graphstore.ErrInvalidRow)
 		}
+		_, tailOmitted := e.pendingEndpointPreimages[key.Tail]
+		_, headOmitted := e.pendingEndpointPreimages[key.Head]
+		if !bucket.edgeOnly && (tailOmitted || headOmitted) {
+			if err := rows.CheckIncomingEdge(snap, gen, key); err != nil {
+				return s.cache.storage.fence(err)
+			}
+		}
 		if bucket.create {
 			if err := rows.VerifyNoEdgeRows(ctx, snap, gen, key); err != nil {
 				return err
@@ -716,11 +726,15 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppendOnCut(ctx context.Context, rows *
 func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
 	store := s.cache.storage
 	snap, gen := view.Snapshot, view.Generation
-	if s.storedAppend.protectedEndpoints != nil {
+	proofs := s.storedAppend.protectedEndpoints
+	if len(s.storedAppend.pendingEndpointPreimages) != 0 {
+		proofs = s.storedAppend.pendingEndpointPreimages
+	}
+	if proofs != nil {
 		if err := s.cache.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
 			return err
 		}
-		return s.checkStoredProtectedEndpointRows(ctx, rows, view)
+		return s.checkStoredLogicalAppendEndpoints(ctx, rows, view, proofs)
 	}
 	for key, before := range s.storedAppend.endpointPromotions {
 		if err := ctx.Err(); err != nil {
@@ -740,12 +754,17 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context,
 	return nil
 }
 
+func refusedStoredEdgeAddEndpoint(field string) error {
+	return &tarp.OpError{Operation: "stage checked Edge Add", Phase: "prepare", Outcome: tarp.NotApplied,
+		Err: fmt.Errorf("%w: %w (%s)", ErrProtectedEdgeAddEndpointChanged, graphstore.ErrGenerationChanged, field)}
+}
+
 // Compare the original physical preimage. The stage may already have
 // increased applied incidence, so its after-image cannot certify this cut.
-func (s *stagedEdgeAdd[S, T]) checkStoredProtectedEndpointRows(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
+func (s *stagedEdgeAdd[S, T]) checkStoredLogicalAppendEndpoints(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, proofs map[S]storedLogicalEndpoint) error {
 	store := s.cache.storage
 	snap, gen := view.Snapshot, view.Generation
-	for key, proof := range s.storedAppend.protectedEndpoints {
+	for key, proof := range proofs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -754,8 +773,7 @@ func (s *stagedEdgeAdd[S, T]) checkStoredProtectedEndpointRows(ctx context.Conte
 			return store.fence(err)
 		}
 		if !proof.before.matches(meta, present) {
-			return &tarp.OpError{Operation: "stage protected Edge Add", Phase: "prepare", Outcome: tarp.NotApplied,
-				Err: fmt.Errorf("%w: %w (metadata)", ErrProtectedEdgeAddEndpointChanged, graphstore.ErrGenerationChanged)}
+			return refusedStoredEdgeAddEndpoint("metadata")
 		}
 		if proof.degree == nil {
 			continue
@@ -779,8 +797,7 @@ func (s *stagedEdgeAdd[S, T]) checkStoredProtectedEndpointRows(ctx context.Conte
 			return store.fence(err)
 		}
 		if degree != *proof.degree {
-			return &tarp.OpError{Operation: "stage protected Edge Add", Phase: "prepare", Outcome: tarp.NotApplied,
-				Err: fmt.Errorf("%w: %w (incidence)", ErrProtectedEdgeAddEndpointChanged, graphstore.ErrGenerationChanged)}
+			return refusedStoredEdgeAddEndpoint("incidence")
 		}
 	}
 	return nil

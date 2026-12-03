@@ -121,7 +121,11 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	var stage *graphcache.EdgeAddTransaction[string, *pb.Vertex]
 	var err error
 	if overPending {
-		stage, err = graph.TryStoredEdgeBatchAppendOverPending(ctx, items, ts)
+		if s.pendingEffectsPreserveAppendEndpointsLocked(items) {
+			stage, err = graph.TryStoredEdgeBatchAppendOverPendingFromCommittedEndpoints(ctx, items, ts)
+		} else {
+			stage, err = graph.TryStoredEdgeBatchAppendOverPending(ctx, items, ts)
+		}
 	} else {
 		stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
 	}
@@ -165,6 +169,20 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	}
 	stage.Commit()
 	return nil, effect, err
+}
+
+func (s *Executor) pendingEffectsPreserveAppendEndpointsLocked(items []graphcache.EdgeItem[string]) bool {
+	var endpoints map[string]struct{}
+	for _, item := range items {
+		if item.NoEndpointCreation {
+			continue
+		}
+		if endpoints == nil {
+			endpoints = make(map[string]struct{}, 2*len(items))
+		}
+		endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
+	}
+	return len(endpoints) != 0 && s.pendingEffectsPreserveEndpointKeysLocked(endpoints)
 }
 
 func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendingMutation) (string, error) {
@@ -301,9 +319,6 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 // prove that the candidate Reset's endpoints still belong to the committed
 // view. The applied planner remains authoritative when proof is incomplete.
 func (s *Executor) pendingEffectsPreserveResetEndpointsLocked(items []graphcache.EdgeItem[string]) bool {
-	if s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted {
-		return false
-	}
 	var endpoints map[string]struct{}
 	if len(items) != 0 && !slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return !item.NoEndpointCreation }) {
 		endpoints = make(map[string]struct{}, 2*len(items))
@@ -311,9 +326,16 @@ func (s *Executor) pendingEffectsPreserveResetEndpointsLocked(items []graphcache
 			endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
 		}
 	}
+	return s.pendingEffectsPreserveEndpointKeysLocked(endpoints)
+}
+
+func (s *Executor) pendingEffectsPreserveEndpointKeysLocked(endpoints map[string]struct{}) bool {
+	if s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted {
+		return false
+	}
 	covered := 0
 	unknown := s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
-		if !pendingEffectPreservesResetEndpoints(op, endpoints) {
+		if !pendingEffectPreservesEndpointKeys(op, endpoints) {
 			return true
 		}
 		covered++
@@ -322,11 +344,12 @@ func (s *Executor) pendingEffectsPreserveResetEndpointsLocked(items []graphcache
 	return !unknown && covered == s.publicationFaultCount
 }
 
-func pendingEffectPreservesResetEndpoints(op mutationlog.MutationOp, endpoints map[string]struct{}) bool {
+func pendingEffectPreservesEndpointKeys(op mutationlog.MutationOp, endpoints map[string]struct{}) bool {
 	if add, ok := op.(*graphAddEffectEnvelope); ok {
 		return add != nil && !add.receiptBearing() && add.GraphMutation().GetOp().GetNoEndpointCreation() && add.ownedRows.PreservesEndpoints()
 	}
-	// Only protected incoming Puts may use the additional exact scopes.
+	// No endpoint scope was supplied. Only the original all-protected Add
+	// proof covers the entire applied Vertex view.
 	if endpoints == nil {
 		return false
 	}
