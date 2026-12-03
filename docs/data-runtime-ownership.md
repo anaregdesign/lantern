@@ -89,13 +89,15 @@ Scrapes read atomic waiter counters without acquiring the publication gate.
 Capture callbacks cannot re-enter the owner or retain mutable state. Preserve
 existing callback ordering and resource shutdown joins.
 
-## Vertex read contract
+## Public graph read contract
 
-The public plural GetVertices and keys-only ScanVertexKeys paths use
-[vertexread](../server/internal/application/vertexread/). Its caller lends one
-admitted view per attempt, and the application code assembles detached results
-and the scan continuation position from the successful attempt. A retry clears
-the previous accumulation and any references it held.
+The public plural GetVertices, keys-only ScanVertexKeys, plural GetEdges and
+ScanEdges paths use [graphread](../server/internal/application/graphread/).
+Their caller lends one admitted view per attempt, and the application code
+assembles detached results and the scan continuation position from the
+successful attempt. A retry clears the previous accumulation and its references.
+The Edge adapter preserves the certified Source fold and the admitted endpoint
+scope during the borrowed cut.
 
 The Executor still selects the certified prior or current cut for each
 operation, checks publication and Snapshot ownership, and closes the view.
