@@ -142,6 +142,7 @@ func (c *GraphCache[S, T]) StorageEdgeWritePublished(previous, published graphst
 	}
 	changed := make(map[EdgeKey[S]]pendingEdgeFloorEdit)
 	topology := make(map[EdgeKey[S]]pendingEdgeTopologyEdit)
+	var terminal map[EdgeKey[S]]pendingExistingEdgeAppend
 	var existingAppends []EdgeKey[S]
 	bucketsToSettle := 0
 	accepted := make(map[EdgeKey[S]]struct{}, len(keys.Edges))
@@ -161,9 +162,6 @@ func (c *GraphCache[S, T]) StorageEdgeWritePublished(previous, published graphst
 		if _, selected := accepted[key]; !selected {
 			return c.storage.fence(fmt.Errorf("%w: pending Edge edit is absent from its writer scope", graphstore.ErrInvalidRow))
 		}
-		if edit.settleProjection && edit.after.present {
-			bucketsToSettle++
-		}
 		pending := pendingEdgeFloorEdit{owner: owner.floorOwner, edgeCausalOverlay: edit.edgeCausalOverlay}
 		if floorChanged {
 			changed[key] = pending
@@ -176,13 +174,23 @@ func (c *GraphCache[S, T]) StorageEdgeWritePublished(previous, published graphst
 			if !existing.original.matchesTopology(owner.pendingTopologyEdit(edit)) {
 				return c.storage.fence(fmt.Errorf("%w: published Add differs from the pending Edge append owner", graphstore.ErrInvalidRow))
 			}
+			existingAppends = append(existingAppends, key)
+			if existing.terminal != nil {
+				if terminal == nil {
+					terminal = make(map[EdgeKey[S]]pendingExistingEdgeAppend)
+				}
+				terminal[key] = existing
+				continue
+			}
 			if existing.retired != nil {
 				topology[key] = existing.rebasedTopology()
 			}
-			existingAppends = append(existingAppends, key)
+		}
+		if edit.settleProjection && edit.after.present {
+			bucketsToSettle++
 		}
 	}
-	if err := c.acknowledgePendingEdgeEditsLocked(previous, published, changed, topology); err != nil {
+	if err := c.acknowledgePendingEdgeEditsLocked(previous, published, changed, topology, terminal); err != nil {
 		return err
 	}
 	for _, key := range existingAppends {
@@ -191,13 +199,13 @@ func (c *GraphCache[S, T]) StorageEdgeWritePublished(previous, published graphst
 	if len(c.storage.pendingExistingEdgeAppends) == 0 {
 		c.storage.pendingExistingEdgeAppends = nil
 	}
-	return c.settlePublishedEdgeWritesLocked(owner, bucketsToSettle)
+	return c.settlePublishedEdgeWritesLocked(owner, terminal, bucketsToSettle)
 }
 
 func (c *GraphCache[S, T]) acknowledgePendingEdgeEditsLocked(previous, published graphstore.EdgeTombstoneWitness,
-	changed map[EdgeKey[S]]pendingEdgeFloorEdit, topology map[EdgeKey[S]]pendingEdgeTopologyEdit,
+	changed map[EdgeKey[S]]pendingEdgeFloorEdit, topology map[EdgeKey[S]]pendingEdgeTopologyEdit, terminal map[EdgeKey[S]]pendingExistingEdgeAppend,
 ) error {
-	if len(changed) == 0 && len(topology) == 0 {
+	if len(changed) == 0 && len(topology) == 0 && len(terminal) == 0 {
 		return c.StorageEdgeTombstonesPublished(previous, published)
 	}
 	edits := make(map[EdgeKey[S]]edgeCausalOverlay, len(changed))
@@ -218,6 +226,14 @@ func (c *GraphCache[S, T]) acknowledgePendingEdgeEditsLocked(previous, published
 	err := c.acknowledgeEdgeFloorCut(previous, published, func(view *graphstore.ReadView, before, after graphstore.EdgeFloorCensus) error {
 		if len(edits) != 0 {
 			if err := c.verifyPublishedEdgeFloorEdits(view, edits, before, after); err != nil {
+				return err
+			}
+		}
+		for key, pending := range terminal {
+			if !pending.terminal.acknowledged || c.storage.pendingContributionDeletes[key] != 0 {
+				return fmt.Errorf("%w: published Add precedes its terminal C2", graphstore.ErrInvalidRow)
+			}
+			if err := c.verifyTerminalAppendCutLocked(context.Background(), view, key, pending); err != nil {
 				return err
 			}
 		}

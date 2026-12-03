@@ -13,6 +13,15 @@ import (
 type pendingExistingEdgeAppend struct {
 	original pendingEdgeTopologyEdit
 	retired  *edgeCausalPreimage
+	terminal *terminalAppendDelete
+}
+
+// The original append and the exact point writer share this custody object.
+// Its cut is immutable. Only the C2 acknowledgment can release the append
+// for a WAL-only publication.
+type terminalAppendDelete struct {
+	cut          edgeCausalOverlay
+	acknowledged bool
 }
 
 func (p pendingExistingEdgeAppend) rebasedTopology() pendingEdgeTopologyEdit {
@@ -34,13 +43,68 @@ func (r AppliedEdgeRemovals[S]) pendingTopologyEdit(edit appliedEdgeCausalEdit) 
 	}
 }
 
+func (c *GraphCache[S, T]) verifyTerminalAppendCutLocked(
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], pending pendingExistingEdgeAppend,
+) error {
+	if pending.original.lineage != view.Lineage() {
+		return graphstore.ErrGenerationChanged
+	}
+	if _, present := c.appliedEdgeBucketHeaderLocked(key); present {
+		return fmt.Errorf("%w: terminal C2 still has an applied Edge", graphstore.ErrInvalidRow)
+	}
+	return checkTerminalAppendAbsence(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key), pending.terminal.cut.after)
+}
+
+func checkTerminalAppendAbsence[S comparable, T any](
+	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], expected edgeCausalPreimage,
+) error {
+	selected, err := readStoredEdgeCausalPreimage(ctx, rows, view, key)
+	if err != nil {
+		return err
+	}
+	if expected.present || !selected.equal(expected) {
+		return fmt.Errorf("%w: selected terminal C2 differs from the accepted Edge cut", graphstore.ErrInvalidRow)
+	}
+	return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+}
+
+func (c *GraphCache[S, T]) verifyTerminalAppendDeletesLocked(
+	view *graphstore.ReadView, owner *AppliedContributionDeletes[S, T],
+) error {
+	ctx := context.Background()
+	for key, terminal := range owner.terminalAppends {
+		pending := c.storage.pendingExistingEdgeAppends[key]
+		if pending.terminal != terminal || terminal.acknowledged || c.storage.pendingContributionDeletes[key] != 1 {
+			return fmt.Errorf("%w: terminal C2 does not own this pending Edge append", graphstore.ErrInvalidRow)
+		}
+		if err := c.verifyTerminalAppendCutLocked(ctx, view, key, pending); err != nil {
+			return err
+		}
+		if !owner.applicationTime.Before(owner.expiration) {
+			continue
+		}
+		for id := range owner.buckets[graphstore.EdgeKey[S](key)] {
+			floor := contributionDeleteFloor(EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id.ContribID})
+			selected, _, err := c.storage.rows.GetFloor(view.Snapshot, view.Generation, floor)
+			if err != nil {
+				return err
+			}
+			want, _ := (tombstoneEntry{ts: selected.HLC, expiration: selected.Expiration}).replace(owner.stamp, owner.expiration)
+			if !want.matchesFloor(selected) {
+				return fmt.Errorf("%w: selected terminal C2 lacks a contribution floor", graphstore.ErrInvalidRow)
+			}
+		}
+	}
+	return nil
+}
+
 func (c *GraphCache[S, T]) preparePendingEdgeAppendRetirementsLocked(
 	view *graphstore.ReadView, retirements map[EdgeKey[S]]edgeCausalOverlay, rebases map[EdgeKey[S]]pendingExistingEdgeAppend,
 ) error {
 	store := c.storage
 	for key, retirement := range retirements {
 		pending, found := store.pendingExistingEdgeAppends[key]
-		if !found || pending.retired != nil || !pending.original.before.equal(retirement.before) {
+		if !found || pending.retired != nil || pending.terminal != nil || !pending.original.before.equal(retirement.before) {
 			continue
 		}
 		if pending.original.lineage != view.Lineage() || !retirement.before.retireBucket().after.equal(retirement.after) {

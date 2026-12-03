@@ -11,6 +11,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
@@ -576,12 +577,16 @@ func TestDisjointContributionDeleteStageKeepsUnrelatedGraphOwner(t *testing.T) {
 }
 
 func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
-	for _, kept := range []bool{false, true} {
-		name := "physical header retired"
-		if kept {
-			name = "physical header kept"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		kept     bool
+		terminal bool
+	}{
+		{name: "physical header retired"},
+		{name: "physical header kept", kept: true},
+		{name: "terminal C2 retains the original accepted WAL", terminal: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
 			runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
 			const tail, head = "tail", "head"
@@ -595,7 +600,7 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				}
 			}
 			initial(target, 2)
-			if kept {
+			if test.kept {
 				initial(other, 5)
 			}
 			if err := runtime.Close(); err != nil {
@@ -654,16 +659,27 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			if !ok || owner.ownedRows != nil || !owner.addStorage.Floors.HasWriteScope() || owner.addStorage.Floors.ChangesEdgeMembership(graphcache.EdgeKey[string](key)) {
 				t.Fatal("test requires the ordinary Add owner of an existing Edge")
 			}
-			if err := executor.ApplyMutation(ctx, otherMutation); err != nil || executor.LocalSeq(otherPeer) != 1 {
-				t.Fatalf("unrelated original WAL repair: %v", err)
+			var wantWAL []byte
+			otherOwner := executor.pendingMutations[otherPeer][1]
+			if test.terminal {
+				wantWAL, err = encodeReceiptWALUnion(owner)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := executor.ApplyMutation(ctx, otherMutation); err != nil || executor.LocalSeq(otherPeer) != 1 {
+					t.Fatalf("unrelated original WAL repair: %v", err)
+				}
 			}
-			resp, err := executor.Public().DeleteEdgeContributions(ctx, &pb.DeleteEdgeContributionsRequest{
-				Contributions: []*pb.EdgeContributionKey{
-					{Tail: tail, Head: head, ContribId: target[:]},
-					{Tail: tail, Head: head, ContribId: masked[:]},
-				},
-			})
-			if err != nil || resp.GetDeleted() != 2 || executor.LocalSeq(peer) != 0 {
+			contributions := []*pb.EdgeContributionKey{
+				{Tail: tail, Head: head, ContribId: target[:]},
+				{Tail: tail, Head: head, ContribId: masked[:]},
+			}
+			if test.terminal {
+				contributions = append(contributions, &pb.EdgeContributionKey{Tail: tail, Head: head, ContribId: added[:]})
+			}
+			resp, err := executor.Public().DeleteEdgeContributions(ctx, &pb.DeleteEdgeContributionsRequest{Contributions: contributions})
+			if err != nil || resp.GetDeleted() != int32(len(contributions)) || executor.LocalSeq(peer) != 0 {
 				t.Fatalf("independently selected contribution Delete = %v/%v", resp, err)
 			}
 			rows, err := diskRows()
@@ -671,8 +687,8 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
-				if _, exists, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || exists != kept {
-					t.Fatalf("selected header after C2 = %t/%v, want %t", exists, err, kept)
+				if _, exists, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || exists != test.kept {
+					t.Fatalf("selected header after C2 = %t/%v, want %t", exists, err, test.kept)
 				}
 				if _, exists, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: added}); err != nil || exists {
 					t.Fatalf("C2 published the pending Source: %t/%v", exists, err)
@@ -684,13 +700,43 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			if err := executor.ApplyMutation(ctx, add); err != nil || executor.LocalSeq(peer) != 1 {
 				t.Fatalf("original ordinary Add repair = %v, frontier %d", err, executor.LocalSeq(peer))
 			}
-			got, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head})
-			var want float32 = 7
-			if kept {
-				want += 5
-			}
-			if err != nil || got.GetEdge().GetWeight() != want {
-				t.Fatalf("repaired Edge = %v/%v, want weight %g", got, err, want)
+			if test.terminal {
+				if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				var matched bool
+				if err := runtime.log.VisitRetained(func(entry mutationlog.Entry) error {
+					mutation, ok := graphMutationFromLog(entry.Op)
+					if !ok || !slices.Equal(mutation.GetOrigin(), peer[:]) || mutation.GetSeq() != 1 {
+						return nil
+					}
+					raw, err := encodeReceiptWALUnion(entry.Op)
+					matched = err == nil && slices.Equal(raw, wantWAL)
+					return err
+				}); err != nil || !matched {
+					t.Fatalf("neutral graph repair did not publish the original accepted WAL: %t/%v", matched, err)
+				}
+				if executor.LocalSeq(otherPeer) != 0 || executor.pendingMutations[otherPeer][1] != otherOwner {
+					t.Fatal("terminal original repair released another WAL owner")
+				}
+				if err := executor.ApplyMutation(ctx, otherMutation); err != nil || executor.LocalSeq(otherPeer) != 1 {
+					t.Fatalf("unrelated original WAL repair: %v", err)
+				}
+				if got, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head}); connect.CodeOf(err) != connect.CodeNotFound ||
+					runtime.graph.StorageError() != nil {
+					t.Fatalf("terminal original repair retained an Edge: %v/%v", got, err)
+				}
+			} else {
+				got, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head})
+				var want float32 = 7
+				if test.kept {
+					want += 5
+				}
+				if err != nil || got.GetEdge().GetWeight() != want {
+					t.Fatalf("repaired Edge = %v/%v, want weight %g", got, err, want)
+				}
 			}
 			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 				_, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: masked})

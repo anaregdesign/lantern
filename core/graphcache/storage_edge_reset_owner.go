@@ -368,7 +368,7 @@ func (c *GraphCache[S, T]) StorageEdgeResetsPublished(previous, published graphs
 			topology[key] = pendingEdgeTopologyEdit{pendingEdgeFloorEdit: pending, lineage: owner.lineage}
 		}
 	}
-	return c.acknowledgePendingEdgeEditsLocked(previous, published, changed, topology)
+	return c.acknowledgePendingEdgeEditsLocked(previous, published, changed, topology, nil)
 }
 
 func (o *StoredEdgeResetOwner[S, T]) floorEdit() edgeCausalOverlay {

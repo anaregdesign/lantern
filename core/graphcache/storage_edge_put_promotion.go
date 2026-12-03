@@ -87,7 +87,9 @@ func (c *GraphCache[S, T]) finishEdgeWriteProjectionLocked(owner *AppliedEdgeRem
 // The ordinary WAL writer has released its rows and acknowledged the floor
 // cut. Check the selected retained headers before transferring new and
 // temporary buckets to durable custody. Terminal effects have no bucket.
-func (c *GraphCache[S, T]) settlePublishedEdgeWritesLocked(owner AppliedEdgeRemovals[S], count int) (err error) {
+func (c *GraphCache[S, T]) settlePublishedEdgeWritesLocked(
+	owner AppliedEdgeRemovals[S], terminal map[EdgeKey[S]]pendingExistingEdgeAppend, count int,
+) (err error) {
 	if count == 0 {
 		return nil
 	}
@@ -116,7 +118,7 @@ func (c *GraphCache[S, T]) settlePublishedEdgeWritesLocked(owner AppliedEdgeRemo
 	incidence.mu.RLock()
 	defer incidence.mu.RUnlock()
 	for key, edit := range owner.causal {
-		if !edit.settleProjection || !edit.applied || !edit.after.present {
+		if !edit.settleProjection || !edit.applied || !edit.after.present || terminal[key].terminal != nil {
 			continue
 		}
 		physical := graphstore.EdgeKey[S](key)
@@ -138,7 +140,7 @@ func (c *GraphCache[S, T]) settlePublishedEdgeWritesLocked(owner AppliedEdgeRemo
 		}
 	}
 	for key, edit := range owner.causal {
-		if edit.settleProjection && edit.applied && edit.after.present {
+		if edit.settleProjection && edit.applied && edit.after.present && terminal[key].terminal == nil {
 			if err := c.reelideSettledEdgeLocked(key, edit.projectedBucket, owner.lineage); err != nil {
 				return store.fence(err)
 			}

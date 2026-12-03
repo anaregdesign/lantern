@@ -189,3 +189,201 @@ func TestOrdinaryPendingAddContributionDeleteKeepsBoundedSources(t *testing.T) {
 		})
 	}
 }
+
+func TestTerminalContributionDeleteAcknowledgesOriginalAddWithoutGraphRows(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		priorRetired bool
+		elapsed      bool
+	}{
+		{name: "last physical and pending Source"},
+		{name: "physically retired by the prior C2", priorRetired: true},
+		{name: "unselected elapsed Source retains physical ownership", elapsed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			key := EdgeKey[string]{Tail: "a", Head: "b"}
+			physical := graphstore.EdgeKey[string](key)
+			stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+			target, pending, elapsed := ContribID{1}, ContribID{2}, ContribID{3}
+			now := time.Now().UTC()
+			c, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, edge graphstore.EdgeKey[string]) error {
+				if err := rows.ReplaceSource(w, gen, edge, graphstore.SourceID{}, &graphstore.Source{HLC: stamp(1), Weight: 1 << 24}, nil); err != nil {
+					return err
+				}
+				if err := rows.ReplaceSource(w, gen, edge, graphstore.SourceID{ContribID: target}, nil, &graphstore.Source{HLC: stamp(2), Weight: 2}); err != nil {
+					return err
+				}
+				if tc.elapsed {
+					return rows.ReplaceSource(w, gen, edge, graphstore.SourceID{ContribID: elapsed}, nil,
+						&graphstore.Source{HLC: stamp(2), Weight: 5, Expiration: now.Add(time.Hour)})
+				}
+				return nil
+			})
+			if err := c.CertifyStorageVertexTombstones(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.CertifyStorageEdgeTombstones(ctx); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			prepareTestUnprojectedEdges(t, c, old, key)
+			c.applicationClock = func() time.Time { return now }
+			outcomes, add, err := c.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, []EdgeItem[string]{
+				{Tail: key.Tail, Head: key.Head, ContribID: pending, Weight: 7},
+			}, stamp(3), nil)
+			want := float32(9)
+			if tc.elapsed {
+				want += 5
+			}
+			if err != nil || !slices.Equal(outcomes, EdgeAddOutcomes{{Accepted: true, Effective: want}}) {
+				t.Fatalf("original Add = %v/%v", outcomes, err)
+			}
+			if tc.elapsed {
+				now = now.Add(2 * time.Hour)
+			}
+			bucket := c.edges.bucket(key.Tail, key.Head)
+			original := c.storage.pendingExistingEdgeAppends[key].original.owner
+			addKeys := StorageKeys[string]{Edges: []EdgeKey[string]{key}, EdgeRemovals: add.Floors}
+			keys := func(ids ...ContribID) []EdgeContributionKey[string] {
+				var result []EdgeContributionKey[string]
+				for _, id := range ids {
+					result = append(result, EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: id})
+				}
+				return result
+			}
+			applyPoint := func(keys []EdgeContributionKey[string], at int64) *AppliedContributionDeletes[string, string] {
+				t.Helper()
+				out, owner, err := c.ApplyContributionDeletesCapturingRows(keys, stamp(at), now.Add(time.Hour), false)
+				if err != nil || len(out) != len(keys) {
+					t.Fatalf("point Delete = %v/%v", out, err)
+				}
+				for _, slot := range out {
+					if !slot.Accepted || !slot.Existed {
+						t.Fatalf("point Delete lost a live target: %v", out)
+					}
+				}
+				return owner
+			}
+			stagePoint := func(owner *AppliedContributionDeletes[string, string], refuse error) (graphstore.TombstoneWitnesses, graphstore.TombstoneWitnesses, error) {
+				before := c.AppliedTombstoneWitnesses()
+				after, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					if err := owner.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{}); err != nil {
+						return err
+					}
+					return refuse
+				}, nil, before)
+				return before, after, err
+			}
+			ackPoint := func(owner *AppliedContributionDeletes[string, string], keys []EdgeContributionKey[string], before, after graphstore.TombstoneWitnesses) {
+				t.Helper()
+				if err := c.StorageContributionEdgeFloorsPublished(before.Edge, after.Edge, owner); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.StorageContributionTombstonesPublished(before.Contribution, after.Contribution, keys); err != nil {
+					t.Fatal(err)
+				}
+			}
+			deletes := keys(target, pending)
+			if tc.priorRetired {
+				prior := applyPoint(keys(target), 4)
+				before, after, err := stagePoint(prior, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ackPoint(prior, keys(target), before, after)
+				deletes = keys(pending)
+			}
+			point := applyPoint(deletes, 5)
+			pendingAppend := c.storage.pendingExistingEdgeAppends[key]
+			if tc.elapsed {
+				if pendingAppend.terminal != nil || len(point.terminalAppends) != 0 || c.EdgeCount() != 0 {
+					t.Fatal("an untargeted elapsed Source qualified terminal WAL release")
+				}
+				before, after, err := stagePoint(point, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ackPoint(point, deletes, before, after)
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					if _, present, err := rows.GetEdge(view.Snapshot, view.Generation, physical); err != nil || !present {
+						t.Fatalf("C2 removed a header still owned by an elapsed Source: %t/%v", present, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if pendingAppend.terminal == nil || pendingAppend.original.owner != original || c.EdgeCount() != 0 ||
+				bucket.reader != nil || len(bucket.values)+len(bucket.changes) != 0 || c.storage.unprojectedEdgeCount != 0 {
+				t.Fatal("terminal C2 retained Source payloads, occupancy, or lost the original owner")
+			}
+			writeAdd := func() (graphstore.TombstoneWitnesses, graphstore.TombstoneWitnesses, error) {
+				before := c.AppliedTombstoneWitnesses()
+				after, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, _ graphstore.Writer) error {
+					return c.StoreRows(ctx, rows, snap, terminalAppendNoRows{t}, gen, addKeys)
+				}, nil, before)
+				return before, after, err
+			}
+			assertRefused := func() {
+				t.Helper()
+				revision := db.CommittedRevision()
+				err := db.WithReadView(func(view *graphstore.ReadView) error {
+					return c.StoreRows(ctx, rows, view.Snapshot, terminalAppendNoRows{t}, view.Generation, addKeys)
+				})
+				if !errors.Is(err, errStoredEdgeAddNeedsOwner) || db.CommittedRevision() != revision || c.StorageError() != nil {
+					t.Fatalf("original Add escaped a C2 without ACK: %v (fault %v)", err, c.StorageError())
+				}
+			}
+			if _, _, err := stagePoint(point, context.Canceled); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled point commit = %v", err)
+			}
+			assertRefused()
+			before, after, err := stagePoint(point, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertRefused()
+			if _, _, err := writeAdd(); err == nil || c.StorageError() != nil {
+				t.Fatalf("writer admitted an Edge witness that C2 had yet to acknowledge: %v", err)
+			}
+			ackPoint(point, deletes, before, after)
+			if !pendingAppend.terminal.acknowledged {
+				t.Fatal("exact C2 committed without releasing the original Add")
+			}
+			before, after, err = writeAdd()
+			if err != nil || before != after {
+				t.Fatalf("original Add changed the C2 witness: %v", err)
+			}
+			c.StoragePublished(addKeys)
+			if err := c.StorageEdgeWritePublished(before.Edge, after.Edge, addKeys); err != nil {
+				t.Fatal(err)
+			}
+			if c.EdgeCount() != 0 || len(c.storage.pendingExistingEdgeAppends)+len(c.storage.pendingEdgeTopology.edits) != 0 {
+				t.Fatal("original Add restored Edge occupancy or left a pending owner")
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if source, found, err := rows.GetSource(old.Snapshot, old.Generation, physical, graphstore.SourceID{ContribID: target}); err != nil || !found || source.Weight != 2 {
+				t.Fatalf("old pin lost its Source = %+v/%t/%v", source, found, err)
+			}
+		})
+	}
+}
+
+type terminalAppendNoRows struct{ t *testing.T }
+
+func (w terminalAppendNoRows) Put([]byte, []byte) {
+	w.t.Fatal("terminal Add attempted to Put a Graph row")
+}
+func (w terminalAppendNoRows) Delete([]byte) {
+	w.t.Fatal("terminal Add attempted to Delete a Graph row")
+}

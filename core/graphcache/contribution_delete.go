@@ -210,8 +210,12 @@ func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 	}
 	outcomes := make(DeleteOutcomes, len(keys))
 	storage.retainEdgeFloorDependenciesLocked()
-	for _, fold := range folds {
-		fold.apply()
+	for key, fold := range folds {
+		if fold.terminal != nil {
+			c.applyTerminalContributionFoldLocked(key, fold, storage, now)
+		} else {
+			fold.apply()
+		}
 	}
 	for i, key := range accepted {
 		index := acceptedIndexes[i]

@@ -245,6 +245,10 @@ func (c *GraphCache[S, T]) storagePublished(keys StorageKeys[S], revivals EdgeEn
 	releaseEdge := func(tail, head S) {
 		if w := c.edges.bucket(tail, head); w != nil {
 			bindWeight(w)
+		} else if edit := keys.EdgeRemovals.causal[EdgeKey[S]{Tail: tail, Head: head}]; edit.promoted && keys.EdgeRemovals.tracksExistingAppend(edit) {
+			// A terminal C2 can consume a promoted ordinary Add without
+			// releasing any endpoint rows through that Add's WAL.
+			return
 		}
 		if !keys.SkipImplicitVertices {
 			for _, key := range [...]S{tail, head} {

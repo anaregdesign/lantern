@@ -134,6 +134,11 @@ func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if removals.edge.causal != nil && c.storage.pendingExistingEdgeAppends[key].terminal != nil {
+			// The checked writer cut already proved this original append is
+			// consumed by another WAL. Preserve its accepted indexes only.
+			continue
+		}
 		if !keys.SkipImplicitVertices {
 			for _, endpoint := range [...]S{key.Tail, key.Head} {
 				if !vertices[endpoint] {

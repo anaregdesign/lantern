@@ -296,6 +296,7 @@ type AppliedContributionDeletes[S comparable, T any] struct {
 	edgeBefore                  map[EdgeKey[S]]edgeCausalPreimage
 	edgeFloorsPending           bool
 	ordinaryFolds               bool
+	terminalAppends             map[EdgeKey[S]]*terminalAppendDelete
 	retirements                 map[EdgeKey[S]]edgeCausalOverlay // last complete writer attempt
 }
 
@@ -333,7 +334,9 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 	}
 	for _, key := range keys {
 		edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
-		if c.storage.pendingEdgeTopology.edits[edge].owner != nil {
+		append := c.storage.pendingExistingEdgeAppends[edge]
+		topology := c.storage.pendingEdgeTopology.edits[edge]
+		if append.terminal != nil || topology.owner != nil && (append.retired == nil || !topology.matchesTopology(append.rebasedTopology())) {
 			return nil, nil, errStoredEdgeAddNeedsOwner
 		}
 	}
@@ -379,12 +382,20 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 		if plan.edgeBefore != nil {
 			var err error
 			folds, err = c.planOrdinaryContributionFoldsLocked(ctx, view, plan, applicationTime)
+			if err != nil {
+				return err
+			}
+			for edge := range plan.buckets {
+				key := EdgeKey[S](edge)
+				if c.storage.pendingEdgeTopology.edits[key].owner != nil && folds[key].terminal == nil {
+					return errStoredEdgeAddNeedsOwner
+				}
+			}
 			plan.ordinaryFolds = len(folds) != 0
-			return err
 		}
 		return nil
 	})
-	if errors.Is(err, ErrStoredContributionDeletePreimage) {
+	if errors.Is(err, ErrStoredContributionDeletePreimage) || errors.Is(err, errStoredEdgeAddNeedsOwner) {
 		return nil, nil, err
 	}
 	if err != nil {
@@ -554,6 +565,9 @@ func (c *GraphCache[S, T]) StorageContributionEdgeFloorsPublished(previous, publ
 					return err
 				}
 			}
+			if err := c.verifyTerminalAppendDeletesLocked(view, owner); err != nil {
+				return err
+			}
 			if owner.ordinaryFolds {
 				var err error
 				cleanup, err = c.ordinaryContributionCleanupLocked(context.Background(), view, owner)
@@ -564,6 +578,9 @@ func (c *GraphCache[S, T]) StorageContributionEdgeFloorsPublished(previous, publ
 			return err
 		}
 		c.installPendingEdgeAppendRetirementsLocked(rebases)
+		for _, terminal := range owner.terminalAppends {
+			terminal.acknowledged = true
+		}
 		for _, release := range cleanup {
 			release()
 		}
@@ -589,6 +606,7 @@ func (c *GraphCache[S, T]) StorageContributionEdgeFloorsPublished(previous, publ
 		delete(c.storage.pendingContributionWriters, owner)
 	}
 	owner.edgeFloorsPending = false
+	owner.terminalAppends = nil
 	owner.retirements = nil
 	return nil
 }
@@ -615,6 +633,17 @@ func (p *AppliedContributionDeletes[S, T]) StoreRows(
 		for edge, ids := range p.buckets {
 			if err := p.storeBucket(ctx, rows, view, batch, edge, ids, retirements); err != nil {
 				return err
+			}
+			key := EdgeKey[S](edge)
+			if terminal := p.terminalAppends[key]; terminal != nil {
+				if terminal.cut.before.present {
+					staged, found := retirements[key]
+					if !found || !staged.before.equal(terminal.cut.before) || !staged.after.equal(terminal.cut.after) {
+						return ErrStoredContributionDeletePreimage
+					}
+				} else if err := checkTerminalAppendAbsence(ctx, rows, view, edge, terminal.cut.before); err != nil {
+					return err
+				}
 			}
 		}
 		if err := ctx.Err(); err != nil {
