@@ -7,34 +7,31 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/sdks/go/internal/contribid"
 	"github.com/anaregdesign/lantern/sdks/go/internal/replay"
 )
 
 func TestFailoverSearchPageCursorIsEndpointSticky(t *testing.T) {
 	firstCalls, secondCalls := 0, 0
-	first := &fakeNode{searchPageFn: func(context.Context, string, ...SearchOption) (SearchPage, error) {
+	first := &fakeNode{searchPageFn: func(context.Context, *pb.SearchVerticesRequest) (*pb.SearchVerticesResponse, error) {
 		firstCalls++
-		return SearchPage{}, ErrUnavailable
+		return nil, ErrUnavailable
 	}}
-	second := &fakeNode{searchPageFn: func(_ context.Context, _ string, opts ...SearchOption) (SearchPage, error) {
+	second := &fakeNode{searchPageFn: func(_ context.Context, req *pb.SearchVerticesRequest) (*pb.SearchVerticesResponse, error) {
 		secondCalls++
-		configured := searchOptions{}
-		for _, apply := range opts {
-			apply(&configured)
+		if len(req.GetCursor()) == 0 {
+			return &pb.SearchVerticesResponse{Hits: []*pb.SearchHit{{Key: "a"}}, NextCursor: []byte("sticky")}, nil
 		}
-		if len(configured.cursor) == 0 {
-			return SearchPage{Hits: []SearchHit{{Key: "a"}}, NextCursor: []byte("sticky")}, nil
-		}
-		return SearchPage{}, ErrUnavailable
+		return nil, ErrUnavailable
 	}}
-	f := &Failover{nodes: []failoverNode{first, second}}
+	f := &Failover{nodes: fakeLanterns(t, first, second)}
 	page, err := f.SearchVerticesPage(context.Background(), "alpha")
 	if err != nil || string(page.NextCursor) != "sticky" {
 		t.Fatalf("first page = %+v, err=%v", page, err)
 	}
-	if firstCalls != 1 || secondCalls != 1 || f.cur.Load() != 1 {
-		t.Fatalf("first page calls = %d/%d current=%d", firstCalls, secondCalls, f.cur.Load())
+	if firstCalls != 1 || secondCalls != 1 || f.cur.Current(len(f.nodes)) != 1 {
+		t.Fatalf("first page calls = %d/%d current=%d", firstCalls, secondCalls, f.cur.Current(len(f.nodes)))
 	}
 	_, err = f.SearchVerticesPage(context.Background(), "alpha", WithSearchCursor(page.NextCursor))
 	if !errors.Is(err, ErrUnavailable) {
@@ -47,17 +44,13 @@ func TestFailoverSearchPageCursorIsEndpointSticky(t *testing.T) {
 
 func TestFailoverSearchIteratorHonorsInitialCursor(t *testing.T) {
 	wantCursor := []byte("resume")
-	node := &fakeNode{searchPageFn: func(_ context.Context, _ string, opts ...SearchOption) (SearchPage, error) {
-		configured := searchOptions{}
-		for _, apply := range opts {
-			apply(&configured)
+	node := &fakeNode{searchPageFn: func(_ context.Context, req *pb.SearchVerticesRequest) (*pb.SearchVerticesResponse, error) {
+		if !bytes.Equal(req.GetCursor(), wantCursor) {
+			t.Fatalf("cursor = %q, want %q", req.GetCursor(), wantCursor)
 		}
-		if !bytes.Equal(configured.cursor, wantCursor) {
-			t.Fatalf("cursor = %q, want %q", configured.cursor, wantCursor)
-		}
-		return SearchPage{Hits: []SearchHit{{Key: "resumed"}}}, nil
+		return &pb.SearchVerticesResponse{Hits: []*pb.SearchHit{{Key: "resumed"}}}, nil
 	}}
-	f := &Failover{nodes: []failoverNode{node}}
+	f := &Failover{nodes: fakeLanterns(t, node)}
 
 	var keys []string
 	for hit, err := range f.SearchVerticesIter(context.Background(), "alpha", WithSearchCursor(wantCursor)) {
@@ -111,7 +104,7 @@ func TestFailover_RotatesOnUnavailableReadAndSticks(t *testing.T) {
 		n1++
 		return &Vertex{Key: key}, nil
 	}}
-	f := &Failover{nodes: []failoverNode{node0, node1}}
+	f := &Failover{nodes: fakeLanterns(t, node0, node1)}
 
 	v, err := f.GetVertex(context.Background(), "k")
 	if err != nil {
@@ -147,7 +140,7 @@ func TestFailover_DoesNotRotateOnAppError(t *testing.T) {
 		n1++
 		return nil, nil
 	}}
-	f := &Failover{nodes: []failoverNode{node0, node1}}
+	f := &Failover{nodes: fakeLanterns(t, node0, node1)}
 
 	_, err := f.GetVertex(context.Background(), "k")
 	if !errors.Is(err, ErrNotFound) {
@@ -166,7 +159,7 @@ func TestFailover_AllNodesUnavailableReturnsError(t *testing.T) {
 		}}
 	}
 	var a, b, c int
-	f := &Failover{nodes: []failoverNode{mk(&a), mk(&b), mk(&c)}}
+	f := &Failover{nodes: fakeLanterns(t, mk(&a), mk(&b), mk(&c))}
 
 	_, err := f.GetVertex(context.Background(), "k")
 	if !errors.Is(err, ErrUnavailable) {
@@ -180,7 +173,7 @@ func TestFailover_AllNodesUnavailableReturnsError(t *testing.T) {
 func TestFailover_PingTriesAllNodesUntilHealthy(t *testing.T) {
 	node0 := &fakeNode{pingErr: errors.New("connection refused")}
 	node1 := &fakeNode{pingErr: nil}
-	f := &Failover{nodes: []failoverNode{node0, node1}}
+	f := &Failover{nodes: fakeLanterns(t, node0, node1)}
 
 	if err := f.Ping(context.Background()); err != nil {
 		t.Fatalf("Ping err = %v, want nil (node1 healthy)", err)
@@ -200,10 +193,10 @@ func TestFailover_PingTriesAllNodesUntilHealthy(t *testing.T) {
 }
 
 func TestFailover_PingAllNodesFailReturnsError(t *testing.T) {
-	f := &Failover{nodes: []failoverNode{
+	f := &Failover{nodes: fakeLanterns(t,
 		&fakeNode{pingErr: errors.New("down0")},
 		&fakeNode{pingErr: errors.New("down1")},
-	}}
+	)}
 	if err := f.Ping(context.Background()); err == nil {
 		t.Fatal("Ping returned nil, want error when all nodes are down")
 	}
@@ -211,15 +204,18 @@ func TestFailover_PingAllNodesFailReturnsError(t *testing.T) {
 
 func TestFailoverIfAbsentDoesNotReplayAmbiguousOutcome(t *testing.T) {
 	firstCalls, secondCalls := 0, 0
-	first := &fakeNode{putVertexIfAbsentAtFn: func(context.Context, string, any, time.Time) (PutOutcome, error) {
+	first := &fakeNode{putVerticesFn: func(_ context.Context, req *pb.PutVerticesRequest) (*pb.PutVerticesResponse, error) {
 		firstCalls++
-		return 0, unavailableErr()
+		if !req.GetIfAbsent() {
+			t.Fatal("conditional Put lost its wire predicate")
+		}
+		return nil, unavailableErr()
 	}}
-	second := &fakeNode{putVertexIfAbsentAtFn: func(context.Context, string, any, time.Time) (PutOutcome, error) {
+	second := &fakeNode{putVerticesFn: func(context.Context, *pb.PutVerticesRequest) (*pb.PutVerticesResponse, error) {
 		secondCalls++
-		return PutOutcomeConditionNotMet, nil
+		return &pb.PutVerticesResponse{Outcomes: []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET}}, nil
 	}}
-	f := &Failover{nodes: []failoverNode{first, second}, retry: testRetryPolicy(3)}
+	f := &Failover{nodes: fakeLanterns(t, first, second), retry: testRetryPolicy(3)}
 
 	if outcome, err := f.PutVertexIfAbsent(context.Background(), "k", "v", time.Minute); !errors.Is(err, ErrUnavailable) || outcome != 0 {
 		t.Fatalf("PutVertexIfAbsent = (%v, %v), want ambiguous ErrUnavailable", outcome, err)
@@ -234,18 +230,18 @@ func TestFailoverRelativePutTTLResolvedOnceBeforeRingWalk(t *testing.T) {
 
 	t.Run("vertex", func(t *testing.T) {
 		var expirations []time.Time
-		record := func(outcome PutOutcome, err error) *fakeNode {
-			return &fakeNode{putVertexAtFn: func(_ context.Context, _ string, _ any, expiration time.Time) (PutOutcome, error) {
-				expirations = append(expirations, expiration)
+		record := func(outcome pb.PutOutcome, err error) *fakeNode {
+			return &fakeNode{putVerticesFn: func(_ context.Context, req *pb.PutVerticesRequest) (*pb.PutVerticesResponse, error) {
+				expirations = append(expirations, VertexExpiration(req.GetVertices()[0]))
 				time.Sleep(time.Millisecond)
-				return outcome, err
+				return &pb.PutVerticesResponse{Outcomes: []pb.PutOutcome{outcome}}, err
 			}}
 		}
 		before := time.Now().Add(ttl)
-		f := &Failover{nodes: []failoverNode{
+		f := &Failover{nodes: fakeLanterns(t,
 			record(0, unavailableErr()),
-			record(PutOutcomeAppliedAndLive, nil),
-		}}
+			record(pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE, nil),
+		)}
 		outcome, err := f.PutVertex(context.Background(), "k", "v", ttl)
 		after := time.Now().Add(ttl)
 		if err != nil || outcome != PutOutcomeAppliedAndLive {
@@ -261,12 +257,15 @@ func TestFailoverRelativePutTTLResolvedOnceBeforeRingWalk(t *testing.T) {
 
 	t.Run("conditional vertex", func(t *testing.T) {
 		var expiration time.Time
-		f := &Failover{nodes: []failoverNode{&fakeNode{
-			putVertexIfAbsentAtFn: func(_ context.Context, _ string, _ any, observed time.Time) (PutOutcome, error) {
-				expiration = observed
-				return PutOutcomeAppliedAndLive, nil
+		f := &Failover{nodes: fakeLanterns(t, &fakeNode{
+			putVerticesFn: func(_ context.Context, req *pb.PutVerticesRequest) (*pb.PutVerticesResponse, error) {
+				if !req.GetIfAbsent() {
+					t.Fatal("conditional Put lost its wire predicate")
+				}
+				expiration = VertexExpiration(req.GetVertices()[0])
+				return &pb.PutVerticesResponse{Outcomes: []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}}, nil
 			},
-		}}}
+		})}
 		before := time.Now().Add(ttl)
 		outcome, err := f.PutVertexIfAbsent(context.Background(), "k", "v", ttl)
 		after := time.Now().Add(ttl)
@@ -280,18 +279,18 @@ func TestFailoverRelativePutTTLResolvedOnceBeforeRingWalk(t *testing.T) {
 
 	t.Run("edge", func(t *testing.T) {
 		var expirations []time.Time
-		record := func(outcome PutOutcome, err error) *fakeNode {
-			return &fakeNode{putEdgeAtFn: func(_ context.Context, _, _ string, _ float32, expiration time.Time) (PutOutcome, error) {
-				expirations = append(expirations, expiration)
+		record := func(outcome pb.PutOutcome, err error) *fakeNode {
+			return &fakeNode{putEdgesFn: func(_ context.Context, req *pb.PutEdgesRequest) (*pb.PutEdgesResponse, error) {
+				expirations = append(expirations, EdgeExpiration(req.GetEdges()[0]))
 				time.Sleep(time.Millisecond)
-				return outcome, err
+				return &pb.PutEdgesResponse{Outcomes: []pb.PutOutcome{outcome}}, err
 			}}
 		}
 		before := time.Now().Add(ttl)
-		f := &Failover{nodes: []failoverNode{
+		f := &Failover{nodes: fakeLanterns(t,
 			record(0, unavailableErr()),
-			record(PutOutcomeAppliedAndLive, nil),
-		}}
+			record(pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE, nil),
+		)}
 		outcome, err := f.PutEdge(context.Background(), "a", "b", 1, ttl)
 		after := time.Now().Add(ttl)
 		if err != nil || outcome != PutOutcomeAppliedAndLive {
@@ -311,7 +310,9 @@ func TestFailoverPutOutcomeClockRollbackPreservesInitialLiveness(t *testing.T) {
 	expiration := base.Add(time.Second)
 	clockCalls := 0
 	f := &Failover{
-		nodes: []failoverNode{&fakeNode{}},
+		nodes: fakeLanterns(t, &fakeNode{putVerticesFn: func(context.Context, *pb.PutVerticesRequest) (*pb.PutVerticesResponse, error) {
+			return &pb.PutVerticesResponse{Outcomes: []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}}, nil
+		}}),
 		clock: func() time.Time {
 			clockCalls++
 			if clockCalls == 1 {
@@ -320,6 +321,9 @@ func TestFailoverPutOutcomeClockRollbackPreservesInitialLiveness(t *testing.T) {
 			return base
 		},
 	}
+	// The endpoint observes a live TTL. The outer failover clock must still
+	// preserve that the original call had already expired before rollback.
+	f.nodes[0].clock = func() time.Time { return base }
 	outcome, err := f.PutVertexAt(context.Background(), "k", "v", expiration)
 	if err != nil {
 		t.Fatal(err)
@@ -335,7 +339,7 @@ func TestFailoverPutOutcomeClockRollbackPreservesInitialLiveness(t *testing.T) {
 func TestFailover_CloseClosesAllNodes(t *testing.T) {
 	node0 := &fakeNode{}
 	node1 := &fakeNode{}
-	f := &Failover{nodes: []failoverNode{node0, node1}}
+	f := &Failover{nodes: fakeLanterns(t, node0, node1)}
 	if err := f.Close(); err != nil {
 		t.Fatalf("Close err = %v", err)
 	}
@@ -357,7 +361,7 @@ func TestFailover_RetryRecoversAcrossRingWalks(t *testing.T) {
 		}
 		return &Vertex{Key: key}, nil
 	}}
-	f := &Failover{nodes: []failoverNode{node0, node1}, retry: testRetryPolicy(3)}
+	f := &Failover{nodes: fakeLanterns(t, node0, node1), retry: testRetryPolicy(3)}
 
 	v, err := f.GetVertex(context.Background(), "k")
 	if err != nil {
@@ -385,7 +389,7 @@ func TestFailover_NoRetryFailsOnFirstRingWalk(t *testing.T) {
 	}}
 	// No retry policy: zero-config failover behaves exactly as before — one
 	// ring walk, then surface the error.
-	f := &Failover{nodes: []failoverNode{node0, node1}}
+	f := &Failover{nodes: fakeLanterns(t, node0, node1)}
 
 	if _, err := f.GetVertex(context.Background(), "k"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v, want ErrUnavailable", err)
@@ -403,7 +407,7 @@ func TestFailover_RetryEligibleReadWithoutAddKeys(t *testing.T) {
 		}}
 	}
 	var a, b int
-	f := &Failover{nodes: []failoverNode{mk(&a), mk(&b)}, retry: testRetryPolicy(3)}
+	f := &Failover{nodes: fakeLanterns(t, mk(&a), mk(&b)), retry: testRetryPolicy(3)}
 
 	if _, err := f.GetVertex(context.Background(), "k"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v, want ErrUnavailable", err)
@@ -418,37 +422,33 @@ func TestFailover_ResultBearingWritesNeverReplay(t *testing.T) {
 	node := func(calls *int, result error) *fakeNode {
 		record := func() { *calls++ }
 		return &fakeNode{
-			deleteVertexFn: func(context.Context, string) (bool, error) {
+			deleteVertexFn: func(context.Context, *pb.DeleteVertexRequest) (*pb.DeleteVertexResponse, error) {
 				record()
-				return false, result
+				return &pb.DeleteVertexResponse{}, result
 			},
-			deleteVerticesFn: func(context.Context, []string) (int, error) {
+			deleteVerticesFn: func(context.Context, *pb.DeleteVerticesRequest) (*pb.DeleteVerticesResponse, error) {
 				record()
-				return 0, result
+				return &pb.DeleteVerticesResponse{}, result
 			},
-			deleteEdgeFn: func(context.Context, string, string) (bool, error) {
+			deleteEdgeFn: func(context.Context, *pb.DeleteEdgeRequest) (*pb.DeleteEdgeResponse, error) {
 				record()
-				return false, result
+				return &pb.DeleteEdgeResponse{}, result
 			},
-			deleteEdgesFn: func(context.Context, []EdgeRef) (int, error) {
+			deleteEdgesFn: func(context.Context, *pb.DeleteEdgesRequest) (*pb.DeleteEdgesResponse, error) {
 				record()
-				return 0, result
+				return &pb.DeleteEdgesResponse{}, result
 			},
-			deleteVerticesByPrefixFn: func(context.Context, string, ...DeleteByPrefixOption) (uint64, error) {
+			deleteVerticesByPrefixFn: func(context.Context, *pb.DeleteVerticesByPrefixRequest) (*pb.DeleteVerticesByPrefixResponse, error) {
 				record()
-				return 0, result
+				return &pb.DeleteVerticesByPrefixResponse{}, result
 			},
-			deleteEdgesByPrefixFn: func(context.Context, ...DeleteEdgesByPrefixOption) (uint64, error) {
+			deleteEdgesByPrefixFn: func(context.Context, *pb.DeleteEdgesByPrefixRequest) (*pb.DeleteEdgesByPrefixResponse, error) {
 				record()
-				return 0, result
+				return &pb.DeleteEdgesByPrefixResponse{}, result
 			},
-			addEdgeAtWithIDsFn: func(context.Context, string, string, float32, time.Time, [][]byte) (float32, error) {
+			addEdgesFn: func(context.Context, *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 				record()
-				return 0, result
-			},
-			addEdgesWithIDsFn: func(context.Context, []EdgeInput, [][]byte) ([]float32, error) {
-				record()
-				return nil, result
+				return &pb.AddEdgesResponse{}, result
 			},
 		}
 	}
@@ -510,15 +510,15 @@ func TestFailover_ResultBearingWritesNeverReplay(t *testing.T) {
 			t.Run(tc.name+"/"+policy.name, func(t *testing.T) {
 				var first, second int
 				f := &Failover{
-					nodes:      []failoverNode{node(&first, unavailableErr()), node(&second, nil)},
+					nodes:      fakeLanterns(t, node(&first, unavailableErr()), node(&second, nil)),
 					retry:      policy.retry,
 					contribIDs: new(contribid.Generator),
 				}
 				if err := tc.call(f); !errors.Is(err, ErrUnavailable) {
 					t.Fatalf("error = %v, want ambiguous ErrUnavailable", err)
 				}
-				if first != 1 || second != 0 || f.cur.Load() != 0 {
-					t.Fatalf("attempts=%d/%d current=%d, want one pinned attempt", first, second, f.cur.Load())
+				if first != 1 || second != 0 || f.cur.Current(len(f.nodes)) != 0 {
+					t.Fatalf("attempts=%d/%d current=%d, want one pinned attempt", first, second, f.cur.Current(len(f.nodes)))
 				}
 			})
 		}
@@ -535,7 +535,7 @@ func TestFailover_RetryStopsOnNonUnavailable(t *testing.T) {
 		n1++
 		return nil, nil
 	}}
-	f := &Failover{nodes: []failoverNode{node0, node1}, retry: testRetryPolicy(5)}
+	f := &Failover{nodes: fakeLanterns(t, node0, node1), retry: testRetryPolicy(5)}
 
 	if _, err := f.GetVertex(context.Background(), "k"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v, want ErrNotFound", err)
@@ -565,11 +565,7 @@ func TestNewLanternFailover_RetryExtractedAndNodesNeutralised(t *testing.T) {
 	if f.contribIDs == nil {
 		t.Fatal("failover contribIDs generator not seeded under WithIdempotentAdds")
 	}
-	for i, n := range f.nodes {
-		l, ok := n.(*Lantern)
-		if !ok {
-			t.Fatalf("node %d is %T, want *Lantern", i, n)
-		}
+	for i, l := range f.nodes {
 		// clearNodeRetry must neutralise per-node retry so the failover loop
 		// is the sole retry driver (no nested MaxAttempts² backoff)...
 		if l.opts.retry != nil {

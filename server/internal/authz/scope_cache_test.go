@@ -3,11 +3,13 @@ package authz
 import (
 	"fmt"
 	"testing"
+
+	"github.com/anaregdesign/lantern/core/cache/lru"
 )
 
 func TestScopeCacheBounds(t *testing.T) {
 	cache := newScopeCache()
-	cache.maxBytes, cache.maxEntries = 2048, 3
+	cache.values = lru.New[scopeCacheKey, *Scope](3, 2048)
 	var retained *Scope
 	for i := 0; i < 50; i++ {
 		prefix := fmt.Sprintf("visible:%d:", i)
@@ -15,7 +17,7 @@ func TestScopeCacheBounds(t *testing.T) {
 		if i == 0 {
 			retained = scope
 		}
-		if len(cache.entries) > 3 || cache.bytes > 2048 {
+		if stats := cache.values.Stats(); stats.Entries > 3 || stats.Bytes > 2048 {
 			t.Fatal("cache exceeded bounded memory")
 		}
 	}
@@ -81,7 +83,7 @@ func TestScopeCacheUIDChurn(t *testing.T) {
 		if i == 1 {
 			first = scope
 		}
-		if len(policy.scopeCache.entries) > scopeCacheEntries || policy.scopeCache.bytes > scopeCacheBytes {
+		if stats := policy.scopeCache.values.Stats(); stats.Entries > scopeCacheEntries || stats.Bytes > scopeCacheBytes {
 			t.Fatal("cache grew without bound")
 		}
 	}

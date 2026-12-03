@@ -10,10 +10,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/server/readiness"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -169,4 +173,82 @@ func TestMetricsMux(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestMetricsMuxExposesServingTarpHandles(t *testing.T) {
+	cfg, err := NewConfig([]string{
+		"LANTERN_DATA_DIR=" + filepath.Join(t.TempDir(), "graph"),
+		"LANTERN_BACKUP_RESTORE_ON_START=false",
+		"LANTERN_GRAPH_TARP_BTREE_MEMORY_BUDGET_BYTES=3145728",
+		"LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES=41943040",
+		"LANTERN_SEARCH_TARP_BTREE_MEMORY_BUDGET_BYTES=2097152",
+		"LANTERN_SEARCH_TARP_VALUE_CACHE_BUDGET_BYTES=6291456",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := newTarpServingRuntime(t.Context(), cfg.Receipts, cfg.Cache, cfg.Search, cfg.Replication, mutationlog.Options{Capacity: 16}, cfg.Backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	registry := NewPrometheusRegistry()
+	WireDomainMetrics(runtime.GraphCache(), runtime, NewDomainMetrics(registry, cfg.Observability))
+	mux := newMetricsMux(registry, nil, false)
+	read := func() map[string]float64 {
+		t.Helper()
+		out := httptest.NewRecorder()
+		mux.ServeHTTP(out, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if out.Code != http.StatusOK {
+			t.Fatalf("metrics status = %d", out.Code)
+		}
+		got := make(map[string]float64)
+		for line := range strings.SplitSeq(out.Body.String(), "\n") {
+			if strings.HasPrefix(line, "lantern_tarp_") {
+				key, value, _ := strings.Cut(line, " ")
+				number, err := strconv.ParseFloat(value, 64)
+				if err != nil {
+					t.Fatalf("invalid sample %q: %v", line, err)
+				}
+				got[key] = number
+			}
+		}
+		return got
+	}
+	got := read()
+	for name, want := range map[string]float64{
+		`lantern_tarp_store_open{store="graph"}`:                 1,
+		`lantern_tarp_store_open{store="search"}`:                1,
+		`lantern_tarp_btree_memory_budget_bytes{store="graph"}`:  3 << 20,
+		`lantern_tarp_btree_memory_budget_bytes{store="search"}`: 2 << 20,
+		`lantern_tarp_value_cache_limit_bytes{store="graph"}`:    40 << 20,
+		`lantern_tarp_value_cache_limit_bytes{store="search"}`:   6 << 20,
+	} {
+		if actual, present := got[name]; !present || actual != want {
+			t.Errorf("%s = %g (present=%t), want %g", name, actual, present, want)
+		}
+	}
+	scraping := make(chan struct{})
+	scraped := make(chan error, 1)
+	go func() {
+		close(scraping)
+		for range 10 {
+			if _, err := registry.Gather(); err != nil {
+				scraped <- err
+				return
+			}
+		}
+		scraped <- nil
+	}()
+	<-scraping
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-scraped; err != nil {
+		t.Fatal(err)
+	}
+	got = read()
+	if len(got) != 2 || got[`lantern_tarp_store_open{store="graph"}`] != 0 || got[`lantern_tarp_store_open{store="search"}`] != 0 {
+		t.Fatalf("closed runtime exposes stale metrics: %v", got)
+	}
 }

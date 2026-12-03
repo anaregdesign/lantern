@@ -151,16 +151,21 @@ func captureRAMSearch(ctx context.Context, backend searchGraphBackend, spec quer
 		if err != nil {
 			return captured
 		}
-		captured.Hits = make([]*pb.SearchHit, 0, len(snapshot))
-		for _, ranked := range snapshot {
+		projection := newSearchProjectionCapture(spec, len(snapshot), &captured)
+		for _, ranked := range snapshot[:projection.limit] {
 			hit := &pb.SearchHit{Key: ranked.Result.ID, Score: ranked.Result.Score}
 			if ranked.Found && ranked.Value != nil {
-				hit.Vertex = detachedGraphVertex(ranked.Value)
+				hit.Vertex = ranked.Value
 				hit.ProjectionStatus = pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_SNAPSHOT
 			} else {
 				hit.ProjectionStatus = pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_MISSING
 			}
-			captured.Hits = append(captured.Hits, hit)
+			if !projection.add(hit) {
+				break
+			}
+			if hit.Vertex != nil {
+				hit.Vertex = detachedGraphVertex(hit.Vertex)
+			}
 		}
 		return captured
 	}
@@ -169,12 +174,14 @@ func captureRAMSearch(ctx context.Context, backend searchGraphBackend, spec quer
 	if err != nil {
 		return captured
 	}
-	captured.Hits = make([]*pb.SearchHit, 0, len(ranked))
-	for _, result := range ranked {
-		captured.Hits = append(captured.Hits, &pb.SearchHit{
+	projection := newSearchProjectionCapture(spec, len(ranked), &captured)
+	for _, result := range ranked[:projection.limit] {
+		if !projection.add(&pb.SearchHit{
 			Key: result.ID, Score: result.Score,
 			ProjectionStatus: pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_KEY_SCORE,
-		})
+		}) {
+			break
+		}
 	}
 	return captured
 }

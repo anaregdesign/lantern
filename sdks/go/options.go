@@ -2,13 +2,13 @@
 package client
 
 import (
-	"context"
 	"net/http"
 	"time"
 
 	"connectrpc.com/connect"
 
 	"github.com/anaregdesign/lantern/sdks/go/internal/replay"
+	"github.com/anaregdesign/lantern/sdks/go/internal/transport"
 )
 
 // defaultBatchChunkSize is used by PutVertices / AddEdges / PutEdges
@@ -41,8 +41,8 @@ type Option func(*options)
 
 // WithHTTPClient supplies the http.Client used by the Connect
 // transport. When omitted, NewLantern builds an h2c-capable client via
-// defaultH2CClient (HTTP/2 over plaintext) so the SDK works out of the
-// box against the Lantern primary listener.
+// HTTP/2 over plaintext so the SDK works out of the box against the Lantern
+// primary listener.
 //
 // For TLS / mTLS supply a TLS-configured http.Client: build an
 // http.Transport with TLSClientConfig and HTTP2 enabled in Protocols.
@@ -74,32 +74,8 @@ func WithAuthToken(token string) Option {
 		if token == "" {
 			return
 		}
-		o.clientOptions = append(o.clientOptions, connect.WithInterceptors(authTokenInterceptor(token)))
+		o.clientOptions = append(o.clientOptions, transport.WithBearerToken(token))
 	}
-}
-
-// authTokenInterceptor is the client-side bearer injector behind
-// WithAuthToken. It implements all three connect.Interceptor hooks so
-// streaming RPCs (Subscribe-style) carry the header too.
-type authTokenInterceptor string
-
-func (t authTokenInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
-	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-		req.Header().Set("Authorization", "Bearer "+string(t))
-		return next(ctx, req)
-	}
-}
-
-func (t authTokenInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
-	return func(ctx context.Context, spec connect.Spec) connect.StreamingClientConn {
-		conn := next(ctx, spec)
-		conn.RequestHeader().Set("Authorization", "Bearer "+string(t))
-		return conn
-	}
-}
-
-func (t authTokenInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
-	return next // client-side only
 }
 
 // WithRetry arms the opt-in retry policy (#849): bounded attempts with
@@ -107,7 +83,7 @@ func (t authTokenInterceptor) WrapStreamingHandler(next connect.StreamingHandler
 // continuity-checked receipt mutations (see retry.go / doc.go). Plain Add,
 // exact Delete, and prefix Delete are never automatically replayed, even
 // with WithIdempotentAdds. Under NewLanternFailover only eligible calls
-// rotate on Unavailable; MaxAttempts is their cross-replica budget.
+// rotate on Unavailable. MaxAttempts bounds ring walks for rotating calls.
 func WithRetry(p RetryPolicy) Option {
 	return func(o *options) {
 		policy := p.runtimePolicy()

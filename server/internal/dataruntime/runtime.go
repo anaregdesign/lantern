@@ -34,10 +34,23 @@ type ServingRuntime struct {
 	owner           io.Closer
 	namespaceFormat string
 	frames          *certifiedReplicationFrames
+	activeBackups   atomic.Int32 // public logical backups, through release of their read cuts
+	activeSnapshots atomic.Int32 // private native exports, through release of their read cuts
 	closed          atomic.Bool
 	close           sync.Once
 	closeErr        error
 	graphPolicy     atomic.Pointer[GraphPolicyOwner]
+}
+
+// Reserve a native export before borrowing its read cut. Admission has no
+// wait queue, so a blocked delivery cannot accumulate more pinned exports.
+func tryAcquireExport(active *atomic.Int32, limit int32) bool {
+	for count := active.Load(); count < limit; count = active.Load() {
+		if active.CompareAndSwap(count, count+1) {
+			return true
+		}
+	}
+	return false
 }
 
 // All three serving surfaces receive the same proof after retained frames and

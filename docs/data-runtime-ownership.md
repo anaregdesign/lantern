@@ -2,6 +2,9 @@
 
 The Server runtime owns one recovered graph and its serving surfaces (#1987, #1988, #2298).
 
+The [durable memory inventory](durable-memory-ownership.md) lists the current
+owners, lifetimes, and accounting gaps for the #2415 and #2416 migration.
+
 ## Boundary
 
 `internal/dataruntime` owns the in-process data executor and replication
@@ -85,6 +88,19 @@ Publication observers run after gate release and cannot re-enter the owner.
 Scrapes read atomic waiter counters without acquiring the publication gate.
 Capture callbacks cannot re-enter the owner or retain mutable state. Preserve
 existing callback ordering and resource shutdown joins.
+
+## Vertex read contract
+
+The public plural GetVertices and keys-only ScanVertexKeys paths use
+[vertexread](../server/internal/application/vertexread/). Its caller lends one
+admitted view per attempt, and the application code assembles detached results
+and the scan continuation position from the successful attempt. A retry clears
+the previous accumulation and any references it held.
+
+The Executor still selects the certified prior or current cut for each
+operation, checks publication and Snapshot ownership, and closes the view.
+Namespace and policy admission, cursor validation and encoding, Protobuf
+conversion and transport errors remain with their existing owners.
 
 ## Verification
 

@@ -12,7 +12,8 @@ import (
 
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/sdks/go/internal/contribid"
-	"github.com/anaregdesign/lantern/sdks/go/internal/replay"
+	"github.com/anaregdesign/lantern/sdks/go/internal/dispatch"
+	"github.com/anaregdesign/lantern/sdks/go/internal/transport"
 )
 
 // ErrNotFound is returned by GetVertex / GetEdge when the requested key or
@@ -97,7 +98,7 @@ func NewLantern(baseURL string, opts ...Option) (*Lantern, error) {
 		apply(&o)
 	}
 	if o.httpClient == nil {
-		o.httpClient = defaultH2CClient()
+		o.httpClient = transport.DefaultH2CClient()
 	}
 
 	l := &Lantern{
@@ -152,10 +153,7 @@ func (l *Lantern) applyTimeout(ctx context.Context) (context.Context, context.Ca
 	return context.WithTimeout(ctx, l.opts.defaultTimeout)
 }
 
-// unary is the forwarding helper every *Lantern RPC method uses. It boxes
-// req via connect.NewRequest, runs the typed Connect-Go method, lifts
-// errors through wrapConnectErr so the SDK sentinels (ErrNotFound, etc.)
-// match, and returns the unwrapped response.
+// unary sends an ordinary RPC to the selected client with its replay policy.
 //
 // When WithRetry is armed (#849) and the request is replay-eligible
 // (replay.AllowsRequest — the code-enforced matrix), the call is driven
@@ -174,21 +172,10 @@ func unary[Req, Resp any](
 	fn func(context.Context, *connect.Request[Req]) (*connect.Response[Resp], error),
 ) (*Resp, error) {
 	do := func() (*Resp, error) { return unaryOnce(ctx, req, fn) }
-	if l == nil || l.opts.retry == nil || !replay.AllowsRequest(req) {
+	if l == nil {
 		return do()
 	}
-	var out *Resp
-	err := l.opts.retry.Run(ctx, func() error {
-		r, e := do()
-		if e == nil {
-			out = r
-		}
-		return e
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	return dispatch.Unary(ctx, l.opts.retry, req, do)
 }
 
 func unaryOnce[Req, Resp any](
@@ -196,11 +183,8 @@ func unaryOnce[Req, Resp any](
 	req *Req,
 	fn func(context.Context, *connect.Request[Req]) (*connect.Response[Resp], error),
 ) (*Resp, error) {
-	resp, err := fn(ctx, connect.NewRequest(req))
-	if err != nil {
-		return nil, wrapConnectErr(err)
-	}
-	return resp.Msg, nil
+	response, err := transport.Unary(ctx, req, fn)
+	return response, wrapConnectErr(err)
 }
 
 // wrapConnectErr lifts a *connect.Error into a joined error that

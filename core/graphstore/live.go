@@ -58,6 +58,16 @@ func (r *Rows[K, V]) EdgeAt(ctx context.Context, view GenerationRows, key EdgeKe
 // canonical Source row, including expired ones. The ordered lookup uses one
 // smaller derived key per Source in addition to the charged canonical row.
 func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, view GenerationRows, key EdgeKey[K], now time.Time, charge func(int) error) (EdgeDetail, error) {
+	return r.edgeAt(ctx, view, key, now, charge, false)
+}
+
+// OrderedEdgeAt folds a live Edge through its certified Source order. It
+// refuses a live bucket on an uncertified cut before loading any Sources.
+func (r *Rows[K, V]) OrderedEdgeAt(ctx context.Context, view GenerationRows, key EdgeKey[K], now time.Time) (EdgeDetail, error) {
+	return r.edgeAt(ctx, view, key, now, nil, true)
+}
+
+func (r *Rows[K, V]) edgeAt(ctx context.Context, view GenerationRows, key EdgeKey[K], now time.Time, charge func(int) error, requireOrder bool) (EdgeDetail, error) {
 	if err := ctx.Err(); err != nil {
 		return EdgeDetail{}, err
 	}
@@ -65,13 +75,17 @@ func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, view GenerationRo
 	if err != nil || !found {
 		return EdgeDetail{}, err
 	}
-	return r.EdgeAtFromLiveEndpoint(ctx, view, key, key.Tail, now, charge)
+	return r.edgeAtFromLiveEndpoint(ctx, view, key, key.Tail, now, charge, requireOrder)
 }
 
 // EdgeAtFromLiveEndpoint reads a neighbor of an endpoint already observed
 // live on this snapshot, generation and time. It checks the other endpoint
 // and charges the header and all canonical sources on the same cut.
 func (r *Rows[K, V]) EdgeAtFromLiveEndpoint(ctx context.Context, view GenerationRows, key EdgeKey[K], live K, now time.Time, charge func(int) error) (EdgeDetail, error) {
+	return r.edgeAtFromLiveEndpoint(ctx, view, key, live, now, charge, false)
+}
+
+func (r *Rows[K, V]) edgeAtFromLiveEndpoint(ctx context.Context, view GenerationRows, key EdgeKey[K], live K, now time.Time, charge func(int) error, requireOrder bool) (EdgeDetail, error) {
 	var result EdgeDetail
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -97,7 +111,7 @@ func (r *Rows[K, V]) EdgeAtFromLiveEndpoint(ctx context.Context, view Generation
 	if err != nil || !found {
 		return result, err
 	}
-	summary, err := r.liveSourceSummary(ctx, view, key, edge, now, charge, false)
+	summary, err := r.liveSourceSummary(ctx, view, key, edge, now, charge, requireOrder)
 	return sourceDetail(summary), err
 }
 

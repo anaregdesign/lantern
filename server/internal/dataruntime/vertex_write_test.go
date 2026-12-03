@@ -1825,6 +1825,10 @@ func TestStagedGraphFirstVertexAdmissionRejectionAbortsGraph(t *testing.T) {
 		if !ok || local.repairing {
 			t.Fatal("fresh write did not supply a reversible staged writer")
 		}
+		if s.origins.mu.TryRLock() {
+			s.origins.mu.RUnlock()
+			t.Fatal("origin was not staged before the prepared WAL entry")
+		}
 		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
 			return err
 		}
@@ -1846,6 +1850,20 @@ func TestStagedGraphFirstVertexAdmissionRejectionAbortsGraph(t *testing.T) {
 	rt.tarp.stage = stage
 	if out, err := s.PutVertex(ctx, request); err != nil || out.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
 		t.Fatalf("retry after rejected admission = %v, %v", out, err)
+	}
+	origin := rt.clock.NodeID()
+	cut, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cut.Close()
+	row, err := cut.Snapshot.Get(tarpOriginKey(cut.Generation, origin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	durable, err := readTarpOrigin(row, origin)
+	if err != nil || durable.LastSeq != 1 || s.LocalSeq(origin) != durable.LastSeq {
+		t.Fatalf("published origin = %v, %v", durable, err)
 	}
 }
 

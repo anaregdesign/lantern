@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -25,11 +26,7 @@ var (
 const manifestKey = "H"
 const manifestFormat = "LGS3"
 
-// A 32-MiB relay frame and its row framing must fit in one Tarp record.
-// Cache, index, segment and reader budgets use the engine defaults.
-func storageOptions() tarp.Options {
-	return tarp.Options{MaxRecordBytes: 33 << 20}
-}
+const maxRecordBytes = tarpstorage.GraphMaxRecordBytes
 
 type manifest struct {
 	node      hlc.NodeID
@@ -73,6 +70,7 @@ func (m *manifest) advance() error {
 type DB struct {
 	mu            sync.Mutex
 	raw           *tarp.DB
+	btreeBudget   int64
 	planDir       string // absolute, resolved database directory
 	node          hlc.NodeID
 	head          manifest
@@ -98,11 +96,20 @@ type DB struct {
 // checked on every open. With a zero expected ID a fresh DB gets a random
 // stable ID, and an existing DB retains its stored one.
 func Open(ctx context.Context, dir string, expected hlc.NodeID) (*DB, error) {
-	raw, err := tarp.OpenContext(ctx, dir, storageOptions())
+	return OpenWithBudgets(ctx, dir, expected, tarpstorage.Budgets{})
+}
+
+// OpenWithBudgets opens the Graph database using explicit Tarp budgets.
+func OpenWithBudgets(ctx context.Context, dir string, expected hlc.NodeID, budgets tarpstorage.Budgets) (*DB, error) {
+	options, err := budgets.GraphOptions()
 	if err != nil {
 		return nil, err
 	}
-	db, err := openDB(raw, dir, expected, true)
+	raw, err := tarp.OpenContext(ctx, dir, options)
+	if err != nil {
+		return nil, err
+	}
+	db, err := openDB(raw, dir, expected, options.BTreeMemoryBudgetBytes, true)
 	if err != nil {
 		return nil, errors.Join(err, raw.Close())
 	}
@@ -112,18 +119,27 @@ func Open(ctx context.Context, dir string, expected hlc.NodeID) (*DB, error) {
 // OpenExisting requires an initialized Lantern graph store. It never creates
 // a directory, publishes a manifest, or chooses a new node ID.
 func OpenExisting(ctx context.Context, dir string, expected hlc.NodeID) (*DB, error) {
-	raw, err := tarp.OpenExisting(ctx, dir, storageOptions())
+	return OpenExistingWithBudgets(ctx, dir, expected, tarpstorage.Budgets{})
+}
+
+// OpenExistingWithBudgets validates an initialized Graph database with explicit Tarp budgets.
+func OpenExistingWithBudgets(ctx context.Context, dir string, expected hlc.NodeID, budgets tarpstorage.Budgets) (*DB, error) {
+	options, err := budgets.GraphOptions()
 	if err != nil {
 		return nil, err
 	}
-	db, err := openDB(raw, dir, expected, false)
+	raw, err := tarp.OpenExisting(ctx, dir, options)
+	if err != nil {
+		return nil, err
+	}
+	db, err := openDB(raw, dir, expected, options.BTreeMemoryBudgetBytes, false)
 	if err != nil {
 		return nil, errors.Join(err, raw.Close())
 	}
 	return db, nil
 }
 
-func openDB(raw *tarp.DB, directory string, expected hlc.NodeID, initialize bool) (*DB, error) {
+func openDB(raw *tarp.DB, directory string, expected hlc.NodeID, btreeBudget int64, initialize bool) (*DB, error) {
 	path, err := filepath.Abs(directory)
 	if err != nil {
 		return nil, err
@@ -171,7 +187,7 @@ func openDB(raw *tarp.DB, directory string, expected hlc.NodeID, initialize bool
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
-	db := &DB{raw: raw, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}
+	db := &DB{raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}
 	db.revision.Store(head.revision)
 	return db, nil
 }
@@ -181,6 +197,18 @@ func (db *DB) NodeID() hlc.NodeID { return db.node }
 
 // Directory returns the resolved storage directory owned by this open database.
 func (db *DB) Directory() string { return db.planDir }
+
+// StorageObservation returns the Tarp accounting for this Graph handle.
+func (db *DB) StorageObservation() tarpstorage.Observation {
+	observation := tarpstorage.Observe(db.raw, db.btreeBudget)
+	db.pinMu.Lock()
+	observation.GraphPinnedGenerations = uint64(len(db.pins))
+	for _, count := range db.pins {
+		observation.GraphReadViews += uint64(count)
+	}
+	db.pinMu.Unlock()
+	return observation
+}
 
 // CommittedRevision returns the last successful active application revision.
 // An immutable reader must still read and compare a pinned manifest. This

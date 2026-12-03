@@ -289,7 +289,7 @@ func rowSize(gen uint64, k, v []byte) (uint64, error) {
 		return 0, errors.New("graphstore: update outside the active generation")
 	}
 	cost := uint64(len(k)) + uint64(len(v)) + 48
-	if cost > uint64(storageOptions().MaxRecordBytes) {
+	if cost > uint64(maxRecordBytes) {
 		return 0, tarp.ErrTooLarge
 	}
 	return cost, nil
@@ -302,7 +302,7 @@ type rowUpdate struct {
 }
 
 func newRowUpdate(ctx context.Context, generation uint64, directory string) rowUpdate {
-	return rowUpdate{generation: generation, sorter: rowrun.New(ctx, directory, storageOptions().MaxRecordBytes)}
+	return rowUpdate{generation: generation, sorter: rowrun.New(ctx, directory, maxRecordBytes)}
 }
 
 func (p *rowUpdate) Put(key, value []byte) { p.set(key, value, false) }

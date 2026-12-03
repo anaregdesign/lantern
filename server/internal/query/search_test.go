@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -224,6 +225,9 @@ func TestSearchVerticesRetainedPaging(t *testing.T) {
 	if err != nil || len(first.GetHits()) != 2 || len(first.GetNextCursor()) == 0 || !first.GetTruncated() || !first.GetContinuationLimited() {
 		t.Fatalf("first page = (%+v, %v)", first, err)
 	}
+	if &first.Hits[0] == &owned[0] {
+		t.Fatal("first page retained the captured window's backing slice")
+	}
 	owned[2].Vertex.Value = &pb.Vertex_String_{String_: "changed"}
 	request.Cursor = first.NextCursor
 	second, err := engine.SearchVertices(t.Context(), request, reader, nil)
@@ -247,6 +251,19 @@ func TestSearchVerticesRetainedPaging(t *testing.T) {
 	if err != nil || len(first.GetHits()) != 2 || first.Hits[0].Key != "a" || first.Hits[1].Key != "b" ||
 		len(first.NextCursor) != 0 || !first.Truncated || !first.ContinuationLimited {
 		t.Fatalf("first page over session byte limit = (%+v, %v)", first, err)
+	}
+
+	limits.MaxSessionBytes = 1 << 20
+	busy := New(limits)
+	if !busy.sessions.reserveSessionCopy(limits.MaxSessionBytes) {
+		t.Fatal("could not reserve the store's copy budget")
+	}
+	first, err = busy.SearchVertices(t.Context(), request, reader, nil)
+	busy.sessions.releaseSessionCopy(limits.MaxSessionBytes)
+	if err != nil || !slices.EqualFunc(first.GetHits(), owned[:2], func(a, b *pb.SearchHit) bool {
+		return a.GetKey() == b.GetKey()
+	}) || len(first.GetNextCursor()) != 0 || !first.GetTruncated() || !first.GetContinuationLimited() {
+		t.Fatalf("first page while copy admission is exhausted = (%+v, %v)", first, err)
 	}
 }
 

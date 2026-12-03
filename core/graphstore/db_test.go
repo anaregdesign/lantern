@@ -66,7 +66,7 @@ func TestDBOwnershipAndManifest(t *testing.T) {
 			if err = db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			raw, err := tarp.OpenExisting(ctx, dir, storageOptions())
+			raw, err := tarp.OpenExisting(ctx, dir, tarp.Options{MaxRecordBytes: maxRecordBytes})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -85,7 +85,7 @@ func TestDBOwnershipAndManifest(t *testing.T) {
 
 func TestDBRejectsEarlierGraphFormatBeforeWriting(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
-	raw, err := tarp.Open(dir, storageOptions())
+	raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: maxRecordBytes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestDBRejectsEarlierGraphFormatBeforeWriting(t *testing.T) {
 			t.Fatalf("opened LGS2 format: %v", err)
 		}
 	}
-	raw, err = tarp.OpenExisting(ctx, dir, storageOptions())
+	raw, err = tarp.OpenExisting(ctx, dir, tarp.Options{MaxRecordBytes: maxRecordBytes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,4 +238,51 @@ func TestReadCutDuringWritePreparation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestStorageObservationCountsOpenReadViewsAcrossSelection(t *testing.T) {
+	db, err := Open(t.Context(), t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	read := func() *ReadView {
+		t.Helper()
+		view, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = view.Close() })
+		return view
+	}
+	check := func(views, generations uint64) {
+		t.Helper()
+		got := db.StorageObservation()
+		if got.GraphReadViews != views || got.GraphPinnedGenerations != generations {
+			t.Fatalf("open Graph views and generations = %d, %d, want %d, %d",
+				got.GraphReadViews, got.GraphPinnedGenerations, views, generations)
+		}
+	}
+	check(0, 0)
+	oldFirst, oldSecond := read(), read()
+	check(2, 1)
+	image, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer image.Abort()
+	if err := image.Publish(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	current := read()
+	if current.Generation == oldFirst.Generation {
+		t.Fatal("generation was not selected")
+	}
+	check(3, 2)
+	for _, view := range []*ReadView{oldFirst, oldSecond, current} {
+		if err := view.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(0, 0)
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/application/vertexread"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
@@ -148,8 +149,23 @@ func (s *Executor) captureGraphRows(ctx context.Context, capture func(graphRead)
 	return capture(graphRead{cut: cut, rows: rows, now: time.Now(), scope: graphcache.AdmittedQueryView(ctx)})
 }
 
-// visitOwnedVertices transfers a separate Vertex for each visited position.
-func (r graphRead) visitOwnedVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
+// borrowVertexRead narrows an executor-owned cut to the Vertex read contract.
+// Each caller selects its current or certified-prior publication policy.
+func borrowVertexRead(capture func(context.Context, func(graphRead) error) error) vertexread.Borrow[*pb.Vertex] {
+	return func(ctx context.Context, visit func(vertexread.View[*pb.Vertex]) error) error {
+		return capture(ctx, func(read graphRead) error { return visit(read) })
+	}
+}
+
+func vertexReadResult(key string, value *pb.Vertex) *pb.Vertex {
+	if value == nil {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_Nil{Nil: true}}
+	}
+	return value
+}
+
+// VisitVertices transfers a separate Vertex for each visited position.
+func (r graphRead) VisitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
 	if r.cut == nil {
 		return graphReadError(r.backend.VisitVertices(ctx, keys, func(key string, v *pb.Vertex, found bool) {
 			if found {
@@ -171,6 +187,12 @@ func (r graphRead) visitOwnedVertices(ctx context.Context, keys []string, visit 
 	return nil
 }
 
+func (r graphRead) VisitVertexKeys(ctx context.Context, page vertexread.KeyPage, visit func(string)) (bool, error) {
+	return r.vertexPage(ctx, page.Prefix, page.After, page.Limit, page.Reverse, true, func(key string, _ *pb.Vertex) {
+		visit(key)
+	})
+}
+
 func (r graphRead) edges(ctx context.Context, keys []graphcache.EdgeKey[string]) ([]graphcache.EdgeDetail, error) {
 	if r.cut == nil {
 		return r.backend.GetEdgeDetails(keys), nil
@@ -183,7 +205,7 @@ func (r graphRead) edges(ctx context.Context, keys []graphcache.EdgeKey[string])
 		}
 		d, exists := seen[k]
 		if !exists {
-			v, err := r.rows.EdgeAt(ctx, r.cut.Rows(), k, r.now)
+			v, err := r.rows.OrderedEdgeAt(ctx, r.cut.Rows(), k, r.now)
 			if err != nil {
 				return nil, graphReadError(err)
 			}
@@ -280,7 +302,7 @@ func (r graphRead) scopedEdges(ctx context.Context, tailPrefix, headPrefix, afte
 						if !r.scope.Edge(tail, head) {
 							continue
 						}
-						d, err := r.rows.EdgeAt(ctx, r.cut.Rows(), graphstore.EdgeKey[string]{Tail: tail, Head: head}, r.now)
+						d, err := r.rows.OrderedEdgeAt(ctx, r.cut.Rows(), graphstore.EdgeKey[string]{Tail: tail, Head: head}, r.now)
 						if err != nil {
 							yield(graphstore.FoldedEdge[string]{}, err)
 							return

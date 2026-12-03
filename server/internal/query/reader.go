@@ -5,6 +5,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // Reader is the publication-aware read boundary consumed by Engine. It never
@@ -23,14 +24,16 @@ type Reader interface {
 
 // Spec is one bounded, already validated search over the authorized context.
 type Spec struct {
-	MaxQueryBytes int
-	Query         string
-	Limit         int
-	Prefix        string
-	Options       search.MatchOptions
-	Phrase        bool
-	Budget        search.Budget
-	Projection    pb.SearchProjection
+	MaxQueryBytes         int
+	Query                 string
+	Limit                 int // ranked candidates, including a truncation witness
+	FirstPageLimit        int
+	ContinuationByteLimit int64
+	Prefix                string
+	Options               search.MatchOptions
+	Phrase                bool
+	Budget                search.Budget
+	Projection            pb.SearchProjection
 }
 
 // CaptureResult owns the final attempt's hits, work record and backend error.
@@ -39,4 +42,11 @@ type CaptureResult struct {
 	Hits         []*pb.SearchHit
 	Stats        search.Stats
 	BackendError error
+	More         bool // ranked hits were omitted from the owned projection
+}
+
+// SearchSessionHitBytes charges a projected hit consistently before detaching
+// it and when reserving its owned session copy.
+func SearchSessionHitBytes(hit *pb.SearchHit) int64 {
+	return int64(proto.Size(hit)) + 24
 }

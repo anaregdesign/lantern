@@ -265,7 +265,7 @@ func (p *stagedPublication) commit(
 	store *mutationreceipt.Tx,
 	releaseGraph func(),
 	origin *originRowStage,
-	staged ...graphcache.StorageRowWriter[string, *pb.Vertex],
+	rows graphcache.StorageRowWriter[string, *pb.Vertex],
 ) error {
 	p.attempted = true
 	release := func(mutationlog.Entry) {
@@ -275,23 +275,45 @@ func (p *stagedPublication) commit(
 		releaseGraph()
 		origin.Commit()
 	}
+	disposition, err := p.service.commitStagedMutationLocked(op, ts, rows, p.applyWindow, release)
+	return publicationRPCError(err, disposition)
+}
+
+// commitStagedMutationLocked is the shared physical commit boundary for
+// prepared Graph writes and Receipt-bearing operations. Admission, the logical
+// effects and their exact relay envelope are fixed before entry. The Tarp
+// adapter stages all physical families against one writer cut. The callback
+// releases already-staged application state only after the log installs the
+// matching entry. The caller retains its publication gate through return.
+func (s *Executor) commitStagedMutationLocked(
+	op mutationlog.MutationOp, ts hlc.Timestamp,
+	rows graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow,
+	release func(mutationlog.Entry),
+) (publicationDisposition, error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			s.markReceiptCommitFaultLocked()
+			panic(recovered)
+		}
+	}()
 	var err error
-	if p.service.runtime != nil && p.service.runtime.tarp != nil {
-		write := func(w mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
-			if w != p.service.runtime.tarp || len(staged) != 1 || staged[0] == nil {
+	if s.runtime == nil || s.runtime.tarp == nil {
+		_, err = s.log.CommitWithPostRingPublication(op, ts, release)
+	} else {
+		relay := s.runtime.tarp
+		write := func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+			if wal != relay || rows == nil {
 				return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("staged graph publication requires the exact Tarp owner and rows")}
 			}
-			return p.service.runtime.tarp.writeWithApplyWindow(entry, staged[0], p.applyWindow)
+			return relay.writeWithApplyWindow(entry, rows, window)
 		}
-		_, err = p.service.log.CommitPrepared(op, ts, write, release)
-	} else {
-		_, err = p.service.log.CommitWithPostRingPublication(op, ts, release)
+		_, err = s.log.CommitPrepared(op, ts, write, release)
 	}
 	disposition := classifyPublication(err)
 	if disposition.requiresRecovery() {
-		p.service.markReceiptCommitFaultLocked()
+		s.markReceiptCommitFaultLocked()
 	}
-	return publicationRPCError(err, disposition)
+	return disposition, err
 }
 
 type publicationDisposition uint8

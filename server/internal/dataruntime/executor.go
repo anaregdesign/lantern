@@ -22,6 +22,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/application/vertexread"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
@@ -734,6 +735,8 @@ func (s *Executor) appendPreparedLocalMutationLocked(effect mutationlog.Mutation
 	return s.appendLocalGraphWALLocked(effect, nil, nil)
 }
 
+var errLocalMutationOriginGap = errors.New("local mutation origin is not contiguous")
+
 func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writer *localVertexWALWriter, release func(mutationlog.Entry)) error {
 	mutation, err := graphEffectMutation(effect)
 	if err != nil {
@@ -742,15 +745,27 @@ func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writ
 	origin := s.clock.NodeID()
 	ts := hlcFromProto(mutation.GetHlc())
 	if writer == nil {
-		err = s.appendGraphLog(effect, ts)
+		if err := s.appendGraphLog(effect, ts); err != nil {
+			return err
+		}
+		if !s.origins.Record(origin, mutation.GetSeq(), ts) {
+			return connect.NewError(connect.CodeInternal, fmt.Errorf("mutation origin %x failed to record appended seq %d", origin, mutation.GetSeq()))
+		}
 	} else {
-		err = s.commitLocalVertexWALLocked(effect, ts, writer, release)
-	}
-	if err != nil {
-		return err
-	}
-	if !s.origins.Record(origin, mutation.GetSeq(), ts) {
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("mutation origin %x failed to record appended seq %d", origin, mutation.GetSeq()))
+		originStage, ok := s.origins.stageNext(origin, mutation.GetSeq(), ts)
+		if !ok {
+			return connect.NewError(connect.CodeInternal, fmt.Errorf("%w: origin %x, seq %d", errLocalMutationOriginGap, origin, mutation.GetSeq()))
+		}
+		defer originStage.Abort()
+		err := s.commitLocalVertexWALLocked(effect, ts, writer, func(entry mutationlog.Entry) {
+			if release != nil {
+				release(entry)
+			}
+			originStage.Commit()
+		})
+		if err != nil {
+			return err
+		}
 	}
 	if s.onAppend != nil {
 		s.onAppend()
@@ -1028,27 +1043,12 @@ func (s *Executor) GetVertices(ctx context.Context, request *pb.GetVerticesReque
 	}
 	keys := request.GetKeys()
 	s.metrics.OnBatch("GetVertices", len(keys))
-	resp := &pb.GetVerticesResponse{
-		Vertices: make([]*pb.Vertex, 0, len(keys)),
-	}
-	if err := s.withPriorGraphRows(ctx, func(read graphRead) error {
-		resp.Vertices = resp.Vertices[:0]
-		resp.Missing = resp.Missing[:0]
-		return read.visitOwnedVertices(ctx, keys, func(k string, v *pb.Vertex, found bool) {
-			switch {
-			case !found:
-				resp.Missing = append(resp.Missing, k)
-			case v == nil:
-				resp.Vertices = append(resp.Vertices, &pb.Vertex{Key: k, Value: &pb.Vertex_Nil{Nil: true}})
-			default:
-				resp.Vertices = append(resp.Vertices, v)
-			}
-		})
-	}); err != nil {
+	vertices, missing, err := vertexread.Get(ctx, borrowVertexRead(s.withPriorGraphRows), keys, vertexReadResult)
+	if err != nil {
 		return nil, err
 	}
-	s.metrics.OnGetVertices(len(resp.Vertices), len(resp.Missing))
-	return resp, nil
+	s.metrics.OnGetVertices(len(vertices), len(missing))
+	return &pb.GetVerticesResponse{Vertices: vertices, Missing: missing}, nil
 }
 
 func (s *Executor) PutVertex(ctx context.Context, request *pb.PutVertexRequest) (*pb.PutVertexResponse, error) {

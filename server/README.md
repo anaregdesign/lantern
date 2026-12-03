@@ -170,19 +170,59 @@ headers and other standard options remain owned by the OpenTelemetry SDK.
 
 ## Tarp storage budgets
 
-Each node opens its authoritative graph database and, when Search is enabled,
-a separate derived index database. Both use Tarp's default B+tree and value
-cache budgets, segment target, reusable file handles and BatchGet concurrency.
-With Tarp v0.17.0 each handle has a 128 MiB B+tree budget, a 128 MiB value
-cache budget, a 256 MiB segment target, up to 256 reusable handles and 16
-concurrent BatchGet reads. Allow for both handles and additional Go heap,
-replication and filesystem memory when sizing a node. These budgets grow
-with the workload. [Tarp storage limits](https://github.com/anaregdesign/tarp/blob/v0.17.0/README.md#limits)
+Each node opens its authoritative Graph database and, when Search is enabled,
+a separate derived Search database. Both use Tarp's 128 MiB B+tree budget
+and 128 MiB value-cache budget per handle when the following startup settings
+are unset or zero.
 
-The graph allows 33 MiB records for a 32 MiB relay frame with framing, and
-Search allows 4 MiB records and indexed reopen for its rebuildable data.
-Graph backup and restore use the graph record limit. Generation installation
-retains its own bounded staging chunks.
+| Store | B+tree workspace setting | Logical value-cache setting | Minimum positive value-cache setting |
+| --- | --- | --- | ---: |
+| Graph | `LANTERN_GRAPH_TARP_BTREE_MEMORY_BUDGET_BYTES` | `LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES` | 33 MiB + 80 bytes |
+| Search | `LANTERN_SEARCH_TARP_BTREE_MEMORY_BUDGET_BYTES` | `LANTERN_SEARCH_TARP_VALUE_CACHE_BUDGET_BYTES` | 4 MiB + 80 bytes |
+
+The minimum positive B+tree workspace is 1 MiB per handle. The value-cache
+minimums preserve admission for a maximum-size record, including Tarp's
+separate key/value cache charge. Graph allows 33 MiB records to hold a 32 MiB
+relay frame with framing and verifies its store with a Full open. Search
+allows 4 MiB records and uses Indexed reopen for rebuildable data. Use the
+Graph settings with serving, `restore-graph-store`, and `compact-graph-store`.
+Generation installation retains its own bounded staging chunks.
+
+Each handle also uses Tarp's default 256 MiB segment target, up to 256
+reusable DATA file handles, and 16 concurrent BatchGet reads. Budget both
+handles together and allow memory for Go heap overhead, concurrent work,
+replication, and filesystem cache. The settings above control logical cache
+charges and B+tree workspace. [Tarp storage options](https://github.com/anaregdesign/tarp/blob/v0.17.0/README.md#options)
+
+The `/metrics` endpoint reports the two handles with `store="graph"` and
+`store="search"`. `lantern_tarp_store_open` is `0` until a handle is open or
+when Search is disabled. Other series for that store appear when the handle
+opens. Search can open while its index is still warming. Use the Search index
+health metrics to track readiness.
+
+| Metric | Type | Meaning per open handle |
+| --- | --- | --- |
+| `lantern_tarp_btree_memory_budget_bytes` | gauge | Configured B+tree workspace budget including maintenance, with the default resolved. |
+| `lantern_tarp_value_cache_limit_bytes` / `_used_bytes` | gauge | Effective logical value LRU limit and resident key, value, and entry charges. |
+| `lantern_tarp_value_cache_hits_total` / `_misses_total` | counter | Distinct encoded keys served by the value LRU, or live keys missing from it, per counted Tarp lookup call. |
+| `lantern_tarp_missing_key_lookups_total` | counter | Distinct absent encoded keys per counted Tarp lookup call. |
+| `lantern_tarp_value_cache_evictions_total` | counter | Value LRU entries evicted to enforce the byte limit. |
+| `lantern_tarp_live_keys` / `_live_record_bytes` | gauge | Live index key count and encoded bytes of latest live Put records, including metadata and internal keys. |
+| `lantern_tarp_selected_segments` / `_selected_data_bytes` | gauge | DATA files in the selected catalog and their committed lengths, including headers. |
+| `lantern_tarp_pinned_retired_data_bytes` | gauge | Retired DATA bytes held by pins or live index references at the last completed retirement sweep. |
+| `lantern_tarp_graph_read_views` / `lantern_tarp_graph_pinned_generations` | gauge | Open GraphStore read views and their distinct physical generations, including older selected cuts. Only the graph store exports these gauges. |
+| `lantern_tarp_write_commits_total` / `_written_records_total` | counter | Published foreground Tarp write calls and their Put/Delete records, including internal writes. |
+
+Each scrape reads one engine snapshot and the latest cleaner observation per
+open handle. Counters start at handle open. The value LRU counters cover Tarp's
+counted point lookups and BatchGet calls. Ordered scans and reads from older
+pinned cuts can do work outside those counters. A staged Apply can clear the
+value LRU without increasing capacity evictions. The retired-DATA gauge can
+lag pin release and reports bytes from the cleaner, so use it alongside the
+selected DATA gauges. Process memory remains separately observable through
+the Go and process collectors. B+tree page residency, an exact pin count,
+scratch bytes, and cgroup memory components require separate instrumentation.
+[Tarp statistics](https://github.com/anaregdesign/tarp/blob/v0.17.0/docs/stats.md)
 
 ## Environment variables
 
