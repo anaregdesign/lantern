@@ -96,15 +96,8 @@ func CaptureGraphOrigins(ctx context.Context, dir, prefix string, maxBytes uint6
 		if err != nil {
 			return err
 		}
-		file, err := privatefile.CreateTemp(dir, prefix)
-		if err != nil {
+		if err := next.openEphemeral(dir, prefix); err != nil {
 			return err
-		}
-		next.bindFile(file)
-		next.owned = file
-		// The complete image has no authority after process exit.
-		if err := os.Remove(file.Name()); err != nil {
-			next.ownedPath = file.Name()
 		}
 		s = next
 		mac = hmac.New(sha256.New, s.key[:])
@@ -149,6 +142,33 @@ func CaptureGraphOrigins(ctx context.Context, dir, prefix string, maxBytes uint6
 	}
 	keep = true
 	return s, nil
+}
+
+// NewEphemeralGraphSpool owns a checked sequence spool for one admitted
+// transfer. Unlike a durable archive, it needs only a buffered Seal.
+func NewEphemeralGraphSpool(dir, prefix string, count uint64, digest []byte) (*Spool, error) {
+	s, err := prepareSpool(count, digest, NewGraphProof())
+	if err != nil {
+		return nil, err
+	}
+	if err := s.openEphemeral(dir, prefix); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Spool) openEphemeral(dir, prefix string) error {
+	file, err := privatefile.CreateTemp(dir, prefix)
+	if err != nil {
+		return err
+	}
+	s.bindFile(file)
+	s.owned = file
+	// The complete image has no authority after process exit.
+	if err := os.Remove(file.Name()); err != nil {
+		s.ownedPath = file.Name()
+	}
+	return nil
 }
 
 // NewGraphSpoolOn borrows a staged GraphOnly scratch file. The caller owns
