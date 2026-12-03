@@ -1071,29 +1071,31 @@ func TestTarpInitialGraphSnapshotPublishesColdCutAndReopens(t *testing.T) {
 	}
 }
 
+func openDurableD3SnapshotTestRuntime(t *testing.T, node byte) *ServingRuntime {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{node})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+	graph.RetainDanglingEdgeHistory()
+	graphcache.EnableStorageKeyPrefixIndex(graph)
+	stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	runtime, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 8}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	return runtime
+}
+
 func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
 	ctx := t.Context()
-	open := func(node byte) *ServingRuntime {
-		t.Helper()
-		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{node})
-		if err != nil {
-			t.Fatal(err)
-		}
-		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
-		graph.RetainDanglingEdgeHistory()
-		graphcache.EnableStorageKeyPrefixIndex(graph)
-		stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
-		if err != nil {
-			t.Fatal(errors.Join(err, db.Close()))
-		}
-		runtime, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 8}, stage, keyspace.Version)
-		if err != nil {
-			t.Fatal(errors.Join(err, db.Close()))
-		}
-		t.Cleanup(func() { _ = runtime.Close() })
-		return runtime
-	}
-	donor, receiver := open(1), open(2)
+	donor, receiver := openDurableD3SnapshotTestRuntime(t, 1), openDurableD3SnapshotTestRuntime(t, 2)
 	sender := donor.Executor().WithTombstoneTTL(time.Hour)
 	if _, err := sender.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 		{Key: "tail", Value: &pb.Vertex_String_{String_: "tail"}},
@@ -1193,6 +1195,112 @@ func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestTarpNamespacedGraphOnlySnapshotRecertifiesNormalizedSeed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		runtime := openDurableD3SnapshotTestRuntime(t, 2)
+		receiver, db := runtime.Executor().WithTombstoneTTL(time.Hour), runtime.GraphStore()
+		deadline := time.Now().Add(time.Minute)
+		if _, err := receiver.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: "expires", Value: &pb.Vertex_String_{String_: "original"}, Expiration: timestamppb.New(deadline),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := diskRows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sourceID := hlc.NodeID{1}
+		cutoff := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: sourceID}
+		header := &pb.SnapshotHeader{
+			NamespaceFormat:    keyspace.Version,
+			CutoffSeqPerOrigin: map[string]uint64{hex.EncodeToString(sourceID[:]): 1},
+			CutoffHlc:          prototime.EncodeHLC(cutoff),
+		}
+		initial := &initialTarpGraphSnapshot{
+			rows: rows, header: header, seededMerge: true, edgeSourceDeadline: deadline,
+		}
+		if err := initial.certifyColdBase(ctx, db, runtime.graph); err != nil || initial.coldBase == nil {
+			t.Fatalf("preliminary cold certificate = %v/%v", initial.coldBase, err)
+		}
+		advanceSnapshotTestServiceRevision(t, db)
+		old, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = old.Close() }()
+		if initial.coldBase.Matches(old) {
+			t.Fatal("the preliminary certificate must be stale before the reservation")
+		}
+		key := "data:expires"
+		original, found, err := rows.GetVertex(old.Snapshot, old.Generation, key)
+		if err != nil || !found || !original.Expiration.Equal(deadline) {
+			t.Fatalf("original finite Vertex = %+v/%t/%v", original, found, err)
+		}
+
+		time.Sleep(time.Until(deadline))
+		finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error { return nil }, initial)
+		if err != nil || initial.vertexMerge == nil {
+			t.Fatalf("reserve normalized seeded Snapshot: %v", err)
+		}
+		defer func() { _ = finish(false) }()
+		defer initial.target.Abort()
+		defer func() { _ = initial.vertexMerge.Close() }()
+		if err := initial.vertexMerge.Seed(runtime.graph); err != nil {
+			t.Fatal(err)
+		}
+		if err := initial.vertexMerge.Vertex(graphcache.SnapshotVertex[string, *pb.Vertex]{
+			Key: "data:imported", Value: &pb.Vertex{Key: "data:imported"}, HLC: cutoff,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pair := graphcache.EdgeKey[string]{Tail: "data:expires", Head: "data:imported"}
+		if err := initial.vertexMerge.Edge(pair, true, func(emit func(graphcache.SnapshotContribution) error) error {
+			return emit(graphcache.SnapshotContribution{HLC: cutoff, Expiration: deadline, Weight: 1})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := initial.vertexMerge.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		if err := receiver.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), cutoff); err != nil {
+			t.Fatal(err)
+		}
+		if err := finish(true); err != nil {
+			t.Fatal(err)
+		}
+		if initial.graph != nil || !initial.coldBase.Matches(old) ||
+			receiver.LocalSeq(sourceID) != 1 || receiver.SnapshotRepairRequired() {
+			t.Fatalf("normalized native seed did not use the selected cut: detached=%t seq=%d", initial.graph != nil, receiver.LocalSeq(sourceID))
+		}
+		if _, err := runtime.graph.SnapshotCausalBarriersContext(ctx); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
+			t.Fatalf("normalized selected Edge D3 lost durable ownership: %v", err)
+		}
+		barrier := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
+		edge := graphstore.EdgeKey[string](pair)
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil || found {
+				t.Fatalf("expired seed Vertex survived selection: %t/%v", found, err)
+			}
+			if floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, barrier); err != nil || !found || floor.HLC != original.HLC {
+				t.Fatalf("normalized Vertex barrier = %+v/%t/%v", floor, found, err)
+			}
+			if floor, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), edge); err != nil || floor.Barrier != cutoff {
+				t.Fatalf("normalized Edge barrier = %+v/%v", floor, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !found || !proto.Equal(got.Value, original.Value) || !got.Expiration.Equal(deadline) {
+			t.Fatalf("old pin changed during normalization: %+v/%t/%v", got, found, err)
+		}
+		if prior, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), edge); err != nil || prior != (graphstore.EdgeCausalFloors{}) {
+			t.Fatalf("old pinned Edge cut changed: %+v/%v", prior, err)
+		}
+	})
 }
 
 func TestTarpInitialGraphSnapshotRetriesAfterRejectedSelection(t *testing.T) {

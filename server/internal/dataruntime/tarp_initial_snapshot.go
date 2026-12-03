@@ -175,6 +175,37 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 	return covered != nil || clean, covered, clean && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()
 }
 
+// An ordinary install can reserve a newer empty or Vertex-only cut after
+// the preliminary cold proof. The completed builder already owns the
+// seed from this reservation. Prove it again for a full selected rebuild
+// without claiming that any old descriptor or Source fold is reusable.
+func (i *initialTarpGraphSnapshot) recertifySelectedRebuildBase(ctx context.Context, live *graphcache.GraphCache[string, *pb.Vertex]) (_ bool, err error) {
+	if i.stage == nil && i.vertexMerge == nil || i.graph != nil || !i.allowDescriptorReuse ||
+		i.supersedesAdds || i.walOnlyAddRepairs != 0 || i.refusedRevision != 0 || len(i.pendingAdds) != 0 ||
+		i.header.GetNamespaceFormat() == "" ||
+		!live.OmitsPermanentIsolatedVertices() {
+		return false, nil
+	}
+	base, err := i.target.PinBase(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, base.Close()) }()
+	if i.coldBase.Matches(base) {
+		return false, nil
+	}
+	eligible, err := base.Rows().VertexOnlyGraph(ctx)
+	if err != nil || !eligible {
+		return false, err
+	}
+	certificate, err := live.CertifyColdVertexSnapshotBase(ctx, i.rows, base)
+	if err != nil || !certificate.CanReuseDescriptors(base) {
+		return false, err
+	}
+	i.coldBase = certificate
+	return true, nil
+}
+
 // InstallInitialGraphSnapshot stages an eligible sealed image directly when
 // the receiver is empty or with a checked active cut and ordered merge
 // effects. The application sample governs the hidden cut.

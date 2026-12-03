@@ -290,6 +290,12 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		if err != nil {
 			return nil, err
 		}
+		if !compareGraph && !rebuildProjection {
+			rebuildProjection, err = initial.recertifySelectedRebuildBase(ctx, s.runtime.graph)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if coveredAddReuse != nil {
 			insertions, err = coveredAddReuse.SourceInsertions(target.ID())
 		} else if compareGraph && initial.vertexMerge != nil {
