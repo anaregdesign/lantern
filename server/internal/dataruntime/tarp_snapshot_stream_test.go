@@ -500,7 +500,7 @@ func TestTarpGraphSnapshotStreamsCountedOriginsBelowInlineFrameSize(t *testing.T
 	if chunks < 2 || !bytes.Equal(raw, expected) {
 		t.Fatalf("stream sent %d chunks carrying %d bytes", chunks, len(raw))
 	}
-	if footer := counted.frames[len(counted.frames)-1].GetFooter(); footer.GetVertexCount() != count {
+	if footer := counted.frames[len(counted.frames)-1].GetFooter(); footer.GetVertexCount() != count || footer.GetOriginCount() != count {
 		t.Fatalf("wrong GraphOnly footer after counted Origins: %v", footer)
 	}
 }

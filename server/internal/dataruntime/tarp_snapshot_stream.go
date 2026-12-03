@@ -194,6 +194,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		if err != nil {
 			return err
 		}
+		footer.OriginCount = header.GraphOriginSection.GetCount()
 	}
 	reader := snapshotgraph.NewNative(rows, view, sampledAt, format, s.namespaceFormat, maxFrame, bounds)
 	if ledger != nil {
