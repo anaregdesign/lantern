@@ -1815,11 +1815,13 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 func TestTarpNativeSnapshotReconcilesCoveredNewProtectedEdge(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
+		durable        bool
 		finiteEndpoint bool
 		finiteSource   bool
 		sharedPending  bool
 	}{
 		{name: "Permanent"},
+		{name: "DurablePermanent", durable: true},
 		{name: "FiniteEndpoint", finiteEndpoint: true},
 		{name: "FiniteSource", finiteSource: true},
 		{name: "SharedPendingBucket", sharedPending: true},
@@ -1831,6 +1833,10 @@ func TestTarpNativeSnapshotReconcilesCoveredNewProtectedEdge(t *testing.T) {
 			targetDir := t.TempDir()
 			open := func(dir string, id hlc.NodeID) (*ServingRuntime, *Executor) {
 				t.Helper()
+				if tc.durable && id != oracleID {
+					runtime := openDurableD3SnapshotTestRuntime(t, dir, id[0])
+					return runtime, runtime.Executor()
+				}
 				graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
 				runtime, err := OpenGraphDatabase(ctx, dir, id, graph, mutationlog.Options{Capacity: 8}, keyspace.Version)
 				if err != nil {
@@ -1983,6 +1989,9 @@ func TestTarpNativeSnapshotReconcilesCoveredNewProtectedEdge(t *testing.T) {
 			}
 			checkSelected := func(rt *ServingRuntime, e *Executor) {
 				t.Helper()
+				if tc.durable && !rt.graph.UsesSettledUnprojectedEdgeHeaders() {
+					t.Fatal("covered new Edge selection lost durable topology")
+				}
 				if e.LocalSeq(ownerID) != 1 || e.publicationFaultCount != 0 || e.pendingCount != 0 {
 					t.Fatal("selection did not acknowledge exactly the covered Add")
 				}

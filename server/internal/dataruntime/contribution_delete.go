@@ -83,7 +83,7 @@ func (s *Executor) canStageDisjointEdgeEndpointsLocked(endpoints map[string]stru
 	covered := 0
 	disjoint := func(origin hlc.NodeID, pending *pendingMutation) bool {
 		if pending == nil || !pending.ownsGraphWALOrigin(origin, pending.mutation.GetSeq()) ||
-			pendingGraphEffectTouchesContributionEndpoints(pending.walOp, endpoints) {
+			pendingGraphEffectTouchesEdgeEndpoints(pending.walOp, endpoints) {
 			return false
 		}
 		covered++
@@ -107,7 +107,7 @@ func (s *Executor) canStageDisjointEdgeEndpointsLocked(endpoints map[string]stru
 	return covered == s.publicationFaultCount
 }
 
-func pendingGraphEffectTouchesContributionEndpoints(op mutationlog.MutationOp, endpoints map[string]struct{}) bool {
+func pendingGraphEffectTouchesEdgeEndpoints(op mutationlog.MutationOp, endpoints map[string]struct{}) bool {
 	touchesVertex := func(key string) bool {
 		_, found := endpoints[key]
 		return found
