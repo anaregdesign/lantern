@@ -81,7 +81,7 @@ func (s *stagedEdgeDelete[S, T]) retireStoredEndpointLocked(endpoint S) {
 	}
 }
 
-func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []EdgeKey[S], now time.Time) (err error) {
+func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []EdgeKey[S], now time.Time, wholeBucket bool) (err error) {
 	c := s.cache
 	if c.storage == nil {
 		return errors.New("graphcache: committed Edge Delete requires bound storage")
@@ -151,7 +151,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			}
 			if before.present {
 				keep := func(id graphstore.SourceID, source graphstore.Source) bool {
-					return !floorFree && id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, s.ts) && cache.IsLiveAt(source.Expiration, now)
+					return !floorFree && !wholeBucket && id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, s.ts) && cache.IsLiveAt(source.Expiration, now)
 				}
 				after := graphstore.Edge{LastOrdinal: before.header.LastOrdinal}
 				removal, err := c.storage.rows.PlanSourceRemoval(ctx, view, physical, before.header, after, now, keep)

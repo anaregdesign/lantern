@@ -11,6 +11,14 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
+type edgeDeleteMode uint8
+
+const (
+	appliedEdgeDelete edgeDeleteMode = iota
+	storedEdgeDelete
+	storedCausalPrefixDelete
+)
+
 // stagedEdgeDelete is the sparse undo journal behind EdgeDeleteTransaction.
 // Its caller must hold c.mu and publicationGate throughout preparation,
 // application, rollback, and the eventual WAL publication boundary.
@@ -240,7 +248,7 @@ func (u *stagedIndexedDeadlineUndo[K, V]) restore(h *indexedCausalDeadlineHeap[K
 func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLocked(
 	keys []EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time,
 ) (*stagedEdgeDelete[S, T], error) {
-	return c.prepareStagedEdgeDeleteLockedWithCapacity(context.Background(), keys, ts, expiration, now, true, false)
+	return c.prepareStagedEdgeDeleteLockedWithCapacity(context.Background(), keys, ts, expiration, now, true, appliedEdgeDelete)
 }
 
 func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
@@ -248,7 +256,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	keys []EdgeKey[S],
 	ts hlc.Timestamp,
 	expiration, now time.Time,
-	strict, stored bool,
+	strict bool, mode edgeDeleteMode,
 ) (*stagedEdgeDelete[S, T], error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Delete requires a publication gate")
@@ -265,8 +273,9 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 		accepted: make([]IndexedEdgeDelete[S], 0, len(keys)), ts: ts, expireAt: expiration,
 	}
 	var err error
+	stored := mode != appliedEdgeDelete
 	if stored {
-		err = stage.planStoredDeletes(ctx, keys, now)
+		err = stage.planStoredDeletes(ctx, keys, now, mode == storedCausalPrefixDelete)
 	} else {
 		err = stage.prepareFallbackCausalEditsLocked(ctx, keys)
 		if err == nil {
