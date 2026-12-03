@@ -6,8 +6,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -372,12 +375,8 @@ func TestInstallReceiptBaselinePristineReceiverClockRebase(t *testing.T) {
 				prepared = &capture
 			}
 		}
-		runtime, err := OpenReceiptDatabase(t.Context(), config, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = runtime.Close() })
-		if err := runtime.Executor().InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+		runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+		if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
 			t.Fatal(err)
 		}
 		if prepared == nil || len(prepared.Receipts.Receipts) != 0 || len(prepared.Retired.Epochs) != 0 ||
@@ -392,11 +391,9 @@ func TestInstallReceiptBaselinePristineReceiverClockRebase(t *testing.T) {
 			status != mutationreceipt.NoLongerProvable {
 			t.Fatalf("expired active proof = %v, %v", status, err)
 		}
-		observations, err := runtime.receipt.retired.lookupMany(
-			runtime.receipt.policy, []mutationreceipt.ID{retiredID}, config.Now,
-		)
-		if err != nil || len(observations) != 1 || observations[0].Status != mutationreceipt.NoLongerProvable {
-			t.Fatalf("expired retired proof = %+v, %v", observations, err)
+		status, err := primary.GetReceiptStatus(t.Context(), &pb.GetReceiptStatusRequest{OperationId: retiredID.Bytes()})
+		if err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NO_LONGER_PROVABLE {
+			t.Fatalf("expired retired proof = %+v, %v", status, err)
 		}
 		if _, ok := runtime.graph.GetVertex("baseline-searchable"); !ok {
 			t.Fatal("receipt expiry removed source graph state")
@@ -447,79 +444,43 @@ func TestInstallReceiptBaselinePristineReceiverClockRebase(t *testing.T) {
 }
 
 func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
-	t.Run("unions retired catalog without replacing slot", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "graph.db")
-		config := baselineRuntimeTestConfig(path)
+	t.Run("unions selected retired evidence and preserves an old pin", func(t *testing.T) {
+		config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
 		image := newReceiptBaselineTestImage(t, config)
 		highWater := image.capture.Receipts.ClockHighWaterMillis
 		incoming, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x41)
 		local, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x42)
-		setReceiptBaselineTestRetired(&image, incoming)
+		setReceiptBaselineTestRetired(&image, local)
 		config.BaselineCodec = image.codec
-		runtime, err := OpenReceiptDatabase(t.Context(), config, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		t.Run("retries when retired catalog advances during encoding", func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "graph.db")
-			config := baselineRuntimeTestConfig(path)
-			image := newReceiptBaselineTestImage(t, config)
-			highWater := image.capture.Receipts.ClockHighWaterMillis
-			incoming, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x43)
-			local, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x44)
-			setReceiptBaselineTestRetired(&image, incoming)
-			config.BaselineCodec = image.codec
-			runtime, err := OpenReceiptDatabase(t.Context(), config, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = runtime.Close() })
-			primary := runtime.Executor()
-			hookCalls := 0
-			runtime.receipt.installFault = func(point receiptBaselineInstallFaultPoint) error {
-				if point == receiptBaselineAfterStageBeforeFinalCut && hookCalls == 0 {
-					hookCalls++
-					mustReplaceRetiredCatalog(
-						t,
-						runtime.receipt.retired,
-						runtime.receipt.policy,
-						highWater,
-						local,
-					)
-				}
-				return nil
-			}
-
-			if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
-				t.Fatal(err)
-			}
-			if hookCalls != 1 {
-				t.Fatalf("retired drift hook calls = %d, want 1", hookCalls)
-			}
-			got, _, err := runtime.receipt.retired.snapshot(runtime.receipt.policy, highWater)
-			if err != nil || len(got.Epochs) != 2 {
-				t.Fatalf("retried retired union = %+v, %v", got, err)
-			}
-			if last, ok := runtime.log.LastSeq(); !ok || last != 1 {
-				t.Fatalf("retry marker count = %d, %t, want 1, true", last, ok)
-			}
-		})
-		t.Cleanup(func() { _ = runtime.Close() })
-		slot := runtime.receipt.retired
-		mustReplaceRetiredCatalog(t, slot, runtime.receipt.policy, highWater, local)
-		primary := runtime.Executor()
-
+		runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
 		if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
 			t.Fatal(err)
 		}
-		if runtime.receipt.retired != slot || primary.ledger.retired != slot {
-			t.Fatal("retired catalog slot identity changed during install")
-		}
-		got, _, err := slot.snapshot(runtime.receipt.policy, highWater)
+		oldDigest, oldEndpoint := runtime.receipt.committedBaseline, runtime.receipt.generation
+		old, err := runtime.GraphStore().Read()
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer old.Close()
+
+		setReceiptBaselineTestRetired(&image, incoming)
+		image.codec.raw = []byte("unioned-test-combined-baseline")
+		if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.receipt.retired != nil || runtime.receipt.committedBaseline == oldDigest || runtime.receipt.generation == oldEndpoint {
+			t.Fatal("install did not publish a new durable receipt identity")
+		}
+		oldTable, err := openTarpReceiptTable(t.Context(), old.Generation, old.Snapshot, config.Receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, oldRetired, err := oldTable.capture(t.Context(), false)
+		if err != nil || !reflect.DeepEqual(oldRetired, local) ||
+			oldTable.cut.baselineDigest != oldDigest || oldTable.cut.endpoint != oldEndpoint {
+			t.Fatalf("old pin changed to %+v, %v", oldRetired, err)
+		}
+		got := mustReadDurableRetiredState(t, runtime)
 		configured, _, err := retiredCatalogConfig(runtime.receipt.policy, highWater)
 		if err != nil {
 			t.Fatal(err)
@@ -538,9 +499,42 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
 			t.Fatalf("idempotent retired union: %v", err)
 		}
-		again, _, err := slot.snapshot(runtime.receipt.policy, highWater)
-		if err != nil || !reflect.DeepEqual(again, want) {
-			t.Fatalf("idempotent retired union = %+v, %v", again, err)
+		if again := mustReadDurableRetiredState(t, runtime); !reflect.DeepEqual(again, want) {
+			t.Fatalf("idempotent retired union = %+v, want %+v", again, want)
+		}
+	})
+
+	t.Run("retries when the durable receipt clock advances during staging", func(t *testing.T) {
+		config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+		image := newReceiptBaselineTestImage(t, config)
+		highWater := image.capture.Receipts.ClockHighWaterMillis
+		incoming, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x43)
+		setReceiptBaselineTestRetired(&image, incoming)
+		config.BaselineCodec = image.codec
+		runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+		attempts := 0
+		advanced := time.UnixMilli(highWater).Add(time.Millisecond)
+		runtime.receipt.installFault = func(point receiptBaselineInstallFaultPoint) error {
+			if point != receiptBaselineAfterStageBeforeFinalCut {
+				return nil
+			}
+			attempts++
+			if attempts == 1 {
+				_, _, err := runtime.receipt.store.ObserveMany(nil, advanced)
+				return err
+			}
+			return nil
+		}
+		if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+			t.Fatal(err)
+		}
+		got := mustReadDurableRetiredState(t, runtime)
+		if attempts != 2 || got.ClockHighWaterMillis != advanced.UnixMilli() || len(got.Epochs) != 1 ||
+			!reflect.DeepEqual(got.Epochs[0].State.Receipts, incoming.Epochs[0].State.Receipts) {
+			t.Fatalf("retried retired union after %d attempts = %+v", attempts, got)
+		}
+		if last, ok := runtime.log.LastSeq(); !ok || last != 1 {
+			t.Fatalf("retry marker count = %d, %t, want 1, true", last, ok)
 		}
 	})
 
@@ -615,37 +609,25 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 				image := newReceiptBaselineTestImage(t, config)
 				highWater := image.capture.Receipts.ClockHighWaterMillis
 				local, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x51)
-				setReceiptBaselineTestRetired(
-					&image,
-					tc.incoming(t, config.Receipt, highWater, local),
-				)
+				setReceiptBaselineTestRetired(&image, local)
 				config.BaselineCodec = image.codec
-				runtime, err := OpenReceiptDatabase(t.Context(), config, true)
-				if err != nil {
+				runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+				if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { _ = runtime.Close() })
-				mustReplaceRetiredCatalog(
-					t,
-					runtime.receipt.retired,
-					runtime.receipt.policy,
-					highWater,
-					local,
-				)
-				before, _, err := runtime.receipt.retired.snapshot(runtime.receipt.policy, highWater)
-				if err != nil {
-					t.Fatal(err)
-				}
-				primary := runtime.Executor()
+				before := mustReadDurableRetiredState(t, runtime)
+				beforeSeq, _ := runtime.log.LastSeq()
+				beforeEndpoint := runtime.receipt.generation
+				setReceiptBaselineTestRetired(&image, tc.incoming(t, config.Receipt, highWater, local))
 				if err := primary.InstallReceiptBaseline(t.Context(), image.capture); !errors.Is(err, tc.want) {
 					t.Fatalf("invalid retired union = %v, want %v", err, tc.want)
 				}
-				after, _, err := runtime.receipt.retired.snapshot(runtime.receipt.policy, highWater)
-				if err != nil || !reflect.DeepEqual(after, before) {
-					t.Fatalf("rejected retired union changed local state: before=%+v after=%+v err=%v", before, after, err)
+				after := mustReadDurableRetiredState(t, runtime)
+				if !reflect.DeepEqual(after, before) {
+					t.Fatalf("rejected retired union changed local state: before=%+v after=%+v", before, after)
 				}
-				if _, ok := runtime.log.LastSeq(); ok {
-					t.Fatal("rejected retired union committed a marker")
+				if afterSeq, _ := runtime.log.LastSeq(); afterSeq != beforeSeq || runtime.receipt.generation != beforeEndpoint {
+					t.Fatal("rejected retired union changed the published baseline identity")
 				}
 			})
 		}
@@ -787,6 +769,7 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 				t.Fatal(err)
 			}
 			primary := runtime.Executor()
+			oldEndpoint := runtime.receipt.generation
 			runtime.receipt.installFault = func(got receiptBaselineInstallFaultPoint) error {
 				if got == point {
 					return fmt.Errorf("injected %s crash", point)
@@ -808,17 +791,15 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 				if _, ok := runtime.graph.GetVertex("baseline-searchable"); ok {
 					t.Fatal("pre-publication crash exposed baseline graph")
 				}
-				got, _, err := runtime.receipt.retired.snapshot(runtime.receipt.policy, highWater)
-				if err != nil || len(got.Epochs) != 0 {
-					t.Fatalf("pre-publication crash exposed retired catalog: %+v, %v", got, err)
+				if runtime.receipt.generation != oldEndpoint || runtime.receipt.committedBaseline != ([32]byte{}) {
+					t.Fatal("pre-publication crash exposed the new serving identity")
 				}
 			} else {
 				if _, ok := runtime.graph.GetVertex("baseline-searchable"); !ok {
 					t.Fatal("post-publication crash lost installed graph")
 				}
-				got, _, err := runtime.receipt.retired.snapshot(runtime.receipt.policy, highWater)
-				if err != nil || !reflect.DeepEqual(got, retiredState) {
-					t.Fatalf("post-publication retired catalog = %+v, %v", got, err)
+				if runtime.receipt.generation == oldEndpoint || runtime.receipt.committedBaseline == ([32]byte{}) {
+					t.Fatal("post-publication fault lost the selected receipt identity")
 				}
 			}
 			assertReceiptBaselinePublicationFault(t, primary)
@@ -832,12 +813,99 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 			if _, ok := restarted.graph.GetVertex("baseline-searchable"); !ok {
 				t.Fatal("restart did not recover committed baseline")
 			}
-			got, _, err := restarted.receipt.retired.snapshot(restarted.receipt.policy, highWater)
-			if err != nil || !reflect.DeepEqual(got, retiredState) {
-				t.Fatalf("restart retired catalog = %+v, %v", got, err)
+			if got := mustReadDurableRetiredState(t, restarted); !reflect.DeepEqual(got, retiredState) {
+				t.Fatalf("restart retired catalog = %+v, want %+v", got, retiredState)
 			}
 			if err := restarted.Close(); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestInstallReceiptBaselineRetiredStateSurvivesProcessExit(t *testing.T) {
+	const childPath = "LANTERN_TEST_RETIRED_RECEIPT_CRASH_PATH"
+	const childPoint = "LANTERN_TEST_RETIRED_RECEIPT_CRASH_POINT"
+	const childClock = "LANTERN_TEST_RETIRED_RECEIPT_CRASH_CLOCK"
+	const exitAtCut = 83
+
+	fixture := func(t *testing.T, path string, clock time.Time, seed byte) (ReceiptDatabaseConfig, receiptBaselineTestImage) {
+		t.Helper()
+		config := baselineRuntimeTestConfig(path)
+		config.Now, config.Receipt.ClockHighWater = clock, clock
+		image := newReceiptBaselineTestImage(t, config)
+		retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, clock.UnixMilli(), seed)
+		setReceiptBaselineTestRetired(&image, retired)
+		image.codec.raw = []byte{seed}
+		config.BaselineCodec = image.codec
+		return config, image
+	}
+	if path := os.Getenv(childPath); path != "" {
+		ms, err := strconv.ParseInt(os.Getenv(childClock), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config, image := fixture(t, path, time.UnixMilli(ms), 0x32)
+		runtime, err := OpenReceiptDatabase(t.Context(), config, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runtime.receipt.installFault = func(point receiptBaselineInstallFaultPoint) error {
+			if string(point) == os.Getenv(childPoint) {
+				os.Exit(exitAtCut) // Lose process state without running Close or cleanup.
+			}
+			return nil
+		}
+		t.Fatalf("install bypassed the requested process exit: %v", runtime.Executor().InstallReceiptBaseline(t.Context(), image.capture))
+	}
+	for _, point := range []receiptBaselineInstallFaultPoint{
+		receiptBaselineAfterStageBeforeFinalCut,
+		receiptBaselineAfterMarkerBeforePublish,
+	} {
+		t.Run(string(point), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "graph.db")
+			clock := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+			config, image := fixture(t, path, clock, 0x31)
+			runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+			if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+				t.Fatal(err)
+			}
+			oldEndpoint := runtime.receipt.generation
+			if err := runtime.Close(); err != nil {
+				t.Fatal(err)
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestInstallReceiptBaselineRetiredStateSurvivesProcessExit$")
+			cmd.Env = append(os.Environ(), childPath+"="+path, childPoint+"="+string(point), childClock+"="+strconv.FormatInt(clock.UnixMilli(), 10))
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != exitAtCut {
+				t.Fatalf("unexpected child result: %v, %s", err, out)
+			}
+
+			reopened, err := OpenReceiptDatabase(t.Context(), config, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reopened.Close() })
+			want := image.capture.Retired
+			wantDigest, wantSeq := sha256.Sum256([]byte{0x31}), uint64(1)
+			committed := point == receiptBaselineAfterMarkerBeforePublish
+			if committed {
+				_, incoming := fixture(t, path, clock, 0x32)
+				want.Epochs = append(want.Epochs, incoming.capture.Retired.Epochs...)
+				wantDigest, wantSeq = sha256.Sum256([]byte{0x32}), 2
+			}
+			if got := mustReadDurableRetiredState(t, reopened); !reflect.DeepEqual(got, want) {
+				t.Fatalf("recovered retired evidence = %+v, want %+v", got, want)
+			}
+			if got, ok := reopened.log.LastSeq(); !ok || got != wantSeq || reopened.receipt.committedBaseline != wantDigest ||
+				(reopened.receipt.generation != oldEndpoint) != committed {
+				t.Fatalf("recovered a different durable install identity: seq %d, endpoint %x, digest %x",
+					got, reopened.receipt.generation, reopened.receipt.committedBaseline)
 			}
 		})
 	}
@@ -1046,6 +1114,56 @@ func TestInstallReceiptBaselineCancellationBeforeMarkerRollsBackStages(t *testin
 	case <-faultGeneration:
 		t.Fatal("definitely canceled baseline install closed publication generation")
 	default:
+	}
+}
+
+func TestInstallReceiptBaselineCancellationAfterRetiredStagingKeepsSelectedCut(t *testing.T) {
+	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+	image := newReceiptBaselineTestImage(t, config)
+	highWater := image.capture.Receipts.ClockHighWaterMillis
+	local, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x2a)
+	incoming, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x2b)
+	setReceiptBaselineTestRetired(&image, local)
+	config.BaselineCodec = image.codec
+	runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+	if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+		t.Fatal(err)
+	}
+	oldDigest, oldEndpoint := runtime.receipt.committedBaseline, runtime.receipt.generation
+	setReceiptBaselineTestRetired(&image, incoming)
+	image.codec.raw = []byte("canceled-test-combined-baseline")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reachedStage := false
+	runtime.receipt.installFault = func(point receiptBaselineInstallFaultPoint) error {
+		if point == receiptBaselineAfterStageBeforeFinalCut {
+			reachedStage = true
+			cancel()
+		}
+		return nil
+	}
+	if err := primary.InstallReceiptBaseline(ctx, image.capture); !reachedStage || !errors.Is(err, context.Canceled) {
+		t.Fatalf("install after staging = %t, %v, want canceled", reachedStage, err)
+	}
+	if runtime.receipt.generation != oldEndpoint || runtime.receipt.committedBaseline != oldDigest {
+		t.Fatal("canceled staging changed the published receipt identity")
+	}
+	if got := mustReadDurableRetiredState(t, runtime); !reflect.DeepEqual(got, local) {
+		t.Fatalf("canceled staging selected %+v, want %+v", got, local)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenReceiptDatabase(t.Context(), config, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if reopened.receipt.generation != oldEndpoint || reopened.receipt.committedBaseline != oldDigest {
+		t.Fatal("restart selected the canceled identity")
+	}
+	if got := mustReadDurableRetiredState(t, reopened); !reflect.DeepEqual(got, local) {
+		t.Fatalf("restart selected %+v, want %+v", got, local)
 	}
 }
 

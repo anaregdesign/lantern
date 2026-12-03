@@ -41,6 +41,14 @@ type tarpReceiptCut struct {
 	baselineDigest [32]byte
 }
 
+// matchesPublished checks the serving identity while the caller holds the
+// publication cut. The snapshot's clock is checked separately by borrowers
+// that also sample the active Store.
+func (c tarpReceiptCut) matchesPublished(runtime *receiptServingRuntime) bool {
+	return runtime != nil && runtime.store != nil && c.epoch == runtime.epoch && c.endpoint == runtime.generation &&
+		c.policy == runtime.store.PolicyFingerprint() && c.baselineDigest == runtime.committedBaseline
+}
+
 func (c tarpReceiptCut) encode() []byte {
 	out := append([]byte("LNRC1"), c.epoch[:]...)
 	out = append(out, c.policy[:]...)
@@ -165,8 +173,7 @@ func (r *tarpRelay) observeReceiptStatuses(
 			if err != nil {
 				return receipt, false, err
 			}
-			if cut.epoch != runtime.epoch || cut.endpoint != runtime.generation ||
-				cut.policy != runtime.store.PolicyFingerprint() || cut.highWater != effective.UnixMilli() {
+			if !cut.matchesPublished(runtime) || cut.highWater != effective.UnixMilli() {
 				return receipt, false, errors.New("Tarp receipt status does not match the certified cut")
 			}
 		}
@@ -360,7 +367,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	cut, active, retired, err := rt.tarp.readReceiptState(ctx, view.Snapshot, view.Generation, policy)
+	cut, active, err := readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, policy)
 	_ = view.Close()
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
@@ -378,14 +385,10 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 		return nil, errors.Join(err, rt.log.Close())
 	}
 	ms := store.Stats().HighWaterMillis
-	slot, err := newRetiredReceiptCatalogSlot(policy, ms, retired)
-	if err != nil {
-		return nil, errors.Join(err, rt.log.Close())
-	}
 	if err = rt.clock.RestoreFloor(hlc.Timestamp{WallNs: ms * int64(time.Millisecond), NodeID: db.NodeID()}); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	rt.receipt = &receiptServingRuntime{receiptLedger: &receiptLedger{store: store, retired: slot}, policy: policy, epoch: policy.Epoch, generation: cut.endpoint, operationAdmission: newReceiptOperationAdmission(), baselineCodec: config.BaselineCodec, defaultTTL: config.DefaultTTL, configureGraph: config.ConfigureGraph}
+	rt.receipt = &receiptServingRuntime{receiptLedger: &receiptLedger{store: store}, policy: policy, epoch: policy.Epoch, generation: cut.endpoint, operationAdmission: newReceiptOperationAdmission(), baselineCodec: config.BaselineCodec, defaultTTL: config.DefaultTTL, configureGraph: config.ConfigureGraph}
 	if cut.baselineDigest != ([32]byte{}) {
 		rt.receipt.committedBaseline = cut.baselineDigest
 	}
@@ -398,11 +401,16 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	return rt, nil
 }
 
-func (r *tarpRelay) readReceiptState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config) (tarpReceiptCut, mutationreceipt.Snapshot, mutationreceipt.RetiredCatalogSnapshot, error) {
+// readTarpReceiptStartupState certifies both ledger families before attaching
+// the Store's clock sink. Only active admission state is returned for restore.
+func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config) (tarpReceiptCut, mutationreceipt.Snapshot, error) {
 	t, err := openTarpReceiptTable(ctx, gen, snap, policy)
 	if err != nil {
-		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, mutationreceipt.RetiredCatalogSnapshot{}, err
+		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, err
 	}
-	active, retired, err := t.capture(ctx)
-	return t.cut, active, retired, err
+	active, retired, err := t.capture(ctx, true)
+	if err != nil {
+		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, err
+	}
+	return t.cut, active, validateTarpRetiredReceiptState(policy, retired)
 }

@@ -762,6 +762,14 @@ func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, p
 // stageTarpReceiptBaseline stores only the detached, verified candidate.
 // The final cut rechecks receipt dominance, graph policy and origin continuity.
 func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedReceiptBaselineAttempt) (*tarpReceiptInstall, error) {
+	active := item.capture.Receipts
+	retired := item.capture.Retired
+	if active.ClockHighWaterMillis != retired.ClockHighWaterMillis {
+		return nil, mutationreceipt.ErrRetiredCatalogClockRollback
+	}
+	if err := validateTarpRetiredReceiptState(s.runtime.receipt.policy, retired); err != nil {
+		return nil, fmt.Errorf("service: stage retired receipt evidence: %w", err)
+	}
 	var cut tarpReceiptCut
 	target, err := s.runtime.tarp.db.BeginGeneration()
 	if err != nil {
@@ -823,7 +831,6 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		}
 	}
 	projection.candidate = graph
-	active := item.capture.Receipts
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}
 	writeReceipts := func(list []mutationreceipt.Receipt, retired *mutationreceipt.Epoch) error {
 		batch := target.NewBatch(ctx, 128, 1<<20)
@@ -852,7 +859,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	if err = writeReceipts(active.Receipts, nil); err != nil {
 		return nil, err
 	}
-	for _, member := range item.capture.Retired.Epochs {
+	for _, member := range retired.Epochs {
 		p := member.Policy
 		cfg := mutationreceipt.Config{Epoch: p.Epoch, Retention: p.Retention, MaxEntries: p.MaxEntries, MaxBytes: p.MaxBytes}
 		wire := receiptSnapshotPolicy(cfg, member.State.PolicyFingerprint)

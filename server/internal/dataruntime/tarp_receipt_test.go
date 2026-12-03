@@ -246,6 +246,49 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	}
 }
 
+func TestTarpReceiptRetiredWitnessCorruptionRejectsCaptureAndRestart(t *testing.T) {
+	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+	image := newReceiptBaselineTestImage(t, config)
+	retired, id := mustRetiredCatalogSnapshot(t, config.Receipt, image.capture.Receipts.ClockHighWaterMillis, 0x47)
+	setReceiptBaselineTestRetired(&image, retired)
+	config.BaselineCodec = image.codec
+	runtime, primary, replication := newActivatedReceiptServiceWithConfig(t, config)
+	if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+		t.Fatal(err)
+	}
+	epoch := retired.Epochs[0].Policy.Epoch
+	err := runtime.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		key := append(tarpServiceKey(gen, tarpRetiredRow), epoch[:]...)
+		batch.Delete(append(key, id[:]...))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, policy, err := runtime.ReceiptWholeStateBackupSource(primary, replication)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture, err := source.Capture(t.Context(), policy)
+	if err == nil || len(capture.Graph) != 0 || len(capture.Retired.Epochs) != 0 {
+		t.Fatalf("corrupt retired evidence was captured: %+v, %v", capture, err)
+	}
+	stream := &replicationSnapshotRecorder{}
+	if err := replication.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}, stream); err == nil || len(stream.frames) != 0 {
+		t.Fatalf("corrupt retired evidence was streamed: %d frames, %v", len(stream.frames), err)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := OpenReceiptDatabase(t.Context(), config, false)
+	if restarted != nil {
+		_ = restarted.Close()
+	}
+	if err == nil || restarted != nil {
+		t.Fatalf("corrupt retired evidence enabled restart: %v, %v", restarted, err)
+	}
+}
+
 func TestTarpReceiptRestartPreservesAcceptedRemoteClockFloor(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "store")
 	config := durableRuntimeTestConfig("")

@@ -156,7 +156,6 @@ func (s *Executor) installReceiptBaseline(
 			return s.commitReceiptBaselineAttempt(ctx, receiptRuntime, policyStore.PolicyFingerprint(), observed, prepared, size, digest, stage)
 		}()
 		if err == nil {
-			receiptRuntime.committedBaseline = digest
 			return nil
 		}
 		if errors.Is(err, errReceiptBaselineSelectedRebuild) || !errors.Is(err, errReceiptBaselineInstallDrift) {
@@ -169,7 +168,7 @@ func (s *Executor) installReceiptBaseline(
 type receiptBaselineInstallObservation struct {
 	active              mutationreceipt.Snapshot
 	retired             mutationreceipt.RetiredCatalogSnapshot
-	revision            uint64
+	receiptIdentity     tarpReceiptIdentity
 	origins             []OriginState
 	pristineClockRebase bool
 }
@@ -216,9 +215,8 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 		if err != nil {
 			return fmt.Errorf("service: snapshot current receipt Store: %w", err)
 		}
-		observed.retired, observed.revision, err = s.ledger.retired.snapshot(
-			receiptRuntime.policy,
-			observed.active.ClockHighWaterMillis,
+		observed.retired, observed.receiptIdentity, err = s.runtime.tarp.captureRetiredReceiptState(
+			ctx, receiptRuntime, observed.active.ClockHighWaterMillis,
 		)
 		if err != nil {
 			return fmt.Errorf("service: snapshot current retired receipt catalog: %w", err)
@@ -338,12 +336,12 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		if err != nil {
 			return fmt.Errorf("service: snapshot final receipt Store: %w", err)
 		}
-		retiredMatches, revision, err := s.ledger.retired.matchesSnapshot(receiptRuntime.policy, currentHighWater, observed.retired)
+		currentReceiptIdentity, err := s.runtime.tarp.receiptIdentity(receiptRuntime, currentHighWater)
 		if err != nil {
-			return fmt.Errorf("service: snapshot final retired receipt catalog: %w", err)
+			return fmt.Errorf("service: identify final Tarp receipt cut: %w", err)
 		}
 		currentOrigins := s.origins.States()
-		if revision != observed.revision || !activeMatches || !retiredMatches ||
+		if currentReceiptIdentity != observed.receiptIdentity || !activeMatches ||
 			!reflect.DeepEqual(currentOrigins, observed.origins) {
 			return errReceiptBaselineInstallDrift
 		}
@@ -366,19 +364,7 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			return fmt.Errorf("service: stage receipt Store baseline: %w", err)
 		}
 		defer storeStage.Abort()
-		retiredStage, err := s.ledger.retired.beginReplace(
-			receiptRuntime.policy,
-			observed.revision,
-			candidateReceipts.ClockHighWaterMillis,
-			prepared.capture.Retired,
-		)
-		if err != nil {
-			if errors.Is(err, errRetiredCatalogSlotDrift) {
-				return errReceiptBaselineInstallDrift
-			}
-			return fmt.Errorf("service: stage retired receipt catalog baseline: %w", err)
-		}
-		defer retiredStage.Abort()
+
 		graphStage, err := tarpInstall.projection.begin(s.runtime)
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
 			return errReceiptBaselineInstallDrift
@@ -443,10 +429,10 @@ func (s *Executor) commitReceiptBaselineAttempt(
 				panic(fault)
 			}
 			receiptRuntime.generation = rotatedGeneration
+			receiptRuntime.committedBaseline = digest
 			clockStage.Commit()
 			originStage.Commit()
 			graphStage.commit()
-			retiredStage.Commit()
 			storeStage.Commit()
 		}
 		err = s.publishTarpReceiptBaseline(ctx, tarpInstall, marker, rebuild, release)

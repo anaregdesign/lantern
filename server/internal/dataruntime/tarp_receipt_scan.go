@@ -7,8 +7,10 @@ import (
 	"iter"
 	"slices"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -45,6 +47,9 @@ func openTarpReceiptTable(ctx context.Context, gen uint64, snap *tarp.Snapshot, 
 		}
 		var wire pb.ReceiptPolicy
 		if err = proto.Unmarshal(row.Value, &wire); err != nil {
+			return nil, err
+		}
+		if err := protoschema.RejectUnknownFields(wire.ProtoReflect()); err != nil {
 			return nil, err
 		}
 		cfg, _, err := receiptSnapshotStoreState(&wire, uint64(cut.highWater))
@@ -154,7 +159,7 @@ func (t *tarpReceiptTable) scan(ctx context.Context, visit func(mutationreceipt.
 	return counts, ctx.Err()
 }
 
-func (t *tarpReceiptTable) capture(ctx context.Context) (mutationreceipt.Snapshot, mutationreceipt.RetiredCatalogSnapshot, error) {
+func (t *tarpReceiptTable) capture(ctx context.Context, includeActive bool) (mutationreceipt.Snapshot, mutationreceipt.RetiredCatalogSnapshot, error) {
 	active := mutationreceipt.Snapshot{Version: 1, Epoch: t.cut.epoch, PolicyFingerprint: t.cut.policy, ClockHighWaterMillis: t.cut.highWater}
 	retired := mutationreceipt.RetiredCatalogSnapshot{Version: 1, ClockHighWaterMillis: t.cut.highWater}
 	members := make(map[mutationreceipt.Epoch]*mutationreceipt.RetiredEpochSnapshot)
@@ -168,7 +173,9 @@ func (t *tarpReceiptTable) capture(ctx context.Context) (mutationreceipt.Snapsho
 	}
 	_, err := t.scan(ctx, func(epoch mutationreceipt.Epoch, receipt mutationreceipt.Receipt) error {
 		if epoch == t.cut.epoch {
-			active.Receipts = append(active.Receipts, receipt)
+			if includeActive {
+				active.Receipts = append(active.Receipts, receipt)
+			}
 		} else {
 			m := members[epoch]
 			m.State.Receipts = append(m.State.Receipts, receipt)
@@ -185,6 +192,61 @@ func (t *tarpReceiptTable) capture(ctx context.Context) (mutationreceipt.Snapsho
 		}
 	}
 	return active, retired, nil
+}
+
+// tarpReceiptIdentity binds the checked witnesses to the selected baseline.
+// Physical graph commits may change Generation while preserving Lineage.
+type tarpReceiptIdentity struct {
+	lineage uint64
+	cut     tarpReceiptCut
+}
+
+func validateTarpRetiredReceiptState(policy mutationreceipt.Config, retired mutationreceipt.RetiredCatalogSnapshot) error {
+	config, _, err := retiredCatalogConfig(policy, retired.ClockHighWaterMillis)
+	if err != nil {
+		return err
+	}
+	return mutationreceipt.ValidateCanonicalRetiredCatalogSnapshot(config, retired)
+}
+
+func certifiedTarpReceiptIdentity(view *graphstore.ReadView, cut tarpReceiptCut, runtime *receiptServingRuntime, highWater int64) (tarpReceiptIdentity, error) {
+	if !cut.matchesPublished(runtime) || cut.highWater != highWater {
+		return tarpReceiptIdentity{}, errors.New("Tarp retired receipt state does not match the certified cut")
+	}
+	return tarpReceiptIdentity{lineage: view.Lineage(), cut: cut}, nil
+}
+
+// captureRetiredReceiptState detaches one validated retired input for whole-state
+// export or baseline union. The serving runtime does not retain that input.
+func (r *tarpRelay) captureRetiredReceiptState(ctx context.Context, runtime *receiptServingRuntime, highWater int64) (retired mutationreceipt.RetiredCatalogSnapshot, identity tarpReceiptIdentity, err error) {
+	err = r.db.WithReadView(func(view *graphstore.ReadView) error {
+		table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, runtime.policy)
+		if err != nil {
+			return err
+		}
+		identity, err = certifiedTarpReceiptIdentity(view, table.cut, runtime, highWater)
+		if err != nil {
+			return err
+		}
+		_, retired, err = table.capture(ctx, false)
+		if err != nil {
+			return err
+		}
+		return validateTarpRetiredReceiptState(runtime.policy, retired)
+	})
+	return retired, identity, err
+}
+
+func (r *tarpRelay) receiptIdentity(runtime *receiptServingRuntime, highWater int64) (identity tarpReceiptIdentity, err error) {
+	err = r.db.WithReadView(func(view *graphstore.ReadView) error {
+		cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		identity, err = certifiedTarpReceiptIdentity(view, cut, runtime, highWater)
+		return err
+	})
+	return identity, err
 }
 
 func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.SnapshotHeader, footer *pb.SnapshotFooter, origins []OriginState) error {

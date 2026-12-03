@@ -395,23 +395,30 @@ func mustRetiredCatalogSnapshot(
 	}, id
 }
 
-func mustReplaceRetiredCatalog(
-	t testing.TB,
-	slot *retiredReceiptCatalogSlot,
-	policy mutationreceipt.Config,
-	highWaterMillis int64,
-	state mutationreceipt.RetiredCatalogSnapshot,
-) {
+func mustReadDurableRetiredState(t *testing.T, runtime *ServingRuntime) mutationreceipt.RetiredCatalogSnapshot {
 	t.Helper()
-	_, revision, err := slot.snapshot(policy, highWaterMillis)
+	var state mutationreceipt.RetiredCatalogSnapshot
+	err := runtime.Executor().withExclusiveCommittedView(func() error {
+		highWater := runtime.receipt.store.Stats().HighWaterMillis
+		var err error
+		state, _, err = runtime.tarp.captureRetiredReceiptState(t.Context(), runtime.receipt, highWater)
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage, err := slot.beginReplace(policy, revision, highWaterMillis, state)
+	return state
+}
+
+func newEmptyRetiredCatalogSnapshot(
+	policy mutationreceipt.Config,
+	activeHighWaterMillis int64,
+) (mutationreceipt.RetiredCatalogSnapshot, error) {
+	slot, err := newEmptyRetiredReceiptCatalogSlot(policy, activeHighWaterMillis)
 	if err != nil {
-		t.Fatal(err)
+		return mutationreceipt.RetiredCatalogSnapshot{}, err
 	}
-	stage.Commit()
+	return slot.snapshot(policy, activeHighWaterMillis)
 }
 
 func graphMutationCommittedFixture(t *testing.T) (*ServingRuntime, *Executor, *graphMutationEnvelope) {

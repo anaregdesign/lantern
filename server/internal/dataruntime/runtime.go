@@ -45,7 +45,9 @@ type ServingRuntime struct {
 type certifiedReplicationFrames struct{ maxBytes int }
 
 type receiptLedger struct {
-	store   *mutationreceipt.Store
+	store *mutationreceipt.Store
+	// The detached, standalone executor may bind a memory catalog. Certified
+	// Tarp runtimes borrow retired evidence from the selected generation.
 	retired *retiredReceiptCatalogSlot
 }
 

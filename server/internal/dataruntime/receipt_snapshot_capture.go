@@ -108,12 +108,16 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 	if err := ctx.Err(); err != nil {
 		return ReceiptWholeStateCapture{}, rpcwire.ContextError(err)
 	}
-	if c == nil || c.owner == nil || c.owner.service == nil || c.owner.cache == nil || c.owner.store == nil || c.owner.retired == nil {
-		return ReceiptWholeStateCapture{}, errors.New("receipt whole-state capture requires a staged service, Store, and retired catalog")
+	if c == nil || c.owner == nil || c.owner.service == nil || c.owner.cache == nil || c.owner.store == nil {
+		return ReceiptWholeStateCapture{}, errors.New("receipt whole-state capture requires a staged service and Store")
 	}
 	s := c.owner.service
 	if s.runtime != nil && s.runtime.closed.Load() {
 		return ReceiptWholeStateCapture{}, errors.New("receipt snapshot requires a live executor")
+	}
+	durable := s.runtime != nil && s.runtime.tarp != nil
+	if durable && (s.runtime.receipt == nil || s.runtime.receipt.receiptLedger != c.owner.receiptLedger) {
+		return ReceiptWholeStateCapture{}, errors.New("receipt snapshot requires its certified Tarp ledger")
 	}
 	cache, ok := s.cache.(*graphcache.GraphCache[string, *pb.Vertex])
 	if s.log == nil || s.clock == nil || s.origins == nil || !ok || cache != c.owner.cache {
@@ -143,10 +147,16 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 		if captureErr != nil {
 			return captureErr
 		}
-		if captureErr = c.owner.retired.initializeIfNeeded(policy, receipts.ClockHighWaterMillis); captureErr != nil {
-			return captureErr
+		if durable {
+			retired, _, captureErr = s.runtime.tarp.captureRetiredReceiptState(
+				ctx, s.runtime.receipt, receipts.ClockHighWaterMillis,
+			)
+		} else {
+			if captureErr = c.owner.retired.initializeIfNeeded(policy, receipts.ClockHighWaterMillis); captureErr != nil {
+				return captureErr
+			}
+			retired, captureErr = c.owner.retired.snapshot(policy, receipts.ClockHighWaterMillis)
 		}
-		retired, _, captureErr = c.owner.retired.snapshot(policy, receipts.ClockHighWaterMillis)
 		if captureErr != nil {
 			return captureErr
 		}
