@@ -138,18 +138,50 @@ func (s *snapshotStageObservedStream) Receive() bool {
 }
 
 type snapshotStageCancelApplier struct {
-	started func() bool
+	started        func() bool
+	edgeFloorsOnly bool
 	*snapshotLifecycleMutationApplier
 	cancel context.CancelFunc
 }
 
 func (a *snapshotStageCancelApplier) BeginSnapshotInstallChecked(ctx context.Context, check func() error) (func(bool) error, error) {
 	a.started = SnapshotReplayStarted(ctx)
+	a.edgeFloorsOnly = SnapshotReplayEdgeFloorsOnly(ctx)
 	finish, err := a.snapshotLifecycleMutationApplier.BeginSnapshotInstallChecked(ctx, check)
 	if err == nil && a.cancel != nil {
 		a.cancel()
 	}
 	return finish, err
+}
+
+func TestGraphSnapshotStagingAdmitsOnlyEdgeFloorsToScopedReplay(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		name := "edge_floor"
+		if mixed {
+			name = "mixed"
+		}
+		t.Run(name, func(t *testing.T) {
+			original := graphInstallerLifecycleFrames()
+			footer := original[len(original)-1].GetFooter()
+			footer.EdgeCausalBarrierCount = 1
+			floor := &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{
+				EdgeCausalBarrier: &pb.SnapshotEdgeCausalBarrier{Tail: "tail", Head: "head", Hlc: original[0].GetHeader().GetCutoffHlc()},
+			}}
+			frames := []*pb.SnapshotResponse{original[0], floor}
+			if mixed {
+				frames = append(frames, original[1])
+			} else {
+				footer.VertexCount = 0
+			}
+			frames = append(frames, original[len(original)-1])
+			var events []string
+			apply := &snapshotStageCancelApplier{snapshotLifecycleMutationApplier: &snapshotLifecycleMutationApplier{events: &events}}
+			installer := testGraphOnlySnapshotInstaller(t, apply, &snapshotLifecycleGraph{events: &events})
+			if _, err := installSnapshot(t.Context(), installer, &snapshotSliceStream{frames: frames}); err != nil || apply.edgeFloorsOnly == mixed {
+				t.Fatalf("sealed replay scope = %t, mixed = %t, err = %v", apply.edgeFloorsOnly, mixed, err)
+			}
+		})
+	}
 }
 
 type snapshotStageCancelGraph struct {

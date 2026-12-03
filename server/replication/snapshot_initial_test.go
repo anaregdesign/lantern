@@ -13,6 +13,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -186,15 +187,22 @@ func TestInitialGraphSnapshotRejectsInvalidMidFrameReset(t *testing.T) {
 }
 
 func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
-	for _, mode := range []string{"decline", "legacy wire", "earlier key", "duplicate key", "empty key", "vertex tombstone with edge", "unordered vertex tombstone", "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier", "unordered edge barrier", "duplicate edge barrier", "derived aggregate", "finite derived aggregate", "stamped derived aggregate", "failed EOF"} {
+	for _, mode := range []string{"decline", "legacy wire", "unordered namespaced Vertex decline", "earlier key", "duplicate key", "empty key", "vertex tombstone with edge", "unordered vertex tombstone", "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier", "unordered edge barrier", "duplicate edge barrier", "derived aggregate", "finite derived aggregate", "stamped derived aggregate", "failed EOF"} {
 		t.Run(mode, func(t *testing.T) {
 			frames := graphInstallerLifecycleFrames()
 			var terminal error
 			switch mode {
 			case "legacy wire":
 				frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
-			case "earlier key", "duplicate key", "empty key":
-				key := map[string]string{"earlier key": "a", "duplicate key": "installed", "empty key": ""}[mode]
+			case "earlier key", "duplicate key", "empty key", "unordered namespaced Vertex decline":
+				key := map[string]string{
+					"earlier key": "a", "duplicate key": "installed", "empty key": "",
+					"unordered namespaced Vertex decline": "data:a",
+				}[mode]
+				if mode == "unordered namespaced Vertex decline" {
+					frames[0].GetHeader().NamespaceFormat = keyspace.Version
+					frames[1].GetVertex().GetVertex().Key = "data:installed"
+				}
 				frames[2].GetFooter().VertexCount++
 				frames = append(frames[:2:2], &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Vertex{
 					Vertex: &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: key}},
@@ -265,6 +273,9 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 			targetCalls := 0
 			target := initialGraphSnapshotTestTarget(func(_ context.Context, source *InitialGraphSnapshotSource) (bool, error, error) {
 				targetCalls++
+				if mode == "unordered namespaced Vertex decline" && (!source.RequiresWireOrderMerge() || !source.SupportsSeededMerge()) {
+					t.Fatal("sealed namespaced Vertex image lacked a seeded wire-order source")
+				}
 				if mode == "vertex tombstone with edge" && (!source.SupportsSeededMerge() || source.ProtectedEdges()) {
 					t.Fatal("ordinary Edge with an ordered Vertex D4 did not qualify for seeded replay")
 				}
@@ -294,7 +305,7 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 				return
 			}
 			wantCalls := 0
-			if mode == "decline" || mode == "vertex tombstone with edge" || mode == "derived aggregate" {
+			if mode == "decline" || mode == "unordered namespaced Vertex decline" || mode == "vertex tombstone with edge" || mode == "derived aggregate" {
 				wantCalls = 1
 			}
 			if err != nil || targetCalls != wantCalls || !slices.Equal(apply.finishes, []bool{true}) ||

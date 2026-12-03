@@ -3,8 +3,10 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
 )
@@ -25,36 +27,79 @@ func (r omittedEdgeRead[S]) close() error {
 	return nil
 }
 
-// pinOmittedEdgeEndpointsLocked checks only missing slots of applied
-// buckets. The graph lock holds their structure while the cut is borrowed.
-// Resolve incidences here before taking any weight locks.
+// Pin any omitted Edge headers and endpoint slots before the weight locks.
+// The graph lock holds their structure while the current cut is borrowed.
 func (c *GraphCache[S, T]) pinOmittedEdgeEndpointsLocked(buckets []edgeReadBucket[S]) omittedEdgeRead[S] {
 	store := c.storage
 	if !store.readsOmittedVertexSlots() || !store.topologyRequired || store.expectedGeneration != 0 ||
-		store.recoveryExpired || store.hasDetachedReset.Load() || c.StorageError() != nil {
+		store.recoveryExpired || c.StorageError() != nil {
 		return omittedEdgeRead[S]{}
 	}
 	var read omittedEdgeRead[S]
-	for _, bucket := range buckets {
+	open := func() bool {
+		if read.view != nil {
+			return true
+		}
+		read.incidence = &store.pendingProtectedIncidence
+		read.incidence.mu.RLock()
+		var err error
+		read.view, err = store.read()
+		if err != nil {
+			_ = store.fence(err)
+			return false
+		}
+		read.endpoints = make(omittedEdgeEndpoints[S])
+		return true
+	}
+	ctx := context.Background()
+	var checkedFloors bool
+	for i := range buckets {
+		bucket := &buckets[i]
 		if bucket.weight == nil {
+			if !c.usesSettledUnprojectedEdgeHeadersLocked() {
+				continue
+			}
+			if !open() {
+				return read
+			}
+			if !checkedFloors {
+				acknowledged := store.edgeFloors.Load()
+				witness, err := read.view.EdgeTombstoneWitness(ctx)
+				if err != nil {
+					_ = store.fence(err)
+					return read
+				}
+				if acknowledged == nil || witness != acknowledged.witness {
+					continue // The writer still owns its unacknowledged cut.
+				}
+				census, err := read.view.EdgeFloorCensus(ctx)
+				if err != nil || census != acknowledged.census {
+					if err == nil {
+						err = fmt.Errorf("%w: settled Edge read differs from its floor census", graphstore.ErrInvalidRow)
+					}
+					_ = store.fence(err)
+					return read
+				}
+				checkedFloors = true
+			}
+			header, found, err := c.readSettledEdgeHeaderWithIncidenceLocked(ctx, read.view, bucket.key)
+			if err != nil && !errors.Is(err, errStoredEdgeAddNeedsOwner) && !errors.Is(err, graphstore.ErrGenerationChanged) {
+				_ = store.fence(err)
+				return read
+			}
+			bucket.storedHeader, bucket.hasStoredHeader = header, found && err == nil
+			continue
+		}
+		if store.hasDetachedReset.Load() {
 			continue
 		}
 		for _, key := range [...]S{bucket.key.Tail, bucket.key.Head} {
 			if _, checked := read.endpoints[key]; checked || c.appliedVertexSlotLocked(key).kind != appliedVertexMissing {
 				continue
 			}
-			if read.view == nil {
-				read.incidence = &store.pendingProtectedIncidence
-				read.incidence.mu.RLock()
-				var err error
-				read.view, err = store.read()
-				if err != nil {
-					_ = store.fence(err)
-					return read
-				}
-				read.endpoints = make(omittedEdgeEndpoints[S])
+			if !open() {
+				return read
 			}
-			ctx := context.Background()
 			pending := c.capturePendingEndpointHeadersLocked(key)
 			row, present, err := c.readOmittedVertexOnCutLocked(ctx, read.view, key, nil, true, pending, false)
 			// An Edge read can see a graph-first topology edit before its WAL.
@@ -70,6 +115,43 @@ func (c *GraphCache[S, T]) pinOmittedEdgeEndpointsLocked(buckets []edgeReadBucke
 		}
 	}
 	return read
+}
+
+func (c *GraphCache[S, T]) settledEdgeDetailOnCutLocked(cut *graphstore.ReadView, key EdgeKey[S], header graphstore.Edge, now time.Time) EdgeDetail {
+	if c.StorageError() != nil {
+		return EdgeDetail{}
+	}
+	store := c.storage
+	for _, endpoint := range [...]S{key.Tail, key.Head} {
+		slot := c.appliedVertexSlotLocked(endpoint)
+		switch slot.kind {
+		case appliedVertexOwnedAbsence:
+			return EdgeDetail{}
+		case appliedVertexWarm:
+			if !cache.IsLiveAt(slot.expiration, now) {
+				return EdgeDetail{}
+			}
+		default:
+			live, err := store.rows.HasVertexAt(cut.Rows(), endpoint, now)
+			if err != nil {
+				_ = store.fence(err)
+				return EdgeDetail{}
+			}
+			if !live {
+				return EdgeDetail{}
+			}
+		}
+	}
+	entry := graphstore.EdgeEntry[S]{Key: graphstore.EdgeKey[S](key), Edge: header}
+	summary, err := store.rows.LiveSourceSummary(context.Background(), cut.Rows(), entry, now, true)
+	if err != nil {
+		_ = store.fence(err)
+		return EdgeDetail{}
+	}
+	if summary.Weight == 0 {
+		return EdgeDetail{}
+	}
+	return EdgeDetail{Weight: summary.Weight, Expiration: summary.Expiration(), Found: true}
 }
 
 // The caller holds the weight lock and the checked endpoint pin. Resident

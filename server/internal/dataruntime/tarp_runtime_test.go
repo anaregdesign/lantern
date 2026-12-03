@@ -1,13 +1,16 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +21,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -136,12 +140,133 @@ func TestTarpRuntimeRestoresLocalGraphAndRetainedRelay(t *testing.T) {
 	}
 }
 
+func TestTarpNamespacedGraphOnlyStartupRejectsWrongTopologyWithMatchingTotals(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	open := func(db *graphstore.DB) (*ServingRuntime, error) {
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+		if err != nil {
+			return nil, err
+		}
+		return NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, keyspace.Version)
+	}
+	fresh, err := graphstore.Open(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fresh.Close() })
+	seed, err := open(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = seed.Close() })
+	origin := hlc.NodeID{2}
+	edge := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+	id := graphcache.ContribID{1}
+	if err := seed.Executor().ApplyMutation(ctx, &pb.Mutation{
+		NamespaceFormat: keyspace.Version,
+		Origin:          origin[:],
+		Seq:             1,
+		Hlc:             newHLC(time.Now().UnixNano(), origin),
+		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: edge.Tail, Head: edge.Head, Weight: 5}, ContribId: id[:],
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := graphstore.OpenExisting(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	want := graphstore.TopologyStats{NonemptyTails: 1, Edges: 1}
+	if got, err := old.Rows().VerifyTopology(ctx); err != nil || got != want {
+		t.Fatalf("original durable topology = %+v/%v, want %+v", got, err, want)
+	}
+	for _, key := range []string{edge.Tail, edge.Head} {
+		if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || found {
+			t.Fatalf("protected replay unexpectedly created endpoint %q: %t/%v", key, found, err)
+		}
+	}
+	// Bypass the derived-row writer to corrupt the dangling endpoint degrees.
+	// Both replacement values are valid encodings. The Edge totals stay exact.
+	encodedOutgoing := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, 0), 1)
+	encodedIncoming := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, 1), 0)
+	var outgoingKey, incomingKey []byte
+	for row, err := range old.Rows().Records(ctx) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.Key[0] != 'G' {
+			continue
+		}
+		switch {
+		case bytes.Equal(row.Value, encodedOutgoing):
+			if outgoingKey != nil {
+				t.Fatal("ambiguous outgoing degree fixture")
+			}
+			outgoingKey = bytes.Clone(row.Key)
+		case bytes.Equal(row.Value, encodedIncoming):
+			if incomingKey != nil {
+				t.Fatal("ambiguous incoming degree fixture")
+			}
+			incomingKey = bytes.Clone(row.Key)
+		}
+	}
+	if outgoingKey == nil || incomingKey == nil {
+		t.Fatal("fixture did not persist both endpoint degrees")
+	}
+	if err := db.Update(func(_ uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+		w.Put(outgoingKey, encodedIncoming)
+		w.Put(incomingKey, encodedOutgoing)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revision := db.CommittedRevision()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		stats, certified, err := rows.GetTopologyStats(view.Snapshot, view.Generation)
+		if err != nil || !certified || stats != want {
+			t.Fatalf("corruption changed totals: %+v/%t/%v", stats, certified, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := open(db)
+	if runtime != nil {
+		t.Cleanup(func() { _ = runtime.Close() })
+	}
+	if runtime != nil || !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "topology degree") {
+		t.Fatalf("startup accepted wrong endpoint degrees: %v/%v", runtime, err)
+	}
+	if got, err := old.Rows().VerifyTopology(ctx); err != nil || got != want || db.CommittedRevision() != revision {
+		t.Fatalf("failed startup changed the old pin or revision: %+v/%v, revision=%d/%d", got, err, db.CommittedRevision(), revision)
+	}
+}
+
 func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 	for _, tc := range []struct {
 		name, mismatch string
 		seq            uint64
+		substitute     bool
 	}{
 		{name: "missing terminal Origin", mismatch: "terminal origin is missing"},
+		{name: "different terminal Origin with the same count", substitute: true, mismatch: "terminal origin is missing"},
 		{name: "Origin before retained suffix", seq: 1, mismatch: "terminal sequence differs"},
 		{name: "Origin after retained suffix", seq: 3, mismatch: "terminal sequence differs"},
 		{name: "different HLC at the same sequence", seq: 2, mismatch: "terminal HLC differs"},
@@ -161,7 +286,13 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 					return err
 				}
 				key := tarpOriginKey(gen, node)
-				if tc.seq == 0 {
+				if tc.substitute {
+					other := hlc.NodeID{2}
+					raw := encodeTarpOrigin(2, hlc.Timestamp{WallNs: 1, NodeID: other})
+					batch.Delete(key)
+					batch.Put(tarpOriginKey(gen, other), raw)
+					cut.originProof = tarpOriginLeaf(other, raw)
+				} else if tc.seq == 0 {
 					batch.Delete(key)
 					cut.origins = 0
 					cut.originProof = tarpOriginProofRef{}
@@ -189,6 +320,55 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 				t.Fatalf("reopen error = %v, want retained-WAL mismatch %q", err, tc.mismatch)
 			}
 		})
+	}
+}
+
+func TestTarpResumeCombinesTrimmedAndSnapshotOrigins(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	runtime, executor := openTarpTestRuntime(t, dir, 8)
+	snapshotOnly := hlc.NodeID{2}
+	finish, err := executor.BeginSnapshotInstallChecked(ctx, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	marks := map[string]uint64{hex.EncodeToString(snapshotOnly[:]): 7}
+	if err := executor.ApplySnapshotWatermarks(marks, hlc.Timestamp{WallNs: 10, NodeID: snapshotOnly}); err != nil {
+		t.Fatal(err)
+	}
+	if err := finish(true); err != nil {
+		t.Fatal(err)
+	}
+	peer := hlc.NodeID{3}
+	for seq := uint64(1); seq <= 2; seq++ {
+		m := &pb.Mutation{
+			Origin: peer[:], Seq: seq, Hlc: &pb.HLCTimestamp{WallNs: int64(seq) + 20, NodeId: peer[:]},
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "peer"}}}},
+		}
+		if err := executor.ApplyMutation(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "local"}}); err != nil {
+		t.Fatal(err)
+	}
+	want := executor.OriginStates()
+	if len(want) != 3 || runtime.log.Len() != 3 {
+		t.Fatalf("fixture Origins = %v, relay = %d", want, runtime.log.Len())
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, executor := openTarpTestRuntime(t, dir, 1)
+	if got := executor.OriginStates(); !slices.Equal(got, want) {
+		t.Fatalf("reopened recovery Origins = %+v, want %+v", got, want)
+	}
+	if reopened.log.Len() != 1 {
+		t.Fatalf("reopen did not shrink the relay to one retained entry: %d", reopened.log.Len())
+	}
+	for _, row := range want {
+		if got, err := executor.CommittedOriginSequence(ctx, row.Origin); err != nil || got != row.LastSeq {
+			t.Fatalf("certified reopened Origin %x = %d/%v, want %d", row.Origin, got, err, row.LastSeq)
+		}
 	}
 }
 

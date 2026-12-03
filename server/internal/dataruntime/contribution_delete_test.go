@@ -260,6 +260,164 @@ func TestStoredEdgeDeleteRollsBackAndRetriesThroughThePublicAndPeerPaths(t *test
 	}
 }
 
+func TestFloorFreeExactEdgeDeleteFromDurableTopology(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		peer  bool
+		dirty bool
+	}{
+		{name: "public"},
+		{name: "peer", peer: true},
+		{name: "public with unrelated retained WAL", dirty: true},
+		{name: "peer with unrelated retained WAL", peer: true, dirty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt, executor := openNamespacedStoredPrefixRuntime(t, dir)
+			executor.WithTombstoneTTL(time.Hour)
+			tombstoned := &pb.EdgeKey{Tail: "tail", Head: "tombstoned"}
+			barrier := &pb.EdgeKey{Tail: "tail", Head: "barrier"}
+			if _, err := executor.Public().DeleteEdge(ctx, &pb.DeleteEdgeRequest{Tail: tombstoned.GetTail(), Head: tombstoned.GetHead()}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := executor.Public().AddEdge(ctx, &pb.AddEdgeRequest{
+				Edge: &pb.Edge{Tail: tombstoned.GetTail(), Head: tombstoned.GetHead(), Weight: 2},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := executor.Public().PutEdge(ctx, &pb.PutEdgeRequest{
+				Edge: &pb.Edge{Tail: barrier.GetTail(), Head: barrier.GetHead(), Weight: 3, Expiration: timestamppb.New(time.Now().Add(-time.Minute))},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := executor.Public().AddEdge(ctx, &pb.AddEdgeRequest{
+				Edge: &pb.Edge{Tail: barrier.GetTail(), Head: barrier.GetHead(), Weight: 3},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt, executor = openNamespacedStoredPrefixRuntime(t, dir)
+			if !rt.graph.UsesSettledUnprojectedEdgeHeaders() {
+				t.Fatal("normalized reopen did not elect durable Edge topology")
+			}
+			executor.WithTombstoneTTL(0)
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			tombstonedKey := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:tombstoned"}
+			barrierKey := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:barrier"}
+			d4, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), tombstonedKey)
+			if err != nil || d4.Tombstone.HLC == (hlc.Timestamp{}) {
+				t.Fatalf("fixture D4 = %+v/%v", d4, err)
+			}
+			d3, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), barrierKey)
+			if err != nil || d3.Barrier == (hlc.Timestamp{}) {
+				t.Fatalf("fixture D3 = %+v/%v", d3, err)
+			}
+			check := func(view *graphstore.ReadView, present bool) {
+				t.Helper()
+				for key, want := range map[graphstore.EdgeKey[string]]graphstore.EdgeCausalFloors{tombstonedKey: d4, barrierKey: d3} {
+					if !present {
+						want.Barrier = hlc.Timestamp{}
+					}
+					got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key)
+					if err != nil || got.Barrier != want.Barrier || got.Tombstone.HLC != want.Tombstone.HLC ||
+						!got.Tombstone.Expiration.Equal(want.Tombstone.Expiration) {
+						t.Fatalf("floor-free Edge Delete for %v = %+v/%v, want %+v", key, got, err, want)
+					}
+					if present {
+						if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || !found {
+							t.Fatalf("original Edge %v = %t/%v", key, found, err)
+						}
+					} else if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			original := rt.tarp.stage
+			t.Cleanup(func() { rt.tarp.stage = original })
+			refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("injected WAL refusal")}
+			unrelated := hlc.NodeID{13}
+			pending := &pb.Mutation{
+				NamespaceFormat: keyspace.Version, Origin: unrelated[:], Seq: 1,
+				Hlc: newHLC(rt.clock.Now().WallNs, unrelated),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{
+					Edge: &pb.Edge{Tail: "data:unrelated", Head: "data:unrelated", Weight: 7},
+				}}},
+			}
+			if tc.dirty {
+				rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+					return refused
+				}
+				if err := executor.ApplyMutation(ctx, pending); !errors.Is(err, refused) || executor.LocalSeq(unrelated) != 0 {
+					t.Fatalf("unrelated peer WAL = %v, frontier %d", err, executor.LocalSeq(unrelated))
+				}
+			}
+			origin := rt.NodeID()
+			request := &pb.DeleteEdgesRequest{Edges: []*pb.EdgeKey{tombstoned, barrier, tombstoned}}
+			apply := func() error {
+				response, err := executor.Public().DeleteEdges(ctx, request)
+				if err == nil && (response.GetDeleted() != 2 || !slices.Equal(response.GetExisted(), []bool{true, true, false})) {
+					t.Fatalf("floor-free Delete outcomes = %+v", response)
+				}
+				return err
+			}
+			if tc.peer {
+				origin = hlc.NodeID{14}
+				mutation := &pb.Mutation{
+					NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1,
+					Hlc: newHLC(rt.clock.Now().WallNs, origin),
+					Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{DeleteEdges: &pb.DeleteEdgesRequest{
+						Edges: []*pb.EdgeKey{
+							{Tail: tombstonedKey.Tail, Head: tombstonedKey.Head},
+							{Tail: barrierKey.Tail, Head: barrierKey.Head},
+							{Tail: tombstonedKey.Tail, Head: tombstonedKey.Head},
+						},
+					}}},
+				}
+				apply = func() error { return executor.ApplyMutation(ctx, mutation) }
+			}
+			seq := executor.LocalSeq(origin)
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if _, ok := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); !ok {
+					t.Fatalf("floor-free Edge Delete used writer %T", writer)
+				}
+				if err := original(ctx, gen, snap, w, keys, writer); err != nil {
+					return err
+				}
+				return refused
+			}
+			if err := apply(); !errors.Is(err, refused) || executor.LocalSeq(origin) != seq {
+				t.Fatalf("rejected Edge Delete = %v, frontier %d/%d", err, executor.LocalSeq(origin), seq)
+			}
+			rt.tarp.stage = original
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, true); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := apply(); err != nil || executor.LocalSeq(origin) != seq+1 || executor.LocalSeq(unrelated) != 0 {
+				t.Fatalf("retried Edge Delete = %v, frontiers %d/%d", err, executor.LocalSeq(origin), executor.LocalSeq(unrelated))
+			}
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, false); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			check(old, true)
+			if tc.dirty {
+				if err := executor.ApplyMutation(ctx, pending); err != nil || executor.LocalSeq(unrelated) != 1 {
+					t.Fatalf("original unrelated WAL retry = %v, frontier %d", err, executor.LocalSeq(unrelated))
+				}
+			}
+		})
+	}
+}
+
 func TestDirtyLocalContributionDeleteDoesNotPublishPendingPeerSource(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	runtime, executor := newStagedGraphFirstVertexRuntime(t, dir)
@@ -320,6 +478,100 @@ func TestDirtyLocalContributionDeleteDoesNotPublishPendingPeerSource(t *testing.
 	assertStoredContributionWeight(t, runtime, 7)
 	if executor.LocalSeq(peer) != 1 || executor.LocalSeq(local) != before+1 {
 		t.Fatalf("reopened frontiers %d/%d", executor.LocalSeq(peer), executor.LocalSeq(local))
+	}
+}
+
+func TestDisjointContributionDeleteStageKeepsUnrelatedGraphOwner(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	executor.WithTombstoneTTL(time.Hour)
+	target := seedStoredContributionDelete(t, executor)
+	add := func(id graphcache.ContribID, weight float32) *pb.AddEdgeRequest {
+		return &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "other-tail", Head: "other-head", Weight: weight}, ContribId: id[:]}
+	}
+	if _, err := executor.AddEdge(ctx, add(graphcache.ContribID{1}, 7)); err != nil {
+		t.Fatal(err)
+	}
+	peer := hlc.NodeID{0xa5}
+	mutation := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: newHLC(time.Now().UnixNano(), peer), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_AddEdge{AddEdge: add(graphcache.ContribID{2}, 9)},
+	}}
+	original := runtime.tarp.stage
+	refused := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("injected Add WAL rejection")}
+	runtime.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		return refused
+	}
+	err := executor.ApplyMutation(ctx, mutation)
+	runtime.tarp.stage = original
+	if !errors.Is(err, refused) || executor.LocalSeq(peer) != 0 {
+		t.Fatalf("peer Add did not retain a graph fault: %v", err)
+	}
+
+	request := &pb.DeleteEdgeContributionsRequest{Contributions: []*pb.EdgeContributionKey{target, target}}
+	op := &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContributions{DeleteEdgeContributions: request}}
+	keys, err := edgeContributionKeysFromWire(request.GetContributions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := runtime.NodeID()
+	before := executor.LocalSeq(local)
+	stagedDelete := func() ([]bool, int32, error) {
+		executor.replicationCutMu.Lock()
+		defer executor.replicationCutMu.Unlock()
+		if err := executor.prepareLocalMutationLocked(); err != nil {
+			return nil, 0, err
+		}
+		owner := executor.provedPeerGraphOwner(peer)
+		if owner == nil || executor.publicationFaultCount != 1 || !executor.canStageDisjointContributionDeleteLocked(keys) {
+			t.Fatal("complete disjoint peer fault did not qualify the stage")
+		}
+		if executor.canStageDisjointContributionDeleteLocked([]graphcache.EdgeContributionKey[string]{{Tail: "other-tail", Head: target.GetHead()}}) {
+			t.Fatal("shared endpoint qualified as disjoint")
+		}
+		delete(executor.pendingGraphOwners, peer)
+		incomplete := executor.canStageDisjointContributionDeleteLocked(keys)
+		executor.pendingGraphOwners[peer] = owner
+		if incomplete {
+			t.Fatal("missing exact fault owner fell back to the delivery queue")
+		}
+		if executor.storedContributionDeleteGraphLocked(keys) != nil {
+			t.Fatal("legacy full-resident runtime unexpectedly entered the dirty staging route")
+		}
+		stamp, expiration, err := executor.sampleDeleteStamp()
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := executor.preflightLocalGraphDeleteLocked(op, stamp, expiration); err != nil {
+			return nil, 0, err
+		}
+		return executor.commitLocalStoredDelete(ctx, runtime.graph, op, stamp, expiration)
+	}
+	rejected := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("injected C2 WAL rejection")}
+	restore := failStoredContributionDeleteStage(t, runtime, rejected)
+	if _, _, err := stagedDelete(); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("definite rejection from disjoint C2 stage = %v", err)
+	}
+	restore()
+	assertStoredContributionWeight(t, runtime, 5)
+	if executor.LocalSeq(local) != before || executor.publicationFaultCount != 1 || executor.pendingLocalMutation != nil {
+		t.Fatal("definite C2 refusal changed a publication frontier")
+	}
+	existed, deleted, err := stagedDelete()
+	if err != nil || deleted != 1 || !slices.Equal(existed, []bool{true, false}) {
+		t.Fatalf("disjoint stage = %v/%d/%v", existed, deleted, err)
+	}
+	if executor.LocalSeq(local) != before+1 || executor.LocalSeq(peer) != 0 || executor.publicationFaultCount != 1 {
+		t.Fatal("selected C2 changed the unrelated owner's frontier")
+	}
+	assertStoredContributionWeight(t, runtime, 3)
+	if err := executor.ApplyMutation(ctx, mutation); err != nil {
+		t.Fatal(err)
+	}
+	if executor.LocalSeq(peer) != 1 || executor.publicationFaultCount != 0 {
+		t.Fatal("original peer Add failed to repair")
+	}
+	if weight, found := runtime.graph.GetWeight("other-tail", "other-head"); !found || weight != 16 {
+		t.Fatalf("repaired peer Add weight = %v/%t", weight, found)
 	}
 }
 

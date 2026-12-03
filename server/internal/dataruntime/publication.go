@@ -324,7 +324,11 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 	}
 	if initial == nil && s.runtime != nil && s.runtime.tarp != nil {
-		if err := s.runtime.graph.BeginStorageGraphSnapshotReplay(ctx); err != nil {
+		beginReplay := s.runtime.graph.BeginStorageGraphSnapshotReplay
+		if replication.SnapshotReplayEdgeFloorsOnly(ctx) {
+			beginReplay = s.runtime.graph.BeginStorageGraphSnapshotFloorReplay
+		}
+		if err := beginReplay(ctx); err != nil {
 			gate.Unlock()
 			s.snapshotReadCutMu.Unlock()
 			s.snapshotInstallMu.Unlock()
@@ -451,11 +455,11 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			}
 			if prepared != nil {
 				if initial != nil && initial.supersedesAdds {
-					owners, covered := s.coveredSnapshotAddRepairs(ctx, func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp, prior originRow) bool {
+					owners, covered := s.coveredSnapshotAddRepairsOn(ctx, &prepared.origins.base, func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp, prior originRow) bool {
 						// An unpublished next sequence must be covered by an
-						// actual advance from the committed durable origin row.
+						// actual advance from this exact certified Origin cut.
 						advance, found := prepared.origins.advance(origin)
-						return found && advance.previous == prior && advance.seq >= seq &&
+						return found && advance > prior.seq && advance >= seq &&
 							prepared.watermarks != nil && !prepared.watermarks.stamp.Less(stamp)
 					})
 					if !covered || !maps.Equal(owners, initial.pendingAdds) ||
@@ -694,10 +698,13 @@ func (s *Executor) repairLocalOriginWrite(ctx context.Context, pending *pendingM
 	return nil
 }
 
-// publishLocalGraphMutationLocked runs after a successful local graph apply
+// publishLocalGraphPutLocked runs after a successful local graph apply
 // while the caller still holds replicationCutMu. A failed WAL append leaves
 // one owned, exact mutation for append-only repair and poisons CDC until then.
-func (s *Executor) publishLocalGraphPutLocked(op *pb.MutationOp, ts hlc.Timestamp, outcomes []graphcache.PutOutcome, effects graphcache.EdgePutStorageEffects[string]) error {
+func (s *Executor) publishLocalGraphPutLocked(
+	op *pb.MutationOp, ts hlc.Timestamp, outcomes []graphcache.PutOutcome,
+	effects graphcache.EdgePutStorageEffects[string], resets graphcache.StoredEdgeResetBatch[string, *pb.Vertex],
+) error {
 	mutation := s.newLocalMutationLocked(op, ts)
 	effect, err := newGraphPutEffectEnvelope(mutation, outcomes)
 	if err != nil {
@@ -705,6 +712,7 @@ func (s *Executor) publishLocalGraphPutLocked(op *pb.MutationOp, ts hlc.Timestam
 	}
 	effect.endpointRevivals = effects.EndpointRevivals
 	effect.edgeRemovals = effects.Removals
+	effect.ownedReset = resets
 	return s.publishLocalGraphEffectLocked(effect)
 }
 

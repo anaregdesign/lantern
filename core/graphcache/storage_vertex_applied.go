@@ -86,6 +86,22 @@ func (c *GraphCache[S, T]) readOmittedVertexOnCutLocked(ctx context.Context, cut
 			return graphstore.Vertex[[]byte]{}, false, fmt.Errorf("%w: omitted Vertex requires a retained descriptor", graphstore.ErrInvalidRow)
 		}
 	}
+	if c.usesSettledUnprojectedEdgeHeadersLocked() {
+		degree, err := c.storedEndpointIncidenceWithPendingLocked(ctx, cut, key, pending, normalizeSettledRetirements)
+		if err != nil {
+			return graphstore.Vertex[[]byte]{}, false, err
+		}
+		if degree == (graphstore.TopologyDegree{}) {
+			return vertex, true, nil
+		}
+		if !allowConnected || !meta.Expiration.IsZero() {
+			return graphstore.Vertex[[]byte]{}, false, fmt.Errorf("%w: ineligible omitted connected Vertex descriptor", graphstore.ErrInvalidRow)
+		}
+		if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, cut, key); err != nil {
+			return graphstore.Vertex[[]byte]{}, false, err
+		}
+		return vertex, true, nil
+	}
 	if c.canOmitVertexDescriptorLocked(key, meta.Expiration, c.storage.omitsFiniteIsolatedVertices) {
 		return vertex, true, nil
 	}
@@ -418,6 +434,9 @@ func (c *GraphCache[S, T]) storedEndpointIncidenceWithPendingLocked(ctx context.
 	if err != nil {
 		return graphstore.TopologyDegree{}, err
 	}
+	if c.usesSettledUnprojectedEdgeHeadersLocked() {
+		return c.settledEndpointIncidenceLocked(ctx, view, key, degree, normalizeSettledRetirements)
+	}
 	var applied graphstore.TopologyDegree
 	id, connected := c.dict.lookup(key)
 	if connected {
@@ -449,6 +468,38 @@ func (c *GraphCache[S, T]) storedEndpointIncidenceWithPendingLocked(ctx context.
 		return graphstore.TopologyDegree{}, errStoredEndpointIncidenceMismatch
 	}
 	return degree, nil
+}
+
+// The selected topology owns settled incidence. Only acknowledged physical
+// retirements can subtract edges outside the bounded pending WAL proof.
+func (c *GraphCache[S, T]) settledEndpointIncidenceLocked(ctx context.Context, view *graphstore.ReadView, key S, degree graphstore.TopologyDegree, normalize bool) (graphstore.TopologyDegree, error) {
+	store := c.storage
+	if view.Database() != store.db || view.Lineage() != store.settledEdgeHeaderLineage {
+		return graphstore.TopologyDegree{}, graphstore.ErrGenerationChanged
+	}
+	witness, err := view.EdgeTombstoneWitness(ctx)
+	if err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	if witness != c.appliedEdgeTombstoneWitness() {
+		return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
+	}
+	for edge := range store.pendingContributionDeletes {
+		if edge.Tail == key || edge.Head == key {
+			return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
+		}
+	}
+	retired, err := c.settledContributionRetirementIncidenceLocked(view, key)
+	if err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	if retired.In > degree.In || retired.Out > degree.Out {
+		return graphstore.TopologyDegree{}, errStoredEndpointIncidenceMismatch
+	}
+	if retired != (graphstore.TopologyDegree{}) && !normalize {
+		return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
+	}
+	return graphstore.TopologyDegree{In: degree.In - retired.In, Out: degree.Out - retired.Out}, nil
 }
 
 func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, keys []S) (_ map[S]storedVertexBefore, err error) {

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -82,15 +83,50 @@ func TestTarpGraphOriginUnionPreservesPinnedBaseAndReopens(t *testing.T) {
 			}
 			cutoffs = append(cutoffs, snapshotOriginCutoff{origin: hlc.NodeID(raw), seq: seq})
 		}
-		union, err := rt.tarp.stageGraphOriginUnion(ctx, target, newGraphSnapshotWatermarks(cutoffs, newStamp))
-		if err != nil || union.count != baseCount+1 || len(union.advances) != 2 {
+		watermarks := newGraphSnapshotWatermarks(cutoffs, newStamp)
+		union, err := rt.tarp.stageGraphOriginUnion(ctx, target, watermarks)
+		if err != nil || union.count != baseCount+1 {
 			t.Fatalf("bounded origin union = %+v, err=%v", union, err)
 		}
-		if a, ok := union.advance(advanceID); !ok || a.previous != (originRow{seq: 10, hlc: oldStamp}) || a.seq != 12 {
-			t.Fatalf("advance missing exact durable prior row: %+v", a)
+		if &union.cutoffs[0] != &watermarks.cutoffs[0] || len(slices.Collect(union.advances.indices())) != 2 {
+			t.Fatal("staging copied the cutoff vector or marked an unchanged Origin")
 		}
-		if a, ok := union.advance(insertID); !ok || a.previous != (originRow{}) || a.seq != 3 {
-			t.Fatalf("new origin carried an unexpected preimage: %+v", a)
+		cut := s.publishedOriginsOn(old)
+		if !union.base.matches(cut) {
+			t.Fatal("staging lost the exact certified predecessor cut")
+		}
+		if next, ok := union.advance(advanceID); !ok || next != 12 {
+			t.Fatalf("selected advance = %d/%t", next, ok)
+		}
+		if prior, err := cut.origin(ctx, advanceID); err != nil || prior != (originRow{seq: 10, hlc: oldStamp}) {
+			t.Fatalf("selected base preceding advance = %+v/%v", prior, err)
+		}
+		if next, ok := union.advance(insertID); !ok || next != 3 {
+			t.Fatalf("selected insertion = %d/%t", next, ok)
+		}
+		if prior, err := cut.origin(ctx, insertID); err != nil || prior != (originRow{}) {
+			t.Fatalf("selected base preceding insertion = %+v/%v", prior, err)
+		}
+		for _, id := range []hlc.NodeID{dominatedID, zeroID, rt.NodeID()} {
+			if next, ok := union.advance(id); ok || next != 0 {
+				t.Fatalf("non-advancing Origin %x = %d/%t", id, next, ok)
+			}
+		}
+		changed := *cut.acknowledged
+		changed.count++
+		cut.acknowledged = &changed
+		if union.base.matches(cut) {
+			t.Fatal("staging accepted a different acknowledged Origin witness")
+		}
+		target.Abort()
+		advanceSnapshotTestServiceRevision(t, rt.GraphStore())
+		drifted, err := s.pinPublishedOrigins(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer drifted.close()
+		if _, err := drifted.origin(ctx, advanceID); err != nil || union.base.matches(drifted) {
+			t.Fatalf("staging accepted an advanced revision of the same Origin rows: %v", err)
 		}
 	}()
 	s.origins.mu.Lock()

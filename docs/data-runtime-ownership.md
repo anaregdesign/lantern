@@ -70,7 +70,7 @@ Snapshot-read latch -> checked publication gate. Recheck original authority and
 context after waiting. Completion belongs to one admitted attempt; rejected or
 unverified finish never clears its fault.
 
-Graph-only Snapshot stages its origin union by merging the incoming cutoffs
+GraphOnly Snapshot stages its origin union by merging the incoming cutoffs
 with ordered origin rows from the reserved active Tarp cut. Two fixed-size
 row buffers bound its row workspace, and only actual frontier advances retain
 undo state. The serving origin tracker stages those advances before selector
@@ -92,7 +92,9 @@ use the current durable Origin cut in GraphOnly and Receipt-enabled mode
 when every pending fault has its original proof. Independent Origin commits
 remain visible to the recovery cursor. Recovery paths that must return the
 exact frontier while storage refuses reads still own the last published
-Origin projection. Charge that retained state separately.
+Origin projection. Startup checks the retained relay against the ordered
+durable Origins and turns its private verification map into that recovery
+projection. Charge the retained state separately.
 
 Public reads hold the shared Snapshot-read latch and compare fresh pointer
 certificates around detached captures, with three bounded attempts then the
@@ -123,7 +125,18 @@ write changes membership before its WAL commits, the original writer owns
 that change until acknowledgement. Dirty endpoint proofs apply the pending
 membership only when the borrowed view still contains its predecessor.
 Contribution retirement can keep a physical header under separate custody.
-Settled Edge headers and their adjacency still have resident descriptors.
+
+Fresh namespaced GraphOnly startup certifies an empty topology at its initial
+revision. Reopen and staged Snapshot verify the durable Edge headers,
+incoming rows, endpoint degrees and totals on the same cut. On reopen, each
+expiry chunk checks the prior cut and binds its exact successor before
+startup publishes the final topology. The
+GraphCache serves settled headers from that cut and tracks their occupancy
+with a scalar. An accepted writer that needs a temporary bucket transfers
+occupancy to the bucket. Acknowledgement returns a retained header to
+durable-only ownership. A terminal Delete removes the occupancy once.
+Cuts without the certified row indexes and detached images that lack a
+sealed replay proof can use the materialized projection.
 
 The namespaced GraphOnly provider keeps settled Edge D3 barriers and D4
 deadlines in Tarp after certifying Source order and the Edge floor census.
@@ -135,6 +148,10 @@ D3 on disk when its selected Graph and floor witness agree. This includes
 ordered snapshots that supersede an exact accepted Add with elapsed Sources.
 Unqualified detached images use the materialized compatibility projection.
 An equivalent repair check streams the ordered Sources for settled buckets.
+A signed replay containing only Edge D3 and D4 can use an entirely
+durable-only base. It keeps one attempt-owned base pin through refusal,
+streams untouched headers into the replacement and checks changed Source
+bytes against their accepted owner before selecting it.
 
 An exact pending Vertex absence is applied before a bounded Edge prefix scan
 selects its candidates. The original prefix Delete owns its accepted Edge keys
@@ -153,10 +170,7 @@ at its admitted deadline or when its admitted authority ends.
 
 Edge D3 export streams the ordered rows from the acknowledged cut. A bound
 generation export overlays only the original pending edits, each checked
-against its durable predecessor. A private Core reopen profile can certify
-D3 without a resident map. An unqualified input or a cut that requires
-startup normalization uses the materialized path. The provider continues to
-use the existing D3 startup path while the remaining writers migrate.
+against its durable predecessor.
 
 Settled GraphOnly expiry checks Edge headers, Source identities and incoming
 membership on the writer cut. It applies the verified terminal Edge and

@@ -217,19 +217,20 @@ func (r *storedEdgeReader[S, T]) values() ([]weightValue, error) {
 // append definitely failed. Other operations see those rows on top of the
 // same committed graph lineage until a successful publication makes them durable.
 type pendingStoredEdgeReader[S comparable, T any] struct {
-	base         *storedEdgeReader[S, T]
-	generation   uint64
-	lineage      uint64
-	revision     uint64
-	header       graphstore.Edge
-	appliedAt    time.Time
-	sources      []storedEdgeAppendSource
-	reset        *StoredEdgeResetOwner[S, T]
-	resetPending bool
-	pruneExpired bool
-	expiryOwner  *storedEdgeAddOwnership
-	created      bool
-	sharedHeader bool
+	base            *storedEdgeReader[S, T]
+	generation      uint64
+	lineage         uint64
+	revision        uint64
+	header          graphstore.Edge
+	appliedAt       time.Time
+	sources         []storedEdgeAppendSource
+	reset           *StoredEdgeResetOwner[S, T]
+	resetPending    bool
+	pruneExpired    bool
+	expiryOwner     *storedEdgeAddOwnership
+	created         bool
+	sharedHeader    bool
+	reelideAfterAck bool // The durable header originally had no resident bucket.
 }
 
 func (r *pendingStoredEdgeReader[S, T]) visitPinned(ctx context.Context, view *graphstore.ReadView, header graphstore.Edge, present bool, visit func(graphstore.SourceID, graphstore.Source) error) error {

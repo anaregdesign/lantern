@@ -10,6 +10,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -75,6 +76,73 @@ func TestCreateEdgesAtomicOutcomesAndValidation(t *testing.T) {
 	single, err := svc.CreateEdge(ctx, &pb.CreateEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "b", Weight: 3}})
 	if err != nil || single.GetOutcome() != want[0] {
 		t.Fatal(single, err)
+	}
+}
+
+func TestCreateEdgesGraphOnlyPublishesOriginalOutcomesAndKeepsOldPin(t *testing.T) {
+	ctx := t.Context()
+	runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+	service := runtime.Executor()
+	api := service.Public()
+	if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: "tail"}, {Key: "old"}, {Key: "new"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "old", Weight: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	result, err := api.CreateEdges(ctx, &pb.CreateEdgesRequest{Edges: []*pb.Edge{
+		{Tail: "tail", Head: "old", Weight: 2},
+		{Tail: "tail", Head: "new", Weight: 3},
+		{Tail: "tail", Head: "new", Weight: 4},
+		{Tail: "tail", Head: "missing", Weight: 5},
+	}})
+	want := []pb.CreateEdgeOutcome{
+		pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_EDGE_EXISTS,
+		pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE,
+		pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_EDGE_EXISTS,
+		pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_ENDPOINT_NOT_LIVE,
+	}
+	if err != nil || !reflect.DeepEqual(result.GetOutcomes(), want) {
+		t.Fatalf("GraphOnly Create = %v/%v", result, err)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:new"}
+	if _, present, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || present {
+		t.Fatalf("old pin acquired the new Edge = %t/%v", present, err)
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		source, present, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{})
+		if err != nil || !present || source.Weight != 3 || source.HLC.NodeID != runtime.NodeID() {
+			t.Fatalf("selected Create Source = %+v/%t/%v", source, present, err)
+		}
+		return view.Rows().VerifyGraphMetadata(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seq := service.LocalSeq(runtime.NodeID())
+	var durable bool
+	if err := service.log.VisitRetained(func(entry mutationlog.Entry) error {
+		if entry.Seq != seq {
+			return nil
+		}
+		create, ok := entry.Op.(*edgeCreateEnvelope)
+		if !ok || !reflect.DeepEqual(create.receiptFreeOutcomes, want) {
+			t.Fatalf("original Create outcomes were changed in the retained WAL: %+v", entry.Op)
+		}
+		durable = true
+		return nil
+	}); err != nil || !durable {
+		t.Fatalf("Create did not publish its original WAL outcome = %t/%v", durable, err)
 	}
 }
 

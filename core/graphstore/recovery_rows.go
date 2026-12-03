@@ -2,6 +2,7 @@ package graphstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"strings"
@@ -157,6 +158,16 @@ func (r RecoveryRows[K, V]) GetVertexMetadata(key K) (VertexMetadata, bool, erro
 	return r.rows.GetVertexMetadata(r.cut.snapshot, r.cut.generation, key)
 }
 
+// GetTopologyStats reads the topology census on this recovery cut.
+func (r RecoveryRows[K, V]) GetTopologyStats() (TopologyStats, bool, error) {
+	return r.rows.GetTopologyStats(r.cut.snapshot, r.cut.generation)
+}
+
+// GetTopologyDegree reads endpoint incidence on this recovery cut.
+func (r RecoveryRows[K, V]) GetTopologyDegree(key K) (TopologyDegree, error) {
+	return r.rows.GetTopologyDegree(r.cut.snapshot, r.cut.generation, key)
+}
+
 // ExpiredVertices streams elapsed Vertex metadata from a verified cut.
 // Replacing a payload does not require reading or decoding its prior value.
 func (r RecoveryRows[K, V]) ExpiredVertices(ctx context.Context, now time.Time) iter.Seq2[VertexExpiry[K], error] {
@@ -217,4 +228,30 @@ func (r RecoveryRows[K, V]) GetSource(edge EdgeKey[K], id SourceID) (Source, boo
 // Sources reads the physical identities of an Edge one Source at a time.
 func (r RecoveryRows[K, V]) Sources(ctx context.Context, edge EdgeKey[K]) iter.Seq2[SourceEntry, error] {
 	return r.rows.Sources(ctx, r.cut.snapshot, r.cut.generation, edge)
+}
+
+// OrderedSources reads a retained bucket in its certified fold order.
+func (r RecoveryRows[K, V]) OrderedSources(ctx context.Context, key EdgeKey[K], edge Edge) iter.Seq2[SourceEntry, error] {
+	return func(yield func(SourceEntry, error) bool) {
+		ready, err := r.HasSourceOrder()
+		if err == nil && !ready {
+			err = ErrInvalidRow
+		}
+		if err != nil {
+			yield(SourceEntry{}, err)
+			return
+		}
+		stopped := errors.New("stop ordered recovery Source scan")
+		err = r.rows.scanOrderedEdgeSources(ctx, r.cut.snapshot, r.cut.generation, key, edge.LastOrdinal, nil, &edgeSourceFold{
+			visit: func(id SourceID, source Source) error {
+				if !yield(SourceEntry{ID: id, Source: source}, nil) {
+					return stopped
+				}
+				return nil
+			},
+		})
+		if err != nil && err != stopped {
+			yield(SourceEntry{}, err)
+		}
+	}
 }

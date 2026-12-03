@@ -61,6 +61,14 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if s.snapshotRefusedRevision != 0 && view.Revision == s.snapshotRefusedRevision {
+		// A definitely refused detached selector never wrote the live
+		// projection. Certify its untouched Edge partition on this exact
+		// cut before another detached attempt.
+		if matches, err := s.runtime.graph.MatchesCleanStorageGeneration(ctx, rows, view); err != nil || matches {
+			return matches, err
+		}
+	}
 	return s.runtime.graph.MatchesStorageGeneration(ctx, rows, view)
 }
 
@@ -79,7 +87,7 @@ func (s *Executor) rememberDefiniteSnapshotRefusal(initial *initialTarpGraphSnap
 	if err != nil {
 		return
 	}
-	matches := initial.coldBase.CanReuseDescriptors(view)
+	matches := initial.coldBase.CanRebuildSelectedProjection(view)
 	revision := view.Revision
 	if err := view.Close(); err == nil && matches {
 		s.snapshotRefusedRevision = revision
@@ -108,6 +116,12 @@ func hasElapsedSnapshotAdd(owners snapshotAddOwners, at time.Time) bool {
 // Future unapplied queue entries keep their existing Snapshot watermark and
 // catch-up semantics. The caller holds the serving publication gate.
 func (s *Executor) coveredSnapshotAddRepairs(ctx context.Context, covers func(hlc.NodeID, uint64, hlc.Timestamp, originRow) bool) (snapshotAddOwners, bool) {
+	return s.coveredSnapshotAddRepairsOn(ctx, nil, covers)
+}
+
+func (s *Executor) coveredSnapshotAddRepairsOn(ctx context.Context, base *tarpGraphOriginBase,
+	covers func(hlc.NodeID, uint64, hlc.Timestamp, originRow) bool,
+) (snapshotAddOwners, bool) {
 	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() ||
 		s.publicationFaultCount == 0 || s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.storageFault() != nil {
 		return nil, false
@@ -117,6 +131,9 @@ func (s *Executor) coveredSnapshotAddRepairs(ctx context.Context, covers func(hl
 		return nil, false
 	}
 	defer cut.close()
+	if base != nil && !base.matches(cut) {
+		return nil, false
+	}
 	owners := 0
 	var sourceOwners snapshotAddOwners
 	for origin, queue := range s.pendingMutations {
@@ -454,7 +471,8 @@ func (s *Executor) prepareInitialSnapshotProjection(
 		projection.coldBase, projection.rebuildAt = initial.coldBase, initial.at
 		return projection, nil
 	}
-	if initial.graph == nil && initial.supersedesAdds && hasElapsedSnapshotAdd(initial.pendingAdds, initial.at) {
+	if initial.graph == nil && initial.supersedesAdds && len(initial.pendingAdds) != 0 &&
+		(hasElapsedSnapshotAdd(initial.pendingAdds, initial.at) || s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()) {
 		sealed, err := s.runtime.graph.PrepareSealedGraphOnlyDetachedProjection(ctx, initial.rows, projection.target, initial.at)
 		if err != nil {
 			return snapshotProjectionSelection{}, err
@@ -565,7 +583,8 @@ func (s *Executor) publishTarpGraphSnapshot(
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
 	projection := prepared.projection
-	if projection.sealedDetached != nil && !hasElapsedSnapshotAdd(prepared.pendingAdds, prepared.pendingAddsAt) {
+	if projection.sealedDetached != nil && !hasElapsedSnapshotAdd(prepared.pendingAdds, prepared.pendingAddsAt) &&
+		!r.graph.UsesSettledUnprojectedEdgeHeaders() {
 		return nil, publicationGapError()
 	}
 	if projection.reusesDescriptors() || projection.method == snapshotProjectionSelectedRebuild {
@@ -606,7 +625,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			graphStage.abort()
 		}
 	}()
-	originStage := s.origins.stageGraphOriginProjection(prepared.origins.advances, remote)
+	originStage := s.origins.stageGraphOriginProjection(prepared.origins, remote)
 	defer originStage.Abort()
 	clockStage := s.clock.BeginSnapshotCut(remote)
 	defer clockStage.Abort()

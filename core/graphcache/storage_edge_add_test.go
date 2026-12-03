@@ -15,6 +15,220 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestStoredAddUsesCertifiedUnprojectedExistingEdge(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	now := time.Unix(100, 0).UTC()
+	vertex := graphstore.Vertex[string]{Value: "original", Expiration: now.Add(time.Hour)}
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	physical := graphstore.EdgeKey[string](key)
+	header := graphstore.Edge{HLC: stamp(1), LastOrdinal: 17}
+	const large = 1 << 24
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, key.Tail, vertex), rows.PutVertex(w, gen, key.Head, vertex),
+			putTestResetEdge(rows, w, gen, physical, header, graphstore.Source{HLC: header.HLC, Weight: large}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	prepareTestUnprojectedEdges(t, graph, old, key)
+	scope := StorageKeys[string]{Edges: []EdgeKey[string]{key}}
+	item := func(id byte, weight float32) EdgeItem[string] {
+		return EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{id}, Weight: weight}
+	}
+	batch := []EdgeItem[string]{item(9, -large), item(3, 1), item(9, 99)}
+	begin := func(items []EdgeItem[string], ts hlc.Timestamp, want EdgeAddOutcomes) *EdgeAddTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.TryStoredEdgeAppend(ctx, items, ts, &WriteAdmission{RequireLiveEndpoints: true})
+		if err != nil || tx == nil {
+			t.Fatalf("begin existing unprojected Add = %v/%v", tx, err)
+		}
+		t.Cleanup(tx.Abort)
+		if got := tx.Result(); !slices.Equal(got, want) || graph.edges.bucket(key.Tail, key.Head) != nil {
+			t.Fatalf("request-order outcomes = %+v, want %+v with no projected Edge", got, want)
+		}
+		return tx
+	}
+	write := func(writer StorageRowWriter[string, string], refuse error) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := writer.StoreRows(ctx, rows, snap, w, gen, scope); err != nil {
+				return err
+			}
+			return refuse
+		})
+	}
+	verify := func(view *graphstore.ReadView, want float32, sources int) {
+		t.Helper()
+		got, present, err := rows.GetEdge(view.Snapshot, view.Generation, physical)
+		if err != nil || !present || got != header {
+			t.Fatalf("stored Edge header = %+v/%t/%v, want %+v", got, present, err, header)
+		}
+		summary, err := rows.Recovery(view.Rows()).SummarizeEdgeSources(ctx, physical, header, now)
+		if err != nil || summary.Count != sources || summary.Weight != want {
+			t.Fatalf("ordered Sources = %+v/%v, want count=%d weight=%g", summary, err, sources, want)
+		}
+		stats, ready, err := rows.GetTopologyStats(view.Snapshot, view.Generation)
+		if err != nil || !ready || stats.Edges != 1 || stats.NonemptyTails != 1 || rows.CheckIncomingEdge(view.Snapshot, view.Generation, physical) != nil {
+			t.Fatalf("selected topology changed: %+v/%t/%v", stats, ready, err)
+		}
+	}
+	verifyCurrent := func(want float32, sources int) {
+		t.Helper()
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			verify(view, want, sources)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := EdgeAddOutcomes{{Accepted: true}, {Accepted: true}, {}}
+	tx := begin(batch, stamp(2), want)
+	changeEndpoint := func(row graphstore.Vertex[string]) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.PutVertex(w, gen, key.Head, row)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := vertex
+	changed.Expiration = now
+	changeEndpoint(changed)
+	if err := write(tx, nil); !errors.Is(err, ErrProtectedEdgeAddEndpointChanged) {
+		t.Fatalf("changed endpoint authorized a staged Source append: %v", err)
+	}
+	tx.Abort()
+	verifyCurrent(large, 1)
+	changeEndpoint(vertex)
+	tx = begin(batch, stamp(2), want)
+	if err := write(tx, nil); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	if graph.edges.bucket(key.Tail, key.Head) != nil || graph.EdgeCount() != 1 || graph.storage.unprojectedEdgeCount != 1 {
+		t.Fatal("successful WAL hydrated the settled Edge or changed its occupancy")
+	}
+	verifyCurrent(0, 3)
+	verify(old, large, 1)
+
+	refusedItems := []EdgeItem[string]{item(4, 3)}
+	refusedOutcomes := EdgeAddOutcomes{{Effective: 3, Accepted: true}}
+	refused := errors.New("refuse the ordinary Add WAL")
+	retainRefusal := func() *EdgeAddTransaction[string, string] {
+		t.Helper()
+		tx := begin(refusedItems, stamp(3), refusedOutcomes)
+		if err := write(tx, refused); !errors.Is(err, refused) {
+			t.Fatalf("staged ordinary Add = %v, want definite refusal", err)
+		}
+		if err := tx.RetainStoredEdgeAppend(true); err != nil {
+			t.Fatal(err)
+		}
+		if graph.edgeCountLocked() != 1 || graph.storage.unprojectedEdgeCount != 0 || graph.edges.bucket(key.Tail, key.Head) == nil {
+			t.Fatal("retained Add did not transfer the existing occupancy to its pending bucket")
+		}
+		return tx
+	}
+	tx = retainRefusal()
+	tx.Abort()
+	if graph.EdgeCount() != 1 || graph.storage.unprojectedEdgeCount != 1 || graph.edges.bucket(key.Tail, key.Head) != nil {
+		t.Fatal("aborted retained Add did not restore unprojected occupancy")
+	}
+	tx = retainRefusal()
+	owner := tx.StoredEdgeAddOwner()
+	if owner == nil || !owner.RequiresIsolatedStorage() {
+		t.Fatal("refused Add lost its original Source owner")
+	}
+	tx.Commit()
+	verifyCurrent(0, 3)
+	peer, err := graph.TryStoredEdgeBatchAppendOverPendingFromCommittedEndpoints(ctx, []EdgeItem[string]{item(5, 4)}, stamp(4))
+	if err != nil || peer == nil || !peer.OverlapsStoredEdgeAddOwner() {
+		t.Fatalf("overlapping append = %v/%v", peer, err)
+	}
+	defer peer.Abort()
+	if err := write(peer, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.StorageScopedAppendPublished(); err != nil {
+		t.Fatal(err)
+	}
+	peer.Commit()
+	if graph.EdgeCount() != 1 || graph.storage.unprojectedEdgeCount != 0 || graph.edges.bucket(key.Tail, key.Head) == nil {
+		t.Fatal("overlapping publication dropped the original pending bucket")
+	}
+	verifyCurrent(4, 4)
+	if err := write(owner, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.StorageRepairPublished(); err != nil {
+		t.Fatal(err)
+	}
+	if graph.EdgeCount() != 1 || graph.storage.unprojectedEdgeCount != 1 || graph.edges.bucket(key.Tail, key.Head) != nil {
+		t.Fatal("repaired Add did not restore the settled header's omitted occupancy")
+	}
+	verifyCurrent(7, 5)
+	verify(old, large, 1)
+
+	reverse := EdgeKey[string]{Tail: key.Head, Head: key.Tail}
+	newStage, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{
+		{Tail: reverse.Tail, Head: reverse.Head, ContribID: ContribID{6}, Weight: 2},
+	}, stamp(5), &WriteAdmission{RequireLiveEndpoints: true})
+	if err != nil || newStage == nil || !slices.Equal(newStage.Result(), EdgeAddOutcomes{{Accepted: true, Effective: 2}}) {
+		t.Fatalf("new Edge stage = %v/%v", newStage, err)
+	}
+	defer newStage.Abort()
+	newScope := StorageKeys[string]{Edges: []EdgeKey[string]{reverse}}
+	witness := graph.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return newStage.StoreRows(ctx, rows, snap, w, gen, newScope)
+	}, nil, witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph.StoragePublished(newScope)
+	if err := graph.StorageEdgeWritePublished(witness.Edge, published.Edge, newScope); err != nil {
+		t.Fatal(err)
+	}
+	if err := newStage.StorageNewEdgesSettled(ctx); err != nil {
+		t.Fatal(err)
+	}
+	newStage.Commit()
+	if graph.EdgeCount() != 2 || graph.storage.unprojectedEdgeCount != 2 || graph.edges.bucket(reverse.Tail, reverse.Head) != nil {
+		t.Fatal("the new published Edge did not transfer its occupancy to the selected cut")
+	}
+}
+
 func TestCertifiedProtectedStagedAddUsesLogicalEndpoints(t *testing.T) {
 	t.Run("committed", func(t *testing.T) { testCertifiedProtectedStagedAddUsesLogicalEndpoints(t, false) })
 	t.Run("graph-first", func(t *testing.T) { testCertifiedProtectedStagedAddUsesLogicalEndpoints(t, true) })

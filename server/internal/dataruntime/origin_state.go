@@ -34,9 +34,15 @@ type originRow struct {
 }
 
 type originProjectionStage struct {
-	tracker    *originStateTracker
-	graphPrior []snapshotOriginAdvance
-	previous   []originProjectionUndo
+	tracker  *originStateTracker
+	previous []originProjectionUndo
+}
+
+type graphOriginProjectionStage struct {
+	tracker  *originStateTracker
+	union    tarpGraphOriginUnion
+	stamp    hlc.Timestamp
+	reserved snapshotOriginSelection
 }
 
 type originProjectionUndo struct {
@@ -107,18 +113,49 @@ func (t *originStateTracker) stageReceiptOriginProjection(states []OriginState) 
 	return stage
 }
 
-func (t *originStateTracker) stageGraphOriginProjection(advances []snapshotOriginAdvance, stamp hlc.Timestamp) *originProjectionStage {
-	stage := t.beginOriginProjection()
-	stage.graphPrior = advances
-	for _, advance := range advances {
-		// The durable union already owns each normal undo row.
-		// Preserve any differing recovery projection in case of refusal.
-		if previous := t.m[advance.origin]; previous != advance.previous {
-			stage.previous = append(stage.previous, originProjectionUndo{origin: advance.origin, previous: previous})
+// Reserve missing map cells before the WAL while the recovery projection is
+// private. Keep existing values in place until the ring releases the cut.
+func (t *originStateTracker) stageGraphOriginProjection(union tarpGraphOriginUnion, stamp hlc.Timestamp) *graphOriginProjectionStage {
+	t.mu.Lock()
+	stage := &graphOriginProjectionStage{tracker: t, union: union, stamp: stamp}
+	ready := false
+	defer func() {
+		if !ready {
+			stage.Abort()
 		}
-		t.m[advance.origin] = originRow{seq: advance.seq, hlc: stamp}
+	}()
+	for index := range union.advances.indices() {
+		origin := union.cutoffs[index].origin
+		if _, exists := t.m[origin]; !exists {
+			stage.reserved.mark(index, len(union.cutoffs))
+			t.m[origin] = originRow{}
+		}
 	}
+	ready = true
 	return stage
+}
+
+func (s *graphOriginProjectionStage) Commit() {
+	if s.tracker == nil {
+		return
+	}
+	for index := range s.union.advances.indices() {
+		cutoff := s.union.cutoffs[index]
+		s.tracker.m[cutoff.origin] = originRow{seq: cutoff.seq, hlc: s.stamp}
+	}
+	s.tracker.mu.Unlock()
+	s.tracker = nil
+}
+
+func (s *graphOriginProjectionStage) Abort() {
+	if s.tracker == nil {
+		return
+	}
+	for index := range s.reserved.indices() {
+		delete(s.tracker.m, s.union.cutoffs[index].origin)
+	}
+	s.tracker.mu.Unlock()
+	s.tracker = nil
 }
 
 func (t *originStateTracker) beginOriginProjection() *originProjectionStage {
@@ -153,9 +190,6 @@ func (s *originProjectionStage) Commit() {
 func (s *originProjectionStage) Abort() {
 	if s.tracker == nil {
 		return
-	}
-	for _, advance := range s.graphPrior {
-		s.put(advance.origin, advance.previous)
 	}
 	for _, edit := range s.previous {
 		s.put(edit.origin, edit.previous)

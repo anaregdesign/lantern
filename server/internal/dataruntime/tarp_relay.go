@@ -460,7 +460,15 @@ func (r *tarpRelay) writeWithApplyWindow(
 		// effects in the affected Edge journals intact.
 		switch {
 		case addOwner != nil:
-			addOwner.StoragePublished()
+			var ackErr error
+			if stage, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
+				ackErr = stage.StorageScopedAppendPublished()
+			} else {
+				ackErr = addOwner.StorageRepairPublished()
+			}
+			if ackErr != nil {
+				return nil, &tarp.OpError{Operation: "acknowledge Edge Add publication", Outcome: tarp.Committed, Err: ackErr}
+			}
 		case resetOwner != nil:
 			// The Edge floor acknowledgement below still needs this owner.
 		case vertexWrite != nil:
@@ -532,6 +540,16 @@ func (r *tarpRelay) writeWithApplyWindow(
 		if vertexPut != nil {
 			if err := vertexPut.StorageVerticesSettled(context.Background(), vertexKeys); err != nil {
 				return nil, &tarp.OpError{Operation: "settle Vertex descriptors", Outcome: tarp.Committed, Err: err}
+			}
+		}
+		if add, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
+			if err := add.StorageNewEdgesSettled(context.Background()); err != nil {
+				return nil, &tarp.OpError{Operation: "settle Edge descriptors", Outcome: tarp.Committed, Err: err}
+			}
+		}
+		if create, ok := staged.(*graphcache.EdgeCreateTransaction[string, *pb.Vertex]); ok {
+			if err := create.StorageCreateEdgesSettled(context.Background()); err != nil {
+				return nil, &tarp.OpError{Operation: "settle Create Edge descriptors", Outcome: tarp.Committed, Err: err}
 			}
 		}
 		if prepared != nil {

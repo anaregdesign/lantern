@@ -12,8 +12,8 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-// EdgeFloorReplayOverlay owns the mutable D3 and D4 of a dense Snapshot replay.
-// Changed floors are paged in a private generation that cannot be selected.
+// EdgeFloorReplayOverlay owns changed D3 and D4 and exact removed headers
+// in a private generation that cannot be selected.
 type EdgeFloorReplayOverlay[K comparable, V any] struct {
 	db   *DB
 	rows *Rows[K, V]
@@ -40,7 +40,17 @@ func (r *Rows[K, V]) BeginEdgeFloorReplay(ctx context.Context, db *DB, base Edge
 	}
 	next.allocated++
 	owner := &EdgeFloorReplayOverlay[K, V]{db: db, rows: r, base: base, id: next.allocated}
-	if err := owner.checkBase(ctx); err != nil {
+	view, err := db.Read()
+	if err != nil {
+		return nil, err
+	}
+	adopted := false
+	defer func() {
+		if !adopted {
+			_ = view.Close()
+		}
+	}()
+	if err := owner.checkWitness(ctx, view); err != nil {
 		return nil, err
 	}
 	db.interruptKeyOrder()
@@ -50,6 +60,8 @@ func (r *Rows[K, V]) BeginEdgeFloorReplay(ctx context.Context, db *DB, base Edge
 		return nil, err
 	}
 	db.edgeFloorReplay = owner.id
+	db.edgeFloorReplayPin = view
+	adopted = true
 	return owner, nil
 }
 
@@ -60,6 +72,10 @@ func (o *EdgeFloorReplayOverlay[K, V]) Close() {
 	defer o.db.mu.Unlock()
 	if o.db.edgeFloorReplay == o.id {
 		o.db.edgeFloorReplay = 0
+		if pin := o.db.edgeFloorReplayPin; pin != nil {
+			o.db.edgeFloorReplayPin = nil
+			_ = pin.Close()
+		}
 		o.db.requestReclamation()
 	}
 }
@@ -80,14 +96,113 @@ func (o *EdgeFloorReplayOverlay[K, V]) Validate(ctx context.Context) error {
 
 func (o *EdgeFloorReplayOverlay[K, V]) read(ctx context.Context, inspect func(*ReadView) error) error {
 	return o.db.WithReadView(func(view *ReadView) error {
-		witness, err := view.EdgeTombstoneWitness(ctx)
+		if err := o.checkWitness(ctx, view); err != nil {
+			return err
+		}
+		return inspect(view)
+	})
+}
+
+func (o *EdgeFloorReplayOverlay[K, V]) checkWitness(ctx context.Context, view *ReadView) error {
+	if view == nil || view.Database() != o.db {
+		return ErrGenerationChanged
+	}
+	witness, err := view.EdgeTombstoneWitness(ctx)
+	if err != nil {
+		return err
+	}
+	if witness != o.base {
+		return ErrGenerationChanged
+	}
+	return ctx.Err()
+}
+
+// ValidateExportBase admits the export's exact base and its scratch rows.
+// A service-only revision may advance without changing the replay's Graph.
+func (o *EdgeFloorReplayOverlay[K, V]) ValidateExportBase(ctx context.Context, view *ReadView) error {
+	o.db.mu.Lock()
+	defer o.db.mu.Unlock()
+	base := o.db.edgeFloorReplayPin
+	if o.db.edgeFloorReplay != o.id || base == nil {
+		return ErrGenerationClosed
+	}
+	if err := o.checkWitness(ctx, view); err != nil {
+		return err
+	}
+	if base.Generation != view.Generation {
+		return ErrGenerationChanged
+	}
+	if base.Revision == view.Revision {
+		return nil
+	}
+	same, err := base.Rows().EqualGraph(ctx, view.Rows())
+	if err == nil && !same {
+		err = fmt.Errorf("%w: selected Graph changed during Edge replay", ErrInvalidRow)
+	}
+	return err
+}
+
+// RemovedHeader reads the committed predecessor masked by an accepted replay
+// effect. The caller has validated this exact export base, including scratch.
+func (o *EdgeFloorReplayOverlay[K, V]) RemovedHeader(view *ReadView, key EdgeKey[K]) (Edge, bool, error) {
+	return o.rows.GetEdge(view.Snapshot, o.id, key)
+}
+
+// VerifyBaseTopology certifies the original pin that supplies replay
+// preimages for a durable-only Edge projection.
+func (o *EdgeFloorReplayOverlay[K, V]) VerifyBaseTopology(ctx context.Context, lineage uint64) (TopologyStats, error) {
+	o.db.mu.Lock()
+	defer o.db.mu.Unlock()
+	base := o.db.edgeFloorReplayPin
+	if o.db.edgeFloorReplay != o.id || base == nil {
+		return TopologyStats{}, ErrGenerationClosed
+	}
+	if base.Lineage() != lineage {
+		return TopologyStats{}, ErrGenerationChanged
+	}
+	return base.Rows().VerifyTopology(ctx)
+}
+
+// ReadEdgeBase borrows the original replay pin and the effective scratch
+// floors for one key. An exact retirement masks its original header. The
+// visitor must not retain the view or write to this store.
+func (o *EdgeFloorReplayOverlay[K, V]) ReadEdgeBase(ctx context.Context, key EdgeKey[K],
+	visit func(*ReadView, Edge, bool, EdgeCausalFloors) error,
+) error {
+	o.db.mu.Lock()
+	defer o.db.mu.Unlock()
+	base := o.db.edgeFloorReplayPin
+	if o.db.edgeFloorReplay != o.id || base == nil {
+		return ErrGenerationClosed
+	}
+	return o.read(ctx, func(current *ReadView) error {
+		header, found, err := o.rows.GetEdge(base.Snapshot, base.Generation, key)
 		if err != nil {
 			return err
 		}
-		if witness != o.base {
-			return ErrGenerationChanged
+		removed, retired, err := o.RemovedHeader(current, key)
+		if err != nil {
+			return err
 		}
-		return inspect(view)
+		if retired && (!found || removed != header) {
+			return fmt.Errorf("%w: replay retirement differs from the original header", ErrInvalidRow)
+		}
+		if found {
+			err = o.rows.CheckIncomingEdge(base.Snapshot, base.Generation, key)
+		} else {
+			err = o.rows.VerifyNoEdgeRows(ctx, base.Snapshot, base.Generation, key)
+		}
+		if err != nil {
+			return err
+		}
+		floors, err := o.floorsOnCut(ctx, current, key)
+		if err != nil {
+			return err
+		}
+		if retired {
+			header, found = Edge{}, false
+		}
+		return visit(base, header, found, floors)
 	})
 }
 
@@ -136,10 +251,21 @@ func (o *EdgeFloorReplayOverlay[K, V]) scratchFloor(ctx context.Context, view *R
 // Replace stores one checked Edge floor transition. An explicit zero masks a
 // row from the selected base. Both changed families belong to one Tarp batch.
 func (o *EdgeFloorReplayOverlay[K, V]) Replace(ctx context.Context, edge EdgeKey[K], before, after EdgeCausalFloors) error {
+	return o.replace(ctx, edge, before, after, false)
+}
+
+// Retire masks a committed header removed by an accepted replay effect and
+// replaces its floors in the same scratch batch. Replay-created headers
+// have no committed predecessor to mask.
+func (o *EdgeFloorReplayOverlay[K, V]) Retire(ctx context.Context, edge EdgeKey[K], before, after EdgeCausalFloors) error {
+	return o.replace(ctx, edge, before, after, true)
+}
+
+func (o *EdgeFloorReplayOverlay[K, V]) replace(ctx context.Context, edge EdgeKey[K], before, after EdgeCausalFloors, retire bool) error {
 	db := o.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if db.edgeFloorReplay != o.id {
+	if db.edgeFloorReplay != o.id || db.edgeFloorReplayPin == nil {
 		return ErrGenerationClosed
 	}
 	return o.read(ctx, func(view *ReadView) error {
@@ -151,6 +277,20 @@ func (o *EdgeFloorReplayOverlay[K, V]) Replace(ctx context.Context, edge EdgeKey
 			return fmt.Errorf("%w: Edge replay floor differs from its predecessor", ErrInvalidRow)
 		}
 		var batch tarp.WriteBatch
+		if retire {
+			base := db.edgeFloorReplayPin
+			header, present, err := o.rows.GetEdge(base.Snapshot, base.Generation, edge)
+			if err != nil {
+				return err
+			}
+			if present {
+				key, err := o.rows.edgeKey(o.id, rowcodec.EdgeFamily, edge)
+				if err != nil {
+					return err
+				}
+				batch.Put(key, encodeEdge(header))
+			}
+		}
 		if before.Barrier != after.Barrier {
 			if err := o.putFloor(ctx, view.Snapshot, &batch, edge, EdgeBarrier, Floor{HLC: after.Barrier}); err != nil {
 				return err
@@ -164,7 +304,7 @@ func (o *EdgeFloorReplayOverlay[K, V]) Replace(ctx context.Context, edge EdgeKey
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if before.Barrier == after.Barrier && sameReplayFloor(before.Tombstone, after.Tombstone) {
+		if batch.Len() == 0 {
 			return nil
 		}
 		return db.apply(&batch)

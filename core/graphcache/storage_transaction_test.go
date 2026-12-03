@@ -670,3 +670,124 @@ func TestStagedVertexPutRetiresOnlySettledPermanentConnectedDescriptor(t *testin
 		})
 	}
 }
+
+func TestStagedVertexReleaseWithUnprojectedEdgeTopology(t *testing.T) {
+	f := newGraphOnlyVertexFixture(t)
+	ctx := t.Context()
+	if err := f.graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.graph.storage.omitsPermanentConnectedVertices = true
+	// Start with an ordinary compatible cold descriptor. Dropping the
+	// Edge bucket removes both endpoints from the dictionary.
+	f.graph.vertices.PutWithExpiration(f.key, f.before.Value, f.before.Expiration)
+	f.graph.vertices.ReleaseValue(f.key)
+	edge := EdgeKey[string]{Tail: f.key, Head: f.other}
+	if err := f.db.WithReadView(func(view *graphstore.ReadView) error {
+		prepareTestUnprojectedEdges(t, f.graph, view, edge)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !f.graph.isolatedVertexLocked(f.key) || !f.graph.isolatedVertexLocked(f.other) {
+		t.Fatal("fixture retained dictionary incidence")
+	}
+	const isolated = "isolated"
+	finite := time.Now().Add(time.Hour)
+	publish := func(items []VertexItem[string, string], wall int64) {
+		t.Helper()
+		tx, err := f.graph.BeginGraphOnlyVertexPut(ctx, items, hlc.Timestamp{WallNs: wall}, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Abort()
+		var keys StorageKeys[string]
+		for _, item := range items {
+			keys.Vertices = append(keys.Vertices, item.Key)
+		}
+		expected := f.graph.AppliedTombstoneWitnesses()
+		published, err := f.db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return tx.StoreRows(ctx, f.rows, snap, w, gen, keys)
+		}, nil, expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.StorageVerticesPublished(keys)
+		if err := errors.Join(
+			f.graph.StorageVertexTombstonesPublished(expected.Vertex, published.Vertex),
+			f.graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.StorageVerticesSettled(ctx, keys.Vertices); err != nil {
+			t.Fatal(err)
+		}
+		tx.Commit()
+	}
+	check := func(key, value string, wantResident bool) {
+		t.Helper()
+		if _, _, resident, cold := f.graph.vertices.PeekResident(key); resident != wantResident || resident && !cold {
+			t.Fatalf("Vertex %q descriptor = %t/%t, want resident=%t cold", key, resident, cold, wantResident)
+		}
+		if got, found, err := f.graph.ReadVertex(key); err != nil || !found || got != value {
+			t.Fatalf("Vertex %q = %q/%t/%v, want %q", key, got, found, err, value)
+		}
+	}
+	publish([]VertexItem[string, string]{
+		{Key: f.key, Value: "outgoing finite", Expiration: finite},
+		{Key: f.other, Value: "incoming finite", Expiration: finite},
+		{Key: isolated, Value: "finite isolated", Expiration: finite},
+	}, 2)
+	check(f.key, "outgoing finite", true)
+	check(f.other, "incoming finite", true)
+	check(isolated, "finite isolated", false)
+
+	publish([]VertexItem[string, string]{{Key: f.other, Value: "incoming permanent"}}, 3)
+	check(f.other, "incoming permanent", false)
+	check(f.key, "outgoing finite", true)
+
+	cut, err := f.db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cut.Close() })
+	tx, err := f.graph.PrepareStoredEdgeDelete(ctx, []EdgeKey[string]{edge}, hlc.Timestamp{WallNs: 4}, time.Time{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Abort()
+	tx.Apply()
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{edge}, SkipImplicitVertices: true}
+	expected := f.graph.AppliedTombstoneWitnesses()
+	published, err := f.db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, f.rows, snap, w, gen, keys)
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.StorageEdgesPublished()
+	if err := f.graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	check(f.key, "outgoing finite", false)
+	if f.graph.EdgeCount() != 0 || f.graph.VertexCount() != 3 || f.graph.VertexHLCCount() != 0 {
+		t.Fatal("descriptor release changed logical occupancy or retained acknowledged clocks")
+	}
+	if _, found, err := f.rows.GetEdge(cut.Snapshot, cut.Generation, graphstore.EdgeKey[string](edge)); err != nil || !found {
+		t.Fatalf("old topology pin lost the Edge: %t/%v", found, err)
+	}
+	if previous, found, err := f.rows.GetVertex(f.old.Snapshot, f.old.Generation, f.key); err != nil || !found || previous != f.before {
+		t.Fatalf("original Vertex pin changed: %+v/%t/%v", previous, found, err)
+	}
+	if err := f.db.WithReadView(func(view *graphstore.ReadView) error {
+		for _, key := range []string{f.key, f.other, isolated} {
+			if degree, err := f.rows.GetTopologyDegree(view.Snapshot, view.Generation, key); err != nil || degree != (graphstore.TopologyDegree{}) {
+				t.Fatalf("terminal degree for %q = %+v/%v", key, degree, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

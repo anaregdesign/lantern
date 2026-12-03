@@ -12,16 +12,6 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-type storedContributionDelete[S comparable] struct {
-	generation uint64
-	buckets    map[EdgeKey[S]]*storedContributionBucket
-}
-
-type storedContributionBucket struct {
-	edgeCausalPreimage
-	removed map[graphstore.SourceID]graphstore.Source
-}
-
 func (s *stagedEdgeContributionDelete[S, T]) planStoredLocked(ctx context.Context, keys []EdgeContributionKey[S]) (err error) {
 	c := s.base.cache
 	if c.storage == nil {
@@ -57,7 +47,8 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			return err
 		}
 	}
-	s.stored = &storedContributionDelete[S]{generation: view.Generation, buckets: make(map[EdgeKey[S]]*storedContributionBucket)}
+	s.stored = make(map[EdgeKey[S]]map[graphstore.SourceID]graphstore.Source)
+	s.base.stored = &storedEdgeDeletes[S]{generation: view.Generation, edits: make(map[EdgeKey[S]]storedEdgeDeleteEdit[S])}
 	for index, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -73,8 +64,11 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		s.accepted = append(s.accepted, IndexedEdgeContributionDelete[S]{Index: index, Key: key})
 		pair := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
 		physical := graphstore.EdgeKey[S](pair)
-		bucket := s.stored.buckets[pair]
-		if bucket == nil {
+		removed, planned := s.stored[pair]
+		if !planned {
+			if storage.pendingExistingEdgeAppends[pair].original.owner != nil {
+				return errStoredEdgeAddNeedsOwner
+			}
 			committed, err := c.readSettledEdgeWritePreimageLocked(ctx, view, pair)
 			if err != nil {
 				return err
@@ -83,17 +77,23 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			if preimage.kind == appliedEdgeOwnedAbsence {
 				return errStoredEdgeAddNeedsOwner
 			}
-			if err := committed.requireCompleteProjection(preimage); err != nil {
+			edit := storedEdgeDeleteEdit[S]{causal: edgeCausalOverlay{before: committed, after: committed}}
+			if committed.present && preimage.kind == appliedEdgeUnprojected && c.usesSettledUnprojectedEdgeHeadersLocked() {
+				if err := s.base.checkUnprojectedHeaderLocked(ctx, view, pair, committed.header); err != nil {
+					return err
+				}
+				edit.unprojected = true
+			} else if err := committed.requireCompleteProjection(preimage); err != nil {
 				return err
 			}
-			bucket = &storedContributionBucket{edgeCausalPreimage: committed}
-			s.stored.buckets[pair] = bucket
+			s.stored[pair] = nil
+			s.base.stored.edits[pair] = edit
 		}
-		if !bucket.present {
+		if !s.base.stored.edits[pair].causal.before.present {
 			continue
 		}
 		id := graphstore.SourceID{ContribID: key.ContribID}
-		if _, removed := bucket.removed[id]; removed {
+		if _, found := removed[id]; found {
 			continue
 		}
 		source, found, err := storage.rows.GetSource(view.Snapshot, view.Generation, physical, id)
@@ -101,36 +101,57 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			return err
 		}
 		if found {
-			if bucket.removed == nil {
-				bucket.removed = make(map[graphstore.SourceID]graphstore.Source)
+			if removed == nil {
+				removed = make(map[graphstore.SourceID]graphstore.Source)
+				s.stored[pair] = removed
 			}
-			bucket.removed[id] = source
+			removed[id] = source
 			s.base.outcomes[index].Existed = cache.IsLiveAt(source.Expiration, s.now)
 		}
 	}
-	for pair, bucket := range s.stored.buckets {
-		if len(bucket.removed) == 0 {
+	for pair, removed := range s.stored {
+		if len(removed) == 0 {
 			continue
 		}
+		edit := s.base.stored.edits[pair]
 		var committed *edgeCausalPreimage
 		if c.readsCertifiedServingEdgeFloorsLocked() {
-			committed = &bucket.edgeCausalPreimage
+			committed = &edit.causal.before
 		}
 		plan, err := s.base.planBucketLocked(pair, committed)
 		if err != nil {
 			return err
 		}
 		physical := graphstore.EdgeKey[S](pair)
-		keep := func(id graphstore.SourceID, _ graphstore.Source) bool {
-			_, removed := bucket.removed[id]
-			return !removed
+		var survives bool
+		if edit.unprojected {
+			survives, err = hasStoredContributionSurvivor(ctx, storage.rows, view, physical, removed)
+			if err != nil {
+				return err
+			}
+		} else {
+			header := edit.causal.before.header
+			summary, foldErr := storage.rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, header, s.now, func(id graphstore.SourceID, _ graphstore.Source) bool {
+				_, deleting := removed[id]
+				return !deleting
+			})
+			if foldErr != nil {
+				return foldErr
+			}
+			plan.after = projectStoredBucket(header, summary.Retained)
+			survives = plan.after != nil
 		}
-		summary, err := storage.rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, bucket.header, s.now, keep)
-		if err != nil {
-			return err
+		if !survives {
+			edit.causal = edit.causal.before.retireBucket()
+			if edit.unprojected {
+				s.base.stored.terminalUnprojected = append(s.base.stored.terminalUnprojected, physical)
+			}
 		}
-		plan.after = projectStoredBucket(bucket.header, summary.Retained)
+		s.base.stored.edits[pair] = edit
 		s.base.plans = append(s.base.plans, plan)
+	}
+	if err := c.checkUnprojectedEdgeRetirementsLocked(len(s.base.stored.terminalUnprojected)); err != nil {
+		return err
 	}
 	return s.base.planStoredDeleteTopology(ctx, view)
 }
@@ -169,7 +190,7 @@ func contributionDeleteFloor[S comparable](key EdgeContributionKey[S]) graphstor
 func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64) error {
 	// The serving publication gate excludes intervening graph writes. Search
 	// can advance the application revision with service rows on the same cut.
-	if generation != s.stored.generation {
+	if generation != s.base.stored.generation {
 		return fmt.Errorf("%w: contribution Delete crossed a graph generation", graphstore.ErrInvalidRow)
 	}
 	if err := s.base.cache.StorageError(); err != nil {
@@ -200,6 +221,8 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, batch graphstore.Writer,
 ) error {
+	stored := s.base.stored
+	stored.endpointRelease = nil
 	if err := s.base.checkStoredDeleteTopology(ctx, rows, view); err != nil {
 		return err
 	}
@@ -209,15 +232,21 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 			return err
 		}
 		key := graphstore.EdgeKey[S](plan.key)
-		bucket := s.stored.buckets[plan.key]
+		removed := s.stored[plan.key]
+		edit := stored.edits[plan.key]
 		current, err := readStoredEdgeCausalPreimage(ctx, rows, view, key)
 		if err != nil {
 			return err
 		}
-		if !current.equal(bucket.edgeCausalPreimage) {
+		if !current.equal(edit.causal.before) {
 			return fmt.Errorf("%w: contribution Delete Edge predecessor changed before publication", graphstore.ErrInvalidRow)
 		}
-		for id, original := range bucket.removed {
+		if edit.unprojected {
+			if err := s.base.checkUnprojectedHeaderLocked(ctx, view, plan.key, current.header); err != nil {
+				return err
+			}
+		}
+		for id, original := range removed {
 			current, found, err := rows.GetSource(view.Snapshot, generation, key, id)
 			if err != nil {
 				return err
@@ -229,24 +258,31 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 				return err
 			}
 		}
-		if plan.after == nil {
-			survives, err := hasStoredContributionSurvivor(ctx, rows, view, key, bucket.removed)
+		if edit.unprojected || !edit.causal.after.present {
+			survives, err := hasStoredContributionSurvivor(ctx, rows, view, key, removed)
 			if err != nil {
 				return err
 			}
-			if survives {
-				return fmt.Errorf("%w: contribution Delete gained a surviving Source before publication", graphstore.ErrInvalidRow)
-			}
-			if err := rows.DeleteEdge(batch, generation, key); err != nil {
-				return err
-			}
-			if err := stageEdgeCausalFloors(rows, batch, generation, key, current.retireBucket()); err != nil {
-				return err
+			if survives != edit.causal.after.present {
+				return fmt.Errorf("%w: contribution Delete survivor changed before publication", graphstore.ErrInvalidRow)
 			}
 		}
+		if edit.causal.after.present {
+			continue
+		}
+		if err := rows.DeleteEdge(batch, generation, key); err != nil {
+			return err
+		}
+		if err := stageEdgeCausalFloors(rows, batch, generation, key, edit.causal); err != nil {
+			return err
+		}
 	}
-	return ctx.Err()
+	return s.base.planStoredEndpointReleaseLocked(ctx, view)
 }
+
+// ErrStoredContributionDeletePreimage means a point Delete needs its exact
+// applied Source view before it can accept a graph-first effect.
+var ErrStoredContributionDeletePreimage = errors.New("graphcache: contribution Delete requires an exact applied Source preimage")
 
 // AppliedContributionDeletes holds the committed preimages of the exact
 // identities accepted by a graph-first Delete. The applied Edge bucket can
@@ -307,6 +343,8 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 		plan.lineage = view.Lineage()
 		if c.appliedEdgeTombstoneWitness().Certified() {
 			plan.edgeBefore = make(map[EdgeKey[S]]edgeCausalPreimage)
+		} else if c.storage.settledEdgeHeaderLineage != 0 {
+			return graphstore.ErrGenerationChanged
 		}
 		for _, key := range keys {
 			edge := graphstore.EdgeKey[S]{Tail: key.Tail, Head: key.Head}
@@ -317,6 +355,9 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 				if plan.edgeBefore != nil {
 					before, err := readStoredEdgeCausalPreimage(context.Background(), c.storage.rows, view, edge)
 					if err != nil {
+						return err
+					}
+					if err := c.checkAppliedContributionHeaderLocked(view, edge, before); err != nil {
 						return err
 					}
 					plan.edgeBefore[EdgeKey[S](edge)] = before
@@ -334,10 +375,42 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 		}
 		return nil
 	})
+	if errors.Is(err, ErrStoredContributionDeletePreimage) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, c.storage.fence(err)
 	}
 	return plan, nil
+}
+
+// The ordinary applied path edits a resident bucket. A selected header
+// alone does not prove which Sources remain logically visible after
+// independent unpublished writes.
+func (c *GraphCache[S, T]) checkAppliedContributionHeaderLocked(view *graphstore.ReadView, edge graphstore.EdgeKey[S], before edgeCausalPreimage) error {
+	store := c.storage
+	if store.settledEdgeHeaderLineage == 0 {
+		return nil
+	}
+	if view.Lineage() != store.settledEdgeHeaderLineage {
+		return graphstore.ErrGenerationChanged
+	}
+	if store.detachedReset(edge) != nil {
+		return ErrStoredContributionDeletePreimage
+	}
+	bucket := c.edges.bucket(edge.Tail, edge.Head)
+	if bucket == nil {
+		if before.present || store.hasContributionEdgeDependencyLocked(EdgeKey[S](edge)) {
+			return ErrStoredContributionDeletePreimage
+		}
+		return store.rows.VerifyNoEdgeRows(context.Background(), view.Snapshot, view.Generation, edge)
+	}
+	bucket.mu.Lock()
+	defer bucket.mu.Unlock()
+	if pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T]); ok && pending.requiresOwnedStorage() {
+		return ErrStoredContributionDeletePreimage
+	}
+	return nil
 }
 
 func (s *storageResidency[S, T]) hasContributionEdgeDependencyLocked(key EdgeKey[S]) bool {
@@ -361,6 +434,12 @@ func (c *GraphCache[S, T]) matchesSettledContributionRetirementIncidenceLocked(
 		return false, nil
 	}
 	want := graphstore.TopologyDegree{In: committed.In - applied.In, Out: committed.Out - applied.Out}
+	retired, err := c.settledContributionRetirementIncidenceLocked(view, key)
+	return retired == want, err
+}
+
+func (c *GraphCache[S, T]) settledContributionRetirementIncidenceLocked(view *graphstore.ReadView, key S) (graphstore.TopologyDegree, error) {
+	store := c.storage
 	var retiredDegree graphstore.TopologyDegree
 	for edge, retirement := range store.contributionEdgeRetirements {
 		if edge.Tail != key && edge.Head != key || !retirement.before.present || retirement.after.present ||
@@ -370,16 +449,16 @@ func (c *GraphCache[S, T]) matchesSettledContributionRetirementIncidenceLocked(
 		physical := graphstore.EdgeKey[S](edge)
 		header, found, err := store.rows.GetEdge(view.Snapshot, view.Generation, physical)
 		if err != nil {
-			return false, err
+			return graphstore.TopologyDegree{}, err
 		}
 		// The graph lock already holds topology stable. Vertex reads may
 		// also hold the resident cache latch, so avoid the edge cache lock.
 		tailID, headID, endpoints := c.edges.lookupIDs(edge.Tail, edge.Head)
 		if !found || header != retirement.before.header || endpoints && c.edges.tf[tailID].get(headID) != nil {
-			return false, fmt.Errorf("%w: settled Contribution retirement differs from Edge incidence", graphstore.ErrInvalidRow)
+			return graphstore.TopologyDegree{}, fmt.Errorf("%w: settled Contribution retirement differs from Edge incidence", graphstore.ErrInvalidRow)
 		}
 		if err := store.rows.CheckIncomingEdge(view.Snapshot, view.Generation, physical); err != nil {
-			return false, err
+			return graphstore.TopologyDegree{}, err
 		}
 		if edge.Tail == key {
 			retiredDegree.Out++
@@ -387,11 +466,8 @@ func (c *GraphCache[S, T]) matchesSettledContributionRetirementIncidenceLocked(
 		if edge.Head == key {
 			retiredDegree.In++
 		}
-		if retiredDegree.Out > want.Out || retiredDegree.In > want.In {
-			return false, nil
-		}
 	}
-	return retiredDegree == want, nil
+	return retiredDegree, nil
 }
 
 func (s *storageResidency[S, T]) installContributionEdgeRetirementLocked(

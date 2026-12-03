@@ -175,10 +175,12 @@ func (c *GraphCache[S, T]) capturePendingVertexReadHeadersLocked(ctx context.Con
 type EdgeDetail = graph.EdgeDetail
 
 type edgeReadBucket[S comparable] struct {
-	key            EdgeKey[S]
-	tailID, headID vertexID
-	weight         *weight
-	detail         EdgeDetail
+	key             EdgeKey[S]
+	tailID, headID  vertexID
+	weight          *weight
+	storedHeader    graphstore.Edge
+	hasStoredHeader bool
+	detail          EdgeDetail
 }
 
 // GetEdgeDetails observes all requested edges at one cut. Duplicate keys
@@ -265,6 +267,12 @@ func (c *GraphCache[S, T]) GetEdgeDetails(keys []EdgeKey[S]) []EdgeDetail {
 		w, exp, ok := entry.weight.snapshotLockedAt(now, c.edges.edgeReader(entry.key.Tail, entry.key.Head).load)
 		if ok {
 			entry.detail = EdgeDetail{Weight: w, Expiration: exp, Found: true}
+		}
+	}
+	for i := range unique {
+		entry := &unique[i]
+		if entry.hasStoredHeader {
+			entry.detail = c.settledEdgeDetailOnCutLocked(read.view, entry.key, entry.storedHeader, now)
 		}
 	}
 	for i, key := range keys {

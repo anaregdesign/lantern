@@ -633,7 +633,7 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContrib(items []EdgeItem[S]) Ed
 func (c *GraphCache[S, T]) addEdges(items []EdgeItem[S], outcomes EdgeAddOutcomes) {
 	for _, item := range items {
 		if item.NoEndpointCreation {
-			_ = c.addEdgesHLC(context.Background(), items, hlc.Timestamp{}, nil, outcomes, nil)
+			_ = c.addEdgesHLC(context.Background(), items, hlc.Timestamp{}, nil, outcomes, nil, false)
 			return
 		}
 	}
@@ -1150,8 +1150,9 @@ func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffects(ctx context.Context, 
 }
 
 // PutEdgesCapturingStorageEffectsOnCleanCut also qualifies protected
-// endpoints on the committed Edge preimage. The serving caller excludes
-// other publications and proves no graph-first effect is awaiting repair.
+// endpoints on the committed Edge preimage. It can temporarily project
+// touched settled headers for the ordinary ordered reducer. The serving caller
+// excludes other publications and proves no graph-first effect awaits repair.
 func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffectsOnCleanCut(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
 	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, true)
 }
@@ -1173,7 +1174,9 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 	if err := c.checkEdgeFloorProducerLocked(removals != nil); err != nil {
 		return len(items), err
 	}
-	if c.publicationGate != nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
+	promotesStoredEdges := clean && removals != nil && c.usesSettledUnprojectedEdgeHeadersLocked() &&
+		c.storage.expectedGeneration == 0 && !c.storage.graphSnapshotReplay
+	if c.publicationGate != nil && c.storage != nil && (c.storage.omitsPermanentIsolatedVertices || promotesStoredEdges) {
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
 	}
@@ -1200,8 +1203,25 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 		for _, item := range items {
 			keys = append(keys, EdgeKey[S]{Tail: item.Tail, Head: item.Head})
 		}
-		if err := c.prepareAppliedEdgeCausalEditsOnCutLocked(ctx, keys, removals, prepare); err != nil {
+		var putPromotionAt *time.Time
+		if promotesStoredEdges {
+			putPromotionAt = &now
+		}
+		if err := c.prepareAppliedEdgeCausalEditsOnCutLocked(ctx, keys, removals, prepare, putPromotionAt); err != nil {
 			return 0, err
+		}
+		if promotesStoredEdges {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			if err := c.installEdgeWritePromotionsLocked(removals); err != nil {
+				return 0, err
+			}
+			defer func() {
+				if finishErr := c.finishEdgeWriteProjectionLocked(removals); finishErr != nil {
+					err = errors.Join(err, finishErr)
+				}
+			}()
 		}
 	}
 	if err := c.validateEdgeHLCLifecycleLocked(items, ts, now, admission, removals); err != nil {
@@ -1239,7 +1259,7 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContribHLC(items []EdgeItem[S],
 		return nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	_ = c.addEdgesHLC(context.Background(), items, ts, nil, results, nil)
+	_ = c.addEdgesHLC(context.Background(), items, ts, nil, results, nil, false)
 	return results
 }
 
@@ -1253,7 +1273,7 @@ func (c *GraphCache[S, T]) AddEdgesWithAdmission(items []EdgeItem[S], ts hlc.Tim
 		return nil, nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	if err := c.addEdgesHLC(context.Background(), items, ts, admission, results, nil); err != nil {
+	if err := c.addEdgesHLC(context.Background(), items, ts, admission, results, nil, false); err != nil {
 		return nil, err
 	}
 	return results, nil
@@ -1271,13 +1291,29 @@ type EdgeAddStorageEffects[S comparable] struct {
 // After selecting a certified write, the publisher acknowledges that scope
 // with StorageEdgeWritePublished using the writer's before and after witnesses.
 func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (EdgeAddOutcomes, EdgeAddStorageEffects[S], error) {
+	return c.captureEdgeAddStorageEffects(ctx, items, ts, admission, false)
+}
+
+// AddEdgesCapturingStorageEffectsOnDisjointCut permits checked projections of
+// settled existing headers for the ordinary WAL owner. The serving caller
+// excludes other publications and proves that pending Graph WAL owners do
+// not touch any endpoint in the request.
+func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffectsOnDisjointCut(
+	ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission,
+) (EdgeAddOutcomes, EdgeAddStorageEffects[S], error) {
+	return c.captureEdgeAddStorageEffects(ctx, items, ts, admission, true)
+}
+
+func (c *GraphCache[S, T]) captureEdgeAddStorageEffects(
+	ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, disjoint bool,
+) (EdgeAddOutcomes, EdgeAddStorageEffects[S], error) {
 	effects := EdgeAddStorageEffects[S]{Floors: EdgeAppendsPreservingCausalFloors[S]()}
 	effects.Floors.floorOwner = &edgeFloorPublication{}
 	if len(items) == 0 {
 		return nil, effects, nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	if err := c.addEdgesHLC(ctx, items, ts, admission, results, &effects); err != nil {
+	if err := c.addEdgesHLC(ctx, items, ts, admission, results, &effects, disjoint); err != nil {
 		return nil, EdgeAddStorageEffects[S]{}, err
 	}
 	return results, effects, nil
@@ -1294,13 +1330,14 @@ func (c *GraphCache[S, T]) prepareAddCausalReadsLocked(ctx context.Context, item
 	return c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, owner)
 }
 
-func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, outcomes EdgeAddOutcomes, effects *EdgeAddStorageEffects[S]) error {
+func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, outcomes EdgeAddOutcomes, effects *EdgeAddStorageEffects[S], disjoint bool) (err error) {
 	if len(items) == 0 {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.publicationGate != nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
+	projectsStoredEdges := disjoint && effects != nil && c.usesSettledUnprojectedEdgeHeadersLocked()
+	if c.publicationGate != nil && c.storage != nil && (c.storage.omitsPermanentIsolatedVertices || projectsStoredEdges) {
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
 	}
@@ -1314,14 +1351,34 @@ func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S],
 	}
 	var owner *AppliedEdgeRemovals[S]
 	var revivals *EdgeEndpointRevivals[S]
+	var storedSlots []bool
 	if effects != nil {
 		owner, revivals = &effects.Floors, &effects.EndpointRevivals
-		if err := c.prepareAddCausalReadsLocked(ctx, items, owner); err != nil {
+		if projectsStoredEdges {
+			storedSlots, err = c.prepareOrdinaryStoredEdgeAppendLocked(ctx, items, ts, now, owner, outcomes)
+			if err != nil {
+				return err
+			}
+			if err := c.installEdgeWritePromotionsLocked(owner); err != nil {
+				return err
+			}
+			defer func() {
+				if finishErr := c.finishEdgeWriteProjectionLocked(owner); finishErr != nil {
+					err = errors.Join(err, finishErr)
+				}
+			}()
+		} else if err := c.prepareAddCausalReadsLocked(ctx, items, owner); err != nil {
 			return err
 		}
 	}
 	for i, it := range items {
 		key := EdgeKey[S]{Tail: it.Tail, Head: it.Head}
+		if storedSlots != nil && storedSlots[i] {
+			if outcomes[i].Accepted {
+				c.recordAppliedEdgeCausalEditLocked(key, owner, owner.causal[key].before)
+			}
+			continue
+		}
 		before, ownsFloors, err := c.edgeWritePreimageLocked(key, owner)
 		if err != nil {
 			return err

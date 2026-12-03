@@ -66,24 +66,16 @@ func TestSettledUnprojectedEdgeExpiryAndOriginalOwnerRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = old.Close() })
-	func() {
-		graph.mu.Lock()
-		defer graph.mu.Unlock()
-		if graph.settledWriterEdgeHeaderLookupLocked(ctx, old.Snapshot, old.Generation) != nil {
-			t.Fatal("serving startup activated sparse Edge headers")
-		}
-		// Private fixture: retain the selected lineage and logical causal
-		// identity while removing this one compatibility projection.
-		graph.storage.settledEdgeHeaderLineage = old.Lineage()
-		if graph.removeEdgeBucketLocked(expiring.Tail, expiring.Head) == nil {
-			t.Fatal("fixture had no header projection to omit")
-		}
-	}()
+	prepareTestUnprojectedEdges(t, graph, old, EdgeKey[string](expiring))
+	checkTestEdgeOccupancy(t, graph, 2, 2)
 	outcomes, owner, err := graph.DeleteEdgesCapturingRemovals(ctx, []EdgeKey[string]{EdgeKey[string](pending)}, stamp(5), due.Add(time.Hour), true)
 	if err != nil || len(outcomes) != 1 || !outcomes[0].Accepted || !outcomes[0].Existed ||
 		!graph.storage.hasPendingEdgeFloor(EdgeKey[string](pending)) {
 		t.Fatalf("graph-first pending Delete = %+v/%v", outcomes, err)
 	}
+	// Logical occupancy excludes the accepted pending deletion. The old
+	// pin and the selected topology still retain its physical header.
+	checkTestEdgeOccupancy(t, graph, 1, 1)
 
 	rejected := errors.New("refuse Source publication after proving its writer cut")
 	revision := db.CommittedRevision()
@@ -130,11 +122,39 @@ func TestSettledUnprojectedEdgeExpiryAndOriginalOwnerRepair(t *testing.T) {
 		}
 	}()
 
+	checkTestEdgeOccupancy(t, graph, 1, 1)
 	gate := storageMaintenance{run: func(commit func() error) error { return commit() }, ownsSettledGraph: true}
+	sourceExpired := false
+	for turns := 0; turns < 8 && !sourceExpired; turns++ {
+		result, err := graph.reclaimOnlineStorageTurn(ctx, gate, due, 1)
+		if err != nil || !result.more {
+			t.Fatalf("incremental Source expiry advanced past the header: %+v/%v", result, err)
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			_, found, err := rows.GetSource(view.Snapshot, view.Generation, expiring, graphstore.SourceID{})
+			if err != nil {
+				return err
+			}
+			sourceExpired = !found
+			if sourceExpired {
+				if header, retained, err := rows.GetEdge(view.Snapshot, view.Generation, expiring); err != nil || !retained || header != firstHeader {
+					t.Fatalf("Source-only expiry removed its header: %+v/%t/%v", header, retained, err)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		checkTestEdgeOccupancy(t, graph, 1, 1)
+	}
+	if !sourceExpired {
+		t.Fatal("fixture did not reach Source-only expiry")
+	}
 	if _, removed, _, err := graph.reclaimOnlineStorageWithOwner(ctx, gate, due); err != nil || removed != 1 ||
 		graph.LastGCSweepStats().ExpiredContributions != 1 || graph.edges.bucket(expiring.Tail, expiring.Head) != nil {
 		t.Fatalf("retry of nonresident Source and header expiry = %d/%v", removed, err)
 	}
+	checkTestEdgeOccupancy(t, graph, 0, 1)
 	func() {
 		graph.mu.Lock()
 		defer graph.mu.Unlock()
@@ -156,6 +176,10 @@ func TestSettledUnprojectedEdgeExpiryAndOriginalOwnerRepair(t *testing.T) {
 	}
 	if graph.storage.hasPendingEdgeFloor(EdgeKey[string](pending)) {
 		t.Fatal("pending owner did not acknowledge its original repair")
+	}
+	checkTestEdgeOccupancy(t, graph, 0, 1)
+	if topology, ready, err := rows.GetTopologyStats(old.Snapshot, old.Generation); err != nil || !ready || topology.Edges != 2 {
+		t.Fatalf("old pin lost original physical occupancy: %+v/%t/%v", topology, ready, err)
 	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
 		if got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), expiring); err != nil || got.Barrier != firstHeader.HLC {
@@ -192,7 +216,7 @@ func TestSettledEdgeHeaderAbsenceRejectsOrphanSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		graph.storage.settledEdgeHeaderLineage = view.Lineage()
+		prepareTestUnprojectedEdges(t, graph, view)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -212,5 +236,51 @@ func TestSettledEdgeHeaderAbsenceRejectsOrphanSource(t *testing.T) {
 	})
 	if !errors.Is(err, graphstore.ErrInvalidRow) {
 		t.Fatalf("orphan Source passed complete Edge absence: %v", err)
+	}
+}
+
+func TestStructuralRetirementDebitsUnprojectedEdgeOccupancy(t *testing.T) {
+	ctx := t.Context()
+	key := EdgeKey[string]{Tail: "a", Head: "b"}
+	physical := graphstore.EdgeKey[string](key)
+	sourceID := graphstore.SourceID{Ordinal: 1}
+	source := graphstore.Source{Weight: -1 << 24}
+	graph, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, edge graphstore.EdgeKey[string]) error {
+		// Explicit contribution IDs must retain dedup evidence even at zero weight.
+		return errors.Join(
+			rows.PutEdge(w, gen, edge, graphstore.Edge{HLC: hlc.Timestamp{WallNs: 1}, LastOrdinal: 1}),
+			rows.ReplaceSource(w, gen, edge, sourceID, nil, &source),
+		)
+	})
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	prepareTestUnprojectedEdges(t, graph, old, key)
+	checkTestEdgeOccupancy(t, graph, 1, 1)
+	gate := storageMaintenance{run: func(commit func() error) error { return commit() }, ownsSettledGraph: true}
+	var stats GCSweepStats
+	if zero, dangling, more, err := graph.reclaimStoredStructuralEdges(ctx, gate, time.Unix(100, 0), &stats); err != nil ||
+		zero != 1 || dangling != 0 || more {
+		t.Fatalf("terminal zero-weight Edge = %d/%d/%t/%v", zero, dangling, more, err)
+	}
+	checkTestEdgeOccupancy(t, graph, 0, 1)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if census, ready, err := rows.GetTopologyStats(view.Snapshot, view.Generation); err != nil || !ready || census.Edges != 0 {
+			t.Fatalf("selected structural occupancy = %+v/%t/%v", census, ready, err)
+		}
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if census, ready, err := rows.GetTopologyStats(old.Snapshot, old.Generation); err != nil || !ready || census.Edges != 1 {
+		t.Fatalf("old pin occupancy = %+v/%t/%v", census, ready, err)
+	}
+	if got, found, err := rows.GetSource(old.Snapshot, old.Generation, physical, sourceID); err != nil || !found || !got.Equal(source) {
+		t.Fatalf("old pin Source = %+v/%t/%v", got, found, err)
 	}
 }

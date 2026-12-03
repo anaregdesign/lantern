@@ -1189,6 +1189,7 @@ func writeError(err error) error {
 		return rpcwire.ContextError(err)
 	}
 	if errors.Is(err, graphcache.ErrReplicatedVertexPutExpired) ||
+		errors.Is(err, graphcache.ErrStoredContributionDeletePreimage) ||
 		errors.Is(err, errPendingVertexEndpointRepair) || errors.Is(err, errPendingVertexPutRepair) {
 		return connect.NewError(connect.CodeUnavailable, err)
 	}
@@ -1608,7 +1609,7 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 		if err := s.preflightLocalGraphPutEdgesLocked(in, ts); err != nil {
 			return nil, err
 		}
-		outcomes, effects, err := s.applyGraphFirstEdgePuts(ctx, items, ts, admission, true)
+		outcomes, effects, resets, err := s.applyLocalGraphEdgePutsLocked(ctx, items, ts, admission)
 		if err != nil {
 			return nil, writeError(err)
 		}
@@ -1617,7 +1618,7 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 			return nil, err
 		}
 		if mutation := replicatedPutEdgesMutation(in, outcomes, s.dataAuthorization); mutation != nil {
-			if err := s.publishLocalGraphPutLocked(mutation, ts, acceptedPutOutcomes(outcomes), effects); err != nil {
+			if err := s.publishLocalGraphPutLocked(mutation, ts, acceptedPutOutcomes(outcomes), effects, resets); err != nil {
 				return nil, err
 			}
 		}
@@ -1692,14 +1693,15 @@ func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (
 		if err := s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp); err != nil {
 			return nil, err
 		}
-		if s.tombstoneTTL > 0 {
-			if graph := s.storedEdgeGraphLocked(); graph != nil {
-				existed, deleted, err := s.commitLocalStoredDelete(ctx, graph, mutationOp, ts, tombExp)
-				if err != nil {
-					return nil, err
-				}
-				return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: existed}, nil
+		if graph := s.storedExactEdgeDeleteGraphLocked(keys); graph != nil {
+			existed, deleted, err := s.commitLocalStoredDelete(ctx, graph, mutationOp, ts, tombExp)
+			if err != nil {
+				return nil, err
 			}
+			return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: existed}, nil
+		}
+		if s.needsSettledEdgeDeletePreimage() {
+			return nil, connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
 		}
 		rows, removals, err := s.applyGraphFirstEdgeDeletes(ctx, keys, ts, tombExp, true)
 		if err != nil {
@@ -1828,7 +1830,7 @@ func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdg
 	if err := s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp); err != nil {
 		return nil, err
 	}
-	if graph := s.storedEdgeGraphLocked(); graph != nil {
+	if graph := s.storedContributionDeleteGraphLocked(keys); graph != nil {
 		existed, deleted, err := s.commitLocalStoredDelete(ctx, graph, mutationOp, ts, tombExp)
 		if err != nil {
 			return nil, err

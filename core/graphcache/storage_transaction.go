@@ -168,6 +168,17 @@ func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *g
 
 func (s *stagedEdgeAdd[S, T]) storageFloorReads(keys StorageKeys[S]) (StorageKeys[S], AppliedEdgeRemovals[S]) {
 	if s.floorReads.causal == nil {
+		if s.storedAppend != nil && len(s.storedAppend.unprojected) != 0 {
+			// The typed append already owns these existing headers and their
+			// Sources. The generic writer cannot infer removal from slot absence.
+			edges := make([]EdgeKey[S], 0, len(keys.Edges))
+			for _, key := range keys.Edges {
+				if _, unprojected := s.storedAppend.unprojected[key]; !unprojected {
+					edges = append(edges, key)
+				}
+			}
+			keys.Edges = edges
+		}
 		return keys, EdgeAppendsPreservingCausalFloors[S]()
 	}
 	edges := make([]EdgeKey[S], 0, len(keys.Edges))
@@ -211,8 +222,9 @@ func (tx *VertexPutTransaction[S, T]) StorageVerticesSettled(ctx context.Context
 			}
 		}
 	}()
+	useSelectedIncidence := store.settledEdgeHeaderLineage != 0
 	for _, key := range keys {
-		if _, touched := s.slots[key]; !touched || c.isolatedVertexLocked(key) || c.pendingVertexAbsenceLocked(key) != nil {
+		if _, touched := s.slots[key]; !touched || (!useSelectedIncidence && c.isolatedVertexLocked(key)) || c.pendingVertexAbsenceLocked(key) != nil {
 			continue
 		}
 		_, expiry, present, cold := c.vertices.PeekResident(key)
@@ -228,7 +240,20 @@ func (tx *VertexPutTransaction[S, T]) StorageVerticesSettled(ctx context.Context
 				return c.onlineStorageError(ctx, err)
 			}
 		}
-		if err := c.checkConnectedVertexCutLocked(ctx, view, key); err != nil {
+		var proofErr error
+		if useSelectedIncidence {
+			var degree graphstore.TopologyDegree
+			degree, proofErr = c.selectedVertexReleaseDegreeLocked(ctx, view, key)
+			if proofErr == nil && degree == (graphstore.TopologyDegree{}) {
+				continue
+			}
+			if proofErr == nil {
+				proofErr = c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key)
+			}
+		} else {
+			proofErr = c.checkConnectedVertexCutLocked(ctx, view, key)
+		}
+		if err := proofErr; err != nil {
 			if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, errStoredEndpointIncidenceMismatch) {
 				continue
 			}
@@ -272,31 +297,31 @@ func (s *stagedVertexMutation[S, T]) storageVerticesPublished(keys StorageKeys[S
 	if s.cache.storage == nil || len(s.slots) == 0 {
 		return
 	}
-	before := len(s.cache.vertexHLC)
-	defer s.cache.compactPublishedVertexClocksLocked(before)
+	toRelease := make([]S, 0, len(s.slots))
+	touched := func(key S) bool {
+		_, found := s.slots[key]
+		return found
+	}
 	release := func(key S) {
-		if _, touched := s.slots[key]; touched {
-			s.cache.releasePublishedVertexLocked(key)
+		if touched(key) {
+			toRelease = append(toRelease, key)
 		}
 	}
 	for _, key := range keys.Vertices {
 		release(key)
 	}
-	s.cache.acknowledgeVertexFloorEditsLocked(keys.Vertices, func(key S) bool {
-		_, touched := s.slots[key]
-		return touched
-	})
-	if keys.SkipImplicitVertices {
-		return
+	if !keys.SkipImplicitVertices {
+		for _, key := range keys.Edges {
+			release(key.Tail)
+			release(key.Head)
+		}
+		for _, key := range keys.Contributions {
+			release(key.Tail)
+			release(key.Head)
+		}
 	}
-	for _, key := range keys.Edges {
-		release(key.Tail)
-		release(key.Head)
-	}
-	for _, key := range keys.Contributions {
-		release(key.Tail)
-		release(key.Head)
-	}
+	s.cache.releasePublishedVerticesLocked(toRelease)
+	s.cache.acknowledgeVertexFloorEditsLocked(keys.Vertices, touched)
 }
 
 // StorageApplicationTime returns the sample used to materialize this staged

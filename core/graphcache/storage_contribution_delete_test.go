@@ -413,6 +413,13 @@ func TestContributionRetirementOutlivesPointWALUntilSelectionOrExpiry(t *testing
 }
 
 func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
+	t.Run("projected", func(t *testing.T) { checkStoredContributionDeleteStagesOnlyTargetedRows(t, false, false) })
+	t.Run("local unprojected", func(t *testing.T) { checkStoredContributionDeleteStagesOnlyTargetedRows(t, true, false) })
+	t.Run("replicated unprojected", func(t *testing.T) { checkStoredContributionDeleteStagesOnlyTargetedRows(t, true, true) })
+}
+
+func checkStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T, unprojected, replicated bool) {
+	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -480,7 +487,11 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	t.Cleanup(func() { _ = oldView.Close() })
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
 	c.applicationClock = func() time.Time { return now }
-	if err := c.RestoreGraphOnlyStorageForServing(ctx, rows, oldView); err != nil {
+	mode := restoreStorageSparseStartup | restoreStorageOmitFinite
+	if unprojected {
+		mode |= restoreStorageOmitEdgeBarriersStartup | restoreStorageOmitEdgeDeadlinesStartup
+	}
+	if err := c.restoreActiveStorage(ctx, rows, oldView, mode); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.CompleteStorageRecovery(ctx); err != nil {
@@ -495,12 +506,35 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	}
 	now = deadline
 	before := c.edges.bucket(pair.Tail, pair.Head)
-	before.reader = summaryOnlyReader{c.edges.edgeReader(pair.Tail, pair.Head).load(), t}
+	if unprojected {
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			prepareTestUnprojectedEdges(t, c, view, EdgeKey[string](pair), EdgeKey[string](emptyPair))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !c.storage.omitsSettledEdgeBarriers || !c.storage.omitsSettledEdgeTombstoneDeadlines || !c.UsesSettledUnprojectedEdgeHeaders() {
+			t.Fatal("fixture did not omit the checked headers and floors")
+		}
+		witness := c.AppliedTombstoneWitnesses()
+		result, write, err := c.ApplyContributionDeletesCapturingRows([]EdgeContributionKey[string]{requested}, stamp(4), deadline.Add(time.Hour), true)
+		if result != nil || write != nil || !errors.Is(err, ErrStoredContributionDeletePreimage) ||
+			c.StorageError() != nil || c.AppliedTombstoneWitnesses() != witness || len(c.storage.pendingContributionDeletes) != 0 {
+			t.Fatalf("unproved graph-first point Delete changed the selected cut: %+v/%v/%v", result, write, err)
+		}
+		before = nil
+	} else {
+		before.reader = summaryOnlyReader{c.edges.edgeReader(pair.Tail, pair.Head).load(), t}
+	}
 	keys := []EdgeContributionKey[string]{requested, missing, requested, last, last}
 	storageKeys := StorageKeys[string]{Contributions: keys}
+	prepareStored := c.PrepareStoredEdgeContributionDelete
+	if replicated {
+		prepareStored = c.PrepareStoredReplicatedEdgeContributionDelete
+	}
 	prepare := func() *EdgeContributionDeleteTransaction[string, string] {
 		t.Helper()
-		tx, err := c.PrepareStoredEdgeContributionDelete(ctx, keys, stamp(4), deadline.Add(time.Hour))
+		tx, err := prepareStored(ctx, keys, stamp(4), deadline.Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -509,10 +543,18 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 		if !slices.Equal(props.Existed(), []bool{true, false, false, true, false}) || len(props.AcceptedIndexes()) != len(keys) {
 			t.Fatalf("stored contribution Delete = %+v", props)
 		}
-		if got := len(tx.stage.stored.buckets[EdgeKey[string](pair)].removed); got != 1 {
+		if got := len(tx.stage.stored[EdgeKey[string](pair)]); got != 1 {
 			t.Fatalf("stored plan retained %d source rows for one identity", got)
 		}
 		base := tx.stage.base
+		if unprojected {
+			kept := base.stored.edits[EdgeKey[string](pair)]
+			retired := base.stored.edits[EdgeKey[string](emptyPair)]
+			if !kept.unprojected || !kept.causal.after.present || !retired.unprojected || retired.causal.after.present ||
+				!slices.Equal(base.stored.terminalUnprojected, []graphstore.EdgeKey[string]{emptyPair}) {
+				t.Fatalf("unprojected Contribution Delete misidentified retained and terminal edits: %+v/%+v", kept, retired)
+			}
+		}
 		head := base.topology[emptyPair.Head]
 		tail := base.topology[emptyPair.Tail]
 		if len(base.topology) != 2 || head.before != (graphstore.TopologyDegree{In: 1}) || head.before != head.removed ||
@@ -520,6 +562,9 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 			t.Fatalf("terminal Source topology = %+v", base.topology)
 		}
 		tx.Apply()
+		if unprojected && (c.edgeCountLocked() != 1 || c.storage.unprojectedEdgeCount != 1) {
+			t.Fatal("terminal contribution Delete changed occupancy by more than the removed header")
+		}
 		if _, _, resident, _ := c.vertices.PeekResident(emptyPair.Head); !resident {
 			t.Fatal("tentative Contribution Delete released its endpoint")
 		}
@@ -587,6 +632,35 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The existing writer owns the original Source, even if an unprojected
+	// header and its first retained Source still match.
+	targetID := graphstore.SourceID{ContribID: requested.ContribID}
+	original := graphstore.Source{Weight: 9, HLC: stamp(2)}
+	newer := graphstore.Source{Weight: 9, HLC: stamp(5)}
+	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.ReplaceSource(w, g, pair, targetID, &original, &newer)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(g uint64, s *tarp.Snapshot, w graphstore.Writer) error {
+		return failed.StoreRows(ctx, rows, s, w, g, storageKeys)
+	}); !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "contribution Delete source changed before publication") {
+		t.Fatalf("stale requested Source = %v", err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		source, found, err := rows.GetSource(view.Snapshot, view.Generation, pair, targetID)
+		if err != nil || !found || !source.Equal(newer) {
+			t.Fatalf("refused writer displaced the newer Source: %+v/%t/%v", source, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.ReplaceSource(w, g, pair, targetID, &newer, &original)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	rejected := errors.New("reject before publication")
 	if err := db.UpdateRows(ctx, func(g uint64, s *tarp.Snapshot, w graphstore.Writer) error {
 		if err := failed.StoreRows(ctx, rows, s, w, g, storageKeys); err != nil {
@@ -643,7 +717,11 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 		t.Fatal("committed contribution Delete retained its source edits")
 	}
 	kept := c.edges.bucket(pair.Tail, pair.Head)
-	if kept == nil || !kept.cold || len(kept.values) != 0 || kept.fold.Count != siblings || kept.fold.Weight != siblings || !kept.fold.Earliest.Equal(deadline) {
+	if unprojected {
+		if kept != nil || c.edgeCausalBarriers != nil || c.edgeTombstoneDeadlines.entries != nil || c.edgeTombstoneDeadlines.positions != nil {
+			t.Fatal("staged Contribution Delete rehydrated the retained header or settled floors")
+		}
+	} else if kept == nil || !kept.cold || len(kept.values) != 0 || kept.fold.Count != siblings || kept.fold.Weight != siblings || !kept.fold.Earliest.Equal(deadline) {
 		t.Fatalf("unexpected retained bucket: %+v", kept)
 	}
 	if c.edges.bucket(emptyPair.Tail, emptyPair.Head) != nil {
@@ -669,6 +747,9 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 			if err != nil || !present || floor.HLC != stamp(4) {
 				t.Fatalf("durable contribution floor: %+v, %v, %v", floor, present, err)
 			}
+		}
+		if header, present, err := rows.GetEdge(s, g, pair); err != nil || !present || header != (graphstore.Edge{}) {
+			t.Fatalf("retained header on disk: %+v/%t/%v", header, present, err)
 		}
 		if _, present, err := rows.GetEdge(s, g, emptyPair); err != nil || present {
 			t.Fatalf("empty header on disk: %v, %v", present, err)

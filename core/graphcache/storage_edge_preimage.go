@@ -65,8 +65,11 @@ type edgeCausalOverlay struct {
 
 type appliedEdgeCausalEdit struct {
 	edgeCausalOverlay
-	settled bool
-	applied bool
+	settled          bool
+	applied          bool
+	promoted         bool
+	settleProjection bool
+	projectedBucket  *weight
 }
 
 func (r AppliedEdgeRemovals[S]) settledPreimage(key EdgeKey[S]) (edgeCausalPreimage, bool) {
@@ -125,15 +128,28 @@ func (c *GraphCache[S, T]) edgeAdmissionStateLocked(key EdgeKey[S], owner *Appli
 func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
 	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S],
 ) error {
-	return c.prepareAppliedEdgeCausalEditsOnCutLocked(ctx, keys, owner, nil)
+	return c.prepareAppliedEdgeCausalEditsOnCutLocked(ctx, keys, owner, nil, nil)
 }
 
 func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
-	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S], prepare func(*graphstore.ReadView) error,
-) (err error) {
+	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S], prepare func(*graphstore.ReadView) error, putPromotionAt *time.Time,
+) error {
 	if owner == nil || c.storage == nil || len(keys) == 0 {
 		return nil
 	}
+	return c.withAppliedEdgeWriteCutLocked(ctx, func(view *graphstore.ReadView) error {
+		if prepare != nil {
+			if err := prepare(view); err != nil {
+				return err
+			}
+		}
+		return c.captureAppliedEdgeCausalEditsLocked(ctx, view, keys, owner, putPromotionAt, putPromotionAt != nil)
+	})
+}
+
+func (c *GraphCache[S, T]) withAppliedEdgeWriteCutLocked(
+	ctx context.Context, visit func(*graphstore.ReadView) error,
+) (err error) {
 	if err := c.checkEdgeFloorProducerLocked(true); err != nil {
 		return err
 	}
@@ -158,11 +174,13 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
 		return err
 	}
-	if prepare != nil {
-		if err := prepare(view); err != nil {
-			return err
-		}
-	}
+	return visit(view)
+}
+
+func (c *GraphCache[S, T]) captureAppliedEdgeCausalEditsLocked(
+	ctx context.Context, view *graphstore.ReadView, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S],
+	projectionAt *time.Time, settleNew bool,
+) error {
 	owner.lineage = view.Lineage()
 	owner.causal = make(map[EdgeKey[S]]appliedEdgeCausalEdit, len(keys))
 	certified := c.appliedEdgeTombstoneWitness().Certified() && !c.storage.recoveryExpired
@@ -181,19 +199,30 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 		if err != nil {
 			return err
 		}
-		if owner.protectedEndpoints != nil && !before.present {
+		if !before.present && (owner.protectedEndpoints != nil || settleNew) {
 			if err := c.storage.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[S](key)); err != nil {
 				return err
 			}
 		}
-		edit := appliedEdgeCausalEdit{edgeCausalOverlay: edgeCausalOverlay{before: before}, settled: certified}
+		edit := appliedEdgeCausalEdit{
+			edgeCausalOverlay: edgeCausalOverlay{before: before},
+			settled:           certified,
+			settleProjection:  certified && !before.present && settleNew,
+		}
 		if certified {
 			applied := c.appliedEdgeHeaderLocked(key, c.edges.bucket(key.Tail, key.Head))
 			if applied.kind == appliedEdgeOwnedAbsence || applied.kind == appliedEdgeDirty {
 				return errStoredEdgeAddNeedsOwner
 			}
 			if !applied.agreesWithCommitted(before.header, before.present) {
-				return fmt.Errorf("%w: graph-first Edge differs from its applied causal preimage", graphstore.ErrInvalidRow)
+				if projectionAt == nil || !before.present || applied.kind != appliedEdgeUnprojected || !c.usesSettledUnprojectedEdgeHeadersLocked() {
+					return fmt.Errorf("%w: graph-first Edge differs from its applied causal preimage", graphstore.ErrInvalidRow)
+				}
+				bucket, err := c.prepareEdgeWritePromotionLocked(ctx, view, key, before, *projectionAt)
+				if err != nil {
+					return err
+				}
+				edit.promoted, edit.settleProjection, edit.projectedBucket = true, true, bucket
 			}
 		}
 		owner.causal[key] = edit
@@ -281,7 +310,14 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 					return err
 				}
 			}
-			if owner.protectedEndpoints != nil && !before.present {
+			if edit.settleProjection {
+				if _, err := checkSettledEdgeHeaderIndexes(ctx, rows, view); err != nil {
+					return err
+				}
+				if err := checkStoredEdgeTopology(ctx, rows, view, physical, before.present); err != nil {
+					return err
+				}
+			} else if owner.protectedEndpoints != nil && !before.present {
 				if err := rows.VerifyNoEdgeRows(ctx, snapshot, generation, physical); err != nil {
 					return err
 				}
@@ -357,10 +393,11 @@ func (c *GraphCache[S, T]) applyEdgeCausalOverlayWithUndoLocked(
 	key EdgeKey[S], overlay edgeCausalOverlay, undo *stagedIndexedDeadlineUndo[EdgeKey[S], hlc.Timestamp],
 ) {
 	before, after := overlay.before, overlay.after
-	if !before.sameFloors(after) && c.storage != nil && c.storage.edgeFloorReplay != nil {
-		if !c.storeReplayedEdgeFloorsLocked(key,
+	retire := before.present && !after.present
+	if (retire || !before.sameFloors(after)) && c.hasEdgeFloorReplayLocked() {
+		if !c.storeReplayedEdgeTransitionLocked(key,
 			graphstore.EdgeCausalFloors{Barrier: before.barrier, Tombstone: before.tombstone.floor()},
-			graphstore.EdgeCausalFloors{Barrier: after.barrier, Tombstone: after.tombstone.floor()}) {
+			graphstore.EdgeCausalFloors{Barrier: after.barrier, Tombstone: after.tombstone.floor()}, retire) {
 			return
 		}
 	}

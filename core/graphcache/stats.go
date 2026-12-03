@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"math"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/search"
@@ -21,12 +22,20 @@ func (c *GraphCache[S, T]) vertexCountLocked() int {
 	return c.vertices.Count()
 }
 
-// EdgeCount returns the live (tail, head) edge count under an RLock. Like
-// VertexCount it is intended for periodic gauge sampling, not hot paths.
+// EdgeCount returns the applied structural Edge count. Empty buckets still
+// occupy an identity until terminal reclamation removes their headers.
 func (c *GraphCache[S, T]) EdgeCount() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.edges.count()
+	return c.edgeCountLocked()
+}
+
+func (c *GraphCache[S, T]) edgeCountLocked() int {
+	count := c.edges.count()
+	if c.usesSettledUnprojectedEdgeHeadersLocked() {
+		count = min(math.MaxInt-count, c.storage.unprojectedEdgeCount) + count
+	}
+	return count
 }
 
 // VertexHLCCount reports resident per-key LWW watermarks. Storage-backed
@@ -66,7 +75,9 @@ func (c *GraphCache[S, T]) CausalBarrierCounts() (vertices, edges int) {
 func (c *GraphCache[S, T]) CapacityFootprint() (vertices, edges int) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.vertexCountLocked() + c.vertexBarrierCount, c.edges.count() + c.appliedEdgeBarrierCountLocked()
+	edgeCount := c.edgeCountLocked()
+	edgeBarriers := c.appliedEdgeBarrierCountLocked()
+	return c.vertexCountLocked() + c.vertexBarrierCount, edgeCount + min(math.MaxInt-edgeCount, edgeBarriers)
 }
 
 func (c *GraphCache[S, T]) appliedEdgeBarrierCountLocked() int {

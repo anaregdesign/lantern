@@ -22,6 +22,31 @@ type protectedPendingHeader[S comparable] struct {
 	lineage uint64
 }
 
+// Each absent physical header in a covered Snapshot has exactly one proven
+// original Add row. The endpoint index must name the same owners.
+func (p *pendingProtectedEdgeIncidence[S]) coveredBySnapshot(expected map[EdgeKey[S]]*storedEdgeAddOwnership) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for endpoint, buckets := range p.byEndpoint {
+		for key, owners := range buckets {
+			if endpoint != key.Tail && endpoint != key.Head || expected[key] == nil || len(owners) != 1 {
+				return false
+			}
+			if _, found := owners[expected[key]]; !found {
+				return false
+			}
+		}
+	}
+	for key, owner := range expected {
+		for _, endpoint := range [...]S{key.Tail, key.Head} {
+			if _, found := p.byEndpoint[endpoint][key][owner]; !found {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (s *stagedEdgeAdd[S, T]) commitProtectedIncidenceLocked() {
 	store := s.cache.storage
 	if !s.retainedIncidence || s.storedOwner == nil || !store.readsOmittedVertexSlots() || !store.topologyRequired {

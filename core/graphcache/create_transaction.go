@@ -43,8 +43,11 @@ type EdgeCreateTransaction[S comparable, T any] struct {
 }
 
 type storedEdgeCreateCut struct {
-	generation uint64
-	revision   uint64
+	generation        uint64
+	revision          uint64
+	topologyLineage   uint64
+	unprojectedBefore int
+	sources           []graphstore.SourceEntry
 }
 
 // BeginEdgeCreate checks input TTL, both endpoint liveness and absence at one
@@ -103,6 +106,13 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 				return err
 			}
 			candidate.cut = &storedEdgeCreateCut{generation: view.Generation, revision: view.Revision}
+			if c.usesSettledUnprojectedEdgeHeadersLocked() {
+				if view.Lineage() != c.storage.settledEdgeHeaderLineage {
+					return graphstore.ErrGenerationChanged
+				}
+				candidate.cut.topologyLineage = view.Lineage()
+				candidate.cut.unprojectedBefore = c.storage.unprojectedEdgeCount
+			}
 			return candidate.planLocked(ctx, view, items, ts, now, replay)
 		})
 		if err != nil {
@@ -117,12 +127,25 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		}
 	}
 	keys := make([]S, 0, 2*len(candidate.stage.plans))
+	var promoting int
 	for _, plan := range candidate.stage.plans {
 		keys = append(keys, plan.key.Tail, plan.key.Head)
+		if candidate.ownsSettledTopology() {
+			candidate.cut.sources = append(candidate.cut.sources, plan.after.values[0].sourceEntry())
+			if plan.before == nil && plan.causalBefore.present {
+				promoting++
+			}
+		}
+	}
+	if err := c.checkUnprojectedEdgeRetirementsLocked(promoting); err != nil {
+		return nil, c.storage.fence(err)
 	}
 	candidate.dict.capture(c.dict, uniqueVertexKeys(keys), len(keys))
 	tx = candidate
 	tx.stage.applyOnlyEdgesLocked()
+	if promoting != 0 {
+		c.storage.unprojectedEdgeCount -= promoting
+	}
 	for _, plan := range tx.stage.plans {
 		if tx.cut == nil {
 			c.updateEdgeWatermarkUsageLocked(plan.key, plan.before.lastPutTimestamp(), ts)
@@ -273,7 +296,8 @@ func createEndpointsLive[S comparable](item EdgeItem[S], check func(S) (bool, er
 }
 
 func (c *GraphCache[S, T]) readStoredEdgeCreate(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], before *weight, now time.Time) (edgeCausalPreimage, bool, error) {
-	if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+	if c.storage.hasPendingEdgeFloor(key) || c.storage.pendingEdgeTopology.edits[key].owner != nil ||
+		c.storage.pendingExistingEdgeAppends[key].original.owner != nil || c.storage.hasContributionEdgeDependencyLocked(key) {
 		return edgeCausalPreimage{}, false, errStoredEdgeAddNeedsOwner
 	}
 	applied := c.appliedEdgeHeaderLocked(key, before)
@@ -285,9 +309,26 @@ func (c *GraphCache[S, T]) readStoredEdgeCreate(ctx context.Context, view *graph
 	if err != nil {
 		return edgeCausalPreimage{}, false, c.storage.fence(err)
 	}
-	if !applied.agreesWithCommitted(cut.header, cut.present) {
+	unprojected := applied.kind == appliedEdgeUnprojected && c.usesSettledUnprojectedEdgeHeadersLocked()
+	if unprojected {
+		header, present, err := c.readSettledUnprojectedEdgeHeaderLocked(ctx, view, key)
+		if err != nil {
+			if errors.Is(err, errStoredEdgeAddNeedsOwner) || errors.Is(err, graphstore.ErrGenerationChanged) {
+				return edgeCausalPreimage{}, false, err
+			}
+			return edgeCausalPreimage{}, false, c.storage.fence(err)
+		}
+		if !matchesEdgeTopology(cut, header, present) {
+			return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create differs from its selected Edge header", graphstore.ErrInvalidRow))
+		}
+		if !present {
+			return cut, false, nil
+		}
+	} else if !applied.agreesWithCommitted(cut.header, cut.present) {
 		return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create Edge header differs from the applied topology", graphstore.ErrInvalidRow))
 	}
+	var primary, ordered uint64
+	var collision bool
 	for source, err := range rows.Sources(ctx, view.Snapshot, view.Generation, physical) {
 		if err != nil {
 			return edgeCausalPreimage{}, false, c.storage.fence(err)
@@ -295,11 +336,30 @@ func (c *GraphCache[S, T]) readStoredEdgeCreate(ctx context.Context, view *graph
 		if !cut.present || source.ID.Ordinal > cut.header.LastOrdinal {
 			return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create Source disagrees with its Edge header", graphstore.ErrInvalidRow))
 		}
+		primary++
 		if cache.IsLiveAt(source.Source.Expiration, now) {
-			return cut, true, nil
+			if !unprojected {
+				return cut, true, nil
+			}
+			collision = true
 		}
 	}
-	return cut, false, nil
+	if unprojected {
+		if err := rows.VisitOrderedEdgeSources(ctx, view, physical, cut.header, func(graphstore.SourceID, graphstore.Source) error {
+			ordered++
+			return nil
+		}); err != nil {
+			return edgeCausalPreimage{}, false, c.storage.fence(err)
+		}
+		if primary != ordered {
+			return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create Source membership differs from its order index", graphstore.ErrInvalidRow))
+		}
+	}
+	return cut, collision, nil
+}
+
+func (tx *EdgeCreateTransaction[S, T]) ownsSettledTopology() bool {
+	return tx.cut != nil && tx.cut.topologyLineage != 0
 }
 
 // StoreRows writes accepted Create buckets on the same logical Tarp cut that
@@ -331,7 +391,8 @@ func (tx *EdgeCreateTransaction[S, T]) StoreRows(ctx context.Context, rows *grap
 		accepted.Edges = append(accepted.Edges, plan.key)
 	}
 	return tx.cache.storage.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
-		if view.Generation != tx.cut.generation || view.Revision != tx.cut.revision {
+		if view.Generation != tx.cut.generation || view.Revision != tx.cut.revision ||
+			tx.ownsSettledTopology() && view.Lineage() != tx.cut.topologyLineage {
 			return &tarp.OpError{Operation: "stage Edge Create", Phase: "prepare", Outcome: tarp.NotApplied, Err: graphstore.ErrGenerationChanged}
 		}
 		if err := tx.cache.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
@@ -339,6 +400,99 @@ func (tx *EdgeCreateTransaction[S, T]) StoreRows(ctx context.Context, rows *grap
 		}
 		return tx.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, accepted, removals)
 	})
+}
+
+// StorageCreateEdgesSettled retires the stage's temporary buckets after the
+// WAL and floor witnesses acknowledge the exact created headers and Sources.
+// The caller still owns both graph locks.
+func (tx *EdgeCreateTransaction[S, T]) StorageCreateEdgesSettled(ctx context.Context) error {
+	if tx == nil || tx.closed {
+		return errStorageStageClosed
+	}
+	if !tx.ownsSettledTopology() || len(tx.stage.plans) == 0 {
+		return nil
+	}
+	c := tx.cache
+	store := c.storage
+	err := store.db.WithReadView(func(view *graphstore.ReadView) error {
+		if view.Generation != tx.cut.generation || view.Lineage() != tx.cut.topologyLineage ||
+			view.Revision != tx.cut.revision+1 || !c.usesSettledUnprojectedEdgeHeadersLocked() {
+			return graphstore.ErrGenerationChanged
+		}
+		if err := store.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+			return err
+		}
+		if _, err := checkSettledEdgeHeaderIndexes(ctx, store.rows, view); err != nil {
+			return err
+		}
+		var created int
+		for i, plan := range tx.stage.plans {
+			if !plan.created {
+				continue
+			}
+			if err := tx.verifySelectedCreateEdge(ctx, view, plan, tx.cut.sources[i]); err != nil {
+				return err
+			}
+			created++
+		}
+		if created > math.MaxInt-store.unprojectedEdgeCount {
+			return fmt.Errorf("%w: Create exceeds selected Edge occupancy", graphstore.ErrInvalidRow)
+		}
+		for _, plan := range tx.stage.plans {
+			if plan.created {
+				if err := c.reelideSettledEdgeLocked(plan.key, plan.after, view.Lineage()); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return store.fence(err)
+	}
+	return nil
+}
+
+func (tx *EdgeCreateTransaction[S, T]) verifySelectedCreateEdge(ctx context.Context, view *graphstore.ReadView,
+	plan *stagedEdgeAddPlan[S], want graphstore.SourceEntry,
+) error {
+	c := tx.cache
+	rows := c.storage.rows
+	key := graphstore.EdgeKey[S](plan.key)
+	header, found, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+	if err != nil {
+		return err
+	}
+	if !found || header != edgeBucketHeader(plan.after) || c.edges.bucket(plan.key.Tail, plan.key.Head) != plan.after {
+		return fmt.Errorf("%w: selected Edge differs from the Create postimage", graphstore.ErrInvalidRow)
+	}
+	if err := checkStoredEdgeTopology(ctx, rows, view, key, true); err != nil {
+		return err
+	}
+	var primary bool
+	for row, err := range rows.Sources(ctx, view.Snapshot, view.Generation, key) {
+		if err != nil {
+			return err
+		}
+		if primary || row.ID != want.ID || !row.Source.Equal(want.Source) {
+			return fmt.Errorf("%w: selected Source differs from the Create postimage", graphstore.ErrInvalidRow)
+		}
+		primary = true
+	}
+	var ordered bool
+	if err := rows.VisitOrderedEdgeSources(ctx, view, key, header, func(id graphstore.SourceID, row graphstore.Source) error {
+		if ordered || id != want.ID || !row.Equal(want.Source) {
+			return fmt.Errorf("%w: selected Source order differs from the Create postimage", graphstore.ErrInvalidRow)
+		}
+		ordered = true
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !primary || !ordered {
+		return fmt.Errorf("%w: selected Edge has no Create Source", graphstore.ErrInvalidRow)
+	}
+	return nil
 }
 
 func (w *weight) hasLiveContributionAt(now time.Time, load weightReaderLoader) bool {
@@ -369,6 +523,9 @@ func (tx *EdgeCreateTransaction[S, T]) rollbackLocked() {
 	tx.stage.rollbackEdgesLocked()
 	tx.dict.restore(tx.cache.dict)
 	c := tx.cache
+	if tx.ownsSettledTopology() {
+		c.storage.unprojectedEdgeCount = tx.cut.unprojectedBefore
+	}
 	c.edgeCausalIdentityCount, c.edgeCausalUsageBytes = tx.usageCount, tx.usageBytes
 	c.edgeCausalHighWater, c.edgeCausalBytesHighWater = tx.highWater, tx.bytesHigh
 }

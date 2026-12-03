@@ -429,7 +429,7 @@ func (c *GraphCache[S, T]) GetEdgeDetail(tail, head S) (float32, time.Time, bool
 	if c.publicationGate != nil {
 		c.publicationGate.RLock()
 	}
-	if c.edges.readerBinding.Load() != nil && c.hasMissingEdgeEndpoint(tail, head) {
+	if c.edges.readerBinding.Load() != nil && (c.usesSettledUnprojectedEdgeHeadersLocked() || c.hasMissingEdgeEndpoint(tail, head)) {
 		if c.publicationGate != nil {
 			// A staged writer may already hold mu while waiting for the gate.
 			c.publicationGate.RUnlock()

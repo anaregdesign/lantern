@@ -226,7 +226,9 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 				if _, owned := endpoints[key]; owned {
 					continue
 				}
-				if !s.storedAppend.endpoints[key] || !s.cache.vertices.HasAt(key, s.storedAppend.appliedAt) {
+				proof := s.storedAppend.endpointPromotions[key]
+				liveOmitted := proof.present && proof.retainOmission && proof.meta.Expiration.IsZero()
+				if !s.storedAppend.endpoints[key] || !liveOmitted && !s.cache.vertices.HasAt(key, s.storedAppend.appliedAt) {
 					return
 				}
 			}
@@ -236,7 +238,8 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 	token := &storedEdgeAddOwnership{}
 	// A mixed owner must keep every bucket repairable from its first
 	// rejection. A later peer may touch only one member of its row group.
-	token.isolated.Store(protected != nil || createsSharedHeader || len(s.storedAppend.buckets) > 1 || len(endpoints) != 0)
+	token.isolated.Store(protected != nil || createsSharedHeader || len(s.storedAppend.buckets) > 1 ||
+		len(endpoints) != 0 || len(s.storedAppend.unprojected) != 0)
 	s.storedOwner = s.newStoredEdgeAddOwner(token)
 	s.storedOwner.endpoints = endpoints
 }
@@ -438,8 +441,11 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			return nil, nil
 		}
 		pending = &pendingStoredEdgeReader[S, T]{
-			base:    &storedEdgeReader[S, T]{store: store, key: key},
-			lineage: view.Lineage(), created: true, sharedHeader: true,
+			base:            &storedEdgeReader[S, T]{store: store, key: key},
+			lineage:         view.Lineage(),
+			created:         true,
+			sharedHeader:    true,
+			reelideAfterAck: c.usesSettledUnprojectedEdgeHeadersLocked(),
 		}
 	} else {
 		before.mu.Lock()
@@ -486,6 +492,9 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 	rows := store.rows
 	committed, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
 	if err == nil && present && before == nil {
+		if c.usesSettledUnprojectedEdgeHeadersLocked() {
+			return nil, nil // This path owns a new bucket or an existing applied journal.
+		}
 		return nil, fmt.Errorf("%w: committed Edge Add has no projection", graphstore.ErrInvalidRow)
 	}
 	if err != nil || present && committed != header || !present && !pending.created {
@@ -920,34 +929,70 @@ func (o *StoredEdgeAddOwner[S, T]) matches(row storedEdgeAppendSource) bool {
 // Sources are now part of each base, so the applied folds remain unchanged.
 // The caller must hold its serving publication cut.
 func (o *StoredEdgeAddOwner[S, T]) StoragePublished() {
+	_ = o.publishRows(false)
+}
+
+// StorageRepairPublished releases a repaired Source owner when its stage
+// no longer holds the graph locks. A temporary bucket can then be omitted.
+func (o *StoredEdgeAddOwner[S, T]) StorageRepairPublished() error {
 	if o == nil || o.WALOnly() {
-		return
+		return nil
 	}
+	o.cache.mu.Lock()
+	defer o.cache.mu.Unlock()
+	if o.cache.publicationGate != nil {
+		o.cache.publicationGate.Lock()
+		defer o.cache.publicationGate.Unlock()
+	}
+	return o.publishRows(true)
+}
+
+// StorageScopedAppendPublished releases a successfully published overlapping
+// append while its stage still owns both graph locks.
+func (tx *EdgeAddTransaction[S, T]) StorageScopedAppendPublished() error {
+	if tx == nil || tx.closed || !tx.OverlapsStoredEdgeAddOwner() {
+		return errStorageStageClosed
+	}
+	return tx.stage.storedOwner.publishRows(true)
+}
+
+func (o *StoredEdgeAddOwner[S, T]) publishRows(settle bool) error {
+	if o == nil || o.WALOnly() {
+		return nil
+	}
+	var settleErr error
 	incidence := &o.storage.pendingProtectedIncidence
 	incidence.mu.Lock()
 	for _, ownedBucket := range o.buckets {
-		o.releaseBucket(ownedBucket.key)
-		incidence.release(EdgeKey[S](ownedBucket.key), o.token)
+		bucket, lineage := o.releaseBucket(ownedBucket.key)
+		key := EdgeKey[S](ownedBucket.key)
+		incidence.release(key, o.token)
+		if settle && bucket != nil && settleErr == nil {
+			if err := o.cache.reelideSettledEdgeLocked(key, bucket, lineage); err != nil {
+				settleErr = o.storage.fence(err)
+			}
+		}
 	}
 	incidence.mu.Unlock()
 	for key := range o.endpoints {
 		o.cache.vertices.ReleaseValue(key)
 	}
+	return settleErr
 }
 
-func (o *StoredEdgeAddOwner[S, T]) releaseBucket(key graphstore.EdgeKey[S]) {
+func (o *StoredEdgeAddOwner[S, T]) releaseBucket(key graphstore.EdgeKey[S]) (*weight, uint64) {
 	bucket := o.cache.edges.bucket(key.Tail, key.Head)
 	if bucket == nil {
 		bucket = o.storage.detachedReset(key)
 	}
 	if bucket == nil {
-		return
+		return nil, 0
 	}
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
 	pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
 	if !ok {
-		return
+		return nil, 0
 	}
 	next := *pending
 	// Any acknowledged Source has a committed header. Remaining owners
@@ -964,18 +1009,22 @@ func (o *StoredEdgeAddOwner[S, T]) releaseBucket(key graphstore.EdgeKey[S]) {
 		return true
 	})
 	if len(next.sources) == len(pending.sources) {
-		return
+		return nil, 0
 	}
 	if len(next.sources) != 0 || next.resetPending {
 		bucket.reader = &next
-		return
+		return nil, 0
 	}
 	if pending.reset != nil && pending.reset.effect.removeHeader {
 		o.storage.releaseDetachedReset(key, bucket)
-		return
+		return nil, 0
 	}
 	bucket.reader = pending.base
 	if len(bucket.changes) == 0 {
 		bucket.releaseWeightLocked()
+		if next.reelideAfterAck {
+			return bucket, next.lineage
+		}
 	}
+	return nil, 0
 }

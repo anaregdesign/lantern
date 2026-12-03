@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -28,8 +29,10 @@ func TestEdgeFloorReplayOwnsOnlyItsCertifiedCut(t *testing.T) {
 	}
 	old, next := hlc.Timestamp{WallNs: 1}, hlc.Timestamp{WallNs: 2}
 	marker := Floor{HLC: old, Expiration: time.Unix(100, 0)}
+	oldHeader := Edge{HLC: old, LastOrdinal: 3}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
 		return errors.Join(
+			rows.PutEdge(w, gen, key("a"), oldHeader),
 			rows.PutFloor(w, gen, floorKey(EdgeBarrier, "z"), Floor{HLC: old}),
 			rows.PutFloor(w, gen, floorKey(EdgeTombstone, "a"), marker),
 			rows.PutFloor(w, gen, floorKey(EdgeTombstone, "c"), marker),
@@ -58,7 +61,7 @@ func TestEdgeFloorReplayOwnsOnlyItsCertifiedCut(t *testing.T) {
 		t.Fatalf("allocated a second Edge scratch owner: %v", err)
 	}
 	want := EdgeCausalFloors{Barrier: next}
-	if err := replay.Replace(ctx, key("a"), EdgeCausalFloors{Tombstone: marker}, want); err != nil {
+	if err := replay.Retire(ctx, key("a"), EdgeCausalFloors{Tombstone: marker}, want); err != nil {
 		t.Fatal(err)
 	}
 	stale := marker
@@ -73,6 +76,32 @@ func TestEdgeFloorReplayOwnsOnlyItsCertifiedCut(t *testing.T) {
 		!sameReplayFloor(got.Tombstone, marker) || err != nil {
 		t.Fatalf("scratch changed its base pin: %+v/%v", got, err)
 	}
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+		w.Put(append(ServicePrefix(gen), 10), []byte("new service revision"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := replay.ValidateExportBase(cancelled, view); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled export validation = %v", err)
+		}
+		if err := replay.ValidateExportBase(ctx, view); err != nil {
+			return err
+		}
+		got, found, err := replay.RemovedHeader(view, key("a"))
+		if err != nil || !found || got != oldHeader {
+			t.Fatalf("replay retirement = %+v/%t/%v, want %+v", got, found, err, oldHeader)
+		}
+		if _, found, err := replay.RemovedHeader(view, key("z")); err != nil || found {
+			t.Fatalf("untouched header recorded a replay retirement: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
 		return rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexBarrier, Key: "unrelated"}, Floor{HLC: next})
 	}); err != nil {
@@ -80,6 +109,9 @@ func TestEdgeFloorReplayOwnsOnlyItsCertifiedCut(t *testing.T) {
 	}
 	if err := replay.Validate(ctx); err != nil {
 		t.Fatalf("an unrelated Vertex floor invalidated the Edge witness: %v", err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error { return replay.ValidateExportBase(ctx, view) }); !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("export borrowed a changed Graph under its old Edge floor witness: %v", err)
 	}
 	var barriers, tombstones []string
 	if err := db.Reclaim(ctx); err != nil {
@@ -145,6 +177,9 @@ func TestEdgeFloorReplayOwnsOnlyItsCertifiedCut(t *testing.T) {
 		t.Fatalf("scratch accepted a different Edge revision: %v", err)
 	}
 	replay.Close()
+	if db.edgeFloorReplayPin != nil {
+		t.Fatal("closing replay scratch kept the original Graph pin")
+	}
 	if _, err := replay.Floors(ctx, key("a")); !errors.Is(err, ErrGenerationClosed) {
 		t.Fatalf("released scratch remained readable: %v", err)
 	}

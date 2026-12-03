@@ -11,6 +11,14 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
+type edgeDeleteMode uint8
+
+const (
+	appliedEdgeDelete edgeDeleteMode = iota
+	storedEdgeDelete
+	storedCausalPrefixDelete
+)
+
 // stagedEdgeDelete is the sparse undo journal behind EdgeDeleteTransaction.
 // Its caller must hold c.mu and publicationGate throughout preparation,
 // application, rollback, and the eventual WAL publication boundary.
@@ -60,6 +68,7 @@ type retiredEdgeEndpoint[S comparable] struct {
 
 type stagedEdgeDeleteUndo[S comparable] struct {
 	oldEdgeCount     int
+	unprojectedEdges int
 	tailsBefore      map[vertexID]edgeHeadSet
 	df               map[vertexID]stagedValue[int]
 	headIndexes      map[vertexID]*headIndex
@@ -239,7 +248,7 @@ func (u *stagedIndexedDeadlineUndo[K, V]) restore(h *indexedCausalDeadlineHeap[K
 func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLocked(
 	keys []EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time,
 ) (*stagedEdgeDelete[S, T], error) {
-	return c.prepareStagedEdgeDeleteLockedWithCapacity(context.Background(), keys, ts, expiration, now, true, false)
+	return c.prepareStagedEdgeDeleteLockedWithCapacity(context.Background(), keys, ts, expiration, now, true, appliedEdgeDelete)
 }
 
 func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
@@ -247,7 +256,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	keys []EdgeKey[S],
 	ts hlc.Timestamp,
 	expiration, now time.Time,
-	strict, stored bool,
+	strict bool, mode edgeDeleteMode,
 ) (*stagedEdgeDelete[S, T], error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Delete requires a publication gate")
@@ -264,8 +273,9 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 		accepted: make([]IndexedEdgeDelete[S], 0, len(keys)), ts: ts, expireAt: expiration,
 	}
 	var err error
+	stored := mode != appliedEdgeDelete
 	if stored {
-		err = stage.planStoredDeletes(ctx, keys, now)
+		err = stage.planStoredDeletes(ctx, keys, now, mode == storedCausalPrefixDelete)
 	} else {
 		err = stage.prepareFallbackCausalEditsLocked(ctx, keys)
 		if err == nil {
@@ -421,6 +431,9 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	c := s.cache
 	u := &s.undo
 	u.oldEdgeCount = c.edges.edgeCount
+	if s.stored != nil && len(s.stored.terminalUnprojected) != 0 {
+		u.unprojectedEdges = c.storage.unprojectedEdgeCount
+	}
 	if !s.storedProjection {
 		u.tailsBefore = make(map[vertexID]edgeHeadSet)
 	}
@@ -497,6 +510,7 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 			s.rollbackLocked()
 		}
 	}()
+	s.applyStoredOccupancyLocked()
 	for _, plan := range s.plans {
 		before := plan.causalBefore
 		var after edgeCausalPreimage
@@ -509,6 +523,12 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 		s.stageEdgeFloorProjectionLocked(plan, after)
 	}
 	complete = true
+}
+
+func (s *stagedEdgeDelete[S, T]) applyStoredOccupancyLocked() {
+	if s.stored != nil && len(s.stored.terminalUnprojected) != 0 {
+		s.cache.storage.unprojectedEdgeCount -= len(s.stored.terminalUnprojected)
+	}
 }
 
 // The plan owns one adjacency change after the two visibility gates are held.
@@ -560,6 +580,9 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 	}
 	c := s.cache
 	u := &s.undo
+	if s.stored != nil && len(s.stored.terminalUnprojected) != 0 {
+		c.storage.unprojectedEdgeCount = u.unprojectedEdges
+	}
 	if s.certifiedFloors {
 		for _, plan := range s.plans {
 			if plan.barrierEdited {

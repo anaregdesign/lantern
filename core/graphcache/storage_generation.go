@@ -42,7 +42,7 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 	var source *graphstore.ReadView
 	if c.storage != nil {
 		var err error
-		if finite || exactSparseBase {
+		if finite || exactSparseBase || graphOnlyReplay {
 			if target.Database() != c.storage.db || c.storage.expectedGeneration != 0 {
 				return graphstore.ErrGenerationChanged
 			}
@@ -86,36 +86,9 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 			return err
 		}
 	}
-	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
-		if chunk.Err() != nil {
-			return false
-		}
-		key := graphstore.EdgeKey[S]{Tail: tail, Head: head}
-		edge := graphstore.Edge{}
-		w.mu.Lock()
-		if source != nil && w.cold {
-			edge.HLC, edge.LastOrdinal = w.lastHLC, w.lastOrdinal
-			reader := w.reader
-			w.mu.Unlock()
-			err := c.storage.streamColdEdge(ctx, chunk, rows, source, key, edge, now, reader)
-			if err != nil && err != ctx.Err() {
-				err = c.storage.fence(err)
-			}
-			chunk.Check(err)
-			return chunk.Err() == nil
-		}
-		edge.HLC, edge.LastOrdinal = w.lastHLC, w.lastOrdinal
-		for _, v := range w.values {
-			if chunk.Err() != nil {
-				break
-			}
-			row := v.sourceEntry()
-			chunk.Check(rows.ReplaceSource(chunk, g, key, row.ID, nil, &row.Source))
-		}
-		w.mu.Unlock()
-		chunk.Check(rows.PutEdge(chunk, g, key, edge))
-		return chunk.Err() == nil
-	})
+	if err := c.writeStorageGenerationEdges(ctx, rows, chunk, source, now, graphOnlyReplay); err != nil {
+		return err
+	}
 	if !finite {
 		if err := c.writeStorageGenerationVertexBarriers(ctx, rows, chunk, source); err != nil {
 			return err
@@ -155,6 +128,76 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 		return err
 	}
 	return target.BuildTopologyStats(ctx)
+}
+
+func (c *GraphCache[S, T]) writeStorageGenerationEdges(ctx context.Context, rows *graphstore.Rows[S, T],
+	chunk *graphstore.GenerationBatch, source *graphstore.ReadView, now time.Time, graphOnlyReplay bool,
+) error {
+	var orderedReplay bool
+	if graphOnlyReplay && c.hasEdgeFloorReplayLocked() {
+		var err error
+		orderedReplay, err = c.storage.rows.Recovery(source.Rows()).HasSourceOrder()
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		if orderedReplay {
+			if err := c.writeGraphOnlyReplayEdgeBase(ctx, rows, chunk, source, now); err != nil {
+				return err
+			}
+		}
+	}
+	c.edges.rangeBuckets(func(tail, head S, w *weight) bool {
+		if chunk.Err() != nil {
+			return false
+		}
+		key := graphstore.EdgeKey[S]{Tail: tail, Head: head}
+		if orderedReplay {
+			// The ordered base walk already wrote every surviving committed
+			// key. Only replay-created buckets remain in the projection.
+			_, found, err := c.storage.rows.GetEdge(source.Snapshot, source.Generation, key)
+			if err != nil {
+				chunk.Check(c.onlineStorageError(ctx, err))
+				return false
+			}
+			if found {
+				return true
+			}
+			if err := c.storage.rows.VerifyNoEdgeRows(ctx, source.Snapshot, source.Generation, key); err != nil {
+				chunk.Check(c.onlineStorageError(ctx, err))
+				return false
+			}
+		}
+		return c.stageStorageGenerationEdge(ctx, rows, chunk, source, key, now, w, orderedReplay)
+	})
+	return chunk.Err()
+}
+
+func (c *GraphCache[S, T]) stageStorageGenerationEdge(ctx context.Context, rows *graphstore.Rows[S, T],
+	chunk *graphstore.GenerationBatch, source *graphstore.ReadView, key graphstore.EdgeKey[S], now time.Time, w *weight, ordered bool,
+) bool {
+	w.mu.Lock()
+	header := graphstore.Edge{HLC: w.lastHLC, LastOrdinal: w.lastOrdinal}
+	if source != nil && w.cold {
+		reader := w.reader
+		w.mu.Unlock()
+		if err := c.storage.streamColdEdge(ctx, chunk, rows, source, key, header, now, reader, ordered); err != nil {
+			if err != ctx.Err() {
+				err = c.storage.fence(err)
+			}
+			chunk.Check(err)
+		}
+		return chunk.Err() == nil
+	}
+	for _, value := range w.values {
+		if chunk.Err() != nil {
+			break
+		}
+		row := value.sourceEntry()
+		chunk.Check(rows.ReplaceSource(chunk, chunk.ID(), key, row.ID, nil, &row.Source))
+	}
+	w.mu.Unlock()
+	chunk.Check(rows.PutEdge(chunk, chunk.ID(), key, header))
+	return chunk.Err() == nil
 }
 
 // Stream the certified D4 base and overlay accepted effects already present in
@@ -419,7 +462,7 @@ func (c *GraphCache[S, T]) checkConnectedSnapshotExportVertexLocked(
 
 // streamColdEdge copies a pinned bucket one Source at a time. The destination
 // remains hidden even when one bucket needs several durable staging chunks.
-func (s *storageResidency[S, T]) streamColdEdge(ctx context.Context, chunk *graphstore.GenerationBatch, rows *graphstore.Rows[S, T], source *graphstore.ReadView, key graphstore.EdgeKey[S], edge graphstore.Edge, now time.Time, reader weightReader) error {
+func (s *storageResidency[S, T]) streamColdEdge(ctx context.Context, chunk *graphstore.GenerationBatch, rows *graphstore.Rows[S, T], source *graphstore.ReadView, key graphstore.EdgeKey[S], edge graphstore.Edge, now time.Time, reader weightReader, ordered bool) error {
 	stored, found, err := s.rows.GetEdge(source.Snapshot, source.Generation, key)
 	if err != nil {
 		return err
@@ -455,16 +498,29 @@ func (s *storageResidency[S, T]) streamColdEdge(ctx context.Context, chunk *grap
 		chunk.Check(rows.PutEdge(chunk, chunk.ID(), key, edge))
 		return nil
 	}
-	for row, err := range s.rows.Sources(ctx, source.Snapshot, source.Generation, key) {
+	stage := func(id graphstore.SourceID, value graphstore.Source) error {
+		if cache.IsLiveAt(value.Expiration, now) {
+			chunk.Check(rows.ReplaceSource(chunk, chunk.ID(), key, id, nil, &value))
+		}
+		return chunk.Err()
+	}
+	if ordered {
+		err := s.rows.VisitOrderedEdgeSources(ctx, source, key, stored, stage)
+		if chunk.Err() != nil {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if row.ID.Ordinal > stored.LastOrdinal {
-			return graphstore.ErrInvalidRow
-		}
-		if cache.IsLiveAt(row.Source.Expiration, now) {
-			chunk.Check(rows.ReplaceSource(chunk, chunk.ID(), key, row.ID, nil, &row.Source))
-			if chunk.Err() != nil {
+	} else {
+		for row, err := range s.rows.Sources(ctx, source.Snapshot, source.Generation, key) {
+			if err != nil {
+				return err
+			}
+			if row.ID.Ordinal > stored.LastOrdinal {
+				return graphstore.ErrInvalidRow
+			}
+			if err := stage(row.ID, row.Source); err != nil {
 				return nil
 			}
 		}

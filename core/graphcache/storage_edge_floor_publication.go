@@ -143,6 +143,7 @@ func (c *GraphCache[S, T]) StorageEdgeWritePublished(previous, published graphst
 	changed := make(map[EdgeKey[S]]pendingEdgeFloorEdit)
 	topology := make(map[EdgeKey[S]]pendingEdgeTopologyEdit)
 	var existingAppends []EdgeKey[S]
+	bucketsToSettle := 0
 	accepted := make(map[EdgeKey[S]]struct{}, len(keys.Edges))
 	for _, key := range keys.Edges {
 		accepted[key] = struct{}{}
@@ -154,11 +155,14 @@ func (c *GraphCache[S, T]) StorageEdgeWritePublished(previous, published graphst
 		floorChanged := !edit.before.sameFloors(edit.after)
 		topologyChanged := c.recordsPendingEdgeTopologyLocked() && edit.changesTopology()
 		trackedAppend := c.recordsPendingEdgeTopologyLocked() && owner.tracksExistingAppend(edit)
-		if !floorChanged && !topologyChanged && !trackedAppend {
+		if !floorChanged && !topologyChanged && !trackedAppend && !edit.settleProjection {
 			continue
 		}
 		if _, selected := accepted[key]; !selected {
 			return c.storage.fence(fmt.Errorf("%w: pending Edge edit is absent from its writer scope", graphstore.ErrInvalidRow))
+		}
+		if edit.settleProjection && edit.after.present {
+			bucketsToSettle++
 		}
 		pending := pendingEdgeFloorEdit{owner: owner.floorOwner, edgeCausalOverlay: edit.edgeCausalOverlay}
 		if floorChanged {
@@ -187,7 +191,7 @@ func (c *GraphCache[S, T]) StorageEdgeWritePublished(previous, published graphst
 	if len(c.storage.pendingExistingEdgeAppends) == 0 {
 		c.storage.pendingExistingEdgeAppends = nil
 	}
-	return nil
+	return c.settlePublishedEdgeWritesLocked(owner, bucketsToSettle)
 }
 
 func (c *GraphCache[S, T]) acknowledgePendingEdgeEditsLocked(previous, published graphstore.EdgeTombstoneWitness,

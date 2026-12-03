@@ -556,22 +556,18 @@ func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *grap
 	if err != nil {
 		return 0, err
 	}
-	if pending.hasAdd {
-		if len(candidates) == 0 || uint32(len(candidates)) != limit || !edgePrefixKeyBefore(candidates[len(candidates)-1], pending.firstAdd) {
-			return 0, prefixDeleteError(graphcache.ErrStoredEdgePrefixOrder)
-		}
-		if expiration.IsZero() {
-			// The proved floor-free fallback keeps the original applied
-			// owner through a definite WAL refusal and retry.
-			return s.commitAppliedEdgePrefixDelete(ctx, graph, candidates, ts)
-		}
+	if pending.hasAdd &&
+		(len(candidates) == 0 || uint32(len(candidates)) != limit || !edgePrefixKeyBefore(candidates[len(candidates)-1], pending.firstAdd)) {
+		return 0, prefixDeleteError(graphcache.ErrStoredEdgePrefixOrder)
 	}
 	if len(candidates) == 0 {
 		return 0, nil
 	}
-	if !expiration.IsZero() && (pending.maskAbsences || pending.hasAdd) {
-		// Preserve the applied prefix transition and its exact WAL owner
-		// while the independent effect awaits repair.
+	applied := pending.hasAdd || pending.maskAbsences && !expiration.IsZero()
+	if applied && !graph.UsesUnprojectedEdgePrefixCandidates(candidates) {
+		if expiration.IsZero() {
+			return s.commitAppliedEdgePrefixDelete(ctx, graph, candidates, ts)
+		}
 		return s.commitAppliedCausalEdgePrefixDelete(ctx, graph, candidates, ts, expiration)
 	}
 
@@ -579,9 +575,9 @@ func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *grap
 	defer s.receiptOriginCutMu.Unlock()
 	publication := stagedPublication{service: s}
 	defer publication.failClosedOnPanic()
-	stage, err := graph.PrepareStoredEdgeDelete(ctx, candidates, ts, expiration, true)
+	stage, err := graph.PrepareStoredEdgePrefixDelete(ctx, candidates, ts, expiration, applied && !expiration.IsZero())
 	if err != nil {
-		return 0, writeError(err)
+		return 0, prefixDeleteError(err)
 	}
 	defer stage.Abort()
 

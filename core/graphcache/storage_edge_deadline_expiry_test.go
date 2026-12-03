@@ -32,15 +32,13 @@ func TestUnprojectedEdgeDeadlineExpiryChecksWriterPreimageBeforeSelection(t *tes
 	if err != nil || !found {
 		t.Fatalf("original header = %+v/%t/%v", before, found, err)
 	}
+	prepareTestUnprojectedEdges(t, graph, old, EdgeKey[string](key))
+	checkTestEdgeOccupancy(t, graph, 1, 1)
 	revision := db.CommittedRevision()
 	witnesses := graph.AppliedTombstoneWitnesses()
 	func() {
 		graph.mu.Lock()
 		defer graph.mu.Unlock()
-		graph.storage.settledEdgeHeaderLineage = old.Lineage()
-		if graph.removeEdgeBucketLocked(key.Tail, key.Head) == nil {
-			t.Fatal("fixture lost its settled header projection")
-		}
 		var cursor graphstore.ExpiryCursor
 		for {
 			plan, err := rows.DiscoverExpiryChunk(ctx, db, due, cursor)
@@ -75,6 +73,7 @@ func TestUnprojectedEdgeDeadlineExpiryChecksWriterPreimageBeforeSelection(t *tes
 		graph.edges.bucket(key.Tail, key.Head) != nil || graph.CausalMetadataStats().EdgeEntries != 1 {
 		t.Fatalf("retry of D4 alone changed its retained unprojected Edge: %d/%v", removed, err)
 	}
+	checkTestEdgeOccupancy(t, graph, 1, 1)
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
 		if got, found, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || !found || got != before {
 			t.Fatalf("D4 expiry changed its retained header: %+v/%t/%v", got, found, err)

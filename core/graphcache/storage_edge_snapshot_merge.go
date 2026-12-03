@@ -83,8 +83,11 @@ func (s *VertexGraphSnapshot[S, T]) EdgeCausalBarrier(barrier SnapshotEdgeCausal
 	if !s.seeded || s.finished || s.edges || s.lastTombstone != "" || s.lastEdgeD4 != (EdgeKey[S]{}) ||
 		!s.lastSourceD4.ContribID.IsZero() || s.lastVertex != "" ||
 		barrier.Tail == "" || barrier.Head == "" || barrier.HLC == (hlc.Timestamp{}) ||
-		barrier.Tail < last.Tail || barrier.Tail == last.Tail && barrier.Head <= last.Head {
+		!s.wireOrder && (barrier.Tail < last.Tail || barrier.Tail == last.Tail && barrier.Head <= last.Head) {
 		return s.latch(fmt.Errorf("%w: unordered seeded Edge Snapshot barrier", graphstore.ErrInvalidRow))
+	}
+	if err := s.flushWirePreimage(); err != nil {
+		return s.latch(err)
 	}
 	edge := graphstore.EdgeKey[S]{Tail: barrier.Tail, Head: barrier.Head}
 	s.lastEdgeBarrier = edge
@@ -113,7 +116,7 @@ func (s *VertexGraphSnapshot[S, T]) EdgeTombstone(marker SnapshotEdgeTombstone[S
 	}
 	last := s.lastEdgeD4
 	if !s.seeded || s.finished || s.edges || s.lastVertex != "" || !s.lastSourceD4.ContribID.IsZero() || marker.Tail == "" || marker.Head == "" ||
-		marker.Tail < last.Tail || marker.Tail == last.Tail && marker.Head <= last.Head ||
+		!s.wireOrder && (marker.Tail < last.Tail || marker.Tail == last.Tail && marker.Head <= last.Head) ||
 		marker.HLC == (hlc.Timestamp{}) || marker.Expiration.IsZero() {
 		return s.latch(fmt.Errorf("%w: unordered seeded Edge Snapshot tombstone", graphstore.ErrInvalidRow))
 	}
@@ -126,6 +129,9 @@ func (s *VertexGraphSnapshot[S, T]) EdgeTombstone(marker SnapshotEdgeTombstone[S
 	s.lastEdgeD4 = EdgeKey[S](edge)
 	if !s.now.Before(marker.Expiration) {
 		return s.latch(s.ctx.Err())
+	}
+	if err := s.flushWirePreimage(); err != nil {
+		return s.latch(err)
 	}
 	err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
 		recovery := s.rows.Recovery(staged)
@@ -164,8 +170,8 @@ func (s *VertexGraphSnapshot[S, T]) EdgeContributionTombstone(marker SnapshotEdg
 	last := s.lastSourceD4
 	if !s.seeded || s.finished || s.edges || s.lastVertex != "" ||
 		marker.Tail == "" || marker.Head == "" || marker.ContribID.IsZero() || marker.HLC == (hlc.Timestamp{}) || marker.Expiration.IsZero() ||
-		marker.Tail < last.Tail || marker.Tail == last.Tail && (marker.Head < last.Head ||
-		marker.Head == last.Head && bytes.Compare(marker.ContribID[:], last.ContribID[:]) <= 0) {
+		!s.wireOrder && (marker.Tail < last.Tail || marker.Tail == last.Tail && (marker.Head < last.Head ||
+			marker.Head == last.Head && bytes.Compare(marker.ContribID[:], last.ContribID[:]) <= 0)) {
 		return s.latch(fmt.Errorf("%w: unordered seeded Snapshot contribution tombstone", graphstore.ErrInvalidRow))
 	}
 	if last.ContribID.IsZero() && (s.lastEdgeBarrier != (EdgeKey[S]{}) || s.lastEdgeD4 != (EdgeKey[S]{})) {
@@ -175,6 +181,9 @@ func (s *VertexGraphSnapshot[S, T]) EdgeContributionTombstone(marker SnapshotEdg
 	}
 	if marker.Tail != last.Tail || marker.Head != last.Head {
 		if err := s.finishContributionDeleteGroup(); err != nil {
+			return s.latch(err)
+		}
+		if err := s.flushWirePreimage(); err != nil {
 			return s.latch(err)
 		}
 	}
@@ -266,7 +275,7 @@ func (s *VertexGraphSnapshot[S, T]) Edge(
 	if s.failure != nil {
 		return s.failure
 	}
-	if !s.seeded || s.finished || key.Tail == "" || key.Head == "" || sources == nil {
+	if !s.seeded || s.finished || key.Tail == "" || key.Head == "" || sources == nil || s.wireOrder && !noEndpointCreation {
 		return s.latch(fmt.Errorf("%w: unsupported seeded Edge Snapshot frame", graphstore.ErrInvalidRow))
 	}
 	if !s.edges {

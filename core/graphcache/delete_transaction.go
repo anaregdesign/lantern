@@ -132,7 +132,7 @@ func (c *GraphCache[S, T]) BeginReplicatedEdgeDelete(
 func (c *GraphCache[S, T]) PrepareEdgeDelete(
 	keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (*EdgeDeleteTransaction[S, T], error) {
-	return c.prepareEdgeDelete(context.Background(), keys, ts, expiration, true, false)
+	return c.prepareEdgeDelete(context.Background(), keys, ts, expiration, true, appliedEdgeDelete)
 }
 
 // PrepareReplicatedEdgeDelete is the non-applying counterpart to
@@ -140,7 +140,7 @@ func (c *GraphCache[S, T]) PrepareEdgeDelete(
 func (c *GraphCache[S, T]) PrepareReplicatedEdgeDelete(
 	keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (*EdgeDeleteTransaction[S, T], error) {
-	return c.prepareEdgeDelete(context.Background(), keys, ts, expiration, false, false)
+	return c.prepareEdgeDelete(context.Background(), keys, ts, expiration, false, appliedEdgeDelete)
 }
 
 // PrepareStoredEdgeDelete plans an exact Delete from a clean, committed graph
@@ -148,11 +148,11 @@ func (c *GraphCache[S, T]) PrepareReplicatedEdgeDelete(
 // preserving any existing tombstone. Local causal Deletes enforce the
 // caller's admission quota. Replica effects retain their granted admission.
 func (c *GraphCache[S, T]) PrepareStoredEdgeDelete(ctx context.Context, keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, local bool) (*EdgeDeleteTransaction[S, T], error) {
-	return c.prepareEdgeDelete(ctx, keys, ts, expiration, local, true)
+	return c.prepareEdgeDelete(ctx, keys, ts, expiration, local, storedEdgeDelete)
 }
 
 func (c *GraphCache[S, T]) prepareEdgeDelete(
-	ctx context.Context, keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict, stored bool,
+	ctx context.Context, keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict bool, mode edgeDeleteMode,
 ) (*EdgeDeleteTransaction[S, T], error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Delete requires a publication gate")
@@ -172,7 +172,7 @@ func (c *GraphCache[S, T]) prepareEdgeDelete(
 		}
 	}()
 	var err error
-	stage, err = c.prepareStagedEdgeDeleteLockedWithCapacity(ctx, keys, ts, expiration, c.applicationTime(), strict, stored)
+	stage, err = c.prepareStagedEdgeDeleteLockedWithCapacity(ctx, keys, ts, expiration, c.applicationTime(), strict, mode)
 	if err != nil {
 		return nil, err
 	}

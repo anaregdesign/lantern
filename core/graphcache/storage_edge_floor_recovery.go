@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"fmt"
+	"iter"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -20,6 +21,7 @@ type startupEdgeFloorRecovery struct {
 	omitBarriers   bool
 	writerCut      startupEdgeFloorHandoff
 	handoff        *startupEdgeFloorHandoff
+	topology       *startupEdgeTopology
 }
 
 // The completed private pass already checked the normalized floor rows. It
@@ -60,6 +62,13 @@ func (c *GraphCache[S, T]) prepareStartupEdgeFloorCensusLocked(ctx context.Conte
 		return err
 	}
 	at := c.storage.recoveryAt
+	startup := c.storage.startupEdgeFloors
+	var nextEdge func() (graphstore.EdgeRecoverySummary[S], error, bool)
+	if startup.topology != nil {
+		var stop func()
+		nextEdge, stop = iter.Pull2(c.storage.rows.Recovery(view.Rows()).Edges(ctx, at))
+		defer stop()
+	}
 	var physical, normalized graphstore.EdgeFloorCensus
 	var headers, omittedHeaders, identities int
 	var identityBytes, deadlineBytes uint64
@@ -69,6 +78,24 @@ func (c *GraphCache[S, T]) prepareStartupEdgeFloorCensusLocked(ctx context.Conte
 		}
 		key := EdgeKey[S](record.Key)
 		header, present := c.appliedEdgeBucketHeaderLocked(key)
+		if nextEdge != nil {
+			if present {
+				return fmt.Errorf("%w: qualified startup retained an Edge descriptor", graphstore.ErrInvalidRow)
+			}
+			if record.HeaderPresent {
+				recovered, err, more := nextEdge()
+				if err != nil {
+					return err
+				}
+				if !more || recovered.Key != record.Key || recovered.Edge != record.Header {
+					return fmt.Errorf("%w: startup Source order and causal headers differ", graphstore.ErrInvalidRow)
+				}
+				if recovered.Count != 0 {
+					header, present = record.Header, true
+				}
+				c.storage.recoveryExpired = c.storage.recoveryExpired || recovered.Expired || !present
+			}
+		}
 		if present {
 			if !record.HeaderPresent || header != record.Header {
 				return fmt.Errorf("%w: private Edge topology differs from its recovery row", graphstore.ErrInvalidRow)
@@ -98,10 +125,21 @@ func (c *GraphCache[S, T]) prepareStartupEdgeFloorCensusLocked(ctx context.Conte
 			identityBytes += causalEdgeEstimatedBytes(key)
 		}
 	}
-	if headers != c.edges.count() || omittedHeaders != c.storage.startupEdgeFloors.omittedHeaders || !sameEdgeFloorCensus(physical, census) {
+	if !sameEdgeFloorCensus(physical, census) {
+		return fmt.Errorf("%w: private Edge floors differ from their recovery census", graphstore.ErrInvalidRow)
+	}
+	if nextEdge != nil {
+		if _, err, more := nextEdge(); err != nil {
+			return err
+		} else if more || uint64(headers)+uint64(omittedHeaders) != startup.topology.stats.Edges {
+			return fmt.Errorf("%w: startup Source stream differs from verified topology totals", graphstore.ErrInvalidRow)
+		}
+		c.storage.unprojectedEdgeCount = headers
+		startup.omittedHeaders = omittedHeaders
+		c.storage.sourceOrderVerified.Store(true)
+	} else if headers != c.edges.count() || omittedHeaders != startup.omittedHeaders {
 		return fmt.Errorf("%w: private Edge rows differ from their recovery census", graphstore.ErrInvalidRow)
 	}
-	startup := c.storage.startupEdgeFloors
 	startup.normalized = normalized
 	c.edgeCausalIdentityCount = identities
 	c.edgeCausalUsageBytes = identityBytes
@@ -140,29 +178,35 @@ func (c *GraphCache[S, T]) reclaimStartupExpiryLocked(ctx context.Context) error
 		if err != nil {
 			return err
 		}
+		expected := graphstore.TombstoneWitnesses{Edge: startup.witness}
+		if topology := startup.topology; topology != nil {
+			expected.Vertex, expected.Contribution = topology.vertex, topology.contribution
+		}
+		var release []S
 		next, effects, selected, err := store.rows.ReclaimExpiredChunkChecked(ctx, store.db, store.recoveryAt, plan,
-			graphstore.TombstoneWitnesses{Edge: startup.witness}, func(gen uint64, _ *tarp.Snapshot, effects graphstore.ExpiryEffects[S]) error {
+			expected, func(gen uint64, snap *tarp.Snapshot, effects graphstore.ExpiryEffects[S]) error {
 				if startup.omitBarriers && (gen != startup.writerCut.generation || store.db.CommittedRevision() != startup.writerCut.revision) {
 					return fmt.Errorf("%w: private Edge barrier recovery cut drifted before expiry", graphstore.ErrInvalidRow)
 				}
-				return c.checkExpiryEffectsLocked(effects)
+				if err := c.checkExpiryEffectsLocked(effects); err != nil {
+					return err
+				}
+				release = nil
+				if topology := startup.topology; topology != nil {
+					if snap.Sequence() != topology.sequence {
+						return fmt.Errorf("%w: startup topology writer lost its predecessor cut", graphstore.ErrInvalidRow)
+					}
+					var err error
+					release, err = c.planStartupEndpointReleaseLocked(ctx, snap, gen, effects.Edges)
+					return err
+				}
+				return nil
 			})
 		if err != nil {
 			return err
 		}
 		if startup.omitBarriers && len(effects.Vertices)+len(effects.Sources)+len(effects.Edges)+len(effects.Floors) != 0 {
-			// A nonempty expiry chunk advances the application revision
-			// once, even if the writer replaces the physical generation.
-			// The writer above checked its predecessor under the DB lock.
-			// Only that commit can own the immediate next revision.
-			err = store.db.WithReadView(func(view *graphstore.ReadView) error {
-				if view.Revision != startup.writerCut.revision+1 {
-					return fmt.Errorf("%w: private Edge barrier recovery cut drifted after expiry", graphstore.ErrInvalidRow)
-				}
-				startup.writerCut = startupEdgeFloorHandoff{generation: view.Generation, revision: view.Revision}
-				return nil
-			})
-			if err != nil {
+			if err := c.advanceStartupExpiryCutLocked(ctx, startup, selected, len(effects.Edges)); err != nil {
 				return err
 			}
 		}
@@ -171,6 +215,7 @@ func (c *GraphCache[S, T]) reclaimStartupExpiryLocked(ctx context.Context) error
 		if err := c.StorageError(); err != nil {
 			return err
 		}
+		c.releaseMaintenanceEndpointsLocked(release)
 		cursor = next
 	}
 	return nil
@@ -190,6 +235,10 @@ func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Cont
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		if startup.omitBarriers && (view.Generation != startup.writerCut.generation || view.Revision != startup.writerCut.revision) {
 			return fmt.Errorf("%w: private Edge barrier recovery cut drifted", graphstore.ErrInvalidRow)
+		}
+		if topology := startup.topology; topology != nil &&
+			(!topology.matches(view) || topology.stats.Edges != uint64(c.storage.unprojectedEdgeCount)) {
+			return fmt.Errorf("%w: normalized startup topology differs from its selected cut", graphstore.ErrInvalidRow)
 		}
 		witness, err := view.EdgeTombstoneWitness(ctx)
 		if err != nil {

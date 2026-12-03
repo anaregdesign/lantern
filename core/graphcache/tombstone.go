@@ -266,6 +266,10 @@ func (c *GraphCache[S, T]) recordVertexDeleteFloorsLocked(key S, ts hlc.Timestam
 func (c *GraphCache[S, T]) DeleteEdgeHLC(tail, head S, ts hlc.Timestamp, expiration time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.hasEdgeFloorReplayLocked() && c.storage.edgeFloorReplayStats.durableBase {
+		_, existed := c.editDurableReplayEdgeFloorLocked(EdgeKey[S]{Tail: tail, Head: head}, ts, expiration, c.applicationTime(), deleteWrite)
+		return existed
+	}
 	if c.checkEdgeFloorProducerLocked(false) != nil {
 		return false
 	}

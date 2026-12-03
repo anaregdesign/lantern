@@ -102,6 +102,7 @@ type GraphOnlyReplayVertexProjection[S comparable, T any] struct {
 	causal            *replayVertexCausalAccounting
 	edgeFloors        *graphstore.EdgeFloorReplayOverlay[S, T]
 	edgeFloorRevision uint64
+	durableEdgeBase   bool
 	edgeCausal        *selectedEdgeCausalAccounting
 }
 
@@ -134,7 +135,7 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 	}
 	projection := &GraphOnlyReplayVertexProjection[S, T]{
 		graph: c, store: store, target: target, before: c.vertices, at: at, edgeFloors: store.edgeFloorReplay,
-		edgeFloorRevision: store.edgeFloorReplayStats.revision,
+		edgeFloorRevision: store.edgeFloorReplayStats.revision, durableEdgeBase: store.edgeFloorReplayStats.durableBase,
 	}
 	if dense {
 		projection.vertexCount = c.vertexCountLocked()
@@ -328,7 +329,18 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], t
 
 func (p *GraphOnlyReplayVertexProjection[S, T]) complete(ctx context.Context, view *graphstore.ReadView, omitConnected bool) error {
 	c := p.graph
-	if omitConnected && p.causal != nil && p.edgeCausal != nil && !p.store.recoveryExpired &&
+	if p.durableEdgeBase {
+		if !omitConnected || p.causal == nil || p.edgeCausal == nil || p.store.recoveryExpired {
+			return graphstore.ErrGenerationChanged
+		}
+		topology, err := view.Rows().VerifyTopology(ctx)
+		if err != nil {
+			return err
+		}
+		if topology.Edges != uint64(c.edges.count())+uint64(p.store.unprojectedEdgeCount) {
+			return fmt.Errorf("%w: selected replay Edge partition differs from the certified cut", graphstore.ErrInvalidRow)
+		}
+	} else if omitConnected && p.causal != nil && p.edgeCausal != nil && !p.store.recoveryExpired &&
 		!p.store.hasDetachedReset.Load() && len(p.store.contributionEdgeRetirements) == 0 {
 		var err error
 		omitConnected, err = c.qualifiesRestoredConnectedTopology(view)
@@ -350,6 +362,21 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) complete(ctx context.Context, vi
 				return err
 			}
 			count++
+			if p.durableEdgeBase {
+				if row.Vertex.Expiration.IsZero() {
+					continue
+				}
+				degree, err := p.store.rows.GetTopologyDegree(view.Snapshot, view.Generation, row.Key)
+				if err != nil {
+					return err
+				}
+				if degree != (graphstore.TopologyDegree{}) {
+					var zero T
+					c.vertices.UpsertWithExpiration(row.Key, zero, row.Vertex.Expiration)
+					c.vertices.ReleaseValue(row.Key)
+				}
+				continue
+			}
 			connected := !c.isolatedVertexLocked(row.Key)
 			if connected && omitConnected && row.Vertex.Expiration.IsZero() {
 				meta := graphstore.VertexMetadata{Expiration: row.Vertex.Expiration, HLC: row.Vertex.HLC}

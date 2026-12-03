@@ -3,12 +3,21 @@ package graphcache
 import (
 	"context"
 	"fmt"
+	"math"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/tarp"
 )
 
 type settledEdgeHeaderLookup[S comparable] func(EdgeKey[S]) (graphstore.Edge, bool, error)
+
+// UsesSettledUnprojectedEdgeHeaders reports whether the current GraphOnly
+// storage cut may serve Edge headers with no compatibility bucket.
+func (c *GraphCache[S, T]) UsesSettledUnprojectedEdgeHeaders() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.usesSettledUnprojectedEdgeHeadersLocked()
+}
 
 func (c *GraphCache[S, T]) usesSettledUnprojectedEdgeHeadersLocked() bool {
 	store := c.storage
@@ -17,8 +26,30 @@ func (c *GraphCache[S, T]) usesSettledUnprojectedEdgeHeadersLocked() bool {
 		store.sourceOrderVerified.Load() && c.readsCertifiedServingEdgeFloorsLocked()
 }
 
-// Borrow the current writer snapshot, not an earlier read that happens to
-// name the same lineage.
+// Check the durable-only occupancy before an accepted writer consumes it.
+func (c *GraphCache[S, T]) checkUnprojectedEdgeRetirementsLocked(count int) error {
+	if count != 0 && (!c.usesSettledUnprojectedEdgeHeadersLocked() || count > c.storage.unprojectedEdgeCount) {
+		return fmt.Errorf("%w: terminal Edges exceed unprojected occupancy", graphstore.ErrInvalidRow)
+	}
+	return nil
+}
+
+// The acknowledged writer proved that this exact temporary bucket still
+// has a retained durable header and that no pending effect needs its slot.
+func (c *GraphCache[S, T]) reelideSettledEdgeLocked(key EdgeKey[S], bucket *weight, lineage uint64) error {
+	store := c.storage
+	if !c.usesSettledUnprojectedEdgeHeadersLocked() || store.settledEdgeHeaderLineage != lineage {
+		return graphstore.ErrGenerationChanged
+	}
+	if store.unprojectedEdgeCount == math.MaxInt || c.edges.bucket(key.Tail, key.Head) != bucket {
+		return fmt.Errorf("%w: acknowledged Edge does not own its temporary projection", graphstore.ErrInvalidRow)
+	}
+	c.removeEdgeBucketLocked(key.Tail, key.Head)
+	store.unprojectedEdgeCount++
+	return nil
+}
+
+// The writer borrows its current snapshot with its exact sequence and lineage.
 func (c *GraphCache[S, T]) settledWriterEdgeHeaderLookupLocked(
 	ctx context.Context, snapshot *tarp.Snapshot, generation uint64,
 ) settledEdgeHeaderLookup[S] {
@@ -42,6 +73,18 @@ func (c *GraphCache[S, T]) settledWriterEdgeHeaderLookupLocked(
 func (c *GraphCache[S, T]) readSettledUnprojectedEdgeHeaderLocked(
 	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S],
 ) (graphstore.Edge, bool, error) {
+	if c.storage == nil {
+		return graphstore.Edge{}, false, graphstore.ErrGenerationChanged
+	}
+	incidence := &c.storage.pendingProtectedIncidence
+	incidence.mu.RLock()
+	defer incidence.mu.RUnlock()
+	return c.readSettledEdgeHeaderWithIncidenceLocked(ctx, view, key)
+}
+
+func (c *GraphCache[S, T]) readSettledEdgeHeaderWithIncidenceLocked(
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S],
+) (graphstore.Edge, bool, error) {
 	store := c.storage
 	if !c.usesSettledUnprojectedEdgeHeadersLocked() || view == nil || view.Database() != store.db ||
 		view.Lineage() != store.settledEdgeHeaderLineage {
@@ -51,15 +94,12 @@ func (c *GraphCache[S, T]) readSettledUnprojectedEdgeHeaderLocked(
 		return graphstore.Edge{}, false, err
 	}
 	physical := graphstore.EdgeKey[S](key)
-	if store.hasPendingEdgeFloor(key) || store.hasContributionEdgeDependencyLocked(key) ||
+	if store.hasPendingEdgeFloor(key) || store.pendingEdgeTopology.edits[key].owner != nil ||
+		store.hasContributionEdgeDependencyLocked(key) ||
 		store.detachedReset(physical) != nil || c.edges.bucket(key.Tail, key.Head) != nil {
 		return graphstore.Edge{}, false, errStoredEdgeAddNeedsOwner
 	}
-	incidence := &store.pendingProtectedIncidence
-	incidence.mu.RLock()
-	pending := len(incidence.byEndpoint[key.Tail][key]) != 0
-	incidence.mu.RUnlock()
-	if pending {
+	if len(store.pendingProtectedIncidence.byEndpoint[key.Tail][key]) != 0 {
 		return graphstore.Edge{}, false, errStoredEdgeAddNeedsOwner
 	}
 	stats, err := checkSettledEdgeHeaderIndexes(ctx, store.rows, view)

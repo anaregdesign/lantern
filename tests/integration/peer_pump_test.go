@@ -5051,7 +5051,7 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 				graph.RetainDanglingEdgeHistory()
 				return graph
 			}
-			origin := hlc.NodeID{21}
+			origin, predecessorOrigin := hlc.NodeID{21}, hlc.NodeID{22}
 			mutation := func(seq uint64, op *pb.MutationOp) *pb.Mutation {
 				stamp := &pb.HLCTimestamp{WallNs: at.Add(-time.Second).UnixNano() + int64(seq), NodeId: origin[:]}
 				return &pb.Mutation{NamespaceFormat: namespace, Origin: origin[:], Seq: seq, Hlc: stamp, Op: op}
@@ -5100,10 +5100,20 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 					if err != nil || !tc.finite {
 						return runtime, err
 					}
-					// Reopen before mounting the signed peer handler so both
-					// finite rows are restored from a committed provider cut.
+					// Reopen before mounting the signed peer handler so the
+					// finite rows and existing Edge come from a provider cut.
 					seed := mutation(1, put(vertex(tail, "old tail"), vertex(head, "head"), vertex(isolated, "old isolated")))
-					if err := errors.Join(runtime.Executor().ApplyMutation(ctx, seed), runtime.Close()); err != nil {
+					if err := runtime.Executor().ApplyMutation(ctx, seed); err != nil {
+						return nil, errors.Join(err, runtime.Close())
+					}
+					predecessor := &pb.Mutation{
+						NamespaceFormat: namespace, Origin: predecessorOrigin[:], Seq: 1,
+						Hlc: &pb.HLCTimestamp{WallNs: seed.GetHlc().GetWallNs() + 1, NodeId: predecessorOrigin[:]},
+						Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{
+							Edge: &pb.Edge{Tail: head, Head: head, Weight: 6},
+						}}},
+					}
+					if err := errors.Join(runtime.Executor().ApplyMutation(ctx, predecessor), runtime.Close()); err != nil {
 						return nil, err
 					}
 					return openData(path, id, log)
@@ -5118,11 +5128,11 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 			for _, node := range []int{0, 1} {
 				if tc.finite {
 					graph := f.data[node].GraphCache()
-					if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != 3 {
+					if !graph.OmitsPermanentIsolatedVertices() || !graph.UsesSettledUnprojectedEdgeHeaders() || graph.VertexCount() != 3 {
 						t.Fatalf("node %d did not restore the provider GraphOnly census", node)
 					}
 					// The Core helper walks resident descriptors. The backup
-					// acquired below must instead include all three stored rows.
+					// acquired below must include all three stored rows.
 					if resident := graph.SnapshotVertices(); len(resident) != 0 {
 						t.Fatalf("node %d retained isolated descriptors: %v", node, resident)
 					}
@@ -5182,16 +5192,23 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 				t.Fatal(ctx.Err())
 			}
 			prior := make(map[string]*pb.Vertex)
+			var priorEdges int
 			for _, frame := range finishBackup() {
 				if v := frame.GetVertex(); v != nil {
 					prior[v.GetKey()] = v
 				}
-				if frame.GetEdge() != nil {
-					t.Fatalf("pinned predecessor exposed selected Edge: %v", frame)
+				if edge := frame.GetEdge(); edge != nil {
+					priorEdges++
+					if !tc.finite || edge.GetTail() != head || edge.GetHead() != head || edge.GetWeight() != 6 {
+						t.Fatalf("pinned predecessor exposed unexpected Edge: %v", frame)
+					}
 				}
 			}
 			wantPrior := map[string]string{tail: "old tail", head: "head"}
 			if tc.finite {
+				if priorEdges != 1 {
+					t.Fatalf("pinned predecessor Edge count = %d, want 1", priorEdges)
+				}
 				wantPrior[isolated] = "old isolated"
 			}
 			if len(prior) != len(wantPrior) {
@@ -5215,6 +5232,12 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 					t.Fatalf("selected Vertex census = %d", runtime.GraphCache().VertexCount())
 				}
 				if tc.finite {
+					if !runtime.GraphCache().UsesSettledUnprojectedEdgeHeaders() || runtime.Executor().LocalSeq(predecessorOrigin) != 1 {
+						t.Fatal("selection or reopen lost the certified provider topology")
+					}
+					if weight, found := runtime.GraphCache().GetWeight(head, head); !found || weight != 6 {
+						t.Fatalf("predecessor Edge after selection = %g/%t", weight, found)
+					}
 					resident := make(map[string]time.Time)
 					for _, v := range runtime.GraphCache().SnapshotVertices() {
 						resident[v.Key] = v.Expiration
