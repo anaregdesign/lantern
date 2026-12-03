@@ -3002,7 +3002,10 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 			}
 			put("seed")
 			client := graphv1connect.NewLanternReplicationServiceClient(fixture.runtimes[1].HTTPClient(), fixture.servers[0].URL)
-			request := connect.NewRequest(&pb.SnapshotRequest{NamespaceFormat: "namespaced-v1", RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1})
+			request := connect.NewRequest(&pb.SnapshotRequest{
+				NamespaceFormat: "namespaced-v1", RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+				GraphOriginSection: test.finite,
+			})
 			if test.finite {
 				request.Header().Set(service.SnapshotTailHeader, "reserve-finite")
 			} else if test.reserve {
@@ -3019,8 +3022,19 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 			header := proto.Clone(stream.Msg().GetHeader()).(*pb.SnapshotHeader)
 			sourceID := hlc.NodeID{3}
 			origin := hex.EncodeToString(sourceID[:])
-			if header.GetCutoffLocalSeq() != 8 || header.GetCutoffSeqPerOrigin()[origin] != 8 {
+			if header.GetCutoffLocalSeq() != 8 {
 				t.Fatalf("unexpected native Snapshot cut: %+v", header)
+			}
+			frontier := header.GetGraphOriginSection()
+			row := binary.BigEndian.AppendUint64(append([]byte(nil), sourceID[:]...), 8)
+			digest := sha256.Sum256(row)
+			if test.finite {
+				if frontier.GetCount() != 1 || !bytes.Equal(frontier.GetSha256(), digest[:]) ||
+					len(header.GetCutoffSeqPerOrigin()) != 0 {
+					t.Fatalf("finite Snapshot changed the counted Origin cut: %v", header)
+				}
+			} else if frontier != nil || header.GetCutoffSeqPerOrigin()[origin] != 8 {
+				t.Fatalf("unexpected inline native Snapshot origin: %v", header)
 			}
 			token := stream.ResponseHeader().Get(service.SnapshotTailHeader)
 			if (token != "") != test.reserve {
@@ -3050,6 +3064,12 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 					t.Fatal("native Snapshot has a frame after its footer")
 				}
 				switch frame := stream.Msg().GetEntry().(type) {
+				case *pb.SnapshotResponse_OriginChunk:
+					if !test.finite || counts.GetVertexCount() != 0 || counts.GetOriginCount() != 0 ||
+						frame.OriginChunk.GetStart() != 0 || !bytes.Equal(frame.OriginChunk.GetRows(), row) {
+						t.Fatalf("unexpected signed Origin chunk: %v", frame.OriginChunk)
+					}
+					counts.OriginCount++
 				case *pb.SnapshotResponse_Vertex:
 					vertex := frame.Vertex.GetVertex()
 					if !strings.HasPrefix(vertex.GetKey(), "data:seed-") || seen[vertex.GetKey()] || vertex.GetString_() != "value" {
@@ -3068,7 +3088,8 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 			if err := stream.Err(); err != nil && !errors.Is(err, io.EOF) {
 				t.Fatal("native Snapshot did not complete", err)
 			}
-			if counts.GetVertexCount() != 8 || footer == nil || !proto.Equal(footer, counts) {
+			if counts.GetVertexCount() != 8 || counts.GetOriginCount() != frontier.GetCount() ||
+				footer == nil || !proto.Equal(footer, counts) {
 				t.Fatalf("native Snapshot count mismatch: observed=%+v footer=%+v", counts, footer)
 			}
 			_ = stream.Close()
