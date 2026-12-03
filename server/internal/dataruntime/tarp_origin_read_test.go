@@ -815,7 +815,7 @@ func TestReceiptBaselineOriginCutSeparatesDriftFromCorruption(t *testing.T) {
 				return err
 			}
 			defer cut.close()
-			observed, err = executor.verifyReceiptBaselineOrigins(ctx, cut, nil, candidate)
+			observed, err = executor.verifyReceiptBaselineOrigins(ctx, cut, nil, candidate, nil)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -829,7 +829,7 @@ func TestReceiptBaselineOriginCutSeparatesDriftFromCorruption(t *testing.T) {
 				return err
 			}
 			defer cut.close()
-			_, err = executor.verifyReceiptBaselineOrigins(ctx, cut, &observed, candidate)
+			_, err = executor.verifyReceiptBaselineOrigins(ctx, cut, &observed, candidate, nil)
 			return err
 		})
 	}

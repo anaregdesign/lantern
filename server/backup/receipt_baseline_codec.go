@@ -71,7 +71,7 @@ func (ReceiptBaselineCodec) EncodeCombinedReceiptBaseline(
 	ctx context.Context,
 	capture dataruntime.ReceiptWholeStateCapture,
 ) ([]byte, error) {
-	if capture.ActiveSource != nil || capture.RetiredSource != nil {
+	if capture.ActiveSource != nil || capture.RetiredSource != nil || capture.OriginSource != nil {
 		return nil, errReceiptCombinedBaseline
 	}
 	active, retired, err := encodeReceiptBaselineSections(ctx, capture)
@@ -155,6 +155,7 @@ func validateReceiptBaselineCapture(ctx context.Context, capture dataruntime.Rec
 		Graph:        capture.Graph,
 		graphSource:  capture.GraphSource,
 		activeSource: capture.ActiveSource,
+		originSource: capture.OriginSource,
 		Receipts:     capture.Receipts,
 		Policy:       capture.Policy,
 		Origins:      capture.Origins,
@@ -250,6 +251,7 @@ func receiptBaselineCandidate(archive wholeStateArchive, stage *receiptWholeStat
 		Retired:         retired,
 		Policy:          stage.policy,
 		Origins:         append([]dataruntime.OriginState(nil), stage.origins...),
+		OriginSource:    archive.originSource,
 		CutoffLocalSeq:  stage.cutoffLocalSeq,
 		CutoffHLC:       stage.cutoffHLC,
 	}

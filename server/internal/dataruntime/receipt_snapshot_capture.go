@@ -42,6 +42,15 @@ type ReceiptWholeStateCapture struct {
 	RetiredSpool *RetiredBaselineSpool
 	Policy       mutationreceipt.Config
 	Origins      []OriginState
+	// OriginSource borrows the verified native Frontier instead of Origins.
+	OriginSource *SealedReceiptOriginSource
+}
+
+func (c ReceiptWholeStateCapture) OriginCount() uint64 {
+	if c.OriginSource != nil {
+		return c.OriginSource.Count()
+	}
+	return uint64(len(c.Origins))
 }
 
 // ReceiptWholeStateSource binds a logical replication image to a single

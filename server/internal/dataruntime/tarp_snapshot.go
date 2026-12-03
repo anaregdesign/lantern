@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"time"
 
@@ -982,12 +983,13 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 			return nil, err
 		}
 	}
-	originProof, err := stageTarpOrigins(ctx, target, item.capture.Origins)
+	originRows := receiptBaselineOriginRows(ctx, item.capture.Origins, item.capture.OriginSource)
+	originProof, err := stageTarpOrigins(ctx, target, originRows)
 	if err != nil {
 		return nil, err
 	}
 	origins, err := sealStagedTarpOrigins(ctx, target, tarpRelayCut{
-		receipts: true, origins: uint64(len(item.capture.Origins)), originProof: originProof,
+		receipts: true, origins: item.capture.OriginCount(), originProof: originProof,
 	}, s.runtime.tarp.requiresOriginRecovery())
 	if err != nil {
 		return nil, receiptBaselineGraphStageError(ctx, err)
@@ -1187,10 +1189,10 @@ func (s *Executor) snapshotGraphReuseProbeError(ctx context.Context, err error) 
 	return s.storageFault()
 }
 
-func stageTarpOrigins(ctx context.Context, target *graphstore.Generation, origins []OriginState) (tarpOriginProofRef, error) {
+func stageTarpOrigins(ctx context.Context, target *graphstore.Generation, origins iter.Seq2[OriginState, error]) (tarpOriginProofRef, error) {
 	stage := newTarpOriginStage(ctx, target)
-	for _, state := range origins {
-		if err := ctx.Err(); err != nil {
+	for state, err := range origins {
+		if err != nil {
 			return tarpOriginProofRef{}, err
 		}
 		if err := stage.add(state); err != nil {

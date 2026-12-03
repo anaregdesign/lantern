@@ -105,6 +105,12 @@ func (s *Executor) installReceiptBaseline(
 	if incoming.ActiveSource != capture.ActiveSource || (incoming.ActiveSource != nil && incoming.PrepareGraph == nil) {
 		return fmt.Errorf("%w: baseline active source differs from the native cut", errReceiptBaselineMarker)
 	}
+	if incoming.OriginSource != capture.OriginSource ||
+		(incoming.OriginSource != nil && (incoming.PrepareGraph == nil ||
+			!s.runtime.tarp.requiresOriginRecovery() || len(incoming.Origins) != 0 ||
+			!incoming.OriginSource.MatchesGraph(capture.GraphSource))) {
+		return fmt.Errorf("%w: baseline Origin source differs from the native cut", errReceiptBaselineMarker)
+	}
 	incomingReceipts := capture.Receipts
 	if incoming.PrepareGraph != nil {
 		if capture.GraphSource == nil || ownership != OwnedGraphFrames {
@@ -269,7 +275,7 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 			return fmt.Errorf("service: certify current Tarp receipt state: %w", err)
 		}
 		originCut := s.publishedOriginsOn(view)
-		observed.origins, err = s.verifyReceiptBaselineOrigins(ctx, originCut, nil, incoming.Origins)
+		observed.origins, err = s.verifyReceiptBaselineOrigins(ctx, originCut, nil, incoming.Origins, incoming.OriginSource)
 		if err != nil {
 			return err
 		}
@@ -370,6 +376,7 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 			Retired:      retiredSnapshot,
 			RetiredSpool: retiredSpool,
 			Origins:      incoming.Origins,
+			OriginSource: incoming.OriginSource,
 		},
 		candidate:     incoming,
 		activeWitness: activeWitness,
@@ -494,7 +501,7 @@ func (s *Executor) commitReceiptBaselineAttempt(
 				return errReceiptBaselineInstallDrift
 			}
 		}
-		if _, err := s.verifyReceiptBaselineOrigins(ctx, s.publishedOriginsOn(view), &observed.origins, prepared.capture.Origins); err != nil {
+		if _, err := s.verifyReceiptBaselineOrigins(ctx, s.publishedOriginsOn(view), &observed.origins, prepared.capture.Origins, prepared.capture.OriginSource); err != nil {
 			return err
 		}
 		// The final proof consumed this view. The exclusive publication cut

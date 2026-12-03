@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"iter"
 	"sync"
 
 	"connectrpc.com/connect"
@@ -457,6 +458,7 @@ type receiptBaselineOriginObservation struct {
 // dominance, since an altered primary row can otherwise imitate either.
 func (s *Executor) verifyReceiptBaselineOrigins(
 	ctx context.Context, current tarpPublishedOriginCut, observed *receiptBaselineOriginObservation, candidate []OriginState,
+	source *SealedReceiptOriginSource,
 ) (receiptBaselineOriginObservation, error) {
 	manifest, err := current.manifest(ctx)
 	if err != nil {
@@ -465,14 +467,19 @@ func (s *Executor) verifyReceiptBaselineOrigins(
 	currentOrigins := receiptBaselineOriginObservation{count: manifest.origins, root: manifest.originProof}
 	drifted := observed != nil && *observed != currentOrigins
 	var dominanceErr error
-	err = validateOriginStateDominance(candidate, func(accept func(OriginState) error) error {
+	visit := func(accept func(OriginState) error) error {
 		return current.visitRows(ctx, manifest, func(row OriginState) error {
 			if !drifted && dominanceErr == nil {
 				dominanceErr = accept(row)
 			}
 			return nil
 		})
-	})
+	}
+	if source != nil {
+		err = validateSealedOriginDominance(source.Rows(ctx), visit)
+	} else {
+		err = validateOriginStateDominance(candidate, visit)
+	}
 	if err != nil {
 		return receiptBaselineOriginObservation{}, err
 	}
@@ -480,6 +487,45 @@ func (s *Executor) verifyReceiptBaselineOrigins(
 		return receiptBaselineOriginObservation{}, errReceiptBaselineInstallDrift
 	}
 	return currentOrigins, dominanceErr
+}
+
+// Compare in Origin order while the receiver verifies its whole pinned cut.
+// The reader must reach its terminal proof even when comparison stopped at
+// an earlier missing row, or when the receiver has no Origins to compare.
+func validateSealedOriginDominance(
+	rows iter.Seq2[OriginState, error], visit func(func(OriginState) error) error,
+) error {
+	next, stop := iter.Pull2(rows)
+	defer stop()
+	var row OriginState
+	var gotRow bool
+	var sourceErr error
+	if err := visit(func(existing OriginState) error {
+		for !gotRow || bytes.Compare(row.Origin[:], existing.Origin[:]) < 0 {
+			row, sourceErr, gotRow = next()
+			if sourceErr != nil {
+				return sourceErr
+			}
+			if !gotRow {
+				return errOriginStateRegresses
+			}
+		}
+		if row.Origin != existing.Origin ||
+			!baselineOriginDominates(row, originRow{seq: existing.LastSeq, hlc: existing.LastHLC}) {
+			return errOriginStateRegresses
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if sourceErr != nil {
+		return sourceErr
+	}
+	for {
+		if _, err, ok := next(); !ok || err != nil {
+			return err
+		}
+	}
 }
 
 func (s *Executor) recoveryOriginSequence(ctx context.Context, id hlc.NodeID) (uint64, error) {

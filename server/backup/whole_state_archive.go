@@ -53,6 +53,7 @@ type wholeStateArchive struct {
 	Graph          []*pb.SnapshotResponse
 	graphSource    dataruntime.ReceiptBaselineGraphSource
 	activeSource   *dataruntime.SealedActiveReceiptSource
+	originSource   *dataruntime.SealedReceiptOriginSource
 	nativeIdentity bool
 	Receipts       mutationreceipt.Snapshot
 	Policy         mutationreceipt.Config
@@ -105,7 +106,11 @@ func writeValidatedWholeStateArchive(ctx context.Context, w io.Writer, a wholeSt
 	if a.activeSource != nil {
 		activeCount = a.activeSource.Count()
 	}
-	counts := []uint64{uint64(graphCount), activeCount, uint64(len(a.Origins))}
+	originCount := uint64(len(a.Origins))
+	if a.originSource != nil {
+		originCount = a.originSource.Count()
+	}
+	counts := []uint64{uint64(graphCount), activeCount, originCount}
 	return writeArchiveSection(ctx, w, header.Bytes(), counts, func(visit func(byte, []byte) error) error {
 		return visitWholeStateArchiveRecords(ctx, a, visit)
 	})
@@ -266,10 +271,24 @@ func visitWholeStateArchiveRecords(ctx context.Context, a wholeStateArchive, vis
 			}
 		}
 	}
-	for _, origin := range a.Origins {
+	writeOrigin := func(origin dataruntime.OriginState) error {
 		payload := encodeArchiveOrigin(origin)
-		if err := visit(wholeStateOriginRecord, payload); err != nil {
-			return err
+		return visit(wholeStateOriginRecord, payload)
+	}
+	if a.originSource != nil {
+		for origin, err := range a.originSource.Rows(ctx) {
+			if err != nil {
+				return err
+			}
+			if err := writeOrigin(origin); err != nil {
+				return err
+			}
+		}
+	} else {
+		for _, origin := range a.Origins {
+			if err := writeOrigin(origin); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -396,6 +415,9 @@ func validateWholeStateArchive(a wholeStateArchive) error {
 	if a.activeSource != nil && (a.graphSource == nil || !a.activeSource.Matches(a.graphSource, a.Receipts) ||
 		a.activeSource.Count() > uint64(a.Policy.MaxEntries)) {
 		return wholeStateArchiveError("active receipt source differs from its sealed cut")
+	}
+	if a.originSource != nil && (a.graphSource == nil || len(a.Origins) != 0 || !a.originSource.MatchesGraph(a.graphSource)) {
+		return wholeStateArchiveError("Origin source differs from its sealed cut")
 	}
 	validateReceipts := mutationreceipt.ValidateSnapshot
 	if a.graphSource != nil {

@@ -392,7 +392,7 @@ func (c *ReceiptSnapshotCollector) collect(
 	if activeReceipts > c.config.Limits.MaxActiveReceipts ||
 		retiredEpochs > c.config.Limits.MaxRetiredEpochs ||
 		retiredReceipts > c.config.Limits.MaxRetiredReceipts ||
-		uint64(len(capture.Origins)) > c.config.Limits.MaxOrigins ||
+		capture.OriginCount() > c.config.Limits.MaxOrigins ||
 		uint64(sealed.BodyCount()) > c.config.Limits.MaxGraphFrames {
 		return nil, receiptSnapshotCollectError("decoded section count exceeds limit")
 	}

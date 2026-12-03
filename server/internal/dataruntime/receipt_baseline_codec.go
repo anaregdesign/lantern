@@ -82,6 +82,7 @@ type ReceiptBaselineCandidate struct {
 	RetiredSource  *SealedRetiredReceiptSource
 	Policy         mutationreceipt.Config
 	Origins        []OriginState
+	OriginSource   *SealedReceiptOriginSource
 	CutoffLocalSeq uint64
 	CutoffHLC      hlc.Timestamp
 }
