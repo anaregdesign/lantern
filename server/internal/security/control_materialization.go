@@ -47,6 +47,11 @@ type s2LocalReceipt struct {
 	ControlPrefix [32]byte
 }
 
+type s2LocalCommittedCut struct {
+	receipt  s2LocalReceipt
+	semantic SemanticCut
+}
+
 // Only the active handle is accepted, including after release and reprepare.
 // Payload, state, budget and predecessor are never supplied through the token.
 type s2LocalPlan struct {
@@ -364,20 +369,21 @@ func (o *s2LocalOwner) CommitPrepared(p *s2LocalPlan) (_ s2LocalReceipt, err err
 	return o.receipt, nil
 }
 
-func (o *s2LocalOwner) ReadLocalCut() (*S1ApplyState, s2LocalReceipt, error) {
+func (o *s2LocalOwner) readCommittedCut() (s2LocalCommittedCut, error) {
 	if o == nil || o.admissionClosed.Load() {
-		return nil, s2LocalReceipt{}, errS2LocalClosed
+		return s2LocalCommittedCut{}, errS2LocalClosed
 	}
 	o.gate.Lock()
 	defer o.gate.Unlock()
 	if err := o.readyLocked(); err != nil {
-		return nil, s2LocalReceipt{}, err
+		return s2LocalCommittedCut{}, err
 	}
-	state, err := s2DetachState(o.state)
-	if err != nil {
-		return nil, s2LocalReceipt{}, err
+	s, r := o.state, o.receipt
+	if s == nil || s.projection == nil || s.slot != r.ControlSlot || s.prefix != r.ControlPrefix {
+		o.unknown = errS2LocalUnknown
+		return s2LocalCommittedCut{}, o.unknown
 	}
-	return state, o.receipt, nil
+	return s2LocalCommittedCut{receipt: r, semantic: s.projection.cut}, nil
 }
 
 func (o *s2LocalOwner) LookupOriginal(id FullChangeID) (S1LookupState, *OriginalOutcome, s2LocalReceipt, error) {

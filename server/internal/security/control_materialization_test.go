@@ -17,6 +17,22 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
+func (o *s2LocalOwner) ReadLocalCut() (*S1ApplyState, s2LocalReceipt, error) {
+	if o == nil || o.admissionClosed.Load() {
+		return nil, s2LocalReceipt{}, errS2LocalClosed
+	}
+	o.gate.Lock()
+	defer o.gate.Unlock()
+	if err := o.readyLocked(); err != nil {
+		return nil, s2LocalReceipt{}, err
+	}
+	state, err := s2DetachState(o.state)
+	if err != nil {
+		return nil, s2LocalReceipt{}, err
+	}
+	return state, o.receipt, nil
+}
+
 func TestS2LocalOwnerCompleteMaterialization(t *testing.T) {
 	g, want, history, original := s2TestHistory(t)
 	scope := s2OwnerTestScope(g)
@@ -34,6 +50,10 @@ func TestS2LocalOwnerCompleteMaterialization(t *testing.T) {
 	if err != nil || genesis.LocalIndex != 1 || genesis.ControlSlot != 0 {
 		t.Fatal(genesis, err)
 	}
+	cut, err := o.readCommittedCut()
+	if err != nil || cut.receipt != genesis || cut.semantic != g.state.projection.cut {
+		t.Fatal("unexpected committed genesis cut", cut, err)
+	}
 	for i, next := range history {
 		p, err := o.PrepareNext(next)
 		if err != nil {
@@ -50,6 +70,10 @@ func TestS2LocalOwnerCompleteMaterialization(t *testing.T) {
 		}
 		if r.LocalIndex != uint64(i)+2 || r.ControlSlot != uint64(i)+1 || r.ScopeDigest != scope.digest() {
 			t.Fatal(r)
+		}
+		cut, err = o.readCommittedCut()
+		if err != nil || cut.receipt != r || cut.semantic != o.state.projection.cut {
+			t.Fatal("unexpected committed cut after transition", cut, err)
 		}
 		actual, count, err := s2LocalFiles(path, scope.Storage)
 		if err != nil || actual != before+charge || actual != o.used || count != r.LocalIndex {
@@ -86,6 +110,29 @@ func TestS2LocalOwnerCompleteMaterialization(t *testing.T) {
 	state, _, err = o.ReadLocalCut()
 	if err != nil || state.projection.lineage[s1Bob()] == 999 || state.ledger[original.id] == nil {
 		t.Fatal("state escaped", err)
+	}
+}
+
+func TestS2LocalOwnerReadCommittedCutRejectsSplitReceipt(t *testing.T) {
+	genesis, _, _, _ := s2TestHistory(t)
+	owner, err := createS2Local(filepath.Join(t.TempDir(), "materialized.wal"), s2OwnerTestScope(genesis), genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := owner.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	// A receipt for a different cut must never accompany the current policy cut.
+	owner.receipt.ControlPrefix[0] ^= 1
+	if cut, err := owner.readCommittedCut(); !errors.Is(err, errS2LocalUnknown) || cut != (s2LocalCommittedCut{}) {
+		t.Fatal("split receipt remained readable", cut, err)
+	}
+	owner.receipt.ControlPrefix[0] ^= 1
+	if _, err := owner.readCommittedCut(); !errors.Is(err, errS2LocalUnknown) {
+		t.Fatal("in-place correction cleared the unknown cut", err)
 	}
 }
 

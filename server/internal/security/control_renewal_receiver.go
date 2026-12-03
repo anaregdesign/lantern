@@ -39,7 +39,7 @@ func (r *authorityRenewalReceiver) challenge() ([]byte, error) {
 	if r.closed || !r.kernel.configuredReadyLocked() || r.kernel.readyLocked() != nil || r.kernel.chosen != nil || r.pending != nil {
 		return nil, errAuthorityRenewal
 	}
-	s, receipt, err := r.kernel.b.ReadLocalCut()
+	cut, err := r.kernel.b.readCommittedCut()
 	if err != nil {
 		r.kernel.unknown = err
 		return nil, err
@@ -54,7 +54,8 @@ func (r *authorityRenewalReceiver) challenge() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	statement := authorityRenewalStatement{1, r.kernel.trust.scope, r.kernel.trust.memberSet, r.workloads, start.profile, r.kernel.config.Member, start.stamp.process, challenge, s.slot, s.prefix, receipt.CapsuleDigest, s.projection.cut, authorityRenewalLifetime}
+	receipt := cut.receipt
+	statement := authorityRenewalStatement{1, r.kernel.trust.scope, r.kernel.trust.memberSet, r.workloads, start.profile, r.kernel.config.Member, start.stamp.process, challenge, receipt.ControlSlot, receipt.ControlPrefix, receipt.CapsuleDigest, cut.semantic, authorityRenewalLifetime}
 	raw, err := signAuthorityRenewalRequest(statement, r.kernel.trust, r.workloads, r.kernel.key)
 	if err != nil {
 		return nil, err

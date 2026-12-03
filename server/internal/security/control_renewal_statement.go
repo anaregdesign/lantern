@@ -128,13 +128,14 @@ func (o *s2cParticipant) signAuthorityRenewal(raw []byte, workloads [32]byte, el
 	if err != nil {
 		return nil, err
 	}
-	state, receipt, err := o.b.ReadLocalCut()
+	cut, err := o.b.readCommittedCut()
 	if err != nil {
 		o.unknown = err
 		return nil, err
 	}
 	s := r.statement
-	if state.slot != s.Slot || state.prefix != s.Prefix || state.projection.cut != s.Cut || receipt.CapsuleDigest != s.Capsule ||
+	receipt := cut.receipt
+	if cut.semantic != s.Cut || receipt.CapsuleDigest != s.Capsule ||
 		receipt.ControlSlot != s.Slot || receipt.ControlPrefix != s.Prefix || o.replayState.slot != s.Slot || o.replayState.prefix != s.Prefix ||
 		(o.accepted != nil && o.accepted.slot > s.Slot) {
 		return nil, errAuthorityRenewal
