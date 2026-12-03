@@ -375,41 +375,47 @@ func vertexDeleteWALKeys(keys []string, outcomes graphcache.DeleteOutcomes) []st
 	return distinct
 }
 
-// localVertexWALApproval binds Search admission to the exact owned local
-// envelope. It lives only as long as a staged attempt or a pending repair.
-// It does not authorize admitting the current postimage during repair.
+// localVertexWALApproval binds an original pending effect to the Search
+// evidence from its first write. Repairs borrow this immutable approval.
 type localVertexWALApproval struct {
 	effect       mutationlog.MutationOp
-	diskRequired bool
 	diskApproved bool
 }
 
-// localVertexWALWriter carries the fresh stage or the current applied graph
-// into the same publication. A pending repair retains only the approval and
-// envelope, never the stage or its undo journal.
+// localVertexWALWriter carries the staged write or the original repair into
+// the same physical owner. A fresh attempt receives Search evidence only
+// when the adapter returns; the pending owner never retains this writer.
 type localVertexWALWriter struct {
 	graphcache.StorageRowWriter[string, *pb.Vertex]
-	approval  *localVertexWALApproval
-	repairing bool
-	dirtyCut  bool
+	effect   mutationlog.MutationOp
+	approval *localVertexWALApproval // Only a repair borrows an approval.
+	search   localVertexWALSearchAttempt
+	dirtyCut bool
 }
 
+type localVertexWALSearchAttempt struct {
+	required bool
+	approved bool
+}
+
+func (w *localVertexWALWriter) repairing() bool { return w.approval != nil }
+
 func (w *localVertexWALWriter) matches(op mutationlog.MutationOp) bool {
-	if w == nil || w.approval == nil {
+	if w == nil {
 		return false
 	}
 	switch effect := op.(type) {
 	case *graphPutEffectEnvelope:
-		return effect != nil && w.approval.effect == effect
+		return effect != nil && w.effect == effect && (!w.repairing() || w.approval.effect == effect)
 	case *graphDeleteEffectEnvelope:
-		return effect != nil && w.approval.effect == effect
+		return effect != nil && w.effect == effect && (!w.repairing() || w.approval.effect == effect)
 	default:
 		return false
 	}
 }
 
 func (w *localVertexWALWriter) requiresSearchAdmission() bool {
-	_, put := w.approval.effect.(*graphPutEffectEnvelope)
+	_, put := w.effect.(*graphPutEffectEnvelope)
 	return put
 }
 
@@ -424,7 +430,7 @@ func (s *Executor) commitLocalVertexWALLocked(
 	effect mutationlog.MutationOp, ts hlc.Timestamp, writer *localVertexWALWriter, release func(mutationlog.Entry),
 ) error {
 	var window graphstore.RowApplyWindow
-	if !writer.repairing && writer.requiresSearchAdmission() {
+	if !writer.repairing() && writer.requiresSearchAdmission() {
 		window = s.replicationCutMu.priorGraphApplyWindow(s.runtime.tarp.db)
 	}
 	_, err := s.commitStagedMutationLocked(effect, ts, writer, window, release)
@@ -760,8 +766,7 @@ func (s *Executor) applyPeerFloorFreeVertexDelete(ctx context.Context, m *pb.Mut
 func (s *Executor) publishStagedLocalVertexWALLocked(
 	ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, stage stagedGraph, dirty bool, publication *stagedPublication,
 ) error {
-	approval := &localVertexWALApproval{effect: effect}
-	writer := &localVertexWALWriter{StorageRowWriter: stage, approval: approval, dirtyCut: dirty}
+	writer := &localVertexWALWriter{StorageRowWriter: stage, effect: effect, dirtyCut: dirty}
 	if publication != nil {
 		publication.graph = stage
 		ts := hlcFromProto(effect.GraphMutation().GetHlc())
@@ -791,7 +796,7 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 				return connect.NewError(connect.CodeUnavailable, err)
 			}
 		}
-		if approval.diskRequired && !approval.diskApproved {
+		if writer.search.required && !writer.search.approved {
 			return connect.NewError(connect.CodeUnavailable, fmt.Errorf("local Vertex publication before Search admission: %w", err))
 		}
 		// Match graph-first semantics after admission. A definite write
@@ -825,6 +830,7 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 				err = errors.Join(err, s.bindRejectedLocalVertexPut(context.Background(), put))
 			}
 		}
+		approval := &localVertexWALApproval{effect: effect, diskApproved: writer.search.approved}
 		return s.retainLocalGraphPublicationLocked(effect.GraphMutation(), effect, approval, err)
 	}
 	return nil

@@ -246,17 +246,19 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 	}
 	localVertex, _ := staged.(*localVertexWALWriter)
+	freshLocalVertex := localVertex != nil && !localVertex.repairing() && localVertex.requiresSearchAdmission()
+	var searchAttempt localVertexWALSearchAttempt
 	if localVertex != nil {
 		if !localVertex.matches(entry.Op) {
 			return nil, abort(errors.New("local Vertex WAL writer does not own the mutation effect"))
 		}
-		if localVertex.repairing {
+		if localVertex.repairing() {
 			if r.diskAdmission && localVertex.requiresSearchAdmission() && !localVertex.approval.diskApproved {
 				return nil, abort(search.ErrIndexIncomplete)
 			}
 		} else {
-			localVertex.approval.diskRequired = r.diskAdmission && localVertex.requiresSearchAdmission()
-			localVertex.approval.diskApproved = false
+			searchAttempt.required = r.diskAdmission && freshLocalVertex
+			defer func() { localVertex.search = searchAttempt }()
 		}
 	}
 	if fault := r.replayReadFault.Load(); fault != nil {
@@ -318,7 +320,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 		switch {
 		case staged == nil:
 			staged = vertexWrite
-		case localVertex != nil && localVertex.repairing:
+		case localVertex != nil && localVertex.repairing():
 			if effect, ok := entry.Op.(*graphDeleteEffectEnvelope); ok && r.receiptPolicy == nil && vertexOwner.absence != nil {
 				keys = graphOnlyDeleteStorageKeys(keys, effect)
 			}
@@ -351,6 +353,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 	}()
 	prepare := func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+		// The oversized path can prepare again on the same pin. Only the
+		// final prepare can supply the attempt's Search evidence.
+		searchAttempt.approved = false
 		cut, err := r.readCut(snap, gen)
 		if err != nil {
 			return err
@@ -392,10 +397,6 @@ func (r *tarpRelay) writeWithApplyWindow(
 			publicationReady = true
 		}
 		if r.trackSearch {
-			freshLocalVertex := localVertex != nil && !localVertex.repairing && localVertex.requiresSearchAdmission()
-			if freshLocalVertex {
-				localVertex.approval.diskApproved = false
-			}
 			stageGraph := func(batch graphstore.Writer) error {
 				return r.stage(context.Background(), gen, snap, batch, keys, staged)
 			}
@@ -437,7 +438,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 				return err
 			}
 			if freshLocalVertex && check != nil {
-				localVertex.approval.diskApproved = true
+				searchAttempt.approved = true
 			}
 		} else if err = r.stage(context.Background(), gen, snap, batch, keys, staged); err != nil {
 			return err
@@ -520,7 +521,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 				vertexKeys = keys.Vertices
 				keys.Vertices = nil
 				keys.SkipImplicitVertices = true
-			} else if staged == nil || localVertex != nil && localVertex.repairing {
+			} else if staged == nil || localVertex != nil && localVertex.repairing() {
 				r.graph.StorageVertexRowsPublished(keys.Vertices)
 				keys.Vertices = nil
 			}

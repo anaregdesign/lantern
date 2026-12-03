@@ -646,7 +646,8 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time,
 	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
 	stage := rt.tarp.stage
 	fail := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("injected write rejection")}
-	var approved *localVertexWALApproval
+	var approval *localVertexWALApproval
+	var original mutationlog.MutationOp
 	var repaired, peerCanCommit bool
 	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
 		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
@@ -661,24 +662,21 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time,
 			}
 			return fail
 		}
-		if local.repairing {
-			if local.approval != approved || !local.matches(approved.effect) || !local.approval.diskApproved {
+		if local.repairing() {
+			if local.approval != approval || !local.matches(original) {
 				t.Fatal("repair lacks the original Graph/Search approval")
 			}
-			copy := *approved.effect.(*graphPutEffectEnvelope)
+			copy := *original.(*graphPutEffectEnvelope)
 			if local.matches(&copy) {
 				t.Fatal("a separate write borrowed the original approval")
 			}
 			repaired = true
 			return nil
 		}
-		// Model successful admission at the original stage, then a definite
-		// failure before graph, relay or origin rows reach disk.
-		if approved != nil {
+		if original != nil {
 			t.Fatal("a retry re-ran the original admission")
 		}
-		approved = local.approval
-		approved.diskRequired, approved.diskApproved = true, true
+		original = local.effect
 		return fail
 	}
 	const key, otherKey = "item", "independent"
@@ -702,8 +700,12 @@ func checkExactVertexPutRepair(t *testing.T, peerFirst bool, deadline time.Time,
 		t.Fatalf("failed local publication = %v", err)
 	}
 	pending := s.pendingLocalMutation
-	if pending == nil || approved == nil || pending.walOp != approved.effect || pending.vertexApproval != approved {
-		t.Fatal("definite failure did not retain the approved original operation")
+	if pending == nil || pending.walOp != original || pending.vertexApproval == nil || pending.vertexApproval.effect != original {
+		t.Fatal("definite failure did not retain the original operation")
+	}
+	approval = pending.vertexApproval
+	if approval.diskApproved {
+		t.Fatal("an attempt without Disk Search supplied approval")
 	}
 	if batch {
 		owner := ownedVertexEffect(pending.walOp)
@@ -1833,7 +1835,7 @@ func testStagedGraphFirstVertexAdmissionRejection(t *testing.T, refusal error, w
 		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 	) error {
 		local, ok := writer.(*localVertexWALWriter)
-		if !ok || local.repairing {
+		if !ok || local.repairing() {
 			t.Fatal("fresh write did not supply a reversible staged writer")
 		}
 		admitted := s.replicationCutMu.admittedOrigin
@@ -1848,7 +1850,6 @@ func testStagedGraphFirstVertexAdmissionRejection(t *testing.T, refusal error, w
 		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
 			return err
 		}
-		local.approval.diskRequired = true
 		return &mutationlog.DefiniteWALAbort{Cause: refusal}
 	}
 	request := &pb.PutVertexRequest{IfAbsent: true, Vertex: &pb.Vertex{
@@ -1913,11 +1914,11 @@ func TestStagedGraphFirstVertexDeleteRepairsOriginalBeforeUsingAppliedView(t *te
 		if local.requiresSearchAdmission() {
 			t.Fatal("an ordinary exact Delete requested a strict Search admission")
 		}
-		effect, ok := local.approval.effect.(*graphDeleteEffectEnvelope)
+		effect, ok := local.effect.(*graphDeleteEffectEnvelope)
 		if !ok || !local.matches(effect) {
 			t.Fatal("local Delete lacks its exact graph-effect envelope")
 		}
-		if local.repairing {
+		if local.repairing() {
 			if effect != original || local.approval != originalApproval {
 				t.Fatal("repair rebuilt the original Delete decision")
 			}
@@ -1932,7 +1933,7 @@ func TestStagedGraphFirstVertexDeleteRepairsOriginalBeforeUsingAppliedView(t *te
 			if !local.dirtyCut || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1, 2}) {
 				t.Fatalf("dirty original Delete evidence = %+v", effect.AcceptedIndexes)
 			}
-			original, originalApproval = effect, local.approval
+			original = effect
 			return fail
 		}
 		if !repaired || !local.dirtyCut || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1}) {
@@ -1959,9 +1960,11 @@ func TestStagedGraphFirstVertexDeleteRepairsOriginalBeforeUsingAppliedView(t *te
 		t.Fatalf("failed local Delete publication = %v", err)
 	}
 	pending := s.pendingLocalMutation
-	if pending == nil || original == nil || pending.walOp != original || pending.vertexApproval != originalApproval {
+	if pending == nil || original == nil || pending.walOp != original ||
+		pending.vertexApproval == nil || pending.vertexApproval.effect != original || pending.vertexApproval.diskApproved {
 		t.Fatal("definite append failure did not keep the original Delete envelope")
 	}
+	originalApproval = pending.vertexApproval
 	if _, live := rt.graph.GetVertex(overlap); live {
 		t.Fatal("definite append failure discarded the already-applied Delete")
 	}
@@ -2214,7 +2217,9 @@ func TestPendingPeerFloorFreeVertexDeleteSelectsBeforeOverlappingWrites(t *testi
 }
 
 func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
-	t.Run("singleton", func(t *testing.T) { checkRejectedLocalD3Put(t, []string{"terminal"}, []string{"terminal"}, "", false) })
+	t.Run("singleton repeats prepare", func(t *testing.T) {
+		checkRejectedLocalD3PutWithFloor(t, []string{"terminal"}, []string{"terminal"}, "", false, 0, true)
+	})
 	t.Run("batch", func(t *testing.T) {
 		checkRejectedLocalD3Put(t, []string{"terminal", "other"}, []string{"terminal", "other", "terminal"}, "", false)
 	})
@@ -2231,19 +2236,19 @@ func TestRejectedLocalD3PutKeepsApprovedExactTerminalEffect(t *testing.T) {
 		checkRejectedLocalD3Put(t, []string{"terminal"}, []string{"terminal", "terminal"}, "terminal", false, 1)
 	})
 	t.Run("mixed live clears committed D3", func(t *testing.T) {
-		checkRejectedLocalD3PutWithFloor(t, []string{"terminal", "live"}, []string{"terminal", "live", "live"}, "live", false, graphstore.VertexBarrier, 2)
+		checkRejectedLocalD3PutWithFloor(t, []string{"terminal", "live"}, []string{"terminal", "live", "live"}, "live", false, graphstore.VertexBarrier, false, 2)
 	})
 	t.Run("mixed live clears committed D4", func(t *testing.T) {
-		checkRejectedLocalD3PutWithFloor(t, []string{"terminal", "live"}, []string{"terminal", "live"}, "live", false, graphstore.VertexTombstone, 1)
+		checkRejectedLocalD3PutWithFloor(t, []string{"terminal", "live"}, []string{"terminal", "live"}, "live", false, graphstore.VertexTombstone, false, 1)
 	})
 }
 
 func checkRejectedLocalD3Put(t *testing.T, keys, wireKeys []string, liveKey string, supersedeLive bool, liveSlots ...int) {
 	t.Helper()
-	checkRejectedLocalD3PutWithFloor(t, keys, wireKeys, liveKey, supersedeLive, 0, liveSlots...)
+	checkRejectedLocalD3PutWithFloor(t, keys, wireKeys, liveKey, supersedeLive, 0, false, liveSlots...)
 }
 
-func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liveKey string, supersedeLive bool, predecessor graphstore.FloorKind, liveSlots ...int) {
+func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liveKey string, supersedeLive bool, predecessor graphstore.FloorKind, repeatPrepare bool, liveSlots ...int) {
 	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
@@ -2312,6 +2317,8 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 	fault := beforeAdmission
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject before Search admission")}
 	var originalApproval *localVertexWALApproval
+	var originalEffect mutationlog.MutationOp
+	prepares := 0
 	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
 		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 	) error {
@@ -2322,7 +2329,7 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 		if !ok {
 			return nil
 		}
-		if local.repairing {
+		if local.repairing() {
 			if local.approval != originalApproval || !local.approval.diskApproved {
 				t.Fatal("repair did not use the original Disk Search approval")
 			}
@@ -2335,14 +2342,25 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 			}
 			return nil
 		}
-		if !local.approval.diskRequired || local.approval.diskApproved {
-			t.Fatal("fresh terminal Put started with a different Disk Search admission state")
+		if local.approval != nil || local.search != (localVertexWALSearchAttempt{}) {
+			t.Fatal("repeatable preparation observed pending approval or returned attempt evidence")
 		}
 		if fault == beforeAdmission {
+			prepares++
+			if repeatPrepare && prepares == 1 {
+				// Force GraphStore to prepare again on its original pin. The
+				// first prepare passes real Disk Search admission, and the
+				// second one fails before reaching that check.
+				key, value := tarpServiceKey(gen, 0xff), []byte{1}
+				for range tarp.MaxWriteBatchEntries {
+					batch.Put(key, value)
+				}
+				return nil
+			}
 			return rejected
 		}
 		if fault == afterAdmission {
-			originalApproval = local.approval
+			originalEffect = local.effect
 			// The update records the oversized-row error internally. Search
 			// can still approve the real Vertex removal before Tarp refuses
 			// this batch. The service row can never select.
@@ -2390,6 +2408,9 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 	if err := attempt(); connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("rejected terminal Put before Search approval = %v", err)
 	}
+	if repeatPrepare && prepares != 2 {
+		t.Fatalf("repeated prepare ran %d times, want two", prepares)
+	}
 	local := rt.clock.NodeID()
 	if rt.graph.VertexCount() != len(initial) || s.pendingLocalMutation != nil ||
 		s.LocalSeq(local) != 1 || s.publicationFaultCount != 0 {
@@ -2405,10 +2426,12 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 		t.Fatalf("rejected terminal Put after Search approval = %v", err)
 	}
 	pending := s.pendingLocalMutation
-	if pending == nil || !pending.applied || pending.vertexApproval != originalApproval ||
-		originalApproval == nil || !originalApproval.diskApproved || s.LocalSeq(local) != 1 || rt.graph.VertexCount() != wantLive {
+	if pending == nil || !pending.applied || pending.walOp != originalEffect ||
+		pending.vertexApproval == nil || pending.vertexApproval.effect != originalEffect ||
+		!pending.vertexApproval.diskApproved || s.LocalSeq(local) != 1 || rt.graph.VertexCount() != wantLive {
 		t.Fatal("definite failure did not retain the originally approved applied effect")
 	}
+	originalApproval = pending.vertexApproval
 	envelope, ok := pending.walOp.(*graphPutEffectEnvelope)
 	entries := pending.mutation.GetOp().GetReplicatedPutVertices().GetEntries()
 	if !ok || len(entries) != len(wireKeys) || len(envelope.Accepted) != len(wireKeys) {
@@ -2699,8 +2722,8 @@ func checkRejectedLocalD4Delete(t *testing.T, batch bool) {
 			return err
 		}
 		if local, ok := writer.(*localVertexWALWriter); ok {
-			if effect, ok := local.approval.effect.(*graphDeleteEffectEnvelope); ok {
-				if local.repairing {
+			if effect, ok := local.effect.(*graphDeleteEffectEnvelope); ok {
+				if local.repairing() {
 					if owned, ok := local.StorageRowWriter.(*storedVertexWALWrite); !ok || owned.owner != effect.ownedVertices {
 						t.Fatal("retry did not use the original exact owner")
 					}

@@ -698,8 +698,8 @@ func (s *Executor) repairLocalOriginWrite(ctx context.Context, pending *pendingM
 	if pending.vertexApproval != nil {
 		writer = &localVertexWALWriter{
 			StorageRowWriter: s.runtime.graph,
+			effect:           pending.walOp,
 			approval:         pending.vertexApproval,
-			repairing:        true,
 		}
 		if effect, ok := pending.walOp.(*graphDeleteEffectEnvelope); ok && effect.vertexAbsence != nil {
 			writer.StorageRowWriter = effect.vertexAbsence
