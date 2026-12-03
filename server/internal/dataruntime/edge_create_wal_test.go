@@ -1,15 +1,19 @@
 package dataruntime
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -23,9 +27,23 @@ func TestEdgeCreateTarpRestoresOriginalDecisionsWithoutResurrection(t *testing.T
 		t.Fatal(err)
 	}
 	req := &pb.CreateEdgesRequest{Edges: []*pb.Edge{{Tail: "a", Head: "b", Weight: 2}, {Tail: "a", Head: "b", Weight: 9}, {Tail: "a", Head: "missing", Weight: 2}, {Tail: "a", Head: "c", Weight: 3}}, ReceiptContext: publicReceiptContext(t, runtime, 0x51, 4)}
+	stage := runtime.tarp.stage
+	var staged bool
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		staged = true
+		want := graphcache.StorageKeys[string]{Edges: []graphcache.EdgeKey[string]{{Tail: "a", Head: "b"}, {Tail: "a", Head: "c"}}, SkipImplicitVertices: true}
+		if !reflect.DeepEqual(keys, want) {
+			t.Errorf("native Create writer scope = %+v, want %+v", keys, want)
+		}
+		return stage(ctx, gen, snap, batch, keys, writer)
+	}
 	first, err := service.CreateEdges(t.Context(), req)
+	runtime.tarp.stage = stage
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !staged {
+		t.Fatal("Create did not reach the native graph writer")
 	}
 	if _, err := service.DeleteEdge(t.Context(), &pb.DeleteEdgeRequest{Tail: "a", Head: "b"}); err != nil {
 		t.Fatal(err)

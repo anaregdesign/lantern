@@ -116,7 +116,9 @@ func tarpMutationKeys(m *pb.Mutation) (graphcache.StorageKeys[string], error) {
 	case *pb.MutationOp_EdgeCreateEffect:
 		keys.SkipImplicitVertices = true
 		for _, item := range op.EdgeCreateEffect.GetItems() {
-			value(item.GetOriginal())
+			if item.GetOutcome() == pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE {
+				value(item.GetOriginal())
+			}
 		}
 	case *pb.MutationOp_GraphMutation:
 		for _, item := range op.GraphMutation.GetItems() {
