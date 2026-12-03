@@ -814,6 +814,17 @@ func TestTarpReceiptPeerExactVertexPublication(t *testing.T) {
 				if pending == nil || pending.localReceipt == nil || pending.applied {
 					t.Fatalf("missing unpublished receipt decision after rejection: %+v", pending)
 				}
+				if local, ok := pending.localReceipt.(*vertexPutReceiptEnvelope); ok {
+					origin := pending.receipt.(*vertexPutReceiptEnvelope)
+					if &local.Original[0] != &origin.Original[0] || &local.Receipts[0] != &origin.Receipts[0] {
+						t.Fatal("pending peer Vertex Put retains a duplicate origin request or receipt array")
+					}
+					for _, effect := range local.Accepted {
+						if effect.Outcome == graphcache.PutOutcomeAppliedAndLive && effect.Item.Value != origin.Original[effect.Index] {
+							t.Fatalf("pending live decision %d retains another Vertex value", effect.Index)
+						}
+					}
+				}
 				want, err := encodeRelayRecord(pending.localReceipt, 0)
 				if err != nil {
 					t.Fatal(err)

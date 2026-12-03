@@ -277,7 +277,7 @@ type admittedVertexPut struct {
 }
 
 // Project only the live writes and causal barriers accepted on this cut.
-// indexes maps compacted graph inputs back to their original wire positions.
+// Live values borrow the inputs. indexes maps compacted inputs to wire slots.
 func normalizedVertexPutAccepted(items []graphcache.VertexItem[string, *pb.Vertex], outcomes []graphcache.PutOutcome, indexes []int) ([]admittedVertexPut, error) {
 	if len(items) != len(outcomes) || len(items) != len(indexes) {
 		return nil, errors.New("staged Vertex Put result alignment drift")
@@ -296,7 +296,6 @@ func normalizedVertexPutAccepted(items []graphcache.VertexItem[string, *pb.Verte
 			if item.CausalBarrier || item.Value == nil {
 				return nil, errors.New("staged Vertex Put live effect drift")
 			}
-			item.Value = proto.Clone(item.Value).(*pb.Vertex)
 		case graphcache.PutOutcomeExpired:
 			item = graphcache.VertexItem[string, *pb.Vertex]{Key: item.Key, CausalBarrier: true}
 		case graphcache.PutOutcomeSuperseded, graphcache.PutOutcomeConditionNotMet:
@@ -407,6 +406,11 @@ func (c *receiptCoordinator) commitVertexPut(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	for i := range accepted {
+		if item := &accepted[i].Item; item.Value != nil {
+			item.Value = proto.Clone(item.Value).(*pb.Vertex)
+		}
+	}
 	envelope := &vertexPutReceiptEnvelope{
 		NamespaceFormat: s.namespaceFormat,
 		Origin:          origin, OriginSeq: seq, HLC: ts,
@@ -481,19 +485,17 @@ func (c *receiptCoordinator) commitReplicatedVertexPut(
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, err)
 	}
-	localEnvelope := &vertexPutReceiptEnvelope{
-		NamespaceFormat: e.NamespaceFormat,
-		Origin:          origin, OriginSeq: seq, HLC: ts, Epoch: e.Epoch,
-		PolicyFingerprint: e.PolicyFingerprint, IfAbsent: e.IfAbsent,
-		Original: cloneReceiptVertices(e.Original),
-		Accepted: accepted,
-		Receipts: cloneMutationReceipts(e.Receipts),
-	}
+	// Keep one immutable origin record through the admitted queue and a
+	// receiver-local retry. Graph staging owns the separate values above.
+	local := *e
+	local.Accepted = accepted
+	localEnvelope := &local
 
 	if _, err := validateReceiptVertexPutWALEnvelope(localEnvelope); err != nil {
 		return connect.NewError(connect.CodeInternal,
 			fmt.Errorf("replication Vertex Put receipt relay envelope: %w", err))
 	}
+	localEnvelope.useOriginalLiveValues()
 	if err := s.validateReplicationFrame(localEnvelope); err != nil {
 		return err
 	}
@@ -519,14 +521,6 @@ func maximalReceiptVertexPutEnvelope(
 		return nil, err
 	}
 	return &maximal, nil
-}
-
-func cloneReceiptVertices(vertices []*pb.Vertex) []*pb.Vertex {
-	cloned := make([]*pb.Vertex, len(vertices))
-	for i, vertex := range vertices {
-		cloned[i] = proto.Clone(vertex).(*pb.Vertex)
-	}
-	return cloned
 }
 
 func cloneMutationReceipts(receipts []mutationreceipt.Receipt) []mutationreceipt.Receipt {
