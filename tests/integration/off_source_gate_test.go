@@ -73,7 +73,12 @@ func TestOFFSourceCollectorOfflineContract(t *testing.T) {
 		t.Fatalf("unconfigured child reached App/source construction: %v\n%s", err, output)
 	}
 	if runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") || runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
-		command = exec.CommandContext(ctx, "go", "test", "-json", "-tags", "lantern_test_time", "-race", "-count=1", "-timeout=60s", "./server/cmd", "-run", "^TestOFFQualifiedAppFinalCounterLifecycle$")
+		// The controlled child needs a different Go build. Let its compile use
+		// a separate budget from the normal-build child. The test binary still
+		// has its own execution deadline.
+		controlled, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		command = exec.CommandContext(controlled, "go", "test", "-json", "-tags", "lantern_test_time", "-race", "-count=1", "-timeout=60s", "./server/cmd", "-run", "^TestOFFQualifiedAppFinalCounterLifecycle$")
 		command.Dir = root
 		command.Env = environment[:len(environment)-1] // No child-entry nonce.
 		output, err = command.CombinedOutput()
