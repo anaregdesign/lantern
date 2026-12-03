@@ -75,6 +75,10 @@ func TestLanternModuleBoundaries(t *testing.T) {
 						(inPath(imported, tarp) || inPath(imported, lantern+"/core/filewal")) {
 						t.Errorf("%s imports %q from the mutation stream package", source, imported)
 					}
+					if module.path == "server" && inPath(source, "internal/rpcwire") && !strings.HasSuffix(source, "_test.go") &&
+						(inPath(imported, tarp) || inPath(imported, lantern) && !inPath(imported, lantern+"/pb")) {
+						t.Errorf("%s imports %q from the wire codec package", source, imported)
+					}
 				}
 				return nil
 			})
