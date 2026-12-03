@@ -16,6 +16,7 @@ import (
 	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/privatefile"
 )
 
 const (
@@ -251,15 +252,17 @@ func openUnlinkedRowRunFile(directory string, exact bool) (*os.File, error) {
 	if !exact {
 		directory = filepath.Dir(directory)
 	}
-	file, err := os.CreateTemp(directory, ".lantern-row-plan-")
+	file, err := privatefile.CreateTemp(directory, ".lantern-row-plan-")
 	if !exact && (errors.Is(err, os.ErrPermission) || isReadOnlyPlanDir(err)) {
-		file, err = os.CreateTemp("", ".lantern-row-plan-")
+		file, err = privatefile.CreateTemp(os.TempDir(), ".lantern-row-plan-")
 	}
 	if err != nil {
 		return nil, err
 	}
+	// privatefile opens with share-delete access on Windows. Delete the
+	// name before writing any rows, or clean up the empty candidate.
 	if err := os.Remove(file.Name()); err != nil {
-		return nil, errors.Join(err, file.Close())
+		return nil, errors.Join(err, file.Close(), os.Remove(file.Name()))
 	}
 	return file, nil
 }
