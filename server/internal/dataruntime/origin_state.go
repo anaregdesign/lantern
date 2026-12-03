@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"math"
@@ -344,7 +345,7 @@ func (t *originStateTracker) States() []OriginState {
 // appendResumeCursor visits the recovery projection under its read lock.
 // Only the final cursor is retained, and the first exhausted Origin is
 // selected in the same byte order as the standalone state export.
-func (t *originStateTracker) appendResumeCursor(cursor map[string]uint64) error {
+func (t *originStateTracker) appendResumeCursor(ctx context.Context, cursor map[string]uint64) error {
 	if t == nil {
 		return nil
 	}
@@ -353,6 +354,9 @@ func (t *originStateTracker) appendResumeCursor(cursor map[string]uint64) error 
 	var first hlc.NodeID
 	var exhausted bool
 	for id, row := range t.m {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if row.seq == math.MaxUint64 {
 			if !exhausted || bytes.Compare(id[:], first[:]) < 0 {
 				first, exhausted = id, true

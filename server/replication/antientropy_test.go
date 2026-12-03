@@ -134,6 +134,36 @@ func TestAntiEntropyCatchUpUsesCommittedOriginVector(t *testing.T) {
 	}
 }
 
+func TestAntiEntropyCatchUpTimeoutCancelsOriginCursor(t *testing.T) {
+	peerOrigin := hlc.NodeID{0x42}
+	peer := &installerTestPeer{requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, selfOrigin: peerOrigin}
+	server := startInstallerTestPeer(t, peer)
+	calls := 0
+	state := &contextualCursorTestState{
+		cursorTestState: cursorTestState{err: errors.New("native AntiEntropy used context-free capture")},
+		capture: func(ctx context.Context) (map[string]uint64, error) {
+			calls++
+			if _, ok := ctx.Deadline(); !ok {
+				t.Fatal("cursor capture missed the existing Subscribe deadline")
+			}
+			<-ctx.Done()
+			return map[string]uint64{hex.EncodeToString(peerOrigin[:]): 8}, nil
+		},
+	}
+	driver := NewAntiEntropy(AntiEntropyConfig{
+		HTTPClient: defaultH2CClient(), SubscribeTimeout: 100 * time.Millisecond,
+	}, state, state, NewGraphOnlySnapshotInstaller(state, nil))
+	cli := graphv1connect.NewLanternReplicationServiceClient(defaultH2CClient(), server.URL)
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if _, err := driver.catchUp(parent, server.URL, cli, peerOrigin, 3, 5); !errors.Is(err, context.DeadlineExceeded) || calls != 1 || parent.Err() != nil {
+		t.Fatalf("catch-up capture = %v, calls=%d parent=%v", err, calls, parent.Err())
+	}
+	if subscribes, snapshots := peer.requests(); len(subscribes) != 0 || len(snapshots) != 0 {
+		t.Fatalf("expired vector opened a stream or Snapshot: %d/%d", len(subscribes), len(snapshots))
+	}
+}
+
 func TestAntiEntropyTransientPeerGapWaitsForCommittedRetry(t *testing.T) {
 	origin := hlc.NodeID{0x47}
 	key := hex.EncodeToString(origin[:])

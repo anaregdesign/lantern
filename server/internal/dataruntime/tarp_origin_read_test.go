@@ -55,6 +55,88 @@ func TestTarpPublishedOriginsKeepTheirPinnedFrontier(t *testing.T) {
 	}
 }
 
+type resumeScanTestContext struct {
+	context.Context
+	check func()
+}
+
+func (c resumeScanTestContext) Err() error {
+	c.check()
+	return c.Context.Err()
+}
+
+func TestSubscribeResumeCursorCancellationReleasesBorrowedOriginCut(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
+	want := make(map[string]uint64)
+	for i := byte(0x21); i < 0x29; i++ {
+		origin := hlc.NodeID{i}
+		key := hex.EncodeToString(origin[:])
+		mutation := &pb.Mutation{
+			NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1,
+			Hlc: newHLC(runtime.clock.Now().WallNs, origin),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: keyspace.DataPrefix + key},
+			}}},
+		}
+		if err := executor.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatal(err)
+		}
+		want[key] = 2
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
+
+	check := func(t *testing.T) {
+		t.Helper()
+		var checks int
+		probe := resumeScanTestContext{Context: t.Context(), check: func() { checks++ }}
+		if got, err := executor.SubscribeResumeCursorContext(probe); err != nil || !maps.Equal(got, want) {
+			t.Fatalf("complete Origin vector = %v/%v", got, err)
+		}
+		// Cancel the same scan between its first and last context checks.
+		remaining := checks / 2
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		probe = resumeScanTestContext{Context: cancelCtx, check: func() {
+			remaining--
+			if remaining == 0 {
+				cancel()
+			}
+		}}
+		got, err := executor.SubscribeResumeCursorContext(probe)
+		if got != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Origin scan exported a cursor: %v/%v", got, err)
+		}
+		if got, err := executor.SubscribeResumeCursorContext(t.Context()); err != nil || !maps.Equal(got, want) {
+			t.Fatalf("subsequent complete Origin vector = %v/%v", got, err)
+		}
+	}
+
+	t.Run("published Tarp cut", func(t *testing.T) {
+		old, err := runtime.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer old.Close()
+		check(t)
+		if got := runtime.GraphStore().StorageObservation().GraphReadViews; got != 1 {
+			t.Fatalf("only the independent read view should remain pinned, got %d", got)
+		}
+	})
+	t.Run("independent recovery image", func(t *testing.T) {
+		executor.replicationCutMu.Lock()
+		executor.publicationFaultCount++
+		executor.replicationCutMu.Unlock()
+		if err := runtime.GraphStore().Close(); err != nil {
+			t.Fatal(err)
+		}
+		check(t)
+	})
+}
+
 func TestTarpPublishedOriginsRejectUnprovedCut(t *testing.T) {
 	for _, scenario := range []string{"missing origin", "corrupt origin", "different relay"} {
 		t.Run(scenario, func(t *testing.T) {

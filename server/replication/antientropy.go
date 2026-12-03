@@ -471,17 +471,23 @@ func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli grap
 	if tailCursor != nil {
 		fromLocal = tailCursor.local
 		for origin, next := range tailCursor.origins {
+			if err := tctx.Err(); err != nil {
+				return 0, err
+			}
 			if next > cursor[origin] {
 				cursor[origin] = next
 			}
 		}
 	}
-	if local, ok := a.local.(subscribeResumeCursorProvider); ok {
-		committed, err := local.SubscribeResumeCursor()
-		if err != nil {
-			return 0, err
-		}
+	committed, found, err := committedResumeCursor(tctx, a.local)
+	if err != nil {
+		return 0, err
+	}
+	if found {
 		for origin, next := range committed {
+			if err := tctx.Err(); err != nil {
+				return 0, err
+			}
 			if next > cursor[origin] {
 				cursor[origin] = next
 			}
@@ -500,6 +506,9 @@ func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli grap
 	})
 	if tailToken != "" {
 		request.Header().Set(snapshotTailHeader, tailToken)
+	}
+	if err := tctx.Err(); err != nil {
+		return 0, err
 	}
 	stream, err := cli.Subscribe(tctx, request)
 	if err != nil {

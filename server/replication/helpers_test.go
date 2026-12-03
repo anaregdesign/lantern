@@ -351,6 +351,15 @@ func (s *cursorTestState) SubscribeResumeCursor() (map[string]uint64, error) {
 
 func (*cursorTestState) ApplyMutation(context.Context, *pb.Mutation) error { return nil }
 
+type contextualCursorTestState struct {
+	cursorTestState
+	capture func(context.Context) (map[string]uint64, error)
+}
+
+func (s *contextualCursorTestState) SubscribeResumeCursorContext(ctx context.Context) (map[string]uint64, error) {
+	return s.capture(ctx)
+}
+
 // This fixture exercises outbound tail metadata with test-owned signed OFF
 // membership and verified workload TLS. Its synthetic handler does not perform
 // inbound membership admission or qualify a native environment or time provider.
