@@ -229,6 +229,13 @@ func (r *tarpRelay) receiptUsage(runtime *receiptServingRuntime, stats *mutation
 }
 
 func receiptUsageOnView(ctx context.Context, view *graphstore.ReadView, cut tarpReceiptCut, policy mutationreceipt.Config, stats *mutationreceipt.Stats) error {
+	live, err := readTarpReceiptLiveUsage(ctx, view.Generation, view.Snapshot, cut)
+	if err != nil {
+		return err
+	}
+	if live.Usage != cut.deadlineWitness().Usage {
+		return errTarpReceiptIndex
+	}
 	if cut.count == 0 {
 		if cut.bytes != 0 {
 			return errTarpReceiptIndex
@@ -249,10 +256,10 @@ func receiptUsageOnView(ctx context.Context, view *graphstore.ReadView, cut tarp
 		if err != nil {
 			return err
 		}
-		if row.DeadlineMillis <= cut.highWater {
+		if row.DeadlineMillis <= cut.highWater || uint64(row.DeadlineMillis) != live.Oldest {
 			return errTarpReceiptIndex
 		}
-		stats.Entries, stats.Bytes, stats.OldestDeadlineMillis = int(cut.count), cut.bytes, row.DeadlineMillis
+		stats.Entries, stats.Bytes, stats.OldestDeadlineMillis = int(live.Count), live.Bytes, row.DeadlineMillis
 		return nil
 	}
 	return errTarpReceiptIndex

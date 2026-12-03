@@ -48,7 +48,8 @@ func TestTarpReceiptLiveWitnessOnPinnedCut(t *testing.T) {
 		t.Helper()
 		var wantBytes uint64
 		var wantDigest [32]byte
-		for _, id := range ids {
+		var wantOldest uint64
+		for i, id := range ids {
 			raw, err := table.snap.Get(append(tarpServiceKey(table.gen, tarpReceiptRow), id[:]...))
 			if err != nil {
 				t.Fatal(err)
@@ -56,6 +57,9 @@ func TestTarpReceiptLiveWitnessOnPinnedCut(t *testing.T) {
 			row, err := decodeTarpReceipt(raw, id[:])
 			if err != nil {
 				t.Fatal(err)
+			}
+			if i == 0 {
+				wantOldest = uint64(row.DeadlineMillis)
 			}
 			wantBytes += row.LogicalBytes()
 			for i, value := range sha256.Sum256(raw) {
@@ -74,6 +78,13 @@ func TestTarpReceiptLiveWitnessOnPinnedCut(t *testing.T) {
 			got.active.highWater != at || got.active.count != uint64(len(ids)) ||
 			got.active.bytes != wantBytes || got.active.digest != wantDigest || !slices.Equal(visited, ids) {
 			t.Fatalf("witness at %d = %+v, visited %v, want %d/%d/%x and %v", at, got.active, visited, len(ids), wantBytes, wantDigest, ids)
+		}
+		requested := table.cut
+		requested.highWater = at
+		projected, err := readTarpReceiptLiveUsage(t.Context(), table.gen, table.snap, requested)
+		if err != nil || projected.Count != got.active.count || projected.Bytes != got.active.bytes ||
+			projected.Digest != got.active.digest || projected.Oldest != wantOldest {
+			t.Fatalf("projection at %d = %+v, %v, want %+v and oldest %d", at, projected, err, got.active, wantOldest)
 		}
 	}
 	t.Run("inclusive deadline and out of order commits", func(t *testing.T) {

@@ -364,6 +364,13 @@ func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.Snapsho
 	if err != nil {
 		return tarpActiveReceiptWitness{}, err
 	}
+	indexed, err := readTarpReceiptLiveUsage(ctx, t.gen, t.snap, t.cut)
+	if err != nil {
+		return tarpActiveReceiptWitness{}, err
+	}
+	if indexed.Count != witness.active.count || indexed.Bytes != witness.active.bytes || indexed.Digest != witness.active.digest {
+		return tarpActiveReceiptWitness{}, errTarpReceiptIndex
+	}
 	footer.ActiveReceiptCount = witness.active.count
 	footer.OriginCount = uint64(len(origins))
 	for _, epoch := range t.retired {

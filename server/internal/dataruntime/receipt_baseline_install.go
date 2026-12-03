@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"iter"
@@ -399,7 +400,7 @@ func witnessActiveReceiptBaseline(policy mutationreceipt.Config, candidate mutat
 		if err != nil {
 			return tarpActiveReceiptWitness{}, err
 		}
-		if err := cut.addActiveReceipt(policy, receipt, raw); err != nil {
+		if err := cut.addActiveReceipt(policy, receipt, sha256.Sum256(raw)); err != nil {
 			return tarpActiveReceiptWitness{}, err
 		}
 	}
