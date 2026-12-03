@@ -56,6 +56,10 @@ func (c *GraphCache[S, T]) appliedVertexSlotFromResidentLocked(key S, value T, e
 // Read the physical pair for an eligible missing descriptor. Callers first
 // resolve the resident slot and pending absence, then keep this cut pinned.
 func (c *GraphCache[S, T]) readOmittedVertexLocked(ctx context.Context, cut *graphstore.ReadView, key S, before *storedVertexBefore, allowConnected bool) (graphstore.Vertex[[]byte], bool, error) {
+	return c.readOmittedVertexOnCutLocked(ctx, cut, key, before, allowConnected, false)
+}
+
+func (c *GraphCache[S, T]) readOmittedVertexOnCutLocked(ctx context.Context, cut *graphstore.ReadView, key S, before *storedVertexBefore, allowConnected, allowUnsettledIncidence bool) (graphstore.Vertex[[]byte], bool, error) {
 	if cut == nil || cut.Database() != c.storage.db {
 		return graphstore.Vertex[[]byte]{}, false, graphstore.ErrGenerationChanged
 	}
@@ -86,7 +90,11 @@ func (c *GraphCache[S, T]) readOmittedVertexLocked(ctx context.Context, cut *gra
 	if !allowConnected || c.isolatedVertexLocked(key) {
 		return graphstore.Vertex[[]byte]{}, false, fmt.Errorf("%w: ineligible omitted Vertex descriptor", graphstore.ErrInvalidRow)
 	}
-	if err := c.checkConnectedVertexReadLocked(ctx, cut, key); err != nil {
+	if err := c.checkConnectedVertexCutLocked(ctx, cut, key); err != nil {
+		if allowUnsettledIncidence && errors.Is(err, errStoredEndpointIncidenceMismatch) {
+			// A raw reader can see a graph-first topology edit before its WAL.
+			return graphstore.Vertex[[]byte]{}, false, ErrStoredVertexPutPreimage
+		}
 		return graphstore.Vertex[[]byte]{}, false, err
 	}
 	return vertex, true, nil
@@ -234,6 +242,8 @@ func (c *GraphCache[S, T]) readStoredLogicalEndpointLocked(view *graphstore.Read
 	return proof, nil
 }
 
+var errStoredEndpointIncidenceMismatch = fmt.Errorf("%w: stored Edge endpoint incidence differs from its committed cut", graphstore.ErrInvalidRow)
+
 func (c *GraphCache[S, T]) checkStoredEndpointIncidenceLocked(view *graphstore.ReadView, key S) (graphstore.TopologyDegree, error) {
 	degree, err := c.storedEndpointIncidenceOnCutLocked(view, key)
 	if err != nil && !errors.Is(err, ErrStoredVertexPutPreimage) {
@@ -269,7 +279,7 @@ func (c *GraphCache[S, T]) storedEndpointIncidenceOnCutLocked(view *graphstore.R
 		applied.In = refs - applied.Out
 	}
 	if applied != committed {
-		return graphstore.TopologyDegree{}, fmt.Errorf("%w: stored Edge endpoint incidence differs from its committed cut", graphstore.ErrInvalidRow)
+		return graphstore.TopologyDegree{}, errStoredEndpointIncidenceMismatch
 	}
 	return committed, nil
 }

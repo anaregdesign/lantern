@@ -155,10 +155,9 @@ type edgeReadBucket[S comparable] struct {
 // Weight locks are acquired in dictionary-ID order. Other multi-edge readers
 // use the same order, while the Add fast path holds at most one weight lock.
 // No dictionary or edge-map lock is acquired after the first weight lock, and
-// every bucket is unlocked before GraphCache.mu is released. A future staged
-// publication gate can therefore exclude this whole read, including the
-// service's singular GetEdge facade, by taking c.mu.Lock. The standalone core
-// GetEdgeDetail point read remains lock-free.
+// every bucket is unlocked before GraphCache.mu is released. Omitted
+// endpoints are checked before locking buckets. Their Source folds borrow
+// the same pin as the endpoint proof.
 func (c *GraphCache[S, T]) GetEdgeDetails(keys []EdgeKey[S]) []EdgeDetail {
 	results := make([]EdgeDetail, len(keys))
 	if len(keys) == 0 {
@@ -189,6 +188,15 @@ func (c *GraphCache[S, T]) GetEdgeDetails(keys []EdgeKey[S]) []EdgeDetail {
 		unique = append(unique, entry)
 	}
 
+	cut, omitted := c.pinOmittedEdgeEndpointsLocked(unique)
+	if cut != nil {
+		defer func() {
+			if err := cut.Close(); err != nil {
+				_ = c.storage.fence(err)
+			}
+		}()
+	}
+
 	sort.Slice(order, func(i, j int) bool {
 		a, b := unique[order[i]], unique[order[j]]
 		if a.tailID != b.tailID {
@@ -211,7 +219,11 @@ func (c *GraphCache[S, T]) GetEdgeDetails(keys []EdgeKey[S]) []EdgeDetail {
 	now := time.Now()
 	for _, i := range order {
 		entry := &unique[i]
-		if !c.vertices.HasAt(entry.key.Tail, now) || !c.vertices.HasAt(entry.key.Head, now) {
+		if !c.edgeEndpointLiveLocked(entry.key.Tail, omitted, now) || !c.edgeEndpointLiveLocked(entry.key.Head, omitted, now) {
+			continue
+		}
+		if omitted[entry.key.Tail].present || omitted[entry.key.Head].present {
+			entry.detail = c.edgeDetailOnOmittedCutLocked(cut, entry.key, entry.weight, now)
 			continue
 		}
 		w, exp, ok := entry.weight.snapshotLockedAt(now, c.edges.edgeReader(entry.key.Tail, entry.key.Head).load)

@@ -299,7 +299,17 @@ func (r *pendingStoredEdgeReader[S, T]) visit(visit func(graphstore.SourceID, gr
 
 func (r *pendingStoredEdgeReader[S, T]) summaryAt(now time.Time) (graph.EdgeSummary, error) {
 	var summary graph.EdgeSummary
-	err := r.visit(func(id graphstore.SourceID, source graphstore.Source) error {
+	err := r.base.readHeader(r.created, func(view *graphstore.ReadView, header graphstore.Edge, present bool) error {
+		var err error
+		summary, err = r.summaryOnCut(view, header, present, now)
+		return err
+	})
+	return summary, err
+}
+
+func (r *pendingStoredEdgeReader[S, T]) summaryOnCut(view *graphstore.ReadView, header graphstore.Edge, present bool, now time.Time) (graph.EdgeSummary, error) {
+	var summary graph.EdgeSummary
+	err := r.visitPinned(context.Background(), view, header, present, func(id graphstore.SourceID, source graphstore.Source) error {
 		if cache.IsLiveAt(source.Expiration, now) {
 			summary.AddSource(source.Weight, source.Expiration, id.ContribID != (ContribID{}))
 		}
