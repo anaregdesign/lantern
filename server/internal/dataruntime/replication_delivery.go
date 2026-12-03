@@ -18,7 +18,7 @@ import (
 type replicationDelivery struct {
 	ctx          context.Context
 	sender       Sender[pb.SubscribeResponse]
-	subscription *mutationlog.Subscription
+	subscription replicationDeliveryTerminal
 	fault        <-chan struct{}
 	sending      atomic.Bool
 	stop         chan struct{}
@@ -26,7 +26,12 @@ type replicationDelivery struct {
 	closeOnce    sync.Once
 }
 
-func newReplicationDelivery(ctx context.Context, sender Sender[pb.SubscribeResponse], subscription *mutationlog.Subscription, fault <-chan struct{}) *replicationDelivery {
+type replicationDeliveryTerminal interface {
+	Done() <-chan struct{}
+	Err() error
+}
+
+func newReplicationDelivery(ctx context.Context, sender Sender[pb.SubscribeResponse], subscription replicationDeliveryTerminal, fault <-chan struct{}) *replicationDelivery {
 	d := &replicationDelivery{ctx: ctx, sender: sender, subscription: subscription, fault: fault}
 	interrupt, ok := sender.(interface{ Interrupt() })
 	if !ok {
