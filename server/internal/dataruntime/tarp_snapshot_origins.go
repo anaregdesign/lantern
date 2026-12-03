@@ -40,7 +40,7 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 	if err != nil {
 		return union, err
 	}
-	defer view.Close()
+	defer func() { _ = view.Close() }()
 	cut, err := r.readCut(view.Snapshot, view.Generation)
 	if err != nil {
 		return union, err

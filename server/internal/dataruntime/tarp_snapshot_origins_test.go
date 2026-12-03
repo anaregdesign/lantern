@@ -52,7 +52,7 @@ func TestTarpGraphOriginUnionPreservesPinnedBaseAndReopens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
+	defer func() { _ = old.Close() }()
 	const baseCount = history + 1 // includes the local Vertex write
 	advanceID := makeID(2 * tarpOriginChunkRows)
 	dominatedID := makeID(2 * (tarpOriginChunkRows + 1))
@@ -124,7 +124,7 @@ func TestTarpGraphOriginUnionPreservesPinnedBaseAndReopens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer view.Close()
+	defer func() { _ = view.Close() }()
 	if view.Generation == old.Generation {
 		t.Fatal("reopen selected the prior generation")
 	}

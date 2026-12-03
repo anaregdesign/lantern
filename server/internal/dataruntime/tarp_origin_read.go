@@ -52,7 +52,7 @@ func (cut tarpPublishedOriginCut) manifest(ctx context.Context) (tarpRelayCut, e
 		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errors.New("invalid Tarp relay manifest"))
 	}
 	if manifest.last != cut.relayTip {
-		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errors.New("Tarp origin frontier differs from the published relay"))
+		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin frontier differs from relay"))
 	}
 	return manifest, nil
 }
@@ -63,7 +63,7 @@ func (cut tarpPublishedOriginCut) origin(ctx context.Context, id hlc.NodeID, exp
 		return 0, err
 	}
 	if manifest.origins != uint64(count) {
-		return 0, connect.NewError(connect.CodeDataLoss, errors.New("Tarp origin count differs from the published frontier"))
+		return 0, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin count differs from frontier"))
 	}
 	view := cut.view
 	raw, err := view.Snapshot.GetContext(ctx, tarpOriginKey(view.Generation, id))
@@ -112,7 +112,7 @@ func (cut tarpPublishedOriginCut) visitRows(ctx context.Context, manifest tarpRe
 		count++
 	}
 	if count != manifest.origins {
-		return connect.NewError(connect.CodeDataLoss, errors.New("Tarp origin count differs from the published frontier"))
+		return connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin count differs from frontier"))
 	}
 	return graphReadError(ctx.Err())
 }

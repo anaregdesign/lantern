@@ -767,7 +767,7 @@ func (s *Replication) PeerStatus(ctx context.Context, req *pb.PeerStatusRequest)
 	if s.runtime != nil && s.runtime.tarp != nil {
 		owner, ok := s.origins.(*Executor)
 		if !ok || owner == nil || owner.runtime != s.runtime {
-			return nil, connect.NewError(connect.CodeUnavailable, errors.New("Tarp PeerStatus requires its serving publication owner"))
+			return nil, connect.NewError(connect.CodeUnavailable, errors.New("serving publication owner required for Tarp peer status"))
 		}
 		if err := owner.visitPeerOrigins(ctx, func(row OriginState) error { appendOrigin(row); return nil }); err != nil {
 			return nil, err
