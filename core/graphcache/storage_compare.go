@@ -39,18 +39,17 @@ type snapshotEdgePartition struct {
 	unprojected int
 }
 
-func (c *GraphCache[S, T]) cleanUnprojectedEdgeSnapshotLocked() bool {
+func (c *GraphCache[S, T]) supportsUnprojectedEdgeSnapshotLocked() bool {
 	store := c.storage
-	if !c.usesSettledUnprojectedEdgeHeadersLocked() || c.searchIndex != nil || !c.hasReusableVertexStorageLocked() ||
-		store.hasDetachedReset.Load() || c.hasPendingVertexAbsencesLocked() ||
-		len(store.pendingEdgeFloors) != 0 || len(store.pendingEdgeTopology.edits) != 0 ||
-		len(store.pendingExistingEdgeAppends) != 0 || len(store.pendingContributionDeletes) != 0 ||
-		len(store.contributionEdgeRetirements) != 0 {
-		return false
-	}
-	store.pendingProtectedIncidence.mu.RLock()
-	defer store.pendingProtectedIncidence.mu.RUnlock()
-	return len(store.pendingProtectedIncidence.byEndpoint) == 0
+	return c.usesSettledUnprojectedEdgeHeadersLocked() && c.searchIndex == nil && c.hasReusableVertexStorageLocked() &&
+		!store.hasDetachedReset.Load() && !c.hasPendingVertexAbsencesLocked() &&
+		len(store.pendingEdgeFloors) == 0 && len(store.pendingEdgeTopology.edits) == 0 &&
+		len(store.pendingExistingEdgeAppends) == 0 && len(store.pendingContributionDeletes) == 0 &&
+		len(store.contributionEdgeRetirements) == 0
+}
+
+func (c *GraphCache[S, T]) cleanUnprojectedEdgeSnapshotLocked() bool {
+	return c.supportsUnprojectedEdgeSnapshotLocked() && c.storage.pendingProtectedIncidence.coveredBySnapshot(nil)
 }
 
 func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
@@ -124,7 +123,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 	}
 	var topology *snapshotEdgePartition
 	if clean && c.storage.settledEdgeHeaderLineage != 0 {
-		if len(adds) != 0 || !c.cleanUnprojectedEdgeSnapshotLocked() ||
+		if !c.supportsUnprojectedEdgeSnapshotLocked() ||
 			c.storage.settledEdgeHeaderLineage != view.Lineage() || c.storage.unprojectedEdgeCount < 0 {
 			return false, nil
 		}
@@ -133,7 +132,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 			return false, err
 		}
 		topology = &snapshotEdgePartition{lineage: view.Lineage(), projected: c.edges.count(), unprojected: c.storage.unprojectedEdgeCount}
-		if stats.Edges != uint64(topology.projected)+uint64(topology.unprojected) {
+		if stats.Edges < uint64(topology.unprojected) || stats.Edges > uint64(topology.projected)+uint64(topology.unprojected) {
 			return false, nil
 		}
 	}
@@ -317,6 +316,7 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 		return false, err
 	}
 	var matchedAdds, newBuckets int
+	var newOwners map[EdgeKey[S]]*storedEdgeAddOwnership
 	for key, add := range adds {
 		if add.owner == nil || add.owner.cache != c || add.owner.storage != c.storage || view.Lineage() != add.owner.lineage {
 			return false, nil
@@ -332,6 +332,12 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 			}
 			newBuckets++
 			matchedAdds++
+			if topology != nil {
+				if newOwners == nil {
+					newOwners = make(map[EdgeKey[S]]*storedEdgeAddOwnership)
+				}
+				newOwners[EdgeKey[S](actualKey)] = add.owner.token
+			}
 		}
 	}
 	var edges, unprojected int
@@ -361,7 +367,8 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 		}
 		edges++
 	}
-	if topology != nil && (unprojected != topology.unprojected || edges != topology.projected) {
+	if topology != nil && (unprojected != topology.unprojected || edges+newBuckets != topology.projected ||
+		!c.storage.pendingProtectedIncidence.coveredBySnapshot(newOwners)) {
 		return false, nil
 	}
 	return edges+newBuckets == c.edges.count() && matchedAdds == len(adds), nil

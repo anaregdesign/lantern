@@ -2042,6 +2042,11 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, true, "durable-d3")
 		})
 	})
+	t.Run("LiveOwnersKeepDurableEdgeD3", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "durable-d3")
+		})
+	})
 	t.Run("FiniteEndpointUsesDetachedRestore", func(t *testing.T) {
 		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "finite-endpoint")
 	})
@@ -2082,7 +2087,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	liveThenExpire := batch == "finite-live"
 	finiteEndpoint := batch == "finite-endpoint"
 	durableD3 := batch == "durable-d3"
-	wantReuse := !sameBucket && !multiBucket && !walOnly && !elapsed && !finiteEndpoint
+	wantReuse := !sameBucket && !multiBucket && !walOnly && !elapsed && !finiteEndpoint && !durableD3
 	receiverNode, sourceNode, seedOrigin := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
 	ownerOrigin, otherOrigin := hlc.NodeID{4}, hlc.NodeID{5}
 	open := func(dir string, node hlc.NodeID, serving bool) *ServingRuntime {
@@ -2586,6 +2591,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	receiver.logger = slog.New(slog.NewTextHandler(&events, nil))
 	assertDurableD3 := func(runtime *ServingRuntime) {
 		t.Helper()
+		if !runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
+			t.Fatal("covered Snapshot lost durable topology ownership")
+		}
 		if _, err := runtime.graph.SnapshotCausalBarriersContext(ctx); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
 			t.Fatalf("Edge D3 lost durable ownership: %v", err)
 		}

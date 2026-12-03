@@ -127,14 +127,16 @@ membership only when the borrowed view still contains its predecessor.
 Contribution retirement can keep a physical header under separate custody.
 
 Fresh namespaced GraphOnly startup certifies an empty topology at its initial
-revision. Normalized reopen and staged Snapshot verify the durable Edge
-headers, incoming rows, endpoint degrees and totals on the same cut. The
+revision. Reopen and staged Snapshot verify the durable Edge headers,
+incoming rows, endpoint degrees and totals on the same cut. On reopen, each
+expiry chunk checks the prior cut and binds its exact successor before
+startup publishes the final topology. The
 GraphCache serves settled headers from that cut and tracks their occupancy
 with a scalar. An accepted writer that needs a temporary bucket transfers
 occupancy to the bucket. Acknowledgement returns a retained header to
 durable-only ownership. A terminal Delete removes the occupancy once.
-Existing cuts that require startup normalization and detached images that
-lack the sealed ordered proof can use the materialized projection.
+Cuts without the certified row indexes and detached images that lack a
+sealed replay proof can use the materialized projection.
 
 The namespaced GraphOnly provider keeps settled Edge D3 barriers and D4
 deadlines in Tarp after certifying Source order and the Edge floor census.

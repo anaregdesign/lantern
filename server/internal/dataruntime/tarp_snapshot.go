@@ -471,7 +471,8 @@ func (s *Executor) prepareInitialSnapshotProjection(
 		projection.coldBase, projection.rebuildAt = initial.coldBase, initial.at
 		return projection, nil
 	}
-	if initial.graph == nil && initial.supersedesAdds && hasElapsedSnapshotAdd(initial.pendingAdds, initial.at) {
+	if initial.graph == nil && initial.supersedesAdds && len(initial.pendingAdds) != 0 &&
+		(hasElapsedSnapshotAdd(initial.pendingAdds, initial.at) || s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()) {
 		sealed, err := s.runtime.graph.PrepareSealedGraphOnlyDetachedProjection(ctx, initial.rows, projection.target, initial.at)
 		if err != nil {
 			return snapshotProjectionSelection{}, err
@@ -582,7 +583,8 @@ func (s *Executor) publishTarpGraphSnapshot(
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
 	projection := prepared.projection
-	if projection.sealedDetached != nil && !hasElapsedSnapshotAdd(prepared.pendingAdds, prepared.pendingAddsAt) {
+	if projection.sealedDetached != nil && !hasElapsedSnapshotAdd(prepared.pendingAdds, prepared.pendingAddsAt) &&
+		!r.graph.UsesSettledUnprojectedEdgeHeaders() {
 		return nil, publicationGapError()
 	}
 	if projection.reusesDescriptors() || projection.method == snapshotProjectionSelectedRebuild {

@@ -169,7 +169,8 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 		base.reuseVertexMembershipDescriptors = false
 		base.reuseSparseColdProjection = false
 	}
-	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
+	if reusable && coldProjection.topology == nil && c.publicationGate != nil &&
+		c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
 		base.coveredAddReuse = &CoveredSnapshotAddReuse{
 			begin: reuse.begin, owners: reuse.ownerCount, earliest: reuse.earliest,
 			insertions: func(gen uint64) (*graphstore.GraphSourceInsertions, error) {
