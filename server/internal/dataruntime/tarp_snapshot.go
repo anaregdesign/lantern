@@ -583,6 +583,11 @@ func (s *Executor) publishTarpGraphSnapshot(
 	ctx context.Context, prepared *preparedTarpGraphSnapshot, check func() error,
 ) (rebuild *selectedGraphSnapshotRebuild, _ error) {
 	r := s.runtime.tarp
+	if r.requiresOriginRecovery() {
+		if err := prepared.origins.seal.checkRecovery(); err != nil {
+			return nil, &mutationlog.DefiniteWALAbort{Cause: originRecoveryReadError(err)}
+		}
+	}
 	next := prepared.relay
 	var remote hlc.Timestamp
 	if prepared.watermarks != nil {
@@ -633,8 +638,11 @@ func (s *Executor) publishTarpGraphSnapshot(
 			graphStage.abort()
 		}
 	}()
-	originStage := s.origins.stageGraphOriginProjection(prepared.origins, remote)
-	defer originStage.Abort()
+	var originStage *graphOriginProjectionStage
+	if !r.requiresOriginRecovery() {
+		originStage = s.origins.stageGraphOriginProjection(prepared.origins, remote)
+		defer originStage.Abort()
+	}
 	clockStage := s.clock.BeginSnapshotCut(remote)
 	defer clockStage.Abort()
 	next.floor = clockStage.Floor()
@@ -695,7 +703,9 @@ func (s *Executor) publishTarpGraphSnapshot(
 		return err
 	}, func(mutationlog.Entry) {
 		graphStage.commit()
-		originStage.Commit()
+		if originStage != nil {
+			originStage.Commit()
+		}
 		if prepared.watermarks != nil {
 			for _, cutoff := range prepared.watermarks.cutoffs {
 				for seq := range s.pendingMutations[cutoff.origin] {
@@ -978,7 +988,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}
 	origins, err := sealStagedTarpOrigins(ctx, target, tarpRelayCut{
 		receipts: true, origins: uint64(len(item.capture.Origins)), originProof: originProof,
-	})
+	}, s.runtime.tarp.requiresOriginRecovery())
 	if err != nil {
 		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
@@ -1198,6 +1208,11 @@ func (s *Executor) publishTarpReceiptBaseline(
 	rebuild *selectedGraphSnapshotRebuild, release func(mutationlog.Entry),
 ) error {
 	r := s.runtime.tarp
+	if r.requiresOriginRecovery() {
+		if err := stage.origins.checkRecovery(); err != nil {
+			return &mutationlog.DefiniteWALAbort{Cause: err}
+		}
+	}
 	projection := stage.projection
 	base, err := r.inspectSnapshotGraph(ctx, projection.target, false, nil, nil)
 	if err != nil {

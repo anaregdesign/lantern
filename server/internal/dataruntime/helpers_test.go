@@ -579,3 +579,14 @@ func requireCertifiedVertexDeadlines(t *testing.T, runtime *ServingRuntime) grap
 	}
 	return witness
 }
+
+// Read the authenticated point on namespaced serving fixtures and keep
+// corruption or an unreadable cut distinct from a certified absent Origin.
+func requireCommittedOriginSequence(t *testing.T, executor *Executor, origin hlc.NodeID) uint64 {
+	t.Helper()
+	seq, err := executor.CommittedOriginSequence(t.Context(), origin)
+	if err != nil {
+		t.Fatalf("committed Origin sequence for %x: %v", origin, err)
+	}
+	return seq
+}

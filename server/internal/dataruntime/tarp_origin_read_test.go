@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"maps"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -13,7 +14,9 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/privatefile"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -613,6 +616,7 @@ func TestTarpResumeCursorCoversTheLocalPendingWAL(t *testing.T) {
 func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testing.T) {
 	ctx := t.Context()
 	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph"))
+	config.NamespaceFormat = keyspace.Version
 	runtime, replica, _ := newActivatedReceiptServiceWithConfig(t, config)
 	image := &runtime.tarp.recoveryOrigins
 	image.mu.Lock()
@@ -626,9 +630,9 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 	owner, disjoint := hlc.NodeID{0xc1}, hlc.NodeID{0xc2}
 	wall := runtime.clock.Now().WallNs
 	put := func(origin hlc.NodeID, seq uint64, tail, head string) *pb.Mutation {
-		return &pb.Mutation{Origin: origin[:], Seq: seq, Hlc: newHLC(wall+int64(seq), origin), Op: &pb.MutationOp{
+		return &pb.Mutation{Origin: origin[:], Seq: seq, NamespaceFormat: keyspace.Version, Hlc: newHLC(wall+int64(seq), origin), Op: &pb.MutationOp{
 			Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{
-				Tail: tail, Head: head, Weight: float32(seq),
+				Tail: keyspace.DataPrefix + tail, Head: keyspace.DataPrefix + head, Weight: float32(seq),
 			}}},
 		}}
 	}
@@ -687,22 +691,10 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 			t.Fatalf("disjoint committed Origin sequence = %d, %v", seq, err)
 		}
 	}
-	func() {
-		replica.replicationCutMu.Lock()
-		replica.origins.mu.Lock()
-		prior := replica.origins.m[disjoint]
-		delete(replica.origins.m, disjoint)
-		replica.origins.mu.Unlock()
-		replica.replicationCutMu.Unlock()
-		defer func() {
-			replica.replicationCutMu.Lock()
-			replica.origins.mu.Lock()
-			replica.origins.m[disjoint] = prior
-			replica.origins.mu.Unlock()
-			replica.replicationCutMu.Unlock()
-		}()
-		check()
-	}()
+	if replica.origins.m != nil {
+		t.Fatal("namespaced Receipt runtime retained an Origin projection")
+	}
+	check()
 	if err := replica.ApplyMutation(ctx, second); err != nil || replica.publicationFaultCount != 0 {
 		t.Fatalf("original Graph WAL repair = %v, pending faults = %d", err, replica.publicationFaultCount)
 	}
@@ -714,12 +706,8 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 	if err := runtime.GraphStore().Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Both the Resume stream and disjoint point must now use the independently
-	// acknowledged cut. The incumbent map still exists for other cases.
-	replica.origins.mu.Lock()
-	delete(replica.origins.m, owner)
-	delete(replica.origins.m, disjoint)
-	replica.origins.mu.Unlock()
+	// Both the Resume stream and disjoint point must use the independently
+	// acknowledged cut after GraphStore no longer serves reads.
 	check()
 }
 
@@ -874,5 +862,35 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 	}
 	if got, err := next.point(ctx, after, mid); got != (OriginState{}) || !errors.Is(err, errInvalidTarpOriginProof) {
 		t.Fatalf("same-size row replacement passed its point proof: %+v, %v", got, err)
+	}
+}
+
+func TestOriginRecoveryStartupReclaimsOnlyOwnedScratchNames(t *testing.T) {
+	dir := t.TempDir()
+	owner, err := privatefile.CreateTemp(dir, originRecoveryScratchPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := filepath.Join(dir, originRecoveryScratchPrefix+"keep")
+	if err := os.WriteFile(unrelated, []byte("other"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	matchedDir := filepath.Join(dir, originRecoveryScratchPrefix+hex.EncodeToString(make([]byte, 16)))
+	if err := os.Mkdir(matchedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := reclaimOriginRecoveryScratch(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(owner.Name()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("interrupted scratch was not removed: %v", err)
+	}
+	for _, path := range []string{unrelated, matchedDir} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("unrelated path changed: %s, %v", path, err)
+		}
 	}
 }

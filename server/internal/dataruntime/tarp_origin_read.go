@@ -23,12 +23,13 @@ type tarpPublishedOriginCut struct {
 // An ordinary or Receipt WAL attempt owns its prior view until the outcome
 // is known. Only an uncertain outcome transfers the pin to runtime recovery.
 type tarpOriginWALAttempt struct {
-	prior         tarpPublishedOriginCut
-	prepared      tarpAcknowledgedOrigins
-	origin        hlc.NodeID
-	next          uint64
-	previous      originRow
-	recoveryPoint OriginState
+	prior            tarpPublishedOriginCut
+	prepared         tarpAcknowledgedOrigins
+	origin           hlc.NodeID
+	next             uint64
+	previous         originRow
+	recoveryPoint    OriginState
+	recoveryReserved bool
 }
 
 type tarpUncertainOriginCut struct {
@@ -79,9 +80,16 @@ func (s *Executor) admitOriginWrite(ctx context.Context, origin hlc.NodeID, prev
 		cut.close()
 		return nil
 	}
-	s.replicationCutMu.admittedOrigin = &tarpOriginWALAttempt{
-		prior: cut, origin: origin, next: previousSeq + 1, previous: previous,
+	relay := cut.relay
+	attempt := &tarpOriginWALAttempt{prior: cut, origin: origin, next: previousSeq + 1, previous: previous}
+	if relay.requiresOriginRecovery() {
+		if err := relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), cut.acknowledged, origin); err != nil {
+			cut.close()
+			return originRecoveryReadError(err)
+		}
+		attempt.recoveryReserved = true
 	}
+	s.replicationCutMu.admittedOrigin = attempt
 	return nil
 }
 
@@ -107,7 +115,14 @@ func (s *Executor) beginNativeOriginWALAttempt(ctx context.Context, op mutationl
 	if ok && len(m.GetOrigin()) == len(hlc.NodeID{}) && m.GetSeq() != 0 {
 		id := hlc.NodeID(m.GetOrigin())
 		relay := attempt.prior.relay
-		if relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), attempt.prior.acknowledged, id) {
+		if !attempt.recoveryReserved {
+			err = relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), attempt.prior.acknowledged, id)
+			if err != nil && relay.requiresOriginRecovery() {
+				attempt.close()
+				return nil, &mutationlog.DefiniteWALAbort{Cause: err}
+			}
+		}
+		if err == nil {
 			attempt.recoveryPoint = OriginState{Origin: id, LastSeq: m.GetSeq(), LastHLC: hlcFromProto(m.GetHlc())}
 		}
 	}
@@ -471,6 +486,9 @@ func (s *Executor) recoveryOriginSequence(ctx context.Context, id hlc.NodeID) (u
 	relay := s.runtime.tarp
 	if owned, seq, err := relay.recoveryOrigins.point(ctx, relay.acknowledgedOrigins.Load(), id); owned {
 		return seq, originRecoveryReadError(err)
+	}
+	if relay.requiresOriginRecovery() {
+		return 0, originRecoveryReadError(errOriginRecoveryUnavailable)
 	}
 	return s.origins.LocalSeq(id), nil
 }

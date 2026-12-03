@@ -19,6 +19,7 @@ import (
 	"connectrpc.com/connect"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/privatefile"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -520,4 +521,24 @@ func wireDataRules(prefixes []string, permissions ...pb.SecurityPermission) []*p
 		}
 	}
 	return rules
+}
+
+// The namespaced runtime exposes typed Origin read failures. A poll may run
+// during graph publication; the final assertions still require its exact cut.
+func requireOriginSequence(t *testing.T, source *service.LanternService, origin hlc.NodeID) uint64 {
+	t.Helper()
+	seq, err := source.CommittedOriginSequence(t.Context(), origin)
+	if err != nil {
+		t.Fatalf("read Origin %x: %v", origin, err)
+	}
+	return seq
+}
+
+func requireOriginStates(t *testing.T, source *service.LanternService) []service.OriginState {
+	t.Helper()
+	states, err := source.CommittedOriginStates(t.Context())
+	if err != nil {
+		t.Fatalf("read Origin frontier: %v", err)
+	}
+	return states
 }

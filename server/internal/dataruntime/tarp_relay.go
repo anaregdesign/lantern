@@ -78,6 +78,11 @@ func (cut tarpRelayCut) originWitness() tarpOriginWitness {
 	return tarpOriginWitness{tip: cut.last, count: cut.origins, root: cut.originProof}
 }
 
+// Namespaced native serving uses GraphStore and its acknowledged recovery
+// image as the Origin owners. The unqualified in-process profile keeps its
+// legacy projection.
+func (r *tarpRelay) requiresOriginRecovery() bool { return r.namespace != "" }
+
 func (r *tarpRelay) acknowledgesOrigins(cut tarpRelayCut) bool {
 	witness := r.acknowledgedOrigins.Load()
 	return witness != nil && witness.tarpOriginWitness == cut.originWitness()

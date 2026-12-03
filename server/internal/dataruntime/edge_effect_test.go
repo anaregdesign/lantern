@@ -4144,14 +4144,14 @@ func TestGraphOnlyRejectedFloorFreeDeletePreservesDurableAddEndpoints(t *testing
 		return refused
 	}
 	t.Cleanup(func() { runtime.tarp.stage = original })
-	if err := executor.ApplyMutation(ctx, deletion); !errors.Is(err, refused) || executor.LocalSeq(deleteOrigin) != 0 {
+	if err := executor.ApplyMutation(ctx, deletion); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, deleteOrigin) != 0 {
 		t.Fatalf("floor-free Delete refusal = %v", err)
 	}
 	pendingDelete := executor.pendingMutations[deleteOrigin][1]
 	if pendingDelete == nil || pendingDelete.applied || pendingDelete.faulted || executor.publicationFaultCount != 0 {
 		t.Fatal("refused staged Delete changed the applied topology")
 	}
-	if err := executor.ApplyMutation(ctx, insertion); !errors.Is(err, refused) || executor.LocalSeq(addOrigin) != 0 {
+	if err := executor.ApplyMutation(ctx, insertion); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, addOrigin) != 0 {
 		t.Fatalf("ordinary Add did not admit its shared omitted endpoint: %v", err)
 	}
 	retained := executor.pendingMutations[addOrigin][1]
@@ -4170,18 +4170,18 @@ func TestGraphOnlyRejectedFloorFreeDeletePreservesDurableAddEndpoints(t *testing
 	runtime.tarp.stage = original
 	executor.WithTombstoneTTL(time.Hour)
 	local := runtime.NodeID()
-	before := executor.LocalSeq(local)
+	before := requireCommittedOriginSequence(t, executor, local)
 	if res, err := executor.Public().DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{
 		Tail: "tail", Head: "new", ContribId: id[:],
 	}); res != nil || connect.CodeOf(err) != connect.CodeUnavailable ||
-		executor.LocalSeq(local) != before || executor.LocalSeq(addOrigin) != 0 || executor.publicationFaultCount != 1 {
+		requireCommittedOriginSequence(t, executor, local) != before || requireCommittedOriginSequence(t, executor, addOrigin) != 0 || executor.publicationFaultCount != 1 {
 		t.Fatalf("point Delete crossed the unpublished header: %v/%v", res, err)
 	}
 	executor.WithTombstoneTTL(0)
-	if err := executor.ApplyMutation(ctx, insertion); err != nil || executor.LocalSeq(addOrigin) != 1 || executor.LocalSeq(deleteOrigin) != 0 {
+	if err := executor.ApplyMutation(ctx, insertion); err != nil || requireCommittedOriginSequence(t, executor, addOrigin) != 1 || requireCommittedOriginSequence(t, executor, deleteOrigin) != 0 {
 		t.Fatalf("original Add could not repair independently: %v", err)
 	}
-	if err := executor.ApplyMutation(ctx, deletion); err != nil || executor.LocalSeq(deleteOrigin) != 1 || executor.publicationFaultCount != 0 {
+	if err := executor.ApplyMutation(ctx, deletion); err != nil || requireCommittedOriginSequence(t, executor, deleteOrigin) != 1 || executor.publicationFaultCount != 0 {
 		t.Fatalf("original floor-free Delete could not repair independently: %v", err)
 	}
 	for _, resident := range runtime.graph.SnapshotVertices() {

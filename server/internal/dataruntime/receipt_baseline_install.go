@@ -533,8 +533,11 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		} else {
 			defer graphStage.abort()
 		}
-		originStage := s.origins.stageReceiptOriginProjection(prepared.capture.Origins)
-		defer originStage.Abort()
+		var originStage *originProjectionStage
+		if !s.runtime.tarp.requiresOriginRecovery() {
+			originStage = s.origins.stageReceiptOriginProjection(prepared.capture.Origins)
+			defer originStage.Abort()
+		}
 		floor, err := receiptBaselineRestoreFloor(
 			prepared.candidate.CutoffHLC,
 			candidateClock,
@@ -580,7 +583,9 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			receiptRuntime.generation = rotatedGeneration
 			receiptRuntime.committedBaseline = digest
 			clockStage.Commit()
-			originStage.Commit()
+			if originStage != nil {
+				originStage.Commit()
+			}
 			graphStage.commit()
 			storeStage.Commit()
 		}

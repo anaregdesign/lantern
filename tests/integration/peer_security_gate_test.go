@@ -805,7 +805,7 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 				t.Fatalf("observed socket Write did not fail before handler return: observed=%+v completed=%+v failed_writes=%d", blocked, completedObservation, failedWrites)
 			}
 			ledger.add("exact_write_interrupted", "id", blocked.id, "end", completedObservation.end.Sub(ledger.start), "written", completedObservation.written, "handler_end", end.at.Sub(ledger.start))
-			if f.primary[1].LocalSeq(hlc.NodeID{3}) != 1 {
+			if requireOriginSequence(t, f.primary[1], hlc.NodeID{3}) != 1 {
 				t.Fatal("held receiver advanced its committed cursor")
 			}
 			if _, _, evicted := f.data[0].MutationLogStats(); evicted != 0 {
@@ -821,7 +821,7 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 				// The interrupted connection can still deliver already-buffered
 				// frames after Apply is released. Evict even the successor of
 				// the maximum cursor that connection could possibly supply.
-				beforeDisconnect := f.primary[0].LocalSeq(hlc.NodeID{3})
+				beforeDisconnect := requireOriginSequence(t, f.primary[0], hlc.NodeID{3})
 				for range ringCapacity + 1 {
 					if _, _, gone := f.data[0].MutationLogStats(); gone > beforeDisconnect {
 						break
@@ -834,7 +834,7 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 			}
 			recoveryCtx, cancelRecovery := context.WithTimeout(ctx, phaseTimeout)
 			defer cancelRecovery()
-			last := f.primary[0].LocalSeq(hlc.NodeID{3})
+			last := requireOriginSequence(t, f.primary[0], hlc.NodeID{3})
 			targetCursor = last
 			ledger.add("receiver_release_recovery_begin", "target", last)
 			releaseApply()
@@ -858,7 +858,7 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 				// Capture has completed before Header. This one update must be
 				// received after the verified image, without another Snapshot.
 				write(recoveryCtx, "data:after-snapshot-cut", []byte("tail"))
-				last = f.primary[0].LocalSeq(hlc.NodeID{3})
+				last = requireOriginSequence(t, f.primary[0], hlc.NodeID{3})
 				targetCursor = last
 				releaseSnapshot()
 				select {
@@ -880,7 +880,7 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 				case <-recoveryCtx.Done():
 					t.Fatal("verified Snapshot did not reopen publication", recoveryCtx.Err())
 				}
-				for f.primary[1].LocalSeq(hlc.NodeID{3}) < last {
+				for requireOriginSequence(t, f.primary[1], hlc.NodeID{3}) < last {
 					select {
 					case <-apply.committed:
 					case <-recoveryCtx.Done():
@@ -898,7 +898,7 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 				}
 			} else {
 				for {
-					observedCursor = f.primary[1].LocalSeq(hlc.NodeID{3})
+					observedCursor = requireOriginSequence(t, f.primary[1], hlc.NodeID{3})
 					if observedCursor >= last {
 						break
 					}
@@ -915,7 +915,7 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 					t.Fatal("retained prefix unnecessarily used Snapshot")
 				}
 			}
-			if f.primary[1].LocalSeq(hlc.NodeID{3}) < last {
+			if requireOriginSequence(t, f.primary[1], hlc.NodeID{3}) < last {
 				t.Fatal("recovery did not certify the expected origin frontier")
 			}
 			select {
@@ -1371,7 +1371,7 @@ func TestPeerSecurityEdgeOnlyHistorySubscribeSnapshotAndTombstoneRealConnect(t *
 		}
 	}
 	stop, done := start()
-	wait("private Subscribe did not apply sources", func() bool { return f.primary[1].LocalSeq(origin) == 2 })
+	wait("private Subscribe did not apply sources", func() bool { return requireOriginSequence(t, f.primary[1], origin) == 2 })
 	stop()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -1411,7 +1411,9 @@ func TestPeerSecurityEdgeOnlyHistorySubscribeSnapshotAndTombstoneRealConnect(t *
 		}
 	}
 	stop, done = start()
-	wait("private Snapshot did not repair the gap", func() bool { return snapshots.Load() > 0 && f.primary[1].LocalSeq(hlc.NodeID{3}) == 20 })
+	wait("private Snapshot did not repair the gap", func() bool {
+		return snapshots.Load() > 0 && requireOriginSequence(t, f.primary[1], hlc.NodeID{3}) == 20
+	})
 	assertHiddenHistory()
 	for _, key := range []string{"data:tail", "data:head"} {
 		if _, err := f.primary[0].PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
@@ -1422,9 +1424,9 @@ func TestPeerSecurityEdgeOnlyHistorySubscribeSnapshotAndTombstoneRealConnect(t *
 	if _, err := f.primary[0].DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "data:head"}); err != nil {
 		t.Fatal(err)
 	}
-	wait("Vertex tombstone did not replicate", func() bool { return f.primary[1].LocalSeq(hlc.NodeID{3}) == 23 })
+	wait("Vertex tombstone did not replicate", func() bool { return requireOriginSequence(t, f.primary[1], hlc.NodeID{3}) == 23 })
 	apply(3, &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "data:tail", Head: "data:head", Weight: 1}}}})
-	wait("post-tombstone Edge-only Add did not replicate", func() bool { return f.primary[1].LocalSeq(origin) == 3 })
+	wait("post-tombstone Edge-only Add did not replicate", func() bool { return requireOriginSequence(t, f.primary[1], origin) == 3 })
 	if _, ok := graphs[1].GetVertex("data:head"); ok {
 		t.Fatal("accepted Edge revived tombstoned head")
 	}

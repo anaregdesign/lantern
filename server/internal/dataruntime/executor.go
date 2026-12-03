@@ -566,14 +566,49 @@ func (s *Executor) sampleDeleteStamp() (hlc.Timestamp, time.Time, error) {
 	return ts, expiration, nil
 }
 
-// OriginStates copies the standalone or fault-recovery Origin projection.
-// Native exports that can report a storage failure use the certified Tarp
-// cut. An unwired executor has no projected rows.
+// OriginStates copies the standalone Origin projection. In namespaced
+// serving callers use CommittedOriginStates, which can report a proof failure.
 func (s *Executor) OriginStates() []OriginState {
-	if s.origins == nil {
+	if s.origins == nil || s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.requiresOriginRecovery() {
 		return nil
 	}
 	return s.origins.States()
+}
+
+// CommittedOriginStates reports the authenticated published frontier. During
+// a publication fault it uses the independent acknowledged image.
+func (s *Executor) CommittedOriginStates(ctx context.Context) ([]OriginState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, graphReadError(err)
+	}
+	if s.runtime == nil || s.runtime.tarp == nil || !s.runtime.tarp.requiresOriginRecovery() {
+		return s.OriginStates(), nil
+	}
+	var states []OriginState
+	appendState := func(state OriginState) error { states = append(states, state); return nil }
+	s.replicationCutMu.RLock()
+	if s.publicGraphFaultLocked() {
+		relay := s.runtime.tarp
+		owned, err := relay.recoveryOrigins.visit(ctx, relay.acknowledgedOrigins.Load(), appendState)
+		s.replicationCutMu.RUnlock()
+		if !owned {
+			return nil, originRecoveryReadError(errOriginRecoveryUnavailable)
+		}
+		if err != nil {
+			return nil, originRecoveryReadError(err)
+		}
+		return states, nil
+	}
+	cut, err := s.pinPublishedOrigins(ctx)
+	s.replicationCutMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	defer cut.close()
+	if err := cut.visit(ctx, appendState); err != nil {
+		return nil, err
+	}
+	return states, nil
 }
 
 // SubscribeResumeCursor captures the next expected sequence for every
@@ -650,6 +685,10 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 			}
 			return cursor, nil
 		}
+		if relay.requiresOriginRecovery() {
+			s.replicationCutMu.RUnlock()
+			return nil, originRecoveryReadError(errOriginRecoveryUnavailable)
+		}
 	}
 	err := s.origins.appendResumeCursor(cursor)
 	s.replicationCutMu.RUnlock()
@@ -664,16 +703,16 @@ func exhaustedOriginResumeCursor(origin hlc.NodeID) error {
 		fmt.Errorf("subscribe cursor exhausted for origin %x", origin))
 }
 
-// LocalSeq reports the in-process committed cutoff for no-error callers.
-// Native anti-entropy uses CommittedOriginSequence. The Receipt Origin cut
-// keeps a staged row private until its relay entry is visible.
+// LocalSeq exposes the local author's acknowledged counter and standalone
+// Origin sequences. Namespaced remote callers use CommittedOriginSequence,
+// which can report unavailable or invalid evidence.
 func (s *Executor) LocalSeq(origin hlc.NodeID) uint64 {
 	s.receiptOriginCutMu.RLock()
 	defer s.receiptOriginCutMu.RUnlock()
 	if s.runtime != nil && s.runtime.tarp != nil && s.clock.NodeID() == origin {
 		return s.localOriginSequence()
 	}
-	if s.origins == nil {
+	if s.origins == nil || s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.requiresOriginRecovery() {
 		return 0
 	}
 	return s.origins.LocalSeq(origin)
@@ -709,8 +748,8 @@ type snapshotOriginCutoff struct {
 }
 
 // ApplySnapshotWatermarks binds the verified origin cutoffs to the install.
-// For a durable graph the commit boundary advances the tracker and discards
-// obsolete pending effects, so a failed install keeps the previous resume cut.
+// The durable commit boundary publishes the acknowledged cut and discards
+// obsolete pending effects. A failed install keeps the previous resume cut.
 func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Timestamp) error {
 	if s.origins == nil {
 		return nil
@@ -838,7 +877,11 @@ func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writ
 			return connect.NewError(connect.CodeInternal, fmt.Errorf("mutation origin %x failed to record appended seq %d", origin, mutation.GetSeq()))
 		}
 	} else {
-		accept := func() { s.origins.recordProven(origin, mutation.GetSeq(), ts) }
+		accept := func() {
+			if s.runtime == nil || s.runtime.tarp == nil || !s.runtime.tarp.requiresOriginRecovery() {
+				s.origins.recordProven(origin, mutation.GetSeq(), ts)
+			}
+		}
 		if s.runtime == nil || s.runtime.tarp == nil {
 			originStage, ok := s.origins.stageNext(origin, mutation.GetSeq(), ts)
 			if !ok {

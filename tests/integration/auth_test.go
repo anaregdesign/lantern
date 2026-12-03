@@ -379,18 +379,18 @@ func TestAuth_RawSingularPutEdgeRejectsNonFiniteSourceOverH2C(t *testing.T) {
 	}
 
 	beforeReceipts := runtime.ReceiptStats()
-	beforeOrigins := primary.OriginStates()
+	beforeOrigins := requireOriginStates(t, primary)
 	beforeLog, beforeCapacity, beforeEvicted := runtime.MutationLogStats()
 	assertUnchanged := func(t *testing.T) {
 		t.Helper()
 		length, capacity, evicted := runtime.MutationLogStats()
 		if runtime.ReceiptStats() != beforeReceipts ||
-			!reflect.DeepEqual(primary.OriginStates(), beforeOrigins) ||
+			!reflect.DeepEqual(requireOriginStates(t, primary), beforeOrigins) ||
 			primary.LocalSeq(nodeID) != 0 ||
 			length != beforeLog || capacity != beforeCapacity || evicted != beforeEvicted ||
 			runtime.GraphCache().VertexCount() != 0 || runtime.GraphCache().EdgeCount() != 0 {
 			t.Fatalf("rejected source changed receipts/origin/log/graph: receipt=%+v origin=%+v log=%d/%d/%d vertices=%d edges=%d",
-				runtime.ReceiptStats(), primary.OriginStates(), length, capacity, evicted,
+				runtime.ReceiptStats(), requireOriginStates(t, primary), length, capacity, evicted,
 				runtime.GraphCache().VertexCount(), runtime.GraphCache().EdgeCount())
 		}
 	}

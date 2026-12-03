@@ -63,6 +63,9 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	if err := validateDataFormat(namespace); err != nil {
 		return nil, err
 	}
+	if err := reclaimOriginRecoveryScratch(ctx, db.Directory()); err != nil {
+		return nil, fmt.Errorf("reclaim interrupted Origin recovery scratch: %w", err)
+	}
 	clock := hlc.New(db.NodeID(), hlc.Options{})
 	relay := &tarpRelay{graph: graph, db: db, stage: stage, clock: clock, namespace: namespace, capacity: uint64(opts.EffectiveCapacity()), receiptPolicy: policy, fingerprint: fingerprint}
 	resumed, err := relay.resume(ctx)
@@ -93,16 +96,21 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	relay.recoveryOrigins.adoptInitial(resumed.recovery)
 	resumed.recovery = nil
 	rt.tarp = relay
-	rt.owner = &tarpGraphOwner{log, db}
+	rt.owner = &tarpGraphOwner{log: log, db: db, origins: &relay.recoveryOrigins}
 	return rt, nil
 }
 
 type tarpGraphOwner struct {
-	log *mutationlog.Log
-	db  *graphstore.DB
+	log     *mutationlog.Log
+	db      *graphstore.DB
+	origins *tarpOriginRecovery
 }
 
-func (o *tarpGraphOwner) Close() error { return errors.Join(o.log.Close(), o.db.Close()) }
+func (o *tarpGraphOwner) Close() error {
+	// On platforms that keep the scratch name live while open, release it
+	// before another process can acquire the GraphStore directory lease.
+	return errors.Join(o.log.Close(), o.origins.close(), o.db.Close())
+}
 
 func (r *ServingRuntime) GraphStore() *graphstore.DB {
 	if r == nil || r.tarp == nil {
@@ -203,7 +211,21 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
 			_ = view.Close()
 		}
 	}()
+	var initialImage *originRecoveryImage
+	defer func() {
+		if initialImage != nil {
+			_ = initialImage.close()
+		}
+	}()
 	if view.Revision == 0 {
+		if r.requiresOriginRecovery() {
+			initialImage, err = buildOriginRecoveryImage(ctx, r.db.Directory(), tarpOriginWitness{}, func(func(OriginState) error) error {
+				return nil
+			})
+			if err != nil {
+				return tarpRelayStartup{}, fmt.Errorf("build initial Origin recovery image: %w", err)
+			}
+		}
 		if err = r.db.Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
 			for _, domain := range []byte{'G', 'S'} {
 				prefix := binary.BigEndian.AppendUint64([]byte{domain}, gen)
@@ -254,67 +276,97 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
 		}
 		return tarpRelayStartup{}, errors.New("graph-only startup cannot open a receipt store")
 	}
-	lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
-	pos := cut.first - 1
-	var digest [32]byte
-	restored := tarpRelayStartup{cut: cut, origins: newOriginStateTracker()}
+	restored := tarpRelayStartup{cut: cut, origins: &originStateTracker{}}
+	if !r.requiresOriginRecovery() {
+		restored.origins = newOriginStateTracker()
+	}
 	origins := restored.origins.m
 	var unmatchedRelayOrigins uint64
-	for item, scanErr := range view.Snapshot.ScanRange(ctx, lo, hi) {
-		if scanErr != nil {
-			return tarpRelayStartup{}, scanErr
-		}
-		if len(item.Key) != len(lo)+8 || len(item.Value) <= 32 || pos == math.MaxUint64 || binary.BigEndian.Uint64(item.Key[len(lo):]) != pos+1 || pos+1 > cut.last {
-			return tarpRelayStartup{}, errors.New("invalid or noncontiguous Tarp relay entry")
-		}
-		pos++
-		if pos != cut.first && !bytes.Equal(digest[:], item.Value[:32]) {
-			return tarpRelayStartup{}, errors.New("relay history chain differs")
-		}
-		digest = tarpEntryDigest([32]byte(item.Value[:32]), pos, item.Value[32:])
-		op, e := decodeReceiptWALUnion(item.Value[32:])
-		if e != nil {
-			return tarpRelayStartup{}, e
-		}
-		m, ok := graphMutationFromLog(op)
-		if !ok || len(m.GetOrigin()) != len(hlc.NodeID{}) || m.GetNamespaceFormat() != r.namespace {
-			return tarpRelayStartup{}, errors.New("invalid restored relay mutation")
-		}
-		if r.namespace != "" {
-			if err := validatePhysicalDataIdentities(m.ProtoReflect()); err != nil {
-				return tarpRelayStartup{}, err
+	scanRelay := func(add func([]byte) error) error {
+		lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
+		pos := cut.first - 1
+		var digest [32]byte
+		for item, scanErr := range view.Snapshot.ScanRange(ctx, lo, hi) {
+			if scanErr != nil {
+				return scanErr
+			}
+			if len(item.Key) != len(lo)+8 || len(item.Value) <= 32 || pos == math.MaxUint64 || binary.BigEndian.Uint64(item.Key[len(lo):]) != pos+1 || pos+1 > cut.last {
+				return errors.New("invalid or noncontiguous Tarp relay entry")
+			}
+			pos++
+			if pos != cut.first && !bytes.Equal(digest[:], item.Value[:32]) {
+				return errors.New("relay history chain differs")
+			}
+			digest = tarpEntryDigest([32]byte(item.Value[:32]), pos, item.Value[32:])
+			op, err := decodeReceiptWALUnion(item.Value[32:])
+			if err != nil {
+				return err
+			}
+			m, ok := graphMutationFromLog(op)
+			if !ok || len(m.GetOrigin()) != len(hlc.NodeID{}) || m.GetNamespaceFormat() != r.namespace {
+				return errors.New("invalid restored relay mutation")
+			}
+			if r.requiresOriginRecovery() {
+				if err := validatePhysicalDataIdentities(m.ProtoReflect()); err != nil {
+					return err
+				}
+			}
+			entry := mutationlog.Entry{Seq: pos, HLC: hlcFromProto(m.GetHlc()), Op: op}
+			if err := validateReceiptWALUnionEntry(entry); err != nil {
+				return err
+			}
+			id, seq := hlc.NodeID(m.GetOrigin()), m.GetSeq()
+			if seq == 0 {
+				return errors.New("relay has a noncontiguous origin sequence")
+			}
+			if add != nil {
+				var key [relayOriginScratchWidth]byte
+				copy(key[:], id[:])
+				binary.BigEndian.PutUint64(key[len(id):], pos)
+				copy(key[len(id)+8:], encodeTarpOrigin(seq, entry.HLC))
+				if err := add(key[:]); err != nil {
+					return err
+				}
+			} else {
+				previous, seen := origins[id]
+				if seen && seq != previous.seq+1 {
+					return errors.New("relay has a noncontiguous origin sequence")
+				}
+				if !seen {
+					unmatchedRelayOrigins++
+				}
+				origins[id] = originRow{seq: seq, hlc: entry.HLC}
+			}
+			if cut.last-pos < r.capacity {
+				entry.Op = relayOrigin{Origin: id, Seq: seq, Digest: digest}
+				restored.entries = append(restored.entries, entry)
 			}
 		}
-		entry := mutationlog.Entry{Seq: pos, HLC: hlcFromProto(m.GetHlc()), Op: op}
-		if e = validateReceiptWALUnionEntry(entry); e != nil {
-			return tarpRelayStartup{}, e
+		if pos != cut.last || (cut.first <= cut.last && digest != cut.digest) {
+			return errors.New("relay tip differs from manifest")
 		}
-		id := hlc.NodeID(m.GetOrigin())
-		previous, seen := origins[id]
-		if m.GetSeq() == 0 || seen && m.GetSeq() != previous.seq+1 {
-			return tarpRelayStartup{}, errors.New("relay has a noncontiguous origin sequence")
-		}
-		if !seen {
-			unmatchedRelayOrigins++
-		}
-		origins[id] = originRow{seq: m.GetSeq(), hlc: entry.HLC}
-		if cut.last-pos < r.capacity {
-			entry.Op = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: digest}
-			restored.entries = append(restored.entries, entry)
-		}
+		return nil
 	}
-	if pos != cut.last || (cut.first <= cut.last && digest != cut.digest) {
-		return tarpRelayStartup{}, errors.New("relay tip differs from manifest")
+	if r.requiresOriginRecovery() {
+		err = validateRetainedRelayOrigins(ctx, view, cut, scanRelay)
+	} else {
+		err = scanRelay(nil)
 	}
-	// The retained suffix is contiguous per Origin. Its terminal sequence
-	// and HLC must agree with the certified primary. The proof visits each
-	// Origin exactly once, so the same private map can retain matched rows and
-	// add Origins from trimmed relay history or a Snapshot. The remaining
-	// count detects a missing terminal even when the primary's census is valid.
+	if err != nil {
+		return tarpRelayStartup{}, err
+	}
+	// In standalone mode the primary scan also completes the legacy
+	// projection, including Origins no longer present in the retained relay.
 	local := r.db.NodeID()
-	builder, scratchErr := newOriginRecoveryImageBuilder(r.db.Directory(), cut.originWitness())
-	if builder != nil {
-		defer builder.close()
+	var builder *originRecoveryImageBuilder
+	var scratchErr error
+	if initialImage == nil {
+		builder, scratchErr = newOriginRecoveryImageBuilder(r.db.Directory(), cut.originWitness())
+		if builder != nil {
+			defer builder.close()
+		}
+	} else if initialImage.witness != cut.originWitness() {
+		return tarpRelayStartup{}, errInvalidTarpOriginProof
 	}
 	var frontierErr error
 	if err := verifyTarpOriginCut(ctx, view.Snapshot, view.Generation, cut, func(row OriginState) {
@@ -329,13 +381,13 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
 				frontierErr = errors.New("relay terminal HLC differs from origin frontier")
 			}
 			unmatchedRelayOrigins--
-		} else {
+		} else if origins != nil {
 			origins[row.Origin] = originRow{seq: row.LastSeq, hlc: row.LastHLC}
 		}
 		if row.Origin == local {
 			restored.localSeq = row.LastSeq
 		}
-		if scratchErr == nil {
+		if builder != nil && scratchErr == nil {
 			scratchErr = builder.add(ctx, row)
 		}
 	}); err != nil {
@@ -347,12 +399,68 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
 	if unmatchedRelayOrigins != 0 {
 		return tarpRelayStartup{}, errors.New("relay terminal origin is missing from frontier")
 	}
-	if scratchErr == nil {
-		// Until all recovery consumers migrate, the incumbent projection
-		// preserves startup availability on a scratch failure.
-		restored.recovery, _ = builder.finish(ctx)
+	if initialImage != nil {
+		restored.recovery, initialImage = initialImage, nil
+	} else if scratchErr == nil {
+		restored.recovery, scratchErr = builder.finish(ctx)
+	}
+	if scratchErr != nil && r.requiresOriginRecovery() {
+		return tarpRelayStartup{}, fmt.Errorf("build acknowledged Origin recovery image: %w", scratchErr)
 	}
 	return restored, nil
+}
+
+const relayOriginScratchWidth = len(hlc.NodeID{}) + 8 + 36
+
+// Sort only fixed Origin evidence from the retained relay. Ordering by
+// relay position inside each Origin proves contiguity without one map entry
+// per retained Origin, including when reopening with a smaller capacity.
+func validateRetainedRelayOrigins(ctx context.Context, view *graphstore.ReadView, cut tarpRelayCut, scan func(func([]byte) error) error) error {
+	var terminal OriginState
+	check := func() error {
+		if terminal.LastSeq == 0 {
+			return nil
+		}
+		raw, err := view.Snapshot.GetContext(ctx, tarpOriginKey(view.Generation, terminal.Origin))
+		if errors.Is(err, tarp.ErrNotFound) {
+			return errors.New("relay terminal origin is missing from frontier")
+		}
+		if err != nil {
+			return err
+		}
+		row, err := readTarpOrigin(raw, terminal.Origin)
+		if err != nil {
+			return err
+		}
+		if row.LastSeq != terminal.LastSeq {
+			return errors.New("relay terminal sequence differs from origin frontier")
+		}
+		if !row.LastHLC.Equal(terminal.LastHLC) {
+			return errors.New("relay terminal HLC differs from origin frontier")
+		}
+		return nil
+	}
+	err := graphstore.VerifyOrderedScratchKeys(ctx, view.Database().Directory(), relayOriginScratchWidth, cut.last-(cut.first-1), scan, func(key string) error {
+		var id hlc.NodeID
+		copy(id[:], key[:len(id)])
+		row, err := readTarpOrigin([]byte(key[len(id)+8:]), id)
+		if err != nil {
+			return err
+		}
+		if terminal.Origin == id {
+			if row.LastSeq != terminal.LastSeq+1 {
+				return errors.New("relay has a noncontiguous origin sequence")
+			}
+		} else if err := check(); err != nil {
+			return err
+		}
+		terminal = row
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return check()
 }
 
 // Trim only after the entire startup cut passes graph, relay and receipt

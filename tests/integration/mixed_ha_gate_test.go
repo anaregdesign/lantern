@@ -741,7 +741,7 @@ func (m *mixedHAGate) captureBackups(t *testing.T) {
 	t.Helper()
 	for node := range m.sdks {
 		rt, tip := mixedBackupView(t, node, fmt.Sprintf("/archive-%d", node+1), 3*len(m.originals), 0)
-		if origins := rt.Executor().OriginStates(); len(origins) != 2 {
+		if origins := requireOriginStates(t, rt.Executor()); len(origins) != 2 {
 			t.Fatalf("node %d backup origins %v", node+1, origins)
 		}
 		m.backupCuts[node] = tip
@@ -774,7 +774,7 @@ func (m *mixedHAGate) inspectClosedStores(t *testing.T) {
 			t.Fatal(err)
 		}
 		originSeqs := make(map[string]uint64)
-		for _, state := range ex.OriginStates() {
+		for _, state := range requireOriginStates(t, ex) {
 			originSeqs[fmt.Sprintf("%x", state.Origin)] = state.LastSeq
 		}
 		if m.closedOrigins != nil && !reflect.DeepEqual(m.closedOrigins, originSeqs) {
@@ -828,7 +828,7 @@ func (m *mixedHAGate) checkRestoredOrigins(t *testing.T) {
 	for node := range m.sdks {
 		rt, _ := mixedBackupView(t, node, fmt.Sprintf("/restore-%d", node+1), 3*len(m.originals), m.backupCuts[node])
 		got := make(map[string]uint64)
-		for _, st := range rt.Executor().OriginStates() {
+		for _, st := range requireOriginStates(t, rt.Executor()) {
 			got[fmt.Sprintf("%x", st.Origin)] = st.LastSeq
 		}
 		if !reflect.DeepEqual(m.closedOrigins, got) {

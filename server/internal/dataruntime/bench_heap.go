@@ -92,9 +92,10 @@ func (o *BenchHeapObserver) WrapPeer(next http.Handler) http.Handler {
 }
 
 type benchHeapDurableCut struct {
-	cut      tarpPublishedOriginCut
-	revision uint64
-	receipt  *benchHeapReceiptCut
+	cut             tarpPublishedOriginCut
+	revision        uint64
+	receipt         *benchHeapReceiptCut
+	recoveryOrigins bool
 }
 
 type benchHeapReceiptCut struct {
@@ -143,14 +144,17 @@ func (o *BenchHeapObserver) snapshotCut(ctx context.Context) (benchheap.Native, 
 		n.LogEvicted = s.log.Evicted()
 	}
 	var durable benchHeapDurableCut
-	if s.runtime != nil && s.runtime.tarp != nil && (!n.Faulted || s.runtime.receipt != nil) {
+	if s.runtime != nil && s.runtime.tarp != nil {
 		relay := s.runtime.tarp
-		durable = benchHeapDurableCut{
-			revision: relay.db.CommittedRevision(),
-			cut:      tarpPublishedOriginCut{relay: relay, relayTip: n.LogSequence, acknowledged: relay.acknowledgedOrigins.Load()},
+		if !n.Faulted || s.runtime.receipt != nil || relay.requiresOriginRecovery() {
+			durable = benchHeapDurableCut{
+				revision:        relay.db.CommittedRevision(),
+				cut:             tarpPublishedOriginCut{relay: relay, relayTip: n.LogSequence, acknowledged: relay.acknowledgedOrigins.Load()},
+				recoveryOrigins: n.Faulted && relay.requiresOriginRecovery(),
+			}
 		}
 	}
-	if durable.cut.relay == nil || n.Faulted {
+	if durable.cut.relay == nil || n.Faulted && !durable.recoveryOrigins {
 		rows := s.OriginStates()
 		if len(rows) > benchheap.MaxOrigins {
 			return n, durable, errors.New("heap observation origin bound")
@@ -178,7 +182,7 @@ func (o *BenchHeapObserver) snapshotCut(ctx context.Context) (benchheap.Native, 
 }
 
 func (o benchHeapDurableCut) read(ctx context.Context, n *benchheap.Native) error {
-	if !n.Faulted {
+	if !n.Faulted || o.recoveryOrigins {
 		if o.cut.acknowledged == nil {
 			return errInvalidTarpOriginProof
 		}
@@ -188,6 +192,23 @@ func (o benchHeapDurableCut) read(ctx context.Context, n *benchheap.Native) erro
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if o.recoveryOrigins {
+		var rows []benchheap.Origin
+		owned, err := o.cut.relay.recoveryOrigins.visit(ctx, o.cut.acknowledged, func(row OriginState) error {
+			rows = append(rows, benchHeapOrigin(row))
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if !owned {
+			return benchheap.ErrBusy
+		}
+		n.Origins = rows
+		if o.receipt == nil {
+			return nil
+		}
 	}
 	view, err := o.cut.relay.db.Read()
 	if err != nil {

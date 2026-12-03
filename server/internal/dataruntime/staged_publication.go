@@ -410,6 +410,12 @@ func (s *Executor) stagePublicationOrigin(ctx context.Context, id hlc.NodeID, se
 		if !admitted.owns(id[:], seq) || admitted.prior.view == nil {
 			return nil, refused()
 		}
+		if s.runtime.tarp.requiresOriginRecovery() {
+			if !admitted.recoveryReserved {
+				return nil, originRecoveryReadError(errOriginRecoveryUnavailable)
+			}
+			return nil, nil
+		}
 	}
 	stage, ok := s.origins.stage(id, seq, ts, !native)
 	if !ok {

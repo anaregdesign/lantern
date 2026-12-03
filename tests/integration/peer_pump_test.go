@@ -3207,7 +3207,7 @@ func TestPeerPump_SnapshotTailHandoffDuringInstall(t *testing.T) {
 						t.Fatal("interrupted native Snapshot entered live replay")
 					default:
 					}
-					if fixture.primary[1].SnapshotInstallActive() || fixture.primary[1].SnapshotRepairRequired() || fixture.primary[1].LocalSeq(sourceID) != 0 {
+					if fixture.primary[1].SnapshotInstallActive() || fixture.primary[1].SnapshotRepairRequired() || requireOriginSequence(t, fixture.primary[1], sourceID) != 0 {
 						t.Fatal("interrupted native collection changed healthy receiver")
 					}
 					continue
@@ -3222,14 +3222,14 @@ func TestPeerPump_SnapshotTailHandoffDuringInstall(t *testing.T) {
 					if !verified {
 						t.Fatal("complete native Snapshot did not verify")
 					}
-					t.Logf("native snapshot verified=%t cut=%d source=%d receiver=%d", verified, header.header.GetCutoffLocalSeq(), fixture.primary[0].LocalSeq(sourceID), fixture.primary[1].LocalSeq(sourceID))
+					t.Logf("native snapshot verified=%t cut=%d source=%d receiver=%d", verified, header.header.GetCutoffLocalSeq(), requireOriginSequence(t, fixture.primary[0], sourceID), requireOriginSequence(t, fixture.primary[1], sourceID))
 				case <-ctx.Done():
 					t.Fatal("native Snapshot completion not observed", ctx.Err())
 				}
 				close(stage.resume)
 			}
 			if !waitForVertex(t, graphs[1], "data:tail-7", time.Second) {
-				t.Fatalf("reserved native tail did not converge: snapshots=%d receiver=%d, want 16", peer.snapshots.Load(), fixture.primary[1].LocalSeq(sourceID))
+				t.Fatalf("reserved native tail did not converge: snapshots=%d receiver=%d, want 16", peer.snapshots.Load(), requireOriginSequence(t, fixture.primary[1], sourceID))
 			}
 			// Direct cache visibility can precede relay-log publication and the
 			// origin commit. A public read fences that publication before we
@@ -3237,7 +3237,7 @@ func TestPeerPump_SnapshotTailHandoffDuringInstall(t *testing.T) {
 			if _, err := fixture.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: "data:seed-0"}); err != nil {
 				t.Fatal("verified native install did not restore public read", err)
 			}
-			if got := fixture.primary[1].LocalSeq(sourceID); got != 16 {
+			if got := requireOriginSequence(t, fixture.primary[1], sourceID); got != 16 {
 				t.Fatalf("native receiver origin cursor=%d, want 16", got)
 			}
 			cancel()
@@ -4287,7 +4287,7 @@ func TestPeerPump_SnapshotTailCapacityBeforeFinish(t *testing.T) {
 			}
 			apply := &observedSnapshotApplier{LanternService: fixture.primary[1], ctx: ctx, began: make(chan *observedSnapshotInstall, 1)}
 			replayApplied, successorApplied := make(chan error, 1), make(chan error, 1)
-			replaySeq := fixture.primary[0].LocalSeq(sourceID) + 513
+			replaySeq := requireOriginSequence(t, fixture.primary[0], sourceID) + 513
 			successorSeq := replaySeq + 1
 			if ringCapacity == 4 {
 				successorSeq += 513 // Two rejected overflow cycles precede quiet recovery.
@@ -4320,7 +4320,7 @@ func TestPeerPump_SnapshotTailCapacityBeforeFinish(t *testing.T) {
 						t.Fatalf("%s ApplyMutation: %v", label, err)
 					}
 				case <-ctx.Done():
-					t.Fatalf("%s did not apply within original test deadline: %v; receiver=%d source=%d faulted=%t Snapshots=%d", label, ctx.Err(), fixture.primary[1].LocalSeq(sourceID), fixture.primary[0].LocalSeq(sourceID), fixture.primary[1].SnapshotRepairRequired(), peer.snapshots.Load())
+					t.Fatalf("%s did not apply within original test deadline: %v; receiver=%d source=%d faulted=%t Snapshots=%d", label, ctx.Err(), requireOriginSequence(t, fixture.primary[1], sourceID), requireOriginSequence(t, fixture.primary[0], sourceID), fixture.primary[1].SnapshotRepairRequired(), peer.snapshots.Load())
 				}
 			}
 			pump := replication.NewPump(replication.Config{
@@ -4387,7 +4387,7 @@ func TestPeerPump_SnapshotTailCapacityBeforeFinish(t *testing.T) {
 						t.Fatal("rejected overflow stream entered live replay")
 					default:
 					}
-					if !fixture.primary[1].SnapshotRepairRequired() || fixture.primary[1].SnapshotInstallActive() || fixture.primary[1].LocalSeq(sourceID) != 0 {
+					if !fixture.primary[1].SnapshotRepairRequired() || fixture.primary[1].SnapshotInstallActive() || requireOriginSequence(t, fixture.primary[1], sourceID) != 0 {
 						t.Fatal("pre-install rejection changed existing repair fault or origin")
 					}
 					if _, err := fixture.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: "data:seed-0"}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
@@ -4417,7 +4417,7 @@ func TestPeerPump_SnapshotTailCapacityBeforeFinish(t *testing.T) {
 				if _, err := fixture.primary[0].GetVertex(ctx, &pb.GetVertexRequest{Key: "data:seed-0"}); err != nil {
 					t.Fatal("healthy source read", err)
 				}
-				t.Logf("cycle=%d cutoff=%d retained_first=%d source=%d verified=%t receiver_faulted=%t source_error=%v", cycle+1, header.header.GetCutoffLocalSeq(), first, fixture.primary[0].LocalSeq(sourceID), verified, fixture.primary[1].SnapshotRepairRequired(), serverErr)
+				t.Logf("cycle=%d cutoff=%d retained_first=%d source=%d verified=%t receiver_faulted=%t source_error=%v", cycle+1, header.header.GetCutoffLocalSeq(), first, requireOriginSequence(t, fixture.primary[0], sourceID), verified, fixture.primary[1].SnapshotRepairRequired(), serverErr)
 				if stage != nil {
 					close(stage.resume)
 				}
@@ -4438,7 +4438,7 @@ func TestPeerPump_SnapshotTailCapacityBeforeFinish(t *testing.T) {
 			if _, err := fixture.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: "data:seed-0"}); err != nil {
 				t.Fatal("quiet recovery public read", err)
 			}
-			if got, want := fixture.primary[1].LocalSeq(sourceID), fixture.primary[0].LocalSeq(sourceID); got != want {
+			if got, want := requireOriginSequence(t, fixture.primary[1], sourceID), requireOriginSequence(t, fixture.primary[0], sourceID); got != want {
 				t.Fatalf("recovered cursor=%d, source=%d", got, want)
 			}
 			if peer.snapshots.Load() != int32(cycles) {
@@ -4884,7 +4884,7 @@ func testPeerPumpMutualSnapshotInstall(t *testing.T, asymmetric bool) {
 			default:
 			}
 			if fixture.primary[1].SnapshotInstallActive() || fixture.primary[1].SnapshotRepairRequired() ||
-				fixture.primary[1].LocalSeq(hlc.NodeID{3}) != 0 || fixture.primary[1].LocalSeq(hlc.NodeID{4}) != 10 || peers[0].calls.Load() != 1 {
+				requireOriginSequence(t, fixture.primary[1], hlc.NodeID{3}) != 0 || requireOriginSequence(t, fixture.primary[1], hlc.NodeID{4}) != 10 || peers[0].calls.Load() != 1 {
 				t.Fatalf("receiver1 changed healthy state before bounded retry while %s", phase)
 			}
 			response, err := public[1].GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "mutual-1-seed-0"}))
@@ -4979,7 +4979,7 @@ func testPeerPumpMutualSnapshotInstall(t *testing.T, asymmetric bool) {
 		t.Fatal("ordinary native Subscribe did not carry a fresh public write")
 	}
 	response, err := public[1].GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "mutual-public-after-verified"}))
-	if err != nil || response.Msg.GetVertex().GetString_() != "public-value" || fixture.primary[1].LocalSeq(hlc.NodeID{3}) != 11 {
+	if err != nil || response.Msg.GetVertex().GetString_() != "public-value" || requireOriginSequence(t, fixture.primary[1], hlc.NodeID{3}) != 11 {
 		t.Fatalf("fresh public effect/cursor did not converge: %v, %v", response, err)
 	}
 	for receiver := range 2 {
@@ -5362,8 +5362,8 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 		t.Fatalf("source did not evict first sequence: first=%d, present=%t", first, ok)
 	}
 	origin := hlc.NodeID{3}
-	sourceCut := f.primary[0].LocalSeq(origin)
-	receiverLocal := f.primary[1].LocalSeq(hlc.NodeID{4})
+	sourceCut := requireOriginSequence(t, f.primary[0], origin)
+	receiverLocal := requireOriginSequence(t, f.primary[1], hlc.NodeID{4})
 	old, err := f.data[1].GraphStore().Read()
 	if err != nil {
 		t.Fatal(err)
@@ -5497,7 +5497,7 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 		t.Fatalf("queued foreground write returned before selection: %v", err)
 	default:
 	}
-	if got := f.primary[1].LocalSeq(hlc.NodeID{4}); got != receiverLocal {
+	if got := requireOriginSequence(t, f.primary[1], hlc.NodeID{4}); got != receiverLocal {
 		t.Fatalf("queued/canceled writes moved origin before selection: %d, want %d", got, receiverLocal)
 	}
 	close(pause.release)
@@ -5619,7 +5619,7 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	if got, err := f.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: "data:receiver-only"}); err != nil || got.GetVertex().GetString_() != "retained" {
 		t.Fatalf("receiver-only Vertex = %v/%v", got, err)
 	}
-	if incomingCut, ownCut, senderCut, sharedCut, residentCut := f.primary[1].LocalSeq(origin), f.primary[1].LocalSeq(hlc.NodeID{4}), f.primary[1].LocalSeq(sender), f.primary[1].LocalSeq(shared), f.primary[1].LocalSeq(receiver); incomingCut != sourceCut || ownCut != receiverLocal+1 || senderCut != 2 || sharedCut != 1 || residentCut != 3 {
+	if incomingCut, ownCut, senderCut, sharedCut, residentCut := requireOriginSequence(t, f.primary[1], origin), requireOriginSequence(t, f.primary[1], hlc.NodeID{4}), requireOriginSequence(t, f.primary[1], sender), requireOriginSequence(t, f.primary[1], shared), requireOriginSequence(t, f.primary[1], receiver); incomingCut != sourceCut || ownCut != receiverLocal+1 || senderCut != 2 || sharedCut != 1 || residentCut != 3 {
 		t.Fatalf("seeded origin frontiers = %d/%d/%d/%d/%d, want %d/%d/2/1/3", incomingCut, ownCut, senderCut, sharedCut, residentCut, sourceCut, receiverLocal+1)
 	}
 
@@ -5628,13 +5628,13 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	defer ticker.Stop()
 	for {
 		weight, ok := f.data[1].GraphCache().GetWeight(tail, head)
-		if ok && weight == 25 && f.primary[1].LocalSeq(sender) == 3 {
+		if ok && weight == 25 && requireOriginSequence(t, f.primary[1], sender) == 3 {
 			break
 		}
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():
-			t.Fatalf("native Subscribe after seeded install: weight=%g/%t origin=%d pump=%v", weight, ok, f.primary[1].LocalSeq(sender), pump.Snapshot())
+			t.Fatalf("native Subscribe after seeded install: weight=%g/%t origin=%d pump=%v", weight, ok, requireOriginSequence(t, f.primary[1], sender), pump.Snapshot())
 		}
 	}
 	checkDegree(ctx, raw, 25)
@@ -5797,15 +5797,15 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		t.Helper()
 		tick := time.NewTicker(5 * time.Millisecond)
 		defer tick.Stop()
-		for f.primary[1].LocalSeq(senderID) != want {
+		for requireOriginSequence(t, f.primary[1], senderID) != want {
 			select {
 			case <-ctx.Done():
-				t.Fatalf("receiver frontier = %d, want %d: %v", f.primary[1].LocalSeq(senderID), want, ctx.Err())
+				t.Fatalf("receiver frontier = %d, want %d: %v", requireOriginSequence(t, f.primary[1], senderID), want, ctx.Err())
 			case <-tick.C:
 			}
 		}
 	}
-	seedSeq := f.primary[0].LocalSeq(senderID)
+	seedSeq := requireOriginSequence(t, f.primary[0], senderID)
 	stopSeed := start(installer)
 	defer stopSeed()
 	waitSeq(seedSeq)
@@ -5879,7 +5879,7 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 			t.Fatalf("malformed part #2→%d: edited=%t result=%v err=%v", malformed, edited.edited, result, refused)
 		}
 		if err := f.data[1].GraphStore().WithReadView(func(active *graphstore.ReadView) error {
-			if active.Generation != old.Generation || active.Revision != old.Revision || f.primary[1].LocalSeq(senderID) != seedSeq {
+			if active.Generation != old.Generation || active.Revision != old.Revision || requireOriginSequence(t, f.primary[1], senderID) != seedSeq {
 				return errors.New("rejected multipart Snapshot moved receiver Graph or origin cut")
 			}
 			return nil
@@ -5901,7 +5901,7 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		installed.sources != count+1 || installed.maxBytes > frameCap || installed.unsplitBytes <= frameCap || installed.footerEdges != 1 {
 		t.Fatalf("negotiated multipart Snapshot did not preserve one complete Edge: %+v", installed)
 	}
-	cutoff := f.primary[0].LocalSeq(senderID)
+	cutoff := requireOriginSequence(t, f.primary[0], senderID)
 	if seq := installed.result.Header.GetCutoffSeqPerOrigin()[hex.EncodeToString(senderID[:])]; seq != cutoff {
 		t.Fatalf("multipart Header origin frontier = %d, want %d", seq, cutoff)
 	}

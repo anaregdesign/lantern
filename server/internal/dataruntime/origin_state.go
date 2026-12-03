@@ -431,7 +431,9 @@ func (s *Executor) OriginStatesCount() int {
 // release the accepted Origin just after the ring and other callbacks.
 func (s *Executor) releaseGraphFirstOrigin(origin hlc.NodeID, seq uint64, ts hlc.Timestamp, prepared *tarpOriginWALAttempt) bool {
 	if prepared != nil {
-		s.origins.recordProven(origin, seq, ts)
+		if !prepared.prior.relay.requiresOriginRecovery() {
+			s.origins.recordProven(origin, seq, ts)
+		}
 		prepared.publish()
 		return true
 	}

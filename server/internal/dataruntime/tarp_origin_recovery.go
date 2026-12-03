@@ -8,22 +8,67 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/privatefile"
 )
 
 // An Origin recovery image is scratch derived from an already certified
 // frontier. Its local MACs bind each record to a verified image and ordinal.
 // Only the GraphStore witness can authorize a new independently read image.
+var errOriginRecoveryUnavailable = errors.New("acknowledged Origin recovery image unavailable")
+
+const originRecoveryScratchPrefix = ".lantern-origin-recovery-"
 const originRecoveryBodyBytes = len(hlc.NodeID{}) + 36
 const originRecoveryRecordBytes = originRecoveryBodyBytes + sha256.Size
+
+// Remove named scratch from older attempts while GraphStore owns its
+// exclusive directory lease. Most hosts unlink the open file immediately.
+func reclaimOriginRecoveryScratch(ctx context.Context, directory string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir, err := os.Open(directory)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := dir.ReadDir(64)
+		for _, entry := range entries {
+			suffix, ownName := strings.CutPrefix(entry.Name(), originRecoveryScratchPrefix)
+			var random [16]byte
+			if !ownName || len(suffix) != hex.EncodedLen(len(random)) || !entry.Type().IsRegular() {
+				continue
+			}
+			if _, decodeErr := hex.Decode(random[:], []byte(suffix)); decodeErr == nil {
+				if removeErr := os.Remove(filepath.Join(directory, entry.Name())); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					return removeErr
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
 
 type originRecoveryImage struct {
 	file    *os.File
@@ -43,7 +88,7 @@ func newOriginRecoveryImageBuilder(dir string, witness tarpOriginWitness) (*orig
 	if witness.count > uint64(math.MaxInt64/int64(originRecoveryRecordBytes)) {
 		return nil, errInvalidTarpOriginProof
 	}
-	file, err := os.CreateTemp(dir, ".lantern-origin-recovery-*")
+	file, err := privatefile.CreateTemp(dir, originRecoveryScratchPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -249,9 +294,9 @@ func (image *originRecoveryImage) rotate(ctx context.Context, dir string, before
 }
 
 // tarpOriginRecovery holds the latest independently readable base and a
-// bounded sorted union of acknowledged point changes. Until every selector
-// adopts a replacement, a witness mismatch delegates to the incumbent
-// recovery projection. A matched image reports its own proof and I/O errors.
+// bounded sorted union of acknowledged point changes. Certified serving
+// requires an exact witness match. Only the separate in-process profile has
+// a resident projection. A matched image reports its own proof and I/O errors.
 // Callers serialize publication on the GraphStore publication cut. The lock
 // also keeps file access and the shutdown lifetime independent of that cut.
 type tarpOriginRecovery struct {
@@ -297,26 +342,28 @@ func (state *tarpOriginRecovery) matches(witness *tarpAcknowledgedOrigins) bool 
 
 // Reserve room before the GraphStore WAL runs. Rotation rewrites an already
 // acknowledged image and may fail without making the subsequent write
-// indeterminate. While the incumbent fallback still exists, that write can
-// proceed without an independent proof for its successor.
-func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior *tarpAcknowledgedOrigins, id hlc.NodeID) bool {
+// indeterminate. A qualified native writer requires a prepared successor.
+func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior *tarpAcknowledgedOrigins, id hlc.NodeID) error {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if !state.matches(prior) {
-		return false
+		return errOriginRecoveryUnavailable
+	}
+	if err := state.base.check(state.base.witness); err != nil {
+		return err
 	}
 	index := state.deltaIndex(id)
 	if len(state.delta) < cap(state.delta) || index < len(state.delta) && state.delta[index].Origin == id {
-		return true
+		return nil
 	}
 	next, err := state.base.rotate(ctx, dir, state.base.witness, state.acknowledged, state.delta)
 	if err != nil {
-		return false
+		return err
 	}
 	_ = state.base.close()
 	state.base = next
 	state.delta = state.delta[:0]
-	return true
+	return nil
 }
 
 // Advance only in the existing post-ring release. The accepted point and
@@ -324,7 +371,7 @@ func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior 
 func (state *tarpOriginRecovery) publish(prior, next *tarpAcknowledgedOrigins, row OriginState) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if !state.matches(prior) || row.LastSeq == 0 || next.tip != prior.tip+1 {
+	if !state.matches(prior) || row.LastSeq == 0 || next.tip == 0 || next.tip != prior.tip+1 {
 		return
 	}
 	index := state.deltaIndex(row.Origin)

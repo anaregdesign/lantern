@@ -358,8 +358,8 @@ func TestFloorFreeExactEdgeDeleteFromDurableTopology(t *testing.T) {
 				rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 					return refused
 				}
-				if err := executor.ApplyMutation(ctx, pending); !errors.Is(err, refused) || executor.LocalSeq(unrelated) != 0 {
-					t.Fatalf("unrelated peer WAL = %v, frontier %d", err, executor.LocalSeq(unrelated))
+				if err := executor.ApplyMutation(ctx, pending); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, unrelated) != 0 {
+					t.Fatalf("unrelated peer WAL = %v, frontier %d", err, requireCommittedOriginSequence(t, executor, unrelated))
 				}
 			}
 			origin := rt.NodeID()
@@ -386,7 +386,7 @@ func TestFloorFreeExactEdgeDeleteFromDurableTopology(t *testing.T) {
 				}
 				apply = func() error { return executor.ApplyMutation(ctx, mutation) }
 			}
-			seq := executor.LocalSeq(origin)
+			seq := requireCommittedOriginSequence(t, executor, origin)
 			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 				if _, ok := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); !ok {
 					t.Fatalf("floor-free Edge Delete used writer %T", writer)
@@ -396,23 +396,23 @@ func TestFloorFreeExactEdgeDeleteFromDurableTopology(t *testing.T) {
 				}
 				return refused
 			}
-			if err := apply(); !errors.Is(err, refused) || executor.LocalSeq(origin) != seq {
-				t.Fatalf("rejected Edge Delete = %v, frontier %d/%d", err, executor.LocalSeq(origin), seq)
+			if err := apply(); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, origin) != seq {
+				t.Fatalf("rejected Edge Delete = %v, frontier %d/%d", err, requireCommittedOriginSequence(t, executor, origin), seq)
 			}
 			rt.tarp.stage = original
 			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, true); return nil }); err != nil {
 				t.Fatal(err)
 			}
-			if err := apply(); err != nil || executor.LocalSeq(origin) != seq+1 || executor.LocalSeq(unrelated) != 0 {
-				t.Fatalf("retried Edge Delete = %v, frontiers %d/%d", err, executor.LocalSeq(origin), executor.LocalSeq(unrelated))
+			if err := apply(); err != nil || requireCommittedOriginSequence(t, executor, origin) != seq+1 || requireCommittedOriginSequence(t, executor, unrelated) != 0 {
+				t.Fatalf("retried Edge Delete = %v, frontiers %d/%d", err, requireCommittedOriginSequence(t, executor, origin), requireCommittedOriginSequence(t, executor, unrelated))
 			}
 			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, false); return nil }); err != nil {
 				t.Fatal(err)
 			}
 			check(old, true)
 			if tc.dirty {
-				if err := executor.ApplyMutation(ctx, pending); err != nil || executor.LocalSeq(unrelated) != 1 {
-					t.Fatalf("original unrelated WAL retry = %v, frontier %d", err, executor.LocalSeq(unrelated))
+				if err := executor.ApplyMutation(ctx, pending); err != nil || requireCommittedOriginSequence(t, executor, unrelated) != 1 {
+					t.Fatalf("original unrelated WAL retry = %v, frontier %d", err, requireCommittedOriginSequence(t, executor, unrelated))
 				}
 			}
 		})
@@ -642,12 +642,12 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				}
 				return refused
 			}
-			if err := executor.ApplyMutation(ctx, otherMutation); !errors.Is(err, refused) || executor.LocalSeq(otherPeer) != 0 {
+			if err := executor.ApplyMutation(ctx, otherMutation); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, otherPeer) != 0 {
 				t.Fatalf("unrelated write did not retain a pending WAL: %v", err)
 			}
 			err = executor.ApplyMutation(ctx, add)
 			runtime.tarp.stage = original
-			if !errors.Is(err, refused) || executor.LocalSeq(peer) != 0 {
+			if !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, peer) != 0 {
 				t.Fatalf("ordinary peer Add was not retained after WAL rejection: %v", err)
 			}
 			pending := executor.pendingMutations[peer][1]
@@ -667,7 +667,7 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				if err := executor.ApplyMutation(ctx, otherMutation); err != nil || executor.LocalSeq(otherPeer) != 1 {
+				if err := executor.ApplyMutation(ctx, otherMutation); err != nil || requireCommittedOriginSequence(t, executor, otherPeer) != 1 {
 					t.Fatalf("unrelated original WAL repair: %v", err)
 				}
 			}
@@ -679,7 +679,7 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				contributions = append(contributions, &pb.EdgeContributionKey{Tail: tail, Head: head, ContribId: added[:]})
 			}
 			resp, err := executor.Public().DeleteEdgeContributions(ctx, &pb.DeleteEdgeContributionsRequest{Contributions: contributions})
-			if err != nil || resp.GetDeleted() != int32(len(contributions)) || executor.LocalSeq(peer) != 0 {
+			if err != nil || resp.GetDeleted() != int32(len(contributions)) || requireCommittedOriginSequence(t, executor, peer) != 0 {
 				t.Fatalf("independently selected contribution Delete = %v/%v", resp, err)
 			}
 			rows, err := diskRows()
@@ -697,8 +697,8 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := executor.ApplyMutation(ctx, add); err != nil || executor.LocalSeq(peer) != 1 {
-				t.Fatalf("original ordinary Add repair = %v, frontier %d", err, executor.LocalSeq(peer))
+			if err := executor.ApplyMutation(ctx, add); err != nil || requireCommittedOriginSequence(t, executor, peer) != 1 {
+				t.Fatalf("original ordinary Add repair = %v, frontier %d", err, requireCommittedOriginSequence(t, executor, peer))
 			}
 			if test.terminal {
 				if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
@@ -718,10 +718,10 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				}); err != nil || !matched {
 					t.Fatalf("neutral graph repair did not publish the original accepted WAL: %t/%v", matched, err)
 				}
-				if executor.LocalSeq(otherPeer) != 0 || executor.pendingMutations[otherPeer][1] != otherOwner {
+				if requireCommittedOriginSequence(t, executor, otherPeer) != 0 || executor.pendingMutations[otherPeer][1] != otherOwner {
 					t.Fatal("terminal original repair released another WAL owner")
 				}
-				if err := executor.ApplyMutation(ctx, otherMutation); err != nil || executor.LocalSeq(otherPeer) != 1 {
+				if err := executor.ApplyMutation(ctx, otherMutation); err != nil || requireCommittedOriginSequence(t, executor, otherPeer) != 1 {
 					t.Fatalf("unrelated original WAL repair: %v", err)
 				}
 				if got, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head}); connect.CodeOf(err) != connect.CodeNotFound ||

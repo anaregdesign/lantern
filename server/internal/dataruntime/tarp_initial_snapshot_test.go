@@ -1400,7 +1400,7 @@ func TestTarpNamespacedGraphOnlyReplaysUnorderedPayloadInHiddenGeneration(t *tes
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if executor.SnapshotRepairRequired() || executor.LocalSeq(donor.NodeID()) != donor.Executor().LocalSeq(donor.NodeID()) {
+		if executor.SnapshotRepairRequired() || requireCommittedOriginSequence(t, executor, donor.NodeID()) != requireCommittedOriginSequence(t, donor.Executor(), donor.NodeID()) {
 			t.Fatal("wire-order selection failed to publish its donor frontier")
 		}
 		frames = slices.Clone(sink.frames)
@@ -1488,8 +1488,8 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesNormalizedSeed(t *testing.T) 
 			t.Fatal(err)
 		}
 		if initial.graph != nil || !initial.coldBase.Matches(old) ||
-			receiver.LocalSeq(sourceID) != 1 || receiver.SnapshotRepairRequired() {
-			t.Fatalf("normalized native seed did not use the selected cut: detached=%t seq=%d", initial.graph != nil, receiver.LocalSeq(sourceID))
+			requireCommittedOriginSequence(t, receiver, sourceID) != 1 || receiver.SnapshotRepairRequired() {
+			t.Fatalf("normalized native seed did not use the selected cut: detached=%t seq=%d", initial.graph != nil, requireCommittedOriginSequence(t, receiver, sourceID))
 		}
 		if _, err := runtime.graph.SnapshotCausalBarriersContext(ctx); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
 			t.Fatalf("normalized selected Edge D3 lost durable ownership: %v", err)
@@ -1921,7 +1921,7 @@ func TestTarpNativeSnapshotReconcilesCoveredNewProtectedEdge(t *testing.T) {
 					t.Fatalf("rejected Snapshot changed relay or faults: tip=%d, faults=%d", tip, receiver.publicationFaultCount)
 				}
 				for origin, owner := range pending {
-					if receiver.LocalSeq(origin) != 0 || receiver.pendingMutations[origin][1] != owner {
+					if requireCommittedOriginSequence(t, receiver, origin) != 0 || receiver.pendingMutations[origin][1] != owner {
 						t.Fatal("rejected Snapshot released an original Add")
 					}
 				}
@@ -1992,7 +1992,7 @@ func TestTarpNativeSnapshotReconcilesCoveredNewProtectedEdge(t *testing.T) {
 				if tc.durable && !rt.graph.UsesSettledUnprojectedEdgeHeaders() {
 					t.Fatal("covered new Edge selection lost durable topology")
 				}
-				if e.LocalSeq(ownerID) != 1 || e.publicationFaultCount != 0 || e.pendingCount != 0 {
+				if requireCommittedOriginSequence(t, e, ownerID) != 1 || e.publicationFaultCount != 0 || e.pendingCount != 0 {
 					t.Fatal("selection did not acknowledge exactly the covered Add")
 				}
 				if weight, found := rt.graph.GetWeight(key.Tail, key.Head); !found || weight != wantWeight {
@@ -2368,14 +2368,14 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	checkOld := func(wantSnapshotFault bool) {
 		t.Helper()
 		tip, _ := target.log.LastSeq()
-		if walOnly && (receiver.pendingMutations[walOrigin][1] != walPending || receiver.LocalSeq(walOrigin) != 0) {
+		if walOnly && (receiver.pendingMutations[walOrigin][1] != walPending || requireCommittedOriginSequence(t, receiver, walOrigin) != 0) {
 			t.Fatal("rejected Snapshot changed the additional WAL-only owner")
 		}
-		if tip != before || receiver.LocalSeq(ownerOrigin) != 0 || receiver.LocalSeq(otherOrigin) != 0 ||
+		if tip != before || requireCommittedOriginSequence(t, receiver, ownerOrigin) != 0 || requireCommittedOriginSequence(t, receiver, otherOrigin) != 0 ||
 			receiver.pendingMutations[ownerOrigin][1] != pending[ownerOrigin] || receiver.pendingMutations[otherOrigin][1] != pending[otherOrigin] ||
 			receiver.pendingMutations[ownerOrigin][2] != pendingTail || pendingTail.applied || !proto.Equal(pendingTail.mutation, tail) ||
 			receiver.SnapshotRepairRequired() != wantSnapshotFault {
-			t.Fatalf("rejected Snapshot changed origin, pending state, or relay: tip=%d owner=%d", tip, receiver.LocalSeq(ownerOrigin))
+			t.Fatalf("rejected Snapshot changed origin, pending state, or relay: tip=%d owner=%d", tip, requireCommittedOriginSequence(t, receiver, ownerOrigin))
 		}
 		if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 			if view.Generation != old.Generation || view.Revision != old.Revision {
@@ -2632,7 +2632,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			t.Fatal(err)
 		}
 	}
-	if walOnly && receiver.LocalSeq(walOrigin) != 1 {
+	if walOnly && requireCommittedOriginSequence(t, receiver, walOrigin) != 1 {
 		t.Fatal("detached selection did not acknowledge the additional WAL-only owner")
 	}
 	for _, owner := range owners {
@@ -2677,8 +2677,8 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	tip, _ := target.log.LastSeq()
 	// The existing contiguous catch-up drains the retained future slot only
 	// after selecting the covering Snapshot boundary.
-	if tip != before+2 || receiver.LocalSeq(ownerOrigin) != 2 || receiver.LocalSeq(otherOrigin) != 1 || receiver.pendingCount != 0 || receiver.publicationFaultCount != 0 {
-		t.Fatalf("selected cut has tip=%d origin=%d pending=%d faults=%d", tip, receiver.LocalSeq(ownerOrigin), receiver.pendingCount, receiver.publicationFaultCount)
+	if tip != before+2 || requireCommittedOriginSequence(t, receiver, ownerOrigin) != 2 || requireCommittedOriginSequence(t, receiver, otherOrigin) != 1 || receiver.pendingCount != 0 || receiver.publicationFaultCount != 0 {
+		t.Fatalf("selected cut has tip=%d origin=%d pending=%d faults=%d", tip, requireCommittedOriginSequence(t, receiver, ownerOrigin), receiver.pendingCount, receiver.publicationFaultCount)
 	}
 	if replay != nil {
 		graphRows := func(runtime *ServingRuntime) map[string][]byte {
@@ -2710,10 +2710,10 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	if durableD3 {
 		assertDurableD3(target)
 	}
-	if walOnly && target.Executor().LocalSeq(walOrigin) != 1 {
+	if walOnly && requireCommittedOriginSequence(t, target.Executor(), walOrigin) != 1 {
 		t.Fatal("reopen lost the additional WAL-only owner cutoff")
 	}
-	if target.Executor().LocalSeq(ownerOrigin) != 2 || target.Executor().LocalSeq(otherOrigin) != 1 {
+	if requireCommittedOriginSequence(t, target.Executor(), ownerOrigin) != 2 || requireCommittedOriginSequence(t, target.Executor(), otherOrigin) != 1 {
 		t.Fatal("reopen lost covered owner or tail cutoff")
 	}
 	if weight, found := target.graph.GetWeight(key.Tail, key.Head); !found || weight != wantKeyWeight {
@@ -3342,8 +3342,8 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 			restore := rejectStoredAddStage(t, target, wantResults, rejected)
 			err := receiver.ApplyMutation(ctx, batch)
 			restore()
-			if !errors.Is(err, rejected) || receiver.LocalSeq(ownerID) != 0 || receiver.publicationFaultCount != 1 {
-				t.Fatalf("failed Add = %v, origin=%d faults=%d", err, receiver.LocalSeq(ownerID), receiver.publicationFaultCount)
+			if !errors.Is(err, rejected) || requireCommittedOriginSequence(t, receiver, ownerID) != 0 || receiver.publicationFaultCount != 1 {
+				t.Fatalf("failed Add = %v, origin=%d faults=%d", err, requireCommittedOriginSequence(t, receiver, ownerID), receiver.publicationFaultCount)
 			}
 			pending := receiver.pendingMutations[ownerID][1]
 			if pending == nil || !pending.applied || !pending.faulted {
@@ -3450,7 +3450,7 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 						t.Fatalf("selector refusal = %v", err)
 					}
 				}()
-				if receiver.LocalSeq(ownerID) != 0 || receiver.pendingMutations[ownerID][1] != pending ||
+				if requireCommittedOriginSequence(t, receiver, ownerID) != 0 || receiver.pendingMutations[ownerID][1] != pending ||
 					receiver.publicationFaultCount != 2 || !receiver.SnapshotRepairRequired() {
 					t.Fatal("selector refusal released the owner or advanced its frontier")
 				}
@@ -3491,7 +3491,7 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 				t.Helper()
 				wantApplied(rt)
 				executor := rt.Executor()
-				if executor.LocalSeq(ownerID) != wantSeq || executor.publicationFaultCount != 0 || executor.pendingMutations[ownerID] != nil {
+				if requireCommittedOriginSequence(t, executor, ownerID) != wantSeq || executor.publicationFaultCount != 0 || executor.pendingMutations[ownerID] != nil {
 					t.Fatal("selection did not acknowledge exactly the covered operation")
 				}
 				if tip, _ := rt.log.LastSeq(); tip != last+1 {
@@ -3758,7 +3758,7 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 						t.Fatal("selector refusal allocated a detached Graph")
 					}
 				}()
-				if receiver.LocalSeq(winnerID) != 0 || receiver.publicationFaultCount != 1 {
+				if requireCommittedOriginSequence(t, receiver, winnerID) != 0 || receiver.publicationFaultCount != 1 {
 					t.Fatal("selector refusal advanced the winner or cleared the fence")
 				}
 				if tip, _ := target.log.LastSeq(); tip != last {
@@ -3783,7 +3783,7 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 				}
 				reopened := open(dir, targetID)
 				assertFold(reopened, 3)
-				if reopened.Executor().LocalSeq(winnerID) != 0 {
+				if requireCommittedOriginSequence(t, reopened.Executor(), winnerID) != 0 {
 					t.Fatal("reopen advanced the rejected winner")
 				}
 				if tip, _ := reopened.log.LastSeq(); tip != last {
@@ -3823,7 +3823,7 @@ func TestTarpNativeSnapshotReusesDescriptorsForNewProtectedSource(t *testing.T) 
 						t.Fatalf("active cold reader lost exact Source %+v", row)
 					}
 				}
-				if seq := rt.Executor().LocalSeq(winnerID); seq != wantSeq {
+				if seq := requireCommittedOriginSequence(t, rt.Executor(), winnerID); seq != wantSeq {
 					t.Fatalf("selected origin frontier = %d, want %d", seq, wantSeq)
 				}
 				if tip, _ := rt.log.LastSeq(); tip != last+1 {
@@ -4179,7 +4179,7 @@ func TestTarpNativeGraphOnlyReusesNewProtectedEdge(t *testing.T) {
 				if tc.revoke {
 					wantSeq = 0
 				}
-				if got := rt.Executor().LocalSeq(winnerID); got != wantSeq {
+				if got := requireCommittedOriginSequence(t, rt.Executor(), winnerID); got != wantSeq {
 					t.Fatalf("selected origin = %d, want %d", got, wantSeq)
 				}
 				if got, found := rt.graph.GetWeight(key.Tail, key.Head); found == tc.revoke || found && got != 1 {
@@ -4444,7 +4444,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
-					if receiver.LocalSeq(sourceID) != 0 || receiver.snapshotGenerationAttempted {
+					if requireCommittedOriginSequence(t, receiver, sourceID) != 0 || receiver.snapshotGenerationAttempted {
 						t.Fatal("rejected Snapshot exposed the sender cutoff or an uncertain selector")
 					}
 					if _, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: key.Head}); connect.CodeOf(err) != connect.CodeOf(publicationGapError()) {
@@ -4521,7 +4521,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				if refused {
 					want, seq = before, 0
 				}
-				if got := runtime.Executor().LocalSeq(sourceID); got != seq {
+				if got := requireCommittedOriginSequence(t, runtime.Executor(), sourceID); got != seq {
 					t.Fatalf("Reset origin = %d, want %d", got, seq)
 				}
 				if got, found := runtime.graph.GetWeight(key.Tail, key.Head); !found || math.Float32bits(got) != math.Float32bits(want.Weight) {

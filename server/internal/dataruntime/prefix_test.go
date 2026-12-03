@@ -809,9 +809,9 @@ func checkStoredEdgePrefixDeleteMasksOwnedVertexAbsence(t *testing.T, endpoint s
 		return rejected
 	}
 	local := rt.NodeID()
-	seq := svc.LocalSeq(local)
-	if res, err := svc.Public().DeleteEdgesByPrefix(ctx, request); res != nil || !errors.Is(err, rejected) || svc.LocalSeq(local) != seq {
-		t.Fatalf("rejected exact prefix Delete = %v/%v at %d", res, err, svc.LocalSeq(local))
+	seq := requireCommittedOriginSequence(t, svc, local)
+	if res, err := svc.Public().DeleteEdgesByPrefix(ctx, request); res != nil || !errors.Is(err, rejected) || requireCommittedOriginSequence(t, svc, local) != seq {
+		t.Fatalf("rejected exact prefix Delete = %v/%v at %d", res, err, requireCommittedOriginSequence(t, svc, local))
 	}
 	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { checkEdges(view, true); return nil }); err != nil {
 		t.Fatal(err)
@@ -845,10 +845,10 @@ func checkStoredEdgePrefixDeleteMasksOwnedVertexAbsence(t *testing.T, endpoint s
 	if len(victims) != 1 || victims[0].GetTail() != victim.Tail || victims[0].GetHead() != victim.Head || (wal.GetTombstoneExpiration() != nil) != (ttl > 0) {
 		t.Fatalf("masked prefix selected the wrong accepted slot: %v", wal)
 	}
-	if svc.pendingMutations[peer][1] != pending || svc.LocalSeq(peer) != 0 {
+	if svc.pendingMutations[peer][1] != pending || requireCommittedOriginSequence(t, svc, peer) != 0 {
 		t.Fatal("prefix Delete released another origin's absence")
 	}
-	if err := svc.ApplyMutation(ctx, remove); err != nil || svc.LocalSeq(peer) != 1 {
+	if err := svc.ApplyMutation(ctx, remove); err != nil || requireCommittedOriginSequence(t, svc, peer) != 1 {
 		t.Fatalf("original Vertex Delete could not repair: %v", err)
 	}
 	checkEdges(old, true)
@@ -897,10 +897,10 @@ func checkCausalEdgePrefixDeleteDefersUnprovedOmittedScope(t *testing.T, rt *Ser
 	seq := svc.LocalSeq(rt.NodeID())
 	if res, err := svc.Public().DeleteEdgesByPrefix(ctx, request); res != nil || connect.CodeOf(err) != connect.CodeUnavailable ||
 		!errors.Is(err, graphcache.ErrStoredEdgePrefixOrder) || svc.LocalSeq(rt.NodeID()) != seq ||
-		svc.LocalSeq(peer) != 1 || svc.pendingLocalMutation != nil || rt.graph.StorageError() != nil {
+		requireCommittedOriginSequence(t, svc, peer) != 1 || svc.pendingLocalMutation != nil || rt.graph.StorageError() != nil {
 		t.Fatalf("uncertified candidate order applied a prefix Delete: %v/%v", res, err)
 	}
-	if err := svc.ApplyMutation(ctx, add); err != nil || svc.LocalSeq(peer) != 2 {
+	if err := svc.ApplyMutation(ctx, add); err != nil || requireCommittedOriginSequence(t, svc, peer) != 2 {
 		t.Fatalf("original protected Add repair = %v", err)
 	}
 	if res, err := svc.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: edge.Tail, Head: edge.Head}); err != nil || res.GetEdge().GetWeight() != 4 {

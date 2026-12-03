@@ -142,3 +142,24 @@ func TestBenchHeapCounterConcurrentCutIsCoherent(t *testing.T) {
 		t.Fatalf("incomplete handler activity: %+v", cut)
 	}
 }
+
+func TestBenchHeapFaultedNamespacedOriginsUseTheAcknowledgedImage(t *testing.T) {
+	rt, svc := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	ctx := t.Context()
+	if _, err := svc.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "prior"}}); err != nil {
+		t.Fatal(err)
+	}
+	svc.replicationCutMu.Lock()
+	svc.publicationFaultCount++
+	svc.replicationCutMu.Unlock()
+	if err := rt.GraphStore().Close(); err != nil {
+		t.Fatal(err)
+	}
+	o := &BenchHeapObserver{service: svc}
+	got, err := o.Snapshot(ctx)
+	id := rt.NodeID()
+	if err != nil || !got.Faulted || len(got.Origins) != 1 ||
+		got.Origins[0].ID != hex.EncodeToString(id[:]) || got.Origins[0].Sequence != 1 {
+		t.Fatalf("faulted native heap cut = %+v, %v", got, err)
+	}
+}

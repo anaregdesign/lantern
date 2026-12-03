@@ -298,7 +298,7 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 				}
 				finish(false)
 			}
-			beforeGraph, beforeOrigins := graphs[1].SnapshotReplication(), fixture.primary[1].OriginStates()
+			beforeGraph, beforeOrigins := graphs[1].SnapshotReplication(), requireOriginStates(t, fixture.primary[1])
 			beforeSeq, beforeHasSeq := fixture.lastSeq(1)
 			apply := &snapshotStageGateApply{LanternService: fixture.primary[1]}
 			graph := &snapshotStageGateGraph{GraphCache: graphs[1]}
@@ -433,7 +433,7 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 				t.Fatal("rejected install changed publication log")
 			}
 			if !tc.expireFinish {
-				if !reflect.DeepEqual(beforeGraph, graphs[1].SnapshotReplication()) || !reflect.DeepEqual(beforeOrigins, fixture.primary[1].OriginStates()) {
+				if !reflect.DeepEqual(beforeGraph, graphs[1].SnapshotReplication()) || !reflect.DeepEqual(beforeOrigins, requireOriginStates(t, fixture.primary[1])) {
 					t.Fatal("pre-publication rejection changed graph or origin watermarks")
 				}
 			} else {
@@ -443,7 +443,7 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 				if len(graphs[1].SnapshotReplication().Graph.Vertices) != 9 {
 					t.Fatal("finish guard case did not reach complete graph replay")
 				}
-				if got := fixture.primary[1].OriginStates(); !reflect.DeepEqual(beforeOrigins, got) {
+				if got := requireOriginStates(t, fixture.primary[1]); !reflect.DeepEqual(beforeOrigins, got) {
 					t.Fatalf("rejected finish published the staged origin cutoffs: got %+v, want %+v", got, beforeOrigins)
 				}
 				for sequence := range 8 {
@@ -476,7 +476,7 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 			terminalErr := errors.New("controlled local terminal stream for disk owner reuse")
 			terminal := &snapshotStageGateTerminalStream{err: terminalErr}
 			vertices := len(graphs[1].SnapshotReplication().Graph.Vertices)
-			sourceCursor := fixture.primary[1].LocalSeq(hlc.NodeID{3})
+			sourceCursor := requireOriginSequence(t, fixture.primary[1], hlc.NodeID{3})
 			result, err := delegate.Install(ctx, terminal)
 			// Internal diagnostics wrap this cause without changing its text or
 			// Connect status. The same receiver must still reacquire its disk
@@ -488,7 +488,7 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 			if apply.begins.Load() != wantBegin || apply.marks.Load() != wantReplay || apply.mutations.Load() != 0 ||
 				graph.indexBegins.Load() != wantReplay || graph.indexFinishes.Load() != wantReplay || apply.finishes.Load() != wantReplay ||
 				apply.verifiedFinishes.Load() != 0 || len(graphs[1].SnapshotReplication().Graph.Vertices) != vertices ||
-				fixture.primary[1].LocalSeq(hlc.NodeID{3}) != sourceCursor || fixture.primary[1].LocalSeq(hlc.NodeID{4}) != 1 ||
+				requireOriginSequence(t, fixture.primary[1], hlc.NodeID{3}) != sourceCursor || requireOriginSequence(t, fixture.primary[1], hlc.NodeID{4}) != 1 ||
 				fixture.primary[1].SnapshotInstallActive() || fixture.primary[1].SnapshotRepairRequired() != (tc.priorFault || tc.expireFinish) {
 				t.Fatal("synthetic disk-owner check changed native case state")
 			}
@@ -725,7 +725,7 @@ func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
 		}
 	}
 	resident, err := fixture.primary[1].GetVertex(readbackCtx, &pb.GetVertexRequest{Key: "data:spool-resident"})
-	if err != nil || resident.GetVertex().GetString_() != "resident" || fixture.primary[1].LocalSeq(hlc.NodeID{3}) != sourceCommits || fixture.primary[1].LocalSeq(hlc.NodeID{4}) != 1 {
+	if err != nil || resident.GetVertex().GetString_() != "resident" || requireOriginSequence(t, fixture.primary[1], hlc.NodeID{3}) != sourceCommits || requireOriginSequence(t, fixture.primary[1], hlc.NodeID{4}) != 1 {
 		t.Fatalf("large native Snapshot lost resident or origin cursors: %v, %v", resident, err)
 	}
 	assertGraphSnapshotSpoolReleased(t, spool)
