@@ -67,10 +67,14 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 // A checked ordinary Edge write may qualify finite connected predecessors. The
 // disjoint route retains their exact physical preimages for its original WAL.
 func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsOnCutLocked(
-	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], settledEndpoints bool, endpointPreimages *map[S]storedVertexPhysicalRow, borrowed map[S]protectedEdgeHeaderOwners[S],
+	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], settledEndpoints bool, endpointPreimages *map[S]storedVertexPhysicalRow, owners []*StoredEdgeAddOwner[S, T],
 ) (_ omittedEdgeEndpoints[S], err error) {
 	if !c.storage.readsOmittedVertexSlots() {
 		return nil, nil
+	}
+	borrowed, err := c.borrowProtectedEdgeWriteIncidenceLocked(view, items, owners)
+	if err != nil {
+		return nil, err
 	}
 	var ownsView bool
 	defer func() {
@@ -163,7 +167,7 @@ func (c *GraphCache[S, T]) readOmittedEdgeEndpointForWriteLocked(
 
 func (c *GraphCache[S, T]) omittedFiniteEdgeEndpointDegreeLocked(ctx context.Context, view *graphstore.ReadView, key S, borrowed protectedEdgeHeaderOwners[S]) (graphstore.TopologyDegree, error) {
 	if len(borrowed) != 0 {
-		return c.protectedEdgePutEndpointDegreeLocked(ctx, view, key, borrowed)
+		return c.protectedEdgeWriteEndpointDegreeLocked(ctx, view, key, borrowed)
 	}
 	degree, err := c.storage.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
 	if err != nil || degree == (graphstore.TopologyDegree{}) {

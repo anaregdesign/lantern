@@ -45,7 +45,7 @@ func TestOrdinaryDormantEdgeAppendKeepsBoundedChangesAndPositions(t *testing.T) 
 	}
 	base := float32((1 << 24) + sources*2)
 	duplicate := item(1, 100, time.Time{})
-	rejected, _, err := c.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, []EdgeItem[string]{duplicate}, stamp(3), nil)
+	rejected, _, err := c.AddEdgesCapturingStorageEffectsOnCheckedCut(ctx, []EdgeItem[string]{duplicate}, stamp(3), nil, nil)
 	if err != nil || !slices.Equal(rejected, EdgeAddOutcomes{{Effective: base}}) || c.edges.bucket(key.Tail, key.Head) != nil ||
 		c.storage.unprojectedEdgeCount != 1 || len(c.storage.pendingExistingEdgeAppends) != 0 {
 		t.Fatalf("duplicate-only Add changed dormant custody: %v/%v", rejected, err)
@@ -58,7 +58,7 @@ func TestOrdinaryDormantEdgeAppendKeepsBoundedChangesAndPositions(t *testing.T) 
 		{Accepted: true, Effective: base + 8}, {Effective: base + 8}, {Accepted: true, Effective: base + 8},
 		{Accepted: true, Effective: base + 18}, {Effective: base + 18},
 	}
-	outcomes, effects, err := c.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, input, stamp(3), nil)
+	outcomes, effects, err := c.AddEdgesCapturingStorageEffectsOnCheckedCut(ctx, input, stamp(3), nil, nil)
 	if err != nil || !slices.Equal(outcomes, want) {
 		t.Fatalf("mixed ordinary Add = %v/%v, want %v", outcomes, err, want)
 	}

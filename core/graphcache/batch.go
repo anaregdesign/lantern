@@ -633,7 +633,7 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContrib(items []EdgeItem[S]) Ed
 func (c *GraphCache[S, T]) addEdges(items []EdgeItem[S], outcomes EdgeAddOutcomes) {
 	for _, item := range items {
 		if item.NoEndpointCreation {
-			_ = c.addEdgesHLC(context.Background(), items, hlc.Timestamp{}, nil, outcomes, nil, false)
+			_ = c.addEdgesHLC(context.Background(), items, hlc.Timestamp{}, nil, outcomes, nil, false, nil)
 			return
 		}
 	}
@@ -1216,11 +1216,7 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 			if checkedPending {
 				endpointPreimages = &removals.disjointEndpointPreimages
 			}
-			borrowed, err := c.borrowProtectedEdgePutIncidenceLocked(view, items, owners)
-			if err != nil {
-				return err
-			}
-			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, endpointPreimages, borrowed)
+			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, endpointPreimages, owners)
 			if err != nil {
 				return err
 			}
@@ -1296,7 +1292,7 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContribHLC(items []EdgeItem[S],
 		return nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	_ = c.addEdgesHLC(context.Background(), items, ts, nil, results, nil, false)
+	_ = c.addEdgesHLC(context.Background(), items, ts, nil, results, nil, false, nil)
 	return results
 }
 
@@ -1310,7 +1306,7 @@ func (c *GraphCache[S, T]) AddEdgesWithAdmission(items []EdgeItem[S], ts hlc.Tim
 		return nil, nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	if err := c.addEdgesHLC(context.Background(), items, ts, admission, results, nil, false); err != nil {
+	if err := c.addEdgesHLC(context.Background(), items, ts, admission, results, nil, false, nil); err != nil {
 		return nil, err
 	}
 	return results, nil
@@ -1328,21 +1324,22 @@ type EdgeAddStorageEffects[S comparable] struct {
 // After selecting a certified write, the publisher acknowledges that scope
 // with StorageEdgeWritePublished using the writer's before and after witnesses.
 func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (EdgeAddOutcomes, EdgeAddStorageEffects[S], error) {
-	return c.captureEdgeAddStorageEffects(ctx, items, ts, admission, false)
+	return c.captureEdgeAddStorageEffects(ctx, items, ts, admission, false, nil)
 }
 
-// AddEdgesCapturingStorageEffectsOnDisjointCut checks existing and newly
+// AddEdgesCapturingStorageEffectsOnCheckedCut checks existing and newly
 // created Edge headers for the ordinary WAL owner. The serving caller
-// excludes other publications and proves that pending Graph WAL owners do
-// not touch any endpoint in the request.
-func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffectsOnDisjointCut(
-	ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission,
+// excludes other publications. Pending Graph WAL owners must be disjoint
+// from target Edges. The ordinary Add checks any supplied protected endpoint
+// incidence on the same cut as the physical preimage.
+func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffectsOnCheckedCut(
+	ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, owners []*StoredEdgeAddOwner[S, T],
 ) (EdgeAddOutcomes, EdgeAddStorageEffects[S], error) {
-	return c.captureEdgeAddStorageEffects(ctx, items, ts, admission, true)
+	return c.captureEdgeAddStorageEffects(ctx, items, ts, admission, true, owners)
 }
 
 func (c *GraphCache[S, T]) captureEdgeAddStorageEffects(
-	ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, disjoint bool,
+	ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, checked bool, owners []*StoredEdgeAddOwner[S, T],
 ) (EdgeAddOutcomes, EdgeAddStorageEffects[S], error) {
 	effects := EdgeAddStorageEffects[S]{Floors: EdgeAppendsPreservingCausalFloors[S]()}
 	effects.Floors.floorOwner = &edgeFloorPublication{}
@@ -1350,7 +1347,7 @@ func (c *GraphCache[S, T]) captureEdgeAddStorageEffects(
 		return nil, effects, nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	if err := c.addEdgesHLC(ctx, items, ts, admission, results, &effects, disjoint); err != nil {
+	if err := c.addEdgesHLC(ctx, items, ts, admission, results, &effects, checked, owners); err != nil {
 		return nil, EdgeAddStorageEffects[S]{}, err
 	}
 	return results, effects, nil
@@ -1367,13 +1364,13 @@ func (c *GraphCache[S, T]) prepareAddCausalReadsLocked(ctx context.Context, item
 	return c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, owner)
 }
 
-func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, outcomes EdgeAddOutcomes, effects *EdgeAddStorageEffects[S], disjoint bool) (err error) {
+func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, outcomes EdgeAddOutcomes, effects *EdgeAddStorageEffects[S], checked bool, owners []*StoredEdgeAddOwner[S, T]) (err error) {
 	if len(items) == 0 {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	projectsStoredEdges := disjoint && effects != nil && c.usesSettledUnprojectedEdgeHeadersLocked()
+	projectsStoredEdges := checked && effects != nil && c.usesSettledUnprojectedEdgeHeadersLocked()
 	if c.publicationGate != nil && c.storage != nil && (c.storage.omitsPermanentIsolatedVertices || projectsStoredEdges) {
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
@@ -1385,7 +1382,7 @@ func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S],
 		!slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return item.NoEndpointCreation }) {
 		prepareEndpoints = func(view *graphstore.ReadView) error {
 			var err error
-			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, &effects.Floors.disjointEndpointPreimages, nil)
+			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, &effects.Floors.disjointEndpointPreimages, owners)
 			if err != nil {
 				return err
 			}

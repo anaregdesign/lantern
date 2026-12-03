@@ -152,9 +152,9 @@ func (c *GraphCache[S, T]) captureProtectedPendingHeaderLocked(edge EdgeKey[S], 
 	return protectedPendingHeader[S]{}, false
 }
 
-// Borrow only the original protected header tokens incident to this Put. The
+// Borrow only the original protected header tokens incident to this write. The
 // caller has already matched the complete tracked graph WAL census.
-func (c *GraphCache[S, T]) borrowProtectedEdgePutIncidenceLocked(view *graphstore.ReadView, items []EdgeItem[S], owners []*StoredEdgeAddOwner[S, T]) (map[S]protectedEdgeHeaderOwners[S], error) {
+func (c *GraphCache[S, T]) borrowProtectedEdgeWriteIncidenceLocked(view *graphstore.ReadView, items []EdgeItem[S], owners []*StoredEdgeAddOwner[S, T]) (map[S]protectedEdgeHeaderOwners[S], error) {
 	if len(owners) == 0 {
 		return nil, nil
 	}
@@ -193,7 +193,7 @@ func (c *GraphCache[S, T]) borrowProtectedEdgePutIncidenceLocked(view *graphstor
 // The protected incidence read latch and the graph lock are held. Match the
 // entire incident header index and its exact applied Sources before borrowing
 // any accepted incidence. The committed degree remains independently checked.
-func (c *GraphCache[S, T]) protectedEdgePutEndpointDegreeLocked(ctx context.Context, view *graphstore.ReadView, key S, expected protectedEdgeHeaderOwners[S]) (graphstore.TopologyDegree, error) {
+func (c *GraphCache[S, T]) protectedEdgeWriteEndpointDegreeLocked(ctx context.Context, view *graphstore.ReadView, key S, expected protectedEdgeHeaderOwners[S]) (graphstore.TopologyDegree, error) {
 	store := c.storage
 	indexed := store.pendingProtectedIncidence.byEndpoint[key]
 	if len(indexed) != len(expected) {

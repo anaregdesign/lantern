@@ -326,7 +326,7 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 			if s.canStageDisjointEdgeEndpointsLocked(endpoints) {
 				return graph.PutEdgesCapturingStorageEffectsWithPendingOwners(ctx, items, ts, admission, strict, nil)
 			}
-			if owners, ok := s.stageEdgePutSharedEndpointOwnersLocked(items, endpoints); ok {
+			if owners, ok := s.stageEdgeWriteSharedEndpointOwnersLocked(items, endpoints); ok {
 				return graph.PutEdgesCapturingStorageEffectsWithPendingOwners(ctx, items, ts, admission, strict, owners)
 			}
 		}
@@ -339,11 +339,11 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 	return s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts), graphcache.EdgePutStorageEffects[string]{}, nil
 }
 
-// A Put can borrow shared endpoint rows when the complete tracked WAL census
-// proves those owners preserve the Vertex rows. Implicit Puts also borrow the
+// An Edge write can borrow shared endpoint rows when the complete tracked WAL
+// census proves those owners preserve the Vertex rows. Implicit writes borrow the
 // exact protected Add owners for any uncommitted incidence. Accepted Edge pairs
 // scope every Source identity in either case.
-func (s *Executor) stageEdgePutSharedEndpointOwnersLocked(items []graphcache.EdgeItem[string], endpoints map[string]struct{}) ([]*graphcache.StoredEdgeAddOwner[string, *pb.Vertex], bool) {
+func (s *Executor) stageEdgeWriteSharedEndpointOwnersLocked(items []graphcache.EdgeItem[string], endpoints map[string]struct{}) ([]*graphcache.StoredEdgeAddOwner[string, *pb.Vertex], bool) {
 	if len(items) == 0 {
 		return nil, false
 	}
@@ -593,8 +593,21 @@ func (s *Executor) applyOrdinaryStoredEdgeAdd(
 	items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission,
 ) (graphcache.EdgeAddOutcomes, graphcache.EdgeAddStorageEffects[string], error) {
 	if graph.UsesSettledUnprojectedEdgeHeaders() && graph.StorageBoundTo(s.runtime.GraphStore()) {
-		if s.cleanStoredGraphLocked() == graph || s.provesDisjointEdgeAddCutLocked(items) {
-			outcomes, effects, err := graph.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, items, ts, admission)
+		var owners []*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
+		checked := s.cleanStoredGraphLocked() == graph
+		if !checked && s.publicationFaultCount != 0 {
+			endpoints := make(map[string]struct{}, 2*len(items))
+			for _, item := range items {
+				endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
+			}
+			checked = s.canStageDisjointEdgeEndpointsLocked(endpoints)
+			if !checked && s.dirtyGraphOnlyStoredEdgeGraphLocked() == graph &&
+				!slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return item.NoEndpointCreation }) {
+				owners, checked = s.stageEdgeWriteSharedEndpointOwnersLocked(items, endpoints)
+			}
+		}
+		if checked {
+			outcomes, effects, err := graph.AddEdgesCapturingStorageEffectsOnCheckedCut(ctx, items, ts, admission, owners)
 			if s.runtime.ReceiptsEnabled() && errors.Is(err, graphcache.ErrStoredEdgeAddNeedsStagedEndpoints) {
 				err = errors.Join(errReceiptEdgeAddPreimage, err)
 			}
@@ -605,17 +618,6 @@ func (s *Executor) applyOrdinaryStoredEdgeAdd(
 		}
 	}
 	return graph.AddEdgesCapturingStorageEffects(ctx, items, ts, admission)
-}
-
-func (s *Executor) provesDisjointEdgeAddCutLocked(items []graphcache.EdgeItem[string]) bool {
-	if s.publicationFaultCount == 0 {
-		return false
-	}
-	endpoints := make(map[string]struct{}, 2*len(items))
-	for _, item := range items {
-		endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
-	}
-	return s.canStageDisjointEdgeEndpointsLocked(endpoints)
 }
 
 // The fallback graph-first Add writes a whole touched bucket and can refresh
