@@ -233,8 +233,13 @@ func (s *Executor) mapDataRequest(request proto.Message, scope ...[32]byte) (pro
 }
 
 func (s *Executor) mapDataResponse(response proto.Message, binding []byte) (proto.Message, error) {
-	cloned := cloneDataEnvelope(response.ProtoReflect()).Interface()
-	m := cloned.ProtoReflect()
+	// Both initial and cursor Search pages detach their hit tree in query.
+	// Transfer it directly through namespace mapping. Other responses can
+	// still contain shared message envelopes.
+	if _, owned := response.(*pb.SearchVerticesResponse); !owned {
+		response = cloneDataEnvelope(response.ProtoReflect()).Interface()
+	}
+	m := response.ProtoReflect()
 	if err := mapDataIdentities(m, decodeDataField); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("invalid internal data identity"))
 	}
@@ -248,7 +253,7 @@ func (s *Executor) mapDataResponse(response proto.Message, binding []byte) (prot
 			m.Set(field, protoreflect.ValueOfBytes(sealed))
 		}
 	}
-	return cloned, nil
+	return response, nil
 }
 
 func invokePublic[Req, Resp any](ctx context.Context, req *Req, svc *Executor, fn func(context.Context, *Req) (*Resp, error)) (*Resp, error) {

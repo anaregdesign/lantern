@@ -59,6 +59,7 @@ type searchSessionEntry struct {
 	id          string
 	requestHash [32]byte
 	hits        []*pb.SearchHit
+	firstOffset int
 	limited     bool
 	expiresAt   time.Time
 }
@@ -100,9 +101,9 @@ func (s *searchSessionStore) maxRetainedHits() int {
 	return s.maxHits
 }
 
-// create retains one complete bounded result snapshot and returns a cursor
-// positioned after the already-returned first page. admitted=false means the
-// first page remains usable but continuation_limited must be surfaced.
+// create snapshots only the hits a continuation can reach. Admission still
+// charges the complete ranked window so the continuation limits do not depend
+// on how much of the result was sent with the initial response.
 func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint string, hits []*pb.SearchHit, limited bool, firstOffset int) (cursor []byte, admitted bool, err error) {
 	if s == nil || firstOffset <= 0 || firstOffset >= len(hits) {
 		return nil, false, nil
@@ -127,7 +128,18 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 		return nil, false, nil
 	}
 	defer s.releaseSessionCopy(size)
-	owned := cloneSearchHits(hits, count)
+	owned := make([]*pb.SearchHit, 0, count-firstOffset)
+	skipped := 0
+	for _, hit := range hits {
+		if hit == nil {
+			continue
+		}
+		if skipped < firstOffset {
+			skipped++
+			continue
+		}
+		owned = append(owned, proto.Clone(hit).(*pb.SearchHit))
+	}
 	idBytes := make([]byte, 18)
 	if _, err := rand.Read(idBytes); err != nil {
 		return nil, false, fmt.Errorf("mint search session id: %w", err)
@@ -137,6 +149,7 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 		id:          base64.RawURLEncoding.EncodeToString(idBytes),
 		requestHash: requestHash,
 		hits:        owned,
+		firstOffset: firstOffset,
 		limited:     limited,
 		expiresAt:   now.Add(s.ttl),
 	}
@@ -211,11 +224,13 @@ func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash 
 		s.workspace.mu.Unlock()
 		return nil, false, false, fmt.Errorf("%w: session evicted or expired", errSearchCursorStale)
 	}
-	if entry.requestHash != requestHash || entry.expiresAt.UnixNano() != payload.ExpiresUnixNano || payload.Offset <= 0 || payload.Offset >= len(entry.hits) {
+	// The signed offset is absolute in the original ranked window.
+	start := payload.Offset - entry.firstOffset
+	if entry.requestHash != requestHash || entry.expiresAt.UnixNano() != payload.ExpiresUnixNano ||
+		payload.Offset < entry.firstOffset || start >= len(entry.hits) {
 		s.workspace.mu.Unlock()
 		return nil, false, false, fmt.Errorf("%w: session position mismatch", errSearchCursorInvalid)
 	}
-	start := payload.Offset
 	end := min(start+limit, len(entry.hits))
 	// Pin just this page. Eviction can release all its other hits during cloning.
 	hits = slices.Clone(entry.hits[start:end])
@@ -321,15 +336,4 @@ func (s *searchSessionStore) releaseSessionCopy(size int64) {
 	s.workspace.mu.Lock()
 	s.workspace.creatingBytes -= size
 	s.workspace.mu.Unlock()
-}
-
-func cloneSearchHits(hits []*pb.SearchHit, count int) []*pb.SearchHit {
-	out := make([]*pb.SearchHit, 0, count)
-	for _, hit := range hits {
-		if hit == nil {
-			continue
-		}
-		out = append(out, proto.Clone(hit).(*pb.SearchHit))
-	}
-	return out
 }

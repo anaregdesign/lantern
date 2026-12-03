@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
@@ -588,6 +589,56 @@ func TestDataCursorEquivalentScanOrderAndTypedSearchRejection(t *testing.T) {
 		detail, err := ce.Details()[0].Value()
 		if err != nil || detail.(*pb.SearchErrorDetail).Reason != tc.reason {
 			t.Fatal(detail, err)
+		}
+	}
+}
+
+func TestDataBoundarySearchTransfersOwnedPages(t *testing.T) {
+	backend := newFakeBackend()
+	keys := []string{"data:docs:first", "data:docs:second"}
+	wire := []byte{0xa0, 0x06, 0x01}
+	for i, key := range keys {
+		backend.searchResults = append(backend.searchResults, search.Result[string]{ID: key, Score: float64(len(keys) - i)})
+		vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: []byte{byte(i + 1)}}}
+		vertex.ProtoReflect().SetUnknown(bytes.Clone(wire))
+		backend.vertices[key] = vertex
+	}
+	public := NewExecutor(backend).WithDataNamespace().WithSearchLimits(SearchLimits{
+		Enabled: true, DefaultLimit: 1, MaxLimit: 1, MaxSessionHits: 2,
+	}).Public()
+	request := &pb.SearchVerticesRequest{
+		Prefix: "docs:", Query: "term", Limit: 1, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+	}
+	assertHit := func(page *pb.SearchVerticesResponse, err error, physical string, want byte) *pb.SearchHit {
+		t.Helper()
+		if err != nil || len(page.GetHits()) != 1 {
+			t.Fatalf("Search page = %v, error = %v", page, err)
+		}
+		hit := page.GetHits()[0]
+		if logical := physical[len("data:"):]; hit.Key != logical || hit.Vertex.GetKey() != logical ||
+			!bytes.Equal(hit.Vertex.GetBytes(), []byte{want}) || !bytes.Equal(hit.Vertex.ProtoReflect().GetUnknown(), wire) {
+			t.Fatalf("decoded hit = %v", hit)
+		}
+		return hit
+	}
+	first, err := public.SearchVertices(t.Context(), request)
+	firstHit := assertHit(first, err, keys[0], 1)
+	firstHit.Vertex.GetBytes()[0] = 99
+	if len(first.NextCursor) == 0 {
+		t.Fatal("initial page has no continuation")
+	}
+	request.Cursor = first.NextCursor
+	second, err := public.SearchVertices(t.Context(), request)
+	secondHit := assertHit(second, err, keys[1], 2)
+	secondHit.Vertex.GetBytes()[0] = 99
+	secondHit.Vertex.ProtoReflect().GetUnknown()[2] = 99
+	replayed, err := public.SearchVertices(t.Context(), request)
+	assertHit(replayed, err, keys[1], 2)
+	for i, key := range keys {
+		vertex := backend.vertices[key]
+		if vertex.Key != key || !bytes.Equal(vertex.GetBytes(), []byte{byte(i + 1)}) ||
+			!bytes.Equal(vertex.ProtoReflect().GetUnknown(), wire) {
+			t.Fatalf("public page changed the backend vertex: %v", vertex)
 		}
 	}
 }

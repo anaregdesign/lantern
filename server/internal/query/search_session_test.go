@@ -40,6 +40,22 @@ func TestSearchSessionStore(t *testing.T) {
 		if err != nil || !admitted || len(cursor) == 0 {
 			t.Fatalf("create = cursor:%d admitted:%t err:%v", len(cursor), admitted, err)
 		}
+		payload, err := store.decode(cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session, found := store.sessions.Peek(payload.SessionID)
+		if !found || session.firstOffset != 2 || len(session.hits) != 3 || session.hits[0].Key != "c" {
+			t.Fatalf("session retained hits outside the continuation: %+v", session)
+		}
+		payload.Offset = 1
+		beforeFirstPage, err := store.encode(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, err := store.page(beforeFirstPage, hash, "config", 2); !errors.Is(err, errSearchCursorInvalid) {
+			t.Fatalf("accepted a signed offset before the continuation: %v", err)
+		}
 		page, next, truncated, limited, err := store.page(cursor, hash, "config", 2)
 		if err != nil || len(page) != 2 || page[0].GetKey() != "c" || page[1].GetKey() != "d" || len(next) == 0 || !truncated || limited {
 			t.Fatalf("middle page = hits:%+v next:%d truncated:%t limited:%t err:%v", page, len(next), truncated, limited, err)
