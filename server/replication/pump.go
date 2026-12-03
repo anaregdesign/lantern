@@ -179,6 +179,9 @@ type SnapshotInstaller interface {
 type SnapshotTransportLimits struct {
 	MaxFrameBytes  int
 	MaxStreamBytes uint64
+
+	// ReceiptOriginSection allows counted Origin rows on a signed native Receipt cut.
+	ReceiptOriginSection bool
 }
 
 type snapshotTransportLimiter interface {
@@ -251,10 +254,10 @@ func newSnapshotClient(
 	httpClient connect.HTTPClient,
 	baseURL string,
 	installer SnapshotInstaller,
-) (graphv1connect.LanternReplicationServiceClient, uint32, error) {
+) (graphv1connect.LanternReplicationServiceClient, SnapshotTransportLimits, error) {
 	limits, bounded, err := snapshotTransportLimitsFor(installer)
 	if err != nil {
-		return nil, 0, err
+		return nil, SnapshotTransportLimits{}, err
 	}
 	options := make([]connect.ClientOption, 0, 2)
 	if bounded {
@@ -268,7 +271,7 @@ func newSnapshotClient(
 		httpClient,
 		baseURL,
 		options...,
-	), uint32(min(uint64(limits.MaxFrameBytes), uint64(math.MaxUint32))), nil
+	), limits, nil
 }
 
 type searchIndexRecovery interface {

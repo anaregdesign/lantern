@@ -66,8 +66,9 @@ func (i *ReceiptSnapshotInstaller) SnapshotTransportLimits() replication.Snapsho
 	}
 	limits := i.collector.config.Limits
 	return replication.SnapshotTransportLimits{
-		MaxFrameBytes:  int(limits.MaxFrameBytes),
-		MaxStreamBytes: limits.MaxTransportBytes,
+		MaxFrameBytes:        int(limits.MaxFrameBytes),
+		MaxStreamBytes:       limits.MaxTransportBytes,
+		ReceiptOriginSection: true,
 	}
 }
 

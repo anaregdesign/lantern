@@ -3,6 +3,7 @@ package replication
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -67,12 +68,18 @@ func receivePeerSnapshot(
 		return err
 	}
 	ctx, admittedClient := snapshotRequestContext(ctx, client, transport != nil && transport.approvedOrigin != nil)
-	cli, maxFrameBytes, err := newSnapshotClient(admittedClient, baseURL, installer)
+	cli, limits, err := newSnapshotClient(admittedClient, baseURL, installer)
 	if err != nil {
 		return err
 	}
+	format := requiredSnapshotFormat(installer)
+	countedOrigins := transport != nil && namespace != "" && tailReservation != "" &&
+		format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT && limits.ReceiptOriginSection
 	request := connect.NewRequest(&pb.SnapshotRequest{
-		RequiredFormat: requiredSnapshotFormat(installer), NamespaceFormat: namespace, MaxFrameBytes: maxFrameBytes,
+		RequiredFormat:       format,
+		NamespaceFormat:      namespace,
+		MaxFrameBytes:        uint32(min(uint64(limits.MaxFrameBytes), uint64(math.MaxUint32))),
+		ReceiptOriginSection: countedOrigins,
 	})
 	if tailReservation != "" {
 		request.Header().Set(snapshotTailHeader, tailReservation)
@@ -85,7 +92,7 @@ func receivePeerSnapshot(
 
 	started := time.Now()
 	tail := &snapshotTailStream{stream: stream, require: tailReservation != ""}
-	result, err := installSnapshot(ctx, installer, &namespaceSnapshotStream{stream: tail, format: namespace})
+	result, err := installSnapshot(ctx, installer, &namespaceSnapshotStream{stream: tail, format: namespace, receiptOriginSection: countedOrigins})
 	if err != nil {
 		return err
 	}

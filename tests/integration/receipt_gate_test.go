@@ -7400,9 +7400,21 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 	}
 	select {
 	case capture := <-install.validated:
-		if len(capture.Receipts.Receipts) != 0 || len(capture.Origins) != 1 || capture.Origins[0].LastSeq != uint64(seedWrites) ||
-			snapshotHeader.GetCutoffLocalSeq() != uint64(seedWrites) || snapshotHeader.GetCutoffSeqPerOrigin()[sourceHex] != uint64(seedWrites) {
+		if len(capture.Receipts.Receipts) != 0 || len(capture.Origins) != 0 || capture.OriginSource == nil ||
+			capture.OriginSource.Count() != 1 || snapshotHeader.GetCutoffLocalSeq() != uint64(seedWrites) ||
+			len(snapshotHeader.GetCutoffSeqPerOrigin()) != 0 ||
+			snapshotHeader.GetReceiptMetadata().GetOriginSection().GetCount() != 1 {
 			t.Fatalf("receipt collector did not verify the exact seed-%d cut", seedWrites)
+		}
+		var rows int
+		for origin, err := range capture.OriginSource.Rows(ctx) {
+			if err != nil || origin.Origin != sourceOrigin || origin.LastSeq != uint64(seedWrites) {
+				t.Fatalf("receipt collector frontier = %+v/%v", origin, err)
+			}
+			rows++
+		}
+		if rows != 1 {
+			t.Fatalf("receipt collector frontier has %d rows, want one", rows)
 		}
 	case <-ctx.Done():
 		t.Fatal("native receipt candidate was not completely verified", ctx.Err())
@@ -7504,8 +7516,7 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 	}
 	select {
 	case claim := <-source.claimRequests:
-		if claim.GetFromLocalSeq() != uint64(seedWrites+1) || claim.GetFromSeqPerOrigin()[sourceHex] != uint64(seedWrites+1) ||
-			claim.GetFromSeqPerOrigin()[receiptHex] > 1 || !claim.GetAcceptReceiptEnvelopes() {
+		if claim.GetFromLocalSeq() != uint64(seedWrites+1) || len(claim.GetFromSeqPerOrigin()) != 0 || !claim.GetAcceptReceiptEnvelopes() {
 			t.Fatalf("native receipt claim changed the original Snapshot cursor: %+v", claim)
 		}
 	default:

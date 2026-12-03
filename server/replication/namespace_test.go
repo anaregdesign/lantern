@@ -3,6 +3,7 @@ package replication
 import (
 	"testing"
 
+	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
@@ -39,6 +40,29 @@ func TestNamespaceSnapshotRejectsBeforeExposure(t *testing.T) {
 		stream := &namespaceSnapshotStream{stream: raw, format: keyspace.Version}
 		if got := stream.Receive(); got != (key == "data:client") {
 			t.Fatalf("key %q: receive=%v", key, got)
+		}
+	}
+}
+
+func TestNamespaceSnapshotBindsRequestedOriginSection(t *testing.T) {
+	for _, request := range []bool{false, true} {
+		for _, response := range []bool{false, true} {
+			header := &pb.SnapshotHeader{
+				NamespaceFormat: keyspace.Version,
+				Format:          pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+				ReceiptMetadata: &pb.SnapshotReceiptMetadata{},
+			}
+			if response {
+				header.ReceiptMetadata.OriginSection = &pb.SnapshotOriginSection{}
+			}
+			raw := &namespaceTestStream{frames: []*pb.SnapshotResponse{{Entry: &pb.SnapshotResponse_Header{Header: header}}}}
+			stream := &namespaceSnapshotStream{stream: raw, format: keyspace.Version, receiptOriginSection: request}
+			if got := stream.Receive(); got != (request == response) {
+				t.Fatalf("Origin section requested=%t sent=%t, receive=%t", request, response, got)
+			}
+			if request != response && connect.CodeOf(stream.Err()) != connect.CodeFailedPrecondition {
+				t.Fatalf("Origin section request mismatch = %v", stream.Err())
+			}
 		}
 	}
 }

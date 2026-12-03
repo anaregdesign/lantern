@@ -31,9 +31,10 @@ func validateDataMutation(mutation *pb.Mutation, format string) error {
 // namespaceSnapshotStream validates each physical frame before an installer
 // can observe it. The header pins the format before any graph publication.
 type namespaceSnapshotStream struct {
-	stream  SnapshotStream
-	format  string
-	failure error
+	stream               SnapshotStream
+	format               string
+	receiptOriginSection bool
+	failure              error
 }
 
 func (s *namespaceSnapshotStream) Receive() bool {
@@ -47,6 +48,12 @@ func (s *namespaceSnapshotStream) Receive() bool {
 	}
 	if header := frame.GetHeader(); header != nil {
 		s.failure = compatibleDataNamespace(s.format, header.GetNamespaceFormat())
+		if s.failure == nil && s.receiptOriginSection != (header.GetReceiptMetadata().GetOriginSection() != nil) {
+			s.failure = connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot Origin section does not match the request"))
+		}
+	}
+	if !s.receiptOriginSection && frame.GetOriginChunk() != nil {
+		s.failure = connect.NewError(connect.CodeFailedPrecondition, errors.New("unexpected Snapshot Origin chunk"))
 	}
 	if s.failure == nil && s.format != "" {
 		s.failure = keyspace.ValidatePhysicalGraphMessage(frame.ProtoReflect())
