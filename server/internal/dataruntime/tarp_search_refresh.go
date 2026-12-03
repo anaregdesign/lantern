@@ -264,6 +264,9 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 		reader.base.Store(nil)
 		return w.rebuild(rebuildCtx, view, input, ref.ID)
 	}
+	// The incremental publisher will admit its own cut. Do not retain
+	// this view while waiting for mutation admission or the Graph writer.
+	_ = view.Close()
 	if input.changeCut.first <= ref.Source.Sequence {
 		// Reclamation may have stopped at the previous attempt deadline.
 		// Retry it even if no new graph change or deadline will advance B.
@@ -290,13 +293,41 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	// The same immutable base cannot advance through a suffix exceeding
 	// these work limits. Rebuild from the bounded Graph stream instead.
 	if errors.Is(err, search.ErrBudgetExceeded) || errors.Is(err, errTarpSearchCut) {
-		return w.rebuild(rebuildCtx, view, input, ref.ID)
+		return w.rebuildSelected(rebuildCtx, ref)
 	}
 	if _, openErr := search.OpenDiskIndex(ctx, derived, ref.ID, ref.Source, w.config.analyzer, w.config.scorer, w.config.options...); isDerivedSearchFault(openErr) {
-		reader.base.Store(nil)
-		return w.rebuild(rebuildCtx, view, input, ref.ID)
+		reader.base.CompareAndSwap(selected, nil)
+		return w.rebuildSelected(rebuildCtx, ref)
 	}
 	return err
+}
+
+// An advance can fail after a new Graph revision is selected. Rebuild from
+// a fresh immutable cut only if it still names the base whose advance failed.
+func (w *tarpSearchRefresh) rebuildSelected(ctx context.Context, expected tarpSearchBaseRef) error {
+	view, err := w.relay.db.Read()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = view.Close() }()
+	ref, err := readTarpSearchBaseRef(ctx, view)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return errTarpSearchCut
+	}
+	if err != nil {
+		return err
+	}
+	if ref.ID != expected.ID || !sameTarpDiskSource(ref.Source, expected.Source) {
+		return errTarpSearchCut
+	}
+	input, err := captureTarpDiskSearchInput(ctx, view, w.config.corpus, w.config.fingerprint, time.Now(), w.config.project)
+	if err != nil {
+		return err
+	}
+	if input.source.Epoch != ref.Source.Epoch {
+		return errTarpSearchCut
+	}
+	return w.rebuild(ctx, view, input, ref.ID)
 }
 
 func (w *tarpSearchRefresh) resumeAdvance(ctx context.Context, retry *tarpSearchAdvanceSelection) error {

@@ -149,6 +149,9 @@ func TestTarpSearchAdvanceDeadlineAfterDerivedCommit(t *testing.T) {
 	refreshDone := make(chan error, 1)
 	go func() { refreshDone <- worker.refreshWithin(attempt, ctx) }()
 	wait(projecting, "incremental refresh pinned its Graph cut")
+	if pins := runtime.GraphStore().StorageObservation().GraphReadViews; pins != 2 {
+		t.Fatalf("incremental projection should keep its source and admitted old view, got %d Graph pins", pins)
+	}
 	writerEntered, writerGate := make(chan struct{}), make(chan struct{})
 	releaseWriter := sync.OnceFunc(func() { close(writerGate) })
 	defer releaseWriter()
@@ -170,7 +173,7 @@ func TestTarpSearchAdvanceDeadlineAfterDerivedCommit(t *testing.T) {
 		if !errors.Is(err, search.ErrDiskIndex) || !strings.Contains(err.Error(), "incompatible commit footer") {
 			t.Fatalf("checking committed same-ID footer: %v", err)
 		}
-		return true
+		return runtime.GraphStore().StorageObservation().GraphReadViews == 1
 	})
 	if got := sample(); got != old || attempt.Err() != nil {
 		t.Fatalf("wanted old Graph selector and committed newer footer before deadline: selector=%+v, deadline=%v", got, attempt.Err())
@@ -781,6 +784,57 @@ func TestOwnedTarpSearchRefreshRecoversBoundedLagAndRetiresCrashArtifacts(t *tes
 	result, err := (searchReader{service: executor}).Capture(ctx, query.Spec{Query: "lagged", Limit: 10})
 	if err != nil || result.BackendError != nil || len(result.Hits) != 2 {
 		t.Fatalf("rebuild lost authoritative rows: %+v, %v", result, err)
+	}
+}
+
+func TestTarpSearchFallbackRebuildRecapturesOnlyTheSelectedCut(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer derived.Close()
+	config := tarpSearchStartup{
+		corpus: "vertices", fingerprint: "fallback-cut/v1", maxChangeBytes: 1 << 20, maxChangeKeys: 1,
+		analyzer: search.NewScriptAwareAnalyzer(), scorer: search.DefaultLexicalScorer(),
+		project: func(_ string, value *pb.Vertex) search.Document { return search.Text(value.GetString_()) },
+	}
+	id, err := runtime.tarp.openDiskSearch(ctx, derived, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph, reader := runtime.GraphStore(), runtime.tarp.diskSearch
+	old, err := graph.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	expected, err := readTarpSearchBaseRef(ctx, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: "docs:first", Value: &pb.Vertex_String_{String_: "new frontier"}},
+		{Key: "docs:second", Value: &pb.Vertex_String_{String_: "new frontier"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	worker := tarpSearchRefresh{relay: runtime.tarp, config: config, active: id}
+	worker.derived.Store(derived)
+	if err := worker.rebuildSelected(ctx, expected); err != nil {
+		t.Fatal(err)
+	}
+	selected := reader.base.Load()
+	if selected.BaseID() == id || selected.Source().Sequence != expected.Source.Sequence+1 ||
+		selected.Source().Epoch != expected.Source.Epoch {
+		t.Fatalf("fallback did not rebuild the fresh cut of the expected epoch: %+v", selected.Source())
+	}
+	if err := worker.rebuildSelected(ctx, expected); !errors.Is(err, errTarpSearchCut) || reader.base.Load() != selected {
+		t.Fatalf("stale fallback attempt overrode the new selected base: %v", err)
+	}
+	if got, err := readTarpSearchBaseRef(ctx, old); err != nil || got != expected {
+		t.Fatalf("fallback changed the independent old pin: %+v/%v", got, err)
 	}
 }
 

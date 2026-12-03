@@ -391,13 +391,20 @@ func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphsto
 			return errTarpSearchCut
 		}
 		ref := tarpSearchBaseRef{ID: id, Source: input.source}
-		current, err := index.AdvanceDiskBase(ctx, input.source, input.changes(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys), budget)
+		lineage := view.Lineage()
+		changes := input.changes(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys)
+		current, err := index.AdvanceDiskBase(ctx, input.source, func(emit func(search.DiskDocument, error) bool) {
+			// Derived preparation and the Graph selector consume the
+			// materialized changes and the source witness, not this view.
+			defer func() { _ = view.Close() }()
+			changes(emit)
+		}, budget)
 		if err != nil {
 			return err
 		}
 		selectionCtx := ctx
 		if current != index {
-			retry = &tarpSearchAdvanceSelection{before: before, after: ref, lineage: view.Lineage(), index: current}
+			retry = &tarpSearchAdvanceSelection{before: before, after: ref, lineage: lineage, index: current}
 			if deadline, ok := ctx.Deadline(); ok {
 				// The committed footer has superseded the selected one. The
 				// owned refresh can finish within its original deadline
