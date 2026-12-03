@@ -96,9 +96,14 @@ func TestImplicitEdgeWritesPreserveConnectedOmittedEndpoints(t *testing.T) {
 	persist := func(floors AppliedEdgeRemovals[string], wantWeight float32) {
 		t.Helper()
 		keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](key)}, EdgeRemovals: floors}
-		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		previous := graph.AppliedTombstoneWitnesses()
+		published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 			return graph.StoreRows(ctx, rows, snap, w, gen, keys)
-		}); err != nil {
+		}, nil, previous)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.StorageEdgeWritePublished(previous.Edge, published.Edge, keys); err != nil {
 			t.Fatal(err)
 		}
 		graph.StoragePublished(keys)
