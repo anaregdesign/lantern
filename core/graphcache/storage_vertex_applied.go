@@ -351,7 +351,7 @@ func (c *GraphCache[S, T]) committedEndpointIncidenceLocked(ctx context.Context,
 	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
 		return graphstore.TopologyDegree{}, err
 	}
-	degree, err := c.storedTopologyDegreeOnCutLocked(ctx, view, key, nil)
+	degree, err := c.storedTopologyDegreeOnCutLocked(view, key)
 	if err != nil {
 		return graphstore.TopologyDegree{}, err
 	}
@@ -387,7 +387,7 @@ func (c *GraphCache[S, T]) storedEndpointIncidenceOnCutLocked(view *graphstore.R
 	return c.storedEndpointIncidenceWithPendingLocked(context.Background(), view, key, nil, false)
 }
 
-func (c *GraphCache[S, T]) storedTopologyDegreeOnCutLocked(ctx context.Context, view *graphstore.ReadView, key S, pending []protectedPendingHeader[S]) (graphstore.TopologyDegree, error) {
+func (c *GraphCache[S, T]) storedTopologyDegreeOnCutLocked(view *graphstore.ReadView, key S) (graphstore.TopologyDegree, error) {
 	rows := c.storage.rows
 	ready, err := rows.HasTopologyStats(view.Snapshot, view.Generation)
 	if err != nil {
@@ -396,11 +396,7 @@ func (c *GraphCache[S, T]) storedTopologyDegreeOnCutLocked(ctx context.Context, 
 	if !ready {
 		return graphstore.TopologyDegree{}, fmt.Errorf("%w: stored Edge endpoint requires certified incidence", graphstore.ErrInvalidRow)
 	}
-	degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
-	if err != nil || len(pending) == 0 {
-		return degree, err
-	}
-	return c.protectedEdgeIncidenceOnCut(ctx, view, key, degree, pending)
+	return rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
 }
 
 func (c *GraphCache[S, T]) storedEndpointIncidenceWithPendingLocked(ctx context.Context, view *graphstore.ReadView, key S, pending []protectedPendingHeader[S], normalizeSettledRetirements bool) (graphstore.TopologyDegree, error) {
@@ -410,11 +406,15 @@ func (c *GraphCache[S, T]) storedEndpointIncidenceWithPendingLocked(ctx context.
 	if !c.dict.edgeOnly {
 		return graphstore.TopologyDegree{}, fmt.Errorf("%w: stored Edge endpoint requires certified incidence", graphstore.ErrInvalidRow)
 	}
-	degree, err := c.storedTopologyDegreeOnCutLocked(ctx, view, key, pending)
+	degree, err := c.storedTopologyDegreeOnCutLocked(view, key)
 	if err != nil {
 		return graphstore.TopologyDegree{}, err
 	}
 	degree, err = c.pendingEdgeIncidenceOnCutLocked(ctx, view, key, degree)
+	if err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	degree, err = c.protectedEdgeIncidenceOnCut(ctx, view, key, degree, pending)
 	if err != nil {
 		return graphstore.TopologyDegree{}, err
 	}

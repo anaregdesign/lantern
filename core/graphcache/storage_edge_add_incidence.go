@@ -136,13 +136,13 @@ func (c *GraphCache[S, T]) protectedEdgeIncidenceOnCut(ctx context.Context, view
 			continue
 		}
 		if edge.Tail == endpoint {
-			degree.Out, err = applyEndpointIncidence(degree.Out, true)
+			degree.Out, err = applyEndpointIncidence(degree.Out, 0, 1)
 			if err != nil {
 				return graphstore.TopologyDegree{}, err
 			}
 		}
 		if edge.Head == endpoint {
-			degree.In, err = applyEndpointIncidence(degree.In, true)
+			degree.In, err = applyEndpointIncidence(degree.In, 0, 1)
 			if err != nil {
 				return graphstore.TopologyDegree{}, err
 			}

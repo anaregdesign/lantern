@@ -120,6 +120,7 @@ func checkStoredEdgeTopology[S comparable, T any](
 // Only a selected predecessor contributes a pending incidence adjustment.
 func (c *GraphCache[S, T]) pendingEdgeIncidenceOnCutLocked(ctx context.Context, view *graphstore.ReadView, endpoint S, degree graphstore.TopologyDegree) (graphstore.TopologyDegree, error) {
 	store := c.storage
+	var removed, inserted graphstore.TopologyDegree
 	for key := range store.pendingEdgeTopology.byEndpoint[endpoint] {
 		if err := ctx.Err(); err != nil {
 			return graphstore.TopologyDegree{}, err
@@ -143,28 +144,31 @@ func (c *GraphCache[S, T]) pendingEdgeIncidenceOnCutLocked(ctx context.Context, 
 		if selected {
 			continue
 		}
+		adjustment := &removed
+		if edit.after.present {
+			adjustment = &inserted
+		}
 		if key.Tail == endpoint {
-			degree.Out, err = applyEndpointIncidence(degree.Out, edit.after.present)
-			if err != nil {
-				return graphstore.TopologyDegree{}, err
-			}
+			adjustment.Out++
 		}
 		if key.Head == endpoint {
-			degree.In, err = applyEndpointIncidence(degree.In, edit.after.present)
-			if err != nil {
-				return graphstore.TopologyDegree{}, err
-			}
+			adjustment.In++
 		}
 	}
-	return degree, nil
+	out, err := applyEndpointIncidence(degree.Out, removed.Out, inserted.Out)
+	if err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	in, err := applyEndpointIncidence(degree.In, removed.In, inserted.In)
+	if err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	return graphstore.TopologyDegree{Out: out, In: in}, nil
 }
 
-func applyEndpointIncidence(degree uint64, inserted bool) (uint64, error) {
-	if inserted && degree < math.MaxUint64 {
-		return degree + 1, nil
-	}
-	if !inserted && degree > 0 {
-		return degree - 1, nil
+func applyEndpointIncidence(degree, removed, inserted uint64) (uint64, error) {
+	if removed <= degree && inserted <= math.MaxUint64-(degree-removed) {
+		return degree - removed + inserted, nil
 	}
 	return 0, fmt.Errorf("%w: pending Edge incidence exceeds the committed degree range", graphstore.ErrInvalidRow)
 }

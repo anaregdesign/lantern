@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -132,5 +133,29 @@ func TestFloorFreeEdgeTopologyFollowsOriginalWALOwner(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEndpointIncidenceValidatesRemovalsAgainstCommittedDegree(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		degree, removed, inserted, want uint64
+		invalid                         bool
+	}{
+		{name: "addition cannot fund removal", removed: 1, inserted: 1, invalid: true},
+		{name: "removal frees space for addition", degree: math.MaxUint64, removed: 1, inserted: 1, want: math.MaxUint64},
+		{name: "overflow after removals", degree: math.MaxUint64, removed: 1, inserted: 2, invalid: true},
+		{name: "independent exact delta", degree: 7, removed: 3, inserted: 2, want: 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := applyEndpointIncidence(tc.degree, tc.removed, tc.inserted)
+			if tc.invalid {
+				if !errors.Is(err, graphstore.ErrInvalidRow) {
+					t.Fatalf("invalid degree change = %d/%v", got, err)
+				}
+			} else if got != tc.want || err != nil {
+				t.Fatalf("degree change = %d/%v, want %d", got, err, tc.want)
+			}
+		})
 	}
 }
