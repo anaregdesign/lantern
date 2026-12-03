@@ -7,26 +7,25 @@ import (
 	"errors"
 	"sync/atomic"
 
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"golang.org/x/sync/semaphore"
 )
 
 // Engine owns one endpoint's search configuration, admission gate and cursor
 // sessions. Construct it before serving requests; its execution methods are
 // safe for concurrent use.
-type Engine struct {
+type Engine[Hit comparable] struct {
 	limits            Limits
 	configFingerprint string
 	gate              *semaphore.Weighted
-	sessions          *searchSessionStore
+	sessions          *searchSessionStore[Hit]
 }
 
-func New(limits Limits) *Engine {
+func New[Hit comparable](limits Limits, hits HitOwnership[Hit]) *Engine[Hit] {
 	limits = NormalizeLimits(limits)
-	engine := &Engine{
+	engine := &Engine[Hit]{
 		limits:            limits,
 		configFingerprint: ConfigFingerprint(limits),
-		sessions:          newSearchSessionStore(limits, &searchSessionWorkspace{}),
+		sessions:          newSearchSessionStore(limits, &searchSessionWorkspace{}, hits),
 	}
 	if limits.MaxInFlight > 0 {
 		engine.gate = semaphore.NewWeighted(int64(limits.MaxInFlight))
@@ -37,27 +36,27 @@ func New(limits Limits) *Engine {
 // WithRequestPolicy builds an unpublished engine for a new managed policy.
 // Local admission and workspace limits are unchanged, so in-flight work
 // keeps drawing from the same endpoint budget across policy versions.
-func (s *Engine) WithRequestPolicy(policy RequestPolicy) (*Engine, error) {
+func (s *Engine[Hit]) WithRequestPolicy(policy RequestPolicy) (*Engine[Hit], error) {
 	limits, fingerprint, err := policy.Resolve(s.limits)
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{
+	return &Engine[Hit]{
 		limits:            limits,
 		configFingerprint: fingerprint,
 		gate:              s.gate,
-		sessions:          newSearchSessionStore(limits, s.sessions.workspace),
+		sessions:          newSearchSessionStore(limits, s.sessions.workspace, s.sessions.hits),
 	}, nil
 }
 
 // RetireCursorSessions releases the old engine's retained sessions after the
 // owner replaces it. Work already admitted may finish and release its charge.
-func (s *Engine) RetireCursorSessions() {
+func (s *Engine[Hit]) RetireCursorSessions() {
 	s.sessions.retire()
 }
 
 // Limits returns a value copy of the effective, normalized configuration.
-func (s *Engine) Limits() Limits {
+func (s *Engine[Hit]) Limits() Limits {
 	if s == nil {
 		return Limits{}
 	}
@@ -66,7 +65,7 @@ func (s *Engine) Limits() Limits {
 
 // ConfigFingerprint is shared by status discovery, peer compatibility and
 // signed cursor validation.
-func (s *Engine) ConfigFingerprint() string {
+func (s *Engine[Hit]) ConfigFingerprint() string {
 	if s == nil {
 		return ConfigFingerprint(Limits{})
 	}
@@ -75,8 +74,8 @@ func (s *Engine) ConfigFingerprint() string {
 
 type freshSearchAdmissionKey struct{}
 
-type freshSearchAdmission struct {
-	engine *Engine
+type freshSearchAdmission[Hit comparable] struct {
+	engine *Engine[Hit]
 	state  atomic.Uint32
 }
 
@@ -87,15 +86,15 @@ const (
 )
 
 func searchAdmissionSaturated() error {
-	return ResourceError(pb.SearchErrorReason_SEARCH_ADMISSION_SATURATED, "", errors.New("search admission capacity is saturated"))
+	return searchFailure(AdmissionSaturated, errors.New("search admission capacity is saturated"))
 }
 
 // ReserveFreshSearchWait charges a public request before it waits for an
 // active Snapshot install. The caller owns release through the public call,
 // and one fresh execution on this engine may claim the same charge.
-func (s *Engine) ReserveFreshSearchWait(ctx context.Context, request *pb.SearchVerticesRequest) (context.Context, func(), error) {
+func (s *Engine[Hit]) ReserveFreshSearchWait(ctx context.Context, request Request) (context.Context, func(), error) {
 	if err := ctx.Err(); err != nil {
-		return ctx, nil, contextError(err)
+		return ctx, nil, searchFailure(ContextFailure, err)
 	}
 	if s.gate == nil {
 		return ctx, nil, nil
@@ -108,7 +107,7 @@ func (s *Engine) ReserveFreshSearchWait(ctx context.Context, request *pb.SearchV
 		}
 		return ctx, nil, searchAdmissionSaturated()
 	}
-	admission := &freshSearchAdmission{engine: s}
+	admission := &freshSearchAdmission[Hit]{engine: s}
 	return context.WithValue(ctx, freshSearchAdmissionKey{}, admission), func() {
 		if admission.state.Swap(freshSearchReleased) != freshSearchReleased {
 			s.gate.Release(1)
@@ -116,7 +115,7 @@ func (s *Engine) ReserveFreshSearchWait(ctx context.Context, request *pb.SearchV
 	}, nil
 }
 
-func (s *Engine) claimFreshSearchWait(ctx context.Context) bool {
-	admission, _ := ctx.Value(freshSearchAdmissionKey{}).(*freshSearchAdmission)
+func (s *Engine[Hit]) claimFreshSearchWait(ctx context.Context) bool {
+	admission, _ := ctx.Value(freshSearchAdmissionKey{}).(*freshSearchAdmission[Hit])
 	return admission != nil && admission.engine == s && admission.state.CompareAndSwap(freshSearchReserved, freshSearchClaimed)
 }

@@ -11,7 +11,6 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -169,7 +168,7 @@ func (s *Executor) serverStatusSnapshot(ctx context.Context, searchStats search.
 		ReplicationEnabled: info.ReplicationEnabled,
 		VertexCount:        uint64(s.cache.VertexCount()),
 		EdgeCount:          edges,
-		Search:             query.Capabilities(s.effectiveSearchEngine().Limits(), searchStats),
+		Search:             searchCapabilities(s.effectiveSearchEngine().Limits(), searchStats),
 		CausalMetadata:     causalMetadataStatus(s.cache.CausalMetadataStats()),
 	}
 	if !s.startedAt.IsZero() {

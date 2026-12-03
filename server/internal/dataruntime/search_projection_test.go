@@ -12,14 +12,13 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
 )
 
 func TestSearchProjectionCaptureOmitsOversizeContinuation(t *testing.T) {
 	first := &pb.SearchHit{Key: "first"}
 	over := &pb.SearchHit{Key: "over", Vertex: &pb.Vertex{Value: &pb.Vertex_String_{String_: strings.Repeat("data", 32)}}}
-	charge := query.SearchSessionHitBytes(first)
+	charge := searchHitBytes(first)
 	for _, tc := range []struct {
 		name   string
 		budget int64
@@ -28,7 +27,7 @@ func TestSearchProjectionCaptureOmitsOversizeContinuation(t *testing.T) {
 		{name: "earlier continuation fits", budget: charge * 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var captured query.CaptureResult
+			var captured query.CaptureResult[*pb.SearchHit]
 			p := newSearchProjectionCapture(query.Spec{Limit: 5, FirstPageLimit: 1, ContinuationByteLimit: tc.budget}, 4, &captured)
 			if !p.add(first) {
 				t.Fatal("first page was refused")
@@ -49,7 +48,7 @@ func TestSearchProjectionCaptureOmitsOversizeContinuation(t *testing.T) {
 }
 
 func TestSearchProjectionCaptureLeavesRankSentinelUnprojected(t *testing.T) {
-	var captured query.CaptureResult
+	var captured query.CaptureResult[*pb.SearchHit]
 	p := newSearchProjectionCapture(query.Spec{Limit: 5, FirstPageLimit: 2}, 5, &captured)
 	if p.limit != 4 || !captured.More {
 		t.Fatalf("projection limit=%d, more=%t", p.limit, captured.More)
@@ -94,7 +93,7 @@ func TestStoredSearchProjectionChargesSoftLimitWitnessOnPinnedCut(t *testing.T) 
 			ranked := []search.Result[string]{{ID: "first", Score: 2}, {ID: "large", Score: 1}}
 			spec := query.Spec{Limit: 4, FullVertex: true, FirstPageLimit: 1, ContinuationByteLimit: 1024}
 			calls := 0
-			charged := rpcwire.WithResponseMaterialization(ctx, func(amount uint64) error {
+			spec.ReserveOutput = func(amount uint64) error {
 				calls++
 				if calls == 3 && !fixture.closeOnRead {
 					// The header is selected. A concurrent newer publication
@@ -113,9 +112,9 @@ func TestStoredSearchProjectionChargesSoftLimitWitnessOnPinnedCut(t *testing.T) 
 					}
 				}
 				return nil
-			})
-			var result query.CaptureResult
-			err = pinned.projectRanks(charged, spec, ranked, &result)
+			}
+			var result query.CaptureResult[*pb.SearchHit]
+			err = pinned.projectRanks(ctx, spec, ranked, &result)
 			if fixture.closeOnRead {
 				if !errors.Is(err, tarp.ErrClosed) {
 					t.Fatalf("soft limit hid an unreadable attachment: %v", err)

@@ -9,20 +9,19 @@ import (
 	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // searchProjectionCapture keeps the public first page intact. Additional
 // projections are useful only while the entire retained window can fit in
 // a session. The last ranked candidate is only a truncation witness.
 type searchProjectionCapture struct {
-	result         *query.CaptureResult
+	result         *query.CaptureResult[*pb.SearchHit]
 	limit          int
 	firstPage      int
 	remainingBytes int64
 }
 
-func newSearchProjectionCapture(spec query.Spec, ranked int, result *query.CaptureResult) searchProjectionCapture {
+func newSearchProjectionCapture(spec query.Spec, ranked int, result *query.CaptureResult[*pb.SearchHit]) searchProjectionCapture {
 	limit := ranked
 	if spec.FirstPageLimit > 0 && ranked >= spec.Limit && spec.Limit > spec.FirstPageLimit {
 		limit = spec.Limit - 1
@@ -37,7 +36,7 @@ func newSearchProjectionCapture(spec query.Spec, ranked int, result *query.Captu
 // page and release the unused projections. The caller then stops projecting.
 func (p *searchProjectionCapture) add(hit *pb.SearchHit) bool {
 	if p.firstPage > 0 {
-		cost := query.SearchSessionHitBytes(hit)
+		cost := searchHitBytes(hit)
 		if cost > p.remainingBytes && len(p.result.Hits) >= p.firstPage {
 			clear(p.result.Hits[p.firstPage:])
 			p.result.Hits = p.result.Hits[:p.firstPage]
@@ -53,9 +52,9 @@ func (p *searchProjectionCapture) add(hit *pb.SearchHit) bool {
 // projectRanks hydrates the ranked window on the already admitted Graph cut.
 // The exact soft session byte check still follows the authoritative read, so
 // a discarded candidate cannot conceal a read or attachment validation error.
-func (p *pinnedTarpDiskSearch) projectRanks(ctx context.Context, spec query.Spec, ranked []search.Result[string], result *query.CaptureResult) error {
+func (p *pinnedTarpDiskSearch) projectRanks(ctx context.Context, spec query.Spec, ranked []search.Result[string], result *query.CaptureResult[*pb.SearchHit]) error {
 	var budget *vertexMaterialization
-	if reserve := rpcwire.ResponseMaterializationFrom(ctx); spec.FullVertex && reserve != nil {
+	if reserve := spec.ReserveOutput; reserve != nil {
 		// Budget for the capture, first-page transfer and retained-session
 		// pointer slices. Per-hit shells and attachment bytes follow below.
 		base := vertexPositionBytes + 3*8*uint64(len(ranked))

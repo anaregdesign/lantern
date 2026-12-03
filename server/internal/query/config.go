@@ -7,15 +7,13 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/search"
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/config"
-	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 const (
-	searchMaxFuzziness      = uint32(2)
-	searchAnalyzerVersion   = "script-aware-v2"
-	searchProjectionVersion = "vertex-fields-v2"
+	MaxFuzziness      = uint32(2)
+	AnalyzerVersion   = "script-aware-v2"
+	ProjectionVersion = "vertex-fields-v2"
 )
 
 // Limits configures the SearchVertices RPC. Enabled gates the RPC: a
@@ -96,29 +94,29 @@ func NormalizeLimits(l Limits) Limits {
 	return l
 }
 
-// matchModeFromPB maps the wire enum to the core match mode, using fallback when
-// the field is unspecified.
-func matchModeFromPB(m pb.MatchMode, fallback search.MatchMode) search.MatchMode {
+func resolveMatchMode(m MatchMode, fallback search.MatchMode) search.MatchMode {
 	switch m {
-	case pb.MatchMode_MATCH_MODE_ANY:
+	case MatchAny:
 		return search.MatchAny
-	case pb.MatchMode_MATCH_MODE_ALL:
+	case MatchAll:
 		return search.MatchAll
-	case pb.MatchMode_MATCH_MODE_MIN_SHOULD:
+	case MatchMinShould:
 		return search.MatchMinShould
 	default:
 		return fallback
 	}
 }
 
-func matchModeToPB(m search.MatchMode) pb.MatchMode {
+// ConfiguredMatchMode identifies the active default mode for capabilities and
+// the established Search configuration fingerprint.
+func ConfiguredMatchMode(m search.MatchMode) MatchMode {
 	switch m {
 	case search.MatchAll:
-		return pb.MatchMode_MATCH_MODE_ALL
+		return MatchAll
 	case search.MatchMinShould:
-		return pb.MatchMode_MATCH_MODE_MIN_SHOULD
+		return MatchMinShould
 	default:
-		return pb.MatchMode_MATCH_MODE_ANY
+		return MatchAny
 	}
 }
 
@@ -133,79 +131,10 @@ func ParseMatchMode(s string) search.MatchMode {
 	return mode
 }
 
-// Capabilities projects the search configuration and one committed index sample.
-func Capabilities(l Limits, indexStats search.IndexMemoryStats) *pb.SearchCapabilities {
-	limits := l.AnalysisLimits
-	health := pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_UNSPECIFIED
-	if !l.Enabled {
-		health = pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_DISABLED
-	} else if indexStats.Health == search.IndexHealthy {
-		health = pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_HEALTHY
-	} else if indexStats.Health == search.IndexIncomplete {
-		health = pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_INCOMPLETE
-	}
-	capabilities := &pb.SearchCapabilities{
-		Enabled:               l.Enabled,
-		PositionsEnabled:      l.Enabled && l.PositionsEnabled,
-		DefaultLimit:          l.DefaultLimit,
-		MaxLimit:              l.MaxLimit,
-		DefaultMatchMode:      matchModeToPB(l.DefaultMode),
-		DefaultMinShouldMatch: l.DefaultMinShould,
-		MaxFuzziness:          searchMaxFuzziness,
-		AnalyzerVersion:       searchAnalyzerVersion,
-		ProjectionVersion:     searchProjectionVersion,
-		TimeoutMs:             uint32(l.Timeout.Milliseconds()),
-		MaxQueryBytes:         uint32(l.MaxQueryBytes),
-		MaxQueryTerms:         uint32(l.WorkBudget.MaxQueryTerms),
-		MaxDictionaryVisits:   uint64(l.WorkBudget.MaxDictionaryVisits),
-		MaxPostingVisits:      uint64(l.WorkBudget.MaxPostingVisits),
-		MaxPositionVisits:     uint64(l.WorkBudget.MaxPositionVisits),
-		MaxExpirationVisits:   uint64(l.WorkBudget.MaxExpirationVisits),
-		MaxInFlight:           uint32(l.MaxInFlight),
-		CursorTtlSeconds:      uint32(l.CursorTTL / time.Second),
-		MaxSessions:           uint32(l.MaxSessions),
-		MaxSessionHits:        uint32(l.MaxSessionHits),
-		MaxSessionBytes:       uint64(l.MaxSessionBytes),
-		MaxDocumentBytes:      uint32(limits.MaxDocumentBytes),
-		MaxDocumentTokens:     uint32(limits.MaxDocumentTokens),
-		MaxDocumentTerms:      uint32(limits.MaxDocumentTerms),
-		MaxLiveTerms:          uint64(limits.MaxLiveTerms),
-		MaxLivePostings:       uint64(limits.MaxLivePostings),
-		MaxPositionEntries:    uint64(limits.MaxPositionEntries),
-		CompactionRatio:       limits.CompactionRatio,
-		CompactionMinRetired:  uint64(limits.CompactionMinRetired),
-		IndexStats: &pb.SearchIndexStats{
-			Health:                 health,
-			Documents:              uint64(indexStats.Documents),
-			PhysicalDocuments:      uint64(indexStats.PhysicalDocuments),
-			ExpiredDocuments:       uint64(indexStats.ExpiredDocuments),
-			ExpirationQueueEntries: uint64(indexStats.ExpirationQueueEntries),
-			ExpirationPurged:       indexStats.ExpirationPurged,
-			LiveTerms:              uint64(indexStats.LiveTerms),
-			RetainedTermSlots:      uint64(indexStats.RetainedTermSlots),
-			RetainedOrdinals:       uint64(indexStats.RetainedOrdinals),
-			Postings:               uint64(indexStats.Postings),
-			PositionEntries:        uint64(indexStats.PositionEntries),
-			EstimatedLiveBytes:     uint64(indexStats.EstimatedLiveBytes),
-			EstimatedRetainedBytes: uint64(indexStats.EstimatedRetainedBytes),
-			RebuildCount:           indexStats.RebuildCount,
-			Generation:             indexStats.Generation,
-		},
-		ConfigFingerprint: ConfigFingerprint(l),
-	}
-	if indexStats.RebuildCount > 0 {
-		capabilities.IndexStats.LastRebuildDuration = durationpb.New(indexStats.LastRebuildDuration)
-	}
-	if indexStats.ExpirationPurged > 0 {
-		capabilities.IndexStats.LastExpirationPurgeDuration = durationpb.New(indexStats.LastExpirationPurge)
-	}
-	return capabilities
-}
-
 // IndexFormatFingerprint binds the analyzer, projection, and index limits.
 // A change to request policy leaves the selected disk index reusable.
 func IndexFormatFingerprint(namespace string, positions bool, limits search.SearchAnalysisLimits) string {
-	canonical := fmt.Sprintf("lexical-v1/%s/%s/%q/%t/%d/%d/%d/%d/%d/%d", searchAnalyzerVersion, searchProjectionVersion, namespace, positions,
+	canonical := fmt.Sprintf("lexical-v1/%s/%s/%q/%t/%d/%d/%d/%d/%d/%d", AnalyzerVersion, ProjectionVersion, namespace, positions,
 		limits.MaxDocumentBytes, limits.MaxDocumentTokens, limits.MaxDocumentTerms,
 		limits.MaxLiveTerms, limits.MaxLivePostings, limits.MaxPositionEntries)
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(canonical)))
@@ -220,11 +149,11 @@ func ConfigFingerprint(limits Limits) string {
 		limits.PositionsEnabled,
 		limits.DefaultLimit,
 		limits.MaxLimit,
-		matchModeToPB(limits.DefaultMode),
+		ConfiguredMatchMode(limits.DefaultMode),
 		limits.DefaultMinShould,
-		searchMaxFuzziness,
-		searchAnalyzerVersion,
-		searchProjectionVersion,
+		MaxFuzziness,
+		AnalyzerVersion,
+		ProjectionVersion,
 		limits.Timeout.Milliseconds(),
 		limits.MaxQueryBytes,
 		limits.WorkBudget.MaxQueryTerms,

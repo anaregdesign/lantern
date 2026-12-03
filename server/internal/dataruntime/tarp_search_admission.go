@@ -11,7 +11,6 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -40,7 +39,7 @@ func diskSearchWriteRejection(err error) error {
 	}
 	var work *search.BudgetExceededError
 	if errors.As(rejection.cause, &work) {
-		return query.ResourceError(pb.SearchErrorReason_SEARCH_WORK_BUDGET_EXHAUSTED, string(work.Kind), rejection.cause)
+		return searchStatusError(connect.CodeResourceExhausted, pb.SearchErrorReason_SEARCH_WORK_BUDGET_EXHAUSTED, string(work.Kind), rejection.cause)
 	}
 	return connect.NewError(connect.CodeUnavailable, rejection.cause)
 }

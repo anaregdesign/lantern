@@ -4,19 +4,17 @@ import (
 	"context"
 
 	"github.com/anaregdesign/lantern/core/search"
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"google.golang.org/protobuf/proto"
 )
 
 // Reader is the publication-aware read boundary consumed by Engine. It never
 // exposes a backend or a graph value borrowed from storage.
-type Reader interface {
+type Reader[Hit comparable] interface {
 	// Capture applies the caller's read consistency checks and may repeat the
 	// search after a publication conflict. It must preserve ctx's authorization
 	// view and transfer ownership of each hit and payload before releasing the
 	// read cut. Return cut failures as errors and backend failures in
 	// CaptureResult so publication faults retain priority.
-	Capture(ctx context.Context, spec Spec) (CaptureResult, error)
+	Capture(ctx context.Context, spec Spec) (CaptureResult[Hit], error)
 	// ReadPage checks the same public-read availability around a retained page.
 	// It must call capture at most once: session paging also updates its LRU.
 	ReadPage(capture func() error) error
@@ -34,19 +32,22 @@ type Spec struct {
 	Phrase                bool
 	Budget                search.Budget
 	FullVertex            bool
+	ReserveOutput         func(uint64) error
 }
 
 // CaptureResult owns the final attempt's hits, work record and backend error.
 // It never combines partial results from optimistic attempts.
-type CaptureResult struct {
-	Hits         []*pb.SearchHit
+type CaptureResult[Hit comparable] struct {
+	Hits         []Hit
 	Stats        search.Stats
 	BackendError error
 	More         bool // ranked hits were omitted from the owned projection
 }
 
-// SearchSessionHitBytes charges a projected hit before detaching it and
-// during session admission.
-func SearchSessionHitBytes(hit *pb.SearchHit) int64 {
-	return int64(proto.Size(hit)) + 24
+// HitOwnership describes the caller's already detached hit representation.
+// The zero Hit represents an empty slot. Bytes must charge the hit's exact
+// established session cost and Clone must detach any mutable payloads.
+type HitOwnership[Hit comparable] struct {
+	Bytes func(Hit) int64
+	Clone func(Hit) Hit
 }

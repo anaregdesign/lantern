@@ -39,7 +39,7 @@ type SearchPolicyAuthority interface {
 
 type searchPolicyEngine struct {
 	snapshot SearchPolicySnapshot
-	engine   *query.Engine
+	engine   *searchEngine
 }
 
 type searchPolicyState struct {
@@ -89,7 +89,7 @@ func NewSearchPolicyOwner(baseline SearchLimits, initial SearchPolicySnapshot, a
 		return nil, errors.New("search policy local compatibility fingerprint mismatch")
 	}
 	owner := &SearchPolicyOwner{baseline: baseline, authority: authority}
-	owner.state.Store(newSearchPolicyState(initial, &searchPolicyEngine{initial, query.New(resolved)}))
+	owner.state.Store(newSearchPolicyState(initial, &searchPolicyEngine{initial, newSearchEngine(resolved)}))
 	return owner, nil
 }
 
@@ -97,7 +97,7 @@ func NewSearchPolicyOwner(baseline SearchLimits, initial SearchPolicySnapshot, a
 // baseline at generation zero. Unmanageable startup values are not silently
 // replaced; every managed candidate still passes the strict resolver.
 func NewBootstrapSearchPolicyOwner(actual SearchLimits, authority SearchPolicyAuthority) (*SearchPolicyOwner, error) {
-	engine := query.New(actual)
+	engine := newSearchEngine(actual)
 	if engine.Limits() != actual {
 		return nil, errors.New("search bootstrap must use actual normalized engine inputs")
 	}
@@ -256,7 +256,7 @@ func (s *Executor) WithSearchPolicyOwner(owner *SearchPolicyOwner) *Executor {
 	return s
 }
 
-func (s *Executor) effectiveSearchEngine() *query.Engine {
+func (s *Executor) effectiveSearchEngine() *searchEngine {
 	if s.searchPolicies != nil {
 		return s.searchPolicies.state.Load().effective.engine
 	}
