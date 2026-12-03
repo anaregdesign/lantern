@@ -113,8 +113,22 @@ func TestTarpRuntimeRestoresLocalGraphAndRetainedRelay(t *testing.T) {
 	if got := s.LocalSeq(hlc.NodeID{1}); got != 4 {
 		t.Fatalf("origin frontier %d", got)
 	}
-	if got := r.log.RetainedEntries(); len(got) != 2 || got[0].Seq != 3 || got[1].Seq != 4 {
-		t.Fatalf("restored ring %v", got)
+	retained := r.log.RetainedEntries()
+	if len(retained) != 2 || retained[0].Seq != 3 || retained[1].Seq != 4 || r.log.Evicted() != 2 {
+		t.Fatalf("restored ring %v, evicted %d", retained, r.log.Evicted())
+	}
+	replay, err := r.tarp.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range retained {
+		if entry, readErr := replay.Read(ref); readErr != nil || entry.Seq != ref.Seq {
+			_ = replay.Close()
+			t.Fatalf("resolve restored relay %d: %v/%v", ref.Seq, entry, readErr)
+		}
+	}
+	if err := replay.Close(); err != nil {
+		t.Fatal(err)
 	}
 	vertex, err := s.GetVertex(t.Context(), &pb.GetVertexRequest{Key: "a"})
 	if err != nil || vertex.GetVertex().GetString_() != "a" {
@@ -129,6 +143,9 @@ func TestTarpRuntimeRestoresLocalGraphAndRetainedRelay(t *testing.T) {
 	}
 	if got := s.LocalSeq(hlc.NodeID{1}); got != 5 {
 		t.Fatalf("new origin seq %d", got)
+	}
+	if got := r.log.RetainedEntries(); len(got) != 2 || got[0].Seq != 4 || got[1].Seq != 5 || r.log.Evicted() != 3 {
+		t.Fatalf("ring after first post-recovery append %v, evicted %d", got, r.log.Evicted())
 	}
 	if err = r.Close(); err != nil {
 		t.Fatal(err)

@@ -216,6 +216,13 @@ type subscription struct {
 // New constructs a [Log] with the given options. It also starts a
 // background dispatcher goroutine; call [Log.Close] to stop it.
 func New(opts Options) *Log {
+	l := newLog(opts)
+	l.startDispatcher()
+	return l
+}
+
+// newLog allocates the ring without publishing it or starting the dispatcher.
+func newLog(opts Options) *Log {
 	capacity := opts.EffectiveCapacity()
 	subBuf := opts.SubscriberBuffer
 	if subBuf <= 0 {
@@ -225,24 +232,27 @@ func New(opts Options) *Log {
 	if wal == nil {
 		wal = NopWAL{}
 	}
-	l := &Log{
+	return &Log{
 		capacity:       capacity,
 		subBuf:         subBuf,
 		wal:            wal,
 		retained:       opts.Retained,
 		tailGeneration: new(byte),
 		ring:           make([]Entry, capacity),
-		subscribers:    make(map[*subscription]struct{}),
-		// Inbox sized to SubscriberBuffer mirrors the headroom budget
-		// documented on Options.SubscriberBuffer: a dispatcher stall of
-		// that many entries is tolerated before Append blocks waiting
-		// for the dispatcher to drain.
-		dispatch:       make(chan Entry, subBuf),
-		dispatcherDone: make(chan struct{}),
 		onDrop:         opts.OnDrop,
 	}
+}
+
+// startDispatcher is called only once, while the Log is still private.
+func (l *Log) startDispatcher() {
+	l.subscribers = make(map[*subscription]struct{})
+	// Inbox sized to SubscriberBuffer mirrors the headroom budget
+	// documented on Options.SubscriberBuffer: a dispatcher stall of
+	// that many entries is tolerated before Append blocks waiting
+	// for the dispatcher to drain.
+	l.dispatch = make(chan Entry, l.subBuf)
+	l.dispatcherDone = make(chan struct{})
 	go l.dispatcher()
-	return l
 }
 
 // FirstSeq returns the lowest Seq still resident in the ring buffer. It
@@ -394,7 +404,7 @@ type SeqStamper func(seq uint64)
 // advanced by one slot; this keeps Append at O(1) regardless of fill
 // level. See issue #252 for the regression that prompted the rewrite.
 //
-// The caller must hold l.mu.
+// The caller must hold l.mu or exclusively own the unpublished Log.
 func (l *Log) storeLocked(entry Entry) {
 	if l.size < l.capacity {
 		if l.size == 0 {

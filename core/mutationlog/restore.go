@@ -21,18 +21,66 @@ func ResumeRetained(opts Options, tip uint64, entries []Entry) (*Log, error) {
 			return nil, fmt.Errorf("mutationlog: retained seq %d, expected %d", entry.Seq, first+uint64(i))
 		}
 	}
-	log := New(opts)
-	log.mu.Lock()
-	log.evicted = tip - uint64(len(entries))
-	log.lastSeq = tip
-	log.hasEntries = tip != 0
-	if tip != 0 {
-		log.firstSeq = first
+	return ResumeRetainedFrom(opts, func(visit func(Entry) error) (uint64, error) {
+		for _, entry := range entries {
+			if err := visit(entry); err != nil {
+				return 0, err
+			}
+		}
+		return tip, nil
+	})
+}
+
+// ResumeRetainedFrom loads the contiguous retained suffix directly into the
+// bounded Log ring. load must call visit synchronously and return the certified
+// tip only after all application-store validation succeeds. An empty suffix
+// at a nonzero tip represents a Snapshot installation boundary. The Log
+// becomes available only after load and sequence validation succeed.
+func ResumeRetainedFrom(opts Options, load func(visit func(Entry) error) (uint64, error)) (*Log, error) {
+	if load == nil {
+		return nil, errors.New("mutationlog: retained recovery requires a load callback")
 	}
-	for _, entry := range entries {
+	var log *Log
+	var sequenceErr error
+	tip, err := load(func(entry Entry) error {
+		if sequenceErr != nil {
+			return sequenceErr
+		}
+		if entry.Seq == 0 {
+			sequenceErr = fmt.Errorf("%w: zero retained sequence", ErrReplaySequence)
+			return sequenceErr
+		}
+		if log == nil {
+			log = newLog(opts)
+			log.evicted = entry.Seq - 1
+		} else if log.lastSeq == math.MaxUint64 || entry.Seq != log.lastSeq+1 {
+			sequenceErr = fmt.Errorf("%w: retained seq %d after %d", ErrReplaySequence, entry.Seq, log.lastSeq)
+			return sequenceErr
+		}
 		log.storeCommittedLocked(entry, entry.Op)
+		log.lastSeq, log.hasEntries = entry.Seq, true
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	log.mu.Unlock()
+	if sequenceErr != nil {
+		return nil, sequenceErr
+	}
+	if log != nil {
+		if tip != log.lastSeq {
+			return nil, fmt.Errorf("%w: retained tail ends at %d, tip %d", ErrReplaySequence, log.lastSeq, tip)
+		}
+	} else {
+		if tip == math.MaxUint64 {
+			return nil, fmt.Errorf("%w: invalid empty retained suffix at tip %d", ErrReplaySequence, tip)
+		}
+		log = newLog(opts)
+		if tip != 0 {
+			log.lastSeq, log.firstSeq, log.evicted, log.hasEntries = tip, tip+1, tip, true
+		}
+	}
+	log.startDispatcher()
 	return log, nil
 }
 
@@ -59,9 +107,8 @@ func ResumeReplayed(
 	if boundary == math.MaxUint64 {
 		return nil, fmt.Errorf("%w: invalid restore boundary %d", ErrReplaySequence, boundary)
 	}
-	capacity := opts.EffectiveCapacity()
 	// No dispatcher or subscriptions exist until the recovered cut is accepted.
-	tail := &Log{capacity: capacity, ring: make([]Entry, capacity)}
+	tail := newLog(opts)
 	if boundary != 0 {
 		tail.lastSeq, tail.firstSeq, tail.evicted, tail.hasEntries = boundary, boundary+1, boundary, true
 	}
@@ -88,11 +135,7 @@ func ResumeReplayed(
 	if wal == nil || tip != tail.lastSeq {
 		return nil, fmt.Errorf("%w: writer frontier %d differs from replayed frontier %d", ErrReplaySequence, tip, tail.lastSeq)
 	}
-	opts.WAL = wal
-	log := New(opts)
-	log.mu.Lock()
-	log.ring, log.head, log.size = tail.ring, tail.head, tail.size
-	log.lastSeq, log.firstSeq, log.evicted, log.hasEntries = tail.lastSeq, tail.firstSeq, tail.evicted, tail.hasEntries
-	log.mu.Unlock()
-	return log, nil
+	tail.wal = wal
+	tail.startDispatcher()
+	return tail, nil
 }

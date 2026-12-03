@@ -68,21 +68,22 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	}
 	clock := hlc.New(db.NodeID(), hlc.Options{})
 	relay := &tarpRelay{graph: graph, db: db, stage: stage, clock: clock, namespace: namespace, capacity: uint64(opts.EffectiveCapacity()), receiptPolicy: policy, fingerprint: fingerprint}
-	resumed, err := relay.resume(ctx)
-	if err != nil {
-		return nil, err
-	}
+	opts.WAL = relay
+	opts.Retained = relay
+	var resumed tarpRelayStartup
 	defer func() {
 		if resumed.recovery != nil {
 			_ = resumed.recovery.close()
 		}
 	}()
-	if err := clock.RestoreFloor(resumed.cut.floor); err != nil {
-		return nil, err
-	}
-	opts.WAL = relay
-	opts.Retained = relay
-	log, err := mutationlog.ResumeRetained(opts, resumed.cut.last, resumed.entries)
+	log, err := mutationlog.ResumeRetainedFrom(opts, func(visit func(mutationlog.Entry) error) (uint64, error) {
+		var err error
+		resumed, err = relay.resume(ctx, visit)
+		if err != nil {
+			return 0, err
+		}
+		return resumed.cut.last, clock.RestoreFloor(resumed.cut.floor)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +191,6 @@ func ReadTarpBackupWitness(node hlc.NodeID, gen uint64, snapshot *tarp.Snapshot,
 
 type tarpRelayStartup struct {
 	cut      tarpRelayCut
-	entries  []mutationlog.Entry
 	origins  *originStateTracker
 	recovery *originRecoveryImage
 	localSeq uint64
@@ -198,7 +198,7 @@ type tarpRelayStartup struct {
 
 // resume always validates before enabling writes. A changed replay capacity
 // can discard the oldest retained entries, but can never rewind the local tip.
-func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
+func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) error) (tarpRelayStartup, error) {
 	if err := ctx.Err(); err != nil {
 		return tarpRelayStartup{}, err
 	}
@@ -339,7 +339,9 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
 			}
 			if cut.last-pos < r.capacity {
 				entry.Op = relayOrigin{Origin: id, Seq: seq, Digest: digest}
-				restored.entries = append(restored.entries, entry)
+				if err := visit(entry); err != nil {
+					return err
+				}
 			}
 		}
 		if pos != cut.last || (cut.first <= cut.last && digest != cut.digest) {
