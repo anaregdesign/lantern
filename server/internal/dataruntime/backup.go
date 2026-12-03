@@ -20,15 +20,6 @@ import (
 // read cuts and their per-stream endpoint workspaces on each serving node.
 const maxActiveLogicalBackups = 2
 
-func (r *ServingRuntime) tryAcquireLogicalBackup() bool {
-	for active := r.activeBackups.Load(); active < maxActiveLogicalBackups; active = r.activeBackups.Load() {
-		if r.activeBackups.CompareAndSwap(active, active+1) {
-			return true
-		}
-	}
-	return false
-}
-
 // BackupSnapshot streams the live subgraph induced by the requested prefix.
 // The database generation and expiration time are pinned before sending.
 func (s *Executor) BackupSnapshot(ctx context.Context, request *pb.BackupSnapshotRequest, stream Sender[pb.BackupSnapshotResponse]) error {
@@ -93,7 +84,7 @@ func (s *Executor) BackupSnapshot(ctx context.Context, request *pb.BackupSnapsho
 }
 
 func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, prefix string, stream Sender[pb.BackupSnapshotResponse]) error {
-	if !s.runtime.tryAcquireLogicalBackup() {
+	if !tryAcquireExport(&s.runtime.activeBackups, maxActiveLogicalBackups) {
 		return connect.NewError(connect.CodeResourceExhausted, errors.New("too many active logical backups"))
 	}
 	// Register this before cut.Close so every exit releases the cut first.

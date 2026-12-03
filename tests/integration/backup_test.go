@@ -184,7 +184,7 @@ func TestBackupSnapshot_ProductionStoredAdmission_RealConnectWire(t *testing.T) 
 	resumeSecond := pinNativeSnapshotBackup(t, ctx, backup)
 	stream, err := raw.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{}))
 	if err == nil {
-		defer stream.Close()
+		defer func() { _ = stream.Close() }()
 		if stream.Receive() {
 			t.Fatal("saturated wire backup emitted a record")
 		}
