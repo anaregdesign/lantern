@@ -28,6 +28,7 @@ type initialTarpGraphSnapshot struct {
 	vertexMerge          *graphcache.VertexGraphSnapshot[string, *pb.Vertex]
 	coldBase             *graphcache.ColdVertexSnapshotBase
 	graph                *graphcache.GraphCache[string, *pb.Vertex]
+	sealedDetached       *graphcache.GraphOnlyDetachedProjection[string, *pb.Vertex]
 	header               *pb.SnapshotHeader
 	pendingAdds          snapshotAddOwners
 	supersedesAdds       bool
@@ -45,7 +46,8 @@ func (i *initialTarpGraphSnapshot) coversPendingAdd(origin hlc.NodeID, seq uint6
 // certifyColdBase runs without the serving Snapshot fence. The final
 // reservation must still match the verified active revision.
 func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *graphstore.DB, live *graphcache.GraphCache[string, *pb.Vertex]) (err error) {
-	if !i.seededMerge {
+	sparseNamespace := i.header.GetNamespaceFormat() != "" && live.OmitsPermanentIsolatedVertices()
+	if !i.seededMerge && !sparseNamespace {
 		return nil
 	}
 	view, err := db.Read()
@@ -54,8 +56,13 @@ func (i *initialTarpGraphSnapshot) certifyColdBase(ctx context.Context, db *grap
 	}
 	defer func() { err = errors.Join(err, view.Close()) }()
 	empty, err := view.Rows().EmptyGraph(ctx)
-	if err != nil || empty {
+	if err != nil {
 		return err
+	}
+	// The empty namespaced receiver can rebuild its selected generation
+	// from the same positive cut proof used by a seeded merge.
+	if empty && !sparseNamespace || !empty && !i.seededMerge {
+		return nil
 	}
 	if len(i.pendingAdds) != 0 {
 		i.coldBase, err = live.CertifyColdVertexSnapshotBaseOverAdds(ctx, i.rows, view, i.pendingAdds)
@@ -167,6 +174,37 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 	}
 	covered = i.coldBase.CoveredAddReuse(base, i.at)
 	return covered != nil || clean, covered, clean && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()
+}
+
+// An ordinary install can reserve a newer empty or Vertex-only cut after
+// the preliminary cold proof. The completed builder already owns the
+// seed from this reservation. Prove it again for a full selected rebuild
+// without claiming that any old descriptor or Source fold is reusable.
+func (i *initialTarpGraphSnapshot) recertifySelectedRebuildBase(ctx context.Context, live *graphcache.GraphCache[string, *pb.Vertex]) (_ bool, err error) {
+	if i.stage == nil && i.vertexMerge == nil || i.graph != nil || !i.allowDescriptorReuse ||
+		i.supersedesAdds || i.walOnlyAddRepairs != 0 || i.refusedRevision != 0 || len(i.pendingAdds) != 0 ||
+		i.header.GetNamespaceFormat() == "" ||
+		!live.OmitsPermanentIsolatedVertices() {
+		return false, nil
+	}
+	base, err := i.target.PinBase(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, base.Close()) }()
+	if i.coldBase.Matches(base) {
+		return false, nil
+	}
+	eligible, err := base.Rows().VertexOnlyGraph(ctx)
+	if err != nil || !eligible {
+		return false, err
+	}
+	certificate, err := live.CertifyColdVertexSnapshotBase(ctx, i.rows, base)
+	if err != nil || !certificate.CanReuseDescriptors(base) {
+		return false, err
+	}
+	i.coldBase = certificate
+	return true, nil
 }
 
 // InstallInitialGraphSnapshot stages an eligible sealed image directly when

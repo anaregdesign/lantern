@@ -231,7 +231,7 @@ func TestPrivateStartupEdgeDeadlineOmissionRequiresCertifiedInput(t *testing.T) 
 	}
 }
 
-func TestFreshGraphOnlyCertifiesEdgeDeadlinesAfterApplicationInitialization(t *testing.T) {
+func TestFreshGraphOnlyCertifiesEdgeFloorsAfterApplicationInitialization(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -279,8 +279,9 @@ func TestFreshGraphOnlyCertifiesEdgeDeadlinesAfterApplicationInitialization(t *t
 		t.Fatal(err)
 	}
 	if !graph.storage.omitsSettledEdgeTombstoneDeadlines || !graph.appliedEdgeTombstoneWitness().Certified() ||
-		graph.edgeTombstoneDeadlines.positions != nil || graph.storage.omitsSettledEdgeBarriers {
-		t.Fatal("fresh GraphOnly certification did not elect only settled Edge D4")
+		graph.edgeTombstoneDeadlines.positions != nil || !graph.storage.omitsSettledEdgeBarriers ||
+		!graph.storage.readsSettledEdgeBarrierPoints || graph.edgeCausalBarriers != nil {
+		t.Fatal("fresh GraphOnly certification did not elect durable D3 and D4")
 	}
 	if order, err := rows.Recovery(old.Rows()).HasSourceOrder(); err != nil || order {
 		t.Fatalf("fresh certification changed the old pin's order marker: %t/%v", order, err)
@@ -301,6 +302,8 @@ func TestPrivateStartupCertifiesSettledEdgeBarriersWithoutMap(t *testing.T) {
 		name               string
 		omitDeadlines      bool
 		normalizesSource   bool
+		normalizesD4       bool
+		normalizesVertex   bool
 		missingSourceOrder bool
 		missingFloorMarker bool
 		driftBeforeHandoff bool
@@ -308,10 +311,12 @@ func TestPrivateStartupCertifiesSettledEdgeBarriersWithoutMap(t *testing.T) {
 	}{
 		{name: "certified D3 with compatible D4"},
 		{name: "certified D3 and D4", omitDeadlines: true},
-		{name: "normalized Edge retains D3 map", normalizesSource: true},
+		{name: "terminal Source synthesizes durable D3", normalizesSource: true},
+		{name: "Vertex, Source and D4 share the normalized cut", normalizesVertex: true, normalizesSource: true, normalizesD4: true, omitDeadlines: true},
 		{name: "unordered original retains D3 map", missingSourceOrder: true},
 		{name: "unmarked original retains D3 map", missingFloorMarker: true},
 		{name: "Graph drift before handoff", driftBeforeHandoff: true},
+		{name: "Graph drift before the first expiry writer", driftBeforeHandoff: true, normalizesSource: true},
 		{name: "D3 drift after handoff", driftAfterHandoff: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -322,6 +327,10 @@ func TestPrivateStartupCertifiesSettledEdgeBarriersWithoutMap(t *testing.T) {
 			retiring := graphstore.EdgeKey[string]{Tail: "tail", Head: "elapsed"}
 			barrier := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: stable.Tail, Head: stable.Head}
 			tombstone := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: stable.Tail, Head: stable.Head}
+			deadline := at.Add(time.Hour)
+			if tc.normalizesD4 {
+				deadline = at
+			}
 			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 			if err != nil {
 				t.Fatal(err)
@@ -344,8 +353,13 @@ func TestPrivateStartupCertifiesSettledEdgeBarriersWithoutMap(t *testing.T) {
 						return err
 					}
 				}
+				if tc.normalizesVertex {
+					if err := rows.PutVertex(w, gen, "expired vertex", graphstore.Vertex[string]{Expiration: at, HLC: stamp(2)}); err != nil {
+						return err
+					}
+				}
 				return errors.Join(rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: stamp(10)}),
-					rows.PutFloor(w, gen, tombstone, graphstore.Floor{HLC: stamp(2), Expiration: at.Add(time.Hour)}))
+					rows.PutFloor(w, gen, tombstone, graphstore.Floor{HLC: stamp(2), Expiration: deadline}))
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -376,7 +390,7 @@ func TestPrivateStartupCertifiesSettledEdgeBarriersWithoutMap(t *testing.T) {
 			if err := graph.restoreActiveStorage(ctx, rows, original, mode); err != nil {
 				t.Fatal(err)
 			}
-			wantOmitBarriers := !tc.normalizesSource && !tc.missingSourceOrder && !tc.missingFloorMarker
+			wantOmitBarriers := !tc.missingSourceOrder && !tc.missingFloorMarker
 			if wantOmitBarriers && graph.edgeCausalBarriers != nil {
 				t.Fatal("private scan allocated the settled D3 map")
 			}
@@ -396,6 +410,18 @@ func TestPrivateStartupCertifiesSettledEdgeBarriersWithoutMap(t *testing.T) {
 				}
 				if err := graph.CompleteStorageRecovery(ctx); !errors.Is(err, graphstore.ErrInvalidRow) || graph.edgeCausalBarriers != nil {
 					t.Fatalf("a different Graph revision received the map-free handoff: %v", err)
+				}
+				if tc.normalizesSource {
+					err := db.WithReadView(func(view *graphstore.ReadView) error {
+						_, found, err := rows.GetSource(view.Snapshot, view.Generation, retiring, graphstore.SourceID{})
+						if err != nil || !found {
+							t.Fatalf("drift refusal allowed a Source expiry write: %t/%v", found, err)
+						}
+						return err
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
 				}
 				return
 			}
@@ -429,9 +455,29 @@ func TestPrivateStartupCertifiesSettledEdgeBarriersWithoutMap(t *testing.T) {
 			wantBarriers := 1
 			if tc.normalizesSource {
 				wantBarriers++
-				if got := graph.edgeCausalBarriers[EdgeKey[string](retiring)]; got != stamp(7) {
-					t.Fatalf("normalized terminal header did not retain its D3: %v", got)
+				graph.mu.Lock()
+				state := graph.edgeCausalStateLocked(retiring.Tail, retiring.Head)
+				graph.mu.Unlock()
+				if state.unavailable || state.barrier != stamp(7) || state.hasWatermark {
+					t.Fatalf("normalized terminal header did not retain its D3: %+v", state)
 				}
+				oldKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: retiring.Tail, Head: retiring.Head}
+				if _, found, err := rows.GetFloor(original.Snapshot, original.Generation, oldKey); err != nil || found {
+					t.Fatalf("recovery changed the old pinned floor set: %t/%v", found, err)
+				}
+				if header, found, err := rows.GetEdge(original.Snapshot, original.Generation, retiring); err != nil || !found || header.HLC != stamp(7) {
+					t.Fatalf("recovery changed the old pinned header: %+v/%t/%v", header, found, err)
+				}
+			}
+			wantOldest := deadline
+			if tc.normalizesD4 {
+				wantOldest = time.Time{}
+				if floor, found, err := rows.GetFloor(original.Snapshot, original.Generation, tombstone); err != nil || !found || !floor.Expiration.Equal(deadline) {
+					t.Fatalf("recovery changed the old pinned D4: %+v/%t/%v", floor, found, err)
+				}
+			}
+			if got := graph.CausalMetadataStats().OldestEdgeRetentionDeadline; !got.Equal(wantOldest) {
+				t.Fatalf("normalized Edge minimum=%v, want %v", got, wantOldest)
 			}
 			if _, got := graph.CausalBarrierCounts(); got != wantBarriers {
 				t.Fatalf("certified D3 census = %d, want %d", got, wantBarriers)

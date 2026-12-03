@@ -24,6 +24,7 @@ type remotePublicationResult struct {
 type pendingOriginProof struct {
 	previous originRow
 	err      error
+	admitted bool // captured before applying the ordinary Graph effect
 }
 
 // Only a definite WAL refusal can prove its prior row after the attempt.
@@ -75,23 +76,12 @@ func (s *Executor) originPendingWithProof(id hlc.NodeID) *pendingMutation {
 // A definite, applied peer owner can be checked for overlap without the
 // serving Origin projection. Index only the exact queued WAL owner.
 func (s *Executor) rememberPendingGraphOwner(pending *pendingMutation) {
-	proof := pending.originProof
-	if proof == nil || proof.err != nil || !pending.applied || pending.released ||
-		pending.receipt != nil || pending.localReceipt != nil {
-		return
-	}
 	m := pending.mutation
 	if len(m.GetOrigin()) != len(hlc.NodeID{}) {
 		return
 	}
 	id, seq := hlc.NodeID(m.GetOrigin()), m.GetSeq()
-	if id == (hlc.NodeID{}) || s.pendingMutations[id][seq] != pending ||
-		!nextContiguousOriginSeq(seq, proof.previous, proof.previous.seq != 0) {
-		return
-	}
-	wal, err := graphEffectMutation(pending.walOp)
-	if err != nil || !bytes.Equal(wal.GetOrigin(), id[:]) || wal.GetSeq() != seq ||
-		hlcFromProto(wal.GetHlc()) != hlcFromProto(m.GetHlc()) {
+	if s.pendingMutations[id][seq] != pending || !pending.ownsGraphWALOrigin(id, seq) {
 		return
 	}
 	if owner := s.pendingGraphOwners[id]; owner != nil && owner != pending {
@@ -101,6 +91,22 @@ func (s *Executor) rememberPendingGraphOwner(pending *pendingMutation) {
 		s.pendingGraphOwners = make(map[hlc.NodeID]*pendingMutation)
 	}
 	s.pendingGraphOwners[id] = pending
+}
+
+func (pending *pendingMutation) ownsGraphWALOrigin(id hlc.NodeID, seq uint64) bool {
+	proof, m := pending.originProof, pending.mutation
+	if !pending.applied || !pending.faulted || pending.released || proof == nil || proof.err != nil ||
+		pending.receipt != nil || pending.localReceipt != nil || id == (hlc.NodeID{}) ||
+		!bytes.Equal(m.GetOrigin(), id[:]) || m.GetSeq() != seq ||
+		!nextContiguousOriginSeq(seq, proof.previous, proof.previous.seq != 0) {
+		return false
+	}
+	if add, ok := pending.walOp.(*graphAddEffectEnvelope); ok && add.receiptBearing() {
+		return false
+	}
+	wal, err := graphEffectMutation(pending.walOp)
+	return err == nil && bytes.Equal(wal.GetOrigin(), id[:]) && wal.GetSeq() == seq &&
+		hlcFromProto(wal.GetHlc()) == hlcFromProto(m.GetHlc())
 }
 
 func (s *Executor) provedPeerGraphOwner(id hlc.NodeID) *pendingMutation {
@@ -113,13 +119,16 @@ func (s *Executor) provedPeerGraphOwner(id hlc.NodeID) *pendingMutation {
 
 // graphFirstResumeProofs accounts for the entire fault independently of the
 // committed Origin table. An unapplied queue entry owns no publication fault.
-// Receipt or Snapshot faults have different owners and keep their read paths.
+// The ordinary Graph WAL can share this proof with Receipt-enabled serving
+// when it captured its Origin before applying. Receipt-bearing and Snapshot
+// faults have different owners and keep their read paths.
 func (s *Executor) graphFirstResumeProofs() (map[hlc.NodeID]originRow, bool) {
-	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() ||
+	if s.runtime == nil || s.runtime.tarp == nil ||
 		s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted || s.storageFault() != nil {
 		return nil, false
 	}
 	covered := make(map[hlc.NodeID]originRow)
+	requiresAdmittedPoint := s.runtime.ReceiptsEnabled()
 	record := func(id hlc.NodeID, seq uint64, pending *pendingMutation) bool {
 		if pending == nil {
 			return true
@@ -127,17 +136,13 @@ func (s *Executor) graphFirstResumeProofs() (map[hlc.NodeID]originRow, bool) {
 		if !pending.faulted {
 			return !pending.applied
 		}
-		proof := pending.originProof
-		if !pending.applied || proof == nil || proof.err != nil || pending.walOp == nil ||
-			pending.receipt != nil || pending.localReceipt != nil || id == (hlc.NodeID{}) ||
-			!bytes.Equal(pending.mutation.GetOrigin(), id[:]) || pending.mutation.GetSeq() != seq ||
-			!nextContiguousOriginSeq(seq, proof.previous, proof.previous.seq != 0) {
+		if !pending.ownsGraphWALOrigin(id, seq) || requiresAdmittedPoint && !pending.originProof.admitted {
 			return false
 		}
 		if _, duplicate := covered[id]; duplicate {
 			return false
 		}
-		covered[id] = proof.previous
+		covered[id] = pending.originProof.previous
 		return true
 	}
 	if local := s.pendingLocalMutation; local != nil {
@@ -237,6 +242,7 @@ func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.
 	if err := s.storageFault(); err != nil {
 		return 0, graphReadError(err)
 	}
+	var fallbackOnUnavailable bool
 	if s.publicationFaultCount != 0 && !s.snapshotInstallFaulted && !s.receiptCommitFaulted {
 		if pending := s.originPendingWithProof(origin); pending != nil {
 			proof := pending.originProof
@@ -248,6 +254,9 @@ func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.
 		if _, covered := s.graphFirstResumeProofs(); !covered {
 			return s.origins.LocalSeq(origin), nil
 		}
+		// Preserve the receipt profile's recovery projection when the
+		// newly qualified durable cut cannot be read.
+		fallbackOnUnavailable = s.runtime.ReceiptsEnabled()
 	}
 	if s.snapshotInstallFaulted {
 		var seq uint64
@@ -261,12 +270,18 @@ func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.
 		}
 	}
 	cut, err := s.pinPublishedOrigins(ctx)
-	if err != nil {
-		return 0, err
+	if err == nil {
+		defer cut.close()
+		var row originRow
+		row, err = cut.origin(ctx, origin)
+		if err == nil {
+			return row.seq, nil
+		}
 	}
-	defer cut.close()
-	row, err := cut.origin(ctx, origin)
-	return row.seq, err
+	if fallbackOnUnavailable && connect.CodeOf(err) == connect.CodeUnavailable {
+		return s.origins.LocalSeq(origin), nil
+	}
+	return 0, err
 }
 
 // One opportunistic read proof; a miss adds no queued reader and inspects no

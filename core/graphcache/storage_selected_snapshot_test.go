@@ -14,13 +14,22 @@ import (
 func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
+		detached      bool
 		replay        bool
 		wrongWitness  bool
 		legacyWitness bool
 		elapsedVertex bool
+		omitBarriers  bool
 	}{
 		{name: "replacement"},
+		{name: "replacement_omits_d3", omitBarriers: true},
+		{name: "replacement_legacy_restores_d3", omitBarriers: true, legacyWitness: true},
+		{name: "replacement_normalizes_d3", omitBarriers: true, elapsedVertex: true},
+		{name: "sealed_detached_omits_d3", detached: true, omitBarriers: true},
+		{name: "sealed_detached_wrong_edge_cut", detached: true, omitBarriers: true, wrongWitness: true},
+		{name: "sealed_detached_normalizes_d3", detached: true, omitBarriers: true, elapsedVertex: true},
 		{name: "replay", replay: true},
+		{name: "replay_requires_d3_witness", replay: true, omitBarriers: true, legacyWitness: true},
 		{name: "replacement_legacy", legacyWitness: true},
 		{name: "replacement_wrong_edge_cut", wrongWitness: true},
 		{name: "replacement_normalizes_expiry", elapsedVertex: true},
@@ -80,7 +89,11 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			if err := graph.restoreGraphOnlyStorageForServing(ctx, rows, old, true); err != nil {
+			mode := restoreStorageSparseStartup | restoreStorageOmitFinite | restoreStorageOmitConnectedStartup
+			if tc.omitBarriers {
+				mode |= restoreStorageOmitEdgeBarriersStartup
+			}
+			if err := graph.restoreActiveStorage(ctx, rows, old, mode); err != nil {
 				t.Fatal(err)
 			}
 			if err := graph.CompleteStorageRecovery(ctx); err != nil {
@@ -92,7 +105,13 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 			if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 				t.Fatal(err)
 			}
-			graph.storage.readsSettledEdgeBarrierPoints = true
+			if tc.omitBarriers {
+				if !graph.storage.omitsSettledEdgeBarriers || graph.edgeCausalBarriers != nil {
+					t.Fatal("private startup retained Edge D3 membership")
+				}
+			} else {
+				graph.storage.readsSettledEdgeBarrierPoints = true
+			}
 			if graph.vertices.Count() != 1 {
 				t.Fatal("certified startup retained the permanent descriptor")
 			}
@@ -138,6 +157,11 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 					if err := writeGraph(w, gen, updated); err != nil {
 						return err
 					}
+					if tc.omitBarriers {
+						if err := rows.PutFloor(w, gen, barrierOnly, graphstore.Floor{HLC: updated.HLC}); err != nil {
+							return err
+						}
+					}
 					if tc.elapsedVertex {
 						return errors.Join(
 							rows.PutVertex(w, gen, "zz-elapsed", graphstore.Vertex[string]{Value: "expired", HLC: stamp, Expiration: at}),
@@ -154,14 +178,34 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 				if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if err := rows.SealStagedGraph(ctx, target, at); err != nil {
-					t.Fatal(err)
-				}
-				begin = func() (*SelectedStorageRebuild[string, string], error) {
-					return graph.BeginSelectedGraphOnlyStorageRebuild(base, target, at)
+				if tc.detached {
+					projection, err := graph.PrepareSealedGraphOnlyDetachedProjection(ctx, rows, target, at)
+					if err != nil || projection == nil {
+						t.Fatalf("prepare sealed detached projection = %v/%v", projection, err)
+					}
+					if tc.elapsedVertex {
+						if projection.edge != nil || projection.candidate.edgeCausalBarriers == nil {
+							t.Fatal("detached TTL normalization must retain the applied D3 postimage")
+						}
+					} else if projection.edge == nil || projection.candidate.edgeCausalBarriers != nil ||
+						projection.candidate.edgeCausalIdentityCount != 2 {
+						t.Fatalf("detached candidate resident D3 = %v, identities = %d",
+							projection.candidate.edgeCausalBarriers, projection.candidate.edgeCausalIdentityCount)
+					}
+					begin = func() (*SelectedStorageRebuild[string, string], error) {
+						return projection.Begin(graph, target)
+					}
+				} else {
+					if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+						t.Fatal(err)
+					}
+					begin = func() (*SelectedStorageRebuild[string, string], error) {
+						return graph.BeginSelectedGraphOnlyStorageRebuild(base, target, at)
+					}
 				}
 			}
 			before := graph.vertices
+			edgeScratch := graph.storage.edgeFloorReplay
 			stage, err := begin()
 			if err != nil {
 				t.Fatal(err)
@@ -171,7 +215,8 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 				func(_, _ uint64, _ *tarp.Snapshot) error { return refused }, previous)
 			stage.Abort()
 			if view != nil || selected || !errors.Is(err, refused) || graph.vertices != before || graph.StorageError() != nil ||
-				!graph.storage.readsSettledEdgeBarrierPoints {
+				!graph.storage.readsSettledEdgeBarrierPoints || graph.storage.omitsSettledEdgeBarriers != tc.omitBarriers ||
+				tc.omitBarriers && graph.edgeCausalBarriers != nil {
 				t.Fatalf("refused selector altered projection: %v/%t/%v", view, selected, err)
 			}
 			stage, err = begin()
@@ -204,9 +249,10 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 			if vertex, found, err := rows.GetVertex(old.Snapshot, old.Generation, pair.Tail); err != nil || !found || vertex != original {
 				t.Fatalf("old pinned cut = %+v/%t/%v", vertex, found, err)
 			}
-			if tc.wrongWitness {
-				if !errors.Is(selectedErr, graphstore.ErrInvalidRow) || graph.StorageError() == nil || graph.vertices != before {
-					t.Fatalf("contradictory selected Edge witness did not fence before rebuilding: %v/%v", selectedErr, graph.StorageError())
+			if tc.wrongWitness || tc.replay && tc.omitBarriers && tc.legacyWitness {
+				if !errors.Is(selectedErr, graphstore.ErrInvalidRow) || graph.StorageError() == nil || graph.vertices != before ||
+					graph.storage.edgeFloorReplay != edgeScratch || graph.AppliedTombstoneWitnesses() != previous {
+					t.Fatalf("unproved selected Edge cut changed its predecessor: %v/%v", selectedErr, graph.StorageError())
 				}
 				return
 			}
@@ -215,7 +261,7 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 			}
 			_, _, resident, _ := graph.vertices.PeekResident(pair.Tail)
 			_, deadline, finite, cold := graph.vertices.PeekResident(pair.Head)
-			if resident != (tc.legacyWitness || tc.elapsedVertex) || !finite || !cold || !deadline.Equal(head.Expiration) ||
+			if resident != (tc.legacyWitness || tc.elapsedVertex || tc.detached) || !finite || !cold || !deadline.Equal(head.Expiration) ||
 				!graph.storage.omitsPermanentConnectedVertices || graph.VertexCount() != 2 || graph.EdgeCount() != 1 {
 				t.Fatalf("selected projection: permanent resident=%t finite=%t/%t/%v vertices=%d edges=%d",
 					resident, finite, cold, deadline, graph.VertexCount(), graph.EdgeCount())
@@ -233,13 +279,27 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 			if graph.storage.readsSettledEdgeBarrierPoints != wantPointReads {
 				t.Fatalf("selected D3 point election = %t, want %t", graph.storage.readsSettledEdgeBarrierPoints, wantPointReads)
 			}
-			if wantPointReads {
-				delete(graph.edgeCausalBarriers, EdgeKey[string]{Tail: barrierOnly.Tail, Head: barrierOnly.Head})
+			wantOmittedBarriers := tc.omitBarriers && wantPointReads
+			if graph.storage.omitsSettledEdgeBarriers != wantOmittedBarriers ||
+				tc.omitBarriers && (graph.edgeCausalBarriers == nil) != wantOmittedBarriers {
+				t.Fatalf("selected D3 ownership changed: omitted=%t map=%v", graph.storage.omitsSettledEdgeBarriers, graph.edgeCausalBarriers)
+			}
+			if wantPointReads || tc.omitBarriers {
+				key := EdgeKey[string]{Tail: barrierOnly.Tail, Head: barrierOnly.Head}
+				wantStamp := stamp
+				if tc.omitBarriers {
+					wantStamp = updated.HLC
+				} else {
+					delete(graph.edgeCausalBarriers, key)
+				}
 				graph.mu.Lock()
-				state := graph.edgeCausalStateLocked(barrierOnly.Tail, barrierOnly.Head)
+				state := graph.edgeCausalStateLocked(key.Tail, key.Head)
 				graph.mu.Unlock()
-				if state.unavailable || state.barrier != stamp {
-					t.Fatalf("replacement lost the certified D3 point: %+v", state)
+				if state.unavailable || state.barrier != wantStamp {
+					t.Fatalf("replacement lost the applied D3 point: %+v, want %v", state, wantStamp)
+				}
+				if floor, found, err := rows.GetFloor(old.Snapshot, old.Generation, barrierOnly); err != nil || !found || floor.HLC != stamp {
+					t.Fatalf("old pin lost its original D3: %+v/%t/%v", floor, found, err)
 				}
 			}
 			if tc.elapsedVertex {
@@ -265,14 +325,17 @@ func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.
 		elapsedVertex bool
 		wrongWitness  bool
 		cancelled     bool
+		omitBarriers  bool
 	}{
 		{name: "GraphOnly"},
 		{name: "DenseReceipt", receipt: true},
+		{name: "DenseReceiptOmitsBothEdgeFloors", receipt: true, omitBarriers: true},
 		{name: "SparseReceipt", receipt: true, sparse: true},
 		{name: "DefaultResidency", compatibility: true},
 		{name: "UnwitnessedLegacyCompletion", unwitnessed: true, compatibility: true},
 		{name: "RejectUnwitnessedOptIn", unwitnessed: true},
 		{name: "NormalizeElapsedEdgeD4", elapsedEdgeD4: true},
+		{name: "NormalizeElapsedEdgeD4WithD3", elapsedEdgeD4: true, omitBarriers: true},
 		{name: "NormalizeElapsedVertex", elapsedVertex: true},
 		{name: "RejectWrongEdgeWitness", receipt: true, wrongWitness: true},
 		{name: "CancelledSelectedCompletion", cancelled: true},
@@ -328,6 +391,9 @@ func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.
 			if optedIn {
 				mode |= restoreStorageOmitEdgeDeadlinesStartup
 			}
+			if tc.omitBarriers {
+				mode |= restoreStorageOmitEdgeBarriersStartup
+			}
 			if err := graph.restoreActiveStorage(ctx, rows, old, mode); err != nil {
 				t.Fatal(err)
 			}
@@ -365,6 +431,7 @@ func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.
 					putTestResetEdge(rows, w, gen, bucket, graphstore.Edge{HLC: later}, graphstore.Source{HLC: later, Weight: 3}),
 					rows.PutFloor(w, gen, bucketD4, bucketFloor),
 					rows.PutFloor(w, gen, isolatedD4, isolatedFloor),
+					rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: isolatedD4.Tail, Head: isolatedD4.Head}, graphstore.Floor{HLC: earlier}),
 					rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: "barrier", Head: "only"}, graphstore.Floor{HLC: earlier}),
 					rows.MarkSourceOrder(w, gen),
 					rows.MarkIncomingEdgeIndex(w, gen),
@@ -469,6 +536,16 @@ func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.
 				graph.storage.omitsSettledEdgeTombstoneDeadlines != wantOmitted {
 				t.Fatalf("selected policy=%t omission=%t, want %t/%t",
 					graph.storage.requestsSettledEdgeTombstoneDeadlineOmission, graph.storage.omitsSettledEdgeTombstoneDeadlines, optedIn, wantOmitted)
+			}
+			wantOmittedD3 := tc.omitBarriers && wantOmitted
+			if graph.storage.omitsSettledEdgeBarriers != wantOmittedD3 || (graph.edgeCausalBarriers == nil) != wantOmittedD3 {
+				t.Fatalf("selected D3 omission=%t map=%v, want omission=%t", graph.storage.omitsSettledEdgeBarriers, graph.edgeCausalBarriers, wantOmittedD3)
+			}
+			if wantOmittedD3 {
+				_, count := graph.CausalBarrierCounts()
+				if count != 2 || stage.candidate.edgeCausalBarriers != nil {
+					t.Fatalf("private selected D3 census=%d, map=%v", count, stage.candidate.edgeCausalBarriers)
+				}
 			}
 			heap := graph.edgeTombstoneDeadlines
 			if wantOmitted {

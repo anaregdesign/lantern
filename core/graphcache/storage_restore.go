@@ -58,9 +58,10 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 }
 
 // RestoreGraphOnlyStorageWithConnectedOmission serves certified permanent
-// connected Vertex primaries and settled Edge deadlines from durable rows.
+// connected Vertex primaries and settled Edge floors from durable rows.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	mode := restoreStorageSparseStartup | restoreStorageOmitFinite | restoreStorageOmitConnectedStartup
+	mode := restoreStorageSparseStartup | restoreStorageOmitFinite |
+		restoreStorageOmitConnectedStartup | restoreStorageOmitEdgeBarriersStartup
 	if view != nil && view.Revision != 0 {
 		ordered, err := rows.Recovery(view.Rows()).HasSourceOrder()
 		if err != nil {
@@ -103,7 +104,7 @@ const (
 	// Private startup certification. Serving readers still require migration.
 	restoreStorageOmitEdgeDeadlinesStartup
 	restoreStorageOmitConnectedStartup
-	// Private proof only until every serving D3 producer owns its preimage.
+	// Serving GraphOnly uses certified durable Edge barriers.
 	restoreStorageOmitEdgeBarriersStartup
 
 	restoreStorageDefault                 storageRestoreMode = 0
@@ -183,7 +184,7 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	now := c.applicationTime()
 	var err error
 	if connectedStartup {
-		err = c.restoreStorageRowsFromCut(ctx, recovery, now, mode, nil, view, false)
+		err = c.restoreStorageRowsFromCut(ctx, recovery, now, mode, nil, view, restoreEdgeFloorDeferral{})
 	} else {
 		err = c.restoreStorageLocked(ctx, recovery, now, mode)
 	}
@@ -202,7 +203,8 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	c.storage.omitsFiniteIsolatedVertices = mode.finite()
 	c.storage.omitsPermanentConnectedVertices = connectedStartup
 	// Native initialization must first prove that the revision-zero database
-	// contains no application rows. Elect deadline omission at certification.
+	// contains no application rows. Elect omission at certification.
+	c.storage.requestsSettledEdgeBarrierOmission = omitEdgeBarriers && (view.Revision == 0 || c.storage.startupEdgeFloors != nil)
 	c.storage.requestsSettledEdgeTombstoneDeadlineOmission = connectedStartup && view.Revision == 0
 	return nil
 }
@@ -313,6 +315,12 @@ func (c *GraphCache[S, T]) restoreStagedGraphOnlyStorage(ctx context.Context, ro
 }
 
 func (c *GraphCache[S, T]) restoreStagedStorage(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, restore func(graphstore.RecoveryRows[S, T]) error) error {
+	return c.restoreStagedStorageFromCut(ctx, rows, target, func(cut graphstore.GenerationRows) error {
+		return restore(rows.Recovery(cut))
+	})
+}
+
+func (c *GraphCache[S, T]) restoreStagedStorageFromCut(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, restore func(graphstore.GenerationRows) error) error {
 	if c.vertices.Count() != 0 || c.edges.count() != 0 || c.storage != nil {
 		return errors.New("graphcache: staged recovery requires an unbound empty cache")
 	}
@@ -330,7 +338,7 @@ func (c *GraphCache[S, T]) restoreStagedStorage(ctx context.Context, rows *graph
 		c.BeginSearchIndexRecovery()
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return restore(rows.Recovery(staged))
+		return restore(staged)
 	})
 }
 
@@ -351,14 +359,18 @@ func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery gr
 // clocks from this cut, then build descriptors and Search documents from
 // the same verified Vertex rows.
 func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode, indexDocument func(S, search.Document, time.Time) error) error {
-	return c.restoreStorageRowsFromCut(ctx, recovery, now, mode, indexDocument, nil, false)
+	return c.restoreStorageRowsFromCut(ctx, recovery, now, mode, indexDocument, nil, restoreEdgeFloorDeferral{})
 }
 
-// A verified selector can defer Edge D4 until the candidate knows whether
-// any rows needed normalization at this cut's application sample.
+// A verified selector may defer Edge floors until the candidate has
+// determined whether the selected rows need normalization.
+type restoreEdgeFloorDeferral struct {
+	barriers, deadlines bool
+}
+
 func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 	ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode,
-	indexDocument func(S, search.Document, time.Time) error, connectedCut *graphstore.ReadView, deferEdgeDeadlines bool,
+	indexDocument func(S, search.Document, time.Time) error, connectedCut *graphstore.ReadView, deferEdgeFloors restoreEdgeFloorDeferral,
 ) error {
 	c.storage.recoveryAt = now
 	c.storage.limitOmittedVertexPayload = mode&restoreStorageLimitOmittedPayload != 0
@@ -391,7 +403,8 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 	var unnormalizedHiddenD4 bool
 	for kind := graphstore.EdgeBarrier; kind <= graphstore.ContributionTombstone; kind++ {
 		if c.storage.startupEdgeFloors != nil && (kind == graphstore.EdgeBarrier || kind == graphstore.EdgeTombstone) ||
-			deferEdgeDeadlines && kind == graphstore.EdgeTombstone {
+			deferEdgeFloors.barriers && kind == graphstore.EdgeBarrier ||
+			deferEdgeFloors.deadlines && kind == graphstore.EdgeTombstone {
 			continue
 		}
 		for entry, err := range recovery.FloorsOfKind(ctx, kind) {

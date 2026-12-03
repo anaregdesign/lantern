@@ -82,6 +82,13 @@ func (r AppliedEdgeRemovals[S]) HasProtectedEndpointPreimage() bool {
 	return r.protectedEndpoints != nil
 }
 
+// ChangesEdgeMembership reports whether this accepted WAL writer changes the
+// selected header's presence at key.
+func (r AppliedEdgeRemovals[S]) ChangesEdgeMembership(key EdgeKey[S]) bool {
+	edit := r.causal[key]
+	return r.floorOwner != nil && edit.settled && edit.applied && edit.changesTopology()
+}
+
 func (r *AppliedEdgeRemovals[S]) record(key EdgeKey[S]) {
 	if r.byKey == nil {
 		r.byKey = make(map[EdgeKey[S]]struct{})

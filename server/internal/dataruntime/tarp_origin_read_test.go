@@ -610,6 +610,98 @@ func TestTarpResumeCursorCoversTheLocalPendingWAL(t *testing.T) {
 	}
 }
 
+func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testing.T) {
+	ctx := t.Context()
+	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph"))
+	runtime, replica, _ := newActivatedReceiptServiceWithConfig(t, config)
+	owner, disjoint := hlc.NodeID{0xc1}, hlc.NodeID{0xc2}
+	wall := runtime.clock.Now().WallNs
+	put := func(origin hlc.NodeID, seq uint64, tail, head string) *pb.Mutation {
+		return &pb.Mutation{Origin: origin[:], Seq: seq, Hlc: newHLC(wall+int64(seq), origin), Op: &pb.MutationOp{
+			Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{
+				Tail: tail, Head: head, Weight: float32(seq),
+			}}},
+		}}
+	}
+	first := put(owner, 1, "tail", "head")
+	if err := replica.ApplyMutation(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject ordinary Graph WAL")}
+	stage := runtime.tarp.stage
+	defer func() { runtime.tarp.stage = stage }()
+	refuse := func(m *pb.Mutation, previous originRow) {
+		t.Helper()
+		var admitted *tarpOriginWALAttempt
+		runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+			admitted = replica.replicationCutMu.admittedOrigin
+			if admitted == nil || admitted.prior.view == nil || !admitted.owns(m.Origin, m.Seq) || admitted.previous != previous {
+				t.Fatal("ordinary Graph WAL did not use the original admitted Origin point")
+			}
+			if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+				return err
+			}
+			return rejected
+		}
+		err := replica.ApplyMutation(ctx, m)
+		runtime.tarp.stage = stage
+		if !errors.Is(err, rejected) || admitted == nil || admitted.prior.view != nil || replica.replicationCutMu.admittedOrigin != nil {
+			t.Fatalf("ordinary Graph WAL refusal = %v, admitted cut not released", err)
+		}
+		pending := replica.pendingMutations[owner][m.Seq]
+		if pending == nil || !pending.applied || !pending.faulted || pending.receipt != nil ||
+			pending.originProof == nil || pending.originProof.err != nil || pending.originProof.previous != previous {
+			t.Fatalf("ordinary Graph WAL did not retain its exact applied owner: %+v", pending)
+		}
+	}
+	second := put(owner, 2, "tail", "head")
+	refuse(second, originRow{seq: 1, hlc: hlcFromProto(first.Hlc)})
+	if err := replica.ApplyMutation(ctx, put(disjoint, 1, "other-tail", "other-head")); err != nil {
+		t.Fatalf("disjoint peer advance: %v", err)
+	}
+	want := map[string]uint64{
+		hex.EncodeToString(owner[:]):    2,
+		hex.EncodeToString(disjoint[:]): 2,
+	}
+	check := func() {
+		t.Helper()
+		if got, err := replica.SubscribeResumeCursor(); err != nil || !maps.Equal(got, want) {
+			t.Fatalf("resume cursor = %v, %v, want %v", got, err, want)
+		}
+		if seq, err := replica.CommittedOriginSequence(ctx, disjoint); err != nil || seq != 1 {
+			t.Fatalf("disjoint committed Origin sequence = %d, %v", seq, err)
+		}
+	}
+	func() {
+		replica.replicationCutMu.Lock()
+		replica.origins.mu.Lock()
+		prior := replica.origins.m[disjoint]
+		delete(replica.origins.m, disjoint)
+		replica.origins.mu.Unlock()
+		replica.replicationCutMu.Unlock()
+		defer func() {
+			replica.replicationCutMu.Lock()
+			replica.origins.mu.Lock()
+			replica.origins.m[disjoint] = prior
+			replica.origins.mu.Unlock()
+			replica.replicationCutMu.Unlock()
+		}()
+		check()
+	}()
+	if err := replica.ApplyMutation(ctx, second); err != nil || replica.publicationFaultCount != 0 {
+		t.Fatalf("original Graph WAL repair = %v, pending faults = %d", err, replica.publicationFaultCount)
+	}
+	want[hex.EncodeToString(owner[:])] = 3
+	check()
+
+	third := put(owner, 3, "tail", "head")
+	refuse(third, originRow{seq: 2, hlc: hlcFromProto(second.Hlc)})
+	if err := runtime.GraphStore().Close(); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
 func TestReceiptBaselineOriginCutSeparatesDriftFromCorruption(t *testing.T) {
 	runtime, executor := openTarpReceiptTestRuntime(t, t.TempDir(), baselineRuntimeTestConfig(""), true)
 	ctx := t.Context()

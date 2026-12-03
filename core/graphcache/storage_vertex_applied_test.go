@@ -424,3 +424,111 @@ func testOmittedVertexReadsAndExactLocalStages(t *testing.T, finite bool) {
 		t.Fatalf("ineligible missing finite slot = %t/%v", found, err)
 	}
 }
+
+func TestCommittedEndpointIncidenceWithoutAdjacencyProjection(t *testing.T) {
+	ctx := t.Context()
+	graph, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, nil)
+	if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	// Remove only the compatibility projections. The original selected Edge
+	// still connects both endpoints and owns its physical topology.
+	graph.mu.Lock()
+	graph.removeEdgeBucketLocked("a", "b")
+	graph.vertices.Detach("a")
+	graph.vertices.Detach("b")
+	_, resident := graph.dict.lookup("a")
+	graph.mu.Unlock()
+	if resident {
+		t.Fatal("fixture retained the original endpoint reference")
+	}
+
+	item := EdgeItem[string]{Tail: "a", Head: "a", Weight: 3, ContribID: ContribID{1}, NoEndpointCreation: true}
+	stage, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{item}, hlc.Timestamp{WallNs: 2}, &WriteAdmission{RequireLiveEndpoints: true})
+	if err != nil || stage == nil {
+		t.Fatalf("protected Add with an unprojected incident Edge = %v/%v", stage, err)
+	}
+	t.Cleanup(stage.Abort)
+	if got := stage.Result(); !slices.Equal(got, EdgeAddOutcomes{{Accepted: true, Effective: 3}}) {
+		t.Fatalf("protected Add result = %v", got)
+	}
+	if _, _, present, _ := graph.vertices.PeekResident("a"); present {
+		t.Fatal("protected Add promoted an already connected Vertex")
+	}
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "a"}
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](key)}, SkipImplicitVertices: true}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+		return stage.StoreRows(ctx, rows, snap, writer, gen, keys)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph.StoragePublished(keys)
+	stage.Commit()
+	if _, present, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || present {
+		t.Fatalf("older pin observed Add = %t/%v", present, err)
+	}
+	if degree, err := rows.GetTopologyDegree(old.Snapshot, old.Generation, "a"); err != nil || degree != (graphstore.TopologyDegree{Out: 1}) {
+		t.Fatalf("older pin incidence = %+v/%v", degree, err)
+	}
+
+	preparePut := func() *VertexPutTransaction[string, string] {
+		t.Helper()
+		put, err := graph.BeginGraphOnlyVertexPut(ctx, []VertexItem[string, string]{{Key: "b", Value: "updated"}}, hlc.Timestamp{WallNs: 3}, false, nil)
+		if err != nil || put == nil {
+			t.Fatalf("Vertex Put with an unprojected incoming Edge = %v/%v", put, err)
+		}
+		t.Cleanup(put.Abort)
+		if got, found := put.stage.connectedBefore["b"]; !found || got.degree != (graphstore.TopologyDegree{In: 1}) {
+			t.Fatalf("Vertex Put did not retain the checked incoming degree: %+v/%t", got, found)
+		}
+		return put
+	}
+	vertexKeys := StorageKeys[string]{Vertices: []string{"b"}}
+	publishPut := func(put *VertexPutTransaction[string, string]) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+			return put.StoreRows(ctx, rows, snap, writer, gen, vertexKeys)
+		})
+	}
+
+	put := preparePut()
+	drift := graphstore.EdgeKey[string]{Tail: "b", Head: "b"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return rows.PutEdge(writer, gen, drift, graphstore.Edge{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishPut(put); !errors.Is(err, ErrStoredVertexWriterPreimage) {
+		t.Fatalf("Vertex Put selected after its endpoint degree changed: %v", err)
+	}
+	put.Abort()
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return rows.DeleteEdge(writer, gen, drift)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	put = preparePut()
+	if err := publishPut(put); err != nil {
+		t.Fatal(err)
+	}
+	put.StorageVerticesPublished(vertexKeys)
+	put.Commit()
+	if got, found, err := graph.ReadVertex("b"); err != nil || !found || got != "updated" {
+		t.Fatalf("new Vertex = %q/%t/%v", got, found, err)
+	}
+	if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, "b"); err != nil || !found || got.Value != "" {
+		t.Fatalf("older pin Vertex = %+v/%t/%v", got, found, err)
+	}
+}

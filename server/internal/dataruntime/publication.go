@@ -593,7 +593,7 @@ func (s *Executor) markGraphWALPublicationFault(pending *pendingMutation, walErr
 		if errors.As(walErr, &definite) {
 			m := pending.mutation
 			if admitted := s.replicationCutMu.admittedOrigin; admitted.owns(m.GetOrigin(), m.GetSeq()) {
-				pending.originProof = &pendingOriginProof{previous: admitted.previous}
+				pending.originProof = &pendingOriginProof{previous: admitted.previous, admitted: true}
 			} else {
 				pending.originProof = s.provePendingOrigin(context.Background(), m)
 			}

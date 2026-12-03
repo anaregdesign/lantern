@@ -405,6 +405,14 @@ func (c *GraphCache[S, T]) matchesSnapshotAddBucket(ctx context.Context, rows *g
 }
 
 func (c *GraphCache[S, T]) matchesStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) (bool, error) {
+	recovery := rows.Recovery(view.Rows())
+	ordered, err := recovery.HasSourceOrder()
+	if err != nil {
+		return false, err
+	}
+	if ordered {
+		return c.matchesOrderedStorageEdges(ctx, rows, view, recovery)
+	}
 	var edges int
 	var scratch []graphstore.SourceEntry
 	for row, err := range rows.EdgeBuckets(ctx, view.Snapshot, view.Generation, "") {
@@ -418,6 +426,75 @@ func (c *GraphCache[S, T]) matchesStorageEdges(ctx context.Context, rows *graphs
 		edges++
 	}
 	return edges == c.edges.count(), nil
+}
+
+// Snapshot repair can compare a warm replayed bucket, but the normal settled
+// portion is covered by the checked Source stream without collecting payloads.
+func (c *GraphCache[S, T]) matchesOrderedStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
+	recovery graphstore.RecoveryRows[S, T],
+) (bool, error) {
+	var edges int
+	for row, err := range recovery.Edges(ctx, time.Time{}) {
+		if err != nil {
+			return false, err
+		}
+		bucket := c.edges.bucket(row.Key.Tail, row.Key.Head)
+		if bucket == nil {
+			return false, nil
+		}
+		matched, err := matchesOrderedStorageWeight(ctx, rows, view, bucket, row)
+		if err != nil || !matched {
+			return false, err
+		}
+		edges++
+	}
+	return edges == c.edges.count(), nil
+}
+
+func matchesOrderedStorageWeight[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
+	w *weight, row graphstore.EdgeRecoverySummary[S],
+) (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.lastHLC != row.Edge.HLC || w.lastOrdinal != row.Edge.LastOrdinal {
+		return false, nil
+	}
+	if w.cold {
+		if w.fold.Count != row.Retained.Count || !w.storedSummaryInvalid && !matchesStoredSummary(w.fold, row.Retained) {
+			return false, nil
+		}
+		for id, pending := range w.changes {
+			if pending.deleted {
+				return false, nil
+			}
+			stored, found, err := rows.GetSource(view.Snapshot, view.Generation, row.Key, id)
+			if err != nil || !found || !stored.Equal(pending.source) {
+				return false, err
+			}
+		}
+		return true, ctx.Err()
+	}
+	if len(w.values) != row.Retained.Count {
+		return false, nil
+	}
+	// A partially replayed warm bucket owns its values. Verify each original
+	// physical identity and reject duplicate entries even when their bytes match.
+	seen := make(map[graphstore.SourceID]struct{}, len(w.values))
+	for _, value := range w.values {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		entry := value.sourceEntry()
+		if _, duplicate := seen[entry.ID]; duplicate {
+			return false, nil
+		}
+		seen[entry.ID] = struct{}{}
+		stored, found, err := rows.GetSource(view.Snapshot, view.Generation, row.Key, entry.ID)
+		if err != nil || !found || !stored.Equal(entry.Source) {
+			return false, err
+		}
+	}
+	return true, ctx.Err()
 }
 
 func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K], scratch *[]graphstore.SourceEntry) bool {

@@ -159,7 +159,7 @@ func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *gra
 			if live, known := checked[key]; known {
 				return live, nil
 			}
-			proof, err := c.readStoredLogicalEndpointLocked(view, key, now, false)
+			proof, err := c.readStoredLogicalEndpointLocked(ctx, view, key, now, false, endpointIncidenceApplied)
 			if err != nil {
 				return false, err
 			}

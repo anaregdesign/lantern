@@ -21,6 +21,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -3560,13 +3561,13 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit, mixed bool
 		s.replicationCutMu.Lock()
 		defer s.replicationCutMu.Unlock()
 		delete(s.pendingGraphOwners, owner)
-		if !s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool { return op == retained.walOp }) {
-			t.Fatal("missing indexed proof lost the conservative overlap guard")
-		}
-		s.pendingGraphOwners[owner] = retained
 		s.origins.mu.Lock()
 		s.origins.m[owner] = originRow{seq: ^uint64(0), hlc: hlcFromProto(reset.GetHlc())}
 		s.origins.mu.Unlock()
+		if !s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool { return op == retained.walOp }) {
+			t.Fatal("the native pending queue lost an applied overlap without the index and tracker")
+		}
+		s.pendingGraphOwners[owner] = retained
 	}()
 	if err := s.ApplyMutation(ctx, overlap); connect.CodeOf(err) != connect.CodeUnavailable || rt.graph.StorageError() != nil {
 		t.Fatalf("overlapping Add should wait without a storage fault: %v (storage %v)", err, rt.graph.StorageError())
@@ -3904,5 +3905,87 @@ func TestSparseGraphFirstProtectedAddRefusalAndOriginalRepair(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestGraphOnlyPendingFloorFreeDeleteQualifiesOrdinaryAddEndpoints(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
+	if _, err := executor.Public().PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: "tail", Head: "keep", Weight: 1},
+		{Tail: "tail", Head: "remove", Weight: 2},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
+	executor.WithTombstoneTTL(0)
+	wall := runtime.clock.Now().WallNs
+	deleteOrigin, addOrigin := hlc.NodeID{21}, hlc.NodeID{22}
+	deletion := &pb.Mutation{
+		Origin: deleteOrigin[:], Seq: 1, Hlc: newHLC(wall+1, deleteOrigin), NamespaceFormat: keyspace.Version,
+		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdge{DeleteEdge: &pb.DeleteEdgeRequest{Tail: "data:tail", Head: "data:remove"}}},
+	}
+	id := graphcache.ContribID{7}
+	insertion := &pb.Mutation{
+		Origin: addOrigin[:], Seq: 1, Hlc: newHLC(wall+2, addOrigin), NamespaceFormat: keyspace.Version,
+		Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: "data:tail", Head: "data:new", Weight: 3}, ContribId: id[:],
+		}}},
+	}
+	original := runtime.tarp.stage
+	refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject original WAL")}
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		if err := original(ctx, gen, snap, w, keys, writer); err != nil {
+			return err
+		}
+		return refused
+	}
+	t.Cleanup(func() { runtime.tarp.stage = original })
+	if err := executor.ApplyMutation(ctx, deletion); !errors.Is(err, refused) || executor.LocalSeq(deleteOrigin) != 0 {
+		t.Fatalf("floor-free Delete was not retained for repair: %v", err)
+	}
+	if err := executor.ApplyMutation(ctx, insertion); !errors.Is(err, refused) || executor.LocalSeq(addOrigin) != 0 {
+		t.Fatalf("ordinary Add did not admit its shared omitted endpoint: %v", err)
+	}
+	retained := executor.pendingMutations[addOrigin][1]
+	if retained == nil {
+		t.Fatal("the refused Add has no original WAL to repair")
+	}
+	add, ok := retained.walOp.(*graphAddEffectEnvelope)
+	inserted := graphcache.EdgeKey[string]{Tail: "data:tail", Head: "data:new"}
+	if !ok || !retained.applied || add.ownedRows != nil || !add.addStorage.Floors.ChangesEdgeMembership(inserted) {
+		t.Fatalf("the original ordinary Add did not own the new header: %+v", retained)
+	}
+	runtime.tarp.stage = original
+	executor.WithTombstoneTTL(time.Hour)
+	local := runtime.NodeID()
+	before := executor.LocalSeq(local)
+	if res, err := executor.Public().DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{
+		Tail: "tail", Head: "new", ContribId: id[:],
+	}); res != nil || connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, errPendingGraphFirstEdgeRepair) ||
+		executor.LocalSeq(local) != before || executor.LocalSeq(addOrigin) != 0 || executor.publicationFaultCount != 2 {
+		t.Fatalf("point Delete crossed the unpublished header: %v/%v", res, err)
+	}
+	executor.WithTombstoneTTL(0)
+	if err := executor.ApplyMutation(ctx, insertion); err != nil || executor.LocalSeq(addOrigin) != 1 || executor.LocalSeq(deleteOrigin) != 0 {
+		t.Fatalf("original Add could not repair independently: %v", err)
+	}
+	if err := executor.ApplyMutation(ctx, deletion); err != nil || executor.LocalSeq(deleteOrigin) != 1 || executor.publicationFaultCount != 0 {
+		t.Fatalf("original floor-free Delete could not repair independently: %v", err)
+	}
+	for _, item := range []struct {
+		head   string
+		weight float32
+	}{{head: "new", weight: 3}, {head: "keep", weight: 1}} {
+		got, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: item.head})
+		if err != nil || got.GetEdge().GetWeight() != item.weight {
+			t.Fatalf("repaired Edge to %q = %v/%v", item.head, got, err)
+		}
+	}
+	if _, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "remove"}); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("deleted Edge still visible after repair: %v", err)
 	}
 }

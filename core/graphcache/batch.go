@@ -1268,8 +1268,11 @@ type EdgeAddStorageEffects[S comparable] struct {
 
 // AddEdgesCapturingStorageEffects applies an ordinary graph-first Add and
 // gives its WAL writer the original Edge floor and endpoint evidence.
+// After selecting a certified write, the publisher acknowledges that scope
+// with StorageEdgeWritePublished using the writer's before and after witnesses.
 func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (EdgeAddOutcomes, EdgeAddStorageEffects[S], error) {
 	effects := EdgeAddStorageEffects[S]{Floors: EdgeAppendsPreservingCausalFloors[S]()}
+	effects.Floors.floorOwner = &edgeFloorPublication{}
 	if len(items) == 0 {
 		return nil, effects, nil
 	}

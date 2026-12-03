@@ -37,6 +37,7 @@ type snapshotProjectionSelection struct {
 	activeGeneration, stagedGeneration uint64
 	method                             snapshotProjectionMethod
 	candidate                          *graphcache.GraphCache[string, *pb.Vertex]
+	sealedDetached                     *graphcache.GraphOnlyDetachedProjection[string, *pb.Vertex]
 	rebuildAt                          time.Time
 	replayVertices                     *graphcache.GraphOnlyReplayVertexProjection[string, *pb.Vertex]
 	coldBase                           *graphcache.ColdVertexSnapshotBase
@@ -134,6 +135,13 @@ func (p snapshotProjectionSelection) begin(ctx context.Context, runtime *Serving
 	var err error
 	switch p.method {
 	case snapshotProjectionDetached:
+		if p.sealedDetached != nil {
+			if runtime.ReceiptsEnabled() {
+				return nil, graphstore.ErrGenerationChanged
+			}
+			projection, err := p.sealedDetached.Begin(runtime.graph, p.target)
+			return prepareSnapshotSelectedRebuild(projection, err)
+		}
 		if !runtime.ReceiptsEnabled() || p.candidate.StorageBoundTo(p.target.Database()) {
 			stage, err = runtime.graph.BeginRestoredStorageGenerationInstall(p.candidate, p.target)
 		} else {

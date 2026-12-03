@@ -1391,8 +1391,9 @@ func TestOnlineStorageStructuralExpiryYieldsWithinOneTail(t *testing.T) {
 }
 
 func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
-	for _, route := range []string{"primary", "structural", "startup"} {
+	for _, route := range []string{"primary", "structural", "startup", "owned primary with durable D3 and D4"} {
 		t.Run(route, func(t *testing.T) {
+			durableFloors := route == "owned primary with durable D3 and D4"
 			for _, test := range []struct {
 				name             string
 				header, barrier  int64
@@ -1430,6 +1431,9 @@ func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 					var tombstone graphstore.Floor
 					if test.tombstone {
 						tombstone = graphstore.Floor{HLC: stamp(3), Expiration: expires.Add(time.Hour)}
+						if durableFloors {
+							tombstone.Expiration = expires
+						}
 					}
 					update := func(f func(uint64, graphstore.Writer) error) {
 						t.Helper()
@@ -1470,7 +1474,11 @@ func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 					if route == "startup" {
 						graph.applicationClock = func() time.Time { return expires }
 					}
-					if err := graph.RestoreGraphOnlyStorageForServing(ctx, rows, old); err != nil {
+					restore := graph.RestoreGraphOnlyStorageForServing
+					if durableFloors {
+						restore = graph.RestoreGraphOnlyStorageWithConnectedOmission
+					}
+					if err := restore(ctx, rows, old); err != nil {
 						t.Fatal(err)
 					}
 					if route != "startup" {
@@ -1480,8 +1488,15 @@ func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 						if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 							t.Fatal(err)
 						}
-						graph.edgeCausalBarriers = nil
-						graph.edgeTombstoneDeadlines = indexedCausalDeadlineHeap[EdgeKey[string], hlc.Timestamp]{}
+						if durableFloors {
+							if !graph.storage.omitsSettledEdgeBarriers || !graph.storage.omitsSettledEdgeTombstoneDeadlines ||
+								graph.edgeCausalBarriers != nil || graph.edgeTombstoneDeadlines.entries != nil {
+								t.Fatal("owned maintenance did not start on the durable Edge floor cut")
+							}
+						} else {
+							graph.edgeCausalBarriers = nil
+							graph.edgeTombstoneDeadlines = indexedCausalDeadlineHeap[EdgeKey[string], hlc.Timestamp]{}
+						}
 					}
 					if test.drift {
 						update(func(gen uint64, w graphstore.Writer) error {
@@ -1490,8 +1505,25 @@ func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 					}
 					if route == "startup" {
 						err = graph.CompleteStorageRecovery(ctx)
+					} else if durableFloors {
+						for {
+							var turn onlineStorageGCResult
+							turn, err = graph.reclaimOnlineStorageTurn(ctx, storageMaintenance{
+								run: func(commit func() error) error { return commit() }, ownsSettledGraph: true,
+							}, expires, onlineExpiryTurnPages)
+							if err != nil || !turn.more {
+								break
+							}
+						}
 					} else {
 						_, _, _, err = graph.reclaimOnlineStorage(ctx, func(commit func() error) error { return commit() }, expires)
+					}
+					retained := tombstone
+					if durableFloors && !test.drift {
+						retained = graphstore.Floor{}
+						if graph.edgeCausalBarriers != nil || graph.edgeTombstoneDeadlines.entries != nil {
+							t.Fatal("owned expiry materialized settled Edge floors")
+						}
 					}
 					if test.drift {
 						if !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) {
@@ -1505,20 +1537,20 @@ func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 							t.Fatal("the retired Edge remains in the applied graph")
 						}
 						wantEntries := 1
-						if test.wantBarrier == 0 && !test.tombstone {
+						if test.wantBarrier == 0 && retained.HLC == (hlc.Timestamp{}) {
 							wantEntries = 0
 						}
 						if stats := graph.CausalMetadataStats(); stats.EdgeEntries != wantEntries ||
-							!stats.OldestEdgeRetentionDeadline.Equal(tombstone.Expiration) {
+							!stats.OldestEdgeRetentionDeadline.Equal(retained.Expiration) {
 							t.Fatalf("causal union after retirement = %+v", stats)
 						}
 					}
-					check := func(view *graphstore.ReadView, present bool, barrier int64) error {
+					check := func(view *graphstore.ReadView, present bool, barrier int64, deadline graphstore.Floor) error {
 						t.Helper()
 						got, err := readStoredEdgeCausalPreimage(ctx, rows, view, key)
 						want := edgeCausalPreimage{
 							present: present, barrier: stamp(barrier),
-							tombstone: tombstoneEntry{ts: tombstone.HLC, expiration: tombstone.Expiration},
+							tombstone: tombstoneEntry{ts: deadline.HLC, expiration: deadline.Expiration},
 						}
 						if present {
 							want.header = header
@@ -1528,7 +1560,7 @@ func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 						}
 						return nil
 					}
-					if err := check(old, true, test.barrier); err != nil {
+					if err := check(old, true, test.barrier, tombstone); err != nil {
 						t.Fatal(err)
 					}
 					before, present, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{})
@@ -1543,9 +1575,9 @@ func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 									t.Fatalf("rejected structural writer removed its Source: %+v/%t/%v", got, present, err)
 								}
 							}
-							return check(view, true, 9)
+							return check(view, true, 9, tombstone)
 						}
-						return check(view, false, test.wantBarrier)
+						return check(view, false, test.wantBarrier, retained)
 					}); err != nil {
 						t.Fatal(err)
 					}

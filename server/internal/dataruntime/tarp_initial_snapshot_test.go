@@ -1071,6 +1071,238 @@ func TestTarpInitialGraphSnapshotPublishesColdCutAndReopens(t *testing.T) {
 	}
 }
 
+func openDurableD3SnapshotTestRuntime(t *testing.T, dir string, node byte) *ServingRuntime {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, dir, hlc.NodeID{node})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+	graph.RetainDanglingEdgeHistory()
+	graphcache.EnableStorageKeyPrefixIndex(graph)
+	stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	runtime, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	return runtime
+}
+
+func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
+	ctx := t.Context()
+	donor, receiver := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1), openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+	sender := donor.Executor().WithTombstoneTTL(time.Hour)
+	if _, err := sender.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: "tail", Value: &pb.Vertex_String_{String_: "tail"}},
+		{Key: "head", Value: &pb.Vertex_String_{String_: "head"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	pair := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+	expired := &pb.Edge{Tail: "tail", Head: "head", Weight: 1, Expiration: timestamppb.New(time.Now().Add(-time.Minute))}
+	if got, err := sender.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: expired}); err != nil || got.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
+		t.Fatalf("donor Edge D3 = %v/%v", got, err)
+	}
+	frames := new(snapshotFrameSink)
+	if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+	}, frames); err != nil {
+		t.Fatal(err)
+	}
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old, err := receiver.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	probe := &initialSnapshotTargetProbe{Executor: receiver.Executor()}
+	installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver.Executor(), receiver.graph, probe,
+		replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+	result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: frames.frames})
+	if err != nil || !probe.installed || result.Graph.EdgeCausalBarriers != 1 {
+		t.Fatalf("direct namespaced Snapshot = %+v/%v installed=%t", result, err, probe.installed)
+	}
+	if _, err := receiver.graph.SnapshotCausalBarriersContext(ctx); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
+		t.Fatalf("selected Edge D3 lost durable ownership: %v", err)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if floor, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || floor != (graphstore.EdgeCausalFloors{}) {
+		t.Fatalf("old pinned cut changed its Edge floors: %+v/%v", floor, err)
+	}
+	first, err := receiver.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = first.Close() }()
+	if floor, err := rows.ReadEdgeCausalFloors(ctx, first.Rows(), pair); err != nil || floor.Barrier.NodeID != donor.NodeID() {
+		t.Fatalf("selected Edge floor = %+v/%v", floor, err)
+	}
+
+	expired.Tail, expired.Head = expired.Head, expired.Tail
+	if got, err := sender.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: expired}); err != nil || got.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
+		t.Fatalf("second donor Edge D3 = %v/%v", got, err)
+	}
+	frames = new(snapshotFrameSink)
+	if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+	}, frames); err != nil {
+		t.Fatal(err)
+	}
+	var vertices []int
+	for index, frame := range frames.frames {
+		if frame.GetVertex() != nil {
+			vertices = append(vertices, index)
+		}
+	}
+	if len(vertices) != 2 {
+		t.Fatalf("Snapshot should have two Vertex frames, found %d", len(vertices))
+	}
+	// The legacy receiver accepts an unordered Vertex body via live replay.
+	i, j := vertices[0], vertices[1]
+	frames.frames[i], frames.frames[j] = frames.frames[j], frames.frames[i]
+	probe.installed = false
+	result, err = installer.Install(ctx, &initialSnapshotTestStream{frames: frames.frames})
+	if err != nil || probe.installed || result.Graph.EdgeCausalBarriers != 2 {
+		t.Fatalf("unordered Snapshot = %+v/%v direct=%t", result, err, probe.installed)
+	}
+	if _, err := receiver.graph.SnapshotCausalBarriersContext(ctx); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
+		t.Fatalf("replayed Edge D3 lost durable ownership: %v", err)
+	}
+	reversed := graphstore.EdgeKey[string]{Tail: pair.Head, Head: pair.Tail}
+	if floor, err := rows.ReadEdgeCausalFloors(ctx, first.Rows(), reversed); err != nil || floor != (graphstore.EdgeCausalFloors{}) {
+		t.Fatalf("replay changed the first selector's pinned Edge floors: %+v/%v", floor, err)
+	}
+	if err := receiver.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		floor, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), reversed)
+		if err != nil || floor.Barrier.NodeID != donor.NodeID() {
+			t.Fatalf("replayed Edge floor = %+v/%v", floor, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTarpNamespacedGraphOnlySnapshotRecertifiesNormalizedSeed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+		receiver, db := runtime.Executor().WithTombstoneTTL(time.Hour), runtime.GraphStore()
+		deadline := time.Now().Add(time.Minute)
+		if _, err := receiver.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: "expires", Value: &pb.Vertex_String_{String_: "original"}, Expiration: timestamppb.New(deadline),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := diskRows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sourceID := hlc.NodeID{1}
+		cutoff := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: sourceID}
+		header := &pb.SnapshotHeader{
+			NamespaceFormat:    keyspace.Version,
+			CutoffSeqPerOrigin: map[string]uint64{hex.EncodeToString(sourceID[:]): 1},
+			CutoffHlc:          prototime.EncodeHLC(cutoff),
+		}
+		initial := &initialTarpGraphSnapshot{
+			rows: rows, header: header, seededMerge: true, edgeSourceDeadline: deadline,
+		}
+		if err := initial.certifyColdBase(ctx, db, runtime.graph); err != nil || initial.coldBase == nil {
+			t.Fatalf("preliminary cold certificate = %v/%v", initial.coldBase, err)
+		}
+		advanceSnapshotTestServiceRevision(t, db)
+		old, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = old.Close() }()
+		if initial.coldBase.Matches(old) {
+			t.Fatal("the preliminary certificate must be stale before the reservation")
+		}
+		key := "data:expires"
+		original, found, err := rows.GetVertex(old.Snapshot, old.Generation, key)
+		if err != nil || !found || !original.Expiration.Equal(deadline) {
+			t.Fatalf("original finite Vertex = %+v/%t/%v", original, found, err)
+		}
+
+		time.Sleep(time.Until(deadline))
+		finish, err := receiver.beginSnapshotInstallChecked(ctx, func() error { return nil }, initial)
+		if err != nil || initial.vertexMerge == nil {
+			t.Fatalf("reserve normalized seeded Snapshot: %v", err)
+		}
+		defer func() { _ = finish(false) }()
+		defer initial.target.Abort()
+		defer func() { _ = initial.vertexMerge.Close() }()
+		if err := initial.vertexMerge.Seed(runtime.graph); err != nil {
+			t.Fatal(err)
+		}
+		if err := initial.vertexMerge.Vertex(graphcache.SnapshotVertex[string, *pb.Vertex]{
+			Key: "data:imported", Value: &pb.Vertex{Key: "data:imported"}, HLC: cutoff,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pair := graphcache.EdgeKey[string]{Tail: "data:expires", Head: "data:imported"}
+		if err := initial.vertexMerge.Edge(pair, true, func(emit func(graphcache.SnapshotContribution) error) error {
+			return emit(graphcache.SnapshotContribution{HLC: cutoff, Expiration: deadline, Weight: 1})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := initial.vertexMerge.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		if err := receiver.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), cutoff); err != nil {
+			t.Fatal(err)
+		}
+		if err := finish(true); err != nil {
+			t.Fatal(err)
+		}
+		if initial.graph != nil || !initial.coldBase.Matches(old) ||
+			receiver.LocalSeq(sourceID) != 1 || receiver.SnapshotRepairRequired() {
+			t.Fatalf("normalized native seed did not use the selected cut: detached=%t seq=%d", initial.graph != nil, receiver.LocalSeq(sourceID))
+		}
+		if _, err := runtime.graph.SnapshotCausalBarriersContext(ctx); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
+			t.Fatalf("normalized selected Edge D3 lost durable ownership: %v", err)
+		}
+		barrier := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key}
+		edge := graphstore.EdgeKey[string](pair)
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil || found {
+				t.Fatalf("expired seed Vertex survived selection: %t/%v", found, err)
+			}
+			if floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, barrier); err != nil || !found || floor.HLC != original.HLC {
+				t.Fatalf("normalized Vertex barrier = %+v/%t/%v", floor, found, err)
+			}
+			if floor, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), edge); err != nil || floor.Barrier != cutoff {
+				t.Fatalf("normalized Edge barrier = %+v/%v", floor, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !found || !proto.Equal(got.Value, original.Value) || !got.Expiration.Equal(deadline) {
+			t.Fatalf("old pin changed during normalization: %+v/%t/%v", got, found, err)
+		}
+		if prior, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), edge); err != nil || prior != (graphstore.EdgeCausalFloors{}) {
+			t.Fatalf("old pinned Edge cut changed: %+v/%v", prior, err)
+		}
+	})
+}
+
 func TestTarpInitialGraphSnapshotRetriesAfterRejectedSelection(t *testing.T) {
 	ctx := t.Context()
 	local, remote := hlc.NodeID{1}, hlc.NodeID{2}
@@ -1589,6 +1821,11 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, true, "")
 		})
 	})
+	t.Run("ElapsedOwnerKeepsDurableEdgeD3", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, true, "durable-d3")
+		})
+	})
 	t.Run("FiniteEndpointUsesDetachedRestore", func(t *testing.T) {
 		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "finite-endpoint")
 	})
@@ -1628,11 +1865,15 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	permanent := batch == "permanent" || walOnly
 	liveThenExpire := batch == "finite-live"
 	finiteEndpoint := batch == "finite-endpoint"
+	durableD3 := batch == "durable-d3"
 	wantReuse := !sameBucket && !multiBucket && !walOnly && !elapsed && !finiteEndpoint
 	receiverNode, sourceNode, seedOrigin := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
 	ownerOrigin, otherOrigin := hlc.NodeID{4}, hlc.NodeID{5}
 	open := func(dir string, node hlc.NodeID) *ServingRuntime {
 		t.Helper()
+		if durableD3 {
+			return openDurableD3SnapshotTestRuntime(t, dir, node[0])
+		}
 		g := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
 		rt, err := OpenGraphDatabase(ctx, dir, node, g, mutationlog.Options{Capacity: 16}, keyspace.Version)
 		if err != nil {
@@ -1700,6 +1941,16 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	}
 	if walOnly {
 		seeds = append(seeds, add(walKey, seedOrigin, 4, stamp+4, walContribution, 5))
+	}
+	floorKey := graphstore.EdgeKey[string]{Tail: otherKey.Head, Head: key.Tail}
+	floorOrigin := hlc.NodeID{8}
+	if durableD3 {
+		seeds = append(seeds, &pb.Mutation{
+			NamespaceFormat: keyspace.Version, Origin: floorOrigin[:], Seq: 1, Hlc: newHLC(stamp+2, floorOrigin),
+			Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{
+				Tail: floorKey.Tail, Head: floorKey.Head, Weight: 1, Expiration: timestamppb.New(time.Now().Add(-time.Minute)),
+			}}}},
+		})
 	}
 	for _, s := range targets {
 		for _, m := range seeds {
@@ -2055,7 +2306,11 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		}
 		if edit == nil {
 			eligible, reuse, rebuild, err := initial.projectionEvidence(ctx)
-			if err != nil || !eligible || reuse.OwnerCount() != 2 || rebuild {
+			wantOwners := 0
+			if wantReuse {
+				wantOwners = 2
+			}
+			if err != nil || eligible != wantReuse || reuse.OwnerCount() != wantOwners || rebuild {
 				t.Fatalf("final authority fixture did not stage both owners: compare=%t owners=%d rebuild=%t err=%v", eligible, reuse.OwnerCount(), rebuild, err)
 			}
 		} else {
@@ -2076,12 +2331,15 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			if !errors.Is(err, revoked) {
 				t.Fatalf("multi-owner final authority refusal = %v", err)
 			}
+			if durableD3 && initial.sealedDetached == nil {
+				t.Fatal("the final authority check did not exercise sealed detached restore")
+			}
 		} else if connect.CodeOf(err) != connect.CodeFailedPrecondition {
 			t.Fatalf("changed staged Source proof selected = %v", err)
 		}
 		checkOld(true)
 	}
-	if wantReuse {
+	if wantReuse || durableD3 {
 		rejectStaged(nil)
 	}
 	if elapsed {
@@ -2109,11 +2367,36 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 
 	var events bytes.Buffer
 	receiver.logger = slog.New(slog.NewTextHandler(&events, nil))
+	assertDurableD3 := func(runtime *ServingRuntime) {
+		t.Helper()
+		if _, err := runtime.graph.SnapshotCausalBarriersContext(ctx); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
+			t.Fatalf("Edge D3 lost durable ownership: %v", err)
+		}
+		if _, count := runtime.graph.CausalBarrierCounts(); count != 1 {
+			t.Fatalf("Edge D3 census = %d", count)
+		}
+	}
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
 		t.Fatalf("exact same-runtime Snapshot retry = %t/%v", probe.installed, err)
 	}
 	if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", wantReuse)) {
 		t.Fatalf("descriptor reuse = %t wanted, events: %s", wantReuse, &events)
+	}
+	if durableD3 {
+		assertDurableD3(target)
+		beforeFloor, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), floorKey)
+		if err != nil || beforeFloor.Barrier.NodeID != floorOrigin {
+			t.Fatalf("old pinned Edge floor = %+v/%v", beforeFloor, err)
+		}
+		if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			floor, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), floorKey)
+			if err != nil || floor != beforeFloor {
+				t.Fatalf("selected Edge floor = %+v/%v, old = %+v", floor, err, beforeFloor)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if walOnly && receiver.LocalSeq(walOrigin) != 1 {
 		t.Fatal("detached selection did not acknowledge the additional WAL-only owner")
@@ -2190,6 +2473,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		t.Fatal(err)
 	}
 	target = open(dir, receiverNode)
+	if durableD3 {
+		assertDurableD3(target)
+	}
 	if walOnly && target.Executor().LocalSeq(walOrigin) != 1 {
 		t.Fatal("reopen lost the additional WAL-only owner cutoff")
 	}

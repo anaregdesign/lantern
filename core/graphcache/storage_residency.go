@@ -32,9 +32,11 @@ type storageResidency[S comparable, T any] struct {
 	contributionD4              atomic.Pointer[graphstore.ContributionTombstoneWitness]
 	edgeFloors                  atomic.Pointer[appliedEdgeFloorCut]
 	edgeDeadlineMu              sync.Mutex
-	pendingEdgeDeadlines        map[EdgeKey[S]]edgeCausalOverlay    // edgeDeadlineMu
-	pendingEdgeFloors           map[EdgeKey[S]]pendingEdgeFloorEdit // graph mu
-	pendingContributionDeletes  map[EdgeKey[S]]int                  // graph mu
+	pendingEdgeDeadlines        map[EdgeKey[S]]edgeCausalOverlay         // edgeDeadlineMu
+	pendingEdgeFloors           map[EdgeKey[S]]pendingEdgeFloorEdit      // graph mu
+	pendingEdgeTopology         pendingEdgeTopology[S]                   // graph mu
+	pendingExistingEdgeAppends  map[EdgeKey[S]]pendingExistingEdgeAppend // graph mu
+	pendingContributionDeletes  map[EdgeKey[S]]int                       // graph mu
 	pendingContributionWriters  map[*AppliedContributionDeletes[S, T]]struct{}
 	contributionEdgeRetirements map[EdgeKey[S]]contributionEdgeRetirement // graph mu
 	pendingProtectedIncidence   pendingProtectedEdgeIncidence[S]
@@ -47,11 +49,10 @@ type storageResidency[S comparable, T any] struct {
 	requestsSettledEdgeTombstoneDeadlineOmission bool
 	omitsSettledEdgeTombstoneDeadlines           bool
 
-	// Graph lock. Private election for D3 point reads; the compatibility
-	// projection still owns replay and whole-graph consumers.
-	readsSettledEdgeBarrierPoints bool
-	// A private startup has certified D3 without its compatibility map.
-	omitsSettledEdgeBarriers bool
+	// Graph lock. Only a qualifying cut owns settled D3 without a map.
+	requestsSettledEdgeBarrierOmission bool
+	readsSettledEdgeBarrierPoints      bool
+	omitsSettledEdgeBarriers           bool
 
 	// Borrows the exact private restoration cut until the row walk returns.
 	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]
@@ -333,6 +334,10 @@ func (c *GraphCache[S, T]) EquivalentStorageGenerationPublished() {
 }
 
 func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
+	if len(c.storage.pendingEdgeTopology.edits) != 0 || len(c.storage.pendingExistingEdgeAppends) != 0 {
+		_ = c.storage.fence(fmt.Errorf("%w: graph selection left a pending Edge topology owner", graphstore.ErrGenerationChanged))
+		return
+	}
 	if len(c.storage.pendingEdgeFloors) != 0 || len(c.storage.pendingContributionDeletes) != 0 {
 		_ = c.storage.fence(fmt.Errorf("%w: graph selection left a pending Edge floor owner", graphstore.ErrGenerationChanged))
 		return
@@ -375,6 +380,10 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 	}
 	if c.hasPendingVertexAbsencesLocked() {
 		_ = c.storage.fence(ErrStoredVertexAbsencePending)
+		return
+	}
+	if len(c.storage.pendingEdgeTopology.edits) != 0 || len(c.storage.pendingExistingEdgeAppends) != 0 {
+		_ = c.storage.fence(fmt.Errorf("%w: graph selection left a pending Edge topology owner", graphstore.ErrGenerationChanged))
 		return
 	}
 	// This selected image replaces all previous pending Edge journals.

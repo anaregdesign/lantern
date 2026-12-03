@@ -170,7 +170,8 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 		if _, captured := owner.causal[key]; captured {
 			continue
 		}
-		if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+		if c.storage.hasPendingEdgeFloor(key) || c.storage.pendingEdgeTopology.edits[key].owner != nil ||
+			c.storage.pendingExistingEdgeAppends[key].original.owner != nil || c.storage.hasContributionEdgeDependencyLocked(key) {
 			return errStoredEdgeAddNeedsOwner
 		}
 		if err := ctx.Err(); err != nil {
@@ -212,6 +213,16 @@ func (c *GraphCache[S, T]) recordAppliedEdgeCausalEditLocked(key EdgeKey[S], own
 	owner.causal[key] = edit
 	if edit.settled && owner.floorOwner != nil {
 		c.storage.retainEdgeFloorEditLocked(key, owner.floorOwner, edit.edgeCausalOverlay)
+		if c.recordsPendingEdgeTopologyLocked() {
+			pending := owner.pendingTopologyEdit(edit)
+			c.storage.pendingEdgeTopology.retain(key, pending)
+			if owner.tracksExistingAppend(edit) {
+				if c.storage.pendingExistingEdgeAppends == nil {
+					c.storage.pendingExistingEdgeAppends = make(map[EdgeKey[S]]pendingExistingEdgeAppend)
+				}
+				c.storage.pendingExistingEdgeAppends[key] = pendingExistingEdgeAppend{original: pending}
+			}
+		}
 	}
 }
 
@@ -242,6 +253,15 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 					return fmt.Errorf("%w: graph-first Edge differs from its pending floor owner", graphstore.ErrInvalidRow)
 				}
 			}
+			if owner.floorOwner != nil && edit.settled && edit.changesTopology() && c.recordsPendingEdgeTopologyLocked() {
+				want := pendingEdgeTopologyEdit{
+					pendingEdgeFloorEdit: pendingEdgeFloorEdit{owner: owner.floorOwner, edgeCausalOverlay: edit.edgeCausalOverlay},
+					lineage:              owner.lineage,
+				}
+				if !c.storage.pendingEdgeTopology.edits[key].matchesTopology(want) {
+					return fmt.Errorf("%w: graph-first Edge differs from its pending topology owner", graphstore.ErrInvalidRow)
+				}
+			}
 			header, present := c.appliedEdgeBucketHeaderLocked(key)
 			if header != edit.after.header || present != edit.after.present {
 				return fmt.Errorf("%w: graph-first Edge header differs from the accepted effect", graphstore.ErrInvalidRow)
@@ -252,7 +272,14 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 				return err
 			}
 			if !before.equal(edit.before) {
-				return fmt.Errorf("%w: graph-first Edge causal preimage changed before publication", graphstore.ErrInvalidRow)
+				append := c.storage.pendingExistingEdgeAppends[key]
+				if !owner.tracksExistingAppend(edit) || append.retired == nil ||
+					!append.original.matchesTopology(owner.pendingTopologyEdit(edit)) || !before.equal(*append.retired) {
+					return fmt.Errorf("%w: graph-first Edge causal preimage changed before publication", graphstore.ErrInvalidRow)
+				}
+				if err := rows.VerifyNoEdgeRows(ctx, snapshot, generation, physical); err != nil {
+					return err
+				}
 			}
 			if owner.protectedEndpoints != nil && !before.present {
 				if err := rows.VerifyNoEdgeRows(ctx, snapshot, generation, physical); err != nil {
@@ -460,7 +487,8 @@ func (p appliedEdgePreimage) agreesWithCommitted(header graphstore.Edge, present
 // readSettledEdgeWritePreimageLocked borrows the attempt's selected cut.
 // A pending edit has its own predecessor and cannot use this reader.
 func (c *GraphCache[S, T]) readSettledEdgeWritePreimageLocked(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S]) (edgeCausalPreimage, error) {
-	if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+	if c.storage.hasPendingEdgeFloor(key) || c.storage.pendingEdgeTopology.edits[key].owner != nil ||
+		c.storage.hasContributionEdgeDependencyLocked(key) {
 		return edgeCausalPreimage{}, errStoredEdgeAddNeedsOwner
 	}
 	return readStoredEdgeCausalPreimage(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key))

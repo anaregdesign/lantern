@@ -589,6 +589,11 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 	if s == nil || s.closed {
 		return
 	}
+	s.finishStorageGenerationLocked()
+	s.Commit()
+}
+
+func (s *WholeStateInstall[S, T]) finishStorageGenerationLocked() {
 	if s.finishSourceFolds != nil {
 		s.finishSourceFolds(true)
 		s.finishSourceFolds = nil
@@ -607,7 +612,6 @@ func (s *WholeStateInstall[S, T]) CommitStorageGeneration() {
 		s.cache.storageGenerationPublishedLocked(s.materializedVertexFloors)
 	}
 	s.requiresStorageSelector = false
-	s.Commit()
 }
 
 // Abort restores the exact pre-install state and releases the visibility

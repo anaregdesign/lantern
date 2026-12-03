@@ -89,6 +89,19 @@ func (s *Executor) rememberDefiniteSnapshotRefusal(initial *initialTarpGraphSnap
 type snapshotAddSource = graphcache.StoredEdgeAddSnapshotSource[string, *pb.Vertex]
 type snapshotAddOwners = map[graphcache.EdgeContributionKey[string]]snapshotAddSource
 
+func hasElapsedSnapshotAdd(owners snapshotAddOwners, at time.Time) bool {
+	if at.IsZero() {
+		return false
+	}
+	for _, owner := range owners {
+		_, row, _ := owner.Source()
+		if !cache.IsLiveAt(row.Source.Expiration, at) {
+			return true
+		}
+	}
+	return false
+}
+
 // coveredSnapshotAddRepairs proves every applied fault belongs to an exact
 // peer frontier superseded by the proposed cut. Source-owning Adds
 // additionally require seed and final row proofs.
@@ -290,6 +303,12 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		if err != nil {
 			return nil, err
 		}
+		if !compareGraph && !rebuildProjection {
+			rebuildProjection, err = initial.recertifySelectedRebuildBase(ctx, s.runtime.graph)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if coveredAddReuse != nil {
 			insertions, err = coveredAddReuse.SourceInsertions(target.ID())
 		} else if compareGraph && initial.vertexMerge != nil {
@@ -435,6 +454,15 @@ func (s *Executor) prepareInitialSnapshotProjection(
 		projection.coldBase, projection.rebuildAt = initial.coldBase, initial.at
 		return projection, nil
 	}
+	if initial.graph == nil && initial.supersedesAdds && hasElapsedSnapshotAdd(initial.pendingAdds, initial.at) {
+		sealed, err := s.runtime.graph.PrepareSealedGraphOnlyDetachedProjection(ctx, initial.rows, projection.target, initial.at)
+		if err != nil {
+			return snapshotProjectionSelection{}, err
+		}
+		if sealed != nil {
+			initial.sealedDetached, initial.graph = sealed, sealed.Candidate()
+		}
+	}
 	if initial.graph == nil {
 		var err error
 		initial.graph, initial.searchIndexErr, err = s.runtime.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, initial.rows, projection.target, initial.at)
@@ -443,7 +471,7 @@ func (s *Executor) prepareInitialSnapshotProjection(
 		}
 	}
 	projection.method = snapshotProjectionDetached
-	projection.candidate = initial.graph
+	projection.candidate, projection.sealedDetached = initial.graph, initial.sealedDetached
 	return projection, nil
 }
 
@@ -537,6 +565,9 @@ func (s *Executor) publishTarpGraphSnapshot(
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
 	projection := prepared.projection
+	if projection.sealedDetached != nil && !hasElapsedSnapshotAdd(prepared.pendingAdds, prepared.pendingAddsAt) {
+		return nil, publicationGapError()
+	}
 	if projection.reusesDescriptors() || projection.method == snapshotProjectionSelectedRebuild {
 		wantFaults := 1
 		if projection.method == snapshotProjectionSelectedRebuild {

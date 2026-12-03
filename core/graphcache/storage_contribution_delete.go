@@ -294,6 +294,12 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 	if len(keys) == 0 {
 		return plan, nil
 	}
+	for _, key := range keys {
+		edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
+		if c.storage.pendingEdgeTopology.edits[edge].owner != nil {
+			return nil, errStoredEdgeAddNeedsOwner
+		}
+	}
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		if err := c.storage.checkAppliedEdgeTombstoneCut(context.Background(), view); err != nil {
 			return err
@@ -452,12 +458,17 @@ func (c *GraphCache[S, T]) StorageContributionEdgeFloorsPublished(previous, publ
 		return c.storage.fence(fmt.Errorf("%w: contribution retirement disagrees with the published Edge witness", graphstore.ErrInvalidRow))
 	}
 	if len(owner.retirements) != 0 {
+		rebases := make(map[EdgeKey[S]]pendingExistingEdgeAppend)
 		err := c.acknowledgeEdgeFloorCut(previous, published, func(view *graphstore.ReadView, before, after graphstore.EdgeFloorCensus) error {
-			return c.verifyPublishedEdgeFloorEdits(view, owner.retirements, before, after)
+			if err := c.verifyPublishedEdgeFloorEdits(view, owner.retirements, before, after); err != nil {
+				return err
+			}
+			return c.preparePendingEdgeAppendRetirementsLocked(view, owner.retirements, rebases)
 		})
 		if err != nil {
 			return err
 		}
+		c.installPendingEdgeAppendRetirementsLocked(rebases)
 	} else if err := c.StorageEdgeTombstonesPublished(previous, published); err != nil {
 		return err
 	}
