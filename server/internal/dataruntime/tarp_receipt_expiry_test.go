@@ -58,7 +58,7 @@ func TestTarpReceiptStatusLeavesBoundedMaintenanceDebt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer view.Close()
+	defer func() { _ = view.Close() }()
 	priorCut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +176,11 @@ func TestTarpReceiptStatusLeavesBoundedMaintenanceDebt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	checkCurrent(reopened, 2, true)
 	if err := reopened.Executor().pruneReceiptMaintenanceTurn(t.Context()); err != nil {
 		t.Fatal(err)

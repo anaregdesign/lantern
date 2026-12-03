@@ -241,7 +241,7 @@ func ChangeOrdered(root Witness, effects iter.Seq2[Effect, error], load Load, em
 			}
 		}
 		leaf := &stack[leafDepth-1][slotAt(deadline, leafDepth-1)]
-		leaf.Usage, err = effect.Entry.update(leaf.Usage, effect.Remove)
+		leaf.Usage, err = effect.update(leaf.Usage, effect.Remove)
 		if err != nil {
 			return Witness{}, err
 		}
@@ -316,7 +316,7 @@ func After(root Witness, highWater uint64, load Load) (Live, error) {
 				first, firstWitness = prefix.child(i), child
 				foundEarlier = true
 			}
-			live.Usage, err = live.Usage.add(child.Usage)
+			live.Usage, err = live.add(child.Usage)
 			if err != nil {
 				return Live{}, err
 			}

@@ -104,7 +104,7 @@ func TestTarpReceiptReusesExpiredBindingsBeforePruning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer prior.Close()
+	defer func() { _ = prior.Close() }()
 	readCut := func(view *graphstore.ReadView) (tarpReceiptCut, tarpReceiptAdmission) {
 		t.Helper()
 		cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
@@ -259,7 +259,11 @@ func TestTarpReceiptReusesExpiredBindingsBeforePruning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	if err := reopened.Executor().pruneReceiptMaintenanceTurn(t.Context()); err != nil {
 		t.Fatal(err)
 	}
