@@ -1,4 +1,4 @@
-package security
+package rpcwire
 
 import (
 	"bytes"
@@ -18,7 +18,7 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
-func TestCurrentPublicDecodeAllPublicSchemasCertified(t *testing.T) {
+func TestRequestDecodeAllPublicSchemasCertified(t *testing.T) {
 	methods := 0
 	for _, path := range []string{"graph/v1/graph.proto", "graph/v1/security.proto", "graph/v1/native_auth.proto", "graph/v1/changes.proto", "connectext/grpc/health/v1/health.proto", "connectext/grpc/reflection/v1/reflection.proto"} {
 		file, err := protoregistry.GlobalFiles.FindFileByPath(path)
@@ -31,8 +31,8 @@ func TestCurrentPublicDecodeAllPublicSchemasCertified(t *testing.T) {
 			for j := 0; j < ms.Len(); j++ {
 				method := ms.Get(j)
 				methods++
-				typ := currentDecodeSchemas()[method.Input()]
-				if typ == nil || typ.Elem().Size() > currentDecodeMaxStruct {
+				typ := decodeSchemas()[method.Input()]
+				if typ == nil || typ.Elem().Size() > decodeMaxStruct {
 					t.Fatalf("uncertified public input %s", method.FullName())
 				}
 			}
@@ -44,7 +44,7 @@ func TestCurrentPublicDecodeAllPublicSchemasCertified(t *testing.T) {
 	t.Logf("certified %d public method input schemas, including health/reflection", methods)
 }
 
-func TestCurrentPublicDecodeCompactAllocationRegression(t *testing.T) {
+func TestRequestDecodeCompactAllocationRegression(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		limit int
@@ -57,7 +57,7 @@ func TestCurrentPublicDecodeCompactAllocationRegression(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			original := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "unchanged"}}}
 			message := proto.Clone(original).(*pb.PutVerticesRequest)
-			c := currentOutputCodec{name: "proto", read: tc.limit, send: tc.limit}
+			c := boundedRequestCodec{name: "proto", read: tc.limit}
 			err := c.Unmarshal(tc.raw, message)
 			if connect.CodeOf(err) != connect.CodeResourceExhausted || !proto.Equal(message, original) {
 				t.Fatal("must refuse before destination allocation/reset", err)
@@ -66,16 +66,16 @@ func TestCurrentPublicDecodeCompactAllocationRegression(t *testing.T) {
 			if allocations > 8 {
 				t.Fatal("refusal allocates proportional request structures", allocations)
 			}
-			reservation := uint64(4*tc.limit+10*tc.limit+1<<20) + currentDecodeCharge(tc.limit)
+			reservation := uint64(4*tc.limit+10*tc.limit+1<<20) + RequestDecodeCharge(tc.limit)
 			minimumOld := uint64(tc.count) * uint64(unsafe.Sizeof(pb.Vertex{})+unsafe.Sizeof((*pb.Vertex)(nil)))
-			t.Logf("raw=%d, old_struct_minimum=%d, new_credit=%d, nodes=%d, refused_before_decode=true, allocations=%.0f", len(tc.raw), minimumOld, reservation, currentDecodeNodes(tc.limit), allocations)
+			t.Logf("raw=%d, old_struct_minimum=%d, new_credit=%d, nodes=%d, refused_before_decode=true, allocations=%.0f", len(tc.raw), minimumOld, reservation, decodeNodes(tc.limit), allocations)
 		})
 	}
 }
 
-func TestCurrentPublicDecodeStructuralBoundaries(t *testing.T) {
+func TestRequestDecodeStructuralBoundaries(t *testing.T) {
 	const read = 128 << 10
-	nodes := currentDecodeNodes(read)
+	nodes := decodeNodes(read)
 	for _, name := range []string{"proto", "json", "json; charset=utf-8"} {
 		for _, delta := range []int{-1, 0, 1} {
 			t.Run(name+"/"+map[int]string{-1: "below", 0: "at", 1: "above"}[delta], func(t *testing.T) {
@@ -86,7 +86,7 @@ func TestCurrentPublicDecodeStructuralBoundaries(t *testing.T) {
 					raw = []byte(`{"keys":[` + strings.TrimSuffix(strings.Repeat(`"",`, n), ",") + `]}`)
 				}
 				message := &pb.GetVerticesRequest{Keys: []string{"unchanged"}}
-				c := currentOutputCodec{name: name, read: read, send: read}
+				c := boundedRequestCodec{name: name, read: read}
 				err := c.Unmarshal(raw, message)
 				if delta > 0 {
 					if connect.CodeOf(err) != connect.CodeResourceExhausted || !reflect.DeepEqual(message.Keys, []string{"unchanged"}) {
@@ -109,7 +109,7 @@ func TestCurrentPublicDecodeStructuralBoundaries(t *testing.T) {
 				message = &pb.AddEdgesResponse{}
 			}
 			raw := protowire.AppendBytes([]byte{0x12}, payload)
-			err := (currentOutputCodec{name: "proto", read: read, send: read}).Unmarshal(raw, message)
+			err := (boundedRequestCodec{name: "proto", read: read}).Unmarshal(raw, message)
 			if (err != nil) != (delta > 0) {
 				t.Fatal("packed boundary", kind, delta, err)
 			}
@@ -117,8 +117,8 @@ func TestCurrentPublicDecodeStructuralBoundaries(t *testing.T) {
 	}
 }
 
-func TestCurrentPublicDecodeNestedUnknownAndUnsupported(t *testing.T) {
-	c := currentOutputCodec{name: "proto", read: 128 << 10, send: 128 << 10}
+func TestRequestDecodeNestedUnknownAndUnsupported(t *testing.T) {
+	c := boundedRequestCodec{name: "proto", read: 128 << 10}
 	// A normal nested/oneof request remains supported in both encodings.
 	request := &pb.PrepareSecurityChangesRequest{CurrentReview: &pb.CurrentSecurityReview{Changes: []*pb.SecurityChange{{Operation: &pb.SecurityChange_PutRole{PutRole: &pb.SecurityRole{Name: "ordinary"}}}}}}
 	for _, name := range []string{"proto", "json"} {
@@ -143,7 +143,7 @@ func TestCurrentPublicDecodeNestedUnknownAndUnsupported(t *testing.T) {
 	// All unknown tags are still charged, including zero-payload fields.
 	var dense []byte
 	// Complete each tag with its scalar; do not merely test malformed framing.
-	for range currentDecodeNodes(c.read) {
+	for range decodeNodes(c.read) {
 		dense = protowire.AppendVarint(protowire.AppendTag(dense, 1000, protowire.VarintType), 0)
 	}
 	if err := c.Unmarshal(dense, &unknown); connect.CodeOf(err) != connect.CodeResourceExhausted || !bytes.Equal(raw, unknown.ProtoReflect().GetUnknown()) {
@@ -167,7 +167,7 @@ func TestCurrentPublicDecodeNestedUnknownAndUnsupported(t *testing.T) {
 		}
 	}
 	// Existing JSON unknown-field semantics remain rejecting.
-	if err := (currentOutputCodec{name: "json", read: 4096}).Unmarshal([]byte(`{"unknown":[{},{},{}]}`), &pb.GetVerticesRequest{}); err == nil {
+	if err := (boundedRequestCodec{name: "json", read: 4096}).Unmarshal([]byte(`{"unknown":[{},{},{}]}`), &pb.GetVerticesRequest{}); err == nil {
 		t.Fatal("discarded unknown JSON")
 	}
 	for _, levels := range []int{98, 99, 100} {
@@ -184,7 +184,7 @@ func TestCurrentPublicDecodeNestedUnknownAndUnsupported(t *testing.T) {
 		}
 	}
 	for _, levels := range []int{99, 100, 101} {
-		b := currentDecodeBudget{remaining: 1000}
+		b := decodeBudget{remaining: 1000}
 		err := b.json([]byte(strings.Repeat("[", levels) + strings.Repeat("]", levels)))
 		if (err != nil) != (levels == 101) {
 			t.Fatal("JSON container depth", levels, err)
@@ -192,18 +192,18 @@ func TestCurrentPublicDecodeNestedUnknownAndUnsupported(t *testing.T) {
 	}
 }
 
-func TestCurrentPublicDecodeByteBoundaryAndLargePayload(t *testing.T) {
+func TestRequestDecodeByteBoundaryAndLargePayload(t *testing.T) {
 	// Escapes/base64 or long byte payloads do not consume one structural unit
 	// per payload byte, and still use the original pre-compression byte bound.
 	message := &pb.Vertex{Key: "orders:one", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0xff}, 4096)}}
 	for _, name := range []string{"proto", "json", "json; charset=utf-8"} {
-		raw, err := (currentOutputCodec{name: name, send: 128 << 10}).Marshal(message)
+		raw, err := (boundedRequestCodec{name: name}).Marshal(message)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, delta := range []int{-1, 0, 1} {
 			target := &pb.Vertex{Key: "unchanged"}
-			err = (currentOutputCodec{name: name, read: len(raw) + delta}).Unmarshal(raw, target)
+			err = (boundedRequestCodec{name: name, read: len(raw) + delta}).Unmarshal(raw, target)
 			if delta < 0 {
 				if err == nil || target.Key != "unchanged" {
 					t.Fatal("byte overflow changed target", err)

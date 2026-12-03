@@ -1,4 +1,4 @@
-package security
+package rpcwire
 
 import (
 	"errors"
@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -14,11 +15,11 @@ import (
 )
 
 const (
-	currentDecodeDepth      = 100
-	currentDecodeNodeBytes  = 512
-	currentDecodeMaxNodes   = 128 << 10
-	currentDecodeMaxStruct  = 256
-	currentDecodeFixedBytes = 1 << 20
+	decodeDepth      = 100
+	decodeNodeBytes  = 512
+	decodeMaxNodes   = 128 << 10
+	decodeMaxStruct  = 256
+	decodeFixedBytes = 1 << 20
 )
 
 // Structural credit is independent of encoded bytes. Each counted node covers
@@ -28,26 +29,28 @@ const (
 // JSON counts containers and ALL tokens, including field names. There are no
 // maps, extensions, custom WKT decoders or dynamic messages in this certificate.
 // See the derivation and the separately charged byte buffers in the runbook.
-func currentDecodeNodes(read int) int {
-	return min(currentDecodeMaxNodes, max(256, read/32))
+func decodeNodes(read int) int {
+	return min(decodeMaxNodes, max(256, read/32))
 }
 
-func currentDecodeCharge(read int) uint64 {
+// RequestDecodeCharge reserves the allocating decoder, in addition to the
+// listener's own compressed and uncompressed input buffers.
+func RequestDecodeCharge(read int) uint64 {
 	// 8*read covers decoded string/bytes/unknown backing storage, escape/base64
 	// scratch and simultaneous growth/copy storage, in addition to Connect's
 	// existing 4*read compressed/uncompressed buffers. Nodes are a separate cap.
-	return uint64(8*read + currentDecodeNodeBytes*currentDecodeNodes(read) + currentDecodeFixedBytes)
+	return 8*uint64(read) + uint64(decodeNodeBytes*decodeNodes(read)+decodeFixedBytes)
 }
 
 // Built from linked generated descriptors, never from request data. Only the
 // certified generated representation may reach the allocating decoder. Schema
 // drift outside the envelope refuses; the all-public-method test requires an
 // explicit proof update before such a schema can be added to a public service.
-var currentDecodeSchemas = sync.OnceValue(func() map[protoreflect.MessageDescriptor]reflect.Type {
+var decodeSchemas = sync.OnceValue(func() map[protoreflect.MessageDescriptor]reflect.Type {
 	result := make(map[protoreflect.MessageDescriptor]reflect.Type)
 	protoregistry.GlobalTypes.RangeMessages(func(mt protoreflect.MessageType) bool {
 		md := mt.Descriptor()
-		if currentDecodeSchema(md, make(map[protoreflect.MessageDescriptor]bool)) {
+		if decodeSchema(md, make(map[protoreflect.MessageDescriptor]bool)) {
 			result[md] = reflect.TypeOf(mt.Zero().Interface())
 		}
 		return true
@@ -55,7 +58,7 @@ var currentDecodeSchemas = sync.OnceValue(func() map[protoreflect.MessageDescrip
 	return result
 })
 
-func currentDecodeSchema(md protoreflect.MessageDescriptor, seen map[protoreflect.MessageDescriptor]bool) bool {
+func decodeSchema(md protoreflect.MessageDescriptor, seen map[protoreflect.MessageDescriptor]bool) bool {
 	if seen[md] {
 		return true
 	}
@@ -72,7 +75,7 @@ func currentDecodeSchema(md protoreflect.MessageDescriptor, seen map[protoreflec
 		return false
 	}
 	typ := reflect.TypeOf(mt.Zero().Interface())
-	if typ.Kind() != reflect.Pointer || typ.Elem().Kind() != reflect.Struct || typ.Elem().Size() > currentDecodeMaxStruct {
+	if typ.Kind() != reflect.Pointer || typ.Elem().Kind() != reflect.Struct || typ.Elem().Size() > decodeMaxStruct {
 		return false
 	}
 	// Exclude custom or dynamic implementations, even with a copied descriptor.
@@ -86,23 +89,88 @@ func currentDecodeSchema(md protoreflect.MessageDescriptor, seen map[protoreflec
 		if f.IsMap() || f.Kind() == protoreflect.GroupKind {
 			return false
 		}
-		if f.Kind() == protoreflect.MessageKind && !currentDecodeSchema(f.Message(), seen) {
+		if f.Kind() == protoreflect.MessageKind && !decodeSchema(f.Message(), seen) {
 			return false
 		}
 	}
 	return true
 }
 
+// PrepareRequestDecoder certifies the linked schemas before serving traffic.
+func PrepareRequestDecoder() { _ = decodeSchemas() }
+
+// DecodeRequest checks the wire structure and optional request validation
+// before the allocating decoder can mutate the destination. The transport
+// also applies the limit while reading compressed and uncompressed messages.
+func DecodeRequest(raw []byte, message proto.Message, binary bool, maxBytes int, validate func([]byte, proto.Message, bool) error) error {
+	if len(raw) > maxBytes {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("encoded message exceeds current output limit"))
+	}
+	if err := checkDecode(raw, message, binary, decodeNodes(maxBytes)); err != nil {
+		return err
+	}
+	if validate != nil {
+		if err := validate(raw, message, binary); err != nil {
+			return err
+		}
+	}
+	if binary {
+		return (proto.UnmarshalOptions{RecursionLimit: decodeDepth}).Unmarshal(raw, message)
+	}
+	return (protojson.UnmarshalOptions{DiscardUnknown: false, RecursionLimit: decodeDepth}).Unmarshal(raw, message)
+}
+
+// BoundedRequestOptions installs the preflight and the Connect byte limit.
+// The caller must own the message buffer credit before invoking these codecs.
+func BoundedRequestOptions(maxBytes int) []connect.HandlerOption {
+	options := []connect.HandlerOption{connect.WithReadMaxBytes(maxBytes)}
+	for _, name := range []string{"proto", "json", "json; charset=utf-8"} {
+		options = append(options, connect.WithCodec(boundedRequestCodec{name: name, read: maxBytes}))
+	}
+	return options
+}
+
+type boundedRequestCodec struct {
+	name string
+	read int
+}
+
+func (c boundedRequestCodec) Name() string   { return c.name }
+func (c boundedRequestCodec) IsBinary() bool { return c.name == "proto" }
+
+func (c boundedRequestCodec) Marshal(value any) ([]byte, error) {
+	return c.MarshalAppend(nil, value)
+}
+
+func (c boundedRequestCodec) MarshalAppend(dst []byte, value any) ([]byte, error) {
+	m, ok := value.(proto.Message)
+	if !ok || m == nil {
+		return nil, errors.New("response requires protobuf")
+	}
+	if c.IsBinary() {
+		return proto.MarshalOptions{}.MarshalAppend(dst, m)
+	}
+	return protojson.MarshalOptions{}.MarshalAppend(dst, m)
+}
+
+func (c boundedRequestCodec) Unmarshal(raw []byte, value any) error {
+	m, ok := value.(proto.Message)
+	if !ok || m == nil {
+		return errors.New("request requires protobuf")
+	}
+	return DecodeRequest(raw, m, c.IsBinary(), c.read, nil)
+}
+
 // No message-sized allocation or destination mutation precedes this complete
 // preflight. In particular, repeated empty messages and packed scalars cannot
 // exploit an encoded-byte-to-heap multiplier. Unknown binary fields are counted
 // and their groups are depth checked; their payload remains opaque byte storage.
-func currentCheckDecode(raw []byte, m proto.Message, binary bool, nodes int) error {
+func checkDecode(raw []byte, m proto.Message, binary bool, nodes int) error {
 	reflected := m.ProtoReflect()
-	if !reflected.IsValid() || currentDecodeSchemas()[reflected.Descriptor()] != reflect.TypeOf(m) {
+	if !reflected.IsValid() || decodeSchemas()[reflected.Descriptor()] != reflect.TypeOf(m) {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("uncertified current request schema"))
 	}
-	b := currentDecodeBudget{remaining: nodes}
+	b := decodeBudget{remaining: nodes}
 	var err error
 	if binary {
 		_, err = b.wire(raw, reflected.Descriptor(), 0, 0)
@@ -112,22 +180,22 @@ func currentCheckDecode(raw []byte, m proto.Message, binary bool, nodes int) err
 	return err
 }
 
-type currentDecodeBudget struct{ remaining int }
+type decodeBudget struct{ remaining int }
 
-func (b *currentDecodeBudget) take() error {
+func (b *decodeBudget) take() error {
 	if b.remaining <= 0 {
 		return connect.NewError(connect.CodeResourceExhausted, errors.New("decoded request structure exceeds current output limit"))
 	}
 	b.remaining--
 	return nil
 }
-func currentDecodeInvalid() error {
+func decodeInvalid() error {
 	return connect.NewError(connect.CodeInvalidArgument, errors.New("invalid current request framing"))
 }
 
-func (b *currentDecodeBudget) wire(raw []byte, md protoreflect.MessageDescriptor, depth int, group protowire.Number) (int, error) {
-	if depth >= currentDecodeDepth {
-		return 0, currentDecodeInvalid()
+func (b *decodeBudget) wire(raw []byte, md protoreflect.MessageDescriptor, depth int, group protowire.Number) (int, error) {
+	if depth >= decodeDepth {
+		return 0, decodeInvalid()
 	}
 	if err := b.take(); err != nil {
 		return 0, err
@@ -136,12 +204,12 @@ func (b *currentDecodeBudget) wire(raw []byte, md protoreflect.MessageDescriptor
 	for len(raw) != 0 {
 		num, typ, n := protowire.ConsumeTag(raw)
 		if n < 0 || !num.IsValid() {
-			return 0, currentDecodeInvalid()
+			return 0, decodeInvalid()
 		}
 		raw = raw[n:]
 		if typ == protowire.EndGroupType {
 			if group == 0 || num != group {
-				return 0, currentDecodeInvalid()
+				return 0, decodeInvalid()
 			}
 			return start - len(raw), nil
 		}
@@ -156,7 +224,7 @@ func (b *currentDecodeBudget) wire(raw []byte, md protoreflect.MessageDescriptor
 		case protowire.BytesType:
 			payload, size := protowire.ConsumeBytes(raw)
 			if size < 0 {
-				return 0, currentDecodeInvalid()
+				return 0, decodeInvalid()
 			}
 			n = size
 			if field != nil && field.Kind() == protoreflect.MessageKind {
@@ -170,7 +238,7 @@ func (b *currentDecodeBudget) wire(raw []byte, md protoreflect.MessageDescriptor
 					}
 					size := currentPackedScalar(payload, field.Kind())
 					if size < 0 {
-						return 0, currentDecodeInvalid()
+						return 0, decodeInvalid()
 					}
 					payload = payload[size:]
 				}
@@ -186,13 +254,13 @@ func (b *currentDecodeBudget) wire(raw []byte, md protoreflect.MessageDescriptor
 		default:
 			n = protowire.ConsumeFieldValue(num, typ, raw)
 			if n < 0 {
-				return 0, currentDecodeInvalid()
+				return 0, decodeInvalid()
 			}
 		}
 		raw = raw[n:]
 	}
 	if group != 0 {
-		return 0, currentDecodeInvalid()
+		return 0, decodeInvalid()
 	}
 	return start, nil
 }
@@ -215,8 +283,8 @@ func currentPackedScalar(raw []byte, kind protoreflect.Kind) int {
 // validation. It counts every token, including unknown names/values, without
 // unquoting, building a DOM or allocating a decoder stack. Even malformed input
 // must fit the structural envelope before the real decoder can allocate.
-func (b *currentDecodeBudget) json(raw []byte) error {
-	var stack [currentDecodeDepth]byte
+func (b *decodeBudget) json(raw []byte) error {
+	var stack [decodeDepth]byte
 	depth := 0
 	if err := b.take(); err != nil {
 		return err
@@ -229,7 +297,7 @@ func (b *currentDecodeBudget) json(raw []byte) error {
 			continue
 		case '}', ']':
 			if depth == 0 || (c == '}' && stack[depth-1] != '{') || (c == ']' && stack[depth-1] != '[') {
-				return currentDecodeInvalid()
+				return decodeInvalid()
 			}
 			depth--
 			i++
@@ -241,7 +309,7 @@ func (b *currentDecodeBudget) json(raw []byte) error {
 		switch c {
 		case '{', '[':
 			if depth == len(stack) {
-				return currentDecodeInvalid()
+				return decodeInvalid()
 			}
 			stack[depth] = c
 			depth++
@@ -261,7 +329,7 @@ func (b *currentDecodeBudget) json(raw []byte) error {
 				}
 			}
 			if !closed {
-				return currentDecodeInvalid()
+				return decodeInvalid()
 			}
 		default:
 			// Strings and punctuation terminate invalid tokens too. This cannot hide
@@ -272,7 +340,7 @@ func (b *currentDecodeBudget) json(raw []byte) error {
 		}
 	}
 	if depth != 0 {
-		return currentDecodeInvalid()
+		return decodeInvalid()
 	}
 	return nil
 }

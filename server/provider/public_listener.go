@@ -44,11 +44,14 @@ func NewPublicLanternListener(lis net.Listener, netCfg NetConfig, tlsCfg TLSConf
 	if err != nil {
 		return nil, err
 	}
+	var ingress *publicDataAdmission
 	if runtime.current != nil {
 		runtime.output, err = runtime.current.ConfigurePublicOutput(listener.server, security.CurrentOutputLimits{ReadBytes: netCfg.MaxRecvMsgBytes, SendBytes: netCfg.MaxSendMsgBytes, ConcurrentStreams: netCfg.MaxConcurrentStreams})
 		if err != nil {
 			return nil, err
 		}
+	} else {
+		ingress = newPublicDataAdmission(netCfg.MaxRecvMsgBytes)
 	}
 	var authentication connect.Interceptor
 	if runtime.mode == "oidc" {
@@ -57,12 +60,12 @@ func NewPublicLanternListener(lis net.Listener, netCfg NetConfig, tlsCfg TLSConf
 	publicOptions := authenticatedHandlerOptions(netCfg, val, nil, authentication, logInt, met, slow, logger)
 	browserOptions := authenticatedHandlerOptions(netCfg, val, nil, nil, logInt, met, slow, logger)
 	mux := http.NewServeMux()
-	path, handler, err := runtime.PublicDataHTTPHandler(svc, publicOptions...)
+	path, handler, err := runtime.dataHTTPHandler(svc, ingress, false, publicOptions...)
 	if err != nil {
 		return nil, err
 	}
 	mux.Handle(path, handler)
-	path, handler, err = runtime.BrowserDataHTTPHandler(svc, browserOptions...)
+	path, handler, err = runtime.dataHTTPHandler(svc, ingress, true, browserOptions...)
 	if err != nil {
 		return nil, err
 	}

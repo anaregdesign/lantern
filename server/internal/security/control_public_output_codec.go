@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -99,18 +100,7 @@ func (c currentOutputCodec) Unmarshal(raw []byte, value any) error {
 	if len(raw) > c.read {
 		return currentEncodingLimit()
 	}
-	if err := currentCheckDecode(raw, m, c.IsBinary(), currentDecodeNodes(c.read)); err != nil {
-		return err
-	}
-	if c.validate != nil {
-		if err := c.validate(raw, m, c.IsBinary()); err != nil {
-			return err
-		}
-	}
-	if c.IsBinary() {
-		return (proto.UnmarshalOptions{RecursionLimit: currentDecodeDepth}).Unmarshal(raw, m)
-	}
-	return (protojson.UnmarshalOptions{DiscardUnknown: false, RecursionLimit: currentDecodeDepth}).Unmarshal(raw, m)
+	return rpcwire.DecodeRequest(raw, m, c.IsBinary(), c.read, c.validate)
 }
 
 func currentEncodingLimit() error {
