@@ -67,7 +67,7 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx cont
 func (c *GraphCache[S, T]) restoreGraphOnlyConnectedStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, durableTopology bool) error {
 	var mode storageRestoreMode
 	if durableTopology {
-		mode |= restoreStorageOmitStartupEdgeHeaders
+		mode |= restoreStorageOmitStartupEdgeHeaders | restoreStorageOmitFiniteConnected
 	}
 	return c.restoreConnectedStorage(ctx, rows, view, mode)
 }
@@ -139,6 +139,8 @@ const (
 	restoreStorageOmitSelectedEdgeHeaders
 	// Startup qualification remains private until the serving owner elects it.
 	restoreStorageOmitStartupEdgeHeaders
+	// Experimental GraphOnly policy. Only a certified topology may use it.
+	restoreStorageOmitFiniteConnected
 
 	restoreStorageDefault                 storageRestoreMode = 0
 	restoreStorageSparseStartup                              = restoreStorageStartup | restoreStorageOmitPermanent
@@ -166,6 +168,9 @@ func (s *storageResidency[S, T]) vertexOmissionPolicy() storageRestoreMode {
 		}
 		if s.receiptVertexHeaders {
 			mode |= restoreStorageReceiptVertexHeaders
+		}
+		if s.requestsFiniteConnectedOmission {
+			mode |= restoreStorageOmitFiniteConnected
 		}
 	}
 	return mode
@@ -434,6 +439,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 	}
 	c.storage.recoveryAt = now
 	c.storage.receiptVertexHeaders = mode&restoreStorageReceiptVertexHeaders != 0
+	c.storage.requestsFiniteConnectedOmission = mode&restoreStorageOmitFiniteConnected != 0 && !c.storage.receiptVertexHeaders
 	startup := mode.startup()
 	if startup || c.storage.expectedGeneration != 0 {
 		c.vertexDeadlinesOwnMembership = true
@@ -541,7 +547,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 		key := entry.Key
 		var omit bool
 		if omitEdgeHeaders {
-			omit = v.Expiration.IsZero()
+			omit = v.Expiration.IsZero() || c.storage.requestsFiniteConnectedOmission
 			if !omit {
 				degree, err := recovery.GetTopologyDegree(key)
 				if err != nil {

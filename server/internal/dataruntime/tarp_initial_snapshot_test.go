@@ -1202,11 +1202,12 @@ func TestTarpNamespacedGraphOnlyReplaysUnorderedVerticesOverDurableEdges(t *test
 		ctx := t.Context()
 		dir := t.TempDir()
 		receiver := openDurableD3SnapshotTestRuntime(t, dir, 2)
+		finite := timestamppb.New(time.Now().Add(time.Hour))
 		putVertices := func(rt *ServingRuntime, value string) {
 			t.Helper()
 			if _, err := rt.Executor().Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 				{Key: "head", Value: &pb.Vertex_String_{String_: value}},
-				{Key: "tail", Value: &pb.Vertex_String_{String_: value}},
+				{Key: "tail", Value: &pb.Vertex_String_{String_: value}, Expiration: finite},
 			}}); err != nil {
 				t.Fatal(err)
 			}
@@ -1221,7 +1222,7 @@ func TestTarpNamespacedGraphOnlyReplaysUnorderedVerticesOverDurableEdges(t *test
 			t.Fatal(err)
 		}
 		receiver = openDurableD3SnapshotTestRuntime(t, dir, 2)
-		if !receiver.graph.UsesSettledUnprojectedEdgeHeaders() || receiver.graph.EdgeCount() != 1 {
+		if !receiver.graph.UsesSettledUnprojectedEdgeHeaders() || receiver.graph.EdgeCount() != 1 || len(receiver.graph.SnapshotVertices()) != 0 {
 			t.Fatal("receiver lacks a certified live durable Edge seed")
 		}
 		old, err := receiver.GraphStore().Read()
@@ -1278,7 +1279,7 @@ func TestTarpNamespacedGraphOnlyReplaysUnorderedVerticesOverDurableEdges(t *test
 			t.Helper()
 			for _, want := range []struct{ key, value string }{{pair.Tail, tail}, {pair.Head, head}} {
 				vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, want.key)
-				if err != nil || !found || vertex.Value.GetString_() != want.value {
+				if err != nil || !found || vertex.Value.GetString_() != want.value || want.key == pair.Tail && !vertex.Expiration.Equal(finite.AsTime()) {
 					t.Fatalf("Vertex %q = %+v/%t/%v, want %q", want.key, vertex, found, err, want.value)
 				}
 			}
@@ -1296,7 +1297,7 @@ func TestTarpNamespacedGraphOnlyReplaysUnorderedVerticesOverDurableEdges(t *test
 			t.Fatal(err)
 		}
 		if err := receiver.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
-			if view.Generation == old.Generation || !receiver.graph.UsesSettledUnprojectedEdgeHeaders() || receiver.graph.EdgeCount() != 1 {
+			if view.Generation == old.Generation || !receiver.graph.UsesSettledUnprojectedEdgeHeaders() || receiver.graph.EdgeCount() != 1 || len(receiver.graph.SnapshotVertices()) != 0 {
 				t.Fatal("hidden replay did not select the certified replacement topology")
 			}
 			return check(view, "last at same HLC", "incoming")

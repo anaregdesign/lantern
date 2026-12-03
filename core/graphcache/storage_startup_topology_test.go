@@ -244,7 +244,7 @@ func TestGraphOnlyStartupQualifiesDurableEdgeTopology(t *testing.T) {
 			}
 			for _, key := range []string{finite, permanent, isolated} {
 				live := key != finite || tc.normalize != "Vertex"
-				if _, _, present, cold := graph.vertices.PeekResident(key); present != (key == finite && live) || present && !cold {
+				if _, _, present, cold := graph.vertices.PeekResident(key); present || cold {
 					t.Fatalf("startup descriptor %q = %t/%t", key, present, cold)
 				}
 				if value, found, err := graph.ReadVertex(key); err != nil || found != live || live && value != key {
@@ -324,8 +324,8 @@ func TestStartupExpiryTransfersDurableTopologyAcrossChunks(t *testing.T) {
 	if graph.edges.count() != 0 || graph.storage.unprojectedEdgeCount != 1 || graph.storage.startupEdgeFloors.omittedHeaders != count {
 		t.Fatal("startup constructed a compatibility topology or lost its normalized header count")
 	}
-	if _, _, resident, cold := graph.vertices.PeekResident(finite); !resident || !cold {
-		t.Fatal("finite endpoint with selected incidence should retain a cold descriptor")
+	if _, _, resident, _ := graph.vertices.PeekResident(finite); resident {
+		t.Fatal("experimental startup retained the covered finite endpoint descriptor")
 	}
 	if err := graph.CompleteStorageRecovery(ctx); err != nil {
 		t.Fatal(err)

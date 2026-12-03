@@ -427,7 +427,7 @@ func TestSealedDetachedGraphOnlyPreservesDurableTopology(t *testing.T) {
 		graph.AppliedTombstoneWitnesses() != published {
 		t.Fatal("selected ownership lost its durable topology or floor witnesses")
 	}
-	if _, _, found, cold := graph.vertices.PeekResident("finite"); !found || !cold {
+	if _, _, found, cold := graph.vertices.PeekResident("finite"); found || cold {
 		t.Fatal("selected topology lost the finite connected descriptor")
 	}
 	if weight, found := graph.GetWeight(added.Tail, added.Head); !found || weight != 13 {
@@ -714,7 +714,7 @@ func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 			if test.receipt && !test.normalize && (!graph.durableContributionTombstones.active || graph.edgeContributionTombstones.Len() != 0) {
 				t.Fatal("selected Receipt cut materialized its certified Contribution floors")
 			}
-			if _, _, found, _ := graph.vertices.PeekResident("finite"); !found {
+			if _, _, found, _ := graph.vertices.PeekResident("finite"); found != (test.receipt || test.normalize) {
 				t.Fatal("selected topology lost the finite connected endpoint slot")
 			}
 			if _, found := graph.dict.lookup("finite"); !test.normalize && found {

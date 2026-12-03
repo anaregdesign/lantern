@@ -70,6 +70,7 @@ type storageResidency[S comparable, T any] struct {
 
 	// Requested GraphOnly policy. Each cut still needs its own proof.
 	omitsPermanentConnectedVertices bool
+	requestsFiniteConnectedOmission bool
 	// Startup has validated elapsed Vertex payloads and will install their D3
 	// transitions from committed chunks after the serving owner's admission.
 	recoveryVertexFloorsPending bool

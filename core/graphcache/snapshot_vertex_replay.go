@@ -363,7 +363,7 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) complete(ctx context.Context, vi
 			}
 			count++
 			if p.durableEdgeBase {
-				if row.Vertex.Expiration.IsZero() {
+				if row.Vertex.Expiration.IsZero() || p.store.requestsFiniteConnectedOmission {
 					continue
 				}
 				degree, err := p.store.rows.GetTopologyDegree(view.Snapshot, view.Generation, row.Key)

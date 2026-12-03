@@ -5538,8 +5538,8 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 					for _, v := range runtime.GraphCache().SnapshotVertices() {
 						resident[v.Key] = v.Expiration
 					}
-					if len(resident) != 1 || !resident[tail].Equal(deadline.AsTime()) {
-						t.Fatalf("selected descriptors = %v, want only the finite connected Vertex", resident)
+					if len(resident) != 0 {
+						t.Fatalf("selected descriptors = %v, want no settled Vertex descriptors", resident)
 					}
 				}
 				for key, want := range map[string]string{tail: wantTail, isolated: "isolated"} {
