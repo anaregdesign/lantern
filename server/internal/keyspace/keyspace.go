@@ -35,9 +35,17 @@ func (key LogicalKey) Encode() (PhysicalKey, error) {
 	return PhysicalKey(DataPrefix + string(key)), nil
 }
 
-func (prefix LogicalPrefix) Encode() (PhysicalPrefix, error) {
+// Validate checks the logical prefix before allocating its physical encoding.
+func (prefix LogicalPrefix) Validate() error {
 	if !utf8.ValidString(string(prefix)) {
-		return "", ErrInvalidKey
+		return ErrInvalidKey
+	}
+	return nil
+}
+
+func (prefix LogicalPrefix) Encode() (PhysicalPrefix, error) {
+	if err := prefix.Validate(); err != nil {
+		return "", err
 	}
 	return PhysicalPrefix(DataPrefix + string(prefix)), nil
 }

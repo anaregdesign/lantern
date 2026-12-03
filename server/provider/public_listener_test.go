@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 	"connectrpc.com/grpchealth"
 	"connectrpc.com/grpcreflect"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -32,7 +34,7 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 	primary := data.Executor()
 	rep := data.Replication()
 	const backupLifetime = 2 * time.Second
-	limits := NetConfig{MaxRecvMsgBytes: 4 << 20, MaxSendMsgBytes: 4 << 20, BackupSnapshotMaxLifetime: backupLifetime}
+	limits := NetConfig{MaxSendMsgBytes: 4 << 20, BackupSnapshotMaxLifetime: backupLifetime}
 	cert, err := NewRuntimeCertified(data, primary, rep, limits)
 	if err != nil {
 		t.Fatal(err)
@@ -122,6 +124,19 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 	})
 	t.Run("FlowControlledBackupDeadline", func(t *testing.T) {
 		checkFlowControlledBackupRelease(t, server, reflectionClient, data, false)
+	})
+	t.Run("BackupPrefixBeyondKeySize", func(t *testing.T) {
+		client := graphv1connect.NewLanternServiceClient(reflectionClient, server.URL)
+		stream, err := client.BackupSnapshot(t.Context(), connect.NewRequest(&pb.BackupSnapshotRequest{
+			VertexPrefix: strings.Repeat("x", tarpstorage.GraphMaxRecordBytes+1),
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = stream.Close() }()
+		if stream.Receive() || stream.Err() != nil {
+			t.Fatalf("long but valid prefix did not finish with an empty stream: %v", stream.Err())
+		}
 	})
 	for _, serviceName := range []string{grpcreflect.ReflectV1ServiceName, grpcreflect.ReflectV1AlphaServiceName} {
 		t.Run(serviceName, func(t *testing.T) {

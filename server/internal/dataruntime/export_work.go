@@ -77,16 +77,16 @@ func (w *exportWorkCredit) release() {
 }
 
 // Reserve complete legal record copies even where filtering leaves no output.
-// Backup owns its endpoint map and current raw/decoded/response or endpoint
-// lookup workspace. Snapshot also merges live and retired Receipt primaries,
-// clones original results, and retains one bounded wire projection. Charge
-// Origin and policy objects separately from the record workspace because they
-// remain live through the scan and every send.
+// Backup owns bounded namespaced/ordered range keys, its endpoint map and the
+// current raw/decoded/response or endpoint lookup workspace. Snapshot merges
+// live and retired Receipt primaries, clones original results and retains one
+// bounded wire projection. Origin and policy objects remain live through the
+// scan and every send, so they have a separate charge.
 func (r *ServingRuntime) exportWorkBytes() (backup, snapshot uint64) {
 	const rowBytes = tarpstorage.GraphMaxRecordBytes
 	const originBytes = 512 // wire entries, keys, HLC objects and the causal lookup
 	const policyBytes = 256 // wire policy object, epoch, hash and pointer slots
-	backup = 4*rowBytes + 2*backupEndpointBudget
+	backup = 8*rowBytes + 2*backupEndpointBudget
 	snapshot = 8*rowBytes + originBytes*uint64(snapshotOriginLimit(snapshotFrameLimit(r.frames, r.receipt != nil)))
 	if r.receipt != nil {
 		snapshot += policyBytes * uint64(min(r.receipt.policy.MaxEntries, snapshotRetiredPolicyLimit))

@@ -5,11 +5,15 @@ import (
 	"strings"
 	"time"
 
+	"connectrpc.com/connect"
+
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -28,7 +32,7 @@ func (s *Executor) BackupSnapshot(ctx context.Context, request *pb.BackupSnapsho
 		return rpcwire.ContextError(err)
 	}
 	if db := s.runtime.GraphStore(); db != nil {
-		return s.backupStoredGraph(ctx, db, request.GetVertexPrefix(), stream)
+		return s.backupStoredGraph(ctx, db, storedBackupPrefix{text: request.GetVertexPrefix()}, stream)
 	}
 	var snap graphcache.GraphSnapshot[string, *pb.Vertex]
 	if err := s.withPublicGraphReadRetry(ctx, func() error {
@@ -84,7 +88,20 @@ func (s *Executor) BackupSnapshot(ctx context.Context, request *pb.BackupSnapsho
 	return nil
 }
 
-func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, prefix string, stream Sender[pb.BackupSnapshotResponse]) error {
+type storedBackupPrefix struct {
+	text    string
+	logical bool
+}
+
+func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, requested storedBackupPrefix, stream Sender[pb.BackupSnapshotResponse]) error {
+	prefixLimit := tarpstorage.GraphMaxRecordBytes
+	if requested.logical {
+		// Validate the logical request with its existing error precedence.
+		if err := keyspace.LogicalPrefix(requested.text).Validate(); err != nil {
+			return connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		prefixLimit -= len(keyspace.DataPrefix)
+	}
 	work, err := s.runtime.acquireExportWork(ctx, logicalBackupWork)
 	if err != nil {
 		return err
@@ -93,6 +110,11 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 	// For direct callers, release it only after the pinned cut closes.
 	if !s.runtime.transferBackupWork(ctx, work) {
 		defer work.release()
+	}
+	prefix := requested.text
+	impossiblePrefix := len(prefix) > prefixLimit
+	if requested.logical && !impossiblePrefix {
+		prefix = keyspace.DataPrefix + prefix
 	}
 	rows, err := diskRows()
 	if err != nil {
@@ -115,6 +137,13 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 		return graphReadError(err)
 	}); err != nil {
 		return err
+	}
+
+	// A Tarp record cannot contain a key this long. Observe the same
+	// publication cut before returning an empty stream, and avoid allocating
+	// a namespaced prefix or range bounds for this valid empty request.
+	if impossiblePrefix {
+		return rpcwire.ContextError(ctx.Err())
 	}
 
 	// Retain only a bounded set of live endpoint identities. Nodes outside

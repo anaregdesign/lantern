@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -445,17 +448,54 @@ func TestStoredBackupAdmissionPreservesSnapshotStandby(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	requests := []*pb.BackupSnapshotRequest{
+		{},
+		{VertexPrefix: strings.Repeat("x", tarpstorage.GraphMaxRecordBytes+1)},
+	}
 	check := func(stage string) {
 		t.Helper()
-		sender := &recordingSender{}
-		if err := s.Public().BackupSnapshot(ctx, &pb.BackupSnapshotRequest{}, sender); connect.CodeOf(err) != connect.CodeFailedPrecondition || len(sender.records) != 0 {
-			t.Errorf("%s backup = %v, frames=%d", stage, err, len(sender.records))
-		}
-		if got := runtime.exportWork.count(logicalBackupWork); got != 0 {
-			t.Errorf("%s backup retained %d credits", stage, got)
+		for _, request := range requests {
+			sender := &recordingSender{}
+			if err := s.Public().BackupSnapshot(ctx, request, sender); connect.CodeOf(err) != connect.CodeFailedPrecondition || len(sender.records) != 0 {
+				t.Errorf("%s backup with %d prefix bytes = %v, frames=%d", stage, len(request.GetVertexPrefix()), err, len(sender.records))
+			}
+			if got := runtime.exportWork.count(logicalBackupWork); got != 0 {
+				t.Errorf("%s backup retained %d credits", stage, got)
+			}
 		}
 	}
 	check("install active")
 	finish(false)
 	check("install unverified")
+}
+
+func TestStoredNamespacedBackupPrefixPreservesEmptyAndValidation(t *testing.T) {
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	ctx := t.Context()
+	public := executor.Public()
+	if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "kept"}}); err != nil {
+		t.Fatal(err)
+	}
+	request := &pb.BackupSnapshotRequest{VertexPrefix: "ke"}
+	sender := &recordingSender{}
+	if err := public.BackupSnapshot(ctx, request, sender); err != nil || len(sender.records) != 1 || sender.records[0].GetVertex().GetKey() != "kept" {
+		t.Fatalf("logical prefix returned %d frames: %v", len(sender.records), err)
+	}
+	request.VertexPrefix = strings.Repeat("x", tarpstorage.GraphMaxRecordBytes-len(keyspace.DataPrefix)+1)
+	sender = &recordingSender{}
+	if err := public.BackupSnapshot(ctx, request, sender); err != nil || len(sender.records) != 0 {
+		t.Fatalf("prefix beyond physical key size returned %d frames: %v", len(sender.records), err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := public.BackupSnapshot(canceled, request, sender); connect.CodeOf(err) != connect.CodeCanceled || len(sender.records) != 0 {
+		t.Fatalf("impossible prefix bypassed cancellation: %d frames, %v", len(sender.records), err)
+	}
+	request.VertexPrefix = "\xff"
+	if err := public.BackupSnapshot(canceled, request, sender); connect.CodeOf(err) != connect.CodeInvalidArgument || !errors.Is(err, keyspace.ErrInvalidKey) {
+		t.Fatalf("invalid logical prefix lost namespace error precedence: %v", err)
+	}
+	if active := runtime.exportWork.count(logicalBackupWork); active != 0 {
+		t.Fatalf("finished requests left %d exports admitted", active)
+	}
 }
