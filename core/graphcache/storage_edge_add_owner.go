@@ -25,13 +25,14 @@ type storedEdgeAddOwnership struct {
 // whose graph-first Add can be repaired independently of other relay owners.
 // It belongs to the original immutable WAL operation and is never encoded.
 type StoredEdgeAddOwner[S comparable, T any] struct {
-	cache     *GraphCache[S, T]
-	storage   *storageResidency[S, T]
-	lineage   uint64
-	appliedAt time.Time
-	token     *storedEdgeAddOwnership
-	buckets   []ownedStoredEdgeAppend[S]
-	endpoints map[S]time.Time
+	cache             *GraphCache[S, T]
+	storage           *storageResidency[S, T]
+	lineage           uint64
+	appliedAt         time.Time
+	token             *storedEdgeAddOwnership
+	buckets           []ownedStoredEdgeAppend[S]
+	endpoints         map[S]time.Time
+	promotedEndpoints []S
 }
 
 type ownedStoredEdgeAppend[S comparable] struct {
@@ -250,6 +251,9 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 		len(endpoints) != 0 || len(s.storedAppend.unprojected) != 0)
 	s.storedOwner = s.newStoredEdgeAddOwner(token)
 	s.storedOwner.endpoints = endpoints
+	if s.cache.releasesFiniteConnectedVerticesLocked() {
+		s.storedOwner.promotedEndpoints = slices.Clone(s.promotedEndpoints)
+	}
 }
 
 func (s *stagedEdgeAdd[S, T]) newStoredEdgeAddOwner(token *storedEdgeAddOwnership) *StoredEdgeAddOwner[S, T] {
@@ -957,6 +961,28 @@ func (o *StoredEdgeAddOwner[S, T]) StorageRepairPublished() error {
 		defer o.cache.publicationGate.Unlock()
 	}
 	return o.publishRows(true)
+}
+
+// StorageFiniteEndpointsSettled releases this retained original's exact
+// endpoint candidates after the publisher acknowledges all floor witnesses.
+func (o *StoredEdgeAddOwner[S, T]) StorageFiniteEndpointsSettled(ctx context.Context) error {
+	if o == nil || o.WALOnly() || len(o.endpoints)+len(o.promotedEndpoints) == 0 {
+		return nil
+	}
+	c := o.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.storage != o.storage || !c.releasesFiniteConnectedVerticesLocked() {
+		return nil
+	}
+	keys := make([]S, 0, len(o.endpoints)+len(o.promotedEndpoints))
+	for key, expiry := range o.endpoints {
+		if !expiry.IsZero() {
+			keys = append(keys, key)
+		}
+	}
+	keys = append(keys, o.promotedEndpoints...)
+	return c.storageVerticesSettledLocked(ctx, keys, nil)
 }
 
 // StorageScopedAppendPublished releases a successfully published overlapping

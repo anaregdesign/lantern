@@ -237,8 +237,8 @@ func (tx *VertexPutTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[
 	}
 }
 
-// StorageVerticesSettled may retire a committed Put's permanent connected
-// descriptors after all of its floor witnesses have been acknowledged. The
+// StorageVerticesSettled may retire a committed Put's connected descriptors
+// after all of its floor witnesses have been acknowledged. The
 // stage still owns the Graph lock. A dirty incidence keeps the cold slot.
 func (tx *VertexPutTransaction[S, T]) StorageVerticesSettled(ctx context.Context, keys []S) error {
 	if tx == nil || tx.closed {
@@ -287,42 +287,72 @@ func (s *stagedVertexMutation[S, T]) storageVerticesSettled(ctx context.Context,
 // StorageImplicitAddEndpointsSettled releases eligible endpoint descriptors
 // from an acknowledged graph-first Add with an exact accepted Edge scope.
 func (c *GraphCache[S, T]) StorageImplicitAddEndpointsSettled(ctx context.Context, keys StorageKeys[S]) error {
-	if keys.SkipImplicitVertices || len(keys.Edges) == 0 || !keys.EdgeRemovals.HasWriteScope() {
+	return c.storageImplicitEdgeEndpointsSettled(ctx, keys, false)
+}
+
+// StorageImplicitPutEndpointsSettled releases endpoints from the original
+// ordered Put only in the experimental finite connected omission profile.
+func (c *GraphCache[S, T]) StorageImplicitPutEndpointsSettled(ctx context.Context, keys StorageKeys[S]) error {
+	return c.storageImplicitEdgeEndpointsSettled(ctx, keys, true)
+}
+
+func (c *GraphCache[S, T]) storageImplicitEdgeEndpointsSettled(ctx context.Context, keys StorageKeys[S], requireFinitePolicy bool) error {
+	if len(keys.Edges) == 0 || !keys.EdgeRemovals.HasWriteScope() || (keys.SkipImplicitVertices && !requireFinitePolicy) {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.usesSettledUnprojectedEdgeHeadersLocked() {
+	if !c.usesSettledUnprojectedEdgeHeadersLocked() || (requireFinitePolicy && !c.releasesFiniteConnectedVerticesLocked()) {
 		return nil
 	}
 	endpoints := make([]S, 0, 2*len(keys.Edges))
 	for _, edge := range keys.Edges {
-		endpoints = append(endpoints, edge.Tail, edge.Head)
+		for _, endpoint := range [...]S{edge.Tail, edge.Head} {
+			// Protected ordered Put may temporarily promote an unchanged
+			// isolated endpoint even though it never writes a Vertex row.
+			if !keys.SkipImplicitVertices || keys.EdgeRemovals.protectedEndpoints[endpoint].promote {
+				endpoints = append(endpoints, endpoint)
+			}
+		}
 	}
 	return c.storageVerticesSettledLocked(ctx, endpoints, nil)
 }
 
-func (c *GraphCache[S, T]) storageVerticesSettledLocked(ctx context.Context, keys []S, owns func(S) bool) (err error) {
+func (c *GraphCache[S, T]) releasesFiniteConnectedVerticesLocked() bool {
+	store := c.storage
+	return store != nil && store.requestsFiniteConnectedOmission && !store.receiptVertexHeaders &&
+		c.usesSettledUnprojectedEdgeHeadersLocked()
+}
+
+func (c *GraphCache[S, T]) storageVerticesSettledLocked(ctx context.Context, keys []S, owns func(S) bool) error {
+	return c.storageVerticesSettledOnCutLocked(ctx, keys, owns, nil)
+}
+
+func (c *GraphCache[S, T]) storageVerticesSettledOnCutLocked(
+	ctx context.Context, keys []S, owns func(S) bool, view *graphstore.ReadView,
+) (err error) {
 	store := c.storage
 	if store == nil || !store.omitsPermanentConnectedVertices || !store.readsOmittedVertexSlots() ||
 		!c.canProveCleanConnectedVertexLocked() {
 		return nil
 	}
-	var view *graphstore.ReadView
+	borrowed := view != nil
 	defer func() {
-		if view != nil {
+		if !borrowed && view != nil {
 			if closeErr := view.Close(); closeErr != nil {
 				err = errors.Join(err, store.fence(closeErr))
 			}
 		}
 	}()
+	var checked bool
 	useSelectedIncidence := store.settledEdgeHeaderLineage != 0
+	allowFinite := c.releasesFiniteConnectedVerticesLocked()
 	for _, key := range keys {
 		if owns != nil && !owns(key) || (!useSelectedIncidence && c.isolatedVertexLocked(key)) || c.pendingVertexAbsenceLocked(key) != nil {
 			continue
 		}
 		_, expiry, present, cold := c.vertices.PeekResident(key)
-		if !present || !cold || !expiry.IsZero() {
+		if !present || !cold || (!allowFinite && !expiry.IsZero()) {
 			continue
 		}
 		if view == nil {
@@ -330,9 +360,12 @@ func (c *GraphCache[S, T]) storageVerticesSettledLocked(ctx context.Context, key
 			if err != nil {
 				return store.fence(err)
 			}
+		}
+		if !checked {
 			if err := store.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
 				return c.onlineStorageError(ctx, err)
 			}
+			checked = true
 		}
 		var proofErr error
 		if useSelectedIncidence {
@@ -353,11 +386,21 @@ func (c *GraphCache[S, T]) storageVerticesSettledLocked(ctx context.Context, key
 			}
 			return c.onlineStorageError(ctx, err)
 		}
-		meta, found, err := store.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+		var meta graphstore.VertexMetadata
+		var found bool
+		if expiry.IsZero() {
+			meta, found, err = store.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+		} else {
+			// The committed header owns the deadline and payload identity.
+			// Check the attachment key without reading the payload again.
+			var header graphstore.VertexHeader
+			header, found, err = store.rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key)
+			meta = header.Metadata
+		}
 		if err != nil {
 			return c.onlineStorageError(ctx, err)
 		}
-		if !found || !meta.Expiration.IsZero() {
+		if !found || !meta.Expiration.Equal(expiry) {
 			return store.fence(graphstore.ErrInvalidRow)
 		}
 		c.vertices.Detach(key)

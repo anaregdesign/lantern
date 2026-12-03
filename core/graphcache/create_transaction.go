@@ -445,6 +445,9 @@ func (tx *EdgeCreateTransaction[S, T]) StorageCreateEdgesSettled(ctx context.Con
 				}
 			}
 		}
+		if c.releasesFiniteConnectedVerticesLocked() {
+			return c.storageVerticesSettledOnCutLocked(ctx, tx.stage.promotedEndpoints, nil, view)
+		}
 		return nil
 	})
 	if err != nil {

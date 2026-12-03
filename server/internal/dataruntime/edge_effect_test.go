@@ -5715,23 +5715,44 @@ func TestGraphOnlyOrdinaryAddWithPendingWALAfterProtectedFiniteEndpointRepair(t 
 	}
 }
 
-func TestGraphOnlyFiniteElectionProbe(t *testing.T) {
-	for _, action := range []string{"peer new Put", "local new Put", "implicit Add", "existing Reset", "Create", "elapsed peer new Put", "elapsed local new Put", "elapsed implicit Add"} {
-		t.Run(action, func(t *testing.T) {
+func TestGraphOnlyFiniteEndpointsSettleAfterAcknowledgement(t *testing.T) {
+	for _, trial := range []struct {
+		name     string
+		action   string
+		isolated bool
+		elapsed  bool
+	}{
+		{name: "explicit Vertex Put", action: "vertex"},
+		{name: "peer new Put", action: "peer"},
+		{name: "local new Put", action: "put"},
+		{name: "staged Add", action: "add"},
+		{name: "existing Reset", action: "reset"},
+		{name: "first incidence Create", action: "create", isolated: true},
+		{name: "first incidence protected Put", action: "protectedPut", isolated: true},
+		{name: "protected Add repair", action: "repair", isolated: true},
+		{name: "elapsed peer new Put", action: "peer", elapsed: true},
+		{name: "elapsed local new Put", action: "put", elapsed: true},
+		{name: "elapsed staged Add", action: "add", elapsed: true},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, dir := t.Context(), t.TempDir()
 				rt := openDurableD3SnapshotTestRuntime(t, dir, 2)
 				api := rt.Executor().Public()
 				deadline := time.Now().Add(time.Minute)
+				const finite = "finite"
+				const physicalFinite = keyspace.DataPrefix + finite
 				if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
-					{Key: "finite", Value: &pb.Vertex_String_{String_: "finite"}, Expiration: timestamppb.New(deadline)},
+					{Key: finite, Value: &pb.Vertex_String_{String_: finite}, Expiration: timestamppb.New(deadline)},
 					{Key: "head"}, {Key: "other"},
 				}}); err != nil {
 					t.Fatal(err)
 				}
-				anchor := &pb.Edge{Tail: "finite", Head: "head", Weight: 3}
-				if _, err := api.PutEdge(ctx, &pb.PutEdgeRequest{Edge: anchor}); err != nil {
-					t.Fatal(err)
+				anchor := &pb.Edge{Tail: finite, Head: "head", Weight: 3}
+				if !trial.isolated {
+					if _, err := api.PutEdge(ctx, &pb.PutEdgeRequest{Edge: anchor}); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if err := rt.Close(); err != nil {
 					t.Fatal(err)
@@ -5739,56 +5760,152 @@ func TestGraphOnlyFiniteElectionProbe(t *testing.T) {
 				rt = openDurableD3SnapshotTestRuntime(t, dir, 2)
 				service := rt.Executor()
 				api = service.Public()
-				t.Logf("settled finite endpoint descriptors: %d", len(rt.graph.SnapshotVertices()))
+				requireNoResidentFinite := func() {
+					t.Helper()
+					for _, slot := range rt.graph.SnapshotVertices() {
+						if slot.Key == physicalFinite {
+							t.Fatalf("descriptor remains resident after acknowledgment: %+v", slot)
+						}
+					}
+					if err := rt.graph.StorageError(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !rt.graph.UsesSettledUnprojectedEdgeHeaders() {
+					t.Fatal("fixture did not elect certified topology")
+				}
+				requireNoResidentFinite()
 				old, err := rt.GraphStore().Read()
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer old.Close()
-				elapsed := len(action) >= 7 && action[:7] == "elapsed"
-				if elapsed {
+				vertexCount := rt.graph.VertexCount()
+				if trial.elapsed {
 					time.Sleep(time.Minute)
 				}
-				edge := &pb.Edge{Tail: "finite", Head: "other", Weight: 4}
-				switch action {
-				case "peer new Put", "elapsed peer new Put":
+
+				edge := &pb.Edge{Tail: finite, Head: "other", Weight: 4, Expiration: timestamppb.New(time.Now().Add(15 * time.Minute))}
+				wantValue, wantDeadline := finite, deadline
+				if trial.elapsed {
+					wantValue, wantDeadline = "", edge.Expiration.AsTime()
+				}
+				switch trial.action {
+				case "vertex":
+					edge = anchor
+					wantValue, wantDeadline = "replacement", deadline.Add(time.Hour)
+					request := &pb.PutVertexRequest{Vertex: &pb.Vertex{
+						Key: finite, Value: &pb.Vertex_String_{String_: wantValue}, Expiration: timestamppb.New(wantDeadline),
+					}}
+					if reply, err := api.PutVertex(ctx, request); err != nil || reply.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+						t.Fatalf("Vertex Put: %v/%v", reply, err)
+					}
+				case "peer", "protectedPut":
 					origin := hlc.NodeID{3}
-					peer := &pb.Edge{Tail: "data:finite", Head: "data:other", Weight: 4}
+					peer := &pb.Edge{Tail: physicalFinite, Head: keyspace.DataPrefix + edge.Head, Weight: edge.Weight, Expiration: edge.Expiration}
 					if err := service.ApplyMutation(ctx, &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1,
-						Hlc: newHLC(rt.clock.Now().WallNs+1, origin), Op: &pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: peer}}},
+						Hlc: newHLC(rt.clock.Now().WallNs+1, origin), Op: &pb.MutationOp{NoEndpointCreation: trial.action == "protectedPut", Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: peer}}},
 					}); err != nil || requireCommittedOriginSequence(t, service, origin) != 1 {
-						t.Fatalf("new peer Put: %v", err)
+						t.Fatalf("peer Put: %v", err)
 					}
-				case "Create":
-					if reply, err := api.CreateEdges(ctx, &pb.CreateEdgesRequest{Edges: []*pb.Edge{edge}}); err != nil || len(reply.GetOutcomes()) != 1 {
-						t.Fatalf("new Create: %v/%v", reply, err)
+				case "create":
+					stage := rt.tarp.stage
+					refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse Create")}
+					rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+						keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+					) error {
+						if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+							return err
+						}
+						return refusal
 					}
-				case "implicit Add", "elapsed implicit Add":
+					request := &pb.CreateEdgesRequest{Edges: []*pb.Edge{edge}}
+					seq := service.LocalSeq(rt.NodeID())
+					_, err := api.CreateEdges(ctx, request)
+					rt.tarp.stage = stage
+					if !errors.Is(err, refusal) || rt.GraphStore().CommittedRevision() != old.Revision || service.LocalSeq(rt.NodeID()) != seq {
+						t.Fatalf("first incidence Create changed the selected cut on refusal: %v", err)
+					}
+					requireNoResidentFinite()
+					if reply, err := api.CreateEdges(ctx, request); err != nil ||
+						!slices.Equal(reply.GetOutcomes(), []pb.CreateEdgeOutcome{pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE}) {
+						t.Fatalf("first incidence Create: %v/%v", reply, err)
+					}
+				case "add":
 					id := graphcache.ContribID{4}
 					if reply, err := api.AddEdge(ctx, &pb.AddEdgeRequest{Edge: edge, ContribId: id[:]}); err != nil || reply.GetEffectiveWeight() != edge.Weight {
-						t.Fatalf("new Add: %v/%v", reply, err)
+						t.Fatalf("staged Add: %v/%v", reply, err)
+					}
+				case "repair":
+					origin, id := hlc.NodeID{3}, graphcache.ContribID{9}
+					peer := &pb.Edge{Tail: physicalFinite, Head: keyspace.DataPrefix + edge.Head, Weight: edge.Weight, Expiration: edge.Expiration}
+					mutation := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1,
+						Hlc: newHLC(rt.clock.Now().WallNs+1, origin), Op: &pb.MutationOp{NoEndpointCreation: true,
+							Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: peer, ContribId: id[:]}}},
+					}
+					stage := rt.tarp.stage
+					refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse protected Add")}
+					rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+						keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+					) error {
+						if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+							return err
+						}
+						return refusal
+					}
+					err := service.ApplyMutation(ctx, mutation)
+					rt.tarp.stage = stage
+					if !errors.Is(err, refusal) || rt.GraphStore().CommittedRevision() != old.Revision || requireCommittedOriginSequence(t, service, origin) != 0 {
+						t.Fatalf("protected Add selected despite definite refusal: %v", err)
+					}
+					if err := service.ApplyMutation(ctx, mutation); err != nil || requireCommittedOriginSequence(t, service, origin) != 1 {
+						t.Fatalf("repair exact protected Add: %v", err)
 					}
 				default:
-					if action == "existing Reset" {
+					if trial.action == "reset" {
 						edge.Head = anchor.Head
 					}
 					if reply, err := api.PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge}); err != nil || reply.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
-						t.Fatalf("new local Put: %v/%v", reply, err)
+						t.Fatalf("local Put: %v/%v", reply, err)
 					}
+				}
+				requireNoResidentFinite()
+				if rt.graph.VertexCount() != vertexCount {
+					t.Fatalf("Vertex census = %d, want %d", rt.graph.VertexCount(), vertexCount)
 				}
 				if got, err := api.GetEdge(ctx, &pb.GetEdgeRequest{Tail: edge.Tail, Head: edge.Head}); err != nil || got.GetEdge().GetWeight() != edge.Weight {
 					t.Fatalf("published Edge = %v/%v", got, err)
 				}
-				if got, err := api.GetVertex(ctx, &pb.GetVertexRequest{Key: "finite"}); err != nil || !elapsed && (got.GetVertex().GetString_() != "finite" || !got.GetVertex().GetExpiration().AsTime().Equal(deadline)) {
+				if got, err := api.GetVertex(ctx, &pb.GetVertexRequest{Key: finite}); err != nil ||
+					got.GetVertex().GetString_() != wantValue || (trial.elapsed && !got.GetVertex().GetNil()) ||
+					(!trial.elapsed && !got.GetVertex().GetExpiration().AsTime().Equal(wantDeadline)) {
 					t.Fatalf("published Vertex = %v/%v", got, err)
 				}
 				rows, err := diskRows()
 				if err != nil {
 					t.Fatal(err)
 				}
-				prior, found, err := rows.GetVertex(old.Snapshot, old.Generation, "data:finite")
-				if err != nil || !found || !prior.Expiration.Equal(deadline) || prior.Value.GetString_() != "finite" {
+				prior, found, err := rows.GetVertex(old.Snapshot, old.Generation, physicalFinite)
+				if err != nil || !found || !prior.Expiration.Equal(deadline) || prior.Value.GetString_() != finite {
 					t.Fatalf("old pin = %+v/%t/%v", prior, found, err)
+				}
+				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					current, present, err := rows.GetVertex(view.Snapshot, view.Generation, physicalFinite)
+					if err != nil || !present || !current.Expiration.Equal(wantDeadline) || current.Value.GetString_() != wantValue ||
+						(trial.action == "vertex" && !prior.HLC.Less(current.HLC)) || (trial.action != "vertex" && current.HLC != prior.HLC) {
+						t.Fatalf("selected finite Vertex = %+v/%t/%v", current, present, err)
+					}
+					degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, physicalFinite)
+					wantDegree := uint64(2)
+					if trial.isolated || trial.action == "vertex" || trial.action == "reset" {
+						wantDegree = 1
+					}
+					if err != nil || degree != (graphstore.TopologyDegree{Out: wantDegree}) {
+						t.Fatalf("selected endpoint degree = %+v/%v, want out %d", degree, err, wantDegree)
+					}
+					return view.Rows().VerifyGraphMetadata(ctx)
+				}); err != nil {
+					t.Fatal(err)
 				}
 			})
 		})

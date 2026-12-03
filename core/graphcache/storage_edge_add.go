@@ -1020,6 +1020,12 @@ func (tx *EdgeAddTransaction[S, T]) StorageNewEdgesSettled(ctx context.Context) 
 	if err := stage.storageNewEdgesSettled(ctx); err != nil {
 		return err
 	}
+	if stage.cache.releasesFiniteConnectedVerticesLocked() && len(stage.promotedEndpoints) != 0 {
+		// A checked, unchanged endpoint can acquire a temporary descriptor
+		// without adding a Vertex postimage to the stage.
+		keys := slices.Concat(stage.vertex.keys, stage.promotedEndpoints)
+		return stage.cache.storageVerticesSettledLocked(ctx, keys, nil)
+	}
 	if stage.cache.usesSettledUnprojectedEdgeHeadersLocked() {
 		return stage.vertex.storageVerticesSettled(ctx, stage.vertex.keys)
 	}

@@ -572,9 +572,24 @@ func (r *tarpRelay) writeWithApplyWindow(
 				return nil, &tarp.OpError{Operation: "settle Edge descriptors", Outcome: tarp.Committed, Err: err}
 			}
 		}
-		if add, ok := entry.Op.(*graphAddEffectEnvelope); staged == nil && ok && add.addStorage.Floors.HasWriteScope() {
-			if err := r.graph.StorageImplicitAddEndpointsSettled(context.Background(), keys); err != nil {
-				return nil, &tarp.OpError{Operation: "settle implicit Add endpoints", Outcome: tarp.Committed, Err: err}
+		if retainedAdd, ok := staged.(*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]); ok {
+			if err := retainedAdd.StorageFiniteEndpointsSettled(context.Background()); err != nil {
+				return nil, &tarp.OpError{Operation: "settle repaired Add endpoints", Outcome: tarp.Committed, Err: err}
+			}
+		}
+		if staged == nil {
+			switch effect := entry.Op.(type) {
+			case *graphAddEffectEnvelope:
+				if effect.addStorage.Floors.HasWriteScope() {
+					err = r.graph.StorageImplicitAddEndpointsSettled(context.Background(), keys)
+				}
+			case *graphPutEffectEnvelope:
+				if effect.edgeRemovals.HasWriteScope() {
+					err = r.graph.StorageImplicitPutEndpointsSettled(context.Background(), keys)
+				}
+			}
+			if err != nil {
+				return nil, &tarp.OpError{Operation: "settle implicit Edge endpoints", Outcome: tarp.Committed, Err: err}
 			}
 		}
 		if create, ok := staged.(*graphcache.EdgeCreateTransaction[string, *pb.Vertex]); ok {
