@@ -635,12 +635,17 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 	if s.backend == nil {
 		return connect.NewError(connect.CodeUnavailable, errors.New("snapshot is not enabled on this server"))
 	}
+	originSection := req.GetReceiptOriginSection()
+	if originSection && (req.GetRequiredFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT ||
+		s.namespaceFormat == "" || s.runtime.GraphStore() == nil) {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("native namespaced Receipt Snapshot required for an Origin section"))
+	}
 	streamTarp := func(format pb.SnapshotFormat) error {
 		var reserve func(uint64, <-chan struct{}) error
 		if reserveTail {
 			reserve = openTail
 		}
-		if err := s.streamTarpSnapshot(ctx, format, req.GetMaxFrameBytes(), reserve, stream); err != nil {
+		if err := s.streamTarpSnapshot(ctx, format, req.GetMaxFrameBytes(), originSection, reserve, stream); err != nil {
 			return err
 		}
 		return finishTail()

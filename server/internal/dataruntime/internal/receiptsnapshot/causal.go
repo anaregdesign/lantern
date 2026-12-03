@@ -16,16 +16,21 @@ type CausalBounds struct {
 
 // NewCausalBounds uses the origin limits already checked against the Snapshot cutoff.
 func NewCausalBounds(cutoff hlc.Timestamp, originLast map[hlc.NodeID]hlc.Timestamp) CausalBounds {
-	return CausalBounds{cutoff: cutoff, originLast: func(origin hlc.NodeID) (hlc.Timestamp, bool) {
+	return NewCausalBoundsWithLookup(cutoff, func(origin hlc.NodeID) (hlc.Timestamp, bool) {
 		last, found := originLast[origin]
 		return last, found
-	}}
+	})
+}
+
+// NewCausalBoundsWithLookup borrows a point reader on one verified Origin cut.
+func NewCausalBoundsWithLookup(cutoff hlc.Timestamp, lookup func(hlc.NodeID) (hlc.Timestamp, bool)) CausalBounds {
+	return CausalBounds{cutoff: cutoff, originLast: lookup}
 }
 
 // NewOrderedCausalBounds borrows the verified, strictly ordered immutable
 // Origin rows already held by a Snapshot header.
 func NewOrderedCausalBounds(cutoff hlc.Timestamp, rows []*pb.OriginState) CausalBounds {
-	return CausalBounds{cutoff: cutoff, originLast: func(origin hlc.NodeID) (hlc.Timestamp, bool) {
+	return NewCausalBoundsWithLookup(cutoff, func(origin hlc.NodeID) (hlc.Timestamp, bool) {
 		index, found := slices.BinarySearchFunc(rows, origin, func(row *pb.OriginState, key hlc.NodeID) int {
 			return bytes.Compare(row.GetOrigin(), key[:])
 		})
@@ -33,7 +38,7 @@ func NewOrderedCausalBounds(cutoff hlc.Timestamp, rows []*pb.OriginState) Causal
 			return hlc.Timestamp{}, false
 		}
 		return ParseHLC(rows[index].GetLastHlc())
-	}}
+	})
 }
 
 // Parse checks a wire HLC against the Snapshot cutoff and its origin's limit.

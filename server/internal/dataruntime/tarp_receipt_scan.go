@@ -413,6 +413,9 @@ func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.Snapsho
 	}
 	footer.ActiveReceiptCount = witness.count
 	footer.OriginCount = uint64(len(metadata.OriginCutoffs))
+	if metadata.OriginSection != nil {
+		footer.OriginCount = metadata.OriginSection.Count
+	}
 	return witness, ValidateReceiptSnapshotFrame(&pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Header{Header: header}})
 }
 

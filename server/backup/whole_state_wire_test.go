@@ -85,6 +85,20 @@ func TestArchiveGraphWireRejectsNativeSourcePartFields(t *testing.T) {
 	}
 }
 
+func TestArchiveGraphWireRejectsNativeOriginSectionFields(t *testing.T) {
+	chunk := protowire.AppendBytes(protowire.AppendTag(nil, 11, protowire.BytesType), nil)
+	metadata := protowire.AppendBytes(protowire.AppendTag(nil, 5, protowire.BytesType), nil)
+	header := archiveWireHeaderFrame(protowire.AppendBytes(protowire.AppendTag(nil, 5, protowire.BytesType), metadata))
+	for _, frame := range [][]byte{header, chunk} {
+		if err := validateArchiveGraphFrameWire(frame); err == nil {
+			t.Fatal("archive admitted native Origin framing")
+		}
+		if err := validateReceiptSnapshotFrameWire(frame); err != nil {
+			t.Fatalf("native frame decoder refused Origin framing: %v", err)
+		}
+	}
+}
+
 func archiveWireReplaceFirstFrame(t *testing.T, baseline, frame []byte) []byte {
 	t.Helper()
 	frameStart := wholeStateArchiveHeaderSize + 5

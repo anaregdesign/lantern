@@ -7826,6 +7826,9 @@ pub struct SnapshotRequest {
     /// The donor uses the smaller of this limit and its serving limit.
     #[prost(uint32, tag = "3")]
     pub max_frame_bytes: u32,
+    /// Require a counted Origin section before the body of a native RECEIPT Snapshot.
+    #[prost(bool, tag = "4")]
+    pub receipt_origin_section: bool,
 }
 /// Receipt metadata for one RECEIPT publication cut. This message is
 /// required exactly when an RPC Snapshot header's format is RECEIPT and is
@@ -7848,6 +7851,30 @@ pub struct SnapshotReceiptMetadata {
     pub origin_cutoffs: ::prost::alloc::vec::Vec<OriginState>,
     #[prost(message, repeated, tag = "4")]
     pub retired_policies: ::prost::alloc::vec::Vec<ReceiptPolicy>,
+    /// When present, Origin rows follow the header in ordered chunks. Both
+    /// origin_cutoffs and SnapshotHeader.cutoff_seq_per_origin are then empty.
+    #[prost(message, optional, tag = "5")]
+    pub origin_section: ::core::option::Option<SnapshotOriginSection>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SnapshotOriginSection {
+    #[prost(uint64, tag = "1")]
+    pub count: u64,
+    /// Digest of the concatenated canonical rows.
+    #[prost(bytes = "vec", tag = "2")]
+    pub sha256: ::prost::alloc::vec::Vec<u8>,
+}
+/// Origin rows are strictly ordered by their raw identity across all chunks.
+/// Each 52-byte row contains the 16-byte Origin, uint64 sequence, int64 HLC
+/// wall nanoseconds, uint32 HLC logical counter, and the 16-byte HLC NodeID.
+/// Integers are big-endian. The HLC NodeID must equal the Origin.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SnapshotOriginChunk {
+    /// Zero-based position of the first row in this chunk.
+    #[prost(uint64, tag = "1")]
+    pub start: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub rows: ::prost::alloc::vec::Vec<u8>,
 }
 /// SnapshotHeader is always the FIRST SnapshotResponse on the wire. It
 /// freezes the per-origin watermark and the snapshot-open HLC the server
@@ -7856,17 +7883,15 @@ pub struct SnapshotReceiptMetadata {
 /// A bootstrapping graph-only peer advances the cutoffs only after a verified
 /// footer. A RECEIPT receiver must stage and atomically install its graph,
 /// active Store, retired catalog, epoch policies, and clock image before
-/// advancing these cutoffs. It then resumes Subscribe against the SAME
-/// responder with both
-/// `from_seq_per_origin = {origin: seq+1 for each (origin, seq) in  cutoff_seq_per_origin}` and `from_local_seq = cutoff_local_seq+1` so the
-/// snapshot and the live tail stitch without gap or overlap.
+/// advancing these cutoffs. A reserved tail resumes against the same
+/// responder with `from_local_seq = cutoff_local_seq+1`. An ordinary
+/// reconnect uses the portable per-origin cursor.
 ///
 /// Keys in `cutoff_seq_per_origin` are 32-char lowercase hex of the
 /// 16-byte HLC NodeID, matching `SubscribeRequest.from_seq_per_origin`.
 /// Values are the local seq of the last entry the server had applied
-/// from each origin when the snapshot started. An empty map indicates
-/// the server has not yet applied any origin (cold cluster) and the
-/// resume Subscribe should pass an empty cursor.
+/// from each origin when the snapshot started. The map is empty for an
+/// empty frontier and when the header declares a separate Origin section.
 ///
 /// RECEIPT is strict: every frame and recursively nested message must have
 /// no unknown protobuf fields or typed-nil oneof wrapper. Every nonzero graph
@@ -8143,7 +8168,10 @@ pub struct SnapshotEdgeContributionTombstone {
 /// protocol violation.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SnapshotResponse {
-    #[prost(oneof = "snapshot_response::Entry", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(
+        oneof = "snapshot_response::Entry",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+    )]
     pub entry: ::core::option::Option<snapshot_response::Entry>,
 }
 /// Nested message and enum types in `SnapshotResponse`.
@@ -8170,6 +8198,8 @@ pub mod snapshot_response {
         Receipt(super::SnapshotReceipt),
         #[prost(message, tag = "10")]
         EdgeContributionTombstone(super::SnapshotEdgeContributionTombstone),
+        #[prost(message, tag = "11")]
+        OriginChunk(super::SnapshotOriginChunk),
     }
 }
 /// PeerStatusRequest selects the full committed vector when origin_scope is

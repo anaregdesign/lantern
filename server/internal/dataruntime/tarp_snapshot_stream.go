@@ -57,7 +57,9 @@ func (s *Replication) ReserveSnapshotRequest(ctx context.Context) (context.Conte
 	}, nil
 }
 
-func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, requestedFrameBytes uint32, reserve func(uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse]) error {
+func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, requestedFrameBytes uint32,
+	withOriginSection bool, reserve func(uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse],
+) error {
 	owner, ok := s.origins.(*Executor)
 	if !ok || owner.runtime != s.runtime {
 		return errors.New("serving publication owner required for Tarp Snapshot")
@@ -83,6 +85,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		maxFrame = int(min(uint64(maxFrame), uint64(requestedFrameBytes)))
 	}
 	var view *graphstore.ReadView
+	var originSection *tarpSnapshotOriginSection
 	var sampledAt time.Time
 	defer func() {
 		if view != nil {
@@ -115,27 +118,28 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			return err
 		}
 		header.CutoffLocalSeq = local
-		header.CutoffSeqPerOrigin = make(map[string]uint64)
-		// The wire header contains every encoded origin key at least once.
-		// Stop before building a vector whose keys alone exceed the frame.
-		maxOrigins := snapshotOriginLimit(maxFrame)
-		if err := cut.visitRows(ctx, durable, func(origin OriginState) error {
-			if len(header.CutoffSeqPerOrigin) == maxOrigins {
-				return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("Snapshot frame exceeds %d bytes", maxFrame))
+		if withOriginSection {
+			originSection = &tarpSnapshotOriginSection{cut: cut, manifest: durable}
+		} else {
+			header.CutoffSeqPerOrigin = make(map[string]uint64)
+			// Every encoded key occupies space in the header.
+			maxOrigins := snapshotOriginLimit(maxFrame)
+			if err := cut.visitRows(ctx, durable, func(origin OriginState) error {
+				if len(header.CutoffSeqPerOrigin) == maxOrigins {
+					return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("Snapshot frame exceeds %d bytes", maxFrame))
+				}
+				header.CutoffSeqPerOrigin[hex.EncodeToString(origin.Origin[:])] = origin.LastSeq
+				if metadata := header.GetReceiptMetadata(); metadata != nil {
+					metadata.OriginCutoffs = append(metadata.OriginCutoffs, &pb.OriginState{
+						Origin:  append([]byte(nil), origin.Origin[:]...),
+						LastSeq: origin.LastSeq,
+						LastHlc: prototime.EncodeHLC(origin.LastHLC),
+					})
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
-			header.CutoffSeqPerOrigin[hex.EncodeToString(origin.Origin[:])] = origin.LastSeq
-			if metadata := header.GetReceiptMetadata(); metadata != nil {
-				// The certified scan is in Origin order. Build the final wire
-				// evidence directly from the same pin as the graph body.
-				metadata.OriginCutoffs = append(metadata.OriginCutoffs, &pb.OriginState{
-					Origin:  append([]byte(nil), origin.Origin[:]...),
-					LastSeq: origin.LastSeq,
-					LastHlc: prototime.EncodeHLC(origin.LastHLC),
-				})
-			}
-			return nil
-		}); err != nil {
-			return err
 		}
 		if durable.receipts {
 			ledger, err := readTarpReceiptCut(view.Snapshot, view.Generation)
@@ -166,16 +170,21 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	var activeReceiptWitness tarpActiveReceiptWitness
 	var bounds receiptsnapshot.CausalBounds
 	if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
+		cutoff := hlcFromProto(header.CutoffHlc)
+		if originSection != nil {
+			header.ReceiptMetadata.OriginSection, err = originSection.certify(ctx, cutoff)
+			bounds = originSection.bounds(ctx, cutoff)
+		} else {
+			bounds, _, err = validateReceiptSnapshotWireOrigins(&header, cutoff, false)
+		}
+		if err != nil {
+			return err
+		}
 		ledger, err = openTarpReceiptTable(ctx, view.Generation, view.Snapshot, s.receiptSnapshotPolicy)
 		if err != nil {
 			return err
 		}
 		if activeReceiptWitness, err = ledger.prepareFrames(ctx, &header, footer); err != nil {
-			return err
-		}
-		cutoff := hlcFromProto(header.CutoffHlc)
-		bounds, _, err = validateReceiptSnapshotWireOrigins(&header, cutoff, false)
-		if err != nil {
 			return err
 		}
 	}
@@ -184,6 +193,9 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		// Fail before the header on invalid stored graph rows. The second
 		// pass walks exactly the same immutable rows and expiry sample.
 		if err = reader.Walk(ctx, func(*pb.SnapshotResponse) error { return nil }); err != nil {
+			if originSection != nil && originSection.lookupErr != nil {
+				return originSection.lookupErr
+			}
 			return err
 		}
 	}
@@ -198,6 +210,11 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	}
 	if err := send(hdr); err != nil {
 		return err
+	}
+	if originSection != nil {
+		if err := originSection.send(ctx, maxFrame, send); err != nil {
+			return err
+		}
 	}
 	if ledger != nil {
 		emitted, err := ledger.scanAt(ctx, activeReceiptWitness.highWater, nil, func(_ tarpReceiptPolicy, rec mutationreceipt.Receipt) error {
@@ -216,6 +233,9 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	}
 	err = reader.WalkCounted(ctx, footer, stream.Send)
 	if err != nil {
+		if originSection != nil && originSection.lookupErr != nil {
+			return originSection.lookupErr
+		}
 		return err
 	}
 	return send(end)

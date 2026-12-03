@@ -50,17 +50,23 @@ var archiveGraphSchema = sync.OnceValues(func() (protoreflect.MessageDescriptor,
 	return descriptor, nil
 })
 
-// Source part fields belong to the live peer transport. Keep the original
-// archive descriptor and its raw-field validation independent of those fields.
+// Source parts and ordered Origin chunks belong to the live peer transport.
+// The archive retains its fixed graph descriptor and separately framed Origins.
 func archiveV4GraphDescriptor(current protoreflect.MessageDescriptor) (protoreflect.MessageDescriptor, error) {
 	file := protodesc.ToFileDescriptorProto(current.ParentFile())
-	if edge := slices.IndexFunc(file.MessageType, func(message *descriptorpb.DescriptorProto) bool {
-		return message.GetName() == "SnapshotEdge"
-	}); edge >= 0 {
-		message := file.MessageType[edge]
+	for _, message := range file.MessageType {
 		message.Field = slices.DeleteFunc(message.Field, func(field *descriptorpb.FieldDescriptorProto) bool {
-			return field.GetNumber() == 7 && field.GetName() == "source_part" ||
-				field.GetNumber() == 8 && field.GetName() == "last_source_part"
+			switch message.GetName() {
+			case "SnapshotEdge":
+				return field.GetNumber() == 7 && field.GetName() == "source_part" ||
+					field.GetNumber() == 8 && field.GetName() == "last_source_part"
+			case "SnapshotResponse":
+				return field.GetNumber() == 11 && field.GetName() == "origin_chunk"
+			case "SnapshotReceiptMetadata":
+				return field.GetNumber() == 5 && field.GetName() == "origin_section"
+			default:
+				return false
+			}
 		})
 	}
 	archiveFile, err := protodesc.NewFile(file, protoregistry.GlobalFiles)
