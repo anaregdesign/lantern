@@ -174,7 +174,7 @@ func TestTarpReceiptReusesExpiredBindingsBeforePruning(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer local.Abort()
-	if err := runtime.tarp.withReceiptAdmissionCut(runtime.receipt, reuseAt.UnixMilli(), func(cut mutationreceipt.AdmissionCut) error {
+	if err := runtime.tarp.withReceiptAdmissionCut(t.Context(), runtime.receipt, reuseAt.UnixMilli(), func(cut mutationreceipt.AdmissionCut) error {
 		class, _, err := local.ClassifyFrom([]mutationreceipt.Intent{replacement.Intent}, cut)
 		if err != nil || class != mutationreceipt.Fresh {
 			t.Fatalf("local reuse before physical cleanup = %v, %v", class, err)
@@ -191,7 +191,7 @@ func TestTarpReceiptReusesExpiredBindingsBeforePruning(t *testing.T) {
 	}
 	defer peer.Abort()
 	if err := peer.PrepareCommittedFrom(meta.receipts, reuseAt.UnixMilli(), func(ms int64, use func(mutationreceipt.AdmissionCut) error) error {
-		return runtime.tarp.withReceiptAdmissionCut(runtime.receipt, ms, use)
+		return runtime.tarp.withReceiptAdmissionCut(t.Context(), runtime.receipt, ms, use)
 	}); err != nil {
 		t.Fatalf("peer reuse before physical cleanup: %v", err)
 	}
@@ -332,7 +332,7 @@ func TestStageTarpReceiptGroupsFoldsAcrossBatches(t *testing.T) {
 	}
 }
 
-func TestTarpLocalReceiptAdmissionUsesDurableDecisionAndCapacity(t *testing.T) {
+func TestTarpLocalReceiptAdmissionUsesCertifiedDurableDecision(t *testing.T) {
 	runtime, svc, _ := newActivatedReceiptService(t, 8)
 	input := &pb.PutVerticesRequest{
 		Vertices: []*pb.Vertex{{Key: "durable-admission", Value: &pb.Vertex_Nil{Nil: true}}},
@@ -348,6 +348,7 @@ func TestTarpLocalReceiptAdmissionUsesDurableDecisionAndCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	var group mutationreceipt.GroupID
+	var certifiedCut tarpReceiptCut
 	err = runtime.GraphStore().Update(func(gen uint64, view *tarp.Snapshot, batch *tarp.WriteBatch) error {
 		cut, err := readTarpReceiptCut(view, gen)
 		if err != nil {
@@ -363,6 +364,8 @@ func TestTarpLocalReceiptAdmissionUsesDurableDecisionAndCapacity(t *testing.T) {
 			return err
 		}
 		group = row.Group
+		prior := cut.deadlineWitness()
+		before := receiptDeadlineEntry(row, sha256.Sum256(raw))
 		row.Result = []byte{byte(pb.PutOutcome_PUT_OUTCOME_EXPIRED)}
 		replacement, err := encodeTarpReceipt(row)
 		if err != nil {
@@ -371,7 +374,15 @@ func TestTarpLocalReceiptAdmissionUsesDurableDecisionAndCapacity(t *testing.T) {
 		cut.toggleRow(raw)
 		cut.toggleRow(replacement)
 		batch.Put(key, replacement)
+		effects := []receiptdeadline.Effect{
+			{Entry: before, Remove: true},
+			{Entry: receiptDeadlineEntry(row, sha256.Sum256(replacement))},
+		}
+		if err := stageTarpReceiptDeadlineEffects(t.Context(), gen, view, batch, prior, &cut, effects); err != nil {
+			return err
+		}
 		batch.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
+		certifiedCut = cut
 		return nil
 	})
 	if err != nil {
@@ -396,10 +407,17 @@ func TestTarpLocalReceiptAdmissionUsesDurableDecisionAndCapacity(t *testing.T) {
 		Vertices: []*pb.Vertex{{Key: "denied-by-durable-bytes", Value: &pb.Vertex_Nil{Nil: true}}},
 		IfAbsent: true, ReceiptContext: publicReceiptContext(t, runtime, 0x62, 1),
 	}
-	if _, err := svc.PutVertices(t.Context(), fresh); connect.CodeOf(err) != connect.CodeResourceExhausted {
-		t.Fatalf("put with exhausted durable byte capacity = %v", err)
+	if _, err := svc.PutVertices(t.Context(), fresh); !errors.Is(err, receiptdeadline.ErrProof) ||
+		connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("put accepted a manifest that disagreed with the deadline proof: %v", err)
 	}
-	if err := runtime.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+	if err := runtime.GraphStore().Update(func(gen uint64, view *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		cut, err := readTarpReceiptCut(view, gen)
+		if err != nil {
+			return err
+		}
+		certifiedCut.highWater = cut.highWater
+		batch.Put(tarpServiceKey(gen, tarpReceiptManifest), certifiedCut.encode())
 		batch.Delete(receiptGroupPositionKey(gen, group, 0, receiptID))
 		return nil
 	}); err != nil {

@@ -947,6 +947,18 @@ func (tx *Tx) ReplaceReservedResults(results [][]byte) error {
 	return nil
 }
 
+// ReservedUsage returns the exact new entries and bytes covered by Reserve
+// or PrepareCommitted. Replacing original result bytes preserves their width.
+func (tx *Tx) ReservedUsage() (entries, logicalBytes uint64, err error) {
+	if tx == nil || tx.closed || tx.mode != txReserved {
+		return 0, 0, ErrTransactionState
+	}
+	for _, receipt := range tx.staged {
+		logicalBytes += receipt.cost()
+	}
+	return uint64(len(tx.staged)), logicalBytes, nil
+}
+
 // ReservedReceipts returns owned copies after exact capacity reservation but
 // before Stage mutates the Store's hidden maps. Durable coordinators use this
 // to prove their complete WAL envelope is representable before applying any

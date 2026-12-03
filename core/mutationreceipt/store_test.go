@@ -184,14 +184,25 @@ func TestStoreReplaceReservedResults(t *testing.T) {
 	if err := tx.Reserve([][]byte{{0}, {0}}); err != nil {
 		t.Fatal(err)
 	}
+	wantBytes := (Receipt{Intent: intents[0], Result: []byte{0}}).LogicalBytes() +
+		(Receipt{Intent: intents[1], Result: []byte{0}}).LogicalBytes()
+	if entries, bytes, err := tx.ReservedUsage(); err != nil || entries != 2 || bytes != wantBytes {
+		t.Fatalf("reserved usage = %d, %d, %v", entries, bytes, err)
+	}
 	if err := tx.ReplaceReservedResults([][]byte{{1}, {2}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.ReplaceReservedResults([][]byte{{1}, {2, 3}}); !errors.Is(err, ErrInvalidBatch) {
 		t.Fatalf("length-changing replacement = %v, want ErrInvalidBatch", err)
 	}
+	if entries, bytes, err := tx.ReservedUsage(); err != nil || entries != 2 || bytes != wantBytes {
+		t.Fatalf("replacement changed reserved usage: %d, %d, %v", entries, bytes, err)
+	}
 	if err := tx.Stage(); err != nil {
 		t.Fatal(err)
+	}
+	if _, _, err := tx.ReservedUsage(); !errors.Is(err, ErrTransactionState) {
+		t.Fatalf("staged transaction returned a new reservation: %v", err)
 	}
 	receipts, err := tx.StagedReceipts()
 	if err != nil {

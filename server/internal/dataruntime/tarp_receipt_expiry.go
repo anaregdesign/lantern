@@ -40,17 +40,37 @@ func (r *tarpRelay) advanceReceiptClock(ms int64) error {
 	})
 }
 
-// Admission still reserves against physical usage. A writer must finish its
-// catch-up before the physical capacity cut so even a maximum-size request
-// can reuse all the logically expired credit. The Store transaction holds time.
-func (r *tarpRelay) withDrainedReceiptAdmissionCut(ctx context.Context, runtime *receiptServingRuntime, highWater int64, use func(mutationreceipt.AdmissionCut) error) error {
+// receiptPhysicalLimit caps the count and logical bytes of retained physical
+// rows before adding the authenticated reservation.
+type receiptPhysicalLimit struct {
+	entries uint64
+	bytes   uint64
+}
+
+func (l *receiptPhysicalLimit) fits(cut tarpReceiptCut) bool {
+	return l != nil && cut.count <= l.entries && cut.bytes <= l.bytes
+}
+
+// reserveReceiptPhysicalCapacity runs after logical reservation under the Store
+// and publication gates, before graph ownership. It advances only physical
+// expiry. The normal WAL still publishes every new result and graph effect.
+func (r *tarpRelay) reserveReceiptPhysicalCapacity(ctx context.Context, runtime *receiptServingRuntime, tx *mutationreceipt.Tx) error {
+	entries, bytes, err := tx.ReservedUsage()
+	if err != nil || entries == 0 {
+		return err
+	}
+	highWater, err := tx.ClockHighWaterMillis()
+	if err != nil {
+		return err
+	}
+	if entries > uint64(runtime.policy.MaxEntries) || bytes > runtime.policy.MaxBytes {
+		return errTarpReceiptIndex
+	}
+	limit := receiptPhysicalLimit{entries: uint64(runtime.policy.MaxEntries) - entries, bytes: runtime.policy.MaxBytes - bytes}
 	for {
-		more, err := r.pruneExpiredReceiptTurn(ctx, runtime, highWater)
-		if err != nil {
+		more, err := r.pruneExpiredReceiptTurn(ctx, runtime, highWater, &limit)
+		if err != nil || !more {
 			return err
-		}
-		if !more {
-			return r.withReceiptAdmissionCut(runtime, highWater, use)
 		}
 	}
 }
@@ -58,7 +78,8 @@ func (r *tarpRelay) withDrainedReceiptAdmissionCut(ctx context.Context, runtime 
 // pruneExpiredReceiptTurn removes one bounded chronological prefix from the
 // selected ledger. Bindings, deadline aggregates and physical usage move in
 // the same WAL write, while older pinned views keep their own rows and clock.
-func (r *tarpRelay) pruneExpiredReceiptTurn(ctx context.Context, runtime *receiptServingRuntime, highWater int64) (more bool, err error) {
+// A nil limit uses the whole maintenance turn.
+func (r *tarpRelay) pruneExpiredReceiptTurn(ctx context.Context, runtime *receiptServingRuntime, highWater int64, limit *receiptPhysicalLimit) (more bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -69,6 +90,9 @@ func (r *tarpRelay) pruneExpiredReceiptTurn(ctx context.Context, runtime *receip
 		}
 		if !cut.matchesPublished(runtime) || cut.highWater != highWater {
 			return errTarpReceiptIndex
+		}
+		if limit.fits(cut) {
+			return nil
 		}
 		prior := cut.deadlineWitness()
 		prefix := tarpServiceKey(gen, tarpReceiptRow)
@@ -128,6 +152,12 @@ func (r *tarpRelay) pruneExpiredReceiptTurn(ctx context.Context, runtime *receip
 			cut.xorRowHash(digest)
 			effects = append(effects, receiptdeadline.Effect{Entry: receiptDeadlineEntry(row, digest), Remove: true})
 			bytesRead += len(raw)
+			if limit.fits(cut) {
+				break
+			}
+		}
+		if limit != nil && !more && !limit.fits(cut) {
+			return errTarpReceiptIndex
 		}
 		if len(effects) == 0 {
 			return nil
@@ -186,7 +216,7 @@ func (s *Executor) pruneReceiptMaintenanceTurn(ctx context.Context) error {
 		if r.closed.Load() {
 			return tarp.ErrClosed
 		}
-		_, err := r.tarp.pruneExpiredReceiptTurn(ctx, r.receipt, highWater)
+		_, err := r.tarp.pruneExpiredReceiptTurn(ctx, r.receipt, highWater, nil)
 		return err
 	})
 }

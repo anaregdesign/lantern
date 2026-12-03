@@ -342,14 +342,22 @@ func (r *tarpRelay) withReceiptCut(
 }
 
 func (r *tarpRelay) withReceiptAdmissionCut(
+	ctx context.Context,
 	runtime *receiptServingRuntime,
 	highWater int64,
 	use func(mutationreceipt.AdmissionCut) error,
 ) error {
 	return r.withReceiptCut(runtime, highWater, func(view *graphstore.ReadView, cut tarpReceiptCut) error {
+		if cut.count > uint64(runtime.policy.MaxEntries) || cut.bytes > runtime.policy.MaxBytes {
+			return errTarpReceiptIndex
+		}
+		live, err := readTarpReceiptLiveUsage(ctx, view.Generation, view.Snapshot, cut)
+		if err != nil {
+			return err
+		}
 		return use(mutationreceipt.AdmissionCut{
 			Reader:  tarpReceiptAdmission{gen: view.Generation, snap: view.Snapshot, policy: runtime.policy, highWater: cut.highWater},
-			Entries: cut.count, Bytes: cut.bytes,
+			Entries: live.Count, Bytes: live.Bytes,
 		})
 	})
 }
@@ -414,7 +422,7 @@ func (r *tarpRelay) classifyLocalReceipt(
 	if err != nil {
 		return 0, nil, err
 	}
-	err = r.withDrainedReceiptAdmissionCut(ctx, runtime, highWater, func(cut mutationreceipt.AdmissionCut) error {
+	err = r.withReceiptAdmissionCut(ctx, runtime, highWater, func(cut mutationreceipt.AdmissionCut) error {
 		var err error
 		class, prior, err = tx.ClassifyFrom(intents, cut)
 		return err

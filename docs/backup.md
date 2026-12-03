@@ -47,7 +47,8 @@ capability observations persist the Receipt clock independently of cleanup.
 Expired rows can remain in a physical recovery point. Receipt status, live
 usage and private Snapshot evidence use the certified clock and omit expired
 results. Serving maintenance removes expired active rows in bounded turns at that clock.
-Receipt writers finish reclamation needed by physical capacity admission.
+Receipt writers reserve against live usage and prune only the expired rows
+needed to fit the admitted write within retained count and byte limits.
 The current binary rejects older Receipt manifests. Keep a verified physical
 recovery point and its matching binary for rollback. To
 move state between compatible graph versions, serve the old directory with

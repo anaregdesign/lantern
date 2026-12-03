@@ -272,3 +272,173 @@ func TestTarpReceiptWriterDrainsDebtBeforeCapacity(t *testing.T) {
 		})
 	}
 }
+
+func TestTarpReceiptWriterPrunesOnlyByteDeficit(t *testing.T) {
+	cfg := durableRuntimeTestConfig(t.TempDir() + "/graph.db")
+	// The requests below all use five-byte keys and one-byte Put outcomes.
+	resource, err := receiptResourceIdentity(cfg.NamespaceFormat, "old-a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cost := (mutationreceipt.Receipt{
+		Intent: mutationreceipt.Intent{Kind: mutationreceipt.PutVertex, Resource: resource},
+		Result: []byte{1},
+	}).LogicalBytes()
+	cfg.Receipt.MaxEntries = 8
+	cfg.Receipt.MaxBytes = 4 * cost
+	runtime, executor, _ := newActivatedReceiptServiceWithConfig(t, cfg)
+	issued := cfg.Now.Add(-3 * time.Minute).Truncate(time.Millisecond)
+	expires := issued.Add(runtime.receipt.policy.Retention)
+	old := receiptExpiryPutRequest(t, runtime, 1, issued, []string{"old-a", "old-b", "old-c"})
+	if _, err := executor.PutVertices(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runtime.receipt.store.ObserveMany(nil, expires); err != nil {
+		t.Fatal(err)
+	}
+
+	checkDebt := func(wantOldFrom int, entries uint64) {
+		t.Helper()
+		err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+			if err != nil {
+				return err
+			}
+			if cut.count != entries || cut.bytes != entries*cost {
+				t.Fatalf("physical usage = (%d, %d), want (%d, %d)", cut.count, cut.bytes, entries, entries*cost)
+			}
+			for i, id := range old.GetReceiptContext().GetOperationIds() {
+				_, err := view.Snapshot.Get(append(tarpServiceKey(view.Generation, tarpReceiptRow), id...))
+				if i < wantOldFrom {
+					if !errors.Is(err, tarp.ErrNotFound) {
+						t.Fatalf("expired row %d was not pruned: %v", i, err)
+					}
+				} else if err != nil {
+					t.Fatalf("unneeded expiry credit pruned row %d: %v", i, err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkDebt(0, 3)
+
+	// Reuse the expired group's binding with a different size while all
+	// earlier members still exist. Physical capacity has room for this row.
+	first := receiptExpiryPutRequest(t, runtime, 1, expires, []string{"new-a"})
+	result, err := executor.PutVertices(t.Context(), first)
+	if err != nil || len(result.GetOutcomes()) != 1 || result.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatalf("no-pressure write: %v, %v", result, err)
+	}
+	checkDebt(0, 4)
+	if replay, err := executor.PutVertices(t.Context(), first); err != nil ||
+		len(replay.GetOutcomes()) != 1 || replay.GetOutcomes()[0] != result.GetOutcomes()[0] {
+		t.Fatalf("exact duplicate with physical debt: %v, %v", replay, err)
+	}
+	checkDebt(0, 4)
+
+	second := receiptExpiryPutRequest(t, runtime, 2, expires, []string{"new-b"})
+	if _, err := executor.PutVertices(t.Context(), second); err != nil {
+		t.Fatal(err)
+	}
+	checkDebt(1, 4)
+
+	over := receiptExpiryPutRequest(t, runtime, 3, expires, []string{"new-c", "new-d", "new-e"})
+	if _, err := executor.PutVertices(t.Context(), over); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("write exceeded authenticated logical capacity: %v", err)
+	}
+	checkDebt(1, 4)
+	if got := runtime.ReceiptStats(); got.Entries != 2 || got.Bytes != 2*cost || got.LocalAdmissionRejects != 1 {
+		t.Fatalf("logical bytes and admission counters: %+v", got)
+	}
+	if tip, _ := runtime.log.LastSeq(); tip != 3 {
+		t.Fatalf("duplicate or rejected request acquired a WAL position: %d", tip)
+	}
+}
+
+func TestTarpReceiptWriterAcceptsConfiguredMaximumAcrossPruneTurns(t *testing.T) {
+	const entries = tarpReceiptPruneRows + 1
+	cfg := durableRuntimeTestConfig(t.TempDir() + "/graph.db")
+	cfg.Receipt.MaxEntries = entries
+	runtime, executor, _ := newActivatedReceiptServiceWithConfig(t, cfg)
+	issued := cfg.Now.Add(-3 * time.Minute).Truncate(time.Millisecond)
+	expires := issued.Add(runtime.receipt.policy.Retention)
+
+	oldKeys, newKeys := make([]string, entries), make([]string, entries)
+	for i := range oldKeys {
+		oldKeys[i] = fmt.Sprintf("max-old-%03d", i)
+		newKeys[i] = fmt.Sprintf("max-new-%03d", i)
+	}
+	old := receiptExpiryPutRequest(t, runtime, 1, issued, oldKeys)
+	if _, err := executor.PutVertices(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runtime.receipt.store.ObserveMany(nil, expires); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prior.Close()
+
+	newBatch := receiptExpiryPutRequest(t, runtime, 2, expires, newKeys)
+	response, err := executor.PutVertices(t.Context(), newBatch)
+	if err != nil || len(response.GetOutcomes()) != entries {
+		t.Fatalf("maximum batch at the configured entry cap: %d, %v", len(response.GetOutcomes()), err)
+	}
+	status, err := executor.GetReceiptStatuses(t.Context(), &pb.GetReceiptStatusesRequest{
+		OperationIds: newBatch.GetReceiptContext().GetOperationIds(),
+	})
+	if err != nil || len(status.GetStatuses()) != entries {
+		t.Fatalf("maximum batch status: %d, %v", len(status.GetStatuses()), err)
+	}
+	for i, observed := range status.GetStatuses() {
+		if observed.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
+			observed.GetReceipt().GetOriginalResult().GetPutVertexOutcome() != response.GetOutcomes()[i] {
+			t.Fatalf("maximum batch result %d did not publish intact: %v", i, observed)
+		}
+	}
+	err = runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		if cut.count != entries {
+			t.Fatalf("physical usage after exact count repayment = %d", cut.count)
+		}
+		id := old.GetReceiptContext().GetOperationIds()[entries-1]
+		key := append(tarpServiceKey(view.Generation, tarpReceiptRow), id...)
+		if _, err := view.Snapshot.Get(key); !errors.Is(err, tarp.ErrNotFound) {
+			t.Fatalf("second prune turn did not retire the last old row: %v", err)
+		}
+		_, err = prior.Snapshot.Get(append(tarpServiceKey(prior.Generation, tarpReceiptRow), id...))
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tip, _ := runtime.log.LastSeq(); tip != 2 {
+		t.Fatalf("maximal replacement did not publish as one WAL operation: %d", tip)
+	}
+}
+
+func receiptExpiryPutRequest(t *testing.T, rt *ServingRuntime, group byte, issued time.Time, keys []string) *pb.PutVerticesRequest {
+	t.Helper()
+	receiptContext := publicReceiptContext(t, rt, group, 1)
+	receiptContext.OperationIds = make([][]byte, len(keys))
+	vertices := make([]*pb.Vertex, len(keys))
+	for i, key := range keys {
+		nonce := [24]byte{group}
+		binary.BigEndian.PutUint64(nonce[1:], uint64(i+1))
+		id, err := mutationreceipt.NewID(rt.receipt.epoch, issued, nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiptContext.OperationIds[i] = id.Bytes()
+		vertices[i] = &pb.Vertex{Key: key}
+	}
+	return &pb.PutVerticesRequest{Vertices: vertices, IfAbsent: true, ReceiptContext: receiptContext}
+}
