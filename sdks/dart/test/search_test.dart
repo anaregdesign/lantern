@@ -241,6 +241,70 @@ void main() {
     },
   );
 
+  test(
+    'search subscription cancellation aborts a pending unary page',
+    () async {
+      var calls = 0;
+      final started = Completer<connect.AbortSignal>();
+      final complete = Completer<graph.SearchVerticesResponse>();
+      final transport = FakeTransportBuilder()
+          .unary<graph.SearchVerticesRequest, graph.SearchVerticesResponse>(
+            LanternService.searchVertices,
+            (request, context) {
+              calls++;
+              started.complete(context.signal);
+              return complete.future;
+            },
+          )
+          .build();
+      final subscription = _client(transport)
+          .searchVerticesStream('alpha')
+          .listen((_) => fail('a canceled pending page delivered an item'));
+      final signal = await started.future;
+      final cancel = subscription.cancel();
+      try {
+        final error = await signal.future.timeout(const Duration(seconds: 1));
+        expect(error.code, connect.Code.canceled);
+        expect(calls, 1);
+      } finally {
+        complete.complete(graph.SearchVerticesResponse());
+        await cancel;
+      }
+    },
+  );
+
+  test(
+    'search keeps a bounded-tail signal across continuation pages',
+    () async {
+      final transport = FakeTransportBuilder()
+          .unary<graph.SearchVerticesRequest, graph.SearchVerticesResponse>(
+            LanternService.searchVertices,
+            (request, context) => request.cursor.isEmpty
+                ? graph.SearchVerticesResponse(
+                    hits: [graph.SearchHit(key: 'doc/1', score: 2)],
+                    nextCursor: [9],
+                    effectiveLimit: 1,
+                    truncated: true,
+                    continuationLimited: true,
+                  )
+                : graph.SearchVerticesResponse(
+                    hits: [graph.SearchHit(key: 'doc/2', score: 1)],
+                    effectiveLimit: 1,
+                  ),
+          )
+          .build();
+      await expectLater(
+        _client(transport).searchVerticesStream('alpha').map((hit) => hit.key),
+        emitsInOrder([
+          'doc/1',
+          'doc/2',
+          emitsError(isA<LanternSearchContinuationLimitedException>()),
+          emitsDone,
+        ]),
+      );
+    },
+  );
+
   test('stale cursor maps ABORTED detail to a dedicated exception', () async {
     final transport = FakeTransportBuilder()
         .unary<graph.SearchVerticesRequest, graph.SearchVerticesResponse>(

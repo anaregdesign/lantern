@@ -311,16 +311,33 @@ Stream<Page<T>> _scanPageStream<T>({
     LanternCallOptions options,
   )
   fetch,
+}) => _cursorPageStream<Page<T>, ScanCursor>(
+  initialCursor: initialCursor,
+  options: options,
+  fetch: fetch,
+  nextCursor: (page) => page.nextCursor,
+  sameCursor: (left, right) => _sameCursorBytes(left._bytes, right._bytes),
+);
+
+Stream<P> _cursorPageStream<P, C>({
+  required C? initialCursor,
+  required LanternCallOptions? options,
+  required Future<P> Function(C?, LanternCallOptions) fetch,
+  required C? Function(P) nextCursor,
+  required bool Function(C, C) sameCursor,
 }) {
-  late StreamController<Page<T>> controller;
-  final streamCancellation = LanternCancellationToken();
+  late StreamController<P> controller;
   final callerCancellation = options?.cancellation;
+  final streamCancellation = LanternCancellationToken._guarded(
+    callerCancellation?._guard,
+  );
   void Function()? unlinkCaller;
   final linkedOptions = LanternCallOptions(
     timeout: options?.timeout,
     deadline: options?.deadline,
     cancellation: streamCancellation,
     retry: options?.retry ?? true,
+    disableDefaultTimeout: options?.disableDefaultTimeout ?? false,
   );
   var canceled = false;
   var paused = false;
@@ -338,9 +355,15 @@ Stream<Page<T>> _scanPageStream<T>({
         _throwIfCanceled(streamCancellation);
         final page = await fetch(cursor, linkedOptions);
         if (canceled) break;
+        final next = nextCursor(page);
+        if (next != null && cursor != null && sameCursor(cursor, next)) {
+          throw _internalSdkException(
+            'query page repeated its continuation cursor',
+          );
+        }
         controller.add(page);
-        if (!page.hasMore) break;
-        cursor = page.nextCursor;
+        if (next == null) break;
+        cursor = next;
         // Let the delivered event pause or cancel its subscription before the
         // next unary page request starts.
         await Future<void>.delayed(Duration.zero);
@@ -353,7 +376,7 @@ Stream<Page<T>> _scanPageStream<T>({
     }
   }
 
-  controller = StreamController<Page<T>>(
+  controller = StreamController<P>(
     onListen: () {
       unlinkCaller = callerCancellation?.listen((reason) {
         streamCancellation.cancel(reason ?? 'caller canceled scan');
@@ -363,7 +386,7 @@ Stream<Page<T>> _scanPageStream<T>({
         resumed?.complete();
         resumed = null;
       });
-      pump();
+      unawaited(pump());
     },
     onPause: () => paused = true,
     onResume: () {
@@ -373,12 +396,22 @@ Stream<Page<T>> _scanPageStream<T>({
     },
     onCancel: () {
       canceled = true;
-      streamCancellation.cancel('scan subscription canceled');
+      unlinkCaller?.call();
+      unlinkCaller = null;
+      streamCancellation.cancel('page subscription canceled');
       resumed?.complete();
       resumed = null;
     },
   );
   return controller.stream;
+}
+
+bool _sameCursorBytes(List<int> left, List<int> right) {
+  if (left.length != right.length) return false;
+  for (var i = 0; i < left.length; i++) {
+    if (left[i] != right[i]) return false;
+  }
+  return true;
 }
 
 $graph.ScanOrder _scanOrderToProto(ScanOrder order) => switch (order) {

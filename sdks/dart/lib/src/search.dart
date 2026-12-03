@@ -428,23 +428,29 @@ extension LanternSearch on LanternClient {
     String query, {
     SearchOptions searchOptions = const SearchOptions(),
     LanternCallOptions? options,
-  }) async* {
-    var cursor = List<int>.from(searchOptions.cursor);
-    while (true) {
-      final page = await searchVerticesPage(
+  }) {
+    var continuationLimited = false;
+    final pages = _cursorPageStream<SearchPage, List<int>>(
+      initialCursor: List<int>.of(searchOptions.cursor),
+      options: options,
+      fetch: (cursor, linkedOptions) => searchVerticesPage(
         query,
-        searchOptions: _searchOptionsWithCursor(searchOptions, cursor),
-        options: options,
-      );
+        searchOptions: _searchOptionsWithCursor(
+          searchOptions,
+          cursor ?? const [],
+        ),
+        options: linkedOptions,
+      ),
+      nextCursor: (page) => page.nextCursor.isEmpty ? null : page.nextCursor,
+      sameCursor: _sameCursorBytes,
+    );
+    return pages.asyncExpand((page) async* {
+      continuationLimited = continuationLimited || page.continuationLimited;
       yield* Stream<SearchHit>.fromIterable(page.hits);
-      if (page.nextCursor.isEmpty) {
-        if (page.continuationLimited) {
-          throw LanternSearchContinuationLimitedException._();
-        }
-        return;
+      if (page.nextCursor.isEmpty && continuationLimited) {
+        throw LanternSearchContinuationLimitedException._();
       }
-      cursor = page.nextCursor;
-    }
+    });
   }
 
   /// Creates a screen-owned, pure-Dart incremental search session.
