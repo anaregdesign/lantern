@@ -5141,6 +5141,7 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 	for _, tc := range []struct {
 		name                                                                 string
 		peerPut, protected, repairOwnerFirst, changedPayload, sharedEndpoint bool
+		expired, newHeader                                                   bool
 	}{
 		{name: "local Put repairs first"},
 		{name: "peer Put repairs first", peerPut: true},
@@ -5150,8 +5151,13 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 		{name: "unrelated Add repairs before protected peer Put", peerPut: true, protected: true, repairOwnerFirst: true},
 		{name: "shared endpoint protected Put repairs first", peerPut: true, protected: true, sharedEndpoint: true},
 		{name: "shared endpoint Add repairs first", peerPut: true, protected: true, sharedEndpoint: true, repairOwnerFirst: true},
+		{name: "shared endpoint ordinary peer Put repairs first", peerPut: true, sharedEndpoint: true},
+		{name: "shared endpoint Add repairs before ordinary Put", peerPut: true, sharedEndpoint: true, repairOwnerFirst: true},
+		{name: "ordinary peer expiry revival repairs first", peerPut: true, sharedEndpoint: true, expired: true},
+		{name: "ordinary peer expiry revival repairs second", peerPut: true, sharedEndpoint: true, expired: true, repairOwnerFirst: true},
+		{name: "shared endpoint new pending Add header stays outside ordinary scope", peerPut: true, sharedEndpoint: true, newHeader: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		run := func(t *testing.T) {
 			ctx := t.Context()
 			runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
 			executor := runtime.Executor().WithTombstoneTTL(time.Hour)
@@ -5162,6 +5168,9 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 			queuedWeight := float32(3)
 			if tc.sharedEndpoint {
 				queued, queuedWeight = incident, 5
+				if tc.newHeader {
+					queued.Head, queuedWeight = "data:new-pending-head", 2
+				}
 			} else if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "queued", Head: "queued", Weight: 1}}); err != nil {
 				t.Fatal(err)
 			}
@@ -5186,23 +5195,33 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 					executor.replicationCutMu.Lock()
 					defer executor.replicationCutMu.Unlock()
 					endpoints := map[string]struct{}{put.Tail: {}, put.Head: {}}
-					candidate := []graphcache.EdgeItem[string]{{Tail: put.Tail, Head: put.Head, NoEndpointCreation: true}}
-					if executor.canStageDisjointEdgeEndpointsLocked(endpoints) || !executor.canStageProtectedEdgePutWithPendingOwnersLocked(candidate, endpoints) {
-						t.Fatal("shared endpoint must use the protected proof exclusively")
+					candidate := []graphcache.EdgeItem[string]{{Tail: put.Tail, Head: put.Head, NoEndpointCreation: tc.protected}}
+					if executor.canStageDisjointEdgeEndpointsLocked(endpoints) ||
+						executor.canStageEdgePutWithSharedEndpointsLocked(candidate, endpoints, false) == tc.newHeader {
+						t.Fatal("shared endpoint scope did not match the original Add's physical incidence")
 					}
-					if executor.canStageProtectedEdgePutWithPendingOwnersLocked([]graphcache.EdgeItem[string]{{
-						Tail: queued.Tail, Head: queued.Head, NoEndpointCreation: true,
-					}}, map[string]struct{}{queued.Tail: {}, queued.Head: {}}) {
-						t.Fatal("protected proof admitted the Edge and Sources of the pending Add")
+					if !tc.protected && executor.canStageEdgePutWithSharedEndpointsLocked(candidate, endpoints, true) {
+						t.Fatal("the ordinary peer scope admitted a local Put")
+					}
+					if executor.canStageEdgePutWithSharedEndpointsLocked([]graphcache.EdgeItem[string]{{
+						Tail: queued.Tail, Head: queued.Head, NoEndpointCreation: tc.protected,
+					}}, map[string]struct{}{queued.Tail: {}, queued.Head: {}}, false) {
+						t.Fatal("shared endpoint proof admitted the Edge and Sources of the pending Add")
 					}
 					tracked := executor.pendingGraphOwners[origin]
 					delete(executor.pendingGraphOwners, origin)
-					admitted := executor.canStageProtectedEdgePutWithPendingOwnersLocked(candidate, endpoints)
+					admitted := executor.canStageEdgePutWithSharedEndpointsLocked(candidate, endpoints, false)
 					executor.pendingGraphOwners[origin] = tracked
 					if admitted {
-						t.Fatal("applied owner without tracked WAL evidence qualified the protected proof")
+						t.Fatal("applied owner without tracked WAL evidence qualified the shared proof")
 					}
 				}()
+			}
+			if tc.newHeader {
+				if err := executor.ApplyMutation(ctx, owner); err != nil || requireCommittedOriginSequence(t, executor, origin) != 1 {
+					t.Fatalf("original protected Add with new header = %v", err)
+				}
+				return
 			}
 			rows, err := diskRows()
 			if err != nil {
@@ -5216,6 +5235,9 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 			before, present, err := rows.GetVertex(prior.Snapshot, prior.Generation, incident.Tail)
 			if err != nil || !present {
 				t.Fatalf("prior Vertex = %+v/%t/%v", before, present, err)
+			}
+			if tc.expired {
+				time.Sleep(time.Minute)
 			}
 			write := &pb.Edge{Tail: vertex.Key, Head: "fresh", Weight: 7, Expiration: timestamppb.New(time.Now().Add(10 * time.Minute))}
 			peer := proto.CloneOf(write)
@@ -5316,7 +5338,11 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 			}
 			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 				got, present, err := rows.GetVertex(view.Snapshot, view.Generation, incident.Tail)
-				if err != nil || !present || got.HLC != before.HLC || !got.Expiration.Equal(before.Expiration) || !proto.Equal(got.Value, before.Value) {
+				wantValue, wantExpiry := before.Value, before.Expiration
+				if tc.expired {
+					wantValue, wantExpiry = nil, write.Expiration.AsTime()
+				}
+				if err != nil || !present || got.HLC != before.HLC || !got.Expiration.Equal(wantExpiry) || !proto.Equal(got.Value, wantValue) {
 					t.Fatalf("independent finite Vertex = %+v/%t/%v", got, present, err)
 				}
 				if _, present, err := rows.GetVertex(view.Snapshot, view.Generation, put.Head); err != nil || present == tc.protected {
@@ -5339,6 +5365,13 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 				return view.Rows().VerifyGraphMetadata(ctx)
 			}); err != nil {
 				t.Fatal(err)
+			}
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.expired {
+				synctest.Test(t, run)
+			} else {
+				run(t)
 			}
 		})
 	}

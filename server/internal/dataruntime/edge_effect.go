@@ -323,7 +323,7 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 			for _, item := range items {
 				endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
 			}
-			if s.canStageDisjointEdgeEndpointsLocked(endpoints) || s.canStageProtectedEdgePutWithPendingOwnersLocked(items, endpoints) {
+			if s.canStageDisjointEdgeEndpointsLocked(endpoints) || s.canStageEdgePutWithSharedEndpointsLocked(items, endpoints, strict) {
 				return graph.PutEdgesCapturingStorageEffectsWithPendingOwners(ctx, items, ts, admission, strict)
 			}
 		}
@@ -336,10 +336,15 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 	return s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts), graphcache.EdgePutStorageEffects[string]{}, nil
 }
 
-// A protected Put can borrow shared endpoint rows if the tracked owners
-// preserve them. The accepted Edge pairs also scope every Source identity.
-func (s *Executor) canStageProtectedEdgePutWithPendingOwnersLocked(items []graphcache.EdgeItem[string], endpoints map[string]struct{}) bool {
-	if len(items) == 0 || slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return !item.NoEndpointCreation }) {
+// A Put can borrow shared endpoint rows when the tracked owners preserve
+// them. An implicit peer Put also needs the existing physical incidence.
+// Accepted Edge pairs scope every Source identity in either case.
+func (s *Executor) canStageEdgePutWithSharedEndpointsLocked(items []graphcache.EdgeItem[string], endpoints map[string]struct{}, strict bool) bool {
+	if len(items) == 0 {
+		return false
+	}
+	protected := items[0].NoEndpointCreation
+	if !protected && strict || slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return item.NoEndpointCreation != protected }) {
 		return false
 	}
 	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(items))
@@ -347,7 +352,12 @@ func (s *Executor) canStageProtectedEdgePutWithPendingOwnersLocked(items []graph
 		edges[graphcache.EdgeKey[string]{Tail: item.Tail, Head: item.Head}] = struct{}{}
 	}
 	return s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
-		if !pendingEffectPreservesEndpointKeys(op, endpoints) {
+		preserves := pendingEffectPreservesEndpointKeys(op, endpoints)
+		if !protected {
+			add, ok := op.(*graphAddEffectEnvelope)
+			preserves = ok && preserves && add.ownedRows.PreservesEndpointIncidence()
+		}
+		if !preserves {
 			return !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints)
 		}
 		return !pendingGraphEffectTouchesKeys(op, nil, func(key graphcache.EdgeKey[string]) bool {

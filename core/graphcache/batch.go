@@ -1169,7 +1169,8 @@ func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffectsOnCleanCut(ctx context
 // its original WAL owner. The caller excludes competing publication and
 // proves that all pending Graph WAL owners are disjoint from these Edges and
 // endpoints. A protected Put may share endpoints with an owner proved to
-// preserve their Vertex rows.
+// preserve their Vertex rows. A peer implicit Put additionally requires the
+// shared owner to preserve the existing physical incidence.
 func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffectsWithPendingOwners(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
 	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, edgePutPendingCut)
 }
