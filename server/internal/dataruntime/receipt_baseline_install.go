@@ -475,7 +475,7 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		}
 		defer storeStage.Abort()
 
-		graphStage, err := tarpInstall.projection.begin(s.runtime)
+		graphStage, err := tarpInstall.projection.begin(ctx, s.runtime)
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
 			return errReceiptBaselineInstallDrift
 		}

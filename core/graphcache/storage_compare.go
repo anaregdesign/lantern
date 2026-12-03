@@ -53,6 +53,11 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 	if clean && (c.storage == nil || view.Database() != c.storage.db) {
 		return false, nil
 	}
+	// A stale pin remains readable, but it cannot certify the current
+	// descriptor projection or its applied witnesses.
+	if c.storage != nil && (view.Database() != c.storage.db || view.Revision != c.storage.db.CommittedRevision()) {
+		return false, nil
+	}
 	if c.hasPendingVertexAbsencesLocked() {
 		return false, nil
 	}
@@ -89,9 +94,21 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		}
 		value, expiry, present, cold := c.vertices.PeekResident(row.Key)
 		if !present {
-			if !c.storage.readsOmittedVertexSlots() ||
-				!c.canOmitVertexDescriptorLocked(row.Key, row.Vertex.Expiration, c.storage.omitsFiniteIsolatedVertices) {
+			if !c.storage.readsOmittedVertexSlots() {
 				return false, nil
+			}
+			if !c.canOmitVertexDescriptorLocked(row.Key, row.Vertex.Expiration, c.storage.omitsFiniteIsolatedVertices) {
+				// Source-owning pending Adds can already have changed the
+				// applied incidence. Their separate reuse proof is narrower.
+				if len(adds) != 0 {
+					return false, nil
+				}
+				if err := c.checkOmittedConnectedSnapshotVertexLocked(ctx, view, row.Key, row.Vertex); err != nil {
+					if errors.Is(err, graphstore.ErrGenerationChanged) {
+						return false, nil
+					}
+					return false, err
+				}
 			}
 			// This payload is committed and verified even without a slot.
 			// Only the narrow payload replacement claim can use that fact.

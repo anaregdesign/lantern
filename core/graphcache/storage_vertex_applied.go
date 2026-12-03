@@ -96,16 +96,31 @@ func (c *GraphCache[S, T]) readOmittedVertexLocked(ctx context.Context, cut *gra
 // floors are certified. Logical reads and the explicitly scoped local Put
 // may borrow this proof from the same pinned storage cut.
 func (c *GraphCache[S, T]) checkConnectedVertexReadLocked(ctx context.Context, cut *graphstore.ReadView, key S) error {
+	err := c.checkConnectedVertexCutLocked(ctx, cut, key)
+	if err != nil && !errors.Is(err, ErrStoredVertexPutPreimage) {
+		return c.onlineStorageError(ctx, err)
+	}
+	return err
+}
+
+// A Snapshot's optional reuse probe can decline here while its caller
+// still has the detached staging route available.
+func (c *GraphCache[S, T]) checkConnectedVertexCutLocked(ctx context.Context, cut *graphstore.ReadView, key S) error {
 	_, barrierPending := c.vertexBarrierEdits[key]
 	_, tombstonePending := c.vertexTombstoneEdits[key]
+	witness := c.AppliedVertexTombstoneWitness()
 	if barrierPending || tombstonePending || c.vertexHLC[key] != (hlc.Timestamp{}) ||
-		!c.storage.readsSettledVertexBarriers() || !c.readsSettledVertexTombstones() || !c.AppliedVertexTombstoneWitness().Certified() {
+		!c.storage.readsSettledVertexBarriers() || !c.readsSettledVertexTombstones() || !witness.Certified() {
 		return ErrStoredVertexPutPreimage
 	}
-	if err := c.checkAppliedVertexTombstoneWitness(ctx, cut); err != nil {
+	got, err := cut.VertexTombstoneWitness(ctx)
+	if err != nil {
 		return err
 	}
-	degree, err := c.checkStoredEndpointIncidenceLocked(cut, key)
+	if got != witness {
+		return fmt.Errorf("%w: selected Vertex tombstone cut differs from the applied witness", graphstore.ErrInvalidRow)
+	}
+	degree, err := c.storedEndpointIncidenceOnCutLocked(cut, key)
 	if err != nil {
 		return err
 	}
@@ -220,20 +235,28 @@ func (c *GraphCache[S, T]) readStoredLogicalEndpointLocked(view *graphstore.Read
 }
 
 func (c *GraphCache[S, T]) checkStoredEndpointIncidenceLocked(view *graphstore.ReadView, key S) (graphstore.TopologyDegree, error) {
+	degree, err := c.storedEndpointIncidenceOnCutLocked(view, key)
+	if err != nil && !errors.Is(err, ErrStoredVertexPutPreimage) {
+		return graphstore.TopologyDegree{}, c.storage.fence(err)
+	}
+	return degree, err
+}
+
+func (c *GraphCache[S, T]) storedEndpointIncidenceOnCutLocked(view *graphstore.ReadView, key S) (graphstore.TopologyDegree, error) {
 	if c.storage.hasDetachedReset.Load() {
 		return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
 	}
 	rows := c.storage.rows
 	ready, err := rows.HasTopologyStats(view.Snapshot, view.Generation)
 	if err != nil {
-		return graphstore.TopologyDegree{}, c.storage.fence(err)
+		return graphstore.TopologyDegree{}, err
 	}
 	if !ready || !c.dict.edgeOnly {
-		return graphstore.TopologyDegree{}, c.storage.fence(fmt.Errorf("%w: stored Edge endpoint requires certified incidence", graphstore.ErrInvalidRow))
+		return graphstore.TopologyDegree{}, fmt.Errorf("%w: stored Edge endpoint requires certified incidence", graphstore.ErrInvalidRow)
 	}
 	committed, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
 	if err != nil {
-		return graphstore.TopologyDegree{}, c.storage.fence(err)
+		return graphstore.TopologyDegree{}, err
 	}
 	var applied graphstore.TopologyDegree
 	id, connected := c.dict.lookup(key)
@@ -241,12 +264,12 @@ func (c *GraphCache[S, T]) checkStoredEndpointIncidenceLocked(view *graphstore.R
 		applied.Out = uint64(c.edges.tf[id].count())
 		refs := uint64(c.dict.endpointReferences(id))
 		if refs < applied.Out {
-			return graphstore.TopologyDegree{}, c.storage.fence(fmt.Errorf("%w: endpoint references are below outgoing degree", graphstore.ErrInvalidRow))
+			return graphstore.TopologyDegree{}, fmt.Errorf("%w: endpoint references are below outgoing degree", graphstore.ErrInvalidRow)
 		}
 		applied.In = refs - applied.Out
 	}
 	if applied != committed {
-		return graphstore.TopologyDegree{}, c.storage.fence(fmt.Errorf("%w: stored Edge endpoint incidence differs from its committed cut", graphstore.ErrInvalidRow))
+		return graphstore.TopologyDegree{}, fmt.Errorf("%w: stored Edge endpoint incidence differs from its committed cut", graphstore.ErrInvalidRow)
 	}
 	return committed, nil
 }

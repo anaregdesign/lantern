@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -37,10 +38,11 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 		defer c.edges.unpinWeights()
 	}
 	finite := c.storage != nil && c.storage.omitsPermanentIsolatedVertices && c.storage.omitsFiniteIsolatedVertices
+	exactSparseBase := c.storage.readsOmittedVertexSlots() && c.storage.expectedGeneration == 0 && target.Database() == c.storage.db
 	var source *graphstore.ReadView
 	if c.storage != nil {
 		var err error
-		if finite {
+		if finite || exactSparseBase {
 			if target.Database() != c.storage.db || c.storage.expectedGeneration != 0 {
 				return graphstore.ErrGenerationChanged
 			}
@@ -72,7 +74,7 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 		if err := c.writeStorageGenerationVertexBarriers(ctx, rows, chunk, source); err != nil {
 			return err
 		}
-		if err := c.writeStorageGenerationFiniteVertices(ctx, rows, chunk, source, now); err != nil {
+		if err := c.writeStorageGenerationFiniteVertices(ctx, rows, chunk, source, now, exactSparseBase); err != nil {
 			return err
 		}
 	} else {
@@ -80,7 +82,7 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 		if err := c.StorageError(); err != nil {
 			return err
 		}
-		if err := c.writeStorageGenerationVertices(ctx, rows, chunk, source, now); err != nil {
+		if err := c.writeStorageGenerationVertices(ctx, rows, chunk, source, now, exactSparseBase); err != nil {
 			return err
 		}
 	}
@@ -168,7 +170,7 @@ func (c *GraphCache[S, T]) writeStorageGenerationVertexBarriers(ctx context.Cont
 // Walk the applied D3 family first, then let larger elapsed Vertex clocks
 // overwrite it while streaming primary/projection pairs. No expired-key map
 // or second pass over Vertex rows is needed.
-func (c *GraphCache[S, T]) writeStorageGenerationFiniteVertices(ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView, now time.Time) error {
+func (c *GraphCache[S, T]) writeStorageGenerationFiniteVertices(ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView, now time.Time, exactSparseBase bool) error {
 	sparse := c.storage.readsOmittedVertexSlots()
 	omitted := c.vertexCountLocked() - c.vertices.Count()
 	if omitted < 0 || !sparse && omitted != 0 {
@@ -215,7 +217,9 @@ func (c *GraphCache[S, T]) writeStorageGenerationFiniteVertices(ctx context.Cont
 			seenCold++
 		} else {
 			if !c.isolatedVertexLocked(raw.Key) {
-				return c.storage.fence(fmt.Errorf("%w: incident Vertex has no descriptor", graphstore.ErrInvalidRow))
+				if err := c.checkConnectedSnapshotExportVertexLocked(ctx, source, raw, exactSparseBase); err != nil {
+					return err
+				}
 			}
 			seenOmitted++
 		}
@@ -262,7 +266,7 @@ func (c *GraphCache[S, T]) stageStorageGenerationExpiryBarrier(rows *graphstore.
 	return rows.PutFloor(chunk, chunk.ID(), graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key}, graphstore.Floor{HLC: stamp})
 }
 
-func (c *GraphCache[S, T]) writeStorageGenerationVertices(ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView, now time.Time) error {
+func (c *GraphCache[S, T]) writeStorageGenerationVertices(ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView, now time.Time, exactSparseBase bool) error {
 	liveCold := 0
 	c.vertices.RangeResidentAt(now, func(key S, value T, expiry time.Time, cold bool) bool {
 		if err := ctx.Err(); err != nil {
@@ -317,7 +321,9 @@ func (c *GraphCache[S, T]) writeStorageGenerationVertices(ctx context.Context, r
 			return c.storage.fence(fmt.Errorf("%w: cold Vertex deadline changed", graphstore.ErrInvalidRow))
 		}
 		if !present && !c.permanentIsolatedVertexLocked(raw.Key, raw.Vertex.Expiration) {
-			return c.storage.fence(fmt.Errorf("%w: ineligible omitted Vertex descriptor", graphstore.ErrInvalidRow))
+			if err := c.checkConnectedSnapshotExportVertexLocked(ctx, source, raw, exactSparseBase); err != nil {
+				return err
+			}
 		}
 		vertex, err := c.storage.rows.DecodeVertexBytes(raw.Key, raw.Vertex)
 		if err != nil {
@@ -336,6 +342,22 @@ func (c *GraphCache[S, T]) writeStorageGenerationVertices(ctx context.Context, r
 		return c.storage.fence(fmt.Errorf("%w: committed cold Vertex rows disagree with the applied census", graphstore.ErrInvalidRow))
 	}
 	return ctx.Err()
+}
+
+func (c *GraphCache[S, T]) checkConnectedSnapshotExportVertexLocked(
+	ctx context.Context, source *graphstore.ReadView, raw graphstore.VertexEntry[S, []byte], exactSparseBase bool,
+) error {
+	if !raw.Vertex.Expiration.IsZero() || c.isolatedVertexLocked(raw.Key) {
+		return c.storage.fence(fmt.Errorf("%w: ineligible omitted Vertex descriptor", graphstore.ErrInvalidRow))
+	}
+	if !exactSparseBase {
+		return graphstore.ErrGenerationChanged
+	}
+	err := c.checkOmittedConnectedSnapshotVertexLocked(ctx, source, raw.Key, raw.Vertex)
+	if err != nil && !errors.Is(err, graphstore.ErrGenerationChanged) {
+		return c.onlineStorageError(ctx, err)
+	}
+	return err
 }
 
 // streamColdEdge copies a pinned bucket one Source at a time. The destination
