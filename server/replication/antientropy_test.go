@@ -113,6 +113,9 @@ func TestAntiEntropyCatchUpUsesCommittedOriginVector(t *testing.T) {
 	defer cancel()
 
 	driver.tickPeer(ctx, server.URL)
+	if status := peer.statusRequests(); len(status) != 1 || !status[0].GetResponderOriginOnly() {
+		t.Fatalf("ordinary anti-entropy must request the responder's point: %v", status)
+	}
 	subscribes, snapshots := peer.requests()
 	want := map[string]uint64{peerKey: 3, otherKey: 8}
 	if len(subscribes) != 1 || len(snapshots) != 0 ||
@@ -552,6 +555,9 @@ func TestAntiEntropySnapshotTailDrainsForeignOriginVector(t *testing.T) {
 				defer cancel()
 				if err := driver.snapshotFrom(ctx, server.URL); err != nil {
 					t.Fatalf("foreign tail catch-up: %v", err)
+				}
+				if status := peer.statusRequests(); len(status) != 1 || status[0].GetOriginScope() != nil {
+					t.Fatalf("reserved-tail catch-up requires the complete targets: %v", status)
 				}
 				state.mu.Lock()
 				defer state.mu.Unlock()

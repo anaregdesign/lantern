@@ -4154,14 +4154,18 @@ func (*SnapshotResponse_Receipt) isSnapshotResponse_Entry() {}
 
 func (*SnapshotResponse_EdgeContributionTombstone) isSnapshotResponse_Entry() {}
 
-// PeerStatusRequest is intentionally empty — the responder always
-// returns its full per-origin map. Future revisions may add an
-// optional origin filter without breaking the wire contract.
+// PeerStatusRequest selects the full committed vector when origin_scope is
+// absent. An explicit point selection returns at most one OriginState.
 type PeerStatusRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	NamespaceFormat string                 `protobuf:"bytes,1,opt,name=namespace_format,json=namespaceFormat,proto3" json:"namespace_format,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Types that are valid to be assigned to OriginScope:
+	//
+	//	*PeerStatusRequest_ResponderOriginOnly
+	//	*PeerStatusRequest_Origin
+	OriginScope   isPeerStatusRequest_OriginScope `protobuf_oneof:"origin_scope"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PeerStatusRequest) Reset() {
@@ -4200,6 +4204,49 @@ func (x *PeerStatusRequest) GetNamespaceFormat() string {
 	}
 	return ""
 }
+
+func (x *PeerStatusRequest) GetOriginScope() isPeerStatusRequest_OriginScope {
+	if x != nil {
+		return x.OriginScope
+	}
+	return nil
+}
+
+func (x *PeerStatusRequest) GetResponderOriginOnly() bool {
+	if x != nil {
+		if x, ok := x.OriginScope.(*PeerStatusRequest_ResponderOriginOnly); ok {
+			return x.ResponderOriginOnly
+		}
+	}
+	return false
+}
+
+func (x *PeerStatusRequest) GetOrigin() []byte {
+	if x != nil {
+		if x, ok := x.OriginScope.(*PeerStatusRequest_Origin); ok {
+			return x.Origin
+		}
+	}
+	return nil
+}
+
+type isPeerStatusRequest_OriginScope interface {
+	isPeerStatusRequest_OriginScope()
+}
+
+type PeerStatusRequest_ResponderOriginOnly struct {
+	// Selects the responder's own Origin. Must be true when present.
+	ResponderOriginOnly bool `protobuf:"varint,2,opt,name=responder_origin_only,json=responderOriginOnly,proto3,oneof"`
+}
+
+type PeerStatusRequest_Origin struct {
+	// Selects the exact nonzero 16-byte HLC NodeID.
+	Origin []byte `protobuf:"bytes,3,opt,name=origin,proto3,oneof"`
+}
+
+func (*PeerStatusRequest_ResponderOriginOnly) isPeerStatusRequest_OriginScope() {}
+
+func (*PeerStatusRequest_Origin) isPeerStatusRequest_OriginScope() {}
 
 // OriginState is the responder's last-applied position for a single
 // origin. origin is the 16-byte HLC NodeID; last_seq is the highest
@@ -4266,8 +4313,9 @@ func (x *OriginState) GetLastHlc() *HLCTimestamp {
 	return nil
 }
 
-// PeerStatusResponse carries the responder's per-origin convergence
-// map. Order is unspecified; callers index by origin.
+// PeerStatusResponse carries the requested committed Origin states. An
+// empty result for a point request means the Origin is absent from the
+// verified cut. Order is unspecified for the complete vector.
 //
 // self_origin names the responder's OWN 16-byte HLC NodeID so that
 // anti-entropy callers can pick out the row that represents this
@@ -4652,9 +4700,12 @@ const file_graph_v1_replication_proto_rawDesc = "" +
 	"\areceipt\x18\t \x01(\v2\x19.graph.v1.SnapshotReceiptH\x00R\areceipt\x12m\n" +
 	"\x1bedge_contribution_tombstone\x18\n" +
 	" \x01(\v2+.graph.v1.SnapshotEdgeContributionTombstoneH\x00R\x19edgeContributionTombstoneB\a\n" +
-	"\x05entry\">\n" +
+	"\x05entry\"\x9e\x01\n" +
 	"\x11PeerStatusRequest\x12)\n" +
-	"\x10namespace_format\x18\x01 \x01(\tR\x0fnamespaceFormat\"s\n" +
+	"\x10namespace_format\x18\x01 \x01(\tR\x0fnamespaceFormat\x124\n" +
+	"\x15responder_origin_only\x18\x02 \x01(\bH\x00R\x13responderOriginOnly\x12\x18\n" +
+	"\x06origin\x18\x03 \x01(\fH\x00R\x06originB\x0e\n" +
+	"\forigin_scope\"s\n" +
 	"\vOriginState\x12\x16\n" +
 	"\x06origin\x18\x01 \x01(\fR\x06origin\x12\x19\n" +
 	"\blast_seq\x18\x02 \x01(\x04R\alastSeq\x121\n" +
@@ -4975,6 +5026,10 @@ func file_graph_v1_replication_proto_init() {
 		(*SnapshotResponse_EdgeTombstone)(nil),
 		(*SnapshotResponse_Receipt)(nil),
 		(*SnapshotResponse_EdgeContributionTombstone)(nil),
+	}
+	file_graph_v1_replication_proto_msgTypes[45].OneofWrappers = []any{
+		(*PeerStatusRequest_ResponderOriginOnly)(nil),
+		(*PeerStatusRequest_Origin)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

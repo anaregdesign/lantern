@@ -341,6 +341,9 @@ func TestPumpFiltersProvenGraphOnlySelfEchoAtSource(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			err := pump.session(ctx, srv.URL)
+			if status := peer.statusRequests(); len(status) != 1 || !bytes.Equal(status[0].GetOrigin(), own[:]) {
+				t.Fatalf("ordinary Pump must request its local Origin point: %v", status)
+			}
 			subscribes, snapshots := peer.requests()
 			if tc.want == 0 {
 				if connect.CodeOf(err) != connect.CodeFailedPrecondition ||

@@ -1395,7 +1395,11 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	cli := graphv1connect.NewLanternReplicationServiceClient(
 		p.cfg.HTTPClient, baseURL,
 	)
-	status, err := cli.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{NamespaceFormat: p.cfg.NamespaceFormat}))
+	statusRequest := &pb.PeerStatusRequest{NamespaceFormat: p.cfg.NamespaceFormat}
+	if p.cfg.NodeID != (hlc.NodeID{}) {
+		statusRequest.OriginScope = &pb.PeerStatusRequest_Origin{Origin: p.cfg.NodeID[:]}
+	}
+	status, err := cli.PeerStatus(ctx, connect.NewRequest(statusRequest))
 	if err != nil {
 		return fmt.Errorf("peer capability status: %w", err)
 	}

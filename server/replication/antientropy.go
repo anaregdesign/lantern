@@ -302,7 +302,10 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		a.cfg.HTTPClient, baseURL,
 	)
 
-	resp, err := cli.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{NamespaceFormat: a.cfg.NamespaceFormat}))
+	resp, err := cli.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{
+		NamespaceFormat: a.cfg.NamespaceFormat,
+		OriginScope:     &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true},
+	}))
 	if err != nil {
 		log.Warn("anti-entropy: PeerStatus failed", slog.Any("err", err))
 		a.cfg.Metrics.OnAntiEntropyError(addr, "peerstatus_failed")

@@ -760,6 +760,10 @@ func (s *Replication) PeerStatus(ctx context.Context, req *pb.PeerStatusRequest)
 	if s.origins == nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("replication is not enabled on this server"))
 	}
+	origin, err := s.requestedPeerStatusOrigin(req)
+	if err != nil {
+		return nil, err
+	}
 	origins := make([]*pb.OriginState, 0)
 	appendOrigin := func(row OriginState) {
 		origins = append(origins, &pb.OriginState{
@@ -773,7 +777,17 @@ func (s *Replication) PeerStatus(ctx context.Context, req *pb.PeerStatusRequest)
 		if !ok || owner == nil || owner.runtime != s.runtime {
 			return nil, connect.NewError(connect.CodeUnavailable, errors.New("serving publication owner required for Tarp peer status"))
 		}
-		if err := owner.visitPeerOrigins(ctx, func(row OriginState) error { appendOrigin(row); return nil }); err != nil {
+		if err := owner.withPeerOriginCut(ctx, func(cut tarpPublishedOriginCut) error {
+			if origin == (hlc.NodeID{}) {
+				return cut.visit(ctx, func(row OriginState) error { appendOrigin(row); return nil })
+			}
+			row, err := cut.origin(ctx, origin)
+			if err != nil || row.seq == 0 {
+				return err
+			}
+			appendOrigin(OriginState{Origin: origin, LastSeq: row.seq, LastHLC: row.hlc})
+			return nil
+		}); err != nil {
 			return nil, err
 		}
 	} else {
@@ -786,7 +800,9 @@ func (s *Replication) PeerStatus(ctx context.Context, req *pb.PeerStatusRequest)
 			rows = s.origins.OriginStates()
 		}
 		for _, row := range rows {
-			appendOrigin(row)
+			if origin == (hlc.NodeID{}) || row.Origin == origin {
+				appendOrigin(row)
+			}
 		}
 	}
 	out := &pb.PeerStatusResponse{NamespaceFormat: s.namespaceFormat, Origins: origins}
@@ -803,6 +819,26 @@ func (s *Replication) PeerStatus(ctx context.Context, req *pb.PeerStatusRequest)
 		out.SelfOrigin = append([]byte(nil), nid[:]...)
 	}
 	return out, nil
+}
+
+func (s *Replication) requestedPeerStatusOrigin(req *pb.PeerStatusRequest) (hlc.NodeID, error) {
+	switch scope := req.GetOriginScope().(type) {
+	case nil:
+		return hlc.NodeID{}, nil
+	case *pb.PeerStatusRequest_ResponderOriginOnly:
+		if scope == nil || !scope.ResponderOriginOnly {
+			return hlc.NodeID{}, connect.NewError(connect.CodeInvalidArgument, errors.New("responder Origin must be explicitly selected"))
+		}
+		if s.clock == nil || s.clock.NodeID() == (hlc.NodeID{}) {
+			return hlc.NodeID{}, connect.NewError(connect.CodeUnavailable, errors.New("responder Origin is unavailable"))
+		}
+		return s.clock.NodeID(), nil
+	case *pb.PeerStatusRequest_Origin:
+		if scope != nil && len(scope.Origin) == len(hlc.NodeID{}) && !zeroNodeID(scope.Origin) {
+			return hlc.NodeID(scope.Origin), nil
+		}
+	}
+	return hlc.NodeID{}, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid requested Origin"))
 }
 
 func (s *Replication) requireDataFormat(format string) error {

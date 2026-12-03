@@ -5174,15 +5174,21 @@ class SnapshotResponse extends $pb.GeneratedMessage {
       $_ensure(9);
 }
 
-/// PeerStatusRequest is intentionally empty — the responder always
-/// returns its full per-origin map. Future revisions may add an
-/// optional origin filter without breaking the wire contract.
+enum PeerStatusRequest_OriginScope { responderOriginOnly, origin, notSet }
+
+/// PeerStatusRequest selects the full committed vector when origin_scope is
+/// absent. An explicit point selection returns at most one OriginState.
 class PeerStatusRequest extends $pb.GeneratedMessage {
   factory PeerStatusRequest({
     $core.String? namespaceFormat,
+    $core.bool? responderOriginOnly,
+    $core.List<$core.int>? origin,
   }) {
     final result = create();
     if (namespaceFormat != null) result.namespaceFormat = namespaceFormat;
+    if (responderOriginOnly != null)
+      result.responderOriginOnly = responderOriginOnly;
+    if (origin != null) result.origin = origin;
     return result;
   }
 
@@ -5195,11 +5201,21 @@ class PeerStatusRequest extends $pb.GeneratedMessage {
           [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
       create()..mergeFromJson(json, registry);
 
+  static const $core.Map<$core.int, PeerStatusRequest_OriginScope>
+      _PeerStatusRequest_OriginScopeByTag = {
+    2: PeerStatusRequest_OriginScope.responderOriginOnly,
+    3: PeerStatusRequest_OriginScope.origin,
+    0: PeerStatusRequest_OriginScope.notSet
+  };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
       _omitMessageNames ? '' : 'PeerStatusRequest',
       package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
       createEmptyInstance: create)
+    ..oo(0, [2, 3])
     ..aOS(1, _omitFieldNames ? '' : 'namespaceFormat')
+    ..aOB(2, _omitFieldNames ? '' : 'responderOriginOnly')
+    ..a<$core.List<$core.int>>(
+        3, _omitFieldNames ? '' : 'origin', $pb.PbFieldType.OY)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -5221,6 +5237,14 @@ class PeerStatusRequest extends $pb.GeneratedMessage {
       $pb.GeneratedMessage.$_defaultFor<PeerStatusRequest>(create);
   static PeerStatusRequest? _defaultInstance;
 
+  @$pb.TagNumber(2)
+  @$pb.TagNumber(3)
+  PeerStatusRequest_OriginScope whichOriginScope() =>
+      _PeerStatusRequest_OriginScopeByTag[$_whichOneof(0)]!;
+  @$pb.TagNumber(2)
+  @$pb.TagNumber(3)
+  void clearOriginScope() => $_clearField($_whichOneof(0));
+
   @$pb.TagNumber(1)
   $core.String get namespaceFormat => $_getSZ(0);
   @$pb.TagNumber(1)
@@ -5229,6 +5253,26 @@ class PeerStatusRequest extends $pb.GeneratedMessage {
   $core.bool hasNamespaceFormat() => $_has(0);
   @$pb.TagNumber(1)
   void clearNamespaceFormat() => $_clearField(1);
+
+  /// Selects the responder's own Origin. Must be true when present.
+  @$pb.TagNumber(2)
+  $core.bool get responderOriginOnly => $_getBF(1);
+  @$pb.TagNumber(2)
+  set responderOriginOnly($core.bool value) => $_setBool(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasResponderOriginOnly() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearResponderOriginOnly() => $_clearField(2);
+
+  /// Selects the exact nonzero 16-byte HLC NodeID.
+  @$pb.TagNumber(3)
+  $core.List<$core.int> get origin => $_getN(2);
+  @$pb.TagNumber(3)
+  set origin($core.List<$core.int> value) => $_setBytes(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasOrigin() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearOrigin() => $_clearField(3);
 }
 
 /// OriginState is the responder's last-applied position for a single
@@ -5319,8 +5363,9 @@ class OriginState extends $pb.GeneratedMessage {
   HLCTimestamp ensureLastHlc() => $_ensure(2);
 }
 
-/// PeerStatusResponse carries the responder's per-origin convergence
-/// map. Order is unspecified; callers index by origin.
+/// PeerStatusResponse carries the requested committed Origin states. An
+/// empty result for a point request means the Origin is absent from the
+/// verified cut. Order is unspecified for the complete vector.
 ///
 /// self_origin names the responder's OWN 16-byte HLC NodeID so that
 /// anti-entropy callers can pick out the row that represents this

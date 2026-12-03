@@ -167,6 +167,10 @@ func TestTarpPublishedOriginsRejectUnprovedCut(t *testing.T) {
 			if status, err := rt.Replication().PeerStatus(ctx, &pb.PeerStatusRequest{}); status != nil || connect.CodeOf(err) != connect.CodeDataLoss {
 				t.Fatalf("unproved PeerStatus = %v, %v", status, err)
 			}
+			point := &pb.PeerStatusRequest{OriginScope: &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true}}
+			if status, err := rt.Replication().PeerStatus(ctx, point); status != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+				t.Fatalf("unproved point PeerStatus = %v, %v", status, err)
+			}
 			if cursor, err := s.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
 				t.Fatalf("unproved resume cursor = %v, %v", cursor, err)
 			}

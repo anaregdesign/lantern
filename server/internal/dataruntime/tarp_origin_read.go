@@ -433,7 +433,7 @@ func visitOriginsAtCut(ctx context.Context, source OriginStatesProvider, visit f
 	return graphReadError(ctx.Err())
 }
 
-func (s *Executor) visitPeerOrigins(ctx context.Context, visit func(OriginState) error) error {
+func (s *Executor) withPeerOriginCut(ctx context.Context, read func(tarpPublishedOriginCut) error) error {
 	var cut tarpPublishedOriginCut
 	var pinErr error
 	err := s.withReplicationSnapshotCut(func() { cut, pinErr = s.pinPublishedOrigins(ctx) })
@@ -444,7 +444,7 @@ func (s *Executor) visitPeerOrigins(ctx context.Context, visit func(OriginState)
 	if pinErr != nil {
 		return pinErr
 	}
-	return cut.visit(ctx, visit)
+	return read(cut)
 }
 
 type receiptBaselineOriginObservation struct {

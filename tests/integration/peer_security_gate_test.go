@@ -38,6 +38,7 @@ import (
 	"github.com/anaregdesign/lantern/server/provider"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/lantern/server/service"
+	"google.golang.org/protobuf/proto"
 )
 
 type peerSocketWrite struct {
@@ -1228,6 +1229,86 @@ func TestPeerSecurityRealConnectAdmissionRemovalAndRestart(t *testing.T) {
 	}
 	if _, err := f.runtimes[1].ApprovedOrigins(); err == nil {
 		t.Fatal("locally removed replica retained outbound authority")
+	}
+}
+
+func TestPeerSecurityOriginPointStatusOverPrivateTLS(t *testing.T) {
+	f := newPeerSecurityFixture(t, peerSecurityOptions{
+		Mount: func(f *peerSecurityFixture, i int, runtime *service.ServingRuntime, _ *http.ServeMux) {
+			runtime.Replication().WithSearchConfig(f.primary[i])
+		},
+	})
+	ctx := t.Context()
+	const namespace = "namespaced-v1"
+	responder, foreign, absent := f.data[0].NodeID(), hlc.NodeID{0x70}, hlc.NodeID{0x71}
+	client := graphv1connect.NewLanternReplicationServiceClient(f.runtimes[1].HTTPClient(), f.servers[0].URL)
+	self := &pb.PeerStatusRequest{NamespaceFormat: namespace, OriginScope: &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true}}
+	point := func(origin hlc.NodeID) *pb.PeerStatusRequest {
+		return &pb.PeerStatusRequest{NamespaceFormat: namespace, OriginScope: &pb.PeerStatusRequest_Origin{Origin: origin[:]}}
+	}
+	get := func(req *pb.PeerStatusRequest) *pb.PeerStatusResponse {
+		t.Helper()
+		resp, err := client.PeerStatus(ctx, connect.NewRequest(req))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.Msg
+	}
+	if status := get(self); len(status.GetOrigins()) != 0 || !bytes.Equal(status.GetSelfOrigin(), responder[:]) {
+		t.Fatalf("fresh responder status = %v", status)
+	}
+	if _, err := f.primary[0].PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "data:local"}}); err != nil {
+		t.Fatal(err)
+	}
+	stamp := &pb.HLCTimestamp{WallNs: time.Now().UnixNano(), NodeId: foreign[:]}
+	if err := f.primary[0].ApplyMutation(ctx, &pb.Mutation{
+		Origin: foreign[:], Seq: 1, Hlc: stamp, NamespaceFormat: namespace,
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: "data:relayed"},
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	whole := get(&pb.PeerStatusRequest{NamespaceFormat: namespace})
+	if len(whole.GetOrigins()) != 2 || whole.GetSearchConfigFingerprint() == "" {
+		t.Fatalf("complete PeerStatus = %v", whole)
+	}
+	expected := make(map[hlc.NodeID]*pb.OriginState)
+	for _, row := range whole.GetOrigins() {
+		expected[hlc.NodeID(row.GetOrigin())] = row
+	}
+	if !proto.Equal(expected[foreign].GetLastHlc(), stamp) {
+		t.Fatalf("relayed Origin lost its accepted HLC: %v", expected[foreign])
+	}
+	check := func(status *pb.PeerStatusResponse, want *pb.OriginState) {
+		t.Helper()
+		if status.GetNamespaceFormat() != whole.GetNamespaceFormat() ||
+			status.GetRequiredSnapshotFormat() != whole.GetRequiredSnapshotFormat() ||
+			status.GetSearchConfigFingerprint() != whole.GetSearchConfigFingerprint() ||
+			!bytes.Equal(status.GetSelfOrigin(), whole.GetSelfOrigin()) {
+			t.Fatalf("point PeerStatus changed readiness metadata: %v", status)
+		}
+		if origins := status.GetOrigins(); want == nil && len(origins) != 0 ||
+			want != nil && (len(origins) != 1 || !proto.Equal(origins[0], want)) {
+			t.Fatalf("point PeerStatus Origins = %v, want %v", origins, want)
+		}
+	}
+	check(get(self), expected[responder])
+	check(get(point(foreign)), expected[foreign])
+	check(get(point(absent)), nil)
+	for _, invalid := range []*pb.PeerStatusRequest{
+		point(hlc.NodeID{}),
+		{NamespaceFormat: namespace, OriginScope: &pb.PeerStatusRequest_Origin{Origin: []byte{1}}},
+		{NamespaceFormat: namespace, OriginScope: &pb.PeerStatusRequest_ResponderOriginOnly{}},
+	} {
+		if _, err := client.PeerStatus(ctx, connect.NewRequest(invalid)); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("invalid point selection admitted: %v", err)
+		}
+	}
+	unauthorized := connect.NewRequest(point(foreign))
+	unauthorized.Header().Set("Authorization", "Bearer "+testToken)
+	if _, err := client.PeerStatus(ctx, unauthorized); err == nil {
+		t.Fatal("public credential entered the private point lookup")
 	}
 }
 

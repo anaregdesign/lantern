@@ -186,6 +186,7 @@ type installerTestPeer struct {
 	resumeFloor           map[string]uint64
 	subscribeMutation     *pb.Mutation
 	subscribeMutations    []*pb.Mutation
+	peerStatusRequests    []*pb.PeerStatusRequest
 	subscribeRequests     []*pb.SubscribeRequest
 	snapshotRequests      []*pb.SnapshotRequest
 	snapshotTailValues    []string
@@ -194,9 +195,12 @@ type installerTestPeer struct {
 }
 
 func (p *installerTestPeer) PeerStatus(
-	context.Context,
-	*connect.Request[pb.PeerStatusRequest],
+	_ context.Context,
+	req *connect.Request[pb.PeerStatusRequest],
 ) (*connect.Response[pb.PeerStatusResponse], error) {
+	p.mu.Lock()
+	p.peerStatusRequests = append(p.peerStatusRequests, proto.CloneOf(req.Msg))
+	p.mu.Unlock()
 	response := &pb.PeerStatusResponse{
 		RequiredSnapshotFormat: p.requiredFormat,
 	}
@@ -213,6 +217,12 @@ func (p *installerTestPeer) PeerStatus(
 		response.Origins = append(response.Origins, proto.Clone(origin).(*pb.OriginState))
 	}
 	return connect.NewResponse(response), nil
+}
+
+func (p *installerTestPeer) statusRequests() []*pb.PeerStatusRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]*pb.PeerStatusRequest(nil), p.peerStatusRequests...)
 }
 
 func (p *installerTestPeer) Subscribe(

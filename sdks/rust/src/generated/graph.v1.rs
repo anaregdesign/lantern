@@ -8172,13 +8172,26 @@ pub mod snapshot_response {
         EdgeContributionTombstone(super::SnapshotEdgeContributionTombstone),
     }
 }
-/// PeerStatusRequest is intentionally empty — the responder always
-/// returns its full per-origin map. Future revisions may add an
-/// optional origin filter without breaking the wire contract.
+/// PeerStatusRequest selects the full committed vector when origin_scope is
+/// absent. An explicit point selection returns at most one OriginState.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PeerStatusRequest {
     #[prost(string, tag = "1")]
     pub namespace_format: ::prost::alloc::string::String,
+    #[prost(oneof = "peer_status_request::OriginScope", tags = "2, 3")]
+    pub origin_scope: ::core::option::Option<peer_status_request::OriginScope>,
+}
+/// Nested message and enum types in `PeerStatusRequest`.
+pub mod peer_status_request {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum OriginScope {
+        /// Selects the responder's own Origin. Must be true when present.
+        #[prost(bool, tag = "2")]
+        ResponderOriginOnly(bool),
+        /// Selects the exact nonzero 16-byte HLC NodeID.
+        #[prost(bytes, tag = "3")]
+        Origin(::prost::alloc::vec::Vec<u8>),
+    }
 }
 /// OriginState is the responder's last-applied position for a single
 /// origin. origin is the 16-byte HLC NodeID; last_seq is the highest
@@ -8194,8 +8207,9 @@ pub struct OriginState {
     #[prost(message, optional, tag = "3")]
     pub last_hlc: ::core::option::Option<HlcTimestamp>,
 }
-/// PeerStatusResponse carries the responder's per-origin convergence
-/// map. Order is unspecified; callers index by origin.
+/// PeerStatusResponse carries the requested committed Origin states. An
+/// empty result for a point request means the Origin is absent from the
+/// verified cut. Order is unspecified for the complete vector.
 ///
 /// self_origin names the responder's OWN 16-byte HLC NodeID so that
 /// anti-entropy callers can pick out the row that represents this
