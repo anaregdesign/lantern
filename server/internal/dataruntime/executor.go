@@ -615,11 +615,16 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 			}
 		}
 		if handled, err := s.visitGraphFirstResumeOrigins(ctx, add); handled {
-			s.replicationCutMu.RUnlock()
-			if err != nil {
+			if err == nil {
+				s.replicationCutMu.RUnlock()
+				return cursor, nil
+			}
+			if !s.runtime.ReceiptsEnabled() || connect.CodeOf(err) != connect.CodeUnavailable {
+				s.replicationCutMu.RUnlock()
 				return nil, err
 			}
-			return cursor, nil
+			// Replace any partial scan with the complete recovery vector.
+			clear(cursor)
 		}
 		// A graph-first fault with incomplete ownership still needs its
 		// recovery projection. Selected and healthy origins use this cut.

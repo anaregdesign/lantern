@@ -547,11 +547,21 @@ func (s *Executor) anyPendingGraphEffect(match func(mutationlog.MutationOp) bool
 		if covered == s.publicationFaultCount {
 			return false
 		}
+		// A native drain applies only the next Origin sequence. Keep its
+		// unreleased owner in the bounded queue even without an index entry.
+		for origin, queue := range s.pendingMutations {
+			if s.provedPeerGraphOwner(origin) != nil {
+				continue
+			}
+			for _, pending := range queue {
+				if overlaps(pending) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	for origin, queue := range s.pendingMutations {
-		if s.provedPeerGraphOwner(origin) != nil {
-			continue
-		}
 		if overlaps(queue[s.origins.LocalSeq(origin)+1]) {
 			return true
 		}

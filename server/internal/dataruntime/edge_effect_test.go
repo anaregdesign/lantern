@@ -3561,13 +3561,13 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit, mixed bool
 		s.replicationCutMu.Lock()
 		defer s.replicationCutMu.Unlock()
 		delete(s.pendingGraphOwners, owner)
-		if !s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool { return op == retained.walOp }) {
-			t.Fatal("missing indexed proof lost the conservative overlap guard")
-		}
-		s.pendingGraphOwners[owner] = retained
 		s.origins.mu.Lock()
 		s.origins.m[owner] = originRow{seq: ^uint64(0), hlc: hlcFromProto(reset.GetHlc())}
 		s.origins.mu.Unlock()
+		if !s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool { return op == retained.walOp }) {
+			t.Fatal("the native pending queue lost an applied overlap without the index and tracker")
+		}
+		s.pendingGraphOwners[owner] = retained
 	}()
 	if err := s.ApplyMutation(ctx, overlap); connect.CodeOf(err) != connect.CodeUnavailable || rt.graph.StorageError() != nil {
 		t.Fatalf("overlapping Add should wait without a storage fault: %v (storage %v)", err, rt.graph.StorageError())
