@@ -34,7 +34,7 @@ func (f *Failover) NewContribID() (ContribID, error) {
 // endpoint and sticks the failover cursor to that endpoint.
 func (f *Failover) GetReceiptCapability(ctx context.Context) (ReceiptCapability, error) {
 	var capability ReceiptCapability
-	err := f.call(ctx, "GetReceiptCapability", func(l failoverNode) error {
+	err := f.call(ctx, "GetReceiptCapability", func(l *Lantern) error {
 		var err error
 		capability, err = l.GetReceiptCapability(ctx)
 		return err
@@ -46,7 +46,7 @@ func (f *Failover) GetReceiptCapability(ctx context.Context) (ReceiptCapability,
 // NOT_YET_OBSERVED result from a replica is not proof of non-execution.
 func (f *Failover) GetReceiptStatuses(ctx context.Context, ids []ReceiptOperationID) ([]ReceiptStatus, error) {
 	var statuses []ReceiptStatus
-	err := f.call(ctx, "GetReceiptStatuses", func(l failoverNode) error {
+	err := f.call(ctx, "GetReceiptStatuses", func(l *Lantern) error {
 		var err error
 		statuses, err = l.GetReceiptStatuses(ctx, ids)
 		return err
@@ -112,7 +112,7 @@ func (f *Failover) putVerticesWithReceipt(
 		method = "PutVerticesIfAbsentWithReceipt"
 	}
 	var results []VertexPutReceiptResult
-	err = f.callNode(ctx, idx, method, func(node failoverNode) error {
+	err = f.callNode(ctx, idx, method, func(node *Lantern) error {
 		var callErr error
 		if ifAbsent {
 			results, callErr = node.PutVerticesIfAbsentWithReceipt(ctx, stableInputs, stableContext)
@@ -228,7 +228,7 @@ func (f *Failover) DeleteVerticesWithReceipt(
 	f.cur.Stick(idx)
 
 	var results []VertexDeleteReceiptResult
-	err = f.callNode(ctx, idx, "DeleteVerticesWithReceipt", func(node failoverNode) error {
+	err = f.callNode(ctx, idx, "DeleteVerticesWithReceipt", func(node *Lantern) error {
 		var callErr error
 		results, callErr = node.DeleteVerticesWithReceipt(ctx, stableKeys, stableContext)
 		return callErr
@@ -278,7 +278,7 @@ func (f *Failover) DeleteEdgesWithReceipt(
 	f.cur.Stick(idx)
 
 	var results []EdgeDeleteReceiptResult
-	err = f.callNode(ctx, idx, "DeleteEdgesWithReceipt", func(l failoverNode) error {
+	err = f.callNode(ctx, idx, "DeleteEdgesWithReceipt", func(l *Lantern) error {
 		var err error
 		results, err = l.DeleteEdgesWithReceipt(ctx, stableRefs, stableContext)
 		return err
@@ -304,7 +304,7 @@ func (f *Failover) DeleteEdgeContributionsWithReceipt(
 	f.cur.Stick(idx)
 
 	var results []EdgeContributionDeleteReceiptResult
-	err = f.callNode(ctx, idx, "DeleteEdgeContributionsWithReceipt", func(node failoverNode) error {
+	err = f.callNode(ctx, idx, "DeleteEdgeContributionsWithReceipt", func(node *Lantern) error {
 		var callErr error
 		results, callErr = node.DeleteEdgeContributionsWithReceipt(ctx, stableRefs, stableContext)
 		return callErr
@@ -416,7 +416,7 @@ func (f *Failover) AddEdgesWithReceipt(
 	f.cur.Stick(idx)
 
 	var results []EdgeAddReceiptResult
-	err = f.callNode(ctx, idx, "AddEdgesWithReceipt", func(node failoverNode) error {
+	err = f.callNode(ctx, idx, "AddEdgesWithReceipt", func(node *Lantern) error {
 		var callErr error
 		results, callErr = node.AddEdgesWithReceipt(ctx, stableInputs, stableContext)
 		return callErr

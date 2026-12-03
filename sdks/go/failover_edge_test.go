@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/sdks/go/internal/contribid"
 )
 
@@ -18,32 +19,34 @@ func TestFailoverContributionDeleteAndExplicitAddDoNotRotate(t *testing.T) {
 	firstDeletes, secondDeletes := 0, 0
 	firstAdds, secondAdds := 0, 0
 	first := &fakeNode{
-		deleteEdgeContributionsFn: func(_ context.Context, got []EdgeContributionRef) ([]bool, int, error) {
+		deleteEdgeContributionsFn: func(_ context.Context, req *pb.DeleteEdgeContributionsRequest) (*pb.DeleteEdgeContributionsResponse, error) {
 			firstDeletes++
-			if len(got) != 1 || got[0] != ref {
+			got := req.GetContributions()
+			if len(got) != 1 || got[0].GetTail() != ref.Tail || got[0].GetHead() != ref.Head || !bytes.Equal(got[0].GetContribId(), id.Bytes()) {
 				t.Fatalf("refs = %+v", got)
 			}
-			return nil, 0, wrapConnectErr(connect.NewError(connect.CodeUnavailable, errors.New("response lost")))
+			return nil, connect.NewError(connect.CodeUnavailable, errors.New("response lost"))
 		},
-		addEdgesWithIDsFn: func(_ context.Context, got []EdgeInput, ids [][]byte) ([]float32, error) {
+		addEdgesFn: func(_ context.Context, req *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 			firstAdds++
+			got, ids := req.GetEdges(), req.GetContribIds()
 			if len(got) != 1 || len(ids) != 1 || !bytes.Equal(ids[0], id.Bytes()) {
 				t.Fatalf("explicit Add inputs=%+v IDs=%x", got, ids)
 			}
-			return nil, wrapConnectErr(connect.NewError(connect.CodeUnavailable, errors.New("response lost")))
+			return nil, connect.NewError(connect.CodeUnavailable, errors.New("response lost"))
 		},
 	}
 	second := &fakeNode{
-		deleteEdgeContributionsFn: func(context.Context, []EdgeContributionRef) ([]bool, int, error) {
+		deleteEdgeContributionsFn: func(context.Context, *pb.DeleteEdgeContributionsRequest) (*pb.DeleteEdgeContributionsResponse, error) {
 			secondDeletes++
-			return []bool{true}, 1, nil
+			return &pb.DeleteEdgeContributionsResponse{Deleted: 1, Existed: []bool{true}}, nil
 		},
-		addEdgesWithIDsFn: func(context.Context, []EdgeInput, [][]byte) ([]float32, error) {
+		addEdgesFn: func(context.Context, *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 			secondAdds++
-			return []float32{1}, nil
+			return &pb.AddEdgesResponse{EffectiveWeights: []float32{1}}, nil
 		},
 	}
-	f := &Failover{nodes: []failoverNode{first, second}, retry: testRetryPolicy(3)}
+	f := &Failover{nodes: fakeLanterns(t, first, second), retry: testRetryPolicy(3)}
 	if _, err := f.DeleteEdgeContribution(context.Background(), ref.Tail, ref.Head, id); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("DeleteEdgeContribution = %v", err)
 	}
@@ -58,21 +61,22 @@ func TestFailoverContributionDeleteAndExplicitAddDoNotRotate(t *testing.T) {
 func TestFailover_ResponseLossAfterAddAndInterveningDelete(t *testing.T) {
 	var firstCalls, secondCalls int
 	var live bool
-	node0 := &fakeNode{addEdgeAtWithIDsFn: func(_ context.Context, _, _ string, _ float32, _ time.Time, ids [][]byte) (float32, error) {
+	node0 := &fakeNode{addEdgesFn: func(_ context.Context, req *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 		firstCalls++
+		ids := req.GetContribIds()
 		if len(ids) != 1 || len(ids[0]) != ContribIDSize {
 			t.Fatalf("ContribIDs = %x, want one %d-byte ID", ids, ContribIDSize)
 		}
 		live = true  // Add committed before its response was lost.
 		live = false // An intervening Delete removed the contribution and its ID.
-		return 0, unavailableErr()
+		return nil, unavailableErr()
 	}}
-	node1 := &fakeNode{addEdgeAtWithIDsFn: func(context.Context, string, string, float32, time.Time, [][]byte) (float32, error) {
+	node1 := &fakeNode{addEdgesFn: func(context.Context, *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 		secondCalls++
 		live = true // A ContribID-only replay would recreate the deleted edge.
-		return 1, nil
+		return &pb.AddEdgesResponse{EffectiveWeights: []float32{1}}, nil
 	}}
-	f := &Failover{nodes: []failoverNode{node0, node1}, retry: testRetryPolicy(3), contribIDs: new(contribid.Generator)}
+	f := &Failover{nodes: fakeLanterns(t, node0, node1), retry: testRetryPolicy(3), contribIDs: new(contribid.Generator)}
 
 	if weight, err := f.AddEdge(context.Background(), "a", "b", 1, time.Minute); !errors.Is(err, ErrUnavailable) || weight != 0 {
 		t.Fatalf("AddEdge = (%v, %v), want ambiguous ErrUnavailable", weight, err)
@@ -88,16 +92,17 @@ func TestFailover_AddDecayingEdge(t *testing.T) {
 	opts := DecayOpts{InitialWeight: 16, Ratio: 0.5, Steps: 5, Interval: time.Second}
 
 	t.Run("returns post-add live weight on success", func(t *testing.T) {
-		node := &fakeNode{addEdgesWithIDsFn: func(_ context.Context, inputs []EdgeInput, _ [][]byte) ([]float32, error) {
+		node := &fakeNode{addEdgesFn: func(_ context.Context, req *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
+			inputs := req.GetEdges()
 			eff := make([]float32, len(inputs))
 			var running float32
 			for i, in := range inputs {
-				running += in.Weight
+				running += in.GetWeight()
 				eff[i] = running
 			}
-			return eff, nil
+			return &pb.AddEdgesResponse{EffectiveWeights: eff}, nil
 		}}
-		f := &Failover{nodes: []failoverNode{node}}
+		f := &Failover{nodes: fakeLanterns(t, node)}
 
 		got, err := f.AddDecayingEdge(context.Background(), "a", "b", opts)
 		if err != nil {
@@ -110,20 +115,19 @@ func TestFailover_AddDecayingEdge(t *testing.T) {
 
 	t.Run("response loss stops without replaying contributions", func(t *testing.T) {
 		var firstCalls, secondCalls int
-		var inputs []EdgeInput
+		var inputs []*pb.Edge
 		var ids [][]byte
-		first := &fakeNode{addEdgesWithIDsFn: func(_ context.Context, gotInputs []EdgeInput, gotIDs [][]byte) ([]float32, error) {
+		first := &fakeNode{addEdgesFn: func(_ context.Context, req *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 			firstCalls++
-			inputs = append([]EdgeInput(nil), gotInputs...)
-			ids = gotIDs
+			inputs, ids = req.GetEdges(), req.GetContribIds()
 			return nil, unavailableErr()
 		}}
-		second := &fakeNode{addEdgesWithIDsFn: func(context.Context, []EdgeInput, [][]byte) ([]float32, error) {
+		second := &fakeNode{addEdgesFn: func(context.Context, *pb.AddEdgesRequest) (*pb.AddEdgesResponse, error) {
 			secondCalls++
-			return []float32{16}, nil
+			return &pb.AddEdgesResponse{EffectiveWeights: []float32{16}}, nil
 		}}
 		f := &Failover{
-			nodes:      []failoverNode{first, second},
+			nodes:      fakeLanterns(t, first, second),
 			retry:      testRetryPolicy(3),
 			contribIDs: new(contribid.Generator),
 		}
