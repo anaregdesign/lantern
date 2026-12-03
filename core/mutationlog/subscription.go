@@ -117,19 +117,21 @@ func (l *Log) SubscribeStream(fromSeq uint64, filter func(Entry) bool) (*Subscri
 		defer close(state.stopped)
 		defer close(out)
 		defer state.finish(nil)
+		defer func() {
+			l.subsMu.Lock()
+			if _, ok := l.subscribers[live]; ok {
+				delete(l.subscribers, live)
+				close(live.ch)
+			}
+			l.subsMu.Unlock()
+			// No dispatcher can enqueue after unregistration. Discard
+			// unread entries now, even if a paused receiver still owns Close.
+			// An unregistered replay can have an open but empty channel.
+			for len(live.ch) > 0 {
+				<-live.ch
+			}
+		}()
 		defer replay.close()
-		if l.retained != nil {
-			// A replay whose durable view fails is still registered for
-			// lifecycle notifications until this forwarder exits.
-			defer func() {
-				l.subsMu.Lock()
-				if _, ok := l.subscribers[live]; ok {
-					delete(l.subscribers, live)
-					close(live.ch)
-				}
-				l.subsMu.Unlock()
-			}()
-		}
 		for {
 			for _, ref := range replay.entries {
 				select {
