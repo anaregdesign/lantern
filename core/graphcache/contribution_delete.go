@@ -141,13 +141,14 @@ func (c *GraphCache[S, T]) DeleteEdgeContributionsHLCDecisions(
 	return outcomes, err
 }
 
-// ApplyReplicatedEdgeContributionDeletes applies peer input to the current
-// applied graph and returns its exact committed-row edit for WAL publication.
-// The serving caller must serialize plan, apply, and WAL repair.
-func (c *GraphCache[S, T]) ApplyReplicatedEdgeContributionDeletes(
-	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
+// ApplyContributionDeletesCapturingRows applies the current graph decision
+// and captures exact committed Source preimages before touching the graph.
+// The serving caller must serialize plan, apply, and WAL repair. Strict
+// local calls enforce the usual causal capacity before applying.
+func (c *GraphCache[S, T]) ApplyContributionDeletesCapturingRows(
+	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time, strict bool,
 ) (DeleteOutcomes, *AppliedContributionDeletes[S, T], error) {
-	return c.deleteEdgeContributionsHLC(keys, ts, expiration, false, true)
+	return c.deleteEdgeContributionsHLC(keys, ts, expiration, strict, true)
 }
 
 func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(

@@ -1,9 +1,11 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -11,12 +13,16 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestGraphMutationDefiniteAbortThenOtherOrigin(t *testing.T) {
@@ -258,4 +264,198 @@ func TestGraphMutationRelayPreservesOriginAndRecoveryProjection(t *testing.T) {
 			t.Fatal("receipt half lost")
 		}
 	})
+}
+
+func TestSparseReceiptGraphMutationPreservesMixedOriginAndColdEndpoints(t *testing.T) {
+	ctx := t.Context()
+	cfg := durableRuntimeTestConfig("")
+	cfg.ConfigureGraph = func(c *graphcache.GraphCache[string, *pb.Vertex]) error {
+		c.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(c)
+		return nil
+	}
+	origin, source := openTarpReceiptTestRuntimeWithStoragePolicy(t, t.TempDir(), cfg, true, true)
+	receiverCfg := cfg
+	receiverCfg.NodeID = hlc.NodeID{0x72}
+	dir := t.TempDir()
+	receiver, sink := openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, receiverCfg, true, true)
+	const tail, head = "omitted-tail", "changed-head"
+	deadline := time.Now().Add(30 * time.Minute)
+	vertex := func(key, value string, expiry time.Time) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}, Expiration: timestamppb.New(expiry)}
+	}
+	untouched := vertex(tail, "original finite tail", deadline)
+	originHead := vertex(head, "origin head", deadline)
+	receiverHead := vertex(head, "receiver newer head", deadline.Add(time.Minute))
+	if _, err := source.PutVertices(ctx, &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{untouched}, ReceiptContext: publicReceiptContext(t, origin, 0x51, 1),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seed := mustRetainedPayloads(t, origin.log)[0].Op.(*vertexPutReceiptEnvelope)
+	seedWire, err := seed.ReplicationMutation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = sink.ApplyMutation(ctx, seedWire); err != nil {
+		t.Fatal(err)
+	}
+	readVertex := func(s *Executor, key string, want *pb.Vertex) {
+		t.Helper()
+		got, err := s.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		if want == nil {
+			if connect.CodeOf(err) != connect.CodeNotFound {
+				t.Fatalf("Vertex %q = %v/%v, want absent", key, got, err)
+			}
+		} else if err != nil || !proto.Equal(got.GetVertex(), want) {
+			t.Fatalf("Vertex %q = %v/%v, want %v", key, got, err, want)
+		}
+	}
+	readEdge := func(s *Executor, present bool) {
+		t.Helper()
+		got, err := s.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head})
+		if present {
+			if err != nil || got.GetEdge().GetWeight() != 2 {
+				t.Fatalf("mixed Edge = %v/%v", got, err)
+			}
+		} else if connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("unpublished Edge = %v/%v", got, err)
+		}
+	}
+	reject := func(rt *ServingRuntime, write func() error) {
+		t.Helper()
+		stager := rt.tarp.stage
+		errNotApplied := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject mixed Receipt WAL")}
+		rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+			if _, ok := writer.(*graphcache.GraphMutationTransaction[string, *pb.Vertex]); !ok {
+				t.Fatalf("mixed publication writer = %T", writer)
+			}
+			if err := stager(ctx, gen, snap, batch, keys, writer); err != nil {
+				return err
+			}
+			return errNotApplied
+		}
+		err := write()
+		rt.tarp.stage = stager
+		if !errors.Is(err, errNotApplied) || connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("mixed definite rejection = %v", err)
+		}
+	}
+	if len(origin.graph.SnapshotVertices()) != 0 {
+		t.Fatal("fixture retained the isolated tail descriptor")
+	}
+	id := graphcache.ContribID{9}
+	req := &pb.MutateGraphRequest{
+		ReceiptContext: publicReceiptContext(t, origin, 0x61, 2),
+		Items: []*pb.GraphMutationItem{
+			{Operation: &pb.GraphMutationItem_PutVertex{PutVertex: originHead}},
+			{Operation: &pb.GraphMutationItem_AddEdge{AddEdge: &pb.GraphMutationEdgeAdd{
+				Edge: &pb.Edge{Tail: tail, Head: head, Weight: 2}, ContribId: id[:],
+			}}},
+		},
+	}
+	reject(origin, func() error {
+		_, err := source.MutateGraph(ctx, req)
+		return err
+	})
+	if origin.log.Len() != 1 || source.LocalSeq(cfg.NodeID) != 1 || origin.receipt.store.Stats().Entries != 1 ||
+		origin.graph.VertexCount() != 1 || len(origin.graph.SnapshotVertices()) != 0 || origin.graph.EdgeCount() != 0 {
+		t.Fatal("local NotApplied left a Vertex, Edge, receipt, relay, or origin change")
+	}
+	readVertex(source, tail, untouched)
+	readVertex(source, head, nil)
+	readEdge(source, false)
+	response, err := source.MutateGraph(ctx, req)
+	if err != nil || len(response.GetResults()) != 2 || response.GetResults()[1].GetAddEdgeEffectiveWeight() != 2 {
+		t.Fatalf("local mixed retry = %v/%v", response, err)
+	}
+	if duplicate, err := source.MutateGraph(ctx, req); err != nil || !proto.Equal(duplicate, response) || origin.log.Len() != 2 {
+		t.Fatalf("same mixed receipt changed local decision: %v/%v", duplicate, err)
+	}
+	readVertex(source, tail, untouched)
+	readVertex(source, head, originHead)
+	readEdge(source, true)
+	envelope := mustRetainedPayloads(t, origin.log)[1].Op.(*graphMutationEnvelope)
+	wire, err := envelope.ReplicationMutation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.clock.RestoreFloor(envelope.HLC); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sink.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{receiverHead}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(receiver.graph.SnapshotVertices()) != 0 || receiver.graph.VertexCount() != 2 {
+		t.Fatal("receiver did not start with two omitted finite descriptors")
+	}
+	old, err := receiver.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	reject(receiver, func() error { return sink.ApplyMutation(ctx, wire) })
+	if receiver.log.Len() != 2 || sink.LocalSeq(cfg.NodeID) != 1 || receiver.receipt.store.Stats().Entries != 1 ||
+		receiver.graph.VertexCount() != 2 || len(receiver.graph.SnapshotVertices()) != 0 || receiver.graph.EdgeCount() != 0 {
+		t.Fatal("peer NotApplied left a Vertex, Edge, receipt, relay, or origin change")
+	}
+	readVertex(sink, tail, untouched)
+	readVertex(sink, head, receiverHead)
+	readEdge(sink, false)
+	pending := sink.pendingMutations[cfg.NodeID][2]
+	if pending == nil || pending.localReceipt == nil {
+		t.Fatal("missing exact peer projection for retry")
+	}
+	wantRelay, err := encodeRelayRecord(pending.localReceipt, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.ApplyMutation(ctx, wire); err != nil {
+		t.Fatal(err)
+	}
+	checkPeer := func() {
+		t.Helper()
+		readVertex(sink, tail, untouched)
+		readVertex(sink, head, receiverHead)
+		readEdge(sink, true)
+		if receiver.log.Len() != 3 || sink.LocalSeq(cfg.NodeID) != 2 || receiver.receipt.store.Stats().Entries != 3 ||
+			receiver.graph.VertexCount() != 2 || len(receiver.graph.SnapshotVertices()) != 2 || receiver.graph.EdgeCount() != 1 {
+			t.Fatal("peer selected the wrong state or an extra relay position")
+		}
+		local := mustRetainedPayloads(t, receiver.log)[2].Op.(*graphMutationEnvelope)
+		actualRelay, err := encodeRelayRecord(local, 0)
+		if err != nil || !bytes.Equal(actualRelay, wantRelay) || len(local.Projection) != 1 ||
+			!local.Projection[0].GetAddEdge() || !slices.EqualFunc(envelope.Receipts, local.Receipts, sameReceiptWALDecision) {
+			t.Fatalf("peer did not retain origin receipts and one exact Edge projection: %+v/%v", local, err)
+		}
+		for _, original := range envelope.Receipts {
+			status, got, err := receiver.receipt.store.Lookup(original.ID, time.Now())
+			if err != nil || status != mutationreceipt.Confirmed || !sameReceiptWALDecision(original, got) {
+				t.Fatalf("peer changed durable origin receipt: %+v/%v/%v", got, status, err)
+			}
+		}
+	}
+	checkPeer()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, found, err := rows.GetVertex(old.Snapshot, old.Generation, tail); err != nil || !found || !proto.Equal(row.Value, untouched) {
+		t.Fatalf("old cut lost untouched finite endpoint: %+v/%t/%v", row, found, err)
+	}
+	if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, graphstore.EdgeKey[string]{Tail: tail, Head: head}); err != nil || found {
+		t.Fatalf("old cut saw mixed Edge: %t/%v", found, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Close(); err != nil {
+		t.Fatal(err)
+	}
+	receiver, sink = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, receiverCfg, false, true)
+	checkPeer()
 }

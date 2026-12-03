@@ -24,6 +24,9 @@ func TestVertexCodec(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if size := codec.EncodedSize(vertex); size != len(raw) {
+			t.Fatalf("encoded size of %v = %d, want %d", vertex, size, len(raw))
+		}
 		got, err := codec.Decode(raw)
 		if err != nil || !proto.Equal(got, vertex) || (vertex == nil) != (got == nil) {
 			t.Fatalf("round trip of %v returned %v, %v", vertex, got, err)

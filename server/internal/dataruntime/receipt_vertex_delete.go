@@ -255,7 +255,11 @@ func (c *receiptCoordinator) commitReplicatedVertexDelete(
 	if err := pub.admitPeer(ctx, c.store, e, e.Receipts, ts); err != nil {
 		return err
 	}
-	graphTx, err := c.cache.BeginReplicatedVertexDeleteContext(ctx, e.OriginalKeys, ts, e.TombstoneExpiration)
+	begin := c.cache.BeginReplicatedVertexDeleteContext
+	if c.cache.OmitsPermanentIsolatedVertices() && s.cleanStoredGraphLocked() == c.cache {
+		begin = c.cache.BeginStoredReplicatedVertexDeleteContext
+	}
+	graphTx, err := begin(ctx, e.OriginalKeys, ts, e.TombstoneExpiration)
 	if err != nil {
 		return searchIndexWriteError(err)
 	}

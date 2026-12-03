@@ -252,37 +252,51 @@ func (c *GraphCache[S, T]) DeleteEdgeHLC(tail, head S, ts hlc.Timestamp, expirat
 	if !c.edgeWriteAllowedLockedAt(deleteWrite, tail, head, ts, now) {
 		return false
 	}
-	return c.applyEdgeDeleteLocked(EdgeKey[S]{Tail: tail, Head: head}, ts, expiration, now)
+	existed, _ := c.applyEdgeDeleteLocked(EdgeKey[S]{Tail: tail, Head: head}, ts, expiration, now)
+	return existed
 }
 
 // DeleteEdgesHLC is the batch sibling of DeleteEdgeHLC.
 func (c *GraphCache[S, T]) DeleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) int {
-	n, _, _ := c.deleteEdgesHLC(keys, ts, expiration, false, false)
+	n, _, _ := c.deleteEdgesHLC(keys, ts, expiration, false, false, nil)
 	return n
 }
 
 // DeleteEdgesHLCChecked is the locally-originated sibling of DeleteEdgesHLC.
 // It reserves every newly-retained edge identity before deleting any edge.
 func (c *GraphCache[S, T]) DeleteEdgesHLCChecked(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) (int, error) {
-	n, _, err := c.deleteEdgesHLC(keys, ts, expiration, true, false)
+	n, _, err := c.deleteEdgesHLC(keys, ts, expiration, true, false, nil)
 	return n, err
 }
 
 // DeleteEdgesHLCDecisions is the replication-safe, non-strict sibling of
 // DeleteEdgesHLCDecisionsChecked.
 func (c *GraphCache[S, T]) DeleteEdgesHLCDecisions(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) DeleteOutcomes {
-	_, outcomes, _ := c.deleteEdgesHLC(keys, ts, expiration, false, true)
+	_, outcomes, _ := c.deleteEdgesHLC(keys, ts, expiration, false, true, nil)
 	return outcomes
 }
 
 // DeleteEdgesHLCDecisionsChecked is the edge sibling of
 // DeleteVerticesHLCDecisionsChecked. Each input retains its acceptance and Existed bits.
 func (c *GraphCache[S, T]) DeleteEdgesHLCDecisionsChecked(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) (DeleteOutcomes, error) {
-	_, outcomes, err := c.deleteEdgesHLC(keys, ts, expiration, true, true)
+	_, outcomes, err := c.deleteEdgesHLC(keys, ts, expiration, true, true, nil)
 	return outcomes, err
 }
 
-func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict, withOutcomes bool) (int, DeleteOutcomes, error) {
+// DeleteEdgesCapturingRemovals records the exact terminal buckets removed
+// by this graph-first Delete. A zero deadline selects the existing floor-free
+// Delete semantics, which do not compare HLC or install a D4 floor.
+func (c *GraphCache[S, T]) DeleteEdgesCapturingRemovals(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict bool) (DeleteOutcomes, AppliedEdgeRemovals[S], error) {
+	removals := EdgeWritesWithoutRemovals[S]()
+	if expiration.IsZero() {
+		_, outcomes := c.deleteEdges(keys, true, &removals)
+		return outcomes, removals, nil
+	}
+	_, outcomes, err := c.deleteEdgesHLC(keys, ts, expiration, strict, true, &removals)
+	return outcomes, removals, err
+}
+
+func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict, withOutcomes bool, removals *AppliedEdgeRemovals[S]) (int, DeleteOutcomes, error) {
 	if len(keys) == 0 {
 		if withOutcomes {
 			return 0, DeleteOutcomes{}, nil
@@ -316,7 +330,10 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, e
 		outcomes = make(DeleteOutcomes, len(keys))
 	}
 	for i, k := range accepted {
-		existed := c.applyEdgeDeleteLocked(k, ts, expiration, now)
+		existed, removed := c.applyEdgeDeleteLocked(k, ts, expiration, now)
+		if removed && removals != nil {
+			removals.record(k)
+		}
 		if existed {
 			n++
 		}
@@ -327,21 +344,21 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, e
 	return n, outcomes, nil
 }
 
-func (c *GraphCache[S, T]) applyEdgeDeleteLocked(key EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time) bool {
+func (c *GraphCache[S, T]) applyEdgeDeleteLocked(key EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time) (existed, removed bool) {
 	tail, head := key.Tail, key.Head
 	bucket := c.edges.bucket(tail, head)
 	c.setEdgeTombstoneLocked(tail, head, ts, expiration)
 	if bucket != nil {
 		before := c.edgeHasCausalStateLocked(key)
 		if !bucket.resetDeleteHLC(ts, now, c.edges.edgeReader(tail, head).load) {
-			c.removeEdgeBucketLocked(tail, head)
+			removed = c.removeEdgeBucketLocked(tail, head) != nil
 		}
 		c.updateEdgeCausalIdentityLocked(key, before, c.edgeHasCausalStateLocked(key))
 	}
 	if barrier, ok := c.edgeCausalBarriers[key]; ok && !ts.Less(barrier) {
 		c.clearEdgeCausalBarrierLocked(tail, head)
 	}
-	return bucket != nil
+	return bucket != nil, removed
 }
 
 // DeleteByPrefixHLC is the tombstone-aware sibling of DeleteByPrefix:

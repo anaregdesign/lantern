@@ -164,7 +164,7 @@ func (c *GraphCache[S, T]) storedVertexPreimagesWithCutLocked(ctx context.Contex
 				err = ErrStoredVertexPutPreimage
 			}
 		} else {
-			before, err = c.readStoredVertexPreimagesOnCutLocked(ctx, view, keys, false)
+			before, err = c.readStoredVertexPreimagesOnCutLocked(ctx, view, keys, false, nil)
 		}
 		return err
 	})
@@ -177,7 +177,7 @@ func (c *GraphCache[S, T]) storedVertexPreimagesWithCutLocked(ctx context.Contex
 	return before, ctx.Err()
 }
 
-func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Context, view *graphstore.ReadView, keys []S, checkOmitted bool) (map[S]storedVertexBefore, error) {
+func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Context, view *graphstore.ReadView, keys []S, checkOmitted bool, charge func(uint64) error) (map[S]storedVertexBefore, error) {
 	before := make(map[S]storedVertexBefore, len(keys))
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
@@ -191,9 +191,15 @@ func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Cont
 			return nil, err
 		}
 		if checkOmitted && c.appliedVertexSlotLocked(key).kind == appliedVertexMissing {
-			_, entry.omitted, err = c.readOmittedVertexLocked(view, key, &entry, c.storage.omitsFiniteIsolatedVertices)
+			raw, omitted, err := c.readOmittedVertexLocked(view, key, &entry, c.storage.omitsFiniteIsolatedVertices)
 			if err != nil {
 				return nil, err
+			}
+			entry.omitted = omitted
+			if charge != nil {
+				if err := charge(uint64(len(raw.Value))); err != nil {
+					return nil, err
+				}
 			}
 		}
 		if _, edited := c.vertexTombstoneEdits[key]; c.readsSettledVertexTombstones() && !edited &&
@@ -208,7 +214,11 @@ func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Cont
 // A settled scoped preimage can be cold, physically absent, or a checked
 // omitted primary. The publisher excludes pending WALs that could edit it.
 func (c *GraphCache[S, T]) exactPeerVertexPreimagesLocked(ctx context.Context, view *graphstore.ReadView, keys []S) (map[S]storedVertexBefore, error) {
-	before, err := c.readStoredVertexPreimagesOnCutLocked(ctx, view, keys, c.storage.omitsPermanentIsolatedVertices)
+	return c.exactVertexPreimagesOnCutLocked(ctx, view, keys, nil)
+}
+
+func (c *GraphCache[S, T]) exactVertexPreimagesOnCutLocked(ctx context.Context, view *graphstore.ReadView, keys []S, charge func(uint64) error) (map[S]storedVertexBefore, error) {
+	before, err := c.readStoredVertexPreimagesOnCutLocked(ctx, view, keys, c.storage.omitsPermanentIsolatedVertices, charge)
 	if err != nil {
 		return nil, err
 	}
@@ -274,11 +284,19 @@ func (c *GraphCache[S, T]) vertexStateAtCut(key S, before map[S]storedVertexBefo
 	return c.vertexCausalStateLocked(key)
 }
 
-// vertexStagePreimagesLocked reads either the clean committed view or the
-// graph-applied view used while unrelated WAL owners remain pending.
-func (c *GraphCache[S, T]) vertexStagePreimagesLocked(ctx context.Context, keys []S, appliedView bool, cut *storedVertexCut, localExact bool) (map[S]storedVertexBefore, error) {
+type stagedVertexPreimageView uint8
+
+const (
+	vertexPreimageCommitted stagedVertexPreimageView = iota
+	vertexPreimageExactCommitted
+	vertexPreimageApplied
+)
+
+// vertexStagePreimagesLocked checks omitted descriptors only for a publisher
+// that owns the exact committed view. The applied view can have pending WALs.
+func (c *GraphCache[S, T]) vertexStagePreimagesLocked(ctx context.Context, keys []S, view stagedVertexPreimageView, cut *storedVertexCut) (map[S]storedVertexBefore, error) {
 	sparse := c.storage != nil && c.storage.omitsPermanentIsolatedVertices
-	if sparse && (!localExact || appliedView || !c.supportsStagedVertexTerminalLocked()) {
+	if sparse && (view != vertexPreimageExactCommitted || !c.supportsStagedVertexTerminalLocked()) {
 		return nil, ErrStoredVertexPutPreimage
 	}
 	if sparse {
@@ -288,7 +306,7 @@ func (c *GraphCache[S, T]) vertexStagePreimagesLocked(ctx context.Context, keys 
 			}
 		}
 	}
-	if appliedView {
+	if view == vertexPreimageApplied {
 		return c.appliedVertexPreimagesLocked(ctx, keys)
 	}
 	return c.storedVertexPreimagesWithCutLocked(ctx, keys, cut, sparse)

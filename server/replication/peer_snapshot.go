@@ -28,11 +28,13 @@ func receivePeerSnapshot(
 		return err
 	}
 	ctx, admittedClient := snapshotRequestContext(ctx, client, transport != nil && transport.approvedOrigin != nil)
-	cli, err := newSnapshotClient(admittedClient, baseURL, installer)
+	cli, maxFrameBytes, err := newSnapshotClient(admittedClient, baseURL, installer)
 	if err != nil {
 		return err
 	}
-	request := connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: requiredSnapshotFormat(installer), NamespaceFormat: namespace})
+	request := connect.NewRequest(&pb.SnapshotRequest{
+		RequiredFormat: requiredSnapshotFormat(installer), NamespaceFormat: namespace, MaxFrameBytes: maxFrameBytes,
+	})
 	if reserveTail {
 		request.Header().Set(snapshotTailHeader, "reserve")
 	}

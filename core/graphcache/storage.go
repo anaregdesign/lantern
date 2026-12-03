@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -11,12 +12,14 @@ import (
 
 // StorageKeys identifies the graph portion of one service publication. Edge
 // keys may include written endpoint payloads. Only explicit Vertex keys
-// authorize deleting a Vertex row or publishing its causal floors.
+// authorize deleting a Vertex row or publishing its causal floors. An
+// applied Edge removal scope belongs to the original graph-first publication.
 type StorageKeys[S comparable] struct {
 	Vertices             []S
 	Edges                []EdgeKey[S]
 	Contributions        []EdgeContributionKey[S]
 	SkipImplicitVertices bool
+	EdgeRemovals         AppliedEdgeRemovals[S]
 }
 
 // StorageRowWriter adds graph rows to the caller's commit alongside its log
@@ -38,12 +41,39 @@ func (c *GraphCache[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[
 }
 
 func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
-	return c.storeRowsWithVertexRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, nil)
+	return c.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{edge: keys.EdgeRemovals})
 }
 
-// An open Vertex stage supplies its final accepted removals. Legacy writers
-// with a complete resident projection still own removals of explicit keys.
-func (c *GraphCache[S, T]) storeRowsWithVertexRemovalsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S], ownsRemoval func(S) bool) error {
+// AppliedEdgeRemovals records which retained Edge buckets a graph-first
+// mutation removed. Its zero value carries no ownership information.
+// The serving owner holds the graph publication cut through apply and uses
+// this evidence only for the original mutation's WAL append and repair.
+type AppliedEdgeRemovals[S comparable] struct {
+	byKey map[EdgeKey[S]]struct{}
+	exact bool
+}
+
+// EdgeWritesWithoutRemovals proves a write leaves Edge removals to other
+// owners. Add cannot remove a bucket even when it retires expired Sources.
+func EdgeWritesWithoutRemovals[S comparable]() AppliedEdgeRemovals[S] {
+	return AppliedEdgeRemovals[S]{exact: true}
+}
+
+func (r *AppliedEdgeRemovals[S]) record(key EdgeKey[S]) {
+	if r.byKey == nil {
+		r.byKey = make(map[EdgeKey[S]]struct{})
+	}
+	r.byKey[key] = struct{}{}
+}
+
+// An open stage can prove which physical rows it removed. The zero Edge
+// scope preserves legacy writers that still own a complete projection.
+type storageRemovals[S comparable] struct {
+	ownsVertexRemoval func(S) bool
+	edge              AppliedEdgeRemovals[S]
+}
+
+func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S], removals storageRemovals[S]) error {
 	vertices := make(map[S]bool, len(keys.Vertices))
 	edges := make(map[EdgeKey[S]]struct{}, len(keys.Edges))
 	for _, key := range keys.Vertices {
@@ -70,7 +100,7 @@ func (c *GraphCache[S, T]) storeRowsWithVertexRemovalsLocked(ctx context.Context
 				}
 			}
 		}
-		if err := c.storeEdgeLocked(ctx, rows, snapshot, batch, generation, key); err != nil {
+		if err := c.storeEdgeLocked(ctx, rows, snapshot, batch, generation, key, removals); err != nil {
 			return err
 		}
 		fk := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
@@ -94,7 +124,7 @@ func (c *GraphCache[S, T]) storeRowsWithVertexRemovalsLocked(ctx context.Context
 		if slot.kind == appliedVertexWarm {
 			err = rows.PutVertex(batch, generation, key, graphstore.Vertex[T]{Value: slot.value, Expiration: slot.expiration, HLC: c.vertexHLC[key]})
 		} else if withFloors && slot.kind == appliedVertexMissing {
-			if ownsRemoval != nil && !ownsRemoval(key) {
+			if removals.ownsVertexRemoval != nil && !removals.ownsVertexRemoval(key) {
 				continue // A staged operation did not accept this absence.
 			}
 			err = rows.DeleteVertex(batch, generation, key)
@@ -140,7 +170,7 @@ func storeFloor[S comparable, T any](rows *graphstore.Rows[S, T], batch graphsto
 	return rows.PutFloor(batch, generation, key, graphstore.Floor{HLC: entry.ts, Expiration: entry.expiration})
 }
 
-func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, key EdgeKey[S]) error {
+func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, key EdgeKey[S], removals storageRemovals[S]) error {
 	if c.storage != nil && c.storage.detachedReset(graphstore.EdgeKey[S](key)) != nil {
 		return errStoredEdgeAddNeedsOwner
 	}
@@ -197,6 +227,20 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 		}
 	}
 	if bucket == nil {
+		if c.storage != nil && removals.edge.exact {
+			if _, removed := removals.edge.byKey[key]; !removed {
+				// A staged floor-only effect may target a truly absent row.
+				// A missing descriptor cannot remove a still-selected Edge.
+				_, found, err := rows.GetEdge(snapshot, generation, graphstore.EdgeKey[S](key))
+				if err != nil {
+					return err
+				}
+				if found {
+					return fmt.Errorf("%w: committed Edge has no applied removal", graphstore.ErrInvalidRow)
+				}
+				return nil
+			}
+		}
 		if err := rows.DeleteSources(ctx, snapshot, batch, generation, key); err != nil {
 			return err
 		}

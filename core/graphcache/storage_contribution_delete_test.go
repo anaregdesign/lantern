@@ -202,7 +202,7 @@ func TestAppliedContributionDeleteRepairPreservesReplacementOfSameIdentity(t *te
 	}); err != nil {
 		t.Fatal(err)
 	}
-	outcomes, plan, err := c.ApplyReplicatedEdgeContributionDeletes([]EdgeContributionKey[string]{key}, stamp(2), deadline)
+	outcomes, plan, err := c.ApplyContributionDeletesCapturingRows([]EdgeContributionKey[string]{key}, stamp(2), deadline, false)
 	if err != nil || !slices.Equal(outcomes, DeleteOutcomes{{Accepted: true, Existed: true}}) {
 		t.Fatalf("applied Delete = %v, %v", outcomes, err)
 	}

@@ -548,6 +548,9 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 	}
 	for key := range o.before {
 		after := o.afterFloors(key)
+		if o.storage.limitOmittedVertexPayload {
+			o.storage.retainLargeVertexDescriptor(key, false)
+		}
 		o.cache.releaseVertexBarrierEditLocked(key, after.barrier.HLC)
 		if o.terminal.ts != (hlc.Timestamp{}) {
 			o.cache.releaseVertexTombstoneEditLocked(key, after.tombstone)

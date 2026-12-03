@@ -7822,6 +7822,10 @@ pub struct SnapshotRequest {
     pub required_format: i32,
     #[prost(string, tag = "2")]
     pub namespace_format: ::prost::alloc::string::String,
+    /// Optional receiving limit for the encoded bytes of a SnapshotResponse.
+    /// The donor uses the smaller of this limit and its serving limit.
+    #[prost(uint32, tag = "3")]
+    pub max_frame_bytes: u32,
 }
 /// Receipt metadata for one RECEIPT publication cut. This message is
 /// required exactly when an RPC Snapshot header's format is RECEIPT and is
@@ -7902,6 +7906,7 @@ pub struct SnapshotHeader {
 pub struct SnapshotFooter {
     #[prost(uint64, tag = "1")]
     pub vertex_count: u64,
+    /// Count logical Edges. Each consecutive Source sequence contributes one.
     #[prost(uint64, tag = "2")]
     pub edge_count: u64,
     #[prost(uint64, tag = "3")]
@@ -8067,6 +8072,15 @@ pub struct SnapshotEdge {
     /// remain referentially closed.
     #[prost(bool, tag = "6")]
     pub no_endpoint_creation: bool,
+    /// Zero represents a complete Edge. A split Edge starts at one, and
+    /// subsequent frames increment this number and repeat the same Edge
+    /// identity, Put floor and endpoint mode. No other frame may intervene.
+    #[prost(uint32, tag = "7")]
+    pub source_part: u32,
+    /// Set only on the final part of a split Edge. The initial part may carry
+    /// the reset or derived aggregate. All later parts carry identified Adds.
+    #[prost(bool, tag = "8")]
+    pub last_source_part: bool,
 }
 /// SnapshotEdgeCausalBarrier is the edge sibling of
 /// SnapshotVertexCausalBarrier. It carries no contribution and must not create

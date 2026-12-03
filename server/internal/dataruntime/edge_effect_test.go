@@ -354,6 +354,14 @@ func checkDirtyPeerEdgeWriteIsolation(t *testing.T, deleting bool) {
 	if !errors.Is(err, rejected) || executor.LocalSeq(owner) != 0 {
 		t.Fatalf("first Put = %v, origin %d", err, executor.LocalSeq(owner))
 	}
+	owned := executor.pendingMutations[owner][1]
+	if owned == nil || !owned.applied || !owned.faulted || !proto.Equal(owned.mutation, pending) {
+		t.Fatalf("pending owner = %+v", owned)
+	}
+	ownerBytes, err := encodeRelayRecord(owned.walOp, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	other := &pb.Mutation{Origin: writer[:], Seq: 1, Hlc: newHLC(stamp+1, writer), Op: &pb.MutationOp{
 		Op: &pb.MutationOp_PutEdges{PutEdges: &pb.PutEdgesRequest{Edges: []*pb.Edge{
 			{Tail: tail, Head: head, Weight: 11}, nil, {Tail: tail, Head: acceptedHead, Weight: 3},
@@ -365,15 +373,37 @@ func checkDirtyPeerEdgeWriteIsolation(t *testing.T, deleting bool) {
 			{Tail: tail, Head: head}, {Tail: tail, Head: acceptedHead},
 		}}}
 	}
-	if err := executor.ApplyMutation(ctx, other); err != nil || executor.LocalSeq(writer) != 1 || executor.LocalSeq(owner) != 0 {
+	if err := executor.ApplyMutation(ctx, other); !errors.Is(err, errPendingGraphFirstEdgeRepair) ||
+		connect.CodeOf(err) != connect.CodeUnavailable || executor.LocalSeq(writer) != 0 || executor.LocalSeq(owner) != 0 {
 		t.Fatalf("second peer write = %v, origins %d/%d", err, executor.LocalSeq(writer), executor.LocalSeq(owner))
 	}
-	if err := rt.Close(); err != nil {
+	if queued := executor.pendingMutations[writer][1]; queued == nil || queued.applied || queued.faulted ||
+		!proto.Equal(queued.mutation, other) || executor.pendingMutations[owner][1] != owned {
+		t.Fatalf("overlapping write did not preserve the original owner and queue the later mutation: %+v", queued)
+	}
+	independent := hlc.NodeID{0x63}
+	unrelated := &pb.Mutation{Origin: independent[:], Seq: 1, Hlc: newHLC(stamp+3, independent), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "other-tail", Head: "other-head", Weight: 9}}},
+	}}
+	if err := executor.ApplyMutation(ctx, unrelated); err != nil || executor.LocalSeq(independent) != 1 ||
+		executor.LocalSeq(writer) != 0 || executor.LocalSeq(owner) != 0 {
+		t.Fatalf("independent peer write = %v, origins %d/%d/%d", err, executor.LocalSeq(independent), executor.LocalSeq(writer), executor.LocalSeq(owner))
+	}
+	rows, err := diskRows()
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, executor = newStagedGraphFirstVertexRuntime(t, directory)
-	if executor.LocalSeq(writer) != 1 || executor.LocalSeq(owner) != 0 {
-		t.Fatalf("reopened origins %d/%d", executor.LocalSeq(writer), executor.LocalSeq(owner))
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		for key, want := range map[string]float32{head: 2, acceptedHead: 4} {
+			identity := graphstore.EdgeKey[string]{Tail: tail, Head: key}
+			source, found, err := rows.GetSource(view.Snapshot, view.Generation, identity, graphstore.SourceID{})
+			if err != nil || !found || source.Weight != want {
+				t.Fatalf("committed Edge %q = %+v/%t/%v, want weight %g", key, source, found, err, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	checkEdge := func(target string, weight float32) {
 		t.Helper()
@@ -392,13 +422,60 @@ func checkDirtyPeerEdgeWriteIsolation(t *testing.T, deleting bool) {
 		}
 		checkEdge(acceptedHead, 3)
 	}
-	checkEdge(head, 2)
-	checkAccepted()
-	if err := executor.ApplyMutation(ctx, pending); err != nil || executor.LocalSeq(owner) != 1 {
-		t.Fatalf("original Put repair = %v, origin %d", err, executor.LocalSeq(owner))
+	if err := executor.ApplyMutation(ctx, pending); err != nil || executor.LocalSeq(owner) != 1 || executor.LocalSeq(writer) != 0 {
+		t.Fatalf("original Put repair = %v, origins %d/%d", err, executor.LocalSeq(owner), executor.LocalSeq(writer))
+	}
+	checkEdge(head, 7)
+	checkEdge(acceptedHead, 4)
+	if err := executor.ApplyMutation(ctx, other); err != nil || executor.LocalSeq(writer) != 1 {
+		t.Fatalf("deferred peer write retry = %v, origin %d", err, executor.LocalSeq(writer))
 	}
 	checkEdge(head, 7)
 	checkAccepted()
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, executor = newStagedGraphFirstVertexRuntime(t, directory)
+	if executor.LocalSeq(writer) != 1 || executor.LocalSeq(owner) != 1 || executor.LocalSeq(independent) != 1 {
+		t.Fatalf("reopened origins %d/%d/%d", executor.LocalSeq(writer), executor.LocalSeq(owner), executor.LocalSeq(independent))
+	}
+	checkEdge(head, 7)
+	checkAccepted()
+	if got, err := executor.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "other-tail", Head: "other-head"}); err != nil || got.GetEdge().GetWeight() != 9 {
+		t.Fatalf("reopened independent Edge = %v/%v", got, err)
+	}
+	var sawOwner, sawWriter bool
+	if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+		m, ok := graphMutationFromLog(entry.Op)
+		if !ok {
+			return nil
+		}
+		switch hlc.NodeID(m.GetOrigin()) {
+		case owner:
+			sawOwner = true
+			got, err := encodeRelayRecord(entry.Op, 0)
+			if err != nil || !bytes.Equal(got, ownerBytes) {
+				t.Fatalf("original owner WAL changed: %v", err)
+			}
+		case writer:
+			sawWriter = true
+			switch effect := entry.Op.(type) {
+			case *graphDeleteEffectEnvelope:
+				if !deleting || !slices.Equal(effect.AcceptedIndexes, []uint32{1}) || !proto.Equal(m, other) {
+					t.Fatalf("later Delete WAL selected a superseded slot: %+v", effect)
+				}
+			case *graphPutEffectEnvelope:
+				if deleting || !slices.Equal(effect.Accepted, []graphPutAcceptedEffect{{Index: 2, Kind: graphPutEffectLive}}) || !proto.Equal(m, other) {
+					t.Fatalf("later Put WAL selected a superseded slot: %+v", effect)
+				}
+			default:
+				t.Fatalf("unexpected writer WAL %T", entry.Op)
+			}
+		}
+		return nil
+	}); err != nil || !sawOwner || !sawWriter {
+		t.Fatalf("missing owner/writer relay effect: %t/%t/%v", sawOwner, sawWriter, err)
+	}
 }
 
 func TestStoredGraphFirstAddRepairsImplicitEndpointsWithoutSearchAdmission(t *testing.T) {
@@ -3224,12 +3301,16 @@ func TestExactPeerVertexPutRepairsAcrossProtectedAdd(t *testing.T) {
 func TestPeerTerminalEdgePutKeepsOriginalWALAndDefersOverlappingAdd(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("explicit barrier=%t", explicit), func(t *testing.T) {
-			checkPeerTerminalEdgePutKeepsOriginalWAL(t, explicit)
+			checkPeerTerminalEdgePutKeepsOriginalWAL(t, explicit, false)
 		})
 	}
 }
 
-func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit bool) {
+func TestPeerGenericTerminalEdgePutKeepsOriginalWALAndDefersOverlappingAdd(t *testing.T) {
+	checkPeerTerminalEdgePutKeepsOriginalWAL(t, true, true)
+}
+
+func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit, mixed bool) {
 	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	rt := openSparseTarpGraphOnlyTestRuntime(t, dir, 1, "")
@@ -3273,6 +3354,15 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit bool) {
 			}}},
 		}}
 	}
+	wantAppliedBuckets, wantResetOwners := 0, 1
+	wantEffects := []graphPutAcceptedEffect{{Index: 0, Kind: graphPutEffectBarrier}}
+	if mixed {
+		reset.Op.GetReplicatedPutEdges().Entries = append(reset.Op.GetReplicatedPutEdges().Entries, &pb.ReplicatedPutEdge{Outcome: &pb.ReplicatedPutEdge_Live{
+			Live: &pb.Edge{Tail: "other-tail", Head: "other-head", Weight: 6},
+		}})
+		wantAppliedBuckets, wantResetOwners = 1, 0
+		wantEffects = append(wantEffects, graphPutAcceptedEffect{Index: 1, Kind: graphPutEffectLive})
+	}
 	addID, independentID := graphcache.ContribID{0x63}, graphcache.ContribID{0x64}
 	makeAdd := func(id hlc.NodeID, delta int64, edge graphstore.EdgeKey[string], identity graphcache.ContribID) *pb.Mutation {
 		return &pb.Mutation{Origin: id[:], Seq: 1, Hlc: newHLC(stamp+delta, id), Op: &pb.MutationOp{
@@ -3291,7 +3381,7 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit bool) {
 	}
 	err = s.ApplyMutation(ctx, reset)
 	rt.tarp.stage = originalStage
-	if !errors.Is(err, rejected) || s.LocalSeq(owner) != 0 || rt.graph.EdgeCount() != 0 {
+	if !errors.Is(err, rejected) || s.LocalSeq(owner) != 0 || rt.graph.EdgeCount() != wantAppliedBuckets {
 		t.Fatalf("terminal Put did not remain applied but unselected: %v (frontier %d, buckets %d)", err, s.LocalSeq(owner), rt.graph.EdgeCount())
 	}
 	if err := s.ApplyMutation(ctx, overlap); connect.CodeOf(err) != connect.CodeUnavailable || rt.graph.StorageError() != nil {
@@ -3305,8 +3395,8 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit bool) {
 		t.Fatalf("original terminal Put was not retained: %+v", pending)
 	}
 	effect, ok := pending.walOp.(*graphPutEffectEnvelope)
-	if !ok || len(effect.ownedReset) != 1 || !proto.Equal(effect.GraphMutation(), reset) ||
-		!slices.Equal(effect.Accepted, []graphPutAcceptedEffect{{Index: 0, Kind: graphPutEffectBarrier}}) {
+	if !ok || len(effect.ownedReset) != wantResetOwners || !proto.Equal(effect.GraphMutation(), reset) ||
+		!slices.Equal(effect.Accepted, wantEffects) {
 		t.Fatalf("original terminal Put owner = %+v", pending)
 	}
 	wantRelay, err := encodeRelayRecord(effect, 0)
@@ -3369,7 +3459,7 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit bool) {
 	rt = openSparseTarpGraphOnlyTestRuntime(t, dir, 1, "")
 	s = rt.Executor()
 	if s.LocalSeq(owner) != 1 || s.LocalSeq(writer) != 1 || s.LocalSeq(other) != 1 ||
-		rt.graph.EdgeCount() != 2 || rt.graph.StorageError() != nil {
+		rt.graph.EdgeCount() != wantAppliedBuckets+2 || rt.graph.StorageError() != nil {
 		t.Fatalf("reopened frontiers %d/%d/%d, buckets %d, fault %v",
 			s.LocalSeq(owner), s.LocalSeq(writer), s.LocalSeq(other), rt.graph.EdgeCount(), rt.graph.StorageError())
 	}
@@ -3402,5 +3492,73 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit bool) {
 		return nil
 	}); err != nil || !foundRelay {
 		t.Fatalf("original Put relay frame missing: %v", err)
+	}
+}
+
+func TestPeerFloorFreeEdgeDeleteKeepsOriginalWALAndDefersOverlappingPut(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	rt := openSparseTarpGraphOnlyTestRuntime(t, dir, 1, "")
+	s := rt.Executor().WithTombstoneTTL(0)
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	if _, err := s.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, later := hlc.NodeID{0x61}, hlc.NodeID{0x62}
+	stamp := rt.clock.Now().WallNs
+	remove := &pb.Mutation{Origin: owner[:], Seq: 1, Hlc: newHLC(stamp+1, owner), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_DeleteEdge{DeleteEdge: &pb.DeleteEdgeRequest{Tail: key.Tail, Head: key.Head}},
+	}}
+	put := &pb.Mutation{Origin: later[:], Seq: 1, Hlc: newHLC(stamp+2, later), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 7}}},
+	}}
+	original := rt.tarp.stage
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject floor-free peer Edge Delete WAL")}
+	rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		return rejected
+	}
+	err = s.ApplyMutation(ctx, remove)
+	rt.tarp.stage = original
+	if !errors.Is(err, rejected) || s.LocalSeq(owner) != 0 || rt.graph.EdgeCount() != 0 {
+		t.Fatalf("terminal Delete not retained applied: %v, frontier %d, buckets %d", err, s.LocalSeq(owner), rt.graph.EdgeCount())
+	}
+	if err := s.ApplyMutation(ctx, put); connect.CodeOf(err) != connect.CodeUnavailable || rt.graph.StorageError() != nil || s.LocalSeq(later) != 0 {
+		t.Fatalf("overlapping Put was not deferred: %v, storage %v, frontier %d", err, rt.graph.StorageError(), s.LocalSeq(later))
+	}
+	if pending := s.pendingMutations[later][1]; pending == nil || pending.applied {
+		t.Fatalf("later Put was not queued unapplied: %+v", pending)
+	}
+	if err := s.ApplyMutation(ctx, remove); err != nil || s.LocalSeq(owner) != 1 || s.LocalSeq(later) != 0 {
+		t.Fatalf("exact Delete repair = %v, frontiers %d/%d", err, s.LocalSeq(owner), s.LocalSeq(later))
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		if _, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}); found || err != nil {
+			t.Fatalf("floor-free repair installed D4: %t/%v", found, err)
+		}
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{}); err != nil || !found || got.Weight != 2 {
+		t.Fatalf("old pin changed: %+v/%t/%v", got, found, err)
+	}
+	if err := s.ApplyMutation(ctx, put); err != nil || s.LocalSeq(later) != 1 {
+		t.Fatalf("later Put retry = %v, frontier %d", err, s.LocalSeq(later))
+	}
+	if err := errors.Join(old.Close(), rt.Close()); err != nil {
+		t.Fatal(err)
+	}
+	rt = openSparseTarpGraphOnlyTestRuntime(t, dir, 1, "")
+	s = rt.Executor()
+	if got, err := s.GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head}); err != nil || got.GetEdge().GetWeight() != 7 || s.LocalSeq(owner) != 1 || s.LocalSeq(later) != 1 {
+		t.Fatalf("post-reopen Edge %v/%v, frontiers %d/%d", got, err, s.LocalSeq(owner), s.LocalSeq(later))
 	}
 }

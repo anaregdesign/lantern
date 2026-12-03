@@ -1365,7 +1365,7 @@ func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) 
 	if searchErr, err := dense.restoreStagedGraphOnlyStorage(ctx, rows, target, at, restoreStorageGraphOnlySnapshot); searchErr != nil || err != nil {
 		t.Fatalf("prepare dense comparison candidate: %v/%v", searchErr, err)
 	}
-	if stage, err := live.BeginGraphOnlyStorageGenerationInstall(dense, target); !errors.Is(err, graphstore.ErrGenerationChanged) {
+	if stage, err := live.BeginRestoredStorageGenerationInstall(dense, target); !errors.Is(err, graphstore.ErrGenerationChanged) {
 		stage.Abort()
 		t.Fatalf("sparse receiver admitted dense replacement: %v", err)
 	}
@@ -1373,11 +1373,11 @@ func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) 
 	if searchErr, err := permanentOnly.restoreStagedGraphOnlyStorage(ctx, rows, target, at, restoreStorageSparseGraphOnlySnapshot); searchErr != nil || err != nil {
 		t.Fatalf("prepare permanent-only comparison candidate: %v/%v", searchErr, err)
 	}
-	if stage, err := live.BeginGraphOnlyStorageGenerationInstall(permanentOnly, target); !errors.Is(err, graphstore.ErrGenerationChanged) {
+	if stage, err := live.BeginRestoredStorageGenerationInstall(permanentOnly, target); !errors.Is(err, graphstore.ErrGenerationChanged) {
 		stage.Abort()
 		t.Fatalf("finite sparse receiver admitted mismatched omission policy: %v", err)
 	}
-	if stage, err := live.BeginGraphOnlyStorageGenerationInstall(abandoned, target); !errors.Is(err, graphstore.ErrGenerationChanged) {
+	if stage, err := live.BeginRestoredStorageGenerationInstall(abandoned, target); !errors.Is(err, graphstore.ErrGenerationChanged) {
 		stage.Abort()
 		t.Fatalf("abandoned GraphOnly cut met a later selector: %v", err)
 	}
@@ -1387,7 +1387,7 @@ func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) 
 	}
 	begin := func() *WholeStateInstall[string, string] {
 		t.Helper()
-		stage, err := live.BeginGraphOnlyStorageGenerationInstall(candidate, target)
+		stage, err := live.BeginRestoredStorageGenerationInstall(candidate, target)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1459,4 +1459,173 @@ func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) 
 	}
 	t.Cleanup(func() { _ = reopened.Close() })
 	checkSelected(restore(reopened))
+}
+
+func TestReceiptStorageSnapshotKeepsSparseProjection(t *testing.T) {
+	for _, method := range []string{"detached", "selected rebuild", "materialized archive"} {
+		t.Run(method, func(t *testing.T) {
+			ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+			db, err := graphstore.Open(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, sizedReceiptVertexCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A second wall-clock sample would reject the finite archived row.
+			at := time.Unix(200_000_000, 0).UTC()
+			deadline := at.Add(time.Hour)
+			large := strings.Repeat("r", maxOmittedReceiptVertexPayload+1)
+			stamp := hlc.Timestamp{WallNs: at.UnixNano(), NodeID: node}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(rows.MarkSourceOrder(w, gen), rows.PutVertex(w, gen, "old", graphstore.Vertex[string]{Value: large, HLC: stamp}))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			restore := func() *GraphCache[string, string] {
+				t.Helper()
+				graph := NewGraphCacheWithStaging[string, string](0)
+				graph.applicationClock = func() time.Time { return at }
+				EnableStorageKeyPrefixIndex(graph)
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					return graph.RestoreReceiptStorageForServing(ctx, rows, view)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := graph.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return graph
+			}
+			live := restore()
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			base, err := live.CertifyColdVertexSnapshotBase(ctx, rows, old)
+			if err != nil || !base.CanReuseDescriptors(old) {
+				t.Fatalf("certify old sparse Receipt Graph: %v", err)
+			}
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			candidate := live.NewStorageSnapshotCandidate()
+			if method == "materialized archive" {
+				archive := live.NewStorageSnapshotCandidate()
+				archive.applicationClock = func() time.Time { return at }
+				if !archive.PutVertexWithExpirationHLC("large", large, time.Time{}, stamp) ||
+					!archive.PutVertexWithExpirationHLC("small", "finite", deadline, stamp) {
+					t.Fatal("archive replay refused its original Vertices")
+				}
+				samples := 0
+				archive.applicationClock = func() time.Time {
+					samples++
+					return at.Add(time.Duration(samples-1) * time.Hour)
+				}
+				candidate, err = live.PrepareReceiptStorageSnapshotCandidate(ctx, archive, rows, target, time.Time{})
+				if err != nil || candidate == archive || archive.storage != nil || archive.vertices.Count() != 2 || samples != 1 {
+					t.Fatalf("archive export samples=%d original possible to retry=%t error=%v", samples, archive.storage == nil, err)
+				}
+			} else if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+				edge := graphstore.EdgeKey[string]{Tail: "large", Head: "small"}
+				return errors.Join(
+					rows.PutVertex(w, gen, "large", graphstore.Vertex[string]{Value: large, HLC: stamp}),
+					rows.PutVertex(w, gen, "small", graphstore.Vertex[string]{Value: "finite", Expiration: deadline, HLC: stamp}),
+					rows.PutEdge(w, gen, edge, graphstore.Edge{HLC: stamp}),
+					rows.MarkSourceOrder(w, gen), rows.MarkIncomingEdgeIndex(w, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.BuildTopologyStats(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var begin func() (func(), func() error)
+			if method == "selected rebuild" {
+				if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+					t.Fatal(err)
+				}
+				begin = func() (func(), func() error) {
+					t.Helper()
+					stage, err := live.BeginSelectedReceiptStorageRebuild(candidate, base, target, at)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return stage.Abort, func() error { return stage.Complete(ctx) }
+				}
+			} else {
+				if method == "detached" {
+					candidate, err = live.PrepareReceiptStorageSnapshotCandidate(ctx, candidate, rows, target, at)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				begin = func() (func(), func() error) {
+					t.Helper()
+					stage, err := live.BeginRestoredStorageGenerationInstall(candidate, target)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return stage.Abort, func() error {
+						stage.CommitStorageGeneration()
+						return nil
+					}
+				}
+			}
+			abort, _ := begin()
+			denied := errors.New("test: Receipt selector refused")
+			err = target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return denied })
+			abort()
+			if _, found := live.storage.largeVertexDescriptors["old"]; !errors.Is(err, denied) || !found || len(live.storage.largeVertexDescriptors) != 1 {
+				t.Fatalf("rejected selector changed old oversized slot: %v / %v", err, live.storage.largeVertexDescriptors)
+			}
+			abort, commit := begin()
+			defer abort()
+			if err := target.Publish(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := commit(); err != nil {
+				t.Fatal(err)
+			}
+			check := func(graph *GraphCache[string, string]) {
+				t.Helper()
+				_, retained := graph.storage.largeVertexDescriptors["large"]
+				if graph.VertexCount() != 2 || graph.vertices.Count() != 1 || graph.EdgeCount() != 0 ||
+					!retained || len(graph.storage.largeVertexDescriptors) != 1 || graph.VertexHLCCount() != 0 {
+					t.Fatalf("Receipt projection counts: applied=%d resident=%d edges=%d retained=%v clocks=%d", graph.VertexCount(), graph.vertices.Count(), graph.EdgeCount(), graph.storage.largeVertexDescriptors, graph.VertexHLCCount())
+				}
+				values := make(map[string]string)
+				graph.mu.RLock()
+				err := graph.visitStoredVerticesLocked(ctx, []string{"large", "small"}, at, func(key, value string, found bool) {
+					if found {
+						values[key] = value
+					}
+				})
+				graph.mu.RUnlock()
+				if err != nil || values["large"] != large || values["small"] != "finite" {
+					t.Fatalf("selected payload size = %d/%d, err=%v", len(values["large"]), len(values["small"]), err)
+				}
+			}
+			check(live)
+			if vertex, found, err := rows.GetVertex(old.Snapshot, old.Generation, "old"); err != nil || !found || vertex.Value != large || vertex.HLC != stamp {
+				t.Fatalf("old pin changed: len=%d, present=%t, %v", len(vertex.Value), found, err)
+			}
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = graphstore.OpenExisting(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(restore())
+		})
+	}
 }

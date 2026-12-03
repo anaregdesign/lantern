@@ -18,6 +18,11 @@ type materializedVertexFloors struct {
 	tombstones bool
 }
 
+// A mixed request can prove at most two endpoints per item. Limiting each
+// omitted payload to 8 KiB keeps their combined proof at or below 1 MiB,
+// leaving room in the mixed scratch budget for the wire and Edge buckets.
+const maxOmittedReceiptVertexPayload = 8 << 10
+
 type storageResidency[S comparable, T any] struct {
 	rows               *graphstore.Rows[S, T]
 	db                 *graphstore.DB
@@ -34,6 +39,8 @@ type storageResidency[S comparable, T any] struct {
 	// Finite isolated Vertices use the same checked disk lookup. Their expiry
 	// and causal clocks remain owned by the durable row until reclamation.
 	omitsFiniteIsolatedVertices bool
+	limitOmittedVertexPayload   bool
+	largeVertexDescriptors      map[S]struct{} // Cold descriptors with an oversized or unsized payload.
 	// Startup has validated elapsed Vertex payloads and will install their D3
 	// transitions from committed chunks after the serving owner's admission.
 	recoveryVertexFloorsPending bool
@@ -52,6 +59,20 @@ type storageResidency[S comparable, T any] struct {
 	hasDetachedReset atomic.Bool
 	detachedMu       sync.RWMutex
 	detachedResets   map[graphstore.EdgeKey[S]]*weight
+}
+
+func (s *storageResidency[S, T]) retainLargeVertexDescriptor(key S, retain bool) {
+	if retain {
+		if s.largeVertexDescriptors == nil {
+			s.largeVertexDescriptors = make(map[S]struct{})
+		}
+		s.largeVertexDescriptors[key] = struct{}{}
+		return
+	}
+	delete(s.largeVertexDescriptors, key)
+	if len(s.largeVertexDescriptors) == 0 {
+		s.largeVertexDescriptors = nil
+	}
 }
 
 // During legacy Snapshot replay a missing slot is an applied absence. Its
@@ -225,7 +246,15 @@ func (c *GraphCache[S, T]) releasePublishedVerticesLocked(keys []S) {
 func (c *GraphCache[S, T]) releasePublishedVertexLocked(key S) {
 	delete(c.vertexHLC, key)
 	if c.storage.omitsPermanentIsolatedVertices {
-		_, expiration, present, _ := c.vertices.PeekResident(key)
+		value, expiration, present, cold := c.vertices.PeekResident(key)
+		if c.storage.limitOmittedVertexPayload && !cold {
+			var large bool
+			if present {
+				size, sized := c.storage.rows.VertexPayloadSize(value)
+				large = !sized || size > maxOmittedReceiptVertexPayload
+			}
+			c.storage.retainLargeVertexDescriptor(key, large)
+		}
 		// A detached Reset can retain committed incidence outside the
 		// applied dictionary until its original WAL settles.
 		allowFinite := c.storage.omitsFiniteIsolatedVertices && c.storage.readsOmittedVertexSlots() &&

@@ -214,6 +214,17 @@ type AppliedContributionDeletes[S comparable, T any] struct {
 	buckets                     map[graphstore.EdgeKey[S]]map[graphstore.SourceID]appliedContributionSource
 }
 
+// TouchesEdges reports whether this exact point writer accepted any Source
+// or tombstone edits on a bucket addressed by another writer.
+func (p *AppliedContributionDeletes[S, T]) TouchesEdges(match func(EdgeKey[S]) bool) bool {
+	for key := range p.buckets {
+		if match(EdgeKey[S](key)) {
+			return true
+		}
+	}
+	return false
+}
+
 type appliedContributionSource struct {
 	source graphstore.Source
 	found  bool

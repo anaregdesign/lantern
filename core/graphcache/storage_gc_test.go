@@ -858,3 +858,60 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 		})
 	}
 }
+
+func TestOnlineStorageStructuralExpiryUsesPinnedTailCensus(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges := []graphstore.EdgeKey[string]{{Tail: "a", Head: "x"}, {Tail: "a", Head: "y"}, {Tail: "b", Head: "y"}, {Tail: "c", Head: "y"}}
+	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, edge := range edges {
+			if err := putTestResetEdge(rows, w, g, edge, graphstore.Edge{}, graphstore.Source{Weight: 1}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.RetainDanglingEdgeHistory()
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.RestoreStorage(ctx, rows, view), view.Close()); err != nil {
+		t.Fatal(err)
+	}
+	graph.SetGCEdgeBudget(1)
+	check := func(t *testing.T) {
+		unexpectedWrite := func(func() error) error {
+			t.Fatal("nonzero retained Edge unexpectedly needed structural pruning")
+			return nil
+		}
+		for i, want := range []struct{ backlog, edges int }{{2, 2}, {1, 1}, {0, 1}} {
+			var stats GCSweepStats
+			zero, dangling, err := graph.reclaimStoredStructuralEdges(ctx, unexpectedWrite, time.Unix(100, 0), &stats)
+			if err != nil || zero != 0 || dangling != 0 || stats.BacklogTails != want.backlog || stats.ScannedTails != 1 || stats.ScannedEdges != want.edges {
+				t.Fatalf("step %d: stats %+v, pruned %d/%d, err %v", i, stats, zero, dangling, err)
+			}
+		}
+	}
+	t.Run("UncertifiedCompleteProjection", check)
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, edge := range edges {
+		if before, _, _ := graph.edges.delete(edge.Tail, edge.Head); before == nil {
+			t.Fatalf("missing setup bucket %+v", edge)
+		}
+	}
+	t.Run("CertifiedWithoutDescriptors", check)
+}

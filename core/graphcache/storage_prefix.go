@@ -24,6 +24,75 @@ func (c *GraphCache[S, T]) DeleteByPrefixFromCommittedCut(ctx context.Context, p
 	return c.deleteByPrefixHLC(ctx, prefix, limit, ts, expiration, true, preflight, true)
 }
 
+// BeginStoredVertexPrefixDelete stages exact bounded victims from a clean
+// serving cut. The caller commits the stage only with its durable relay
+// publication. An empty selection requires no stage.
+func (c *GraphCache[S, T]) BeginStoredVertexPrefixDelete(
+	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error,
+) ([]S, *VertexDeleteTransaction[S, T], error) {
+	if c.publicationGate == nil || preflight == nil || limit == 0 {
+		return nil, nil, errors.New("graphcache: staged prefix Delete requires publication, preflight and a positive limit")
+	}
+	c.mu.Lock()
+	c.publicationGate.Lock()
+	c.searchCommitMu.Lock()
+	release := true
+	defer func() {
+		if release {
+			c.unlockStagedVertexBegin()
+		}
+	}()
+	if !c.storedPrefixDeleteEnabledLocked(true) || c.prefixKeys == nil ||
+		!c.supportsStagedVertexTerminalLocked() || c.hasPendingVertexAbsencesLocked() {
+		return nil, nil, ErrStoredVertexAbsencePending
+	}
+	if err := c.StorageError(); err != nil {
+		return nil, nil, err
+	}
+	var causal *hlc.Timestamp
+	if !expiration.IsZero() {
+		if stamp == (hlc.Timestamp{}) {
+			return nil, nil, errors.New("graphcache: staged causal prefix Delete requires an HLC")
+		}
+		causal = &stamp
+	}
+	now := c.applicationTime()
+	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, now, causal, preflight)
+	if err != nil || len(plan.keys) == 0 {
+		return nil, nil, err
+	}
+	if owner == nil {
+		return nil, nil, ErrStoredVertexAbsencePending
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	before := make(map[S]storedVertexBefore, len(plan.keys))
+	for _, key := range plan.keys {
+		row := owner.before[key].preimage
+		_, _, resident, _ := c.vertices.PeekResident(key)
+		row.omitted = !resident
+		before[key] = row
+	}
+	stage, err := c.prepareStagedVertexMutationLocked(plan.keys, nil, nil, now, before)
+	if err != nil {
+		return nil, nil, err
+	}
+	outcomes, indexes := c.planExactVertexDeleteLocked(plan.keys, stamp, before, causal == nil, now)
+	if len(indexes) != len(plan.keys) {
+		return nil, nil, graphstore.ErrInvalidRow
+	}
+	if causal == nil {
+		if err := stage.applyStoredAbsenceLocked(owner); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		stage.applyDeleteLocked(plan.keys, indexes, stamp, expiration, before)
+	}
+	release = false
+	return plan.keys, &VertexDeleteTransaction[S, T]{stage: stage, result: outcomes}, nil
+}
+
 // TryOwnedPrefixDelete applies the selected prefix victims and
 // transfers their exact row removals to one WAL owner. The serving caller
 // holds the GraphOnly publication gate and certifies that pending writers

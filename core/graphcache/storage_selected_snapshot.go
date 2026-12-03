@@ -29,8 +29,8 @@ func (c *GraphCache[S, T]) BeginSelectedGraphOnlyStorageRebuild(
 	return c.beginSelectedStorageRebuild(c.NewStorageSnapshotCandidate(), base, target, at, restoreStorageGraphOnlySnapshot)
 }
 
-// BeginSelectedReceiptStorageRebuild reserves the dense Receipt projection.
-// The incoming codec supplies its empty policy candidate for the staged rows.
+// BeginSelectedReceiptStorageRebuild reserves the Receipt projection using
+// the receiver's storage policy. The incoming codec supplies its empty cache.
 func (c *GraphCache[S, T]) BeginSelectedReceiptStorageRebuild(
 	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, target *graphstore.Generation, at time.Time,
 ) (*SelectedStorageRebuild[S, T], error) {
@@ -45,6 +45,7 @@ func (c *GraphCache[S, T]) beginSelectedStorageRebuild(
 	}
 	candidate.mu.RLock()
 	empty := candidate.storage == nil && candidate.vertices.Count() == 0 && candidate.edges.count() == 0
+	supportsSparse := candidate.supportsSparseStorageRestore()
 	candidate.mu.RUnlock()
 	if !empty {
 		return nil, graphstore.ErrGenerationChanged
@@ -58,7 +59,7 @@ func (c *GraphCache[S, T]) beginSelectedStorageRebuild(
 		return nil, err
 	}
 	omission := c.storage.vertexOmissionPolicy()
-	if c.storage.graphSnapshotReplay || mode == restoreStorageDefault && omission != 0 {
+	if c.storage.graphSnapshotReplay || omission.sparse() && !supportsSparse {
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}

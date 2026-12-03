@@ -617,7 +617,7 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 		if reserveTail {
 			reserve = openTail
 		}
-		if err := s.streamTarpSnapshot(ctx, format, reserve, stream); err != nil {
+		if err := s.streamTarpSnapshot(ctx, format, req.GetMaxFrameBytes(), reserve, stream); err != nil {
 			return err
 		}
 		return finishTail()

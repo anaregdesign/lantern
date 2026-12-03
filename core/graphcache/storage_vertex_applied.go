@@ -73,7 +73,8 @@ func (c *GraphCache[S, T]) readOmittedVertexLocked(cut *graphstore.ReadView, key
 	if err != nil || !present {
 		return vertex, present, err
 	}
-	if !c.canOmitVertexDescriptorLocked(key, meta.Expiration, allowFinite) {
+	if !c.canOmitVertexDescriptorLocked(key, meta.Expiration, allowFinite) ||
+		c.storage.limitOmittedVertexPayload && len(vertex.Value) > maxOmittedReceiptVertexPayload {
 		return graphstore.Vertex[[]byte]{}, false, fmt.Errorf("%w: ineligible omitted Vertex descriptor", graphstore.ErrInvalidRow)
 	}
 	return vertex, true, nil
@@ -84,6 +85,11 @@ func (c *GraphCache[S, T]) permanentIsolatedVertexLocked(key S, expiration time.
 }
 
 func (c *GraphCache[S, T]) canOmitVertexDescriptorLocked(key S, expiration time.Time, allowFinite bool) bool {
+	if c.storage != nil && c.storage.limitOmittedVertexPayload {
+		if _, large := c.storage.largeVertexDescriptors[key]; large {
+			return false
+		}
+	}
 	return (expiration.IsZero() || allowFinite) && c.isolatedVertexLocked(key)
 }
 

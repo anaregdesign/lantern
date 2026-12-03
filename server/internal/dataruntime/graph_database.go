@@ -24,6 +24,12 @@ func RestoreGraphOnlyStorage(ctx context.Context, graph *graphcache.GraphCache[s
 	return restoreGraphStorage(ctx, graph, db, graph.RestoreGraphOnlyStorageForServing)
 }
 
+// RestoreReceiptStorage keeps small isolated Vertex descriptors on disk
+// while retaining cold descriptors for large payloads and Edge endpoints.
+func RestoreReceiptStorage(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB) (TarpGraphStager, error) {
+	return restoreGraphStorage(ctx, graph, db, graph.RestoreReceiptStorageForServing)
+}
+
 func restoreGraphStorage(
 	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB,
 	restore func(context.Context, *graphstore.Rows[string, *pb.Vertex], *graphstore.ReadView) error,

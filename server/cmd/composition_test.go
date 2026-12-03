@@ -578,9 +578,16 @@ func TestInitializeAppDurableProductionWritesRestart(t *testing.T) {
 			t.Fatalf("restarted absent vertex %q = %v, %v", key, response, err)
 		}
 	}
-	if got := restarted.runtime.GraphCache().CountByPrefix("data:remote-"); got != 1 {
+	const remotePrefix = "remote-"
+	public := restarted.svc.Public()
+	if count, err := public.CountVerticesByPrefix(ctx, &pb.CountVerticesByPrefixRequest{Prefix: remotePrefix}); err != nil || count.GetCount() != 1 {
 		cleanupRestart()
-		t.Fatalf("rebuilt prefix index count = %d, want 1", got)
+		t.Fatalf("restarted public prefix count = %v, %v, want 1", count, err)
+	}
+	if page, err := public.ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: remotePrefix, Limit: 2}); err != nil ||
+		len(page.GetKeys()) != 1 || page.GetKeys()[0] != "remote-live" || len(page.GetNextCursor()) != 0 {
+		cleanupRestart()
+		t.Fatalf("restarted public prefix keys = %v, %v, want only remote-live with no cursor", page, err)
 	}
 	if response, err := restarted.svc.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "data:" + receiptTail, Head: "data:" + receiptHead}); response != nil ||
 		connect.CodeOf(err) != connect.CodeNotFound {

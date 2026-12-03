@@ -17,6 +17,7 @@ import (
 
 var (
 	errPendingEdgeAddRepair        = errors.New("mutation overlaps an unrepaired Edge Add")
+	errPendingGraphFirstEdgeRepair = errors.New("mutation overlaps an unrepaired graph-first Edge write")
 	errPendingVertexEndpointRepair = errors.New("Edge endpoint overlaps an unrepaired Vertex write")
 )
 
@@ -97,6 +98,9 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		if err := s.checkOwnedVertexAbsenceEdgeEndpoints(m); err != nil {
 			return nil, nil, err
 		}
+	}
+	if err := s.checkPendingGraphFirstEdgeOverlap(m); err != nil {
+		return nil, nil, err
 	}
 	graph := s.storedEdgeGraphLocked()
 	overPending := graph == nil
@@ -188,7 +192,7 @@ func (s *Executor) dirtyGraphOnlyStoredEdgeGraphLocked() *graphcache.GraphCache[
 }
 
 func (s *Executor) graphFirstEdgeStorage() *graphcache.GraphCache[string, *pb.Vertex] {
-	if s.dataAuthorization || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
+	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
 		return nil
 	}
 	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
@@ -198,21 +202,42 @@ func (s *Executor) graphFirstEdgeStorage() *graphcache.GraphCache[string, *pb.Ve
 	return graph
 }
 
-func (s *Executor) applyGraphFirstEdgePuts(items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, strict bool) ([]graphcache.PutOutcome, graphcache.EdgeEndpointRevivals[string], error) {
+func (s *Executor) applyGraphFirstEdgePuts(items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, strict bool) ([]graphcache.PutOutcome, graphcache.EdgePutStorageEffects[string], error) {
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
-		return graph.PutEdgesCapturingEndpointRevivals(items, ts, admission, strict)
+		return graph.PutEdgesCapturingStorageEffects(items, ts, admission, strict)
 	}
 	if strict {
 		outcomes, err := s.mutations.PutEdgesWithExpirationHLCOutcomesChecked(items, ts, admission)
-		return outcomes, nil, err
+		return outcomes, graphcache.EdgePutStorageEffects[string]{}, err
 	}
-	return s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts), nil, nil
+	return s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts), graphcache.EdgePutStorageEffects[string]{}, nil
+}
+
+func (s *Executor) applyGraphFirstEdgeDeletes(keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, graphcache.AppliedEdgeRemovals[string], error) {
+	if graph := s.graphFirstEdgeStorage(); graph != nil {
+		return graph.DeleteEdgesCapturingRemovals(keys, ts, expiration, local)
+	}
+	if s.tombstoneTTL <= 0 {
+		if local {
+			return s.mutations.DeleteEdgesOutcomes(keys), graphcache.AppliedEdgeRemovals[string]{}, nil
+		}
+		s.mutations.DeleteEdges(keys)
+		return nil, graphcache.AppliedEdgeRemovals[string]{}, nil
+	}
+	if local {
+		outcomes, err := s.mutations.DeleteEdgesHLCDecisionsChecked(keys, ts, expiration)
+		return outcomes, graphcache.AppliedEdgeRemovals[string]{}, err
+	}
+	return s.mutations.DeleteEdgesHLCDecisions(keys, ts, expiration), graphcache.AppliedEdgeRemovals[string]{}, nil
 }
 
 func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, name string) (graphApplyResult, error) {
+	if err := s.checkPendingGraphFirstEdgeOverlap(m); err != nil {
+		return graphApplyResult{}, err
+	}
 	var owner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 	var outcomes []graphcache.PutOutcome
-	var revivals graphcache.EdgeEndpointRevivals[string]
+	var effects graphcache.EdgePutStorageEffects[string]
 	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
 		var err error
 		if s.pendingEffectsPreserveResetEndpointsLocked() {
@@ -241,7 +266,7 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 			return graphApplyResult{}, err
 		}
 		var err error
-		outcomes, revivals, err = s.applyGraphFirstEdgePuts(items, ts, nil, false)
+		outcomes, effects, err = s.applyGraphFirstEdgePuts(items, ts, nil, false)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
@@ -258,7 +283,8 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 		return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 	}
 	effect.ownedReset = owner
-	effect.endpointRevivals = revivals
+	effect.endpointRevivals = effects.EndpointRevivals
+	effect.edgeRemovals = effects.Removals
 	return graphApplyResult{opName: name, walOp: effect}, nil
 }
 
@@ -283,6 +309,9 @@ func (s *Executor) pendingEffectsPreserveResetEndpointsLocked() bool {
 }
 
 func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutation, keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, name string) (graphApplyResult, error) {
+	if err := s.checkPendingGraphFirstEdgeOverlap(m); err != nil {
+		return graphApplyResult{}, err
+	}
 	var owner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 	if s.tombstoneTTL > 0 {
 		if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
@@ -294,6 +323,7 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 		}
 	}
 	var accepted []int
+	var removals graphcache.AppliedEdgeRemovals[string]
 	switch {
 	case owner != nil:
 		accepted = allAcceptedIndexes(len(keys))
@@ -301,10 +331,15 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
 			return graphApplyResult{}, err
 		}
+		var rows graphcache.DeleteOutcomes
+		var err error
+		rows, removals, err = s.applyGraphFirstEdgeDeletes(keys, ts, expiration, false)
+		if err != nil {
+			return graphApplyResult{}, writeError(err)
+		}
 		if s.tombstoneTTL > 0 {
-			accepted = s.mutations.DeleteEdgesHLCDecisions(keys, ts, expiration).AcceptedIndexes()
+			accepted = rows.AcceptedIndexes()
 		} else {
-			s.mutations.DeleteEdges(keys)
 			accepted = allAcceptedIndexes(len(keys))
 		}
 	}
@@ -313,6 +348,7 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 		return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 	}
 	effect.ownedReset = owner
+	effect.edgeRemovals = removals
 	return graphApplyResult{opName: name, walOp: effect}, nil
 }
 
@@ -484,6 +520,93 @@ func (s *Executor) overlapsPendingVertexEndpoints(endpoints map[string]struct{})
 	})
 }
 
+func (s *Executor) checkPendingGraphFirstEdgeOverlap(m *pb.Mutation) error {
+	if s.publicationFaultCount == 0 || s.graphFirstEdgeStorage() == nil {
+		return nil
+	}
+	keys, err := tarpMutationKeys(m)
+	if err != nil {
+		return nil // The caller checks the incoming operation shape.
+	}
+	return s.checkPendingGraphFirstEdgeKeys(keys)
+}
+
+func (s *Executor) checkPendingGraphFirstEdgeKeys(keys graphcache.StorageKeys[string]) error {
+	if len(keys.Edges) == 0 && len(keys.Vertices) == 0 {
+		return nil
+	}
+	pointDelete := len(keys.Contributions) != 0
+	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(keys.Edges))
+	endpoints := make(map[string]struct{}, 2*len(keys.Edges)+len(keys.Vertices))
+	for _, key := range keys.Edges {
+		edges[key] = struct{}{}
+		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
+	}
+	vertices := make(map[string]struct{}, len(keys.Vertices))
+	for _, key := range keys.Vertices {
+		vertices[key], endpoints[key] = struct{}{}, struct{}{}
+	}
+	if !s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		matchEdge := func(key graphcache.EdgeKey[string]) bool {
+			_, found := edges[key]
+			return found
+		}
+		// Two exact point writers keep the existing committed-preimage rules.
+		if effect, ok := op.(*graphDeleteEffectEnvelope); ok && effect != nil && effect.contributionRows != nil {
+			return !pointDelete && effect.contributionRows.TouchesEdges(matchEdge)
+		}
+		prior, ok := pendingGraphFirstEdgeKeys(op, pointDelete)
+		if !ok {
+			return false
+		}
+		return slices.ContainsFunc(prior.Edges, func(key graphcache.EdgeKey[string]) bool {
+			if matchEdge(key) {
+				return true
+			}
+			_, tail := vertices[key.Tail]
+			_, head := vertices[key.Head]
+			if !prior.SkipImplicitVertices && !pointDelete {
+				_, tail = endpoints[key.Tail]
+				_, head = endpoints[key.Head]
+			}
+			return tail || head
+		})
+	}) {
+		return nil
+	}
+	return connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
+}
+
+// The conservative operation shape is narrowed to the original accepted
+// slots. Typed Append/Reset and exact point writers have their own protocols.
+func pendingGraphFirstEdgeKeys(op mutationlog.MutationOp, incomingPointDelete bool) (graphcache.StorageKeys[string], bool) {
+	m, ok := graphMutationFromLog(op)
+	if !ok {
+		return graphcache.StorageKeys[string]{}, false
+	}
+	keys, err := tarpMutationKeys(m)
+	if err != nil || len(keys.Edges) == 0 {
+		return graphcache.StorageKeys[string]{}, false
+	}
+	switch effect := op.(type) {
+	case *graphAddEffectEnvelope:
+		if effect.receiptBearing() || effect.ownedRows != nil || incomingPointDelete {
+			break
+		}
+		return graphOnlyAddStorageKeys(keys, effect), true
+	case *graphPutEffectEnvelope:
+		if effect.ownedReset == nil {
+			keys, err := graphOnlyPutStorageKeys(keys, effect)
+			return keys, err == nil
+		}
+	case *graphDeleteEffectEnvelope:
+		if effect.ownedReset == nil && effect.contributionRows == nil {
+			return graphOnlyDeleteStorageKeys(keys, effect), true
+		}
+	}
+	return graphcache.StorageKeys[string]{}, false
+}
+
 // Whole-bucket and endpoint edits can write applied state from another
 // operation. Protected contribution Deletes keep their existing point writer.
 // Prefix callers supply the exact preflight victims.
@@ -501,6 +624,9 @@ func (s *Executor) checkOwnedEdgeOverlap(m *pb.Mutation, allowProtectedAdd bool)
 	keys, err := tarpMutationKeys(m)
 	if err != nil {
 		return false, nil // The caller validates the operation shape.
+	}
+	if err := s.checkPendingGraphFirstEdgeKeys(keys); err != nil {
+		return false, err
 	}
 	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(keys.Edges))
 	for _, key := range keys.Edges {

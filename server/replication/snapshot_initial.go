@@ -216,7 +216,7 @@ func (s *InitialGraphSnapshotSource) Replay(
 						return sourceErr
 					}
 					visited = true
-					sourceErr = walkSnapshotEdgeRows(se, func(row snapshotEdgeRow) error {
+					sourceErr = stage.walkEdgeParts(se, func(row snapshotEdgeRow) error {
 						if err := stage.ctx.Err(); err != nil {
 							return err
 						}
@@ -252,6 +252,29 @@ func (s *InitialGraphSnapshotSource) Replay(
 	}
 	s.complete = true
 	return nil
+}
+
+// walkEdgeParts visits the already validated consecutive parts without holding
+// the Sources of the full Edge or advancing beyond its terminating frame.
+func (s *graphSnapshotStage) walkEdgeParts(edge *pb.SnapshotEdge, visit func(snapshotEdgeRow) error) error {
+	for {
+		if err := walkSnapshotEdgeRows(edge, visit); err != nil {
+			return err
+		}
+		if edge.GetSourcePart() == 0 || edge.GetLastSourcePart() {
+			return nil
+		}
+		if !s.Receive() {
+			if err := s.Err(); err != nil {
+				return err
+			}
+			return snapshotProtocolError("incomplete staged Snapshot Edge Source sequence")
+		}
+		if s.diagnostic != nil {
+			s.diagnostic.liveFramesRead++
+		}
+		edge = s.Msg().GetEdge()
+	}
 }
 
 // initialGraphSnapshotEligibility records only scalar evidence during the

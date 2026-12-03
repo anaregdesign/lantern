@@ -22,6 +22,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/edgeweight"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/snapshotedge"
 )
 
 const receiptSnapshotMaxFrameBytes = 8 << 20
@@ -541,6 +542,8 @@ func validateReceiptSnapshotGraphRecords(
 	requireEdgeOnly := namespace != ""
 	var counts [7]uint64
 	var previous receiptGraphFrameIdentity
+	var edgeSequence snapshotedge.Sequence
+	var previousSource graphcache.ContribID
 	var vertexBarriers map[string]hlc.Timestamp
 	var edgeBarriers map[receiptSnapshotEdgeKey]hlc.Timestamp
 	var vertexTombstones map[string]struct{}
@@ -621,7 +624,20 @@ func validateReceiptSnapshotGraphRecords(
 		if rank == 0 || rank < previous.rank {
 			return fmt.Errorf("receipt Snapshot graph frames are malformed or reordered")
 		}
-		if requireCanonical && rank == previous.rank && previous.compare(identity) >= 0 {
+		first := true
+		if rank == receiptLiveEdgeRank {
+			item := frame.GetEdge()
+			if source == nil && item.GetSourcePart() != 0 {
+				return fmt.Errorf("split Edge Sources require native Snapshot input")
+			}
+			first, err = edgeSequence.Accept(item)
+		} else {
+			err = edgeSequence.Finish()
+		}
+		if err != nil {
+			return err
+		}
+		if first && requireCanonical && rank == previous.rank && previous.compare(identity) >= 0 {
 			return fmt.Errorf("receipt Snapshot graph frames are not in strict canonical order")
 		}
 		previous = identity
@@ -809,6 +825,15 @@ func validateReceiptSnapshotGraphRecords(
 			if err != nil {
 				return err
 			}
+			if !first && bytes.Compare(previousSource[:], item.GetContributions()[0].GetContribId()) >= 0 {
+				return fmt.Errorf("Snapshot Edge Source parts are not in canonical Source order")
+			}
+			if item.GetSourcePart() != 0 {
+				previousSource = contribIDFromBytes(item.GetContributions()[len(item.GetContributions())-1].GetContribId())
+			}
+			if !first {
+				continue
+			}
 			if edges != nil {
 				if _, exists := edges[key]; exists {
 					return fmt.Errorf("duplicate live edge")
@@ -836,6 +861,9 @@ func validateReceiptSnapshotGraphRecords(
 			}
 		}
 		counts[rank-1]++
+	}
+	if err := edgeSequence.Finish(); err != nil {
+		return err
 	}
 	if source != nil {
 		for _, floor := range []*receiptOrderedSnapshotFloor{

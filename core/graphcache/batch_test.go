@@ -872,7 +872,7 @@ func TestPutEdgesFromOmittedPermanentEndpoints(t *testing.T) {
 	allowed := EdgeItem[string]{Tail: "tail", Head: "head", Weight: 5, Expiration: expiry, NoEndpointCreation: true}
 	missing := allowed
 	missing.Head = "missing"
-	if _, _, err := graph.PutEdgesCapturingEndpointRevivals([]EdgeItem[string]{allowed, missing}, stamp, admission, true); !errors.Is(err, ErrEdgeEndpointNotLive) {
+	if _, _, err := graph.PutEdgesCapturingStorageEffects([]EdgeItem[string]{allowed, missing}, stamp, admission, true); !errors.Is(err, ErrEdgeEndpointNotLive) {
 		t.Fatalf("mixed batch with unavailable endpoint = %v", err)
 	}
 	if graph.edges.count() != 0 || graph.vertices.Count() != 0 {
@@ -880,9 +880,9 @@ func TestPutEdgesFromOmittedPermanentEndpoints(t *testing.T) {
 	}
 	fenced := allowed
 	fenced.Tail = "fenced"
-	outcomes, revivals, err := graph.PutEdgesCapturingEndpointRevivals([]EdgeItem[string]{fenced, allowed}, stamp, admission, true)
-	if err != nil || !slices.Equal(outcomes, []PutOutcome{PutOutcomeSuperseded, PutOutcomeAppliedAndLive}) || len(revivals) != 0 {
-		t.Fatalf("sparse Edge Put = %v, revivals %v, error %v", outcomes, revivals, err)
+	outcomes, effects, err := graph.PutEdgesCapturingStorageEffects([]EdgeItem[string]{fenced, allowed}, stamp, admission, true)
+	if err != nil || !slices.Equal(outcomes, []PutOutcome{PutOutcomeSuperseded, PutOutcomeAppliedAndLive}) || len(effects.EndpointRevivals) != 0 {
+		t.Fatalf("sparse Edge Put = %v, endpoint revivals %v, error %v", outcomes, effects.EndpointRevivals, err)
 	}
 	if graph.VertexCount() != 3 || graph.vertices.Count() != 2 {
 		t.Fatal("first retained Edge changed the physical count or materialized a superseded endpoint")
@@ -900,5 +900,30 @@ func TestPutEdgesFromOmittedPermanentEndpoints(t *testing.T) {
 	}
 	if _, _, present, _ := graph.vertices.PeekResident("fenced"); present {
 		t.Fatal("superseded Edge put materialized its isolated endpoint")
+	}
+}
+
+func TestEdgePutStorageEffectsOwnOnlyTerminalAppliedBuckets(t *testing.T) {
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return time.Unix(100, 0) }
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	key := func(tail string) EdgeKey[string] { return EdgeKey[string]{Tail: tail, Head: "head"} }
+	item := func(tail string, barrier bool) EdgeItem[string] {
+		return EdgeItem[string]{Tail: tail, Head: "head", Weight: 2, CausalBarrier: barrier}
+	}
+	graph.PutEdgesWithExpirationHLC([]EdgeItem[string]{item("terminal", false), item("renewed", false), item("survives", false)}, stamp(1))
+	graph.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{{Tail: "survives", Head: "head", Weight: 7, ContribID: ContribID{1}}}, stamp(3))
+	outcomes, effects, err := graph.PutEdgesCapturingStorageEffects([]EdgeItem[string]{
+		item("terminal", true), item("renewed", true), item("renewed", false), item("survives", true), item("missing", true),
+	}, stamp(2), nil, false)
+	want := []PutOutcome{PutOutcomeExpired, PutOutcomeExpired, PutOutcomeAppliedAndLive, PutOutcomeExpired, PutOutcomeExpired}
+	if err != nil || !slices.Equal(outcomes, want) {
+		t.Fatalf("applied Put outcomes %v, error %v", outcomes, err)
+	}
+	if _, ok := effects.Removals.byKey[key("terminal")]; !effects.Removals.exact || !ok || len(effects.Removals.byKey) != 1 {
+		t.Fatalf("applied terminal Edge mask %+v", effects.Removals)
+	}
+	if got, found := graph.GetWeight("survives", "head"); !found || got != 7 {
+		t.Fatalf("the delayed barrier lost its newer Source: %v/%t", got, found)
 	}
 }

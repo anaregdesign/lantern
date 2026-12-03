@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -306,11 +307,14 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 		var candidate graphstore.EdgeKey[S]
 		err := c.storage.db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
 			if gen != cursor.generation {
-				c.mu.RLock()
-				c.edges.mu.RLock()
-				cursor = storageStructuralCursor[S]{generation: gen, remaining: len(c.edges.tf)}
-				c.edges.mu.RUnlock()
-				c.mu.RUnlock()
+				cursor = storageStructuralCursor[S]{generation: gen}
+				if budget > 0 {
+					remaining, err := c.structuralTailCount(snap, gen)
+					if err != nil {
+						return err
+					}
+					cursor.remaining = remaining
+				}
 				haveTail = false
 				stats.ScannedTails = 0
 			}
@@ -391,6 +395,26 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 			return zero, dangling, err
 		}
 	}
+}
+
+func (c *GraphCache[S, T]) structuralTailCount(snap *tarp.Snapshot, gen uint64) (int, error) {
+	stats, ready, err := c.storage.rows.GetTopologyStats(snap, gen)
+	if err != nil {
+		return 0, err
+	}
+	if ready {
+		if stats.NonemptyTails > math.MaxInt {
+			return 0, fmt.Errorf("%w: retained Edge tail count overflow", graphstore.ErrInvalidRow)
+		}
+		return int(stats.NonemptyTails), nil
+	}
+	// Standalone recovery can still have a complete resident projection of an
+	// older generation, for which the physical census has not been prepared.
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	c.edges.mu.RLock()
+	defer c.edges.mu.RUnlock()
+	return len(c.edges.tf), nil
 }
 
 func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry graphstore.EdgeEntry[S], now time.Time, retainDangling, useMirror bool) (structuralEdgeExpiry, error) {
@@ -502,6 +526,9 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 	}
 	for _, v := range effects.Vertices {
 		c.deleteVertexLocked(v.Key)
+		if c.storage.limitOmittedVertexPayload {
+			c.storage.retainLargeVertexDescriptor(v.Key, false)
+		}
 		// A nonzero watermark in the exact reclaimed preimage already
 		// owns a causal identity. Moving it to a permanent floor leaves
 		// the scalar unchanged even without a resident watermark entry.

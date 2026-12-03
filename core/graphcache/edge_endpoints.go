@@ -128,15 +128,21 @@ func (c *GraphCache[S, T]) checkStoredFirstBucketEndpointLocked(
 		!before.meta.Expiration.IsZero() && !allowFinite {
 		return fmt.Errorf("%w: new Edge endpoint has no applied Vertex slot", graphstore.ErrInvalidRow)
 	}
-	if !c.isolatedVertexLocked(key) {
+	if !c.canOmitVertexDescriptorLocked(key, before.meta.Expiration, allowFinite) {
 		return fmt.Errorf("%w: retained Edge endpoint has no applied Vertex slot", graphstore.ErrInvalidRow)
 	}
-	return checkStoredIsolatedEndpoint(c.storage.rows, view.Snapshot, view.Generation, key, before)
+	return checkStoredIsolatedEndpoint(c.storage.rows, view.Snapshot, view.Generation, key, before, c.storage.limitOmittedVertexPayload)
 }
 
-func checkStoredIsolatedEndpoint[S comparable, T any](rows *graphstore.Rows[S, T], snap *tarp.Snapshot, gen uint64, key S, before storedEdgeEndpointBefore) error {
-	if _, err := readVertexPrimaryMatching(rows, snap, gen, key, before.meta, before.present); err != nil {
+func checkStoredIsolatedEndpoint[S comparable, T any](
+	rows *graphstore.Rows[S, T], snap *tarp.Snapshot, gen uint64, key S, before storedEdgeEndpointBefore, limitPayload bool,
+) error {
+	vertex, err := readVertexPrimaryMatching(rows, snap, gen, key, before.meta, before.present)
+	if err != nil {
 		return err
+	}
+	if limitPayload && len(vertex.Value) > maxOmittedReceiptVertexPayload {
+		return fmt.Errorf("%w: promoted Edge endpoint exceeds the omitted Vertex payload limit", graphstore.ErrInvalidRow)
 	}
 	return checkStoredEndpointIsolation(rows, snap, gen, key)
 }

@@ -258,3 +258,66 @@ func TestStoredEdgeDeleteRollsBackAndRetriesThroughThePublicAndPeerPaths(t *test
 		})
 	}
 }
+
+func TestDirtyLocalContributionDeleteDoesNotPublishPendingPeerSource(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	runtime, executor := newStagedGraphFirstVertexRuntime(t, dir)
+	executor.WithTombstoneTTL(time.Hour)
+	const tail, head = "tail", "head"
+	target := graphcache.ContribID{0x81}
+	if _, err := executor.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: head, Weight: 2}, ContribId: target[:]}); err != nil {
+		t.Fatal(err)
+	}
+	peer, addID := hlc.NodeID{0x94}, graphcache.ContribID{0x83}
+	stamp := time.Now()
+	mutation := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: newHLC(stamp.UnixNano(), peer), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: tail, Head: head, Weight: 7}, ContribId: addID[:],
+		}},
+	}}
+	original := runtime.tarp.stage
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject peer Add WAL")}
+	runtime.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		return rejected
+	}
+	err := executor.ApplyMutation(ctx, mutation)
+	runtime.tarp.stage = original
+	if !errors.Is(err, rejected) || executor.LocalSeq(peer) != 0 {
+		t.Fatalf("peer Add was not retained applied after rejection: %v", err)
+	}
+	assertStoredContributionWeight(t, runtime, 9)
+	local := runtime.NodeID()
+	before := executor.LocalSeq(local)
+	deleted, err := executor.DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{Tail: tail, Head: head, ContribId: target[:]})
+	if err != nil || !deleted.GetExisted() || executor.LocalSeq(peer) != 0 || executor.LocalSeq(local) != before+1 {
+		t.Fatalf("independent local point Delete = %v/%v, frontiers %d/%d", deleted, err, executor.LocalSeq(peer), executor.LocalSeq(local))
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := graphstore.EdgeKey[string]{Tail: tail, Head: head}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{
+			Kind: graphstore.ContributionTombstone, Tail: tail, Head: head, ContribID: target,
+		})
+		if err != nil || !found || floor.HLC.NodeID != local || !floor.Expiration.After(stamp) {
+			t.Fatalf("original local Source D4 = %+v/%t/%v", floor, found, err)
+		}
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, edge)
+	}); err != nil {
+		t.Fatalf("terminal local point Delete selected a foreign Source or Edge header: %v", err)
+	}
+	assertStoredContributionWeight(t, runtime, 7)
+	if err := executor.ApplyMutation(ctx, mutation); err != nil || executor.LocalSeq(peer) != 1 {
+		t.Fatalf("original Add repair = %v, origin %d", err, executor.LocalSeq(peer))
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, executor = newStagedGraphFirstVertexRuntime(t, dir)
+	assertStoredContributionWeight(t, runtime, 7)
+	if executor.LocalSeq(peer) != 1 || executor.LocalSeq(local) != before+1 {
+		t.Fatalf("reopened frontiers %d/%d", executor.LocalSeq(peer), executor.LocalSeq(local))
+	}
+}

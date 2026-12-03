@@ -28,6 +28,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	client "github.com/anaregdesign/lantern/sdks/go"
+	"github.com/anaregdesign/lantern/server/backup"
 	domainmetrics "github.com/anaregdesign/lantern/server/metrics"
 	"github.com/anaregdesign/lantern/server/provider"
 	"github.com/anaregdesign/lantern/server/readiness"
@@ -37,6 +38,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -5649,3 +5651,374 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 			primary.LocalSeq(origin), primary.LocalSeq(hlc.NodeID{4}), primary.LocalSeq(sender))
 	}
 }
+
+func TestPeerPump_SignedSnapshotEdgeSourceContinuations(t *testing.T) {
+	t.Run("GraphOnly", func(t *testing.T) { testSignedSnapshotEdgeSourceContinuations(t, false) })
+	t.Run("Receipt", func(t *testing.T) { testSignedSnapshotEdgeSourceContinuations(t, true) })
+}
+
+func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
+	t.Helper()
+	const frameCap, count, batchSize, transportBytes = 1024, 56, 8, 16 << 20
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	const namespace, tail, head = "namespaced-v1", "parts-tail", "parts-head"
+	now := time.Now().UTC()
+	observed, clockID := now.Add(2*time.Second), new(byte)
+	logOptions := mutationlog.Options{Capacity: 3, SubscriberBuffer: 8}
+	var configs [2]service.ReceiptDatabaseConfig
+	open := func(index int, path string, id hlc.NodeID, log mutationlog.Options, fresh bool) (*service.ServingRuntime, error) {
+		if !receipts {
+			graph := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{})
+			return service.OpenGraphDatabase(ctx, path, id, graph, log, namespace)
+		}
+		cfg := configs[index]
+		if fresh {
+			cfg = durableReceiptWireConfig(path, id)
+			cfg.NamespaceFormat, cfg.Log = namespace, log
+			cfg.Now, cfg.Receipt.ClockHighWater = now, now
+			configs[index] = cfg
+		}
+		runtime, err := service.OpenReceiptDatabase(ctx, cfg, fresh)
+		if err == nil {
+			runtime.Executor().WithTombstoneTTL(time.Hour)
+		}
+		return runtime, err
+	}
+	t.Setenv("LANTERN_AUTH_MODE", "off")
+	f := newPeerSecurityFixture(t, peerSecurityOptions{
+		Now:        func() time.Time { return observed },
+		TimeBounds: func() (time.Time, time.Time, error) { return observed, observed, nil },
+		Time: func() (provider.PeerTimeObservation, error) {
+			return peerWireObservation{clockID, observed, observed, 0}, nil
+		},
+		LogOptions: func(int) mutationlog.Options { return logOptions },
+		OpenData: func(index int, path string, id hlc.NodeID, log mutationlog.Options) (*service.ServingRuntime, error) {
+			return open(index, path, id, log, true)
+		},
+	})
+	var sender, receiver graphv1connect.LanternServiceClient
+	var receipt *pb.MutationReceiptContext
+	var installer replication.SnapshotInstaller
+	if receipts {
+		donor := mountReceiptProtocolWireRuntime(t, f.data[0], configs[0], provider.NetConfig{}, time.Hour, provider.ReceiptModeFresh)
+		target := mountReceiptProtocolWireRuntime(t, f.data[1], configs[1], provider.NetConfig{}, time.Hour, provider.ReceiptModeFresh)
+		sender, receiver = donor.raw, target.raw
+		receipt = receiptProtocolContext(t, receiptProtocolCapability(t, donor), 0x73, 1, now)
+		installer = newDurableReceiptSnapshotInstallerWithTargetLimits(t, configs[1], f.primary[1], backup.ReceiptSnapshotCollectorLimits{
+			MaxFrameBytes: frameCap, MaxFrames: 162, MaxTransportBytes: transportBytes, MaxCanonicalSpoolBytes: transportBytes,
+			MaxActiveReceipts: 32, MaxRetiredEpochs: 32, MaxRetiredReceipts: 32, MaxOrigins: 16, MaxGraphFrames: 96,
+		})
+	} else {
+		sender = graphv1connect.NewLanternServiceClient(h2cClient(), newConnectTestServer(t, f.primary[0], nil).url)
+		spool := graphSnapshotSpoolConfig(t)
+		spool.MaxFrameBytes = frameCap
+		installer = replication.NewStoredGraphOnlySnapshotInstaller(f.primary[1], f.data[1].GraphCache(), f.primary[1], spool)
+	}
+	for _, key := range []string{tail, head} {
+		var putReceipt *pb.MutationReceiptContext
+		if key == tail {
+			putReceipt = receipt
+		}
+		got, err := sender.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_Nil{Nil: true}}, ReceiptContext: putReceipt,
+		}))
+		if err != nil || got.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("seed Vertex %q = %v/%v", key, got, err)
+		}
+	}
+	putEdge := func(weight float32) {
+		t.Helper()
+		result, err := sender.PutEdge(ctx, connect.NewRequest(&pb.PutEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: head, Weight: weight}}))
+		if err != nil || result.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("PutEdge(%g) = %v/%v", weight, result, err)
+		}
+	}
+	putEdge(4)
+	status := func(client graphv1connect.LanternServiceClient) *pb.ReceiptStatus {
+		t.Helper()
+		result, err := client.GetReceiptStatus(ctx, connect.NewRequest(&pb.GetReceiptStatusRequest{OperationId: receipt.GetOperationIds()[0]}))
+		if err != nil || result.Msg.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED {
+			t.Fatalf("original Vertex Receipt not confirmed: %v/%v", result, err)
+		}
+		return result.Msg.GetStatus()
+	}
+	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	senderID, receiverID := hlc.NodeID{3}, hlc.NodeID{4}
+	start := func(installer replication.SnapshotInstaller) func() {
+		t.Helper()
+		runCtx, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		pump := replication.NewPump(replication.Config{
+			NodeID: receiverID, NamespaceFormat: namespace, Peers: []string{f.servers[0].URL}, PeerTransport: transport,
+			BackoffMin: 5 * time.Millisecond, BackoffMax: 20 * time.Millisecond,
+			SearchConfigFingerprint: f.primary[1].SearchConfigFingerprint(),
+		}, f.primary[1], installer)
+		go func() { done <- pump.Run(runCtx) }()
+		return sync.OnceFunc(func() {
+			stop()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(time.Second):
+				t.Errorf("signed Snapshot Pump did not stop: %+v", pump.Snapshot())
+			}
+		})
+	}
+	waitSeq := func(want uint64) {
+		t.Helper()
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for f.primary[1].LocalSeq(senderID) != want {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("receiver frontier = %d, want %d: %v", f.primary[1].LocalSeq(senderID), want, ctx.Err())
+			case <-tick.C:
+			}
+		}
+	}
+	seedSeq := f.primary[0].LocalSeq(senderID)
+	stopSeed := start(installer)
+	defer stopSeed()
+	waitSeq(seedSeq)
+	stopSeed()
+	var original *pb.ReceiptStatus
+	if receipts {
+		// Sample the donor after the receiver lookup so the incoming Receipt
+		// clock dominates the old local ledger at native selection.
+		if before, after := status(receiver), status(sender); !proto.Equal(before, after) {
+			t.Fatalf("initial signed Subscribe changed Receipt: %v, want %v", before, after)
+		} else {
+			original = after
+		}
+	}
+	finishBackup := pinNativeSnapshotBackup(t, ctx, f.primary[1].Public().BackupSnapshot)
+	old, err := f.data[1].GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOpen := true
+	defer func() {
+		if oldOpen {
+			if err := old.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	putEdge(8)
+	deadline := timestamppb.New(now.Add(time.Hour))
+	for first := 0; first < count; first += batchSize {
+		end := min(count, first+batchSize)
+		request := &pb.AddEdgesRequest{Edges: make([]*pb.Edge, 0, end-first), ContribIds: make([][]byte, 0, end-first)}
+		for i := first; i < end; i++ {
+			id := make([]byte, 24)
+			binary.BigEndian.PutUint64(id[16:], uint64(i+1))
+			v := &pb.Edge{Tail: tail, Head: head, Weight: 1}
+			switch i {
+			case 0:
+				v.Weight = 1 << 30
+			case 31:
+				v.Weight = -(1 << 30)
+			}
+			if i%2 == 0 {
+				v.Expiration = deadline
+			}
+			request.Edges = append(request.Edges, v)
+			request.ContribIds = append(request.ContribIds, id)
+		}
+		got, err := sender.AddEdges(ctx, connect.NewRequest(request))
+		if err != nil || int(got.Msg.GetWritten()) != end-first {
+			t.Fatalf("populate Sources at %d: %v/%v", first, got, err)
+		}
+	}
+	if first, ok := f.firstSeq(0); !ok || first <= seedSeq+1 {
+		t.Fatalf("donor has no genuine retained gap: first=%d/%t receiver=%d", first, ok, seedSeq)
+	}
+	wire := graphv1connect.NewLanternReplicationServiceClient(f.runtimes[1].HTTPClient(), f.servers[0].URL, connect.WithReadMaxBytes(frameCap))
+	for _, malformed := range []uint32{3, 1} {
+		stream, err := wire.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{
+			NamespaceFormat: namespace, RequiredFormat: installer.RequiredFormat(), MaxFrameBytes: frameCap,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited := &signedSourcePartStream{SnapshotStream: stream, replacementPartTwo: malformed}
+		result, refused := installer.Install(ctx, edited)
+		if err := stream.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !edited.edited || refused == nil || result.Header != nil || !strings.Contains(refused.Error(), "Source part changed its sequence") {
+			t.Fatalf("malformed part #2→%d: edited=%t result=%v err=%v", malformed, edited.edited, result, refused)
+		}
+		if err := f.data[1].GraphStore().WithReadView(func(active *graphstore.ReadView) error {
+			if active.Generation != old.Generation || active.Revision != old.Revision || f.primary[1].LocalSeq(senderID) != seedSeq {
+				return errors.New("rejected multipart Snapshot moved receiver Graph or origin cut")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	witness := &signedSourcePartInstaller{SnapshotInstaller: installer, done: make(chan signedSourcePartInstall, 1)}
+	stop := start(witness)
+	defer stop()
+	var installed signedSourcePartInstall
+	select {
+	case installed = <-witness.done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if installed.err != nil || installed.result.Header == nil || installed.result.Graph.Edges != 1 ||
+		installed.parts < 3 || installed.lastPart != uint32(installed.parts) ||
+		installed.sources != count+1 || installed.maxBytes > frameCap || installed.unsplitBytes <= frameCap || installed.footerEdges != 1 {
+		t.Fatalf("negotiated multipart Snapshot did not preserve one complete Edge: %+v", installed)
+	}
+	cutoff := f.primary[0].LocalSeq(senderID)
+	if seq := installed.result.Header.GetCutoffSeqPerOrigin()[hex.EncodeToString(senderID[:])]; seq != cutoff {
+		t.Fatalf("multipart Header origin frontier = %d, want %d", seq, cutoff)
+	}
+	if _, err := sender.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "parts-resumed-tail"}})); err != nil {
+		t.Fatal(err)
+	}
+	waitSeq(cutoff + 1)
+	stop()
+	if next := len(witness.done); next != 0 {
+		t.Fatalf("receiver opened %d extra Snapshots instead of resuming the same signed sender", next)
+	}
+	var priorEdges int
+	for _, item := range finishBackup() {
+		if edge := item.GetEdge(); edge != nil {
+			priorEdges++
+			if edge.GetWeight() != 4 || edge.GetTail() != tail || edge.GetHead() != head {
+				t.Fatalf("old pinned Backup crossed multipart selection: %v", edge)
+			}
+		}
+	}
+	if priorEdges != 1 {
+		t.Fatalf("old pinned Backup had %d Edges, want 1", priorEdges)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	oldOpen = false
+	check := func(runtime *service.ServingRuntime) {
+		t.Helper()
+		if err := runtime.GraphStore().WithReadView(func(receiver *graphstore.ReadView) error {
+			return f.data[0].GraphStore().WithReadView(func(donor *graphstore.ReadView) error {
+				if equal, err := receiver.Rows().EqualGraph(ctx, donor.Rows()); err != nil || !equal {
+					return fmt.Errorf("multipart raw Graph differs from sender: %t/%v", equal, err)
+				}
+				return nil
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want, found := f.data[0].GraphCache().GetWeight("data:"+tail, "data:"+head)
+		got, retained := runtime.GraphCache().GetWeight("data:"+tail, "data:"+head)
+		if !found || !retained || math.Float32bits(got) != math.Float32bits(want) || runtime.Executor().LocalSeq(senderID) != cutoff+1 {
+			t.Fatalf("selected fold/continuation frontier = %g/%t/%d, want %g/%t/%d", got, retained, runtime.Executor().LocalSeq(senderID), want, found, cutoff+1)
+		}
+	}
+	check(f.data[1])
+	if receipts && !proto.Equal(status(receiver), original) {
+		t.Fatal("selected original Receipt changed")
+	}
+	if err := f.data[1].Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := open(1, f.dataDirs[1], receiverID, logOptions, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	check(reopened)
+	if receipts {
+		raw := mountReceiptProtocolWireRuntime(t, reopened, configs[1], provider.NetConfig{}, time.Hour, provider.ReceiptModeRestart).raw
+		if !proto.Equal(status(raw), original) {
+			t.Fatal("Full reopen changed original Receipt")
+		}
+	}
+	t.Logf("signed %s negotiated cap %d, accepted %d Sources in %d frames (max %d bytes), unsplit %d bytes, one Edge Footer, exact old Backup, live tail and Full reopen", installer.RequiredFormat(), frameCap, installed.sources, installed.parts, installed.maxBytes, installed.unsplitBytes)
+}
+
+type signedSourcePartInstall struct {
+	result                                 replication.SnapshotInstallResult
+	err                                    error
+	parts, sources, maxBytes, unsplitBytes int
+	lastPart                               uint32
+	footerEdges                            uint64
+}
+
+type signedSourcePartInstaller struct {
+	replication.SnapshotInstaller
+	done chan signedSourcePartInstall
+}
+
+func (i *signedSourcePartInstaller) SnapshotTransportLimits() replication.SnapshotTransportLimits {
+	return i.SnapshotInstaller.(interface {
+		SnapshotTransportLimits() replication.SnapshotTransportLimits
+	}).SnapshotTransportLimits()
+}
+
+func (i *signedSourcePartInstaller) Install(ctx context.Context, wire replication.SnapshotStream) (replication.SnapshotInstallResult, error) {
+	stream := &signedSourcePartStream{SnapshotStream: wire}
+	stream.audit.result, stream.audit.err = i.SnapshotInstaller.Install(ctx, stream)
+	select {
+	case i.done <- stream.audit:
+	case <-ctx.Done():
+	}
+	return stream.audit.result, stream.audit.err
+}
+
+type signedSourcePartStream struct {
+	replication.SnapshotStream
+	audit              signedSourcePartInstall
+	frame              *pb.SnapshotResponse
+	replacementPartTwo uint32
+	unsplitEdgeBytes   int
+	edited             bool
+}
+
+func (s *signedSourcePartStream) Receive() bool {
+	if !s.SnapshotStream.Receive() {
+		return false
+	}
+	s.frame = s.SnapshotStream.Msg()
+	s.audit.maxBytes = max(s.audit.maxBytes, proto.Size(s.frame))
+	if edge := s.frame.GetEdge(); edge != nil {
+		s.audit.parts++
+		if s.audit.parts == 1 {
+			s.unsplitEdgeBytes = proto.Size(&pb.SnapshotEdge{
+				Tail: edge.GetTail(), Head: edge.GetHead(), Hlc: edge.GetHlc(), NoEndpointCreation: edge.GetNoEndpointCreation(),
+			})
+		}
+		s.audit.sources += len(edge.GetContributions())
+		for _, source := range edge.GetContributions() {
+			s.unsplitEdgeBytes += protowire.SizeTag(4) + protowire.SizeBytes(proto.Size(source))
+		}
+		if edge.GetLastSourcePart() {
+			s.audit.lastPart = edge.GetSourcePart()
+			s.audit.unsplitBytes = protowire.SizeTag(3) + protowire.SizeBytes(s.unsplitEdgeBytes)
+		}
+		if s.replacementPartTwo != 0 && edge.GetSourcePart() == 2 {
+			s.frame = proto.CloneOf(s.frame)
+			s.frame.GetEdge().SourcePart = s.replacementPartTwo
+			s.edited = true
+		}
+	}
+	if footer := s.frame.GetFooter(); footer != nil {
+		s.audit.footerEdges = footer.GetEdgeCount()
+	}
+	return true
+}
+
+func (s *signedSourcePartStream) Msg() *pb.SnapshotResponse { return s.frame }

@@ -44,14 +44,14 @@ func (c *GraphCache[S, T]) BeginVertexPutContext(
 	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool,
 	admission *WriteAdmission,
 ) (*VertexPutTransaction[S, T], error) {
-	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, false, nil, admission)
+	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, vertexPreimageExactCommitted, nil, admission)
 }
 
 // BeginVertexPutInAppliedViewContext stages a local Put against the applied
 // graph. The serving publisher uses this view while already-applied peer
 // effects wait for their original WAL publication.
 func (c *GraphCache[S, T]) BeginVertexPutInAppliedViewContext(ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool, admission *WriteAdmission) (*VertexPutTransaction[S, T], error) {
-	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, true, nil, admission)
+	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, vertexPreimageApplied, nil, admission)
 }
 
 // BeginReplicatedVertexPut stages an already-committed receiver projection.
@@ -70,14 +70,23 @@ func (c *GraphCache[S, T]) BeginReplicatedVertexPut(
 func (c *GraphCache[S, T]) BeginReplicatedVertexPutContext(
 	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp,
 ) (*VertexPutTransaction[S, T], error) {
-	return c.beginVertexPut(ctx, items, ts, false, false, false, nil, nil)
+	return c.beginVertexPut(ctx, items, ts, false, false, vertexPreimageCommitted, nil, nil)
+}
+
+// BeginStoredReplicatedVertexPutContext checks omitted Vertex preimages in
+// the committed storage cut. The receiver must own that cut through staged
+// publication. Replica admission and origin decisions are unchanged.
+func (c *GraphCache[S, T]) BeginStoredReplicatedVertexPutContext(
+	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp,
+) (*VertexPutTransaction[S, T], error) {
+	return c.beginVertexPut(ctx, items, ts, false, false, vertexPreimageExactCommitted, nil, nil)
 }
 
 func (c *GraphCache[S, T]) beginVertexPut(
-	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent, local, appliedView bool,
+	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent, local bool, view stagedVertexPreimageView,
 	mixed *stagedGraphMutation[S, T],
 	admission *WriteAdmission,
-) (*VertexPutTransaction[S, T], error) {
+) (_ *VertexPutTransaction[S, T], err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -129,6 +138,26 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			pendingStage.rollbackLocked()
 		}
 	}()
+	var mixedCut *graphstore.ReadView
+	var mixedStorage *storageResidency[S, T]
+	closeMixedCut := func() error {
+		if mixedCut == nil {
+			return nil
+		}
+		closeErr := mixedCut.Close()
+		mixedCut = nil
+		if closeErr != nil {
+			return mixedStorage.fence(closeErr)
+		}
+		return nil
+	}
+	if mixed != nil && mixed.stored {
+		defer func() {
+			if closeErr := closeMixedCut(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}()
+	}
 	unlockMu := func() {
 		lockState = 0
 		c.mu.Unlock()
@@ -170,10 +199,16 @@ func (c *GraphCache[S, T]) beginVertexPut(
 
 		var cut storedVertexCut
 		var capture *storedVertexCut
-		if local && !appliedView && mixed == nil && c.supportsStagedVertexTerminalLocked() {
+		if local && view == vertexPreimageExactCommitted && mixed == nil && c.supportsStagedVertexTerminalLocked() {
 			capture = &cut
 		}
-		before, err := c.vertexStagePreimagesLocked(ctx, vertexKeys, appliedView, capture, local && mixed == nil)
+		var before map[S]storedVertexBefore
+		if mixed != nil && mixed.stored {
+			mixedStorage = c.storage
+			mixedCut, before, err = mixed.readStoredPreimagesLocked(c, items)
+		} else {
+			before, err = c.vertexStagePreimagesLocked(ctx, vertexKeys, view, capture)
+		}
 		if err != nil {
 			unlockMu()
 			return nil, err
@@ -183,6 +218,9 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		missing := missingPreparedIndexesAt(preparation, items, final, time.Now())
 		oldMissing := c.missingStagedVertexSearchBeforeLocked(vertexKeysAt(items, final), oldSearch)
 		if len(missing) > 0 || len(oldMissing) > 0 {
+			if err := closeMixedCut(); err != nil {
+				return nil, err
+			}
 			unlockMu()
 			if mixed != nil {
 				if err := mixed.prepareSearch(items, missing, time.Now(), preparation, oldMissing, oldSearch); err != nil {
@@ -235,6 +273,9 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		missing = missingPreparedIndexesAt(preparation, items, final, applicationTime)
 		oldMissing = c.missingStagedVertexSearchBeforeLocked(vertexKeysAt(items, final), oldSearch)
 		if len(missing) > 0 || len(oldMissing) > 0 {
+			if err := closeMixedCut(); err != nil {
+				return nil, err
+			}
 			unlockAll()
 			if mixed != nil {
 				if err := mixed.prepareSearch(items, missing, applicationTime, preparation, oldMissing, oldSearch); err != nil {
@@ -278,10 +319,13 @@ func (c *GraphCache[S, T]) beginVertexPut(
 			return nil, err
 		}
 		if mixed != nil {
-			if err := mixed.prepareLocked(c, items, applied, outcomes, stage, ts, local); err != nil {
+			if err := mixed.prepareLocked(c, items, applied, outcomes, stage, ts, local, mixedCut, before); err != nil {
 				unlockAll()
 				return nil, err
 			}
+		}
+		if err := closeMixedCut(); err != nil {
+			return nil, err
 		}
 		pendingStage = stage
 		var terminal *storedVertexTerminalPreimage
@@ -377,7 +421,7 @@ func (c *GraphCache[S, T]) BeginVertexDelete(
 func (c *GraphCache[S, T]) BeginVertexDeleteContext(
 	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time,
 ) (*VertexDeleteTransaction[S, T], error) {
-	return c.beginVertexDelete(ctx, keys, ts, expiration, true, false, false)
+	return c.beginVertexDelete(ctx, keys, ts, expiration, true, false, vertexPreimageExactCommitted)
 }
 
 // BeginStoredVertexDeleteWithoutTombstones stages an unconditional local
@@ -386,7 +430,7 @@ func (c *GraphCache[S, T]) BeginVertexDeleteContext(
 func (c *GraphCache[S, T]) BeginStoredVertexDeleteWithoutTombstones(
 	ctx context.Context, keys []S,
 ) (*VertexDeleteTransaction[S, T], error) {
-	return c.beginVertexDelete(ctx, keys, hlc.Timestamp{}, time.Time{}, false, false, true)
+	return c.beginVertexDelete(ctx, keys, hlc.Timestamp{}, time.Time{}, false, true, vertexPreimageExactCommitted)
 }
 
 // BeginVertexDeleteInAppliedViewContext stages an exact local Delete against
@@ -395,7 +439,7 @@ func (c *GraphCache[S, T]) BeginStoredVertexDeleteWithoutTombstones(
 func (c *GraphCache[S, T]) BeginVertexDeleteInAppliedViewContext(
 	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time,
 ) (*VertexDeleteTransaction[S, T], error) {
-	return c.beginVertexDelete(ctx, keys, ts, expiration, true, true, false)
+	return c.beginVertexDelete(ctx, keys, ts, expiration, true, false, vertexPreimageApplied)
 }
 
 // BeginReplicatedVertexDelete stages a certified remote exact Delete without
@@ -412,11 +456,20 @@ func (c *GraphCache[S, T]) BeginReplicatedVertexDelete(
 func (c *GraphCache[S, T]) BeginReplicatedVertexDeleteContext(
 	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time,
 ) (*VertexDeleteTransaction[S, T], error) {
-	return c.beginVertexDelete(ctx, keys, ts, expiration, false, false, false)
+	return c.beginVertexDelete(ctx, keys, ts, expiration, false, false, vertexPreimageCommitted)
+}
+
+// BeginStoredReplicatedVertexDeleteContext checks omitted Vertex preimages in
+// the committed storage cut. The receiver must own that cut through staged
+// publication. Replica admission and origin decisions are unchanged.
+func (c *GraphCache[S, T]) BeginStoredReplicatedVertexDeleteContext(
+	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time,
+) (*VertexDeleteTransaction[S, T], error) {
+	return c.beginVertexDelete(ctx, keys, ts, expiration, false, false, vertexPreimageExactCommitted)
 }
 
 func (c *GraphCache[S, T]) beginVertexDelete(
-	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time, strict, appliedView, withoutTombstones bool,
+	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time, strict, withoutTombstones bool, view stagedVertexPreimageView,
 ) (*VertexDeleteTransaction[S, T], error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -484,11 +537,11 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 
 		var cut storedVertexCut
 		var capture *storedVertexCut
-		if strict && !appliedView && !expiration.IsZero() && c.supportsStagedVertexTerminalLocked() ||
+		if strict && view == vertexPreimageExactCommitted && !expiration.IsZero() && c.supportsStagedVertexTerminalLocked() ||
 			withoutTombstones && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
 			capture = &cut
 		}
-		before, err := c.vertexStagePreimagesLocked(ctx, keys, appliedView, capture, strict || withoutTombstones)
+		before, err := c.vertexStagePreimagesLocked(ctx, keys, view, capture)
 		if err != nil {
 			unlockMu()
 			return nil, err

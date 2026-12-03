@@ -1,11 +1,15 @@
 package backup
 
 import (
+	"slices"
 	"sync"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
@@ -18,10 +22,11 @@ import (
 // types, and malformed nested messages are rejected before proto.Unmarshal.
 // The caller separately validates the decoded graph's domain semantics.
 func validateArchiveGraphFrameWire(raw []byte) error {
-	if err := archiveGraphSchemaError(); err != nil {
+	descriptor, err := archiveGraphSchema()
+	if err != nil {
 		return err
 	}
-	return validateArchiveMessageWire(raw, (&pb.SnapshotResponse{}).ProtoReflect().Descriptor(), 0)
+	return validateArchiveMessageWire(raw, descriptor, 0)
 }
 
 const archiveWireMaxDepth = 32
@@ -34,13 +39,36 @@ const archiveWireMaxDepth = 32
 // codec with the same stored operation identity and original outcome.
 const archiveGraphSchemaFingerprintV4 = "7b648ad4d5661106d70b364ce6cfbd1560e10d415f4badac90a8f7c281659bf5"
 
-var archiveGraphSchemaError = sync.OnceValue(func() error {
-	digest := protoschema.Fingerprint((&pb.SnapshotResponse{}).ProtoReflect().Descriptor())
-	if digest != archiveGraphSchemaFingerprintV4 {
-		return wholeStateArchiveError("archive v4 graph schema changed: %s", digest)
+var archiveGraphSchema = sync.OnceValues(func() (protoreflect.MessageDescriptor, error) {
+	descriptor, err := archiveV4GraphDescriptor((&pb.SnapshotResponse{}).ProtoReflect().Descriptor())
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if digest := protoschema.Fingerprint(descriptor); digest != archiveGraphSchemaFingerprintV4 {
+		return nil, wholeStateArchiveError("archive v4 graph schema changed: %s", digest)
+	}
+	return descriptor, nil
 })
+
+// Source part fields belong to the live peer transport. Keep the original
+// archive descriptor and its raw-field validation independent of those fields.
+func archiveV4GraphDescriptor(current protoreflect.MessageDescriptor) (protoreflect.MessageDescriptor, error) {
+	file := protodesc.ToFileDescriptorProto(current.ParentFile())
+	if edge := slices.IndexFunc(file.MessageType, func(message *descriptorpb.DescriptorProto) bool {
+		return message.GetName() == "SnapshotEdge"
+	}); edge >= 0 {
+		message := file.MessageType[edge]
+		message.Field = slices.DeleteFunc(message.Field, func(field *descriptorpb.FieldDescriptorProto) bool {
+			return field.GetNumber() == 7 && field.GetName() == "source_part" ||
+				field.GetNumber() == 8 && field.GetName() == "last_source_part"
+		})
+	}
+	archiveFile, err := protodesc.NewFile(file, protoregistry.GlobalFiles)
+	if err != nil {
+		return nil, wholeStateArchiveError("construct archive v4 graph schema: %v", err)
+	}
+	return archiveFile.Messages().ByName("SnapshotResponse"), nil
+}
 
 func validateArchiveMessageWire(raw []byte, descriptor protoreflect.MessageDescriptor, depth int) error {
 	if depth > archiveWireMaxDepth {
