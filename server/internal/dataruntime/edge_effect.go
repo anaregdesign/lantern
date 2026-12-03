@@ -318,6 +318,16 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 		if !s.snapshotInstallFaulted && !s.receiptCommitFaulted && s.cleanStoredGraphLocked() == graph {
 			return graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, items, ts, admission, strict)
 		}
+		if s.dirtyGraphOnlyStoredEdgeGraphLocked() == graph && graph.UsesSettledUnprojectedEdgeHeaders() &&
+			!slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return item.NoEndpointCreation }) {
+			endpoints := make(map[string]struct{}, 2*len(items))
+			for _, item := range items {
+				endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
+			}
+			if s.canStageDisjointEdgeEndpointsLocked(endpoints) {
+				return graph.PutEdgesCapturingStorageEffectsOnDisjointCut(ctx, items, ts, admission, strict)
+			}
+		}
 		return graph.PutEdgesCapturingStorageEffects(ctx, items, ts, admission, strict)
 	}
 	if strict {

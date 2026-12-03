@@ -61,12 +61,13 @@ func (c *GraphCache[S, T]) edgeEndpointLiveLocked(key S, omitted omittedEdgeEndp
 // Check every potentially omitted endpoint on one cut before applying this batch.
 // An exact pending Delete has no live endpoint to materialize.
 func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]) (omittedEdgeEndpoints[S], error) {
-	return c.prepareOmittedEdgeEndpointsOnCutLocked(context.Background(), nil, items, false)
+	return c.prepareOmittedEdgeEndpointsOnCutLocked(context.Background(), nil, items, false, nil)
 }
 
-// Only the clean ordered Put can qualify finite connected predecessors here.
+// A checked ordered Put may qualify finite connected predecessors here. The
+// disjoint route retains their exact physical preimages for its original WAL.
 func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsOnCutLocked(
-	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], settledPut bool,
+	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], settledPut bool, endpointPreimages *map[S]storedVertexPhysicalRow,
 ) (_ omittedEdgeEndpoints[S], err error) {
 	if !c.storage.readsOmittedVertexSlots() {
 		return nil, nil
@@ -101,7 +102,7 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsOnCutLocked(
 				omitted = make(omittedEdgeEndpoints[S])
 			}
 			allowConnected := c.storage.topologyRequired && c.retainDanglingEdgeHistory
-			row, settledFinite, err := c.readOmittedEdgeEndpointForWriteLocked(ctx, view, key, allowConnected, settledPut)
+			row, settledFinite, err := c.readOmittedEdgeEndpointForWriteLocked(ctx, view, key, allowConnected, settledPut, endpointPreimages)
 			if err != nil {
 				if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, ctx.Err()) {
 					return nil, err
@@ -125,7 +126,7 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsOnCutLocked(
 }
 
 func (c *GraphCache[S, T]) readOmittedEdgeEndpointForWriteLocked(
-	ctx context.Context, view *graphstore.ReadView, key S, allowConnected, settledPut bool,
+	ctx context.Context, view *graphstore.ReadView, key S, allowConnected, settledPut bool, endpointPreimages *map[S]storedVertexPhysicalRow,
 ) (storedEdgeEndpointBefore, bool, error) {
 	store := c.storage
 	var prior *storedVertexBefore
@@ -151,7 +152,7 @@ func (c *GraphCache[S, T]) readOmittedEdgeEndpointForWriteLocked(
 				if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
 					return storedEdgeEndpointBefore{}, false, err
 				}
-				if _, err := readVertexPrimaryMatching(store.rows, view.Snapshot, view.Generation, key, meta, true); err != nil {
+				if err := store.checkOmittedFinitePutPreimage(ctx, view, key, *prior, endpointPreimages); err != nil {
 					return storedEdgeEndpointBefore{}, false, err
 				}
 				return storedEdgeEndpointBefore{meta: meta, present: true}, true, nil
@@ -161,6 +162,62 @@ func (c *GraphCache[S, T]) readOmittedEdgeEndpointForWriteLocked(
 	pending := c.capturePendingEndpointHeadersLocked(key)
 	row, err := c.readOmittedEndpointPreimageLocked(ctx, view, key, prior, allowConnected, pending, false)
 	return row, false, err
+}
+
+func (s *storageResidency[S, T]) checkOmittedFinitePutPreimage(ctx context.Context, view *graphstore.ReadView, key S,
+	prior storedVertexBefore, endpointPreimages *map[S]storedVertexPhysicalRow,
+) error {
+	if endpointPreimages == nil {
+		_, err := readVertexPrimaryMatching(s.rows, view.Snapshot, view.Generation, key, prior.meta, true)
+		return err
+	}
+	prior, err := s.readVertexFloors(view.Snapshot, view.Generation, key, prior)
+	if err != nil {
+		return err
+	}
+	physical, err := s.checkedVertexRowFromMetadata(ctx, view, key, prior)
+	if err != nil {
+		return err
+	}
+	if *endpointPreimages == nil {
+		*endpointPreimages = make(map[S]storedVertexPhysicalRow)
+	}
+	(*endpointPreimages)[key] = physical
+	return nil
+}
+
+func (c *GraphCache[S, T]) checkStoredDisjointEdgePutEndpoints(ctx context.Context, view *graphstore.ReadView,
+	keys map[EdgeKey[S]]struct{}, endpointPreimages map[S]storedVertexPhysicalRow,
+) error {
+	if err := c.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
+		return err
+	}
+	checked := make(map[S]struct{}, len(endpointPreimages))
+	for edge := range keys {
+		for _, key := range [...]S{edge.Tail, edge.Head} {
+			expected, retained := endpointPreimages[key]
+			if _, done := checked[key]; !retained || done {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			before, err := c.storage.checkedVertexRow(ctx, view, key)
+			if err != nil {
+				return err
+			}
+			if before != expected {
+				return fmt.Errorf("%w: disjoint Edge Put Vertex preimage changed", graphstore.ErrInvalidRow)
+			}
+			// Another accepted Edge write can change the degree while repair
+			// waits. The exact Put owns this Vertex predecessor and its Edge.
+			if _, err := c.committedEndpointIncidenceLocked(ctx, view, key); err != nil {
+				return err
+			}
+			checked[key] = struct{}{}
+		}
+	}
+	return nil
 }
 
 // Attaching an isolated endpoint installs its existing compatibility slot.
