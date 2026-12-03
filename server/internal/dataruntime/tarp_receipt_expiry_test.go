@@ -382,7 +382,11 @@ func TestTarpReceiptWriterAcceptsConfiguredMaximumAcrossPruneTurns(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer prior.Close()
+	t.Cleanup(func() {
+		if err := prior.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	newBatch := receiptExpiryPutRequest(t, runtime, 2, expires, newKeys)
 	response, err := executor.PutVertices(t.Context(), newBatch)
