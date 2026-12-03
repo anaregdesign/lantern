@@ -119,7 +119,9 @@ applied topology.
 
 An ordered, certified GraphOnly reopen can keep settled Edge D4 membership
 in Tarp. Scoped writes and expiry verify the original floor and acknowledge
-the selected deadline witness. GraphOnly replay tracks changed floors in
+the selected deadline witness. A fresh GraphOnly runtime elects the same
+policy after application initialization and certification of the empty Edge
+cut. GraphOnly replay tracks changed floors in
 private scratch and derives its deadline minimum from the ordered scratch
 and selected rows. A co-published Edge witness lets a selected whole-Graph
 rebuild retain that residency policy. A replacement that requires expiry

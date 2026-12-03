@@ -201,6 +201,9 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	c.storage.omitsPermanentIsolatedVertices = mode.sparse()
 	c.storage.omitsFiniteIsolatedVertices = mode.finite()
 	c.storage.omitsPermanentConnectedVertices = connectedStartup
+	// Native initialization must first prove that the revision-zero database
+	// contains no application rows. Elect deadline omission at certification.
+	c.storage.requestsSettledEdgeTombstoneDeadlineOmission = connectedStartup && view.Revision == 0
 	return nil
 }
 

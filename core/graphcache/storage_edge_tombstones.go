@@ -34,8 +34,20 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 	if startup != nil && startup.handoff == nil {
 		return graphstore.ErrGenerationChanged
 	}
+	freshDeadlineOmission := startup == nil && c.storage.requestsSettledEdgeTombstoneDeadlineOmission
+	if freshDeadlineOmission {
+		if c.storage.db.CommittedRevision() == 0 {
+			return graphstore.ErrGenerationChanged
+		}
+		// Fresh restore leaves an empty Graph untouched until the Server
+		// initializes its application records. Seal Source order now, while
+		// the graph is still private and before certifying the writer cut.
+		if err := c.storage.rows.EnsureSourceOrder(ctx, c.storage.db); err != nil {
+			return err
+		}
+	}
 	omitBarriers := startup != nil && startup.omitBarriers
-	omitDeadlines := startup != nil && startup.omitDeadlines
+	omitDeadlines := freshDeadlineOmission || startup != nil && startup.omitDeadlines
 	var certified *appliedEdgeFloorCut
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		if err := c.storage.checkReadView(view); err != nil {
@@ -51,6 +63,9 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 		census, err := view.EdgeFloorCensus(ctx)
 		if err != nil {
 			return err
+		}
+		if freshDeadlineOmission && (c.edges.count() != 0 || census.Barriers != 0 || census.Tombstones != 0) {
+			return fmt.Errorf("%w: fresh Edge floor cut is not empty", graphstore.ErrInvalidRow)
 		}
 		if startup != nil && (view.Generation != startup.handoff.generation || view.Revision != startup.handoff.revision ||
 			witness != startup.witness || !sameEdgeFloorCensus(census, startup.normalized)) {

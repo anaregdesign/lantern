@@ -231,6 +231,71 @@ func TestPrivateStartupEdgeDeadlineOmissionRequiresCertifiedInput(t *testing.T) 
 	}
 }
 
+func TestFreshGraphOnlyCertifiesEdgeDeadlinesAfterApplicationInitialization(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	if err := graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("certification before application initialization: %v", err)
+	}
+	if err := db.WithReadView(func(active *graphstore.ReadView) error {
+		order, err := rows.Recovery(active.Rows()).HasSourceOrder()
+		if err == nil && (active.Revision != 0 || order) {
+			t.Fatal("early certification changed the uninitialized cut")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		batch.Put(append(graphstore.ServicePrefix(gen), 0xf0), []byte("initialized"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.storage.omitsSettledEdgeTombstoneDeadlines || !graph.appliedEdgeTombstoneWitness().Certified() ||
+		graph.edgeTombstoneDeadlines.positions != nil || graph.storage.omitsSettledEdgeBarriers {
+		t.Fatal("fresh GraphOnly certification did not elect only settled Edge D4")
+	}
+	if order, err := rows.Recovery(old.Rows()).HasSourceOrder(); err != nil || order {
+		t.Fatalf("fresh certification changed the old pin's order marker: %t/%v", order, err)
+	}
+	if err := db.WithReadView(func(active *graphstore.ReadView) error {
+		order, err := rows.Recovery(active.Rows()).HasSourceOrder()
+		if err == nil && !order {
+			t.Fatal("certified fresh cut has no Source order marker")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPrivateStartupCertifiesSettledEdgeBarriersWithoutMap(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
