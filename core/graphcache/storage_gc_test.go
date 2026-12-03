@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -12,6 +13,17 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+// Existing storage GC tests exercise the effects and observations of one
+// complete sweep. Drive the production turns directly with no clock waits.
+func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance func(func() error) error, now time.Time) (int, int, int, error) {
+	for {
+		result, err := c.reclaimOnlineStorageTurn(ctx, maintenance, now, onlineExpiryTurnPages)
+		if err != nil || !result.more {
+			return result.vertices, result.edges, result.dangling, err
+		}
+	}
+}
+
 func TestStorageExpirySurvivesClockRollback(t *testing.T) {
 	for _, online := range []bool{false, true} {
 		name := "Standalone"
@@ -19,6 +31,140 @@ func TestStorageExpirySurvivesClockRollback(t *testing.T) {
 			name = "Online"
 		}
 		t.Run(name, func(t *testing.T) { testStorageExpirySurvivesClockRollback(t, online) })
+	}
+}
+
+func TestOnlineStorageExpiryWatchResumesWithSafeCutoff(t *testing.T) {
+	for _, scenario := range []struct {
+		name                  string
+		rollback, replaceBase bool
+	}{
+		{name: "Frozen cutoff"},
+		{name: "Wall clock rollback", rollback: true},
+		{name: "Generation change before structural work", replaceBase: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := time.Unix(7000, 0).UTC()
+			early, late := base.Add(time.Minute), base.Add(2*time.Minute)
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				for i := range 130 {
+					row := graphstore.Vertex[string]{Value: "value"}
+					switch i {
+					case 0:
+						row.Expiration = early
+					case 129:
+						row.Expiration = late
+					}
+					if err := rows.PutVertex(w, gen, fmt.Sprintf("%03d", i), row); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			now := base
+			graph := NewGraphCacheWithStaging[string, string](0)
+			graph.applicationClock = func() time.Time { return now }
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				return graph.RestoreStorage(ctx, rows, view)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			readPresent := func(key string) bool {
+				t.Helper()
+				var present bool
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					_, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+					present = found
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return present
+			}
+			first, resumed := early, late
+			if scenario.rollback {
+				first, resumed = late, early
+			}
+			maintenance := func(commit func() error) error { return commit() }
+			if turn, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, first, 1); err != nil || !turn.more {
+				t.Fatalf("first turn = %+v, %v", turn, err)
+			}
+			if readPresent("000") || !readPresent("129") || graph.VertexCount() != 129 {
+				t.Fatal("one page did not yield between the two deadlines")
+			}
+			if scenario.replaceBase {
+				for !graph.storage.onlineExpiry.cursor.Done() {
+					if turn, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, first, 1); err != nil || !turn.more {
+						t.Fatalf("primary turn completed the structural phase: %+v, %v", turn, err)
+					}
+				}
+				old := graph.storage.onlineExpiry.cursor.Generation()
+				target, err := db.BeginGeneration()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer target.Abort()
+				if err := graph.WriteStorageGeneration(ctx, rows, target); err != nil {
+					t.Fatal(err)
+				}
+				if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := target.Publish(ctx, nil); err != nil {
+					t.Fatal(err)
+				}
+				graph.EquivalentStorageGenerationPublished()
+				if turn, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, resumed, 1); err != nil || !turn.more {
+					t.Fatalf("replaced base used a stale completed cursor: %+v, %v", turn, err)
+				}
+				if cursor := graph.storage.onlineExpiry.cursor; cursor.Generation() == old || cursor.Generation() != target.ID() || cursor.Done() {
+					t.Fatalf("primary scan did not restart on generation %d: %+v", target.ID(), cursor)
+				}
+			}
+			pause, stop := context.WithCancel(ctx)
+			stop()
+			if _, err := graph.reclaimOnlineStorageTurn(pause, maintenance, resumed, 1); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled turn = %v", err)
+			}
+
+			// A policy worker restart must continue promptly despite the long
+			// regular interval. Only the completed sweep reports its effects.
+			now = resumed
+			watchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			graph.SetStorageMaintenance(maintenance)
+			var expired, ticks int
+			graph.SetGCHooks(func(kind string, n int) {
+				if kind == "vertex" {
+					expired += n
+				}
+			}, func(time.Duration) {
+				ticks++
+				cancel()
+			})
+			graph.Watch(watchCtx, time.Hour)
+			if expired != 1 || ticks != 1 || !readPresent("129") || graph.hasPendingOnlineExpiry() {
+				t.Fatalf("resumed sweep: expired=%d ticks=%d", expired, ticks)
+			}
+			if vertices, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, late); err != nil || vertices != 1 || readPresent("129") {
+				t.Fatalf("next sweep did not reclaim the late deadline: vertices=%d err=%v", vertices, err)
+			}
+		})
 	}
 }
 

@@ -30,6 +30,36 @@ type storageStructuralCursor[S comparable] struct {
 	remaining  int
 }
 
+const (
+	onlineExpiryTurnPages = 4
+	onlineExpiryTurnTime  = 5 * time.Millisecond
+	onlineExpiryYield     = time.Millisecond
+)
+
+type onlineStorageExpiry struct {
+	at              time.Time
+	cursor          graphstore.ExpiryCursor
+	duration        time.Duration
+	vertices, edges int
+	vertexHLCBefore int
+	stats           GCSweepStats
+}
+
+type onlineStorageGCResult struct {
+	vertices, edges, dangling int
+	duration                  time.Duration
+	more                      bool
+}
+
+func (c *GraphCache[S, T]) hasPendingOnlineExpiry() bool {
+	if c.storage == nil {
+		return false
+	}
+	c.storage.onlineExpiryMu.Lock()
+	defer c.storage.onlineExpiryMu.Unlock()
+	return c.storage.onlineExpiry != nil
+}
+
 type structuralEdgeExpiry uint8
 
 const (
@@ -229,24 +259,55 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 	return nil
 }
 
-// reclaimOnlineStorage scans one pinned page at a time without the Server
-// publication gate. Only pending commits take the gate, and a foreground
-// mutation may run between any two commits. A cache descriptor always
-// reflects a completed durable commit before the next writer can enter.
-func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance func(func() error) error, now time.Time) (vertices, edges, dangling int, err error) {
-	c.mu.Lock()
-	vertexHLCBefore := len(c.vertexHLC)
-	c.vertexHLCHighWater = max(c.vertexHLCHighWater, vertexHLCBefore)
-	c.mu.Unlock()
-	var cursor graphstore.ExpiryCursor
-	var stats GCSweepStats
-	for !cursor.Done() {
-		plan, err := c.storage.rows.DiscoverExpiryChunk(ctx, c.storage.db, now, cursor)
+// reclaimOnlineStorageTurn scans a bounded number of physical pages and keeps
+// only the next safe cursor between turns. A foreground mutation may run
+// between any two commits. Every descriptor acknowledges the completed writer
+// cut before the next writer can enter.
+func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, maintenance func(func() error) error, now time.Time, pages int) (result onlineStorageGCResult, err error) {
+	storage := c.storage
+	storage.onlineExpiryMu.Lock()
+	defer storage.onlineExpiryMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	sweep := storage.onlineExpiry
+	// Persisted deadlines use wall time. Drop the monotonic reading so a
+	// later turn can detect wall-clock rollback before expiring any more rows.
+	now = now.Round(0)
+	if sweep == nil {
+		c.mu.Lock()
+		vertexHLCBefore := len(c.vertexHLC)
+		c.vertexHLCHighWater = max(c.vertexHLCHighWater, vertexHLCBefore)
+		c.mu.Unlock()
+		sweep = &onlineStorageExpiry{at: now, vertexHLCBefore: vertexHLCBefore}
+		storage.onlineExpiry = sweep
+	} else if now.Before(sweep.at) {
+		sweep.at = now
+		sweep.cursor = graphstore.ExpiryCursor{}
+	}
+	start := time.Now()
+	defer func() {
+		sweep.duration += time.Since(start)
+		result.duration = sweep.duration
+	}()
+	for page := 0; page < pages && (page == 0 || time.Since(start) < onlineExpiryTurnTime); page++ {
+		plan, err := storage.rows.DiscoverExpiryChunk(ctx, storage.db, sweep.at, sweep.cursor)
 		if err != nil {
-			return vertices, edges, dangling, c.onlineStorageError(ctx, err)
+			return result, c.onlineStorageError(ctx, err)
 		}
 		if !plan.Pending() {
-			cursor = plan.Next()
+			next := plan.Next()
+			if sweep.cursor.Done() && next.Done() {
+				// The separate structural phase keeps its existing tail
+				// budget. Discovery checked that the active generation
+				// still matches the completed primary cursor.
+				storage.onlineExpiry = nil
+				return c.finishOnlineStorageSweep(ctx, maintenance, sweep)
+			}
+			sweep.cursor = next
+			if next.Done() {
+				break
+			}
 			continue
 		}
 		err = maintenance(func() error {
@@ -269,9 +330,9 @@ func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance
 			var published graphstore.VertexTombstoneWitness
 			var err error
 			if expected.Certified() {
-				next, effects, published, err = c.storage.rows.ReclaimExpiredChunkWithVertexTombstoneWitness(ctx, c.storage.db, now, plan, expected)
+				next, effects, published, err = storage.rows.ReclaimExpiredChunkWithVertexTombstoneWitness(ctx, storage.db, sweep.at, plan, expected)
 			} else {
-				next, effects, err = c.storage.rows.ReclaimExpiredChunk(ctx, c.storage.db, now, plan)
+				next, effects, err = storage.rows.ReclaimExpiredChunk(ctx, storage.db, sweep.at, plan)
 			}
 			if err != nil {
 				return c.onlineStorageError(ctx, err)
@@ -286,17 +347,25 @@ func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance
 			if err := c.refreshDurableVertexTombstoneAfterExpiryLocked(effects.Floors); err != nil {
 				return err
 			}
-			vertices += len(effects.Vertices)
-			edges += removedEdges
-			stats.ExpiredContributions += len(effects.Sources)
-			cursor = next
+			sweep.vertices += len(effects.Vertices)
+			sweep.edges += removedEdges
+			sweep.stats.ExpiredContributions += len(effects.Sources)
+			sweep.cursor = next
 			return nil
 		})
 		if err != nil {
-			return vertices, edges, dangling, err
+			return result, err
+		}
+		if sweep.cursor.Done() {
+			break
 		}
 	}
-	if vertices > 0 {
+	result.more = true
+	return result, nil
+}
+
+func (c *GraphCache[S, T]) finishOnlineStorageSweep(ctx context.Context, maintenance func(func() error) error, sweep *onlineStorageExpiry) (onlineStorageGCResult, error) {
+	if sweep.vertices > 0 {
 		c.mu.RLock()
 		index := c.searchIndex
 		c.mu.RUnlock()
@@ -304,16 +373,16 @@ func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance
 			_ = c.RebuildSearchIndex()
 		}
 	}
-	zero, dangling, err := c.reclaimStoredStructuralEdges(ctx, maintenance, now, &stats)
+	zero, dangling, err := c.reclaimStoredStructuralEdges(ctx, maintenance, sweep.at, &sweep.stats)
 	c.mu.Lock()
-	c.shrinkVertexHLCLocked(vertexHLCBefore)
+	c.shrinkVertexHLCLocked(sweep.vertexHLCBefore)
 	c.vertexTombstoneDeadlines.shrink()
 	c.edgeTombstoneDeadlines.shrink()
 	c.edgeContributionDeadlines.shrink()
-	stats.ZeroRemoved, stats.DanglingRemoved = edges+zero, dangling
-	c.gcLastSweep = stats
+	sweep.stats.ZeroRemoved, sweep.stats.DanglingRemoved = sweep.edges+zero, dangling
+	c.gcLastSweep = sweep.stats
 	c.mu.Unlock()
-	return vertices, edges + zero, dangling, err
+	return onlineStorageGCResult{vertices: sweep.vertices, edges: sweep.edges + zero, dangling: dangling}, err
 }
 
 func (c *GraphCache[S, T]) refreshDurableVertexTombstoneAfterExpiryLocked(expired []graphstore.FloorExpiry[S]) error {

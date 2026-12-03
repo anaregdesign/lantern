@@ -25,6 +25,20 @@ their publication with the live GraphCache views. A read uses the admitted
 GraphCache cut or a pinned GraphStore view. The traversal calculation receives
 the selected adjacency and produces a detached Graph result.
 
+During serving, GraphCache reclaims expired Tarp rows in cooperative turns.
+Each turn admits at most four existing row/byte chunks and yields at the first
+chunk boundary after five milliseconds of work. The worker resumes unfinished
+scans after a one-millisecond delay and keeps its ordered cursor across policy
+worker restarts. A pass uses one expiry
+cutoff. A backward wall-clock observation restarts discovery at the earlier
+cutoff, and selecting a new Graph generation restarts its key scan. Each
+pending chunk still rechecks the writer cut and acknowledges its committed
+effects before advancing the cursor.
+
+Completed sweeps report their aggregate expiry counts and active work time.
+Structural Edge cleanup keeps its existing tail budget and may inspect every
+Source of a selected Edge. Startup expiry runs to completion before serving.
+
 ## Subpackages
 
 | Path | Description |

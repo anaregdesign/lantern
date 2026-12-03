@@ -56,6 +56,8 @@ type storageResidency[S comparable, T any] struct {
 	structuralCursor            storageStructuralCursor[S]
 	maintenance                 func(func() error) error
 	vertexAbsences              map[S]*StoredVertexAbsence[S, T]
+	onlineExpiryMu              sync.Mutex // owns onlineExpiry across Watch turns and worker restarts
+	onlineExpiry                *onlineStorageExpiry
 
 	// A terminal scoped Delete removes the applied topology immediately.
 	// Pending WAL owners alone retain its old bucket journal until each

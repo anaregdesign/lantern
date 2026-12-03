@@ -437,46 +437,71 @@ func (c *GraphCache[S, T]) flushVerticesAt(now time.Time) int {
 func (c *GraphCache[S, T]) Watch(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	var continuation *time.Timer
+	defer func() {
+		if continuation != nil {
+			continuation.Stop()
+		}
+	}()
+	next := ticker.C
+	scheduleContinuation := func() {
+		if continuation == nil {
+			continuation = time.NewTimer(onlineExpiryYield)
+		} else {
+			continuation.Reset(onlineExpiryYield)
+		}
+		next = continuation.C
+	}
+	if c.hasPendingOnlineExpiry() {
+		scheduleContinuation()
+	}
 
 	for {
 		select {
-		case <-ticker.C:
-			start := time.Now()
-			var vExpired, eExpired, dRemoved int
-			c.hookMu.RLock()
-			var maintenance func(func() error) error
-			if c.storage != nil {
-				maintenance = c.storage.maintenance
-			}
-			c.hookMu.RUnlock()
-			var err error
-			if maintenance != nil {
-				vExpired, eExpired, dRemoved, err = c.reclaimOnlineStorage(ctx, maintenance, c.applicationTime())
-			} else {
-				vExpired, eExpired, dRemoved, err = c.flushWatchTick(ctx, c.applicationTime())
-			}
-			if err != nil {
-				continue
-			}
-			d := time.Since(start)
-			onExpire, onGC := c.snapshotHooks()
-			if onExpire != nil {
-				if vExpired > 0 {
-					onExpire("vertex", vExpired)
-				}
-				if eExpired > 0 {
-					onExpire("edge", eExpired)
-				}
-				if dRemoved > 0 {
-					onExpire("dangling_edge", dRemoved)
-				}
-			}
-			if onGC != nil {
-				onGC(d)
-			}
-
+		case <-next:
 		case <-ctx.Done():
 			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		next = ticker.C
+		start := time.Now()
+		var result onlineStorageGCResult
+		c.hookMu.RLock()
+		var maintenance func(func() error) error
+		if c.storage != nil {
+			maintenance = c.storage.maintenance
+		}
+		c.hookMu.RUnlock()
+		var err error
+		if maintenance != nil {
+			result, err = c.reclaimOnlineStorageTurn(ctx, maintenance, c.applicationTime(), onlineExpiryTurnPages)
+		} else {
+			result.vertices, result.edges, result.dangling, err = c.flushWatchTick(ctx, c.applicationTime())
+			result.duration = time.Since(start)
+		}
+		if err != nil {
+			continue
+		}
+		if result.more {
+			scheduleContinuation()
+			continue
+		}
+		onExpire, onGC := c.snapshotHooks()
+		if onExpire != nil {
+			if result.vertices > 0 {
+				onExpire("vertex", result.vertices)
+			}
+			if result.edges > 0 {
+				onExpire("edge", result.edges)
+			}
+			if result.dangling > 0 {
+				onExpire("dangling_edge", result.dangling)
+			}
+		}
+		if onGC != nil {
+			onGC(result.duration)
 		}
 	}
 }
