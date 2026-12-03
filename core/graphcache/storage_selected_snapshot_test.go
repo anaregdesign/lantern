@@ -314,6 +314,133 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 	}
 }
 
+func TestSealedDetachedGraphOnlyPreservesDurableTopology(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	stamp := hlc.Timestamp{WallNs: 1, NodeID: db.NodeID()}
+	selectedStamp := hlc.Timestamp{WallNs: 2, NodeID: db.NodeID()}
+	kept := graphstore.EdgeKey[string]{Tail: "tail", Head: "finite"}
+	added := graphstore.EdgeKey[string]{Tail: "finite", Head: "tail"}
+	d4 := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: kept.Tail, Head: kept.Head}
+	d3 := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: "elapsed", Head: "owner"}
+	write := func(gen uint64, w graphstore.Writer, value string) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, "tail", graphstore.Vertex[string]{Value: value, HLC: stamp}),
+			rows.PutVertex(w, gen, "finite", graphstore.Vertex[string]{Value: "finite", Expiration: at.Add(time.Hour)}),
+			putTestResetEdge(rows, w, gen, kept, graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 7}),
+			rows.PutFloor(w, gen, d4, graphstore.Floor{HLC: stamp, Expiration: at.Add(time.Hour)}),
+			rows.MarkSourceOrder(w, gen), rows.MarkIncomingEdgeIndex(w, gen),
+		)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error { return write(gen, w, "old") }); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return at }
+	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.EdgeCount() != 1 {
+		t.Fatal("startup did not elect durable topology")
+	}
+	previous := graph.AppliedTombstoneWitnesses()
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		return errors.Join(write(gen, w, "selected"),
+			rows.PutFloor(w, gen, d3, graphstore.Floor{HLC: selectedStamp}),
+			putTestResetEdge(rows, w, gen, added, graphstore.Edge{HLC: selectedStamp}, graphstore.Source{HLC: selectedStamp, Weight: 13}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(target.BuildTopologyStats(ctx), target.BuildTombstoneDeadlines(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	projection, err := graph.PrepareSealedGraphOnlyDetachedProjection(ctx, rows, target, at)
+	if err != nil || projection == nil || projection.topology == nil {
+		t.Fatalf("prepare durable sealed projection = %v/%v", projection, err)
+	}
+	candidate := projection.Candidate()
+	if candidate.edges.count() != 0 || candidate.storage.unprojectedEdgeCount != 2 || candidate.storage.settledEdgeHeaderLineage != 0 ||
+		candidate.edgeCausalBarriers != nil || candidate.edgeTombstoneDeadlines.Len() != 0 {
+		t.Fatal("prepared projection retained Edge rows or acquired a serving lineage")
+	}
+	if unqualified, err := graph.BeginRestoredStorageGenerationInstall(candidate, target); unqualified != nil || !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("generic detached install accepted a durable-only candidate: %v/%v", unqualified, err)
+	}
+	stage, err := projection.Begin(graph, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("refuse sealed detached selection")
+	view, _, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx,
+		func(_, _ uint64, _ *tarp.Snapshot) error { return refused }, previous)
+	stage.Abort()
+	if view != nil || selected || !errors.Is(err, refused) || graph.EdgeCount() != 1 ||
+		graph.storage.settledEdgeHeaderLineage != old.Lineage() || graph.AppliedTombstoneWitnesses() != previous {
+		t.Fatalf("refused selector changed the old cut: %v/%t/%v", view, selected, err)
+	}
+	stage, err = projection.Begin(graph, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	view, published, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, nil, previous)
+	if err != nil || !selected {
+		t.Fatalf("select sealed detached Graph = %t/%v", selected, err)
+	}
+	lineage := view.Lineage()
+	if err := stage.CompletePinnedWithTombstoneWitnesses(ctx, view, nil, previous, published); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.storage.settledEdgeHeaderLineage != lineage || lineage == old.Lineage() ||
+		graph.EdgeCount() != 2 || graph.edges.count() != 0 || graph.edgeCausalBarriers != nil || graph.edgeTombstoneDeadlines.Len() != 0 ||
+		graph.AppliedTombstoneWitnesses() != published {
+		t.Fatal("selected ownership lost its durable topology or floor witnesses")
+	}
+	if _, _, found, cold := graph.vertices.PeekResident("finite"); !found || !cold {
+		t.Fatal("selected topology lost the finite connected descriptor")
+	}
+	if weight, found := graph.GetWeight(added.Tail, added.Head); !found || weight != 13 {
+		t.Fatalf("new durable Edge = %g/%t", weight, found)
+	}
+	if _, found, err := rows.GetFloor(old.Snapshot, old.Generation, d3); err != nil || found {
+		t.Fatalf("old pin contains the selected D3 = %t/%v", found, err)
+	}
+	if value, found, err := rows.GetVertex(old.Snapshot, old.Generation, "tail"); err != nil || !found || value.Value != "old" {
+		t.Fatalf("old pin Vertex = %v/%t/%v", value, found, err)
+	}
+}
+
 func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 	for _, test := range []struct {
 		name      string

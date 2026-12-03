@@ -28,10 +28,13 @@ type SelectedStorageRebuild[S comparable, T any] struct {
 // reusing any applied descriptors. Its Edge census transfers only after the
 // selector acknowledges the exact sealed Graph.
 type GraphOnlyDetachedProjection[S comparable, T any] struct {
-	receiver  *GraphCache[S, T]
-	candidate *GraphCache[S, T]
-	target    *graphstore.Generation
-	edge      *graphstore.EdgeFloorCensus
+	receiver           *GraphCache[S, T]
+	candidate          *GraphCache[S, T]
+	target             *graphstore.Generation
+	edge               *graphstore.EdgeFloorCensus
+	topology           *graphstore.TopologyStats
+	predecessorLineage uint64
+	omitsEdgeDeadlines bool
 }
 
 // PrepareSealedGraphOnlyDetachedProjection stages a detached replacement for
@@ -44,6 +47,13 @@ func (c *GraphCache[S, T]) PrepareSealedGraphOnlyDetachedProjection(ctx context.
 	eligible := c.storage != nil && c.storage.requestsSettledEdgeBarrierOmission &&
 		c.readsCertifiedServingEdgeFloorsLocked() && c.searchIndex == nil
 	mode := restoreStorageGraphOnlySnapshot | c.storage.vertexOmissionPolicy()
+	var lineage uint64
+	var omitDeadlines bool
+	if eligible && c.usesSettledUnprojectedEdgeHeadersLocked() && c.storage.omitsPermanentConnectedVertices &&
+		c.AppliedVertexTombstoneWitness().Certified() && c.AppliedContributionTombstoneWitness().Certified() {
+		lineage = c.storage.settledEdgeHeaderLineage
+		omitDeadlines = c.storage.requestsSettledEdgeTombstoneDeadlineOmission
+	}
 	c.mu.RUnlock()
 	if !eligible {
 		return nil, nil
@@ -55,28 +65,62 @@ func (c *GraphCache[S, T]) PrepareSealedGraphOnlyDetachedProjection(ctx context.
 	if err := rows.SealStagedGraph(ctx, target, at); err != nil {
 		return nil, err
 	}
-	p := &GraphOnlyDetachedProjection[S, T]{receiver: c, candidate: candidate, target: target}
-	err := candidate.restoreStagedStorageFromCut(ctx, rows, target, func(cut graphstore.GenerationRows) error {
-		census, err := cut.EdgeFloorCensus(ctx)
-		if err != nil {
-			return err
-		}
-		if err := candidate.restoreStorageRowsFromCut(ctx, rows.Recovery(cut), at, mode, nil, nil, restoreEdgeFloorDeferral{barriers: true}); err != nil {
-			return err
-		}
-		candidate.storage.omitsPermanentIsolatedVertices = mode.sparse()
-		candidate.storage.omitsFiniteIsolatedVertices = mode.finite()
-		omit := !candidate.storage.recoveryExpired && candidate.storage.sourceOrderVerified.Load()
-		if err := candidate.restoreSelectedEdgeBarriers(ctx, cut, census, at, omit); err != nil {
-			return err
-		}
-		if omit {
-			p.edge = &census
-		}
-		return nil
-	})
-	if err != nil {
+	p := &GraphOnlyDetachedProjection[S, T]{receiver: c, target: target}
+	var retryWithBuckets bool
+	restore := func(candidate *GraphCache[S, T], tryTopology bool) error {
+		return candidate.restoreStagedStorageFromCut(ctx, rows, target, func(cut graphstore.GenerationRows) error {
+			census, err := cut.EdgeFloorCensus(ctx)
+			if err != nil {
+				return err
+			}
+			restoreMode := mode
+			omitHeaders := tryTopology && (census.OldestDeadline.IsZero() || at.Before(census.OldestDeadline))
+			deferFloors := restoreEdgeFloorDeferral{barriers: true, deadlines: omitHeaders && omitDeadlines}
+			if omitHeaders {
+				restoreMode |= restoreStorageOmitSelectedEdgeHeaders
+			}
+			recovery := rows.Recovery(cut)
+			if err := candidate.restoreStorageRowsFromCut(ctx, recovery, at, restoreMode, nil, nil, deferFloors); err != nil {
+				return err
+			}
+			if omitHeaders && candidate.storage.recoveryExpired {
+				// The compatibility candidate owns locally normalized rows.
+				retryWithBuckets = true
+				return nil
+			}
+			candidate.storage.omitsPermanentIsolatedVertices = mode.sparse()
+			candidate.storage.omitsFiniteIsolatedVertices = mode.finite()
+			omit := !candidate.storage.recoveryExpired && candidate.storage.sourceOrderVerified.Load()
+			if omitHeaders {
+				// Sealing verified the full topology. Its Graph rows can no
+				// longer change, so this read needs only the certified census.
+				stats, ready, err := recovery.GetTopologyStats()
+				if err != nil {
+					return err
+				}
+				if !omit || !ready || stats.Edges != uint64(candidate.storage.unprojectedEdgeCount) || candidate.edges.count() != 0 {
+					return fmt.Errorf("%w: sealed detached Edge census differs from its topology", graphstore.ErrInvalidRow)
+				}
+				p.topology, p.predecessorLineage = &stats, lineage
+				p.omitsEdgeDeadlines = deferFloors.deadlines
+			}
+			if err := candidate.restoreSelectedEdgeBarriers(ctx, cut, census, at, omit, omitHeaders); err != nil {
+				return err
+			}
+			if omit {
+				p.edge = &census
+			}
+			p.candidate = candidate
+			return nil
+		})
+	}
+	if err := restore(candidate, lineage != 0); err != nil {
 		return nil, err
+	}
+	if retryWithBuckets {
+		if err := restore(c.NewStorageSnapshotCandidate(), false); err != nil {
+			return nil, err
+		}
 	}
 	return p, nil
 }
@@ -91,7 +135,7 @@ func (p *GraphOnlyDetachedProjection[S, T]) Begin(c *GraphCache[S, T], target *g
 	if p == nil || p.receiver != c || p.target != target {
 		return nil, graphstore.ErrGenerationChanged
 	}
-	stage, err := c.BeginRestoredStorageGenerationInstall(p.candidate, target)
+	stage, err := c.beginWholeStateInstall(p.candidate, nil, target, p.predecessorLineage)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +179,7 @@ func (c *GraphCache[S, T]) beginSelectedStorageRebuild(
 	if !base.reuseDescriptors && base.edgePartition == nil {
 		return nil, fmt.Errorf("%w: selected rebuild has no certified storage projection", graphstore.ErrGenerationChanged)
 	}
-	stage, err := c.beginWholeStateInstall(candidate, base, nil)
+	stage, err := c.beginWholeStateInstall(candidate, base, nil, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -256,6 +300,7 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	var omittedEdgeDeadlines bool
 	if s.detached != nil {
 		omittedEdgeBarriers = s.detached.edge != nil
+		omittedEdgeDeadlines = s.detached.omitsEdgeDeadlines
 		if omittedEdgeBarriers {
 			census, err := selectedEdgeFloorCensus(ctx, view, previous.Edge, published.Edge)
 			if err != nil {
@@ -263,6 +308,19 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 			}
 			if census == nil || *census != *s.detached.edge {
 				return fmt.Errorf("%w: selected Edge floors differ from the sealed detached candidate", graphstore.ErrInvalidRow)
+			}
+		}
+		if topology := s.detached.topology; topology != nil {
+			if !previous.Vertex.Certified() || !previous.Contribution.Certified() ||
+				!published.Vertex.Certified() || !published.Contribution.Certified() {
+				return fmt.Errorf("%w: sealed detached topology requires selected floor witnesses", graphstore.ErrInvalidRow)
+			}
+			stats, ready, err := c.storage.rows.GetTopologyStats(view.Snapshot, view.Generation)
+			if err != nil {
+				return err
+			}
+			if !ready || stats != *topology {
+				return fmt.Errorf("%w: selected Edge topology differs from the sealed detached candidate", graphstore.ErrInvalidRow)
 			}
 		}
 		// Install the candidate's Vertex floor policy before acknowledging
@@ -318,6 +376,10 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	}
 	if s.partitioned {
 		c.storage.settledEdgeHeaderLineage = s.candidate.storage.settledEdgeHeaderLineage
+		c.storage.unprojectedEdgeCount = s.candidate.storage.unprojectedEdgeCount
+	}
+	if s.detached != nil && s.detached.topology != nil {
+		c.storage.settledEdgeHeaderLineage = view.Lineage()
 		c.storage.unprojectedEdgeCount = s.candidate.storage.unprojectedEdgeCount
 	}
 	if s.replayVertices != nil && s.replayVertices.durableEdgeBase {
@@ -426,7 +488,7 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 	omitBarriers = deferFloors.barriers && !candidate.storage.recoveryExpired && candidate.storage.sourceOrderVerified.Load()
 	omitDeadlines = deferFloors.deadlines && !candidate.storage.recoveryExpired
 	if deferFloors.barriers {
-		if err := candidate.restoreSelectedEdgeBarriers(ctx, view.Rows(), *census, s.at, omitBarriers); err != nil {
+		if err := candidate.restoreSelectedEdgeBarriers(ctx, view.Rows(), *census, s.at, omitBarriers, candidate.storage.settledEdgeHeaderLineage != 0); err != nil {
 			return false, false, err
 		}
 	}
@@ -448,7 +510,7 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 // Materialize the selected D3 only when TTL normalization made the applied
 // image differ from its physical rows.
 func (c *GraphCache[S, T]) restoreSelectedEdgeBarriers(ctx context.Context, cut graphstore.GenerationRows,
-	census graphstore.EdgeFloorCensus, at time.Time, omit bool,
+	census graphstore.EdgeFloorCensus, at time.Time, omit, unprojected bool,
 ) error {
 	rows := c.storage.rows
 	for row, err := range rows.VerifiedEdgeBarriers(ctx, cut, nil) {
@@ -462,7 +524,6 @@ func (c *GraphCache[S, T]) restoreSelectedEdgeBarriers(ctx context.Context, cut 
 	if !omit {
 		return ctx.Err()
 	}
-	unprojected := c.storage.settledEdgeHeaderLineage != 0
 	expectedHeaders := c.edges.count() + c.storage.unprojectedEdgeCount
 	accounting, err := c.collectSelectedEdgeCausalAccounting(ctx, cut, census, at, expectedHeaders, func(record graphstore.EdgeCausalRecord[S]) bool {
 		key := EdgeKey[S](record.Key)

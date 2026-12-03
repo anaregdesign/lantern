@@ -412,7 +412,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 	indexDocument func(S, search.Document, time.Time) error, connectedCut *graphstore.ReadView, deferEdgeFloors restoreEdgeFloorDeferral,
 ) error {
 	omitEdgeHeaders := mode&restoreStorageOmitSelectedEdgeHeaders != 0
-	if omitEdgeHeaders && connectedCut == nil {
+	if omitEdgeHeaders && connectedCut == nil && c.storage.expectedGeneration == 0 {
 		return graphstore.ErrGenerationChanged
 	}
 	c.storage.recoveryAt = now
@@ -530,7 +530,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 		if omitEdgeHeaders {
 			omit = v.Expiration.IsZero()
 			if !omit {
-				degree, err := c.storage.rows.GetTopologyDegree(connectedCut.Snapshot, connectedCut.Generation, key)
+				degree, err := recovery.GetTopologyDegree(key)
 				if err != nil {
 					return err
 				}

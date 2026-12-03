@@ -158,6 +158,16 @@ func (r RecoveryRows[K, V]) GetVertexMetadata(key K) (VertexMetadata, bool, erro
 	return r.rows.GetVertexMetadata(r.cut.snapshot, r.cut.generation, key)
 }
 
+// GetTopologyStats reads the topology census on this recovery cut.
+func (r RecoveryRows[K, V]) GetTopologyStats() (TopologyStats, bool, error) {
+	return r.rows.GetTopologyStats(r.cut.snapshot, r.cut.generation)
+}
+
+// GetTopologyDegree reads endpoint incidence on this recovery cut.
+func (r RecoveryRows[K, V]) GetTopologyDegree(key K) (TopologyDegree, error) {
+	return r.rows.GetTopologyDegree(r.cut.snapshot, r.cut.generation, key)
+}
+
 // ExpiredVertices streams elapsed Vertex metadata from a verified cut.
 // Replacing a payload does not require reading or decoding its prior value.
 func (r RecoveryRows[K, V]) ExpiredVertices(ctx context.Context, now time.Time) iter.Seq2[VertexExpiry[K], error] {

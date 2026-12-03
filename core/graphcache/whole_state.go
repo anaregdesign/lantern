@@ -76,7 +76,7 @@ type graphCacheWholeState[S comparable, T any] struct {
 // blocked until Commit or Abort, so no pointer outside GraphCache can observe
 // a partial replacement.
 func (c *GraphCache[S, T]) BeginWholeStateInstall(candidate *GraphCache[S, T]) (*WholeStateInstall[S, T], error) {
-	return c.beginWholeStateInstall(candidate, nil, nil)
+	return c.beginWholeStateInstall(candidate, nil, nil, 0)
 }
 
 // BeginRestoredStorageGenerationInstall stages a detached projection built
@@ -86,7 +86,7 @@ func (c *GraphCache[S, T]) BeginRestoredStorageGenerationInstall(candidate *Grap
 	if target == nil {
 		return nil, graphstore.ErrGenerationChanged
 	}
-	return c.beginWholeStateInstall(candidate, nil, target)
+	return c.beginWholeStateInstall(candidate, nil, target, 0)
 }
 
 // BeginEquivalentStorageGenerationInstall holds the existing cold projection
@@ -362,7 +362,7 @@ func (c *GraphCache[S, T]) beginReusedStorageGenerationInstall(
 	if base == nil || !base.reuseDescriptors {
 		return nil, errors.New("graphcache: missing certified storage projection base")
 	}
-	stage, err := c.beginWholeStateInstall(candidate, base, nil)
+	stage, err := c.beginWholeStateInstall(candidate, base, nil, 0)
 	if err != nil || folds == nil {
 		return stage, err
 	}
@@ -374,7 +374,9 @@ func (c *GraphCache[S, T]) beginReusedStorageGenerationInstall(
 	return stage, nil
 }
 
-func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], equivalent *ColdVertexSnapshotBase, target *graphstore.Generation) (*WholeStateInstall[S, T], error) {
+func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], equivalent *ColdVertexSnapshotBase,
+	target *graphstore.Generation, sealedDetachedLineage uint64,
+) (*WholeStateInstall[S, T], error) {
 	if c == nil || candidate == nil || c == candidate ||
 		c.publicationGate == nil || candidate.publicationGate == nil {
 		return nil, errors.New("graphcache: whole-state install requires distinct staged caches")
@@ -411,7 +413,11 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	switch {
 	case c.hasPendingVertexAbsencesLocked() || candidateHasAbsences:
 		err = ErrStoredVertexAbsencePending
-	case c.storage != nil && c.storage.settledEdgeHeaderLineage != 0 && (equivalent == nil || equivalent.edgePartition == nil):
+	case sealedDetachedLineage != 0 && (target == nil || !c.usesSettledUnprojectedEdgeHeadersLocked() ||
+		c.storage.settledEdgeHeaderLineage != sealedDetachedLineage):
+		err = graphstore.ErrGenerationChanged
+	case sealedDetachedLineage == 0 && c.storage != nil && c.storage.settledEdgeHeaderLineage != 0 &&
+		(equivalent == nil || equivalent.edgePartition == nil):
 		// A partitioned Edge projection can move only through a selected
 		// rebuild that proves and rebinds its durable topology.
 		err = graphstore.ErrGenerationChanged
