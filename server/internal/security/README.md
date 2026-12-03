@@ -2,7 +2,7 @@
 
 Owns native authority, policy and sessions, admission, Prepare/Apply
 operations, and the finite output contracts. Control workflow files evaluate
-and certify changes; persistence and materialization files hold the certified
+and certify changes. Persistence and materialization files hold the certified
 state used by current-view and admission logic.
 
 Authorization compilation, keyspace, operational policy and peer-authentication

@@ -1,7 +1,7 @@
 # Structured-output models
 
 `Model` and `Response` define the backend-independent contract.
-Schema generation derives a structured-output schema from a Go type;
+Schema generation derives a structured-output schema from a Go type.
 JSON decoding and shared API errors provide the common adapter boundary.
 
 The package uses the standard library. The [Anthropic](anthropic/),

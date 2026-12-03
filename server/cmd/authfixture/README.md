@@ -5,7 +5,7 @@ repository's authentication acceptance gates. Fixture setup owns child process
 inputs, listener adoption, and evidence capture. The launch stage hands a
 complete, filtered environment to the Server child.
 
-- [commandenv](../commandenv) supplies the inherited process input;
+- [commandenv](../commandenv) supplies the inherited process input.
   [listenerlaunch](../../internal/listenerlaunch) supplies the adoption protocol.
 - [provider](../../provider) validates configuration and material through the
   same paths used by the Server command.

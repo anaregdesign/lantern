@@ -10,6 +10,6 @@ Serving constructors open and certify the [data runtime](../internal/dataruntime
 and native [security](../internal/security) before composing peer replication
 and public transport. Listener, observability, orderly shutdown, backup, and
 repair constructors use the certified runtime and the settings they require.
-[service](../service) supplies the public Connect and lifecycle adapters;
+[service](../service) supplies the public Connect and lifecycle adapters.
 [securitytransport](../internal/securitytransport) supplies authentication
 and Security management adapters.

@@ -1,7 +1,7 @@
 # Private files
 
 `file.go` exposes private-file creation, access checks, and directory
-synchronization. The platform-specific files implement those operations;
+synchronization. The platform-specific files implement those operations.
 Windows uses `golang.org/x/sys/windows` for native access checks.
 
 [MutationLog](../mutationlog/) uses this package for WAL files. Server

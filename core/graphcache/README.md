@@ -19,5 +19,5 @@ durable storage. `doc.go` records the aggregate's locking and mutation order.
   [Graph](../graph/). Search uses [Search](../search/) and degree ranking
   uses the [bounded priority queue](../collection/pq/).
 
-Server data execution and provider code compose GraphCache; replication
+Server data execution and provider code compose GraphCache. Replication
 and backup consume its validated graph state.

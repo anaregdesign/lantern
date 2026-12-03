@@ -6,5 +6,5 @@ resource admission, and the active and retired epoch catalogs.
 types. Snapshot code projects or restores store and catalog state.
 
 [HLC](../hlc/) supplies causal timestamps. Server data execution and
-provider code decide when to admit and commit a receipt; Server backup
+provider code decide when to admit and commit a receipt. Server backup
 consumes its typed snapshot state.

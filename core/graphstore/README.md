@@ -2,7 +2,7 @@
 
 GraphStore owns the durable ordered representation of Vertices, Edges,
 contributions, and service records. `db.go` exposes the database and
-reader boundaries; row code owns key and value encoding. Generation,
+reader boundaries. Row code owns key and value encoding. Generation,
 Snapshot, and large-update code build and publish bounded storage changes
 through those boundaries.
 

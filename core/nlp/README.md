@@ -2,5 +2,5 @@
 
 `Dictionary` maps terms to compact integer identifiers. Bag-of-words
 helpers store term counts by those identifiers and expose the package's
-compact representation. The package uses the standard library; callers
+compact representation. The package uses the standard library. Callers
 supply terms and their counts.
