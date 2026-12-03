@@ -19,7 +19,9 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -52,7 +54,7 @@ func TestGraphMutationDefiniteAbortThenOtherOrigin(t *testing.T) {
 		newer := originTime
 		newer.Logical++
 		newer.NodeID[0] ^= 0x40
-		overwrite := &pb.Mutation{Origin: append([]byte(nil), newer.NodeID[:]...), Seq: 1, Hlc: hlcToProto(newer),
+		overwrite := &pb.Mutation{Origin: append([]byte(nil), newer.NodeID[:]...), Seq: 1, Hlc: prototime.EncodeHLC(newer),
 			Op: &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{
 				Entries: []*pb.ReplicatedPutVertex{{Outcome: &pb.ReplicatedPutVertex_Live{Live: &pb.Vertex{Key: "a", Value: &pb.Vertex_String_{String_: "newer"}}}}},
 			}}}}
@@ -132,7 +134,7 @@ func TestGraphMutationCommittedProjectionRejectsDrift(t *testing.T) {
 	newer.Logical++
 	graph.PutVertexWithExpirationHLC("a", &pb.Vertex{Key: "a", Value: &pb.Vertex_String_{String_: "newer"}}, time.Time{}, newer)
 	before := graph.SnapshotReplication()
-	if err := replayGraphMutation(graph, committed); !errors.Is(err, errReceiptWALUnion) || !strings.Contains(err.Error(), "mixed graph projection drift") {
+	if err := replayGraphMutation(graph, committed); !errors.Is(err, walwire.ErrInvalidRecord) || !strings.Contains(err.Error(), "mixed graph projection drift") {
 		t.Fatalf("committed WAL projection drift was not rejected: %v", err)
 	}
 	if !reflect.DeepEqual(before, graph.SnapshotReplication()) {

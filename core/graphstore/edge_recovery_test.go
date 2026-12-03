@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -41,11 +42,11 @@ func TestEdgeRecoverySummariesRejectsDivergentProjection(t *testing.T) {
 					}
 				}
 				if defect != "missing Source" {
-					pair, err := rows.sourceTuple(gen, sourceFamily, key, id)
+					pair, err := rows.sourceTuple(gen, rowcodec.SourceFamily, key, id)
 					if err != nil {
 						return err
 					}
-					order, err := pair.orderKey(source.HLC)
+					order, err := pair.OrderKey(source.HLC)
 					if err != nil {
 						return err
 					}

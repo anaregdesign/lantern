@@ -8,6 +8,8 @@ import (
 	"iter"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -165,19 +167,19 @@ func (r RecoveryRows[K, V]) verifyGraph(ctx context.Context, at time.Time) error
 // The ordered builder also proves equal physical Edge totals, so the exact
 // incoming key check above and the totals together rule out any orphan.
 func verifyTopologyRows(ctx context.Context, snap *tarp.Snapshot, gen uint64) error {
-	prefix, err := familyPrefix(gen, topologyFamily)
+	prefix, err := rowcodec.FamilyPrefix(gen, rowcodec.TopologyFamily)
 	if err != nil {
 		return err
 	}
 	bounds := prefixBounds(prefix).after(prefix, false)
 	next, stop := iter.Pull2(snap.ScanRange(ctx, bounds.lower, bounds.upper))
 	defer stop()
-	want, err := buildTopologyDegrees(ctx, snap, gen, func(key []byte, degree TopologyDegree) error {
+	want, err := topology.BuildDegrees(ctx, snap, gen, func(key []byte, degree TopologyDegree) error {
 		row, err, found := next()
 		if err != nil {
 			return err
 		}
-		if !found || !bytes.Equal(row.Key, key) || !bytes.Equal(row.Value, encodeTopologyCounts(degree.In, degree.Out)) {
+		if !found || !bytes.Equal(row.Key, key) || !bytes.Equal(row.Value, topology.EncodeCounts(degree.In, degree.Out)) {
 			return fmt.Errorf("%w: incorrect topology degree projection", ErrInvalidRow)
 		}
 		return nil
@@ -190,7 +192,7 @@ func verifyTopologyRows(ctx context.Context, snap *tarp.Snapshot, gen uint64) er
 	} else if more {
 		return fmt.Errorf("%w: orphan topology degree projection", ErrInvalidRow)
 	}
-	actual, found, err := readTopologyStats(snap, gen)
+	actual, found, err := topology.ReadStats(snap, gen)
 	if err != nil {
 		return err
 	}

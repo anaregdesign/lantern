@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -15,13 +16,13 @@ func TestRowKeyTypedEncodingMatchesOrderedTuples(t *testing.T) {
 	}
 	keys := []string{"", "ordinary", "before\x00after\x00", "\x00\x00\xff", "東京/ä", string(make([]byte, 1024))}
 	for _, generation := range []uint64{1, 0xff00, math.MaxUint64} {
-		for _, family := range []byte{vertexFamily, vertexMetadataFamily, edgeFamily, sourceOrderFamily, incomingEdgeFamily} {
-			header, err := header(generation, family)
+		for _, family := range []byte{rowcodec.VertexFamily, rowcodec.VertexMetadataFamily, rowcodec.EdgeFamily, rowcodec.SourceOrderFamily, rowcodec.IncomingEdgeFamily} {
+			header, err := rowcodec.NewHeader(generation, family)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for _, first := range keys {
-				wantVertex, err := vertexTupleCodec.Encode(vertexTuple{header, first})
+				wantVertex, err := rowcodec.VertexTupleCodec.Encode(rowcodec.VertexTuple{Header: header, Key: first})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -30,7 +31,7 @@ func TestRowKeyTypedEncodingMatchesOrderedTuples(t *testing.T) {
 					t.Fatalf("vertexKey(%d, %d, %q) = %x, %v; want %x", generation, family, first, gotVertex, err, wantVertex)
 				}
 				for _, second := range keys {
-					wantEdge, err := edgeTupleCodec.Encode(edgeTuple{header, first, second})
+					wantEdge, err := rowcodec.EdgeTupleCodec.Encode(rowcodec.EdgeTuple{Header: header, Tail: first, Head: second})
 					if err != nil {
 						t.Fatal(err)
 					}

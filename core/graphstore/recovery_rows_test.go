@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -189,7 +190,7 @@ func TestRecoveryRowsRejectHiddenProjectionDrift(t *testing.T) {
 		if err := rows.PutVertex(w, id, "partial", Vertex[string]{Value: "value"}); err != nil {
 			return err
 		}
-		k, err := rows.vertexKey(id, vertexMetadataFamily, "partial")
+		k, err := rows.vertexKey(id, rowcodec.VertexMetadataFamily, "partial")
 		if err != nil {
 			return err
 		}

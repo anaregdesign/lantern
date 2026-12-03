@@ -14,3 +14,9 @@ access, and provider construction binds the production storage and network.
 [Operational policy](../operationalpolicy/README.md) [Peer authentication](../peerauth/README.md)
 [Authentication](../authn/README.md) [Security transport](../securitytransport/README.md)
 [Data runtime](../dataruntime/README.md) [Provider](../../provider/README.md)
+
+The native clock package supplies boot and sampler-bound monotonic facts and
+bounded host-file reads. Security selects the production profile and owns
+configured-source admission, DNS/NTP acquisition, interval math and the clock
+owner. The same private adapter is used by normal and controlled test
+composition. [Native time sampling](internal/nativetime/README.md)

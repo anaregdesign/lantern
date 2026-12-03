@@ -8,6 +8,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 )
 
 // graphDeleteEffectEnvelope is private WAL evidence for one graph-only exact
@@ -60,7 +61,7 @@ func buildGraphDeleteEffectEnvelope(m *pb.Mutation, acceptedIndexes []int, clone
 	e := &graphDeleteEffectEnvelope{Mutation: m, AcceptedIndexes: make([]uint32, len(acceptedIndexes))}
 	for i, index := range acceptedIndexes {
 		if index < 0 || uint64(index) > math.MaxUint32 {
-			return nil, receiptWALUnionError("invalid accepted Delete index %d", index)
+			return nil, walwire.Invalidf("invalid accepted Delete index %d", index)
 		}
 		e.AcceptedIndexes[i] = uint32(index)
 	}
@@ -128,27 +129,27 @@ func validateGenericGraphReceiptContext(m *pb.Mutation) error {
 	switch op := m.GetOp().GetOp().(type) {
 	case *pb.MutationOp_AddEdge:
 		if op != nil && op.AddEdge != nil && op.AddEdge.GetReceiptContext() != nil {
-			return receiptWALUnionError("generic AddEdge cannot carry receipt context")
+			return walwire.Invalidf("generic AddEdge cannot carry receipt context")
 		}
 	case *pb.MutationOp_AddEdges:
 		if op != nil && op.AddEdges != nil && op.AddEdges.GetReceiptContext() != nil {
-			return receiptWALUnionError("generic AddEdges cannot carry receipt context")
+			return walwire.Invalidf("generic AddEdges cannot carry receipt context")
 		}
 	case *pb.MutationOp_DeleteEdge:
 		if op != nil && op.DeleteEdge != nil && op.DeleteEdge.GetReceiptContext() != nil {
-			return receiptWALUnionError("generic DeleteEdge cannot carry receipt context")
+			return walwire.Invalidf("generic DeleteEdge cannot carry receipt context")
 		}
 	case *pb.MutationOp_DeleteEdges:
 		if op != nil && op.DeleteEdges != nil && op.DeleteEdges.GetReceiptContext() != nil {
-			return receiptWALUnionError("generic DeleteEdges cannot carry receipt context")
+			return walwire.Invalidf("generic DeleteEdges cannot carry receipt context")
 		}
 	case *pb.MutationOp_DeleteEdgeContribution:
 		if op != nil && op.DeleteEdgeContribution != nil && op.DeleteEdgeContribution.GetReceiptContext() != nil {
-			return receiptWALUnionError("generic DeleteEdgeContribution cannot carry receipt context")
+			return walwire.Invalidf("generic DeleteEdgeContribution cannot carry receipt context")
 		}
 	case *pb.MutationOp_DeleteEdgeContributions:
 		if op != nil && op.DeleteEdgeContributions != nil && op.DeleteEdgeContributions.GetReceiptContext() != nil {
-			return receiptWALUnionError("generic DeleteEdgeContributions cannot carry receipt context")
+			return walwire.Invalidf("generic DeleteEdgeContributions cannot carry receipt context")
 		}
 	}
 	return nil
@@ -156,7 +157,7 @@ func validateGenericGraphReceiptContext(m *pb.Mutation) error {
 
 func validateGraphDeleteEffectEnvelope(e *graphDeleteEffectEnvelope) error {
 	if e == nil {
-		return receiptWALUnionError("nil graph Delete effect envelope")
+		return walwire.Invalidf("nil graph Delete effect envelope")
 	}
 	if err := validateReceiptWALGraph(e.Mutation); err != nil {
 		return err
@@ -166,46 +167,46 @@ func validateGraphDeleteEffectEnvelope(e *graphDeleteEffectEnvelope) error {
 	}
 	count, ok := graphDeleteRequestCount(e.Mutation)
 	if !ok {
-		return receiptWALUnionError("graph Delete effect requires an exact singular or plural Delete arm")
+		return walwire.Invalidf("graph Delete effect requires an exact singular or plural Delete arm")
 	}
 	switch op := e.Mutation.GetOp().GetOp().(type) {
 	case *pb.MutationOp_DeleteEdgeContribution:
 		if op == nil || op.DeleteEdgeContribution == nil {
-			return receiptWALUnionError("nil DeleteEdgeContribution")
+			return walwire.Invalidf("nil DeleteEdgeContribution")
 		}
 		if _, err := edgeContributionKeysFromWire([]*pb.EdgeContributionKey{{
 			Tail: op.DeleteEdgeContribution.GetTail(), Head: op.DeleteEdgeContribution.GetHead(),
 			ContribId: op.DeleteEdgeContribution.GetContribId(),
 		}}); err != nil {
-			return receiptWALUnionError("invalid DeleteEdgeContribution: %v", err)
+			return walwire.Invalidf("invalid DeleteEdgeContribution: %v", err)
 		}
 		if e.Mutation.GetTombstoneExpiration() == nil {
-			return receiptWALUnionError("contribution Delete requires an absolute D4 deadline")
+			return walwire.Invalidf("contribution Delete requires an absolute D4 deadline")
 		}
 	case *pb.MutationOp_DeleteEdgeContributions:
 		if op == nil || op.DeleteEdgeContributions == nil {
-			return receiptWALUnionError("nil DeleteEdgeContributions")
+			return walwire.Invalidf("nil DeleteEdgeContributions")
 		}
 		if _, err := edgeContributionKeysFromWire(op.DeleteEdgeContributions.GetContributions()); err != nil {
-			return receiptWALUnionError("invalid DeleteEdgeContributions: %v", err)
+			return walwire.Invalidf("invalid DeleteEdgeContributions: %v", err)
 		}
 		if e.Mutation.GetTombstoneExpiration() == nil {
-			return receiptWALUnionError("contribution Delete requires an absolute D4 deadline")
+			return walwire.Invalidf("contribution Delete requires an absolute D4 deadline")
 		}
 	}
 	if len(e.AcceptedIndexes) > count {
-		return receiptWALUnionError("accepted Delete count exceeds request count")
+		return walwire.Invalidf("accepted Delete count exceeds request count")
 	}
 	if e.Mutation.GetTombstoneExpiration() == nil && len(e.AcceptedIndexes) != count {
-		return receiptWALUnionError("non-tombstone Delete must accept every request position")
+		return walwire.Invalidf("non-tombstone Delete must accept every request position")
 	}
 	var previous uint32
 	for i, index := range e.AcceptedIndexes {
 		if uint64(index) >= uint64(count) || (i > 0 && index <= previous) {
-			return receiptWALUnionError("accepted Delete index is out of range or unordered")
+			return walwire.Invalidf("accepted Delete index is out of range or unordered")
 		}
 		if e.Mutation.GetTombstoneExpiration() == nil && index != uint32(i) {
-			return receiptWALUnionError("non-tombstone Delete accepted indexes must be complete and ordered")
+			return walwire.Invalidf("non-tombstone Delete accepted indexes must be complete and ordered")
 		}
 		previous = index
 	}
@@ -219,7 +220,7 @@ func validateGraphDeleteEffectEnvelope(e *graphDeleteEffectEnvelope) error {
 func encodeGraphDeleteEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 	e, ok := op.(*graphDeleteEffectEnvelope)
 	if !ok {
-		return nil, receiptWALUnionError("unexpected graph Delete effect type %T", op)
+		return nil, walwire.Invalidf("unexpected graph Delete effect type %T", op)
 	}
 	if err := validateGraphDeleteEffectEnvelope(e); err != nil {
 		return nil, err
@@ -229,8 +230,8 @@ func encodeGraphDeleteEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 		return nil, err
 	}
 	if len(graph) > math.MaxUint32 || len(e.AcceptedIndexes) > math.MaxUint32 ||
-		uint64(len(graph))+8+4*uint64(len(e.AcceptedIndexes)) > uint64(receiptWALUnionMaxBytes-receiptWALUnionHeaderSize) {
-		return nil, receiptWALUnionError("graph Delete effect exceeds relay record limit")
+		uint64(len(graph))+8+4*uint64(len(e.AcceptedIndexes)) > uint64(walwire.MaxRecordBytes-walwire.RecordHeaderSize) {
+		return nil, walwire.Invalidf("graph Delete effect exceeds relay record limit")
 	}
 	result := make([]byte, 8+len(graph)+4*len(e.AcceptedIndexes))
 	binary.BigEndian.PutUint32(result[:4], uint32(len(graph)))
@@ -245,16 +246,16 @@ func encodeGraphDeleteEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 
 func decodeGraphDeleteEffectWAL(body []byte) (*graphDeleteEffectEnvelope, error) {
 	if len(body) < 8 {
-		return nil, receiptWALUnionError("graph Delete effect body is truncated")
+		return nil, walwire.Invalidf("graph Delete effect body is truncated")
 	}
 	graphSize := uint64(binary.BigEndian.Uint32(body[:4]))
 	if graphSize > uint64(len(body)-8) {
-		return nil, receiptWALUnionError("graph Delete effect graph length exceeds body")
+		return nil, walwire.Invalidf("graph Delete effect graph length exceeds body")
 	}
 	countOffset := 4 + int(graphSize)
 	count := uint64(binary.BigEndian.Uint32(body[countOffset:]))
 	if count > uint64((len(body)-countOffset-4)/4) || 8+graphSize+4*count != uint64(len(body)) {
-		return nil, receiptWALUnionError("graph Delete effect index length mismatch")
+		return nil, walwire.Invalidf("graph Delete effect index length mismatch")
 	}
 	m, err := decodeReceiptWALGraph(body[4:countOffset])
 	if err != nil {

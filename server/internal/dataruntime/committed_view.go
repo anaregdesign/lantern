@@ -7,6 +7,7 @@ import (
 	coregraph "github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -105,7 +106,7 @@ func (s *Executor) withGraphReadRetry(ctx context.Context, capture func() error,
 			return s.capturePublicGraphFallback(ctx, capture)
 		}
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 	}
 	return s.capturePublicGraphFallback(ctx, capture)
@@ -116,7 +117,7 @@ func (s *Executor) capturePublicGraphFallback(ctx context.Context, capture func(
 	captured := false
 	err := s.withCommittedViewNamed("read_fallback", func() error {
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		captured = true
 		started = s.publicationCaptureStart()

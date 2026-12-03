@@ -9,6 +9,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -189,7 +190,7 @@ func (t *tarpReceiptTable) capture(ctx context.Context) (mutationreceipt.Snapsho
 func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.SnapshotHeader, footer *pb.SnapshotFooter, origins []OriginState) error {
 	metadata := &pb.SnapshotReceiptMetadata{ActivePolicy: receiptSnapshotPolicy(t.policies[t.cut.epoch], t.cut.policy), ClockHighWaterUnixMs: uint64(t.cut.highWater)}
 	for _, o := range origins {
-		metadata.OriginCutoffs = append(metadata.OriginCutoffs, &pb.OriginState{Origin: slices.Clone(o.Origin[:]), LastSeq: o.LastSeq, LastHlc: hlcToProto(o.LastHLC)})
+		metadata.OriginCutoffs = append(metadata.OriginCutoffs, &pb.OriginState{Origin: slices.Clone(o.Origin[:]), LastSeq: o.LastSeq, LastHlc: prototime.EncodeHLC(o.LastHLC)})
 	}
 	counts, err := t.scan(ctx, func(_ mutationreceipt.Epoch, rec mutationreceipt.Receipt) error {
 		_, err := t.frame(rec)

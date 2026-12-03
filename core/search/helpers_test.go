@@ -22,16 +22,6 @@ func equalStrings(a, b []string) bool {
 	return true
 }
 
-// termsOf extracts each token's Term, preserving order, so analyzer,
-// tokenizer, and filter tests can compare against a plain []string.
-func termsOf(tokens []Token) []string {
-	out := make([]string, len(tokens))
-	for i, t := range tokens {
-		out[i] = t.Term
-	}
-	return out
-}
-
 // idsOf extracts the document IDs from ranked search results, preserving the
 // result order, so index tests can assert on matches and ranking separately.
 func idsOf[S comparable](results []Result[S]) []S {

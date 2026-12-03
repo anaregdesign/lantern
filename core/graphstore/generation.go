@@ -9,6 +9,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -97,7 +98,7 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 	if w.err != nil {
 		return false
 	}
-	if len(key) < 10 || (key[0] != graphDomain && key[0] != 'S') || binary.BigEndian.Uint64(key[1:9]) != w.id {
+	if len(key) < 10 || (key[0] != rowcodec.GraphDomain && key[0] != 'S') || binary.BigEndian.Uint64(key[1:9]) != w.id {
 		w.err = errors.New("graphstore: staged key outside its generation")
 		return false
 	}
@@ -111,7 +112,7 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 		return false
 	}
 	w.bytes += cost
-	w.graph = w.graph || key[0] == graphDomain
+	w.graph = w.graph || key[0] == rowcodec.GraphDomain
 	return true
 }
 func (w *generationWriter) Put(key, value []byte) {

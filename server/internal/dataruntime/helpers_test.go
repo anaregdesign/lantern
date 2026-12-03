@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
 type publicationReleaseObserver struct {
@@ -489,7 +490,7 @@ func graphMutationEnvelopeFixture(t testing.TB) *graphMutationEnvelope {
 	call.Projection = append(call.Projection, &pb.GraphMutationProjection{ItemIndex: 2, Effect: &pb.GraphMutationProjection_AddEdge{AddEdge: true}})
 	m := &pb.Mutation{
 		Origin: append([]byte(nil), origin[:]...), Seq: 1,
-		Hlc: hlcToProto(hlc.Timestamp{WallNs: issued.Add(time.Second).UnixNano(), NodeID: origin}),
+		Hlc: prototime.EncodeHLC(hlc.Timestamp{WallNs: issued.Add(time.Second).UnixNano(), NodeID: origin}),
 		Op:  &pb.MutationOp{Op: &pb.MutationOp_GraphMutation{GraphMutation: call}},
 	}
 	e, err := decodeGraphMutation(m)
@@ -511,4 +512,11 @@ func recoveryGraphPutEffectEntry(t *testing.T, origin byte, wall int64, op *pb.M
 		t.Fatal(err)
 	}
 	return mutationlog.Entry{HLC: receiptWALUnionGraphHLC(m), Op: effect}
+}
+
+type snapshotFrameSink struct{ frames []*pb.SnapshotResponse }
+
+func (s *snapshotFrameSink) Send(frame *pb.SnapshotResponse) error {
+	s.frames = append(s.frames, frame)
+	return nil
 }

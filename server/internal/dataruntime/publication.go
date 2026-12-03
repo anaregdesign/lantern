@@ -15,8 +15,10 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/replication"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -194,7 +196,7 @@ type snapshotInstallCompletion struct {
 // guards still run afterward. A later install may race and must still refuse.
 func (s *Executor) waitForActiveSnapshotInstall(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	completion := s.activeSnapshotInstall.Load()
 	if completion == nil {
@@ -202,11 +204,11 @@ func (s *Executor) waitForActiveSnapshotInstall(ctx context.Context) error {
 	}
 	select {
 	case <-ctx.Done():
-		return ctxToConnect(ctx.Err())
+		return rpcwire.ContextError(ctx.Err())
 	case <-completion.done:
 	}
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	return nil
 }
@@ -864,7 +866,7 @@ func maximalGraphEffectPublication(m *pb.Mutation) (mutationlog.MutationOp, erro
 	case isAnyGraphDelete(m):
 		count, ok := graphDeleteRequestCount(m)
 		if !ok {
-			return nil, receiptWALUnionError("graph Delete publication requires an exact Delete arm")
+			return nil, walwire.Invalidf("graph Delete publication requires an exact Delete arm")
 		}
 		var err error
 		effect, err = newGraphDeleteEffectEnvelope(m, allAcceptedIndexes(count))
@@ -872,7 +874,7 @@ func maximalGraphEffectPublication(m *pb.Mutation) (mutationlog.MutationOp, erro
 			return nil, err
 		}
 	default:
-		return nil, receiptWALUnionError("unsupported graph publication arm")
+		return nil, walwire.Invalidf("unsupported graph publication arm")
 	}
 	return effect, nil
 }
@@ -1268,7 +1270,7 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 	queue := s.pendingMutations[origin]
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		seq := s.origins.LocalSeq(origin) + 1
 		pending := queue[seq]

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -78,15 +80,15 @@ func (r *Rows[K, V]) VerifySnapshotInsertedSources(ctx context.Context, snap *ta
 	}
 	for edge, sources := range plan.sources {
 		for id, source := range sources {
-			tuple, err := r.sourceTuple(gen, sourceFamily, edge, SourceID{ContribID: id})
+			tuple, err := r.sourceTuple(gen, rowcodec.SourceFamily, edge, SourceID{ContribID: id})
 			if err != nil {
 				return err
 			}
-			primary, err := sourceTupleCodec.Encode(tuple)
+			primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
 			if err != nil {
 				return err
 			}
-			order, err := tuple.orderKey(source.HLC)
+			order, err := tuple.OrderKey(source.HLC)
 			if err != nil {
 				return err
 			}
@@ -119,16 +121,16 @@ func (r *Rows[K, V]) CompareSnapshotEdgeInsertions(
 		active.hidden || !staged.hidden {
 		return nil, nil
 	}
-	oldStats, found, err := readTopologyStats(active.snapshot, active.generation)
+	oldStats, found, err := topology.ReadStats(active.snapshot, active.generation)
 	if err != nil || !found {
 		return nil, err
 	}
-	newStats, found, err := readTopologyStats(staged.snapshot, staged.generation)
+	newStats, found, err := topology.ReadStats(staged.snapshot, staged.generation)
 	if err != nil || !found {
 		return nil, err
 	}
 	return r.compareSnapshotEdgeInsertionRecords(ctx, active, staged, at, oldStats, newStats,
-		active.domainRecords(ctx, graphDomain), staged.domainRecords(ctx, graphDomain), nil)
+		active.domainRecords(ctx, rowcodec.GraphDomain), staged.domainRecords(ctx, rowcodec.GraphDomain), nil)
 }
 
 func (r *Rows[K, V]) compareSnapshotEdgeInsertionRecords(
@@ -214,7 +216,7 @@ func (r *Rows[K, V]) compareSnapshotEdgeInsertionRecords(
 
 func (r *Rows[K, V]) viewInsertedEdges(ctx context.Context, active, staged GenerationRows, count int) ([]EdgeKey[K], error) {
 	edgeKeys := func(view GenerationRows) iter.Seq2[[]byte, error] {
-		prefix := appendRowHeader(nil, rowHeader{Domain: graphDomain, Generation: view.generation, Family: edgeFamily})
+		prefix := rowcodec.AppendHeader(nil, rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: view.generation, Family: rowcodec.EdgeFamily})
 		lower, upper := tarp.PrefixRange(prefix)
 		return view.snapshot.KeysRange(ctx, lower, upper)
 	}
@@ -242,11 +244,11 @@ func (r *Rows[K, V]) viewInsertedEdges(ctx context.Context, active, staged Gener
 		case order < 0:
 			// Every bucket needs at least one canonical Source pair. Bound
 			// the retained keys before collecting their Source witnesses.
-			cost := snapshotSourceAppendPairBytes(len(raw) + sourceIdentitySize)
+			cost := snapshotSourceAppendPairBytes(len(raw) + rowcodec.SourceIdentitySize)
 			if cost > MaxSnapshotSourceAppendKeyBytes-keyBytes {
 				return nil, ctx.Err()
 			}
-			tuple, err := edgeTupleCodec.Decode(raw)
+			tuple, err := rowcodec.EdgeTupleCodec.Decode(raw)
 			if err != nil {
 				return nil, ErrInvalidRow
 			}
@@ -322,11 +324,11 @@ func (r *Rows[K, V]) snapshotEdgeTopologyChanges(
 					return nil, nil, err
 				}
 				if degree != (TopologyDegree{}) {
-					prior, err := r.vertexKey(active.generation, topologyFamily, endpoint)
+					prior, err := r.vertexKey(active.generation, rowcodec.TopologyFamily, endpoint)
 					if err != nil {
 						return nil, nil, err
 					}
-					before[string(prior)] = encodeTopologyCounts(degree.In, degree.Out)
+					before[string(prior)] = topology.EncodeCounts(degree.In, degree.Out)
 				}
 			}
 			if i == 0 {
@@ -344,16 +346,16 @@ func (r *Rows[K, V]) snapshotEdgeTopologyChanges(
 		return nil, nil, nil
 	}
 	for endpoint, degree := range degrees {
-		next, err := r.vertexKey(staged.generation, topologyFamily, endpoint)
+		next, err := r.vertexKey(staged.generation, rowcodec.TopologyFamily, endpoint)
 		if err != nil {
 			return nil, nil, err
 		}
-		after[string(next)] = encodeTopologyCounts(degree.In, degree.Out)
+		after[string(next)] = topology.EncodeCounts(degree.In, degree.Out)
 	}
-	prior := appendRowHeader(nil, rowHeader{Domain: graphDomain, Generation: active.generation, Family: topologyFamily})
-	next := appendRowHeader(nil, rowHeader{Domain: graphDomain, Generation: staged.generation, Family: topologyFamily})
-	before[string(prior)] = encodeTopologyCounts(oldStats.NonemptyTails, oldStats.Edges)
-	after[string(next)] = encodeTopologyCounts(want.NonemptyTails, want.Edges)
+	prior := rowcodec.AppendHeader(nil, rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: active.generation, Family: rowcodec.TopologyFamily})
+	next := rowcodec.AppendHeader(nil, rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: staged.generation, Family: rowcodec.TopologyFamily})
+	before[string(prior)] = topology.EncodeCounts(oldStats.NonemptyTails, oldStats.Edges)
+	after[string(next)] = topology.EncodeCounts(want.NonemptyTails, want.Edges)
 	return before, after, nil
 }
 

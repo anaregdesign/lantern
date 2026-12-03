@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -22,11 +24,11 @@ func TestTopologyBuildCertifiesExistingCutAndClearsPartialRows(t *testing.T) {
 	}
 	const a, b, c = "", "a\x00", "東"
 	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
-		stale, err := topologyKey(gen, "stale")
+		stale, err := topology.Key(gen, "stale")
 		if err != nil {
 			return err
 		}
-		w.Put(stale, encodeTopologyCounts(2, 4))
+		w.Put(stale, topology.EncodeCounts(2, 4))
 		return errors.Join(
 			rows.PutEdge(w, gen, EdgeKey[string]{Tail: a, Head: b}, Edge{}),
 			rows.PutEdge(w, gen, EdgeKey[string]{Tail: c, Head: c}, Edge{}),
@@ -60,7 +62,7 @@ func TestTopologyBuildCertifiesExistingCutAndClearsPartialRows(t *testing.T) {
 	if ready, err := rows.HasTopologyStats(before.Snapshot, before.Generation); ready || err != nil {
 		t.Fatalf("previous cut certification = %t, %v", ready, err)
 	}
-	if stats, ready, err := rows.GetTopologyStats(after.Snapshot, after.Generation); !ready || err != nil || stats != (TopologyStats{2, 3}) {
+	if stats, ready, err := rows.GetTopologyStats(after.Snapshot, after.Generation); !ready || err != nil || stats != (TopologyStats{NonemptyTails: 2, Edges: 3}) {
 		t.Fatalf("stats = %+v, ready=%t, err=%v", stats, ready, err)
 	}
 	for key, expected := range map[string]TopologyDegree{a: {Out: 1}, b: {In: 2}, c: {In: 1, Out: 2}, "stale": {}} {
@@ -94,7 +96,7 @@ func TestTopologyBuildRejectsUnequalProjectionCount(t *testing.T) {
 	}
 	key := EdgeKey[string]{Tail: "tail", Head: "head"}
 	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
-		primary, err := rows.edgeKey(gen, edgeFamily, key)
+		primary, err := rows.edgeKey(gen, rowcodec.EdgeFamily, key)
 		if err != nil {
 			return err
 		}

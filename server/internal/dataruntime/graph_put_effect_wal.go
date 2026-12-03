@@ -8,6 +8,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 )
 
 // graphPutEffectEnvelope is the stored relay record for the Put effects this
@@ -77,7 +78,7 @@ func buildGraphPutEffectEnvelope(m *pb.Mutation, outcomes []graphcache.PutOutcom
 		}
 	}
 	if len(outcomes) != nonNil {
-		return nil, receiptWALUnionError("graph Put outcome count differs from non-nil wire slots")
+		return nil, walwire.Invalidf("graph Put outcome count differs from non-nil wire slots")
 	}
 	if cloneMutation {
 		m = cloneQueuedMutation(m)
@@ -99,10 +100,10 @@ func buildGraphPutEffectEnvelope(m *pb.Mutation, outcomes []graphcache.PutOutcom
 		case graphcache.PutOutcomeSuperseded, graphcache.PutOutcomeConditionNotMet:
 			continue
 		default:
-			return nil, receiptWALUnionError("unknown graph Put outcome %d at index %d", outcome, i)
+			return nil, walwire.Invalidf("unknown graph Put outcome %d at index %d", outcome, i)
 		}
 		if uint64(i) > math.MaxUint32 {
-			return nil, receiptWALUnionError("graph Put index exceeds WAL range")
+			return nil, walwire.Invalidf("graph Put index exceeds WAL range")
 		}
 		e.Accepted = append(e.Accepted, graphPutAcceptedEffect{Index: uint32(i), Kind: kind})
 	}
@@ -129,7 +130,7 @@ const (
 // so raw if_absent requests are not a valid receiver-side WAL shape here.
 func graphPutSlots(m *pb.Mutation) ([]graphPutSlotKind, error) {
 	if m == nil || m.GetOp() == nil {
-		return nil, receiptWALUnionError("graph Put mutation is missing")
+		return nil, walwire.Invalidf("graph Put mutation is missing")
 	}
 	switch op := m.GetOp().GetOp().(type) {
 	case *pb.MutationOp_PutVertex:
@@ -177,21 +178,21 @@ func graphPutSlots(m *pb.Mutation) ([]graphPutSlotKind, error) {
 		slots := make([]graphPutSlotKind, len(op.ReplicatedPutVertices.GetEntries()))
 		for i, entry := range op.ReplicatedPutVertices.GetEntries() {
 			if entry == nil {
-				return nil, receiptWALUnionError("nil replicated Vertex Put entry at index %d", i)
+				return nil, walwire.Invalidf("nil replicated Vertex Put entry at index %d", i)
 			}
 			switch outcome := entry.GetOutcome().(type) {
 			case *pb.ReplicatedPutVertex_Live:
 				if outcome.Live == nil {
-					return nil, receiptWALUnionError("nil replicated Vertex Put live payload")
+					return nil, walwire.Invalidf("nil replicated Vertex Put live payload")
 				}
 				slots[i] = graphPutSlotLive
 			case *pb.ReplicatedPutVertex_CausalBarrier:
 				if outcome.CausalBarrier == nil {
-					return nil, receiptWALUnionError("nil replicated Vertex Put barrier")
+					return nil, walwire.Invalidf("nil replicated Vertex Put barrier")
 				}
 				slots[i] = graphPutSlotBarrier
 			default:
-				return nil, receiptWALUnionError("replicated Vertex Put slot has no outcome")
+				return nil, walwire.Invalidf("replicated Vertex Put slot has no outcome")
 			}
 		}
 		return slots, nil
@@ -202,26 +203,26 @@ func graphPutSlots(m *pb.Mutation) ([]graphPutSlotKind, error) {
 		slots := make([]graphPutSlotKind, len(op.ReplicatedPutEdges.GetEntries()))
 		for i, entry := range op.ReplicatedPutEdges.GetEntries() {
 			if entry == nil {
-				return nil, receiptWALUnionError("nil replicated Edge Put entry at index %d", i)
+				return nil, walwire.Invalidf("nil replicated Edge Put entry at index %d", i)
 			}
 			switch outcome := entry.GetOutcome().(type) {
 			case *pb.ReplicatedPutEdge_Live:
 				if outcome.Live == nil {
-					return nil, receiptWALUnionError("nil replicated Edge Put live payload")
+					return nil, walwire.Invalidf("nil replicated Edge Put live payload")
 				}
 				slots[i] = graphPutSlotLive
 			case *pb.ReplicatedPutEdge_CausalBarrier:
 				if outcome.CausalBarrier == nil {
-					return nil, receiptWALUnionError("nil replicated Edge Put barrier")
+					return nil, walwire.Invalidf("nil replicated Edge Put barrier")
 				}
 				slots[i] = graphPutSlotBarrier
 			default:
-				return nil, receiptWALUnionError("replicated Edge Put slot has no outcome")
+				return nil, walwire.Invalidf("replicated Edge Put slot has no outcome")
 			}
 		}
 		return slots, nil
 	}
-	return nil, receiptWALUnionError("graph Put effect requires a supported Put arm")
+	return nil, walwire.Invalidf("graph Put effect requires a supported Put arm")
 }
 
 func isAnyGraphPut(m *pb.Mutation) bool {
@@ -240,7 +241,7 @@ func isAnyGraphPut(m *pb.Mutation) bool {
 
 func validateGraphPutEffectEnvelope(e *graphPutEffectEnvelope) error {
 	if e == nil {
-		return receiptWALUnionError("nil graph Put effect envelope")
+		return walwire.Invalidf("nil graph Put effect envelope")
 	}
 	if err := validateReceiptWALGraph(e.Mutation); err != nil {
 		return err
@@ -250,17 +251,17 @@ func validateGraphPutEffectEnvelope(e *graphPutEffectEnvelope) error {
 		return err
 	}
 	if len(e.Accepted) > len(slots) {
-		return receiptWALUnionError("accepted graph Put count exceeds request count")
+		return walwire.Invalidf("accepted graph Put count exceeds request count")
 	}
 	var previous uint32
 	for i, effect := range e.Accepted {
 		if uint64(effect.Index) >= uint64(len(slots)) || (i > 0 && effect.Index <= previous) {
-			return receiptWALUnionError("accepted graph Put index is out of range or unordered")
+			return walwire.Invalidf("accepted graph Put index is out of range or unordered")
 		}
 		slot := slots[effect.Index]
 		if slot == graphPutSlotNil || (effect.Kind != graphPutEffectLive && effect.Kind != graphPutEffectBarrier) ||
 			(slot == graphPutSlotBarrier && effect.Kind != graphPutEffectBarrier) {
-			return receiptWALUnionError("accepted graph Put effect conflicts with original slot")
+			return walwire.Invalidf("accepted graph Put effect conflicts with original slot")
 		}
 		previous = effect.Index
 	}
@@ -279,7 +280,7 @@ const (
 func encodeGraphPutEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 	e, ok := op.(*graphPutEffectEnvelope)
 	if !ok {
-		return nil, receiptWALUnionError("unexpected graph Put effect type %T", op)
+		return nil, walwire.Invalidf("unexpected graph Put effect type %T", op)
 	}
 	if err := validateGraphPutEffectEnvelope(e); err != nil {
 		return nil, err
@@ -288,10 +289,10 @@ func encodeGraphPutEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	maxBody := receiptWALUnionMaxBytes - receiptWALUnionHeaderSize
+	maxBody := walwire.MaxRecordBytes - walwire.RecordHeaderSize
 	if len(graph) > math.MaxUint32 || len(e.Accepted) > math.MaxUint32 ||
 		uint64(len(graph))+graphPutEffectWALHeaderSize+graphPutEffectWALItemSize*uint64(len(e.Accepted)) > uint64(maxBody) {
-		return nil, receiptWALUnionError("graph Put effect exceeds relay record limit")
+		return nil, walwire.Invalidf("graph Put effect exceeds relay record limit")
 	}
 	out := make([]byte, graphPutEffectWALHeaderSize+len(graph)+graphPutEffectWALItemSize*len(e.Accepted))
 	copy(out[:8], graphPutEffectWALMagic)
@@ -309,14 +310,14 @@ func encodeGraphPutEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 
 func decodeGraphPutEffectWAL(body []byte) (*graphPutEffectEnvelope, error) {
 	if len(body) < graphPutEffectWALHeaderSize || string(body[:8]) != graphPutEffectWALMagic {
-		return nil, receiptWALUnionError("unknown or truncated graph Put effect version")
+		return nil, walwire.Invalidf("unknown or truncated graph Put effect version")
 	}
 	graphSize := uint64(binary.BigEndian.Uint32(body[8:12]))
 	count := uint64(binary.BigEndian.Uint32(body[12:16]))
 	if graphSize > uint64(len(body)-graphPutEffectWALHeaderSize) ||
 		count > uint64((len(body)-graphPutEffectWALHeaderSize-int(graphSize))/graphPutEffectWALItemSize) ||
 		uint64(graphPutEffectWALHeaderSize)+graphSize+graphPutEffectWALItemSize*count != uint64(len(body)) {
-		return nil, receiptWALUnionError("graph Put effect length mismatch")
+		return nil, walwire.Invalidf("graph Put effect length mismatch")
 	}
 	graphEnd := graphPutEffectWALHeaderSize + int(graphSize)
 	m, err := decodeReceiptWALGraph(body[graphPutEffectWALHeaderSize:graphEnd])
@@ -330,7 +331,7 @@ func decodeGraphPutEffectWAL(body []byte) (*graphPutEffectEnvelope, error) {
 	for i := range e.Accepted {
 		offset := graphEnd + i*graphPutEffectWALItemSize
 		if body[offset+5] != 0 || body[offset+6] != 0 || body[offset+7] != 0 {
-			return nil, receiptWALUnionError("nonzero graph Put effect reserved bytes")
+			return nil, walwire.Invalidf("nonzero graph Put effect reserved bytes")
 		}
 		e.Accepted[i] = graphPutAcceptedEffect{
 			Index: binary.BigEndian.Uint32(body[offset : offset+4]),

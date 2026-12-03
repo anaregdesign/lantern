@@ -4,6 +4,27 @@ Core implements Lantern's graph storage, TTL handling, queries, and reusable
 Go data structures. Each server node persists its graph and replication state
 in a local database backed by [Tarp](https://github.com/anaregdesign/tarp).
 
+## Graph package boundaries
+
+| Package | Responsibility | Typical change |
+| --- | --- | --- |
+| [`graph`](graph/) | Logical Edge identity and values, contribution folding, detached Graph results, and reusable algorithms. | Edge arithmetic or traversal over supplied adjacency. |
+| [`graphcache`](graphcache/) | Live Graph consistency, mutation admission, index and residency updates, and the read cut admitted to a query. | A mutation or query that must observe one consistent live Graph. |
+| [`graphstore`](graphstore/) | Durable row representation, pinned views, and atomic updates and generation publication over Tarp. | Physical encoding, durable reads, or committing a graph generation. |
+
+```mermaid
+graph TD
+    C[graphcache] --> G[graph]
+    C --> S[graphstore]
+    S --> G
+    S --> T[Tarp]
+```
+
+A durable mutation stages its row changes through GraphStore and coordinates
+their publication with the live GraphCache views. A read uses the admitted
+GraphCache cut or a pinned GraphStore view. The traversal calculation receives
+the selected adjacency and produces a detached Graph result.
+
 ## Subpackages
 
 | Path | Description |
@@ -16,7 +37,6 @@ in a local database backed by [Tarp](https://github.com/anaregdesign/tarp).
 | [GraphStore](graphstore/) | Ordered graph and service records, atomic updates, Snapshot, and recovery. |
 | [HLC](hlc/) | Hybrid logical timestamps and restore floors. |
 | [LLM](llm/) | Model interface and structured-output adapters. |
-| [Function types](model/function/) | Generic callback and loader types. |
 | [MutationLog](mutationlog/) | Committed mutation history, bounded subscriptions, and WAL publication. |
 | [MutationReceipt](mutationreceipt/) | Bounded receipt and epoch tracking. |
 | [NLP](nlp/) | Term dictionary and bag-of-words collections. |

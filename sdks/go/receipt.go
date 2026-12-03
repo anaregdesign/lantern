@@ -423,7 +423,7 @@ func (l *Lantern) executeReceiptMutation(
 		return err
 	}
 	if l != nil && l.opts.retry != nil {
-		return l.opts.retry.run(ctx, attempt)
+		return l.opts.retry.Run(ctx, attempt)
 	}
 	return attempt()
 }

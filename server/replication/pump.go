@@ -44,11 +44,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	coregraph "github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
-	"github.com/anaregdesign/lantern/server/internal/edgeweight"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/snapshotedge"
@@ -661,7 +661,7 @@ func walkSnapshotEdgeRows(edge *pb.SnapshotEdge, visit func(snapshotEdgeRow) err
 	seenPut := false
 	if aggregate := edge.GetDerivedAggregate(); aggregate != nil {
 		if putHLC != (hlc.Timestamp{}) ||
-			edgeweight.IsFiniteSource(aggregate.GetWeight()) {
+			coregraph.IsFiniteEdgeSourceWeight(aggregate.GetWeight()) {
 			return snapshotProtocolError("invalid derived live edge aggregate")
 		}
 		expiration, err := prototime.CheckedExpiration(aggregate.GetExpiration())
@@ -682,7 +682,7 @@ func walkSnapshotEdgeRows(edge *pb.SnapshotEdge, visit func(snapshotEdgeRow) err
 		if contribution == nil {
 			return snapshotProtocolError("nil live edge contribution")
 		}
-		if !edgeweight.IsFiniteSource(contribution.GetWeight()) {
+		if !coregraph.IsFiniteEdgeSourceWeight(contribution.GetWeight()) {
 			return snapshotProtocolError("non-finite live edge contribution weight")
 		}
 		expiration, err := prototime.CheckedExpiration(contribution.GetExpiration())

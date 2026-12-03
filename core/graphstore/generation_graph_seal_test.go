@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -160,36 +162,36 @@ func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
 			return err
 		}},
 		{name: "wrong degree value", tamper: func(gen uint64, w Writer) error {
-			key, err := topologyKey(gen, edge.Tail)
+			key, err := topology.Key(gen, edge.Tail)
 			if err == nil {
-				w.Put(key, encodeTopologyCounts(1, 1))
+				w.Put(key, topology.EncodeCounts(1, 1))
 			}
 			return err
 		}},
 		{name: "otherwise valid extra degree", tamper: func(gen uint64, w Writer) error {
-			key, err := topologyKey(gen, "z")
+			key, err := topology.Key(gen, "z")
 			if err == nil {
-				w.Put(key, encodeTopologyCounts(1, 0))
+				w.Put(key, topology.EncodeCounts(1, 0))
 			}
 			return err
 		}},
 		{name: "incorrect totals", tamper: func(gen uint64, w Writer) error {
-			key, err := familyPrefix(gen, topologyFamily)
+			key, err := rowcodec.FamilyPrefix(gen, rowcodec.TopologyFamily)
 			if err == nil {
-				w.Put(key, encodeTopologyCounts(1, 2))
+				w.Put(key, topology.EncodeCounts(1, 2))
 			}
 			return err
 		}},
 		{name: "wrong Source order HLC", tamper: func(gen uint64, w Writer) error {
-			tuple, err := rows.sourceTuple(gen, sourceFamily, edge, id)
+			tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, edge, id)
 			if err != nil {
 				return err
 			}
-			current, err := tuple.orderKey(stamp)
+			current, err := tuple.OrderKey(stamp)
 			if err != nil {
 				return err
 			}
-			alias, err := tuple.orderKey(hlc.Timestamp{WallNs: stamp.WallNs + 1})
+			alias, err := tuple.OrderKey(hlc.Timestamp{WallNs: stamp.WallNs + 1})
 			if err != nil {
 				return err
 			}
@@ -198,16 +200,16 @@ func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
 			return nil
 		}},
 		{name: "wrong Vertex projection HLC or TTL", tamper: func(gen uint64, w Writer) error {
-			key, err := rows.vertexKey(gen, vertexMetadataFamily, edge.Tail)
+			key, err := rows.vertexKey(gen, rowcodec.VertexMetadataFamily, edge.Tail)
 			if err == nil {
-				w.Put(key, appendMetadata(nil, at.Add(time.Nanosecond), hlc.Timestamp{}))
+				w.Put(key, rowcodec.AppendMetadata(nil, at.Add(time.Nanosecond), hlc.Timestamp{}))
 			}
 			return err
 		}},
 		{name: "untimed D4", tamper: func(gen uint64, w Writer) error {
 			key, err := rows.floorKey(gen, floor)
 			if err == nil {
-				w.Put(key, appendMetadata(nil, time.Time{}, stamp))
+				w.Put(key, rowcodec.AppendMetadata(nil, time.Time{}, stamp))
 			}
 			return err
 		}},

@@ -4,8 +4,6 @@ import (
 	"context"
 	"reflect"
 	"testing"
-
-	"github.com/anaregdesign/lantern/core/model/function"
 )
 
 var ctx = context.Background()
@@ -47,7 +45,7 @@ func TestReduce(t *testing.T) {
 	add := func(a, b int) int { return a + b }
 	type args[T any] struct {
 		slice    []T
-		operator function.Operator[T]
+		operator func(T, T) T
 	}
 	type testCase[T any] struct {
 		name string
@@ -76,7 +74,7 @@ func TestReduce(t *testing.T) {
 func TestFilter(t *testing.T) {
 	type args[T any] struct {
 		slice     []T
-		predicate function.Predicate[T]
+		predicate func(T) bool
 	}
 	type testCase[T any] struct {
 		name string

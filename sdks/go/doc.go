@@ -81,7 +81,7 @@
 // exactly as before. WithRetry(RetryPolicy{...}) arms a bounded,
 // context-aware backoff loop with full-jitter exponential delays, applied
 // ONLY to replay-eligible RPCs. The eligibility matrix is enforced in code
-// (see retry.go), not documentation:
+// (see retry.go and internal/replay/request.go):
 //
 //	RPC family                                   Retried?
 //	-------------------------------------------  ------------------------------

@@ -9,6 +9,8 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -16,7 +18,7 @@ import (
 // The database generation and expiration time are pinned before sending.
 func (s *Executor) BackupSnapshot(ctx context.Context, request *pb.BackupSnapshotRequest, stream Sender[pb.BackupSnapshotResponse]) error {
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	if db := s.runtime.GraphStore(); db != nil {
 		return s.backupStoredGraph(ctx, db, request.GetVertexPrefix(), stream)
@@ -26,7 +28,7 @@ func (s *Executor) BackupSnapshot(ctx context.Context, request *pb.BackupSnapsho
 		var err error
 		snap, err = s.cache.SnapshotGraphContext(ctx)
 		if err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		detachSnapshotVertices(snap.Vertices)
 		return nil
@@ -46,12 +48,12 @@ func (s *Executor) BackupSnapshot(ctx context.Context, request *pb.BackupSnapsho
 
 	for _, v := range snap.Vertices {
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		if keep != nil && !keep[v.Key] {
 			continue
 		}
-		vertex := snapshotVertexValue(v.Key, v.Value, v.Expiration)
+		vertex := snapshotgraph.VertexValue(v.Key, v.Value, v.Expiration)
 		if err := stream.Send(&pb.BackupSnapshotResponse{
 			Record: &pb.BackupSnapshotResponse_Vertex{Vertex: vertex},
 		}); err != nil {
@@ -61,7 +63,7 @@ func (s *Executor) BackupSnapshot(ctx context.Context, request *pb.BackupSnapsho
 
 	for _, e := range snap.Edges {
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		if keep != nil && (!keep[e.Tail] || !keep[e.Head]) {
 			continue
@@ -114,7 +116,7 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 					live[row.Key] = struct{}{}
 				}
 			}
-			v := snapshotVertexValue(row.Key, row.Vertex.Value, row.Vertex.Expiration)
+			v := snapshotgraph.VertexValue(row.Key, row.Vertex.Value, row.Vertex.Expiration)
 			if err := stream.Send(&pb.BackupSnapshotResponse{Record: &pb.BackupSnapshotResponse_Vertex{Vertex: v}}); err != nil {
 				return err
 			}
@@ -165,7 +167,7 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 			return err
 		}
 	}
-	return ctxToConnect(ctx.Err())
+	return rpcwire.ContextError(ctx.Err())
 }
 
 // foldBackupEdge folds one graph-only backup record at the snapshot's cut.

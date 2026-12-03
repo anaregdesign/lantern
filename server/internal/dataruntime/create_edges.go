@@ -12,6 +12,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"google.golang.org/protobuf/proto"
 )
@@ -25,7 +26,7 @@ func (s *Executor) WithEdgeCreateHA() *Executor { s.edgeCreateHA = true; return 
 // storage lookup. A successful item changes only its Edge bucket and indexes.
 func (s *Executor) CreateEdges(ctx context.Context, req *pb.CreateEdgesRequest) (*pb.CreateEdgesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	if s.edgeCreateHA {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("edge Create requires standalone serving; cluster-wide absence arbitration is unavailable"))
@@ -135,7 +136,7 @@ func (s *Executor) CreateEdges(ctx context.Context, req *pb.CreateEdgesRequest) 
 	}
 	if s.log == nil || s.clock == nil {
 		if err := ctx.Err(); err != nil {
-			return nil, ctxToConnect(err)
+			return nil, rpcwire.ContextError(err)
 		}
 		graphTx.Commit()
 		return &pb.CreateEdgesResponse{Outcomes: outcomes}, nil

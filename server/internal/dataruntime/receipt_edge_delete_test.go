@@ -19,6 +19,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
 type receiptEdgeDeleteWALFunc func(mutationlog.Entry) error
@@ -827,7 +828,7 @@ func TestEdgeDeleteReceiptCoordinatorIndeterminateWALFailStops(t *testing.T) {
 	deadline := time.Now().Add(time.Hour)
 	if err := f.service.ApplyMutation(context.Background(), &pb.Mutation{
 		Origin: remote[:], Seq: 1,
-		Hlc:                 hlcToProto(hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: remote}),
+		Hlc:                 prototime.EncodeHLC(hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: remote}),
 		Op:                  &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{DeleteEdges: &pb.DeleteEdgesRequest{Edges: []*pb.EdgeKey{{Tail: "remote", Head: "blocked"}}}}},
 		TombstoneExpiration: timestamppb.New(deadline),
 	}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
@@ -1703,7 +1704,7 @@ func TestEdgeDeleteReceiptFollowerConvergesAndRecoversAboveCausalLimit(t *testin
 	first := &pb.Mutation{
 		Origin: origin[:],
 		Seq:    1,
-		Hlc:    hlcToProto(hlc.Timestamp{WallNs: firstStamp.UnixNano(), Logical: 1, NodeID: origin}),
+		Hlc:    prototime.EncodeHLC(hlc.Timestamp{WallNs: firstStamp.UnixNano(), Logical: 1, NodeID: origin}),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{DeleteEdges: &pb.DeleteEdgesRequest{
 			Edges: []*pb.EdgeKey{{Tail: "first", Head: "floor"}},
 		}}},

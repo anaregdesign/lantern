@@ -2,16 +2,15 @@ package cache
 
 import (
 	"context"
-	"github.com/anaregdesign/lantern/core/model/function"
 	"time"
 )
 
 type LoadingCache[S comparable, T any] struct {
 	cache  *Cache[S, T]
-	loader function.Loader[S, T]
+	loader func(S) (T, bool)
 }
 
-func NewLoadingCache[S comparable, T any](ctx context.Context, loader function.Loader[S, T], defaultTTL time.Duration) *LoadingCache[S, T] {
+func NewLoadingCache[S comparable, T any](ctx context.Context, loader func(S) (T, bool), defaultTTL time.Duration) *LoadingCache[S, T] {
 	return &LoadingCache[S, T]{
 		cache:  NewCache[S, T](defaultTTL),
 		loader: loader,

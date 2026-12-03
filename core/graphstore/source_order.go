@@ -11,29 +11,10 @@ import (
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
-
-// The order key is the Edge prefix, sortable HLC, then exactly the canonical
-// Source key suffix. Equal clocks sort the reset before local and explicit Adds.
-const sourceIdentitySize = 1 + 24
-
-func (tuple sourceTuple) orderKey(stamp hlc.Timestamp) ([]byte, error) {
-	tuple.Edge.Header.Family = sourceOrderFamily
-	prefix, err := edgeTupleCodec.Encode(tuple.Edge)
-	if err != nil {
-		return nil, err
-	}
-	key := appendSourceOrderStamp(slices.Grow(prefix, hlcSize+sourceIdentitySize), stamp)
-	key = append(key, tuple.Kind)
-	return append(key, tuple.Identity[:]...), nil
-}
-
-func appendSourceOrderStamp(dst []byte, stamp hlc.Timestamp) []byte {
-	stamp.WallNs ^= math.MinInt64 // signed wall time in lexicographic order
-	return appendHLC(dst, stamp)
-}
 
 // GraphSourceInsertions describes exact explicit Source inserts. The caller
 // must keep their lookup stable until comparison ends.
@@ -62,7 +43,7 @@ func (r *Rows[K, V]) SourceInsertionsForEdges(gen uint64, keys []EdgeKey[K], cou
 	}
 	prefixes := make(map[string]EdgeKey[K], len(keys)*2)
 	for _, key := range keys {
-		for _, family := range [...]byte{sourceFamily, sourceOrderFamily} {
+		for _, family := range [...]byte{rowcodec.SourceFamily, rowcodec.SourceOrderFamily} {
 			raw, err := r.edgeKey(gen, family, key)
 			if err != nil {
 				return nil, err
@@ -80,11 +61,11 @@ func (r *Rows[K, V]) SourceInsertionsForEdges(gen uint64, keys []EdgeKey[K], cou
 			return false
 		}
 		family := row.Key[familyOffset]
-		suffix := sourceIdentitySize
+		suffix := rowcodec.SourceIdentitySize
 		switch family {
-		case sourceFamily:
-		case sourceOrderFamily:
-			suffix += hlcSize
+		case rowcodec.SourceFamily:
+		case rowcodec.SourceOrderFamily:
+			suffix += rowcodec.HLCSize
 			if len(row.Value) != 0 {
 				return false
 			}
@@ -94,9 +75,9 @@ func (r *Rows[K, V]) SourceInsertionsForEdges(gen uint64, keys []EdgeKey[K], cou
 		if len(row.Key) <= familyOffset+suffix {
 			return false
 		}
-		prefix, id := row.Key[:len(row.Key)-suffix], row.Key[len(row.Key)-sourceIdentitySize:]
+		prefix, id := row.Key[:len(row.Key)-suffix], row.Key[len(row.Key)-rowcodec.SourceIdentitySize:]
 		key, bound := prefixes[string(prefix)]
-		if !bound || id[0] != explicitSource {
+		if !bound || id[0] != rowcodec.ExplicitSource {
 			return false
 		}
 		contribution := [24]byte(id[1:])
@@ -107,12 +88,12 @@ func (r *Rows[K, V]) SourceInsertionsForEdges(gen uint64, keys []EdgeKey[K], cou
 		if !ok || want.DerivedAggregate {
 			return false
 		}
-		if family == sourceFamily {
+		if family == rowcodec.SourceFamily {
 			return bytes.Equal(row.Value, encodeSource(want))
 		}
-		stamp := row.Key[len(prefix) : len(prefix)+hlcSize]
-		var scratch [hlcSize]byte
-		return bytes.Equal(stamp, appendSourceOrderStamp(scratch[:0], want.HLC))
+		stamp := row.Key[len(prefix) : len(prefix)+rowcodec.HLCSize]
+		var scratch [rowcodec.HLCSize]byte
+		return bytes.Equal(stamp, rowcodec.AppendSourceOrderStamp(scratch[:0], want.HLC))
 	}}, nil
 }
 
@@ -124,7 +105,7 @@ const (
 )
 
 func snapshotSourceAppendPairBytes(primaryKeyBytes int) int {
-	return primaryKeyBytes*2 + hlcSize
+	return primaryKeyBytes*2 + rowcodec.HLCSize
 }
 
 type snapshotSourceProofBudget struct {
@@ -174,7 +155,7 @@ func (r *Rows[K, V]) compareWithGraphSourceAppendBudget(
 				return false
 			}
 			switch row.Key[familyOffset] {
-			case sourceFamily:
+			case rowcodec.SourceFamily:
 				if !budget.reserve(snapshotSourceAppendPairBytes(len(row.Key))) {
 					return false
 				}
@@ -188,11 +169,11 @@ func (r *Rows[K, V]) compareWithGraphSourceAppendBudget(
 				if err != nil {
 					return false
 				}
-				primary, err := r.sourceKey(generation, sourceFamily, key, entry.ID)
+				primary, err := r.sourceKey(generation, rowcodec.SourceFamily, key, entry.ID)
 				if err != nil || !bytes.Equal(primary, row.Key) {
 					return false
 				}
-				order, err := tuple.orderKey(entry.Source.HLC)
+				order, err := tuple.OrderKey(entry.Source.HLC)
 				if err != nil {
 					return false
 				}
@@ -206,7 +187,7 @@ func (r *Rows[K, V]) compareWithGraphSourceAppendBudget(
 				pending[string(order)] = struct{}{}
 				counts[key]++
 				return true
-			case sourceOrderFamily:
+			case rowcodec.SourceOrderFamily:
 				if _, expected := pending[string(row.Key)]; !expected || len(row.Value) != 0 {
 					return false
 				}
@@ -227,23 +208,23 @@ func (r *Rows[K, V]) compareWithGraphSourceAppendBudget(
 // ReplaceSource co-stages a canonical Source and its ordering key. Before
 // describes this identity on the read cut. A nil value means absence.
 func (r *Rows[K, V]) ReplaceSource(b Writer, gen uint64, key EdgeKey[K], id SourceID, before, after *Source) error {
-	tuple, err := r.sourceTuple(gen, sourceFamily, key, id)
+	tuple, err := r.sourceTuple(gen, rowcodec.SourceFamily, key, id)
 	if err != nil {
 		return err
 	}
 	return replaceSource(b, tuple, before, after)
 }
 
-func replaceSource(b Writer, tuple sourceTuple, before, after *Source) error {
-	if after != nil && after.DerivedAggregate && tuple.Kind != resetSource {
+func replaceSource(b Writer, tuple rowcodec.SourceTuple, before, after *Source) error {
+	if after != nil && after.DerivedAggregate && tuple.Kind != rowcodec.ResetSource {
 		return fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
 	}
-	primary, err := sourceTupleCodec.Encode(tuple)
+	primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
 	if err != nil {
 		return err
 	}
 	if before != nil && (after == nil || before.HLC != after.HLC) {
-		oldOrder, err := tuple.orderKey(before.HLC)
+		oldOrder, err := tuple.OrderKey(before.HLC)
 		if err != nil {
 			return err
 		}
@@ -257,7 +238,7 @@ func replaceSource(b Writer, tuple sourceTuple, before, after *Source) error {
 	if before != nil && before.HLC == after.HLC {
 		return nil
 	}
-	order, err := tuple.orderKey(after.HLC)
+	order, err := tuple.OrderKey(after.HLC)
 	if err != nil {
 		return err
 	}
@@ -268,7 +249,7 @@ func replaceSource(b Writer, tuple sourceTuple, before, after *Source) error {
 // MarkSourceOrder certifies a complete projection after all Sources in a new
 // hidden generation have been staged through ReplaceSource.
 func (r *Rows[K, V]) MarkSourceOrder(b Writer, gen uint64) error {
-	marker, err := familyPrefix(gen, sourceOrderFamily)
+	marker, err := rowcodec.FamilyPrefix(gen, rowcodec.SourceOrderFamily)
 	if err != nil {
 		return err
 	}
@@ -277,11 +258,11 @@ func (r *Rows[K, V]) MarkSourceOrder(b Writer, gen uint64) error {
 }
 
 func hasSourceOrder(snap *tarp.Snapshot, gen uint64) (bool, error) {
-	marker, err := familyPrefix(gen, sourceOrderFamily)
+	marker, err := rowcodec.FamilyPrefix(gen, rowcodec.SourceOrderFamily)
 	if err != nil {
 		return false, err
 	}
-	_, found, err := readRow(snap, marker, func(value []byte) (struct{}, error) {
+	_, found, err := rowcodec.Read(snap, marker, func(value []byte) (struct{}, error) {
 		if len(value) != 0 {
 			return struct{}{}, fmt.Errorf("%w: nonempty Source order marker", ErrInvalidRow)
 		}
@@ -299,15 +280,15 @@ func (r *Rows[K, V]) HasSourceOrder(snap *tarp.Snapshot, gen uint64) (bool, erro
 // SourceAbsentAtOrder checks absence of the canonical Source and its exact
 // known HLC's projection key. The caller has certified the order projection.
 func (r *Rows[K, V]) SourceAbsentAtOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], id SourceID, stamp hlc.Timestamp) (bool, error) {
-	tuple, err := r.sourceTuple(gen, sourceFamily, key, id)
+	tuple, err := r.sourceTuple(gen, rowcodec.SourceFamily, key, id)
 	if err != nil {
 		return false, err
 	}
-	primary, err := sourceTupleCodec.Encode(tuple)
+	primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
 	if err != nil {
 		return false, err
 	}
-	order, err := tuple.orderKey(stamp)
+	order, err := tuple.OrderKey(stamp)
 	if err != nil {
 		return false, err
 	}
@@ -332,15 +313,15 @@ func (r *Rows[K, V]) SourceFollowsBucket(ctx context.Context, view *ReadView, ke
 	if !ready {
 		return false, fmt.Errorf("%w: Source order missing at append cut", ErrInvalidRow)
 	}
-	tuple, err := r.sourceTuple(cut.generation, sourceFamily, key, id)
+	tuple, err := r.sourceTuple(cut.generation, rowcodec.SourceFamily, key, id)
 	if err != nil {
 		return false, err
 	}
-	lower, err := tuple.orderKey(stamp)
+	lower, err := tuple.OrderKey(stamp)
 	if err != nil {
 		return false, err
 	}
-	prefix := lower[:len(lower)-hlcSize-sourceIdentitySize]
+	prefix := lower[:len(lower)-rowcodec.HLCSize-rowcodec.SourceIdentitySize]
 	_, upper := tarp.PrefixRange(prefix)
 	for _, err := range cut.snapshot.KeysRange(ctx, lower, upper) {
 		return false, err
@@ -359,18 +340,18 @@ func (r *Rows[K, V]) SummarizeEdgeWithAdd(ctx context.Context, view *ReadView, k
 	if !ready {
 		return graph.EdgeSummary{}, fmt.Errorf("%w: Source order missing at Add cut", ErrInvalidRow)
 	}
-	tuple, err := r.sourceTuple(view.Generation, sourceFamily, key, row.ID)
+	tuple, err := r.sourceTuple(view.Generation, rowcodec.SourceFamily, key, row.ID)
 	if err != nil {
 		return graph.EdgeSummary{}, err
 	}
-	if tuple.Kind != explicitSource || row.Source.DerivedAggregate {
+	if tuple.Kind != rowcodec.ExplicitSource || row.Source.DerivedAggregate {
 		return graph.EdgeSummary{}, fmt.Errorf("%w: expected an identified Add", ErrInvalidRow)
 	}
-	order, err := tuple.orderKey(row.Source.HLC)
+	order, err := tuple.OrderKey(row.Source.HLC)
 	if err != nil {
 		return graph.EdgeSummary{}, err
 	}
-	prefix := order[:len(order)-hlcSize-sourceIdentitySize]
+	prefix := order[:len(order)-rowcodec.HLCSize-rowcodec.SourceIdentitySize]
 	bounds := prefixBounds(prefix)
 	fold := edgeSourceFold{now: now}
 	if err := fold.scanRange(ctx, view.Snapshot, prefix, scanBounds{bounds.lower, order}, edge.LastOrdinal, nil); err != nil {
@@ -432,16 +413,16 @@ func (r *Rows[K, V]) VisitOrderedEdgeSourcesAfter(ctx context.Context, view *Rea
 	if !ready {
 		return fmt.Errorf("%w: Source order missing at reset cut", ErrInvalidRow)
 	}
-	tuple, err := r.edgeTuple(cut.generation, sourceOrderFamily, key)
+	tuple, err := r.edgeTuple(cut.generation, rowcodec.SourceOrderFamily, key)
 	if err != nil {
 		return err
 	}
-	prefix, err := edgeTupleCodec.Encode(tuple)
+	prefix, err := rowcodec.EdgeTupleCodec.Encode(tuple)
 	if err != nil {
 		return err
 	}
 	after.WallNs ^= math.MinInt64
-	_, lower := tarp.PrefixRange(appendHLC(slices.Grow(prefix, hlcSize), after))
+	_, lower := tarp.PrefixRange(rowcodec.AppendHLC(slices.Grow(prefix, rowcodec.HLCSize), after))
 	bounds := prefixBounds(prefix)
 	if lower == nil || bytes.Compare(lower, bounds.upper) >= 0 {
 		return ctx.Err()
@@ -460,7 +441,7 @@ func (r *Rows[K, V]) foldOrderedSources(ctx context.Context, snap *tarp.Snapshot
 }
 
 func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], lastOrdinal uint64, charge func(int) error, fold *edgeSourceFold) error {
-	prefix, err := r.edgeKey(gen, sourceOrderFamily, key)
+	prefix, err := r.edgeKey(gen, rowcodec.SourceOrderFamily, key)
 	if err != nil {
 		return err
 	}
@@ -491,19 +472,19 @@ type edgeSourceFold struct {
 // sourceKeyBuffer reuses the encoded endpoints and reserves the canonical
 // key's final (kind, identity) fields for each lookup in the bucket.
 func sourceKeyBuffer(orderPrefix []byte) []byte {
-	primary := make([]byte, len(orderPrefix), len(orderPrefix)+sourceIdentitySize)
+	primary := make([]byte, len(orderPrefix), len(orderPrefix)+rowcodec.SourceIdentitySize)
 	copy(primary, orderPrefix)
-	primary[9] = sourceFamily // rowHeader's family follows domain and generation.
+	primary[9] = rowcodec.SourceFamily // rowcodec.Header's family follows domain and generation.
 	return primary
 }
 
 func (f *edgeSourceFold) add(snap *tarp.Snapshot, primary, suffix []byte, lastOrdinal uint64, charge func(int) error) error {
-	if len(suffix) != hlcSize+sourceIdentitySize {
+	if len(suffix) != rowcodec.HLCSize+rowcodec.SourceIdentitySize {
 		return fmt.Errorf("%w: invalid Source order key size", ErrInvalidRow)
 	}
-	stamp := decodeHLC(suffix)
+	stamp := rowcodec.DecodeHLC(suffix)
 	stamp.WallNs ^= math.MinInt64
-	identity := suffix[hlcSize:]
+	identity := suffix[rowcodec.HLCSize:]
 	id, err := sourceIdentity(identity[0], [24]byte(identity[1:]))
 	if err != nil {
 		return err
@@ -512,7 +493,7 @@ func (f *edgeSourceFold) add(snap *tarp.Snapshot, primary, suffix []byte, lastOr
 		return fmt.Errorf("%w: Add ordinal exceeds Edge high-water mark", ErrInvalidRow)
 	}
 	primary = append(primary, identity...)
-	source, found, err := readChargedRow(snap, primary, id.decode, charge)
+	source, found, err := rowcodec.ReadCharged(snap, primary, id.decode, charge)
 	if err != nil {
 		return err
 	}

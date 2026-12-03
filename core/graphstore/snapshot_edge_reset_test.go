@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -77,18 +78,18 @@ func TestCompareSnapshotEdgeReset(t *testing.T) {
 				case "second Source":
 					return rows.ReplaceSource(w, gen, key, SourceID{ContribID: [24]byte{1}}, nil, &Source{HLC: next.HLC, Weight: 3})
 				case "missing order", "obsolete order":
-					tuple, err := rows.sourceTuple(gen, sourceFamily, key, SourceID{})
+					tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, key, SourceID{})
 					if err != nil {
 						return err
 					}
 					if mode == "missing order" {
-						order, err := tuple.orderKey(next.HLC)
+						order, err := tuple.OrderKey(next.HLC)
 						if err != nil {
 							return err
 						}
 						w.Delete(order)
 					} else {
-						order, err := tuple.orderKey(previous.HLC)
+						order, err := tuple.OrderKey(previous.HLC)
 						if err != nil {
 							return err
 						}
@@ -294,7 +295,7 @@ func TestCompareGraphResetSetLimits(t *testing.T) {
 				}
 				limit = MaxSnapshotSourceAppendKeyBytes / (2 * raw.keyBytes())
 				if mixed {
-					primary, err := rows.sourceKey(1, sourceFamily, EdgeKey[string]{Tail: tail, Head: "b-0001"}, SourceID{ContribID: [24]byte{1}})
+					primary, err := rows.sourceKey(1, rowcodec.SourceFamily, EdgeKey[string]{Tail: tail, Head: "b-0001"}, SourceID{ContribID: [24]byte{1}})
 					if err != nil {
 						t.Fatal(err)
 					}

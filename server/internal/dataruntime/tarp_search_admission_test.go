@@ -17,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
 )
@@ -69,7 +70,7 @@ func TestTarpSearchAdmissionUsesStagedGraphTimeAndDoesNotPublishRejectedRows(t *
 		}
 		defer tx.Abort()
 		entry := mutationlog.Entry{Seq: seq, HLC: clock, Op: &pb.Mutation{
-			Seq: seq, Origin: node[:], Hlc: hlcToProto(clock),
+			Seq: seq, Origin: node[:], Hlc: prototime.EncodeHLC(clock),
 			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex}}}},
 		}}
 		if _, err := r.write(entry, tx); err != nil {
@@ -250,7 +251,7 @@ func TestTarpSearchAdmissionPreservesReceiptPutRejectionAndRetry(t *testing.T) {
 	peer := hlc.NodeID{0x45}
 	stamp := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: peer}
 	if err := executor.ApplyMutation(ctx, &pb.Mutation{
-		Origin: peer[:], Seq: 1, Hlc: hlcToProto(stamp),
+		Origin: peer[:], Seq: 1, Hlc: prototime.EncodeHLC(stamp),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
 			Vertex: &pb.Vertex{Key: "peer", Value: &pb.Vertex_String_{String_: "gamma"}},
 		}}},

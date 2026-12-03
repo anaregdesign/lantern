@@ -7,6 +7,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -156,7 +157,7 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 	}
 	err := projectMutationIdentities(mutation, func(frame *pb.SubscribeResponse) error {
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		chunk := frame.GetIdentityChunk()
 		for _, key := range chunk.GetVertexKeys() {
@@ -186,7 +187,7 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 			return sendErr
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxToConnect(ctxErr)
+			return rpcwire.ContextError(ctxErr)
 		}
 		return changeGapError()
 	}

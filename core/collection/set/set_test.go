@@ -2,10 +2,10 @@ package set
 
 import (
 	"fmt"
-	"github.com/anaregdesign/lantern/core/collection/slice"
-	"github.com/anaregdesign/lantern/core/model/function"
 	"reflect"
 	"testing"
+
+	"github.com/anaregdesign/lantern/core/collection/slice"
 )
 
 func TestNewSet(t *testing.T) {
@@ -59,7 +59,7 @@ func TestSet_Add(t *testing.T) {
 
 func TestSet_AllMatch(t *testing.T) {
 	type args[T comparable] struct {
-		predicate function.Predicate[T]
+		predicate func(T) bool
 	}
 	type testCase[T comparable] struct {
 		name string
@@ -95,7 +95,7 @@ func TestSet_AllMatch(t *testing.T) {
 
 func TestSet_AnyMatch(t *testing.T) {
 	type args[T comparable] struct {
-		predicate function.Predicate[T]
+		predicate func(T) bool
 	}
 	type testCase[T comparable] struct {
 		name string
@@ -194,7 +194,7 @@ func TestSet_Contains(t *testing.T) {
 
 func TestSet_Filter(t *testing.T) {
 	type args[T comparable] struct {
-		predicate function.Predicate[T]
+		predicate func(T) bool
 	}
 	type testCase[T comparable] struct {
 		name string
@@ -226,7 +226,7 @@ func TestSet_Filter(t *testing.T) {
 
 func TestSet_ForEach(t *testing.T) {
 	type args[T comparable] struct {
-		consumer function.Consumer[T]
+		consumer func(T)
 	}
 	type testCase[T comparable] struct {
 		name string
@@ -258,7 +258,7 @@ func TestSet_ForEach(t *testing.T) {
 
 func TestSet_NoneMatch(t *testing.T) {
 	type args[T comparable] struct {
-		predicate function.Predicate[T]
+		predicate func(T) bool
 	}
 	type testCase[T comparable] struct {
 		name string
@@ -294,7 +294,7 @@ func TestSet_NoneMatch(t *testing.T) {
 
 func TestSet_Reduce(t *testing.T) {
 	type args[T comparable] struct {
-		operator function.Operator[T]
+		operator func(T, T) T
 	}
 	type testCase[T comparable] struct {
 		name string

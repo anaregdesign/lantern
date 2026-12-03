@@ -20,6 +20,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -188,14 +189,14 @@ func setReceiptBaselineTestGraphFrames(t *testing.T, image *receiptBaselineTestI
 	}
 	snapshot := candidate.Graph.SnapshotReplication()
 	frames := &receiptSnapshotFrameCollector{}
-	err = sendSnapshotFrames(t.Context(), replicationSnapshotCut{
-		cutoffPerOrigin: map[string]uint64{fmt.Sprintf("%x", image.origin[:]): 1},
-		cutoffHLC:       image.cutoff,
-		cutoffLocalSeq:  41,
-		barriers:        snapshot.Barriers,
-		tombstones:      snapshot.Tombstones,
-		graph:           snapshot.Graph,
-	}, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, frames)
+	err = snapshotgraph.SendDetached(t.Context(), snapshotgraph.DetachedCut{
+		CutoffPerOrigin: map[string]uint64{fmt.Sprintf("%x", image.origin[:]): 1},
+		CutoffHLC:       image.cutoff,
+		CutoffLocalSeq:  41,
+		Barriers:        snapshot.Barriers,
+		Tombstones:      snapshot.Tombstones,
+		Graph:           snapshot.Graph,
+	}, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, frames.Send)
 	if err != nil {
 		t.Fatal(err)
 	}

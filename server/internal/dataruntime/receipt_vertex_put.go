@@ -19,6 +19,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 type receiptVertexPutItem struct {
@@ -353,7 +354,7 @@ func (c *receiptCoordinator) commitVertexPut(
 	call receiptVertexPutCall,
 ) (*pb.PutVerticesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	original, items, intents, err := prepareVertexPutReceiptCall(c.service, call)
 	if err != nil {
@@ -374,7 +375,7 @@ func (c *receiptCoordinator) commitVertexPut(
 	ts := s.clock.Now()
 	releaseSearch, err := s.holdDiskSearchAdmission(ctx)
 	if err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	pub.releaseSearch = releaseSearch
 	graphTx, err := c.cache.BeginVertexPutContext(ctx, items, ts, call.IfAbsent, s.vertexWriteAdmission(ctx, items, s.namespaceFormat != ""))
@@ -434,7 +435,7 @@ func (c *receiptCoordinator) commitReplicatedVertexPut(
 	pending *pendingMutation,
 ) error {
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	e, ok := pending.receipt.(*vertexPutReceiptEnvelope)
 	if !ok || e == nil || e.Origin != origin || e.OriginSeq != seq || e.HLC != ts {

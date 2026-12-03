@@ -10,15 +10,14 @@ package client
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 
 	"connectrpc.com/connect"
-	"google.golang.org/protobuf/encoding/protodelim"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/sdks/go/internal/graphcodec"
 )
 
 // Format selects the on-disk encoding of a backup stream.
@@ -28,12 +27,12 @@ const (
 	// FormatProto is the default: a stream of length-delimited protobuf
 	// BackupSnapshotResponse frames. Lossless and compact; not human
 	// readable.
-	FormatProto Format = iota
+	FormatProto Format = Format(graphcodec.FormatProto)
 	// FormatNDJSON is one JSON object per line, discriminated by a "kind"
 	// field ("vertex" | "edge"). Human-readable and greppable; values
 	// round-trip via MarshalVertexJSON / MarshalEdgeJSON (int64/uint64
 	// magnitudes survive through json.Number).
-	FormatNDJSON
+	FormatNDJSON Format = Format(graphcodec.FormatNDJSON)
 )
 
 // defaultRestoreChunkSize is the batch size Restore sends per PutVertices /
@@ -109,7 +108,7 @@ func (l *Lantern) Backup(ctx context.Context, w io.Writer, opts ...BackupOption)
 	var stats BackupStats
 	for stream.Receive() {
 		rec := stream.Msg()
-		if err := encodeBackupRecord(bw, cfg.format, rec); err != nil {
+		if err := graphcodec.WriteSnapshotRecord(bw, graphcodec.Format(cfg.format), rec); err != nil {
 			return stats, err
 		}
 		switch rec.GetRecord().(type) {
@@ -140,7 +139,7 @@ func (l *Lantern) Restore(ctx context.Context, r io.Reader, opts ...RestoreOptio
 		o(&cfg)
 	}
 
-	dec := newBackupDecoder(r, cfg.format)
+	dec := graphcodec.NewSnapshotDecoder(r, graphcodec.Format(cfg.format))
 	var stats RestoreStats
 	undisclosed := false
 	defer func() {
@@ -201,7 +200,7 @@ func (l *Lantern) Restore(ctx context.Context, r io.Reader, opts ...RestoreOptio
 	}
 
 	for {
-		rec, err := dec.next()
+		rec, err := dec.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -254,128 +253,4 @@ func appliedPutOutcomeCount(outcomes []pb.PutOutcome, want int) (int, error) {
 		}
 	}
 	return applied, nil
-}
-
-// encodeBackupRecord writes one frame in the selected format.
-func encodeBackupRecord(w *bufio.Writer, f Format, rec *pb.BackupSnapshotResponse) error {
-	if f == FormatNDJSON {
-		line, err := marshalNDJSONRecord(rec)
-		if err != nil {
-			return err
-		}
-		if _, err := w.Write(line); err != nil {
-			return err
-		}
-		return w.WriteByte('\n')
-	}
-	_, err := protodelim.MarshalTo(w, rec)
-	return err
-}
-
-// marshalNDJSONRecord renders a backup frame as a single JSON object,
-// splicing a "kind" discriminator onto MarshalVertexJSON / MarshalEdgeJSON
-// output so the line is self-describing.
-func marshalNDJSONRecord(rec *pb.BackupSnapshotResponse) ([]byte, error) {
-	switch x := rec.GetRecord().(type) {
-	case *pb.BackupSnapshotResponse_Vertex:
-		b, err := MarshalVertexJSON(x.Vertex)
-		if err != nil {
-			return nil, err
-		}
-		return spliceKind("vertex", b), nil
-	case *pb.BackupSnapshotResponse_Edge:
-		b, err := MarshalEdgeJSON(x.Edge)
-		if err != nil {
-			return nil, err
-		}
-		return spliceKind("edge", b), nil
-	default:
-		return nil, errors.New("backup: record has no vertex or edge")
-	}
-}
-
-// spliceKind inserts {"kind":"<kind>", ...} as the first member of a JSON
-// object produced by Marshal*JSON.
-func spliceKind(kind string, obj []byte) []byte {
-	if len(obj) <= 2 { // "{}" — no other members
-		return []byte(`{"kind":"` + kind + `"}`)
-	}
-	prefix := []byte(`{"kind":"` + kind + `",`)
-	return append(prefix, obj[1:]...)
-}
-
-// backupDecoder yields successive frames from a dump, hiding the
-// format-specific framing behind next().
-type backupDecoder struct {
-	format Format
-	br     *bufio.Reader
-	sc     *bufio.Scanner
-	lineNo int
-}
-
-func newBackupDecoder(r io.Reader, f Format) *backupDecoder {
-	d := &backupDecoder{format: f}
-	if f == FormatNDJSON {
-		d.sc = bufio.NewScanner(r)
-		// Match the bulk loader's generous line cap so large base64/string
-		// values don't trip bufio.Scanner's default 64 KiB token limit.
-		d.sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	} else {
-		d.br = bufio.NewReader(r)
-	}
-	return d
-}
-
-// next returns the next frame, or io.EOF at a clean end of stream.
-func (d *backupDecoder) next() (*pb.BackupSnapshotResponse, error) {
-	if d.format == FormatNDJSON {
-		for d.sc.Scan() {
-			d.lineNo++
-			if len(d.sc.Bytes()) == 0 {
-				continue
-			}
-			rec, err := parseNDJSONRecord(d.sc.Bytes())
-			if err != nil {
-				return nil, fmt.Errorf("line %d: %w", d.lineNo, err)
-			}
-			return rec, nil
-		}
-		if err := d.sc.Err(); err != nil {
-			return nil, err
-		}
-		return nil, io.EOF
-	}
-	var rec pb.BackupSnapshotResponse
-	if err := protodelim.UnmarshalFrom(d.br, &rec); err != nil {
-		return nil, err // io.EOF at a clean end
-	}
-	return &rec, nil
-}
-
-// parseNDJSONRecord routes one JSON line by its "kind" discriminator,
-// reusing UnmarshalVertexJSON / UnmarshalEdgeJSON (both ignore the extra
-// "kind" field).
-func parseNDJSONRecord(line []byte) (*pb.BackupSnapshotResponse, error) {
-	var disc struct {
-		Kind string `json:"kind"`
-	}
-	if err := json.Unmarshal(line, &disc); err != nil {
-		return nil, err
-	}
-	switch disc.Kind {
-	case "vertex":
-		v, err := UnmarshalVertexJSON(line)
-		if err != nil {
-			return nil, err
-		}
-		return &pb.BackupSnapshotResponse{Record: &pb.BackupSnapshotResponse_Vertex{Vertex: v}}, nil
-	case "edge":
-		e, err := UnmarshalEdgeJSON(line)
-		if err != nil {
-			return nil, err
-		}
-		return &pb.BackupSnapshotResponse{Record: &pb.BackupSnapshotResponse_Edge{Edge: e}}, nil
-	default:
-		return nil, fmt.Errorf("unknown or missing kind %q", disc.Kind)
-	}
 }

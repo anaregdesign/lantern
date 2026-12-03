@@ -1,6 +1,9 @@
 package graph
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // EdgeKey identifies one directed logical Edge.
 type EdgeKey[K comparable] struct {
@@ -14,6 +17,13 @@ type EdgeDetail struct {
 	Weight     float32
 	Expiration time.Time
 	Found      bool
+}
+
+// IsFiniteEdgeSourceWeight reports whether a Put base or Add contribution has
+// a finite float32 weight. Derived Edge weights and authoritative receipt
+// results can be non-finite.
+func IsFiniteEdgeSourceWeight(weight float32) bool {
+	return weight >= -math.MaxFloat32 && weight <= math.MaxFloat32
 }
 
 // EdgeSummary folds a caller-selected set of sources in canonical float32

@@ -10,6 +10,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -68,12 +69,12 @@ func (b EdgeBucket[K]) RetainedSummary(scratch []SourceEntry) (graph.EdgeSummary
 func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix string) iter.Seq2[EdgeBucket[K], error] {
 	return func(yield func(EdgeBucket[K], error) bool) {
 		var zero EdgeBucket[K]
-		edgePrefix, err := familyPrefix(gen, edgeFamily)
+		edgePrefix, err := rowcodec.FamilyPrefix(gen, rowcodec.EdgeFamily)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
-		sourcePrefix, err := familyPrefix(gen, sourceFamily)
+		sourcePrefix, err := rowcodec.FamilyPrefix(gen, rowcodec.SourceFamily)
 		if err != nil {
 			yield(zero, err)
 			return
@@ -90,7 +91,7 @@ func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen u
 				yield(zero, err)
 				return
 			}
-			pair, err := edgeTupleCodec.Decode(row.Key)
+			pair, err := rowcodec.EdgeTupleCodec.Decode(row.Key)
 			if err != nil {
 				yield(zero, fmt.Errorf("%w: decode edge key: %w", ErrInvalidRow, err))
 				return
@@ -179,11 +180,11 @@ func (r *Rows[K, V]) FoldedEdges(ctx context.Context, view GenerationRows, tailP
 }
 
 func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix string, now time.Time, recovery bool, yield func(EdgeEntry[K], graph.EdgeSummary, edgeRecoveryStats) bool) error {
-	order, err := familyPrefix(gen, sourceOrderFamily)
+	order, err := rowcodec.FamilyPrefix(gen, rowcodec.SourceOrderFamily)
 	if err != nil {
 		return err
 	}
-	edges, err := familyPrefix(gen, edgeFamily)
+	edges, err := rowcodec.FamilyPrefix(gen, rowcodec.EdgeFamily)
 	if err != nil {
 		return err
 	}
@@ -197,7 +198,7 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		pair, err := edgeTupleCodec.Decode(row.Key)
+		pair, err := rowcodec.EdgeTupleCodec.Decode(row.Key)
 		if err != nil {
 			return fmt.Errorf("%w: decode edge key: %w", ErrInvalidRow, err)
 		}
@@ -205,8 +206,8 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		pair.Header.Family = sourceOrderFamily
-		bucket, err := edgeTupleCodec.Encode(pair)
+		pair.Header.Family = rowcodec.SourceOrderFamily
+		bucket, err := rowcodec.EdgeTupleCodec.Encode(pair)
 		if err != nil {
 			return err
 		}

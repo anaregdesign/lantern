@@ -82,7 +82,7 @@ func TestExplicitContributionAddSingularAndInvalidInputs(t *testing.T) {
 
 func TestExplicitContributionAddResponseLossIsNotRetried(t *testing.T) {
 	capture := &explicitAddClient{failAt: 1}
-	policy := RetryPolicy{MaxAttempts: 3, sleepFn: noSleep, randFn: fixedRand(0)}.normalized()
+	policy := RetryPolicy{MaxAttempts: 3, sleepFn: noSleep, randFn: fixedRand(0)}.runtimePolicy()
 	l := &Lantern{client: capture, opts: options{retry: &policy}}
 	id := testContribID(5)
 	if _, err := l.AddEdgeWithID(context.Background(), "tail", "head", 1, 0, id); !errors.Is(err, ErrUnavailable) {

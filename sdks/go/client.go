@@ -12,6 +12,7 @@ import (
 
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/sdks/go/internal/contribid"
+	"github.com/anaregdesign/lantern/sdks/go/internal/replay"
 )
 
 // ErrNotFound is returned by GetVertex / GetEdge when the requested key or
@@ -157,7 +158,7 @@ func (l *Lantern) applyTimeout(ctx context.Context) (context.Context, context.Ca
 // match, and returns the unwrapped response.
 //
 // When WithRetry is armed (#849) and the request is replay-eligible
-// (requestRetryable — the code-enforced matrix), the call is driven
+// (replay.AllowsRequest — the code-enforced matrix), the call is driven
 // through the policy's bounded backoff loop. The request message is
 // built once and re-sent verbatim. Plain Add and Delete are ineligible
 // even if a ContribID is present: response loss may hide an applied
@@ -173,11 +174,11 @@ func unary[Req, Resp any](
 	fn func(context.Context, *connect.Request[Req]) (*connect.Response[Resp], error),
 ) (*Resp, error) {
 	do := func() (*Resp, error) { return unaryOnce(ctx, req, fn) }
-	if l == nil || l.opts.retry == nil || !requestRetryable(req) {
+	if l == nil || l.opts.retry == nil || !replay.AllowsRequest(req) {
 		return do()
 	}
 	var out *Resp
-	err := l.opts.retry.run(ctx, func() error {
+	err := l.opts.retry.Run(ctx, func() error {
 		r, e := do()
 		if e == nil {
 			out = r

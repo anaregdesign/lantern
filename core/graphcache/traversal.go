@@ -2,10 +2,7 @@ package graphcache
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"iter"
-	"math"
 	"runtime"
 	"sort"
 	"sync"
@@ -13,31 +10,20 @@ import (
 
 	"github.com/anaregdesign/lantern/core/collection/pq"
 	"github.com/anaregdesign/lantern/core/graph"
-	"github.com/anaregdesign/lantern/core/search"
+	"github.com/anaregdesign/lantern/core/graph/traversal"
+	"github.com/anaregdesign/lantern/core/graphcache/internal/ranking"
 )
 
-// EdgeWeighting selects the transform applied to a raw edge weight BEFORE the
-// directional per-hop top/bottom-k prune (#410, #800). It replaces the
-// historical tfidf bool threaded through the Neighbor* surface so a third
-// strategy — and any future one — is a single enum arm rather than another
-// boolean parameter.
-type EdgeWeighting uint8
+// EdgeWeighting selects the transform applied to a live edge weight.
+type EdgeWeighting = ranking.EdgeWeighting
 
 const (
-	// WeightingRaw uses the live additive edge weight verbatim.
-	WeightingRaw EdgeWeighting = iota
-	// WeightingTFIDF applies the crude hub-suppressor w / log2(1 + df(head)).
-	// It is cheap and O(1) per edge but corpus-size-blind; kept alongside
-	// BM25 for its distinct, faster semantics.
-	WeightingTFIDF
-	// WeightingBM25 re-scores with Okapi BM25 over the per-vertex out-edge
-	// distribution: TF = the live edge weight, DF = df(head) (distinct tails
-	// into head), N = number of tails, DocLen = the tail's out-degree, and
-	// AvgLen = mean out-degree. It runs through the shared search.BM25Score
-	// kernel so graph edge weighting stays numerically identical to full-text
-	// SearchVertices ranking, adding TF saturation, document-length
-	// normalization, and a real N-aware IDF that TFIDF lacks.
-	WeightingBM25
+	// WeightingRaw uses the additive edge weight.
+	WeightingRaw = ranking.WeightingRaw
+	// WeightingTFIDF downweights edges into high-degree heads.
+	WeightingTFIDF = ranking.WeightingTFIDF
+	// WeightingBM25 uses BM25 over out-edge distributions.
+	WeightingBM25 = ranking.WeightingBM25
 )
 
 // scoreEdge applies the EdgeWeighting transform to one raw edge weight `sum`
@@ -53,22 +39,7 @@ func (c *GraphCache[S, T]) scoreEdge(weighting EdgeWeighting, sum float32, headI
 	if weighting != WeightingRaw {
 		df = c.edges.docFreq(headID)
 	}
-	return scoreGraphEdge(weighting, sum, df, docLen, bm25N, bm25AvgLen)
-}
-
-func scoreGraphEdge(weighting EdgeWeighting, sum float32, df, docLen, bm25N int, bm25AvgLen float64) float32 {
-	switch weighting {
-	case WeightingTFIDF:
-		return sum / float32(math.Log2(1+float64(df)))
-	case WeightingBM25:
-		return float32(search.BM25Score(
-			float64(sum), bm25AvgLen,
-			df, bm25N, docLen,
-			search.DefaultBM25K1, search.DefaultBM25B,
-		))
-	default: // WeightingRaw
-		return sum
-	}
+	return ranking.ScoreEdge(weighting, sum, df, docLen, bm25N, bm25AvgLen)
 }
 
 // Neighbor walks the graph from seed and returns the visited subgraph. The
@@ -210,7 +181,7 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 		var selected *pq.Selection[neighbor, float32]
 		if docLen > k {
 			selection := pq.NewSelection[neighbor, float32](k, selectSmallest, func(a, b neighbor) bool {
-				return stableKeyLess(a.head, b.head)
+				return traversal.LessKey(a.head, b.head)
 			})
 			selected = &selection
 		}
@@ -326,82 +297,27 @@ func (c *GraphCache[S, T]) neighborContext(ctx context.Context, seed S, step int
 	return g, expirations, nil
 }
 
-// PPR (Personalized PageRank) defaults and guards (#801).
-const (
-	// DefaultPPRResultLimit bounds non-seed results when a Core caller passes zero.
-	DefaultPPRResultLimit = 1024
+// DefaultPPRResultLimit bounds non-seed results when a caller passes zero.
+const DefaultPPRResultLimit = ranking.DefaultPPRResultLimit
 
-	// DefaultPPRAlpha is the restart/teleport-to-seed probability used when a
-	// caller passes a non-positive (or out-of-range) alpha. 0.15 is the
-	// canonical PageRank damping complement — a broad, well-behaved locality.
-	DefaultPPRAlpha = 0.15
-	// DefaultPPREpsilon is the forward-push residual threshold used when a
-	// caller passes a non-positive epsilon. 1e-4 keeps the push budget small
-	// (O(1/(alpha*eps))) while staying accurate enough for ranking.
-	DefaultPPREpsilon = 1e-4
-	// pprCtxCheckInterval bounds cancellation latency both between pushes and
-	// while scanning a high-degree adjacency row.
-	pprCtxCheckInterval = 256
-	// pprQueueCompactThreshold avoids retaining a grow-only queue backing
-	// array after most of its entries have been consumed.
-	pprQueueCompactThreshold = 1024
+const (
+	// DefaultPPRAlpha is the default restart probability.
+	DefaultPPRAlpha = traversal.DefaultPPRAlpha
+	// DefaultPPREpsilon is the default forward-push residual threshold.
+	DefaultPPREpsilon = traversal.DefaultPPREpsilon
 )
 
-// PPRWorkBudget bounds actual forward-push work, independently of response
-// size. Both fields must be positive; zero and negative values are normalised
-// to the safe defaults so no caller accidentally opts into unbounded work.
-// The server supplies its operator-owned budget for RPCs; direct core callers
-// receive the same finite defaults.
-type PPRWorkBudget struct {
-	MaxPushes       int
-	MaxTouchedEdges int
-}
+// PPRWorkBudget bounds forward-push work independently of response size.
+type PPRWorkBudget = traversal.PPRWorkBudget
 
-var ErrPPRWorkBudgetExceeded = errors.New("personalized pagerank work budget exhausted")
+// ErrPPRWorkBudgetExceeded identifies exhausted forward-push work.
+var ErrPPRWorkBudgetExceeded = traversal.ErrPPRWorkBudgetExceeded
 
-// PPRWorkBudgetExceededError reports a rejected, non-converged traversal. It
-// deliberately contains counters rather than a partial graph: returning a
-// truncated result as though it converged would give callers false confidence.
-type PPRWorkBudgetExceededError struct {
-	Budget       PPRWorkBudget
-	Pushes       int
-	TouchedEdges int
-}
-
-func (e *PPRWorkBudgetExceededError) Error() string {
-	return fmt.Sprintf("%v: pushes=%d/%d touched_edges=%d/%d", ErrPPRWorkBudgetExceeded,
-		e.Pushes, e.Budget.MaxPushes, e.TouchedEdges, e.Budget.MaxTouchedEdges)
-}
-
-func (e *PPRWorkBudgetExceededError) Unwrap() error { return ErrPPRWorkBudgetExceeded }
-
-func defaultPPRWorkBudget() PPRWorkBudget {
-	return PPRWorkBudget{MaxPushes: 1_000_000, MaxTouchedEdges: 10_000_000}
-}
-
-func (b PPRWorkBudget) normalized() PPRWorkBudget {
-	d := defaultPPRWorkBudget()
-	if b.MaxPushes <= 0 {
-		b.MaxPushes = d.MaxPushes
-	}
-	if b.MaxTouchedEdges <= 0 {
-		b.MaxTouchedEdges = d.MaxTouchedEdges
-	}
-	return b
-}
+// PPRWorkBudgetExceededError reports the rejected traversal's work counters.
+type PPRWorkBudgetExceededError = traversal.PPRWorkBudgetExceededError
 
 // ErrInvalidPPRResultLimit means a caller supplied a negative topN.
-var ErrInvalidPPRResultLimit = errors.New("graphcache: PPR result limit must be non-negative")
-
-func pprResultLimit(topN int) (int, error) {
-	if topN < 0 {
-		return 0, ErrInvalidPPRResultLimit
-	}
-	if topN == 0 {
-		return DefaultPPRResultLimit, nil
-	}
-	return topN, nil
-}
+var ErrInvalidPPRResultLimit = ranking.ErrInvalidPPRResultLimit
 
 // PersonalizedPageRank is the context-free convenience wrapper over
 // PersonalizedPageRankContext using context.Background(). See that method for
@@ -437,7 +353,7 @@ func (c *GraphCache[S, T]) PersonalizedPageRank(seed S, topN int, alpha, epsilon
 // PersonalizedPageRankWithWorkBudgetContext when the caller owns stricter
 // operational limits.
 func (c *GraphCache[S, T]) PersonalizedPageRankContext(ctx context.Context, seed S, topN int, alpha, epsilon float64, weighting EdgeWeighting, keep func(S) bool) (*graph.Graph[S, T], error) {
-	return c.PersonalizedPageRankWithWorkBudgetContext(ctx, seed, topN, alpha, epsilon, weighting, keep, defaultPPRWorkBudget())
+	return c.PersonalizedPageRankWithWorkBudgetContext(ctx, seed, topN, alpha, epsilon, weighting, keep, traversal.DefaultBudget())
 }
 
 // PersonalizedPageRankWithWorkBudgetContext is PersonalizedPageRankContext
@@ -445,12 +361,7 @@ func (c *GraphCache[S, T]) PersonalizedPageRankContext(ctx context.Context, seed
 // budget exhaustion returns ErrPPRWorkBudgetExceeded instead of a partial,
 // falsely-converged relevance star.
 func (c *GraphCache[S, T]) PersonalizedPageRankWithWorkBudgetContext(ctx context.Context, seed S, topN int, alpha, epsilon float64, weighting EdgeWeighting, keep func(S) bool, budget PPRWorkBudget) (*graph.Graph[S, T], error) {
-	if alpha <= 0 || alpha >= 1 || math.IsNaN(alpha) || math.IsInf(alpha, 0) {
-		alpha = DefaultPPRAlpha
-	}
-	if epsilon <= 0 || math.IsNaN(epsilon) || math.IsInf(epsilon, 0) {
-		epsilon = DefaultPPREpsilon
-	}
+	alpha, epsilon = traversal.NormalizeParameters(alpha, epsilon)
 
 	c.lockGraphRead()
 	defer c.unlockGraphRead()
@@ -460,7 +371,7 @@ func (c *GraphCache[S, T]) PersonalizedPageRankWithWorkBudgetContext(ctx context
 		return nil, err
 	}
 
-	topN, err := pprResultLimit(topN)
+	topN, err := ranking.PPRResultLimit(topN)
 	if err != nil {
 		return nil, err
 	}
@@ -491,7 +402,7 @@ func (c *GraphCache[S, T]) PersonalizedPageRankWithWorkBudgetContext(ctx context
 		}
 		scores[key] = float32(mass)
 	}
-	scores = scores.TopStable(topN, stableKeyLess[S])
+	scores = scores.TopStable(topN, traversal.LessKey[S])
 	if len(scores) > 0 {
 		row := make(map[S]float32, len(scores))
 		for key, mass := range scores {
@@ -508,19 +419,6 @@ func (c *GraphCache[S, T]) PersonalizedPageRankWithWorkBudgetContext(ctx context
 	return g, nil
 }
 
-// stableKeyLess gives all string-keyed Lantern graphs a cheap, documented
-// ascending-key tie-break. GraphCache remains generic for embedded callers;
-// its fallback keeps the same deterministic textual identity for other
-// comparable key types. Public RPC and SDK keys are strings.
-func stableKeyLess[S comparable](a, b S) bool {
-	if aString, ok := any(a).(string); ok {
-		if bString, ok := any(b).(string); ok {
-			return aString < bString
-		}
-	}
-	return fmt.Sprint(a) < fmt.Sprint(b)
-}
-
 // pprPushLocked runs the Andersen–Chung–Lang local forward-push from seed and
 // returns the approximate PPR vector p. Factored out of
 // PersonalizedPageRankContext (#845) so the sweep-cut community extraction
@@ -529,7 +427,7 @@ func stableKeyLess[S comparable](a, b S) bool {
 // resolved alpha/epsilon to their in-range values; now is the single liveness
 // instant for the whole walk (#838).
 func (c *GraphCache[S, T]) pprPushLocked(ctx context.Context, seed S, alpha, epsilon float64, weighting EdgeWeighting, keep func(S) bool, now time.Time, view *QueryView, budget PPRWorkBudget) (map[S]float64, error) {
-	budget = budget.normalized()
+	budget = traversal.NormalizeBudget(budget)
 	// BM25 corpus statistics are read once, only for the BM25 weighting, under
 	// the same RLock the per-edge accessors rely on — identical to
 	// neighborContext so PPR transitions and the BFS prune weight edges alike.
@@ -543,8 +441,8 @@ func (c *GraphCache[S, T]) pprPushLocked(ctx context.Context, seed S, alpha, eps
 		}
 	}
 
-	return pushPageRank(ctx, seed, alpha, epsilon, budget, 0, func(tail S, visit func(uint64) error) (pprRow[S], error) {
-		var row pprRow[S]
+	return traversal.PushPageRank(ctx, seed, alpha, epsilon, budget, 0, func(tail S, visit func(uint64) error) (traversal.Row[S], error) {
+		var row traversal.Row[S]
 		if !c.vertices.HasAt(tail, now) {
 			return row, nil
 		}
@@ -556,10 +454,10 @@ func (c *GraphCache[S, T]) pprPushLocked(ctx context.Context, seed S, alpha, eps
 		if view != nil {
 			capacity = min(capacity, 64)
 		}
-		edges := make([]pprEdge[S], 0, capacity)
+		edges := make([]traversal.Edge[S], 0, capacity)
 		for headID, w := range heads.all {
 			if err := visit(1); err != nil {
-				return pprRow[S]{}, err
+				return traversal.Row[S]{}, err
 			}
 			head, ok := c.edges.resolveID(headID)
 			if !ok || !c.vertices.HasAt(head, now) || !c.queryEdgeVisible(view, tail, head) || keep != nil && !keep(head) {
@@ -573,127 +471,18 @@ func (c *GraphCache[S, T]) pprPushLocked(ctx context.Context, seed S, alpha, eps
 			if weight <= 0 {
 				continue
 			}
-			edges = append(edges, pprEdge[S]{head: head, weight: weight})
+			edges = append(edges, traversal.Edge[S]{Head: head, Weight: weight})
 		}
 		// Enqueue heads in the same ascending order as the stored graph.
 		// The order affects which residuals reach the push threshold.
-		sort.Slice(edges, func(i, j int) bool { return stableKeyLess(edges[i].head, edges[j].head) })
+		sort.Slice(edges, func(i, j int) bool { return traversal.LessKey(edges[i].Head, edges[j].Head) })
 		for _, edge := range edges {
-			row.weight += edge.weight
+			row.Weight += edge.Weight
 		}
-		row.degree = len(edges)
-		row.edges = pprEdgesFromSlice(edges)
+		row.Degree = len(edges)
+		row.Edges = traversal.EdgesFromSlice(edges)
 		return row, nil
 	})
-}
-
-type pprEdge[S comparable] struct {
-	head   S
-	weight float64
-}
-
-type pprRow[S comparable] struct {
-	degree int
-	weight float64
-	edges  iter.Seq2[pprEdge[S], error]
-}
-
-func pprEdgesFromSlice[S comparable](edges []pprEdge[S]) iter.Seq2[pprEdge[S], error] {
-	return func(yield func(pprEdge[S], error) bool) {
-		for _, edge := range edges {
-			if !yield(edge, nil) {
-				return
-			}
-		}
-	}
-}
-
-// pushPageRank shares the forward-push algorithm across RAM and stored graph
-// views. A row supplies its normalizing sum and degree before distributing
-// residual; storage can compute both and stream the edges on a second pass.
-func pushPageRank[S comparable](ctx context.Context, seed S, alpha, epsilon float64, budget PPRWorkBudget, maxStates int, read func(S, func(uint64) error) (pprRow[S], error)) (map[S]float64, error) {
-	p := make(map[S]float64)
-	residual := map[S]float64{seed: 1}
-	queue := []S{seed}
-	inQueue := map[S]bool{seed: true}
-	pushes, touchedEdges := 0, 0
-	budgetError := func() *PPRWorkBudgetExceededError {
-		return &PPRWorkBudgetExceededError{Budget: budget, Pushes: pushes, TouchedEdges: touchedEdges}
-	}
-	visit := func(edges uint64) error {
-		if edges > uint64(budget.MaxTouchedEdges-touchedEdges) {
-			touchedEdges = budget.MaxTouchedEdges
-			if touchedEdges < math.MaxInt {
-				touchedEdges++ // Report the first rejected touch, even for a bulk charge.
-			}
-			return budgetError()
-		}
-		checkpoint := touchedEdges / pprCtxCheckInterval
-		touchedEdges += int(edges)
-		if checkpoint != touchedEdges/pprCtxCheckInterval {
-			return ctx.Err()
-		}
-		return nil
-	}
-	compactQueue := func(qi int) ([]S, int) {
-		if qi < pprQueueCompactThreshold || qi*2 < len(queue) {
-			return queue, qi
-		}
-		active := append([]S(nil), queue[qi:]...)
-		return active, 0
-	}
-
-	for qi := 0; qi < len(queue); {
-		tail := queue[qi]
-		var zero S
-		queue[qi] = zero
-		qi++
-		inQueue[tail] = false
-		mass := residual[tail]
-
-		row, err := read(tail, visit)
-		if err != nil {
-			return nil, err
-		}
-		// Use a degree floor of 1 for sinks. Drain their alpha share into
-		// the result, so a nontrivial residual is not stranded forever.
-		if mass < epsilon*float64(max(row.degree, 1)) {
-			queue, qi = compactQueue(qi)
-			continue
-		}
-		if pushes >= budget.MaxPushes {
-			return nil, budgetError()
-		}
-		residual[tail] = 0
-		p[tail] += alpha * mass
-		if row.weight > 0 {
-			spread := (1 - alpha) * mass
-			for edge, err := range row.edges {
-				if err != nil {
-					return nil, err
-				}
-				if maxStates > 0 && len(residual) >= maxStates {
-					if _, exists := residual[edge.head]; !exists {
-						return nil, &storedTraversalBudgetError{storedTraversalVertices, maxStates}
-					}
-				}
-				residual[edge.head] += spread * (edge.weight / row.weight)
-				if !inQueue[edge.head] {
-					queue = append(queue, edge.head)
-					inQueue[edge.head] = true
-				}
-			}
-		}
-
-		pushes++
-		if pushes%pprCtxCheckInterval == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		queue, qi = compactQueue(qi)
-	}
-	return p, nil
 }
 
 // LocalCommunity is the context-free convenience wrapper over
@@ -737,19 +526,14 @@ func (c *GraphCache[S, T]) LocalCommunity(seed S, maxSize int, alpha, epsilon fl
 // over, so the tree honours the weighting. An unknown seed yields an empty
 // graph.
 func (c *GraphCache[S, T]) LocalCommunityContext(ctx context.Context, seed S, maxSize int, alpha, epsilon float64, weighting EdgeWeighting, keep func(S) bool) (*graph.Graph[S, T], map[S]map[S]time.Time, error) {
-	return c.LocalCommunityWithWorkBudgetContext(ctx, seed, maxSize, alpha, epsilon, weighting, keep, defaultPPRWorkBudget())
+	return c.LocalCommunityWithWorkBudgetContext(ctx, seed, maxSize, alpha, epsilon, weighting, keep, traversal.DefaultBudget())
 }
 
 // LocalCommunityWithWorkBudgetContext is LocalCommunityContext with an
 // explicit budget for the shared PageRank-Nibble forward push. Exhaustion
 // returns ErrPPRWorkBudgetExceeded; it never emits a partial community.
 func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Context, seed S, maxSize int, alpha, epsilon float64, weighting EdgeWeighting, keep func(S) bool, budget PPRWorkBudget) (*graph.Graph[S, T], map[S]map[S]time.Time, error) {
-	if alpha <= 0 || alpha >= 1 || math.IsNaN(alpha) || math.IsInf(alpha, 0) {
-		alpha = DefaultPPRAlpha
-	}
-	if epsilon <= 0 || math.IsNaN(epsilon) || math.IsInf(epsilon, 0) {
-		epsilon = DefaultPPREpsilon
-	}
+	alpha, epsilon = traversal.NormalizeParameters(alpha, epsilon)
 
 	c.lockGraphRead()
 	defer c.unlockGraphRead()
@@ -799,12 +583,12 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 		}
 		touched = append(touched, v)
 	}
-	sort.Slice(touched, func(i, j int) bool { return stableKeyLess(touched[i], touched[j]) })
-	adj := make(map[S][]pprEdge[S], len(touched))
+	sort.Slice(touched, func(i, j int) bool { return traversal.LessKey(touched[i], touched[j]) })
+	adj := make(map[S][]traversal.Edge[S], len(touched))
 	dw := make(map[S]float64, len(touched))
 	var volTouched float64
 	for _, u := range touched {
-		var outs []pprEdge[S]
+		var outs []traversal.Edge[S]
 		if heads, ok := c.edges.headsOf(u); ok {
 			docLen := heads.count()
 			for headID, w := range heads.all {
@@ -826,21 +610,21 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 				if a <= 0 {
 					continue
 				}
-				outs = append(outs, pprEdge[S]{head: head, weight: a})
+				outs = append(outs, traversal.Edge[S]{Head: head, Weight: a})
 			}
 		}
-		sort.Slice(outs, func(i, j int) bool { return stableKeyLess(outs[i].head, outs[j].head) })
+		sort.Slice(outs, func(i, j int) bool { return traversal.LessKey(outs[i].Head, outs[j].Head) })
 		var du float64
 		for _, edge := range outs {
-			du += edge.weight
+			du += edge.Weight
 		}
 		adj[u] = outs
 		dw[u] = du
 		volTouched += du
 	}
 
-	selected, err := sweepCommunity(seed, maxSize, touched, p, dw, volTouched, func(tail S) iter.Seq2[pprEdge[S], error] {
-		return pprEdgesFromSlice(adj[tail])
+	selected, err := traversal.SweepCommunity(seed, maxSize, touched, p, dw, volTouched, func(tail S) iter.Seq2[traversal.Edge[S], error] {
+		return traversal.EdgesFromSlice(adj[tail])
 	})
 	if err != nil {
 		return nil, nil, err
@@ -901,130 +685,4 @@ func (c *GraphCache[S, T]) LocalCommunityWithWorkBudgetContext(ctx context.Conte
 		}
 	}
 	return g, expirations, nil
-}
-
-// sweepCommunity shares the conductance selection across RAM and stored
-// graph views. Only heads that can join this sweep need a retained boundary
-// weight; all other edges still contribute to the cut.
-func sweepCommunity[S comparable](seed S, maxSize int, touched []S, p, dw map[S]float64, volTouched float64, outgoing func(S) iter.Seq2[pprEdge[S], error]) ([]S, error) {
-	// Sweep order: p(v)/max(d_w(v),1) descending, ties by ascending key; the
-	// seed is forced to position 0 so it is a member of every prefix.
-	order := make([]S, 0, len(touched))
-	for _, v := range touched {
-		if v != seed {
-			order = append(order, v)
-		}
-	}
-	rate := func(v S) float64 { return p[v] / math.Max(dw[v], 1) }
-	sort.Slice(order, func(i, j int) bool {
-		ri, rj := rate(order[i]), rate(order[j])
-		if ri != rj {
-			return ri > rj
-		}
-		return lessKey(order[i], order[j])
-	})
-	order = append([]S{seed}, order...)
-
-	// Incremental sweep. members is the growing prefix S; frontierWeight[x]
-	// aggregates Σ_{u∈S} w(u→x) for x∉S so admitting x later removes its
-	// incoming boundary weight from cut in O(1).
-	limit := len(order)
-	if maxSize > 0 && maxSize < limit {
-		limit = maxSize
-	}
-	prefixCandidates := make(map[S]bool, limit)
-	for _, key := range order[:limit] {
-		prefixCandidates[key] = true
-	}
-	members := make(map[S]bool, limit)
-	frontierWeight := make(map[S]float64, limit)
-	var cut, vol float64
-	bestPhi := math.Inf(1)
-	bestLen := 0
-	var previousPhi float64
-	nonIncreasing, nonDecreasing := true, true
-	for i := 0; i < limit; i++ {
-		v := order[i]
-		members[v] = true
-		cut -= frontierWeight[v]
-		delete(frontierWeight, v)
-		for edge, err := range outgoing(v) {
-			if err != nil {
-				return nil, err
-			}
-			if members[edge.head] {
-				continue
-			}
-			cut += edge.weight
-			if prefixCandidates[edge.head] {
-				frontierWeight[edge.head] += edge.weight
-			}
-		}
-		vol += dw[v]
-
-		denom := math.Min(vol, volTouched-vol)
-		var phi float64
-		switch {
-		case denom <= 0:
-			// The prefix swallowed (at least) the whole touched volume — the
-			// trivial "everything" cut. Score it +Inf so the sweep can never
-			// select the full universe just because its boundary vanished.
-			phi = math.Inf(1)
-		case cut == 0:
-			// A closed prefix (no boundary at all) is a perfect community.
-			phi = 0
-		default:
-			phi = cut / denom
-		}
-		if i > 0 {
-			if phi > previousPhi {
-				nonIncreasing = false
-			}
-			if phi < previousPhi {
-				nonDecreasing = false
-			}
-		}
-		previousPhi = phi
-		if phi < bestPhi {
-			bestPhi = phi
-			bestLen = i + 1
-		}
-	}
-
-	// Degenerate sweep → fall back to top-maxSize by mass so behaviour
-	// degrades to the PPR arm's selection. Degenerate means: too few touched
-	// vertices to define a boundary, or a monotone conductance profile (no
-	// interior minimum to call the community edge).
-	selected := order[:max(bestLen, 1)]
-	if len(touched) < 3 || limit < 3 || nonIncreasing || nonDecreasing {
-		// Deterministic mass ranking: (p desc, key asc). The pq.Top helper
-		// breaks score ties arbitrarily, which would make tied memberships
-		// flap across runs — the sweep's determinism contract covers the
-		// fallback too.
-		byMass := make([]S, 0, len(touched))
-		for _, v := range touched {
-			if v != seed {
-				byMass = append(byMass, v)
-			}
-		}
-		sort.Slice(byMass, func(i, j int) bool {
-			if p[byMass[i]] != p[byMass[j]] {
-				return p[byMass[i]] > p[byMass[j]]
-			}
-			return lessKey(byMass[i], byMass[j])
-		})
-		if maxSize > 0 && maxSize-1 < len(byMass) {
-			byMass = byMass[:maxSize-1] // -1: the seed occupies one slot
-		}
-		selected = append([]S{seed}, byMass...)
-	}
-
-	return selected, nil
-}
-
-// lessKey is the deterministic tie-breaker for the sweep ordering: a total
-// order over arbitrary comparable keys via their fmt representation. Only
-// evaluated on exact p/d_w ties, so the formatting cost is negligible.
-func lessKey[S comparable](a, b S) bool {
-	return fmt.Sprint(a) < fmt.Sprint(b)
 }

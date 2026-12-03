@@ -9,6 +9,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // TopVerticesByDegree ranks the most-connected live vertices whose key starts
@@ -34,7 +35,7 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 	policy := s.requestPolicy(ctx)
 	scan := policy.Scan
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	if in.GetPrefix() == "" {
 		if s.onValidationReject != nil {
@@ -54,7 +55,7 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 			return s.storedTraversalError(err)
 		}
 		ranked = s.cache.TopVerticesByDegreeContext(ctx, in.GetPrefix(), int(k), dir, in.GetWeighted())
-		return ctxToConnect(ctx.Err())
+		return rpcwire.ContextError(ctx.Err())
 	}); err != nil {
 		return nil, err
 	}

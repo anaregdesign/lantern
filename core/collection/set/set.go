@@ -1,7 +1,6 @@
 package set
 
 import (
-	"github.com/anaregdesign/lantern/core/model/function"
 	"sync"
 )
 
@@ -63,7 +62,7 @@ func (s *Set[T]) Values() []T {
 	return values
 }
 
-func (s *Set[T]) ForEach(consumer function.Consumer[T]) {
+func (s *Set[T]) ForEach(consumer func(T)) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -72,7 +71,7 @@ func (s *Set[T]) ForEach(consumer function.Consumer[T]) {
 	}
 }
 
-func (s *Set[T]) Filter(predicate function.Predicate[T]) {
+func (s *Set[T]) Filter(predicate func(T) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -83,7 +82,7 @@ func (s *Set[T]) Filter(predicate function.Predicate[T]) {
 	}
 }
 
-func (s *Set[T]) Reduce(operator function.Operator[T]) T {
+func (s *Set[T]) Reduce(operator func(T, T) T) T {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -94,7 +93,7 @@ func (s *Set[T]) Reduce(operator function.Operator[T]) T {
 	return result
 }
 
-func (s *Set[T]) AnyMatch(predicate function.Predicate[T]) bool {
+func (s *Set[T]) AnyMatch(predicate func(T) bool) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -106,7 +105,7 @@ func (s *Set[T]) AnyMatch(predicate function.Predicate[T]) bool {
 	return false
 }
 
-func (s *Set[T]) AllMatch(predicate function.Predicate[T]) bool {
+func (s *Set[T]) AllMatch(predicate func(T) bool) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -118,7 +117,7 @@ func (s *Set[T]) AllMatch(predicate function.Predicate[T]) bool {
 	return true
 }
 
-func (s *Set[T]) NoneMatch(predicate function.Predicate[T]) bool {
+func (s *Set[T]) NoneMatch(predicate func(T) bool) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -34,11 +36,11 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 	mixedA := EdgeKey[string]{Tail: "b", Head: "a"}
 	mixedB := EdgeKey[string]{Tail: "b", Head: "c"}
 	longKey := EdgeKey[string]{Tail: strings.Repeat("z", 64<<10), Head: "b"}
-	prefix, err := rows.edgeKey(1, sourceFamily, longKey)
+	prefix, err := rows.edgeKey(1, rowcodec.SourceFamily, longKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	byteBoundCount := MaxSnapshotSourceAppendKeyBytes / snapshotSourceAppendPairBytes(len(prefix)+sourceIdentitySize)
+	byteBoundCount := MaxSnapshotSourceAppendKeyBytes / snapshotSourceAppendPairBytes(len(prefix)+rowcodec.SourceIdentitySize)
 	id := SourceID{ContribID: [24]byte{1}}
 	source := Source{Weight: 7, HLC: hlc.Timestamp{WallNs: 3}}
 	seed := func(gen uint64, w Writer) error {
@@ -97,27 +99,27 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 			return err
 		}},
 		{name: "missing Source-order key", key: added, change: func(gen uint64, w Writer) error {
-			tuple, err := rows.sourceTuple(gen, sourceFamily, added, id)
+			tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, added, id)
 			if err != nil {
 				return err
 			}
-			key, err := tuple.orderKey(source.HLC)
+			key, err := tuple.OrderKey(source.HLC)
 			if err == nil {
 				w.Delete(key)
 			}
 			return err
 		}},
 		{name: "forged degree", key: added, change: func(gen uint64, w Writer) error {
-			key, err := rows.vertexKey(gen, topologyFamily, added.Tail)
+			key, err := rows.vertexKey(gen, rowcodec.TopologyFamily, added.Tail)
 			if err == nil {
-				w.Put(key, encodeTopologyCounts(0, 1))
+				w.Put(key, topology.EncodeCounts(0, 1))
 			}
 			return err
 		}},
 		{name: "forged totals", key: added, change: func(gen uint64, w Writer) error {
-			key, err := familyPrefix(gen, topologyFamily)
+			key, err := rowcodec.FamilyPrefix(gen, rowcodec.TopologyFamily)
 			if err == nil {
-				w.Put(key, encodeTopologyCounts(2, 2))
+				w.Put(key, topology.EncodeCounts(2, 2))
 			}
 			return err
 		}},
@@ -294,11 +296,11 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 			}
 			verifyRefusal()
 			if err := target.Apply(func(gen uint64, w Writer) error {
-				tuple, err := rows.sourceTuple(gen, sourceFamily, existing, appendID)
+				tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, existing, appendID)
 				if err != nil {
 					return err
 				}
-				order, err := tuple.orderKey(source.HLC)
+				order, err := tuple.OrderKey(source.HLC)
 				if err != nil {
 					return err
 				}

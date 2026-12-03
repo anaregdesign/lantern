@@ -9,6 +9,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // replicationDelivery keeps terminal observation independent of synchronous
@@ -64,12 +65,12 @@ func (d *replicationDelivery) ready() error {
 	}
 	if err := d.subscription.Err(); err != nil {
 		if errors.Is(err, context.Canceled) && d.ctx.Err() != nil {
-			return ctxToConnect(d.ctx.Err())
+			return rpcwire.ContextError(d.ctx.Err())
 		}
 		return replicationStreamClosedError()
 	}
 	if err := d.ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	return nil
 }

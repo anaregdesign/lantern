@@ -24,6 +24,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -1440,7 +1441,7 @@ func TestPublishRemoteMutationAdvancesClockAfterContiguousCommit(t *testing.T) {
 	svc := NewExecutor(cache).WithReplication(log, clock, nil)
 	mutation := func(seq uint64, stamp hlc.Timestamp, key string) *pb.Mutation {
 		return &pb.Mutation{
-			Seq: seq, Origin: origin[:], Hlc: hlcToProto(stamp),
+			Seq: seq, Origin: origin[:], Hlc: prototime.EncodeHLC(stamp),
 			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
 				Vertex: &pb.Vertex{Key: key, Expiration: timestamppb.New(base.Add(time.Hour))},
 			}}},
@@ -1494,7 +1495,7 @@ func TestPublishRemoteMutationDurableClockFloorAfterWallRollback(t *testing.T) {
 	}
 	future := timestamppb.New(time.Unix(0, stamp.WallNs).Add(time.Hour))
 	first := &pb.Mutation{
-		Seq: 1, Origin: origin[:], Hlc: hlcToProto(stamp),
+		Seq: 1, Origin: origin[:], Hlc: prototime.EncodeHLC(stamp),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
 			Vertex: &pb.Vertex{Key: "rollback-put", Expiration: future},
 		}}},
@@ -1502,7 +1503,7 @@ func TestPublishRemoteMutationDurableClockFloorAfterWallRollback(t *testing.T) {
 	lastStamp := stamp
 	lastStamp.Logical++
 	second := &pb.Mutation{
-		Seq: 2, Origin: origin[:], Hlc: hlcToProto(lastStamp),
+		Seq: 2, Origin: origin[:], Hlc: prototime.EncodeHLC(lastStamp),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
 			Edge: &pb.Edge{Tail: "rollback", Head: "add", Weight: 1, Expiration: future},
 		}}},
@@ -1517,7 +1518,7 @@ func TestPublishRemoteMutationDurableClockFloorAfterWallRollback(t *testing.T) {
 	hostile.WallNs = highWater.Add(hlc.DefaultMaxSkew + time.Nanosecond).UnixNano()
 	hostile.Logical++
 	err := f.service.ApplyMutation(context.Background(), &pb.Mutation{
-		Seq: 3, Origin: origin[:], Hlc: hlcToProto(hostile),
+		Seq: 3, Origin: origin[:], Hlc: prototime.EncodeHLC(hostile),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
 			Vertex: &pb.Vertex{Key: "hostile-future", Expiration: future},
 		}}},
@@ -1613,7 +1614,7 @@ func TestPublishRemoteMutationDurablePreflightPreservesClockHighWater(t *testing
 				NodeID:  tt.origin,
 			}
 			err := f.service.ApplyMutation(context.Background(), &pb.Mutation{
-				Seq: 1, Origin: tt.origin[:], Hlc: hlcToProto(stamp), Op: tt.op,
+				Seq: 1, Origin: tt.origin[:], Hlc: prototime.EncodeHLC(stamp), Op: tt.op,
 			})
 			if connect.CodeOf(err) != connect.CodeInvalidArgument {
 				t.Fatalf("invalid durable mutation error = %v, want InvalidArgument", err)
@@ -1655,7 +1656,7 @@ func TestPublishRemoteMutationDurablePreflightPreservesClockHighWater(t *testing
 		NodeID:  origin,
 	}
 	if err := f.service.ApplyMutation(context.Background(), &pb.Mutation{
-		Seq: 1, Origin: origin[:], Hlc: hlcToProto(stamp),
+		Seq: 1, Origin: origin[:], Hlc: prototime.EncodeHLC(stamp),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{
 			PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "valid", Expiration: future}},
 		}},
@@ -1706,7 +1707,7 @@ func TestPublishRemoteMutationDurableRevalidatesOwnedQueuedFrame(t *testing.T) {
 			WallNs: base.Add(offset).UnixNano(), Logical: uint32(seq), NodeID: origin,
 		}
 		return &pb.Mutation{
-			Seq: seq, Origin: origin[:], Hlc: hlcToProto(stamp),
+			Seq: seq, Origin: origin[:], Hlc: prototime.EncodeHLC(stamp),
 			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{
 				PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key, Expiration: future}},
 			}},

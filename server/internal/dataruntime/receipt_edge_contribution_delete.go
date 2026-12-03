@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 type receiptEdgeContributionDeleteItem struct {
@@ -162,7 +163,7 @@ func (c *receiptCoordinator) commitEdgeContributionDelete(
 	namespace ...string,
 ) (*pb.DeleteEdgeContributionsResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	keys, intents, err := prepareEdgeContributionDeleteReceiptCall(call, c.service.namespaceFormat)
 	if err != nil {
@@ -266,7 +267,7 @@ func (c *receiptCoordinator) commitReplicatedEdgeContributionDelete(
 	pending *pendingMutation,
 ) error {
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	e, ok := pending.receipt.(*edgeContributionDeleteReceiptEnvelope)
 	if !ok || e == nil || e.Origin != origin || e.OriginSeq != seq || e.HLC != ts {

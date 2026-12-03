@@ -16,6 +16,9 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // Sender is the slim, transport-agnostic surface Subscribe and
@@ -455,7 +458,7 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 		}
 		select {
 		case <-ctx.Done():
-			return ctxToConnect(ctx.Err())
+			return rpcwire.ContextError(ctx.Err())
 		case <-faultCh:
 			s.metrics.OnSubscribeDropped("gapped")
 			return publicationGapError()
@@ -652,7 +655,7 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 		}
 		for _, frame := range frames {
 			if err := ctx.Err(); err != nil {
-				return ctxToConnect(err)
+				return rpcwire.ContextError(err)
 			}
 			if err := stream.Send(frame); err != nil {
 				return err
@@ -725,15 +728,15 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 	if tailErr != nil {
 		return tailErr
 	}
-	if err := sendSnapshotFrames(ctx, replicationSnapshotCut{
-		namespaceFormat: s.namespaceFormat,
-		cutoffPerOrigin: cutoffPerOrigin,
-		cutoffHLC:       cutoffHLC,
-		cutoffLocalSeq:  cutoffLocalSeq,
-		barriers:        barriers,
-		tombstones:      tombstones,
-		graph:           graph,
-	}, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, stream); err != nil {
+	if err := snapshotgraph.SendDetached(ctx, snapshotgraph.DetachedCut{
+		NamespaceFormat: s.namespaceFormat,
+		CutoffPerOrigin: cutoffPerOrigin,
+		CutoffHLC:       cutoffHLC,
+		CutoffLocalSeq:  cutoffLocalSeq,
+		Barriers:        barriers,
+		Tombstones:      tombstones,
+		Graph:           graph,
+	}, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, stream.Send); err != nil {
 		return err
 	}
 	return finishTail()
@@ -755,7 +758,7 @@ func (s *Replication) PeerStatus(ctx context.Context, req *pb.PeerStatusRequest)
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	if s.origins == nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("replication is not enabled on this server"))
@@ -788,7 +791,7 @@ func (s *Replication) PeerStatus(ctx context.Context, req *pb.PeerStatusRequest)
 		out.Origins = append(out.Origins, &pb.OriginState{
 			Origin:  append([]byte(nil), id[:]...),
 			LastSeq: r.LastSeq,
-			LastHlc: hlcToProto(r.LastHLC),
+			LastHlc: prototime.EncodeHLC(r.LastHLC),
 		})
 	}
 	return out, nil

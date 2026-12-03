@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 )
 
 func graphPutEffectTestMutation(op *pb.MutationOp) *pb.Mutation {
@@ -93,7 +94,7 @@ func TestGraphPutEffectWALRoundTripPreservesReceiverDecision(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if raw[8] != receiptWALUnionGraphPutEffect {
+			if raw[8] != walwire.KindGraphPutEffect {
 				t.Fatalf("union kind = %d", raw[8])
 			}
 			decoded, err := decodeReceiptWALUnion(raw)
@@ -112,7 +113,7 @@ func TestGraphPutEffectWALRoundTripPreservesReceiverDecision(t *testing.T) {
 			}
 			badHLC := graphPutEffectTestHLC(m)
 			badHLC.WallNs++
-			if err := validateReceiptWALUnionEntry(mutationlog.Entry{Seq: 9, HLC: badHLC, Op: got}); !errors.Is(err, errReceiptWALUnion) {
+			if err := validateReceiptWALUnionEntry(mutationlog.Entry{Seq: 9, HLC: badHLC, Op: got}); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("mismatched FileWAL HLC accepted: %v", err)
 			}
 		})
@@ -250,15 +251,15 @@ func TestGraphPutEffectWALRejectsMalformedEvidence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := tc.mutate(append([]byte(nil), body...))
-			if _, err := decodeGraphPutEffectWAL(raw); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := decodeGraphPutEffectWAL(raw); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("malformed graph Put effect accepted: %v", err)
 			}
 		})
 	}
-	if _, err := newGraphPutEffectEnvelope(m, []graphcache.PutOutcome{graphcache.PutOutcomeAppliedAndLive}); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := newGraphPutEffectEnvelope(m, []graphcache.PutOutcome{graphcache.PutOutcomeAppliedAndLive}); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("outcome count drift accepted: %v", err)
 	}
-	if _, err := newGraphPutEffectEnvelope(m, []graphcache.PutOutcome{0, graphcache.PutOutcomeExpired}); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := newGraphPutEffectEnvelope(m, []graphcache.PutOutcome{0, graphcache.PutOutcomeExpired}); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("unknown non-nil outcome accepted: %v", err)
 	}
 	for _, tc := range []struct {
@@ -306,19 +307,19 @@ func TestGraphPutEffectWALRejectsMalformedEvidence(t *testing.T) {
 			for i := range outcomes {
 				outcomes[i] = graphcache.PutOutcomeAppliedAndLive
 			}
-			if _, err := newGraphPutEffectEnvelope(invalid, outcomes); !errors.Is(err, errReceiptWALUnion) {
+			if _, err := newGraphPutEffectEnvelope(invalid, outcomes); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("invalid Put mutation created evidence: %v", err)
 			}
 		})
 	}
 	notPut := graphPutEffectTestMutation(&pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "t", Head: "h"}}}})
-	if _, err := newGraphPutEffectEnvelope(notPut, nil); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := newGraphPutEffectEnvelope(notPut, nil); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("non-Put arm accepted: %v", err)
 	}
 	barrier := graphPutEffectTestMutation(&pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutEdges{ReplicatedPutEdges: &pb.ReplicatedPutEdges{
 		Entries: []*pb.ReplicatedPutEdge{{Outcome: &pb.ReplicatedPutEdge_CausalBarrier{CausalBarrier: &pb.EdgeCausalBarrier{Tail: "t", Head: "h"}}}},
 	}}})
-	if _, err := newGraphPutEffectEnvelope(barrier, []graphcache.PutOutcome{graphcache.PutOutcomeAppliedAndLive}); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := newGraphPutEffectEnvelope(barrier, []graphcache.PutOutcome{graphcache.PutOutcomeAppliedAndLive}); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("live effect for authoritative barrier accepted: %v", err)
 	}
 }

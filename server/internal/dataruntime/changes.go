@@ -14,6 +14,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
 )
 
@@ -172,7 +173,7 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 			return err
 		}
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		return stream.Send(frame)
 	}
@@ -193,7 +194,7 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 	for {
 		select {
 		case <-ctx.Done():
-			return ctxToConnect(ctx.Err())
+			return rpcwire.ContextError(ctx.Err())
 		case <-fault:
 			return changeGapError()
 		case <-ticker.C:

@@ -246,3 +246,12 @@ func (c *blindMutationClient) DeleteVertex(context.Context, *connect.Request[pb.
 func (c *blindMutationClient) DeleteVerticesByPrefix(context.Context, *connect.Request[pb.DeleteVerticesByPrefixRequest]) (*connect.Response[pb.DeleteVerticesByPrefixResponse], error) {
 	return connect.NewResponse(&pb.DeleteVerticesByPrefixResponse{Acceptance: &pb.MutationAcceptance{Kind: pb.MutationAcceptanceKind_MUTATION_ACCEPTANCE_KIND_HANDLED_EFFECT_UNDISCLOSED}}), nil
 }
+
+// noSleep is a RetryPolicy.sleepFn seam that returns instantly so tests never
+// wait real backoff. It still honours a cancelled ctx so ctx-abort tests stay
+// meaningful.
+func noSleep(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+
+// fixedRand returns a RetryPolicy.randFn seam that always yields v — used to
+// pin the full-jitter draw to a known point in [0,1).
+func fixedRand(v float64) func() float64 { return func() float64 { return v } }

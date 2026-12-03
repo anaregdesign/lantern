@@ -14,7 +14,7 @@ owns capture, publication, the receipt ledger and installation.
   the ordered lookup used by the graph walk and Edge tombstone checks.
   `edge.go` checks each Edge's contribution and causal constraints. The
   graph walk uses the shared Edge Source sequence verifier for split frames.
-  [Edge weight](../../../edgeweight/README.md)
+  [Graph Edge source weights](../../../../../core/graph/README.md)
   [Snapshot Edge Source sequence](../../../snapshotedge/README.md)
 - Inputs use generated `pb` messages and typed Core graph/floor/HLC values.
   Namespace, timestamp, and field checks use the corresponding Server helpers.

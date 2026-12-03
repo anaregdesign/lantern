@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // receiptCoordinator is the receipt commit infrastructure. The
@@ -196,7 +197,7 @@ func receiptClockFloor(tx *mutationreceipt.Tx) (hlc.Timestamp, error) {
 // indeterminate WAL outcome because most return no error.
 func (c *receiptCoordinator) commitEdgeDelete(ctx context.Context, call receiptEdgeDeleteCall) (*pb.DeleteEdgesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	keys, intents, err := prepareEdgeDeleteReceiptCall(call, c.service.namespaceFormat)
 	if err != nil {
@@ -297,7 +298,7 @@ func (c *receiptCoordinator) commitReplicatedEdgeDelete(
 	pending *pendingMutation,
 ) error {
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	e, ok := pending.receipt.(*edgeDeleteReceiptEnvelope)
 	if !ok || e == nil || e.Origin != origin || e.OriginSeq != seq || e.HLC != ts {

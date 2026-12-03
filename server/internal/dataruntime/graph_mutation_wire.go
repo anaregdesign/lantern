@@ -12,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -154,7 +155,7 @@ func graphMutationResource(item *pb.GraphMutationItem, namespace string) (mutati
 func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 	if m == nil || m.GetOp() == nil || protoschema.IsNilPointer(m.GetOp().GetOp()) || m.GetOp().GetNoEndpointCreation() || m.GetTombstoneExpiration() != nil ||
 		protoschema.RejectUnknownFields(m.ProtoReflect()) != nil || validateDataFormat(m.GetNamespaceFormat()) != nil ||
-		proto.Size(m) > graphMutationMaxBytes-receiptWALUnionHeaderSize || m.GetSeq() == 0 || len(m.GetOrigin()) != 16 ||
+		proto.Size(m) > graphMutationMaxBytes-walwire.RecordHeaderSize || m.GetSeq() == 0 || len(m.GetOrigin()) != 16 ||
 		m.GetHlc() == nil || m.GetHlc().GetWallNs() <= 0 || !bytes.Equal(m.GetOrigin(), m.GetHlc().GetNodeId()) {
 		return nil, errGraphMutation
 	}
@@ -326,7 +327,7 @@ func (e *graphMutationEnvelope) withProjection(projection []*pb.GraphMutationPro
 		return nil, err
 	}
 	local.wireSize = proto.Size(m)
-	if local.wireSize > graphMutationMaxBytes-receiptWALUnionHeaderSize {
+	if local.wireSize > graphMutationMaxBytes-walwire.RecordHeaderSize {
 		return nil, errGraphMutation
 	}
 	return &local, nil
@@ -345,7 +346,7 @@ func encodeGraphMutationWAL(op mutationlog.MutationOp) ([]byte, error) {
 }
 
 func decodeGraphMutationWAL(raw []byte) (mutationlog.MutationOp, error) {
-	if len(raw) == 0 || len(raw) > graphMutationMaxBytes-receiptWALUnionHeaderSize {
+	if len(raw) == 0 || len(raw) > graphMutationMaxBytes-walwire.RecordHeaderSize {
 		return nil, errGraphMutation
 	}
 	count, err := preflightReceiptVertexWAL(raw, 24, "graph.v1.ReplicatedGraphMutation")

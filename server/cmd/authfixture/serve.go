@@ -17,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -74,23 +73,7 @@ func fixtureEnvironment(node fixtureNode, overrides map[string]string) ([]string
 		}
 		native[key] = value
 	}
-	environment := commandenv.Capture()
-	result := make([]string, 0, len(environment)+len(native))
-	for _, entry := range environment {
-		key, _, _ := strings.Cut(entry, "=")
-		if !strings.HasPrefix(strings.ToUpper(key), "LANTERN_") {
-			result = append(result, entry)
-		}
-	}
-	keys := make([]string, 0, len(native))
-	for key := range native {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		result = append(result, key+"="+native[key])
-	}
-	return result, nil
+	return commandenv.ForChild(native), nil
 }
 
 func loadFixtureOverrides(path string, count int) ([]map[string]string, error) {

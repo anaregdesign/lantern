@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -92,12 +93,12 @@ func TestVertexProjectionTracksExpiryAndValidatesReopen(t *testing.T) {
 	if count != 2 {
 		t.Fatalf("verified %d physical rows", count)
 	}
-	projected, err := rows.vertexKey(1, vertexMetadataFamily, "b")
+	projected, err := rows.vertexKey(1, rowcodec.VertexMetadataFamily, "b")
 	if err != nil {
 		t.Fatal(err)
 	}
 	b.Reset()
-	b.Put(projected, appendMetadata(nil, now, ts))
+	b.Put(projected, rowcodec.AppendMetadata(nil, now, ts))
 	if err := db.Apply(&b); err != nil {
 		t.Fatal(err)
 	}
@@ -127,9 +128,9 @@ func TestVerifiedVertexBytesRejectsUnknownGraphFamilies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, family := range []byte{0, vertexExpiryFamily + 1} {
+	for i, family := range []byte{0, rowcodec.VertexExpiryFamily + 1} {
 		gen := uint64(i + 1)
-		key, err := familyPrefix(gen, family)
+		key, err := rowcodec.FamilyPrefix(gen, family)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -198,7 +199,7 @@ func TestVerifiedVertexBytesChecksExpiryWatermark(t *testing.T) {
 	if count, err := verify(); err != nil || count != 1 {
 		t.Fatalf("valid watermark yielded %d Vertices, err=%v", count, err)
 	}
-	key, err := familyPrefix(1, vertexExpiryFamily)
+	key, err := rowcodec.FamilyPrefix(1, rowcodec.VertexExpiryFamily)
 	if err != nil {
 		t.Fatal(err)
 	}

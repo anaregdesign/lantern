@@ -5,5 +5,5 @@ instances. Each subscription owns its delivery and queueing. Message
 ordering is implemented in `heap.go`. Metrics observe the topic and
 subscription lifecycle.
 
-The package uses [model/function](../../model/function/) for callbacks.
+`Subscription` defines the callback signature used for message delivery.
 [Server metrics](../../../server/metrics/) adapt its observations.

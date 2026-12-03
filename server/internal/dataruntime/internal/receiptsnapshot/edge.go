@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"fmt"
 
+	coregraph "github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/edgeweight"
 )
 
 // ValidateCanonicalEdge checks an ordered Edge frame emitted by the native
@@ -49,7 +49,7 @@ func validateEdge(
 		if contribution == nil || !validOptionalReceiptSnapshotTimestamp(contribution.GetExpiration()) {
 			return hlc.Timestamp{}, fmt.Errorf("invalid live edge contribution")
 		}
-		if !edgeweight.IsFiniteSource(contribution.GetWeight()) {
+		if !coregraph.IsFiniteEdgeSourceWeight(contribution.GetWeight()) {
 			return hlc.Timestamp{}, fmt.Errorf("non-finite live edge contribution weight")
 		}
 		idBytes := contribution.GetContribId()

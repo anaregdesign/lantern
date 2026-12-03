@@ -16,6 +16,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -509,7 +510,7 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	// gate, even if the original caller is gone.
 	release, err := s.holdDiskSearchAdmission(ctx)
 	if err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	defer release()
 	ctx = context.WithoutCancel(ctx)

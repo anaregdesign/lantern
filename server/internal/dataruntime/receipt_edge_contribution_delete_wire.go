@@ -12,6 +12,8 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
 var errReceiptEdgeContributionDeleteWireCapacity = errors.New(
@@ -51,7 +53,7 @@ func (e *edgeContributionDeleteReceiptEnvelope) ReplicationMutation() (*pb.Mutat
 	}
 	wired := &pb.Mutation{
 		NamespaceFormat: e.NamespaceFormat,
-		Origin:          append([]byte(nil), e.Origin[:]...), Seq: e.OriginSeq, Hlc: hlcToProto(e.HLC),
+		Origin:          append([]byte(nil), e.Origin[:]...), Seq: e.OriginSeq, Hlc: prototime.EncodeHLC(e.HLC),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_ReplicatedReceiptEdgeContributionDelete{
 			ReplicatedReceiptEdgeContributionDelete: &pb.ReplicatedReceiptEdgeContributionDelete{
 				DeploymentEpoch:     append([]byte(nil), e.Epoch[:]...),
@@ -85,7 +87,7 @@ func decodeReceiptEdgeContributionDeleteMutation(
 	if m == nil || m.GetOp() == nil {
 		return nil, errors.New("invalid receipt contribution Delete wire envelope header")
 	}
-	if err := rejectReceiptWALUnknownFields(m.ProtoReflect()); err != nil {
+	if err := walwire.RejectUnknownFields(m.ProtoReflect()); err != nil {
 		return nil, err
 	}
 	call := m.GetOp().GetReplicatedReceiptEdgeContributionDelete()

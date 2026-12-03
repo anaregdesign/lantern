@@ -6,6 +6,8 @@ import (
 	"iter"
 	"strings"
 	"time"
+
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 )
 
 // RecoveryRows reads graph recovery inputs from one selected generation. It
@@ -149,7 +151,7 @@ func (r RecoveryRows[K, V]) GetVertexMetadata(key K) (VertexMetadata, bool, erro
 func (r RecoveryRows[K, V]) ExpiredVertices(ctx context.Context, now time.Time) iter.Seq2[VertexExpiry[K], error] {
 	return func(yield func(VertexExpiry[K], error) bool) {
 		var zero VertexExpiry[K]
-		prefix, err := familyPrefix(r.cut.generation, vertexMetadataFamily)
+		prefix, err := rowcodec.FamilyPrefix(r.cut.generation, rowcodec.VertexMetadataFamily)
 		if err != nil {
 			yield(zero, err)
 			return

@@ -8,6 +8,8 @@ import (
 	"iter"
 	"math"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -50,7 +52,7 @@ func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64
 		return err
 	}
 	if !batch.oversized && batch.err == nil {
-		if err := batch.topology.finish(ctx, snap, db.head.active, &batch); err != nil {
+		if err := batch.topology.Apply(ctx, snap, db.head.active, &batch); err != nil {
 			return err
 		}
 	}
@@ -70,10 +72,10 @@ func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64
 		}
 	}
 	batch.batch = tarp.WriteBatch{}
-	batch.topology = topologyChanges{}
-	plan := rowUpdate{generation: db.head.active, rowSort: rowSort{ctx: ctx, dir: db.planDir}}
+	batch.topology = topology.Changes{}
+	plan := newRowUpdate(ctx, db.head.active, db.planDir)
 	defer func() {
-		if err := plan.close(); err != nil {
+		if err := plan.sorter.Close(); err != nil {
 			if result == nil && db.head.revision == next.revision {
 				result = db.observeWrite(&tarp.OpError{Operation: "update graph rows", Phase: "cleanup", Outcome: tarp.Committed, Err: err})
 			} else {
@@ -87,13 +89,13 @@ func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64
 	if plan.err != nil {
 		return plan.err
 	}
-	if err := plan.seal(); err != nil {
+	if err := plan.sorter.Seal(); err != nil {
 		return err
 	}
-	if err := plan.finishTopology(ctx, snap); err != nil {
+	if err := plan.finishTopology(ctx, snap, db.planDir); err != nil {
 		return err
 	}
-	if err := plan.seal(); err != nil {
+	if err := plan.sorter.Seal(); err != nil {
 		return err
 	}
 	// Try the distinct postimage before going through disk staging.
@@ -124,7 +126,7 @@ func (db *DB) applyCoalescedRows(ctx context.Context, snap *tarp.Snapshot, next 
 		if err != nil {
 			return false, err
 		}
-		if err := sizer.Add(uint64(len(row.key)), uint64(len(row.value))); err != nil {
+		if err := sizer.Add(uint64(len(row.Key)), uint64(len(row.Value))); err != nil {
 			if canCoalesce(err) {
 				return false, nil
 			}
@@ -137,13 +139,13 @@ func (db *DB) applyCoalescedRows(ctx context.Context, snap *tarp.Snapshot, next 
 		if err != nil {
 			return false, err
 		}
-		if row.key[0] == 'G' {
-			graphBytes += uint64(len(row.key)) + uint64(len(row.value)) + 48
+		if row.Key[0] == 'G' {
+			graphBytes += uint64(len(row.Key)) + uint64(len(row.Value)) + 48
 		}
-		if row.deleted {
-			batch.Delete([]byte(row.key))
+		if row.Deleted {
+			batch.Delete([]byte(row.Key))
 		} else {
-			batch.Put([]byte(row.key), row.value)
+			batch.Put([]byte(row.Key), row.Value)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -199,16 +201,16 @@ func (db *DB) commitStagedRows(ctx context.Context, snap *tarp.Snapshot, next ma
 				yield(tarp.StagedMutation{}, err)
 				return
 			}
-			if manifestPending && manifestKey < row.key {
+			if manifestPending && manifestKey < row.Key {
 				if !yield(tarp.StagedMutation{Key: []byte(manifestKey), Value: next.encode()}, nil) {
 					return
 				}
 				manifestPending = false
 			}
-			if row.key[0] == 'G' {
-				graphBytes += uint64(len(row.key)) + uint64(len(row.value)) + 48
+			if row.Key[0] == 'G' {
+				graphBytes += uint64(len(row.Key)) + uint64(len(row.Value)) + 48
 			}
-			if !yield(tarp.StagedMutation{Key: []byte(row.key), Value: row.value, Delete: row.deleted}, nil) {
+			if !yield(tarp.StagedMutation{Key: []byte(row.Key), Value: row.Value, Delete: row.Deleted}, nil) {
 				return
 			}
 		}
@@ -241,7 +243,7 @@ type boundedUpdate struct {
 	generation uint64
 	batch      tarp.WriteBatch
 	sizer      tarp.WriteBatchSizer
-	topology   topologyChanges
+	topology   topology.Changes
 	graphBytes uint64
 	oversized  bool
 	err        error
@@ -250,13 +252,13 @@ type boundedUpdate struct {
 func (b *boundedUpdate) Put(k, v []byte) {
 	if b.fits(k, v) {
 		b.batch.Put(k, v)
-		b.topology.note(k, true)
+		b.topology.Note(k, true)
 	}
 }
 func (b *boundedUpdate) Delete(k []byte) {
 	if b.fits(k, nil) {
 		b.batch.Delete(k)
-		b.topology.note(k, false)
+		b.topology.Note(k, false)
 	}
 }
 func (b *boundedUpdate) fits(k, v []byte) bool {
@@ -294,9 +296,13 @@ func rowSize(gen uint64, k, v []byte) (uint64, error) {
 }
 
 type rowUpdate struct {
-	rowSort
+	sorter     *rowrun.Sorter
 	generation uint64
 	err        error
+}
+
+func newRowUpdate(ctx context.Context, generation uint64, directory string) rowUpdate {
+	return rowUpdate{generation: generation, sorter: rowrun.New(ctx, directory, storageOptions().MaxRecordBytes)}
 }
 
 func (p *rowUpdate) Put(key, value []byte) { p.set(key, value, false) }
@@ -310,7 +316,7 @@ func (p *rowUpdate) set(key, value []byte, remove bool) {
 		p.err = err
 		return
 	}
-	p.err = p.rowSort.set(key, rowChange{value: value, deleted: remove})
+	p.err = p.sorter.Set(key, value, remove)
 }
 
 func rowExists(ctx context.Context, snap *tarp.Snapshot, key string) (bool, error) {
@@ -320,12 +326,12 @@ func rowExists(ctx context.Context, snap *tarp.Snapshot, key string) (bool, erro
 	return false, ctx.Err()
 }
 
-func (p *rowUpdate) effectiveRows(ctx context.Context, snap *tarp.Snapshot) iter.Seq2[rowEdit, error] {
-	return func(yield func(rowEdit, error) bool) {
-		for row, err := range p.rows() {
-			if err == nil && row.deleted {
+func (p *rowUpdate) effectiveRows(ctx context.Context, snap *tarp.Snapshot) iter.Seq2[rowrun.Edit, error] {
+	return func(yield func(rowrun.Edit, error) bool) {
+		for row, err := range p.sorter.Rows() {
+			if err == nil && row.Deleted {
 				var present bool
-				present, err = rowExists(ctx, snap, row.key)
+				present, err = rowExists(ctx, snap, row.Key)
 				if err == nil && !present {
 					continue
 				}
@@ -370,7 +376,7 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 		chunk.Put(key, value)
 		return chunk.err
 	}
-	readEdit, stop := iter.Pull2(p.rows())
+	readEdit, stop := iter.Pull2(p.sorter.Rows())
 	defer stop()
 	change, changeErr, more := readEdit()
 	writeEditsBefore := func(key string) error {
@@ -378,11 +384,11 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 			if changeErr != nil {
 				return changeErr
 			}
-			if key != "" && change.key >= key {
+			if key != "" && change.Key >= key {
 				break
 			}
-			if !change.deleted {
-				if err := write([]byte(change.key), change.value); err != nil {
+			if !change.Deleted {
+				if err := write([]byte(change.Key), change.Value); err != nil {
 					return err
 				}
 			}
@@ -400,7 +406,7 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 			if err := writeEditsBefore(key); err != nil {
 				return err
 			}
-			if !more || change.key != key {
+			if !more || change.Key != key {
 				if err := write(entry.Key, entry.Value); err != nil {
 					return err
 				}

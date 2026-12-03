@@ -9,6 +9,7 @@ import (
 	coregraph "github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // optimizer post-processes the illuminated subgraph for a given seed.
@@ -68,7 +69,7 @@ func optimizerToConnect(err error) error {
 	if errors.Is(err, coregraph.ErrInvalidShortestPathCost) {
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	}
-	return ctxToConnect(err)
+	return rpcwire.ContextError(err)
 }
 
 // resolvePPRParams resolves the Personalized PageRank restart probability

@@ -9,6 +9,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -146,7 +147,7 @@ func replayGraphMutation(graph *graphcache.GraphCache[string, *pb.Vertex], e *gr
 		return err
 	}
 	if !graphMutationReplayProjectionMatches(e.Projection, replayed) {
-		return receiptWALUnionError("mixed graph projection drift")
+		return walwire.Invalidf("mixed graph projection drift")
 	}
 	tx.Commit()
 	return nil

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -77,7 +79,7 @@ func TestGenerationRowsEqualGraph(t *testing.T) {
 		if err := stage(gen, w, "staged service cut"); err != nil {
 			return err
 		}
-		watermark, err := familyPrefix(gen, vertexExpiryFamily)
+		watermark, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexExpiryFamily)
 		if err != nil {
 			return err
 		}
@@ -301,14 +303,14 @@ func TestGenerationRowsVerifyStagedGraphMetadata(t *testing.T) {
 		remove bool
 	}{
 		{name: "ready"},
-		{name: "missing incoming", family: incomingEdgeFamily, remove: true},
-		{name: "missing order", family: sourceOrderFamily, remove: true},
-		{name: "missing topology", family: topologyFamily, remove: true},
-		{name: "corrupt incoming", family: incomingEdgeFamily, value: []byte{1}},
-		{name: "corrupt order", family: sourceOrderFamily, value: []byte{1}},
-		{name: "corrupt topology", family: topologyFamily, value: []byte{1}},
-		{name: "corrupt watermark", family: vertexExpiryFamily, value: []byte{1}},
-		{name: "extra watermark", family: vertexExpiryFamily, suffix: true},
+		{name: "missing incoming", family: rowcodec.IncomingEdgeFamily, remove: true},
+		{name: "missing order", family: rowcodec.SourceOrderFamily, remove: true},
+		{name: "missing topology", family: rowcodec.TopologyFamily, remove: true},
+		{name: "corrupt incoming", family: rowcodec.IncomingEdgeFamily, value: []byte{1}},
+		{name: "corrupt order", family: rowcodec.SourceOrderFamily, value: []byte{1}},
+		{name: "corrupt topology", family: rowcodec.TopologyFamily, value: []byte{1}},
+		{name: "corrupt watermark", family: rowcodec.VertexExpiryFamily, value: []byte{1}},
+		{name: "extra watermark", family: rowcodec.VertexExpiryFamily, suffix: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g, err := db.BeginGeneration()
@@ -317,19 +319,19 @@ func TestGenerationRowsVerifyStagedGraphMetadata(t *testing.T) {
 			}
 			defer g.Abort()
 			if err := g.Apply(func(id uint64, w Writer) error {
-				for _, f := range []byte{incomingEdgeFamily, sourceOrderFamily, topologyFamily} {
-					key, err := familyPrefix(id, f)
+				for _, f := range []byte{rowcodec.IncomingEdgeFamily, rowcodec.SourceOrderFamily, rowcodec.TopologyFamily} {
+					key, err := rowcodec.FamilyPrefix(id, f)
 					if err != nil {
 						return err
 					}
 					var value []byte
-					if f == topologyFamily {
-						value = encodeTopologyCounts(0, 0)
+					if f == rowcodec.TopologyFamily {
+						value = topology.EncodeCounts(0, 0)
 					}
 					w.Put(key, value)
 				}
 				if tc.family != 0 {
-					key, err := familyPrefix(id, tc.family)
+					key, err := rowcodec.FamilyPrefix(id, tc.family)
 					if err != nil {
 						return err
 					}
@@ -417,15 +419,15 @@ func TestGenerationComparisonRequiresBothExactSourceInsertionRows(t *testing.T) 
 				if err := rows.ReplaceSource(w, gen, key, last, nil, &b); err != nil {
 					return err
 				}
-				tuple, err := rows.sourceTuple(gen, sourceFamily, key, first)
+				tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, key, first)
 				if err != nil {
 					return err
 				}
-				primary, err := sourceTupleCodec.Encode(tuple)
+				primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
 				if err != nil {
 					return err
 				}
-				order, err := tuple.orderKey(a.HLC)
+				order, err := tuple.OrderKey(a.HLC)
 				if err != nil {
 					return err
 				}
@@ -442,7 +444,7 @@ func TestGenerationComparisonRequiresBothExactSourceInsertionRows(t *testing.T) 
 					w.Delete(order)
 					wrong := a.HLC
 					wrong.Logical++
-					order, err = tuple.orderKey(wrong)
+					order, err = tuple.OrderKey(wrong)
 					if err != nil {
 						return err
 					}

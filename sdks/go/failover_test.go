@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/sdks/go/internal/contribid"
+	"github.com/anaregdesign/lantern/sdks/go/internal/replay"
 )
 
 func TestFailoverSearchPageCursorIsEndpointSticky(t *testing.T) {
@@ -501,7 +502,7 @@ func TestFailover_ResultBearingWritesNeverReplay(t *testing.T) {
 	for _, tc := range cases {
 		for _, policy := range []struct {
 			name  string
-			retry *RetryPolicy
+			retry *replay.Policy
 		}{
 			{"zero config", nil},
 			{"WithRetry", testRetryPolicy(3)},

@@ -31,3 +31,14 @@ func ContribIDFromBytes(b []byte) ContribID {
 	copy(c[:], b)
 	return c
 }
+
+// Bytes returns the wire encoding of a ContribID. A zero ContribID
+// (the local-only / non-replicated sentinel) is encoded as a nil slice so
+// receivers can recognise it explicitly and skip dedup.
+func (c ContribID) Bytes() []byte {
+	var zero ContribID
+	if c == zero {
+		return nil
+	}
+	return append([]byte(nil), c[:]...)
+}

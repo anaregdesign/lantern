@@ -44,6 +44,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/sdks/go/internal/contribid"
+	"github.com/anaregdesign/lantern/sdks/go/internal/replay"
 )
 
 // Failover is a fixed-membership, sticky-current failover client over a
@@ -69,7 +70,7 @@ type Failover struct {
 	// budget (#849). Only replay-eligible calls use it. The endpoints' own
 	// per-node unary retry is neutralised (clearNodeRetry) so the loop runs
 	// exactly once, here.
-	retry *RetryPolicy
+	retry *replay.Policy
 	// contribIDs is the single failover-level ContribID generator. Non-nil
 	// only when WithIdempotentAdds is set. Minting once per logical Add
 	// call preserves contribution identity without making an ambiguous
@@ -248,7 +249,7 @@ func (f *Failover) call(ctx context.Context, method string, fn func(failoverNode
 	if f.retry == nil {
 		return f.try(fn)
 	}
-	return f.retry.run(ctx, func() error { return f.try(fn) })
+	return f.retry.Run(ctx, func() error { return f.try(fn) })
 }
 
 // callCurrent retries only the currently selected endpoint. Search-session
@@ -264,7 +265,7 @@ func (f *Failover) callNode(ctx context.Context, idx int, method string, fn func
 	if f.retry == nil || !retryableMethod(method) {
 		return run()
 	}
-	return f.retry.run(ctx, run)
+	return f.retry.Run(ctx, run)
 }
 
 // PutVertex resolves ttl once, then forwards the same absolute expiration to

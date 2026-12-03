@@ -1,14 +1,24 @@
 # GraphStore
 
 GraphStore owns the durable ordered representation of Vertices, Edges,
-contributions, and service records. `db.go` exposes the database and
-reader boundaries. Row code owns key and value encoding. Generation,
-Snapshot, and large-update code build and publish bounded storage changes
-through those boundaries.
+contributions, and service records. `DB` in `db.go` owns transactions and
+pinned read views. `Generation` in `generation.go` owns isolated staging and
+publication. `Rows` in `rows.go` binds the caller's typed key and value codecs
+to ordered row lookups, scans, and edits.
 
-The package uses Tarp for storage, [Cache](../cache/) for the TTL rule,
-[Graph](../graph/) for Edge summaries, and [HLC](../hlc/) for causal
-timestamps. Linux staging uses `golang.org/x/sys/unix`.
-[GraphCache](../graphcache/) coordinates mutations and residency above
-these APIs. Server storage, backup, and replication compose GraphStore
-with GraphCache.
+- The row codec defines the physical key, timestamp, expiration, and ordered
+  Source fields. The typed row APIs supply the logical keys and values.
+  [Row codec](internal/rowcodec/)
+- Oversized atomic updates consume rewindable, coalesced row runs.
+  GraphStore holds the write gate through staging and publication and
+  owns the outcome of each commit. [Row runs](internal/rowrun/)
+- The durable topology projection derives structural counts from the
+  primary and incoming Edge rows on one pinned cut.
+  [Stored topology](internal/topology/)
+
+GraphStore uses Tarp, the shared TTL rule from Cache, logical Edge identities
+and folds from Graph, and causal timestamps from HLC. GraphCache orchestrates
+live mutation admission and residency above the durable APIs. Server storage,
+backup, and replication consume pinned views through these APIs.
+[Cache](../cache/) [Graph](../graph/) [HLC](../hlc/)
+[GraphCache](../graphcache/) [Graph package boundaries](../README.md#graph-package-boundaries)

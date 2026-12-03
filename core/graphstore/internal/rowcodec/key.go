@@ -1,0 +1,111 @@
+package rowcodec
+
+import (
+	"encoding/binary"
+	"fmt"
+	"strings"
+
+	"github.com/anaregdesign/tarp"
+)
+
+// The domain, uint64 generation, family byte, and ordered field encodings
+// form the on-disk graph schema. Independent record families can use different
+// tuple shapes in the same Tarp DB.
+const GraphDomain byte = 'G'
+
+const (
+	VertexFamily         byte = 1
+	EdgeFamily           byte = 2
+	SourceFamily         byte = 3
+	VertexMetadataFamily byte = 9
+	IncomingEdgeFamily   byte = 10
+	TopologyFamily       byte = 11
+	SourceOrderFamily    byte = 12
+	VertexExpiryFamily   byte = 13
+)
+
+type Header struct {
+	Domain     byte
+	Generation uint64
+	Family     byte
+}
+
+type VertexTuple struct {
+	Header Header
+	Key    string
+}
+
+type EdgeTuple struct {
+	Header     Header
+	Tail, Head string
+}
+
+type SourceTuple struct {
+	Edge     EdgeTuple
+	Kind     byte
+	Identity [24]byte
+}
+
+const (
+	ResetSource byte = iota
+	LocalSource
+	ExplicitSource
+)
+
+var (
+	HeaderCodec      = orderedTuple[Header]()
+	VertexTupleCodec = orderedTuple[VertexTuple]()
+	EdgeTupleCodec   = orderedTuple[EdgeTuple]()
+	SourceTupleCodec = orderedTuple[SourceTuple]()
+)
+
+func orderedTuple[K any]() tarp.Codec[K] {
+	codec, err := tarp.NewOrderedCodec[K]()
+	if err != nil {
+		panic(err) // All callers construct fixed package-owned schemas.
+	}
+	return codec
+}
+
+func NewHeader(generation uint64, family byte) (Header, error) {
+	if generation == 0 {
+		return Header{}, fmt.Errorf("%w: generation zero", ErrInvalidRow)
+	}
+	return Header{GraphDomain, generation, family}, nil
+}
+
+func FamilyPrefix(generation uint64, family byte) ([]byte, error) {
+	h, err := NewHeader(generation, family)
+	if err != nil {
+		return nil, err
+	}
+	return HeaderCodec.Encode(h)
+}
+
+// EncodeEdgeKey emits the fixed graph row tuple without reflection. Its
+// bytes must match NewOrderedCodec[EdgeTuple] (the persisted decoder).
+func EncodeEdgeKey(tuple EdgeTuple) []byte {
+	out := AppendHeader(make([]byte, 0, 14+len(tuple.Tail)+len(tuple.Head)), tuple.Header)
+	out = AppendKeyString(out, tuple.Tail)
+	return AppendKeyString(out, tuple.Head)
+}
+
+func AppendHeader(dst []byte, header Header) []byte {
+	dst = append(dst, header.Domain)
+	dst = binary.BigEndian.AppendUint64(dst, header.Generation)
+	return append(dst, header.Family)
+}
+
+// Match tarp.OrderedStringCodec, including byte keys with embedded NUL.
+func AppendKeyString(dst []byte, key string) []byte {
+	for {
+		at := strings.IndexByte(key, 0)
+		if at < 0 {
+			dst = append(dst, key...)
+			return append(dst, 0, 0)
+		}
+		dst = append(dst, key[:at]...)
+		dst = append(dst, 0, 0xff)
+		key = key[at+1:]
+	}
+}

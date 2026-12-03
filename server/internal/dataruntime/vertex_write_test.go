@@ -3962,7 +3962,7 @@ func TestSparseOwnedPeerBarrierRepairsAcrossEarlierFinitePut(t *testing.T) {
 			earlier, terminal, blocked, blockedDelete := hlc.NodeID{7}, hlc.NodeID{8}, hlc.NodeID{9}, hlc.NodeID{10}
 			seen := rt.clock.Now()
 			stamp := func(id hlc.NodeID) *pb.HLCTimestamp {
-				return hlcToProto(hlc.Timestamp{WallNs: seen.WallNs, Logical: seen.Logical + 1, NodeID: id})
+				return prototime.EncodeHLC(hlc.Timestamp{WallNs: seen.WallNs, Logical: seen.Logical + 1, NodeID: id})
 			}
 			pendingValue := vertex("accepted earlier Put", at.Add(2*time.Hour))
 			put := &pb.Mutation{Origin: earlier[:], Seq: 1, Hlc: stamp(earlier), Op: &pb.MutationOp{
@@ -4207,7 +4207,7 @@ func TestSparseReceiptRuntimePublishesReceiptlessPeerVertexEffects(t *testing.T)
 			}
 			putStamp := rt.clock.Now()
 			putStamp.NodeID = origin
-			put := &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: hlcToProto(putStamp), Op: &pb.MutationOp{
+			put := &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: prototime.EncodeHLC(putStamp), Op: &pb.MutationOp{
 				Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: []*pb.ReplicatedPutVertex{
 					{Outcome: &pb.ReplicatedPutVertex_Live{Live: vertex(live, "peer")}},
 					{Outcome: &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: terminal}}},
@@ -4218,7 +4218,7 @@ func TestSparseReceiptRuntimePublishesReceiptlessPeerVertexEffects(t *testing.T)
 			read(terminal, "")
 			deleteStamp := rt.clock.Now()
 			deleteStamp.NodeID = origin
-			del := &pb.Mutation{Origin: origin[:], Seq: 2, Hlc: hlcToProto(deleteStamp), Op: &pb.MutationOp{
+			del := &pb.Mutation{Origin: origin[:], Seq: 2, Hlc: prototime.EncodeHLC(deleteStamp), Op: &pb.MutationOp{
 				Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{live, live}}},
 			}}
 			if profile.ttl != 0 {

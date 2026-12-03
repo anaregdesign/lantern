@@ -7,12 +7,13 @@ import (
 	"fmt"
 	"time"
 
+	coregraph "github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/edgeweight"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 
 	"connectrpc.com/connect"
 )
@@ -54,7 +55,7 @@ func (s *Executor) ApplyMutation(ctx context.Context, m *pb.Mutation) (applyErr 
 	observation := s.beginPublicationApply()
 	defer func() { observation.finish(applyErr) }()
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	if m == nil || (m.GetSeq() == 0 && len(m.GetOrigin()) == 0 && m.GetHlc() == nil && m.GetOp() == nil) {
 		observation.outcome = "ignored"
@@ -182,7 +183,7 @@ func validateMutationEdgeSourceWeights(op *pb.MutationOp) error {
 	case *pb.MutationOp_ReplicatedPutEdges:
 		if entry != nil {
 			for i, result := range entry.ReplicatedPutEdges.GetEntries() {
-				if live := result.GetLive(); live != nil && !edgeweight.IsFiniteSource(live.GetWeight()) {
+				if live := result.GetLive(); live != nil && !coregraph.IsFiniteEdgeSourceWeight(live.GetWeight()) {
 					return fmt.Errorf("ReplicatedPutEdges entry %d has a non-finite source weight", i)
 				}
 			}
@@ -190,14 +191,14 @@ func validateMutationEdgeSourceWeights(op *pb.MutationOp) error {
 	case *pb.MutationOp_ReplicatedReceiptEdgeAdd:
 		if entry != nil {
 			for i, item := range entry.ReplicatedReceiptEdgeAdd.GetItems() {
-				if original := item.GetOriginal(); original != nil && !edgeweight.IsFiniteSource(original.GetWeight()) {
+				if original := item.GetOriginal(); original != nil && !coregraph.IsFiniteEdgeSourceWeight(original.GetWeight()) {
 					return fmt.Errorf("ReplicatedReceiptEdgeAdd item %d has a non-finite source weight", i)
 				}
 			}
 		}
 	}
 	for i, edge := range edges {
-		if edge != nil && !edgeweight.IsFiniteSource(edge.GetWeight()) {
+		if edge != nil && !coregraph.IsFiniteEdgeSourceWeight(edge.GetWeight()) {
 			return fmt.Errorf("edge %d has a non-finite source weight", i)
 		}
 	}
@@ -578,33 +579,6 @@ func hlcFromProto(p *pb.HLCTimestamp) hlc.Timestamp {
 		Logical: p.GetLogical(),
 		NodeID:  nid,
 	}
-}
-
-// hlcToProto is the inverse of hlcFromProto and is used by the snapshot
-// path (#184) to stamp the cutoff HLC and per-entry HLCs onto the wire.
-// A zero in-process Timestamp returns nil so wire payloads stay compact
-// for entries with no recorded HLC (local-only writes).
-func hlcToProto(ts hlc.Timestamp) *pb.HLCTimestamp {
-	var zero hlc.Timestamp
-	if ts == zero {
-		return nil
-	}
-	return &pb.HLCTimestamp{
-		WallNs:  ts.WallNs,
-		Logical: ts.Logical,
-		NodeId:  append([]byte(nil), ts.NodeID[:]...),
-	}
-}
-
-// contribIDBytes returns the wire encoding of a ContribID. A zero ContribID
-// (the local-only / non-replicated sentinel) is encoded as a nil slice so
-// receivers can recognise it explicitly and skip dedup.
-func contribIDBytes(c graphcache.ContribID) []byte {
-	var zero graphcache.ContribID
-	if c == zero {
-		return nil
-	}
-	return append([]byte(nil), c[:]...)
 }
 
 // contribIDFor builds the dedup identifier for an additive contribution.

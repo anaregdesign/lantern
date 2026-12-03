@@ -20,6 +20,11 @@ peer-consumption and transfer interfaces.
   [Graph storage](../graphstorage/README.md)
 - Search supplies the query engine with an admitted, publication-aware reader.
   Receipt Snapshot orchestration owns capture metadata, origin and ledger
-  checks, and source lifetime. It passes graph frames and sealed source
-  iterators to the private graph validator.
-  [Query](../query/README.md) [Receipt Snapshot validation](internal/receiptsnapshot/README.md)
+  checks, and source lifetime. Snapshot readers project detached and pinned
+  graph cuts, and the private validator checks detached or sealed graph inputs.
+  [Query](../query/README.md) [Snapshot graph](internal/snapshotgraph/README.md)
+  [Receipt Snapshot validation](internal/receiptsnapshot/README.md)
+- Relay coordination selects typed operations, validates accepted-effect
+  evidence and binds sequence and HLC to the committed record. The relay wire
+  package frames the bytes and checks graph schema and Protobuf sidecars.
+  [Relay wire format](internal/walwire/README.md)

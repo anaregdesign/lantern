@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -46,7 +47,7 @@ func (r *Rows[K, V]) CompareGraphSourceAppendsAndResets(
 	if !snapshotResetCutsMatch(active, staged) {
 		return nil, nil, false, ctx.Err()
 	}
-	stagedRecords, activeRecords := staged.domainRecords(ctx, graphDomain), active.domainRecords(ctx, graphDomain)
+	stagedRecords, activeRecords := staged.domainRecords(ctx, rowcodec.GraphDomain), active.domainRecords(ctx, rowcodec.GraphDomain)
 	counts, matched, candidate, err := r.compareSnapshotResetCandidate(ctx, stagedRecords, activeRecords, staged.generation, at)
 	if err != nil || matched || !candidate {
 		return counts, nil, matched, err
@@ -128,7 +129,7 @@ func (r *Rows[K, V]) compareSnapshotEdgeResetRecords(
 func (r *Rows[K, V]) changedSnapshotResetKey(next, previous tarp.Entry) (EdgeKey[K], bool) {
 	var zero EdgeKey[K]
 	const familyOffset = 1 + 8
-	if len(next.Key) <= familyOffset || next.Key[familyOffset] != edgeFamily {
+	if len(next.Key) <= familyOffset || next.Key[familyOffset] != rowcodec.EdgeFamily {
 		return zero, false
 	}
 	after, err := decodeEdge(next.Value)
@@ -139,7 +140,7 @@ func (r *Rows[K, V]) changedSnapshotResetKey(next, previous tarp.Entry) (EdgeKey
 	if err != nil || before.LastOrdinal != 0 || before.HLC == (hlc.Timestamp{}) || !before.HLC.Less(after.HLC) {
 		return zero, false
 	}
-	tuple, err := edgeTupleCodec.Decode(next.Key)
+	tuple, err := rowcodec.EdgeTupleCodec.Decode(next.Key)
 	if err != nil {
 		return zero, false
 	}
@@ -190,8 +191,8 @@ func (r *Rows[K, V]) CompareSnapshotEdgeReset(
 	oldRows.expectSources(oldExpected)
 	newRows.expectSources(newExpected)
 	equal, err := compareGraphRecords(ctx,
-		withoutSnapshotEdgeRecords(staged.domainRecords(ctx, graphDomain), newExpected),
-		withoutSnapshotEdgeRecords(active.domainRecords(ctx, graphDomain), oldExpected), nil, nil)
+		withoutSnapshotEdgeRecords(staged.domainRecords(ctx, rowcodec.GraphDomain), newExpected),
+		withoutSnapshotEdgeRecords(active.domainRecords(ctx, rowcodec.GraphDomain), oldExpected), nil, nil)
 	return previous, equal && len(oldExpected) == 0 && len(newExpected) == 0, err
 }
 
@@ -257,19 +258,19 @@ func (r snapshotResetRecords) expectSources(expected map[string][]byte) {
 }
 
 func (r *Rows[K, V]) snapshotResetRecords(generation uint64, key EdgeKey[K], source Source) (snapshotResetRecords, error) {
-	header, err := r.edgeKey(generation, edgeFamily, key)
+	header, err := r.edgeKey(generation, rowcodec.EdgeFamily, key)
 	if err != nil {
 		return snapshotResetRecords{}, err
 	}
-	tuple, err := r.sourceTuple(generation, sourceFamily, key, SourceID{})
+	tuple, err := r.sourceTuple(generation, rowcodec.SourceFamily, key, SourceID{})
 	if err != nil {
 		return snapshotResetRecords{}, err
 	}
-	primary, err := sourceTupleCodec.Encode(tuple)
+	primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
 	if err != nil {
 		return snapshotResetRecords{}, err
 	}
-	order, err := tuple.orderKey(source.HLC)
+	order, err := tuple.OrderKey(source.HLC)
 	if err != nil {
 		return snapshotResetRecords{}, err
 	}

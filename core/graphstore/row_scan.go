@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -48,14 +49,14 @@ func scanOptions(reverse bool) []tarp.ScanOption {
 func (r *Rows[K, V]) Vertices(ctx context.Context, snap *tarp.Snapshot, gen uint64, prefix string, after *K, reverse bool) iter.Seq2[VertexEntry[K, V], error] {
 	return func(yield func(VertexEntry[K, V], error) bool) {
 		var zero VertexEntry[K, V]
-		p, err := familyPrefix(gen, vertexFamily)
+		p, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexFamily)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
 		bounds := prefixBounds(append(p, tarp.EncodeOrderedStringPrefix(prefix)...))
 		if after != nil {
-			cursor, err := r.vertexKey(gen, vertexFamily, *after)
+			cursor, err := r.vertexKey(gen, rowcodec.VertexFamily, *after)
 			if err != nil {
 				yield(zero, err)
 				return
@@ -84,7 +85,7 @@ func (r *Rows[K, V]) Vertices(ctx context.Context, snap *tarp.Snapshot, gen uint
 	}
 }
 
-func (r *Rows[K, V]) decodeEdgeKey(k edgeTuple) (EdgeKey[K], error) {
+func (r *Rows[K, V]) decodeEdgeKey(k rowcodec.EdgeTuple) (EdgeKey[K], error) {
 	tail, err := r.decodeKey(k.Tail)
 	if err != nil {
 		return EdgeKey[K]{}, err
@@ -100,7 +101,7 @@ func (r *Rows[K, V]) yieldEdges(ctx context.Context, snap *tarp.Snapshot, bounds
 			yield(zero, err)
 			return false
 		}
-		k, err := edgeTupleCodec.Decode(row.Key)
+		k, err := rowcodec.EdgeTupleCodec.Decode(row.Key)
 		if err != nil {
 			yield(zero, fmt.Errorf("%w: decode edge key: %w", ErrInvalidRow, err))
 			return false
@@ -128,14 +129,14 @@ func (r *Rows[K, V]) yieldEdges(ctx context.Context, snap *tarp.Snapshot, bounds
 func (r *Rows[K, V]) Edges(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix, headPrefix string, after *EdgeKey[K], reverse bool) iter.Seq2[EdgeEntry[K], error] {
 	return func(yield func(EdgeEntry[K], error) bool) {
 		var zero EdgeEntry[K]
-		p, err := familyPrefix(gen, edgeFamily)
+		p, err := rowcodec.FamilyPrefix(gen, rowcodec.EdgeFamily)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
 		bounds := prefixBounds(append(p, tarp.EncodeOrderedStringPrefix(tailPrefix)...))
 		if after != nil {
-			cursor, err := r.edgeKey(gen, edgeFamily, *after)
+			cursor, err := r.edgeKey(gen, rowcodec.EdgeFamily, *after)
 			if err != nil {
 				yield(zero, err)
 				return
@@ -161,12 +162,12 @@ func (r *Rows[K, V]) Edges(ctx context.Context, snap *tarp.Snapshot, gen uint64,
 			if first == nil {
 				return
 			}
-			k, err := edgeTupleCodec.Decode(first)
+			k, err := rowcodec.EdgeTupleCodec.Decode(first)
 			if err != nil {
 				yield(zero, fmt.Errorf("%w: decode edge key: %w", ErrInvalidRow, err))
 				return
 			}
-			tail, err := vertexTupleCodec.Encode(vertexTuple{k.Header, k.Tail})
+			tail, err := rowcodec.VertexTupleCodec.Encode(rowcodec.VertexTuple{Header: k.Header, Key: k.Tail})
 			if err != nil {
 				yield(zero, err)
 				return
@@ -186,11 +187,11 @@ func (r *Rows[K, V]) Edges(ctx context.Context, snap *tarp.Snapshot, gen uint64,
 }
 
 func (r *Rows[K, V]) sourceBounds(gen uint64, k EdgeKey[K]) (scanBounds, error) {
-	tuple, err := r.edgeTuple(gen, sourceFamily, k)
+	tuple, err := r.edgeTuple(gen, rowcodec.SourceFamily, k)
 	if err != nil {
 		return scanBounds{}, err
 	}
-	p, err := edgeTupleCodec.Encode(tuple)
+	p, err := rowcodec.EdgeTupleCodec.Encode(tuple)
 	return prefixBounds(p), err
 }
 

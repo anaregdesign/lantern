@@ -16,6 +16,8 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // ReceiptWholeStateCapture is only a detached, healthy in-process publication
@@ -104,7 +106,7 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 	atCut func(uint64, map[string]uint64, <-chan struct{}) error,
 ) (ReceiptWholeStateCapture, error) {
 	if err := ctx.Err(); err != nil {
-		return ReceiptWholeStateCapture{}, ctxToConnect(err)
+		return ReceiptWholeStateCapture{}, rpcwire.ContextError(err)
 	}
 	if c == nil || c.owner == nil || c.owner.service == nil || c.owner.cache == nil || c.owner.store == nil || c.owner.retired == nil {
 		return ReceiptWholeStateCapture{}, errors.New("receipt whole-state capture requires a staged service, Store, and retired catalog")
@@ -125,13 +127,13 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt whole-state capture: Store policy mismatch: %w", mutationreceipt.ErrInvalidSnapshot)
 	}
 
-	image := replicationSnapshotCut{namespaceFormat: s.namespaceFormat}
+	image := snapshotgraph.DetachedCut{NamespaceFormat: s.namespaceFormat}
 	var receipts mutationreceipt.Snapshot
 	var retired mutationreceipt.RetiredCatalogSnapshot
 	var origins []OriginState
 	err = s.withExclusiveCommittedView(func() error {
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		if cache.OmitsPermanentIsolatedVertices() {
 			return errors.New("sparse graph requires the native Tarp Snapshot")
@@ -158,7 +160,7 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 			}
 		}
 		origins = s.OriginStates()
-		image.cutoffPerOrigin = make(map[string]uint64, len(origins))
+		image.CutoffPerOrigin = make(map[string]uint64, len(origins))
 		var previous hlc.NodeID
 		for i, origin := range origins {
 			if origin.Origin == (hlc.NodeID{}) || origin.LastSeq == 0 ||
@@ -167,9 +169,9 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 				return errors.New("receipt whole-state capture has an invalid origin cutoff")
 			}
 			previous = origin.Origin
-			image.cutoffPerOrigin[hex.EncodeToString(origin.Origin[:])] = origin.LastSeq
+			image.CutoffPerOrigin[hex.EncodeToString(origin.Origin[:])] = origin.LastSeq
 		}
-		image.cutoffLocalSeq, _ = s.log.LastSeq()
+		image.CutoffLocalSeq, _ = s.log.LastSeq()
 		if receipts.ClockHighWaterMillis < 0 ||
 			receipts.ClockHighWaterMillis > math.MaxInt64/int64(time.Millisecond) {
 			return errors.New("receipt whole-state capture clock high-water exceeds the HLC wall range")
@@ -180,17 +182,17 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 		}); err != nil {
 			return fmt.Errorf("restore receipt clock high-water into HLC: %w", err)
 		}
-		image.cutoffHLC = s.clock.Now()
-		if image.cutoffHLC.WallNs <= 0 || image.cutoffHLC.NodeID == (hlc.NodeID{}) {
+		image.CutoffHLC = s.clock.Now()
+		if image.CutoffHLC.WallNs <= 0 || image.CutoffHLC.NodeID == (hlc.NodeID{}) {
 			return errors.New("receipt whole-state capture has an invalid HLC frontier")
 		}
-		image.barriers, image.tombstones, image.graph = graph.Barriers, graph.Tombstones, graph.Graph
+		image.Barriers, image.Tombstones, image.Graph = graph.Barriers, graph.Tombstones, graph.Graph
 
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		if atCut != nil {
-			return atCut(image.cutoffLocalSeq, maps.Clone(image.cutoffPerOrigin), s.publicationFaultCh)
+			return atCut(image.CutoffLocalSeq, maps.Clone(image.CutoffPerOrigin), s.publicationFaultCh)
 		}
 		return nil
 	})
@@ -200,7 +202,7 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 	if !policy.ClockHighWater.IsZero() && policy.ClockHighWater.UnixMilli() > receipts.ClockHighWaterMillis {
 		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt whole-state capture: policy high-water exceeds Store: %w", mutationreceipt.ErrInvalidSnapshot)
 	}
-	if receipts.ClockHighWaterMillis > image.cutoffHLC.WallNs/int64(time.Millisecond) {
+	if receipts.ClockHighWaterMillis > image.CutoffHLC.WallNs/int64(time.Millisecond) {
 		return ReceiptWholeStateCapture{}, fmt.Errorf(
 			"receipt whole-state capture: Store clock high-water exceeds graph cutoff: %w",
 			mutationreceipt.ErrInvalidSnapshot,
@@ -211,11 +213,11 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt whole-state capture: invalid Store policy or snapshot: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return ReceiptWholeStateCapture{}, ctxToConnect(err)
+		return ReceiptWholeStateCapture{}, rpcwire.ContextError(err)
 	}
 
 	collector := &receiptSnapshotFrameCollector{}
-	if err := sendSnapshotFrames(ctx, image, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, collector); err != nil {
+	if err := snapshotgraph.SendDetached(ctx, image, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, collector.Send); err != nil {
 		return ReceiptWholeStateCapture{}, err
 	}
 	wholeState := ReceiptWholeStateCapture{

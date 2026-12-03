@@ -19,6 +19,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -2303,8 +2304,8 @@ func TestContribIDForGoldenVectors(t *testing.T) {
 		if got != wantID {
 			t.Fatalf("contribIDFor(origin, %#x, %#x):\n  got  %x\n  want %x", tc.seq, tc.idx, got[:], wantID[:])
 		}
-		if wire := contribIDBytes(got); !bytes.Equal(wire, wantID[:]) {
-			t.Fatalf("contribIDBytes(%x): got %x, want %x", got[:], wire, wantID[:])
+		if wire := got.Bytes(); !bytes.Equal(wire, wantID[:]) {
+			t.Fatalf("ContribID.Bytes(%x): got %x, want %x", got[:], wire, wantID[:])
 		}
 	}
 }
@@ -2400,7 +2401,7 @@ func TestApplyMutationEdgeOnlyHistoryBeforeEndpoints(t *testing.T) {
 	ts := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: origin}
 	send := func(seq uint64, op *pb.MutationOp) {
 		t.Helper()
-		m := &pb.Mutation{Seq: seq, Origin: origin[:], Hlc: hlcToProto(ts), Op: op}
+		m := &pb.Mutation{Seq: seq, Origin: origin[:], Hlc: prototime.EncodeHLC(ts), Op: op}
 		if err := svc.ApplyMutation(t.Context(), m); err != nil {
 			t.Fatal(err)
 		}

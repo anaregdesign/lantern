@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 )
 
 func addEffectMutation(op *pb.MutationOp) *pb.Mutation {
@@ -71,7 +72,7 @@ func TestGraphAddEffectWALRoundTripPreservesReceiverDecision(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if raw[8] != receiptWALUnionGraphAddEffect {
+			if raw[8] != walwire.KindGraphAddEffect {
 				t.Fatalf("union kind = %d", raw[8])
 			}
 			decoded, err := decodeReceiptWALUnion(raw)
@@ -90,7 +91,7 @@ func TestGraphAddEffectWALRoundTripPreservesReceiverDecision(t *testing.T) {
 			}
 			badHLC := addEffectHLC(got.GraphMutation())
 			badHLC.WallNs++
-			if err := validateReceiptWALUnionEntry(mutationlog.Entry{Seq: 9, HLC: badHLC, Op: got}); !errors.Is(err, errReceiptWALUnion) {
+			if err := validateReceiptWALUnionEntry(mutationlog.Entry{Seq: 9, HLC: badHLC, Op: got}); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("mismatched FileWAL HLC accepted: %v", err)
 			}
 		})
@@ -174,10 +175,10 @@ func TestGraphAddEffectWALRejectsMalformedEvidence(t *testing.T) {
 	m := addEffectMutation(&pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
 		Edges: []*pb.Edge{nil, {Tail: "tail", Head: "head"}, {Tail: "other", Head: "head"}},
 	}}})
-	if _, err := newGraphAddEffectEnvelope(m, graphcache.EdgeAddOutcomes{{Accepted: true}}); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := newGraphAddEffectEnvelope(m, graphcache.EdgeAddOutcomes{{Accepted: true}}); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("outcome count drift accepted: %v", err)
 	}
-	if _, err := newGraphAddEffectEnvelope(addEffectMutation(&pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{}}}), nil); !errors.Is(err, errReceiptWALUnion) {
+	if _, err := newGraphAddEffectEnvelope(addEffectMutation(&pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{}}}), nil); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("non-Add arm accepted: %v", err)
 	}
 	e, err := newGraphAddEffectEnvelope(m, graphcache.EdgeAddOutcomes{{Accepted: true}, {Accepted: false}})
@@ -187,7 +188,7 @@ func TestGraphAddEffectWALRejectsMalformedEvidence(t *testing.T) {
 	for _, bad := range [][]uint32{{0}, {3}, {1, 1}, {2, 1}} {
 		copyOf := *e
 		copyOf.AcceptedIndexes = bad
-		if _, err := encodeReceiptWALUnion(&copyOf); !errors.Is(err, errReceiptWALUnion) {
+		if _, err := encodeReceiptWALUnion(&copyOf); !errors.Is(err, walwire.ErrInvalidRecord) {
 			t.Fatalf("invalid index set %v accepted: %v", bad, err)
 		}
 	}
@@ -196,21 +197,21 @@ func TestGraphAddEffectWALRejectsMalformedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mutate := range []func([]byte){
-		func(b []byte) { b[receiptWALUnionHeaderSize+4]++ },       // inner version
-		func(b []byte) { b[receiptWALUnionHeaderSize+5] = 1 },     // reserved
-		func(b []byte) { b[receiptWALUnionHeaderSize+8] = 0xff },  // graph length
-		func(b []byte) { b[receiptWALUnionHeaderSize+12] = 0xff }, // count
-		func(b []byte) { b[len(b)-4] = 0xff },                     // accepted index
+		func(b []byte) { b[walwire.RecordHeaderSize+4]++ },       // inner version
+		func(b []byte) { b[walwire.RecordHeaderSize+5] = 1 },     // reserved
+		func(b []byte) { b[walwire.RecordHeaderSize+8] = 0xff },  // graph length
+		func(b []byte) { b[walwire.RecordHeaderSize+12] = 0xff }, // count
+		func(b []byte) { b[len(b)-4] = 0xff },                    // accepted index
 	} {
 		corrupt := bytes.Clone(raw)
 		mutate(corrupt)
-		if _, err := decodeReceiptWALUnion(corrupt); !errors.Is(err, errReceiptWALUnion) {
+		if _, err := decodeReceiptWALUnion(corrupt); !errors.Is(err, walwire.ErrInvalidRecord) {
 			t.Fatalf("corrupt Add effect accepted: %v", err)
 		}
 	}
 	truncated := bytes.Clone(raw[:len(raw)-1])
-	binary.BigEndian.PutUint32(truncated[12:16], uint32(len(truncated)-receiptWALUnionHeaderSize))
-	if _, err := decodeReceiptWALUnion(truncated); !errors.Is(err, errReceiptWALUnion) {
+	binary.BigEndian.PutUint32(truncated[12:16], uint32(len(truncated)-walwire.RecordHeaderSize))
+	if _, err := decodeReceiptWALUnion(truncated); !errors.Is(err, walwire.ErrInvalidRecord) {
 		t.Fatalf("truncated Add effect accepted: %v", err)
 	}
 }

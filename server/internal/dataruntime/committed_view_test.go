@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 func publicationReadWaitBarrier(svc *Executor, category string) <-chan struct{} {
@@ -214,7 +215,7 @@ func TestPublicGraphCertificateCancellationKeepsBoundedCallbackOwnership(t *test
 				cancel()
 				err := svc.withPublicGraphReadRetry(ctx, func() error {
 					captures.Add(1)
-					return ctxToConnect(ctx.Err())
+					return rpcwire.ContextError(ctx.Err())
 				})
 				if connect.CodeOf(err) != connect.CodeCanceled || captures.Load() != 1 {
 					t.Fatalf("entry cancellation: captures=%d err=%v", captures.Load(), err)

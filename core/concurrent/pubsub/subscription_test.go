@@ -2,7 +2,6 @@ package pubsub
 
 import (
 	"context"
-	"github.com/anaregdesign/lantern/core/model/function"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -49,7 +48,7 @@ func TestSubscription_Subscribe(t *testing.T) {
 	sub := topic.NewSubscription("test", 1, time.Minute, time.Minute)
 	type args[T any] struct {
 		ctx      context.Context
-		consumer function.Consumer[*Message[int]]
+		consumer func(*Message[int])
 	}
 	type testCase[T any] struct {
 		name string
@@ -493,7 +492,7 @@ func TestSubscription_SubscribeIsSingleFlight(t *testing.T) {
 		mu          sync.Mutex
 		consumerHit = map[string]int{"primary": 0, "secondary": 0}
 	)
-	consumer := func(label string) function.Consumer[*Message[int]] {
+	consumer := func(label string) func(*Message[int]) {
 		return func(m *Message[int]) {
 			mu.Lock()
 			consumerHit[label]++

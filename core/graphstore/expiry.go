@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -20,7 +21,7 @@ const (
 // Visit Sources before Edge headers so finding any remaining Add in a bucket
 // needs just one keys-only seek. Permanent causal barriers have no deadline.
 var expiryFamilies = [...]byte{
-	vertexMetadataFamily, sourceFamily, edgeFamily,
+	rowcodec.VertexMetadataFamily, rowcodec.SourceFamily, rowcodec.EdgeFamily,
 	byte(VertexTombstone), byte(EdgeTombstone), byte(ContributionTombstone),
 }
 
@@ -59,13 +60,13 @@ func (p ExpiryPlan) Next() ExpiryCursor {
 	return p.next
 }
 func (p ExpiryPlan) ScannedEdges() int {
-	if p.family == edgeFamily {
+	if p.family == rowcodec.EdgeFamily {
 		return p.scanned
 	}
 	return 0
 }
 func (p ExpiryPlan) ScannedSources() int {
-	if p.family == sourceFamily {
+	if p.family == rowcodec.SourceFamily {
 		return p.scanned
 	}
 	return 0
@@ -166,7 +167,7 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 	cursor := &plan.next
 	family := expiryFamilies[cursor.family]
 	plan.family = family
-	prefix, err := familyPrefix(cursor.generation, family)
+	prefix, err := rowcodec.FamilyPrefix(cursor.generation, family)
 	if err != nil {
 		return err
 	}
@@ -205,13 +206,13 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 
 func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now time.Time, gen uint64, family byte, row tarp.Entry) (bool, error) {
 	switch family {
-	case vertexMetadataFamily:
+	case rowcodec.VertexMetadataFamily:
 		expiry, _, err := parseVertexProjection(row.Value)
 		return !cache.IsLiveAt(expiry, now), err
-	case sourceFamily:
+	case rowcodec.SourceFamily:
 		_, entry, err := decodeSourceRow(row)
 		return !cache.IsLiveAt(entry.Source.Expiration, now), err
-	case edgeFamily:
+	case rowcodec.EdgeFamily:
 		if _, err := decodeEdge(row.Value); err != nil {
 			return false, err
 		}
@@ -276,7 +277,7 @@ func (r *Rows[K, V]) ReclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 
 func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, b Writer, now time.Time, gen uint64, family byte, row tarp.Entry, reclaimedDeadline *time.Time, effects *ExpiryEffects[K]) error {
 	switch family {
-	case vertexMetadataFamily:
+	case rowcodec.VertexMetadataFamily:
 		expiry, ts, err := parseVertexProjection(row.Value)
 		if err != nil || cache.IsLiveAt(expiry, now) {
 			return err
@@ -297,7 +298,7 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 			BarrierBefore: before, BarrierAfter: after,
 		})
 		return r.DeleteVertex(b, gen, key)
-	case sourceFamily:
+	case rowcodec.SourceFamily:
 		tuple, entry, err := decodeSourceRow(row)
 		if err != nil || cache.IsLiveAt(entry.Source.Expiration, now) {
 			return err
@@ -308,7 +309,7 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 		}
 		effects.Sources = append(effects.Sources, SourceExpiry[K]{Key: key, Source: entry})
 		return replaceSource(b, tuple, &entry.Source, nil)
-	case edgeFamily:
+	case rowcodec.EdgeFamily:
 		return r.reclaimExpiredEdge(ctx, snap, b, gen, row, effects)
 	default:
 		kind := FloorKind(family)
@@ -386,7 +387,7 @@ func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot
 }
 
 func (r *Rows[K, V]) expiryEdgeKey(raw []byte) (EdgeKey[K], error) {
-	tuple, err := edgeTupleCodec.Decode(raw)
+	tuple, err := rowcodec.EdgeTupleCodec.Decode(raw)
 	if err != nil {
 		return EdgeKey[K]{}, err
 	}
@@ -419,7 +420,7 @@ func (r *Rows[K, V]) preserveExpiryBarrier(snap *tarp.Snapshot, b Writer, gen ui
 // Vertex. Derived views cannot resurrect reclaimed rows
 // when their wall clock steps back before this cut.
 func VertexExpiryWatermark(ctx context.Context, snap *tarp.Snapshot, generation uint64) (time.Time, error) {
-	key, err := familyPrefix(generation, vertexExpiryFamily)
+	key, err := rowcodec.FamilyPrefix(generation, rowcodec.VertexExpiryFamily)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -463,7 +464,7 @@ func StageVertexExpiryWatermark(ctx context.Context, snap *tarp.Snapshot, writer
 	if err != nil || !now.After(previous) {
 		return err
 	}
-	key, err := familyPrefix(generation, vertexExpiryFamily)
+	key, err := rowcodec.FamilyPrefix(generation, rowcodec.VertexExpiryFamily)
 	if err != nil {
 		return err
 	}

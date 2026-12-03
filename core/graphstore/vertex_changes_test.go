@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -57,7 +58,7 @@ func TestTrackVertexWritesComparesThePinnedPreimage(t *testing.T) {
 			return err
 		}
 		// An opaque stager can also hand the adapter a raw physical row.
-		key, err := rows.vertexKey(gen, vertexFamily, "raw")
+		key, err := rows.vertexKey(gen, rowcodec.VertexFamily, "raw")
 		if err != nil {
 			return err
 		}

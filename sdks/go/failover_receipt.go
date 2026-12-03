@@ -372,7 +372,7 @@ func (f *Failover) findReceiptNode(
 		}
 	}
 	if f.retry != nil {
-		if err := f.retry.run(ctx, find); err != nil {
+		if err := f.retry.Run(ctx, find); err != nil {
 			return 0, err
 		}
 	} else if err := find(); err != nil {

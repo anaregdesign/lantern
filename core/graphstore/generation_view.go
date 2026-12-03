@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -146,7 +148,7 @@ func (v GenerationRows) ServiceRecord(family byte) ([]byte, error) {
 // expiry watermarks and causal floors prevent replacement, even if no
 // Vertex or Edge is currently visible.
 func (v GenerationRows) EmptyGraph(ctx context.Context) (bool, error) {
-	prefix := binary.BigEndian.AppendUint64([]byte{graphDomain}, v.generation)
+	prefix := binary.BigEndian.AppendUint64([]byte{rowcodec.GraphDomain}, v.generation)
 	lower, upper := tarp.PrefixRange(prefix)
 	for key, err := range v.snapshot.KeysRange(ctx, lower, upper) {
 		if err != nil {
@@ -157,13 +159,13 @@ func (v GenerationRows) EmptyGraph(ctx context.Context) (bool, error) {
 		}
 		var marker bool
 		switch key[len(prefix)] {
-		case incomingEdgeFamily:
+		case rowcodec.IncomingEdgeFamily:
 			marker, err = hasIncomingEdgeIndex(v.snapshot, v.generation)
-		case sourceOrderFamily:
+		case rowcodec.SourceOrderFamily:
 			marker, err = v.hasSourceOrder()
-		case topologyFamily:
+		case rowcodec.TopologyFamily:
 			var stats TopologyStats
-			stats, marker, err = readTopologyStats(v.snapshot, v.generation)
+			stats, marker, err = topology.ReadStats(v.snapshot, v.generation)
 			marker = marker && stats == (TopologyStats{})
 		default:
 			return false, nil
@@ -181,25 +183,25 @@ func (v GenerationRows) EmptyGraph(ctx context.Context) (bool, error) {
 // VertexOnlyGraph proves a physical cut contains only Vertex payloads,
 // metadata, Vertex floors, and complete empty Edge projections.
 func (v GenerationRows) VertexOnlyGraph(ctx context.Context) (bool, error) {
-	prefix := binary.BigEndian.AppendUint64([]byte{graphDomain}, v.generation)
+	prefix := binary.BigEndian.AppendUint64([]byte{rowcodec.GraphDomain}, v.generation)
 	whole := prefixBounds(prefix)
 	family := func(id byte) []byte {
 		return append(append([]byte(nil), prefix...), id)
 	}
 	for _, bounds := range []scanBounds{
-		{whole.lower, family(vertexFamily)},
-		{family(edgeFamily), family(byte(VertexBarrier))},
+		{whole.lower, family(rowcodec.VertexFamily)},
+		{family(rowcodec.EdgeFamily), family(byte(VertexBarrier))},
 		{family(byte(EdgeBarrier)), family(byte(VertexTombstone))},
-		{family(byte(EdgeTombstone)), family(vertexMetadataFamily)},
-		{append(family(incomingEdgeFamily), 0), family(topologyFamily)},
-		{append(family(topologyFamily), 0), family(sourceOrderFamily)},
-		{append(family(sourceOrderFamily), 0), family(vertexExpiryFamily)},
+		{family(byte(EdgeTombstone)), family(rowcodec.VertexMetadataFamily)},
+		{append(family(rowcodec.IncomingEdgeFamily), 0), family(rowcodec.TopologyFamily)},
+		{append(family(rowcodec.TopologyFamily), 0), family(rowcodec.SourceOrderFamily)},
+		{append(family(rowcodec.SourceOrderFamily), 0), family(rowcodec.VertexExpiryFamily)},
 	} {
 		for _, err := range v.snapshot.KeysRange(ctx, bounds.lower, bounds.upper) {
 			return false, err
 		}
 	}
-	stats, found, err := readTopologyStats(v.snapshot, v.generation)
+	stats, found, err := topology.ReadStats(v.snapshot, v.generation)
 	if err != nil || !found || stats != (TopologyStats{}) {
 		return false, err
 	}
@@ -212,7 +214,7 @@ func (v GenerationRows) VertexOnlyGraph(ctx context.Context) (bool, error) {
 // Records streams physical graph and service rows in canonical key order.
 func (v GenerationRows) Records(ctx context.Context) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
-		for _, domain := range []byte{graphDomain, 'S'} {
+		for _, domain := range []byte{rowcodec.GraphDomain, 'S'} {
 			for row, err := range v.domainRecords(ctx, domain) {
 				if !yield(row, err) || err != nil {
 					return
@@ -260,7 +262,7 @@ func (v GenerationRows) VisitRecordsComparingGraphWithSourceInsertions(ctx conte
 }
 
 func (v GenerationRows) compareGraphRecords(ctx context.Context, other GenerationRows, inserts *GraphSourceInsertions, visit func(tarp.Entry)) (bool, error) {
-	return compareGraphRecords(ctx, v.domainRecords(ctx, graphDomain), other.domainRecords(ctx, graphDomain), inserts, visit)
+	return compareGraphRecords(ctx, v.domainRecords(ctx, rowcodec.GraphDomain), other.domainRecords(ctx, rowcodec.GraphDomain), inserts, visit)
 }
 
 func compareGraphRecords(
@@ -355,14 +357,14 @@ func (v GenerationRows) VerifyGraphMetadata(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, topology, err := readTopologyStats(v.snapshot, v.generation)
+	_, topology, err := topology.ReadStats(v.snapshot, v.generation)
 	if err != nil {
 		return err
 	}
 	if !incoming || !ordered || !topology {
 		return fmt.Errorf("%w: staged graph projections incoming=%t sourceOrder=%t topology=%t", ErrInvalidRow, incoming, ordered, topology)
 	}
-	first, err := familyPrefix(v.generation, vertexFamily)
+	first, err := rowcodec.FamilyPrefix(v.generation, rowcodec.VertexFamily)
 	if err != nil {
 		return err
 	}

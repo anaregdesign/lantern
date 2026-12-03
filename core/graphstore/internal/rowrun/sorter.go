@@ -1,0 +1,336 @@
+// Package rowrun sorts and coalesces byte-keyed edits for a bounded storage update.
+package rowrun
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"io"
+	"iter"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+)
+
+const (
+	maxPendingEntries = 4096
+	maxPendingBytes   = 4 << 20
+)
+
+// Edit is a row's final value or deletion.
+type Edit struct {
+	Key     string
+	Value   []byte
+	Deleted bool
+}
+
+type rowChange struct {
+	value   []byte
+	deleted bool
+}
+
+// Sorter coalesces writes into bounded sorted runs. Equal keys are resolved
+// in favor of the newer run. Binary merges retain only a logarithmic number
+// of open runs and never materialize the complete distinct key set.
+type Sorter struct {
+	ctx            context.Context
+	maxRecordBytes int64
+	dir            string
+	pending        map[string]rowChange
+	bytes          int
+	levels         []*rowRun
+	run            *rowRun
+}
+
+// New uses directory for temporary runs and bounds each scratch record.
+func New(ctx context.Context, directory string, maxRecordBytes int64) *Sorter {
+	return &Sorter{ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes}
+}
+
+// Set adds the next edit for a byte key. The sorter retains its own value.
+func (s *Sorter) Set(key, value []byte, deleted bool) error {
+	change := rowChange{value: value, deleted: deleted}
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if len(key) == 0 || uint64(len(key))+uint64(len(change.value)) > uint64(s.maxRecordBytes) {
+		return rowcodec.ErrInvalidRow
+	}
+	if s.pending == nil {
+		s.pending = make(map[string]rowChange)
+	}
+	prev, found := s.pending[string(key)]
+	cost := len(key) + len(change.value) + 48
+	if found {
+		cost = len(change.value) - len(prev.value)
+	}
+	if len(s.pending) != 0 && ((!found && len(s.pending) >= maxPendingEntries) || s.bytes+cost > maxPendingBytes) {
+		if err := s.flush(); err != nil {
+			return err
+		}
+		cost = len(key) + len(change.value) + 48
+	}
+	change.value = bytes.Clone(change.value)
+	s.pending[string(key)] = change
+	s.bytes += cost
+	return nil
+}
+
+func (s *Sorter) pendingRows() iter.Seq2[Edit, error] {
+	return func(yield func(Edit, error) bool) {
+		for _, key := range slices.Sorted(maps.Keys(s.pending)) {
+			if err := s.ctx.Err(); err != nil {
+				yield(Edit{}, err)
+				return
+			}
+			change := s.pending[key]
+			if !yield(Edit{Key: key, Value: change.value, Deleted: change.deleted}, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (s *Sorter) flush() error {
+	if len(s.pending) == 0 {
+		return nil
+	}
+	run, err := s.writeRun(s.pendingRows())
+	if err != nil {
+		return err
+	}
+	clear(s.pending)
+	s.bytes = 0
+	for i, older := range s.levels {
+		if older == nil {
+			s.levels[i] = run
+			return nil
+		}
+		s.levels[i] = nil
+		run, err = s.merge(older, run)
+		if err != nil {
+			return err
+		}
+	}
+	s.levels = append(s.levels, run)
+	return nil
+}
+
+// Seal makes the coalesced stream rewindable. Small plans that never spilled
+// continue to use the resident map. More edits may be queued after a scan.
+func (s *Sorter) Seal() error {
+	if len(s.levels) == 0 && (s.run == nil || len(s.pending) == 0) {
+		return s.ctx.Err()
+	}
+	if err := s.flush(); err != nil {
+		return err
+	}
+	var recent *rowRun
+	for i, older := range s.levels {
+		if older == nil {
+			continue
+		}
+		s.levels[i] = nil
+		if recent == nil {
+			recent = older
+			continue
+		}
+		var err error
+		recent, err = s.merge(older, recent)
+		if err != nil {
+			return err
+		}
+	}
+	s.levels = nil
+	if s.run == nil {
+		s.run = recent
+		return nil
+	}
+	var err error
+	s.run, err = s.merge(s.run, recent)
+	return err
+}
+
+// Spilled reports whether any edits have spilled to a file-backed run.
+func (s *Sorter) Spilled() bool { return s.run != nil || len(s.levels) != 0 }
+
+// VisitPending visits keys and presence flags while the plan is in memory.
+func (s *Sorter) VisitPending(visit func(key string, present bool)) {
+	for key, change := range s.pending {
+		visit(key, !change.deleted)
+	}
+}
+
+// Rows iterates over the current sealed plan in byte-key order.
+func (s *Sorter) Rows() iter.Seq2[Edit, error] {
+	if s.run != nil {
+		return s.run.rows(s.ctx, s.maxRecordBytes)
+	}
+	return s.pendingRows()
+}
+
+// Close releases any temporary files owned by the plan.
+func (s *Sorter) Close() error {
+	err := s.run.close()
+	for _, run := range s.levels {
+		err = errors.Join(err, run.close())
+	}
+	return err
+}
+
+type rowRun struct {
+	file *os.File
+	size int64
+}
+
+func (r *rowRun) close() error {
+	if r == nil {
+		return nil
+	}
+	return r.file.Close()
+}
+
+func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
+	file, err := openRowRunFile(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, file.Close())
+		}
+	}()
+	w := bufio.NewWriter(file)
+	var header [13]byte
+	var size int64
+	for row, err := range rows {
+		if err != nil {
+			return nil, err
+		}
+		binary.BigEndian.PutUint32(header[:4], uint32(len(row.Key)))
+		binary.BigEndian.PutUint32(header[4:8], uint32(len(row.Value)))
+		header[8] = 0
+		if row.Deleted {
+			header[8] = 1
+		}
+		checksum := crc32.Update(crc32.ChecksumIEEE(header[:9]), crc32.IEEETable, []byte(row.Key))
+		binary.BigEndian.PutUint32(header[9:], crc32.Update(checksum, crc32.IEEETable, row.Value))
+		if _, err := w.Write(header[:]); err != nil {
+			return nil, err
+		}
+		if _, err := w.WriteString(row.Key); err != nil {
+			return nil, err
+		}
+		if _, err := w.Write(row.Value); err != nil {
+			return nil, err
+		}
+		size += int64(len(header) + len(row.Key) + len(row.Value))
+	}
+	if err := w.Flush(); err != nil {
+		return nil, err
+	}
+	return &rowRun{file, size}, nil
+}
+
+func openUnlinkedRowRunFile(directory string) (*os.File, error) {
+	// Filesystems without unnamed files use an unlinked file outside the
+	// sealed Tarp directory. The OS temp directory also supports stores
+	// whose parent is managed by a different user or mounted read-only.
+	file, err := os.CreateTemp(filepath.Dir(directory), ".lantern-row-plan-")
+	if errors.Is(err, os.ErrPermission) || isReadOnlyPlanDir(err) {
+		file, err = os.CreateTemp("", ".lantern-row-plan-")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Remove(file.Name()); err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	return file, nil
+}
+
+func (r *rowRun) rows(ctx context.Context, maxRecordBytes int64) iter.Seq2[Edit, error] {
+	return func(yield func(Edit, error) bool) {
+		input := bufio.NewReader(io.NewSectionReader(r.file, 0, r.size))
+		var offset int64
+		var header [13]byte
+		for offset < r.size {
+			if err := ctx.Err(); err != nil {
+				yield(Edit{}, err)
+				return
+			}
+			if _, err := io.ReadFull(input, header[:]); err != nil {
+				yield(Edit{}, err)
+				return
+			}
+			keyLen := int64(binary.BigEndian.Uint32(header[:4]))
+			valLen := int64(binary.BigEndian.Uint32(header[4:8]))
+			width := int64(len(header)) + keyLen + valLen
+			if keyLen == 0 || keyLen+valLen > maxRecordBytes || width > r.size-offset || header[8] > 1 || (header[8] == 1 && valLen != 0) {
+				yield(Edit{}, rowcodec.ErrInvalidRow)
+				return
+			}
+			key := make([]byte, keyLen)
+			if _, err := io.ReadFull(input, key); err != nil {
+				yield(Edit{}, err)
+				return
+			}
+			value := make([]byte, valLen)
+			if _, err := io.ReadFull(input, value); err != nil {
+				yield(Edit{}, err)
+				return
+			}
+			checksum := crc32.Update(crc32.ChecksumIEEE(header[:9]), crc32.IEEETable, key)
+			if crc32.Update(checksum, crc32.IEEETable, value) != binary.BigEndian.Uint32(header[9:]) {
+				yield(Edit{}, rowcodec.ErrInvalidRow)
+				return
+			}
+			offset += width
+			if !yield(Edit{Key: string(key), Value: value, Deleted: header[8] == 1}, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (s *Sorter) merge(older, newer *rowRun) (*rowRun, error) {
+	merged, err := s.writeRun(func(yield func(Edit, error) bool) {
+		nextOld, stopOld := iter.Pull2(older.rows(s.ctx, s.maxRecordBytes))
+		defer stopOld()
+		nextNew, stopNew := iter.Pull2(newer.rows(s.ctx, s.maxRecordBytes))
+		defer stopNew()
+		a, aErr, hasA := nextOld()
+		b, bErr, hasB := nextNew()
+		for hasA || hasB {
+			if err := errors.Join(aErr, bErr); err != nil {
+				yield(Edit{}, err)
+				return
+			}
+			if !hasB || (hasA && a.Key < b.Key) {
+				if !yield(a, nil) {
+					return
+				}
+				a, aErr, hasA = nextOld()
+				continue
+			}
+			if hasA && a.Key == b.Key {
+				a, aErr, hasA = nextOld()
+			}
+			if !yield(b, nil) {
+				return
+			}
+			b, bErr, hasB = nextNew()
+		}
+	})
+	err = errors.Join(err, older.close(), newer.close())
+	if err != nil {
+		return nil, errors.Join(err, merged.close())
+	}
+	return merged, nil
+}

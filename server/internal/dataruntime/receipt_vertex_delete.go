@@ -16,6 +16,8 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 type receiptVertexDeleteItem struct {
@@ -137,7 +139,7 @@ func (c *receiptCoordinator) commitVertexDelete(
 	namespace ...string,
 ) (*pb.DeleteVerticesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	keys, intents, err := prepareVertexDeleteReceiptCall(call, c.service.namespaceFormat)
 	if err != nil {
@@ -163,7 +165,7 @@ func (c *receiptCoordinator) commitVertexDelete(
 	}
 	releaseSearch, err := s.holdDiskSearchAdmission(ctx)
 	if err != nil {
-		return nil, ctxToConnect(err)
+		return nil, rpcwire.ContextError(err)
 	}
 	pub.releaseSearch = releaseSearch
 	graphTx, err := c.cache.BeginVertexDeleteContext(ctx, keys, ts, expiration)
@@ -242,7 +244,7 @@ func (c *receiptCoordinator) commitReplicatedVertexDelete(
 	pending *pendingMutation,
 ) error {
 	if err := ctx.Err(); err != nil {
-		return ctxToConnect(err)
+		return rpcwire.ContextError(err)
 	}
 	e, ok := pending.receipt.(*vertexDeleteReceiptEnvelope)
 	if !ok || e == nil || e.Origin != origin || e.OriginSeq != seq || e.HLC != ts {
@@ -335,7 +337,7 @@ func (e *vertexDeleteReceiptEnvelope) GraphMutation() *pb.Mutation {
 	}
 	return &pb.Mutation{
 		NamespaceFormat: e.NamespaceFormat,
-		Origin:          append([]byte(nil), e.Origin[:]...), Seq: e.OriginSeq, Hlc: hlcToProto(e.HLC),
+		Origin:          append([]byte(nil), e.Origin[:]...), Seq: e.OriginSeq, Hlc: prototime.EncodeHLC(e.HLC),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{
 			DeleteVertices: &pb.DeleteVerticesRequest{Keys: keys},
 		}},

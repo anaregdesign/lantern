@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+
+	"github.com/anaregdesign/lantern/sdks/go/internal/replay"
 )
 
 // defaultBatchChunkSize is used by PutVertices / AddEdges / PutEdges
@@ -31,7 +33,7 @@ type options struct {
 	defaultTimeout time.Duration
 	batchChunkSize int
 	idempotentAdds bool
-	retry          *RetryPolicy
+	retry          *replay.Policy
 }
 
 // Option configures a Lantern client built via NewLantern.
@@ -108,8 +110,8 @@ func (t authTokenInterceptor) WrapStreamingHandler(next connect.StreamingHandler
 // rotate on Unavailable; MaxAttempts is their cross-replica budget.
 func WithRetry(p RetryPolicy) Option {
 	return func(o *options) {
-		n := p.normalized()
-		o.retry = &n
+		policy := p.runtimePolicy()
+		o.retry = &policy
 	}
 }
 

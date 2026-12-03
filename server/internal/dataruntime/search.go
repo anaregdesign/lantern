@@ -8,6 +8,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // SearchObservation keeps the executor's public metrics contract available to
@@ -101,7 +102,7 @@ func (s *Executor) capturePinnedDiskSearch(ctx context.Context, disk *tarpDiskSe
 	var captured query.CaptureResult
 	err := s.withCommittedView(func() error {
 		if err := ctx.Err(); err != nil {
-			return ctxToConnect(err)
+			return rpcwire.ContextError(err)
 		}
 		var err error
 		pinned, err = disk.tryPin(ctx, db)

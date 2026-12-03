@@ -5,6 +5,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/anaregdesign/lantern/sdks/go/internal/replay"
+
 	"connectrpc.com/connect"
 )
 
@@ -264,9 +266,8 @@ func unavailableErr() error {
 }
 
 // testRetryPolicy is a normalised policy whose backoff sleeps are instant so
-// the failover retry tests never wait real time. noSleep lives in retry_test.go
-// (same package).
-func testRetryPolicy(maxAttempts int) *RetryPolicy {
-	p := RetryPolicy{MaxAttempts: maxAttempts, sleepFn: noSleep}.normalized()
+// the failover retry tests never wait in backoff.
+func testRetryPolicy(maxAttempts int) *replay.Policy {
+	p := RetryPolicy{MaxAttempts: maxAttempts, sleepFn: noSleep}.runtimePolicy()
 	return &p
 }
