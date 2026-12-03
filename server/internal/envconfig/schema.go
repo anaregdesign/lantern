@@ -272,7 +272,7 @@ var descriptions = map[string]string{
 	SearchMaxPostingVisits.Key():     "Maximum posting entries inspected by one search.",
 	SearchMaxPositionVisits.Key():    "Maximum positional entries inspected by one search.",
 	SearchMaxExpirationVisits.Key():  "Maximum expired documents purged by one search attempt.",
-	SearchMaxInFlight.Key():          "Maximum concurrently executing searches; excess attempts fail immediately.",
+	SearchMaxInFlight.Key():          "Maximum concurrent fresh Search requests, including requests waiting for an active Snapshot or derived-index publication. Excess requests fail immediately. Cursor pages use retained session limits.",
 	SearchCursorTTLSeconds.Key():     "Lifetime of an endpoint-sticky bounded search session and its signed cursors.",
 	SearchMaxSessions.Key():          "Maximum live search pagination sessions retained by one endpoint; least-recently-used sessions are evicted.",
 	SearchMaxSessionHits.Key():       "Maximum ranked hits retained by one search session; must exceed LANTERN_SEARCH_MAX_LIMIT.",

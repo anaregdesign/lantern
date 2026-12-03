@@ -203,10 +203,13 @@ type snapshotInstallCompletion struct {
 // lock. Completion is not proof of repair: the original admission and fault
 // guards still run afterward. A later install may race and must still refuse.
 func (s *Executor) waitForActiveSnapshotInstall(ctx context.Context) error {
+	return waitForSnapshotInstall(ctx, s.activeSnapshotInstall.Load(), nil)
+}
+
+func waitForSnapshotInstall(ctx context.Context, completion *snapshotInstallCompletion, policyInvalidated <-chan struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return rpcwire.ContextError(err)
 	}
-	completion := s.activeSnapshotInstall.Load()
 	if completion == nil {
 		return nil
 	}
@@ -214,11 +217,18 @@ func (s *Executor) waitForActiveSnapshotInstall(ctx context.Context) error {
 	case <-ctx.Done():
 		return rpcwire.ContextError(ctx.Err())
 	case <-completion.done:
+	case <-policyInvalidated:
+		return checkSearchPolicyOutput(ctx)
 	}
 	if err := ctx.Err(); err != nil {
 		return rpcwire.ContextError(err)
 	}
-	return nil
+	select {
+	case <-policyInvalidated:
+		return checkSearchPolicyOutput(ctx)
+	default:
+		return nil
+	}
 }
 
 // BeginSnapshotInstall invalidates the current CDC generation before a peer

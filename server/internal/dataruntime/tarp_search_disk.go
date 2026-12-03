@@ -161,6 +161,8 @@ func (reader *tarpDiskSearchReader) waitForPublication(ctx context.Context) erro
 	select {
 	case <-done:
 	case <-ctx.Done():
+	case <-searchPolicyInvalidated(ctx):
+		return checkSearchPolicyOutput(ctx)
 	}
 	return ctx.Err()
 }

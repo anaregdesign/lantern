@@ -17,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/query"
 )
 
 // OFF admission does not call Done before the active-install wait. Observing
@@ -640,5 +641,90 @@ func TestDataBoundarySearchTransfersOwnedPages(t *testing.T) {
 			!bytes.Equal(vertex.ProtoReflect().GetUnknown(), wire) {
 			t.Fatalf("public page changed the backend vertex: %v", vertex)
 		}
+	}
+}
+
+func TestInvokePublicFreshSearchChargesActiveSnapshotWait(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	limits := query.DefaultLimits()
+	limits.Enabled, limits.MaxInFlight, limits.DefaultMinShould = true, 1, 1
+	owner, err := NewBootstrapSearchPolicyOwner(limits, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewExecutor(newFakeBackend()).WithSearchPolicyOwner(owner)
+	finish, err := svc.BeginSnapshotInstallChecked(ctx, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = finish(false) }()
+	startWaiting := func(request *pb.SearchVerticesRequest) (func(), <-chan error) {
+		t.Helper()
+		callCtx, cancel := context.WithCancel(ctx)
+		t.Cleanup(cancel)
+		wait := &snapshotWaitObservedContext{Context: callCtx, entered: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.Public().SearchVertices(wait, request)
+			done <- err
+		}()
+		select {
+		case <-wait.entered:
+		case err := <-done:
+			t.Fatalf("Search never waited for the admitted Snapshot: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return cancel, done
+	}
+	request := &pb.SearchVerticesRequest{Query: "fresh"}
+	cancelFirst, first := startWaiting(request)
+	rejected := make(chan error, 1)
+	go func() {
+		_, err := svc.Public().SearchVertices(ctx, request)
+		rejected <- err
+	}()
+	if err := waitReceiptTest(t, "public Search admission pressure", rejected); connect.CodeOf(err) != connect.CodeResourceExhausted ||
+		searchErrorDetail(t, err).GetReason() != pb.SearchErrorReason_SEARCH_ADMISSION_SATURATED {
+		t.Fatalf("fresh Search wait did not use existing admission: %v", err)
+	}
+	invalid := make(chan error, 1)
+	go func() {
+		_, err := svc.Public().SearchVertices(ctx, &pb.SearchVerticesRequest{Query: "fresh", Projection: pb.SearchProjection(999)})
+		invalid <- err
+	}()
+	if err := waitReceiptTest(t, "invalid Search while all slots are used", invalid); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("admission changed invalid input precedence: %v", err)
+	}
+	cancelCursor, cursor := startWaiting(&pb.SearchVerticesRequest{Query: "fresh", Cursor: []byte("independent paging path")})
+	cancelCursor()
+	if err := waitReceiptTest(t, "canceled uncharged page wait", cursor); connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatal(err)
+	}
+	cancelFirst()
+	if err := waitReceiptTest(t, "canceled admitted Search wait", first); connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatal(err)
+	}
+	_, drift := startWaiting(request)
+	nextPolicy := nextSearchPolicy(t, owner, owner.Status().Effective)
+	if err := owner.StageDesired(nextPolicy); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Restart(nextPolicy); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitReceiptTest(t, "old policy released its Snapshot waiter", drift); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("drifted Search wait: %v", err)
+	}
+	_, next := startWaiting(request)
+	if err := finish(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitReceiptTest(t, "admitted Search reused its original slot", next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SearchVertices(ctx, request); err != nil {
+		t.Fatalf("completed public Search kept its admission: %v", err)
 	}
 }

@@ -43,8 +43,13 @@ type searchPolicyEngine struct {
 }
 
 type searchPolicyState struct {
-	desired   SearchPolicySnapshot
-	effective *searchPolicyEngine
+	desired     SearchPolicySnapshot
+	effective   *searchPolicyEngine
+	invalidated chan struct{}
+}
+
+func newSearchPolicyState(desired SearchPolicySnapshot, effective *searchPolicyEngine) *searchPolicyState {
+	return &searchPolicyState{desired: desired, effective: effective, invalidated: make(chan struct{})}
 }
 
 // SearchPolicyStatus reports the installed engine separately from its staged
@@ -84,7 +89,7 @@ func NewSearchPolicyOwner(baseline SearchLimits, initial SearchPolicySnapshot, a
 		return nil, errors.New("search policy local compatibility fingerprint mismatch")
 	}
 	owner := &SearchPolicyOwner{baseline: baseline, authority: authority}
-	owner.state.Store(&searchPolicyState{desired: initial, effective: &searchPolicyEngine{initial, query.New(resolved)}})
+	owner.state.Store(newSearchPolicyState(initial, &searchPolicyEngine{initial, query.New(resolved)}))
 	return owner, nil
 }
 
@@ -98,7 +103,7 @@ func NewBootstrapSearchPolicyOwner(actual SearchLimits, authority SearchPolicyAu
 	}
 	initial := SearchPolicySnapshot{Version: SearchPolicyVersion{Fingerprint: engine.ConfigFingerprint()}, Policy: query.RequestPolicyFromLimits(actual)}
 	owner := &SearchPolicyOwner{baseline: actual, authority: authority}
-	owner.state.Store(&searchPolicyState{desired: initial, effective: &searchPolicyEngine{initial, engine}})
+	owner.state.Store(newSearchPolicyState(initial, &searchPolicyEngine{initial, engine}))
 	return owner, nil
 }
 
@@ -150,7 +155,11 @@ func (o *SearchPolicyOwner) StageDesired(next SearchPolicySnapshot) error {
 		if next.Version.Generation < previous.desired.Version.Generation || next.Version.Generation == previous.desired.Version.Generation && next != previous.desired {
 			return errors.New("search desired generation conflict")
 		}
-		if next == previous.desired || o.state.CompareAndSwap(previous, &searchPolicyState{next, previous.effective}) {
+		if next == previous.desired {
+			return nil
+		}
+		if o.state.CompareAndSwap(previous, newSearchPolicyState(next, previous.effective)) {
+			close(previous.invalidated)
 			return nil
 		}
 	}
@@ -178,10 +187,11 @@ func (o *SearchPolicyOwner) Restart(expected SearchPolicySnapshot) error {
 	if engine.ConfigFingerprint() != expected.Version.Fingerprint {
 		return errors.New("search policy local compatibility fingerprint mismatch")
 	}
-	next := &searchPolicyState{expected, &searchPolicyEngine{expected, engine}}
+	next := newSearchPolicyState(expected, &searchPolicyEngine{expected, engine})
 	if !o.state.CompareAndSwap(previous, next) {
 		return errors.New("search restart desired generation conflict")
 	}
+	close(previous.invalidated)
 	previous.effective.engine.RetireCursorSessions()
 	return nil
 }
@@ -210,8 +220,9 @@ func (o *SearchPolicyOwner) check(ctx context.Context, effective *searchPolicyEn
 }
 
 type searchPolicyLease struct {
-	owner     *SearchPolicyOwner
-	effective *searchPolicyEngine
+	owner       *SearchPolicyOwner
+	effective   *searchPolicyEngine
+	invalidated <-chan struct{}
 }
 
 type searchPolicyContextKey struct{}
@@ -223,7 +234,8 @@ func (s *Executor) captureSearchPolicy(ctx context.Context) (context.Context, er
 	if lease, ok := ctx.Value(searchPolicyContextKey{}).(searchPolicyLease); ok && lease.owner == s.searchPolicies {
 		return ctx, lease.owner.check(ctx, lease.effective)
 	}
-	lease := searchPolicyLease{s.searchPolicies, s.searchPolicies.state.Load().effective}
+	state := s.searchPolicies.state.Load()
+	lease := searchPolicyLease{s.searchPolicies, state.effective, state.invalidated}
 	if err := lease.owner.check(ctx, lease.effective); err != nil {
 		return nil, err
 	}
@@ -255,4 +267,9 @@ func (s *Executor) effectiveSearchEngine() *query.Engine {
 // read-only candidate resolution. It grants no public management capability.
 func (s *Executor) SearchPolicyBaseline() SearchLimits {
 	return s.effectiveSearchEngine().Limits()
+}
+
+func searchPolicyInvalidated(ctx context.Context) <-chan struct{} {
+	lease, _ := ctx.Value(searchPolicyContextKey{}).(searchPolicyLease)
+	return lease.invalidated
 }

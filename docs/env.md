@@ -141,7 +141,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_SEARCH_MAX_DOCUMENT_TERMS` | int | `100000` | Maximum distinct analyzed terms in one search document. |
 | `LANTERN_SEARCH_MAX_DOCUMENT_TOKENS` | int | `250000` | Maximum analyzed tokens produced by one search document. |
 | `LANTERN_SEARCH_MAX_EXPIRATION_VISITS` | int | `100000` | Maximum expired documents purged by one search attempt. |
-| `LANTERN_SEARCH_MAX_IN_FLIGHT` | int | `32` | Maximum concurrently executing searches; excess attempts fail immediately. |
+| `LANTERN_SEARCH_MAX_IN_FLIGHT` | int | `32` | Maximum concurrent fresh Search requests, including requests waiting for an active Snapshot or derived-index publication. Excess requests fail immediately. Cursor pages use retained session limits. |
 | `LANTERN_SEARCH_MAX_LIMIT` | uint32 | `1000` | Ceiling SearchVertices' limit is clamped to. |
 | `LANTERN_SEARCH_MAX_LIVE_POSTINGS` | int | `50000000` | Maximum live term-document posting entries. |
 | `LANTERN_SEARCH_MAX_LIVE_TERMS` | int | `5000000` | Maximum distinct terms retained across the live search index. |
