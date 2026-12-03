@@ -232,3 +232,135 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 		})
 	}
 }
+
+func TestGraphStoreRecoveryPointPreservesVertexDeleteFloor(t *testing.T) {
+	ctx := t.Context()
+	node, peer := hlc.NodeID{7}, hlc.NodeID{8}
+	const victim = "data:deleted"
+	floorKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: victim}
+	barrierKey := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: victim}
+	cfg := Config{NamespaceFormat: keyspace.Version, Dir: t.TempDir(), InstanceID: "nodeA",
+		Interval: time.Hour, Retain: 2, RestoreOnStart: true, RestoreRequired: true}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(db *graphstore.DB) (*dataruntime.ServingRuntime, *graphcache.GraphCache[string, *pb.Vertex]) {
+		t.Helper()
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		stage, err := dataruntime.RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+		if err != nil {
+			t.Fatal(errors.Join(err, db.Close()))
+		}
+		rt, err := dataruntime.NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, cfg.NamespaceFormat)
+		if err != nil {
+			t.Fatal(errors.Join(err, db.Close()))
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		return rt, graph
+	}
+	readFloor := func(db *graphstore.DB) (graphstore.Floor, uint64) {
+		t.Helper()
+		view, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer view.Close()
+		floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, floorKey)
+		if err != nil || !found || floor.HLC == (hlc.Timestamp{}) {
+			t.Fatalf("D4 floor = %+v, found=%t, err=%v", floor, found, err)
+		}
+		if barrier, found, err := rows.GetFloor(view.Snapshot, view.Generation, barrierKey); err != nil || found {
+			t.Fatalf("D3 could independently block the stale Put: %+v, found=%t, err=%v", barrier, found, err)
+		}
+		oldest, certified, err := view.Rows().OldestVertexTombstoneDeadline(ctx)
+		if err != nil || !certified || !oldest.Equal(floor.Expiration) {
+			t.Fatalf("certified D4 deadline = %v, certified=%t, err=%v", oldest, certified, err)
+		}
+		revision, err := view.Rows().VertexTombstoneRevision(ctx)
+		if err != nil || revision == 0 {
+			t.Fatalf("D4 revision = %d, err=%v", revision, err)
+		}
+		return floor, revision
+	}
+
+	source, err := graphstore.Open(ctx, filepath.Join(t.TempDir(), "source"), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	donor, _ := start(source)
+	svc := donor.Executor().WithTombstoneTTL(time.Hour)
+	put := &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: victim, Value: &pb.Vertex_String_{String_: "original"}}}
+	if _, err := svc.PutVertex(ctx, put); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := svc.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: victim})
+	if err != nil || !deleted.GetExisted() {
+		t.Fatalf("local Delete = %v, err=%v", deleted, err)
+	}
+	floor, revision := readFloor(source)
+	if _, err := NewGraphStore(svc, source, cfg, nil, nil).BackupNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PutVertex(ctx, put); err != nil {
+		t.Fatalf("newer source Put after backup: %v", err)
+	}
+
+	target := filepath.Join(t.TempDir(), "restored")
+	if err := RestoreGraphStoreOnStartup(ctx, target, node, cfg); err != nil {
+		t.Fatal(err)
+	}
+	destination, err := graphstore.OpenExisting(ctx, target, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, graph := start(destination)
+	if got, gotRevision := readFloor(destination); got.HLC != floor.HLC || !got.Expiration.Equal(floor.Expiration) || gotRevision != revision {
+		t.Fatalf("restored floor = %+v at D4 revision %d, want %+v at %d", got, gotRevision, floor, revision)
+	}
+	if stats := graph.CausalMetadataStats(); stats.VertexEntries != 1 || !stats.OldestVertexRetentionDeadline.Equal(floor.Expiration) {
+		t.Fatalf("restored causal accounting = %+v", stats)
+	}
+	receive := restored.Executor()
+	stale := &pb.Mutation{
+		Origin: peer[:], Seq: 1, NamespaceFormat: cfg.NamespaceFormat,
+		Hlc: &pb.HLCTimestamp{WallNs: floor.HLC.WallNs - 1, NodeId: peer[:]},
+		Op:  &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: put}},
+	}
+	applyStale := func(executor *dataruntime.Executor) {
+		t.Helper()
+		if err := executor.ApplyMutation(ctx, stale); err != nil {
+			t.Fatal(err)
+		}
+		if sequence, err := executor.CommittedOriginSequence(ctx, peer); err != nil || sequence != 1 {
+			t.Fatalf("restored peer position = %d, err=%v", sequence, err)
+		}
+	}
+	assertAbsent := func(executor *dataruntime.Executor) {
+		t.Helper()
+		got, err := executor.GetVertices(ctx, &pb.GetVerticesRequest{Keys: []string{victim}})
+		if err != nil || len(got.GetVertices()) != 0 || len(got.GetMissing()) != 1 || got.GetMissing()[0] != victim {
+			t.Fatalf("stale peer Put changed the restored graph: %v, err=%v", got, err)
+		}
+	}
+	applyStale(receive)
+	assertAbsent(receive)
+	if err := restored.Close(); err != nil {
+		t.Fatal(err)
+	}
+	destination, err = graphstore.OpenExisting(ctx, target, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, _ := start(destination)
+	if sequence, err := reopened.Executor().CommittedOriginSequence(ctx, peer); err != nil || sequence != 1 {
+		t.Fatalf("reopened peer position = %d, err=%v", sequence, err)
+	}
+	applyStale(reopened.Executor())
+	assertAbsent(reopened.Executor())
+	if got, gotRevision := readFloor(destination); got.HLC != floor.HLC || !got.Expiration.Equal(floor.Expiration) || gotRevision != revision {
+		t.Fatalf("reopened floor = %+v at D4 revision %d, want %+v at %d", got, gotRevision, floor, revision)
+	}
+}
