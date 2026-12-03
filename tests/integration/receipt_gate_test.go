@@ -7780,6 +7780,33 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 	_ = receiptProtocolCapability(t, source)
 
 	finishBackup := pinNativeSnapshotBackup(t, ctx, target.server.svc.Public().BackupSnapshot)
+	backupCtx, cancelBackup := context.WithCancel(ctx)
+	defer cancelBackup()
+	backupEntered, backupCanceled := make(chan struct{}), make(chan error, 1)
+	go func() {
+		backupCanceled <- target.server.svc.Public().BackupSnapshot(backupCtx, &pb.BackupSnapshotRequest{}, peerBackupSender(func(*pb.BackupSnapshotResponse) error {
+			close(backupEntered)
+			<-backupCtx.Done()
+			return backupCtx.Err()
+		}))
+	}()
+	select {
+	case <-backupEntered:
+	case err := <-backupCanceled:
+		t.Fatalf("second Backup did not pin the old cut: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	checkRetiredPins := func(views, generations uint64) {
+		t.Helper()
+		observation := target.runtime.GraphStore().StorageObservation()
+		if observation.GraphRetiredReadViews != views || observation.GraphRetiredPinnedGenerations != generations ||
+			(generations == 0) != (observation.GraphOldestRetiredPinAge == 0) {
+			t.Fatalf("retired Backup pin debt = %d views, %d generations, age %v, want %d views and %d generations",
+				observation.GraphRetiredReadViews, observation.GraphRetiredPinnedGenerations, observation.GraphOldestRetiredPinAge, views, generations)
+		}
+	}
+	checkRetiredPins(0, 0)
 	old, err := target.runtime.GraphStore().Read()
 	if err != nil {
 		t.Fatal(err)
@@ -7807,6 +7834,7 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 	case <-ctx.Done():
 		t.Fatal("signed receipt Snapshot never reached real hidden Search projection", ctx.Err())
 	}
+	checkRetiredPins(0, 0)
 	if err := put(target.raw, foreground, foregroundReceipt); connect.CodeOf(err) != connect.CodeFailedPrecondition ||
 		!strings.Contains(err.Error(), "Snapshot installation is in progress") {
 		t.Fatalf("receipt write during exclusive native stage = %v, want typed receipt recovery refusal", err)
@@ -7822,6 +7850,17 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 		t.Fatal("signed receipt Snapshot failed to select and apply its foreground tail")
 	}
 	stopPump()
+	checkRetiredPins(2, 1)
+	cancelBackup()
+	select {
+	case err := <-backupCanceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Backup on the retired cut = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	checkRetiredPins(1, 1)
 	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -7839,6 +7878,7 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 		t.Fatal(err)
 	}
 	oldBackup := finishBackup()
+	checkRetiredPins(0, 0)
 	if len(oldBackup) != 1 || oldBackup[0].GetVertex().GetKey() != resident ||
 		oldBackup[0].GetVertex().GetString_() != resident || !proto.Equal(oldBackup[0].GetVertex().GetExpiration(), expiration) {
 		t.Fatalf("old receipt Graph Backup crossed selection: %v", oldBackup)
