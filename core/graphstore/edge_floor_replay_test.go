@@ -97,6 +97,31 @@ func TestEdgeFloorReplayOwnsOnlyItsCertifiedCut(t *testing.T) {
 	}); err != nil || !slices.Equal(tombstones, []string{"c"}) {
 		t.Fatalf("ordered effective tombstones = %v/%v", tombstones, err)
 	}
+	assertMinimum := func(want time.Time) {
+		t.Helper()
+		if got, err := replay.OldestTombstone(ctx); err != nil || !got.Equal(want) {
+			t.Fatalf("effective oldest Edge deadline = %v/%v, want %v", got, err, want)
+		}
+	}
+	assertMinimum(marker.Expiration)
+	early := EdgeCausalFloors{Tombstone: Floor{HLC: next, Expiration: marker.Expiration.Add(-time.Second)}}
+	late := EdgeCausalFloors{Tombstone: Floor{HLC: next, Expiration: marker.Expiration.Add(time.Second)}}
+	if err := replay.Replace(ctx, key("b"), EdgeCausalFloors{}, early); err != nil {
+		t.Fatal(err)
+	}
+	assertMinimum(early.Tombstone.Expiration)
+	if err := replay.Replace(ctx, key("b"), early, late); err != nil {
+		t.Fatal(err)
+	}
+	assertMinimum(marker.Expiration)
+	if err := replay.Replace(ctx, key("c"), EdgeCausalFloors{Tombstone: marker}, EdgeCausalFloors{}); err != nil {
+		t.Fatal(err)
+	}
+	assertMinimum(late.Tombstone.Expiration)
+	if err := replay.Replace(ctx, key("b"), late, EdgeCausalFloors{}); err != nil {
+		t.Fatal(err)
+	}
+	assertMinimum(time.Time{})
 	primary, err := rows.floorKey(pin.Generation, floorKey(EdgeTombstone, "a"))
 	if err != nil {
 		t.Fatal(err)

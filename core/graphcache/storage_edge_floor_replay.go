@@ -9,6 +9,11 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
+type replayEdgeFloorStats struct {
+	barriers int
+	oldest   time.Time
+}
+
 func (c *GraphCache[S, T]) residentEdgeFloorsLocked(key EdgeKey[S]) graphstore.EdgeCausalFloors {
 	tombstone, _ := c.edgeTombstoneLocked(key)
 	return graphstore.EdgeCausalFloors{Barrier: c.edgeCausalBarriers[key], Tombstone: tombstone.floor()}
@@ -46,6 +51,19 @@ func (c *GraphCache[S, T]) storeReplayedEdgeFloorsLocked(key EdgeKey[S], before,
 	if err := c.storage.edgeFloorReplay.Replace(context.Background(), graphstore.EdgeKey[S](key), before, after); err != nil {
 		_ = c.storage.fence(err)
 		return false
+	}
+	stats := &c.storage.edgeFloorReplayStats
+	stats.barriers += floorCountChange(before.Barrier, after.Barrier)
+	deadline := after.Tombstone.Expiration
+	if !deadline.IsZero() && (stats.oldest.IsZero() || deadline.Before(stats.oldest)) {
+		stats.oldest = deadline
+	} else if !stats.oldest.IsZero() && stats.oldest.Equal(before.Tombstone.Expiration) && !stats.oldest.Equal(deadline) {
+		oldest, err := c.storage.edgeFloorReplay.OldestTombstone(context.Background())
+		if err != nil {
+			_ = c.storage.fence(err)
+			return false
+		}
+		stats.oldest = oldest
 	}
 	return true
 }

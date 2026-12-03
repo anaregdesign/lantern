@@ -46,6 +46,7 @@ type storageResidency[S comparable, T any] struct {
 	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]
 	vertexFloorReplay        *graphstore.VertexFloorReplayOverlay[S, T] // Retained across rejected Snapshot selectors.
 	edgeFloorReplay          *graphstore.EdgeFloorReplayOverlay[S, T]
+	edgeFloorReplayStats     replayEdgeFloorStats
 	// Count the applied physical Vertex set independently of payload residency.
 	// The graph lock covers its mutation, rollback and whole-state replacement.
 	vertexCount int
@@ -402,6 +403,7 @@ func (c *GraphCache[S, T]) releaseEdgeFloorReplayLocked() {
 	if c.storage.edgeFloorReplay != nil {
 		c.storage.edgeFloorReplay.Close()
 		c.storage.edgeFloorReplay = nil
+		c.storage.edgeFloorReplayStats = replayEdgeFloorStats{}
 	}
 }
 

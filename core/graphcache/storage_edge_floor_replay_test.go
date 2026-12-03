@@ -185,6 +185,12 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	// Selected accounting must not depend on finding the elapsed D4 as the
 	// resident heap minimum. Its original row is still in scratch and old.
 	graph.edgeTombstoneDeadlines.remove(key("elapsed"))
+	if _, barriers := graph.CausalBarrierCounts(); barriers != 4 {
+		t.Fatalf("replay barrier accounting = %d, want 4", barriers)
+	}
+	if got := graph.CausalMetadataStats().OldestEdgeRetentionDeadline; !got.Equal(first) {
+		t.Fatalf("replay minimum followed the resident heap: %v, want retained deadline %v", got, first)
+	}
 	target, stage = prepare()
 	expected = graph.AppliedTombstoneWitnesses()
 	view, published, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, nil, expected)

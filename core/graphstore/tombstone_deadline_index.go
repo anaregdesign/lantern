@@ -68,6 +68,45 @@ func (i tombstoneDeadlineIndex) key(gen uint64, primary []byte, deadline time.Ti
 	return append(appendDeadlineTime(prefix, deadline), primary[len(prefix):]...)
 }
 
+// oldestWithScratch merges the leading deadlines of a selected family and
+// its unpublished replay edits. Each scratch primary masks its base row.
+func (i tombstoneDeadlineIndex) oldestWithScratch(ctx context.Context, snap *tarp.Snapshot, selected, scratch uint64) (time.Time, error) {
+	var oldest time.Time
+	lower, upper := tarp.PrefixRange(deadlineRowPrefix(scratch, i.family))
+	for row, err := range snap.ScanRange(ctx, append(lower, 0), upper) {
+		if err != nil {
+			return time.Time{}, err
+		}
+		_, oldest, err = i.readPrimary(ctx, snap, scratch, row)
+		if err != nil {
+			return time.Time{}, err
+		}
+		break
+	}
+	lower, upper = tarp.PrefixRange(deadlineRowPrefix(selected, i.family))
+	for row, err := range snap.ScanRange(ctx, append(lower, 0), upper) {
+		if err != nil {
+			return time.Time{}, err
+		}
+		primary, deadline, err := i.readPrimary(ctx, snap, selected, row)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if !oldest.IsZero() && !deadline.Before(oldest) {
+			break
+		}
+		key := deadlineRowPrefix(scratch, byte(i.kind))
+		key = append(key, primary.Key[len(key):]...)
+		if _, err := snap.GetContext(ctx, key); errors.Is(err, tarp.ErrNotFound) {
+			oldest = deadline
+			break
+		} else if err != nil {
+			return time.Time{}, err
+		}
+	}
+	return oldest, ctx.Err()
+}
+
 func (i tombstoneDeadlineIndex) ready(ctx context.Context, snap *tarp.Snapshot, gen uint64) (bool, error) {
 	revision, err := i.revision(ctx, snap, gen)
 	return revision != 0, err
