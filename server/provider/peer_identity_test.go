@@ -150,32 +150,12 @@ func generatedPeerIdentityFixture(t *testing.T, count int) (PeerIdentityConfig, 
 	t.Helper()
 	dir := t.TempDir()
 	now := time.Date(2026, time.October, 25, 0, 0, 0, 0, time.UTC)
-	issuer := security.Issuer{URL: "https://issuer.example", ConfigRevision: 1, EnvOwned: true, Enabled: true, ClientID: "admin", RedirectURI: "https://admin.example/callback", Algorithms: []string{"EdDSA"}}
-	image := security.Image{Version: security.ImageVersion, BootstrapRevision: 1, Issuers: []security.Issuer{issuer},
-		Roles:      []security.Role{{ID: "security_admin", Name: "Security administrator", Rules: []security.PermissionRule{{ID: "security-read", Permission: security.Read, Resource: security.SecurityResource}, {ID: "security-write", Permission: security.Write, Resource: security.SecurityResource}, {ID: "settings-read", Permission: security.Read, Resource: security.SettingsResource}, {ID: "settings-write", Permission: security.Write, Resource: security.SettingsResource}}}},
-		Principals: []security.Principal{{Identity: security.Identity{Kind: security.OIDCPrincipal, Issuer: issuer.URL, Subject: "admin"}, State: security.Active, HumanIssuerConfigRevision: 1, Assignments: []security.RoleAssignment{{RoleID: "security_admin", EnvOwned: true}}}}}
 	var nodes []security.ProvisioningNode
 	for i := 1; i <= count; i++ {
 		nodes = append(nodes, security.ProvisioningNode{Name: fmt.Sprintf("node-%d", i), ControlOrigin: fmt.Sprintf("https://127.0.0.1:%d", 17000+2*i), DataOrigin: fmt.Sprintf("https://127.0.0.1:%d", 17001+2*i), ControlListen: fmt.Sprintf("127.0.0.1:%d", 17000+2*i), StateDir: filepath.Join(dir, fmt.Sprint(i), "state"), RenewableDir: filepath.Join(dir, fmt.Sprint(i), "membership")})
 	}
-	bundle, err := security.GenerateProvisioning(security.ProvisioningOptions{Target: runtime.GOOS, Now: now, End: now.Add(time.Hour), CleanupBy: now.Add(2 * time.Hour), Image: image, Nodes: nodes})
-	if err != nil {
-		t.Fatal(err)
-	}
-	node := bundle.Nodes[0]
-	for name, raw := range map[string][]byte{"data.json": node.DataManifest, "operator.pem": node.DataOperatorPublicKey, "roots.pem": node.RootsPEM, "certificate.pem": node.CertificatePEM, "key.pem": node.TLSKeyPEM} {
-		if err := os.WriteFile(filepath.Join(dir, name), raw, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	public, err := loadOperatorPublicKey(filepath.Join(dir, "operator.pem"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifest, err := peerauth.VerifyManifest(node.DataManifest, public, node.DataDomain)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bundle := generatePeerTestProvisioning(t, now, nodes)
+	config, manifest := writePeerTestIdentity(t, dir, now, bundle.Nodes[0])
 	block, _ := pem.Decode(bundle.Operator.DataKeyPEM)
 	if block == nil {
 		t.Fatal("missing synthetic operator key")
@@ -189,6 +169,39 @@ func generatedPeerIdentityFixture(t *testing.T, count int) (PeerIdentityConfig, 
 		t.Fatal("unexpected synthetic operator key")
 	}
 	t.Cleanup(func() { clear(key) })
-	config := PeerIdentityConfig{AuthMode: "oidc", Deployment: node.DataDomain.Deployment, SecurityGeneration: node.CurrentProfile.Generation, CurrentProfile: node.CurrentProfile.Binding(), ExpectedDomain: node.DataDomain, ExpectedOperatorKey: [32]byte(public), FixedMembers: slices.Clone(manifest.Members), StateMode: "fresh", StateFile: filepath.Join(dir, "data-membership"), ManifestFile: filepath.Join(dir, "data.json"), OperatorKeyFile: filepath.Join(dir, "operator.pem"), CAFile: filepath.Join(dir, "roots.pem"), CertFile: filepath.Join(dir, "certificate.pem"), KeyFile: filepath.Join(dir, "key.pem"), SelfIdentity: node.Identity, Now: func() time.Time { return now }, TimeBounds: func() (time.Time, time.Time, error) { return now, now, nil }}
 	return config, manifest, key
+}
+
+func generatePeerTestProvisioning(t *testing.T, now time.Time, nodes []security.ProvisioningNode) *security.ProvisioningBundle {
+	t.Helper()
+	issuer := security.Issuer{URL: "https://issuer.example", ConfigRevision: 1, EnvOwned: true, Enabled: true, ClientID: "admin", RedirectURI: "https://admin.example/callback", Algorithms: []string{"EdDSA"}}
+	image := security.Image{Version: security.ImageVersion, BootstrapRevision: 1, Issuers: []security.Issuer{issuer},
+		Roles:      []security.Role{{ID: "security_admin", Name: "Security administrator", Rules: []security.PermissionRule{{ID: "security-read", Permission: security.Read, Resource: security.SecurityResource}, {ID: "security-write", Permission: security.Write, Resource: security.SecurityResource}, {ID: "settings-read", Permission: security.Read, Resource: security.SettingsResource}, {ID: "settings-write", Permission: security.Write, Resource: security.SettingsResource}}}},
+		Principals: []security.Principal{{Identity: security.Identity{Kind: security.OIDCPrincipal, Issuer: issuer.URL, Subject: "admin"}, State: security.Active, HumanIssuerConfigRevision: 1, Assignments: []security.RoleAssignment{{RoleID: "security_admin", EnvOwned: true}}}}}
+	bundle, err := security.GenerateProvisioning(security.ProvisioningOptions{
+		Target: runtime.GOOS, Now: now, End: now.Add(time.Hour), CleanupBy: now.Add(2 * time.Hour), Image: image, Nodes: nodes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bundle
+}
+
+func writePeerTestIdentity(t *testing.T, dir string, now time.Time, node security.ProvisionedNode) (PeerIdentityConfig, peerauth.Manifest) {
+	t.Helper()
+	for name, raw := range map[string][]byte{"data.json": node.DataManifest, "operator.pem": node.DataOperatorPublicKey, "roots.pem": node.RootsPEM, "certificate.pem": node.CertificatePEM, "key.pem": node.TLSKeyPEM} {
+		if err := os.WriteFile(filepath.Join(dir, name), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	public, err := loadOperatorPublicKey(filepath.Join(dir, "operator.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := peerauth.VerifyManifest(node.DataManifest, public, node.DataDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := PeerIdentityConfig{AuthMode: "oidc", Deployment: node.DataDomain.Deployment, SecurityGeneration: node.CurrentProfile.Generation, CurrentProfile: node.CurrentProfile.Binding(), ExpectedDomain: node.DataDomain, ExpectedOperatorKey: [32]byte(public), FixedMembers: slices.Clone(manifest.Members), StateMode: "fresh", StateFile: filepath.Join(dir, "data-membership"), ManifestFile: filepath.Join(dir, "data.json"), OperatorKeyFile: filepath.Join(dir, "operator.pem"), CAFile: filepath.Join(dir, "roots.pem"), CertFile: filepath.Join(dir, "certificate.pem"), KeyFile: filepath.Join(dir, "key.pem"), SelfIdentity: node.Identity, Now: func() time.Time { return now }, TimeBounds: func() (time.Time, time.Time, error) { return now, now, nil }}
+	return config, manifest
 }
