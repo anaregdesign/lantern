@@ -682,14 +682,16 @@ func (c *GraphCache[S, T]) OwnStoredLiveVertexPuts(ctx context.Context, items []
 }
 
 // StorageLiveVertexPutPublished releases the value only if the caller's
-// exact committed postimage still owns the applied Vertex. The service keeps
-// its publication cut until this acknowledgement returns.
-func (c *GraphCache[S, T]) StorageLiveVertexPutPublished(key S, stamp hlc.Timestamp, expiration time.Time, matches func(T) bool) {
+// exact committed postimage still owns the applied Vertex. It reports which
+// keys the service can settle after the floor acknowledgements.
+func (c *GraphCache[S, T]) StorageLiveVertexPutPublished(key S, stamp hlc.Timestamp, expiration time.Time, matches func(T) bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.matchesStoredLiveVertexPutLocked(key, stamp, expiration, matches) {
-		c.releasePublishedVerticesLocked([]S{key})
+	if !c.matchesStoredLiveVertexPutLocked(key, stamp, expiration, matches) {
+		return false
 	}
+	c.releasePublishedVerticesLocked([]S{key})
+	return true
 }
 
 func (c *GraphCache[S, T]) matchesStoredLiveVertexPutLocked(key S, stamp hlc.Timestamp, expiration time.Time, matches func(T) bool) bool {

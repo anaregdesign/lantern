@@ -345,9 +345,13 @@ func TestFiniteVertexPublicationReleasesOnlySelectedIsolatedDescriptors(t *testi
 	if err := publish(c, pendingKeys, nil); err != nil {
 		t.Fatal(err)
 	}
-	c.StorageLiveVertexPutPublished(pending.Key, stamp, pending.Expiration, func(value string) bool { return value == "other operation" })
+	if c.StorageLiveVertexPutPublished(pending.Key, stamp, pending.Expiration, func(value string) bool { return value == "other operation" }) {
+		t.Fatal("nonmatching owner was offered for descriptor settlement")
+	}
 	assertWarmPending()
-	c.StorageLiveVertexPutPublished(pending.Key, stamp, pending.Expiration, func(value string) bool { return value == pending.Value })
+	if !c.StorageLiveVertexPutPublished(pending.Key, stamp, pending.Expiration, func(value string) bool { return value == pending.Value }) {
+		t.Fatal("exact live postimage was not acknowledged")
+	}
 	if _, _, present, _ := c.vertices.PeekResident(pending.Key); present ||
 		c.VertexCount() != 4 || c.vertices.Count() != 2 || c.VertexHLCCount() != 0 || c.CausalMetadataStats().VertexEntries != 4 {
 		t.Fatalf("exact WAL left mismatched applied ownership: present=%t count=%d slots=%d clocks=%d causal=%+v",

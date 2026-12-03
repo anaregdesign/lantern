@@ -259,6 +259,21 @@ func (tx *GraphMutationTransaction[S, T]) StorageVerticesSettled(ctx context.Con
 	return tx.vertex.stage.storageVerticesSettled(ctx, keys)
 }
 
+// StorageVerticesSettled retires connected descriptors for graph-first Put
+// keys whose exact postimages and floor changes the serving publisher has
+// acknowledged. The caller retains its publication cut through settlement.
+func (c *GraphCache[S, T]) StorageVerticesSettled(ctx context.Context, keys []S) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.StorageError(); err != nil {
+		return err
+	}
+	return c.storageVerticesSettledLocked(ctx, keys, nil)
+}
+
 func (s *stagedVertexMutation[S, T]) storageVerticesSettled(ctx context.Context, keys []S) error {
 	if !s.applied {
 		return nil
