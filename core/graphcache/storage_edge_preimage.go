@@ -322,18 +322,7 @@ func (c *GraphCache[S, T]) applyEdgeCausalOverlayWithUndoLocked(
 		c.setEdgeBarrierProjectionLocked(key, after.barrier)
 	}
 	if !before.tombstone.matchesFloor(after.tombstone.floor()) {
-		heap := &c.edgeTombstoneDeadlines
-		if after.tombstone.ts == (hlc.Timestamp{}) {
-			if undo == nil {
-				heap.remove(key)
-			} else {
-				undo.remove(heap, key)
-			}
-		} else if undo == nil {
-			heap.upsert(key, after.tombstone.expiration, after.tombstone.ts)
-		} else {
-			undo.upsert(heap, key, after.tombstone.expiration, after.tombstone.ts)
-		}
+		c.setEdgeTombstoneProjectionLocked(key, after.tombstone, undo)
 		c.accountEdgeTombstoneDeadlineLocked(key, before.tombstone.expiration, after.tombstone.expiration)
 	}
 	c.updateEdgeCausalIdentityLocked(key, before.state().hasEdgeCausalIdentity(), after.state().hasEdgeCausalIdentity())
@@ -354,10 +343,25 @@ func (c *GraphCache[S, T]) setEdgeBarrierProjectionLocked(key EdgeKey[S], barrie
 }
 
 func (c *GraphCache[S, T]) restoreEdgeTombstoneProjectionLocked(key EdgeKey[S], before tombstoneEntry) {
-	if before.ts == (hlc.Timestamp{}) {
-		c.edgeTombstoneDeadlines.remove(key)
-	} else {
-		c.edgeTombstoneDeadlines.upsert(key, before.expiration, before.ts)
+	c.setEdgeTombstoneProjectionLocked(key, before, nil)
+}
+
+func (c *GraphCache[S, T]) setEdgeTombstoneProjectionLocked(
+	key EdgeKey[S], floor tombstoneEntry, undo *stagedIndexedDeadlineUndo[EdgeKey[S], hlc.Timestamp],
+) {
+	if c.storage != nil && c.storage.omitsSettledEdgeTombstoneDeadlines {
+		return
+	}
+	heap := &c.edgeTombstoneDeadlines
+	switch {
+	case floor.ts == (hlc.Timestamp{}) && undo == nil:
+		heap.remove(key)
+	case floor.ts == (hlc.Timestamp{}):
+		undo.remove(heap, key)
+	case undo == nil:
+		heap.upsert(key, floor.expiration, floor.ts)
+	default:
+		undo.upsert(heap, key, floor.expiration, floor.ts)
 	}
 }
 
