@@ -38,7 +38,7 @@ func (c *GraphCache[S, T]) setVertexTombstoneWithIdentityLocked(key S, ts hlc.Ti
 	}
 	c.applyVertexTombstoneWithPreimageLocked(key, previous, retained, knownIdentity)
 	if !previous.matchesFloor(retained.floor()) {
-		c.trackVertexTombstoneEditLocked(key, retained)
+		c.trackVertexTombstoneEditLocked(key, previous.expiration, retained)
 	}
 }
 

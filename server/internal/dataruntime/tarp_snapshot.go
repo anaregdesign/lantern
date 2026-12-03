@@ -464,7 +464,7 @@ type snapshotVertexTombstonePublication struct {
 }
 
 func (p *snapshotVertexTombstonePublication) acknowledge() error {
-	return p.graph.StorageVertexTombstonesPublished(p.expected, p.published)
+	return p.graph.StorageVertexTombstoneGenerationPublished(p.expected, p.published)
 }
 
 func (s *snapshotProjectionStage) selectedRebuild(withPin bool) *selectedGraphSnapshotRebuild {

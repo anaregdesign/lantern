@@ -536,6 +536,9 @@ func TestServingSettledVertexPreimageRejectsUnexpectedDurableD4(t *testing.T) {
 				if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
 					t.Fatal(err)
 				}
+				if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+					t.Fatal(err)
+				}
 			}
 			floor := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "affected"}
 			if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {

@@ -48,6 +48,7 @@ type graphCacheWholeState[S comparable, T any] struct {
 	edgeTombstones                 map[EdgeKey[S]]tombstoneEntry
 	edgeContributionTombstones     map[EdgeContributionKey[S]]tombstoneEntry
 	vertexDeadlines                indexedCausalDeadlineHeap[S]
+	durableVertexTombstones        durableVertexTombstoneStats
 	edgeDeadlines                  indexedCausalDeadlineHeap[EdgeKey[S]]
 	edgeContributionDeadlines      indexedCausalDeadlineHeap[EdgeContributionKey[S]]
 	vertexDeadlineBytes            uint64
@@ -484,6 +485,7 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		edgeTombstones:                 c.edgeTombstones,
 		edgeContributionTombstones:     c.edgeContributionTombstones,
 		vertexDeadlines:                c.vertexTombstoneDeadlines,
+		durableVertexTombstones:        c.durableVertexTombstones,
 		edgeDeadlines:                  c.edgeTombstoneDeadlines,
 		edgeContributionDeadlines:      c.edgeContributionDeadlines,
 		vertexDeadlineBytes:            c.vertexTombstoneDeadlineBytes,
@@ -534,6 +536,7 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.edgeContributionTombstones = state.edgeContributionTombstones
 	c.contributionTombstonesPresent.Store(len(state.edgeContributionTombstones) > 0)
 	c.vertexTombstoneDeadlines = state.vertexDeadlines
+	c.durableVertexTombstones = state.durableVertexTombstones
 	c.edgeTombstoneDeadlines = state.edgeDeadlines
 	c.edgeContributionDeadlines = state.edgeContributionDeadlines
 	c.vertexTombstoneDeadlineBytes = state.vertexDeadlineBytes

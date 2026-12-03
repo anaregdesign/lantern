@@ -198,7 +198,8 @@ func TestTarpGraphSnapshotPreservesCutAcrossReopen(t *testing.T) {
 
 func TestTarpRuntimeAcknowledgesOnlyOwnedD4Publications(t *testing.T) {
 	ctx := t.Context()
-	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+	rt := openSparseTarpGraphOnlyTestRuntime(t, t.TempDir(), 1, "")
+	s := rt.Executor()
 	s.WithTombstoneTTL(time.Hour)
 	initial := requireCertifiedVertexDeadlines(t, rt)
 	put := func(key string) error {

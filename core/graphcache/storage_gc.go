@@ -181,7 +181,10 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 		for _, effect := range expiredFloors {
 			c.installExpiryFloorLocked(effect, false)
 		}
-		return c.StorageVertexTombstonesPublished(expected, published)
+		if err := c.StorageVertexTombstonesPublished(expected, published); err != nil {
+			return err
+		}
+		return c.refreshDurableVertexTombstoneAfterExpiryLocked(expiredFloors)
 	}
 	for group := range slices.Chunk(work.vertices, 128) {
 		if err := apply(StorageKeys[S]{Vertices: group}, nil); err != nil {
@@ -278,6 +281,9 @@ func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance
 			if err := c.StorageVertexTombstonesPublished(expected, published); err != nil {
 				return err
 			}
+			if err := c.refreshDurableVertexTombstoneAfterExpiryLocked(effects.Floors); err != nil {
+				return err
+			}
 			vertices += len(effects.Vertices)
 			edges += removedEdges
 			stats.ExpiredContributions += len(effects.Sources)
@@ -306,6 +312,21 @@ func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance
 	c.gcLastSweep = stats
 	c.mu.Unlock()
 	return vertices, edges + zero, dangling, err
+}
+
+func (c *GraphCache[S, T]) refreshDurableVertexTombstoneAfterExpiryLocked(expired []graphstore.FloorExpiry[S]) error {
+	if !c.durableVertexTombstones.active {
+		return nil
+	}
+	for _, effect := range expired {
+		if effect.Key.Kind == graphstore.VertexTombstone && effect.Floor.Expiration.Equal(c.durableVertexTombstones.oldest) {
+			if err := c.refreshDurableVertexTombstoneOldestLocked(); err != nil {
+				return c.storage.fence(err)
+			}
+			return nil
+		}
+	}
+	return nil
 }
 
 // The ordinary TTL pass above can remove an individual Source. Structural

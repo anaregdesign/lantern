@@ -216,7 +216,9 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 	}
 	stats.VertexOverLimit = stats.MaxVertexEntries > 0 && stats.VertexEntries > stats.MaxVertexEntries
 	stats.EdgeOverLimit = stats.MaxEdgeEntries > 0 && stats.EdgeEntries > stats.MaxEdgeEntries
-	if c.vertexTombstoneDeadlines.Len() > 0 {
+	if c.durableVertexTombstones.active {
+		stats.OldestVertexRetentionDeadline = c.durableVertexTombstones.oldest
+	} else if c.vertexTombstoneDeadlines.Len() > 0 {
 		stats.OldestVertexRetentionDeadline = c.vertexTombstoneDeadlines.entries[0].deadline
 	}
 	stats.OldestEdgeRetentionDeadline = c.oldestEdgeTombstoneDeadline
@@ -233,7 +235,17 @@ func (c *GraphCache[S, T]) updateVertexTombstoneDeadlineLocked(key S, deadline t
 }
 
 func (c *GraphCache[S, T]) setVertexTombstoneDeadlineLocked(key S, previous, deadline time.Time, retained bool) {
-	if retained {
+	if c.durableVertexTombstones.active {
+		if previous.IsZero() && !deadline.IsZero() {
+			c.durableVertexTombstones.count++
+		} else if !previous.IsZero() && deadline.IsZero() {
+			c.durableVertexTombstones.count--
+		}
+		oldest := c.durableVertexTombstones.oldest
+		if !deadline.IsZero() && (oldest.IsZero() || deadline.Before(oldest)) {
+			c.durableVertexTombstones.oldest = deadline
+		}
+	} else if retained {
 		c.vertexTombstoneDeadlines.upsert(key, deadline)
 	} else {
 		c.vertexTombstoneDeadlines.remove(key)

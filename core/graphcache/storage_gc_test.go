@@ -772,6 +772,10 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 			if applied.Certified() != (mode != "standalone") {
 				t.Fatalf("unexpected D4 ownership for %s", mode)
 			}
+			if applied.Certified() && (!c.durableVertexTombstones.active || c.durableVertexTombstones.count != 3 ||
+				c.vertexTombstoneDeadlines.entries != nil || c.vertexTombstoneDeadlines.positions != nil) {
+				t.Fatal("certified D4 restored per-row deadline state")
+			}
 			if before.VertexEntries != 3 || !before.OldestVertexRetentionDeadline.Equal(d4Deadline) {
 				t.Fatalf("initial causal stats = %+v", before)
 			}
@@ -845,6 +849,10 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 			if after.VertexEntries != 2 || !after.OldestVertexRetentionDeadline.IsZero() ||
 				after.VertexEntriesHighWater != before.VertexEntriesHighWater || c.VertexHLCCount() != 0 {
 				t.Fatalf("expiry removed the surviving cold causal membership: %+v", after)
+			}
+			if applied.Certified() && (c.durableVertexTombstones.count != 0 ||
+				c.vertexTombstoneDeadlines.entries != nil || c.vertexTombstoneDeadlines.positions != nil) {
+				t.Fatal("certified D4 expiry retained heap membership")
 			}
 			if old, found, err := rows.GetFloor(pin.Snapshot, pin.Generation, key); err != nil || !found || old != tombstone {
 				t.Fatalf("prior pin lost original D4: %+v/%t/%v", old, found, err)

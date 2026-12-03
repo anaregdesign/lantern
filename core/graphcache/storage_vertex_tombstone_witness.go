@@ -3,9 +3,16 @@ package graphcache
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 )
+
+type durableVertexTombstoneStats struct {
+	active bool
+	count  int
+	oldest time.Time
+}
 
 // CertifyStorageVertexTombstones binds the restored private cache to its
 // active D4 image after its normalization and before admitting mutations.
@@ -31,6 +38,66 @@ func (c *GraphCache[S, T]) CertifyStorageVertexTombstones(ctx context.Context) e
 			return fmt.Errorf("%w: applied Vertex tombstone image has no certified witness", graphstore.ErrInvalidRow)
 		}
 		c.storage.vertexD4.Store(&witness)
+		c.releaseSettledVertexTombstoneHeapLocked()
+		return nil
+	})
+}
+
+// StorageVertexTombstoneGenerationPublished belongs to the Snapshot owner
+// after the selected graph's descriptors have been committed or rebuilt.
+func (c *GraphCache[S, T]) StorageVertexTombstoneGenerationPublished(previous, published graphstore.VertexTombstoneWitness) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.StorageVertexTombstonesPublished(previous, published); err != nil {
+		return err
+	}
+	c.releaseSettledVertexTombstoneHeapLocked()
+	return nil
+}
+
+func (c *GraphCache[S, T]) releaseSettledVertexTombstoneHeapLocked() {
+	if c.durableVertexTombstones.active || !c.AppliedVertexTombstoneWitness().Certified() ||
+		!c.readsSettledVertexTombstones() || c.hasPendingVertexAbsencesLocked() || len(c.vertexTombstoneEdits) != 0 {
+		return
+	}
+	count := c.vertexTombstoneDeadlines.Len()
+	c.durableVertexTombstones = durableVertexTombstoneStats{active: true, count: count}
+	if count != 0 {
+		c.durableVertexTombstones.oldest = c.vertexTombstoneDeadlines.entries[0].deadline
+	}
+	c.vertexTombstoneDeadlines = indexedCausalDeadlineHeap[S]{}
+}
+
+func (c *GraphCache[S, T]) refreshDurableVertexTombstoneOldestLocked() error {
+	wanted := c.AppliedVertexTombstoneWitness()
+	ctx := context.Background()
+	return c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+		witness, err := view.VertexTombstoneWitness(ctx)
+		if err != nil {
+			return err
+		}
+		if witness != wanted {
+			return fmt.Errorf("%w: retained Vertex tombstone minimum is on a different applied cut", graphstore.ErrInvalidRow)
+		}
+		excluded := make(map[S]struct{}, len(c.vertexTombstoneEdits))
+		var pending time.Time
+		for key, edit := range c.vertexTombstoneEdits {
+			excluded[key] = struct{}{}
+			if !edit.expiration.IsZero() && (pending.IsZero() || edit.expiration.Before(pending)) {
+				pending = edit.expiration
+			}
+		}
+		oldest, certified, err := c.storage.rows.OldestVertexTombstoneDeadlineExcluding(ctx, view.Rows(), excluded)
+		if err != nil {
+			return err
+		}
+		if !certified {
+			return graphstore.ErrInvalidRow
+		}
+		if !pending.IsZero() && (oldest.IsZero() || pending.Before(oldest)) {
+			oldest = pending
+		}
+		c.durableVertexTombstones.oldest = oldest
 		return nil
 	})
 }

@@ -134,6 +134,7 @@ type GraphCache[S comparable, T any] struct {
 	// the aggregate lock to consult it before appending to a live bucket.
 	contributionTombstonesPresent  atomic.Bool
 	vertexTombstoneDeadlines       indexedCausalDeadlineHeap[S]
+	durableVertexTombstones        durableVertexTombstoneStats
 	edgeTombstoneDeadlines         indexedCausalDeadlineHeap[EdgeKey[S]]
 	edgeContributionDeadlines      indexedCausalDeadlineHeap[EdgeContributionKey[S]]
 	vertexTombstoneDeadlineBytes   uint64
