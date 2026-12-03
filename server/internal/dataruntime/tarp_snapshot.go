@@ -47,26 +47,12 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	origins := s.origins.States()
 	last, _ := s.log.LastSeq()
-	if cut.last != last || cut.origins != uint64(len(origins)) {
+	if cut.last != last {
 		return false, nil
 	}
-	for _, row := range origins {
-		raw, err := view.Snapshot.Get(tarpOriginKey(view.Generation, row.Origin))
-		if errors.Is(err, tarp.ErrNotFound) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		stored, err := readTarpOrigin(raw, row.Origin)
-		if err != nil {
-			return false, err
-		}
-		if stored != row {
-			return false, nil
-		}
+	if matches, err := s.origins.matchesTarpCut(ctx, view, cut.origins); err != nil || !matches {
+		return false, err
 	}
 	rows, err := diskRows()
 	if err != nil {
@@ -218,7 +204,7 @@ func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) b
 type preparedTarpGraphSnapshot struct {
 	projection        snapshotProjectionSelection
 	relay             tarpRelayCut
-	origins           map[hlc.NodeID]originRow
+	origins           tarpGraphOriginUnion
 	watermarks        *graphSnapshotWatermarks
 	pendingAdds       snapshotAddOwners
 	pendingAddsAt     time.Time
@@ -370,8 +356,8 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		watermarks = attempt.watermarks
 	}
 	s.replicationCutMu.RUnlock()
-	origins := s.origins.prepareSnapshotCut(watermarks)
-	if err := stageTarpOrigins(ctx, target, sortedOriginStates(origins)); err != nil {
+	origins, err := s.runtime.tarp.stageGraphOriginUnion(ctx, target, watermarks)
+	if err != nil {
 		return nil, err
 	}
 	base, err := s.runtime.tarp.inspectSnapshotGraph(ctx, target, compareGraph, insertions, compareChangedGraph)
@@ -385,7 +371,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 			return nil, err
 		}
 	}
-	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(len(origins)), digest: base.graphDigest}
+	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: origins.count, digest: base.graphDigest}
 	return &preparedTarpGraphSnapshot{projection: projection, relay: next, origins: origins, watermarks: watermarks}, nil
 }
 
@@ -545,6 +531,11 @@ func (s *Executor) publishTarpGraphSnapshot(
 			graphStage.abort()
 		}
 	}()
+	originStage, err := s.origins.stageSnapshotAdvances(prepared.origins.baseCount, prepared.origins.advances, remote)
+	if err != nil {
+		return nil, err
+	}
+	defer originStage.Abort()
 	clockStage := s.clock.BeginSnapshotCut(remote)
 	defer clockStage.Abort()
 	next.floor = clockStage.Floor()
@@ -591,7 +582,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 		return err
 	}, func(mutationlog.Entry) {
 		graphStage.commit()
-		s.origins.installSnapshotCut(prepared.origins)
+		originStage.Commit()
 		if prepared.watermarks != nil {
 			for _, cutoff := range prepared.watermarks.cutoffs {
 				for seq := range s.pendingMutations[cutoff.origin] {
@@ -602,6 +593,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			}
 		}
 		clockStage.Commit()
+		r.snapshotOrigins.publish()
 	})
 	if err == nil && selectedRebuild != nil {
 		// Keep the Core publication locks until the caller completes local
@@ -1062,8 +1054,8 @@ func (s *Executor) snapshotGraphReuseProbeError(ctx context.Context, err error) 
 }
 
 func stageTarpOrigins(ctx context.Context, target *graphstore.Generation, origins []OriginState) error {
-	for begin := 0; begin < len(origins); begin += 256 {
-		chunk := origins[begin:min(begin+256, len(origins))]
+	for begin := 0; begin < len(origins); begin += tarpOriginChunkRows {
+		chunk := origins[begin:min(begin+tarpOriginChunkRows, len(origins))]
 		if err := ctx.Err(); err != nil {
 			return err
 		}

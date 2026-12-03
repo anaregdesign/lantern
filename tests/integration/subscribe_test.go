@@ -397,6 +397,78 @@ func TestSubscribeAndPeerStatus_RealWireWaitForPublicationCut(t *testing.T) {
 // harness. More than the tiny live buffer's worth of writes arrive
 // while retained replay is blocked; the subscriber must receive every
 // mutation in order and then continue with the live tail.
+func TestPeerStatusAndResumeUseSameStoredResponderCutOnRealWire(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	local, remote := hlc.NodeID{0xc1}, hlc.NodeID{0xc2}
+	node := newCertifiedPumpNode(t, local, 32<<20, 32<<20)
+	peer := newReplicationRawClient(t, node.url)
+	if _, err := node.sdk.PutVertex(ctx, "before", "kept", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	finish, err := node.svc.BeginSnapshotInstallChecked(ctx, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	localKey, remoteKey := hex.EncodeToString(local[:]), hex.EncodeToString(remote[:])
+	if err := node.svc.ApplySnapshotWatermarks(map[string]uint64{remoteKey: 7}, hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: remote}); err != nil {
+		_ = finish(false)
+		t.Fatal(err)
+	}
+	if status, err := peer.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{})); status != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		_ = finish(false)
+		t.Fatalf("PeerStatus during staged install = %v, %v", status, err)
+	}
+	if err := finish(true); err != nil {
+		t.Fatal(err)
+	}
+	status, err := peer.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origins := status.Msg.GetOrigins()
+	if len(origins) != 2 || hex.EncodeToString(status.Msg.GetSelfOrigin()) != localKey ||
+		hex.EncodeToString(origins[0].GetOrigin()) != localKey || origins[0].GetLastSeq() != 1 ||
+		hex.EncodeToString(origins[1].GetOrigin()) != remoteKey || origins[1].GetLastSeq() != 7 {
+		t.Fatalf("PeerStatus did not report the selected local and remote frontiers: %v", status.Msg)
+	}
+	snapshot, err := peer.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = snapshot.Close() }()
+	if !snapshot.Receive() {
+		t.Fatal(snapshot.Err())
+	}
+	header := snapshot.Msg().GetHeader().GetCutoffSeqPerOrigin()
+	if len(header) != 2 || header[localKey] != 1 || header[remoteKey] != 7 {
+		t.Fatalf("same responder Snapshot header differs from PeerStatus: %v", header)
+	}
+	for snapshot.Receive() {
+	}
+	if err := snapshot.Err(); err != nil {
+		t.Fatal(err)
+	}
+	cursor, err := node.svc.SubscribeResumeCursor()
+	if err != nil || len(cursor) != 2 || cursor[localKey] != 2 || cursor[remoteKey] != 8 {
+		t.Fatalf("resume cursor does not follow the selected frontier: %v, %v", cursor, err)
+	}
+	if _, err := node.sdk.PutVertex(ctx, "after", "kept", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	feed, err := peer.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{FromSeqPerOrigin: cursor}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = feed.Close() }()
+	if !feed.Receive() {
+		t.Fatal(feed.Err())
+	}
+	if got := feed.Msg().GetMutation(); got.GetSeq() != 2 || hex.EncodeToString(got.GetOrigin()) != localKey {
+		t.Fatalf("same responder resumed at %v, want local sequence 2", got)
+	}
+}
+
 func TestSubscribe_E2E_ReplayOverlapsWrites(t *testing.T) {
 	const (
 		N     = 100

@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"math"
 	"reflect"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -302,7 +304,7 @@ func TestRemotePublicationCutReadProofOrdersSnapshotFaultAdmission(t *testing.T)
 			svc.replicationCutMu.RUnlock()
 		}
 	}()
-	cut, err := svc.checkRemotePublicationAtCut(m, nil)
+	cut, err := svc.checkRemotePublicationAtCut(ctx, m, nil)
 	if err != nil || cut.committed != 1 {
 		t.Fatalf("committed read proof = %+v, %v", cut, err)
 	}
@@ -381,5 +383,158 @@ func TestRemotePublicationCutLegacyWALRetryStaysExclusive(t *testing.T) {
 	if svc.LocalSeq(origin) != 2 || log.Len() != 2 || cache.edges["a"]["b"] != 2 ||
 		mustMutationLogEntry(t, log, 2).Op != retainedEffect || svc.replicationCutMu.readCertificate.Load().faulted {
 		t.Fatal("pending WAL retry changed original effect or applied twice")
+	}
+}
+
+func TestTarpRemotePublicationCutRejectsUnprovedOriginBeforeAcceptance(t *testing.T) {
+	for _, scenario := range []string{"missing origin", "malformed origin", "unexpected position", "different relay", "different count"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+			id := hlc.NodeID{2}
+			first := observationMutation(id, 1)
+			if err := s.ApplyMutation(ctx, first); err != nil {
+				t.Fatal(err)
+			}
+			if err := applyReadOnlyDuplicate(t, s, first); err != nil {
+				t.Fatalf("healthy durable duplicate: %v", err)
+			}
+			if err := rt.tarp.db.Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
+				key := tarpOriginKey(gen, id)
+				switch scenario {
+				case "missing origin":
+					b.Delete(key)
+				case "malformed origin":
+					b.Put(key, []byte{0})
+				case "unexpected position":
+					b.Put(key, encodeTarpOrigin(3, hlcFromProto(first.GetHlc())))
+				default:
+					manifest, err := rt.tarp.readCut(snap, gen)
+					if err != nil {
+						return err
+					}
+					if scenario == "different relay" {
+						manifest.last++
+					} else {
+						manifest.origins++
+					}
+					b.Put(tarpServiceKey(gen, tarpRelayManifest), manifest.encode(rt.namespaceFormat))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			revision := rt.tarp.db.CommittedRevision()
+			if err := applyReadOnlyDuplicate(t, s, first); connect.CodeOf(err) != connect.CodeDataLoss {
+				t.Fatalf("unproved duplicate = %v, want DataLoss", err)
+			}
+			next := observationMutation(id, 2)
+			next.GetOp().GetPutVertex().GetVertex().Key = "must-not-apply"
+			if err := s.ApplyMutation(ctx, next); connect.CodeOf(err) != connect.CodeDataLoss {
+				t.Fatalf("new mutation = %v, want DataLoss", err)
+			}
+			s.replicationCutMu.Lock()
+			err := s.publishRemoteMutation(ctx, next, nil)
+			s.replicationCutMu.Unlock()
+			if connect.CodeOf(err) != connect.CodeDataLoss {
+				t.Fatalf("exclusive publication = %v, want DataLoss", err)
+			}
+			last, _ := rt.log.LastSeq()
+			if _, found := rt.graph.GetVertex("must-not-apply"); found || last != 1 || s.LocalSeq(id) != 1 ||
+				s.pendingCount != 0 || s.pendingBytes != 0 || rt.tarp.db.CommittedRevision() != revision {
+				t.Fatal("unproved origin admitted a graph, relay, or pending effect")
+			}
+		})
+	}
+}
+
+func TestTarpRemotePublicationCutDrainsFromProvenFrontier(t *testing.T) {
+	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+	id := hlc.NodeID{2}
+	for _, seq := range []uint64{1, 3, 4} {
+		if err := s.ApplyMutation(t.Context(), observationMutation(id, seq)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.LocalSeq(id) != 1 || s.pendingCount != 2 {
+		t.Fatalf("gapped frontier = %d, pending=%d", s.LocalSeq(id), s.pendingCount)
+	}
+	if err := s.ApplyMutation(t.Context(), observationMutation(id, 2)); err != nil {
+		t.Fatal(err)
+	}
+	last, _ := rt.log.LastSeq()
+	if s.LocalSeq(id) != 4 || last != 4 || s.pendingCount != 0 || s.pendingBytes != 0 {
+		t.Fatalf("drained frontier = %d, relay=%d, pending=%d/%d", s.LocalSeq(id), last, s.pendingCount, s.pendingBytes)
+	}
+	if err := applyReadOnlyDuplicate(t, s, observationMutation(id, 3)); err != nil {
+		t.Fatalf("drained duplicate not proved by Tarp: %v", err)
+	}
+}
+
+func TestTarpRemotePublicationCutKeepsTheDefiniteFaultOrigin(t *testing.T) {
+	ctx := t.Context()
+	rt, s := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	id := graphcache.ContribID{0xb1}
+	if _, err := s.AddEdge(ctx, &pb.AddEdgeRequest{
+		Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 3}, ContribId: id[:],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	peer, unrelated := hlc.NodeID{0xa1}, hlc.NodeID{0xa2}
+	first := observationMutation(peer, 1)
+	if err := s.ApplyMutation(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	faulted := &pb.Mutation{Origin: peer[:], Seq: 2, Hlc: newHLC(rt.clock.Now().WallNs, peer), Op: &pb.MutationOp{
+		NoEndpointCreation: true,
+		Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 99}, ContribId: id[:],
+		}},
+	}}
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("test definite WAL refusal")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 3}}, rejected)
+	err := s.ApplyMutation(ctx, faulted)
+	restore()
+	if !errors.Is(err, rejected) {
+		t.Fatalf("peer Add = %v, want definite WAL rejection", err)
+	}
+	pending := s.pendingMutations[peer][2]
+	previous := originRow{seq: 1, hlc: hlcFromProto(first.GetHlc())}
+	if pending == nil || pending.originProof == nil || pending.originProof.err != nil || pending.originProof.previous != previous {
+		t.Fatal("the refused WAL did not retain its exact prior Origin row")
+	}
+	next := observationMutation(unrelated, 1)
+	next.GetOp().GetPutVertex().GetVertex().Key = "unrelated"
+	if err := s.ApplyMutation(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if seq, err := s.CommittedOriginSequence(ctx, unrelated); err != nil || seq != 1 {
+		t.Fatalf("unrelated progress = %d, %v", seq, err)
+	}
+	updateOrigin := func(stamp hlc.Timestamp) {
+		t.Helper()
+		if err := rt.tarp.db.Update(func(gen uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
+			b.Put(tarpOriginKey(gen, peer), encodeTarpOrigin(previous.seq, stamp))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	corrupt := previous.hlc
+	corrupt.Logical++
+	updateOrigin(corrupt)
+	if err := applyReadOnlyDuplicate(t, s, first); err != nil {
+		t.Fatalf("prior acknowledged duplicate = %v", err)
+	}
+	if err := s.ApplyMutation(ctx, faulted); connect.CodeOf(err) != connect.CodeDataLoss || s.pendingMutations[peer][2] != pending {
+		t.Fatalf("corrupt preimage allowed repair or lost the owner: %v", err)
+	}
+	updateOrigin(previous.hlc)
+	if err := s.ApplyMutation(ctx, faulted); err != nil {
+		t.Fatal(err)
+	}
+	if seq, err := s.CommittedOriginSequence(ctx, peer); err != nil || seq != 2 ||
+		s.pendingMutations[peer] != nil || s.publicationFaultCount != 0 {
+		t.Fatalf("repaired Origin = %d, %v, faults=%d", seq, err, s.publicationFaultCount)
 	}
 }

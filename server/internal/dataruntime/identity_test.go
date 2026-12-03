@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/tarp"
 )
 
 func testIdentityMutation(seq uint64, op *pb.MutationOp) *pb.Mutation {
@@ -156,6 +157,17 @@ func TestProjectMutationIdentities(t *testing.T) {
 	})
 }
 
+func visitTestOriginFrontier(frontier map[string]uint64) func(func(string, uint64) error) error {
+	return func(visit func(string, uint64) error) error {
+		for origin, last := range frontier {
+			if err := visit(origin, last); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
 func TestRetainedResumeStart(t *testing.T) {
 	origin := "0102030405060708090a0b0c0d0e0f10"
 	entry := func(seq uint64) mutationlog.Entry {
@@ -177,13 +189,13 @@ func TestRetainedResumeStart(t *testing.T) {
 		{map[string]uint64{origin: 4}, 42},
 		{map[string]uint64{origin: 4, other: 2}, 44},
 	} {
-		got, err := retainedResumeStart(tc.cursor, map[string]uint64{origin: 3, other: 1}, mixed, 44)
+		got, err := retainedResumeStart(tc.cursor, mixed, 44, visitTestOriginFrontier(map[string]uint64{origin: 3, other: 1}))
 		if err != nil || got != tc.start {
 			t.Fatalf("resume %v at %d, %v; want local seq %d", tc.cursor, got, err, tc.start)
 		}
 	}
 	for _, retained := range [][]mutationlog.Entry{{entry(1), entry(3)}, {entry(2)}} {
-		if _, err := retainedResumeStart(map[string]uint64{origin: 2}, frontier, retained, 4); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		if _, err := retainedResumeStart(map[string]uint64{origin: 2}, retained, 4, visitTestOriginFrontier(frontier)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 			t.Fatalf("hole did not gap: %v", err)
 		}
 	}
@@ -316,6 +328,29 @@ func TestIdentitySubscribe_OversizeCheckpointFailsBeforeSend(t *testing.T) {
 	err := svc.Subscribe(context.Background(), &pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true}, sender)
 	if connect.CodeOf(err) != connect.CodeResourceExhausted || sender.sent != 0 {
 		t.Fatalf("oversize checkpoint = (%v, %d frames), want ResourceExhausted without a frame", err, sender.sent)
+	}
+}
+
+func TestIdentitySubscribePinnedOriginCutRejectsMissingRow(t *testing.T) {
+	rt, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	ctx := t.Context()
+	_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "live"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.tarp.db.Update(func(gen uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
+		b.Delete(tarpOriginKey(gen, rt.NodeID()))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sender := &countingIdentitySender{}
+	err = rt.Replication().Subscribe(ctx, &pb.SubscribeRequest{
+		Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
+		Bootstrap:  true,
+	}, sender)
+	if connect.CodeOf(err) != connect.CodeDataLoss || sender.sent != 0 {
+		t.Fatalf("unproved identity checkpoint = (%v, %d frames)", err, sender.sent)
 	}
 }
 

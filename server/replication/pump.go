@@ -1617,8 +1617,11 @@ func (p *Pump) subscribeWithTail(ctx context.Context, cli graphv1connect.Lantern
 			return err
 		}
 		if p.isSelfEcho(mu) {
-			local, hasLocalSeq := p.apply.(interface{ LocalSeq(hlc.NodeID) uint64 })
-			if hasLocalSeq && mu.GetSeq() > local.LocalSeq(p.cfg.NodeID) {
+			localSeq, hasLocalSeq, err := localOriginSequence(ctx, p.apply, p.cfg.NodeID)
+			if err != nil {
+				return err
+			}
+			if hasLocalSeq && mu.GetSeq() > localSeq {
 				return connect.NewError(connect.CodeFailedPrecondition,
 					fmt.Errorf("gapped: peer sent uncommitted local-origin seq %d; Snapshot repair required", mu.GetSeq()))
 			}

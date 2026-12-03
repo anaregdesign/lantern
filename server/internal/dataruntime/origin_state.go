@@ -3,7 +3,6 @@ package dataruntime
 import (
 	"bytes"
 	"errors"
-	"maps"
 	"sort"
 	"sync"
 
@@ -235,30 +234,54 @@ func (t *originStateTracker) States() []OriginState {
 	return rows
 }
 
-func (t *originStateTracker) prepareSnapshotCut(watermarks *graphSnapshotWatermarks) map[hlc.NodeID]originRow {
-	t.mu.RLock()
-	rows := maps.Clone(t.m)
-	t.mu.RUnlock()
-	if watermarks != nil {
-		for _, cutoff := range watermarks.cutoffs {
-			if cutoff.seq > rows[cutoff.origin].seq {
-				rows[cutoff.origin] = originRow{seq: cutoff.seq, hlc: watermarks.stamp}
-			}
+type snapshotOriginAdvance struct {
+	previous originRow
+	seq      uint64
+}
+
+type snapshotOriginStage struct {
+	tracker  *originStateTracker
+	advances map[hlc.NodeID]snapshotOriginAdvance
+}
+
+// Stage only the mirror changes witnessed by the pinned durable base. Hold
+// readers until generation selection commits or the old values are restored.
+func (t *originStateTracker) stageSnapshotAdvances(baseCount uint64, advances map[hlc.NodeID]snapshotOriginAdvance, stamp hlc.Timestamp) (*snapshotOriginStage, error) {
+	t.mu.Lock()
+	if uint64(len(t.m)) != baseCount {
+		t.mu.Unlock()
+		return nil, errors.New("origin mirror count differs from Snapshot base")
+	}
+	for id, advance := range advances {
+		if t.m[id] != advance.previous {
+			t.mu.Unlock()
+			return nil, errors.New("origin mirror position differs from Snapshot base")
 		}
 	}
-	return rows
+	for id, advance := range advances {
+		t.m[id] = originRow{seq: advance.seq, hlc: stamp}
+	}
+	return &snapshotOriginStage{tracker: t, advances: advances}, nil
 }
 
-func (t *originStateTracker) installSnapshotCut(rows map[hlc.NodeID]originRow) {
-	t.mu.Lock()
-	t.m = rows
-	t.mu.Unlock()
+func (s *snapshotOriginStage) Commit() {
+	s.tracker.mu.Unlock()
+	s.tracker = nil
 }
 
-func sortedOriginStates(rows map[hlc.NodeID]originRow) []OriginState {
-	out := copyOriginStates(rows)
-	sortOriginStates(out)
-	return out
+func (s *snapshotOriginStage) Abort() {
+	if s.tracker == nil {
+		return
+	}
+	for id, advance := range s.advances {
+		if advance.previous.seq == 0 {
+			delete(s.tracker.m, id)
+		} else {
+			s.tracker.m[id] = advance.previous
+		}
+	}
+	s.tracker.mu.Unlock()
+	s.tracker = nil
 }
 
 func copyOriginStates(rows map[hlc.NodeID]originRow) []OriginState {
@@ -284,9 +307,14 @@ func sortOriginStates(out []OriginState) {
 // LocalSeq returns the contiguous committed cutoff for origin, or 0 when
 // the origin has never been seen. Safe to call concurrently with Record.
 func (t *originStateTracker) LocalSeq(origin hlc.NodeID) uint64 {
+	row, _ := t.rowAndCount(origin)
+	return row.seq
+}
+
+func (t *originStateTracker) rowAndCount(origin hlc.NodeID) (originRow, int) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.m[origin].seq
+	return t.m[origin], len(t.m)
 }
 
 // OriginCount returns the number of distinct origin NodeIDs currently
