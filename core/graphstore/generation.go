@@ -351,30 +351,64 @@ func (g *Generation) Abort() {
 // generation, an active install, and generations retained by ReadView remain
 // intact. Cleanup is retryable following cancellation, disk pressure or crash.
 func (db *DB) Reclaim(ctx context.Context) error {
-	db.mu.Lock()
-	if err := db.available(); err != nil {
-		db.mu.Unlock()
-		return err
-	}
-	snap, err := db.raw.Snapshot()
-	db.mu.Unlock()
+	upper, err := db.reclaimMarkerEnd(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = snap.Close() }()
-	lower, upper := tarp.PrefixRange([]byte{'M'})
-	for key, err := range snap.KeysRange(ctx, lower, upper) {
-		if err != nil {
-			return err
-		}
-		if len(key) != 9 {
-			return ErrInvalidManifest
-		}
-		if err := db.reclaimGeneration(ctx, binary.BigEndian.Uint64(key[1:])); err != nil {
-			return err
-		}
+	return db.reclaimMarkedGenerations(ctx, upper)
+}
+
+func (db *DB) reclaimMarkerEnd(ctx context.Context) ([]byte, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.available(); err != nil {
+		return nil, err
 	}
-	return ctx.Err()
+	// Fix the end of this pass while allocation is locked. Markers created
+	// later belong to the next pass scheduled by publication or abort.
+	upper := append(generationMarker(db.head.allocated), 0)
+	_, markerEnd := tarp.PrefixRange([]byte{'M'})
+	for _, err := range db.raw.KeysRange(ctx, upper, markerEnd) {
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrInvalidManifest
+	}
+	return upper, ctx.Err()
+}
+
+const reclaimMarkerPageSize = 64
+
+func (db *DB) reclaimMarkedGenerations(ctx context.Context, upper []byte) error {
+	lower := []byte{'M'}
+	var page [reclaimMarkerPageSize]uint64
+	for {
+		ids := page[:0]
+		// A keys-only iterator borrows Tarp's index without pinning DATA.
+		// End the iterator before any write so its index view is no longer held.
+		for key, err := range db.raw.KeysRange(ctx, lower, upper) {
+			if err != nil {
+				return err
+			}
+			if len(key) != 9 {
+				return ErrInvalidManifest
+			}
+			ids = append(ids, binary.BigEndian.Uint64(key[1:]))
+			if len(ids) == len(page) {
+				break
+			}
+		}
+		for _, id := range ids {
+			if err := db.reclaimGeneration(ctx, id); err != nil {
+				return err
+			}
+		}
+		if len(ids) < len(page) {
+			return ctx.Err()
+		}
+		// Resume after exactly this key, including any invalid extension.
+		lower = append(generationMarker(ids[len(ids)-1]), 0)
+	}
 }
 
 func (db *DB) reclaimGeneration(ctx context.Context, id uint64) error {
