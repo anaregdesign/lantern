@@ -5137,15 +5137,17 @@ func TestGraphOnlyImplicitEdgeRevivesElapsedEndpointAfterProtectedRepair(t *test
 	}
 }
 
-func TestGraphOnlyDisjointOrdinaryPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
+func TestGraphOnlyDisjointPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
 	for _, tc := range []struct {
-		name                                      string
-		peerPut, repairOwnerFirst, changedPayload bool
+		name                                                 string
+		peerPut, protected, repairOwnerFirst, changedPayload bool
 	}{
 		{name: "local Put repairs first"},
 		{name: "peer Put repairs first", peerPut: true},
 		{name: "unrelated Add repairs first", peerPut: true, repairOwnerFirst: true},
 		{name: "original writer checks prior payload", peerPut: true, changedPayload: true},
+		{name: "protected peer Put repairs first", peerPut: true, protected: true},
+		{name: "unrelated Add repairs before protected peer Put", peerPut: true, protected: true, repairOwnerFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -5191,7 +5193,7 @@ func TestGraphOnlyDisjointOrdinaryPutAfterProtectedFiniteEndpointRepair(t *testi
 			peer := proto.CloneOf(write)
 			peer.Tail, peer.Head = put.Tail, put.Head
 			mutation := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: putOrigin[:], Seq: 1, Hlc: newHLC(stamp+1, putOrigin),
-				Op: &pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: peer}}},
+				Op: &pb.MutationOp{NoEndpointCreation: tc.protected, Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: peer}}},
 			}
 			apply := func() error {
 				if tc.peerPut {
@@ -5204,7 +5206,8 @@ func TestGraphOnlyDisjointOrdinaryPutAfterProtectedFiniteEndpointRepair(t *testi
 			runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
 				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 			) error {
-				if writer != nil || !keys.EdgeRemovals.HasWriteScope() || !slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](put)}) {
+				if writer != nil || !keys.EdgeRemovals.HasWriteScope() || keys.SkipImplicitVertices != tc.protected ||
+					!slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](put)}) {
 					t.Fatalf("unexpected disjoint Put writer = %T/%v", writer, keys.Edges)
 				}
 				if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
@@ -5284,6 +5287,9 @@ func TestGraphOnlyDisjointOrdinaryPutAfterProtectedFiniteEndpointRepair(t *testi
 				got, present, err := rows.GetVertex(view.Snapshot, view.Generation, incident.Tail)
 				if err != nil || !present || got.HLC != before.HLC || !got.Expiration.Equal(before.Expiration) || !proto.Equal(got.Value, before.Value) {
 					t.Fatalf("independent finite Vertex = %+v/%t/%v", got, present, err)
+				}
+				if _, present, err := rows.GetVertex(view.Snapshot, view.Generation, put.Head); err != nil || present == tc.protected {
+					t.Fatalf("target Vertex presence = %t/%v, protected %t", present, err, tc.protected)
 				}
 				for _, check := range []struct {
 					key  graphstore.EdgeKey[string]

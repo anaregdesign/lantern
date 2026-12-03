@@ -1201,7 +1201,7 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 	now := c.applicationTime()
 	var omitted omittedEdgeEndpoints[S]
 	var prepare func(*graphstore.ReadView) error
-	if clean && c.qualifiesStoredProtectedEdgePutLocked(items) {
+	if (clean || disjoint) && c.qualifiesStoredProtectedEdgePutLocked(items) {
 		prepare = func(view *graphstore.ReadView) error {
 			var err error
 			removals.protectedEndpoints, omitted, err = c.prepareStoredProtectedEdgePutEndpointsLocked(ctx, view, items, now, admission)
