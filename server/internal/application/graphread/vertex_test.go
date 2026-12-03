@@ -71,7 +71,7 @@ func TestGetVerticesUsesOnlyTheAdmittedAttempt(t *testing.T) {
 }
 
 func TestScanVertexKeysUsesOnlyTheAdmittedAttempt(t *testing.T) {
-	page := KeyPage{Prefix: "p:", After: "p:e", Limit: 2, Reverse: true}
+	page := KeyPage{Prefix: "p:", After: "p:e", Limit: 1 << 20, Reverse: true}
 	for _, tc := range []struct {
 		name string
 		view testView
@@ -91,6 +91,9 @@ func TestScanVertexKeysUsesOnlyTheAdmittedAttempt(t *testing.T) {
 			keys, next, err := ScanVertexKeys(t.Context(), borrow, page)
 			if err != nil || !slices.Equal(keys, tc.view.keys) || next != tc.next || tc.view.lastPage != page {
 				t.Fatalf("page %v returned %v, %q, %v", tc.view.lastPage, keys, next, err)
+			}
+			if cap(keys) > 2*len(keys) {
+				t.Fatalf("key page retained capacity %d for %d returned keys", cap(keys), len(keys))
 			}
 		})
 	}
@@ -133,10 +136,13 @@ func TestScanAndCountVerticesUseOnlyTheAdmittedAttempt(t *testing.T) {
 		}
 		return read(final)
 	}
-	page := KeyPage{Prefix: "p:", After: "p:d", Limit: 2, Reverse: true}
+	page := KeyPage{Prefix: "p:", After: "p:d", Limit: 1 << 20, Reverse: true}
 	values, next, err := ScanVertices(t.Context(), borrow, page, presentString)
 	if err != nil || len(values) != 1 || *values[0] != after || next != "" || final.lastPage != page {
 		t.Fatalf("value scan returned %v, %q, %v", values, next, err)
+	}
+	if cap(values) > 2*len(values) {
+		t.Fatalf("value page retained capacity %d for %d returned vertices", cap(values), len(values))
 	}
 	if count, err := CountVertices(t.Context(), borrow, page.Prefix, 10); count != 1 || err != nil {
 		t.Fatalf("count returned %d, %v", count, err)

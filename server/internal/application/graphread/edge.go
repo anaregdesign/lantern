@@ -47,12 +47,11 @@ func GetEdges[V, M any](ctx context.Context, borrow BorrowEdges, keys []graph.Ed
 // ScanEdges returns a page and the position of its last Edge when another
 // admitted Edge exists in the same read attempt.
 func ScanEdges[V any](ctx context.Context, borrow BorrowEdges, page EdgePage, present func(graph.EdgeKey[string], graph.EdgeDetail) V) ([]V, graph.EdgeKey[string], error) {
-	edges := make([]V, 0, page.Limit)
+	var edges []V
 	var after graph.EdgeKey[string]
 	var more bool
 	err := borrow(ctx, func(view EdgeView) error {
-		clear(edges)
-		edges = edges[:0]
+		edges = []V{}
 		after = graph.EdgeKey[string]{}
 		var err error
 		more, err = view.VisitEdgePage(ctx, page, func(key graph.EdgeKey[string], detail graph.EdgeDetail) {

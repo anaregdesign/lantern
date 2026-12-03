@@ -20,6 +20,7 @@ type BorrowVertices[V any] func(context.Context, func(VertexView[V]) error) erro
 
 // KeyPage requests up to Limit admitted live Vertices strictly beyond After in
 // the requested direction. An empty After starts at the beginning of the range.
+// Limit bounds emitted rows. The result only allocates for rows it receives.
 type KeyPage struct {
 	Prefix  string
 	After   string
@@ -53,11 +54,9 @@ func GetVertices[V any](ctx context.Context, borrow BorrowVertices[V], keys []st
 // ScanVertexKeys collects one page and returns the continuation key only when the
 // same attempt observed another admitted live key. Callers encode the cursor.
 func ScanVertexKeys[V any](ctx context.Context, borrow BorrowVertices[V], page KeyPage) (keys []string, nextAfter string, err error) {
-	keys = make([]string, 0, page.Limit)
 	var more bool
 	err = borrow(ctx, func(view VertexView[V]) error {
-		clear(keys)
-		keys = keys[:0]
+		keys = []string{}
 		var readErr error
 		more, readErr = view.VisitVertexKeys(ctx, page, func(key string) {
 			keys = append(keys, key)
@@ -75,12 +74,11 @@ func ScanVertexKeys[V any](ctx context.Context, borrow BorrowVertices[V], page K
 
 // ScanVertices collects detached values and the continuation from one read attempt.
 func ScanVertices[V any](ctx context.Context, borrow BorrowVertices[V], page KeyPage, present func(string, V) V) ([]V, string, error) {
-	vertices := make([]V, 0, page.Limit)
+	var vertices []V
 	var after string
 	var more bool
 	err := borrow(ctx, func(view VertexView[V]) error {
-		clear(vertices)
-		vertices = vertices[:0]
+		vertices = []V{}
 		after = ""
 		var err error
 		more, err = view.VisitVertexPage(ctx, page, func(key string, value V) {

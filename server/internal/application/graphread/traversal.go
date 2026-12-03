@@ -40,6 +40,8 @@ type Reduction[V any] func(context.Context, *graph.Graph[string, V], string) (*g
 func Traverse[V any](ctx context.Context, borrow BorrowTraversal[V], walk Walk[V]) (TraversalResult[V], error) {
 	var result TraversalResult[V]
 	err := borrow(ctx, func(view TraversalView[V]) error {
+		// Drop the rejected cut's detached graph before building its replacement.
+		result = TraversalResult[V]{}
 		var err error
 		result, err = walk(ctx, view)
 		return err
