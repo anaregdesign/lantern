@@ -9,22 +9,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// PrepareRequestDecoder certifies the linked request schemas before serving.
-func PrepareRequestDecoder() { protoschema.PrepareRequestDecoder() }
-
-// RequestDecodeCharge prices decoder storage for a configured byte limit.
-func RequestDecodeCharge(read int) uint64 { return protoschema.RequestDecodeCharge(read) }
-
-// RequestDecodeChargeForInput prices a smaller admitted input.
-func RequestDecodeChargeForInput(limit, input int) uint64 {
-	return protoschema.RequestDecodeChargeForInput(limit, input)
-}
-
-// DecodeRequest checks the request before allocating decoded protobuf state.
-func DecodeRequest(raw []byte, message proto.Message, binary bool, maxBytes int, validate func([]byte, proto.Message, bool) error) error {
-	return requestDecodeError(protoschema.DecodeRequest(raw, message, binary, maxBytes, validate))
-}
-
 func requestDecodeError(err error) error {
 	if failure, ok := err.(protoschema.RequestDecodeError); ok {
 		code := connect.CodeInvalidArgument

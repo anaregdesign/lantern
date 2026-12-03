@@ -41,11 +41,7 @@ func TestBoundedRequestCodecMapsPreflightFailures(t *testing.T) {
 	if err := codec.Unmarshal(bytes.Repeat([]byte{0x0a, 0}, 300), target); err != nil || len(target.Keys) != 300 {
 		t.Fatalf("smaller admitted input changed the configured structural limit: %d/%v", len(target.Keys), err)
 	}
-	validatorErr := connect.NewError(connect.CodePermissionDenied, errors.New("caller validation"))
-	err := DecodeRequest(nil, &pb.GetVerticesRequest{}, true, 1024, func([]byte, proto.Message, bool) error { return validatorErr })
-	if err != validatorErr {
-		t.Fatalf("caller validation status was remapped: %v", err)
-	}
+
 }
 
 func TestBoundedCodecChecksResponseBeforeEncoding(t *testing.T) {

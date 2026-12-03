@@ -10,6 +10,7 @@ import (
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -41,7 +42,7 @@ func newPublicDataAdmission(configuredRead int) *publicDataAdmission {
 		read = min(read, configuredRead)
 	}
 	charge := publicDataDecodeCharge(read)
-	rpcwire.PrepareRequestDecoder()
+	protoschema.PrepareRequestDecoder()
 	return &publicDataAdmission{
 		maxBytes:     publicDataPoolBytes,
 		decodeCharge: charge,
@@ -52,7 +53,7 @@ func newPublicDataAdmission(configuredRead int) *publicDataAdmission {
 func publicDataDecodeCharge(read int) uint64 {
 	// Connect separately holds compressed and uncompressed buffers, including
 	// the read buffer's old backing array during growth.
-	return 4*uint64(read) + rpcwire.RequestDecodeCharge(read)
+	return 4*uint64(read) + protoschema.RequestDecodeCharge(read)
 }
 
 func (a *publicDataAdmission) handler(svc graphv1connect.LanternServiceHandler, options ...connect.HandlerOption) http.Handler {
@@ -195,7 +196,7 @@ func (r *publicDataRequest) reserveEncoding(ctx context.Context, m proto.Message
 		}
 	} else {
 		var ok bool
-		raw, ok = rpcwire.ProtoJSONSizeBound(m.ProtoReflect(), maxRaw)
+		raw, ok = protoschema.ProtoJSONSizeBound(m.ProtoReflect(), maxRaw)
 		if !ok {
 			return publicDataEncodingRefusal()
 		}

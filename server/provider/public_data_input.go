@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -99,7 +100,7 @@ func (a *publicDataAdmission) inputCharge(read int) uint64 {
 	if read == a.readBytes {
 		return a.decodeCharge
 	}
-	return 4*uint64(read) + rpcwire.RequestDecodeChargeForInput(a.readBytes, read)
+	return 4*uint64(read) + protoschema.RequestDecodeChargeForInput(a.readBytes, read)
 }
 
 // A unary POST with no usable HTTP length borrows fixed scratch before
