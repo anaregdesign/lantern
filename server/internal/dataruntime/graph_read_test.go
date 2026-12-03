@@ -499,6 +499,7 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 	const largeScanLimit = 1 << 20
 	scanLimits := defaultScanLimits()
 	scanLimits.ScanMaxLimit = largeScanLimit
+	scanLimits.DeleteByPrefixDefaultLimit, scanLimits.DeleteByPrefixMaxLimit = 3, 3
 	s.WithScanLimits(scanLimits)
 	if got, err := s.Illuminate(ctx, &pb.IlluminateRequest{
 		Seed: "a", Weighting: pb.Weighting_WEIGHTING_BM25,
@@ -511,6 +512,9 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 	}
 	if result, err := s.GetEdges(ctx, &pb.GetEdgesRequest{Edges: []*pb.EdgeKey{{Tail: "a", Head: "a"}}}); result != nil || connect.CodeOf(err) != connect.CodeDataLoss {
 		t.Fatalf("durable edge lookup without certified source order = %v, %v", result, err)
+	}
+	if result, err := s.Public().DeleteEdgesByPrefix(ctx, &pb.DeleteEdgesByPrefixRequest{TailPrefix: "a", DryRun: true}); result != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("durable edge dry run without certified source order = %v, %v", result, err)
 	}
 	if err := rows.BuildSourceOrder(ctx, db); err != nil {
 		t.Fatal(err)
@@ -545,6 +549,46 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 		t.Fatal(err)
 	}
 	scoped := graphcache.WithQueryView(ctx, view)
+	t.Run("Edge prefix Delete dry run", func(t *testing.T) {
+		revision := db.CommittedRevision()
+		for _, tc := range []struct {
+			name       string
+			ctx        context.Context
+			headPrefix string
+			limit      uint32
+			want       uint64
+		}{
+			{name: "visible endpoints only", ctx: scoped, want: 2},
+			{name: "tail and head prefixes", ctx: scoped, headPrefix: "c", want: 1},
+			{name: "expired endpoint", ctx: ctx, headPrefix: "d"},
+			{name: "missing endpoint", ctx: ctx, headPrefix: "missing"},
+			{name: "zero aggregate", ctx: ctx, headPrefix: "b\x00"},
+			{name: "requested limit", ctx: ctx, limit: 1, want: 1},
+			{name: "configured maximum", ctx: ctx, limit: largeScanLimit, want: 3},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := s.Public().DeleteEdgesByPrefix(tc.ctx, &pb.DeleteEdgesByPrefixRequest{
+					TailPrefix: "a", HeadPrefix: tc.headPrefix, Limit: tc.limit, DryRun: true,
+				})
+				if err != nil || got.GetDeleted() != tc.want {
+					t.Fatalf("dry run = %v, %v, want %d", got, err, tc.want)
+				}
+			})
+		}
+		t.Run("legacy unlimited limit", func(t *testing.T) {
+			unlimited := scanLimits
+			unlimited.DeleteByPrefixDefaultLimit, unlimited.DeleteByPrefixMaxLimit = 0, 0
+			s.WithScanLimits(unlimited)
+			defer s.WithScanLimits(scanLimits)
+			got, err := s.Public().DeleteEdgesByPrefix(ctx, &pb.DeleteEdgesByPrefixRequest{TailPrefix: "a", DryRun: true})
+			if err != nil || got.GetDeleted() != 4 {
+				t.Fatalf("unlimited dry run = %v, %v, want 4", got, err)
+			}
+		})
+		if got := db.CommittedRevision(); got != revision {
+			t.Fatalf("dry run advanced the durable revision from %d to %d", revision, got)
+		}
+	})
 	var all []string
 	page := &pb.ScanVerticesRequest{Limit: 1, Order: pb.ScanOrder_SCAN_ORDER_DESC}
 	for {

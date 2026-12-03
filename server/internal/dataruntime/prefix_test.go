@@ -682,6 +682,12 @@ func TestEdgePrefixDeleteUsesAppliedViewWhilePeerDeleteAwaitsWAL(t *testing.T) {
 			if pending := svc.pendingMutations[peer][1]; pending == nil || !pending.applied {
 				t.Fatal("no applied peer Delete awaiting WAL repair")
 			}
+			preview := &pb.DeleteEdgesByPrefixRequest{
+				TailPrefix: request.GetTailPrefix(), HeadPrefix: request.GetHeadPrefix(), Limit: request.GetLimit(), DryRun: true,
+			}
+			if got, err := svc.Public().DeleteEdgesByPrefix(ctx, preview); got != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("durable dry run disclosed a count during pending WAL repair: %v, %v", got, err)
+			}
 			resp, err := svc.DeleteEdgesByPrefix(ctx, request)
 			if err != nil || resp.GetDeleted() != 1 {
 				t.Fatalf("prefix Delete during pending WAL = %v, %v", resp, err)
