@@ -2136,6 +2136,14 @@ const PeerStatusResponse$json = {
       '6': '.graph.v1.SnapshotFormat',
       '10': 'requiredSnapshotFormat'
     },
+    {
+      '1': 'native_resume',
+      '3': 5,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.NativeResumeLimits',
+      '10': 'nativeResume'
+    },
   ],
 };
 
@@ -2146,7 +2154,150 @@ final $typed_data.Uint8List peerStatusResponseDescriptor = $convert.base64Decode
     'KAsyFS5ncmFwaC52MS5PcmlnaW5TdGF0ZVIHb3JpZ2lucxI6ChlzZWFyY2hfY29uZmlnX2Zpbm'
     'dlcnByaW50GAMgASgJUhdzZWFyY2hDb25maWdGaW5nZXJwcmludBJSChhyZXF1aXJlZF9zbmFw'
     'c2hvdF9mb3JtYXQYBCABKA4yGC5ncmFwaC52MS5TbmFwc2hvdEZvcm1hdFIWcmVxdWlyZWRTbm'
-    'Fwc2hvdEZvcm1hdA==');
+    'Fwc2hvdEZvcm1hdBJBCg1uYXRpdmVfcmVzdW1lGAUgASgLMhwuZ3JhcGgudjEuTmF0aXZlUmVz'
+    'dW1lTGltaXRzUgxuYXRpdmVSZXN1bWU=');
+
+@$core.Deprecated('Use nativeResumeLimitsDescriptor instead')
+const NativeResumeLimits$json = {
+  '1': 'NativeResumeLimits',
+  '2': [
+    {'1': 'max_frame_bytes', '3': 1, '4': 1, '5': 13, '10': 'maxFrameBytes'},
+    {'1': 'max_origins', '3': 2, '4': 1, '5': 4, '10': 'maxOrigins'},
+  ],
+};
+
+/// Descriptor for `NativeResumeLimits`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List nativeResumeLimitsDescriptor = $convert.base64Decode(
+    'ChJOYXRpdmVSZXN1bWVMaW1pdHMSJgoPbWF4X2ZyYW1lX2J5dGVzGAEgASgNUg1tYXhGcmFtZU'
+    'J5dGVzEh8KC21heF9vcmlnaW5zGAIgASgEUgptYXhPcmlnaW5z');
+
+@$core.Deprecated('Use subscribeWithResumeRequestDescriptor instead')
+const SubscribeWithResumeRequest$json = {
+  '1': 'SubscribeWithResumeRequest',
+  '2': [
+    {
+      '1': 'header',
+      '3': 1,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.ResumeUploadHeader',
+      '9': 0,
+      '10': 'header'
+    },
+    {
+      '1': 'chunk',
+      '3': 2,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.ResumeUploadChunk',
+      '9': 0,
+      '10': 'chunk'
+    },
+    {
+      '1': 'seal',
+      '3': 3,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.ResumeUploadSeal',
+      '9': 0,
+      '10': 'seal'
+    },
+  ],
+  '8': [
+    {'1': 'frame'},
+  ],
+};
+
+/// Descriptor for `SubscribeWithResumeRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List subscribeWithResumeRequestDescriptor = $convert.base64Decode(
+    'ChpTdWJzY3JpYmVXaXRoUmVzdW1lUmVxdWVzdBI2CgZoZWFkZXIYASABKAsyHC5ncmFwaC52MS'
+    '5SZXN1bWVVcGxvYWRIZWFkZXJIAFIGaGVhZGVyEjMKBWNodW5rGAIgASgLMhsuZ3JhcGgudjEu'
+    'UmVzdW1lVXBsb2FkQ2h1bmtIAFIFY2h1bmsSMAoEc2VhbBgDIAEoCzIaLmdyYXBoLnYxLlJlc3'
+    'VtZVVwbG9hZFNlYWxIAFIEc2VhbEIHCgVmcmFtZQ==');
+
+@$core.Deprecated('Use resumeUploadHeaderDescriptor instead')
+const ResumeUploadHeader$json = {
+  '1': 'ResumeUploadHeader',
+  '2': [
+    {'1': 'namespace_format', '3': 1, '4': 1, '5': 9, '10': 'namespaceFormat'},
+    {
+      '1': 'accept_graph_mutations',
+      '3': 2,
+      '4': 1,
+      '5': 8,
+      '10': 'acceptGraphMutations'
+    },
+    {
+      '1': 'accept_receipt_envelopes',
+      '3': 3,
+      '4': 1,
+      '5': 8,
+      '10': 'acceptReceiptEnvelopes'
+    },
+    {
+      '1': 'excluded_graph_origin',
+      '3': 4,
+      '4': 1,
+      '5': 12,
+      '10': 'excludedGraphOrigin'
+    },
+    {'1': 'origin_count', '3': 5, '4': 1, '5': 4, '10': 'originCount'},
+    {'1': 'origin_sha256', '3': 6, '4': 1, '5': 12, '10': 'originSha256'},
+  ],
+};
+
+/// Descriptor for `ResumeUploadHeader`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List resumeUploadHeaderDescriptor = $convert.base64Decode(
+    'ChJSZXN1bWVVcGxvYWRIZWFkZXISKQoQbmFtZXNwYWNlX2Zvcm1hdBgBIAEoCVIPbmFtZXNwYW'
+    'NlRm9ybWF0EjQKFmFjY2VwdF9ncmFwaF9tdXRhdGlvbnMYAiABKAhSFGFjY2VwdEdyYXBoTXV0'
+    'YXRpb25zEjgKGGFjY2VwdF9yZWNlaXB0X2VudmVsb3BlcxgDIAEoCFIWYWNjZXB0UmVjZWlwdE'
+    'VudmVsb3BlcxIyChVleGNsdWRlZF9ncmFwaF9vcmlnaW4YBCABKAxSE2V4Y2x1ZGVkR3JhcGhP'
+    'cmlnaW4SIQoMb3JpZ2luX2NvdW50GAUgASgEUgtvcmlnaW5Db3VudBIjCg1vcmlnaW5fc2hhMj'
+    'U2GAYgASgMUgxvcmlnaW5TaGEyNTY=');
+
+@$core.Deprecated('Use resumeUploadChunkDescriptor instead')
+const ResumeUploadChunk$json = {
+  '1': 'ResumeUploadChunk',
+  '2': [
+    {'1': 'start', '3': 1, '4': 1, '5': 4, '10': 'start'},
+    {'1': 'rows', '3': 2, '4': 1, '5': 12, '10': 'rows'},
+  ],
+};
+
+/// Descriptor for `ResumeUploadChunk`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List resumeUploadChunkDescriptor = $convert.base64Decode(
+    'ChFSZXN1bWVVcGxvYWRDaHVuaxIUCgVzdGFydBgBIAEoBFIFc3RhcnQSEgoEcm93cxgCIAEoDF'
+    'IEcm93cw==');
+
+@$core.Deprecated('Use resumeUploadSealDescriptor instead')
+const ResumeUploadSeal$json = {
+  '1': 'ResumeUploadSeal',
+};
+
+/// Descriptor for `ResumeUploadSeal`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List resumeUploadSealDescriptor =
+    $convert.base64Decode('ChBSZXN1bWVVcGxvYWRTZWFs');
+
+@$core.Deprecated('Use subscribeWithResumeResponseDescriptor instead')
+const SubscribeWithResumeResponse$json = {
+  '1': 'SubscribeWithResumeResponse',
+  '2': [
+    {
+      '1': 'mutation',
+      '3': 1,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.Mutation',
+      '10': 'mutation'
+    },
+  ],
+};
+
+/// Descriptor for `SubscribeWithResumeResponse`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List subscribeWithResumeResponseDescriptor =
+    $convert.base64Decode(
+        'ChtTdWJzY3JpYmVXaXRoUmVzdW1lUmVzcG9uc2USLgoIbXV0YXRpb24YASABKAsyEi5ncmFwaC'
+        '52MS5NdXRhdGlvblIIbXV0YXRpb24=');
 
 const $core.Map<$core.String, $core.dynamic>
     LanternReplicationServiceBase$json = {
@@ -2267,6 +2418,7 @@ const $core.Map<$core.String, $core.Map<$core.String, $core.dynamic>>
   '.graph.v1.SnapshotOriginChunk': SnapshotOriginChunk$json,
   '.graph.v1.PeerStatusRequest': PeerStatusRequest$json,
   '.graph.v1.PeerStatusResponse': PeerStatusResponse$json,
+  '.graph.v1.NativeResumeLimits': NativeResumeLimits$json,
 };
 
 /// Descriptor for `LanternReplicationService`. Decode as a `google.protobuf.ServiceDescriptorProto`.
@@ -2276,3 +2428,92 @@ final $typed_data.Uint8List lanternReplicationServiceDescriptor = $convert.base6
     'EhkuZ3JhcGgudjEuU25hcHNob3RSZXF1ZXN0GhouZ3JhcGgudjEuU25hcHNob3RSZXNwb25zZT'
     'ABEkcKClBlZXJTdGF0dXMSGy5ncmFwaC52MS5QZWVyU3RhdHVzUmVxdWVzdBocLmdyYXBoLnYx'
     'LlBlZXJTdGF0dXNSZXNwb25zZQ==');
+
+const $core.Map<$core.String, $core.dynamic>
+    LanternNativeResumeServiceBase$json = {
+  '1': 'LanternNativeResumeService',
+  '2': [
+    {
+      '1': 'SubscribeWithResume',
+      '2': '.graph.v1.SubscribeWithResumeRequest',
+      '3': '.graph.v1.SubscribeWithResumeResponse',
+      '5': true,
+      '6': true
+    },
+  ],
+};
+
+@$core.Deprecated('Use lanternNativeResumeServiceDescriptor instead')
+const $core.Map<$core.String, $core.Map<$core.String, $core.dynamic>>
+    LanternNativeResumeServiceBase$messageJson = {
+  '.graph.v1.SubscribeWithResumeRequest': SubscribeWithResumeRequest$json,
+  '.graph.v1.ResumeUploadHeader': ResumeUploadHeader$json,
+  '.graph.v1.ResumeUploadChunk': ResumeUploadChunk$json,
+  '.graph.v1.ResumeUploadSeal': ResumeUploadSeal$json,
+  '.graph.v1.SubscribeWithResumeResponse': SubscribeWithResumeResponse$json,
+  '.graph.v1.Mutation': Mutation$json,
+  '.graph.v1.HLCTimestamp': HLCTimestamp$json,
+  '.graph.v1.MutationOp': MutationOp$json,
+  '.graph.v1.PutVertexRequest': $0.PutVertexRequest$json,
+  '.graph.v1.Vertex': $0.Vertex$json,
+  '.google.protobuf.Timestamp': $1.Timestamp$json,
+  '.google.protobuf.Duration': $2.Duration$json,
+  '.graph.v1.MutationReceiptContext': $0.MutationReceiptContext$json,
+  '.graph.v1.ReceiptEndpoint': $0.ReceiptEndpoint$json,
+  '.graph.v1.PutVerticesRequest': $0.PutVerticesRequest$json,
+  '.graph.v1.DeleteVertexRequest': $0.DeleteVertexRequest$json,
+  '.graph.v1.DeleteVerticesRequest': $0.DeleteVerticesRequest$json,
+  '.graph.v1.DeleteVerticesByPrefixRequest':
+      $0.DeleteVerticesByPrefixRequest$json,
+  '.graph.v1.AddEdgeRequest': $0.AddEdgeRequest$json,
+  '.graph.v1.Edge': $0.Edge$json,
+  '.graph.v1.AddEdgesRequest': $0.AddEdgesRequest$json,
+  '.graph.v1.PutEdgeRequest': $0.PutEdgeRequest$json,
+  '.graph.v1.PutEdgesRequest': $0.PutEdgesRequest$json,
+  '.graph.v1.DeleteEdgeRequest': $0.DeleteEdgeRequest$json,
+  '.graph.v1.DeleteEdgesRequest': $0.DeleteEdgesRequest$json,
+  '.graph.v1.EdgeKey': $0.EdgeKey$json,
+  '.graph.v1.DeleteEdgesByPrefixRequest': $0.DeleteEdgesByPrefixRequest$json,
+  '.graph.v1.ReplicatedPutVertices': ReplicatedPutVertices$json,
+  '.graph.v1.ReplicatedPutVertex': ReplicatedPutVertex$json,
+  '.graph.v1.VertexCausalBarrier': VertexCausalBarrier$json,
+  '.graph.v1.ReplicatedPutEdges': ReplicatedPutEdges$json,
+  '.graph.v1.ReplicatedPutEdge': ReplicatedPutEdge$json,
+  '.graph.v1.EdgeCausalBarrier': EdgeCausalBarrier$json,
+  '.graph.v1.ReplicatedReceiptEdgeDelete': ReplicatedReceiptEdgeDelete$json,
+  '.graph.v1.ReplicatedReceiptEdgeDeleteItem':
+      ReplicatedReceiptEdgeDeleteItem$json,
+  '.graph.v1.MutationReceipt': $0.MutationReceipt$json,
+  '.graph.v1.ReceiptResult': $0.ReceiptResult$json,
+  '.graph.v1.ReplicatedReceiptVertexPut': ReplicatedReceiptVertexPut$json,
+  '.graph.v1.ReplicatedReceiptVertexPutItem':
+      ReplicatedReceiptVertexPutItem$json,
+  '.graph.v1.ReplicatedReceiptVertexDelete': ReplicatedReceiptVertexDelete$json,
+  '.graph.v1.ReplicatedReceiptVertexDeleteItem':
+      ReplicatedReceiptVertexDeleteItem$json,
+  '.graph.v1.ReplicatedReceiptEdgeAdd': ReplicatedReceiptEdgeAdd$json,
+  '.graph.v1.ReplicatedReceiptEdgeAddItem': ReplicatedReceiptEdgeAddItem$json,
+  '.graph.v1.DeleteEdgeContributionRequest':
+      $0.DeleteEdgeContributionRequest$json,
+  '.graph.v1.DeleteEdgeContributionsRequest':
+      $0.DeleteEdgeContributionsRequest$json,
+  '.graph.v1.EdgeContributionKey': $0.EdgeContributionKey$json,
+  '.graph.v1.ReplicatedReceiptEdgeContributionDelete':
+      ReplicatedReceiptEdgeContributionDelete$json,
+  '.graph.v1.ReplicatedReceiptEdgeContributionDeleteItem':
+      ReplicatedReceiptEdgeContributionDeleteItem$json,
+  '.graph.v1.EdgeCreateEffect': EdgeCreateEffect$json,
+  '.graph.v1.EdgeCreateEffectItem': EdgeCreateEffectItem$json,
+  '.graph.v1.ReplicatedGraphMutation': ReplicatedGraphMutation$json,
+  '.graph.v1.ReplicatedGraphMutationItem': ReplicatedGraphMutationItem$json,
+  '.graph.v1.GraphMutationItem': $0.GraphMutationItem$json,
+  '.graph.v1.GraphMutationEdgeAdd': $0.GraphMutationEdgeAdd$json,
+  '.graph.v1.GraphMutationProjection': GraphMutationProjection$json,
+};
+
+/// Descriptor for `LanternNativeResumeService`. Decode as a `google.protobuf.ServiceDescriptorProto`.
+final $typed_data.Uint8List lanternNativeResumeServiceDescriptor =
+    $convert.base64Decode(
+        'ChpMYW50ZXJuTmF0aXZlUmVzdW1lU2VydmljZRJmChNTdWJzY3JpYmVXaXRoUmVzdW1lEiQuZ3'
+        'JhcGgudjEuU3Vic2NyaWJlV2l0aFJlc3VtZVJlcXVlc3QaJS5ncmFwaC52MS5TdWJzY3JpYmVX'
+        'aXRoUmVzdW1lUmVzcG9uc2UoATAB');

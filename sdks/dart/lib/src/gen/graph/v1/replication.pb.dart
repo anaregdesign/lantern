@@ -5659,6 +5659,7 @@ class PeerStatusResponse extends $pb.GeneratedMessage {
     $core.Iterable<OriginState>? origins,
     $core.String? searchConfigFingerprint,
     SnapshotFormat? requiredSnapshotFormat,
+    NativeResumeLimits? nativeResume,
     $core.String? namespaceFormat,
   }) {
     final result = create();
@@ -5668,6 +5669,7 @@ class PeerStatusResponse extends $pb.GeneratedMessage {
       result.searchConfigFingerprint = searchConfigFingerprint;
     if (requiredSnapshotFormat != null)
       result.requiredSnapshotFormat = requiredSnapshotFormat;
+    if (nativeResume != null) result.nativeResume = nativeResume;
     if (namespaceFormat != null) result.namespaceFormat = namespaceFormat;
     return result;
   }
@@ -5695,6 +5697,8 @@ class PeerStatusResponse extends $pb.GeneratedMessage {
         defaultOrMaker: SnapshotFormat.SNAPSHOT_FORMAT_UNSPECIFIED,
         valueOf: SnapshotFormat.valueOf,
         enumValues: SnapshotFormat.values)
+    ..aOM<NativeResumeLimits>(5, _omitFieldNames ? '' : 'nativeResume',
+        subBuilder: NativeResumeLimits.create)
     ..aOS(20, _omitFieldNames ? '' : 'namespaceFormat')
     ..hasRequiredFields = false;
 
@@ -5755,14 +5759,511 @@ class PeerStatusResponse extends $pb.GeneratedMessage {
   @$pb.TagNumber(4)
   void clearRequiredSnapshotFormat() => $_clearField(4);
 
+  /// Present on authenticated peer status when the responder accepts counted
+  /// Resume requests for the same durable state profile.
+  @$pb.TagNumber(5)
+  NativeResumeLimits get nativeResume => $_getN(4);
+  @$pb.TagNumber(5)
+  set nativeResume(NativeResumeLimits value) => $_setField(5, value);
+  @$pb.TagNumber(5)
+  $core.bool hasNativeResume() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearNativeResume() => $_clearField(5);
+  @$pb.TagNumber(5)
+  NativeResumeLimits ensureNativeResume() => $_ensure(4);
+
   @$pb.TagNumber(20)
-  $core.String get namespaceFormat => $_getSZ(4);
+  $core.String get namespaceFormat => $_getSZ(5);
   @$pb.TagNumber(20)
-  set namespaceFormat($core.String value) => $_setString(4, value);
+  set namespaceFormat($core.String value) => $_setString(5, value);
   @$pb.TagNumber(20)
-  $core.bool hasNamespaceFormat() => $_has(4);
+  $core.bool hasNamespaceFormat() => $_has(5);
   @$pb.TagNumber(20)
   void clearNamespaceFormat() => $_clearField(20);
+}
+
+class NativeResumeLimits extends $pb.GeneratedMessage {
+  factory NativeResumeLimits({
+    $core.int? maxFrameBytes,
+    $fixnum.Int64? maxOrigins,
+  }) {
+    final result = create();
+    if (maxFrameBytes != null) result.maxFrameBytes = maxFrameBytes;
+    if (maxOrigins != null) result.maxOrigins = maxOrigins;
+    return result;
+  }
+
+  NativeResumeLimits._();
+
+  factory NativeResumeLimits.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory NativeResumeLimits.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'NativeResumeLimits',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
+      createEmptyInstance: create)
+    ..a<$core.int>(
+        1, _omitFieldNames ? '' : 'maxFrameBytes', $pb.PbFieldType.OU3)
+    ..a<$fixnum.Int64>(
+        2, _omitFieldNames ? '' : 'maxOrigins', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  NativeResumeLimits clone() => NativeResumeLimits()..mergeFromMessage(this);
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  NativeResumeLimits copyWith(void Function(NativeResumeLimits) updates) =>
+      super.copyWith((message) => updates(message as NativeResumeLimits))
+          as NativeResumeLimits;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static NativeResumeLimits create() => NativeResumeLimits._();
+  @$core.override
+  NativeResumeLimits createEmptyInstance() => create();
+  static $pb.PbList<NativeResumeLimits> createRepeated() =>
+      $pb.PbList<NativeResumeLimits>();
+  @$core.pragma('dart2js:noInline')
+  static NativeResumeLimits getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<NativeResumeLimits>(create);
+  static NativeResumeLimits? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.int get maxFrameBytes => $_getIZ(0);
+  @$pb.TagNumber(1)
+  set maxFrameBytes($core.int value) => $_setUnsignedInt32(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasMaxFrameBytes() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearMaxFrameBytes() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $fixnum.Int64 get maxOrigins => $_getI64(1);
+  @$pb.TagNumber(2)
+  set maxOrigins($fixnum.Int64 value) => $_setInt64(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasMaxOrigins() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearMaxOrigins() => $_clearField(2);
+}
+
+enum SubscribeWithResumeRequest_Frame { header, chunk, seal, notSet }
+
+/// Private binary native Subscribe requests send exactly one header, contiguous
+/// Origin chunks, one seal, then close the request side. The responder checks
+/// the complete upload before certifying retained history and registering live
+/// delivery. This request carries neither a replica-local position nor a
+/// Snapshot tail reservation.
+class SubscribeWithResumeRequest extends $pb.GeneratedMessage {
+  factory SubscribeWithResumeRequest({
+    ResumeUploadHeader? header,
+    ResumeUploadChunk? chunk,
+    ResumeUploadSeal? seal,
+  }) {
+    final result = create();
+    if (header != null) result.header = header;
+    if (chunk != null) result.chunk = chunk;
+    if (seal != null) result.seal = seal;
+    return result;
+  }
+
+  SubscribeWithResumeRequest._();
+
+  factory SubscribeWithResumeRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory SubscribeWithResumeRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static const $core.Map<$core.int, SubscribeWithResumeRequest_Frame>
+      _SubscribeWithResumeRequest_FrameByTag = {
+    1: SubscribeWithResumeRequest_Frame.header,
+    2: SubscribeWithResumeRequest_Frame.chunk,
+    3: SubscribeWithResumeRequest_Frame.seal,
+    0: SubscribeWithResumeRequest_Frame.notSet
+  };
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SubscribeWithResumeRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
+      createEmptyInstance: create)
+    ..oo(0, [1, 2, 3])
+    ..aOM<ResumeUploadHeader>(1, _omitFieldNames ? '' : 'header',
+        subBuilder: ResumeUploadHeader.create)
+    ..aOM<ResumeUploadChunk>(2, _omitFieldNames ? '' : 'chunk',
+        subBuilder: ResumeUploadChunk.create)
+    ..aOM<ResumeUploadSeal>(3, _omitFieldNames ? '' : 'seal',
+        subBuilder: ResumeUploadSeal.create)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SubscribeWithResumeRequest clone() =>
+      SubscribeWithResumeRequest()..mergeFromMessage(this);
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SubscribeWithResumeRequest copyWith(
+          void Function(SubscribeWithResumeRequest) updates) =>
+      super.copyWith(
+              (message) => updates(message as SubscribeWithResumeRequest))
+          as SubscribeWithResumeRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static SubscribeWithResumeRequest create() => SubscribeWithResumeRequest._();
+  @$core.override
+  SubscribeWithResumeRequest createEmptyInstance() => create();
+  static $pb.PbList<SubscribeWithResumeRequest> createRepeated() =>
+      $pb.PbList<SubscribeWithResumeRequest>();
+  @$core.pragma('dart2js:noInline')
+  static SubscribeWithResumeRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SubscribeWithResumeRequest>(create);
+  static SubscribeWithResumeRequest? _defaultInstance;
+
+  SubscribeWithResumeRequest_Frame whichFrame() =>
+      _SubscribeWithResumeRequest_FrameByTag[$_whichOneof(0)]!;
+  void clearFrame() => $_clearField($_whichOneof(0));
+
+  @$pb.TagNumber(1)
+  ResumeUploadHeader get header => $_getN(0);
+  @$pb.TagNumber(1)
+  set header(ResumeUploadHeader value) => $_setField(1, value);
+  @$pb.TagNumber(1)
+  $core.bool hasHeader() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearHeader() => $_clearField(1);
+  @$pb.TagNumber(1)
+  ResumeUploadHeader ensureHeader() => $_ensure(0);
+
+  @$pb.TagNumber(2)
+  ResumeUploadChunk get chunk => $_getN(1);
+  @$pb.TagNumber(2)
+  set chunk(ResumeUploadChunk value) => $_setField(2, value);
+  @$pb.TagNumber(2)
+  $core.bool hasChunk() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearChunk() => $_clearField(2);
+  @$pb.TagNumber(2)
+  ResumeUploadChunk ensureChunk() => $_ensure(1);
+
+  @$pb.TagNumber(3)
+  ResumeUploadSeal get seal => $_getN(2);
+  @$pb.TagNumber(3)
+  set seal(ResumeUploadSeal value) => $_setField(3, value);
+  @$pb.TagNumber(3)
+  $core.bool hasSeal() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearSeal() => $_clearField(3);
+  @$pb.TagNumber(3)
+  ResumeUploadSeal ensureSeal() => $_ensure(2);
+}
+
+class ResumeUploadHeader extends $pb.GeneratedMessage {
+  factory ResumeUploadHeader({
+    $core.String? namespaceFormat,
+    $core.bool? acceptGraphMutations,
+    $core.bool? acceptReceiptEnvelopes,
+    $core.List<$core.int>? excludedGraphOrigin,
+    $fixnum.Int64? originCount,
+    $core.List<$core.int>? originSha256,
+  }) {
+    final result = create();
+    if (namespaceFormat != null) result.namespaceFormat = namespaceFormat;
+    if (acceptGraphMutations != null)
+      result.acceptGraphMutations = acceptGraphMutations;
+    if (acceptReceiptEnvelopes != null)
+      result.acceptReceiptEnvelopes = acceptReceiptEnvelopes;
+    if (excludedGraphOrigin != null)
+      result.excludedGraphOrigin = excludedGraphOrigin;
+    if (originCount != null) result.originCount = originCount;
+    if (originSha256 != null) result.originSha256 = originSha256;
+    return result;
+  }
+
+  ResumeUploadHeader._();
+
+  factory ResumeUploadHeader.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory ResumeUploadHeader.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ResumeUploadHeader',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
+      createEmptyInstance: create)
+    ..aOS(1, _omitFieldNames ? '' : 'namespaceFormat')
+    ..aOB(2, _omitFieldNames ? '' : 'acceptGraphMutations')
+    ..aOB(3, _omitFieldNames ? '' : 'acceptReceiptEnvelopes')
+    ..a<$core.List<$core.int>>(
+        4, _omitFieldNames ? '' : 'excludedGraphOrigin', $pb.PbFieldType.OY)
+    ..a<$fixnum.Int64>(
+        5, _omitFieldNames ? '' : 'originCount', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$core.List<$core.int>>(
+        6, _omitFieldNames ? '' : 'originSha256', $pb.PbFieldType.OY)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ResumeUploadHeader clone() => ResumeUploadHeader()..mergeFromMessage(this);
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ResumeUploadHeader copyWith(void Function(ResumeUploadHeader) updates) =>
+      super.copyWith((message) => updates(message as ResumeUploadHeader))
+          as ResumeUploadHeader;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static ResumeUploadHeader create() => ResumeUploadHeader._();
+  @$core.override
+  ResumeUploadHeader createEmptyInstance() => create();
+  static $pb.PbList<ResumeUploadHeader> createRepeated() =>
+      $pb.PbList<ResumeUploadHeader>();
+  @$core.pragma('dart2js:noInline')
+  static ResumeUploadHeader getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<ResumeUploadHeader>(create);
+  static ResumeUploadHeader? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get namespaceFormat => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set namespaceFormat($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasNamespaceFormat() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearNamespaceFormat() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.bool get acceptGraphMutations => $_getBF(1);
+  @$pb.TagNumber(2)
+  set acceptGraphMutations($core.bool value) => $_setBool(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasAcceptGraphMutations() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearAcceptGraphMutations() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.bool get acceptReceiptEnvelopes => $_getBF(2);
+  @$pb.TagNumber(3)
+  set acceptReceiptEnvelopes($core.bool value) => $_setBool(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasAcceptReceiptEnvelopes() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearAcceptReceiptEnvelopes() => $_clearField(3);
+
+  /// Optional GraphOnly self exclusion. When present, this is a nonzero
+  /// 16-byte Origin that also appears in the counted section.
+  @$pb.TagNumber(4)
+  $core.List<$core.int> get excludedGraphOrigin => $_getN(3);
+  @$pb.TagNumber(4)
+  set excludedGraphOrigin($core.List<$core.int> value) => $_setBytes(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasExcludedGraphOrigin() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearExcludedGraphOrigin() => $_clearField(4);
+
+  @$pb.TagNumber(5)
+  $fixnum.Int64 get originCount => $_getI64(4);
+  @$pb.TagNumber(5)
+  set originCount($fixnum.Int64 value) => $_setInt64(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasOriginCount() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearOriginCount() => $_clearField(5);
+
+  /// SHA-256 over the complete ordered raw row section, including the empty
+  /// section's digest when origin_count is zero.
+  @$pb.TagNumber(6)
+  $core.List<$core.int> get originSha256 => $_getN(5);
+  @$pb.TagNumber(6)
+  set originSha256($core.List<$core.int> value) => $_setBytes(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasOriginSha256() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearOriginSha256() => $_clearField(6);
+}
+
+class ResumeUploadChunk extends $pb.GeneratedMessage {
+  factory ResumeUploadChunk({
+    $fixnum.Int64? start,
+    $core.List<$core.int>? rows,
+  }) {
+    final result = create();
+    if (start != null) result.start = start;
+    if (rows != null) result.rows = rows;
+    return result;
+  }
+
+  ResumeUploadChunk._();
+
+  factory ResumeUploadChunk.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory ResumeUploadChunk.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ResumeUploadChunk',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
+      createEmptyInstance: create)
+    ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'start', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$core.List<$core.int>>(
+        2, _omitFieldNames ? '' : 'rows', $pb.PbFieldType.OY)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ResumeUploadChunk clone() => ResumeUploadChunk()..mergeFromMessage(this);
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ResumeUploadChunk copyWith(void Function(ResumeUploadChunk) updates) =>
+      super.copyWith((message) => updates(message as ResumeUploadChunk))
+          as ResumeUploadChunk;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static ResumeUploadChunk create() => ResumeUploadChunk._();
+  @$core.override
+  ResumeUploadChunk createEmptyInstance() => create();
+  static $pb.PbList<ResumeUploadChunk> createRepeated() =>
+      $pb.PbList<ResumeUploadChunk>();
+  @$core.pragma('dart2js:noInline')
+  static ResumeUploadChunk getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<ResumeUploadChunk>(create);
+  static ResumeUploadChunk? _defaultInstance;
+
+  /// Zero-based row offset. Rows are 24 bytes each: 16-byte Origin followed
+  /// by the last committed uint64 sequence in big-endian order.
+  @$pb.TagNumber(1)
+  $fixnum.Int64 get start => $_getI64(0);
+  @$pb.TagNumber(1)
+  set start($fixnum.Int64 value) => $_setInt64(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasStart() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearStart() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.List<$core.int> get rows => $_getN(1);
+  @$pb.TagNumber(2)
+  set rows($core.List<$core.int> value) => $_setBytes(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasRows() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearRows() => $_clearField(2);
+}
+
+class ResumeUploadSeal extends $pb.GeneratedMessage {
+  factory ResumeUploadSeal() => create();
+
+  ResumeUploadSeal._();
+
+  factory ResumeUploadSeal.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory ResumeUploadSeal.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ResumeUploadSeal',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
+      createEmptyInstance: create)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ResumeUploadSeal clone() => ResumeUploadSeal()..mergeFromMessage(this);
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ResumeUploadSeal copyWith(void Function(ResumeUploadSeal) updates) =>
+      super.copyWith((message) => updates(message as ResumeUploadSeal))
+          as ResumeUploadSeal;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static ResumeUploadSeal create() => ResumeUploadSeal._();
+  @$core.override
+  ResumeUploadSeal createEmptyInstance() => create();
+  static $pb.PbList<ResumeUploadSeal> createRepeated() =>
+      $pb.PbList<ResumeUploadSeal>();
+  @$core.pragma('dart2js:noInline')
+  static ResumeUploadSeal getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<ResumeUploadSeal>(create);
+  static ResumeUploadSeal? _defaultInstance;
+}
+
+class SubscribeWithResumeResponse extends $pb.GeneratedMessage {
+  factory SubscribeWithResumeResponse({
+    Mutation? mutation,
+  }) {
+    final result = create();
+    if (mutation != null) result.mutation = mutation;
+    return result;
+  }
+
+  SubscribeWithResumeResponse._();
+
+  factory SubscribeWithResumeResponse.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory SubscribeWithResumeResponse.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SubscribeWithResumeResponse',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
+      createEmptyInstance: create)
+    ..aOM<Mutation>(1, _omitFieldNames ? '' : 'mutation',
+        subBuilder: Mutation.create)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SubscribeWithResumeResponse clone() =>
+      SubscribeWithResumeResponse()..mergeFromMessage(this);
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SubscribeWithResumeResponse copyWith(
+          void Function(SubscribeWithResumeResponse) updates) =>
+      super.copyWith(
+              (message) => updates(message as SubscribeWithResumeResponse))
+          as SubscribeWithResumeResponse;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static SubscribeWithResumeResponse create() =>
+      SubscribeWithResumeResponse._();
+  @$core.override
+  SubscribeWithResumeResponse createEmptyInstance() => create();
+  static $pb.PbList<SubscribeWithResumeResponse> createRepeated() =>
+      $pb.PbList<SubscribeWithResumeResponse>();
+  @$core.pragma('dart2js:noInline')
+  static SubscribeWithResumeResponse getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SubscribeWithResumeResponse>(create);
+  static SubscribeWithResumeResponse? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  Mutation get mutation => $_getN(0);
+  @$pb.TagNumber(1)
+  set mutation(Mutation value) => $_setField(1, value);
+  @$pb.TagNumber(1)
+  $core.bool hasMutation() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearMutation() => $_clearField(1);
+  @$pb.TagNumber(1)
+  Mutation ensureMutation() => $_ensure(0);
 }
 
 /// LanternReplicationService carries the peer-to-peer (and CDC) replication
@@ -5843,6 +6344,22 @@ class LanternReplicationServiceApi {
           $pb.ClientContext? ctx, PeerStatusRequest request) =>
       _client.invoke<PeerStatusResponse>(ctx, 'LanternReplicationService',
           'PeerStatus', request, PeerStatusResponse());
+}
+
+/// Native-only portable replication over the signed private HTTP/2 listener.
+class LanternNativeResumeServiceApi {
+  final $pb.RpcClient _client;
+
+  LanternNativeResumeServiceApi(this._client);
+
+  $async.Future<SubscribeWithResumeResponse> subscribeWithResume(
+          $pb.ClientContext? ctx, SubscribeWithResumeRequest request) =>
+      _client.invoke<SubscribeWithResumeResponse>(
+          ctx,
+          'LanternNativeResumeService',
+          'SubscribeWithResume',
+          request,
+          SubscribeWithResumeResponse());
 }
 
 const $core.bool _omitFieldNames =

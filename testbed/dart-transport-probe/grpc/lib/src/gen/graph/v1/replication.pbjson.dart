@@ -2133,6 +2133,14 @@ const PeerStatusResponse$json = {
       '6': '.graph.v1.SnapshotFormat',
       '10': 'requiredSnapshotFormat'
     },
+    {
+      '1': 'native_resume',
+      '3': 5,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.NativeResumeLimits',
+      '10': 'nativeResume'
+    },
   ],
 };
 
@@ -2143,4 +2151,147 @@ final $typed_data.Uint8List peerStatusResponseDescriptor = $convert.base64Decode
     'KAsyFS5ncmFwaC52MS5PcmlnaW5TdGF0ZVIHb3JpZ2lucxI6ChlzZWFyY2hfY29uZmlnX2Zpbm'
     'dlcnByaW50GAMgASgJUhdzZWFyY2hDb25maWdGaW5nZXJwcmludBJSChhyZXF1aXJlZF9zbmFw'
     'c2hvdF9mb3JtYXQYBCABKA4yGC5ncmFwaC52MS5TbmFwc2hvdEZvcm1hdFIWcmVxdWlyZWRTbm'
-    'Fwc2hvdEZvcm1hdA==');
+    'Fwc2hvdEZvcm1hdBJBCg1uYXRpdmVfcmVzdW1lGAUgASgLMhwuZ3JhcGgudjEuTmF0aXZlUmVz'
+    'dW1lTGltaXRzUgxuYXRpdmVSZXN1bWU=');
+
+@$core.Deprecated('Use nativeResumeLimitsDescriptor instead')
+const NativeResumeLimits$json = {
+  '1': 'NativeResumeLimits',
+  '2': [
+    {'1': 'max_frame_bytes', '3': 1, '4': 1, '5': 13, '10': 'maxFrameBytes'},
+    {'1': 'max_origins', '3': 2, '4': 1, '5': 4, '10': 'maxOrigins'},
+  ],
+};
+
+/// Descriptor for `NativeResumeLimits`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List nativeResumeLimitsDescriptor = $convert.base64Decode(
+    'ChJOYXRpdmVSZXN1bWVMaW1pdHMSJgoPbWF4X2ZyYW1lX2J5dGVzGAEgASgNUg1tYXhGcmFtZU'
+    'J5dGVzEh8KC21heF9vcmlnaW5zGAIgASgEUgptYXhPcmlnaW5z');
+
+@$core.Deprecated('Use subscribeWithResumeRequestDescriptor instead')
+const SubscribeWithResumeRequest$json = {
+  '1': 'SubscribeWithResumeRequest',
+  '2': [
+    {
+      '1': 'header',
+      '3': 1,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.ResumeUploadHeader',
+      '9': 0,
+      '10': 'header'
+    },
+    {
+      '1': 'chunk',
+      '3': 2,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.ResumeUploadChunk',
+      '9': 0,
+      '10': 'chunk'
+    },
+    {
+      '1': 'seal',
+      '3': 3,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.ResumeUploadSeal',
+      '9': 0,
+      '10': 'seal'
+    },
+  ],
+  '8': [
+    {'1': 'frame'},
+  ],
+};
+
+/// Descriptor for `SubscribeWithResumeRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List subscribeWithResumeRequestDescriptor = $convert.base64Decode(
+    'ChpTdWJzY3JpYmVXaXRoUmVzdW1lUmVxdWVzdBI2CgZoZWFkZXIYASABKAsyHC5ncmFwaC52MS'
+    '5SZXN1bWVVcGxvYWRIZWFkZXJIAFIGaGVhZGVyEjMKBWNodW5rGAIgASgLMhsuZ3JhcGgudjEu'
+    'UmVzdW1lVXBsb2FkQ2h1bmtIAFIFY2h1bmsSMAoEc2VhbBgDIAEoCzIaLmdyYXBoLnYxLlJlc3'
+    'VtZVVwbG9hZFNlYWxIAFIEc2VhbEIHCgVmcmFtZQ==');
+
+@$core.Deprecated('Use resumeUploadHeaderDescriptor instead')
+const ResumeUploadHeader$json = {
+  '1': 'ResumeUploadHeader',
+  '2': [
+    {'1': 'namespace_format', '3': 1, '4': 1, '5': 9, '10': 'namespaceFormat'},
+    {
+      '1': 'accept_graph_mutations',
+      '3': 2,
+      '4': 1,
+      '5': 8,
+      '10': 'acceptGraphMutations'
+    },
+    {
+      '1': 'accept_receipt_envelopes',
+      '3': 3,
+      '4': 1,
+      '5': 8,
+      '10': 'acceptReceiptEnvelopes'
+    },
+    {
+      '1': 'excluded_graph_origin',
+      '3': 4,
+      '4': 1,
+      '5': 12,
+      '10': 'excludedGraphOrigin'
+    },
+    {'1': 'origin_count', '3': 5, '4': 1, '5': 4, '10': 'originCount'},
+    {'1': 'origin_sha256', '3': 6, '4': 1, '5': 12, '10': 'originSha256'},
+  ],
+};
+
+/// Descriptor for `ResumeUploadHeader`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List resumeUploadHeaderDescriptor = $convert.base64Decode(
+    'ChJSZXN1bWVVcGxvYWRIZWFkZXISKQoQbmFtZXNwYWNlX2Zvcm1hdBgBIAEoCVIPbmFtZXNwYW'
+    'NlRm9ybWF0EjQKFmFjY2VwdF9ncmFwaF9tdXRhdGlvbnMYAiABKAhSFGFjY2VwdEdyYXBoTXV0'
+    'YXRpb25zEjgKGGFjY2VwdF9yZWNlaXB0X2VudmVsb3BlcxgDIAEoCFIWYWNjZXB0UmVjZWlwdE'
+    'VudmVsb3BlcxIyChVleGNsdWRlZF9ncmFwaF9vcmlnaW4YBCABKAxSE2V4Y2x1ZGVkR3JhcGhP'
+    'cmlnaW4SIQoMb3JpZ2luX2NvdW50GAUgASgEUgtvcmlnaW5Db3VudBIjCg1vcmlnaW5fc2hhMj'
+    'U2GAYgASgMUgxvcmlnaW5TaGEyNTY=');
+
+@$core.Deprecated('Use resumeUploadChunkDescriptor instead')
+const ResumeUploadChunk$json = {
+  '1': 'ResumeUploadChunk',
+  '2': [
+    {'1': 'start', '3': 1, '4': 1, '5': 4, '10': 'start'},
+    {'1': 'rows', '3': 2, '4': 1, '5': 12, '10': 'rows'},
+  ],
+};
+
+/// Descriptor for `ResumeUploadChunk`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List resumeUploadChunkDescriptor = $convert.base64Decode(
+    'ChFSZXN1bWVVcGxvYWRDaHVuaxIUCgVzdGFydBgBIAEoBFIFc3RhcnQSEgoEcm93cxgCIAEoDF'
+    'IEcm93cw==');
+
+@$core.Deprecated('Use resumeUploadSealDescriptor instead')
+const ResumeUploadSeal$json = {
+  '1': 'ResumeUploadSeal',
+};
+
+/// Descriptor for `ResumeUploadSeal`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List resumeUploadSealDescriptor =
+    $convert.base64Decode('ChBSZXN1bWVVcGxvYWRTZWFs');
+
+@$core.Deprecated('Use subscribeWithResumeResponseDescriptor instead')
+const SubscribeWithResumeResponse$json = {
+  '1': 'SubscribeWithResumeResponse',
+  '2': [
+    {
+      '1': 'mutation',
+      '3': 1,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.Mutation',
+      '10': 'mutation'
+    },
+  ],
+};
+
+/// Descriptor for `SubscribeWithResumeResponse`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List subscribeWithResumeResponseDescriptor =
+    $convert.base64Decode(
+        'ChtTdWJzY3JpYmVXaXRoUmVzdW1lUmVzcG9uc2USLgoIbXV0YXRpb24YASABKAsyEi5ncmFwaC'
+        '52MS5NdXRhdGlvblIIbXV0YXRpb24=');

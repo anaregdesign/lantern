@@ -188,3 +188,55 @@ abstract class LanternReplicationServiceBase extends $grpc.Service {
   $async.Future<$0.PeerStatusResponse> peerStatus(
       $grpc.ServiceCall call, $0.PeerStatusRequest request);
 }
+
+/// Native-only portable replication over the signed private HTTP/2 listener.
+@$pb.GrpcServiceName('graph.v1.LanternNativeResumeService')
+class LanternNativeResumeServiceClient extends $grpc.Client {
+  /// The hostname for this service.
+  static const $core.String defaultHost = '';
+
+  /// OAuth scopes needed for the client.
+  static const $core.List<$core.String> oauthScopes = [
+    '',
+  ];
+
+  LanternNativeResumeServiceClient(super.channel,
+      {super.options, super.interceptors});
+
+  $grpc.ResponseStream<$0.SubscribeWithResumeResponse> subscribeWithResume(
+    $async.Stream<$0.SubscribeWithResumeRequest> request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createStreamingCall(_$subscribeWithResume, request,
+        options: options);
+  }
+
+  // method descriptors
+
+  static final _$subscribeWithResume = $grpc.ClientMethod<
+          $0.SubscribeWithResumeRequest, $0.SubscribeWithResumeResponse>(
+      '/graph.v1.LanternNativeResumeService/SubscribeWithResume',
+      ($0.SubscribeWithResumeRequest value) => value.writeToBuffer(),
+      $0.SubscribeWithResumeResponse.fromBuffer);
+}
+
+@$pb.GrpcServiceName('graph.v1.LanternNativeResumeService')
+abstract class LanternNativeResumeServiceBase extends $grpc.Service {
+  $core.String get $name => 'graph.v1.LanternNativeResumeService';
+
+  LanternNativeResumeServiceBase() {
+    $addMethod($grpc.ServiceMethod<$0.SubscribeWithResumeRequest,
+            $0.SubscribeWithResumeResponse>(
+        'SubscribeWithResume',
+        subscribeWithResume,
+        true,
+        true,
+        ($core.List<$core.int> value) =>
+            $0.SubscribeWithResumeRequest.fromBuffer(value),
+        ($0.SubscribeWithResumeResponse value) => value.writeToBuffer()));
+  }
+
+  $async.Stream<$0.SubscribeWithResumeResponse> subscribeWithResume(
+      $grpc.ServiceCall call,
+      $async.Stream<$0.SubscribeWithResumeRequest> request);
+}

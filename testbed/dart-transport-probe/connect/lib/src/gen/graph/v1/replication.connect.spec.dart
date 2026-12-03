@@ -83,3 +83,15 @@ abstract final class LanternReplicationService {
     graphv1replication.PeerStatusResponse.new,
   );
 }
+/// Native-only portable replication over the signed private HTTP/2 listener.
+abstract final class LanternNativeResumeService {
+  /// Fully-qualified name of the LanternNativeResumeService service.
+  static const name = 'graph.v1.LanternNativeResumeService';
+
+  static const subscribeWithResume = connect.Spec(
+    '/$name/SubscribeWithResume',
+    connect.StreamType.bidi,
+    graphv1replication.SubscribeWithResumeRequest.new,
+    graphv1replication.SubscribeWithResumeResponse.new,
+  );
+}

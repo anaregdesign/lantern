@@ -111,3 +111,22 @@ extension type LanternReplicationServiceClient (connect.Transport _transport) {
     );
   }
 }
+/// Native-only portable replication over the signed private HTTP/2 listener.
+extension type LanternNativeResumeServiceClient (connect.Transport _transport) {
+  Stream<graphv1replication.SubscribeWithResumeResponse> subscribeWithResume(
+    Stream<graphv1replication.SubscribeWithResumeRequest> input, {
+    connect.Headers? headers,
+    connect.AbortSignal? signal,
+    Function(connect.Headers)? onHeader,
+    Function(connect.Headers)? onTrailer,
+  }) {
+    return connect.Client(_transport).bidi(
+      specs.LanternNativeResumeService.subscribeWithResume,
+      input,
+      signal: signal,
+      headers: headers,
+      onHeader: onHeader,
+      onTrailer: onTrailer,
+    );
+  }
+}
