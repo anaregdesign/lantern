@@ -164,7 +164,7 @@ func (s *Executor) installReceiptBaseline(
 			}
 			stage, err := s.stageTarpReceiptBaseline(ctx, prepared)
 			if err != nil {
-				return err
+				return receiptBaselineGraphStageError(ctx, err)
 			}
 			defer stage.projection.target.Abort()
 			defer stage.origins.closeRecovery()

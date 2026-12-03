@@ -113,7 +113,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	if !eligible {
 		return errGraphSnapshotNeedsMerge
 	}
-	target, err := db.BeginGeneration()
+	target, err := db.BeginGenerationContext(ctx)
 	if err != nil {
 		return err
 	}

@@ -62,9 +62,22 @@ func generationMarker(id uint64) []byte {
 // BeginGeneration durably reserves a fresh key range. A crash leaves an
 // unreferenced range for Reclaim; its identifier will never be reused.
 func (db *DB) BeginGeneration() (*Generation, error) {
+	return db.BeginGenerationContext(context.Background())
+}
+
+// BeginGenerationContext reserves a fresh range for a live install. If
+// cancellation arrives during the durable marker write, reclamation owns the
+// unused range and the caller never acquires the staging slot.
+func (db *DB) BeginGenerationContext(ctx context.Context) (*Generation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if err := db.available(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if db.staging != nil {
@@ -79,6 +92,10 @@ func (db *DB) BeginGeneration() (*Generation, error) {
 	var batch tarp.WriteBatch
 	batch.Put(generationMarker(next.allocated), nil)
 	if err := db.commit(next, &batch); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		db.requestReclamation()
 		return nil, err
 	}
 	g := &Generation{db: db, id: next.allocated, baseRevision: next.revision}
@@ -142,14 +159,24 @@ func (w *generationWriter) Delete(key []byte) {
 // caller owns framing/validation and may start a new chunk on a definite
 // size error. No iteration order is implied across concurrent callers.
 func (g *Generation) Apply(prepare func(uint64, Writer) error) error {
+	return g.ApplyContext(context.Background(), prepare)
+}
+
+// ApplyContext checks the reserved base and cancellation before calling prepare.
+// Cancellation before the write discards the staged chunk. Once the write
+// starts, its actual storage result determines the outcome.
+func (g *Generation) ApplyContext(ctx context.Context, prepare func(uint64, Writer) error) error {
 	db := g.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if err := db.available(); err != nil {
 		return err
 	}
-	if db.staging != g {
-		return ErrGenerationClosed
+	if err := g.checkBaseLocked(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	writer := generationWriter{id: g.id}
 	if err := prepare(g.id, &writer); err != nil {
@@ -157,6 +184,9 @@ func (g *Generation) Apply(prepare func(uint64, Writer) error) error {
 	}
 	if writer.err != nil {
 		return writer.err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return g.applyWriterLocked(&writer)
 }
@@ -274,11 +304,8 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	if err := db.available(); err != nil {
 		return err
 	}
-	if db.staging != g {
-		return ErrGenerationClosed
-	}
-	if db.head.revision != g.baseRevision {
-		return ErrGenerationChanged
+	if err := g.checkBaseLocked(); err != nil {
+		return err
 	}
 	if g.graphSeal == generationGraphFrozen {
 		return ErrGenerationGraphUnverified

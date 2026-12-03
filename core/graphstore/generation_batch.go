@@ -105,8 +105,8 @@ func (g *Generation) applyBatch(ctx context.Context, writer *generationWriter) e
 	if err := db.available(); err != nil {
 		return err
 	}
-	if db.staging != g {
-		return ErrGenerationClosed
+	if err := g.checkBaseLocked(); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err

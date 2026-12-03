@@ -30,9 +30,9 @@ func (db *DB) EnsureTopologyStats(ctx context.Context) error {
 func (g *Generation) BuildTopologyStats(ctx context.Context) error {
 	db := g.db
 	db.mu.Lock()
-	if db.staging != g {
+	if err := g.checkBaseLocked(); err != nil {
 		db.mu.Unlock()
-		return ErrGenerationClosed
+		return err
 	}
 	snap, err := db.derivedBuildSnapshot(ctx)
 	db.mu.Unlock()

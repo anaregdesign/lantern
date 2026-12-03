@@ -91,30 +91,12 @@ func (g *Generation) stagedRows(active *ReadView) GenerationRows {
 	return GenerationRows{&generationCut{snapshot: active.rows.snapshot, generation: g.id, hidden: true}}
 }
 
-// Inspect pins active and hidden rows at the same physical cut. It releases the
-// writer gate before invoking inspect. The owner finishes staging before this
-// call; Publish still independently verifies the active revision at cutover.
+// Inspect lends active and hidden rows on the same reserved cut as
+// InspectBase, without exposing the owning view.
 func (g *Generation) Inspect(ctx context.Context, inspect func(active, staged GenerationRows) error) error {
-	db := g.db
-	db.mu.Lock()
-	if db.staging != g {
-		db.mu.Unlock()
-		return ErrGenerationClosed
-	}
-	if err := ctx.Err(); err != nil {
-		db.mu.Unlock()
-		return err
-	}
-	active, err := db.Read()
-	db.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = active.Close() }()
-	if err := inspect(active.Rows(), g.stagedRows(active)); err != nil {
-		return err
-	}
-	return ctx.Err()
+	return g.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
+		return inspect(active.Rows(), staged)
+	})
 }
 
 // Share only positive evidence. Callers handle a missing marker according to
