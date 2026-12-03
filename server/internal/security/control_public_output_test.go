@@ -15,7 +15,7 @@ import (
 
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 )
 
 func currentPublicOutputFixture(t *testing.T) (*CurrentAuthority, *CurrentOutput, *httptest.Server, *atomic.Uint64) {
@@ -290,7 +290,7 @@ func TestCurrentPublicOutputDecodeRefusalReleasesCredit(t *testing.T) {
 		}
 		message := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "unchanged"}}}
 		h := p.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if p.active != 1 || p.bytes != initial+p.requestCharge || p.requestCharge != uint64(4*p.limits.ReadBytes+10*p.limits.SendBytes+1<<20)+rpcwire.RequestDecodeCharge(p.limits.ReadBytes) {
+			if p.active != 1 || p.bytes != initial+p.requestCharge || p.requestCharge != uint64(4*p.limits.ReadBytes+10*p.limits.SendBytes+1<<20)+protoschema.RequestDecodeCharge(p.limits.ReadBytes) {
 				t.Fatal("decoder entered without complete credit")
 			}
 			err := (currentOutputCodec{name: name, read: p.limits.ReadBytes, send: p.limits.SendBytes}).Unmarshal(raw, message)

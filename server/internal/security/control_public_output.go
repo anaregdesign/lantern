@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -77,9 +78,9 @@ func (o *CurrentAuthority) ConfigurePublicOutput(server *http.Server, limits Cur
 		return nil, ErrS1Contract
 	}
 	// Complete the fixed linked-schema certificate before any socket can enter.
-	rpcwire.PrepareRequestDecoder()
+	protoschema.PrepareRequestDecoder()
 	p := &CurrentOutput{owner: o, server: server, limits: limits, connections: make(map[net.Conn]*currentOutputConnection)}
-	p.requestCharge = uint64(4*limits.ReadBytes+10*limits.SendBytes+1<<20) + rpcwire.RequestDecodeCharge(limits.ReadBytes)
+	p.requestCharge = uint64(4*limits.ReadBytes+10*limits.SendBytes+1<<20) + protoschema.RequestDecodeCharge(limits.ReadBytes)
 	p.connectionCharge = uint64(limits.ConcurrentStreams+1)*(2*currentOutputHeaderBytes+16<<10) + 4<<20
 	p.wireBytes = limits.SendBytes + limits.SendBytes/65535*5 + 1<<20
 	if p.requestCharge > currentOutputPoolBytes/2 || p.connectionCharge > currentOutputPoolBytes/4 {

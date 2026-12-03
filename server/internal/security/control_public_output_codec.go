@@ -7,7 +7,7 @@ import (
 	"errors"
 
 	"connectrpc.com/connect"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -69,7 +69,7 @@ func (c currentOutputCodec) marshal(value any, stable bool) ([]byte, error) {
 		}
 		return (proto.MarshalOptions{Deterministic: stable}).Marshal(m)
 	}
-	if _, ok := rpcwire.ProtoJSONSizeBound(m.ProtoReflect(), c.send); !ok {
+	if _, ok := protoschema.ProtoJSONSizeBound(m.ProtoReflect(), c.send); !ok {
 		return nil, currentEncodingLimit()
 	}
 	raw, err := protojson.Marshal(m)
@@ -93,10 +93,15 @@ func (c currentOutputCodec) Unmarshal(raw []byte, value any) error {
 	if !ok || m == nil {
 		return errCurrentOutput
 	}
-	if len(raw) > c.read {
-		return currentEncodingLimit()
+	err := protoschema.DecodeRequest(raw, m, c.IsBinary(), c.read, c.validate)
+	if failure, ok := err.(protoschema.RequestDecodeError); ok {
+		code := connect.CodeInvalidArgument
+		if failure.LimitExceeded() {
+			code = connect.CodeResourceExhausted
+		}
+		return connect.NewError(code, failure)
 	}
-	return rpcwire.DecodeRequest(raw, m, c.IsBinary(), c.read, c.validate)
+	return err
 }
 
 func currentEncodingLimit() error {
