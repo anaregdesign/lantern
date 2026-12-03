@@ -21,7 +21,7 @@ import (
 
 const fileRowBytes = RowBytes + sha256.Size
 
-var ErrScratchLimit = errors.New("Origin scratch capacity exhausted")
+var ErrScratchLimit = errors.New("origin scratch capacity exhausted")
 
 // StorageBytes returns the exact fixed-record scratch file size for count rows.
 func StorageBytes(count uint64) (uint64, bool) {

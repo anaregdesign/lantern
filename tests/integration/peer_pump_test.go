@@ -5188,7 +5188,7 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer prior.Close()
+	defer func() { _ = prior.Close() }()
 	before, found, err := rows.GetVertex(prior.Snapshot, prior.Generation, victim)
 	if err != nil || !found || before.HLC.WallNs != seed.GetHlc().GetWallNs() || before.HLC.NodeID != predecessor {
 		t.Fatalf("incorrect old cut preimage: %+v/%t/%v", before, found, err)

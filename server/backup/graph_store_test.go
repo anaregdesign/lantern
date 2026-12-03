@@ -267,7 +267,7 @@ func TestGraphStoreRecoveryPointPreservesVertexDeleteFloor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer view.Close()
+		defer func() { _ = view.Close() }()
 		floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, floorKey)
 		if err != nil || !found || floor.HLC == (hlc.Timestamp{}) {
 			t.Fatalf("D4 floor = %+v, found=%t, err=%v", floor, found, err)

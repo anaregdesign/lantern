@@ -212,7 +212,7 @@ func (u *StagedResumeUpload) Check(ctx context.Context) error {
 		return rpcwire.ContextError(err)
 	}
 	if u.spool == nil {
-		return connect.NewError(connect.CodeUnavailable, errors.New("Resume upload has been released"))
+		return connect.NewError(connect.CodeUnavailable, errors.New("resume upload has been released"))
 	}
 	if admitted, _ := peerauth.AdmissionFromContext(ctx); admitted != u.admission {
 		return connect.NewError(connect.CodeUnavailable, peerauth.ErrMembership)
@@ -307,7 +307,7 @@ func resumeUploadReceiveError(err error) error {
 	if errors.As(err, &status) {
 		return err
 	}
-	return connect.NewError(connect.CodeUnavailable, errors.New("Resume upload transport unavailable"))
+	return connect.NewError(connect.CodeUnavailable, errors.New("resume upload transport unavailable"))
 }
 
 func resumeUploadSectionError(err error) error {
