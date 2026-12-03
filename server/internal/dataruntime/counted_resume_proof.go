@@ -210,5 +210,5 @@ func countedResumeProofError(err error) error {
 	if errors.Is(err, mutationlog.ErrSeqExhausted) {
 		return connect.NewError(connect.CodeResourceExhausted, err)
 	}
-	return replicationLiveReadError(err)
+	return replicationDeliveryReadError(err)
 }
