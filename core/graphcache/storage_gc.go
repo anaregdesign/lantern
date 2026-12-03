@@ -93,11 +93,9 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 		return ErrStoredVertexAbsencePending
 	}
 	if c.storage.recoveryExpired {
-		var observe func(graphstore.ExpiryEffects[S])
-		if c.storage.recoveryVertexFloorsPending {
-			observe = c.installStartupVertexExpiryLocked
-		}
-		if err := c.storage.rows.ReclaimExpiredWithEffects(ctx, c.storage.db, c.storage.recoveryAt, observe); err != nil {
+		if err := c.storage.rows.ReclaimExpiredWithCheckedEffects(ctx, c.storage.db, c.storage.recoveryAt,
+			c.checkEdgeExpiryEffectsLocked, c.installStartupExpiryLocked,
+		); err != nil {
 			if err != ctx.Err() {
 				return c.storage.fence(err)
 			}
@@ -121,7 +119,14 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 	return c.storage.db.EnsureTopologyStats(ctx)
 }
 
-func (c *GraphCache[S, T]) installStartupVertexExpiryLocked(effects graphstore.ExpiryEffects[S]) {
+func (c *GraphCache[S, T]) installStartupExpiryLocked(effects graphstore.ExpiryEffects[S]) {
+	if err := c.installEdgeExpiryEffectsLocked(effects.Edges); err != nil {
+		_ = c.storage.fence(err)
+		return
+	}
+	if !c.storage.recoveryVertexFloorsPending {
+		return
+	}
 	for _, v := range effects.Vertices {
 		// Startup already excluded the elapsed payload and any elapsed D4.
 		// A previously retained D3 or live D4 may already own the identity.
@@ -346,15 +351,7 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 				return fault
 			}
 			expected := c.AppliedTombstoneWitnesses()
-			var next graphstore.ExpiryCursor
-			var effects graphstore.ExpiryEffects[S]
-			var published graphstore.TombstoneWitnesses
-			var err error
-			if expected.Certified() {
-				next, effects, published, err = storage.rows.ReclaimExpiredChunkWithTombstoneWitnesses(ctx, storage.db, sweep.at, plan, expected)
-			} else {
-				next, effects, err = storage.rows.ReclaimExpiredChunk(ctx, storage.db, sweep.at, plan)
-			}
+			next, effects, published, err := storage.rows.ReclaimExpiredChunkChecked(ctx, storage.db, sweep.at, plan, expected, c.checkEdgeExpiryEffectsLocked)
 			if err != nil {
 				return c.onlineStorageError(ctx, err)
 			}
@@ -600,9 +597,10 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 // Caller owns the publication gate and c.mu.
 func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, generation uint64, key graphstore.EdgeKey[S], now time.Time) (structuralEdgeExpiry, error) {
 	var reason structuralEdgeExpiry
-	var stamp hlc.Timestamp
+	var retirement edgeCausalOverlay
 	rows := c.storage.rows
-	err := c.storage.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
+	prepare := func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
+		reason = structuralEdgeLive
 		if gen != generation {
 			return nil
 		}
@@ -617,25 +615,31 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 		if err := rows.DeleteSources(ctx, snap, b, gen, key); err != nil {
 			return err
 		}
-		if err := rows.DeleteEdge(b, gen, key); err != nil {
+		effect, err := rows.StageEdgeRetirement(ctx, snap, b, gen, key, edge)
+		if err != nil {
 			return err
 		}
-		stamp = edge.HLC
-		if stamp == (hlc.Timestamp{}) {
-			return nil
-		}
-		floorKey := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
-		floor, found, err := rows.GetFloor(snap, gen, floorKey)
-		if err != nil || found && !floor.HLC.Less(stamp) {
-			return err
-		}
-		return rows.PutFloor(b, gen, floorKey, graphstore.Floor{HLC: stamp})
-	})
+		retirement, err = c.edgeExpiryOverlayLocked(effect, false)
+		return err
+	}
+	expected := c.appliedEdgeTombstoneWitness()
+	var published graphstore.TombstoneWitnesses
+	var err error
+	if expected.Certified() {
+		published, err = c.storage.db.UpdateRowsWithTombstoneWitnesses(ctx, prepare, nil, graphstore.TombstoneWitnesses{Edge: expected})
+	} else {
+		err = c.storage.db.UpdateRows(ctx, prepare)
+	}
 	if err != nil {
 		return structuralEdgeLive, c.onlineStorageError(ctx, err)
 	}
 	if reason != structuralEdgeLive {
-		c.removeStoredEdgeLocked(key, stamp)
+		if err := c.installEdgeExpiryLocked(EdgeKey[S](key), retirement); err != nil {
+			return structuralEdgeLive, c.storage.fence(err)
+		}
+	}
+	if err := c.StorageEdgeTombstonesPublished(expected, published.Edge); err != nil {
+		return structuralEdgeLive, err
 	}
 	return reason, nil
 }
@@ -683,8 +687,8 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 			return 0, err
 		}
 	}
-	for _, edge := range effects.Edges {
-		c.removeStoredEdgeLocked(edge.Key, edge.Before.HLC)
+	if err := c.installEdgeExpiryEffectsLocked(effects.Edges); err != nil {
+		return 0, err
 	}
 	for _, floor := range effects.Floors {
 		c.installExpiryFloorLocked(floor, true)
@@ -811,12 +815,60 @@ func (c *GraphCache[S, T]) invalidateStoredExpirySource(key graphstore.EdgeKey[S
 	return nil
 }
 
-func (c *GraphCache[S, T]) removeStoredEdgeLocked(key graphstore.EdgeKey[S], stamp hlc.Timestamp) {
-	c.recordEdgeCausalBarrierLocked(key.Tail, key.Head, stamp)
-	if c.deleteEdgeLocked(key.Tail, key.Head) {
-		c.retireIsolatedStoredEndpointLocked(key.Tail)
-		c.retireIsolatedStoredEndpointLocked(key.Head)
+func (c *GraphCache[S, T]) checkEdgeExpiryEffectsLocked(effects []graphstore.EdgeExpiry[S]) error {
+	for _, effect := range effects {
+		if _, err := c.edgeExpiryOverlayLocked(effect, c.storage.recoveryExpired); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func (c *GraphCache[S, T]) installEdgeExpiryEffectsLocked(effects []graphstore.EdgeExpiry[S]) error {
+	for _, effect := range effects {
+		retirement, err := c.edgeExpiryOverlayLocked(effect, c.storage.recoveryExpired)
+		if err != nil {
+			return err
+		}
+		if err := c.installEdgeExpiryLocked(EdgeKey[S](effect.Key), retirement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *GraphCache[S, T]) edgeExpiryOverlayLocked(effect graphstore.EdgeExpiry[S], allowNormalized bool) (edgeCausalOverlay, error) {
+	key := EdgeKey[S](effect.Key)
+	applied := c.appliedEdgePreimageLocked(key, c.edges.bucket(key.Tail, key.Head))
+	before := edgeCausalPreimage{
+		present: true, header: effect.Before, barrier: effect.BarrierBefore,
+		tombstone: tombstoneEntry{ts: effect.Tombstone.HLC, expiration: effect.Tombstone.Expiration},
+	}
+	after := edgeCausalPreimage{barrier: effect.BarrierAfter, tombstone: before.tombstone}
+	// Private recovery has already skipped expired buckets and transferred
+	// their clocks to D3 at its original application sample.
+	if allowNormalized && applied.kind == appliedEdgeMissing && applied.matchesNormalized(after, c.storage.recoveryAt) {
+		return edgeCausalOverlay{before: applied.edgeCausalPreimage, after: applied.edgeCausalPreimage}, nil
+	}
+	if applied.kind != appliedEdgeCold || !applied.matchesNormalized(before, c.storage.recoveryAt) {
+		return edgeCausalOverlay{}, fmt.Errorf("%w: reclaimed Edge differs from the applied causal preimage", graphstore.ErrInvalidRow)
+	}
+	// A normalized elapsed D4 is still present on disk until the floor pass.
+	after.tombstone = applied.tombstone
+	return edgeCausalOverlay{before: applied.edgeCausalPreimage, after: after}, nil
+}
+
+func (c *GraphCache[S, T]) installEdgeExpiryLocked(key EdgeKey[S], retirement edgeCausalOverlay) error {
+	if !retirement.before.present {
+		return nil
+	}
+	if c.removeEdgeBucketLocked(key.Tail, key.Head) == nil {
+		return fmt.Errorf("%w: retired Edge is missing from the applied topology", graphstore.ErrInvalidRow)
+	}
+	c.applyEdgeCausalOverlayLocked(key, retirement)
+	c.retireIsolatedStoredEndpointLocked(key.Tail)
+	c.retireIsolatedStoredEndpointLocked(key.Head)
+	return nil
 }
 
 func (c *GraphCache[S, T]) retireIsolatedStoredEndpointLocked(endpoint S) (time.Time, bool) {

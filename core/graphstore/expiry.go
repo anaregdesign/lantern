@@ -100,8 +100,10 @@ type SourceExpiry[K comparable] struct {
 }
 
 type EdgeExpiry[K comparable] struct {
-	Key    EdgeKey[K]
-	Before Edge
+	Key                         EdgeKey[K]
+	Before                      Edge
+	BarrierBefore, BarrierAfter hlc.Timestamp
+	Tombstone                   Floor
 }
 
 // FloorExpiry records the deleted floor and the relevant causal identities
@@ -125,6 +127,14 @@ func (r *Rows[K, V]) ReclaimExpired(ctx context.Context, db *DB, now time.Time) 
 // only after that chunk commits. The caller may apply the effects immediately
 // to an exclusively owned startup projection.
 func (r *Rows[K, V]) ReclaimExpiredWithEffects(ctx context.Context, db *DB, now time.Time, observe func(ExpiryEffects[K])) error {
+	return r.ReclaimExpiredWithCheckedEffects(ctx, db, now, nil, observe)
+}
+
+// ReclaimExpiredWithCheckedEffects validates the startup owner's expected Edge
+// effects before each chunk commits and delivers only committed effects.
+func (r *Rows[K, V]) ReclaimExpiredWithCheckedEffects(ctx context.Context, db *DB, now time.Time,
+	check func([]EdgeExpiry[K]) error, observe func(ExpiryEffects[K]),
+) error {
 	var cursor ExpiryCursor
 	for !cursor.Done() {
 		plan, err := r.DiscoverExpiryChunk(ctx, db, now, cursor)
@@ -132,7 +142,7 @@ func (r *Rows[K, V]) ReclaimExpiredWithEffects(ctx context.Context, db *DB, now 
 			return err
 		}
 		var effects ExpiryEffects[K]
-		cursor, effects, err = r.ReclaimExpiredChunk(ctx, db, now, plan)
+		cursor, effects, _, err = r.reclaimExpiredChunk(ctx, db, now, plan, nil, check)
 		if err != nil {
 			return err
 		}
@@ -245,7 +255,7 @@ func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now 
 // cursor without writing. Effects and cursor progress are returned only on
 // success. Empty plans do not acquire the writer gate.
 func (r *Rows[K, V]) ReclaimExpiredChunk(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan) (ExpiryCursor, ExpiryEffects[K], error) {
-	next, effects, _, err := r.reclaimExpiredChunk(ctx, db, now, plan, nil)
+	next, effects, _, err := r.reclaimExpiredChunk(ctx, db, now, plan, nil, nil)
 	return next, effects, err
 }
 
@@ -260,11 +270,23 @@ func (r *Rows[K, V]) ReclaimExpiredChunkWithVertexTombstoneWitness(ctx context.C
 // ReclaimExpiredChunkWithTombstoneWitnesses advances the caller-owned floor
 // cuts only after the complete durable expiry chunk commits.
 func (r *Rows[K, V]) ReclaimExpiredChunkWithTombstoneWitnesses(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan, expected TombstoneWitnesses) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
-	return r.reclaimExpiredChunk(ctx, db, now, plan, &expected)
+	return r.reclaimExpiredChunk(ctx, db, now, plan, &expected, nil)
+}
+
+// ReclaimExpiredChunkChecked lets the serving owner check Edge effects on
+// the writer cut before its batch is applied. check must be read-only and can
+// run more than once if UpdateRows spools the batch.
+func (r *Rows[K, V]) ReclaimExpiredChunkChecked(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
+	expected TombstoneWitnesses, check func([]EdgeExpiry[K]) error,
+) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
+	if expected.Certified() {
+		return r.reclaimExpiredChunk(ctx, db, now, plan, &expected, check)
+	}
+	return r.reclaimExpiredChunk(ctx, db, now, plan, nil, check)
 }
 
 func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
-	expected *TombstoneWitnesses,
+	expected *TombstoneWitnesses, check func([]EdgeExpiry[K]) error,
 ) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
 	if !plan.Pending() {
 		var unchanged TombstoneWitnesses
@@ -298,6 +320,11 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 				continue
 			}
 			if err := r.reclaimExpiryRow(ctx, snap, b, now, gen, plan.family, row, &reclaimedDeadline, &effects); err != nil {
+				return err
+			}
+		}
+		if len(effects.Edges) != 0 && check != nil {
+			if err := check(effects.Edges); err != nil {
 				return err
 			}
 		}
@@ -433,11 +460,55 @@ func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot
 	if hasSources {
 		return nil
 	}
-	if _, _, err := r.preserveExpiryBarrier(snap, b, gen, FloorKey[K]{Kind: EdgeBarrier, Tail: key.Tail, Head: key.Head}, edge.HLC); err != nil {
+	effect, err := r.stageEdgeRetirement(ctx, snap, b, gen, key, edge)
+	if err != nil {
 		return err
 	}
-	effects.Edges = append(effects.Edges, EdgeExpiry[K]{Key: key, Before: edge})
-	return r.DeleteEdge(b, gen, key)
+	effects.Edges = append(effects.Edges, effect)
+	return nil
+}
+
+// EdgeRetirementBarrier carries a retired bucket's nonzero HLC into D3
+// without lowering an existing barrier. Zero marks an absent clock.
+func EdgeRetirementBarrier(barrier, watermark hlc.Timestamp) hlc.Timestamp {
+	if watermark != (hlc.Timestamp{}) && (barrier == (hlc.Timestamp{}) || barrier.Less(watermark)) {
+		return watermark
+	}
+	return barrier
+}
+
+// StageEdgeRetirement checks and removes the named header on the writer
+// snapshot. The caller owns Source absence or has staged all Source deletions.
+// The retained D4 deadline companion is verified on a certified cut.
+func (r *Rows[K, V]) StageEdgeRetirement(ctx context.Context, snap *tarp.Snapshot, b Writer, gen uint64, key EdgeKey[K], edge Edge) (EdgeExpiry[K], error) {
+	header, found, err := r.GetEdge(snap, gen, key)
+	if err != nil {
+		return EdgeExpiry[K]{}, err
+	}
+	if !found || header != edge {
+		return EdgeExpiry[K]{}, ErrInvalidRow
+	}
+	return r.stageEdgeRetirement(ctx, snap, b, gen, key, edge)
+}
+
+func (r *Rows[K, V]) stageEdgeRetirement(ctx context.Context, snap *tarp.Snapshot, b Writer, gen uint64, key EdgeKey[K], edge Edge) (EdgeExpiry[K], error) {
+	floors, err := r.readEdgeCausalFloors(ctx, snap, gen, key)
+	if err != nil {
+		return EdgeExpiry[K]{}, err
+	}
+	after := EdgeRetirementBarrier(floors.Barrier, edge.HLC)
+	if after != floors.Barrier {
+		floor := FloorKey[K]{Kind: EdgeBarrier, Tail: key.Tail, Head: key.Head}
+		if err := r.PutFloor(b, gen, floor, Floor{HLC: after}); err != nil {
+			return EdgeExpiry[K]{}, err
+		}
+	}
+	if err := r.DeleteEdge(b, gen, key); err != nil {
+		return EdgeExpiry[K]{}, err
+	}
+	return EdgeExpiry[K]{
+		Key: key, Before: edge, BarrierBefore: floors.Barrier, BarrierAfter: after, Tombstone: floors.Tombstone,
+	}, nil
 }
 
 func (r *Rows[K, V]) expiryEdgeKey(raw []byte) (EdgeKey[K], error) {

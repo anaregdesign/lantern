@@ -48,17 +48,21 @@ func (r *Rows[K, V]) ReadEdgeCausalFloors(ctx context.Context, cut GenerationRow
 	if cut.generationCut == nil || cut.snapshot == nil {
 		return EdgeCausalFloors{}, ErrGenerationChanged
 	}
+	return r.readEdgeCausalFloors(ctx, cut.snapshot, cut.generation, key)
+}
+
+func (r *Rows[K, V]) readEdgeCausalFloors(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K]) (EdgeCausalFloors, error) {
 	barrierKey := FloorKey[K]{Kind: EdgeBarrier, Tail: key.Tail, Head: key.Head}
-	barrier, _, err := r.GetFloor(cut.snapshot, cut.generation, barrierKey)
+	barrier, _, err := r.GetFloor(snap, gen, barrierKey)
 	if err != nil {
 		return EdgeCausalFloors{}, err
 	}
 	tombstoneKey := FloorKey[K]{Kind: EdgeTombstone, Tail: key.Tail, Head: key.Head}
-	primary, err := r.floorKey(cut.generation, tombstoneKey)
+	primary, err := r.floorKey(gen, tombstoneKey)
 	if err != nil {
 		return EdgeCausalFloors{}, err
 	}
-	raw, err := cut.snapshot.GetContext(ctx, primary)
+	raw, err := snap.GetContext(ctx, primary)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return EdgeCausalFloors{Barrier: barrier.HLC}, nil
 	}
@@ -70,12 +74,12 @@ func (r *Rows[K, V]) ReadEdgeCausalFloors(ctx context.Context, cut GenerationRow
 		return EdgeCausalFloors{}, err
 	}
 	index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
-	ready, err := index.ready(ctx, cut.snapshot, cut.generation)
+	ready, err := index.ready(ctx, snap, gen)
 	if err != nil {
 		return EdgeCausalFloors{}, err
 	}
 	if ready {
-		if err := index.checkCompanion(ctx, cut.snapshot, cut.generation, primary, tombstone.Expiration); err != nil {
+		if err := index.checkCompanion(ctx, snap, gen, primary, tombstone.Expiration); err != nil {
 			return EdgeCausalFloors{}, err
 		}
 	}

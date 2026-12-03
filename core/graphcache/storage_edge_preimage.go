@@ -59,9 +59,7 @@ type edgeCausalOverlay struct {
 
 func (p edgeCausalPreimage) retireBucket() edgeCausalOverlay {
 	after := p
-	if p.header.HLC != (hlc.Timestamp{}) && (after.barrier == (hlc.Timestamp{}) || after.barrier.Less(p.header.HLC)) {
-		after.barrier = p.header.HLC
-	}
+	after.barrier = graphstore.EdgeRetirementBarrier(p.barrier, p.header.HLC)
 	after.present, after.header = false, graphstore.Edge{}
 	return edgeCausalOverlay{before: p, after: after}
 }

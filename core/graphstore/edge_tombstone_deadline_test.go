@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -111,8 +112,9 @@ func TestVerifiedEdgeTombstonesRejectMissingCompanionOnCurrentCut(t *testing.T) 
 	edge := EdgeKey[string]{Tail: "tail", Head: "head"}
 	key := FloorKey[string]{Kind: EdgeTombstone, Tail: edge.Tail, Head: edge.Head}
 	floor := Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: time.Unix(10, 0)}
+	header := Edge{HLC: hlc.Timestamp{WallNs: 2}, LastOrdinal: 3}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
-		return rows.PutFloor(w, gen, key, floor)
+		return errors.Join(rows.PutEdge(w, gen, edge, header), rows.PutFloor(w, gen, key, floor))
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +126,12 @@ func TestVerifiedEdgeTombstonesRejectMissingCompanionOnCurrentCut(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer func() { _ = old.Close() }()
+	plan, err := rows.DiscoverExpiryChunk(ctx, db, floor.Expiration, ExpiryCursor{
+		generation: old.Generation, family: slices.Index(expiryFamilies[:], rowcodec.EdgeFamily),
+	})
+	if err != nil || !plan.Pending() {
+		t.Fatalf("empty Edge discovery = %+v/%v", plan, err)
+	}
 	raw, err := rows.floorKey(old.Generation, key)
 	if err != nil {
 		t.Fatal(err)
@@ -131,7 +139,20 @@ func TestVerifiedEdgeTombstonesRejectMissingCompanionOnCurrentCut(t *testing.T) 
 	if err := db.raw.Delete(tombstoneDeadlineIndexes[edgeDeadlineIndex].key(old.Generation, raw, floor.Expiration)); err != nil {
 		t.Fatal(err)
 	}
+	if _, effects, err := rows.ReclaimExpiredChunk(ctx, db, floor.Expiration, plan); !errors.Is(err, ErrInvalidRow) || len(effects.Edges) != 0 {
+		t.Fatalf("bucket reclamation accepted a missing D4 companion: %+v/%v", effects, err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+		_, err := rows.StageEdgeRetirement(ctx, snap, w, gen, edge, header)
+		return err
+	}); !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("structural retirement accepted a missing D4 companion: %v", err)
+	}
 	if err := db.WithReadView(func(view *ReadView) error {
+		got, found, err := rows.GetEdge(view.Snapshot, view.Generation, edge)
+		if err != nil || !found || got != header {
+			t.Fatalf("rejected retirement moved the header: %+v/%t/%v", got, found, err)
+		}
 		if _, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), edge); !errors.Is(err, ErrInvalidRow) {
 			t.Fatalf("point preimage accepted missing Edge companion: %v", err)
 		}

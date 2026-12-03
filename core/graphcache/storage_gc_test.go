@@ -1194,3 +1194,166 @@ func TestOnlineStorageStructuralExpiryYieldsWithinOneTail(t *testing.T) {
 		})
 	}
 }
+
+func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
+	for _, route := range []string{"primary", "structural", "startup"} {
+		t.Run(route, func(t *testing.T) {
+			for _, test := range []struct {
+				name             string
+				header, barrier  int64
+				tombstone, drift bool
+				wantBarrier      int64
+			}{
+				{name: "transfer watermark", header: 5, barrier: 2, tombstone: true, wantBarrier: 5},
+				{name: "keep newer barrier", header: 5, barrier: 7, tombstone: true, wantBarrier: 7},
+				{name: "keep barrier at zero watermark", barrier: 7, tombstone: true, wantBarrier: 7},
+				{name: "zero watermark and floors"},
+				{name: "refuse D3 drift", header: 5, barrier: 2, tombstone: true, drift: true},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					ctx := t.Context()
+					db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = db.Close() })
+					rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					start := time.Unix(1200, 0).UTC()
+					expires := start.Add(time.Minute)
+					key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+					barrierKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
+					tombstoneKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}
+					stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+					header := graphstore.Edge{HLC: stamp(test.header), LastOrdinal: 11}
+					source := graphstore.Source{HLC: header.HLC, Weight: 1, Expiration: expires}
+					if route == "structural" {
+						source.Weight, source.Expiration = 0, time.Time{}
+					}
+					var tombstone graphstore.Floor
+					if test.tombstone {
+						tombstone = graphstore.Floor{HLC: stamp(3), Expiration: expires.Add(time.Hour)}
+					}
+					update := func(f func(uint64, graphstore.Writer) error) {
+						t.Helper()
+						if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+							return f(gen, writer)
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					update(func(gen uint64, w graphstore.Writer) error {
+						if test.barrier != 0 {
+							if err := rows.PutFloor(w, gen, barrierKey, graphstore.Floor{HLC: stamp(test.barrier)}); err != nil {
+								return err
+							}
+						}
+						if test.tombstone {
+							if err := rows.PutFloor(w, gen, tombstoneKey, tombstone); err != nil {
+								return err
+							}
+						}
+						return errors.Join(
+							rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{}),
+							rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}),
+							putTestResetEdge(rows, w, gen, key, header, source),
+							rows.MarkSourceOrder(w, gen),
+						)
+					})
+					if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+						t.Fatal(err)
+					}
+					old, err := db.Read()
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = old.Close() })
+					graph := NewGraphCacheWithStaging[string, string](time.Hour)
+					graph.applicationClock = func() time.Time { return start }
+					if route == "startup" {
+						graph.applicationClock = func() time.Time { return expires }
+					}
+					if err := graph.RestoreGraphOnlyStorageForServing(ctx, rows, old); err != nil {
+						t.Fatal(err)
+					}
+					if route != "startup" {
+						if err := graph.CompleteStorageRecovery(ctx); err != nil {
+							t.Fatal(err)
+						}
+						if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if test.drift {
+						update(func(gen uint64, w graphstore.Writer) error {
+							return rows.PutFloor(w, gen, barrierKey, graphstore.Floor{HLC: stamp(9)})
+						})
+					}
+					if route == "startup" {
+						err = graph.CompleteStorageRecovery(ctx)
+					} else {
+						_, _, _, err = graph.reclaimOnlineStorage(ctx, func(commit func() error) error { return commit() }, expires)
+					}
+					if test.drift {
+						if !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) {
+							t.Fatalf("unowned reclamation = %v, storage fault %v", err, graph.StorageError())
+						}
+					} else {
+						if err != nil {
+							t.Fatal(err)
+						}
+						if graph.edges.bucket(key.Tail, key.Head) != nil {
+							t.Fatal("the retired Edge remains in the applied graph")
+						}
+						wantEntries := 1
+						if test.wantBarrier == 0 && !test.tombstone {
+							wantEntries = 0
+						}
+						if stats := graph.CausalMetadataStats(); stats.EdgeEntries != wantEntries ||
+							!stats.OldestEdgeRetentionDeadline.Equal(tombstone.Expiration) {
+							t.Fatalf("causal union after retirement = %+v", stats)
+						}
+					}
+					check := func(view *graphstore.ReadView, present bool, barrier int64) error {
+						t.Helper()
+						got, err := readStoredEdgeCausalPreimage(ctx, rows, view, key)
+						want := edgeCausalPreimage{
+							present: present, barrier: stamp(barrier),
+							tombstone: tombstoneEntry{ts: tombstone.HLC, expiration: tombstone.Expiration},
+						}
+						if present {
+							want.header = header
+						}
+						if err != nil || !got.equal(want) {
+							t.Fatalf("Edge cut = %+v, %v, want %+v", got, err, want)
+						}
+						return nil
+					}
+					if err := check(old, true, test.barrier); err != nil {
+						t.Fatal(err)
+					}
+					before, present, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{})
+					if err != nil || !present || !before.Equal(source) {
+						t.Fatalf("old read pin lost the original Source: %+v/%t/%v", before, present, err)
+					}
+					if err := db.WithReadView(func(view *graphstore.ReadView) error {
+						if test.drift {
+							if route == "structural" {
+								got, present, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{})
+								if err != nil || !present || !got.Equal(source) {
+									t.Fatalf("rejected structural writer removed its Source: %+v/%t/%v", got, present, err)
+								}
+							}
+							return check(view, true, 9)
+						}
+						return check(view, false, test.wantBarrier)
+					}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+		})
+	}
+}
