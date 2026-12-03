@@ -191,7 +191,7 @@ func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Cont
 			return nil, err
 		}
 		if checkOmitted && c.appliedVertexSlotLocked(key).kind == appliedVertexMissing {
-			raw, omitted, err := c.readOmittedVertexLocked(view, key, &entry, c.storage.omitsFiniteIsolatedVertices)
+			raw, omitted, err := c.readOmittedVertexLocked(ctx, view, key, &entry, false)
 			if err != nil {
 				return nil, err
 			}

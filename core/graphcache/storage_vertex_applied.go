@@ -55,7 +55,7 @@ func (c *GraphCache[S, T]) appliedVertexSlotFromResidentLocked(key S, value T, e
 
 // Read the physical pair for an eligible missing descriptor. Callers first
 // resolve the resident slot and pending absence, then keep this cut pinned.
-func (c *GraphCache[S, T]) readOmittedVertexLocked(cut *graphstore.ReadView, key S, before *storedVertexBefore, allowFinite bool) (graphstore.Vertex[[]byte], bool, error) {
+func (c *GraphCache[S, T]) readOmittedVertexLocked(ctx context.Context, cut *graphstore.ReadView, key S, before *storedVertexBefore, allowConnected bool) (graphstore.Vertex[[]byte], bool, error) {
 	if cut == nil || cut.Database() != c.storage.db {
 		return graphstore.Vertex[[]byte]{}, false, graphstore.ErrGenerationChanged
 	}
@@ -74,11 +74,45 @@ func (c *GraphCache[S, T]) readOmittedVertexLocked(cut *graphstore.ReadView, key
 	if err != nil || !present {
 		return vertex, present, err
 	}
-	if !c.canOmitVertexDescriptorLocked(key, meta.Expiration, allowFinite) ||
-		c.storage.limitOmittedVertexPayload && len(vertex.Value) > maxOmittedReceiptVertexPayload {
+	if c.storage.limitOmittedVertexPayload {
+		_, retained := c.storage.largeVertexDescriptors[key]
+		if retained || len(vertex.Value) > maxOmittedReceiptVertexPayload {
+			return graphstore.Vertex[[]byte]{}, false, fmt.Errorf("%w: omitted Vertex requires a retained descriptor", graphstore.ErrInvalidRow)
+		}
+	}
+	if c.canOmitVertexDescriptorLocked(key, meta.Expiration, c.storage.omitsFiniteIsolatedVertices) {
+		return vertex, true, nil
+	}
+	if !allowConnected || c.isolatedVertexLocked(key) {
 		return graphstore.Vertex[[]byte]{}, false, fmt.Errorf("%w: ineligible omitted Vertex descriptor", graphstore.ErrInvalidRow)
 	}
+	if err := c.checkConnectedVertexReadLocked(ctx, cut, key); err != nil {
+		return graphstore.Vertex[[]byte]{}, false, err
+	}
 	return vertex, true, nil
+}
+
+// A connected slot may be omitted once both incidence and the settled Vertex
+// floors are certified. Only a logical read can borrow this proof. Mutations
+// that still require a resident preimage use their existing stricter route.
+func (c *GraphCache[S, T]) checkConnectedVertexReadLocked(ctx context.Context, cut *graphstore.ReadView, key S) error {
+	_, barrierPending := c.vertexBarrierEdits[key]
+	_, tombstonePending := c.vertexTombstoneEdits[key]
+	if barrierPending || tombstonePending || c.vertexHLC[key] != (hlc.Timestamp{}) ||
+		!c.storage.readsSettledVertexBarriers() || !c.readsSettledVertexTombstones() || !c.AppliedVertexTombstoneWitness().Certified() {
+		return ErrStoredVertexPutPreimage
+	}
+	if err := c.checkAppliedVertexTombstoneWitness(ctx, cut); err != nil {
+		return err
+	}
+	degree, err := c.checkStoredEndpointIncidenceLocked(cut, key)
+	if err != nil {
+		return err
+	}
+	if degree == (graphstore.TopologyDegree{}) {
+		return fmt.Errorf("%w: omitted connected Vertex has no certified incidence", graphstore.ErrInvalidRow)
+	}
+	return nil
 }
 
 func (c *GraphCache[S, T]) permanentIsolatedVertexLocked(key S, expiration time.Time) bool {
