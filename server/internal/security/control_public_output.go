@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -25,7 +26,7 @@ type CurrentOutputLimits struct {
 	ConcurrentStreams    uint32
 }
 
-// CurrentOutput owns request-lifetime encoding pools and immutable Write units
+// CurrentOutput owns request-lifetime response credit and immutable Write units
 // on the actual accepted sockets. An HTTP/2 request has its own recipient and
 // sequence; a connection is not a long-lived output permit. No unit is queued
 // here, and all producer/encoder calls join the existing authority owner Close.
@@ -61,6 +62,10 @@ type currentOutputRequest struct {
 	grant        currentOutputGrant
 	started      bool
 	writer       *currentOutputWriter
+
+	// The output owner's mutex protects this charge and request lifetime.
+	materializationCharge uint64
+	released              bool
 }
 
 // ConfigurePublicOutput runs once, before Serve, on the real public server.
@@ -146,13 +151,33 @@ func (p *CurrentOutput) RequestCapacityRefusals() uint64 {
 	return p.requestCapacityRefusals
 }
 
+func (r *currentOutputRequest) reserveMaterialization(ctx context.Context, bytes uint64) error {
+	if err := ctx.Err(); err != nil {
+		return rpcwire.ContextError(err)
+	}
+	p := r.owner
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if r.released || p.closed || r.connection.closed {
+		return connect.NewError(connect.CodeUnavailable, errCurrentOutput)
+	}
+	growth := max(bytes, r.materializationCharge) - r.materializationCharge
+	if growth > currentOutputPoolBytes-p.bytes {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data Vertex materialization capacity is saturated"))
+	}
+	p.bytes += growth
+	r.materializationCharge += growth
+	return nil
+}
+
 func (p *CurrentOutput) release(r *currentOutputRequest) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	c := r.connection
 	c.active--
 	p.active--
-	p.bytes -= p.requestCharge
+	p.bytes -= p.requestCharge + r.materializationCharge
+	r.released = true
 	if c.closed && c.active == 0 {
 		delete(p.connections, c.conn)
 		p.bytes -= p.connectionCharge

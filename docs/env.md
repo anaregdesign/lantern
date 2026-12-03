@@ -37,6 +37,10 @@ handler return. If Connect compresses a message, the configured send limit
 applies to the compressed bytes. A full reservation pool returns
 `ResourceExhausted`. Compression, payload bytes and decoded structures have
 independent limits. Health and control routes do not use this Data pool.
+In OIDC mode, the same stored Vertex reads reserve attachment and result
+materialization from the protected listener's existing request and connection
+pool. It reserves the configured encoding allowance at request entry and
+checks authority at final output.
 
 Authentication and peer trust settings are validated strictly even when general strict mode is off.
 An explicitly empty authentication setting is configured, not absent. Retired bearer options fail startup.

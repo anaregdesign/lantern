@@ -6,8 +6,30 @@ import (
 	"net/http"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/types/known/anypb"
 )
+
+// ResponseMaterializationOption lends the existing request's byte reservation
+// to an opted-in unary response producer. The listener installs it inside its
+// output interceptor and route authentication; it grants no output authority.
+func (p *CurrentOutput) ResponseMaterializationOption() connect.HandlerOption {
+	return connect.WithInterceptors(connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+			request, err := currentRequest(ctx, p.owner)
+			if err != nil || request.owner != p {
+				if canceled := ctx.Err(); canceled != nil {
+					return nil, rpcwire.ContextError(canceled)
+				}
+				return nil, connect.NewError(connect.CodeUnavailable, errCurrentOutput)
+			}
+			budget := rpcwire.WithResponseMaterialization(ctx, func(bytes uint64) error {
+				return request.reserveMaterialization(ctx, bytes)
+			})
+			return next(budget, req)
+		}
+	}))
+}
 
 type currentOutputInterceptor struct{ output *CurrentOutput }
 

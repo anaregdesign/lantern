@@ -1073,6 +1073,21 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			t.Fatal("whole batch authority", e)
 		}
 		if !configuredSourceIntegration {
+			t.Run("stored Vertex materialization", func(t *testing.T) {
+				single, err := c.GetVertex(ctx, securityWireRequest(token, &pb.GetVertexRequest{Key: "orders:a"}))
+				if err != nil || single.Msg.GetVertex().GetString_() != "visible" {
+					t.Fatal("qualified stored point read", single, err)
+				}
+				page, err := c.ScanVertices(ctx, securityWireRequest(token, &pb.ScanVerticesRequest{Prefix: "orders:", Limit: 2}))
+				if err != nil || len(page.Msg.GetVertices()) != 2 || page.Msg.GetVertices()[0].GetKey() != "orders:a" ||
+					page.Msg.GetVertices()[1].GetKey() != "orders:b" || len(page.Msg.GetNextCursor()) == 0 {
+					t.Fatal("qualified first stored page", page, err)
+				}
+				page, err = c.ScanVertices(ctx, securityWireRequest(token, &pb.ScanVerticesRequest{Prefix: "orders:", Limit: 2, Cursor: page.Msg.GetNextCursor()}))
+				if err != nil || len(page.Msg.GetVertices()) != 1 || page.Msg.GetVertices()[0].GetKey() != "orders:public:a" || len(page.Msg.GetNextCursor()) != 0 {
+					t.Fatal("qualified final stored page", page, err)
+				}
+			})
 			for _, mode := range []struct {
 				name    string
 				options []connect.ClientOption

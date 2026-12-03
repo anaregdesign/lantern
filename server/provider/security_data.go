@@ -53,12 +53,24 @@ func (r *SecurityRuntime) dataHTTPHandler(svc *dataruntime.Executor, ingress *pu
 			}
 			return graphv1connect.NewLanternServiceHandler(typed, options...)
 		}
+		if r.output != nil && usesVertexResponseMaterialization(procedure) {
+			options = append(options, r.output.ResponseMaterializationOption())
+		}
 		return servicePath, newDataRPCHandler(procedure, typed, options...)
 	}, options...)
 	if browser {
 		return "/browser" + path, r.BrowserRPCHandler(path, handler), nil
 	}
 	return path, handler, nil
+}
+
+func usesVertexResponseMaterialization(procedure string) bool {
+	switch procedure {
+	case graphv1connect.LanternServiceGetVertexProcedure, graphv1connect.LanternServiceGetVerticesProcedure, graphv1connect.LanternServiceScanVerticesProcedure:
+		return true
+	default:
+		return false
+	}
 }
 
 // newDataRPCHandler constructs only the selected procedure's fresh
