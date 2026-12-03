@@ -511,9 +511,9 @@ func TestGenerationStagingStopsBeforeCancelledOrStaleWork(t *testing.T) {
 	}
 	batch := target.NewBatch(ctx, 4, 1024)
 	batch.Put(key(target.ID(), 2), []byte("buffered before drift"))
-	if err := target.Inspect(ctx, func(active, _ GenerationRows) error {
+	if err := target.InspectBase(ctx, func(active *ReadView, _ GenerationRows) error {
 		writeActive("changed")
-		if raw, err := active.ServiceRecord(1); err != nil || string(raw) != "old" {
+		if raw, err := active.Rows().ServiceRecord(1); err != nil || string(raw) != "old" {
 			t.Fatalf("inspection lost the borrowed cut: %q, %v", raw, err)
 		}
 		return nil
@@ -532,7 +532,7 @@ func TestGenerationStagingStopsBeforeCancelledOrStaleWork(t *testing.T) {
 	}); !errors.Is(err, ErrGenerationChanged) {
 		t.Fatalf("apply after drift = %v", err)
 	}
-	if err := target.Inspect(ctx, func(GenerationRows, GenerationRows) error {
+	if err := target.InspectBase(ctx, func(*ReadView, GenerationRows) error {
 		t.Fatal("stale generation entered inspection")
 		return nil
 	}); !errors.Is(err, ErrGenerationChanged) {
