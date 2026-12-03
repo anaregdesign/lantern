@@ -36,7 +36,10 @@ func TestStoredEdgeDetailsReadUnprojectedHeaderOnTheSamePin(t *testing.T) {
 	if !c.vertices.Detach(key.Head) {
 		t.Fatal("fixture did not remove the connected Vertex descriptor")
 	}
-	assertStoredEdgeReadDetails(t, c, key, want)
+	got = c.GetEdgeDetails([]EdgeKey[string]{reverse, key})
+	if got[0] != (EdgeDetail{Weight: 3, Found: true}) || got[1] != want {
+		t.Fatalf("full durable endpoint degree did not cover both Edge projections: %+v", got)
+	}
 	entries := []edgeReadBucket[string]{{key: key}}
 	c.mu.RLock()
 	read := c.pinOmittedEdgeEndpointsLocked(entries)

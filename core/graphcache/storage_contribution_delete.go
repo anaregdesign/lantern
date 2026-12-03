@@ -442,6 +442,12 @@ func (c *GraphCache[S, T]) matchesSettledContributionRetirementIncidenceLocked(
 		return false, nil
 	}
 	want := graphstore.TopologyDegree{In: committed.In - applied.In, Out: committed.Out - applied.Out}
+	retired, err := c.settledContributionRetirementIncidenceLocked(view, key)
+	return retired == want, err
+}
+
+func (c *GraphCache[S, T]) settledContributionRetirementIncidenceLocked(view *graphstore.ReadView, key S) (graphstore.TopologyDegree, error) {
+	store := c.storage
 	var retiredDegree graphstore.TopologyDegree
 	for edge, retirement := range store.contributionEdgeRetirements {
 		if edge.Tail != key && edge.Head != key || !retirement.before.present || retirement.after.present ||
@@ -451,16 +457,16 @@ func (c *GraphCache[S, T]) matchesSettledContributionRetirementIncidenceLocked(
 		physical := graphstore.EdgeKey[S](edge)
 		header, found, err := store.rows.GetEdge(view.Snapshot, view.Generation, physical)
 		if err != nil {
-			return false, err
+			return graphstore.TopologyDegree{}, err
 		}
 		// The graph lock already holds topology stable. Vertex reads may
 		// also hold the resident cache latch, so avoid the edge cache lock.
 		tailID, headID, endpoints := c.edges.lookupIDs(edge.Tail, edge.Head)
 		if !found || header != retirement.before.header || endpoints && c.edges.tf[tailID].get(headID) != nil {
-			return false, fmt.Errorf("%w: settled Contribution retirement differs from Edge incidence", graphstore.ErrInvalidRow)
+			return graphstore.TopologyDegree{}, fmt.Errorf("%w: settled Contribution retirement differs from Edge incidence", graphstore.ErrInvalidRow)
 		}
 		if err := store.rows.CheckIncomingEdge(view.Snapshot, view.Generation, physical); err != nil {
-			return false, err
+			return graphstore.TopologyDegree{}, err
 		}
 		if edge.Tail == key {
 			retiredDegree.Out++
@@ -468,11 +474,8 @@ func (c *GraphCache[S, T]) matchesSettledContributionRetirementIncidenceLocked(
 		if edge.Head == key {
 			retiredDegree.In++
 		}
-		if retiredDegree.Out > want.Out || retiredDegree.In > want.In {
-			return false, nil
-		}
 	}
-	return retiredDegree == want, nil
+	return retiredDegree, nil
 }
 
 func (s *storageResidency[S, T]) installContributionEdgeRetirementLocked(
