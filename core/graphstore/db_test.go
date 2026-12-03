@@ -66,7 +66,7 @@ func TestDBOwnershipAndManifest(t *testing.T) {
 			if err = db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			raw, err := tarp.OpenExisting(ctx, dir, storageOptions())
+			raw, err := tarp.OpenExisting(ctx, dir, tarp.Options{MaxRecordBytes: maxRecordBytes})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -85,7 +85,7 @@ func TestDBOwnershipAndManifest(t *testing.T) {
 
 func TestDBRejectsEarlierGraphFormatBeforeWriting(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
-	raw, err := tarp.Open(dir, storageOptions())
+	raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: maxRecordBytes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestDBRejectsEarlierGraphFormatBeforeWriting(t *testing.T) {
 			t.Fatalf("opened LGS2 format: %v", err)
 		}
 	}
-	raw, err = tarp.OpenExisting(ctx, dir, storageOptions())
+	raw, err = tarp.OpenExisting(ctx, dir, tarp.Options{MaxRecordBytes: maxRecordBytes})
 	if err != nil {
 		t.Fatal(err)
 	}

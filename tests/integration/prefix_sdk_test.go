@@ -2,13 +2,22 @@ package integration_test
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 
 	client "github.com/anaregdesign/lantern/sdks/go"
+	"github.com/anaregdesign/lantern/server/provider"
+	"github.com/anaregdesign/lantern/server/service"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // newPrefixSDKClient wires the SDK to a Connect-on-h2c in-process
@@ -198,6 +207,77 @@ func TestSDK_ScanVertexKeys(t *testing.T) {
 		}
 		if _, _, err := l.ScanVertexKeys(ctx, "users/", client.WithScanLimit(1), client.WithScanCursor(vcur)); err == nil {
 			t.Errorf("ScanVertexKeys accepted a ScanVertices cursor; want rejection")
+		}
+	})
+}
+
+func TestTarpVertexReadsAfterReopen(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "graph")
+	open := func(t *testing.T) graphv1connect.LanternServiceClient {
+		t.Helper()
+		cache := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{})
+		runtime, err := service.OpenGraphDatabase(t.Context(), dir, hlc.NodeID{1}, cache, mutationlog.Options{Capacity: 16}, "namespaced-v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := runtime.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		wire := newConnectTestServer(t, runtime.Executor(), nil)
+		return graphv1connect.NewLanternServiceClient(h2cClient(), wire.url)
+	}
+	value := &pb.Vertex{Key: "p:a", Value: &pb.Vertex_String_{String_: "value"}, Expiration: timestamppb.New(time.Now().Add(time.Hour))}
+	if !t.Run("seed", func(t *testing.T) {
+		rpc := open(t)
+		if _, err := rpc.PutVertices(t.Context(), connect.NewRequest(&pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+			value, {Key: "p:b"}, {Key: "other"}, {Key: "p:expired", Expiration: timestamppb.New(time.Unix(1, 0))},
+		}})); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rpc.AddEdges(t.Context(), connect.NewRequest(&pb.AddEdgesRequest{Edges: []*pb.Edge{{Tail: "p:b", Head: "p:c", Weight: 1}}})); err != nil {
+			t.Fatal(err)
+		}
+	}) {
+		return
+	}
+	t.Run("read", func(t *testing.T) {
+		rpc := open(t)
+		response, err := rpc.GetVertices(t.Context(), connect.NewRequest(&pb.GetVerticesRequest{Keys: []string{"p:a", "missing", "p:c", "p:expired", "p:a"}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := &pb.GetVerticesResponse{
+			Vertices: []*pb.Vertex{value, {Key: "p:c", Value: &pb.Vertex_Nil{Nil: true}}, value},
+			Missing:  []string{"missing", "p:expired"},
+		}
+		if !proto.Equal(response.Msg, want) {
+			t.Fatalf("GetVertices = %v, want %v", response.Msg, want)
+		}
+		if _, err := rpc.GetVertex(t.Context(), connect.NewRequest(&pb.GetVertexRequest{Key: "missing"})); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("GetVertex missing error = %v", err)
+		}
+		for _, tc := range []struct {
+			name  string
+			order pb.ScanOrder
+			want  []string
+		}{
+			{name: "ascending", order: pb.ScanOrder_SCAN_ORDER_ASC, want: []string{"p:a", "p:b", "p:c"}},
+			{name: "descending", order: pb.ScanOrder_SCAN_ORDER_DESC, want: []string{"p:c", "p:b", "p:a"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				query := &pb.ScanVertexKeysRequest{Prefix: "p:", Limit: 2, Order: tc.order}
+				first, err := rpc.ScanVertexKeys(t.Context(), connect.NewRequest(query))
+				if err != nil || !slices.Equal(first.Msg.GetKeys(), tc.want[:2]) || len(first.Msg.GetNextCursor()) == 0 {
+					t.Fatalf("first keys page = %v, %v", first, err)
+				}
+				query.Cursor = first.Msg.GetNextCursor()
+				last, err := rpc.ScanVertexKeys(t.Context(), connect.NewRequest(query))
+				if err != nil || !slices.Equal(last.Msg.GetKeys(), tc.want[2:]) || len(last.Msg.GetNextCursor()) != 0 {
+					t.Fatalf("final keys page = %v, %v", last, err)
+				}
+			})
 		}
 	})
 }

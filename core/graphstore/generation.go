@@ -108,7 +108,7 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 		return false
 	}
 	cost := uint64(len(key)) + uint64(len(value)) + 48
-	if cost > uint64(storageOptions().MaxRecordBytes) || cost > maxGenerationChunkBytes-w.bytes {
+	if cost > uint64(maxRecordBytes) || cost > maxGenerationChunkBytes-w.bytes {
 		w.err = fmt.Errorf("graphstore: oversized generation chunk: %w", tarp.ErrTooLarge)
 		return false
 	}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -18,7 +19,7 @@ func TestBackupBindsImageCutWhileGenerationChanges(t *testing.T) {
 	defer cancel()
 	dir := t.TempDir()
 	node := hlc.NodeID{8}
-	db, err := Open(ctx, filepath.Join(dir, "db"), node)
+	db, err := OpenWithBudgets(ctx, filepath.Join(dir, "db"), node, tarpstorage.Budgets{ValueCacheBytes: 64 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,14 +84,26 @@ func TestBackupBindsImageCutWhileGenerationChanges(t *testing.T) {
 	}
 
 	restoredPath := filepath.Join(dir, "restored")
-	if err := Restore(ctx, image, restoredPath); err != nil {
+	restoreBudgets := tarpstorage.Budgets{BTreeMemoryBytes: 4 << 20, ValueCacheBytes: maxRecordBytes + 80}
+	badBudgets := restoreBudgets
+	badBudgets.ValueCacheBytes--
+	if err := RestoreWithBudgets(ctx, image, restoredPath, badBudgets); !errors.Is(err, tarp.ErrInvalidOptions) {
+		t.Fatalf("restore with undersized cache = %v", err)
+	}
+	if _, err := os.Stat(restoredPath); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("invalid budget published a store: %v", err)
+	}
+	if err := RestoreWithBudgets(ctx, image, restoredPath, restoreBudgets); err != nil {
 		t.Fatal(err)
 	}
-	restored, err := OpenExisting(ctx, restoredPath, node)
+	restored, err := OpenExistingWithBudgets(ctx, restoredPath, node, restoreBudgets)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer restored.Close()
+	if got := restored.raw.Stats().ValueCache.LimitBytes; got != uint64(restoreBudgets.ValueCacheBytes) {
+		t.Fatalf("reopened Graph cache budget = %d, want %d", got, restoreBudgets.ValueCacheBytes)
+	}
 	cut, err := restored.Read()
 	if err != nil {
 		t.Fatal(err)

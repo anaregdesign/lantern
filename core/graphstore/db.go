@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -25,11 +26,7 @@ var (
 const manifestKey = "H"
 const manifestFormat = "LGS3"
 
-// A 32-MiB relay frame and its row framing must fit in one Tarp record.
-// Cache, index, segment and reader budgets use the engine defaults.
-func storageOptions() tarp.Options {
-	return tarp.Options{MaxRecordBytes: 33 << 20}
-}
+const maxRecordBytes = tarpstorage.GraphMaxRecordBytes
 
 type manifest struct {
 	node      hlc.NodeID
@@ -98,7 +95,16 @@ type DB struct {
 // checked on every open. With a zero expected ID a fresh DB gets a random
 // stable ID, and an existing DB retains its stored one.
 func Open(ctx context.Context, dir string, expected hlc.NodeID) (*DB, error) {
-	raw, err := tarp.OpenContext(ctx, dir, storageOptions())
+	return OpenWithBudgets(ctx, dir, expected, tarpstorage.Budgets{})
+}
+
+// OpenWithBudgets opens the Graph database using explicit Tarp budgets.
+func OpenWithBudgets(ctx context.Context, dir string, expected hlc.NodeID, budgets tarpstorage.Budgets) (*DB, error) {
+	options, err := budgets.GraphOptions()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := tarp.OpenContext(ctx, dir, options)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +118,16 @@ func Open(ctx context.Context, dir string, expected hlc.NodeID) (*DB, error) {
 // OpenExisting requires an initialized Lantern graph store. It never creates
 // a directory, publishes a manifest, or chooses a new node ID.
 func OpenExisting(ctx context.Context, dir string, expected hlc.NodeID) (*DB, error) {
-	raw, err := tarp.OpenExisting(ctx, dir, storageOptions())
+	return OpenExistingWithBudgets(ctx, dir, expected, tarpstorage.Budgets{})
+}
+
+// OpenExistingWithBudgets validates an initialized Graph database with explicit Tarp budgets.
+func OpenExistingWithBudgets(ctx context.Context, dir string, expected hlc.NodeID, budgets tarpstorage.Budgets) (*DB, error) {
+	options, err := budgets.GraphOptions()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := tarp.OpenExisting(ctx, dir, options)
 	if err != nil {
 		return nil, err
 	}

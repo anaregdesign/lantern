@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"math"
 	"os"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
+	"github.com/anaregdesign/tarp"
 )
 
 func TestValidateOperationalValues(t *testing.T) {
@@ -66,6 +68,39 @@ func TestValidateOperationalValues(t *testing.T) {
 			tc.mutate(&candidate)
 			if err := candidate.Validate(); err == nil || !strings.Contains(err.Error(), tc.key) {
 				t.Fatalf("Validate error = %v, want %s", err, tc.key)
+			}
+		})
+	}
+}
+
+func TestTarpBudgetsLoadIndependently(t *testing.T) {
+	reader := envconfig.NewReader([]string{
+		"LANTERN_STRICT_CONFIG=true",
+		"LANTERN_GRAPH_TARP_BTREE_MEMORY_BUDGET_BYTES=2097152",
+		"LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES=34603088",
+		"LANTERN_SEARCH_TARP_BTREE_MEMORY_BUDGET_BYTES=3145728",
+		"LANTERN_SEARCH_TARP_VALUE_CACHE_BUDGET_BYTES=4194384",
+	})
+	candidate := Load(reader, false)
+	reader.Bool("LANTERN_STRICT_CONFIG", false)
+	if err := candidate.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if unknown := reader.UnknownLanternVars(); len(unknown) != 0 || len(reader.Findings()) != 0 {
+		t.Fatalf("unknown %v, malformed %v", unknown, reader.Findings())
+	}
+	if graph, search := candidate.Cache.TarpBudgets, candidate.Search.TarpBudgets; graph.BTreeMemoryBytes != 2<<20 ||
+		graph.ValueCacheBytes != 33<<20+80 || search.BTreeMemoryBytes != 3<<20 || search.ValueCacheBytes != 4<<20+80 {
+		t.Fatalf("Graph budgets = %+v, Search budgets = %+v", graph, search)
+	}
+	for _, key := range []string{
+		envconfig.GraphTarpBTreeBudget.Key(), envconfig.GraphTarpValueBudget.Key(),
+		envconfig.SearchTarpBTreeBudget.Key(), envconfig.SearchTarpValueBudget.Key(),
+	} {
+		t.Run(key, func(t *testing.T) {
+			candidate := Load(envconfig.NewReader([]string{key + "=1"}), false)
+			if err := candidate.Validate(); !errors.Is(err, tarp.ErrInvalidOptions) || !strings.Contains(err.Error(), key) {
+				t.Fatalf("invalid budget error = %v", err)
 			}
 		})
 	}

@@ -21,7 +21,13 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as http from "node:http";
 import { type AddressInfo } from "node:net";
 
-import { Code, ConnectError, type ConnectRouter, type Transport } from "@connectrpc/connect";
+import {
+  Code,
+  ConnectError,
+  createRouterTransport,
+  type ConnectRouter,
+  type Transport,
+} from "@connectrpc/connect";
 import { connectNodeAdapter, createConnectTransport } from "@connectrpc/connect-node";
 import { create, toJson } from "@bufbuild/protobuf";
 
@@ -1321,6 +1327,71 @@ describe("addDecayingEdge (#953)", () => {
 });
 
 describe("backup / restore (#685)", () => {
+  for (const action of ["iterator return", "caller abort"] as const) {
+    test(`backup releases its one RPC on ${action}`, async () => {
+      let opens = 0;
+      let rpcSignal: AbortSignal | undefined;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const transport = createRouterTransport(({ service }) =>
+        service(LanternService, {
+          backupSnapshot: async function* (request, context) {
+            opens++;
+            rpcSignal = context.signal;
+            expect(request.vertexPrefix).toBe("keep/");
+            expect(context.timeoutMs()).toBeGreaterThan(0);
+            yield { record: { case: "vertex", value: { key: "keep/1" } } };
+            await held;
+          },
+        }),
+      );
+      const client = Lantern.withTransport(transport, { defaultTimeoutMs: 5000 });
+      const caller = action === "caller abort" ? new AbortController() : undefined;
+      const records = client.backup({ prefix: "keep/" }, caller?.signal)[Symbol.asyncIterator]();
+      try {
+        expect((await records.next()).value).toMatchObject({
+          kind: "vertex",
+          vertex: { key: "keep/1" },
+        });
+        expect(rpcSignal?.aborted).toBe(false);
+        if (caller) {
+          const pending = records.next();
+          caller.abort(new ConnectError("caller stopped", Code.Canceled));
+          release();
+          await expect(pending).rejects.toMatchObject({ cause: { code: Code.Canceled } });
+        } else {
+          await records.return?.();
+        }
+        expect(rpcSignal?.aborted).toBe(true);
+        expect(opens).toBe(1);
+      } finally {
+        release();
+        await records.return?.();
+        client.close();
+      }
+    });
+  }
+
+  test("backup releases the signal when an injected transport cannot open", async () => {
+    const failure = new Error("injected open failure");
+    let rpcSignal: AbortSignal | undefined;
+    const transport: Transport = {
+      unary(): never {
+        throw new Error("unexpected unary call");
+      },
+      stream(_method, signal): never {
+        rpcSignal = signal;
+        throw failure;
+      },
+    };
+    const client = Lantern.withTransport(transport);
+    const records = client.backup()[Symbol.asyncIterator]();
+    await expect(records.next()).rejects.toBe(failure);
+    expect(rpcSignal?.aborted).toBe(true);
+  });
+
   test("backup streams every vertex then every edge, decoded", async () => {
     const c = newClient();
     try {

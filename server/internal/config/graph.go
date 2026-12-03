@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
 )
 
@@ -33,6 +34,7 @@ import (
 // GOMEMLIMIT as the second line of defense.
 type CacheConfig struct {
 	DataDir                string
+	TarpBudgets            tarpstorage.Budgets
 	TTL                    time.Duration
 	GCInterval             time.Duration
 	GCEdgeBudget           int
@@ -91,6 +93,7 @@ type ValidationLimits struct {
 func loadCache(reader *envconfig.Reader) CacheConfig {
 	return CacheConfig{
 		DataDir:                envconfig.DataDir.Read(reader),
+		TarpBudgets:            ReadGraphTarpBudgets(reader),
 		TTL:                    time.Duration(envconfig.DefaultTTLSeconds.Read(reader)) * time.Second,
 		GCInterval:             time.Duration(envconfig.GCIntervalSeconds.Read(reader)) * time.Second,
 		GCEdgeBudget:           envconfig.GCEdgeBudget.Read(reader),
@@ -98,6 +101,14 @@ func loadCache(reader *envconfig.Reader) CacheConfig {
 		MaxEdges:               envconfig.MaxEdges.Read(reader),
 		MaxVertexCausalEntries: envconfig.MaxVertexCausalEntries.Read(reader),
 		MaxEdgeCausalEntries:   envconfig.MaxEdgeCausalEntries.Read(reader),
+	}
+}
+
+// ReadGraphTarpBudgets registers and reads the Graph options shared by serving and offline commands.
+func ReadGraphTarpBudgets(reader *envconfig.Reader) tarpstorage.Budgets {
+	return tarpstorage.Budgets{
+		BTreeMemoryBytes: int64(envconfig.GraphTarpBTreeBudget.Read(reader)),
+		ValueCacheBytes:  int64(envconfig.GraphTarpValueBudget.Read(reader)),
 	}
 }
 

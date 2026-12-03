@@ -438,6 +438,9 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 	const nanBits uint32 = 0x7fc12345
 	deadline := time.Now().Add(time.Hour).UTC()
 	expired := time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
+	storedValue := &pb.Vertex{Key: "b\x00", Expiration: timestamppb.New(deadline)}
+	storedValue.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 1})
+	storedValue.Expiration.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 2})
 	if err := db.Update(func(g uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
 		for _, key := range []string{"a", "b", "b\x00", "c", "d", "z"} {
 			v := graphstore.Vertex[*pb.Vertex]{Value: &pb.Vertex{Key: key}}
@@ -447,6 +450,9 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 			}
 			if key == "a" {
 				v.Value = nil
+			}
+			if key == storedValue.Key {
+				v.Value, v.Expiration = storedValue, deadline
 			}
 			if err := rows.PutVertex(b, g, key, v); err != nil {
 				return err
@@ -501,7 +507,8 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 	}
 
 	vertices, err := s.GetVertices(ctx, &pb.GetVerticesRequest{Keys: []string{"a", "d", "missing", "a", "b\x00"}})
-	if err != nil || len(vertices.GetVertices()) != 3 || !vertices.GetVertices()[0].GetNil() || !slices.Equal(vertices.GetMissing(), []string{"d", "missing"}) {
+	if err != nil || len(vertices.GetVertices()) != 3 || !vertices.GetVertices()[0].GetNil() ||
+		!proto.Equal(vertices.GetVertices()[2], storedValue) || !slices.Equal(vertices.GetMissing(), []string{"d", "missing"}) {
 		t.Fatalf("vertex batch=%v err=%v", vertices, err)
 	}
 	key := func(head string) *pb.EdgeKey { return &pb.EdgeKey{Tail: "a", Head: head} }
