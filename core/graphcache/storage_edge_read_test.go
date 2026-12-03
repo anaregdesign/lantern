@@ -37,16 +37,16 @@ func TestStoredEdgeDetailsUseOneCertifiedOmittedEndpointCut(t *testing.T) {
 	key := EdgeKey[string]{Tail: "a", Head: "b"}
 	want := EdgeDetail{Weight: 11, Found: true}
 	assertStoredEdgeReadDetails(t, c, key, want)
-	if !c.vertices.Detach(key.Head) || !c.vertices.Detach(key.Tail) {
-		t.Fatal("fixture did not detach both connected descriptors")
+	if !c.vertices.Detach(key.Head) {
+		t.Fatal("fixture did not detach the permanent connected descriptor")
 	}
 	assertStoredEdgeReadDetails(t, c, key, EdgeDetail{})
 	if err := c.CertifyStorageVertexTombstones(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	assertStoredEdgeReadDetails(t, c, key, want)
-	if c.vertices.Count() != 0 {
-		t.Fatalf("read installed %d connected descriptors", c.vertices.Count())
+	if c.vertices.Count() != 1 {
+		t.Fatalf("expected only the finite descriptor to remain, got %d", c.vertices.Count())
 	}
 
 	c.mu.RLock()

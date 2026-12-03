@@ -12,7 +12,10 @@ import (
 )
 
 func TestPendingProtectedEdgeIncidenceKeepsSharedAndDisjointOwners(t *testing.T) {
-	c, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, nil)
+	deadline := time.Now().UTC().Add(time.Hour)
+	c, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, _ graphstore.EdgeKey[string]) error {
+		return rows.PutVertex(w, gen, "finite", graphstore.Vertex[string]{Value: "finite value", Expiration: deadline})
+	})
 	ctx := t.Context()
 	if err := c.CertifyStorageVertexTombstones(ctx); err != nil {
 		t.Fatal(err)
@@ -27,6 +30,7 @@ func TestPendingProtectedEdgeIncidenceKeepsSharedAndDisjointOwners(t *testing.T)
 	old := EdgeKey[string]{Tail: "a", Head: "b"}
 	shared := EdgeKey[string]{Tail: "b", Head: "a"}
 	loop := EdgeKey[string]{Tail: "a", Head: "a"}
+	finite := EdgeKey[string]{Tail: "finite", Head: "b"}
 	write := func(writer StorageRowWriter[string, string], edge EdgeKey[string], injected error) error {
 		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 			if err := writer.StoreRows(ctx, rows, snap, batch, gen, StorageKeys[string]{Edges: []EdgeKey[string]{edge}, SkipImplicitVertices: true}); err != nil {
@@ -95,9 +99,44 @@ func TestPendingProtectedEdgeIncidenceKeepsSharedAndDisjointOwners(t *testing.T)
 	original := retain(shared, 1, 3, 3, false)
 	peer := retain(shared, 2, 2, 5, true)
 	disjoint := retain(loop, 3, -7, -7, true)
+	// An accepted peer on the dirty route can connect a finite isolated
+	// Vertex that startup already omitted, without writing its descriptor.
+	finiteOwner := retain(finite, 4, 9, 9, true)
 	assert(old, 1<<24)
 	assert(shared, 5)
 	assert(loop, -7)
+	assert(finite, 9)
+	if value, found, err := c.ReadVertex(finite.Tail); err != nil || !found || value != "finite value" {
+		t.Fatalf("finite omitted Vertex during pending topology = %q/%t/%v", value, found, err)
+	}
+	if value, found, err := c.ReadVertex("a"); err != nil || !found || value != "" {
+		t.Fatalf("Vertex a during pending topology = %q/%t/%v", value, found, err)
+	}
+	type vertexRead struct {
+		key, value string
+		found      bool
+	}
+	var vertices []vertexRead
+	if err := c.VisitVertices(ctx, []string{"a", "missing", "b", "a"}, func(key, value string, found bool) {
+		if len(vertices) == 0 {
+			// A later primary update must not change a subsequent callback
+			// whose incidence was already certified on the borrowed pin.
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return rows.PutVertex(w, gen, "b", graphstore.Vertex[string]{Value: "later"})
+			}); err != nil {
+				t.Error(err)
+			}
+		}
+		vertices = append(vertices, vertexRead{key, value, found})
+	}); err != nil || !slices.Equal(vertices, []vertexRead{{"a", "", true}, {"missing", "", false}, {"b", "", true}, {"a", "", true}}) {
+		t.Fatalf("pending Vertex visit crossed its pin or lost request order: %+v/%v", vertices, err)
+	}
+	if value, found, err := c.ReadVertex("b"); err != nil || !found || value != "later" {
+		t.Fatalf("Vertex b on the later cut = %q/%t/%v", value, found, err)
+	}
+	if c.vertices.Count() != 0 {
+		t.Fatal("Vertex reads installed connected descriptors")
+	}
 	// A different retained owner at the same endpoint cannot prove this
 	// header. The missing grant must leave that endpoint unqualified.
 	incidence := &c.storage.pendingProtectedIncidence
@@ -146,7 +185,7 @@ func TestPendingProtectedEdgeIncidenceKeepsSharedAndDisjointOwners(t *testing.T)
 	for _, item := range []struct {
 		owner *StoredEdgeAddOwner[string, string]
 		edge  EdgeKey[string]
-	}{{disjoint, loop}, {original, shared}} {
+	}{{disjoint, loop}, {original, shared}, {finiteOwner, finite}} {
 		if err := write(item.owner, item.edge, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -154,8 +193,12 @@ func TestPendingProtectedEdgeIncidenceKeepsSharedAndDisjointOwners(t *testing.T)
 		assert(old, 1<<24)
 		assert(shared, 5)
 		assert(loop, -7)
+		assert(finite, 9)
 	}
 	if len(c.storage.pendingProtectedIncidence.byEndpoint) != 0 {
 		t.Fatal("all repairs selected but incidence custody remained")
+	}
+	if value, found, err := c.ReadVertex(finite.Tail); err != nil || !found || value != "finite value" {
+		t.Fatalf("finite omitted Vertex after topology selection = %q/%t/%v", value, found, err)
 	}
 }

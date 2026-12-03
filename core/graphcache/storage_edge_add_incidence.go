@@ -16,6 +16,11 @@ type pendingProtectedEdgeIncidence[S comparable] struct {
 	byEndpoint map[S]map[EdgeKey[S]]map[*storedEdgeAddOwnership]struct{}
 }
 
+type protectedPendingHeader[S comparable] struct {
+	key     graphstore.EdgeKey[S]
+	lineage uint64
+}
+
 func (s *stagedEdgeAdd[S, T]) commitProtectedIncidenceLocked() {
 	store := s.cache.storage
 	if !s.retainedIncidence || s.storedOwner == nil || !store.readsOmittedVertexSlots() || !store.topologyRequired {
@@ -67,39 +72,32 @@ func (p *pendingProtectedEdgeIncidence[S]) release(key EdgeKey[S], owner *stored
 	}
 }
 
-// Reconcile only currently applied, still unpublished headers that have at
-// least one exact protected Source owner. Each Edge adds at most one credit
-// per direction even if more than one operation owns the header.
-func (c *GraphCache[S, T]) protectedEdgeIncidenceOnCutLocked(ctx context.Context, view *graphstore.ReadView, endpoint S, degree graphstore.TopologyDegree) (graphstore.TopologyDegree, error) {
+// The caller holds the graph lock and incidence read lock. Capture the exact
+// header identity from each exact journal before entering any resident Vertex
+// cache latch. An acknowledgement can retire the journal afterward; the
+// actual pin will still determine whether the header needs to be counted.
+func (c *GraphCache[S, T]) capturePendingEndpointHeadersLocked(endpoint S) []protectedPendingHeader[S] {
 	store := c.storage
+	var pending []protectedPendingHeader[S]
 	for edge, owners := range store.pendingProtectedIncidence.byEndpoint[endpoint] {
 		bucket := c.edges.bucket(edge.Tail, edge.Head)
 		if bucket == nil || store.hasPendingEdgeFloor(edge) || store.hasContributionEdgeDependencyLocked(edge) {
 			continue
 		}
-		owned, err := c.proveProtectedPendingHeaderLocked(ctx, view, edge, bucket, owners)
-		if err != nil {
-			return graphstore.TopologyDegree{}, err
-		}
-		if owned {
-			if edge.Tail == endpoint {
-				degree.Out++
-			}
-			if edge.Head == endpoint {
-				degree.In++
-			}
+		if proof, ok := c.captureProtectedPendingHeaderLocked(edge, bucket, owners); ok {
+			pending = append(pending, proof)
 		}
 	}
-	return degree, nil
+	return pending
 }
 
-func (c *GraphCache[S, T]) proveProtectedPendingHeaderLocked(ctx context.Context, view *graphstore.ReadView, edge EdgeKey[S], bucket *weight, owners map[*storedEdgeAddOwnership]struct{}) (bool, error) {
+func (c *GraphCache[S, T]) captureProtectedPendingHeaderLocked(edge EdgeKey[S], bucket *weight, owners map[*storedEdgeAddOwnership]struct{}) (protectedPendingHeader[S], bool) {
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
 	pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
 	if !ok || !pending.created || !pending.sharedHeader || pending.reset != nil || pending.pruneExpired ||
 		pending.header != (graphstore.Edge{}) || pending.base.store != c.storage || pending.base.key != graphstore.EdgeKey[S](edge) {
-		return false, nil
+		return protectedPendingHeader[S]{}, false
 	}
 	for _, row := range pending.sources {
 		if _, owned := owners[row.owner]; !owned {
@@ -109,14 +107,36 @@ func (c *GraphCache[S, T]) proveProtectedPendingHeaderLocked(ctx context.Context
 		if row.before != nil || !present || change.deleted || !change.source.Equal(row.Source) {
 			continue
 		}
-		header, found, err := c.storage.rows.GetEdge(view.Snapshot, view.Generation, pending.base.key)
-		if err != nil || found {
-			return false, err
-		}
-		if err := pending.validateBase(ctx, view, header, found); err != nil {
-			return false, err
-		}
-		return true, nil
+		return protectedPendingHeader[S]{key: pending.base.key, lineage: pending.lineage}, true
 	}
-	return false, nil
+	return protectedPendingHeader[S]{}, false
+}
+
+// An applied Edge adds at most one credit per direction while the selected
+// cut proves its header absent, even if multiple operations own the header.
+func (c *GraphCache[S, T]) protectedEdgeIncidenceOnCut(ctx context.Context, view *graphstore.ReadView, endpoint S, degree graphstore.TopologyDegree, proofs []protectedPendingHeader[S]) (graphstore.TopologyDegree, error) {
+	rows := c.storage.rows
+	for _, proof := range proofs {
+		if view.Database() != c.storage.db || view.Lineage() != proof.lineage {
+			return graphstore.TopologyDegree{}, graphstore.ErrGenerationChanged
+		}
+		edge := proof.key
+		_, found, err := rows.GetEdge(view.Snapshot, view.Generation, edge)
+		if err != nil {
+			return graphstore.TopologyDegree{}, err
+		}
+		if found {
+			continue
+		}
+		if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, edge); err != nil {
+			return graphstore.TopologyDegree{}, err
+		}
+		if edge.Tail == endpoint {
+			degree.Out++
+		}
+		if edge.Head == endpoint {
+			degree.In++
+		}
+	}
+	return degree, nil
 }
