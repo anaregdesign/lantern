@@ -315,6 +315,12 @@ func (c *GraphCache[S, T]) restoreStagedGraphOnlyStorage(ctx context.Context, ro
 }
 
 func (c *GraphCache[S, T]) restoreStagedStorage(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, restore func(graphstore.RecoveryRows[S, T]) error) error {
+	return c.restoreStagedStorageFromCut(ctx, rows, target, func(cut graphstore.GenerationRows) error {
+		return restore(rows.Recovery(cut))
+	})
+}
+
+func (c *GraphCache[S, T]) restoreStagedStorageFromCut(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, restore func(graphstore.GenerationRows) error) error {
 	if c.vertices.Count() != 0 || c.edges.count() != 0 || c.storage != nil {
 		return errors.New("graphcache: staged recovery requires an unbound empty cache")
 	}
@@ -332,7 +338,7 @@ func (c *GraphCache[S, T]) restoreStagedStorage(ctx context.Context, rows *graph
 		c.BeginSearchIndexRecovery()
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return restore(rows.Recovery(staged))
+		return restore(staged)
 	})
 }
 

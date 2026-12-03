@@ -1071,10 +1071,10 @@ func TestTarpInitialGraphSnapshotPublishesColdCutAndReopens(t *testing.T) {
 	}
 }
 
-func openDurableD3SnapshotTestRuntime(t *testing.T, node byte) *ServingRuntime {
+func openDurableD3SnapshotTestRuntime(t *testing.T, dir string, node byte) *ServingRuntime {
 	t.Helper()
 	ctx := t.Context()
-	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{node})
+	db, err := graphstore.Open(ctx, dir, hlc.NodeID{node})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1085,7 +1085,7 @@ func openDurableD3SnapshotTestRuntime(t *testing.T, node byte) *ServingRuntime {
 	if err != nil {
 		t.Fatal(errors.Join(err, db.Close()))
 	}
-	runtime, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 8}, stage, keyspace.Version)
+	runtime, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, keyspace.Version)
 	if err != nil {
 		t.Fatal(errors.Join(err, db.Close()))
 	}
@@ -1095,7 +1095,7 @@ func openDurableD3SnapshotTestRuntime(t *testing.T, node byte) *ServingRuntime {
 
 func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
 	ctx := t.Context()
-	donor, receiver := openDurableD3SnapshotTestRuntime(t, 1), openDurableD3SnapshotTestRuntime(t, 2)
+	donor, receiver := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1), openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
 	sender := donor.Executor().WithTombstoneTTL(time.Hour)
 	if _, err := sender.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 		{Key: "tail", Value: &pb.Vertex_String_{String_: "tail"}},
@@ -1200,7 +1200,7 @@ func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
 func TestTarpNamespacedGraphOnlySnapshotRecertifiesNormalizedSeed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
-		runtime := openDurableD3SnapshotTestRuntime(t, 2)
+		runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
 		receiver, db := runtime.Executor().WithTombstoneTTL(time.Hour), runtime.GraphStore()
 		deadline := time.Now().Add(time.Minute)
 		if _, err := receiver.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
@@ -1821,6 +1821,11 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, true, "")
 		})
 	})
+	t.Run("ElapsedOwnerKeepsDurableEdgeD3", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, true, "durable-d3")
+		})
+	})
 	t.Run("FiniteEndpointUsesDetachedRestore", func(t *testing.T) {
 		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "finite-endpoint")
 	})
@@ -1860,11 +1865,15 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	permanent := batch == "permanent" || walOnly
 	liveThenExpire := batch == "finite-live"
 	finiteEndpoint := batch == "finite-endpoint"
+	durableD3 := batch == "durable-d3"
 	wantReuse := !sameBucket && !multiBucket && !walOnly && !elapsed && !finiteEndpoint
 	receiverNode, sourceNode, seedOrigin := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
 	ownerOrigin, otherOrigin := hlc.NodeID{4}, hlc.NodeID{5}
 	open := func(dir string, node hlc.NodeID) *ServingRuntime {
 		t.Helper()
+		if durableD3 {
+			return openDurableD3SnapshotTestRuntime(t, dir, node[0])
+		}
 		g := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
 		rt, err := OpenGraphDatabase(ctx, dir, node, g, mutationlog.Options{Capacity: 16}, keyspace.Version)
 		if err != nil {
@@ -1932,6 +1941,16 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	}
 	if walOnly {
 		seeds = append(seeds, add(walKey, seedOrigin, 4, stamp+4, walContribution, 5))
+	}
+	floorKey := graphstore.EdgeKey[string]{Tail: otherKey.Head, Head: key.Tail}
+	floorOrigin := hlc.NodeID{8}
+	if durableD3 {
+		seeds = append(seeds, &pb.Mutation{
+			NamespaceFormat: keyspace.Version, Origin: floorOrigin[:], Seq: 1, Hlc: newHLC(stamp+2, floorOrigin),
+			Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{
+				Tail: floorKey.Tail, Head: floorKey.Head, Weight: 1, Expiration: timestamppb.New(time.Now().Add(-time.Minute)),
+			}}}},
+		})
 	}
 	for _, s := range targets {
 		for _, m := range seeds {
@@ -2287,7 +2306,11 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		}
 		if edit == nil {
 			eligible, reuse, rebuild, err := initial.projectionEvidence(ctx)
-			if err != nil || !eligible || reuse.OwnerCount() != 2 || rebuild {
+			wantOwners := 0
+			if wantReuse {
+				wantOwners = 2
+			}
+			if err != nil || eligible != wantReuse || reuse.OwnerCount() != wantOwners || rebuild {
 				t.Fatalf("final authority fixture did not stage both owners: compare=%t owners=%d rebuild=%t err=%v", eligible, reuse.OwnerCount(), rebuild, err)
 			}
 		} else {
@@ -2308,12 +2331,15 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			if !errors.Is(err, revoked) {
 				t.Fatalf("multi-owner final authority refusal = %v", err)
 			}
+			if durableD3 && initial.sealedDetached == nil {
+				t.Fatal("the final authority check did not exercise sealed detached restore")
+			}
 		} else if connect.CodeOf(err) != connect.CodeFailedPrecondition {
 			t.Fatalf("changed staged Source proof selected = %v", err)
 		}
 		checkOld(true)
 	}
-	if wantReuse {
+	if wantReuse || durableD3 {
 		rejectStaged(nil)
 	}
 	if elapsed {
@@ -2341,11 +2367,36 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 
 	var events bytes.Buffer
 	receiver.logger = slog.New(slog.NewTextHandler(&events, nil))
+	assertDurableD3 := func(runtime *ServingRuntime) {
+		t.Helper()
+		if _, err := runtime.graph.SnapshotCausalBarriersContext(ctx); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
+			t.Fatalf("Edge D3 lost durable ownership: %v", err)
+		}
+		if _, count := runtime.graph.CausalBarrierCounts(); count != 1 {
+			t.Fatalf("Edge D3 census = %d", count)
+		}
+	}
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
 		t.Fatalf("exact same-runtime Snapshot retry = %t/%v", probe.installed, err)
 	}
 	if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", wantReuse)) {
 		t.Fatalf("descriptor reuse = %t wanted, events: %s", wantReuse, &events)
+	}
+	if durableD3 {
+		assertDurableD3(target)
+		beforeFloor, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), floorKey)
+		if err != nil || beforeFloor.Barrier.NodeID != floorOrigin {
+			t.Fatalf("old pinned Edge floor = %+v/%v", beforeFloor, err)
+		}
+		if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			floor, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), floorKey)
+			if err != nil || floor != beforeFloor {
+				t.Fatalf("selected Edge floor = %+v/%v, old = %+v", floor, err, beforeFloor)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if walOnly && receiver.LocalSeq(walOrigin) != 1 {
 		t.Fatal("detached selection did not acknowledge the additional WAL-only owner")
@@ -2422,6 +2473,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		t.Fatal(err)
 	}
 	target = open(dir, receiverNode)
+	if durableD3 {
+		assertDurableD3(target)
+	}
 	if walOnly && target.Executor().LocalSeq(walOrigin) != 1 {
 		t.Fatal("reopen lost the additional WAL-only owner cutoff")
 	}

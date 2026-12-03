@@ -14,6 +14,7 @@ import (
 func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
+		detached      bool
 		replay        bool
 		wrongWitness  bool
 		legacyWitness bool
@@ -24,6 +25,9 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 		{name: "replacement_omits_d3", omitBarriers: true},
 		{name: "replacement_legacy_restores_d3", omitBarriers: true, legacyWitness: true},
 		{name: "replacement_normalizes_d3", omitBarriers: true, elapsedVertex: true},
+		{name: "sealed_detached_omits_d3", detached: true, omitBarriers: true},
+		{name: "sealed_detached_wrong_edge_cut", detached: true, omitBarriers: true, wrongWitness: true},
+		{name: "sealed_detached_normalizes_d3", detached: true, omitBarriers: true, elapsedVertex: true},
 		{name: "replay", replay: true},
 		{name: "replay_requires_d3_witness", replay: true, omitBarriers: true, legacyWitness: true},
 		{name: "replacement_legacy", legacyWitness: true},
@@ -174,11 +178,30 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 				if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if err := rows.SealStagedGraph(ctx, target, at); err != nil {
-					t.Fatal(err)
-				}
-				begin = func() (*SelectedStorageRebuild[string, string], error) {
-					return graph.BeginSelectedGraphOnlyStorageRebuild(base, target, at)
+				if tc.detached {
+					projection, err := graph.PrepareSealedGraphOnlyDetachedProjection(ctx, rows, target, at)
+					if err != nil || projection == nil {
+						t.Fatalf("prepare sealed detached projection = %v/%v", projection, err)
+					}
+					if tc.elapsedVertex {
+						if projection.edge != nil || projection.candidate.edgeCausalBarriers == nil {
+							t.Fatal("detached TTL normalization must retain the applied D3 postimage")
+						}
+					} else if projection.edge == nil || projection.candidate.edgeCausalBarriers != nil ||
+						projection.candidate.edgeCausalIdentityCount != 2 {
+						t.Fatalf("detached candidate resident D3 = %v, identities = %d",
+							projection.candidate.edgeCausalBarriers, projection.candidate.edgeCausalIdentityCount)
+					}
+					begin = func() (*SelectedStorageRebuild[string, string], error) {
+						return projection.Begin(graph, target)
+					}
+				} else {
+					if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+						t.Fatal(err)
+					}
+					begin = func() (*SelectedStorageRebuild[string, string], error) {
+						return graph.BeginSelectedGraphOnlyStorageRebuild(base, target, at)
+					}
 				}
 			}
 			before := graph.vertices
@@ -238,7 +261,7 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 			}
 			_, _, resident, _ := graph.vertices.PeekResident(pair.Tail)
 			_, deadline, finite, cold := graph.vertices.PeekResident(pair.Head)
-			if resident != (tc.legacyWitness || tc.elapsedVertex) || !finite || !cold || !deadline.Equal(head.Expiration) ||
+			if resident != (tc.legacyWitness || tc.elapsedVertex || tc.detached) || !finite || !cold || !deadline.Equal(head.Expiration) ||
 				!graph.storage.omitsPermanentConnectedVertices || graph.VertexCount() != 2 || graph.EdgeCount() != 1 {
 				t.Fatalf("selected projection: permanent resident=%t finite=%t/%t/%v vertices=%d edges=%d",
 					resident, finite, cold, deadline, graph.VertexCount(), graph.EdgeCount())

@@ -28,6 +28,7 @@ type initialTarpGraphSnapshot struct {
 	vertexMerge          *graphcache.VertexGraphSnapshot[string, *pb.Vertex]
 	coldBase             *graphcache.ColdVertexSnapshotBase
 	graph                *graphcache.GraphCache[string, *pb.Vertex]
+	sealedDetached       *graphcache.GraphOnlyDetachedProjection[string, *pb.Vertex]
 	header               *pb.SnapshotHeader
 	pendingAdds          snapshotAddOwners
 	supersedesAdds       bool

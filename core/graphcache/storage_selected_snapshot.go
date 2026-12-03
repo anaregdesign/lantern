@@ -20,6 +20,85 @@ type SelectedStorageRebuild[S comparable, T any] struct {
 	at             time.Time
 	mode           storageRestoreMode
 	replayVertices *GraphOnlyReplayVertexProjection[S, T]
+	detached       *GraphOnlyDetachedProjection[S, T]
+}
+
+// GraphOnlyDetachedProjection owns a sealed whole-state candidate without
+// reusing any applied descriptors. Its Edge census transfers only after the
+// selector acknowledges the exact sealed Graph.
+type GraphOnlyDetachedProjection[S comparable, T any] struct {
+	receiver  *GraphCache[S, T]
+	candidate *GraphCache[S, T]
+	target    *graphstore.Generation
+	edge      *graphstore.EdgeFloorCensus
+}
+
+// PrepareSealedGraphOnlyDetachedProjection stages a detached replacement for
+// a serving owner that verifies pending effects at the selector. A caller
+// without durable D3 ownership keeps its ordinary detached path.
+func (c *GraphCache[S, T]) PrepareSealedGraphOnlyDetachedProjection(ctx context.Context, rows *graphstore.Rows[S, T],
+	target *graphstore.Generation, at time.Time,
+) (*GraphOnlyDetachedProjection[S, T], error) {
+	c.mu.RLock()
+	eligible := c.storage != nil && c.storage.requestsSettledEdgeBarrierOmission &&
+		c.readsCertifiedServingEdgeFloorsLocked() && c.searchIndex == nil
+	mode := restoreStorageGraphOnlySnapshot | c.storage.vertexOmissionPolicy()
+	c.mu.RUnlock()
+	if !eligible {
+		return nil, nil
+	}
+	candidate := c.NewStorageSnapshotCandidate()
+	if !candidate.supportsSparseStorageRestore() {
+		return nil, nil
+	}
+	if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+		return nil, err
+	}
+	p := &GraphOnlyDetachedProjection[S, T]{receiver: c, candidate: candidate, target: target}
+	err := candidate.restoreStagedStorageFromCut(ctx, rows, target, func(cut graphstore.GenerationRows) error {
+		census, err := cut.EdgeFloorCensus(ctx)
+		if err != nil {
+			return err
+		}
+		if err := candidate.restoreStorageRowsFromCut(ctx, rows.Recovery(cut), at, mode, nil, nil, restoreEdgeFloorDeferral{barriers: true}); err != nil {
+			return err
+		}
+		candidate.storage.omitsPermanentIsolatedVertices = mode.sparse()
+		candidate.storage.omitsFiniteIsolatedVertices = mode.finite()
+		omit := !candidate.storage.recoveryExpired && candidate.storage.sourceOrderVerified.Load()
+		if err := candidate.restoreSelectedEdgeBarriers(ctx, cut, census, at, omit); err != nil {
+			return err
+		}
+		if omit {
+			p.edge = &census
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// Candidate supplies the detached projection for the serving owner's policy.
+func (p *GraphOnlyDetachedProjection[S, T]) Candidate() *GraphCache[S, T] { return p.candidate }
+
+// Begin reserves the receiver's original projection until this sealed
+// candidate has been selected. Abort restores the old state under the same
+// graph lock as the ordinary detached install.
+func (p *GraphOnlyDetachedProjection[S, T]) Begin(c *GraphCache[S, T], target *graphstore.Generation) (*SelectedStorageRebuild[S, T], error) {
+	if p == nil || p.receiver != c || p.target != target {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	stage, err := c.BeginRestoredStorageGenerationInstall(p.candidate, target)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.StorageError(); err != nil {
+		stage.Abort()
+		return nil, err
+	}
+	return &SelectedStorageRebuild[S, T]{stage: stage, candidate: p.candidate, target: target, detached: p}, nil
 }
 
 // BeginSelectedGraphOnlyStorageRebuild reserves the same live Graph locks as
@@ -114,8 +193,14 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 		return graphstore.ErrGenerationChanged
 	}
 	c := s.stage.cache
-	defer s.Abort()
 	completed := false
+	defer func() {
+		if completed && s.detached != nil {
+			s.stage.Commit()
+		} else {
+			s.Abort()
+		}
+	}()
 	defer func() {
 		if !completed {
 			if err == nil {
@@ -155,7 +240,22 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	readsSettledEdgeBarriers := c.storage.readsSettledEdgeBarrierPoints
 	omittedEdgeBarriers := c.storage.omitsSettledEdgeBarriers
 	var omittedEdgeDeadlines bool
-	if s.replayVertices != nil {
+	if s.detached != nil {
+		omittedEdgeBarriers = s.detached.edge != nil
+		if omittedEdgeBarriers {
+			census, err := selectedEdgeFloorCensus(ctx, view, previous.Edge, published.Edge)
+			if err != nil {
+				return err
+			}
+			if census == nil || *census != *s.detached.edge {
+				return fmt.Errorf("%w: selected Edge floors differ from the sealed detached candidate", graphstore.ErrInvalidRow)
+			}
+		}
+		// Install the candidate's Vertex floor policy before acknowledging
+		// the witnesses, and keep the Graph locks through that transition.
+		s.stage.finishStorageGenerationLocked()
+		err = c.StorageError()
+	} else if s.replayVertices != nil {
 		if omittedEdgeBarriers {
 			census, err := selectedEdgeFloorCensus(ctx, view, previous.Edge, published.Edge)
 			if err != nil {
@@ -198,7 +298,7 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 		}
 		c.storage.omitsSettledEdgeBarriers = true
 		c.storage.readsSettledEdgeBarrierPoints = true
-	} else if s.replayVertices == nil {
+	} else if s.detached == nil && s.replayVertices == nil {
 		c.storage.readsSettledEdgeBarrierPoints = readsSettledEdgeBarriers && !s.candidate.storage.recoveryExpired &&
 			previous.Edge.Certified() && published.Edge.Certified() && c.readsCertifiedServingEdgeFloorsLocked()
 	}
@@ -272,29 +372,11 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 	omitBarriers = deferFloors.barriers && !candidate.storage.recoveryExpired && candidate.storage.sourceOrderVerified.Load()
 	omitDeadlines = deferFloors.deadlines && !candidate.storage.recoveryExpired
 	if deferFloors.barriers {
-		// Check the canonical D3 membership even when the ordered union
-		// can count it without a resident descriptor. If TTL normalization
-		// synthesized a floor, preserve that applied postimage on fallback.
-		for row, err := range rows.VerifiedEdgeBarriers(ctx, view.Rows(), nil) {
-			if err != nil {
-				return false, false, err
-			}
-			if !omitBarriers {
-				candidate.recordEdgeCausalBarrierLocked(row.Key.Tail, row.Key.Head, row.Floor.HLC)
-			}
-		}
-	}
-	if omitBarriers {
-		accounting, err := candidate.collectSelectedEdgeCausalAccounting(ctx, view.Rows(), *census, s.at, func(record graphstore.EdgeCausalRecord[S]) bool {
-			key := EdgeKey[S](record.Key)
-			header := candidate.appliedEdgeHeaderLocked(key, candidate.edges.bucket(key.Tail, key.Head))
-			return header.agreesWithCommitted(record.Header, record.HeaderPresent)
-		})
-		if err != nil {
+		if err := candidate.restoreSelectedEdgeBarriers(ctx, view.Rows(), *census, s.at, omitBarriers); err != nil {
 			return false, false, err
 		}
-		candidate.installSelectedEdgeCausalAccountingLocked(accounting)
-	} else if deferFloors.deadlines {
+	}
+	if !omitBarriers && deferFloors.deadlines {
 		if err := candidate.restoreSelectedEdgeDeadlines(ctx, view, *census, omitDeadlines); err != nil {
 			return false, false, err
 		}
@@ -307,6 +389,35 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 	c.installWholeStateLocked(next)
 	c.storageGenerationPublishedLocked(candidate.storage.materializedVertexFloors)
 	return omitBarriers, omitDeadlines, c.StorageError()
+}
+
+// Materialize the selected D3 only when TTL normalization made the applied
+// image differ from its physical rows.
+func (c *GraphCache[S, T]) restoreSelectedEdgeBarriers(ctx context.Context, cut graphstore.GenerationRows,
+	census graphstore.EdgeFloorCensus, at time.Time, omit bool,
+) error {
+	rows := c.storage.rows
+	for row, err := range rows.VerifiedEdgeBarriers(ctx, cut, nil) {
+		if err != nil {
+			return err
+		}
+		if !omit {
+			c.recordEdgeCausalBarrierLocked(row.Key.Tail, row.Key.Head, row.Floor.HLC)
+		}
+	}
+	if !omit {
+		return ctx.Err()
+	}
+	accounting, err := c.collectSelectedEdgeCausalAccounting(ctx, cut, census, at, func(record graphstore.EdgeCausalRecord[S]) bool {
+		key := EdgeKey[S](record.Key)
+		header := c.appliedEdgeHeaderLocked(key, c.edges.bucket(key.Tail, key.Head))
+		return header.agreesWithCommitted(record.Header, record.HeaderPresent)
+	})
+	if err != nil {
+		return err
+	}
+	c.installSelectedEdgeCausalAccountingLocked(accounting)
+	return nil
 }
 
 // A certified selection must name its co-published Edge witness on this pin.
