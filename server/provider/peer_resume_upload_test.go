@@ -7,7 +7,9 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"slices"
@@ -16,12 +18,16 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"google.golang.org/protobuf/proto"
 )
@@ -58,7 +64,7 @@ func TestNativeResumeTLSHTTP2HonorsUploadAdmissionAndHandoff(t *testing.T) {
 			return connect.NewError(connect.CodeInternal, errors.New("unexpected second handoff"))
 		}
 		credit, _ := ctx.Value(peerResumeRequestKey{}).(*peerResumeRequest)
-		if credit == nil || !credit.hasScratch {
+		if credit == nil || !credit.hasScratch || credit.releaseDecoder != nil {
 			return connect.NewError(connect.CodeInternal, errors.New("verified handoff lost its scratch credit"))
 		}
 		var rows []dataruntime.ResumePosition
@@ -264,7 +270,7 @@ func startNativeResumeWire(t *testing.T, receiveMax int, consume peerResumeConsu
 		t.Fatal(err)
 	}
 	t.Cleanup(closePeer)
-	handler := newPeerResumeUploadHandler(NetConfig{MaxRecvMsgBytes: receiveMax, MaxSendMsgBytes: 1024}, keyspace.Version, t.TempDir(), false, consume)
+	handler := newPeerResumeUploadHandler(NetConfig{MaxRecvMsgBytes: receiveMax, MaxSendMsgBytes: 1024}, keyspace.Version, t.TempDir(), false, 1, consume)
 	mux := http.NewServeMux()
 	mux.Handle(graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure, handler)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -357,5 +363,161 @@ func nativeResumeTestFrames(raw []byte) []*pb.SubscribeWithResumeRequest {
 		{Frame: &pb.SubscribeWithResumeRequest_Chunk{Chunk: &pb.ResumeUploadChunk{Rows: first}}},
 		{Frame: &pb.SubscribeWithResumeRequest_Chunk{Chunk: &pb.ResumeUploadChunk{Start: 1, Rows: rest}}},
 		{Frame: &pb.SubscribeWithResumeRequest_Seal{Seal: &pb.ResumeUploadSeal{}}},
+	}
+}
+
+func TestNativeResumeTLSHTTP2ProductionRouteDeliversProvedHistoryAndLive(t *testing.T) {
+	config, _, _ := generatedPeerIdentityFixture(t, 1)
+	peer, closePeer, err := NewPeerIdentityRuntime(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closePeer)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	t.Cleanup(cancel)
+	donor, third, self, ahead := hlc.NodeID{1}, hlc.NodeID{3}, hlc.NodeID{5}, hlc.NodeID{7}
+	db, err := graphstore.Open(ctx, t.TempDir(), donor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	stage, err := dataruntime.RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := dataruntime.NewTarpGraphServingRuntime(ctx, graph, db,
+		mutationlog.Options{Capacity: 8, SubscriberBuffer: 1}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	owner, replication := rt.Executor(), rt.Replication()
+	apply := func(id hlc.NodeID, seq uint64) {
+		t.Helper()
+		mutation := &pb.Mutation{
+			NamespaceFormat: keyspace.Version,
+			Origin:          id[:],
+			Seq:             seq,
+			Hlc:             &pb.HLCTimestamp{WallNs: time.Now().UnixNano(), NodeId: id[:]},
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: keyspace.DataPrefix + hex.EncodeToString(id[:])},
+			}}},
+		}
+		if err := owner.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatalf("apply %x/%d: %v", id, seq, err)
+		}
+	}
+	putDonor := func(key string) {
+		t.Helper()
+		if _, err := owner.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putDonor("first")
+	apply(third, 1)
+	apply(self, 1)
+	putDonor("second")
+
+	limits := NetConfig{MaxRecvMsgBytes: 1024, MaxSendMsgBytes: 1024}
+	certified, err := NewRuntimeCertified(rt, owner, replication, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plane, closePlane, err := NewPeerPlaneServer(PeerPlaneConfig{ListenAddress: "127.0.0.1:0"}, peer, replication, limits,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), certified, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- plane.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		defer closePlane()
+		if err := <-stopped; err != nil {
+			t.Error(err)
+		}
+	})
+	digest := peer.store.Domain().Digest()
+	wire := &nativeResumeWireFixture{ctx: ctx, peer: peer, now: config.Now,
+		url: "https://" + plane.listener.Addr().String(), domain: hex.EncodeToString(digest[:])}
+	pc := graphv1connect.NewLanternReplicationServiceClient(wire.httpClient(t, true), wire.url)
+	request := connect.NewRequest(&pb.PeerStatusRequest{NamespaceFormat: keyspace.Version, OriginScope: &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true}})
+	request.Header().Set(peerauth.DomainHeader, wire.domain)
+	status, err := pc.PeerStatus(ctx, request)
+	if err != nil || status.Msg.GetNativeResume().GetMaxFrameBytes() != 1024 ||
+		status.Msg.GetNativeResume().GetMaxOrigins() != 1024/legacyResumeMinEntryBytes {
+		t.Fatalf("production counted Resume capability = %v, %v", status, err)
+	}
+
+	raw := snapshotorigin.AppendGraphRow(nil, donor, 1)
+	raw = snapshotorigin.AppendGraphRow(raw, self, 1)
+	raw = snapshotorigin.AppendGraphRow(raw, ahead, 5)
+	frames := nativeResumeTestFrames(raw)
+	frames[0].GetHeader().ExcludedGraphOrigin = self[:]
+	client := wire.connectClient(t)
+	streamCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	stream := wire.open(t, client, streamCtx, true)
+	for _, frame := range frames {
+		sendNativeResumeFrame(t, stream, frame)
+	}
+	if err := stream.CloseRequest(); err != nil {
+		t.Fatal(err)
+	}
+	readMutation := func(id hlc.NodeID, seq uint64) {
+		t.Helper()
+		reply, err := stream.Receive()
+		if err != nil || !slices.Equal(reply.GetMutation().GetOrigin(), id[:]) || reply.GetMutation().GetSeq() != seq {
+			t.Fatalf("native counted mutation = %v, %v; want %x/%d", reply, err, id, seq)
+		}
+	}
+	readMutation(third, 1)
+	readMutation(donor, 2)
+	for i := uint64(1); i <= 6; i++ {
+		apply(ahead, i)
+	}
+	readMutation(ahead, 6)
+	stop()
+	_, _ = stream.Receive()
+
+	// The same exact cursor lacks third-origin history once its original
+	// operation has genuinely been evicted from the certified donor cut.
+	for i := range 9 {
+		putDonor(fmt.Sprintf("advance-%d", i))
+	}
+	gapped := wire.open(t, client, ctx, true)
+	for _, frame := range frames {
+		sendNativeResumeFrame(t, gapped, frame)
+	}
+	_ = gapped.CloseRequest()
+	reply, err := gapped.Receive()
+	transient, classificationErr := replicationstatus.IsTransientGap(err)
+	if reply != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition || transient || classificationErr != nil {
+		t.Fatalf("true retained history gap = %v, %v (transient %t/%v)", reply, err, transient, classificationErr)
+	}
+}
+
+func TestPeerResumeScratchMembersAndBytesReleaseIndependently(t *testing.T) {
+	pool := peerResumeScratch{perMember: make(map[[16]byte]int), maxSlots: 6, remaining: 100}
+	a, b, c := [16]byte{1}, [16]byte{2}, [16]byte{3}
+	first, second, third := pool.reserve(a, 20), pool.reserve(a, 20), pool.reserve(b, 20)
+	if first == nil || second == nil || third == nil || pool.reserve(a, 0) != nil || pool.reserve(c, 41) != nil {
+		t.Fatal("scratch did not enforce exact member or aggregate byte ownership")
+	}
+	fourth := pool.reserve(c, 40)
+	if fourth == nil {
+		t.Fatal("two retained cursors on one member blocked another member")
+	}
+	second()
+	retry := pool.reserve(a, 20)
+	if retry == nil {
+		t.Fatal("released scratch did not refund member and byte authority")
+	}
+	for _, release := range []func(){first, third, fourth, retry} {
+		release()
+	}
+	if pool.count != 0 || len(pool.perMember) != 0 || pool.remaining != 100 {
+		t.Fatalf("scratch remains charged: count=%d bytes=%d", pool.count, pool.remaining)
 	}
 }

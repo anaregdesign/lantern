@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"mime"
 	"net/http"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -37,37 +39,92 @@ type peerResumeUploadHandler struct {
 	errorWriter *connect.ErrorWriter
 	uploads     chan struct{}
 	limits      dataruntime.ResumeUploadLimits
+	scratch     peerResumeScratch
 	consume     peerResumeConsumer
 }
 
 type peerResumeRequestKey struct{}
 
-// Every reserved HTTP slot can own one scratch image up to the verified
-// per-request maximum. Both decoder and file remain covered until HTTP return.
+// The request decoder and the sealed scratch image have separate owners.
+// A live stream does not hold a decoder slot after the upload half-close.
 type peerResumeRequest struct {
-	transport    *http.ResponseController
-	scratchLimit uint64
-	hasScratch   bool
+	transport      *http.ResponseController
+	member         [16]byte
+	scratch        *peerResumeScratch
+	releaseDecoder func()
+	hasScratch     bool
 }
 
 func (s *peerResumeRequest) reserveScratch(bytes uint64) func() {
-	if s.hasScratch || bytes > s.scratchLimit {
+	if s.hasScratch {
+		return nil
+	}
+	release := s.scratch.reserve(s.member, bytes)
+	if release == nil {
 		return nil
 	}
 	s.hasScratch = true
-	return func() { s.hasScratch = false }
+	return func() {
+		s.hasScratch = false
+		release()
+	}
+}
+
+func (s *peerResumeRequest) finishDecode() {
+	if s.releaseDecoder != nil {
+		s.releaseDecoder()
+		s.releaseDecoder = nil
+	}
+}
+
+// Up to two retained cursors per certified member cover Pump and AntiEntropy.
+// The exported membership cap also covers dynamic OFF cohorts.
+type peerResumeScratch struct {
+	mu        sync.Mutex
+	perMember map[[16]byte]int
+	count     int
+	maxSlots  int
+	remaining uint64
+}
+
+func (s *peerResumeScratch) reserve(member [16]byte, size uint64) func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.count == s.maxSlots || s.perMember[member] == 2 || size > s.remaining {
+		return nil
+	}
+	s.count++
+	s.perMember[member]++
+	s.remaining -= size
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.count--
+		if s.perMember[member]--; s.perMember[member] == 0 {
+			delete(s.perMember, member)
+		}
+		s.remaining += size
+	}
 }
 
 // The caller must mount this route behind the same signed private workload
-// handler as ordinary Subscribe. The counted filter will provide the consumer
-// before the route can be mounted by the serving provider.
-func newPeerResumeUploadHandler(config NetConfig, namespace, dir string, receipts bool, consume peerResumeConsumer) *peerResumeUploadHandler {
+// handler as ordinary Subscribe.
+func newPeerResumeUploadHandler(config NetConfig, namespace, dir string, receipts bool, fixedMembers int, consume peerResumeConsumer) *peerResumeUploadHandler {
 	h := &peerResumeUploadHandler{errorWriter: connect.NewErrorWriter()}
 	frameBytes, scratchBytes, ok := peerResumeUploadBounds(config.MaxRecvMsgBytes, namespace, receipts)
 	if !ok || dir == "" || consume == nil {
 		return h
 	}
 	h.uploads = make(chan struct{}, peerResumeUploadSlots)
+	if fixedMembers <= 0 {
+		fixedMembers = peerauth.MaxMembers
+	}
+	maxSlots := 2 * fixedMembers
+	maxScratch := uint64(math.MaxUint64)
+	if scratchBytes <= maxScratch/uint64(maxSlots) {
+		maxScratch = scratchBytes * uint64(maxSlots)
+	}
+	h.scratch = peerResumeScratch{perMember: make(map[[16]byte]int), maxSlots: maxSlots, remaining: maxScratch}
 	h.limits = dataruntime.ResumeUploadLimits{
 		NamespaceFormat: namespace, ScratchDirectory: dir,
 		RequireReceiptEnvelopes: receipts, MaxChunkBytes: frameBytes, MaxScratchBytes: scratchBytes,
@@ -154,12 +211,15 @@ func (h *peerResumeUploadHandler) ServeHTTP(w http.ResponseWriter, req *http.Req
 	}
 	select {
 	case h.uploads <- struct{}{}:
-		defer func() { <-h.uploads }()
 	default:
 		reject(connect.NewError(connect.CodeResourceExhausted, errors.New("native Resume upload capacity exhausted")))
 		return
 	}
-	credit := &peerResumeRequest{transport: transport, scratchLimit: h.limits.MaxScratchBytes}
+	credit := &peerResumeRequest{
+		transport: transport, member: admission.Member().ID, scratch: &h.scratch,
+		releaseDecoder: func() { <-h.uploads },
+	}
+	defer credit.finishDecode()
 	ctx = context.WithValue(ctx, peerResumeRequestKey{}, credit)
 	h.native.ServeHTTP(w, req.WithContext(ctx))
 }
@@ -188,13 +248,39 @@ func (h *peerResumeUploadHandler) SubscribeWithResume(ctx context.Context, strea
 		_ = credit.transport.SetReadDeadline(time.Now())
 		return err
 	}
+	credit.finishDecode()
 	defer func() {
 		if err := upload.Close(); err != nil {
 			resultErr = errors.Join(resultErr, connect.NewError(connect.CodeUnavailable, errors.New("native Resume scratch cleanup failed")))
 		}
 	}()
 	return h.consume(ctx, upload, func(mutation *pb.Mutation) error {
+		if mutation == nil {
+			return stream.Send(nil)
+		}
 		return stream.Send(&pb.SubscribeWithResumeResponse{Mutation: mutation})
+	})
+}
+
+func (h *peerResumeUploadHandler) advertise() connect.Interceptor {
+	unit, _ := snapshotorigin.GraphStorageBytes(1)
+	return connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+		return func(ctx context.Context, request connect.AnyRequest) (connect.AnyResponse, error) {
+			reply, err := next(ctx, request)
+			if err != nil || request.Spec().Procedure != graphv1connect.LanternReplicationServicePeerStatusProcedure {
+				return reply, err
+			}
+			admission, ok := peerauth.AdmissionFromContext(ctx)
+			if h.native != nil && ok && admission.Check(ctx) == nil {
+				if status, ok := reply.Any().(*pb.PeerStatusResponse); ok {
+					status.NativeResume = &pb.NativeResumeLimits{
+						MaxFrameBytes: uint32(h.limits.MaxChunkBytes),
+						MaxOrigins:    h.limits.MaxScratchBytes / unit,
+					}
+				}
+			}
+			return reply, nil
+		}
 	})
 }
 
