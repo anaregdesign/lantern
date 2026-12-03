@@ -388,6 +388,29 @@ func (r *Rows[K, V]) SummarizeEdgeSources(ctx context.Context, snap *tarp.Snapsh
 	return orderedEdgeSummary(EdgeEntry[K]{Key: key, Edge: edge}, detail, stats), nil
 }
 
+// CountEdgeSourcesUpTo counts canonical Source keys, including expired
+// Sources, on the caller's pinned cut. It stops at limit and reads no payloads.
+func (r *Rows[K, V]) CountEdgeSourcesUpTo(ctx context.Context, view GenerationRows, key EdgeKey[K], limit int) (int, error) {
+	if limit <= 0 {
+		return 0, ctx.Err()
+	}
+	prefix, err := r.edgeKey(view.generation, rowcodec.SourceFamily, key)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, err := range view.snapshot.KeysPrefix(ctx, prefix) {
+		if err != nil {
+			return 0, err
+		}
+		count++
+		if count == limit {
+			break
+		}
+	}
+	return count, ctx.Err()
+}
+
 // VisitOrderedEdgeSources visits retained Sources in their certified fold
 // order on view, including expired rows. A visitor error stops the scan.
 func (r *Rows[K, V]) VisitOrderedEdgeSources(ctx context.Context, view *ReadView, key EdgeKey[K], edge Edge, visit func(SourceID, Source) error) error {

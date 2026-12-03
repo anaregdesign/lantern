@@ -111,6 +111,114 @@ func TestStoredGraphMutationStagesAddAlongsideItsVertexPut(t *testing.T) {
 	}
 }
 
+func TestStoredGraphMutationCountsRetainedSources(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		adds        int
+		unprojected bool
+	}{
+		{name: "Receipt serving", adds: 4},
+		{name: "durable-only Edge", adds: GraphMutationMaxBucketRows - 1, unprojected: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Now().UTC()
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			rows, initial := coldEdgePutRows(t, key, test.adds, now.Add(time.Minute))
+			db := initial.Database()
+			deadline := now.Add(time.Hour)
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				v := graphstore.Vertex[string]{Value: "old", Expiration: deadline}
+				return errors.Join(rows.PutVertex(w, gen, key.Tail, v), rows.PutVertex(w, gen, key.Head, v))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			c := NewGraphCacheWithStaging[string, string](time.Hour)
+			c.applicationClock = func() time.Time { return now }
+			c.RetainDanglingEdgeHistory()
+			if err := c.EnableDurableContributionTombstoneRecovery(); err != nil {
+				t.Fatal(err)
+			}
+			restore := c.RestoreReceiptStorageForServing
+			if test.unprojected {
+				restore = c.RestoreGraphOnlyStorageWithConnectedOmission
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error { return restore(ctx, rows, view) }); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(c.CertifyStorageVertexTombstones(ctx), c.CertifyStorageContributionTombstones(ctx), c.CertifyStorageEdgeTombstones(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			if c.UsesSettledUnprojectedEdgeHeaders() != test.unprojected {
+				t.Fatal("unexpected Edge projection")
+			}
+			now = now.Add(time.Minute)
+			vertices := []VertexItem[string, string]{{Key: key.Head, Value: "new", Expiration: deadline}}
+			edges := []EdgeItem[string]{
+				{Tail: key.Tail, Head: key.Head, Weight: 2, ContribID: ContribID{1}},
+				{Tail: key.Tail, Head: key.Head, Weight: 3, ContribID: ContribID{2}},
+			}
+			// Keep the row threshold assertion independent of host scheduling.
+			// The actual mixed entry below owns the ordinary wall-time gates.
+			counter := stagedGraphMutation[string, string]{ctx: ctx, deadline: time.Now().Add(time.Second), stored: true, edges: edges}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				count, err := counter.countRetainedSourcesLocked(c, view)
+				if test.unprojected {
+					if !errors.Is(err, ErrGraphMutationBudget) {
+						t.Fatalf("expiry hid a physical Source above the cap: %d/%v", count, err)
+					}
+				} else if err != nil || count != test.adds+2 {
+					t.Fatalf("duplicate Edge slots or elapsed Sources changed the count: %d/%v", count, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			revision := db.CommittedRevision()
+			tx, err := c.BeginStoredGraphMutation(ctx, vertices, edges, hlc.Timestamp{WallNs: 4}, 0, nil)
+			if test.unprojected {
+				if tx != nil {
+					tx.Abort()
+					t.Fatal("over-budget mutation reached hidden application")
+				}
+				if !errors.Is(err, ErrGraphMutationBudget) || c.StorageError() != nil || db.CommittedRevision() != revision {
+					t.Fatalf("budget refusal changed publication: %v/%v, revision %d", err, c.StorageError(), db.CommittedRevision())
+				}
+				if value, found, err := c.ReadVertex(key.Head); err != nil || !found || value != "old" || c.EdgeCount() != 1 {
+					t.Fatalf("budget refusal changed the graph: Vertex %q/%t/%v, Edges %d", value, found, err, c.EdgeCount())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Abort()
+			want := []EdgeAddOutcome{{Effective: 23, Accepted: true}, {Effective: 26, Accepted: true}}
+			if got := tx.Result().Edges; !slices.Equal(got, want) {
+				t.Fatalf("mixed duplicate-bucket result = %+v, want %+v", got, want)
+			}
+			keys := StorageKeys[string]{Vertices: []string{key.Head}, Edges: []EdgeKey[string]{EdgeKey[string](key)}, SkipImplicitVertices: true}
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			tx.StorageVerticesPublished(keys)
+			c.StoragePublished(keys)
+			tx.Commit()
+			if got, exists := c.GetWeight(key.Tail, key.Head); !exists || got != 26 || db.CommittedRevision() != revision+1 {
+				t.Fatalf("bounded mixed publication = %v/%t, revision %d", got, exists, db.CommittedRevision())
+			}
+		})
+	}
+}
+
 func TestStoredGraphMutationUntouchedEndpointUsesAppliedCut(t *testing.T) {
 	for _, tc := range []struct {
 		name string
