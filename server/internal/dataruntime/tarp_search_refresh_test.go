@@ -794,7 +794,7 @@ func TestTarpSearchFallbackRebuildRecapturesOnlyTheSelectedCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer derived.Close()
+	defer func() { _ = derived.Close() }()
 	config := tarpSearchStartup{
 		corpus: "vertices", fingerprint: "fallback-cut/v1", maxChangeBytes: 1 << 20, maxChangeKeys: 1,
 		analyzer: search.NewScriptAwareAnalyzer(), scorer: search.DefaultLexicalScorer(),
@@ -809,7 +809,7 @@ func TestTarpSearchFallbackRebuildRecapturesOnlyTheSelectedCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
+	defer func() { _ = old.Close() }()
 	expected, err := readTarpSearchBaseRef(ctx, old)
 	if err != nil {
 		t.Fatal(err)
