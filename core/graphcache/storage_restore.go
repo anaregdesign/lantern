@@ -57,10 +57,11 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 	return c.restoreGraphOnlyStorageForServing(ctx, rows, view, false)
 }
 
-// RestoreGraphOnlyStorageWithConnectedOmission serves certified permanent
-// connected Vertex primaries and settled Edge floors from durable rows.
+// RestoreGraphOnlyStorageWithConnectedOmission serves certified connected
+// Vertex primaries and settled Edge topology from durable rows after a
+// normalized startup cut has been verified.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	return c.restoreGraphOnlyConnectedStorage(ctx, rows, view, false)
+	return c.restoreGraphOnlyConnectedStorage(ctx, rows, view, true)
 }
 
 func (c *GraphCache[S, T]) restoreGraphOnlyConnectedStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, durableTopology bool) error {
