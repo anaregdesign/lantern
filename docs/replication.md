@@ -597,10 +597,24 @@ recovers the committed cut. A receipt-less client retry is a new operation.
 A receipt-bearing retry can return its original result when the endpoint and
 generation prove continuity. A different replica may still be catching up.
 
-The internal peer pump uses the same RPC. Ordinary sessions resume from the
-local contiguous committed origin vector; snapshot recovery resumes with the
-later of the header-derived and locally committed origin cursors, plus the
-same-responder local cursor. In graph-only mode,
+Pump and anti-entropy use `LanternNativeResumeService.SubscribeWithResume`
+when signed `PeerStatus` advertises the counted request bounds and the local
+node has finite receive and relay limits. The dedicated workload transport
+requires HTTP/2 at the verified TLS handshake. The requester captures the
+contiguous committed Origin rows in a bounded file and releases its read cut.
+It sends one header, ordered 24-byte Origin/last-sequence rows in bounded
+chunks, and a seal. The half-close ends the upload. The peer verifies the row
+count and digest before checking retention against its committed cut. The
+requester closes its scratch before receiving live frames. The existing
+`Subscribe` path serves standalone, reserved Snapshot tails and sessions where
+the counted profile is disabled by the configured limits.
+
+Counted Resume delivers the same full mutation format, in relay order, and
+preserves the same per-Origin history proof. Missing durable history can trigger
+Snapshot repair. Temporary admission pressure or a lost position during
+delivery allows a retry from the last committed cursor. For a reserved Snapshot
+tail, the same-responder local cursor still comes from the verified handoff.
+In graph-only mode,
 if PeerStatus proves the peer's local-origin watermark does not exceed the
 receiver's nonempty committed prefix and the receiver has no publication
 fault, the Pump requests that its own origin be filtered from that Subscribe
@@ -679,8 +693,8 @@ the peer can retry its committed cursor. This pressure does not trigger a
 Snapshot. This budget covers retained references. Frame limits and Tarp's
 retained DATA observations remain independent.
 
-Each ordinary native subscription also reserves its configured live queue
-depth plus one handoff position, including when its queue is empty. OFF
+Ticketed `Subscribe` and `WatchChanges` reserve their configured live queue
+depth plus one handoff position, including when a queue is empty. OFF
 `WatchChanges` borrows the bytes from the public API and browser's shared
 transport pool. OIDC can admit eight public queues. The donor reserves a
 separate set of up to 254 signed queues, allowing one Pump and one ordinary
@@ -688,6 +702,12 @@ anti-entropy stream for each possible remote member. These queue reservations
 leave the two retained replay windows available. Queue admission pressure
 returns `RESOURCE_EXHAUSTED` so clients can retry using the last applied cursor.
 Snapshot export and reserved Snapshot tails have their own admission paths.
+
+Counted Resume checks each position against the ordered upload before delivery
+and keeps at most one pending position notification while it waits for new
+entries. Decoder credit is returned after the request half-close. The uploaded
+frontier keeps its own signed-member scratch credit while entries still need
+it, and an active frame keeps response credit through the synchronous send.
 
 **Snapshot tail handoff (#1840).** Native Pump and anti-entropy request
 `Lantern-Snapshot-Tail: reserve` on Snapshot. The responder opens an owned,
