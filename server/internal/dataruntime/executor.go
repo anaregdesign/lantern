@@ -633,6 +633,20 @@ func (s *Executor) LocalSeq(origin hlc.NodeID) uint64 {
 	return s.origins.LocalSeq(origin)
 }
 
+// CommittedOriginSequence returns the exact published origin position for
+// replication decisions that can surface an invalid or unavailable cut.
+func (s *Executor) CommittedOriginSequence(ctx context.Context, origin hlc.NodeID) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, rpcwire.ContextError(err)
+	}
+	s.replicationCutMu.RLock()
+	defer s.replicationCutMu.RUnlock()
+	if s.origins == nil {
+		return 0, nil
+	}
+	return s.remoteOriginAtPublicationCut(ctx, origin)
+}
+
 type snapshotOriginCutoff struct {
 	origin hlc.NodeID
 	seq    uint64

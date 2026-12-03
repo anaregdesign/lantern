@@ -385,16 +385,12 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 			return
 		}
 		if hasCut && len(cursor) > 0 {
-			frontier := make(map[string]uint64)
-			for _, state := range s.origins.OriginStates() {
-				frontier[hex.EncodeToString(state.Origin[:])] = state.LastSeq
-			}
 			lastLocal, _ := s.log.LastSeq()
 			if lastLocal == math.MaxUint64 {
 				openErr = connect.NewError(connect.CodeResourceExhausted, errors.New("replica-local log sequence exhausted"))
 				return
 			}
-			fromLocalSeq, openErr = retainedResumeStart(cursor, frontier, s.log.RetainedEntries(), lastLocal+1)
+			fromLocalSeq, openErr = s.retainedResumeStartAtCut(ctx, cursor, lastLocal+1)
 			if openErr != nil {
 				return
 			}

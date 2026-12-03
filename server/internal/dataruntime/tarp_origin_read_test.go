@@ -77,6 +77,9 @@ func TestTarpPublishedOriginsRejectUnprovedCut(t *testing.T) {
 			if cursor, err := s.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
 				t.Fatalf("unproved resume cursor = %v, %v", cursor, err)
 			}
+			if seq, err := s.CommittedOriginSequence(ctx, rt.NodeID()); seq != 0 || connect.CodeOf(err) != connect.CodeDataLoss {
+				t.Fatalf("unproved committed origin = %d, %v", seq, err)
+			}
 		})
 	}
 }

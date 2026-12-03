@@ -47,12 +47,25 @@ import (
 	"connectrpc.com/connect"
 )
 
-// LocalStateProvider is the surface the anti-entropy driver uses to
-// read the local node's per-origin watermark. *service.LanternService
-// satisfies it via OriginStates() — adapted here as a NodeID→seq map
-// so the driver stays decoupled from the service package.
+// LocalStateProvider provides a contiguous committed origin watermark.
+// Durable executors additionally provide a checked, context-bound read.
 type LocalStateProvider interface {
 	LocalSeq(origin hlc.NodeID) uint64
+}
+
+type committedOriginSequenceProvider interface {
+	CommittedOriginSequence(context.Context, hlc.NodeID) (uint64, error)
+}
+
+func localOriginSequence(ctx context.Context, source any, origin hlc.NodeID) (seq uint64, found bool, err error) {
+	if local, ok := source.(committedOriginSequenceProvider); ok {
+		seq, err = local.CommittedOriginSequence(ctx, origin)
+		return seq, true, err
+	}
+	if local, ok := source.(LocalStateProvider); ok {
+		return local.LocalSeq(origin), true, nil
+	}
+	return 0, false, nil
 }
 
 // AntiEntropyMetrics is the narrow surface the driver uses to publish
@@ -362,7 +375,12 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		return
 	}
 
-	localSeq := a.local.LocalSeq(peerNID)
+	localSeq, _, err := localOriginSequence(ctx, a.local, peerNID)
+	if err != nil {
+		log.Warn("anti-entropy: local origin cut unavailable", slog.Any("err", err))
+		a.cfg.Metrics.OnAntiEntropyError(addr, "local_origin_unavailable")
+		return
+	}
 	pumpAdvancing := a.pumpAdvancing(addr, localSeq)
 	if localSeq >= target {
 		return
@@ -434,16 +452,18 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1conne
 func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli graphv1connect.LanternReplicationServiceClient, peerNID hlc.NodeID, fromSeq, target uint64, tailCursor *snapshotResumeCursor, tailToken string, tailTargets map[hlc.NodeID]uint64) (uint64, error) {
 	tctx, cancel := context.WithTimeout(ctx, a.cfg.SubscribeTimeout)
 	defer cancel()
-	caughtUp := func() bool {
+	caughtUp := func() (bool, error) {
 		if tailToken == "" {
-			return a.local.LocalSeq(peerNID) >= target
+			seq, _, err := localOriginSequence(ctx, a.local, peerNID)
+			return seq >= target, err
 		}
-		for origin, seq := range tailTargets {
-			if a.local.LocalSeq(origin) < seq {
-				return false
+		for origin, targetSeq := range tailTargets {
+			seq, _, err := localOriginSequence(ctx, a.local, origin)
+			if err != nil || seq < targetSeq {
+				return false, err
 			}
 		}
-		return true
+		return true, nil
 	}
 
 	cursor := map[string]uint64{hex.EncodeToString(peerNID[:]): fromSeq}
@@ -499,8 +519,10 @@ func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli grap
 	// Opening the native stream claims the reservation even when the latest
 	// target vector is already covered. Close promptly rather than retaining an
 	// unused token until a later anti-entropy tick.
-	if tailToken != "" && caughtUp() {
-		return 0, nil
+	if tailToken != "" {
+		if reached, checkErr := caughtUp(); checkErr != nil || reached {
+			return 0, checkErr
+		}
 	}
 	var applied uint64
 	for stream.Receive() {
@@ -519,16 +541,22 @@ func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli grap
 		// Ordinary catch-up targets the compared peer origin. A reserved
 		// Snapshot tail also covers every relayed origin advertised after
 		// install, so a covered own-origin row cannot discard other deltas.
-		if caughtUp() {
-			return applied, nil
+		if reached, checkErr := caughtUp(); checkErr != nil || reached {
+			return applied, checkErr
 		}
 	}
 	recvErr := stream.Err()
-	if tailToken != "" && !caughtUp() {
-		if recvErr == nil || errors.Is(recvErr, io.EOF) {
-			return applied, connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail ended before its target vector"))
+	if tailToken != "" {
+		reached, checkErr := caughtUp()
+		if checkErr != nil {
+			return applied, checkErr
 		}
-		return applied, recvErr
+		if !reached {
+			if recvErr == nil || errors.Is(recvErr, io.EOF) {
+				return applied, connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail ended before its target vector"))
+			}
+			return applied, recvErr
+		}
 	}
 	if recvErr == nil || errors.Is(recvErr, io.EOF) {
 		return applied, nil

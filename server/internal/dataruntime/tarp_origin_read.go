@@ -91,6 +91,10 @@ func (cut tarpPublishedOriginCut) visit(ctx context.Context, visit func(OriginSt
 	if err != nil {
 		return err
 	}
+	return cut.visitRows(ctx, manifest, visit)
+}
+
+func (cut tarpPublishedOriginCut) visitRows(ctx context.Context, manifest tarpRelayCut, visit func(OriginState) error) error {
 	view := cut.view
 	lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayOrigin))
 	var count uint64
@@ -109,6 +113,25 @@ func (cut tarpPublishedOriginCut) visit(ctx context.Context, visit func(OriginSt
 	}
 	if count != manifest.origins {
 		return connect.NewError(connect.CodeDataLoss, errors.New("Tarp origin count differs from the published frontier"))
+	}
+	return graphReadError(ctx.Err())
+}
+
+// visitOriginsAtCut reads the same frontier as the relay registration. The
+// caller holds the admitted publication cut until the visitor has finished.
+func visitOriginsAtCut(ctx context.Context, source OriginStatesProvider, visit func(OriginState) error) error {
+	if owner, ok := source.(*Executor); ok && owner.runtime != nil && owner.runtime.tarp != nil {
+		cut, err := owner.pinPublishedOrigins(ctx)
+		if err != nil {
+			return err
+		}
+		defer cut.close()
+		return cut.visit(ctx, visit)
+	}
+	for _, row := range source.OriginStates() {
+		if err := visit(row); err != nil {
+			return err
+		}
 	}
 	return graphReadError(ctx.Err())
 }

@@ -1,10 +1,13 @@
 package dataruntime
 
 import (
+	"encoding/hex"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"connectrpc.com/connect"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -159,5 +162,52 @@ func TestTarpReceiptSnapshotEmitsInheritedVertexHLC(t *testing.T) {
 	err = r.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}, rec)
 	if err == nil || !strings.Contains(err.Error(), "exceeds its causal barrier") || len(rec.frames) != 0 {
 		t.Fatalf("invalid sender emitted %d frames, error %v", len(rec.frames), err)
+	}
+}
+
+func TestNativeSnapshotOriginHeaderUsesThePinnedPublishedRows(t *testing.T) {
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 8)
+	ctx := t.Context()
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "item"}}); err != nil {
+		t.Fatal(err)
+	}
+	id := runtime.clock.NodeID()
+	origin := hex.EncodeToString(id[:])
+
+	// This diagnostic removes only the derived in-process mirror. Production
+	// open and publication keep it intact for original-repair custody.
+	runtime.origins.mu.Lock()
+	delete(runtime.origins.m, id)
+	runtime.origins.mu.Unlock()
+	producer := runtime.Replication()
+	request := &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
+	sender := &replicationSnapshotRecorder{}
+	if err := producer.Snapshot(ctx, request, sender); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.frames) < 2 || sender.frames[0].GetHeader().GetCutoffSeqPerOrigin()[origin] != 1 {
+		t.Fatalf("Snapshot emitted the wrong durable origin: %v", sender.frames)
+	}
+
+	tiny := &replicationSnapshotRecorder{}
+	if err := producer.Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: request.RequiredFormat, MaxFrameBytes: 16}, tiny); connect.CodeOf(err) != connect.CodeResourceExhausted || len(tiny.frames) != 0 {
+		t.Fatalf("oversized origin header emitted %d frames, err=%v", len(tiny.frames), err)
+	}
+
+	relay := runtime.tarp
+	if err := relay.db.UpdateRows(ctx, func(gen uint64, view *tarp.Snapshot, batch graphstore.Writer) error {
+		cut, err := relay.readCut(view, gen)
+		if err != nil {
+			return err
+		}
+		cut.origins++
+		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(relay.namespace))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refused := &replicationSnapshotRecorder{}
+	if err := producer.Snapshot(ctx, request, refused); connect.CodeOf(err) != connect.CodeDataLoss || len(refused.frames) != 0 {
+		t.Fatalf("uncertified origin table emitted %d frames, err=%v", len(refused.frames), err)
 	}
 }
