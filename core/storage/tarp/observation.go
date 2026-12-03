@@ -1,6 +1,10 @@
 package tarpstorage
 
-import "github.com/anaregdesign/tarp"
+import (
+	"time"
+
+	"github.com/anaregdesign/tarp"
+)
 
 // Observation is a point-in-time view of one open Graph or Search handle.
 // Engine and cleaner values are sampled independently. A zero Observation
@@ -12,6 +16,9 @@ type Observation struct {
 	PinnedRetiredDataBytes uint64
 	GraphReadViews         uint64 // GraphStore-owned views, including old generations
 	GraphPinnedGenerations uint64
+	// GraphOldestPinnedGenerationAge ages a physical generation from its
+	// first uninterrupted pin until the last view closes. It is zero with no pins.
+	GraphOldestPinnedGenerationAge time.Duration
 }
 
 // Observe reads engine accounting and the last cleaner observation without

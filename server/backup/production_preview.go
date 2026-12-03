@@ -47,17 +47,16 @@ type retentionPreviewCandidate struct {
 // PreviewRetention validates owned candidates without modifying the directory.
 // Reduction review must reject an incomplete preview. Keep-all adoption need
 // not request a preview and therefore remains possible for a large catalog.
+// A full attempt queue is returned as ErrProductionBusy.
 func (b *Backupper) PreviewRetention(ctx context.Context, retain int) (RetentionPreview, error) {
 	return b.previewRetention(ctx, retain, productionPreviewMaxBytes, productionPreviewMaxCandidates)
 }
 
 func (b *Backupper) previewRetention(ctx context.Context, retain int, maxBytes int64, maxCandidates int) (preview RetentionPreview, err error) {
-	select {
-	case <-ctx.Done():
-		return preview, ctx.Err()
-	case b.attempt <- struct{}{}:
+	if err := b.acquireAttempt(ctx, false); err != nil {
+		return preview, err
 	}
-	defer func() { <-b.attempt }()
+	defer b.releaseAttempt()
 	preview, _, err = b.retentionCatalog(ctx, retain, maxBytes, maxCandidates)
 	return preview, err
 }

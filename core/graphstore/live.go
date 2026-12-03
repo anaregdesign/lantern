@@ -85,6 +85,12 @@ func (r *Rows[K, V]) EdgeAtFromLiveEndpoint(ctx context.Context, view Generation
 	return r.edgeAtFromLiveEndpoint(ctx, view, key, live, now, charge, false)
 }
 
+// OrderedEdgeAtFromLiveEndpoint folds a neighbor through the certified Source
+// order on a cut whose caller has already checked one endpoint.
+func (r *Rows[K, V]) OrderedEdgeAtFromLiveEndpoint(ctx context.Context, view GenerationRows, key EdgeKey[K], live K, now time.Time, charge func(int) error) (EdgeDetail, error) {
+	return r.edgeAtFromLiveEndpoint(ctx, view, key, live, now, charge, true)
+}
+
 func (r *Rows[K, V]) edgeAtFromLiveEndpoint(ctx context.Context, view GenerationRows, key EdgeKey[K], live K, now time.Time, charge func(int) error, requireOrder bool) (EdgeDetail, error) {
 	var result EdgeDetail
 	if err := ctx.Err(); err != nil {

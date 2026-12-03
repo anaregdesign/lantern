@@ -5,6 +5,7 @@ import socket
 import subprocess
 import threading
 import unittest
+from queue import SimpleQueue
 from unittest import mock
 
 from diagnostics_bridge import DiagnosticsHandler, DiagnosticsServer
@@ -110,6 +111,12 @@ class DiagnosticsBridgeTest(unittest.TestCase):
     def test_http_boundary_and_collection_failure(self):
         requested = []
         records = []
+        finished = SimpleQueue()
+
+        def record(line):
+            records.append(line)
+            if json.loads(line)["event"] == "request_end":
+                finished.put(None)
 
         def fetch(path):
             requested.append(path)
@@ -117,7 +124,7 @@ class DiagnosticsBridgeTest(unittest.TestCase):
                 raise OSError("owned container unavailable")
             return b"go_goroutines 5\n"
 
-        server = DiagnosticsServer(("127.0.0.1", 0), "a" * 64, fetch, log_sink=records.append)
+        server = DiagnosticsServer(("127.0.0.1", 0), "a" * 64, fetch, log_sink=record)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -137,6 +144,8 @@ class DiagnosticsBridgeTest(unittest.TestCase):
                         self.assertEqual(body, b"go_goroutines 5\n")
                         self.assertEqual(response.headers["Cache-Control"], "no-store")
                     client.close()
+                    # The response can arrive before the handler emits request_end.
+                    finished.get(timeout=2)
             self.assertEqual(requested, ["/metrics", "/readyz"])
             ends = [r for r in self.records(records) if r["event"] == "request_end"]
             self.assertEqual([r["status"] for r in ends], [200, 503, 404, 404, 405, 501])

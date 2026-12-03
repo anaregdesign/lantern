@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
@@ -78,7 +79,7 @@ type DB struct {
 	graphInput    uint64        // estimated bytes of committed graph-row mutations since Open
 	staging       *Generation
 	pinMu         sync.Mutex
-	pins          map[uint64]int
+	pins          map[uint64]generationReadPins
 	retiredPins   map[uint64]bool
 	reclaimSignal chan struct{}
 	cancelReclaim context.CancelFunc
@@ -90,6 +91,11 @@ type DB struct {
 	fault         atomic.Pointer[admissionFailure]
 	closed        bool
 	closeErr      error
+}
+
+type generationReadPins struct {
+	count int
+	since time.Time
 }
 
 // Open creates or reopens a node database. An explicit expected node ID is
@@ -187,7 +193,7 @@ func openDB(raw *tarp.DB, directory string, expected hlc.NodeID, btreeBudget int
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
-	db := &DB{raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}
+	db := &DB{raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]generationReadPins), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}
 	db.revision.Store(head.revision)
 	return db, nil
 }
@@ -203,8 +209,15 @@ func (db *DB) StorageObservation() tarpstorage.Observation {
 	observation := tarpstorage.Observe(db.raw, db.btreeBudget)
 	db.pinMu.Lock()
 	observation.GraphPinnedGenerations = uint64(len(db.pins))
-	for _, count := range db.pins {
-		observation.GraphReadViews += uint64(count)
+	var oldest time.Time
+	for _, pin := range db.pins {
+		observation.GraphReadViews += uint64(pin.count)
+		if oldest.IsZero() || pin.since.Before(oldest) {
+			oldest = pin.since
+		}
+	}
+	if !oldest.IsZero() {
+		observation.GraphOldestPinnedGenerationAge = time.Since(oldest)
 	}
 	db.pinMu.Unlock()
 	return observation
@@ -334,7 +347,12 @@ func (db *DB) Read() (*ReadView, error) {
 		db.fault.CompareAndSwap(nil, &admissionFailure{ErrInvalidManifest})
 		return nil, ErrInvalidManifest
 	}
-	db.pins[cut.active]++
+	pin := db.pins[cut.active]
+	if pin.count == 0 {
+		pin.since = time.Now()
+	}
+	pin.count++
+	db.pins[cut.active] = pin
 	lineage := db.lineage
 	if cut.active == db.publishing {
 		lineage = cut.active
@@ -364,13 +382,17 @@ func (v *ReadView) Close() error {
 		v.closeErr = v.rows.snapshot.Close()
 		v.db.pinMu.Lock()
 		defer v.db.pinMu.Unlock()
-		v.db.pins[v.rows.generation]--
-		if v.db.pins[v.rows.generation] == 0 {
-			delete(v.db.pins, v.rows.generation)
-			if v.db.retiredPins[v.rows.generation] {
-				delete(v.db.retiredPins, v.rows.generation)
-				v.db.requestReclamation()
-			}
+		generation := v.rows.generation
+		pin := v.db.pins[generation]
+		if pin.count > 1 {
+			pin.count--
+			v.db.pins[generation] = pin
+			return
+		}
+		delete(v.db.pins, generation)
+		if v.db.retiredPins[generation] {
+			delete(v.db.retiredPins, generation)
+			v.db.requestReclamation()
 		}
 	})
 	return v.closeErr

@@ -112,13 +112,18 @@ existing callback ordering and resource shutdown joins.
 
 ## Public graph read contract
 
-The public plural GetVertices, keys-only ScanVertexKeys, plural GetEdges and
-ScanEdges paths use [graphread](../server/internal/application/graphread/).
-Their caller lends one admitted view per attempt, and the application code
-assembles detached results and the scan continuation position from the
-successful attempt. A retry clears the previous accumulation and its references.
-The Edge adapter preserves the certified Source fold and the admitted endpoint
-scope during the borrowed cut.
+Vertex Get, value and key Scan, Count, Edge Get and Scan, Degree and Illuminate
+use [graphread](../server/internal/application/graphread/). The caller lends an
+admitted view for each attempt. The application returns detached results and
+continuation positions from the successful attempt. A Vertex prefix Delete dry
+run shares the Count path and supplies its victim limit.
+
+The durable Degree and Illuminate adapters visit the ordered topology under
+the borrowed cut and require the certified Source fold for each live Edge they
+read. The admitted scope and work budget apply during the walk. Illuminate
+reduces the detached result after releasing the cut.
+On a durable runtime, Server status reads the retained Edge total from the
+certified topology projection under its committed view.
 
 The Executor still selects the certified prior or current cut for each
 operation, checks publication and Snapshot ownership, and closes the view.

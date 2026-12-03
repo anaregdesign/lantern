@@ -1182,13 +1182,18 @@ Framing contract:
   inside each edge are sorted by raw contribution ID. The receiver stages the
   whole candidate, reconstructs both receipt stores, and compares a canonical
   deterministic re-encoding before any serving-state mutation.
-- Pump and anti-entropy open Snapshot with a dedicated bounded Connect client.
-  Connect rejects any frame over the configured decompressed per-message limit
-  before protobuf unmarshal, and a request-local codec charges the exact
-  decompressed protobuf payload bytes, including duplicate known fields,
-  against a separate stream transport budget. The receipt collector's
-  deterministic length-prefixed spool has its own canonical-byte limit. Its
-  total-frame cap is exactly header + footer + the independent active-row,
+- Pump and anti-entropy share one outbound Snapshot receive slot on the local
+  Server. They acquire it before dispatch and hold it until the Snapshot response
+  closes, including anti-entropy's same-tick native tail. A competing attempt
+  returns `ResourceExhausted` immediately and follows the worker's existing
+  retry schedule. This bounds concurrent requests that could hold read cuts on
+  donors. A Server can still produce an inbound peer's Snapshot during its own
+  recovery. The dedicated Connect client rejects frames over the configured
+  decompressed per-message limit before protobuf unmarshal. A request-local
+  codec charges the exact decompressed protobuf payload bytes, including
+  duplicate known fields, against a separate stream transport budget. The
+  deterministic length-prefixed receipt spool has its own canonical-byte limit.
+  Its total-frame cap is exactly header + footer + the independent active-row,
   retired-row, and graph-frame maxima, so no section borrows another section's
   capacity.
 - The graph-only installer first stages the complete stream in a configured

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graph/traversal"
 	"github.com/anaregdesign/lantern/core/graphcache/internal/queryscope"
 	"github.com/anaregdesign/lantern/core/graphcache/internal/ranking"
@@ -47,6 +48,21 @@ func TestStoredTraversalPinnedCutAndAdmission(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	uncertified, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := NewTraversal(rows, uncertified, now, nil, traversal.PPRWorkBudget{})
+	unordered, _, unorderedErr := reader.Neighbor(ctx, "anchor", other, 1, 1, false)
+	if err := uncertified.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if unordered != nil || !errors.Is(unorderedErr, graphstore.ErrInvalidRow) || reader.storageRows != 4 {
+		t.Fatalf("uncertified traversal read Sources: graph=%v, error=%v, rows=%d", unordered, unorderedErr, reader.storageRows)
+	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	view, err := db.Read()
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +84,7 @@ func TestStoredTraversalPinnedCutAndAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reader := NewTraversal(rows, view, now, scope, traversal.PPRWorkBudget{})
+	reader = NewTraversal(rows, view, now, scope, traversal.PPRWorkBudget{})
 	g, expires, err := reader.Neighbor(ctx, "anchor", "v:", 2, 1, true)
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +97,7 @@ func TestStoredTraversalPinnedCutAndAdmission(t *testing.T) {
 	}
 
 	reader = NewTraversal(rows, view, now, scope, traversal.PPRWorkBudget{})
-	degrees, err := reader.Degree(ctx, "v:", 3, ranking.DegreeOut, false)
+	degrees, err := reader.Degree(ctx, "v:", 3, graph.DegreeOut, false)
 	if err != nil || len(degrees) != 3 {
 		t.Fatalf("degrees = %v, %v", degrees, err)
 	}
@@ -99,12 +115,12 @@ func TestStoredTraversalPinnedCutAndAdmission(t *testing.T) {
 		}
 	}
 	reader = NewTraversal(rows, view, now, scope, traversal.PPRWorkBudget{})
-	in, err := reader.Degree(ctx, smallest, 1, ranking.DegreeIn, true)
+	in, err := reader.Degree(ctx, smallest, 1, graph.DegreeIn, true)
 	if err != nil || len(in) != 1 || in[0].Degree != 3 || in[0].WeightedDegree != -3 {
 		t.Fatalf("IN degree = %v, %v", in, err)
 	}
 	reader = NewTraversal(rows, view, now, scope, traversal.PPRWorkBudget{})
-	both, err := reader.Degree(ctx, smallest, 1, ranking.DegreeBoth, false)
+	both, err := reader.Degree(ctx, smallest, 1, graph.DegreeBoth, false)
 	if err != nil || len(both) != 1 || both[0].Degree != 4 || both[0].WeightedDegree != 0 {
 		t.Fatalf("BOTH degree (self-loop contributes twice) = %v, %v", both, err)
 	}
@@ -141,7 +157,7 @@ func TestStoredTraversalPinnedCutAndAdmission(t *testing.T) {
 	if err := reader.PrepareWeighting(ranking.WeightingBM25); !errors.Is(err, graphstore.ErrInvalidRow) {
 		t.Fatalf("fresh generation without topology stats = %v", err)
 	}
-	if got, err := reader.Degree(ctx, "v:", 1, ranking.DegreeIn, false); got != nil || !errors.Is(err, graphstore.ErrInvalidRow) {
+	if got, err := reader.Degree(ctx, "v:", 1, graph.DegreeIn, false); got != nil || !errors.Is(err, graphstore.ErrInvalidRow) {
 		t.Fatalf("fresh generation without incoming projection = %v, %v", got, err)
 	}
 	if g, _, err := reader.Neighbor(ctx, "anchor", "v:", 1, 1, false); err != nil || len(g.Vertices) != 0 {

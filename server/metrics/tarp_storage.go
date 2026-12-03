@@ -10,10 +10,11 @@ import (
 type tarpStorageSampler func() (graph, search tarpstorage.Observation)
 
 type tarpStorageCollector struct {
-	sample    atomic.Pointer[tarpStorageSampler]
-	open      *prometheus.Desc
-	stats     []tarpStorageMetric
-	graphPins []tarpStorageMetric
+	sample      atomic.Pointer[tarpStorageSampler]
+	open        *prometheus.Desc
+	stats       []tarpStorageMetric
+	graphPins   []tarpStorageMetric
+	graphPinAge *prometheus.Desc
 }
 
 type tarpStorageMetric struct {
@@ -33,7 +34,8 @@ func newTarpStorageCollector() *tarpStorageCollector {
 		return tarpStorageMetric{desc(name, help), prometheus.CounterValue, value}
 	}
 	return &tarpStorageCollector{
-		open: desc("store_open", "Whether the serving runtime owns an open Tarp handle for this store. Search can open before its index serves queries."),
+		open:        desc("store_open", "Whether the serving runtime owns an open Tarp handle for this store. Search can open before its index serves queries."),
+		graphPinAge: desc("graph_oldest_pinned_generation_age_seconds", "Elapsed time since the oldest continuously pinned GraphStore physical generation acquired its first view. Zero when no GraphStore views are open."),
 		graphPins: []tarpStorageMetric{
 			gauge("graph_read_views", "Open GraphStore read views across selected and earlier graph generations.",
 				func(s tarpstorage.Observation) uint64 { return s.GraphReadViews }),
@@ -81,6 +83,7 @@ func (c *tarpStorageCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, m := range c.graphPins {
 		ch <- m.desc
 	}
+	ch <- c.graphPinAge
 }
 
 func (c *tarpStorageCollector) Collect(ch chan<- prometheus.Metric) {
@@ -104,6 +107,7 @@ func (c *tarpStorageCollector) collectStore(ch chan<- prometheus.Metric, store s
 		for _, m := range c.graphPins {
 			ch <- prometheus.MustNewConstMetric(m.desc, m.kind, float64(m.value(sample)), store)
 		}
+		ch <- prometheus.MustNewConstMetric(c.graphPinAge, prometheus.GaugeValue, sample.GraphOldestPinnedGenerationAge.Seconds(), store)
 	}
 }
 

@@ -23,6 +23,7 @@ use crate::{
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_UNARY_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_GRPC_TIMEOUT: Duration = Duration::from_secs(99_999_999 * 60 * 60);
 const DEFAULT_MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
 const MAX_MESSAGE_LIMIT: usize = 64 * 1024 * 1024;
 const DEFAULT_BATCH_CHUNK_SIZE: usize = 1_000;
@@ -52,9 +53,10 @@ pub enum CallOptions {
 
 /// Budgets for one true server stream, independent of the unary deadline.
 ///
-/// Both limits are opt-in. `lifetime` includes authentication and opening the
-/// stream; `idle` restarts for each received frame. Either limit cancels the
-/// stream on expiry. Neither setting enables a retry or a background reader.
+/// Both limits are opt-in. `lifetime` covers authentication, opening and
+/// receiving, and sends its remaining budget to the server. `idle` is
+/// checked by the caller's receive operation and resets on each frame.
+/// The stream stays demand-driven.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StreamOptions {
     pub lifetime: Option<Duration>,
@@ -316,6 +318,12 @@ impl LanternClient {
             grpc.ready().await.map_err(|error| {
                 LanternError::from(Status::unknown(format!("Service was not ready: {error}")))
             })?;
+            if earlier_stream_deadline(deadline, idle_deadline)
+                .is_some_and(|end| Instant::now() >= end)
+            {
+                return Err(stream_timeout_error(deadline, idle_deadline));
+            }
+            set_wire_deadline(&mut request, deadline)?;
             let response = grpc
                 .server_streaming(
                     request,
@@ -507,13 +515,7 @@ impl LanternClient {
                         .metadata_mut()
                         .insert("authorization", bearer_header(&token)?);
                 }
-                if let Some(end) = deadline {
-                    let remaining = end.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(LanternError::DeadlineExceeded);
-                    }
-                    request.set_timeout(remaining);
-                }
+                set_wire_deadline(&mut request, deadline)?;
                 let mut client = make_client(
                     self.state.channel.clone(),
                     self.state.encode_limit,
@@ -559,8 +561,13 @@ impl DataStream {
         let Some(stream) = &mut self.stream else {
             return Ok(None);
         };
+        let deadline = earlier_stream_deadline(self.deadline, self.idle_deadline);
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            self.stream = None;
+            return Err(stream_timeout_error(self.deadline, self.idle_deadline));
+        }
         let read = async { stream.message().await.map_err(LanternError::from) };
-        let result = match earlier_stream_deadline(self.deadline, self.idle_deadline) {
+        let result = match deadline {
             Some(end) => timeout_at(end, read)
                 .await
                 .unwrap_or_else(|_| Err(stream_timeout_error(self.deadline, self.idle_deadline))),
@@ -573,6 +580,20 @@ impl DataStream {
         }
         result
     }
+}
+
+fn set_wire_deadline<R>(
+    request: &mut Request<R>,
+    deadline: Option<Instant>,
+) -> Result<(), LanternError> {
+    if let Some(end) = deadline {
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(LanternError::DeadlineExceeded);
+        }
+        request.set_timeout(remaining.min(MAX_GRPC_TIMEOUT));
+    }
+    Ok(())
 }
 
 fn earlier_stream_deadline(lifetime: Option<Instant>, idle: Option<Instant>) -> Option<Instant> {
