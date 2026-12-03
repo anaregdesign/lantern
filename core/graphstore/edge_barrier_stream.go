@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 // EdgeBarrierEdit replaces the exact acknowledged predecessor of an Edge D3
@@ -64,6 +65,7 @@ func (r *Rows[K, V]) walkEdgeBarriers(ctx context.Context, cut GenerationRows, e
 		}
 		return edit.row.Floor.HLC == (hlc.Timestamp{}) || yield(edit.row, nil), nil
 	}
+	_, identityKeys := any(r.keys).(tarp.StringCodec)
 	var count uint64
 	for raw, err := range cut.snapshot.ScanPrefix(ctx, deadlineRowPrefix(cut.generation, byte(EdgeBarrier))) {
 		if err != nil {
@@ -72,6 +74,15 @@ func (r *Rows[K, V]) walkEdgeBarriers(ctx context.Context, cut GenerationRows, e
 		key, err := r.decodeFloorKey(EdgeBarrier, raw.Key)
 		if err != nil {
 			return fmt.Errorf("%w: decode Edge barrier key: %w", ErrInvalidRow, err)
+		}
+		if !identityKeys {
+			canonical, err := r.floorKey(cut.generation, key)
+			if err != nil {
+				return fmt.Errorf("%w: encode Edge barrier key: %w", ErrInvalidRow, err)
+			}
+			if !bytes.Equal(canonical, raw.Key) {
+				return fmt.Errorf("%w: noncanonical Edge barrier key", ErrInvalidRow)
+			}
 		}
 		floor, err := decodeFloor(EdgeBarrier, raw.Value)
 		if err != nil {

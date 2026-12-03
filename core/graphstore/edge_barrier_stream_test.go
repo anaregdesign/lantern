@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"encoding/hex"
 	"errors"
 	"slices"
 	"testing"
@@ -8,6 +9,17 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+type edgeBarrierHexKeyCodec struct{}
+
+func (edgeBarrierHexKeyCodec) Encode(key string) ([]byte, error) {
+	return []byte(hex.EncodeToString([]byte(key))), nil
+}
+
+func (edgeBarrierHexKeyCodec) Decode(encoded []byte) (string, error) {
+	key, err := hex.DecodeString(string(encoded))
+	return string(key), err
+}
 
 func TestVerifiedEdgeBarriersMergesExactPredecessorsInOrder(t *testing.T) {
 	ctx := t.Context()
@@ -100,5 +112,45 @@ func TestVerifiedEdgeBarriersMergesExactPredecessorsInOrder(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVerifiedEdgeBarriersRejectsNoncanonicalCodecAlias(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](edgeBarrierHexKeyCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		floor := Floor{HLC: hlc.Timestamp{WallNs: 1}}
+		return errors.Join(
+			rows.PutFloor(w, gen, FloorKey[string]{Kind: EdgeBarrier, Tail: "tail", Head: "z"}, floor),
+			physical.PutFloor(w, gen, FloorKey[string]{Kind: EdgeBarrier, Tail: "7461696c", Head: "7A"}, floor),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	err = db.WithReadView(func(view *ReadView) error {
+		for _, err := range rows.VerifiedEdgeBarriers(ctx, view.Rows(), nil) {
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("verified D3 accepted two physical encodings for one identity: %v", err)
 	}
 }

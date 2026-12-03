@@ -10,12 +10,15 @@ import (
 )
 
 // Startup keeps only the normalized inventory and the writer cut through
-// validation and expiry. The compatibility projection is built at handoff.
+// validation and expiry. Handoff installs the required compatibility rows
+// or certifies the exact cut that owns the omitted family.
 type startupEdgeFloorRecovery struct {
 	witness        graphstore.EdgeTombstoneWitness
 	normalized     graphstore.EdgeFloorCensus
 	omittedHeaders int
 	omitDeadlines  bool
+	omitBarriers   bool
+	restoreCut     startupEdgeFloorHandoff
 	handoff        *startupEdgeFloorHandoff
 }
 
@@ -25,7 +28,9 @@ type startupEdgeFloorHandoff struct {
 	generation, revision uint64
 }
 
-func (c *GraphCache[S, T]) beginStartupEdgeFloorRecovery(ctx context.Context, view *graphstore.ReadView, rows graphstore.RecoveryRows[S, T], omitDeadlines bool) error {
+func (c *GraphCache[S, T]) beginStartupEdgeFloorRecovery(ctx context.Context, view *graphstore.ReadView,
+	rows graphstore.RecoveryRows[S, T], omitDeadlines, omitBarriers bool,
+) error {
 	witness, err := view.EdgeTombstoneWitness(ctx)
 	if err != nil {
 		return err
@@ -36,7 +41,10 @@ func (c *GraphCache[S, T]) beginStartupEdgeFloorRecovery(ctx context.Context, vi
 			return err
 		}
 		if ordered {
-			c.storage.startupEdgeFloors = &startupEdgeFloorRecovery{witness: witness, omitDeadlines: omitDeadlines}
+			c.storage.startupEdgeFloors = &startupEdgeFloorRecovery{
+				witness: witness, omitDeadlines: omitDeadlines, omitBarriers: omitBarriers,
+				restoreCut: startupEdgeFloorHandoff{generation: view.Generation, revision: view.Revision},
+			}
 			return nil
 		}
 	}
@@ -93,7 +101,11 @@ func (c *GraphCache[S, T]) prepareStartupEdgeFloorCensusLocked(ctx context.Conte
 	if headers != c.edges.count() || omittedHeaders != c.storage.startupEdgeFloors.omittedHeaders || !sameEdgeFloorCensus(physical, census) {
 		return fmt.Errorf("%w: private Edge rows differ from their recovery census", graphstore.ErrInvalidRow)
 	}
-	c.storage.startupEdgeFloors.normalized = normalized
+	startup := c.storage.startupEdgeFloors
+	startup.normalized = normalized
+	// A recovery writer may synthesize D3 from an elapsed Edge header. Until
+	// that producer can hand off a map-free proof, retain the normalized map.
+	startup.omitBarriers = startup.omitBarriers && !c.storage.recoveryExpired
 	c.edgeCausalIdentityCount = identities
 	c.edgeCausalUsageBytes = identityBytes
 	c.edgeTombstoneDeadlineBytes = deadlineBytes
@@ -160,6 +172,9 @@ func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Cont
 	var deadlines indexedCausalDeadlineHeap[EdgeKey[S], hlc.Timestamp]
 	var handoff *startupEdgeFloorHandoff
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+		if startup.omitBarriers && (view.Generation != startup.restoreCut.generation || view.Revision != startup.restoreCut.revision) {
+			return fmt.Errorf("%w: private Edge barrier recovery cut drifted", graphstore.ErrInvalidRow)
+		}
 		witness, err := view.EdgeTombstoneWitness(ctx)
 		if err != nil {
 			return err
@@ -175,9 +190,14 @@ func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Cont
 			return fmt.Errorf("%w: selected Edge floors do not match normalized recovery", graphstore.ErrInvalidRow)
 		}
 		rows, cut := c.storage.rows, view.Rows()
-		for record, err := range rows.Recovery(cut).FloorsOfKind(ctx, graphstore.EdgeBarrier) {
+		var streamed graphstore.EdgeFloorCensus
+		for record, err := range rows.VerifiedEdgeBarriers(ctx, cut, nil) {
 			if err != nil {
 				return err
+			}
+			streamed.Barriers++
+			if startup.omitBarriers {
+				continue
 			}
 			if barriers == nil {
 				barriers = make(map[EdgeKey[S]]hlc.Timestamp)
@@ -185,7 +205,6 @@ func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Cont
 			key := EdgeKey[S]{Tail: record.Key.Tail, Head: record.Key.Head}
 			barriers[key] = record.Floor.HLC
 		}
-		streamed := graphstore.EdgeFloorCensus{Barriers: uint64(len(barriers))}
 		for record, err := range rows.VerifiedEdgeTombstones(ctx, cut) {
 			if err != nil {
 				return err
@@ -196,10 +215,11 @@ func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Cont
 				deadlines.upsert(key, record.Floor.Expiration, record.Floor.HLC)
 			}
 		}
-		if !sameEdgeFloorCensus(streamed, census) || !startup.omitDeadlines && uint64(deadlines.Len()) != census.Tombstones {
+		if !sameEdgeFloorCensus(streamed, census) || !startup.omitBarriers && uint64(len(barriers)) != census.Barriers ||
+			!startup.omitDeadlines && uint64(deadlines.Len()) != census.Tombstones {
 			return fmt.Errorf("%w: Edge rows differ from their normalized recovery census", graphstore.ErrInvalidRow)
 		}
-		if startup.omitDeadlines {
+		if startup.omitDeadlines || startup.omitBarriers {
 			handoff = &startupEdgeFloorHandoff{generation: view.Generation, revision: view.Revision}
 		}
 		return ctx.Err()
@@ -214,5 +234,37 @@ func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Cont
 	} else {
 		c.storage.startupEdgeFloors = nil
 	}
+	return nil
+}
+
+// materializeStartupEdgeBarriers hands an already certified private cut to a
+// producer that still needs the compatibility map. The graph must remain
+// private until every serving D3 producer can supply an exact preimage.
+func (c *GraphCache[S, T]) materializeStartupEdgeBarriers(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	store := c.storage
+	if store == nil || !store.omitsSettledEdgeBarriers {
+		return nil
+	}
+	if len(store.pendingEdgeFloors) != 0 || len(store.pendingContributionDeletes) != 0 || len(store.contributionEdgeRetirements) != 0 {
+		return graphstore.ErrGenerationChanged
+	}
+	var barriers map[EdgeKey[S]]hlc.Timestamp
+	err := store.db.WithReadView(func(view *graphstore.ReadView) error {
+		return c.streamStorageGenerationEdgeBarriers(ctx, view, func(key graphstore.EdgeKey[S], stamp hlc.Timestamp) error {
+			if barriers == nil {
+				barriers = make(map[EdgeKey[S]]hlc.Timestamp)
+			}
+			barriers[EdgeKey[S](key)] = stamp
+			return nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	c.edgeCausalBarriers = barriers
+	store.omitsSettledEdgeBarriers = false
+	store.readsSettledEdgeBarrierPoints = false
 	return nil
 }

@@ -50,6 +50,8 @@ type storageResidency[S comparable, T any] struct {
 	// Graph lock. Private election for D3 point reads; the compatibility
 	// projection still owns replay and whole-graph consumers.
 	readsSettledEdgeBarrierPoints bool
+	// A private startup has certified D3 without its compatibility map.
+	omitsSettledEdgeBarriers bool
 
 	// Borrows the exact private restoration cut until the row walk returns.
 	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]
@@ -362,6 +364,7 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 	// Whole-state publication can install locally normalized D3. Only an
 	// exact witnessed replacement can retain the durable point election.
 	c.storage.readsSettledEdgeBarrierPoints = false
+	c.storage.omitsSettledEdgeBarriers = false
 	if len(c.storage.pendingContributionDeletes) != 0 {
 		_ = c.storage.fence(fmt.Errorf("%w: graph selection left a pending contribution writer", graphstore.ErrGenerationChanged))
 		return

@@ -34,6 +34,8 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 	if startup != nil && startup.handoff == nil {
 		return graphstore.ErrGenerationChanged
 	}
+	omitBarriers := startup != nil && startup.omitBarriers
+	omitDeadlines := startup != nil && startup.omitDeadlines
 	var certified *appliedEdgeFloorCut
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		if err := c.storage.checkReadView(view); err != nil {
@@ -52,9 +54,9 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 		}
 		if startup != nil && (view.Generation != startup.handoff.generation || view.Revision != startup.handoff.revision ||
 			witness != startup.witness || !sameEdgeFloorCensus(census, startup.normalized)) {
-			return fmt.Errorf("%w: omitted Edge deadline cut drifted after private recovery", graphstore.ErrInvalidRow)
+			return fmt.Errorf("%w: omitted Edge floor cut drifted after private recovery", graphstore.ErrInvalidRow)
 		}
-		if err := c.verifyEdgeCausalCensusLocked(ctx, view, census, startup != nil); err != nil {
+		if err := c.verifyEdgeCausalCensusLocked(ctx, view, census, omitBarriers, omitDeadlines); err != nil {
 			return err
 		}
 		certified = &appliedEdgeFloorCut{witness: witness, census: census, oldest: census.OldestDeadline}
@@ -63,8 +65,10 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 	if err != nil {
 		return err
 	}
-	c.storage.requestsSettledEdgeTombstoneDeadlineOmission = startup != nil
-	c.storage.omitsSettledEdgeTombstoneDeadlines = startup != nil
+	c.storage.requestsSettledEdgeTombstoneDeadlineOmission = omitDeadlines
+	c.storage.omitsSettledEdgeTombstoneDeadlines = omitDeadlines
+	c.storage.readsSettledEdgeBarrierPoints = omitBarriers
+	c.storage.omitsSettledEdgeBarriers = omitBarriers
 	c.storage.startupEdgeFloors = nil
 	c.storage.edgeFloors.Store(certified)
 	return nil
@@ -72,7 +76,7 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 
 // verifyEdgeCausalCensusLocked checks both per-key projections and the
 // cardinality-independent usage that a storage-owning reader will rely on.
-func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, view *graphstore.ReadView, census graphstore.EdgeFloorCensus, omitDeadlines bool) error {
+func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, view *graphstore.ReadView, census graphstore.EdgeFloorCensus, omitBarriers, omitDeadlines bool) error {
 	var headers, barriers, tombstones, identities int
 	var usageBytes, deadlineBytes uint64
 	var oldest time.Time
@@ -86,7 +90,7 @@ func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, vie
 			tombstone: tombstoneEntry{ts: record.Floors.Tombstone.HLC, expiration: record.Floors.Tombstone.Expiration},
 		}
 		applied := c.appliedEdgePreimageLocked(key, c.edges.bucket(key.Tail, key.Head))
-		if !applied.agreesWithCommitted(want.header, want.present) || applied.barrier != want.barrier ||
+		if !applied.agreesWithCommitted(want.header, want.present) || !omitBarriers && applied.barrier != want.barrier ||
 			!omitDeadlines && !applied.tombstone.matchesFloor(want.tombstone.floor()) {
 			return fmt.Errorf("%w: selected Edge differs from the recovered causal state", graphstore.ErrInvalidRow)
 		}
@@ -113,7 +117,11 @@ func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, vie
 	if !omitDeadlines {
 		deadlineProjectionMatches = tombstones == deadlines.Len() && oldest.Equal(c.edgeTombstoneMinimumLocked())
 	}
-	if headers != c.edges.count() || barriers != len(c.edgeCausalBarriers) || !deadlineProjectionMatches ||
+	barrierProjectionMatches := barriers == len(c.edgeCausalBarriers)
+	if omitBarriers {
+		barrierProjectionMatches = c.edgeCausalBarriers == nil
+	}
+	if headers != c.edges.count() || !barrierProjectionMatches || !deadlineProjectionMatches ||
 		identities != c.edgeCausalIdentityCount || usageBytes != c.edgeCausalUsageBytes || deadlineBytes != c.edgeTombstoneDeadlineBytes ||
 		uint64(barriers) != census.Barriers ||
 		uint64(tombstones) != census.Tombstones || !oldest.Equal(census.OldestDeadline) {
