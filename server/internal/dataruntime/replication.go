@@ -385,16 +385,12 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 			return
 		}
 		if hasCut && len(cursor) > 0 {
-			frontier := make(map[string]uint64)
-			for _, state := range s.origins.OriginStates() {
-				frontier[hex.EncodeToString(state.Origin[:])] = state.LastSeq
-			}
 			lastLocal, _ := s.log.LastSeq()
 			if lastLocal == math.MaxUint64 {
 				openErr = connect.NewError(connect.CodeResourceExhausted, errors.New("replica-local log sequence exhausted"))
 				return
 			}
-			fromLocalSeq, openErr = retainedResumeStart(cursor, frontier, s.log.RetainedEntries(), lastLocal+1)
+			fromLocalSeq, openErr = s.retainedResumeStartAtCut(ctx, cursor, lastLocal+1)
 			if openErr != nil {
 				return
 			}
@@ -733,11 +729,8 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 
 // PeerStatus reports the private replication frontier.
 //
-// Returns the responder's per-origin (last_seq, last_hlc) map. The
-// reply set always includes the local origin (sourced from the
-// mutation log via WithOriginStates) plus every remote origin whose
-// mutation has ever been applied via ApplyMutation since process
-// start.
+// Returns the responder's published per-origin (last_seq, last_hlc)
+// positions, including frontiers established by verified Snapshots.
 //
 // Returns Unavailable when the origin-state provider is unwired —
 // either because replication is disabled on this server (single-
@@ -752,17 +745,36 @@ func (s *Replication) PeerStatus(ctx context.Context, req *pb.PeerStatusRequest)
 	if s.origins == nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("replication is not enabled on this server"))
 	}
-	var rows []OriginState
-	if cut, ok := s.origins.(snapshotCutProvider); ok {
-		if err := cut.withReplicationSnapshotCut(func() {
-			rows = s.origins.OriginStates()
-		}); err != nil {
+	origins := make([]*pb.OriginState, 0)
+	appendOrigin := func(row OriginState) {
+		origins = append(origins, &pb.OriginState{
+			Origin:  append([]byte(nil), row.Origin[:]...),
+			LastSeq: row.LastSeq,
+			LastHlc: prototime.EncodeHLC(row.LastHLC),
+		})
+	}
+	if s.runtime != nil && s.runtime.tarp != nil {
+		owner, ok := s.origins.(*Executor)
+		if !ok || owner == nil || owner.runtime != s.runtime {
+			return nil, connect.NewError(connect.CodeUnavailable, errors.New("serving publication owner required for Tarp peer status"))
+		}
+		if err := owner.visitPeerOrigins(ctx, func(row OriginState) error { appendOrigin(row); return nil }); err != nil {
 			return nil, err
 		}
 	} else {
-		rows = s.origins.OriginStates()
+		var rows []OriginState
+		if cut, ok := s.origins.(snapshotCutProvider); ok {
+			if err := cut.withReplicationSnapshotCut(func() { rows = s.origins.OriginStates() }); err != nil {
+				return nil, err
+			}
+		} else {
+			rows = s.origins.OriginStates()
+		}
+		for _, row := range rows {
+			appendOrigin(row)
+		}
 	}
-	out := &pb.PeerStatusResponse{NamespaceFormat: s.namespaceFormat, Origins: make([]*pb.OriginState, 0, len(rows))}
+	out := &pb.PeerStatusResponse{NamespaceFormat: s.namespaceFormat, Origins: origins}
 	if s.receiptSnapshotRequired {
 		out.RequiredSnapshotFormat = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
 	} else {
@@ -774,14 +786,6 @@ func (s *Replication) PeerStatus(ctx context.Context, req *pb.PeerStatusRequest)
 	if s.clock != nil {
 		nid := s.clock.NodeID()
 		out.SelfOrigin = append([]byte(nil), nid[:]...)
-	}
-	for _, r := range rows {
-		id := r.Origin
-		out.Origins = append(out.Origins, &pb.OriginState{
-			Origin:  append([]byte(nil), id[:]...),
-			LastSeq: r.LastSeq,
-			LastHlc: prototime.EncodeHLC(r.LastHLC),
-		})
 	}
 	return out, nil
 }

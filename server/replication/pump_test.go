@@ -2571,6 +2571,39 @@ func TestPumpSnapshotTailKeepsStreamAfterCommittedSelfEcho(t *testing.T) {
 	}
 }
 
+type checkedSelfEchoState struct {
+	*coldSelfEchoState
+	err error
+}
+
+func (s *checkedSelfEchoState) CommittedOriginSequence(context.Context, hlc.NodeID) (uint64, error) {
+	return 0, s.err
+}
+
+func TestPumpSnapshotTailReturnsUnprovedSelfEchoCut(t *testing.T) {
+	own := hlc.NodeID{0x66}
+	state := &checkedSelfEchoState{
+		coldSelfEchoState: &coldSelfEchoState{origin: own, allowFilter: true},
+		err:               connect.NewError(connect.CodeDataLoss, errors.New("unproved origin cut")),
+	}
+	state.seq.Store(1)
+	peer := &installerTestPeer{
+		requiredFormat:    pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		subscribeMutation: &pb.Mutation{Origin: append([]byte(nil), own[:]...), Seq: 1},
+	}
+	server := startInstallerTestPeer(t, peer)
+	pump := NewPump(Config{NodeID: own, HTTPClient: defaultH2CClient()}, state, NewGraphOnlySnapshotInstaller(state, nil))
+	cli := graphv1connect.NewLanternReplicationServiceClient(defaultH2CClient(), server.URL)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := pump.subscribeWithTail(ctx, cli, server.URL, map[string]uint64{hex.EncodeToString(own[:]): 2}, 21, false, strings.Repeat("ab", 32)); !errors.Is(err, state.err) {
+		t.Fatalf("Subscribe returned %v, want %v", err, state.err)
+	}
+	if state.applied.Load() != 0 {
+		t.Fatal("self echo with an unproved cut was applied")
+	}
+}
+
 func TestPumpSnapshotWrapperDoesNotReserveUnusedTail(t *testing.T) {
 	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
 	peer := &installerTestPeer{requiredFormat: format}
