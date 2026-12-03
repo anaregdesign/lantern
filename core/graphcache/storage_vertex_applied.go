@@ -414,6 +414,10 @@ func (c *GraphCache[S, T]) storedEndpointIncidenceWithPendingLocked(ctx context.
 	if err != nil {
 		return graphstore.TopologyDegree{}, err
 	}
+	degree, err = c.pendingEdgeIncidenceOnCutLocked(ctx, view, key, degree)
+	if err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
 	var applied graphstore.TopologyDegree
 	id, connected := c.dict.lookup(key)
 	if connected {

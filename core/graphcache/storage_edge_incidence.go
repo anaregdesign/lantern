@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"fmt"
+	"math"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 )
@@ -113,4 +114,57 @@ func checkStoredEdgeTopology[S comparable, T any](
 		return rows.CheckIncomingEdge(view.Snapshot, view.Generation, key)
 	}
 	return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+}
+
+// A borrowed view can precede the WAL or include its already-selected rows.
+// Only a selected predecessor contributes a pending incidence adjustment.
+func (c *GraphCache[S, T]) pendingEdgeIncidenceOnCutLocked(ctx context.Context, view *graphstore.ReadView, endpoint S, degree graphstore.TopologyDegree) (graphstore.TopologyDegree, error) {
+	store := c.storage
+	for key := range store.pendingEdgeTopology.byEndpoint[endpoint] {
+		if err := ctx.Err(); err != nil {
+			return graphstore.TopologyDegree{}, err
+		}
+		edit := store.pendingEdgeTopology.edits[key]
+		if edit.owner == nil || view.Database() != store.db || view.Lineage() != edit.lineage {
+			return graphstore.TopologyDegree{}, graphstore.ErrGenerationChanged
+		}
+		physical := graphstore.EdgeKey[S](key)
+		header, present, err := store.rows.GetEdge(view.Snapshot, view.Generation, physical)
+		if err != nil {
+			return graphstore.TopologyDegree{}, err
+		}
+		selected := matchesEdgeTopology(edit.after, header, present)
+		if !selected && !matchesEdgeTopology(edit.before, header, present) {
+			return graphstore.TopologyDegree{}, fmt.Errorf("%w: selected Edge topology differs from both owned images", graphstore.ErrInvalidRow)
+		}
+		if err := checkStoredEdgeTopology(ctx, store.rows, view, physical, present); err != nil {
+			return graphstore.TopologyDegree{}, err
+		}
+		if selected {
+			continue
+		}
+		if key.Tail == endpoint {
+			degree.Out, err = applyEndpointIncidence(degree.Out, edit.after.present)
+			if err != nil {
+				return graphstore.TopologyDegree{}, err
+			}
+		}
+		if key.Head == endpoint {
+			degree.In, err = applyEndpointIncidence(degree.In, edit.after.present)
+			if err != nil {
+				return graphstore.TopologyDegree{}, err
+			}
+		}
+	}
+	return degree, nil
+}
+
+func applyEndpointIncidence(degree uint64, inserted bool) (uint64, error) {
+	if inserted && degree < math.MaxUint64 {
+		return degree + 1, nil
+	}
+	if !inserted && degree > 0 {
+		return degree - 1, nil
+	}
+	return 0, fmt.Errorf("%w: pending Edge incidence exceeds the committed degree range", graphstore.ErrInvalidRow)
 }

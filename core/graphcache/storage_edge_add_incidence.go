@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -121,21 +122,30 @@ func (c *GraphCache[S, T]) protectedEdgeIncidenceOnCut(ctx context.Context, view
 			return graphstore.TopologyDegree{}, graphstore.ErrGenerationChanged
 		}
 		edge := proof.key
-		_, found, err := rows.GetEdge(view.Snapshot, view.Generation, edge)
+		header, found, err := rows.GetEdge(view.Snapshot, view.Generation, edge)
 		if err != nil {
+			return graphstore.TopologyDegree{}, err
+		}
+		if found && header != (graphstore.Edge{}) {
+			return graphstore.TopologyDegree{}, fmt.Errorf("%w: selected shared Edge header differs from its Add owner", graphstore.ErrInvalidRow)
+		}
+		if err := checkStoredEdgeTopology(ctx, rows, view, edge, found); err != nil {
 			return graphstore.TopologyDegree{}, err
 		}
 		if found {
 			continue
 		}
-		if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, edge); err != nil {
-			return graphstore.TopologyDegree{}, err
-		}
 		if edge.Tail == endpoint {
-			degree.Out++
+			degree.Out, err = applyEndpointIncidence(degree.Out, true)
+			if err != nil {
+				return graphstore.TopologyDegree{}, err
+			}
 		}
 		if edge.Head == endpoint {
-			degree.In++
+			degree.In, err = applyEndpointIncidence(degree.In, true)
+			if err != nil {
+				return graphstore.TopologyDegree{}, err
+			}
 		}
 	}
 	return degree, nil

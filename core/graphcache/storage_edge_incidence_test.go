@@ -53,6 +53,31 @@ func TestFloorFreeEdgeTopologyFollowsOriginalWALOwner(t *testing.T) {
 	if len(graph.storage.pendingEdgeFloors) != 0 || len(journal.edits) != 2 || len(journal.byEndpoint["a"]) != 2 || len(journal.byEndpoint["c"]) != 1 {
 		t.Fatalf("expected two structural owners and no floor edits: %+v", journal)
 	}
+	if _, _, err := graph.DeleteEdgesCapturingRemovals(ctx, []EdgeKey[string]{inserted}, hlc.Timestamp{WallNs: 4}, time.Time{}, true); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		t.Fatalf("another ordinary owner crossed the accepted insertion: %v", err)
+	}
+	if reset, err := graph.TryApplyStoredTerminalEdgePut(ctx, EdgeItem[string]{Tail: inserted.Tail, Head: inserted.Head, CausalBarrier: true}, hlc.Timestamp{WallNs: 4}); err != nil || reset != nil {
+		t.Fatalf("a scoped Reset crossed the accepted insertion: %v/%v", reset, err)
+	}
+	if outcome, owner, err := graph.ApplyContributionDeletesCapturingRows([]EdgeContributionKey[string]{
+		{Tail: inserted.Tail, Head: inserted.Head, ContribID: ContribID{1}},
+	}, hlc.Timestamp{WallNs: 4}, time.Now().Add(time.Hour), false); !errors.Is(err, errStoredEdgeAddNeedsOwner) || outcome != nil || owner != nil {
+		t.Fatalf("a point Delete crossed the accepted insertion: %v/%v/%v", outcome, owner, err)
+	}
+	if graph.StorageError() != nil || journal.edits[inserted].owner != add.Floors.floorOwner {
+		t.Fatal("an overlapping request changed the original topology owner")
+	}
+	if !graph.vertices.Detach("a") {
+		t.Fatal("expected the compatibility Vertex slot before omission")
+	}
+	checkApplied := func() {
+		t.Helper()
+		if got, found, err := graph.ReadVertex("a"); err != nil || !found || got != "" {
+			t.Fatalf("Vertex read on the applied topology = %q/%t/%v", got, found, err)
+		}
+	}
+	checkApplied()
+
 	insertKeys := StorageKeys[string]{Edges: []EdgeKey[string]{inserted}, EdgeRemovals: add.Floors, SkipImplicitVertices: true}
 	removeKeys := StorageKeys[string]{Edges: []EdgeKey[string]{removed, removed}, EdgeRemovals: remove, SkipImplicitVertices: true}
 	write := func(keys StorageKeys[string], reject error) error {
@@ -70,6 +95,9 @@ func TestFloorFreeEdgeTopologyFollowsOriginalWALOwner(t *testing.T) {
 		if published.Edge != expected.Edge {
 			t.Fatal("a floor-free operation advanced the Edge floor witness")
 		}
+		// The physical rows already include this transition even though
+		// the acknowledgment has not released the original claim.
+		checkApplied()
 		return graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys)
 	}
 	wrong := removeKeys

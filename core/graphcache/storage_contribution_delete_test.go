@@ -135,6 +135,7 @@ func TestSettledContributionRetirementChecksOnlyRequestedOmittedEndpoints(t *tes
 	masked := graphstore.EdgeKey[string]{Tail: "shared", Head: "retired"}
 	shared := graphstore.EdgeKey[string]{Tail: "shared", Head: "still-live"}
 	disjoint := graphstore.EdgeKey[string]{Tail: "unrelated", Head: "remote"}
+	removed := graphstore.EdgeKey[string]{Tail: shared.Tail, Head: "ordinary-delete"}
 	stamp := func(at int64) hlc.Timestamp { return hlc.Timestamp{WallNs: at} }
 	now := time.Unix(100, 0)
 	due := now.Add(time.Hour)
@@ -142,7 +143,7 @@ func TestSettledContributionRetirementChecksOnlyRequestedOmittedEndpoints(t *tes
 	id := graphstore.SourceID{ContribID: ContribID{1}}
 	elapsed := graphstore.Source{Weight: 2, HLC: stamp(2), Expiration: due}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-		for _, key := range []string{masked.Tail, masked.Head, shared.Head, disjoint.Tail, disjoint.Head} {
+		for _, key := range []string{masked.Tail, masked.Head, shared.Head, disjoint.Tail, disjoint.Head, removed.Head} {
 			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key, HLC: stamp(1)}); err != nil {
 				return err
 			}
@@ -153,6 +154,7 @@ func TestSettledContributionRetirementChecksOnlyRequestedOmittedEndpoints(t *tes
 			rows.ReplaceSource(w, gen, masked, graphstore.SourceID{ContribID: ContribID{2}}, nil, &elapsed),
 			putTestResetEdge(rows, w, gen, shared, graphstore.Edge{HLC: stamp(1)}, initial),
 			putTestResetEdge(rows, w, gen, disjoint, graphstore.Edge{HLC: stamp(1)}, initial),
+			putTestResetEdge(rows, w, gen, removed, graphstore.Edge{HLC: stamp(1)}, initial),
 			rows.MarkSourceOrder(w, gen),
 		)
 	}); err != nil {
@@ -209,8 +211,32 @@ func TestSettledContributionRetirementChecksOnlyRequestedOmittedEndpoints(t *tes
 		t.Fatalf("disjoint omitted Vertex could not acquire its exact preimage: %v/%v", tx, err)
 	}
 	tx.Abort()
+	ordinaryKey := EdgeKey[string](removed)
+	ordinary, ordinaryOwner, err := graph.DeleteEdgesCapturingRemovals(ctx, []EdgeKey[string]{ordinaryKey}, stamp(4), time.Time{}, true)
+	if err != nil || len(ordinary) != 1 || !ordinary[0].Existed {
+		t.Fatalf("ordinary removal next to retained C2 = %v/%v", ordinary, err)
+	}
 	if value, found, err := graph.ReadVertex(shared.Tail); err != nil || !found || value != shared.Tail {
-		t.Fatalf("Vertex with acknowledged retirement = %q/%t/%v", value, found, err)
+		t.Fatalf("Vertex with pending ordinary removal and acknowledged C2 = %q/%t/%v", value, found, err)
+	}
+	ordinaryKeys := StorageKeys[string]{Edges: []EdgeKey[string]{ordinaryKey}, EdgeRemovals: ordinaryOwner, SkipImplicitVertices: true}
+	expected = graph.AppliedTombstoneWitnesses()
+	published, err = db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return graph.StoreRows(ctx, rows, snap, w, gen, ordinaryKeys)
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.StorageEdgeWritePublished(expected.Edge, published.Edge, ordinaryKeys); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, masked); err != nil || !found {
+			t.Fatalf("ordinary acknowledgment removed the retained C2 header: %t/%v", found, err)
+		}
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, removed)
+	}); err != nil {
+		t.Fatal(err)
 	}
 	tx, err = putVertex(shared.Tail)
 	if err != nil || tx == nil {

@@ -79,6 +79,11 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 				continue
 			}
 			if view == nil {
+				// Keep shared Add ownership stable from pin acquisition
+				// until all of this batch's endpoint proofs are captured.
+				incidence := &c.storage.pendingProtectedIncidence
+				incidence.mu.RLock()
+				defer incidence.mu.RUnlock()
 				view, err = c.storage.read()
 				if err != nil {
 					return nil, c.storage.fence(err)
@@ -86,7 +91,8 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 				omitted = make(omittedEdgeEndpoints[S])
 			}
 			allowConnected := c.storage.topologyRequired && c.retainDanglingEdgeHistory
-			row, present, err := c.readOmittedVertexLocked(context.Background(), view, key, nil, allowConnected)
+			pending := c.capturePendingEndpointHeadersLocked(key)
+			row, present, err := c.readOmittedVertexOnCutLocked(context.Background(), view, key, nil, allowConnected, pending, false)
 			if errors.Is(err, ErrStoredVertexPutPreimage) {
 				return nil, err
 			}

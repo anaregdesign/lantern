@@ -680,10 +680,19 @@ func pendingGraphFirstEdgeKeys(op mutationlog.MutationOp, incomingPointDelete bo
 	}
 	switch effect := op.(type) {
 	case *graphAddEffectEnvelope:
-		if effect.receiptBearing() || effect.ownedRows != nil || incomingPointDelete {
+		if effect.receiptBearing() || effect.ownedRows != nil {
 			break
 		}
-		return graphOnlyAddStorageKeys(keys, effect), true
+		selected := graphOnlyAddStorageKeys(keys, effect)
+		if incomingPointDelete {
+			// Point Deletes can keep their own Source preimages across
+			// a pending Add to an already selected Edge. An unpublished
+			// header still belongs to the Add that created it.
+			selected.Edges = slices.DeleteFunc(selected.Edges, func(key graphcache.EdgeKey[string]) bool {
+				return !effect.addStorage.Floors.ChangesEdgeMembership(key)
+			})
+		}
+		return selected, len(selected.Edges) != 0
 	case *graphPutEffectEnvelope:
 		if effect.ownedReset == nil {
 			keys, err := graphOnlyPutStorageKeys(keys, effect)

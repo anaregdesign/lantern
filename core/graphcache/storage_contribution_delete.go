@@ -294,6 +294,12 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 	if len(keys) == 0 {
 		return plan, nil
 	}
+	for _, key := range keys {
+		edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
+		if c.storage.pendingEdgeTopology.edits[edge].owner != nil {
+			return nil, errStoredEdgeAddNeedsOwner
+		}
+	}
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		if err := c.storage.checkAppliedEdgeTombstoneCut(context.Background(), view); err != nil {
 			return err
