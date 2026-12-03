@@ -198,7 +198,17 @@ func TestSealedReceiptBaselineSourcePreservesCanonicalDigestAndRetryInput(t *tes
 		t.Fatal(err)
 	}
 	codec := ReceiptBaselineCodec{}
-	if !equalReceiptSnapshotState(streamed.Receipts, detached.Receipts) || len(streamed.Receipts.Receipts) == 0 {
+	if streamed.ActiveSource == nil || len(streamed.Receipts.Receipts) != 0 || len(detached.Receipts.Receipts) == 0 {
+		t.Fatal("sealed capture did not leave the active rows in its replay source")
+	}
+	collected := streamed.Receipts
+	for row, err := range streamed.ActiveSource.Rows(ctx) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		collected.Receipts = append(collected.Receipts, row)
+	}
+	if !equalReceiptSnapshotState(collected, detached.Receipts) {
 		t.Fatal("sealed capture changed the canonical receipt rows")
 	}
 	staged, graphFrames, err := codec.StageReceiptBaselineCapture(ctx, streamed, dataruntime.OwnedGraphFrames, policy, time.Hour, nil)
@@ -209,7 +219,8 @@ func TestSealedReceiptBaselineSourcePreservesCanonicalDigestAndRetryInput(t *tes
 		t.Fatalf("borrowed input took sealed fast path: %v", err)
 	}
 	invalid := streamed
-	invalid.Receipts.Receipts = append([]mutationreceipt.Receipt(nil), streamed.Receipts.Receipts...)
+	invalid.ActiveSource = nil
+	invalid.Receipts.Receipts = append([]mutationreceipt.Receipt(nil), collected.Receipts...)
 	invalid.Receipts.Receipts[0].Result = []byte{}
 	if err := mutationreceipt.ValidateSnapshot(invalid.Policy, invalid.Receipts); err != nil {
 		t.Fatalf("test result should be structurally valid before canonical validation: %v", err)
@@ -217,6 +228,7 @@ func TestSealedReceiptBaselineSourcePreservesCanonicalDigestAndRetryInput(t *tes
 	if _, _, err := codec.StageReceiptBaselineCapture(ctx, invalid, dataruntime.OwnedGraphFrames, policy, time.Hour, nil); !errors.Is(err, errWholeStateArchive) {
 		t.Fatalf("sealed staging accepted noncanonical active receipt bytes: %v", err)
 	}
+	streamed.RetiredSource = nil
 	for _, epoch := range []byte{0x71, 0x72} {
 		// A retry may use a different observed retired union. The Graph
 		// stays byte-identical and its replay input must remain readable.
