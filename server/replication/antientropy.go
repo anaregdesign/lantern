@@ -410,7 +410,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		return
 	}
 
-	applied, err := a.catchUp(ctx, addr, cli, peerNID, localSeq+1, target)
+	applied, err := a.catchUp(ctx, addr, cli, peerNID, localSeq+1, target, msg.GetNativeResume())
 	if err != nil {
 		log.Warn("anti-entropy: catch-up failed", append([]any{
 			slog.Any("err", err), slog.Uint64("applied", applied)}, snapshotFailureAttrs(err)...)...)
@@ -450,40 +450,42 @@ func (a *AntiEntropy) pumpAdvancing(addr string, localSeq uint64) bool {
 // the peer's own origin still resumes from the compared watermark.
 //
 // Returns the number of mutations applied during this call.
-func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1connect.LanternReplicationServiceClient, peerNID hlc.NodeID, fromSeq, target uint64) (uint64, error) {
+func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1connect.LanternReplicationServiceClient, peerNID hlc.NodeID, fromSeq, target uint64, caps *pb.NativeResumeLimits) (uint64, error) {
 	tctx, cancel := context.WithTimeout(ctx, a.cfg.SubscribeTimeout)
 	defer cancel()
-	cursor := map[string]uint64{hex.EncodeToString(peerNID[:]): fromSeq}
-	fromLocal := a.snapshotResumeLocal(addr)
-	committed, found, err := committedResumeCursor(tctx, a.local)
+	var transport *nativeResumeTransport
+	if a.cfg.PeerTransport != nil {
+		transport = a.cfg.PeerTransport.resume
+	}
+	resume, err := transport.capture(tctx, a.local, caps)
 	if err != nil {
 		return 0, err
 	}
-	if found {
-		for origin, next := range committed {
-			if err := tctx.Err(); err != nil {
-				return 0, err
-			}
-			if next > cursor[origin] {
-				cursor[origin] = next
-			}
+	var stream mutationReceiveStream
+	if resume != nil {
+		var next uint64
+		next, err = resume.next(tctx, peerNID)
+		if err != nil {
+			return 0, errors.Join(err, resume.close())
 		}
-		origin := hex.EncodeToString(peerNID[:])
-		if cursor[origin] < fromSeq {
-			cursor[origin] = fromSeq
+		if next < fromSeq {
+			return 0, errors.Join(connect.NewError(connect.CodeUnavailable, errors.New("native Resume cut moved behind the compared watermark")), resume.close())
+		}
+		if next > target {
+			return 0, resume.close()
+		}
+		stream, err = transport.open(tctx, addr, a.cfg.NamespaceFormat, snapshotAcceptsReceiptEnvelopes(a.installer), hlc.NodeID{}, resume)
+	} else {
+		request, prepareErr := a.catchUpSubscribeRequest(tctx, addr, peerNID, fromSeq)
+		if prepareErr != nil {
+			return 0, prepareErr
+		}
+		var ordinary *connect.ServerStreamForClient[pb.SubscribeResponse]
+		ordinary, err = cli.Subscribe(tctx, request)
+		if err == nil {
+			stream = ordinaryMutationStream{ordinary}
 		}
 	}
-	request := connect.NewRequest(&pb.SubscribeRequest{
-		NamespaceFormat:        a.cfg.NamespaceFormat,
-		FromSeqPerOrigin:       cursor,
-		FromLocalSeq:           fromLocal,
-		AcceptGraphMutations:   true,
-		AcceptReceiptEnvelopes: snapshotAcceptsReceiptEnvelopes(a.installer),
-	})
-	if err := tctx.Err(); err != nil {
-		return 0, err
-	}
-	stream, err := cli.Subscribe(tctx, request)
 	if err != nil {
 		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
 			transient, classifyErr := replicationstatus.IsTransientGap(err)
@@ -497,11 +499,15 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1conne
 		}
 		return 0, err
 	}
-	defer func() { _ = stream.Close() }()
+	defer func() { _ = stream.close() }()
 	var applied uint64
-	for stream.Receive() {
-		resp := stream.Msg()
-		mu := resp.GetMutation()
+	var recvErr error
+	for {
+		var mu *pb.Mutation
+		mu, recvErr = stream.receiveMutation()
+		if recvErr != nil {
+			break
+		}
 		if mu == nil {
 			continue
 		}
@@ -516,8 +522,7 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1conne
 			return applied, err
 		}
 	}
-	recvErr := stream.Err()
-	if recvErr == nil || errors.Is(recvErr, io.EOF) {
+	if errors.Is(recvErr, io.EOF) {
 		return applied, nil
 	}
 	if connect.CodeOf(recvErr) == connect.CodeFailedPrecondition {
@@ -538,6 +543,32 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1conne
 		return applied, nil
 	}
 	return applied, recvErr
+}
+
+func (a *AntiEntropy) catchUpSubscribeRequest(ctx context.Context, addr string, peerNID hlc.NodeID, fromSeq uint64) (*connect.Request[pb.SubscribeRequest], error) {
+	cursor := map[string]uint64{hex.EncodeToString(peerNID[:]): fromSeq}
+	committed, found, err := committedResumeCursor(ctx, a.local)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		for origin, next := range committed {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			cursor[origin] = max(next, cursor[origin])
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return connect.NewRequest(&pb.SubscribeRequest{
+		NamespaceFormat:        a.cfg.NamespaceFormat,
+		FromSeqPerOrigin:       cursor,
+		FromLocalSeq:           a.snapshotResumeLocal(addr),
+		AcceptGraphMutations:   true,
+		AcceptReceiptEnvelopes: snapshotAcceptsReceiptEnvelopes(a.installer),
+	}), nil
 }
 
 func (a *AntiEntropy) snapshotAfterGap(ctx context.Context, addr string, reason error) error {

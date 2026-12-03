@@ -1471,24 +1471,9 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	log.Info("replication pump: peer transition",
 		slog.String("transition", "connect"))
 
-	cursor, _, err := committedResumeCursor(ctx, p.apply)
-	if err != nil {
-		return fmt.Errorf("local Subscribe resume cursor: %w", err)
-	}
-	own, err := p.selfEchoResume(status.Msg, cursor)
-	if err != nil {
-		return fmt.Errorf("peer origin status: %w", err)
-	}
-	if local, ok := p.apply.(interface{ SnapshotRepairRequired() bool }); ok && local.SnapshotRepairRequired() {
-		// A failed local replay may have no missing peer mutation to deliver.
-		// Do not wait forever on an idle Subscribe before noticing its fault.
-		err = connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("gapped: local Snapshot install requires verified repair"))
-	} else if own.needsSnapshot {
-		err = connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("gapped: peer has committed local-origin history beyond this replica's cursor"))
-	} else {
-		err = p.subscribe(ctx, cli, addr, cursor, 0, own.skip)
+	err, preparationErr := p.subscribeCommitted(ctx, cli, baseURL, addr, status.Msg)
+	if preparationErr != nil {
+		return preparationErr
 	}
 	if err == nil {
 		p.cfg.Metrics.OnPumpDisconnect(addr, "clean")
@@ -1577,7 +1562,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 						resume.origins[origin] = next
 					}
 				}
-				own, planErr := p.selfEchoResume(status.Msg, fresh)
+				own, planErr := p.selfEchoResume(status.Msg, p.selfResumeNext(fresh))
 				if planErr != nil {
 					return disconnect(fmt.Errorf("peer origin status after Snapshot: %w", planErr))
 				}
@@ -1607,6 +1592,52 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	return disconnect(err)
 }
 
+func (p *Pump) subscribeCommitted(ctx context.Context, cli graphv1connect.LanternReplicationServiceClient, baseURL, addr string, status *pb.PeerStatusResponse) (resultErr, preparationErr error) {
+	var transport *nativeResumeTransport
+	if p.cfg.PeerTransport != nil {
+		transport = p.cfg.PeerTransport.resume
+	}
+	resume, err := transport.capture(ctx, p.apply, status.GetNativeResume())
+	if err != nil {
+		return nil, fmt.Errorf("local counted Resume frontier: %w", err)
+	}
+	defer func() { preparationErr = errors.Join(preparationErr, resume.close()) }()
+	var cursor map[string]uint64
+	var next uint64
+	if resume != nil {
+		next, err = resume.next(ctx, p.cfg.NodeID)
+	} else {
+		cursor, _, err = committedResumeCursor(ctx, p.apply)
+		next = p.selfResumeNext(cursor)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("local Subscribe resume cursor: %w", err)
+	}
+	own, err := p.selfEchoResume(status, next)
+	if err != nil {
+		return nil, fmt.Errorf("peer origin status: %w", err)
+	}
+	if local, ok := p.apply.(interface{ SnapshotRepairRequired() bool }); ok && local.SnapshotRepairRequired() {
+		// A failed local replay may have no missing peer mutation to deliver.
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: local Snapshot install requires verified repair")), nil
+	}
+	if own.needsSnapshot {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: peer has committed local-origin history beyond this replica's cursor")), nil
+	}
+	if resume == nil {
+		return p.subscribe(ctx, cli, addr, cursor, 0, own.skip), nil
+	}
+	var exclude hlc.NodeID
+	if own.skip {
+		exclude = p.cfg.NodeID
+	}
+	stream, err := transport.open(ctx, baseURL, p.cfg.NamespaceFormat, snapshotAcceptsReceiptEnvelopes(p.installer), exclude, resume)
+	if err != nil {
+		return &peerSubscribeError{err}, nil
+	}
+	return p.applySubscribedMutations(ctx, addr, stream, own.skip, false), nil
+}
+
 // A failed local ApplyMutation may also return FailedPrecondition, but unlike
 // a peer-side stream fault it must still trigger local Snapshot repair.
 type peerSubscribeError struct{ err error }
@@ -1632,7 +1663,7 @@ func (p *Pump) checkOwnOriginAfterSnapshot(ctx context.Context, status *pb.PeerS
 	if seq == math.MaxUint64 {
 		return connect.NewError(connect.CodeResourceExhausted, errors.New("local Origin sequence exhausted"))
 	}
-	own, err := p.selfEchoResume(status, map[string]uint64{hex.EncodeToString(p.cfg.NodeID[:]): seq + 1})
+	own, err := p.selfEchoResume(status, seq+1)
 	if err != nil {
 		return err
 	}
@@ -1642,7 +1673,14 @@ func (p *Pump) checkOwnOriginAfterSnapshot(ctx context.Context, status *pb.PeerS
 	return nil
 }
 
-func (p *Pump) selfEchoResume(status *pb.PeerStatusResponse, cursor map[string]uint64) (selfEchoResumePlan, error) {
+func (p *Pump) selfResumeNext(cursor map[string]uint64) uint64 {
+	if cursor == nil {
+		return 0
+	}
+	return max(1, cursor[hex.EncodeToString(p.cfg.NodeID[:])])
+}
+
+func (p *Pump) selfEchoResume(status *pb.PeerStatusResponse, next uint64) (selfEchoResumePlan, error) {
 	var zero hlc.NodeID
 	if p.cfg.NodeID == zero || len(status.GetSelfOrigin()) != len(p.cfg.NodeID) {
 		return selfEchoResumePlan{}, nil
@@ -1651,12 +1689,8 @@ func (p *Pump) selfEchoResume(status *pb.PeerStatusResponse, cursor map[string]u
 		return selfEchoResumePlan{}, connect.NewError(connect.CodeFailedPrecondition,
 			errors.New("peer and local replica share a NodeID"))
 	}
-	if cursor == nil {
-		return selfEchoResumePlan{}, nil
-	}
-	next := cursor[hex.EncodeToString(p.cfg.NodeID[:])]
 	if next == 0 {
-		next = 1
+		return selfEchoResumePlan{}, nil
 	}
 	var remoteSeq uint64
 	found := false
@@ -1728,10 +1762,19 @@ func (p *Pump) subscribeWithTail(ctx context.Context, cli graphv1connect.Lantern
 	if err != nil {
 		return &peerSubscribeError{err}
 	}
-	defer func() { _ = stream.Close() }()
-	for stream.Receive() {
-		resp := stream.Msg()
-		mu := resp.GetMutation()
+	return p.applySubscribedMutations(ctx, addr, ordinaryMutationStream{stream}, skipSelf, tailToken != "")
+}
+
+func (p *Pump) applySubscribedMutations(ctx context.Context, addr string, stream mutationReceiveStream, skipSelf, reserved bool) error {
+	defer func() { _ = stream.close() }()
+	for {
+		mu, err := stream.receiveMutation()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return &peerSubscribeError{err}
+		}
 		if mu == nil {
 			continue
 		}
@@ -1748,7 +1791,7 @@ func (p *Pump) subscribeWithTail(ctx context.Context, cli graphv1connect.Lantern
 					fmt.Errorf("gapped: peer sent uncommitted local-origin seq %d; Snapshot repair required", mu.GetSeq()))
 			}
 			p.cfg.Metrics.OnPumpDropSelfEcho(addr)
-			if tailToken == "" && !skipSelf && hasLocalSeq &&
+			if !reserved && !skipSelf && hasLocalSeq &&
 				requiredSnapshotFormat(p.installer) == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
 				if safe, ok := p.apply.(selfEchoSkipProvider); ok && safe.CanSkipSelfEcho(p.cfg.NodeID) {
 					return errSelfEchoUpgrade
@@ -1762,10 +1805,6 @@ func (p *Pump) subscribeWithTail(ctx context.Context, cli graphv1connect.Lantern
 		p.cfg.Metrics.OnPumpApply(addr)
 		p.tracker.recordEvent(addr, mu.GetSeq(), time.Now())
 	}
-	if err := stream.Err(); err != nil && !errors.Is(err, io.EOF) {
-		return &peerSubscribeError{err}
-	}
-	return nil
 }
 
 // snapshot opens a Snapshot stream and delegates its complete receive/install
