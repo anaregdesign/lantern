@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -20,8 +21,10 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/lantern/server/service"
 )
 
@@ -489,5 +492,125 @@ func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) 
 			t.Fatalf("admitted final page (%v) failed: %v, %v", order, page, err)
 		}
 		waitReleased()
+	}
+}
+
+func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	t.Setenv("LANTERN_DATA_DIR", t.TempDir())
+	config, err := NewConfig(os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(searchEnabled bool) (*dataruntime.Executor, func()) {
+		t.Helper()
+		search := config.Search
+		search.Enabled = searchEnabled
+		runtime, closeRuntime, err := NewServingRuntime(config.Receipts, config.Cache, search, config.MutationLog, config.Replication, backup.Config{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(closeRuntime)
+		limits := query.DefaultLimits()
+		limits.Enabled = searchEnabled
+		return runtime.Executor().WithSearchLimits(limits), closeRuntime
+	}
+	seed, closeSeed := open(false)
+	owned := bytes.Repeat([]byte{0xfe}, 64<<10) // payload is binary, so keys own rank evidence
+	if _, err := seed.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: "huge:alpha", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0xff}, 400<<10)}},
+		{Key: "held:alpha", Value: &pb.Vertex_Bytes{Bytes: owned}},
+		{Key: "held:bravo", Value: &pb.Vertex_Bytes{Bytes: owned}},
+		{Key: "held:charlie", Value: &pb.Vertex_Bytes{Bytes: owned}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// Build the derived base from this closed graph so the targeted rank needs
+	// no incidental mutation-delta Vertex hydration during the test.
+	closeSeed()
+	executor, _ := open(true)
+	// Rebuilding a nonempty base is deliberately deferred until after reopen.
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		ready, err := executor.Public().SearchVertices(ctx, &pb.SearchVerticesRequest{Query: "huge", Prefix: "huge:", Limit: 1})
+		if err == nil {
+			if len(ready.GetHits()) != 1 || ready.GetHits()[0].GetKey() != "huge:alpha" {
+				t.Fatal("stored Search base did not discover the seeded key", ready)
+			}
+			break
+		}
+		if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("stored Search base did not become readable", err)
+		case <-tick.C:
+		}
+	}
+	admission := newPublicDataAdmission(16 << 10)
+	headroom := func(bytes uint64) {
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		admission.maxBytes = admission.decodeCharge + bytes
+	}
+	headroom(3 << 20)
+	handler := admission.handler(service.NewLanternServiceConnectHandler(executor))
+	finished := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { finished <- struct{}{} }()
+		handler.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON())
+	call := func(request *pb.SearchVerticesRequest) (*connect.Response[pb.SearchVerticesResponse], error) {
+		t.Helper()
+		response, err := client.SearchVertices(ctx, connect.NewRequest(request))
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("Search did not return its request reservation", ctx.Err())
+		}
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		if admission.active != 0 || admission.bytes != 0 {
+			t.Fatalf("Search returned with %d active requests and %d bytes", admission.active, admission.bytes)
+		}
+		return response, err
+	}
+	full := pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX
+	request := &pb.SearchVerticesRequest{Query: "huge", Prefix: "huge:", Limit: 1, Projection: full}
+	if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+		t.Fatalf("oversized stored result bypassed hydration admission: %t/%v", response != nil, err)
+	}
+	request.Projection = pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE
+	if response, err := call(request); err != nil || len(response.Msg.GetHits()) != 1 || response.Msg.GetHits()[0].GetKey() != "huge:alpha" || response.Msg.GetHits()[0].GetVertex() != nil {
+		t.Fatalf("key-only ranked projection changed: %t/%v", response != nil, err)
+	}
+	request = &pb.SearchVerticesRequest{Query: "held", Prefix: "held:", Limit: 1, Projection: full}
+	first, err := call(request)
+	if err != nil || len(first.Msg.GetHits()) != 1 || first.Msg.GetHits()[0].GetKey() != "held:alpha" || len(first.Msg.GetNextCursor()) == 0 {
+		t.Fatalf("initial ranked window not retained: %t/%v", first != nil, err)
+	}
+	request.Cursor = first.Msg.GetNextCursor()
+	if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "held:bravo", Value: &pb.Vertex_String_{String_: "new"}}}); err != nil {
+		t.Fatal(err)
+	}
+	headroom(32 << 10)
+	if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+		t.Fatalf("held cursor bypassed clone admission: %t/%v", response != nil, err)
+	}
+	headroom(3 << 20)
+	continued, err := call(request)
+	if err != nil || len(continued.Msg.GetHits()) != 1 || continued.Msg.GetHits()[0].GetKey() != "held:bravo" ||
+		!bytes.Equal(continued.Msg.GetHits()[0].GetVertex().GetBytes(), owned) || len(continued.Msg.GetNextCursor()) == 0 {
+		t.Fatalf("old cursor lost its exact held hit after refusal and replacement: %t/%v", continued != nil, err)
+	}
+	request.Cursor = continued.Msg.GetNextCursor()
+	final, err := call(request)
+	if err != nil || len(final.Msg.GetHits()) != 1 || final.Msg.GetHits()[0].GetKey() != "held:charlie" || len(final.Msg.GetNextCursor()) != 0 {
+		t.Fatalf("terminal cursor changed: %t/%v", final != nil, err)
 	}
 }

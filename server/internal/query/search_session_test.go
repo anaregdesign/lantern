@@ -57,19 +57,19 @@ func TestSearchSessionStore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, _, err := store.page(beforeFirstPage, hash, "config", 2); !errors.Is(err, errSearchCursorInvalid) {
+		if _, _, _, _, err := store.page(beforeFirstPage, hash, "config", 2, nil); !errors.Is(err, errSearchCursorInvalid) {
 			t.Fatalf("accepted a signed offset before the continuation: %v", err)
 		}
-		page, next, truncated, limited, err := store.page(cursor, hash, "config", 2)
+		page, next, truncated, limited, err := store.page(cursor, hash, "config", 2, nil)
 		if err != nil || len(page) != 2 || page[0].GetKey() != "c" || page[1].GetKey() != "d" || len(next) == 0 || !truncated || limited {
 			t.Fatalf("middle page = hits:%+v next:%d truncated:%t limited:%t err:%v", page, len(next), truncated, limited, err)
 		}
 		page[0].Key = "mutated"
-		tail, final, truncated, limited, err := store.page(next, hash, "config", 2)
+		tail, final, truncated, limited, err := store.page(next, hash, "config", 2, nil)
 		if err != nil || len(tail) != 1 || tail[0].GetKey() != "e" || len(final) != 0 || truncated || limited {
 			t.Fatalf("tail page = hits:%+v next:%d truncated:%t limited:%t err:%v", tail, len(final), truncated, limited, err)
 		}
-		replayed, _, _, _, replayErr := store.page(next, hash, "config", 2)
+		replayed, _, _, _, replayErr := store.page(next, hash, "config", 2, nil)
 		if replayErr != nil || len(replayed) != 1 || replayed[0].GetKey() != "e" {
 			t.Fatalf("tail replay = hits:%+v err:%v", replayed, replayErr)
 		}
@@ -87,14 +87,14 @@ func TestSearchSessionStore(t *testing.T) {
 		}
 		tampered := append([]byte(nil), cursor...)
 		tampered[len(tampered)/2] ^= 1
-		if _, _, _, _, err := store.page(tampered, hash, "config", 1); !errors.Is(err, errSearchCursorInvalid) {
+		if _, _, _, _, err := store.page(tampered, hash, "config", 1, nil); !errors.Is(err, errSearchCursorInvalid) {
 			t.Fatalf("tamper err = %v", err)
 		}
 		other := sha256.Sum256([]byte("other"))
-		if _, _, _, _, err := store.page(cursor, other, "config", 1); !errors.Is(err, errSearchCursorInvalid) {
+		if _, _, _, _, err := store.page(cursor, other, "config", 1, nil); !errors.Is(err, errSearchCursorInvalid) {
 			t.Fatalf("request mismatch err = %v", err)
 		}
-		if _, _, _, _, err := store.page(cursor, hash, "other-config", 1); !errors.Is(err, errSearchCursorInvalid) {
+		if _, _, _, _, err := store.page(cursor, hash, "other-config", 1, nil); !errors.Is(err, errSearchCursorInvalid) {
 			t.Fatalf("config mismatch err = %v", err)
 		}
 	})
@@ -110,7 +110,7 @@ func TestSearchSessionStore(t *testing.T) {
 		if _, admitted, err := store.create(secondHash, "config", hits(3), false, 1); err != nil || !admitted {
 			t.Fatal(err)
 		}
-		if _, _, _, _, err := store.page(first, firstHash, "config", 1); !errors.Is(err, errSearchCursorStale) {
+		if _, _, _, _, err := store.page(first, firstHash, "config", 1, nil); !errors.Is(err, errSearchCursorStale) {
 			t.Fatalf("evicted err = %v", err)
 		}
 		expiring, admitted, err := store.create(firstHash, "config", hits(3), false, 1)
@@ -118,11 +118,11 @@ func TestSearchSessionStore(t *testing.T) {
 			t.Fatal(err)
 		}
 		*now = now.Add(time.Minute - time.Nanosecond)
-		if _, _, _, _, err := store.page(expiring, firstHash, "config", 1); err != nil {
+		if _, _, _, _, err := store.page(expiring, firstHash, "config", 1, nil); err != nil {
 			t.Fatalf("cursor expired before nanosecond deadline: %v", err)
 		}
 		*now = now.Add(time.Nanosecond)
-		if _, _, _, _, err := store.page(expiring, firstHash, "config", 1); !errors.Is(err, errSearchCursorStale) {
+		if _, _, _, _, err := store.page(expiring, firstHash, "config", 1, nil); !errors.Is(err, errSearchCursorStale) {
 			t.Fatalf("expired err = %v", err)
 		}
 	})
@@ -148,15 +148,47 @@ func TestSearchSessionStore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, _, err := store.page(invalid, hash, "config", 1); !errors.Is(err, errSearchCursorInvalid) {
+		if _, _, _, _, err := store.page(invalid, hash, "config", 1, nil); !errors.Is(err, errSearchCursorInvalid) {
 			t.Fatalf("signed invalid position: %v", err)
 		}
 		create()
-		if _, _, _, _, err := store.page(first, hash, "config", 1); !errors.Is(err, errSearchCursorStale) {
+		if _, _, _, _, err := store.page(first, hash, "config", 1, nil); !errors.Is(err, errSearchCursorStale) {
 			t.Fatalf("invalid cursor changed eviction order: %v", err)
 		}
-		if _, _, _, _, err := store.page(second, hash, "config", 1); err != nil {
+		if _, _, _, _, err := store.page(second, hash, "config", 1, nil); err != nil {
 			t.Fatalf("second session should remain available: %v", err)
+		}
+	})
+
+	t.Run("RefusedPageDoesNotPromoteSession", func(t *testing.T) {
+		store, _ := newStore(2, 10, 1<<20)
+		hash := sha256.Sum256([]byte("request"))
+		create := func() []byte {
+			t.Helper()
+			cursor, admitted, err := store.create(hash, "config", hits(4), false, 1)
+			if err != nil || !admitted {
+				t.Fatalf("create: admitted=%t, err=%v", admitted, err)
+			}
+			return cursor
+		}
+		first, second := create(), create()
+		refused := errors.New("response credit exhausted")
+		reserve := func(bytes uint64) error {
+			if bytes <= uint64(SearchSessionHitBytes(hits(4)[1])) {
+				t.Fatal("page did not include clone scratch")
+			}
+			return refused
+		}
+		page, next, _, _, err := store.page(first, hash, "config", 1, reserve)
+		if err != refused || page != nil || next != nil {
+			t.Fatalf("refused page: hits=%v, cursor=%d, err=%v", page, len(next), err)
+		}
+		create()
+		if _, _, _, _, err := store.page(first, hash, "config", 1, nil); !errors.Is(err, errSearchCursorStale) {
+			t.Fatalf("refusal changed the stored session's eviction priority: %v", err)
+		}
+		if _, _, _, _, err := store.page(second, hash, "config", 1, nil); err != nil {
+			t.Fatalf("another session was evicted by the refused page: %v", err)
 		}
 	})
 
@@ -176,7 +208,7 @@ func TestSearchSessionStore(t *testing.T) {
 		store.workspace.pageCloneMu.Lock()
 		pageErr := make(chan error, 1)
 		go func() {
-			_, _, _, _, err := store.page(cursor, hash, "config", 1)
+			_, _, _, _, err := store.page(cursor, hash, "config", 1, nil)
 			pageErr <- err
 		}()
 		<-sampled
@@ -249,7 +281,7 @@ func TestSearchSessionStore(t *testing.T) {
 				t.Fatalf("limits (%d, %d): cursor:%d admitted:%t err:%v", tc.maxHits, tc.maxBytes, len(cursor), admitted, err)
 			}
 			if tc.admitted {
-				page, _, _, _, err := store.page(cursor, [32]byte{}, "config", 1)
+				page, _, _, _, err := store.page(cursor, [32]byte{}, "config", 1, nil)
 				if bytes := store.sessions.Stats().Bytes; err != nil || len(page) != 1 || page[0].Key != "b" || bytes != uint64(size) {
 					t.Fatalf("retained page = %v, bytes = %d, error = %v", page, bytes, err)
 				}
@@ -277,7 +309,7 @@ func TestConcurrentSearchPagesSurviveEviction(t *testing.T) {
 	raceEviction := make(chan struct{})
 	for i := range readers {
 		done.Go(func() {
-			page, next, truncated, limited, err := store.page(cursor, hash, "config", 2)
+			page, next, truncated, limited, err := store.page(cursor, hash, "config", 2, nil)
 			pages[i] = page
 			if err != nil || len(page) != 2 || len(next) == 0 || !truncated || !limited {
 				t.Errorf("admitted page: hits=%d next=%d flags=%t/%t err=%v", len(page), len(next), truncated, limited, err)
@@ -288,7 +320,7 @@ func TestConcurrentSearchPagesSurviveEviction(t *testing.T) {
 			page[0].Vertex.GetBytes()[0] = byte(10 + i)
 			ready.Done()
 			<-raceEviction
-			tail, next, truncated, limited, err := store.page(next, hash, "config", 2)
+			tail, next, truncated, limited, err := store.page(next, hash, "config", 2, nil)
 			switch {
 			case errors.Is(err, errSearchCursorStale):
 				if tail != nil || next != nil || truncated || limited {
@@ -312,7 +344,7 @@ func TestConcurrentSearchPagesSurviveEviction(t *testing.T) {
 			t.Fatalf("reader %d lost its own page after eviction: %v", i, page)
 		}
 	}
-	if _, _, _, _, err := store.page(cursor, hash, "config", 2); !errors.Is(err, errSearchCursorStale) {
+	if _, _, _, _, err := store.page(cursor, hash, "config", 2, nil); !errors.Is(err, errSearchCursorStale) {
 		t.Fatalf("old cursor after replacement: %v", err)
 	}
 }
@@ -345,7 +377,7 @@ func BenchmarkSearchPageWithEviction(b *testing.B) {
 			<-start
 			for i := worker; i < b.N; i += readers {
 				for {
-					hits, _, _, _, err := store.page(*current.Load(), hash, "config", 8)
+					hits, _, _, _, err := store.page(*current.Load(), hash, "config", 8, nil)
 					if errors.Is(err, errSearchCursorStale) {
 						continue
 					}
@@ -421,7 +453,7 @@ func TestSearchSessionPolicyRetirementSharesPublicationBudget(t *testing.T) {
 			t.Fatalf("retired in-flight publication published: %+v", result)
 		}
 		old.now = time.Now
-		if _, _, _, _, err := old.page(oldCursor, hash, "old", 1); !errors.Is(err, errSearchCursorStale) {
+		if _, _, _, _, err := old.page(oldCursor, hash, "old", 1, nil); !errors.Is(err, errSearchCursorStale) {
 			t.Fatalf("retired cursor = %v", err)
 		}
 		if _, admitted, err := next.create(hash, "next", hits, false, 1); err != nil || !admitted {

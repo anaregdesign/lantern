@@ -88,14 +88,21 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 		var next []byte
 		var truncated, limited bool
 		var pageErr error
+		var reserve rpcwire.ResponseMaterialization
+		if projection == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX {
+			reserve = rpcwire.ResponseMaterializationFrom(ctx)
+		}
 		if viewErr := reader.ReadPage(func() error {
-			hits, next, truncated, limited, pageErr = s.sessions.page(in.GetCursor(), requestHash, configFingerprint, int(limit))
+			hits, next, truncated, limited, pageErr = s.sessions.page(in.GetCursor(), requestHash, configFingerprint, int(limit), reserve)
 			return nil
 		}); viewErr != nil {
 			observation.Outcome, observation.Reason = "failed_precondition", "publication_gap"
 			return nil, viewErr
 		}
 		if pageErr != nil {
+			if failure := searchResponseAdmissionError(pageErr, &observation); failure != nil {
+				return nil, failure
+			}
 			switch {
 			case errors.Is(pageErr, errSearchCursorStale):
 				observation.Outcome, observation.Reason = "aborted", "cursor_stale"
@@ -169,6 +176,9 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 				err,
 			)
 		}
+		if failure := searchResponseAdmissionError(err, &observation); failure != nil {
+			return nil, failure
+		}
 		observation.Outcome, observation.Reason = "internal", "internal"
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -216,6 +226,24 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 		Truncated:           truncated,
 		ContinuationLimited: continuationLimited,
 	}, nil
+}
+
+// Preserve the transport budget's typed status rather than treating it as
+// cursor corruption or a backend Search failure.
+func searchResponseAdmissionError(err error, observation *Observation) error {
+	var status *connect.Error
+	if !errors.As(err, &status) {
+		return nil
+	}
+	switch status.Code() {
+	case connect.CodeResourceExhausted, connect.CodeUnavailable:
+		observation.Outcome, observation.Reason = status.Code().String(), "admission"
+	case connect.CodeCanceled, connect.CodeDeadlineExceeded:
+		observation.Outcome, observation.Reason = searchContextOutcome(err)
+	default:
+		return nil
+	}
+	return status
 }
 
 func normalizeSearchProjection(projection pb.SearchProjection) (pb.SearchProjection, error) {

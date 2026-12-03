@@ -21,6 +21,11 @@ type SearchObservation = query.Observation
 // SearchVertices delegates bounded execution and paging to query. The service
 // retains graph publication cuts, namespace handling and authorization scopes.
 func (s *Executor) SearchVertices(ctx context.Context, in *pb.SearchVerticesRequest) (*pb.SearchVerticesResponse, error) {
+	// The stored hydration and its detached continuation use the transport
+	// reservation. RAM Search keeps its own existing bounded path.
+	if rt := s.runtime; (rt == nil || rt.tarp == nil || rt.tarp.diskSearch == nil) && rpcwire.ResponseMaterializationFrom(ctx) != nil {
+		ctx = rpcwire.WithResponseMaterialization(ctx, nil)
+	}
 	record := func(observation query.Observation) {
 		s.metrics.OnSearchExecution(observation)
 		recordSearchSpan(ctx, observation)
