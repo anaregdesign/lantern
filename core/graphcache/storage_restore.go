@@ -57,6 +57,12 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 	return c.restoreGraphOnlyStorageForServing(ctx, rows, view, false)
 }
 
+// RestoreGraphOnlyStorageWithConnectedOmission opts the serving owner into
+// keeping certified permanent connected Vertex primaries on disk.
+func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
+	return c.restoreGraphOnlyStorageForServing(ctx, rows, view, true)
+}
+
 // This option belongs to the private GraphOnly startup restore. The
 // requested policy is retained separately from certification of any cut.
 func (c *GraphCache[S, T]) restoreGraphOnlyStorageForServing(

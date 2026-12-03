@@ -24,6 +24,12 @@ func RestoreGraphOnlyStorage(ctx context.Context, graph *graphcache.GraphCache[s
 	return restoreGraphStorage(ctx, graph, db, graph.RestoreGraphOnlyStorageForServing)
 }
 
+// RestoreNamespacedGraphOnlyStorage uses the certified sparse projection for
+// a node-owned GraphOnly store with namespaced durable Graph reads and writes.
+func RestoreNamespacedGraphOnlyStorage(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB) (TarpGraphStager, error) {
+	return restoreGraphStorage(ctx, graph, db, graph.RestoreGraphOnlyStorageWithConnectedOmission)
+}
+
 // RestoreReceiptStorage keeps small isolated Vertex descriptors on disk
 // while retaining cold descriptors for large payloads and Edge endpoints.
 func RestoreReceiptStorage(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB) (TarpGraphStager, error) {
