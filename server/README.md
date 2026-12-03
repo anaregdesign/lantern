@@ -170,19 +170,29 @@ headers and other standard options remain owned by the OpenTelemetry SDK.
 
 ## Tarp storage budgets
 
-Each node opens its authoritative graph database and, when Search is enabled,
-a separate derived index database. Both use Tarp's default B+tree and value
-cache budgets, segment target, reusable file handles and BatchGet concurrency.
-With Tarp v0.17.0 each handle has a 128 MiB B+tree budget, a 128 MiB value
-cache budget, a 256 MiB segment target, up to 256 reusable handles and 16
-concurrent BatchGet reads. Allow for both handles and additional Go heap,
-replication and filesystem memory when sizing a node. These budgets grow
-with the workload. [Tarp storage limits](https://github.com/anaregdesign/tarp/blob/v0.17.0/README.md#limits)
+Each node opens its authoritative Graph database and, when Search is enabled,
+a separate derived Search database. Both use Tarp's 128 MiB B+tree budget
+and 128 MiB value-cache budget per handle when the following startup settings
+are unset or zero.
 
-The graph allows 33 MiB records for a 32 MiB relay frame with framing, and
-Search allows 4 MiB records and indexed reopen for its rebuildable data.
-Graph backup and restore use the graph record limit. Generation installation
-retains its own bounded staging chunks.
+| Store | B+tree workspace setting | Logical value-cache setting | Minimum positive value-cache setting |
+| --- | --- | --- | ---: |
+| Graph | `LANTERN_GRAPH_TARP_BTREE_MEMORY_BUDGET_BYTES` | `LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES` | 33 MiB + 80 bytes |
+| Search | `LANTERN_SEARCH_TARP_BTREE_MEMORY_BUDGET_BYTES` | `LANTERN_SEARCH_TARP_VALUE_CACHE_BUDGET_BYTES` | 4 MiB + 80 bytes |
+
+The minimum positive B+tree workspace is 1 MiB per handle. The value-cache
+minimums preserve admission for a maximum-size record, including Tarp's
+separate key/value cache charge. Graph allows 33 MiB records to hold a 32 MiB
+relay frame with framing and verifies its store with a Full open. Search
+allows 4 MiB records and uses Indexed reopen for rebuildable data. Use the
+Graph settings with serving, `restore-graph-store`, and `compact-graph-store`.
+Generation installation retains its own bounded staging chunks.
+
+Each handle also uses Tarp's default 256 MiB segment target, up to 256
+reusable DATA file handles, and 16 concurrent BatchGet reads. Budget both
+handles together and allow memory for Go heap overhead, concurrent work,
+replication, and filesystem cache. The settings above control logical cache
+charges and B+tree workspace. [Tarp storage options](https://github.com/anaregdesign/tarp/blob/v0.17.0/README.md#options)
 
 ## Environment variables
 

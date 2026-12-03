@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -52,7 +53,16 @@ func (db *DB) Backup(ctx context.Context, destination string, bind func(generati
 // Restore copies and verifies an immutable native image to a new directory.
 // Call OpenExisting and verify the application cut before selecting the image.
 func Restore(ctx context.Context, source, destination string) error {
-	return tarp.Restore(ctx, tarp.RestoreRequest{Source: source, Destination: destination, Limits: storageOptions().RestoreLimits()})
+	return RestoreWithBudgets(ctx, source, destination, tarpstorage.Budgets{})
+}
+
+// RestoreWithBudgets verifies a private image against the destination Graph budgets before installation.
+func RestoreWithBudgets(ctx context.Context, source, destination string, budgets tarpstorage.Budgets) error {
+	options, err := budgets.GraphOptions()
+	if err != nil {
+		return err
+	}
+	return tarp.Restore(ctx, tarp.RestoreRequest{Source: source, Destination: destination, Limits: options.RestoreLimits()})
 }
 
 // StateDigest binds graph rows, persisted projections, causal metadata and

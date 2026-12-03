@@ -31,13 +31,13 @@ func TestCompactGraphStoreRequiresExistingNode(t *testing.T) {
 		t.Fatalf("server help %q, %v", help.String(), err)
 	}
 	help.Reset()
-	if err := compactGraphStore(ctx, []string{"--help"}, &help); err != nil || !strings.Contains(help.String(), "--target DIRECTORY") || !strings.Contains(help.String(), "stopped Lantern node") {
+	if err := compactGraphStore(ctx, []string{"--help"}, &help, nil); err != nil || !strings.Contains(help.String(), "--target DIRECTORY") || !strings.Contains(help.String(), "stopped Lantern node") {
 		t.Fatalf("command help %q, %v", help.String(), err)
 	}
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "missing")
 	for _, args := range [][]string{nil, {"--target", missing}, {"--target", dir, "extra"}} {
-		if err := compactGraphStore(ctx, args, io.Discard); err == nil {
+		if err := compactGraphStore(ctx, args, io.Discard, nil); err == nil {
 			t.Fatalf("unexpected success for %q", args)
 		}
 	}
@@ -47,7 +47,7 @@ func TestCompactGraphStoreRequiresExistingNode(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "unrelated"), []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := compactGraphStore(ctx, []string{"--target", dir}, io.Discard); err == nil {
+	if err := compactGraphStore(ctx, []string{"--target", dir}, io.Discard, nil); err == nil {
 		t.Fatal("accepted an unrelated directory")
 	}
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 || files[0].Name() != "unrelated" {
@@ -65,7 +65,7 @@ func TestCompactGraphStoreRequiresExistingNode(t *testing.T) {
 	if err := raw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := compactGraphStore(ctx, []string{"--target", rawDir}, io.Discard); !errors.Is(err, graphstore.ErrInvalidManifest) {
+	if err := compactGraphStore(ctx, []string{"--target", rawDir}, io.Discard, nil); !errors.Is(err, graphstore.ErrInvalidManifest) {
 		t.Fatalf("foreign Tarp database refusal: %v", err)
 	}
 	raw, err = tarp.OpenExisting(ctx, rawDir, tarp.Options{})
@@ -113,7 +113,7 @@ func TestCompactGraphStorePreservesReceiptOnRestart(t *testing.T) {
 	rt, svc := open(true)
 	args := []string{"--target", cfg.Path}
 	var out strings.Builder
-	if err := compactGraphStore(ctx, args, &out); !errors.Is(err, tarp.ErrLocked) || out.Len() != 0 {
+	if err := compactGraphStore(ctx, args, &out, nil); !errors.Is(err, tarp.ErrLocked) || out.Len() != 0 {
 		t.Fatalf("running node: %q, %v", out.String(), err)
 	}
 	capability, err := svc.Public().GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
@@ -145,7 +145,7 @@ func TestCompactGraphStorePreservesReceiptOnRestart(t *testing.T) {
 	if cut.ReceiptCount != 1 || cut.LocalSeq != 1 || cut.ReceiptEpoch != cfg.Receipt.Epoch {
 		t.Fatalf("unexpected original cut %+v", cut)
 	}
-	if err := compactGraphStore(ctx, args, &out); err != nil {
+	if err := compactGraphStore(ctx, args, &out, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), fmt.Sprintf("Node %x, unlinked ", cfg.NodeID)) {
@@ -166,5 +166,14 @@ func TestCompactGraphStorePreservesReceiptOnRestart(t *testing.T) {
 	retried, err := svc.Public().PutVertex(ctx, put)
 	if err != nil || !proto.Equal(first, retried) || svc.LocalSeq(cfg.NodeID) != 1 || rt.ReceiptStats().Entries != 1 {
 		t.Fatalf("retried Put %v, origin %d, receipts %d, error %v", retried, svc.LocalSeq(cfg.NodeID), rt.ReceiptStats().Entries, err)
+	}
+}
+
+func TestCompactGraphStoreRejectsInvalidTarpBudget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "uninitialized")
+	err := compactGraphStore(t.Context(), []string{"--target", path}, io.Discard,
+		[]string{"LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES=1024"})
+	if !errors.Is(err, tarp.ErrInvalidOptions) {
+		t.Fatalf("compact-graph-store ignored invalid Graph budget: %v", err)
 	}
 }

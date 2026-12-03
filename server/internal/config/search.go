@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/search"
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
 )
 
@@ -72,6 +73,7 @@ type SearchConfig struct {
 	MaxSessionHits      int
 	MaxSessionBytes     int64
 	AnalysisLimits      search.SearchAnalysisLimits
+	TarpBudgets         tarpstorage.Budgets
 }
 
 func loadSearch(reader *envconfig.Reader) SearchConfig {
@@ -94,6 +96,10 @@ func loadSearch(reader *envconfig.Reader) SearchConfig {
 		MaxSessions:         envconfig.SearchMaxSessions.Read(reader),
 		MaxSessionHits:      envconfig.SearchMaxSessionHits.Read(reader),
 		MaxSessionBytes:     int64(envconfig.SearchMaxSessionBytes.Read(reader)),
+		TarpBudgets: tarpstorage.Budgets{
+			BTreeMemoryBytes: int64(envconfig.SearchTarpBTreeBudget.Read(reader)),
+			ValueCacheBytes:  int64(envconfig.SearchTarpValueBudget.Read(reader)),
+		},
 		AnalysisLimits: search.SearchAnalysisLimits{
 			MaxDocumentBytes:     envconfig.SearchMaxDocumentBytes.Read(reader),
 			MaxDocumentTokens:    envconfig.SearchMaxDocumentTokens.Read(reader),

@@ -11,7 +11,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
-func compactGraphStore(ctx context.Context, args []string, out io.Writer) error {
+func compactGraphStore(ctx context.Context, args []string, out io.Writer, environment []string) error {
 	flags := flag.NewFlagSet("compact-graph-store", flag.ContinueOnError)
 	flags.SetOutput(out)
 	target := flags.String("target", "", "existing data directory of a stopped Lantern node")
@@ -29,7 +29,11 @@ func compactGraphStore(ctx context.Context, args []string, out io.Writer) error 
 	if flags.NArg() != 0 || *target == "" {
 		return errors.New("compact-graph-store requires --target DIRECTORY")
 	}
-	db, err := graphstore.OpenExisting(ctx, *target, hlc.NodeID{})
+	budgets, err := graphCommandBudgets(environment)
+	if err != nil {
+		return err
+	}
+	db, err := graphstore.OpenExistingWithBudgets(ctx, *target, hlc.NodeID{}, budgets)
 	if err != nil {
 		return err
 	}

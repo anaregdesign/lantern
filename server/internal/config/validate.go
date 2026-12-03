@@ -23,6 +23,12 @@ func (c Config) Validate() error {
 	if c.Cache.GCEdgeBudget < 0 {
 		return fmt.Errorf("LANTERN_GC_EDGE_BUDGET must be zero (full sweep) or positive")
 	}
+	if _, err := c.Cache.TarpBudgets.GraphOptions(); err != nil {
+		return fmt.Errorf("%s / %s: %w", envconfig.GraphTarpBTreeBudget.Key(), envconfig.GraphTarpValueBudget.Key(), err)
+	}
+	if _, err := c.Search.TarpBudgets.SearchOptions(); err != nil {
+		return fmt.Errorf("%s / %s: %w", envconfig.SearchTarpBTreeBudget.Key(), envconfig.SearchTarpValueBudget.Key(), err)
+	}
 	return validateSearchConfig(c.Search)
 }
 

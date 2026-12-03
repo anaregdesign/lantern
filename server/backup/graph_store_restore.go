@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/privatefile"
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
@@ -21,6 +22,11 @@ import (
 // is authoritative and its manifest is validated when the runtime opens it.
 // A missing or damaged newest recovery point never triggers a silent rollback.
 func RestoreGraphStoreOnStartup(ctx context.Context, target string, expected hlc.NodeID, cfg Config) error {
+	return RestoreGraphStoreOnStartupWithBudgets(ctx, target, expected, cfg, tarpstorage.Budgets{})
+}
+
+// RestoreGraphStoreOnStartupWithBudgets uses the budgets of the target serving Graph store.
+func RestoreGraphStoreOnStartupWithBudgets(ctx context.Context, target string, expected hlc.NodeID, cfg Config, budgets tarpstorage.Budgets) error {
 	if !cfg.RestoreOnStart {
 		return nil
 	}
@@ -45,22 +51,27 @@ func RestoreGraphStoreOnStartup(ctx context.Context, target string, expected hlc
 		}
 		return nil
 	}
-	return restoreGraphPoint(ctx, filepath.Join(cfg.Dir, points[0].name), target, cfg.InstanceID, points[0].id, cfg.NamespaceFormat, expected, [32]byte{})
+	return restoreGraphPoint(ctx, filepath.Join(cfg.Dir, points[0].name), target, cfg.InstanceID, points[0].id, cfg.NamespaceFormat, expected, [32]byte{}, budgets)
 }
 
 // RestoreGraphStore restores an explicitly chosen private point into a new
 // directory. expectedCut is the SHA-256 of the cut independently retained by
 // the operator. Use server startup discovery to select the current catalog tip.
 func RestoreGraphStore(ctx context.Context, source, target, instance string, expected hlc.NodeID, expectedCut [32]byte) error {
+	return RestoreGraphStoreWithBudgets(ctx, source, target, instance, expected, expectedCut, tarpstorage.Budgets{})
+}
+
+// RestoreGraphStoreWithBudgets uses the destination settings for restore and verification.
+func RestoreGraphStoreWithBudgets(ctx context.Context, source, target, instance string, expected hlc.NodeID, expectedCut [32]byte, budgets tarpstorage.Budgets) error {
 	idText, ok := strings.CutPrefix(filepath.Base(filepath.Clean(source)), graphPointPrefix(instance))
 	id, valid := parseGraphPointID(idText)
 	if !ok || !valid || instance == "" || expectedCut == ([32]byte{}) {
 		return errors.New("backup: expected a canonical point, instance and independent cut digest")
 	}
-	return restoreGraphPoint(ctx, source, target, instance, id, keyspace.Version, expected, expectedCut)
+	return restoreGraphPoint(ctx, source, target, instance, id, keyspace.Version, expected, expectedCut, budgets)
 }
 
-func restoreGraphPoint(ctx context.Context, source, target, instance string, id uint64, namespace string, expected hlc.NodeID, expectedCut [32]byte) error {
+func restoreGraphPoint(ctx context.Context, source, target, instance string, id uint64, namespace string, expected hlc.NodeID, expectedCut [32]byte, budgets tarpstorage.Budgets) error {
 	if _, err := os.Lstat(target); err == nil {
 		return fmt.Errorf("backup: %s: %w", target, fs.ErrExist)
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -86,10 +97,10 @@ func restoreGraphPoint(ctx context.Context, source, target, instance string, id 
 	}
 	defer os.RemoveAll(stage)
 	restored := filepath.Join(stage, nativeImage)
-	if err := graphstore.Restore(ctx, filepath.Join(source, nativeImage), restored); err != nil {
+	if err := graphstore.RestoreWithBudgets(ctx, filepath.Join(source, nativeImage), restored, budgets); err != nil {
 		return err
 	}
-	db, err := graphstore.OpenExisting(ctx, restored, cut.Application.NodeID)
+	db, err := graphstore.OpenExistingWithBudgets(ctx, restored, cut.Application.NodeID, budgets)
 	if err != nil {
 		return err
 	}
