@@ -605,6 +605,52 @@ func TestReceiptSnapshotInstallerRetiredCursorChecksCatalogBudget(t *testing.T) 
 	}
 }
 
+func TestReceiptSnapshotInstallerRejectsRelationshipConflictsBeforeHandoff(t *testing.T) {
+	for _, name := range []string{"active", "retired"} {
+		t.Run(name, func(t *testing.T) {
+			frames, _ := receiptSnapshotCollectorFixtureWithRetired(t)
+			metadata := frames[0].GetHeader().GetReceiptMetadata()
+			footer := frames[len(frames)-1].GetFooter()
+			index := 1
+			retention := metadata.GetRetiredPolicies()[0].GetRetentionMs()
+			want := mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+			if name == "active" {
+				index += int(footer.GetRetiredReceiptCount())
+				retention = metadata.GetActivePolicy().GetRetentionMs()
+				footer.ActiveReceiptCount++
+				want = mutationreceipt.ErrInvalidSnapshot
+			} else {
+				footer.RetiredReceiptCount++
+			}
+			duplicate := proto.CloneOf(frames[index])
+			row := duplicate.GetReceipt()
+			id, err := mutationreceipt.DecodeID(row.GetOperationId())
+			if err != nil {
+				t.Fatal(err)
+			}
+			laterID, err := mutationreceipt.NewID(snapshotCollectorReceiptEpoch(id),
+				time.UnixMilli(int64(row.GetDeadlineUnixMs()-retention)), [24]byte{0xff})
+			if err != nil {
+				t.Fatal(err)
+			}
+			row.OperationId = laterID.Bytes()
+			frames = slices.Insert(frames, index+1, duplicate)
+			installer, _ := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
+			installer.target = receiptInstallTargetFunc(func(context.Context, dataruntime.ReceiptWholeStateCapture) error {
+				t.Fatal("conflicting receipt relationships reached the install target")
+				return nil
+			})
+			result, err := installer.Install(t.Context(), &receiptSnapshotTestStream{frames: frames, current: -1})
+			if result.Header != nil || !errors.Is(err, want) {
+				t.Fatalf("conflicting receipt relationships = %+v/%v", result, err)
+			}
+			if paths, err := filepath.Glob(filepath.Join(installer.collector.config.TempDir, ".lantern-*.stream")); err != nil || len(paths) != 0 {
+				t.Fatalf("rejected Snapshot left receipt spools: %v/%v", paths, err)
+			}
+		})
+	}
+}
+
 func TestReceiptSnapshotInstallerActiveCursorRebasesPristineClock(t *testing.T) {
 	frames, _ := receiptSnapshotCollectorFixtureWithRetired(t)
 	policy := receiptSnapshotPolicyFromHeader(t, frames[0].GetHeader())

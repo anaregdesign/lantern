@@ -271,6 +271,24 @@ type snapshotGroupPosition struct {
 	index uint32
 }
 
+// SnapshotRelationship is the identity-only proof of an active or retired
+// receipt's group position and optional contribution binding.
+type SnapshotRelationship struct {
+	Epoch      Epoch
+	Group      GroupID
+	Index      uint32
+	Count      uint32
+	ContribID  ContribID
+	HasContrib bool
+}
+
+func snapshotRelationship(epoch Epoch, receipt Receipt) SnapshotRelationship {
+	return SnapshotRelationship{
+		Epoch: epoch, Group: receipt.Group, Index: receipt.Index, Count: receipt.Count,
+		ContribID: receipt.ContribID, HasContrib: receipt.HasContrib,
+	}
+}
+
 type snapshotRelationships struct {
 	groupCounts   map[GroupID]uint32
 	positions     map[snapshotGroupPosition]struct{}
