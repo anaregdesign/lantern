@@ -82,6 +82,7 @@ func Render(specs []envconfig.Spec) (string, error) {
 	b.WriteString("of capacity for input buffers, decoding, response encoding and compression.\n")
 	b.WriteString("Public API and browser \x60WatchChanges\x60 streams borrow bytes from the same pool\n")
 	b.WriteString("for request decoding and frame encoding without taking a Data request slot.\n")
+	b.WriteString("VALUE streams also reserve before fetching each stored Vertex attachment.\n")
 	b.WriteString("Their existing 28-second limit also bounds stalled native reads and writes.\n")
 	b.WriteString("Stored \x60GetVertex\x60, \x60GetVertices\x60 and \x60ScanVertices\x60 also reserve from this pool before\n")
 	b.WriteString("fetching Vertex attachments. Point reads also reserve before making\n")

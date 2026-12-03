@@ -82,6 +82,7 @@ func (a *publicDataAdmission) watchChangesHandler(svc graphv1connect.LanternChan
 			return
 		}
 		defer request.release()
+		req = req.WithContext(rpcwire.WithResponseMaterialization(req.Context(), request.reserveMaterialization))
 		// The request owns the fresh Connect buffer pools. Its Send interceptor
 		// reserves actual uncompressed encoding before the existing codecs run.
 		owned := make([]connect.HandlerOption, 0, len(options)+1)

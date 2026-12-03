@@ -1,11 +1,13 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -213,6 +215,52 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 	admission.mu.Unlock()
 	watch("accepted", 0)
 	waitReturn("accepted")
+
+	valueWatch := func(name string, cursor []byte) *connect.ServerStreamForClient[pb.WatchChangesResponse] {
+		t.Helper()
+		start := connect.NewRequest(&pb.WatchChangesRequest{
+			Prefix: "value:", Bootstrap: cursor == nil, Cursor: cursor, Projection: pb.ChangeProjection_CHANGE_PROJECTION_VALUE,
+		})
+		start.Header().Set("Test-Request", name)
+		stream, err := browser.WatchChanges(ctx, start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		return stream
+	}
+	limited := valueWatch("value refused", nil)
+	if !limited.Receive() || !limited.Msg().GetBootstrap() || len(limited.Msg().GetCursor()) == 0 {
+		t.Fatal("VALUE bootstrap did not reach the normal stream", limited.Err())
+	}
+	checkpoint := bytes.Clone(limited.Msg().GetCursor())
+	payload := bytes.Repeat([]byte{7}, 512<<10)
+	if _, err := data.Executor().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "data:value:one", Value: &pb.Vertex_Bytes{Bytes: payload}}}); err != nil {
+		t.Fatal(err)
+	}
+	for limited.Receive() {
+		if len(limited.Msg().GetInvalidations()) != 0 {
+			t.Fatal("refused attachment reached the stream")
+		}
+	}
+	if err := limited.Err(); connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+		t.Fatalf("attachment was not refused before encoding: %v", err)
+	}
+	waitReturn("value refused")
+	admission.mu.Lock()
+	admission.maxBytes = publicDataPoolBytes
+	admission.mu.Unlock()
+	resumed := valueWatch("value resumed", checkpoint)
+	for resumed.Receive() && len(resumed.Msg().GetInvalidations()) == 0 {
+	}
+	frame := resumed.Msg()
+	if items := frame.GetInvalidations(); resumed.Err() != nil || len(items) != 1 || items[0].GetVertexKey() != "value:one" ||
+		!bytes.Equal(items[0].GetVertex().GetBytes(), payload) || len(frame.GetCursor()) == 0 {
+		t.Fatal("resumed stream lost exact value or progress", resumed.Err())
+	}
+	_ = resumed.Close()
+	waitReturn("value resumed")
+
 	admission.mu.Lock()
 	defer admission.mu.Unlock()
 	if admission.active != 0 || admission.bytes != 0 {

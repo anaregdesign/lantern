@@ -35,7 +35,7 @@ func newChangeProjection(svc *Executor, req *pb.WatchChangesRequest, access *sec
 	return p
 }
 
-func (p *changeProjection) vertex(ctx context.Context, physical string) (*pb.ChangeInvalidation, error) {
+func (p *changeProjection) vertex(ctx context.Context, physical string, charge func(int) error) (*pb.ChangeInvalidation, error) {
 	logical, allowed := changeLogicalKey(physical, p.prefix, p.vertices)
 	if !allowed {
 		return nil, nil
@@ -50,9 +50,19 @@ func (p *changeProjection) vertex(ctx context.Context, physical string) (*pb.Cha
 			if read.cut == nil {
 				vertex, found = p.svc.cache.GetVertex(physical)
 			} else {
-				var err error
-				vertex, found, err = read.rows.VertexAt(read.cut.Rows(), physical, read.now)
+				var err, refused error
+				var beforeRead func(int) error
+				if charge != nil {
+					beforeRead = func(bytes int) error {
+						refused = charge(bytes)
+						return refused
+					}
+				}
+				vertex, found, err = read.rows.VertexAtWithReadCharge(read.cut.Rows(), physical, read.now, beforeRead)
 				if err != nil {
+					if refused != nil && errors.Is(err, refused) {
+						return refused
+					}
 					return graphReadError(err)
 				}
 			}
@@ -130,8 +140,19 @@ func changeFrameError() error {
 // error after earlier frames has no cursor: replay may duplicate invalidations.
 func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, advance func(bool) ([]byte, error), send func(*pb.WatchChangesResponse) error) error {
 	var pending *pb.WatchChangesResponse
-	var sendErr error
+	var sendErr, materializationErr error
 	frameSize := 0
+	var charge func(int) error
+	if reserve := rpcwire.ResponseMaterializationFrom(ctx); p.value && reserve != nil {
+		charge = func(n int) error {
+			// A new attachment can overlap the currently pending frame. The
+			// renderer drops that frame after sending, so each lookup only
+			// borrows space for the frame it can still retain.
+			retained := vertexRetainedFactor*uint64(frameSize) + vertexPositionBytes*uint64(len(pending.GetInvalidations()))
+			materializationErr = reserve(retained + vertexPositionBytes + vertexFetchFactor*uint64(n))
+			return materializationErr
+		}
+	}
 	add := func(item *pb.ChangeInvalidation) error {
 		if item == nil {
 			return nil
@@ -160,7 +181,7 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 		}
 		chunk := frame.GetIdentityChunk()
 		for _, key := range chunk.GetVertexKeys() {
-			item, err := p.vertex(ctx, key)
+			item, err := p.vertex(ctx, key, charge)
 			if err != nil {
 				return err
 			}
@@ -187,6 +208,9 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return rpcwire.ContextError(ctxErr)
+		}
+		if materializationErr != nil && errors.Is(err, materializationErr) {
+			return materializationErr
 		}
 		return changeGapError()
 	}
