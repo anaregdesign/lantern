@@ -114,9 +114,9 @@ func (c *GraphCache[S, T]) TryOwnedPrefixDelete(
 	return c.tryOwnedPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight, vertexOmissionIsolated)
 }
 
-// TryGraphOnlyPrefixDelete can acquire permanent connected preimages under
-// the serving publication gate. The publisher excludes pending writes that
-// change the selection or incidence. The original exact owner handles retry.
+// TryGraphOnlyPrefixDelete can acquire connected preimages under the serving
+// publication gate. The publisher excludes pending writes that change the
+// selection or incidence. The original exact owner handles retry.
 func (c *GraphCache[S, T]) TryGraphOnlyPrefixDelete(
 	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error,
 ) ([]S, *StoredVertexAbsence[S, T], bool, error) {
@@ -177,7 +177,8 @@ func (c *GraphCache[S, T]) tryOwnedPrefixDelete(
 }
 
 func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, prefix string, limit uint32, now time.Time, causal *hlc.Timestamp, preflight func([]S) error, omission vertexOmissionScope) (_ storedPrefixDeletePlan[S], _ *StoredVertexAbsence[S, T], err error) {
-	if omission == vertexOmissionReceiptTopology {
+	settledGraphOnly := !c.storage.receiptVertexHeaders && c.usesSettledUnprojectedEdgeHeadersLocked()
+	if omission == vertexOmissionReceiptTopology || settledGraphOnly {
 		incidence := &c.storage.pendingProtectedIncidence
 		incidence.mu.RLock()
 		defer incidence.mu.RUnlock()
@@ -238,7 +239,8 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 			return graphstore.ErrInvalidRow
 		}
 		if i, absent := omitted[key]; absent {
-			if omission == vertexOmissionReceiptTopology {
+			switch {
+			case omission == vertexOmissionReceiptTopology:
 				// Durable-only Edges can have no dictionary entry. Prove the
 				// actual incidence and keep the header/degree for the writer.
 				checked, err := c.readReceiptTopologyVertexPreimageLocked(ctx, view, key, before, true)
@@ -246,7 +248,22 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 					return err
 				}
 				plan.checkedOmissions[key] = checked
-			} else if !c.canOmitVertexDescriptorLocked(key, before.meta.Expiration, c.storage.omitsFiniteIsolatedVertices) {
+			case settledGraphOnly && !before.meta.Expiration.IsZero():
+				// The active topology has no dictionary witness for isolation.
+				// The absence owner already checked the primary on this pin.
+				degree, err := c.settledFiniteVertexWriterDegreeLocked(ctx, view, key)
+				if err != nil {
+					return err
+				}
+				if degree != (graphstore.TopologyDegree{}) {
+					if omission != vertexOmissionPermanentConnected {
+						return ErrStoredVertexPutPreimage
+					}
+					if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
+						return err
+					}
+				}
+			case !c.canOmitVertexDescriptorLocked(key, before.meta.Expiration, c.storage.omitsFiniteIsolatedVertices):
 				if !c.isGraphOnlyPermanentConnectedVertexLocked(key, before.meta.Expiration) {
 					return graphstore.ErrInvalidRow
 				}

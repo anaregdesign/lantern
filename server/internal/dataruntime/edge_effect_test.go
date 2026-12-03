@@ -4823,54 +4823,11 @@ func TestGraphOnlyRejectedFloorFreeDeletePreservesDurableAddEndpoints(t *testing
 func TestGraphOnlyPeerVertexPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
-	if !runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
-		t.Fatal("fixture did not elect settled topology")
-	}
 	const physicalKey = "data:finite"
 	deadline := timestamppb.New(time.Now().Add(time.Hour))
 	original := ownedBarrierTestVertex("finite", "original")
 	original.Expiration = deadline
-	if _, err := executor.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{original}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := executor.Public().PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{{Tail: "head", Head: "head", Weight: 1}}}); err != nil {
-		t.Fatal(err)
-	}
-	anchor := graphstore.EdgeKey[string]{Tail: "data:head", Head: "data:head"}
-	edge := graphstore.EdgeKey[string]{Tail: physicalKey, Head: "data:head"}
-	at := runtime.clock.Now().WallNs
-	protectedAdd := func(key graphstore.EdgeKey[string], id graphcache.ContribID, origin hlc.NodeID, stamp int64) *pb.Mutation {
-		return &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(stamp, origin), NamespaceFormat: keyspace.Version,
-			Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
-				Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 3}, ContribId: id[:],
-			}}},
-		}
-	}
-	id := graphcache.ContribID{4}
-	first := protectedAdd(anchor, graphcache.ContribID{3}, hlc.NodeID{0xa1}, at)
-	second := protectedAdd(edge, id, hlc.NodeID{0xa2}, at+1)
-	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject protected Add WAL")}
-	for i, op := range []*pb.Mutation{first, second} {
-		want := []graphcache.EdgeAddOutcome{{Accepted: true, Effective: float32(4 - i)}}
-		restore := rejectStoredAddStage(t, runtime, want, refusal)
-		err := executor.ApplyMutation(ctx, op)
-		restore()
-		origin := hlcFromProto(op.GetHlc()).NodeID
-		pending := executor.pendingMutations[origin][1]
-		if !errors.Is(err, refusal) || pending == nil || !pending.applied || requireCommittedOriginSequence(t, executor, origin) != 0 {
-			t.Fatalf("protected original %d did not remain accepted and unpublished: %v", i, err)
-		}
-	}
-	for _, op := range []*pb.Mutation{first, second} {
-		if err := executor.ApplyMutation(ctx, op); err != nil {
-			t.Fatalf("repair protected Add: %v", err)
-		}
-	}
-	for _, vertex := range runtime.graph.SnapshotVertices() {
-		if vertex.Key == physicalKey {
-			t.Fatal("repair promoted the finite endpoint descriptor")
-		}
-	}
+	edge, sourceID, sourceStamp := repairProtectedAddsConnectingFiniteTestVertex(t, runtime, executor, original)
 	rows, err := graphstorage.Rows()
 	if err != nil {
 		t.Fatal(err)
@@ -4898,8 +4855,8 @@ func TestGraphOnlyPeerVertexPutAfterProtectedFiniteEndpointRepair(t *testing.T) 
 			if err != nil || !found || vertex.Value.GetString_() != want || vertex.HLC != stamp || !vertex.Expiration.Equal(deadline.AsTime()) {
 				t.Fatalf("selected finite endpoint = %+v/%t/%v", vertex, found, err)
 			}
-			source, found, err := rows.GetSource(view.Snapshot, view.Generation, edge, graphstore.SourceID{ContribID: id})
-			if err != nil || !found || !source.Equal(graphstore.Source{Weight: 3, HLC: hlcFromProto(second.GetHlc())}) {
+			source, found, err := rows.GetSource(view.Snapshot, view.Generation, edge, sourceID)
+			if err != nil || !found || !source.Equal(graphstore.Source{Weight: 3, HLC: sourceStamp}) {
 				t.Fatalf("selected original protected Source = %+v/%t/%v", source, found, err)
 			}
 			return nil
@@ -4911,7 +4868,7 @@ func TestGraphOnlyPeerVertexPutAfterProtectedFiniteEndpointRepair(t *testing.T) 
 		value, want string
 		wall        int64
 		origin      hlc.NodeID
-	}{{"late", "original", before.HLC.WallNs - 1, hlc.NodeID{0xa3}}, {"new", "new", at + 2, hlc.NodeID{0xa4}}} {
+	}{{"late", "original", before.HLC.WallNs - 1, hlc.NodeID{0xa3}}, {"new", "new", sourceStamp.WallNs + 1, hlc.NodeID{0xa4}}} {
 		put := ownedBarrierTestVertex(physicalKey, trial.value)
 		put.Expiration = deadline
 		op := &pb.Mutation{Origin: trial.origin[:], Seq: 1, Hlc: newHLC(trial.wall, trial.origin), NamespaceFormat: keyspace.Version,
