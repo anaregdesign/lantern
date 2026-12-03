@@ -27,6 +27,206 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestReceiptRuntimeOwnsExistingEdgeReset(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	cfg := durableRuntimeTestConfig(dir)
+	cfg.NamespaceFormat = keyspace.Version
+	open := func(fresh bool) (*ServingRuntime, *Executor) {
+		t.Helper()
+		db, err := graphstore.Open(ctx, dir, cfg.NodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		stage, err := RestoreReceiptStorage(ctx, graph, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		svc, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+		if err := rt.CertifyInstallation(svc, replication); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.CertifyReceiptBackup(svc, replication); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.ActivatePublicReceipts(svc, replication); err != nil {
+			t.Fatal(err)
+		}
+		return rt, svc
+	}
+	rt, s := open(true)
+	endpoint := func(key string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "endpoint"}}
+	}
+	put := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{endpoint("tail"), endpoint("head")},
+		ReceiptContext: publicReceiptContext(t, rt, 0x64, 2), IfAbsent: true}
+	receipt, err := s.Public().PutVertices(ctx, put)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	id := graphcache.ContribID{0x65}
+	if _, err := s.Public().AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 3}, ContribId: id[:]}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + "tail", Head: keyspace.DataPrefix + "head"}
+	assertRows := func(view *graphstore.ReadView, weight float32, hasAdd bool) {
+		t.Helper()
+		source, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{})
+		if err != nil || !found || source.Weight != weight {
+			t.Fatalf("reset Source = %+v/%t/%v, want %v", source, found, err, weight)
+		}
+		if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: id}); err != nil || found != hasAdd {
+			t.Fatalf("original Add = %t/%v, want %t", found, err, hasAdd)
+		}
+	}
+	stage := rt.tarp.stage
+	t.Cleanup(func() { rt.tarp.stage = stage })
+	var saved *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
+	called := 0
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse Receipt runtime Reset")}
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		owners, ok := writer.(graphcache.StoredEdgeResetBatch[string, *pb.Vertex])
+		if !ok || len(owners) != 1 {
+			t.Fatalf("existing Receipt Edge Reset writer = %T", writer)
+		}
+		if err := stage(ctx, gen, snap, w, keys, writer); err != nil {
+			return err
+		}
+		called++
+		if called == 1 {
+			saved = owners[0]
+			return refusal
+		}
+		if owners[0] != saved {
+			t.Fatal("local repair replaced the original Reset owner")
+		}
+		return nil
+	}
+	sequence := s.LocalSeq(cfg.NodeID)
+	reset := &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 7}}
+	if _, err := s.Public().PutEdge(ctx, reset); !errors.Is(err, refusal) || called != 1 || s.LocalSeq(cfg.NodeID) != sequence {
+		t.Fatalf("definite refusal = %v, writer calls %d, Origin %d", err, called, s.LocalSeq(cfg.NodeID))
+	}
+	if s.pendingLocalMutation == nil || rt.graph.StorageError() != nil {
+		t.Fatalf("local Reset repair state = %v, fault %v", s.pendingLocalMutation, rt.graph.StorageError())
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { assertRows(view, 2, true); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	stamp := rt.clock.Now().WallNs
+	peerAdd := func(node byte, edge graphstore.EdgeKey[string]) (*pb.Mutation, hlc.NodeID) {
+		origin, id := hlc.NodeID{node}, graphcache.ContribID{node}
+		return &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1,
+			Hlc: newHLC(stamp+int64(node), origin), Op: &pb.MutationOp{
+				NoEndpointCreation: true,
+				Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+					Edge: &pb.Edge{Tail: edge.Tail, Head: edge.Head, Weight: 4}, ContribId: id[:],
+				}},
+			}}, origin
+	}
+	blocked, blockedOrigin := peerAdd(0x67, key)
+	if err := s.ApplyMutation(ctx, blocked); connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(blockedOrigin) != 0 {
+		t.Fatalf("overlapping peer Add crossed the pending Receipt Reset: %v, Origin %d", err, s.LocalSeq(blockedOrigin))
+	}
+	if queued := s.pendingMutations[blockedOrigin][1]; queued == nil || queued.applied || rt.graph.StorageError() != nil {
+		t.Fatalf("overlapping peer Add left state: %+v, fault %v", queued, rt.graph.StorageError())
+	}
+	resetStage := rt.tarp.stage
+	rt.tarp.stage = stage
+	disjoint, disjointOrigin := peerAdd(0x68, graphstore.EdgeKey[string]{Tail: key.Head, Head: key.Tail})
+	err = s.ApplyMutation(ctx, disjoint)
+	rt.tarp.stage = resetStage
+	if err != nil || s.LocalSeq(disjointOrigin) != 1 || s.LocalSeq(cfg.NodeID) != sequence {
+		t.Fatalf("disjoint protected Add = %v, remote Origin %d, local Origin %d", err, s.LocalSeq(disjointOrigin), s.LocalSeq(cfg.NodeID))
+	}
+	repair := func() error {
+		gate := s.lockPublicationGate("test_repair", false)
+		defer gate.Unlock()
+		return s.prepareLocalMutationLocked()
+	}
+	if err := repair(); err != nil || called != 2 || s.pendingLocalMutation != nil || s.LocalSeq(cfg.NodeID) != sequence+1 {
+		t.Fatalf("exact local repair = %v, writer calls %d, Origin %d", err, called, s.LocalSeq(cfg.NodeID))
+	}
+	rt.tarp.stage = stage
+	assertRows(old, 2, true)
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { assertRows(view, 7, false); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopenedRuntime, reopened := open(false)
+	if result, err := reopened.Public().PutVertices(ctx, put); err != nil || !proto.Equal(result, receipt) || reopened.LocalSeq(cfg.NodeID) != sequence+1 {
+		t.Fatalf("original receipt after Reset recovery = %v/%v, Origin %d", result, err, reopened.LocalSeq(cfg.NodeID))
+	}
+	if edge, err := reopened.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "head"}); err != nil || edge.GetEdge().GetWeight() != 7 {
+		t.Fatalf("recovered Edge = %v/%v", edge, err)
+	}
+	peer := hlc.NodeID{0x66}
+	var peerOwner *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
+	peerStage := reopenedRuntime.tarp.stage
+	reopenedRuntime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		owners, ok := writer.(graphcache.StoredEdgeResetBatch[string, *pb.Vertex])
+		if !ok || len(owners) != 1 {
+			t.Fatalf("peer Receipt Edge Reset writer = %T", writer)
+		}
+		if err := peerStage(ctx, gen, snap, w, keys, writer); err != nil {
+			return err
+		}
+		if peerOwner == nil {
+			peerOwner = owners[0]
+			return refusal
+		}
+		if owners[0] != peerOwner {
+			t.Fatal("peer repair replaced the original Reset owner")
+		}
+		return nil
+	}
+	remote := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: peer[:], Seq: 1,
+		Hlc: newHLC(reopened.clock.Now().WallNs+1, peer), Op: &pb.MutationOp{
+			NoEndpointCreation: true,
+			Op:                 &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 11}}},
+		}}
+	if err := reopened.ApplyMutation(ctx, remote); !errors.Is(err, refusal) || peerOwner == nil || reopened.LocalSeq(peer) != 0 {
+		t.Fatalf("refused peer Reset = %v, owned %t, peer Origin %d", err, peerOwner != nil, reopened.LocalSeq(peer))
+	}
+	err = reopened.ApplyMutation(ctx, remote)
+	reopenedRuntime.tarp.stage = peerStage
+	if err != nil || reopened.LocalSeq(peer) != 1 || reopened.LocalSeq(cfg.NodeID) != sequence+1 {
+		t.Fatalf("Receipt peer Reset = %v, peer Origin %d, local Origin %d", err, reopened.LocalSeq(peer), reopened.LocalSeq(cfg.NodeID))
+	}
+	if err := reopenedRuntime.GraphStore().WithReadView(func(view *graphstore.ReadView) error { assertRows(view, 11, false); return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDirtyPeerEdgeWritesDoNotPublishSupersededBucket(t *testing.T) {
 	t.Run("Put", func(t *testing.T) { checkDirtyPeerEdgeWriteIsolation(t, false) })
 	t.Run("Delete", func(t *testing.T) { checkDirtyPeerEdgeWriteIsolation(t, true) })
