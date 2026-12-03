@@ -74,6 +74,7 @@ type storedEdgeRetirement[S comparable] struct {
 
 type onlineExpiryProjection[S comparable] struct {
 	omittedVertices int
+	sources         storedSourceExpiryPlan[S]
 	edgeRetirements []storedEdgeRetirement[S]
 	topology        terminalEdgeTopology[S]
 	endpointRelease []S // Non-nil when the serving writer owns endpoint isolation.
@@ -753,8 +754,8 @@ func (c *GraphCache[S, T]) onlineStorageError(ctx context.Context, err error) er
 // installExpiryEffectsLocked is called only after a durable chunk commits
 // under the serving maintenance gate, which excludes unpublished effects.
 func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryEffects[S], projection onlineExpiryProjection[S]) (int, error) {
-	if len(projection.edgeRetirements) != len(effects.Edges) {
-		return 0, fmt.Errorf("%w: selected expiry chunk lost its Edge retirement proof", graphstore.ErrInvalidRow)
+	if len(projection.edgeRetirements) != len(effects.Edges) || projection.sources.count != len(effects.Sources) {
+		return 0, fmt.Errorf("%w: selected expiry chunk lost its retirement proof", graphstore.ErrInvalidRow)
 	}
 	if len(effects.Vertices) != 0 {
 		c.storage.vertexCount -= projection.omittedVertices
@@ -770,10 +771,8 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 		c.installSettledVertexBarrierLocked(v.Key, v.BarrierBefore, v.BarrierAfter, true)
 		delete(c.vertexHLC, v.Key)
 	}
-	for _, s := range effects.Sources {
-		if err := c.invalidateStoredExpirySource(s); err != nil {
-			return 0, err
-		}
+	if err := c.installStoredSourceExpiryLocked(projection.sources); err != nil {
+		return 0, err
 	}
 	if err := c.installEdgeExpiryEffectsLocked(projection.edgeRetirements, projection.topology, projection.endpointRelease); err != nil {
 		return 0, err
@@ -924,38 +923,16 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 	}
 }
 
-// Once one Source is removed, the old aggregate may be wrong even at an
-// earlier wall time. Keep the exact retained count, but force summary reads
-// onto the ordered disk fold until a writer installs a new descriptor.
-func (c *GraphCache[S, T]) invalidateStoredExpirySource(effect graphstore.SourceExpiry[S]) error {
-	key := effect.Key
-	bucket := c.edges.bucket(key.Tail, key.Head)
-	if bucket == nil {
-		edge := EdgeKey[S](key)
-		retirement, present := c.storage.contributionEdgeRetirements[edge]
-		expiration := effect.Source.Source.Expiration
-		if present && retirement.before.present && c.storage.pendingContributionDeletes[edge] == 0 &&
-			!expiration.IsZero() && !expiration.After(retirement.appliedAt) {
-			return nil
-		}
-		return fmt.Errorf("%w: expired Source without a resident Edge", graphstore.ErrInvalidRow)
-	}
-	bucket.mu.Lock()
-	defer bucket.mu.Unlock()
-	if !bucket.cold || bucket.fold.Count < 1 {
-		return fmt.Errorf("%w: expired Source disagrees with retained count", graphstore.ErrInvalidRow)
-	}
-	bucket.fold.Count--
-	bucket.storedSummaryInvalid = true
-	return nil
-}
-
 // Use only the effects that survived revalidation on this writer cut. The
 // result belongs to this expiry chunk, including its bounded terminal edges.
 func (c *GraphCache[S, T]) checkOnlineExpiryEffectsLocked(
 	ctx context.Context, snap *tarp.Snapshot, gen uint64, effects graphstore.ExpiryEffects[S], ownsSettledGraph bool,
 ) (onlineExpiryProjection[S], error) {
 	projection, err := c.checkExpiryEffectsAndEdgeDeadlinesLocked(effects)
+	if err != nil {
+		return projection, err
+	}
+	projection.sources, err = c.planStoredSourceExpiryLocked(ctx, snap, gen, effects.Sources)
 	if err != nil {
 		return projection, err
 	}

@@ -2174,11 +2174,12 @@ func TestOnlineExpiryBatchChecksAggregateWriterTopology(t *testing.T) {
 }
 
 func TestOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T) {
-	t.Run("compatibility heap", func(t *testing.T) { testOnlineExpiryBatchCompletesMaskedContributionRetirement(t, false) })
-	t.Run("durable Edge deadlines", func(t *testing.T) { testOnlineExpiryBatchCompletesMaskedContributionRetirement(t, true) })
+	t.Run("compatibility heap", func(t *testing.T) { testOnlineExpiryBatchCompletesMaskedContributionRetirement(t, false, false) })
+	t.Run("durable Edge deadlines", func(t *testing.T) { testOnlineExpiryBatchCompletesMaskedContributionRetirement(t, true, false) })
+	t.Run("retired Source header drift", func(t *testing.T) { testOnlineExpiryBatchCompletesMaskedContributionRetirement(t, true, true) })
 }
 
-func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, omitDeadlines bool) {
+func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, omitDeadlines, headerDrift bool) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -2277,6 +2278,32 @@ func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, om
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if headerDrift {
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.UpdateEdge(w, gen, masked, graphstore.Edge{HLC: stamp, LastOrdinal: 1})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		before := db.CommittedRevision()
+		if _, _, _, err := graph.reclaimOnlineStorageWithOwner(ctx, storageMaintenance{run: maintenance, ownsSettledGraph: true}, now); !errors.Is(err, graphstore.ErrInvalidRow) ||
+			!strings.Contains(err.Error(), "differs from its acknowledged Contribution retirement") || db.CommittedRevision() != before {
+			t.Fatalf("Source expiry crossed its nonresident C2 predecessor: %v", err)
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			got, found, err := rows.GetSource(view.Snapshot, view.Generation, masked, graphstore.SourceID{ContribID: ContribID{2}})
+			if err != nil || !found || !got.Equal(expiring) {
+				t.Fatalf("refused Source expiry removed its C2-owned row: %+v/%t/%v", got, found, err)
+			}
+			got, found, err = rows.GetSource(view.Snapshot, view.Generation, clean, graphstore.SourceID{})
+			if err != nil || !found || !got.Equal(expiring) {
+				t.Fatalf("refused Source expiry partially committed another bucket: %+v/%t/%v", got, found, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return
 	}
 	if _, removed, _, err := graph.reclaimOnlineStorageWithOwner(ctx, storageMaintenance{run: maintenance, ownsSettledGraph: true}, now); err != nil || removed != 2 {
 		t.Fatalf("combined clean and C2-masked Edge retirement = %d/%v", removed, err)
