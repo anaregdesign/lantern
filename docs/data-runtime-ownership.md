@@ -201,6 +201,15 @@ position without loading the value. Eviction between queuing and delivery
 ends the stream with a retryable error. The next cursor admission decides
 whether the peer needs a Snapshot.
 
+The namespaced GraphOnly and Receipt peer planes advertise counted Resume on
+authenticated `PeerStatus` when finite message limits permit it. Pump and
+anti-entropy send an ordered, sealed Origin upload over the admitted HTTP/2
+stream. The responder separately accounts for upload decoding, member-owned
+scratch, the retained-history proof and delivered response bytes. It proves
+continuity against a committed cut before emitting mutations in relay order.
+Temporary resource pressure leaves the committed positions available for a
+retry. Proven missing history enters the existing Snapshot recovery workflow.
+
 An admitted private Snapshot request holds the runtime export credit before
 decoding the request and through transport cleanup. Direct Snapshot callers
 use the same credit pool. Stored `BackupSnapshot` uses that runtime pool as
@@ -208,6 +217,12 @@ well. Its HTTP owner retains the credit through the final writer and read-pin
 release. The HTTP owner interrupts a blocked Snapshot request body at its
 admitted deadline or when its admitted authority ends. GraphStore observes
 open read pins across generation selection, including count and oldest age.
+
+GraphStore retires old generations in resumable chunks, releasing the marker
+iterator before a writer turn. Ordinary oversized updates share up to 25 open
+scratch run files per GraphStore handle across the primary, topology and floor
+sorts. GraphStore reports current and peak open files and encoded bytes.
+Tarp owns the separate physical replacement DATA and its retirement.
 
 Edge D3 export streams the ordered rows from the acknowledged cut. A bound
 generation export overlays only the original pending edits, each checked
@@ -237,6 +252,9 @@ a new pair.
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
 selector reference.
+
+Query emits one bounded terminal Search observation. The serving provider
+records it in Prometheus and on the original request trace.
 
 Publication observers run after gate release and cannot re-enter the owner.
 Scrapes read atomic waiter counters without acquiring the publication gate.
