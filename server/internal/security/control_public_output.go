@@ -9,7 +9,6 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 const (
