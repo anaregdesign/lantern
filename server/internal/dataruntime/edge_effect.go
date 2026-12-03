@@ -75,7 +75,7 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 	}
 	var effects graphcache.EdgeAddStorageEffects[string]
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
-		results, effects, err = graph.AddEdgesCapturingStorageEffects(ctx, items, ts, admission)
+		results, effects, err = s.applyOrdinaryStoredEdgeAdd(ctx, graph, items, ts, admission)
 	} else {
 		results, err = s.mutations.AddEdgesWithAdmission(items, ts, admission)
 	}
@@ -451,9 +451,25 @@ func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcach
 		return nil, graphcache.EdgeAddStorageEffects[string]{}, err
 	}
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
-		return graph.AddEdgesCapturingStorageEffects(ctx, items, ts, nil)
+		return s.applyOrdinaryStoredEdgeAdd(ctx, graph, items, ts, nil)
 	}
 	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), graphcache.EdgeAddStorageEffects[string]{}, nil
+}
+
+func (s *Executor) applyOrdinaryStoredEdgeAdd(
+	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex],
+	items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission,
+) (graphcache.EdgeAddOutcomes, graphcache.EdgeAddStorageEffects[string], error) {
+	if s.publicationFaultCount != 0 && graph.UsesSettledUnprojectedEdgeHeaders() && graph.StorageBoundTo(s.runtime.GraphStore()) {
+		endpoints := make(map[string]struct{}, 2*len(items))
+		for _, item := range items {
+			endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
+		}
+		if s.canStageDisjointEdgeEndpointsLocked(endpoints) {
+			return graph.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, items, ts, admission)
+		}
+	}
+	return graph.AddEdgesCapturingStorageEffects(ctx, items, ts, admission)
 }
 
 // The fallback graph-first Add writes a whole touched bucket and can refresh

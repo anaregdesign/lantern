@@ -240,6 +240,11 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 		}
 		if bucket.changes != nil && !retainedReset {
 			defer bucket.mu.Unlock()
+			if cold && pending != nil && removals.edge.preservesFloors && removals.edge.causal[key].promoted {
+				if err := pending.checkOrdinaryAppendSources(ctx, snapshot, generation); err != nil {
+					return err
+				}
+			}
 			if pending != nil && generation != pending.generation {
 				if err := pending.validateRepairBase(ctx, snapshot, generation, cold); err != nil {
 					return err

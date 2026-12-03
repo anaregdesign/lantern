@@ -65,11 +65,11 @@ type edgeCausalOverlay struct {
 
 type appliedEdgeCausalEdit struct {
 	edgeCausalOverlay
-	settled     bool
-	applied     bool
-	putPromoted bool
-	putSettles  bool
-	putBucket   *weight
+	settled          bool
+	applied          bool
+	promoted         bool
+	settleProjection bool
+	projectedBucket  *weight
 }
 
 func (r AppliedEdgeRemovals[S]) settledPreimage(key EdgeKey[S]) (edgeCausalPreimage, bool) {
@@ -133,10 +133,23 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
 
 func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S], prepare func(*graphstore.ReadView) error, putPromotionAt *time.Time,
-) (err error) {
+) error {
 	if owner == nil || c.storage == nil || len(keys) == 0 {
 		return nil
 	}
+	return c.withAppliedEdgeWriteCutLocked(ctx, func(view *graphstore.ReadView) error {
+		if prepare != nil {
+			if err := prepare(view); err != nil {
+				return err
+			}
+		}
+		return c.captureAppliedEdgeCausalEditsLocked(ctx, view, keys, owner, putPromotionAt, putPromotionAt != nil)
+	})
+}
+
+func (c *GraphCache[S, T]) withAppliedEdgeWriteCutLocked(
+	ctx context.Context, visit func(*graphstore.ReadView) error,
+) (err error) {
 	if err := c.checkEdgeFloorProducerLocked(true); err != nil {
 		return err
 	}
@@ -161,11 +174,13 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
 		return err
 	}
-	if prepare != nil {
-		if err := prepare(view); err != nil {
-			return err
-		}
-	}
+	return visit(view)
+}
+
+func (c *GraphCache[S, T]) captureAppliedEdgeCausalEditsLocked(
+	ctx context.Context, view *graphstore.ReadView, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S],
+	projectionAt *time.Time, settleNew bool,
+) error {
 	owner.lineage = view.Lineage()
 	owner.causal = make(map[EdgeKey[S]]appliedEdgeCausalEdit, len(keys))
 	certified := c.appliedEdgeTombstoneWitness().Certified() && !c.storage.recoveryExpired
@@ -184,7 +199,7 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 		if err != nil {
 			return err
 		}
-		if !before.present && (owner.protectedEndpoints != nil || putPromotionAt != nil) {
+		if !before.present && (owner.protectedEndpoints != nil || settleNew) {
 			if err := c.storage.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[S](key)); err != nil {
 				return err
 			}
@@ -192,7 +207,7 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 		edit := appliedEdgeCausalEdit{
 			edgeCausalOverlay: edgeCausalOverlay{before: before},
 			settled:           certified,
-			putSettles:        certified && !before.present && putPromotionAt != nil,
+			settleProjection:  certified && !before.present && settleNew,
 		}
 		if certified {
 			applied := c.appliedEdgeHeaderLocked(key, c.edges.bucket(key.Tail, key.Head))
@@ -200,14 +215,14 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 				return errStoredEdgeAddNeedsOwner
 			}
 			if !applied.agreesWithCommitted(before.header, before.present) {
-				if putPromotionAt == nil || !before.present || applied.kind != appliedEdgeUnprojected || !c.usesSettledUnprojectedEdgeHeadersLocked() {
+				if projectionAt == nil || !before.present || applied.kind != appliedEdgeUnprojected || !c.usesSettledUnprojectedEdgeHeadersLocked() {
 					return fmt.Errorf("%w: graph-first Edge differs from its applied causal preimage", graphstore.ErrInvalidRow)
 				}
-				bucket, err := c.prepareEdgePutPromotionLocked(ctx, view, key, before, *putPromotionAt)
+				bucket, err := c.prepareEdgeWritePromotionLocked(ctx, view, key, before, *projectionAt)
 				if err != nil {
 					return err
 				}
-				edit.putPromoted, edit.putSettles, edit.putBucket = true, true, bucket
+				edit.promoted, edit.settleProjection, edit.projectedBucket = true, true, bucket
 			}
 		}
 		owner.causal[key] = edit
@@ -295,7 +310,7 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 					return err
 				}
 			}
-			if edit.putSettles {
+			if edit.settleProjection {
 				if _, err := checkSettledEdgeHeaderIndexes(ctx, rows, view); err != nil {
 					return err
 				}
