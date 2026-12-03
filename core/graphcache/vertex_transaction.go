@@ -57,7 +57,7 @@ func (c *GraphCache[S, T]) BeginStoredVertexPutContext(
 }
 
 // BeginGraphOnlyVertexPut stages a local Put with checked permanent connected
-// preimages. The publisher holds a clean GraphOnly cut through the WAL attempt.
+// preimages. The publisher excludes pending Vertex writes and incident Edge effects.
 func (c *GraphCache[S, T]) BeginGraphOnlyVertexPut(
 	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool, admission *WriteAdmission,
 ) (*VertexPutTransaction[S, T], error) {
@@ -452,7 +452,8 @@ func (c *GraphCache[S, T]) BeginStoredVertexDeleteWithoutTombstones(
 }
 
 // BeginGraphOnlyVertexDelete stages an exact local Delete with checked
-// permanent connected preimages under a clean GraphOnly publication gate.
+// permanent connected preimages. The publisher excludes pending Vertex writes
+// and incident Edge effects.
 // With zero expiration it stages the ordinary floor-free Delete.
 func (c *GraphCache[S, T]) BeginGraphOnlyVertexDelete(
 	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time,

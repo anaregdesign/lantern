@@ -27,7 +27,7 @@ func (c *GraphCache[S, T]) TryApplyOwnedPeerVertexPuts(
 }
 
 // TryApplyGraphOnlyPeerVertexPuts can acquire a permanent connected
-// preimage. The caller excludes all pending graph WALs on the initial cut.
+// preimage. The caller excludes pending Vertex writes and incident Edge effects.
 func (c *GraphCache[S, T]) TryApplyGraphOnlyPeerVertexPuts(
 	ctx context.Context, items []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool,
 ) ([]PutOutcome, []int, *StoredVertexPutRepair[S, T], error) {

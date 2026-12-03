@@ -2014,6 +2014,17 @@ func TestGraphOnlyAddSeparatesProtectedWriteFromPendingImplicitEndpointOwner(t *
 	if !errors.Is(err, foreignRejection) || s.LocalSeq(foreign) != 0 || s.publicationFaultCount != 2 {
 		t.Fatalf("protected Add rejection = %v, seq %d, faults %d", err, s.LocalSeq(foreign), s.publicationFaultCount)
 	}
+	s.replicationCutMu.Lock()
+	protectedEndpoint := []string{foreignKey.Tail}
+	vertexIndependent := s.canOwnDisjointVertexWritesLocked(protectedEndpoint)
+	incidenceIndependent := s.canUseGraphOnlyConnectedVertexCutLocked(protectedEndpoint)
+	disjoint := s.canUseGraphOnlyConnectedVertexCutLocked([]string{"unrelated"})
+	prefixVertices, prefixIncidence := s.prefixDeletePendingScope(ctx, foreignKey.Tail)
+	s.replicationCutMu.Unlock()
+	if !vertexIndependent || incidenceIndependent || !disjoint || !prefixVertices || prefixIncidence {
+		t.Fatalf("protected owner scope: Vertex %t, incidence %t, disjoint %t, prefix %t/%t",
+			vertexIndependent, incidenceIndependent, disjoint, prefixVertices, prefixIncidence)
+	}
 	check(false, false)
 	if err := s.ApplyMutation(ctx, following); err != nil {
 		t.Fatal(err)

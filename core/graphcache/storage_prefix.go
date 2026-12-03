@@ -106,7 +106,8 @@ func (c *GraphCache[S, T]) TryOwnedPrefixDelete(
 }
 
 // TryGraphOnlyPrefixDelete can acquire permanent connected preimages under
-// a clean serving publication gate. The original exact owner handles retry.
+// the serving publication gate. The publisher excludes pending writes that
+// change the selection or incidence. The original exact owner handles retry.
 func (c *GraphCache[S, T]) TryGraphOnlyPrefixDelete(
 	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error,
 ) ([]S, *StoredVertexAbsence[S, T], bool, error) {

@@ -206,10 +206,14 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 		}
 		if graph != nil && limit != 0 {
 			pending := s.publicationFaultCount != 0
+			exactVertices, exactIncidence := true, true
+			if pending {
+				exactVertices, exactIncidence = s.prefixDeletePendingScope(ctx, in.GetPrefix())
+			}
 			if !s.runtime.ReceiptsEnabled() && graph.StorageBoundTo(s.runtime.GraphStore()) &&
-				(!pending || s.prefixDeleteHasExactPendingVertices(ctx, in.GetPrefix())) {
+				exactVertices {
 				deletePrefix := graph.TryOwnedPrefixDelete
-				if !pending {
+				if exactIncidence {
 					deletePrefix = graph.TryGraphOnlyPrefixDelete
 				}
 				keys, owner, handled, err = deletePrefix(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
@@ -300,10 +304,12 @@ func vertexPrefixDeleteOp(keys []string) *pb.MutationOp {
 
 // The pinned row walk can mask exact owned absences. A pending positive or
 // an uncertified effect on an admitted key would change the victim census.
-func (s *Executor) prefixDeleteHasExactPendingVertices(ctx context.Context, prefix string) bool {
+// Connected slot misses also require undisturbed incidence for those keys.
+func (s *Executor) prefixDeletePendingScope(ctx context.Context, prefix string) (exactVertices, exactIncidence bool) {
 	view := graphcache.AdmittedQueryView(ctx)
 	admitted := func(key string) bool { return strings.HasPrefix(key, prefix) && view.Vertex(key) }
 	covered := 0
+	incidentEffect := false
 	blocked := s.anyPendingGraphEffect(func(effect mutationlog.MutationOp) bool {
 		covered++
 		if owner := ownedVertexEffect(effect); owner != nil {
@@ -333,12 +339,14 @@ func (s *Executor) prefixDeleteHasExactPendingVertices(ctx context.Context, pref
 		case *graphAddEffectEnvelope:
 			keys = graphOnlyAddStorageKeys(keys, op)
 		}
-		return slices.ContainsFunc(keys.Vertices, admitted) ||
-			!keys.SkipImplicitVertices && slices.ContainsFunc(keys.Edges, func(edge graphcache.EdgeKey[string]) bool {
-				return admitted(edge.Tail) || admitted(edge.Head)
-			})
+		incident := slices.ContainsFunc(keys.Edges, func(edge graphcache.EdgeKey[string]) bool {
+			return admitted(edge.Tail) || admitted(edge.Head)
+		})
+		incidentEffect = incidentEffect || incident
+		return slices.ContainsFunc(keys.Vertices, admitted) || !keys.SkipImplicitVertices && incident
 	})
-	return !blocked && covered == s.publicationFaultCount
+	exactVertices = !blocked && covered == s.publicationFaultCount
+	return exactVertices, exactVertices && !incidentEffect
 }
 
 // DeleteEdgesByPrefix removes live edges whose tail key starts with
