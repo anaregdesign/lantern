@@ -176,8 +176,8 @@ func (c *GraphCache[S, T]) planSettledEdgePutLocked(
 		// owns no implicit Vertex writes.
 		requireLive := local != nil || !item.NoEndpointCreation || !c.retainDanglingEdgeHistory
 		endpoints, err = c.readStoredPutEndpoints(ctx, view, key, now, requireLive)
-		if errors.Is(err, ErrEdgeEndpointNotLive) && (local == nil || bucket != nil) {
-			return plan, 0, nil
+		if errors.Is(err, ErrEdgeEndpointNotLive) {
+			return plan, 0, nil // Implicit Vertex writes use the ordinary Put owner.
 		}
 		if err != nil {
 			return plan, 0, err

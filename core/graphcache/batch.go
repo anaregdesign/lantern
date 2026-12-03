@@ -1150,8 +1150,9 @@ func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffects(ctx context.Context, 
 }
 
 // PutEdgesCapturingStorageEffectsOnCleanCut also qualifies protected
-// endpoints on the committed Edge preimage. The serving caller excludes
-// other publications and proves no graph-first effect is awaiting repair.
+// endpoints on the committed Edge preimage. It can temporarily project
+// touched settled headers for the ordinary ordered reducer. The serving caller
+// excludes other publications and proves no graph-first effect awaits repair.
 func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffectsOnCleanCut(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
 	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, true)
 }
@@ -1173,7 +1174,9 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 	if err := c.checkEdgeFloorProducerLocked(removals != nil); err != nil {
 		return len(items), err
 	}
-	if c.publicationGate != nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
+	promotesStoredEdges := clean && removals != nil && c.usesSettledUnprojectedEdgeHeadersLocked() &&
+		c.storage.expectedGeneration == 0 && !c.storage.graphSnapshotReplay
+	if c.publicationGate != nil && c.storage != nil && (c.storage.omitsPermanentIsolatedVertices || promotesStoredEdges) {
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
 	}
@@ -1200,8 +1203,25 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 		for _, item := range items {
 			keys = append(keys, EdgeKey[S]{Tail: item.Tail, Head: item.Head})
 		}
-		if err := c.prepareAppliedEdgeCausalEditsOnCutLocked(ctx, keys, removals, prepare); err != nil {
+		var putPromotionAt *time.Time
+		if promotesStoredEdges {
+			putPromotionAt = &now
+		}
+		if err := c.prepareAppliedEdgeCausalEditsOnCutLocked(ctx, keys, removals, prepare, putPromotionAt); err != nil {
 			return 0, err
+		}
+		if promotesStoredEdges {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			if err := c.installEdgePutPromotionsLocked(removals); err != nil {
+				return 0, err
+			}
+			defer func() {
+				if finishErr := c.finishEdgePutPromotionsLocked(removals); finishErr != nil {
+					err = errors.Join(err, finishErr)
+				}
+			}()
 		}
 	}
 	if err := c.validateEdgeHLCLifecycleLocked(items, ts, now, admission, removals); err != nil {

@@ -65,8 +65,10 @@ type edgeCausalOverlay struct {
 
 type appliedEdgeCausalEdit struct {
 	edgeCausalOverlay
-	settled bool
-	applied bool
+	settled     bool
+	applied     bool
+	putPromoted bool
+	putBucket   *weight
 }
 
 func (r AppliedEdgeRemovals[S]) settledPreimage(key EdgeKey[S]) (edgeCausalPreimage, bool) {
@@ -125,11 +127,11 @@ func (c *GraphCache[S, T]) edgeAdmissionStateLocked(key EdgeKey[S], owner *Appli
 func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
 	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S],
 ) error {
-	return c.prepareAppliedEdgeCausalEditsOnCutLocked(ctx, keys, owner, nil)
+	return c.prepareAppliedEdgeCausalEditsOnCutLocked(ctx, keys, owner, nil, nil)
 }
 
 func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
-	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S], prepare func(*graphstore.ReadView) error,
+	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S], prepare func(*graphstore.ReadView) error, putPromotionAt *time.Time,
 ) (err error) {
 	if owner == nil || c.storage == nil || len(keys) == 0 {
 		return nil
@@ -193,7 +195,14 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 				return errStoredEdgeAddNeedsOwner
 			}
 			if !applied.agreesWithCommitted(before.header, before.present) {
-				return fmt.Errorf("%w: graph-first Edge differs from its applied causal preimage", graphstore.ErrInvalidRow)
+				if putPromotionAt == nil || !before.present || applied.kind != appliedEdgeUnprojected || !c.usesSettledUnprojectedEdgeHeadersLocked() {
+					return fmt.Errorf("%w: graph-first Edge differs from its applied causal preimage", graphstore.ErrInvalidRow)
+				}
+				bucket, err := c.prepareEdgePutPromotionLocked(ctx, view, key, before, *putPromotionAt)
+				if err != nil {
+					return err
+				}
+				edit.putPromoted, edit.putBucket = true, bucket
 			}
 		}
 		owner.causal[key] = edit
@@ -281,7 +290,14 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 					return err
 				}
 			}
-			if owner.protectedEndpoints != nil && !before.present {
+			if edit.putPromoted {
+				if _, err := checkSettledEdgeHeaderIndexes(ctx, rows, view); err != nil {
+					return err
+				}
+				if err := checkStoredEdgeTopology(ctx, rows, view, physical, before.present); err != nil {
+					return err
+				}
+			} else if owner.protectedEndpoints != nil && !before.present {
 				if err := rows.VerifyNoEdgeRows(ctx, snapshot, generation, physical); err != nil {
 					return err
 				}
