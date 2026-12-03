@@ -92,7 +92,7 @@ func (ReceiptBaselineCodec) DigestCombinedReceiptBaseline(
 		return [32]byte{}, 0, err
 	}
 	retiredHash := sha256.New()
-	retiredSize, err := writeRetiredCatalogArchive(ctx, retiredHash, capture.Policy, retired)
+	retiredSize, err := writeRetiredCatalogArchiveSource(ctx, retiredHash, capture.Policy, retired, capture.RetiredSpool)
 	if err != nil {
 		return [32]byte{}, 0, err
 	}
@@ -108,7 +108,7 @@ func (ReceiptBaselineCodec) DigestCombinedReceiptBaseline(
 	if _, err := writeValidatedWholeStateArchive(ctx, h, archive); err != nil {
 		return [32]byte{}, 0, err
 	}
-	if _, err := writeRetiredCatalogArchive(ctx, h, capture.Policy, retired); err != nil {
+	if _, err := writeRetiredCatalogArchiveSource(ctx, h, capture.Policy, retired, capture.RetiredSpool); err != nil {
 		return [32]byte{}, 0, err
 	}
 	var digest [32]byte
@@ -141,7 +141,13 @@ func validateReceiptBaselineCapture(ctx context.Context, capture dataruntime.Rec
 	if err := validateWholeStateArchive(archive); err != nil {
 		return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, err
 	}
-	if err := validateRetiredCatalogArchive(capture.Policy, capture.Receipts.ClockHighWaterMillis, capture.Retired); err != nil {
+	if spool := capture.RetiredSpool; spool != nil {
+		highWater, epochs, receipts := spool.Metadata()
+		if len(capture.Retired.Epochs) != 0 || highWater != capture.Retired.ClockHighWaterMillis ||
+			epochs > receipts || receipts > uint64(capture.Policy.MaxEntries) {
+			return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, errReceiptCombinedBaseline
+		}
+	} else if err := validateRetiredCatalogArchive(capture.Policy, capture.Receipts.ClockHighWaterMillis, capture.Retired); err != nil {
 		return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, err
 	}
 	return archive, capture.Retired, ctx.Err()
@@ -156,7 +162,7 @@ func encodeReceiptBaselineSections(ctx context.Context, capture dataruntime.Rece
 	if _, err := writeValidatedWholeStateArchive(ctx, &active, archive); err != nil {
 		return nil, nil, err
 	}
-	if _, err := writeRetiredCatalogArchive(ctx, &retired, capture.Policy, capture.Retired); err != nil {
+	if _, err := writeRetiredCatalogArchiveSource(ctx, &retired, capture.Policy, capture.Retired, capture.RetiredSpool); err != nil {
 		return nil, nil, err
 	}
 	return active.Bytes(), retired.Bytes(), ctx.Err()
@@ -355,6 +361,28 @@ func marshalRetiredCatalogArchive(
 }
 
 func writeRetiredCatalogArchive(ctx context.Context, w io.Writer, active mutationreceipt.Config, state mutationreceipt.RetiredCatalogSnapshot) (int, error) {
+	return writeRetiredCatalogArchiveSource(ctx, w, active, state, nil)
+}
+
+func writeRetiredCatalogArchiveSource(
+	ctx context.Context, w io.Writer, active mutationreceipt.Config, state mutationreceipt.RetiredCatalogSnapshot,
+	spool *dataruntime.RetiredBaselineSpool,
+) (int, error) {
+	epochCount := uint64(len(state.Epochs))
+	receiptCount := uint64(0)
+	if spool != nil {
+		_, epochCount, receiptCount = spool.Metadata()
+	} else {
+		for _, member := range state.Epochs {
+			if uint64(len(member.State.Receipts)) > math.MaxUint64-receiptCount {
+				return 0, fmt.Errorf("%w: receipt count overflow", errReceiptCombinedBaseline)
+			}
+			receiptCount += uint64(len(member.State.Receipts))
+		}
+	}
+	if epochCount > math.MaxUint32 {
+		return 0, fmt.Errorf("%w: retired epoch count overflow", errReceiptCombinedBaseline)
+	}
 	var header bytes.Buffer
 	header.WriteString(retiredCatalogArchiveMagic)
 	writeArchiveU16(&header, retiredCatalogArchiveVersion)
@@ -364,30 +392,45 @@ func writeRetiredCatalogArchive(ctx context.Context, w io.Writer, active mutatio
 	writeArchiveU64(&header, uint64(state.ClockHighWaterMillis))
 	writeArchiveU64(&header, uint64(active.MaxEntries))
 	writeArchiveU64(&header, active.MaxBytes)
-	writeArchiveU32(&header, uint32(len(state.Epochs)))
-	receiptCount := uint64(0)
-	for _, member := range state.Epochs {
-		if uint64(len(member.State.Receipts)) > math.MaxUint64-receiptCount {
-			return 0, fmt.Errorf("%w: receipt count overflow", errReceiptCombinedBaseline)
-		}
-		receiptCount += uint64(len(member.State.Receipts))
-	}
+	writeArchiveU32(&header, uint32(epochCount))
 	writeArchiveU64(&header, receiptCount)
-	counts := []uint64{uint64(len(state.Epochs)), receiptCount}
+	counts := []uint64{epochCount, receiptCount}
 	return writeArchiveSection(ctx, w, header.Bytes(), counts, func(visit func(byte, []byte) error) error {
-		for _, member := range state.Epochs {
+		visitEpoch := func(policy mutationreceipt.RetiredEpochPolicy, fingerprint [32]byte, count uint64) error {
 			var payload bytes.Buffer
-			payload.Write(member.Policy.Epoch[:])
-			writeArchiveU64(&payload, uint64(member.Policy.Retention/time.Millisecond))
-			writeArchiveU64(&payload, uint64(member.Policy.MaxEntries))
-			writeArchiveU64(&payload, member.Policy.MaxBytes)
-			payload.Write(member.State.PolicyFingerprint[:])
-			writeArchiveU64(&payload, uint64(len(member.State.Receipts)))
-			if err := visit(retiredCatalogEpochRecord, payload.Bytes()); err != nil {
+			payload.Write(policy.Epoch[:])
+			writeArchiveU64(&payload, uint64(policy.Retention/time.Millisecond))
+			writeArchiveU64(&payload, uint64(policy.MaxEntries))
+			writeArchiveU64(&payload, policy.MaxBytes)
+			payload.Write(fingerprint[:])
+			writeArchiveU64(&payload, count)
+			return visit(retiredCatalogEpochRecord, payload.Bytes())
+		}
+		if spool != nil {
+			for member, err := range spool.Epochs(ctx) {
+				if err != nil {
+					return err
+				}
+				if err := visitEpoch(member.Policy, member.Fingerprint, member.Count); err != nil {
+					return err
+				}
+				for row, err := range member.Rows {
+					if err != nil {
+						return err
+					}
+					if err := visit(retiredCatalogReceiptRecord, encodeArchiveReceipt(row)); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		for _, member := range state.Epochs {
+			if err := visitEpoch(member.Policy, member.State.PolicyFingerprint, uint64(len(member.State.Receipts))); err != nil {
 				return err
 			}
-			for _, receipt := range member.State.Receipts {
-				if err := visit(retiredCatalogReceiptRecord, encodeArchiveReceipt(receipt)); err != nil {
+			for _, row := range member.State.Receipts {
+				if err := visit(retiredCatalogReceiptRecord, encodeArchiveReceipt(row)); err != nil {
 					return err
 				}
 			}

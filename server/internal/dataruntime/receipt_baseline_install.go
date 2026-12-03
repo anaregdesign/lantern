@@ -39,8 +39,8 @@ func (s *Executor) InstallReceiptBaseline(ctx context.Context, capture ReceiptWh
 	return s.installReceiptBaseline(ctx, capture, BorrowedGraphFrames)
 }
 
-// InstallOwnedReceiptBaseline consumes the private graph frames and active
-// receipt rows decoded from a sealed native Snapshot. The caller relinquishes
+// InstallOwnedReceiptBaseline consumes the private graph frames and receipt
+// rows decoded from a sealed native Snapshot. The caller relinquishes
 // access to that input for the lifetime of the install.
 func (s *Executor) InstallOwnedReceiptBaseline(ctx context.Context, capture ReceiptWholeStateCapture) error {
 	return s.installReceiptBaseline(ctx, capture, OwnedGraphFrames)
@@ -138,18 +138,16 @@ func (s *Executor) installReceiptBaseline(
 		if err != nil {
 			return err
 		}
-		digest, size, err := receiptRuntime.baselineCodec.DigestCombinedReceiptBaseline(ctx, prepared.capture)
-		if err != nil {
-			return fmt.Errorf("service: identify combined receipt baseline: %w", err)
-		}
-		stage, err := s.stageTarpReceiptBaseline(ctx, prepared)
-		if errors.Is(err, errReceiptBaselineInstallDrift) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
 		err = func() error {
+			defer prepared.capture.RetiredSpool.close()
+			digest, size, err := receiptRuntime.baselineCodec.DigestCombinedReceiptBaseline(ctx, prepared.capture)
+			if err != nil {
+				return fmt.Errorf("service: identify combined receipt baseline: %w", err)
+			}
+			stage, err := s.stageTarpReceiptBaseline(ctx, prepared)
+			if err != nil {
+				return err
+			}
 			defer stage.projection.target.Abort()
 			if err := receiptRuntime.injectInstallFault(receiptBaselineAfterStageBeforeFinalCut); err != nil {
 				return err
@@ -205,7 +203,13 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 	graphSource ReceiptBaselineGraphSource,
 ) (receiptBaselineInstallObservation, preparedReceiptBaselineAttempt, error) {
 	var observed receiptBaselineInstallObservation
-	var selectedRetired mutationreceipt.RetiredCatalogSnapshot
+	var view *graphstore.ReadView
+	defer func() {
+		if view != nil {
+			_ = view.Close()
+		}
+	}()
+	var table *tarpReceiptTable
 	dominance := receiptBaselineDominance{candidate: incomingReceipts}
 	err := s.withExclusiveCommittedView(func() error {
 		if err := ctx.Err(); err != nil {
@@ -213,20 +217,26 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 		}
 		s.receiptOriginCutMu.Lock()
 		defer s.receiptOriginCutMu.Unlock()
-		err := s.runtime.tarp.withReceiptTable(ctx, receiptRuntime, func(table *tarpReceiptTable, identity tarpReceiptIdentity) error {
-			observed.receiptIdentity = identity
+		err := receiptRuntime.store.WithClock(func(highWater int64) error {
 			var err error
-			selectedRetired, err = table.captureRetired(ctx, func(row mutationreceipt.Receipt) {
-				observed.hasActive = true
-				dominance.retain(row)
-			})
-			if err != nil {
-				return err
-			}
-			observed.hasRetired = len(selectedRetired.Epochs) != 0
-			return validateTarpRetiredReceiptState(receiptRuntime.policy, selectedRetired)
+			view, table, observed.receiptIdentity, err = s.runtime.tarp.pinReceiptTable(ctx, receiptRuntime, highWater)
+			return err
 		})
 		if err != nil {
+			return fmt.Errorf("service: certify current Tarp receipt state: %w", err)
+		}
+		if err := table.scanCertified(ctx, func(epoch mutationreceipt.Epoch, row mutationreceipt.Receipt) error {
+			if epoch == receiptRuntime.epoch {
+				if err := mutationreceipt.ValidateActiveSnapshotRow(receiptRuntime.policy, table.cut.highWater, row); err != nil {
+					return err
+				}
+				observed.hasActive = true
+				dominance.retain(row)
+			} else {
+				observed.hasRetired = true
+			}
+			return nil
+		}); err != nil {
 			return fmt.Errorf("service: certify current Tarp receipt state: %w", err)
 		}
 		observed.origins = s.origins.States()
@@ -276,33 +286,28 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 	if err != nil {
 		return receiptBaselineInstallObservation{}, preparedReceiptBaselineAttempt{}, err
 	}
-	retiredConfig, _, err := retiredCatalogConfig(receiptRuntime.policy, effectiveHighWater)
-	if err != nil {
-		return receiptBaselineInstallObservation{}, preparedReceiptBaselineAttempt{}, err
+	var retiredSpool *RetiredBaselineSpool
+	retiredSnapshot := mutationreceipt.RetiredCatalogSnapshot{
+		Version: 1, ClockHighWaterMillis: effectiveHighWater, Epochs: []mutationreceipt.RetiredEpochSnapshot{},
 	}
-	retired, err := mutationreceipt.NewRetiredCatalogFromUnion(
-		retiredConfig,
-		incoming.Retired,
-		selectedRetired,
-	)
-	if err != nil {
-		return receiptBaselineInstallObservation{}, preparedReceiptBaselineAttempt{},
-			fmt.Errorf("service: union retired receipt catalogs: %w", err)
+	if observed.hasRetired || len(incoming.Retired.Epochs) != 0 {
+		retiredSpool, err = spoolRetiredBaselineUnion(ctx, receiptRuntime.retiredSpoolPath, receiptRuntime.policy, effectiveHighWater, incoming.Retired, table)
+	} else {
+		err = validateTarpRetiredReceiptState(receiptRuntime.policy, incoming.Retired)
 	}
-	retiredSnapshot, err := retired.Snapshot(time.UnixMilli(effectiveHighWater))
 	if err != nil {
-		return receiptBaselineInstallObservation{}, preparedReceiptBaselineAttempt{},
-			fmt.Errorf("service: snapshot unioned retired receipt catalog: %w", err)
+		return receiptBaselineInstallObservation{}, preparedReceiptBaselineAttempt{}, fmt.Errorf("service: union retired receipt catalogs: %w", err)
 	}
 	activeConfig.ClockHighWater = time.UnixMilli(active.ClockHighWaterMillis)
 	return observed, preparedReceiptBaselineAttempt{
 		capture: ReceiptWholeStateCapture{
-			Policy:      activeConfig,
-			Graph:       graphFrames,
-			GraphSource: graphSource,
-			Receipts:    active,
-			Retired:     retiredSnapshot,
-			Origins:     incoming.Origins,
+			Policy:       activeConfig,
+			Graph:        graphFrames,
+			GraphSource:  graphSource,
+			Receipts:     active,
+			Retired:      retiredSnapshot,
+			RetiredSpool: retiredSpool,
+			Origins:      incoming.Origins,
 		},
 		candidate:     incoming,
 		activeWitness: activeWitness,
@@ -401,6 +406,10 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		// retained comparison to the rows this generation will publish.
 		if tarpInstall.ledger.activeWitness() != prepared.activeWitness {
 			return fmt.Errorf("%w: staged active evidence changed after dominance proof", errReceiptBaselineMarker)
+		}
+		if retired := prepared.capture.RetiredSpool; retired != nil &&
+			(tarpInstall.ledger.retiredCount != retired.witness.retiredCount || tarpInstall.ledger.retiredDigest != retired.witness.retiredDigest) {
+			return fmt.Errorf("%w: staged retired evidence changed after union", errReceiptBaselineMarker)
 		}
 		candidateClock := prepared.activeWitness.highWater
 		storeStage, err := s.ledger.store.BeginExternalClockInstall(candidateClock)

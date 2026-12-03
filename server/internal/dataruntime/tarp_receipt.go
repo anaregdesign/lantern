@@ -394,6 +394,12 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 		}
 		return nil, fmt.Errorf("missing persisted Tarp receipt initialization: %w", fs.ErrNotExist)
 	}
+	// The Receipt baseline workspace belongs to this process lock and has
+	// no selected state. Discard any interrupted attempt before admission.
+	retiredSpoolPath := db.Directory() + retiredBaselineSpoolSuffix
+	if err := reclaimRetiredBaselineSpool(retiredSpoolPath); err != nil {
+		return nil, fmt.Errorf("remove interrupted receipt baseline spool: %w", err)
+	}
 	rt, err := newTarpServingRuntime(ctx, graph, db, config.Log, stage, config.NamespaceFormat, &policy, validator.PolicyFingerprint())
 	if err != nil {
 		return nil, err
@@ -426,7 +432,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err = rt.clock.RestoreFloor(hlc.Timestamp{WallNs: ms * int64(time.Millisecond), NodeID: db.NodeID()}); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	rt.receipt = &receiptServingRuntime{receiptLedger: &receiptLedger{store: store}, policy: policy, epoch: policy.Epoch, generation: cut.endpoint, operationAdmission: newReceiptOperationAdmission(), baselineCodec: config.BaselineCodec, defaultTTL: config.DefaultTTL, configureGraph: config.ConfigureGraph}
+	rt.receipt = &receiptServingRuntime{receiptLedger: &receiptLedger{store: store}, policy: policy, epoch: policy.Epoch, generation: cut.endpoint, operationAdmission: newReceiptOperationAdmission(), baselineCodec: config.BaselineCodec, retiredSpoolPath: retiredSpoolPath, defaultTTL: config.DefaultTTL, configureGraph: config.ConfigureGraph}
 	if cut.baselineDigest != ([32]byte{}) {
 		rt.receipt.committedBaseline = cut.baselineDigest
 	}

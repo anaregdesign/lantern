@@ -20,8 +20,8 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
-// ReceiptWholeStateCapture is only a detached, healthy in-process publication
-// cut. Its graph frames and active Store state feed both the private archive
+// ReceiptWholeStateCapture describes a healthy in-process publication
+// cut. Its graph frames and active receipt state feed both the private archive
 // codec and the opt-in RECEIPT Snapshot producer; Retired is transported
 // only by RECEIPT. It is not proof that a WAL has the current frontier and
 // does not enable receipt writes or installation.
@@ -32,8 +32,11 @@ type ReceiptWholeStateCapture struct {
 	GraphSource ReceiptBaselineGraphSource
 	Receipts    mutationreceipt.Snapshot
 	Retired     mutationreceipt.RetiredCatalogSnapshot
-	Policy      mutationreceipt.Config
-	Origins     []OriginState
+	// RetiredSpool replaces the detached retired section for an install
+	// attempt's digest and hidden generation write.
+	RetiredSpool *RetiredBaselineSpool
+	Policy       mutationreceipt.Config
+	Origins      []OriginState
 }
 
 // ReceiptWholeStateSource binds a logical replication image to a single

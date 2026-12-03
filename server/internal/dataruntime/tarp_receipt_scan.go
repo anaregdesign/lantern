@@ -269,18 +269,31 @@ func certifiedTarpReceiptIdentity(view *graphstore.ReadView, cut tarpReceiptCut,
 
 func (r *tarpRelay) withReceiptTable(ctx context.Context, runtime *receiptServingRuntime, read func(*tarpReceiptTable, tarpReceiptIdentity) error) error {
 	return runtime.store.WithClock(func(highWater int64) error {
-		return r.db.WithReadView(func(view *graphstore.ReadView) error {
-			table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, runtime.policy)
-			if err != nil {
-				return err
-			}
-			identity, err := certifiedTarpReceiptIdentity(view, table.cut, runtime, highWater)
-			if err != nil {
-				return err
-			}
-			return read(table, identity)
-		})
+		view, table, identity, err := r.pinReceiptTable(ctx, runtime, highWater)
+		if err != nil {
+			return err
+		}
+		defer view.Close()
+		return read(table, identity)
 	})
+}
+
+// The caller owns the Store clock and the publication cut while selecting
+// the view. The returned pin may outlive those locks.
+func (r *tarpRelay) pinReceiptTable(ctx context.Context, runtime *receiptServingRuntime, highWater int64) (*graphstore.ReadView, *tarpReceiptTable, tarpReceiptIdentity, error) {
+	view, err := r.db.Read()
+	if err != nil {
+		return nil, nil, tarpReceiptIdentity{}, err
+	}
+	table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, runtime.policy)
+	if err == nil {
+		var identity tarpReceiptIdentity
+		identity, err = certifiedTarpReceiptIdentity(view, table.cut, runtime, highWater)
+		if err == nil {
+			return view, table, identity, nil
+		}
+	}
+	return nil, nil, tarpReceiptIdentity{}, errors.Join(err, view.Close())
 }
 
 // captureReceiptState detaches the active and retired sections from the same

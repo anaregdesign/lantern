@@ -886,11 +886,18 @@ func TestInstallReceiptBaselineRetiredStateSurvivesProcessExit(t *testing.T) {
 				t.Fatalf("unexpected child result: %v, %s", err, out)
 			}
 
+			spool := path + retiredBaselineSpoolSuffix
+			if info, err := os.Stat(spool); err != nil || !info.IsDir() {
+				t.Fatalf("interrupted baseline lost its scratch fixture: %v", err)
+			}
 			reopened, err := OpenReceiptDatabase(t.Context(), config, false)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = reopened.Close() })
+			if _, err := os.Stat(spool); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("restart did not reclaim the interrupted spool: %v", err)
+			}
 			want := image.capture.Retired
 			wantDigest, wantSeq := sha256.Sum256([]byte{0x31}), uint64(1)
 			committed := point == receiptBaselineAfterMarkerBeforePublish

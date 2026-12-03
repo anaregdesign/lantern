@@ -179,6 +179,9 @@ func openDB(raw *tarp.DB, directory string, expected hlc.NodeID, initialize bool
 // NodeID returns the persistent identity bound to this directory.
 func (db *DB) NodeID() hlc.NodeID { return db.node }
 
+// Directory returns the resolved storage directory owned by this open database.
+func (db *DB) Directory() string { return db.planDir }
+
 // CommittedRevision returns the last successful active application revision.
 // An immutable reader must still read and compare a pinned manifest. This
 // sample grants no read access during a commit or after a storage fault.

@@ -34,7 +34,7 @@ const (
 )
 
 // ReceiptBaselineGraphOwnership determines whether staging may consume graph
-// frames. An owned sealed capture also transfers its canonical active rows.
+// frames. An owned sealed capture also transfers its canonical receipt rows.
 type ReceiptBaselineGraphOwnership bool
 
 const (

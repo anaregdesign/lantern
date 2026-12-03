@@ -1,0 +1,551 @@
+package dataruntime
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"iter"
+	"os"
+	"path/filepath"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/privatefile"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	retiredBaselineSpoolSuffix = ".receipt-baseline-spool"
+	retiredBaselineSpoolOwner  = "LANTERN-RECEIPT-BASELINE"
+)
+
+const (
+	retiredSpoolPolicy byte = iota + 1
+	retiredSpoolRow
+	retiredSpoolGroup
+	retiredSpoolPosition
+	retiredSpoolContribution
+)
+
+// RetiredBaselineSpool is the attempt-owned, immutable retired output of a
+// validated union. The archive codec and generation stager borrow it until
+// the attempt ends. No selected graph generation refers to this spool.
+type RetiredBaselineSpool struct {
+	dir       string
+	db        *tarp.DB
+	snapshot  *tarp.Snapshot
+	highWater int64
+	epochs    uint64
+	receipts  uint64
+	witness   tarpReceiptCut
+}
+
+type RetiredBaselineEpoch struct {
+	Policy      mutationreceipt.RetiredEpochPolicy
+	Fingerprint [32]byte
+	Count       uint64
+	Rows        iter.Seq2[mutationreceipt.Receipt, error]
+}
+
+func (s *RetiredBaselineSpool) stage(ctx context.Context, target *graphstore.Generation, cut *tarpReceiptCut) error {
+	batch := target.NewBatch(ctx, 128, 1<<20)
+	for member, err := range s.Epochs(ctx) {
+		if err != nil {
+			return err
+		}
+		p := member.Policy
+		config := mutationreceipt.Config{Epoch: p.Epoch, Retention: p.Retention, MaxEntries: p.MaxEntries, MaxBytes: p.MaxBytes}
+		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(receiptSnapshotPolicy(config, member.Fingerprint))
+		if err != nil {
+			return err
+		}
+		cut.addRetired(tarpRetiredPolicy, p.Epoch[:], raw)
+		batch.Put(append(tarpServiceKey(batch.ID(), tarpRetiredPolicy), p.Epoch[:]...), raw)
+		for row, err := range member.Rows {
+			if err != nil {
+				return err
+			}
+			if err := batch.Err(); err != nil {
+				return err
+			}
+			raw, err := encodeTarpReceipt(row)
+			if err != nil {
+				return err
+			}
+			identity := append(append([]byte(nil), p.Epoch[:]...), row.ID[:]...)
+			cut.addRetired(tarpRetiredRow, identity, raw)
+			batch.Put(append(tarpServiceKey(batch.ID(), tarpRetiredRow), identity...), raw)
+		}
+	}
+	return batch.Flush()
+}
+
+func (s *RetiredBaselineSpool) Metadata() (highWater int64, epochs, receipts uint64) {
+	return s.highWater, s.epochs, s.receipts
+}
+
+func (s *RetiredBaselineSpool) Epochs(ctx context.Context) iter.Seq2[RetiredBaselineEpoch, error] {
+	return func(yield func(RetiredBaselineEpoch, error) bool) {
+		lower, upper := tarp.PrefixRange([]byte{retiredSpoolPolicy})
+		epochs, receipts := s.epochs, s.receipts
+		for entry, err := range s.snapshot.ScanRange(ctx, lower, upper) {
+			if err != nil {
+				yield(RetiredBaselineEpoch{}, err)
+				return
+			}
+			if len(entry.Value) <= 8 {
+				yield(RetiredBaselineEpoch{}, mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
+				return
+			}
+			count := binary.BigEndian.Uint64(entry.Value)
+			var wire pb.ReceiptPolicy
+			if err := proto.Unmarshal(entry.Value[8:], &wire); err != nil {
+				yield(RetiredBaselineEpoch{}, err)
+				return
+			}
+			config, fingerprint, err := receiptSnapshotStoreState(&wire, uint64(s.highWater))
+			if err != nil || epochs == 0 || count == 0 || count > receipts || count > uint64(config.MaxEntries) ||
+				!bytes.Equal(entry.Key[1:], config.Epoch[:]) {
+				yield(RetiredBaselineEpoch{}, errors.Join(mutationreceipt.ErrInvalidRetiredCatalogSnapshot, err))
+				return
+			}
+			epoch := RetiredBaselineEpoch{
+				Policy: tarpRetiredEpochPolicy(config), Fingerprint: fingerprint.PolicyFingerprint, Count: count,
+				Rows: s.rows(ctx, config.Epoch, count),
+			}
+			if !yield(epoch, nil) {
+				return
+			}
+			epochs--
+			receipts -= count
+		}
+		if epochs != 0 || receipts != 0 {
+			yield(RetiredBaselineEpoch{}, mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
+		}
+	}
+}
+
+func (s *RetiredBaselineSpool) rows(ctx context.Context, epoch mutationreceipt.Epoch, count uint64) iter.Seq2[mutationreceipt.Receipt, error] {
+	return func(yield func(mutationreceipt.Receipt, error) bool) {
+		remaining := count
+		lower, upper := tarp.PrefixRange(append([]byte{retiredSpoolRow}, epoch[:]...))
+		for entry, err := range s.snapshot.ScanRange(ctx, lower, upper) {
+			if err != nil {
+				yield(mutationreceipt.Receipt{}, err)
+				return
+			}
+			if remaining == 0 {
+				yield(mutationreceipt.Receipt{}, mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
+				return
+			}
+			row, err := decodeTarpReceipt(entry.Value, entry.Key[len(lower):])
+			if err == nil && receiptSnapshotReceiptEpoch(row.ID) != epoch {
+				err = mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+			}
+			if !yield(row, err) || err != nil {
+				return
+			}
+			remaining--
+		}
+		if remaining != 0 {
+			yield(mutationreceipt.Receipt{}, mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
+		}
+	}
+}
+
+func (s *RetiredBaselineSpool) close() error {
+	if s == nil {
+		return nil
+	}
+	var pinErr error
+	if s.snapshot != nil {
+		pinErr = s.snapshot.Close()
+	}
+	return errors.Join(pinErr, s.db.Close(), os.RemoveAll(s.dir))
+}
+
+type retiredBaselineRecord struct {
+	receipt     mutationreceipt.Receipt
+	policy      mutationreceipt.RetiredEpochPolicy
+	fingerprint [32]byte
+}
+
+func retiredSnapshotRows(ctx context.Context, state mutationreceipt.RetiredCatalogSnapshot) iter.Seq2[retiredBaselineRecord, error] {
+	return func(yield func(retiredBaselineRecord, error) bool) {
+		if state.Version != 1 {
+			yield(retiredBaselineRecord{}, mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
+			return
+		}
+		var previous mutationreceipt.Epoch
+		for i, member := range state.Epochs {
+			if member.State.Version != 1 || member.State.Epoch != member.Policy.Epoch ||
+				member.State.ClockHighWaterMillis != state.ClockHighWaterMillis || len(member.State.Receipts) == 0 ||
+				i != 0 && bytes.Compare(previous[:], member.Policy.Epoch[:]) >= 0 {
+				yield(retiredBaselineRecord{}, mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
+				return
+			}
+			previous = member.Policy.Epoch
+			for _, row := range member.State.Receipts {
+				err := ctx.Err()
+				if !yield(retiredBaselineRecord{row, member.Policy, member.State.PolicyFingerprint}, err) || err != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (t *tarpReceiptTable) retiredBaselineRows(ctx context.Context) iter.Seq2[retiredBaselineRecord, error] {
+	return func(yield func(retiredBaselineRecord, error) bool) {
+		var epoch mutationreceipt.Epoch
+		var policy mutationreceipt.RetiredEpochPolicy
+		var fingerprint [32]byte
+		for record, err := range t.records(ctx, tarpRetiredRow) {
+			if err != nil {
+				yield(retiredBaselineRecord{}, err)
+				return
+			}
+			row, err := decodeTarpReceipt(record.raw, record.keyID)
+			if err != nil {
+				yield(retiredBaselineRecord{}, err)
+				return
+			}
+			if row.DeadlineMillis <= t.cut.highWater {
+				continue
+			}
+			if current := receiptSnapshotReceiptEpoch(row.ID); epoch != current {
+				config, ok := t.policies[current]
+				if !ok || current == t.cut.epoch {
+					yield(retiredBaselineRecord{}, mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
+					return
+				}
+				checked, err := mutationreceipt.New(config)
+				if err != nil {
+					yield(retiredBaselineRecord{}, err)
+					return
+				}
+				epoch, policy, fingerprint = current, tarpRetiredEpochPolicy(config), checked.PolicyFingerprint()
+			}
+			if !yield(retiredBaselineRecord{row, policy, fingerprint}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// Each source has its own clock and per-epoch limits. The union writer checks
+// cross-row relationships over the distinct raw union, which contains every row
+// of each source; no second relationship set is needed to validate a source.
+type retiredBaselineInput struct {
+	active       mutationreceipt.Config
+	highWater    int64
+	policy       mutationreceipt.RetiredEpochPolicy
+	fingerprint  [32]byte
+	lastID       mutationreceipt.ID
+	entries      int
+	bytes        uint64
+	epochEntries int
+	epochBytes   uint64
+}
+
+func (v *retiredBaselineInput) check(record retiredBaselineRecord) error {
+	p, row := record.policy, record.receipt
+	if p.Epoch == v.active.Epoch {
+		return mutationreceipt.ErrActiveEpochReceipt
+	}
+	if v.entries > 0 && bytes.Compare(v.lastID[:], row.ID[:]) >= 0 {
+		return mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+	}
+	config := mutationreceipt.Config{Epoch: p.Epoch, Retention: p.Retention, MaxEntries: p.MaxEntries, MaxBytes: p.MaxBytes}
+	if v.epochEntries == 0 || p.Epoch != v.policy.Epoch {
+		policy, err := mutationreceipt.New(config)
+		if err != nil || policy.PolicyFingerprint() != record.fingerprint {
+			return errors.Join(mutationreceipt.ErrInvalidRetiredCatalogSnapshot, err)
+		}
+		v.epochEntries, v.epochBytes = 0, 0
+	} else if p != v.policy || record.fingerprint != v.fingerprint {
+		return mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+	}
+	cost := row.LogicalBytes()
+	if v.entries >= v.active.MaxEntries || cost > v.active.MaxBytes-v.bytes {
+		return mutationreceipt.ErrRetiredCatalogCapacity
+	}
+	if v.epochEntries >= p.MaxEntries || cost > p.MaxBytes-v.epochBytes {
+		return errors.Join(mutationreceipt.ErrInvalidRetiredCatalogSnapshot, mutationreceipt.ErrInvalidSnapshot)
+	}
+	if err := mutationreceipt.ValidateActiveSnapshotRow(config, v.highWater, row); err != nil {
+		return errors.Join(mutationreceipt.ErrInvalidRetiredCatalogSnapshot, err)
+	}
+	v.lastID, v.policy, v.fingerprint = row.ID, p, record.fingerprint
+	v.entries++
+	v.bytes += cost
+	v.epochEntries++
+	v.epochBytes += cost
+	return nil
+}
+
+type retiredBaselineWriter struct {
+	spool        *RetiredBaselineSpool
+	active       mutationreceipt.Config
+	batch        tarp.WriteBatch
+	pending      map[string]uint32
+	batchBytes   int
+	rawEntries   int
+	rawBytes     uint64
+	policy       mutationreceipt.RetiredEpochPolicy
+	fingerprint  [32]byte
+	epochEntries uint64
+	epochBytes   uint64
+}
+
+// reclaimRetiredBaselineSpool runs under the graph database's process lock.
+// The spool is a sibling because Tarp owns and validates every child of
+// its storage directory. Refuse to recurse into an unmarked directory.
+func reclaimRetiredBaselineSpool(dir string) error {
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("invalid receipt baseline spool workspace %q", dir)
+	}
+	owner, err := os.Lstat(filepath.Join(dir, retiredBaselineSpoolOwner))
+	if errors.Is(err, os.ErrNotExist) {
+		// A process can exit between creating the workspace and its marker.
+		return os.Remove(dir)
+	}
+	if err != nil {
+		return err
+	}
+	if !owner.Mode().IsRegular() || owner.Size() != 0 {
+		return fmt.Errorf("invalid receipt baseline spool owner in %q", dir)
+	}
+	return os.RemoveAll(dir)
+}
+
+func newRetiredBaselineSpool(ctx context.Context, dir string, highWater int64) (*RetiredBaselineSpool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := reclaimRetiredBaselineSpool(dir); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return nil, err
+	}
+	// Persist the marker before creating spool data so a reboot can safely
+	// distinguish this workspace from an unrelated sibling.
+	owner, err := os.OpenFile(filepath.Join(dir, retiredBaselineSpoolOwner), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, errors.Join(err, os.Remove(dir))
+	}
+	if err := errors.Join(owner.Sync(), owner.Close(), privatefile.SyncDirectory(dir)); err != nil {
+		return nil, errors.Join(err, os.RemoveAll(dir))
+	}
+	db, err := tarp.OpenContext(ctx, filepath.Join(dir, "rows"), tarp.Options{
+		BTreeMemoryBudgetBytes: 4 << 20, ValueCacheBudgetBytes: 64 << 20,
+		MaxRecordBytes: 33 << 20, ReadFileHandles: 8,
+	})
+	if err != nil {
+		return nil, errors.Join(err, os.RemoveAll(dir))
+	}
+	return &RetiredBaselineSpool{dir: dir, db: db, highWater: highWater}, nil
+}
+
+func (w *retiredBaselineWriter) flush(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w.batch.Len() == 0 {
+		return nil
+	}
+	if err := w.spool.db.Apply(&w.batch); err != nil {
+		return err
+	}
+	w.batch.Reset()
+	clear(w.pending)
+	w.batchBytes = 0
+	return nil
+}
+
+func (w *retiredBaselineWriter) relationship(ctx context.Context, key []byte, value uint32) error {
+	var previous uint32
+	if cached, ok := w.pending[string(key)]; ok {
+		previous = cached
+	} else {
+		raw, err := w.spool.db.GetContext(ctx, key)
+		if errors.Is(err, tarp.ErrNotFound) {
+			w.pending[string(key)] = value
+			w.batch.Put(key, binary.BigEndian.AppendUint32(nil, value))
+			w.batchBytes += len(key) + 4
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(raw) != 4 {
+			return mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+		}
+		previous = binary.BigEndian.Uint32(raw)
+	}
+	// Group cardinality can repeat. A position or contribution can appear
+	// only once after exact operation-ID duplicates have been folded.
+	if key[0] != retiredSpoolGroup || previous != value {
+		return errors.Join(mutationreceipt.ErrInvalidRetiredCatalogSnapshot, mutationreceipt.ErrInvalidSnapshot)
+	}
+	return nil
+}
+
+func (w *retiredBaselineWriter) finishEpoch() error {
+	if w.epochEntries == 0 {
+		return nil
+	}
+	config := mutationreceipt.Config{
+		Epoch: w.policy.Epoch, Retention: w.policy.Retention, MaxEntries: w.policy.MaxEntries, MaxBytes: w.policy.MaxBytes,
+	}
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(receiptSnapshotPolicy(config, w.fingerprint))
+	if err != nil {
+		return err
+	}
+	key := append([]byte{retiredSpoolPolicy}, w.policy.Epoch[:]...)
+	w.batch.Put(key, append(binary.BigEndian.AppendUint64(nil, w.epochEntries), raw...))
+	w.batchBytes += len(key) + 8 + len(raw)
+	w.spool.witness.addRetired(tarpRetiredPolicy, w.policy.Epoch[:], raw)
+	w.spool.epochs++
+	w.epochEntries, w.epochBytes = 0, 0
+	return nil
+}
+
+func (w *retiredBaselineWriter) add(ctx context.Context, record retiredBaselineRecord) error {
+	p, row := record.policy, record.receipt
+	if w.rawEntries == 0 || p.Epoch != w.policy.Epoch {
+		if err := w.finishEpoch(); err != nil {
+			return err
+		}
+		w.policy, w.fingerprint = p, record.fingerprint
+	} else if p != w.policy || record.fingerprint != w.fingerprint {
+		return mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+	}
+	cost := row.LogicalBytes()
+	if w.rawEntries >= w.active.MaxEntries || cost > w.active.MaxBytes-w.rawBytes {
+		return mutationreceipt.ErrRetiredCatalogCapacity
+	}
+	w.rawEntries++
+	w.rawBytes += cost
+	group := append(append([]byte{retiredSpoolGroup}, p.Epoch[:]...), row.Group[:]...)
+	if err := w.relationship(ctx, group, row.Count); err != nil {
+		return err
+	}
+	position := binary.BigEndian.AppendUint32(append(append([]byte{retiredSpoolPosition}, p.Epoch[:]...), row.Group[:]...), row.Index)
+	if err := w.relationship(ctx, position, 0); err != nil {
+		return err
+	}
+	if row.HasContrib {
+		contribution := append(append([]byte{retiredSpoolContribution}, p.Epoch[:]...), row.ContribID[:]...)
+		if err := w.relationship(ctx, contribution, 0); err != nil {
+			return err
+		}
+	}
+	if row.DeadlineMillis > w.spool.highWater {
+		if w.epochEntries >= uint64(p.MaxEntries) || cost > p.MaxBytes-w.epochBytes {
+			return errors.Join(mutationreceipt.ErrInvalidRetiredCatalogSnapshot, mutationreceipt.ErrInvalidSnapshot)
+		}
+		raw, err := encodeTarpReceipt(row)
+		if err != nil {
+			return err
+		}
+		identity := append(append([]byte(nil), p.Epoch[:]...), row.ID[:]...)
+		w.batch.Put(append([]byte{retiredSpoolRow}, identity...), raw)
+		w.batchBytes += 1 + len(identity) + len(raw)
+		w.spool.witness.addRetired(tarpRetiredRow, identity, raw)
+		w.spool.receipts++
+		w.epochEntries++
+		w.epochBytes += cost
+	}
+	if w.batch.Len() >= 128 || w.batchBytes >= 1<<20 {
+		return w.flush(ctx)
+	}
+	return ctx.Err()
+}
+
+func spoolRetiredBaselineUnion(
+	ctx context.Context, dir string, policy mutationreceipt.Config, highWater int64,
+	incoming mutationreceipt.RetiredCatalogSnapshot, selected *tarpReceiptTable,
+) (result *RetiredBaselineSpool, err error) {
+	if incoming.ClockHighWaterMillis < 0 || selected.cut.highWater < 0 {
+		return nil, mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+	}
+	if incoming.ClockHighWaterMillis > highWater || selected.cut.highWater > highWater {
+		return nil, mutationreceipt.ErrRetiredCatalogClockRollback
+	}
+	spool, err := newRetiredBaselineSpool(ctx, dir, highWater)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if result == nil {
+			err = errors.Join(err, spool.close())
+		}
+	}()
+	nextIncoming, stopIncoming := iter.Pull2(retiredSnapshotRows(ctx, incoming))
+	defer stopIncoming()
+	nextSelected, stopSelected := iter.Pull2(selected.retiredBaselineRows(ctx))
+	defer stopSelected()
+
+	a, ea, hasA := nextIncoming()
+	b, eb, hasB := nextSelected()
+	inputA := retiredBaselineInput{active: policy, highWater: incoming.ClockHighWaterMillis}
+	inputB := retiredBaselineInput{active: policy, highWater: selected.cut.highWater}
+	writer := retiredBaselineWriter{spool: spool, active: policy, pending: make(map[string]uint32)}
+	for hasA || hasB {
+		if err := errors.Join(ea, eb); err != nil {
+			return nil, err
+		}
+		order := bytes.Compare(a.receipt.ID[:], b.receipt.ID[:])
+		useA, useB := hasA && (!hasB || order <= 0), hasB && (!hasA || order >= 0)
+		if useA {
+			if err := inputA.check(a); err != nil {
+				return nil, err
+			}
+		}
+		if useB {
+			if err := inputB.check(b); err != nil {
+				return nil, err
+			}
+		}
+		if useA && useB && (a.policy != b.policy || a.fingerprint != b.fingerprint || !sameReceiptWALDecision(a.receipt, b.receipt)) {
+			return nil, mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+		}
+		row := b
+		if useA {
+			row = a
+		}
+		if err := writer.add(ctx, row); err != nil {
+			return nil, err
+		}
+		if useA {
+			a, ea, hasA = nextIncoming()
+		}
+		if useB {
+			b, eb, hasB = nextSelected()
+		}
+	}
+	if err := writer.finishEpoch(); err != nil {
+		return nil, err
+	}
+	if err := writer.flush(ctx); err != nil {
+		return nil, err
+	}
+	spool.snapshot, err = spool.db.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return spool, nil
+}

@@ -59,6 +59,7 @@ type receiptServingRuntime struct {
 	committedBaseline       [32]byte
 	operationAdmission      *receiptOperationAdmission
 	baselineCodec           ReceiptBaselineArchiveCodec
+	retiredSpoolPath        string
 	defaultTTL              time.Duration
 	configureGraph          func(*graphcache.GraphCache[string, *pb.Vertex]) error
 	installFault            func(receiptBaselineInstallFaultPoint) error
