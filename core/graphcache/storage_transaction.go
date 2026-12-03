@@ -332,8 +332,12 @@ func (c *GraphCache[S, T]) storageVerticesSettledOnCutLocked(
 	ctx context.Context, keys []S, owns func(S) bool, view *graphstore.ReadView,
 ) (err error) {
 	store := c.storage
-	if store == nil || !store.omitsPermanentConnectedVertices || !store.readsOmittedVertexSlots() ||
-		!c.canProveCleanConnectedVertexLocked() {
+	if store == nil || !store.omitsPermanentConnectedVertices || !store.readsOmittedVertexSlots() {
+		return nil
+	}
+	allowPermanent := c.canProveCleanConnectedVertexLocked()
+	allowFinite := c.releasesFiniteConnectedVerticesLocked()
+	if !allowPermanent && !allowFinite {
 		return nil
 	}
 	borrowed := view != nil
@@ -346,13 +350,13 @@ func (c *GraphCache[S, T]) storageVerticesSettledOnCutLocked(
 	}()
 	var checked bool
 	useSelectedIncidence := store.settledEdgeHeaderLineage != 0
-	allowFinite := c.releasesFiniteConnectedVerticesLocked()
 	for _, key := range keys {
 		if owns != nil && !owns(key) || (!useSelectedIncidence && c.isolatedVertexLocked(key)) || c.pendingVertexAbsenceLocked(key) != nil {
 			continue
 		}
 		_, expiry, present, cold := c.vertices.PeekResident(key)
-		if !present || !cold || (!allowFinite && !expiry.IsZero()) {
+		permanent := expiry.IsZero()
+		if !present || !cold || (permanent && !allowPermanent) || (!permanent && !allowFinite) {
 			continue
 		}
 		if view == nil {
@@ -370,7 +374,14 @@ func (c *GraphCache[S, T]) storageVerticesSettledOnCutLocked(
 		var proofErr error
 		if useSelectedIncidence {
 			var degree graphstore.TopologyDegree
-			degree, proofErr = c.selectedVertexReleaseDegreeLocked(ctx, view, key)
+			if permanent {
+				degree, proofErr = c.selectedVertexReleaseDegreeLocked(ctx, view, key)
+			} else {
+				incidence := &store.pendingProtectedIncidence
+				incidence.mu.RLock()
+				degree, proofErr = c.settledFiniteVertexPointDegreeLocked(ctx, view, key, len(incidence.byEndpoint[key]) != 0, false)
+				incidence.mu.RUnlock()
+			}
 			if proofErr == nil && degree == (graphstore.TopologyDegree{}) {
 				continue
 			}

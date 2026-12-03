@@ -6036,3 +6036,182 @@ func TestGraphOnlyLastProtectedAddSettlesFiniteEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
+	for _, resetFirst := range []bool{false, true} {
+		name := "Add acknowledges first"
+		if resetFirst {
+			name = "Reset acknowledges first"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+				service := rt.Executor()
+				deadline := time.Now().Add(time.Hour)
+				seed := &pb.Vertex{Key: "reset-tail", Value: &pb.Vertex_String_{String_: "reset endpoint"}, Expiration: timestamppb.New(deadline)}
+				if _, err := service.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: seed}); err != nil {
+					t.Fatal(err)
+				}
+				oldEdge := graphstore.EdgeKey[string]{Tail: "data:reset-tail", Head: "data:reset-head"}
+				if _, err := service.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: seed.Key, Head: "reset-head", Weight: 1}}); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := diskRows()
+				if err != nil {
+					t.Fatal(err)
+				}
+				old, err := rt.GraphStore().Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer old.Close()
+				checkPoint := func(key string, value string) {
+					t.Helper()
+					var found bool
+					var got *pb.Vertex
+					err := rt.graph.VisitVertices(ctx, []string{key}, func(_ string, v *pb.Vertex, present bool) {
+						got, found = v, present
+					})
+					if err != nil || !found || got.GetString_() != value {
+						t.Fatalf("Core point %q = %v/%t/%v", key, got, found, err)
+					}
+				}
+				checkOmitted := func(keys ...string) {
+					t.Helper()
+					for _, slot := range rt.graph.SnapshotVertices() {
+						if slices.Contains(keys, slot.Key) {
+							t.Fatalf("finite descriptor still resident: %+v", slot)
+						}
+					}
+					if err := rt.graph.StorageError(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				checkOmitted(oldEdge.Tail)
+				resetOrigin, addOrigin, putOrigin := hlc.NodeID{3}, hlc.NodeID{4}, hlc.NodeID{5}
+				at := rt.clock.Now().WallNs + 1
+				reset := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: resetOrigin[:], Seq: 1, Hlc: newHLC(at, resetOrigin),
+					Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_ReplicatedPutEdges{ReplicatedPutEdges: &pb.ReplicatedPutEdges{
+						Entries: []*pb.ReplicatedPutEdge{{Outcome: &pb.ReplicatedPutEdge_CausalBarrier{CausalBarrier: &pb.EdgeCausalBarrier{Tail: oldEdge.Tail, Head: oldEdge.Head}}}},
+					}}},
+				}
+				refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("hold the original owner")}
+				refuse := func(m *pb.Mutation) {
+					t.Helper()
+					stage := rt.tarp.stage
+					rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+						if err := stage(ctx, gen, snap, w, keys, writer); err != nil {
+							return err
+						}
+						return refusal
+					}
+					err := service.ApplyMutation(ctx, m)
+					rt.tarp.stage = stage
+					origin := hlcFromProto(m.GetHlc()).NodeID
+					pending := service.pendingMutations[origin][1]
+					if !errors.Is(err, refusal) || pending == nil || !pending.applied || requireCommittedOriginSequence(t, service, origin) != 0 {
+						t.Fatalf("failed to retain original %x: %v", origin, err)
+					}
+				}
+				refuse(reset)
+				pending := service.pendingMutations[resetOrigin][1]
+				if len(pending.walOp.(*graphPutEffectEnvelope).ownedReset) != 1 || rt.graph.EdgeCount() != 0 {
+					t.Fatal("terminal Put did not retain a detached Reset owner")
+				}
+				if err := rt.graph.VisitVertices(ctx, []string{oldEdge.Tail}, func(string, *pb.Vertex, bool) {
+					t.Fatal("same-endpoint point read crossed a detached Reset")
+				}); !errors.Is(err, graphcache.ErrStoredVertexPutPreimage) {
+					t.Fatalf("same-endpoint point read = %v", err)
+				}
+				acknowledge := func(m *pb.Mutation) {
+					t.Helper()
+					if err := service.ApplyMutation(ctx, m); err != nil || requireCommittedOriginSequence(t, service, hlcFromProto(m.GetHlc()).NodeID) != 1 {
+						t.Fatalf("acknowledge %x = %v", m.GetOrigin(), err)
+					}
+				}
+				newEdge := graphstore.EdgeKey[string]{Tail: "data:new-tail", Head: "data:new-head"}
+				id := graphcache.ContribID{9}
+				add := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: addOrigin[:], Seq: 1, Hlc: newHLC(at+1, addOrigin),
+					Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+						Edge: &pb.Edge{Tail: newEdge.Tail, Head: newEdge.Head, Weight: 3, Expiration: timestamppb.New(deadline)}, ContribId: id[:],
+					}}},
+				}
+				if resetFirst {
+					refuse(add)
+					acknowledge(reset)
+					if requireCommittedOriginSequence(t, service, addOrigin) != 0 {
+						t.Fatal("Reset acknowledgement crossed the pending Add")
+					}
+				}
+				acknowledge(add)
+				checkOmitted(newEdge.Tail, newEdge.Head)
+				checkPoint(newEdge.Tail, "")
+				checkPoint(newEdge.Head, "")
+				beforePut, err := rt.GraphStore().Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer beforePut.Close()
+				if _, found, err := rows.GetEdge(beforePut.Snapshot, beforePut.Generation, oldEdge); err != nil || found == resetFirst {
+					t.Fatalf("intermediate reset header = %t/%v", found, err)
+				}
+				if !resetFirst {
+					if requireCommittedOriginSequence(t, service, resetOrigin) != 0 {
+						t.Fatal("disjoint Add acknowledged the detached Reset")
+					}
+					if _, err := service.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "new-tail"}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+						t.Fatalf("public publication-gap guard = %v", err)
+					}
+				}
+				newDeadline := deadline.Add(time.Hour)
+				put := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: putOrigin[:], Seq: 1, Hlc: newHLC(at+2, putOrigin),
+					Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+						Vertex: &pb.Vertex{Key: newEdge.Tail, Value: &pb.Vertex_String_{String_: "replacement"}, Expiration: timestamppb.New(newDeadline)},
+					}}},
+				}
+				acknowledge(put)
+				checkOmitted(newEdge.Tail, newEdge.Head)
+				checkPoint(newEdge.Tail, "replacement")
+				if !resetFirst {
+					if requireCommittedOriginSequence(t, service, resetOrigin) != 0 {
+						t.Fatal("point Put acknowledged the detached Reset")
+					}
+					acknowledge(reset)
+				}
+				if service.publicationFaultCount != 0 {
+					t.Fatal("both originals must settle")
+				}
+				checkPoint(oldEdge.Tail, seed.GetString_())
+				checkOmitted(newEdge.Tail, newEdge.Head)
+				if got, err := service.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "new-tail"}); err != nil ||
+					got.GetVertex().GetString_() != "replacement" || !got.GetVertex().GetExpiration().AsTime().Equal(newDeadline) {
+					t.Fatalf("published Vertex = %v/%v", got, err)
+				}
+				if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, oldEdge); err != nil || !found {
+					t.Fatalf("old pin lost pre-Reset Edge: %t/%v", found, err)
+				}
+				if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, newEdge.Tail); err != nil || found {
+					t.Fatalf("old pin acquired disjoint Vertex: %t/%v", found, err)
+				}
+				prior, found, err := rows.GetVertex(beforePut.Snapshot, beforePut.Generation, newEdge.Tail)
+				if err != nil || !found || prior.Value != nil || !prior.Expiration.Equal(deadline) {
+					t.Fatalf("pre-Put pin = %+v/%t/%v", prior, found, err)
+				}
+				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, oldEdge); err != nil || found {
+						t.Fatalf("selected terminal header = %t/%v", found, err)
+					}
+					row, found, err := rows.GetSource(view.Snapshot, view.Generation, newEdge, graphstore.SourceID{ContribID: id})
+					want := graphstore.Source{HLC: hlcFromProto(add.GetHlc()), Weight: 3, Expiration: deadline}
+					if err != nil || !found || !row.Equal(want) {
+						t.Fatalf("selected disjoint Source = %+v/%t/%v", row, found, err)
+					}
+					return view.Rows().VerifyGraphMetadata(ctx)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}

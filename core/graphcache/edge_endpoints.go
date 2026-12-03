@@ -173,7 +173,7 @@ func (c *GraphCache[S, T]) omittedFiniteEdgeEndpointDegreeLocked(ctx context.Con
 	if err != nil || degree == (graphstore.TopologyDegree{}) {
 		return degree, err
 	}
-	return c.settledFiniteVertexWriterDegreeLocked(ctx, view, key)
+	return c.settledFiniteVertexWriterDegreeLocked(ctx, view, key, true)
 }
 
 func (s *storageResidency[S, T]) checkOmittedFiniteEndpointPreimage(ctx context.Context, view *graphstore.ReadView, key S,

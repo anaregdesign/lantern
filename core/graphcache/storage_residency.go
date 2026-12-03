@@ -114,6 +114,19 @@ func (s *storageResidency[S, T]) detachedReset(key graphstore.EdgeKey[S]) *weigh
 	return s.detachedResets[key]
 }
 
+// The Graph latch excludes new detached owners while a point cut checks
+// their existing admitted keys. An original ACK may retire an owner.
+func (s *storageResidency[S, T]) detachedResetTouchesVertex(key S) bool {
+	s.detachedMu.RLock()
+	defer s.detachedMu.RUnlock()
+	for edge := range s.detachedResets {
+		if edge.Tail == key || edge.Head == key {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *storageResidency[S, T]) retainDetachedReset(key graphstore.EdgeKey[S], bucket *weight) {
 	s.detachedMu.Lock()
 	defer s.detachedMu.Unlock()

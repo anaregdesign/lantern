@@ -211,7 +211,7 @@ func (c *GraphCache[S, T]) protectedEdgeWriteEndpointDegreeLocked(ctx context.Co
 		}
 		proofs = append(proofs, proof)
 	}
-	if err := c.checkSettledFiniteVertexIncidenceScopeLocked(view, key, false); err != nil {
+	if err := c.checkSettledFiniteVertexIncidenceScopeLocked(view, key, false, true); err != nil {
 		return graphstore.TopologyDegree{}, err
 	}
 	physical, err := c.committedEndpointIncidenceLocked(ctx, view, key)

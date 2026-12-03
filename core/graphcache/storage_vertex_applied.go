@@ -93,21 +93,8 @@ func (c *GraphCache[S, T]) checkOmittedVertexIncidenceLocked(ctx context.Context
 ) error {
 	if c.usesSettledUnprojectedEdgeHeadersLocked() {
 		if scope.connected && scope.point && !meta.Expiration.IsZero() {
-			if err := c.checkSettledFiniteVertexIncidenceScopeLocked(cut, key, scope.pendingIncidence); err != nil {
-				return err
-			}
-			physical, err := c.storedTopologyDegreeOnCutLocked(cut, key)
-			if err != nil {
-				return err
-			}
-			// A raw point read can pin storage between an Edge writer's
-			// selection and its acknowledgement. The selected witness must
-			// still match the applied cut before interpreting adjacency.
-			degree, err := c.settledEndpointIncidenceLocked(ctx, cut, key, physical, normalizeSettledRetirements)
-			if err != nil {
-				return err
-			}
-			if err := c.checkCommittedEndpointAdjacencyLocked(ctx, cut, key, physical); err != nil || degree == (graphstore.TopologyDegree{}) {
+			degree, err := c.settledFiniteVertexPointDegreeLocked(ctx, cut, key, scope.pendingIncidence, normalizeSettledRetirements)
+			if err != nil || degree == (graphstore.TopologyDegree{}) {
 				return err
 			}
 			return c.checkConnectedVertexFloorsOnCutLocked(ctx, cut, key)
@@ -133,15 +120,44 @@ func (c *GraphCache[S, T]) checkOmittedVertexIncidenceLocked(ctx context.Context
 // A repaired protected Add can leave a finite endpoint unprojected. Exact
 // operations may use its selected incidence while no pending owner can
 // change that endpoint on the admitted cut.
-func (c *GraphCache[S, T]) checkSettledFiniteVertexIncidenceScopeLocked(view *graphstore.ReadView, key S, pendingProtected bool) error {
-	if pendingProtected || c.storage.hasDetachedReset.Load() || len(c.storage.pendingEdgeTopology.byEndpoint[key]) != 0 {
+func (c *GraphCache[S, T]) checkSettledFiniteVertexIncidenceScopeLocked(view *graphstore.ReadView, key S, pendingProtected, point bool) error {
+	store := c.storage
+	if pendingProtected || len(store.pendingEdgeTopology.byEndpoint[key]) != 0 {
 		return ErrStoredVertexPutPreimage
 	}
-	ready, err := c.storage.rows.HasIncomingEdgeIndex(view.Snapshot, view.Generation)
+	// A terminal Reset can keep a detached bucket for masked Sources even
+	// after its topology edit was acknowledged. Check the owner itself.
+	if store.hasDetachedReset.Load() &&
+		(!point || !c.releasesFiniteConnectedVerticesLocked() || store.detachedResetTouchesVertex(key)) {
+		return ErrStoredVertexPutPreimage
+	}
+	ready, err := store.rows.HasIncomingEdgeIndex(view.Snapshot, view.Generation)
 	if err == nil && !ready {
 		return fmt.Errorf("%w: finite Vertex has no certified incoming Edge index", graphstore.ErrInvalidRow)
 	}
 	return err
+}
+
+func (c *GraphCache[S, T]) settledFiniteVertexPointDegreeLocked(
+	ctx context.Context, view *graphstore.ReadView, key S, pendingProtected, normalizeSettledRetirements bool,
+) (graphstore.TopologyDegree, error) {
+	if err := c.checkSettledFiniteVertexIncidenceScopeLocked(view, key, pendingProtected, true); err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	physical, err := c.storedTopologyDegreeOnCutLocked(view, key)
+	if err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	// A point read can pin between selection and acknowledgement. Check
+	// the selected witness before interpreting its adjacency as applied.
+	degree, err := c.settledEndpointIncidenceLocked(ctx, view, key, physical, normalizeSettledRetirements)
+	if err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	if err := c.checkCommittedEndpointAdjacencyLocked(ctx, view, key, physical); err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	return degree, nil
 }
 
 // Receipt endpoint and mutation owners need the canonical header and its
@@ -298,7 +314,7 @@ func (c *GraphCache[S, T]) readReceiptTopologyVertexPreimageLocked(ctx context.C
 			return storedVertexBefore{}, fmt.Errorf("%w: ineligible omitted connected Vertex descriptor", graphstore.ErrInvalidRow)
 		}
 		if !entry.meta.Expiration.IsZero() {
-			if err := c.checkSettledFiniteVertexIncidenceScopeLocked(view, key, false); err != nil {
+			if err := c.checkSettledFiniteVertexIncidenceScopeLocked(view, key, false, false); err != nil {
 				return storedVertexBefore{}, err
 			}
 		}
@@ -311,9 +327,9 @@ func (c *GraphCache[S, T]) readReceiptTopologyVertexPreimageLocked(ctx context.C
 
 // The publisher pins the selected cut and holds the protected incidence
 // read latch. Finite point and prefix writers accept only settled incidence.
-func (c *GraphCache[S, T]) settledFiniteVertexWriterDegreeLocked(ctx context.Context, view *graphstore.ReadView, key S) (graphstore.TopologyDegree, error) {
+func (c *GraphCache[S, T]) settledFiniteVertexWriterDegreeLocked(ctx context.Context, view *graphstore.ReadView, key S, point bool) (graphstore.TopologyDegree, error) {
 	pending := len(c.storage.pendingProtectedIncidence.byEndpoint[key]) != 0
-	if err := c.checkSettledFiniteVertexIncidenceScopeLocked(view, key, pending); err != nil {
+	if err := c.checkSettledFiniteVertexIncidenceScopeLocked(view, key, pending, point); err != nil {
 		return graphstore.TopologyDegree{}, err
 	}
 	degree, err := c.committedEndpointIncidenceLocked(ctx, view, key)
@@ -332,7 +348,7 @@ func (c *GraphCache[S, T]) readNativeOmittedVertexPreimageLocked(ctx context.Con
 		incidence.mu.RLock()
 		defer incidence.mu.RUnlock()
 		var err error
-		degree, err = c.settledFiniteVertexWriterDegreeLocked(ctx, view, key)
+		degree, err = c.settledFiniteVertexWriterDegreeLocked(ctx, view, key, true)
 		if err != nil {
 			return entry, err
 		}

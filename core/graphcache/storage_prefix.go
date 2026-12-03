@@ -251,7 +251,7 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 			case settledGraphOnly && !before.meta.Expiration.IsZero():
 				// The active topology has no dictionary witness for isolation.
 				// The absence owner already checked the primary on this pin.
-				degree, err := c.settledFiniteVertexWriterDegreeLocked(ctx, view, key)
+				degree, err := c.settledFiniteVertexWriterDegreeLocked(ctx, view, key, false)
 				if err != nil {
 					return err
 				}
