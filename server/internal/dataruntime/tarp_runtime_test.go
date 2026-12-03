@@ -1,7 +1,9 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -133,6 +136,125 @@ func TestTarpRuntimeRestoresLocalGraphAndRetainedRelay(t *testing.T) {
 	edge, err = s.GetEdge(t.Context(), &pb.GetEdgeRequest{Tail: "a", Head: "b"})
 	if err != nil || edge.GetEdge().GetWeight() != 6 {
 		t.Fatalf("next restored edge %v, %v", edge, err)
+	}
+}
+
+func TestTarpNamespacedGraphOnlyStartupRejectsWrongTopologyWithMatchingTotals(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	open := func(db *graphstore.DB) (*ServingRuntime, error) {
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+		if err != nil {
+			return nil, err
+		}
+		return NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, keyspace.Version)
+	}
+	fresh, err := graphstore.Open(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fresh.Close() })
+	seed, err := open(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = seed.Close() })
+	origin := hlc.NodeID{2}
+	edge := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+	id := graphcache.ContribID{1}
+	if err := seed.Executor().ApplyMutation(ctx, &pb.Mutation{
+		NamespaceFormat: keyspace.Version,
+		Origin:          origin[:],
+		Seq:             1,
+		Hlc:             newHLC(time.Now().UnixNano(), origin),
+		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: edge.Tail, Head: edge.Head, Weight: 5}, ContribId: id[:],
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := graphstore.OpenExisting(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	want := graphstore.TopologyStats{NonemptyTails: 1, Edges: 1}
+	if got, err := old.Rows().VerifyTopology(ctx); err != nil || got != want {
+		t.Fatalf("original durable topology = %+v/%v, want %+v", got, err, want)
+	}
+	for _, key := range []string{edge.Tail, edge.Head} {
+		if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || found {
+			t.Fatalf("protected replay unexpectedly created endpoint %q: %t/%v", key, found, err)
+		}
+	}
+	// Bypass the derived-row writer to corrupt the dangling endpoint degrees.
+	// Both replacement values are valid encodings. The Edge totals stay exact.
+	encodedOutgoing := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, 0), 1)
+	encodedIncoming := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, 1), 0)
+	var outgoingKey, incomingKey []byte
+	for row, err := range old.Rows().Records(ctx) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.Key[0] != 'G' {
+			continue
+		}
+		switch {
+		case bytes.Equal(row.Value, encodedOutgoing):
+			if outgoingKey != nil {
+				t.Fatal("ambiguous outgoing degree fixture")
+			}
+			outgoingKey = bytes.Clone(row.Key)
+		case bytes.Equal(row.Value, encodedIncoming):
+			if incomingKey != nil {
+				t.Fatal("ambiguous incoming degree fixture")
+			}
+			incomingKey = bytes.Clone(row.Key)
+		}
+	}
+	if outgoingKey == nil || incomingKey == nil {
+		t.Fatal("fixture did not persist both endpoint degrees")
+	}
+	if err := db.Update(func(_ uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+		w.Put(outgoingKey, encodedIncoming)
+		w.Put(incomingKey, encodedOutgoing)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revision := db.CommittedRevision()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		stats, certified, err := rows.GetTopologyStats(view.Snapshot, view.Generation)
+		if err != nil || !certified || stats != want {
+			t.Fatalf("corruption changed totals: %+v/%t/%v", stats, certified, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := open(db)
+	if runtime != nil {
+		t.Cleanup(func() { _ = runtime.Close() })
+	}
+	if runtime != nil || !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "topology degree") {
+		t.Fatalf("startup accepted wrong endpoint degrees: %v/%v", runtime, err)
+	}
+	if got, err := old.Rows().VerifyTopology(ctx); err != nil || got != want || db.CommittedRevision() != revision {
+		t.Fatalf("failed startup changed the old pin or revision: %+v/%v, revision=%d/%d", got, err, db.CommittedRevision(), revision)
 	}
 }
 

@@ -2,6 +2,7 @@ package topology
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"math"
@@ -17,7 +18,9 @@ type topologyCount struct {
 
 // groupedTopology scans one ordered Edge family. The first encoded identity
 // is the tail in the primary family and the head in the incoming family.
-func groupedTopology(ctx context.Context, snap *tarp.Snapshot, gen uint64, family byte) iter.Seq2[topologyCount, error] {
+func groupedTopology(ctx context.Context, snap *tarp.Snapshot, gen uint64, family byte,
+	checkPair func(rowcodec.EdgeTuple) error,
+) iter.Seq2[topologyCount, error] {
 	return func(yield func(topologyCount, error) bool) {
 		prefix, err := rowcodec.FamilyPrefix(gen, family)
 		if err != nil {
@@ -40,6 +43,12 @@ func groupedTopology(ctx context.Context, snap *tarp.Snapshot, gen uint64, famil
 				yield(topologyCount{}, fmt.Errorf("%w: decode topology Edge: %w", rowcodec.ErrInvalidRow, err))
 				return
 			}
+			if checkPair != nil {
+				if err := checkPair(tuple); err != nil {
+					yield(topologyCount{}, err)
+					return
+				}
+			}
 			if current.count != 0 && current.identity != tuple.Tail {
 				if !yield(current, nil) {
 					return
@@ -59,11 +68,35 @@ func groupedTopology(ctx context.Context, snap *tarp.Snapshot, gen uint64, famil
 }
 
 func BuildDegrees(ctx context.Context, snap *tarp.Snapshot, gen uint64, stage func([]byte, Degree) error) (Stats, error) {
+	return buildDegrees(ctx, snap, gen, stage, nil)
+}
+
+// VerifyDegrees checks each primary's exact incoming companion while walking
+// the same ordered degree streams. Equal totals then rule out orphan pairs.
+func VerifyDegrees(ctx context.Context, snap *tarp.Snapshot, gen uint64, verify func([]byte, Degree) error) (Stats, error) {
+	return buildDegrees(ctx, snap, gen, verify, func(edge rowcodec.EdgeTuple) error {
+		edge.Header.Family = rowcodec.IncomingEdgeFamily
+		edge.Tail, edge.Head = edge.Head, edge.Tail
+		key, err := rowcodec.EncodeEdgeKey(edge)
+		if err != nil {
+			return err
+		}
+		value, err := snap.GetContext(ctx, key)
+		if errors.Is(err, tarp.ErrNotFound) || err == nil && len(value) != 0 {
+			return fmt.Errorf("%w: missing or malformed exact incoming Edge projection", rowcodec.ErrInvalidRow)
+		}
+		return err
+	})
+}
+
+func buildDegrees(ctx context.Context, snap *tarp.Snapshot, gen uint64, stage func([]byte, Degree) error,
+	checkPair func(rowcodec.EdgeTuple) error,
+) (Stats, error) {
 	var stats Stats
 	var incomingEdges uint64
-	nextIn, stopIn := iter.Pull2(groupedTopology(ctx, snap, gen, rowcodec.IncomingEdgeFamily))
+	nextIn, stopIn := iter.Pull2(groupedTopology(ctx, snap, gen, rowcodec.IncomingEdgeFamily, nil))
 	defer stopIn()
-	nextOut, stopOut := iter.Pull2(groupedTopology(ctx, snap, gen, rowcodec.EdgeFamily))
+	nextOut, stopOut := iter.Pull2(groupedTopology(ctx, snap, gen, rowcodec.EdgeFamily, checkPair))
 	defer stopOut()
 	in, inErr, hasIn := nextIn()
 	out, outErr, hasOut := nextOut()

@@ -73,6 +73,15 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 			witness != startup.witness || !sameEdgeFloorCensus(census, startup.normalized)) {
 			return fmt.Errorf("%w: omitted Edge floor cut drifted after private recovery", graphstore.ErrInvalidRow)
 		}
+		if c.storage.omitsPermanentConnectedVertices && c.storage.topologyRequired {
+			topology, err := view.Rows().VerifyTopology(ctx)
+			if err != nil {
+				return err
+			}
+			if freshOmission && topology.Edges != 0 {
+				return fmt.Errorf("%w: fresh Edge topology is not empty", graphstore.ErrInvalidRow)
+			}
+		}
 		if err := c.verifyEdgeCausalCensusLocked(ctx, view, census, omitBarriers, omitDeadlines); err != nil {
 			return err
 		}
