@@ -42,6 +42,7 @@ type Sorter struct {
 	ctx            context.Context
 	maxRecordBytes int64
 	dir            string
+	exactDirectory bool
 	pending        map[string]rowChange
 	bytes          int
 	levels         []*rowRun
@@ -51,6 +52,11 @@ type Sorter struct {
 // New uses directory for temporary runs and bounds each scratch record.
 func New(ctx context.Context, directory string, maxRecordBytes int64) *Sorter {
 	return &Sorter{ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes}
+}
+
+// NewInDirectory keeps every run in the explicitly supplied scratch directory.
+func NewInDirectory(ctx context.Context, directory string, maxRecordBytes int64) *Sorter {
+	return &Sorter{ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes, exactDirectory: true}
 }
 
 // Set adds the next edit for a byte key. The sorter retains its own value.
@@ -197,7 +203,7 @@ func (r *rowRun) close() error {
 }
 
 func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
-	file, err := openRowRunFile(s.dir)
+	file, err := openRowRunFile(s.dir, s.exactDirectory)
 	if err != nil {
 		return nil, err
 	}
@@ -238,12 +244,15 @@ func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
 	return &rowRun{file, size}, nil
 }
 
-func openUnlinkedRowRunFile(directory string) (*os.File, error) {
+func openUnlinkedRowRunFile(directory string, exact bool) (*os.File, error) {
 	// Filesystems without unnamed files use an unlinked file outside the
 	// sealed Tarp directory. The OS temp directory also supports stores
 	// whose parent is managed by a different user or mounted read-only.
-	file, err := os.CreateTemp(filepath.Dir(directory), ".lantern-row-plan-")
-	if errors.Is(err, os.ErrPermission) || isReadOnlyPlanDir(err) {
+	if !exact {
+		directory = filepath.Dir(directory)
+	}
+	file, err := os.CreateTemp(directory, ".lantern-row-plan-")
+	if !exact && (errors.Is(err, os.ErrPermission) || isReadOnlyPlanDir(err)) {
 		file, err = os.CreateTemp("", ".lantern-row-plan-")
 	}
 	if err != nil {

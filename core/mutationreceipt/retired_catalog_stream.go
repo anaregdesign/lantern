@@ -23,14 +23,29 @@ type RetiredSnapshotValidator struct {
 	epochBytes    uint64
 	previousID    ID
 	relationships snapshotRelationships
+	record        func(SnapshotRelationship) error
 }
 
 func NewRetiredSnapshotValidator(config RetiredCatalogConfig) (*RetiredSnapshotValidator, error) {
+	return newRetiredSnapshotValidator(config, nil)
+}
+
+// NewRetiredSnapshotValidatorRecordingRelationships validates rows and their
+// original epoch policies, and passes relationship evidence to record. The
+// caller must complete relationship validation before accepting the catalog.
+func NewRetiredSnapshotValidatorRecordingRelationships(config RetiredCatalogConfig, record func(SnapshotRelationship) error) (*RetiredSnapshotValidator, error) {
+	if record == nil {
+		return nil, ErrInvalidRetiredCatalogSnapshot
+	}
+	return newRetiredSnapshotValidator(config, record)
+}
+
+func newRetiredSnapshotValidator(config RetiredCatalogConfig, record func(SnapshotRelationship) error) (*RetiredSnapshotValidator, error) {
 	highWater, err := validateRetiredCatalogConfig(config)
 	if err != nil {
 		return nil, err
 	}
-	return &RetiredSnapshotValidator{config: config, highWater: highWater}, nil
+	return &RetiredSnapshotValidator{config: config, highWater: highWater, record: record}, nil
 }
 
 // Add validates one live row with its original epoch policy.
@@ -50,7 +65,9 @@ func (v *RetiredSnapshotValidator) Add(policy RetiredEpochPolicy, receipt Receip
 		}
 		v.policy = policy
 		v.epochEntries, v.epochBytes, v.previousID = 0, 0, ID{}
-		v.relationships = newSnapshotRelationships()
+		if v.record == nil {
+			v.relationships = newSnapshotRelationships()
+		}
 	} else if policy != v.policy {
 		return ErrInvalidRetiredCatalogSnapshot
 	}
@@ -66,7 +83,11 @@ func (v *RetiredSnapshotValidator) Add(policy RetiredEpochPolicy, receipt Receip
 	if err := validateSnapshotReceipt(receipt, policy.Epoch, policy.Retention.Milliseconds(), v.highWater); err != nil {
 		return errors.Join(ErrInvalidRetiredCatalogSnapshot, err)
 	}
-	if err := v.relationships.add(receipt); err != nil {
+	if v.record == nil {
+		if err := v.relationships.add(receipt); err != nil {
+			return errors.Join(ErrInvalidRetiredCatalogSnapshot, err)
+		}
+	} else if err := v.record(snapshotRelationship(policy.Epoch, receipt)); err != nil {
 		return errors.Join(ErrInvalidRetiredCatalogSnapshot, err)
 	}
 	if receipt.Result != nil && len(receipt.Result) == 0 {

@@ -368,13 +368,17 @@ func DecodeOwnedReceiptSnapshotFrames(
 }
 
 type sealedReceiptSnapshotInput struct {
-	graph ReceiptBaselineGraphSource
-	rows  func(context.Context) iter.Seq2[*pb.SnapshotResponse, error]
+	graph         ReceiptBaselineGraphSource
+	rows          func(context.Context) iter.Seq2[*pb.SnapshotResponse, error]
+	scratchDir    string
+	receiptFrames uint64
 }
 
 // DecodeSealedReceiptSnapshot validates the native Snapshot with one receipt
 // frame at a time. The envelope holds the original header and footer, and
 // the receipt, Graph and floor readers check their privately sealed spool.
+// Relationship postings may spill in scratchDir and must be fully verified
+// before any cursor is handed off. receiptFrames counts the received rows.
 func DecodeSealedReceiptSnapshot(
 	ctx context.Context,
 	envelope [2]*pb.SnapshotResponse,
@@ -382,12 +386,14 @@ func DecodeSealedReceiptSnapshot(
 	source ReceiptBaselineGraphSource,
 	expected mutationreceipt.Config,
 	retiredConfig mutationreceipt.RetiredCatalogConfig,
+	scratchDir string,
+	receiptFrames uint64,
 ) (ReceiptWholeStateCapture, error) {
-	if source == nil || rows == nil {
-		return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot requires receipt and graph sources")
+	if source == nil || rows == nil || scratchDir == "" {
+		return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot requires receipt and graph sources and a scratch directory")
 	}
 	return decodeReceiptSnapshotFrames(ctx, envelope[:], expected, retiredConfig, receiptSnapshotTakeFrames,
-		&sealedReceiptSnapshotInput{graph: source, rows: rows})
+		&sealedReceiptSnapshotInput{graph: source, rows: rows, scratchDir: scratchDir, receiptFrames: receiptFrames})
 }
 
 func validateCanonicalReceiptEnvelope(ctx context.Context, capture ReceiptWholeStateCapture, frames []*pb.SnapshotResponse, bodyStart int) error {
@@ -499,19 +505,11 @@ func decodeReceiptSnapshotFrames(
 	var activeValidator *mutationreceipt.ActiveSnapshotValidator
 	var retiredValidator *mutationreceipt.RetiredSnapshotValidator
 	if sealed != nil {
-		activeValidator, err = mutationreceipt.NewActiveSnapshotValidator(config, state)
-		if err != nil {
-			return ReceiptWholeStateCapture{}, err
-		}
 		retiredCounts = make([]uint64, len(retiredState.Epochs))
 		// The wire collector and the active service policy independently
 		// limit retired evidence. The tighter aggregate limits apply.
 		retiredConfig.MaxEntries = min(retiredConfig.MaxEntries, config.MaxEntries)
 		retiredConfig.MaxBytes = min(retiredConfig.MaxBytes, config.MaxBytes)
-		retiredValidator, err = mutationreceipt.NewRetiredSnapshotValidator(retiredConfig)
-		if err != nil {
-			return ReceiptWholeStateCapture{}, err
-		}
 	}
 	originLast, origins, err := validateReceiptSnapshotWireOrigins(header, cutoff)
 	if err != nil {
@@ -570,24 +568,39 @@ func decodeReceiptSnapshotFrames(
 	var source ReceiptBaselineGraphSource
 	if sealed != nil {
 		source = sealed.graph
-		for frame, err := range sealed.rows(ctx) {
+		err := verifyReceiptSnapshotRelationships(ctx, sealed.scratchDir, sealed.receiptFrames, config.Epoch, func(record func(mutationreceipt.SnapshotRelationship) error) error {
+			var err error
+			activeValidator, err = mutationreceipt.NewActiveSnapshotValidatorRecordingRelationships(config, state, record)
 			if err != nil {
-				return ReceiptWholeStateCapture{}, err
+				return err
 			}
-			if err := ctx.Err(); err != nil {
-				return ReceiptWholeStateCapture{}, err
+			retiredValidator, err = mutationreceipt.NewRetiredSnapshotValidatorRecordingRelationships(retiredConfig, record)
+			if err != nil {
+				return err
 			}
-			if err := ValidateReceiptSnapshotFrame(frame); err != nil {
-				return ReceiptWholeStateCapture{}, err
-			}
-			if header.GetNamespaceFormat() != "" {
-				if err := validatePhysicalDataIdentities(frame.ProtoReflect()); err != nil {
-					return ReceiptWholeStateCapture{}, fmt.Errorf("snapshot crosses physical data boundary: %w", err)
+			for frame, err := range sealed.rows(ctx) {
+				if err != nil {
+					return err
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := ValidateReceiptSnapshotFrame(frame); err != nil {
+					return err
+				}
+				if header.GetNamespaceFormat() != "" {
+					if err := validatePhysicalDataIdentities(frame.ProtoReflect()); err != nil {
+						return fmt.Errorf("snapshot crosses physical data boundary: %w", err)
+					}
+				}
+				if err := appendReceipt(frame.GetReceipt()); err != nil {
+					return err
 				}
 			}
-			if err := appendReceipt(frame.GetReceipt()); err != nil {
-				return ReceiptWholeStateCapture{}, err
-			}
+			return nil
+		})
+		if err != nil {
+			return ReceiptWholeStateCapture{}, err
 		}
 	} else {
 		for i, frame := range frames[1 : len(frames)-1] {

@@ -350,7 +350,10 @@ func (c *ReceiptSnapshotCollector) collect(
 	var capture dataruntime.ReceiptWholeStateCapture
 	if nativeInstall {
 		wireHeader = envelope[0].GetHeader()
-		capture, err = dataruntime.DecodeSealedReceiptSnapshot(ctx, envelope, sealed.receiptRows, sealed, c.config.ExpectedPolicy, retiredConfig)
+		capture, err = dataruntime.DecodeSealedReceiptSnapshot(
+			ctx, envelope, sealed.receiptRows, sealed, c.config.ExpectedPolicy, retiredConfig,
+			c.config.TempDir, sealed.receipts.frames,
+		)
 	} else {
 		frames := make([]*pb.SnapshotResponse, 0, int(frameCount))
 		err = visitVerifiedReceiptSnapshotSpool(ctx, spool, frameCount, canonicalSpoolSize, digest, c.config.Limits, func(_ uint64, raw []byte) error {
