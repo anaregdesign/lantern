@@ -22,6 +22,7 @@ type stagedEdgeAdd[S comparable, T any] struct {
 	storedOwner         *StoredEdgeAddOwner[S, T]
 	retainedIncidence   bool
 	overlapsStoredOwner bool
+	promotedUnprojected int
 	floorReads          AppliedEdgeRemovals[S]
 }
 
@@ -319,6 +320,10 @@ func (s *stagedEdgeAdd[S, T]) rollbackEdgesLocked() {
 	}
 	c.edges.edgeCount = s.edgeCount
 	c.edges.mu.Unlock()
+	if s.promotedUnprojected != 0 {
+		c.storage.unprojectedEdgeCount += s.promotedUnprojected
+		s.promotedUnprojected = 0
+	}
 	for _, key := range s.promotedEndpoints {
 		c.vertices.Detach(key)
 	}

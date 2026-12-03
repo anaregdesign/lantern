@@ -886,6 +886,9 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 		return errStorageStageClosed
 	}
 	stage := tx.stage
+	if count := len(stage.storedAppend.unprojected); count != 0 && count > stage.cache.storage.unprojectedEdgeCount {
+		return stage.cache.storage.fence(fmt.Errorf("%w: retained Edge Adds exceed unprojected occupancy", graphstore.ErrInvalidRow))
+	}
 	if stage.overlapsStoredOwner {
 		if !scoped {
 			return errStoredEdgeAddNeedsOwner
@@ -928,6 +931,8 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 		bucket.mu.Unlock()
 		if _, unprojected := stage.storedAppend.unprojected[plan.key]; unprojected {
 			stage.installNewEdgePlanLocked(plan)
+			stage.cache.storage.unprojectedEdgeCount--
+			stage.promotedUnprojected++
 		}
 	}
 	stage.retainedIncidence = scoped

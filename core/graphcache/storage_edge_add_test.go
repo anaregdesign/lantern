@@ -63,10 +63,7 @@ func TestStoredAddUsesCertifiedUnprojectedExistingEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = old.Close() })
-	if graph.usesSettledUnprojectedEdgeHeadersLocked() || graph.removeEdgeBucketLocked(key.Tail, key.Head) == nil {
-		t.Fatal("fixture requires a restored Edge in the default complete projection")
-	}
-	graph.storage.settledEdgeHeaderLineage = old.Lineage()
+	prepareTestUnprojectedEdges(t, graph, old, key)
 	scope := StorageKeys[string]{Edges: []EdgeKey[string]{key}}
 	item := func(id byte, weight float32) EdgeItem[string] {
 		return EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{id}, Weight: weight}
@@ -140,20 +137,35 @@ func TestStoredAddUsesCertifiedUnprojectedExistingEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx.Commit()
-	if graph.edges.bucket(key.Tail, key.Head) != nil {
-		t.Fatal("successful WAL hydrated the settled Edge")
+	if graph.edges.bucket(key.Tail, key.Head) != nil || graph.EdgeCount() != 1 || graph.storage.unprojectedEdgeCount != 1 {
+		t.Fatal("successful WAL hydrated the settled Edge or changed its occupancy")
 	}
 	verifyCurrent(0, 3)
 	verify(old, large, 1)
 
-	tx = begin([]EdgeItem[string]{item(4, 3)}, stamp(3), EdgeAddOutcomes{{Effective: 3, Accepted: true}})
+	refusedItems := []EdgeItem[string]{item(4, 3)}
+	refusedOutcomes := EdgeAddOutcomes{{Effective: 3, Accepted: true}}
 	refused := errors.New("refuse the ordinary Add WAL")
-	if err := write(tx, refused); !errors.Is(err, refused) {
-		t.Fatalf("staged ordinary Add = %v, want definite refusal", err)
+	retainRefusal := func() *EdgeAddTransaction[string, string] {
+		t.Helper()
+		tx := begin(refusedItems, stamp(3), refusedOutcomes)
+		if err := write(tx, refused); !errors.Is(err, refused) {
+			t.Fatalf("staged ordinary Add = %v, want definite refusal", err)
+		}
+		if err := tx.RetainStoredEdgeAppend(true); err != nil {
+			t.Fatal(err)
+		}
+		if graph.edgeCountLocked() != 1 || graph.storage.unprojectedEdgeCount != 0 || graph.edges.bucket(key.Tail, key.Head) == nil {
+			t.Fatal("retained Add did not transfer the existing occupancy to its pending bucket")
+		}
+		return tx
 	}
-	if err := tx.RetainStoredEdgeAppend(true); err != nil {
-		t.Fatal(err)
+	tx = retainRefusal()
+	tx.Abort()
+	if graph.EdgeCount() != 1 || graph.storage.unprojectedEdgeCount != 1 || graph.edges.bucket(key.Tail, key.Head) != nil {
+		t.Fatal("aborted retained Add did not restore unprojected occupancy")
 	}
+	tx = retainRefusal()
 	owner := tx.StoredEdgeAddOwner()
 	if owner == nil || !owner.RequiresIsolatedStorage() {
 		t.Fatal("refused Add lost its original Source owner")
@@ -164,6 +176,9 @@ func TestStoredAddUsesCertifiedUnprojectedExistingEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner.StoragePublished()
+	if graph.EdgeCount() != 1 {
+		t.Fatal("repaired Add changed total occupancy")
+	}
 	verifyCurrent(3, 4)
 	verify(old, large, 1)
 }
