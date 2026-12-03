@@ -48,7 +48,7 @@ func newLoggerWithLevel(o ObservabilityConfig, w io.Writer, level slog.Leveler) 
 
 // NewDomainMetrics registers the Lantern-specific `lantern_*` collectors on
 // the shared Prometheus registry. WireDomainMetrics binds the selected
-// runtime's lock-consistent cache, causal, search, and replication samplers.
+// runtime's cache, causal, search, storage, and replication samplers.
 // The GC hooks themselves are installed separately by WireCacheGCHooks so the
 // metrics adapter can be multiplexed with the structured per-tick log (#223).
 func NewDomainMetrics(reg *prometheus.Registry, o ObservabilityConfig) *domainmetrics.DomainMetrics {
@@ -67,6 +67,7 @@ func WireDomainMetrics(
 	runtime *dataruntime.ServingRuntime,
 	m *domainmetrics.DomainMetrics,
 ) DomainMetricsWired {
+	m.BindTarpStorageSampler(runtime.TarpStorageObservations)
 	m.BindSampler(func() (int, int) {
 		return cache.VertexCount(), cache.EdgeCount()
 	})

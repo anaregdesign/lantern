@@ -1,0 +1,34 @@
+package tarpstorage
+
+import "github.com/anaregdesign/tarp"
+
+// Observation is a point-in-time view of one open Graph or Search handle.
+// Engine and cleaner values are sampled independently. A zero Observation
+// represents an unavailable handle.
+type Observation struct {
+	Open                   bool
+	BTreeMemoryBudgetBytes uint64
+	Engine                 tarp.Stats
+	PinnedRetiredDataBytes uint64
+	GraphReadViews         uint64 // GraphStore-owned views, including old generations
+	GraphPinnedGenerations uint64
+}
+
+// Observe reads engine accounting and the last cleaner observation without
+// taking a snapshot or performing I/O. btreeBudgetBytes is the budget supplied
+// to Open, with zero selecting the pinned Tarp B+tree default. Tarp permits
+// both samplers during Close.
+func Observe(db *tarp.DB, btreeBudgetBytes int64) Observation {
+	if db == nil {
+		return Observation{}
+	}
+	if btreeBudgetBytes == 0 {
+		btreeBudgetBytes = 128 << 20 // Tarp v0.17.0 B+tree default, absent from Stats.
+	}
+	return Observation{
+		Open:                   true,
+		BTreeMemoryBudgetBytes: uint64(btreeBudgetBytes),
+		Engine:                 db.Stats(),
+		PinnedRetiredDataBytes: uint64(max(0, db.AutoCompactionStatus().PinnedRetiredDataBytes)),
+	}
+}
