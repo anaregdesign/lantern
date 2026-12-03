@@ -413,7 +413,7 @@ func TestStoredBackupAdmissionReleasesCredits(t *testing.T) {
 			t.Fatal("saturated backup waited for the publication cut")
 		}
 	}()
-	if got := runtime.activeBackups.Load(); got != 2 {
+	if got := runtime.exportWork.count(logicalBackupWork); got != 2 {
 		t.Fatalf("active backups after rejection = %d, want 2", got)
 	}
 	stop(stopSecond, second)
@@ -427,13 +427,13 @@ func TestStoredBackupAdmissionReleasesCredits(t *testing.T) {
 		t.Fatalf("backup after send error = %v, frames=%d", err, len(success.records))
 	}
 	stop(stopFirst, first)
-	if got := runtime.activeBackups.Load(); got != 0 {
+	if got := runtime.exportWork.count(logicalBackupWork); got != 0 {
 		t.Fatalf("active backups after all callers returned = %d", got)
 	}
 	if err := backup(firstCtx, request, &recordingSender{}); connect.CodeOf(err) != connect.CodeCanceled {
 		t.Fatalf("pre-canceled backup = %v", err)
 	}
-	if got := runtime.activeBackups.Load(); got != 0 {
+	if got := runtime.exportWork.count(logicalBackupWork); got != 0 {
 		t.Fatalf("pre-canceled backup retained %d credits", got)
 	}
 }
@@ -451,7 +451,7 @@ func TestStoredBackupAdmissionPreservesSnapshotStandby(t *testing.T) {
 		if err := s.Public().BackupSnapshot(ctx, &pb.BackupSnapshotRequest{}, sender); connect.CodeOf(err) != connect.CodeFailedPrecondition || len(sender.records) != 0 {
 			t.Errorf("%s backup = %v, frames=%d", stage, err, len(sender.records))
 		}
-		if got := runtime.activeBackups.Load(); got != 0 {
+		if got := runtime.exportWork.count(logicalBackupWork); got != 0 {
 			t.Errorf("%s backup retained %d credits", stage, got)
 		}
 	}

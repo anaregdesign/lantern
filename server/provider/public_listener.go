@@ -105,20 +105,26 @@ func NewPublicLanternListener(lis net.Listener, netCfg NetConfig, tlsCfg TLSConf
 	if runtime.output != nil {
 		listener.server.Handler = runtime.output.Wrap(listener.server.Handler)
 	}
-	if netCfg.BackupSnapshotMaxLifetime > 0 && runtime.data.GraphStore() != nil {
+	if runtime.data.GraphStore() != nil {
 		// Keep the deadline installed through the current-output owner's
 		// final write, which can happen after the RPC handler returns.
-		listener.server.Handler = boundPublicBackupWrites(listener.server.Handler, netCfg.BackupSnapshotMaxLifetime)
+		listener.server.Handler = ownPublicBackupRequest(listener.server.Handler, runtime.data, netCfg.BackupSnapshotMaxLifetime)
 	}
 	return listener, nil
 }
 
-func boundPublicBackupWrites(next http.Handler, lifetime time.Duration) http.Handler {
+func ownPublicBackupRequest(next http.Handler, runtime *dataruntime.ServingRuntime, lifetime time.Duration) http.Handler {
 	const procedure = graphv1connect.LanternServiceBackupSnapshotProcedure
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		path := req.URL.Path
 		if req.Method != http.MethodPost || (path != procedure && path != "/browser"+procedure) {
 			next.ServeHTTP(w, req)
+			return
+		}
+		ctx, finish := runtime.OwnStoredBackupRequest(req.Context())
+		defer finish()
+		if lifetime <= 0 {
+			next.ServeHTTP(w, req.WithContext(ctx))
 			return
 		}
 		wallDeadline := time.Now().Add(lifetime)
@@ -135,7 +141,7 @@ func boundPublicBackupWrites(next http.Handler, lifetime time.Duration) http.Han
 		// net/http still flushes terminal trailers after ServeHTTP returns.
 		// It clears the HTTP/1 connection deadline after completing the
 		// response and stops the HTTP/2 timer when this stream closes.
-		ctx, cancel := context.WithDeadline(req.Context(), wallDeadline)
+		ctx, cancel := context.WithDeadline(ctx, wallDeadline)
 		defer cancel()
 		// Connect and gRPC parse their request deadlines inside the handler.
 		// Pass the real writer capability down without parsing their headers here.

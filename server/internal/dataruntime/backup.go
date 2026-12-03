@@ -2,11 +2,9 @@ package dataruntime
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"time"
 
-	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -18,7 +16,10 @@ import (
 
 // Allow two overlapping exports while bounding the number of long-lived
 // read cuts and their per-stream endpoint workspaces on each serving node.
-const maxActiveLogicalBackups = 2
+const (
+	maxActiveLogicalBackups = 2
+	backupEndpointBudget    = 4 << 20
+)
 
 // BackupSnapshot streams the live subgraph induced by the requested prefix.
 // The database generation and expiration time are pinned before sending.
@@ -84,11 +85,15 @@ func (s *Executor) BackupSnapshot(ctx context.Context, request *pb.BackupSnapsho
 }
 
 func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, prefix string, stream Sender[pb.BackupSnapshotResponse]) error {
-	if !tryAcquireExport(&s.runtime.activeBackups, maxActiveLogicalBackups) {
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("too many active logical backups"))
+	work, err := s.runtime.acquireExportWork(ctx, logicalBackupWork)
+	if err != nil {
+		return err
 	}
-	// Register this before cut.Close so every exit releases the cut first.
-	defer s.runtime.activeBackups.Add(-1)
+	// The public handler retains admitted work through its terminal write.
+	// For direct callers, release it only after the pinned cut closes.
+	if !s.runtime.transferBackupWork(ctx, work) {
+		defer work.release()
+	}
 	rows, err := diskRows()
 	if err != nil {
 		return graphReadError(err)
@@ -114,8 +119,7 @@ func (s *Executor) backupStoredGraph(ctx context.Context, db *graphstore.DB, pre
 
 	// Retain only a bounded set of live endpoint identities. Nodes outside
 	// the set are checked against the same pinned cut when the set fills.
-	const endpointBudget = 4 << 20
-	remaining := endpointBudget
+	remaining := backupEndpointBudget
 	live := make(map[string]struct{})
 	scope := graphcache.AdmittedQueryView(ctx)
 	for interval := range scope.Ranges(prefix, false, false) {

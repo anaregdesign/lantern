@@ -20,8 +20,8 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
-// Native Snapshot and public Backup have independent export credits. A
-// reserved Snapshot tail keeps its existing, separate admission lifetime.
+// Keep the per-family Snapshot limit within the shared export workspace. A
+// reserved Snapshot tail has its own admission lifetime.
 const maxActiveNativeSnapshots = 2
 
 type snapshotRequestCreditKey struct{}
@@ -45,25 +45,16 @@ func (s *Replication) ReserveSnapshotRequest(ctx context.Context) (context.Conte
 	if s.runtime.GraphStore() == nil {
 		return ctx, nil, nil
 	}
-	if err := s.acquireSnapshotCredit(ctx); err != nil {
+	work, err := s.runtime.acquireExportWork(ctx, nativeSnapshotWork)
+	if err != nil {
 		return ctx, nil, err
 	}
 	credit := &snapshotRequestCredit{replication: s}
 	return context.WithValue(ctx, snapshotRequestCreditKey{}, credit), func() {
 		if credit.state.Swap(snapshotCreditReleased) != snapshotCreditReleased {
-			s.runtime.activeSnapshots.Add(-1)
+			work.release()
 		}
 	}, nil
-}
-
-func (s *Replication) acquireSnapshotCredit(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return rpcwire.ContextError(err)
-	}
-	if !tryAcquireExport(&s.runtime.activeSnapshots, maxActiveNativeSnapshots) {
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("too many active private Snapshots"))
-	}
-	return nil
 }
 
 func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, requestedFrameBytes uint32, reserve func(uint64, map[string]uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse]) error {
@@ -76,23 +67,18 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	}
 	credit, _ := ctx.Value(snapshotRequestCreditKey{}).(*snapshotRequestCredit)
 	if credit == nil || credit.replication != s || !credit.state.CompareAndSwap(snapshotCreditAvailable, snapshotCreditClaimed) {
-		if err := s.acquireSnapshotCredit(ctx); err != nil {
+		work, err := s.runtime.acquireExportWork(ctx, nativeSnapshotWork)
+		if err != nil {
 			return err
 		}
 		// Direct callers own the credit and release it after the read pin.
-		defer s.runtime.activeSnapshots.Add(-1)
+		defer work.release()
 	}
 	rows, err := diskRows()
 	if err != nil {
 		return err
 	}
-	maxFrame := 16 << 20
-	if s.frames != nil && s.frames.maxBytes > 0 {
-		maxFrame = s.frames.maxBytes
-	}
-	if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-		maxFrame = min(maxFrame, receiptsnapshot.MaxFrameBytes)
-	}
+	maxFrame := snapshotFrameLimit(s.frames, format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT)
 	if requestedFrameBytes > 0 {
 		maxFrame = int(min(uint64(maxFrame), uint64(requestedFrameBytes)))
 	}
@@ -132,7 +118,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		header.CutoffSeqPerOrigin = make(map[string]uint64)
 		// The wire header contains every encoded origin key at least once.
 		// Stop before building a vector whose keys alone exceed the frame.
-		maxOrigins := maxFrame / hex.EncodedLen(len(hlc.NodeID{}))
+		maxOrigins := snapshotOriginLimit(maxFrame)
 		if err := cut.visitRows(ctx, durable, func(origin OriginState) error {
 			if len(header.CutoffSeqPerOrigin) == maxOrigins {
 				return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("Snapshot frame exceeds %d bytes", maxFrame))

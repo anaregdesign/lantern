@@ -388,8 +388,10 @@ func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.Snapsho
 		}
 		if policy.Epoch != t.cut.epoch {
 			if policy.Epoch != previousRetired {
-				metadata.RetiredPolicies = append(metadata.RetiredPolicies, receiptSnapshotPolicy(policy.Config, policy.fingerprint))
 				footer.RetiredEpochCount++
+				if footer.RetiredEpochCount <= uint64(snapshotRetiredPolicyLimit) {
+					metadata.RetiredPolicies = append(metadata.RetiredPolicies, receiptSnapshotPolicy(policy.Config, policy.fingerprint))
+				}
 				previousRetired = policy.Epoch
 			}
 			footer.RetiredReceiptCount++
@@ -405,6 +407,9 @@ func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.Snapsho
 	}
 	if indexed.Count != witness.count || indexed.Bytes != witness.bytes || indexed.Digest != witness.digest {
 		return tarpActiveReceiptWitness{}, errTarpReceiptIndex
+	}
+	if footer.RetiredEpochCount > uint64(snapshotRetiredPolicyLimit) {
+		return tarpActiveReceiptWitness{}, errors.New("receipt Snapshot header exceeds the frame limit")
 	}
 	footer.ActiveReceiptCount = witness.count
 	footer.OriginCount = uint64(len(metadata.OriginCutoffs))

@@ -351,8 +351,8 @@ func TestTarpSnapshotBoundsNativeCutsBeforeSending(t *testing.T) {
 					t.Errorf("Snapshot ended with %v", err)
 				}
 			}
-			if failed != 1 || runtime.activeSnapshots.Load() != 0 {
-				t.Fatalf("completion: failed=%d active=%d", failed, runtime.activeSnapshots.Load())
+			if failed != 1 || runtime.exportWork.count(nativeSnapshotWork) != 0 {
+				t.Fatalf("completion: failed=%d active=%d", failed, runtime.exportWork.count(nativeSnapshotWork))
 			}
 			next := &replicationSnapshotRecorder{}
 			if err := replication.Snapshot(ctx, request, next); err != nil || len(next.frames) == 0 || next.frames[len(next.frames)-1].GetFooter() == nil {
@@ -464,7 +464,7 @@ func TestNativeSnapshotRequestCreditIsSingleUseAndTransportOwned(t *testing.T) {
 		first.frames[len(first.frames)-1].GetFooter() == nil {
 		t.Fatalf("borrowed credit did not complete a Snapshot: frames=%d, err=%v", len(first.frames), err)
 	}
-	if active := runtime.activeSnapshots.Load(); active != 2 || runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
+	if active := runtime.exportWork.count(nativeSnapshotWork); active != 2 || runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
 		t.Fatalf("Snapshot released transport custody or retained a read pin: active=%d", active)
 	}
 	refused := &replicationSnapshotRecorder{}
@@ -473,7 +473,7 @@ func TestNativeSnapshotRequestCreditIsSingleUseAndTransportOwned(t *testing.T) {
 	}
 	release()
 	release()
-	if active := runtime.activeSnapshots.Load(); active != 1 {
+	if active := runtime.exportWork.count(nativeSnapshotWork); active != 1 {
 		t.Fatalf("returning one borrowed credit released %d credits", 2-active)
 	}
 	latest, latestRelease, err := replication.ReserveSnapshotRequest(ctx)
