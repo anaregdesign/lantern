@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,6 +98,55 @@ func TestTarpRetainedRelayReadErrorFencesServing(t *testing.T) {
 	}
 	if _, err = s.GetVertex(t.Context(), &pb.GetVertexRequest{Key: "original"}); err == nil {
 		t.Fatal("corrupt history left public reads open")
+	}
+}
+
+func TestTarpReceiptRelayReadsValidatedEnvelopeAndRefusesMismatchedReference(t *testing.T) {
+	cfg := durableRuntimeTestConfig("")
+	cfg.BaselineCodec = &receiptBaselineTestCodec{}
+	runtime, executor := openTarpReceiptTestRuntime(t, filepath.Join(t.TempDir(), "store"), cfg, true)
+	value := bytes.Repeat([]byte{0xa1}, 256<<10)
+	request := &pb.PutVerticesRequest{
+		Vertices:       []*pb.Vertex{{Key: "receipt", Value: &pb.Vertex_Bytes{Bytes: value}}},
+		ReceiptContext: publicReceiptContext(t, runtime, 0x57, 1),
+	}
+	if _, err := executor.PutVertices(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	refs := runtime.log.RetainedEntries()
+	if len(refs) != 1 {
+		t.Fatalf("retained %d references", len(refs))
+	}
+	ref := refs[0]
+	reader, err := runtime.tarp.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	entry, err := reader.Read(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutation, ok := graphMutationFromLog(entry.Op)
+	if !ok || len(mutation.GetOp().GetReplicatedReceiptVertexPut().GetItems()) != 1 {
+		t.Fatalf("validated relay lost receipt projection: %T", entry.Op)
+	}
+	item := mutation.GetOp().GetReplicatedReceiptVertexPut().GetItems()[0]
+	if !bytes.Equal(item.GetOriginal().GetBytes(), value) || !bytes.Equal(item.GetAccepted().GetLive().GetBytes(), value) ||
+		!bytes.Equal(item.GetReceipt().GetOperationId(), request.ReceiptContext.OperationIds[0]) {
+		t.Fatal("validated relay changed original or accepted Receipt payload")
+	}
+
+	// Keep the correct digest and physical sequence while replacing only the
+	// certified origin position. Integrity alone cannot certify identity.
+	identity := ref.Op.(relayOrigin)
+	identity.Seq++
+	ref.Op = identity
+	if _, err := reader.Read(ref); err == nil || !strings.Contains(err.Error(), "differs from committed identity") {
+		t.Fatalf("same-digest identity mismatch: %v", err)
+	}
+	if _, err := executor.GetVertex(t.Context(), &pb.GetVertexRequest{Key: "receipt"}); err == nil {
+		t.Fatal("identity mismatch did not fence serving")
 	}
 }
 

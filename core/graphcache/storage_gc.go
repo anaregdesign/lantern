@@ -61,10 +61,25 @@ type onlineStorageGCResult struct {
 	more                      bool
 }
 
+type storageMaintenance struct {
+	run              func(func() error) error
+	ownsSettledGraph bool
+}
+
+type storedEdgeRetirement[S comparable] struct {
+	key                EdgeKey[S]
+	causal             edgeCausalOverlay
+	projection         *weight
+	settledUnprojected bool
+}
+
 type onlineExpiryProjection[S comparable] struct {
 	omittedVertices int
+	sources         storedSourceExpiryPlan[S]
+	edgeRetirements []storedEdgeRetirement[S]
 	topology        terminalEdgeTopology[S]
-	edgeDeadlines   uint64
+	endpointRelease []S // Non-nil when the serving writer owns endpoint isolation.
+	edgeDeadlines   []storedEdgeDeadlineExpiry[S]
 }
 
 func (c *GraphCache[S, T]) hasPendingOnlineExpiry() bool {
@@ -131,7 +146,12 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 }
 
 func (c *GraphCache[S, T]) installStartupExpiryLocked(effects graphstore.ExpiryEffects[S]) {
-	if err := c.installEdgeExpiryEffectsLocked(effects.Edges, nil); err != nil {
+	retirements, err := c.planEdgeRetirementsLocked(effects.Edges, nil)
+	if err != nil {
+		_ = c.storage.fence(err)
+		return
+	}
+	if err := c.installEdgeExpiryEffectsLocked(retirements, nil, nil); err != nil {
 		_ = c.storage.fence(err)
 		return
 	}
@@ -147,8 +167,10 @@ func (c *GraphCache[S, T]) installStartupExpiryLocked(effects graphstore.ExpiryE
 	}
 }
 
-// SetStorageMaintenance installs the serving owner's mutation exclusion for
-// GC before starting Watch. Standalone users serialize mutations themselves.
+// SetStorageMaintenance installs the serving owner's publication gate before
+// Watch. Serialize every graph publication through this gate and admit a GC
+// writer only when all applied graph edits are acknowledged. Standalone users
+// serialize their mutations themselves.
 func (c *GraphCache[S, T]) SetStorageMaintenance(gate func(func() error) error) {
 	if c.storage != nil {
 		c.hookMu.Lock()
@@ -295,7 +317,7 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 // only the next safe cursor between turns. A foreground mutation may run
 // between any two commits. Every descriptor acknowledges the completed writer
 // cut before the next writer can enter.
-func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, maintenance func(func() error) error, now time.Time, pages int) (result onlineStorageGCResult, err error) {
+func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, maintenance storageMaintenance, now time.Time, pages int) (result onlineStorageGCResult, err error) {
 	storage := c.storage
 	storage.onlineExpiryMu.Lock()
 	defer storage.onlineExpiryMu.Unlock()
@@ -347,7 +369,7 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 			}
 			continue
 		}
-		err = maintenance(func() error {
+		err = maintenance.run(func() error {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.publicationGate != nil {
@@ -364,7 +386,7 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 			expected := c.AppliedTombstoneWitnesses()
 			var projection onlineExpiryProjection[S]
 			check := func(gen uint64, snap *tarp.Snapshot, effects graphstore.ExpiryEffects[S]) (err error) {
-				projection, err = c.checkOnlineExpiryEffectsLocked(ctx, snap, gen, effects)
+				projection, err = c.checkOnlineExpiryEffectsLocked(ctx, snap, gen, effects, maintenance.ownsSettledGraph)
 				return err
 			}
 			next, effects, published, err := storage.rows.ReclaimExpiredChunkChecked(ctx, storage.db, sweep.at, plan, expected, check)
@@ -381,7 +403,7 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 			if err := c.acknowledgeContributionWitness(expected.Contribution, published.Contribution); err != nil {
 				return err
 			}
-			if err := c.acknowledgeOnlineEdgeDeadlineExpiry(expected.Edge, published.Edge, projection.edgeDeadlines, effects.Floors); err != nil {
+			if err := c.acknowledgeOnlineEdgeDeadlineExpiry(expected.Edge, published.Edge, projection.edgeDeadlines); err != nil {
 				return err
 			}
 			if err := c.refreshDurableVertexTombstoneAfterExpiryLocked(effects.Floors); err != nil {
@@ -407,7 +429,7 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 	return result, nil
 }
 
-func (c *GraphCache[S, T]) finishOnlineStorageSweep(ctx context.Context, maintenance func(func() error) error, sweep *onlineStorageExpiry) (onlineStorageGCResult, error) {
+func (c *GraphCache[S, T]) finishOnlineStorageSweep(ctx context.Context, maintenance storageMaintenance, sweep *onlineStorageExpiry) (onlineStorageGCResult, error) {
 	if !sweep.structuralStarted && sweep.vertices > 0 {
 		c.mu.RLock()
 		index := c.searchIndex
@@ -436,37 +458,6 @@ func (c *GraphCache[S, T]) finishOnlineStorageSweep(ctx context.Context, mainten
 	return onlineStorageGCResult{vertices: sweep.vertices, edges: sweep.stats.ZeroRemoved, dangling: sweep.stats.DanglingRemoved}, err
 }
 
-func (c *GraphCache[S, T]) acknowledgeOnlineEdgeDeadlineExpiry(previous, published graphstore.EdgeTombstoneWitness, expired uint64, effects []graphstore.FloorExpiry[S]) error {
-	if expired == 0 {
-		return c.StorageEdgeTombstonesPublished(previous, published)
-	}
-	return c.acknowledgeEdgeFloorCut(previous, published, func(view *graphstore.ReadView, before, after graphstore.EdgeFloorCensus) error {
-		if before.Tombstones < expired || after.Tombstones != before.Tombstones-expired || after.Barriers != before.Barriers ||
-			after.Tombstones != 0 && after.OldestDeadline.Before(before.OldestDeadline) {
-			return fmt.Errorf("%w: selected Edge deadline expiry differs from its checked census", graphstore.ErrInvalidRow)
-		}
-		ctx := context.Background()
-		for _, effect := range effects {
-			if effect.Key.Kind != graphstore.EdgeTombstone {
-				continue
-			}
-			key := graphstore.EdgeKey[S]{Tail: effect.Key.Tail, Head: effect.Key.Head}
-			selected, err := readStoredEdgeCausalPreimage(ctx, c.storage.rows, view, key)
-			if err != nil {
-				return err
-			}
-			// A C2 retirement may still have a physical header. Expiry
-			// removes only D4 on this cut, leaving the other rows intact.
-			want := edgeDeadlineExpiryPreimage(effect)
-			want.tombstone = tombstoneEntry{}
-			if !selected.equal(want) {
-				return fmt.Errorf("%w: selected Edge deadline expiry differs from its checked physical rows", graphstore.ErrInvalidRow)
-			}
-		}
-		return nil
-	})
-}
-
 func (c *GraphCache[S, T]) refreshDurableVertexTombstoneAfterExpiryLocked(expired []graphstore.FloorExpiry[S]) error {
 	if !c.durableVertexTombstones.active {
 		return nil
@@ -487,7 +478,7 @@ func (c *GraphCache[S, T]) refreshDurableVertexTombstoneAfterExpiryLocked(expire
 // Discover that work on a read cut and repeat the exact predicate on the writer
 // cut so a resurrected endpoint saves the whole bucket. A cooperative turn
 // keeps only the last processed Edge between bounded groups of candidates.
-func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, maintenance func(func() error) error, now time.Time, stats *GCSweepStats) (zero, dangling int, more bool, err error) {
+func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, maintenance storageMaintenance, now time.Time, stats *GCSweepStats) (zero, dangling int, more bool, err error) {
 	c.mu.RLock()
 	cursor := c.storage.structuralCursor
 	budget, retainDangling := c.gcEdgeBudget, c.retainDanglingEdgeHistory
@@ -561,7 +552,7 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 			c.mu.Unlock()
 			return zero, dangling, paused, nil
 		}
-		err = maintenance(func() error {
+		err = maintenance.run(func() error {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.publicationGate != nil {
@@ -571,7 +562,7 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 			if fault := c.StorageError(); fault != nil {
 				return fault
 			}
-			reason, err := c.pruneStoredStructuralEdge(ctx, cursor.generation, candidate, now)
+			reason, err := c.pruneStoredStructuralEdge(ctx, cursor.generation, candidate, now, maintenance.ownsSettledGraph)
 			switch reason {
 			case structuralEdgeZero:
 				zero++
@@ -644,13 +635,14 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 }
 
 // Caller owns the publication gate and c.mu.
-func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, generation uint64, key graphstore.EdgeKey[S], now time.Time) (structuralEdgeExpiry, error) {
+func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, generation uint64, key graphstore.EdgeKey[S], now time.Time, ownsSettledGraph bool) (structuralEdgeExpiry, error) {
 	var reason structuralEdgeExpiry
-	var retirement edgeCausalOverlay
+	var retirement storedEdgeRetirement[S]
 	var topology terminalEdgeTopology[S]
+	var endpointRelease []S
 	rows := c.storage.rows
 	prepare := func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
-		reason, topology = structuralEdgeLive, nil
+		reason, topology, endpointRelease = structuralEdgeLive, nil, nil
 		if gen != generation {
 			return nil
 		}
@@ -669,11 +661,17 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 		if err != nil {
 			return err
 		}
-		retirement, err = c.edgeExpiryOverlayLocked(effect, false)
-		if err != nil || !retirement.before.present {
+		lookup := c.settledWriterEdgeHeaderLookupLocked(ctx, snap, gen)
+		retirement, err = c.planEdgeRetirementLocked(effect, false, lookup)
+		if err != nil || !retirement.causal.before.present {
 			return err
 		}
-		topology, err = c.readTerminalEdgeTopology(ctx, snap, gen, slices.Values([]graphstore.EdgeKey[S]{key}))
+		terminal := slices.Values([]graphstore.EdgeKey[S]{key})
+		topology, err = c.readTerminalEdgeTopology(ctx, snap, gen, terminal)
+		if err != nil {
+			return err
+		}
+		endpointRelease, err = c.planMaintenanceEndpointReleaseLocked(ctx, snap, gen, topology, terminal, ownsSettledGraph)
 		return err
 	}
 	expected := c.appliedEdgeTombstoneWitness()
@@ -688,10 +686,12 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 		return structuralEdgeLive, c.onlineStorageError(ctx, err)
 	}
 	if reason != structuralEdgeLive {
-		if err := c.installEdgeExpiryLocked(EdgeKey[S](key), retirement); err != nil {
+		if err := c.installEdgeExpiryLocked(retirement); err != nil {
 			return structuralEdgeLive, c.storage.fence(err)
 		}
-		if retirement.before.present {
+		if endpointRelease != nil {
+			c.releaseMaintenanceEndpointsLocked(endpointRelease)
+		} else if retirement.causal.before.present {
 			for _, endpoint := range [...]S{key.Tail, key.Head} {
 				if topology.permitsRetiringEndpoint(endpoint) {
 					c.retireIsolatedStoredEndpointLocked(endpoint)
@@ -725,6 +725,9 @@ func (c *GraphCache[S, T]) onlineStorageError(ctx context.Context, err error) er
 // installExpiryEffectsLocked is called only after a durable chunk commits
 // under the serving maintenance gate, which excludes unpublished effects.
 func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryEffects[S], projection onlineExpiryProjection[S]) (int, error) {
+	if len(projection.edgeRetirements) != len(effects.Edges) || projection.sources.count != len(effects.Sources) {
+		return 0, fmt.Errorf("%w: selected expiry chunk lost its retirement proof", graphstore.ErrInvalidRow)
+	}
 	if len(effects.Vertices) != 0 {
 		c.storage.vertexCount -= projection.omittedVertices
 	}
@@ -739,21 +742,16 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 		c.installSettledVertexBarrierLocked(v.Key, v.BarrierBefore, v.BarrierAfter, true)
 		delete(c.vertexHLC, v.Key)
 	}
-	for _, s := range effects.Sources {
-		if err := c.invalidateStoredExpirySource(s); err != nil {
-			return 0, err
-		}
-	}
-	if err := c.installEdgeExpiryEffectsLocked(effects.Edges, projection.topology); err != nil {
+	if err := c.installStoredSourceExpiryLocked(projection.sources); err != nil {
 		return 0, err
 	}
-	for _, floor := range effects.Floors {
-		c.installExpiryFloorLocked(floor, true)
-		if err := c.StorageError(); err != nil {
-			return 0, err
-		}
+	if err := c.installEdgeExpiryEffectsLocked(projection.edgeRetirements, projection.topology, projection.endpointRelease); err != nil {
+		return 0, err
 	}
-	return len(effects.Edges), nil
+	if err := c.installOnlineExpiryFloorsLocked(effects.Floors, projection.edgeDeadlines); err != nil {
+		return 0, err
+	}
+	return len(projection.edgeRetirements), nil
 }
 
 // Verify the applied census before the selected writer removes the expired
@@ -860,19 +858,6 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 		c.releaseVertexTombstoneEditLocked(key.Key, floor.Floor)
 	case graphstore.EdgeTombstone:
 		edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
-		if clean && c.readsCertifiedServingEdgeFloorsLocked() {
-			edit, err := c.edgeDeadlineExpiryOverlayLocked(floor)
-			if err != nil {
-				_ = c.storage.fence(err)
-				return
-			}
-			c.applyEdgeCausalOverlayLocked(edge, edit)
-			if retirement, pending := c.storage.contributionEdgeRetirements[edge]; pending {
-				retirement.before.tombstone = tombstoneEntry{}
-				c.storage.installContributionEdgeRetirementLocked(edge, retirement.before, edit.after, retirement.appliedAt)
-			}
-			return
-		}
 		if current, present := c.edgeTombstoneLocked(edge); present && current.matchesFloor(floor.Floor) {
 			c.clearEdgeTombstoneLocked(key.Tail, key.Head)
 		}
@@ -893,43 +878,20 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 	}
 }
 
-// Once one Source is removed, the old aggregate may be wrong even at an
-// earlier wall time. Keep the exact retained count, but force summary reads
-// onto the ordered disk fold until a writer installs a new descriptor.
-func (c *GraphCache[S, T]) invalidateStoredExpirySource(effect graphstore.SourceExpiry[S]) error {
-	key := effect.Key
-	bucket := c.edges.bucket(key.Tail, key.Head)
-	if bucket == nil {
-		edge := EdgeKey[S](key)
-		retirement, present := c.storage.contributionEdgeRetirements[edge]
-		expiration := effect.Source.Source.Expiration
-		if present && retirement.before.present && c.storage.pendingContributionDeletes[edge] == 0 &&
-			!expiration.IsZero() && !expiration.After(retirement.appliedAt) {
-			return nil
-		}
-		return fmt.Errorf("%w: expired Source without a resident Edge", graphstore.ErrInvalidRow)
-	}
-	bucket.mu.Lock()
-	defer bucket.mu.Unlock()
-	if !bucket.cold || bucket.fold.Count < 1 {
-		return fmt.Errorf("%w: expired Source disagrees with retained count", graphstore.ErrInvalidRow)
-	}
-	bucket.fold.Count--
-	bucket.storedSummaryInvalid = true
-	return nil
-}
-
 // Use only the effects that survived revalidation on this writer cut. The
 // result belongs to this expiry chunk, including its bounded terminal edges.
 func (c *GraphCache[S, T]) checkOnlineExpiryEffectsLocked(
-	ctx context.Context, snap *tarp.Snapshot, gen uint64, effects graphstore.ExpiryEffects[S],
+	ctx context.Context, snap *tarp.Snapshot, gen uint64, effects graphstore.ExpiryEffects[S], ownsSettledGraph bool,
 ) (onlineExpiryProjection[S], error) {
-	var projection onlineExpiryProjection[S]
-	edgeDeadlines, err := c.checkExpiryEffectsAndEdgeDeadlinesLocked(effects)
+	lookup := c.settledWriterEdgeHeaderLookupLocked(ctx, snap, gen)
+	projection, err := c.checkExpiryEffectsAndEdgeDeadlinesLocked(effects, lookup)
 	if err != nil {
 		return projection, err
 	}
-	projection.edgeDeadlines = edgeDeadlines
+	projection.sources, err = c.planStoredSourceExpiryLocked(ctx, snap, gen, effects.Sources, lookup)
+	if err != nil {
+		return projection, err
+	}
 	if len(effects.Vertices) != 0 && c.storage.omitsFiniteIsolatedVertices {
 		omitted, err := c.countOmittedVertexExpiryLocked(ctx, snap, gen, effects.Vertices)
 		if err != nil {
@@ -947,109 +909,68 @@ func (c *GraphCache[S, T]) checkOnlineExpiryEffectsLocked(
 			}
 		}
 	})
+	if err != nil {
+		return projection, err
+	}
 	projection.topology = topology
+	appliedTerminal := func(yield func(graphstore.EdgeKey[S]) bool) {
+		for _, retirement := range projection.edgeRetirements {
+			// An acknowledged C2 retirement still owns the physical degree
+			// delta. Its earlier logical deletion already released its bucket.
+			if retirement.causal.before.present && !yield(graphstore.EdgeKey[S](retirement.key)) {
+				return
+			}
+		}
+	}
+	projection.endpointRelease, err = c.planMaintenanceEndpointReleaseLocked(ctx, snap, gen, topology, appliedTerminal, ownsSettledGraph)
 	return projection, err
 }
 
 func (c *GraphCache[S, T]) checkExpiryEffectsLocked(effects graphstore.ExpiryEffects[S]) error {
-	_, err := c.checkExpiryEffectsAndEdgeDeadlinesLocked(effects)
+	_, err := c.checkExpiryEffectsAndEdgeDeadlinesLocked(effects, nil)
 	return err
 }
 
-func (c *GraphCache[S, T]) checkExpiryEffectsAndEdgeDeadlinesLocked(effects graphstore.ExpiryEffects[S]) (uint64, error) {
+func (c *GraphCache[S, T]) planEdgeRetirementsLocked(effects []graphstore.EdgeExpiry[S], lookup settledEdgeHeaderLookup[S]) ([]storedEdgeRetirement[S], error) {
+	retirements := make([]storedEdgeRetirement[S], 0, len(effects))
 	var omitted int
-	for _, effect := range effects.Edges {
-		overlay, err := c.edgeExpiryOverlayLocked(effect, c.storage.recoveryExpired)
+	for _, effect := range effects {
+		retirement, err := c.planEdgeRetirementLocked(effect, c.storage.recoveryExpired, lookup)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		if !overlay.before.present {
+		if !retirement.causal.before.present {
 			omitted++
 		}
+		retirements = append(retirements, retirement)
 	}
 	if startup := c.storage.startupEdgeFloors; startup != nil && omitted > startup.omittedHeaders {
-		return 0, fmt.Errorf("%w: surplus expired Edge headers in private startup recovery", graphstore.ErrInvalidRow)
+		return nil, fmt.Errorf("%w: surplus expired Edge headers in private startup recovery", graphstore.ErrInvalidRow)
 	}
-	certified := c.readsCertifiedServingEdgeFloorsLocked()
-	omitsDeadlines := c.storage.omitsSettledEdgeTombstoneDeadlines
-	var deadlines, deadlineBytes, identityBytes uint64
-	var identities int
-	for _, effect := range effects.Floors {
-		if effect.Key.Kind != graphstore.EdgeTombstone {
-			continue
-		}
-		if !certified {
-			if omitsDeadlines {
-				return 0, graphstore.ErrGenerationChanged
-			}
-			continue
-		}
-		edit, err := c.edgeDeadlineExpiryOverlayLocked(effect)
-		if err != nil {
-			return 0, err
-		}
-		if omitsDeadlines {
-			key := EdgeKey[S]{Tail: effect.Key.Tail, Head: effect.Key.Head}
-			deadlines++
-			deadlineBytes += edgeTombstoneEstimatedBytes(key)
-			if edit.before.state().hasEdgeCausalIdentity() && !edit.after.state().hasEdgeCausalIdentity() {
-				identities++
-				identityBytes += causalEdgeEstimatedBytes(key)
-			}
-		}
-	}
-	if deadlines != 0 && (deadlines > c.storage.edgeFloors.Load().census.Tombstones || deadlineBytes > c.edgeTombstoneDeadlineBytes ||
-		identities > c.edgeCausalIdentityCount || identityBytes > c.edgeCausalUsageBytes) {
-		return 0, fmt.Errorf("%w: expired Edge deadlines exceed their applied census", graphstore.ErrInvalidRow)
-	}
-	return deadlines, nil
+	return retirements, nil
 }
 
-// The checked writer supplies the committed D4, surviving D3 and full
-// retained Edge header. Verify that topology and any accepted C2 retirement
-// own this cut before using it to remove the applied causal identity.
-func (c *GraphCache[S, T]) edgeDeadlineExpiryOverlayLocked(effect graphstore.FloorExpiry[S]) (edgeCausalOverlay, error) {
-	key := EdgeKey[S]{Tail: effect.Key.Tail, Head: effect.Key.Head}
-	if c.storage.hasPendingEdgeFloor(key) || c.storage.pendingContributionDeletes[key] != 0 {
-		return edgeCausalOverlay{}, errStoredEdgeAddNeedsOwner
+func (c *GraphCache[S, T]) checkExpiryEffectsAndEdgeDeadlinesLocked(effects graphstore.ExpiryEffects[S], lookup settledEdgeHeaderLookup[S]) (onlineExpiryProjection[S], error) {
+	var projection onlineExpiryProjection[S]
+	retirements, err := c.planEdgeRetirementsLocked(effects.Edges, lookup)
+	if err != nil {
+		return projection, err
 	}
-	applied := c.appliedEdgeHeaderLocked(key, c.edges.bucket(key.Tail, key.Head))
-	before := edgeDeadlineExpiryPreimage(effect)
-	if retirement, pending := c.storage.contributionEdgeRetirements[key]; pending {
-		if applied.kind != appliedEdgeUnprojected || !retirement.before.equal(before) ||
-			!retirement.after.tombstone.matchesFloor(effect.Floor) {
-			return edgeCausalOverlay{}, fmt.Errorf("%w: reclaimed Edge deadline differs from its pending contribution retirement", graphstore.ErrInvalidRow)
-		}
-		before = retirement.after
-	} else if !applied.agreesWithCommitted(before.header, before.present) {
-		return edgeCausalOverlay{}, fmt.Errorf("%w: reclaimed Edge deadline differs from the applied topology", graphstore.ErrInvalidRow)
-	}
-	after := before
-	after.tombstone = tombstoneEntry{}
-	return edgeCausalOverlay{before: before, after: after}, nil
+	projection.edgeRetirements = retirements
+	projection.edgeDeadlines, err = c.planStoredEdgeDeadlineExpiryLocked(effects.Floors, lookup)
+	return projection, err
 }
 
-func edgeDeadlineExpiryPreimage[S comparable](effect graphstore.FloorExpiry[S]) edgeCausalPreimage {
-	return edgeCausalPreimage{
-		present: effect.RetainedEdgePresent, header: effect.RetainedEdge, barrier: effect.RetainedEdgeBarrier,
-		tombstone: tombstoneEntry{ts: effect.Floor.HLC, expiration: effect.Floor.Expiration},
-	}
-}
-
-func (c *GraphCache[S, T]) installEdgeExpiryEffectsLocked(effects []graphstore.EdgeExpiry[S], topology terminalEdgeTopology[S]) error {
+func (c *GraphCache[S, T]) installEdgeExpiryEffectsLocked(retirements []storedEdgeRetirement[S], topology terminalEdgeTopology[S], endpointRelease []S) error {
 	var isolated []S
-	for _, effect := range effects {
-		retirement, err := c.edgeExpiryOverlayLocked(effect, c.storage.recoveryExpired)
-		if err != nil {
+	for _, retirement := range retirements {
+		if err := c.installEdgeExpiryLocked(retirement); err != nil {
 			return err
 		}
-		if err := c.installEdgeExpiryLocked(EdgeKey[S](effect.Key), retirement); err != nil {
-			return err
-		}
-		if !retirement.before.present {
+		if !retirement.causal.before.present || endpointRelease != nil {
 			continue
 		}
-		for _, endpoint := range [...]S{effect.Key.Tail, effect.Key.Head} {
+		for _, endpoint := range [...]S{retirement.key.Tail, retirement.key.Head} {
 			if topology == nil {
 				c.retireIsolatedStoredEndpointLocked(endpoint)
 			} else if topology.permitsRetiringEndpoint(endpoint) {
@@ -1062,10 +983,14 @@ func (c *GraphCache[S, T]) installEdgeExpiryEffectsLocked(effects []graphstore.E
 	for _, endpoint := range isolated {
 		c.retireIsolatedStoredEndpointLocked(endpoint)
 	}
+	c.releaseMaintenanceEndpointsLocked(endpointRelease)
 	return nil
 }
 
-func (c *GraphCache[S, T]) edgeExpiryOverlayLocked(effect graphstore.EdgeExpiry[S], allowNormalized bool) (edgeCausalOverlay, error) {
+// The writer owns the exact retained header and floors. Check the existing
+// projection once on that cut and keep only its identity for removal after
+// commit. Startup and acknowledged C2 can already own a logical absence.
+func (c *GraphCache[S, T]) planEdgeRetirementLocked(effect graphstore.EdgeExpiry[S], allowNormalized bool, lookup settledEdgeHeaderLookup[S]) (storedEdgeRetirement[S], error) {
 	key := EdgeKey[S](effect.Key)
 	bucket := c.edges.bucket(key.Tail, key.Head)
 	before := edgeCausalPreimage{
@@ -1073,50 +998,68 @@ func (c *GraphCache[S, T]) edgeExpiryOverlayLocked(effect graphstore.EdgeExpiry[
 		tombstone: tombstoneEntry{ts: effect.Tombstone.HLC, expiration: effect.Tombstone.Expiration},
 	}
 	after := edgeCausalPreimage{barrier: effect.BarrierAfter, tombstone: before.tombstone}
+	plan := storedEdgeRetirement[S]{key: key, projection: bucket, causal: edgeCausalOverlay{before: before, after: after}}
 	if allowNormalized && c.storage.startupEdgeFloors != nil {
 		applied := c.appliedEdgeHeaderLocked(key, bucket)
 		if applied.kind == appliedEdgeUnprojected {
-			return edgeCausalOverlay{before: after, after: after}, nil
+			plan.causal = edgeCausalOverlay{before: after, after: after}
+			return plan, nil
 		}
 		if !applied.agreesWithCommitted(before.header, before.present) {
-			return edgeCausalOverlay{}, fmt.Errorf("%w: reclaimed Edge differs from the private recovery topology", graphstore.ErrInvalidRow)
+			return storedEdgeRetirement[S]{}, fmt.Errorf("%w: reclaimed Edge differs from the private recovery topology", graphstore.ErrInvalidRow)
 		}
-		return edgeCausalOverlay{before: before, after: after}, nil
+		return plan, nil
 	}
 	if retained, ok := c.storage.contributionEdgeRetirements[key]; ok {
 		applied := c.appliedEdgeHeaderLocked(key, bucket)
 		if c.storage.pendingContributionDeletes[key] != 0 || applied.kind != appliedEdgeUnprojected ||
 			!retained.before.equal(before) || !retained.after.equal(after) {
-			return edgeCausalOverlay{}, fmt.Errorf("%w: reclaimed Edge differs from its pending contribution retirement", graphstore.ErrInvalidRow)
+			return storedEdgeRetirement[S]{}, fmt.Errorf("%w: reclaimed Edge differs from its pending contribution retirement", graphstore.ErrInvalidRow)
 		}
-		return edgeCausalOverlay{before: after, after: after}, nil
+		plan.causal = edgeCausalOverlay{before: after, after: after}
+		return plan, nil
 	}
 	if !allowNormalized && c.readsCertifiedServingEdgeFloorsLocked() {
 		if c.storage.hasPendingEdgeFloor(key) || c.storage.pendingContributionDeletes[key] != 0 {
-			return edgeCausalOverlay{}, errStoredEdgeAddNeedsOwner
+			return storedEdgeRetirement[S]{}, errStoredEdgeAddNeedsOwner
 		}
 		applied := c.appliedEdgeHeaderLocked(key, bucket)
-		if !applied.agreesWithCommitted(before.header, before.present) {
-			return edgeCausalOverlay{}, fmt.Errorf("%w: reclaimed Edge differs from the applied topology", graphstore.ErrInvalidRow)
+		if applied.kind == appliedEdgeUnprojected && lookup != nil {
+			header, present, err := lookup(key)
+			if err != nil {
+				return storedEdgeRetirement[S]{}, err
+			}
+			if !present || header != before.header {
+				return storedEdgeRetirement[S]{}, fmt.Errorf("%w: retirement differs from its settled Edge header", graphstore.ErrInvalidRow)
+			}
+			plan.settledUnprojected = true
+		} else if !applied.agreesWithCommitted(before.header, before.present) {
+			return storedEdgeRetirement[S]{}, fmt.Errorf("%w: reclaimed Edge differs from the applied topology", graphstore.ErrInvalidRow)
 		}
-		return edgeCausalOverlay{before: before, after: after}, nil
+		return plan, nil
 	}
 	applied := c.appliedEdgePreimageLocked(key, bucket)
 	// Private recovery has already skipped expired buckets and transferred
 	// their clocks to D3 at its original application sample.
 	if allowNormalized && applied.kind == appliedEdgeUnprojected && applied.matchesNormalized(after, c.storage.recoveryAt) {
-		return edgeCausalOverlay{before: applied.edgeCausalPreimage, after: applied.edgeCausalPreimage}, nil
+		plan.causal = edgeCausalOverlay{before: applied.edgeCausalPreimage, after: applied.edgeCausalPreimage}
+		return plan, nil
 	}
 	if applied.kind != appliedEdgeCold || !applied.matchesNormalized(before, c.storage.recoveryAt) {
-		return edgeCausalOverlay{}, fmt.Errorf("%w: reclaimed Edge differs from the applied causal preimage", graphstore.ErrInvalidRow)
+		return storedEdgeRetirement[S]{}, fmt.Errorf("%w: reclaimed Edge differs from the applied causal preimage", graphstore.ErrInvalidRow)
 	}
 	// A normalized elapsed D4 is still present on disk until the floor pass.
 	after.tombstone = applied.tombstone
-	return edgeCausalOverlay{before: applied.edgeCausalPreimage, after: after}, nil
+	plan.causal = edgeCausalOverlay{before: applied.edgeCausalPreimage, after: after}
+	return plan, nil
 }
 
-func (c *GraphCache[S, T]) installEdgeExpiryLocked(key EdgeKey[S], retirement edgeCausalOverlay) error {
-	if !retirement.before.present {
+func (c *GraphCache[S, T]) installEdgeExpiryLocked(retirement storedEdgeRetirement[S]) error {
+	key := retirement.key
+	if c.edges.bucket(key.Tail, key.Head) != retirement.projection {
+		return fmt.Errorf("%w: Edge projection changed after retirement proof", graphstore.ErrInvalidRow)
+	}
+	if !retirement.causal.before.present {
 		if startup := c.storage.startupEdgeFloors; startup != nil {
 			if startup.omittedHeaders == 0 {
 				return fmt.Errorf("%w: surplus expired Edge header in private startup recovery", graphstore.ErrInvalidRow)
@@ -1124,39 +1067,14 @@ func (c *GraphCache[S, T]) installEdgeExpiryLocked(key EdgeKey[S], retirement ed
 			startup.omittedHeaders--
 			return nil
 		}
-		c.storage.installContributionEdgeRetirementLocked(key, retirement.after, retirement.after, time.Time{})
+		c.storage.installContributionEdgeRetirementLocked(key, retirement.causal.after, retirement.causal.after, time.Time{})
 		return nil
 	}
-	if c.removeEdgeBucketLocked(key.Tail, key.Head) == nil {
+	if !retirement.settledUnprojected && c.removeEdgeBucketLocked(key.Tail, key.Head) == nil {
 		return fmt.Errorf("%w: retired Edge is missing from the applied topology", graphstore.ErrInvalidRow)
 	}
 	if c.storage.startupEdgeFloors == nil {
-		c.applyEdgeCausalOverlayLocked(key, retirement)
+		c.applyEdgeCausalOverlayLocked(key, retirement.causal)
 	}
 	return nil
-}
-
-func (c *GraphCache[S, T]) retireIsolatedStoredEndpointLocked(endpoint S) (time.Time, bool) {
-	// A detached pending reset can still own committed incidence outside
-	// the settled dictionary. Leave its endpoint descriptors in place.
-	if !c.storage.readsOmittedVertexSlots() || c.storage.hasDetachedReset.Load() {
-		return time.Time{}, false
-	}
-	_, expiry, present, cold := c.vertices.PeekResident(endpoint)
-	_, pendingClock := c.vertexHLC[endpoint]
-	if !present || !cold || pendingClock || c.pendingVertexAbsenceLocked(endpoint) != nil ||
-		!c.canOmitVertexDescriptorLocked(endpoint, expiry, c.storage.omitsFiniteIsolatedVertices) {
-		return time.Time{}, false
-	}
-	if !expiry.IsZero() {
-		_, barrierEdited := c.vertexBarrierEdits[endpoint]
-		_, tombstoneEdited := c.vertexTombstoneEdits[endpoint]
-		if c.storage.expectedGeneration != 0 || c.storage.recoveryExpired || barrierEdited || tombstoneEdited {
-			return time.Time{}, false
-		}
-	}
-	// Drop only the descriptor. The untouched primary row still owns
-	// the physical Vertex count and causal identity. The Delete stage
-	// retains the original deadline for rollback after WAL selection.
-	return expiry, c.vertices.Detach(endpoint)
 }

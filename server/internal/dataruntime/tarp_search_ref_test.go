@@ -52,8 +52,8 @@ func TestTarpSearchAdvanceRetryRequiresExactSelectorAndLineage(t *testing.T) {
 	}
 	check := func(wantSelected bool, wantErr error) {
 		t.Helper()
-		err := db.Update(func(gen uint64, snap *tarp.Snapshot, _ *tarp.WriteBatch) error {
-			selected, err := pending.checkGraph(ctx, db, gen, snap)
+		err := db.UpdateWithLineage(func(gen, lineage uint64, snap *tarp.Snapshot, _ *tarp.WriteBatch) error {
+			selected, err := pending.checkGraph(ctx, gen, lineage, snap)
 			if selected != wantSelected {
 				t.Errorf("already selected = %v, want %v", selected, wantSelected)
 			}

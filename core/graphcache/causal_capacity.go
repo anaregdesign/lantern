@@ -458,11 +458,23 @@ func (c *GraphCache[S, T]) checkEdgeCausalCapacityOnCutLocked(keys []EdgeKey[S],
 	}
 	seen := make(map[EdgeKey[S]]struct{}, len(keys))
 	requested := 0
+	omitted := c.edgeBarrierProjectionOmittedLocked()
+	replay := omitted && c.hasEdgeFloorReplayLocked()
 	for _, key := range keys {
 		if _, duplicate := seen[key]; duplicate {
 			continue
 		}
 		seen[key] = struct{}{}
+		if replay {
+			before, err := c.replayedEdgePreimageLocked(key)
+			if err != nil {
+				return err
+			}
+			if !before.state().hasEdgeCausalIdentity() {
+				requested++
+			}
+			continue
+		}
 		if owner != nil {
 			if before, settled := owner.settledPreimage(key); settled {
 				if !before.state().hasEdgeCausalIdentity() {
@@ -470,6 +482,9 @@ func (c *GraphCache[S, T]) checkEdgeCausalCapacityOnCutLocked(keys []EdgeKey[S],
 				}
 				continue
 			}
+		}
+		if omitted {
+			return errStoredEdgeAddNeedsOwner
 		}
 		if !c.edgeHasCausalStateLocked(key) {
 			requested++

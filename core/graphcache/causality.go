@@ -168,6 +168,9 @@ func (c *GraphCache[S, T]) PutEdgeDerivedAggregateWithExpirationHLC(tail, head S
 func (c *GraphCache[S, T]) putEdgeWithExpirationHLC(tail, head S, w float32, expiration time.Time, ts hlc.Timestamp, derivedAggregate bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.checkEdgeFloorProducerLocked(false) != nil {
+		return false
+	}
 	if c.publicationGate != nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
@@ -245,6 +248,9 @@ func (c *GraphCache[S, T]) ApplyEdgeCausalBarrierHLC(tail, head S, ts hlc.Timest
 }
 
 func (c *GraphCache[S, T]) applyEdgeCausalBarrierLocked(tail, head S, ts hlc.Timestamp, now time.Time) (removed bool) {
+	if c.edgeBarrierProjectionOmittedLocked() {
+		return false
+	}
 	c.recordEdgeCausalBarrierLocked(tail, head, ts)
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	before := c.edgeHasCausalStateLocked(key)
@@ -389,9 +395,12 @@ func (c *GraphCache[S, T]) edgeCausalStateLocked(tail, head S) causalState {
 		return before.state()
 	}
 	stamp, present := c.edges.lastPutHLC(tail, head)
-	floors := c.residentEdgeFloorsLocked(key)
-	return causalState{watermark: stamp, hasWatermark: present, barrier: floors.Barrier,
-		tombstone: tombstoneEntry{ts: floors.Tombstone.HLC, expiration: floors.Tombstone.Expiration}}
+	barrier, available := c.edgeBarrierForCausalStateLocked(key)
+	if !available {
+		return causalState{unavailable: true}
+	}
+	tombstone, _ := c.edgeTombstoneLocked(key)
+	return causalState{watermark: stamp, hasWatermark: present, barrier: barrier, tombstone: tombstone}
 }
 
 func (c *GraphCache[S, T]) edgeAddEffectLocked(tail, head S, id ContribID, ts hlc.Timestamp, now time.Time) causalEffect {
@@ -427,7 +436,7 @@ func (c *GraphCache[S, T]) recordEdgeCausalBarrierLocked(tail, head S, ts hlc.Ti
 // newly retained floor. Bucket reclamation transfers an already counted HLC
 // here without consulting the Edge cache while its write lock is held.
 func (c *GraphCache[S, T]) setEdgeCausalBarrierLocked(key EdgeKey[S], ts hlc.Timestamp) bool {
-	if ts == (hlc.Timestamp{}) {
+	if ts == (hlc.Timestamp{}) || c.edgeBarrierProjectionOmittedLocked() {
 		return false
 	}
 	existing, found := c.edgeCausalBarriers[key]
@@ -445,11 +454,19 @@ func (c *GraphCache[S, T]) setEdgeCausalBarrierLocked(key EdgeKey[S], ts hlc.Tim
 	if c.edgeCausalBarriers == nil {
 		c.edgeCausalBarriers = make(map[EdgeKey[S]]hlc.Timestamp)
 	}
+	if ts != existing && c.storage != nil {
+		// This compatibility writer has no original WAL owner. Keep its
+		// unacknowledged effects in the same projection as its readers.
+		c.storage.readsSettledEdgeBarrierPoints = false
+	}
 	c.edgeCausalBarriers[key] = ts
 	return !found
 }
 
 func (c *GraphCache[S, T]) clearEdgeCausalBarrierLocked(tail, head S) {
+	if c.edgeBarrierProjectionOmittedLocked() {
+		return
+	}
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	if _, found := c.edgeCausalBarriers[key]; !found {
 		return
@@ -461,6 +478,9 @@ func (c *GraphCache[S, T]) clearEdgeCausalBarrierLocked(tail, head S) {
 		if !c.storeReplayedEdgeFloorsLocked(key, before, after) {
 			return
 		}
+	}
+	if c.storage != nil {
+		c.storage.readsSettledEdgeBarrierPoints = false
 	}
 	delete(c.edgeCausalBarriers, key)
 	if len(c.edgeCausalBarriers) == 0 {

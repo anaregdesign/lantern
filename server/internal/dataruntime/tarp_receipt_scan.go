@@ -17,15 +17,50 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// The policy catalog is bounded by the configured receipt capacity. All
-// original outcome bytes are read one operation at a time from a pinned cut.
+// The table retains only the active policy and the verified, physical retired
+// policy summary. A row stream borrows one retired policy at a time on the pin.
 type tarpReceiptTable struct {
-	gen           uint64
-	snap          *tarp.Snapshot
-	cut           tarpReceiptCut
-	policies      map[mutationreceipt.Epoch]mutationreceipt.Config
-	retired       []mutationreceipt.Epoch
-	policyWitness tarpReceiptCut
+	gen                uint64
+	snap               *tarp.Snapshot
+	cut                tarpReceiptCut
+	active             tarpReceiptPolicy
+	retiredPolicyCount uint64
+	policyWitness      tarpReceiptCut
+}
+
+type tarpReceiptPolicy struct {
+	mutationreceipt.Config
+	fingerprint [32]byte
+}
+
+func decodeTarpReceiptPolicy(raw []byte, highWater int64) (tarpReceiptPolicy, error) {
+	var wire pb.ReceiptPolicy
+	if err := proto.Unmarshal(raw, &wire); err != nil {
+		return tarpReceiptPolicy{}, err
+	}
+	if err := protoschema.RejectUnknownFields(wire.ProtoReflect()); err != nil {
+		return tarpReceiptPolicy{}, err
+	}
+	config, state, err := receiptSnapshotStoreState(&wire, uint64(highWater))
+	if err != nil {
+		return tarpReceiptPolicy{}, err
+	}
+	return tarpReceiptPolicy{Config: config, fingerprint: state.PolicyFingerprint}, nil
+}
+
+func (t *tarpReceiptTable) retiredPolicy(ctx context.Context, epoch mutationreceipt.Epoch) (tarpReceiptPolicy, error) {
+	raw, err := t.snap.GetContext(ctx, append(tarpServiceKey(t.gen, tarpRetiredPolicy), epoch[:]...))
+	if err != nil {
+		return tarpReceiptPolicy{}, err
+	}
+	policy, err := decodeTarpReceiptPolicy(raw, t.cut.highWater)
+	if err != nil {
+		return tarpReceiptPolicy{}, err
+	}
+	if policy.Epoch != epoch || epoch == t.cut.epoch {
+		return tarpReceiptPolicy{}, errors.New("stored retired receipt policy identity mismatch")
+	}
+	return policy, nil
 }
 
 func openTarpReceiptTable(ctx context.Context, gen uint64, snap *tarp.Snapshot, active mutationreceipt.Config) (*tarpReceiptTable, error) {
@@ -40,32 +75,24 @@ func openTarpReceiptTable(ctx context.Context, gen uint64, snap *tarp.Snapshot, 
 	if cut.epoch != active.Epoch || cut.policy != validator.PolicyFingerprint() {
 		return nil, errors.New("incompatible active Tarp receipt policy")
 	}
-	t := &tarpReceiptTable{gen: gen, snap: snap, cut: cut, policies: map[mutationreceipt.Epoch]mutationreceipt.Config{active.Epoch: active}}
+	t := &tarpReceiptTable{gen: gen, snap: snap, cut: cut, active: tarpReceiptPolicy{Config: active, fingerprint: cut.policy}}
 	lower, upper := tarp.PrefixRange(tarpServiceKey(gen, tarpRetiredPolicy))
 	for row, err := range snap.ScanRange(ctx, lower, upper) {
 		if err != nil {
 			return nil, err
 		}
-		var wire pb.ReceiptPolicy
-		if err = proto.Unmarshal(row.Value, &wire); err != nil {
-			return nil, err
-		}
-		if err := protoschema.RejectUnknownFields(wire.ProtoReflect()); err != nil {
-			return nil, err
-		}
-		cfg, _, err := receiptSnapshotStoreState(&wire, uint64(cut.highWater))
+		policy, err := decodeTarpReceiptPolicy(row.Value, cut.highWater)
 		if err != nil {
 			return nil, err
 		}
-		if _, dup := t.policies[cfg.Epoch]; dup || !bytes.Equal(row.Key[len(lower):], cfg.Epoch[:]) {
+		if policy.Epoch == cut.epoch || !bytes.Equal(row.Key[len(lower):], policy.Epoch[:]) {
 			return nil, errors.New("stored retired receipt policy identity mismatch")
 		}
-		if len(t.retired) >= active.MaxEntries {
+		if t.retiredPolicyCount >= uint64(active.MaxEntries) {
 			return nil, mutationreceipt.ErrCapacity
 		}
-		t.retired = append(t.retired, cfg.Epoch)
-		t.policies[cfg.Epoch] = cfg
-		t.policyWitness.addRetired(tarpRetiredPolicy, cfg.Epoch[:], row.Value)
+		t.retiredPolicyCount++
+		t.policyWitness.addRetired(tarpRetiredPolicy, policy.Epoch[:], row.Value)
 	}
 	return t, nil
 }
@@ -103,18 +130,13 @@ func (t *tarpReceiptTable) records(ctx context.Context, family byte) iter.Seq2[t
 	}
 }
 
-type tarpReceiptScanWitness struct {
-	active  tarpActiveReceiptWitness
-	retired map[mutationreceipt.Epoch]uint64
-}
-
 // scanAt verifies the physical ledger and reports the exact live suffix of
 // that same cut at highWater. A later observation may hide retained rows;
 // an earlier observation cannot reconstruct rows already pruned from the cut.
 // The two physical families merge in canonical operation ID order.
-func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkActive func(mutationreceipt.Receipt) error, visit func(mutationreceipt.Epoch, mutationreceipt.Receipt) error) (tarpReceiptScanWitness, error) {
+func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkActive func(mutationreceipt.Receipt) error, visit func(tarpReceiptPolicy, mutationreceipt.Receipt) error) (tarpActiveReceiptWitness, error) {
 	if highWater < t.cut.highWater || highWater > math.MaxInt64/int64(time.Millisecond) {
-		return tarpReceiptScanWitness{}, mutationreceipt.ErrInvalidClock
+		return tarpActiveReceiptWitness{}, mutationreceipt.ErrInvalidClock
 	}
 	physical := t.policyWitness
 	live := tarpReceiptCut{epoch: t.cut.epoch, policy: t.cut.policy, highWater: highWater}
@@ -124,10 +146,11 @@ func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkAct
 	defer closeB()
 	a, ea, hasA := nextA()
 	b, eb, hasB := nextB()
-	retired := make(map[mutationreceipt.Epoch]uint64, len(t.retired))
+	var retiredPolicy tarpReceiptPolicy
+	var retiredEntries int
 	for hasA || hasB {
 		if err := errors.Join(ea, eb); err != nil {
-			return tarpReceiptScanWitness{}, err
+			return tarpActiveReceiptWitness{}, err
 		}
 		useActive := hasA && (!hasB || bytes.Compare(a.keyID, b.keyID) < 0)
 		record := b
@@ -136,29 +159,42 @@ func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkAct
 		}
 		rec, err := decodeTarpReceipt(record.raw, record.keyID)
 		if err != nil {
-			return tarpReceiptScanWitness{}, err
+			return tarpActiveReceiptWitness{}, err
 		}
 		epoch := receiptSnapshotReceiptEpoch(rec.ID)
-		cfg, known := t.policies[epoch]
-		if !known || record.retired == (epoch == t.cut.epoch) {
-			return tarpReceiptScanWitness{}, errors.New("receipt outside its committed epoch")
+		if record.retired == (epoch == t.cut.epoch) {
+			return tarpActiveReceiptWitness{}, errors.New("receipt outside its committed epoch")
 		}
 		isLive := rec.DeadlineMillis > highWater
+		policy := t.active
 		if record.retired {
+			// IDs use one checked version and sort by epoch before issue
+			// time. The active rows cannot split any retired epoch.
+			if retiredPolicy.Epoch != epoch {
+				retiredPolicy, err = t.retiredPolicy(ctx, epoch)
+				if errors.Is(err, tarp.ErrNotFound) {
+					return tarpActiveReceiptWitness{}, errors.New("receipt outside its committed epoch")
+				}
+				if err != nil {
+					return tarpActiveReceiptWitness{}, err
+				}
+				retiredEntries = 0
+			}
+			policy = retiredPolicy
 			physical.addRetired(tarpRetiredRow, record.key, record.raw)
 			if isLive {
-				retired[epoch]++
-				if retired[epoch] > uint64(cfg.MaxEntries) {
-					return tarpReceiptScanWitness{}, mutationreceipt.ErrCapacity
+				if retiredEntries == policy.MaxEntries {
+					return tarpActiveReceiptWitness{}, mutationreceipt.ErrCapacity
 				}
+				retiredEntries++
 			}
 		} else {
-			if err := mutationreceipt.ValidateStoredActiveReceiptRow(cfg, t.cut.highWater, rec); err != nil {
-				return tarpReceiptScanWitness{}, err
+			if err := mutationreceipt.ValidateStoredActiveReceiptRow(policy.Config, t.cut.highWater, rec); err != nil {
+				return tarpActiveReceiptWitness{}, err
 			}
 			cost := rec.LogicalBytes()
 			if physical.count == t.cut.count || cost > t.cut.bytes-physical.bytes {
-				return tarpReceiptScanWitness{}, errTarpReceiptIndex
+				return tarpActiveReceiptWitness{}, errTarpReceiptIndex
 			}
 			hash := sha256.Sum256(record.raw)
 			physical.count++
@@ -166,12 +202,12 @@ func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkAct
 			physical.xorRowHash(hash)
 			if checkActive != nil {
 				if err = checkActive(rec); err != nil {
-					return tarpReceiptScanWitness{}, err
+					return tarpActiveReceiptWitness{}, err
 				}
 			}
 			if isLive {
-				if live.count >= uint64(cfg.MaxEntries) || cost > cfg.MaxBytes-live.bytes {
-					return tarpReceiptScanWitness{}, mutationreceipt.ErrCapacity
+				if live.count >= uint64(policy.MaxEntries) || cost > policy.MaxBytes-live.bytes {
+					return tarpActiveReceiptWitness{}, mutationreceipt.ErrCapacity
 				}
 				live.count++
 				live.bytes += cost
@@ -179,8 +215,8 @@ func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkAct
 			}
 		}
 		if isLive && visit != nil {
-			if err := visit(epoch, rec); err != nil {
-				return tarpReceiptScanWitness{}, err
+			if err := visit(policy, rec); err != nil {
+				return tarpActiveReceiptWitness{}, err
 			}
 		}
 		if useActive {
@@ -190,15 +226,15 @@ func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkAct
 		}
 	}
 	if physical.count != t.cut.count || physical.bytes != t.cut.bytes {
-		return tarpReceiptScanWitness{}, errTarpReceiptIndex
+		return tarpActiveReceiptWitness{}, errTarpReceiptIndex
 	}
 	if physical.digest != t.cut.digest || physical.retiredCount != t.cut.retiredCount || physical.retiredDigest != t.cut.retiredDigest {
-		return tarpReceiptScanWitness{}, errors.New("receipt ledger differs from committed witness")
+		return tarpActiveReceiptWitness{}, errors.New("receipt ledger differs from committed witness")
 	}
 	if err := ctx.Err(); err != nil {
-		return tarpReceiptScanWitness{}, err
+		return tarpActiveReceiptWitness{}, err
 	}
-	return tarpReceiptScanWitness{active: live.activeWitness(), retired: retired}, nil
+	return live.activeWitness(), nil
 }
 
 func tarpRetiredEpochPolicy(config mutationreceipt.Config) mutationreceipt.RetiredEpochPolicy {
@@ -207,8 +243,8 @@ func tarpRetiredEpochPolicy(config mutationreceipt.Config) mutationreceipt.Retir
 	}
 }
 
-func (t *tarpReceiptTable) scanCertified(ctx context.Context, visit func(mutationreceipt.Epoch, mutationreceipt.Receipt) error) error {
-	policy := t.policies[t.cut.epoch]
+func (t *tarpReceiptTable) scanCertified(ctx context.Context, visit func(tarpReceiptPolicy, mutationreceipt.Receipt) error) error {
+	policy := t.active.Config
 	if t.cut.count > uint64(policy.MaxEntries) || t.cut.bytes > policy.MaxBytes {
 		return mutationreceipt.ErrCapacity
 	}
@@ -223,9 +259,9 @@ func (t *tarpReceiptTable) scanCertified(ctx context.Context, visit func(mutatio
 }
 
 func (t *tarpReceiptTable) validateStartupRows(ctx context.Context, retired *mutationreceipt.RetiredSnapshotValidator) error {
-	return t.scanCertified(ctx, func(epoch mutationreceipt.Epoch, receipt mutationreceipt.Receipt) error {
-		if epoch != t.cut.epoch {
-			return retired.Add(tarpRetiredEpochPolicy(t.policies[epoch]), receipt)
+	return t.scanCertified(ctx, func(policy tarpReceiptPolicy, receipt mutationreceipt.Receipt) error {
+		if policy.Epoch != t.cut.epoch {
+			return retired.Add(tarpRetiredEpochPolicy(policy.Config), receipt)
 		}
 		return nil
 	})
@@ -248,38 +284,28 @@ func (t *tarpReceiptTable) captureRetired(ctx context.Context, active func(mutat
 	retired := mutationreceipt.RetiredCatalogSnapshot{
 		Version: 1, ClockHighWaterMillis: t.cut.highWater, Epochs: []mutationreceipt.RetiredEpochSnapshot{},
 	}
-	members := make(map[mutationreceipt.Epoch]*mutationreceipt.RetiredEpochSnapshot)
-	for _, epoch := range t.retired {
-		cfg := t.policies[epoch]
-		validator, err := mutationreceipt.New(cfg)
-		if err != nil {
-			return retired, err
-		}
-		members[epoch] = &mutationreceipt.RetiredEpochSnapshot{
-			Policy: tarpRetiredEpochPolicy(cfg),
-			State: mutationreceipt.Snapshot{
-				Version: 1, Epoch: epoch, PolicyFingerprint: validator.PolicyFingerprint(),
-				ClockHighWaterMillis: t.cut.highWater,
-			},
-		}
-	}
-	err := t.scanCertified(ctx, func(epoch mutationreceipt.Epoch, receipt mutationreceipt.Receipt) error {
-		if epoch == t.cut.epoch {
+	var member *mutationreceipt.RetiredEpochSnapshot
+	err := t.scanCertified(ctx, func(policy tarpReceiptPolicy, receipt mutationreceipt.Receipt) error {
+		if policy.Epoch == t.cut.epoch {
 			active(receipt)
-		} else {
-			m := members[epoch]
-			m.State.Receipts = append(m.State.Receipts, receipt)
+			return nil
 		}
+		if member == nil || member.Policy.Epoch != policy.Epoch {
+			retired.Epochs = append(retired.Epochs, mutationreceipt.RetiredEpochSnapshot{
+				Policy: tarpRetiredEpochPolicy(policy.Config),
+				State: mutationreceipt.Snapshot{
+					Version: 1, Epoch: policy.Epoch, PolicyFingerprint: policy.fingerprint,
+					ClockHighWaterMillis: t.cut.highWater,
+				},
+			})
+			member = &retired.Epochs[len(retired.Epochs)-1]
+		}
+		member.State.Receipts = append(member.State.Receipts, receipt)
 		return nil
 	})
 	if err != nil {
+		retired.Epochs = []mutationreceipt.RetiredEpochSnapshot{}
 		return retired, err
-	}
-	for _, e := range t.retired {
-		m := members[e]
-		if len(m.State.Receipts) != 0 {
-			retired.Epochs = append(retired.Epochs, *m)
-		}
 	}
 	return retired, nil
 }
@@ -353,11 +379,22 @@ func (r *tarpRelay) captureReceiptState(ctx context.Context, runtime *receiptSer
 // section was already filled by the certified pinned scan.
 func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.SnapshotHeader, footer *pb.SnapshotFooter) (tarpActiveReceiptWitness, error) {
 	metadata := header.ReceiptMetadata
-	metadata.ActivePolicy = receiptSnapshotPolicy(t.policies[t.cut.epoch], t.cut.policy)
+	metadata.ActivePolicy = receiptSnapshotPolicy(t.active.Config, t.cut.policy)
 	metadata.ClockHighWaterUnixMs = uint64(t.cut.highWater)
-	witness, err := t.scanAt(ctx, t.cut.highWater, nil, func(_ mutationreceipt.Epoch, rec mutationreceipt.Receipt) error {
-		_, err := t.frame(rec)
-		return err
+	var previousRetired mutationreceipt.Epoch
+	witness, err := t.scanAt(ctx, t.cut.highWater, nil, func(policy tarpReceiptPolicy, rec mutationreceipt.Receipt) error {
+		if _, err := t.frame(rec); err != nil {
+			return err
+		}
+		if policy.Epoch != t.cut.epoch {
+			if policy.Epoch != previousRetired {
+				metadata.RetiredPolicies = append(metadata.RetiredPolicies, receiptSnapshotPolicy(policy.Config, policy.fingerprint))
+				footer.RetiredEpochCount++
+				previousRetired = policy.Epoch
+			}
+			footer.RetiredReceiptCount++
+		}
+		return nil
 	})
 	if err != nil {
 		return tarpActiveReceiptWitness{}, err
@@ -366,26 +403,12 @@ func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.Snapsho
 	if err != nil {
 		return tarpActiveReceiptWitness{}, err
 	}
-	if indexed.Count != witness.active.count || indexed.Bytes != witness.active.bytes || indexed.Digest != witness.active.digest {
+	if indexed.Count != witness.count || indexed.Bytes != witness.bytes || indexed.Digest != witness.digest {
 		return tarpActiveReceiptWitness{}, errTarpReceiptIndex
 	}
-	footer.ActiveReceiptCount = witness.active.count
+	footer.ActiveReceiptCount = witness.count
 	footer.OriginCount = uint64(len(metadata.OriginCutoffs))
-	for _, epoch := range t.retired {
-		count := witness.retired[epoch]
-		if count == 0 {
-			continue
-		}
-		cfg := t.policies[epoch]
-		validator, err := mutationreceipt.New(cfg)
-		if err != nil {
-			return tarpActiveReceiptWitness{}, err
-		}
-		metadata.RetiredPolicies = append(metadata.RetiredPolicies, receiptSnapshotPolicy(cfg, validator.PolicyFingerprint()))
-		footer.RetiredReceiptCount += count
-		footer.RetiredEpochCount++
-	}
-	return witness.active, ValidateReceiptSnapshotFrame(&pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Header{Header: header}})
+	return witness, ValidateReceiptSnapshotFrame(&pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Header{Header: header}})
 }
 
 func (t *tarpReceiptTable) frame(rec mutationreceipt.Receipt) (*pb.SnapshotResponse, error) {

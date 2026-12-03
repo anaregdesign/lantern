@@ -69,8 +69,10 @@ func (r *Native) Walk(ctx context.Context, send func(*pb.SnapshotResponse) error
 	for kind := graphstore.VertexBarrier; kind <= graphstore.ContributionTombstone; kind++ {
 		floors := r.rows.FloorsOfKind(ctx, snap, gen, kind)
 		switch kind {
-		case graphstore.VertexBarrier, graphstore.EdgeBarrier:
+		case graphstore.VertexBarrier:
 			floors = mergeSnapshotFloors(floors, r.implicitFloors(ctx, kind))
+		case graphstore.EdgeBarrier:
+			floors = mergeSnapshotFloors(r.rows.VerifiedEdgeBarriers(ctx, r.view.Rows(), nil), r.implicitFloors(ctx, kind))
 		case graphstore.EdgeTombstone:
 			floors = r.rows.VerifiedEdgeTombstones(ctx, r.view.Rows())
 		}

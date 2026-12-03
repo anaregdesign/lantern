@@ -1121,8 +1121,14 @@ func TestEdgeDeleteReceiptFollowerDrainsContiguousOutOfOrder(t *testing.T) {
 	if err := f.service.ApplyMutation(context.Background(), second); err != nil {
 		t.Fatal(err)
 	}
+	secondStamp := hlcFromProto(second.GetHlc())
+	queued := f.service.pendingMutations[origin][2]
+	if queued == nil || queued.receipt == nil || queued.mutation != nil || queued.receiptStamp != secondStamp {
+		t.Fatalf("queued receipt ownership = %+v", queued)
+	}
 	secondViaDifferentRelay := proto.Clone(second).(*pb.Mutation)
 	secondViaDifferentRelay.GetOp().GetReplicatedReceiptEdgeDelete().Items[0].CausallyAccepted = false
+	second.Hlc.WallNs++ // The queue must not read from the delivery frame again.
 	if err := f.service.ApplyMutation(context.Background(), secondViaDifferentRelay); err != nil {
 		t.Fatalf("pending duplicate with sender-local accepted-bit drift = %v", err)
 	}
@@ -1144,6 +1150,9 @@ func TestEdgeDeleteReceiptFollowerDrainsContiguousOutOfOrder(t *testing.T) {
 	}
 	if _, live := f.cache.GetWeight(secondKey.Tail, secondKey.Head); live {
 		t.Fatal("queued second receipt did not drain")
+	}
+	if entries := f.log.RetainedEntries(); len(entries) != 2 || entries[1].HLC != secondStamp {
+		t.Fatalf("queued receipt published a different HLC: %+v", entries)
 	}
 	if f.service.LocalSeq(origin) != 2 || f.log.Len() != 2 || applies.Load() != 2 ||
 		f.service.pendingCount != 0 || f.service.pendingBytes != 0 {

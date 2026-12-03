@@ -199,8 +199,10 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	image := newReceiptBaselineTestImage(t, config)
 	highWater := image.capture.Receipts.ClockHighWaterMillis
 	// Retired epochs sort on opposite sides of the active epoch (0x81).
-	retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x47)
-	last, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0xc7)
+	retired, firstID := mustRetiredCatalogSnapshot(t, config.Receipt, highWater-time.Hour.Milliseconds(), 0x47)
+	retired.ClockHighWaterMillis = highWater
+	retired.Epochs[0].State.ClockHighWaterMillis = highWater
+	last, lastID := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0xc7)
 	retired.Epochs = append(retired.Epochs, last.Epochs...)
 	setReceiptBaselineTestRetired(&image, retired)
 	config.BaselineCodec = image.codec
@@ -257,6 +259,65 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	}
 	if len(decoded.Receipts.Receipts) != 1 || len(decoded.Retired.Epochs) != 2 {
 		t.Fatalf("streamed %d active receipts and %d retired epochs", len(decoded.Receipts.Receipts), len(decoded.Retired.Epochs))
+	}
+	old, err := openTarpReceiptTable(t.Context(), view.Generation, view.Snapshot, rt.receipt.policy)
+	if err != nil || old.retiredPolicyCount != 2 {
+		t.Fatalf("older pinned policy census = %v, %v", old, err)
+	}
+	firstDeadline := retired.Epochs[0].State.Receipts[0].DeadlineMillis
+	if _, _, err := rt.receipt.store.ObserveMany(nil, time.UnixMilli(firstDeadline)); err != nil {
+		t.Fatal(err)
+	}
+	stream = &replicationSnapshotRecorder{}
+	if err := rep.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}, stream); err != nil {
+		t.Fatal(err)
+	}
+	metadata := stream.frames[0].GetHeader().GetReceiptMetadata()
+	policies := metadata.GetRetiredPolicies()
+	footer := stream.frames[len(stream.frames)-1].GetFooter()
+	if metadata.GetClockHighWaterUnixMs() != uint64(firstDeadline) || len(policies) != 1 ||
+		!bytes.Equal(policies[0].GetDeploymentEpoch(), last.Epochs[0].Policy.Epoch[:]) ||
+		footer.GetRetiredEpochCount() != 1 || footer.GetRetiredReceiptCount() != 1 {
+		t.Fatalf("expired policy or row reached native frames: %+v / %+v", metadata, footer)
+	}
+	var emittedLast bool
+	for _, frame := range stream.frames {
+		id := frame.GetReceipt().GetOperationId()
+		if bytes.Equal(id, firstID[:]) {
+			t.Fatal("expired original reached native frames")
+		}
+		if bytes.Equal(id, lastID[:]) {
+			emittedLast = true
+			late, err := receiptFromSnapshotRow(frame.GetReceipt())
+			if err != nil || !sameReceiptWALDecision(late, last.Epochs[0].State.Receipts[0]) {
+				t.Fatalf("live retired original changed: %+v, %v", late, err)
+			}
+		}
+	}
+
+	if !emittedLast {
+		t.Fatal("native frames omitted the live retired original")
+	}
+
+	// Reopen the old table's first policy after the new high-water was
+	// committed. A borrowed policy must come from the same pin as its row.
+	var seen []mutationreceipt.ID
+	ctx, cancel := context.WithCancel(t.Context())
+	_, err = old.scanAt(ctx, highWater, nil, func(_ tarpReceiptPolicy, row mutationreceipt.Receipt) error {
+		seen = append(seen, row.ID)
+		cancel()
+		return ctx.Err()
+	})
+	cancel()
+	if !errors.Is(err, context.Canceled) || !slices.Equal(seen, []mutationreceipt.ID{firstID}) {
+		t.Fatalf("canceled old-pin scan saw %v, %v", seen, err)
+	}
+	seen = nil
+	if _, err := old.scanAt(t.Context(), highWater, nil, func(_ tarpReceiptPolicy, row mutationreceipt.Receipt) error {
+		seen = append(seen, row.ID)
+		return nil
+	}); err != nil || !slices.Equal(seen, []mutationreceipt.ID{firstID, want.ID, lastID}) {
+		t.Fatalf("old pin no longer has the original complete ordered cut: %v, %v", seen, err)
 	}
 }
 

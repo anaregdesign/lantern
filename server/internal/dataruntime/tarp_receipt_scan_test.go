@@ -67,24 +67,24 @@ func TestTarpReceiptLiveWitnessOnPinnedCut(t *testing.T) {
 			}
 		}
 		var visited []mutationreceipt.ID
-		got, err := table.scanAt(t.Context(), at, nil, func(_ mutationreceipt.Epoch, row mutationreceipt.Receipt) error {
+		got, err := table.scanAt(t.Context(), at, nil, func(_ tarpReceiptPolicy, row mutationreceipt.Receipt) error {
 			visited = append(visited, row.ID)
 			return nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.active.epoch != policy.Epoch || got.active.policy != table.cut.policy ||
-			got.active.highWater != at || got.active.count != uint64(len(ids)) ||
-			got.active.bytes != wantBytes || got.active.digest != wantDigest || !slices.Equal(visited, ids) {
-			t.Fatalf("witness at %d = %+v, visited %v, want %d/%d/%x and %v", at, got.active, visited, len(ids), wantBytes, wantDigest, ids)
+		if got.epoch != policy.Epoch || got.policy != table.cut.policy ||
+			got.highWater != at || got.count != uint64(len(ids)) ||
+			got.bytes != wantBytes || got.digest != wantDigest || !slices.Equal(visited, ids) {
+			t.Fatalf("witness at %d = %+v, visited %v, want %d/%d/%x and %v", at, got, visited, len(ids), wantBytes, wantDigest, ids)
 		}
 		requested := table.cut
 		requested.highWater = at
 		projected, err := readTarpReceiptLiveUsage(t.Context(), table.gen, table.snap, requested)
-		if err != nil || projected.Count != got.active.count || projected.Bytes != got.active.bytes ||
-			projected.Digest != got.active.digest || projected.Oldest != wantOldest {
-			t.Fatalf("projection at %d = %+v, %v, want %+v and oldest %d", at, projected, err, got.active, wantOldest)
+		if err != nil || projected.Count != got.count || projected.Bytes != got.bytes ||
+			projected.Digest != got.digest || projected.Oldest != wantOldest {
+			t.Fatalf("projection at %d = %+v, %v, want %+v and oldest %d", at, projected, err, got, wantOldest)
 		}
 	}
 	t.Run("inclusive deadline and out of order commits", func(t *testing.T) {
@@ -114,7 +114,7 @@ func TestTarpReceiptLiveWitnessOnPinnedCut(t *testing.T) {
 				t.Fatalf("physical count = %d, want 3", current.cut.count)
 			}
 			assertWitness(t, current, firstDeadline, second, third)
-			if earlier, err := current.scanAt(t.Context(), firstDeadline-1, nil, nil); !errors.Is(err, mutationreceipt.ErrInvalidClock) || earlier.active.count != 0 {
+			if earlier, err := current.scanAt(t.Context(), firstDeadline-1, nil, nil); !errors.Is(err, mutationreceipt.ErrInvalidClock) || earlier.count != 0 {
 				t.Fatalf("earlier cut = %+v, %v", earlier, err)
 			}
 			return nil
@@ -151,7 +151,7 @@ func TestTarpReceiptLiveWitnessOnPinnedCut(t *testing.T) {
 				return err
 			}
 			got, err := current.scanAt(t.Context(), lastDeadline, nil, nil)
-			if err == nil || got.active != (tarpActiveReceiptWitness{}) {
+			if err == nil || got != (tarpActiveReceiptWitness{}) {
 				t.Fatalf("substituted physical row produced a live witness: %+v, %v", got, err)
 			}
 			return nil

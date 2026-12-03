@@ -1,0 +1,304 @@
+package provider
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptrace"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
+)
+
+func TestPrivateSnapshotAdmissionBoundsDecodeAndSharesNativeCredits(t *testing.T) {
+	peerConfig, _, _ := generatedPeerIdentityFixture(t, 1)
+	peer, closePeer, err := NewPeerIdentityRuntime(peerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closePeer)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	t.Cleanup(cancel)
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	stage, err := dataruntime.RestoreGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := dataruntime.NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 8}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	replication := runtime.Replication()
+	limits := NetConfig{MaxRecvMsgBytes: 1 << 20, MaxSendMsgBytes: 1 << 20}
+	certified, err := NewRuntimeCertified(runtime, runtime.Executor(), replication, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerServer, cleanup, err := NewPeerPlaneServer(PeerPlaneConfig{ListenAddress: "127.0.0.1:0"}, peer, replication, limits,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), certified, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- peerServer.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		defer cleanup()
+		if err := <-stopped; err != nil {
+			t.Error(err)
+		}
+	})
+	baseURL := "https://" + peerServer.listener.Addr().String()
+	digest := peer.store.Domain().Digest()
+	domain := hex.EncodeToString(digest[:])
+
+	for _, major := range []int{1, 2} {
+		t.Run(fmt.Sprintf("HTTP%d", major), func(t *testing.T) {
+			protocols := new(http.Protocols)
+			protocols.SetHTTP1(major == 1)
+			protocols.SetHTTP2(major == 2)
+			transport := &http.Transport{
+				Protocols:             protocols,
+				ExpectContinueTimeout: 5 * time.Second,
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS13, RootCAs: peer.roots.Clone(),
+					Certificates: []tls.Certificate{peer.certificate}, Time: peerConfig.Now,
+				},
+			}
+			client := &http.Client{Transport: transport}
+			t.Cleanup(transport.CloseIdleConnections)
+			request := func(ctx context.Context, body io.Reader, authenticated bool) *http.Request {
+				t.Helper()
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+graphv1connect.LanternReplicationServiceSnapshotProcedure, body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/connect+proto")
+				if authenticated {
+					req.Header.Set(peerauth.DomainHeader, domain)
+				}
+				return req
+			}
+			malformed := func(authenticated bool) *http.Request {
+				return request(ctx, bytes.NewReader([]byte{0, 0, 0, 0, 1, 0xff}), authenticated)
+			}
+
+			_, first, err := replication.ReserveSnapshotRequest(ctx)
+			if err != nil || first == nil {
+				t.Fatalf("first native credit: %v", err)
+			}
+			defer first()
+			_, second, err := replication.ReserveSnapshotRequest(ctx)
+			if err != nil || second == nil {
+				t.Fatalf("second native credit: %v", err)
+			}
+			defer second()
+			if code := privateSnapshotWireError(t, client, malformed(false), major); code != connect.CodeUnavailable.String() {
+				t.Fatalf("capacity check preceded peer authorization: %s", code)
+			}
+			if code := privateSnapshotWireError(t, client, malformed(true), major); code != connect.CodeResourceExhausted.String() {
+				t.Fatalf("saturated request reached the decoder: %s", code)
+			}
+			second()
+			if code := privateSnapshotWireError(t, client, malformed(true), major); code != connect.CodeInvalidArgument.String() {
+				t.Fatalf("admitted malformed request did not reach the decoder: %s", code)
+			}
+
+			reading := make(chan struct{}, 1)
+			trace := &httptrace.ClientTrace{Got100Continue: func() { reading <- struct{}{} }}
+			stalled := request(httptrace.WithClientTrace(ctx, trace), nil, true)
+			stalled.Header.Set("Expect", "100-continue")
+			stalled.Header.Set("Connect-Timeout-Ms", "1000")
+			stalled.ContentLength = 5
+			finished, closeStall := stallPrivateSnapshotRequest(t, transport, stalled, major, reading)
+			defer closeStall()
+			select {
+			case <-reading:
+				// net/http sends 100 Continue on the first body read.
+			case response := <-finished:
+				if response.result != nil {
+					_ = response.result.Body.Close()
+				}
+				t.Fatalf("stalled request finished before reading: %v", response.err)
+			case <-ctx.Done():
+				t.Fatal("Snapshot did not start reading the admitted body")
+			}
+			req := &pb.SnapshotRequest{NamespaceFormat: keyspace.Version}
+			sink := &privateSnapshotTestSender{}
+			if err := replication.Snapshot(ctx, req, sink); connect.CodeOf(err) != connect.CodeResourceExhausted || sink.frames != 0 {
+				t.Fatalf("direct Snapshot bypassed the transport's credit: frames=%d, err=%v", sink.frames, err)
+			}
+			if major == 2 {
+				select {
+				case response := <-finished:
+					if code := privateSnapshotResponseCode(t, response.result, response.err, major); code != connect.CodeDeadlineExceeded.String() {
+						t.Fatalf("stalled body completed with %s, want transport deadline", code)
+					}
+				case <-ctx.Done():
+					t.Fatal("the client deadline did not interrupt the server's blocked body read")
+				}
+			}
+			waitForPrivateSnapshotCredit(t, ctx, replication)
+			closeStall()
+			// The original direct credit is still held. One successful wire
+			// Snapshot must use the other credit for both decode and export.
+			rpc := graphv1connect.NewLanternReplicationServiceClient(client, baseURL)
+			valid := connect.NewRequest(req)
+			valid.Header().Set(peerauth.DomainHeader, domain)
+			stream, err := rpc.Snapshot(ctx, valid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = stream.Close() }()
+			var header, footer bool
+			for stream.Receive() {
+				header = header || stream.Msg().GetHeader() != nil
+				footer = footer || stream.Msg().GetFooter() != nil
+			}
+			if err := stream.Err(); err != nil || !header || !footer {
+				t.Fatalf("recovered wire Snapshot: header=%t footer=%t err=%v", header, footer, err)
+			}
+		})
+	}
+}
+
+type stalledSnapshotResponse struct {
+	result *http.Response
+	err    error
+}
+
+func stallPrivateSnapshotRequest(t *testing.T, transport *http.Transport, request *http.Request, major int, reading chan<- struct{}) (<-chan stalledSnapshotResponse, func()) {
+	t.Helper()
+	finished := make(chan stalledSnapshotResponse, 1)
+	if major == 2 {
+		body, writer := io.Pipe()
+		request.Body = body
+		go func() {
+			resp, err := (&http.Client{Transport: transport}).Do(request)
+			finished <- stalledSnapshotResponse{result: resp, err: err}
+		}()
+		return finished, func() {
+			_ = writer.Close()
+			_ = body.Close()
+		}
+	}
+
+	// Keep the HTTP/1.1 connection open and the body unfinished. After 100
+	// Continue, observe the runtime's credit without reading a final reply
+	// or letting a client-side TLS error close the socket for the server.
+	dialer := &tls.Dialer{Config: transport.TLSClientConfig.Clone()}
+	conn, err := dialer.DialContext(request.Context(), "tcp", request.URL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deadline, ok := request.Context().Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	headers := request.Header.Clone()
+	headers.Set("Host", request.URL.Host)
+	headers.Set("Content-Length", "5")
+	if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\n", request.URL.RequestURI()); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if err := headers.Write(conn); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "\r\n"); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	go func() {
+		resp, err := http.ReadResponse(bufio.NewReader(conn), request)
+		if err == nil && resp.StatusCode == http.StatusContinue {
+			reading <- struct{}{}
+			return
+		}
+		finished <- stalledSnapshotResponse{result: resp, err: err}
+	}()
+	return finished, func() { _ = conn.Close() }
+}
+
+func waitForPrivateSnapshotCredit(t *testing.T, ctx context.Context, replication *dataruntime.Replication) {
+	t.Helper()
+	wait, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		_, release, err := replication.ReserveSnapshotRequest(wait)
+		if err == nil && release != nil {
+			release()
+			return
+		}
+		if connect.CodeOf(err) != connect.CodeResourceExhausted {
+			t.Fatalf("waiting for the stalled request to return its credit: %v", err)
+		}
+		select {
+		case <-ticker.C:
+		case <-wait.Done():
+			t.Fatal("stalled request retained the credit after its deadline")
+		}
+	}
+}
+
+func privateSnapshotWireError(t *testing.T, client *http.Client, request *http.Request, major int) string {
+	t.Helper()
+	response, err := client.Do(request)
+	return privateSnapshotResponseCode(t, response, err, major)
+}
+
+func privateSnapshotResponseCode(t *testing.T, response *http.Response, err error, major int) string {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.ProtoMajor != major || response.StatusCode != http.StatusOK {
+		t.Fatalf("private RPC returned %s over %s", response.Status, response.Proto)
+	}
+	var envelope [5]byte
+	if _, err := io.ReadFull(response.Body, envelope[:]); err != nil || envelope[0] != 2 {
+		t.Fatalf("private RPC did not return a Connect end-stream envelope: %x, %v", envelope, err)
+	}
+	var terminal struct {
+		Error struct {
+			Code string
+		}
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&terminal); err != nil {
+		t.Fatal(err)
+	}
+	return terminal.Error.Code
+}
+
+type privateSnapshotTestSender struct{ frames int }
+
+func (s *privateSnapshotTestSender) Send(*pb.SnapshotResponse) error {
+	s.frames++
+	return nil
+}

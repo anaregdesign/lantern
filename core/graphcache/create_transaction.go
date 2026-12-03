@@ -108,8 +108,13 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		if err != nil {
 			return nil, err
 		}
-	} else if err := candidate.planLocked(ctx, nil, items, ts, now, replay); err != nil {
-		return nil, err
+	} else {
+		if c.edgeBarrierProjectionOmittedLocked() {
+			return nil, errStoredEdgeAddNeedsOwner
+		}
+		if err := candidate.planLocked(ctx, nil, items, ts, now, replay); err != nil {
+			return nil, err
+		}
 	}
 	keys := make([]S, 0, 2*len(candidate.stage.plans))
 	for _, plan := range candidate.stage.plans {

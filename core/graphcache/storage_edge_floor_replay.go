@@ -70,15 +70,18 @@ func (c *GraphCache[S, T]) storeReplayedEdgeFloorsLocked(key EdgeKey[S], before,
 }
 
 func (c *GraphCache[S, T]) writeStorageGenerationEdgeBarriers(
-	ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch,
+	ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView,
 ) error {
 	emit := func(key graphstore.EdgeKey[S], stamp hlc.Timestamp) error {
 		chunk.Check(rows.PutFloor(chunk, chunk.ID(),
 			graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}, graphstore.Floor{HLC: stamp}))
 		return chunk.Err()
 	}
-	if c.storage != nil && c.storage.edgeFloorReplay != nil {
+	if c.hasEdgeFloorReplayLocked() {
 		return c.storage.edgeFloorReplay.VisitBarriers(ctx, emit)
+	}
+	if c.storage != nil && c.storage.readsSettledEdgeBarrierPoints {
+		return c.streamStorageGenerationEdgeBarriers(ctx, source, emit)
 	}
 	for key, stamp := range c.edgeCausalBarriers {
 		if err := emit(graphstore.EdgeKey[S](key), stamp); err != nil {

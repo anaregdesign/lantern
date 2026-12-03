@@ -35,8 +35,9 @@ const (
 )
 
 type pendingMutation struct {
-	mutation       *pb.Mutation
+	mutation       *pb.Mutation // graph-only input owned through publication
 	receipt        receiptMutationEnvelope
+	receiptStamp   hlc.Timestamp           // admitted HLC of the owned receipt envelope
 	localReceipt   receiptMutationEnvelope // receiver-accepted WAL record retained across retries
 	walOp          mutationlog.MutationOp
 	vertexApproval *localVertexWALApproval
@@ -786,17 +787,20 @@ func graphEffectMutation(op mutationlog.MutationOp) (*pb.Mutation, error) {
 	return nil, fmt.Errorf("graph publication requires an effect-complete envelope, got %T", op)
 }
 
-// validateGraphEffectPublicationShape proves before graph apply that the
+// checkGraphEffectPublicationShape proves before graph apply that the
 // mutation and the largest possible accepted-effect sidecar fit the private
-// durable union. Actual accepted effects are still captured from GraphCache's
-// final application lock; this preflight never predicts which effects win.
-func validateGraphEffectPublicationShape(m *pb.Mutation) error {
+// durable union. The result borrows the caller's mutation only for the
+// synchronous frame check. The final GraphCache application owns the actual
+// accepted effects.
+func checkGraphEffectPublicationShape(m *pb.Mutation) (mutationlog.MutationOp, error) {
 	effect, err := maximalGraphEffectPublication(m)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = encodeReceiptWALUnion(effect)
-	return err
+	if _, err := encodeReceiptWALUnion(effect); err != nil {
+		return nil, err
+	}
+	return effect, nil
 }
 
 func checkedVertexExpiration(vertex *pb.Vertex) (time.Time, error) {
@@ -918,7 +922,7 @@ func maximalGraphEffectPublication(m *pb.Mutation) (mutationlog.MutationOp, erro
 				outcomes = append(outcomes, graphcache.PutOutcomeAppliedAndLive)
 			}
 		}
-		effect, err = newGraphPutEffectEnvelope(m, outcomes)
+		effect, err = newOwnedGraphPutEffectEnvelope(m, outcomes)
 		if err != nil {
 			return nil, err
 		}
@@ -933,7 +937,7 @@ func maximalGraphEffectPublication(m *pb.Mutation) (mutationlog.MutationOp, erro
 				accepted = append(accepted, graphcache.EdgeAddOutcome{Accepted: true})
 			}
 		}
-		effect, err = newGraphAddEffectEnvelope(m, accepted)
+		effect, err = newOwnedGraphAddEffectEnvelope(m, accepted)
 		if err != nil {
 			return nil, err
 		}
@@ -943,7 +947,7 @@ func maximalGraphEffectPublication(m *pb.Mutation) (mutationlog.MutationOp, erro
 			return nil, walwire.Invalidf("graph Delete publication requires an exact Delete arm")
 		}
 		var err error
-		effect, err = newGraphDeleteEffectEnvelope(m, allAcceptedIndexes(count))
+		effect, err = newOwnedGraphDeleteEffectEnvelope(m, allAcceptedIndexes(count))
 		if err != nil {
 			return nil, err
 		}
@@ -954,37 +958,41 @@ func maximalGraphEffectPublication(m *pb.Mutation) (mutationlog.MutationOp, erro
 }
 
 func (s *Executor) validateGraphPublicationShape(m *pb.Mutation) error {
+	var effect mutationlog.MutationOp
 	var err error
 	if s.ledger != nil {
-		err = s.validateDurableGraphMutationPreflight(m)
+		effect, err = s.checkDurableGraphMutationPreflight(m)
 	} else {
-		err = validateGraphEffectPublicationShape(m)
+		effect, err = checkGraphEffectPublicationShape(m)
 	}
-	if err != nil {
-		return err
-	}
-	effect, err := maximalGraphEffectPublication(m)
 	if err != nil {
 		return err
 	}
 	return s.validateReplicationFrame(effect)
 }
 
-// validateDurableGraphMutationPreflight proves that an owned generic graph
+// checkDurableGraphMutationPreflight proves that an owned generic graph
 // mutation can complete apply before advancing the receipt Store's persistent
 // clock high-water. Graph-only runtimes retain their historical permissive
 // nil/empty batch behavior.
-func (s *Executor) validateDurableGraphMutationPreflight(m *pb.Mutation) error {
+func (s *Executor) checkDurableGraphMutationPreflight(m *pb.Mutation) (mutationlog.MutationOp, error) {
 	if err := validateSyntheticAddMutationBounds(m); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := s.validateIncomingTombstoneExpiration(m); err != nil {
-		return err
+		return nil, err
 	}
-	if err := validateGraphEffectPublicationShape(m); err != nil {
-		return err
+	effect, err := checkGraphEffectPublicationShape(m)
+	if err != nil {
+		return nil, err
 	}
+	if err := validateDurableGraphMutationPayload(m); err != nil {
+		return nil, err
+	}
+	return effect, nil
+}
 
+func validateDurableGraphMutationPayload(m *pb.Mutation) error {
 	switch op := m.GetOp().GetOp().(type) {
 	case *pb.MutationOp_PutVertex:
 		if op == nil || op.PutVertex == nil || op.PutVertex.GetVertex() == nil {
@@ -1245,8 +1253,10 @@ func (s *Executor) publishRemoteMutation(
 		return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: origin %x seq gap exceeds %d", origin, maxPendingSeqGap))
 	}
 	if queued {
-		same := proto.Equal(prev.mutation, m)
-		if prev.receipt != nil || receipt != nil {
+		var same bool
+		if prev.receipt == nil && receipt == nil {
+			same = proto.Equal(prev.mutation, m)
+		} else {
 			same = sameReceiptMutationIntent(prev.receipt, receipt)
 		}
 		if !same {
@@ -1261,12 +1271,14 @@ func (s *Executor) publishRemoteMutation(
 		if s.pendingCount >= maxPendingMutations || size > maxPendingBytes-s.pendingBytes {
 			return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation buffer full"))
 		}
-		queuedMutation := cloneQueuedMutation(m)
-		if receipt != nil {
-			// Receipt decoding already made an owned graph projection.
-			// Retaining a second full receipt frame would nearly
-			// double the bounded pending queue's actual memory.
-			queuedMutation = receipt.GraphMutation()
+		pending := &pendingMutation{receipt: receipt, size: size}
+		if receipt == nil {
+			pending.mutation = cloneQueuedMutation(m)
+		} else {
+			// The decoded envelope owns the original Receipt intent. Its
+			// Origin and sequence are the queue key; only the admitted HLC
+			// is needed separately when the predecessor arrives.
+			pending.receiptStamp = hlcFromProto(m.GetHlc())
 		}
 		if queue == nil {
 			queue = make(map[uint64]*pendingMutation)
@@ -1275,11 +1287,7 @@ func (s *Executor) publishRemoteMutation(
 			}
 			s.pendingMutations[origin] = queue
 		}
-		queue[m.GetSeq()] = &pendingMutation{
-			mutation: queuedMutation,
-			receipt:  receipt,
-			size:     size,
-		}
+		queue[m.GetSeq()] = pending
 		s.pendingCount++
 		s.pendingBytes += size
 	}
@@ -1371,9 +1379,8 @@ func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID,
 		if pending == nil {
 			return released, nil
 		}
-		m := pending.mutation
 		if pending.receipt != nil {
-			opName, err := s.commitReplicatedReceipt(ctx, origin, seq, hlcFromProto(m.GetHlc()), pending)
+			opName, err := s.commitReplicatedReceipt(ctx, origin, seq, pending.receiptStamp, pending)
 			if pending.released {
 				released++
 			}
@@ -1390,6 +1397,7 @@ func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID,
 			queue = s.pendingMutations[origin]
 			continue
 		}
+		m := pending.mutation
 		if err := s.commitRemoteGraphOrigin(ctx, origin, seq, pending); err != nil {
 			return released, err
 		}
@@ -1432,7 +1440,7 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 		}
 		if s.ledger != nil {
 			ts := hlcFromProto(m.GetHlc())
-			if err := s.validateDurableGraphMutationPreflight(m); err != nil {
+			if _, err := s.checkDurableGraphMutationPreflight(m); err != nil {
 				return connect.NewError(connect.CodeInvalidArgument,
 					fmt.Errorf("replication durable queued preflight for origin %x seq %d: %w", origin, seq, err))
 			}

@@ -1,0 +1,120 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"slices"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/service"
+)
+
+type peerSnapshotRequestKey struct{}
+
+type peerSnapshotRequest struct {
+	transport   *http.ResponseController
+	authority   context.Context
+	finish      func()
+	boundedRead bool
+	closeHTTP1  func()
+}
+
+func (r *peerSnapshotRequest) refuseBody() {
+	if r.closeHTTP1 != nil {
+		r.closeHTTP1()
+	}
+	_ = r.transport.SetReadDeadline(time.Now())
+}
+
+func peerReplicationHandler(replication *dataruntime.Replication, options ...connect.HandlerOption) (string, http.Handler) {
+	options = append(slices.Clone(options), connect.WithInterceptors(peerSnapshotAdmission{replication: replication}))
+	path, handler := graphv1connect.NewLanternReplicationServiceHandler(service.NewLanternReplicationServiceConnectHandler(replication), options...)
+	return path, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost || request.URL.Path != graphv1connect.LanternReplicationServiceSnapshotProcedure {
+			handler.ServeHTTP(w, request)
+			return
+		}
+		owner := &peerSnapshotRequest{transport: http.NewResponseController(w), authority: request.Context()}
+		if request.ProtoMajor == 1 {
+			owner.closeHTTP1 = func() {
+				w.Header().Set("Connection", "close")
+				owner.boundedRead = false
+			}
+		}
+		defer func() {
+			if owner.finish != nil {
+				owner.finish()
+			}
+		}()
+		ctx := context.WithValue(request.Context(), peerSnapshotRequestKey{}, owner)
+		handler.ServeHTTP(w, request.WithContext(ctx))
+	})
+}
+
+type peerSnapshotAdmission struct {
+	replication *dataruntime.Replication
+}
+
+func (a peerSnapshotAdmission) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc { return next }
+
+func (a peerSnapshotAdmission) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+	return next
+}
+
+func (a peerSnapshotAdmission) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		if conn.Spec().Procedure != graphv1connect.LanternReplicationServiceSnapshotProcedure {
+			return next(ctx, conn)
+		}
+		owner, _ := ctx.Value(peerSnapshotRequestKey{}).(*peerSnapshotRequest)
+		if owner == nil {
+			return connect.NewError(connect.CodeUnavailable, errors.New("private Snapshot transport is unavailable"))
+		}
+		ctx, release, err := a.replication.ReserveSnapshotRequest(ctx)
+		if err != nil {
+			// Unadmitted request bytes cannot hold handler cleanup open.
+			owner.refuseBody()
+			return err
+		}
+		if release == nil {
+			return next(ctx, conn)
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok || owner.transport.SetReadDeadline(deadline) != nil {
+			release()
+			owner.refuseBody()
+			return connect.NewError(connect.CodeUnavailable, errors.New("private Snapshot read deadline is unavailable"))
+		}
+		owner.boundedRead = true
+
+		// The Connect context supplies the earlier wire deadline. The
+		// original peer authority can end early during terminal body
+		// cleanup, which outlives the interceptor and its context.
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(owner.authority, func() {
+			defer close(interrupted)
+			if owner.authority.Err() != context.DeadlineExceeded {
+				_ = owner.transport.SetReadDeadline(time.Now())
+			}
+		})
+		owner.finish = func() {
+			if !stop() {
+				<-interrupted
+			}
+			if owner.boundedRead {
+				_ = owner.transport.SetReadDeadline(time.Time{})
+			}
+			release()
+		}
+		err = next(ctx, conn)
+		if err != nil && owner.closeHTTP1 != nil && (ctx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded)) {
+			owner.closeHTTP1()
+		}
+		return err
+	}
+}

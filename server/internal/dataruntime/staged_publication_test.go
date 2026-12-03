@@ -102,6 +102,44 @@ func TestStagedPublicationRecoveryClassification(t *testing.T) {
 	}
 }
 
+func TestStagedGraphPublicationChecksOriginAndCancellationBeforeApply(t *testing.T) {
+	log := mutationlog.New(mutationlog.Options{Capacity: 4})
+	t.Cleanup(func() { _ = log.Close() })
+	origin := hlc.NodeID{1}
+	s := NewExecutor(newFakeBackend()).WithReplication(log, hlc.New(origin, hlc.Options{}), nil)
+	s.replicationCutMu.Lock()
+	defer s.replicationCutMu.Unlock()
+	s.receiptOriginCutMu.Lock()
+	defer s.receiptOriginCutMu.Unlock()
+	stamp := hlc.Timestamp{WallNs: 1, NodeID: origin}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		seq  uint64
+		want connect.Code
+	}{
+		{"gap", t.Context(), 2, connect.CodeInternal},
+		{"cancelled", ctx, 1, connect.CodeCanceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutation := &pb.Mutation{Origin: origin[:], Seq: tc.seq, Hlc: newHLC(stamp.WallNs, origin),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertex{DeleteVertex: &pb.DeleteVertexRequest{Key: "key"}}}}
+			effect, err := newOwnedGraphDeleteEffectEnvelope(mutation, []int{0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pub := stagedPublication{service: s}
+			unexpected := func() { t.Fatal("refused stage reached Graph application or release") }
+			err = pub.publishStagedGraph(tc.ctx, effect, stamp, nil, unexpected, unexpected)
+			if connect.CodeOf(err) != tc.want || pub.attempted || s.origins.LocalSeq(origin) != 0 || log.Len() != 0 {
+				t.Fatalf("refused stage = %v, attempted=%t, origin=%d, log=%d", err, pub.attempted, s.origins.LocalSeq(origin), log.Len())
+			}
+		})
+	}
+}
+
 // Exercise each typed adapter through its normal public or ApplyMutation route:
 // five local receipt families, five relay families, and standalone Create with
 // and without receipts (eleven adapters, twelve runtime/request configurations).

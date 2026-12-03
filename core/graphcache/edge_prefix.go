@@ -12,6 +12,10 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
+// ErrStoredEdgePrefixOrder indicates that an applied prefix Delete needs a
+// certified candidate order before it can own any of the selected Edges.
+var ErrStoredEdgePrefixOrder = errors.New("graphcache: Edge prefix Delete requires a certified candidate order")
+
 // ScanEdgesByPrefix iterates every live edge whose tail projected key
 // starts with tailPrefix AND whose head projected key starts with
 // headPrefix, in ascending (tail, head) order, invoking fn for each one.
@@ -372,6 +376,9 @@ func (c *GraphCache[S, T]) DeleteEdgesByPrefixCapturingRemovals(ctx context.Cont
 func (c *GraphCache[S, T]) deleteEdgesByPrefixKeys(ctx context.Context, tailPrefix, headPrefix string, limit int, preflight func([]EdgeKey[S]) error, removals *AppliedEdgeRemovals[S]) ([]EdgeKey[S], error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if removals == nil && c.edgeBarrierProjectionOmittedLocked() {
+		return nil, ErrStoredEdgePrefixOrder
+	}
 	if removals != nil && !c.readsCertifiedServingEdgeFloorsLocked() {
 		return nil, graphstore.ErrGenerationChanged
 	}
@@ -476,6 +483,9 @@ func (c *GraphCache[S, T]) DeleteCausalEdgePrefixCandidates(ctx context.Context,
 func (c *GraphCache[S, T]) deleteEdgesByPrefixHLC(ctx context.Context, tailPrefix, headPrefix string, limit int, ts hlc.Timestamp, expiration time.Time, strict bool, preflight func([]EdgeKey[S]) error, removals *AppliedEdgeRemovals[S]) ([]EdgeKey[S], error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if removals == nil && c.edgeBarrierProjectionOmittedLocked() {
+		return nil, ErrStoredEdgePrefixOrder
+	}
 	if removals != nil && c.storage != nil && c.storage.omitsPermanentConnectedVertices &&
 		c.vertexCountLocked() > c.vertices.Count() {
 		// The resident scan can skip an earlier omitted endpoint. Without

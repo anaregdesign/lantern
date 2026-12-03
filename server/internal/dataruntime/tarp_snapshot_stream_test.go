@@ -87,6 +87,83 @@ func TestTarpSnapshotStreamsPinnedGraphAndExactReceiptCut(t *testing.T) {
 	}
 }
 
+func TestTarpSnapshotStreamsAcknowledgedEdgeBarrier(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, filepath.Join(t.TempDir(), "store"), 8)
+	putExpired := func() error {
+		_, err := executor.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{{
+			Tail: "a", Head: "b", Weight: 1, Expiration: timestamppb.New(time.Now().Add(-time.Hour)),
+		}}})
+		return err
+	}
+	if err := putExpired(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{{Tail: "a", Head: "b", Weight: 2}}}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := runtime.GraphStore()
+	key := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: "a", Head: "b"}
+	var original graphstore.Floor
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, key)
+		if err != nil || !found {
+			t.Fatalf("persisted D3 = %+v/%t/%v", floor, found, err)
+		}
+		original = floor
+		edge, found, err := rows.GetEdge(view.Snapshot, view.Generation, graphstore.EdgeKey[string]{Tail: key.Tail, Head: key.Head})
+		if err != nil || !found || !edge.HLC.Less(original.HLC) {
+			t.Fatalf("expected the live Add bucket header below settled D3: %+v/%t/%v", edge, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recorder := &replicationSnapshotRecorder{onSend: func(frame *pb.SnapshotResponse) error {
+		if frame.GetHeader() != nil {
+			return putExpired()
+		}
+		return nil
+	}}
+	request := &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
+	if err := runtime.Replication().Snapshot(ctx, request, recorder); err != nil {
+		t.Fatal(err)
+	}
+	var seen, live int
+	for _, frame := range recorder.frames {
+		if edge := frame.GetEdge(); edge != nil {
+			live++
+			if edge.GetTail() != key.Tail || edge.GetHead() != key.Head || hlcFromProto(edge.GetHlc()) != original.HLC ||
+				len(edge.GetContributions()) != 1 || edge.GetContributions()[0].GetWeight() != 2 {
+				t.Fatalf("effective Edge header or original Add differs from the pinned cut: %v", edge)
+			}
+		}
+		if barrier := frame.GetEdgeCausalBarrier(); barrier != nil {
+			seen++
+			if barrier.GetTail() != key.Tail || barrier.GetHead() != key.Head || hlcFromProto(barrier.GetHlc()) != original.HLC {
+				t.Fatalf("D3 changed after pin: %v", barrier)
+			}
+		}
+	}
+	if live != 1 || seen != 1 || recorder.frames[len(recorder.frames)-1].GetFooter().GetEdgeCausalBarrierCount() != 1 {
+		t.Fatalf("certified D3 was not counted once: %v", recorder.frames)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		original.HLC.WallNs += int64(time.Hour)
+		return rows.PutFloor(w, gen, key, original)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recorder = &replicationSnapshotRecorder{}
+	if err := runtime.Replication().Snapshot(ctx, request, recorder); !errors.Is(err, graphstore.ErrInvalidRow) || len(recorder.frames) != 0 {
+		t.Fatalf("unacknowledged same-count D3 cut emitted %d frames: %v", len(recorder.frames), err)
+	}
+}
+
 func TestTarpReceiptSnapshotEmitsInheritedVertexHLC(t *testing.T) {
 	ctx := t.Context()
 	cfg := durableRuntimeTestConfig("")
@@ -363,5 +440,51 @@ func TestNativeReceiptSnapshotStreamsCertifiedOriginHeader(t *testing.T) {
 	refused := &replicationSnapshotRecorder{}
 	if err := replication.Snapshot(ctx, request, refused); connect.CodeOf(err) != connect.CodeDataLoss || len(refused.frames) != 0 {
 		t.Fatalf("uncertified Origin changed the streamed header: frames=%d err=%v", len(refused.frames), err)
+	}
+}
+
+func TestNativeSnapshotRequestCreditIsSingleUseAndTransportOwned(t *testing.T) {
+	ctx := t.Context()
+	runtime, _ := openTarpTestRuntime(t, filepath.Join(t.TempDir(), "store"), 8)
+	replication := runtime.Replication()
+	borrowed, release, err := replication.ReserveSnapshotRequest(ctx)
+	if err != nil || release == nil {
+		t.Fatalf("first credit: %v", err)
+	}
+	defer release()
+	_, otherRelease, err := replication.ReserveSnapshotRequest(ctx)
+	if err != nil || otherRelease == nil {
+		t.Fatalf("second credit: %v", err)
+	}
+	defer otherRelease()
+
+	request := &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
+	first := &replicationSnapshotRecorder{}
+	if err := replication.Snapshot(borrowed, request, first); err != nil || len(first.frames) < 2 ||
+		first.frames[len(first.frames)-1].GetFooter() == nil {
+		t.Fatalf("borrowed credit did not complete a Snapshot: frames=%d, err=%v", len(first.frames), err)
+	}
+	if active := runtime.activeSnapshots.Load(); active != 2 || runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
+		t.Fatalf("Snapshot released transport custody or retained a read pin: active=%d", active)
+	}
+	refused := &replicationSnapshotRecorder{}
+	if err := replication.Snapshot(borrowed, request, refused); connect.CodeOf(err) != connect.CodeResourceExhausted || len(refused.frames) != 0 {
+		t.Fatalf("already-claimed credit admitted a second export: frames=%d err=%v", len(refused.frames), err)
+	}
+	release()
+	release()
+	if active := runtime.activeSnapshots.Load(); active != 1 {
+		t.Fatalf("returning one borrowed credit released %d credits", 2-active)
+	}
+	latest, latestRelease, err := replication.ReserveSnapshotRequest(ctx)
+	if err != nil || latestRelease == nil {
+		t.Fatalf("released slot could not be reused: %v", err)
+	}
+	defer latestRelease()
+	if err := replication.Snapshot(borrowed, request, refused); connect.CodeOf(err) != connect.CodeResourceExhausted || len(refused.frames) != 0 {
+		t.Fatalf("released credit admitted a stale export: frames=%d err=%v", len(refused.frames), err)
+	}
+	if err := replication.Snapshot(latest, request, &replicationSnapshotRecorder{}); err != nil {
+		t.Fatalf("new credit could not be claimed: %v", err)
 	}
 }

@@ -141,16 +141,11 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	if err != nil {
 		return nil, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("staged Edge Add evidence: %w", err))
 	}
-	origin, err := s.stagePublicationOrigin(ctx, hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer origin.Abort()
-	err = publication.commit(effect, ts, nil, stage.Commit, origin, stage)
+	err = publication.publishStagedGraph(ctx, effect, ts, stage, nil, stage.Commit)
 	if err == nil {
 		return results, nil, nil
 	}
-	if s.receiptCommitFaulted {
+	if !publication.attempted || s.receiptCommitFaulted {
 		return nil, nil, err
 	}
 	// The rejected endpoint proof never authorized the staged Add. Let

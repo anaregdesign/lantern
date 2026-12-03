@@ -165,7 +165,7 @@ func TestCertifiedEdgeTombstoneExpiryPreservesCausalUnion(t *testing.T) {
 	beforeWitness := graph.AppliedTombstoneWitnesses().Edge
 	now = deadline
 	for turn := 0; ; turn++ {
-		result, err := graph.reclaimOnlineStorageTurn(ctx, func(run func() error) error { return run() }, now, onlineExpiryTurnPages)
+		result, err := graph.reclaimOnlineStorageTurn(ctx, storageMaintenance{run: func(run func() error) error { return run() }}, now, onlineExpiryTurnPages)
 		if err != nil || turn > 12 {
 			t.Fatalf("GC turn=%d result=%+v error=%v", turn, result, err)
 		}

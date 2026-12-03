@@ -13,14 +13,16 @@ import (
 )
 
 type testView struct {
-	values   map[string]*string
-	keys     []string
-	more     bool
-	lastPage KeyPage
-	count    uint64
+	values    map[string]*string
+	keys      []string
+	more      bool
+	lastPage  KeyPage
+	lastBatch []string
+	count     uint64
 }
 
 func (v *testView) VisitVertices(_ context.Context, keys []string, visit func(string, *string, bool)) error {
+	v.lastBatch = slices.Clone(keys)
 	for _, key := range keys {
 		value, found := v.values[key]
 		visit(key, value, found)
@@ -52,22 +54,47 @@ func (v *testView) CountVertices(_ context.Context, _ string, limit uint64) (uin
 }
 
 func TestGetVerticesUsesOnlyTheAdmittedAttempt(t *testing.T) {
-	before, after := "before", "after"
+	before, after, third := "before", "after", "third"
+	old := &testView{values: map[string]*string{"key": &before, "gone": &before}}
+	final := &testView{values: map[string]*string{"key": &after, "nil": nil, "third": &third}}
+	var copies int
 	borrow := func(_ context.Context, read func(VertexView[*string]) error) error {
-		if err := read(&testView{values: map[string]*string{"key": &before, "gone": &before}}); err != nil {
+		if err := read(old); err != nil {
 			return err
 		}
-		return read(&testView{values: map[string]*string{"key": &after, "nil": nil}})
-	}
-	found, missing, err := GetVertices(t.Context(), borrow, []string{"key", "gone", "nil", "key"}, func(key string, value *string) *string {
-		if value == nil {
-			return &key
+		if err := read(final); err != nil {
+			return err
 		}
-		return value
+		if copies != 0 {
+			t.Fatal("repeated values materialized before the winning attempt was admitted")
+		}
+		return nil
+	}
+	keys := []string{"key", "gone", "key", "nil", "third", "nil", "gone"}
+	found, missing, err := GetVertices(t.Context(), borrow, keys, presentString, func(value *string) *string {
+		copies++
+		return copyString(value)
 	})
-	if err != nil || len(found) != 3 || *found[0] != "after" || *found[1] != "nil" || *found[2] != "after" || !slices.Equal(missing, []string{"gone"}) {
+	if err != nil || len(found) != 5 || *found[0] != "after" || *found[1] != "after" || *found[2] != "nil" ||
+		*found[3] != "third" || *found[4] != "nil" || !slices.Equal(missing, []string{"gone", "gone"}) {
 		t.Fatalf("read returned %v, %v, %v", found, missing, err)
 	}
+	*found[0], *found[2] = "changed", "changed"
+	if *found[1] != "after" || *found[4] != "nil" || copies != 2 {
+		t.Fatalf("read lost per-position ownership: %q, %q, %d copies", *found[1], *found[4], copies)
+	}
+	wantKeys := []string{"key", "gone", "nil", "third"}
+	if !slices.Equal(old.lastBatch, wantKeys) || !slices.Equal(final.lastBatch, wantKeys) {
+		t.Fatalf("attempts read %v and %v, want one read per key", old.lastBatch, final.lastBatch)
+	}
+}
+
+func copyString(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
 }
 
 func TestScanVertexKeysUsesOnlyTheAdmittedAttempt(t *testing.T) {
@@ -105,7 +132,7 @@ func TestReadDiscardsResultsWhenTheCutFails(t *testing.T) {
 		_ = read(&testView{values: map[string]*string{"key": nil}, keys: []string{"key"}, more: true})
 		return fault
 	}
-	if found, missing, err := GetVertices(t.Context(), borrow, []string{"key"}, func(_ string, value *string) *string { return value }); found != nil || missing != nil || !errors.Is(err, fault) {
+	if found, missing, err := GetVertices(t.Context(), borrow, []string{"key", "key"}, presentString, copyString); found != nil || missing != nil || !errors.Is(err, fault) {
 		t.Fatalf("get returned results after a failed cut: %v, %v, %v", found, missing, err)
 	}
 	if keys, next, err := ScanVertexKeys(t.Context(), borrow, KeyPage{Limit: 1}); keys != nil || next != "" || !errors.Is(err, fault) {

@@ -47,6 +47,12 @@ type storageResidency[S comparable, T any] struct {
 	requestsSettledEdgeTombstoneDeadlineOmission bool
 	omitsSettledEdgeTombstoneDeadlines           bool
 
+	// Graph lock. Private election for D3 point reads; the compatibility
+	// projection still owns replay and whole-graph consumers.
+	readsSettledEdgeBarrierPoints bool
+	// A private startup has certified D3 without its compatibility map.
+	omitsSettledEdgeBarriers bool
+
 	// Borrows the exact private restoration cut until the row walk returns.
 	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]
 	vertexFloorReplay        *graphstore.VertexFloorReplayOverlay[S, T] // Retained across rejected Snapshot selectors.
@@ -87,6 +93,10 @@ type storageResidency[S comparable, T any] struct {
 	hasDetachedReset atomic.Bool
 	detachedMu       sync.RWMutex
 	detachedResets   map[graphstore.EdgeKey[S]]*weight
+
+	// A sparse Edge projection may only borrow headers from its admitted
+	// selected image. Serving startup currently installs the complete projection.
+	settledEdgeHeaderLineage uint64
 }
 
 func (s *storageResidency[S, T]) retainLargeVertexDescriptor(key S, retain bool) {
@@ -355,6 +365,10 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 	if c.storage == nil {
 		return
 	}
+	// Whole-state publication can install locally normalized D3. Only an
+	// exact witnessed replacement can retain the durable point election.
+	c.storage.readsSettledEdgeBarrierPoints = false
+	c.storage.omitsSettledEdgeBarriers = false
 	if len(c.storage.pendingContributionDeletes) != 0 {
 		_ = c.storage.fence(fmt.Errorf("%w: graph selection left a pending contribution writer", graphstore.ErrGenerationChanged))
 		return

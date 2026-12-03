@@ -119,7 +119,9 @@ applied topology.
 
 An ordered, certified GraphOnly reopen can keep settled Edge D4 membership
 in Tarp. Scoped writes and expiry verify the original floor and acknowledge
-the selected deadline witness. GraphOnly replay tracks changed floors in
+the selected deadline witness. A fresh GraphOnly runtime elects the same
+policy after application initialization and certification of the empty Edge
+cut. GraphOnly replay tracks changed floors in
 private scratch and derives its deadline minimum from the ordered scratch
 and selected rows. A co-published Edge witness lets a selected whole-Graph
 rebuild retain that residency policy. A replacement that requires expiry
@@ -135,12 +137,39 @@ Dense durable Receipt archive capture borrows one certified pin for Graph,
 Receipt and Origin rows. Its Graph frames include retained Edge floors and
 the barriers derived from expired Put rows.
 
+An admitted private Snapshot request holds the runtime export credit before
+decoding the request and through transport cleanup. Direct Snapshot callers
+use the same credit pool. The HTTP owner interrupts a blocked request body
+at its admitted deadline or when its admitted authority ends.
+
+Edge D3 export streams the ordered rows from the acknowledged cut. A bound
+generation export overlays only the original pending edits, each checked
+against its durable predecessor. A private Core reopen profile can certify
+D3 without a resident map. An unqualified input or a cut that requires
+startup normalization uses the materialized path. The provider continues to
+use the existing D3 startup path while the remaining writers migrate.
+
+Settled GraphOnly expiry checks Edge headers, Source identities and incoming
+membership on the writer cut. It applies the verified terminal Edge and
+endpoint changes after the physical commit. The bounded proof also covers
+elapsed Sources awaiting reclamation in an acknowledged C2-retired bucket.
+
+For queued peer Receipt delivery, the typed envelope owns the original intent
+and the queue keeps its admitted HLC. A definite WAL rejection can retain the
+receiver's original publication evidence through retry. Ordinary Graph
+publication preflight borrows one candidate for both the WAL and peer frame
+checks. The actual accepted effects come from the Graph application.
+
 Fresh disk Search certifies its Graph and derived index pins under
 the shared publication gate, then ranks once and detaches full Vertices while
 holding the Snapshot-read latch. It releases the disk reader before rechecking
 storage and publication faults. A fault that was repaired during ranking still
 refuses the result. A refresh wait releases both Graph latches before selecting
 a new pair.
+
+A Search selection retry checks the Graph lineage and previous selector on
+the writer's Snapshot. Both checks share the cut that can install the next
+selector reference.
 
 Publication observers run after gate release and cannot re-enter the owner.
 Scrapes read atomic waiter counters without acquiring the publication gate.

@@ -83,10 +83,14 @@ func validateReplicationFrameSize(op mutationlog.MutationOp, limit int) (int, er
 		}
 		size = proto.Size(frame)
 	}
+	return size, checkReplicationFrameSize(size, limit)
+}
+
+func checkReplicationFrameSize(size, limit int) error {
 	if limit > 0 && size > limit {
-		return size, &replicationFrameSizeError{size: size, limit: limit}
+		return &replicationFrameSizeError{size: size, limit: limit}
 	}
-	return size, nil
+	return nil
 }
 
 // Receiver-local causal admission can add receipt effects to the frame a

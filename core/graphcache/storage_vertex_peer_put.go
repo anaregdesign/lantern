@@ -141,7 +141,7 @@ func (c *GraphCache[S, T]) capturePeerVertexPutRepairLocked(
 		if !terminal && before.connected == nil && !before.hasFloors() && (!before.present || before.meta.HLC.Less(stamp)) {
 			continue // Ordinary live replacement uses its stamp-ordered writer.
 		}
-		physical, err := c.storage.physicalVertexRowFromMetadata(view, item.Key, before)
+		physical, _, err := c.storage.physicalVertexRowFromMetadata(view, item.Key, before)
 		if err != nil {
 			return nil, err
 		}
@@ -192,7 +192,7 @@ func (c *GraphCache[S, T]) ApplyOwnedPeerVertexBarrierOverLivePut(
 	var physical storedVertexPhysicalRow
 	err := c.withStoredVertexPreimageCut(ctx, lineage, func(view *graphstore.ReadView) error {
 		var err error
-		physical, err = c.storage.physicalVertexRow(view, key)
+		physical, _, err = c.storage.physicalVertexRow(view, key)
 		if err != nil {
 			return c.onlineStorageError(ctx, err)
 		}

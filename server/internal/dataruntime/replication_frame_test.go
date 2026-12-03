@@ -144,6 +144,9 @@ func TestGraphPublicationFrameUsesLoggableEffectProjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if input, err := graphEffectMutation(effect); err != nil || input != mutation {
+		t.Fatalf("frame preflight detached the borrowed input: %v", err)
+	}
 	effectFrame, err := subscribeMutationFrame(effect)
 	if err != nil {
 		t.Fatal(err)

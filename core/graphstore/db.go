@@ -312,6 +312,27 @@ func (db *DB) Update(prepare func(generation uint64, snapshot *tarp.Snapshot, ba
 	return db.commit(next, &batch)
 }
 
+// UpdateWithLineage lends the Graph image identity and service rows from the
+// writer's verified Snapshot. A selector retry can check both without taking
+// another pin. The callback borrows the same inputs as Update.
+func (db *DB) UpdateWithLineage(prepare func(generation, lineage uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error) error {
+	return db.Update(func(generation uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		cut, err := readManifest(snapshot.Get)
+		if err != nil {
+			return err
+		}
+		if cut.node != db.node {
+			db.fault.CompareAndSwap(nil, &admissionFailure{ErrInvalidManifest})
+			return ErrInvalidManifest
+		}
+		if cut.active != generation {
+			return ErrGenerationChanged
+		}
+		// A whole-image publish owns the same writer gate when changing lineage.
+		return prepare(generation, db.lineage, snapshot, batch)
+	})
+}
+
 // ReadView pins the manifest and rows from a single database snapshot.
 // Revision counts active application commits, starting at zero for an empty
 // database. Always call ReadView.Close after the final read or scan.

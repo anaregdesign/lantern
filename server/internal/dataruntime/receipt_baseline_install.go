@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -190,19 +191,50 @@ type preparedReceiptBaselineAttempt struct {
 }
 
 func (s *Executor) pristineReceiptBaselineReceiver(
+	ctx context.Context,
 	receiptRuntime *receiptServingRuntime,
 	observed receiptBaselineInstallObservation,
-) bool {
+	view *graphstore.ReadView,
+) (bool, error) {
 	if receiptRuntime.committedBaseline != ([32]byte{}) ||
 		observed.hasActive || observed.hasRetired ||
 		observed.origins.count != 0 {
-		return false
+		return false, nil
 	}
 	if _, committed := s.log.LastSeq(); committed {
-		return false
+		return false, nil
 	}
 	length, _, evicted := s.runtime.MutationLogStats()
-	return length == 0 && evicted == 0 && emptyReceiptGraph(s.runtime.graph)
+	if length != 0 || evicted != 0 {
+		return false, nil
+	}
+	return emptyReceiptGraph(ctx, s.runtime.graph, view)
+}
+
+func emptyReceiptGraph(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], view *graphstore.ReadView) (bool, error) {
+	if err := graph.StorageError(); err != nil {
+		return false, err
+	}
+	terms, documents := graph.SearchIndexStats()
+	causal := graph.CausalMetadataStats()
+	if graph.VertexCount() != 0 || graph.EdgeCount() != 0 || graph.VertexHLCCount() != 0 ||
+		terms != 0 || documents != 0 || causal.VertexEntries != 0 || causal.EdgeEntries != 0 {
+		return false, nil
+	}
+	empty, err := view.Rows().EmptyGraph(ctx)
+	if err != nil || empty {
+		return empty, err
+	}
+	// A compatibility cut may keep physical expiry metadata outside its live
+	// graph. Preserve that profile's logical check only when it has all floors.
+	snapshot, err := graph.SnapshotReplicationContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	return len(snapshot.Barriers.Vertices) == 0 && len(snapshot.Barriers.Edges) == 0 &&
+		len(snapshot.Tombstones.Vertices) == 0 && len(snapshot.Tombstones.Edges) == 0 &&
+		len(snapshot.Tombstones.EdgeContributions) == 0 &&
+		len(snapshot.Graph.Vertices) == 0 && len(snapshot.Graph.Edges) == 0, nil
 }
 
 func (s *Executor) prepareReceiptBaselineAttempt(
@@ -241,7 +273,10 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 			return err
 		}
 		if incomingReceipts.ClockHighWaterMillis < observed.receiptIdentity.cut.highWater {
-			observed.pristineClockRebase = s.pristineReceiptBaselineReceiver(receiptRuntime, observed)
+			observed.pristineClockRebase, err = s.pristineReceiptBaselineReceiver(ctx, receiptRuntime, observed, view)
+			if err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -253,8 +288,8 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 	dominance := receiptBaselineDominance{highWater: incomingReceipts.ClockHighWaterMillis, next: next}
 	// Validate and compare against the same pin selected under the publication
 	// cut. Replaying the sealed file does not require that lock.
-	if err := table.scanCertified(ctx, func(epoch mutationreceipt.Epoch, row mutationreceipt.Receipt) error {
-		if epoch != receiptRuntime.epoch {
+	if err := table.scanCertified(ctx, func(policy tarpReceiptPolicy, row mutationreceipt.Receipt) error {
+		if policy.Epoch != receiptRuntime.epoch {
 			observed.hasRetired = true
 			return nil
 		}
@@ -449,8 +484,14 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		if currentReceiptIdentity != observed.receiptIdentity {
 			return errReceiptBaselineInstallDrift
 		}
-		if observed.pristineClockRebase && !s.pristineReceiptBaselineReceiver(receiptRuntime, observed) {
-			return errReceiptBaselineInstallDrift
+		if observed.pristineClockRebase {
+			pristine, err := s.pristineReceiptBaselineReceiver(ctx, receiptRuntime, observed, view)
+			if err != nil {
+				return err
+			}
+			if !pristine {
+				return errReceiptBaselineInstallDrift
+			}
 		}
 		if _, err := s.verifyReceiptBaselineOrigins(ctx, s.publishedOriginsOn(view), &observed.origins, prepared.capture.Origins); err != nil {
 			return err

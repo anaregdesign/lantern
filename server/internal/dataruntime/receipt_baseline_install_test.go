@@ -19,12 +19,14 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -398,6 +400,34 @@ func TestInstallReceiptBaselinePristineReceiverClockRebase(t *testing.T) {
 		}
 		if _, ok := runtime.graph.GetVertex("baseline-searchable"); !ok {
 			t.Fatal("receipt expiry removed source graph state")
+		}
+	})
+
+	t.Run("permits a dense expiry watermark on an otherwise pristine cut", func(t *testing.T) {
+		ctx := t.Context()
+		config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+		runtime, err := OpenReceiptDatabase(ctx, config, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = runtime.Close() })
+		db := runtime.GraphStore()
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+			return graphstore.StageVertexExpiryWatermark(ctx, snap, writer, gen, config.Now)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			if empty, err := view.Rows().EmptyGraph(ctx); err != nil || empty {
+				t.Fatalf("expiry marker was not physically present: %t, %v", empty, err)
+			}
+			pristine, err := runtime.Executor().pristineReceiptBaselineReceiver(ctx, runtime.receipt, receiptBaselineInstallObservation{}, view)
+			if err != nil || !pristine {
+				t.Fatalf("dense compatibility proof = %t, %v", pristine, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	})
 

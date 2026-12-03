@@ -869,8 +869,11 @@ func (s *Executor) GetVertices(ctx context.Context, request *pb.GetVerticesReque
 	}
 	keys := request.GetKeys()
 	s.metrics.OnBatch("GetVertices", len(keys))
-	vertices, missing, err := graphread.GetVertices(ctx, borrowVertexRead(s.withPriorGraphRows), keys, vertexReadResult)
+	vertices, missing, err := graphread.GetVertices(ctx, borrowVertexRead(s.withPriorGraphRows), keys, vertexReadResult, detachedGraphVertex)
 	if err != nil {
+		if err == context.Canceled || err == context.DeadlineExceeded {
+			err = rpcwire.ContextError(err)
+		}
 		return nil, err
 	}
 	s.metrics.OnGetVertices(len(vertices), len(missing))

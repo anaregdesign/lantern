@@ -1,7 +1,10 @@
 // Package graphread assembles bounded graph reads over borrowed committed views.
 package graphread
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 // VertexView supplies the reads available within one admitted attempt. Values and
 // keys passed to visitors are owned by the caller and remain usable after the
@@ -28,10 +31,102 @@ type KeyPage struct {
 	Reverse bool
 }
 
-// GetVertices collects found values and missing keys from the successful attempt.
-// present converts the detached value at a live key into the result shape.
-func GetVertices[V any](ctx context.Context, borrow BorrowVertices[V], keys []string, present func(string, V) V) (found []V, missing []string, err error) {
-	found = make([]V, 0, len(keys))
+// GetVertices reads each distinct key once per admitted attempt. For repeated
+// keys, copyValue supplies independently mutable values after the winning cut
+// has been released. present converts each owned value into the result shape.
+func GetVertices[V any](ctx context.Context, borrow BorrowVertices[V], keys []string, present func(string, V) V, copyValue func(V) V) ([]V, []string, error) {
+	distinct, offsets, err := distinctVertexKeys(ctx, keys)
+	if err != nil {
+		return nil, nil, err
+	}
+	if offsets == nil {
+		return collectDistinctVertices(ctx, borrow, keys, present)
+	}
+
+	type vertex struct {
+		value     V
+		remaining int
+		found     bool
+	}
+	captured := make([]vertex, len(distinct))
+	err = borrow(ctx, func(view VertexView[V]) error {
+		clear(captured)
+		return view.VisitVertices(ctx, distinct, func(key string, value V, found bool) {
+			captured[offsets[key]] = vertex{value: value, found: found}
+		})
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	hits := 0
+	for _, key := range keys {
+		row := &captured[offsets[key]]
+		row.remaining++
+		if row.found {
+			hits++
+		}
+	}
+	found := make([]V, 0, hits)
+	var missing []string
+	if misses := len(keys) - hits; misses != 0 {
+		missing = make([]string, 0, misses)
+	}
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		row := &captured[offsets[key]]
+		if !row.found {
+			missing = append(missing, key)
+			continue
+		}
+		row.remaining--
+		value := row.value
+		if row.remaining > 0 {
+			value = copyValue(value)
+		}
+		found = append(found, present(key, value))
+	}
+	return found, missing, nil
+}
+
+// Keep the original key sequence for a distinct batch. Allocate a separate
+// key slice only when the first duplicate proves the request needs a plan.
+func distinctVertexKeys(ctx context.Context, keys []string) ([]string, map[string]int, error) {
+	if len(keys) < 2 {
+		return keys, nil, nil
+	}
+	var distinct []string
+	offsets := make(map[string]int)
+	for i, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if _, seen := offsets[key]; seen {
+			if distinct == nil {
+				distinct = slices.Clone(keys[:i])
+			}
+			continue
+		}
+		if distinct == nil {
+			offsets[key] = i
+			continue
+		}
+		offsets[key] = len(distinct)
+		distinct = append(distinct, key)
+	}
+	if distinct == nil {
+		return keys, nil, nil
+	}
+	return distinct, offsets, nil
+}
+
+func collectDistinctVertices[V any](ctx context.Context, borrow BorrowVertices[V], keys []string, present func(string, V) V) (found []V, missing []string, err error) {
+	found = []V{}
 	err = borrow(ctx, func(view VertexView[V]) error {
 		clear(found)
 		clear(missing)

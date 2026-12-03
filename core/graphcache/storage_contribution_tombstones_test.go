@@ -130,7 +130,7 @@ func TestDurableContributionTombstonesOwnSettledCapacityAndMinimum(t *testing.T)
 	}
 	clock = second
 	for turn := 0; ; turn++ {
-		result, err := c.reclaimOnlineStorageTurn(ctx, func(run func() error) error { return run() }, clock, onlineExpiryTurnPages)
+		result, err := c.reclaimOnlineStorageTurn(ctx, storageMaintenance{run: func(run func() error) error { return run() }}, clock, onlineExpiryTurnPages)
 		if err != nil || turn > 12 {
 			t.Fatalf("expiry turn=%d result=%+v: %v", turn, result, err)
 		}

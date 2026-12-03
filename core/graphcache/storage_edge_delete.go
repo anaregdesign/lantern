@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -13,8 +14,10 @@ import (
 )
 
 type storedEdgeDeletes[S comparable] struct {
-	generation uint64
-	edits      map[EdgeKey[S]]storedEdgeDeleteEdit[S]
+	generation          uint64
+	edits               map[EdgeKey[S]]storedEdgeDeleteEdit[S]
+	terminalUnprojected []graphstore.EdgeKey[S]
+	endpointRelease     []S
 }
 
 type storedEdgeDeleteDegree struct {
@@ -33,8 +36,9 @@ func (proof terminalEdgeTopology[S]) permitsRetiringEndpoint(key S) bool {
 }
 
 type storedEdgeDeleteEdit[S comparable] struct {
-	causal  edgeCausalOverlay
-	removal graphstore.SourceRemoval[S]
+	causal      edgeCausalOverlay
+	removal     graphstore.SourceRemoval[S]
+	unprojected bool
 }
 
 // StorageEdgesPublished acknowledges a successful durable commit while the
@@ -50,18 +54,30 @@ func (s *stagedEdgeDelete[S, T]) storageTerminalEdgesPublished() {
 	if !s.applied || s.undo.retiredEndpoints == nil {
 		return
 	}
+	if s.stored != nil {
+		for _, endpoint := range s.stored.endpointRelease {
+			s.retireStoredEndpointLocked(endpoint)
+		}
+	}
 	for _, plan := range s.plans {
-		if plan.before == nil || plan.after != nil {
+		if plan.before == nil || !s.retiresStoredEdge(plan) {
 			continue
 		}
 		for _, endpoint := range [...]S{plan.key.Tail, plan.key.Head} {
 			if !s.topology.permitsRetiringEndpoint(endpoint) {
 				continue
 			}
-			if expiry, retired := s.cache.retireIsolatedStoredEndpointLocked(endpoint); retired {
-				s.undo.retiredEndpoints = append(s.undo.retiredEndpoints, retiredEdgeEndpoint[S]{key: endpoint, expiration: expiry})
-			}
+			s.retireStoredEndpointLocked(endpoint)
 		}
+	}
+}
+
+func (s *stagedEdgeDelete[S, T]) retireStoredEndpointLocked(endpoint S) {
+	// The writer proves persisted isolation. A staged Delete may run
+	// alongside a known disjoint unpublished edit; retain any descriptor
+	// still incident to its applied topology.
+	if expiry, retired := s.cache.retireIsolatedStoredEndpointLocked(endpoint); retired {
+		s.undo.retiredEndpoints = append(s.undo.retiredEndpoints, retiredEdgeEndpoint[S]{key: endpoint, expiration: expiry})
 	}
 }
 
@@ -92,8 +108,8 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		generation: view.Generation,
 		edits:      make(map[EdgeKey[S]]storedEdgeDeleteEdit[S]),
 	}
-	// Only accepted keys need a projected bucket. Later occurrences see that
-	// postimage, including a zero-sum bucket with surviving original IDs.
+	// Later accepted occurrences see the physical postimage. A bucket with
+	// surviving Source identities may have zero weight and no projection.
 	accepted := make(map[EdgeKey[S]]bool)
 	floorFree := s.expireAt.IsZero()
 	for i, key := range keys {
@@ -124,10 +140,15 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			if preimage.kind == appliedEdgeOwnedAbsence {
 				return errStoredEdgeAddNeedsOwner
 			}
-			if err := before.requireCompleteProjection(preimage); err != nil {
+			var edit storedEdgeDeleteEdit[S]
+			if before.present && preimage.kind == appliedEdgeUnprojected && c.usesSettledUnprojectedEdgeHeadersLocked() {
+				if err := s.checkUnprojectedHeaderLocked(ctx, view, key, before.header); err != nil {
+					return err
+				}
+				edit.unprojected = true
+			} else if err := before.requireCompleteProjection(preimage); err != nil {
 				return err
 			}
-			var edit storedEdgeDeleteEdit[S]
 			if before.present {
 				keep := func(id graphstore.SourceID, source graphstore.Source) bool {
 					return !floorFree && id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, s.ts) && cache.IsLiveAt(source.Expiration, now)
@@ -138,25 +159,45 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 					return err
 				}
 				edit.removal = removal
-				plan.after = projectStoredBucket(removal.Header(), removal.Remaining())
 			} else if err := c.storage.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical); err != nil {
 				return err
+			}
+			remaining := edit.removal.Remaining()
+			header := edit.removal.Header()
+			if !edit.unprojected {
+				plan.after = projectStoredBucket(header, remaining)
 			}
 			edit.causal = edgeCausalOverlay{before: before}
 			if floorFree {
 				edit.causal.after = plan.causalBefore.afterFloorFreeDelete()
 			} else {
-				edit.causal.after = plan.causalBefore.afterDelete(plan.after, s.ts, s.expireAt)
+				edit.causal.after = plan.causalBefore.withHeader(header, remaining.Count != 0).afterDeleteFloors(s.ts, s.expireAt)
+			}
+			if edit.unprojected && !edit.causal.after.present {
+				s.stored.terminalUnprojected = append(s.stored.terminalUnprojected, physical)
 			}
 			s.stored.edits[key] = edit
 			s.plans = append(s.plans, plan)
 			s.outcomes[i].Existed = before.present
-			accepted[key] = plan.after != nil
+			accepted[key] = edit.causal.after.present
 		}
 		s.outcomes[i].Accepted = true
 		s.accepted = append(s.accepted, IndexedEdgeDelete[S]{Index: i, Key: key})
 	}
 	return s.planStoredDeleteTopology(ctx, view)
+}
+
+func (s *stagedEdgeDelete[S, T]) checkUnprojectedHeaderLocked(
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], expected graphstore.Edge,
+) error {
+	header, present, err := s.cache.readSettledUnprojectedEdgeHeaderLocked(ctx, view, key)
+	if err != nil {
+		return err
+	}
+	if !present || header != expected {
+		return fmt.Errorf("%w: stored Delete differs from its settled Edge header", graphstore.ErrInvalidRow)
+	}
+	return nil
 }
 
 // Repeated request slots share a plan and a retained Source keeps its bucket.
@@ -167,12 +208,20 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeleteTopology(ctx context.Context, v
 			if ctx.Err() != nil {
 				return
 			}
-			if plan.causalBefore.present && plan.after == nil && !yield(graphstore.EdgeKey[S](plan.key)) {
+			if s.retiresStoredEdge(plan) && !yield(graphstore.EdgeKey[S](plan.key)) {
 				return
 			}
 		}
 	})
 	return err
+}
+
+func (s *stagedEdgeDelete[S, T]) retiresStoredEdge(plan *stagedEdgeDeletePlan[S]) bool {
+	if s.stored != nil {
+		edit := s.stored.edits[plan.key].causal
+		return edit.before.present && !edit.after.present
+	}
+	return plan.causalBefore.present && plan.after == nil
 }
 
 // Read the exact incoming memberships and only the endpoint degrees
@@ -260,7 +309,7 @@ func (s *stagedEdgeDelete[S, T]) checkStoredDeleteTopology(ctx context.Context, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if plan.causalBefore.present && plan.after == nil {
+		if s.retiresStoredEdge(plan) {
 			if err := rows.CheckIncomingEdge(snap, gen, graphstore.EdgeKey[S](plan.key)); err != nil {
 				return err
 			}
@@ -294,6 +343,7 @@ func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *grap
 		return err
 	}
 	return s.cache.storage.withBorrowedEdgeFloorCut(ctx, snap, gen, func(view *graphstore.ReadView) error {
+		s.stored.endpointRelease = nil
 		if err := s.checkStoredDeleteTopology(ctx, rows, view); err != nil {
 			return err
 		}
@@ -310,6 +360,11 @@ func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *grap
 			if !current.equal(edit.causal.before) {
 				return fmt.Errorf("%w: Edge Delete causal preimage changed before publication", graphstore.ErrInvalidRow)
 			}
+			if edit.unprojected {
+				if err := s.checkUnprojectedHeaderLocked(ctx, view, plan.key, edit.causal.before.header); err != nil {
+					return err
+				}
+			}
 			if edit.causal.before.present {
 				if err := rows.StageSourceRemoval(ctx, snap, b, gen, edit.removal); err != nil {
 					return err
@@ -320,6 +375,13 @@ func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *grap
 			if err := stageEdgeCausalFloors(rows, b, gen, key, edit.causal); err != nil {
 				return err
 			}
+		}
+		if len(s.stored.terminalUnprojected) != 0 {
+			release, err := s.cache.planCertifiedTerminalEndpointReleaseLocked(ctx, snap, gen, s.topology, slices.Values(s.stored.terminalUnprojected))
+			if err != nil {
+				return err
+			}
+			s.stored.endpointRelease = release
 		}
 		return ctx.Err()
 	})

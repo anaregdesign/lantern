@@ -421,6 +421,12 @@ func (s *Executor) stagePublicationOrigin(ctx context.Context, id hlc.NodeID, se
 // publishGraph commits an already-staged receipt-less effect with its origin
 // and relay. The caller owns the publication cut and staged graph.
 func (p *stagedPublication) publishGraph(ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp, writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+	return p.publishStagedGraph(ctx, effect, ts, writer, nil, p.graph.Commit)
+}
+
+// publishStagedGraph owns Origin admission through the physical commit. A
+// stage with deferred apply only changes its projection after that admission.
+func (p *stagedPublication) publishStagedGraph(ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp, writer graphcache.StorageRowWriter[string, *pb.Vertex], apply, release func()) error {
 	m := effect.GraphMutation()
 	origin, err := p.service.stagePublicationOrigin(ctx, hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
 	if err != nil {
@@ -430,7 +436,10 @@ func (p *stagedPublication) publishGraph(ctx context.Context, effect interface{ 
 	if err := ctx.Err(); err != nil {
 		return rpcwire.ContextError(err)
 	}
-	return p.commit(effect, ts, nil, p.graph.Commit, origin, writer)
+	if apply != nil {
+		apply()
+	}
+	return p.commit(effect, ts, nil, release, origin, writer)
 }
 
 func (p *stagedPublication) publishLocalGraph(ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp, writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {

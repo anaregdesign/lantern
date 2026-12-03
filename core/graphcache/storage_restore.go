@@ -103,6 +103,8 @@ const (
 	// Private startup certification. Serving readers still require migration.
 	restoreStorageOmitEdgeDeadlinesStartup
 	restoreStorageOmitConnectedStartup
+	// Private proof only until every serving D3 producer owns its preimage.
+	restoreStorageOmitEdgeBarriersStartup
 
 	restoreStorageDefault                 storageRestoreMode = 0
 	restoreStorageSparseStartup                              = restoreStorageStartup | restoreStorageOmitPermanent
@@ -157,11 +159,12 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 		return errors.New("graphcache: recovery requires an active read view")
 	}
 	omitEdgeDeadlines := mode&restoreStorageOmitEdgeDeadlinesStartup != 0
-	if omitEdgeDeadlines && !mode.startup() {
+	omitEdgeBarriers := mode&restoreStorageOmitEdgeBarriersStartup != 0
+	if (omitEdgeDeadlines || omitEdgeBarriers) && !mode.startup() {
 		return graphstore.ErrGenerationChanged
 	}
 	connectedStartup := mode&restoreStorageOmitConnectedStartup != 0
-	if connectedStartup && view.Revision != view.Database().CommittedRevision() {
+	if (connectedStartup || omitEdgeBarriers) && view.Revision != view.Database().CommittedRevision() {
 		return graphstore.ErrGenerationChanged
 	}
 	if err := c.bindStorage(rows, view.Database()); err != nil {
@@ -173,7 +176,7 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	c.storage.trackVertexBarrierEdits = mode.startup()
 	recovery := rows.Recovery(view.Rows())
 	if mode.startup() {
-		if err := c.beginStartupEdgeFloorRecovery(ctx, view, recovery, omitEdgeDeadlines); err != nil {
+		if err := c.beginStartupEdgeFloorRecovery(ctx, view, recovery, omitEdgeDeadlines, omitEdgeBarriers); err != nil {
 			return err
 		}
 	}
@@ -192,12 +195,15 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 			return err
 		}
 	}
-	if connectedStartup && view.Revision != view.Database().CommittedRevision() {
+	if (connectedStartup || omitEdgeBarriers) && view.Revision != view.Database().CommittedRevision() {
 		return graphstore.ErrGenerationChanged
 	}
 	c.storage.omitsPermanentIsolatedVertices = mode.sparse()
 	c.storage.omitsFiniteIsolatedVertices = mode.finite()
 	c.storage.omitsPermanentConnectedVertices = connectedStartup
+	// Native initialization must first prove that the revision-zero database
+	// contains no application rows. Elect deadline omission at certification.
+	c.storage.requestsSettledEdgeTombstoneDeadlineOmission = connectedStartup && view.Revision == 0
 	return nil
 }
 

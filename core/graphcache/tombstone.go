@@ -266,6 +266,9 @@ func (c *GraphCache[S, T]) recordVertexDeleteFloorsLocked(key S, ts hlc.Timestam
 func (c *GraphCache[S, T]) DeleteEdgeHLC(tail, head S, ts hlc.Timestamp, expiration time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.checkEdgeFloorProducerLocked(false) != nil {
+		return false
+	}
 	now := c.applicationTime()
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	if c.hasEdgeFloorReplayLocked() {
@@ -333,6 +336,9 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(ctx context.Context, keys []EdgeKey[S]
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.checkEdgeFloorProducerLocked(removals != nil); err != nil {
+		return 0, nil, err
+	}
 	now := c.applicationTime()
 	if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals); err != nil {
 		return 0, nil, err

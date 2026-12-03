@@ -88,14 +88,14 @@ func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, de
 	if len(encoded) > 8<<10 {
 		return errTarpSearchCut
 	}
-	return graph.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+	return graph.UpdateWithLineage(func(gen, lineage uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
 		if err := tarpSearchSelectorContextError(ctx); err != nil {
 			return err
 		}
 		var alreadySelected bool
 		if retry != nil {
 			var err error
-			alreadySelected, err = retry.checkGraph(ctx, graph, gen, snapshot)
+			alreadySelected, err = retry.checkGraph(ctx, gen, lineage, snapshot)
 			if err != nil {
 				return err
 			}
@@ -122,21 +122,12 @@ func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, de
 	})
 }
 
-// checkGraph runs under the Graph writer. ReadView supplies the lineage while
-// the borrowed writer snapshot supplies the durable selection to compare.
-func (pending *tarpSearchAdvanceSelection) checkGraph(ctx context.Context, graph *graphstore.DB, gen uint64, snapshot *tarp.Snapshot) (bool, error) {
+// checkGraph compares the admitted lineage and selector on the same writer cut.
+func (pending *tarpSearchAdvanceSelection) checkGraph(ctx context.Context, gen, lineage uint64, snapshot *tarp.Snapshot) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	active, err := graph.Read()
-	if err != nil {
-		return false, err
-	}
-	sameLineage := active.Generation == gen && active.Lineage() == pending.lineage
-	if err := active.Close(); err != nil {
-		return false, err
-	}
-	if !sameLineage {
+	if lineage != pending.lineage {
 		return false, errTarpSearchCut
 	}
 	selected, err := readTarpSearchBaseRefAt(ctx, snapshot, gen)

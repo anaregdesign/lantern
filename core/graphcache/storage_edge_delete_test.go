@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -92,6 +93,429 @@ func TestStoredEdgeDeleteWithoutRetentionClearsNewerBucketAndBarrier(t *testing.
 		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFloorFreeStoredDeleteRepairsCertifiedUnprojectedHeader(t *testing.T) {
+	for _, omitFloors := range []bool{false, true} {
+		name := "materialized floors"
+		if omitFloors {
+			name = "certified unprojected floors"
+		}
+		t.Run(name, func(t *testing.T) { checkFloorFreeUnprojectedDelete(t, omitFloors) })
+	}
+}
+
+func checkFloorFreeUnprojectedDelete(t *testing.T, omitFloors bool) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(3300, 0).UTC()
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "shared"}
+	survivor := graphstore.EdgeKey[string]{Tail: "shared", Head: "b"}
+	header := graphstore.Edge{HLC: stamp(4), LastOrdinal: 11}
+	d3 := graphstore.Floor{HLC: stamp(3)}
+	d4 := graphstore.Floor{HLC: stamp(2), Expiration: at.Add(time.Hour)}
+	newer := graphstore.Source{HLC: stamp(9), Weight: 3}
+	newerID := graphstore.SourceID{ContribID: ContribID{1}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, endpoint := range []string{"a", "shared", "b"} {
+			if err := rows.PutVertex(w, gen, endpoint, graphstore.Vertex[string]{Value: endpoint}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, key, header, graphstore.Source{HLC: header.HLC, Weight: 1}),
+			rows.ReplaceSource(w, gen, key, newerID, nil, &newer),
+			putTestResetEdge(rows, w, gen, survivor, graphstore.Edge{}, graphstore.Source{Weight: 2}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}, d3),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}, d4),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return at }
+	mode := restoreStorageSparseStartup | restoreStorageOmitFinite
+	if omitFloors {
+		mode |= restoreStorageOmitEdgeBarriersStartup | restoreStorageOmitEdgeDeadlinesStartup
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.restoreActiveStorage(ctx, rows, view, mode)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	graph.storage.settledEdgeHeaderLineage = old.Lineage()
+	if graph.removeEdgeBucketLocked(key.Tail, key.Head) == nil ||
+		graph.storage.omitsSettledEdgeBarriers != omitFloors || graph.storage.omitsSettledEdgeTombstoneDeadlines != omitFloors {
+		t.Fatal("private fixture did not establish the requested projection")
+	}
+	beforeUsage := graph.CausalMetadataStats()
+	keys := []EdgeKey[string]{EdgeKey[string](key), {Tail: key.Tail, Head: "missing"}, EdgeKey[string](key)}
+	checkOmittedFloors := func() {
+		t.Helper()
+		if omitFloors && (graph.edgeCausalBarriers != nil || graph.edgeTombstoneDeadlines.entries != nil ||
+			graph.edgeTombstoneDeadlines.positions != nil) {
+			t.Fatal("stage materialized settled Edge floors")
+		}
+	}
+	want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true}, {Accepted: true}}
+	prepare := func() *EdgeDeleteTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.PrepareStoredEdgeDelete(ctx, keys, stamp(1), time.Time{}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		if got := tx.Result(); !reflect.DeepEqual(got, want) || len(tx.stage.stored.terminalUnprojected) != 1 ||
+			tx.stage.stored.terminalUnprojected[0] != key || tx.stage.stored.edits[keys[0]].causal.before.header != header {
+			t.Fatalf("original accepted slots = %+v, want %+v", got, want)
+		}
+		return tx
+	}
+
+	const intentFamily byte = 0xee
+	intent := []byte("floor-free Delete (a,shared), (a,missing), (a,shared); existed=100")
+	write := func(tx *EdgeDeleteTransaction[string, string], refuse error) error {
+		t.Helper()
+		tx.Apply()
+		expected := graph.AppliedTombstoneWitnesses()
+		selected, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: keys, SkipImplicitVertices: true}); err != nil {
+				return err
+			}
+			w.Put(append(graphstore.ServicePrefix(gen), intentFamily), intent)
+			return refuse
+		}, nil, expected)
+		if err != nil {
+			return err
+		}
+		tx.StorageEdgesPublished()
+		if err := graph.StorageEdgeTombstonesPublished(expected.Edge, selected.Edge); err != nil {
+			return err
+		}
+		tx.Commit()
+		return nil
+	}
+	revision := db.CommittedRevision()
+	rejected := errors.New("refuse the original graph and WAL write")
+	tx := prepare()
+	if err := write(tx, rejected); !errors.Is(err, rejected) {
+		t.Fatalf("definite refusal = %v", err)
+	}
+	tx.Abort()
+	checkOmittedFloors()
+	if db.CommittedRevision() != revision || graph.CausalMetadataStats() != beforeUsage ||
+		graph.edges.bucket(key.Tail, key.Head) != nil {
+		t.Fatal("refused write changed the old applied or selected cut")
+	}
+	if _, _, present, cold := graph.vertices.PeekResident(key.Tail); !present || !cold {
+		t.Fatal("refused staged Delete retired its endpoint")
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if _, err := view.Rows().ServiceRecord(intentFamily); !errors.Is(err, tarp.ErrNotFound) {
+			t.Fatalf("refused intent reached the selected WAL cut: %v", err)
+		}
+		floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key)
+		if err != nil || floors.Barrier != d3.HLC || floors.Tombstone != d4 {
+			t.Fatalf("refused write changed the original floors: %+v/%v", floors, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := write(prepare(), nil); err != nil {
+		t.Fatal(err)
+	}
+	checkOmittedFloors()
+	if _, _, present, _ := graph.vertices.PeekResident(key.Tail); present {
+		t.Fatal("committed terminal writer kept an isolated descriptor")
+	}
+	if _, _, present, cold := graph.vertices.PeekResident(key.Head); !present || !cold {
+		t.Fatal("committed terminal writer released a shared descriptor")
+	}
+	if value, found := graph.GetVertex(key.Tail); !found || value != key.Tail || graph.VertexCount() != 3 {
+		t.Fatalf("descriptor retirement changed logical Vertex custody: %q/%t", value, found)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if got, err := view.Rows().ServiceRecord(intentFamily); err != nil || !bytes.Equal(got, intent) {
+			t.Fatalf("repair did not publish the original intent bytes: %q/%v", got, err)
+		}
+		if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key); err != nil {
+			return err
+		}
+		floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key)
+		if err != nil || floors.Barrier != (hlc.Timestamp{}) || floors.Tombstone != d4 {
+			t.Fatalf("floor-free repair cleared the wrong floor: %+v/%v", floors, err)
+		}
+		if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, survivor); err != nil || !found {
+			t.Fatalf("repair widened to the neighboring Edge: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || !found || got != header {
+		t.Fatalf("old pin lost the original header: %+v/%t/%v", got, found, err)
+	}
+	if got, found, err := rows.GetSource(old.Snapshot, old.Generation, key, newerID); err != nil || !found || !got.Equal(newer) {
+		t.Fatalf("old pin lost the newer Source: %+v/%t/%v", got, found, err)
+	}
+	if got, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), key); err != nil || got.Barrier != d3.HLC || got.Tombstone != d4 {
+		t.Fatalf("old pin lost its original floors: %+v/%v", got, err)
+	}
+}
+
+func TestCausalStoredDeleteRetainsPhysicalPostimageWithoutProjectingHeader(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Unix(3400, 0).UTC()
+	now := start
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	kept := EdgeKey[string]{Tail: "a", Head: "b"}
+	terminal := EdgeKey[string]{Tail: "c", Head: "d"}
+	stale := EdgeKey[string]{Tail: "e", Head: "f"}
+	missing := EdgeKey[string]{Tail: "a", Head: "missing"}
+	pending := EdgeKey[string]{Tail: "p", Head: "q"}
+	physical := func(key EdgeKey[string]) graphstore.EdgeKey[string] { return graphstore.EdgeKey[string](key) }
+	header := graphstore.Edge{HLC: stamp(4), LastOrdinal: 11}
+	d3 := graphstore.Floor{HLC: stamp(3)}
+	d4 := graphstore.Floor{HLC: stamp(2), Expiration: start.Add(time.Hour)}
+	id := func(n byte) graphstore.SourceID { return graphstore.SourceID{ContribID: ContribID{n}} }
+	sources := []graphstore.SourceEntry{
+		{ID: id(1), Source: graphstore.Source{HLC: stamp(6), Weight: 4}},
+		{ID: id(2), Source: graphstore.Source{HLC: stamp(10), Weight: 7, Expiration: start.Add(time.Minute)}},
+		{ID: id(3), Source: graphstore.Source{HLC: stamp(8), Weight: 6}},
+		{ID: id(4), Source: graphstore.Source{HLC: stamp(9), Weight: -6}},
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, endpoint := range []string{"a", "b", "c", "d", "e", "f"} {
+			if err := rows.PutVertex(w, gen, endpoint, graphstore.Vertex[string]{Value: endpoint}); err != nil {
+				return err
+			}
+		}
+		for _, edge := range []EdgeKey[string]{kept, terminal} {
+			if err := putTestResetEdge(rows, w, gen, physical(edge), header, graphstore.Source{HLC: header.HLC, Weight: 1}); err != nil {
+				return err
+			}
+			if err := rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: edge.Tail, Head: edge.Head}, d3); err != nil {
+				return err
+			}
+		}
+		for _, source := range sources {
+			if err := rows.ReplaceSource(w, gen, physical(kept), source.ID, nil, &source.Source); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, physical(stale), graphstore.Edge{HLC: stamp(12)}, graphstore.Source{HLC: stamp(12), Weight: 2}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: kept.Tail, Head: kept.Head}, d4),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: pending.Tail, Head: pending.Head}, d4),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return now }
+	mode := restoreStorageSparseStartup | restoreStorageOmitFinite | restoreStorageOmitEdgeBarriersStartup | restoreStorageOmitEdgeDeadlinesStartup
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.restoreActiveStorage(ctx, rows, view, mode)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	graph.storage.settledEdgeHeaderLineage = old.Lineage()
+	for _, edge := range []EdgeKey[string]{kept, terminal} {
+		if graph.removeEdgeBucketLocked(edge.Tail, edge.Head) == nil {
+			t.Fatalf("no settled projection to omit for %v", edge)
+		}
+	}
+	now = start.Add(time.Minute)
+	deadline := now.Add(2 * time.Hour)
+	_, owner, err := graph.DeleteEdgesCapturingRemovals(ctx, []EdgeKey[string]{pending}, stamp(20), deadline, true)
+	if err != nil || owner.floorOwner == nil {
+		t.Fatalf("disjoint D4 owner = %v/%v", owner.floorOwner, err)
+	}
+	pendingFloor := graph.storage.pendingEdgeFloors[pending]
+	if tx, err := graph.PrepareStoredEdgeDelete(ctx, []EdgeKey[string]{pending}, stamp(21), deadline, true); tx != nil ||
+		!errors.Is(err, errStoredEdgeAddNeedsOwner) || graph.StorageError() != nil {
+		if tx != nil {
+			tx.Abort()
+		}
+		t.Fatalf("staged Delete crossed a pending owner: %v", err)
+	}
+
+	keys := []EdgeKey[string]{kept, terminal, stale, kept, missing, terminal, missing}
+	want := DeleteOutcomes{
+		{Accepted: true, Existed: true}, {Accepted: true, Existed: true}, {},
+		{Accepted: true, Existed: true}, {Accepted: true}, {Accepted: true}, {Accepted: true},
+	}
+	prepare := func() *EdgeDeleteTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.PrepareStoredEdgeDelete(ctx, keys, stamp(6), deadline, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		if got := tx.Result(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("request slots = %+v, want %+v", got, want)
+		}
+		plan := tx.stage.plans[0]
+		edit := tx.stage.stored.edits[kept]
+		remaining := edit.removal.Remaining()
+		if plan.before != nil || plan.after != nil || !edit.causal.after.present ||
+			edit.causal.after.header != (graphstore.Edge{LastOrdinal: header.LastOrdinal}) ||
+			remaining.Count != 2 || remaining.Weight != 0 {
+			t.Fatalf("zero-sum retained Sources changed physical or resident presence: %+v/%+v", edit.causal, remaining)
+		}
+		if got := tx.stage.stored.terminalUnprojected; len(got) != 1 || got[0] != physical(terminal) || len(tx.stage.topology) != 2 {
+			t.Fatalf("terminal topology included a surviving Edge: %+v/%+v", got, tx.stage.topology)
+		}
+		return tx
+	}
+
+	reject := errors.New("refuse causal Delete after exact staging")
+	write := func(tx *EdgeDeleteTransaction[string, string], failure error) error {
+		t.Helper()
+		tx.Apply()
+		expected := graph.AppliedTombstoneWitnesses()
+		selected, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: keys, SkipImplicitVertices: true}); err != nil {
+				return err
+			}
+			return failure
+		}, nil, expected)
+		if err != nil {
+			return err
+		}
+		tx.StorageEdgesPublished()
+		if err := graph.StorageEdgeTombstonesPublished(expected.Edge, selected.Edge); err != nil {
+			return err
+		}
+		tx.Commit()
+		return nil
+	}
+	revision := db.CommittedRevision()
+	witness := graph.AppliedTombstoneWitnesses()
+	usage := graph.CausalMetadataStats()
+	tx := prepare()
+	if err := write(tx, reject); !errors.Is(err, reject) {
+		t.Fatalf("definite refusal = %v", err)
+	}
+	tx.Abort()
+	if db.CommittedRevision() != revision || graph.AppliedTombstoneWitnesses() != witness || graph.CausalMetadataStats() != usage {
+		t.Fatal("refusal advanced the selected cut or applied metadata")
+	}
+	if err := write(prepare(), nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, edge := range []EdgeKey[string]{kept, terminal} {
+		if graph.edges.bucket(edge.Tail, edge.Head) != nil {
+			t.Fatalf("staged Delete materialized %v", edge)
+		}
+	}
+	if got := graph.storage.pendingEdgeFloors[pending]; !got.matches(pendingFloor.owner, pendingFloor.edgeCausalOverlay) {
+		t.Fatal("staged Delete changed the disjoint pending owner")
+	}
+	if graph.edgeCausalBarriers != nil || graph.edgeTombstoneDeadlines.entries != nil {
+		t.Fatal("staged Delete materialized settled floors")
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if got, found, err := rows.GetEdge(view.Snapshot, view.Generation, physical(kept)); err != nil || !found ||
+			got != (graphstore.Edge{LastOrdinal: header.LastOrdinal}) {
+			t.Fatalf("durable survivor header = %+v/%t/%v", got, found, err)
+		}
+		if _, found, err := rows.GetSource(view.Snapshot, view.Generation, physical(kept), graphstore.SourceID{}); err != nil || found {
+			t.Fatalf("causal Delete retained the reset Source: %t/%v", found, err)
+		}
+		for i, source := range sources {
+			got, found, err := rows.GetSource(view.Snapshot, view.Generation, physical(kept), source.ID)
+			if err != nil || found != (i >= 2) || found && !got.Equal(source.Source) {
+				t.Fatalf("selected Source %d = %+v/%t/%v", i, got, found, err)
+			}
+		}
+		for _, edge := range []EdgeKey[string]{kept, terminal, missing} {
+			floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), physical(edge))
+			if err != nil || floors.Barrier != (hlc.Timestamp{}) || floors.Tombstone.HLC != stamp(6) ||
+				!floors.Tombstone.Expiration.Equal(deadline) {
+				t.Fatalf("postimage floors %v = %+v/%v", edge, floors, err)
+			}
+		}
+		if stats, ready, err := rows.GetTopologyStats(view.Snapshot, view.Generation); err != nil || !ready || stats.Edges != 2 {
+			t.Fatalf("selected topology dropped surviving membership: %+v/%t/%v", stats, ready, err)
+		}
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical(terminal))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := rows.GetEdge(old.Snapshot, old.Generation, physical(kept)); err != nil || !found || got != header {
+		t.Fatalf("old pin header = %+v/%t/%v", got, found, err)
+	}
+	for _, source := range sources {
+		if got, found, err := rows.GetSource(old.Snapshot, old.Generation, physical(kept), source.ID); err != nil || !found || !got.Equal(source.Source) {
+			t.Fatalf("old pin lost Source %+v: %+v/%t/%v", source.ID, got, found, err)
+		}
+	}
+
+	scope := StorageKeys[string]{Edges: []EdgeKey[string]{pending}, EdgeRemovals: owner, SkipImplicitVertices: true}
+	expected := graph.AppliedTombstoneWitnesses()
+	selected, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return graph.StoreRows(ctx, rows, snap, w, gen, scope)
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.StorageEdgeWritePublished(expected.Edge, selected.Edge, scope); err != nil {
+		t.Fatal(err)
+	}
+	if graph.storage.hasPendingEdgeFloor(pending) {
+		t.Fatal("original pending repair did not release its owner")
 	}
 }
 
@@ -264,8 +688,18 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 }
 
 func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
-	for _, mode := range []string{"stored", "fallback", "stored without deadline heap"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		fallback, omitD3, omitD4 bool
+	}{
+		{name: "stored"},
+		{name: "fallback", fallback: true},
+		{name: "stored without deadline heap", omitD4: true},
+		{name: "stored without D3 map", omitD3: true},
+		{name: "fallback without D3 map", fallback: true, omitD3: true},
+		{name: "stored without D3 or D4 projection", omitD3: true, omitD4: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 			if err != nil {
@@ -279,12 +713,12 @@ func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
 			now := time.Unix(100, 0).UTC()
 			stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
 			key := EdgeKey[string]{Tail: "tail", Head: "head"}
+			barrierKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
 			old := graphstore.Floor{HLC: stamp(1), Expiration: now.Add(time.Hour)}
 			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 				return errors.Join(
 					putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp(2)}, graphstore.Source{HLC: stamp(2), Weight: 3}),
-					rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head},
-						graphstore.Floor{HLC: stamp(1)}),
+					rows.PutFloor(w, gen, barrierKey, graphstore.Floor{HLC: stamp(1)}),
 					rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}, old),
 					rows.MarkSourceOrder(w, gen),
 				)
@@ -296,16 +730,22 @@ func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
 			}
 			c := NewGraphCacheWithStaging[string, string](time.Hour)
 			c.applicationClock = func() time.Time { return now }
-			omit := mode == "stored without deadline heap"
 			if err := db.WithReadView(func(view *graphstore.ReadView) error {
-				if omit {
-					return c.restoreActiveStorage(ctx, rows, view, restoreStorageStartup|restoreStorageOmitEdgeDeadlinesStartup)
+				if tc.omitD3 || tc.omitD4 {
+					mode := restoreStorageStartup
+					if tc.omitD3 {
+						mode |= restoreStorageOmitEdgeBarriersStartup
+					}
+					if tc.omitD4 {
+						mode |= restoreStorageOmitEdgeDeadlinesStartup
+					}
+					return c.restoreActiveStorage(ctx, rows, view, mode)
 				}
 				return c.RestoreStorage(ctx, rows, view)
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if omit {
+			if tc.omitD3 || tc.omitD4 {
 				if err := c.CompleteStorageRecovery(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -313,21 +753,41 @@ func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
 			if err := c.CertifyStorageEdgeTombstones(ctx); err != nil {
 				t.Fatal(err)
 			}
+			oldView, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = oldView.Close() })
+			other := EdgeKey[string]{Tail: "another", Head: "pending"}
+			var unrelated pendingEdgeFloorEdit
+			if tc.omitD3 {
+				outcomes, _, err := c.PutEdgesCapturingStorageEffects(ctx, []EdgeItem[string]{
+					{Tail: other.Tail, Head: other.Head, CausalBarrier: true},
+				}, stamp(5), nil, true)
+				unrelated = c.storage.pendingEdgeFloors[other]
+				if err != nil || len(outcomes) != 1 || outcomes[0] != PutOutcomeExpired || unrelated.owner == nil {
+					t.Fatalf("prepare an independent graph-first owner: %v/%v", outcomes, err)
+				}
+			}
 			before := c.edges.bucket(key.Tail, key.Head)
 			usage := c.CausalMetadataStats()
+			originalWitnesses := c.AppliedTombstoneWitnesses()
 			// Old resident bytes are neither admission proof nor undo data.
-			c.edgeCausalBarriers[key] = stamp(9)
-			if !omit {
+			if !tc.omitD3 {
+				c.edgeCausalBarriers[key] = stamp(9)
+			}
+			if !tc.omitD4 {
 				c.edgeTombstoneDeadlines.upsert(key, now.Add(7*time.Hour), stamp(9))
 			}
 			keys := []EdgeKey[string]{key}
 			deadline := now.Add(2 * time.Hour)
-			var tx *EdgeDeleteTransaction[string, string]
-			if mode != "fallback" {
-				tx, err = c.PrepareStoredEdgeDelete(ctx, keys, stamp(3), deadline, false)
-			} else {
-				tx, err = c.PrepareReplicatedEdgeDelete(keys, stamp(3), deadline)
+			prepare := func() (*EdgeDeleteTransaction[string, string], error) {
+				if tc.fallback {
+					return c.PrepareReplicatedEdgeDelete(keys, stamp(3), deadline)
+				}
+				return c.PrepareStoredEdgeDelete(ctx, keys, stamp(3), deadline, false)
 			}
+			tx, err := prepare()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -335,8 +795,14 @@ func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
 			if !tx.stage.certifiedFloors || tx.stage.undo.barriers != nil || tx.stage.undo.deadlines.keys != nil {
 				t.Fatal("certified rollback captured resident floor proof")
 			}
+			if got := tx.stage.plans[0].causalBefore.barrier; got != stamp(1) {
+				t.Fatalf("staged Delete did not capture its exact D3: %v", got)
+			}
 			tx.Apply()
-			if omit && c.edgeTombstoneDeadlines.Len() != 0 {
+			if tc.omitD3 && (c.edgeCausalBarriers != nil || tx.stage.plans[0].barrierEdited || len(c.storage.pendingEdgeFloors) != 1) {
+				t.Fatal("staged Delete allocated a D3 projection or borrowed graph-first ownership")
+			}
+			if tc.omitD4 && c.edgeTombstoneDeadlines.Len() != 0 {
 				t.Fatal("typed Delete allocated a pending D4 heap entry")
 			}
 			refused := errors.New("definite WAL refusal")
@@ -351,20 +817,30 @@ func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
 			}
 			tx.Abort()
 			d4, present := c.edgeTombstoneLocked(key)
-			if c.edges.bucket(key.Tail, key.Head) != before || c.edgeCausalBarriers[key] != stamp(1) ||
-				present == omit || present && !d4.matchesFloor(old) || c.CausalMetadataStats() != usage {
+			if c.edges.bucket(key.Tail, key.Head) != before || present == tc.omitD4 || present && !d4.matchesFloor(old) ||
+				c.CausalMetadataStats() != usage || c.AppliedTombstoneWitnesses() != originalWitnesses {
 				t.Fatalf("rollback did not restore the selected D3/D4: %+v/%t", d4, present)
 			}
-			if !omit {
+			if tc.omitD3 {
+				c.mu.Lock()
+				got, err := c.appliedEdgeBarrierFromCutLocked(ctx, oldView, key)
+				c.mu.Unlock()
+				if got != stamp(1) || err != nil || c.edgeCausalBarriers != nil {
+					t.Fatalf("rollback did not recover the original D3 through its pin: %v/%v", got, err)
+				}
+			} else if c.edgeCausalBarriers[key] != stamp(1) {
+				t.Fatalf("rollback did not repair the compatibility D3: %v", c.edgeCausalBarriers[key])
+			}
+			if !tc.omitD3 && !tc.omitD4 {
 				return
 			}
 			scope := StorageKeys[string]{Edges: keys, SkipImplicitVertices: true}
 			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 				return c.StoreRows(ctx, rows, snap, w, gen, scope)
 			}); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
-				t.Fatalf("unowned writer could infer D4 from the empty heap: %v", err)
+				t.Fatalf("unowned writer could infer omitted Edge floors: %v", err)
 			}
-			selected, err := c.PrepareStoredEdgeDelete(ctx, keys, stamp(3), deadline, false)
+			selected, err := prepare()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -381,9 +857,34 @@ func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
 				t.Fatal(err)
 			}
 			selected.Commit()
-			if c.edgeTombstoneDeadlines.Len() != 0 || c.edgeTombstoneDeadlines.peak != 0 ||
+			if tc.omitD4 && (c.edgeTombstoneDeadlines.Len() != 0 || c.edgeTombstoneDeadlines.peak != 0) ||
 				!c.CausalMetadataStats().OldestEdgeRetentionDeadline.Equal(deadline) {
-				t.Fatal("committed D4 did not remain exclusively in its certified deadline projection")
+				t.Fatal("committed D4 changed its required projection or deadline")
+			}
+			if tc.omitD3 {
+				if c.edgeCausalBarriers != nil {
+					t.Fatal("the retried Delete materialized settled D3")
+				}
+				if !c.storage.pendingEdgeFloors[other].matches(unrelated.owner, unrelated.edgeCausalOverlay) {
+					t.Fatal("staged Delete released an unrelated graph-first D3 owner")
+				}
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					c.mu.Lock()
+					defer c.mu.Unlock()
+					got, err := c.appliedEdgeBarrierFromCutLocked(ctx, view, key)
+					if got != (hlc.Timestamp{}) || err != nil {
+						t.Fatalf("acknowledged Delete kept the old D3: %v/%v", got, err)
+					}
+					if got, err := c.appliedEdgeBarrierFromCutLocked(ctx, view, other); got != stamp(5) || err != nil {
+						t.Fatalf("retried Delete changed the disjoint owner: %v/%v", got, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if floor, found, err := rows.GetFloor(oldView.Snapshot, oldView.Generation, barrierKey); err != nil || !found || floor.HLC != stamp(1) {
+				t.Fatalf("staged retry changed the old pin: %+v/%t/%v", floor, found, err)
 			}
 		})
 	}
