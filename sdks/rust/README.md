@@ -296,8 +296,10 @@ Both streams use the existing verified TLS/mTLS and per-open bearer provider
 on their single configured endpoint; a stream never switches endpoints,
 retries, or restarts in the background. `StreamOptions` has independent
 optional `lifetime` and `idle` budgets (including authentication/open and
-the first-frame wait); the unary 15-second budget does not apply. Dropping
-a stream cancels its server subscriber. `FAILED_PRECONDITION` (including
+the first-frame wait). The stream sends its remaining lifetime as a gRPC
+deadline. The next receive checks its local idle deadline before returning a
+frame, and each received frame starts the next idle interval. Dropping a
+stream cancels its server subscriber. `FAILED_PRECONDITION` (including
 log eviction or publication-generation changes), premature EOF, missing or
 duplicate chunks, unknown categories/oneof arms, and malformed frames
 fail closed with `LanternError::CdcGap` instead of skipping entries.
