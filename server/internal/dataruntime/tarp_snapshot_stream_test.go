@@ -87,6 +87,69 @@ func TestTarpSnapshotStreamsPinnedGraphAndExactReceiptCut(t *testing.T) {
 	}
 }
 
+func TestTarpSnapshotStreamsAcknowledgedEdgeBarrier(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, filepath.Join(t.TempDir(), "store"), 8)
+	putExpired := func() error {
+		_, err := executor.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{{
+			Tail: "a", Head: "b", Weight: 1, Expiration: timestamppb.New(time.Now().Add(-time.Hour)),
+		}}})
+		return err
+	}
+	if err := putExpired(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := runtime.GraphStore()
+	key := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: "a", Head: "b"}
+	var original graphstore.Floor
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, key)
+		if err != nil || !found {
+			t.Fatalf("persisted D3 = %+v/%t/%v", floor, found, err)
+		}
+		original = floor
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recorder := &replicationSnapshotRecorder{onSend: func(frame *pb.SnapshotResponse) error {
+		if frame.GetHeader() != nil {
+			return putExpired()
+		}
+		return nil
+	}}
+	request := &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
+	if err := runtime.Replication().Snapshot(ctx, request, recorder); err != nil {
+		t.Fatal(err)
+	}
+	var seen int
+	for _, frame := range recorder.frames {
+		if barrier := frame.GetEdgeCausalBarrier(); barrier != nil {
+			seen++
+			if barrier.GetTail() != key.Tail || barrier.GetHead() != key.Head || hlcFromProto(barrier.GetHlc()) != original.HLC {
+				t.Fatalf("D3 changed after pin: %v", barrier)
+			}
+		}
+	}
+	if seen != 1 || recorder.frames[len(recorder.frames)-1].GetFooter().GetEdgeCausalBarrierCount() != 1 {
+		t.Fatalf("certified D3 was not counted once: %v", recorder.frames)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		original.HLC.WallNs += int64(time.Hour)
+		return rows.PutFloor(w, gen, key, original)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recorder = &replicationSnapshotRecorder{}
+	if err := runtime.Replication().Snapshot(ctx, request, recorder); !errors.Is(err, graphstore.ErrInvalidRow) || len(recorder.frames) != 0 {
+		t.Fatalf("unacknowledged same-count D3 cut emitted %d frames: %v", len(recorder.frames), err)
+	}
+}
+
 func TestTarpReceiptSnapshotEmitsInheritedVertexHLC(t *testing.T) {
 	ctx := t.Context()
 	cfg := durableRuntimeTestConfig("")

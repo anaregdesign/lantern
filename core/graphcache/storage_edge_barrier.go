@@ -34,33 +34,13 @@ func (c *GraphCache[S, T]) edgeBarrierForCausalStateLocked(key EdgeKey[S]) (hlc.
 // acknowledged physical cut and apply at most this key's original WAL edit.
 // An unpublished physical cut can differ while its WAL awaits acknowledgement.
 func (c *GraphCache[S, T]) appliedEdgeBarrierFromCutLocked(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S]) (hlc.Timestamp, error) {
-	if err := c.StorageError(); err != nil {
+	cut, err := c.acknowledgedEdgeBarrierCutLocked(ctx, view)
+	if err != nil {
 		return hlc.Timestamp{}, err
 	}
 	store := c.storage
-	if store == nil || !store.readsSettledEdgeBarrierPoints || !c.readsCertifiedServingEdgeFloorsLocked() {
-		return hlc.Timestamp{}, graphstore.ErrGenerationChanged
-	}
-	if err := store.checkReadView(view); err != nil {
-		return hlc.Timestamp{}, err
-	}
 	if store.hasContributionEdgeDependencyLocked(key) {
 		return hlc.Timestamp{}, errStoredEdgeAddNeedsOwner
-	}
-	cut := store.edgeFloors.Load()
-	witness, err := view.EdgeTombstoneWitness(ctx)
-	if err != nil {
-		return hlc.Timestamp{}, err
-	}
-	if cut == nil || witness != cut.witness {
-		return hlc.Timestamp{}, graphstore.ErrGenerationChanged
-	}
-	census, err := view.EdgeFloorCensus(ctx)
-	if err != nil {
-		return hlc.Timestamp{}, err
-	}
-	if census != cut.census {
-		return hlc.Timestamp{}, fmt.Errorf("%w: Edge barrier census differs from the acknowledged cut", graphstore.ErrInvalidRow)
 	}
 	floor, _, err := store.rows.GetFloor(view.Snapshot, view.Generation,
 		graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head})
@@ -77,4 +57,83 @@ func (c *GraphCache[S, T]) appliedEdgeBarrierFromCutLocked(ctx context.Context, 
 		return pending.after.barrier, nil
 	}
 	return floor.HLC, nil
+}
+
+func (c *GraphCache[S, T]) acknowledgedEdgeBarrierCutLocked(ctx context.Context, view *graphstore.ReadView) (*appliedEdgeFloorCut, error) {
+	if err := c.StorageError(); err != nil {
+		return nil, err
+	}
+	store := c.storage
+	if store == nil || !store.readsSettledEdgeBarrierPoints || !c.readsCertifiedServingEdgeFloorsLocked() {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	if err := store.checkReadView(view); err != nil {
+		return nil, err
+	}
+	cut := store.edgeFloors.Load()
+	witness, err := view.EdgeTombstoneWitness(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if cut == nil || witness != cut.witness {
+		return nil, graphstore.ErrGenerationChanged
+	}
+	census, err := view.EdgeFloorCensus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if census != cut.census {
+		return nil, fmt.Errorf("%w: Edge barrier census differs from the acknowledged cut", graphstore.ErrInvalidRow)
+	}
+	return cut, nil
+}
+
+// The graph lock protects both families of accepted owners. Generation export
+// already contains their applied buckets, so it also needs their D3 postimages.
+func (c *GraphCache[S, T]) streamStorageGenerationEdgeBarriers(ctx context.Context, source *graphstore.ReadView,
+	emit func(graphstore.EdgeKey[S], hlc.Timestamp) error,
+) error {
+	cut, err := c.acknowledgedEdgeBarrierCutLocked(ctx, source)
+	if err != nil {
+		if errors.Is(err, graphstore.ErrGenerationChanged) {
+			return err
+		}
+		return c.onlineStorageError(ctx, err)
+	}
+	store := c.storage
+	var edits map[graphstore.EdgeKey[S]]graphstore.EdgeBarrierEdit
+	if len(store.pendingEdgeFloors) != 0 || len(store.contributionEdgeRetirements) != 0 {
+		edits = make(map[graphstore.EdgeKey[S]]graphstore.EdgeBarrierEdit)
+	}
+	for key, pending := range store.pendingEdgeFloors {
+		if pending.before.barrier == pending.after.barrier {
+			continue
+		}
+		if pending.owner == nil {
+			return store.fence(fmt.Errorf("%w: Edge barrier edit lacks its WAL owner", graphstore.ErrInvalidRow))
+		}
+		edits[graphstore.EdgeKey[S](key)] = graphstore.EdgeBarrierEdit{Before: pending.before.barrier, After: pending.after.barrier}
+	}
+	for key, retirement := range store.contributionEdgeRetirements {
+		if retirement.before.barrier == retirement.after.barrier {
+			continue
+		}
+		edge := graphstore.EdgeKey[S](key)
+		if _, overlapping := edits[edge]; overlapping {
+			return errStoredEdgeAddNeedsOwner
+		}
+		edits[edge] = graphstore.EdgeBarrierEdit{Before: retirement.before.barrier, After: retirement.after.barrier}
+	}
+	for row, err := range store.rows.VerifiedEdgeBarriers(ctx, source.Rows(), edits) {
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		if err := emit(graphstore.EdgeKey[S]{Tail: row.Key.Tail, Head: row.Key.Head}, row.Floor.HLC); err != nil {
+			return err
+		}
+	}
+	if store.edgeFloors.Load() != cut {
+		return graphstore.ErrGenerationChanged
+	}
+	return ctx.Err()
 }

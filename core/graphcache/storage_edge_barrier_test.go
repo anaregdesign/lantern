@@ -256,4 +256,71 @@ func TestCertifiedEdgeBarrierPoint(t *testing.T) {
 			t.Fatalf("mismatched original D3 preimage survived: %+v/%v", got, graph.StorageError())
 		}
 	})
+
+	t.Run("generation export with all accepted D3 owners", func(t *testing.T) {
+		ctx := t.Context()
+		graph, db, rows := setup(t)
+		elect(graph)
+		introduced := key("a-first")
+		updates := []EdgeItem[string]{
+			{Tail: raised.Tail, Head: raised.Head, CausalBarrier: true},
+			{Tail: introduced.Tail, Head: introduced.Head, CausalBarrier: true},
+		}
+		if out, _, err := graph.PutEdgesCapturingStorageEffects(ctx, updates, stamp(11), nil, true); err != nil || len(out) != 2 || out[0] != PutOutcomeExpired || out[1] != PutOutcomeExpired {
+			t.Fatalf("stage explicit barriers: %v/%v", out, err)
+		}
+		if out, _, err := graph.DeleteEdgesCapturingRemovals(ctx, []EdgeKey[string]{cleared}, stamp(12), deadline, true); err != nil || len(out) != 1 || !out[0].Accepted {
+			t.Fatalf("stage barrier removal: %v/%v", out, err)
+		}
+		out, owner, err := graph.ApplyContributionDeletesCapturingRows([]EdgeContributionKey[string]{
+			{Tail: retiring.Tail, Head: retiring.Head, ContribID: retiringID},
+			{Tail: cleared.Tail, Head: cleared.Head, ContribID: retiringID},
+		}, stamp(13), deadline, true)
+		if err != nil || len(out) != 2 || !out[0].Existed || !out[1].Accepted || owner == nil || graph.EdgeCount() != 0 {
+			t.Fatalf("stage terminal Contribution retirement: %v/%v", out, err)
+		}
+		if len(graph.storage.pendingEdgeFloors) != 3 || len(graph.storage.contributionEdgeRetirements) != 1 {
+			t.Fatal("test requires all applied D3 owners while physical predecessors remain")
+		}
+		graph.edgeCausalBarriers = nil
+		target, err := db.BeginGeneration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer target.Abort()
+		if err := graph.WriteStorageGeneration(ctx, rows, target); err != nil {
+			t.Fatal(err)
+		}
+		if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := rows.SealStagedGraph(ctx, target, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
+			wantSet := map[string]hlc.Timestamp{introduced.Head: stamp(11), raised.Head: stamp(11), retiring.Head: stamp(5), stable.Head: stamp(10)}
+			for row, err := range rows.VerifiedEdgeBarriers(ctx, staged, nil) {
+				if err != nil {
+					return err
+				}
+				if want, found := wantSet[row.Key.Head]; !found || row.Floor.HLC != want {
+					t.Fatalf("staged unexpected D3: %+v", row)
+				}
+				delete(wantSet, row.Key.Head)
+			}
+			if len(wantSet) != 0 {
+				t.Fatalf("missing staged D3: %v", wantSet)
+			}
+			floor, found, err := rows.Recovery(active).GetFloor(graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: cleared.Tail, Head: cleared.Head})
+			if err != nil || !found || floor.HLC != stamp(4) {
+				t.Fatalf("staging wrote the active predecessor: %+v/%t/%v", floor, found, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if graph.edgeCausalBarriers != nil || len(graph.storage.pendingEdgeFloors) != 3 || len(graph.storage.contributionEdgeRetirements) != 1 {
+			t.Fatal("generation staging changed the original owners or hydrated D3")
+		}
+	})
 }

@@ -121,7 +121,7 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 			return err
 		}
 	}
-	if err := c.writeStorageGenerationEdgeBarriers(ctx, rows, chunk); err != nil {
+	if err := c.writeStorageGenerationEdgeBarriers(ctx, rows, chunk, source); err != nil {
 		return err
 	}
 	if err := c.visitVertexTombstonesLocked(ctx, source, func(k S, t tombstoneEntry) error {

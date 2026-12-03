@@ -72,6 +72,9 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			return err
 		}
 		view = pinned
+		if err := s.runtime.graph.VerifyStoredEdgeFloorCapture(ctx, view); err != nil {
+			return err
+		}
 		sampledAt = time.Now()
 		cut := owner.publishedOriginsOn(view)
 		local := cut.relayTip
